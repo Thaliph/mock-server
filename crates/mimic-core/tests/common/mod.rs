@@ -227,3 +227,4 @@ pub fn full_report(salt: usize) -> Report {
     report.stamp(20_000);
     report
 }
+pub mod proto;

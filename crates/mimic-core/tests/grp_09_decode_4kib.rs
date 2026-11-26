@@ -4,34 +4,12 @@
 use mimic_core::grpc::wire::Message;
 use serde_json::json;
 
+mod common;
+
+use common::proto::{len, var};
+
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
-
-fn varint(mut v: u64) -> Vec<u8> {
-    let mut out = Vec::new();
-    loop {
-        let byte = (v & 0x7f) as u8;
-        v >>= 7;
-        if v == 0 {
-            out.push(byte);
-            return out;
-        }
-        out.push(byte | 0x80);
-    }
-}
-
-fn var(number: u64, v: u64) -> Vec<u8> {
-    [varint(number << 3), varint(v)].concat()
-}
-
-fn len(number: u64, payload: &[u8]) -> Vec<u8> {
-    [
-        varint(number << 3 | 2),
-        varint(payload.len() as u64),
-        payload.to_vec(),
-    ]
-    .concat()
-}
 
 /// The recorded message: 4096 bytes, fields 1 to 7.
 fn recorded() -> (Vec<u8>, serde_json::Value) {

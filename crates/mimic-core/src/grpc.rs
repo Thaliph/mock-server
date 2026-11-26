@@ -5,4 +5,5 @@
 pub mod frame;
 pub mod record;
 pub mod redact;
+pub mod reflection;
 pub mod wire;

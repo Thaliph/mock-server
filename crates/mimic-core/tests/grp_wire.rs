@@ -7,35 +7,9 @@ use mimic_core::grpc::wire::{
 use proptest::prelude::*;
 use serde_json::json;
 
-fn varint(mut v: u64) -> Vec<u8> {
-    let mut out = Vec::new();
-    loop {
-        let byte = (v & 0x7f) as u8;
-        v >>= 7;
-        if v == 0 {
-            out.push(byte);
-            return out;
-        }
-        out.push(byte | 0x80);
-    }
-}
+mod common;
 
-fn tag(number: u32, wire: u8) -> Vec<u8> {
-    varint(u64::from(number) << 3 | u64::from(wire))
-}
-
-fn var(number: u32, v: u64) -> Vec<u8> {
-    [tag(number, 0), varint(v)].concat()
-}
-
-fn len(number: u32, payload: &[u8]) -> Vec<u8> {
-    [
-        tag(number, 2),
-        varint(payload.len() as u64),
-        payload.to_vec(),
-    ]
-    .concat()
-}
+use common::proto::{len, tag, var, varint};
 
 fn decode_json(bytes: &[u8]) -> serde_json::Value {
     Message::decode(bytes).expect("decodes").to_json()
