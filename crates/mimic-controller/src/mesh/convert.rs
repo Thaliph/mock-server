@@ -507,8 +507,14 @@ pub fn route(object: &DynamicObject) -> Option<(Key, Route)> {
         .collect();
     let oversize = spec.to_string().len() > MAX_SPEC_BYTES;
     let mut unknown_fields = Vec::new();
+    let mut hostnames = Vec::new();
     let mut rules = Vec::new();
     if !oversize {
+        // An item that is not a string keeps its place as `""`: it matches no listener.
+        hostnames = list(spec, "hostnames")
+            .iter()
+            .map(|h| h.as_str().unwrap_or_default().to_string())
+            .collect();
         unknown(spec, "", &SPEC_FIELDS, &mut unknown_fields);
         for (i, p) in list(spec, "parentRefs").iter().enumerate() {
             unknown(
@@ -533,7 +539,7 @@ pub fn route(object: &DynamicObject) -> Option<(Key, Route)> {
             .as_ref()
             .map_or(0, |t| t.0.as_second()),
         parents,
-        hostnames: Vec::new(),
+        hostnames,
         rules,
         unknown_fields,
         oversize,

@@ -1,6 +1,7 @@
 //! The mimic Gateway, pure part (spec §7.10; design `docs/design/mimic-mesh.md` §5, §15): the
 //! plain input structs the controller fills from a `Gateway` and its `GatewayClass`, their
-//! acceptance, the generated objects and the status.
+//! acceptance, the generated objects and the status; from #457 the hostnames and the attachment
+//! of the `HTTPRoute`s.
 
 use std::collections::BTreeSet;
 
