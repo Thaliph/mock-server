@@ -6,7 +6,9 @@ use serde_json::json;
 
 use super::input::*;
 use super::{ServiceType, Settings};
-use crate::mesh::input::GATEWAY_GROUP;
+use crate::mesh::input::{
+    GATEWAY_GROUP, ParentGateway, ParentListener, ParentRef, RouteNamespaces,
+};
 
 pub fn listener(name: &str, protocol: &str, port: u16) -> Listener {
     Listener {
@@ -229,4 +231,58 @@ pub fn any_gateway() -> impl Strategy<Value = (Gateway, GatewayClass, Settings)>
         };
         (gw, class, settings)
     })
+}
+
+/// Deterministic shuffle: sorts by a mixed key, so every seed is one permutation.
+pub fn shuffle<T: Clone>(items: &[T], seed: u64) -> Vec<T> {
+    let mix = |i: usize| {
+        let mut x = seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x ^= x >> 31;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^ (x >> 29)
+    };
+    let mut keyed: Vec<(u64, usize)> = (0..items.len()).map(|i| (mix(i), i)).collect();
+    keyed.sort();
+    keyed.into_iter().map(|(_, i)| items[i].clone()).collect()
+}
+
+/// A Gateway parent of a route, with the group and kind the converter defaults (`ns` `None`:
+/// the route's namespace).
+pub fn gateway_parent(
+    ns: Option<&str>,
+    name: &str,
+    section: Option<&str>,
+    port: Option<u16>,
+) -> ParentRef {
+    ParentRef {
+        group: GATEWAY_GROUP.into(),
+        kind: "Gateway".into(),
+        namespace: ns.map(Into::into),
+        name: name.into(),
+        section_name: section.map(Into::into),
+        port,
+    }
+}
+
+/// An accepted listener for `HTTPRoute`s of the Gateway's namespace.
+pub fn parent_listener(name: &str, port: u16, hostname: Option<&str>) -> ParentListener {
+    ParentListener {
+        name: name.into(),
+        port,
+        hostname: hostname.map(Into::into),
+        namespaces: RouteNamespaces::Same,
+        http_route: true,
+    }
+}
+
+/// An accepted Gateway of the attachment input, UID `uid-<name>`, generation 1.
+pub fn parent_gateway(ns: &str, name: &str, listeners: Vec<ParentListener>) -> ParentGateway {
+    ParentGateway {
+        namespace: ns.into(),
+        name: name.into(),
+        uid: format!("uid-{name}"),
+        generation: 1,
+        accepted: true,
+        listeners,
+    }
 }

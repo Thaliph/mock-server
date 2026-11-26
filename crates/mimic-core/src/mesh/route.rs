@@ -147,6 +147,9 @@ pub struct RouteView {
     pub rules: Vec<RuleView>,
 }
 
+/// The `controllerName` of the route status entries of Service parents.
+pub const CONTROLLER_NAME: &str = "mimic.platform.io/mesh";
+
 /// The conditions of one `status.parents[]` entry of mimic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParentStatus {
@@ -167,6 +170,8 @@ pub struct Compiled {
     pub attachments: BTreeMap<String, Option<Vec<u16>>>,
     name: String,
     rules: Vec<RuleView>,
+    accepted: Condition,
+    resolved_refs: Condition,
 }
 
 /// Header names a modifier may not touch (besides the `x-mimic-` prefix).
@@ -183,6 +188,27 @@ const REFUSED_HEADERS: [&str; 9] = [
 ];
 
 impl Compiled {
+    /// `Accepted` of a parent the route can attach to: `UnsupportedValue` when the route is not
+    /// programmed, else `Accepted` (with the `retry` message when it applies).
+    pub fn route_accepted(&self) -> &Condition {
+        &self.accepted
+    }
+
+    /// `ResolvedRefs` of every parent entry (§7.9 "Backends").
+    pub fn resolved_refs(&self) -> &Condition {
+        &self.resolved_refs
+    }
+
+    /// `<namespace>/<name>` of the route.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The rules as a view holds them; empty when not programmed.
+    pub fn rules(&self) -> &[RuleView] {
+        &self.rules
+    }
+
     /// The route as the view of Service `service` holds it.
     pub fn view_for(&self, service: &str) -> Option<RouteView> {
         let ports = self.attachments.get(service)?;
@@ -312,7 +338,15 @@ pub fn compile(route: &Route, services: &[Service], grants: Option<&[ReferenceGr
             Condition::refused(why.reason(), bounded(&names.join(", ")))
         }
     };
-    let retry = route.rules.iter().any(|r| r.has_retry);
+    let route_accepted = if let Some(path) = &unsupported {
+        Condition::refused("UnsupportedValue", format!("unsupported: {path}"))
+    } else {
+        let mut ok = Condition::ok("Accepted");
+        if route.rules.iter().any(|r| r.has_retry) {
+            ok.message = "retry is configured by MimicConfig".into();
+        }
+        ok
+    };
 
     let mut parents = vec![];
     let mut attachments: BTreeMap<String, Option<BTreeSet<u16>>> = BTreeMap::new();
@@ -327,8 +361,8 @@ pub fn compile(route: &Route, services: &[Service], grants: Option<&[ReferenceGr
         else {
             continue;
         };
-        let accepted = if let Some(path) = &unsupported {
-            Condition::refused("UnsupportedValue", format!("unsupported: {path}"))
+        let accepted = if unsupported.is_some() {
+            route_accepted.clone()
         } else if p.section_name.is_some() {
             Condition::refused(
                 "NoMatchingParent",
@@ -352,11 +386,7 @@ pub fn compile(route: &Route, services: &[Service], grants: Option<&[ReferenceGr
                 }
                 _ => *slot = None,
             }
-            let mut ok = Condition::ok("Accepted");
-            if retry {
-                ok.message = "retry is configured by MimicConfig".into();
-            }
-            ok
+            route_accepted.clone()
         };
         parents.push(ParentStatus {
             index,
@@ -376,6 +406,8 @@ pub fn compile(route: &Route, services: &[Service], grants: Option<&[ReferenceGr
         attachments,
         name: format!("{}/{}", route.namespace, route.name),
         rules: if unsupported.is_none() { rules } else { vec![] },
+        accepted: route_accepted,
+        resolved_refs,
     }
 }
 

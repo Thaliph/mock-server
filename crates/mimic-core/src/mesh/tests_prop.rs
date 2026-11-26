@@ -252,6 +252,7 @@ fn route_of() -> impl Strategy<Value = Route> {
             uid: format!("uid-{nm}"),
             generation: created + 1,
             created,
+            hostnames: vec![],
             parents: parents
                 .into_iter()
                 .map(|(pn, pname, port)| ParentRef {
@@ -332,6 +333,7 @@ fn snapshot_strategy() -> impl Strategy<Value = Snapshot> {
                         .into_iter()
                         .map(|(n, d)| (n.into(), d.into()))
                         .collect(),
+                    gateways: vec![],
                 }
             },
         )
@@ -388,6 +390,7 @@ fn reordered(s: &Snapshot, seed: u64) -> Snapshot {
             )
         }),
         deployments: shuffled(&s.deployments, seed ^ 13),
+        gateways: shuffled(&s.gateways, seed ^ 15),
     }
 }
 

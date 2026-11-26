@@ -48,6 +48,7 @@ fn route(name: &str, parents: Vec<ParentRef>, rules: Vec<RouteRule>) -> Route {
         generation: 3,
         created: 100,
         parents,
+        hostnames: vec![],
         rules,
         unknown_fields: vec![],
         oversize: false,

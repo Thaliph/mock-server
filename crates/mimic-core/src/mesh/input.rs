@@ -210,6 +210,41 @@ pub struct Snapshot {
     pub routes: Vec<Route>,
     /// `(namespace, name)` of the Deployments that exist.
     pub deployments: Vec<(String, String)>,
+    /// The Gateways of mimic classes in the namespaces of `MIMIC_GATEWAY_NAMESPACES` (#457):
+    /// the parents a route can attach to (§7.10 "Route attachment").
+    pub gateways: Vec<ParentGateway>,
+}
+
+/// `allowedRoutes.namespaces.from` of an accepted listener (#456 refuses `Selector`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RouteNamespaces {
+    Same,
+    All,
+}
+
+/// An accepted listener of a [`ParentGateway`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentListener {
+    pub name: String,
+    pub port: u16,
+    /// `None`: the listener has no `hostname`.
+    pub hostname: Option<String>,
+    pub namespaces: RouteNamespaces,
+    /// `supportedKinds` holds `HTTPRoute`.
+    pub http_route: bool,
+}
+
+/// A Gateway of a mimic class in a namespace of `MIMIC_GATEWAY_NAMESPACES`. Never a stub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentGateway {
+    pub namespace: String,
+    pub name: String,
+    pub uid: String,
+    pub generation: i64,
+    /// `false`: only the key counts, `listeners` is empty.
+    pub accepted: bool,
+    /// The accepted listeners only.
+    pub listeners: Vec<ParentListener>,
 }
 
 /// The API group of `HTTPRoute` and `ReferenceGrant`.
@@ -316,6 +351,8 @@ pub struct Route {
     /// `metadata.creationTimestamp`, seconds since the epoch.
     pub created: i64,
     pub parents: Vec<ParentRef>,
+    /// `spec.hostnames`, as written, in order. Empty when absent or when `oversize`.
+    pub hostnames: Vec<String>,
     pub rules: Vec<RouteRule>,
     /// Paths (`rules[0].sessionPersistence`) of the fields of `spec` the converter does not
     /// know, in document order; the field values are not kept.

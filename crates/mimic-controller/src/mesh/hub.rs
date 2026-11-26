@@ -484,6 +484,7 @@ impl Hub {
                 grants,
                 routes: t.routes.items.values().cloned().collect(),
                 deployments: t.deployments.items.keys().cloned().collect(),
+                gateways: Vec::new(),
             };
             (snapshot, t.synced())
         };

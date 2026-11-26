@@ -191,6 +191,7 @@ pub fn route_at(
         generation: 3,
         created,
         parents,
+        hostnames: vec![],
         rules,
         unknown_fields: vec![],
         oversize: false,

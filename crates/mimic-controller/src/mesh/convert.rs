@@ -533,6 +533,7 @@ pub fn route(object: &DynamicObject) -> Option<(Key, Route)> {
             .as_ref()
             .map_or(0, |t| t.0.as_second()),
         parents,
+        hostnames: Vec::new(),
         rules,
         unknown_fields,
         oversize,

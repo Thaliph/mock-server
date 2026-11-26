@@ -7,6 +7,8 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 pub mod accept;
+pub mod attach;
+pub mod host;
 pub mod input;
 pub mod objects;
 pub mod status;
@@ -15,6 +17,10 @@ pub mod status;
 mod testkit;
 #[cfg(test)]
 mod tests_accept;
+#[cfg(test)]
+mod tests_attach;
+#[cfg(test)]
+mod tests_host;
 #[cfg(test)]
 mod tests_names;
 #[cfg(test)]

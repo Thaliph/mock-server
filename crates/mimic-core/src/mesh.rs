@@ -21,7 +21,7 @@ pub mod utilization;
 pub mod view;
 
 #[cfg(test)]
-mod testkit;
+pub(crate) mod testkit;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
