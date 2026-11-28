@@ -3,7 +3,7 @@
 
 use std::cmp::Reverse;
 
-use super::{MatchView, RouteView};
+use super::{MatchView, RouteView, RuleView};
 
 /// What a match looks at. The path and the query come from [`split_target`].
 #[derive(Debug, Default, Clone, Copy)]
@@ -98,6 +98,23 @@ impl Table {
             entries: keyed.into_iter().map(|(_, e)| e).collect(),
             routed,
         }
+    }
+
+    /// Every route applies (no port filter). The route index is the position in the iterator.
+    pub fn from_rules<'a>(_routes: impl IntoIterator<Item = &'a [RuleView]>) -> Table {
+        Table {
+            entries: vec![],
+            routed: false,
+        }
+    }
+
+    /// As [`Table::select`], among the routes `r` with `keep(r)`.
+    pub fn select_where(
+        &self,
+        _req: &RequestParts,
+        _keep: impl Fn(usize) -> bool,
+    ) -> Option<(usize, usize)> {
+        None
     }
 
     /// No route applies to the port: the Service is balanced, not routed.

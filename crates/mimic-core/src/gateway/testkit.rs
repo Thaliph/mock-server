@@ -1,10 +1,15 @@
 //! Builders for the gateway tests. Fixture: Gateway `shop/web` of class `mimic` with one
 //! listener `http` HTTP 80; `namespaces = {shop}`, `max_replicas = 10`.
 
+use std::collections::BTreeMap;
+
 use proptest::prelude::*;
 use serde_json::json;
 
+use super::attach::Attached;
+use super::host::{ANY, specificity, valid};
 use super::input::*;
+use super::view::{GatewayRouteView, GatewayView, ListenerView};
 use super::{ServiceType, Settings};
 use crate::mesh::input::{
     GATEWAY_GROUP, ParentGateway, ParentListener, ParentRef, RouteNamespaces,
@@ -284,5 +289,46 @@ pub fn parent_gateway(ns: &str, name: &str, listeners: Vec<ParentListener>) -> P
         generation: 1,
         accepted: true,
         listeners,
+    }
+}
+
+/// The listeners of the view of `gateway` as §7.10 "Gateway view" writes them, from an
+/// attachment, without Services: the views of the table properties until step 2 of #457 brings
+/// `gateway::view::build`.
+pub fn table_view(attached: &Attached, gateway: &str) -> GatewayView {
+    let mut listeners: BTreeMap<u16, Vec<ListenerView>> = BTreeMap::new();
+    for (name, l) in attached.gateways.get(gateway).into_iter().flatten() {
+        let hostname = l.hostname.clone().unwrap_or_else(|| ANY.into());
+        if hostname != ANY && !valid(&hostname) {
+            continue;
+        }
+        let routes = l
+            .routes
+            .iter()
+            .filter_map(|r| {
+                Some(GatewayRouteView {
+                    hostnames: r.hostnames.clone(),
+                    name: r.key.clone(),
+                    rules: attached.compiled.get(&r.key)?.rules().to_vec(),
+                })
+            })
+            .collect();
+        listeners.entry(l.port).or_default().push(ListenerView {
+            hostname,
+            name: name.clone(),
+            routes,
+        });
+    }
+    for list in listeners.values_mut() {
+        list.sort_by(|a, b| {
+            (specificity(&a.hostname), &a.name).cmp(&(specificity(&b.hostname), &b.name))
+        });
+    }
+    GatewayView {
+        format: 1,
+        gateway: gateway.into(),
+        generations: BTreeMap::new(),
+        listeners,
+        services: BTreeMap::new(),
     }
 }
