@@ -7,7 +7,8 @@
 //! within the cap). As a payload: the whole input and every decoded payload go to the wire
 //! reader; what it reads writes JSON that reads back, and the encoding of that is a fixed
 //! point (decode, encode and decode again give the same bytes). What it reads is also redacted
-//! (GRP-18): a fixed point whose encoding decodes.
+//! (GRP-18): a fixed point whose encoding decodes. As reflection answers (GRP-64): the input is a
+//! response, and cut into the answers of a lookup, which ends within its rounds and its bounds.
 
 #![no_main]
 
@@ -16,6 +17,9 @@ use mimic_core::grpc::record::{Mark, bucketed, first_message, single_message, st
 use mimic_core::grpc::frame::{Encoding, Frame, FrameError, HEADER, MAX_MESSAGE, Parser, Payload};
 use mimic_core::discovery::redact::Redactor;
 use mimic_core::grpc::redact::{Direction, FieldNames, FieldRule, GrpcRedactor};
+use mimic_core::grpc::reflection::{
+    Action, Answer, Lookup, MAX_FILES, MAX_RESPONSE_BYTES, Response,
+};
 use mimic_core::grpc::wire::{MAX_PAYLOAD, Message};
 
 fn stream(parser: &mut Parser, pieces: &[&[u8]]) -> (Vec<Frame>, Option<FrameError>) {
@@ -96,8 +100,57 @@ fn steps_of(data: &[u8]) {
     }
 }
 
+/// The actions of a lookup answered by `answers` in turn (the first one with `first_status`).
+fn lookup(answers: &[&[u8]], first_status: u16) -> Vec<Action> {
+    let mut lookup = Lookup::new();
+    let mut actions = Vec::new();
+    let mut i = 0;
+    loop {
+        let action = lookup.next();
+        actions.push(action.clone());
+        match action {
+            Action::Done(Ok(files)) => {
+                assert!(files.len() <= MAX_FILES);
+                let held: usize = files.iter().map(|(_, bytes)| bytes.len()).sum();
+                assert!(held <= MAX_RESPONSE_BYTES);
+                return actions;
+            }
+            Action::Done(Err(_)) => return actions,
+            Action::Send(_) => assert!(i < 9, "more than 9 rounds"),
+        }
+        lookup.answer(Answer {
+            http_status: if i == 0 { first_status } else { 200 },
+            grpc_status: Some("0"),
+            body: answers.get(i).copied().unwrap_or_default(),
+        });
+        i += 1;
+    }
+}
+
+/// Reflection (GRP-64): the input as a response, then as the answers of a lookup. Its first 16
+/// bytes are 8 little-endian lengths that cut the rest into 9 answers.
+fn reflection(data: &[u8]) {
+    assert_eq!(Response::decode(data), Response::decode(data));
+    let (head, mut rest) = data.split_at(data.len().min(16));
+    let mut answers = Vec::new();
+    for pair in head.chunks(2) {
+        let n = usize::from(u16::from_le_bytes([pair[0], *pair.get(1).unwrap_or(&0)]));
+        let (answer, tail) = rest.split_at(n.min(rest.len()));
+        answers.push(answer);
+        rest = tail;
+    }
+    answers.push(rest);
+    for answer in &answers {
+        let _ = Response::decode(answer);
+    }
+    for first_status in [200, 404] {
+        assert_eq!(lookup(&answers, first_status), lookup(&answers, first_status));
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     payload(data);
+    reflection(data);
     first(data);
     steps_of(data);
 
