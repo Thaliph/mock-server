@@ -1,4 +1,3 @@
-#![allow(dead_code, unused_imports)]
 //! The schema of a port, from the files of a reflection lookup (spec §6.5, GRP-51 to GRP-53):
 //! a bounded reader of `FileDescriptorProto` on the wire primitives of §6.2, and the field
 //! names of a decoded message. Pure. The kept `Schema` holds the method keys and the field
@@ -405,24 +404,48 @@ impl Walk<'_> {
 }
 
 impl Schema {
+    /// Reads the files of a lookup within the bounds of §6.5. A file name read before is
+    /// skipped.
     pub fn read<'a>(files: impl IntoIterator<Item = &'a [u8]>) -> Result<Schema, SchemaError> {
-        let _ = files.into_iter().count();
-        Err(SchemaError::Invalid)
+        let mut build = Build {
+            nodes: vec![None],
+            ..Build::default()
+        };
+        for file in files {
+            build.file(file)?;
+        }
+        Ok(build.finish())
     }
 
     pub fn services(&self) -> usize {
-        0
+        self.services
     }
 
     pub fn messages(&self) -> usize {
-        0
+        self.types.len()
     }
 
     pub fn fields(&self) -> usize {
-        0
+        self.fields
     }
 
-    pub fn names(&self, _method: &str, _direction: Direction, _message: &Message) -> FieldNames {
-        FieldNames::new()
+    /// The names of the fields that `message` holds. `method` is the gRPC path
+    /// `/<package.Service>/<Method>`; the leading `/` is optional.
+    pub fn names(&self, method: &str, direction: Direction, message: &Message) -> FieldNames {
+        let key = method.strip_prefix('/').unwrap_or(method);
+        let side = self.methods.get(key).and_then(|m| match direction {
+            Direction::Request => m.input,
+            Direction::Response => m.output,
+        });
+        let mut walk = Walk {
+            schema: self,
+            names: FieldNames::new(),
+            path: Vec::new(),
+            budget: MAX_FIELDS,
+        };
+        if let Some(id) = side {
+            walk.message(message, id, 1);
+        }
+        walk.names
     }
 }

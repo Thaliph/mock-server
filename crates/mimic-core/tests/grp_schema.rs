@@ -99,6 +99,9 @@ fn grp_51_lenient_names_and_types() {
             field("9x", 6, STRING, None),
             field(&long, 7, STRING, None),
             field(&longest, 8, STRING, None),
+            // An enum (14) whose type name is a message: no type.
+            field("kind", 9, Some(14), Some(".pkg.Address")),
+            field("home", 10, MESSAGE, Some(".pkg.Address")),
         ],
         &[],
     );
@@ -111,9 +114,10 @@ fn grp_51_lenient_names_and_types() {
     );
     // The same file two times: the second is skipped.
     let schema = read(&[file.clone(), file]).expect("lenient parts do not stop the read");
-    assert_eq!((schema.messages(), schema.fields()), (2, 7));
+    assert_eq!((schema.messages(), schema.fields()), (2, 9));
     let value = decoded(json!({
-        "3": {"1": 7}, "4": {"1": 7}, "5": "a", "6": "b", "7": "c", "8": "d"
+        "3": {"1": 7}, "4": {"1": 7}, "5": "a", "6": "b", "7": "c", "8": "d",
+        "9": {"1": 7}, "10": {"1": 7}
     }));
     assert_eq!(
         schema.names("/pkg.S/M", Direction::Request, &value),
@@ -121,7 +125,14 @@ fn grp_51_lenient_names_and_types() {
     );
     assert_eq!(
         schema.names("/pkg.S/M", Direction::Response, &value),
-        expected(&[(&[3], "rel"), (&[4], "gone"), (&[8], &longest)])
+        expected(&[
+            (&[3], "rel"),
+            (&[4], "gone"),
+            (&[8], &longest),
+            (&[9], "kind"),
+            (&[10], "home"),
+            (&[10, 1], "zip"),
+        ])
     );
 }
 
