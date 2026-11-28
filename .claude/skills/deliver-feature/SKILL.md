@@ -12,20 +12,20 @@ criterion IDs. Never paste the conversation into a brief.
 | Agent | Model (effort) | Used for |
 |---|---|---|
 | `architect` | Opus (high) | once per feature: criteria, design, threat model, steps |
-| `spec-writer` | Opus (high) | each step with Rust code: the step spec (contract, reuse, tests, Mermaid decision/workflow/sequence diagrams) |
-| `rust-dev` | Opus (high) | each Rust step, test-first, from the step spec |
-| `ops` | Sonnet (medium) | each CI / Dockerfile / Helm / kind step |
-| `code-critic` | Opus (high) | each PR, before the reviewer: duplication, layering, coherence |
+| `spec-writer` | Opus (high) | only for a large or risky step (concurrency, untrusted input, over ~300 lines) |
+| `rust-dev` | Sonnet (high) | each Rust step, test-first. Pass `model: opus` in the brief for concurrent data-plane code or a parser of untrusted bytes, and say why |
+| `ops` | Sonnet (medium) | each CI / Dockerfile / Helm / kind step, and docs-only steps |
+| `code-critic` | Opus (high) | once per PR, before the reviewer, not per step |
 | `reviewer` | Opus (high) | each PR, one pass, plus delta re-reviews |
 | `ci-triage` | Haiku (low) | a failing CI run: diff, flake or infra |
 | `security-auditor` | Opus (high) | once per milestone, on `main`, after its last merge |
 
-Why (2026-11-18): no Fable (no credits for it, maintainer's decision); Opus for every judgment
-role, including the rare, highest-leverage ones (a wrong criterion or a missed threat costs a
-whole feature). The concurrent data-plane code and its gate review go to Opus: on Sonnet they needed repeated fix
-rounds (weak tests, wrong counters). Ops moves from Haiku to Sonnet because workflow
-changes are security-sensitive (pins, permissions). Haiku stays for log reading. Spreading the
-roles over tiers also spreads the usage limits (Sonnet's weekly limit stopped #452 once).
+Why (2026-11-28, maintainer review): the full chain on every step stalled delivery on the usage
+limits. Keep Opus for design, review and security; use Sonnet for the mechanical work. At most two
+agents run at the same time.
+
+Every feature must serve the goal in `docs/PRODUCT.md`: see the APIs of a workload, see its
+external services, mock them, safely in production. Check this before step 1.
 
 Do small mechanical things yourself instead of spawning an agent (a typo, a version bump, a
 one-line fix asked by a review): a spawn costs more than the fix.
@@ -54,7 +54,8 @@ For each step, in order (steps that share no file may run in parallel):
 
 One PR per feature by default (`gh pr create` from the feature branch, body: `Closes #<n>`,
 criteria covered, how verified, `🤖 Generated with [Claude Code](https://claude.com/claude-code)`).
-Split into stacked PRs only when the diff exceeds ~1500 lines.
+Keep PRs small and based on `main`: never stack a feature branch on another unmerged one. Split a
+large feature into PRs that each merge on their own.
 
 ## 4. Review and merge
 
@@ -70,6 +71,9 @@ Split into stacked PRs only when the diff exceeds ~1500 lines.
    be re-run once (`gh run rerun <id> --failed`).
 6. Close the loop: tick the feature in the issue, update memory with the feature status, tell the
    user in a few lines (what works now, how to try it, what is next).
+7. Update the weekly status issue (label `status`): the goal, what is done, what is next, what is
+   blocked, and the decisions the maintainer must make. Ping the maintainer only for a decision or a
+   release.
 
 ## 5. Milestone audit
 

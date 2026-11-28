@@ -1,5 +1,6 @@
 # Instructions for Claude Code
 
+- The goal and the scope are in `docs/PRODUCT.md`: every feature must serve them.
 - The spec is the source of truth: `docs/SPEC.md`. Any change of behaviour goes into the spec
   first, then tests, then code.
 - Features are delivered with the `deliver-feature` skill and the agents in `.claude/agents/`

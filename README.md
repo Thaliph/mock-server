@@ -8,11 +8,11 @@ API discovery and dependency mocking for Kubernetes workloads, without touching 
   (payment provider, SaaS APIs) are answered from recorded responses with recorded latencies, so
   you can push it to saturation without calling — or being rate-limited by — its dependencies.
 
-> Status: v2 rewrite in progress. Delivered: F0 to F5 (sidecar injection, HTTP/1 and HTTP/2
-> proxy, TLS interception, discovery, collection and merge in the controller, read API). Mock mode,
-> egress, the UI and load testing are next. Plan and acceptance criteria:
-> [`docs/SPEC.md`](docs/SPEC.md) §12. The previous implementation is kept under the tag
-> `legacy-v0.37`.
+> Status: alpha (`v0.2.0-alpha.3`). Delivered: injection, HTTP/1, HTTP/2 and gRPC proxy, TLS
+> interception, API discovery, the recording of external calls, mock mode, load tests, the explorer
+> UI, and the mesh features that make mimic safe in production (M0–M5). The goal, the scope and
+> what comes next are in [`docs/PRODUCT.md`](docs/PRODUCT.md). Behaviour and acceptance criteria:
+> [`docs/SPEC.md`](docs/SPEC.md). The previous implementation is kept under the tag `legacy-v0.37`.
 
 **Documentation:** the [wiki](docs/wiki/Home.md) covers installing, configuring and operating
 mimic, for developers and ops (also published to the repository's GitHub wiki with
