@@ -13,7 +13,7 @@ criterion IDs. Never paste the conversation into a brief.
 |---|---|---|
 | `architect` | Opus (high) | once per feature: criteria, design, threat model, steps |
 | `spec-writer` | Opus (high) | only for a large or risky step (concurrency, untrusted input, over ~300 lines) |
-| `rust-dev` | Sonnet (high) | each Rust step, test-first. Pass `model: opus` in the brief for concurrent data-plane code or a parser of untrusted bytes, and say why |
+| `rust-dev` | Sonnet (high) | each Rust step, test-first. For concurrent data-plane code or a parser of untrusted bytes, set the Agent tool's `model` parameter to `opus` and write why in the brief |
 | `ops` | Sonnet (medium) | each CI / Dockerfile / Helm / kind step, and docs-only steps |
 | `code-critic` | Opus (high) | once per PR, before the reviewer, not per step |
 | `reviewer` | Opus (high) | each PR, one pass, plus delta re-reviews |
@@ -46,8 +46,9 @@ Brief `architect`: issue, branch. When it returns, read its issue comment.
 ## 3. Steps
 
 For each step, in order (steps that share no file may run in parallel):
-1. Rust step: brief `spec-writer` (issue, branch, step). Read its step spec; an open question
-   goes to the architect (criteria) or to the user (product). Skip it for a step under ~50 lines.
+1. Large or risky Rust step only (concurrency, a parser of untrusted bytes, over ~300 lines): brief
+   `spec-writer` (issue, branch, step). Read its step spec; an open question goes to the architect
+   (criteria) or to the user (product). For other steps, the architect's step list is the brief.
 2. Brief `rust-dev` (Rust) or `ops` (delivery chain): issue, branch, its own worktree, step,
    criterion IDs, the Valkey URL. Parallel agents never share a worktree.
 3. Check its report; run `cargo test --workspace` yourself only if the report is unclear.
@@ -109,7 +110,8 @@ commit range. Its `[high]` and `[medium]` findings are fixed before the next mil
 
 - Read only the spec sections and files a step needs; prefer `gh … --json` with `-q`.
 - Model per role as in the table; override with the Agent tool's `model` only for a reason
-  written in the brief (e.g. a usage limit reached on that tier). No second review pass for
+  written in the brief: a usage limit reached on that tier, or a rust-dev step with concurrency or
+  untrusted input (`opus`). No second review pass for
   non-blocking findings.
 - Benchmarks follow the `bench` skill; e2e the `kind-e2e` skill.
 - Public repo + GitHub-hosted runners + GHCR only (free tier).

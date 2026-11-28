@@ -10,7 +10,7 @@ API discovery and dependency mocking for Kubernetes workloads, without touching 
 
 > Status: alpha (`v0.2.0-alpha.3`). Delivered: injection, HTTP/1, HTTP/2 and gRPC proxy, TLS
 > interception, API discovery, the recording of external calls, mock mode, load tests, the explorer
-> UI, and the mesh features that make mimic safe in production (M0–M5). The goal, the scope and
+> UI, and the mesh features that make mimic safe in production (M0–M5; the M5 autoscaling examples, #455, are in review). The goal, the scope and
 > what comes next are in [`docs/PRODUCT.md`](docs/PRODUCT.md). Behaviour and acceptance criteria:
 > [`docs/SPEC.md`](docs/SPEC.md). The previous implementation is kept under the tag `legacy-v0.37`.
 

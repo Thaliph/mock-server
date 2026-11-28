@@ -33,8 +33,9 @@ this purpose. A mesh feature that is only useful as a general service mesh is no
 | Discovery of inbound APIs, merge, OpenAPI and UI | F4–F6, F15 | §6, §7 |
 | Recording of external calls, shared per deployment | F7–F9 | §6.1, §7.7 |
 | Mock mode and load tests | F10, F11 | §7.8, §8 |
+| Typed placeholders for redacted values | F13 | §6 |
 | gRPC framing, redaction, recording and mock | F14 | §6.2–§6.4 |
-| Mesh: mode `none`, view, load balancing, retries, routes, timeouts, mirrors, outlier detection, breaker, faults, admission contract and signals | M0–M5 | §7.9 |
+| Mesh: mode `none`, view, load balancing, retries, routes, timeouts, mirrors, outlier detection, breaker, faults, admission contract and signals | M0–M5 (except #455) | §7.9 |
 
 Last release: `v0.2.0-alpha.3` (2026-11-12). The next release comes after the review of the SRE
 journey (below).
@@ -50,7 +51,9 @@ journey (below).
 
    Each gap becomes an issue.
 2. **gRPC field names** from server reflection (#462).
-3. **The GatewayClass and Gateway reconciler** (#456), to finish. The gateway data plane (#457, #458)
+3. **Autoscaling on the admission contract** with KEDA (#455), to merge from 2026-11-30, when
+   its pinned KEDA release leaves the cooldown.
+4. **The GatewayClass and Gateway reconciler** (#456), to finish. The gateway data plane (#457, #458)
    is parked.
 
 ## Next
