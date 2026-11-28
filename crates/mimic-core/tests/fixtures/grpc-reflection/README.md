@@ -20,3 +20,13 @@ echo 'file_descriptor_response { file_descriptor_proto: "\n\007a.proto" file_des
   | protoc -I. --encode=$R reflection.proto > file_descriptor_response.binpb
 echo 'error_response { error_code: 5 error_message: "not found" }' | protoc -I. --encode=$R reflection.proto > error_response.binpb
 ```
+
+## Schema (GRP-51 to GRP-55)
+
+`users.proto` holds a package, a service of 2 methods, nested messages, a map field, a `oneof`, a
+recursive message, options, default values, an enum and extensions. `users.binpb` is its
+`FileDescriptorSet` (one file, without its imports):
+
+```sh
+protoc -I. -I/usr/include --descriptor_set_out=users.binpb users.proto
+```

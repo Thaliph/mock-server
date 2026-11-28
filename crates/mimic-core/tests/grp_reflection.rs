@@ -4,16 +4,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mimic_core::grpc::frame::{Parser, encode_frame};
+use mimic_core::grpc::redact::{Direction, FieldNames};
 use mimic_core::grpc::reflection::{
     Action, Answer, Files, Lookup, LookupResult, MAX_RESPONSE_BYTES, ReflectionError, Request,
     Response, Round, Version,
 };
+use mimic_core::grpc::schema::Schema;
 use mimic_core::grpc::wire::{Message, Value};
 use proptest::prelude::*;
 
 mod common;
 
-use common::proto::{file, len, padded, response_error, response_files, response_services, var};
+use common::proto::{
+    file, len, padded, response_error, response_files, response_services, users_files, var,
+};
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = format!(
@@ -603,6 +607,24 @@ fn grp_50_files_debug_shows_no_name() {
     let files = drive(&world).1.expect("loads");
     let debug = format!("{files:?}");
     assert_eq!(debug, "Files { version: V1, files: 1 }");
+}
+
+#[test]
+fn grp_50_the_methods_of_an_error_service_have_no_names() {
+    let mut world =
+        World::with_services(&["pkg.Users", "pkg.Gone"]).answers("pkg.Users", users_files());
+    world.errors.insert("pkg.Gone".into());
+    let files = drive(&world).1.expect("an error response is not a failure");
+    let schema = Schema::read(files.iter().map(|(_, bytes)| bytes)).expect("the files read");
+    let call = Message::from_json(&serde_json::json!({"1": "ann"})).expect("a decoded form");
+    assert_eq!(
+        schema.names("/pkg.Gone/Call", Direction::Request, &call),
+        FieldNames::new()
+    );
+    assert_eq!(
+        schema.names("/pkg.Users/Get", Direction::Request, &call),
+        FieldNames::from([(vec![1], "name".to_string())])
+    );
 }
 
 /// One answer of the property test: random bytes, a 404, or a response of the small world.
