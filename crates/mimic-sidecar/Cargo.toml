@@ -19,7 +19,7 @@ mimic-core = { path = "../mimic-core" }
 mimic-runtime = { path = "../mimic-runtime" }
 nix = { version = "0.31.3", default-features = false, features = ["net", "resource", "process"] }
 percent-encoding = "2.3.2"
-prometheus-client = "0.25.2"
+prometheus-client = "0.26.0"
 rand = "0.10.3"
 ring = "0.17.14"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "x509-parser"] }
