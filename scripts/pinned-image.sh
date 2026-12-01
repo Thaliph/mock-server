@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prints the digest-pinned reference of one stage of images/Dockerfile (#273), e.g.
-#   scripts/pinned-image.sh e2e-app   ->   docker.io/library/python:3.13-alpine@sha256:…
+#   scripts/pinned-image.sh e2e-app   ->   docker.io/library/python:3.15-alpine@sha256:…
 # Exit 2 on a usage error, 1 when the stage is missing or defined twice, or has no digest.
 set -euo pipefail
 cd "$(dirname "$0")/.."
