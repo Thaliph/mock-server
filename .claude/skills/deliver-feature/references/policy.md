@@ -7,8 +7,8 @@ This page is the single place for these rules. Agents and skills link to it; the
 | Action | Who may do it | Gate |
 |---|---|---|
 | Branch, commit, push a feature branch, open a PR | main session, `rust-dev`, `ops`, `architect` (spec only) | never `main`, never a force push (hook) |
-| Merge a PR into `main` | main session only, through `ship.sh` | green `ci-ok` and an `APPROVE` marker newer than the head. Maintainer decision of 2026-10-31, confirmed 2026-11-11 and 2026-11-28 |
-| Cut a release tag and publish | main session | maintainer decision of 2026-11-11 ("releases free"); after the core review for the next one (2026-11-28) |
+| Merge a PR into `main` | main session only, through `ship.sh` | green `ci-ok` and an `APPROVE` marker newer than the head. Maintainer decision of 2026-10-31, confirmed 2026-12-01 |
+| Cut a release tag and publish | main session | only after the maintainer says go (decision of 2026-12-01; it replaces "releases free" of 2026-11-11) |
 | Deploy to a cluster | nobody, except the local kind clusters of the e2e and bench scripts | never the maintainer's cluster `mimic-e2e` (hook) |
 | Delete data or a cluster | only clusters, worktrees and branches that the agents created | — |
 
