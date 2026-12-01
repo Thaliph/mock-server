@@ -19,11 +19,38 @@ With mimic, an SRE can do these four things:
 The application code does not change. A sidecar observes the traffic, and the controller merges what
 the sidecars see.
 
-## The service mesh
+## The service mesh, and mocks as mesh destinations
 
-The mesh exists to make mimic safe in production. It lets mimic run in a production cluster with no
-effect on the traffic, and route the calls of a workload to its mocks. Each mesh feature must serve
-this purpose. A mesh feature that is only useful as a general service mesh is not in scope now.
+mimic is an opinionated service mesh. Its distinctive capability is to observe, capture, version
+and serve realistic dependency mocks as part of normal traffic routing. It is not a replacement for
+a general-purpose mesh (Istio, Linkerd).
+
+The product loop is:
+
+1. **Observe** the traffic: discover the workloads, their APIs and their dependencies.
+2. **Capture** representative calls, under explicit data rules (redaction, retention).
+3. **Curate** the captured calls into reusable, versioned mock assets.
+4. **Route** each call through the mesh to a live service or to a mock.
+5. **Validate** behaviour with deterministic tests, isolated load tests and controlled faults.
+6. **Operate** the same policies and assets in each environment.
+
+The target model: a mock is a **mesh destination backed by a versioned mock asset**. A route sends
+a call to live endpoints or to a mock destination. The asset holds the match rules, the recorded
+responses, the latencies, the redaction metadata and the provenance. This is a direction, not a
+commitment to new CRDs: a field on an existing resource is preferred when it is sufficient.
+
+Every feature must make one of these better: observation and discovery, the fidelity and governance
+of mock assets, the safety of routing between live and mock destinations, isolated tests and load
+tests, or the deployment and operation of the mesh. A mesh feature that does none of these is out of
+scope.
+
+**Safety rules:**
+
+- In mock mode, an HTTP or gRPC call that the mocks do not match must never reach a real
+  dependency silently. A miss gives an explicit, observable answer. A live passthrough is an
+  explicit, narrow policy. Today, opaque TCP still goes to the real destination, and the spec's
+  fallback answer differs from this rule: the gap analysis (#598) lists both.
+- A controller outage or a sidecar restart must never change a workload from mock to live.
 
 ## What is delivered
 
@@ -42,18 +69,22 @@ journey (below).
 
 ## Now
 
-1. **The SRE journey.** Run the full journey on a demo application:
+1. **Trust the mock and mesh contract (gap analysis first).** Compare what is built with the
+   maintainer's backlog of 2026-11-28 (#598): the traffic state model, the mock asset lifecycle, the
+   behaviour on a mock miss, the failure modes, the threat model and the data inventory. Each real
+   gap becomes a small issue.
+2. **The SRE journey.** Run the full journey on a demo application:
    1. install mimic;
    2. discover the application in production (mode `none`, then `discovery`);
    3. read its APIs and its external services in the UI;
    4. export the OpenAPI description;
-   5. mock the external services.
+   5. mock the external services, and prove that the real dependency is not called.
 
    Each gap becomes an issue.
-2. **gRPC field names** from server reflection (#462).
-3. **Autoscaling on the admission contract** with KEDA (#455), to merge from 2026-11-30, when
-   its pinned KEDA release leaves the cooldown.
-4. **The GatewayClass and Gateway reconciler** (#456), to finish. The gateway data plane (#457, #458)
+3. **gRPC field names** from server reflection (#462).
+4. **Autoscaling on the admission contract** with KEDA (#455), to merge after its pinned KEDA
+   release leaves the cooldown.
+5. **The GatewayClass and Gateway reconciler** (#456), to finish. The gateway data plane (#457, #458)
    is parked.
 
 ## Next
@@ -64,10 +95,19 @@ journey (below).
 
 ## Later (roadmap, not scheduled)
 
-- Many clusters and many clouds in one mesh.
-- SaaS, serverless and black-box infrastructure between our services, as members of the mesh.
-- A security guard on the traffic the mesh sees. A first version with deterministic pattern rules is
-  in #581. The Laya model was measured and is not usable on CPU (#580).
+In this order, unless the maintainer changes it:
+
+1. VM integration: the sidecar on virtual machines (#586).
+2. A local mode with docker-compose for developers (#585).
+3. Many clusters and many clouds in one mesh.
+4. SaaS, serverless and black-box infrastructure between our services, as members of the mesh.
+5. A security guard on the traffic the mesh sees. A first version with deterministic pattern rules
+   is in #581. The Laya model was measured and is not usable on CPU (#580).
+
+**Not goals now:** replacing Istio, Linkerd or Envoy; a general gateway for every protocol;
+perfect automatic anonymisation of personal data; a full environment simulation from stateless
+replay; mTLS or zero-trust claims before workload identity is enforced; a new database or broker
+without a measured need.
 
 ## How we work
 

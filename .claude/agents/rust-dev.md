@@ -29,7 +29,7 @@ you are about to change. Nothing else. If the step spec and the code disagree, s
    `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`.
    A timing test that fails once: rerun it alone before concluding.
 5. Commit `feat|fix: <what> (<ids>)`, push. Commit messages end with
-   `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+   the `Co-Authored-By` trailer of the model you run on (.claude/skills/deliver-feature/references/policy.md).
 6. Report in at most 10 lines: criteria covered, files changed, check results, anything you
    could not do.
 
@@ -47,7 +47,7 @@ you are about to change. Nothing else. If the step spec and the code disagree, s
 - Never wait in a loop on `pgrep -f <pattern>`: it matches the waiting shell's own command line and
   never ends. Run the work in the foreground, or chain the steps in one command. Leave no
   background loop, container or cluster behind when you report.
-- Never push to `main`, never force-push a branch under review.
+- Never push to `main`, never force-push any branch (the hook blocks both).
 - Chain each commit to the edit and the checks that produce it (`edit && checks && git commit`):
   a commit after a failed edit ships half a change.
 
