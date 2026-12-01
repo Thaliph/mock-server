@@ -196,57 +196,120 @@ pub struct HeldRequest {
 /// syntax, framing); the bytes after its blank line are not read. A relay that holds a head
 /// and answers it itself decides from this where the request ends.
 pub fn held_request(held: &[u8]) -> HeldRequest {
-    let mut scanner = HeadScanner::new(Kind::Request);
-    let (end, scan) = scanner.feed(held);
-    let no_fields = || collect_fields(std::iter::empty());
-    match scan {
-        Scan::Done => {
-            let mut lines = scanner.lines();
-            let start = lines.next().unwrap_or_default();
-            let fields = collect_fields(lines);
-            let head = request_head(start, &fields);
-            let body = head
-                .as_ref()
-                .and_then(|head| fields.framing(true, head.version).ok())
-                .and_then(|framing| match framing {
-                    Framing::Length(n) if n > 0 => Some(RequestBody::Length(n)),
-                    Framing::Length(_) | Framing::None => Some(RequestBody::None),
-                    Framing::Chunked => Some(RequestBody::Chunked),
-                    // Never a request's.
-                    Framing::UntilClose => None,
-                });
-            let framing = body.map(|body| RequestFraming {
-                end,
-                body,
-                close: fields.connection_close,
-                expect: fields.expect,
-            });
-            HeldRequest {
-                state: HeadState::Whole(end),
-                head,
-                framing,
-            }
-        }
-        // As the codec names an unframed head: its first line, no field.
-        Scan::Unframed(_) => HeldRequest {
-            state: HeadState::Unframed,
-            head: scanner
-                .lines()
-                .next()
-                .and_then(|line| request_head(line, &no_fields())),
-            framing: None,
-        },
-        // Only a request line read whole (its line end seen) is one.
-        Scan::More => HeldRequest {
+    let mut scan = HeldScan::new();
+    scan.feed(held);
+    scan.request()
+}
+
+/// [`held_request`] for a head that comes in several reads (spec ADM-35): each
+/// [`HeldScan::feed`] reads only the bytes added since the one before, so a head costs its
+/// size once, however small its reads are. One scan reads one head.
+#[derive(Debug)]
+pub struct HeldScan {
+    scanner: HeadScanner,
+    /// Bytes at the start of the held ones that the scanner has read.
+    fed: usize,
+    state: HeadState,
+    /// Bytes the scan read: each byte fed, and the head again when [`HeldScan::request`] reads
+    /// its lines.
+    read: usize,
+}
+
+impl Default for HeldScan {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HeldScan {
+    pub fn new() -> Self {
+        Self {
+            scanner: HeadScanner::new(Kind::Request),
+            fed: 0,
             state: HeadState::Open,
-            head: scanner
-                .raw()
-                .contains(&b'\n')
-                .then(|| scanner.lines().next())
-                .flatten()
-                .and_then(|line| request_head(line, &no_fields())),
-            framing: None,
-        },
+            read: 0,
+        }
+    }
+
+    /// Reads the bytes of `held` after those of the earlier calls, which must be its start
+    /// (bytes held only grow while their head is open). A whole or unframed head stays so.
+    pub fn feed(&mut self, held: &[u8]) -> HeadState {
+        if self.state != HeadState::Open {
+            return self.state;
+        }
+        // Each read starts again from the first byte (#602, red).
+        self.scanner = HeadScanner::new(Kind::Request);
+        self.fed = 0;
+        let (used, scan) = self.scanner.feed(held);
+        self.read += used;
+        self.fed += used;
+        self.state = match scan {
+            Scan::Done => HeadState::Whole(self.fed),
+            Scan::Unframed(_) => HeadState::Unframed,
+            Scan::More => HeadState::Open,
+        };
+        self.state
+    }
+
+    /// Bytes read so far, for the work bound of ADM-35.
+    pub fn bytes_read(&self) -> usize {
+        self.read
+    }
+
+    /// What the bytes fed so far say of the head (see [`HeldRequest`]).
+    pub fn request(&mut self) -> HeldRequest {
+        let scanner = &self.scanner;
+        self.read += scanner.raw().len();
+        let no_fields = || collect_fields(std::iter::empty());
+        match self.state {
+            HeadState::Whole(end) => {
+                let mut lines = scanner.lines();
+                let start = lines.next().unwrap_or_default();
+                let fields = collect_fields(lines);
+                let head = request_head(start, &fields);
+                let body = head
+                    .as_ref()
+                    .and_then(|head| fields.framing(true, head.version).ok())
+                    .and_then(|framing| match framing {
+                        Framing::Length(n) if n > 0 => Some(RequestBody::Length(n)),
+                        Framing::Length(_) | Framing::None => Some(RequestBody::None),
+                        Framing::Chunked => Some(RequestBody::Chunked),
+                        // Never a request's.
+                        Framing::UntilClose => None,
+                    });
+                let framing = body.map(|body| RequestFraming {
+                    end,
+                    body,
+                    close: fields.connection_close,
+                    expect: fields.expect,
+                });
+                HeldRequest {
+                    state: self.state,
+                    head,
+                    framing,
+                }
+            }
+            // As the codec names an unframed head: its first line, no field.
+            HeadState::Unframed => HeldRequest {
+                state: self.state,
+                head: scanner
+                    .lines()
+                    .next()
+                    .and_then(|line| request_head(line, &no_fields())),
+                framing: None,
+            },
+            // Only a request line read whole (its line end seen) is one.
+            HeadState::Open => HeldRequest {
+                state: self.state,
+                head: scanner
+                    .raw()
+                    .contains(&b'\n')
+                    .then(|| scanner.lines().next())
+                    .flatten()
+                    .and_then(|line| request_head(line, &no_fields())),
+                framing: None,
+            },
+        }
     }
 }
 
