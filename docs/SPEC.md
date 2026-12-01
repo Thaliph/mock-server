@@ -177,14 +177,14 @@ Until #608, each workload is `relay`.
 | 2 | `yes` | any | any | `udp` | `—` | any | any | `live` | INJ-14 | — |
 | 3 | `yes` | any | any | `udp-443` | `—` | any | any | `closed` | INJ-14 | — |
 | 4 | `yes` | `none`, `discovery` | any | `http`, `tls-http`, `tls-other`, `tls-passed`, `tcp`, `silent` | any | any | any | `live` | NON-03, NON-04, PRX-03, PRX-05, TLS-17, TLS-18, TSM-03 | — |
-| 5 | `yes` | `mock` | `yes` | `http`, `tls-http`, `tls-other`, `tls-passed`, `tcp`, `silent` | any | any | any | `live` | MCK-14, MSH-62, TSM-03 | #608 checks it with `refuse` (MTC-04). |
+| 5 | `yes` | `mock` | `yes` | `http`, `tls-http`, `tls-other`, `tls-passed`, `tcp`, `silent` | any | any | any | `live` | MCK-14, MSH-62, TSM-03 | #608 checks it with `refuse`. |
 | 6 | `yes` | `mock` | `no` | `http`, `tls-http` | `exact` | any | any | `mocked` | MCK-11, MCK-12, MCK-13, TSM-03 | — |
-| 7 | `yes` | `mock` | `no` | `http`, `tls-http` | `endpoint`, `fallback` | `lenient` | any | `mocked` | MCK-03, TSM-03 | #607 makes `lenient` an option, not the default (MSX-02). |
-| 8 | `yes` | `mock` | `no` | `http`, `tls-http` | `endpoint`, `fallback` | `strict` | any | `miss` | MSX-01 | #607 adds `strict`, the default (MSX-04). |
+| 7 | `yes` | `mock` | `no` | `http`, `tls-http` | `endpoint`, `fallback` | `lenient` | any | `mocked` | MCK-03, TSM-03 | #607 makes `lenient` an option, not the default. |
+| 8 | `yes` | `mock` | `no` | `http`, `tls-http` | `endpoint`, `fallback` | `strict` | any | `miss` | #607 | #607 adds `strict`, the default. |
 | 9 | `yes` | `mock` | `no` | `http`, `tls-http` | `miss` | any | any | `miss` | MCK-11, MCK-12, MSH-65, TSM-03 | — |
 | 10 | `yes` | `mock` | `no` | `tls-other`, `tls-passed` | `—` | any | any | `closed` | MCK-13, TSM-03 | — |
-| 11 | `yes` | `mock` | `no` | `tcp`, `silent` | `—` | any | `relay` | `relayed` | MCK-14, TSM-03 | #608 counts, logs and lists each relayed destination (MTC-05). |
-| 12 | `yes` | `mock` | `no` | `tcp`, `silent` | `—` | any | `refuse` | `closed` | MTC-02, MTC-03 | #608 adds `refuse`. |
+| 11 | `yes` | `mock` | `no` | `tcp`, `silent` | `—` | any | `relay` | `relayed` | MCK-14, TSM-03 | #608 counts, logs and lists each relayed destination. |
+| 12 | `yes` | `mock` | `no` | `tcp`, `silent` | `—` | any | `refuse` | `closed` | #608 | #608 adds `refuse`. |
 <!-- tsm-table:end -->
 
 The mesh switches are not a column, because no state depends on them. The switches are the
@@ -3790,7 +3790,8 @@ random numbers it hands to the draw.
   sidecar round a written factor to the nearest hundredth, halves up). The snapshot is pulled and refreshed in both
   modes; an empty snapshot in mock answers every request `599`.
 - **Connections in mock.** The sidecar does not connect to the destination before it knows
-  what the connection is. §3.1 gives the resulting state of each request and connection. It waits for the client's first bytes (detection of §4.1):
+  what the connection is. §3.1 gives the resulting state of each request and connection. The
+  sidecar waits for the client's first bytes (detection of §4.1):
   - an HTTP/1.x request line or the HTTP/2 preface: a **mocked connection**, served by the
     sidecar itself, with no connection to the destination, unless the target authority of its
     first request matches `MIMIC_MOCK_PASSTHROUGH` (below);
@@ -7083,8 +7084,6 @@ The decisions of #598 apply:
   `lenient`.
 - Opaque TCP in `mock` is `relay` by default, and visible (#608). The table has rows for `relay`
   and `refuse`.
-
-Mesh traffic management beyond the milestones of the design is v2.
 
 | ID | Criterion |
 |---|---|

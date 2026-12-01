@@ -6,6 +6,19 @@ const SPEC: &str = include_str!("../../../../docs/SPEC.md");
 const BEGIN: &str = "<!-- tsm-table:begin -->";
 const END: &str = "<!-- tsm-table:end -->";
 
+const COLUMNS: [&str; 11] = [
+    "Row",
+    "Sidecar",
+    "Mode",
+    "Passthrough",
+    "Traffic",
+    "Request",
+    "Match",
+    "TCP",
+    "State",
+    "Criteria",
+    "Later",
+];
 const SIDECARS: [&str; 2] = ["yes", "no"];
 const MODES: [&str; 3] = ["none", "discovery", "mock"];
 const PASSTHROUGHS: [&str; 2] = ["yes", "no"];
@@ -56,7 +69,11 @@ fn parse(spec: &str) -> Result<Vec<Row>, String> {
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty());
-    lines.next().ok_or("no header")?;
+    let header = lines.next().ok_or("no header")?;
+    let columns: Vec<&str> = header.trim_matches('|').split('|').map(str::trim).collect();
+    if columns != COLUMNS {
+        return Err(format!("the header is {columns:?}, expected {COLUMNS:?}"));
+    }
     lines.next().ok_or("no separator")?;
     let mut rows = Vec::new();
     for line in lines {
@@ -321,4 +338,11 @@ fn tsm_02_overlapping_rows_are_reported_with_their_numbers() {
         .map(|r| r.number)
         .collect();
     assert_eq!(numbers, [5, 13]);
+}
+
+#[test]
+fn tsm_02_a_header_with_swapped_columns_fails() {
+    let bad = SPEC.replacen("| Sidecar | Mode |", "| Mode | Sidecar |", 1);
+    let err = parse(&bad).err().expect("swapped columns fail");
+    assert!(err.contains("the header is"), "{err}");
 }

@@ -187,6 +187,10 @@ struct Seen {
 
 fn classify(seen: &Seen) -> State {
     if seen.accepted > 0 {
+        assert_eq!(
+            seen.accepted, 1,
+            "the destination accepts one connection for one client connection"
+        );
         assert!(
             seen.delivered,
             "the destination was reached, bytes not delivered"
@@ -799,36 +803,39 @@ async fn raw_seen(rig: &Rig, wire: Wire) -> Seen {
     }
 }
 
+/// `tls-other`, an alert from the client (`client_rejected`): a client that trusts another
+/// root rejects the leaf of the mock.
+async fn drive_tls_client_rejected(o: &Outbound) -> Seen {
+    let (ca, _) = ca_state();
+    let rig = tls_rig(o, "", Some(ca), None).await;
+    let (_, wrong_root) = ca_state();
+    assert!(tls_client(rig.addr, &wrong_root).await.is_err());
+    let seen = raw_seen(
+        &rig,
+        Wire {
+            delivered: false,
+            closed: true,
+        },
+    )
+    .await;
+    let line = closed_line(&rig).await.expect("a connection line");
+    assert_eq!(line["interception"], "client_rejected", "{line}");
+    seen
+}
+
 /// `tls-passed`: a ClientHello that §5 passes through, for this reason. The client sends the
 /// hello and waits for the destination to hold it, or for the close.
 async fn drive_tls_passed(o: &Outbound, reason: Reason) -> Seen {
-    let (ca, root) = ca_state();
+    let (ca, _) = ca_state();
     let (exclude, ca) = match reason {
         Reason::Excluded => ("users.test", Some(ca)),
         Reason::NoCa => ("", None),
-        Reason::Unsupported | Reason::ModeNone | Reason::ClientRejected => ("", Some(ca)),
-        Reason::UpstreamUntrusted | Reason::ClientCertRequested => {
+        Reason::Unsupported | Reason::ModeNone => ("", Some(ca)),
+        Reason::UpstreamUntrusted | Reason::ClientCertRequested | Reason::ClientRejected => {
             panic!("{reason:?} is not driven here")
         }
     };
     let rig = tls_rig(o, exclude, ca, None).await;
-    if reason == Reason::ClientRejected {
-        // A client that trusts another root rejects the leaf.
-        let (_, wrong_root) = ca_state();
-        assert!(tls_client(rig.addr, &wrong_root).await.is_err());
-        let _ = root;
-        let seen = raw_seen(
-            &rig,
-            Wire {
-                delivered: false,
-                closed: true,
-            },
-        )
-        .await;
-        let line = closed_line(&rig).await.expect("a connection line");
-        assert_eq!(line["interception"], "client_rejected", "{line}");
-        return seen;
-    }
     let client_hello = hello("users.test");
     let mut tcp = TcpStream::connect(rig.addr).await.unwrap();
     tcp.write_all(&client_hello).await.unwrap();
@@ -873,6 +880,8 @@ async fn tsm_03_tls_other_rows_agree_with_the_state_function() {
         let o = outbound(mode, false, false, Traffic::TlsOther);
         agree(&o, &drive_tls_other(&o).await, &mut states).await;
     }
+    let o = outbound(Mode::Mock, false, false, Traffic::TlsOther);
+    agree(&o, &drive_tls_client_rejected(&o).await, &mut states).await;
     assert_eq!(states, BTreeSet::from(["live", "closed"]));
 }
 
@@ -884,7 +893,6 @@ async fn tsm_03_tls_passed_rows_agree_with_the_state_function() {
     for mode in [Mode::Discovery, Mode::Mock] {
         cases.extend(reasons.iter().map(|r| (mode, false, *r)));
     }
-    cases.push((Mode::Mock, false, Reason::ClientRejected));
     // Behind a passthrough entry the hello goes through as it is (row 5).
     cases.push((Mode::Mock, true, Reason::NoCa));
     cases.push((Mode::Mock, true, Reason::Unsupported));
@@ -938,7 +946,7 @@ async fn tsm_03_tcp_and_silent_rows_agree_with_the_state_function() {
     for traffic in [Traffic::Tcp, Traffic::Silent] {
         // Not driven: `mock` with a passthrough IP entry (row 5). The connection reaches the
         // destination as in `discovery`, but the sidecar counts it as `tunnel`, not
-        // `passthrough` (see the report of #605).
+        // `passthrough` (#608 decides whether the code or the spec changes).
         for mode in [Mode::None, Mode::Discovery, Mode::Mock] {
             let o = outbound(mode, false, false, traffic);
             agree(&o, &drive_tcp(&o).await, &mut states).await;
