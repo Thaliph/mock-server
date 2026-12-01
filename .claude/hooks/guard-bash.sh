@@ -28,4 +28,16 @@ grep -Eq 'kind[[:space:]]+delete[[:space:]]+cluster.*(--name|-n)[[:space:]=]+mim
   && block "deleting the maintainer's kind cluster mimic-e2e"
 grep -Eq 'kind[[:space:]]+delete[[:space:]]+clusters' <<<"$cmd" \
   && block "deleting all kind clusters"
+# The e2e scripts default to the maintainer's cluster mimic-e2e: an agent must name its own cluster.
+while IFS= read -r seg; do
+  # Only a run counts: the command word, after VAR=value words, `timeout N`, `cd x` is gone,
+  # and an optional `bash`/`sh`, is the script. `bash -n`, `shellcheck`, `grep` do not count.
+  run=$(sed -E 's/^[[:space:]]*//; s/^([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*//; s/^timeout[[:space:]]+[^[:space:]]+[[:space:]]+//; s/^([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*//; s/^(bash|sh)[[:space:]]+//' <<<"$seg")
+  grep -Eq '^([^[:space:]]*/)?scripts/e2e(-load)?\.sh([[:space:]]|$)' <<<"$run" || continue
+  grep -Eq '(^|[[:space:]])CLUSTER=' <<<"$seg" || block "scripts/e2e*.sh without CLUSTER= (use CLUSTER=mimic-e2e2)"
+  grep -Eq '(^|[[:space:]])CLUSTER=mimic-e2e([[:space:]]|$)' <<<"$seg" && block "scripts/e2e*.sh on the maintainer's cluster mimic-e2e"
+done < <(sed -E 's/(&&|\|\||;|\|)/\n/g' <<<"$cmd")
+# Release tags need the maintainer's go (policy.md).
+grep -Eq '(^|[[:space:]])git([[:space:]]+-[Cc][[:space:]]+[^[:space:]]+)*[[:space:]]+push\b.*([[:space:]]|refs/tags/)v[0-9]' <<<"$cmd" \
+  && block "pushing a release tag (needs the maintainer's go)"
 exit 0

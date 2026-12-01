@@ -106,7 +106,8 @@ commit range. Its `[high]` and `[medium]` findings are fixed before the next mil
     machine: the Dockerfile's cargo cache mount is shared. Agents never run either; the main
     session runs them serially. A build failing with "unresolved import" of a committed module
     means a polluted cache: `docker builder prune -f --filter type=exec.cachemount`.
-  - agents and the main session run e2e with `CLUSTER=mimic-e2e2`; the default `mimic-e2e` is the
+  - agents and the main session run `scripts/e2e.sh` and `scripts/e2e-load.sh` with
+    `CLUSTER=mimic-e2e2` (the hook refuses a call without `CLUSTER=`); the default `mimic-e2e` is the
     maintainer's own cluster and is never deleted (hook). After a machine reboot the kept
     `mimic-e2e2` cluster is stale: `kind delete cluster --name mimic-e2e2` before the first run.
 - Background waits: never `pgrep -f <cmd>` (it matches itself); chain the steps in one command
