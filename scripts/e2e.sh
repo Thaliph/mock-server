@@ -4702,7 +4702,12 @@ echo "msh_87: calls were answered with both controller replicas away, and none f
 # rty_metric_sum <namespace> <pod> <series> [fragment]: the sum of the series of the pod's sidecar whose labels hold the
 # fragment (any, by default); 0 when there is none.
 rty_metric_sum() {
-  sidecar_metrics "$1" "$2" | awk -v n="$3" -v f="${4:-}" 'f == "" { f = "}" } index($0, n "{") == 1 && index($0, f) > 0 { s += $NF } END { print s + 0 }'
+  # A series without labels is printed `name value` (prometheus-client 0.26), with labels `name{...} value`.
+  # An empty scrape (a port-forward that failed under load, #515) is retried, never read as 0.
+  local text i
+  for i in 1 2 3; do text=$(sidecar_metrics "$1" "$2"); [[ -n $text ]] && break; sleep 2; done
+  [[ -n $text ]] || fail "rty_metric_sum: the metrics of $1/$2 stayed empty"
+  printf '%s\n' "$text" | awk -v n="$3" -v f="${4:-}" '(index($0, n "{") == 1 || index($0, n " ") == 1) && (f == "" || index($0, f) > 0) { s += $NF } END { print s + 0 }'
 }
 # rty_metric <namespace> <pod> <series>: the value of a series without labels, empty when absent.
 rty_metric() { sidecar_metrics "$1" "$2" | awk -v n="$3" '!found && index($0, n " ") == 1 { print $2; found = 1 }'; }
