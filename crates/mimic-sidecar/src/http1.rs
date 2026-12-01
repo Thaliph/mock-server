@@ -578,6 +578,8 @@ impl<F: FnMut(Event)> Relay<F> {
                         }
                     };
                     let request = scan.request();
+                    // Its copy of the head is not kept while the head waits for its turn.
+                    drop(scan);
                     let (whole, unjudged) = match verdict {
                         HeldHead::Whole { end, marked } => (Some((end, marked)), false),
                         _ => (None, true),
@@ -952,7 +954,8 @@ impl<F: FnMut(Event)> Relay<F> {
                         // head cannot be judged, so nothing of it is relayed.
                         return Err(self.unframed_close());
                     }
-                    Head::Open if held.len() - blanks < HEAD_LIMIT => {
+                    // Blank lines count in the 64 KiB: the codec skips them without end.
+                    Head::Open if blanks < HEAD_LIMIT && held.len() - blanks < HEAD_LIMIT => {
                         // A head that stalls is released after the stall when only a load
                         // marker is at stake; a stripped one is never written in part.
                         let stall = self
@@ -1571,6 +1574,86 @@ mod tests {
                     first
                 };
                 assert_eq!((got, scan.request()), expected, "{head:?} cut at {cut}");
+            }
+        }
+    }
+
+    /// The ends of the reads that cut `len` bytes at `cuts` (each a position, any order), the
+    /// last one `len`.
+    fn read_ends(len: usize, cuts: &[u16]) -> Vec<usize> {
+        let mut ends: Vec<usize> = cuts
+            .iter()
+            .map(|&cut| usize::from(cut) % (len + 1))
+            .chain([len])
+            .collect();
+        ends.sort_unstable();
+        ends.dedup();
+        ends
+    }
+
+    /// `held_head` fed the bytes in the reads that end at `ends`, as the client pump feeds it:
+    /// it stops at the first verdict that is not open.
+    fn held_in_reads(held: &[u8], ends: &[usize]) -> (HeldHead, HeldRequest) {
+        let mut scan = HeldScan::new();
+        let mut verdict = HeldHead::Open;
+        for &end in ends {
+            verdict = held_head(&mut scan, &held[..end]);
+            if verdict != HeldHead::Open {
+                break;
+            }
+        }
+        (verdict, scan.request())
+    }
+
+    /// `ResponseScan` fed the bytes in the reads that end at `ends`, as the server pump feeds
+    /// it, with its blank bytes at the last read.
+    fn response_in_reads(held: &[u8], ends: &[usize]) -> (Head, usize) {
+        let mut scan = ResponseScan::default();
+        let mut head = Head::Open;
+        for &end in ends {
+            head = scan.feed(&held[..end]);
+            if head != Head::Open {
+                break;
+            }
+        }
+        (head, scan.blanks())
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(5_000))]
+
+        #[test]
+        fn adm_35_any_reads_of_a_request_head_give_the_verdict_of_one_read(
+            held in "(\r?\n){0,2}(GET|POST) /[a-z]{0,3} HTTP/1\\.[01]\r?\n\
+                     ((Content-Length|Connection|Mimic-Load-Run|Host|X-A)[ :]{1,2}[ -~\t]{0,8}\r?\n\
+                     |[ \t][a-z]{0,3}\r?\n){0,5}(\r?\n)?[ -~\r\n]{0,12}",
+            bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..200),
+            cuts in proptest::collection::vec(proptest::prelude::any::<u16>(), 0..12),
+        ) {
+            for held in [held.as_bytes(), &bytes[..]] {
+                let one = held_in_reads(held, &[held.len()]);
+                proptest::prop_assert_eq!(&one.0, &verdict(held));
+                proptest::prop_assert_eq!(&one.1, &held_request_of(held));
+                let reads = held_in_reads(held, &read_ends(held.len(), &cuts));
+                proptest::prop_assert_eq!(reads, one);
+            }
+        }
+
+        #[test]
+        fn adm_35_any_reads_of_a_response_head_give_the_verdict_of_one_read(
+            held in "(\r?\n){0,3}\r?(HTTP/1\\.1 [0-9x]{3}( [ -~]{0,5})?\r?\n)?\
+                     ([A-Za-z-]{1,6}: [ -~]{0,6}\r?\n){0,4}(\r?\n)?[ -~\r\n]{0,10}",
+            bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..200),
+            cuts in proptest::collection::vec(proptest::prelude::any::<u16>(), 0..12),
+        ) {
+            for held in [held.as_bytes(), &bytes[..]] {
+                let one = response_in_reads(held, &[held.len()]);
+                let reads = response_in_reads(held, &read_ends(held.len(), &cuts));
+                proptest::prop_assert_eq!(&reads.0, &one.0);
+                if one.0 == Head::Open {
+                    proptest::prop_assert_eq!(reads.1, one.1);
+                    proptest::prop_assert_eq!(one.1, leading_blanks(held));
+                }
             }
         }
     }
