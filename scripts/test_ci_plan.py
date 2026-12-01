@@ -209,7 +209,12 @@ class Fnd10Classification(unittest.TestCase):
         self.assertFalse(run(["crates/mimic-core/src/mesh_extra.rs"])["gate_fuzz_discovery"])
 
     def test_adm_36_refusal_readers_run_the_held_request_fuzz_job(self):
-        for path in ("crates/mimic-core/src/mesh/refusal.rs", "crates/mimic-core/src/load/answer.rs"):
+        for path in (
+            "crates/mimic-core/src/mesh/refusal.rs",
+            "crates/mimic-core/src/mesh/reason.rs",
+            "crates/mimic-core/src/load/answer.rs",
+            "crates/mimic-core/src/load/summary.rs",
+        ):
             self.assertTrue(run([path])["gate_fuzz_http1"], path)
         self.assertFalse(run(["crates/mimic-core/src/mesh/view.rs"])["gate_fuzz_http1"])
         self.assertFalse(run(["crates/mimic-core/src/load/answer_tests.rs"])["gate_fuzz_http1"])

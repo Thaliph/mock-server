@@ -140,7 +140,9 @@ CODEC_FILES = frozenset(
     {
         "crates/mimic-core/src/proxy.rs",
         "crates/mimic-core/src/mesh/refusal.rs",
+        "crates/mimic-core/src/mesh/reason.rs",
         "crates/mimic-core/src/load/answer.rs",
+        "crates/mimic-core/src/load/summary.rs",
         "Cargo.toml",
         "Cargo.lock",
     }

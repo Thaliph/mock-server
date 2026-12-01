@@ -8,7 +8,8 @@
 //! 1. `held_request` never panics;
 //! 2. a `framing` with no body or `Length(n)` ends the request where the codec ends it: a codec
 //!    that reads one request at a time, fed the head, `n` body bytes and a next request, uses
-//!    exactly `end + n` bytes in its first call, ends the request and reports no `Unframed`;
+//!    exactly `end + n` bytes in its first call, ends the request and reports no `Unframed`.
+//!    Over 1 MiB, the head and 1 MiB of body: all used, the request not ended, no `Unframed`;
 //! 3. `held_request` gives a `framing` exactly when the codec frames the head;
 //! 4. a `HeldScan` fed the input in reads of any sizes says what `held_request` says.
 //!
@@ -27,7 +28,7 @@ use mimic_core::proxy::http1::{Codec, Event, HeadState, HeldScan, RequestBody, h
 
 /// The request after the refused one, as a kept connection gets it.
 const NEXT: &[u8] = b"GET / HTTP/1.1\r\n\r\n";
-/// Most body bytes property 2 is checked with.
+/// Most body bytes property 2 sends.
 const BODY_LIMIT: u64 = 1 << 20;
 const POD: &str = "p-1";
 
@@ -57,17 +58,21 @@ fn check_head(input: &[u8], mut seed: u8) {
             RequestBody::Length(n) => Some(n),
             RequestBody::Chunked => None,
         };
-        if let Some(n) = n.filter(|&n| n <= BODY_LIMIT) {
-            let n = usize::try_from(n).expect("at most 1 MiB");
+        if let Some(n) = n {
+            // A larger body is cut at 1 MiB: the request is then not over.
+            let sent = usize::try_from(n.min(BODY_LIMIT)).expect("at most 1 MiB");
             let mut wire = input[..framing.end].to_vec();
-            wire.resize(framing.end + n, b'x');
-            wire.extend_from_slice(NEXT);
+            wire.resize(framing.end + sent, b'x');
+            if n <= BODY_LIMIT {
+                wire.extend_from_slice(NEXT);
+            }
             let mut codec = Codec::new().one_request_at_a_time();
             let (used, events) = codec.client_bytes_limited(&wire);
-            assert_eq!(used, framing.end + n, "the request ends at end + n");
-            assert!(
+            assert_eq!(used, framing.end + sent, "the request uses end + n bytes");
+            assert_eq!(
                 events.iter().any(|e| matches!(e, Event::RequestEnd { .. })),
-                "the request ends"
+                n <= BODY_LIMIT,
+                "the request ends after n bytes"
             );
             assert!(
                 !events.iter().any(|e| matches!(e, Event::Unframed(_))),

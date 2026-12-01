@@ -9,7 +9,7 @@ name: ci
 #   chart ─────────────────────▲   (e2e-load runs with e2e)
 #   security (cargo deny, zizmor); supply chain (cooldown, vendored-ui, dependency-review, gitleaks, trivy-config, codeql)
 #   changes ──▶ fuzz (a matrix: HTTP/1 codec and held request head, spec PRX-28, ADM-36; its gate is the codec,
-#               mesh::refusal and load::answer paths)
+#               mesh::refusal, mesh::reason, load::answer and load::summary paths)
 #           └─▶ fuzz-discovery (a matrix: recorder, egress set, mock, load plan and gRPC codec, spec DSC-23, PUL-20, MCK-20, LDT-18, GRP-10, MSH-13, MSH-66, RTY-07; same rule for their own paths)
 # `ci-ok` sums them up; it is the only required check on main. It accepts a skipped job only when that
 # job's gate is off, and never a skipped job of the ungated ones (gitleaks, dependency-review).
@@ -540,8 +540,8 @@ jobs:
   # load modules, and the fuzz crate).
   fuzz:
     # PRX-28, ADM-36: one job per target (the codec, the held request head with the refusal readers):
-    # 60 s on a pull request that touches the codec, `mesh::refusal` or `load::answer`, 10 min on the
-    # weekly schedule. Skipped otherwise; `ci-ok` accepts that skip, as its gate is off, and sums the
+    # 60 s on a pull request that touches the codec, `mesh::refusal`, `mesh::reason`, `load::answer` or
+    # `load::summary`, 10 min on the weekly schedule. Skipped otherwise; `ci-ok` accepts that skip, as its gate is off, and sums the
     # matrix jobs up as one result.
     name: fuzz (${{ matrix.target }})
     needs: changes
