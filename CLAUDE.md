@@ -1,5 +1,6 @@
 # Instructions for Claude Code
 
+- The goal and the scope are in `docs/PRODUCT.md`: every feature must serve them.
 - The spec is the source of truth: `docs/SPEC.md`. Any change of behaviour goes into the spec
   first, then tests, then code.
 - Features are delivered with the `deliver-feature` skill and the agents in `.claude/agents/`
@@ -19,5 +20,6 @@
   `cargo test --workspace`; chart changes: `helm lint --strict deploy/helm/mimic`; workflow
   changes: `zizmor --offline .github/workflows`; image/chart/cluster changes: `scripts/e2e.sh`.
 - Never push to `main`; merge only on green CI (`ci-ok`) and an approving review.
-- English everywhere: code, comments, docs, commits, issues.
+- English everywhere: code, comments, docs, commits, issues. The spec, design notes, step specs
+  and wiki use Simplified Technical English (ASD-STE100 style): see `docs/WRITING.md`.
 - Free tier only: public repo, GitHub-hosted runners, GHCR.
