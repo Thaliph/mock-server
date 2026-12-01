@@ -25,7 +25,10 @@ spec sections it names. Do not read the whole repository.
 3. **Threat model**, in the same comment: untrusted inputs, secrets, privileges, what an attacker
    in the pod / in the namespace / on the network gains; each risk maps to a criterion or to
    an explicit accepted limit written in the spec.
-4. **Steps**: an ordered list of PR-sized steps (one behaviour each, under ~500 changed lines),
+4. **Risk**: name in the issue comment the security-review triggers of
+   `.claude/skills/deliver-feature/references/policy.md` that the feature hits, so the risky steps
+   get a security audit before merge.
+5. **Steps**: an ordered list of PR-sized steps (one behaviour each, under ~500 changed lines),
    each naming its criteria.
 
 ## Rules

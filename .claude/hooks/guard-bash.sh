@@ -10,19 +10,22 @@
 #     which checks ci-ok and a current APPROVE first;
 #   - deleting the maintainer's kind cluster `mimic-e2e` (agents use mimic-e2e2 and friends).
 set -uo pipefail
-cmd=$(jq -r '.tool_input.command // ""' 2>/dev/null) || exit 0
+command -v jq >/dev/null || { echo "blocked by .claude/hooks/guard-bash.sh: jq is missing" >&2; exit 2; }
+cmd=$(jq -r '.tool_input.command // ""')
 block() { echo "blocked by .claude/hooks/guard-bash.sh: $1" >&2; exit 2; }
 # Look at each shell word sequence; a quoted message that mentions a pattern is rare and tolerable.
 # Check each command of a chain on its own, so `git pull origin main && git push` is allowed.
 while IFS= read -r seg; do
-  grep -Eq '(^|[[:space:]])git([[:space:]]+-C[[:space:]]+[^[:space:]]+)?[[:space:]]+push\b' <<<"$seg" || continue
-  grep -Eq -- '(--force\b|--force-with-lease\b|[[:space:]]-f\b|[[:space:]]\+[^[:space:]]+|--delete\b|[[:space:]]:[^[:space:]]+)' <<<"$seg" \
-    && block "force push or remote deletion"
-  grep -Eq '[[:space:]](HEAD:)?(refs/heads/)?main([[:space:]]|$)' <<<"$seg" \
+  grep -Eq '(^|[[:space:]])git([[:space:]]+-[Cc][[:space:]]+[^[:space:]]+)*[[:space:]]+push\b' <<<"$seg" || continue
+  grep -Eq -- '(--force\b|--force-with-lease\b|--mirror\b|--all\b|--delete\b|[[:space:]]-[a-zA-Z]*[fd][a-zA-Z]*\b|[[:space:]]\+[^[:space:]]+|[[:space:]]:[^[:space:]]+)' <<<"$seg" \
+    && block "force push, mirror, all or remote deletion"
+  grep -Eq '[[:space:]]([^[:space:]]*:)?(refs/heads/)?main([[:space:]]|$)' <<<"$seg" \
     && block "push to main (open a pull request)"
 done < <(sed -E 's/(&&|\|\||;|\|)/\n/g' <<<"$cmd")
 grep -Eq '(^|[;&|[:space:]])gh[[:space:]]+pr[[:space:]]+merge\b' <<<"$cmd" \
   && block "gh pr merge (use .claude/skills/deliver-feature/ship.sh <pr>)"
-grep -Eq 'kind[[:space:]]+delete[[:space:]]+cluster.*--name[[:space:]=]+mimic-e2e([[:space:]]|$)' <<<"$cmd" \
+grep -Eq 'kind[[:space:]]+delete[[:space:]]+cluster.*(--name|-n)[[:space:]=]+mimic-e2e([[:space:]]|$)' <<<"$cmd" \
   && block "deleting the maintainer's kind cluster mimic-e2e"
+grep -Eq 'kind[[:space:]]+delete[[:space:]]+clusters' <<<"$cmd" \
+  && block "deleting all kind clusters"
 exit 0

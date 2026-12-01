@@ -46,8 +46,10 @@ scope.
 
 **Safety rules:**
 
-- In mock mode, a mock miss must never reach a real dependency silently. A miss gives an explicit,
-  observable answer. A live passthrough is an explicit, narrow policy.
+- In mock mode, an HTTP or gRPC call that the mocks do not match must never reach a real
+  dependency silently. A miss gives an explicit, observable answer. A live passthrough is an
+  explicit, narrow policy. Today, opaque TCP still goes to the real destination, and the spec's
+  fallback answer differs from this rule: the gap analysis (#598) lists both.
 - A controller outage or a sidecar restart must never change a workload from mock to live.
 
 ## What is delivered
