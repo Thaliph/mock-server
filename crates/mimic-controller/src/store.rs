@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mimic_core::discovery::report::{Direction, Limits, Report};
@@ -22,6 +22,8 @@ use prometheus_client::registry::{Registry, Unit};
 use redis::aio::MultiplexedConnection;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot};
+
+use crate::workloads::WorkloadCache;
 
 pub mod load;
 
@@ -499,6 +501,8 @@ pub struct Store {
     connection: AsyncMutex<Option<MultiplexedConnection>>,
     script: redis::Script,
     writers: Semaphore,
+    /// The cache of `MimicWorkload`s: the mode of a deployment decides what a write drops.
+    workloads: OnceLock<Arc<WorkloadCache>>,
     /// `:pulls` writes in flight (F10).
     pull_writes: Arc<Semaphore>,
     /// A deployment with a writer has an entry: the pushes waiting for its next write.
@@ -670,6 +674,7 @@ impl Store {
             connection: AsyncMutex::new(None),
             script: redis::Script::new(WRITE),
             writers: Semaphore::new(MAX_WRITERS),
+            workloads: OnceLock::new(),
             pull_writes: Arc::new(Semaphore::new(MAX_PULL_WRITES)),
             #[cfg(test)]
             stall_pulls: AtomicBool::new(false),
@@ -681,6 +686,12 @@ impl Store {
             #[cfg(test)]
             intruder: Mutex::new(None),
         })
+    }
+
+    /// The `MimicWorkload` cache the writes read the effective mode from (spec §7.3, "Retention
+    /// in mock"). Set once.
+    pub fn set_workloads(&self, workloads: Arc<WorkloadCache>) {
+        let _ = self.workloads.set(workloads);
     }
 
     /// The store limits (the push check uses `max_authorities` too).
@@ -1560,7 +1571,12 @@ impl Store {
             return Ok(Attempt::Done(outcomes));
         }
 
-        let expired = drop_expired(&mut report, today, self.config.ttl.as_secs() / DAY_SECS);
+        let expired = drop_expired(
+            &mut report,
+            today,
+            self.config.ttl.as_secs() / DAY_SECS,
+            &Direction::ALL,
+        );
         let unserialisable = |error: serde_json::Error| {
             tracing::error!(%error, namespace, deployment, "report not serialisable");
             StoreError::Unavailable
