@@ -819,7 +819,10 @@ async fn drive_tls_client_rejected(o: &Outbound) -> Seen {
     )
     .await;
     let line = closed_line(&rig).await.expect("a connection line");
-    assert_eq!(line["interception"], "client_rejected", "{line}");
+    assert_eq!(
+        line["interception"], "client_rejected",
+        "the connection line names the interception"
+    );
     seen
 }
 
