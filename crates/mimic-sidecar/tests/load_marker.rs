@@ -1448,3 +1448,47 @@ async fn adm_56_h2c_a_load_stream_refused_by_admission_counts_refused_admission(
     assert_eq!(held.header("x-mimic-load"), vec!["ok"]);
     assert_load_counts(&rig, 1, 1, "first answered");
 }
+
+/// An app that answers the first request with `blank` bytes of blank lines (`CRLF`) and then
+/// keeps its connection open without a byte more.
+async fn blank_app(blank: usize) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let Ok((mut s, _)) = listener.accept().await else {
+            return;
+        };
+        let mut pending = Vec::new();
+        if read_message(&mut s, &mut pending).await.is_none() {
+            return;
+        }
+        if s.write_all(&b"\r\n".repeat(blank / 2)).await.is_err() {
+            return;
+        }
+        // Open, silent: the read ends when the sidecar closes.
+        let _ = s.read(&mut [0u8; 1]).await;
+    });
+    addr
+}
+
+#[tokio::test]
+async fn adm_35_blank_lines_before_a_load_answer_are_not_held_past_64_kib() {
+    let root = root("deployment root");
+    let blank = 96 * 1024;
+    let rig = rig(&app_at(blank_app(blank).await), Mode::Mock, Some(&root)).await;
+    let mut c = TcpStream::connect(rig.addr).await.unwrap();
+    c.write_all(&get(Some(&valid(&root)))).await.unwrap();
+    // The answer holds no status line yet: the hold keeps at most 64 KiB of blank lines, and the
+    // codec skips the ones it releases. Without the bound, nothing comes before the 30 s stall.
+    let mut got = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while got.len() < 64 * 1024 {
+        match tokio::time::timeout_at(deadline, c.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => got.extend_from_slice(&buf[..n]),
+            other => panic!("{} bytes, then {other:?}", got.len()),
+        }
+    }
+    assert!(got.len() <= blank);
+    assert!(got.iter().all(|&b| b == b'\r' || b == b'\n'));
+}
