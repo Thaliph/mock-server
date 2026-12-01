@@ -8,7 +8,8 @@ name: ci
 #   lint ──▶ image ──▶ e2e        e2e waits for the image and the chart stage, not for the tests
 #   chart ─────────────────────▲   (e2e-load runs with e2e)
 #   security (cargo deny, zizmor); supply chain (cooldown, vendored-ui, dependency-review, gitleaks, trivy-config, codeql)
-#   changes ──▶ fuzz (HTTP/1 codec, spec PRX-28; its gate is the codec paths)
+#   changes ──▶ fuzz (a matrix: HTTP/1 codec and held request head, spec PRX-28, ADM-36; its gate is the codec,
+#               mesh::refusal and load::answer paths)
 #           └─▶ fuzz-discovery (a matrix: recorder, egress set, mock, load plan and gRPC codec, spec DSC-23, PUL-20, MCK-20, LDT-18, GRP-10, MSH-13, MSH-66, RTY-07; same rule for their own paths)
 # `ci-ok` sums them up; it is the only required check on main. It accepts a skipped job only when that
 # job's gate is off, and never a skipped job of the ungated ones (gitleaks, dependency-review).
@@ -534,19 +535,26 @@ jobs:
         env:
           SKIP_BUILD: "1"
 
-  # Path filters for the fuzz jobs (spec PRX-28, DSC-23, PUL-20, MCK-20, LDT-18): the gates come from
-  # scripts/ci_plan.py, which lists the paths of each target (the codec, the discovery, mock and load
-  # modules, and the fuzz crate).
+  # Path filters for the fuzz jobs (spec PRX-28, DSC-23, PUL-20, MCK-20, LDT-18, ADM-36): the gates come
+  # from scripts/ci_plan.py, which lists the paths of each target (the codec, the discovery, mock and
+  # load modules, and the fuzz crate).
   fuzz:
-    # PRX-28: 60 s on a pull request that touches the codec, 10 min on the weekly schedule.
-    # Skipped otherwise; `ci-ok` accepts that skip, as its gate is off.
-    name: fuzz (http1)
+    # PRX-28, ADM-36: one job per target (the codec, the held request head with the refusal readers):
+    # 60 s on a pull request that touches the codec, `mesh::refusal` or `load::answer`, 10 min on the
+    # weekly schedule. Skipped otherwise; `ci-ok` accepts that skip, as its gate is off, and sums the
+    # matrix jobs up as one result.
+    name: fuzz (${{ matrix.target }})
     needs: changes
     if: needs.changes.outputs.gate_fuzz_http1 == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [http1, held_request]
     env:
       FUZZ_SECONDS: ${{ github.event_name == 'schedule' && 600 || 60 }}
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -563,30 +571,30 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }} # zizmor: ignore[cache-poisoning] cache written from main only, nothing is published by this job
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: fuzz/corpus/http1
-          key: fuzz-corpus-http1-${{ github.run_id }}
-          restore-keys: fuzz-corpus-http1-
-      - name: Fuzz the HTTP/1 codec
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz the target
         working-directory: fuzz
         # cargo-fuzz defaults to the target it was built for; the prebuilt binary is musl, which
         # the address sanitizer cannot use.
         # The corpus directory is missing on a cold cache; libFuzzer requires it to exist.
         run: >
-          mkdir -p corpus/http1 &&
-          cargo +nightly-2026-10-24 fuzz run --target x86_64-unknown-linux-gnu http1
-          corpus/http1 seeds/http1 --
+          mkdir -p "corpus/$TARGET" &&
+          cargo +nightly-2026-10-24 fuzz run --target x86_64-unknown-linux-gnu "$TARGET"
+          "corpus/$TARGET" "seeds/$TARGET" --
           -max_total_time=$FUZZ_SECONDS -max_len=262144 -timeout=10 -dict=http1.dict
       # The corpus grows on the weekly run only; PR runs read it and never write it.
       - if: github.event_name == 'schedule'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: fuzz/corpus/http1
-          key: fuzz-corpus-http1-${{ github.run_id }}
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
       # PRX-28: the crashing input is kept for triage.
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fuzz-http1-artifacts
+          name: fuzz-${{ matrix.target }}-artifacts
           path: fuzz/artifacts/
           if-no-files-found: ignore
           retention-days: 14
