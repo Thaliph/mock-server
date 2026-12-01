@@ -349,11 +349,6 @@ struct ResponseScan {
 impl ResponseScan {
     /// Reads the bytes of `held` after those of the earlier calls, which must be its start.
     fn feed(&mut self, held: &[u8]) -> Head {
-        // Each read starts again from the first byte (#602, red).
-        *self = ResponseScan {
-            read: self.read,
-            ..ResponseScan::default()
-        };
         while let Some(n) = held
             .get(self.searched..)
             .and_then(|rest| rest.iter().position(|&b| b == b'\n'))

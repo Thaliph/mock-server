@@ -237,10 +237,7 @@ impl HeldScan {
         if self.state != HeadState::Open {
             return self.state;
         }
-        // Each read starts again from the first byte (#602, red).
-        self.scanner = HeadScanner::new(Kind::Request);
-        self.fed = 0;
-        let (used, scan) = self.scanner.feed(held);
+        let (used, scan) = self.scanner.feed(held.get(self.fed..).unwrap_or_default());
         self.read += used;
         self.fed += used;
         self.state = match scan {
