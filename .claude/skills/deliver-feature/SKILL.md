@@ -1,5 +1,6 @@
 ---
 name: deliver-feature
+disable-model-invocation: true
 description: Deliver one mimic feature (F1…F10 of docs/SPEC.md §12) end to end with the agent team - issue, architect criteria, test-first steps by rust-dev or ops, review, CI, merge. Use when the user asks to start, continue or deliver a feature, or invokes /deliver-feature <F#>.
 ---
 
@@ -26,6 +27,8 @@ agents run at the same time.
 
 Every feature must serve the goal in `docs/PRODUCT.md`: see the APIs of a workload, see its
 external services, mock them, safely in production. Check this before step 1.
+
+Briefs and reports follow the templates in `references/policy.md`.
 
 Do small mechanical things yourself instead of spawning an agent (a typo, a version bump, a
 one-line fix asked by a review): a spawn costs more than the fix.
@@ -76,7 +79,11 @@ large feature into PRs that each merge on their own.
    blocked, and the decisions the maintainer must make. Ping the maintainer only for a decision or a
    release.
 
-## 5. Milestone audit
+## 5. Security audits
+
+A risk-based audit runs before the merge of a high-risk PR (triggers in `references/policy.md`).
+
+### Milestone audit
 
 When the last PR of a milestone merges, brief `security-auditor` with the milestone issues and the
 commit range. Its `[high]` and `[medium]` findings are fixed before the next milestone starts;

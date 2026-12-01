@@ -27,7 +27,7 @@ issue (`gh issue view <n> --comments`) and only the files your brief names.
   your brief says so (the main session runs e2e serially; the `kind-e2e` skill explains how);
   otherwise report that the change needs an e2e run.
 - Commit `ci|build|chart: <what>`, ending with
-  `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`; push; never push to `main`.
+  the `Co-Authored-By` trailer of the model you run on (.claude/skills/deliver-feature/references/policy.md); push; never push to `main`.
 - Report in at most 8 lines: what changed, checks run and their result.
 - If the change needs a design decision your brief does not settle, stop and report.
 - Gate the push on the checks' exit status in one command (`checks && git push`), never after a

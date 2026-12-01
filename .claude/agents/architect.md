@@ -41,4 +41,4 @@ spec sections it names. Do not read the whole repository.
   style, `docs/WRITING.md`): one term for one thing, one statement per sentence, at most 20 words
   per instruction and 25 per description, active voice, "must" for a requirement.
 - English everywhere. Commit message: `spec: <feature> criteria` and end it with
-  `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+  the `Co-Authored-By` trailer of the model you run on (.claude/skills/deliver-feature/references/policy.md).

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Tests of guard-bash.sh: each case feeds a Bash tool call and checks allow (0) or block (2).
+set -uo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+fail=0
+check() { # expected-exit command
+  local got
+  jq -n --arg c "$2" '{tool_input:{command:$c}}' | "$here/guard-bash.sh" 2>/dev/null; got=$?
+  if [[ $got != "$1" ]]; then echo "FAIL want $1 got $got: $2"; fail=1; else echo "ok   $1 $2"; fi
+}
+check 2 'git push origin main'
+check 2 'git push origin HEAD:main'
+check 2 'cd x && git push -q origin main'
+check 2 'git push --force origin feat'
+check 2 'git push -f origin feat'
+check 2 'git push --force-with-lease'
+check 2 'git push origin +feat'
+check 2 'git push origin --delete feat'
+check 2 'git push origin :feat'
+check 2 'gh pr merge 12 --merge'
+check 2 'kind delete cluster --name mimic-e2e'
+check 0 'git push -q -u origin mesh/456-gateway'
+check 0 'git push origin HEAD:mesh/457-http'
+check 0 'git pull --no-rebase origin main && cargo test && git push'
+check 0 'bash .claude/skills/deliver-feature/ship.sh 583'
+check 0 'kind delete cluster --name mimic-e2e2'
+check 0 'gh pr view 12 --json state'
+check 0 'git log --oneline main'
+exit $fail
