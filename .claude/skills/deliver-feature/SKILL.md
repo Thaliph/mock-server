@@ -1,5 +1,6 @@
 ---
 name: deliver-feature
+disable-model-invocation: true
 description: Deliver one mimic feature (F1…F10 of docs/SPEC.md §12) end to end with the agent team - issue, architect criteria, test-first steps by rust-dev or ops, review, CI, merge. Use when the user asks to start, continue or deliver a feature, or invokes /deliver-feature <F#>.
 ---
 
@@ -18,7 +19,7 @@ criterion IDs. Never paste the conversation into a brief.
 | `code-critic` | Opus (high) | once per PR, before the reviewer, not per step |
 | `reviewer` | Opus (high) | each PR, one pass, plus delta re-reviews |
 | `ci-triage` | Haiku (low) | a failing CI run: diff, flake or infra |
-| `security-auditor` | Opus (high) | once per milestone, on `main`, after its last merge |
+| `security-auditor` | Opus (high) | once per milestone on `main`, and before the merge of a high-risk PR (triggers in `references/policy.md`) |
 
 Why (2026-11-28, maintainer review): the full chain on every step stalled delivery on the usage
 limits. Keep Opus for design, review and security; use Sonnet for the mechanical work. At most two
@@ -26,6 +27,8 @@ agents run at the same time.
 
 Every feature must serve the goal in `docs/PRODUCT.md`: see the APIs of a workload, see its
 external services, mock them, safely in production. Check this before step 1.
+
+Briefs and reports follow the templates in `references/policy.md`.
 
 Do small mechanical things yourself instead of spawning an agent (a typo, a version bump, a
 one-line fix asked by a review): a spawn costs more than the fix.
@@ -67,8 +70,8 @@ large feature into PRs that each merge on their own.
    Disagreement on a product point → ask the user. After any new commit or a merge of `main`,
    brief the reviewer for a delta re-review: the approval must be newer than the head.
 4. A red CI run → brief `ci-triage` with the run id instead of reading the logs yourself.
-5. Merge when `gh pr checks <n> --watch` is green **and** the last `mimic-review` marker is
-   `APPROVE`: `gh pr merge <n> --merge --delete-branch`. A failing e2e unrelated to the diff may
+5. Merge only with `bash .claude/skills/deliver-feature/ship.sh <n>`: it waits for a green `ci-ok`
+   and needs an `APPROVE` marker newer than the head (`gh pr merge` is blocked by the hook). A failing e2e unrelated to the diff may
    be re-run once (`gh run rerun <id> --failed`).
 6. Close the loop: tick the feature in the issue, update memory with the feature status, tell the
    user in a few lines (what works now, how to try it, what is next).
@@ -76,7 +79,11 @@ large feature into PRs that each merge on their own.
    blocked, and the decisions the maintainer must make. Ping the maintainer only for a decision or a
    release.
 
-## 5. Milestone audit
+## 5. Security audits
+
+A risk-based audit runs before the merge of a high-risk PR (triggers in `references/policy.md`).
+
+### Milestone audit
 
 When the last PR of a milestone merges, brief `security-auditor` with the milestone issues and the
 commit range. Its `[high]` and `[medium]` findings are fixed before the next milestone starts;
@@ -99,8 +106,10 @@ commit range. Its `[high]` and `[medium]` findings are fixed before the next mil
     machine: the Dockerfile's cargo cache mount is shared. Agents never run either; the main
     session runs them serially. A build failing with "unresolved import" of a committed module
     means a polluted cache: `docker builder prune -f --filter type=exec.cachemount`.
-  - after a machine reboot the kept `mimic-e2e` cluster is stale: `kind delete cluster --name
-    mimic-e2e` before the first run (the script recreates it).
+  - agents and the main session run `scripts/e2e.sh` and `scripts/e2e-load.sh` with
+    `CLUSTER=mimic-e2e2` (the hook refuses a call without `CLUSTER=`); the default `mimic-e2e` is the
+    maintainer's own cluster and is never deleted (hook). After a machine reboot the kept
+    `mimic-e2e2` cluster is stale: `kind delete cluster --name mimic-e2e2` before the first run.
 - Background waits: never `pgrep -f <cmd>` (it matches itself); chain the steps in one command
   and give long commands a `timeout`.
 - GitHub outages (a `504` or a checksum failure while downloading a release in CI) are not the

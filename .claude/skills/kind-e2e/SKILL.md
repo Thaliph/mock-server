@@ -11,14 +11,15 @@ missing). The user's account is in the `docker` group.
 ## Run
 
 ```bash
-scripts/e2e.sh                       # build image, create/reuse cluster mimic-e2e, install, check
-SKIP_BUILD=1 IMAGE=ghcr.io/thaliph/mimic:dev scripts/e2e.sh   # reuse an image already built
-KEEP_CLUSTER=0 scripts/e2e.sh        # delete the cluster at the end (CI default)
+CLUSTER=mimic-e2e2 scripts/e2e.sh    # agents: build image, create/reuse cluster mimic-e2e2, install, check
+CLUSTER=mimic-e2e2 SKIP_BUILD=1 IMAGE=ghcr.io/thaliph/mimic:dev scripts/e2e.sh   # reuse an image already built
+CLUSTER=mimic-e2e2 KEEP_CLUSTER=0 scripts/e2e.sh   # delete the cluster at the end (CI default)
 scripts/check-image.sh ghcr.io/thaliph/mimic:dev               # image-only checks (FND-07)
 ```
 
 The script is idempotent: rerunning it upgrades the release in place. Locally the cluster is
-kept for debugging; `kind delete cluster --name mimic-e2e` removes it.
+kept for debugging; `kind delete cluster --name mimic-e2e2` removes it. The default cluster
+`mimic-e2e` belongs to the maintainer: agents never use or delete it (hook).
 
 ## Debug
 
