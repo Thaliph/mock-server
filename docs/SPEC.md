@@ -1972,8 +1972,9 @@ the recorder keeps the first message of each side:
     same time. The controller stops a read after 10 s.
   - *Failed read.* If a read fails or stops, the controller does not change the status of the
     `MimicWorkload`s of that deployment in this pass. It writes one WARN `deployment status not
-    read` with `namespace`, `deployment` and `error`. `error` is the HTTP status code or
-    `timeout`, never the body. The controller does not write the line again for that deployment
+    read` with `namespace`, `deployment` and `error`. `error` is one of these fixed
+    texts, never the body: the HTTP status code, `timeout`, `request failed` (any other error
+    of the request), `invalid name` (§11.1) and `no Kubernetes client yet`. The controller does not write the line again for that deployment
     until a read succeeds. `mimic_status_deployment_reads_total` counts each read (§9).
   - *Condition.* The pure function `mimic_core::mock::mode_applied` gives the condition
     `ModeApplied`. Its inputs are the effective mode, `status.mode.pods`,

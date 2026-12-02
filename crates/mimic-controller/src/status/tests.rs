@@ -1191,17 +1191,29 @@ async fn mwc_04_twenty_deployments_cause_at_most_eight_reads_at_once() {
 async fn mwc_04_a_read_stops_after_ten_seconds() {
     assert_eq!(READ_TIMEOUT, Duration::from_secs(10));
     // No Valkey in this test: the paused clock would fire its own timeouts.
-    let mut s = setup("redis://127.0.0.1:1", &[]);
-    s.reconciler.read_timeout = READ_TIMEOUT;
+    let s = setup("redis://127.0.0.1:1", &[]);
     s.reader.answer("shop", "users", Answer::Hang);
-    let read = s.reconciler.read("shop", "users");
+    // The reconciler of the controller (main.rs builds it the same way) holds the 10 s.
+    let reconciler = Reconciler::new(
+        s.reconciler.store.clone(),
+        s.reconciler.cache.clone(),
+        s.sink.clone(),
+        s.reader.clone(),
+        s.reconciler.metrics.clone(),
+        WINDOW,
+    );
+    let read = reconciler.read("shop", "users");
     tokio::pin!(read);
     assert!(futures::poll!(read.as_mut()).is_pending());
     tokio::time::advance(Duration::from_millis(9_900)).await;
     assert!(futures::poll!(read.as_mut()).is_pending());
     assert_eq!(reads(&s.metrics, "error"), 0.0);
     tokio::time::advance(Duration::from_millis(200)).await;
-    assert_eq!(read.await, Err("timeout".to_string()));
+    // One poll, no await: awaiting would let the paused clock jump to a later timer.
+    assert_eq!(
+        futures::poll!(read.as_mut()),
+        std::task::Poll::Ready(Err("timeout".to_string()))
+    );
     assert_eq!(reads(&s.metrics, "error"), 1.0);
 }
 

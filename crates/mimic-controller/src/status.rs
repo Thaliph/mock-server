@@ -260,6 +260,32 @@ pub struct Reconciler {
     pub down: AtomicBool,
 }
 
+impl Reconciler {
+    /// A reconciler with the timeouts of the controller: 10 s for an apply, [`READ_TIMEOUT`] for
+    /// a read.
+    pub fn new(
+        store: Arc<Store>,
+        cache: Arc<WorkloadCache>,
+        sink: Arc<dyn StatusSink>,
+        reader: Arc<dyn DeploymentReader>,
+        metrics: StatusMetrics,
+        window: Duration,
+    ) -> Reconciler {
+        Reconciler {
+            store,
+            cache,
+            sink,
+            metrics,
+            window,
+            apply_timeout: Duration::from_secs(10),
+            reader,
+            read_timeout: READ_TIMEOUT,
+            unread: Default::default(),
+            down: Default::default(),
+        }
+    }
+}
+
 /// What one pass computed for one deployment from the store and the effective mode.
 struct Computed {
     status: Value,
