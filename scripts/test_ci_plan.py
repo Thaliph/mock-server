@@ -99,6 +99,21 @@ class Fnd10Classification(unittest.TestCase):
                 self.assertTrue(r["gate_chart"])
                 self.assertFalse(r["gate_lint"])
 
+    def test_thm_03_threat_model_and_its_check_open_the_chart_gate(self):
+        # scripts/check-threat-model.sh and its self-test run in the chart job, which reads the model and SPEC.md.
+        for path in (
+            "docs/security/THREAT_MODEL.md",
+            "scripts/check-threat-model.sh",
+            "scripts/test_check_threat_model.sh",
+        ):
+            with self.subTest(path=path):
+                r = run([path])
+                self.assertFalse(r["full"])
+                self.assertTrue(r["docs"])
+                self.assertTrue(r["gate_chart"])
+                self.assertFalse(r["gate_lint"])
+                self.assertFalse(r["gate_image"])
+
     def test_fnd_10_include_targets_outside_their_crate_are_rust(self):
         # A Rust test that includes a file of another directory (include_str!, include_bytes!,
         # include!) must run when that file changes: the target has to be classified rust, or a

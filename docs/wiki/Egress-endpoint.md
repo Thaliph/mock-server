@@ -60,7 +60,9 @@ A build also takes a share of `MIMIC_SIDECAR_API_BODY_BUDGET` (the stored size p
 
 Sidecar:
 
-- `mimic_egress_pulls_total{result}`: `ok`, `not_modified`, `too_large`, `invalid`, `unsupported`, `error`.
+- `mimic_egress_pulls_total{result}`: `ok`, `not_modified`, `too_large`, `invalid`, `unsupported`, `error`,
+  `emptied`. `emptied` is a `200` in `mock` that replaces a snapshot with endpoints by an empty set (the store lost the
+  mocks): the sidecar also writes one WARN `mock set emptied`, and every mocked call then gets `599`.
 
 Controller:
 

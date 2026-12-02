@@ -2,6 +2,7 @@
 //! snapshot, the tiers, the answer and the latency draw. No I/O, no clock: the sidecar owns
 //! the sockets and the timers, and hands the draw its random numbers.
 
+mod applied;
 mod convergence;
 mod effective;
 mod index;
@@ -13,6 +14,8 @@ mod tcp;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_applied;
+#[cfg(test)]
 mod tests_convergence;
 #[cfg(test)]
 mod tests_tcp;
@@ -22,6 +25,7 @@ use std::sync::Arc;
 
 use crate::discovery::histogram::Histogram;
 
+pub use applied::{Applied, Condition, ConditionStatus, ModeAppliedInput, mode_applied};
 pub use convergence::{Convergence, RelayedStatus, convergence, relayed_status};
 pub use effective::{DEFAULT_FACTOR, Effective, MockSettings, effective};
 pub use index::Index;

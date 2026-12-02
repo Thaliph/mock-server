@@ -9,9 +9,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mimic_core::discovery::redact::Redactor;
 use mimic_core::discovery::report::{Direction, Limits, Report};
 use mimic_core::discovery::status::Meta as StatusMeta;
 use mimic_core::discovery::store::{Kind, Refusal, drop_expired, merge_bounded_json};
@@ -22,6 +23,8 @@ use prometheus_client::registry::{Registry, Unit};
 use redis::aio::MultiplexedConnection;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot};
+
+use crate::workloads::WorkloadCache;
 
 pub mod load;
 
@@ -127,6 +130,28 @@ redis.call('PEXPIRE', KEYS[6], ttl)
 return 1
 ";
 
+/// What a pull that carries `mock` does to the data of its deployment (spec §7.7): refreshes
+/// the four data keys and the two index entries, only while the deployment is in the index with
+/// a score that is not older than the TTL. It adds nothing to an index, so that the deployments
+/// that count against `MIMIC_STORE_MAX_DEPLOYMENTS` are those that a push put there.
+const KEEP_MOCK: &str = r"
+local ttl = tonumber(ARGV[1])
+local now = tonumber(ARGV[2])
+local at = redis.call('ZSCORE', KEYS[5], ARGV[3])
+if not at or tonumber(at) < now - ttl then return 0 end
+for i = 1, 4 do
+  redis.call('PEXPIRE', KEYS[i], ttl)
+end
+redis.call('ZADD', KEYS[5], 'XX', 'GT', now, ARGV[3])
+redis.call('PEXPIRE', KEYS[5], ttl)
+redis.call('ZADD', KEYS[6], 'XX', 'GT', now, ARGV[4])
+redis.call('PEXPIRE', KEYS[6], ttl)
+return 1
+";
+
+/// Deployments whose last re-redaction the store remembers, at most; past that it forgets all.
+const MAX_REDACTED: usize = 10_000;
+
 /// A namespace, deployment or pod name that is not DNS-1123, or a session or sequence that
 /// is out of range.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +192,10 @@ pub struct Keys {
     pub seq: String,
     pub ns_index: String,
     pub workloads: String,
+    /// The deployment's name in `ns_index`.
+    pub deployment: String,
+    /// The deployment's member of `workloads`: `<namespace>/<deployment>`.
+    pub member: String,
 }
 
 impl Keys {
@@ -193,6 +222,8 @@ pub fn keys(namespace: &str, deployment: &str) -> Result<Keys, NameError> {
         seq: format!("{base}:seq"),
         ns_index: format!("mimic:v1:ns:{namespace}"),
         workloads: WORKLOADS_KEY.to_string(),
+        deployment: deployment.to_string(),
+        member: format!("{namespace}/{deployment}"),
     })
 }
 
@@ -501,7 +532,14 @@ pub struct Store {
     metrics: StoreMetrics,
     connection: AsyncMutex<Option<MultiplexedConnection>>,
     script: redis::Script,
+    /// The script of a pull in mock (spec §7.7).
+    keep_mock: redis::Script,
+    /// The set of redaction rules each deployment's stored report was last re-redacted with, in
+    /// a write that went through (spec §7.3).
+    redacted: Mutex<BTreeMap<(String, String), u64>>,
     writers: Semaphore,
+    /// The cache of `MimicWorkload`s: the mode of a deployment decides what a write drops.
+    workloads: OnceLock<Arc<WorkloadCache>>,
     /// `:pulls` writes in flight (F10).
     pull_writes: Arc<Semaphore>,
     /// A deployment with a writer has an entry: the pushes waiting for its next write.
@@ -513,6 +551,9 @@ pub struct Store {
     /// Test hook: `:pulls` writes wait while this is set.
     #[cfg(test)]
     pub stall_pulls: AtomicBool,
+    /// Test hook: the re-redactions of a stored report that the writes ran (#609).
+    #[cfg(test)]
+    pub redactions: std::sync::atomic::AtomicU64,
     /// Test hook: the next write panics.
     #[cfg(test)]
     panic_next_write: AtomicBool,
@@ -672,7 +713,10 @@ impl Store {
             metrics,
             connection: AsyncMutex::new(None),
             script: redis::Script::new(WRITE),
+            keep_mock: redis::Script::new(KEEP_MOCK),
+            redacted: Mutex::new(BTreeMap::new()),
             writers: Semaphore::new(MAX_WRITERS),
+            workloads: OnceLock::new(),
             pull_writes: Arc::new(Semaphore::new(MAX_PULL_WRITES)),
             #[cfg(test)]
             stall_pulls: AtomicBool::new(false),
@@ -680,10 +724,57 @@ impl Store {
             logged: Mutex::new(BTreeSet::new()),
             failing: AtomicBool::new(false),
             #[cfg(test)]
+            redactions: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
             panic_next_write: AtomicBool::new(false),
             #[cfg(test)]
             intruder: Mutex::new(None),
         })
+    }
+
+    /// The `MimicWorkload` cache the writes read the effective mode from (spec §7.3, "Retention
+    /// in mock"). Set once.
+    pub fn set_workloads(&self, workloads: Arc<WorkloadCache>) {
+        let _ = self.workloads.set(workloads);
+    }
+
+    /// Whether the outbound part of the deployment is kept whatever its age: its effective mode
+    /// is `mock`, or the `MimicWorkload` cache has not synced (fail safe). A store without a
+    /// cache (tests) has no modes: nothing is kept.
+    fn in_mock(&self, namespace: &str, deployment: &str) -> bool {
+        self.workloads
+            .get()
+            .is_some_and(|w| !w.is_synced() || w.effective(namespace, deployment).mock)
+    }
+
+    /// The `spec.discovery.redact` names of the deployment (§7), and a digest of them and of the
+    /// built-in rules (the version of this build).
+    fn rules(&self, namespace: &str, deployment: &str) -> (u64, Vec<String>) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let names = self
+            .workloads
+            .get()
+            .map(|w| w.redact(namespace, deployment))
+            .unwrap_or_default();
+        let mut hasher = DefaultHasher::new();
+        env!("CARGO_PKG_VERSION").hash(&mut hasher);
+        names.hash(&mut hasher);
+        (hasher.finish(), names)
+    }
+
+    /// The rules the stored report of the deployment was last re-redacted with.
+    fn redacted_with(&self, namespace: &str, deployment: &str) -> Option<u64> {
+        lock(&self.redacted)
+            .get(&(namespace.to_string(), deployment.to_string()))
+            .copied()
+    }
+
+    fn mark_redacted(&self, namespace: &str, deployment: &str, rules: u64) {
+        let mut redacted = lock(&self.redacted);
+        if redacted.len() >= MAX_REDACTED {
+            redacted.clear();
+        }
+        redacted.insert((namespace.to_string(), deployment.to_string()), rules);
     }
 
     /// The store limits (the push check uses `max_authorities` too).
@@ -1389,6 +1480,29 @@ impl Store {
         if let Err(e) = written {
             self.failed(e).await;
             self.metrics.write("error");
+            return;
+        }
+        // A deployment in mock that nobody pushes for keeps its mocks (spec §7.7), as long as it
+        // is in the index: the script adds nothing to it.
+        if mode == "mock" {
+            let kept = self
+                .keep_mock
+                .key(&k.report)
+                .key(&k.outbound)
+                .key(&k.grpc)
+                .key(&k.meta)
+                .key(&k.ns_index)
+                .key(&k.workloads)
+                .arg(ttl_ms)
+                .arg(now)
+                .arg(&k.deployment)
+                .arg(&k.member)
+                .invoke_async::<i64>(&mut conn)
+                .await;
+            if let Err(e) = kept {
+                self.failed(e).await;
+                self.metrics.write("error");
+            }
         }
     }
 
@@ -1541,6 +1655,14 @@ impl Store {
         let read_sequences = sequences.clone();
 
         let (now, today) = (now_ms(), now_ms() / 1000 / DAY_SECS);
+        // Read once, before the merge (spec §7.3, "Retention in mock"): a deployment in mock
+        // answers from its outbound part, which no exchange stamps, so only the inbound part
+        // expires by age. Before the cache has synced the outbound part is kept too.
+        let directions: &[Direction] = if self.in_mock(namespace, deployment) {
+            &[Direction::Inbound]
+        } else {
+            &Direction::ALL
+        };
         let ttl_ms = u64::try_from(self.config.ttl.as_millis()).unwrap_or(u64::MAX);
         let mut outcomes = Vec::with_capacity(batch.len());
         let mut refused: BTreeMap<Refusal, u64> = BTreeMap::new();
@@ -1597,7 +1719,32 @@ impl Store {
             return Ok(Attempt::Done(outcomes));
         }
 
-        let expired = drop_expired(&mut report, today, self.config.ttl.as_secs() / DAY_SECS);
+        // Once for each set of rules (spec §7.3): the stored samples meet a rule that is newer
+        // than they are, also those of a deployment in mock. Not marked before the write is.
+        let rules = self.rules(namespace, deployment);
+        let redacted =
+            (self.redacted_with(namespace, deployment) != Some(rules.0)).then_some(rules.0);
+        if redacted.is_some() {
+            let names = rules.1;
+            report = tokio::task::spawn_blocking(move || {
+                report.re_redact(&Redactor::new(names.iter().map(String::as_str)));
+                report
+            })
+            .await
+            .map_err(|_| {
+                // Never the panic payload: it could hold stored content.
+                tracing::error!(namespace, deployment, "re-redaction task failed");
+                StoreError::Unavailable
+            })?;
+            #[cfg(test)]
+            self.redactions.fetch_add(1, Ordering::SeqCst);
+        }
+        let expired = drop_expired(
+            &mut report,
+            today,
+            self.config.ttl.as_secs() / DAY_SECS,
+            directions,
+        );
         let unserialisable = |error: serde_json::Error| {
             tracing::error!(%error, namespace, deployment, "report not serialisable");
             StoreError::Unavailable
@@ -1722,7 +1869,11 @@ impl Store {
             }
         };
         match result {
-            1 => {}
+            1 => {
+                if let Some(rules) = redacted {
+                    self.mark_redacted(namespace, deployment, rules);
+                }
+            }
             0 => return Ok(Attempt::Conflict),
             _ => {
                 self.metrics.write("refused");

@@ -138,7 +138,7 @@ type: Opaque
 
 ---
 # Source: mimic/templates/crd.yaml
-# MimicWorkload (spec §7, §7.1): spec.deployment, spec.mode, (F10) spec.mock (#608: spec.mock.tcp), (F3) spec.tls.exclude and (F4) spec.discovery.redact, (F5) status.discovery.
+# MimicWorkload (spec §7, §7.1): spec.deployment, spec.mode, (F10) spec.mock (#608: spec.mock.tcp), (F3) spec.tls.exclude and (F4) spec.discovery.redact, (F5) status.discovery, (#606) status.conditions.
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
@@ -185,6 +185,10 @@ spec:
         - name: Mode pods
           type: integer
           jsonPath: .status.mode.pods
+        # Whether the ready pods follow the effective mode (spec §7.4 "Mode applied").
+        - name: Applied
+          type: string
+          jsonPath: .status.conditions[?(@.type=="ModeApplied")].status
       schema:
         openAPIV3Schema:
           type: object
@@ -193,6 +197,45 @@ spec:
             status:
               type: object
               properties:
+                observedGeneration:
+                  description: metadata.generation of the MimicWorkload that the controller computed `conditions` for (spec §7.4 "Mode applied").
+                  type: integer
+                  format: int64
+                  minimum: 0
+                conditions:
+                  description: >-
+                    `ModeApplied` tells if the ready pods of the Deployment follow the effective mode (spec §7.4 "Mode applied").
+                    A list map by type, with the fields of a Kubernetes metav1.Condition.
+                  type: array
+                  maxItems: 8
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [type]
+                  items:
+                    type: object
+                    required: [type, status, lastTransitionTime, reason, message]
+                    properties:
+                      type:
+                        type: string
+                        maxLength: 316
+                        pattern: '^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$'
+                      status:
+                        type: string
+                        enum: ["True", "False", Unknown]
+                      observedGeneration:
+                        type: integer
+                        format: int64
+                        minimum: 0
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+                      reason:
+                        type: string
+                        minLength: 1
+                        maxLength: 1024
+                        pattern: '^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$'
+                      message:
+                        type: string
+                        maxLength: 32768
                 mode:
                   description: How many pods follow the effective mode of the Deployment (spec §7.4).
                   type: object
@@ -224,6 +267,12 @@ spec:
                     relayedTruncated:
                       description: The pods relayed more destinations than `relayed` lists. Absent when false.
                       type: boolean
+                    # Defaulted like the counts above (spec §7.4 "Mode applied").
+                    readyReplicas:
+                      description: status.readyReplicas of the Deployment at the last status pass; 0 when it is absent.
+                      type: integer
+                      format: int64
+                      default: 0
                 discovery:
                   description: What the controller holds of the Deployment's discovery data (spec §7.4).
                   type: object
@@ -694,6 +743,7 @@ spec:
 # release creates. The only create is TokenReview (sidecar API authentication, spec §7.2).
 # No pods, no other Secrets; Deployments are read for the mesh view (below): RBAC cannot limit a read to
 # metadata, so the grant covers whole Deployments cluster-wide, the controller only asks for their metadata.
+# The status pass reads the ready replicas of a Deployment (deployments/status, #606), with the mesh on or off.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -712,6 +762,13 @@ rules:
   - apiGroups: [mimic.platform.io]
     resources: [mimicworkloads/status]
     verbs: [patch]
+  # The ready replicas of a Deployment for the condition ModeApplied (spec §7.4, #606): one get per
+  # Deployment and pass. RBAC cannot limit the read to a field: the answer is the whole Deployment, the
+  # controller keeps status.readyReplicas only. No list, no watch, no write. Always rendered: the rule
+  # `get deployments` of the mesh below does not cover the subresource, and the mesh can be off.
+  - apiGroups: [apps]
+    resources: [deployments/status]
+    verbs: [get]
   - apiGroups: [admissionregistration.k8s.io]
     resources: [mutatingwebhookconfigurations]
     # list and watch are limited by name too: the controller watches only its own configuration.
@@ -1077,7 +1134,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: valkey
-          image: docker.io/valkey/valkey:9.1-alpine@sha256:bf09d58e96d6b4524a15396b65b242bbe18beebbcc15a04d8ee75ddac62fae0b
+          image: ghcr.io/thaliph/mimic-valkey:20261202-cc1b781@sha256:80be63306e1f7dbf83e0b16b95f7d0d25aa6af71d3ead62c14f512a3d048fcd9
           imagePullPolicy: IfNotPresent
           command: ["valkey-server"]
           # $(VALKEY_PASSWORD) is expanded by the kubelet; it never appears in the pod spec.

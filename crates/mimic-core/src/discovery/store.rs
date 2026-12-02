@@ -363,12 +363,22 @@ fn limit_samples(
     }
 }
 
-/// Removes the endpoints and samples whose `last_seen` is older than `today - ttl_days` (a
-/// missing `last_seen` counts as day 0). Returns how many of each kind were removed.
-pub fn drop_expired(report: &mut Report, today: u64, ttl_days: u64) -> BTreeMap<Kind, u64> {
+/// Removes the endpoints and samples of `directions` whose `last_seen` is older than
+/// `today - ttl_days` (a missing `last_seen` counts as day 0), and the outbound scopes that are
+/// stale and hold no endpoint when `directions` holds `Outbound`. Returns how many of each kind
+/// were removed.
+pub fn drop_expired(
+    report: &mut Report,
+    today: u64,
+    ttl_days: u64,
+    directions: &[Direction],
+) -> BTreeMap<Kind, u64> {
     let stale = |day: Option<u64>| day.unwrap_or(0).saturating_add(ttl_days) < today;
     let (mut endpoints, mut samples) = (0u64, 0u64);
     for key in report.endpoint_keys() {
+        if !directions.contains(&key.0) {
+            continue;
+        }
         let Some(stats) = report.stats_at_mut(&key) else {
             continue;
         };
@@ -380,7 +390,11 @@ pub fn drop_expired(report: &mut Report, today: u64, ttl_days: u64) -> BTreeMap<
             endpoints += 1;
         }
     }
-    let authorities = report.drop_stale_authorities(stale);
+    let authorities = if directions.contains(&Direction::Outbound) {
+        report.drop_stale_authorities(stale)
+    } else {
+        0
+    };
     [
         (Kind::Endpoint, endpoints),
         (Kind::Sample, samples),
