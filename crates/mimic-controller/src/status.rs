@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 
 use tokio::sync::OnceCell;
 
-use crate::store::{ReadError, Store};
+use crate::store::{ReadError, Store, valid_name};
 use crate::workloads::WorkloadCache;
 
 type Labels = Vec<(String, String)>;
@@ -119,6 +119,10 @@ impl KubeReader {
 impl DeploymentReader for KubeReader {
     fn ready_replicas<'a>(&'a self, namespace: &'a str, deployment: &'a str) -> ReadFuture<'a> {
         Box::pin(async move {
+            // The names go into the path: the CRD pattern is not the only guard.
+            if !valid_name(namespace) || !valid_name(deployment) {
+                return Err("invalid name".to_string());
+            }
             let client = self.client.get().ok_or("no Kubernetes client yet")?;
             let request = kube::core::Request::new(format!(
                 "/apis/apps/v1/namespaces/{namespace}/deployments"

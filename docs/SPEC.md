@@ -5010,6 +5010,14 @@ later, above mimic's floor of 1.33 (INJ-17).
   - A controller before #606 with the new CRD does not change `ModeApplied`. After a change of
     the spec, the condition can be wrong. Then `observedGeneration` is lower than
     `metadata.generation`.
+  - Each replica of the controller sends one `GET` on `deployments/status` for each deployment
+    that a `MimicWorkload` names, in each pass. A deployment that does not exist also costs one
+    `GET`. At most 8 reads run at the same time, and each read stops after 10 s. When the API
+    server is slow, a pass takes longer, for all namespaces. So one namespace with many
+    `MimicWorkload`s can delay the status of every namespace. The mitigation is a
+    `ResourceQuota` on `count/mimicworkloads.mimic.platform.io` in each namespace. The
+    controller also checks that the namespace and `spec.deployment` are DNS-1123 names before it
+    builds the path of a read. For an invalid name it sends no request and counts one `error`.
 - Store (§7.3): a push retried more than min(24 h, `MIMIC_STORE_TTL`) after it was applied is
   applied again (its `:seq` field has expired). A pod that dies without `SIGTERM` (node loss,
   sidecar killed) loses its unshipped report: at most one push interval plus a pending
