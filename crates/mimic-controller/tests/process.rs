@@ -1,4 +1,4 @@
-//! FND-01, FND-04, FND-05, FND-06, FND-07 on the real `mimic-controller` binary.
+//! FND-01, FND-04, FND-05, FND-06, FND-07, HA-02 on the real `mimic-controller` binary.
 //!
 //! Valkey is replaced by a minimal RESP server that answers `PING` with `PONG` and anything
 //! else with `OK`, and records the commands it receives.
@@ -156,7 +156,7 @@ fn fnd_01_credentials_in_the_url_are_refused() {
 }
 
 #[test]
-fn fnd_06_ready_only_while_valkey_answers() {
+fn fnd_06_valkey_down_does_not_exit_nor_unready_and_each_transition_is_logged_once() {
     let kube = FakeKube::start("fnd06a");
     let valkey_addr = free_addr();
     let url = format!("redis://{valkey_addr}");
@@ -166,26 +166,185 @@ fn fnd_06_ready_only_while_valkey_answers() {
     );
     let addr = controller.admin_addr();
 
-    // Valkey down at start: alive but not ready, and still running.
+    // Valkey down at start: alive, ready, and still running.
     assert_eq!(http_get(addr, "/healthz").0, 200);
-    wait_status(addr, "/readyz", 503, Duration::from_secs(5));
-
-    let valkey = FakeValkey::start(valkey_addr);
-    wait_status(addr, "/readyz", 200, Duration::from_secs(10));
-
-    let valkey_addr = valkey.stop();
-    wait_status(addr, "/readyz", 503, Duration::from_secs(10));
-    assert_eq!(http_get(addr, "/healthz").0, 200);
-
-    let _valkey = FakeValkey::start(valkey_addr);
-    wait_status(addr, "/readyz", 200, Duration::from_secs(10));
-
-    controller.wait_log(Duration::from_secs(1), |v| {
+    wait_status(addr, "/readyz", 200, Duration::from_secs(15));
+    controller.wait_log(Duration::from_secs(5), |v| {
         v["level"] == "WARN" && v["message"] == "valkey unreachable"
     });
-    controller.wait_log(Duration::from_secs(1), |v| {
-        v["message"] == "valkey reachable"
+
+    let valkey = FakeValkey::start(valkey_addr);
+    controller.wait_log(Duration::from_secs(10), |v| {
+        v["level"] == "INFO" && v["message"] == "valkey reachable"
     });
+    assert_eq!(http_get(addr, "/readyz").0, 200);
+
+    let valkey_addr = valkey.stop();
+    wait_gauge(addr, "mimic_valkey_up", 0, Duration::from_secs(10));
+    assert_eq!(http_get(addr, "/healthz").0, 200);
+    assert_eq!(http_get(addr, "/readyz").0, 200);
+
+    let _valkey = FakeValkey::start(valkey_addr);
+    wait_gauge(addr, "mimic_valkey_up", 1, Duration::from_secs(10));
+
+    // One line for each transition: down, up, down, up.
+    let count = |controller: &mut Process, message: &str| {
+        controller
+            .logs()
+            .iter()
+            .filter(|v| v["message"] == message)
+            .count()
+    };
+    assert_eq!(count(&mut controller, "valkey unreachable"), 2);
+    assert_eq!(count(&mut controller, "valkey reachable"), 2);
+}
+
+/// The value of the gauge `name` in the `/metrics` of `addr`, `None` when it is not exposed.
+fn gauge(addr: SocketAddr, name: &str) -> Option<i64> {
+    let (_, metrics) = http_get(addr, "/metrics");
+    metrics
+        .lines()
+        .find(|l| l.split_whitespace().next() == Some(name))
+        .and_then(|l| l.split_whitespace().last())
+        .and_then(|v| v.parse().ok())
+}
+
+fn wait_gauge(addr: SocketAddr, name: &str, want: i64, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    while gauge(addr, name) != Some(want) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{name} is not {want} within {timeout:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// One `AdmissionReview` for a pod of an enabled namespace, over HTTPS, as the API server sends
+/// it. `ca_pem` is the CA that signed the serving certificate. Returns the parsed answer.
+fn admit_over_https(addr: SocketAddr, ca_pem: &[u8]) -> serde_json::Value {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName};
+
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(ca_pem) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = ServerName::try_from("mimic.mimic-system.svc").unwrap();
+    let connection = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut tls = rustls::StreamOwned::new(connection, tcp);
+    let body = serde_json::to_vec(&serde_json::json!({
+        "apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview",
+        "request": {"uid": "ha-02", "namespace": "shop", "operation": "CREATE", "object": {
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"generateName": "shop-5d9c-", "labels": {"pod-template-hash": "5d9c"},
+                "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet",
+                    "name": "shop-5d9c", "uid": "u", "controller": true}]},
+            "spec": {"containers": [{"name": "app", "image": "app:1"}]}}},
+    }))
+    .unwrap();
+    write!(
+        tls,
+        "POST /inject/namespace HTTP/1.1\r\nHost: mimic\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .unwrap();
+    tls.write_all(&body).unwrap();
+    let mut response = Vec::new();
+    // The server closes the connection without a close_notify: the data is read all the same.
+    let _ = tls.read_to_end(&mut response);
+    let response = String::from_utf8(response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let (_, body) = response.split_once("\r\n\r\n").unwrap();
+    serde_json::from_str(body).unwrap()
+}
+
+#[test]
+fn ha_02_the_controller_is_ready_and_injects_while_valkey_is_down() {
+    use base64::Engine;
+    let kube = FakeKube::start("ha02");
+    let valkey_addr = free_addr();
+    let url = format!("redis://{valkey_addr}");
+    let mut controller = Process::spawn(
+        BIN,
+        &env(&[("MIMIC_VALKEY_URL", &url), ("KUBECONFIG", &kube.kubeconfig)]),
+    );
+    let admin = controller.admin_addr();
+    let webhook: SocketAddr = controller.wait_log(Duration::from_secs(10), |v| {
+        v["message"] == "webhook listening"
+    })["addr"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let lines = |controller: &mut Process, message: &str| {
+        controller
+            .logs()
+            .iter()
+            .filter(|v| v["message"] == message)
+            .map(|v| v["level"].as_str().unwrap_or_default().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    // 1. Valkey stopped: ready within 5 s, `mimic_valkey_up` is 0.
+    wait_status(admin, "/readyz", 200, Duration::from_secs(5));
+    wait_gauge(admin, "mimic_valkey_up", 0, Duration::from_secs(3));
+    let ca = base64::engine::general_purpose::STANDARD
+        .decode(kube.secret()["ca.crt"].as_str().unwrap())
+        .unwrap();
+    let down = admit_over_https(webhook, &ca);
+
+    // 2. Valkey starts: up within 3 s, one INFO line.
+    let valkey = FakeValkey::start(valkey_addr);
+    wait_gauge(admin, "mimic_valkey_up", 1, Duration::from_secs(3));
+    assert_eq!(lines(&mut controller, "valkey reachable"), ["INFO"]);
+    let up = admit_over_https(webhook, &ca);
+
+    // 3. Valkey stops: down within 3 s, one WARN line more, ready at each request.
+    let before = lines(&mut controller, "valkey unreachable").len();
+    valkey.stop();
+    wait_gauge(admin, "mimic_valkey_up", 0, Duration::from_secs(3));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        assert_eq!(http_get(admin, "/readyz").0, 200);
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        lines(&mut controller, "valkey unreachable")[before..],
+        ["WARN"]
+    );
+    assert_eq!(lines(&mut controller, "valkey reachable"), ["INFO"]);
+
+    // 4. Injected the same while Valkey is down and up.
+    let stopped = admit_over_https(webhook, &ca);
+    for review in [&down, &up, &stopped] {
+        assert_eq!(review["response"]["uid"], "ha-02");
+        assert_eq!(review["response"]["allowed"], true);
+        assert_eq!(review["response"]["patchType"], "JSONPatch");
+        let patch = base64::engine::general_purpose::STANDARD
+            .decode(review["response"]["patch"].as_str().unwrap())
+            .unwrap();
+        let patch: serde_json::Value = serde_json::from_slice(&patch).unwrap();
+        assert!(
+            patch
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|op| op["path"] == "/spec/initContainers"),
+            "no init container in the patch"
+        );
+    }
+    assert_eq!(down["response"]["patch"], up["response"]["patch"]);
+    assert_eq!(stopped["response"]["patch"], up["response"]["patch"]);
 }
 
 #[test]
