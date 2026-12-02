@@ -10,7 +10,7 @@ use super::grpc::grpc_report_of;
 use super::v2::{AUTHORITY, outbound_report};
 use super::*;
 use crate::store::{Push, SeqId, StoreError};
-use crate::workloads::MockSettings;
+use crate::workloads::{MockSettings, WorkloadCache};
 
 const SESSION: &str = "0123456789abcdef0123456789abcdef";
 const OLD_DAYS: u64 = 40;
@@ -169,6 +169,41 @@ async fn mrt_01_a_push_in_mock_keeps_the_outbound_part_whatever_its_age() {
         count(&after, "sample") > count(&before, "sample"),
         "outbound samples are counted"
     );
+}
+
+#[tokio::test]
+async fn mrt_01_a_write_before_the_workload_cache_has_synced_keeps_the_outbound_part() {
+    let ns = unique("shop");
+    let mut metrics = Metrics::new("controller", "test");
+    let store = Store::new(
+        redis::Client::open(valkey_url()).expect("a valid URL"),
+        StoreConfig {
+            ttl: Duration::from_secs(DAY),
+            limits: LIMITS,
+            max_deployments: 50,
+        },
+        StoreMetrics::register(metrics.registry_mut()),
+    );
+    let cache = Arc::new(WorkloadCache::new());
+    assert!(!cache.is_synced());
+    store.set_workloads(cache);
+    let k = keys(&ns, "pay").unwrap();
+    assert_eq!(
+        store
+            .push(&ns, "pay", push_of("pay", 1, &aged(OLD_DAYS)))
+            .await,
+        Ok(Outcome::Applied)
+    );
+    let outbound = get(&k.outbound).await.expect("an :outbound");
+    let grpc = get(&k.grpc).await.expect("a :grpc");
+    let mut fresh = report_of(&["/fresh"]);
+    fresh.stamp(today());
+    assert_eq!(
+        store.push(&ns, "pay", push_of("pay", 2, &fresh)).await,
+        Ok(Outcome::Applied)
+    );
+    assert_eq!(get(&k.outbound).await, Some(outbound));
+    assert_eq!(get(&k.grpc).await, Some(grpc));
 }
 
 #[tokio::test]

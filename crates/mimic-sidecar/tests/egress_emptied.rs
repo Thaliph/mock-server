@@ -41,6 +41,8 @@ enum Reply {
     Empty(&'static str),
     /// `304` with this `Mimic-Mode`.
     NotModified(&'static str),
+    /// `200` with a set of 2 endpoints and this `Mimic-Mode`.
+    Set(&'static str),
 }
 
 struct FakeApi {
@@ -101,13 +103,19 @@ async fn fake_api(script: Vec<Reply>, fallback: Reply) -> FakeApi {
                     async move {
                         *seen.lock().unwrap() += 1;
                         let reply = script.lock().unwrap().pop_front().unwrap_or(fallback);
-                        let (status, body, mode) = match reply {
-                            Reply::Empty(mode) => (200, EMPTY, mode),
-                            Reply::NotModified(mode) => (304, "", mode),
+                        let (status, body, mode, etag) = match reply {
+                            Reply::Empty(mode) => (200, EMPTY.to_string(), mode, "\"2-empty\""),
+                            Reply::NotModified(mode) => (304, String::new(), mode, "\"2-empty\""),
+                            Reply::Set(mode) => (
+                                200,
+                                set_of(&["/x", "/y"]).to_json().unwrap(),
+                                mode,
+                                "\"2-set\"",
+                            ),
                         };
                         let response = Response::builder()
                             .status(status)
-                            .header("etag", "\"2-empty\"")
+                            .header("etag", etag)
                             .header("mimic-mode", mode);
                         let body = Full::new(Bytes::from(body)).map_err(|e| match e {}).boxed();
                         Ok::<_, &str>(response.body(body).unwrap())
@@ -338,4 +346,25 @@ async fn mrt_02_a_sidecar_in_mock_with_an_empty_snapshot_counts_ok_and_writes_no
 #[tokio::test]
 async fn mrt_02_a_200_that_announces_discovery_counts_ok_and_writes_no_warn() {
     plain_ok(Mode::Mock, set_of(&["/a", "/b", "/c"]), "discovery").await;
+}
+
+#[tokio::test]
+async fn mrt_02_a_non_empty_200_in_mock_counts_ok_and_writes_no_warn() {
+    // The sidecar holds 3 endpoints in mock and the controller says `mock` with 2 others.
+    let held = run(
+        Mode::Mock,
+        set_of(&["/a", "/b", "/c"]),
+        vec![Reply::Set("mock")],
+        Reply::NotModified("mock"),
+        2,
+    )
+    .await;
+    assert_eq!(held.rig.snapshot.endpoints(), 2, "the set was replaced");
+    assert_eq!(
+        held.rig.logs.messages("mock set emptied").await.len(),
+        0,
+        "no WARN for a set that is not empty"
+    );
+    assert_eq!(held.pulls("ok"), 1);
+    assert_eq!(held.pulls("emptied"), 0);
 }
