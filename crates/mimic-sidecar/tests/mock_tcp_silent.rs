@@ -333,3 +333,73 @@ async fn mtc_08_a_passthrough_tunnel_stays_open_when_the_policy_turns_refuse() {
         "the passthrough tunnel was closed"
     );
 }
+
+#[tokio::test]
+async fn mtc_08_a_connection_still_in_detection_at_the_switch_to_refuse_sends_no_byte() {
+    let rig = tcp_rig(Options {
+        mode: Some(Mode::Discovery),
+        dest: Dest::Hold {
+            greeting: b"",
+            reply: b"S",
+        },
+        ..Options::default()
+    })
+    .await;
+    // Accepted and connected in discovery; the client has not spoken yet.
+    let mut tcp = TcpStream::connect(rig.addr).await.unwrap();
+    for _ in 0..500 {
+        if rig.accepted.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(rig.accepted.load(Ordering::SeqCst), 1, "not connected");
+    rig.mode
+        .observe(announced(Mode::Mock, Some("refuse")))
+        .await;
+    tcp.write_all(&SSL_REQUEST).await.unwrap();
+    let ended = end_of(&mut tcp, Instant::now(), Duration::from_secs(1)).await;
+    assert!(ended.is_some(), "not closed within 1 s");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        rig.received.lock().unwrap().is_empty(),
+        "bytes reached the destination after the switch"
+    );
+}
+
+#[tokio::test]
+async fn mtc_03_a_refused_silent_client_that_closes_or_stalls_in_the_wait_is_written_and_counted() {
+    let rig = tcp_rig(Options {
+        tcp: Some(TcpPolicy::Refuse),
+        stall: Some(Duration::from_secs(2)),
+        ..Options::default()
+    })
+    .await;
+    // Closes during the wait.
+    let tcp = TcpStream::connect(rig.addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    drop(tcp);
+    // Sends an incomplete prefix during the wait, then stalls.
+    let mut stalled = TcpStream::connect(rig.addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    stalled.write_all(b"GE").await.unwrap();
+    let ended = end_of(&mut stalled, Instant::now(), Duration::from_secs(4)).await;
+    assert!(ended.is_some(), "the stalled client was not closed");
+    let mut lines = Vec::new();
+    for _ in 0..100 {
+        lines = rig
+            .logs
+            .messages("connection")
+            .await
+            .into_iter()
+            .filter(|l| l["result"] == "mock_closed" && l["traffic"] == "silent")
+            .collect();
+        if lines.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(lines.len(), 2, "one line for each client");
+    assert_eq!(decision(&rig, "closed"), 2);
+    assert_eq!(rig.accepted.load(Ordering::SeqCst), 0);
+}
