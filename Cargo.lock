@@ -2229,6 +2229,7 @@ dependencies = [
  "nix",
  "percent-encoding",
  "prometheus-client",
+ "proptest",
  "rand",
  "rcgen",
  "reqwest",
