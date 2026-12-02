@@ -124,6 +124,20 @@ cleanup() {
     kubectl delete namespace rte-55 --ignore-not-found --wait=false >/dev/null 2>&1 || true
     [[ -z ${RTE_55_CRDS:-} ]] || kubectl delete -f "$WORK/gateway-standard.yaml" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   fi
+  if [[ -n ${HA_05_CLEANUP:-} ]]; then
+    # The controller may be at 0 and the webhook port closed by the section: back to the recorded values.
+    kubectl -n "$NS" scale deploy/$RELEASE-controller --replicas="${ha_replicas:-2}" >/dev/null 2>&1 || true
+    if [[ -s ${ha_05_values:-} ]]; then
+      helm upgrade $RELEASE deploy/helm/mimic -n "$NS" --reset-values -f "$ha_05_values" --wait --timeout 4m >/dev/null 2>&1 || true
+    fi
+    kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=3m >/dev/null 2>&1 || true
+    kubectl delete namespace ha-05 ha-05-p --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  fi
+  if [[ -n ${HA_07_CLEANUP:-} ]]; then
+    kubectl -n "$NS" scale statefulset/$RELEASE-valkey --replicas=1 >/dev/null 2>&1 || true
+    kubectl -n "$NS" rollout status statefulset/$RELEASE-valkey --timeout=3m >/dev/null 2>&1 || true
+    kubectl delete namespace ha-07 --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  fi
   [[ $BUILT == 1 ]] && docker rmi "$IMAGE" "$INIT_IMAGE" >/dev/null 2>&1 || true
   for image in "${DERIVED[@]}"; do docker rmi "$image" >/dev/null 2>&1 || true; done
   [[ -z ${CHROME:-} ]] || docker rm -f "$CHROME" >/dev/null 2>&1 || true
@@ -382,7 +396,7 @@ accepted "the controller changes caBundle" kubectl patch mutatingwebhookconfigur
 # Restore the CA the controller wrote, so the injection checks below keep working.
 kubectl patch mutatingwebhookconfiguration $cfg --type=json -p "$(cb_patch "$orig_cb")" >/dev/null
 denied "the controller changes failurePolicy" kubectl patch mutatingwebhookconfiguration $cfg --as="$sa" --type=json \
-  -p '[{"op":"replace","path":"/webhooks/0/failurePolicy","value":"Ignore"}]'
+  -p '[{"op":"replace","path":"/webhooks/0/failurePolicy","value":"Fail"}]'
 denied "the controller adds clientConfig.url" kubectl patch mutatingwebhookconfiguration $cfg --as="$sa" --type=json \
   -p '[{"op":"add","path":"/webhooks/2/clientConfig/url","value":"https://evil.example"}]'
 denied "the controller adds a label" kubectl patch mutatingwebhookconfiguration $cfg --as="$sa" --type=merge \
@@ -590,11 +604,11 @@ kubectl -n default delete mimicconfig flt-a1 flt-a2 flt-a3 flt-a4 flt-a5 --ignor
 kubectl -n default delete mimicconfig rty-a1 rty-a2 rty-a3 rty-a4 rty-a5 rty-a6 rty-a7 rty-a8 --ignore-not-found >/dev/null
 kubectl -n default delete mimicconfig msh1 msh2 msh3 msh4 --ignore-not-found >/dev/null
 
-# The webhook configuration: three webhooks, one per path, fail closed, pods only, system namespaces excluded.
+# The webhook configuration: three webhooks, one per path, fail open (HA-01), 2 s, pods only, system namespaces excluded.
 hooks=$(kubectl get mutatingwebhookconfiguration $cfg -o jsonpath='{range .webhooks[*]}{.failurePolicy} {.sideEffects} {.reinvocationPolicy} {.timeoutSeconds} {.rules[0].operations[*]} {.rules[0].resources[*]} {.clientConfig.service.path} {.clientConfig.service.port}{"\n"}{end}')
-want_hooks=$(printf '%s\n' "Fail None IfNeeded 5 CREATE pods /inject/namespace 8443" \
-  "Fail None IfNeeded 5 CREATE pods /inject/workload 8443" \
-  "Fail None IfNeeded 5 CREATE pods /inject/pod 8443" | sort)
+want_hooks=$(printf '%s\n' "Ignore None IfNeeded 2 CREATE pods /inject/namespace 8443" \
+  "Ignore None IfNeeded 2 CREATE pods /inject/workload 8443" \
+  "Ignore None IfNeeded 2 CREATE pods /inject/pod 8443" | sort)
 [[ $(printf '%s\n' "$hooks" | sort) == "$want_hooks" ]] || fail "inj_12: webhook fields differ from spec §7.1 (got: $hooks)"
 [[ $(kubectl get mutatingwebhookconfiguration $cfg -o jsonpath='{.webhooks[*].namespaceSelector}') == *kube-system* ]] \
   || fail "inj_12: kube-system is not excluded from injection"
@@ -1016,7 +1030,7 @@ YAML
   || fail "inj_15: a pod in the controller's namespace was injected"
 kubectl -n "$NS" delete pod not-injected --wait=false >/dev/null
 
-log "inj_16: with the controller down, pods of enabled namespaces fail closed; PSA baseline rejects injected pods"
+log "inj_16: with the controller down, pods of enabled namespaces start without a sidecar; a rollout after the restore injects; PSA baseline rejects injected pods"
 ns_fresh inj-16-off
 ns_fresh inj-16 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
 kubectl -n "$NS" scale deploy/$RELEASE-controller --replicas=0 >/dev/null
@@ -1026,17 +1040,12 @@ deploy_sleeper inj-16 app
 deploy_sleeper inj-16-off plain
 kubectl -n inj-16-off wait --for=condition=Available deploy/plain --timeout=120s >/dev/null \
   || fail "inj_16: a pod of an unlabelled namespace was not created while the controller was down"
-events=""
-for _ in $(seq 60); do
-  events=$(kubectl -n inj-16 get events --field-selector reason=FailedCreate -o jsonpath='{.items[*].message}') || true
-  [[ $events == *namespace.inject.mimic.platform.io* ]] && break
-  sleep 2
-done
-[[ $events == *namespace.inject.mimic.platform.io* ]] \
-  || fail "inj_16: no FailedCreate event naming the webhook in the enabled namespace"
-[[ -z $(kubectl -n inj-16 get pods -o name) ]] || fail "inj_16: a pod was created in the enabled namespace while the controller was down"
+kubectl -n inj-16 wait --for=condition=Available deploy/app --timeout=120s >/dev/null \
+  || fail "inj_16: a pod of the enabled namespace was not created while the controller was down (the webhook fails open, HA-01)"
+has_mimic inj-16 app=app && fail "inj_16: a pod created while the controller was down carries an annotation of mimic"
 kubectl -n "$NS" scale deploy/$RELEASE-controller --replicas=2 >/dev/null
 kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m
+kubectl -n inj-16 rollout restart deploy/app >/dev/null
 kubectl -n inj-16 rollout status deploy/app --timeout=3m \
   || fail "inj_16: deployment did not roll out once the controller was back"
 has_mimic inj-16 app=app || fail "inj_16: the pod created after the controller came back is not injected"
@@ -1052,6 +1061,161 @@ done
 [[ $events == *'violates PodSecurity'* ]] \
   || fail "inj_16: the injected pod was not rejected by Pod Security baseline"
 [[ -z $(kubectl -n inj-16-baseline get pods -o name) ]] || fail "inj_16: an injected pod violating baseline was admitted"
+
+# --- Resilient injection (#635, spec §7.1 "Fallback", §12 HA-05, HA-06, HA-07) -------------------------------------------
+# The webhook fails open (failurePolicy Ignore, 2 s): a pod is admitted without a sidecar while the controller is down or
+# the API server cannot reach the webhook port. A Valkey outage does not stop injection. Each section puts back what it
+# changes (the controller's replicas, the values of the release, Valkey); its trap does the same on a failure.
+
+# ha_wait <seconds> <command...>: the command succeeds within the time, polled once a second (a clock, not a count).
+ha_wait() {
+  local end=$((SECONDS + $1))
+  shift
+  while ! "$@" 2>/dev/null; do
+    (( SECONDS < end )) || return 1
+    sleep 1
+  done
+}
+# ha_live <namespace> <count>: the Deployment app has exactly <count> Running pods (not being deleted).
+ha_live() { [[ $(live_pods "$1" app=app | wc -l) == "$2" ]]; }
+# ha_plain <namespace> <pod>: no mimic-sidecar init container, no injected or skipped annotation.
+ha_plain() {
+  local names annotations
+  names=$(jp "$1" "$2" '{.spec.initContainers[*].name}') || return 1
+  annotations=$(jp "$1" "$2" '{.metadata.annotations}') || return 1
+  [[ $names != *mimic-sidecar* && $annotations != *mimic.platform.io/injected* && $annotations != *mimic.platform.io/skipped* ]]
+}
+# ha_injected <namespace> <pod>: a mimic-sidecar init container and the injected annotation.
+ha_injected() {
+  [[ $(jp "$1" "$2" '{.spec.initContainers[*].name}') == *mimic-sidecar* && $(jp "$1" "$2" '{.metadata.annotations}') == *mimic.platform.io/injected* ]]
+}
+# ha_bare <namespace> <name> <seconds>: a bare Pod with the label enabled, created within <seconds> (kubectl exits 0).
+ha_bare() {
+  timeout "$3" kubectl -n "$1" run "$2" --image="$PY" --labels=mimic.platform.io/inject=enabled --command -- sleep 3600 >/dev/null
+}
+ha_controller_ready() { [[ $(kubectl -n "$NS" get deploy $RELEASE-controller -o jsonpath='{.status.readyReplicas}') == "$ha_replicas" ]]; }
+# ha_controller_down: scale the controller to 0 and wait until no pod is left.
+ha_controller_down() {
+  kubectl -n "$NS" scale deploy/$RELEASE-controller --replicas=0 >/dev/null
+  kubectl -n "$NS" wait --for=delete pod -l app.kubernetes.io/name=mimic-controller --timeout=120s >/dev/null
+}
+ha_replicas=$(kubectl -n "$NS" get deploy $RELEASE-controller -o jsonpath='{.spec.replicas}')
+
+log "ha_05: with the controller down, pods in scope start without a sidecar and no FailedCreate names the webhook; a rollout after the restore injects"
+ha_05_start=$SECONDS
+HA_05_CLEANUP=1
+[[ -n $WORK ]] || WORK=$(mktemp -d)
+ha_05_values=$WORK/ha05-values.json
+helm -n "$NS" get values $RELEASE -o json > "$ha_05_values" || fail "ha_05: cannot read the values of the release"
+ns_fresh ha-05 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
+ns_fresh ha-05-p pod-security.kubernetes.io/enforce=privileged
+deploy_sleeper ha-05 app
+kubectl -n ha-05 rollout status deploy/app --timeout=3m >/dev/null || fail "ha_05: app did not roll out"
+ha_injected ha-05 "$(live_pods ha-05 app=app)" || fail "ha_05: the first pod of app is not injected"
+ha_05_old=$(live_pods ha-05 app=app)
+ha_controller_down || fail "ha_05: the controller pods did not go away"
+kubectl -n ha-05 scale deploy/app --replicas=2 >/dev/null
+ha_wait 30 ha_live ha-05 2 || fail "ha_05: the second pod of app was not Running within 30 s with the controller down"
+ha_05_new=$(live_pods ha-05 app=app | grep -vx "$ha_05_old" | head -1)
+ha_plain ha-05 "$ha_05_new" || fail "ha_05: the pod $ha_05_new has a sidecar or an annotation of mimic"
+ha_05_events=$(kubectl -n ha-05 get events --field-selector reason=FailedCreate -o jsonpath='{.items[*].message}') || fail "ha_05: cannot read the events"
+[[ $ha_05_events != *inject.mimic.platform.io* ]] || fail "ha_05: a FailedCreate event names the webhook: $ha_05_events"
+ha_bare ha-05-p bare 5 || fail "ha_05: kubectl create of a bare pod with the label enabled did not exit 0 within 5 s with the controller down"
+ha_plain ha-05-p bare || fail "ha_05: the bare pod has a sidecar or an annotation of mimic with the controller down"
+kubectl -n "$NS" scale deploy/$RELEASE-controller --replicas="$ha_replicas" >/dev/null
+ha_wait 180 ha_controller_ready || fail "ha_05: the controller is not Ready again within 3 min"
+kubectl -n ha-05 rollout restart deploy/app >/dev/null
+kubectl -n ha-05 rollout status deploy/app --timeout=3m >/dev/null || fail "ha_05: app did not roll out after the restore"
+for p in $(live_pods ha-05 app=app); do ha_injected ha-05 "$p" || fail "ha_05: the pod $p has no sidecar after the restore"; done
+echo "ha_05: the controller at 0 admitted pods without a sidecar, no FailedCreate named the webhook; $((SECONDS - ha_05_start)) s"
+
+log "ha_06: with the controller Ready and the webhook port closed to the API server, a pod is admitted without a sidecar within 7 s"
+ha_06_start=$SECONDS
+kubectl -n ha-05-p delete pod bare --now --wait=true >/dev/null
+helm upgrade $RELEASE deploy/helm/mimic -n "$NS" --reuse-values --wait --timeout 4m \
+  --set-json 'networkPolicy.webhookFrom=[{"ipBlock":{"cidr":"192.0.2.0/24"}}]' >/dev/null \
+  || fail "ha_06: helm upgrade with webhookFrom 192.0.2.0/24"
+kubectl -n "$NS" get networkpolicy $RELEASE-controller >/dev/null || fail "ha_06: the controller NetworkPolicy is missing"
+ha_06_probe=0
+ha_06_blocked() {
+  ha_06_probe=$((ha_06_probe + 1))
+  kubectl -n ha-05-p delete pod "probe-$((ha_06_probe - 1))" --ignore-not-found --now >/dev/null 2>&1 || true
+  ha_bare ha-05-p "probe-$ha_06_probe" 20 && ha_plain ha-05-p "probe-$ha_06_probe"
+}
+ha_wait 90 ha_06_blocked || fail "ha_06: within 90 s of the NetworkPolicy no pod was admitted without a sidecar: the webhook port is still open to the API server (does this CNI enforce NetworkPolicy for the API server's calls?)"
+kubectl -n ha-05-p delete pod --all --now --wait=true >/dev/null
+ha_bare ha-05-p blocked 7 || fail "ha_06: kubectl create did not exit 0 within 2 s + 5 s with the webhook port closed"
+ha_plain ha-05-p blocked || fail "ha_06: the pod created with the webhook port closed has a sidecar or an annotation of mimic"
+helm upgrade $RELEASE deploy/helm/mimic -n "$NS" --reset-values -f "$ha_05_values" --wait --timeout 4m >/dev/null \
+  || fail "ha_06: helm upgrade with the recorded values"
+ha_06_open=0
+ha_06_injected() {
+  ha_06_open=$((ha_06_open + 1))
+  kubectl -n ha-05-p delete pod "open-$((ha_06_open - 1))" --ignore-not-found --now >/dev/null 2>&1 || true
+  ha_bare ha-05-p "open-$ha_06_open" 20 && ha_injected ha-05-p "open-$ha_06_open"
+}
+ha_wait 90 ha_06_injected || fail "ha_06: with the recorded values a bare pod with the label enabled is not injected within 90 s"
+kubectl delete namespace ha-05 ha-05-p --wait=false >/dev/null
+HA_05_CLEANUP=
+echo "ha_06: with the webhook port closed a pod was admitted without a sidecar; $((SECONDS - ha_06_start)) s"
+echo "ha_05: both sections took $((SECONDS - ha_05_start)) s"
+
+# ha_valkey_up <controller pod>: the controller pod's mimic_valkey_up, through a port-forward of its admin port.
+ha_valkey_up() {
+  local port=$((29000 + RANDOM % 1000)) pf v=""
+  kubectl -n "$NS" port-forward "pod/$1" "$port:8081" >/dev/null 2>&1 &
+  pf=$!
+  for _ in $(seq 20); do
+    v=$(curl -fs --max-time 2 "localhost:$port/metrics" | awk '$1 == "mimic_valkey_up" { print $2; exit }') && [[ -n $v ]] && break
+    sleep 0.5
+  done
+  kill "$pf" 2>/dev/null || true
+  wait "$pf" 2>/dev/null || true
+  echo "$v"
+}
+# ha_all_up <0|1>: mimic_valkey_up of every controller pod is <0|1>.
+ha_all_up() {
+  local p
+  for p in $(kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o jsonpath='{.items[*].metadata.name}'); do
+    [[ $(ha_valkey_up "$p") == "$1" ]] || return 1
+  done
+}
+ha_valkey_ready() { [[ $(kubectl -n "$NS" get statefulset $RELEASE-valkey -o jsonpath='{.status.readyReplicas}') == 1 ]]; }
+
+log "ha_07: a Valkey outage does not stop injection or the readiness of the controller"
+ha_07_start=$SECONDS
+HA_07_CLEANUP=1
+ns_fresh ha-07 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
+deploy_sleeper ha-07 app
+kubectl -n ha-07 rollout status deploy/app --timeout=3m >/dev/null || fail "ha_07: app did not roll out"
+ha_injected ha-07 "$(live_pods ha-07 app=app)" || fail "ha_07: the first pod of app is not injected"
+ha_07_ready=$WORK/ha07-ready.log
+: > "$ha_07_ready"
+# The readyReplicas of the controller, once a second, from the start of the outage to the end of the injection check.
+( while true; do
+    r=$(kubectl -n "$NS" get deploy $RELEASE-controller -o jsonpath='{.status.readyReplicas}' 2>/dev/null) || r=error
+    echo "${r:-0}" >> "$ha_07_ready"
+    sleep 1
+  done ) &
+ha_07_poll=$!
+PIDS+=("$ha_07_poll")
+kubectl -n "$NS" scale statefulset/$RELEASE-valkey --replicas=0 >/dev/null
+kubectl -n "$NS" wait --for=delete pod/$RELEASE-valkey-0 --timeout=120s >/dev/null || fail "ha_07: the Valkey pod did not go away"
+ha_wait 10 ha_all_up 0 || fail "ha_07: mimic_valkey_up is not 0 on each controller pod within 10 s"
+kubectl -n ha-07 scale deploy/app --replicas=2 >/dev/null
+ha_07_two() { [[ $(kubectl -n ha-07 get deploy app -o jsonpath='{.status.readyReplicas}') == 2 ]]; }
+ha_wait 60 ha_07_two || fail "ha_07: the second pod of app is not Ready within 60 s with Valkey down"
+for p in $(live_pods ha-07 app=app); do ha_injected ha-07 "$p" || fail "ha_07: the pod $p has no sidecar with Valkey down"; done
+kill "$ha_07_poll" 2>/dev/null || true
+wait "$ha_07_poll" 2>/dev/null || true
+ha_07_bad=$(grep -vxc "$ha_replicas" "$ha_07_ready" || true)
+[[ -s $ha_07_ready && $ha_07_bad == 0 ]] || fail "ha_07: readyReplicas of the controller was not $ha_replicas at $ha_07_bad of $(wc -l < "$ha_07_ready") reads"
+kubectl -n "$NS" scale statefulset/$RELEASE-valkey --replicas=1 >/dev/null
+ha_wait 180 ha_valkey_ready || fail "ha_07: Valkey is not Ready again within 3 min"
+ha_wait 60 ha_all_up 1 || fail "ha_07: mimic_valkey_up is not 1 on each controller pod within 60 s of the Ready Valkey pod"
+kubectl delete namespace ha-07 --wait=false >/dev/null
+HA_07_CLEANUP=
+echo "ha_07: injection and the controller's readiness held through a Valkey outage; $((SECONDS - ha_07_start)) s"
 
 # --- TLS interception (F3, spec §5, §7.1, §7.2, §12.4 TLS-24..TLS-26) ----------------------------
 # Destinations: HTTPS Services with a certificate from the e2e CA (the client images trust it) and
@@ -1228,7 +1392,7 @@ kubectl -n default delete mimicworkload tls1 --ignore-not-found >/dev/null
 log "tls_25: destinations (an HTTPS Service signed by the e2e CA, one signed by an unknown CA) and client images"
 ns_fresh tls-dest
 ns_fresh tls-clients mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
-WORK=$(mktemp -d)
+[[ -n $WORK ]] || WORK=$(mktemp -d)
 for ca in "e2e-ca|mimic e2e test CA" "untrusted-ca|mimic untrusted test CA"; do
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
     -keyout "$WORK/${ca%%|*}.key" -out "$WORK/${ca%%|*}.crt" -subj "/CN=${ca#*|}" \

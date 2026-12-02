@@ -58,6 +58,18 @@ if ! cmp -s <(nonblank "$tmp/default.yaml") <(nonblank deploy/helm/golden/defaul
 fi
 echo "mon_01: the default render is the golden file"
 
+# HA-01: each of the three webhooks fails open, with a 2 s timeout, in the default render and in the production overlay (checked
+# below). The other fields stay as INJ-12 says.
+ha_01() { # ha_01 <rendered file> <name>
+  local out
+  out=$(yq -r 'select(.kind == "MutatingWebhookConfiguration") | .webhooks[] | "\(.failurePolicy) \(.timeoutSeconds) \(.sideEffects) \(.reinvocationPolicy)"' "$1" | sed -n '/[A-Za-z]/p') \
+    || fail "ha_01: cannot read the webhooks of $2"
+  [[ $(sort -u <<<"$out") == "Ignore 2 None IfNeeded" && $(wc -l <<<"$out") == 3 ]] \
+    || fail "ha_01: the 3 webhooks of $2 are not failurePolicy Ignore, timeoutSeconds 2 (got: $(tr '\n' ';' <<<"$out"))"
+}
+ha_01 "$tmp/default.yaml" "the default render"
+echo "ha_01: the 3 webhooks of the default render have failurePolicy Ignore and timeoutSeconds 2"
+
 # MON-01, exporter and PodMonitor on: the rendered objects of §10.7.
 render --set valkey.metrics.enabled=true --set metrics.podMonitor.enabled=true > "$tmp/on.yaml"
 # doc <yq select condition>: the matching documents of the rendered file.
@@ -755,6 +767,9 @@ lint production -f "$overlay"
 
 helm template mimic "$chart" -n mimic-system --set valkey.existingSecret=golden -f "$overlay" > "$tmp/prod.yaml" \
   || fail "cht_02: the overlay does not render"
+ha_01 "$tmp/prod.yaml" "the production overlay"
+echo "ha_01: the 3 webhooks of the production overlay have failurePolicy Ignore and timeoutSeconds 2"
+grep -q 'WITHOUT a sidecar' "$overlay" || fail "ha_01: the comment of networkPolicy.webhookFrom in the overlay does not say that the placeholder gives pods without a sidecar"
 # docs: the rendered objects as one JSON array; pods: the pod specs of the Deployments and StatefulSets.
 docs=$(render_docs "$tmp/prod.yaml")
 pods=$(jq -c '[.[] | select(.kind == "Deployment" or .kind == "StatefulSet") | .spec.template.spec]' <<<"$docs")
