@@ -128,7 +128,7 @@ jobs:
           # is this workflow's, at this ref.
           scripts/check-index.sh "$REPO@$digest"
           cosign verify "$REPO@$digest" \
-            --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/publish-valkey.yml@$GITHUB_REF" \
+            --certificate-identity "https://github.com/Thaliph/mock-server/.github/workflows/publish-valkey.yml@$GITHUB_REF" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
           {
             echo "### mimic-valkey"
