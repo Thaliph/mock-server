@@ -171,7 +171,12 @@ pub(crate) async fn handle(
                                 refuse_opaque(&shared, mock, dst, started, "silent", buf.len());
                                 return;
                             }
-                            MockFirst::Gone => return,
+                            // Closed, or stalled in an incomplete prefix: still a refused
+                            // connection, written and counted once.
+                            MockFirst::Gone => {
+                                refuse_opaque(&shared, mock, dst, started, "silent", 0);
+                                return;
+                            }
                         }
                     }
                 }

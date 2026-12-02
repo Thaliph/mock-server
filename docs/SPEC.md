@@ -3845,9 +3845,10 @@ random numbers it hands to the draw.
   so that the file of MCK-10 does not change. A file without `tcp` stays valid: the policy
   then comes from `MIMIC_MOCK_TCP`, else it is `relay`. Thus, if `MIMIC_MOCK_TCP` is `refuse`
   and a pull gave `relay`, a restarted sidecar refuses until its next pull answer in mock.
-  This is the safe side: a restart never relays when the sidecar refused before. Then it comes from each pull answer in mock
-  (§7.7). The `mode changed` line gains `tcp`. The sidecar writes the line and the file at
-  each change of mode, factor or policy.
+  This is the safe side: a restart never relays when the sidecar refused before. After the
+  start, the mode, the factor and the policy come from each pull answer (§7.7). The `mode
+  changed` line gains `tcp`. The sidecar writes the line and the file at each change of mode,
+  factor or policy.
 - **Connections in mock.** The sidecar does not connect to the destination before it knows
   what the connection is. §3.1 gives the resulting state of each request and connection. The
   sidecar waits for the client's first bytes (detection of §4.1):
@@ -3897,7 +3898,8 @@ random numbers it hands to the draw.
        30 s of the accept, the sidecar closes the connection.
 
     Each close of rules 4 and 5 writes a `connection` line with `result: mock_closed` and
-    `traffic` (`tcp` or `silent`). It counts `mimic_mock_connections_total{decision="closed"}`.
+    `traffic`: `tcp` for rule 4, `silent` for rule 5. Rule 5 writes `silent` also when the
+    client sends non-HTTP bytes, closes, or stalls in an incomplete prefix during the wait. It counts `mimic_mock_connections_total{decision="closed"}`.
     The sidecar writes one INFO `tcp refused in mock` (`target` = `mock`, `destination`,
     `traffic`) per distinct destination per mode period. It writes at most 256 such lines per
     period, then one WARN `tcp refuse log limit reached` until the mode changes.
@@ -5239,11 +5241,18 @@ later, above mimic's floor of 1.33 (INJ-17).
   destinations, as `<ip>:<port>` without a name. It follows the pulls, so it can be one pull
   interval plus one status interval late. A restarted sidecar starts with an empty set.
   `mimic_mock_relayed_total` and the logs of each pod are complete.
-- (#608) **The TCP policy can lag the mode by one round trip.** The view (§7.9) carries the
+- (#608) **The TCP policy can lag the mode until a pull succeeds.** The view (§7.9) carries the
   mode but not the policy. If a view applies `mock` first, the sidecar uses the policy that it
-  holds until the pull that the view starts. A pod admitted after the change has the policy in
+  holds until a pull answer in mock gives the policy. The view starts a pull at once. If that
+  pull fails (for example `5xx`, `429` or a timeout), the policy stays the same until a later
+  pull succeeds. During that time a pod that holds `relay` relays opaque TCP, also when
+  `spec.mock.tcp` is `refuse`. A pod admitted after the change has the policy in
   `MIMIC_MOCK_TCP`. A controller before #608 sends no policy, so its sidecars keep theirs. A
   sidecar before #608 always relays. A rollback of the CRD prunes `spec.mock.tcp`.
+- (#608) **A failed save can relay after a restart.** The sidecar applies a change to
+  `refuse` also when it cannot write the state file (one WARN `mode state not saved` per
+  streak). If the container then restarts, it reads the older file. Without `tcp` in that file
+  and without `MIMIC_MOCK_TCP=refuse`, it relays until its first pull answer in mock.
 - (F10) **Mode changes are eventually consistent.** A change reaches a pod within one pull
   interval (60 s by default) while the controller answers; a sidecar that cannot reach it keeps
   the mode it has (stuck in mock, or in discovery), which `status.mode.otherPods` shows. A
