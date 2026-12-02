@@ -84,10 +84,19 @@ E2E_FILES = frozenset({"scripts/e2e.sh", "scripts/e2e-load.sh"})
 WORKFLOW_PREFIXES = (".github/",)
 WORKFLOW_FILES = frozenset({"scripts/ci_plan.py", "scripts/test_ci_plan.py"})
 
-# Markdown anywhere, the docs tree, and the scripts that check the release documentation.
+# Markdown anywhere, the docs tree, and the scripts that check the documentation: the release notes, and the
+# references of the threat model (THM-03, run in the chart job).
 DOCS_PREFIXES = ("docs/",)
 DOCS_SUFFIXES = (".md",)
-DOCS_FILES = frozenset({"scripts/release-notes.py", "scripts/test_release_notes.py", "scripts/publish-wiki.sh"})
+DOCS_FILES = frozenset(
+    {
+        "scripts/release-notes.py",
+        "scripts/test_release_notes.py",
+        "scripts/publish-wiki.sh",
+        "scripts/check-threat-model.sh",
+        "scripts/test_check_threat_model.sh",
+    }
+)
 
 SPEC_FILES = frozenset({"docs/SPEC.md"})
 
