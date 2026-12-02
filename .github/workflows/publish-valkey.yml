@@ -1,0 +1,137 @@
+name: publish-valkey
+
+# #570: the Valkey image of the chart is the pinned upstream image with its Alpine packages upgraded
+# (images/valkey/Dockerfile). It is published to ghcr.io/thaliph/mimic-valkey on a push to main that
+# changes images/valkey/**, and every week, so that a fixed CVE of an Alpine package reaches the image
+# without an upstream rebuild. A pull request never runs this workflow: ci.yml builds and scans the image
+# there. As release.yml does: one native runner per architecture builds without a cache and pushes by
+# digest, and Trivy scans that digest (HIGH and CRITICAL, fixed only); the merge job runs only when both
+# scans pass, then makes the index, signs it (cosign keyless) and attaches provenance and an SBOM per
+# image. The chart pins the index digest from the summary of the run.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "images/valkey/**"
+  schedule:
+    - cron: "43 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-valkey
+  cancel-in-progress: false
+
+env:
+  REPO: ghcr.io/thaliph/mimic-valkey
+
+jobs:
+  build:
+    if: github.repository == 'Thaliph/mock-server'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: images/valkey
+          no-cache: true
+          outputs: type=image,name=${{ env.REPO }},push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
+          sbom: true
+      - name: Pull the digest
+        env:
+          IMAGE: ${{ env.REPO }}@${{ steps.build.outputs.digest }}
+        run: docker pull "$IMAGE"
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.REPO }}@${{ steps.build.outputs.digest }}
+          trivyignores: .trivyignore.yaml
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: Hand on the digest that passed
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "not a digest: $DIGEST"; exit 1; }
+          mkdir -p digests
+          echo "$DIGEST" > "digests/valkey-$ARCH"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-valkey-${{ matrix.arch }}
+          path: digests/*
+          retention-days: 1
+
+  merge:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # cosign keyless signature
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-valkey-*
+          path: digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - name: Index of the two scanned digests, signed
+        run: |
+          amd=$(<digests/valkey-amd64)
+          arm=$(<digests/valkey-arm64)
+          for d in "$amd" "$arm"; do
+            [[ $d =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "not a digest: $d"; exit 1; }
+          done
+          [ "$(ls digests | wc -l)" = 2 ] || { echo "unexpected digests"; exit 1; }
+          tag="$(date -u +%Y%m%d)-${GITHUB_SHA::7}"
+          docker buildx imagetools create -t "$REPO:$tag" "$REPO@$amd" "$REPO@$arm"
+          digest=$(docker buildx imagetools inspect "$REPO:$tag" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no index digest for $REPO:$tag"; exit 1; }
+          cosign sign --yes "$REPO@$digest"
+          # As release.yml: the index holds both platforms with their attestations, and the signature
+          # is this workflow's, at this ref.
+          scripts/check-index.sh "$REPO@$digest"
+          cosign verify "$REPO@$digest" \
+            --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/publish-valkey.yml@$GITHUB_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+          {
+            echo "### mimic-valkey"
+            echo
+            echo "Pin this in the chart (\`valkey.image\`): \`$REPO:$tag@$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
