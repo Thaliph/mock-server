@@ -1429,3 +1429,30 @@ impl DeploymentReader for Routed {
         reader.ready_replicas(namespace, deployment)
     }
 }
+
+#[tokio::test]
+async fn mwc_04_an_invalid_deployment_name_is_counted_as_an_error_and_never_requested() {
+    let seen = Arc::default();
+    let mut s = setup("redis://127.0.0.1:1", &[]);
+    s.reconciler.reader = Arc::new(api(200, deployment(Some(2)), &seen));
+    for bad in ["../users", "a/b", "", "Users", "a b", "users?x=1"] {
+        assert_eq!(
+            s.reconciler.read("shop", bad).await,
+            Err("invalid name".to_string()),
+            "deployment {bad:?}"
+        );
+    }
+    // The namespace goes into the path as well.
+    assert_eq!(
+        s.reconciler.read("../kube-system", "users").await,
+        Err("invalid name".to_string())
+    );
+    assert!(seen.lock().unwrap().is_empty());
+    assert_eq!(reads(&s.metrics, "error"), 7.0);
+    // A valid name still goes out.
+    assert_eq!(
+        s.reconciler.read("shop", "users").await,
+        Ok(Ready::Replicas(2))
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
