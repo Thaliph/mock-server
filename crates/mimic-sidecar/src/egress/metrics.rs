@@ -31,6 +31,7 @@ impl EgressMetrics {
             "invalid",
             "unsupported",
             "error",
+            "emptied",
         ] {
             let _ = self.pulls.get_or_create(&ResultLabel { result });
         }

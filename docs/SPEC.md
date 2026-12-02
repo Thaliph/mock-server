@@ -1760,7 +1760,7 @@ the recorder keeps the first message of each side:
 
   | Key | Type | Content | Expiry |
   |---|---|---|---|
-  | `mimic:v1:{<ns>/<dep>}:report` | string | merged report: canonical §6 JSON, `pod` null, with `last_seen`; from F8 its inbound part only, always `"version": 1` | `MIMIC_STORE_TTL` after the last applied push |
+  | `mimic:v1:{<ns>/<dep>}:report` | string | merged report: canonical §6 JSON, `pod` null, with `last_seen`; from F8 its inbound part only, always `"version": 1` | `MIMIC_STORE_TTL` after the last applied push or, from #609, after the last egress answer that carries `mock` (§7.7) |
   | `mimic:v1:{<ns>/<dep>}:outbound` | string | (F8) merged outbound part: canonical §6.1 JSON, `"version": 2`, outbound scopes only, `pod` null, with `last_seen`; absent while the deployment has no outbound scope | same |
   | `mimic:v1:{<ns>/<dep>}:grpc` | string | (F14) the gRPC overlay: `{"version": 1, "scopes": {"<direction>": {"<scope>": {"<path>": {"<method>": {"<hash>": <§6 sample>}}}}}}`, the full samples (with message and trailers) of the gRPC endpoints, which `:report` and `:outbound` hold without their gRPC parts; absent while no sample holds one. `:meta` `grpc_digest` is the hex SHA-256 of its bytes (absent with it) | same |
   | `mimic:v1:{<ns>/<dep>}:meta` | hash | `version` (write counter), `updated` (ms of the last applied push), `exchanges`, `endpoints_inbound`, `endpoints_outbound`, `sample_bytes`, `report_bytes` (from F8 of `:report` and `:outbound` together), from F9 `outbound_digest` (`<version>:<hex SHA-256 of :outbound>`, §7.7) | same |
@@ -1851,7 +1851,8 @@ the recorder keeps the first message of each side:
     second parsed report is built, and a write that starts again reads it again; the result
     is byte-identical to the bounded merge of the parsed push, SHR-21);
     drops endpoints and samples whose `last_seen` is older than `MIMIC_STORE_TTL` (in whole
-    days), and from F8 the outbound scopes that are older and hold no endpoint any more; and
+    days), and from F8 the outbound scopes that are older and hold no endpoint any more
+    (from #609 the inbound part only while the deployment is in mock, see *Retention in mock*); and
     stages the two parts under temporary keys `mimic:v1:{<ns>/<dep>}:stage:<128-bit random,
     hex>:report` and `…:outbound` (1 MiB per command: `SET`, then `APPEND`s, so that no command
     holds a copy of a whole part, #339; every command also renews the 60 s expiry of both keys,
@@ -1877,6 +1878,38 @@ the recorder keeps the first message of each side:
     the outbound part in its own key leaves `:report` readable by a controller up to F7: a
     rollback keeps serving and merging the inbound data and ignores `:outbound`, which expires
     unless an F8 controller writes again (§11.1).
+  - *Retention in mock* (#609): the mock answers from the outbound part (§7.7, §8). A mocked
+    exchange is not recorded, so it does not stamp `last_seen`. The age drop must therefore
+    not apply to the outbound part while the deployment is in mock:
+    - Each write attempt reads the effective mode of the deployment (§7) from the controller's
+      `MimicWorkload` cache, once, before its merge.
+    - With the effective mode `mock`, the write drops by age in the inbound part only. It
+      keeps every outbound scope, endpoint, sample and `:grpc` entry, whatever its `last_seen`.
+    - A write before the `MimicWorkload` cache has synced also keeps the outbound part.
+    - With the effective mode `none` or `discovery`, the write drops by age in both parts, as
+      above.
+    - The bounded merge still applies in mock. Its limits still bound the outbound part.
+    - `mimic_store_expired_total` counts only what the write drops. In mock, it counts no
+      outbound item.
+    - The pure function `drop_expired` (`mimic-core`) takes the set of directions to drop.
+      The controller gives it `inbound` only in mock.
+    - Consequence: when the deployment leaves mock, its next write drops the outbound items
+      that are older than `MIMIC_STORE_TTL`. Discovery records the dependencies that the app
+      still calls again.
+  - *Re-redaction of the stored report* (#609): a write that applies a push also applies the
+    redaction of §6 again to the stored report (hosts, samples, volatile fields and gRPC paths),
+    with the built-in rules and the `spec.discovery.redact` names of the deployment (§7), before
+    it drops by age and writes. A sample that an older rule let through, and that a newer rule
+    or a new `spec.discovery.redact` name now redacts, is therefore redacted by the next
+    applied push, also when the deployment is in mock. The controller does it once for each
+    deployment and each set of rules (the names and the mimic version), and keeps the set it
+    did in memory: a new name, a new release or a restart does it again. A write that fails
+    does not mark the set as done. The result is the same as the one of the re-redaction of
+    a push (idempotent), so a report that the rules do not change stays byte-identical.
+  - *The store holds the mocks* (#609): the egress answer of a deployment in mock is its
+    `:outbound` and `:grpc` (§7.7). A deletion of these keys, or a restart of a Valkey without
+    persistence, empties the mock of the deployment: every mocked call then gets `599` (§8).
+    The sidecar reports this with `mock set emptied` (§7.7).
   - *Failures*: the connection to Valkey is shared by all writers. A Valkey reply error (`OOM`
     under `noeviction`, a script error, `WRONGTYPE`) answers the pushes of the write `503` and
     keeps the connection; only a connection error (I/O, timeout, closed, refused) drops it, so
@@ -2420,6 +2453,18 @@ held, measured and summarised, never used to answer a request.
     counted `mimic_store_writes_total{result="error"}`; at most 16 such writes are in flight,
     and a pull over that is counted `result="dropped"` and writes nothing; neither changes
     the answer). No other answer carries the headers.
+  - (#609) When the answer carries `mock`, the same task also runs one Lua script, after the
+    `:pulls` write. The script does nothing when the deployment is not in the index
+    `mimic:v1:ns:<ns>` with a score that is not older than `MIMIC_STORE_TTL`. Otherwise it sets
+    the expiry of `:report`, `:outbound`, `:grpc` and `:meta` of the deployment to
+    `MIMIC_STORE_TTL` (`PEXPIRE` does not create a key that is absent), and it sets the score of
+    the deployment in `mimic:v1:ns:<ns>` and in `mimic:v1:workloads` to the time of the pull
+    (`ZADD XX GT`).
+    The script never adds a deployment to an index. So the data of a deployment in mock does
+    not expire while one of its pods pulls, also when no pod pushes; the deployment stays
+    listed (§7.5) and stays counted against `MIMIC_STORE_MAX_DEPLOYMENTS`, so that a pull
+    cannot take a place that a push would be refused. A deployment that left the index (no
+    applied push and no pull for `MIMIC_STORE_TTL`) is not refreshed again.
 
   `400` (`format`) for a missing or unknown `format`, `400` for a deployment name that is not
   DNS-1123, `401`/`403`/`429` as §7.2, `405` with `Allow: GET` for another method, `500` with
@@ -2466,8 +2511,18 @@ held, measured and summarised, never used to answer a request.
   set together, and a refused body leaves the old snapshot untouched. That peak, on top of the
   worst case of discovery, must fit the injected memory limit (PUL-18). (F10) The mode of a
   `200` or `304` is applied after the snapshot of the same answer is swapped in (or kept), so
-  a sidecar that enters mock answers from the snapshot that came with the mode; a `200` whose
-  body is refused (`too_large`, `invalid`) still applies its mode, with the snapshot held.
+  a sidecar that enters mock answers from the snapshot that came with the mode;
+  (#609) a `200` that carries `Mimic-Mode: mock` and an accepted set with no endpoint, received
+  while the sidecar is in mock and holds a snapshot with at least one endpoint, is an
+  *emptied* pull:
+  - The sidecar writes one WARN `mock set emptied`. Its fields are `target` `egress` and
+    `endpoints`: the number of endpoints of the snapshot it held.
+  - The sidecar counts the pull `mimic_egress_pulls_total{result="emptied"}`, not `ok`.
+  - The empty set replaces the snapshot, as for any `200`.
+  - The next pulls get `304` for the same empty set, so the WARN is not repeated.
+
+  A `200` whose body is refused (`too_large`, `invalid`) still applies its mode, with the
+  snapshot held.
   An answer without `Mimic-Mode` (a controller up to F9) or with an invalid value keeps the
   current mode (one WARN `mode unknown` per streak, `value` cut to 32 bytes); so does every
   failed pull. Every other outcome keeps the snapshot held, and is counted with its `result`:
@@ -4013,7 +4068,7 @@ random numbers it hands to the draw.
   | `mimic_discovery_pushes_total` | counter (F5), settled or failed push attempts (§7.2) | `result` (`ok`, `duplicate`, `too_large`, `rejected`, `error`, from F8 `inbound_only`: a version 2 report answered `400` or `507`, followed by the fallback of §7.2, from F14 `grpc_dropped`: a version 3 report answered `400`, posted again without its gRPC parts) |
   | `mimic_discovery_outbound_dropped_total` | counter (F8), outbound parts dropped by the inbound-only fallback after an attempt with an unknown outcome (§7.2) | — |
   | `mimic_discovery_last_push_timestamp_seconds` | gauge (F5), time of the last acknowledged push, 0 before | — |
-  | `mimic_egress_pulls_total` | counter (F9, sidecar), egress pull attempts (§7.7) | `result` (`ok`, `not_modified`, `too_large`, `invalid`, `unsupported`, `error`) |
+  | `mimic_egress_pulls_total` | counter (F9, sidecar), egress pull attempts (§7.7) | `result` (`ok`, `not_modified`, `too_large`, `invalid`, `unsupported`, `error`, from #609 `emptied`: a `200` in mock that empties a non-empty snapshot) |
   | `mimic_egress_endpoints` | gauge (F9, sidecar), endpoints in the egress snapshot | — |
   | `mimic_egress_bytes` | gauge (F9, sidecar), size of the snapshot's body as received, 0 without one | — |
   | `mimic_egress_last_pull_timestamp_seconds` | gauge (F9, sidecar), time of the last `200` or `304` pull, 0 before | — |
@@ -4459,7 +4514,7 @@ The restarts come from `process_start_time_seconds`, so no kube-state-metrics se
 | `MIMIC_SIDECAR_API_BODY_BUDGET` | `32Mi` | Push bodies being read at once, in bytes (same syntax; at least `MIMIC_SIDECAR_API_MAX_REPORT`, at most 4Gi); from F9 egress builds hold a share too (§7.7). |
 | `MIMIC_SIDECAR_API_MAX_EGRESS` | `4Mi` | (F9) Largest egress set answered (§7.7; same syntax, 64Ki–1Gi); a larger one gets `507`. Keep it at most the sidecars' `MIMIC_EGRESS_MAX_BYTES`. |
 | `MIMIC_SIDECAR_API_EGRESS_BUDGET` | `32Mi` | (F9) Bytes of egress sets cached or being sent at once per replica (§7.7; same syntax, at least `MIMIC_SIDECAR_API_MAX_EGRESS`, at most 4Gi). |
-| `MIMIC_STORE_TTL` | `30d` | Retention of a deployment's data after its last push, and of endpoints and samples after they were last seen (§7.3); 10s–365d. |
+| `MIMIC_STORE_TTL` | `30d` | Retention of a deployment's data after its last push, and of endpoints and samples after they were last seen (§7.3); 10s–365d. From #609, in mock, outbound data does not expire for its age, and an egress answer that carries `mock` refreshes the data keys and the index entries of a deployment that is in the index (§7.3, §7.7). |
 | `MIMIC_STORE_MAX_ENDPOINTS` | `512` | Endpoints per direction and deployment in the store, 1–10000. |
 | `MIMIC_STORE_MAX_PUSH_ENDPOINTS` | `256` | Endpoints per direction in one pushed report (§7.2), 1–10000, at most `MIMIC_STORE_MAX_ENDPOINTS`. |
 | `MIMIC_STORE_MAX_AUTHORITIES` | `128` | (F8) Outbound scopes (authorities) per deployment in the store and in one push (§7.3), 1–10000. |
@@ -5018,6 +5073,24 @@ later, above mimic's floor of 1.33 (INJ-17).
   memory is added. The per-source rate limit assumes pod source addresses are not translated
   between nodes (a CNI that masquerades pod traffic makes the pods of a node share a bucket).
   `status.discovery.pods` can differ by one between replicas at a window edge.
+- Retention in mock (#609, §7.3): while a deployment is in mock, its outbound data (redacted
+  samples included) has no age limit. Only the count limits of the bounded merge bound it. To
+  delete it, leave mock, or delete the keys of the deployment (wiki `Operations.md` "Reset").
+  A pod of the deployment that pulls keeps the data keys of its own deployment, and of no other
+  deployment, from expiry while the deployment is in mock. A user who can edit a
+  `MimicWorkload` can already set mock. The pull also refreshes the deployment in the indexes
+  `mimic:v1:ns:<ns>` and `mimic:v1:workloads`, but only while the deployment is in the index
+  already: it never adds one, so `MIMIC_STORE_MAX_DEPLOYMENTS` still bounds the namespace. A
+  deployment that left the index (no applied push and no pull for `MIMIC_STORE_TTL`, for
+  example before an upgrade to #609) expires as before, and its next applied push can get
+  `507` when the namespace is full. The redaction rules apply to stored samples at the next
+  applied push of the deployment (§7.3, *Re-redaction of the stored report*). A deployment in
+  mock that no pod pushes for keeps the samples as they were redacted when stored: after you
+  add a `spec.discovery.redact` name, reset the data of the deployment (wiki `Operations.md`
+  "Reset") if the old samples must go at once.
+- Passthrough in mock (#609): a destination of `spec.mock.passthrough` is recorded in mock
+  (§3). Its new endpoints and samples go through the bounded merge, and at a limit they can
+  evict mocked endpoints or samples (`mimic_store_evicted_total`).
 - The `caBundle` of the webhook configuration and the data of the webhook Secret are owned by
   the controller: GitOps tools must ignore those fields.
 - Only the `iptables-nft` backend is supported (the node kernel needs `nf_tables`).
@@ -7105,6 +7178,23 @@ The decisions of #598 apply:
 | TSM-01 | **D** (review). §3.1 has one table between the markers `<!-- tsm-table:begin -->` and `<!-- tsm-table:end -->`. <ul><li>The input columns are Sidecar, Mode, Passthrough, Traffic, Request, Match and TCP. The states are `live`, `mocked`, `miss`, `closed` and `relayed`.</li><li>§3.1 defines each input value and each state.</li><li>The TLS exclusion is the `excluded` value of `tls-passed`. §3.1 tells why the mesh switches and the load test are not columns.</li><li>Each row names at least one criterion that tests it. If a later issue changes a row, the row names that issue in Later.</li><li>The §3 mode table, §8 "Connections in mock" and §11.1 refer to §3.1.</li></ul> |
 | TSM-02 | **U.** The module `traffic` of `mimic-core` has the pure function `state`. It takes the inputs of §3.1 and the mesh switch, and returns one state. A test reads the §3.1 table from `docs/SPEC.md` at compile time (`include_str!`). For each combination of the values of the input types: <ul><li>exactly one row matches;</li><li>`state` returns the state of that row;</li><li>`state` returns the same state with the mesh switch on and off.</li></ul> If a check fails, the failure message gives the combination and the numbers of the rows that match. A row with an unknown value, or with a number of cells that is not 11, makes the test fail. |
 | TSM-03 | **I** (sidecar, the fixtures of MCK-11 to MCK-14 and MSH-62). For each Traffic value of rows 4, 5, 6, 7, 9, 10 and 11 that can occur in the Mode of the row, a test sets the inputs of the row. It then checks the observable result of the state that `traffic::state` gives for these inputs: <ul><li>`live`: the destination accepts one connection. The bytes of the client reach the destination unchanged. For `silent`, the bytes of the destination reach the client unchanged.</li><li>`mocked`: the answer has `x-mimic-match`. The destination accepts 0 connections.</li><li>`miss`: the answer is `599` with `x-mimic-miss: 1`. The destination accepts 0 connections.</li><li>`closed`: the client sees the close. The `connection` line has `result: mock_closed`. The destination accepts 0 connections.</li><li>`relayed`: the bytes reach the other side unchanged. `mimic_mock_connections_total{decision="tunnel"}` counts the connection.</li></ul> Rows 5, 6 and 9 also run on a mesh-routed connection, with the same result. For row 10, `tls-other` runs with a decrypted stream that is not HTTP, and `tls-passed` runs with `excluded`, `no_ca` and `unsupported`. Rows 1 to 3 have their kind tests (INJ-14, INJ-15). Rows 8 and 12 join this test in the steps of #607 and #608 that add `strict` and `refuse`. |
+
+### 12.31 MRT — Mock data does not decay while in mock (#609)
+
+The spec text is in §7.3 (*Retention in mock*, *The store holds the mocks*, the expiry of
+`:report`), §7.7 (the `:pulls` task, the *emptied* pull), §9 (`mimic_egress_pulls_total`),
+§10.2 (`MIMIC_STORE_TTL`) and §11.1. Levels are as in §12.2, plus **D** (documentation review).
+
+| ID | Criterion |
+|---|---|
+| MRT-01 | **U** (`mimic-core`). `drop_expired` with the directions `inbound` only and a report whose inbound and outbound endpoints, samples and outbound scopes all have `last_seen` older than the TTL: it drops every inbound item and keeps every outbound item byte for byte. With both directions, it drops all of them, as CTL-04 and SHR-05. **I** (controller, fake API server, Valkey). With `MIMIC_STORE_TTL=1d`, a stored `:outbound` and `:grpc` with `last_seen` 40 days old, and a `MimicWorkload` in `mock`: an applied push of fresh inbound data leaves `:outbound` and `:grpc` byte-identical and keeps the `ETag` of the egress answer. `mimic_store_expired_total` does not change. The same push with the effective mode `discovery` drops the outbound endpoints, samples and scopes and counts them in `mimic_store_expired_total`. With a `MimicWorkload` cache that has not synced, a push of aged data and then a push of fresh data leave `:outbound` and `:grpc` byte-identical. |
+| MRT-02 | **I** (sidecar, fake sidecar API). A sidecar in mock that holds a snapshot with 3 endpoints receives a `200` with `Mimic-Mode: mock` and an empty set: it writes exactly one WARN `mock set emptied` with `endpoints` 3, counts `mimic_egress_pulls_total{result="emptied"}` 1 and `result="ok"` 0 for that pull, and a mocked call then gets `599`. The next pull gets `304` and writes no WARN. A sidecar in `discovery`, a sidecar in mock that holds an empty snapshot, a `200` with `Mimic-Mode: discovery` and an empty set, and a `200` with `Mimic-Mode: mock` and a set of 2 endpoints received by a sidecar in mock that holds 3, write no WARN and count `ok`. The log line holds no snapshot content. |
+| MRT-03 | **D** (documentation review). `docs/wiki/Operations.md` "Reset" says that the store holds the mocks: a reset of a deployment's keys, or of a Valkey without persistence, empties its mock, and every mocked call gets `599`. It no longer says that the store is safe to delete. It names `mock set emptied` and `mimic_egress_pulls_total{result="emptied"}` as the signals. `docs/wiki/Egress-endpoint.md` lists `emptied`. |
+| MRT-04 | **I** (controller, fake API server, Valkey). With `MIMIC_STORE_TTL=10s` and a `MimicWorkload` in `mock`, a pod that pulls every 2 s and pushes nothing keeps `:report`, `:outbound`, `:grpc` and `:meta` of its deployment for 30 s, each with an expiry of at most 10 s. The keys of another deployment of the namespace expire after 10 s (+ 2 s). With the effective mode `discovery`, the pulls do not refresh the keys, and they expire after 10 s (+ 2 s). A pull when the keys are absent creates no key but the `:pulls` field. **Cap** (`MIMIC_STORE_MAX_DEPLOYMENTS=2`, `MIMIC_STORE_TTL=10s`): with deployments `a` and `b` in mock, which pull every 2 s and push nothing, for 25 s, `mimic:v1:ns:<ns>` still holds both with a score that is at most 10 s old, `mimic:v1:workloads` too, and a push of a third deployment `c` is refused with `507`. A pull of a deployment that is not in the index (`d`, with a `:report` key set by hand) refreshes nothing and adds nothing to the indexes. |
+| MRT-05 | **I** (controller, fake API server, Valkey). A stored `:outbound` holds a sample with the value `v` in the response header `x-xtrafield`. Without a `spec.discovery.redact` name for it, a push leaves the value. After a `MimicWorkload` of the deployment gets `spec.discovery.redact: [xtrafield]`, the next applied push stores that header redacted in `:outbound` and in the answer of the egress route, also with the effective mode `mock`, and a report that the rules do not change is byte-identical before and after. The controller re-redacts once for a set of rules: a second push does not run the redaction again (counted by a test hook), and a new name runs it again. A write that fails (the script refuses it) does not mark the set as done. |
+
+Out of scope: versioned and immutable mock assets, a deletion API and backups (gap analysis
+#598, other issues). Mesh traffic management is v2.
 
 ## 13. Test strategy
 
