@@ -6943,6 +6943,7 @@ if fmm_02_out=$(fmm_bare); then fail "fmm_02: option A: the bare pod with the la
 # 4. Option B: delete the configuration.
 kubectl -n fmm-02-b scale deploy/app --replicas=2 >/dev/null
 fmm_wait 30 fmm_failed_create fmm-02-b || fail "fmm_02: no FailedCreate event naming inject.mimic.platform.io in fmm-02-b within 30 s"
+e2e_on_cluster || fail "fmm_02: the current context is not kind-$CLUSTER, before the delete of mimic-injector"
 kubectl delete mutatingwebhookconfiguration $RELEASE-injector >/dev/null
 fmm_wait 30 fmm_live fmm-02-b 2 || fail "fmm_02: option B: the second pod of fmm-02-b was not Running within 30 s"
 fmm_02_new_b=$(fmm_new_pod fmm-02-b "$fmm_02_old_b")
@@ -6951,6 +6952,7 @@ fmm_02_out=$(fmm_bare) || fail "fmm_02: option B: the bare pod was refused: $fmm
 fmm_no_sidecar fmm-02-p bare || fail "fmm_02: option B: the bare pod carries an annotation of mimic"
 
 # 5. Restore, step 1: the replicas. Without the configuration each controller pod stays unready.
+e2e_on_cluster || fail "fmm_02: the current context is not kind-$CLUSTER, before the scale back up"
 kubectl -n "$NS" scale deploy/$RELEASE-controller --replicas="$fmm_replicas" >/dev/null
 fmm_certificate_warned() {
   local p n=0
@@ -6981,6 +6983,7 @@ done
 if kubectl get mutatingwebhookconfiguration $RELEASE-injector >/dev/null 2>&1; then fail "fmm_02: mimic-injector exists again before the helm upgrade"; fi
 
 # 6. Restore, step 2: helm upgrade with the values of the release, the chart of this run.
+e2e_on_cluster || fail "fmm_02: the current context is not kind-$CLUSTER, before the helm upgrade"
 fmm_helm_start=$SECONDS
 helm upgrade $RELEASE deploy/helm/mimic -n "$NS" --reuse-values --wait --timeout 4m >/dev/null \
   || fail "fmm_02: helm upgrade --reuse-values --wait did not succeed"
