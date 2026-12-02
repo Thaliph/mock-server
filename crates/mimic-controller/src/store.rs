@@ -695,11 +695,12 @@ impl Store {
     }
 
     /// Whether the outbound part of the deployment is kept whatever its age: its effective mode
-    /// is `mock`, or the `MimicWorkload` cache is not there or has not synced (fail safe).
+    /// is `mock`, or the `MimicWorkload` cache has not synced (fail safe). A store without a
+    /// cache (tests) has no modes: nothing is kept.
     fn in_mock(&self, namespace: &str, deployment: &str) -> bool {
         self.workloads
             .get()
-            .is_none_or(|w| !w.is_synced() || w.effective(namespace, deployment).mock)
+            .is_some_and(|w| !w.is_synced() || w.effective(namespace, deployment).mock)
     }
 
     /// The store limits (the push check uses `max_authorities` too).

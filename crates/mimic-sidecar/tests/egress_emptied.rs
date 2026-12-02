@@ -258,7 +258,7 @@ async fn mrt_02_a_200_that_empties_a_mock_snapshot_is_one_warn_and_the_next_call
     let held = run(Mode::Mock, set, script, Reply::NotModified("mock"), 3).await;
     assert_eq!(held.rig.snapshot.endpoints(), 0);
     let lines = held.rig.logs.messages("mock set emptied").await;
-    assert_eq!(lines.len(), 1, "{}", held.rig.logs.text());
+    assert_eq!(lines.len(), 1, "one WARN per emptied set");
     assert_eq!(lines[0]["level"], "WARN");
     assert_eq!(lines[0]["target"], "egress");
     assert_eq!(lines[0]["endpoints"], 3);
@@ -279,7 +279,10 @@ async fn mrt_02_a_200_that_empties_a_mock_snapshot_is_one_warn_and_the_next_call
     assert!(held.pulls("not_modified") >= 1);
     assert!(held.requests > 1);
     let miss = answer(&held.rig).await;
-    assert!(miss.starts_with("HTTP/1.1 599"), "{miss}");
+    assert!(
+        miss.starts_with("HTTP/1.1 599"),
+        "a mocked call gets 599 after the set is emptied"
+    );
 }
 
 #[tokio::test]
@@ -297,7 +300,7 @@ async fn mrt_02_the_call_before_the_emptied_pull_is_mocked() {
     let hit = answer(&held.rig).await.to_ascii_lowercase();
     assert!(
         hit.starts_with("http/1.1 200") && hit.contains("x-mimic-match"),
-        "{hit}"
+        "a mocked call is answered while the set is held"
     );
     assert_eq!(held.rig.logs.messages("mock set emptied").await.len(), 0);
     assert_eq!(held.pulls("emptied"), 0);
@@ -316,8 +319,7 @@ async fn plain_ok(mode: Mode, set: EgressSet, announced: &'static str) {
     assert_eq!(
         held.rig.logs.messages("mock set emptied").await.len(),
         0,
-        "{}",
-        held.rig.logs.text()
+        "no WARN for a pull that is not emptied"
     );
     assert_eq!(held.pulls("ok"), 1);
     assert_eq!(held.pulls("emptied"), 0);

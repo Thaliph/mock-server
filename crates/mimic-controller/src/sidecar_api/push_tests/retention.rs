@@ -96,7 +96,7 @@ async fn etags(s: &Setup) -> (String, String) {
                 None,
             )
             .await;
-            assert_eq!(got.status, 200, "{}", got.text());
+            assert_eq!(got.status, 200, "the pull is answered");
             got.etag()
         }
     };
@@ -120,7 +120,10 @@ async fn mrt_01_a_push_in_mock_keeps_the_outbound_part_whatever_its_age() {
     );
     let outbound = get(&k.outbound).await.expect("an :outbound");
     let grpc = get(&k.grpc).await.expect("a :grpc");
-    assert!(outbound.contains(AUTHORITY), "{outbound}");
+    assert!(
+        outbound.contains(AUTHORITY),
+        "the stored outbound part holds the scope"
+    );
     let digest = store.outbound_digest(&s.ns, "pay").await.unwrap();
     let etags_before = etags(&s).await;
     let before = expired(&s);
@@ -138,13 +141,16 @@ async fn mrt_01_a_push_in_mock_keeps_the_outbound_part_whatever_its_age() {
     assert_eq!(etags(&s).await, etags_before);
     assert_eq!(expired(&s), before, "no outbound item is counted in mock");
     let report = get(&k.report).await.expect("a :report");
-    assert!(report.contains("/fresh"), "{report}");
+    assert!(
+        report.contains("/fresh"),
+        "the fresh inbound data is stored"
+    );
 
     // The mode leaves mock: the next write drops what is older than the TTL.
     mode(&s, false);
     let meta = stored_meta(&s, "pay").await;
     let endpoints: u64 = meta["endpoints_outbound"].parse().unwrap();
-    assert_eq!(endpoints, 2, "{meta:?}");
+    assert_eq!(endpoints, 2, "two outbound endpoints are stored");
     assert_eq!(
         store.push(&s.ns, "pay", push_of("pay", 3, &fresh)).await,
         Ok(Outcome::Applied)
@@ -159,7 +165,7 @@ async fn mrt_01_a_push_in_mock_keeps_the_outbound_part_whatever_its_age() {
     assert_eq!(count(&after, "authority") - count(&before, "authority"), 1);
     assert!(
         count(&after, "sample") > count(&before, "sample"),
-        "{after:?}"
+        "outbound samples are counted"
     );
 }
 
@@ -186,7 +192,10 @@ async fn mrt_01_a_push_with_the_mode_discovery_drops_the_old_outbound_part() {
     );
     assert_eq!(get(&k.outbound).await, None);
     assert_eq!(get(&k.grpc).await, None);
-    assert!(count(&expired(&s), "endpoint") >= 2, "{:?}", expired(&s));
+    assert!(
+        count(&expired(&s), "endpoint") >= 2,
+        "the old outbound endpoints are counted"
+    );
 }
 
 #[tokio::test]
@@ -205,11 +214,11 @@ async fn mrt_01_inbound_data_still_expires_in_mock() {
         Ok(Outcome::Applied)
     );
     let report = get(&k.report).await.expect("a :report");
+    assert!(!report.contains("/in"), "the old inbound data is dropped");
     assert!(
-        !report.contains("/in"),
-        "inbound is old and dropped: {report}"
+        count(&expired(&s), "endpoint") >= 1,
+        "the old inbound endpoints are counted"
     );
-    assert!(count(&expired(&s), "endpoint") >= 1, "{:?}", expired(&s));
     assert!(get(&k.outbound).await.is_some());
 }
 
@@ -232,7 +241,10 @@ async fn seed(s: &Setup, deployment: &str) {
     );
     for key in data_keys(s, deployment) {
         let ttl = pttl(&key).await;
-        assert!((1..=10_000).contains(&ttl), "{key}: {ttl}");
+        assert!(
+            (1..=10_000).contains(&ttl),
+            "a seeded key has the expiry of the store"
+        );
     }
 }
 
@@ -257,9 +269,9 @@ async fn mrt_04_pulls_in_mock_keep_the_keys_of_the_deployment_and_of_no_other() 
     let started = std::time::Instant::now();
     let mut held = None;
     // 30 s of pulls, every 2 s, with no push.
-    for round in 0..15 {
+    for _ in 0..15 {
         let got = pull(&s, "pay", held.as_deref()).await;
-        assert!(matches!(got.status, 200 | 304), "{}", got.text());
+        assert!(matches!(got.status, 200 | 304), "the pull is answered");
         assert_eq!(got.header("mimic-mode"), Some("mock"));
         held = Some(got.etag());
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -267,8 +279,7 @@ async fn mrt_04_pulls_in_mock_keep_the_keys_of_the_deployment_and_of_no_other() 
             let ttl = pttl(&key).await;
             assert!(
                 ttl > 0 && ttl <= 10_000,
-                "round {round}, {}: {ttl}",
-                started.elapsed().as_secs()
+                "a pulled key keeps an expiry of at most the TTL"
             );
         }
         if started.elapsed() > Duration::from_secs(12) {
@@ -290,14 +301,14 @@ async fn mrt_04_pulls_in_discovery_do_not_refresh_the_keys() {
     let mut held = None;
     while started.elapsed() < Duration::from_secs(9) {
         let got = pull(&s, "pay", held.as_deref()).await;
-        assert!(matches!(got.status, 200 | 304), "{}", got.text());
+        assert!(matches!(got.status, 200 | 304), "the pull is answered");
         assert_eq!(got.header("mimic-mode"), Some("discovery"));
         held = Some(got.etag());
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
     tokio::time::sleep(Duration::from_secs(3)).await;
     for key in data_keys(&s, "pay") {
-        assert_eq!(pttl(&key).await, -2, "{key} expires after the TTL");
+        assert_eq!(pttl(&key).await, -2, "a data key expires after the TTL");
     }
 }
 
@@ -306,7 +317,7 @@ async fn mrt_04_a_pull_creates_no_key_but_the_pulls_field() {
     let s = setup(ttl_options());
     mode(&s, true);
     let got = pull(&s, "pay", None).await;
-    assert_eq!(got.status, 200, "{}", got.text());
+    assert_eq!(got.status, 200, "the pull is answered");
     let k = keys(&s.ns, "pay").unwrap();
     for _ in 0..200 {
         let pulls: i64 = redis::cmd("HLEN")
@@ -320,7 +331,7 @@ async fn mrt_04_a_pull_creates_no_key_but_the_pulls_field() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     for key in data_keys(&s, "pay") {
-        assert_eq!(pttl(&key).await, -2, "{key} is not created");
+        assert_eq!(pttl(&key).await, -2, "a pull creates no data key");
     }
     let pulls: i64 = redis::cmd("HLEN")
         .arg(&k.pulls)
