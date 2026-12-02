@@ -22,8 +22,8 @@ use mimic_core::load::answer::{OK as LOAD_OK, REFUSED as LOAD_REFUSED};
 use mimic_core::mesh::admission::Refusal as AdmissionRefusal;
 use mimic_core::mesh::strip::strip;
 use mimic_core::proxy::http1::{
-    Codec, Event, HEAD_LIMIT, HeadState, HeldRequest, READ_AHEAD, RequestBody, Side as FrameSide,
-    Version, held_request,
+    Codec, Event, HEAD_LIMIT, HeadState, HeldRequest, HeldScan, READ_AHEAD, RequestBody,
+    Side as FrameSide, Version,
 };
 use prometheus_client::metrics::histogram::Histogram;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -213,20 +213,19 @@ enum HeldHead {
 }
 
 /// What the bytes held say of the request head at their start, read by the codec's own scanner
-/// (`held_request`), and what it read. A head with a byte the codec rejects cannot be judged,
-/// nor one of 64 KiB without its end (the codec skips blank lines before a head without bound),
-/// nor a whole head with a folded line, which is left as it is (`edited`, spec §4.1).
-fn held_head(held: &[u8]) -> (HeldHead, HeldRequest) {
-    let request = held_request(held);
-    let verdict = match request.state {
+/// (`scan`, which reads only the bytes added since its last read, spec ADM-35). A head with a
+/// byte the codec rejects cannot be judged, nor one of 64 KiB without its end (the codec skips
+/// blank lines before a head without bound), nor a whole head with a folded line, which is left
+/// as it is (`edited`, spec §4.1).
+fn held_head(scan: &mut HeldScan, held: &[u8]) -> HeldHead {
+    match scan.feed(held) {
         HeadState::Whole(end) if !folded(&held[..end]) => HeldHead::Whole {
             end,
             marked: !values(&held[..end], REQUEST_HEADER).is_empty(),
         },
         HeadState::Open if held.len() < HEAD_LIMIT => HeldHead::Open,
         _ => HeldHead::Unjudged,
-    };
-    (verdict, request)
+    }
 }
 
 /// Whether a line of `head` after its first one is an `obs-fold` continuation.
@@ -331,34 +330,67 @@ fn leading_blanks(held: &[u8]) -> usize {
     }
 }
 
-/// The response head at the start of `held`, read as the codec reads it: blank lines before
-/// the status line are skipped, a reason phrase is any bytes.
-fn response_head(held: &[u8]) -> Head {
-    let mut at = 0;
-    let mut status = None;
-    while let Some(end) = held[at..].iter().position(|&b| b == b'\n') {
-        let line = &held[at..at + end];
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        at += end + 1;
-        if line.is_empty() {
-            match status {
-                None => continue,
-                Some(status) => return Head::Done(at, status),
+/// The response head at the start of the bytes held, read as the codec reads it: blank lines
+/// before the status line are skipped, a reason phrase is any bytes. Each [`ResponseScan::feed`]
+/// reads only the bytes added since the one before (spec ADM-35). One scan reads one head.
+#[derive(Debug, Default)]
+struct ResponseScan {
+    /// Start of the line not read whole yet.
+    line: usize,
+    /// Bytes searched for a line end.
+    searched: usize,
+    status: Option<u16>,
+    /// Bytes of the blank lines before the status line.
+    blanks: usize,
+    /// Bytes read, for the work bound of ADM-35.
+    read: usize,
+}
+
+impl ResponseScan {
+    /// Reads the bytes of `held` after those of the earlier calls, which must be its start.
+    fn feed(&mut self, held: &[u8]) -> Head {
+        while let Some(n) = held
+            .get(self.searched..)
+            .and_then(|rest| rest.iter().position(|&b| b == b'\n'))
+        {
+            let end = self.searched + n;
+            self.read += n + 1;
+            let line = &held[self.line..end];
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            self.searched = end + 1;
+            self.line = end + 1;
+            if line.is_empty() {
+                match self.status {
+                    None => {
+                        self.blanks = self.line;
+                        continue;
+                    }
+                    Some(status) => return Head::Done(self.line, status),
+                }
+            }
+            if self.status.is_none() {
+                self.read += line.len();
+                let code = line
+                    .split(|&b| b == b' ')
+                    .nth(1)
+                    .and_then(|code| std::str::from_utf8(code).ok())
+                    .and_then(|code| code.parse().ok());
+                match code {
+                    Some(code) => self.status = Some(code),
+                    None => return Head::Bad,
+                }
             }
         }
-        if status.is_none() {
-            let code = line
-                .split(|&b| b == b' ')
-                .nth(1)
-                .and_then(|code| std::str::from_utf8(code).ok())
-                .and_then(|code| code.parse().ok());
-            match code {
-                Some(code) => status = Some(code),
-                None => return Head::Bad,
-            }
-        }
+        self.read += held.len().saturating_sub(self.searched);
+        self.searched = held.len();
+        Head::Open
     }
-    Head::Open
+
+    /// Bytes of the blank lines before the head, while it is open: the codec skips them and
+    /// counts them in no head.
+    fn blanks(&self) -> usize {
+        self.blanks
+    }
 }
 
 impl<F: FnMut(Event)> Relay<F> {
@@ -521,13 +553,14 @@ impl<F: FnMut(Event)> Relay<F> {
                     // Held, not forwarded: the connection is not between two messages, and
                     // the idle close of a shutdown never cuts it.
                     self.primed.store(false, Ordering::Release);
-                    let (verdict, request) = loop {
-                        match held_head(&held) {
-                            (HeldHead::Open, request) if !ended => {
+                    let mut scan = HeldScan::new();
+                    let verdict = loop {
+                        match held_head(&mut scan, &held) {
+                            HeldHead::Open if !ended => {
                                 match tokio::time::timeout(self.stall, client.read(&mut buf)).await
                                 {
                                     // Nothing came for the stall.
-                                    Err(_) => break (HeldHead::Unjudged, request),
+                                    Err(_) => break HeldHead::Unjudged,
                                     Ok(read) => {
                                         let n = read.map_err(|e| (Side::Client, e))?;
                                         if n == 0 {
@@ -540,10 +573,13 @@ impl<F: FnMut(Event)> Relay<F> {
                                 }
                             }
                             // Cut by the client's FIN.
-                            (HeldHead::Open, request) => break (HeldHead::Unjudged, request),
-                            held => break held,
+                            HeldHead::Open => break HeldHead::Unjudged,
+                            verdict => break verdict,
                         }
                     };
+                    let request = scan.request();
+                    // Its copy of the head is not kept while the head waits for its turn.
+                    drop(scan);
                     let (whole, unjudged) = match verdict {
                         HeldHead::Whole { end, marked } => (Some((end, marked)), false),
                         _ => (None, true),
@@ -851,6 +887,8 @@ impl<F: FnMut(Event)> Relay<F> {
         let mut release = false;
         // A final response to a request is being written: its slot goes at its end.
         let mut answering = false;
+        // The scan of the response head held, kept from one read to the next while it is open.
+        let mut response = ResponseScan::default();
         loop {
             if held.is_empty() {
                 release = false;
@@ -904,8 +942,9 @@ impl<F: FnMut(Event)> Relay<F> {
                 && !release
                 && self.with(|codec| (codec.between_responses(), Vec::new()))
             {
-                let blanks = leading_blanks(&held);
-                match response_head(&held) {
+                let head = response.feed(&held);
+                let blanks = response.blanks();
+                match head {
                     Head::Open
                         if stripping
                             && (blanks >= HEAD_LIMIT || held.len() - blanks >= HEAD_LIMIT) =>
@@ -915,7 +954,8 @@ impl<F: FnMut(Event)> Relay<F> {
                         // head cannot be judged, so nothing of it is relayed.
                         return Err(self.unframed_close());
                     }
-                    Head::Open if held.len() - blanks < HEAD_LIMIT => {
+                    // Blank lines count in the 64 KiB: the codec skips them without end.
+                    Head::Open if blanks < HEAD_LIMIT && held.len() - blanks < HEAD_LIMIT => {
                         // A head that stalls is released after the stall when only a load
                         // marker is at stake; a stripped one is never written in part.
                         let stall = self
@@ -967,6 +1007,8 @@ impl<F: FnMut(Event)> Relay<F> {
                     _ => {}
                 }
             }
+            // The head is decided, or not held: the next one is read from its start.
+            response = ResponseScan::default();
             let limit = interim.unwrap_or(held.len());
             let ((used, popped, seen, unframed, done), ()) = {
                 let out = self.with(|codec| {
@@ -1403,6 +1445,223 @@ mod tests {
         assert_eq!(relayed.await.unwrap(), Outcome::Ok);
     }
 
+    /// The verdict of a scan that reads `held` in one read.
+    fn verdict(held: &[u8]) -> HeldHead {
+        held_head(&mut HeldScan::new(), held)
+    }
+
+    /// A head of 250 lines and exactly `HEAD_LIMIT` bytes, its blank line included, after
+    /// `start` (a request or a status line).
+    fn head_of_64_kib(start: &str) -> Vec<u8> {
+        let mut head = format!("{start}\r\n").into_bytes();
+        for i in 0..248 {
+            head.extend_from_slice(format!("x-pad-{i:03}: {}\r\n", "a".repeat(250)).as_bytes());
+        }
+        let room = HEAD_LIMIT - head.len() - "x-last: \r\n\r\n".len();
+        head.extend_from_slice(format!("x-last: {}\r\n\r\n", "b".repeat(room)).as_bytes());
+        assert_eq!(head.len(), HEAD_LIMIT);
+        head
+    }
+
+    #[test]
+    fn adm_35_a_held_request_head_fed_one_byte_per_read_is_read_once() {
+        let head = head_of_64_kib("GET /big HTTP/1.1");
+        let mut scan = HeldScan::new();
+        for n in 1..head.len() {
+            assert_eq!(held_head(&mut scan, &head[..n]), HeldHead::Open, "at {n}");
+            // Checked at each read, so that a rescan fails at once and not after minutes.
+            let read = scan.bytes_read();
+            assert!(read <= n, "at {n}: {read} bytes read");
+        }
+        assert_eq!(
+            held_head(&mut scan, &head),
+            HeldHead::Whole {
+                end: HEAD_LIMIT,
+                marked: false
+            }
+        );
+        let request = scan.request();
+        let read = scan.bytes_read();
+        assert!(read <= 2 * HEAD_LIMIT, "{read} bytes read");
+        assert_eq!(kept(&request), Some(0));
+    }
+
+    #[test]
+    fn adm_35_a_held_request_head_of_64_kib_without_its_end_is_read_once() {
+        let mut head = head_of_64_kib("GET /big HTTP/1.1");
+        head.truncate(HEAD_LIMIT - 2);
+        let mut scan = HeldScan::new();
+        for n in 1..HEAD_LIMIT - 2 {
+            assert_eq!(held_head(&mut scan, &head[..n]), HeldHead::Open, "at {n}");
+            let read = scan.bytes_read();
+            assert!(read <= n, "at {n}: {read} bytes read");
+        }
+        head.extend_from_slice(b"bb");
+        assert_eq!(held_head(&mut scan, &head), HeldHead::Unjudged);
+        let request = scan.request();
+        assert!(scan.bytes_read() <= 2 * HEAD_LIMIT);
+        assert_eq!(kept(&request), None);
+    }
+
+    #[test]
+    fn adm_35_a_held_response_head_fed_one_byte_per_read_is_read_once() {
+        let head = head_of_64_kib("HTTP/1.1 200 OK");
+        let mut scan = ResponseScan::default();
+        for n in 1..head.len() {
+            assert_eq!(scan.feed(&head[..n]), Head::Open, "at {n}");
+            let read = scan.read;
+            assert!(read <= 2 * n, "at {n}: {read} bytes read");
+        }
+        assert_eq!(scan.feed(&head), Head::Done(HEAD_LIMIT, 200));
+        let read = scan.read;
+        assert!(read <= 2 * HEAD_LIMIT, "{read} bytes read");
+    }
+
+    #[test]
+    fn adm_35_a_response_head_read_in_parts_reads_as_the_whole_head() {
+        let heads: [&[u8]; 9] = [
+            b"HTTP/1.1 200 OK\r\nA: b\r\n\r\nbody",
+            b"\r\n\nHTTP/1.1 204 No Content\n\n",
+            b"\r\n\r\r\nHTTP/1.1 200 OK\r\n\r\n",
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n",
+            b"HTTP/1.1 x\r\n\r\n",
+            b"\n\n\n",
+            b"HTTP/1.1 200",
+            b"",
+            b"\r\r",
+        ];
+        for head in heads {
+            // Every cut into two reads, and one byte per read.
+            for cut in 0..=head.len() {
+                let mut whole = ResponseScan::default();
+                let expected = whole.feed(head);
+                let mut parts = ResponseScan::default();
+                let first = parts.feed(&head[..cut]);
+                let got = if first == Head::Open {
+                    parts.feed(head)
+                } else {
+                    first
+                };
+                assert_eq!(got, expected, "{head:?} cut at {cut}");
+                if got == Head::Open {
+                    assert_eq!(parts.blanks(), whole.blanks(), "{head:?} cut at {cut}");
+                    assert_eq!(parts.blanks(), leading_blanks(head), "{head:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adm_35_a_request_head_read_in_parts_reads_as_the_whole_head() {
+        let heads: [&[u8]; 8] = [
+            b"GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"\r\n\nGET / HTTP/1.1\nHost: a\nMimic-Load-Run: x\n\nbody",
+            b"GET / HTTP/1.1\r\nX-A: 1\r\n folded\r\nMimic-Load-Run: x\r\n\r\n",
+            b"GET / HTTP/1.1\r\nBad Header : x\r\n",
+            b"POST / HTTP/1.1\r\nContent-Length: 5\r\nConnection: close\r\n\r\n12345",
+            b"GET / HTT",
+            b"\r\n\r\n\n",
+            b"",
+        ];
+        for head in heads {
+            let expected = (verdict(head), held_request_of(head));
+            for cut in 0..=head.len() {
+                let mut scan = HeldScan::new();
+                let first = held_head(&mut scan, &head[..cut]);
+                let got = if first == HeldHead::Open {
+                    held_head(&mut scan, head)
+                } else {
+                    first
+                };
+                assert_eq!((got, scan.request()), expected, "{head:?} cut at {cut}");
+            }
+        }
+    }
+
+    /// The ends of the reads that cut `len` bytes at `cuts` (each a position, any order), the
+    /// last one `len`.
+    fn read_ends(len: usize, cuts: &[u16]) -> Vec<usize> {
+        let mut ends: Vec<usize> = cuts
+            .iter()
+            .map(|&cut| usize::from(cut) % (len + 1))
+            .chain([len])
+            .collect();
+        ends.sort_unstable();
+        ends.dedup();
+        ends
+    }
+
+    /// `held_head` fed the bytes in the reads that end at `ends`, as the client pump feeds it:
+    /// it stops at the first verdict that is not open.
+    fn held_in_reads(held: &[u8], ends: &[usize]) -> (HeldHead, HeldRequest) {
+        let mut scan = HeldScan::new();
+        let mut verdict = HeldHead::Open;
+        for &end in ends {
+            verdict = held_head(&mut scan, &held[..end]);
+            if verdict != HeldHead::Open {
+                break;
+            }
+        }
+        (verdict, scan.request())
+    }
+
+    /// `ResponseScan` fed the bytes in the reads that end at `ends`, as the server pump feeds
+    /// it, with its blank bytes at the last read.
+    fn response_in_reads(held: &[u8], ends: &[usize]) -> (Head, usize) {
+        let mut scan = ResponseScan::default();
+        let mut head = Head::Open;
+        for &end in ends {
+            head = scan.feed(&held[..end]);
+            if head != Head::Open {
+                break;
+            }
+        }
+        (head, scan.blanks())
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(5_000))]
+
+        #[test]
+        fn adm_35_any_reads_of_a_request_head_give_the_verdict_of_one_read(
+            held in "(\r?\n){0,2}(GET|POST) /[a-z]{0,3} HTTP/1\\.[01]\r?\n\
+                     ((Content-Length|Connection|Mimic-Load-Run|Host|X-A)[ :]{1,2}[ -~\t]{0,8}\r?\n\
+                     |[ \t][a-z]{0,3}\r?\n){0,5}(\r?\n)?[ -~\r\n]{0,12}",
+            bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..200),
+            cuts in proptest::collection::vec(proptest::prelude::any::<u16>(), 0..12),
+        ) {
+            for held in [held.as_bytes(), &bytes[..]] {
+                let one = held_in_reads(held, &[held.len()]);
+                proptest::prop_assert_eq!(&one.0, &verdict(held));
+                proptest::prop_assert_eq!(&one.1, &held_request_of(held));
+                let reads = held_in_reads(held, &read_ends(held.len(), &cuts));
+                proptest::prop_assert_eq!(reads, one);
+            }
+        }
+
+        #[test]
+        fn adm_35_any_reads_of_a_response_head_give_the_verdict_of_one_read(
+            held in "(\r?\n){0,3}\r?(HTTP/1\\.1 [0-9x]{3}( [ -~]{0,5})?\r?\n)?\
+                     ([A-Za-z-]{1,6}: [ -~]{0,6}\r?\n){0,4}(\r?\n)?[ -~\r\n]{0,10}",
+            bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..200),
+            cuts in proptest::collection::vec(proptest::prelude::any::<u16>(), 0..12),
+        ) {
+            for held in [held.as_bytes(), &bytes[..]] {
+                let one = response_in_reads(held, &[held.len()]);
+                let reads = response_in_reads(held, &read_ends(held.len(), &cuts));
+                proptest::prop_assert_eq!(&reads.0, &one.0);
+                if one.0 == Head::Open {
+                    proptest::prop_assert_eq!(reads.1, one.1);
+                    proptest::prop_assert_eq!(one.1, leading_blanks(held));
+                }
+            }
+        }
+    }
+
+    fn held_request_of(held: &[u8]) -> HeldRequest {
+        mimic_core::proxy::http1::held_request(held)
+    }
+
     #[test]
     fn adm_22_held_head_tells_open_whole_and_unjudged() {
         for open in [
@@ -1412,11 +1671,11 @@ mod tests {
             b"\r\n\r\n\n",
             b"",
         ] {
-            assert_eq!(held_head(open).0, HeldHead::Open, "{open:?}");
+            assert_eq!(verdict(open), HeldHead::Open, "{open:?}");
         }
         let crlf = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
         assert_eq!(
-            held_head(crlf).0,
+            verdict(crlf),
             HeldHead::Whole {
                 end: crlf.len(),
                 marked: false
@@ -1424,7 +1683,7 @@ mod tests {
         );
         let lf = b"\r\n\nGET / HTTP/1.1\nHost: a\nMimic-Load-Run: x\n\nbody";
         assert_eq!(
-            held_head(lf).0,
+            verdict(lf),
             HeldHead::Whole {
                 end: lf.len() - 4,
                 marked: true
@@ -1435,22 +1694,22 @@ mod tests {
             b"GET / HTTP/1.1\r\nno colon here\r\n\r\n",
             b"GET / HTTP/1.1\r\nX-A: 1\r\n folded\r\nMimic-Load-Run: x\r\n\r\n",
         ] {
-            assert_eq!(held_head(unjudged).0, HeldHead::Unjudged, "{unjudged:?}");
+            assert_eq!(verdict(unjudged), HeldHead::Unjudged, "{unjudged:?}");
         }
         // Under the codec's 256 lines: the 64 KiB decide.
         let mut big = b"GET / HTTP/1.1\r\n".to_vec();
         while big.len() < HEAD_LIMIT {
             big.extend_from_slice(format!("x-pad: {}\r\n", "a".repeat(400)).as_bytes());
         }
-        assert_eq!(held_head(&big).0, HeldHead::Unjudged);
-        assert_eq!(held_head(&big[..HEAD_LIMIT - 1]).0, HeldHead::Open);
+        assert_eq!(verdict(&big), HeldHead::Unjudged);
+        assert_eq!(verdict(&big[..HEAD_LIMIT - 1]), HeldHead::Open);
         // Over them, the codec rejects the head at its 257th line.
         let mut long = b"GET / HTTP/1.1\r\n".to_vec();
         for _ in 0..256 {
             long.extend_from_slice(b"x: 1\r\n");
         }
-        assert_eq!(held_head(&long).0, HeldHead::Unjudged);
-        assert_eq!(held_head(&long[..long.len() - 7]).0, HeldHead::Open);
+        assert_eq!(verdict(&long), HeldHead::Unjudged);
+        assert_eq!(verdict(&long[..long.len() - 7]), HeldHead::Open);
     }
 
     #[test]
