@@ -9,20 +9,3 @@ misconfigurations:
     paths:
       - "chart.yaml"
     statement: "patch is limited to the controller's own MutatingWebhookConfiguration, by name (spec §11, INJ-20)"
-
-vulnerabilities:
-  # CVE-2026-124709 (HIGH) in libcrypto3, libssl3 and openssl 3.5.9-r0 of the upstream Valkey image
-  # (valkey/valkey 9.1.3 and 9.1.4 alpine). The fix (3.5.9-r2) is in Alpine, but no Valkey image is
-  # rebuilt on it yet. The chart runs valkey-server without TLS (templates/valkey.yaml: no --tls-*
-  # argument), so the OpenSSL code is not reachable from the network. Remove this entry when a Valkey
-  # image with libcrypto3 >= 3.5.9-r2 is pinned (#570); it expires on its own after 14 days.
-  - id: CVE-2026-124709
-    statement: "Valkey runs without TLS in this chart; OpenSSL is not reachable. Track #570."
-    expired_at: 2026-12-15
-  # CVE-2026-107494 (HIGH, a denial of service through unbounded QUIC frames) in libcrypto3 3.5.9-r0
-  # of the same upstream Valkey image. The fix (3.5.10-r0) is in Alpine, but no Valkey image is rebuilt
-  # on it yet. valkey-server runs without TLS in this chart and never uses QUIC, so the OpenSSL code is
-  # not reachable. Accepted by the maintainer on 2026-12-02, with the same expiry. Track #570.
-  - id: CVE-2026-107494
-    statement: "Valkey runs without TLS or QUIC in this chart; OpenSSL is not reachable. Track #570."
-    expired_at: 2026-12-15
