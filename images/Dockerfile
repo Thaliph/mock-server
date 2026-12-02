@@ -37,7 +37,7 @@ FROM eclipse-temurin:21-jdk@sha256:ebfbb18d11ff163ee83b21258acf12248af48d22a0fdf
 
 # e2e: headless Chromium of the UI check (UI-12, scripts/e2e/ui_browser.py). The digest is the multi-arch index
 # of the pinned tag. Dependabot proposes later releases after its cooldown.
-FROM docker.io/chromedp/headless-shell:159.0.8144.0@sha256:691a2f658d68e9855d4be3611b6818378c40bb92a0381a1a239db5c021117e9f AS e2e-chromium
+FROM docker.io/chromedp/headless-shell:159.0.8154.6@sha256:0a09ac93fbc9e0849dc2bc178fc29e0a9c1ff0b79ca64c03b46dbc0757b3c3ac AS e2e-chromium
 
 # Benchmarks (#436, scripts/bench.sh): fortio v1.76.0, the load generator and the echo server of the baseline, published
 # 2026-10-11 (GitHub release), outside the 14-day cooldown.
