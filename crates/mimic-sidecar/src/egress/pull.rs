@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use mimic_core::Mode;
 use mimic_core::discovery::egress::{EgressSet, Refusal};
 use mimic_core::mock::Index;
 use mimic_core::proxy::tls::Backoff;
@@ -131,7 +132,7 @@ impl Puller {
     /// One pull; how long to wait before the next.
     async fn pull(&mut self) -> Duration {
         let (fetched, announced) = self.fetch().await;
-        let wait = self.settle(fetched);
+        let wait = self.settle(fetched, announced.as_ref());
         // After the snapshot of the same answer: a sidecar that enters mock answers from it.
         if let Some(announced) = announced {
             self.snapshot.mode().observe(announced).await;
@@ -140,7 +141,7 @@ impl Puller {
     }
 
     /// Keeps or replaces the snapshot; how long to wait before the next pull.
-    fn settle(&mut self, fetched: Fetched) -> Duration {
+    fn settle(&mut self, fetched: Fetched, announced: Option<&Announced>) -> Duration {
         match fetched {
             Fetched::Set {
                 set,
@@ -149,13 +150,26 @@ impl Puller {
                 etag,
                 bytes,
             } => {
+                // An *emptied* pull (spec §7.7): in mock, a set of no endpoint replaces a
+                // snapshot that had some, and the controller still says `mock`. The store
+                // lost the mocks. The mode is the one held before this answer.
+                let held = self.snapshot.endpoints();
+                let emptied = endpoints == 0
+                    && held > 0
+                    && self.snapshot.mode().mode() == Mode::Mock
+                    && announced.is_some_and(|a| a.mode == Ok(Mode::Mock));
                 self.snapshot.replace(set, etag, bytes, SystemTime::now());
-                self.metrics.pull("ok");
+                if emptied {
+                    self.metrics.pull("emptied");
+                    tracing::warn!(target: "egress", endpoints = held, "mock set emptied");
+                } else {
+                    self.metrics.pull("ok");
+                }
                 self.metrics.set_snapshot(endpoints, bytes);
                 self.metrics.set_last_pull(unix_now());
                 tracing::debug!(
                     target: "egress",
-                    result = "ok",
+                    result = if emptied { "emptied" } else { "ok" },
                     bytes,
                     authorities,
                     endpoints,

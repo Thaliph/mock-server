@@ -376,6 +376,9 @@ pub fn drop_expired(
     let stale = |day: Option<u64>| day.unwrap_or(0).saturating_add(ttl_days) < today;
     let (mut endpoints, mut samples) = (0u64, 0u64);
     for key in report.endpoint_keys() {
+        if !directions.contains(&key.0) {
+            continue;
+        }
         let Some(stats) = report.stats_at_mut(&key) else {
             continue;
         };
@@ -387,7 +390,11 @@ pub fn drop_expired(
             endpoints += 1;
         }
     }
-    let authorities = report.drop_stale_authorities(stale);
+    let authorities = if directions.contains(&Direction::Outbound) {
+        report.drop_stale_authorities(stale)
+    } else {
+        0
+    };
     [
         (Kind::Endpoint, endpoints),
         (Kind::Sample, samples),

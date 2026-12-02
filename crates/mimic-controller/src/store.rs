@@ -694,6 +694,14 @@ impl Store {
         let _ = self.workloads.set(workloads);
     }
 
+    /// Whether the outbound part of the deployment is kept whatever its age: its effective mode
+    /// is `mock`, or the `MimicWorkload` cache is not there or has not synced (fail safe).
+    fn in_mock(&self, namespace: &str, deployment: &str) -> bool {
+        self.workloads
+            .get()
+            .is_none_or(|w| !w.is_synced() || w.effective(namespace, deployment).mock)
+    }
+
     /// The store limits (the push check uses `max_authorities` too).
     pub fn limits(&self) -> &Limits {
         &self.config.limits
@@ -1341,7 +1349,8 @@ impl Store {
             self.metrics.write("error");
             return;
         };
-        let written = redis::pipe()
+        let mut written = redis::pipe();
+        written
             .cmd("HSET")
             .arg(&k.pulls)
             .arg(pod)
@@ -1357,9 +1366,15 @@ impl Store {
             .cmd("PEXPIRE")
             .arg(&k.pulls)
             .arg(ttl_ms)
-            .ignore()
-            .query_async::<()>(&mut conn)
-            .await;
+            .ignore();
+        // A deployment in mock that nobody pushes for keeps its mocks (spec §7.7): `PEXPIRE` does
+        // not create a key that is absent.
+        if mode == "mock" {
+            for key in [&k.report, &k.outbound, &k.grpc, &k.meta] {
+                written.cmd("PEXPIRE").arg(key).arg(ttl_ms).ignore();
+            }
+        }
+        let written = written.query_async::<()>(&mut conn).await;
         if let Err(e) = written {
             self.failed(e).await;
             self.metrics.write("error");
@@ -1515,6 +1530,14 @@ impl Store {
         let read_sequences = sequences.clone();
 
         let (now, today) = (now_ms(), now_ms() / 1000 / DAY_SECS);
+        // Read once, before the merge (spec §7.3, "Retention in mock"): a deployment in mock
+        // answers from its outbound part, which no exchange stamps, so only the inbound part
+        // expires by age. Before the cache has synced the outbound part is kept too.
+        let directions: &[Direction] = if self.in_mock(namespace, deployment) {
+            &[Direction::Inbound]
+        } else {
+            &Direction::ALL
+        };
         let ttl_ms = u64::try_from(self.config.ttl.as_millis()).unwrap_or(u64::MAX);
         let mut outcomes = Vec::with_capacity(batch.len());
         let mut refused: BTreeMap<Refusal, u64> = BTreeMap::new();
@@ -1575,7 +1598,7 @@ impl Store {
             &mut report,
             today,
             self.config.ttl.as_secs() / DAY_SECS,
-            &Direction::ALL,
+            directions,
         );
         let unserialisable = |error: serde_json::Error| {
             tracing::error!(%error, namespace, deployment, "report not serialisable");
