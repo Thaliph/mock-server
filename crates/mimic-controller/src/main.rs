@@ -1,5 +1,5 @@
 //! `mimic-controller`: webhook, reconciler, sidecar API and UI (spec §2, §7). F0 provides the
-//! process skeleton and the Valkey connection that gates readiness.
+//! process skeleton and the Valkey health check, which does not gate readiness (HA-02).
 
 mod cert_manager;
 mod certs;
@@ -148,6 +148,7 @@ async fn run(config: Config) -> std::io::Result<()> {
     let store_metrics = store::StoreMetrics::register(metrics.registry_mut());
     let ui_metrics = ui::UiMetrics::register(metrics.registry_mut());
     let status_metrics = status::StatusMetrics::register(metrics.registry_mut());
+    let valkey_metrics = valkey::ValkeyMetrics::register(metrics.registry_mut());
     let load_metrics = loadtest::LoadMetrics::register(metrics.registry_mut());
     let mesh_metrics = mesh::MeshMetrics::register(metrics.registry_mut());
     // Constant for the process: set once, from the parsed configuration.
@@ -273,16 +274,14 @@ async fn run(config: Config) -> std::io::Result<()> {
         }
         .run(config.push.status_interval),
     );
-    let health = valkey::Health::spawn(config.valkey);
+    valkey::spawn_health(config.valkey, valkey_metrics);
     let readiness = Readiness::new({
         let (cache, cert, seed) = (cache.clone(), cert.clone(), seed.clone());
         move || {
-            let up = health.is_up();
             let (certificate, synced) = (cert.is_loaded(), cache.is_synced());
             let seeded = seed.is_loaded();
             async move {
                 let missing: Vec<&str> = [
-                    (up, "valkey unreachable"),
                     (certificate, "webhook certificate not loaded"),
                     (synced, "MimicWorkload cache not synced"),
                     (seeded, "TLS seed not loaded"),

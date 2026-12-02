@@ -1,11 +1,11 @@
-//! Connection to Valkey, the controller's only state (spec §7, FND-06).
+//! Connection to Valkey, the controller's only state (spec §7, FND-06, HA-02).
 
 use redis::IntoConnectionInfo;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mimic_runtime::config::{ConfigError, Env};
+use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::registry::Registry;
 use redis::aio::MultiplexedConnection;
 
 const CHECK_EVERY: Duration = Duration::from_secs(1);
@@ -60,40 +60,46 @@ fn percent_encode(value: &str) -> String {
         .collect()
 }
 
-/// Pings Valkey every second and keeps the result for `/readyz`; logs each transition once.
-pub struct Health {
-    up: AtomicBool,
+/// `mimic_valkey_up` (spec §9): 1 while the last `PING` got an answer, else 0.
+#[derive(Clone)]
+pub struct ValkeyMetrics {
+    up: Gauge,
 }
 
-impl Health {
-    pub fn is_up(&self) -> bool {
-        self.up.load(Ordering::Relaxed)
+impl ValkeyMetrics {
+    pub fn register(registry: &mut Registry) -> ValkeyMetrics {
+        let metrics = ValkeyMetrics {
+            up: Gauge::default(),
+        };
+        registry.register(
+            "valkey_up",
+            "1 when the last PING to Valkey got an answer, else 0",
+            metrics.up.clone(),
+        );
+        metrics
     }
+}
 
-    pub fn spawn(client: redis::Client) -> Arc<Health> {
-        let health = Arc::new(Health {
-            up: AtomicBool::new(false),
-        });
-        let state = health.clone();
-        tokio::spawn(async move {
-            let mut conn: Option<MultiplexedConnection> = None;
-            let mut reported: Option<bool> = None;
-            loop {
-                let result = ping(&client, &mut conn).await;
-                let up = result.is_ok();
-                state.up.store(up, Ordering::Relaxed);
-                if reported != Some(up) {
-                    match result {
-                        Ok(()) => tracing::info!("valkey reachable"),
-                        Err(error) => tracing::warn!(%error, "valkey unreachable"),
-                    }
-                    reported = Some(up);
+/// Pings Valkey every second, keeps the result in `mimic_valkey_up` and logs each transition
+/// once. The readiness of the controller does not depend on it (FND-06, HA-02).
+pub fn spawn_health(client: redis::Client, metrics: ValkeyMetrics) {
+    tokio::spawn(async move {
+        let mut conn: Option<MultiplexedConnection> = None;
+        let mut reported: Option<bool> = None;
+        loop {
+            let result = ping(&client, &mut conn).await;
+            let up = result.is_ok();
+            metrics.up.set(i64::from(up));
+            if reported != Some(up) {
+                match result {
+                    Ok(()) => tracing::info!("valkey reachable"),
+                    Err(error) => tracing::warn!(%error, "valkey unreachable"),
                 }
-                tokio::time::sleep(CHECK_EVERY).await;
+                reported = Some(up);
             }
-        });
-        health
-    }
+            tokio::time::sleep(CHECK_EVERY).await;
+        }
+    });
 }
 
 async fn ping(
