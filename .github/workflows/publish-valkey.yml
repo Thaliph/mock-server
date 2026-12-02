@@ -96,6 +96,9 @@ jobs:
       packages: write
       id-token: write # cosign keyless signature
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: digest-valkey-*
@@ -121,6 +124,12 @@ jobs:
           digest=$(docker buildx imagetools inspect "$REPO:$tag" --format '{{json .Manifest}}' | jq -r .digest)
           [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no index digest for $REPO:$tag"; exit 1; }
           cosign sign --yes "$REPO@$digest"
+          # As release.yml: the index holds both platforms with their attestations, and the signature
+          # is this workflow's, at this ref.
+          scripts/check-index.sh "$REPO@$digest"
+          cosign verify "$REPO@$digest" \
+            --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/publish-valkey.yml@$GITHUB_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
           {
             echo "### mimic-valkey"
             echo
