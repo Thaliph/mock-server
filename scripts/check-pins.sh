@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # #273: the images that the chart and CI use outside the product images are the ones pinned in
-# images/Dockerfile, which Dependabot updates. Fails when the Valkey image of values.yaml or the kind
-# node image of ci.yml differs from its stage there, so a bump of images/Dockerfile must be carried
-# into both places (the e2e script reads images/Dockerfile directly).
+# images/Dockerfile, which Dependabot updates. Fails when an image of values.yaml or the kind node image
+# of ci.yml differs from its stage there, so a bump of images/Dockerfile must be carried into both places
+# (the e2e script reads images/Dockerfile directly). The Valkey image is the published one (#570).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail_rte25() { echo "rte_25: $*" >&2; exit 1; }
 
 valkey_chart=$(yq '.valkey.image.repository + ":" + .valkey.image.tag + "@" + .valkey.image.digest' deploy/helm/mimic/values.yaml)
-valkey_pin=$(scripts/pinned-image.sh valkey)
-if [ "$valkey_chart" != "$valkey_pin" ]; then
-  echo "values.yaml valkey.image is $valkey_chart, images/Dockerfile says $valkey_pin" >&2
+# #570: the Valkey image of the chart is the image that the project publishes (workflow publish-valkey),
+# pinned by the digest of its index. The upstream pin in images/valkey/Dockerfile is its base, not the chart's image.
+if [[ ! $valkey_chart =~ ^ghcr\.io/thaliph/mimic-valkey:[0-9]{8}-[0-9a-f]{7}@sha256:[0-9a-f]{64}$ ]]; then
+  echo "values.yaml valkey.image is $valkey_chart, not ghcr.io/thaliph/mimic-valkey:<date>-<commit>@sha256:<digest>" >&2
   exit 1
 fi
 
@@ -108,4 +109,4 @@ job_node=$(yq '.jobs.e2e-autoscaling.steps[] | select(.uses | test("^helm/kind-a
 grep -qF 'pinned-image.sh kind-node-keda' scripts/e2e-autoscaling.sh || { echo "scripts/e2e-autoscaling.sh does not default to the kind-node-keda stage" >&2; exit 1; }
 echo "pins: the KEDA images match images/Dockerfile; the keda chart archive SHA-256 is the same in scripts/keda-chart.sh, the values and the spec; the e2e-autoscaling node is kind-node-keda"
 
-echo "pins: the e2e gRPC requirements are hashed; the Valkey image, the Valkey exporter image, the Prometheus and Grafana images and the kind node image match images/Dockerfile"
+echo "pins: the e2e gRPC requirements are hashed; the Valkey image is the published digest, the Valkey exporter image, the Prometheus and Grafana images and the kind node image match images/Dockerfile"
