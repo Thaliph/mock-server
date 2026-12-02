@@ -359,7 +359,9 @@ Do these steps in this order when the controller works again.
      -o custom-columns='NAME:.metadata.name,INJECTED:.metadata.annotations.mimic\.platform\.io/injected'
    ```
 
-   A running pod is never injected. Restart their deployments:
+   The `Applied` column of `kubectl -n <namespace> get mimicworkload` is `False` while such pods
+   run, and `kubectl describe` shows the reason `PodsWithoutSidecar`. A running pod is never
+   injected. Restart their deployments:
 
    ```bash
    kubectl -n <namespace> rollout restart deployment/<name>
