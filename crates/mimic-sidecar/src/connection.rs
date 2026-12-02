@@ -8,6 +8,7 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mimic_core::mock::{Opaque, OpaqueAction, opaque as opaque_action};
 use mimic_core::proxy::authority::{http1_request_host, normalise_authority};
 use mimic_core::proxy::tls::{ClientHello, Parsed, Reason, parse_client_hello};
 use mimic_core::proxy::{DETECT_LIMIT, Detection, detect};
@@ -107,8 +108,10 @@ pub(crate) async fn handle(
     };
     // Whether a passthrough entry makes this connection one of discovery's.
     let mut passthrough = false;
+    // The kind of an opaque connection that mock relays (spec §8 "Opaque TCP in mock").
+    let mut relaying = None;
     if let Some(mock) = &mock {
-        match mock_first(&mut client, mock, dst, stall, abort.as_mut()).await {
+        match mock_first(&mut client, mock, dst, stall, MOCK_WAIT, abort.as_mut()).await {
             MockFirst::Route(route) => {
                 serve_mock(&shared, mock, dst, started, client, route, abort.as_mut()).await;
                 return;
@@ -118,7 +121,66 @@ pub(crate) async fn handle(
                 passthrough = true;
                 read = buf;
             }
-            MockFirst::Other(buf) => read = buf,
+            MockFirst::Other(buf) => {
+                let kind = if buf.is_empty() {
+                    Opaque::Silent
+                } else {
+                    Opaque::Tcp
+                };
+                // Opaque traffic carries no name: only the IP entries match it (spec §8).
+                let listed = mock.passthrough().matches(None, dst.ip());
+                match opaque_action(kind, listed, mock.tcp()) {
+                    OpaqueAction::Passthrough => {
+                        mock.connection("passthrough");
+                        passthrough = true;
+                        read = buf;
+                    }
+                    OpaqueAction::Relay => {
+                        relaying = Some(if buf.is_empty() { "silent" } else { "tcp" });
+                        read = buf;
+                    }
+                    OpaqueAction::Close => {
+                        refuse_opaque(&shared, mock, dst, started, "tcp", buf.len());
+                        return;
+                    }
+                    OpaqueAction::Wait => {
+                        // Never connected: the client's first bytes decide, until the stall
+                        // after the accept (30 s by default).
+                        let left = stall.saturating_sub(started.elapsed());
+                        match mock_first(&mut client, mock, dst, stall, left, abort.as_mut()).await
+                        {
+                            MockFirst::Route(route) => {
+                                serve_mock(
+                                    &shared,
+                                    mock,
+                                    dst,
+                                    started,
+                                    client,
+                                    route,
+                                    abort.as_mut(),
+                                )
+                                .await;
+                                return;
+                            }
+                            MockFirst::Passthrough(buf) => {
+                                mock.connection("passthrough");
+                                passthrough = true;
+                                read = buf;
+                            }
+                            MockFirst::Other(buf) => {
+                                refuse_opaque(&shared, mock, dst, started, "silent", buf.len());
+                                return;
+                            }
+                            // Closed, or stalled in an incomplete prefix: still a refused
+                            // connection, written and counted once.
+                            MockFirst::Gone => {
+                                refuse_opaque(&shared, mock, dst, started, "silent", 0);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
             MockFirst::Gone => return,
         }
     }
@@ -223,6 +285,8 @@ pub(crate) async fn handle(
         mock: None,
         balanced,
         counted: false,
+        traffic: "tcp",
+        relayed: None,
     };
     let mut upstream = upstream;
     let first = first_bytes(&mut client, &mut upstream, read, stall, abort.as_mut()).await;
@@ -265,6 +329,11 @@ pub(crate) async fn handle(
     {
         conn.mock = Some(mock.clone());
     }
+    conn.traffic = match (&first, relaying) {
+        (_, Some(traffic)) => traffic,
+        (First::Opaque { .. }, None) => "silent",
+        (First::Client(..), None) => "tcp",
+    };
     let served = match first {
         First::Client(detection, buf) => {
             tracing::debug!(direction = direction.as_str(), %dst, ?detection, "protocol detected");
@@ -305,6 +374,7 @@ pub(crate) async fn handle(
         && matches!(served, Served::Tunnel(..))
     {
         mock.connection("tunnel");
+        conn.relayed = Some(mock.relayed(dst, conn.traffic));
     }
     conn.serve(
         served,
@@ -313,6 +383,34 @@ pub(crate) async fn handle(
         abort.as_mut(),
     )
     .await;
+}
+
+/// A `tcp` or `silent` connection that `refuse` closes (spec §8 "Opaque TCP in mock"): nothing
+/// was connected. Written with its `traffic`, and logged once per destination and mode period.
+fn refuse_opaque(
+    shared: &Arc<Shared>,
+    mock: &Mock,
+    dst: SocketAddr,
+    started: Instant,
+    traffic: &'static str,
+    bytes_in: usize,
+) {
+    let conn = Conn {
+        shared,
+        direction: Direction::Outbound,
+        dst,
+        started,
+        tls: false,
+        sni: None,
+        interception: None,
+        mock: None,
+        balanced: None,
+        counted: false,
+        traffic: "tcp",
+        relayed: None,
+    };
+    conn.mock_closed_as(mock, "tcp", bytes_in as u64, Some(traffic));
+    mock.refused(dst, traffic);
 }
 
 /// The §5 decision for a ClientHello in `buf` sent to `dst`.
@@ -383,6 +481,8 @@ async fn serve_mesh(
         mock: None,
         balanced: None,
         counted: false,
+        traffic: "tcp",
+        relayed: None,
     };
     let origin = tls.map(|t| t.origin);
     shared.proxy().connection(
@@ -495,6 +595,8 @@ async fn serve_mesh_tls(
         mock: None,
         balanced: None,
         counted: false,
+        traffic: "tcp",
+        relayed: None,
     };
     let accepted = tls
         .accept(client, hello, &plan, alpn.map(<[u8]>::to_vec))
@@ -703,6 +805,8 @@ async fn serve_mock(
         mock: None,
         balanced: None,
         counted: false,
+        traffic: "tcp",
+        relayed: None,
     };
     match route {
         MockRoute::Http(h2, buf, first) => {
@@ -821,20 +925,21 @@ enum MockFirst {
     Gone,
 }
 
-/// Waits for the first bytes of the client without connecting (spec §8): at most
-/// [`MOCK_WAIT`] for the first byte (a server-first protocol), then the usual stall of an
+/// Waits for the first bytes of the client without connecting (spec §8): at most `wait` for
+/// the first byte ([`MOCK_WAIT`] for a server-first protocol), then the usual stall of an
 /// incomplete prefix.
 async fn mock_first(
     client: &mut TcpStream,
     mock: &Mock,
     dst: SocketAddr,
     stall: Duration,
+    wait: Duration,
     abort: impl Future<Output = ()>,
 ) -> MockFirst {
     let mut abort = pin!(abort);
     let mut buf = Vec::new();
     let mut first = None;
-    let silent = tokio::time::sleep(MOCK_WAIT);
+    let silent = tokio::time::sleep(wait);
     let mut silent = pin!(silent);
     // One deadline from the first byte, not one per read: a client trickling bytes is cut too.
     let deadline = tokio::time::sleep(stall);
@@ -918,6 +1023,11 @@ struct Conn<'a> {
     balanced: Option<(Arc<str>, SocketAddr, u32)>,
     /// The connection was counted in the connection metrics already (one that left `hyper`).
     counted: bool,
+    /// An opaque cleartext tunnel: `tcp` (the client spoke first) or `silent` (#608).
+    traffic: &'static str,
+    /// The mode period in which the tunnel was counted as a relayed connection (spec §8
+    /// "Relayed connections").
+    relayed: Option<u64>,
 }
 
 impl Conn<'_> {
@@ -1066,8 +1176,14 @@ impl Conn<'_> {
             tap.tunnel(kind, dst, self.tls, self.sni.clone(), None);
         }
         // TLS passed through and decrypted opaque streams are not kept by the mock; non-HTTP
-        // cleartext tunnels are (spec §8 "Switching").
+        // cleartext tunnels are (spec §8 "Switching"), unless the policy is `refuse` and no
+        // passthrough IP entry matches them (#608).
         let closes = self.mock.as_ref().filter(|_| protocol == "tls" || self.tls);
+        let refusable = self
+            .shared
+            .mock()
+            .filter(|_| direction == Direction::Outbound && protocol == "tcp" && !self.tls)
+            .filter(|mock| !mock.passthrough().matches(None, dst.ip()));
         let tunnelled = opaque::tunnel(
             &mut client,
             &mut upstream,
@@ -1076,15 +1192,16 @@ impl Conn<'_> {
             early,
             abort.as_mut(),
             async {
-                match closes {
-                    Some(mock) => mock.entered().await,
-                    None => std::future::pending().await,
+                match (closes, refusable) {
+                    (Some(mock), _) => mock.entered().await,
+                    (None, Some(mock)) => mock.guard_tunnel(dst, self.traffic, self.relayed).await,
+                    (None, None) => std::future::pending().await,
                 }
             },
         )
         .await;
         if tunnelled.outcome == access::Outcome::MockClosed
-            && let Some(mock) = closes
+            && let Some(mock) = closes.or(refusable)
         {
             mock.connection("closed");
         }
@@ -1113,6 +1230,7 @@ impl Conn<'_> {
                 .map(|(backend, ..)| backend.to_string()),
             upstream: self.balanced.as_ref().map(|(_, upstream, _)| *upstream),
             attempts: self.balanced.as_ref().map(|(.., attempts)| *attempts),
+            traffic: None,
         });
     }
 }
@@ -1281,6 +1399,17 @@ impl Conn<'_> {
     /// A connection the mock closes (spec §8): counted and written as a `connection` line with
     /// `result: mock_closed`; nothing was sent to the destination.
     fn mock_closed(&self, mock: &Mock, protocol: &'static str, bytes_in: u64) {
+        self.mock_closed_as(mock, protocol, bytes_in, None);
+    }
+
+    /// The same, with the `traffic` of a connection that the TCP policy closed (#608).
+    fn mock_closed_as(
+        &self,
+        mock: &Mock,
+        protocol: &'static str,
+        bytes_in: u64,
+        traffic: Option<&'static str>,
+    ) {
         mock.connection("closed");
         self.shared
             .proxy()
@@ -1298,6 +1427,7 @@ impl Conn<'_> {
             backend: None,
             upstream: None,
             attempts: None,
+            traffic,
         });
     }
 }

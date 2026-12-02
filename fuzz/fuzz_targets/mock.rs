@@ -11,13 +11,16 @@
 //! 6. the request body;
 //! 7. an egress set, as `EgressSet::from_json` reads it. A set it refuses is replaced by the
 //!    projection of the outbound part of a recorded report, so that the request parts always
-//!    meet a real set.
+//!    meet a real set;
+//! 8. a `Mimic-Relayed` value (spec §7.7, MTC-06), as a sidecar would send it.
 //!
 //! A canary (a 32-character string) is added to the request's query, headers and body. The
 //! signature, the lookup, the tiers and the answer never panic, and every answer is a miss or
 //! satisfies the MCK-04 property: its headers and body come from a sample of the request's
 //! authority or from the fixed values, and the canary is not in it (unless the set holds it).
-//! The latency draw stays within 300 s.
+//! The latency draw stays within 300 s. The `Mimic-Relayed` check never panics; what it accepts
+//! holds 1 to 8 destinations, and its canonical form is at most 512 bytes and passes the check
+//! unchanged.
 
 #![no_main]
 
@@ -28,7 +31,10 @@ use mimic_core::discovery::report::Report;
 use mimic_core::discovery::sample::Payload;
 use mimic_core::grpc::frame::Parser;
 use mimic_core::grpc::wire::Message;
-use mimic_core::mock::{Index, MAX_DELAY_MS, Miss, Random, Request, draw, signature};
+use mimic_core::mock::{
+    Index, MAX_DELAY_MS, MAX_RELAYED, MAX_RELAYED_BYTES, Miss, Random, Relayed, Request, draw,
+    signature,
+};
 
 const PUSH: usize = 16;
 const PUSH_AUTHORITIES: usize = 16;
@@ -147,6 +153,20 @@ fn check(
     );
 }
 
+/// The `Mimic-Relayed` check (spec §7.7): bounded, and its canonical form is a fixed point.
+fn check_relayed(part: &[u8]) {
+    let Ok(value) = std::str::from_utf8(part) else {
+        return;
+    };
+    if let Some(checked) = Relayed::parse(value) {
+        assert!((1..=MAX_RELAYED).contains(&checked.destinations.len()));
+        assert!(value.len() <= MAX_RELAYED_BYTES);
+        let canonical = checked.canonical();
+        assert!(canonical.len() <= MAX_RELAYED_BYTES);
+        assert_eq!(Relayed::parse(&canonical).as_ref(), Some(&checked));
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     let mut parts = data.split(|b| *b == 0);
     let mut next = || parts.next().unwrap_or_default();
@@ -159,6 +179,7 @@ fuzz_target!(|data: &[u8]| {
     let header_lines = text(next());
     let body = next();
     let set = set_of(next());
+    check_relayed(next());
     let seed = data.iter().fold(0x9e37_79b9_7f4a_7c15u64, |h, b| {
         (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3)
     });

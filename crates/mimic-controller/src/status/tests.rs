@@ -818,6 +818,128 @@ fn mck_09_the_crd_prints_a_mode_pods_column() {
     }
 }
 
+// --- MTC-06, MTC-01 (#608) ------------------------------------------------------------
+
+async fn relayed_field(ns: &str, dep: &str, pod: &str, field: Option<&str>) {
+    let k = crate::store::keys(ns, dep).unwrap();
+    let mut conn = redis::Client::open(valkey_url().as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let mut cmd = match field {
+        Some(_) => redis::cmd("HSET"),
+        None => redis::cmd("HDEL"),
+    };
+    cmd.arg(k.relayed).arg(pod);
+    if let Some(field) = field {
+        cmd.arg(field);
+    }
+    let _: () = cmd.query_async(&mut conn).await.unwrap();
+}
+
+#[tokio::test]
+async fn mtc_06_status_mode_lists_the_relayed_destinations_of_the_pods_in_mock() {
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
+    let ns = unique("mtc06");
+    let mut s = setup(&valkey_url(), &[(&ns, "w1", "front")]);
+    s.reconciler.window = Duration::from_secs(10);
+    s.reconciler.cache.set_mock(&ns, "w1", mock_settings());
+    let now = now_ms();
+    pulled(&ns, "front", "front-a", &format!("mock {now}")).await;
+    pulled(&ns, "front", "front-b", &format!("mock {now}")).await;
+    pulled(&ns, "front", "front-c", &format!("discovery {now}")).await;
+    let a = "10.0.0.2:5432,[fd00::1]:6379";
+    relayed_field(&ns, "front", "front-a", Some(a)).await;
+    relayed_field(&ns, "front", "front-b", Some("10.0.0.1:80,more")).await;
+    relayed_field(&ns, "front", "front-c", Some("10.0.0.3:80")).await;
+    s.reconciler.tick(now).await;
+    assert_eq!(
+        s.sink.modes()[0].2,
+        json!({"mode": "mock", "pods": 2, "otherPods": 1, "readyReplicas": 0,
+            "relayed": ["10.0.0.1:80", "10.0.0.2:5432", "[fd00::1]:6379"],
+            "relayedTruncated": true})
+    );
+
+    // Without `more`: `relayedTruncated` is absent. An unreadable field is skipped.
+    relayed_field(&ns, "front", "front-b", Some("db:5432")).await;
+    s.reconciler.tick(now).await;
+    s.reconciler.tick(now).await;
+    let modes = s.sink.modes();
+    assert_eq!(
+        modes.last().unwrap().2,
+        json!({"mode": "mock", "pods": 2, "otherPods": 1, "readyReplicas": 0,
+            "relayed": ["10.0.0.2:5432", "[fd00::1]:6379"]})
+    );
+    let raw = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        raw.matches("stored relayed unreadable").count(),
+        1,
+        "logged once per streak"
+    );
+
+    // No field left: both fields are absent.
+    relayed_field(&ns, "front", "front-a", None).await;
+    relayed_field(&ns, "front", "front-b", None).await;
+    s.reconciler.tick(now).await;
+    assert_eq!(
+        s.sink.modes().last().unwrap().2,
+        json!({"mode": "mock", "pods": 2, "otherPods": 1, "readyReplicas": 0})
+    );
+
+    // Outside mock, the fields of pods in discovery are not listed.
+    relayed_field(&ns, "front", "front-a", Some(a)).await;
+    s.reconciler.cache.set_mock(
+        &ns,
+        "w1",
+        mimic_core::mock::MockSettings {
+            discovery: true,
+            ..Default::default()
+        },
+    );
+    s.reconciler.tick(now).await;
+    assert_eq!(
+        s.sink.modes().last().unwrap().2,
+        json!({"mode": "discovery", "pods": 1, "otherPods": 2, "readyReplicas": 0})
+    );
+}
+
+#[test]
+fn mtc_01_the_crd_has_spec_mock_tcp_relay_or_refuse_with_relay_by_default() {
+    let crd = include_str!("../../../../deploy/helm/mimic/templates/crd.yaml");
+    let tcp = crd
+        .split_once("\n                    tcp:\n")
+        .map(|(_, rest)| rest)
+        .expect("spec.mock.tcp");
+    let block: String = tcp
+        .lines()
+        .take_while(|line| line.starts_with("                      "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(block.contains("type: string"), "not a string");
+    assert!(
+        block.contains("enum: [relay, refuse]"),
+        "not relay or refuse"
+    );
+    assert!(block.contains("default: relay"), "not relay by default");
+    // The status of #608.
+    let relayed = crd
+        .split_once("\n                    relayed:\n")
+        .map(|(_, rest)| rest)
+        .expect("status.mode.relayed");
+    let block: String = relayed
+        .lines()
+        .take_while(|line| line.starts_with("                      "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(block.contains("type: array"), "not an array");
+    assert!(block.contains("maxItems: 8"), "not at most 8");
+    assert!(
+        crd.contains("\n                    relayedTruncated:\n"),
+        "no relayedTruncated"
+    );
+}
+
 fn deployments_gauge(metrics: &Metrics) -> i64 {
     metrics
         .encode()

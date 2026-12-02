@@ -309,6 +309,7 @@ impl Admission {
             mode: effective.mode().to_string(),
             latency_factor: effective.factor_text(),
             mock_passthrough: effective.passthrough,
+            mock_tcp: effective.tcp,
         })
     }
 
@@ -1137,6 +1138,7 @@ pub(crate) mod tests {
             discovery: false,
             factor,
             passthrough: passthrough.iter().map(|p| p.to_string()).collect(),
+            tcp: crate::workloads::TcpPolicy::Relay,
         };
         cache.set_mock("shop", "w2", mock(50, &["db.test", "a.test"]));
         cache.set_mock("shop", "w3", mock(300, &["not-mine.test"]));
@@ -1147,6 +1149,44 @@ pub(crate) mod tests {
         assert_eq!(env["MIMIC_MODE"], "mock");
         assert_eq!(env["MIMIC_MOCK_LATENCY_FACTOR"], "0.5");
         assert_eq!(env["MIMIC_MOCK_PASSTHROUGH"], "a.test,db.test");
+    }
+
+    #[tokio::test]
+    async fn mtc_01_the_sidecar_gets_mimic_mock_tcp_only_for_refuse() {
+        use crate::workloads::{MockSettings, TcpPolicy};
+        let settings = |mock, tcp| MockSettings {
+            mock,
+            discovery: !mock,
+            tcp,
+            ..MockSettings::default()
+        };
+        // `w1` (mock, relay) and `w3` (another deployment, refuse); `w2` (discovery) as given.
+        let env = |w2: Option<TcpPolicy>| {
+            let cache = WorkloadCache::synced_with_settings(&[
+                ("shop", "w1", "shop", &[], &[]),
+                ("shop", "w2", "shop", &[], &[]),
+                ("shop", "w3", "other", &[], &[]),
+            ]);
+            cache.set_mock("shop", "w1", settings(true, TcpPolicy::Relay));
+            cache.set_mock("shop", "w3", settings(true, TcpPolicy::Refuse));
+            if let Some(tcp) = w2 {
+                cache.set_mock("shop", "w2", settings(false, tcp));
+            }
+            async move {
+                let (router, _, _) = setup_cache(cache, true);
+                sidecar_env(&admit(&router, "/inject/namespace", review("u", "shop", &pod())).await)
+            }
+        };
+        let found = env(None).await;
+        assert_eq!(found["MIMIC_MODE"], "mock");
+        // `w3` names another deployment: its `refuse` does not apply.
+        assert!(!found.contains_key("MIMIC_MOCK_TCP"));
+        let found = env(Some(TcpPolicy::Relay)).await;
+        assert!(!found.contains_key("MIMIC_MOCK_TCP"));
+        // A second workload of the deployment, in `discovery`, says `refuse`: it wins.
+        let found = env(Some(TcpPolicy::Refuse)).await;
+        assert_eq!(found["MIMIC_MODE"], "mock");
+        assert_eq!(found["MIMIC_MOCK_TCP"], "refuse");
     }
 
     #[tokio::test]

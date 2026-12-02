@@ -20,6 +20,7 @@ fn workload(s: &Setup, namespace: &str, name: &str, mock: bool, factor: u32) {
             discovery: !mock,
             factor,
             passthrough: Vec::new(),
+            tcp: crate::workloads::TcpPolicy::Relay,
         },
     );
 }

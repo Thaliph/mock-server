@@ -7,7 +7,9 @@ mod convergence;
 mod effective;
 mod index;
 mod latency;
+mod relayed;
 mod signature;
+mod tcp;
 
 #[cfg(test)]
 mod tests;
@@ -15,6 +17,8 @@ mod tests;
 mod tests_applied;
 #[cfg(test)]
 mod tests_convergence;
+#[cfg(test)]
+mod tests_tcp;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -22,14 +26,16 @@ use std::sync::Arc;
 use crate::discovery::histogram::Histogram;
 
 pub use applied::{Applied, Condition, ConditionStatus, ModeAppliedInput, mode_applied};
-pub use convergence::{Convergence, convergence};
+pub use convergence::{Convergence, RelayedStatus, convergence, relayed_status};
 pub use effective::{DEFAULT_FACTOR, Effective, MockSettings, effective};
 pub use index::Index;
 pub use latency::{
     MAX_DELAY_MS, MAX_FACTOR, Random, draw, factor_number, format_factor, offsets, parse_factor,
     parse_factor_header, parse_mode_header, scale,
 };
+pub use relayed::{Destination, MAX_RELAYED, MAX_RELAYED_BYTES, Relayed, relayed_header};
 pub use signature::{Signature, signature};
+pub use tcp::{Opaque, OpaqueAction, TcpPolicy, opaque, parse_tcp_header};
 
 /// A request as a mocked connection reads it. Bodies are already content-decoded and cut to
 /// the capture limit of spec §8.

@@ -138,7 +138,7 @@ type: Opaque
 
 ---
 # Source: mimic/templates/crd.yaml
-# MimicWorkload (spec §7, §7.1): spec.deployment, spec.mode, (F10) spec.mock, (F3) spec.tls.exclude and (F4) spec.discovery.redact, (F5) status.discovery, (#606) status.conditions.
+# MimicWorkload (spec §7, §7.1): spec.deployment, spec.mode, (F10) spec.mock (#608: spec.mock.tcp), (F3) spec.tls.exclude and (F4) spec.discovery.redact, (F5) status.discovery, (#606) status.conditions.
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
@@ -255,6 +255,18 @@ spec:
                       type: integer
                       format: int64
                       default: 0
+                    relayed:
+                      description: >-
+                        Destinations `<ip>:<port>` that pods in mock relayed as opaque TCP (spec §7.4, §8), in address order,
+                        at most 8. Absent when there is none or the effective mode is not `mock`.
+                      type: array
+                      maxItems: 8
+                      items:
+                        type: string
+                        maxLength: 47
+                    relayedTruncated:
+                      description: The pods relayed more destinations than `relayed` lists. Absent when false.
+                      type: boolean
                     # Defaulted like the counts above (spec §7.4 "Mode applied").
                     readyReplicas:
                       description: status.readyReplicas of the Deployment at the last status pass; 0 when it is absent.
@@ -345,6 +357,14 @@ spec:
                         type: string
                         maxLength: 253
                         pattern: '^((\*\.)?[A-Za-z0-9_]([-A-Za-z0-9_]{0,61}[A-Za-z0-9_])?(\.[A-Za-z0-9_]([-A-Za-z0-9_]{0,61}[A-Za-z0-9_])?)*\.?|[0-9A-Fa-f.]*:[0-9A-Fa-f:.]+)$'
+                    tcp:
+                      description: >-
+                        Opaque TCP in mock (spec §8): `relay` connects and relays non-HTTP cleartext TCP, counted and listed in
+                        `status.mode.relayed`; `refuse` closes it, unless its destination IP is an IP entry of `passthrough`.
+                        `refuse` wins when any MimicWorkload of the Deployment says it, whatever its mode.
+                      type: string
+                      enum: [relay, refuse]
+                      default: relay
                 discovery:
                   description: Endpoint discovery settings of the Deployment's pods (spec §6). Applied to pods created afterwards.
                   type: object

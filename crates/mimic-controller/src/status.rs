@@ -13,7 +13,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures::StreamExt;
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, Patch, PatchParams};
 use mimic_core::discovery::status::discovery;
-use mimic_core::mock::{Applied, Condition, ModeAppliedInput, convergence, mode_applied};
+use mimic_core::mock::{
+    Applied, Condition, ModeAppliedInput, convergence, mode_applied, relayed_status,
+};
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
@@ -399,26 +401,39 @@ impl Reconciler {
             let key = (target.namespace.clone(), target.deployment.clone());
             if !computed.contains_key(&key) {
                 let read = match self.store.status_input(&key.0, &key.1).await {
-                    Ok((meta, pods)) => self
-                        .store
-                        .pulls(&key.0, &key.1)
-                        .await
-                        .map(|pulls| (meta, pods, pulls)),
+                    Ok((meta, pods)) => match self.store.pulls(&key.0, &key.1).await {
+                        Ok(pulls) => self
+                            .store
+                            .relayed(&key.0, &key.1)
+                            .await
+                            .map(|relayed| (meta, pods, pulls, relayed)),
+                        Err(e) => Err(e),
+                    },
                     Err(e) => Err(e),
                 };
                 match read {
-                    Ok((meta, pods, pulls)) => {
+                    Ok((meta, pods, pulls, relayed)) => {
                         self.down.store(false, Ordering::SeqCst);
                         let status = discovery(meta.as_ref(), &pods, window_ms, now_ms);
                         let effective = self.cache.effective(&key.0, &key.1).mode();
                         let found = convergence(effective, &pulls, window_ms, now_ms);
                         self.store
                             .pulls_unreadable(&key.0, &key.1, found.unreadable);
-                        let mode = json!({
+                        let listed = relayed_status(effective, &pulls, &relayed, window_ms, now_ms);
+                        self.store
+                            .relayed_unreadable(&key.0, &key.1, listed.unreadable);
+                        let mut mode = json!({
                             "mode": effective.as_str(),
                             "pods": found.pods,
                             "otherPods": found.other_pods,
                         });
+                        // Both absent when the union is empty (spec §7.4, #608).
+                        if !listed.relayed.is_empty() {
+                            mode["relayed"] = json!(listed.relayed);
+                        }
+                        if listed.truncated {
+                            mode["relayedTruncated"] = json!(true);
+                        }
                         let discovery_pods = status["pods"].as_u64().unwrap_or(0);
                         computed.insert(
                             key.clone(),
