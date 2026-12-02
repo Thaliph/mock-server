@@ -24,6 +24,7 @@ use redis::aio::MultiplexedConnection;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot};
 
+use crate::valkey::{ConnectError, Connector};
 use crate::workloads::WorkloadCache;
 
 pub mod load;
@@ -524,7 +525,7 @@ type Intruder = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 type Queues = BTreeMap<(String, String), Vec<Pending>>;
 
 pub struct Store {
-    client: redis::Client,
+    client: Connector,
     config: StoreConfig,
     metrics: StoreMetrics,
     connection: AsyncMutex<Option<MultiplexedConnection>>,
@@ -545,6 +546,8 @@ pub struct Store {
     logged: Mutex<BTreeSet<(String, String, String)>>,
     /// A failed write was logged and none succeeded since: one WARN per failure streak.
     failing: AtomicBool,
+    /// The refusal of a primary was logged and no write succeeded since (HA-12).
+    refused: AtomicBool,
     /// Test hook: `:pulls` writes wait while this is set.
     #[cfg(test)]
     pub stall_pulls: AtomicBool,
@@ -703,9 +706,13 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Store {
-    pub fn new(client: redis::Client, config: StoreConfig, metrics: StoreMetrics) -> Arc<Store> {
+    pub fn new(
+        client: impl Into<Connector>,
+        config: StoreConfig,
+        metrics: StoreMetrics,
+    ) -> Arc<Store> {
         Arc::new(Store {
-            client,
+            client: client.into(),
             config,
             metrics,
             connection: AsyncMutex::new(None),
@@ -720,6 +727,7 @@ impl Store {
             queues: Mutex::new(BTreeMap::new()),
             logged: Mutex::new(BTreeSet::new()),
             failing: AtomicBool::new(false),
+            refused: AtomicBool::new(false),
             #[cfg(test)]
             redactions: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -915,11 +923,11 @@ impl Store {
                 .observe(started.elapsed().as_secs_f64());
             match result {
                 Ok(Attempt::Done(outcomes)) => {
-                    self.failing.store(false, Ordering::Relaxed);
+                    self.healthy();
                     return Ok(outcomes);
                 }
                 Ok(Attempt::Conflict) => {
-                    self.failing.store(false, Ordering::Relaxed);
+                    self.healthy();
                     self.metrics.write("conflict");
                     if attempt + 1 < ATTEMPTS {
                         tokio::time::sleep(Duration::from_millis(rand::random_range(BACKOFF_MS)))
@@ -929,7 +937,7 @@ impl Store {
                 Err(e) => {
                     match e {
                         StoreError::Unavailable => self.metrics.write("error"),
-                        _ => self.failing.store(false, Ordering::Relaxed),
+                        _ => self.healthy(),
                     }
                     return Err(e);
                 }
@@ -1482,18 +1490,29 @@ impl Store {
         let config = redis::AsyncConnectionConfig::new()
             .set_connection_timeout(Some(CONNECT_TIMEOUT))
             .set_response_timeout(Some(RESPONSE_TIMEOUT));
-        let conn = self
-            .client
-            .get_multiplexed_async_connection_with_config(&config)
-            .await
-            .map_err(|error| {
-                if self.first_failure() {
-                    tracing::warn!(%error, "valkey connection failed");
+        let conn = self.client.connect(&config).await.map_err(|error| {
+            match error {
+                ConnectError::Refused { host } => {
+                    if !self.refused.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(host, "valkey primary refused");
+                    }
                 }
-                StoreError::Unavailable
-            })?;
+                ConnectError::Failed(error) => {
+                    if self.first_failure() {
+                        tracing::warn!(%error, "valkey connection failed");
+                    }
+                }
+            }
+            StoreError::Unavailable
+        })?;
         *guard = Some(conn.clone());
         Ok(conn)
+    }
+
+    /// A write went through: the next failure starts a new streak.
+    fn healthy(&self) {
+        self.failing.store(false, Ordering::Relaxed);
+        self.refused.store(false, Ordering::Relaxed);
     }
 
     /// Whether this failure starts a streak (the one to log).
@@ -1507,12 +1526,16 @@ impl Store {
         if self.first_failure() {
             tracing::warn!(%error, "valkey command failed");
         }
-        let reply = matches!(
-            error.kind(),
-            redis::ErrorKind::Server(_)
-                | redis::ErrorKind::Extension
-                | redis::ErrorKind::UnexpectedReturnType
-        );
+        // `READONLY`: the node is a replica now. Drop the connection and ask the Sentinels again.
+        let reply = match error.kind() {
+            redis::ErrorKind::Server(redis::ServerErrorKind::ReadOnly) => false,
+            kind => matches!(
+                kind,
+                redis::ErrorKind::Server(_)
+                    | redis::ErrorKind::Extension
+                    | redis::ErrorKind::UnexpectedReturnType
+            ),
+        };
         if !reply {
             *self.connection.lock().await = None;
         }

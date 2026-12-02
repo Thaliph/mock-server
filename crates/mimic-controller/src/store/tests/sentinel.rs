@@ -116,8 +116,8 @@ fn read_only() -> Fake {
 /// The test Valkey, behind a listener that answers the first `AUTH` itself and forwards the rest.
 struct AuthShim {
     addr: SocketAddr,
-    /// The local addresses of the connections to Valkey, for `CLIENT KILL ADDR`.
-    upstream: Arc<Mutex<Vec<SocketAddr>>>,
+    /// The connections of the controller to the shim.
+    clients: Arc<Mutex<Vec<TcpStream>>>,
 }
 
 impl AuthShim {
@@ -128,15 +128,15 @@ impl AuthShim {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let shim = AuthShim {
             addr: listener.local_addr().unwrap(),
-            upstream: Arc::default(),
+            clients: Arc::default(),
         };
-        let upstream = shim.upstream.clone();
+        let clients = shim.clients.clone();
         thread::spawn(move || {
             for client in listener.incoming().flatten() {
-                let upstream = upstream.clone();
+                let clients = clients.clone();
                 thread::spawn(move || {
                     let server = TcpStream::connect(target).unwrap();
-                    upstream.lock().unwrap().push(server.local_addr().unwrap());
+                    clients.lock().unwrap().push(client.try_clone().unwrap());
                     let mut reader = BufReader::new(client.try_clone().unwrap());
                     let mut to_client = client.try_clone().unwrap();
                     let mut to_server = server.try_clone().unwrap();
@@ -160,18 +160,12 @@ impl AuthShim {
         shim
     }
 
-    /// Closes the connections of the shim to Valkey (`CLIENT KILL ADDR`: only these, the test
-    /// Valkey is shared with other tests).
+    /// Closes the connections of the controller (the test Valkey is shared with other tests, so
+    /// no `CLIENT KILL TYPE normal`; the test Valkey runs in a container, so no `CLIENT KILL
+    /// ADDR` either: the shim closes both ends).
     async fn kill(&self) {
-        let mut c = conn(None).await;
-        let addrs: Vec<SocketAddr> = std::mem::take(&mut *self.upstream.lock().unwrap());
-        for addr in addrs {
-            let _: Result<redis::Value, _> = redis::cmd("CLIENT")
-                .arg("KILL")
-                .arg("ADDR")
-                .arg(addr.to_string())
-                .query_async(&mut c)
-                .await;
+        for client in std::mem::take(&mut *self.clients.lock().unwrap()) {
+            let _ = client.shutdown(Shutdown::Both);
         }
     }
 }

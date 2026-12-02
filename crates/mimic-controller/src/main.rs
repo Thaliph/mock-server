@@ -41,7 +41,7 @@ const DEFAULT_SIDECAR_API: SocketAddr =
 
 struct Config {
     common: CommonConfig,
-    valkey: redis::Client,
+    valkey: valkey::Connector,
     webhook: WebhookConfig,
     tls_ca: tls_ca::TlsCaConfig,
     sidecar_api_addr: SocketAddr,
@@ -70,7 +70,7 @@ fn config(env: &Env) -> Result<Config, ConfigError> {
     )?;
     Ok(Config {
         common: CommonConfig::from_env(env, DEFAULT_ADMIN)?,
-        valkey: valkey::client_from_env(env)?,
+        valkey: valkey::connector_from_env(env)?,
         webhook,
         tls_ca: tls_ca::TlsCaConfig::from_env(env)?,
         sidecar_api_addr,
