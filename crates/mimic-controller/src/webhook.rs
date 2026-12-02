@@ -309,7 +309,7 @@ impl Admission {
             mode: effective.mode().to_string(),
             latency_factor: effective.factor_text(),
             mock_passthrough: effective.passthrough,
-            mock_tcp: mimic_core::mock::TcpPolicy::Relay,
+            mock_tcp: effective.tcp,
         })
     }
 

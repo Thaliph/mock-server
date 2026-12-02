@@ -1021,16 +1021,27 @@ impl Store {
         deployment: &str,
     ) -> Result<BTreeMap<String, String>, ReadError> {
         let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        self.hash(&k.pulls).await
+    }
+
+    /// The `:relayed` fields of a deployment (pod to a checked `Mimic-Relayed` value), unparsed
+    /// (#608).
+    pub async fn relayed(
+        &self,
+        namespace: &str,
+        deployment: &str,
+    ) -> Result<BTreeMap<String, String>, ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        self.hash(&k.relayed).await
+    }
+
+    async fn hash(&self, key: &str) -> Result<BTreeMap<String, String>, ReadError> {
         let mut conn = self
             .connection()
             .await
             .map_err(|_| ReadError::Unavailable)?;
-        match redis::cmd("HGETALL")
-            .arg(&k.pulls)
-            .query_async(&mut conn)
-            .await
-        {
-            Ok(pulls) => Ok(pulls),
+        match redis::cmd("HGETALL").arg(key).query_async(&mut conn).await {
+            Ok(fields) => Ok(fields),
             Err(e) => Err(self.read_failed(e).await),
         }
     }
@@ -1038,11 +1049,24 @@ impl Store {
     /// Logs once per streak that the `:pulls` of a deployment hold a field that cannot be read;
     /// `unreadable` 0 ends the streak.
     pub fn pulls_unreadable(&self, namespace: &str, deployment: &str, unreadable: u64) {
-        const WHAT: &str = "stored pulls unreadable";
+        self.unreadable_streak(namespace, deployment, "stored pulls unreadable", unreadable);
+    }
+
+    /// The same for the `:relayed` fields of the pods that the status uses (#608).
+    pub fn relayed_unreadable(&self, namespace: &str, deployment: &str, unreadable: u64) {
+        self.unreadable_streak(
+            namespace,
+            deployment,
+            "stored relayed unreadable",
+            unreadable,
+        );
+    }
+
+    fn unreadable_streak(&self, namespace: &str, deployment: &str, what: &str, unreadable: u64) {
         if unreadable == 0 {
-            lock(&self.logged).remove(&(namespace.into(), deployment.into(), WHAT.into()));
-        } else if self.once(namespace, deployment, WHAT) {
-            tracing::error!(namespace, deployment, "{WHAT}");
+            lock(&self.logged).remove(&(namespace.into(), deployment.into(), what.into()));
+        } else if self.once(namespace, deployment, what) {
+            tracing::error!(namespace, deployment, "{what}");
         }
     }
 
@@ -1295,15 +1319,17 @@ impl Store {
         }
     }
 
-    /// Notes that `pod` pulled the egress set and was answered `mode` (spec §7.3 `:pulls`), in a
-    /// task of its own: the answer never waits for Valkey. At most [`MAX_PULL_WRITES`] run at
-    /// once; a pull over that is counted `dropped` and not recorded. A failure is counted `error`.
+    /// Notes that `pod` pulled the egress set and was answered `mode` (spec §7.3 `:pulls`), and
+    /// the checked `Mimic-Relayed` it sent (`:relayed`, removed when `None`, #608), in a task of
+    /// its own: the answer never waits for Valkey. At most [`MAX_PULL_WRITES`] run at once; a
+    /// pull over that is counted `dropped` and not recorded. A failure is counted `error`.
     pub fn record_pull(
         self: &Arc<Self>,
         namespace: &str,
         deployment: &str,
         pod: &str,
         mode: &'static str,
+        relayed: Option<String>,
     ) {
         let Ok(k) = keys(namespace, deployment) else {
             return;
@@ -1315,12 +1341,12 @@ impl Store {
         let store = self.clone();
         let pod = pod.to_string();
         tokio::spawn(async move {
-            store.write_pull(&k, &pod, mode).await;
+            store.write_pull(&k, &pod, mode, relayed.as_deref()).await;
             drop(permit);
         });
     }
 
-    async fn write_pull(&self, k: &Keys, pod: &str, mode: &str) {
+    async fn write_pull(&self, k: &Keys, pod: &str, mode: &str, relayed: Option<&str>) {
         #[cfg(test)]
         while self.stall_pulls.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1333,25 +1359,33 @@ impl Store {
             self.metrics.write("error");
             return;
         };
-        let written = redis::pipe()
-            .cmd("HSET")
-            .arg(&k.pulls)
-            .arg(pod)
-            .arg(format!("{mode} {now}"))
-            .ignore()
-            .cmd("HPEXPIRE")
-            .arg(&k.pulls)
-            .arg(ttl_ms.min(FIELD_TTL_MS))
-            .arg("FIELDS")
-            .arg(1)
-            .arg(pod)
-            .ignore()
-            .cmd("PEXPIRE")
-            .arg(&k.pulls)
-            .arg(ttl_ms)
-            .ignore()
-            .query_async::<()>(&mut conn)
-            .await;
+        let mut pipe = redis::pipe();
+        for (key, value) in [
+            (&k.pulls, Some(format!("{mode} {now}"))),
+            (&k.relayed, relayed.map(str::to_string)),
+        ] {
+            let Some(value) = value else {
+                pipe.cmd("HDEL").arg(key).arg(pod).ignore();
+                continue;
+            };
+            pipe.cmd("HSET")
+                .arg(key)
+                .arg(pod)
+                .arg(value)
+                .ignore()
+                .cmd("HPEXPIRE")
+                .arg(key)
+                .arg(ttl_ms.min(FIELD_TTL_MS))
+                .arg("FIELDS")
+                .arg(1)
+                .arg(pod)
+                .ignore()
+                .cmd("PEXPIRE")
+                .arg(key)
+                .arg(ttl_ms)
+                .ignore();
+        }
+        let written = pipe.query_async::<()>(&mut conn).await;
         if let Err(e) = written {
             self.failed(e).await;
             self.metrics.write("error");

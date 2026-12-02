@@ -392,7 +392,7 @@ fn held_mode(object: &DynamicObject) -> Option<serde_json::Value> {
 }
 
 /// `spec.mode` and `spec.mock` of a `MimicWorkload`; what the CRD would refuse, and a missing mode, read as
-/// the default (`none`, spec §7).
+/// the default (`none`, factor 1, `relay`, spec §7).
 pub fn mock_of(object: &DynamicObject) -> MockSettings {
     let Some(spec) = object.data.get("spec") else {
         return MockSettings::default();
@@ -414,7 +414,11 @@ pub fn mock_of(object: &DynamicObject) -> MockSettings {
             .flatten()
             .filter_map(|entry| entry.as_str().map(str::to_string))
             .collect(),
-        tcp: TcpPolicy::Relay,
+        tcp: mock
+            .and_then(|m| m.get("tcp"))
+            .and_then(|t| t.as_str())
+            .and_then(|t| t.parse::<TcpPolicy>().ok())
+            .unwrap_or_default(),
     }
 }
 
