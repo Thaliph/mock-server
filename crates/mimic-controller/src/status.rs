@@ -1,11 +1,13 @@
 //! `MimicWorkload` status (spec §7.4): every `MIMIC_STATUS_INTERVAL` the status of each
-//! workload of the cache is computed from the store and applied when it differs.
+//! workload of the cache is computed from the store and from the ready replicas of its
+//! deployment (`deployments/status`), and applied when it differs: the discovery counts, the
+//! mode counts, `observedGeneration` and the condition `ModeApplied` (#606).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
@@ -16,6 +18,7 @@ use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use tokio::sync::OnceCell;
@@ -88,6 +91,19 @@ pub trait DeploymentReader: Send + Sync {
     fn ready_replicas<'a>(&'a self, namespace: &'a str, deployment: &'a str) -> ReadFuture<'a>;
 }
 
+/// The only field of a Deployment that the controller reads: serde drops the rest (the
+/// `env` values of its pod template included) while it parses the answer.
+#[derive(Deserialize)]
+struct Answer {
+    status: Option<AnswerStatus>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AnswerStatus {
+    ready_replicas: Option<i64>,
+}
+
 /// `GET` on `deployments/status`, as `mimic-controller`.
 pub struct KubeReader {
     client: Arc<OnceCell<kube::Client>>,
@@ -102,8 +118,24 @@ impl KubeReader {
 
 impl DeploymentReader for KubeReader {
     fn ready_replicas<'a>(&'a self, namespace: &'a str, deployment: &'a str) -> ReadFuture<'a> {
-        let _ = (&self.client, namespace, deployment);
-        Box::pin(async move { unimplemented!() })
+        Box::pin(async move {
+            let client = self.client.get().ok_or("no Kubernetes client yet")?;
+            let request = kube::core::Request::new(format!(
+                "/apis/apps/v1/namespaces/{namespace}/deployments"
+            ))
+            .get_subresource("status", deployment)
+            .map_err(|_| "invalid name".to_string())?;
+            match client.request::<Answer>(request).await {
+                Ok(answer) => {
+                    let ready = answer.status.and_then(|s| s.ready_replicas).unwrap_or(0);
+                    Ok(Ready::Replicas(u64::try_from(ready).unwrap_or(0)))
+                }
+                Err(kube::Error::Api(status)) if status.code == 404 => Ok(Ready::NotFound),
+                // The code only: the body can hold anything of the Deployment.
+                Err(kube::Error::Api(status)) => Err(status.code.to_string()),
+                Err(_) => Err("request failed".to_string()),
+            }
+        })
     }
 }
 
@@ -121,8 +153,17 @@ impl KubeSink {
 
 /// The body of the status apply: what the controller owns of the status.
 fn status_body(name: &str, discovery: &Value, mode: &Value, applied: &Applied) -> Value {
-    let _ = (name, discovery, mode, applied);
-    unimplemented!()
+    json!({
+        "apiVersion": "mimic.platform.io/v1alpha1",
+        "kind": "MimicWorkload",
+        "metadata": {"name": name},
+        "status": {
+            "discovery": discovery,
+            "mode": mode,
+            "observedGeneration": applied.observed_generation,
+            "conditions": [applied.condition.to_json()],
+        },
+    })
 }
 
 impl StatusSink for KubeSink {
@@ -215,11 +256,96 @@ pub struct Reconciler {
     pub down: AtomicBool,
 }
 
+/// What one pass computed for one deployment from the store and the effective mode.
+struct Computed {
+    status: Value,
+    /// `status.mode` without `readyReplicas`.
+    mode: Value,
+    pods: u64,
+    other_pods: u64,
+    discovery_pods: u64,
+}
+
+/// A status to apply to one `MimicWorkload`.
+struct Change {
+    target: crate::workloads::Target,
+    status: Value,
+    mode: Value,
+    applied: Applied,
+    /// The `status` or the `reason` of `ModeApplied` changes: the apply writes `mode applied
+    /// changed`.
+    announce: bool,
+}
+
 impl Reconciler {
     /// One read of `deployments/status`, bounded by `read_timeout` and counted.
     pub async fn read(&self, namespace: &str, deployment: &str) -> Result<Ready, String> {
-        let _ = (namespace, deployment);
-        unimplemented!()
+        let result = match tokio::time::timeout(
+            self.read_timeout,
+            self.reader.ready_replicas(namespace, deployment),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err("timeout".to_string()),
+        };
+        let label = match &result {
+            Ok(Ready::Replicas(_)) => "ok",
+            Ok(Ready::NotFound) => "not_found",
+            Err(_) => "error",
+        };
+        self.metrics
+            .reads
+            .get_or_create(&vec![("result".to_string(), label.to_string())])
+            .inc();
+        result
+    }
+
+    /// The ready replicas of each deployment, one read each, at most [`READ_CONCURRENCY`] at once.
+    /// A deployment whose read failed is absent from the answer; the first failure of a streak is
+    /// logged.
+    async fn ready_replicas(
+        &self,
+        deployments: BTreeSet<(String, String)>,
+        all: &BTreeSet<(String, String)>,
+    ) -> BTreeMap<(String, String), u64> {
+        let results: Vec<_> = futures::stream::iter(deployments)
+            .map(|key| async move {
+                let result = self.read(&key.0, &key.1).await;
+                (key, result)
+            })
+            .buffer_unordered(READ_CONCURRENCY)
+            .collect()
+            .await;
+        let mut unread = self.unread.lock().unwrap_or_else(PoisonError::into_inner);
+        // A deployment without a `MimicWorkload` any more leaves the set.
+        unread.retain(|key| all.contains(key));
+        let mut ready = BTreeMap::new();
+        for (key, result) in results {
+            match result {
+                Ok(found) => {
+                    unread.remove(&key);
+                    ready.insert(
+                        key,
+                        match found {
+                            Ready::Replicas(n) => n,
+                            Ready::NotFound => 0,
+                        },
+                    );
+                }
+                Err(error) => {
+                    if unread.insert(key.clone()) {
+                        tracing::warn!(
+                            namespace = key.0,
+                            deployment = key.1,
+                            error,
+                            "deployment status not read"
+                        );
+                    }
+                }
+            }
+        }
+        ready
     }
 
     /// One pass at `now_ms` (Unix milliseconds).
@@ -231,96 +357,125 @@ impl Reconciler {
                 .deployments
                 .set(i64::try_from(count).unwrap_or(i64::MAX));
         }
-        // One read per deployment, however many workloads name it.
-        let mut computed: BTreeMap<(String, String), (Value, Value)> = BTreeMap::new();
-        let mut changed = Vec::new();
-        for target in self.cache.targets() {
+        let targets = self.cache.targets();
+        let all: BTreeSet<(String, String)> = targets
+            .iter()
+            .map(|t| (t.namespace.clone(), t.deployment.clone()))
+            .collect();
+        // One read of the store per deployment, however many workloads name it.
+        let mut computed: BTreeMap<(String, String), Computed> = BTreeMap::new();
+        let mut readable = Vec::new();
+        for target in targets {
             let key = (target.namespace.clone(), target.deployment.clone());
-            let (status, mode) = match computed.get(&key) {
-                Some(found) => found.clone(),
-                None => {
-                    let read = match self.store.status_input(&key.0, &key.1).await {
-                        Ok((meta, pods)) => self
-                            .store
-                            .pulls(&key.0, &key.1)
-                            .await
-                            .map(|pulls| (meta, pods, pulls)),
-                        Err(e) => Err(e),
-                    };
-                    match read {
-                        Ok((meta, pods, pulls)) => {
-                            self.down.store(false, Ordering::SeqCst);
-                            let status = discovery(meta.as_ref(), &pods, window_ms, now_ms);
-                            let effective = self.cache.effective(&key.0, &key.1).mode();
-                            let found = convergence(effective, &pulls, window_ms, now_ms);
-                            self.store
-                                .pulls_unreadable(&key.0, &key.1, found.unreadable);
-                            let mode = json!({
-                                "mode": effective.as_str(),
-                                "pods": found.pods,
-                                "otherPods": found.other_pods,
-                                "readyReplicas": 0,
-                            });
-                            computed.insert(key, (status.clone(), mode.clone()));
-                            (status, mode)
-                        }
-                        Err(ReadError::Unavailable) => {
-                            if !self.down.swap(true, Ordering::SeqCst) {
-                                tracing::warn!("status not updated");
-                            }
-                            // The reads that already succeeded in this pass are valid: their
-                            // applies (requests to the API server, not to Valkey) still run
-                            // below. No further read is attempted, so no later deployment is
-                            // computed.
-                            break;
-                        }
-                        // Logged by the store; the other workloads still get their status.
-                        Err(_) => continue,
+            if !computed.contains_key(&key) {
+                let read = match self.store.status_input(&key.0, &key.1).await {
+                    Ok((meta, pods)) => self
+                        .store
+                        .pulls(&key.0, &key.1)
+                        .await
+                        .map(|pulls| (meta, pods, pulls)),
+                    Err(e) => Err(e),
+                };
+                match read {
+                    Ok((meta, pods, pulls)) => {
+                        self.down.store(false, Ordering::SeqCst);
+                        let status = discovery(meta.as_ref(), &pods, window_ms, now_ms);
+                        let effective = self.cache.effective(&key.0, &key.1).mode();
+                        let found = convergence(effective, &pulls, window_ms, now_ms);
+                        self.store
+                            .pulls_unreadable(&key.0, &key.1, found.unreadable);
+                        let mode = json!({
+                            "mode": effective.as_str(),
+                            "pods": found.pods,
+                            "otherPods": found.other_pods,
+                        });
+                        let discovery_pods = status["pods"].as_u64().unwrap_or(0);
+                        computed.insert(
+                            key.clone(),
+                            Computed {
+                                status,
+                                mode,
+                                pods: found.pods,
+                                other_pods: found.other_pods,
+                                discovery_pods,
+                            },
+                        );
                     }
+                    Err(ReadError::Unavailable) => {
+                        if !self.down.swap(true, Ordering::SeqCst) {
+                            tracing::warn!("status not updated");
+                        }
+                        // The reads that already succeeded in this pass are valid: their
+                        // applies (requests to the API server, not to Valkey) still run
+                        // below. No further read is attempted, so no later deployment is
+                        // computed.
+                        break;
+                    }
+                    // Logged by the store; the other workloads still get their status.
+                    Err(_) => continue,
                 }
+            }
+            readable.push((target, key));
+        }
+        let ready = self
+            .ready_replicas(computed.keys().cloned().collect(), &all)
+            .await;
+        let mut changed = Vec::new();
+        for (target, key) in readable {
+            // A failed read leaves the status of the deployment as it is.
+            let (Some(found), Some(&ready_replicas)) = (computed.get(&key), ready.get(&key)) else {
+                continue;
             };
-            if target.status.as_ref().map(defaulted) == Some(defaulted(&status))
+            let mut mode = found.mode.clone();
+            mode["readyReplicas"] = json!(ready_replicas);
+            let cached = target
+                .conditions
+                .as_ref()
+                .and_then(Condition::from_conditions);
+            let applied = mode_applied(&ModeAppliedInput {
+                mode: self.cache.effective(&key.0, &key.1).mode(),
+                pods: found.pods,
+                other_pods: found.other_pods,
+                ready_replicas,
+                discovery_pods: found.discovery_pods,
+                generation: target.generation,
+                cached: cached.as_ref(),
+                now_ms,
+            });
+            if target.status.as_ref().map(defaulted) == Some(defaulted(&found.status))
                 && target.mode_status.as_ref().map(defaulted_mode) == Some(defaulted_mode(&mode))
+                && target.observed_generation == Some(applied.observed_generation)
+                && cached.as_ref() == Some(&applied.condition)
             {
                 continue;
             }
-            let applied = mode_applied(&ModeAppliedInput {
-                mode: self
-                    .cache
-                    .effective(&target.namespace, &target.deployment)
-                    .mode(),
-                pods: mode["pods"].as_u64().unwrap_or(0),
-                other_pods: mode["otherPods"].as_u64().unwrap_or(0),
-                ready_replicas: 0,
-                discovery_pods: status["pods"].as_u64().unwrap_or(0),
-                generation: target.generation,
-                cached: target
-                    .conditions
-                    .as_ref()
-                    .and_then(Condition::from_conditions)
-                    .as_ref(),
-                now_ms,
+            let announce = cached.as_ref().is_none_or(|c| {
+                c.status != applied.condition.status || c.reason != applied.condition.reason
             });
-            changed.push((target, status, mode, applied));
+            changed.push(Change {
+                target,
+                status: found.status.clone(),
+                mode,
+                applied,
+                announce,
+            });
         }
         // At most APPLY_CONCURRENCY applies at once, each bounded by its own timeout.
         futures::stream::iter(changed)
-            .for_each_concurrent(
-                APPLY_CONCURRENCY,
-                |(target, status, mode, applied)| async move {
-                    self.apply_one(&target, &status, &mode, &applied).await;
-                },
-            )
+            .for_each_concurrent(APPLY_CONCURRENCY, |change| async move {
+                self.apply_one(&change).await;
+            })
             .await;
     }
 
-    async fn apply_one(
-        &self,
-        target: &crate::workloads::Target,
-        status: &Value,
-        mode: &Value,
-        applied: &Applied,
-    ) {
+    async fn apply_one(&self, change: &Change) {
+        let Change {
+            target,
+            status,
+            mode,
+            applied,
+            announce,
+        } = change;
         let result = match tokio::time::timeout(
             self.apply_timeout,
             self.sink
@@ -336,13 +491,23 @@ impl Reconciler {
             .updates
             .get_or_create(&vec![("result".to_string(), label.to_string())])
             .inc();
-        if let Err(error) = result {
-            tracing::warn!(
+        match result {
+            Ok(()) if *announce => tracing::info!(
+                namespace = target.namespace,
+                workload = target.name,
+                deployment = target.deployment,
+                mode = mode["mode"].as_str().unwrap_or_default(),
+                status = applied.condition.status.as_str(),
+                reason = applied.condition.reason,
+                "mode applied changed"
+            ),
+            Ok(()) => {}
+            Err(error) => tracing::warn!(
                 namespace = target.namespace,
                 workload = target.name,
                 error,
                 "status apply failed"
-            );
+            ),
         }
     }
 

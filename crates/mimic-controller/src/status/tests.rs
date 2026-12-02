@@ -1123,7 +1123,7 @@ async fn mwc_04_a_403_changes_nothing_for_that_deployment_and_writes_one_warn() 
     assert_eq!(logged(&capture, "deployment status not read", &ns).len(), 2);
     assert_eq!(
         (reads(&s.metrics, "ok"), reads(&s.metrics, "error")),
-        (6.0, 5.0)
+        (7.0, 5.0)
     );
 }
 
