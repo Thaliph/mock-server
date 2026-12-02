@@ -429,6 +429,19 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"
+      # Report only (#570): the chart still deploys the upstream Valkey image until a second PR pins the published
+      # derived image. The upstream image has CVE-2026-140044 (busybox), fixed by the derived image and not by an ignore
+      # entry, so a blocking scan here would keep every PR red. The scan of the built image above is the blocking one.
+      # No release happens without the maintainer's go, so nothing ships from upstream in the window. The pin PR removes this step.
+      - name: Upstream Valkey image reference (images/valkey/Dockerfile)
+        run: echo "UPSTREAM_VALKEY_IMAGE=$(scripts/pinned-image.sh valkey)" >> "$GITHUB_ENV"
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.UPSTREAM_VALKEY_IMAGE }}
+          trivyignores: .trivyignore.yaml
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "0"
       - run: docker save "$IMAGE" "$INIT_IMAGE" -o image.tar
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
