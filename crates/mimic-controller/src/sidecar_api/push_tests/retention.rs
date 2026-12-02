@@ -1,13 +1,15 @@
 //! #609 (spec §7.3 "Retention in mock", §7.7 `:pulls`): MRT-01 and MRT-04 on the controller,
 //! with a Valkey. A deployment in mock keeps its outbound data and its keys.
 
+use mimic_core::discovery::report::Via;
+use mimic_core::discovery::scope::ScopeKey;
 use mimic_core::discovery::store::merge_bounded;
 
 use super::egress::{pull, request, stored_outbound};
 use super::grpc::grpc_report_of;
 use super::v2::{AUTHORITY, outbound_report};
 use super::*;
-use crate::store::{Push, SeqId};
+use crate::store::{Push, SeqId, StoreError};
 use crate::workloads::MockSettings;
 
 const SESSION: &str = "0123456789abcdef0123456789abcdef";
@@ -339,4 +341,223 @@ async fn mrt_04_a_pull_creates_no_key_but_the_pulls_field() {
         .await
         .unwrap();
     assert_eq!(pulls, 1);
+}
+
+/// Makes `deployment` a deployment in mock, by a `MimicWorkload` of its own.
+fn mock_workload(s: &Setup, deployment: &str) {
+    let name = format!("{deployment}-workload");
+    s.api
+        .workloads
+        .apply(&s.ns, &name, deployment, Vec::new(), Vec::new());
+    s.api.workloads.set_mock(
+        &s.ns,
+        &name,
+        MockSettings {
+            mock: true,
+            discovery: false,
+            factor: 100,
+            passthrough: Vec::new(),
+        },
+    );
+}
+
+/// The score of `member` in the sorted set `key`, in Unix ms.
+async fn score(key: &str, member: &str) -> Option<u64> {
+    redis::cmd("ZSCORE")
+        .arg(key)
+        .arg(member)
+        .query_async::<Option<f64>>(&mut conn().await)
+        .await
+        .unwrap()
+        .map(|s| s as u64)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+#[tokio::test]
+async fn mrt_04_pulls_in_mock_keep_the_deployment_in_the_indexes_and_counted_against_the_cap() {
+    let mut options = ttl_options();
+    options.max_deployments = 2;
+    let s = setup(options);
+    for deployment in ["a", "b", "d"] {
+        mock_workload(&s, deployment);
+    }
+    seed(&s, "a").await;
+    seed(&s, "b").await;
+    // A deployment that is in no index, with a key that a pull must not refresh.
+    let d = keys(&s.ns, "d").unwrap();
+    let _: () = redis::pipe()
+        .cmd("SET")
+        .arg(&d.report)
+        .arg("{}")
+        .ignore()
+        .cmd("PEXPIRE")
+        .arg(&d.report)
+        .arg(100_000)
+        .ignore()
+        .query_async(&mut conn().await)
+        .await
+        .unwrap();
+    // 14 s of pulls, every 2 s, with no push: past the TTL of 10 s.
+    for _ in 0..7 {
+        for deployment in ["a", "b", "d"] {
+            let got = pull(&s, deployment, None).await;
+            assert_eq!(got.header("mimic-mode"), Some("mock"));
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    let k = keys(&s.ns, "a").unwrap();
+    for deployment in ["a", "b"] {
+        let at = score(&k.ns_index, deployment)
+            .await
+            .expect("a deployment in mock stays in the namespace index");
+        assert!(
+            now_ms() - at <= 10_000,
+            "its score is not older than the TTL"
+        );
+        let member = format!("{}/{deployment}", s.ns);
+        let at = score(&k.workloads, &member)
+            .await
+            .expect("a deployment in mock stays in the workloads index");
+        assert!(now_ms() - at <= 10_000);
+    }
+    assert_eq!(
+        score(&k.ns_index, "d").await,
+        None,
+        "a pull adds no deployment to the index"
+    );
+    assert_eq!(score(&k.workloads, &format!("{}/d", s.ns)).await, None);
+    assert!(
+        pttl(&d.report).await > 50_000,
+        "a pull refreshes no key of a deployment that is not in the index"
+    );
+    // The namespace is full: a third deployment is refused.
+    let mut fresh = report_of(&["/fresh"]);
+    fresh.stamp(today());
+    assert_eq!(
+        s.api.store.push(&s.ns, "c", push_of("c", 1, &fresh)).await,
+        Err(StoreError::Deployments)
+    );
+}
+
+/// One outbound exchange of the authority, whose response header `name` holds `value` (an
+/// outbound request view redacts every request header outside an allowlist).
+fn outbound_with_header(name: &str, value: &str) -> Report {
+    let headers = [(name, value)];
+    let mut report = Report::new(Some(pod_of("pay")));
+    report.record_at(
+        ScopeKey::Authority(AUTHORITY.to_string()),
+        &Via {
+            tls: true,
+            sni: Some("api.example.com"),
+            dst: None,
+        },
+        &LIMITS,
+        &Redactor::default(),
+        &Exchange {
+            direction: Direction::Outbound,
+            port: 443,
+            method: "GET",
+            path: "/v1/x",
+            status: 200,
+            head_ms: 3,
+            host: None,
+            grpc: false,
+            observation: Observation {
+                resp_headers: &headers,
+                ..Observation::default()
+            },
+        },
+    );
+    report.stamp(today());
+    report
+}
+
+const TENANT: &str = "CANARYtenantvalue67890";
+
+fn redactions(s: &Setup) -> u64 {
+    s.api.store.redactions.load(Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn mrt_05_a_new_redact_name_applies_to_the_stored_samples_at_the_next_push_in_mock() {
+    let s = setup(Options::default());
+    mode(&s, true);
+    let store = &s.api.store;
+    let k = keys(&s.ns, "pay").unwrap();
+    let held = outbound_with_header("x-xtrafield", TENANT);
+    assert!(held.to_json().unwrap().contains(TENANT), "the name is new");
+    assert_eq!(
+        store.push(&s.ns, "pay", push_of("pay", 1, &held)).await,
+        Ok(Outcome::Applied)
+    );
+    assert_eq!(redactions(&s), 1, "the first write redacts once");
+    let before = get(&k.outbound).await.expect("an :outbound");
+    assert!(before.contains(TENANT), "no rule covers the name yet");
+
+    // The same rules: nothing runs again, and the bytes stay.
+    let mut fresh = report_of(&["/fresh"]);
+    fresh.stamp(today());
+    assert_eq!(
+        store.push(&s.ns, "pay", push_of("pay", 2, &fresh)).await,
+        Ok(Outcome::Applied)
+    );
+    assert_eq!(redactions(&s), 1, "a set of rules is applied once");
+    assert_eq!(get(&k.outbound).await, Some(before));
+
+    // A new name: the next push redacts the stored sample, in mock.
+    s.api.workloads.apply(
+        &s.ns,
+        "pay-workload",
+        "pay",
+        Vec::new(),
+        vec!["xtrafield".to_string()],
+    );
+    assert_eq!(
+        store.push(&s.ns, "pay", push_of("pay", 3, &fresh)).await,
+        Ok(Outcome::Applied)
+    );
+    assert_eq!(redactions(&s), 2, "a new name applies the rules again");
+    let after = get(&k.outbound).await.expect("an :outbound");
+    assert!(!after.contains(TENANT), "the stored sample is redacted");
+    assert!(after.contains(AUTHORITY), "the scope stays");
+    let answered = pull(&s, "pay", None).await;
+    assert_eq!(answered.status, 200);
+    assert!(
+        !String::from_utf8_lossy(&answered.bytes).contains(TENANT),
+        "the egress answer holds no old value"
+    );
+}
+
+#[tokio::test]
+async fn mrt_05_a_write_that_conflicts_does_not_mark_the_rules_as_applied() {
+    let s = setup(Options::default());
+    let store = &s.api.store;
+    let k = keys(&s.ns, "pay").unwrap();
+    let meta = k.meta.clone();
+    // A write by another replica between the read and the write of the first attempt.
+    store.intrude_once(Box::pin(async move {
+        let _: i64 = redis::cmd("HINCRBY")
+            .arg(&meta)
+            .arg("version")
+            .arg(1)
+            .query_async(&mut conn().await)
+            .await
+            .unwrap();
+    }));
+    let held = outbound_with_header("x-xtrafield", TENANT);
+    assert_eq!(
+        store.push(&s.ns, "pay", push_of("pay", 1, &held)).await,
+        Ok(Outcome::Applied)
+    );
+    assert_eq!(
+        redactions(&s),
+        2,
+        "the attempt that conflicted did not mark the rules, so the next one applies them"
+    );
 }

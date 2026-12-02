@@ -514,6 +514,9 @@ pub struct Store {
     /// Test hook: `:pulls` writes wait while this is set.
     #[cfg(test)]
     pub stall_pulls: AtomicBool,
+    /// Test hook: the re-redactions of a stored report that the writes ran (#609).
+    #[cfg(test)]
+    pub redactions: std::sync::atomic::AtomicU64,
     /// Test hook: the next write panics.
     #[cfg(test)]
     panic_next_write: AtomicBool,
@@ -681,6 +684,8 @@ impl Store {
             queues: Mutex::new(BTreeMap::new()),
             logged: Mutex::new(BTreeSet::new()),
             failing: AtomicBool::new(false),
+            #[cfg(test)]
+            redactions: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             panic_next_write: AtomicBool::new(false),
             #[cfg(test)]

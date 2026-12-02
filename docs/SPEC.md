@@ -1810,6 +1810,16 @@ the recorder keeps the first message of each side:
     - Consequence: when the deployment leaves mock, its next write drops the outbound items
       that are older than `MIMIC_STORE_TTL`. Discovery records the dependencies that the app
       still calls again.
+  - *Re-redaction of the stored report* (#609): a write that applies a push also applies the
+    redaction of §6 again to the stored report (hosts, samples, volatile fields and gRPC paths),
+    with the built-in rules and the `spec.discovery.redact` names of the deployment (§7), before
+    it drops by age and writes. A sample that an older rule let through, and that a newer rule
+    or a new `spec.discovery.redact` name now redacts, is therefore redacted by the next
+    applied push, also when the deployment is in mock. The controller does it once for each
+    deployment and each set of rules (the names and the mimic version), and keeps the set it
+    did in memory: a new name, a new release or a restart does it again. A write that fails
+    does not mark the set as done. The result is the same as the one of the re-redaction of
+    a push (idempotent), so a report that the rules do not change stays byte-identical.
   - *The store holds the mocks* (#609): the egress answer of a deployment in mock is its
     `:outbound` and `:grpc` (§7.7). A deletion of these keys, or a restart of a Valkey without
     persistence, empties the mock of the deployment: every mocked call then gets `599` (§8).
@@ -2357,11 +2367,17 @@ held, measured and summarised, never used to answer a request.
     counted `mimic_store_writes_total{result="error"}`; at most 16 such writes are in flight,
     and a pull over that is counted `result="dropped"` and writes nothing; neither changes
     the answer). No other answer carries the headers.
-  - (#609) When the answer carries `mock`, the same task also sets the expiry of `:report`,
-    `:outbound`, `:grpc` and `:meta` of the deployment to `MIMIC_STORE_TTL`. It uses one
-    `EXPIRE` per key, in the same pipeline as the `:pulls` write. `EXPIRE` does not create a key
-    that is absent. So the data of a deployment in mock does not expire while one of its pods
-    pulls, also when no pod pushes. The indexes are not refreshed: §11.1.
+  - (#609) When the answer carries `mock`, the same task also runs one Lua script, after the
+    `:pulls` write. The script does nothing when the deployment is not in the index
+    `mimic:v1:ns:<ns>` with a score that is not older than `MIMIC_STORE_TTL`. Otherwise it sets
+    the expiry of `:report`, `:outbound`, `:grpc` and `:meta` of the deployment to
+    `MIMIC_STORE_TTL` (`PEXPIRE` does not create a key that is absent), and it sets the score of
+    the deployment in `mimic:v1:ns:<ns>` and in `mimic:v1:workloads` to the time of the pull.
+    The script never adds a deployment to an index. So the data of a deployment in mock does
+    not expire while one of its pods pulls, also when no pod pushes; the deployment stays
+    listed (§7.5) and stays counted against `MIMIC_STORE_MAX_DEPLOYMENTS`, so that a pull
+    cannot take a place that a push would be refused. A deployment that left the index (no
+    applied push and no pull for `MIMIC_STORE_TTL`) is not refreshed again.
 
   `400` (`format`) for a missing or unknown `format`, `400` for a deployment name that is not
   DNS-1123, `401`/`403`/`429` as §7.2, `405` with `Allow: GET` for another method, `500` with
@@ -4961,11 +4977,16 @@ later, above mimic's floor of 1.33 (INJ-17).
   delete it, leave mock, or delete the keys of the deployment (wiki `Operations.md` "Reset").
   A pod of the deployment that pulls keeps the data keys of its own deployment, and of no other
   deployment, from expiry while the deployment is in mock. A user who can edit a
-  `MimicWorkload` can already set mock. The egress answer does not refresh the indexes
-  `mimic:v1:ns:<ns>` and `mimic:v1:workloads`. After `MIMIC_STORE_TTL` without an applied push,
-  the read API and the UI do not list the deployment, but its mock still answers. The next
-  applied push lists it again. This push can get `507` when the namespace is full
-  (`MIMIC_STORE_MAX_DEPLOYMENTS`).
+  `MimicWorkload` can already set mock. The pull also refreshes the deployment in the indexes
+  `mimic:v1:ns:<ns>` and `mimic:v1:workloads`, but only while the deployment is in the index
+  already: it never adds one, so `MIMIC_STORE_MAX_DEPLOYMENTS` still bounds the namespace. A
+  deployment that left the index (no applied push and no pull for `MIMIC_STORE_TTL`, for
+  example before an upgrade to #609) expires as before, and its next applied push can get
+  `507` when the namespace is full. The redaction rules apply to stored samples at the next
+  applied push of the deployment (§7.3, *Re-redaction of the stored report*). A deployment in
+  mock that no pod pushes for keeps the samples as they were redacted when stored: after you
+  add a `spec.discovery.redact` name, reset the data of the deployment (wiki `Operations.md`
+  "Reset") if the old samples must go at once.
 - Passthrough in mock (#609): a destination of `spec.mock.passthrough` is recorded in mock
   (§3). Its new endpoints and samples go through the bounded merge, and at a limit they can
   evict mocked endpoints or samples (`mimic_store_evicted_total`).
@@ -7040,7 +7061,8 @@ The spec text is in §7.3 (*Retention in mock*, *The store holds the mocks*, the
 | MRT-01 | **U** (`mimic-core`). `drop_expired` with the directions `inbound` only and a report whose inbound and outbound endpoints, samples and outbound scopes all have `last_seen` older than the TTL: it drops every inbound item and keeps every outbound item byte for byte. With both directions, it drops all of them, as CTL-04 and SHR-05. **I** (controller, fake API server, Valkey). With `MIMIC_STORE_TTL=1d`, a stored `:outbound` and `:grpc` with `last_seen` 40 days old, and a `MimicWorkload` in `mock`: an applied push of fresh inbound data leaves `:outbound` and `:grpc` byte-identical and keeps the `ETag` of the egress answer. `mimic_store_expired_total` does not change. The same push with the effective mode `discovery` drops the outbound endpoints, samples and scopes and counts them in `mimic_store_expired_total`. |
 | MRT-02 | **I** (sidecar, fake sidecar API). A sidecar in mock that holds a snapshot with 3 endpoints receives a `200` with `Mimic-Mode: mock` and an empty set: it writes exactly one WARN `mock set emptied` with `endpoints` 3, counts `mimic_egress_pulls_total{result="emptied"}` 1 and `result="ok"` 0 for that pull, and a mocked call then gets `599`. The next pull gets `304` and writes no WARN. A sidecar in `discovery`, a sidecar in mock that holds an empty snapshot, and a `200` with `Mimic-Mode: discovery` and an empty set write no WARN and count `ok`. The log line holds no snapshot content. |
 | MRT-03 | **D** (documentation review). `docs/wiki/Operations.md` "Reset" says that the store holds the mocks: a reset of a deployment's keys, or of a Valkey without persistence, empties its mock, and every mocked call gets `599`. It no longer says that the store is safe to delete. It names `mock set emptied` and `mimic_egress_pulls_total{result="emptied"}` as the signals. `docs/wiki/Egress-endpoint.md` lists `emptied`. |
-| MRT-04 | **I** (controller, fake API server, Valkey). With `MIMIC_STORE_TTL=10s` and a `MimicWorkload` in `mock`, a pod that pulls every 2 s and pushes nothing keeps `:report`, `:outbound`, `:grpc` and `:meta` of its deployment for 30 s, each with an expiry of at most 10 s. The keys of another deployment of the namespace expire after 10 s (+ 2 s). With the effective mode `discovery`, the pulls do not refresh the keys, and they expire after 10 s (+ 2 s). A pull when the keys are absent creates no key but the `:pulls` field. |
+| MRT-04 | **I** (controller, fake API server, Valkey). With `MIMIC_STORE_TTL=10s` and a `MimicWorkload` in `mock`, a pod that pulls every 2 s and pushes nothing keeps `:report`, `:outbound`, `:grpc` and `:meta` of its deployment for 30 s, each with an expiry of at most 10 s. The keys of another deployment of the namespace expire after 10 s (+ 2 s). With the effective mode `discovery`, the pulls do not refresh the keys, and they expire after 10 s (+ 2 s). A pull when the keys are absent creates no key but the `:pulls` field. **Cap** (`MIMIC_STORE_MAX_DEPLOYMENTS=2`, `MIMIC_STORE_TTL=10s`): with deployments `a` and `b` in mock, which pull every 2 s and push nothing, for 25 s, `mimic:v1:ns:<ns>` still holds both with a score that is at most 10 s old, `mimic:v1:workloads` too, and a push of a third deployment `c` is refused with `507`. A pull of a deployment that is not in the index (`d`, with a `:report` key set by hand) refreshes nothing and adds nothing to the indexes. |
+| MRT-05 | **I** (controller, fake API server, Valkey). A stored `:outbound` holds a sample with the value `v` in the response header `x-xtrafield`. Without a `spec.discovery.redact` name for it, a push leaves the value. After a `MimicWorkload` of the deployment gets `spec.discovery.redact: [xtrafield]`, the next applied push stores that header redacted in `:outbound` and in the answer of the egress route, also with the effective mode `mock`, and a report that the rules do not change is byte-identical before and after. The controller re-redacts once for a set of rules: a second push does not run the redaction again (counted by a test hook), and a new name runs it again. A write that fails (the script refuses it) does not mark the set as done. |
 
 Out of scope: versioned and immutable mock assets, a deletion API and backups (gap analysis
 #598, other issues). Mesh traffic management is v2.
