@@ -432,7 +432,11 @@ jobs:
       # #570: the Valkey reference that values.yaml pins (what the chart ships), blocking. A new fixed CVE in it
       # fails CI until the weekly publish and a pin PR replace it.
       - name: Valkey image reference (values.yaml)
-        run: echo "CHART_VALKEY_IMAGE=$(yq '.valkey.image.repository + ":" + .valkey.image.tag + "@" + .valkey.image.digest' deploy/helm/mimic/values.yaml)" >> "$GITHUB_ENV"
+        run: |
+          # Fail closed: a failed yq or an unexpected value never gives the scan an empty reference.
+          ref=$(yq '.valkey.image.repository + ":" + .valkey.image.tag + "@" + .valkey.image.digest' deploy/helm/mimic/values.yaml)
+          [[ $ref =~ ^ghcr\.io/thaliph/mimic-valkey:[0-9]{8}-[0-9a-f]{7,40}@sha256:[0-9a-f]{64}$ ]] || { echo "::error::unexpected Valkey reference in values.yaml"; exit 1; }
+          echo "CHART_VALKEY_IMAGE=$ref" >> "$GITHUB_ENV"
       - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ env.CHART_VALKEY_IMAGE }}
