@@ -429,6 +429,17 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"
+      # #570: the Valkey reference that values.yaml pins (what the chart ships), blocking. A new fixed CVE in it
+      # fails CI until the weekly publish and a pin PR replace it.
+      - name: Valkey image reference (values.yaml)
+        run: echo "CHART_VALKEY_IMAGE=$(yq '.valkey.image.repository + ":" + .valkey.image.tag + "@" + .valkey.image.digest' deploy/helm/mimic/values.yaml)" >> "$GITHUB_ENV"
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.CHART_VALKEY_IMAGE }}
+          trivyignores: .trivyignore.yaml
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
       - run: docker save "$IMAGE" "$INIT_IMAGE" -o image.tar
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
