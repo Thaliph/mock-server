@@ -9,7 +9,8 @@
 # invalid when: its cell count differs from its header, or a cell is empty; its ID is not unique;
 # its References cell names nothing; it names an ID that has no criteria row in the spec; it names
 # a §11.1 text that §11.1 does not hold; in the threat table, its Residual risk is not `none` and
-# it names no §11.1 item. Exit 0 when every row is valid, else exit 1 with one line per cause.
+# it names no §11.1 item. Every line between the markers is a table line (no blank line, no indent),
+# and the line after the header is a `|---|` separator. Exit 0 when all holds, else exit 1 with one line per cause.
 # POSIX awk only (the runner's awk is mawk): no interval expressions, no gawk extensions.
 # Self-test: scripts/test_check_threat_model.sh.
 set -euo pipefail
@@ -95,7 +96,13 @@ FNR == 1 { limits = squeeze(limits) }
   if (table != t) err("the marker " $0 " has no begin marker before it")
   ended[t] = 1; table = ""; next
 }
-table != "" && /^\|/ {
+# Between the markers every line is a table line: GFM ends a table at a blank line, and renders as rows
+# lines that this check would otherwise skip (no leading pipe, an indent).
+table != "" {
+  if ($0 !~ /^\|.*\|$/) {
+    err(table " line " FNR ": not a table line (a table line starts and ends with |, with no indent, and is not blank)")
+    next
+  }
   if (state == "header") {
     ncols[table] = split_row($0)
     for (i = 1; i <= ncols[table]; i++) {
@@ -107,7 +114,12 @@ table != "" && /^\|/ {
     if (table == "threats" && !rescol) err(table ": the header has no Residual risk column")
     state = "separator"; next
   }
-  if (state == "separator") { state = "rows"; next }
+  if (state == "separator") {
+    state = "rows"
+    if ($0 ~ /^\|( *:?-+:? *\|)+$/ && split_row($0) == ncols[table]) next
+    # Not a separator: GFM renders no table. Report it, and check the line as a row.
+    err(table " line " FNR ": the line after the header is not a separator of " ncols[table] " cells (|---|)")
+  }
   if (refcol[table]) check_row(table, $0)
   next
 }

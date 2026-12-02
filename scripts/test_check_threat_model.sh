@@ -100,6 +100,29 @@ case_run thm_03_missing_end_marker_fails 1 "the marker <!-- thm-data:end --> is 
 case_run thm_03_empty_table_fails 1 "threats: the table has no row" \
   "$(printf '<!-- thm-threats:begin -->\n%s\n<!-- thm-threats:end -->\n<!-- thm-data:begin -->\n%s\n%s\n<!-- thm-data:end -->\n' "$header_threats" "$header_data" "$good_data")"
 
+case_run thm_03_missing_separator_fails 1 "threats line 5: the line after the header is not a separator of 4 cells" \
+  "$(model '| T-01 | A user. | none | XYZ-99 |' "$good_data" | sed '/^|---|---|---|---|$/d')"
+if ! grep -qF "T-01: the criterion XYZ-99 is not in" "$tmp/thm_03_missing_separator_fails.out"; then
+  echo "FAIL thm_03_missing_separator_fails: the row after the header is not checked"
+  fail=1
+fi
+
+case_run thm_03_separator_with_wrong_cell_count_fails 1 "the line after the header is not a separator of 3 cells" \
+  "$(model "$good_threat" "$good_data" | sed 's/^|---|---|---|$/|---|---|/')"
+
+case_run thm_03_row_without_leading_pipe_fails 1 "threats line 7: not a table line" \
+  "$(model "$good_threat
+T-02 | A user. | Pushes. | QQQ-01 | extra |" "$good_data")"
+
+case_run thm_03_indented_row_fails 1 "data line 12: not a table line" \
+  "$(model "$good_threat" "  | D-02 | Memory. |  |
+$good_data")"
+
+case_run thm_03_blank_line_in_a_table_fails 1 "threats line 7: not a table line" \
+  "$(model "$good_threat
+
+$limited_threat" "$good_data")"
+
 case_run thm_03_every_cause_is_reported 1 "D-01: the criterion ABC-09 is not in" \
   "$(model '| T-01 | A user. | none | none |' '| D-01 | Memory. | ABC-09 |')"
 if ! grep -qF "T-01: the References cell names no criterion" "$tmp/thm_03_every_cause_is_reported.out"; then
