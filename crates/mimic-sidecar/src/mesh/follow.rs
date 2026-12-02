@@ -126,6 +126,7 @@ impl Follower {
                         .observe(Announced {
                             mode: Ok(mode),
                             factor: None,
+                            tcp: None,
                         })
                         .await;
                 }

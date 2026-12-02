@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use mimic_core::Mode;
 use mimic_core::mock::{
-    DEFAULT_FACTOR, factor_number, parse_factor, parse_factor_header, parse_mode_header,
+    DEFAULT_FACTOR, TcpPolicy, factor_number, parse_factor, parse_factor_header, parse_mode_header,
 };
 use mimic_core::proxy::tls::Exclusions;
 use mimic_runtime::config::{ConfigError, Env};
@@ -24,6 +24,7 @@ const MODE_VAR: &str = "MIMIC_MODE";
 const FACTOR_VAR: &str = "MIMIC_MOCK_LATENCY_FACTOR";
 const PASSTHROUGH_VAR: &str = "MIMIC_MOCK_PASSTHROUGH";
 const MAX_PENDING_VAR: &str = "MIMIC_MOCK_MAX_PENDING";
+const TCP_VAR: &str = "MIMIC_MOCK_TCP";
 const MAX_PENDING_RANGE: std::ops::RangeInclusive<usize> = 1..=65_536;
 /// Mocked requests pending at once unless `MIMIC_MOCK_MAX_PENDING` says otherwise.
 pub const DEFAULT_MAX_PENDING: usize = 1024;
@@ -44,6 +45,8 @@ pub struct ModeConfig {
     pub passthrough: Exclusions,
     /// Mocked requests pending at once (spec §8 "Bounds").
     pub max_pending: usize,
+    /// The TCP policy until a pull says otherwise (spec §8 "Opaque TCP in mock", #608).
+    pub tcp: TcpPolicy,
     /// `<MIMIC_TRUST_DIR>/state/mode`.
     pub state_file: PathBuf,
 }
@@ -86,6 +89,7 @@ impl ModeConfig {
             factor,
             passthrough,
             max_pending,
+            tcp: TcpPolicy::Relay,
             state_file: trust_dir.join("state").join("mode"),
         })
     }
@@ -98,6 +102,7 @@ impl Default for ModeConfig {
             factor: DEFAULT_FACTOR,
             passthrough: Exclusions::default(),
             max_pending: DEFAULT_MAX_PENDING,
+            tcp: TcpPolicy::Relay,
             state_file: PathBuf::new(),
         }
     }
@@ -109,6 +114,8 @@ pub struct Announced {
     /// `Err` holds the value as received (cut), empty when the header is absent.
     pub mode: Result<Mode, String>,
     pub factor: Option<u32>,
+    /// `Mimic-Mock-Tcp` (#608): `None` when absent, `Err` with the value (cut) when invalid.
+    pub tcp: Option<Result<TcpPolicy, String>>,
 }
 
 impl Announced {
@@ -126,6 +133,7 @@ impl Announced {
         Announced {
             mode,
             factor: parse_factor_header(&values("mimic-latency-factor")),
+            tcp: None,
         }
     }
 }
@@ -338,6 +346,11 @@ impl ModeState {
     pub async fn leaves(&self, mode: Mode) {
         let mut watch = self.0.watch.subscribe();
         let _ = watch.wait_for(|current| *current != mode).await;
+    }
+
+    /// The TCP policy held (spec §8 "Opaque TCP in mock").
+    pub fn tcp(&self) -> TcpPolicy {
+        TcpPolicy::Relay
     }
 
     /// The latency factor in hundredths.

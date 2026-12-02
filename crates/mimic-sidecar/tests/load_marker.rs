@@ -383,6 +383,7 @@ impl Rig {
             .observe(Announced {
                 mode: Ok(mode),
                 factor: None,
+                tcp: None,
             })
             .await;
     }
