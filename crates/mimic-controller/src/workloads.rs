@@ -25,6 +25,21 @@ pub struct Target {
     pub status: Option<serde_json::Value>,
     /// The `status.mode` the cluster holds for it.
     pub mode_status: Option<serde_json::Value>,
+    /// `metadata.generation`; 0 until the cache holds one.
+    pub generation: i64,
+    /// `status.observedGeneration` the cluster holds for it.
+    pub observed_generation: Option<i64>,
+    /// `status.conditions` the cluster holds for it.
+    pub conditions: Option<serde_json::Value>,
+}
+
+/// `metadata.generation`, `status.observedGeneration` and `status.conditions` of a
+/// `MimicWorkload` (spec §7.4 "Mode applied").
+#[derive(Debug, Clone, Default)]
+struct Held {
+    generation: i64,
+    observed_generation: Option<i64>,
+    conditions: Option<serde_json::Value>,
 }
 
 /// `spec.deployment`, `spec.tls.exclude` and `spec.discovery.redact` of a `MimicWorkload`.
@@ -38,6 +53,8 @@ struct State {
     statuses: BTreeMap<(String, String), serde_json::Value>,
     /// `(namespace, MimicWorkload name)` to the `status.mode` the cluster holds for it.
     mode_statuses: BTreeMap<(String, String), serde_json::Value>,
+    /// `(namespace, MimicWorkload name)` to its generation and the condition status it holds.
+    held: BTreeMap<(String, String), Held>,
     /// `(namespace, MimicWorkload name)` to its mock settings (absent: the defaults).
     mocks: BTreeMap<(String, String), MockSettings>,
     synced: bool,
@@ -99,6 +116,7 @@ impl WorkloadCache {
         let existed = state.items.remove(&key).is_some();
         state.statuses.remove(&key);
         state.mode_statuses.remove(&key);
+        state.held.remove(&key);
         state.mocks.remove(&key);
         drop(state);
         if existed {
@@ -115,6 +133,7 @@ impl WorkloadCache {
             .collect();
         state.statuses.clear();
         state.mode_statuses.clear();
+        state.held.clear();
         state.mocks.clear();
         state.synced = true;
         drop(state);
@@ -182,18 +201,47 @@ impl WorkloadCache {
         };
     }
 
+    /// Records the generation of a `MimicWorkload` and the `status.observedGeneration` and
+    /// `status.conditions` the cluster holds for it.
+    pub fn set_held(
+        &self,
+        namespace: &str,
+        name: &str,
+        generation: i64,
+        observed_generation: Option<i64>,
+        conditions: Option<serde_json::Value>,
+    ) {
+        let mut state = self.write();
+        let key = (namespace.to_string(), name.to_string());
+        if !state.items.contains_key(&key) {
+            return;
+        }
+        let held = Held {
+            generation,
+            observed_generation,
+            conditions,
+        };
+        state.held.insert(key, held);
+    }
+
     /// Every `MimicWorkload` with the status it holds, sorted by namespace then name.
     pub fn targets(&self) -> Vec<Target> {
         let state = self.read();
         state
             .items
             .iter()
-            .map(|(key, (deployment, _, _))| Target {
-                namespace: key.0.clone(),
-                name: key.1.clone(),
-                deployment: deployment.clone(),
-                status: state.statuses.get(key).cloned(),
-                mode_status: state.mode_statuses.get(key).cloned(),
+            .map(|(key, (deployment, _, _))| {
+                let held = state.held.get(key).cloned().unwrap_or_default();
+                Target {
+                    namespace: key.0.clone(),
+                    name: key.1.clone(),
+                    deployment: deployment.clone(),
+                    status: state.statuses.get(key).cloned(),
+                    mode_status: state.mode_statuses.get(key).cloned(),
+                    generation: held.generation,
+                    observed_generation: held.observed_generation,
+                    conditions: held.conditions,
+                }
             })
             .collect()
     }
@@ -330,6 +378,7 @@ pub async fn watch(client: kube::Client, cache: Arc<WorkloadCache>) {
     let mut listing = Vec::new();
     let mut statuses = Vec::new();
     let mut mode_statuses = Vec::new();
+    let mut helds = Vec::new();
     let mut mocks = Vec::new();
     while let Some(event) = events.next().await {
         match event {
@@ -337,12 +386,14 @@ pub async fn watch(client: kube::Client, cache: Arc<WorkloadCache>) {
                 listing.clear();
                 statuses.clear();
                 mode_statuses.clear();
+                helds.clear();
                 mocks.clear();
             }
             Ok(Event::InitApply(object)) => {
                 if let Some(found) = entry(&object) {
                     statuses.push((found.0.clone(), found.1.clone(), held_status(&object)));
                     mode_statuses.push((found.0.clone(), found.1.clone(), held_mode(&object)));
+                    helds.push((found.0.clone(), found.1.clone(), held_of(&object)));
                     mocks.push((found.0.clone(), found.1.clone(), mock_of(&object)));
                     listing.push(found);
                 }
@@ -355,6 +406,9 @@ pub async fn watch(client: kube::Client, cache: Arc<WorkloadCache>) {
                 for (ns, name, status) in std::mem::take(&mut mode_statuses) {
                     cache.set_mode_status(&ns, &name, status);
                 }
+                for (ns, name, (generation, observed, conditions)) in std::mem::take(&mut helds) {
+                    cache.set_held(&ns, &name, generation, observed, conditions);
+                }
                 for (ns, name, mock) in std::mem::take(&mut mocks) {
                     cache.set_mock(&ns, &name, mock);
                 }
@@ -365,6 +419,8 @@ pub async fn watch(client: kube::Client, cache: Arc<WorkloadCache>) {
                     cache.apply(&ns, &name, &deployment, exclude, redact);
                     cache.set_status(&ns, &name, held_status(&object));
                     cache.set_mode_status(&ns, &name, held_mode(&object));
+                    let (generation, observed, conditions) = held_of(&object);
+                    cache.set_held(&ns, &name, generation, observed, conditions);
                     cache.set_mock(&ns, &name, mock_of(&object));
                 }
                 None => remove(&cache, &object),
@@ -389,6 +445,19 @@ fn held_status(object: &DynamicObject) -> Option<serde_json::Value> {
 /// `status.mode` of a `MimicWorkload`, as the cluster holds it.
 fn held_mode(object: &DynamicObject) -> Option<serde_json::Value> {
     object.data.get("status")?.get("mode").cloned()
+}
+
+/// `metadata.generation`, `status.observedGeneration` and `status.conditions` of a
+/// `MimicWorkload`, as the cluster holds them.
+fn held_of(object: &DynamicObject) -> (i64, Option<i64>, Option<serde_json::Value>) {
+    let status = object.data.get("status");
+    (
+        object.metadata.generation.unwrap_or(0),
+        status
+            .and_then(|s| s.get("observedGeneration"))
+            .and_then(serde_json::Value::as_i64),
+        status.and_then(|s| s.get("conditions")).cloned(),
+    )
 }
 
 /// `spec.mode` and `spec.mock` of a `MimicWorkload`; what the CRD would refuse, and a missing mode, read as
@@ -750,5 +819,34 @@ mod tests {
         // A value the CRD would refuse reads as the default.
         assert_eq!(factor(101.0), 100);
         assert_eq!(factor(-1.0), 100);
+    }
+
+    #[test]
+    fn mwc_04_the_generation_and_the_status_conditions_are_read_from_the_object() {
+        let object: DynamicObject = serde_json::from_value(serde_json::json!({
+            "apiVersion": "mimic.platform.io/v1alpha1",
+            "kind": "MimicWorkload",
+            "metadata": {"name": "w1", "namespace": "shop", "generation": 4},
+            "spec": {"deployment": "api"},
+            "status": {"observedGeneration": 3, "conditions": [{"type": "ModeApplied"}]},
+        }))
+        .unwrap();
+        assert_eq!(
+            held_of(&object),
+            (
+                4,
+                Some(3),
+                Some(serde_json::json!([{"type": "ModeApplied"}]))
+            )
+        );
+        // A new object has neither status nor generation yet.
+        let bare: DynamicObject = serde_json::from_value(serde_json::json!({
+            "apiVersion": "mimic.platform.io/v1alpha1",
+            "kind": "MimicWorkload",
+            "metadata": {"name": "w1", "namespace": "shop"},
+            "spec": {"deployment": "api"},
+        }))
+        .unwrap();
+        assert_eq!(held_of(&bare), (0, None, None));
     }
 }

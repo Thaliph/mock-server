@@ -1350,7 +1350,8 @@ the recorder keeps the first message of each side:
   to the nearest hundredth, halves up) and
   `spec.mock.passthrough` (at most 256 entries of the `spec.tls.exclude` grammar, §8);
   `status` reports the deployment's discovery counts and pushing pods
-  (F5, §7.4) and from F10 mode convergence. F1 introduces the CRD with `spec.deployment` and `spec.mode` only; other fields arrive
+  (F5, §7.4), from F10 mode convergence, and from #606 `observedGeneration` and the condition
+  `ModeApplied` (§7.4 "Mode applied"). F1 introduces the CRD with `spec.deployment` and `spec.mode` only; other fields arrive
   with their feature. When several `MimicWorkload`s name the same deployment, any of them
   selects it for injection. **Effective mode** (F10, pure, `mimic-core` `mock::effective`):
   `mock` when at least one of them has `spec.mode: mock`, else `discovery` when at least one
@@ -2056,6 +2057,78 @@ the recorder keeps the first message of each side:
   deployment's ready replicas. `kubectl get mimicworkload` also prints `Mode pods`
   (`.status.mode.pods`). An unreadable `:pulls` field is skipped (not counted) and logged once,
   as `:pods`. Pods that never pull (no `MIMIC_CONTROLLER_URL`) are in neither count.
+- **Mode applied (#606).** The status tells if the ready pods of the deployment follow the
+  effective mode. The pass of §7.4 also reads the ready replicas of the deployment. It writes
+  these fields in the same apply:
+
+  ```yaml
+  status:
+    observedGeneration: 4      # metadata.generation of this MimicWorkload, from the cache of the pass
+    mode:
+      readyReplicas: 2         # status.readyReplicas of the Deployment; 0 when it is absent
+    conditions:
+      - type: ModeApplied
+        status: "False"        # "True" or "False"
+        reason: PodsWithoutSidecar
+        message: Some ready pods do not pull the mode. They have no sidecar, or their sidecar cannot reach the controller.
+        observedGeneration: 4
+        lastTransitionTime: "2026-12-02T10:00:00Z"
+  ```
+
+  - *Ready replicas.* The controller sends a `GET` to the `status` subresource of the
+    Deployment that `spec.deployment` names (`apps/v1`, `deployments/status`). The controller
+    reads only `status.readyReplicas` from the answer. It must not keep, log or store another
+    field of the Deployment. If the API server answers `404`, the ready replicas are 0. One read
+    serves all the `MimicWorkload`s of the deployment in the pass. At most 8 reads run at the
+    same time. The controller stops a read after 10 s.
+  - *Failed read.* If a read fails or stops, the controller does not change the status of the
+    `MimicWorkload`s of that deployment in this pass. It writes one WARN `deployment status not
+    read` with `namespace`, `deployment` and `error`. `error` is one of these fixed
+    texts, never the body: the HTTP status code, `timeout`, `request failed` (any other error
+    of the request), `invalid name` (§11.1) and `no Kubernetes client yet`. The controller does not write the line again for that deployment
+    until a read succeeds. `mimic_status_deployment_reads_total` counts each read (§9).
+  - *Condition.* The pure function `mimic_core::mock::mode_applied` gives the condition
+    `ModeApplied`. Its inputs are the effective mode, `status.mode.pods`,
+    `status.mode.otherPods`, `status.mode.readyReplicas`, `status.discovery.pods`, the
+    generation, the condition in the cache and the time of the pass. The first row that
+    applies gives `status`, `reason` and `message`:
+
+    | Row | When | `status` | `reason` | `message` |
+    |---|---|---|---|---|
+    | 1 | `otherPods` is more than 0. | `False` | `PodsNotFollowing` | `Some pods pulled a mode that is not the effective mode.` |
+    | 2 | `pods` is 0, `readyReplicas` is more than 0, and `status.discovery.pods` is more than 0. | `False` | `NoPulls` | `Pods push reports, but no pod pulled the mode.` |
+    | 3 | `pods` is less than `readyReplicas`. | `False` | `PodsWithoutSidecar` | `Some ready pods do not pull the mode. They have no sidecar, or their sidecar cannot reach the controller.` |
+    | 4 | Any other case. | `True` | `PodsFollowing` | `Each ready pod follows the effective mode.` |
+
+    The rows apply in each mode, `none` included. `pods` can be more than `readyReplicas`.
+    A pod that stopped less than `MIMIC_STATUS_POD_WINDOW` ago still counts (§11.1). Row 2
+    uses the pushes as a proof that sidecars exist: pods push, but no pull reaches the
+    controller. The controller cannot tell a pod without a sidecar from a sidecar that does
+    not reach the controller (§11.1). `observedGeneration` of the condition is the
+    generation.
+  - *Transition time.* While the `status` of the condition does not change, `lastTransitionTime`
+    is the one in the cache. A new `reason` or `message` keeps it. When the `status` changes,
+    `lastTransitionTime` is the time of the pass (RFC 3339, UTC, seconds).
+  - *Write only on change.* The controller applies the status only when the computed status is
+    different from the status in its cache, with the CRD defaults applied. Because the
+    controller keeps `lastTransitionTime`, a pass without a change sends no request. A change
+    of `metadata.generation` alone changes `observedGeneration`, so it causes one apply. Both
+    replicas can apply one transition with two different times. Then the next passes keep the
+    last time, and no more applies occur.
+  - *Log.* After an apply that changes the `status` or the `reason` of `ModeApplied`, the
+    replica writes one INFO line `mode applied changed`. The line has `namespace`, `workload`,
+    `deployment`, `mode`, `status` and `reason`. Each replica that applies the change writes
+    the line.
+  - *Schema.* The CRD declares `status.conditions` as a list map with the key `type`
+    (`x-kubernetes-list-type: map`), with at most 8 items. Each item has the fields of a
+    Kubernetes `metav1.Condition`. `status.mode.readyReplicas` defaults to `0`.
+    `status.observedGeneration` is an integer, 0 or more. `kubectl get mimicworkload` also
+    prints `Applied` (`.status.conditions[?(@.type=="ModeApplied")].status`).
+  - *Upgrade and rollback.* `helm rollback` to a chart before #606 applies the old schema.
+    Then the API server prunes `observedGeneration`, `conditions` and `readyReplicas`, as for
+    F10 above. A controller before #606 with the new CRD does not change the condition. After a
+    change of the spec, `observedGeneration` then stays lower than `metadata.generation`.
+  - The load test gate (§7.8) does not read the condition.
 
 ### 7.5 Read API and UI (F5, F6)
 
@@ -4153,6 +4226,7 @@ random numbers it hands to the draw.
   | `mimic_store_evicted_total` | counter, stored endpoints and samples displaced by the bounded merge (§7.3) | `kind` (`endpoint`, `sample`, from F8 `authority`) |
   | `mimic_store_expired_total` | counter, endpoints and samples dropped by retention | `kind` |
   | `mimic_status_updates_total` | counter, `MimicWorkload` status applies | `result` (`ok`, `error`) |
+  | `mimic_status_deployment_reads_total` | counter (#606), reads of `deployments/status` by the status pass (§7.4 "Mode applied") | `result` (`ok`, `not_found`, `error`; `error` includes a read that stops after 10 s) |
 | `mimic_ui_requests_total` | counter (F6), answers of the UI listener (§7.5) | `route` (route pattern or `other`), `code` |
 | `mimic_ui_skipped_total` | counter, `/v1/workloads` entries left out of the list (§7.5) | `reason` (`meta-unreadable`: the `:meta` of the deployment does not parse; also logged) |
 | `mimic_ui_render_duration_seconds` | histogram (F6), parse and render of a stored report for `endpoints`, `openapi` and a document; buckets as `mimic_store_write_duration_seconds` | `route` |
@@ -4901,7 +4975,10 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   `ValidatingAdmissionPolicy`); `get`/`update` on its webhook Secret and its TLS seed Secret only (by name, in its
   namespace); `create` on `tokenreviews` (sidecar API authentication, §7.2). No access to
   pods or other Secrets. With `mesh.enabled` (the default), the Mesh RBAC above also reads
-  Deployments in every namespace (§11.1). From F11, only with `loadTest.enabled`: `get`/`list`/
+  Deployments in every namespace (§11.1). Also, the rule of #606 gives `get` on
+  `deployments/status` (`apps`), cluster-wide, with no `list`, `watch`, `patch` or `update`. The
+  status pass reads the ready replicas with it (§7.4 "Mode applied"). RBAC cannot limit the read
+  to `status`: the answer holds the whole Deployment (§11.1). From F11, only with `loadTest.enabled`: `get`/`list`/
   `watch` on `mimicloadtests` and `patch` on `mimicloadtests/status`; `list`/`watch` on
   `endpointslices` (pod names and addresses, §7.8); `create`/`delete`/`get`/`list`/`watch` on
   `jobs` and, with `loadTest.networkPolicy`, `create`/`delete` on `networkpolicies`, both
@@ -5066,6 +5143,30 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   would replay as mocks; the authority limit ranks by the counts the pods push, which such a
   user also chooses). Other namespaces are out of reach: the namespace
   comes from the token.
+- (#606) The condition `ModeApplied` (§7.4 "Mode applied") compares counts. It does not
+  identify pods. These limits apply:
+  - The controller does not read pods. So it cannot tell a pod without a sidecar from a sidecar
+    that does not reach the controller. Both give `PodsWithoutSidecar`, except row 2 (`NoPulls`).
+  - A pod that stopped less than `MIMIC_STATUS_POD_WINDOW` ago still counts in `pods`. For that
+    time, it can hide a ready pod that does not follow the mode, and `ModeApplied` can be `True`.
+  - A user who can create pods in the namespace can pull as a forged pod of the deployment (the
+    limit above). Each forged pod adds 1 to `pods`, so this user can make `ModeApplied` `True`.
+    Other namespaces are out of reach.
+  - The rule `get` on `deployments/status` is cluster-wide. Its answer holds the whole
+    Deployment, literal `env` values included. A person who controls the controller can read
+    each Deployment of the cluster. The mesh RBAC (§11) gives the same read when `mesh.enabled`
+    is `true`, the default.
+  - A controller before #606 with the new CRD does not change `ModeApplied`. After a change of
+    the spec, the condition can be wrong. Then `observedGeneration` is lower than
+    `metadata.generation`.
+  - Each replica of the controller sends one `GET` on `deployments/status` for each deployment
+    that a `MimicWorkload` names, in each pass. A deployment that does not exist also costs one
+    `GET`. At most 8 reads run at the same time, and each read stops after 10 s. When the API
+    server is slow, a pass takes longer, for all namespaces. So one namespace with many
+    `MimicWorkload`s can delay the status of every namespace. The mitigation is a
+    `ResourceQuota` on `count/mimicworkloads.mimic.platform.io` in each namespace. The
+    controller also checks that the namespace and `spec.deployment` are DNS-1123 names before it
+    builds the path of a read. For an invalid name it sends no request and counts one `error`.
 - Store (§7.3): a push retried more than min(24 h, `MIMIC_STORE_TTL`) after it was applied is
   applied again (its `:seq` field has expired). A pod that dies without `SIGTERM` (node loss,
   sidecar killed) loses its unshipped report: at most one push interval plus a pending
@@ -5770,6 +5871,7 @@ names contain the criterion ID (`fnd_02_…`).
 | M5 | Admission contract in the inbound sidecar, concurrency and rps (#453, design `docs/design/mimic-mesh.md` §9); signalling and dashboards #454, autoscaling #455 | (added 2026-11-18) |
 | TSM | Normative outbound traffic state table (§3.1) and its pure function (#605) | (added 2026-12-01) |
 | THM | Threat model and data inventory, `docs/security/THREAT_MODEL.md`, and its check (#613) | (added 2026-12-02) |
+| MWC | `MimicWorkload` condition `ModeApplied`: the mode that the user asks for, compared with the mode that the ready pods follow (#606) | (added 2026-12-02) |
 
 ### 12.1 F0 — Foundations
 
@@ -7232,6 +7334,23 @@ of a risk: a criterion is a mitigation, and a §11.1 item is an accepted risk.
 | THM-01 | **D** (review). `docs/security/THREAT_MODEL.md` has the threat table between the lines `<!-- thm-threats:begin -->` and `<!-- thm-threats:end -->`. <ul><li>The columns are, in this order: `ID`, `Attacker`, `STRIDE`, `Asset`, `Impact`, `Mitigation`, `Residual risk`, `Detection`, `References`.</li><li>The table has one row for each attacker of backlog §5.1 (`docs/engineering/backlog-2026-11-28.md`), and no other row: <ol><li>a malicious workload (an app container of an injected pod);</li><li>a namespace user;</li><li>a compromised sidecar;</li><li>a compromised controller;</li><li>a compromised Valkey;</li><li>a malicious client;</li><li>a malicious upstream;</li><li>a poisoned capture;</li><li>a user of the UI and the read API;</li><li>a cross-namespace attacker;</li><li>a CA thief;</li><li>a supply-chain attacker;</li><li>a denial of service.</li></ol></li><li>The row IDs are `T-01` to `T-13`, in the order of the list.</li><li>`STRIDE` holds one or more of the letters `S`, `T`, `R`, `I`, `D` and `E`.</li><li>`Detection` names a log line, a metric, a Kubernetes event or a Kubernetes audit log that exists in this spec or in Kubernetes. If no signal exists, the cell starts with `none`.</li><li>`Residual risk` is `none`, or it states what stays possible after the mitigation.</li></ul>The review checks each statement against §11 and §11.1, and each criterion against its text. |
 | THM-02 | **D** (review). `docs/security/THREAT_MODEL.md` has the data inventory between the lines `<!-- thm-data:begin -->` and `<!-- thm-data:end -->`. <ul><li>The columns are, in this order: `ID`, `Place`, `Content`, `Redaction`, `Retention`, `Deletion`, `References`.</li><li>The row IDs are `D-01`, `D-02` and so on.</li><li>The table has one row for each place where captured data, or data that mimic derives from it, can exist: <ul><li>the memory of the sidecar;</li><li>the admin routes `/discovery` and `/egress` of the sidecar;</li><li>the `emptyDir` `mimic-trust` of the pod (`/mimic`);</li><li>a push or a pull in flight;</li><li>the memory of the controller;</li><li>the data keys of a deployment in Valkey;</li><li>the bookkeeping keys and the indexes in Valkey;</li><li>the load-test keys in Valkey;</li><li>the generator pod of a load test;</li><li>the files of Valkey on its volume (AOF and `dump.rdb`);</li><li>a backup;</li><li>the read API and the UI;</li><li>the logs;</li><li>the metrics and the bundled Prometheus;</li><li>the Kubernetes objects that mimic writes.</li></ul></li><li>`Retention` gives the event or the time that ends the data, and the variable that sets it. The row of the data keys gives the retention in mock of #609 (MRT-01, MRT-04).</li><li>`Deletion` gives the action of an operator. If no action exists, the cell starts with `none`, and `References` names a §11.1 item.</li></ul> |
 | THM-03 | **C** (`scripts/check-threat-model.sh`, in the `chart` job of `ci.yml`; the self-test `scripts/test_check_threat_model.sh` runs first in the same job). The script reads `docs/security/THREAT_MODEL.md` and `docs/SPEC.md`, or two files given as arguments. It exits 0 when every row of both tables is valid. Otherwise it exits 1 and writes one line for each invalid row, with the file, the row ID and the cause. A row is invalid when: <ul><li>its number of cells is not the number of columns of its table, or a cell is empty;</li><li>its ID is not unique in its table;</li><li>its `References` cell names no criterion and no §11.1 item;</li><li>it names a criterion ID that has no row in a criteria table of `docs/SPEC.md`;</li><li>it names a §11.1 text that no item of §11.1 holds;</li><li>in the threat table, its `Residual risk` is not `none` and it names no §11.1 item.</li></ul>The script also exits 1 when: <ul><li>a marker line is missing, or a table has no row;</li><li>a line between the markers is blank, has an indent, or does not start and end with `|` (GFM renders such a line as a row, or ends the table);</li><li>the line after the header is not a separator (`|---|`) with the number of columns of the header.</li></ul> The self-test runs the script on fixture files: a valid pair exits 0, and each invalid case above exits 1 with its cause. It runs under gawk and under mawk (the `awk` of the runner). `scripts/ci_plan.py` classifies both scripts as `docs`, so that a change to them runs the `chart` job (`scripts/test_ci_plan.py`). |
+
+### 12.33 MWC — `MimicWorkload` condition `ModeApplied` (#606)
+
+The spec text is §7.4 "Mode applied", the `deployments/status` rule of §11 and the #606 limits
+of §11.1. Levels are as in §12.2.
+
+#606 adds the status fields `observedGeneration`, `mode.readyReplicas` and `conditions`, one
+printer column, one RBAC rule, one metric and one log line. It adds no `MIMIC_*` variable. Every
+earlier criterion must still pass. INJ-12 and CTL-19 apply to the new rule and to the new
+printer column.
+
+| ID | Criterion |
+|---|---|
+| MWC-01 | **U** (`mimic_core::mock::mode_applied`). The generations are 1, 2 and `i64::MAX`, and the other inputs do not change. For each generation: <ul><li>The output `observedGeneration` equals the generation.</li><li>The `observedGeneration` of the condition equals the generation.</li><li>No other output value changes.</li></ul> |
+| MWC-02 | **U** (`mimic_core::mock::mode_applied`, time passed in). The output follows the table of §7.4 "Mode applied": <ul><li>`otherPods` 1, `pods` 2, `readyReplicas` 2 give `False` `PodsNotFollowing`. `otherPods` 1, `pods` 0, `status.discovery.pods` 1 also give `PodsNotFollowing`.</li><li>`pods` 0, `readyReplicas` 2, `status.discovery.pods` 1 give `False` `NoPulls`.</li><li>`pods` 1, `readyReplicas` 2 give `False` `PodsWithoutSidecar`. `pods` 0, `readyReplicas` 2, `status.discovery.pods` 0 also give `PodsWithoutSidecar`.</li><li>`pods` 2 and 3 with `readyReplicas` 2, and `pods` 0 with `readyReplicas` 0, give `True` `PodsFollowing`.</li><li>Each `message` is the text of its row.</li></ul> For each combination of the three modes and of the counts 0 to 3, exactly one row applies, and the mode does not change the row. `lastTransitionTime`: <ul><li>Without a condition in the cache, it is the time of the pass.</li><li>If the cached condition has the same `status` and another `reason`, it is the cached time.</li><li>If the cached condition has another `status`, it is the time of the pass.</li><li>The format is RFC 3339, UTC, in seconds.</li></ul> |
+| MWC-03 | **E** (kind, `scripts/e2e.sh` section `mwc_03`, its own namespace, cleaned by a trap). The namespace has the label `selected` and Pod Security `privileged`. A Deployment of 2 replicas of the shared app is Ready, without a `MimicWorkload`. Its pod template has a canary literal `env` value. The test creates a `MimicWorkload` with `spec.mode: mock` for it. <ul><li>Within `MIMIC_STATUS_INTERVAL` + 10 s, `ModeApplied` is `False` with reason `PodsWithoutSidecar`. `status.mode.readyReplicas` is 2 and `status.mode.pods` is 0.</li><li>`status.observedGeneration` equals `metadata.generation`. `kubectl get mimicworkload` prints `False` under `Applied`.</li></ul> Then the test does `kubectl rollout restart` and waits for the rollout. <ul><li>Within the pull interval of the e2e + `MIMIC_STATUS_INTERVAL` + 10 s, `ModeApplied` is `True` with reason `PodsFollowing`. `status.mode.pods` is 2. `lastTransitionTime` is later than before.</li><li>After that, the `resourceVersion` of the `MimicWorkload` does not change for 2 status intervals.</li></ul> Then the test sets `spec.mode: discovery`. Within `MIMIC_STATUS_INTERVAL` + 10 s, `status.observedGeneration` equals the new `metadata.generation`. RBAC: `kubectl auth can-i` as the controller service account is `yes` for `get deployments/status`. It is `no` for `list`, `watch`, `patch` and `update` on `deployments/status`. With `mesh.enabled=false`, the ClusterRole of `helm template` has no rule on `deployments` and one rule on `deployments/status` (`scripts/check-chart.sh`). The canary is in no controller log line and in no `MimicWorkload` status. |
+| MWC-04 | **I** (controller status pass, test Valkey, a fake status sink, a fake reader of `deployments/status`). One `MimicWorkload` names a deployment with 2 ready replicas and 2 pods that pull the effective mode. <ul><li>Pass 1 applies `observedGeneration`, `status.mode.readyReplicas` 2 and `ModeApplied` `True`. It writes one INFO `mode applied changed` with `namespace`, `workload`, `deployment`, `mode`, `status` and `reason`.</li><li>Passes 2 and 3, with the applied status in the cache, send no apply and write no line.</li><li>A new `metadata.generation` alone causes one apply. Only the two `observedGeneration` values change. `lastTransitionTime` does not change, and no `mode applied changed` line is written.</li><li>3 ready replicas cause one apply with `False` `PodsWithoutSidecar`, a new `lastTransitionTime` and one line.</li><li>A change from `PodsWithoutSidecar` to `NoPulls` causes one apply and one line, and keeps `lastTransitionTime`.</li><li>A `404` from the reader gives `readyReplicas` 0 and `True`.</li></ul> Read failures: <ul><li>A `403`, and a read that does not answer within 10 s (paused clock), cause no apply for that deployment. Over 3 passes, one WARN `deployment status not read` is written. The other deployment of the test still gets its apply.</li><li>After a successful read, the next failure writes the line again.</li><li>`mimic_status_deployment_reads_total` counts `ok`, `not_found` and `error`.</li></ul> Bounds: two `MimicWorkload`s of one deployment cause one read per pass. With 20 deployments, at most 8 reads are in flight. The `deployments/status` reader of the controller, against a fake API server, returns `readyReplicas` from a Deployment with a canary literal `env` value. The canary is in no log line and in no status. |
 
 ## 13. Test strategy
 
