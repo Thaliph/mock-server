@@ -20,11 +20,7 @@ pub enum MatchPolicy {
 }
 
 /// `spec.mock.tcp` (#608).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TcpPolicy {
-    Relay,
-    Refuse,
-}
+pub use crate::mock::TcpPolicy;
 
 /// The kind of traffic that the sidecar detects. For HTTP, the value carries the result of the
 /// §8 tiers for the request.
