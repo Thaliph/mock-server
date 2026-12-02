@@ -372,6 +372,12 @@ CAN_ID=ctl_19 can no "update mimicworkloads" update mimicworkloads.mimic.platfor
 CAN_ID=ctl_19 can no "patch mimicworkloads" patch mimicworkloads.mimic.platform.io -A
 CAN_ID=ctl_19 can no "get pods in every namespace" get pods -A
 CAN_ID=ctl_19 can no "list replicasets" list replicasets.apps -A
+# MWC-03 (#606): the ready replicas of a Deployment through its status, read only.
+CAN_ID=mwc_03 can yes "get deployments/status" get deployments.apps --subresource=status -A
+CAN_ID=mwc_03 can no "list deployments/status" list deployments.apps --subresource=status -A
+CAN_ID=mwc_03 can no "watch deployments/status" watch deployments.apps --subresource=status -A
+CAN_ID=mwc_03 can no "patch deployments/status" patch deployments.apps --subresource=status -A
+CAN_ID=mwc_03 can no "update deployments/status" update deployments.apps --subresource=status -A
 
 # The ValidatingAdmissionPolicy: as the controller account only caBundle may change.
 orig_cb=$(kubectl get mutatingwebhookconfiguration $cfg -o jsonpath='{.webhooks[0].clientConfig.caBundle}')
@@ -393,9 +399,9 @@ denied "the controller adds an annotation" kubectl patch mutatingwebhookconfigur
   || fail "inj_12: restoring the caBundle failed"
 
 # CTL-19: the CRD has the status subresource and the printer columns of spec §7.4.
-log "ctl_19: the CRD has the status subresource and the printer columns Mode, Endpoints, Pods, Last push, Mode pods"
+log "ctl_19: the CRD has the status subresource and the printer columns Mode, Endpoints, Pods, Last push, Mode pods, Applied"
 crd_columns=$(kubectl get crd mimicworkloads.mimic.platform.io -o jsonpath='{range .spec.versions[0].additionalPrinterColumns[*]}{.name}{"|"}{end}')
-[[ $crd_columns == 'Mode|Endpoints|Pods|Last push|Mode pods|' ]] || fail "ctl_19: printer columns are '$crd_columns'"
+[[ $crd_columns == 'Mode|Endpoints|Pods|Last push|Mode pods|Applied|' ]] || fail "ctl_19: printer columns are '$crd_columns'"
 [[ $(kubectl get crd mimicworkloads.mimic.platform.io -o jsonpath='{.spec.versions[0].subresources.status}') == '{}' ]] \
   || fail "ctl_19: the CRD has no status subresource"
 
