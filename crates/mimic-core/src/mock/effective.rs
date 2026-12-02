@@ -72,7 +72,8 @@ impl Effective {
 /// The effective mode of the `MimicWorkload`s of one deployment, given in name order:
 /// `mock` when any of them says so, else `discovery` when any of them does, else `none`, with
 /// the latency factor of the first `mock` one and the union of all their passthrough lists.
-/// No workload gives `none`, factor 1.
+/// The TCP policy is `refuse` when any of them says so, whatever its mode (#608). No workload
+/// gives `none`, factor 1, `relay`.
 pub fn effective<'a>(workloads: impl IntoIterator<Item = &'a MockSettings>) -> Effective {
     let mut found = Effective {
         mock: false,
@@ -88,6 +89,9 @@ pub fn effective<'a>(workloads: impl IntoIterator<Item = &'a MockSettings>) -> E
             found.factor = settings.factor;
         }
         found.discovery |= settings.discovery;
+        if settings.tcp == TcpPolicy::Refuse {
+            found.tcp = TcpPolicy::Refuse;
+        }
         union.extend(settings.passthrough.iter().cloned());
     }
     found.passthrough = union.into_iter().take(MAX_EXCLUDES).collect();

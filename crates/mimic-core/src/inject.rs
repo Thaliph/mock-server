@@ -341,6 +341,9 @@ pub fn patch(
     if !tls.mock_passthrough.is_empty() {
         sidecar_env.push(json!({"name": "MIMIC_MOCK_PASSTHROUGH", "value": literal(&tls.mock_passthrough.join(","))}));
     }
+    if tls.mock_tcp == TcpPolicy::Refuse {
+        sidecar_env.push(json!({"name": "MIMIC_MOCK_TCP", "value": TcpPolicy::Refuse.as_str()}));
+    }
     // Bounds the glibc allocator of the sidecar (spec §7.1, MCK-18).
     sidecar_env.push(json!({"name": "MALLOC_ARENA_MAX", "value": "2"}));
     sidecar_env.push(json!({"name": "MALLOC_MMAP_THRESHOLD_", "value": "131072"}));

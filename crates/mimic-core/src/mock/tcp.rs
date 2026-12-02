@@ -16,7 +16,10 @@ pub enum TcpPolicy {
 
 impl TcpPolicy {
     pub fn as_str(self) -> &'static str {
-        todo!()
+        match self {
+            TcpPolicy::Relay => "relay",
+            TcpPolicy::Refuse => "refuse",
+        }
     }
 }
 
@@ -30,14 +33,23 @@ impl FromStr for TcpPolicy {
     type Err = String;
 
     /// `relay` or `refuse`, in lower case.
-    fn from_str(_s: &str) -> Result<TcpPolicy, String> {
-        todo!()
+    fn from_str(s: &str) -> Result<TcpPolicy, String> {
+        match s {
+            "relay" => Ok(TcpPolicy::Relay),
+            "refuse" => Ok(TcpPolicy::Refuse),
+            _ => Err(format!(
+                "unknown TCP policy {s:?}, expected relay or refuse"
+            )),
+        }
     }
 }
 
 /// The `Mimic-Mock-Tcp` of an answer: exactly one value, `relay` or `refuse`.
-pub fn parse_tcp_header(_values: &[&str]) -> Option<TcpPolicy> {
-    todo!()
+pub fn parse_tcp_header(values: &[&str]) -> Option<TcpPolicy> {
+    match values {
+        [value] => value.parse().ok(),
+        _ => None,
+    }
 }
 
 /// A connection in mock that is neither HTTP nor TLS (spec §8 "Connections in mock").
@@ -66,6 +78,11 @@ pub enum OpaqueAction {
 
 /// The rules of spec §8 "Opaque TCP in mock", in their order: a passthrough IP match first,
 /// then the policy.
-pub fn opaque(_kind: Opaque, _passthrough: bool, _policy: TcpPolicy) -> OpaqueAction {
-    todo!()
+pub fn opaque(kind: Opaque, passthrough: bool, policy: TcpPolicy) -> OpaqueAction {
+    match (passthrough, policy, kind) {
+        (true, _, _) => OpaqueAction::Passthrough,
+        (false, TcpPolicy::Relay, _) => OpaqueAction::Relay,
+        (false, TcpPolicy::Refuse, Opaque::Tcp) => OpaqueAction::Close,
+        (false, TcpPolicy::Refuse, Opaque::Silent) => OpaqueAction::Wait,
+    }
 }
