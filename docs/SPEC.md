@@ -84,7 +84,7 @@ know (§11.1), and a field the controller does not know keeps a route from being
 |---|---|---|
 | `none` (default, M0) | forwarded to the app, not recorded | forwarded to the destination, not recorded; outbound TLS passed through, never intercepted (§5) |
 | `discovery` | forwarded to the app, recorded | forwarded to the destination, recorded |
-| `mock` | forwarded to the app, recorded | HTTP answered from recordings, never forwarded nor recorded; `spec.mock.passthrough` destinations forwarded and recorded; non-HTTP cleartext TCP relayed and recorded with `spec.mock.tcp: relay` (the default), closed with `refuse` (#608); other TLS closed (§8) |
+| `mock` | forwarded to the app, recorded | HTTP answered from recordings, never forwarded nor recorded; `spec.mock.passthrough` destinations forwarded and recorded; non-HTTP cleartext TCP relayed and recorded with `spec.mock.tcp: relay` (the default), closed with `refuse` (#608); other TLS closed (§8). §3.1 gives the state of each outbound request and connection. |
 
 The mode is set per deployment on its `MimicWorkload` (`spec.mode`); when several
 `MimicWorkload`s name the deployment, it is `mock` as soon as one of them says `mock`, else
@@ -119,6 +119,84 @@ connections reach the real destinations and are recorded again (§8 "Switching")
 sidecar's first pull answer it follows the mode it last saved in its pod (a restarted sidecar
 container), else `MIMIC_MODE` (§8 "Mode state"); when the controller cannot be reached, it
 keeps the mode it has.
+
+### 3.1 Outbound traffic state (#605)
+
+This table is normative. It gives the state of the outbound traffic of an app container. On an
+HTTP connection, the state applies to each request. For other traffic, the state applies to the
+connection. Inbound traffic always goes to the app (§3 table). The pure function
+`mimic_core::traffic::state` gives the same state for each combination of inputs (TSM-02).
+
+The states are:
+
+- `live`: the traffic reaches the real destination, or a pod of its Service (§7.9). The sidecar
+  records it as the mode says (§3).
+- `mocked`: the sidecar answers from the egress snapshot (§8). The sidecar makes no connection
+  to the destination.
+- `miss`: the sidecar answers `599` with `x-mimic-miss: 1` (§8 "Miss"). The sidecar makes no
+  connection to the destination.
+- `closed`: the connection closes before a byte reaches the destination. The sidecar writes a
+  `connection` line with `result: mock_closed` (§8). For `udp-443`, the iptables rule of §4
+  refuses the datagram.
+- `relayed`: in `mock`, the sidecar connects to the real destination and relays the bytes as an
+  opaque tunnel (§8). The mock does not cover this traffic.
+
+The input columns are:
+
+- **Sidecar**: `yes` when the webhook injected the pod (§7.1). `no` when the pod has no sidecar.
+  The webhook skipped the pod, or the pod existed before its deployment was in scope.
+- **Mode**: the mode that the sidecar applies (§8 "Mode state"). Until the next pull, it can be
+  different from the effective mode of the `MimicWorkload`s (§3).
+- **Passthrough**: `yes` when the traffic matches `MIMIC_MOCK_PASSTHROUGH`. The key is the one
+  that §8 "Passthrough" reads for the kind of traffic.
+- **Traffic**: the kind of traffic that the sidecar detects (§4.1, §5, §8):
+  - `http`: a cleartext HTTP/1.x request line or the HTTP/2 preface, gRPC included;
+  - `tls-http`: a ClientHello that §5 intercepts, then a decrypted HTTP stream;
+  - `tls-other`: a ClientHello that §5 intercepts, then decrypted bytes that are not HTTP, no
+    byte for 30 s, or an alert from the client (`client_rejected`);
+  - `tls-passed`: a ClientHello that §5 passes through. The `interception` value is `excluded`
+    (`spec.tls.exclude`), `no_ca`, `unsupported`, `mode_none` or a remembered reason;
+  - `tcp`: client-first bytes that are not HTTP and not TLS (PostgreSQL, Redis, Kafka);
+  - `silent`: no client byte within 1 s (a server-first protocol: MySQL, SMTP);
+  - `udp-443`: UDP to port 443;
+  - `udp`: other UDP, DNS included.
+- **Request**: the result of the §8 tiers for one request. The values are `exact`, `endpoint`,
+  `fallback`, and `miss` for each miss reason of §8. `—` means that the traffic has no request.
+- **Match**: `spec.mock.match`, `strict` or `lenient` (#607).
+- **TCP**: `spec.mock.tcp`, `relay` or `refuse` (#608).
+
+`any` matches each value of the column. Exactly one row matches each combination of inputs.
+Some combinations cannot occur, for example `tls-http` in `none`. The table gives them a state
+too. **Later** names the issue that changes the row. Until #607, each workload is `lenient`.
+Until #608, each workload is `relay`.
+
+<!-- tsm-table:begin -->
+| Row | Sidecar | Mode | Passthrough | Traffic | Request | Match | TCP | State | Criteria | Later |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | `no` | any | any | any | any | any | any | `live` | INJ-02, INJ-15 | #606 shows these pods in the status (MWC-03). |
+| 2 | `yes` | any | any | `udp` | `—` | any | any | `live` | INJ-14 | — |
+| 3 | `yes` | any | any | `udp-443` | `—` | any | any | `closed` | INJ-14 | — |
+| 4 | `yes` | `none`, `discovery` | any | `http`, `tls-http`, `tls-other`, `tls-passed`, `tcp`, `silent` | any | any | any | `live` | NON-03, NON-04, PRX-03, PRX-05, TLS-17, TLS-18, TSM-03 | — |
+| 5 | `yes` | `mock` | `yes` | `http`, `tls-http`, `tls-other`, `tls-passed`, `tcp`, `silent` | any | any | any | `live` | MCK-14, MSH-62, TSM-03 | #608 checks it with `refuse`. |
+| 6 | `yes` | `mock` | `no` | `http`, `tls-http` | `exact` | any | any | `mocked` | MCK-11, MCK-12, MCK-13, TSM-03 | — |
+| 7 | `yes` | `mock` | `no` | `http`, `tls-http` | `endpoint`, `fallback` | `lenient` | any | `mocked` | MCK-03, TSM-03 | #607 makes `lenient` an option, not the default. |
+| 8 | `yes` | `mock` | `no` | `http`, `tls-http` | `endpoint`, `fallback` | `strict` | any | `miss` | #607 | #607 adds `strict`, the default. |
+| 9 | `yes` | `mock` | `no` | `http`, `tls-http` | `miss` | any | any | `miss` | MCK-11, MCK-12, MSH-65, TSM-03 | — |
+| 10 | `yes` | `mock` | `no` | `tls-other`, `tls-passed` | `—` | any | any | `closed` | MCK-13, TSM-03 | — |
+| 11 | `yes` | `mock` | `no` | `tcp`, `silent` | `—` | any | `relay` | `relayed` | MCK-14, TSM-03 | #608 counts, logs and lists each relayed destination. |
+| 12 | `yes` | `mock` | `no` | `tcp`, `silent` | `—` | any | `refuse` | `closed` | #608 | #608 adds `refuse`. |
+<!-- tsm-table:end -->
+
+The mesh switches are not a column, because no state depends on them. The switches are the
+chart value `mesh.enabled`, `MimicConfig.spec.mesh.enabled` and a fresh view (§7.9). In `none`
+and `discovery`, the mesh only selects the pod of `live` traffic. In `mock`, the mock decides
+before any route (§7.9, MSH-62). A load test (§7.8) is not a column either. It runs only in
+`mock` and does not change the state of outbound traffic.
+
+In row 11, a `silent` client can send HTTP before the destination sends a byte. Then the
+sidecar closes the destination socket without a byte, and the request gets one of rows 6 to 9.
+Only a TCP handshake reaches the destination (§8, MCK-14). When the mode changes, §8
+"Switching" gives the state of the connections that are open.
 
 ## 4. Traffic capture
 
@@ -3769,7 +3847,8 @@ random numbers it hands to the draw.
   (§7.7). The `mode changed` line gains `tcp`. The sidecar writes the line and the file at
   each change of mode, factor or policy.
 - **Connections in mock.** The sidecar does not connect to the destination before it knows
-  what the connection is. It waits for the client's first bytes (detection of §4.1):
+  what the connection is. §3.1 gives the resulting state of each request and connection. The
+  sidecar waits for the client's first bytes (detection of §4.1):
   - an HTTP/1.x request line or the HTTP/2 preface: a **mocked connection**, served by the
     sidecar itself, with no connection to the destination, unless the target authority of its
     first request matches `MIMIC_MOCK_PASSTHROUGH` (below);
@@ -4998,6 +5077,16 @@ later, above mimic's floor of 1.33 (INJ-17).
   could be recovered by brute force.
 - Loopback traffic (an app calling itself) and non-TCP traffic other than UDP 443 are not
   captured.
+- (#605) In `mock`, some outbound traffic still reaches a real destination. The rows of §3.1
+  are:
+  - row 1: a pod without a sidecar. Until #606, the `MimicWorkload` status does not show it.
+  - row 2: UDP other than port 443, DNS included.
+  - row 5: a `spec.mock.passthrough` destination. The user lists it.
+  - row 11: `tcp` and `silent` traffic with `relay`. Until #608, only
+    `mimic_mock_connections_total{decision="tunnel"}` shows it.
+
+  A `silent` connection that then sends HTTP makes one TCP handshake with the destination
+  (§3.1). An app container that runs as UID 1337 or has `NET_ADMIN` escapes capture (above).
 - Namespaces whose Pod Security level is `baseline` or `restricted` reject injected pods
   (`mimic-init` needs `NET_ADMIN`/`NET_RAW`); injection needs the `privileged` level. The
   rejection is visible as a `FailedCreate` event on the ReplicaSet.
@@ -5702,6 +5791,7 @@ names contain the criterion ID (`fnd_02_…`).
 | M3 | Gateway API prerequisite and HTTPRoute (GAMMA) ingestion in the controller (#447, design `docs/design/mimic-mesh.md` §4.2, §5); route matching, header modifiers and weighted backends in the sidecar (#448); timeouts #449, mirrors #450 | (added 2026-11-14) |
 | M4 | Outlier detection and circuit breaker (#451), fault injection (#452) (design `docs/design/mimic-mesh.md` §3.2, §6, §9) | (added 2026-11-15) |
 | M5 | Admission contract in the inbound sidecar, concurrency and rps (#453, design `docs/design/mimic-mesh.md` §9); signalling and dashboards #454, autoscaling #455 | (added 2026-11-18) |
+| TSM | Normative outbound traffic state table (§3.1) and its pure function (#605) | (added 2026-12-01) |
 
 ### 12.1 F0 — Foundations
 
@@ -5716,7 +5806,7 @@ names contain the criterion ID (`fnd_02_…`).
 | FND-07 | The image runs as UID 65532, contains no shell, and both binaries answer `--version` with the crate version. |
 | FND-08 | `helm lint` passes; every rendered pod is Pod Security `restricted` (non-root, read-only root filesystem, no capability, `RuntimeDefault` seccomp, no privilege escalation). Valkey requires a password generated at install and kept on upgrade, and only accepts connections from the controller (NetworkPolicy; needs a CNI that enforces NetworkPolicy, as kind's default does). |
 | FND-09 | On kind (Kubernetes ≥ 1.33), `helm install` brings the controller and Valkey to Ready, and the controller's `/readyz` and `/metrics` answer through a port-forward. |
-| FND-10 | CI runs as dependent stages: lint → unit and integration tests, and lint → image build and scan (in parallel with the tests; the image builds its own Rust) → kind e2e (after the image and the chart stage; not after the tests), plus a chart stage (`helm lint --strict`; the release-pinned chart renders both mimic images by digest, `scripts/check-release-chart.sh`; the pins of `images/Dockerfile` match `values.yaml` and the kind node image in ci.yml, `scripts/check-pins.sh`) and a supply-chain stage: `cargo deny` (advisories, licences, sources, and the bans of `deny.toml`, which deny the Brotli crates), `zizmor`, `actions/dependency-review-action` on a pull request, a dependency cooldown (`scripts/check-cooldown.py`: a crate that a pull request adds or bumps in a `Cargo.lock` must be published at least 14 days before, unless `scripts/cooldown-allowlist.toml` lists it with a reason), gitleaks on a pull request, `trivy config` on the rendered chart and on the Dockerfile (HIGH and CRITICAL fail), and CodeQL for Rust and GitHub Actions. The image job scans the mimic, mimic-init and Valkey images with Trivy; an accepted finding is listed in `.trivyignore.yaml` with its reason, its issue and an expiry date, after which the scan fails again. A weekly and a push-to-main OpenSSF Scorecard run reports its result without gating. The lint stage also runs `scripts/check-test-messages.sh` on the added lines of a change: an assert whose message interpolates a secret-like or raw value fails (CodeQL's cleartext logging), and its own self-test runs first. A `changes` job runs first and classifies the files of a pull request with `scripts/ci_plan.py` (its offline tests, `scripts/test_ci_plan.py`, run in the same job before it). A file sets the categories `rust` (`crates/`, `fuzz/`, the Cargo files, `deny.toml`, the cooldown and Swagger UI scripts), `image` (the `rust` files, `Dockerfile`, `.dockerignore`, `images/`, `.trivyignore.yaml`, the image scripts), `chart` (`deploy/`, `images/`, the workspace `Cargo.toml`, the chart scripts), `e2e` (`scripts/e2e.sh`, `scripts/e2e-load.sh`, `scripts/e2e/`), `workflows` (`.github/`), `docs` (`docs/`, every `*.md`, the release notes and wiki scripts) and `spec` (`docs/SPEC.md`); a file of no category sets `other`. A job runs only when its gate is set: lint, test and the Rust CodeQL leg on `rust`; security on `rust` or `workflows`; cooldown on `rust`; vendored-ui on `rust`, `chart`, `docs` or `spec`; chart on `chart`, `docs`, `spec`, `image` or `e2e`; trivy-config on `chart` or `image`; image, e2e and e2e-load on `image`, `chart` or `e2e`; the HTTP/1 codec fuzz job (PRX-28) on a change under `crates/mimic-core/src/proxy/http1/`, `crates/mimic-core/src/proxy.rs`, the workspace `Cargo.toml` and `Cargo.lock`, or `fuzz/`; the discovery fuzz job (one matrix job per target: the recorder, the egress set, the mock, the load plan and the gRPC codec; DSC-23, PUL-20, MCK-20, LDT-18 and GRP-10) on a change under `crates/mimic-core/src/discovery/`, `crates/mimic-core/src/mock/`, `crates/mimic-core/src/mock.rs`, `crates/mimic-core/src/load/` or `fuzz/`; the gRPC codec target (GRP-10) also on a change under `crates/mimic-core/src/grpc/` or `crates/mimic-core/src/grpc.rs`. Gitleaks, dependency review, `changes` and `ci-ok` run on every event, so a docs-only pull request runs no build, scan or kind run. Every gate is set, so everything runs, for `other`, a change under `.github/`, a push to `main`, a schedule, a workflow dispatch, and a pull request with no changed file; the diff lists both sides of a rename. `ci-ok` sums up every job except Scorecard: it fails if any job fails or is cancelled, and accepts a skipped job only when that job's gate is off. A `v*` tag is released only from a commit on `main`; it publishes multi-arch signed images with SBOM and provenance, and the signed Helm chart pinned to the digests of both mimic images. From F12 the release workflow also gates on `ci-ok`, tests its own digests before tagging them, and has a dry run (REL-04 to REL-11). From F6 the cooldown also covers the npm lockfile of the vendored Swagger UI, and the supply-chain stage checks the vendored files against it (UI-13). |
+| FND-10 | CI runs as dependent stages: lint → unit and integration tests, and lint → image build and scan (in parallel with the tests; the image builds its own Rust) → kind e2e (after the image and the chart stage; not after the tests), plus a chart stage (`helm lint --strict`; the release-pinned chart renders both mimic images by digest, `scripts/check-release-chart.sh`; the pins of `images/Dockerfile` match `values.yaml` and the kind node image in ci.yml, `scripts/check-pins.sh`) and a supply-chain stage: `cargo deny` (advisories, licences, sources, and the bans of `deny.toml`, which deny the Brotli crates), `zizmor`, `actions/dependency-review-action` on a pull request, a dependency cooldown (`scripts/check-cooldown.py`: a crate that a pull request adds or bumps in a `Cargo.lock` must be published at least 14 days before, unless `scripts/cooldown-allowlist.toml` lists it with a reason), gitleaks on a pull request, `trivy config` on the rendered chart and on the Dockerfile (HIGH and CRITICAL fail), and CodeQL for Rust and GitHub Actions. The image job scans the mimic and mimic-init images and the Valkey image with Trivy. The Valkey image is built from `images/valkey/Dockerfile` (#570): the pinned upstream digest, then `apk upgrade --no-cache`, and nothing else. The job scans this built image, not the upstream digest. The workflow `publish-valkey` publishes it to `ghcr.io/thaliph/mimic-valkey` on a push to `main` that changes `images/valkey/**` and every week, signed and with provenance and an SBOM; A pull request never pushes it. Until the chart pins the published image, the job also scans the upstream Valkey digest in report-only mode (it does not fail the job), and #570 removes this scan. An accepted finding is listed in `.trivyignore.yaml` with its reason, its issue and an expiry date, after which the scan fails again. A weekly and a push-to-main OpenSSF Scorecard run reports its result without gating. The lint stage also runs `scripts/check-test-messages.sh` on the added lines of a change: an assert whose message interpolates a secret-like or raw value fails (CodeQL's cleartext logging), and its own self-test runs first. A `changes` job runs first and classifies the files of a pull request with `scripts/ci_plan.py` (its offline tests, `scripts/test_ci_plan.py`, run in the same job before it). A file sets the categories `rust` (`crates/`, `fuzz/`, the Cargo files, `deny.toml`, the cooldown and Swagger UI scripts), `image` (the `rust` files, `Dockerfile`, `.dockerignore`, `images/`, `.trivyignore.yaml`, the image scripts), `chart` (`deploy/`, `images/`, the workspace `Cargo.toml`, the chart scripts), `e2e` (`scripts/e2e.sh`, `scripts/e2e-load.sh`, `scripts/e2e/`), `workflows` (`.github/`), `docs` (`docs/`, every `*.md`, the release notes and wiki scripts) and `spec` (`docs/SPEC.md`); a file of no category sets `other`. A job runs only when its gate is set: lint, test and the Rust CodeQL leg on `rust`; security on `rust` or `workflows`; cooldown on `rust`; vendored-ui on `rust`, `chart`, `docs` or `spec`; chart on `chart`, `docs`, `spec`, `image` or `e2e`; trivy-config on `chart` or `image`; image, e2e and e2e-load on `image`, `chart` or `e2e`; the HTTP/1 codec fuzz job (PRX-28) on a change under `crates/mimic-core/src/proxy/http1/`, `crates/mimic-core/src/proxy.rs`, the workspace `Cargo.toml` and `Cargo.lock`, or `fuzz/`; the discovery fuzz job (one matrix job per target: the recorder, the egress set, the mock, the load plan and the gRPC codec; DSC-23, PUL-20, MCK-20, LDT-18 and GRP-10) on a change under `crates/mimic-core/src/discovery/`, `crates/mimic-core/src/mock/`, `crates/mimic-core/src/mock.rs`, `crates/mimic-core/src/load/` or `fuzz/`; the gRPC codec target (GRP-10) also on a change under `crates/mimic-core/src/grpc/` or `crates/mimic-core/src/grpc.rs`. Gitleaks, dependency review, `changes` and `ci-ok` run on every event, so a docs-only pull request runs no build, scan or kind run. Every gate is set, so everything runs, for `other`, a change under `.github/`, a push to `main`, a schedule, a workflow dispatch, and a pull request with no changed file; the diff lists both sides of a rename. `ci-ok` sums up every job except Scorecard: it fails if any job fails or is cancelled, and accepts a skipped job only when that job's gate is off. A `v*` tag is released only from a commit on `main`; it publishes multi-arch signed images with SBOM and provenance, and the signed Helm chart pinned to the digests of both mimic images. From F12 the release workflow also gates on `ci-ok`, tests its own digests before tagging them, and has a dry run (REL-04 to REL-11). From F6 the cooldown also covers the npm lockfile of the vendored Swagger UI, and the supply-chain stage checks the vendored files against it (UI-13). |
 
 ### 12.2 F1 — Injection
 
@@ -7111,6 +7201,26 @@ Mesh traffic management beyond the milestones of the design is v2.
 | ADM-74 | **E** (kind, `scripts/e2e-autoscaling.sh`, after ADM-70, #562). The policy and binding of `keda-auth-policy.yaml` are applied unchanged, with the `ClusterTriggerAuthentication` of `scaledobject-external.yaml` (no Secret is needed), in a namespace `other` holding a non-injected Deployment `cart`. The wait is until the first refused case is refused, at most 30 s. Each object below is sent with `kubectl apply --dry-run=server`. <ul><li>**Admitted:** <ul><li>the `ScaledObject` of `scaledobject-external.yaml`, moved to `other`;</li><li>the same with another `serverAddress` and no `authenticationRef`.</li></ul></li><li>**Refused, each with a message naming `mimic-prometheus`:** the same `ScaledObject` with <ul><li>`serverAddress: https://collector.other.svc:443`;</li><li>`unsafeSsl: "true"`;</li><li>a `serverAddressFromEnv` key;</li><li>`type: loki`;</li><li>`kind: clustertriggerauthentication` in lower case with another `serverAddress`: KEDA's CRD enum refuses it first (`Unsupported value`), so this one case is checked as a schema refusal; the policy's `lowerAscii` is defence in depth.</li></ul>A `ScaledJob` of `other` using the credential with another `serverAddress` is refused too.</li><li>**Update:** a patch of the live `shop/cart` `ScaledObject` of ADM-70, adding the credential and another `serverAddress`, is refused, and the object is unchanged.</li></ul>The messages hold neither the token nor the Secret's name. |
 | ADM-75 | **E** (`scripts/check-autoscaling.sh`, #565). `keda-scaledobject-editor.yaml` holds exactly one `ClusterRole` `keda-scaledobject-editor`, with exactly one rule: `apiGroups: [keda.sh]`, `resources: [scaledobjects]`, the seven verbs of §10.7. It has no `aggregationRule` and no `aggregate-to-*` label. |
 | ADM-76 | **E** (`helm template`, `scripts/check-chart.sh`, #563). With `monitoring.prometheus.enabled`, the Prometheus container's arguments hold `--query.timeout=15s`, `--query.max-samples=5000000` and `--query.max-concurrency=4` (MON-16 amended to nine arguments). In kind, MON-21 and MON-24 still pass with them. |
+
+### 12.30 TSM — Outbound traffic state table (#605)
+
+The spec text is §3.1, and the §11.1 limit of #605. Levels are as in §12.2, plus **D**, a
+documentation review.
+
+No `MIMIC_*` variable, metric, log line, CRD field or RBAC rule is added. The behaviour of the
+sidecar does not change. Every earlier row must still pass.
+
+The decisions of #598 apply:
+- `strict` is the default of `spec.mock.match` (#607). The table has rows for `strict` and
+  `lenient`.
+- Opaque TCP in `mock` is `relay` by default, and visible (#608). The table has rows for `relay`
+  and `refuse`.
+
+| ID | Criterion |
+|---|---|
+| TSM-01 | **D** (review). §3.1 has one table between the markers `<!-- tsm-table:begin -->` and `<!-- tsm-table:end -->`. <ul><li>The input columns are Sidecar, Mode, Passthrough, Traffic, Request, Match and TCP. The states are `live`, `mocked`, `miss`, `closed` and `relayed`.</li><li>§3.1 defines each input value and each state.</li><li>The TLS exclusion is the `excluded` value of `tls-passed`. §3.1 tells why the mesh switches and the load test are not columns.</li><li>Each row names at least one criterion that tests it. If a later issue changes a row, the row names that issue in Later.</li><li>The §3 mode table, §8 "Connections in mock" and §11.1 refer to §3.1.</li></ul> |
+| TSM-02 | **U.** The module `traffic` of `mimic-core` has the pure function `state`. It takes the inputs of §3.1 and the mesh switch, and returns one state. A test reads the §3.1 table from `docs/SPEC.md` at compile time (`include_str!`). For each combination of the values of the input types: <ul><li>exactly one row matches;</li><li>`state` returns the state of that row;</li><li>`state` returns the same state with the mesh switch on and off.</li></ul> If a check fails, the failure message gives the combination and the numbers of the rows that match. A row with an unknown value, or with a number of cells that is not 11, makes the test fail. |
+| TSM-03 | **I** (sidecar, the fixtures of MCK-11 to MCK-14 and MSH-62). For each Traffic value of rows 4, 5, 6, 7, 9, 10 and 11 that can occur in the Mode of the row, a test sets the inputs of the row. It then checks the observable result of the state that `traffic::state` gives for these inputs: <ul><li>`live`: the destination accepts one connection. The bytes of the client reach the destination unchanged. For `silent`, the bytes of the destination reach the client unchanged.</li><li>`mocked`: the answer has `x-mimic-match`. The destination accepts 0 connections.</li><li>`miss`: the answer is `599` with `x-mimic-miss: 1`. The destination accepts 0 connections.</li><li>`closed`: the client sees the close. The `connection` line has `result: mock_closed`. The destination accepts 0 connections.</li><li>`relayed`: the bytes reach the other side unchanged. `mimic_mock_connections_total{decision="tunnel"}` counts the connection.</li></ul> Rows 5, 6 and 9 also run on a mesh-routed connection, with the same result. For row 10, `tls-other` runs with a decrypted stream that is not HTTP, and `tls-passed` runs with `excluded`, `no_ca` and `unsupported`. Rows 1 to 3 have their kind tests (INJ-14, INJ-15). Rows 8 and 12 join this test in the steps of #607 and #608 that add `strict` and `refuse`. |
 
 ### 12.NN MTC — Opaque TCP in mock (#608)
 
