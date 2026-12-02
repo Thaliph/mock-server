@@ -3840,10 +3840,12 @@ random numbers it hands to the draw.
   factor; the `mode` and `previous` values are `none`, `discovery` or `mock` (M0: the state file
   and `MIMIC_MODE` accept `none`). The latency factor is a number of hundredths, 0–10000 (the controller and the
   sidecar round a written factor to the nearest hundredth, halves up). The snapshot is pulled and refreshed in both
-  modes; an empty snapshot in mock answers every request `599`. (#608) The state file also
-  holds the TCP policy, `"tcp": "relay"` or `"tcp": "refuse"`. A file without `tcp` stays
-  valid: the policy then comes from `MIMIC_MOCK_TCP`. At start the policy comes from the file,
-  else from `MIMIC_MOCK_TCP`, else it is `relay`. Then it comes from each pull answer in mock
+  modes; an empty snapshot in mock answers every request `599`. (#608) The state file
+  holds `"tcp": "refuse"` only when the policy is `refuse`. For `relay` the file has no `tcp`,
+  so that the file of MCK-10 does not change. A file without `tcp` stays valid: the policy
+  then comes from `MIMIC_MOCK_TCP`, else it is `relay`. Thus, if `MIMIC_MOCK_TCP` is `refuse`
+  and a pull gave `relay`, a restarted sidecar refuses until its next pull answer in mock.
+  This is the safe side: a restart never relays when the sidecar refused before. Then it comes from each pull answer in mock
   (§7.7). The `mode changed` line gains `tcp`. The sidecar writes the line and the file at
   each change of mode, factor or policy.
 - **Connections in mock.** The sidecar does not connect to the destination before it knows
