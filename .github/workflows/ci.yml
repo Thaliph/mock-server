@@ -44,6 +44,7 @@ env:
   RUSTFLAGS: -D warnings
   IMAGE: ghcr.io/thaliph/mimic:ci
   INIT_IMAGE: ghcr.io/thaliph/mimic-init:ci
+  VALKEY_IMAGE: ghcr.io/thaliph/mimic-valkey:ci
 
 jobs:
   # The path filter (spec FND-10): scripts/ci_plan.py sets one gate per job, and the jobs below read
@@ -139,7 +140,7 @@ jobs:
     env:
       # Real-Valkey tests of the discovery store (spec §7.3) use this service container.
       MIMIC_TEST_VALKEY_URL: redis://127.0.0.1:6379
-    # Valkey: the image and digest of images/Dockerfile (stage valkey, scripts/pinned-image.sh valkey).
+    # Valkey: the upstream image and digest of images/valkey/Dockerfile (stage valkey, scripts/pinned-image.sh valkey).
     services:
       valkey:
         image: docker.io/valkey/valkey:9.1-alpine@sha256:bf09d58e96d6b4524a15396b65b242bbe18beebbcc15a04d8ee75ddac62fae0b
@@ -414,9 +415,13 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"
-      # #273: the Valkey image the chart deploys (it stores every recorded sample) is scanned too.
-      - name: Valkey image reference (images/Dockerfile)
-        run: echo "VALKEY_IMAGE=$(scripts/pinned-image.sh valkey)" >> "$GITHUB_ENV"
+      # #570: the Valkey image of the chart is the pinned upstream image with its Alpine packages upgraded
+      # (images/valkey/Dockerfile). CI builds it and scans the built image, not the upstream digest.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: images/valkey
+          load: true
+          tags: ${{ env.VALKEY_IMAGE }}
       - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ env.VALKEY_IMAGE }}

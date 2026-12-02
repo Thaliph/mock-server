@@ -1,0 +1,90 @@
+name: publish-valkey
+
+# #570: the Valkey image of the chart is the pinned upstream image with its Alpine packages upgraded
+# (images/valkey/Dockerfile). It is published to ghcr.io/thaliph/mimic-valkey on a push to main that
+# changes images/valkey/**, and every week, so that a fixed CVE of an Alpine package reaches the image
+# without an upstream rebuild. A pull request never runs this workflow: ci.yml builds and scans the image
+# there. The image is built without a cache, scanned (HIGH and CRITICAL, fixed only), pushed by digest,
+# signed with cosign (keyless) and carries provenance and an SBOM. The chart pins the digest from the
+# summary of the run.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "images/valkey/**"
+  schedule:
+    - cron: "43 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-valkey
+  cancel-in-progress: false
+
+env:
+  REPO: ghcr.io/thaliph/mimic-valkey
+
+jobs:
+  publish:
+    # Never on a fork or a pull request.
+    if: github.repository == 'Thaliph/mock-server' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # cosign keyless signature
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Scan first: nothing is pushed when the amd64 image has a fixed HIGH or CRITICAL finding.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: images/valkey
+          no-cache: true
+          load: true
+          tags: ${{ env.REPO }}:scan
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.REPO }}:scan
+          trivyignores: .trivyignore.yaml
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: Tag of this build
+        id: tag
+        run: echo "tag=$(date -u +%Y%m%d)-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: images/valkey
+          platforms: linux/amd64,linux/arm64
+          no-cache: true
+          push: true
+          tags: ${{ env.REPO }}:${{ steps.tag.outputs.tag }}
+          provenance: mode=max
+          sbom: true
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - name: Sign and report the digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "not a digest: $DIGEST"; exit 1; }
+          cosign sign --yes "$REPO@$DIGEST"
+          {
+            echo "### mimic-valkey"
+            echo
+            echo "Pin this in the chart (\`valkey.image\`): \`$REPO:$TAG@$DIGEST\`"
+          } >> "$GITHUB_STEP_SUMMARY"
