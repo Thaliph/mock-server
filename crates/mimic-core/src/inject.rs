@@ -55,6 +55,8 @@ pub enum SkipReason {
     PortConflict,
     UidConflict,
     NameConflict,
+    /// The webhook could not decide or build the patch (#635, HA-03). `decide` never gives it.
+    Unavailable,
 }
 
 /// Why a pod is left alone without any patch.
@@ -88,6 +90,7 @@ impl SkipReason {
             SkipReason::PortConflict => "port-conflict",
             SkipReason::UidConflict => "uid-conflict",
             SkipReason::NameConflict => "name-conflict",
+            SkipReason::Unavailable => "unavailable",
         }
     }
 }

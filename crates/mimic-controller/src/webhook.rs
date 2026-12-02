@@ -189,7 +189,6 @@ struct Outcome {
 /// Why a review could not be answered with a decision.
 struct Failure {
     reason: &'static str,
-    message: &'static str,
 }
 
 impl Admission {
@@ -211,31 +210,42 @@ impl Admission {
             self.record("", "", "", "error", "malformed");
             return StatusCode::BAD_REQUEST.into_response();
         };
+        match self.answer(&uid, &namespace, &pod, self.admit(mode, &namespace, &pod)) {
+            Some(json) => Json(json).into_response(),
+            None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    }
+
+    /// The review for `outcome`. A pod that cannot be decided is admitted with the `unavailable`
+    /// annotation only (fail-open, #635, HA-03, HA-04).
+    fn answer(
+        &self,
+        uid: &str,
+        namespace: &str,
+        pod: &Pod,
+        outcome: Result<Outcome, Failure>,
+    ) -> Option<Value> {
         let name = pod
             .metadata
             .name
             .as_deref()
             .or(pod.metadata.generate_name.as_deref())
             .unwrap_or_default();
-        let response = match self.admit(mode, &namespace, &pod) {
+        match outcome {
             Ok(outcome) => {
                 self.record(
-                    &namespace,
+                    namespace,
                     name,
                     &outcome.deployment,
                     outcome.result,
                     outcome.reason,
                 );
-                allowed(&uid, &outcome.patch)
+                allowed(uid, &outcome.patch)
             }
             Err(failure) => {
-                self.record(&namespace, name, "", "error", failure.reason);
-                Some(denied(&uid, failure.message))
+                self.record(namespace, name, "", "fallback", failure.reason);
+                allowed(uid, &[skip_patch(pod, SkipReason::Unavailable)])
             }
-        };
-        match response {
-            Some(json) => Json(json).into_response(),
-            None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     }
 
@@ -243,7 +253,6 @@ impl Admission {
         if mode == NamespaceMode::Selected && !self.cache.is_synced() {
             return Err(Failure {
                 reason: "cache-not-synced",
-                message: "MimicWorkload cache not synced yet",
             });
         }
         let decision = decide(
@@ -256,10 +265,8 @@ impl Admission {
         Ok(match decision {
             Decision::Inject { deployment } => {
                 let tls = self.wiring(namespace, &deployment)?;
-                let patch = patch(pod, &deployment, &self.inject, &tls).map_err(|_| Failure {
-                    reason: "patch",
-                    message: "cannot build the injection patch",
-                })?;
+                let patch = patch(pod, &deployment, &self.inject, &tls)
+                    .map_err(|_| Failure { reason: "patch" })?;
                 Outcome {
                     patch,
                     deployment,
@@ -283,23 +290,18 @@ impl Admission {
     }
 
     /// What the sidecar of `deployment` needs for TLS interception; fails while the seed or the
-    /// webhook CA is not loaded, or the root cannot be derived (the pod is then not created).
+    /// webhook CA is not loaded, or the root cannot be derived (the pod is then admitted with the fallback patch).
     fn wiring(&self, namespace: &str, deployment: &str) -> Result<TlsWiring, Failure> {
         let seed = self.seed.get().ok_or(Failure {
             reason: "seed-not-loaded",
-            message: "TLS seed not loaded yet",
         })?;
         let controller_ca = self.cert.ca_pem().ok_or(Failure {
             reason: "ca-not-loaded",
-            message: "webhook CA not loaded yet",
         })?;
         let root = self
             .roots
             .get(&seed, namespace, deployment)
-            .map_err(|_| Failure {
-                reason: "root",
-                message: "cannot derive the deployment root",
-            })?;
+            .map_err(|_| Failure { reason: "root" })?;
         let effective = self.cache.effective(namespace, deployment);
         Ok(TlsWiring {
             root_pem: root.to_string(),
@@ -314,6 +316,18 @@ impl Admission {
 
     fn record(&self, namespace: &str, pod: &str, deployment: &str, result: &str, reason: &str) {
         self.metrics.count(result, reason);
+        if result == "fallback" {
+            tracing::warn!(
+                target: "webhook",
+                namespace,
+                pod,
+                deployment,
+                result,
+                reason,
+                "admission"
+            );
+            return;
+        }
         tracing::info!(
             target: "webhook",
             namespace,
@@ -360,14 +374,6 @@ fn allowed(uid: &str, patch: &[JsonPatchOp]) -> Option<Value> {
         response["patch"] = json!(base64::engine::general_purpose::STANDARD.encode(raw));
     }
     Some(review_of(response))
-}
-
-fn denied(uid: &str, message: &str) -> Value {
-    review_of(json!({
-        "uid": uid,
-        "allowed": false,
-        "status": {"code": 500, "message": message},
-    }))
 }
 
 fn review_of(response: Value) -> Value {
