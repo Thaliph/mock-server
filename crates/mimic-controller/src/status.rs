@@ -1,17 +1,17 @@
 //! `MimicWorkload` status (spec §7.4): every `MIMIC_STATUS_INTERVAL` the status of each
 //! workload of the cache is computed from the store and applied when it differs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, Patch, PatchParams};
 use mimic_core::discovery::status::discovery;
-use mimic_core::mock::convergence;
+use mimic_core::mock::{Applied, Condition, ModeAppliedInput, convergence, mode_applied};
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
@@ -25,10 +25,12 @@ use crate::workloads::WorkloadCache;
 
 type Labels = Vec<(String, String)>;
 
-/// `mimic_status_updates_total` and `mimic_store_deployments`.
+/// `mimic_status_updates_total`, `mimic_status_deployment_reads_total` and
+/// `mimic_store_deployments`.
 #[derive(Clone, Default)]
 pub struct StatusMetrics {
     updates: Family<Labels, Counter>,
+    reads: Family<Labels, Counter>,
     deployments: Gauge,
 }
 
@@ -41,6 +43,11 @@ impl StatusMetrics {
             metrics.updates.clone(),
         );
         registry.register(
+            "status_deployment_reads",
+            "Reads of deployments/status by the status pass",
+            metrics.reads.clone(),
+        );
+        registry.register(
             "store_deployments",
             "Deployments with data in the store at the last status pass",
             metrics.deployments.clone(),
@@ -51,7 +58,8 @@ impl StatusMetrics {
 
 pub type ApplyFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 
-/// Applies a `status.discovery` and a `status.mode` to a `MimicWorkload`.
+/// Applies a `status.discovery`, a `status.mode`, `status.observedGeneration` and the condition
+/// `ModeApplied` to a `MimicWorkload`.
 pub trait StatusSink: Send + Sync {
     fn apply<'a>(
         &'a self,
@@ -59,7 +67,44 @@ pub trait StatusSink: Send + Sync {
         name: &'a str,
         discovery: &'a Value,
         mode: &'a Value,
+        applied: &'a Applied,
     ) -> ApplyFuture<'a>;
+}
+
+/// What a read of `deployments/status` found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ready {
+    /// `status.readyReplicas` (0 when the Deployment does not report it).
+    Replicas(u64),
+    /// The API server answered `404`: the ready replicas are 0.
+    NotFound,
+}
+
+/// The error of a failed read is the HTTP status code or `timeout`, never a body.
+pub type ReadFuture<'a> = Pin<Box<dyn Future<Output = Result<Ready, String>> + Send + 'a>>;
+
+/// Reads the ready replicas of a Deployment.
+pub trait DeploymentReader: Send + Sync {
+    fn ready_replicas<'a>(&'a self, namespace: &'a str, deployment: &'a str) -> ReadFuture<'a>;
+}
+
+/// `GET` on `deployments/status`, as `mimic-controller`.
+pub struct KubeReader {
+    client: Arc<OnceCell<kube::Client>>,
+}
+
+impl KubeReader {
+    /// `client` is set once the cluster client is available; reads fail until then.
+    pub fn new(client: Arc<OnceCell<kube::Client>>) -> KubeReader {
+        KubeReader { client }
+    }
+}
+
+impl DeploymentReader for KubeReader {
+    fn ready_replicas<'a>(&'a self, namespace: &'a str, deployment: &'a str) -> ReadFuture<'a> {
+        let _ = (&self.client, namespace, deployment);
+        Box::pin(async move { unimplemented!() })
+    }
 }
 
 /// Server-side apply on the status subresource, as `mimic-controller`.
@@ -74,6 +119,12 @@ impl KubeSink {
     }
 }
 
+/// The body of the status apply: what the controller owns of the status.
+fn status_body(name: &str, discovery: &Value, mode: &Value, applied: &Applied) -> Value {
+    let _ = (name, discovery, mode, applied);
+    unimplemented!()
+}
+
 impl StatusSink for KubeSink {
     fn apply<'a>(
         &'a self,
@@ -81,6 +132,7 @@ impl StatusSink for KubeSink {
         name: &'a str,
         discovery: &'a Value,
         mode: &'a Value,
+        applied: &'a Applied,
     ) -> ApplyFuture<'a> {
         Box::pin(async move {
             let client = self.client.get().ok_or("no Kubernetes client yet")?;
@@ -90,12 +142,7 @@ impl StatusSink for KubeSink {
                 "MimicWorkload",
             ));
             let api = Api::<DynamicObject>::namespaced_with(client.clone(), namespace, &resource);
-            let body = serde_json::json!({
-                "apiVersion": "mimic.platform.io/v1alpha1",
-                "kind": "MimicWorkload",
-                "metadata": {"name": name},
-                "status": {"discovery": discovery, "mode": mode},
-            });
+            let body = status_body(name, discovery, mode, applied);
             api.patch_status(name, &apply_params(), &Patch::Apply(&body))
                 .await
                 .map(|_| ())
@@ -129,11 +176,11 @@ fn defaulted(status: &Value) -> Value {
     status
 }
 
-/// A `status.mode` as the cluster returns it: the CRD defaults both counts to 0.
+/// A `status.mode` as the cluster returns it: the CRD defaults the counts to 0.
 fn defaulted_mode(status: &Value) -> Value {
     let mut status = status.clone();
     if let Some(object) = status.as_object_mut() {
-        for count in ["pods", "otherPods"] {
+        for count in ["pods", "otherPods", "readyReplicas"] {
             object.entry(count).or_insert_with(|| Value::from(0u64));
         }
     }
@@ -144,6 +191,12 @@ fn defaulted_mode(status: &Value) -> Value {
 /// timeout per batch, not per workload.
 const APPLY_CONCURRENCY: usize = 8;
 
+/// How many reads of `deployments/status` run at once.
+const READ_CONCURRENCY: usize = 8;
+
+/// A read of `deployments/status` that takes longer is abandoned.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct Reconciler {
     pub store: Arc<Store>,
     pub cache: Arc<WorkloadCache>,
@@ -152,11 +205,23 @@ pub struct Reconciler {
     pub window: Duration,
     /// An apply that takes longer is abandoned.
     pub apply_timeout: Duration,
+    pub reader: Arc<dyn DeploymentReader>,
+    /// A read of `deployments/status` that takes longer is abandoned.
+    pub read_timeout: Duration,
+    /// The deployments whose last read failed and was logged: `deployment status not read` is
+    /// written once per failure streak.
+    pub unread: Mutex<BTreeSet<(String, String)>>,
     /// Whether `status not updated` was already logged for the current outage.
     pub down: AtomicBool,
 }
 
 impl Reconciler {
+    /// One read of `deployments/status`, bounded by `read_timeout` and counted.
+    pub async fn read(&self, namespace: &str, deployment: &str) -> Result<Ready, String> {
+        let _ = (namespace, deployment);
+        unimplemented!()
+    }
+
     /// One pass at `now_ms` (Unix milliseconds).
     pub async fn tick(&self, now_ms: u64) {
         let window_ms = u64::try_from(self.window.as_millis()).unwrap_or(u64::MAX);
@@ -194,6 +259,7 @@ impl Reconciler {
                                 "mode": effective.as_str(),
                                 "pods": found.pods,
                                 "otherPods": found.other_pods,
+                                "readyReplicas": 0,
                             });
                             computed.insert(key, (status.clone(), mode.clone()));
                             (status, mode)
@@ -218,21 +284,47 @@ impl Reconciler {
             {
                 continue;
             }
-            changed.push((target, status, mode));
+            let applied = mode_applied(&ModeAppliedInput {
+                mode: self
+                    .cache
+                    .effective(&target.namespace, &target.deployment)
+                    .mode(),
+                pods: mode["pods"].as_u64().unwrap_or(0),
+                other_pods: mode["otherPods"].as_u64().unwrap_or(0),
+                ready_replicas: 0,
+                discovery_pods: status["pods"].as_u64().unwrap_or(0),
+                generation: target.generation,
+                cached: target
+                    .conditions
+                    .as_ref()
+                    .and_then(Condition::from_conditions)
+                    .as_ref(),
+                now_ms,
+            });
+            changed.push((target, status, mode, applied));
         }
         // At most APPLY_CONCURRENCY applies at once, each bounded by its own timeout.
         futures::stream::iter(changed)
-            .for_each_concurrent(APPLY_CONCURRENCY, |(target, status, mode)| async move {
-                self.apply_one(&target, &status, &mode).await;
-            })
+            .for_each_concurrent(
+                APPLY_CONCURRENCY,
+                |(target, status, mode, applied)| async move {
+                    self.apply_one(&target, &status, &mode, &applied).await;
+                },
+            )
             .await;
     }
 
-    async fn apply_one(&self, target: &crate::workloads::Target, status: &Value, mode: &Value) {
+    async fn apply_one(
+        &self,
+        target: &crate::workloads::Target,
+        status: &Value,
+        mode: &Value,
+        applied: &Applied,
+    ) {
         let result = match tokio::time::timeout(
             self.apply_timeout,
             self.sink
-                .apply(&target.namespace, &target.name, status, mode),
+                .apply(&target.namespace, &target.name, status, mode, applied),
         )
         .await
         {

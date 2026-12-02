@@ -268,6 +268,9 @@ async fn run(config: Config) -> std::io::Result<()> {
             metrics: status_metrics,
             window: config.push.pod_window,
             apply_timeout: Duration::from_secs(10),
+            reader: Arc::new(status::KubeReader::new(kube_client.clone())),
+            read_timeout: status::READ_TIMEOUT,
+            unread: Default::default(),
             down: Default::default(),
         }
         .run(config.push.status_interval),
