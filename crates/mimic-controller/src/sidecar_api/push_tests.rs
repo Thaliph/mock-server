@@ -1029,4 +1029,5 @@ mod egress_cache;
 mod grpc;
 mod memory;
 mod mode;
+mod relayed;
 mod v2;

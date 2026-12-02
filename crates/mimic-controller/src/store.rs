@@ -162,6 +162,8 @@ pub struct Keys {
     pub pods: String,
     /// The mode each pod's last egress pull carried (F10).
     pub pulls: String,
+    /// The checked `Mimic-Relayed` of each pod's last egress pull (#608).
+    pub relayed: String,
     pub seq: String,
     pub ns_index: String,
     pub workloads: String,
@@ -187,6 +189,7 @@ pub fn keys(namespace: &str, deployment: &str) -> Result<Keys, NameError> {
         meta: format!("{base}:meta"),
         pods: format!("{base}:pods"),
         pulls: format!("{base}:pulls"),
+        relayed: format!("{base}:relayed"),
         seq: format!("{base}:seq"),
         ns_index: format!("mimic:v1:ns:{namespace}"),
         workloads: WORKLOADS_KEY.to_string(),

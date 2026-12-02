@@ -9,7 +9,7 @@ use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind};
 use kube::runtime::WatchStreamExt;
 use kube::runtime::watcher::{self, Event};
 use mimic_core::mock;
-pub use mimic_core::mock::{Effective, MockSettings};
+pub use mimic_core::mock::{Effective, MockSettings, TcpPolicy};
 use mimic_core::proxy::tls::MAX_EXCLUDES;
 
 /// `(namespace, name, spec.deployment, spec.tls.exclude, spec.discovery.redact)` of a
@@ -414,6 +414,7 @@ pub fn mock_of(object: &DynamicObject) -> MockSettings {
             .flatten()
             .filter_map(|entry| entry.as_str().map(str::to_string))
             .collect(),
+        tcp: TcpPolicy::Relay,
     }
 }
 
@@ -590,6 +591,7 @@ mod tests {
             discovery: !on,
             factor,
             passthrough: passthrough.iter().map(|p| p.to_string()).collect(),
+            tcp: TcpPolicy::Relay,
         }
     }
 
@@ -699,6 +701,7 @@ mod tests {
                 discovery: false,
                 factor,
                 passthrough: Vec::new(),
+                tcp: TcpPolicy::Relay,
             }
             .factor_text()
         };
@@ -750,5 +753,59 @@ mod tests {
         // A value the CRD would refuse reads as the default.
         assert_eq!(factor(101.0), 100);
         assert_eq!(factor(-1.0), 100);
+    }
+
+    #[test]
+    fn mtc_01_mock_of_reads_spec_mock_tcp_and_one_refuse_wins_whatever_its_mode() {
+        let object = |spec: serde_json::Value| -> DynamicObject {
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "mimic.platform.io/v1alpha1", "kind": "MimicWorkload",
+                "metadata": {"name": "w", "namespace": "shop"}, "spec": spec,
+            }))
+            .unwrap()
+        };
+        let tcp = |spec| mock_of(&object(spec)).tcp;
+        assert_eq!(
+            tcp(serde_json::json!({"deployment": "api", "mock": {"tcp": "refuse"}})),
+            TcpPolicy::Refuse
+        );
+        assert_eq!(
+            tcp(serde_json::json!({"deployment": "api", "mode": "mock", "mock": {"tcp": "relay"}})),
+            TcpPolicy::Relay
+        );
+        assert_eq!(
+            tcp(serde_json::json!({"deployment": "api"})),
+            TcpPolicy::Relay
+        );
+        // A value the CRD would refuse reads as the default.
+        assert_eq!(
+            tcp(serde_json::json!({"deployment": "api", "mock": {"tcp": "Refuse"}})),
+            TcpPolicy::Relay
+        );
+
+        let cache = WorkloadCache::synced_with(&[("shop", "a", "api"), ("shop", "b", "api")]);
+        cache.set_mock("shop", "b", mock(true, 100, &[]));
+        assert_eq!(cache.effective("shop", "api").tcp, TcpPolicy::Relay);
+        // `a` says `discovery` and `refuse`: the deployment is in mock, with `refuse`.
+        let mut refuse = mock(false, 100, &[]);
+        refuse.tcp = TcpPolicy::Refuse;
+        cache.set_mock("shop", "a", refuse);
+        let found = cache.effective("shop", "api");
+        assert_eq!(
+            (found.mode().as_str(), found.tcp),
+            ("mock", TcpPolicy::Refuse)
+        );
+        // A workload in `none` that only says `refuse` still counts.
+        cache.set_mock(
+            "shop",
+            "a",
+            MockSettings {
+                tcp: TcpPolicy::Refuse,
+                ..MockSettings::default()
+            },
+        );
+        assert_eq!(cache.effective("shop", "api").tcp, TcpPolicy::Refuse);
+        cache.remove("shop", "a");
+        assert_eq!(cache.effective("shop", "api").tcp, TcpPolicy::Relay);
     }
 }
