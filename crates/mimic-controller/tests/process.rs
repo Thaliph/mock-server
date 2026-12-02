@@ -156,6 +156,72 @@ fn fnd_01_credentials_in_the_url_are_refused() {
 }
 
 #[test]
+fn ha_11_the_valkey_variables_are_checked_before_the_controller_listens() {
+    const CANARY: &str = "canary-valkey-pw-4c1e";
+    let nine = (1..=9)
+        .map(|i| format!("s{i}:26379"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let long = "m".repeat(65);
+    let url = ("MIMIC_VALKEY_URL", "redis://127.0.0.1:1");
+    fn sentinels(value: &str) -> (&'static str, &str) {
+        ("MIMIC_VALKEY_SENTINELS", value)
+    }
+    fn master(value: &str) -> (&'static str, &str) {
+        ("MIMIC_VALKEY_SENTINEL_MASTER", value)
+    }
+    let one = sentinels("s1:26379");
+    let cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        ("MIMIC_VALKEY_SENTINELS", vec![url, one]),
+        ("MIMIC_VALKEY_URL", vec![]),
+        ("MIMIC_VALKEY_SENTINELS", vec![sentinels(",")]),
+        ("MIMIC_VALKEY_SENTINELS", vec![sentinels(&nine)]),
+        ("MIMIC_VALKEY_SENTINELS", vec![sentinels("s1")]),
+        ("MIMIC_VALKEY_SENTINELS", vec![sentinels("s1:0")]),
+        ("MIMIC_VALKEY_SENTINELS", vec![sentinels("s1:65536")]),
+        ("MIMIC_VALKEY_SENTINELS", vec![sentinels("s1:26379,s2:x")]),
+        (
+            "MIMIC_VALKEY_SENTINELS",
+            vec![sentinels("user:pw@s1:26379")],
+        ),
+        ("MIMIC_VALKEY_SENTINEL_MASTER", vec![one, master(&long)]),
+        ("MIMIC_VALKEY_SENTINEL_MASTER", vec![one, master("a b")]),
+        ("MIMIC_VALKEY_SENTINEL_MASTER", vec![one, master("a/b")]),
+    ];
+    for (i, (var, extra)) in cases.into_iter().enumerate() {
+        let mut vars = extra;
+        vars.push(("MIMIC_VALKEY_PASSWORD", CANARY));
+        let (status, _, stderr) = run(BIN, &[], &env(&vars));
+        assert_eq!(status.code(), Some(2), "case {i}");
+        assert!(stderr.contains(var), "case {i}: the message names {var}");
+        assert!(
+            !stderr.contains(CANARY),
+            "case {i}: the password is in the message"
+        );
+        assert!(
+            !stderr.contains("pw@"),
+            "case {i}: credentials are in the message"
+        );
+    }
+    // The accepted settings: 8 entries, a master name of 64 characters.
+    let eight = (1..=8)
+        .map(|i| format!("s{i}.mimic-valkey:26379"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sixty_four = "m".repeat(64);
+    let kube = FakeKube::start("ha11");
+    let mut controller = Process::spawn(
+        BIN,
+        &env(&[
+            sentinels(&eight),
+            master(&sixty_four),
+            ("KUBECONFIG", &kube.kubeconfig),
+        ]),
+    );
+    controller.admin_addr();
+}
+
+#[test]
 fn fnd_06_valkey_down_does_not_exit_nor_unready_and_each_transition_is_logged_once() {
     let kube = FakeKube::start("fnd06a");
     let valkey_addr = free_addr();
