@@ -29,6 +29,11 @@ pub enum Direction {
     Outbound,
 }
 
+impl Direction {
+    /// Both directions, in order.
+    pub const ALL: [Direction; 2] = [Direction::Inbound, Direction::Outbound];
+}
+
 /// Longest path recorded, in bytes.
 pub const MAX_PATH: usize = 2048;
 /// Most segments of a recorded path.

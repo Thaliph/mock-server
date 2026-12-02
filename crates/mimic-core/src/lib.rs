@@ -12,6 +12,7 @@ pub mod mesh;
 pub mod mock;
 pub mod proxy;
 pub mod redirect;
+pub mod traffic;
 pub mod trust;
 pub mod ui;
 

@@ -44,6 +44,7 @@ env:
   RUSTFLAGS: -D warnings
   IMAGE: ghcr.io/thaliph/mimic:ci
   INIT_IMAGE: ghcr.io/thaliph/mimic-init:ci
+  VALKEY_IMAGE: ghcr.io/thaliph/mimic-valkey:ci
 
 jobs:
   # The path filter (spec FND-10): scripts/ci_plan.py sets one gate per job, and the jobs below read
@@ -139,10 +140,10 @@ jobs:
     env:
       # Real-Valkey tests of the discovery store (spec §7.3) use this service container.
       MIMIC_TEST_VALKEY_URL: redis://127.0.0.1:6379
-    # Valkey: the image and digest of images/Dockerfile (stage valkey, scripts/pinned-image.sh valkey).
+    # Valkey: the image of the chart (values.yaml valkey.image), published by publish-valkey (#570).
     services:
       valkey:
-        image: docker.io/valkey/valkey:9.1-alpine@sha256:bf09d58e96d6b4524a15396b65b242bbe18beebbcc15a04d8ee75ddac62fae0b
+        image: ghcr.io/thaliph/mimic-valkey:20261202-cc1b781@sha256:80be63306e1f7dbf83e0b16b95f7d0d25aa6af71d3ead62c14f512a3d048fcd9
         ports:
           - 6379:6379
         options: >-
@@ -185,6 +186,10 @@ jobs:
       - run: scripts/check-autoscaling.sh
       # #364 (REL-01): the workspace version, the chart version and appVersion are one semver version.
       - run: scripts/check-release.sh
+      # #613 (THM-03): every row of docs/security/THREAT_MODEL.md names a criterion or a §11.1 item of SPEC.md.
+      - name: Self-test of the threat model check
+        run: bash scripts/test_check_threat_model.sh
+      - run: scripts/check-threat-model.sh
 
   security:
     # cargo deny checks the Cargo files (rust); zizmor checks the workflows (workflows).
@@ -414,12 +419,31 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"
-      # #273: the Valkey image the chart deploys (it stores every recorded sample) is scanned too.
-      - name: Valkey image reference (images/Dockerfile)
-        run: echo "VALKEY_IMAGE=$(scripts/pinned-image.sh valkey)" >> "$GITHUB_ENV"
+      # #570: the Valkey image of the chart is the pinned upstream image with its Alpine packages upgraded
+      # (images/valkey/Dockerfile). CI builds it and scans the built image, not the upstream digest.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: images/valkey
+          load: true
+          tags: ${{ env.VALKEY_IMAGE }}
       - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ env.VALKEY_IMAGE }}
+          trivyignores: .trivyignore.yaml
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      # #570: the Valkey reference that values.yaml pins (what the chart ships), blocking. A new fixed CVE in it
+      # fails CI until the weekly publish and a pin PR replace it.
+      - name: Valkey image reference (values.yaml)
+        run: |
+          # Fail closed: a failed yq or an unexpected value never gives the scan an empty reference.
+          ref=$(yq '.valkey.image.repository + ":" + .valkey.image.tag + "@" + .valkey.image.digest' deploy/helm/mimic/values.yaml)
+          [[ $ref =~ ^ghcr\.io/thaliph/mimic-valkey:[0-9]{8}-[0-9a-f]{7,40}@sha256:[0-9a-f]{64}$ ]] || { echo "::error::unexpected Valkey reference in values.yaml"; exit 1; }
+          echo "CHART_VALKEY_IMAGE=$ref" >> "$GITHUB_ENV"
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.CHART_VALKEY_IMAGE }}
           trivyignores: .trivyignore.yaml
           severity: HIGH,CRITICAL
           ignore-unfixed: true

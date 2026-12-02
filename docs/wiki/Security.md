@@ -37,8 +37,11 @@ See [Discovery and redaction](Discovery-and-redaction).
 
 Every pod the chart creates is Pod Security `restricted`. Application namespaces must be `privileged`
 for `mimic-init`. No mimic container mounts an app volume or the pod's API token. mimic's images are
-distroless (no shell). Valkey is the pinned upstream Alpine image (`valkey/valkey:9.1-alpine`, which has
-a shell). mimic's images are pinned by digest only when `image.digest` and `inject.initImage.digest`
+distroless (no shell). Valkey is the project's own image, `ghcr.io/thaliph/mimic-valkey`. It is built
+from the pinned upstream Alpine image (`valkey/valkey:9.1-alpine`, which has a shell) with `apk upgrade`,
+so a fixed CVE of an Alpine package does not wait for an upstream rebuild. A weekly workflow publishes it
+(signed with cosign, with provenance and an SBOM) after a Trivy scan, and the chart pins its index digest.
+mimic's images are pinned by digest only when `image.digest` and `inject.initImage.digest`
 are set; the default is the chart appVersion tag, so set both to pin them. CI scans images and checks
 dependencies with `cargo deny`.
 

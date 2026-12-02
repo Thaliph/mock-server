@@ -183,8 +183,19 @@ Pushes go every 30 s per pod, so controller load grows with pods, not traffic.
 
   (`REDISCLI_AUTH` is set in the container, so `valkey-cli` authenticates.)
 
-- **Reset.** The store only holds discovery data; it is safe to delete. All mimic keys start with
-  `mimic:v1:`. One deployment:
+- **Reset.** The store holds discovery data and, for a deployment in `mock`, its mocks: the egress
+  answer is its `:outbound` and `:grpc` keys. A reset of the keys of a deployment, or of a Valkey
+  without persistence, empties its mock. Every mocked call of that deployment then gets `599`.
+  The sidecar writes one WARN `mock set emptied` and counts
+  `mimic_egress_pulls_total{result="emptied"}`: alert on them. To get the mocks back, leave the
+  deployment in `discovery` until its traffic fills the store again, or keep a persistent Valkey.
+  A deployment in `mock` keeps its outbound data without an age limit (`MIMIC_STORE_TTL` applies
+  to its inbound data). To delete that data, leave `mock` or reset the keys of the deployment. A
+  new `spec.discovery.redact` name applies to the samples that are already stored at the next push
+  of the deployment. A deployment in `mock` that no pod pushes for keeps its old samples as they
+  were stored: reset its data after you add a name, if the old samples must go at once. All mimic
+  keys start with `mimic:v1:`.
+  One deployment:
 
   ```bash
   kubectl -n mimic-system exec mimic-valkey-0 -- sh -c \

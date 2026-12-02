@@ -32,16 +32,20 @@ done < "$work/images.txt"
 
 # Every mimic reference in the whole output, including environment values such as the init image
 # that the controller is given (MIMIC_INIT_IMAGE).
+# The Valkey image (#570) is the one reference of the project's own Valkey image: the one of values.yaml, whole.
+valkey=$(yq '.valkey.image.repository + ":" + .valkey.image.tag + "@" + .valkey.image.digest' deploy/helm/mimic/values.yaml)
+[[ $valkey =~ ^ghcr\.io/thaliph/mimic-valkey:[0-9]{8}-[0-9a-f]{7}@sha256:[0-9a-f]{64}$ ]] \
+  || { echo "values.yaml valkey.image is not the published Valkey image: $valkey" >&2; exit 1; }
 grep -o 'ghcr\.io/thaliph/mimic[^"[:space:]]*' "$work/rendered.yaml" | sort -u > "$work/mimic-refs.txt" || true
-for expected in "ghcr.io/thaliph/mimic@$app" "ghcr.io/thaliph/mimic-init@$init"; do
+for expected in "ghcr.io/thaliph/mimic@$app" "ghcr.io/thaliph/mimic-init@$init" "$valkey"; do
   grep -qxF "$expected" "$work/mimic-refs.txt" || { echo "missing from the rendered chart: $expected" >&2; fail=1; }
 done
 while IFS= read -r ref; do
   case $ref in
-    ghcr.io/thaliph/mimic@"$app"|ghcr.io/thaliph/mimic-init@"$init") ;;
+    ghcr.io/thaliph/mimic@"$app"|ghcr.io/thaliph/mimic-init@"$init"|"$valkey") ;;
     *) echo "unexpected mimic reference: $ref" >&2; fail=1 ;;
   esac
 done < "$work/mimic-refs.txt"
 
 [ "$fail" -eq 0 ] || exit 1
-echo "release chart: $count images, all pinned by digest; mimic and mimic-init at the release digests"
+echo "release chart: $count images, all pinned by digest; mimic and mimic-init at the release digests, Valkey at its pin"

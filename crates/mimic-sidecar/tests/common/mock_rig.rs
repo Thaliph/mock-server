@@ -170,6 +170,8 @@ pub struct Options {
     pub dst: Option<SocketAddr>,
     /// The mesh state of the listener (its metrics registered in the rig's).
     pub mesh: Option<mimic_sidecar::mesh::MeshState>,
+    /// The directory whose `trust/0/image-ca.pem` the sidecar trusts for destinations.
+    pub trust: Option<PathBuf>,
 }
 
 /// A destination that counts the connections it accepts.
@@ -275,6 +277,7 @@ pub async fn rig_with(
         mode: start,
         dst: fixed,
         mesh,
+        trust,
     } = options;
     let (dst, accepted, received, closed) = destination(dest).await;
     let dst = fixed.unwrap_or(dst);
@@ -313,7 +316,7 @@ pub async fn rig_with(
             Exclusions::parse(tls.exclude).unwrap(),
             tls.ca,
             Vec::<PathBuf>::new(),
-            PathBuf::new(),
+            trust.unwrap_or_default(),
             metrics,
         ));
     }

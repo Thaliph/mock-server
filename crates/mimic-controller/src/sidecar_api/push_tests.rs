@@ -81,6 +81,7 @@ struct Options {
     valkey: String,
     sample_budget: usize,
     redact: &'static [&'static str],
+    ttl: Duration,
 }
 
 impl Default for Options {
@@ -98,6 +99,7 @@ impl Default for Options {
             valkey: valkey_url(),
             sample_budget: LIMITS.sample_budget,
             redact: &[],
+            ttl: Duration::from_secs(30 * DAY),
         }
     }
 }
@@ -125,12 +127,20 @@ fn setup(options: Options) -> Setup {
     let store = Store::new(
         redis::Client::open(options.valkey.as_str()).expect("a valid URL"),
         StoreConfig {
-            ttl: Duration::from_secs(30 * DAY),
+            ttl: options.ttl,
             limits,
             max_deployments: options.max_deployments,
         },
         StoreMetrics::register(metrics.registry_mut()),
     );
+    let workloads = Arc::new(WorkloadCache::synced_with_settings(&[(
+        &ns,
+        "pay-workload",
+        "pay",
+        &[],
+        options.redact,
+    )]));
+    store.set_workloads(workloads.clone());
     let api_metrics = ApiMetrics::register(metrics.registry_mut());
     let api = Arc::new(SidecarApi {
         seed: Arc::new(SeedSlot::new()),
@@ -143,13 +153,7 @@ fn setup(options: Options) -> Setup {
         reviews: ReviewCache::default(),
         budget: BodyBudget::new(options.budget),
         store,
-        workloads: Arc::new(WorkloadCache::synced_with_settings(&[(
-            &ns,
-            "pay-workload",
-            "pay",
-            &[],
-            options.redact,
-        )])),
+        workloads,
         max_report: options.max_report,
         max_push_endpoints: options.max_push,
         max_egress: options.max_egress,
@@ -1029,4 +1033,5 @@ mod egress_cache;
 mod grpc;
 mod memory;
 mod mode;
+mod retention;
 mod v2;

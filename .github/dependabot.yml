@@ -36,6 +36,11 @@ updates:
     directory: /
     schedule: {interval: weekly}
     cooldown: {default-days: 14}
+  # images/valkey/Dockerfile (#570): the upstream Valkey digest that the derived image is built from.
+  - package-ecosystem: docker
+    directory: /images/valkey
+    schedule: {interval: weekly}
+    cooldown: {default-days: 14}
   # images/Dockerfile: never built, only the digests of the pinned images, read by Dependabot.
   - package-ecosystem: docker
     directory: /images
