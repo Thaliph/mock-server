@@ -243,6 +243,136 @@ converge on one webhook certificate and one TLS seed, any replica can receive an
 by sequence number), and each computes the status (no leader; a pod count can differ by one at a window
 edge). `PodDisruptionBudget` `maxUnavailable: 1` and preferred anti-affinity spread them. Do not scale
 to 0 or drain both at once: the webhook fails closed and pod creation in the selected scope fails.
+If the controller cannot come back soon, see [Emergency: stop injection](#emergency-stop-injection).
+
+## Emergency: stop injection
+
+The spec gives every failure mode of mimic, with its signal and its recovery, in §11.2.
+
+**When to use this section.** Pods cannot be created in an injected namespace, and you cannot
+restore the controller soon. The events of the ReplicaSets show `FailedCreate` with
+`failed calling webhook "…inject.mimic.platform.io"`. The webhook fails closed
+(`failurePolicy: Fail`). So while no controller replica is ready, the API server refuses each pod in
+scope. A scale-up, a rollout and a node drain create no pod there.
+
+First, find the cause ([Troubleshooting](Troubleshooting#injection)). If Valkey does not answer, the
+controller is unready. Fix Valkey first: the controller then becomes ready again by itself.
+
+> **Warning: a pod that starts while injection is stopped has no sidecar.** Its traffic goes to the
+> real destinations, also when its deployment is in `mock`. mimic does not record that traffic. The
+> pod stays like this until you restore injection and restart it. Stop the load tests of the scope
+> before you continue.
+
+You need cluster rights: `patch` on `namespaces` for option A, `delete` on
+`mutatingwebhookconfigurations` for option B. If a GitOps tool manages the namespace or the release,
+suspend its sync first. Otherwise it reverts your change, and pod creation fails again.
+
+### Option A: remove the label of a namespace
+
+Use option A for a namespace with the label `mimic.platform.io/inject` (`enabled` or `selected`).
+The other namespaces keep injection.
+
+```bash
+kubectl get namespace <namespace> -o jsonpath='{.metadata.labels.mimic\.platform\.io/inject}{"\n"}'  # note the value
+kubectl label namespace <namespace> mimic.platform.io/inject-
+```
+
+After a few seconds, the API server does not send the pods of that namespace to the webhook.
+Option A does not cover a pod that has the label `mimic.platform.io/inject: enabled` itself. The API
+server sends such a pod to the webhook in every namespace. For these pods, use option B.
+
+### Option B: delete the webhook configuration
+
+Use option B when many namespaces are in scope, or when pods have the label
+`mimic.platform.io/inject: enabled`. Option B stops injection for the whole release.
+
+```bash
+kubectl delete mutatingwebhookconfiguration mimic-injector
+```
+
+The controller cannot create the configuration again, because it has no `create` right. Only
+`helm upgrade` creates it again ([Restore injection](#restore-injection)). Do not delete the Secrets
+`mimic-webhook-tls` and `mimic-tls-ca`. A new `mimic-tls-ca` changes the root of every deployment, and
+running sidecars stop the interception of TLS ([TLS interception](TLS-interception)).
+
+### Option C: stop injection for one deployment
+
+Use option C when the sidecar of one deployment is in a crash loop and the controller works. Add the
+label `disabled` to the pod template:
+
+```bash
+kubectl -n <namespace> patch deployment <name> --type merge \
+  -p '{"spec":{"template":{"metadata":{"labels":{"mimic.platform.io/inject":"disabled"}}}}}'
+```
+
+The rollout needs the webhook: the API server still sends the new pods to it, and the webhook skips
+them. So option C does not help while the controller is unavailable.
+
+### Pods that failed before the stop
+
+A ReplicaSet tries a failed pod creation again after a delay. The delay doubles after each failure,
+up to 1000 s. To try again at once, restart the rollout:
+
+```bash
+kubectl -n <namespace> rollout restart deployment/<name>
+```
+
+A restart replaces every pod of the deployment with a pod without a sidecar. If you do not want
+that, wait for the next try of the ReplicaSet.
+
+### Restore injection
+
+Do these steps in this order when the controller works again.
+
+1. Make sure that the controller has its replicas (`controller.replicas`, 2 by default):
+
+   ```bash
+   kubectl -n mimic-system scale deployment/mimic-controller --replicas=2
+   ```
+
+2. If you used option B, create the configuration again with the values of the release.
+   `helm -n mimic-system list` shows the installed chart version.
+
+   ```bash
+   helm -n mimic-system upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version <installed version> \
+     --reuse-values --wait
+   ```
+
+   Until the configuration exists, a controller pod that starts stays unready. It writes WARN
+   `webhook certificate not in place yet`. After the upgrade, the controller writes its CA into the
+   `caBundle` of the 3 webhooks. Until then, pod creation in scope fails. This command must print 3:
+
+   ```bash
+   kubectl get mutatingwebhookconfiguration mimic-injector -o jsonpath='{.webhooks[*].clientConfig.caBundle}' | wc -w
+   ```
+
+3. If you used option A, put the label back, with the value that you noted:
+
+   ```bash
+   kubectl label namespace <namespace> mimic.platform.io/inject=<enabled or selected>
+   ```
+
+4. Find the pods in scope without a sidecar. Their `INJECTED` column shows `<none>`:
+
+   ```bash
+   kubectl -n <namespace> get pods \
+     -o custom-columns='NAME:.metadata.name,INJECTED:.metadata.annotations.mimic\.platform\.io/injected'
+   ```
+
+   A running pod is never injected. Restart their deployments:
+
+   ```bash
+   kubectl -n <namespace> rollout restart deployment/<name>
+   ```
+
+5. If you used option C, remove the label when the sidecar is corrected, then let the rollout end:
+
+   ```bash
+   kubectl -n <namespace> patch deployment <name> --type merge \
+     -p '{"spec":{"template":{"metadata":{"labels":{"mimic.platform.io/inject":null}}}}}'
+   ```
+
+6. Resume the sync of your GitOps tool.
 
 ## Shutdown
 

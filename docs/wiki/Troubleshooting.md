@@ -23,6 +23,8 @@ The webhook fails closed and the controller is unreachable or not ready. Check
 `kubectl -n mimic-system get pods`, `rollout status deploy/mimic-controller`, then the controller logs.
 An admission that needs the TLS seed is answered `allowed: false` while the seed is not loaded. Also
 check that a NetworkPolicy of yours does not block the API server from port 8443.
+If the controller cannot come back soon, stop injection by hand:
+[Emergency: stop injection](Operations#emergency-stop-injection).
 
 **A `MimicWorkload` or label change had no effect.** It applies to pods created afterwards:
 `kubectl rollout restart`. This includes `spec.tls.exclude` and `spec.discovery.redact`.
@@ -38,6 +40,12 @@ are bound and it published the trust volume. `kubectl logs <pod> -c mimic-init` 
 and the TLS seed. Logs: `valkey unreachable`, `webhook certificate not in place yet`,
 `tls seed not in place yet`, `no Kubernetes client yet`. Fix Valkey first:
 `kubectl -n mimic-system get pods,pvc`; a Valkey stuck Pending usually has no StorageClass.
+
+**Sidecars log `egress pull failed`, and the status shows no pod.** The sidecars cannot reach the
+sidecar API of the controller. If the controller is Ready, look for a NetworkPolicy of the app
+namespace that blocks egress. Allow the egress of the injected pods to the Service `mimic-controller`
+on the port `controller.sidecarApiPort`. Until then, the pods do not get mode changes, and a new pod
+in `mock` answers each call with `599`.
 
 **A process exits immediately with code 2.** An invalid or missing `MIMIC_*` value; stderr names it
 (`MIMIC_X="value": reason` or `MIMIC_X is required`). For the controller check the Helm value that maps
