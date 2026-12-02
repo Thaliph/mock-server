@@ -262,15 +262,14 @@ async fn run(config: Config) -> std::io::Result<()> {
     }
     let ui_router = ui::router_mesh(store.clone(), ui_metrics, resources, mesh.clone());
     tokio::spawn(
-        status::Reconciler {
-            store: store.clone(),
-            cache: cache.clone(),
-            sink: Arc::new(status::KubeSink::new(kube_client.clone())),
-            metrics: status_metrics,
-            window: config.push.pod_window,
-            apply_timeout: Duration::from_secs(10),
-            down: Default::default(),
-        }
+        status::Reconciler::new(
+            store.clone(),
+            cache.clone(),
+            Arc::new(status::KubeSink::new(kube_client.clone())),
+            Arc::new(status::KubeReader::new(kube_client.clone())),
+            status_metrics,
+            config.push.pod_window,
+        )
         .run(config.push.status_interval),
     );
     let health = valkey::Health::spawn(config.valkey);

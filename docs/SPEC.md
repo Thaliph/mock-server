@@ -84,7 +84,7 @@ know (§11.1), and a field the controller does not know keeps a route from being
 |---|---|---|
 | `none` (default, M0) | forwarded to the app, not recorded | forwarded to the destination, not recorded; outbound TLS passed through, never intercepted (§5) |
 | `discovery` | forwarded to the app, recorded | forwarded to the destination, recorded |
-| `mock` | forwarded to the app, recorded | HTTP answered from recordings, never forwarded nor recorded; non-HTTP cleartext TCP and `spec.mock.passthrough` destinations forwarded and recorded; other TLS closed (§8). §3.1 gives the state of each outbound request and connection. |
+| `mock` | forwarded to the app, recorded | HTTP answered from recordings, never forwarded nor recorded; `spec.mock.passthrough` destinations forwarded and recorded; non-HTTP cleartext TCP relayed and recorded with `spec.mock.tcp: relay` (the default), closed with `refuse` (#608); other TLS closed (§8). §3.1 gives the state of each outbound request and connection. |
 
 The mode is set per deployment on its `MimicWorkload` (`spec.mode`); when several
 `MimicWorkload`s name the deployment, it is `mock` as soon as one of them says `mock`, else
@@ -1348,9 +1348,11 @@ the recorder keeps the first message of each side:
   lower-cased by the webhook, applied like `spec.tls.exclude` to pods created afterwards),
   from F10 `spec.mock.latencyFactor` (number, 0–100, default 1, §8; the controller rounds it
   to the nearest hundredth, halves up) and
-  `spec.mock.passthrough` (at most 256 entries of the `spec.tls.exclude` grammar, §8);
+  `spec.mock.passthrough` (at most 256 entries of the `spec.tls.exclude` grammar, §8),
+  from #608 `spec.mock.tcp` (`relay` | `refuse`, default `relay`, §8 "Opaque TCP in mock");
   `status` reports the deployment's discovery counts and pushing pods
-  (F5, §7.4) and from F10 mode convergence. F1 introduces the CRD with `spec.deployment` and `spec.mode` only; other fields arrive
+  (F5, §7.4), from F10 mode convergence, and from #606 `observedGeneration` and the condition
+  `ModeApplied` (§7.4 "Mode applied"). F1 introduces the CRD with `spec.deployment` and `spec.mode` only; other fields arrive
   with their feature. When several `MimicWorkload`s name the same deployment, any of them
   selects it for injection. **Effective mode** (F10, pure, `mimic-core` `mock::effective`):
   `mock` when at least one of them has `spec.mode: mock`, else `discovery` when at least one
@@ -1360,6 +1362,9 @@ the recorder keeps the first message of each side:
   the latency factor is the
   `spec.mock.latencyFactor` of the first `mock` one in name order; `spec.mock.passthrough` is
   the sorted, deduplicated union over all of them (cut to its first 256, as `spec.tls.exclude`).
+  (#608) The effective TCP policy is `refuse` when at least one of them has `spec.mock.tcp:
+  refuse`, whatever its `spec.mode`. Else it is `relay`. `refuse` wins for the same reason as
+  mock.
   Mock wins so that nobody's load test calls a real provider because another
   `MimicWorkload` still says `discovery`. *Upgrade to M0*: the CRD default becomes `none`, but
   the API server persists defaults when it writes an object, so every `MimicWorkload` created
@@ -1491,7 +1496,8 @@ the recorder keeps the first message of each side:
     (the webhook CA, PEM); from F10 also `MIMIC_MODE`, `MIMIC_MOCK_LATENCY_FACTOR` and
     `MIMIC_MOCK_PASSTHROUGH` (the effective mode, factor and passthrough list of §7 at
     admission; the last two absent when they are the default or empty, `MIMIC_MODE` always
-    set); from M1 also `MIMIC_MESH`, `MIMIC_MESH_STALE_AFTER` and `MIMIC_MESH_STARTUP_WAIT`
+    set); from #608 also `MIMIC_MOCK_TCP=refuse` when the effective TCP policy (§7) is
+    `refuse` (absent for `relay`); from M1 also `MIMIC_MESH`, `MIMIC_MESH_STALE_AFTER` and `MIMIC_MESH_STARTUP_WAIT`
     (the controller's own values, §10.2) and, when they differ from the defaults,
     `MIMIC_MESH_MAX_SERVICES`, `MIMIC_MESH_MAX_ENDPOINTS` and `MIMIC_MESH_MAX_VIEW_BYTES`
     (the sidecar must read what the controller may serve); always `MALLOC_ARENA_MAX=2` and `MALLOC_MMAP_THRESHOLD_=131072` (bound the glibc
@@ -1773,6 +1779,7 @@ the recorder keeps the first message of each side:
   | `mimic:v1:{<ns>/<dep>}:pods` | hash | field `<pod>` → ms of its last push (applied or not) | each field min(24 h, `MIMIC_STORE_TTL`) after its last write |
   | `mimic:v1:{<ns>/<dep>}:seq` | hash | field `<pod>/<session>` → last applied sequence | same as `:pods` fields |
   | `mimic:v1:{<ns>/<dep>}:pulls` | hash | (F10) field `<pod>` → `<mode> <ms>`: the mode the last `200` or `304` egress answer to that pod carried and when (§7.7) | same as `:pods` fields; the key itself `MIMIC_STORE_TTL` after its last write |
+  | `mimic:v1:{<ns>/<dep>}:relayed` | hash | (#608) field `<pod>` → the checked `Mimic-Relayed` value of the last egress pull of that pod (§7.7): at most 8 destinations `<ip>:<port>`, then `more` when the pod relayed more. The controller removes the field when a pull has no such header. It holds no byte of a stream | same as `:pulls` |
   | `mimic:v1:ns:<ns>` | sorted set | member `<dep>`, score = `updated` | `MIMIC_STORE_TTL` after the last write; members older than it removed by each write |
   | `mimic:v1:{<ns>/<dep>}:load:<uid>` | hash | (F11) a load test run (§7.8): `spec` (the `MimicLoadTest` name and spec, no Secret value), `stop` (`0`/`1`), `start` and `end` (ms), `phase`, `reason`; while active `plan`, `ticket` and per generator worker index `<i>` → its last cumulative results (at most 256 KiB each); once ended only `summary` (at most 192 KiB, enforced by the end script) and `pods` (the number of pod fields the end script found) besides the small fields; ended runs together hold at most deployments × 20 × 192 KiB at the defaults (each expires `MIMIC_STORE_TTL` after its last write) | `MIMIC_STORE_TTL` after its last write |
   | `mimic:v1:{<ns>/<dep>}:loads` | sorted set | (F11) member `<uid>`, score = start ms; at most 20, the oldest ended run (and its `:load:<uid>`) removed by each admission | `MIMIC_STORE_TTL` after the last write |
@@ -2062,6 +2069,95 @@ the recorder keeps the first message of each side:
   deployment's ready replicas. `kubectl get mimicworkload` also prints `Mode pods`
   (`.status.mode.pods`). An unreadable `:pulls` field is skipped (not counted) and logged once,
   as `:pods`. Pods that never pull (no `MIMIC_CONTROLLER_URL`) are in neither count.
+- **Relayed destinations (#608).** The same pass also reads `:relayed` and writes, in the same
+  apply:
+
+  ```yaml
+  status:
+    mode:
+      relayed: ["10.96.0.12:5432", "10.96.0.40:6379"]  # at most 8, address order
+      relayedTruncated: true                           # absent when false
+  ```
+
+  The pass uses only the pods that `pods` counts, and only when the effective mode is `mock`.
+  `relayed` is the union of the destinations of their `:relayed` fields, in address order (IPv4
+  before IPv6, then by number, then by port), cut to the first 8. `relayedTruncated` is `true`
+  when the union has more than 8 destinations or when one field ends with `more`. Both fields
+  are absent when the union is empty. An unreadable `:relayed` field is skipped and logged
+  once, as `:pods`. The pass is a pure function of `:pulls`, `:relayed`, the window and the
+  time (`mimic-core` `mock::convergence`).
+- **Mode applied (#606).** The status tells if the ready pods of the deployment follow the
+  effective mode. The pass of §7.4 also reads the ready replicas of the deployment. It writes
+  these fields in the same apply:
+
+  ```yaml
+  status:
+    observedGeneration: 4      # metadata.generation of this MimicWorkload, from the cache of the pass
+    mode:
+      readyReplicas: 2         # status.readyReplicas of the Deployment; 0 when it is absent
+    conditions:
+      - type: ModeApplied
+        status: "False"        # "True" or "False"
+        reason: PodsWithoutSidecar
+        message: Some ready pods do not pull the mode. They have no sidecar, or their sidecar cannot reach the controller.
+        observedGeneration: 4
+        lastTransitionTime: "2026-12-02T10:00:00Z"
+  ```
+
+  - *Ready replicas.* The controller sends a `GET` to the `status` subresource of the
+    Deployment that `spec.deployment` names (`apps/v1`, `deployments/status`). The controller
+    reads only `status.readyReplicas` from the answer. It must not keep, log or store another
+    field of the Deployment. If the API server answers `404`, the ready replicas are 0. One read
+    serves all the `MimicWorkload`s of the deployment in the pass. At most 8 reads run at the
+    same time. The controller stops a read after 10 s.
+  - *Failed read.* If a read fails or stops, the controller does not change the status of the
+    `MimicWorkload`s of that deployment in this pass. It writes one WARN `deployment status not
+    read` with `namespace`, `deployment` and `error`. `error` is one of these fixed
+    texts, never the body: the HTTP status code, `timeout`, `request failed` (any other error
+    of the request), `invalid name` (§11.1) and `no Kubernetes client yet`. The controller does not write the line again for that deployment
+    until a read succeeds. `mimic_status_deployment_reads_total` counts each read (§9).
+  - *Condition.* The pure function `mimic_core::mock::mode_applied` gives the condition
+    `ModeApplied`. Its inputs are the effective mode, `status.mode.pods`,
+    `status.mode.otherPods`, `status.mode.readyReplicas`, `status.discovery.pods`, the
+    generation, the condition in the cache and the time of the pass. The first row that
+    applies gives `status`, `reason` and `message`:
+
+    | Row | When | `status` | `reason` | `message` |
+    |---|---|---|---|---|
+    | 1 | `otherPods` is more than 0. | `False` | `PodsNotFollowing` | `Some pods pulled a mode that is not the effective mode.` |
+    | 2 | `pods` is 0, `readyReplicas` is more than 0, and `status.discovery.pods` is more than 0. | `False` | `NoPulls` | `Pods push reports, but no pod pulled the mode.` |
+    | 3 | `pods` is less than `readyReplicas`. | `False` | `PodsWithoutSidecar` | `Some ready pods do not pull the mode. They have no sidecar, or their sidecar cannot reach the controller.` |
+    | 4 | Any other case. | `True` | `PodsFollowing` | `Each ready pod follows the effective mode.` |
+
+    The rows apply in each mode, `none` included. `pods` can be more than `readyReplicas`.
+    A pod that stopped less than `MIMIC_STATUS_POD_WINDOW` ago still counts (§11.1). Row 2
+    uses the pushes as a proof that sidecars exist: pods push, but no pull reaches the
+    controller. The controller cannot tell a pod without a sidecar from a sidecar that does
+    not reach the controller (§11.1). `observedGeneration` of the condition is the
+    generation.
+  - *Transition time.* While the `status` of the condition does not change, `lastTransitionTime`
+    is the one in the cache. A new `reason` or `message` keeps it. When the `status` changes,
+    `lastTransitionTime` is the time of the pass (RFC 3339, UTC, seconds).
+  - *Write only on change.* The controller applies the status only when the computed status is
+    different from the status in its cache, with the CRD defaults applied. Because the
+    controller keeps `lastTransitionTime`, a pass without a change sends no request. A change
+    of `metadata.generation` alone changes `observedGeneration`, so it causes one apply. Both
+    replicas can apply one transition with two different times. Then the next passes keep the
+    last time, and no more applies occur.
+  - *Log.* After an apply that changes the `status` or the `reason` of `ModeApplied`, the
+    replica writes one INFO line `mode applied changed`. The line has `namespace`, `workload`,
+    `deployment`, `mode`, `status` and `reason`. Each replica that applies the change writes
+    the line.
+  - *Schema.* The CRD declares `status.conditions` as a list map with the key `type`
+    (`x-kubernetes-list-type: map`), with at most 8 items. Each item has the fields of a
+    Kubernetes `metav1.Condition`. `status.mode.readyReplicas` defaults to `0`.
+    `status.observedGeneration` is an integer, 0 or more. `kubectl get mimicworkload` also
+    prints `Applied` (`.status.conditions[?(@.type=="ModeApplied")].status`).
+  - *Upgrade and rollback.* `helm rollback` to a chart before #606 applies the old schema.
+    Then the API server prunes `observedGeneration`, `conditions` and `readyReplicas`, as for
+    F10 above. A controller before #606 with the new CRD does not change the condition. After a
+    change of the spec, `observedGeneration` then stays lower than `metadata.generation`.
+  - The load test gate (§7.8) does not read the condition.
 
 ### 7.5 Read API and UI (F5, F6)
 
@@ -2459,6 +2555,17 @@ held, measured and summarised, never used to answer a request.
     counted `mimic_store_writes_total{result="error"}`; at most 16 such writes are in flight,
     and a pull over that is counted `result="dropped"` and writes nothing; neither changes
     the answer). No other answer carries the headers.
+  - (#608) in mock, every `200` and `304` also carries `Mimic-Mock-Tcp: relay|refuse`, the
+    effective TCP policy of §7. In `none` and `discovery` the answer does not carry it.
+  - (#608) the request can carry `Mimic-Relayed` (sidecar, below). The controller checks it:
+    at most 512 bytes, at most 8 destinations `<ip>:<port>` separated by `,`, then an
+    optional last token `more`. An IPv6 destination is written `[<ip>]:<port>`. The port is
+    1–65535. If the check fails, the controller ignores the header and writes one WARN
+    `relayed header refused` (`namespace`, `deployment`) per deployment per process. A bad
+    header never changes the answer. After the answer, the task that writes `:pulls` also
+    writes `:relayed` `<pod>`: the value in canonical form (sorted, deduplicated) when the
+    header passed the check, else it removes the field. The two writes go in one pipeline and
+    count as one write in `mimic_store_writes_total`.
   - (#609) When the answer carries `mock`, the same task also runs one Lua script, after the
     `:pulls` write. The script does nothing when the deployment is not in the index
     `mimic:v1:ns:<ns>` with a score that is not older than `MIMIC_STORE_TTL`. Otherwise it sets
@@ -2531,7 +2638,14 @@ held, measured and summarised, never used to answer a request.
   snapshot held.
   An answer without `Mimic-Mode` (a controller up to F9) or with an invalid value keeps the
   current mode (one WARN `mode unknown` per streak, `value` cut to 32 bytes); so does every
-  failed pull. Every other outcome keeps the snapshot held, and is counted with its `result`:
+  failed pull. (#608) The TCP policy of a `200` or `304` in mock is applied with its
+  mode, before the next connection is decided. An answer in mock without `Mimic-Mock-Tcp` (a
+  controller before #608) keeps the policy that the sidecar holds. An invalid value also keeps
+  it, with one WARN `mock tcp unknown` per streak (`value` cut to 32 bytes). An answer never
+  turns `refuse` into `relay` without a valid `Mimic-Mock-Tcp: relay`. (#608) In mock, each
+  pull sends `Mimic-Relayed` when the relayed set of §8 is not empty: its first 8
+  destinations in address order, then `more` when the set holds more than 8 or is full. In `none` and
+  `discovery` the pull does not send it. Every other outcome keeps the snapshot held, and is counted with its `result`:
   - a body over the cap (`too_large`: the read stops at the cap), a body the check refuses
     (`invalid`, with WARN `egress rejected` and its `reason`), `507` (`too_large`): retried at
     the next interval;
@@ -3069,6 +3183,9 @@ no insignificant whitespace):
   mix. The **table** maps `<ClusterIP>:<port>` of each Service port of the view to the Service; a
   headless Service has no entry. `mode` of an accepted view is applied as a pulled mode (`mode
   changed`, `source: pull`, §8 "Mode state"); the mode is never inferred from the absence of a view.
+  (#608) The view does not carry the TCP policy of §8. If a view changes the mode, the sidecar
+  starts an egress pull at once, so that the policy arrives within one round trip. Pulls stay
+  sequential: if a pull is in flight, the sidecar starts the next pull after it ends.
   With `"mesh": false` the table is empty and nothing is classified. With `MIMIC_MESH=off` no
   view is pulled, no table exists and the egress pull alone gives the mode.
 - **Admission** (M5, #453; design §9). The view's top-level `admission` is the `spec.admission`
@@ -3857,7 +3974,15 @@ random numbers it hands to the draw.
   factor; the `mode` and `previous` values are `none`, `discovery` or `mock` (M0: the state file
   and `MIMIC_MODE` accept `none`). The latency factor is a number of hundredths, 0–10000 (the controller and the
   sidecar round a written factor to the nearest hundredth, halves up). The snapshot is pulled and refreshed in both
-  modes; an empty snapshot in mock answers every request `599`.
+  modes; an empty snapshot in mock answers every request `599`. (#608) The state file
+  holds `"tcp": "refuse"` only when the policy is `refuse`. For `relay` the file has no `tcp`,
+  so that the file of MCK-10 does not change. A file without `tcp` stays valid: the policy
+  then comes from `MIMIC_MOCK_TCP`, else it is `relay`. Thus, if `MIMIC_MOCK_TCP` is `refuse`
+  and a pull gave `relay`, a restarted sidecar refuses until its next pull answer in mock.
+  This is the safe side: a restart never relays when the sidecar refused before. After the
+  start, the mode, the factor and the policy come from each pull answer (§7.7). The `mode
+  changed` line gains `tcp`. The sidecar writes the line and the file at each change of mode,
+  factor or policy.
 - **Connections in mock.** The sidecar does not connect to the destination before it knows
   what the connection is. §3.1 gives the resulting state of each request and connection. The
   sidecar waits for the client's first bytes (detection of §4.1):
@@ -3868,17 +3993,13 @@ random numbers it hands to the draw.
     a mocked connection, any other decrypted stream is closed (`result: mock_closed`), and so
     is one that sends no byte for 30 s (nothing is connected, so no server could speak first;
     the stall of an incomplete prefix applies from the handshake on);
-  - other client bytes (a client-first non-HTTP protocol: PostgreSQL, Redis, Kafka …):
-    connected and relayed as an opaque tunnel, as in discovery, and recorded as a `tcp` tunnel
-    (§6.1): mimic cannot answer them, and the workload under test needs its own datastores;
-  - no byte within **1 s**: the sidecar connects (a server-first protocol: MySQL, SMTP) and
-    keeps waiting for the first bytes of either side; the destination first, or non-HTTP
-    client bytes: an opaque tunnel; an HTTP request line, the preface or a ClientHello from the
-    client before the destination spoke: the destination socket is closed without a byte
-    written to it and the connection is handled as above. Only a TCP handshake reaches such a
-    destination.
+  - other client bytes (a client-first non-HTTP protocol: PostgreSQL, Redis, Kafka …): a
+    `tcp` connection, handled as "Opaque TCP in mock" says;
+  - no byte within **1 s** (a server-first protocol: MySQL, SMTP): a `silent` connection,
+    handled as "Opaque TCP in mock" says.
   - Each connection is counted once in `mimic_mock_connections_total{decision}`: `mocked`,
-    `tunnel` (an opaque tunnel), `passthrough` or `closed`.
+    `tunnel` (an opaque tunnel), `passthrough` or `closed`. (#608) A `tcp` or `silent`
+    connection that matches a passthrough IP entry counts `passthrough`, not `tunnel`.
   - **Passthrough** (`MIMIC_MOCK_PASSTHROUGH`, from `spec.mock.passthrough`, grammar and
     matching of `spec.tls.exclude`, §5): a connection whose first request's target authority
     host, SNI, or destination IP (IP literal entries) matches is handled exactly as in
@@ -3888,6 +4009,53 @@ random numbers it hands to the draw.
     not read: only the destination IP entries match it. It is how internal
     services the load test needs (an auth service, a TLS datastore excluded from interception)
     stay real. Applied at pod creation, like `spec.tls.exclude`.
+  - **Opaque TCP in mock** (#608). mimic cannot answer a `tcp` or a `silent` connection. The
+    *TCP policy* (`MIMIC_MOCK_TCP`, from `spec.mock.tcp`, §7; then the pull, §7.7) decides
+    the connections that do not match passthrough. The sidecar applies these rules in this
+    order:
+    1. If the original destination IP matches an IP entry of `MIMIC_MOCK_PASSTHROUGH`, the
+       connection is a passthrough connection, as in discovery. Host entries cannot match
+       it, because it carries no name. For `silent`, the sidecar connects after the 1 s.
+    2. If the policy is `relay`, a `tcp` connection is connected and relayed as an opaque
+       tunnel, as in discovery. The sidecar records it as a `tcp` tunnel (§6.1).
+    3. If the policy is `relay`, the sidecar connects a `silent` connection after the 1 s. Then
+       it waits for the first bytes of either side. If the destination speaks first, or the
+       client sends non-HTTP bytes, the connection is an opaque tunnel. If the client sends an
+       HTTP request line, the preface or a ClientHello first, the sidecar closes the
+       destination socket without a byte written to it. Then it handles the connection as
+       above. Only a TCP handshake reaches such a destination.
+    4. If the policy is `refuse`, the sidecar closes a `tcp` connection at once. It never
+       connects to the destination.
+    5. If the policy is `refuse`, the sidecar never connects a `silent` connection. It keeps
+       waiting for the client's first bytes. HTTP gives a mocked connection, and a ClientHello
+       goes to §5 "Mock mode". Other bytes close the connection. If no byte arrives within
+       30 s of the accept, the sidecar closes the connection.
+
+    Each close of rules 4 and 5 writes a `connection` line with `result: mock_closed` and
+    `traffic`: `tcp` for rule 4, `silent` for rule 5. Rule 5 writes `silent` also when the
+    client sends non-HTTP bytes, closes, or stalls in an incomplete prefix during the wait. It counts `mimic_mock_connections_total{decision="closed"}`.
+    The sidecar writes one INFO `tcp refused in mock` (`target` = `mock`, `destination`,
+    `traffic`) per distinct destination per mode period. It writes at most 256 such lines per
+    period, then one WARN `tcp refuse log limit reached` until the mode changes.
+  - **Relayed connections** (#608). A *relayed connection* is a connection that mock decides
+    as an opaque tunnel (`decision="tunnel"`). A non-HTTP cleartext tunnel that stays open at
+    an entry into mock with `relay` is also a relayed connection, unless it matches a
+    passthrough IP entry. Its *destination* is the original destination `<ip>:<port>` (`dst`
+    of the access line), never a pod that the mesh chose. For each relayed connection, the
+    sidecar does these steps:
+    1. It adds 1 to `mimic_mock_relayed_total{port}`, with the destination port. The counter
+       has at most 32 port values per process. The next ports count as `other`.
+    2. It adds the destination to the *relayed set*, if the set has fewer than 256
+       destinations.
+    3. If the destination is new in the set, it writes one INFO `tcp relayed in mock`
+       (`target` = `mock`, `destination`, `traffic`).
+    4. If the set already holds 256 destinations and the destination is not in it, the
+       sidecar writes no INFO line. It writes one WARN `tcp relay log limit reached` per mode
+       period. The set is then *full*.
+
+    The sidecar empties the relayed set at each entry into mock. The set lives in memory only.
+    The pull sends it to the controller in `Mimic-Relayed` (§7.7), and the controller lists it
+    in `status.mode.relayed` (§7.4). A log line and the set never hold a byte of the stream.
 - **Requests on a mocked connection.** HTTP/1.1 (keep-alive, pipelining, `Expect:
   100-continue` answered `100`) and HTTP/2 (each stream on its own, concurrently) are served by
   the sidecar's own `hyper` server; mocked answers are mimic's, so the byte exactness of §4.1
@@ -4011,7 +4179,12 @@ random numbers it hands to the draw.
     connection is closed (FIN; `GOAWAY` for h2) and the connection continues as mocked. Open
     tunnels that mock would not keep (TLS passed through, decrypted opaque streams, `CONNECT`
     and upgraded tunnels) are closed at once (`result: mock_closed`); non-HTTP cleartext
-    tunnels and passthrough connections continue.
+    tunnels and passthrough connections continue. (#608) With `refuse`, the sidecar also
+    closes each non-HTTP cleartext tunnel that does not match a passthrough IP entry, in the
+    same way. With `relay`, these tunnels continue as relayed connections.
+  - *`relay` → `refuse` in mock* (#608): the sidecar closes each relayed connection at once
+    (`result: mock_closed`). Passthrough connections continue. *`refuse` → `relay`*: only
+    new connections change.
   - *mock → discovery*: on a mocked connection the requests read before the switch are
     answered (latency included); then an HTTP/1 connection is closed (FIN) and an HTTP/2 one
     gets `GOAWAY` naming its last stream opened before the switch. New connections are handled
@@ -4084,6 +4257,7 @@ random numbers it hands to the draw.
   | `mimic_mock_miss_total` | counter (F10), misses answered `599` | `reason` (`authority`, `endpoint`, `connect`, `upgrade`, `overload`) |
   | `mimic_mock_pending` | gauge (F10), mocked requests pending (§8 "Bounds") | — |
   | `mimic_mock_connections_total` | counter (F10), outbound connections whose kind was decided in mock | `decision` (`mocked`, `tunnel`: non-HTTP relayed, `passthrough`, `closed`) |
+  | `mimic_mock_relayed_total` | counter (#608, sidecar), relayed connections in mock (§8 "Relayed connections"); a series is created by its first count | `port` (the destination port, at most 32 values per process, then `other`) |
   | `mimic_load_inbound_total` | counter (F11, sidecar), inbound requests carrying `mimic-load-run` (§7.8) | `result` (`forwarded`, `refused_mode`, `refused_workload`, `refused_ticket`, from #454 `refused_admission`) |
   | `mimic_mesh_view_pulls_total` | counter (M1, sidecar), mesh view requests (§7.9) | `result` (`ok`, `not_modified`, `older`, `invalid`, `error`) |
   | `mimic_mesh_view_age_seconds` | gauge (M1, sidecar), seconds since the last `200` or `304` of the mesh view, 0 without a view | — |
@@ -4159,6 +4333,7 @@ random numbers it hands to the draw.
   | `mimic_store_evicted_total` | counter, stored endpoints and samples displaced by the bounded merge (§7.3) | `kind` (`endpoint`, `sample`, from F8 `authority`) |
   | `mimic_store_expired_total` | counter, endpoints and samples dropped by retention | `kind` |
   | `mimic_status_updates_total` | counter, `MimicWorkload` status applies | `result` (`ok`, `error`) |
+  | `mimic_status_deployment_reads_total` | counter (#606), reads of `deployments/status` by the status pass (§7.4 "Mode applied") | `result` (`ok`, `not_found`, `error`; `error` includes a read that stops after 10 s) |
 | `mimic_ui_requests_total` | counter (F6), answers of the UI listener (§7.5) | `route` (route pattern or `other`), `code` |
 | `mimic_ui_skipped_total` | counter, `/v1/workloads` entries left out of the list (§7.5) | `reason` (`meta-unreadable`: the `:meta` of the deployment does not parse; also logged) |
 | `mimic_ui_render_duration_seconds` | histogram (F6), parse and render of a stored report for `endpoints`, `openapi` and a document; buckets as `mimic_store_write_duration_seconds` | `route` |
@@ -4591,6 +4766,7 @@ Set by the webhook; the defaults are the values it sets.
 | `MIMIC_MOCK_LATENCY_FACTOR` | `1` | (F10) Latency factor until the first pull answer (§8), a decimal 0–100 with at most 2 fractional digits. Set by the webhook when the effective factor is not 1. |
 | `MIMIC_MOCK_MAX_PENDING` | `1024` | (F10) Mocked requests pending at once (§8 "Bounds"), 1–65536; more are answered `599` (`overload`). Not set by the webhook. Sized with the 128 Mi sidecar limit (MCK-18): raising it needs a larger `MIMIC_INJECT_SIDECAR_RESOURCES` memory limit. |
 | `MIMIC_MOCK_PASSTHROUGH` | empty | (F10) Destinations handled as in discovery while in mock (§8), comma-separated, the `MIMIC_TLS_EXCLUDE` grammar; an invalid entry or more than 256 exits with code 2. The webhook sets the union of `spec.mock.passthrough` (§7), absent when empty. |
+| `MIMIC_MOCK_TCP` | `relay` | (#608) TCP policy until the first pull answer in mock (§8 "Opaque TCP in mock"): `relay` or `refuse`. Another value exits with code 2. The webhook sets it to `refuse` when the effective policy is `refuse` (§7), and leaves it absent for `relay`. |
 | `MIMIC_MESH` | `off` | (M1) `on` or `off` (anything else exits 2). `off`: no mesh view is pulled, nothing is classified (§7.9), no `x-mimic-*` field is removed and no admission contract applies (§4.1). The webhook always sets it from the controller's own `MIMIC_MESH` (default `on`, §10.2); the sidecar's own default when it is unset stays `off`, as before M1 (a pod injected before M1 pulls nothing). |
 | `MIMIC_MESH_STALE_AFTER` | `60s` | (M1) Age of the view after which it is stale (§7.9), 1s–1h. Set by the webhook. |
 | `MIMIC_MESH_STARTUP_WAIT` | `2s` | (M1) Wait for the first view before `/readyz` answers `200` (§7.9), 0s–1m. Set by the webhook. |
@@ -4907,7 +5083,10 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   `ValidatingAdmissionPolicy`); `get`/`update` on its webhook Secret and its TLS seed Secret only (by name, in its
   namespace); `create` on `tokenreviews` (sidecar API authentication, §7.2). No access to
   pods or other Secrets. With `mesh.enabled` (the default), the Mesh RBAC above also reads
-  Deployments in every namespace (§11.1). From F11, only with `loadTest.enabled`: `get`/`list`/
+  Deployments in every namespace (§11.1). Also, the rule of #606 gives `get` on
+  `deployments/status` (`apps`), cluster-wide, with no `list`, `watch`, `patch` or `update`. The
+  status pass reads the ready replicas with it (§7.4 "Mode applied"). RBAC cannot limit the read
+  to `status`: the answer holds the whole Deployment (§11.1). From F11, only with `loadTest.enabled`: `get`/`list`/
   `watch` on `mimicloadtests` and `patch` on `mimicloadtests/status`; `list`/`watch` on
   `endpointslices` (pod names and addresses, §7.8); `create`/`delete`/`get`/`list`/`watch` on
   `jobs` and, with `loadTest.networkPolicy`, `create`/`delete` on `networkpolicies`, both
@@ -5072,6 +5251,30 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   would replay as mocks; the authority limit ranks by the counts the pods push, which such a
   user also chooses). Other namespaces are out of reach: the namespace
   comes from the token.
+- (#606) The condition `ModeApplied` (§7.4 "Mode applied") compares counts. It does not
+  identify pods. These limits apply:
+  - The controller does not read pods. So it cannot tell a pod without a sidecar from a sidecar
+    that does not reach the controller. Both give `PodsWithoutSidecar`, except row 2 (`NoPulls`).
+  - A pod that stopped less than `MIMIC_STATUS_POD_WINDOW` ago still counts in `pods`. For that
+    time, it can hide a ready pod that does not follow the mode, and `ModeApplied` can be `True`.
+  - A user who can create pods in the namespace can pull as a forged pod of the deployment (the
+    limit above). Each forged pod adds 1 to `pods`, so this user can make `ModeApplied` `True`.
+    Other namespaces are out of reach.
+  - The rule `get` on `deployments/status` is cluster-wide. Its answer holds the whole
+    Deployment, literal `env` values included. A person who controls the controller can read
+    each Deployment of the cluster. The mesh RBAC (§11) gives the same read when `mesh.enabled`
+    is `true`, the default.
+  - A controller before #606 with the new CRD does not change `ModeApplied`. After a change of
+    the spec, the condition can be wrong. Then `observedGeneration` is lower than
+    `metadata.generation`.
+  - Each replica of the controller sends one `GET` on `deployments/status` for each deployment
+    that a `MimicWorkload` names, in each pass. A deployment that does not exist also costs one
+    `GET`. At most 8 reads run at the same time, and each read stops after 10 s. When the API
+    server is slow, a pass takes longer, for all namespaces. So one namespace with many
+    `MimicWorkload`s can delay the status of every namespace. The mitigation is a
+    `ResourceQuota` on `count/mimicworkloads.mimic.platform.io` in each namespace. The
+    controller also checks that the namespace and `spec.deployment` are DNS-1123 names before it
+    builds the path of a read. For an invalid name it sends no request and counts one `error`.
 - Store (§7.3): a push retried more than min(24 h, `MIMIC_STORE_TTL`) after it was applied is
   applied again (its `:seq` field has expired). A pod that dies without `SIGTERM` (node loss,
   sidecar killed) loses its unshipped report: at most one push interval plus a pending
@@ -5209,6 +5412,31 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   real destination in mock (§8), and so is every `spec.mock.passthrough` destination; a client
   that stays silent for 1 s on a new connection makes a TCP handshake (no byte) reach its
   destination, and server-first protocols wait 1 s more per new connection in mock.
+- (#608) **`relay` is the default TCP policy.** In mock, non-HTTP cleartext TCP (STARTTLS
+  included) reaches its real destination unless `spec.mock.tcp` is `refuse`. The sidecar
+  counts, logs and lists each relayed destination (§8, §7.4), but it does not stop it. The
+  maintainer chose this default on #608: a workload under test needs its own datastores.
+- (#608) **With `refuse`, opaque TCP fails.** An app that needs a datastore fails unless the
+  datastore IP is a `spec.mock.passthrough` entry. Only IP entries match opaque TCP, because
+  it carries no name. A ClusterIP stays the same for the life of its Service. The IPs of the
+  pods behind a headless Service change, so they are not a stable entry. A server-first client
+  waits 30 s before the sidecar closes its connection.
+- (#608) **The relayed list is partial and late.** `status.mode.relayed` lists at most 8
+  destinations, as `<ip>:<port>` without a name. It follows the pulls, so it can be one pull
+  interval plus one status interval late. A restarted sidecar starts with an empty set.
+  `mimic_mock_relayed_total` and the logs of each pod are complete.
+- (#608) **The TCP policy can lag the mode until a pull succeeds.** The view (§7.9) carries the
+  mode but not the policy. If a view applies `mock` first, the sidecar uses the policy that it
+  holds until a pull answer in mock gives the policy. The view starts a pull at once. If that
+  pull fails (for example `5xx`, `429` or a timeout), the policy stays the same until a later
+  pull succeeds. During that time a pod that holds `relay` relays opaque TCP, also when
+  `spec.mock.tcp` is `refuse`. A pod admitted after the change has the policy in
+  `MIMIC_MOCK_TCP`. A controller before #608 sends no policy, so its sidecars keep theirs. A
+  sidecar before #608 always relays. A rollback of the CRD prunes `spec.mock.tcp`.
+- (#608) **A failed save can relay after a restart.** The sidecar applies a change to
+  `refuse` also when it cannot write the state file (one WARN `mode state not saved` per
+  streak). If the container then restarts, it reads the older file. Without `tcp` in that file
+  and without `MIMIC_MOCK_TCP=refuse`, it relays until its first pull answer in mock.
 - (F10) **Mode changes are eventually consistent.** A change reaches a pod within one pull
   interval (60 s by default) while the controller answers; a sidecar that cannot reach it keeps
   the mode it has (stuck in mock, or in discovery), which `status.mode.otherPods` shows. A
@@ -5826,6 +6054,8 @@ names contain the criterion ID (`fnd_02_…`).
 | M5 | Admission contract in the inbound sidecar, concurrency and rps (#453, design `docs/design/mimic-mesh.md` §9); signalling and dashboards #454, autoscaling #455 | (added 2026-11-18) |
 | TSM | Normative outbound traffic state table (§3.1) and its pure function (#605) | (added 2026-12-01) |
 | THM | Threat model and data inventory, `docs/security/THREAT_MODEL.md`, and its check (#613) | (added 2026-12-02) |
+| MWC | `MimicWorkload` condition `ModeApplied`: the mode that the user asks for, compared with the mode that the ready pods follow (#606) | (added 2026-12-02) |
+| MTC | Opaque TCP in mock: the `relay` and `refuse` policies, the passthrough IP entries and the relayed destinations in the status (#608) | (added 2026-12-02) |
 | FMM | Failure-mode matrix (§11.2) and the emergency stop of injection (#614) | (added 2026-12-02) |
 
 ### 12.1 F0 — Foundations
@@ -7290,7 +7520,80 @@ of a risk: a criterion is a mitigation, and a §11.1 item is an accepted risk.
 | THM-02 | **D** (review). `docs/security/THREAT_MODEL.md` has the data inventory between the lines `<!-- thm-data:begin -->` and `<!-- thm-data:end -->`. <ul><li>The columns are, in this order: `ID`, `Place`, `Content`, `Redaction`, `Retention`, `Deletion`, `References`.</li><li>The row IDs are `D-01`, `D-02` and so on.</li><li>The table has one row for each place where captured data, or data that mimic derives from it, can exist: <ul><li>the memory of the sidecar;</li><li>the admin routes `/discovery` and `/egress` of the sidecar;</li><li>the `emptyDir` `mimic-trust` of the pod (`/mimic`);</li><li>a push or a pull in flight;</li><li>the memory of the controller;</li><li>the data keys of a deployment in Valkey;</li><li>the bookkeeping keys and the indexes in Valkey;</li><li>the load-test keys in Valkey;</li><li>the generator pod of a load test;</li><li>the files of Valkey on its volume (AOF and `dump.rdb`);</li><li>a backup;</li><li>the read API and the UI;</li><li>the logs;</li><li>the metrics and the bundled Prometheus;</li><li>the Kubernetes objects that mimic writes.</li></ul></li><li>`Retention` gives the event or the time that ends the data, and the variable that sets it. The row of the data keys gives the retention in mock of #609 (MRT-01, MRT-04).</li><li>`Deletion` gives the action of an operator. If no action exists, the cell starts with `none`, and `References` names a §11.1 item.</li></ul> |
 | THM-03 | **C** (`scripts/check-threat-model.sh`, in the `chart` job of `ci.yml`; the self-test `scripts/test_check_threat_model.sh` runs first in the same job). The script reads `docs/security/THREAT_MODEL.md` and `docs/SPEC.md`, or two files given as arguments. It exits 0 when every row of both tables is valid. Otherwise it exits 1 and writes one line for each invalid row, with the file, the row ID and the cause. A row is invalid when: <ul><li>its number of cells is not the number of columns of its table, or a cell is empty;</li><li>its ID is not unique in its table;</li><li>its `References` cell names no criterion and no §11.1 item;</li><li>it names a criterion ID that has no row in a criteria table of `docs/SPEC.md`;</li><li>it names a §11.1 text that no item of §11.1 holds;</li><li>in the threat table, its `Residual risk` is not `none` and it names no §11.1 item.</li></ul>The script also exits 1 when: <ul><li>a marker line is missing, or a table has no row;</li><li>a line between the markers is blank, has an indent, or does not start and end with `|` (GFM renders such a line as a row, or ends the table);</li><li>the line after the header is not a separator (`|---|`) with the number of columns of the header.</li></ul> The self-test runs the script on fixture files: a valid pair exits 0, and each invalid case above exits 1 with its cause. It runs under gawk and under mawk (the `awk` of the runner). `scripts/ci_plan.py` classifies both scripts as `docs`, so that a change to them runs the `chart` job (`scripts/test_ci_plan.py`). |
 
-### 12.34 FMM — Failure modes and the emergency stop of injection (#614)
+### 12.33 MWC — `MimicWorkload` condition `ModeApplied` (#606)
+
+The spec text is §7.4 "Mode applied", the `deployments/status` rule of §11 and the #606 limits
+of §11.1. Levels are as in §12.2.
+
+#606 adds the status fields `observedGeneration`, `mode.readyReplicas` and `conditions`, one
+printer column, one RBAC rule, one metric and one log line. It adds no `MIMIC_*` variable. Every
+earlier criterion must still pass. INJ-12 and CTL-19 apply to the new rule and to the new
+printer column.
+
+| ID | Criterion |
+|---|---|
+| MWC-01 | **U** (`mimic_core::mock::mode_applied`). The generations are 1, 2 and `i64::MAX`, and the other inputs do not change. For each generation: <ul><li>The output `observedGeneration` equals the generation.</li><li>The `observedGeneration` of the condition equals the generation.</li><li>No other output value changes.</li></ul> |
+| MWC-02 | **U** (`mimic_core::mock::mode_applied`, time passed in). The output follows the table of §7.4 "Mode applied": <ul><li>`otherPods` 1, `pods` 2, `readyReplicas` 2 give `False` `PodsNotFollowing`. `otherPods` 1, `pods` 0, `status.discovery.pods` 1 also give `PodsNotFollowing`.</li><li>`pods` 0, `readyReplicas` 2, `status.discovery.pods` 1 give `False` `NoPulls`.</li><li>`pods` 1, `readyReplicas` 2 give `False` `PodsWithoutSidecar`. `pods` 0, `readyReplicas` 2, `status.discovery.pods` 0 also give `PodsWithoutSidecar`.</li><li>`pods` 2 and 3 with `readyReplicas` 2, and `pods` 0 with `readyReplicas` 0, give `True` `PodsFollowing`.</li><li>Each `message` is the text of its row.</li></ul> For each combination of the three modes and of the counts 0 to 3, exactly one row applies, and the mode does not change the row. `lastTransitionTime`: <ul><li>Without a condition in the cache, it is the time of the pass.</li><li>If the cached condition has the same `status` and another `reason`, it is the cached time.</li><li>If the cached condition has another `status`, it is the time of the pass.</li><li>The format is RFC 3339, UTC, in seconds.</li></ul> |
+| MWC-03 | **E** (kind, `scripts/e2e.sh` section `mwc_03`, its own namespace, cleaned by a trap). The namespace has the label `selected` and Pod Security `privileged`. A Deployment of 2 replicas of the shared app is Ready, without a `MimicWorkload`. Its pod template has a canary literal `env` value. The test creates a `MimicWorkload` with `spec.mode: mock` for it. <ul><li>Within `MIMIC_STATUS_INTERVAL` + 10 s, `ModeApplied` is `False` with reason `PodsWithoutSidecar`. `status.mode.readyReplicas` is 2 and `status.mode.pods` is 0.</li><li>`status.observedGeneration` equals `metadata.generation`. `kubectl get mimicworkload` prints `False` under `Applied`.</li></ul> Then the test does `kubectl rollout restart` and waits for the rollout. <ul><li>Within the pull interval of the e2e + `MIMIC_STATUS_INTERVAL` + 10 s, `ModeApplied` is `True` with reason `PodsFollowing`. `status.mode.pods` is 2. `lastTransitionTime` is later than before.</li><li>After that, the `resourceVersion` of the `MimicWorkload` does not change for 2 status intervals.</li></ul> Then the test sets `spec.mode: discovery`. Within `MIMIC_STATUS_INTERVAL` + 10 s, `status.observedGeneration` equals the new `metadata.generation`. RBAC: `kubectl auth can-i` as the controller service account is `yes` for `get deployments/status`. It is `no` for `list`, `watch`, `patch` and `update` on `deployments/status`. With `mesh.enabled=false`, the ClusterRole of `helm template` has no rule on `deployments` and one rule on `deployments/status` (`scripts/check-chart.sh`). The canary is in no controller log line and in no `MimicWorkload` status. |
+| MWC-04 | **I** (controller status pass, test Valkey, a fake status sink, a fake reader of `deployments/status`). One `MimicWorkload` names a deployment with 2 ready replicas and 2 pods that pull the effective mode. <ul><li>Pass 1 applies `observedGeneration`, `status.mode.readyReplicas` 2 and `ModeApplied` `True`. It writes one INFO `mode applied changed` with `namespace`, `workload`, `deployment`, `mode`, `status` and `reason`.</li><li>Passes 2 and 3, with the applied status in the cache, send no apply and write no line.</li><li>A new `metadata.generation` alone causes one apply. Only the two `observedGeneration` values change. `lastTransitionTime` does not change, and no `mode applied changed` line is written.</li><li>3 ready replicas cause one apply with `False` `PodsWithoutSidecar`, a new `lastTransitionTime` and one line.</li><li>A change from `PodsWithoutSidecar` to `NoPulls` causes one apply and one line, and keeps `lastTransitionTime`.</li><li>A `404` from the reader gives `readyReplicas` 0 and `True`.</li></ul> Read failures: <ul><li>A `403`, and a read that does not answer within 10 s (paused clock), cause no apply for that deployment. Over 3 passes, one WARN `deployment status not read` is written. The other deployment of the test still gets its apply.</li><li>After a successful read, the next failure writes the line again.</li><li>`mimic_status_deployment_reads_total` counts `ok`, `not_found` and `error`.</li></ul> Bounds: two `MimicWorkload`s of one deployment cause one read per pass. With 20 deployments, at most 8 reads are in flight. The `deployments/status` reader of the controller, against a fake API server, returns `readyReplicas` from a Deployment with a canary literal `env` value. The canary is in no log line and in no status. |
+
+### 12.34 MTC — Opaque TCP in mock (#608)
+
+Source: gap analysis #598 (section 2.2, section 5 item 4). The spec text is in:
+- §3: the `mock` row;
+- §7: `spec.mock.tcp` and the effective TCP policy;
+- §7.1: `MIMIC_MOCK_TCP` in the injection patch;
+- §7.3: the `:relayed` key;
+- §7.4: "Relayed destinations";
+- §7.7: `Mimic-Mock-Tcp`, `Mimic-Relayed` and the pull client;
+- §7.9: the pull that a mode change of the view starts;
+- §8: "Mode state", "Opaque TCP in mock", "Relayed connections" and "Switching";
+- §9: `mimic_mock_relayed_total`;
+- §10.3: `MIMIC_MOCK_TCP`;
+- §11.1: the four limits of #608.
+
+Levels are those of §12.2, plus **D** for a documentation and security review. Every earlier
+row must still pass. MCK-14 keeps its text: it runs with the default policy, `relay`.
+
+**Decisions recorded on #608:**
+- **`relay` stays the default** (maintainer, Q2, 2026-12-01). It must be visible: a counter, a
+  log line per destination and the `MimicWorkload` status. `refuse` is an opt-in. Its allow
+  list is `spec.mock.passthrough`.
+- **Opaque traffic goes through the passthrough match** (PM, 2026-12-01). In mock, a `tcp` or
+  `silent` connection that matches a passthrough IP entry counts `passthrough`, not `tunnel`.
+  The network behaviour does not change.
+
+**§3.1 after #617 merges.** The table of #617 changes in these rows:
+- Row 5 (`mock`, passthrough `yes`): add MTC-04 to Criteria. Set Later to `—`.
+- Row 11 (`tcp`, `silent`, `relay`, `relayed`): add MTC-05, MTC-06 and MTC-08. Set Later to
+  `—`.
+- Row 12 (`tcp`, `silent`, `refuse`, `closed`): set Criteria to MTC-02, MTC-03 and MTC-08. Set
+  Later to `—`.
+- The Passthrough column: for `tcp` and `silent`, the key is the original destination IP, and
+  only IP entries match it.
+- The sentence "Until #608, each workload is `relay`" is removed.
+- The paragraph after the table gains: "In row 12, the sidecar never connects a `silent`
+  connection. It closes the connection 30 s after the accept, unless the client sends HTTP or
+  a ClientHello first."
+- The `relayed` state gains: "The sidecar counts, logs and lists each relayed destination (§8
+  "Relayed connections")."
+- TSM-03 gains two cases: `tcp` and `silent` to a passthrough IP entry count
+  `decision="passthrough"`.
+
+| ID | Criterion |
+|---|---|
+| MTC-01 | **U.** Effective TCP policy (§7). <ul><li>Without a `MimicWorkload`, the policy is `relay`.</li><li>If one `MimicWorkload` has `spec.mock.tcp: refuse`, the policy is `refuse`. This is also true when its `spec.mode` is `discovery` and another `MimicWorkload` has `relay`.</li><li>For `refuse`, the injection patch sets `MIMIC_MOCK_TCP=refuse`. For `relay`, the patch does not set it.</li></ul>**I** (sidecar). `MIMIC_MOCK_TCP=drop` and `MIMIC_MOCK_TCP=RELAY` stop the sidecar with exit code 2 before it listens (FND-01). Without the variable, the policy is `relay`. **E.** The CRD accepts `spec.mock.tcp: relay` and `refuse`. It refuses `drop`, `Relay` and `1`. If `spec.mock` is given without `tcp`, the stored object has `spec.mock.tcp: relay`. |
+| MTC-02 | **I** (sidecar in mock, `MIMIC_MOCK_TCP=refuse`, a fake TCP destination). A client sends a PostgreSQL `SSLRequest`. <ul><li>The sidecar closes the client connection within 1 s.</li><li>The destination accepts 0 connections.</li><li>One `connection` line has `result: mock_closed` and `traffic: tcp`.</li><li>`mimic_mock_connections_total{decision="closed"}` is 1.</li><li>`mimic_mock_relayed_total` has no series.</li></ul>Ten such connections to one destination write exactly one INFO `tcp refused in mock` with its `destination`. Connections to 300 different destinations write 256 such lines and one WARN `tcp refuse log limit reached`. |
+| MTC-03 | **I** (sidecar in mock, `MIMIC_MOCK_TCP=refuse`). A client connects to a destination that sends a greeting when it accepts a connection. The client sends no byte. <ul><li>5 s after the accept, the destination has accepted 0 connections.</li><li>The sidecar closes the client connection between 30 s and 31 s after the accept.</li><li>One `connection` line has `result: mock_closed` and `traffic: silent`.</li></ul>A second client sends an HTTP request 2 s after the accept. It gets the answer of the mock (a sample, or `599` with `x-mimic-miss: 1`), and the destination accepts 0 connections. A third client sends non-HTTP bytes 2 s after the accept. The sidecar closes its connection, and the destination accepts 0 connections. |
+| MTC-04 | **I** (sidecar in mock, `MIMIC_MOCK_PASSTHROUGH` holding the IP of the fake destinations). Each check runs with `MIMIC_MOCK_TCP=relay` and again with `refuse`. <ul><li>A client-first non-HTTP stream reaches its destination. The bytes are the same in both directions.</li><li>The sidecar records the stream as a `tcp` tunnel.</li><li>A silent client gets the greeting of a server-first destination. The sidecar connects between 1 s and 1.5 s after the accept.</li><li>`mimic_mock_connections_total{decision="passthrough"}` counts each of these connections, and `decision="tunnel"` counts none.</li><li>Neither connection adds to `mimic_mock_relayed_total`, writes `tcp relayed in mock`, or goes into `Mimic-Relayed`.</li></ul>With only a host entry (`users.test`) in `MIMIC_MOCK_PASSTHROUGH` and `refuse`, a client-first stream to the same IP is closed (MTC-02). |
+| MTC-05 | **I** (sidecar in mock, `MIMIC_MOCK_TCP=relay`, fake sidecar API). Three client-first connections go to port A. One silent connection goes to port B, where the destination speaks first. <ul><li>`mimic_mock_relayed_total{port="<A>"}` is 3 and `{port="<B>"}` is 1.</li><li>`mimic_mock_connections_total{decision="tunnel"}` is 4.</li><li>Exactly two INFO `tcp relayed in mock` lines exist, each with `destination` and `traffic`.</li><li>The next pull sends `Mimic-Relayed` with the two destinations in address order.</li><li>No log line holds a byte that a client sent.</li></ul>Connections to 40 different ports give 32 port series and `port="other"`. The next pull sends the first 8 destinations, then `more`. Connections to 300 different destinations write 256 INFO lines and one WARN `tcp relay log limit reached`. After a switch to `discovery`, a pull sends no `Mimic-Relayed`. After the switch back to mock, the set is empty, and the next relay to port A writes the INFO line again. |
+| MTC-06 | **U.** Relayed status (§7.4) and header check (§7.7). <ul><li>The status function reads `:pulls`, `:relayed`, a window and a time.</li><li>It takes the fields of the pods that `pods` counts in mock. It writes their union in address order, cut to 8.</li><li>`relayedTruncated` is `true` for a union of 9 destinations, and for a field that ends with `more`.</li><li>A field of a pod in `discovery`, out of the window, or unreadable is not used.</li><li>With an effective mode other than `mock`, or an empty union, both fields are absent.</li><li>The check accepts `10.0.0.1:5432,[fd00::1]:6379,more` and gives its canonical form.</li><li>The check refuses 9 destinations, port 0, port 65536, `db:5432`, `more` before a destination, an empty token, a space and 513 bytes.</li></ul>**I** (controller, real Valkey, fake API server). <ul><li>In mock with `refuse`, `200` and `304` carry `Mimic-Mock-Tcp: refuse`. With `relay`, they carry `relay`. In `discovery` and `none`, and on `4xx` and `5xx`, no answer carries it.</li><li>A pull with a valid `Mimic-Relayed` writes its canonical form to `:relayed` `<pod>`, with the expiry of `:pulls`.</li><li>A next pull without the header removes the field.</li><li>A pull with a bad header gets the same answer and `ETag` as without it. The field is removed. One WARN `relayed header refused` is written per deployment.</li><li>After a status pass, `status.mode.relayed` and `relayedTruncated` follow the U rules.</li></ul> |
+| MTC-07 | **I** (sidecar, fake sidecar API). Delivery of the policy (§7.7, §8 "Mode state"). <ul><li>Started with `MIMIC_MODE=mock` and no `MIMIC_MOCK_TCP`, the sidecar relays. A pull answer with `Mimic-Mock-Tcp: refuse` makes it close the next client-first stream (MTC-02), with no restart.</li><li>One `mode changed` line has `tcp: refuse` and `source: pull`. The state file holds `"tcp":"refuse"`.</li><li>An answer in mock without `Mimic-Mock-Tcp` keeps `refuse`. An answer with `Mimic-Mock-Tcp: drop` keeps `refuse` and writes one WARN `mock tcp unknown` per streak.</li><li>A sidecar restarted with the same `/mimic`, no `MIMIC_MOCK_TCP` and a silent controller refuses from its first connection (`source: state`). The destination accepts 0 connections.</li><li>A state file `{"latency_factor":1,"mode":"mock"}` with `MIMIC_MOCK_TCP=refuse` gives `refuse`.</li><li>With `MIMIC_EGRESS_PULL_INTERVAL=1h`, a mesh view that changes the mode makes the sidecar send an egress pull within 1 s.</li></ul> |
+| MTC-08 | **I** (sidecar, the mode and the policy changed as a pull does). <ul><li>In `discovery`, tunnel A goes to a client-first echo destination. Tunnel P goes to a passthrough IP entry.</li><li>After a switch to mock with `refuse`, the sidecar closes A within 1 s with `result: mock_closed`. P still echoes.</li><li>The same test with `relay`: A still echoes. `mimic_mock_relayed_total` counts A once, one INFO `tcp relayed in mock` names it, and the next pull sends it in `Mimic-Relayed`.</li><li>In mock with `relay`, a pull answer with `Mimic-Mock-Tcp: refuse` makes the sidecar close each relayed tunnel within 1 s. P still echoes.</li><li>A pull answer back to `relay` closes nothing. The next client-first stream is relayed.</li></ul> |
+| MTC-09 | **E** (kind, `scripts/e2e.sh` section `mtc_09`). A Python TCP echo Service `db` (client-first) and the e2e client Deployment are in an injected namespace. The client's `MimicWorkload` has `spec.mode: mock`. <ul><li>With the default policy, the client's connection to `db` echoes. Within two pull intervals plus one status interval, `status.mode.relayed` holds `<ClusterIP of db>:<port>`. The sidecar wrote one `tcp relayed in mock`, and its `/metrics` has `mimic_mock_relayed_total` for the port.</li><li>After `spec.mock.tcp: refuse`, with no restart, a new connection fails within two pull intervals. The `db` server logs no new connection. The sidecar writes `tcp refused in mock`.</li><li>After the ClusterIP of `db` is added to `spec.mock.passthrough` and a rollout restart, the connection echoes again. `mimic_mock_connections_total{decision="passthrough"}` counts it. `status.mode.relayed` becomes absent within one window.</li><li>The CRD refuses `spec.mock.tcp: drop`.</li></ul> |
+| MTC-10 | **D** (review, recorded on #608). <ul><li>`docs/wiki/Mock-mode.md` has an "Opaque TCP" section: the two policies, the default, the allow list with IP entries, how to read `status.mode.relayed`, the counter and the log lines, and the limits of §11.1.</li><li>`CHANGELOG.md` *Unreleased* names `spec.mock.tcp`, `MIMIC_MOCK_TCP`, `mimic_mock_relayed_total`, `status.mode.relayed`, and the change of `tunnel` to `passthrough` for opaque traffic to a passthrough IP entry.</li><li>A `security-auditor` pass runs before the merge of each step that changes destination selection (steps 3, 4 and 5 on #608) or adds the header parser (step 2).</li><li>§3.1 holds the rows of the note above after #617 merges.</li></ul> |
+
+### 12.35 FMM — Failure modes and the emergency stop of injection (#614)
 
 The spec text is §11.2, the #614 items of §11.1 and the item "Emergency stop" of §7.1. Levels
 are as in §12.2, plus **D** (documentation review).

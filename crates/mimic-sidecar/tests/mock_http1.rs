@@ -477,6 +477,7 @@ async fn mck_11_discovery_mode_still_forwards() {
         .observe(Announced {
             mode: Ok(Mode::Discovery),
             factor: None,
+            tcp: None,
         })
         .await;
     // The destination accepts and closes: the sidecar connected, the mock did not answer.
@@ -577,6 +578,7 @@ async fn flip(rig: &Rig) {
             .observe(Announced {
                 mode: Ok(mode),
                 factor: None,
+                tcp: None,
             })
             .await;
     }

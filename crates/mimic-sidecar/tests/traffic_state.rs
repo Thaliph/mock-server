@@ -4,7 +4,7 @@
 //! counters and the connections that the destination accepted. The state seen must be the one
 //! that `state` gives for the inputs.
 //!
-//! Not driven here: rows 1 to 3 (INJ-14, INJ-15), row 8 and row 12 (#607, #608), the miss
+//! Not driven here: rows 1 to 3 (INJ-14, INJ-15), row 8 (#607), the miss
 //! reason `overload`, the TLS reasons `upstream_untrusted` and `client_cert_requested`
 //! (TLS-18, TLS-19), and `tls-http` or `tls-other` behind a passthrough entry (the sidecar
 //! passes the ClientHello through before it can tell them from `tls-passed`).
@@ -314,7 +314,7 @@ fn outbound(mode: Mode, passthrough: bool, mesh: bool, traffic: Traffic) -> Outb
         mode,
         passthrough,
         mesh,
-        // Until #607 each workload is lenient, until #608 each is relay (spec §3.1).
+        // Until #607 each workload is lenient (spec §3.1).
         matching: MatchPolicy::Lenient,
         tcp: TcpPolicy::Relay,
         traffic,
@@ -325,6 +325,7 @@ fn options(o: &Outbound, passthrough: &'static str, dest: Dest) -> Options {
     Options {
         mode: Some(o.mode),
         passthrough: if o.passthrough { passthrough } else { "" },
+        tcp: Some(o.tcp),
         dest,
         ..Options::default()
     }
@@ -923,8 +924,19 @@ async fn drive_tcp(o: &Outbound) -> Seen {
             reply: b"S",
         }
     };
-    // The destination is 127.0.0.1: an IP entry matches it.
-    let rig = rig_with(set(), 100, 1024, None, options(o, "127.0.0.1", dest)).await;
+    // The destination is 127.0.0.1: an IP entry matches it. A refused silent client is closed
+    // at the stall of its first bytes (30 s by default): a short one keeps the test fast.
+    let rig = rig_with(
+        set(),
+        100,
+        1024,
+        None,
+        Options {
+            stall: Some(Duration::from_secs(2)),
+            ..options(o, "127.0.0.1", dest)
+        },
+    )
+    .await;
     let mut tcp = TcpStream::connect(rig.addr).await.unwrap();
     let mut got = Vec::new();
     let wire = if silent {
@@ -947,13 +959,22 @@ async fn drive_tcp(o: &Outbound) -> Seen {
 async fn tsm_03_tcp_and_silent_rows_agree_with_the_state_function() {
     let mut states = BTreeSet::new();
     for traffic in [Traffic::Tcp, Traffic::Silent] {
-        // Not driven: `mock` with a passthrough IP entry (row 5). The connection reaches the
-        // destination as in `discovery`, but the sidecar counts it as `tunnel`, not
-        // `passthrough` (#608 decides whether the code or the spec changes).
-        for mode in [Mode::None, Mode::Discovery, Mode::Mock] {
-            let o = outbound(mode, false, false, traffic);
+        for (mode, passthrough, tcp) in [
+            (Mode::None, false, TcpPolicy::Relay),
+            (Mode::Discovery, false, TcpPolicy::Relay),
+            // Row 5: a passthrough IP entry in `mock` is live with either policy (#608).
+            (Mode::Mock, true, TcpPolicy::Relay),
+            (Mode::Mock, true, TcpPolicy::Refuse),
+            // Row 11, then row 12 (#608).
+            (Mode::Mock, false, TcpPolicy::Relay),
+            (Mode::Mock, false, TcpPolicy::Refuse),
+        ] {
+            let o = Outbound {
+                tcp,
+                ..outbound(mode, passthrough, false, traffic)
+            };
             agree(&o, &drive_tcp(&o).await, &mut states).await;
         }
     }
-    assert_eq!(states, BTreeSet::from(["live", "relayed"]));
+    assert_eq!(states, BTreeSet::from(["live", "relayed", "closed"]));
 }

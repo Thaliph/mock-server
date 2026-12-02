@@ -18,6 +18,7 @@ use axum::http::HeaderName;
 use axum::http::HeaderValue;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use mimic_core::discovery::egress::{EgressSet, composite_hex, etag, matches_etag};
+use mimic_core::mock::Relayed;
 use prometheus_client::metrics::gauge::Gauge;
 use tokio::sync::{Semaphore, watch};
 
@@ -450,15 +451,19 @@ fn refuse(denied: Denied, caller: &mut Caller) -> Refusal {
 
 const MODE: HeaderName = HeaderName::from_static("mimic-mode");
 const LATENCY_FACTOR: HeaderName = HeaderName::from_static("mimic-latency-factor");
+const MOCK_TCP: HeaderName = HeaderName::from_static("mimic-mock-tcp");
+const RELAYED: HeaderName = HeaderName::from_static("mimic-relayed");
 
-/// Adds the deployment's effective mode (spec §7.7): outside the `ETag` and the projection.
+/// Adds the deployment's effective mode (spec §7.7): outside the `ETag` and the projection. In
+/// mock, also the latency factor and the TCP policy (#608).
 fn with_mode(mut response: Response, mode: &Effective) -> Response {
     let headers = response.headers_mut();
     headers.insert(MODE, HeaderValue::from_static(mode.mode().as_str()));
-    if mode.mock
-        && let Ok(factor) = HeaderValue::from_str(&mode.factor_text())
-    {
-        headers.insert(LATENCY_FACTOR, factor);
+    if mode.mock {
+        if let Ok(factor) = HeaderValue::from_str(&mode.factor_text()) {
+            headers.insert(LATENCY_FACTOR, factor);
+        }
+        headers.insert(MOCK_TCP, HeaderValue::from_static(mode.tcp.as_str()));
     }
     response
 }
@@ -624,7 +629,7 @@ impl SidecarApi {
         let reason = outcome.as_ref().err().and_then(|r| r.reason);
         self.record(ENDPOINT, &caller, result, reason);
         let mode = match &outcome {
-            Ok(_) => Some(self.pulled(&caller)),
+            Ok(_) => Some(self.pulled(&caller, headers)),
             Err(_) => None,
         };
         let response = match outcome {
@@ -652,8 +657,8 @@ impl SidecarApi {
     }
 
     /// The mode a `200` or `304` carries, read when the answer is written, and noted in
-    /// `:pulls`.
-    fn pulled(&self, caller: &Caller) -> Effective {
+    /// `:pulls`, with the checked `Mimic-Relayed` of the pull in `:relayed`.
+    fn pulled(&self, caller: &Caller, headers: &HeaderMap) -> Effective {
         let mode = self
             .workloads
             .effective(&caller.namespace, &caller.deployment);
@@ -662,8 +667,33 @@ impl SidecarApi {
             &caller.deployment,
             &caller.pod,
             mode.mode().as_str(),
+            self.relayed(caller, headers),
         );
         mode
+    }
+
+    /// The `Mimic-Relayed` of a pull in canonical form, when it is exactly one value that passes
+    /// the check (spec §7.7, #608). Any other value is ignored, with one WARN per deployment; it
+    /// never changes the answer.
+    fn relayed(&self, caller: &Caller, headers: &HeaderMap) -> Option<String> {
+        let mut values = headers.get_all(RELAYED).iter();
+        let first = values.next()?;
+        let checked = match values.next() {
+            None => first.to_str().ok().and_then(Relayed::parse),
+            Some(_) => None,
+        };
+        if checked.is_none()
+            && self
+                .egress_logged
+                .first(&caller.namespace, &caller.deployment, "relayed")
+        {
+            tracing::warn!(
+                namespace = caller.namespace,
+                deployment = caller.deployment,
+                "relayed header refused"
+            );
+        }
+        checked.map(|checked| checked.canonical())
     }
 
     async fn authorize_and_answer(

@@ -113,6 +113,8 @@ pub struct Connection {
     pub upstream: Option<SocketAddr>,
     /// The connects it took (spec §7.9 "Retries").
     pub attempts: Option<u32>,
+    /// A connection that the TCP policy closed in mock (spec §8, #608): `tcp` or `silent`.
+    pub traffic: Option<&'static str>,
 }
 
 fn millis(d: Duration) -> u64 {
@@ -183,6 +185,7 @@ pub fn connection(c: &Connection) {
         backend = c.backend.as_deref(),
         upstream = c.upstream.map(|a| a.to_string()).as_deref(),
         attempts = c.attempts,
+        traffic = c.traffic,
         "connection"
     );
 }

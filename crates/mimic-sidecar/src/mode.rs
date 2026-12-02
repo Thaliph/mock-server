@@ -1,7 +1,8 @@
 //! The mode state of the sidecar (spec §3, §8 "Mode state"): `none`, `discovery` or `mock`, with the
-//! latency factor. It starts from the state file of the pod, else from `MIMIC_MODE`, and
-//! follows the `Mimic-Mode` and `Mimic-Latency-Factor` headers of the egress pulls (§7.7). The
-//! mock (`crate::mock`) reads it when an outbound connection begins.
+//! latency factor and the TCP policy (#608). It starts from the state file of the pod, else from
+//! `MIMIC_MODE` and `MIMIC_MOCK_TCP`, and follows the `Mimic-Mode`, `Mimic-Latency-Factor` and
+//! `Mimic-Mock-Tcp` headers of the egress pulls (§7.7). The mock (`crate::mock`) reads it when an
+//! outbound connection begins.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use mimic_core::Mode;
 use mimic_core::mock::{
-    DEFAULT_FACTOR, factor_number, parse_factor, parse_factor_header, parse_mode_header,
+    DEFAULT_FACTOR, TcpPolicy, factor_number, parse_factor, parse_factor_header, parse_mode_header,
+    parse_tcp_header,
 };
 use mimic_core::proxy::tls::Exclusions;
 use mimic_runtime::config::{ConfigError, Env};
@@ -20,10 +22,13 @@ use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 
+use crate::tcp_log::TcpLog;
+
 const MODE_VAR: &str = "MIMIC_MODE";
 const FACTOR_VAR: &str = "MIMIC_MOCK_LATENCY_FACTOR";
 const PASSTHROUGH_VAR: &str = "MIMIC_MOCK_PASSTHROUGH";
 const MAX_PENDING_VAR: &str = "MIMIC_MOCK_MAX_PENDING";
+const TCP_VAR: &str = "MIMIC_MOCK_TCP";
 const MAX_PENDING_RANGE: std::ops::RangeInclusive<usize> = 1..=65_536;
 /// Mocked requests pending at once unless `MIMIC_MOCK_MAX_PENDING` says otherwise.
 pub const DEFAULT_MAX_PENDING: usize = 1024;
@@ -44,6 +49,8 @@ pub struct ModeConfig {
     pub passthrough: Exclusions,
     /// Mocked requests pending at once (spec §8 "Bounds").
     pub max_pending: usize,
+    /// The TCP policy until a pull says otherwise (spec §8 "Opaque TCP in mock", #608).
+    pub tcp: TcpPolicy,
     /// `<MIMIC_TRUST_DIR>/state/mode`.
     pub state_file: PathBuf,
 }
@@ -81,11 +88,18 @@ impl ModeConfig {
                     )
                 })?,
         };
+        let tcp = match env.optional(TCP_VAR) {
+            None => TcpPolicy::Relay,
+            Some(value) => value
+                .parse()
+                .map_err(|reason| ConfigError::invalid(TCP_VAR, value, reason))?,
+        };
         Ok(ModeConfig {
             mode,
             factor,
             passthrough,
             max_pending,
+            tcp,
             state_file: trust_dir.join("state").join("mode"),
         })
     }
@@ -98,6 +112,7 @@ impl Default for ModeConfig {
             factor: DEFAULT_FACTOR,
             passthrough: Exclusions::default(),
             max_pending: DEFAULT_MAX_PENDING,
+            tcp: TcpPolicy::Relay,
             state_file: PathBuf::new(),
         }
     }
@@ -109,6 +124,8 @@ pub struct Announced {
     /// `Err` holds the value as received (cut), empty when the header is absent.
     pub mode: Result<Mode, String>,
     pub factor: Option<u32>,
+    /// `Mimic-Mock-Tcp` (#608): `None` when absent, `Err` with the value (cut) when invalid.
+    pub tcp: Option<Result<TcpPolicy, String>>,
 }
 
 impl Announced {
@@ -123,9 +140,12 @@ impl Announced {
         };
         let modes = values("mimic-mode");
         let mode = parse_mode_header(&modes).ok_or_else(|| cut(&modes.join(",")));
+        let tcp = values("mimic-mock-tcp");
         Announced {
             mode,
             factor: parse_factor_header(&values("mimic-latency-factor")),
+            tcp: (!tcp.is_empty())
+                .then(|| parse_tcp_header(&tcp).ok_or_else(|| cut(&tcp.join(",")))),
         }
     }
 }
@@ -172,8 +192,11 @@ const MODES: [Mode; 3] = [Mode::None, Mode::Discovery, Mode::Mock];
 struct Current {
     mode: Mode,
     factor: u32,
+    tcp: TcpPolicy,
     /// Answers without a valid mode are under way: their warning is written.
     unknown: bool,
+    /// Answers in mock with an invalid `Mimic-Mock-Tcp` are under way: their warning is written.
+    tcp_unknown: bool,
     /// The last write of the state file failed: its warning is written.
     unsaved: bool,
 }
@@ -192,8 +215,13 @@ struct Inner {
     switches: Family<ToLabel, Counter>,
     /// Counts the changes of mode: a period of the miss log (spec §8) is one value.
     epoch: AtomicU64,
-    /// The mode, for the connections that wait for a change of it (spec §8 "Switching").
-    watch: tokio::sync::watch::Sender<Mode>,
+    /// The mode and the TCP policy, for the connections that wait for a change of them (spec §8
+    /// "Switching").
+    watch: tokio::sync::watch::Sender<(Mode, TcpPolicy)>,
+    /// Set when a view changed the mode: the pull client pulls at once (spec §7.9, #608).
+    pull_now: tokio::sync::Notify,
+    /// What is logged of opaque TCP in mock (#608).
+    tcp_log: TcpLog,
 }
 
 /// The mode and latency factor of the sidecar, shared between the pull client and its readers.
@@ -213,7 +241,9 @@ impl ModeState {
             current: Mutex::new(Current {
                 mode: config.mode,
                 factor: config.factor,
+                tcp: config.tcp,
                 unknown: false,
+                tcp_unknown: false,
                 unsaved: false,
             }),
             state_file: config.state_file.clone(),
@@ -223,7 +253,9 @@ impl ModeState {
             factor_gauge: Gauge::default(),
             switches: Family::default(),
             epoch: AtomicU64::new(0),
-            watch: tokio::sync::watch::Sender::new(config.mode),
+            watch: tokio::sync::watch::Sender::new((config.mode, config.tcp)),
+            pull_now: tokio::sync::Notify::new(),
+            tcp_log: TcpLog::default(),
         }))
     }
 
@@ -253,6 +285,7 @@ impl ModeState {
             "Mode changes applied, by the mode taken",
             state.0.switches.clone(),
         );
+        state.0.tcp_log.register(metrics);
         metrics.registry_mut().register(
             "mock_latency_factor",
             "Latency factor held (it applies in mock mode only)",
@@ -265,9 +298,11 @@ impl ModeState {
                 .await
                 .unwrap_or_else(|_| Err("read task failed".to_string()));
             match read {
-                Ok(Some((mode, factor))) => {
+                Ok(Some((mode, factor, tcp))) => {
                     let mut current = state.current();
                     (current.mode, current.factor) = (mode, factor);
+                    // A file written before #608 has no policy: `MIMIC_MOCK_TCP` gives it.
+                    current.tcp = tcp.unwrap_or(config.tcp);
                     source = Source::State;
                 }
                 Ok(None) => {}
@@ -277,9 +312,10 @@ impl ModeState {
             }
         }
         let (mode, factor) = state.get();
-        state.0.watch.send_replace(mode);
+        let tcp = state.tcp();
+        state.0.watch.send_replace((mode, tcp));
         state.publish(mode, factor);
-        changed(mode, None, factor, source);
+        changed(mode, None, factor, tcp, source);
         state
     }
 
@@ -331,13 +367,69 @@ impl ModeState {
     pub async fn reaches(&self, mode: Mode) {
         let mut watch = self.0.watch.subscribe();
         // The sender lives as long as `self`.
-        let _ = watch.wait_for(|current| *current == mode).await;
+        let _ = watch.wait_for(|current| current.0 == mode).await;
     }
 
     /// Resolves once the mode is not `mode` (at once when it already is not).
     pub async fn leaves(&self, mode: Mode) {
         let mut watch = self.0.watch.subscribe();
-        let _ = watch.wait_for(|current| *current != mode).await;
+        let _ = watch.wait_for(|current| current.0 != mode).await;
+    }
+
+    /// Asks the pull client for a pull at once; a pull in flight ends first (spec §7.9).
+    pub fn request_pull(&self) {
+        self.0.pull_now.notify_one();
+    }
+
+    /// Resolves when a pull was asked for since the last time it resolved.
+    pub async fn pull_requested(&self) {
+        self.0.pull_now.notified().await;
+    }
+
+    /// The `Mimic-Relayed` of the next pull (spec §7.7): `None` outside mock or with an empty
+    /// relayed set.
+    pub fn relayed_header(&self) -> Option<String> {
+        if self.mode() != Mode::Mock {
+            return None;
+        }
+        self.0.tcp_log.header(self.epoch())
+    }
+
+    /// A relayed connection to `dst` (spec §8 "Relayed connections"), in the current mode
+    /// period; returns that period.
+    pub fn relayed(&self, dst: std::net::SocketAddr, traffic: &'static str) -> u64 {
+        let epoch = self.epoch();
+        self.0.tcp_log.relayed(epoch, dst, traffic);
+        epoch
+    }
+
+    /// Resolves with the period once the mode is `mock` with `relay`, or with `None` once it
+    /// is `mock` with `refuse` (at once when it already is either).
+    pub async fn in_mock(&self) -> Option<u64> {
+        let mut watch = self.0.watch.subscribe();
+        let policy = watch
+            .wait_for(|current| current.0 == Mode::Mock)
+            .await
+            .map_or(TcpPolicy::Refuse, |current| current.1);
+        (policy == TcpPolicy::Relay).then(|| self.epoch())
+    }
+
+    /// Resolves once the state is no longer `mock` with `relay`.
+    pub async fn leaves_relay(&self) {
+        let mut watch = self.0.watch.subscribe();
+        let _ = watch
+            .wait_for(|current| *current != (Mode::Mock, TcpPolicy::Relay))
+            .await;
+    }
+
+    /// What is logged of opaque TCP in mock.
+    pub fn tcp_log(&self) -> &TcpLog {
+        &self.0.tcp_log
+    }
+
+    /// The TCP policy held (spec §8 "Opaque TCP in mock").
+    pub fn tcp(&self) -> TcpPolicy {
+        self.current().tcp
     }
 
     /// The latency factor in hundredths.
@@ -346,7 +438,8 @@ impl ModeState {
     }
 
     /// Applies the mode of a `200` or `304`. An answer without a valid `Mimic-Mode` keeps
-    /// the current one (one warning per streak of them).
+    /// the current one (one warning per streak of them). In mock, a valid `Mimic-Mock-Tcp`
+    /// gives the policy; an absent or invalid one keeps it (one warning per streak, #608).
     pub async fn observe(&self, announced: Announced) {
         let mode = match announced.mode {
             Ok(mode) => mode,
@@ -359,25 +452,44 @@ impl ModeState {
                 return;
             }
         };
-        let (previous, previous_factor) = {
+        let (previous, previous_factor, previous_tcp) = {
             let mut current = self.current();
             current.unknown = false;
-            (current.mode, current.factor)
+            (current.mode, current.factor, current.tcp)
         };
         let factor = announced.factor.unwrap_or(previous_factor);
-        if (mode, factor) == (previous, previous_factor) {
+        let tcp = match announced.tcp {
+            Some(Ok(tcp)) if mode == Mode::Mock => {
+                self.current().tcp_unknown = false;
+                tcp
+            }
+            Some(Err(value)) if mode == Mode::Mock => {
+                let mut current = self.current();
+                if !std::mem::replace(&mut current.tcp_unknown, true) {
+                    drop(current);
+                    tracing::warn!(target: "mock", value, "mock tcp unknown");
+                }
+                previous_tcp
+            }
+            None if mode == Mode::Mock => {
+                self.current().tcp_unknown = false;
+                previous_tcp
+            }
+            _ => previous_tcp,
+        };
+        if (mode, factor, tcp) == (previous, previous_factor, previous_tcp) {
             return;
         }
         // Saved before it is applied, so that a restart never resumes an older mode.
-        self.save(mode, factor).await;
+        self.save(mode, factor, tcp).await;
         {
             let mut current = self.current();
-            (current.mode, current.factor) = (mode, factor);
+            (current.mode, current.factor, current.tcp) = (mode, factor, tcp);
             if mode != previous {
                 self.0.epoch.fetch_add(1, Ordering::AcqRel);
             }
         }
-        self.0.watch.send_replace(mode);
+        self.0.watch.send_replace((mode, tcp));
         self.publish(mode, factor);
         // Counted when applied, whether or not the state file was written (spec §9).
         if mode != previous {
@@ -386,14 +498,14 @@ impl ModeState {
                 .get_or_create(&ToLabel { to: mode.as_str() })
                 .inc();
         }
-        changed(mode, Some(previous), factor, Source::Pull);
+        changed(mode, Some(previous), factor, tcp, Source::Pull);
     }
 
     /// Writes the state file through a temporary file and a rename. A failure is one warning
     /// per streak and changes nothing else.
-    async fn save(&self, mode: Mode, factor: u32) {
+    async fn save(&self, mode: Mode, factor: u32, tcp: TcpPolicy) {
         let path = self.0.state_file.clone();
-        let failure = tokio::task::spawn_blocking(move || write_state(&path, mode, factor))
+        let failure = tokio::task::spawn_blocking(move || write_state(&path, mode, factor, tcp))
             .await
             .unwrap_or_else(|_| Err("write task failed".to_string()))
             .err();
@@ -410,19 +522,21 @@ impl ModeState {
     }
 }
 
-fn changed(mode: Mode, previous: Option<Mode>, factor: u32, source: Source) {
+fn changed(mode: Mode, previous: Option<Mode>, factor: u32, tcp: TcpPolicy, source: Source) {
     tracing::info!(
         target: "mock",
         mode = mode.as_str(),
         previous = previous.map(Mode::as_str),
         latency_factor = f64::from(factor) / 100.0,
+        tcp = tcp.as_str(),
         source = source.as_str(),
         "mode changed"
     );
 }
 
-/// The saved mode, `None` without a file.
-fn read_state(path: &Path) -> Result<Option<(Mode, u32)>, String> {
+/// The saved mode, factor and policy (absent from a file written before #608), `None` without
+/// a file.
+fn read_state(path: &Path) -> Result<Option<(Mode, u32, Option<TcpPolicy>)>, String> {
     // A FIFO or a device would block the open or the read: only a regular file is read.
     match std::fs::metadata(path) {
         Ok(meta) if meta.is_file() => {}
@@ -450,18 +564,31 @@ fn read_state(path: &Path) -> Result<Option<(Mode, u32)>, String> {
         .filter(|f| f.is_number())
         .and_then(|f| parse_factor(&f.to_string()))
         .ok_or("invalid latency_factor")?;
-    Ok(Some((mode, factor)))
+    let tcp = match value.get("tcp") {
+        None => None,
+        Some(tcp) => Some(
+            tcp.as_str()
+                .and_then(|t| t.parse::<TcpPolicy>().ok())
+                .ok_or("invalid tcp")?,
+        ),
+    };
+    Ok(Some((mode, factor, tcp)))
 }
 
-fn write_state(path: &Path, mode: Mode, factor: u32) -> Result<(), String> {
+fn write_state(path: &Path, mode: Mode, factor: u32, tcp: TcpPolicy) -> Result<(), String> {
     let error = |what: &str, e: std::io::Error| format!("{what}: {}", e.kind());
     let dir = path.parent().ok_or("no directory")?;
     std::fs::create_dir_all(dir).map_err(|e| error("create directory", e))?;
-    let text = serde_json::json!({
+    let mut state = serde_json::json!({
         "latency_factor": factor_number(factor),
         "mode": mode.as_str(),
-    })
-    .to_string();
+    });
+    // `relay` is left out, so that the file stays the one MCK-10 reads: a file without `tcp`
+    // takes `MIMIC_MOCK_TCP`, which can only make a restart refuse, never relay (#608).
+    if tcp == TcpPolicy::Refuse {
+        state["tcp"] = serde_json::Value::from(tcp.as_str());
+    }
+    let text = state.to_string();
     let temporary = dir.join("mode.tmp");
     std::fs::write(&temporary, text).map_err(|e| error("write", e))?;
     std::fs::rename(&temporary, path).map_err(|e| error("rename", e))
