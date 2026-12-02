@@ -1,0 +1,161 @@
+//! A fake sidecar API over TLS that answers each egress pull `304` with scripted `Mimic-Mode`
+//! and `Mimic-Mock-Tcp` headers, and records the `Mimic-Relayed` of each pull (#608).
+#![allow(dead_code)]
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::service::service_fn;
+use hyper::{Request, Response};
+use hyper_util::rt::TokioIo;
+use mimic_runtime::metrics::Metrics;
+use mimic_sidecar::discovery::Target;
+use mimic_sidecar::egress::{EgressConfig, EgressMetrics, Puller, Snapshot};
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose, SanType,
+};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+/// The `Mimic-Mode` and `Mimic-Mock-Tcp` of one `304` of the fake egress API.
+pub type Headers = (&'static str, Option<&'static str>);
+
+/// Each egress request seen: when, and its `Mimic-Relayed` values.
+pub struct EgressApi {
+    pub addr: SocketAddr,
+    pub ca_pem: String,
+    pub seen: Arc<Mutex<Vec<(Instant, Vec<String>)>>>,
+}
+
+fn tls_config() -> (ServerConfig, String) {
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    params.distinguished_name = DistinguishedName::new();
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "controller ca".to_string());
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_pem = params.self_signed(&ca_key).unwrap().pem();
+    let ca = Issuer::new(params, ca_key);
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::default();
+    params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
+    let cert = params.signed_by(&key, &ca).unwrap();
+    let config = ServerConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![CertificateDer::from(cert.der().to_vec())],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+    )
+    .unwrap();
+    (config, ca_pem)
+}
+
+/// Answers each egress pull `304` with the next headers of `script`, then `fallback`.
+pub async fn egress_api(script: Vec<Headers>, fallback: Headers) -> EgressApi {
+    let (config, ca_pem) = tls_config();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let script: Arc<Mutex<VecDeque<Headers>>> = Arc::new(Mutex::new(script.into()));
+    let seen: Arc<Mutex<Vec<(Instant, Vec<String>)>>> = Arc::default();
+    let seen_in = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let (acceptor, script, seen) = (acceptor.clone(), script.clone(), seen_in.clone());
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let (script, seen) = (script.clone(), seen.clone());
+                    async move {
+                        let relayed = request
+                            .headers()
+                            .get_all("mimic-relayed")
+                            .iter()
+                            .map(|v| v.to_str().unwrap_or("").to_string())
+                            .collect();
+                        seen.lock().unwrap().push((Instant::now(), relayed));
+                        let (mode, tcp) = script.lock().unwrap().pop_front().unwrap_or(fallback);
+                        let mut response = Response::builder()
+                            .status(304)
+                            .header("etag", "\"1-aa\"")
+                            .header("mimic-mode", mode);
+                        if let Some(tcp) = tcp {
+                            response = response.header("mimic-mock-tcp", tcp);
+                        }
+                        let body = Full::new(Bytes::new()).map_err(|e| match e {}).boxed();
+                        Ok::<_, std::convert::Infallible>(response.body(body).unwrap())
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            });
+        }
+    });
+    EgressApi { addr, ca_pem, seen }
+}
+
+impl EgressApi {
+    pub fn count(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+}
+
+pub fn target(url: SocketAddr, ca: &str, dir: &Path) -> Target {
+    let token = dir.join("token");
+    std::fs::write(&token, "token").unwrap();
+    Target {
+        url: format!("https://{url}"),
+        ca: ca.to_string(),
+        token_file: token,
+        workload: "pay".into(),
+    }
+}
+
+/// Starts the pull client of `snapshot` against `api`, pulling every `interval`.
+pub fn start_puller(api: &EgressApi, dir: &Path, snapshot: Snapshot, interval: Duration) {
+    let config = EgressConfig {
+        interval,
+        max_bytes: 4 << 20,
+        timeout: Duration::from_secs(5),
+        target: Some(target(api.addr, &api.ca_pem, dir)),
+    };
+    let mut metrics = Metrics::new("sidecar", "test");
+    let egress = EgressMetrics::default();
+    egress.register(&mut metrics);
+    let puller = Puller::new(config, egress, snapshot)
+        .unwrap()
+        .expect("a target");
+    tokio::spawn(puller.run(std::future::pending()));
+}
+
+impl EgressApi {
+    /// The `Mimic-Relayed` values of each pull so far.
+    pub fn relayed(&self) -> Vec<Vec<String>> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, r)| r.clone())
+            .collect()
+    }
+}

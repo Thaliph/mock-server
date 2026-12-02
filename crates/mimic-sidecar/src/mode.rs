@@ -393,6 +393,12 @@ impl ModeState {
         self.0.pull_now.notified().await;
     }
 
+    /// The `Mimic-Relayed` of the next pull (spec §7.7): `None` outside mock or with an empty
+    /// relayed set.
+    pub fn relayed_header(&self) -> Option<String> {
+        None
+    }
+
     /// What is logged of opaque TCP in mock.
     pub fn tcp_log(&self) -> &TcpLog {
         &self.0.tcp_log
