@@ -124,7 +124,11 @@ impl Puller {
         // app sends much traffic (spec §7.7).
         loop {
             let wait = self.pull().await;
-            sleep(wait).await;
+            // A view that changed the mode asks for the policy at once (spec §7.9, #608).
+            tokio::select! {
+                () = sleep(wait) => {}
+                () = self.snapshot.mode().pull_requested() => {}
+            }
         }
     }
 

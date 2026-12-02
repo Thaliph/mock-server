@@ -18,5 +18,6 @@ pub mod opaque;
 pub mod probes;
 pub mod red;
 pub mod refuse;
+pub mod tcp_log;
 pub mod tls;
 pub mod transport;

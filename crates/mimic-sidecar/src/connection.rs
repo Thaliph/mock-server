@@ -8,6 +8,7 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mimic_core::mock::{Opaque, OpaqueAction, opaque as opaque_action};
 use mimic_core::proxy::authority::{http1_request_host, normalise_authority};
 use mimic_core::proxy::tls::{ClientHello, Parsed, Reason, parse_client_hello};
 use mimic_core::proxy::{DETECT_LIMIT, Detection, detect};
@@ -118,7 +119,20 @@ pub(crate) async fn handle(
                 passthrough = true;
                 read = buf;
             }
-            MockFirst::Other(buf) => read = buf,
+            MockFirst::Other(buf) => {
+                let kind = if buf.is_empty() {
+                    Opaque::Silent
+                } else {
+                    Opaque::Tcp
+                };
+                match opaque_action(kind, false, mock.tcp()) {
+                    OpaqueAction::Close => {
+                        refuse_opaque(&shared, mock, dst, started, "tcp", buf.len());
+                        return;
+                    }
+                    _ => read = buf,
+                }
+            }
             MockFirst::Gone => return,
         }
     }
@@ -313,6 +327,32 @@ pub(crate) async fn handle(
         abort.as_mut(),
     )
     .await;
+}
+
+/// A `tcp` or `silent` connection that `refuse` closes (spec §8 "Opaque TCP in mock"): nothing
+/// was connected. Written with its `traffic`, and logged once per destination and mode period.
+fn refuse_opaque(
+    shared: &Arc<Shared>,
+    mock: &Mock,
+    dst: SocketAddr,
+    started: Instant,
+    traffic: &'static str,
+    bytes_in: usize,
+) {
+    let conn = Conn {
+        shared,
+        direction: Direction::Outbound,
+        dst,
+        started,
+        tls: false,
+        sni: None,
+        interception: None,
+        mock: None,
+        balanced: None,
+        counted: false,
+    };
+    conn.mock_closed_as(mock, "tcp", bytes_in as u64, Some(traffic));
+    mock.refused(dst, traffic);
 }
 
 /// The §5 decision for a ClientHello in `buf` sent to `dst`.
@@ -1113,6 +1153,7 @@ impl Conn<'_> {
                 .map(|(backend, ..)| backend.to_string()),
             upstream: self.balanced.as_ref().map(|(_, upstream, _)| *upstream),
             attempts: self.balanced.as_ref().map(|(.., attempts)| *attempts),
+            traffic: None,
         });
     }
 }
@@ -1281,6 +1322,17 @@ impl Conn<'_> {
     /// A connection the mock closes (spec §8): counted and written as a `connection` line with
     /// `result: mock_closed`; nothing was sent to the destination.
     fn mock_closed(&self, mock: &Mock, protocol: &'static str, bytes_in: u64) {
+        self.mock_closed_as(mock, protocol, bytes_in, None);
+    }
+
+    /// The same, with the `traffic` of a connection that the TCP policy closed (#608).
+    fn mock_closed_as(
+        &self,
+        mock: &Mock,
+        protocol: &'static str,
+        bytes_in: u64,
+        traffic: Option<&'static str>,
+    ) {
         mock.connection("closed");
         self.shared
             .proxy()
@@ -1298,6 +1350,7 @@ impl Conn<'_> {
             backend: None,
             upstream: None,
             attempts: None,
+            traffic,
         });
     }
 }

@@ -122,6 +122,7 @@ impl Follower {
                 self.state.save(&view).await;
                 // The mode is applied like a pulled one: saved, then switched (spec §8).
                 if let Ok(mode) = view.mode.parse::<Mode>() {
+                    let before = self.mode.mode();
                     self.mode
                         .observe(Announced {
                             mode: Ok(mode),
@@ -129,6 +130,10 @@ impl Follower {
                             tcp: None,
                         })
                         .await;
+                    // The view has no TCP policy: the egress pull brings it at once (#608).
+                    if self.mode.mode() != before {
+                        self.mode.request_pull();
+                    }
                 }
                 self.succeeded()
             }

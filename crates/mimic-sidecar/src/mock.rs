@@ -8,6 +8,7 @@ use std::convert::Infallible;
 use std::error::Error;
 use std::future::Future;
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -23,7 +24,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use mimic_core::Mode;
 use mimic_core::discovery::redact::{self, Redactor};
-use mimic_core::mock::{self, Miss, Random, SharedBody};
+use mimic_core::mock::{self, Miss, Random, SharedBody, TcpPolicy};
 use mimic_core::proxy::authority::{normalise_authority, target_authority};
 use mimic_core::proxy::http1::CAPTURE_BODY_LIMIT;
 use mimic_core::proxy::tls::Exclusions;
@@ -211,6 +212,17 @@ impl Mock {
     /// Resolves once the mode is not `mock`, at once when it is not.
     pub(crate) async fn left(&self) {
         self.0.snapshot.mode().leaves(Mode::Mock).await;
+    }
+
+    /// The TCP policy held (spec §8 "Opaque TCP in mock").
+    pub(crate) fn tcp(&self) -> TcpPolicy {
+        self.0.snapshot.mode().tcp()
+    }
+
+    /// A connection that `refuse` closed: logged once per destination and mode period.
+    pub(crate) fn refused(&self, dst: SocketAddr, traffic: &'static str) {
+        let mode = self.0.snapshot.mode();
+        mode.tcp_log().refused(mode.epoch(), dst, traffic);
     }
 
     pub(crate) fn connection(&self, decision: &'static str) {
