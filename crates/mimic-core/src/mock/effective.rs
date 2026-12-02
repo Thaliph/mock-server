@@ -3,14 +3,15 @@
 use std::collections::BTreeSet;
 
 use super::latency::format_factor;
+use super::tcp::TcpPolicy;
 use crate::Mode;
 use crate::proxy::tls::MAX_EXCLUDES;
 
 /// The latency factor, in hundredths, of a `MimicWorkload` that sets none: 1.
 pub const DEFAULT_FACTOR: u32 = 100;
 
-/// `spec.mode`, `spec.mock.latencyFactor` and `spec.mock.passthrough` of a `MimicWorkload`
-/// (spec §7).
+/// `spec.mode`, `spec.mock.latencyFactor`, `spec.mock.passthrough` and `spec.mock.tcp` of a
+/// `MimicWorkload` (spec §7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MockSettings {
     /// `spec.mode` is `mock`.
@@ -20,6 +21,8 @@ pub struct MockSettings {
     /// `spec.mock.latencyFactor` in hundredths, rounded half up (0 to 10 000).
     pub factor: u32,
     pub passthrough: Vec<String>,
+    /// `spec.mock.tcp`, whatever `spec.mode` says (#608).
+    pub tcp: TcpPolicy,
 }
 
 impl Default for MockSettings {
@@ -29,6 +32,7 @@ impl Default for MockSettings {
             discovery: false,
             factor: DEFAULT_FACTOR,
             passthrough: Vec::new(),
+            tcp: TcpPolicy::Relay,
         }
     }
 }
@@ -43,6 +47,8 @@ pub struct Effective {
     pub factor: u32,
     /// Sorted, deduplicated, at most [`MAX_EXCLUDES`] entries.
     pub passthrough: Vec<String>,
+    /// The effective TCP policy: `refuse` when any workload says so (#608).
+    pub tcp: TcpPolicy,
 }
 
 impl Effective {
@@ -73,6 +79,7 @@ pub fn effective<'a>(workloads: impl IntoIterator<Item = &'a MockSettings>) -> E
         discovery: false,
         factor: DEFAULT_FACTOR,
         passthrough: Vec::new(),
+        tcp: TcpPolicy::Relay,
     };
     let mut union = BTreeSet::new();
     for settings in workloads {

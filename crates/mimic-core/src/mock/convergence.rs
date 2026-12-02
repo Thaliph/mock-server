@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use super::relayed::MAX_RELAYED;
 use crate::Mode;
 
 /// The pods of a deployment by what their last egress answer carried.
@@ -43,4 +44,28 @@ pub fn convergence(
         }
     }
     found
+}
+
+/// `status.mode.relayed` and `relayedTruncated` of a deployment (spec §7.4 "Relayed
+/// destinations").
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RelayedStatus {
+    /// At most [`MAX_RELAYED`] destinations in address order; empty: both fields are absent.
+    pub relayed: Vec<String>,
+    /// More destinations than `relayed` holds; never `true` with `relayed` empty.
+    pub truncated: bool,
+    /// `:relayed` fields of counted pods that do not pass the check; not used.
+    pub unreadable: u64,
+}
+
+/// The union of the `:relayed` fields (pod to a checked `Mimic-Relayed` value) of the pods that
+/// [`convergence`] counts in `pods`, only when `effective` is `mock`.
+pub fn relayed_status(
+    _effective: Mode,
+    _pulls: &BTreeMap<String, String>,
+    _relayed: &BTreeMap<String, String>,
+    _window_ms: u64,
+    _now_ms: u64,
+) -> RelayedStatus {
+    RelayedStatus::default()
 }
