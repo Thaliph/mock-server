@@ -219,6 +219,16 @@ fn ha_11_the_valkey_variables_are_checked_before_the_controller_listens() {
         ]),
     );
     controller.admin_addr();
+    // An empty master name is the default, as for every variable.
+    let mut defaulted = Process::spawn(
+        BIN,
+        &env(&[
+            sentinels("s1.mimic-valkey:26379"),
+            master(""),
+            ("KUBECONFIG", &kube.kubeconfig),
+        ]),
+    );
+    defaulted.admin_addr();
 }
 
 #[test]
