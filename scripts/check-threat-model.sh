@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# #613, spec §12.NN (THM-03): every row of the threat table and of the data inventory of
+# #613, spec §12.32 (THM-03): every row of the threat table and of the data inventory of
 # docs/security/THREAT_MODEL.md refers to a criterion of docs/SPEC.md or to an item of §11.1.
 #
 #     scripts/check-threat-model.sh [THREAT_MODEL.md SPEC.md]

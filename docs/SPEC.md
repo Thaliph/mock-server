@@ -4878,7 +4878,7 @@ later, above mimic's floor of 1.33 (INJ-17).
 
 ## 11. Security baseline
 
-The threat model and the data inventory are in `docs/security/THREAT_MODEL.md` (#613, §12.NN).
+The threat model and the data inventory are in `docs/security/THREAT_MODEL.md` (#613, §12.32).
 That file adds no requirement. Each of its rows refers to criteria of §12 and to items of §11.1.
 
 - Mesh RBAC (M1, with `mesh.enabled`): `get`/`list`/`watch` on `services`, `endpointslices`,

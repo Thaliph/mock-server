@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# #613, spec §12.NN (THM-03): tests of scripts/check-threat-model.sh on fixture files. Each case writes a
+# #613, spec §12.32 (THM-03): tests of scripts/check-threat-model.sh on fixture files. Each case writes a
 # small threat model and a small spec, runs the check on them, and compares the exit code and the cause.
 # Run from anywhere: bash scripts/test_check_threat_model.sh
 set -euo pipefail
