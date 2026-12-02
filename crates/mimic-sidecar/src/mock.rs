@@ -219,9 +219,32 @@ impl Mock {
         self.0.snapshot.mode().tcp()
     }
 
-    /// Resolves once the mode is `mock` with the policy `refuse`, at once when it is.
-    pub(crate) async fn refuses(&self) {
-        self.0.snapshot.mode().refuses().await;
+    /// Resolves when an open non-HTTP cleartext tunnel to `dst` must close: once the mode is
+    /// `mock` with `refuse`. Each entry into `mock` with `relay` counts it as a relayed
+    /// connection, once per mode period; `counted` is the period it was counted in already
+    /// (spec §8 "Relayed connections" and "Switching").
+    pub(crate) async fn guard_tunnel(
+        &self,
+        dst: SocketAddr,
+        traffic: &'static str,
+        mut counted: Option<u64>,
+    ) {
+        let mode = self.0.snapshot.mode();
+        loop {
+            let Some(epoch) = mode.in_mock().await else {
+                return;
+            };
+            if counted != Some(epoch) {
+                mode.tcp_log().relayed(epoch, dst, traffic);
+                counted = Some(epoch);
+            }
+            mode.leaves_relay().await;
+        }
+    }
+
+    /// A relayed connection to `dst`: counted, kept and logged; returns its mode period.
+    pub(crate) fn relayed(&self, dst: SocketAddr, traffic: &'static str) -> u64 {
+        self.0.snapshot.mode().relayed(dst, traffic)
     }
 
     /// A connection that `refuse` closed: logged once per destination and mode period.

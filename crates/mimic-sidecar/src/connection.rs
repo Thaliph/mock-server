@@ -108,6 +108,8 @@ pub(crate) async fn handle(
     };
     // Whether a passthrough entry makes this connection one of discovery's.
     let mut passthrough = false;
+    // The kind of an opaque connection that mock relays (spec §8 "Opaque TCP in mock").
+    let mut relaying = None;
     if let Some(mock) = &mock {
         match mock_first(&mut client, mock, dst, stall, MOCK_WAIT, abort.as_mut()).await {
             MockFirst::Route(route) => {
@@ -133,7 +135,10 @@ pub(crate) async fn handle(
                         passthrough = true;
                         read = buf;
                     }
-                    OpaqueAction::Relay => read = buf,
+                    OpaqueAction::Relay => {
+                        relaying = Some(if buf.is_empty() { "silent" } else { "tcp" });
+                        read = buf;
+                    }
                     OpaqueAction::Close => {
                         refuse_opaque(&shared, mock, dst, started, "tcp", buf.len());
                         return;
@@ -275,6 +280,8 @@ pub(crate) async fn handle(
         mock: None,
         balanced,
         counted: false,
+        traffic: "tcp",
+        relayed: None,
     };
     let mut upstream = upstream;
     let first = first_bytes(&mut client, &mut upstream, read, stall, abort.as_mut()).await;
@@ -317,6 +324,11 @@ pub(crate) async fn handle(
     {
         conn.mock = Some(mock.clone());
     }
+    conn.traffic = match (&first, relaying) {
+        (_, Some(traffic)) => traffic,
+        (First::Opaque { .. }, None) => "silent",
+        (First::Client(..), None) => "tcp",
+    };
     let served = match first {
         First::Client(detection, buf) => {
             tracing::debug!(direction = direction.as_str(), %dst, ?detection, "protocol detected");
@@ -357,6 +369,7 @@ pub(crate) async fn handle(
         && matches!(served, Served::Tunnel(..))
     {
         mock.connection("tunnel");
+        conn.relayed = Some(mock.relayed(dst, conn.traffic));
     }
     conn.serve(
         served,
@@ -388,6 +401,8 @@ fn refuse_opaque(
         mock: None,
         balanced: None,
         counted: false,
+        traffic: "tcp",
+        relayed: None,
     };
     conn.mock_closed_as(mock, "tcp", bytes_in as u64, Some(traffic));
     mock.refused(dst, traffic);
@@ -461,6 +476,8 @@ async fn serve_mesh(
         mock: None,
         balanced: None,
         counted: false,
+        traffic: "tcp",
+        relayed: None,
     };
     let origin = tls.map(|t| t.origin);
     shared.proxy().connection(
@@ -573,6 +590,8 @@ async fn serve_mesh_tls(
         mock: None,
         balanced: None,
         counted: false,
+        traffic: "tcp",
+        relayed: None,
     };
     let accepted = tls
         .accept(client, hello, &plan, alpn.map(<[u8]>::to_vec))
@@ -781,6 +800,8 @@ async fn serve_mock(
         mock: None,
         balanced: None,
         counted: false,
+        traffic: "tcp",
+        relayed: None,
     };
     match route {
         MockRoute::Http(h2, buf, first) => {
@@ -997,6 +1018,11 @@ struct Conn<'a> {
     balanced: Option<(Arc<str>, SocketAddr, u32)>,
     /// The connection was counted in the connection metrics already (one that left `hyper`).
     counted: bool,
+    /// An opaque cleartext tunnel: `tcp` (the client spoke first) or `silent` (#608).
+    traffic: &'static str,
+    /// The mode period in which the tunnel was counted as a relayed connection (spec §8
+    /// "Relayed connections").
+    relayed: Option<u64>,
 }
 
 impl Conn<'_> {
@@ -1163,7 +1189,7 @@ impl Conn<'_> {
             async {
                 match (closes, refusable) {
                     (Some(mock), _) => mock.entered().await,
-                    (None, Some(mock)) => mock.refuses().await,
+                    (None, Some(mock)) => mock.guard_tunnel(dst, self.traffic, self.relayed).await,
                     (None, None) => std::future::pending().await,
                 }
             },

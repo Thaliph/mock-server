@@ -29,10 +29,13 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs
 pub type Headers = (&'static str, Option<&'static str>);
 
 /// Each egress request seen: when, and its `Mimic-Relayed` values.
+pub type Pulls = Arc<Mutex<Vec<(Instant, Vec<String>)>>>;
+
+/// The fake egress API and the pulls it saw.
 pub struct EgressApi {
     pub addr: SocketAddr,
     pub ca_pem: String,
-    pub seen: Arc<Mutex<Vec<(Instant, Vec<String>)>>>,
+    pub seen: Pulls,
 }
 
 fn tls_config() -> (ServerConfig, String) {
@@ -71,7 +74,7 @@ pub async fn egress_api(script: Vec<Headers>, fallback: Headers) -> EgressApi {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let script: Arc<Mutex<VecDeque<Headers>>> = Arc::new(Mutex::new(script.into()));
-    let seen: Arc<Mutex<Vec<(Instant, Vec<String>)>>> = Arc::default();
+    let seen: Pulls = Arc::default();
     let seen_in = seen.clone();
     tokio::spawn(async move {
         loop {

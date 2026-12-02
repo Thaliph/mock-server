@@ -285,6 +285,7 @@ impl ModeState {
             "Mode changes applied, by the mode taken",
             state.0.switches.clone(),
         );
+        state.0.tcp_log.register(metrics);
         metrics.registry_mut().register(
             "mock_latency_factor",
             "Latency factor held (it applies in mock mode only)",
@@ -375,14 +376,6 @@ impl ModeState {
         let _ = watch.wait_for(|current| current.0 != mode).await;
     }
 
-    /// Resolves once the mode is `mock` with the policy `refuse` (at once when it is).
-    pub async fn refuses(&self) {
-        let mut watch = self.0.watch.subscribe();
-        let _ = watch
-            .wait_for(|current| *current == (Mode::Mock, TcpPolicy::Refuse))
-            .await;
-    }
-
     /// Asks the pull client for a pull at once; a pull in flight ends first (spec §7.9).
     pub fn request_pull(&self) {
         self.0.pull_now.notify_one();
@@ -396,7 +389,37 @@ impl ModeState {
     /// The `Mimic-Relayed` of the next pull (spec §7.7): `None` outside mock or with an empty
     /// relayed set.
     pub fn relayed_header(&self) -> Option<String> {
-        None
+        if self.mode() != Mode::Mock {
+            return None;
+        }
+        self.0.tcp_log.header(self.epoch())
+    }
+
+    /// A relayed connection to `dst` (spec §8 "Relayed connections"), in the current mode
+    /// period; returns that period.
+    pub fn relayed(&self, dst: std::net::SocketAddr, traffic: &'static str) -> u64 {
+        let epoch = self.epoch();
+        self.0.tcp_log.relayed(epoch, dst, traffic);
+        epoch
+    }
+
+    /// Resolves with the period once the mode is `mock` with `relay`, or with `None` once it
+    /// is `mock` with `refuse` (at once when it already is either).
+    pub async fn in_mock(&self) -> Option<u64> {
+        let mut watch = self.0.watch.subscribe();
+        let policy = watch
+            .wait_for(|current| current.0 == Mode::Mock)
+            .await
+            .map_or(TcpPolicy::Refuse, |current| current.1);
+        (policy == TcpPolicy::Relay).then(|| self.epoch())
+    }
+
+    /// Resolves once the state is no longer `mock` with `relay`.
+    pub async fn leaves_relay(&self) {
+        let mut watch = self.0.watch.subscribe();
+        let _ = watch
+            .wait_for(|current| *current != (Mode::Mock, TcpPolicy::Relay))
+            .await;
     }
 
     /// What is logged of opaque TCP in mock.

@@ -32,13 +32,10 @@ async fn tcp_rig(options: Options) -> Rig {
 /// When the client sees its connection end, at most `limit` after `from`.
 async fn end_of(tcp: &mut TcpStream, from: Instant, limit: Duration) -> Option<Duration> {
     let mut buf = [0u8; 64];
-    loop {
-        let left = limit.checked_sub(from.elapsed())?;
-        match tokio::time::timeout(left, tcp.read(&mut buf)).await {
-            Ok(Ok(0) | Err(_)) => return Some(from.elapsed()),
-            Ok(Ok(_)) => return None,
-            Err(_) => return None,
-        }
+    let left = limit.checked_sub(from.elapsed())?;
+    match tokio::time::timeout(left, tcp.read(&mut buf)).await {
+        Ok(Ok(0) | Err(_)) => Some(from.elapsed()),
+        Ok(Ok(_)) | Err(_) => None,
     }
 }
 

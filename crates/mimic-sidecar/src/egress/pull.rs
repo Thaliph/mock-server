@@ -241,6 +241,10 @@ impl Puller {
         if let Some(etag) = self.snapshot.etag() {
             request = request.header(reqwest::header::IF_NONE_MATCH, etag);
         }
+        // In mock, the relayed destinations (spec §7.7, #608); never a byte of a stream.
+        if let Some(relayed) = self.snapshot.mode().relayed_header() {
+            request = request.header("mimic-relayed", relayed);
+        }
         // Without the URL: it is the configured one, and nothing else is useful here.
         request.send().await.map_err(|e| {
             let error = e.without_url().to_string();
