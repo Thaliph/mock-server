@@ -20,8 +20,7 @@ FROM docker.io/grafana/grafana:13.3.1-distroless@sha256:54e297ac67e2b72572f92689
 # 2026-11-02 (GitHub release), outside the 14-day cooldown.
 FROM quay.io/kiwigrid/k8s-sidecar:2.14.3@sha256:52d311dcedd587421a236c4d6c621f05614c40a51386e955e0699dca97ec0880 AS k8s-sidecar
 
-# Valkey: the chart's default (deploy/helm/mimic/values.yaml, valkey.image), also scanned by Trivy in CI.
-FROM docker.io/valkey/valkey:9.1-alpine@sha256:bf09d58e96d6b4524a15396b65b242bbe18beebbcc15a04d8ee75ddac62fae0b AS valkey
+# Valkey: the stage `valkey` is in images/valkey/Dockerfile (#570), which CI builds, scans and publishes.
 
 # kind node image of the Kubernetes floor of the e2e matrix (.github/workflows/ci.yml).
 FROM kindest/node:v1.33.12@sha256:3f5c8443c620245e4d355cfe09e96a91ead32ceaa569d3f1ca9edf0cb2fe2ff4 AS kind-node
