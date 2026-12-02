@@ -462,13 +462,27 @@ pub(crate) mod tests {
     }
 
     fn setup_cache(cache: WorkloadCache, seeded: bool) -> (Router, Arc<Metrics>, Arc<SeedSlot>) {
+        let (admission, metrics, seed) = admission_of(cache, seeded, true);
+        (router(admission), metrics, seed)
+    }
+
+    /// An admission with the webhook CA loaded or not.
+    fn admission_of(
+        cache: WorkloadCache,
+        seeded: bool,
+        with_ca: bool,
+    ) -> (Arc<Admission>, Arc<Metrics>, Arc<SeedSlot>) {
         let mut metrics = Metrics::new("controller", "test");
         let seed = Arc::new(SeedSlot::new());
         if seeded {
             seed.set(Seed::generate(std::time::SystemTime::now()));
         }
         let cert = Arc::new(CertSlot::new());
-        cert.set_ca_pem(b"-----BEGIN CERTIFICATE-----\nWEBHOOK-CA\n-----END CERTIFICATE-----\n");
+        if with_ca {
+            cert.set_ca_pem(
+                b"-----BEGIN CERTIFICATE-----\nWEBHOOK-CA\n-----END CERTIFICATE-----\n",
+            );
+        }
         let admission = Arc::new(Admission {
             controller_namespace: "mimic-system".into(),
             inject: InjectConfig {
@@ -487,7 +501,7 @@ pub(crate) mod tests {
             roots: RootCache::default(),
             metrics: AdmissionMetrics::register(metrics.registry_mut()),
         });
-        (router(admission), Arc::new(metrics), seed)
+        (admission, Arc::new(metrics), seed)
     }
 
     fn pod() -> Value {
@@ -663,22 +677,31 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn inj_08_internal_error_is_denied_with_a_message() {
+    async fn inj_08_internal_error_is_admitted_with_the_fallback_patch() {
         // The workload endpoint cannot tell whether a MimicWorkload exists before the cache
-        // is synced: fail closed.
+        // is synced: fail open (#635, HA-03).
         let (router, _) = setup(false, &[]);
         let out = admit(&router, "/inject/workload", review("u5", "shop", &pod())).await;
         assert_eq!(out["response"]["uid"], "u5");
-        assert_eq!(out["response"]["allowed"], false);
-        assert!(
-            out["response"]["status"]["message"]
-                .as_str()
-                .is_some_and(|m| !m.is_empty())
-        );
-        assert!(out["response"].get("patch").is_none());
+        assert_eq!(out["response"]["allowed"], true);
+        assert!(out["response"].get("status").is_none());
+        assert_eq!(patch_of(&out), vec![unavailable_op()]);
         // The other endpoints do not read the cache.
         let out = admit(&router, "/inject/namespace", review("u6", "shop", &pod())).await;
         assert_eq!(out["response"]["allowed"], true);
+        assert!(
+            patch_of(&out)
+                .iter()
+                .any(|op| op["path"] == "/spec/initContainers")
+        );
+    }
+
+    /// The only operation of the fallback patch for a pod without annotations (HA-03).
+    fn unavailable_op() -> Value {
+        json!({
+            "op": "add", "path": "/metadata/annotations",
+            "value": {"mimic.platform.io/skipped": "unavailable"},
+        })
     }
 
     #[tokio::test]
@@ -845,7 +868,7 @@ pub(crate) mod tests {
         admit(&router, "/inject/namespace", review("b", "shop", &host)).await;
         // untouched
         admit(&router, "/inject/workload", review("c", "shop", &object)).await;
-        // error
+        // fallback
         let (router_unsynced, _) = setup(false, &[]);
         admit(
             &router_unsynced,
@@ -886,7 +909,8 @@ pub(crate) mod tests {
             fields(&logs[2]),
             s("shop", "shop-5d9c-", "shop", "skipped", "not-selected")
         );
-        assert_eq!(logs[3]["result"], "error");
+        assert_eq!(logs[3]["result"], "fallback");
+        assert_eq!(logs[3]["level"], "WARN");
         assert_eq!(logs[3]["reason"], "cache-not-synced");
 
         let text = metrics.encode();
@@ -976,7 +1000,7 @@ pub(crate) mod tests {
             .split('`')
             .skip(1)
             .step_by(2)
-            .filter(|t| !["injected", "skipped", "error"].contains(t))
+            .filter(|t| !["injected", "skipped", "error", "fallback"].contains(t))
             .collect();
         let mut code: std::collections::BTreeSet<&str> = ["ok"].into();
         code.extend(
@@ -1194,18 +1218,145 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn tls_12_admission_without_a_seed_is_denied() {
+    async fn tls_12_admission_without_a_seed_gets_the_fallback_patch() {
         let (router, metrics, _) = setup_tls(true, &[], false);
         let out = admit(&router, "/inject/namespace", review("u", "shop", &pod())).await;
         assert_eq!(out["response"]["uid"], "u");
-        assert_eq!(out["response"]["allowed"], false);
-        assert!(metrics.encode().contains(
-            r#"mimic_webhook_admissions_total{result="error",reason="seed-not-loaded"} 1"#
+        assert_eq!(out["response"]["allowed"], true);
+        assert_eq!(patch_of(&out), vec![unavailable_op()]);
+        let text = metrics.encode();
+        assert!(text.contains(
+            r#"mimic_webhook_admissions_total{result="fallback",reason="seed-not-loaded"} 1"#
         ));
+        assert!(!text.contains(r#"result="error",reason="seed-not-loaded""#));
         // A pod that is not injected does not need the seed.
         let mut host = pod();
         host["spec"]["hostNetwork"] = json!(true);
         let out = admit(&router, "/inject/namespace", review("u", "shop", &host)).await;
         assert_eq!(out["response"]["allowed"], true);
+        assert_eq!(
+            patch_of(&out)[0]["value"]["mimic.platform.io/skipped"],
+            "host-network"
+        );
+    }
+
+    #[tokio::test]
+    async fn ha_03_the_fallback_patch_is_one_add_for_each_shape_of_annotations() {
+        let (router, _, _) = setup_tls(true, &[], false);
+        let object = pod();
+        let first = admit(&router, "/inject/namespace", review("a", "shop", &object)).await;
+        let again = admit(&router, "/inject/namespace", review("b", "shop", &object)).await;
+        assert_eq!(first["response"]["patch"], again["response"]["patch"]);
+        assert_eq!(patch_of(&first), vec![unavailable_op()]);
+        let mut annotated = pod();
+        annotated["metadata"]["annotations"] = json!({"a": "b"});
+        let out = admit(
+            &router,
+            "/inject/namespace",
+            review("c", "shop", &annotated),
+        )
+        .await;
+        assert_eq!(
+            patch_of(&out),
+            vec![json!({
+                "op": "add", "path": "/metadata/annotations/mimic.platform.io~1skipped",
+                "value": "unavailable",
+            })]
+        );
+    }
+
+    /// One admission that cannot be answered with a decision: the answer, the line and the
+    /// counter of HA-04.
+    async fn assert_fallback(cause: &str, path: &str, router_and_metrics: (Router, Arc<Metrics>)) {
+        let (capture, _guard) = capture_logs();
+        let (router, metrics) = router_and_metrics;
+        let out = admit(&router, path, review("ha-04", "shop", &pod())).await;
+        assert_eq!(out["response"]["uid"], "ha-04", "{cause}");
+        assert_eq!(out["response"]["allowed"], true, "{cause}");
+        assert!(out["response"].get("status").is_none(), "{cause}");
+        assert_eq!(patch_of(&out), vec![unavailable_op()], "{cause}");
+        let logs = webhook_logs(&capture);
+        assert_eq!(logs.len(), 1, "{cause}: {logs:?}");
+        assert_eq!(logs[0]["level"], "WARN", "{cause}");
+        assert_eq!(logs[0]["result"], "fallback", "{cause}");
+        assert_eq!(logs[0]["reason"], cause);
+        let text = metrics.encode();
+        let counter =
+            format!(r#"mimic_webhook_admissions_total{{result="fallback",reason="{cause}"}} 1"#);
+        assert!(text.contains(&counter), "{cause}");
+        assert!(
+            !text.contains(&format!(r#"result="error",reason="{cause}""#)),
+            "{cause}"
+        );
+        // INJ-09: nothing of the pod spec.
+        let lines = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(!lines.contains(CANARY), "{cause}: canary in a log line");
+        assert!(!text.contains(CANARY), "{cause}: canary in a metric");
+    }
+
+    #[tokio::test]
+    async fn ha_04_cache_not_synced_is_admitted_with_the_fallback_patch() {
+        let (router, metrics) = setup(false, &[]);
+        assert_fallback("cache-not-synced", "/inject/workload", (router, metrics)).await;
+    }
+
+    #[tokio::test]
+    async fn ha_04_seed_not_loaded_is_admitted_with_the_fallback_patch() {
+        let (router, metrics, _) = setup_tls(true, &[], false);
+        assert_fallback("seed-not-loaded", "/inject/namespace", (router, metrics)).await;
+    }
+
+    #[tokio::test]
+    async fn ha_04_ca_not_loaded_is_admitted_with_the_fallback_patch() {
+        let (admission, metrics, _) =
+            admission_of(WorkloadCache::synced_with_settings(&[]), true, false);
+        assert_fallback(
+            "ca-not-loaded",
+            "/inject/namespace",
+            (router(admission), metrics),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn ha_04_the_causes_root_and_patch_give_the_same_answer_line_and_counter() {
+        for reason in ["root", "patch"] {
+            let (capture, _guard) = capture_logs();
+            let (admission, metrics, _) =
+                admission_of(WorkloadCache::synced_with_settings(&[]), true, true);
+            let object: Pod = serde_json::from_value(pod()).unwrap();
+            let answer = admission
+                .answer("ha-04", "shop", &object, Err(Failure { reason }))
+                .unwrap();
+            assert_eq!(answer["response"]["allowed"], true, "{reason}");
+            assert!(answer["response"].get("status").is_none(), "{reason}");
+            assert_eq!(patch_of(&answer), vec![unavailable_op()], "{reason}");
+            let logs = webhook_logs(&capture);
+            assert_eq!(logs.len(), 1, "{reason}: {logs:?}");
+            assert_eq!(logs[0]["level"], "WARN", "{reason}");
+            assert_eq!(logs[0]["result"], "fallback", "{reason}");
+            assert_eq!(logs[0]["reason"], reason);
+            let text = metrics.encode();
+            let counter = format!(
+                r#"mimic_webhook_admissions_total{{result="fallback",reason="{reason}"}} 1"#
+            );
+            assert!(text.contains(&counter), "{reason}");
+            assert!(!text.contains(r#"result="error""#), "{reason}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ha_04_a_malformed_body_still_gets_400_and_a_large_one_413() {
+        let (router, _) = setup(false, &[]);
+        let (status, _) = call(&router, Method::POST, "/inject/pod", b"nope".to_vec()).await;
+        assert_eq!(status, 400);
+        let (status, _) = call(
+            &router,
+            Method::POST,
+            "/inject/pod",
+            vec![b' '; MAX_BODY + 1],
+        )
+        .await;
+        assert_eq!(status, 413);
     }
 }

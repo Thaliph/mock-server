@@ -892,6 +892,41 @@ mod tests {
     }
 
     #[test]
+    fn ha_03_the_unavailable_reason_is_the_annotation_value_and_no_selection_gives_it() {
+        use NamespaceMode::*;
+        assert_eq!(SkipReason::Unavailable.as_str(), "unavailable");
+        for reason in [
+            SkipReason::HostNetwork,
+            SkipReason::UnsupportedOwner,
+            SkipReason::PortConflict,
+            SkipReason::UidConflict,
+            SkipReason::NameConflict,
+        ] {
+            assert_ne!(reason.as_str(), "unavailable");
+        }
+        let mut host = pod();
+        spec(&mut host).host_network = Some(true);
+        let mut orphan = pod();
+        orphan.metadata.owner_references = None;
+        for p in [pod(), host, orphan, with_label(pod(), "enabled")] {
+            for ns in [Enabled, Selected, Absent] {
+                for workload in [false, true] {
+                    assert!(
+                        !matches!(
+                            run(&p, ns, workload),
+                            Decision::Skip {
+                                reason: SkipReason::Unavailable,
+                                ..
+                            }
+                        ),
+                        "{ns:?} {workload}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn inj_02_host_network() {
         let mut p = pod();
         spec(&mut p).host_network = Some(true);
