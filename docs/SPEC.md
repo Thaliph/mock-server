@@ -332,6 +332,14 @@ would see without mimic, except for the limits listed at the end of this section
     and holds its slot until the connection ends, because the codec no longer sees its response
     end. If it is refused, nothing of it is forwarded and the answer carries
     `connection: close`. A head that is not yet whole holds neither a slot nor a place.
+  - **Scan of a held head** (#602). When a socket read adds bytes to a held head, the relay
+    scans only the new bytes. It does not scan the head again from its first byte. When the head
+    is whole, the relay examines it again a fixed number of times (its fields, its folded lines,
+    the load marker). A held response head (load marker, removal of `x-mimic-*` fields) follows
+    the same rule. The blank lines before a held response head count in its 64 KiB. If they
+    reach 64 KiB and the mesh does not remove `x-mimic-*` fields, the relay stops the hold of
+    this head and forwards the bytes as the codec reads them. If the mesh removes the fields,
+    the relay closes the connection ("Mimic fields of app responses").
   - **Refusal.** The sidecar writes the refusal itself, after the removal of the app's
     `x-mimic-*` fields ("Mimic fields of app responses", which never sees it); it is never
     relayed from the app. The answer is `503 Service Unavailable` with exactly these fields:
@@ -5410,9 +5418,13 @@ later, above mimic's floor of 1.33 (INJ-17).
   or one that reads its response slowly keeps its slot for as long as that lasts, as it would
   keep one of the app's own workers without mimic. A client holds nothing while its head is
   incomplete. The head stays in the connection's buffer: at most 64 KiB, up to the 30 s stall
-  restarted at each byte, within `MIMIC_MAX_CONNECTIONS` (§4.1). So a slow-loris client takes
-  no slot before its head is whole. `concurrency` slow admitted requests can still starve the
-  contract of that pod, as they would starve the app's workers.
+  restarted at each byte, within `MIMIC_MAX_CONNECTIONS` (§4.1). The scanner of the hold keeps
+  a second copy of the head, also at most 64 KiB, so a held head takes at most 2 × 64 KiB. At
+  the default 16 384 connections, held heads take at most 2 GiB. The relay scans only the new
+  bytes of each socket read, so the CPU cost of a head is linear in its size, also when the
+  head comes one byte per read (ADM-35). So a slow-loris client takes no slot before its head
+  is whole. `concurrency` slow admitted requests can still starve the contract of that pod, as
+  they would starve the app's workers.
 - (M5, #453) **A head that cannot be judged keeps its slot until its connection ends.** Such a
   head is over 64 KiB, unframed, stalled or cut (§4.1 "Admission contract"). Its response end
   is no longer seen, so its slot is freed only when the connection closes. A client that sends
@@ -6775,8 +6787,9 @@ Design: `docs/design/mimic-mesh.md` §8, §9, §12, §13, §14 (M5 row) and §15
 (`MimicConfig.spec.admission`), §7.9 ("Admission" of the view), §9 (`synthetic`), §10.3
 (`MIMIC_MESH`) and §11.1 (M5 #453). Levels are as in §12.2, plus **F** (fuzz), **B** (criterion
 micro-benchmark), **M** (a `scripts/bench.sh` run by hand, recorded on #453, as §12.19 "Mesh
-setups") and **D** (review). ADM-01 to ADM-49 are #453 (ADM-35 to ADM-49 reserved). #454 (the
-signalling) continues at ADM-50.
+setups") and **D** (review). ADM-01 to ADM-49 are #453. ADM-35 and ADM-36 are fixes of the M5
+audit (#602 and #603), and ADM-37 to ADM-49 are reserved. #454 (the signalling) continues at
+ADM-50.
 
 **Already covered.** The scope item "stripping" of #453 was delivered with M2. The inbound
 removal of `x-mimic-*` fields from app responses, its counter and the closing of unframed
@@ -6851,6 +6864,8 @@ time, and stay below the time the wrong behaviour would give (as RTE-63).
 | ADM-32 | **M** (benchmark, design §14 M5 row). Setup `mesh-admission` of `scripts/bench.sh`, accepted by BEN-02 and BEN-11 and not in the default matrix. A 50 ms fortio backend runs behind a contract: <ul><li>the cost of admission: for each protocol (http1, h2c) and rate (50, 100, 200 rps), runs without any contract and under one that never binds alternate in ABBA order with every request's latency logged; at each rate the delta is the mean over the two runs under the contract of the exact p90 minus that mean over the two runs without; per protocol the median of the deltas over the rates is at most +0.5 ms, with no error under the contract. The p50 and p99 deltas are recorded, not judged. The p90 replaces the p99 of the first version ("at most 0.5 ms of p99 over the M4 run"), backed by data: in three quiet runs, even paired in ABBA order with exact percentiles, the p99 delta ranged from −10.5 to +8.3 ms with both signs, while the p50 and p90 deltas stayed within ±0.5 ms (p90 at most +0.48 ms, medians −0.02 and −0.01 ms) and a decision costs about 23 ns (ADM-08): over a 50 ms backend the p99 measures scheduling, not admission, whereas a cost paid by one request in ten or more still moves the p90;</li><li>the p99 of the time from the decision to the refusal written is at most 1 ms (the access `duration_ms` of the `overloaded` lines);</li><li>the longest `queue-timeout` wait is at most 160 ms;</li><li>at 2× `rps` the admitted rate is within ±5 % of `rps`.</li></ul> The report goes in `docs/bench/` and on #453. |
 | ADM-33 | **D** (documentation review). The spec text of §4.1, §7, §7.9 and §11.1 above. `docs/wiki/Mesh.md` has "Admission contract": the fields, per pod, the queue and its 150 ms, what is and is not metered, slots held by long-lived responses, how to size a contract with a load test, refusals retried by meshed callers and not by others. `Troubleshooting.md` has `overloaded` and `queue-timeout`. `Access-logs.md` has the inbound `reason`. |
 | ADM-34 | **D** (security review). <ul><li>The queue is bounded by `⌈concurrency / 10⌉` entries of a waker each (ADM-02, ADM-05).</li><li>A held head is bounded by 64 KiB, the stall and `MIMIC_MAX_CONNECTIONS`, and holds no slot (ADM-22). A held `h2c` stream is bounded by the 200 streams and the 16 KiB header list of the `h2` server per connection.</li><li>A refusal costs one write and no allocation proportional to the request (ADM-08).</li><li>An app cannot forge a refusal through its own sidecar (ADM-25). A namespace writer sets the contract of its own Deployments only (ADM-13, `targetRefs`).</li><li>A refusal and its access line carry no header value, body or query (ADM-15, ADM-27).</li><li>`mimic-core` `mesh::admission` has no clock, I/O or random source.</li><li>The §11.1 limits of #453 are written. No RBAC, capability or `MIMIC_*` variable is added.</li></ul> |
+| ADM-35 | **U** (work of a held head, #602). Each test counts the bytes that the scanner of a hold scans, as its counter gives them (`HeldScan::bytes_read`, `ResponseScan` `read`). It does not measure time. <ul><li>A request head of 64 KiB (250 lines, `HEAD_LIMIT` bytes with its blank line) comes one byte per read. After each read of `k` bytes in total, the scanner of the hold (`HeldScan`) has scanned at most `k` bytes. The verdict of `held_head` is `Whole` at the last byte. With the scan of its lines by `HeldScan::request`, the total is at most 2 × 64 KiB.</li><li>The same is true for a head that reaches 64 KiB without its end. Its verdict is `Unjudged`.</li><li>A response head of 64 KiB comes one byte per read. After each read of `k` bytes in total, the scanner of the response hold (`ResponseScan`) has scanned at most 2 × `k` bytes, the status line included.</li><li>The bound does not include what `held_head` examines outside the scanner. It examines the held bytes (`folded`, `values`) only when the head is whole, one time for each head.</li><li>**U** (`proptest`, `mimic-core`). For any bytes cut into any reads, `HeldScan` gives after each read the same result as `held_request` on the bytes read so far: the state, the request line, the framing (`end`, body, `close`, `expect`) and so the keep-or-close choice.</li><li>**U** (`proptest`, `mimic-sidecar`). For any bytes cut into any reads, `held_head` gives the same verdict (open, whole, unjudged) and the same request as one read of all the bytes. `ResponseScan` gives the same response verdict, and while the head is open, its blank bytes equal `leading_blanks`.</li><li>**I** (`load_marker`). An app answers a load request with 96 KiB of blank lines and then sends nothing. The client receives at least 64 KiB of these blank lines within 2 s, before the 30 s stall.</li></ul> |
+| ADM-36 | **F** (fuzz target `held_request`, #603, in the HTTP/1 fuzz job with `http1`). For arbitrary bytes: <ol><li>`held_request` does not panic.</li><li>If it gives a `framing` with body `None` or `Length(n)` and `n` is at most 1 MiB, a `Codec::new().one_request_at_a_time()` gets the head, then `n` body bytes, then `GET / HTTP/1.1` and its blank line. In its first `client_bytes_limited` call, the codec uses exactly `end + n` bytes, ends the request and reports no `Unframed`. If `n` is more than 1 MiB, the codec gets the head and 1 MiB of body bytes. It uses exactly `end` + 1 MiB bytes, does not end the request and reports no `Unframed`.</li><li>`held_request` gives a `framing` if and only if the codec frames the head (it reports a `Request` and no `Unframed`).</li><li>The same bytes, read as a list of fields, go to `refusal_head`, `origin`, `displays` and `load::answer::classify`. These functions do not panic. If `classify` gives `Answer::Inbound`, then the status is 503, no field is `x-mimic-load`, exactly one `x-mimic-error` is one of the three trusted reasons, exactly one `x-mimic-origin` is `inbound; pod=<expected>`, and exactly one `x-mimic-endpoint` is byte-equal to the expected address in its display form.</li></ol>The scan of the hold, fed in reads of arbitrary sizes, gives the same result as `held_request` (ADM-35). The seeds hold the heads of the `adm_20` table. CI runs the target for 60 s on a pull request that changes the codec, `mesh::refusal`, `mesh::reason`, `load::answer` or `load::summary`, and for 10 min each week, as PRX-28. `scripts/ci_plan.py` gates it on those paths. |
 
 #### M5 signalling (#454)
 
