@@ -1,9 +1,13 @@
 //! The condition `ModeApplied` (spec §7.4 "Mode applied"): do the ready pods of a deployment
 //! follow its effective mode?
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::Mode;
+use crate::discovery::status::rfc3339_seconds;
+
+/// `type` of the condition.
+const TYPE: &str = "ModeApplied";
 
 /// `status` of a condition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,14 +39,40 @@ pub struct Condition {
 impl Condition {
     /// The item of `status.conditions`.
     pub fn to_json(&self) -> Value {
-        unimplemented!()
+        json!({
+            "type": TYPE,
+            "status": self.status.as_str(),
+            "reason": self.reason,
+            "message": self.message,
+            "observedGeneration": self.observed_generation,
+            "lastTransitionTime": self.last_transition_time,
+        })
     }
 
     /// The `ModeApplied` item of a `status.conditions` list as the cluster returns it; `None` when
     /// there is none, or when it does not read as a condition.
     pub fn from_conditions(conditions: &Value) -> Option<Condition> {
-        let _ = conditions;
-        unimplemented!()
+        let item = conditions
+            .as_array()?
+            .iter()
+            .find(|item| item.get("type").and_then(Value::as_str) == Some(TYPE))?;
+        let text = |field: &str| item.get(field)?.as_str().map(str::to_string);
+        let status = match item.get("status")?.as_str()? {
+            "True" => ConditionStatus::True,
+            "False" => ConditionStatus::False,
+            _ => return None,
+        };
+        Some(Condition {
+            status,
+            reason: text("reason")?,
+            message: text("message")?,
+            // Optional in a `metav1.Condition`: a status written before the generation was known.
+            observed_generation: item
+                .get("observedGeneration")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            last_transition_time: text("lastTransitionTime")?,
+        })
     }
 }
 
@@ -75,7 +105,47 @@ pub struct Applied {
 }
 
 /// `status.observedGeneration` and the condition `ModeApplied` (spec §7.4 "Mode applied").
+///
+/// The first row of the table applies; the mode does not change the row. The time of the
+/// condition is the cached one while its `status` stays the same.
 pub fn mode_applied(input: &ModeAppliedInput<'_>) -> Applied {
-    let _ = input;
-    unimplemented!()
+    let (status, reason, message) = if input.other_pods > 0 {
+        (
+            ConditionStatus::False,
+            "PodsNotFollowing",
+            "Some pods pulled a mode that is not the effective mode.",
+        )
+    } else if input.pods == 0 && input.ready_replicas > 0 && input.discovery_pods > 0 {
+        (
+            ConditionStatus::False,
+            "NoPulls",
+            "Pods push reports, but no pod pulled the mode.",
+        )
+    } else if input.pods < input.ready_replicas {
+        (
+            ConditionStatus::False,
+            "PodsWithoutSidecar",
+            "Some ready pods do not pull the mode. They have no sidecar, or their sidecar cannot reach the controller.",
+        )
+    } else {
+        (
+            ConditionStatus::True,
+            "PodsFollowing",
+            "Each ready pod follows the effective mode.",
+        )
+    };
+    let last_transition_time = match input.cached {
+        Some(cached) if cached.status == status => cached.last_transition_time.clone(),
+        _ => rfc3339_seconds(input.now_ms),
+    };
+    Applied {
+        observed_generation: input.generation,
+        condition: Condition {
+            status,
+            reason: reason.to_string(),
+            message: message.to_string(),
+            observed_generation: input.generation,
+            last_transition_time,
+        },
+    }
 }
