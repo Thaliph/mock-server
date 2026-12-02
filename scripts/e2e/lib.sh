@@ -20,10 +20,13 @@ live_pods() {
     | jq -r '.items[] | select(.metadata.deletionTimestamp == null and .status.phase == "Running") | .metadata.name'
 }
 
-# e2e_cluster_up: creates the kind cluster $CLUSTER unless it exists (with --image $NODE_IMAGE when that is set), then makes
-# it the current context.
+# e2e_cluster_up: creates the kind cluster $CLUSTER unless it exists (with --image $NODE_IMAGE when that is set). The run
+# has its own kubeconfig (E2E_KUBECONFIG, exported as KUBECONFIG, removed by the caller's cleanup): the shared
+# ~/.kube/config and its current context are never changed, so another session cannot point this run at another cluster.
 e2e_cluster_up() {
   local clusters status=0
+  E2E_KUBECONFIG=$(mktemp) || { echo "FAIL mktemp failed" >&2; exit 1; }
+  export KUBECONFIG=$E2E_KUBECONFIG
   clusters=$(kind get clusters) || { echo "FAIL kind get clusters failed" >&2; exit 1; }
   grep -qx "$CLUSTER" <<<"$clusters" || status=$?
   if (( status > 1 )); then
@@ -36,8 +39,12 @@ e2e_cluster_up() {
     [[ -z ${NODE_IMAGE:-} ]] || node_args=(--image "$NODE_IMAGE")
     kind create cluster --name "$CLUSTER" --wait 120s "${node_args[@]}"
   fi
+  kind get kubeconfig --name "$CLUSTER" > "$E2E_KUBECONFIG" || { echo "FAIL kind get kubeconfig failed" >&2; exit 1; }
   kubectl config use-context "kind-$CLUSTER" >/dev/null
 }
+
+# e2e_on_cluster: the current context of this run is the kind cluster $CLUSTER. Checked before a destructive step.
+e2e_on_cluster() { [[ $(kubectl config current-context) == "kind-$CLUSTER" ]]; }
 
 # e2e_load_images: builds $IMAGE and $INIT_IMAGE unless SKIP_BUILD=1 (then sets BUILT=1, for the script's cleanup), and
 # loads both into the cluster.

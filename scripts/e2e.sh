@@ -126,24 +126,34 @@ cleanup() {
   fi
   if [[ -n ${FMM_02_CLEANUP:-} ]]; then
     # The controller may be at 0 and mimic-injector deleted: back to what the release says (the runbook's restore).
-    kubectl -n "$NS" scale deploy/$RELEASE-controller --replicas="${fmm_replicas:-2}" >/dev/null 2>&1 || true
-    if ! kubectl get mutatingwebhookconfiguration $RELEASE-injector >/dev/null 2>&1; then
-      helm upgrade $RELEASE deploy/helm/mimic -n "$NS" --reuse-values --wait --timeout 4m >/dev/null 2>&1 || true
+    # Only on the cluster of this run: another context means no restore (#634).
+    if e2e_on_cluster; then
+      kubectl -n "$NS" scale deploy/$RELEASE-controller --replicas="${fmm_replicas:-2}" >/dev/null 2>&1 || true
+      if ! kubectl get mutatingwebhookconfiguration $RELEASE-injector >/dev/null 2>&1; then
+        helm upgrade $RELEASE deploy/helm/mimic -n "$NS" --reuse-values --wait --timeout 4m >/dev/null 2>&1 || true
+      fi
+      kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=3m >/dev/null 2>&1 || true
+      kubectl delete namespace fmm-02-a fmm-02-b fmm-02-p --ignore-not-found --wait=false >/dev/null 2>&1 || true
+    else
+      echo "FAIL the current context is not kind-$CLUSTER: the restore of fmm_02 is skipped" >&2
     fi
-    kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=3m >/dev/null 2>&1 || true
-    kubectl delete namespace fmm-02-a fmm-02-b fmm-02-p --ignore-not-found --wait=false >/dev/null 2>&1 || true
   fi
   if [[ -n ${FMM_03_CLEANUP:-} ]]; then
     # Valkey and the controller Ready again, whatever the section did to them.
-    kubectl -n "$NS" rollout status statefulset/$RELEASE-valkey --timeout=3m >/dev/null 2>&1 || true
-    kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=3m >/dev/null 2>&1 || true
-    kubectl delete namespace fmm-03 fmm-03-users --ignore-not-found --wait=false >/dev/null 2>&1 || true
+    if e2e_on_cluster; then
+      kubectl -n "$NS" rollout status statefulset/$RELEASE-valkey --timeout=3m >/dev/null 2>&1 || true
+      kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=3m >/dev/null 2>&1 || true
+      kubectl delete namespace fmm-03 fmm-03-users --ignore-not-found --wait=false >/dev/null 2>&1 || true
+    else
+      echo "FAIL the current context is not kind-$CLUSTER: the restore of fmm_03 is skipped" >&2
+    fi
   fi
   [[ $BUILT == 1 ]] && docker rmi "$IMAGE" "$INIT_IMAGE" >/dev/null 2>&1 || true
   for image in "${DERIVED[@]}"; do docker rmi "$image" >/dev/null 2>&1 || true; done
   [[ -z ${CHROME:-} ]] || docker rm -f "$CHROME" >/dev/null 2>&1 || true
   [[ -z $WORK ]] || rm -rf "$WORK"
   [[ $KEEP_CLUSTER == 1 ]] || kind delete cluster --name "$CLUSTER"
+  [[ -z ${E2E_KUBECONFIG:-} ]] || rm -f "$E2E_KUBECONFIG"
 }
 trap cleanup EXIT
 
@@ -6887,6 +6897,7 @@ fmm_controller_selector=app.kubernetes.io/name=mimic-controller
 log "fmm_02: the runbook's option A and option B let pods start without a sidecar while the controller is down; the restore puts injection back"
 fmm_02_start=$SECONDS
 FMM_02_CLEANUP=1
+e2e_on_cluster || fail "fmm_02: the current context is not kind-$CLUSTER"
 ns_fresh fmm-02-a mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
 ns_fresh fmm-02-b mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
 ns_fresh fmm-02-p pod-security.kubernetes.io/enforce=privileged
@@ -6910,6 +6921,7 @@ fmm_ca=$(secret_key 'ca\.crt')
 kubectl get mutatingwebhookconfiguration $RELEASE-injector -o name >/dev/null || fail "fmm_02: no mimic-injector before the stop"
 
 # 1. No controller: a scale-up creates no pod in scope.
+e2e_on_cluster || fail "fmm_02: the current context is not kind-$CLUSTER, before the scale to 0"
 kubectl -n "$NS" scale deploy/$RELEASE-controller --replicas=0 >/dev/null
 kubectl -n "$NS" wait --for=delete pod -l $fmm_controller_selector --timeout=120s >/dev/null \
   || fail "fmm_02: the controller pods did not go away"
@@ -6948,7 +6960,25 @@ fmm_certificate_warned() {
   (( n == fmm_replicas ))
 }
 fmm_wait 60 fmm_certificate_warned || fail "fmm_02: not every controller pod wrote WARN 'webhook certificate not in place yet' within 60 s"
+# fmm_readyz <pod>: the HTTP code of /readyz of the controller pod, through a port-forward (000 until it listens).
+fmm_readyz() {
+  local port=$((29000 + RANDOM % 1000)) pf code=000
+  kubectl -n "$NS" port-forward "pod/$1" "$port:8081" >/dev/null 2>&1 &
+  pf=$!
+  for _ in $(seq 20); do
+    code=$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' "localhost:$port/readyz") || code=000
+    [[ $code != 000 ]] && break
+    sleep 0.5
+  done
+  kill "$pf" 2>/dev/null || true
+  wait "$pf" 2>/dev/null || true
+  echo "$code"
+}
+for fmm_pod in $(kubectl -n "$NS" get pods -l $fmm_controller_selector -o jsonpath='{.items[*].metadata.name}'); do
+  [[ $(fmm_readyz "$fmm_pod") == 503 ]] || fail "fmm_02: /readyz of $fmm_pod is not 503 without mimic-injector"
+done
 [[ $(fmm_ready_pods $fmm_controller_selector) == 0 ]] || fail "fmm_02: a controller pod is Ready without mimic-injector"
+if kubectl get mutatingwebhookconfiguration $RELEASE-injector >/dev/null 2>&1; then fail "fmm_02: mimic-injector exists again before the helm upgrade"; fi
 
 # 6. Restore, step 2: helm upgrade with the values of the release, the chart of this run.
 fmm_helm_start=$SECONDS
@@ -6984,6 +7014,7 @@ echo "fmm_02: option A and option B let pods start without a sidecar, the restor
 log "fmm_03: a restart of Valkey with persistence keeps the mock; the loss of the keys of front empties it: one WARN, then 599"
 fmm_03_start=$SECONDS
 FMM_03_CLEANUP=1
+e2e_on_cluster || fail "fmm_03: the current context is not kind-$CLUSTER"
 ns_fresh fmm-03-users pod-security.kubernetes.io/enforce=privileged
 ns_fresh fmm-03 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
 for fmm_ns in fmm-03-users fmm-03; do
@@ -7077,6 +7108,7 @@ fmm_03_users=$(fmm_users_lines) || fail "fmm_03: cannot read the log of users"
 fmm_03_endpoints=$(fmm_metric mimic_egress_endpoints) || fail "fmm_03: cannot read the sidecar metrics"
 (( fmm_03_endpoints >= 1 )) || fail "fmm_03: the sidecar holds no endpoint in mock"
 
+e2e_on_cluster || fail "fmm_03: the current context is not kind-$CLUSTER, before the restart of Valkey"
 # Part 1: Valkey restarts. Every call is answered by the mock until Valkey and the controller are Ready again.
 fmm_03_exact_before=$(fmm_metric 'mimic_mock_requests_total{result="exact"}') || fail "fmm_03: cannot read the sidecar metrics"
 fmm_03_valkey_uid=$(kubectl -n "$NS" get pod $RELEASE-valkey-0 -o jsonpath='{.metadata.uid}')
