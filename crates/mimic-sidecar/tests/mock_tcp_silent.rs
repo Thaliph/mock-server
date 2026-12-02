@@ -248,8 +248,10 @@ async fn still_open(rig: &Rig, tcp: &mut TcpStream) -> bool {
 #[tokio::test]
 async fn mtc_08_a_switch_to_mock_with_refuse_closes_tunnels_except_passthrough_ones() {
     // Tunnel A: no passthrough entry. Tunnel P: the destination is a passthrough IP entry.
-    let a = tcp_rig(Options {
+    // P first: the logs of the last rig made are the ones captured.
+    let p = tcp_rig(Options {
         mode: Some(Mode::Discovery),
+        passthrough: "127.0.0.1",
         dest: Dest::Hold {
             greeting: b"",
             reply: b"S",
@@ -257,9 +259,8 @@ async fn mtc_08_a_switch_to_mock_with_refuse_closes_tunnels_except_passthrough_o
         ..Options::default()
     })
     .await;
-    let p = tcp_rig(Options {
+    let a = tcp_rig(Options {
         mode: Some(Mode::Discovery),
-        passthrough: "127.0.0.1",
         dest: Dest::Hold {
             greeting: b"",
             reply: b"S",

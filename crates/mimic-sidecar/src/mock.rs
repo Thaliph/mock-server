@@ -219,6 +219,11 @@ impl Mock {
         self.0.snapshot.mode().tcp()
     }
 
+    /// Resolves once the mode is `mock` with the policy `refuse`, at once when it is.
+    pub(crate) async fn refuses(&self) {
+        self.0.snapshot.mode().refuses().await;
+    }
+
     /// A connection that `refuse` closed: logged once per destination and mode period.
     pub(crate) fn refused(&self, dst: SocketAddr, traffic: &'static str) {
         let mode = self.0.snapshot.mode();

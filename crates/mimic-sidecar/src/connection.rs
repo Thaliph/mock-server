@@ -109,7 +109,7 @@ pub(crate) async fn handle(
     // Whether a passthrough entry makes this connection one of discovery's.
     let mut passthrough = false;
     if let Some(mock) = &mock {
-        match mock_first(&mut client, mock, dst, stall, abort.as_mut()).await {
+        match mock_first(&mut client, mock, dst, stall, MOCK_WAIT, abort.as_mut()).await {
             MockFirst::Route(route) => {
                 serve_mock(&shared, mock, dst, started, client, route, abort.as_mut()).await;
                 return;
@@ -125,12 +125,50 @@ pub(crate) async fn handle(
                 } else {
                     Opaque::Tcp
                 };
-                match opaque_action(kind, false, mock.tcp()) {
+                // Opaque traffic carries no name: only the IP entries match it (spec §8).
+                let listed = mock.passthrough().matches(None, dst.ip());
+                match opaque_action(kind, listed, mock.tcp()) {
+                    OpaqueAction::Passthrough => {
+                        mock.connection("passthrough");
+                        passthrough = true;
+                        read = buf;
+                    }
+                    OpaqueAction::Relay => read = buf,
                     OpaqueAction::Close => {
                         refuse_opaque(&shared, mock, dst, started, "tcp", buf.len());
                         return;
                     }
-                    _ => read = buf,
+                    OpaqueAction::Wait => {
+                        // Never connected: the client's first bytes decide, until the stall
+                        // after the accept (30 s by default).
+                        let left = stall.saturating_sub(started.elapsed());
+                        match mock_first(&mut client, mock, dst, stall, left, abort.as_mut()).await
+                        {
+                            MockFirst::Route(route) => {
+                                serve_mock(
+                                    &shared,
+                                    mock,
+                                    dst,
+                                    started,
+                                    client,
+                                    route,
+                                    abort.as_mut(),
+                                )
+                                .await;
+                                return;
+                            }
+                            MockFirst::Passthrough(buf) => {
+                                mock.connection("passthrough");
+                                passthrough = true;
+                                read = buf;
+                            }
+                            MockFirst::Other(buf) => {
+                                refuse_opaque(&shared, mock, dst, started, "silent", buf.len());
+                                return;
+                            }
+                            MockFirst::Gone => return,
+                        }
+                    }
                 }
             }
             MockFirst::Gone => return,
@@ -861,20 +899,21 @@ enum MockFirst {
     Gone,
 }
 
-/// Waits for the first bytes of the client without connecting (spec §8): at most
-/// [`MOCK_WAIT`] for the first byte (a server-first protocol), then the usual stall of an
+/// Waits for the first bytes of the client without connecting (spec §8): at most `wait` for
+/// the first byte ([`MOCK_WAIT`] for a server-first protocol), then the usual stall of an
 /// incomplete prefix.
 async fn mock_first(
     client: &mut TcpStream,
     mock: &Mock,
     dst: SocketAddr,
     stall: Duration,
+    wait: Duration,
     abort: impl Future<Output = ()>,
 ) -> MockFirst {
     let mut abort = pin!(abort);
     let mut buf = Vec::new();
     let mut first = None;
-    let silent = tokio::time::sleep(MOCK_WAIT);
+    let silent = tokio::time::sleep(wait);
     let mut silent = pin!(silent);
     // One deadline from the first byte, not one per read: a client trickling bytes is cut too.
     let deadline = tokio::time::sleep(stall);
@@ -1106,8 +1145,14 @@ impl Conn<'_> {
             tap.tunnel(kind, dst, self.tls, self.sni.clone(), None);
         }
         // TLS passed through and decrypted opaque streams are not kept by the mock; non-HTTP
-        // cleartext tunnels are (spec §8 "Switching").
+        // cleartext tunnels are (spec §8 "Switching"), unless the policy is `refuse` and no
+        // passthrough IP entry matches them (#608).
         let closes = self.mock.as_ref().filter(|_| protocol == "tls" || self.tls);
+        let refusable = self
+            .shared
+            .mock()
+            .filter(|_| direction == Direction::Outbound && protocol == "tcp" && !self.tls)
+            .filter(|mock| !mock.passthrough().matches(None, dst.ip()));
         let tunnelled = opaque::tunnel(
             &mut client,
             &mut upstream,
@@ -1116,15 +1161,16 @@ impl Conn<'_> {
             early,
             abort.as_mut(),
             async {
-                match closes {
-                    Some(mock) => mock.entered().await,
-                    None => std::future::pending().await,
+                match (closes, refusable) {
+                    (Some(mock), _) => mock.entered().await,
+                    (None, Some(mock)) => mock.refuses().await,
+                    (None, None) => std::future::pending().await,
                 }
             },
         )
         .await;
         if tunnelled.outcome == access::Outcome::MockClosed
-            && let Some(mock) = closes
+            && let Some(mock) = closes.or(refusable)
         {
             mock.connection("closed");
         }
