@@ -962,6 +962,13 @@ for kind_name in "Service mimic-valkey-headless" "PodDisruptionBudget mimic-valk
 done
 jq -e '.[] | select(.kind == "StatefulSet" and .metadata.name == "mimic-valkey") | .spec.replicas == 1 and (.spec.template.spec.containers | map(.name) | index("sentinel") == null)' \
   <<<"$(render_docs "$tmp/default.yaml")" >/dev/null || fail "ha_13: the default Valkey StatefulSet is not the single pod without a Sentinel"
+# HA-13 (upgrade): serviceName and podManagementPolicy of a StatefulSet cannot change, so the chart stops an upgrade of a single Valkey
+# to HA with a fixed message that names the one-time command. `lookup` returns nothing under `helm template`: the guard is
+# read in the template, and the render stays the same.
+guard=$chart/templates/valkey-ha.yaml
+grep -qF 'lookup "apps/v1" "StatefulSet"' "$guard" && grep -qF 'kubectl -n %s delete statefulset %s --cascade=orphan' "$guard" \
+  || fail "ha_13: the HA template has no guard for the StatefulSet of a single Valkey"
+grep -qF 'cascade=orphan' docs/wiki/Operations.md || fail "ha_13: Operations.md does not give the one-time command of the upgrade to HA"
 echo "ha_13: valkey.ha.enabled renders 3 pods with Sentinels, the headless Service, the PDB, the NetworkPolicy and the Sentinels of the controller; off renders none"
 
 # CHT-06: no secret in the file: no non-empty scalar at a key named like a secret, and no key material or token.
