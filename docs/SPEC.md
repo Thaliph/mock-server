@@ -1576,7 +1576,8 @@ the recorder keeps the first message of each side:
   at most `MIMIC_WEBHOOK_MAX_CONNECTIONS` connections at once (further ones wait in the accept
   backlog); a connection must complete its TLS handshake, and then each request (headers and
   body), within `MIMIC_WEBHOOK_REQUEST_TIMEOUT`, or it is closed; an idle keep-alive connection
-  is closed after 60 s. A NetworkPolicy admits ingress to the controller only on the webhook
+  is closed after `MIMIC_WEBHOOK_REQUEST_TIMEOUT` too (#637), so a connection holds its slot for
+  that time only. The sidecar API listener keeps an idle time of 60 s. A NetworkPolicy admits ingress to the controller only on the webhook
   port (from any source by default, since the API server's source address depends on the
   cluster; `networkPolicy.webhookFrom` narrows it) and on the admin port (from the release
   namespace and the namespaces selected by `networkPolicy.metricsNamespaceSelector`).
@@ -5299,7 +5300,7 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
 - The webhook does not authenticate the API server (any client that reaches port 8443 can call
   it); it has no side effect and only computes a patch. Such a client can hold at most
   `MIMIC_WEBHOOK_MAX_CONNECTIONS` connections, each for at most `MIMIC_WEBHOOK_REQUEST_TIMEOUT`
-  without completing a request. From #635 the API server waits at most 2 s for the webhook,
+  without completing a request, or while it is idle after a request (#637). From #635 the API server waits at most 2 s for the webhook,
   then admits the pod without a sidecar. So such a client cannot delay admission for more than
   2 s, but it can make new pods start without a sidecar ("Injection fails open" below).
   `networkPolicy.webhookFrom` limits the sources of port 8443.
@@ -6183,7 +6184,7 @@ Levels: **U** unit in `mimic-core`, **I** integration in `crates/*/tests`, **E**
 | INJ-14 | **E.** From an injected app container, a UDP datagram to port 443 is refused (connected socket reports `ECONNREFUSED`), while DNS resolution over UDP 53 works. |
 | INJ-15 | **E.** On the cluster: pods of an unlabelled namespace are unchanged; in a `selected` namespace only the deployment with a `MimicWorkload` is injected; a pod labelled `disabled` in an `enabled` namespace is unchanged; a pod labelled `enabled` in an unlabelled namespace is injected; the controller's namespace is never injected; labelling a namespace does not restart its running pods. |
 | INJ-16 | **E.** (Amended by #635, HA-05.) With the controller scaled to 0, a pod in an `enabled` namespace is created without a sidecar, and pods of unlabelled namespaces are created; once the controller is back, `kubectl rollout restart` creates injected pods. In an `enabled` namespace enforcing Pod Security `baseline`, the injected pod is rejected by Pod Security (§11.1). |
-| INJ-19 | **I.** With `MIMIC_WEBHOOK_MAX_CONNECTIONS=4` and `MIMIC_WEBHOOK_REQUEST_TIMEOUT=500ms`: a TCP client that never starts TLS, and a TLS client that sends headers byte by byte without finishing, are each closed within the timeout (+ 1 s margin); while 4 such clients are connected, a well-formed AdmissionReview is answered once they are closed, within 2 × the timeout; an idle keep-alive connection is closed after 60 s (test with an injectable idle duration). Invalid values of both variables exit with code 2 (FND-01). |
+| INJ-19 | **I.** With `MIMIC_WEBHOOK_MAX_CONNECTIONS=4` and `MIMIC_WEBHOOK_REQUEST_TIMEOUT=500ms`: a TCP client that never starts TLS, and a TLS client that sends headers byte by byte without finishing, are each closed within the timeout (+ 1 s margin); while 4 such clients are connected, a well-formed AdmissionReview is answered once they are closed, within 2 × the timeout; on the webhook listener, an idle keep-alive connection is closed after `MIMIC_WEBHOOK_REQUEST_TIMEOUT` (test with 1 s): with 2 slots held by idle connections, a well-formed AdmissionReview on a new connection is answered within the timeout + 1 s, and the idle connections are closed. On the sidecar API listener, an idle keep-alive connection stays open for 60 s (test with an injectable idle duration, and an open connection after 500 ms). Invalid values of both variables exit with code 2 (FND-01). |
 | INJ-20 | **I.** The controller watches its `MutatingWebhookConfiguration`: when a webhook's `caBundle` is changed or emptied by another client, the controller restores the Secret's CA in every webhook within 10 s, without issuing a new certificate (process test against the fake API server). |
 | INJ-21 | **U.** Every literal `env` value in the patch has each `$` doubled (`MIMIC_APP_PROBES` with a probe path `/x/$(HOME)/$$` and a header value `a$b` decodes, after applying the kubelet's expansion rules, to the original probes). A pod with an app container named `mimic-init` or `mimic-sidecar`, or with an init container named `mimic-init` and no `mimic-sidecar`, is skipped as `name-conflict`. |
 | INJ-22 | **I.** Running `mimic-init` twice, and after a first run whose IPv6 restore failed, results in rules that contain exactly one jump from each built-in chain per family (the fake restore scripts record the inputs; the generated input makes the jumps idempotent). **U.** With only `::1` (or no line) in `/proc/net/if_inet6` content, IPv6 is skipped; with a link-local or global address it is installed (unit test of the parser). |
