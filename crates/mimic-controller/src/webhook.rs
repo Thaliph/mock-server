@@ -1220,6 +1220,46 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn msx_05_the_injection_patch_is_the_same_for_both_policies() {
+        use crate::workloads::MockSettings;
+        use mimic_core::mock::MatchPolicy;
+        // The root certificate differs between two routers (each has its own seed): the rest is the same.
+        let patch_for = |policy| async move {
+            let cache = WorkloadCache::synced_with_settings(&[("shop", "w1", "shop", &[], &[])]);
+            cache.set_mock(
+                "shop",
+                "w1",
+                MockSettings {
+                    mock: true,
+                    matching: policy,
+                    ..MockSettings::default()
+                },
+            );
+            let (router, _, _) = setup_cache(cache, true);
+            let out = admit(&router, "/inject/namespace", review("u", "shop", &pod())).await;
+            let mut env = sidecar_env(&out);
+            env.remove("MIMIC_TLS_CA");
+            let ops: Vec<(Value, Value)> = patch_of(&out)
+                .into_iter()
+                .map(|op| (op["op"].clone(), op["path"].clone()))
+                .collect();
+            (env, ops)
+        };
+        let (strict, lenient) = (
+            patch_for(MatchPolicy::Strict).await,
+            patch_for(MatchPolicy::Lenient).await,
+        );
+        assert_eq!(strict.0["MIMIC_MODE"], "mock");
+        assert_eq!(strict, lenient);
+        assert!(
+            !strict
+                .0
+                .keys()
+                .any(|name| name.to_ascii_lowercase().contains("match"))
+        );
+    }
+
+    #[tokio::test]
     async fn dsc_20_no_redaction_means_no_variable() {
         let (router, _, _) = setup_tls(true, &[("shop", "w1", "shop", &[])], true);
         let out = admit(&router, "/inject/namespace", review("u", "shop", &pod())).await;
