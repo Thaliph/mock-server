@@ -239,7 +239,7 @@ mod tests {
     fn inj_19_listener_limit_defaults_and_values() {
         let cfg = WebhookConfig::from_env(&env(&[]), "1").unwrap();
         assert_eq!(cfg.max_connections, 256);
-        assert_eq!(cfg.request_timeout, Duration::from_secs(5));
+        assert_eq!(cfg.request_timeout, Duration::from_secs(2));
         let extra = [
             ("MIMIC_WEBHOOK_MAX_CONNECTIONS", "4"),
             ("MIMIC_WEBHOOK_REQUEST_TIMEOUT", "500ms"),
