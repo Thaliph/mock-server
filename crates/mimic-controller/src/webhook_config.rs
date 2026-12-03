@@ -129,7 +129,7 @@ fn max_connections(env: &Env) -> Result<usize, ConfigError> {
 
 fn request_timeout(env: &Env) -> Result<Duration, ConfigError> {
     let var = "MIMIC_WEBHOOK_REQUEST_TIMEOUT";
-    let value = env.duration_or(var, Duration::from_secs(5))?;
+    let value = env.duration_or(var, Duration::from_secs(2))?;
     if value.is_zero() {
         let given = env.optional(var).unwrap_or_default();
         return Err(ConfigError::invalid(
