@@ -1032,6 +1032,32 @@ done
 lint mesh.off --set mesh.enabled=false
 echo "msh_29: the mesh RBAC is read-only on what it watches, patch on mimicconfigs/status; the mesh values render their variables"
 
+# MWC-03 (#606): the controller reads the ready replicas with `get` on deployments/status and nothing else of
+# it; the CRD holds observedGeneration, readyReplicas and the conditions list map, and prints Applied.
+for variant in "" "--set mesh.enabled=false"; do
+  # shellcheck disable=SC2086
+  rbac=$(render $variant | yq 'select(.kind == "ClusterRole" and .metadata.name == "mimic-controller")')
+  [[ $(printf '%s\n' "$rbac" | yq -o=json -I=0 '[.rules[] | select(.resources[] == "deployments/status")]') \
+    == '[{"apiGroups":["apps"],"resources":["deployments/status"],"verbs":["get"]}]' ]] \
+    || fail "mwc_03: the ClusterRole does not have exactly one rule, get on deployments/status ($variant)"
+done
+[[ $(render --set mesh.enabled=false | yq 'select(.kind == "ClusterRole" and .metadata.name == "mimic-controller")' | yq -r '[.rules[] | select(.resources[] == "deployments")] | length') == 0 ]] \
+  || fail "mwc_03: with mesh.enabled=false the ClusterRole has a rule on deployments"
+mw_status=$(printf '%s\n' "$crd_props" | yq '.status.properties')
+[[ $(printf '%s\n' "$mw_status" | yq -o=json -I=0 '.observedGeneration | [.type, .minimum]') == '["integer",0]' ]] \
+  || fail "mwc_03: status.observedGeneration is not an integer of 0 or more"
+[[ $(printf '%s\n' "$mw_status" | yq -o=json -I=0 '.mode.properties.readyReplicas | [.type, .default]') == '["integer",0]' ]] \
+  || fail "mwc_03: status.mode.readyReplicas is not an integer that defaults to 0"
+[[ $(printf '%s\n' "$mw_status" | yq -o=json -I=0 '.conditions | [.type, .maxItems, ."x-kubernetes-list-type", ."x-kubernetes-list-map-keys"]') == '["array",8,"map",["type"]]' ]] \
+  || fail "mwc_03: status.conditions is not an array of at most 8 items, a list map by type"
+[[ $(printf '%s\n' "$mw_status" | yq -o=json -I=0 '.conditions.items | [(.required | sort), (.properties | keys | sort)]') \
+  == '[["lastTransitionTime","message","reason","status","type"],["lastTransitionTime","message","observedGeneration","reason","status","type"]]' ]] \
+  || fail "mwc_03: a condition does not have the fields of metav1.Condition"
+[[ $(yq 'select(.kind == "CustomResourceDefinition" and .metadata.name == "mimicworkloads.mimic.platform.io") | .spec.versions[0].additionalPrinterColumns[] | select(.name == "Applied") | .jsonPath' "$tmp/default.yaml") \
+  == '.status.conditions[?(@.type=="ModeApplied")].status' ]] \
+  || fail "mwc_03: the CRD does not print Applied from the ModeApplied condition"
+echo "mwc_03: get on deployments/status only, the CRD holds observedGeneration, readyReplicas and conditions, and prints Applied"
+
 # MSH-84 (#441): the load test rules do not repeat the endpointslices rule of the mesh ones.
 slices=$(render --set loadTest.enabled=true --set image.digest="$digest" | yq 'select(.kind == "ClusterRole" and .metadata.name == "mimic-controller")' \
   | yq -r '[.rules[] | select(.resources[] == "endpointslices")] | length')

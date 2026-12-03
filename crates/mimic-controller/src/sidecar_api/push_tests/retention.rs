@@ -25,6 +25,7 @@ fn mode(s: &Setup, mock: bool) {
             discovery: !mock,
             factor: 100,
             passthrough: Vec::new(),
+            ..MockSettings::default()
         },
     );
 }
@@ -392,6 +393,7 @@ fn mock_workload(s: &Setup, deployment: &str) {
             discovery: false,
             factor: 100,
             passthrough: Vec::new(),
+            ..MockSettings::default()
         },
     );
 }

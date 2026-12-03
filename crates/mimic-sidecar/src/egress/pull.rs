@@ -125,7 +125,11 @@ impl Puller {
         // app sends much traffic (spec §7.7).
         loop {
             let wait = self.pull().await;
-            sleep(wait).await;
+            // A view that changed the mode asks for the policy at once (spec §7.9, #608).
+            tokio::select! {
+                () = sleep(wait) => {}
+                () = self.snapshot.mode().pull_requested() => {}
+            }
         }
     }
 
@@ -250,6 +254,10 @@ impl Puller {
         let mut request = self.http.get(url).bearer_auth(token.trim());
         if let Some(etag) = self.snapshot.etag() {
             request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+        // In mock, the relayed destinations (spec §7.7, #608); never a byte of a stream.
+        if let Some(relayed) = self.snapshot.mode().relayed_header() {
+            request = request.header("mimic-relayed", relayed);
         }
         // Without the URL: it is the configured one, and nothing else is useful here.
         request.send().await.map_err(|e| {

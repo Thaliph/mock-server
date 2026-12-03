@@ -1,5 +1,6 @@
 //! Injection decision (spec §7.1): which pods get the sidecar, which are skipped and why.
 
+use crate::mock::TcpPolicy;
 use k8s_openapi::api::core::v1::{Container, HTTPGetAction, Pod, Probe, ResourceRequirements};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use serde_json::{Value, json};
@@ -277,6 +278,8 @@ pub struct TlsWiring {
     pub latency_factor: String,
     /// `spec.mock.passthrough` of the deployment, sorted and deduplicated.
     pub mock_passthrough: Vec<String>,
+    /// The effective TCP policy of the deployment (spec §7, #608).
+    pub mock_tcp: TcpPolicy,
 }
 
 /// Injection patch of `pod`, owned by `deployment`.
@@ -340,6 +343,9 @@ pub fn patch(
     }
     if !tls.mock_passthrough.is_empty() {
         sidecar_env.push(json!({"name": "MIMIC_MOCK_PASSTHROUGH", "value": literal(&tls.mock_passthrough.join(","))}));
+    }
+    if tls.mock_tcp == TcpPolicy::Refuse {
+        sidecar_env.push(json!({"name": "MIMIC_MOCK_TCP", "value": TcpPolicy::Refuse.as_str()}));
     }
     // Bounds the glibc allocator of the sidecar (spec §7.1, MCK-18).
     sidecar_env.push(json!({"name": "MALLOC_ARENA_MAX", "value": "2"}));
@@ -1036,6 +1042,7 @@ mod tests {
             mode: "discovery".into(),
             latency_factor: "1".into(),
             mock_passthrough: Vec::new(),
+            mock_tcp: TcpPolicy::Relay,
         }
     }
 
@@ -1756,6 +1763,23 @@ mod tests {
             "*.corp.example,db.example.com"
         );
         // Byte-identical for the same input (INJ-03).
+        assert_eq!(apply_with(&pod(), &tls), apply_with(&pod(), &tls));
+    }
+
+    #[test]
+    fn mtc_01_the_patch_sets_mimic_mock_tcp_for_refuse_only() {
+        let env = |tls: &TlsWiring| {
+            let doc = apply_with(&pod(), tls);
+            env_of(&doc["spec"]["initContainers"][1])
+        };
+        let mut tls = wiring();
+        tls.mode = "mock".into();
+        assert!(!env(&tls).contains_key("MIMIC_MOCK_TCP"));
+        tls.mock_tcp = TcpPolicy::Refuse;
+        assert_eq!(env(&tls)["MIMIC_MOCK_TCP"]["value"], "refuse");
+        // The policy goes with the pod whatever its mode: a later switch to mock uses it.
+        tls.mode = "discovery".into();
+        assert_eq!(env(&tls)["MIMIC_MOCK_TCP"]["value"], "refuse");
         assert_eq!(apply_with(&pod(), &tls), apply_with(&pod(), &tls));
     }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end checks on kind (MSH-28, CHT-08, NON-08, MON-02, MON-21, FND-08, FND-09, INJ-11..INJ-17, INJ-23, PRX-14, TLS-24..TLS-26, DSC-20, DSC-22, CTL-19..CTL-21, UI-11, UI-12, UI-14, EGR-19, SHR-19, SHR-20, PUL-19, GRP-28, GRP-35, GRP-46, MCK-19, LDT-16, LDT-19 E, ADM-61 via scripts/e2e-load.sh --suite).
+# End-to-end checks on kind (FMM-02, FMM-03, MSH-28, CHT-08, NON-08, MON-02, MON-21, FND-08, FND-09, INJ-11..INJ-17, INJ-23, PRX-14, TLS-24..TLS-26, DSC-20, DSC-22, CTL-19..CTL-21, UI-11, UI-12, UI-14, EGR-19, SHR-19, SHR-20, PUL-19, GRP-28, GRP-35, GRP-46, MCK-19, LDT-16, LDT-19 E, ADM-61 via scripts/e2e-load.sh --suite).
 # Idempotent:
 # reuses the cluster if it exists; the scenario namespaces are recreated on each run.
 #
@@ -125,9 +125,14 @@ cleanup() {
     [[ -z ${RTE_55_CRDS:-} ]] || kubectl delete -f "$WORK/gateway-standard.yaml" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   fi
   if [[ -n ${HA_05_CLEANUP:-} ]]; then
-    kubectl -n "$NS" scale deploy/$RELEASE-controller --replicas="${ha_replicas:-2}" >/dev/null 2>&1 || true
-    kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=3m >/dev/null 2>&1 || true
-    kubectl delete namespace ha-05 ha-05-p --ignore-not-found --wait=false >/dev/null 2>&1 || true
+    # Only on the cluster of this run (#634).
+    if e2e_on_cluster; then
+      kubectl -n "$NS" scale deploy/$RELEASE-controller --replicas="${ha_replicas:-2}" >/dev/null 2>&1 || true
+      kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=3m >/dev/null 2>&1 || true
+      kubectl delete namespace ha-05 ha-05-p --ignore-not-found --wait=false >/dev/null 2>&1 || true
+    else
+      echo "FAIL the current context is not kind-$CLUSTER: the restore of ha_05 is skipped" >&2
+    fi
   fi
   if [[ -n ${HA_06_CLEANUP:-} ]]; then
     # mimic-injector may point at the tarpit: back to the recorded services, on the cluster of this run only.
@@ -142,15 +147,44 @@ cleanup() {
     fi
   fi
   if [[ -n ${HA_07_CLEANUP:-} ]]; then
-    kubectl -n "$NS" scale statefulset/$RELEASE-valkey --replicas=1 >/dev/null 2>&1 || true
-    kubectl -n "$NS" rollout status statefulset/$RELEASE-valkey --timeout=3m >/dev/null 2>&1 || true
-    kubectl delete namespace ha-07 --ignore-not-found --wait=false >/dev/null 2>&1 || true
+    if e2e_on_cluster; then
+      kubectl -n "$NS" scale statefulset/$RELEASE-valkey --replicas=1 >/dev/null 2>&1 || true
+      kubectl -n "$NS" rollout status statefulset/$RELEASE-valkey --timeout=3m >/dev/null 2>&1 || true
+      kubectl delete namespace ha-07 --ignore-not-found --wait=false >/dev/null 2>&1 || true
+    else
+      echo "FAIL the current context is not kind-$CLUSTER: the restore of ha_07 is skipped" >&2
+    fi
+  fi
+  if [[ -n ${FMM_02_CLEANUP:-} ]]; then
+    # The controller may be at 0 and mimic-injector deleted: back to what the release says (the runbook's restore).
+    # Only on the cluster of this run: another context means no restore (#634).
+    if e2e_on_cluster; then
+      kubectl -n "$NS" scale deploy/$RELEASE-controller --replicas="${fmm_replicas:-2}" >/dev/null 2>&1 || true
+      if ! kubectl get mutatingwebhookconfiguration $RELEASE-injector >/dev/null 2>&1; then
+        helm upgrade $RELEASE deploy/helm/mimic -n "$NS" --reuse-values --wait --timeout 4m >/dev/null 2>&1 || true
+      fi
+      kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=3m >/dev/null 2>&1 || true
+      kubectl delete namespace fmm-02-a fmm-02-b fmm-02-p --ignore-not-found --wait=false >/dev/null 2>&1 || true
+    else
+      echo "FAIL the current context is not kind-$CLUSTER: the restore of fmm_02 is skipped" >&2
+    fi
+  fi
+  if [[ -n ${FMM_03_CLEANUP:-} ]]; then
+    # Valkey and the controller Ready again, whatever the section did to them.
+    if e2e_on_cluster; then
+      kubectl -n "$NS" rollout status statefulset/$RELEASE-valkey --timeout=3m >/dev/null 2>&1 || true
+      kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=3m >/dev/null 2>&1 || true
+      kubectl delete namespace fmm-03 fmm-03-users --ignore-not-found --wait=false >/dev/null 2>&1 || true
+    else
+      echo "FAIL the current context is not kind-$CLUSTER: the restore of fmm_03 is skipped" >&2
+    fi
   fi
   [[ $BUILT == 1 ]] && docker rmi "$IMAGE" "$INIT_IMAGE" >/dev/null 2>&1 || true
   for image in "${DERIVED[@]}"; do docker rmi "$image" >/dev/null 2>&1 || true; done
   [[ -z ${CHROME:-} ]] || docker rm -f "$CHROME" >/dev/null 2>&1 || true
   [[ -z $WORK ]] || rm -rf "$WORK"
   [[ $KEEP_CLUSTER == 1 ]] || kind delete cluster --name "$CLUSTER"
+  [[ -z ${E2E_KUBECONFIG:-} ]] || rm -f "$E2E_KUBECONFIG"
 }
 trap cleanup EXIT
 
@@ -394,6 +428,12 @@ CAN_ID=ctl_19 can no "update mimicworkloads" update mimicworkloads.mimic.platfor
 CAN_ID=ctl_19 can no "patch mimicworkloads" patch mimicworkloads.mimic.platform.io -A
 CAN_ID=ctl_19 can no "get pods in every namespace" get pods -A
 CAN_ID=ctl_19 can no "list replicasets" list replicasets.apps -A
+# MWC-03 (#606): the ready replicas of a Deployment through its status, read only.
+CAN_ID=mwc_03 can yes "get deployments/status" get deployments.apps --subresource=status -A
+CAN_ID=mwc_03 can no "list deployments/status" list deployments.apps --subresource=status -A
+CAN_ID=mwc_03 can no "watch deployments/status" watch deployments.apps --subresource=status -A
+CAN_ID=mwc_03 can no "patch deployments/status" patch deployments.apps --subresource=status -A
+CAN_ID=mwc_03 can no "update deployments/status" update deployments.apps --subresource=status -A
 
 # The ValidatingAdmissionPolicy: as the controller account only caBundle may change.
 orig_cb=$(kubectl get mutatingwebhookconfiguration $cfg -o jsonpath='{.webhooks[0].clientConfig.caBundle}')
@@ -415,9 +455,9 @@ denied "the controller adds an annotation" kubectl patch mutatingwebhookconfigur
   || fail "inj_12: restoring the caBundle failed"
 
 # CTL-19: the CRD has the status subresource and the printer columns of spec §7.4.
-log "ctl_19: the CRD has the status subresource and the printer columns Mode, Endpoints, Pods, Last push, Mode pods"
+log "ctl_19: the CRD has the status subresource and the printer columns Mode, Endpoints, Pods, Last push, Mode pods, Applied"
 crd_columns=$(kubectl get crd mimicworkloads.mimic.platform.io -o jsonpath='{range .spec.versions[0].additionalPrinterColumns[*]}{.name}{"|"}{end}')
-[[ $crd_columns == 'Mode|Endpoints|Pods|Last push|Mode pods|' ]] || fail "ctl_19: printer columns are '$crd_columns'"
+[[ $crd_columns == 'Mode|Endpoints|Pods|Last push|Mode pods|Applied|' ]] || fail "ctl_19: printer columns are '$crd_columns'"
 [[ $(kubectl get crd mimicworkloads.mimic.platform.io -o jsonpath='{.spec.versions[0].subresources.status}') == '{}' ]] \
   || fail "ctl_19: the CRD has no status subresource"
 
@@ -1075,11 +1115,6 @@ done
 # the API server cannot reach the webhook port. A Valkey outage does not stop injection. Each section puts back what it
 # changes (the controller's replicas, the values of the release, Valkey); its trap does the same on a failure.
 
-# e2e_on_cluster: the current context is the kind cluster of this run (also in the e2e library from #614; defined here
-# only when the library does not have it yet).
-if ! declare -F e2e_on_cluster >/dev/null; then
-  e2e_on_cluster() { [[ $(kubectl config current-context) == "kind-$CLUSTER" ]]; }
-fi
 # ha_wait <seconds> <command...>: the command succeeds within the time, polled once a second (a clock, not a count).
 ha_wait() {
   local end=$((SECONDS + $1))
@@ -7058,6 +7093,316 @@ wait "$adm_31_hold" 2>/dev/null || true
 kubectl delete namespace adm-31 --wait=false >/dev/null
 ADM_31_CLEANUP=
 echo "adm_31: 60 POST were 200 with $adm_31_retried queue-timeout retries ($adm_31_lines refusal lines on $adm_31_busy), the direct GET was 503 with the pod's fields, then 200 once the config was deleted"
+
+# --- Failure matrix (#614, spec §11.2, §12.35 FMM-02, FMM-03) ----------------------------------------------------------
+# The runbook "Emergency: stop injection" (docs/wiki/Operations.md) run on the cluster, then the loss of the data of a
+# mocked deployment. The sections touch their own namespaces and three objects of the release: the controller's replicas,
+# `mimic-injector` and the Valkey pod. The cleanup of each puts them back (a controller scaled to 0, a deleted
+# `mimic-injector` through `helm upgrade --reuse-values`, Valkey and the controller Ready).
+
+# fmm_wait <seconds> <command...>: the command succeeds within the time, polled once a second (a clock, not a count).
+fmm_wait() {
+  local end=$((SECONDS + $1))
+  shift
+  while ! "$@" 2>/dev/null; do
+    (( SECONDS < end )) || return 1
+    sleep 1
+  done
+}
+# fmm_failed_create <namespace>: a FailedCreate event of the namespace names the injector webhook.
+fmm_failed_create() {
+  local events
+  events=$(kubectl -n "$1" get events --field-selector reason=FailedCreate -o jsonpath='{.items[*].message}') || return 1
+  [[ $events == *inject.mimic.platform.io* ]]
+}
+# fmm_live <namespace> <count>: the Deployment app has exactly <count> Running pods (not being deleted).
+fmm_live() { [[ $(live_pods "$1" app=app | wc -l) == "$2" ]]; }
+# fmm_new_pod <namespace> <old pod>: the Running pod of app that is not <old pod>.
+fmm_new_pod() { live_pods "$1" app=app | grep -vx "$2" | head -1; }
+# fmm_no_sidecar <namespace> <pod>: no mimic-sidecar init container, no injected or skipped annotation.
+fmm_no_sidecar() {
+  local names annotations
+  names=$(jp "$1" "$2" '{.spec.initContainers[*].name}') || return 1
+  annotations=$(jp "$1" "$2" '{.metadata.annotations}') || return 1
+  [[ $names != *mimic-sidecar* && $annotations != *mimic.platform.io/injected* && $annotations != *mimic.platform.io/skipped* ]]
+}
+# fmm_cabundles: how many webhooks of mimic-injector have the recorded CA (base64) as their caBundle.
+fmm_cabundles() {
+  kubectl get mutatingwebhookconfiguration $RELEASE-injector -o json \
+    | jq -r --arg ca "$fmm_ca" '[.webhooks[] | select(.clientConfig.caBundle == $ca)] | length'
+}
+# fmm_ready_pods <label selector>: how many of the pods of the selector in $NS are Ready.
+fmm_ready_pods() {
+  kubectl -n "$NS" get pods -l "$1" -o json \
+    | jq '[.items[] | select(.metadata.deletionTimestamp == null and (.status.conditions // [] | any(.type == "Ready" and .status == "True")))] | length'
+}
+fmm_three_cabundles() { [[ $(fmm_cabundles) == 3 ]]; }
+fmm_controller_selector=app.kubernetes.io/name=mimic-controller
+
+log "fmm_02: the runbook's option A and option B let pods start without a sidecar while the controller is down; the restore puts injection back"
+fmm_02_start=$SECONDS
+FMM_02_CLEANUP=1
+e2e_on_cluster || fail "fmm_02: the current context is not kind-$CLUSTER"
+ns_fresh fmm-02-a mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
+ns_fresh fmm-02-b mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
+ns_fresh fmm-02-p pod-security.kubernetes.io/enforce=privileged
+deploy_sleeper fmm-02-a app
+deploy_sleeper fmm-02-b app
+for fmm_ns in fmm-02-a fmm-02-b; do
+  kubectl -n "$fmm_ns" rollout status deploy/app --timeout=3m >/dev/null || fail "fmm_02: app of $fmm_ns did not roll out"
+  [[ $(jp "$fmm_ns" "$(live_pods "$fmm_ns" app=app)" '{.spec.initContainers[*].name}') == *mimic-sidecar* ]] \
+    || fail "fmm_02: the pod of $fmm_ns is not injected"
+done
+fmm_02_old_a=$(live_pods fmm-02-a app=app)
+fmm_02_old_b=$(live_pods fmm-02-b app=app)
+
+# The state to restore: the values of the release, the controller's replicas, both Secrets and the configuration.
+fmm_replicas=$(kubectl -n "$NS" get deploy $RELEASE-controller -o jsonpath='{.spec.replicas}')
+fmm_02_values=$(helm -n "$NS" get values $RELEASE -o json | jq -S .) || fail "fmm_02: cannot read the values of the release"
+fmm_02_tls=$(kubectl -n "$NS" get secret $RELEASE-webhook-tls -o json | jq -S .data) || fail "fmm_02: cannot read mimic-webhook-tls"
+fmm_02_ca=$(kubectl -n "$NS" get secret $RELEASE-tls-ca -o json | jq -S .data) || fail "fmm_02: cannot read mimic-tls-ca"
+fmm_ca=$(secret_key 'ca\.crt')
+[[ -n $fmm_ca && $(fmm_cabundles) == 3 ]] || fail "fmm_02: the 3 webhooks do not carry the CA of the Secret before the stop"
+kubectl get mutatingwebhookconfiguration $RELEASE-injector -o name >/dev/null || fail "fmm_02: no mimic-injector before the stop"
+
+# 1. No controller: a scale-up creates no pod in scope.
+e2e_on_cluster || fail "fmm_02: the current context is not kind-$CLUSTER, before the scale to 0"
+kubectl -n "$NS" scale deploy/$RELEASE-controller --replicas=0 >/dev/null
+kubectl -n "$NS" wait --for=delete pod -l $fmm_controller_selector --timeout=120s >/dev/null \
+  || fail "fmm_02: the controller pods did not go away"
+kubectl -n fmm-02-a scale deploy/app --replicas=2 >/dev/null
+fmm_wait 30 fmm_failed_create fmm-02-a || fail "fmm_02: no FailedCreate event naming inject.mimic.platform.io in fmm-02-a within 30 s"
+fmm_live fmm-02-a 1 || fail "fmm_02: a second pod of fmm-02-a exists while the controller is down"
+
+# 2. Option A: remove the label of the namespace.
+kubectl label namespace fmm-02-a mimic.platform.io/inject- >/dev/null
+fmm_wait 30 fmm_live fmm-02-a 2 || fail "fmm_02: option A: the second pod of fmm-02-a was not Running within 30 s"
+fmm_02_new_a=$(fmm_new_pod fmm-02-a "$fmm_02_old_a")
+fmm_no_sidecar fmm-02-a "$fmm_02_new_a" || fail "fmm_02: option A: the new pod $fmm_02_new_a has a sidecar or an annotation of mimic"
+
+# 3. A pod that carries the pod label itself still goes to the webhook in a namespace without a label.
+fmm_bare() { kubectl -n fmm-02-p run bare --image="$PY" --labels=mimic.platform.io/inject=enabled --command -- sleep 3600 2>&1; }
+if fmm_02_out=$(fmm_bare); then fail "fmm_02: option A: the bare pod with the label enabled was accepted in fmm-02-p"; fi
+[[ $fmm_02_out == *pod.inject.mimic.platform.io* ]] || fail "fmm_02: option A: the refusal of the bare pod does not name pod.inject.mimic.platform.io: $fmm_02_out"
+
+# 4. Option B: delete the configuration.
+kubectl -n fmm-02-b scale deploy/app --replicas=2 >/dev/null
+fmm_wait 30 fmm_failed_create fmm-02-b || fail "fmm_02: no FailedCreate event naming inject.mimic.platform.io in fmm-02-b within 30 s"
+e2e_on_cluster || fail "fmm_02: the current context is not kind-$CLUSTER, before the delete of mimic-injector"
+kubectl delete mutatingwebhookconfiguration $RELEASE-injector >/dev/null
+fmm_wait 30 fmm_live fmm-02-b 2 || fail "fmm_02: option B: the second pod of fmm-02-b was not Running within 30 s"
+fmm_02_new_b=$(fmm_new_pod fmm-02-b "$fmm_02_old_b")
+fmm_no_sidecar fmm-02-b "$fmm_02_new_b" || fail "fmm_02: option B: the new pod $fmm_02_new_b has a sidecar or an annotation of mimic"
+fmm_02_out=$(fmm_bare) || fail "fmm_02: option B: the bare pod was refused: $fmm_02_out"
+fmm_no_sidecar fmm-02-p bare || fail "fmm_02: option B: the bare pod carries an annotation of mimic"
+
+# 5. Restore, step 1: the replicas. Without the configuration each controller pod stays unready.
+e2e_on_cluster || fail "fmm_02: the current context is not kind-$CLUSTER, before the scale back up"
+kubectl -n "$NS" scale deploy/$RELEASE-controller --replicas="$fmm_replicas" >/dev/null
+fmm_certificate_warned() {
+  local p n=0
+  for p in $(kubectl -n "$NS" get pods -l $fmm_controller_selector -o jsonpath='{.items[*].metadata.name}'); do
+    found -F 'webhook certificate not in place yet' < <(kubectl -n "$NS" logs "$p") && n=$((n + 1))
+  done
+  (( n == fmm_replicas ))
+}
+fmm_wait 60 fmm_certificate_warned || fail "fmm_02: not every controller pod wrote WARN 'webhook certificate not in place yet' within 60 s"
+# fmm_readyz <pod>: the HTTP code of /readyz of the controller pod, through a port-forward (000 until it listens).
+fmm_readyz() {
+  local port=$((29000 + RANDOM % 1000)) pf code=000
+  kubectl -n "$NS" port-forward "pod/$1" "$port:8081" >/dev/null 2>&1 &
+  pf=$!
+  for _ in $(seq 20); do
+    code=$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' "localhost:$port/readyz") || code=000
+    [[ $code != 000 ]] && break
+    sleep 0.5
+  done
+  kill "$pf" 2>/dev/null || true
+  wait "$pf" 2>/dev/null || true
+  echo "$code"
+}
+for fmm_pod in $(kubectl -n "$NS" get pods -l $fmm_controller_selector -o jsonpath='{.items[*].metadata.name}'); do
+  [[ $(fmm_readyz "$fmm_pod") == 503 ]] || fail "fmm_02: /readyz of $fmm_pod is not 503 without mimic-injector"
+done
+[[ $(fmm_ready_pods $fmm_controller_selector) == 0 ]] || fail "fmm_02: a controller pod is Ready without mimic-injector"
+if kubectl get mutatingwebhookconfiguration $RELEASE-injector >/dev/null 2>&1; then fail "fmm_02: mimic-injector exists again before the helm upgrade"; fi
+
+# 6. Restore, step 2: helm upgrade with the values of the release, the chart of this run.
+e2e_on_cluster || fail "fmm_02: the current context is not kind-$CLUSTER, before the helm upgrade"
+fmm_helm_start=$SECONDS
+helm upgrade $RELEASE deploy/helm/mimic -n "$NS" --reuse-values --wait --timeout 4m >/dev/null \
+  || fail "fmm_02: helm upgrade --reuse-values --wait did not succeed"
+(( SECONDS - fmm_helm_start <= 240 )) || fail "fmm_02: helm upgrade took $((SECONDS - fmm_helm_start)) s"
+kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m >/dev/null || fail "fmm_02: the controller is not Ready after the upgrade"
+[[ $(fmm_ready_pods $fmm_controller_selector) == "$fmm_replicas" ]] || fail "fmm_02: not all $fmm_replicas controller pods are Ready after the upgrade"
+[[ $(kubectl get mutatingwebhookconfiguration $RELEASE-injector -o json | jq '.webhooks | length') == 3 ]] \
+  || fail "fmm_02: mimic-injector has not 3 webhooks after the upgrade"
+fmm_wait 60 fmm_three_cabundles || fail "fmm_02: the caBundle of the 3 webhooks is not the recorded CA within 60 s"
+
+# 7. Nothing else changed.
+[[ $(helm -n "$NS" get values $RELEASE -o json | jq -S .) == "$fmm_02_values" ]] || fail "fmm_02: the values of the release changed"
+[[ $(kubectl -n "$NS" get secret $RELEASE-webhook-tls -o json | jq -S .data) == "$fmm_02_tls" ]] || fail "fmm_02: mimic-webhook-tls changed"
+[[ $(kubectl -n "$NS" get secret $RELEASE-tls-ca -o json | jq -S .data) == "$fmm_02_ca" ]] || fail "fmm_02: mimic-tls-ca changed"
+
+# 8. Restore, steps 3 and 4: the label, then the rollout of the pods without a sidecar.
+kubectl label namespace fmm-02-a mimic.platform.io/inject=enabled >/dev/null
+for fmm_ns in fmm-02-a fmm-02-b; do
+  kubectl -n "$fmm_ns" rollout restart deploy/app >/dev/null
+  kubectl -n "$fmm_ns" rollout status deploy/app --timeout=3m >/dev/null || fail "fmm_02: app of $fmm_ns did not roll out after the restore"
+  for fmm_pod in $(live_pods "$fmm_ns" app=app); do
+    [[ $(jp "$fmm_ns" "$fmm_pod" '{.spec.initContainers[*].name}') == *mimic-sidecar* \
+      && $(jp "$fmm_ns" "$fmm_pod" '{.metadata.annotations}') == *mimic.platform.io/injected* ]] \
+      || fail "fmm_02: the pod $fmm_pod of $fmm_ns has no sidecar after the restore"
+  done
+done
+kubectl delete namespace fmm-02-a fmm-02-b fmm-02-p --wait=false >/dev/null
+FMM_02_CLEANUP=
+echo "fmm_02: option A and option B let pods start without a sidecar, the restore put injection back; $((SECONDS - fmm_02_start)) s"
+
+log "fmm_03: a restart of Valkey with persistence keeps the mock; the loss of the keys of front empties it: one WARN, then 599"
+fmm_03_start=$SECONDS
+FMM_03_CLEANUP=1
+e2e_on_cluster || fail "fmm_03: the current context is not kind-$CLUSTER"
+ns_fresh fmm-03-users pod-security.kubernetes.io/enforce=privileged
+ns_fresh fmm-03 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
+for fmm_ns in fmm-03-users fmm-03; do
+  kubectl -n "$fmm_ns" create configmap apps-code --from-file=service.py=scripts/e2e/apps/service.py >/dev/null
+done
+kubectl -n fmm-03-users apply -f scripts/e2e/apps/users.yaml >/dev/null
+kubectl -n fmm-03-users scale deploy/users --replicas=1 >/dev/null
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: mimic.platform.io/v1alpha1
+kind: MimicWorkload
+metadata: {name: front, namespace: fmm-03}
+spec: {deployment: front, mode: discovery}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: front, namespace: fmm-03}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: front}}
+  template:
+    metadata: {labels: {app: front}}
+    spec:
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: app
+          image: $PY
+          command: [python3, /code/service.py]
+          env: [{name: APP_NAME, value: front}]
+          ports: [{name: api, containerPort: 8080}]
+          readinessProbe: {tcpSocket: {port: api}, periodSeconds: 1}
+          volumeMounts: [{name: code, mountPath: /code, readOnly: true}]
+      volumes:
+        - {name: code, configMap: {name: apps-code}}
+YAML
+kubectl -n fmm-03-users rollout status deploy/users --timeout=3m >/dev/null || fail "fmm_03: users did not roll out"
+kubectl -n fmm-03 rollout status deploy/front --timeout=3m >/dev/null || fail "fmm_03: front did not roll out"
+has_mimic fmm-03 app=front || fail "fmm_03: front was not injected"
+fmm_front=$(live_pods fmm-03 app=front)
+[[ -n $fmm_front && $(wc -l <<<"$fmm_front") == 1 ]] || fail "fmm_03: front has not exactly one pod"
+
+# fmm_call: one GET of users from the app container of front, through the sidecar: "<status> <x-mimic-miss>".
+fmm_call() {
+  kubectl -n fmm-03 exec "$fmm_front" -c app -- python3 -c '
+import urllib.error, urllib.request
+try:
+    r = urllib.request.urlopen("http://users.fmm-03-users.svc:8080/users/1", timeout=10)
+    print(r.status, r.headers.get("x-mimic-miss", "-"))
+except urllib.error.HTTPError as e:
+    print(e.code, e.headers.get("x-mimic-miss", "-"))
+'
+}
+# fmm_users_lines: the access lines of users.
+fmm_users_lines() {
+  local log
+  log=$(kubectl -n fmm-03-users logs deploy/users -c app) || return 1
+  jq -R -s 'split("\n") | map(fromjson? | select(. != null and .method != null)) | length' <<<"$log"
+}
+# fmm_metric <series>: the sidecar's value of the exact series of front, 0 when absent.
+fmm_metric() {
+  local file=$WORK/fmm03-metrics.txt v
+  sidecar_scrape fmm-03 "$fmm_front" > "$file" || return 1
+  v=$(series "$file" "$1")
+  echo "${v:-0}"
+}
+# fmm_pulls: the pulls of the sidecar that got data (ok) or no change (not_modified).
+fmm_pulls() {
+  local ok nm
+  ok=$(fmm_metric 'mimic_egress_pulls_total{result="ok"}') || return 1
+  nm=$(fmm_metric 'mimic_egress_pulls_total{result="not_modified"}') || return 1
+  echo $((ok + nm))
+}
+# fmm_emptied: the WARN lines "mock set emptied" of the sidecar.
+fmm_emptied() {
+  local log
+  log=$(kubectl -n fmm-03 logs "$fmm_front" -c mimic-sidecar) || return 1
+  jq -R -s 'split("\n") | map(fromjson? | select(. != null and .message == "mock set emptied")) | length' <<<"$log"
+}
+
+for _ in $(seq 5); do [[ $(fmm_call) == "200 -" ]] || fail "fmm_03: a call of front to users in discovery did not get 200"; done
+fmm_03_users=$(fmm_users_lines) || fail "fmm_03: cannot read the log of users"
+(( fmm_03_users == 5 )) || fail "fmm_03: users wrote $fmm_03_users access lines for the 5 calls"
+fmm_has_template() {
+  sidecar_get fmm-03 "$fmm_front" /egress \
+    | jq -e '.authorities["users.fmm-03-users.svc:8080"].endpoints // [] | any("\(.method) \(.template)" == "GET /users/{users_id}")' >/dev/null
+}
+fmm_wait 160 fmm_has_template || fail "fmm_03: the /egress of front does not list GET /users/{users_id} within a push and two pull intervals"
+kubectl -n fmm-03 patch mimicworkload front --type merge -p '{"spec":{"mode":"mock"}}' >/dev/null
+fmm_mock_status() { kubectl -n fmm-03 get mimicworkload front -o json | jq -e '.status.mode.mode == "mock" and .status.mode.pods == 1' >/dev/null; }
+fmm_wait 150 fmm_mock_status || fail "fmm_03: status.mode does not show 1 pod in mock within two pull intervals"
+fmm_03_users=$(fmm_users_lines) || fail "fmm_03: cannot read the log of users"
+fmm_03_endpoints=$(fmm_metric mimic_egress_endpoints) || fail "fmm_03: cannot read the sidecar metrics"
+(( fmm_03_endpoints >= 1 )) || fail "fmm_03: the sidecar holds no endpoint in mock"
+
+e2e_on_cluster || fail "fmm_03: the current context is not kind-$CLUSTER, before the restart of Valkey"
+# Part 1: Valkey restarts. Every call is answered by the mock until Valkey and the controller are Ready again.
+fmm_03_exact_before=$(fmm_metric 'mimic_mock_requests_total{result="exact"}') || fail "fmm_03: cannot read the sidecar metrics"
+fmm_03_valkey_uid=$(kubectl -n "$NS" get pod $RELEASE-valkey-0 -o jsonpath='{.metadata.uid}')
+kubectl -n "$NS" delete pod $RELEASE-valkey-0 --wait=false >/dev/null
+fmm_03_calls=0
+fmm_03_end=$((SECONDS + 180))
+fmm_restored() {
+  [[ $(kubectl -n "$NS" get pod $RELEASE-valkey-0 -o jsonpath='{.metadata.uid}') != "$fmm_03_valkey_uid" \
+    && $(fmm_ready_pods app.kubernetes.io/name=mimic-valkey) == 1 && $(fmm_ready_pods $fmm_controller_selector) == "$fmm_replicas" ]]
+}
+while true; do
+  [[ $(fmm_call) == "200 -" ]] || fail "fmm_03: part 1: call $((fmm_03_calls + 1)) did not get 200 from the mock"
+  fmm_03_calls=$((fmm_03_calls + 1))
+  if fmm_restored 2>/dev/null; then break; fi
+  (( SECONDS < fmm_03_end )) || fail "fmm_03: part 1: Valkey and the controller were not Ready within 3 min"
+  sleep 1
+done
+[[ $(fmm_metric 'mimic_mock_requests_total{result="exact"}') == $((fmm_03_exact_before + fmm_03_calls)) ]] \
+  || fail "fmm_03: part 1: mimic_mock_requests_total{result=\"exact\"} did not increase by the $fmm_03_calls calls"
+fmm_03_pulls=$(fmm_pulls) || fail "fmm_03: cannot read the sidecar metrics"
+fmm_pulled() { (( $(fmm_pulls) > fmm_03_pulls )); }
+fmm_wait 130 fmm_pulled || fail "fmm_03: part 1: no pull after the controller was Ready again within two pull intervals"
+[[ $(fmm_emptied) == 0 ]] || fail "fmm_03: part 1: the sidecar wrote 'mock set emptied' after a restart of Valkey with persistence"
+[[ $(fmm_users_lines) == "$fmm_03_users" ]] || fail "fmm_03: part 1: users received a call while front was in mock"
+
+# Part 2: the keys of front are lost (Operations.md "Reset"). REDISCLI_AUTH is set in the Valkey container.
+kubectl -n "$NS" exec $RELEASE-valkey-0 -- sh -c \
+  'valkey-cli --scan --pattern "mimic:v1:{fmm-03/front}:*" | xargs -r valkey-cli DEL' >/dev/null \
+  || fail "fmm_03: part 2: cannot delete the keys of fmm-03/front"
+kubectl -n "$NS" exec $RELEASE-valkey-0 -- valkey-cli ZREM mimic:v1:workloads fmm-03/front >/dev/null || fail "fmm_03: part 2: ZREM of the workload index"
+kubectl -n "$NS" exec $RELEASE-valkey-0 -- valkey-cli ZREM mimic:v1:ns:fmm-03 front >/dev/null || fail "fmm_03: part 2: ZREM of the namespace index"
+fmm_one_emptied() { [[ $(fmm_emptied) == 1 ]]; }
+fmm_wait 130 fmm_one_emptied || fail "fmm_03: part 2: the sidecar did not write exactly one 'mock set emptied' within two pull intervals ($(fmm_emptied))"
+fmm_03_log=$(kubectl -n fmm-03 logs "$fmm_front" -c mimic-sidecar) || fail "fmm_03: cannot read the sidecar log"
+[[ $(jq -R -s 'split("\n") | map(fromjson? | select(. != null and .message == "mock set emptied" and .endpoints == '"$fmm_03_endpoints"')) | length' <<<"$fmm_03_log") == 1 ]] \
+  || fail "fmm_03: part 2: the WARN 'mock set emptied' does not carry endpoints $fmm_03_endpoints"
+[[ $(fmm_metric 'mimic_egress_pulls_total{result="emptied"}') == 1 ]] || fail "fmm_03: part 2: mimic_egress_pulls_total{result=\"emptied\"} is not 1"
+fmm_03_miss_before=$(fmm_metric 'mimic_mock_miss_total{reason="authority"}') || fail "fmm_03: cannot read the sidecar metrics"
+for _ in $(seq 5); do [[ $(fmm_call) == "599 1" ]] || fail "fmm_03: part 2: a call after the loss did not get 599 with x-mimic-miss: 1"; done
+[[ $(fmm_metric 'mimic_mock_miss_total{reason="authority"}') == $((fmm_03_miss_before + 5)) ]] \
+  || fail "fmm_03: part 2: mimic_mock_miss_total{reason=\"authority\"} did not increase by 5"
+[[ $(fmm_users_lines) == "$fmm_03_users" ]] || fail "fmm_03: users received a call while front was in mock"
+[[ $(fmm_emptied) == 1 ]] || fail "fmm_03: part 2: more than one 'mock set emptied'"
+kubectl delete namespace fmm-03 fmm-03-users --wait=false >/dev/null
+FMM_03_CLEANUP=
+echo "fmm_03: $fmm_03_calls calls were answered by the mock during the restart of Valkey; the loss of the keys gave one WARN and 599; $((SECONDS - fmm_03_start)) s"
 
 # --- Production overlay (#438, spec §12.18 CHT-08) -------------------------------------------------------------------
 # One install with deploy/helm/mimic/values-production.yaml, last so that the sections above see the defaults. The

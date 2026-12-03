@@ -79,6 +79,7 @@ cleanup() {
   fi
   rm -rf "$WORK"
   [[ $KEEP_CLUSTER == 1 ]] || kind delete cluster --name "$CLUSTER"
+  [[ -z ${E2E_KUBECONFIG:-} ]] || rm -f "$E2E_KUBECONFIG"
 }
 trap cleanup EXIT
 

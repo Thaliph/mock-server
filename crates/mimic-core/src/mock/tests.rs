@@ -1060,6 +1060,7 @@ fn settings(on: bool, factor: u32, passthrough: &[&str]) -> MockSettings {
         discovery: true,
         factor,
         passthrough: passthrough.iter().map(|p| p.to_string()).collect(),
+        tcp: TcpPolicy::Relay,
     }
 }
 

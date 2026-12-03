@@ -20,6 +20,7 @@ scripts/check-image.sh ghcr.io/thaliph/mimic:dev               # image-only chec
 The script is idempotent: rerunning it upgrades the release in place. Locally the cluster is
 kept for debugging; `kind delete cluster --name mimic-e2e2` removes it. The default cluster
 `mimic-e2e` belongs to the maintainer: agents never use or delete it (hook).
+Each run has its own kubeconfig, so a kept cluster is no longer in `~/.kube/config`: run `kind export kubeconfig --name <cluster>` to use it.
 
 ## Debug
 
