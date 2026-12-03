@@ -864,7 +864,7 @@ echo "cht_05: the overlay sets valkey.ha.enabled"
 # in the controller and the NetworkPolicy of §7.3; the password is only in env (from the Secret) and in 0600 files of an
 # emptyDir. ha_13 <rendered file> <label> <with the exporter: yes|no>
 ha_13() {
-  local file=$1 label=$2 exporter=$3 d p names sts svc script
+  local file=$1 label=$2 exporter=$3 dns_ns=${4:-kube-system} dns_app=${5:-kube-dns} d p names sts svc script
   d=$(render_docs "$file")
   p=$(jq -c '[.[] | select(.kind == "Deployment" or .kind == "StatefulSet") | .spec.template.spec]' <<<"$d")
   o() { jq -c --arg k "$1" --arg n "$2" '.[] | select(.kind == $k and .metadata.name == $n)' <<<"$d"; }
@@ -915,6 +915,30 @@ ha_13() {
   grep -qF 'umask 077' <<<"$script" || fail "ha_13: $label: the configuration files are not mode 0600"
   jq -e '[.spec.template.spec.volumes[] | select(.name | test("conf")) | has("emptyDir")] | length > 0 and all' <<<"$sts" >/dev/null \
     || fail "ha_13: $label: the configuration is not in an emptyDir"
+  # #638: Valkey and the Sentinel write their configuration again (a failover, a new Sentinel id) with the mode that their
+  # umask gives, and the files hold the password: both containers start under umask 077.
+  jq -e '[.spec.template.spec.containers[] | select(.name == "valkey" or .name == "sentinel") | .command | join(" ")]
+      == ["sh -c umask 077 && exec valkey-server /etc/valkey/valkey.conf", "sh -c umask 077 && exec valkey-sentinel /etc/sentinel/sentinel.conf"]' \
+    <<<"$sts" >/dev/null || fail "ha_13: $label: the valkey and sentinel containers do not start under umask 077 with exec"
+  # #639: a password with a line feed or a carriage return is refused with a fixed message, before any file is written.
+  grep -qF 'holds a line feed or a carriage return' <<<"$script" || fail "ha_13: $label: the init script does not refuse a line feed or a carriage return"
+  for canary in $'canary-a\nb' $'canary-a\n' $'canary-a\r' $'canary-a\r\nb'; do
+    refused=$(mktemp -d)
+    if out=$(cd "$refused" && VALKEY_PASSWORD=$canary EXPORTER_PASSWORD=x POD_NAME=mimic-valkey-0 POD_NAMESPACE=mimic-system sh -c "$script" 2>&1); then
+      fail "ha_13: $label: the init script accepted a password with a control character"
+    fi
+    grep -q 'canary' <<<"$out" && fail "ha_13: $label: the refusal message holds a part of the password"
+    [[ -z $(ls -A "$refused") ]] || fail "ha_13: $label: the init script wrote a file for a refused password"
+    rm -rf "$refused"
+  done
+  # Only the 3 pod names of the StatefulSet are taken as the primary that a Sentinel names.
+  grep -qF 'for k in 0 1 2; do' <<<"$script" && grep -qF '[ "$answer" = "$(peer "$k")" ]' <<<"$script" \
+    || fail "ha_13: $label: the init script does not accept only the 3 pod names as the primary"
+  # The DNS egress is the pods of loadTest.dnsSelector (one namespace, its labels), not a whole namespace.
+  jq -e '.spec.egress | any(.[]; ([.ports[].port] | sort) == [53, 53]
+      and ([.to[] | .namespaceSelector.matchLabels["kubernetes.io/metadata.name"]] == ["'"$dns_ns"'"])
+      and ([.to[] | .podSelector.matchLabels] == [{"k8s-app": "'"$dns_app"'"}]))' <<<"$(o NetworkPolicy mimic-valkey)" >/dev/null \
+    || fail "ha_13: $label: the DNS egress of the Valkey pods is not the pods of loadTest.dnsSelector ($dns_ns, k8s-app=$dns_app)"
   # The announced names are the hosts of MIMIC_VALKEY_SENTINELS.
   for line in 'replica-announce-ip \"$self\"' 'sentinel announce-ip \"$self\"' 'sentinel resolve-hostnames yes' 'sentinel announce-hostnames yes' \
               'sentinel monitor mimic' 'min-replicas-to-write 1' 'min-replicas-max-lag 10' 'sentinel down-after-milliseconds mimic 5000'; do
@@ -928,6 +952,8 @@ render --set valkey.ha.enabled=true > "$tmp/ha.yaml"
 ha_13 "$tmp/ha.yaml" "ha" no
 render --set valkey.ha.enabled=true --set valkey.metrics.enabled=true > "$tmp/ha-metrics.yaml"
 ha_13 "$tmp/ha-metrics.yaml" "ha with the exporter" yes
+render --set valkey.ha.enabled=true --set loadTest.dnsSelector.namespace=dns --set loadTest.dnsSelector.podLabels.k8s-app=coredns > "$tmp/ha-dns.yaml"
+ha_13 "$tmp/ha-dns.yaml" "ha with another DNS selector" no dns coredns
 ha_13 "$tmp/prod.yaml" "the production overlay" yes
 # Off: none of these objects, and the StatefulSet is the one of the default render (the golden file above).
 for kind_name in "Service mimic-valkey-headless" "PodDisruptionBudget mimic-valkey"; do
