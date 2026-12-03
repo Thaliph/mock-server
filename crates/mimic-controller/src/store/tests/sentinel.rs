@@ -295,3 +295,133 @@ async fn ha_12_the_controller_follows_the_primary_that_the_sentinels_name() {
     let lines = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     assert!(!lines.contains(CANARY), "the password is in a log line");
 }
+
+/// A Sentinel that announces a bulk string of a billion bytes and streams until the controller
+/// closes the connection. Returns its address and the bytes it wrote.
+fn streaming_sentinel() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let written = Arc::new(AtomicUsize::new(0));
+    let sent = written.clone();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let sent = sent.clone();
+            thread::spawn(move || {
+                let mut header = BufReader::new(stream.try_clone().unwrap());
+                let _ = read_command(&mut header);
+                if stream.write_all(b"*2\r\n$1000000000\r\n").is_err() {
+                    return;
+                }
+                let chunk = [b'x'; 16 * 1024];
+                while stream.write_all(&chunk).is_ok() {
+                    sent.fetch_add(chunk.len(), Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    (addr, written)
+}
+
+/// The connector of two Sentinels on `127.0.0.1` and `localhost`.
+fn connector_of(first: SocketAddr, second: SocketAddr) -> valkey::Connector {
+    let env = Env::from_pairs([(
+        "MIMIC_VALKEY_SENTINELS".to_string(),
+        format!("127.0.0.1:{},localhost:{}", first.port(), second.port()),
+    )]);
+    valkey::connector_from_env(&env).expect("a valid configuration")
+}
+
+#[tokio::test]
+async fn ha_12_a_sentinel_that_streams_a_huge_reply_fails_within_a_byte_budget() {
+    let primary = read_only();
+    let named: Primary = Arc::new(Mutex::new(("127.0.0.1".into(), primary.addr.port())));
+    let good = sentinel(&named);
+    let (hostile, written) = streaming_sentinel();
+    let connector = connector_of(hostile, good.addr);
+
+    let started = std::time::Instant::now();
+    let config = redis::AsyncConnectionConfig::new();
+    assert!(
+        connector.connect(&config).await.is_ok(),
+        "the second Sentinel was not used"
+    );
+    // The unbounded reader waits for the 700 ms timeout of the Sentinel.
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "the reply of the first Sentinel was read past its budget"
+    );
+    assert_eq!(good.asked(), 1);
+    // The controller closed the connection, so the stream ends (each write fails).
+    thread::sleep(Duration::from_millis(300));
+    let before = written.load(std::sync::atomic::Ordering::Relaxed);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(before, written.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn ha_12_a_complete_sentinel_reply_over_1_kib_is_a_failure_of_that_sentinel() {
+    let primary = read_only();
+    let named: Primary = Arc::new(Mutex::new(("127.0.0.1".into(), primary.addr.port())));
+    let good = sentinel(&named);
+    // A well-formed answer whose host is 2000 bytes long.
+    let long = "h".repeat(2000);
+    let big: Primary = Arc::new(Mutex::new((long, primary.addr.port())));
+    let big = sentinel(&big);
+    let connector = connector_of(big.addr, good.addr);
+    let config = redis::AsyncConnectionConfig::new();
+    assert!(
+        connector.connect(&config).await.is_ok(),
+        "the oversized reply was not a failure of its Sentinel"
+    );
+    assert_eq!(big.asked(), 1);
+    assert_eq!(good.asked(), 1);
+}
+
+#[tokio::test]
+async fn ha_12_the_health_check_goes_to_the_primary_and_a_replica_or_a_readonly_reply_is_down() {
+    // What `ROLE` answers: 0 a primary, 1 a replica, 2 a `-READONLY` error.
+    let role = Arc::new(std::sync::atomic::AtomicU8::new(1));
+    let mode = role.clone();
+    let node = Fake::start(move |command| {
+        if command[0].eq_ignore_ascii_case("PING") {
+            b"+PONG\r\n".to_vec()
+        } else if command[0].eq_ignore_ascii_case("ROLE") {
+            match mode.load(std::sync::atomic::Ordering::Relaxed) {
+                0 => b"*3\r\n$6\r\nmaster\r\n:0\r\n*0\r\n".to_vec(),
+                1 => b"*5\r\n$5\r\nslave\r\n$9\r\n127.0.0.1\r\n:6379\r\n$9\r\nconnected\r\n:0\r\n"
+                    .to_vec(),
+                _ => b"-READONLY You can't write against a read only replica.\r\n".to_vec(),
+            }
+        } else {
+            b"+OK\r\n".to_vec()
+        }
+    });
+    let named: Primary = Arc::new(Mutex::new(("127.0.0.1".into(), node.addr.port())));
+    let sentinel = sentinel(&named);
+    let env = Env::from_pairs([(
+        "MIMIC_VALKEY_SENTINELS".to_string(),
+        format!("127.0.0.1:{}", sentinel.addr.port()),
+    )]);
+    let mut metrics = Metrics::new("controller", "test");
+    valkey::spawn_health(
+        valkey::connector_from_env(&env).expect("a valid configuration"),
+        ValkeyMetrics::register(metrics.registry_mut()),
+    );
+    // The node answers `PING`, but the Sentinels named a replica: down.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    wait_gauge(&metrics, "0").await;
+    assert!(
+        sentinel.asked() >= 1,
+        "the health check did not ask the Sentinels"
+    );
+    role.store(2, std::sync::atomic::Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    wait_gauge(&metrics, "0").await;
+    // The node became the primary: up within 3 s.
+    role.store(0, std::sync::atomic::Ordering::Relaxed);
+    wait_gauge(&metrics, "1").await;
+    // And a replica again: down.
+    role.store(1, std::sync::atomic::Ordering::Relaxed);
+    wait_gauge(&metrics, "0").await;
+}

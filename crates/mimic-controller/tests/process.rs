@@ -296,9 +296,11 @@ fn wait_gauge(addr: SocketAddr, name: &str, want: i64, timeout: Duration) {
     }
 }
 
-/// One `AdmissionReview` for a pod of an enabled namespace, over HTTPS, as the API server sends
-/// it. `ca_pem` is the CA that signed the serving certificate. Returns the parsed answer.
-fn admit_over_https(addr: SocketAddr, ca_pem: &[u8]) -> serde_json::Value {
+type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+
+/// A TLS client for the serving certificate of the controller (SAN `mimic.mimic-system.svc`).
+/// `ca_pem` is the CA that signed it. The handshake runs with the first write or read.
+fn tls_client(addr: SocketAddr, ca_pem: &[u8]) -> Tls {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, ServerName};
 
@@ -316,8 +318,12 @@ fn admit_over_https(addr: SocketAddr, ca_pem: &[u8]) -> serde_json::Value {
     let connection = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
     let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let mut tls = rustls::StreamOwned::new(connection, tcp);
-    let body = serde_json::to_vec(&serde_json::json!({
+    rustls::StreamOwned::new(connection, tcp)
+}
+
+/// The `AdmissionReview` of a pod of an enabled namespace.
+fn review_body() -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
         "apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview",
         "request": {"uid": "ha-02", "namespace": "shop", "operation": "CREATE", "object": {
             "apiVersion": "v1", "kind": "Pod",
@@ -326,7 +332,14 @@ fn admit_over_https(addr: SocketAddr, ca_pem: &[u8]) -> serde_json::Value {
                     "name": "shop-5d9c", "uid": "u", "controller": true}]},
             "spec": {"containers": [{"name": "app", "image": "app:1"}]}}},
     }))
-    .unwrap();
+    .unwrap()
+}
+
+/// One `AdmissionReview` for a pod of an enabled namespace, over HTTPS, as the API server sends
+/// it. `ca_pem` is the CA that signed the serving certificate. Returns the parsed answer.
+fn admit_over_https(addr: SocketAddr, ca_pem: &[u8]) -> serde_json::Value {
+    let mut tls = tls_client(addr, ca_pem);
+    let body = review_body();
     write!(
         tls,
         "POST /inject/namespace HTTP/1.1\r\nHost: mimic\r\nContent-Type: application/json\r\n\
@@ -342,6 +355,115 @@ fn admit_over_https(addr: SocketAddr, ca_pem: &[u8]) -> serde_json::Value {
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     let (_, body) = response.split_once("\r\n\r\n").unwrap();
     serde_json::from_str(body).unwrap()
+}
+
+/// Sends one request on a keep-alive connection and reads the answer by its `content-length`.
+fn keep_alive_request(tls: &mut Tls, request: &str, body: &[u8]) -> Option<String> {
+    write!(
+        tls,
+        "{request} HTTP/1.1\r\nHost: mimic\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .ok()?;
+    tls.write_all(body).ok()?;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        tls.read_exact(&mut byte).ok()?;
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head).unwrap();
+    let length = head
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .map(|v| v.trim().parse::<usize>().unwrap())
+        })
+        .unwrap_or(0);
+    let mut answer = vec![0; length];
+    tls.read_exact(&mut answer).ok()?;
+    Some(head)
+}
+
+/// Whether the server closes `tls` within `within` (nothing is sent meanwhile).
+fn tls_closed_within(tls: &mut Tls, within: Duration) -> bool {
+    tls.sock.set_read_timeout(Some(within)).unwrap();
+    let mut buf = [0u8; 16];
+    match tls.read(&mut buf) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+    }
+}
+
+#[test]
+fn inj_19_an_idle_webhook_connection_is_closed_after_the_request_timeout_and_frees_its_slot() {
+    use base64::Engine;
+    const TIMEOUT: Duration = Duration::from_secs(1);
+    let valkey = FakeValkey::start("127.0.0.1:0".parse().unwrap());
+    let url = format!("redis://{}", valkey.addr);
+    let kube = FakeKube::start("inj19idle");
+    let mut controller = Process::spawn(
+        BIN,
+        &env(&[
+            ("MIMIC_VALKEY_URL", &url),
+            ("KUBECONFIG", &kube.kubeconfig),
+            ("MIMIC_WEBHOOK_MAX_CONNECTIONS", "2"),
+            ("MIMIC_WEBHOOK_REQUEST_TIMEOUT", "1s"),
+        ]),
+    );
+    let admin = controller.admin_addr();
+    let mut addr_of = |message: &str| -> SocketAddr {
+        let line = controller.wait_log(Duration::from_secs(10), |v| v["message"] == message);
+        line["addr"].as_str().expect("addr field").parse().unwrap()
+    };
+    let webhook = addr_of("webhook listening");
+    let api = addr_of("sidecar api listening");
+    wait_status(admin, "/readyz", 200, Duration::from_secs(15));
+    let ca = base64::engine::general_purpose::STANDARD
+        .decode(kube.secret()["ca.crt"].as_str().unwrap())
+        .unwrap();
+
+    // The sidecar API keeps its idle time of 60 s: an idle connection is still open after 3 timeouts.
+    let mut api_conn = tls_client(api, &ca);
+    assert!(keep_alive_request(&mut api_conn, "GET /nothing", b"").is_some());
+
+    // Two idle keep-alive connections fill the 2 slots of the webhook.
+    let mut idle = Vec::new();
+    for _ in 0..2 {
+        let mut conn = tls_client(webhook, &ca);
+        let head = keep_alive_request(&mut conn, "POST /inject/namespace", &review_body());
+        assert!(
+            head.is_some_and(|h| h.starts_with("HTTP/1.1 200")),
+            "the review was not answered"
+        );
+        idle.push(conn);
+    }
+    // A third review waits for a slot: it is answered once an idle connection closes, within the
+    // idle time (the request timeout) + 1 s. With an idle time of 60 s it is not answered in time.
+    let started = std::time::Instant::now();
+    let mut third = tls_client(webhook, &ca);
+    let head = keep_alive_request(&mut third, "POST /inject/namespace", &review_body());
+    assert!(
+        head.is_some_and(|h| h.starts_with("HTTP/1.1 200")),
+        "the third review was not answered within 5 s"
+    );
+    assert!(
+        started.elapsed() < TIMEOUT * 2,
+        "the third review waited for a slot past the idle time"
+    );
+    // The idle connections were closed by the server.
+    for conn in &mut idle {
+        assert!(tls_closed_within(conn, TIMEOUT + Duration::from_secs(1)));
+    }
+    assert!(
+        !tls_closed_within(&mut api_conn, Duration::from_millis(500)),
+        "the sidecar API closed an idle connection early"
+    );
 }
 
 #[test]

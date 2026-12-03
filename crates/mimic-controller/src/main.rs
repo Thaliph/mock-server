@@ -340,11 +340,17 @@ async fn run(config: Config) -> std::io::Result<()> {
         request_timeout: webhook.request_timeout,
         idle_timeout: tls::IDLE_TIMEOUT,
     };
+    // An idle connection of the webhook keeps its slot for the request timeout only (#637): the API
+    // server fails open after 2 s, so a client that holds all the slots makes pods start without a sidecar.
+    let webhook_limits = tls::Limits {
+        idle_timeout: webhook.request_timeout,
+        ..limits
+    };
     let webhook_server = tls::serve(
         webhook_listener,
         cert.clone(),
         webhook::router(admission),
-        limits,
+        webhook_limits,
         grace,
         shutdown.clone().wait(),
     );
