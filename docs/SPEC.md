@@ -84,7 +84,7 @@ know (§11.1), and a field the controller does not know keeps a route from being
 |---|---|---|
 | `none` (default, M0) | forwarded to the app, not recorded | forwarded to the destination, not recorded; outbound TLS passed through, never intercepted (§5) |
 | `discovery` | forwarded to the app, recorded | forwarded to the destination, recorded |
-| `mock` | forwarded to the app, recorded | HTTP answered from recordings, never forwarded nor recorded; `spec.mock.passthrough` destinations forwarded and recorded; non-HTTP cleartext TCP relayed and recorded with `spec.mock.tcp: relay` (the default), closed with `refuse` (#608); other TLS closed (§8). §3.1 gives the state of each outbound request and connection. |
+| `mock` | forwarded to the app, recorded | HTTP answered from recordings, never forwarded nor recorded; with `spec.mock.match: strict` (the default, #607) only an exact sample answers, else all tiers of §8 answer (`lenient`); `spec.mock.passthrough` destinations forwarded and recorded; non-HTTP cleartext TCP relayed and recorded with `spec.mock.tcp: relay` (the default), closed with `refuse` (#608); other TLS closed (§8). §3.1 gives the state of each outbound request and connection. |
 
 The mode is set per deployment on its `MimicWorkload` (`spec.mode`); when several
 `MimicWorkload`s name the deployment, it is `mock` as soon as one of them says `mock`, else
@@ -160,15 +160,17 @@ The input columns are:
   - `silent`: no client byte within 1 s (a server-first protocol: MySQL, SMTP);
   - `udp-443`: UDP to port 443;
   - `udp`: other UDP, DNS included.
-- **Request**: the result of the §8 tiers for one request. The values are `exact`, `endpoint`,
-  `fallback`, and `miss` for each miss reason of §8. `—` means that the traffic has no request.
-- **Match**: `spec.mock.match`, `strict` or `lenient` (#607).
+- **Request**: the result of the §8 tiers for one request with the match policy `lenient`. The
+  values are `exact`, `endpoint`, `fallback`, and `miss` for each miss reason of §8 except
+  `no_match`. `—` means that the traffic has no request. The miss `no_match` is the result of
+  row 8.
+- **Match**: the match policy that the sidecar applies (§8 "Match policy"), `strict` or
+  `lenient` (#607). It comes from `spec.mock.match`. The default is `strict`.
 - **TCP**: `spec.mock.tcp`, `relay` or `refuse` (#608).
 
 `any` matches each value of the column. Exactly one row matches each combination of inputs.
 Some combinations cannot occur, for example `tls-http` in `none`. The table gives them a state
-too. **Later** names the issue that changes the row. Until #607, each workload is `lenient`.
-Until #608, each workload is `relay`.
+too. **Later** names the issue that changes the row. Until #608, each workload is `relay`.
 
 <!-- tsm-table:begin -->
 | Row | Sidecar | Mode | Passthrough | Traffic | Request | Match | TCP | State | Criteria | Later |
@@ -179,8 +181,8 @@ Until #608, each workload is `relay`.
 | 4 | `yes` | `none`, `discovery` | any | `http`, `tls-http`, `tls-other`, `tls-passed`, `tcp`, `silent` | any | any | any | `live` | NON-03, NON-04, PRX-03, PRX-05, TLS-17, TLS-18, TSM-03 | — |
 | 5 | `yes` | `mock` | `yes` | `http`, `tls-http`, `tls-other`, `tls-passed`, `tcp`, `silent` | any | any | any | `live` | MCK-14, MSH-62, TSM-03 | #608 checks it with `refuse`. |
 | 6 | `yes` | `mock` | `no` | `http`, `tls-http` | `exact` | any | any | `mocked` | MCK-11, MCK-12, MCK-13, TSM-03 | — |
-| 7 | `yes` | `mock` | `no` | `http`, `tls-http` | `endpoint`, `fallback` | `lenient` | any | `mocked` | MCK-03, TSM-03 | #607 makes `lenient` an option, not the default. |
-| 8 | `yes` | `mock` | `no` | `http`, `tls-http` | `endpoint`, `fallback` | `strict` | any | `miss` | #607 | #607 adds `strict`, the default. |
+| 7 | `yes` | `mock` | `no` | `http`, `tls-http` | `endpoint`, `fallback` | `lenient` | any | `mocked` | MCK-03, MSX-02, MSX-07, TSM-03 | — |
+| 8 | `yes` | `mock` | `no` | `http`, `tls-http` | `endpoint`, `fallback` | `strict` | any | `miss` | MSX-01, MSX-03, MSX-04, TSM-03 | — |
 | 9 | `yes` | `mock` | `no` | `http`, `tls-http` | `miss` | any | any | `miss` | MCK-11, MCK-12, MSH-65, TSM-03 | — |
 | 10 | `yes` | `mock` | `no` | `tls-other`, `tls-passed` | `—` | any | any | `closed` | MCK-13, TSM-03 | — |
 | 11 | `yes` | `mock` | `no` | `tcp`, `silent` | `—` | any | `relay` | `relayed` | MCK-14, TSM-03 | #608 counts, logs and lists each relayed destination. |
@@ -1350,6 +1352,7 @@ the recorder keeps the first message of each side:
   to the nearest hundredth, halves up) and
   `spec.mock.passthrough` (at most 256 entries of the `spec.tls.exclude` grammar, §8),
   from #608 `spec.mock.tcp` (`relay` | `refuse`, default `relay`, §8 "Opaque TCP in mock");
+  from #607 `spec.mock.match` (`strict` | `lenient`, default `strict`, §8 "Match policy");
   `status` reports the deployment's discovery counts and pushing pods
   (F5, §7.4), from F10 mode convergence, and from #606 `observedGeneration` and the condition
   `ModeApplied` (§7.4 "Mode applied"). F1 introduces the CRD with `spec.deployment` and `spec.mode` only; other fields arrive
@@ -1365,6 +1368,12 @@ the recorder keeps the first message of each side:
   (#608) The effective TCP policy is `refuse` when at least one of them has `spec.mock.tcp:
   refuse`, whatever its `spec.mode`. Else it is `relay`. `refuse` wins for the same reason as
   mock.
+  (#607) The *effective match policy* (pure, `mock::effective`) is `lenient` only when at least
+  one `MimicWorkload` names the deployment and each of them has `spec.mock.match: lenient`.
+  Else it is `strict`. A `MimicWorkload` without `spec.mock.match` reads as `strict`, whatever
+  its `spec.mode`. The CRD default applies only when `spec.mock` is given. The API server also
+  applies it when it reads an object that it stored before #607. Thus, after the upgrade to
+  #607, each `MimicWorkload` without `spec.mock.match: lenient` is `strict` (§11.1).
   Mock wins so that nobody's load test calls a real provider because another
   `MimicWorkload` still says `discovery`. *Upgrade to M0*: the CRD default becomes `none`, but
   the API server persists defaults when it writes an object, so every `MimicWorkload` created
@@ -2557,6 +2566,10 @@ held, measured and summarised, never used to answer a request.
     the answer). No other answer carries the headers.
   - (#608) in mock, every `200` and `304` also carries `Mimic-Mock-Tcp: relay|refuse`, the
     effective TCP policy of §7. In `none` and `discovery` the answer does not carry it.
+  - (#607) every `200` and `304` also carries `Mimic-Mock-Match: strict|lenient`, the effective
+    match policy of §7. The answer carries it in each mode, `none` and `discovery` included. Thus
+    the sidecar holds the policy before a view (§7.9) switches it to mock. The policy is not
+    part of the `ETag` nor of the cached projection. No other answer carries the header.
   - (#608) the request can carry `Mimic-Relayed` (sidecar, below). The controller checks it:
     at most 512 bytes, at most 8 destinations `<ip>:<port>` separated by `,`, then an
     optional last token `more`. An IPv6 destination is written `[<ip>]:<port>`. The port is
@@ -2642,7 +2655,12 @@ held, measured and summarised, never used to answer a request.
   mode, before the next connection is decided. An answer in mock without `Mimic-Mock-Tcp` (a
   controller before #608) keeps the policy that the sidecar holds. An invalid value also keeps
   it, with one WARN `mock tcp unknown` per streak (`value` cut to 32 bytes). An answer never
-  turns `refuse` into `relay` without a valid `Mimic-Mock-Tcp: relay`. (#608) In mock, each
+  turns `refuse` into `relay` without a valid `Mimic-Mock-Tcp: relay`. (#607) The match
+  policy of a `200` or `304` is applied with its mode and its snapshot, before the next request
+  is matched. The sidecar applies it in each mode. An answer without `Mimic-Mock-Match` (a
+  controller before #607) keeps the policy that the sidecar holds. An invalid value also keeps
+  it, with one WARN `mock match unknown` per streak (`value` cut to 32 bytes). A valid value is
+  exactly `strict` or `lenient`, in one header field. (#608) In mock, each
   pull sends `Mimic-Relayed` when the relayed set of §8 is not empty: its first 8
   destinations in address order, then `more` when the set holds more than 8 or is full. In `none` and
   `discovery` the pull does not send it. Every other outcome keeps the snapshot held, and is counted with its `result`:
@@ -3982,7 +4000,12 @@ random numbers it hands to the draw.
   This is the safe side: a restart never relays when the sidecar refused before. After the
   start, the mode, the factor and the policy come from each pull answer (§7.7). The `mode
   changed` line gains `tcp`. The sidecar writes the line and the file at each change of mode,
-  factor or policy.
+  factor or policy. (#607) The sidecar starts with the match policy `strict`. Then it takes the
+  policy from each pull answer (§7.7). The state file does not hold the match policy. A
+  restarted sidecar holds an empty snapshot until its first pull answer (§11.2 F-02), and that
+  answer gives the policy. Thus the policy before the first pull answer changes no answer. The
+  `mode changed` line gains `match`. The sidecar also writes the line at each change of the
+  match policy (`source`: `pull`). No `MIMIC_*` variable sets the match policy.
 - **Connections in mock.** The sidecar does not connect to the destination before it knows
   what the connection is. §3.1 gives the resulting state of each request and connection. The
   sidecar waits for the client's first bytes (detection of §4.1):
@@ -4106,6 +4129,17 @@ random numbers it hands to the draw.
   3. `fallback`: the endpoint's most frequent status other than `1xx` (ties: the lowest); the
      first sample with that status, else that status alone with an empty body. An endpoint
      with only `1xx` statuses is a miss (`endpoint`).
+- **Match policy** (#607). The match policy decides which tiers can answer. It comes from
+  `spec.mock.match` (§7), through the pull (§7.7).
+  - `strict` (the default): only the `exact` tier answers. If the request has no `exact`
+    sample, and the `endpoint` or `fallback` tier gives a sample or a status, the request is a
+    miss `no_match`.
+  - `lenient`: the three tiers answer, as above.
+
+  The policy does not change the misses `authority`, `endpoint`, `connect`, `upgrade` and
+  `overload`. The pure lookup of `mimic-core` takes the policy as an input. An `exact` sample
+  can differ from the request in the fields that the tiers do not compare: volatile and
+  redacted fields, placeholders and header values (§11.1).
 - **Answer.** The sample's status and response headers in their order, without
   `content-length`, `content-encoding`, `transfer-encoding`, `connection`, `keep-alive`,
   `te`, `trailer`, `upgrade` and `proxy-connection`, plus `content-length` of the body sent and
@@ -4158,7 +4192,7 @@ random numbers it hands to the draw.
 - **Miss.** Status **599**, headers `x-mimic-miss: 1` and `content-length: 0`, empty body,
   gRPC included (its client sees an HTTP error, not a `grpc-status`). The real destination is
   never called. The overload answer of "Bounds" has the same form. One WARN `mock miss`
-  (`reason`: `authority`, `endpoint`, `connect`, `upgrade`; `overload` is logged as "Bounds"
+  (`reason`: `authority`, `endpoint`, `connect`, `upgrade`, from #607 `no_match`; `overload` is logged as "Bounds"
   says, not here; `authority`, `method`, `path` as in the access line: redacted, no query) per
   distinct (`reason`, `authority`, `method`, `path`) per mode period (from one entry into
   mock to the next), at most 256 lines per period, then one WARN `mock miss log limit reached` until the mode changes; every miss is
@@ -4254,7 +4288,7 @@ random numbers it hands to the draw.
   | `mimic_mock_mode` | gauge (F10, sidecar), 1 in mock, 0 in `discovery` and `none` (§8) | — |
   | `mimic_mode` | gauge (M0, sidecar), 1 for the mode the sidecar is in, 0 for the other two; the three series exist from the start (§3) | `mode` (`none`, `discovery`, `mock`) |
   | `mimic_mock_requests_total` | counter (F10), outbound requests answered by the mock (§8) | `result` (`exact`, `endpoint`, `fallback`, `miss`) |
-  | `mimic_mock_miss_total` | counter (F10), misses answered `599` | `reason` (`authority`, `endpoint`, `connect`, `upgrade`, `overload`) |
+  | `mimic_mock_miss_total` | counter (F10), misses answered `599` | `reason` (`authority`, `endpoint`, `connect`, `upgrade`, `overload`, from #607 `no_match`: a request without an `exact` sample in `strict`, §8 "Match policy") |
   | `mimic_mock_pending` | gauge (F10), mocked requests pending (§8 "Bounds") | — |
   | `mimic_mock_connections_total` | counter (F10), outbound connections whose kind was decided in mock | `decision` (`mocked`, `tunnel`: non-HTTP relayed, `passthrough`, `closed`) |
   | `mimic_mock_relayed_total` | counter (#608, sidecar), relayed connections in mock (§8 "Relayed connections"); a series is created by its first count | `port` (the destination port, at most 32 values per process, then `other`) |
@@ -5437,6 +5471,20 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   `refuse` also when it cannot write the state file (one WARN `mode state not saved` per
   streak). If the container then restarts, it reads the older file. Without `tcp` in that file
   and without `MIMIC_MOCK_TCP=refuse`, it relays until its first pull answer in mock.
+- (#607) **`strict` is the default, also for a `MimicWorkload` created before #607.** After
+  the upgrade, each `MimicWorkload` without `spec.mock.match: lenient` is `strict` (§7). A
+  request that the `endpoint` or `fallback` tier answered before gets `599` with the miss
+  `no_match`. To keep the old answers, set `spec.mock.match: lenient`. The maintainer chose
+  this default on #607.
+- (#607) **`strict` compares only the fields of §8.** The tiers do not compare volatile fields,
+  redacted fields, placeholders and header values. Thus an `exact` sample can hold the values
+  of another recorded request in these fields.
+- (#607) **The match policy can lag a change.** A sidecar applies the policy of its last pull
+  answer. A change reaches a pod within one pull interval while the controller answers. A view
+  (§7.9) can switch a pod to mock before the pull that gives a new policy. A sidecar before
+  #607 always applies `lenient`, until its pod is recreated. A controller before #607 sends no
+  policy, so a sidecar after #607 stays `strict`. A rollback of the CRD prunes
+  `spec.mock.match`. With either policy, the sidecar makes no connection to the destination.
 - (F10) **Mode changes are eventually consistent.** A change reaches a pod within one pull
   interval (60 s by default) while the controller answers; a sidecar that cannot reach it keeps
   the mode it has (stuck in mock, or in discovery), which `status.mode.otherPods` shows. A
@@ -7485,7 +7533,7 @@ The decisions of #598 apply:
 |---|---|
 | TSM-01 | **D** (review). §3.1 has one table between the markers `<!-- tsm-table:begin -->` and `<!-- tsm-table:end -->`. <ul><li>The input columns are Sidecar, Mode, Passthrough, Traffic, Request, Match and TCP. The states are `live`, `mocked`, `miss`, `closed` and `relayed`.</li><li>§3.1 defines each input value and each state.</li><li>The TLS exclusion is the `excluded` value of `tls-passed`. §3.1 tells why the mesh switches and the load test are not columns.</li><li>Each row names at least one criterion that tests it. If a later issue changes a row, the row names that issue in Later.</li><li>The §3 mode table, §8 "Connections in mock" and §11.1 refer to §3.1.</li></ul> |
 | TSM-02 | **U.** The module `traffic` of `mimic-core` has the pure function `state`. It takes the inputs of §3.1 and the mesh switch, and returns one state. A test reads the §3.1 table from `docs/SPEC.md` at compile time (`include_str!`). For each combination of the values of the input types: <ul><li>exactly one row matches;</li><li>`state` returns the state of that row;</li><li>`state` returns the same state with the mesh switch on and off.</li></ul> If a check fails, the failure message gives the combination and the numbers of the rows that match. A row with an unknown value, or with a number of cells that is not 11, makes the test fail. |
-| TSM-03 | **I** (sidecar, the fixtures of MCK-11 to MCK-14 and MSH-62). For each Traffic value of rows 4, 5, 6, 7, 9, 10 and 11 that can occur in the Mode of the row, a test sets the inputs of the row. It then checks the observable result of the state that `traffic::state` gives for these inputs: <ul><li>`live`: the destination accepts one connection. The bytes of the client reach the destination unchanged. For `silent`, the bytes of the destination reach the client unchanged.</li><li>`mocked`: the answer has `x-mimic-match`. The destination accepts 0 connections.</li><li>`miss`: the answer is `599` with `x-mimic-miss: 1`. The destination accepts 0 connections.</li><li>`closed`: the client sees the close. The `connection` line has `result: mock_closed`. The destination accepts 0 connections.</li><li>`relayed`: the bytes reach the other side unchanged. `mimic_mock_connections_total{decision="tunnel"}` counts the connection.</li></ul> Rows 5, 6 and 9 also run on a mesh-routed connection, with the same result. For row 10, `tls-other` runs with a decrypted stream that is not HTTP, and `tls-passed` runs with `excluded`, `no_ca` and `unsupported`. Rows 1 to 3 have their kind tests (INJ-14, INJ-15). Rows 8 and 12 join this test in the steps of #607 and #608 that add `strict` and `refuse`. |
+| TSM-03 | **I** (sidecar, the fixtures of MCK-11 to MCK-14 and MSH-62). For each Traffic value of rows 4, 5, 6, 7, 8, 9, 10 and 11 that can occur in the Mode of the row, a test sets the inputs of the row. It then checks the observable result of the state that `traffic::state` gives for these inputs: <ul><li>`live`: the destination accepts one connection. The bytes of the client reach the destination unchanged. For `silent`, the bytes of the destination reach the client unchanged.</li><li>`mocked`: the answer has `x-mimic-match`. The destination accepts 0 connections.</li><li>`miss`: the answer is `599` with `x-mimic-miss: 1`. The destination accepts 0 connections. For row 8, the access line has `mock_miss: no_match`.</li><li>`closed`: the client sees the close. The `connection` line has `result: mock_closed`. The destination accepts 0 connections.</li><li>`relayed`: the bytes reach the other side unchanged. `mimic_mock_connections_total{decision="tunnel"}` counts the connection.</li></ul> Rows 5, 6 and 9 also run on a mesh-routed connection, with the same result. For row 10, `tls-other` runs with a decrypted stream that is not HTTP, and `tls-passed` runs with `excluded`, `no_ca` and `unsupported`. Row 7 runs with the pull answer `Mimic-Mock-Match: lenient`. Rows 6, 8 and 9 run with `Mimic-Mock-Match: strict`. Row 8 uses the request of row 7. Rows 1 to 3 have their kind tests (INJ-14, INJ-15). Row 12 joins this test in the step of #608 that adds `refuse`. |
 
 ### 12.31 MRT — Mock data does not decay while in mock (#609)
 
@@ -7614,6 +7662,43 @@ also when they fail. A trap restores each object that the section changed.
 Out of scope: a change of `failurePolicy`, fail open (v2, §1.2), a readiness of the webhook that
 does not need Valkey, backups, a node drain test and a rotation runbook for the seed. Mesh
 traffic management is v2.
+
+### 12.NN MSX — Explicit miss policy (#607)
+
+Source: gap analysis #598 (section 5, item 3). The spec text is in:
+- §3: the `mock` row;
+- §3.1: rows 7 and 8, the Request and Match columns;
+- §7: `spec.mock.match` and the effective match policy;
+- §7.7: `Mimic-Mock-Match` and the pull client;
+- §8: "Mode state", "Match policy" and "Miss";
+- §9: the reason `no_match` of `mimic_mock_miss_total`;
+- §11.1: the three limits of #607.
+
+Levels are those of §12.2, plus **D** for a documentation and security review.
+
+**Decision recorded on #607** (maintainer, Q1, 2026-12-01): `strict` is the default of
+`spec.mock.match`. `lenient` stays available.
+
+#607 adds one CRD field, one header of the egress answer, one miss reason, one log line and the
+field `match` of the `mode changed` line. It adds no `MIMIC_*` variable, no metric, no RBAC
+rule and no Kubernetes object. Every earlier criterion must still pass. A test of an earlier
+criterion can need the `endpoint` or `fallback` tier. Then its fake sidecar API sends
+`Mimic-Mock-Match: lenient`, or its `MimicWorkload` sets `spec.mock.match: lenient`. The step
+that changes such a test names it on #607.
+
+| ID | Criterion |
+|---|---|
+| MSX-01 | **U** (`mimic_core::mock`, the sets of MCK-03, built by the recorder). The lookup gets the policy `strict`. <ul><li>A request equal to a sample, but for a volatile query key, a redacted JSON field, a placeholder field and a header value, is `exact` with that sample.</li><li>A request that differs from each sample in one non-volatile body leaf is a miss `no_match`.</li><li>A request that shares no field with a sample is a miss `no_match`. This is also true when no sample has the most frequent status of the endpoint.</li><li>An absent authority is a miss `authority`. An unknown method or path is a miss `endpoint`. An endpoint with only `101` statuses is a miss `endpoint`.</li><li>A gRPC call with the request message of a sample is `exact`. A gRPC call that differs in a non-volatile field of the message is a miss `no_match`.</li><li>The name of the miss is `no_match`. Its answer is the miss answer of MCK-04.</li></ul> Property (`proptest`, at least 10 000 cases, any set and any request): <ul><li>If `lenient` gives `exact` or a miss, `strict` gives the same result.</li><li>If `lenient` gives `endpoint` or `fallback`, `strict` gives the miss `no_match`.</li></ul> |
+| MSX-02 | **U.** The lookup gets the policy `lenient`. Each case of MCK-03 gives the result that MCK-03 gives. **C.** The fuzz target of MCK-20 runs each input with both policies. It does not panic, and the property of MSX-01 holds. |
+| MSX-03 | **I** (sidecar in mock, fake sidecar API, a fake destination that listens and counts the connections that it accepts). The pull answers carry `Mimic-Mock-Match: strict`. The snapshot holds `GET /users/{users_id}` for `users.test:8080`, with one sample of `GET /users/1` and status 200. It also holds one gRPC method with one sample. <ul><li>`GET /users/1` gets the sample with `x-mimic-match: exact`.</li><li>`GET /users/1?msx=1` and `GET /users/2` each get `599` with `x-mimic-miss: 1` and `content-length: 0`.</li><li>The access line of each miss has `mock: miss` and `mock_miss: no_match`.</li><li>`mimic_mock_miss_total{reason="no_match"}` and `mimic_mock_requests_total{result="miss"}` count each miss.</li><li>1000 misses over these 2 signatures write exactly 2 WARN `mock miss` lines with `reason: no_match`.</li><li>The destination accepts 0 connections.</li></ul> The same checks pass on `h2c` and on TLS that the sidecar intercepts with SNI `users.test`. A gRPC unary call to that method, with a message that differs from its sample in a non-volatile field, gets HTTP status `599` at the client. A request with a canary in its query, in a header and in its body is a miss `no_match`. No stdout line, `/metrics` series or answer holds the canary. |
+| MSX-04 | **E** (kind, `scripts/e2e.sh` section `msx_04`, in the mock phase of `mck_19`). CRD: <ul><li>The CRD accepts `spec.mock.match: strict` and `lenient`. It refuses `Strict`, `exact` and `1`.</li><li>If `spec.mock` is given without `match`, the stored object has `spec.mock.match: strict`.</li></ul> Behaviour: the `MimicWorkload` `front` is in mock, and the test does not set `spec.mock.match`. The app container of a `front` pod sends `GET http://users.disc-22.svc:8080/users/340001?msx=1`. <ul><li>The call gets `599`. A sidecar access line of `front` has `mock_miss: no_match`.</li><li>The test sets `spec.mock.match: lenient`. Within 2 pull intervals, the same call gets `200` with `x-mimic-match` `endpoint` or `fallback`.</li><li>The restart count of each container of `front` does not change.</li><li>The test sets `spec.mock.match: strict`. Within 2 pull intervals, the same call gets `599` again.</li><li>During the section, the `users` pods log no request.</li></ul> |
+| MSX-05 | **U.** Effective match policy (§7) and header (§7.7). <ul><li>Without a `MimicWorkload`, the policy is `strict`.</li><li>One or two `MimicWorkload`s with `lenient` give `lenient`.</li><li>`lenient` and a `MimicWorkload` without `spec.mock.match` give `strict`.</li><li>`lenient` and `strict` give `strict`. This is also true when the `strict` one has `spec.mode` `discovery` or `none`.</li><li>The injection patch is the same for both policies.</li><li>`Mimic-Mock-Match` reads `strict` and `lenient`. `Strict`, `LENIENT`, an empty value, `strict,lenient` and two header fields are invalid.</li><li>The controller writes exactly `strict` and `lenient`.</li></ul> |
+| MSX-06 | **I** (controller, real Valkey, fake API server). Header on the egress route (§7.7). <ul><li>One `MimicWorkload` in mock has `spec.mock.match: lenient`. Its `200` and `304` answers carry `Mimic-Mock-Match: lenient`.</li><li>The fake API server sets `strict`. The next pull with the same `If-None-Match` gets `304`, the same `ETag`, and `Mimic-Mock-Match: strict`.</li><li>A second `MimicWorkload` of the deployment, without `spec.mock`, gives `strict`.</li><li>In `none` and `discovery`, the `200` and `304` answers carry the header.</li><li>`400`, `401`, `403`, `429`, `503` and `507` answers carry no `Mimic-Mock-Match`.</li><li>A pod of namespace `b` gets the policy of its own deployment, never that of namespace `a`.</li></ul> |
+| MSX-07 | **I** (sidecar, fake sidecar API, the snapshot of MSX-03). Delivery of the policy (§7.7, §8 "Mode state"). <ul><li>Started with `MIMIC_MODE=mock`, the sidecar writes one `mode changed` line with `match: strict` and `source: env`.</li><li>A `304` with `Mimic-Mock-Match: lenient` makes the next `GET /users/2` get `200` with `x-mimic-match: fallback`, with no restart. One `mode changed` line has `match: lenient` and `source: pull`.</li><li>An answer without `Mimic-Mock-Match` keeps `lenient`. A failed pull keeps `lenient`.</li><li>Answers with `LENIENT`, then with `exact`, keep `lenient`. They write one WARN `mock match unknown` for the streak, with `value` of at most 32 bytes.</li><li>In `discovery`, a pull answer gives `strict`. Then a mesh view applies `mock`. The first `GET /users/2` after the switch is a miss `no_match`.</li><li>A sidecar holds `lenient` in mock. It restarts with the same `/mimic`, and the controller is silent. Its `mode changed` line has `match: strict` and `source: state`. Each request gets `599`. The state file has no `match`.</li></ul> |
+| MSX-08 | **D** (review, recorded on #607). <ul><li>`docs/wiki/Mock-mode.md` has a "Match policy" section. It gives the two policies, the default, the switch with no restart, the miss `no_match`, its signals and the limits of §11.1.</li><li>The "Settings" section of that page lists `spec.mock.match`.</li><li>`CHANGELOG.md` *Unreleased* "Upgrade notes" tells that each existing `MimicWorkload` becomes `strict`. It tells how to keep `lenient`. It tells that a running pod keeps its old sidecar, which applies `lenient`, until the pod is recreated.</li><li>`docs/security/THREAT_MODEL.md` row `T-01` names MSX-01. `scripts/check-threat-model.sh` exits 0.</li><li>A `security-auditor` pass runs before the merge of step 3 on #607.</li></ul> |
+
+Out of scope: a policy per endpoint or per authority, a new tier, and a change of the tiers of
+§8. Mesh traffic management is v2.
 
 ## 13. Test strategy
 
