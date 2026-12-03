@@ -57,8 +57,14 @@ spec:
               value: {{ .Values.controller.logLevel | quote }}
             - name: MIMIC_ADMIN_ADDR
               value: "0.0.0.0:8081"
+            {{- if .Values.valkey.ha.enabled }}
+            # The Sentinels name the primary (spec §7.3, HA-13): the host names that they announce are these.
+            - name: MIMIC_VALKEY_SENTINELS
+              value: {{ include "mimic.valkeySentinels" . | quote }}
+            {{- else }}
             - name: MIMIC_VALKEY_URL
               value: "redis://{{ .Release.Name }}-valkey:6379"
+            {{- end }}
             - name: MIMIC_VALKEY_PASSWORD
               valueFrom:
                 secretKeyRef:

@@ -1,0 +1,371 @@
+{{- if .Values.valkey.ha.enabled }}
+{{- /*
+  Valkey with high availability (spec §7.3, #635, HA-13): 3 pods, each with a Valkey and a Sentinel (master name
+  `mimic`, quorum 2). The Secret of the Valkey password is the one of valkey.yaml.
+  Each pod announces its host name <pod>.<release>-valkey-headless.<namespace>.svc, the host name that the controller
+  has in MIMIC_VALKEY_SENTINELS: the controller accepts a primary only at one of these hosts.
+*/ -}}
+{{- $name := printf "%s-valkey" .Release.Name }}
+{{- $headless := printf "%s-valkey-headless" .Release.Name }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "mimic.labels" . | nindent 4 }}
+    app.kubernetes.io/name: mimic-valkey
+spec:
+  serviceName: {{ $headless }}
+  replicas: 3
+  # The pods start together: a pod does not wait for the pod before it, because the Sentinels name the primary.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/name: mimic-valkey
+  template:
+    metadata:
+      labels:
+        {{- include "mimic.labels" . | nindent 8 }}
+        app.kubernetes.io/name: mimic-valkey
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.valkey.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      # Preferred, not required: a cluster with fewer nodes than pods still schedules them all.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/instance: {{ .Release.Name }}
+                    app.kubernetes.io/name: mimic-valkey
+      initContainers:
+        # Writes valkey.conf and sentinel.conf (and the ACL file with the exporter) at each pod start, from the Secrets
+        # and the pod name, into in-memory volumes, mode 0600. The password is in no argument and no ConfigMap.
+        # The primary: the answer of the Sentinels of the other pods; with no answer, pod 0 (the others replicate it).
+        - name: valkey-ha-config
+          image: {{ include "mimic.valkeyImage" . }}
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          args:
+            - |
+              set -eu
+              [ -n "$VALKEY_PASSWORD" ] || { echo "valkey-ha-config: the Valkey password is empty" >&2; exit 1; }
+              {{- if .Values.valkey.metrics.enabled }}
+              [ -n "$EXPORTER_PASSWORD" ] || { echo "valkey-ha-config: the exporter password is empty" >&2; exit 1; }
+              {{- end }}
+              umask 077
+              self="${POD_NAME}.{{ $headless }}.${POD_NAMESPACE}.svc"
+              ordinal="${POD_NAME##*-}"
+              peer() { printf '%s-%s.{{ $headless }}.%s.svc' "{{ $name }}" "$1" "$POD_NAMESPACE"; }
+              # A value inside double quotes of a configuration file.
+              q() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+              primary=""
+              i=0
+              while [ "$i" -lt 3 ] && [ -z "$primary" ]; do
+                if [ "$i" != "$ordinal" ]; then
+                  answer=$(timeout 3 valkey-cli -h "$(peer "$i")" -p 26379 SENTINEL get-master-addr-by-name mimic 2>/dev/null | head -n 1 || true)
+                  case "$answer" in
+                    ""|*[!A-Za-z0-9.-]*) ;;
+                    *) primary="$answer" ;;
+                  esac
+                fi
+                i=$((i + 1))
+              done
+              if [ -z "$primary" ]; then
+                if [ "$ordinal" = 0 ]; then primary="$self"; else primary="$(peer 0)"; fi
+              fi
+              # A pod that replicates waits (at most 60 s) for its primary: Sentinel refuses a host that does not resolve.
+              if [ "$primary" != "$self" ]; then
+                n=0
+                until [ "$(timeout 3 valkey-cli -h "$primary" -p 6379 ping 2>/dev/null || true)" = PONG ] || [ "$n" -ge 60 ]; do
+                  n=$((n + 1)); sleep 1
+                done
+              fi
+              pw="$(q "$VALKEY_PASSWORD")"
+              {
+                echo 'port 6379'
+                echo 'dir /data'
+                echo 'appendonly yes'
+                echo 'maxmemory {{ include "mimic.valkeyMaxmemory" . }}'
+                echo 'maxmemory-policy noeviction'
+                echo 'min-replicas-to-write 1'
+                echo 'min-replicas-max-lag 10'
+                echo "masterauth \"$pw\""
+                echo "replica-announce-ip \"$self\""
+                {{- if .Values.valkey.metrics.enabled }}
+                # One source of users (spec §10.7): the ACL file; there is no requirepass.
+                echo 'aclfile /etc/valkey/aclfile'
+                {{- else }}
+                echo "requirepass \"$pw\""
+                {{- end }}
+                if [ "$primary" != "$self" ]; then echo "replicaof $primary 6379"; fi
+              } > /etc/valkey/valkey.conf
+              {{- if .Values.valkey.metrics.enabled }}
+              hash() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+              printf 'user default on #%s ~* &* +@all\nuser mimic-exporter on #%s +info +ping resetkeys resetchannels\n' "$(hash "$VALKEY_PASSWORD")" "$(hash "$EXPORTER_PASSWORD")" > /etc/valkey/aclfile
+              {{- end }}
+              {
+                echo 'port 26379'
+                echo 'dir /etc/sentinel'
+                echo "requirepass \"$pw\""
+                echo 'sentinel resolve-hostnames yes'
+                echo 'sentinel announce-hostnames yes'
+                echo "sentinel announce-ip \"$self\""
+                echo "sentinel monitor mimic $primary 6379 2"
+                echo "sentinel auth-pass mimic \"$pw\""
+                echo "sentinel sentinel-pass \"$pw\""
+                echo 'sentinel down-after-milliseconds mimic 5000'
+                echo 'sentinel failover-timeout mimic 60000'
+                echo 'sentinel parallel-syncs mimic 1'
+              } > /etc/sentinel/sentinel.conf
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef: {fieldPath: metadata.name}
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef: {fieldPath: metadata.namespace}
+            - name: VALKEY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mimic.valkeySecret" . }}
+                  key: password
+            # valkey-cli reads the password from here, so it is in no argument.
+            - name: REDISCLI_AUTH
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mimic.valkeySecret" . }}
+                  key: password
+            {{- if .Values.valkey.metrics.enabled }}
+            - name: EXPORTER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mimic.valkeyExporterSecret" . }}
+                  key: password
+            {{- end }}
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 32Mi
+          securityContext:
+            {{- include "mimic.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - name: valkey-conf
+              mountPath: /etc/valkey
+            - name: sentinel-conf
+              mountPath: /etc/sentinel
+      containers:
+        - name: valkey
+          image: {{ include "mimic.valkeyImage" . }}
+          imagePullPolicy: IfNotPresent
+          command: ["valkey-server", "/etc/valkey/valkey.conf"]
+          env:
+            # valkey-cli of the readiness probe reads the password from here.
+            - name: REDISCLI_AUTH
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mimic.valkeySecret" . }}
+                  key: password
+          ports:
+            - name: valkey
+              containerPort: 6379
+          livenessProbe:
+            tcpSocket: {port: valkey}
+            periodSeconds: 10
+          readinessProbe:
+            exec:
+              command: ["valkey-cli", "ping"]
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.valkey.resources | nindent 12 }}
+          securityContext:
+            {{- include "mimic.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            # Writable: a failover rewrites the file (REPLICAOF and CONFIG REWRITE of the Sentinels).
+            - name: valkey-conf
+              mountPath: /etc/valkey
+        - name: sentinel
+          image: {{ include "mimic.valkeyImage" . }}
+          imagePullPolicy: IfNotPresent
+          command: ["valkey-sentinel", "/etc/sentinel/sentinel.conf"]
+          ports:
+            - name: sentinel
+              containerPort: 26379
+          # Liveness only, as the exporter: a readiness of the Sentinel would take the pod out of the endpoints.
+          livenessProbe:
+            tcpSocket: {port: sentinel}
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.valkey.ha.sentinel.resources | nindent 12 }}
+          securityContext:
+            {{- include "mimic.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            # Writable: the Sentinel keeps what it learns in its file.
+            - name: sentinel-conf
+              mountPath: /etc/sentinel
+        {{- if .Values.valkey.metrics.enabled }}
+        # Redis exporter (spec §10.7), as in the single pod: INFO as mimic-exporter on localhost.
+        - name: exporter
+          image: {{ include "mimic.valkeyExporterImage" . }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - --web.listen-address=0.0.0.0:9121
+            - --redis.addr=redis://localhost:6379
+          env:
+            - name: REDIS_USER
+              value: mimic-exporter
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mimic.valkeyExporterSecret" . }}
+                  key: password
+          ports:
+            - name: metrics
+              containerPort: 9121
+          livenessProbe:
+            tcpSocket: {port: metrics}
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.valkey.metrics.resources | nindent 12 }}
+          securityContext:
+            {{- include "mimic.containerSecurity" . | nindent 12 }}
+            runAsUser: 65532
+        {{- end }}
+      {{- with .Values.valkey.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.valkey.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumes:
+        {{- if not .Values.valkey.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+        # The configuration holds the password: in memory, never on the node disk.
+        - name: valkey-conf
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: sentinel-conf
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+  {{- if .Values.valkey.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.valkey.persistence.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.valkey.persistence.size }}
+  {{- end }}
+---
+# The pods find each other by name, also before they are Ready.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $headless }}
+  labels:
+    {{- include "mimic.labels" . | nindent 4 }}
+    app.kubernetes.io/name: mimic-valkey
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/name: mimic-valkey
+  ports:
+    - name: valkey
+      port: 6379
+      targetPort: valkey
+    - name: sentinel
+      port: 26379
+      targetPort: sentinel
+{{- if .Values.networkPolicy.enabled }}
+---
+# Valkey and the Sentinels: the controller and the Valkey pods only (spec §7.3, §11); the Sentinels also require the
+# password. The Valkey pods call each other (replication, Sentinel) and the cluster DNS, nothing else.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "mimic.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/name: mimic-valkey
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/name: mimic-controller
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/name: mimic-valkey
+      ports:
+        - {port: 6379, protocol: TCP}
+        - {port: 26379, protocol: TCP}
+    {{- if .Values.valkey.metrics.enabled }}
+    # The exporter's scrape (spec §10.7): the release namespace and the metrics namespaces only.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+        {{- with .Values.networkPolicy.metricsNamespaceSelector }}
+        - namespaceSelector:
+            {{- toYaml . | nindent 12 }}
+        {{- end }}
+      ports:
+        - port: 9121
+          protocol: TCP
+    {{- end }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/name: mimic-valkey
+      ports:
+        - {port: 6379, protocol: TCP}
+        - {port: 26379, protocol: TCP}
+    # The names of the pods (a Sentinel resolves them).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - {port: 53, protocol: UDP}
+        - {port: 53, protocol: TCP}
+{{- end }}
+{{- end }}

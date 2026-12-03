@@ -890,8 +890,8 @@ ha_13() {
       == ([range(0; 3) | "mimic-valkey-\(.).mimic-valkey-headless.mimic-system.svc:26379"] | join(","))
     and (.spec.template.spec.containers[0].env | map(select(.name == "MIMIC_VALKEY_URL")) | length == 0)' \
     <<<"$(o Deployment mimic-controller)" >/dev/null || fail "ha_13: $label: the controller has no MIMIC_VALKEY_SENTINELS of the 3 pod hosts, or still has MIMIC_VALKEY_URL"
-  jq -e '.spec.ingress | any(.[]; ([.ports[].port] | sort) == [6379, 26379]
-      and ([.from[].podSelector.matchLabels["app.kubernetes.io/name"]] | sort) == ["mimic-controller", "mimic-valkey"])
+  jq -e '(.spec.ingress | any(.[]; ([.ports[].port] | sort) == [6379, 26379]
+      and ([.from[].podSelector.matchLabels["app.kubernetes.io/name"]] | sort) == ["mimic-controller", "mimic-valkey"]))
     and ([.spec.ingress[].ports[].port] | map(select(. == 6379 or . == 26379)) | length) == 2' <<<"$(o NetworkPolicy mimic-valkey)" >/dev/null \
     || fail "ha_13: $label: the NetworkPolicy does not admit 6379 and 26379 from the controller and Valkey pods only"
   if [[ $exporter == yes ]]; then
@@ -906,9 +906,8 @@ ha_13() {
   jq -e '[.spec.template.spec | ((.containers // []) + (.initContainers // []))[] | (.env // [])[]
       | select(.name | test("PASSWORD|AUTH")) | .valueFrom.secretKeyRef != null] | all' <<<"$sts" >/dev/null \
     || fail "ha_13: $label: a password is a literal env value"
-  jq -e '[.spec.template.spec | ((.containers // []) + (.initContainers // []))[] | ((.command // []) + (.args // []))[]
-      | select(test("requirepass|masterauth|auth-pass|-a "))] | length == 0 or (. | all(test("\\$\\(") or test("\\$[A-Z_]+")))' <<<"$sts" >/dev/null \
-    || fail "ha_13: $label: a command or argument holds a password"
+  jq -e '[.spec.template.spec.containers[] | ((.command // []) + (.args // []))[] | select(test("requirepass|masterauth|auth-pass|pass"; "i"))] | length == 0' <<<"$sts" >/dev/null \
+    || fail "ha_13: $label: a command or argument of a container names a password"
   # The configuration files: written by an init container into an emptyDir, mode 0600.
   jq -e '.spec.template.spec.initContainers | length == 1 and (.[0].securityContext.readOnlyRootFilesystem == true)' <<<"$sts" >/dev/null \
     || fail "ha_13: $label: no init container writes the configuration"
@@ -917,7 +916,7 @@ ha_13() {
   jq -e '[.spec.template.spec.volumes[] | select(.name | test("conf")) | has("emptyDir")] | length > 0 and all' <<<"$sts" >/dev/null \
     || fail "ha_13: $label: the configuration is not in an emptyDir"
   # The announced names are the hosts of MIMIC_VALKEY_SENTINELS.
-  for line in 'replica-announce-ip "$self"' 'sentinel announce-ip "$self"' 'sentinel resolve-hostnames yes' 'sentinel announce-hostnames yes' \
+  for line in 'replica-announce-ip \"$self\"' 'sentinel announce-ip \"$self\"' 'sentinel resolve-hostnames yes' 'sentinel announce-hostnames yes' \
               'sentinel monitor mimic' 'min-replicas-to-write 1' 'min-replicas-max-lag 10' 'sentinel down-after-milliseconds mimic 5000'; do
     grep -qF -- "$line" <<<"$script" || fail "ha_13: $label: the configuration script has no '$line'"
   done

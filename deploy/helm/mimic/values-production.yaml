@@ -50,8 +50,11 @@ controller:
   # stays Pending. Keep it below system-cluster-critical: the controller is important, not a node component.
   priorityClassName: mimic-critical
 
-# Valkey: the store of every report. One replica (a StatefulSet), so no spread.
+# Valkey: the store of every report. Three pods with a Sentinel each (spec §7.3, HA-13): a primary and two replicas. The
+# pods spread over nodes by a preferred anti-affinity, and the PodDisruptionBudget keeps two of them during a drain.
 valkey:
+  ha:
+    enabled: true
   persistence:
     enabled: true
     # AOF rewrites need about twice the data (spec §7.3).
