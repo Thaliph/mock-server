@@ -129,6 +129,8 @@ fn raw(request: Result<Tier, Miss>) -> String {
             "GET /users/3 HTTP/1.1\r\nHost: {AUTHORITY}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
         ),
         Err(Miss::Overload) => panic!("overload is not driven here"),
+        // The sidecar looks up with `lenient` until #607 step 3.
+        Err(Miss::NoMatch) => panic!("no_match is not driven here"),
     }
 }
 

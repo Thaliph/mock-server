@@ -488,6 +488,8 @@ pub fn mock_of(object: &DynamicObject) -> MockSettings {
             .and_then(|t| t.as_str())
             .and_then(|t| t.parse::<TcpPolicy>().ok())
             .unwrap_or_default(),
+        // `spec.mock.match` is read from #607 step 2 on.
+        matching: mock::MatchPolicy::default(),
     }
 }
 
@@ -665,6 +667,7 @@ mod tests {
             factor,
             passthrough: passthrough.iter().map(|p| p.to_string()).collect(),
             tcp: TcpPolicy::Relay,
+            matching: mock::MatchPolicy::Strict,
         }
     }
 
@@ -775,6 +778,7 @@ mod tests {
                 factor,
                 passthrough: Vec::new(),
                 tcp: TcpPolicy::Relay,
+                matching: mock::MatchPolicy::Strict,
             }
             .factor_text()
         };

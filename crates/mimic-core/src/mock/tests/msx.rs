@@ -49,8 +49,13 @@ fn msx_01_strict_answers_an_exact_sample_and_the_name_of_the_miss_is_no_match() 
     assert_eq!(strict.1.status, first_sample_with(&set, r#""item":"b""#));
 
     assert_eq!(Miss::NoMatch.as_str(), "no_match");
-    assert_eq!(Miss::NoMatch.response(), Miss::Endpoint.response());
-    assert_eq!(Miss::NoMatch.response().status, 599);
+    let (miss, endpoint) = (Miss::NoMatch.response(), Miss::Endpoint.response());
+    assert_eq!(
+        (miss.status, &miss.headers),
+        (endpoint.status, &endpoint.headers)
+    );
+    assert_eq!(miss.status, 599);
+    assert!(miss.body().is_empty() && miss.trailers.is_empty());
 }
 
 #[test]
