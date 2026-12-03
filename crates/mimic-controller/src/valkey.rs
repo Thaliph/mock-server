@@ -381,6 +381,29 @@ pub fn spawn_health(connector: Connector, metrics: ValkeyMetrics) {
     });
 }
 
+/// `PING`; with Sentinels also `ROLE`, which must say `master`: a replica answers `PING` too, and
+/// a stale Sentinel can name one (HA-12). An error reply (`READONLY` included) is down.
+async fn check(connector: &Connector, conn: &mut MultiplexedConnection) -> redis::RedisResult<()> {
+    redis::cmd("PING").query_async::<String>(conn).await?;
+    if matches!(connector, Connector::Sentinel(_)) {
+        let role: redis::Value = redis::cmd("ROLE").query_async(conn).await?;
+        let primary = matches!(&role, redis::Value::Array(items) if matches!(
+            items.first(),
+            Some(redis::Value::BulkString(name)) if name.as_slice() == b"master"
+        ) || matches!(
+            items.first(),
+            Some(redis::Value::SimpleString(name)) if name == "master"
+        ));
+        if !primary {
+            return Err(redis::RedisError::from((
+                redis::ErrorKind::Server(redis::ServerErrorKind::ReadOnly),
+                "the node is not a primary",
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn ping(
     connector: &Connector,
     conn: &mut Option<MultiplexedConnection>,
@@ -396,9 +419,9 @@ async fn ping(
     let Some(c) = conn.as_mut() else {
         unreachable!()
     };
-    let reply = tokio::time::timeout(TIMEOUT, redis::cmd("PING").query_async::<String>(c)).await;
+    let reply = tokio::time::timeout(TIMEOUT, check(connector, c)).await;
     match reply {
-        Ok(Ok(_)) => Ok(()),
+        Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => {
             *conn = None;
             Err(e.to_string())
