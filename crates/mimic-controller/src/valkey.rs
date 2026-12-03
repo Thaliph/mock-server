@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use redis::IntoConnectionInfo;
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use mimic_runtime::config::{ConfigError, Env};
 use prometheus_client::metrics::gauge::Gauge;
@@ -145,26 +146,99 @@ impl Sentinels {
     }
 
     /// `SENTINEL get-master-addr-by-name` to one Sentinel; `None` when it names no usable primary.
+    /// The reply is read within [`MAX_REPLY`] bytes: a larger one is a failure of that Sentinel
+    /// (#636). The redis crate buffers a reply of any announced length, so the two commands are
+    /// written and read here.
     async fn ask(&self, host: &str, port: u16) -> Result<Option<(String, u16)>, ConnectError> {
-        let client = open(host, port, self.password.as_deref())?;
-        let config = redis::AsyncConnectionConfig::new()
-            .set_connection_timeout(Some(SENTINEL_TIMEOUT))
-            .set_response_timeout(Some(SENTINEL_TIMEOUT));
-        let mut conn = client
-            .get_multiplexed_async_connection_with_config(&config)
+        let failed = |e: std::io::Error| ConnectError::Failed(e.to_string());
+        let mut stream = tokio::net::TcpStream::connect((host, port))
             .await
-            .map_err(|e| ConnectError::Failed(e.to_string()))?;
-        let reply: Option<Vec<String>> = redis::cmd("SENTINEL")
-            .arg("get-master-addr-by-name")
-            .arg(&self.master)
-            .query_async(&mut conn)
-            .await
-            .map_err(|e| ConnectError::Failed(e.to_string()))?;
-        Ok(reply.and_then(|r| match r.as_slice() {
-            [host, port] => Some((host.clone(), port.parse().ok().filter(|p| *p != 0)?)),
-            _ => None,
-        }))
+            .map_err(failed)?;
+        stream.set_nodelay(true).map_err(failed)?;
+        let mut commands = Vec::new();
+        if let Some(password) = &self.password {
+            resp_command(&mut commands, &["AUTH", password]);
+        }
+        resp_command(
+            &mut commands,
+            &["SENTINEL", "get-master-addr-by-name", &self.master],
+        );
+        stream.write_all(&commands).await.map_err(failed)?;
+        let mut reader = BufReader::new(stream.take(MAX_REPLY));
+        if self.password.is_some() {
+            // `+OK`, or an error that tells nothing the controller needs.
+            if read_line(&mut reader).await?.first() != Some(&b'+') {
+                return Err(ConnectError::Failed("the Sentinel refused AUTH".into()));
+            }
+        }
+        let head = read_line(&mut reader).await?;
+        match head.as_slice() {
+            b"*-1" | b"*0" => return Ok(None),
+            b"*2" => {}
+            [b'-', ..] => {
+                return Err(ConnectError::Failed(
+                    "the Sentinel answered an error".into(),
+                ));
+            }
+            _ => {
+                return Err(ConnectError::Failed(
+                    "unexpected reply of the Sentinel".into(),
+                ));
+            }
+        }
+        let host = read_bulk(&mut reader).await?;
+        let port = read_bulk(&mut reader).await?;
+        let port = std::str::from_utf8(&port)
+            .ok()
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|p| *p != 0);
+        Ok(String::from_utf8(host).ok().zip(port))
     }
+}
+
+/// The most bytes of the answer of a Sentinel that the controller reads.
+const MAX_REPLY: u64 = 1024;
+
+fn resp_command(out: &mut Vec<u8>, args: &[&str]) {
+    out.extend_from_slice(format!("*{}\r\n", args.len()).as_bytes());
+    for arg in args {
+        out.extend_from_slice(format!("${}\r\n{arg}\r\n", arg.len()).as_bytes());
+    }
+}
+
+type Reply = BufReader<tokio::io::Take<tokio::net::TcpStream>>;
+
+/// One line of the reply, without its `\r\n`.
+async fn read_line(reader: &mut Reply) -> Result<Vec<u8>, ConnectError> {
+    let mut line = Vec::new();
+    reader
+        .read_until(b'\n', &mut line)
+        .await
+        .map_err(|e| ConnectError::Failed(e.to_string()))?;
+    if line.pop() != Some(b'\n') || line.pop() != Some(b'\r') {
+        return Err(ConnectError::Failed(
+            "the reply of the Sentinel is cut or over its budget".into(),
+        ));
+    }
+    Ok(line)
+}
+
+/// One bulk string of the reply.
+async fn read_bulk(reader: &mut Reply) -> Result<Vec<u8>, ConnectError> {
+    let head = read_line(reader).await?;
+    let length = head
+        .strip_prefix(b"$")
+        .and_then(|n| std::str::from_utf8(n).ok())
+        .and_then(|n| n.parse::<u64>().ok())
+        .filter(|n| *n <= MAX_REPLY)
+        .ok_or_else(|| ConnectError::Failed("unexpected reply of the Sentinel".into()))?;
+    let mut bulk = vec![0; length as usize + 2];
+    reader
+        .read_exact(&mut bulk)
+        .await
+        .map_err(|e| ConnectError::Failed(e.to_string()))?;
+    bulk.truncate(length as usize);
+    Ok(bulk)
 }
 
 /// A client for `host:port`, with the password if any. `host` has no `@`, `/` or `:`.
