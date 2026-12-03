@@ -11,10 +11,11 @@ Audience: ops.
 | Controller | 8081 | `/healthz` (process alive), `/readyz` (ready), `/metrics` |
 | Sidecar | 15100 | same, plus `/discovery` (loopback only) |
 
-The controller is **ready** only when Valkey answers `PING`, the webhook certificate is loaded, the
-`MimicWorkload` cache is synced and the TLS seed is loaded. It becomes unready without exiting when
-Valkey is unreachable, and ready again when it returns. The sidecar is ready once its listeners are
-bound (app containers start after that); its readiness does not depend on the controller.
+The controller is **ready** only when the webhook certificate is loaded, the `MimicWorkload` cache is
+synced and the TLS seed is loaded. Its readiness does not depend on Valkey: the webhook injects pods
+while Valkey is down. The metric `mimic_valkey_up` is 1 while Valkey answers and 0 while it does not.
+The sidecar is ready once its listeners are bound (app containers start after that); its readiness
+does not depend on the controller.
 
 ## Metrics
 
@@ -140,7 +141,8 @@ Key messages:
 | ERROR | `trust volume not published` | sidecar | No interception. |
 | ERROR | `recorder panic` | sidecar | One exchange skipped; counted `panic`. |
 | ERROR | `redirection failed` | `mimic-init` | The pod's traffic is not captured. |
-| WARN | `valkey unreachable` / INFO `valkey reachable` | controller | Readiness flips. |
+| WARN | `valkey unreachable` / INFO `valkey reachable` | controller | `mimic_valkey_up` changes. Readiness does not change. |
+| WARN | `valkey primary refused` (`host`) | controller | The Sentinels named a primary that is not one of their hosts. The controller does not connect to it. |
 | WARN | `valkey command failed`, `valkey connection failed` | controller | Once per failure streak. |
 | WARN | `store write kept conflicting` | controller | Five optimistic attempts lost; pushes get `503` and are retried. |
 | WARN | `store limit reached`, `store evicted` | controller | Once per deployment and reason per process. |
@@ -171,6 +173,16 @@ Pushes go every 30 s per pod, so controller load grows with pods, not traffic.
 - **Persistence.** AOF on a PVC (`valkey.persistence.enabled`). With `false` the store is lost when the
   pod restarts; sidecars rebuild it from new traffic. The AOF is not encrypted by mimic: it holds
   redacted reports only; use an encrypted StorageClass.
+- **High availability.** With `valkey.ha.enabled` (on in the production overlay), the chart runs 3 Valkey
+  pods, each with a Sentinel container. One pod is the primary. The Sentinels promote a replica when the
+  primary does not answer for 5 s. The controller reads the primary from the Sentinels
+  (`MIMIC_VALKEY_SENTINELS`), and accepts it only at one of their hosts. A failover can lose the
+  writes of the replication lag. Injection does not use Valkey in either setup. To see the primary:
+
+  ```bash
+  kubectl -n mimic-system exec mimic-valkey-0 -c valkey -- valkey-cli ROLE
+  ```
+
 - **`noeviction`.** Valkey runs with `maxmemory` at 75 % of its limit and `maxmemory-policy noeviction`.
   When full it refuses writes: pushes get `503` and sidecars keep merging locally within their bounds,
   rather than evicting part of a deployment. Free space by letting data expire, resetting keys, or
@@ -242,21 +254,77 @@ The controller is stateless; run two or more replicas (`controller.replicas`, de
 converge on one webhook certificate and one TLS seed, any replica can receive any push (applied once,
 by sequence number), and each computes the status (no leader; a pod count can differ by one at a window
 edge). `PodDisruptionBudget` `maxUnavailable: 1` and preferred anti-affinity spread them. Do not scale
-to 0 or drain both at once: the webhook fails closed and pod creation in the selected scope fails.
-If the controller cannot come back soon, see [Emergency: stop injection](#emergency-stop-injection).
+to 0 or drain both at once: the webhook then fails open, and each new pod in the selected scope
+starts without a sidecar. See [Pods without a sidecar](#pods-without-a-sidecar).
+
+## Pods without a sidecar
+
+A pod without a sidecar is outside the mesh. mimic never makes pod creation fail. The webhook
+fails open (`failurePolicy: Ignore`, `timeoutSeconds: 2`).
+
+**Causes.**
+
+1. No controller replica answers within 2 s. The controller is down, unready or slow. The API server
+   admits the pod without a change. The pod has no mimic annotation.
+2. A client holds the connections of the webhook, or a NetworkPolicy blocks port 8443. The effect
+   is the same as cause 1. An unedited placeholder `networkPolicy.webhookFrom` of the production
+   overlay gives it too, and it is silent.
+3. The webhook answers, but it cannot build the patch: the `MimicWorkload` cache is not synced, the
+   TLS seed or the webhook CA is not loaded, or an internal step fails. The webhook admits the pod
+   with the annotation `mimic.platform.io/skipped: unavailable`.
+4. The pod starts while injection is stopped by hand ([Emergency: stop injection](#emergency-stop-injection)).
+
+**What such a pod loses.** The pod has no mocks: its calls go to the real destinations (`live`),
+also when its deployment is in `mock`. mimic does not record its traffic. It gets no mesh policy
+(retries, routes, faults, circuit breaker), no TLS interception and no load test traffic, because
+its `/load` probe fails. Meshed pods and pods without a sidecar call each other as before.
+
+**Signals.**
+
+- The annotation `mimic.platform.io/skipped: unavailable` (cause 3 only). A pod that the webhook
+  never saw has no annotation.
+- The counter `mimic_webhook_admissions_total{result="fallback"}` (cause 3), with the label `reason`.
+- The gauge `mimic_status_pods_without_sidecar`: the ready pods that no sidecar counts.
+- The condition `ModeApplied` of the `MimicWorkload`: `False` with `PodsWithoutSidecar`.
+- The metric `apiserver_admission_webhook_fail_open_count` of the API server (causes 1 and 2).
+
+**List the pods.** This command lists the pods of the namespaces with the label `enabled` or
+`selected` that have no annotation `mimic.platform.io/injected`:
+
+```bash
+for ns in $(kubectl get namespaces -l 'mimic.platform.io/inject in (enabled,selected)' \
+    -o jsonpath='{.items[*].metadata.name}'); do
+  kubectl -n "$ns" get pods -o json | jq -r '.items[]
+    | select(.metadata.annotations["mimic.platform.io/injected"] == null)
+    | "\(.metadata.namespace)/\(.metadata.name)"'
+done
+```
+
+A pod that mimic skips on purpose is in the list too (`mimic.platform.io/skipped` with a reason such
+as `host-network`). So is a pod of a `selected` namespace whose deployment has no `MimicWorkload`.
+
+**Re-inject.** Nothing re-injects a pod by itself. First wait until the controller is Ready:
+
+```bash
+kubectl -n mimic-system rollout status deployment/mimic-controller
+```
+
+Then restart each deployment that has pods without a sidecar:
+
+```bash
+kubectl -n <namespace> rollout restart deployment/<name>
+```
 
 ## Emergency: stop injection
 
 The spec gives every failure mode of mimic, with its signal and its recovery, in §11.2.
 
-**When to use this section.** Pods cannot be created in an injected namespace, and you cannot
-restore the controller soon. The events of the ReplicaSets show `FailedCreate` with
-`failed calling webhook "…inject.mimic.platform.io"`. The webhook fails closed
-(`failurePolicy: Fail`). So while no controller replica is ready, the API server refuses each pod in
-scope. A scale-up, a rollout and a node drain create no pod there.
+**When to use this section.** The webhook works, but it injects pods that fail, or the sidecar of
+a deployment is in a crash loop. Use it to stop injection by hand. If the controller is down, you
+do not need it: the webhook fails open, and pods start without a sidecar
+([Pods without a sidecar](#pods-without-a-sidecar)).
 
-First, find the cause ([Troubleshooting](Troubleshooting#injection)). If Valkey does not answer, the
-controller is unready. Fix Valkey first: the controller then becomes ready again by itself.
+First, find the cause ([Troubleshooting](Troubleshooting#injection)).
 
 > **Warning: a pod that starts while injection is stopped has no sidecar.** Its traffic goes to the
 > real destinations, also when its deployment is in `mock`. mimic does not record that traffic. The
@@ -265,7 +333,7 @@ controller is unready. Fix Valkey first: the controller then becomes ready again
 
 You need cluster rights: `patch` on `namespaces` for option A, `delete` on
 `mutatingwebhookconfigurations` for option B. If a GitOps tool manages the namespace or the release,
-suspend its sync first. Otherwise it reverts your change, and pod creation fails again.
+suspend its sync first. Otherwise it reverts your change, and injection starts again.
 
 ### Option A: remove the label of a namespace
 
@@ -340,7 +408,7 @@ Do these steps in this order when the controller works again.
 
    Until the configuration exists, a controller pod that starts stays unready. It writes WARN
    `webhook certificate not in place yet`. After the upgrade, the controller writes its CA into the
-   `caBundle` of the 3 webhooks. Until then, pod creation in scope fails. This command must print 3:
+   `caBundle` of the 3 webhooks. Until then, new pods in scope start without a sidecar. This command must print 3:
 
    ```bash
    kubectl get mutatingwebhookconfiguration mimic-injector -o jsonpath='{.webhooks[*].clientConfig.caBundle}' | wc -w
