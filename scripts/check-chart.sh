@@ -68,6 +68,21 @@ ha_01() { # ha_01 <rendered file> <name>
     || fail "ha_01: the 3 webhooks of $2 are not failurePolicy Ignore, timeoutSeconds 2 (got: $(tr '\n' ';' <<<"$out"))"
 }
 ha_01 "$tmp/default.yaml" "the default render"
+
+# HA-06 (C): the NetworkPolicy keeps the shape of the webhook port: open to any source by default, narrowed to
+# networkPolicy.webhookFrom when it is set, and no other rule opens port 8443.
+webhook_rule() { # webhook_rule <rendered file>: the ingress rules of the controller NetworkPolicy that open port 8443, as JSON lines
+  yq -o=json -I=0 'select(.kind == "NetworkPolicy" and .metadata.name == "mimic-controller") | .spec.ingress[] | select(.ports[]?.port == 8443)' "$1" \
+    | sed -n '/^{/p'
+}
+rules=$(webhook_rule "$tmp/default.yaml")
+[[ $(wc -l <<<"$rules") == 1 && $(jq -r 'has("from")' <<<"$rules") == false ]] \
+  || fail "ha_06: in the default render the rule of port 8443 is not one rule without from: $rules"
+render --set-json 'networkPolicy.webhookFrom=[{"ipBlock":{"cidr":"192.0.2.0/24"}}]' > "$tmp/from.yaml"
+rules=$(webhook_rule "$tmp/from.yaml")
+[[ $(wc -l <<<"$rules") == 1 && $(jq -c '.from' <<<"$rules") == '[{"ipBlock":{"cidr":"192.0.2.0/24"}}]' ]] \
+  || fail "ha_06: with webhookFrom set, the rule of port 8443 is not one rule with exactly that from: $rules"
+echo "ha_06: the NetworkPolicy opens port 8443 to any source, or only to networkPolicy.webhookFrom"
 echo "ha_01: the 3 webhooks of the default render have failurePolicy Ignore and timeoutSeconds 2"
 
 # MON-01, exporter and PodMonitor on: the rendered objects of §10.7.
