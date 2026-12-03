@@ -146,6 +146,9 @@ cleanup() {
       echo "FAIL the current context is not kind-$CLUSTER: the restore of ha_06 is skipped" >&2
     fi
   fi
+  if [[ -n ${HA_08_CLEANUP:-} ]]; then
+    kubectl delete namespace ha-08 --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  fi
   if [[ -n ${HA_07_CLEANUP:-} ]]; then
     if e2e_on_cluster; then
       kubectl -n "$NS" scale statefulset/$RELEASE-valkey --replicas=1 >/dev/null 2>&1 || true
@@ -1093,6 +1096,19 @@ kubectl -n inj-16 wait --for=condition=Available deploy/app --timeout=120s >/dev
 has_mimic inj-16 app=app && fail "inj_16: a pod created while the controller was down carries an annotation of mimic"
 kubectl -n "$NS" scale deploy/$RELEASE-controller --replicas=2 >/dev/null
 kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m
+# The Ready controller may not be in the Endpoints of the webhook Service yet, and a pod created now is admitted without a sidecar
+# (the webhook fails open). Probe with bare pods until the webhook answers (it skips them: annotation skipped), then restart.
+inj_16_answered=0
+for inj_16_n in $(seq 45); do
+  kubectl -n inj-16-off delete pod "probe-$((inj_16_n - 1))" --ignore-not-found --now >/dev/null 2>&1 || true
+  if timeout 20 kubectl -n inj-16-off run "probe-$inj_16_n" --image="$PY" --labels=mimic.platform.io/inject=enabled --command -- sleep 3600 >/dev/null 2>&1 \
+    && [[ $(kubectl -n inj-16-off get pod "probe-$inj_16_n" -o jsonpath='{.metadata.annotations}') == *mimic.platform.io/skipped* ]]; then
+    inj_16_answered=1
+    break
+  fi
+  sleep 2
+done
+(( inj_16_answered )) || fail "inj_16: the webhook does not answer within 90 s of the restored controller"
 kubectl -n inj-16 rollout restart deploy/app >/dev/null
 kubectl -n inj-16 rollout status deploy/app --timeout=3m \
   || fail "inj_16: deployment did not roll out once the controller was back"
@@ -1322,6 +1338,127 @@ ha_wait 60 ha_all_up 1 || fail "ha_07: mimic_valkey_up is not 1 on each controll
 kubectl delete namespace ha-07 --wait=false >/dev/null
 HA_07_CLEANUP=
 echo "ha_07: injection and the controller's readiness held through a Valkey outage; $((SECONDS - ha_07_start)) s"
+
+log "ha_08: meshed pods and pods without a sidecar call each other, through a Service and by pod IP"
+ha_08_start=$SECONDS
+HA_08_CLEANUP=1
+ns_fresh ha-08 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
+kubectl -n ha-08 create configmap apps-code --from-file=service.py=scripts/e2e/apps/service.py >/dev/null
+# The Service b selects b-mesh (injected) and b-plain (label disabled: no sidecar). a is injected, c has no sidecar.
+for ha_08_variant in mesh plain; do
+  ha_08_label=""
+  [[ $ha_08_variant == plain ]] && ha_08_label="mimic.platform.io/inject: disabled"
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: b-$ha_08_variant, namespace: ha-08}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: b, variant: $ha_08_variant}}
+  template:
+    metadata: {labels: {app: b, variant: $ha_08_variant${ha_08_label:+, $ha_08_label}}}
+    spec:
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: app
+          image: $PY
+          command: [python3, /code/service.py]
+          env: [{name: APP_NAME, value: b}]
+          ports: [{name: api, containerPort: 8080}]
+          readinessProbe: {tcpSocket: {port: api}, periodSeconds: 1}
+          volumeMounts: [{name: code, mountPath: /code, readOnly: true}]
+      volumes:
+        - {name: code, configMap: {name: apps-code}}
+YAML
+done
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Service
+metadata: {name: b, namespace: ha-08}
+spec:
+  selector: {app: b}
+  ports: [{name: api, port: 8080, targetPort: api}]
+YAML
+deploy_sleeper ha-08 a
+deploy_sleeper ha-08 c "mimic.platform.io/inject: disabled"
+for ha_08_d in b-mesh b-plain a c; do
+  kubectl -n ha-08 rollout status deploy/$ha_08_d --timeout=3m >/dev/null || fail "ha_08: $ha_08_d did not roll out"
+done
+ha_08_pod() { live_pods ha-08 "$1"; }
+ha_08_a=$(ha_08_pod app=a); ha_08_c=$(ha_08_pod app=c)
+ha_08_bmesh=$(ha_08_pod variant=mesh); ha_08_bplain=$(ha_08_pod variant=plain)
+ha_injected ha-08 "$ha_08_a" || fail "ha_08: a is not injected"
+ha_injected ha-08 "$ha_08_bmesh" || fail "ha_08: b-mesh is not injected"
+for ha_08_p in "$ha_08_bplain" "$ha_08_c"; do
+  [[ $(jp ha-08 "$ha_08_p" '{.spec.initContainers[*].name}') != *mimic-sidecar* ]] || fail "ha_08: the pod $ha_08_p has a sidecar (label disabled)"
+done
+ha_08_a_endpoints() {
+  [[ $(sidecar_scrape ha-08 "$ha_08_a" | awk '$1 == "mimic_mesh_view_endpoints" { print $2; exit }') -ge 2 ]]
+}
+ha_wait 180 ha_08_a_endpoints || fail "ha_08: the mesh view of a does not hold the 2 endpoints of b within 3 min"
+
+# ha_08_get <pod> <count> <url>: <count> GETs from the app container of the pod, 10 at a time on new connections (the sidecar of a caller
+# sends sequential requests to one endpoint; parallel ones spread over both); one JSON line:
+# the statuses, and how many answers carry x-mimic-error.
+ha_08_get() {
+  kubectl -n ha-08 exec "$1" -c app -- python3 -c '
+import collections, concurrent.futures, json, sys, urllib.error, urllib.request
+count, url = int(sys.argv[1]), sys.argv[2]
+def get(_):
+    try:
+        r = urllib.request.urlopen(url, timeout=10)
+        r.read()
+        return r.status, r.headers
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers
+statuses, errors = collections.Counter(), 0
+with concurrent.futures.ThreadPoolExecutor(10) as pool:
+    for status, headers in pool.map(get, range(count)):
+        statuses[str(status)] += 1
+        errors += 1 if headers.get("x-mimic-error") else 0
+print(json.dumps({"statuses": statuses, "errors": errors}))
+' "$2" "$3"
+}
+# ha_08_ok <json> <count>: all <count> answers were 200, none with x-mimic-error.
+ha_08_ok() { jq -e --argjson n "$2" '.statuses == {"200": $n} and .errors == 0' <<<"$1" >/dev/null; }
+# ha_08_lines <pod>: the access lines of the app container of the pod.
+ha_08_lines() {
+  local log
+  log=$(kubectl -n ha-08 logs "$1" -c app) || return 1
+  jq -R -s 'split("\n") | map(fromjson? | select(. != null and .method != null)) | length' <<<"$log"
+}
+# ha_08_inbound <pod>: mimic_http_requests_total{direction="inbound"} of the sidecar of the pod, summed.
+ha_08_inbound() {
+  sidecar_scrape ha-08 "$1" | awk '/^mimic_http_requests_total\{/ && /direction="inbound"/ { n += $2 } END { printf "%d\n", n }'
+}
+ha_08_ip_plain=$(jp ha-08 "$ha_08_bplain" '{.status.podIP}')
+ha_08_ip_mesh=$(jp ha-08 "$ha_08_bmesh" '{.status.podIP}')
+
+# 1. A meshed caller, through the Service: the answers come from both pods.
+ha_08_m0=$(ha_08_lines "$ha_08_bmesh"); ha_08_p0=$(ha_08_lines "$ha_08_bplain")
+ha_08_out=$(ha_08_get "$ha_08_a" 100 "http://b.ha-08.svc:8080/users/1?delay_ms=100") || fail "ha_08: the calls of a to the Service b failed"
+ha_08_ok "$ha_08_out" 100 || fail "ha_08: a to the Service b: $ha_08_out"
+ha_08_m1=$(ha_08_lines "$ha_08_bmesh") || fail "ha_08: cannot read the log of b-mesh"
+ha_08_p1=$(ha_08_lines "$ha_08_bplain") || fail "ha_08: cannot read the log of b-plain"
+(( ha_08_m1 > ha_08_m0 )) || fail "ha_08: b-mesh wrote no access line for the calls of a through the Service (b-mesh $ha_08_m0 to $ha_08_m1, b-plain $ha_08_p0 to $ha_08_p1, $ha_08_bmesh $ha_08_bplain)"
+(( $(ha_08_lines "$ha_08_bplain") > ha_08_p0 )) || fail "ha_08: b-plain wrote no access line for the calls of a through the Service"
+
+# 2. A meshed caller to the pod without a sidecar, by pod IP.
+ha_08_p0=$(ha_08_lines "$ha_08_bplain")
+ha_08_out=$(ha_08_get "$ha_08_a" 20 "http://$ha_08_ip_plain:8080/users/1") || fail "ha_08: the calls of a to the pod IP of b-plain failed"
+ha_08_ok "$ha_08_out" 20 || fail "ha_08: a to the pod IP of b-plain: $ha_08_out"
+[[ $(ha_08_lines "$ha_08_bplain") == $((ha_08_p0 + 20)) ]] || fail "ha_08: b-plain did not write exactly 20 access lines for the 20 calls of a"
+
+# 3. A caller without a sidecar: the Service, and the pod IP of the meshed pod (counted by its sidecar as inbound).
+ha_08_out=$(ha_08_get "$ha_08_c" 100 "http://b.ha-08.svc:8080/users/1?delay_ms=100") || fail "ha_08: the calls of c to the Service b failed"
+ha_08_ok "$ha_08_out" 100 || fail "ha_08: c to the Service b: $ha_08_out"
+ha_08_in0=$(ha_08_inbound "$ha_08_bmesh")
+ha_08_out=$(ha_08_get "$ha_08_c" 20 "http://$ha_08_ip_mesh:8080/users/1") || fail "ha_08: the calls of c to the pod IP of b-mesh failed"
+ha_08_ok "$ha_08_out" 20 || fail "ha_08: c to the pod IP of b-mesh: $ha_08_out"
+[[ $(ha_08_inbound "$ha_08_bmesh") == $((ha_08_in0 + 20)) ]] || fail "ha_08: the sidecar of b-mesh did not count the 20 calls of c as inbound"
+kubectl delete namespace ha-08 --wait=false >/dev/null
+HA_08_CLEANUP=
+echo "ha_08: meshed and plain pods called each other in both directions; $((SECONDS - ha_08_start)) s"
 
 # --- TLS interception (F3, spec §5, §7.1, §7.2, §12.4 TLS-24..TLS-26) ----------------------------
 # Destinations: HTTPS Services with a certificate from the e2e CA (the client images trust it) and
