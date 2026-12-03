@@ -169,7 +169,8 @@ loadTest:
   # metrics.podMonitor.enabled or monitoring.prometheus.enabled, which admit the namespace peer of
   # networkPolicy.metricsNamespaceSelector (the release namespace when that is empty). A set value wins (spec §10.7).
   metricsFrom: []
-  # DNS of the generator's controller name lookups: the namespace and the labels of the DNS pods.
+  # DNS of the generator's controller name lookups and of the Valkey pods with valkey.ha.enabled: the namespace and
+  # the labels of the DNS pods.
   dnsSelector:
     namespace: kube-system
     podLabels: {k8s-app: kube-dns}

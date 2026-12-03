@@ -65,6 +65,14 @@ spec:
             - |
               set -eu
               [ -n "$VALKEY_PASSWORD" ] || { echo "valkey-ha-config: the Valkey password is empty" >&2; exit 1; }
+              # A line feed or a carriage return would cut a quoted value of a configuration file in two lines (#639).
+              # The message does not hold the value. A line feed at the end (a Secret made from a file) is refused too:
+              # the password that Valkey uses must equal the Secret exactly.
+              nl="$(printf '\n_')"; nl="${nl%_}"
+              cr="$(printf '\r')"
+              case "$VALKEY_PASSWORD" in
+                *"$nl"*|*"$cr"*) echo "valkey-ha-config: the Valkey password holds a line feed or a carriage return (key password of the Secret)" >&2; exit 1 ;;
+              esac
               {{- if .Values.valkey.metrics.enabled }}
               [ -n "$EXPORTER_PASSWORD" ] || { echo "valkey-ha-config: the exporter password is empty" >&2; exit 1; }
               {{- end }}
@@ -79,10 +87,10 @@ spec:
               while [ "$i" -lt 3 ] && [ -z "$primary" ]; do
                 if [ "$i" != "$ordinal" ]; then
                   answer=$(timeout 3 valkey-cli -h "$(peer "$i")" -p 26379 SENTINEL get-master-addr-by-name mimic 2>/dev/null | head -n 1 || true)
-                  case "$answer" in
-                    ""|*[!A-Za-z0-9.-]*) ;;
-                    *) primary="$answer" ;;
-                  esac
+                  # Only the 3 pod names of the StatefulSet are a primary.
+                  for k in 0 1 2; do
+                    if [ "$answer" = "$(peer "$k")" ]; then primary="$answer"; fi
+                  done
                 fi
                 i=$((i + 1))
               done
@@ -175,7 +183,8 @@ spec:
         - name: valkey
           image: {{ include "mimic.valkeyImage" . }}
           imagePullPolicy: IfNotPresent
-          command: ["valkey-server", "/etc/valkey/valkey.conf"]
+          # umask 077: Valkey writes its configuration again after a failover, with the mode that the umask gives (#638).
+          command: ["sh", "-c", "umask 077 && exec valkey-server /etc/valkey/valkey.conf"]
           env:
             # valkey-cli of the readiness probe reads the password from here.
             - name: REDISCLI_AUTH
@@ -206,7 +215,8 @@ spec:
         - name: sentinel
           image: {{ include "mimic.valkeyImage" . }}
           imagePullPolicy: IfNotPresent
-          command: ["valkey-sentinel", "/etc/sentinel/sentinel.conf"]
+          # umask 077: the Sentinel saves its file at each start, with the mode that the umask gives (#638).
+          command: ["sh", "-c", "umask 077 && exec valkey-sentinel /etc/sentinel/sentinel.conf"]
           ports:
             - name: sentinel
               containerPort: 26379
@@ -359,11 +369,14 @@ spec:
       ports:
         - {port: 6379, protocol: TCP}
         - {port: 26379, protocol: TCP}
-    # The names of the pods (a Sentinel resolves them).
+    # The names of the pods (a Sentinel resolves them): the DNS pods of loadTest.dnsSelector, as the other policies.
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: kube-system
+              kubernetes.io/metadata.name: {{ .Values.loadTest.dnsSelector.namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.loadTest.dnsSelector.podLabels | nindent 14 }}
       ports:
         - {port: 53, protocol: UDP}
         - {port: 53, protocol: TCP}
