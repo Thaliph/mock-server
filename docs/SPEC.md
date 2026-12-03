@@ -4729,7 +4729,7 @@ The restarts come from `process_start_time_seconds`, so no kube-state-metrics se
 | `MIMIC_WEBHOOK_SERVICE` | required | Service name of the webhook (certificate SAN). |
 | `MIMIC_WEBHOOK_SECRET` | required | Secret holding the webhook CA and serving certificate. |
 | `MIMIC_WEBHOOK_MAX_CONNECTIONS` | `256` | Concurrent webhook connections served (1–65535). |
-| `MIMIC_WEBHOOK_REQUEST_TIMEOUT` | `2s` | TLS handshake and per-request read deadline (`<n>s` or `<n>ms`, > 0). From #635 the default is the `timeoutSeconds` of the webhooks (§7.1 "Fallback"): a request that the API server gave up on is closed. |
+| `MIMIC_WEBHOOK_REQUEST_TIMEOUT` | `5s` | TLS handshake and per-request read deadline (`<n>s` or `<n>ms`, > 0). |
 | `MIMIC_WEBHOOK_CONFIGURATION` | required | Name of the `MutatingWebhookConfiguration` whose `caBundle` the controller maintains. |
 | `MIMIC_INJECT_SIDECAR_IMAGE` | required | Image of `mimic-sidecar` in injected pods (digest recommended); the shared `mimic` image, so the injected container sets `command: [/usr/local/bin/mimic-sidecar]`. |
 | `MIMIC_INJECT_INIT_IMAGE` | required | Image of `mimic-init` in injected pods. |

@@ -127,7 +127,7 @@ sidecar's `MIMIC_DISCOVERY_*` tunables: their defaults apply.
 | `MIMIC_WEBHOOK_SERVICE` | required (chart) | Service name (certificate SAN). |
 | `MIMIC_WEBHOOK_SECRET` | required (chart) | Secret with the webhook CA and certificate. |
 | `MIMIC_WEBHOOK_MAX_CONNECTIONS` | `256` | 1-65535. |
-| `MIMIC_WEBHOOK_REQUEST_TIMEOUT` | `2s` | `<n>s`/`<n>ms`, > 0. |
+| `MIMIC_WEBHOOK_REQUEST_TIMEOUT` | `5s` | `<n>s`/`<n>ms`, > 0. |
 | `MIMIC_WEBHOOK_CONFIGURATION` | required (chart) | `MutatingWebhookConfiguration` whose `caBundle` is maintained. |
 | `MIMIC_INJECT_SIDECAR_IMAGE` | required (chart) | Sidecar image in injected pods. |
 | `MIMIC_INJECT_INIT_IMAGE` | required (chart) | `mimic-init` image. |
