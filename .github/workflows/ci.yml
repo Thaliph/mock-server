@@ -2,15 +2,17 @@ name: ci
 
 # Dependent stages (spec FND-10):
 #   changes ──▶ classifies the change (scripts/ci_plan.py, tested first); a job below runs only when a gate
-#               of its categories is set. Every other event, an unknown path, a change under .github/ or to
-#               scripts/ci_plan.py, and an empty diff set every gate.
+#               of its categories is set. Every other event, an unknown path, a change under .github/ (except
+#               dependabot.yml and scorecard.yml) or to scripts/ci_plan.py, a push without a valid ancestor
+#               commit, and an empty diff set every gate.
 #   lint ──▶ test                (in parallel:)
 #   lint ──▶ image ──▶ e2e        e2e waits for the image and the chart stage, not for the tests
-#   chart ─────────────────────▲   (e2e-load runs with e2e)
-#   security (cargo deny, zizmor); supply chain (cooldown, vendored-ui, dependency-review, gitleaks, trivy-config, codeql)
-#   changes ──▶ fuzz (a matrix: HTTP/1 codec and held request head, spec PRX-28, ADM-36; its gate is the codec,
-#               mesh::refusal, mesh::reason, load::answer and load::summary paths)
-#           └─▶ fuzz-discovery (a matrix: recorder, egress set, mock, load plan and gRPC codec, spec DSC-23, PUL-20, MCK-20, LDT-18, GRP-10, MSH-13, MSH-66, RTY-07; same rule for their own paths)
+#   chart ─────────────────────▲   (e2e-load and e2e-autoscaling run with e2e)
+#   lint ──▶ codeql-rust
+#   hooks, docs, security (cargo deny, zizmor); supply chain (cooldown, vendored-ui, dependency-review, gitleaks, trivy-config, codeql-actions)
+#   lint ──▶ fuzz (a matrix: HTTP/1 codec and held request head, spec PRX-28, ADM-36; its gate is the codec,
+#                 mesh::refusal, mesh::reason, load::answer and load::summary paths)
+#        └─▶ fuzz-discovery (a matrix: recorder, egress set, mock, load plan and gRPC codec, spec DSC-23, PUL-20, MCK-20, LDT-18, GRP-10, MSH-13, MSH-66, RTY-07; same rule for their own paths)
 # `ci-ok` sums them up; it is the only required check on main. It accepts a skipped job only when that
 # job's gate is off, and never a skipped job of the ungated ones (gitleaks, dependency-review).
 #
@@ -63,6 +65,8 @@ jobs:
       gate_security: ${{ steps.plan.outputs.gate_security }}
       gate_cooldown: ${{ steps.plan.outputs.gate_cooldown }}
       gate_vendored_ui: ${{ steps.plan.outputs.gate_vendored_ui }}
+      gate_hooks: ${{ steps.plan.outputs.gate_hooks }}
+      gate_docs: ${{ steps.plan.outputs.gate_docs }}
       gate_chart: ${{ steps.plan.outputs.gate_chart }}
       gate_trivy_config: ${{ steps.plan.outputs.gate_trivy_config }}
       gate_image: ${{ steps.plan.outputs.gate_image }}
@@ -83,13 +87,18 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
         run: |
           changed="$RUNNER_TEMP/changed.z"
           # --no-renames lists both sides of a rename; -z keeps every name intact.
           if [ "$EVENT" = pull_request ]; then
             git diff -z --name-only --no-renames "$BASE" HEAD > "$changed"
+          elif [ "$EVENT" = push ] && [[ -n $BEFORE && ! $BEFORE =~ ^0+$ ]] \
+            && git cat-file -e "$BEFORE^{commit}" 2>/dev/null \
+            && git merge-base --is-ancestor "$BEFORE" HEAD 2>/dev/null; then
+            git diff -z --name-only --no-renames "$BEFORE" HEAD > "$changed"
           else
-            : > "$changed" # not read: every other event runs everything
+            : > "$changed" # empty list: forces full=true
           fi
           python3 -I scripts/ci_plan.py --event "$EVENT" --changed "$changed" >> "$GITHUB_OUTPUT"
 
@@ -124,7 +133,7 @@ jobs:
         run: |
           # A push with no previous tip (first or force push: github.event.before is all zeros, or the
           # commit is no longer in the history) has no base to diff against: nothing to compare, as cooldown.
-          if [[ $EVENT == push ]] && { [[ $BASE =~ ^0+$ ]] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; }; then
+          if [[ $EVENT == push ]] && { [[ -z $BASE || $BASE =~ ^0+$ ]] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null || ! git merge-base --is-ancestor "$BASE" HEAD 2>/dev/null; }; then
             echo "no previous tip on this push ($BASE): nothing to compare"
             exit 0
           fi
@@ -132,7 +141,7 @@ jobs:
 
   test:
     needs: [changes, lint]
-    if: needs.changes.outputs.gate_test == 'true'
+    if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_test == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -163,8 +172,51 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }} # zizmor: ignore[cache-poisoning] cache written from main only, nothing is published by this job
       - run: cargo test --workspace --locked
 
+  hooks:
+    needs: changes
+    if: needs.changes.outputs.gate_hooks == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Claude and Antigravity hook tests and JSON checks
+        run: |
+          bash .claude/hooks/test_guard_bash.sh
+          jq empty .claude/settings.json
+          shopt -s nullglob
+          for test_script in .agents/hooks/test_guard_*.sh; do
+            bash "$test_script"
+          done
+          for json_file in .agents/*.json; do
+            jq empty "$json_file"
+          done
+
+  docs:
+    needs: changes
+    if: needs.changes.outputs.gate_docs == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # #364 (REL-01): the workspace version, the chart version and appVersion are one semver version.
+      - run: bash scripts/check-release.sh
+      # #613 (THM-03): every row of docs/security/THREAT_MODEL.md names a criterion or a §11.1 item of SPEC.md.
+      - name: Self-test of the threat model check
+        run: bash scripts/test_check_threat_model.sh
+      - run: bash scripts/check-threat-model.sh
+      - name: Release notes tests
+        run: python3 -I scripts/test_release_notes.py
+
   chart:
-    # Its gate also covers docs and spec: check-release.sh reads the wiki and check-chart.sh reads SPEC.md.
+    # Its gate also covers spec: check-chart.sh and check-pins.sh read SPEC.md.
     # It runs before e2e too, so that e2e never waits on a skipped chart stage.
     needs: changes
     if: needs.changes.outputs.gate_chart == 'true'
@@ -184,12 +236,6 @@ jobs:
       - run: scripts/check-chart.sh
       # #455 (ADM-68, ADM-69): the pinned KEDA chart archive, its render with the example values and the two ScaledObjects.
       - run: scripts/check-autoscaling.sh
-      # #364 (REL-01): the workspace version, the chart version and appVersion are one semver version.
-      - run: scripts/check-release.sh
-      # #613 (THM-03): every row of docs/security/THREAT_MODEL.md names a criterion or a §11.1 item of SPEC.md.
-      - name: Self-test of the threat model check
-        run: bash scripts/test_check_threat_model.sh
-      - run: scripts/check-threat-model.sh
 
   security:
     # cargo deny checks the Cargo files (rust); zizmor checks the workflows (workflows).
@@ -224,6 +270,8 @@ jobs:
         with:
           fetch-depth: 0 # the base commit must be in the history to be compared with
           persist-credentials: false
+      - name: Cooldown check tests (offline)
+        run: python3 -I scripts/test_check_cooldown.py
       - name: Crate cooldown
         env:
           EVENT: ${{ github.event_name }}
@@ -235,8 +283,10 @@ jobs:
             push) base=$PUSH_BEFORE ;;
             *) echo "nothing to compare on $EVENT"; exit 0 ;;
           esac
-          if [[ $base =~ ^0+$ ]]; then
-            echo "no previous tip on this push"
+          if [[ -z $base || $base =~ ^0+$ ]] \
+            || ! git cat-file -e "$base^{commit}" 2>/dev/null \
+            || ! git merge-base --is-ancestor "$base" HEAD 2>/dev/null; then
+            echo "no previous tip on this push ($base): nothing to compare"
             exit 0
           fi
           python3 scripts/check-cooldown.py "$base" Cargo.lock fuzz/Cargo.lock crates/mimic-controller/ui/package-lock.json
@@ -255,12 +305,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Swagger UI vendoring and npm cooldown tests (offline)
-        run: |
-          python3 -I scripts/test_vendor_swagger_ui.py
-          python3 -I scripts/test_check_cooldown.py
-          python3 -I scripts/test_check_dashboards.py
-          python3 -I scripts/test_release_notes.py
+      - name: Swagger UI vendoring tests (offline)
+        run: python3 -I scripts/test_vendor_swagger_ui.py
       - name: Swagger UI vendoring check
         run: python3 -I scripts/vendor-swagger-ui.py --check
 
@@ -334,8 +380,8 @@ jobs:
   # code scanning. Two jobs, one per language, so that each has its own gate.
   codeql-rust:
     name: codeql (rust)
-    needs: changes
-    if: needs.changes.outputs.gate_codeql_rust == 'true'
+    needs: [changes, lint]
+    if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_codeql_rust == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -461,7 +507,7 @@ jobs:
     needs: [changes, image, chart]
     if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_e2e == 'true' && needs.image.result == 'success' && needs.chart.result == 'success' }}
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           # The Kubernetes floor of the supported range (INJ-17), and kind's default node image.
@@ -497,7 +543,7 @@ jobs:
     needs: [changes, image, chart]
     if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_e2e_load == 'true' && needs.image.result == 'success' && needs.chart.result == 'success' }}
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - name: kubernetes-1.33
@@ -569,12 +615,12 @@ jobs:
     # `load::summary`, 10 min on the weekly schedule. Skipped otherwise; `ci-ok` accepts that skip, as its gate is off, and sums the
     # matrix jobs up as one result.
     name: fuzz (${{ matrix.target }})
-    needs: changes
-    if: needs.changes.outputs.gate_fuzz_http1 == 'true'
+    needs: [changes, lint]
+    if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_fuzz_http1 == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         target: [http1, held_request]
     env:
@@ -630,12 +676,12 @@ jobs:
     # or mock modules, 10 min on the weekly schedule. Skipped otherwise; `ci-ok` accepts that skip,
     # as its gate is off, and sums the matrix jobs up as one result.
     name: fuzz (${{ matrix.target }})
-    needs: changes
-    if: needs.changes.outputs.gate_fuzz_discovery == 'true'
+    needs: [changes, lint]
+    if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_fuzz_discovery == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         target: [discovery, egress, mock, load, grpc, mesh, mesh_head, mesh_strip]
     env:
@@ -687,7 +733,7 @@ jobs:
 
   ci-ok:
     if: always()
-    needs: [changes, lint, test, chart, security, cooldown, vendored-ui, dependency-review, gitleaks, trivy-config, codeql-rust, codeql-actions, image, e2e, e2e-load, e2e-autoscaling, fuzz, fuzz-discovery]
+    needs: [changes, lint, test, hooks, docs, chart, security, cooldown, vendored-ui, dependency-review, gitleaks, trivy-config, codeql-rust, codeql-actions, image, e2e, e2e-load, e2e-autoscaling, fuzz, fuzz-discovery]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions:
@@ -696,6 +742,8 @@ jobs:
       CHANGES: ${{ needs.changes.result }}
       LINT: ${{ needs.lint.result }}
       TEST: ${{ needs.test.result }}
+      HOOKS: ${{ needs.hooks.result }}
+      DOCS: ${{ needs.docs.result }}
       CHART: ${{ needs.chart.result }}
       SECURITY: ${{ needs.security.result }}
       COOLDOWN: ${{ needs.cooldown.result }}
@@ -714,6 +762,8 @@ jobs:
       # The gates, as the change set them ("true" or "false"); a gate is "" when `changes` failed.
       GATE_LINT: ${{ needs.changes.outputs.gate_lint }}
       GATE_TEST: ${{ needs.changes.outputs.gate_test }}
+      GATE_HOOKS: ${{ needs.changes.outputs.gate_hooks }}
+      GATE_DOCS: ${{ needs.changes.outputs.gate_docs }}
       GATE_CHART: ${{ needs.changes.outputs.gate_chart }}
       GATE_SECURITY: ${{ needs.changes.outputs.gate_security }}
       GATE_COOLDOWN: ${{ needs.changes.outputs.gate_cooldown }}
@@ -748,6 +798,8 @@ jobs:
           check changes "$CHANGES" ""
           check lint "$LINT" "$GATE_LINT"
           check test "$TEST" "$GATE_TEST"
+          check hooks "$HOOKS" "$GATE_HOOKS"
+          check docs "$DOCS" "$GATE_DOCS"
           check chart "$CHART" "$GATE_CHART"
           check security "$SECURITY" "$GATE_SECURITY"
           check cooldown "$COOLDOWN" "$GATE_COOLDOWN"
@@ -763,5 +815,5 @@ jobs:
           check e2e-autoscaling "$E2E_AUTOSCALING" "$GATE_E2E_AUTOSCALING"
           check fuzz "$FUZZ" "$GATE_FUZZ_HTTP1"
           check fuzz-discovery "$FUZZ_DISCOVERY" "$GATE_FUZZ_DISCOVERY"
-          echo "gates: lint=$GATE_LINT test=$GATE_TEST chart=$GATE_CHART security=$GATE_SECURITY cooldown=$GATE_COOLDOWN vendored-ui=$GATE_VENDORED_UI trivy-config=$GATE_TRIVY_CONFIG codeql-rust=$GATE_CODEQL_RUST codeql-actions=$GATE_CODEQL_ACTIONS image=$GATE_IMAGE e2e=$GATE_E2E e2e-load=$GATE_E2E_LOAD e2e-autoscaling=$GATE_E2E_AUTOSCALING fuzz=$GATE_FUZZ_HTTP1 fuzz-discovery=$GATE_FUZZ_DISCOVERY"
+          echo "gates: lint=$GATE_LINT test=$GATE_TEST hooks=$GATE_HOOKS docs=$GATE_DOCS chart=$GATE_CHART security=$GATE_SECURITY cooldown=$GATE_COOLDOWN vendored-ui=$GATE_VENDORED_UI trivy-config=$GATE_TRIVY_CONFIG codeql-rust=$GATE_CODEQL_RUST codeql-actions=$GATE_CODEQL_ACTIONS image=$GATE_IMAGE e2e=$GATE_E2E e2e-load=$GATE_E2E_LOAD e2e-autoscaling=$GATE_E2E_AUTOSCALING fuzz=$GATE_FUZZ_HTTP1 fuzz-discovery=$GATE_FUZZ_DISCOVERY"
           exit "$fail"
