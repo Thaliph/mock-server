@@ -1485,12 +1485,13 @@ the recorder keeps the first message of each side:
   pod's API service account token. Every literal `env` value the patch writes has each `$`
   doubled, so the kubelet's `$(VAR)` expansion gives the container the value unchanged.
 - **TLS trust wiring** (F3, §5). The patch adds two volumes: `mimic-trust` (`emptyDir`,
-  `sizeLimit: 16Mi`) and `mimic-token` (projected service account token of the pod's own
+  `sizeLimit: 32Mi`) and `mimic-token` (projected service account token of the pod's own
   service account, `audience: mimic.platform.io`, `expirationSeconds: 3600`, path `token`;
   the API server rejects that audience, so the token is only good for the sidecar API).
   - `mimic-sidecar` mounts `mimic-trust` at `/mimic` (read-write; its own mount, in which it
-    owns `/mimic/state`, where it saves its mode, §8, while `mimic-trust-<n>` writes only
-    `trust/<n>` and the app containers only see a `trust/<n>` subpath, read-only) and `mimic-token` at
+    owns `/mimic/state`, where it saves its mode, §8, mesh view, §7.9, and egress snapshot,
+    §7.7, while `mimic-trust-<n>` writes only `trust/<n>` and the app containers only see a
+    `trust/<n>` subpath, read-only) and `mimic-token` at
     `/var/run/secrets/mimic.platform.io` (read-only), and gets `MIMIC_TLS_CA` (the
     deployment's root certificate, PEM), `MIMIC_TLS_EXCLUDE` (§5), `MIMIC_CONTROLLER_URL`
     (`https://<webhook service>.<namespace>.svc:<sidecar API port>`) and `MIMIC_CONTROLLER_CA`
@@ -2707,8 +2708,17 @@ held, measured and summarised, never used to answer a request.
   One WARN `egress pull failed` (`status` or `error`, `result`) per failure streak, INFO
   `egress pull recovered` when a `200` or `304` ends it; DEBUG `egress pulled` (`result`,
   `bytes`, `authorities`, `endpoints`). Logs (`target` = `egress`) never hold the token or
-  snapshot content. The snapshot lives in memory only: a restarted sidecar pulls again. At
-  `SIGTERM` the pull loop stops at once (a pull in flight is abandoned).
+  snapshot content. Each accepted `200` snapshot (an empty set included) is written (`0600`) to
+  `<MIMIC_TRUST_DIR>/state/egress.json` through `egress.tmp` and a rename before its buffer
+  is freed (`PUL-18`), removing `egress.tmp` and logging one WARN `egress state not saved`
+  per streak if writing fails; `304` and refused `200` bodies do not overwrite the file.
+  Before binding proxy listeners, a restarted sidecar reads `<MIMIC_TRUST_DIR>/state/egress.json`
+  (regular file at most `MIMIC_EGRESS_MAX_BYTES`), restores valid snapshots with `ETag` `None`
+  and `pulled` set to the file mtime (setting `mimic_egress_endpoints` and `mimic_egress_bytes`,
+  leaving `mimic_egress_last_pull_timestamp_seconds` at `0` until a live `200` or `304`, and
+  logging INFO `egress snapshot restored`), or ignores non-regular, oversized or invalid files
+  with one WARN `egress state ignored` (`target` = `egress`) and starts with an empty
+  snapshot. At `SIGTERM` the pull loop stops at once (a pull in flight is abandoned).
 - **Local view.** `GET /egress` on the sidecar admin port, loopback peers only (403 otherwise,
   as `/discovery`), answers a summary of the snapshot, sorted keys: `{"etag": "<ETag>" | null,
   "pulled": "<RFC 3339 of the last 200 or 304>" | null, "authorities": {"<authority>":
@@ -6068,6 +6078,13 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   `MutatingWebhookConfiguration`, or change the labels of a namespace, can stop injection. These
   are cluster rights. The controller does not create a deleted configuration again, because it
   has no `create` right.
+- (#612) **The pod `emptyDir` holds the saved egress snapshot on node disk.** While the pod
+  lives, `<MIMIC_TRUST_DIR>/state/egress.json` (`0600`) holds redacted outbound samples (the
+  same redaction guarantees as Valkey). App containers mount only their read-only `trust/<n>`
+  subpath. Existing pods keep `sizeLimit: 16Mi` until recreated; new pods use `32Mi`. If a
+  deployment sets `MIMIC_EGRESS_MAX_BYTES` too large for the remaining `emptyDir` space,
+  writing fails open with one WARN `egress state not saved` per streak and mock continues in
+  memory.
 
 ### 11.2 Failure modes (#614)
 
@@ -7733,6 +7750,16 @@ webhook that works but injects pods that fail.
 | HA-12 | **I** (controller store, a real Valkey and fake Sentinels that speak RESP). Setup: two fake Sentinels, on `127.0.0.1` and on `localhost`. Each answers `SENTINEL get-master-addr-by-name mimic` with an address that the test sets. <ol><li>Both answer `127.0.0.1` and the port of the real Valkey. A push is applied (CTL-07). The fake Sentinels received `AUTH` with the password before any other command.</li><li>The test sets the answer to `localhost` and the same port, and closes the client connections of the real Valkey (`CLIENT KILL TYPE normal`). A fake Sentinel receives a new `SENTINEL get-master-addr-by-name mimic`, and the next push is applied.</li><li>The test sets the answer to `192.0.2.1`. After the connection fails, the controller does not connect to `192.0.2.1`. It writes one WARN `valkey primary refused` with `host` `192.0.2.1` for the streak, and `mimic_valkey_up` is 0.</li><li>A fake primary answers each write with `-READONLY`. The writer drops the connection, asks the Sentinels again, and the next push is applied on the address that they give.</li><li>A node that answers `PING` but says `ROLE` `slave`, or answers `-READONLY` to `ROLE`, and that the Sentinels name: `mimic_valkey_up` is 0 within 3 s. When its `ROLE` is `master`, it is 1 within 3 s.</li><li>A Sentinel answers a bulk string of 1 GB announced and streamed, or a well-formed reply of more than 1 KiB: the controller reads at most 1 KiB, counts that Sentinel as failed and asks the next one within 500 ms (#636).</li></ol> No log line holds the password (canary). |
 | HA-13 | **E** (`helm template`, `scripts/check-chart.sh`). With `valkey.ha.enabled=true`: <ul><li>The StatefulSet `<release>-valkey` has 3 replicas and `podManagementPolicy: Parallel`. Each pod has the containers `valkey` and `sentinel`, and the exporter with `valkey.metrics.enabled`. Each container passes the Pod Security `restricted` checks of CHT-02.</li><li>Preferred pod anti-affinity on `kubernetes.io/hostname` spreads the Valkey pods.</li><li>A headless Service `<release>-valkey-headless` has the ports 6379 and 26379 and `publishNotReadyAddresses: true`.</li><li>A PodDisruptionBudget `<release>-valkey` has `maxUnavailable: 1`.</li><li>The controller has `MIMIC_VALKEY_SENTINELS` with the 3 pod host names of the headless Service on port 26379, and no `MIMIC_VALKEY_URL`.</li><li>The Valkey NetworkPolicy admits 6379 and 26379 from the controller pods and from the Valkey pods only, and 9121 as §10.7 says.</li><li>The Valkey NetworkPolicy lets the Valkey pods call only the Valkey pods (6379, 26379) and the DNS pods of `loadTest.dnsSelector` (its namespace and its labels).</li><li>The `valkey` and `sentinel` containers start with `sh -c "umask 077 && exec <program> <file>"`, so that a rewrite of their configuration keeps the mode `0600` (#638).</li><li>With a canary password that has a line feed (inside, at the end) or a carriage return, the init script exits 1 with a fixed message that holds no part of the password, and it writes no file (#639). The script takes only the host names of the 3 pods as the primary that a Sentinel names.</li><li>The init container writes the configuration with the announced name `<pod>.<release>-valkey-headless.<namespace>.svc` for the Sentinel and the replica, `resolve-hostnames yes`, `announce-hostnames yes`, a quorum of 2, `down-after-milliseconds` 5000 and the two `min-replicas` settings of §7.3.</li><li>No `args`, `command` or ConfigMap holds the password. The configuration files are written into an `emptyDir` with mode `0600`.</li></ul> With `valkey.ha.enabled=false`, the render has none of these objects, and the Valkey StatefulSet is as before #635. |
 | HA-14 | **E** (kind, `scripts/e2e.sh` section `ha_14`, after `cht_08`, on the production overlay install with `valkey.ha.enabled`, namespace `ha-14`, cleaned by a trap). The kind adaptations of CHT-08 apply, and the Valkey resources are smaller (in the script header). The password is in no argument and no output of the test. `ha-14` has the label `enabled`, with a Deployment `app` of the shared app, 1 replica, and a `MimicWorkload` in `discovery`. Before each check of a push, the test sends 5 requests to `app`. <ol><li>The upgrade of `cht_08` from one Valkey pod to 3 keeps the data: a deployment that `GET /v1/workloads` listed before the upgrade is still listed after.</li><li>Within 3 min, the 3 Valkey pods are Ready. `ROLE` gives `master` on exactly one pod. `INFO replication` of that pod gives `connected_slaves:2`.</li><li>The test sends `SENTINEL FAILOVER mimic` to one Sentinel. Within 30 s, `ROLE` gives `master` on exactly one other pod. Within 30 s more, `mimic_valkey_up` is 1 on each controller pod, and a push from an injected pod of `ha-14` increases `mimic_store_writes_total{result="ok"}`.</li><li>After the failover, `stat -c %a` gives `600` for `/etc/valkey/valkey.conf` and for `/etc/sentinel/sentinel.conf` in each Valkey pod (#638).</li><li>The test deletes the pod of the primary. Within 60 s, a push is applied again. When the deleted pod is Ready again, `ROLE` gives `slave` on it and `master` on exactly one pod.</li><li>During steps 3 and 4, the controller `readyReplicas` equals its replicas at each read (one each second). A pod created in `ha-14` during step 4 has `mimic-sidecar`.</li><li>From a pod of the release namespace without the controller labels, a connection to port 26379 of a Valkey pod gets no answer.</li></ol> |
+
+### 12.NN SNP — Persist the egress snapshot in the pod (#612)
+
+The spec text is §7.1 "TLS trust wiring", §7.7 "Pull client", and the #612 item of §11.1. Levels are as in §12.2.
+
+| ID | Criterion |
+|---|---|
+| SNP-01 | **I.** When the sidecar accepts a `200` egress snapshot, it writes the validated JSON bytes to `<MIMIC_TRUST_DIR>/state/egress.json` (`0600`) through a temporary file (`egress.tmp`) and a rename, leaving no temporary file behind. An invalid or oversized `200` leaves the previous file unchanged. An accepted empty snapshot overwrites the file. |
+| SNP-02 | **I.** A sidecar restarted in `mock` mode with a silent or unreachable controller restores `<MIMIC_TRUST_DIR>/state/egress.json` before binding its proxy listeners and answers its first matching request from the saved snapshot with zero outbound connections. `GET /egress` lists the restored authorities, `mimic_egress_endpoints` and `mimic_egress_bytes` match the restored snapshot, and `mimic_egress_last_pull_timestamp_seconds` stays `0` until a live `200` or `304` arrives. |
+| SNP-03 | **I.** When `<MIMIC_TRUST_DIR>/state/egress.json` is not a regular file, does not parse as a valid `EgressSet`, or is larger than `MIMIC_EGRESS_MAX_BYTES`, the sidecar ignores it with one WARN `egress state ignored` (`target: "egress"`, no file content logged) and starts with an empty snapshot. |
 
 ## 13. Test strategy
 

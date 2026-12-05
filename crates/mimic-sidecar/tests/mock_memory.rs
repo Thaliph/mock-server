@@ -693,6 +693,7 @@ async fn measure() {
                 token_file: token,
                 workload: "pay".to_string(),
             }),
+            state_file: Default::default(),
         },
         egress_metrics,
         snapshot.clone(),

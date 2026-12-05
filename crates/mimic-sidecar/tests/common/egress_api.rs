@@ -141,6 +141,7 @@ pub fn start_puller(api: &EgressApi, dir: &Path, snapshot: Snapshot, interval: D
         max_bytes: 4 << 20,
         timeout: Duration::from_secs(5),
         target: Some(target(api.addr, &api.ca_pem, dir)),
+        state_file: Default::default(),
     };
     let mut metrics = Metrics::new("sidecar", "test");
     let egress = EgressMetrics::default();
