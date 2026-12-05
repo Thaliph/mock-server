@@ -5136,7 +5136,7 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   `ValidatingAdmissionPolicy`); `get`/`update` on its webhook Secret and its TLS seed Secret only (by name, in its
   namespace); `create` on `tokenreviews` (sidecar API authentication, §7.2). No access to
   pods or other Secrets. With `mesh.enabled` (the default), the Mesh RBAC above also reads
-  Deployments in every namespace (§11.1). Also, the rule of #606 gives `get` on
+  Deployments in every namespace (§11.1). With any `mesh.enabled` setting, the rule of #606 gives `get` on
   `deployments/status` (`apps`), cluster-wide, with no `list`, `watch`, `patch` or `update`. The
   status pass reads the ready replicas with it (§7.4 "Mode applied"). RBAC cannot limit the read
   to `status`: the answer holds the whole Deployment (§11.1). From F11, only with `loadTest.enabled`: `get`/`list`/
