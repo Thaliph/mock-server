@@ -7626,6 +7626,13 @@ metadata: {name: mimic-critical}
 value: 1000000
 description: mimic production overlay, e2e only
 YAML
+# Upgrading from single Valkey to valkey.ha.enabled=true cannot change spec.serviceName or
+# spec.podManagementPolicy in place (HA-13, docs/wiki/Operations.md): orphan-delete the single
+# StatefulSet once so helm upgrade recreates it and reuses the existing PVC.
+if cht_08_pmp=$(kubectl -n "$NS" get statefulset "$RELEASE-valkey" -o jsonpath='{.spec.podManagementPolicy}' 2>/dev/null) \
+  && [[ $cht_08_pmp != Parallel ]]; then
+  kubectl -n "$NS" delete statefulset "$RELEASE-valkey" --cascade=orphan >/dev/null
+fi
 install -f deploy/helm/mimic/values-production.yaml \
   --set image.digest= --set inject.initImage.digest= --set networkPolicy.webhookFrom=null \
   --set metrics.serviceMonitor.enabled=false --set metrics.podMonitor.enabled=false \
