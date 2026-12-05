@@ -1986,6 +1986,82 @@ echo "ctl_21: merged GET $got_get, between $min_get (the client's 200s) and $max
 [[ $(merged_templates) == "$(cat "$WORK/templates-first.txt")" ]] \
   || fail "ctl_21: the endpoints changed during the churn: $(merged_templates | tr '\n' ';')"
 
+# --- SHP-03 (F, #615): mimic_store_sessions_total{end="final"|"expired"} across SIGTERM and SIGKILL ----------------
+# ctl_21 left MIMIC_STATUS_POD_WINDOW=30s and MIMIC_STATUS_INTERVAL=5s on the controller.
+log "shp_03: mimic_store_sessions_total counts final (SIGTERM) and expired (abrupt delete) sessions"
+shp_sessions_sum() {
+  local end_label=$1 total=0 p pid val
+  for p in $(kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o jsonpath='{.items[*].metadata.name}'); do
+    kubectl -n "$NS" port-forward "pod/$p" 18095:8081 >/dev/null 2>&1 &
+    pid=$!
+    val=0
+    for _ in 1 2 3 4 5; do
+      if body=$(curl -fs --max-time 3 http://localhost:18095/metrics 2>/dev/null); then
+        val=$(awk -v e="$end_label" '$0 ~ "^mimic_store_sessions_total\\{end=\"" e "\"\\}" { s += $2 } END { printf "%d", s+0 }' <<< "$body")
+        break
+      fi
+      sleep 1
+    done
+    kill "$pid" >/dev/null 2>&1 || true
+    wait "$pid" >/dev/null 2>&1 || true
+    total=$((total + val))
+  done
+  echo "$total"
+}
+
+shp_final_before=$(shp_sessions_sum final)
+shp_expired_before=$(shp_sessions_sum expired)
+
+# Check 1: graceful SIGTERM rollout restart increments end="final" and not end="expired".
+kubectl -n disc-22 rollout restart deploy/users >/dev/null
+kubectl -n disc-22 rollout status deploy/users --timeout=3m >/dev/null || fail "shp_03: users did not roll out"
+shp_final_ok=0
+end=$((SECONDS + 60))
+while (( SECONDS < end )); do
+  if (( $(shp_sessions_sum final) > shp_final_before )); then
+    shp_final_ok=1
+    break
+  fi
+  sleep 3
+done
+(( shp_final_ok )) || fail "shp_03: mimic_store_sessions_total{end=\"final\"} did not increase within 60 s after SIGTERM"
+[[ $(shp_sessions_sum expired) == "$shp_expired_before" ]] \
+  || fail "shp_03: mimic_store_sessions_total{end=\"expired\"} increased on graceful SIGTERM"
+
+# Check 2: after a replacement pod pushes, abrupt force-delete increments end="expired".
+shp_pod=$(kubectl -n disc-22 get pods -l app=users -o jsonpath='{.items[0].metadata.name}')
+[[ -n $shp_pod ]] || fail "shp_03: no users pod found"
+kubectl -n disc-22 exec "$shp_pod" -c app -- python3 -c 'import urllib.request; urllib.request.urlopen("http://users.disc-22.svc:8080/users/99", timeout=10).read()' >/dev/null 2>&1 || true
+kubectl -n disc-22-client exec client -- python3 -c '
+import urllib.request
+for _ in range(4):
+    urllib.request.urlopen("http://users.disc-22.svc:8080/users/99", timeout=10).read()
+' >/dev/null || fail "shp_03: client traffic to users failed"
+shp_pushed=0
+end=$((SECONDS + 45))
+while (( SECONDS < end )); do
+  if sidecar_get disc-22 "$shp_pod" /metrics 2>/dev/null | awk '$1 == "mimic_discovery_last_push_timestamp_seconds" && $2 + 0 > 0 { ok=1 } END { exit !ok }'; then
+    shp_pushed=1
+    break
+  fi
+  sleep 3
+done
+(( shp_pushed )) || fail "shp_03: replacement pod $shp_pod did not push before force-delete"
+
+shp_expired_before2=$(shp_sessions_sum expired)
+kubectl -n disc-22 delete pod "$shp_pod" --grace-period=0 --force >/dev/null || fail "shp_03: cannot force-delete $shp_pod"
+shp_expired_ok=0
+end=$((SECONDS + 45))
+while (( SECONDS < end )); do
+  if (( $(shp_sessions_sum expired) > shp_expired_before2 )); then
+    shp_expired_ok=1
+    break
+  fi
+  sleep 3
+done
+(( shp_expired_ok )) || fail "shp_03: mimic_store_sessions_total{end=\"expired\"} did not increase within 45 s after force-delete"
+kubectl -n disc-22 rollout status deploy/users --timeout=3m >/dev/null || fail "shp_03: users did not recover after force-delete"
+
 # --- Discovery UI (F6, spec §7.5, §12.7 UI-11, UI-12) -------------------------------------------------------------
 # The same apps and the same port-forward to a controller pod. Two more PUTs record hostile bodies: a key and a value
 # that are HTML, and a "$ref" that points to a server of this script. Both end up in the users document.

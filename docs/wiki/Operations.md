@@ -64,6 +64,7 @@ pod on the controller.
 | `mimic_store_write_duration_seconds` | histogram | none |
 | `mimic_store_report_bytes` | histogram (4Ki to 64Mi) | none |
 | `mimic_store_pushes_total` | counter | `result` (`applied`, `duplicate`) |
+| `mimic_store_sessions_total` | counter | `end` (`final`: sidecar closed its session with a `"final": true` push at `SIGTERM`; `expired`: session expired in `:sessions` without a final push after `MIMIC_STATUS_POD_WINDOW`) |
 | `mimic_store_refused_total` | counter | `kind` (`endpoint`, `sample`), `reason` (`endpoint_limit`, `budget`) |
 | `mimic_store_evicted_total` | counter | `kind` |
 | `mimic_store_expired_total` | counter | `kind` |
@@ -86,6 +87,7 @@ Starting alerts (tune to taste):
 | `mimic_discovery_pushes_total{result="error"}` rising, or `time() - mimic_discovery_last_push_timestamp_seconds` large on a sidecar that has traffic | Reports are not reaching the controller |
 | `mimic_store_writes_total{result="error"}` rising | Valkey unavailable or full |
 | `mimic_store_refused_total`, `mimic_store_evicted_total` rising | A deployment hit the store limits |
+| `mimic_store_sessions_total{end="expired"}` rising | Sidecars stopped without a final discovery push (for example node loss, `SIGKILL`, or a pod unreachable for `MIMIC_STATUS_POD_WINDOW`). Compare with `end="final"`, which counts clean `SIGTERM` shutdowns. `WARN session expired without final report` names the pod and session. |
 | `mimic_discovery_exchanges_total{result="dropped"}` or `{result="panic"}` | Discovery is losing records |
 | `mimic_webhook_certificate_expiry_timestamp_seconds - time()` under a few days | The webhook certificate is not being renewed |
 | `mimic_webhook_admissions_total{result="error"}` rising | Admissions failing; the `reason` label says why: `too-large`, `unreadable`, `cache-not-synced`, `patch`, `seed-not-loaded`, `ca-not-loaded`, `root` or `malformed` |
@@ -145,6 +147,7 @@ Key messages:
 | WARN | `store write kept conflicting` | controller | Five optimistic attempts lost; pushes get `503` and are retried. |
 | WARN | `store limit reached`, `store evicted` | controller | Once per deployment and reason per process. |
 | WARN | `status not updated` | controller | Valkey unavailable; status left as is. |
+| WARN | `session expired without final report` | controller | A sidecar session expired without a final push (`mimic_store_sessions_total{end="expired"}`); fields `namespace`, `deployment`, `pod`, `session`. |
 | WARN | `report push failed` | sidecar | Once per failure streak; INFO `report push recovered` follows. |
 | WARN | `report rejected` (`status`) | sidecar | The controller refused the report (400, 405, 507); it is dropped. |
 | WARN | `report not shipped` | sidecar | Shutdown ended before the last report was acknowledged; it is lost. |
