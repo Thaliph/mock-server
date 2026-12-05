@@ -117,9 +117,12 @@ When the user explicitly invokes `/swarm`:
    - `@monitor`: `gemini-4-hydrogen-low`.
 3. Do not spawn multiple frontier-model workers simply to increase parallelism. Keep at most two
    concurrent implementation writers unless files are strictly disjoint and justified.
-4. If a waiting worker hits a quota limit, use `swarm(action="model", ...)` to switch it to a
-   fallback model in another quota pool (e.g., Gemini -> Claude or vice versa) rather than
-   killing and recreating it.
+4. **Keep Gemini primary; use Claude strictly as a 0% fallback**: Keep Swarm workers on Gemini
+   (`gemini-4-neon-*` / `gemini-4-hydrogen-*`) by default. Only switch an individual blocked
+   worker in place (`swarm(action="model", ...)`) to Claude (`claude-opus-5-5-*` /
+   `claude-sonnet-5-5-*`) as a last-resort fallback when Gemini hits 0% / quota exhaustion
+   (Antigravity's third-party Claude quota is very small), and switch back to Gemini once its pool
+   resets. Note that GPT models are not offered by `swarm{action:"models"}` in `agy 1.5.25`.
 
 ---
 
