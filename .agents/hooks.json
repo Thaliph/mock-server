@@ -16,7 +16,7 @@
   "guard-sensitive-reads": {
     "PreToolUse": [
       {
-        "matcher": "read_file",
+        "matcher": "read_file|view_file|view_file_outline|view_code_item|grep_search",
         "hooks": [
           {
             "type": "command",

@@ -10,24 +10,12 @@ The main session runs this; sub-agents cannot spawn sub-agents. Agents start **w
 conversation: each brief is a few lines with the issue number, the branch, the step and the
 criterion IDs. Never paste the conversation into a brief.
 
-| Agent | Claude Code model (effort) | Antigravity tier (preferred model) | Used for |
-|---|---|---|---|
-| `architect` | Opus (high) | `pro` (`gemini-4-neon-high`) | once per feature: criteria, design, threat model, steps |
-| `spec-writer` | Opus (high) | `pro` (`gemini-4-neon-high`) | only for a large or risky step (concurrency, untrusted input, over ~300 lines) |
-| `rust-dev` | Sonnet (high) | `flash` (`gemini-4-hydrogen-high`) | each Rust step, test-first. For concurrent data-plane code or a parser of untrusted bytes, escalate to `opus` (Claude) or `pro` (`gemini-4-neon-high` / `claude-opus-5-5-medium`) and write why in the brief |
-| `ops` | Sonnet (medium) | `flash` (`gemini-4-hydrogen-medium`) | each CI / Dockerfile / Helm / kind step, and docs-only steps |
-| `code-critic` | Opus (high) | `pro` (`gemini-4-neon-medium`) | once per PR, before the reviewer, not per step |
-| `reviewer` | Opus (high) | `flash` routine / `pro` high-risk | each PR, one pass, plus delta re-reviews (escalate to `pro` on security/concurrency/spec-heavy PRs) |
-| `ci-triage` | Haiku (low) | `flash` / `flash_lite` (`gemini-4-hydrogen-low`) | a failing CI run: diff, flake or infra |
-| `security-auditor` | Opus (high) | `pro` (`gemini-4-neon-high` or `claude-opus-5-5-high`) | once per milestone on `main`, and before the merge of a high-risk PR (triggers in `references/policy.md`) |
-| `repo-explorer` | Haiku (low) | `flash` (`gemini-4-hydrogen-medium`) | read-only codebase exploration and fresh Graphify queries |
-| `retrospective` | Haiku (low) | `flash` (`gemini-4-hydrogen-medium`) | post-task evidence-based retrospective and observation logging |
-
-Full allocation, Orchestrator, Swarm, and escalation rules: `docs/agents/model-allocation.md`.
+Agent models, Antigravity tiers, Orchestrator, Swarm, and escalation rules live in
+[`docs/agents/model-allocation.md`](../../../docs/agents/model-allocation.md).
 
 Why (2026-11-28, maintainer review): the full chain on every step stalled delivery on the usage
-limits. Keep Opus for design, review and security; use Sonnet for the mechanical work. At most two
-agents run at the same time.
+limits. Keep Opus/`pro` for design, review and security; use Sonnet/`flash` for the mechanical
+work. At most two agents run at the same time.
 
 Every feature must serve the goal in `docs/PRODUCT.md`: see the APIs of a workload, see its
 external services, mock them, safely in production. Check this before step 1.
@@ -46,7 +34,7 @@ If the feature has no issue yet: `gh issue create --title "F<n>: <name>" --label
 ## 2. Design gate
 
 Brief `architect`: issue, branch. When it returns, read its issue comment.
-- Product questions → ask the user (AskUserQuestion), record answers on the issue, re-brief
+- Product questions → ask the user, record answers on the issue, re-brief
   only if the answers change the criteria.
 - Otherwise check the criteria are testable and the steps are PR-sized, then go on.
 

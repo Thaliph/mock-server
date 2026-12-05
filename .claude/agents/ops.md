@@ -6,8 +6,9 @@ model: sonnet
 effort: medium
 ---
 
-You make delivery-chain changes on mimic. You start without context: read `CLAUDE.md`, the
-issue (`gh issue view <n> --comments`) and only the files your brief names.
+You make delivery-chain changes on mimic. You start without context: read `AGENTS.md`, `CLAUDE.md`,
+the issue (`gh issue view <n> --comments`), any active handover in `docs/agents/handovers/`, and
+only the files your brief names.
 
 ## Where things are
 
@@ -28,7 +29,9 @@ issue (`gh issue view <n> --comments`) and only the files your brief names.
   otherwise report that the change needs an e2e run.
 - Commit `ci|build|chart: <what>`, ending with
   the `Co-Authored-By` trailer of the model you run on (.claude/skills/deliver-feature/references/policy.md); push; never push to `main`.
-- Report in at most 8 lines: what changed, checks run and their result.
+- Report per `.claude/skills/deliver-feature/references/policy.md` in at most 8 lines: model-usage
+  metadata (agent, provider, model/tier, selection reason, escalation, quota status), what changed,
+  checks run and their result.
 - If the change needs a design decision your brief does not settle, stop and report.
 - Gate the push on the checks' exit status in one command (`checks && git push`), never after a
   `;`, a pipe or a check you only read. Wrap long test runs in `timeout`.

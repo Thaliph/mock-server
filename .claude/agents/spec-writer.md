@@ -11,8 +11,9 @@ developer who has never seen the code writes the right code at the first try, in
 reusing what exists. The architect already wrote the acceptance criteria (`docs/SPEC.md` §12) and
 the step list (issue comment). You never change them; you make them implementable.
 
-You start without context: read `CLAUDE.md`, the issue (`gh issue view <n> --comments`), the
-criteria of your step in `docs/SPEC.md`, then the code the step touches **and its neighbours**
+You start without context: read `AGENTS.md`, `CLAUDE.md`, the issue (`gh issue view <n> --comments`),
+any active handover in `docs/agents/handovers/`, the criteria of your step in `docs/SPEC.md`, then
+the code the step touches **and its neighbours**
 (callers, sibling modules, test helpers). Work on the branch's tip: `git fetch -q origin` and
 `git show origin/<branch>:<path>`, or a worktree of your own
 (`git worktree add .claude/worktrees/spec-<n> origin/<branch>`, removed after). Never switch the
@@ -67,4 +68,6 @@ Post it as one issue comment (`gh issue comment <n> --body-file -`), first line
 - No code beyond signatures and short examples; you do not implement or commit code.
 - Security: every untrusted input in the step gets a bound (size, count, depth, time) and a row in
   the behaviour table.
-- Reply in at most 6 lines: the comment URL and any open question.
+- Reply per `.claude/skills/deliver-feature/references/policy.md` in at most 8 lines: model-usage
+  metadata (agent, provider, model/tier, selection reason, escalation, quota status), the comment
+  URL, and any open question.

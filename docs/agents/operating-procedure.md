@@ -65,7 +65,8 @@ rereading all project documentation.
 ## 5. Launch Sub-Agents
 
 - **In Antigravity**:
-  - Custom sub-agents live in `.agents/agents/<name>/agent.md` (verify discovery via `agy agents` or `/agents`).
+  - Custom sub-agents live in `.agents/agents/<name>/agent.md` (verify discovery via `agy agents`
+    run from the repo root — running `agy agents` from a Git worktree returns empty — or `/agents`).
   - Invoke via `invoke_subagent` with `TypeName` (`architect`, `spec-writer`, `rust-dev`, `ops`,
     `code-critic`, `reviewer`, `ci-triage`, `security-auditor`, `repo-explorer`, `retrospective`),
     a clear `Role`, an explicit `Model` tier when overriding (`pro`, `flash`, `flash_lite`), and
@@ -152,8 +153,8 @@ skill:
 
 - On pause or quota exhaustion: update `docs/agents/handovers/<task-id>--<branch-slug>.md` with
   `Status: ready-for-handover` and exact verification evidence.
-- On merge to `main`: mark `Status: closed` with merge commit SHA or remove the completed handover
-  file, and update the weekly `status` GitHub issue.
+- On merge to `main`: delete the completed handover file so stale handovers do not accumulate
+  (matching `docs/agents/handovers/README.md`), and update the weekly `status` GitHub issue.
 
 ## 14. Leave the Repository Clean and Understandable
 

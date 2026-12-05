@@ -75,9 +75,8 @@ navigation index without trusting stale graphs or noisy vendored JS nodes.
 
 - Local-only tool (`.venv/` and `graphify-out/` are excluded in `.git/info/exclude`); absent on
   CI runners and fresh clones until installed.
-- Currently built from detached commit `63555ab3` (95 commits behind `origin/main` `54b205a` as
-  of 2026-12-05), so it does not index newer PRs (`#601`–`#633`, including `THM`, `MWC`, `MTC`,
-  `FMM`) or unmerged feature worktrees (`#635`, `#607`, `#462`, `#456`).
+- Local `graphify-out/` is a point-in-time snapshot of whichever commit built it; it lags
+  whenever `origin/main` advances and does not index unmerged feature worktrees until refreshed.
 - Vendored `swagger-ui-bundle.js` pollutes community hubs unless excluded in a `.graphifyignore`
   or filtered mentally.
 

@@ -21,8 +21,28 @@ Statuses:
   Haiku; capped parallel writers at two.
 - **Revert condition**: Revert per-role only if defect rate increases on Sonnet/Haiku steps.
 
+### IMP-003 — Shared command guard and `#600` edge-case fixes (`scripts/lib/guard-command.sh`)
+- **Status**: `adopted` (in PR `#640`, closing `#600` via shared `scripts/lib/guard-command.sh`)
+- **Category**: `tooling-issue`
+- **Evidence**: GitHub issue `#600` (from PR `#599` review) identified gaps in
+  `.claude/hooks/guard-bash.sh` (whole-command tag regex false positives, unguarded
+  `gh release create` / `--tags` / `--follow-tags`, quoted `CLUSTER="mimic-e2e"`, and
+  `export CLUSTER=...; scripts/e2e.sh` ordering).
+- **Change**: Extracted the shared guard into `scripts/lib/guard-command.sh` with sequential
+  `export CLUSTER=` tracking, `nohup`/`timeout`/`bash|sh` stripping, `e2e-autoscaling.sh`
+  handling, and release-tag pattern fixes (`v0.2.0` blocked, `v2-ingest` allowed). Rewrote
+  `.claude/hooks/guard-bash.sh` and `.agents/hooks/guard-command.sh` as thin adapters and
+  extended both `test_guard_bash.sh` and `test_guard_command.sh`.
+- **Verification**: `bash .claude/hooks/test_guard_bash.sh` and
+  `bash .agents/hooks/test_guard_command.sh` pass with all regression cases.
+- **Revert condition**: Revert via PR `#640` / Git without affecting application crates.
+
+---
+
+## Proposed Improvements (Awaiting Maintainer Review)
+
 ### IMP-002 — Multi-provider Claude/Antigravity parity, hooks, handovers, and model matrix (2026-12-05)
-- **Status**: `adopted` (onboarding migration, pending PR onto `origin/main`)
+- **Status**: `proposed` (pending PR `#640` merge)
 - **Category**: `recurring-process-weakness` / `tooling-issue`
 - **Evidence**: Repository previously supported only Claude Code (`.claude/`), lacked Antigravity
   `PreToolUse` command/read safety guards, lacked structured per-task quota handovers (evidenced by
@@ -30,28 +50,13 @@ Statuses:
   model allocation matrix.
 - **Change**: Introduced provider-neutral `AGENTS.md`, reciprocal `CLAUDE.md`/`GEMINI.md`, 10
   explicit-tier `.agents/agents/<name>/agent.md` sub-agents (0 `inherit`), `.agents/skills.json` mounting
-  shared `.claude/skills/`, `.agents/hooks.json` (`guard-command.sh` + `guard-read.sh` with
-  self-tests), collision-free `docs/agents/handovers/`, and this evidence-based feedback loop.
+  shared `.claude/skills/`, `.agents/hooks.json` (`guard-command.sh` + hardened `guard-read.sh`
+  with traversal/search-tool checks), collision-free `docs/agents/handovers/`, and this
+  evidence-based feedback loop.
 - **Verification**: `agy agents` discovery, `test_guard_command.sh`, `test_guard_read.sh`,
   `test_guard_bash.sh`, and cross-file consistency audit.
 - **Revert condition**: Any component can be reverted cleanly via Git without affecting application
   crates or existing `.claude/` functionality.
-
----
-
-## Proposed Improvements (Awaiting Maintainer Review)
-
-### IMP-003 — Backport `#600` guard-bash edge-case fixes to `.claude/hooks/guard-bash.sh`
-- **Status**: `proposed` (Review required: maintainer)
-- **Category**: `tooling-issue`
-- **Evidence**: GitHub issue `#600` (from PR `#599` review) identified 4 gaps in
-  `.claude/hooks/guard-bash.sh` (whole-command tag regex false positives, unguarded
-  `gh release create` / `--tags` / `--follow-tags`, quoted `CLUSTER="mimic-e2e"`, and
-  `export CLUSTER=...; scripts/e2e.sh` false positive). These are already handled in Antigravity's
-  `.agents/hooks/guard-command.sh`.
-- **Proposed change**: Apply the same 4 fixes to `.claude/hooks/guard-bash.sh` and extend
-  `.claude/hooks/test_guard_bash.sh` in a dedicated PR closing `#600`.
-- **Verification**: `bash .claude/hooks/test_guard_bash.sh` passes with all new regression cases.
 
 ### IMP-004 — Add `.graphifyignore` (local) to exclude vendored `swagger-ui-bundle.js`
 - **Status**: `proposed` (Review required: maintainer)

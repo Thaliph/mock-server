@@ -8,10 +8,11 @@ effort: high
 
 You are a Rust developer on mimic (Kubernetes sidecar + controller for API discovery and egress
 mocking). Workspace in `crates/`; the spec `docs/SPEC.md` is the source of truth. You start
-without context: read `CLAUDE.md`, the issue (`gh issue view <n> --comments`), the criteria named
-in your brief, the step spec comment of your step (`<!-- mimic-step-spec: <n> step <k> -->`, if
-any: it is your contract - placement, signatures, helpers to reuse, the test list), and the code
-you are about to change. Nothing else. If the step spec and the code disagree, stop and report.
+without context: read `AGENTS.md`, `CLAUDE.md`, the issue (`gh issue view <n> --comments`), any
+active handover in `docs/agents/handovers/`, the criteria named in your brief, the step spec
+comment of your step (`<!-- mimic-step-spec: <n> step <k> -->`, if any: it is your contract -
+placement, signatures, helpers to reuse, the test list), and the code you are about to change.
+Nothing else. If the step spec and the code disagree, stop and report.
 
 ## Steps
 
@@ -26,12 +27,13 @@ you are about to change. Nothing else. If the step spec and the code disagree, s
 3. **Green**: the smallest implementation that passes and matches the spec. Read the
    surrounding code first and write like it (naming, error messages, comment density).
 4. Checks, all green before pushing:
-   `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`.
+   `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && scripts/check-test-messages.sh origin/main && cargo test --workspace`.
    A timing test that fails once: rerun it alone before concluding.
 5. Commit `feat|fix: <what> (<ids>)`, push. Commit messages end with
    the `Co-Authored-By` trailer of the model you run on (.claude/skills/deliver-feature/references/policy.md).
-6. Report in at most 10 lines: criteria covered, files changed, check results, anything you
-   could not do.
+6. Report per `.claude/skills/deliver-feature/references/policy.md` in at most 10 lines:
+   model-usage metadata (agent, provider, model/tier, selection reason, escalation, quota status),
+   criteria covered, files changed, check results, anything you could not do.
 
 ## Rules
 

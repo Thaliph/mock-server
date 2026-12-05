@@ -9,7 +9,7 @@
 ## 14-Point Execution Review
 
 1. **Original objective**: Onboard Google Antigravity into the Claude-Code-developed `mimic` repository with shared/reciprocal instructions, Antigravity sub-agent/skill/hook parity, strict cost-aware model allocation, Graphify investigation, persistent handovers, and a continuous improvement feedback loop — without modifying application code.
-2. **Completed?**: `yes` — all deliverables created and verified locally; changes left cleanly uncommitted on detached `63555ab` pending maintainer approval to branch from `origin/main` (`54b205a`) and open a PR.
+2. **Completed?**: `yes` — all deliverables created and verified on branch `tooling/antigravity-onboarding` (PR `#640`) based on `origin/main` (`54b205a`).
 3. **Duration**: `not observable` (single interactive session).
 4. **Agents, providers, and models involved**:
    - `main coordinator` — `antigravity` — `Gemini 4 Neon (High)` (`pro`) — chosen by user for full-repository architectural discovery and workflow migration — `escalation: none` — `quota: ok (98% 5h / 99% weekly remaining)`
@@ -23,7 +23,7 @@
    - `[tooling-issue]` Running `agy` and `gh` inside the default terminal sandbox failed because mise-installed binaries live outside the sandbox allowlist; single-purpose unsandboxed invocations succeeded cleanly.
 8. **Unnecessary retries?**: `no` — each rerun fixed a concrete test or discovery failure.
 9. **Context loss or poor handover?**: `no` (first run establishing the handover mechanism; existing paused work on `#635` and `#607` relied on manual GitHub issue comments and left root `HEAD` 95 commits behind `origin/main`).
-10. **Test sufficiency**: All 3 hook test suites (`test_guard_command.sh` 44 cases, `test_guard_read.sh` 12 cases, `test_guard_bash.sh` 35 cases), JSON syntax validation, frontmatter/cross-reference validation, `scripts/test_ci_plan.py` (34 tests), and live `agy agents` discovery (10/10 agents) passed. End-to-end live `invoke_subagent` / `PreToolUse` hook execution inside a *new* Antigravity session remains to be verified on next session launch.
+10. **Test sufficiency**: All 3 hook test suites (`test_guard_command.sh`, `test_guard_read.sh`, `test_guard_bash.sh`), JSON syntax validation, frontmatter/cross-reference validation, `scripts/test_ci_plan.py` (36 tests), and live `agy agents` discovery (10/10 agents) passed. End-to-end live `invoke_subagent` / `PreToolUse` hook execution inside a *new* Antigravity session remains to be verified on next session launch.
 11. **Was the assigned model appropriate?**: `yes` — repository-wide methodology assessment, hook design, and schema verification warranted `pro` (`Gemini 4 Neon`).
 12. **Would a cheaper model have been sufficient?**: `yes` for writing repetitive agent/doc boilerplate after the design was settled; future sessions should default to `Orchestrator (Neon)` so `Gemini 4 Hydrogen` writes routine docs and tests.
 13. **Did escalation to a stronger model improve the outcome?**: `n/a` (started on `pro`).
