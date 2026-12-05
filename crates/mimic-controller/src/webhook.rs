@@ -1405,4 +1405,55 @@ pub(crate) mod tests {
         .await;
         assert_eq!(status, 413);
     }
+
+    #[tokio::test]
+    async fn inj_02_volume_mount_name_conflict_is_skipped_without_injection() {
+        for (target, init) in [
+            ("mimic-trust", false),
+            ("mimic-token", false),
+            ("mimic-trust", true),
+            ("mimic-token", true),
+        ] {
+            let (capture, _guard) = capture_logs();
+            let (router, metrics) = setup(true, &[]);
+            let mut object = pod();
+            if init {
+                object["spec"]["initContainers"] = json!([{
+                    "name": "migrate",
+                    "image": "busybox:1",
+                    "volumeMounts": [{"name": target, "mountPath": "/data"}],
+                }]);
+            } else {
+                object["spec"]["containers"][0]["volumeMounts"] =
+                    json!([{"name": target, "mountPath": "/data"}]);
+            }
+            let out = admit(&router, "/inject/namespace", review("u", "shop", &object)).await;
+            assert_eq!(out["response"]["allowed"], true);
+            assert_eq!(
+                patch_of(&out),
+                vec![json!({
+                    "op": "add",
+                    "path": "/metadata/annotations",
+                    "value": {"mimic.platform.io/skipped": "name-conflict"},
+                })]
+            );
+            let logs = webhook_logs(&capture);
+            assert_eq!(logs.len(), 1);
+            assert_eq!(logs[0]["result"], "skipped");
+            assert_eq!(logs[0]["reason"], "name-conflict");
+            let text = metrics.encode();
+            assert!(
+                text.contains(
+                    r#"mimic_webhook_admissions_total{result="skipped",reason="name-conflict"} 1"#
+                ),
+                "{text}"
+            );
+            assert!(
+                !String::from_utf8(capture.0.lock().unwrap().clone())
+                    .unwrap()
+                    .contains(CANARY)
+            );
+            assert!(!text.contains(CANARY));
+        }
+    }
 }

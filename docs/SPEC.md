@@ -1474,7 +1474,8 @@ the recorder keeps the first message of each side:
   the pod sets `runAsUser: 1337`), `name-conflict` (an app container is named `mimic-init`,
   `mimic-sidecar` or `mimic-trust-<n>`, or an init container is named `mimic-init` in a pod
   without a `mimic-sidecar` init container, or the pod has a volume named `mimic-trust` or
-  `mimic-token`, or an app container already mounts something at `/etc/mimic/tls`). `unsupported-owner` applies only when injection was asked by
+  `mimic-token`, or any container or init container mounts volume `mimic-trust` or `mimic-token`
+  or mounts anything at `/etc/mimic/tls`). `unsupported-owner` applies only when injection was asked by
   an `enabled` label (pod or namespace); in a `selected` namespace, an unlabelled pod not owned
   by a Deployment is not selected and stays untouched, without annotation. A pod that already has a `mimic-sidecar` init container is
   admitted unchanged (idempotent, `reinvocationPolicy: IfNeeded`).
