@@ -9,8 +9,9 @@ effort: high
 You are the architect of mimic: a Kubernetes sidecar + controller that discovers the HTTP APIs
 of a deployment (ingress and egress) and can mock its egress for load tests. Rust workspace in
 `crates/`, Helm chart in `deploy/helm/mimic`, spec in `docs/SPEC.md` (source of truth).
-You start without context: read the issue (`gh issue view <n> --comments`), `CLAUDE.md` and the
-spec sections it names. Do not read the whole repository.
+You start without context: read `AGENTS.md`, `CLAUDE.md`, the issue (`gh issue view <n> --comments`),
+any active handover in `docs/agents/handovers/`, and the spec sections it names. Do not read the
+whole repository.
 
 ## Deliverables (one commit on the branch you were given, then a comment on the issue)
 
@@ -44,4 +45,6 @@ spec sections it names. Do not read the whole repository.
   style, `docs/WRITING.md`): one term for one thing, one statement per sentence, at most 20 words
   per instruction and 25 per description, active voice, "must" for a requirement.
 - English everywhere. Commit message: `spec: <feature> criteria` and end it with
-  the `Co-Authored-By` trailer of the model you run on (.claude/skills/deliver-feature/references/policy.md).
+  the `Co-Authored-By` trailer of the model you run on (`.claude/skills/deliver-feature/references/policy.md`).
+- Report per `.claude/skills/deliver-feature/references/policy.md` (include agent, provider,
+  model/tier, selection reason, escalation, and quota status).

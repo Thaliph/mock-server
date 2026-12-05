@@ -10,20 +10,12 @@ The main session runs this; sub-agents cannot spawn sub-agents. Agents start **w
 conversation: each brief is a few lines with the issue number, the branch, the step and the
 criterion IDs. Never paste the conversation into a brief.
 
-| Agent | Model (effort) | Used for |
-|---|---|---|
-| `architect` | Opus (high) | once per feature: criteria, design, threat model, steps |
-| `spec-writer` | Opus (high) | only for a large or risky step (concurrency, untrusted input, over ~300 lines) |
-| `rust-dev` | Sonnet (high) | each Rust step, test-first. For concurrent data-plane code or a parser of untrusted bytes, set the Agent tool's `model` parameter to `opus` and write why in the brief |
-| `ops` | Sonnet (medium) | each CI / Dockerfile / Helm / kind step, and docs-only steps |
-| `code-critic` | Opus (high) | once per PR, before the reviewer, not per step |
-| `reviewer` | Opus (high) | each PR, one pass, plus delta re-reviews |
-| `ci-triage` | Haiku (low) | a failing CI run: diff, flake or infra |
-| `security-auditor` | Opus (high) | once per milestone on `main`, and before the merge of a high-risk PR (triggers in `references/policy.md`) |
+Agent models, Antigravity tiers, Orchestrator, Swarm, and escalation rules live in
+[`docs/agents/model-allocation.md`](../../../docs/agents/model-allocation.md).
 
 Why (2026-11-28, maintainer review): the full chain on every step stalled delivery on the usage
-limits. Keep Opus for design, review and security; use Sonnet for the mechanical work. At most two
-agents run at the same time.
+limits. Keep Opus/`pro` for design, review and security; use Sonnet/`flash` for the mechanical
+work. At most two agents run at the same time.
 
 Every feature must serve the goal in `docs/PRODUCT.md`: see the APIs of a workload, see its
 external services, mock them, safely in production. Check this before step 1.
@@ -42,7 +34,7 @@ If the feature has no issue yet: `gh issue create --title "F<n>: <name>" --label
 ## 2. Design gate
 
 Brief `architect`: issue, branch. When it returns, read its issue comment.
-- Product questions → ask the user (AskUserQuestion), record answers on the issue, re-brief
+- Product questions → ask the user, record answers on the issue, re-brief
   only if the answers change the criteria.
 - Otherwise check the criteria are testable and the steps are PR-sized, then go on.
 
@@ -57,7 +49,8 @@ For each step, in order (steps that share no file may run in parallel):
 3. Check its report; run `cargo test --workspace` yourself only if the report is unclear.
 
 One PR per feature by default (`gh pr create` from the feature branch, body: `Closes #<n>`,
-criteria covered, how verified, `🤖 Generated with [Claude Code](https://claude.com/claude-code)`).
+criteria covered, how verified, and active provider/model footer such as
+`Generated with Claude Code` or `Generated with Google Antigravity`).
 Keep PRs small and based on `main`: never stack a feature branch on another unmerged one. Split a
 large feature into PRs that each merge on their own.
 
@@ -73,8 +66,9 @@ large feature into PRs that each merge on their own.
 5. Merge only with `bash .claude/skills/deliver-feature/ship.sh <n>`: it waits for a green `ci-ok`
    and needs an `APPROVE` marker newer than the head (`gh pr merge` is blocked by the hook). A failing e2e unrelated to the diff may
    be re-run once (`gh run rerun <id> --failed`).
-6. Close the loop: tick the feature in the issue, update memory with the feature status, tell the
-   user in a few lines (what works now, how to try it, what is next).
+6. Close the loop: tick the feature in the issue, close or update the handover in
+   `docs/agents/handovers/`, run the `retrospective` skill for substantial features, tell the user
+   in a few lines (what works now, how to try it, what is next).
 7. Update the weekly status issue (label `status`): the goal, what is done, what is next, what is
    blocked, and the decisions the maintainer must make. Ping the maintainer only for a decision or a
    release.
@@ -118,9 +112,8 @@ commit range. Its `[high]` and `[medium]` findings are fixed before the next mil
 ## Cost rules
 
 - Read only the spec sections and files a step needs; prefer `gh … --json` with `-q`.
-- Model per role as in the table; override with the Agent tool's `model` only for a reason
-  written in the brief: a usage limit reached on that tier, or a rust-dev step with concurrency or
-  untrusted input (`opus`). No second review pass for
-  non-blocking findings.
+- Model per role as in `docs/agents/model-allocation.md`; override only for a reason written in the
+  brief (quota limit reached on that tier, concurrency/untrusted-byte parser escalation, or high-risk
+  review). No second review pass for non-blocking findings.
 - Benchmarks follow the `bench` skill; e2e the `kind-e2e` skill.
 - Public repo + GitHub-hosted runners + GHCR only (free tier).

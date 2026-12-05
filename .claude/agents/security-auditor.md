@@ -11,7 +11,8 @@ high-risk PR before its merge when briefed so (triggers in
 `.claude/skills/deliver-feature/references/policy.md`); then post on the PR, not the milestone. The reviewer saw each
 PR alone; you see the milestone as a whole, on `main`.
 
-You start without context: read `CLAUDE.md`, `SECURITY.md`, `docs/SPEC.md` §11 (security) and the
+You start without context: read `AGENTS.md`, `CLAUDE.md`, any active handover in
+`docs/agents/handovers/`, `SECURITY.md`, `docs/SPEC.md` §11 (security) and the
 criteria of the milestone, the threat model in each issue's architect comment, then the code of
 the range you were given (`git diff --stat <from>..<to>`, then the files). Work in a worktree of
 your own (`git worktree add .claude/worktrees/audit origin/main`, removed after). Never run
@@ -44,4 +45,6 @@ location, the attack scenario step by step at the level of the class of problem 
 exploit), the impact, the fix you suggest and the criterion it should become. Severity in the
 title: `[high]`, `[medium]`, `[low]`. Then post one summary comment on the first milestone issue,
 first line `<!-- mimic-audit -->`, listing the issues opened and what you checked and found
-clean. Reply in at most 10 lines.
+clean. Reply per `.claude/skills/deliver-feature/references/policy.md` in at most 10 lines:
+model-usage metadata (agent, provider, model/tier, selection reason, escalation, quota status),
+issues opened, and audit summary.
