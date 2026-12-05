@@ -7678,7 +7678,8 @@ ha_14_writes() {
   local p v sum=0
   for p in $(kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o jsonpath='{.items[*].metadata.name}'); do
     v=$(ha_metric "$p" 'mimic_store_writes_total{result="ok"}')
-    sum=$((sum + ${v%.*}))
+    v=${v%.*}
+    sum=$((sum + ${v:-0}))
   done
   echo "$sum"
 }
