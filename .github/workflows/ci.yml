@@ -82,6 +82,8 @@ jobs:
           persist-credentials: false
       - name: Classification tests (spec FND-10)
         run: python3 -I scripts/test_ci_plan.py
+      - name: E2E suite completeness tests (spec FND-10)
+        run: python3 -I scripts/test_e2e_suites.py
       - id: plan
         name: Classify the change
         env:
@@ -502,23 +504,23 @@ jobs:
           retention-days: 1
 
   e2e:
-    name: e2e (${{ matrix.name }})
+    name: e2e (${{ matrix.suite }}, ${{ matrix.k8s.name }})
     # Runs with the image artifact and the chart stage it deploys; both must have succeeded.
     needs: [changes, image, chart]
     if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_e2e == 'true' && needs.image.result == 'success' && needs.chart.result == 'success' }}
     strategy:
       fail-fast: true
       matrix:
-        include:
+        suite: [core, discovery, mesh-ha]
+        k8s:
           # The Kubernetes floor of the supported range (INJ-17), and kind's default node image.
           - name: kubernetes-1.33
             node_image: kindest/node:v1.33.12@sha256:3f5c8443c620245e4d355cfe09e96a91ead32ceaa569d3f1ca9edf0cb2fe2ff4
           - name: kubernetes-latest
             node_image: ""
     runs-on: ubuntu-24.04
-    # The full suite takes about 35 minutes since the load test of F11 (ldt_16, #259) and the bundled monitoring
-    # (mon_21, #379, #380); room for runner variance.
-    timeout-minutes: 50
+    # Each shard runs ~13-14 minutes; 30 minutes leaves room for runner variance.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -530,11 +532,12 @@ jobs:
       - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
           version: v0.33.0
-          node_image: ${{ matrix.node_image }}
+          node_image: ${{ matrix.k8s.node_image }}
           cluster_name: mimic-e2e
       - run: ./scripts/e2e.sh
         env:
           SKIP_BUILD: "1"
+          E2E_SUITE: ${{ matrix.suite }}
 
   # The load test's own checks (LDT-06, LDT-17: the chart without a cluster, the admission of MimicLoadTest and of the
   # generator's objects, RBAC of the controller). LDT-16 and LDT-19 (E) run inside e2e, after its F10 section.
