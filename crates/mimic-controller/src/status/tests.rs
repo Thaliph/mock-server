@@ -1590,3 +1590,52 @@ async fn mwc_04_an_invalid_deployment_name_is_counted_as_an_error_and_never_requ
     );
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
+
+fn without_sidecar_gauge(metrics: &Metrics) -> Option<i64> {
+    metrics
+        .encode()
+        .lines()
+        .find_map(|l| l.strip_prefix("mimic_status_pods_without_sidecar "))
+        .and_then(|v| v.parse().ok())
+}
+
+/// Two workloads on `users`, 3 ready replicas and one pod that pulled the effective mode.
+async fn three_ready_one_pulling(ns: &str) -> (Setup, u64) {
+    let s = setup(&valkey_url(), &[(ns, "w1", "users"), (ns, "w2", "users")]);
+    s.reconciler.cache.set_held(ns, "w1", 4, None, None);
+    s.reconciler.cache.set_held(ns, "w2", 4, None, None);
+    s.reader.answer(ns, "users", Answer::Ready(3));
+    let now = now_ms();
+    pulled(ns, "users", "users-a", &format!("none {now}")).await;
+    (s, now)
+}
+
+#[tokio::test]
+async fn ha_10_the_gauge_counts_the_ready_pods_without_a_sidecar_once_per_deployment() {
+    let ns = unique("ha10");
+    let (s, now) = three_ready_one_pulling(&ns).await;
+    assert_eq!(
+        without_sidecar_gauge(&s.metrics),
+        Some(0),
+        "0 before the first pass"
+    );
+    s.reconciler.tick(now).await;
+    assert_eq!(without_sidecar_gauge(&s.metrics), Some(2));
+    // Three more pods pull: 4 pods for 3 ready replicas, no negative term.
+    for pod in ["users-b", "users-c", "users-d"] {
+        pulled(&ns, "users", pod, &format!("none {now}")).await;
+    }
+    s.reconciler.tick(now + 1000).await;
+    assert_eq!(without_sidecar_gauge(&s.metrics), Some(0));
+}
+
+#[tokio::test]
+async fn ha_10_a_failed_read_of_the_deployment_status_adds_nothing() {
+    let ns = unique("ha10");
+    let (s, now) = three_ready_one_pulling(&ns).await;
+    s.reconciler.tick(now).await;
+    assert_eq!(without_sidecar_gauge(&s.metrics), Some(2));
+    s.reader.answer(&ns, "users", Answer::Fail("500"));
+    s.reconciler.tick(now + 1000).await;
+    assert_eq!(without_sidecar_gauge(&s.metrics), Some(0));
+}

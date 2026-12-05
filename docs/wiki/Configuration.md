@@ -55,7 +55,7 @@ Chart `deploy/helm/mimic` (`oci://ghcr.io/thaliph/charts/mimic` once a v2 releas
 | `image.digest` | `""` | `sha256:...`; takes precedence over `tag`. |
 | `image.pullPolicy` | `IfNotPresent` | |
 | `imagePullSecrets` | `[]` | |
-| `controller.replicas` | `2` | Keep 2 or more: the webhook fails closed. |
+| `controller.replicas` | `2` | Keep 2 or more: with no controller replica, new pods start without a sidecar. |
 | `controller.logLevel` | `info` | `MIMIC_LOG` of the controller (`tracing` filter syntax). |
 | `controller.resources` | requests `50m` / `64Mi`; limit memory `768Mi` | Sized for the pushes the body budget lets through at once, each at the store limits, plus allocator headroom. |
 | `controller.nodeSelector`, `controller.tolerations` | `{}`, `[]` | |
