@@ -19,11 +19,13 @@ Check the annotation: `kubectl -n demo get pod <pod> -o jsonpath='{.metadata.ann
 application namespace.
 
 **Pods cannot be created in an injected namespace: `failed calling webhook ...inject.mimic.platform.io`.**
-The webhook fails closed and the controller is unreachable or not ready. Check
-`kubectl -n mimic-system get pods`, `rollout status deploy/mimic-controller`, then the controller logs.
-An admission that needs the TLS seed is answered `allowed: false` while the seed is not loaded. Also
-check that a NetworkPolicy of yours does not block the API server from port 8443.
-If the controller cannot come back soon, stop injection by hand:
+Pod creation does not fail because of mimic: the webhook fails open. From #635, a controller outage
+gives pods **without a sidecar**, and no `FailedCreate` event shows it. See
+[Pods without a sidecar](Operations#pods-without-a-sidecar) for the causes, the signals and the
+re-injection. Check `kubectl -n mimic-system get pods`, `rollout status deploy/mimic-controller`,
+then the controller logs. Also check that a NetworkPolicy of yours does not block the API server
+from port 8443. A `FailedCreate` event that names `inject.mimic.platform.io` shows a chart from before #635
+(`failurePolicy: Fail`). If the webhook works but injects pods that fail, stop injection by hand:
 [Emergency: stop injection](Operations#emergency-stop-injection).
 
 **A `MimicWorkload` or label change had no effect.** It applies to pods created afterwards:
@@ -36,10 +38,13 @@ are bound and it published the trust volume. `kubectl logs <pod> -c mimic-init` 
 
 ## Controller
 
-**Controller not Ready.** Readiness needs Valkey, the webhook certificate, the `MimicWorkload` cache
-and the TLS seed. Logs: `valkey unreachable`, `webhook certificate not in place yet`,
-`tls seed not in place yet`, `no Kubernetes client yet`. Fix Valkey first:
-`kubectl -n mimic-system get pods,pvc`; a Valkey stuck Pending usually has no StorageClass.
+**Controller not Ready.** Readiness needs the webhook certificate, the `MimicWorkload` cache and the
+TLS seed. It does not need Valkey. Logs: `webhook certificate not in place yet`,
+`tls seed not in place yet`, `no Kubernetes client yet`.
+
+**`mimic_valkey_up` is 0, or the log shows `valkey unreachable`.** The controller is still Ready and
+injects pods. Pushes get `503`. Check Valkey: `kubectl -n mimic-system get pods,pvc`; a Valkey stuck
+Pending usually has no StorageClass.
 
 **Sidecars log `egress pull failed`, and the status shows no pod.** The sidecars cannot reach the
 sidecar API of the controller. If the controller is Ready, look for a NetworkPolicy of the app

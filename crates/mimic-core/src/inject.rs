@@ -56,6 +56,8 @@ pub enum SkipReason {
     PortConflict,
     UidConflict,
     NameConflict,
+    /// The webhook could not decide or build the patch (#635, HA-03). `decide` never gives it.
+    Unavailable,
 }
 
 /// Why a pod is left alone without any patch.
@@ -89,6 +91,7 @@ impl SkipReason {
             SkipReason::PortConflict => "port-conflict",
             SkipReason::UidConflict => "uid-conflict",
             SkipReason::NameConflict => "name-conflict",
+            SkipReason::Unavailable => "unavailable",
         }
     }
 }
@@ -894,6 +897,41 @@ mod tests {
                 not_selected(),
                 "case {i}"
             );
+        }
+    }
+
+    #[test]
+    fn ha_03_the_unavailable_reason_is_the_annotation_value_and_no_selection_gives_it() {
+        use NamespaceMode::*;
+        assert_eq!(SkipReason::Unavailable.as_str(), "unavailable");
+        for reason in [
+            SkipReason::HostNetwork,
+            SkipReason::UnsupportedOwner,
+            SkipReason::PortConflict,
+            SkipReason::UidConflict,
+            SkipReason::NameConflict,
+        ] {
+            assert_ne!(reason.as_str(), "unavailable");
+        }
+        let mut host = pod();
+        spec(&mut host).host_network = Some(true);
+        let mut orphan = pod();
+        orphan.metadata.owner_references = None;
+        for p in [pod(), host, orphan, with_label(pod(), "enabled")] {
+            for ns in [Enabled, Selected, Absent] {
+                for workload in [false, true] {
+                    assert!(
+                        !matches!(
+                            run(&p, ns, workload),
+                            Decision::Skip {
+                                reason: SkipReason::Unavailable,
+                                ..
+                            }
+                        ),
+                        "{ns:?} {workload}"
+                    );
+                }
+            }
         }
     }
 

@@ -31,12 +31,13 @@ use crate::workloads::WorkloadCache;
 type Labels = Vec<(String, String)>;
 
 /// `mimic_status_updates_total`, `mimic_status_deployment_reads_total` and
-/// `mimic_store_deployments`.
+/// `mimic_store_deployments` and `mimic_status_pods_without_sidecar`.
 #[derive(Clone, Default)]
 pub struct StatusMetrics {
     updates: Family<Labels, Counter>,
     reads: Family<Labels, Counter>,
     deployments: Gauge,
+    without_sidecar: Gauge,
 }
 
 impl StatusMetrics {
@@ -56,6 +57,11 @@ impl StatusMetrics {
             "store_deployments",
             "Deployments with data in the store at the last status pass",
             metrics.deployments.clone(),
+        );
+        registry.register(
+            "status_pods_without_sidecar",
+            "Ready pods without a sidecar at the last status pass",
+            metrics.without_sidecar.clone(),
         );
         metrics
     }
@@ -465,6 +471,21 @@ impl Reconciler {
         let ready = self
             .ready_replicas(computed.keys().cloned().collect(), &all)
             .await;
+        // A deployment whose read failed adds 0; the term of a deployment is at least 0 (HA-10).
+        let without_sidecar: u64 = computed
+            .iter()
+            .filter_map(|(key, found)| {
+                let ready = *ready.get(key)?;
+                Some(
+                    ready
+                        .saturating_sub(found.pods)
+                        .saturating_sub(found.other_pods),
+                )
+            })
+            .sum();
+        self.metrics
+            .without_sidecar
+            .set(i64::try_from(without_sidecar).unwrap_or(i64::MAX));
         let mut changed = Vec::new();
         for (target, key) in readable {
             // A failed read leaves the status of the deployment as it is.

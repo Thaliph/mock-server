@@ -10,7 +10,7 @@ image:
 imagePullSecrets: []
 
 controller:
-  # Two replicas: the webhook fails closed, so one pod being down stalls pod creation in scope.
+  # Two replicas: one pod down leaves the other to answer the webhook (the webhook fails open, HA-01).
   replicas: 2
   logLevel: info
   resources:
@@ -109,6 +109,17 @@ valkey:
   resources:
     requests: {cpu: 50m, memory: 768Mi}
     limits: {memory: 1Gi}
+  # High availability (spec §7.3, #635): 3 Valkey pods, each with a Sentinel (quorum 2). The controller reads the primary
+  # from the Sentinels (MIMIC_VALKEY_SENTINELS) and the Valkey Service is not rendered. Each pod has the memory, CPU and
+  # storage settings of this section, so the cost is three times that of one pod. Off by default; the production
+  # overlay turns it on. Switching it changes the Valkey StatefulSet: plan a restart of the store.
+  ha:
+    enabled: false
+    # The Sentinel container of each pod.
+    sentinel:
+      resources:
+        requests: {cpu: 10m, memory: 32Mi}
+        limits: {cpu: 100m, memory: 64Mi}
   nodeSelector: {}
   tolerations: []
   # PriorityClass of the Valkey pod (a name; the cluster must have the class). Empty: none (spec §12.18).
@@ -158,7 +169,8 @@ loadTest:
   # metrics.podMonitor.enabled or monitoring.prometheus.enabled, which admit the namespace peer of
   # networkPolicy.metricsNamespaceSelector (the release namespace when that is empty). A set value wins (spec §10.7).
   metricsFrom: []
-  # DNS of the generator's controller name lookups: the namespace and the labels of the DNS pods.
+  # DNS of the generator's controller name lookups and of the Valkey pods with valkey.ha.enabled: the namespace and
+  # the labels of the DNS pods.
   dnsSelector:
     namespace: kube-system
     podLabels: {k8s-app: kube-dns}
