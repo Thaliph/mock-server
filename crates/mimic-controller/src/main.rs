@@ -1,5 +1,5 @@
 //! `mimic-controller`: webhook, reconciler, sidecar API and UI (spec §2, §7). F0 provides the
-//! process skeleton and the Valkey connection that gates readiness.
+//! process skeleton and the Valkey health check, which does not gate readiness (HA-02).
 
 mod cert_manager;
 mod certs;
@@ -41,7 +41,7 @@ const DEFAULT_SIDECAR_API: SocketAddr =
 
 struct Config {
     common: CommonConfig,
-    valkey: redis::Client,
+    valkey: valkey::Connector,
     webhook: WebhookConfig,
     tls_ca: tls_ca::TlsCaConfig,
     sidecar_api_addr: SocketAddr,
@@ -70,7 +70,7 @@ fn config(env: &Env) -> Result<Config, ConfigError> {
     )?;
     Ok(Config {
         common: CommonConfig::from_env(env, DEFAULT_ADMIN)?,
-        valkey: valkey::client_from_env(env)?,
+        valkey: valkey::connector_from_env(env)?,
         webhook,
         tls_ca: tls_ca::TlsCaConfig::from_env(env)?,
         sidecar_api_addr,
@@ -148,6 +148,7 @@ async fn run(config: Config) -> std::io::Result<()> {
     let store_metrics = store::StoreMetrics::register(metrics.registry_mut());
     let ui_metrics = ui::UiMetrics::register(metrics.registry_mut());
     let status_metrics = status::StatusMetrics::register(metrics.registry_mut());
+    let valkey_metrics = valkey::ValkeyMetrics::register(metrics.registry_mut());
     let load_metrics = loadtest::LoadMetrics::register(metrics.registry_mut());
     let mesh_metrics = mesh::MeshMetrics::register(metrics.registry_mut());
     // Constant for the process: set once, from the parsed configuration.
@@ -272,16 +273,14 @@ async fn run(config: Config) -> std::io::Result<()> {
         )
         .run(config.push.status_interval),
     );
-    let health = valkey::Health::spawn(config.valkey);
+    valkey::spawn_health(config.valkey, valkey_metrics);
     let readiness = Readiness::new({
         let (cache, cert, seed) = (cache.clone(), cert.clone(), seed.clone());
         move || {
-            let up = health.is_up();
             let (certificate, synced) = (cert.is_loaded(), cache.is_synced());
             let seeded = seed.is_loaded();
             async move {
                 let missing: Vec<&str> = [
-                    (up, "valkey unreachable"),
                     (certificate, "webhook certificate not loaded"),
                     (synced, "MimicWorkload cache not synced"),
                     (seeded, "TLS seed not loaded"),
@@ -341,11 +340,17 @@ async fn run(config: Config) -> std::io::Result<()> {
         request_timeout: webhook.request_timeout,
         idle_timeout: tls::IDLE_TIMEOUT,
     };
+    // An idle connection of the webhook keeps its slot for the request timeout only (#637): the API
+    // server fails open after 2 s, so a client that holds all the slots makes pods start without a sidecar.
+    let webhook_limits = tls::Limits {
+        idle_timeout: webhook.request_timeout,
+        ..limits
+    };
     let webhook_server = tls::serve(
         webhook_listener,
         cert.clone(),
         webhook::router(admission),
-        limits,
+        webhook_limits,
         grace,
         shutdown.clone().wait(),
     );

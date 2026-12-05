@@ -140,7 +140,8 @@ passed in. See [Mesh](Mesh#fault-injection).
 - **Webhook (8443):** open to any source by default, because the API server's address depends on the
   cluster; narrow with `networkPolicy.webhookFrom`. It does not authenticate the API server, has no side
   effect, and bounds clients with `MIMIC_WEBHOOK_MAX_CONNECTIONS` and `MIMIC_WEBHOOK_REQUEST_TIMEOUT`.
-  `failurePolicy: Fail`: if it is down, pod creation in scope fails.
+  `failurePolicy: Ignore`, `timeoutSeconds: 2`: if it is down, the API server admits the pod without a
+  sidecar ([Operations](Operations#pods-without-a-sidecar)).
 - **Sidecar API (8444):** HTTPS with the webhook certificate; callers authenticate with a projected
   service-account token of audience `mimic.platform.io` (useless against the Kubernetes API), validated
   by `TokenReview`. Open to any source by default (injected pods can be anywhere); narrow with

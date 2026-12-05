@@ -187,7 +187,7 @@ What the overlay sets, and why:
 | Value | Overlay | Why |
 |---|---|---|
 | `image.digest`, `inject.initImage.digest` | the digests of the release the overlay was written for | Images by digest, so a tag cannot move. A digest set in the overlay wins over the chart's own pins: when you move to a newer release, set both to that release's index digests (`docker buildx imagetools inspect ghcr.io/thaliph/mimic:<version>`). |
-| `controller.replicas` | `3` | The webhook fails closed: one pod down stalls pod creation in injected namespaces. Three pods survive a zone or node loss with one drained. |
+| `controller.replicas` | `3` | The webhook fails open: with no controller replica, new pods start without a sidecar. Three pods survive a zone or node loss with one drained. |
 | `controller.topologySpreadConstraints` | zone and hostname, `maxSkew: 1`, `ScheduleAnyway` | Spreads the controllers across zones and nodes. `ScheduleAnyway` keeps a cluster with fewer zones or nodes than replicas schedulable. The selector is `app.kubernetes.io/name: mimic-controller`. |
 | `controller.priorityClassName`, `valkey.priorityClassName` | `mimic-critical` | Keeps the controller and Valkey ahead of application pods under node pressure. A pod stays Pending until the class exists. |
 | `controller.resources`, `valkey.resources`, `valkey.metrics.resources`, `inject.sidecarResources` | requests and limits, CPU limits as ceilings | Every container has requests and a memory limit (the chart's `valkey-acl` init container included). Valkey's memory request equals its `maxmemory` (75 % of the limit). |
@@ -271,9 +271,9 @@ is immutable, so `helm upgrade` of such an install fails with an error such as
 - or **start with the new size** by deleting the Valkey StatefulSet and its PVC before upgrading. The
   stored reports are lost; sidecars rebuild them from new traffic.
 
-  Warning: while Valkey is gone the controller is unready, and the webhook fails closed, so **pod
-  creation in injected namespaces is blocked** until `helm upgrade` has recreated Valkey and it is
-  ready. Do it in a quiet window.
+  Warning: while Valkey is gone, the pushes of the sidecars get `503` and the controller keeps its
+  readiness. The webhook still injects pods. Do it in a quiet window anyway: a new pod in `mock`
+  has no egress set until Valkey is back, so each HTTP request gets `599`.
 
   ```bash
   kubectl -n mimic-system delete statefulset mimic-valkey
