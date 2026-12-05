@@ -1286,19 +1286,21 @@ kubectl delete namespace ha-06 ha-06-t --wait=false >/dev/null
 HA_06_CLEANUP=
 echo "ha_06: a webhook that does not answer admitted a pod without a sidecar; $((SECONDS - ha_06_start)) s"
 
-# ha_valkey_up <controller pod>: the controller pod's mimic_valkey_up, through a port-forward of its admin port.
-ha_valkey_up() {
+# ha_metric <controller pod> <exact series>: its value, through a port-forward of the admin port; empty when unreadable.
+ha_metric() {
   local port=$((29000 + RANDOM % 1000)) pf v=""
   kubectl -n "$NS" port-forward "pod/$1" "$port:8081" >/dev/null 2>&1 &
   pf=$!
   for _ in $(seq 20); do
-    v=$(curl -fs --max-time 2 "localhost:$port/metrics" | awk '$1 == "mimic_valkey_up" { print $2; exit }') && [[ -n $v ]] && break
+    v=$(curl -fs --max-time 2 "localhost:$port/metrics" | awk -v s="$2" '$1 == s { print $2; exit }') && [[ -n $v ]] && break
     sleep 0.5
   done
   kill "$pf" 2>/dev/null || true
   wait "$pf" 2>/dev/null || true
   echo "$v"
 }
+# ha_valkey_up <controller pod>: the controller pod's mimic_valkey_up, through a port-forward of its admin port.
+ha_valkey_up() { ha_metric "$1" mimic_valkey_up; }
 # ha_all_up <0|1>: mimic_valkey_up of every controller pod is <0|1>.
 ha_all_up() {
   local p
@@ -7660,19 +7662,6 @@ echo "cht_08: the overlay install runs 3 Ready controllers, with the PDB, spread
 # The overlay turned Valkey into 3 pods with a Sentinel each (cht_08 above; the kind adaptation there makes their resources small).
 log "ha_14: a forced failover and the deletion of the primary keep the store, the controller's readiness and injection"
 ha_14_start=$SECONDS
-# ha_metric <controller pod> <exact series>: its value, through a port-forward of the admin port; empty when unreadable.
-ha_metric() {
-  local port=$((29000 + RANDOM % 1000)) pf v=""
-  kubectl -n "$NS" port-forward "pod/$1" "$port:8081" >/dev/null 2>&1 &
-  pf=$!
-  for _ in $(seq 20); do
-    v=$(curl -fs --max-time 2 "localhost:$port/metrics" | awk -v s="$2" '$1 == s { print $2; exit }') && [[ -n $v ]] && break
-    sleep 0.5
-  done
-  kill "$pf" 2>/dev/null || true
-  wait "$pf" 2>/dev/null || true
-  echo "$v"
-}
 # ha_14_writes: mimic_store_writes_total{result="ok"} summed over the controller pods.
 ha_14_writes() {
   local p v sum=0
@@ -7730,7 +7719,8 @@ PIDS+=("$ha_14_poll")
 
 # 3. A forced failover.
 ha_14_before=$(ha_14_writes)
-kubectl -n "$NS" exec $RELEASE-valkey-0 -c sentinel -- valkey-cli -p 26379 SENTINEL FAILOVER mimic >/dev/null || fail "ha_14: SENTINEL FAILOVER failed"
+ha_14_failover=$(kubectl -n "$NS" exec $RELEASE-valkey-0 -c valkey -- valkey-cli --raw -p 26379 SENTINEL FAILOVER mimic) \
+  && [[ $ha_14_failover == OK ]] || fail "ha_14: SENTINEL FAILOVER failed (got: $ha_14_failover)"
 ha_wait 30 ha_14_new_master || fail "ha_14: no other pod is the only primary within 30 s of the failover"
 ha_14_all_up() { ha_all_up 1; }
 ha_wait 30 ha_14_all_up || fail "ha_14: mimic_valkey_up is not 1 on each controller pod within 30 s of the new primary"
