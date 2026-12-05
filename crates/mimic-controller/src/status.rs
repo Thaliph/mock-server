@@ -399,6 +399,7 @@ impl Reconciler {
         let mut readable = Vec::new();
         for target in targets {
             let key = (target.namespace.clone(), target.deployment.clone());
+            let mut valkey_down = false;
             if !computed.contains_key(&key) {
                 let read = match self.store.status_input(&key.0, &key.1).await {
                     Ok((meta, pods)) => match self.store.pulls(&key.0, &key.1).await {
@@ -414,6 +415,16 @@ impl Reconciler {
                 match read {
                     Ok((meta, pods, pulls, relayed)) => {
                         self.down.store(false, Ordering::SeqCst);
+                        if let Err(ReadError::Unavailable) = self
+                            .store
+                            .sweep_sessions(&key.0, &key.1, window_ms, now_ms)
+                            .await
+                        {
+                            if !self.down.swap(true, Ordering::SeqCst) {
+                                tracing::warn!("status not updated");
+                            }
+                            valkey_down = true;
+                        }
                         let status = discovery(meta.as_ref(), &pods, window_ms, now_ms);
                         let effective = self.cache.effective(&key.0, &key.1).mode();
                         let found = convergence(effective, &pulls, window_ms, now_ms);
@@ -461,6 +472,9 @@ impl Reconciler {
                 }
             }
             readable.push((target, key));
+            if valkey_down {
+                break;
+            }
         }
         let ready = self
             .ready_replicas(computed.keys().cloned().collect(), &all)

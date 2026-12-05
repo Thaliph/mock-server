@@ -48,6 +48,7 @@ fn push_of(deployment: &str, seq: u64, report: &Report) -> Push {
         pod: pod_of(deployment),
         seq: Some(SeqId::parse(SESSION, seq).expect("valid seq")),
         json: report.to_json().expect("serialises"),
+        is_final: false,
     }
 }
 

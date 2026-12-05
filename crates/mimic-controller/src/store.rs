@@ -127,7 +127,61 @@ redis.call('ZADD', KEYS[5], now, ARGV[7])
 redis.call('PEXPIRE', KEYS[5], ttl)
 redis.call('ZADD', KEYS[6], now, ARGV[6] .. '/' .. ARGV[7])
 redis.call('PEXPIRE', KEYS[6], ttl)
-return 1
+local sess_at = out_at + 4
+local n_open = tonumber(ARGV[sess_at])
+for i = 1, n_open do
+  local field = ARGV[sess_at + i]
+  redis.call('HSET', KEYS[12], field, now)
+  redis.call('HPEXPIRE', KEYS[12], field_ttl, 'FIELDS', 1, field)
+end
+local close_always_at = sess_at + 1 + n_open
+local n_close_always = tonumber(ARGV[close_always_at])
+for i = 1, n_close_always do
+  redis.call('HDEL', KEYS[12], ARGV[close_always_at + i])
+end
+local close_if_open_at = close_always_at + 1 + n_close_always
+local n_close_if_open = tonumber(ARGV[close_if_open_at])
+local hdel_closed = 0
+for i = 1, n_close_if_open do
+  hdel_closed = hdel_closed + redis.call('HDEL', KEYS[12], ARGV[close_if_open_at + i])
+end
+if redis.call('EXISTS', KEYS[12]) == 1 then
+  redis.call('PEXPIRE', KEYS[12], ttl)
+end
+return 1 + hdel_closed
+";
+
+/// Atomic sweep of open discovery sessions across replicas (spec §7.3, §7.4, SHP-02).
+/// Removes `<pod>/<session>` entries older than `ARGV[1]` (`cutoff_ms`) whose `<pod>` has no
+/// `:pulls` timestamp `>= cutoff_ms`, and returns the removed field names.
+const SWEEP_SESSIONS: &str = r"
+local cutoff = tonumber(ARGV[1])
+local entries = redis.call('HGETALL', KEYS[1])
+local expired = {}
+for i = 1, #entries, 2 do
+  local field = entries[i]
+  local ts = tonumber(entries[i + 1])
+  if not ts or ts < cutoff then
+    local slash = string.find(field, '/', 1, true)
+    local alive = false
+    if slash then
+      local pod = string.sub(field, 1, slash - 1)
+      local pull = redis.call('HGET', KEYS[2], pod)
+      if pull then
+        local pull_ms = tonumber(string.match(pull, ' (%d+)$'))
+        if pull_ms and pull_ms >= cutoff then
+          alive = true
+        end
+      end
+    end
+    if not alive then
+      if redis.call('HDEL', KEYS[1], field) == 1 then
+        table.insert(expired, field)
+      end
+    end
+  end
+end
+return expired
 ";
 
 /// What a pull that carries `mock` does to the data of its deployment (spec §7.7): refreshes
@@ -190,6 +244,8 @@ pub struct Keys {
     /// The checked `Mimic-Relayed` of each pod's last egress pull (#608).
     pub relayed: String,
     pub seq: String,
+    /// Open discovery push sessions of this deployment (spec §7.3, #615).
+    pub sessions: String,
     pub ns_index: String,
     pub workloads: String,
     /// The deployment's name in `ns_index`.
@@ -220,6 +276,7 @@ pub fn keys(namespace: &str, deployment: &str) -> Result<Keys, NameError> {
         pulls: format!("{base}:pulls"),
         relayed: format!("{base}:relayed"),
         seq: format!("{base}:seq"),
+        sessions: format!("{base}:sessions"),
         ns_index: format!("mimic:v1:ns:{namespace}"),
         workloads: WORKLOADS_KEY.to_string(),
         deployment: deployment.to_string(),
@@ -277,6 +334,8 @@ pub struct Push {
     pub pod: String,
     pub seq: Option<SeqId>,
     pub json: String,
+    /// `final: true` on a `SIGTERM` shutdown push closes the session (spec §7.2, SHP-01).
+    pub is_final: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -344,6 +403,7 @@ pub struct StoreMetrics {
     duration: Histogram,
     report_bytes: Histogram,
     pushes: Family<Labels, Counter>,
+    sessions: Family<Labels, Counter>,
     refused: Family<Labels, Counter>,
     evicted: Family<Labels, Counter>,
     expired: Family<Labels, Counter>,
@@ -367,6 +427,7 @@ impl StoreMetrics {
                 67_108_864.0,
             ]),
             pushes: Family::default(),
+            sessions: Family::default(),
             refused: Family::default(),
             evicted: Family::default(),
             expired: Family::default(),
@@ -390,6 +451,11 @@ impl StoreMetrics {
         );
         registry.register("store_pushes", "Pushes by outcome", metrics.pushes.clone());
         registry.register(
+            "store_sessions",
+            "Discovery push sessions closed or expired",
+            metrics.sessions.clone(),
+        );
+        registry.register(
             "store_refused",
             "Growth refused by the bounded merge",
             metrics.refused.clone(),
@@ -410,6 +476,74 @@ impl StoreMetrics {
     fn write(&self, result: &str) {
         self.writes.get_or_create(&label("result", result)).inc();
     }
+
+    fn sessions(&self, end: &str, count: u64) {
+        if count > 0 {
+            self.sessions
+                .get_or_create(&label("end", end))
+                .inc_by(count);
+        }
+    }
+}
+
+enum SessionAction {
+    Open,
+    Close { count_always: bool },
+}
+
+struct SessionPlan {
+    open: Vec<String>,
+    close_always: Vec<String>,
+    close_if_open: Vec<String>,
+}
+
+/// Computes the per-session `:sessions` updates for a batch of pushes in order.
+fn session_actions(batch: &[Pending], outcomes: &[Outcome]) -> SessionPlan {
+    let mut by_field: BTreeMap<String, SessionAction> = BTreeMap::new();
+    for (pending, outcome) in batch.iter().zip(outcomes) {
+        let Some(seq) = &pending.push.seq else {
+            continue;
+        };
+        let field = seq.field(&pending.push.pod);
+        match (outcome, pending.push.is_final) {
+            (Outcome::Applied, false) => {
+                by_field.insert(field, SessionAction::Open);
+            }
+            (Outcome::Applied, true) => {
+                by_field.insert(field, SessionAction::Close { count_always: true });
+            }
+            (Outcome::Duplicate, false) => {}
+            (Outcome::Duplicate, true) => match by_field.get_mut(&field) {
+                Some(slot @ SessionAction::Open) => {
+                    *slot = SessionAction::Close { count_always: true };
+                }
+                Some(SessionAction::Close { .. }) => {}
+                None => {
+                    by_field.insert(
+                        field,
+                        SessionAction::Close {
+                            count_always: false,
+                        },
+                    );
+                }
+            },
+        }
+    }
+    let mut plan = SessionPlan {
+        open: Vec::new(),
+        close_always: Vec::new(),
+        close_if_open: Vec::new(),
+    };
+    for (field, action) in by_field {
+        match action {
+            SessionAction::Open => plan.open.push(field),
+            SessionAction::Close { count_always: true } => plan.close_always.push(field),
+            SessionAction::Close {
+                count_always: false,
+            } => plan.close_if_open.push(field),
+        }
+    }
+    plan
 }
 
 /// Stores `bytes` under the temporary `key`, a chunk per command. Every command renews the
@@ -532,6 +666,8 @@ pub struct Store {
     metrics: StoreMetrics,
     connection: AsyncMutex<Option<MultiplexedConnection>>,
     script: redis::Script,
+    /// Atomic expiry sweep of open discovery sessions (spec §7.4, SHP-02).
+    sweep_sessions: redis::Script,
     /// The script of a pull in mock (spec §7.7).
     keep_mock: redis::Script,
     /// The set of redaction rules each deployment's stored report was last re-redacted with, in
@@ -713,6 +849,7 @@ impl Store {
             metrics,
             connection: AsyncMutex::new(None),
             script: redis::Script::new(WRITE),
+            sweep_sessions: redis::Script::new(SWEEP_SESSIONS),
             keep_mock: redis::Script::new(KEEP_MOCK),
             redacted: Mutex::new(BTreeMap::new()),
             writers: Semaphore::new(MAX_WRITERS),
@@ -1135,6 +1272,48 @@ impl Store {
             Ok(fields) => Ok(fields),
             Err(e) => Err(self.read_failed(e).await),
         }
+    }
+
+    /// Removes open `<pod>/<session>` entries in `:sessions` older than `window_ms` at
+    /// `now_ms` whose pod has no `:pulls` timestamp within `window_ms` (spec §7.3, §7.4, SHP-02).
+    /// Atomic in Valkey, so across replicas each expired session is counted once.
+    pub async fn sweep_sessions(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        window_ms: u64,
+        now_ms: u64,
+    ) -> Result<u64, ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        let mut conn = self
+            .connection()
+            .await
+            .map_err(|_| ReadError::Unavailable)?;
+        let cutoff = now_ms.saturating_sub(window_ms);
+        let expired: Vec<String> = match self
+            .sweep_sessions
+            .key(&k.sessions)
+            .key(&k.pulls)
+            .arg(cutoff)
+            .invoke_async(&mut conn)
+            .await
+        {
+            Ok(expired) => expired,
+            Err(e) => return Err(self.read_failed(e).await),
+        };
+        let count = u64::try_from(expired.len()).unwrap_or(u64::MAX);
+        self.metrics.sessions("expired", count);
+        for field in &expired {
+            let (pod, session) = field.split_once('/').unwrap_or((field.as_str(), ""));
+            tracing::warn!(
+                namespace,
+                deployment,
+                pod,
+                session,
+                "session expired without final report"
+            );
+        }
+        Ok(count)
     }
 
     /// Logs once per streak that the `:pulls` of a deployment hold a field that cannot be read;
@@ -1698,9 +1877,10 @@ impl Store {
         }
 
         let pods: BTreeSet<&str> = batch.iter().map(|p| p.push.pod.as_str()).collect();
+        let session_plan = session_actions(batch, &outcomes);
         let field_ttl = ttl_ms.min(FIELD_TTL_MS);
         if !outcomes.contains(&Outcome::Applied) {
-            // Duplicates only: they refresh their :pods field and nothing else.
+            // Duplicates only: refresh `:pods` and close any still-open `:sessions` for `final: true`.
             let mut pipe = redis::pipe();
             for pod in &pods {
                 pipe.cmd("HSET").arg(&keys.pods).arg(*pod).arg(now).ignore();
@@ -1714,6 +1894,18 @@ impl Store {
             }
             if let Err(e) = pipe.query_async::<()>(&mut conn).await {
                 return Err(self.failed(e).await);
+            }
+            if !session_plan.close_if_open.is_empty() {
+                let closed: u64 = match redis::cmd("HDEL")
+                    .arg(&keys.sessions)
+                    .arg(&session_plan.close_if_open)
+                    .query_async(&mut conn)
+                    .await
+                {
+                    Ok(closed) => closed,
+                    Err(e) => return Err(self.failed(e).await),
+                };
+                self.metrics.sessions("final", closed);
             }
             self.count_pushes(&outcomes);
             return Ok(Attempt::Done(outcomes));
@@ -1813,6 +2005,7 @@ impl Store {
             .key(&staged_outbound)
             .key(&keys.grpc)
             .key(&staged_grpc)
+            .key(&keys.sessions)
             .arg(version)
             .arg(ttl_ms)
             .arg(field_ttl)
@@ -1856,6 +2049,18 @@ impl Store {
             grpc_json.len().to_string()
         });
         script.arg(sha256_hex(grpc_json.as_bytes()));
+        script.arg(session_plan.open.len());
+        for field in &session_plan.open {
+            script.arg(field);
+        }
+        script.arg(session_plan.close_always.len());
+        for field in &session_plan.close_always {
+            script.arg(field);
+        }
+        script.arg(session_plan.close_if_open.len());
+        for field in &session_plan.close_if_open {
+            script.arg(field);
+        }
         drop((json, outbound_json, grpc_json));
         let result: i64 = match script.invoke_async(&mut conn).await {
             Ok(result) => {
@@ -1868,11 +2073,12 @@ impl Store {
                 return Err(self.failed(e).await);
             }
         };
-        match result {
-            1 => {
+        let hdel_closed = match result {
+            r if r >= 1 => {
                 if let Some(rules) = redacted {
                     self.mark_redacted(namespace, deployment, rules);
                 }
+                u64::try_from(r - 1).unwrap_or(0)
             }
             0 => return Ok(Attempt::Conflict),
             _ => {
@@ -1887,10 +2093,13 @@ impl Store {
                 }
                 return Err(StoreError::Deployments);
             }
-        }
+        };
         self.metrics.write("ok");
         self.metrics.report_bytes.observe(stored_bytes as f64);
         self.count_pushes(&outcomes);
+        let closed_always = u64::try_from(session_plan.close_always.len()).unwrap_or(u64::MAX);
+        self.metrics
+            .sessions("final", closed_always.saturating_add(hdel_closed));
         for (reason, n) in &refused {
             self.metrics
                 .refused
