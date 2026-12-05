@@ -9,3 +9,15 @@ misconfigurations:
     paths:
       - "chart.yaml"
     statement: "patch is limited to the controller's own MutatingWebhookConfiguration, by name (spec §11, INJ-20)"
+
+vulnerabilities:
+  # CVE-2026-107494 and CVE-2026-124709 (HIGH, OpenSSL QUIC denial of service) in libssl3t64
+  # 3.5.9-1~deb13u1 of gcr.io/distroless/cc-debian13:nonroot (Dockerfile:10). Debian published
+  # 3.5.10-1~deb13u1, but Google Distroless has not published a rebuilt cc-debian13:nonroot digest
+  # yet. mimic binaries use rustls, never link libssl3t64, and do not speak QUIC/HTTP3. Track #641.
+  - id: CVE-2026-107494
+    statement: "mimic uses rustls, never links libssl3t64, and does not speak QUIC. Track #641."
+    expired_at: 2026-12-19
+  - id: CVE-2026-124709
+    statement: "mimic uses rustls, never links libssl3t64, and does not speak QUIC. Track #641."
+    expired_at: 2026-12-19
