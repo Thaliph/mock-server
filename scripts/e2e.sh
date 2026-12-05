@@ -7752,8 +7752,38 @@ ha_14_bad=$(grep -vxc "$ha_14_replicas" "$ha_14_ready" || true)
 
 # 6. A pod of the release namespace without the controller labels gets no answer on the Sentinel port.
 ha_14_ip=$(jp "$NS" "$RELEASE-valkey-0" '{.status.podIP}' 2>/dev/null || kubectl -n "$NS" get pod $RELEASE-valkey-0 -o jsonpath='{.status.podIP}')
-ha_14_probe=$(kubectl -n "$NS" run ha-14-probe --image="$PY" --restart=Never --rm -i --quiet \
-  --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65532,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"ha-14-probe","image":"'"$PY"'","stdin":true,"command":["python3","-c","import socket,sys\ns=socket.socket()\ns.settimeout(5)\ntry:\n    s.connect((sys.argv[1],26379)); print(\"connected\")\nexcept OSError as e:\n    print(\"blocked\")","'"$ha_14_ip"'"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"runAsNonRoot":true,"runAsUser":65532,"seccompProfile":{"type":"RuntimeDefault"}}}]}}' 2>&1) || true
+kubectl -n "$NS" delete pod ha-14-probe --ignore-not-found --wait=true >/dev/null
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata: {name: ha-14-probe, namespace: $NS}
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: RuntimeDefault}}
+  containers:
+    - name: ha-14-probe
+      image: $PY
+      command:
+        - python3
+        - -u
+        - -c
+        - |
+          import socket, sys
+          s = socket.socket()
+          s.settimeout(5)
+          try:
+              s.connect((sys.argv[1], 26379))
+              print("connected", flush=True)
+          except OSError:
+              print("blocked", flush=True)
+        - "$ha_14_ip"
+      securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+YAML
+kubectl -n "$NS" wait --for=jsonpath='{.status.phase}'=Succeeded pod/ha-14-probe --timeout=60s >/dev/null 2>&1 \
+  || kubectl -n "$NS" wait --for=jsonpath='{.status.phase}'=Failed pod/ha-14-probe --timeout=5s >/dev/null 2>&1 || true
+ha_14_probe=$(kubectl -n "$NS" logs ha-14-probe 2>&1 || true)
+kubectl -n "$NS" delete pod ha-14-probe --wait=false >/dev/null
 [[ $ha_14_probe == *blocked* ]] || fail "ha_14: a pod without the controller labels reached port 26379 of a Valkey pod: $ha_14_probe"
 kubectl delete namespace ha-14 --wait=false >/dev/null
 HA_14_CLEANUP=
