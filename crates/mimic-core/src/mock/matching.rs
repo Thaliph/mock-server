@@ -2,6 +2,7 @@
 //! answer that is not `exact`.
 
 use std::fmt;
+use std::str::FromStr;
 
 /// `spec.mock.match` (spec §7). `traffic::MatchPolicy` is this type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -25,5 +26,20 @@ impl MatchPolicy {
 impl fmt::Display for MatchPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MatchPolicy {
+    type Err = String;
+
+    /// `strict` or `lenient`, in lower case.
+    fn from_str(s: &str) -> Result<MatchPolicy, String> {
+        match s {
+            "strict" => Ok(MatchPolicy::Strict),
+            "lenient" => Ok(MatchPolicy::Lenient),
+            _ => Err(format!(
+                "unknown match policy {s:?}, expected strict or lenient"
+            )),
+        }
     }
 }

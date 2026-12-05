@@ -271,4 +271,9 @@ fn msx_05_the_policy_is_one_type_and_is_written_as_strict_or_lenient() {
     assert_eq!(MatchPolicy::Lenient.as_str(), "lenient");
     assert_eq!(MatchPolicy::Strict.to_string(), "strict");
     assert_eq!(MatchPolicy::default(), MatchPolicy::Strict);
+    assert_eq!("strict".parse::<MatchPolicy>(), Ok(MatchPolicy::Strict));
+    assert_eq!("lenient".parse::<MatchPolicy>(), Ok(MatchPolicy::Lenient));
+    for bad in ["Strict", "LENIENT", "", "exact", "strict,lenient"] {
+        assert!(bad.parse::<MatchPolicy>().is_err());
+    }
 }

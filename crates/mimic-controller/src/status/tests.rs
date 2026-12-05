@@ -940,6 +940,39 @@ fn mtc_01_the_crd_has_spec_mock_tcp_relay_or_refuse_with_relay_by_default() {
     );
 }
 
+#[test]
+fn msx_06_the_crd_has_spec_mock_match_strict_or_lenient_with_strict_by_default() {
+    let crd = include_str!("../../../../deploy/helm/mimic/templates/crd.yaml");
+    let matching = crd
+        .split_once("\n                    match:\n")
+        .map(|(_, rest)| rest)
+        .expect("spec.mock.match");
+    let block: String = matching
+        .lines()
+        .take_while(|line| line.starts_with("                      "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(block.contains("type: string"), "not a string");
+    assert!(
+        block.contains("enum: [strict, lenient]"),
+        "not strict or lenient"
+    );
+    assert!(block.contains("default: strict"), "not strict by default");
+
+    // Golden chart render matches `crd.yaml` for `spec.mock.match`.
+    let golden = include_str!("../../../../deploy/helm/golden/default.yaml");
+    let golden_matching = golden
+        .split_once("\n                    match:\n")
+        .map(|(_, rest)| rest)
+        .expect("golden spec.mock.match");
+    let golden_block: String = golden_matching
+        .lines()
+        .take_while(|line| line.starts_with("                      "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(golden_block, block);
+}
+
 fn deployments_gauge(metrics: &Metrics) -> i64 {
     metrics
         .encode()
