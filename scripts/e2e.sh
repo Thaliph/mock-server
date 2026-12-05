@@ -3493,7 +3493,8 @@ msx_pod=${mck_pods_now%% *}
 msx_users_before=$(mck_users 'true') || fail "msx_04: cannot count the access lines of the users pods"
 msx_restarts_before=$(kubectl -n mck-19 get pods -l app=front -o jsonpath='{range .items[*].status.containerStatuses[*]}{.restartCount}{" "}{end}{range .items[*].status.initContainerStatuses[*]}{.restartCount}{" "}{end}')
 msx_call() {
-  kubectl -n mck-19 exec "$msx_pod" -c app -- python3 -c '
+  local pod=${1:-$msx_pod}
+  kubectl -n mck-19 exec "$pod" -c app -- python3 -c '
 import json, urllib.request, urllib.error
 try:
     with urllib.request.urlopen("http://users.disc-22.svc:8080/users/340001?msx=1", timeout=20) as r:
@@ -3540,6 +3541,27 @@ done
 (( msx_strict_ok )) || fail "msx_04: call did not return 599 within 2 pull intervals after switching back to strict"
 [[ $(mck_users 'true') == "$msx_users_before" ]] \
   || fail "msx_04: users pods logged a request during msx_04"
+
+# §12.37: the remaining mck_19 calls test unrecorded IDs on endpoint/fallback; switch front to lenient and wait for every pod.
+kubectl -n mck-19 patch mimicworkload front --type merge -p '{"spec":{"mock":{"match":"lenient"}}}' >/dev/null
+msx_mck19_ok=0
+end=$((SECONDS + 150))
+while (( SECONDS < end )); do
+  msx_all=1
+  for p in $mck_pods_now; do
+    msx_res=$(msx_call "$p") || fail "mck_19: the lenient probe on $p failed"
+    if ! jq -e '.status == 200 and (.match == "endpoint" or .match == "fallback")' <<< "$msx_res" >/dev/null 2>&1; then
+      msx_all=0
+      break
+    fi
+  done
+  if (( msx_all )); then
+    msx_mck19_ok=1
+    break
+  fi
+  sleep 5
+done
+(( msx_mck19_ok )) || fail "mck_19: not all front pods applied lenient within 2 pull intervals"
 # The live connection: its next request, on the same connection, is answered by mock (MCK-16 on the cluster).
 kubectl -n mck-19 exec "$live_pod" -c app -- touch /tmp/mck-live/to-mock
 live_wait mock 60 || fail "mck_19: the live connection did not answer after the switch to mock"
