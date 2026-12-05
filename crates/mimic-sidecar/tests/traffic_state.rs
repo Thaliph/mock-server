@@ -260,10 +260,12 @@ async fn closed_result(rig: &Rig) -> Option<String> {
 
 /// The request of the case is the one that the mock answered: the tier or the miss reason that
 /// the sidecar gives is the one of the input.
-async fn input_matches(rig: &Rig, request: Result<Tier, Miss>, head: &str) {
+async fn input_matches(rig: &Rig, matching: MatchPolicy, request: Result<Tier, Miss>, head: &str) {
     if status(head) == 599 {
-        let Err(miss) = request else {
-            panic!("{request:?} was a miss")
+        let miss = match request {
+            Err(miss) => miss,
+            Ok(Tier::Endpoint | Tier::Fallback) if matching == MatchPolicy::Strict => Miss::NoMatch,
+            Ok(tier) => panic!("{tier:?} was a miss under {matching:?}"),
         };
         for _ in 0..250 {
             let access = rig.logs.messages("http exchange").await;
@@ -284,6 +286,7 @@ async fn input_matches(rig: &Rig, request: Result<Tier, Miss>, head: &str) {
 /// The `Seen` of one HTTP exchange.
 async fn http_seen(
     rig: &Rig,
+    matching: MatchPolicy,
     request: Result<Tier, Miss>,
     head: Option<String>,
     sent: &[u8],
@@ -299,7 +302,7 @@ async fn http_seen(
         head: head.clone(),
     };
     match &head {
-        Some(head) if accepted == 0 => input_matches(rig, request, head).await,
+        Some(head) if accepted == 0 => input_matches(rig, matching, request, head).await,
         Some(head) => {
             seen.delivered = status(head) == 200
                 && header(head, "x-mimic-match").is_none()
@@ -310,16 +313,33 @@ async fn http_seen(
     seen
 }
 
-fn outbound(mode: Mode, passthrough: bool, mesh: bool, traffic: Traffic) -> Outbound {
+fn outbound(
+    mode: Mode,
+    passthrough: bool,
+    mesh: bool,
+    matching: MatchPolicy,
+    traffic: Traffic,
+) -> Outbound {
     Outbound {
         sidecar: Sidecar::Injected,
         mode,
         passthrough,
         mesh,
-        // Until #607 each workload is lenient (spec §3.1).
-        matching: MatchPolicy::Lenient,
+        matching,
         tcp: TcpPolicy::Relay,
         traffic,
+    }
+}
+
+/// Delivers `Mimic-Mock-Match` via the pull-answer parser when the rig starts in mock.
+async fn apply_match(rig: &Rig, o: &Outbound) {
+    if o.mode == Mode::Mock {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("mimic-mode", "mock".parse().unwrap());
+        headers.insert("mimic-mock-match", o.matching.as_str().parse().unwrap());
+        rig.mode
+            .observe(mimic_sidecar::mode::Announced::from_headers(&headers))
+            .await;
     }
 }
 
@@ -342,12 +362,22 @@ const HTTP_DEST: Dest = Dest::Hold {
 
 async fn drive_http(o: &Outbound, request: Result<Tier, Miss>) -> Seen {
     let rig = rig_with(set(), 100, 1024, None, options(o, "users.test", HTTP_DEST)).await;
+    apply_match(&rig, o).await;
     let raw = raw(request);
     let mut tcp = TcpStream::connect(rig.addr).await.unwrap();
     tcp.write_all(raw.as_bytes()).await.unwrap();
     let head = read_head(&mut tcp).await;
     let accepted = rig.accepted.load(Ordering::SeqCst);
-    http_seen(&rig, request, head, raw.as_bytes(), &rig.received, accepted).await
+    http_seen(
+        &rig,
+        o.matching,
+        request,
+        head,
+        raw.as_bytes(),
+        &rig.received,
+        accepted,
+    )
+    .await
 }
 
 /// The mesh-routed variant: the app dials the ClusterIP `cluster`, the view has the pod.
@@ -371,6 +401,7 @@ async fn drive_mesh(o: &Outbound, request: Result<Tier, Miss>) -> Seen {
         },
     )
     .await;
+    apply_match(&rig, o).await;
     let raw = raw(request);
     let mut client = H1Client::connect(rig.addr).await;
     client.send(raw.as_bytes()).await;
@@ -378,7 +409,7 @@ async fn drive_mesh(o: &Outbound, request: Result<Tier, Miss>) -> Seen {
     let accepted = pod.counts.accepted() + cluster.counts.accepted();
     let received = Mutex::new(Vec::new());
     let head = answer.as_ref().map(|(head, _)| head.clone());
-    let mut seen = http_seen(&rig, request, head, b"", &received, accepted).await;
+    let mut seen = http_seen(&rig, o.matching, request, head, b"", &received, accepted).await;
     if accepted > 0 {
         let (_, body) = answer.expect("an answer");
         // Live is the destination or a pod of its Service (spec §3.1): in `mock` a connection
@@ -407,16 +438,34 @@ fn requests_of_live() -> Vec<Result<Tier, Miss>> {
     vec![Ok(Tier::Exact), Err(Miss::Endpoint)]
 }
 
-type Case = (Mode, bool, Vec<Result<Tier, Miss>>);
+type Case = (Mode, bool, MatchPolicy, Vec<Result<Tier, Miss>>);
 
 fn cases() -> Vec<Case> {
     vec![
-        (Mode::None, false, requests_of_live()),
-        (Mode::Discovery, false, requests_of_live()),
-        (Mode::None, true, requests_of_live()),
-        (Mode::Discovery, true, requests_of_live()),
-        (Mode::Mock, true, requests_of_live()),
-        (Mode::Mock, false, requests_of_mock()),
+        (Mode::None, false, MatchPolicy::Strict, requests_of_live()),
+        (
+            Mode::Discovery,
+            false,
+            MatchPolicy::Strict,
+            requests_of_live(),
+        ),
+        (Mode::None, true, MatchPolicy::Strict, requests_of_live()),
+        (
+            Mode::Discovery,
+            true,
+            MatchPolicy::Strict,
+            requests_of_live(),
+        ),
+        (Mode::Mock, true, MatchPolicy::Strict, requests_of_live()),
+        // Row 7: `endpoint` and `fallback` with `lenient`.
+        (
+            Mode::Mock,
+            false,
+            MatchPolicy::Lenient,
+            vec![Ok(Tier::Endpoint), Ok(Tier::Fallback)],
+        ),
+        // Rows 6, 8 and 9: `strict`.
+        (Mode::Mock, false, MatchPolicy::Strict, requests_of_mock()),
     ]
 }
 
@@ -429,9 +478,9 @@ async fn agree(o: &Outbound, seen: &Seen, states: &mut BTreeSet<&'static str>) {
 #[tokio::test]
 async fn tsm_03_http_rows_agree_with_the_state_function() {
     let mut states = BTreeSet::new();
-    for (mode, passthrough, requests) in cases() {
+    for (mode, passthrough, matching, requests) in cases() {
         for request in requests {
-            let o = outbound(mode, passthrough, false, Traffic::Http(request));
+            let o = outbound(mode, passthrough, false, matching, Traffic::Http(request));
             agree(&o, &drive_http(&o, request).await, &mut states).await;
         }
     }
@@ -453,7 +502,13 @@ async fn tsm_03_mesh_routed_http_rows_agree_with_the_state_function() {
         ),
     ] {
         for request in requests {
-            let o = outbound(mode, passthrough, true, Traffic::Http(request));
+            let o = outbound(
+                mode,
+                passthrough,
+                true,
+                MatchPolicy::Strict,
+                Traffic::Http(request),
+            );
             agree(&o, &drive_mesh(&o, request).await, &mut states).await;
         }
     }
@@ -679,11 +734,21 @@ async fn drive_tls_http(o: &Outbound, request: Result<Tier, Miss>) -> Seen {
     let raw = raw(request);
     if o.mode == Mode::Mock {
         let rig = tls_rig(o, "", Some(ca), None).await;
+        apply_match(&rig, o).await;
         let mut tls = tls_client(rig.addr, &root).await.expect("a handshake");
         tls.write_all(raw.as_bytes()).await.unwrap();
         let head = read_head(&mut tls).await;
         let accepted = rig.accepted.load(Ordering::SeqCst);
-        return http_seen(&rig, request, head, raw.as_bytes(), &rig.received, accepted).await;
+        return http_seen(
+            &rig,
+            o.matching,
+            request,
+            head,
+            raw.as_bytes(),
+            &rig.received,
+            accepted,
+        )
+        .await;
     }
     let dest = tls_dest().await;
     let rig = tls_rig(o, "", Some(ca), Some(&dest)).await;
@@ -693,6 +758,7 @@ async fn drive_tls_http(o: &Outbound, request: Result<Tier, Miss>) -> Seen {
     let accepted = dest.accepted.load(Ordering::SeqCst);
     http_seen(
         &rig,
+        o.matching,
         request,
         head,
         raw.as_bytes(),
@@ -858,10 +924,16 @@ async fn drive_tls_passed(o: &Outbound, reason: Reason) -> Seen {
 #[tokio::test]
 async fn tsm_03_tls_http_rows_agree_with_the_state_function() {
     let mut states = BTreeSet::new();
-    for (mode, requests) in [
-        (Mode::Discovery, requests_of_live()),
+    for (mode, matching, requests) in [
+        (Mode::Discovery, MatchPolicy::Strict, requests_of_live()),
         (
             Mode::Mock,
+            MatchPolicy::Lenient,
+            vec![Ok(Tier::Endpoint), Ok(Tier::Fallback)],
+        ),
+        (
+            Mode::Mock,
+            MatchPolicy::Strict,
             vec![
                 Ok(Tier::Exact),
                 Ok(Tier::Endpoint),
@@ -872,7 +944,7 @@ async fn tsm_03_tls_http_rows_agree_with_the_state_function() {
         ),
     ] {
         for request in requests {
-            let o = outbound(mode, false, false, Traffic::TlsHttp(request));
+            let o = outbound(mode, false, false, matching, Traffic::TlsHttp(request));
             agree(&o, &drive_tls_http(&o, request).await, &mut states).await;
         }
     }
@@ -883,10 +955,16 @@ async fn tsm_03_tls_http_rows_agree_with_the_state_function() {
 async fn tsm_03_tls_other_rows_agree_with_the_state_function() {
     let mut states = BTreeSet::new();
     for mode in [Mode::Discovery, Mode::Mock] {
-        let o = outbound(mode, false, false, Traffic::TlsOther);
+        let o = outbound(mode, false, false, MatchPolicy::Strict, Traffic::TlsOther);
         agree(&o, &drive_tls_other(&o).await, &mut states).await;
     }
-    let o = outbound(Mode::Mock, false, false, Traffic::TlsOther);
+    let o = outbound(
+        Mode::Mock,
+        false,
+        false,
+        MatchPolicy::Strict,
+        Traffic::TlsOther,
+    );
     agree(&o, &drive_tls_client_rejected(&o).await, &mut states).await;
     assert_eq!(states, BTreeSet::from(["live", "closed"]));
 }
@@ -903,7 +981,13 @@ async fn tsm_03_tls_passed_rows_agree_with_the_state_function() {
     cases.push((Mode::Mock, true, Reason::NoCa));
     cases.push((Mode::Mock, true, Reason::Unsupported));
     for (mode, passthrough, reason) in cases {
-        let o = outbound(mode, passthrough, false, Traffic::TlsPassed(reason));
+        let o = outbound(
+            mode,
+            passthrough,
+            false,
+            MatchPolicy::Strict,
+            Traffic::TlsPassed(reason),
+        );
         agree(&o, &drive_tls_passed(&o, reason).await, &mut states).await;
     }
     assert_eq!(states, BTreeSet::from(["live", "closed"]));
@@ -973,7 +1057,7 @@ async fn tsm_03_tcp_and_silent_rows_agree_with_the_state_function() {
         ] {
             let o = Outbound {
                 tcp,
-                ..outbound(mode, passthrough, false, traffic)
+                ..outbound(mode, passthrough, false, MatchPolicy::Strict, traffic)
             };
             agree(&o, &drive_tcp(&o).await, &mut states).await;
         }

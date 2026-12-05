@@ -43,3 +43,11 @@ impl FromStr for MatchPolicy {
         }
     }
 }
+
+/// The `Mimic-Mock-Match` of an answer: exactly one value, `strict` or `lenient`.
+pub fn parse_match_header(values: &[&str]) -> Option<MatchPolicy> {
+    match values {
+        [value] => value.parse().ok(),
+        _ => None,
+    }
+}

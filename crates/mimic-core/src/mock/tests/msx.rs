@@ -277,3 +277,20 @@ fn msx_05_the_policy_is_one_type_and_is_written_as_strict_or_lenient() {
         assert!(bad.parse::<MatchPolicy>().is_err());
     }
 }
+
+#[test]
+fn msx_05_the_match_header_is_exactly_one_valid_value() {
+    assert_eq!(parse_match_header(&["strict"]), Some(MatchPolicy::Strict));
+    assert_eq!(parse_match_header(&["lenient"]), Some(MatchPolicy::Lenient));
+    for bad in [
+        &[][..],
+        &["Strict"],
+        &["LENIENT"],
+        &[""],
+        &["strict,lenient"],
+        &["strict", "lenient"],
+        &["strict", "strict"],
+    ] {
+        assert_eq!(parse_match_header(bad), None, "{bad:?}");
+    }
+}

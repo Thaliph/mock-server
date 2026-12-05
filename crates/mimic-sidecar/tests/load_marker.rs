@@ -384,6 +384,7 @@ impl Rig {
                 mode: Ok(mode),
                 factor: None,
                 tcp: None,
+                matching: None,
             })
             .await;
     }

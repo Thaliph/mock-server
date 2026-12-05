@@ -24,7 +24,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use mimic_core::Mode;
 use mimic_core::discovery::redact::{self, Redactor};
-use mimic_core::mock::{self, MatchPolicy, Miss, Random, SharedBody, TcpPolicy};
+use mimic_core::mock::{self, Miss, Random, SharedBody, TcpPolicy};
 use mimic_core::proxy::authority::{normalise_authority, target_authority};
 use mimic_core::proxy::http1::CAPTURE_BODY_LIMIT;
 use mimic_core::proxy::tls::Exclusions;
@@ -1123,8 +1123,8 @@ impl Conn {
                 Vec::new(),
             );
         };
-        // `lenient` until the sidecar applies the policy of the pull answers (#607, step 3).
-        match index.lookup(&inner.redactor, &request, MatchPolicy::Lenient) {
+        let policy = inner.snapshot.mode().matching();
+        match index.lookup(&inner.redactor, &request, policy) {
             Ok(hit) => {
                 let factor = inner.snapshot.mode().factor();
                 let delay = mock::draw(hit.latency, factor, &mut ThreadRandom);
