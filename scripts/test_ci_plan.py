@@ -33,6 +33,8 @@ GATES = [
     "gate_security",
     "gate_cooldown",
     "gate_vendored_ui",
+    "gate_hooks",
+    "gate_docs",
     "gate_chart",
     "gate_trivy_config",
     "gate_image",
@@ -61,22 +63,23 @@ def all_on():
 
 
 class Fnd10Classification(unittest.TestCase):
-    def test_fnd_10_docs_only_runs_no_build_scan_or_kind(self):
+    def test_fnd_10_docs_only_runs_docs_only(self):
         r = run(["docs/wiki/Home.md", "README.md", "CHANGELOG.md", "SECURITY.md"])
         self.assertFalse(r["full"])
-        self.assertTrue(on(r, "chart", "vendored_ui"))
-        for gate in ("gate_image", "gate_e2e", "gate_e2e_load", "gate_lint", "gate_test"):
+        self.assertTrue(on(r, "docs"))
+        for gate in ("gate_chart", "gate_vendored_ui", "gate_hooks", "gate_image", "gate_e2e", "gate_e2e_load", "gate_lint", "gate_test"):
             self.assertFalse(r[gate], gate)
 
-    def test_fnd_10_spec_only_runs_the_dashboard_chart_and_rust_checks(self):
+    def test_fnd_10_spec_only_runs_the_dashboard_chart_docs_and_rust_checks(self):
         # check-dashboards.py and its test read section 9 of docs/SPEC.md; the Rust tests of
         # mon_05 and mon_06 include it at compile time, so the rust gates run too.
         r = run(["docs/SPEC.md"])
         self.assertFalse(r["full"])
         self.assertTrue(r["spec"] and r["docs"] and r["rust"])
         self.assertTrue(
-            on(r, "lint", "test", "codeql_rust", "security", "cooldown", "vendored_ui", "chart")
+            on(r, "lint", "test", "codeql_rust", "security", "cooldown", "docs", "chart")
         )
+        self.assertFalse(r["gate_vendored_ui"])
         self.assertFalse(r["gate_image"])
         self.assertFalse(r["gate_e2e"])
 
@@ -85,22 +88,38 @@ class Fnd10Classification(unittest.TestCase):
         r = run(["deploy/helm/mimic/templates/crd.yaml"])
         self.assertFalse(r["full"])
         self.assertTrue(r["rust"] and r["chart"])
-        self.assertTrue(r["gate_test"] and r["gate_lint"] and r["gate_chart"])
+        self.assertTrue(r["gate_test"] and r["gate_lint"] and r["gate_chart"] and r["gate_docs"])
         self.assertFalse(r["gate_codeql_actions"])
 
-    def test_fnd_10_docs_read_by_check_release_open_the_chart_gate(self):
-        # scripts/check-release.sh (the chart job) reads SECURITY.md and docs/wiki; CHANGELOG.md is
-        # read by release-gates.sh and README.md by neither. The chart gate covers every doc, so
-        # each of these alone runs that job.
-        for path in ("SECURITY.md", "README.md", "CHANGELOG.md", "docs/wiki/Install.md"):
+    def test_fnd_10_chart_doc_files_open_docs_and_chart_only(self):
+        for path in ("docs/wiki/Install.md", "docs/wiki/Operations.md"):
             with self.subTest(path=path):
                 r = run([path])
                 self.assertFalse(r["full"])
-                self.assertTrue(r["gate_chart"])
+                self.assertFalse(r["chart"])
+                self.assertTrue(r["docs"])
+                self.assertTrue(on(r, "docs", "chart"))
+
+    def test_fnd_10_release_and_doc_scripts_open_docs_only(self):
+        for path in (
+            "SECURITY.md",
+            "README.md",
+            "CHANGELOG.md",
+            "scripts/check-release.sh",
+            "scripts/release-notes.py",
+            "scripts/test_release_notes.py",
+            "scripts/publish-wiki.sh",
+        ):
+            with self.subTest(path=path):
+                r = run([path])
+                self.assertFalse(r["full"])
+                self.assertTrue(r["docs"])
+                self.assertTrue(on(r, "docs"))
+                self.assertFalse(r["gate_chart"])
                 self.assertFalse(r["gate_lint"])
 
-    def test_thm_03_threat_model_and_its_check_open_the_chart_gate(self):
-        # scripts/check-threat-model.sh and its self-test run in the chart job, which reads the model and SPEC.md.
+    def test_thm_03_threat_model_and_its_check_open_the_docs_gate(self):
+        # scripts/check-threat-model.sh and its self-test run in the docs job, which reads the model and SPEC.md.
         for path in (
             "docs/security/THREAT_MODEL.md",
             "scripts/check-threat-model.sh",
@@ -110,9 +129,73 @@ class Fnd10Classification(unittest.TestCase):
                 r = run([path])
                 self.assertFalse(r["full"])
                 self.assertTrue(r["docs"])
-                self.assertTrue(r["gate_chart"])
+                self.assertTrue(on(r, "docs"))
+                self.assertFalse(r["gate_chart"])
                 self.assertFalse(r["gate_lint"])
                 self.assertFalse(r["gate_image"])
+
+    def test_fnd_10_tooling_only_opens_hooks_only(self):
+        for path in (
+            ".claude/settings.json",
+            ".claude/agents/ops.md",
+            ".claude/hooks/guard-bash.sh",
+            ".agents/agents/ops.md",
+            ".agents/skills/deliver-feature/SKILL.md",
+            "scripts/lib/guard-command.sh",
+        ):
+            with self.subTest(path=path):
+                r = run([path])
+                self.assertFalse(r["full"])
+                self.assertTrue(r["tooling"])
+                self.assertFalse(r["docs"])
+                self.assertTrue(on(r, "hooks"))
+
+    def test_fnd_10_trivyignore_opens_image_and_trivy_config_only(self):
+        r = run([".trivyignore.yaml"])
+        self.assertFalse(r["full"])
+        self.assertTrue(r["trivy"])
+        self.assertTrue(on(r, "image", "trivy_config"))
+        self.assertFalse(r["gate_chart"])
+        self.assertFalse(r["gate_e2e"])
+        self.assertFalse(r["gate_e2e_load"])
+
+    def test_fnd_10_workflow_scan_files_open_security_and_codeql_actions_only(self):
+        for path in (".github/dependabot.yml", ".github/workflows/scorecard.yml"):
+            with self.subTest(path=path):
+                r = run([path])
+                self.assertFalse(r["full"])
+                self.assertFalse(r["workflows"])
+                self.assertFalse(r["other"])
+                self.assertTrue(on(r, "security", "codeql_actions"))
+
+    def test_fnd_10_vendored_ui_scripts_open_vendored_ui_only(self):
+        for path in ("scripts/vendor-swagger-ui.py", "scripts/test_vendor_swagger_ui.py"):
+            with self.subTest(path=path):
+                r = run([path])
+                self.assertFalse(r["full"])
+                self.assertFalse(r["other"])
+                self.assertTrue(on(r, "vendored_ui"))
+
+    def test_fnd_10_vendored_ui_dir_opens_vendored_ui_with_rust_and_image(self):
+        r = run(["crates/mimic-controller/ui/package.json"])
+        self.assertFalse(r["full"])
+        self.assertTrue(r["rust"] and r["image"])
+        self.assertTrue(
+            on(
+                r,
+                "lint",
+                "test",
+                "codeql_rust",
+                "security",
+                "cooldown",
+                "vendored_ui",
+                "chart",
+                "trivy_config",
+                "image",
+                "e2e",
+                "e2e_load",
+            )
+        )
 
     def test_fnd_10_include_targets_outside_their_crate_are_rust(self):
         # A Rust test that includes a file of another directory (include_str!, include_bytes!,
@@ -141,7 +224,7 @@ class Fnd10Classification(unittest.TestCase):
         # e2e deploys the chart with the images, so a chart change needs both.
         r = run(["deploy/helm/mimic/values.yaml"])
         self.assertFalse(r["full"])
-        self.assertTrue(on(r, "chart", "vendored_ui", "trivy_config", "image", "e2e", "e2e_load", "e2e_autoscaling"))
+        self.assertTrue(on(r, "docs", "chart", "trivy_config", "image", "e2e", "e2e_load", "e2e_autoscaling"))
         self.assertFalse(r["gate_lint"])
         self.assertFalse(r["gate_test"])
         self.assertFalse(r["gate_security"])
@@ -158,7 +241,6 @@ class Fnd10Classification(unittest.TestCase):
                 "codeql_rust",
                 "security",
                 "cooldown",
-                "vendored_ui",
                 "chart",
                 "trivy_config",
                 "image",
@@ -167,6 +249,7 @@ class Fnd10Classification(unittest.TestCase):
             )
         )
         self.assertFalse(r["gate_codeql_actions"])
+        self.assertFalse(r["gate_vendored_ui"])
         self.assertFalse(r["gate_fuzz_http1"])
         self.assertFalse(r["gate_fuzz_discovery"])
 
@@ -177,7 +260,7 @@ class Fnd10Classification(unittest.TestCase):
     def test_fnd_10_cargo_toml_also_runs_the_release_version_check(self):
         # check-release.sh compares the workspace version with the chart.
         r = run(["Cargo.toml"])
-        self.assertTrue(r["gate_chart"])
+        self.assertTrue(r["gate_chart"] and r["gate_docs"])
 
     def test_fnd_10_workflow_change_runs_everything(self):
         r = run([".github/workflows/ci.yml"])
@@ -253,8 +336,17 @@ class Fnd10Classification(unittest.TestCase):
         self.assertTrue(r["gate_lint"] and r["gate_image"] and r["gate_chart"])
         self.assertFalse(r["gate_codeql_actions"])
 
-    def test_fnd_10_push_schedule_and_dispatch_run_everything(self):
-        for event in ("push", "schedule", "workflow_dispatch", "something_new"):
+    def test_fnd_10_push_with_paths_is_path_gated_and_empty_push_runs_everything(self):
+        r = run(["docs/wiki/Home.md"], event="push")
+        self.assertFalse(r["full"])
+        self.assertTrue(on(r, "docs"))
+
+        r_empty = run([], event="push")
+        self.assertTrue(r_empty["full"])
+        self.assertEqual(all_on(), {g for g in GATES if r_empty[g]})
+
+    def test_fnd_10_schedule_and_dispatch_run_everything(self):
+        for event in ("schedule", "workflow_dispatch", "something_new"):
             with self.subTest(event=event):
                 r = run(["docs/wiki/Home.md"], event=event)
                 self.assertTrue(r["full"])
@@ -267,11 +359,12 @@ class Fnd10Classification(unittest.TestCase):
 
     def test_fnd_10_every_category_and_gate_is_reported(self):
         r = run(["docs/wiki/Home.md"])
-        for key in ("rust", "image", "chart", "e2e", "workflows", "docs", "spec", "other", "full"):
+        for key in ("rust", "image", "chart", "e2e", "workflows", "tooling", "docs", "spec", "trivy", "other", "full"):
             self.assertIn(key, r)
         for gate in GATES:
             self.assertIn(gate, r)
             self.assertIsInstance(r[gate], bool)
+        self.assertEqual({k for k in r if k.startswith("gate_")}, set(GATES))
 
 
 class Adm70Gate(unittest.TestCase):
@@ -346,7 +439,8 @@ class Fnd10Cli(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         lines = dict(line.split("=", 1) for line in proc.stdout.splitlines() if line)
         self.assertEqual(lines["gate_lint"], "false")
-        self.assertEqual(lines["gate_chart"], "true")
+        self.assertEqual(lines["gate_docs"], "true")
+        self.assertEqual(lines["gate_chart"], "false")
         self.assertEqual(lines["full"], "false")
 
     def test_fnd_10_cli_empty_list_runs_everything(self):
@@ -359,10 +453,33 @@ class Fnd10Cli(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, "")
 
+    def test_fnd_10_cli_push_with_changed_is_path_gated(self):
+        proc = self.run_cli("--event", "push", paths=["docs/wiki/Home.md"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = dict(line.split("=", 1) for line in proc.stdout.splitlines() if line)
+        self.assertEqual(lines["full"], "false")
+        self.assertEqual(lines["gate_docs"], "true")
+        self.assertEqual(lines["gate_lint"], "false")
+
+    def test_fnd_10_cli_push_empty_list_runs_everything(self):
+        proc = self.run_cli("--event", "push", paths=[])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("full=true", proc.stdout.splitlines())
+        self.assertIn("gate_lint=true", proc.stdout.splitlines())
+
     def test_fnd_10_cli_push_needs_no_list(self):
         proc = self.run_cli("--event", "push")
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("full=true", proc.stdout.splitlines())
         self.assertIn("gate_lint=true", proc.stdout.splitlines())
+
+
+def job_block(text, name):
+    """Return the YAML block of one job in ci.yml."""
+    m = re.search(rf"(?m)^  {re.escape(name)}:\n(.*?)(?=\n  [a-zA-Z0-9_-]+:\n|\Z)", text, re.S)
+    if not m:
+        raise AssertionError(f"job {name!r} not found in ci.yml")
+    return m.group(0)
 
 
 class Fnd10Workflow(unittest.TestCase):
@@ -374,9 +491,59 @@ class Fnd10Workflow(unittest.TestCase):
 
     def test_fnd_10_ci_ok_reads_every_gated_job(self):
         text = CI_YML.read_text(encoding="utf-8")
-        ci_ok = text[text.index("\n  ci-ok:") :]
+        ci_ok = job_block(text, "ci-ok")
         for gate in GATES:
             self.assertIn(f"needs.changes.outputs.{gate}", ci_ok, gate)
+        for job in ("hooks", "docs"):
+            self.assertIn(f"check {job} ", ci_ok)
+
+    def test_fnd_10_heavy_jobs_wait_for_lint(self):
+        text = CI_YML.read_text(encoding="utf-8")
+        for job, gate in (
+            ("test", "gate_test"),
+            ("image", "gate_image"),
+            ("codeql-rust", "gate_codeql_rust"),
+            ("fuzz", "gate_fuzz_http1"),
+            ("fuzz-discovery", "gate_fuzz_discovery"),
+        ):
+            with self.subTest(job=job):
+                block = job_block(text, job)
+                self.assertIn("needs: [changes, lint]", block)
+                self.assertIn("!failure() && !cancelled()", block)
+                self.assertIn(f"needs.changes.outputs.{gate} == 'true'", block)
+
+    def test_fnd_10_matrices_set_fail_fast_true(self):
+        text = CI_YML.read_text(encoding="utf-8")
+        for job in ("e2e", "e2e-load", "fuzz", "fuzz-discovery"):
+            with self.subTest(job=job):
+                block = job_block(text, job)
+                self.assertIn("fail-fast: true", block)
+                self.assertNotIn("fail-fast: false", block)
+
+    def test_fnd_10_job_step_placements(self):
+        text = CI_YML.read_text(encoding="utf-8")
+        hooks = job_block(text, "hooks")
+        self.assertIn(".claude/hooks/test_guard_bash.sh", hooks)
+        self.assertIn(".claude/settings.json", hooks)
+        self.assertIn(".agents/hooks/test_guard_*.sh", hooks)
+        self.assertIn(".agents/*.json", hooks)
+
+        docs = job_block(text, "docs")
+        for script in ("check-release.sh", "test_check_threat_model.sh", "check-threat-model.sh", "test_release_notes.py"):
+            self.assertIn(script, docs)
+
+        chart = job_block(text, "chart")
+        for moved in ("check-release.sh", "test_check_threat_model.sh", "check-threat-model.sh"):
+            self.assertNotIn(moved, chart)
+
+        cooldown = job_block(text, "cooldown")
+        self.assertIn("test_check_cooldown.py", cooldown)
+
+        vendored_ui = job_block(text, "vendored-ui")
+        self.assertIn("test_vendor_swagger_ui.py", vendored_ui)
+        self.assertIn("vendor-swagger-ui.py --check", vendored_ui)
+        for moved in ("test_check_cooldown.py", "test_check_dashboards.py", "test_release_notes.py"):
+            self.assertNotIn(moved, vendored_ui)
 
 
 if __name__ == "__main__":
