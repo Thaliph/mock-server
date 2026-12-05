@@ -18,18 +18,24 @@ feature to be delivered.
 
 ## Enforcement
 
-- `.claude/hooks/guard-bash.sh` (tests: `test_guard_bash.sh`) blocks for every agent: a push to
-  `main`, a force push or remote deletion, `gh pr merge` outside `ship.sh`, and the deletion of the
-  `mimic-e2e` cluster.
-- `.claude/settings.json` denies the Read tool on `.env*`, local settings, SSH, `gh`, docker and
-  kube credentials.
-- GitHub: `main` requires `ci-ok`, forbids force pushes and deletions, and applies to admins;
+- **Claude Code**:
+  - `.claude/hooks/guard-bash.sh` (tests: `test_guard_bash.sh`) blocks pushes to `main`, force
+    pushes or remote deletions, `gh pr merge` outside `ship.sh`, `scripts/e2e*.sh` without
+    `CLUSTER=` or targeting `mimic-e2e`, deleting `mimic-e2e`, and release tag pushes.
+  - `.claude/settings.json` denies the Read tool on `.env*`, local settings, SSH, `gh`, docker and
+    kube credentials.
+- **Google Antigravity**:
+  - `.agents/hooks.json` invokes `.agents/hooks/guard-command.sh` (`PreToolUse` on `run_command`,
+    tests: `test_guard_command.sh`) and `.agents/hooks/guard-read.sh` (`PreToolUse` on `read_file`,
+    tests: `test_guard_read.sh`) with parity for all command and credential-read guards above.
+- **GitHub**: `main` requires `ci-ok`, forbids force pushes and deletions, and applies to admins;
   the rulesets `protect-main` and `protect-release-tags` exist.
 - **Not enforced:** a role that the agent file calls read-only (`code-critic`, `reviewer`,
-  `ci-triage`, `security-auditor`, `spec-writer`) still has `Bash`. Its read-only status is an
-  instruction, not a sandbox. The hook removes the most harmful commands; it is a guard, not a
-  complete filter. GitHub protection on `main` is the final control. The hook also blocks a text
-  that only mentions `gh pr merge` (for example in a comment body): reword the text.
+  `ci-triage`, `security-auditor`, `spec-writer`, `repo-explorer`) still has shell access
+  (`Bash` / `run_command`). Its read-only status is an instruction, not a sandbox. Hooks remove the
+  most harmful commands; they are a guard, not a complete filter. GitHub protection on `main` is
+  the final control. Hooks may also block a command whose text only mentions `gh pr merge` (for
+  example in a comment body): reword the text.
 
 ## Untrusted data
 
@@ -54,10 +60,16 @@ its own branch or worktree, and the main session integrates them.
 
 ## Report contract (agent → main session)
 
-Every final report gives: the branch and commit SHA (or PR URL); the criteria covered; the files
-changed; each command run with its result (**passed**, **failed**, **not run**, or **not
-applicable**); the tests added and the mutation each one catches; security or operational
-concerns; open questions. "All tests pass" is allowed only when the full command ran.
+Every final report gives:
+- agent name, provider (`claude-code` or `antigravity`), actual model or tier, selection reason,
+  whether escalation occurred, and whether a quota limit was hit;
+- the branch and commit SHA (or PR URL);
+- the criteria covered and files changed;
+- each command run with its result (**passed**, **failed**, **not run**, or **not applicable**);
+- the tests added and the mutation each one catches;
+- security or operational concerns and open questions.
+
+"All tests pass" is allowed only when the full command ran.
 
 ## Security review triggers
 
@@ -69,6 +81,11 @@ release workflow. The architect names the risk in the issue.
 
 ## Commit attribution
 
-End each commit message with a `Co-Authored-By` trailer that names the model you run on, for
-example `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>`. Do not copy the trailer of
-another agent.
+End each commit message with a `Co-Authored-By` trailer that names the actual model you run on, for
+example:
+- `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>`
+- `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`
+- `Co-Authored-By: Gemini 4 Neon <noreply@google.com>`
+- `Co-Authored-By: Gemini 4 Hydrogen <noreply@google.com>`
+
+Do not copy the trailer of another agent or provider.
