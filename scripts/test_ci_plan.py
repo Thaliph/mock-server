@@ -364,6 +364,7 @@ class Fnd10Classification(unittest.TestCase):
         for gate in GATES:
             self.assertIn(gate, r)
             self.assertIsInstance(r[gate], bool)
+        self.assertEqual({k for k in r if k.startswith("gate_")}, set(GATES))
 
 
 class Adm70Gate(unittest.TestCase):
@@ -494,7 +495,7 @@ class Fnd10Workflow(unittest.TestCase):
         for gate in GATES:
             self.assertIn(f"needs.changes.outputs.{gate}", ci_ok, gate)
         for job in ("hooks", "docs"):
-            self.assertIn(job, ci_ok)
+            self.assertIn(f"check {job} ", ci_ok)
 
     def test_fnd_10_heavy_jobs_wait_for_lint(self):
         text = CI_YML.read_text(encoding="utf-8")
@@ -508,8 +509,7 @@ class Fnd10Workflow(unittest.TestCase):
             with self.subTest(job=job):
                 block = job_block(text, job)
                 self.assertIn("needs: [changes, lint]", block)
-                if job != "test":
-                    self.assertIn("!failure() && !cancelled()", block)
+                self.assertIn("!failure() && !cancelled()", block)
                 self.assertIn(f"needs.changes.outputs.{gate} == 'true'", block)
 
     def test_fnd_10_matrices_set_fail_fast_true(self):

@@ -116,7 +116,6 @@ GATES = {
     "codeql_actions": ("workflows",),
     "security": ("rust", "workflows"),
     "cooldown": ("rust",),
-    "vendored_ui": (),
     "hooks": ("tooling",),
     "docs": ("docs", "spec", "chart"),
     # The chart stage runs before e2e, so it runs whenever the images are built for e2e.
@@ -207,7 +206,6 @@ def is_special_path(path):
         under(path, AUTOSCALING_DIRS, AUTOSCALING_FILES)
         or path in WORKFLOW_SCAN_FILES
         or under(path, VENDORED_UI_DIRS, VENDORED_UI_FILES)
-        or path in CHART_DOC_FILES
     )
 
 
@@ -235,7 +233,7 @@ def classify(event, paths):
     workflow_scan = any(p in WORKFLOW_SCAN_FILES for p in paths)
     result["gate_codeql_actions"] |= workflow_scan
     result["gate_security"] |= workflow_scan
-    result["gate_vendored_ui"] |= full or any(under(p, VENDORED_UI_DIRS, VENDORED_UI_FILES) for p in paths)
+    result["gate_vendored_ui"] = full or any(under(p, VENDORED_UI_DIRS, VENDORED_UI_FILES) for p in paths)
     result["gate_e2e_autoscaling"] = full or any(under(p, AUTOSCALING_DIRS, AUTOSCALING_FILES) for p in paths)
     # The job needs the image and chart stages (its `needs` in ci.yml).
     result["gate_image"] |= result["gate_e2e_autoscaling"]

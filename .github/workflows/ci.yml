@@ -8,7 +8,7 @@ name: ci
 #   lint ──▶ test                (in parallel:)
 #   lint ──▶ image ──▶ e2e        e2e waits for the image and the chart stage, not for the tests
 #   chart ─────────────────────▲   (e2e-load and e2e-autoscaling run with e2e)
-#   lint ──▶ codeql-rust, fuzz, fuzz-discovery
+#   lint ──▶ codeql-rust
 #   hooks, docs, security (cargo deny, zizmor); supply chain (cooldown, vendored-ui, dependency-review, gitleaks, trivy-config, codeql-actions)
 #   lint ──▶ fuzz (a matrix: HTTP/1 codec and held request head, spec PRX-28, ADM-36; its gate is the codec,
 #                 mesh::refusal, mesh::reason, load::answer and load::summary paths)
@@ -133,7 +133,7 @@ jobs:
         run: |
           # A push with no previous tip (first or force push: github.event.before is all zeros, or the
           # commit is no longer in the history) has no base to diff against: nothing to compare, as cooldown.
-          if [[ $EVENT == push ]] && { [[ $BASE =~ ^0+$ ]] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; }; then
+          if [[ $EVENT == push ]] && { [[ -z $BASE || $BASE =~ ^0+$ ]] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null || ! git merge-base --is-ancestor "$BASE" HEAD 2>/dev/null; }; then
             echo "no previous tip on this push ($BASE): nothing to compare"
             exit 0
           fi
@@ -141,7 +141,7 @@ jobs:
 
   test:
     needs: [changes, lint]
-    if: needs.changes.outputs.gate_test == 'true'
+    if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_test == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -283,8 +283,10 @@ jobs:
             push) base=$PUSH_BEFORE ;;
             *) echo "nothing to compare on $EVENT"; exit 0 ;;
           esac
-          if [[ $base =~ ^0+$ ]]; then
-            echo "no previous tip on this push"
+          if [[ -z $base || $base =~ ^0+$ ]] \
+            || ! git cat-file -e "$base^{commit}" 2>/dev/null \
+            || ! git merge-base --is-ancestor "$base" HEAD 2>/dev/null; then
+            echo "no previous tip on this push ($base): nothing to compare"
             exit 0
           fi
           python3 scripts/check-cooldown.py "$base" Cargo.lock fuzz/Cargo.lock crates/mimic-controller/ui/package-lock.json
