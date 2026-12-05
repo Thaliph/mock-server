@@ -1446,7 +1446,7 @@ pub(crate) mod tests {
                 text.contains(
                     r#"mimic_webhook_admissions_total{result="skipped",reason="name-conflict"} 1"#
                 ),
-                "{text}"
+                "missing skipped name-conflict counter"
             );
             assert!(
                 !String::from_utf8(capture.0.lock().unwrap().clone())
