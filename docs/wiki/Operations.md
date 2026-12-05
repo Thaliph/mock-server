@@ -183,6 +183,9 @@ Pushes go every 30 s per pod, so controller load grows with pods, not traffic.
   kubectl -n mimic-system exec mimic-valkey-0 -c valkey -- valkey-cli ROLE
   ```
 
+  To upgrade an existing release from a single Valkey to Valkey HA, see
+  [Upgrade from single Valkey to Valkey HA](#upgrade-from-single-valkey-to-valkey-ha).
+
 - **`noeviction`.** Valkey runs with `maxmemory` at 75 % of its limit and `maxmemory-policy noeviction`.
   When full it refuses writes: pushes get `503` and sidecars keep merging locally within their bounds,
   rather than evicting part of a deployment. Free space by letting data expire, resetting keys, or
@@ -461,3 +464,29 @@ that dies without `SIGTERM` loses its unshipped report: at most one push interva
 
 See [Install](Install#upgrade). A rolling update of an app pushes into the same key; the data of old
 pods stays merged.
+
+### Upgrade from single Valkey to Valkey HA
+
+Kubernetes does not allow an in-place change of `spec.serviceName` or `spec.podManagementPolicy` on a
+`StatefulSet`. The chart stops an upgrade from a single Valkey to `valkey.ha.enabled=true` until you
+delete the old `StatefulSet` once.
+
+> **Warning: do this step in a quiet window.** While Valkey restarts, sidecar pushes get `503`. A new
+> pod in `mock` has no egress set until Valkey answers, so its HTTP requests get `599`. Injection
+> continues while Valkey restarts.
+
+1. Delete the single Valkey `StatefulSet`, and keep its pod and its PVC `data-<release>-valkey-0`:
+
+   ```bash
+   kubectl -n <namespace> delete statefulset <release>-valkey --cascade=orphan
+   ```
+
+2. Run `helm upgrade` with `valkey.ha.enabled=true`:
+
+   ```bash
+   helm upgrade <release> <chart> -n <namespace> --reuse-values --set valkey.ha.enabled=true
+   ```
+
+   Helm creates the new `StatefulSet`, the headless `Service`, and the `PodDisruptionBudget`.
+   Kubernetes keeps and reuses the existing PVC `data-<release>-valkey-0` for pod `0`. Then
+   Kubernetes starts pods `1` and `2`, and they replicate from pod `0`.

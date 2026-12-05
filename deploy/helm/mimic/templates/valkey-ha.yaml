@@ -7,6 +7,14 @@
 */ -}}
 {{- $name := printf "%s-valkey" .Release.Name }}
 {{- $headless := printf "%s-valkey-headless" .Release.Name }}
+{{- $existing := lookup "apps/v1" "StatefulSet" .Release.Namespace $name }}
+{{- if $existing }}
+{{- if $existing.spec }}
+{{- if or (ne (default "" $existing.spec.serviceName) $headless) (ne (default "" $existing.spec.podManagementPolicy) "Parallel") }}
+{{- fail (printf "upgrading %s from single Valkey to valkey.ha.enabled=true cannot change StatefulSet spec.serviceName or spec.podManagementPolicy in place; run `kubectl -n %s delete statefulset %s --cascade=orphan` once and rerun helm upgrade (the PVC data-%s-0 is reused)" $name .Release.Namespace $name $name) }}
+{{- end }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
