@@ -27,11 +27,16 @@ Verified via `agy models`, `agy usage`, and official Antigravity documentation o
 
 - **Custom sub-agent `.agents/agents/<name>/agent.md` YAML frontmatter**: The `model` field accepts **tiers
   only** (`pro`, `flash`, `inherit`). Exact model IDs (such as `gemini-4-neon-high` or
-  `claude-opus-5-5-high`) are **not** supported in YAML frontmatter.
-- **`invoke_subagent` tool call**: Accepts `Model` enum values `pro`, `flash`, `flash_lite`, and
-  `inherit` — allowing the coordinator to override a sub-agent's default tier per invocation (for
-  example, escalating `rust-dev` or `reviewer` from `flash` to `pro`, or lowering `ci-triage` to
-  `flash_lite`).
+  `claude-opus-5-5-high`) are **not** supported in YAML frontmatter. Keep `.agents/agents/<name>/agent.md`
+  `pro`/`flash` tiers intact as the supported sub-agent schema.
+- **`invoke_subagent` runtime tier mapping (verified in `agy 1.5.25` transcripts)**:
+  - `pro` maps to `gemini-4-hydrogen-tiered-xhigh` and `flash` maps to `gemini-4-hydrogen-tiered-high`.
+  - Frontmatter `model:` takes precedence over `invoke_subagent(Model=...)` (including `pro`, `flash`,
+    `flash_lite`, `inherit`).
+  - Therefore, when exact frontier models (`gemini-4-neon-high`, `claude-opus-5-5-high`,
+    `gemini-4-neon-medium`) are required per role, use `/swarm` with explicit `model` pinning per
+    worker, `Orchestrator (Neon)` for the main session, or standalone
+    `agy --agent <name> --model <exact-id>`.
 - **Session level (`agy --model` / `/model`) and Swarm (`swarm` tool `model` argument)**: Accept
   **exact model identifiers or display names** from `agy models`.
 - **Quota pools (`agy usage`)**: Gemini models share one 5-hour/weekly quota pool; Claude and GPT

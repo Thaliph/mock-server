@@ -17,6 +17,7 @@
 6. **Incorrect assumptions**:
    - Initially expected Graphify to live on an unmerged feature branch; actual discovery proved Graphify is a local-only Python venv (`.venv/bin/graphify` v0.9.125) and `graphify-out/` directory excluded in `.git/info/exclude`, built from detached commit `63555ab3` (95 commits behind `origin/main`).
    - Initially placed custom agents at `.agents/agents/<name>.md` with `mainAgent: false`; live `agy agents` verification showed `agy 1.5.25` discovers `<name>/agent.md` and only lists agents with `mainAgent: true`.
+   - Initially expected `invoke_subagent` tier `pro` to route to Gemini Neon and `Model=` to override frontmatter; live `agy 1.5.25` transcript verification showed `pro` maps to `gemini-4-hydrogen-tiered-xhigh`, `flash` maps to `gemini-4-hydrogen-tiered-high`, and frontmatter `model:` takes precedence over `invoke_subagent(Model=...)` — so exact frontier models require `/swarm` with explicit `model` pinning, `Orchestrator (Neon)`, or standalone `agy --agent <name> --model <exact-id>`.
 7. **Failures occurred** (6-way taxonomy):
    - `[tooling-issue]` `.agents/hooks/guard-command.sh` initially blocked `bash -n scripts/e2e.sh` because its flag-stripping regex stripped `-n`. Fixed and covered by `test_guard_command.sh`.
    - `[tooling-issue]` `.agents/hooks/guard-read.sh` initially missed `~/.ssh/config` because unquoted `${path#~/}` expanded `~` to `$HOME`. Fixed with `${path#\~/}` and covered by `test_guard_read.sh`.
@@ -31,4 +32,4 @@
 
 ## Proposed Follow-Up
 
-- Existing proposals `IMP-003` (backport `#600` fixes to `.claude/hooks/guard-bash.sh`) and `IMP-004` (exclude `crates/mimic-controller/ui/vendor/` from Graphify scans) are logged in `docs/agents/improvements.md` for maintainer review.
+- `IMP-003` (backport `#600` fixes via shared `scripts/lib/guard-command.sh`) was already adopted in PR `#640`. Only `IMP-004` (exclude `crates/mimic-controller/ui/vendor/` from Graphify scans) remains proposed in `docs/agents/improvements.md` for maintainer review.
