@@ -191,10 +191,11 @@ cleanup() {
   [[ -z ${CHROME:-} ]] || docker rm -f "$CHROME" >/dev/null 2>&1 || true
   [[ -z $WORK ]] || rm -rf "$WORK"
   [[ $KEEP_CLUSTER == 1 ]] || kind delete cluster --name "$CLUSTER"
-  [[ -z ${E2E_KUBECONFIG:-} ]] || rm -f "$E2E_KUBECONFIG"
+  e2e_kubeconfig_cleanup
 }
 trap cleanup EXIT
 
+bash scripts/e2e/test_lib.sh >/dev/null
 e2e_cluster_up
 server=$(kubectl version -o json | sed -n 's/.*"gitVersion": "v\([0-9]*\.[0-9]*\).*/\1/p' | tail -1)
 log "kubernetes $server"

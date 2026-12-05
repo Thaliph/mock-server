@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Offline unit tests for scripts/e2e/lib.sh kubeconfig isolation (#634).
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+FAKE_HOME="$TMP/home"
+BIN_DIR="$TMP/bin"
+mkdir -p "$FAKE_HOME/.kube" "$BIN_DIR"
+
+cat > "$FAKE_HOME/.kube/config" <<'YAML'
+apiVersion: v1
+kind: Config
+current-context: other-cluster
+contexts:
+  - name: other-cluster
+    context: {cluster: other-cluster, user: other-user}
+YAML
+
+cat > "$BIN_DIR/kind" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  get)
+    case "${2:-}" in
+      clusters)
+        if [[ ${STUB_NO_CLUSTERS:-0} != 1 ]]; then
+          echo "${CLUSTER:-mimic-e2e2}"
+        fi
+        ;;
+      kubeconfig)
+        name=""
+        if [[ ${3:-} == --name ]]; then
+          name=${4:-}
+        fi
+        cat <<YAML
+apiVersion: v1
+kind: Config
+current-context: kind-$name
+contexts:
+  - name: kind-$name
+    context: {cluster: kind-$name, user: kind-$name}
+YAML
+        ;;
+    esac
+    ;;
+  create)
+    [[ -n ${KUBECONFIG:-} ]] || { echo "FAIL kind create called without KUBECONFIG" >&2; exit 1; }
+    [[ $KUBECONFIG != "$HOME/.kube/config" ]] || { echo "FAIL kind create called with shared ~/.kube/config" >&2; exit 1; }
+    [[ $(stat -c %a "$KUBECONFIG") == 600 ]] || { echo "FAIL kind create KUBECONFIG mode is not 600" >&2; exit 1; }
+    touch "$TMP/kind_create_called"
+    exit 0
+    ;;
+esac
+SH
+
+cat > "$BIN_DIR/kubectl" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ ${1:-} == config && ${2:-} == use-context ]]; then
+  echo "kubectl config use-context must not be called" >&2
+  exit 99
+fi
+if [[ ${1:-} == config && ${2:-} == current-context ]]; then
+  cfg=${KUBECONFIG:-$HOME/.kube/config}
+  sed -n 's/^current-context:[[:space:]]*//p' "$cfg" | head -n 1
+  exit 0
+fi
+exit 0
+SH
+
+chmod +x "$BIN_DIR/kind" "$BIN_DIR/kubectl"
+
+export HOME="$FAKE_HOME"
+export PATH="$BIN_DIR:$PATH"
+unset KUBECONFIG || true
+CLUSTER=mimic-e2e2
+log() { :; }
+
+# shellcheck source=scripts/e2e/lib.sh
+source "$ROOT/scripts/e2e/lib.sh"
+
+# 1. e2e_cluster_up creates an isolated 0600 kubeconfig without calling kubectl config use-context.
+e2e_cluster_up
+
+[[ -n ${KUBECONFIG:-} ]] || { echo "FAIL KUBECONFIG is empty" >&2; exit 1; }
+[[ -n ${E2E_KUBECONFIG:-} ]] || { echo "FAIL E2E_KUBECONFIG is empty" >&2; exit 1; }
+[[ $KUBECONFIG == "$E2E_KUBECONFIG" ]] || { echo "FAIL KUBECONFIG != E2E_KUBECONFIG" >&2; exit 1; }
+[[ $KUBECONFIG != "$FAKE_HOME/.kube/config" ]] || { echo "FAIL KUBECONFIG points to shared ~/.kube/config" >&2; exit 1; }
+
+mode=$(stat -c %a "$E2E_KUBECONFIG")
+[[ $mode == 600 ]] || { echo "FAIL kubeconfig mode is $mode, expected 600" >&2; exit 1; }
+
+grep -qx "current-context: kind-mimic-e2e2" "$E2E_KUBECONFIG" || { echo "FAIL missing kind-mimic-e2e2 context" >&2; exit 1; }
+if grep -q "other-cluster" "$E2E_KUBECONFIG"; then
+  echo "FAIL shared context leaked into E2E_KUBECONFIG" >&2
+  exit 1
+fi
+e2e_on_cluster || { echo "FAIL e2e_on_cluster returned non-zero" >&2; exit 1; }
+
+# 2. Mutating ~/.kube/config afterwards has zero effect on KUBECONFIG or current-context.
+sed -i 's/other-cluster/prod-cluster/g' "$FAKE_HOME/.kube/config"
+[[ $(kubectl config current-context) == "kind-mimic-e2e2" ]] || { echo "FAIL current-context changed after ~/.kube/config mutation" >&2; exit 1; }
+e2e_on_cluster || { echo "FAIL e2e_on_cluster failed after ~/.kube/config mutation" >&2; exit 1; }
+
+# 3. e2e_kubeconfig_cleanup removes the temporary kubeconfig file.
+saved_cfg=$E2E_KUBECONFIG
+e2e_kubeconfig_cleanup
+[[ ! -e $saved_cfg ]] || { echo "FAIL e2e_kubeconfig_cleanup did not remove $saved_cfg" >&2; exit 1; }
+
+# 4. When the cluster does not exist yet, kind create runs with KUBECONFIG already set to a 0600 private file.
+unset E2E_KUBECONFIG KUBECONFIG
+STUB_NO_CLUSTERS=1 TMP="$TMP" e2e_cluster_up
+[[ -f $TMP/kind_create_called ]] || { echo "FAIL kind create was not called" >&2; exit 1; }
+grep -qx "current-context: prod-cluster" "$FAKE_HOME/.kube/config" || { echo "FAIL kind create mutated ~/.kube/config" >&2; exit 1; }
+e2e_kubeconfig_cleanup
+
+echo "test_lib: all kubeconfig isolation checks passed"
