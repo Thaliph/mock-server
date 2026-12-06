@@ -84,3 +84,81 @@ wait_for() {
     sleep 2
   done
 }
+
+# e2e_image_digest <tag>: prints the sha256 manifest digest that the kind node's containerd holds for <tag>.
+e2e_image_digest() {
+  local digest
+  digest=$(docker exec "$CLUSTER-control-plane" crictl images --digests -o json \
+    | jq -r --arg tag "$1" '.images[] | select(.repoTags | index($tag)) | .repoDigests[]' \
+    | sed -n 's/.*@\(sha256:[0-9a-f]\{64\}\)$/\1/p' \
+    | head -n 1)
+  if [[ -z $digest ]]; then
+    digest=$(docker exec "$CLUSTER-control-plane" ctr -n k8s.io images ls \
+      | awk -v ref="$1" '$1 == ref { print $3; exit }')
+  fi
+  printf '%s\n' "$digest"
+}
+
+# e2e_helm_install <release> <ns> <image> <init_image> [extra...]: installs or upgrades the mimic chart with local images.
+e2e_helm_install() {
+  local release=$1 ns=$2 image=$3 init_image=$4
+  shift 4
+  local repo=${image%:*} tag=${image##*:} init_repo=${init_image%:*} init_tag=${init_image##*:}
+  helm upgrade --install "$release" deploy/helm/mimic -n "$ns" \
+    --set image.repository="$repo" --set image.tag="$tag" --set image.pullPolicy=Never \
+    --set inject.initImage.repository="$init_repo" --set inject.initImage.tag="$init_tag" \
+    "$@" --wait --timeout 4m
+}
+
+# e2e_ui_forward <ns> <release> <local_port> [pid_var]: port-forwards controller :8080 and waits for /v1/workloads.
+e2e_ui_forward() {
+  local ns=$1 release=$2 local_port=$3 pid_var=${4:-E2E_UI_PF_PID} pf_pid
+  kubectl -n "$ns" port-forward "svc/$release-controller" "$local_port:8080" >/dev/null 2>&1 &
+  pf_pid=$!
+  printf -v "$pid_var" '%s' "$pf_pid"
+  local i
+  for i in $(seq 30); do
+    if curl -fs "http://127.0.0.1:$local_port/v1/workloads" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  kill "$pf_pid" >/dev/null 2>&1 || true
+  wait "$pf_pid" >/dev/null 2>&1 || true
+  return 1
+}
+
+# e2e_ca_init <work_dir> [ca_name]: generates a self-signed ECDSA CA keypair in <work_dir>.
+e2e_ca_init() {
+  local work_dir=$1 ca_name=${2:-e2e-ca}
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+    -subj "/CN=mimic $ca_name" -keyout "$work_dir/$ca_name.key" -out "$work_dir/$ca_name.crt" 2>/dev/null
+}
+
+# e2e_issue_cert <work_dir> <name> <ca_name> <dns_name>: signs a server certificate for <dns_name> using <ca_name>.
+e2e_issue_cert() {
+  local work_dir=$1 name=$2 ca_name=$3 dns_name=$4
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=$dns_name" \
+    -keyout "$work_dir/$name.key" -out "$work_dir/$name.csr" 2>/dev/null
+  printf 'basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:%s\n' "$dns_name" \
+    > "$work_dir/$name.ext"
+  openssl x509 -req -in "$work_dir/$name.csr" -CA "$work_dir/$ca_name.crt" -CAkey "$work_dir/$ca_name.key" \
+    -CAcreateserial -days 30 -extfile "$work_dir/$name.ext" -out "$work_dir/$name.crt" 2>/dev/null
+}
+
+# e2e_derive_python <work_dir> <tag> [ca_name]: builds a pinned Python image trusting <ca_name>.crt and loads it into $CLUSTER.
+e2e_derive_python() {
+  local work_dir=$1 tag=$2 ca_name=${3:-e2e-ca}
+  local base dir="$work_dir/img-python"
+  base=$(scripts/pinned-image.sh e2e-python)
+  mkdir -p "$dir"
+  cp "$work_dir/$ca_name.crt" "$dir/mimic-e2e-ca.crt"
+  cat > "$dir/Dockerfile" <<DOCKER
+FROM $base
+USER root
+COPY mimic-e2e-ca.crt /usr/local/share/ca-certificates/mimic-e2e.crt
+RUN update-ca-certificates
+DOCKER
+  docker build -q -t "$tag" "$dir" >/dev/null
+  kind load docker-image --name "$CLUSTER" "$tag" >/dev/null
+}
