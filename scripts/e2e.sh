@@ -4420,7 +4420,7 @@ MWC_03_CLEANUP=1
 install --set controller.status.podWindow=30s --set controller.status.interval=5s >/dev/null || fail "mwc_03: helm upgrade failed"
 kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m >/dev/null
 ns_fresh mwc-03 mimic.platform.io/inject=selected pod-security.kubernetes.io/enforce=privileged
-local mwc03_canary mwc03_trans mwc03_rv mwc03_gen mwc03_ctl_log mwc03_status mwc03_verb
+local mwc03_canary mwc03_trans mwc03_rv mwc03_gen mwc03_ctl_log mwc03_status sa="system:serviceaccount:$NS:$RELEASE-controller"
 mwc03_canary="mwc03-canary-$(openssl rand -hex 8)"
 kubectl apply -f - >/dev/null <<YAML
 apiVersion: apps/v1
@@ -4490,12 +4490,11 @@ mwc03_observed() {
 }
 e2e_until mwc_03 30 "status.observedGeneration=$mwc03_gen after spec.mode: discovery" mwc03_observed
 
-[[ $(kubectl auth can-i get deployments/status --as="system:serviceaccount:$NS:$RELEASE-controller" || true) == yes ]] \
-  || fail "mwc_03: controller cannot get deployments/status"
-for mwc03_verb in list watch patch update; do
-  [[ $(kubectl auth can-i "$mwc03_verb" deployments/status --as="system:serviceaccount:$NS:$RELEASE-controller" || true) == no ]] \
-    || fail "mwc_03: controller must not $mwc03_verb deployments/status"
-done
+CAN_ID=mwc_03 can yes "get deployments/status" get deployments.apps --subresource=status -A
+CAN_ID=mwc_03 can no "list deployments/status" list deployments.apps --subresource=status -A
+CAN_ID=mwc_03 can no "watch deployments/status" watch deployments.apps --subresource=status -A
+CAN_ID=mwc_03 can no "patch deployments/status" patch deployments.apps --subresource=status -A
+CAN_ID=mwc_03 can no "update deployments/status" update deployments.apps --subresource=status -A
 
 mwc03_ctl_log=$(kubectl -n "$NS" logs "deploy/$RELEASE-controller" --all-containers --tail=-1 2>/dev/null || true)
 ! found -F "$mwc03_canary" <<<"$mwc03_ctl_log" || fail "mwc_03: canary leaked into controller logs"
