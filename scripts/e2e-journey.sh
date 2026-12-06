@@ -509,6 +509,16 @@ jrn_05() {
     --set loadTest.enabled=true --set image.digest="$digest"
   kubectl -n "$NS" rollout status deploy/"$RELEASE"-controller --timeout=3m >/dev/null
   wait_webhook_ready || fail "jrn_05: controller EndpointSlice not ready after loadTest upgrade"
+  sleep 2
+  kubectl -n jrn-app rollout restart deploy/front >/dev/null
+  kubectl -n jrn-app rollout status deploy/front --timeout=3m >/dev/null || fail "jrn_05: front did not roll out after enabling loadTest"
+  wait_for 120 bash -c '
+    envs=$(kubectl -n jrn-app get pods -l app=front -o json | jq -r "[.items[] | [.spec.initContainers[]? | select(.name == \"mimic-sidecar\") | .env[]? | select(.name == \"MIMIC_LOAD_ENABLED\") | .value][0] // \"none\"] | join(\" \")")
+    [[ -n $envs && $envs != *none* ]]
+  ' || fail "jrn_05: front pods missing MIMIC_LOAD_ENABLED=1 after restart"
+  wait_for 120 bash -c '
+    kubectl -n jrn-app get mimicworkload front -o json | jq -e ".status.mode.mode == \"mock\" and .status.mode.pods == 2 and (.status.mode.otherPods // 0) == 0" >/dev/null
+  ' || fail "jrn_05: front did not re-converge to mock after restart"
 
   u0=$(upstream_count jrn-upstream app=users app)
   p0=$(upstream_count jrn-upstream app=provider provider)
@@ -533,7 +543,11 @@ YAML
       ok=1
       break
     fi
-    [[ $phase != Failed ]] || fail "jrn_05: MimicLoadTest jrn-load Failed"
+    if [[ $phase == Failed ]]; then
+      local msg
+      msg=$(kubectl -n jrn-app get mimicloadtest jrn-load -o jsonpath='{.status.reason}: {.status.message}' 2>/dev/null || true)
+      fail "jrn_05: MimicLoadTest jrn-load Failed ($msg)"
+    fi
     sleep 3
   done
   (( ok )) || fail "jrn_05: MimicLoadTest did not reach Succeeded"
