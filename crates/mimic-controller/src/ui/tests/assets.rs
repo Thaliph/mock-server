@@ -324,3 +324,86 @@ async fn map_02_post_and_get_assets_pin_list_cap_reredact_and_csrf() {
     .await;
     assert_eq!(s507_size, 507);
 }
+
+#[tokio::test]
+async fn map_02_post_assets_acquires_render_slot_before_read_and_serialization() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let store = store_with_cap(&valkey_url(), 8);
+    let ns = unique("map02sem");
+    store
+        .push(&ns, "pay", outbound_push("pay-1", 1, "/v1/items", None))
+        .await
+        .expect("outbound pushed");
+
+    let entered = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(AtomicBool::new(true));
+    let (entered_h, gate_h) = (entered.clone(), gate.clone());
+    let hook: Hook = Arc::new(move || {
+        entered_h.fetch_add(1, Ordering::SeqCst);
+        while gate_h.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let app = router_with_hook(store.clone(), UiMetrics::default(), hook);
+
+    // Fill both render slots (MAX_RENDERS = 2).
+    let t1 = tokio::spawn({
+        let (app, ns) = (app.clone(), ns.clone());
+        async move {
+            send(
+                &app,
+                Method::POST,
+                &format!("/v1/workloads/{ns}/pay/assets"),
+                &[("content-type", "application/json")],
+                Vec::new(),
+            )
+            .await
+            .0
+        }
+    });
+    let t2 = tokio::spawn({
+        let (app, ns) = (app.clone(), ns.clone());
+        async move {
+            send(
+                &app,
+                Method::POST,
+                &format!("/v1/workloads/{ns}/pay/assets"),
+                &[("content-type", "application/json")],
+                Vec::new(),
+            )
+            .await
+            .0
+        }
+    });
+    while entered.load(Ordering::SeqCst) < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // 3rd POST for a different missing deployment cannot enter before a slot is free,
+    // proving the semaphore is acquired BEFORE `stored_report` / `spawn_blocking`.
+    let t3 = tokio::spawn({
+        let (app, ns) = (app.clone(), ns.clone());
+        async move {
+            send(
+                &app,
+                Method::POST,
+                &format!("/v1/workloads/{ns}/absent/assets"),
+                &[("content-type", "application/json")],
+                Vec::new(),
+            )
+            .await
+            .0
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(!t3.is_finished());
+
+    gate.store(false, Ordering::SeqCst);
+    let r1 = t1.await.unwrap();
+    let r2 = t2.await.unwrap();
+    let r3 = t3.await.unwrap();
+    assert!(matches!(r1, 200 | 201));
+    assert!(matches!(r2, 200 | 201));
+    assert_eq!(r3, 404);
+}

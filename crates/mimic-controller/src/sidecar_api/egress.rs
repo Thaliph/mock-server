@@ -110,7 +110,7 @@ impl AsRef<[u8]> for Sent {
     }
 }
 
-type Served = Result<Arc<Projection>, Denied>;
+type Served = Result<Option<Arc<Projection>>, Denied>;
 type Slot = Option<Served>;
 /// Namespace, deployment, format.
 type EntryKey = (String, String, u32);
@@ -590,7 +590,9 @@ impl Job {
                 self.metrics
                     .egress_build_duration
                     .observe(started.elapsed().as_secs_f64());
-                projection.ok_or(denied(UNAVAILABLE, "egress budget spent"))
+                projection
+                    .map(Some)
+                    .ok_or(denied(UNAVAILABLE, "egress budget spent"))
             }
             Err(Built::TooLarge(size)) => {
                 Err(self.too_large(namespace, deployment, size, "projection"))
@@ -608,16 +610,16 @@ impl Job {
         }
     }
 
-    /// Reads and verifies a pinned asset, converting to `format=1` if requested (#611).
-    /// Returns `Ok(None)` when the asset is missing or corrupt (fail-closed) rather than
-    /// caching an empty set under the digest key.
+    /// Reads and verifies a pinned asset on a blocking thread, converting to `format=1` if
+    /// requested (#611). Returns `Ok(None)` when the asset is missing or corrupt (fail-closed)
+    /// rather than caching an empty set under the digest key.
     async fn build_pinned(
         &self,
         namespace: &str,
         deployment: &str,
         format: u32,
         digest: &str,
-    ) -> Result<Option<Arc<Projection>>, Denied> {
+    ) -> Served {
         let _permit = self
             .cache
             .builds
@@ -641,7 +643,7 @@ impl Job {
             .ok_or(denied(UNAVAILABLE, "body budget spent"))?;
         let Some(bytes) = self
             .store
-            .read_asset(namespace, deployment, digest)
+            .read_asset_raw(namespace, deployment, digest)
             .await
             .map_err(read_denied)?
         else {
@@ -658,6 +660,9 @@ impl Job {
             let _share = reservation;
             #[cfg(test)]
             let _running = cache.gate();
+            if sha256_hex(&bytes) != dig {
+                return Err(Built::Unreadable);
+            }
             let Ok(text) = std::str::from_utf8(&bytes) else {
                 return Err(Built::Unreadable);
             };
@@ -665,16 +670,20 @@ impl Job {
                 return Err(Built::Unreadable);
             };
             let body = if format == 1 {
-                let Ok(json) = set.as_format(1).to_json() else {
-                    return Err(Built::Unreadable);
+                let Some(json) = set
+                    .as_format(1)
+                    .to_json_capped(max)
+                    .map_err(|_| Built::Unreadable)?
+                else {
+                    return Err(Built::TooLarge(max.saturating_add(1)));
                 };
-                json.into_bytes()
+                json
             } else {
+                if bytes.len() > max {
+                    return Err(Built::TooLarge(bytes.len()));
+                }
                 bytes
             };
-            if body.len() > max {
-                return Err(Built::TooLarge(body.len()));
-            }
             Ok(cache.admit(&ns, &dep, format, &dig, true, body))
         })
         .await
@@ -909,49 +918,10 @@ impl SidecarApi {
                 caller.bytes = Some(body.len());
                 return Ok(Answered::Missing { etag, body });
             }
-            let job = Job {
-                store: self.store.clone(),
-                budget: self.budget.clone(),
-                cache: self.egress.clone(),
-                metrics: self.metrics.clone(),
-                logged: self.egress_logged.clone(),
-                max_egress: self.max_egress,
-            };
-            let cached = match self
-                .egress
-                .join(namespace, deployment, format, Some(digest), true)
-            {
-                Joined::Cached(projection) => Some(projection),
-                Joined::Wait(mut rx) => match rx.wait_for(Option::is_some).await {
-                    Ok(slot) => match slot
-                        .clone()
-                        .unwrap_or(Err(denied(UNAVAILABLE, "egress build lost")))
-                    {
-                        Ok(projection) => Some(projection),
-                        Err(denied) => return Err(refuse(denied, caller)),
-                    },
-                    Err(_) => return Err(refuse(denied(UNAVAILABLE, "egress build lost"), caller)),
-                },
-                Joined::Lead(_rx, flight) => {
-                    let result = job
-                        .build_pinned(namespace, deployment, format, digest)
-                        .await;
-                    match result {
-                        Ok(Some(projection)) => {
-                            flight.finish(Ok(projection.clone()));
-                            Some(projection)
-                        }
-                        Ok(None) => {
-                            drop(flight);
-                            None
-                        }
-                        Err(denied) => {
-                            flight.finish(Err(denied));
-                            return Err(refuse(denied, caller));
-                        }
-                    }
-                }
-            };
+            let cached = self
+                .pinned_projection(namespace, deployment, format, digest)
+                .await
+                .map_err(|denied| refuse(denied, caller))?;
             if let Some(projection) = cached {
                 caller.bytes = Some(projection.body.len());
                 return Ok(Answered::Set(projection));
@@ -991,12 +961,57 @@ impl SidecarApi {
                 return Ok(Answered::NotModified(current));
             }
         }
-        let projection = self
+        let Some(projection) = self
             .projection(namespace, deployment, format, digest.as_deref())
             .await
-            .map_err(|denied| refuse(denied, caller))?;
+            .map_err(|denied| refuse(denied, caller))?
+        else {
+            return Err(refuse(UNREADABLE.into(), caller));
+        };
         caller.bytes = Some(projection.body.len());
         Ok(Answered::Set(projection))
+    }
+
+    async fn pinned_projection(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        format: u32,
+        digest: &str,
+    ) -> Served {
+        let mut rx = match self
+            .egress
+            .join(namespace, deployment, format, Some(digest), true)
+        {
+            Joined::Cached(projection) => return Ok(Some(projection)),
+            Joined::Wait(rx) => rx,
+            Joined::Lead(rx, flight) => {
+                let job = Job {
+                    store: self.store.clone(),
+                    budget: self.budget.clone(),
+                    cache: self.egress.clone(),
+                    metrics: self.metrics.clone(),
+                    logged: self.egress_logged.clone(),
+                    max_egress: self.max_egress,
+                };
+                let (ns, dep, dig) = (
+                    namespace.to_string(),
+                    deployment.to_string(),
+                    digest.to_string(),
+                );
+                tokio::spawn(async move {
+                    let served = job.build_pinned(&ns, &dep, format, &dig).await;
+                    flight.finish(served);
+                });
+                rx
+            }
+        };
+        match rx.wait_for(Option::is_some).await {
+            Ok(slot) => slot
+                .clone()
+                .unwrap_or(Err(denied(UNAVAILABLE, "egress build lost"))),
+            Err(_) => Err(denied(UNAVAILABLE, "egress build lost")),
+        }
     }
 
     /// The projection for a digest: from the cache, from the build that is running, or from a
@@ -1012,7 +1027,7 @@ impl SidecarApi {
             .egress
             .join(namespace, deployment, format, digest, false)
         {
-            Joined::Cached(projection) => return Ok(projection),
+            Joined::Cached(projection) => return Ok(Some(projection)),
             Joined::Wait(rx) => rx,
             Joined::Lead(rx, flight) => {
                 let job = Job {

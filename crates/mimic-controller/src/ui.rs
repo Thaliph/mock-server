@@ -890,6 +890,9 @@ async fn pin_asset(
             return StatusCode::BAD_REQUEST.into_response();
         }
     }
+    let Ok(permit) = ui.renders.clone().acquire_owned().await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
     let stored = match ui
         .store
         .stored_report(&namespace, &deployment, Half::Outbound)
@@ -898,13 +901,14 @@ async fn pin_asset(
         Ok(stored) => stored,
         Err(e) => return e.into_response(),
     };
-    let Ok(permit) = ui.renders.clone().acquire_owned().await else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
     let redact_names = ui.store.redact(&namespace, &deployment);
     let max_egress = ui.max_egress;
+    let hook = ui.hook.clone();
     let built = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        if let Some(hook) = hook {
+            hook();
+        }
         let Some(mut report) = stored.parse() else {
             return Err(StatusCode::INTERNAL_SERVER_ERROR);
         };
@@ -913,14 +917,14 @@ async fn pin_asset(
         if set.authorities.is_empty() {
             return Err(StatusCode::NOT_FOUND);
         }
-        let json = set
-            .to_json()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        if json.len() > max_egress {
+        let Some(payload) = set
+            .to_json_capped(max_egress)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        else {
             return Err(StatusCode::INSUFFICIENT_STORAGE);
-        }
-        let digest = sha256_hex(json.as_bytes());
-        Ok((digest, json.into_bytes()))
+        };
+        let digest = sha256_hex(&payload);
+        Ok((digest, payload))
     })
     .await;
     let (digest, payload) = match built {

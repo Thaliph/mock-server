@@ -152,23 +152,25 @@ return 1
 ";
 
 /// Pins an immutable format-2 egress snapshot in Valkey under `:asset:<sha256>` and `:assets`
-/// (#611). `ARGV[5..]` holds stale digests removed from `:assets` before checking the cap.
+/// with `MIMIC_STORE_TTL` (#611). `ARGV[6..]` holds stale digests removed before checking the cap.
+/// `sync_assets` alone calls `PERSIST` while referenced by a `MimicWorkload`.
 const PIN_ASSET: &str = r"
-for i = 5, #ARGV do
+for i = 6, #ARGV do
   redis.call('ZREM', KEYS[1], ARGV[i])
 end
+local ttl = tonumber(ARGV[5])
 if redis.call('EXISTS', KEYS[2]) == 1 and redis.call('ZSCORE', KEYS[1], ARGV[3]) then
-  redis.call('PERSIST', KEYS[2])
-  redis.call('PERSIST', KEYS[1])
   return 0
 end
 if not redis.call('ZSCORE', KEYS[1], ARGV[3]) and redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[1]) then
   return -1
 end
-redis.call('SET', KEYS[2], ARGV[4])
-redis.call('PERSIST', KEYS[2])
+redis.call('SET', KEYS[2], ARGV[4], 'PX', ttl)
+local idx_pttl = redis.call('PTTL', KEYS[1])
 redis.call('ZADD', KEYS[1], ARGV[2], ARGV[3])
-redis.call('PERSIST', KEYS[1])
+if idx_pttl ~= -1 then
+  redis.call('PEXPIRE', KEYS[1], ttl)
+end
 return 1
 ";
 
@@ -833,9 +835,8 @@ impl Store {
             .unwrap_or_default()
     }
 
-    /// Reads `:asset:<digest>` and checks its SHA-256 against `digest` (#611). Fails closed to
-    /// `Ok(None)` when absent, malformed, or tampered.
-    pub async fn read_asset(
+    /// Reads raw `:asset:<digest>` bytes from Valkey without hashing on the async executor (#611).
+    pub async fn read_asset_raw(
         &self,
         namespace: &str,
         deployment: &str,
@@ -849,27 +850,47 @@ impl Store {
             .connection()
             .await
             .map_err(|_| ReadError::Unavailable)?;
-        let bytes: Option<Vec<u8>> = match redis::cmd("GET")
+        match redis::cmd("GET")
             .arg(k.asset(digest))
             .query_async(&mut conn)
             .await
         {
-            Ok(bytes) => bytes,
-            Err(e) => return Err(self.read_failed(e).await),
-        };
-        let Some(bytes) = bytes else {
+            Ok(bytes) => Ok(bytes),
+            Err(e) => Err(self.read_failed(e).await),
+        }
+    }
+
+    /// Reads `:asset:<digest>` and checks its SHA-256 against `digest` on a blocking thread (#611).
+    /// Fails closed to `Ok(None)` when absent or tampered.
+    #[cfg(test)]
+    pub async fn read_asset(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        digest: &str,
+    ) -> Result<Option<Vec<u8>>, ReadError> {
+        let Some(bytes) = self.read_asset_raw(namespace, deployment, digest).await? else {
             return Ok(None);
         };
-        if sha256_hex(&bytes) != digest {
+        let expected = digest.to_string();
+        let checked = tokio::task::spawn_blocking(move || {
+            if sha256_hex(&bytes) == expected {
+                Some(bytes)
+            } else {
+                None
+            }
+        })
+        .await
+        .map_err(|_| ReadError::Unreadable)?;
+        if checked.is_none() {
             tracing::error!(
                 namespace,
                 deployment,
                 asset = digest,
                 "pinned mock asset unreadable"
             );
-            return Ok(None);
         }
-        Ok(Some(bytes))
+        Ok(checked)
     }
 
     /// True when `:asset:<digest>` exists in Valkey (#611).
@@ -897,18 +918,6 @@ impl Store {
         }
     }
 
-    /// True when `:asset:<digest>` exists in Valkey and matches its SHA-256 digest (#611).
-    pub async fn asset_available(
-        &self,
-        namespace: &str,
-        deployment: &str,
-        digest: &str,
-    ) -> Result<bool, ReadError> {
-        self.read_asset(namespace, deployment, digest)
-            .await
-            .map(|b| b.is_some())
-    }
-
     /// Byte size (`STRLEN`) of `:asset:<digest>` (#611).
     pub async fn asset_len(
         &self,
@@ -934,7 +943,7 @@ impl Store {
         }
     }
 
-    /// Pins canonical format-2 `EgressSet` `bytes` under `digest` (#611).
+    /// Pins canonical format-2 `EgressSet` `bytes` under `digest` with `MIMIC_STORE_TTL` (#611).
     pub async fn pin_asset(
         &self,
         namespace: &str,
@@ -944,7 +953,17 @@ impl Store {
         now_ms: u64,
     ) -> Result<PinOutcome, PinError> {
         let k = keys(namespace, deployment).map_err(|_| PinError::Name)?;
-        if !valid_asset_digest(digest) || sha256_hex(bytes) != digest {
+        if !valid_asset_digest(digest) {
+            return Err(PinError::Name);
+        }
+        let hash_ok = {
+            let expected = digest.to_string();
+            let owned = bytes.to_vec();
+            tokio::task::spawn_blocking(move || sha256_hex(&owned) == expected)
+                .await
+                .unwrap_or(false)
+        };
+        if !hash_ok {
             return Err(PinError::Name);
         }
         let mut conn = self.connection().await.map_err(|_| PinError::Unavailable)?;
@@ -980,6 +999,9 @@ impl Store {
                 }
             }
         }
+        let ttl_ms = u64::try_from(self.config.ttl.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
         let raw = redis::Script::new(PIN_ASSET);
         let mut script = raw.prepare_invoke();
         script
@@ -988,7 +1010,8 @@ impl Store {
             .arg(self.config.max_assets as u64)
             .arg(now_ms)
             .arg(digest)
-            .arg(bytes);
+            .arg(bytes)
+            .arg(ttl_ms);
         for s in &stale {
             script.arg(s);
         }

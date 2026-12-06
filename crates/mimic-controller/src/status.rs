@@ -474,7 +474,7 @@ impl Reconciler {
                         }
                         let mock_status = match eff.asset.as_deref() {
                             Some(asset) => {
-                                match self.store.asset_available(&key.0, &key.1, asset).await {
+                                match self.store.asset_exists(&key.0, &key.1, asset).await {
                                     Ok(available) => Some(json!({
                                         "asset": asset,
                                         "assetAvailable": available,

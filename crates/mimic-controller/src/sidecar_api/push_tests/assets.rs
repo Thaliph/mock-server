@@ -237,3 +237,45 @@ async fn map_03_missing_or_corrupt_asset_fails_closed_and_valkey_down_gives_503(
     let outage = pull(&down, "pay", None).await;
     assert_eq!(outage.status, 503);
 }
+
+#[tokio::test]
+async fn map_03_concurrent_waiters_fail_closed_on_corrupt_pinned_asset() {
+    use std::sync::atomic::Ordering;
+
+    let s = setup(Options::default());
+    let k = keys(&s.ns, "pay").expect("valid keys");
+    let corrupt_digest = "c".repeat(64);
+    let _: () = redis::cmd("SET")
+        .arg(k.asset(&corrupt_digest))
+        .arg("corrupt-bytes")
+        .query_async(&mut conn().await)
+        .await
+        .unwrap();
+    workload_asset(&s, "mock", Some(&corrupt_digest));
+
+    // Hold the blocking build so two concurrent pulls enter Lead + Wait on the same flight.
+    s.api.egress.pause.store(true, Ordering::SeqCst);
+    let first = tokio::spawn({
+        let router = s.router.clone();
+        let tok = token(&s.ns, "pay", "p1");
+        async move { request(&router, Method::GET, Some(&tok), "pay", "?format=2", None).await }
+    });
+    while s.api.egress.running() == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let second = tokio::spawn({
+        let router = s.router.clone();
+        let tok = token(&s.ns, "pay", "p2");
+        async move { request(&router, Method::GET, Some(&tok), "pay", "?format=2", None).await }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    s.api.egress.pause.store(false, Ordering::SeqCst);
+
+    for ans in [first.await.unwrap(), second.await.unwrap()] {
+        assert_eq!(ans.status, 200);
+        assert_eq!(ans.header("mimic-mode"), Some("mock"));
+        assert_eq!(ans.etag(), format!("\"2-missing-{corrupt_digest}\""));
+        let empty: EgressSet = EgressSet::from_json(&ans.text()).expect("empty set");
+        assert!(empty.authorities.is_empty());
+    }
+}

@@ -65,26 +65,39 @@ async fn map_02_pin_list_read_cap_and_hash_check() {
         .expect("first pin");
     assert_eq!(first, PinOutcome::Created);
 
-    // Idempotent re-pin returns Exists even at/after later check.
+    let mut c = conn(None).await;
+    let pttl_initial: i64 = cmd(&mut c, &["PTTL", &k.asset(&d1)]).await;
+    let pttl_idx_initial: i64 = cmd(&mut c, &["PTTL", &k.assets]).await;
+    assert!(pttl_initial > 0 && pttl_initial <= 3_600_000);
+    assert!(pttl_idx_initial > 0 && pttl_idx_initial <= 3_600_000);
+
+    // Idempotent re-pin returns Exists and never calls PERSIST (TTL stays finite).
+    tokio::time::sleep(Duration::from_millis(20)).await;
     let again = store
         .pin_asset(&ns, dep, &d1, &b1, 2000)
         .await
         .expect("idempotent pin");
     assert_eq!(again, PinOutcome::Exists);
 
-    let mut c = conn(None).await;
     let pttl_asset: i64 = cmd(&mut c, &["PTTL", &k.asset(&d1)]).await;
     let pttl_index: i64 = cmd(&mut c, &["PTTL", &k.assets]).await;
-    assert_eq!(pttl_asset, -1);
-    assert_eq!(pttl_index, -1);
+    assert!(pttl_asset > 0 && pttl_asset <= pttl_initial);
+    assert!(pttl_index > 0 && pttl_index <= pttl_idx_initial);
 
-    assert_eq!(store.read_asset(&ns, dep, &d1).await, Ok(Some(b1.clone())));
-
+    // If `:assets` is already persisted by `sync_assets`, a new unreferenced pin keeps
+    // `:assets` persisted while setting finite TTL on `:asset:<d2>`.
+    let _: i64 = cmd(&mut c, &["PERSIST", &k.assets]).await;
     let second = store
         .pin_asset(&ns, dep, &d2, &b2, 3000)
         .await
         .expect("second pin");
     assert_eq!(second, PinOutcome::Created);
+    let pttl_d2: i64 = cmd(&mut c, &["PTTL", &k.asset(&d2)]).await;
+    let pttl_idx_persisted: i64 = cmd(&mut c, &["PTTL", &k.assets]).await;
+    assert!(pttl_d2 > 0 && pttl_d2 <= 3_600_000);
+    assert_eq!(pttl_idx_persisted, -1);
+
+    assert_eq!(store.read_asset(&ns, dep, &d1).await, Ok(Some(b1.clone())));
 
     // Cap of 2 rejects a 3rd distinct digest, while re-pinning d1 still succeeds.
     assert_eq!(
@@ -110,11 +123,13 @@ async fn map_02_pin_list_read_cap_and_hash_check() {
         Ok(PinOutcome::Created)
     );
 
-    // Stored bytes tampered: read_asset and asset_available fail closed.
+    // Stored bytes tampered: read_asset fails closed while asset_exists tracks key presence.
     let (capture, _guard) = crate::webhook::tests::capture_logs();
     let _: () = cmd(&mut c, &["SET", &k.asset(&d1), "tampered"]).await;
+    assert_eq!(store.asset_exists(&ns, dep, &d1).await, Ok(true));
     assert_eq!(store.read_asset(&ns, dep, &d1).await, Ok(None));
-    assert_eq!(store.asset_available(&ns, dep, &d1).await, Ok(false));
     let raw = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     assert!(raw.contains("pinned mock asset unreadable"));
+    let _: i64 = cmd(&mut c, &["DEL", &k.asset(&d1)]).await;
+    assert_eq!(store.asset_exists(&ns, dep, &d1).await, Ok(false));
 }

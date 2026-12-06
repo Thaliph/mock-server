@@ -1850,10 +1850,15 @@ async fn map_04_sync_assets_persists_pinned_expires_unpinned_and_requires_synced
         .get_multiplexed_async_connection()
         .await
         .expect("Valkey connection");
-    // Set an expiry on d1 before cache is synced: unsynced reconciler must NOT PERSIST d1 or expire d2.
+    // Set an expiry on d1 and PERSIST d2 before cache is synced: unsynced reconciler must NOT PERSIST d1 or expire d2.
     let _: i64 = redis::cmd("PEXPIRE")
         .arg(k.asset(&d1))
         .arg(60_000)
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    let _: i64 = redis::cmd("PERSIST")
+        .arg(k.asset(&d2))
         .query_async(&mut c)
         .await
         .unwrap();
