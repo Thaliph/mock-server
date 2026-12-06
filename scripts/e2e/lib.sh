@@ -113,7 +113,7 @@ e2e_helm_install() {
 # e2e_ui_forward <ns> <release> <local_port> [pid_var]: port-forwards controller :8080 and waits for /v1/workloads.
 e2e_ui_forward() {
   local ns=$1 release=$2 local_port=$3 pid_var=${4:-E2E_UI_PF_PID} pf_pid
-  kubectl -n "$ns" port-forward "svc/$release-controller" "$local_port:8080" >/dev/null 2>&1 &
+  kubectl -n "$ns" port-forward "deploy/$release-controller" "$local_port:8080" >/dev/null 2>&1 &
   pf_pid=$!
   printf -v "$pid_var" '%s' "$pf_pid"
   local i
