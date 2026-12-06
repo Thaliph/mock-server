@@ -1810,9 +1810,9 @@ the recorder keeps the first message of each side:
   | `mimic:v1:{<ns>/<dep>}:seq` | hash | field `<pod>/<session>` → last applied sequence | same as `:pods` fields |
   | `mimic:v1:{<ns>/<dep>}:pulls` | hash | (F10) field `<pod>` → `<mode> <ms>`: the mode the last `200` or `304` egress answer to that pod carried and when (§7.7) | same as `:pods` fields; the key itself `MIMIC_STORE_TTL` after its last write |
   | `mimic:v1:{<ns>/<dep>}:relayed` | hash | (#608) field `<pod>` → the checked `Mimic-Relayed` value of the last egress pull of that pod (§7.7): at most 8 destinations `<ip>:<port>`, then `more` when the pod relayed more. The controller removes the field when a pull has no such header. It holds no byte of a stream | same as `:pulls` |
-  | `mimic:v1:{<ns>/<dep>}:sets` | hash | (#610) field `<pod>` → the normalised unquoted `ETag` (`1..=128` ASCII bytes `[A-Za-z0-9._:-]`) of the last `200` or `304` egress answer of that pod (§7.7). It holds no traffic content | same as `:pulls` |
-  | `mimic:v1:{<ns>/<dep>}:asset:<sha256>` | string | (#611) canonical format-2 `EgressSet` JSON (§7.7) whose SHA-256 is `<sha256>`, pinned by `POST /v1/workloads/<ns>/<dep>/assets` | persisted while `spec.mock.asset` equals `<sha256>`; `MIMIC_STORE_TTL` after unpinned |
-  | `mimic:v1:{<ns>/<dep>}:assets` | sorted set | (#611) member `<sha256>`, score = `pinned_at` Unix ms; at most `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` live members | persisted while any live member is pinned; `MIMIC_STORE_TTL` after all become unpinned |
+  | `mimic:v1:{<ns>/<dep>}:sets` | hash | (#610) field `<pod>` → the normalised unquoted `ETag` (`1..=128` ASCII bytes `[A-Za-z0-9._:-]`) of the last `200` or `304` egress answer of that pod in `discovery` or `mock` (§7.7); cleared when the pod pulls in `none`. It holds no traffic content | same as `:pulls` |
+  | `mimic:v1:{<ns>/<dep>}:asset:<sha256>` | string | (#611) canonical format-2 `EgressSet` JSON (§7.7) whose SHA-256 is `<sha256>`, pinned by `POST /v1/workloads/<ns>/<dep>/assets` | `MIMIC_STORE_TTL` on pin; persisted while `spec.mock.asset` equals `<sha256>`; `MIMIC_STORE_TTL` after unpinned |
+  | `mimic:v1:{<ns>/<dep>}:assets` | sorted set | (#611) member `<sha256>`, score = `pinned_at` Unix ms; at most `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` live members | `MIMIC_STORE_TTL` on pin; persisted while any live member is pinned; `MIMIC_STORE_TTL` after all become unpinned |
   | `mimic:v1:ns:<ns>` | sorted set | member `<dep>`, score = `updated` | `MIMIC_STORE_TTL` after the last write; members older than it removed by each write |
   | `mimic:v1:{<ns>/<dep>}:load:<uid>` | hash | (F11) a load test run (§7.8): `spec` (the `MimicLoadTest` name and spec, no Secret value), `stop` (`0`/`1`), `start` and `end` (ms), `phase`, `reason`; while active `plan`, `ticket` and per generator worker index `<i>` → its last cumulative results (at most 256 KiB each); once ended only `summary` (at most 192 KiB, enforced by the end script) and `pods` (the number of pod fields the end script found) besides the small fields; ended runs together hold at most deployments × 20 × 192 KiB at the defaults (each expires `MIMIC_STORE_TTL` after its last write) | `MIMIC_STORE_TTL` after its last write |
   | `mimic:v1:{<ns>/<dep>}:loads` | sorted set | (F11) member `<uid>`, score = start ms; at most 20, the oldest ended run (and its `:load:<uid>`) removed by each admission | `MIMIC_STORE_TTL` after the last write |
@@ -2171,7 +2171,7 @@ the recorder keeps the first message of each side:
   status:
     mock:
       asset: "0123..."         # effective spec.mock.asset
-      assetAvailable: true     # true when :asset:<sha256> exists and matches its SHA-256
+      assetAvailable: true     # true when :asset:<sha256> exists in Valkey
   ```
 
   When the deployment has no effective pinned asset, the pass omits `status.mock` so server-side
@@ -2682,6 +2682,10 @@ held, measured and summarised, never used to answer a request.
     listed (§7.5) and stays counted against `MIMIC_STORE_MAX_DEPLOYMENTS`, so that a pull
     cannot take a place that a push would be refused. A deployment that left the index (no
     applied push and no pull for `MIMIC_STORE_TTL`) is not refreshed again.
+  - (#610) In `discovery` and `mock`, the task that writes `:pulls` also writes `:sets` `<pod>`
+    to the normalised unquoted `ETag` of that `200` or `304` answer (`§7.3`). In `none`, the
+    task clears `<pod>` from `:sets` (`HDEL`) so a pod in `none` leaves only `:pulls` (`NON-06`,
+    `NON-08`).
   - (#611) When effective mode is `mock` and `spec.mock.asset` pins `<sha256>`, the controller
     reads `:asset:<sha256>` instead of `:outbound` and `:grpc`, and never falls back to `:outbound`.
     Format 2 answers the verified pinned bytes with `ETag: "2-<sha256>"` (`304` on matching
@@ -7815,7 +7819,7 @@ The spec text is §4.1, §7.3, §7.4 and §9. Levels are as in §12.2.
 |---|---|
 | MAV-01 | **I** (sidecar HTTP mock and access logs). A pod receives an egress snapshot with `ETag: "2-<hex>"`. Outbound mocked exchanges that reach snapshot lookup (`exact`, `endpoint`, `fallback`, or `miss` with reason `authority` or `endpoint`) write `mock_set` with the unquoted `ETag` `2-<hex>` on their `http exchange` access line. While an exchange waits in simulated response latency, a newer snapshot with `ETag: "2-<hex2>"` arrives; the waiting exchange still logs `mock_set: "2-<hex>"`, and later exchanges log `"2-<hex2>"`. Pre-lookup misses (`overload`, `connect`, `upgrade`), non-mocked exchanges, exchanges before the first pull, and exchanges served from a disk-restored snapshot with no `ETag` omit `mock_set`. |
 | MAV-02 | **I** (sidecar `/metrics`). Before the first snapshot, `/metrics` holds no `mimic_mock_set_info` series. After a `200` pull with `ETag: "2-a"`, `/metrics` exposes `mimic_mock_set_info{etag="2-a"} 1` (one series). After a `200` pull with `ETag: "2-b"`, `/metrics` exposes `mimic_mock_set_info{etag="2-b"} 1` and removes `etag="2-a"`, so at most one series exists per pod. A `304` answer refreshes the current series; an invalid `ETag` clears the series and writes no invalid label value. |
-| MAV-03 | **U** (`mimic-core`), **I** (controller, real Valkey) and **E** (`helm template`, `scripts/check-chart.sh`). `normalize_etag` strips one pair of quotes and accepts 1 to 128 ASCII bytes `[A-Za-z0-9._:-]`, returning `None` for other input. `sets_status` takes `:pulls`, `:sets`, a window and a time, returns at most 4 distinct valid `ETag` values of pods within the window (any valid mode) in lexicographical order, ignores pods outside the window or with unreadable `:pulls`, and counts unreadable `:sets` fields. The controller stores each `200` and `304` pod `ETag` in `:sets` with the expiry of `:pulls`, keeps `:pulls` unchanged (`<mode> <ms>`), and writes `status.mode.sets` (absent when empty). The `MimicWorkload` CRD accepts `status.mode.sets` with at most 4 strings of 1 to 128 bytes. |
+| MAV-03 | **U** (`mimic-core`), **I** (controller, real Valkey) and **E** (`helm template`, `scripts/check-chart.sh`). `normalize_etag` strips one pair of quotes and accepts 1 to 128 ASCII bytes `[A-Za-z0-9._:-]`, returning `None` for other input. `sets_status` takes `:pulls`, `:sets`, a window and a time, returns at most 4 distinct valid `ETag` values of pods within the window (any valid mode) in lexicographical order, ignores pods outside the window or with unreadable `:pulls`, and counts unreadable `:sets` fields. The controller writes each `200` and `304` pod `ETag` in `:sets` in `discovery` and `mock` with the expiry of `:pulls`, clears `<pod>` from `:sets` (`HDEL`) in `none` (keeping `NON-06` and `NON-08`), keeps `:pulls` unchanged (`<mode> <ms>`), and writes `status.mode.sets` (absent when empty). The `MimicWorkload` CRD accepts `status.mode.sets` with at most 4 strings of 1 to 128 bytes. |
 
 ### 12.NN MAP — Pinned mock asset (#611)
 
