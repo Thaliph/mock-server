@@ -4,16 +4,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
+use axum::body::Body;
 use axum::extract::{ConnectInfo, MatchedPath, Path, RawQuery, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use futures::{StreamExt, TryStreamExt};
+use mimic_core::discovery::egress::{EgressSet, FORMAT};
 use mimic_core::discovery::openapi;
+use mimic_core::discovery::redact::Redactor;
 use mimic_core::discovery::report::{Direction, Report};
 use mimic_core::load::summary::Summary as LoadSummary;
 use mimic_core::ui::map::{Call as MapCall, Limits as MapLimits, Source as MapSource};
@@ -28,13 +31,16 @@ use tokio::sync::Semaphore;
 
 use crate::mesh::Hub;
 use crate::resources::ResourceCache;
-use crate::store::{Half, ReadError, Store, Summary, keys};
+use crate::store::{Half, PinError, PinOutcome, ReadError, Store, Summary, keys, sha256_hex};
 
 mod assets;
 pub(crate) mod yaml;
 
 /// Renders at once per replica (spec §7.5).
 const MAX_RENDERS: usize = 2;
+/// Largest request body for `POST /v1/workloads/{ns}/{dep}/assets` (spec §7.5, #611).
+const MAX_PIN_BODY: usize = 1024;
+const DEFAULT_MAX_EGRESS: usize = 4 * 1024 * 1024;
 
 /// Called on the blocking thread of a render, before it starts (tests hold renders with it).
 pub(crate) type Hook = Arc<dyn Fn() + Send + Sync>;
@@ -104,6 +110,7 @@ struct Ui {
     hook: Option<Hook>,
     resources: Arc<ResourceCache>,
     mesh: Option<Arc<Hub>>,
+    max_egress: usize,
 }
 
 /// The router with the mimic resources of the cluster's watches (spec §7.5, explorer shell).
@@ -113,27 +120,53 @@ pub(crate) fn router_with(
     metrics: UiMetrics,
     resources: Arc<ResourceCache>,
 ) -> Router {
-    build(store, metrics, None, resources, None)
+    build(store, metrics, None, resources, None, DEFAULT_MAX_EGRESS)
 }
 
 /// The router with the mesh hub too, for the Map tab (`None`: the mesh is off).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn router_mesh(
     store: Arc<Store>,
     metrics: UiMetrics,
     resources: Arc<ResourceCache>,
     mesh: Option<Arc<Hub>>,
 ) -> Router {
-    build(store, metrics, None, resources, mesh)
+    build(store, metrics, None, resources, mesh, DEFAULT_MAX_EGRESS)
+}
+
+/// The router with mesh hub and egress size cap for pinned mock assets (#611).
+pub fn router_full(
+    store: Arc<Store>,
+    metrics: UiMetrics,
+    resources: Arc<ResourceCache>,
+    mesh: Option<Arc<Hub>>,
+    max_egress: usize,
+) -> Router {
+    build(store, metrics, None, resources, mesh, max_egress)
 }
 
 #[cfg(test)]
 pub(crate) fn router(store: Arc<Store>, metrics: UiMetrics) -> Router {
-    build(store, metrics, None, ResourceCache::new(), None)
+    build(
+        store,
+        metrics,
+        None,
+        ResourceCache::new(),
+        None,
+        DEFAULT_MAX_EGRESS,
+    )
 }
 
 #[cfg(test)]
 pub(crate) fn router_with_hook(store: Arc<Store>, metrics: UiMetrics, hook: Hook) -> Router {
-    build(store, metrics, Some(hook), ResourceCache::new(), None)
+    build(
+        store,
+        metrics,
+        Some(hook),
+        ResourceCache::new(),
+        None,
+        DEFAULT_MAX_EGRESS,
+    )
 }
 
 fn build(
@@ -142,6 +175,7 @@ fn build(
     hook: Option<Hook>,
     resources: Arc<ResourceCache>,
     mesh: Option<Arc<Hub>>,
+    max_egress: usize,
 ) -> Router {
     let ui = Ui {
         store,
@@ -150,6 +184,7 @@ fn build(
         hook,
         resources,
         mesh,
+        max_egress,
     };
     Router::new()
         .route("/", get(|| async { Redirect::permanent("/ui/") }))
@@ -203,6 +238,10 @@ fn build(
         .route(
             "/v1/workloads/{namespace}/{deployment}/loadtests/{uid}",
             get(loadtest),
+        )
+        .route(
+            "/v1/workloads/{namespace}/{deployment}/assets",
+            get(list_assets).post(pin_asset),
         )
         .layer(middleware::from_fn(loopback_only))
         .layer(middleware::from_fn_with_state(ui.clone(), count))
@@ -271,11 +310,20 @@ async fn loopback_only(
         .get(header::HOST)
         .and_then(|h| h.to_str().ok());
     if peer.ip().to_canonical().is_loopback() && host.is_some_and(loopback_host) {
+        let is_assets = request
+            .extensions()
+            .get::<MatchedPath>()
+            .is_some_and(|p| p.as_str() == "/v1/workloads/{namespace}/{deployment}/assets");
         let mut response = next.run(request).await;
         if response.status() == StatusCode::METHOD_NOT_ALLOWED {
+            let allow = if is_assets {
+                "GET, HEAD, POST"
+            } else {
+                "GET, HEAD"
+            };
             response
                 .headers_mut()
-                .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+                .insert(header::ALLOW, HeaderValue::from_static(allow));
         }
         response
     } else {
@@ -769,6 +817,141 @@ async fn map(
         "application/json"
     };
     Ok(([(header::CONTENT_TYPE, content_type)], body).into_response())
+}
+
+fn loopback_origin(origin: &str) -> bool {
+    let Some(authority) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    !authority.contains(['/', '?', '#', '@']) && loopback_host(authority)
+}
+
+async fn list_assets(
+    State(Ui { store, .. }): State<Ui>,
+    Path((namespace, deployment)): Path<(String, String)>,
+) -> Result<Json, ReadError> {
+    let items = store.list_assets(&namespace, &deployment).await?;
+    let assets: Vec<Value> = items
+        .into_iter()
+        .map(|item| {
+            json!({
+                "asset": item.digest,
+                "bytes": item.bytes,
+                "pinned_at": rfc3339(item.pinned_at_ms),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "assets": assets })))
+}
+
+async fn pin_asset(
+    State(ui): State<Ui>,
+    Path((namespace, deployment)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if keys(&namespace, &deployment).is_err() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        let ok = origin.to_str().ok().is_some_and(loopback_origin);
+        if !ok {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    if let Some(site) = headers.get("sec-fetch-site") {
+        let ok = site
+            .to_str()
+            .ok()
+            .is_some_and(|v| v == "same-origin" || v == "none");
+        if !ok {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    let ct_ok = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("application/json"));
+    if !ct_ok {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    }
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_PIN_BODY).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    if !bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if !map.is_empty() {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+    }
+    let stored = match ui
+        .store
+        .stored_report(&namespace, &deployment, Half::Outbound)
+        .await
+    {
+        Ok(stored) => stored,
+        Err(e) => return e.into_response(),
+    };
+    let Ok(permit) = ui.renders.clone().acquire_owned().await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let redact_names = ui.store.redact(&namespace, &deployment);
+    let max_egress = ui.max_egress;
+    let built = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let Some(mut report) = stored.parse() else {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        };
+        report.re_redact(&Redactor::new(redact_names.iter().map(String::as_str)));
+        let set = EgressSet::project_as(&report, FORMAT);
+        if set.authorities.is_empty() {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let json = set
+            .to_json()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if json.len() > max_egress {
+            return Err(StatusCode::INSUFFICIENT_STORAGE);
+        }
+        let digest = sha256_hex(json.as_bytes());
+        Ok((digest, json.into_bytes()))
+    })
+    .await;
+    let (digest, payload) = match built {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(status)) => return status.into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let len = payload.len();
+    let status = match ui
+        .store
+        .pin_asset(&namespace, &deployment, &digest, &payload, now_ms)
+        .await
+    {
+        Ok(PinOutcome::Created) => StatusCode::CREATED,
+        Ok(PinOutcome::Exists) => StatusCode::OK,
+        Err(PinError::Name) => return StatusCode::BAD_REQUEST.into_response(),
+        Err(PinError::Cap) => return StatusCode::INSUFFICIENT_STORAGE.into_response(),
+        Err(PinError::Unavailable) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    (
+        status,
+        Json(json!({
+            "asset": digest,
+            "bytes": len,
+            "pinned_at": rfc3339(now_ms),
+        })),
+    )
+        .into_response()
 }
 
 struct Json(Value);

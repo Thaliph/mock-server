@@ -2,12 +2,14 @@
 //! on unpin, and fail-closed missing/corrupt handling.
 
 use mimic_core::discovery::egress::{EgressSet, FORMAT, FORMAT_1};
+use mimic_core::discovery::report::Via;
 use mimic_core::discovery::sample::Sample;
+use mimic_core::discovery::scope::ScopeKey;
 
-use super::egress::{Pulled, pull, request};
+use super::egress::{Pulled, pull, push_report, request};
 use super::grpc::grpc_report_of;
 use super::sets::sets_when;
-use super::v2::outbound_report;
+use super::v2::AUTHORITY;
 use super::*;
 use crate::store::{PinOutcome, sha256_hex};
 use crate::workloads::MockSettings;
@@ -41,27 +43,53 @@ async fn pull_fmt(s: &Setup, format: u32, none_match: Option<&str>) -> Pulled {
     .await
 }
 
-fn grpc_outbound_report(path: &str) -> String {
+fn live_report(path: &str) -> Report {
+    let mut report = Report::new(Some(pod_of("pay")));
+    report.record_at(
+        ScopeKey::Authority(AUTHORITY.to_string()),
+        &Via {
+            tls: false,
+            sni: None,
+            dst: None,
+        },
+        &LIMITS,
+        &Redactor::default(),
+        &Exchange {
+            direction: Direction::Outbound,
+            port: 80,
+            method: "GET",
+            path,
+            status: 200,
+            head_ms: 4,
+            host: None,
+            grpc: false,
+            observation: Observation::default(),
+        },
+    );
+    report.stamp(today());
+    report
+}
+
+fn grpc_outbound_report(path: &str) -> Report {
     let mut report = grpc_report_of(path, true);
     report.stamp(today());
-    report.to_json().expect("serialises")
+    report
 }
 
 #[tokio::test]
 async fn map_03_pinned_pull_serves_asset_strips_format1_records_sets_and_reverts() {
-    let s = Setup::new().await;
+    let s = setup(Options::default());
     // Push pinned snapshot (gRPC endpoint) and pin it directly in the store.
-    assert_eq!(
-        push_bytes(
-            &s.router,
-            &token(&s.ns, "pay", "p1"),
-            "pay",
-            grpc_outbound_report("/pkg.Pinned/Call")
-        )
-        .await,
-        200
-    );
+    push_report(
+        &s,
+        "pay",
+        SESSION,
+        1,
+        &grpc_outbound_report("/pkg.Pinned/Call"),
+    )
+    .await;
     let stored = s
+        .api
         .store
         .stored_report(&s.ns, "pay", crate::store::Half::Outbound)
         .await
@@ -73,18 +101,22 @@ async fn map_03_pinned_pull_serves_asset_strips_format1_records_sets_and_reverts
         .expect("serialises");
     let d1 = sha256_hex(pinned_json.as_bytes());
     assert_eq!(
-        s.store
+        s.api
+            .store
             .pin_asset(&s.ns, "pay", &d1, pinned_json.as_bytes(), 1000)
             .await,
         Ok(PinOutcome::Created)
     );
 
-    // Subsequent push updates live :outbound with HTTP /live-only.
-    let live_json = outbound_report("pay-1", 2, &["/live-only"]);
-    assert_eq!(
-        push_bytes(&s.router, &token(&s.ns, "pay", "p2"), "pay", live_json).await,
-        200
-    );
+    // Replace `:outbound`/`:grpc` with HTTP `/live-only` only, leaving `:asset:<d1>` intact.
+    let k = keys(&s.ns, "pay").expect("valid keys");
+    let _: i64 = redis::cmd("DEL")
+        .arg(&k.outbound)
+        .arg(&k.grpc)
+        .query_async(&mut conn().await)
+        .await
+        .unwrap();
+    push_report(&s, "pay", SESSION, 2, &live_report("/live-only")).await;
 
     // In discovery mode, spec.mock.asset is ignored and live :outbound is served.
     workload_asset(&s, "discovery", Some(&d1));
@@ -117,15 +149,9 @@ async fn map_03_pinned_pull_serves_asset_strips_format1_records_sets_and_reverts
     assert_eq!(nm2.header("mimic-mode"), Some("mock"));
 
     // `:sets` records the unquoted ETag.
-    let sets_2 = sets_when(&s, |m| {
-        m.get(&pod_of("pay"))
-            .is_some_and(|v| v == &format!("2-{d1}"))
-    })
-    .await;
-    assert_eq!(
-        sets_2.get(&pod_of("pay")).map(String::as_str),
-        Some(format!("2-{d1}").as_str())
-    );
+    let expected_2 = format!("2-{d1}");
+    let sets_2 = sets_when(&s, |m| m.get(&pod_of("pay")) == Some(&expected_2)).await;
+    assert_eq!(sets_2.get(&pod_of("pay")), Some(&expected_2));
 
     // Format 1 strips gRPC parts and answers "1-<d1>".
     let p1 = pull_fmt(&s, 1, None).await;
@@ -141,15 +167,9 @@ async fn map_03_pinned_pull_serves_asset_strips_format1_records_sets_and_reverts
             .any(Sample::is_grpc)
     );
     assert_eq!(parsed1.format, FORMAT_1);
-    let sets_1 = sets_when(&s, |m| {
-        m.get(&pod_of("pay"))
-            .is_some_and(|v| v == &format!("1-{d1}"))
-    })
-    .await;
-    assert_eq!(
-        sets_1.get(&pod_of("pay")).map(String::as_str),
-        Some(format!("1-{d1}").as_str())
-    );
+    let expected_1 = format!("1-{d1}");
+    let sets_1 = sets_when(&s, |m| m.get(&pod_of("pay")) == Some(&expected_1)).await;
+    assert_eq!(sets_1.get(&pod_of("pay")), Some(&expected_1));
 
     // Unpinning reverts egress pulls to live :outbound.
     workload_asset(&s, "mock", None);
@@ -161,13 +181,9 @@ async fn map_03_pinned_pull_serves_asset_strips_format1_records_sets_and_reverts
 
 #[tokio::test]
 async fn map_03_missing_or_corrupt_asset_fails_closed_and_valkey_down_gives_503() {
-    let s = Setup::new().await;
+    let s = setup(Options::default());
     // Live :outbound has /live-only, which must NEVER leak when a pinned asset is missing/corrupt.
-    let live_json = outbound_report("pay-1", 1, &["/live-only"]);
-    assert_eq!(
-        push_bytes(&s.router, &token(&s.ns, "pay", "p1"), "pay", live_json).await,
-        200
-    );
+    push_report(&s, "pay", SESSION, 1, &live_report("/live-only")).await;
 
     let missing_digest = "a".repeat(64);
     workload_asset(&s, "mock", Some(&missing_digest));
@@ -213,7 +229,10 @@ async fn map_03_missing_or_corrupt_asset_fails_closed_and_valkey_down_gives_503(
     assert!(empty1.authorities.is_empty());
 
     // Valkey unavailable while pinned -> 503 (never 200 empty).
-    let down = Setup::with_valkey("redis://127.0.0.1:1").await;
+    let down = setup(Options {
+        valkey: "redis://127.0.0.1:1".to_string(),
+        ..Options::default()
+    });
     workload_asset(&down, "mock", Some(&missing_digest));
     let outage = pull(&down, "pay", None).await;
     assert_eq!(outage.status, 503);

@@ -117,6 +117,7 @@ async fn setup(rate: u32) -> Setup {
                 sample_budget: 1 << 20,
             },
             max_deployments: 50,
+            max_assets: 8,
         },
         StoreMetrics::register(metrics.registry_mut()),
     );

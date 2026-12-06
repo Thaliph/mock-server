@@ -29,7 +29,9 @@ pub use applied::{Applied, Condition, ConditionStatus, ModeAppliedInput, mode_ap
 pub use convergence::{
     Convergence, MAX_SETS, RelayedStatus, SetsStatus, convergence, relayed_status, sets_status,
 };
-pub use effective::{DEFAULT_FACTOR, Effective, MockSettings, effective};
+pub use effective::{
+    DEFAULT_FACTOR, Effective, MockSettings, effective, missing_asset_etag, valid_asset_digest,
+};
 pub use index::Index;
 pub use latency::{
     MAX_DELAY_MS, MAX_FACTOR, Random, draw, factor_number, format_factor, offsets, parse_factor,

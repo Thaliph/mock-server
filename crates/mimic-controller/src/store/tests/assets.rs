@@ -1,13 +1,21 @@
 //! #611 (`MAP-02`, `MAP-04`): store key layout, pinning, cap, integrity check, and expiry sync.
 
 use mimic_core::discovery::egress::{EgressSet, FORMAT};
+use mimic_core::discovery::report::Via;
+use mimic_core::discovery::scope::ScopeKey;
 
 use super::*;
 use crate::store::{PinError, PinOutcome, sha256_hex};
 
 fn sample_set_bytes(tag: &str) -> (String, Vec<u8>) {
     let mut report = Report::new(None);
-    report.record(
+    report.record_at(
+        ScopeKey::Authority("api.test:80".into()),
+        &Via {
+            tls: false,
+            sni: None,
+            dst: None,
+        },
         &LIMITS,
         &Redactor::default(),
         &Exchange {
@@ -17,7 +25,7 @@ fn sample_set_bytes(tag: &str) -> (String, Vec<u8>) {
             path: &format!("/{tag}"),
             status: 200,
             head_ms: 3,
-            host: Some("api.test:80"),
+            host: None,
             grpc: false,
             observation: Observation::default(),
         },

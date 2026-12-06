@@ -1061,6 +1061,7 @@ fn settings(on: bool, factor: u32, passthrough: &[&str]) -> MockSettings {
         factor,
         passthrough: passthrough.iter().map(|p| p.to_string()).collect(),
         tcp: TcpPolicy::Relay,
+        ..MockSettings::default()
     }
 }
 
@@ -1609,8 +1610,8 @@ fn map_01_effective_asset_precedence_and_conflict() {
     assert!(!valid_asset_digest(&format!("g{}", "0".repeat(63))));
     assert!(!valid_asset_digest(""));
 
-    assert_eq!(missing_asset_etag(2, &h1), format!("2-missing-{h1}"));
-    assert_eq!(missing_asset_etag(1, &h1), format!("1-missing-{h1}"));
+    assert_eq!(missing_asset_etag(2, &h1), format!("\"2-missing-{h1}\""));
+    assert_eq!(missing_asset_etag(1, &h1), format!("\"1-missing-{h1}\""));
 
     let none_pin = MockSettings {
         asset: Some(h1.clone()),

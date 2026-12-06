@@ -51,6 +51,7 @@ fn store(url: &str) -> Arc<Store> {
             ttl: Duration::from_secs(30 * DAY),
             limits: LIMITS,
             max_deployments: 50,
+            max_assets: 8,
         },
         StoreMetrics::register(metrics.registry_mut()),
     )

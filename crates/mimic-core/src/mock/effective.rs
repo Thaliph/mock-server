@@ -23,6 +23,8 @@ pub struct MockSettings {
     pub passthrough: Vec<String>,
     /// `spec.mock.tcp`, whatever `spec.mode` says (#608).
     pub tcp: TcpPolicy,
+    /// `spec.mock.asset` (64 lower-case hex chars when valid, `None` when absent, #611).
+    pub asset: Option<String>,
 }
 
 impl Default for MockSettings {
@@ -33,6 +35,7 @@ impl Default for MockSettings {
             factor: DEFAULT_FACTOR,
             passthrough: Vec::new(),
             tcp: TcpPolicy::Relay,
+            asset: None,
         }
     }
 }
@@ -49,6 +52,10 @@ pub struct Effective {
     pub passthrough: Vec<String>,
     /// The effective TCP policy: `refuse` when any workload says so (#608).
     pub tcp: TcpPolicy,
+    /// Effective pinned asset SHA-256 hex digest in `mock` (#611).
+    pub asset: Option<String>,
+    /// True when two or more `mock` `MimicWorkload`s disagree on `spec.mock.asset` (#611).
+    pub asset_conflict: bool,
 }
 
 impl Effective {
@@ -69,6 +76,19 @@ impl Effective {
     }
 }
 
+/// True when `digest` is a 64-character lower-case hex SHA-256 digest (#611).
+pub fn valid_asset_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Fail-closed `ETag` for a missing or unreadable pinned mock asset (#611).
+pub fn missing_asset_etag(format: u32, digest: &str) -> String {
+    format!("\"{format}-missing-{digest}\"")
+}
+
 /// The effective mode of the `MimicWorkload`s of one deployment, given in name order:
 /// `mock` when any of them says so, else `discovery` when any of them does, else `none`, with
 /// the latency factor of the first `mock` one and the union of all their passthrough lists.
@@ -81,12 +101,23 @@ pub fn effective<'a>(workloads: impl IntoIterator<Item = &'a MockSettings>) -> E
         factor: DEFAULT_FACTOR,
         passthrough: Vec::new(),
         tcp: TcpPolicy::Relay,
+        asset: None,
+        asset_conflict: false,
     };
     let mut union = BTreeSet::new();
     for settings in workloads {
-        if settings.mock && !found.mock {
-            found.mock = true;
-            found.factor = settings.factor;
+        if settings.mock {
+            if !found.mock {
+                found.mock = true;
+                found.factor = settings.factor;
+            }
+            if let Some(digest) = settings.asset.as_deref().filter(|d| valid_asset_digest(d)) {
+                match found.asset.as_deref() {
+                    None => found.asset = Some(digest.to_string()),
+                    Some(first) if first != digest => found.asset_conflict = true,
+                    Some(_) => {}
+                }
+            }
         }
         found.discovery |= settings.discovery;
         if settings.tcp == TcpPolicy::Refuse {

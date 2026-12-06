@@ -204,6 +204,7 @@ fn setup(url: &str, workloads: &[(&str, &str, &str)]) -> Setup {
         ttl: Duration::from_secs(3600),
         limits: LIMITS,
         max_deployments: 50,
+        max_assets: 8,
     };
     let client = redis::Client::open(url).expect("valid URL");
     let sink = Arc::new(FakeSink::default());
@@ -219,6 +220,7 @@ fn setup(url: &str, workloads: &[(&str, &str, &str)]) -> Setup {
         read_timeout: Duration::from_millis(200),
         unread: Default::default(),
         down: AtomicBool::new(false),
+        mock_conflicts: Default::default(),
     };
     Setup {
         reconciler,
@@ -1489,7 +1491,7 @@ fn mwc_04_the_status_apply_holds_the_counts_the_generation_and_the_condition() {
     let discovery = json!({"pods": 0});
     let mode = json!({"mode": "none", "pods": 2, "otherPods": 0, "readyReplicas": 2});
     assert_eq!(
-        status_body("w1", &discovery, &mode, &applied),
+        status_body("w1", &discovery, &mode, None, &applied),
         json!({
             "apiVersion": "mimic.platform.io/v1alpha1",
             "kind": "MimicWorkload",
@@ -1746,335 +1748,6 @@ async fn ha_10_the_gauge_counts_the_ready_pods_without_a_sidecar_once_per_deploy
 }
 
 #[tokio::test]
-async fn map_04_sync_assets_persists_pinned_expires_unpinned_and_requires_synced_cache() {
-    use crate::store::{PinOutcome, sha256_hex};
-    use crate::workloads::MockSettings;
-    use mimic_core::discovery::egress::{EgressSet, FORMAT};
-
-    let ns = unique("map04e");
-    let mut metrics = Metrics::new("controller", "test");
-    let store_metrics = StoreMetrics::register(metrics.registry_mut());
-    let status_metrics = StatusMetrics::register(metrics.registry_mut());
-    let cfg = StoreConfig {
-        ttl: Duration::from_secs(3600),
-        limits: LIMITS,
-        max_deployments: 50,
-        max_assets: 8,
-    };
-    let client = redis::Client::open(valkey_url().as_str()).expect("valid URL");
-    let store = Store::new(client, cfg, store_metrics);
-    let sink = Arc::new(FakeSink::default());
-    let reader = Arc::new(FakeReader::default());
-
-    let mut report = Report::new(None);
-    report.record_at(
-        ScopeKey::Authority("api.test:80".to_string()),
-        &Via {
-            tls: false,
-            sni: None,
-            dst: None,
-        },
-        &LIMITS,
-        &Redactor::default(),
-        &Exchange {
-            direction: Direction::Outbound,
-            port: 80,
-            method: "GET",
-            path: "/a",
-            status: 200,
-            head_ms: 1,
-            host: None,
-            grpc: false,
-            observation: Observation::default(),
-        },
-    );
-    let b1 = EgressSet::project_as(&report, FORMAT)
-        .to_json()
-        .unwrap()
-        .into_bytes();
-    let d1 = sha256_hex(&b1);
-
-    let mut report2 = Report::new(None);
-    report2.record_at(
-        ScopeKey::Authority("api.test:80".to_string()),
-        &Via {
-            tls: false,
-            sni: None,
-            dst: None,
-        },
-        &LIMITS,
-        &Redactor::default(),
-        &Exchange {
-            direction: Direction::Outbound,
-            port: 80,
-            method: "GET",
-            path: "/b",
-            status: 200,
-            head_ms: 1,
-            host: None,
-            grpc: false,
-            observation: Observation::default(),
-        },
-    );
-    let b2 = EgressSet::project_as(&report2, FORMAT)
-        .to_json()
-        .unwrap()
-        .into_bytes();
-    let d2 = sha256_hex(&b2);
-
-    assert_eq!(
-        store.pin_asset(&ns, "users", &d1, &b1, 1000).await,
-        Ok(PinOutcome::Created)
-    );
-    assert_eq!(
-        store.pin_asset(&ns, "users", &d2, &b2, 2000).await,
-        Ok(PinOutcome::Created)
-    );
-
-    let k = crate::store::keys(&ns, "users").unwrap();
-    let mut c = conn().await;
-    // Set an expiry on d1 before cache is synced: unsynced reconciler must NOT PERSIST d1 or expire d2.
-    let _: i64 = redis::cmd("PEXPIRE")
-        .arg(&k.asset(&d1))
-        .arg(60_000)
-        .query_async(&mut c)
-        .await
-        .unwrap();
-
-    let unsynced = Arc::new(WorkloadCache::new());
-    unsynced.apply(&ns, "w1", "users", vec![], vec![]);
-    unsynced.set_mock(
-        &ns,
-        "w1",
-        MockSettings {
-            mock: true,
-            asset: Some(d1.clone()),
-            ..MockSettings::default()
-        },
-    );
-    let r_unsynced = Reconciler::new(
-        store.clone(),
-        unsynced,
-        sink.clone(),
-        reader.clone(),
-        status_metrics.clone(),
-        WINDOW,
-    );
-    r_unsynced.tick(now_ms()).await;
-
-    let pttl_d1: i64 = redis::cmd("PTTL")
-        .arg(&k.asset(&d1))
-        .query_async(&mut c)
-        .await
-        .unwrap();
-    let pttl_d2: i64 = redis::cmd("PTTL")
-        .arg(&k.asset(&d2))
-        .query_async(&mut c)
-        .await
-        .unwrap();
-    assert!(pttl_d1 > 0);
-    assert_eq!(pttl_d2, -1);
-
-    // Now with a synced cache pinning d1: d1 and :assets are PERSISTed, d2 gets PEXPIREd.
-    let synced = Arc::new(WorkloadCache::synced_with(&[(&ns, "w1", "users")]));
-    synced.set_held(&ns, "w1", 1, None, None);
-    synced.set_mock(
-        &ns,
-        "w1",
-        MockSettings {
-            mock: true,
-            asset: Some(d1.clone()),
-            ..MockSettings::default()
-        },
-    );
-    let r_synced = Reconciler::new(store, synced.clone(), sink, reader, status_metrics, WINDOW);
-    r_synced.tick(now_ms()).await;
-
-    let pttl_d1: i64 = redis::cmd("PTTL")
-        .arg(&k.asset(&d1))
-        .query_async(&mut c)
-        .await
-        .unwrap();
-    let pttl_idx: i64 = redis::cmd("PTTL")
-        .arg(&k.assets)
-        .query_async(&mut c)
-        .await
-        .unwrap();
-    let pttl_d2: i64 = redis::cmd("PTTL")
-        .arg(&k.asset(&d2))
-        .query_async(&mut c)
-        .await
-        .unwrap();
-    assert_eq!(pttl_d1, -1);
-    assert_eq!(pttl_idx, -1);
-    assert!(pttl_d2 > 0 && pttl_d2 <= 3_600_000);
-
-    // Second tick does not reset d2's existing TTL back up, and removes expired members from :assets.
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    r_synced.tick(now_ms()).await;
-    let pttl_d2_after: i64 = redis::cmd("PTTL")
-        .arg(&k.asset(&d2))
-        .query_async(&mut c)
-        .await
-        .unwrap();
-    assert!(pttl_d2_after > 0 && pttl_d2_after <= pttl_d2);
-
-    // Delete d2 key manually -> next tick prunes stale d2 member from :assets.
-    let _: i64 = redis::cmd("DEL")
-        .arg(&k.asset(&d2))
-        .query_async(&mut c)
-        .await
-        .unwrap();
-    r_synced.tick(now_ms()).await;
-    let score: Option<f64> = redis::cmd("ZSCORE")
-        .arg(&k.assets)
-        .arg(&d2)
-        .query_async(&mut c)
-        .await
-        .unwrap();
-    assert_eq!(score, None);
-
-    // Unpinning d1 starts expiry on both d1 and :assets.
-    synced.set_mock(
-        &ns,
-        "w1",
-        MockSettings {
-            mock: true,
-            asset: None,
-            ..MockSettings::default()
-        },
-    );
-    r_synced.tick(now_ms()).await;
-    let pttl_d1: i64 = redis::cmd("PTTL")
-        .arg(&k.asset(&d1))
-        .query_async(&mut c)
-        .await
-        .unwrap();
-    let pttl_idx: i64 = redis::cmd("PTTL")
-        .arg(&k.assets)
-        .query_async(&mut c)
-        .await
-        .unwrap();
-    assert!(pttl_d1 > 0 && pttl_d1 <= 3_600_000);
-    assert!(pttl_idx > 0 && pttl_idx <= 3_600_000);
-}
-
-#[tokio::test]
-async fn map_04_status_mock_reflects_availability_clears_when_unpinned_and_warns_conflict() {
-    use crate::store::{PinOutcome, sha256_hex};
-    use crate::workloads::MockSettings;
-    use mimic_core::discovery::egress::{EgressSet, FORMAT};
-
-    let ns = unique("map04s");
-    let s = setup(&valkey_url(), &[(&ns, "w1", "users"), (&ns, "w2", "users")]);
-    s.reconciler.cache.set_held(&ns, "w1", 1, None, None);
-    s.reconciler.cache.set_held(&ns, "w2", 1, None, None);
-    s.reader.answer(&ns, "users", Answer::Ready(0));
-
-    let mut report = Report::new(None);
-    report.record_at(
-        ScopeKey::Authority("api.test:80".to_string()),
-        &Via {
-            tls: false,
-            sni: None,
-            dst: None,
-        },
-        &LIMITS,
-        &Redactor::default(),
-        &Exchange {
-            direction: Direction::Outbound,
-            port: 80,
-            method: "GET",
-            path: "/a",
-            status: 200,
-            head_ms: 1,
-            host: None,
-            grpc: false,
-            observation: Observation::default(),
-        },
-    );
-    let b1 = EgressSet::project_as(&report, FORMAT)
-        .to_json()
-        .unwrap()
-        .into_bytes();
-    let d1 = sha256_hex(&b1);
-    let d2 = "b".repeat(64);
-    assert_eq!(
-        s.reconciler
-            .store
-            .pin_asset(&ns, "users", &d1, &b1, 1000)
-            .await,
-        Ok(PinOutcome::Created)
-    );
-
-    let (capture, _guard) = crate::webhook::tests::capture_logs();
-    s.reconciler.cache.set_mock(
-        &ns,
-        "w1",
-        MockSettings {
-            mock: true,
-            asset: Some(d1.clone()),
-            ..MockSettings::default()
-        },
-    );
-    s.reconciler.cache.set_mock(
-        &ns,
-        "w2",
-        MockSettings {
-            mock: true,
-            asset: Some(d2.clone()),
-            ..MockSettings::default()
-        },
-    );
-
-    let now = now_ms();
-    s.reconciler.tick(now).await;
-    deliver(&s, &ns, "w1", 1);
-    deliver(&s, &ns, "w2", 1);
-
-    let mocks = s.sink.mock_statuses();
-    assert_eq!(
-        mocks.last().unwrap().2,
-        Some(json!({ "asset": d1, "assetAvailable": true }))
-    );
-    let raw = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
-    assert!(raw.contains("mock asset conflict"));
-
-    // Resolve conflict and delete d1 from Valkey -> assetAvailable flips false.
-    s.reconciler
-        .cache
-        .set_mock(&ns, "w2", MockSettings::default());
-    let k = crate::store::keys(&ns, "users").unwrap();
-    let mut c = conn().await;
-    let _: i64 = redis::cmd("DEL")
-        .arg(&k.asset(&d1))
-        .query_async(&mut c)
-        .await
-        .unwrap();
-    s.reconciler.tick(now + 1000).await;
-    deliver(&s, &ns, "w1", 1);
-    let mocks = s.sink.mock_statuses();
-    assert_eq!(
-        mocks.last().unwrap().2,
-        Some(json!({ "asset": d1, "assetAvailable": false }))
-    );
-
-    // Unpinning passes None so SSA clears status.mock.
-    s.reconciler.cache.set_mock(
-        &ns,
-        "w1",
-        MockSettings {
-            mock: true,
-            asset: None,
-            ..MockSettings::default()
-        },
-    );
-    s.reconciler.tick(now + 2000).await;
-    let mocks = s.sink.mock_statuses();
-    assert_eq!(mocks.last().unwrap().2, None);
-}
-
-#[tokio::test]
 async fn ha_10_a_failed_read_of_the_deployment_status_adds_nothing() {
     let ns = unique("ha10");
     let (s, now) = three_ready_one_pulling(&ns).await;
@@ -2172,10 +1845,14 @@ async fn map_04_sync_assets_persists_pinned_expires_unpinned_and_requires_synced
     );
 
     let k = crate::store::keys(&ns, "users").unwrap();
-    let mut c = conn().await;
+    let mut c = redis::Client::open(valkey_url().as_str())
+        .expect("valid URL")
+        .get_multiplexed_async_connection()
+        .await
+        .expect("Valkey connection");
     // Set an expiry on d1 before cache is synced: unsynced reconciler must NOT PERSIST d1 or expire d2.
     let _: i64 = redis::cmd("PEXPIRE")
-        .arg(&k.asset(&d1))
+        .arg(k.asset(&d1))
         .arg(60_000)
         .query_async(&mut c)
         .await
@@ -2203,12 +1880,12 @@ async fn map_04_sync_assets_persists_pinned_expires_unpinned_and_requires_synced
     r_unsynced.tick(now_ms()).await;
 
     let pttl_d1: i64 = redis::cmd("PTTL")
-        .arg(&k.asset(&d1))
+        .arg(k.asset(&d1))
         .query_async(&mut c)
         .await
         .unwrap();
     let pttl_d2: i64 = redis::cmd("PTTL")
-        .arg(&k.asset(&d2))
+        .arg(k.asset(&d2))
         .query_async(&mut c)
         .await
         .unwrap();
@@ -2231,7 +1908,7 @@ async fn map_04_sync_assets_persists_pinned_expires_unpinned_and_requires_synced
     r_synced.tick(now_ms()).await;
 
     let pttl_d1: i64 = redis::cmd("PTTL")
-        .arg(&k.asset(&d1))
+        .arg(k.asset(&d1))
         .query_async(&mut c)
         .await
         .unwrap();
@@ -2241,7 +1918,7 @@ async fn map_04_sync_assets_persists_pinned_expires_unpinned_and_requires_synced
         .await
         .unwrap();
     let pttl_d2: i64 = redis::cmd("PTTL")
-        .arg(&k.asset(&d2))
+        .arg(k.asset(&d2))
         .query_async(&mut c)
         .await
         .unwrap();
@@ -2253,7 +1930,7 @@ async fn map_04_sync_assets_persists_pinned_expires_unpinned_and_requires_synced
     tokio::time::sleep(Duration::from_millis(30)).await;
     r_synced.tick(now_ms()).await;
     let pttl_d2_after: i64 = redis::cmd("PTTL")
-        .arg(&k.asset(&d2))
+        .arg(k.asset(&d2))
         .query_async(&mut c)
         .await
         .unwrap();
@@ -2261,7 +1938,7 @@ async fn map_04_sync_assets_persists_pinned_expires_unpinned_and_requires_synced
 
     // Delete d2 key manually -> next tick prunes stale d2 member from :assets.
     let _: i64 = redis::cmd("DEL")
-        .arg(&k.asset(&d2))
+        .arg(k.asset(&d2))
         .query_async(&mut c)
         .await
         .unwrap();
@@ -2286,7 +1963,7 @@ async fn map_04_sync_assets_persists_pinned_expires_unpinned_and_requires_synced
     );
     r_synced.tick(now_ms()).await;
     let pttl_d1: i64 = redis::cmd("PTTL")
-        .arg(&k.asset(&d1))
+        .arg(k.asset(&d1))
         .query_async(&mut c)
         .await
         .unwrap();
@@ -2385,9 +2062,13 @@ async fn map_04_status_mock_reflects_availability_clears_when_unpinned_and_warns
         .cache
         .set_mock(&ns, "w2", MockSettings::default());
     let k = crate::store::keys(&ns, "users").unwrap();
-    let mut c = conn().await;
+    let mut c = redis::Client::open(valkey_url().as_str())
+        .expect("valid URL")
+        .get_multiplexed_async_connection()
+        .await
+        .expect("Valkey connection");
     let _: i64 = redis::cmd("DEL")
-        .arg(&k.asset(&d1))
+        .arg(k.asset(&d1))
         .query_async(&mut c)
         .await
         .unwrap();

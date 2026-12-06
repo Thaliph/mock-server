@@ -70,6 +70,7 @@ impl PushConfig {
                     )?),
                 },
                 max_deployments: number(env, "MIMIC_STORE_MAX_DEPLOYMENTS", 50, 1, 100_000)?,
+                max_assets: number(env, "MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT", 8, 1, 64)?,
             },
             status_interval: duration(env, "MIMIC_STATUS_INTERVAL", 30, 1, 3600)?,
             pod_window: duration(env, "MIMIC_STATUS_POD_WINDOW", 300, 1, DAY)?,

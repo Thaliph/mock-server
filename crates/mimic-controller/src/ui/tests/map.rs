@@ -244,6 +244,7 @@ async fn exp_23_only_the_first_deployments_by_name_are_read() {
         hook: None,
         resources: ResourceCache::new(),
         mesh: None,
+        max_egress: DEFAULT_MAX_EGRESS,
     };
     let (summaries, _) = store.list().await.expect("lists");
     let ours: Vec<_> = summaries

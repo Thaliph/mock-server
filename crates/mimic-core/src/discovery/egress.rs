@@ -242,6 +242,31 @@ impl EgressSet {
         serde_json::to_string(self)
     }
 
+    /// Converts this set into `format` (`FORMAT_1` leaves gRPC parts out and deduplicates identical stripped samples).
+    pub fn as_format(mut self, format: u32) -> Self {
+        if format == FORMAT_1 {
+            self.format = FORMAT_1;
+            for endpoint in self
+                .authorities
+                .values_mut()
+                .flat_map(|a| a.endpoints.iter_mut())
+            {
+                if endpoint.samples.iter().any(Sample::is_grpc) {
+                    let mut seen = SortedSet::new();
+                    endpoint.samples = endpoint
+                        .samples
+                        .iter()
+                        .filter_map(|sample| {
+                            let (hash, stripped) = sample.without_grpc();
+                            seen.insert(hash).then_some(stripped)
+                        })
+                        .collect();
+                }
+            }
+        }
+        self
+    }
+
     pub fn endpoint_count(&self) -> usize {
         self.authorities.values().map(|a| a.endpoints.len()).sum()
     }

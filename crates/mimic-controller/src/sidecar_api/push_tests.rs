@@ -130,6 +130,7 @@ fn setup(options: Options) -> Setup {
             ttl: options.ttl,
             limits,
             max_deployments: options.max_deployments,
+            max_assets: 8,
         },
         StoreMetrics::register(metrics.registry_mut()),
     );

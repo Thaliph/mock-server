@@ -50,6 +50,7 @@ fn config(ttl: Duration) -> StoreConfig {
         ttl,
         limits: LIMITS,
         max_deployments: 50,
+        max_assets: 8,
     }
 }
 
