@@ -1175,6 +1175,11 @@ mw_status=$(printf '%s\n' "$crd_props" | yq '.status.properties')
   || fail "mwc_03: the CRD does not print Applied from the ModeApplied condition"
 echo "mwc_03: get on deployments/status only, the CRD holds observedGeneration, readyReplicas and conditions, and prints Applied"
 
+# MAV-03 (#610): the MimicWorkload CRD accepts status.mode.sets with at most 4 strings of 1 to 128 bytes.
+[[ $(printf '%s\n' "$mw_status" | yq -o=json -I=0 '.mode.properties.sets | [.type, .maxItems, .items.type, .items.minLength, .items.maxLength]') == '["array",4,"string",1,128]' ]] \
+  || fail "mav_03: status.mode.sets is not an array of at most 4 strings of 1 to 128 bytes"
+echo "mav_03: status.mode.sets holds at most 4 strings of 1 to 128 bytes"
+
 # MSH-84 (#441): the load test rules do not repeat the endpointslices rule of the mesh ones.
 slices=$(render --set loadTest.enabled=true --set image.digest="$digest" | yq 'select(.kind == "ClusterRole" and .metadata.name == "mimic-controller")' \
   | yq -r '[.rules[] | select(.resources[] == "endpointslices")] | length')

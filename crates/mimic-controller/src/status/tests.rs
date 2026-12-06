@@ -838,6 +838,103 @@ async fn relayed_field(ns: &str, dep: &str, pod: &str, field: Option<&str>) {
     let _: () = cmd.query_async(&mut conn).await.unwrap();
 }
 
+async fn sets_field(ns: &str, dep: &str, pod: &str, field: Option<&str>) {
+    let k = crate::store::keys(ns, dep).unwrap();
+    let mut conn = redis::Client::open(valkey_url().as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let mut cmd = match field {
+        Some(_) => redis::cmd("HSET"),
+        None => redis::cmd("HDEL"),
+    };
+    cmd.arg(k.sets).arg(pod);
+    if let Some(field) = field {
+        cmd.arg(field);
+    }
+    let _: () = cmd.query_async(&mut conn).await.unwrap();
+}
+
+#[tokio::test]
+async fn mav_03_status_mode_lists_at_most_4_distinct_in_window_sets_and_skips_unreadable() {
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
+    let ns = unique("mav03");
+    let mut s = setup(&valkey_url(), &[(&ns, "w1", "front")]);
+    s.reconciler.window = Duration::from_secs(10);
+    s.reconciler.cache.set_mock(&ns, "w1", mock_settings());
+    let now = now_ms();
+    pulled(&ns, "front", "front-a", &format!("mock {now}")).await;
+    pulled(&ns, "front", "front-b", &format!("discovery {now}")).await;
+    pulled(&ns, "front", "front-c", &format!("mock {now}")).await;
+    pulled(&ns, "front", "front-d", &format!("mock {now}")).await;
+    pulled(&ns, "front", "front-e", &format!("mock {now}")).await;
+    pulled(
+        &ns,
+        "front",
+        "front-old",
+        &format!("mock {}", now.saturating_sub(20_000)),
+    )
+    .await;
+
+    sets_field(&ns, "front", "front-a", Some("2-zeta")).await;
+    sets_field(&ns, "front", "front-b", Some("2-alpha")).await;
+    sets_field(&ns, "front", "front-c", Some("2-gamma")).await;
+    sets_field(&ns, "front", "front-d", Some("2-delta")).await;
+    sets_field(&ns, "front", "front-e", Some("2-beta")).await;
+    sets_field(&ns, "front", "front-old", Some("2-old")).await;
+
+    s.reconciler.tick(now).await;
+    assert_eq!(
+        s.sink.modes()[0].2,
+        json!({
+            "mode": "mock",
+            "pods": 4,
+            "otherPods": 1,
+            "readyReplicas": 0,
+            "sets": ["2-alpha", "2-beta", "2-delta", "2-gamma"],
+        })
+    );
+
+    // An unreadable `:sets` field is skipped and logged once per streak.
+    sets_field(&ns, "front", "front-a", Some("bad etag")).await;
+    sets_field(&ns, "front", "front-c", None).await;
+    sets_field(&ns, "front", "front-d", None).await;
+    sets_field(&ns, "front", "front-e", None).await;
+    s.reconciler.tick(now).await;
+    s.reconciler.tick(now).await;
+    assert_eq!(
+        s.sink.modes().last().unwrap().2,
+        json!({
+            "mode": "mock",
+            "pods": 4,
+            "otherPods": 1,
+            "readyReplicas": 0,
+            "sets": ["2-alpha"],
+        })
+    );
+    let raw = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        raw.matches("stored sets unreadable").count(),
+        1,
+        "logged once per streak"
+    );
+
+    // Empty sets omits `status.mode.sets`.
+    sets_field(&ns, "front", "front-a", None).await;
+    sets_field(&ns, "front", "front-b", None).await;
+    s.reconciler.tick(now).await;
+    assert_eq!(
+        s.sink.modes().last().unwrap().2,
+        json!({
+            "mode": "mock",
+            "pods": 4,
+            "otherPods": 1,
+            "readyReplicas": 0,
+        })
+    );
+}
+
 #[tokio::test]
 async fn mtc_06_status_mode_lists_the_relayed_destinations_of_the_pods_in_mock() {
     let (capture, _guard) = crate::webhook::tests::capture_logs();

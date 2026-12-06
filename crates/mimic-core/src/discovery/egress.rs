@@ -294,6 +294,20 @@ pub fn matches_etag(if_none_match: &str, etag: &str) -> bool {
         .any(|entry| entry.trim_matches([' ', '\t']) == etag)
 }
 
+/// Strips one matching pair of quotes around an `ETag` and checks that it holds `1..=128` ASCII
+/// bytes from `[A-Za-z0-9._:-]` (spec §7.3, §7.4, #610).
+pub fn normalize_etag(raw: &str) -> Option<String> {
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(raw);
+    let valid = (1..=128).contains(&inner.len())
+        && inner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'));
+    valid.then(|| inner.to_string())
+}
+
 #[derive(Serialize)]
 pub(crate) struct ViewEndpoint<'a> {
     pub(crate) exchanges: u64,
