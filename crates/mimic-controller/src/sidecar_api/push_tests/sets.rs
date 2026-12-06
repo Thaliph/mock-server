@@ -134,4 +134,13 @@ async fn mav_03_200_and_304_write_unquoted_etag_to_sets_with_pulls_expiry() {
     assert_eq!(found_sets[&pod_of("pay")], want_etag);
     let found_pulls = pulls(&s).await;
     assert!(found_pulls[&pod_of("pay")].starts_with("discovery "));
+
+    // Switch back to none -> `:sets` field for the pod is cleared (`HDEL`).
+    workload(&s, "none");
+    let before = now_ms();
+    let in_none = pull(&s, "pay", Some(&first.etag())).await;
+    assert_eq!(in_none.status, 304);
+    pulled_since(&s, before).await;
+    let cleared = sets(&s).await;
+    assert!(!cleared.contains_key(&pod_of("pay")));
 }

@@ -663,18 +663,21 @@ impl SidecarApi {
 
     /// The mode a `200` or `304` carries, read when the answer is written, and noted in
     /// `:pulls`, with the checked `Mimic-Relayed` of the pull in `:relayed` and the normalised
-    /// `ETag` in `:sets`.
+    /// `ETag` in `:sets` (when mode is `discovery` or `mock`; cleared when `none`).
     fn pulled(&self, caller: &Caller, headers: &HeaderMap, etag: Option<String>) -> Effective {
         let mode = self
             .workloads
             .effective(&caller.namespace, &caller.deployment);
+        let sets_etag = (mode.mode() != mimic_core::Mode::None)
+            .then_some(etag)
+            .flatten();
         self.store.record_pull(
             &caller.namespace,
             &caller.deployment,
             &caller.pod,
             mode.mode().as_str(),
             self.relayed(caller, headers),
-            etag,
+            sets_etag,
         );
         mode
     }
