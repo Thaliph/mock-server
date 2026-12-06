@@ -62,3 +62,5 @@ stop and report.
 Report per `policy.md`: agent (`rust-dev`), provider (`antigravity`), model/tier, selection reason,
 escalation status, quota status, branch & commit SHA, criteria covered, files changed, exact checks
 run with actual status (`passed`/`failed`/`not run`), tests added + mutations caught, and concerns.
+
+- Add `Confidence` (`high|medium|low` with a percentage grounded in verification coverage), `Confidence gaps` and `To improve confidence`, per the report contract in `.claude/skills/deliver-feature/references/policy.md`.
