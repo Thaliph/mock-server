@@ -4620,7 +4620,7 @@ mtc09_db_after=$(kubectl -n mtc-09 logs deploy/db -c app | grep -c '^accepted$' 
   || fail "mtc_09: missing 'tcp refused in mock' log"
 
 kubectl -n mtc-09 patch mimicworkload client --type merge \
-  -p "{\"spec\":{\"mock\":{\"tcp\":\"refuse\",\"passthrough\":[\"$mtc09_ip:9000\"]}}}" >/dev/null
+  -p "{\"spec\":{\"mock\":{\"tcp\":\"refuse\",\"passthrough\":[\"$mtc09_ip\"]}}}" >/dev/null
 kubectl -n mtc-09 rollout restart deploy/client >/dev/null
 kubectl -n mtc-09 rollout status deploy/client --timeout=2m >/dev/null || fail "mtc_09: client did not roll out after passthrough"
 mtc09_client=$(live_pods mtc-09 app=client)
