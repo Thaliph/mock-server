@@ -190,6 +190,8 @@ pub struct Keys {
     pub pulls: String,
     /// The checked `Mimic-Relayed` of each pod's last egress pull (#608).
     pub relayed: String,
+    /// The normalised unquoted `ETag` of each pod's last egress pull (#610).
+    pub sets: String,
     pub seq: String,
     pub ns_index: String,
     pub workloads: String,
@@ -220,6 +222,7 @@ pub fn keys(namespace: &str, deployment: &str) -> Result<Keys, NameError> {
         pods: format!("{base}:pods"),
         pulls: format!("{base}:pulls"),
         relayed: format!("{base}:relayed"),
+        sets: format!("{base}:sets"),
         seq: format!("{base}:seq"),
         ns_index: format!("mimic:v1:ns:{namespace}"),
         workloads: WORKLOADS_KEY.to_string(),
@@ -1134,6 +1137,16 @@ impl Store {
         self.hash(&k.relayed).await
     }
 
+    /// The `:sets` fields of a deployment (pod to normalised unquoted `ETag`), unparsed (#610).
+    pub async fn sets(
+        &self,
+        namespace: &str,
+        deployment: &str,
+    ) -> Result<BTreeMap<String, String>, ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        self.hash(&k.sets).await
+    }
+
     async fn hash(&self, key: &str) -> Result<BTreeMap<String, String>, ReadError> {
         let mut conn = self
             .connection()
@@ -1159,6 +1172,11 @@ impl Store {
             "stored relayed unreadable",
             unreadable,
         );
+    }
+
+    /// The same for the `:sets` fields of the in-window pods (#610).
+    pub fn sets_unreadable(&self, namespace: &str, deployment: &str, unreadable: u64) {
+        self.unreadable_streak(namespace, deployment, "stored sets unreadable", unreadable);
     }
 
     fn unreadable_streak(&self, namespace: &str, deployment: &str, what: &str, unreadable: u64) {
@@ -1418,10 +1436,9 @@ impl Store {
         }
     }
 
-    /// Notes that `pod` pulled the egress set and was answered `mode` (spec §7.3 `:pulls`), and
-    /// the checked `Mimic-Relayed` it sent (`:relayed`, removed when `None`, #608), in a task of
-    /// its own: the answer never waits for Valkey. At most [`MAX_PULL_WRITES`] run at once; a
-    /// pull over that is counted `dropped` and not recorded. A failure is counted `error`.
+    /// Notes that `pod` pulled the egress set and was answered `mode` (spec §7.3 `:pulls`), the
+    /// checked `Mimic-Relayed` it sent (`:relayed`, removed when `None`, #608), and its normalised
+    /// unquoted `ETag` (`:sets`, #610), in a task of its own: the answer never waits for Valkey.
     pub fn record_pull(
         self: &Arc<Self>,
         namespace: &str,
@@ -1429,6 +1446,7 @@ impl Store {
         pod: &str,
         mode: &'static str,
         relayed: Option<String>,
+        etag: Option<String>,
     ) {
         let Ok(k) = keys(namespace, deployment) else {
             return;
@@ -1440,12 +1458,21 @@ impl Store {
         let store = self.clone();
         let pod = pod.to_string();
         tokio::spawn(async move {
-            store.write_pull(&k, &pod, mode, relayed.as_deref()).await;
+            store
+                .write_pull(&k, &pod, mode, relayed.as_deref(), etag.as_deref())
+                .await;
             drop(permit);
         });
     }
 
-    async fn write_pull(&self, k: &Keys, pod: &str, mode: &str, relayed: Option<&str>) {
+    async fn write_pull(
+        &self,
+        k: &Keys,
+        pod: &str,
+        mode: &str,
+        relayed: Option<&str>,
+        etag: Option<&str>,
+    ) {
         #[cfg(test)]
         while self.stall_pulls.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1462,6 +1489,7 @@ impl Store {
         for (key, value) in [
             (&k.pulls, Some(format!("{mode} {now}"))),
             (&k.relayed, relayed.map(str::to_string)),
+            (&k.sets, etag.map(str::to_string)),
         ] {
             let Some(value) = value else {
                 pipe.cmd("HDEL").arg(key).arg(pod).ignore();

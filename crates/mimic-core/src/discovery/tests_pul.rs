@@ -884,10 +884,7 @@ fn pul_05_an_empty_snapshot_still_has_an_etag() {
 fn mav_03_normalize_etag_strips_quotes_and_checks_charset_and_length() {
     assert_eq!(normalize_etag("\"2-abc\"").as_deref(), Some("2-abc"));
     assert_eq!(normalize_etag("2-abc").as_deref(), Some("2-abc"));
-    assert_eq!(
-        normalize_etag("A_Z.0:9-z").as_deref(),
-        Some("A_Z.0:9-z")
-    );
+    assert_eq!(normalize_etag("A_Z.0:9-z").as_deref(), Some("A_Z.0:9-z"));
     let max_128 = "a".repeat(128);
     assert_eq!(
         normalize_etag(&format!("\"{max_128}\"")).as_deref(),

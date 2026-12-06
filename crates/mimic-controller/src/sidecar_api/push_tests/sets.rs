@@ -89,7 +89,7 @@ async fn mav_03_200_and_304_write_unquoted_etag_to_sets_with_pulls_expiry() {
     workload(&s, "mock");
 
     let before = now_ms();
-    let first = pull(&s, "pay", 1, None).await;
+    let first = pull(&s, "pay", None).await;
     assert_eq!(first.status, 200);
     let want_etag = normalize_etag(&first.etag()).expect("valid etag");
     pulled_since(&s, before).await;
@@ -99,7 +99,9 @@ async fn mav_03_200_and_304_write_unquoted_etag_to_sets_with_pulls_expiry() {
 
     // `:pulls` stays untouched (`<mode> <ms>`).
     let found_pulls = pulls(&s).await;
-    let (mode, ms) = found_pulls[&pod_of("pay")].split_once(' ').expect("mode ms");
+    let (mode, ms) = found_pulls[&pod_of("pay")]
+        .split_once(' ')
+        .expect("mode ms");
     assert_eq!(mode, "mock");
     assert!(ms.parse::<u64>().is_ok());
 
@@ -125,7 +127,7 @@ async fn mav_03_200_and_304_write_unquoted_etag_to_sets_with_pulls_expiry() {
     // Switch to discovery and pull with If-None-Match -> 304 still writes `:sets`.
     workload(&s, "discovery");
     let before = now_ms();
-    let cached: Pulled = pull(&s, "pay", 1, Some(&first.etag())).await;
+    let cached: Pulled = pull(&s, "pay", Some(&first.etag())).await;
     assert_eq!(cached.status, 304);
     pulled_since(&s, before).await;
     let found_sets = sets(&s).await;

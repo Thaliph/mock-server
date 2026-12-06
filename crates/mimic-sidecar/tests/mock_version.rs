@@ -5,7 +5,6 @@ mod common;
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -89,10 +88,30 @@ fn egress_set(head_ms: u64) -> EgressSet {
 async fn send_http1(addr: SocketAddr, raw: &[u8]) -> String {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream.write_all(raw).await.unwrap();
-    stream.shutdown().await.unwrap();
-    let mut buf = Vec::new();
-    let _ = tokio::time::timeout(TIMEOUT, stream.read_to_end(&mut buf)).await;
-    String::from_utf8_lossy(&buf).into_owned()
+    let mut pending = Vec::new();
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    loop {
+        if let Some(p) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&pending[..p]).into_owned();
+            let length = head
+                .lines()
+                .find_map(|l| {
+                    let (n, v) = l.split_once(':')?;
+                    n.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            if pending.len() >= p + 4 + length {
+                return String::from_utf8_lossy(&pending[..p + 4 + length]).into_owned();
+            }
+        }
+        let mut buf = [0u8; 4096];
+        match tokio::time::timeout_at(deadline, stream.read(&mut buf)).await {
+            Ok(Ok(0)) | Err(_) => return String::from_utf8_lossy(&pending).into_owned(),
+            Ok(Ok(n)) => pending.extend_from_slice(&buf[..n]),
+            Ok(Err(_)) => return String::from_utf8_lossy(&pending).into_owned(),
+        }
+    }
 }
 
 fn access_exchanges(logs: &common::Logs) -> Vec<Value> {
@@ -130,7 +149,9 @@ async fn http_echo_server() -> SocketAddr {
                 let mut buf = [0u8; 4096];
                 let _ = s.read(&mut buf).await;
                 let _ = s
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
                     .await;
             });
         }
@@ -231,12 +252,12 @@ async fn mav_01_access_line_carries_lookup_time_mock_set_and_omits_pre_lookup_or
     assert!(lines[5].get("mock_set").is_none());
 
     // Snapshot swap during simulated latency + overload miss (max_pending = 1):
-    snapshot.load(egress_set(350), "\"2-first\"");
+    snapshot.load(egress_set(500), "\"2-first\"");
     let slow = tokio::spawn(send_http1(
         addr,
         b"GET /users/1 HTTP/1.1\r\nHost: users.test:8080\r\nConnection: close\r\n\r\n",
     ));
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     // Overload while first is pending -> omits mock_set.
     let over = send_http1(
         addr,
@@ -300,7 +321,7 @@ enum ApiReply {
     NotModified,
 }
 
-async fn start_fake_api(script: Arc<Mutex<VecDeque<ApiReply>>>) -> (SocketAddr, String, Arc<AtomicU64>) {
+async fn start_fake_api(script: Arc<Mutex<VecDeque<ApiReply>>>) -> (SocketAddr, String) {
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
@@ -331,27 +352,24 @@ async fn start_fake_api(script: Arc<Mutex<VecDeque<ApiReply>>>) -> (SocketAddr, 
     let acceptor = TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let calls = Arc::new(AtomicU64::new(0));
-    let calls_srv = calls.clone();
     tokio::spawn(async move {
         loop {
             let Ok((tcp, _)) = listener.accept().await else {
                 return;
             };
-            let (acceptor, script, calls) = (acceptor.clone(), script.clone(), calls_srv.clone());
+            let (acceptor, script) = (acceptor.clone(), script.clone());
             tokio::spawn(async move {
                 let Ok(tls) = acceptor.accept(tcp).await else {
                     return;
                 };
                 let service = service_fn(move |_req: Request<Incoming>| {
-                    let (script, calls) = (script.clone(), calls.clone());
+                    let script = script.clone();
                     async move {
                         let reply = script
                             .lock()
                             .unwrap()
                             .pop_front()
                             .unwrap_or(ApiReply::NotModified);
-                        calls.fetch_add(1, Ordering::SeqCst);
                         let mut builder = Response::builder();
                         let body = match reply {
                             ApiReply::Ok(json, etag) => {
@@ -375,7 +393,7 @@ async fn start_fake_api(script: Arc<Mutex<VecDeque<ApiReply>>>) -> (SocketAddr, 
             });
         }
     });
-    (addr, ca_pem, calls)
+    (addr, ca_pem)
 }
 
 fn mock_set_info_lines(metrics: &Metrics) -> Vec<String> {
@@ -387,14 +405,24 @@ fn mock_set_info_lines(metrics: &Metrics) -> Vec<String> {
         .collect()
 }
 
-async fn wait_calls(calls: &AtomicU64, want: u64) {
+fn total_pulls(metrics: &Metrics) -> u64 {
+    metrics
+        .encode()
+        .lines()
+        .filter(|line| line.starts_with("mimic_egress_pulls_total{"))
+        .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+        .sum()
+}
+
+async fn wait_pulls(metrics: &Metrics, want: u64) {
     let deadline = tokio::time::Instant::now() + TIMEOUT;
-    while calls.load(Ordering::SeqCst) < want {
-        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for pull");
+    while total_pulls(metrics) < want {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for settled pull"
+        );
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    // Give settle() a brief moment to update snapshot & metrics after response leaves handler.
-    tokio::time::sleep(Duration::from_millis(30)).await;
 }
 
 #[tokio::test]
@@ -408,7 +436,7 @@ async fn mav_02_mock_set_info_tracks_active_etag_with_at_most_one_series_per_pod
         ApiReply::Ok(set_json.clone(), Some("\"2-ccc\"")),
         ApiReply::Ok(set_json, None),
     ])));
-    let (addr, ca, calls) = start_fake_api(script).await;
+    let (addr, ca) = start_fake_api(script).await;
     let dir = tempfile::tempdir().unwrap();
     let token_path = dir.path().join("token");
     tokio::fs::write(&token_path, "test-token").await.unwrap();
@@ -446,34 +474,34 @@ async fn mav_02_mock_set_info_tracks_active_etag_with_at_most_one_series_per_pod
         let _ = stop_rx.await;
     }));
 
-    wait_calls(&calls, 1).await;
+    wait_pulls(&metrics, 1).await;
     assert_eq!(
         mock_set_info_lines(&metrics),
         vec![r#"mimic_mock_set_info{etag="2-aaa"} 1"#]
     );
 
-    wait_calls(&calls, 2).await;
+    wait_pulls(&metrics, 2).await;
     assert_eq!(
         mock_set_info_lines(&metrics),
         vec![r#"mimic_mock_set_info{etag="2-aaa"} 1"#]
     );
 
-    wait_calls(&calls, 3).await;
+    wait_pulls(&metrics, 3).await;
     assert_eq!(
         mock_set_info_lines(&metrics),
         vec![r#"mimic_mock_set_info{etag="2-bbb"} 1"#]
     );
 
-    wait_calls(&calls, 4).await;
+    wait_pulls(&metrics, 4).await;
     assert!(mock_set_info_lines(&metrics).is_empty());
 
-    wait_calls(&calls, 5).await;
+    wait_pulls(&metrics, 5).await;
     assert_eq!(
         mock_set_info_lines(&metrics),
         vec![r#"mimic_mock_set_info{etag="2-ccc"} 1"#]
     );
 
-    wait_calls(&calls, 6).await;
+    wait_pulls(&metrics, 6).await;
     assert!(mock_set_info_lines(&metrics).is_empty());
 
     let _ = stop_tx.send(());

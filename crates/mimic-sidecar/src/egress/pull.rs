@@ -171,6 +171,7 @@ impl Puller {
                 }
                 self.metrics.set_snapshot(endpoints, bytes);
                 self.metrics.set_last_pull(unix_now());
+                self.metrics.set_etag(self.snapshot.mock_set().as_deref());
                 tracing::debug!(
                     target: "egress",
                     result = if emptied { "emptied" } else { "ok" },
@@ -186,6 +187,7 @@ impl Puller {
                 self.snapshot.touch(SystemTime::now());
                 self.metrics.pull("not_modified");
                 self.metrics.set_last_pull(unix_now());
+                self.metrics.set_etag(self.snapshot.mock_set().as_deref());
                 tracing::debug!(
                     target: "egress",
                     result = "not_modified",
