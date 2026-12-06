@@ -338,7 +338,7 @@ YAML
     kubectl -n jrn-app get pod "$p" -o json | jq -e '
       (.metadata.annotations["mimic.platform.io/injected"] != null)
       and ([.spec.initContainers[].name] | index("mimic-init") != null and index("mimic-sidecar") != null)
-      and ([.spec.volumes[].name] | index("mimic-trust-0") != null)
+      and ([.spec.volumes[].name] | index("mimic-trust") != null)
     ' >/dev/null || fail "jrn_01: pod $p missing mimic injection"
   done
   for p in $(live_pods jrn-upstream app=users) $(live_pods jrn-client app=client); do
