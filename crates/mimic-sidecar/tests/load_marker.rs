@@ -1493,3 +1493,69 @@ async fn adm_35_blank_lines_before_a_load_answer_are_not_held_past_64_kib() {
     assert!(got.len() <= blank);
     assert!(got.iter().all(|&b| b == b'\r' || b == b'\n'));
 }
+
+async fn streaming_app() -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_srv = seen.clone();
+    tokio::spawn(async move {
+        let Ok((mut s, _)) = listener.accept().await else {
+            return;
+        };
+        let mut pending = Vec::new();
+        if read_message(&mut s, &mut pending).await.is_none() {
+            return;
+        }
+        seen_srv.fetch_add(1, Ordering::SeqCst);
+        let parts: [&[u8]; 3] = [
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n1\r\na\r\n",
+            b"1\r\nb\r\n",
+            b"1\r\nc\r\n0\r\n\r\n",
+        ];
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            if s.write_all(part).await.is_err() {
+                return;
+            }
+        }
+        // Wait for sidecar close after the refused second request.
+        let mut buf = [0u8; 64];
+        while let Ok(n) = s.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+        }
+    });
+    (addr, seen)
+}
+
+#[tokio::test]
+async fn ldt_11_a_load_refusal_comes_after_the_whole_earlier_response() {
+    let _logs = capture_logs();
+    let root = root("deployment root");
+    let (addr, seen) = streaming_app().await;
+    let rig = rig(&app_at(addr), Mode::Discovery, Some(&root)).await;
+    let mut c = TcpStream::connect(rig.addr).await.unwrap();
+    let mut both = get(None);
+    both.extend_from_slice(&get(Some(&valid(&root))));
+    c.write_all(&both).await.unwrap();
+
+    let mut got = Vec::new();
+    tokio::time::timeout(TIMEOUT, c.read_to_end(&mut got))
+        .await
+        .expect("closed after refusal")
+        .unwrap();
+    let raw = String::from_utf8(got).expect("utf8 wire bytes");
+    let streamed = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n1\r\na\r\n1\r\nb\r\n1\r\nc\r\n0\r\n\r\n";
+    assert!(
+        raw.starts_with(streamed),
+        "earlier streamed body cut off before load refusal"
+    );
+    let tail = &raw[streamed.len()..];
+    assert!(tail.starts_with("HTTP/1.1 599 "), "missing 599 refusal");
+    assert!(tail.contains("x-mimic-load: refused; reason=mode\r\n"));
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+}
