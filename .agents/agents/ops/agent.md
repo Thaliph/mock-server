@@ -51,3 +51,5 @@ and only the files named in your brief.
 Report per `policy.md`: agent (`ops`), provider (`antigravity`), model/tier (`flash`), selection
 reason, escalation status, quota status, branch & commit SHA, files changed, checks run with actual
 results, whether e2e is needed, and open questions.
+
+- Add `Confidence` (`high|medium|low` with a percentage grounded in verification coverage), `Confidence gaps` and `To improve confidence`, per the report contract in `.claude/skills/deliver-feature/references/policy.md`.

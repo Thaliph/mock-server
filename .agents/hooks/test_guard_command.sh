@@ -53,9 +53,12 @@ check deny 'scripts/e2e.sh; export CLUSTER=mimic-e2e2'
 check deny 'nohup scripts/e2e.sh'
 check deny 'CLUSTER=mimic-e2e scripts/e2e-autoscaling.sh'
 check deny 'bash -x scripts/e2e.sh'
+check deny 'scripts/e2e-journey.sh'
+check deny 'CLUSTER=mimic-e2e scripts/e2e-journey.sh'
 
 # Must allow
 check allow 'cd w && CLUSTER=mimic-e2e2 timeout 5400 scripts/e2e.sh'
+check allow 'CLUSTER=mimic-journey scripts/e2e-journey.sh'
 check allow 'export CLUSTER=mimic-e2e2; scripts/e2e.sh'
 check allow 'nohup CLUSTER=mimic-e2e2 scripts/e2e.sh'
 check allow 'scripts/e2e-autoscaling.sh'

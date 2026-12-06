@@ -21,6 +21,16 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Features
 
+- Opaque TCP policy in `mock` (#608): added `spec.mock.tcp` (`relay` default, or `refuse` to close
+  opaque TCP without connecting) and sidecar startup `MIMIC_MOCK_TCP`; added
+  `mimic_mock_relayed_total{port}`, `Mimic-Relayed`, and `status.mode.relayed` /
+  `status.mode.relayedTruncated`; opaque traffic to a `spec.mock.passthrough` IP entry now counts as
+  `passthrough` instead of `tunnel`.
+- `MimicWorkload` `ModeApplied` condition (#606): added `status.observedGeneration`,
+  `status.mode.readyReplicas`, condition `ModeApplied` (`PodsFollowing`, `PodsNotFollowing`,
+  `PodsWithoutSidecar`, `NoPulls`), printer column `Applied`, and
+  `mimic_status_deployment_reads_total{result}`.
+
 - Autoscaling on the admission contract (#455, M5), with KEDA's Prometheus scaler on `mimic_admission_utilization`.
   Mimic installs neither KEDA nor a `ScaledObject` and its controller gains no RBAC: reviewed examples ship in
   `deploy/autoscaling/`, outside the chart. `keda-values.yaml` installs the chart `keda` 2.21.1, pinned by the

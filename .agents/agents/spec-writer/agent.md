@@ -57,3 +57,5 @@ never cut Tests):
 - Every untrusted input gets a bound (size, count, depth, time) and a behaviour-table row.
 - Reply in at most 8 lines: agent/provider/model/tier/escalation/quota metadata, comment URL, and
   any open questions.
+
+- Add `Confidence` (`high|medium|low` with a percentage grounded in verification coverage), `Confidence gaps` and `To improve confidence`, per the report contract in `.claude/skills/deliver-feature/references/policy.md`.
