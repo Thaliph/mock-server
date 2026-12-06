@@ -111,3 +111,18 @@ Statuses:
   waiting on external CI or `ship.sh`, `@monitor` stays quiet until CI completes or a worker stalls.
 - **Verification**: Zero spurious coordinator wakeups during `ship.sh` waits in the next `/swarm` run.
 - **Revert condition**: Revert `@monitor` prompt wording without touching code.
+
+### IMP-009 — Deterministic `.agents/` / `.claude/` agent parity and rule-size check (2026-12-06)
+- **Status**: `adopted` (on branch `tooling/check-agent-parity`)
+- **Category**: `tooling-issue`
+- **Evidence**: Two independent retrospective observations (`#187` and `#189`) requested an automated
+  check enforcing 1:1 parity between `.agents/agents/<name>/agent.md` and `.claude/agents/<name>.md`,
+  valid YAML frontmatter, confidence reporting references, `model-allocation.md` coverage, and the
+  24 KB rule-file truncation cap.
+- **Change**: Added `scripts/check-agent-parity.sh`, wired `.agents/hooks/test_guard_agent_parity.sh`
+  into `ci/hooks` (via `.agents/hooks/test_guard_*.sh`), and classified `scripts/check-agent-parity.sh`
+  under `tooling` in `scripts/ci_plan.py` and `docs/SPEC.md` (`FND-10`).
+- **Verification**: `bash scripts/check-agent-parity.sh`, `bash .agents/hooks/test_guard_agent_parity.sh`,
+  and `python3 -m unittest scripts/test_ci_plan.py` pass.
+- **Revert condition**: Remove `scripts/check-agent-parity.sh`, `.agents/hooks/test_guard_agent_parity.sh`,
+  and the `TOOLING_FILES` entry without affecting application crates or runtime behavior.

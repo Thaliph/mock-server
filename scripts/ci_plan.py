@@ -83,7 +83,7 @@ WORKFLOW_FILES = frozenset({"scripts/ci_plan.py", "scripts/test_ci_plan.py"})
 WORKFLOW_SCAN_FILES = frozenset({".github/dependabot.yml", ".github/workflows/scorecard.yml"})
 
 TOOLING_PREFIXES = (".claude/", ".agents/")
-TOOLING_FILES = frozenset({"scripts/lib/guard-command.sh"})
+TOOLING_FILES = frozenset({"scripts/lib/guard-command.sh", "scripts/check-agent-parity.sh"})
 
 # Markdown anywhere outside tooling, the docs tree, and the scripts that check the documentation:
 # release consistency, release notes, wiki publishing, and the threat model (THM-03, run in the docs job).
