@@ -244,6 +244,7 @@ async fn exp_23_only_the_first_deployments_by_name_are_read() {
         hook: None,
         resources: ResourceCache::new(),
         mesh: None,
+        map_limits: MapLimits::default(),
     };
     let (summaries, _) = store.list().await.expect("lists");
     let ours: Vec<_> = summaries
@@ -422,7 +423,7 @@ async fn exp_23_map_route_passes_max_deployments_and_counts_unread_in_dropped_no
     seed_calls(&store, &ns, "delta", &[("ext-d.example.com:443", 200, 1)]).await;
 
     // Corrupt charlie's outbound half: if read_sources ignores limits.max_deployments,
-    // reading charlie emits a WARN log.
+    // parsing charlie emits an ERROR ("stored report unreadable") log.
     let mut conn = redis::Client::open(url.as_str())
         .unwrap()
         .get_multiplexed_async_connection()
@@ -463,15 +464,17 @@ async fn exp_23_map_route_passes_max_deployments_and_counts_unread_in_dropped_no
     );
 
     let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
-    let warns = logs
+    let unexpected_reads = logs
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter(|v| {
-            v["message"] == "stored outbound calls not read" && v["namespace"] == ns.as_str()
+            (v["message"] == "stored outbound calls not read"
+                || v["message"] == "stored report unreadable")
+                && v["namespace"] == ns.as_str()
         })
         .count();
     assert_eq!(
-        warns, 0,
+        unexpected_reads, 0,
         "deployments past max_deployments must not be read"
     );
 }
@@ -485,16 +488,17 @@ async fn exp_23_map_source_warns_once_on_non_unavailable_read_error() {
 
     // Inbound-only deployment has :meta and :report, no :outbound -> ReadError::NotFound.
     seed(&store, &ns, "inbound", &["p1"]).await;
-    // Corrupt :outbound half -> ReadError::Unreadable.
+    // Corrupt :meta version -> stored_report(..., Half::Outbound) returns ReadError::Unreadable.
     seed_calls(&store, &ns, "corrupt", &[("api.example.com:443", 200, 1)]).await;
     let mut conn = redis::Client::open(url.as_str())
         .unwrap()
         .get_multiplexed_async_connection()
         .await
         .unwrap();
-    let _: () = redis::cmd("SET")
-        .arg(&keys(&ns, "corrupt").unwrap().outbound)
-        .arg("{not json")
+    let _: () = redis::cmd("HSET")
+        .arg(&keys(&ns, "corrupt").unwrap().meta)
+        .arg("version")
+        .arg("not-a-number")
         .query_async(&mut conn)
         .await
         .unwrap();
@@ -507,6 +511,30 @@ async fn exp_23_map_source_warns_once_on_non_unavailable_read_error() {
     assert!(node(&body, &format!("dep:{ns}/inbound")).is_some());
     assert!(node(&body, &format!("dep:{ns}/corrupt")).is_some());
     assert_eq!(body["edges"].as_array().unwrap().len(), 0);
+
+    let mut metrics = Metrics::new("controller", "test");
+    let down_ui = Ui {
+        store: self::store("redis://127.0.0.1:1"),
+        metrics: UiMetrics::register(metrics.registry_mut()),
+        renders: Arc::new(Semaphore::new(MAX_RENDERS)),
+        hook: None,
+        resources: ResourceCache::new(),
+        mesh: None,
+        map_limits: MapLimits::default(),
+    };
+    let down = map_source(
+        &down_ui,
+        &crate::store::Summary {
+            namespace: ns.clone(),
+            deployment: "down".to_string(),
+            endpoints: 1,
+            exchanges: 1,
+            sample_bytes: 0,
+            last_push_ms: 0,
+        },
+    )
+    .await;
+    assert_eq!(down.unwrap_err(), ReadError::Unavailable);
 
     let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     let mut warns: Vec<(String, String)> = logs
