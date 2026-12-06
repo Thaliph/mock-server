@@ -40,7 +40,7 @@ FROM docker.io/chromedp/headless-shell:159.0.8154.6@sha256:0a09ac93fbc9e0849dc2b
 
 # Benchmarks (#436, scripts/bench.sh): fortio v1.76.0, the load generator and the echo server of the baseline, published
 # 2026-10-11 (GitHub release), outside the 14-day cooldown.
-FROM docker.io/fortio/fortio:1.76.1@sha256:67bd926e04360c8ec39854ed1644c26c6d850b616c2f8de285f86fa4940fba3b AS fortio
+FROM docker.io/fortio/fortio:1.77.0@sha256:516a4d9369652532ce85c1a7bb7893478fb8deb8f984df01d0a7cd7bcc3afeec AS fortio
 
 # KEDA 2.21.1 (#455, spec §10.7 "Autoscaling on the admission contract"): the images of deploy/autoscaling/keda-values.yaml,
 # published 2026-11-15 (inside the 14-day cooldown until 2026-11-30; the PR merges on or after that date).
