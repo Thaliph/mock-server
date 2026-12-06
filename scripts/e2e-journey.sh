@@ -467,12 +467,12 @@ jrn_04() {
   miss_code=$(kubectl -n jrn-app exec "$fpod" -c app -- python3 -c '
 import urllib.error, urllib.request
 try:
-    with urllib.request.urlopen("http://unrecorded.jrn-upstream.svc:8080/missing", timeout=10) as r:
+    with urllib.request.urlopen("http://users.jrn-upstream.svc:8080/never-recorded", timeout=10) as r:
         print(r.status)
 except urllib.error.HTTPError as e:
     print(e.code)
 ')
-  [[ $miss_code == 599 ]] || fail "jrn_04: expected 599 on unrecorded authority, got $miss_code"
+  [[ $miss_code == 599 ]] || fail "jrn_04: expected 599 on unrecorded endpoint, got $miss_code"
 
   local tcp_refused
   tcp_refused=$(kubectl -n jrn-app exec "$fpod" -c app -- python3 -c '
