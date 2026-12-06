@@ -191,10 +191,11 @@ cleanup() {
   [[ -z ${CHROME:-} ]] || docker rm -f "$CHROME" >/dev/null 2>&1 || true
   [[ -z $WORK ]] || rm -rf "$WORK"
   [[ $KEEP_CLUSTER == 1 ]] || kind delete cluster --name "$CLUSTER"
-  [[ -z ${E2E_KUBECONFIG:-} ]] || rm -f "$E2E_KUBECONFIG"
+  e2e_kubeconfig_cleanup
 }
 trap cleanup EXIT
 
+bash scripts/e2e/test_lib.sh >/dev/null
 e2e_cluster_up
 server=$(kubectl version -o json | sed -n 's/.*"gitVersion": "v\([0-9]*\.[0-9]*\).*/\1/p' | tail -1)
 log "kubernetes $server"
@@ -7615,7 +7616,7 @@ for n in range(5):
 }
 # ha_14_listed: GET /v1/workloads lists ha-14/app (read API of the first controller pod, through a port-forward).
 ha_14_listed() { curl -fs --max-time 5 localhost:18082/v1/workloads | jq -e '[.workloads[] | select(.namespace == "ha-14" and .deployment == "app")] | length == 1' >/dev/null; }
-ha_14_requests || fail "ha_14: the requests to app failed"
+ha_wait 30 ha_14_requests || fail "ha_14: the requests to app failed"
 ui_forward
 for _ in $(seq 45); do ha_14_listed && break; ha_14_requests >/dev/null 2>&1 || true; sleep 2; done
 ha_14_listed || fail "ha_14: /v1/workloads does not list ha-14/app before the upgrade"
