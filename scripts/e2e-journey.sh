@@ -554,8 +554,8 @@ YAML
   TIME_TO_LOAD_S=$((SECONDS - load_t0))
 
   kubectl -n jrn-app get mimicloadtest jrn-load -o json \
-    | jq -e '.status.summary != null and (.status.summary | length > 0)' >/dev/null \
-    || fail "jrn_05: MimicLoadTest status.summary is empty"
+    | jq -e '(.status.results.total.requests // 0) > 0 and (.status.results.endpoints | length) > 0' >/dev/null \
+    || fail "jrn_05: MimicLoadTest status.results is empty"
   [[ $(upstream_count jrn-upstream app=users app) == "$u0" ]] || fail "jrn_05: users received calls during MimicLoadTest"
   [[ $(upstream_count jrn-upstream app=provider provider) == "$p0" ]] || fail "jrn_05: provider received calls during MimicLoadTest"
 
