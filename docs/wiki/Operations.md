@@ -46,6 +46,7 @@ pod on the controller.
 | `mimic_tls_passthrough_destinations` | gauge | none |
 | `mimic_tls_intermediate_expiry_timestamp_seconds` | gauge | none |
 | `mimic_tls_intermediate_requests_total` | counter | `result` (`ok`, `error`, `mismatch`) |
+| `mimic_mock_relayed_total` | counter | `port` (destination port of relayed opaque TCP in mock, up to 32 values then `other`) |
 | `mimic_discovery_exchanges_total` | counter | `direction`, `result` (`recorded`, `not_found`, `invalid`, `endpoint_limit`, `dropped`, `panic`) |
 | `mimic_discovery_bodies_total` | counter | `direction`, `part`, `result` (`parsed`, `empty`, `opaque`, `too_large`, `encoding`, `invalid`, `budget`) |
 | `mimic_discovery_samples_total` | counter | `direction`, `result` (`kept`, `budget`; `replaced`, `rejected` reserved) |
@@ -69,6 +70,7 @@ pod on the controller.
 | `mimic_store_evicted_total` | counter | `kind` |
 | `mimic_store_expired_total` | counter | `kind` |
 | `mimic_status_updates_total` | counter | `result` (`ok`, `error`) |
+| `mimic_status_deployment_reads_total` | counter | `result` (`ok`, `not_found`, `error`) |
 | `mimic_ui_requests_total` | counter | `route` (route pattern or `other`), `code` (read API and UI listener) |
 | `mimic_ui_render_duration_seconds` | histogram | `route` (parse and render of a stored report for `endpoints`, `openapi` and a document) |
 | `mimic_ui_skipped_total` | counter | `reason` (`meta-unreadable`: a list entry left out) |

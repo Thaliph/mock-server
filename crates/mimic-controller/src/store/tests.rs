@@ -366,6 +366,7 @@ async fn ctl_09_torn_staged_write_is_refused_and_never_visible() {
         .arg("digest")
         .arg("")
         .arg("")
+        .arg("redaction")
         .invoke_async(&mut c)
         .await
         .expect("the script runs");
@@ -418,6 +419,7 @@ async fn invoke(
         .arg("digest")
         .arg("")
         .arg("")
+        .arg("redaction")
         .invoke_async(c)
         .await
         .expect("the script runs")
@@ -670,6 +672,7 @@ async fn ctl_10_keys_types_and_field_expiry_with_the_default_ttl() {
         "sample_bytes",
         "report_bytes",
         "outbound_digest",
+        "redaction_digest",
     ]
     .map(String::from)
     .to_vec();

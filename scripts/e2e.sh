@@ -243,10 +243,9 @@ cleanup() {
   [[ -z ${CHROME:-} ]] || docker rm -f "$CHROME" >/dev/null 2>&1 || true
   [[ -z $WORK ]] || rm -rf "$WORK"
   [[ $KEEP_CLUSTER == 1 ]] || kind delete cluster --name "$CLUSTER"
-  [[ -z ${E2E_KUBECONFIG:-} ]] || rm -f "$E2E_KUBECONFIG"
+  e2e_kubeconfig_cleanup
 }
 trap cleanup EXIT
-
 
 install() {
   # The injector must use the images under test too: otherwise injected pods pull the chart's default
@@ -557,6 +556,7 @@ rty_count() {
 
 e2e_bootstrap() {
 WORK=$(mktemp -d)
+bash scripts/e2e/test_lib.sh >/dev/null
 e2e_cluster_up
 server=$(kubectl version -o json | sed -n 's/.*"gitVersion": "v\([0-9]*\.[0-9]*\).*/\1/p' | tail -1)
 log "kubernetes $server"

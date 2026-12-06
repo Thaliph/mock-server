@@ -1474,7 +1474,8 @@ the recorder keeps the first message of each side:
   the pod sets `runAsUser: 1337`), `name-conflict` (an app container is named `mimic-init`,
   `mimic-sidecar` or `mimic-trust-<n>`, or an init container is named `mimic-init` in a pod
   without a `mimic-sidecar` init container, or the pod has a volume named `mimic-trust` or
-  `mimic-token`, or an app container already mounts something at `/etc/mimic/tls`). `unsupported-owner` applies only when injection was asked by
+  `mimic-token`, or any container or init container mounts volume `mimic-trust` or `mimic-token`
+  or mounts anything at `/etc/mimic/tls`). `unsupported-owner` applies only when injection was asked by
   an `enabled` label (pod or namespace); in a `selected` namespace, an unlabelled pod not owned
   by a Deployment is not selected and stays untouched, without annotation. A pod that already has a `mimic-sidecar` init container is
   admitted unchanged (idempotent, `reinvocationPolicy: IfNeeded`).
@@ -1798,7 +1799,7 @@ the recorder keeps the first message of each side:
   | `mimic:v1:{<ns>/<dep>}:report` | string | merged report: canonical §6 JSON, `pod` null, with `last_seen`; from F8 its inbound part only, always `"version": 1` | `MIMIC_STORE_TTL` after the last applied push or, from #609, after the last egress answer that carries `mock` (§7.7) |
   | `mimic:v1:{<ns>/<dep>}:outbound` | string | (F8) merged outbound part: canonical §6.1 JSON, `"version": 2`, outbound scopes only, `pod` null, with `last_seen`; absent while the deployment has no outbound scope | same |
   | `mimic:v1:{<ns>/<dep>}:grpc` | string | (F14) the gRPC overlay: `{"version": 1, "scopes": {"<direction>": {"<scope>": {"<path>": {"<method>": {"<hash>": <§6 sample>}}}}}}`, the full samples (with message and trailers) of the gRPC endpoints, which `:report` and `:outbound` hold without their gRPC parts; absent while no sample holds one. `:meta` `grpc_digest` is the hex SHA-256 of its bytes (absent with it) | same |
-  | `mimic:v1:{<ns>/<dep>}:meta` | hash | `version` (write counter), `updated` (ms of the last applied push), `exchanges`, `endpoints_inbound`, `endpoints_outbound`, `sample_bytes`, `report_bytes` (from F8 of `:report` and `:outbound` together), from F9 `outbound_digest` (`<version>:<hex SHA-256 of :outbound>`, §7.7) | same |
+  | `mimic:v1:{<ns>/<dep>}:meta` | hash | `version` (write counter), `updated` (ms of the last applied push), `exchanges`, `endpoints_inbound`, `endpoints_outbound`, `sample_bytes`, `report_bytes` (from F8 of `:report` and `:outbound` together), from F9 `outbound_digest` (`<version>:<hex SHA-256 of :outbound>`, §7.7), from #621 `redaction_digest` (`<64 hex SHA-256 of rules>`) | same |
   | `mimic:v1:{<ns>/<dep>}:pods` | hash | field `<pod>` → ms of its last push (applied or not) | each field min(24 h, `MIMIC_STORE_TTL`) after its last write |
   | `mimic:v1:{<ns>/<dep>}:seq` | hash | field `<pod>/<session>` → last applied sequence | same as `:pods` fields |
   | `mimic:v1:{<ns>/<dep>}:pulls` | hash | (F10) field `<pod>` → `<mode> <ms>`: the mode the last `200` or `304` egress answer to that pod carried and when (§7.7) | same as `:pods` fields; the key itself `MIMIC_STORE_TTL` after its last write |
@@ -1938,9 +1939,12 @@ the recorder keeps the first message of each side:
     it drops by age and writes. A sample that an older rule let through, and that a newer rule
     or a new `spec.discovery.redact` name now redacts, is therefore redacted by the next
     applied push, also when the deployment is in mock. The controller does it once for each
-    deployment and each set of rules (the names and the mimic version), and keeps the set it
-    did in memory: a new name, a new release or a restart does it again. A write that fails
-    does not mark the set as done. The result is the same as the one of the re-redaction of
+    deployment and each set of rules (the names and the mimic version), and stores a
+    deterministic SHA-256 digest of those rules (`redaction_digest`) in `:meta`: a write runs
+    re-redaction whenever `:meta` `redaction_digest` is absent or differs from the replica's
+    rule digest, so a new name, a new release or a stale replica never leaves stored values
+    unredacted, and an already up-to-date replica skips redundant work. A write that fails
+    does not update `:meta`. The result is the same as the one of the re-redaction of
     a push (idempotent), so a report that the rules do not change stays byte-identical.
   - *The store holds the mocks* (#609): the egress answer of a deployment in mock is its
     `:outbound` and `:grpc` (§7.7). A deletion of these keys, or a restart of a Valkey without
@@ -4082,7 +4086,9 @@ random numbers it hands to the draw.
 
     Each close of rules 4 and 5 writes a `connection` line with `result: mock_closed` and
     `traffic`: `tcp` for rule 4, `silent` for rule 5. Rule 5 writes `silent` also when the
-    client sends non-HTTP bytes, closes, or stalls in an incomplete prefix during the wait. It counts `mimic_mock_connections_total{decision="closed"}`.
+    client sends non-HTTP bytes, closes, stalls in an incomplete prefix during the wait, or is
+    still waiting at graceful shutdown. Each close counts
+    `mimic_mock_connections_total{decision="closed"}`.
     The sidecar writes one INFO `tcp refused in mock` (`target` = `mock`, `destination`,
     `traffic`) per distinct destination per mode period. It writes at most 256 such lines per
     period, then one WARN `tcp refuse log limit reached` until the mode changes.
@@ -5285,12 +5291,14 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   captured.
 - (#605) In `mock`, some outbound traffic still reaches a real destination. The rows of §3.1
   are:
-  - row 1: a pod without a sidecar. Until #606, the `MimicWorkload` status does not show it.
-    From #635, an injection fallback also gives such pods (§7.1 "Fallback").
+  - row 1: a pod without a sidecar. From #606, the `ModeApplied` condition
+    (`PodsWithoutSidecar`) of `MimicWorkload` shows it (§7.4). From #635, an injection fallback
+    also gives such pods (§7.1 "Fallback").
   - row 2: UDP other than port 443, DNS included.
   - row 5: a `spec.mock.passthrough` destination. The user lists it.
-  - row 11: `tcp` and `silent` traffic with `relay`. Until #608, only
-    `mimic_mock_connections_total{decision="tunnel"}` shows it.
+  - row 11: `tcp` and `silent` traffic with `relay`. From #608, `status.mode.relayed`,
+    `mimic_mock_relayed_total{port}` and `tcp relayed in mock` show it, and `spec.mock.tcp: refuse`
+    closes it.
 
   A `silent` connection that then sends HTTP makes one TCP handshake with the destination
   (§3.1). An app container that runs as UID 1337 or has `NET_ADMIN` escapes capture (above).
@@ -7587,6 +7595,7 @@ The spec text is in §7.3 (*Retention in mock*, *The store holds the mocks*, the
 | MRT-03 | **D** (documentation review). `docs/wiki/Operations.md` "Reset" says that the store holds the mocks: a reset of a deployment's keys, or of a Valkey without persistence, empties its mock, and every mocked call gets `599`. It no longer says that the store is safe to delete. It names `mock set emptied` and `mimic_egress_pulls_total{result="emptied"}` as the signals. `docs/wiki/Egress-endpoint.md` lists `emptied`. |
 | MRT-04 | **I** (controller, fake API server, Valkey). With `MIMIC_STORE_TTL=10s` and a `MimicWorkload` in `mock`, a pod that pulls every 2 s and pushes nothing keeps `:report`, `:outbound`, `:grpc` and `:meta` of its deployment for 30 s, each with an expiry of at most 10 s. The keys of another deployment of the namespace expire after 10 s (+ 2 s). With the effective mode `discovery`, the pulls do not refresh the keys, and they expire after 10 s (+ 2 s). A pull when the keys are absent creates no key but the `:pulls` field. **Cap** (`MIMIC_STORE_MAX_DEPLOYMENTS=2`, `MIMIC_STORE_TTL=10s`): with deployments `a` and `b` in mock, which pull every 2 s and push nothing, for 25 s, `mimic:v1:ns:<ns>` still holds both with a score that is at most 10 s old, `mimic:v1:workloads` too, and a push of a third deployment `c` is refused with `507`. A pull of a deployment that is not in the index (`d`, with a `:report` key set by hand) refreshes nothing and adds nothing to the indexes. |
 | MRT-05 | **I** (controller, fake API server, Valkey). A stored `:outbound` holds a sample with the value `v` in the response header `x-xtrafield`. Without a `spec.discovery.redact` name for it, a push leaves the value. After a `MimicWorkload` of the deployment gets `spec.discovery.redact: [xtrafield]`, the next applied push stores that header redacted in `:outbound` and in the answer of the egress route, also with the effective mode `mock`, and a report that the rules do not change is byte-identical before and after. The controller re-redacts once for a set of rules: a second push does not run the redaction again (counted by a test hook), and a new name runs it again. A write that fails (the script refuses it) does not mark the set as done. |
+| MRT-06 | **I** (controller, two `Store` replicas on one Valkey). Replica A holds `spec.discovery.redact: [xtrafield]` and Replica B holds the older empty rule set. After an `A -> B -> A` write sequence (where B introduces a sample holding header `x-xtrafield`), a `B -> A` write sequence, or an upgrade from stored `:meta` without `redaction_digest`, the next applied write by A sees `:meta` `redaction_digest` differs or is absent, re-redacts `:outbound`, and updates `:meta` `redaction_digest` to A's rule digest; a subsequent write by a second replica holding A's rule digest skips re-redaction. |
 
 Out of scope: versioned and immutable mock assets, a deletion API and backups (gap analysis
 #598, other issues). Mesh traffic management is v2.
