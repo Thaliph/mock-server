@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Completeness tests of the sharded e2e suites in scripts/e2e.sh (spec FND-10).
+
+Offline; run from the repository root: python3 -I scripts/test_e2e_suites.py
+The `changes` job of ci.yml runs these before running any suite, so a dropped or misplaced
+section fails fast instead of silently skipping criteria.
+"""
+
+import os
+import re
+import subprocess
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+E2E_SH = ROOT / "scripts" / "e2e.sh"
+CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
+
+SUITE_ARRAY_RE = re.compile(r"(?m)^(SUITE_[A-Z0-9_]+)=\(([^)]+)\)")
+SUITES_RE = re.compile(r"(?m)^SUITES=\(([^)]+)\)")
+SEC_DEF_RE = re.compile(r"(?m)^(sec_[a-z0-9_]+)\(\)\s*\{")
+
+
+def parse_ci_e2e_suites(ci_text):
+    m = re.search(r"(?m)^  e2e:\n(.*?)(?=\n  [a-zA-Z0-9_-]+:\n|\Z)", ci_text, re.S)
+    if not m:
+        raise AssertionError("job 'e2e' not found in ci.yml")
+    sm = re.search(r"(?m)^\s+suite:\s*\[([^\]]+)\]", m.group(1))
+    if not sm:
+        raise AssertionError("matrix.suite not found in e2e job of ci.yml")
+    return [item.strip() for item in sm.group(1).split(",") if item.strip()]
+
+
+class Fnd10E2eSuites(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.e2e_text = E2E_SH.read_text(encoding="utf-8")
+        cls.ci_text = CI_YML.read_text(encoding="utf-8")
+
+    def test_fnd_10_every_section_belongs_to_exactly_one_suite(self):
+        defined = SEC_DEF_RE.findall(self.e2e_text)
+        self.assertEqual(len(defined), len(set(defined)), "duplicate sec_* function definition")
+        defined_set = set(defined)
+
+        suite_arrays = dict(SUITE_ARRAY_RE.findall(self.e2e_text))
+        self.assertEqual(
+            set(suite_arrays),
+            {"SUITE_CORE", "SUITE_DISCOVERY", "SUITE_MESH_HA"},
+        )
+
+        assigned = []
+        for arr_name, body in suite_arrays.items():
+            members = body.split()
+            self.assertTrue(members, f"{arr_name} is empty")
+            assigned.extend(members)
+
+        self.assertEqual(len(assigned), len(set(assigned)), "section assigned to multiple suites")
+        assigned_set = set(assigned)
+        self.assertEqual(
+            defined_set - assigned_set,
+            set(),
+            f"unassigned sec_* functions: {sorted(defined_set - assigned_set)}",
+        )
+        self.assertEqual(
+            assigned_set - defined_set,
+            set(),
+            f"missing sec_* definitions: {sorted(assigned_set - defined_set)}",
+        )
+
+    def test_fnd_10_every_log_is_inside_a_section_or_bootstrap(self):
+        current_fn = None
+        orphaned = []
+        for lineno, line in enumerate(self.e2e_text.splitlines(), 1):
+            m = re.match(r"^(e2e_bootstrap|sec_[a-z0-9_]+|run_suite)\(\)\s*\{$", line)
+            if m:
+                current_fn = m.group(1)
+                continue
+            if re.match(r'^\s*log\s+"', line):
+                if current_fn in (None, "run_suite"):
+                    if 'log "e2e passed on kubernetes $server' not in line:
+                        orphaned.append((lineno, line.strip()))
+        self.assertEqual(orphaned, [], f"orphaned log() calls outside sec_*/e2e_bootstrap: {orphaned}")
+
+    def test_fnd_10_list_suites_matches_ci_matrix(self):
+        sm = SUITES_RE.search(self.e2e_text)
+        self.assertIsNotNone(sm, "SUITES=(...) not found in scripts/e2e.sh")
+        declared = sm.group(1).split()
+
+        proc = subprocess.run(
+            ["bash", str(E2E_SH), "--list-suites"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        listed = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(listed, declared)
+        self.assertEqual(listed, parse_ci_e2e_suites(self.ci_text))
+
+    def test_fnd_10_unknown_suite_exits_two(self):
+        proc = subprocess.run(
+            ["bash", str(E2E_SH), "--suite", "invalid"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 2)
+
+        env = os.environ.copy()
+        env["E2E_SUITE"] = "invalid"
+        proc_env = subprocess.run(
+            ["bash", str(E2E_SH)],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+        )
+        self.assertEqual(proc_env.returncode, 2)
+
+    def test_fnd_10_prod_valkey_ha_runs_last_in_last_suite(self):
+        sm = SUITES_RE.search(self.e2e_text)
+        self.assertIsNotNone(sm)
+        self.assertEqual(sm.group(1).split()[-1], "mesh-ha")
+        suite_arrays = dict(SUITE_ARRAY_RE.findall(self.e2e_text))
+        self.assertEqual(suite_arrays["SUITE_MESH_HA"].split()[-1], "sec_prod_valkey_ha")
+
+
+if __name__ == "__main__":
+    unittest.main()
