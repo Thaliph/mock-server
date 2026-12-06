@@ -13,8 +13,8 @@ fi
 RELEASE=${RELEASE:-mimic}
 NS=${NS:-mimic-system}
 TAG=${TAG:-jrn-$(git rev-parse --short HEAD 2>/dev/null || echo dev)}
-IMAGE=${IMAGE:-mimic:$TAG}
-INIT_IMAGE=${INIT_IMAGE:-mimic-init:$TAG}
+IMAGE=${IMAGE:-ghcr.io/thaliph/mimic:$TAG}
+INIT_IMAGE=${INIT_IMAGE:-ghcr.io/thaliph/mimic-init:$TAG}
 PY_DERIVED="mimic-e2e-python:$TAG"
 KEEP_CLUSTER=${KEEP_CLUSTER:-0}
 SKIP_BUILD=${SKIP_BUILD:-0}
