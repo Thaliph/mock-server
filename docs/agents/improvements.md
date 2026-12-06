@@ -68,3 +68,46 @@ Statuses:
   `graphify-out/` so Graphify indexes only mimic's own Rust, Helm, scripts, and docs.
 - **Verification**: Rebuild `graphify-out/` on latest `origin/main` and verify zero
   `swagger-ui-bundle.js` hubs appear in `GRAPH_REPORT.md`.
+
+### IMP-005 — Check uncommitted diffs in `scripts/check-test-messages.sh` (2026-12-06)
+- **Status**: `proposed` (Review required: maintainer)
+- **Category**: `tooling-issue`
+- **Evidence**: `scripts/check-test-messages.sh origin/main` inspects only committed `origin/main..HEAD`
+  changes, yielding false passes when workers run it before committing (`#651` `ci/lint` failure).
+- **Proposed change**: Extend `scripts/check-test-messages.sh` (or add a working-tree pass) to scan
+  both `origin/main..HEAD` and uncommitted/staged diffs so sandboxed workers catch interpolated test
+  assertion messages before handoff.
+- **Verification**: Add a regression case with an uncommitted interpolated `assert!` and verify
+  `scripts/check-test-messages.sh` fails.
+- **Revert condition**: Revert the script change without affecting CI or application crates.
+
+### IMP-006 — Run `scripts/test_ci_plan.py` when changing `include_str!` or golden files (2026-12-06)
+- **Status**: `proposed` (Review required: maintainer)
+- **Category**: `tooling-issue`
+- **Evidence**: PR `#648` failed `ci/changes` because `deploy/helm/golden/default.yaml` (an
+  `include_str!` target in Rust) was not classified as `rust` in `scripts/ci_plan.py`.
+- **Proposed change**: Run `python3 -m unittest scripts/test_ci_plan.py` whenever a PR adds or
+  moves a file included via `include_str!` (such as golden chart renders).
+- **Verification**: `python3 -m unittest scripts/test_ci_plan.py` passes locally before push.
+- **Revert condition**: Documentation/checklist only; trivially reversible.
+
+### IMP-007 — Run `store::tests` whenever touching Valkey `:meta` fields (2026-12-06)
+- **Status**: `proposed` (Review required: maintainer)
+- **Category**: `recurring-process-weakness`
+- **Evidence**: PR `#652` (`#621` `MRT-06`) passed targeted `mrt_06_` tests locally but broke
+  `store::tests::digest` (`pul_06_the_other_meta_fields_are_what_f8_writes`) in CI.
+- **Proposed change**: Require `cargo test -p mimic-controller -- store::tests` (with local Valkey)
+  before push whenever a change touches Valkey `:meta` fields or `store.rs` keys.
+- **Verification**: `store::tests::digest` passes locally before push.
+- **Revert condition**: Checklist rule only; reversible without code impact.
+
+### IMP-008 — Suppress `@monitor` stall pings while coordinator is parked on external CI (2026-12-06)
+- **Status**: `proposed` (Review required: maintainer)
+- **Category**: `recurring-process-weakness`
+- **Evidence**: During the 2026-12-05–06 session, `@monitor` stall pings every ~9 minutes woke the
+  coordinator while it was intentionally parked at 4–5% Gemini quota waiting on 50-minute `ship.sh`
+  CI runs.
+- **Proposed change**: Update the `@monitor` brief/protocol so that once `@coordinator` posts it is
+  waiting on external CI or `ship.sh`, `@monitor` stays quiet until CI completes or a worker stalls.
+- **Verification**: Zero spurious coordinator wakeups during `ship.sh` waits in the next `/swarm` run.
+- **Revert condition**: Revert `@monitor` prompt wording without touching code.
