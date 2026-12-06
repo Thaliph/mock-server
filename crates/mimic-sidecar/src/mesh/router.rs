@@ -946,4 +946,63 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn cbr_14_backend_record_admit_and_plan_handle_10000_endpoints_cleanly() {
+        let mut policy = mimic_core::mesh::policy::defaults();
+        policy.outlier_detection.consecutive_failures = 1;
+        policy.outlier_detection.max_ejection_percent = 100;
+        let retry = Arc::new(ServiceRetry::new(&policy));
+        let backend = Backend::new(
+            "shop/cart",
+            "shop/cart:80".to_string(),
+            retry,
+            &policy.outlier_detection,
+        );
+        let metrics = MeshMetrics::new(10_000);
+        let addrs: Vec<SocketAddr> = (0..10_000usize)
+            .map(|i| SocketAddr::from(([10, 0, (i / 250) as u8, (i % 250) as u8 + 1], 8080)))
+            .collect();
+        backend.update(
+            &addrs,
+            Duration::ZERO,
+            Duration::ZERO,
+            &policy.outlier_detection,
+            &metrics,
+        );
+        let router = Router::new(&policy, 10_000);
+        let target = addrs[9_999];
+
+        // 0 % ejected: admit succeeds, record healthy ejects nothing.
+        let p = backend.admit(&router).expect("0% admitted");
+        drop(p);
+        backend.record(&router, target, outlier::Outcome::Head(200));
+
+        // 50 % ejected (ejected sorting first).
+        for &a in addrs.iter().take(5_000) {
+            backend.record(&router, a, outlier::Outcome::Reset);
+        }
+        let p = backend.admit(&router).expect("50% admitted");
+        drop(p);
+        backend.record(&router, target, outlier::Outcome::Head(200));
+
+        // 90 % ejected (first 9000): plan still selects from live 9000..10000.
+        for &a in addrs.iter().skip(5_000).take(4_000) {
+            backend.record(&router, a, outlier::Outcome::Reset);
+        }
+        let mut planner = Planner::new(0);
+        let Plan::Pod(picked) = backend.plan(&router, &mut planner) else {
+            panic!("live endpoints remain at 90%");
+        };
+        let picked_addr = picked.0.addr;
+        drop(picked);
+        assert!(addrs[9_000..].contains(&picked_addr));
+
+        // 100 % ejected: admit refuses all_ejected, record is a no-op.
+        for &a in addrs.iter().skip(9_000) {
+            backend.record(&router, a, outlier::Outcome::Reset);
+        }
+        assert!(backend.admit(&router).is_err());
+        backend.record(&router, target, outlier::Outcome::Head(200));
+    }
 }
