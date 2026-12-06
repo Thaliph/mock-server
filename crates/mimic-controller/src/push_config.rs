@@ -358,4 +358,35 @@ mod tests {
             (64 << 10, 64 << 10)
         );
     }
+
+    #[test]
+    fn map_02_max_assets_per_deployment_has_default_and_bounds() {
+        let config = PushConfig::from_env(&env(&[])).expect("the defaults are valid");
+        assert_eq!(config.store.max_assets, 8);
+        assert_eq!(
+            PushConfig::from_env(&env(&[("MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT", "1")]))
+                .expect("min bound")
+                .store
+                .max_assets,
+            1
+        );
+        assert_eq!(
+            PushConfig::from_env(&env(&[("MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT", "64")]))
+                .expect("max bound")
+                .store
+                .max_assets,
+            64
+        );
+        for value in ["0", "65", "many", "-1"] {
+            let error =
+                PushConfig::from_env(&env(&[("MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT", value)]))
+                    .err()
+                    .expect("invalid max_assets refused");
+            assert!(
+                error
+                    .to_string()
+                    .contains("MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT")
+            );
+        }
+    }
 }

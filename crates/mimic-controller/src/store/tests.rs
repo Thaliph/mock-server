@@ -134,6 +134,11 @@ fn ctl_05_key_names_are_byte_exact() {
     assert_eq!(k.pulls, "mimic:v1:{shop/pay.v2}:pulls");
     assert_eq!(k.relayed, "mimic:v1:{shop/pay.v2}:relayed");
     assert_eq!(k.sets, "mimic:v1:{shop/pay.v2}:sets");
+    assert_eq!(k.assets, "mimic:v1:{shop/pay.v2}:assets");
+    assert_eq!(
+        k.asset(&"a".repeat(64)),
+        format!("mimic:v1:{{shop/pay.v2}}:asset:{}", "a".repeat(64))
+    );
     assert_eq!(k.seq, "mimic:v1:{shop/pay.v2}:seq");
     assert_eq!(k.ns_index, "mimic:v1:ns:shop");
     assert_eq!(k.workloads, "mimic:v1:workloads");
@@ -911,6 +916,7 @@ fn ctl_18_the_logged_set_stays_bounded_for_deployments_that_never_come_back() {
     assert!(!store.once("ns", "live", "stored meta unreadable"));
 }
 
+mod assets;
 mod digest;
 mod load;
 mod plh;

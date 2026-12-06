@@ -1,0 +1,326 @@
+//! #611 (`MAP-02`): POST / GET `/v1/workloads/{namespace}/{deployment}/assets`, CSRF guards,
+//! re-redaction before pinning, immutability across later pushes, and bounds.
+
+use axum::http::header;
+use mimic_core::discovery::egress::{EgressSet, FORMAT};
+use mimic_core::discovery::report::Via;
+use mimic_core::discovery::scope::ScopeKey;
+
+use super::*;
+use crate::resources::ResourceCache;
+use crate::store::sha256_hex;
+use crate::workloads::WorkloadCache;
+
+fn store_with_cap(url: &str, max_assets: usize) -> Arc<Store> {
+    let mut metrics = Metrics::new("controller", "test");
+    Store::new(
+        redis::Client::open(url).expect("a valid URL"),
+        StoreConfig {
+            ttl: Duration::from_secs(30 * DAY),
+            limits: LIMITS,
+            max_deployments: 50,
+            max_assets,
+        },
+        StoreMetrics::register(metrics.registry_mut()),
+    )
+}
+
+fn app_with(store: &Arc<Store>, max_egress: usize) -> Router {
+    router_full(
+        store.clone(),
+        UiMetrics::default(),
+        ResourceCache::new(),
+        None,
+        max_egress,
+    )
+}
+
+async fn send(
+    app: &Router,
+    method: Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+) -> (u16, HeaderMap, Vec<u8>) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "127.0.0.1:8080");
+    for (k, v) in headers {
+        builder = builder.header(*k, *v);
+    }
+    let mut request = builder.body(Body::from(body)).unwrap();
+    let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+    request.extensions_mut().insert(ConnectInfo(peer));
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let resp_headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
+    (status, resp_headers, bytes)
+}
+
+fn outbound_push(pod: &str, seq: u64, path: &str, secret_header: Option<&str>) -> Push {
+    let mut report = Report::new(Some(pod.to_string()));
+    let headers: Vec<(&str, &str)> = secret_header
+        .map(|secret| vec![("x-pin-secret", secret)])
+        .unwrap_or_default();
+    let obs = Observation {
+        req_headers: &headers,
+        ..Default::default()
+    };
+    report.record_at(
+        ScopeKey::Authority("api.example.com:80".to_string()),
+        &Via {
+            tls: false,
+            sni: None,
+            dst: None,
+        },
+        &LIMITS,
+        &Redactor::default(),
+        &Exchange {
+            direction: Direction::Outbound,
+            port: 80,
+            method: "GET",
+            path,
+            status: 200,
+            head_ms: 3,
+            host: None,
+            grpc: false,
+            observation: obs,
+        },
+    );
+    let today = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() / DAY);
+    report.stamp(today);
+    Push {
+        pod: pod.to_string(),
+        seq: Some(SeqId::parse(SESSION, seq).expect("valid seq")),
+        json: report.to_json().expect("serialises"),
+    }
+}
+
+#[tokio::test]
+async fn map_02_post_and_get_assets_pin_list_cap_reredact_and_csrf() {
+    let store = store_with_cap(&valkey_url(), 2);
+    let workloads = Arc::new(WorkloadCache::new());
+    store.set_workloads(workloads.clone());
+    let app = app_with(&store, 1 << 20);
+    let ns = unique("map02u");
+
+    // Empty / invalid names / inbound-only return 400 or 404.
+    let (bad, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/v1/workloads/{ns}/Bad/assets"),
+        &[("content-type", "application/json")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(bad, 400);
+
+    let (empty_list, _, body) = send(
+        &app,
+        Method::GET,
+        &format!("/v1/workloads/{ns}/pay/assets"),
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(empty_list, 200);
+    let parsed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed, serde_json::json!({ "assets": [] }));
+
+    // Inbound-only deployment has no outbound data -> 404 on POST.
+    seed(&store, &ns, "inbound-only", &["p1"]).await;
+    let (missing, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/v1/workloads/{ns}/inbound-only/assets"),
+        &[("content-type", "application/json")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(missing, 404);
+
+    // Push outbound with custom header, then configure redact rule after push.
+    store
+        .push(
+            &ns,
+            "pay",
+            outbound_push("pay-1", 1, "/v1/items", Some("CANARY-PIN-SECRET")),
+        )
+        .await
+        .expect("outbound pushed");
+    workloads.apply(&ns, "w1", "pay", vec![], vec!["x-pin-secret".to_string()]);
+
+    let route = format!("/v1/workloads/{ns}/pay/assets");
+
+    // 415 without application/json.
+    let (s415, _, _) = send(&app, Method::POST, &route, &[], Vec::new()).await;
+    assert_eq!(s415, 415);
+    let (s415_txt, _, _) = send(
+        &app,
+        Method::POST,
+        &route,
+        &[("content-type", "text/plain")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(s415_txt, 415);
+
+    // 403 on bad Origin or Sec-Fetch-Site.
+    let (bad_origin, _, _) = send(
+        &app,
+        Method::POST,
+        &route,
+        &[
+            ("content-type", "application/json"),
+            ("origin", "https://evil.example"),
+        ],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(bad_origin, 403);
+    let (bad_fetch, _, _) = send(
+        &app,
+        Method::POST,
+        &route,
+        &[
+            ("content-type", "application/json"),
+            ("sec-fetch-site", "cross-site"),
+        ],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(bad_fetch, 403);
+
+    // 413 on > 1 KiB body; 400 on malformed JSON or non-empty JSON object.
+    let (s413, _, _) = send(
+        &app,
+        Method::POST,
+        &route,
+        &[("content-type", "application/json")],
+        vec![b' '; 1025],
+    )
+    .await;
+    assert_eq!(s413, 413);
+    let (s400_bad, _, _) = send(
+        &app,
+        Method::POST,
+        &route,
+        &[("content-type", "application/json")],
+        b"{\"extra\":1}".to_vec(),
+    )
+    .await;
+    assert_eq!(s400_bad, 400);
+
+    // 405 preserves Allow: GET, HEAD, POST.
+    let (s405, hdr405, _) = send(&app, Method::DELETE, &route, &[], Vec::new()).await;
+    assert_eq!(s405, 405);
+    let allow = hdr405
+        .get(header::ALLOW)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(allow.contains("GET") && allow.contains("POST"));
+
+    // Valid POST creates pinned asset (201) and applies re-redaction.
+    let (s201, _, b201) = send(
+        &app,
+        Method::POST,
+        &route,
+        &[
+            ("content-type", "application/json; charset=utf-8"),
+            ("origin", "http://127.0.0.1:8080"),
+            ("sec-fetch-site", "same-origin"),
+        ],
+        b"{}".to_vec(),
+    )
+    .await;
+    assert_eq!(s201, 201);
+    let created: Value = serde_json::from_slice(&b201).unwrap();
+    let digest_1 = created["asset"].as_str().expect("digest").to_string();
+    assert_eq!(digest_1.len(), 64);
+    assert!(created["pinned_at"].as_str().is_some());
+    let stored_1 = store
+        .read_asset(&ns, "pay", &digest_1)
+        .await
+        .expect("read ok")
+        .expect("asset stored");
+    let stored_str = String::from_utf8(stored_1.clone()).unwrap();
+    assert!(!stored_str.contains("CANARY-PIN-SECRET"));
+    let parsed_set = EgressSet::from_json(&stored_str).expect("valid egress set");
+    assert_eq!(parsed_set.format, FORMAT);
+    assert_eq!(sha256_hex(&stored_1), digest_1);
+
+    // Idempotent POST returns 200.
+    let (s200, _, b200) = send(
+        &app,
+        Method::POST,
+        &route,
+        &[("content-type", "application/json")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(s200, 200);
+    let same: Value = serde_json::from_slice(&b200).unwrap();
+    assert_eq!(same["asset"], created["asset"]);
+
+    // Later push modifies :outbound, pinned asset 1 stays byte-identical.
+    store
+        .push(&ns, "pay", outbound_push("pay-1", 2, "/v2/other", None))
+        .await
+        .expect("second push");
+    assert_eq!(
+        store.read_asset(&ns, "pay", &digest_1).await,
+        Ok(Some(stored_1.clone()))
+    );
+
+    // Second pin creates asset 2 (201); third push + pin hits cap 2 -> 507.
+    let (s201_2, _, _) = send(
+        &app,
+        Method::POST,
+        &route,
+        &[("content-type", "application/json")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(s201_2, 201);
+    store
+        .push(&ns, "pay", outbound_push("pay-1", 3, "/v3/more", None))
+        .await
+        .expect("third push");
+    let (s507, _, _) = send(
+        &app,
+        Method::POST,
+        &route,
+        &[("content-type", "application/json")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(s507, 507);
+
+    // GET lists both live pinned assets.
+    let (g200, _, gbody) = send(&app, Method::GET, &route, &[], Vec::new()).await;
+    assert_eq!(g200, 200);
+    let listed: Value = serde_json::from_slice(&gbody).unwrap();
+    assert_eq!(listed["assets"].as_array().unwrap().len(), 2);
+
+    // Tiny max_egress cap returns 507 on POST.
+    let tight = app_with(&store, 8);
+    let (s507_size, _, _) = send(
+        &tight,
+        Method::POST,
+        &route,
+        &[("content-type", "application/json")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(s507_size, 507);
+}
