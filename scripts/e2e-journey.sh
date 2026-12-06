@@ -503,6 +503,7 @@ jrn_05() {
   local digest u0 p0 load_t0
   digest=$(e2e_image_digest "$IMAGE")
   [[ -n $digest ]] || fail "jrn_05: could not resolve digest for $IMAGE"
+  docker exec "$CLUSTER-control-plane" ctr -n k8s.io images tag --force "$IMAGE" "${IMAGE%:*}@$digest" >/dev/null
 
   e2e_helm_install "$RELEASE" "$NS" "$IMAGE" "$INIT_IMAGE" \
     --set loadTest.enabled=true --set image.digest="$digest"
