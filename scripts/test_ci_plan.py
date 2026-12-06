@@ -142,7 +142,6 @@ class Fnd10Classification(unittest.TestCase):
             ".agents/agents/ops.md",
             ".agents/skills/deliver-feature/SKILL.md",
             "scripts/lib/guard-command.sh",
-            "scripts/check-agent-parity.sh",
         ):
             with self.subTest(path=path):
                 r = run([path])

@@ -119,10 +119,9 @@ Statuses:
   check enforcing 1:1 parity between `.agents/agents/<name>/agent.md` and `.claude/agents/<name>.md`,
   valid YAML frontmatter, confidence reporting references, `model-allocation.md` coverage, and the
   24 KB rule-file truncation cap.
-- **Change**: Added `scripts/check-agent-parity.sh`, wired `.agents/hooks/test_guard_agent_parity.sh`
-  into `ci/hooks` (via `.agents/hooks/test_guard_*.sh`), and classified `scripts/check-agent-parity.sh`
-  under `tooling` in `scripts/ci_plan.py` and `docs/SPEC.md` (`FND-10`).
-- **Verification**: `bash scripts/check-agent-parity.sh`, `bash .agents/hooks/test_guard_agent_parity.sh`,
-  and `python3 -m unittest scripts/test_ci_plan.py` pass.
-- **Revert condition**: Remove `scripts/check-agent-parity.sh`, `.agents/hooks/test_guard_agent_parity.sh`,
-  and the `TOOLING_FILES` entry without affecting application crates or runtime behavior.
+- **Change**: Added `.agents/hooks/test_guard_agent_parity.sh` (runs automatically in `ci/hooks` via
+  `.agents/hooks/test_guard_*.sh` and includes 3 negative-case self-tests in `mktemp -d`), keeping
+  `scripts/ci_plan.py` and `docs/SPEC.md` untouched so changes trigger only `gate_hooks` + `gate_docs`.
+- **Verification**: `bash .agents/hooks/test_guard_agent_parity.sh` passes (live repo + 3 negative cases).
+- **Revert condition**: Remove `.agents/hooks/test_guard_agent_parity.sh` without affecting
+  application crates or runtime behavior.
