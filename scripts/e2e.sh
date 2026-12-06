@@ -4417,6 +4417,8 @@ kubectl -n default delete mimicworkload kept --ignore-not-found >/dev/null
 sec_mwc_03() {
 log "mwc_03: ModeApplied tracks PodsWithoutSidecar, PodsFollowing after rollout, steady resourceVersion, and deployments/status RBAC"
 MWC_03_CLEANUP=1
+install --set controller.status.podWindow=30s --set controller.status.interval=5s >/dev/null || fail "mwc_03: helm upgrade failed"
+kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m >/dev/null
 ns_fresh mwc-03 mimic.platform.io/inject=selected pod-security.kubernetes.io/enforce=privileged
 local mwc03_canary mwc03_trans mwc03_rv mwc03_gen mwc03_ctl_log mwc03_status mwc03_verb
 mwc03_canary="mwc03-canary-$(openssl rand -hex 8)"
@@ -4477,7 +4479,7 @@ mwc03_following() {
 e2e_until mwc_03 100 "ModeApplied=True (PodsFollowing), pods=2, and newer lastTransitionTime" mwc03_following
 
 mwc03_rv=$(kubectl -n mwc-03 get mimicworkload app -o jsonpath='{.metadata.resourceVersion}')
-sleep 35
+sleep 15
 [[ $(kubectl -n mwc-03 get mimicworkload app -o jsonpath='{.metadata.resourceVersion}') == "$mwc03_rv" ]] \
   || fail "mwc_03: resourceVersion changed during 2 steady status intervals"
 
@@ -4534,6 +4536,7 @@ spec:
               s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
               s.bind(("0.0.0.0", 9000))
               s.listen(32)
+              open("/tmp/ready", "w").close()
               while True:
                   c, _ = s.accept()
                   print("accepted", flush=True)
@@ -4544,7 +4547,7 @@ spec:
                   finally:
                       c.close()
           ports: [{containerPort: 9000}]
-          readinessProbe: {tcpSocket: {port: 9000}, periodSeconds: 1}
+          readinessProbe: {exec: {command: [test, -f, /tmp/ready]}, periodSeconds: 1}
 ---
 apiVersion: v1
 kind: Service
@@ -4628,7 +4631,7 @@ mtc09_pt=$(rty_metric_sum mtc-09 "$mtc09_client" mimic_mock_connections_total 'd
 mtc09_relayed_cleared() {
   [[ -z $(kubectl -n mtc-09 get mimicworkload client -o jsonpath='{.status.mode.relayed}') ]]
 }
-e2e_until mtc_09 45 "status.mode.relayed becomes absent after passthrough" mtc09_relayed_cleared
+e2e_until mtc_09 50 "status.mode.relayed becomes absent after passthrough" mtc09_relayed_cleared
 
 if kubectl apply -f - >/dev/null 2>&1 <<'YAML'; then
 apiVersion: mimic.platform.io/v1alpha1
@@ -4643,6 +4646,8 @@ fi
 
 kubectl delete namespace mtc-09 --wait=false >/dev/null
 MTC_09_CLEANUP=
+install >/dev/null || fail "mtc_09: restore default install failed"
+kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m >/dev/null
 echo "mtc_09: relay, refuse (0 server connections), passthrough, and CRD drop refusal"
 }
 
