@@ -76,6 +76,30 @@ except urllib.error.HTTPError as e:
 ' "http://front.jrn-app.svc:8080$path" "$canary"
 }
 
+wait_client_200() {
+  local path=$1 end=$((SECONDS + 30)) status
+  while (( SECONDS < end )); do
+    status=$(client_get "$path" | jq -r '.status' 2>/dev/null || echo 0)
+    [[ $status == 200 ]] && return 0
+    sleep 2
+  done
+  return 1
+}
+
+wait_webhook_ready() {
+  local end=$((SECONDS + 60)) ca ready
+  while (( SECONDS < end )); do
+    ca=$(kubectl get mutatingwebhookconfiguration "$RELEASE-injector" -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null || true)
+    ready=$(kubectl -n "$NS" get endpointslices -l "kubernetes.io/service-name=$RELEASE-controller" -o json 2>/dev/null \
+      | jq -r '[.items[].endpoints[]? | select(.conditions.ready == true)] | length' 2>/dev/null || echo 0)
+    if [[ -n $ca && ${ready:-0} -ge 1 ]]; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
 client_put() {
   local path=$1 canary=$2
   kubectl -n jrn-client exec deploy/client -- python3 -c '
@@ -91,6 +115,30 @@ except urllib.error.HTTPError as e:
     body = e.read().decode("utf-8", "replace")
     print(json.dumps({"status": e.code, "body": body}))
 ' "http://front.jrn-app.svc:8080$path" "$canary"
+}
+
+wait_client_200() {
+  local path=$1 end=$((SECONDS + 30)) status
+  while (( SECONDS < end )); do
+    status=$(client_get "$path" | jq -r '.status' 2>/dev/null || echo 0)
+    [[ $status == 200 ]] && return 0
+    sleep 2
+  done
+  return 1
+}
+
+wait_webhook_ready() {
+  local end=$((SECONDS + 60)) ca ready
+  while (( SECONDS < end )); do
+    ca=$(kubectl get mutatingwebhookconfiguration "$RELEASE-injector" -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null || true)
+    ready=$(kubectl -n "$NS" get endpointslices -l "kubernetes.io/service-name=$RELEASE-controller" -o json 2>/dev/null \
+      | jq -r '[.items[].endpoints[]? | select(.conditions.ready == true)] | length' 2>/dev/null || echo 0)
+    if [[ -n $ca && ${ready:-0} -ge 1 ]]; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
 }
 
 TOTAL_T0=$SECONDS
@@ -109,6 +157,7 @@ jrn_01() {
   kubectl label --overwrite namespace "$NS" \
     pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/warn=restricted >/dev/null
   e2e_helm_install "$RELEASE" "$NS" "$IMAGE" "$INIT_IMAGE"
+  wait_webhook_ready || fail "jrn_01: webhook caBundle or controller EndpointSlice not ready"
 
   e2e_ca_init "$WORK" e2e-ca
   e2e_issue_cert "$WORK" provider e2e-ca provider.jrn-upstream.svc
@@ -232,6 +281,25 @@ spec:
 ---
 apiVersion: apps/v1
 kind: Deployment
+metadata: {name: client, namespace: jrn-client}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: client}}
+  template:
+    metadata: {labels: {app: client}}
+    spec:
+      containers:
+        - name: app
+          image: $py_img
+          command: ["sleep", "infinity"]
+YAML
+
+  wait_for 30 kubectl -n jrn-app get mimicworkload front >/dev/null || fail "jrn_01: MimicWorkload front not visible"
+  sleep 2
+
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: apps/v1
+kind: Deployment
 metadata: {name: front, namespace: jrn-app}
 spec:
   replicas: 2
@@ -257,20 +325,6 @@ metadata: {name: front, namespace: jrn-app}
 spec:
   selector: {app: front}
   ports: [{port: 8080, targetPort: 8080}]
----
-apiVersion: apps/v1
-kind: Deployment
-metadata: {name: client, namespace: jrn-client}
-spec:
-  replicas: 1
-  selector: {matchLabels: {app: client}}
-  template:
-    metadata: {labels: {app: client}}
-    spec:
-      containers:
-        - name: app
-          image: $py_img
-          command: ["sleep", "infinity"]
 YAML
 
   kubectl -n jrn-upstream rollout status deploy/users --timeout=3m >/dev/null
@@ -294,8 +348,8 @@ YAML
       || fail "jrn_01: untargeted pod $p was injected"
   done
 
-  [[ $(client_get /front/users/1 | jq -r '.status') == 200 ]] || fail "jrn_01: live GET users failed"
-  [[ $(client_get /front/provider/ping | jq -r '.status') == 200 ]] || fail "jrn_01: live GET provider failed"
+  wait_client_200 /front/users/1 || fail "jrn_01: live GET users failed"
+  wait_client_200 /front/provider/ping || fail "jrn_01: live GET provider failed"
   JRN_01_S=$((SECONDS - t0))
 }
 
@@ -444,7 +498,7 @@ jrn_05() {
   e2e_helm_install "$RELEASE" "$NS" "$IMAGE" "$INIT_IMAGE" \
     --set loadTest.enabled=true --set image.digest="$digest"
   kubectl -n "$NS" rollout status deploy/"$RELEASE"-controller --timeout=3m >/dev/null
-  sleep 5
+  wait_webhook_ready || fail "jrn_05: controller EndpointSlice not ready after loadTest upgrade"
 
   u0=$(upstream_count jrn-upstream app=users app)
   p0=$(upstream_count jrn-upstream app=provider provider)
@@ -504,8 +558,8 @@ YAML
     ' >/dev/null || fail "jrn_05: restarted pod $p still has mimic containers or annotations"
   done
 
-  [[ $(client_get /front/users/10 | jq -r '.status') == 200 ]] || fail "jrn_05: live GET users failed after removal"
-  [[ $(client_get /front/provider/ok | jq -r '.status') == 200 ]] || fail "jrn_05: live GET provider failed after removal"
+  wait_client_200 /front/users/10 || fail "jrn_05: live GET users failed after removal"
+  wait_client_200 /front/provider/ok || fail "jrn_05: live GET provider failed after removal"
   TIME_TO_REMOVE_S=$((SECONDS - rem_t0))
 
   kubectl delete namespace jrn-app jrn-upstream jrn-client --ignore-not-found --wait=false >/dev/null
