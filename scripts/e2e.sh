@@ -3472,6 +3472,96 @@ log "mck_19: spec.mode mock makes status.mode converge to mock with 2 pods, and 
 mock_before_switch=$(mck_sidecar "$MOCKED") || fail "mck_19: cannot read the sidecar access lines of front"
 kubectl -n mck-19 patch mimicworkload front --type merge -p '{"spec":{"mode":"mock"}}' >/dev/null
 mode_wait mock 2 0 150 || fail "mck_19: status.mode did not converge to mock with 2 pods within 2 pull intervals: $(kubectl -n mck-19 get mimicworkload front -o jsonpath='{.status.mode}')"
+
+# MSX-04 (E), spec §12.NN: spec.mock.match CRD validation, strict default (599 no_match), switch to lenient and back.
+log "msx_04: spec.mock.match defaults to strict (599 no_match), switches to lenient and back with no restart"
+msx_04_apply() {
+  printf 'apiVersion: mimic.platform.io/v1alpha1\nkind: MimicWorkload\nmetadata: {name: msx-04-crd, namespace: mck-19}\n%s\n' "$1" \
+    | kubectl apply -f - >/dev/null 2>&1
+}
+msx_04_apply "spec: {deployment: msx-04-dummy, mock: {match: strict}}" || fail "msx_04: CRD rejected spec.mock.match: strict"
+msx_04_apply "spec: {deployment: msx-04-dummy, mock: {match: lenient}}" || fail "msx_04: CRD rejected spec.mock.match: lenient"
+! msx_04_apply "spec: {deployment: msx-04-dummy, mock: {match: Strict}}" || fail "msx_04: CRD accepted spec.mock.match: Strict"
+! msx_04_apply "spec: {deployment: msx-04-dummy, mock: {match: exact}}" || fail "msx_04: CRD accepted spec.mock.match: exact"
+! msx_04_apply "spec: {deployment: msx-04-dummy, mock: {match: 1}}" || fail "msx_04: CRD accepted spec.mock.match: 1"
+msx_04_apply "spec: {deployment: msx-04-dummy, mock: {latencyFactor: 1}}" || fail "msx_04: CRD rejected spec.mock without match"
+[[ $(kubectl -n mck-19 get mimicworkload msx-04-crd -o jsonpath='{.spec.mock.match}') == strict ]] \
+  || fail "msx_04: spec.mock without match did not default to strict"
+kubectl -n mck-19 delete mimicworkload msx-04-crd --ignore-not-found >/dev/null
+
+msx_pod=${mck_pods_now%% *}
+msx_users_before=$(mck_users 'true') || fail "msx_04: cannot count the access lines of the users pods"
+msx_restarts_before=$(kubectl -n mck-19 get pods -l app=front -o jsonpath='{range .items[*].status.containerStatuses[*]}{.restartCount}{" "}{end}{range .items[*].status.initContainerStatuses[*]}{.restartCount}{" "}{end}')
+msx_call() {
+  local pod=${1:-$msx_pod}
+  kubectl -n mck-19 exec "$pod" -c app -- python3 -c '
+import json, urllib.request, urllib.error
+try:
+    with urllib.request.urlopen("http://users.disc-22.svc:8080/users/340001?msx=1", timeout=20) as r:
+        r.read()
+        print(json.dumps({"status": r.status, "match": r.headers.get("x-mimic-match")}))
+except urllib.error.HTTPError as e:
+    e.read()
+    print(json.dumps({"status": e.code, "match": None}))
+'
+}
+msx_strict_json=$(msx_call) || fail "msx_04: the call in default strict mode failed"
+jq -e '.status == 599' <<< "$msx_strict_json" >/dev/null \
+  || fail "msx_04: expected 599 in default strict mode, got: $msx_strict_json"
+msx_misses=$(mck_sidecar '.mock == "miss" and .mock_miss == "no_match"') || fail "msx_04: cannot read sidecar access lines"
+(( msx_misses >= 1 )) || fail "msx_04: no mock_miss: no_match in sidecar access lines of front"
+
+kubectl -n mck-19 patch mimicworkload front --type merge -p '{"spec":{"mock":{"match":"lenient"}}}' >/dev/null
+msx_lenient_ok=0
+end=$((SECONDS + 150))
+while (( SECONDS < end )); do
+  msx_res=$(msx_call) || fail "msx_04: the call after switching to lenient failed"
+  if jq -e '.status == 200 and (.match == "endpoint" or .match == "fallback")' <<< "$msx_res" >/dev/null 2>&1; then
+    msx_lenient_ok=1
+    break
+  fi
+  sleep 5
+done
+(( msx_lenient_ok )) || fail "msx_04: call did not return 200 (endpoint|fallback) within 2 pull intervals in lenient mode"
+msx_restarts_after=$(kubectl -n mck-19 get pods -l app=front -o jsonpath='{range .items[*].status.containerStatuses[*]}{.restartCount}{" "}{end}{range .items[*].status.initContainerStatuses[*]}{.restartCount}{" "}{end}')
+[[ $msx_restarts_after == "$msx_restarts_before" ]] \
+  || fail "msx_04: front container restart count changed ($msx_restarts_before -> $msx_restarts_after)"
+
+kubectl -n mck-19 patch mimicworkload front --type merge -p '{"spec":{"mock":{"match":"strict"}}}' >/dev/null
+msx_strict_ok=0
+end=$((SECONDS + 150))
+while (( SECONDS < end )); do
+  msx_res=$(msx_call) || fail "msx_04: the call after switching back to strict failed"
+  if jq -e '.status == 599' <<< "$msx_res" >/dev/null 2>&1; then
+    msx_strict_ok=1
+    break
+  fi
+  sleep 5
+done
+(( msx_strict_ok )) || fail "msx_04: call did not return 599 within 2 pull intervals after switching back to strict"
+[[ $(mck_users 'true') == "$msx_users_before" ]] \
+  || fail "msx_04: users pods logged a request during msx_04"
+
+# §12.37: the remaining mck_19 calls test unrecorded IDs on endpoint/fallback; switch front to lenient and wait for every pod.
+kubectl -n mck-19 patch mimicworkload front --type merge -p '{"spec":{"mock":{"match":"lenient"}}}' >/dev/null
+msx_mck19_ok=0
+end=$((SECONDS + 150))
+while (( SECONDS < end )); do
+  msx_all=1
+  for p in $mck_pods_now; do
+    msx_res=$(msx_call "$p") || fail "mck_19: the lenient probe on $p failed"
+    if ! jq -e '.status == 200 and (.match == "endpoint" or .match == "fallback")' <<< "$msx_res" >/dev/null 2>&1; then
+      msx_all=0
+      break
+    fi
+  done
+  if (( msx_all )); then
+    msx_mck19_ok=1
+    break
+  fi
+  sleep 5
+done
+(( msx_mck19_ok )) || fail "mck_19: not all front pods applied lenient within 2 pull intervals"
 # The live connection: its next request, on the same connection, is answered by mock (MCK-16 on the cluster).
 kubectl -n mck-19 exec "$live_pod" -c app -- touch /tmp/mck-live/to-mock
 live_wait mock 60 || fail "mck_19: the live connection did not answer after the switch to mock"

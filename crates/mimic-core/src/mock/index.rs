@@ -19,7 +19,7 @@ use crate::grpc::wire::Message;
 
 use super::Step;
 use super::signature::{Fields, Hashed, Signature, signature};
-use super::{Answer, Hit, Miss, Request, Response, Tier};
+use super::{Answer, Hit, MatchPolicy, Miss, Request, Response, Tier};
 
 /// Headers of a sample that an answer never carries: framing, and hop-by-hop ones. The answer
 /// sets its own `content-length`.
@@ -448,7 +448,15 @@ impl Index {
     }
 
     /// The answer to a request, or why there is none (spec §8, "Endpoint lookup" and "Tiers").
-    pub fn lookup<'a>(&'a self, redactor: &Redactor, req: &Request<'_>) -> Result<Hit<'a>, Miss> {
+    ///
+    /// With `strict`, only an `exact` sample answers: a request that would get the tier `endpoint`
+    /// or `fallback` is the miss `no_match` (#607).
+    pub fn lookup<'a>(
+        &'a self,
+        redactor: &Redactor,
+        req: &Request<'_>,
+        policy: MatchPolicy,
+    ) -> Result<Hit<'a>, Miss> {
         let signature = signature(redactor, req);
         let endpoints = self
             .authorities
@@ -466,6 +474,9 @@ impl Index {
         }
         let (_, endpoint) = chosen.ok_or(Miss::Endpoint)?;
         let (tier, answer) = endpoint.answer(&signature).ok_or(Miss::Endpoint)?;
+        if policy == MatchPolicy::Strict && tier != Tier::Exact {
+            return Err(Miss::NoMatch);
+        }
         Ok(Hit {
             tier,
             answer: Arc::clone(answer),

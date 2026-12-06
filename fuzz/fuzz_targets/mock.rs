@@ -18,7 +18,7 @@
 //! signature, the lookup, the tiers and the answer never panic, and every answer is a miss or
 //! satisfies the MCK-04 property: its headers and body come from a sample of the request's
 //! authority or from the fixed values, and the canary is not in it (unless the set holds it).
-//! The latency draw stays within 300 s. The `Mimic-Relayed` check never panics; what it accepts
+//! The lookup runs with both policies, and `strict` and `lenient` agree as MSX-01 says. The latency draw stays within 300 s. The `Mimic-Relayed` check never panics; what it accepts
 //! holds 1 to 8 destinations, and its canonical form is at most 512 bytes and passes the check
 //! unchanged.
 
@@ -32,8 +32,8 @@ use mimic_core::discovery::sample::Payload;
 use mimic_core::grpc::frame::Parser;
 use mimic_core::grpc::wire::Message;
 use mimic_core::mock::{
-    Index, MAX_DELAY_MS, MAX_RELAYED, MAX_RELAYED_BYTES, Miss, Random, Relayed, Request, draw,
-    signature,
+    Index, MAX_DELAY_MS, MAX_RELAYED, MAX_RELAYED_BYTES, MatchPolicy, Miss, Random, Relayed,
+    Request, Tier, draw, signature,
 };
 
 const PUSH: usize = 16;
@@ -218,7 +218,19 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(response.headers.len(), 2);
         assert!(response.body().is_empty() && response.trailers.is_empty());
     }
-    match index.lookup(&redactor, &request) {
+    // The two policies (MSX-02): `strict` gives what `lenient` gives for `exact` and for a miss, and
+    // the miss `no_match` for the tiers `endpoint` and `fallback`.
+    let strict = index
+        .lookup(&redactor, &request, MatchPolicy::Strict)
+        .map(|hit| hit.tier);
+    let lenient = index
+        .lookup(&redactor, &request, MatchPolicy::Lenient)
+        .map(|hit| hit.tier);
+    match lenient {
+        Ok(Tier::Endpoint | Tier::Fallback) => assert_eq!(strict, Err(Miss::NoMatch)),
+        _ => assert_eq!(strict, lenient),
+    }
+    match index.lookup(&redactor, &request, MatchPolicy::Lenient) {
         Err(miss) => {
             assert!(matches!(miss, Miss::Authority | Miss::Endpoint));
             assert_eq!(miss.response().status, 599);
@@ -235,7 +247,9 @@ fuzz_target!(|data: &[u8]| {
                 assert!(draw(hit.latency, factor, &mut Bits(seed | 1)) <= MAX_DELAY_MS);
             }
             // The same request, the same answer.
-            let again = index.lookup(&redactor, &request).expect("a second lookup");
+            let again = index
+                .lookup(&redactor, &request, MatchPolicy::Lenient)
+                .expect("a second lookup");
             assert_eq!(again.tier, hit.tier);
             assert_eq!(again.answer, hit.answer);
         }

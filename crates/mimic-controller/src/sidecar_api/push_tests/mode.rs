@@ -21,6 +21,7 @@ fn workload(s: &Setup, namespace: &str, name: &str, mock: bool, factor: u32) {
             factor,
             passthrough: Vec::new(),
             tcp: crate::workloads::TcpPolicy::Relay,
+            matching: mimic_core::mock::MatchPolicy::Strict,
         },
     );
 }

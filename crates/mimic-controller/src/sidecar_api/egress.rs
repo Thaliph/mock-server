@@ -452,13 +452,15 @@ fn refuse(denied: Denied, caller: &mut Caller) -> Refusal {
 const MODE: HeaderName = HeaderName::from_static("mimic-mode");
 const LATENCY_FACTOR: HeaderName = HeaderName::from_static("mimic-latency-factor");
 const MOCK_TCP: HeaderName = HeaderName::from_static("mimic-mock-tcp");
+const MOCK_MATCH: HeaderName = HeaderName::from_static("mimic-mock-match");
 const RELAYED: HeaderName = HeaderName::from_static("mimic-relayed");
 
-/// Adds the deployment's effective mode (spec §7.7): outside the `ETag` and the projection. In
-/// mock, also the latency factor and the TCP policy (#608).
+/// Adds the deployment's effective mode and match policy (spec §7.7, #607): outside the `ETag`
+/// and the projection. In mock, also the latency factor and the TCP policy (#608).
 fn with_mode(mut response: Response, mode: &Effective) -> Response {
     let headers = response.headers_mut();
     headers.insert(MODE, HeaderValue::from_static(mode.mode().as_str()));
+    headers.insert(MOCK_MATCH, HeaderValue::from_static(mode.matching.as_str()));
     if mode.mock {
         if let Ok(factor) = HeaderValue::from_str(&mode.factor_text()) {
             headers.insert(LATENCY_FACTOR, factor);
@@ -818,5 +820,47 @@ mod tests {
             matches!(cache.join("shop", "pay", 1, None), Joined::Wait(_)),
             "the old guard removed the newer flight: a duplicate build would start"
         );
+    }
+
+    #[test]
+    fn msx_06_with_mode_writes_mimic_mock_match_in_every_mode() {
+        use mimic_core::mock::{MatchPolicy, TcpPolicy};
+
+        for (mock, discovery, expected_mode) in [
+            (false, false, "none"),
+            (false, true, "discovery"),
+            (true, false, "mock"),
+        ] {
+            for (policy, expected_policy) in [
+                (MatchPolicy::Strict, "strict"),
+                (MatchPolicy::Lenient, "lenient"),
+            ] {
+                let effective = Effective {
+                    mock,
+                    discovery,
+                    factor: 100,
+                    passthrough: Vec::new(),
+                    tcp: TcpPolicy::Relay,
+                    matching: policy,
+                };
+                for status in [StatusCode::OK, StatusCode::NOT_MODIFIED] {
+                    let response = with_mode(status.into_response(), &effective);
+                    assert_eq!(
+                        response
+                            .headers()
+                            .get("mimic-mode")
+                            .and_then(|v| v.to_str().ok()),
+                        Some(expected_mode)
+                    );
+                    assert_eq!(
+                        response
+                            .headers()
+                            .get("mimic-mock-match")
+                            .and_then(|v| v.to_str().ok()),
+                        Some(expected_policy)
+                    );
+                }
+            }
+        }
     }
 }
