@@ -4086,7 +4086,9 @@ random numbers it hands to the draw.
 
     Each close of rules 4 and 5 writes a `connection` line with `result: mock_closed` and
     `traffic`: `tcp` for rule 4, `silent` for rule 5. Rule 5 writes `silent` also when the
-    client sends non-HTTP bytes, closes, or stalls in an incomplete prefix during the wait. It counts `mimic_mock_connections_total{decision="closed"}`.
+    client sends non-HTTP bytes, closes, stalls in an incomplete prefix during the wait, or is
+    still waiting at graceful shutdown. Each close counts
+    `mimic_mock_connections_total{decision="closed"}`.
     The sidecar writes one INFO `tcp refused in mock` (`target` = `mock`, `destination`,
     `traffic`) per distinct destination per mode period. It writes at most 256 such lines per
     period, then one WARN `tcp refuse log limit reached` until the mode changes.
@@ -5289,12 +5291,14 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   captured.
 - (#605) In `mock`, some outbound traffic still reaches a real destination. The rows of §3.1
   are:
-  - row 1: a pod without a sidecar. Until #606, the `MimicWorkload` status does not show it.
-    From #635, an injection fallback also gives such pods (§7.1 "Fallback").
+  - row 1: a pod without a sidecar. From #606, the `ModeApplied` condition
+    (`PodsWithoutSidecar`) of `MimicWorkload` shows it (§7.4). From #635, an injection fallback
+    also gives such pods (§7.1 "Fallback").
   - row 2: UDP other than port 443, DNS included.
   - row 5: a `spec.mock.passthrough` destination. The user lists it.
-  - row 11: `tcp` and `silent` traffic with `relay`. Until #608, only
-    `mimic_mock_connections_total{decision="tunnel"}` shows it.
+  - row 11: `tcp` and `silent` traffic with `relay`. From #608, `status.mode.relayed`,
+    `mimic_mock_relayed_total{port}` and `tcp relayed in mock` show it, and `spec.mock.tcp: refuse`
+    closes it.
 
   A `silent` connection that then sends HTTP makes one TCP handshake with the destination
   (§3.1). An app container that runs as UID 1337 or has `NET_ADMIN` escapes capture (above).
