@@ -126,5 +126,8 @@ e2e_ca_init "$TMP/certs" e2e-ca
 e2e_issue_cert "$TMP/certs" provider e2e-ca provider.jrn-upstream.svc
 openssl verify -CAfile "$TMP/certs/e2e-ca.crt" "$TMP/certs/provider.crt" >/dev/null \
   || { echo "FAIL e2e_issue_cert did not verify against e2e_ca_init CA" >&2; exit 1; }
+ca_text=$(openssl x509 -in "$TMP/certs/e2e-ca.crt" -noout -text)
+grep -q "CA:TRUE" <<<"$ca_text" || { echo "FAIL e2e-ca.crt missing CA:TRUE" >&2; exit 1; }
+grep -q "Certificate Sign" <<<"$ca_text" || { echo "FAIL e2e-ca.crt missing Certificate Sign" >&2; exit 1; }
 
 echo "test_lib: all kubeconfig isolation and shared helper checks passed"

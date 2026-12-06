@@ -132,7 +132,10 @@ e2e_ui_forward() {
 e2e_ca_init() {
   local work_dir=$1 ca_name=${2:-e2e-ca}
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
-    -subj "/CN=mimic $ca_name" -keyout "$work_dir/$ca_name.key" -out "$work_dir/$ca_name.crt" 2>/dev/null
+    -subj "/CN=mimic $ca_name" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -keyout "$work_dir/$ca_name.key" -out "$work_dir/$ca_name.crt" 2>/dev/null
 }
 
 # e2e_issue_cert <work_dir> <name> <ca_name> <dns_name>: signs a server certificate for <dns_name> using <ca_name>.

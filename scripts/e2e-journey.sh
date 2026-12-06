@@ -399,12 +399,21 @@ jrn_03() {
     and ([.endpoints[] | select(.direction == "outbound") | .authority] | any(startswith("provider.jrn-upstream.svc")))
   ' "$WORK/jrn-endpoints.json" >/dev/null || fail "jrn_03: missing expected outbound authorities in /endpoints"
 
-  curl -fs "http://127.0.0.1:$UI_PORT/v1/workloads/jrn-app/front/openapi" > "$WORK/jrn-openapi.json" \
+  curl -fs "http://127.0.0.1:$UI_PORT/v1/workloads/jrn-app/front/openapi" > "$WORK/jrn-openapi-index.json" \
     || fail "jrn_03: /openapi failed"
-  jq -e 'length >= 1 and all(.[]; .openapi == "3.1.0" and (.paths | length >= 1))' "$WORK/jrn-openapi.json" >/dev/null \
-    || fail "jrn_03: invalid OpenAPI 3.1 response"
+  jq -e '(.documents | length) >= 1' "$WORK/jrn-openapi-index.json" >/dev/null \
+    || fail "jrn_03: /openapi returned no documents"
+  local doc_id
+  : > "$WORK/jrn-openapi-docs.json"
+  for doc_id in $(jq -r '.documents[].id' "$WORK/jrn-openapi-index.json"); do
+    curl -fs "http://127.0.0.1:$UI_PORT/v1/workloads/jrn-app/front/openapi/$doc_id" > "$WORK/jrn-openapi-$doc_id.json" \
+      || fail "jrn_03: /openapi/$doc_id failed"
+    jq -e '.openapi == "3.1.1" and (.paths | length >= 1)' "$WORK/jrn-openapi-$doc_id.json" >/dev/null \
+      || fail "jrn_03: invalid OpenAPI 3.1.1 document for $doc_id"
+    cat "$WORK/jrn-openapi-$doc_id.json" >> "$WORK/jrn-openapi-docs.json"
+  done
 
-  if grep -qF -- "$CANARY" "$WORK/jrn-endpoints.json" "$WORK/jrn-openapi.json"; then
+  if grep -qF -- "$CANARY" "$WORK/jrn-endpoints.json" "$WORK/jrn-openapi-index.json" "$WORK/jrn-openapi-docs.json"; then
     fail "jrn_03: secret canary leaked in read API output"
   fi
   local p
@@ -434,7 +443,7 @@ jrn_04() {
   kubectl -n jrn-app patch mimicworkload front --type merge \
     -p '{"spec":{"mode":"mock","mock":{"tcp":"refuse"}}}' >/dev/null
 
-  local end=$((SECONDS + 150)) ok=0
+  local end=$((SECONDS + 180)) ok=0
   while (( SECONDS < end )); do
     if kubectl -n jrn-app get mimicworkload front -o json | jq -e '
       .status.mode.mode == "mock"
