@@ -819,7 +819,7 @@ impl Router {
                     .ips
                     .first()
                     .map(|ip| SocketAddr::new(ip.to_canonical(), *port));
-                self.metrics.backend_seen(&label);
+                self.metrics.backend_seen(&backend.service, &label);
                 let outliers = &service.policy.outlier_detection;
                 for gone in backend.update(&addrs, window, age, outliers, &self.metrics) {
                     self.metrics.left(&backend.label, gone, now);
