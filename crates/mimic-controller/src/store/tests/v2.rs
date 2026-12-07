@@ -50,6 +50,7 @@ pub(super) fn push_v2(
         pod: pod.to_string(),
         seq: Some(SeqId::parse(SESSION, seq).expect("valid seq")),
         json: report.to_json().expect("serialises"),
+        is_final: false,
     }
 }
 

@@ -1641,9 +1641,10 @@ the recorder keeps the first message of each side:
   serve the webhook.
 - `POST /v1/workloads/<deployment>/report` (F5): the discovery push of §6 "Shipping". Headers
   `Authorization`, `Content-Type: application/json` and `Content-Length` (required); body
-  `{"session": "<32 lower-case hex>", "sequence": <1 … 2^53>, "report": <§6 report>}` (from F8
-  version 1 or 2, §6.1, from F14 also 3, §6.4; a controller up to F7 accepts version 1 only,
-  up to F13 versions 1 and 2). The
+  `{"session": "<32 lower-case hex>", "sequence": <1 … 2^53>, "final": <bool, optional, default false>, "report": <§6 report>}`
+  (from F8 version 1 or 2, §6.1, from F14 also 3, §6.4; a controller up to F7 accepts version 1
+  only, up to F13 versions 1 and 2). Periodic pushes omit `"final"` or set it to `false`; the
+  last push at `SIGTERM` sets `"final": true`. The
   deployment is in the path, so it is authorised before the body is read. → `200`
   `{"applied": true}` once the push is merged into the deployment's store (§7.3), or
   `{"applied": false}` when this pod and session already had this or a later sequence
@@ -1771,11 +1772,19 @@ the recorder keeps the first message of each side:
   *Rollout order*: the chart upgrades the controller; a sidecar changes only when its pod is
   recreated (the webhook sets the image at admission), so F8 sidecars meet F8 controllers in the
   normal order, and the fallback covers the window where both versions answer, and rollbacks.
-  Pending and current samples share `MIMIC_DISCOVERY_SAMPLE_BUDGET`. At `SIGTERM`, once the
-  proxy has drained (at most three quarters of `MIMIC_SHUTDOWN_GRACE`, so that the flush has
-  at least a quarter of it), the sidecar posts the pending then the current report within what
-  remains of `MIMIC_SHUTDOWN_GRACE`; what is not acknowledged then is lost, with one WARN
-  `report not shipped` (`exchanges`). The kubelet stops a sidecar after the app containers
+  Pending and current samples share `MIMIC_DISCOVERY_SAMPLE_BUDGET`. Periodic pushes never set
+  `"final": true`. At `SIGTERM`, once the proxy drains (at most three quarters of
+  `MIMIC_SHUTDOWN_GRACE`, so that the flush keeps at least a quarter of it), the sidecar closes
+  its session within what remains of `MIMIC_SHUTDOWN_GRACE`: if both a pending report and
+  current exchanges wait, it posts the pending report without `"final": true` and then freezes
+  and posts the current report with `"final": true`; if only a pending report waits, it marks
+  that pending report `"final": true`, serialises it again and posts it; if no exchanges wait
+  and the session already posted a report (`sequence > 0`), it freezes and posts one empty
+  `Report` at `sequence + 1` with `"final": true`; if no report was posted (`sequence == 0`)
+  and no exchanges wait, it posts nothing (NON-06). Any fallback re-encode (`413` sample strip,
+  `400` gRPC drop, `400`/`507` inbound-only) preserves `"final": true`. What is not
+  acknowledged before the deadline is lost, with one WARN `report not shipped` (`exchanges`).
+  The kubelet stops a sidecar after the app containers
   and leaves it only what is left of the pod's grace period, at least 2 s (an app that
   ignores `SIGTERM` uses the whole period, and the README asks apps to exit on it), so the
   flush does not back off: a failed post is repeated after a fixed 200 ms, whatever the backoff
@@ -1811,6 +1820,7 @@ the recorder keeps the first message of each side:
   | `mimic:v1:{<ns>/<dep>}:meta` | hash | `version` (write counter), `updated` (ms of the last applied push), `exchanges`, `endpoints_inbound`, `endpoints_outbound`, `sample_bytes`, `report_bytes` (from F8 of `:report` and `:outbound` together), from F9 `outbound_digest` (`<version>:<hex SHA-256 of :outbound>`, §7.7), from #621 `redaction_digest` (`<64 hex SHA-256 of rules>`) | same |
   | `mimic:v1:{<ns>/<dep>}:pods` | hash | field `<pod>` → ms of its last push (applied or not) | each field min(24 h, `MIMIC_STORE_TTL`) after its last write |
   | `mimic:v1:{<ns>/<dep>}:seq` | hash | field `<pod>/<session>` → last applied sequence | same as `:pods` fields |
+  | `mimic:v1:{<ns>/<dep>}:sessions` | hash | field `<pod>/<session>` → ms of its last non-final push | removed on `final: true` or expiry sweep; field TTL cap min(24 h, `MIMIC_STORE_TTL`) |
   | `mimic:v1:{<ns>/<dep>}:pulls` | hash | (F10) field `<pod>` → `<mode> <ms>`: the mode the last `200` or `304` egress answer to that pod carried and when (§7.7) | same as `:pods` fields; the key itself `MIMIC_STORE_TTL` after its last write |
   | `mimic:v1:{<ns>/<dep>}:relayed` | hash | (#608) field `<pod>` → the checked `Mimic-Relayed` value of the last egress pull of that pod (§7.7): at most 8 destinations `<ip>:<port>`, then `more` when the pod relayed more. The controller removes the field when a pull has no such header. It holds no byte of a stream | same as `:pulls` |
   | `mimic:v1:ns:<ns>` | sorted set | member `<dep>`, score = `updated` | `MIMIC_STORE_TTL` after the last write; members older than it removed by each write |
@@ -1912,9 +1922,13 @@ the recorder keeps the first message of each side:
     between the first chunk and the script's answer, deletes them, best effort: the expiry
     bounds what a crash leaves; a write holds up to about 3 times the size of a report in
     Valkey, the old value, the staged parts and the new value, which `maxmemory` sizing must
-    allow), writes `:meta` (`version` + 1), `:seq`, `:pods` and both indexes,
-    refreshes the expiries and prunes the indexes, refusing a new deployment past
-    `MIMIC_STORE_MAX_DEPLOYMENTS` in the namespace (`507`). Otherwise nothing is written and
+    allow), writes `:meta` (`version` + 1), `:seq`, `:pods`, `:sessions` (deletes `<pod>/<session>`
+    and counts `end="final"` when `final` is `true` on an open session; otherwise sets
+    `<pod>/<session>` to the current ms) and both indexes, refreshes the expiries and prunes
+    the indexes, refusing a new deployment past `MIMIC_STORE_MAX_DEPLOYMENTS` in the namespace
+    (`507`). On a duplicate `sequence` with `final: true` whose `<pod>/<session>` field still
+    exists in `:sessions`, it deletes that field and counts `end="final"`. Otherwise nothing is
+    written and
     the write starts again (at most 5 attempts, 10–100 ms random backoff, then `503`). So a
     push is applied once, whichever replica receives it and however often it is retried
     (within the `:seq` field expiry, §11.1). A stored value that does not parse or fails the
@@ -2062,10 +2076,12 @@ the recorder keeps the first message of each side:
   the egress set of format 2 (§7.7) apply it; format 1 never does. An unreadable `:grpc` is
   `stored report unreadable` (`key` `grpc`) like the parts.
 - **Pod churn**: no pod is read. A deleted pod's data stays merged (the deployment's API is
-  the union over its life) and it ships its last report at `SIGTERM`; the pods of a rolling
-  update push into the same key; a deleted pod's `:pods` and `:seq` fields expire after
-  min(24 h, `MIMIC_STORE_TTL`). A deployment's keys outlive it until `MIMIC_STORE_TTL`, and a
-  deployment created again with the same name continues them.
+  the union over its life) and it ships its last report with `final: true` at `SIGTERM`; the
+  pods of a rolling update push into the same key; a deleted pod's `:pods` and `:seq` fields
+  expire after min(24 h, `MIMIC_STORE_TTL`), while unclosed `:sessions` fields expire during the
+  status pass (§7.4) once older than `MIMIC_STATUS_POD_WINDOW` and absent from active `:pulls`.
+  A deployment's keys outlive it until `MIMIC_STORE_TTL`, and a deployment created again with
+  the same name continues them.
 - **Valkey memory**: the chart runs Valkey with `maxmemory` (75 % of its memory limit) and
   `maxmemory-policy noeviction`: a full Valkey refuses writes (pushes get `503`, sidecars
   keep merging locally within their bounds) instead of evicting one key of a deployment and
@@ -2083,8 +2099,12 @@ the recorder keeps the first message of each side:
 ### 7.4 `MimicWorkload` status (F5)
 
 - The CRD has a `status` subresource. Every `MIMIC_STATUS_INTERVAL` each controller replica
-  computes, for each `MimicWorkload` of its cache, from the `:meta` and `:pods` keys of its
-  deployment (a pure function of them, the window and the current time):
+  runs one `:sessions` expiry sweep per deployment (removes any `<pod>/<session>` whose last
+  push time is older than `MIMIC_STATUS_POD_WINDOW` and whose `<pod>` has no `:pulls` entry
+  within `MIMIC_STATUS_POD_WINDOW`, counting `end="expired"` and logging one WARN
+  `session expired without final report` with `namespace`, `deployment`, `pod` and `session`),
+  then computes, for each `MimicWorkload` of its cache, from the `:meta` and `:pods` keys of
+  its deployment (a pure function of them, the window and the current time):
 
   ```yaml
   status:
@@ -4418,6 +4438,7 @@ random numbers it hands to the draw.
   | `mimic_store_write_duration_seconds` | histogram, one write from read to script result; buckets 0.005 … 10 as `mimic_http_request_duration_seconds` | — |
   | `mimic_store_report_bytes` | histogram, size of each report written; buckets 4Ki, 16Ki, 64Ki, 256Ki, 1Mi, 4Mi, 16Mi, 64Mi | — |
   | `mimic_store_pushes_total` | counter, pushes by outcome | `result` (`applied`, `duplicate`) |
+  | `mimic_store_sessions_total` | counter, discovery push sessions closed or expired | `end` (`final`, `expired`) |
   | `mimic_store_refused_total` | counter, growth refused by the bounded merge | `kind` (`endpoint`, `sample`, from F8 `authority`), `reason` (`endpoint_limit`, `budget`, from F8 `authority_limit`) |
   | `mimic_store_evicted_total` | counter, stored endpoints and samples displaced by the bounded merge (§7.3) | `kind` (`endpoint`, `sample`, from F8 `authority`) |
   | `mimic_store_expired_total` | counter, endpoints and samples dropped by retention | `kind` |
@@ -6124,6 +6145,21 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   `MutatingWebhookConfiguration`, or change the labels of a namespace, can stop injection. These
   are cluster rights. The controller does not create a deleted configuration again, because it
   has no `create` right.
+- (#614) **A Valkey outage stops pod creation in scope.** The readiness of the controller needs
+  Valkey (FND-06). If Valkey does not answer for about 20 s, both replicas are unready. The
+  Service of the controller then has no endpoint, and the webhook fails closed (§11.2, F-05).
+  The traffic of running pods does not change.
+- (#615) **Deleting all `MimicWorkload` CRs in a namespace drops `:sessions` before expiry.**
+  When no `MimicWorkload` selects a deployment, the controller status loop no longer visits it
+  and `:sessions` fields expire silently via TTL without incrementing
+  `mimic_store_sessions_total{end="expired"}`.
+- (#615) **`MIMIC_EGRESS_PULL_INTERVAL` larger than `MIMIC_STATUS_POD_WINDOW` can hide a live
+  idle pod.** A pod that pulls egress less often than `MIMIC_STATUS_POD_WINDOW` and pushes no
+  discovery traffic looks absent to the `:sessions` sweep and counts as `expired`.
+- (#615) **A compromised sidecar can forge session ends within the push rate limit.** An
+  authenticated workload pod can send arbitrary `session` IDs with `final: true` or omit
+  `final` to inflate `mimic_store_sessions_total`, bounded by the per-deployment push rate
+  limit and per-pod hash size.
 
 ### 11.2 Failure modes (#614)
 
@@ -7827,6 +7863,14 @@ that changes such a test names it on #607.
 
 Out of scope: a policy per endpoint or per authority, a new tier, and a change of the tiers of
 §8. Mesh traffic management is v2.
+
+### 12.38 SHP — Signal for reports lost at SIGTERM (#615)
+
+| ID | Class | Criterion |
+| --- | --- | --- |
+| SHP-01 | **F** | Periodic discovery pushes omit `"final"` or set `"final": false`. At `SIGTERM` (`Shipper::flush`), the sidecar ensures its last shipped report carries `"final": true` across all four cases: when both a pending report and current exchanges wait, it posts the pending report without `"final": true` and then the current report with `"final": true`; when only a pending report waits, it marks that pending report `"final": true` and posts it; when no exchanges wait and `sequence > 0`, it freezes and posts one empty `Report` at `sequence + 1` with `"final": true`; when `sequence == 0` and no exchanges wait, it posts nothing (NON-06). Fallback re-encodes (`413` sample strip, `400` gRPC drop, `400`/`507` inbound-only) keep `"final": true`. |
+| SHP-02 | **F** | The controller discovery-report Lua `WRITE` tracks open sessions in `mimic:v1:{<ns>/<dep>}:sessions` (`<pod>/<session>` → ms). On an applied push (`final: false`), it writes `<pod>/<session>` and refreshes the key TTL; on an applied push (`final: true`) or a duplicate `sequence` (`final: true`) whose `<pod>/<session>` field exists in `:sessions`, it removes `<pod>/<session>` and increments `mimic_store_sessions_total{end="final"}`. A status pass removes each `<pod>/<session>` older than `MIMIC_STATUS_POD_WINDOW` whose `<pod>` has no `:pulls` timestamp within `MIMIC_STATUS_POD_WINDOW`, increments `mimic_store_sessions_total{end="expired"}`, and logs WARN `session expired without final report`. |
+| SHP-03 | **F** | The `mimic_store_sessions_total` counter exposes `end="final"` and `end="expired"` in `/metrics` and is documented in the wiki operations reference. |
 
 ## 13. Test strategy
 

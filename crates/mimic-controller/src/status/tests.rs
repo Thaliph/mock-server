@@ -299,6 +299,7 @@ async fn push(store: &Arc<Store>, ns: &str, dep: &str, pod: &str, paths: &[&str]
         pod: pod.to_string(),
         seq: None,
         json: report.to_json().expect("serialises"),
+        is_final: false,
     };
     store.push(ns, dep, push).await.expect("push applied");
 }
@@ -341,6 +342,7 @@ async fn push_both(store: &Arc<Store>, ns: &str, dep: &str, pod: &str) {
         pod: pod.to_string(),
         seq: None,
         json: report.to_json().expect("serialises"),
+        is_final: false,
     };
     store.push(ns, dep, push).await.expect("push applied");
 }
@@ -1609,6 +1611,105 @@ async fn mwc_04_an_invalid_deployment_name_is_counted_as_an_error_and_never_requ
         Ok(Ready::Replicas(2))
     );
     assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn shp_02_status_pass_sweeps_stale_sessions_once_across_two_replicas_and_keeps_pulling_pods()
+{
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
+    let ns = unique("shp02st");
+    let url = valkey_url();
+    let r1 = setup(&url, &[(&ns, "w1", "users")]);
+    let r2 = setup(&url, &[(&ns, "w1", "users")]);
+    r1.reader.answer(&ns, "users", Answer::Ready(2));
+    r2.reader.answer(&ns, "users", Answer::Ready(2));
+
+    let sess = "0123456789abcdef0123456789abcdef";
+    let mut c = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let k = crate::store::keys(&ns, "users").unwrap();
+    for pod in ["pod-stale", "pod-mock"] {
+        let mut report = Report::new(Some(pod.to_string()));
+        report.record(
+            &LIMITS,
+            &Redactor::default(),
+            &Exchange {
+                direction: Direction::Inbound,
+                port: 80,
+                method: "GET",
+                path: "/a",
+                status: 200,
+                head_ms: 3,
+                host: Some("svc"),
+                grpc: false,
+                observation: Observation::default(),
+            },
+        );
+        report.stamp(now_ms() / 86_400_000);
+        r1.reconciler
+            .store
+            .push(
+                &ns,
+                "users",
+                Push {
+                    pod: pod.to_string(),
+                    seq: Some(crate::store::SeqId::parse(sess, 1).unwrap()),
+                    json: report.to_json().unwrap(),
+                    is_final: false,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let now = now_ms();
+    let old = now.saturating_sub(301_000).to_string();
+    let recent = now.saturating_sub(10_000).to_string();
+    for pod in ["pod-stale", "pod-mock"] {
+        let _: () = redis::cmd("HSET")
+            .arg(&k.sessions)
+            .arg(format!("{pod}/{sess}"))
+            .arg(&old)
+            .query_async(&mut c)
+            .await
+            .unwrap();
+    }
+    let _: () = redis::cmd("HSET")
+        .arg(&k.pulls)
+        .arg("pod-mock")
+        .arg(format!("mock {recent}"))
+        .query_async(&mut c)
+        .await
+        .unwrap();
+
+    r1.reconciler.tick(now).await;
+    r2.reconciler.tick(now).await;
+
+    let expired = |metrics: &Metrics| -> f64 {
+        metrics
+            .encode()
+            .lines()
+            .find(|l| l.starts_with("mimic_store_sessions_total") && l.contains("end=\"expired\""))
+            .and_then(|l| l.rsplit(' ').next())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0)
+    };
+    assert_eq!(expired(&r1.metrics) + expired(&r2.metrics), 1.0);
+    let left: Vec<String> = redis::cmd("HKEYS")
+        .arg(&k.sessions)
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(left, vec![format!("pod-mock/{sess}")]);
+
+    let warns = logged(&capture, "session expired without final report", &ns);
+    assert_eq!(warns.len(), 1);
+    assert_eq!(warns[0]["deployment"], "users");
+    assert_eq!(warns[0]["pod"], "pod-stale");
+    assert_eq!(warns[0]["session"], sess);
 }
 
 fn without_sidecar_gauge(metrics: &Metrics) -> Option<i64> {

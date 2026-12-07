@@ -335,6 +335,7 @@ impl Fx {
             pod,
             seq: None,
             json: report.to_json().unwrap(),
+            is_final: false,
         };
         self.rec.store.push(ns, dep, push).await.expect("pushed");
     }
