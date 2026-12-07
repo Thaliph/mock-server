@@ -2518,43 +2518,51 @@ echo "ctl_21: merged GET $got_get, between $min_get (the client's 200s) and $max
 # ctl_21 left MIMIC_STATUS_POD_WINDOW=30s and MIMIC_STATUS_INTERVAL=5s on the controller.
 log "shp_03: mimic_store_sessions_total counts final (SIGTERM) and expired (abrupt delete) sessions"
 shp_sessions_sum() {
-  local end_label=$1 total=0 p pid val
+  local end_label=$1 total=0 p pid val ok port=18095
   for p in $(kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o jsonpath='{.items[*].metadata.name}'); do
-    kubectl -n "$NS" port-forward "pod/$p" 18095:8081 >/dev/null 2>&1 &
+    port=$((port + 1))
+    kubectl -n "$NS" port-forward "pod/$p" "$port:8081" >/dev/null 2>&1 &
     pid=$!
+    ok=0
     val=0
-    for _ in 1 2 3 4 5; do
-      if body=$(curl -fs --max-time 3 http://localhost:18095/metrics 2>/dev/null); then
+    for _ in 1 2 3 4 5 6 7 8; do
+      if body=$(curl -fs --max-time 3 "http://localhost:$port/metrics" 2>/dev/null); then
         val=$(awk -v e="$end_label" '$0 ~ "^mimic_store_sessions_total\\{end=\"" e "\"\\}" { s += $2 } END { printf "%d", s+0 }' <<< "$body")
+        ok=1
         break
       fi
       sleep 1
     done
     kill "$pid" >/dev/null 2>&1 || true
     wait "$pid" >/dev/null 2>&1 || true
+    (( ok )) || return 1
     total=$((total + val))
   done
   echo "$total"
 }
 
-shp_final_before=$(shp_sessions_sum final)
-shp_expired_before=$(shp_sessions_sum expired)
+shp_final_before=$(shp_sessions_sum final) || fail "shp_03: cannot read mimic_store_sessions_total{end=\"final\"}"
+shp_old_pods=$(kubectl -n disc-22 get pods -l app=users -o jsonpath='{.items[*].metadata.name}')
 
-# Check 1: graceful SIGTERM rollout restart increments end="final" and not end="expired".
+# Check 1: graceful SIGTERM rollout restart increments end="final" and does not expire the restarted pods.
 kubectl -n disc-22 rollout restart deploy/users >/dev/null
 kubectl -n disc-22 rollout status deploy/users --timeout=3m >/dev/null || fail "shp_03: users did not roll out"
 shp_final_ok=0
 end=$((SECONDS + 60))
 while (( SECONDS < end )); do
-  if (( $(shp_sessions_sum final) > shp_final_before )); then
+  if shp_now=$(shp_sessions_sum final) && (( shp_now > shp_final_before )); then
     shp_final_ok=1
     break
   fi
   sleep 3
 done
 (( shp_final_ok )) || fail "shp_03: mimic_store_sessions_total{end=\"final\"} did not increase within 60 s after SIGTERM"
-[[ $(shp_sessions_sum expired) == "$shp_expired_before" ]] \
-  || fail "shp_03: mimic_store_sessions_total{end=\"expired\"} increased on graceful SIGTERM"
+shp_ctrl_logs=$(kubectl -n "$NS" logs -l app.kubernetes.io/name=mimic-controller --tail=-1 2>/dev/null)
+for shp_old in $shp_old_pods; do
+  if grep -F "session expired without final report" <<< "$shp_ctrl_logs" | grep -Fq "$shp_old"; then
+    fail "shp_03: gracefully terminated pod $shp_old expired without final report"
+  fi
+done
 
 # Check 2: after a replacement pod pushes, abrupt force-delete increments end="expired".
 shp_pod=$(kubectl -n disc-22 get pods -l app=users -o jsonpath='{.items[0].metadata.name}')
@@ -2576,7 +2584,7 @@ while (( SECONDS < end )); do
 done
 (( shp_pushed )) || fail "shp_03: replacement pod $shp_pod did not push before force-delete"
 
-shp_expired_before2=$(shp_sessions_sum expired)
+shp_expired_before2=$(shp_sessions_sum expired) || fail "shp_03: cannot read mimic_store_sessions_total{end=\"expired\"}"
 # Send SIGKILL to mimic-sidecar before deleting the pod: `kubectl delete --force` still delivers
 # SIGTERM via kubelet, fast enough for the sidecar to ship its final push before SIGKILL arrives.
 shp_cid=$(kubectl -n disc-22 get pod "$shp_pod" -o jsonpath='{.status.containerStatuses[?(@.name=="mimic-sidecar")].containerID}')
@@ -2588,7 +2596,7 @@ kubectl -n disc-22 delete pod "$shp_pod" --grace-period=0 --force >/dev/null || 
 shp_expired_ok=0
 end=$((SECONDS + 60))
 while (( SECONDS < end )); do
-  if (( $(shp_sessions_sum expired) > shp_expired_before2 )); then
+  if shp_now=$(shp_sessions_sum expired) && (( shp_now > shp_expired_before2 )); then
     shp_expired_ok=1
     break
   fi
