@@ -13,11 +13,7 @@ pub enum Sidecar {
 }
 
 /// `spec.mock.match` (#607).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MatchPolicy {
-    Strict,
-    Lenient,
-}
+pub use crate::mock::MatchPolicy;
 
 /// `spec.mock.tcp` (#608).
 pub use crate::mock::TcpPolicy;

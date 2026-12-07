@@ -1031,6 +1031,7 @@ mod disconnect;
 mod egress;
 mod egress_cache;
 mod grpc;
+mod match_policy;
 mod memory;
 mod mode;
 mod relayed;
