@@ -369,6 +369,7 @@ async fn ctl_09_torn_staged_write_is_refused_and_never_visible() {
         .arg("digest")
         .arg("")
         .arg("")
+        .arg("redaction")
         .arg(0)
         .arg(0)
         .arg(0)
@@ -425,6 +426,7 @@ async fn invoke(
         .arg("digest")
         .arg("")
         .arg("")
+        .arg("redaction")
         .arg(0)
         .arg(0)
         .arg(0)
@@ -682,6 +684,7 @@ async fn ctl_10_keys_types_and_field_expiry_with_the_default_ttl() {
         "sample_bytes",
         "report_bytes",
         "outbound_digest",
+        "redaction_digest",
     ]
     .map(String::from)
     .to_vec();
@@ -1115,4 +1118,5 @@ async fn shp_02_sweep_is_atomic_across_two_replicas_and_respects_pulls_liveness(
 mod digest;
 mod load;
 mod plh;
+mod sentinel;
 mod v2;

@@ -592,12 +592,9 @@ impl<F: FnMut(Event)> Relay<F> {
                             .admit_values(&values(&held[..end], REQUEST_HEADER))
                         {
                             Err(refusal) => {
-                                // The earlier requests are answered first, as for a switch.
-                                while self.with(|codec| (codec.pending() > 0, Vec::new()))
-                                    && !self.server_closed.load(Ordering::Acquire)
-                                {
-                                    self.unblocked.notified().await;
-                                }
+                                // The earlier responses and any queued refusal answer are written to
+                                // their last byte first, so this refusal never cuts off an earlier body.
+                                self.wait_for_earlier_answers().await;
                                 self.refuse(Refused::Load(refusal));
                                 return Ok(());
                             }
@@ -708,11 +705,7 @@ impl<F: FnMut(Event)> Relay<F> {
             ended,
         } = refused;
         // At most one answer waits per connection, and the wire order is the request order.
-        while (!self.slots_empty() || lock(&self.answer).is_some())
-            && !self.server_closed.load(Ordering::Acquire)
-        {
-            self.unblocked.notified().await;
-        }
+        self.wait_for_earlier_answers().await;
         // Read with the codec's rules: only what it frames is kept, so that no byte the client
         // sent as a body is ever read as the next request.
         let observed = RefusedRequest::http1(request.head.as_ref());
@@ -806,10 +799,20 @@ impl<F: FnMut(Event)> Relay<F> {
         }
     }
 
+    /// Waits until every earlier forwarded response and any queued refusal answer have been
+    /// written to their last byte, or the destination closes.
+    async fn wait_for_earlier_answers(&self) {
+        while (!self.slots_empty() || lock(&self.answer).is_some())
+            && !self.server_closed.load(Ordering::Acquire)
+        {
+            self.unblocked.notified().await;
+        }
+    }
+
     /// A request started: its slot (`None` when it is not metered), or the slot of a head that
     /// could not be judged, kept until the relay ends.
     fn slots_push(&self, slot: Option<Slot>, pinned: Option<Slot>) {
-        if self.inbound.is_none() {
+        if self.inbound.is_none() && self.watch.is_none() {
             return;
         }
         lock(&self.slots).push_back(slot);
@@ -825,7 +828,7 @@ impl<F: FnMut(Event)> Relay<F> {
     /// `n` final responses were written to their last byte: their slots are released (after
     /// the lock), and a refusal that waits for them may go.
     fn release(&self, n: usize) {
-        if n == 0 || self.inbound.is_none() {
+        if n == 0 || (self.inbound.is_none() && self.watch.is_none()) {
             return;
         }
         let released: Vec<Option<Slot>> = {

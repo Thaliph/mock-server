@@ -27,6 +27,8 @@ lint default
 lint podMonitor --set metrics.podMonitor.enabled=true
 lint valkey.metrics --set valkey.metrics.enabled=true
 lint both --set metrics.podMonitor.enabled=true --set valkey.metrics.enabled=true
+lint valkey.ha --set valkey.ha.enabled=true
+lint valkey.ha.metrics --set valkey.ha.enabled=true --set valkey.metrics.enabled=true
 lint valkey.metrics.existingSecret --set valkey.metrics.enabled=true --set valkey.metrics.existingSecret=gitops-exporter
 lint loadTest.podMonitor --set loadTest.enabled=true --set image.digest="$digest" --set metrics.podMonitor.enabled=true
 # #379 (MON-14): the bundled monitoring lints strictly, alone and with the monitors and the load test.
@@ -57,6 +59,33 @@ if ! cmp -s <(nonblank "$tmp/default.yaml") <(nonblank deploy/helm/golden/defaul
   fail "mon_01: the default render differs from deploy/helm/golden/default.yaml"
 fi
 echo "mon_01: the default render is the golden file"
+
+# HA-01: each of the three webhooks fails open, with a 2 s timeout, in the default render and in the production overlay (checked
+# below). The other fields stay as INJ-12 says.
+ha_01() { # ha_01 <rendered file> <name>
+  local out
+  out=$(yq -r 'select(.kind == "MutatingWebhookConfiguration") | .webhooks[] | "\(.failurePolicy) \(.timeoutSeconds) \(.sideEffects) \(.reinvocationPolicy)"' "$1" | sed -n '/[A-Za-z]/p') \
+    || fail "ha_01: cannot read the webhooks of $2"
+  [[ $(sort -u <<<"$out") == "Ignore 2 None IfNeeded" && $(wc -l <<<"$out") == 3 ]] \
+    || fail "ha_01: the 3 webhooks of $2 are not failurePolicy Ignore, timeoutSeconds 2 (got: $(tr '\n' ';' <<<"$out"))"
+}
+ha_01 "$tmp/default.yaml" "the default render"
+
+# HA-06 (C): the NetworkPolicy keeps the shape of the webhook port: open to any source by default, narrowed to
+# networkPolicy.webhookFrom when it is set, and no other rule opens port 8443.
+webhook_rule() { # webhook_rule <rendered file>: the ingress rules of the controller NetworkPolicy that open port 8443, as JSON lines
+  yq -o=json -I=0 'select(.kind == "NetworkPolicy" and .metadata.name == "mimic-controller") | .spec.ingress[] | select(.ports[]?.port == 8443)' "$1" \
+    | sed -n '/^{/p'
+}
+rules=$(webhook_rule "$tmp/default.yaml")
+[[ $(wc -l <<<"$rules") == 1 && $(jq -r 'has("from")' <<<"$rules") == false ]] \
+  || fail "ha_06: in the default render the rule of port 8443 is not one rule without from: $rules"
+render --set-json 'networkPolicy.webhookFrom=[{"ipBlock":{"cidr":"192.0.2.0/24"}}]' > "$tmp/from.yaml"
+rules=$(webhook_rule "$tmp/from.yaml")
+[[ $(wc -l <<<"$rules") == 1 && $(jq -c '.from' <<<"$rules") == '[{"ipBlock":{"cidr":"192.0.2.0/24"}}]' ]] \
+  || fail "ha_06: with webhookFrom set, the rule of port 8443 is not one rule with exactly that from: $rules"
+echo "ha_06: the NetworkPolicy opens port 8443 to any source, or only to networkPolicy.webhookFrom"
+echo "ha_01: the 3 webhooks of the default render have failurePolicy Ignore and timeoutSeconds 2"
 
 # MON-01, exporter and PodMonitor on: the rendered objects of §10.7.
 render --set valkey.metrics.enabled=true --set metrics.podMonitor.enabled=true > "$tmp/on.yaml"
@@ -755,6 +784,9 @@ lint production -f "$overlay"
 
 helm template mimic "$chart" -n mimic-system --set valkey.existingSecret=golden -f "$overlay" > "$tmp/prod.yaml" \
   || fail "cht_02: the overlay does not render"
+ha_01 "$tmp/prod.yaml" "the production overlay"
+echo "ha_01: the 3 webhooks of the production overlay have failurePolicy Ignore and timeoutSeconds 2"
+grep -q 'WITHOUT a sidecar' "$overlay" || fail "ha_01: the comment of networkPolicy.webhookFrom in the overlay does not say that the placeholder gives pods without a sidecar"
 # docs: the rendered objects as one JSON array; pods: the pod specs of the Deployments and StatefulSets.
 docs=$(render_docs "$tmp/prod.yaml")
 pods=$(jq -c '[.[] | select(.kind == "Deployment" or .kind == "StatefulSet") | .spec.template.spec]' <<<"$docs")
@@ -824,6 +856,121 @@ jq -e '.spec.ingress[0].from | length == 1 and (.[0].ipBlock.cidr | type == "str
   || fail "cht_05: Valkey has no persistent volume claim"
 echo "cht_05: 3 spread controllers with a PDB, priority class, monitors, no bundled monitoring, no load test, webhook narrowed"
 
+# CHT-05 (#635): the overlay runs the Valkey of HA-13.
+[[ $(yq -r '.valkey.ha.enabled' "$overlay") == true ]] || fail "cht_05: the overlay does not set valkey.ha.enabled"
+echo "cht_05: the overlay sets valkey.ha.enabled"
+
+# HA-13: valkey.ha.enabled renders 3 Valkey pods with a Sentinel each, a headless Service, a PodDisruptionBudget, the Sentinels
+# in the controller and the NetworkPolicy of §7.3; the password is only in env (from the Secret) and in 0600 files of an
+# emptyDir. ha_13 <rendered file> <label> <with the exporter: yes|no>
+ha_13() {
+  local file=$1 label=$2 exporter=$3 dns_ns=${4:-kube-system} dns_app=${5:-kube-dns} d p names sts svc script
+  d=$(render_docs "$file")
+  p=$(jq -c '[.[] | select(.kind == "Deployment" or .kind == "StatefulSet") | .spec.template.spec]' <<<"$d")
+  o() { jq -c --arg k "$1" --arg n "$2" '.[] | select(.kind == $k and .metadata.name == $n)' <<<"$d"; }
+  sts=$(o StatefulSet mimic-valkey)
+  jq -e '.spec.replicas == 3 and .spec.podManagementPolicy == "Parallel" and .spec.serviceName == "mimic-valkey-headless"' <<<"$sts" >/dev/null     || fail "ha_13: $label: the StatefulSet is not 3 replicas, Parallel, on mimic-valkey-headless"
+  names=$(jq -r '[.spec.template.spec.containers[].name] | sort | join(" ")' <<<"$sts")
+  if [[ $exporter == yes ]]; then
+    [[ $names == "exporter sentinel valkey" ]] || fail "ha_13: $label: the containers are '$names'"
+  else
+    [[ $names == "sentinel valkey" ]] || fail "ha_13: $label: the containers are '$names'"
+  fi
+  violations=$(pss_violations <<<"$p")
+  [[ -z $violations ]] || fail "ha_13: $label: Pod Security restricted: $(tr '\n' ';' <<<"$violations")"
+  jq -e '.spec.template.spec.affinity.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution
+    | length == 1 and .[0].podAffinityTerm.topologyKey == "kubernetes.io/hostname"
+      and .[0].podAffinityTerm.labelSelector.matchLabels["app.kubernetes.io/name"] == "mimic-valkey"' <<<"$sts" >/dev/null     || fail "ha_13: $label: no preferred pod anti-affinity on kubernetes.io/hostname"
+  svc=$(o Service mimic-valkey-headless)
+  jq -e '.spec.clusterIP == "None" and .spec.publishNotReadyAddresses == true and ([.spec.ports[].port] | sort) == [6379, 26379]' <<<"$svc" >/dev/null     || fail "ha_13: $label: the headless Service is not None, publishNotReadyAddresses, ports 6379 and 26379: $svc"
+  jq -e '.spec.maxUnavailable == 1 and .spec.selector.matchLabels["app.kubernetes.io/name"] == "mimic-valkey"' <<<"$(o PodDisruptionBudget mimic-valkey)" >/dev/null     || fail "ha_13: $label: the PodDisruptionBudget mimic-valkey is not maxUnavailable 1"
+  # The Sentinels of the controller are the 3 pod host names, which the Sentinels and the replicas announce (the controller
+  # accepts a primary only at one of these hosts).
+  jq -e '(.spec.template.spec.containers[0].env | map(select(.name == "MIMIC_VALKEY_SENTINELS")) | .[0].value)
+      == ([range(0; 3) | "mimic-valkey-\(.).mimic-valkey-headless.mimic-system.svc:26379"] | join(","))
+    and (.spec.template.spec.containers[0].env | map(select(.name == "MIMIC_VALKEY_URL")) | length == 0)' \
+    <<<"$(o Deployment mimic-controller)" >/dev/null || fail "ha_13: $label: the controller has no MIMIC_VALKEY_SENTINELS of the 3 pod hosts, or still has MIMIC_VALKEY_URL"
+  jq -e '(.spec.ingress | any(.[]; ([.ports[].port] | sort) == [6379, 26379]
+      and ([.from[].podSelector.matchLabels["app.kubernetes.io/name"]] | sort) == ["mimic-controller", "mimic-valkey"]))
+    and ([.spec.ingress[].ports[].port] | map(select(. == 6379 or . == 26379)) | length) == 2' <<<"$(o NetworkPolicy mimic-valkey)" >/dev/null \
+    || fail "ha_13: $label: the NetworkPolicy does not admit 6379 and 26379 from the controller and Valkey pods only"
+  if [[ $exporter == yes ]]; then
+    jq -e '.spec.ingress | any(.[]; [.ports[].port] == [9121])' <<<"$(o NetworkPolicy mimic-valkey)" >/dev/null \
+      || fail "ha_13: $label: the NetworkPolicy has no 9121 rule"
+  fi
+  jq -e '.spec.egress | length > 0 and all(.[]; .ports != null)' <<<"$(o NetworkPolicy mimic-valkey)" >/dev/null \
+    || fail "ha_13: $label: the Valkey pods may call out without a port list"
+  # The password: env from the Secret only; no ConfigMap, and not in a command or an argument of any container.
+  [[ -z $(jq -r '.[] | select(.kind == "ConfigMap" and (.metadata.name | test("valkey"))) | .metadata.name' <<<"$d") ]] \
+    || fail "ha_13: $label: a ConfigMap of Valkey is rendered"
+  jq -e '[.spec.template.spec | ((.containers // []) + (.initContainers // []))[] | (.env // [])[]
+      | select(.name | test("PASSWORD|AUTH")) | .valueFrom.secretKeyRef != null] | all' <<<"$sts" >/dev/null \
+    || fail "ha_13: $label: a password is a literal env value"
+  jq -e '[.spec.template.spec.containers[] | ((.command // []) + (.args // []))[] | select(test("requirepass|masterauth|auth-pass|pass"; "i"))] | length == 0' <<<"$sts" >/dev/null \
+    || fail "ha_13: $label: a command or argument of a container names a password"
+  # The configuration files: written by an init container into an emptyDir, mode 0600.
+  jq -e '.spec.template.spec.initContainers | length == 1 and (.[0].securityContext.readOnlyRootFilesystem == true)' <<<"$sts" >/dev/null \
+    || fail "ha_13: $label: no init container writes the configuration"
+  script=$(jq -r '.spec.template.spec.initContainers[0] | .args | join("\n")' <<<"$sts")
+  grep -qF 'umask 077' <<<"$script" || fail "ha_13: $label: the configuration files are not mode 0600"
+  jq -e '[.spec.template.spec.volumes[] | select(.name | test("conf")) | has("emptyDir")] | length > 0 and all' <<<"$sts" >/dev/null \
+    || fail "ha_13: $label: the configuration is not in an emptyDir"
+  # #638: Valkey and the Sentinel write their configuration again (a failover, a new Sentinel id) with the mode that their
+  # umask gives, and the files hold the password: both containers start under umask 077.
+  jq -e '[.spec.template.spec.containers[] | select(.name == "valkey" or .name == "sentinel") | .command | join(" ")]
+      == ["sh -c umask 077 && exec valkey-server /etc/valkey/valkey.conf", "sh -c umask 077 && exec valkey-sentinel /etc/sentinel/sentinel.conf"]' \
+    <<<"$sts" >/dev/null || fail "ha_13: $label: the valkey and sentinel containers do not start under umask 077 with exec"
+  # #639: a password with a line feed or a carriage return is refused with a fixed message, before any file is written.
+  grep -qF 'holds a line feed or a carriage return' <<<"$script" || fail "ha_13: $label: the init script does not refuse a line feed or a carriage return"
+  for canary in $'canary-a\nb' $'canary-a\n' $'canary-a\r' $'canary-a\r\nb'; do
+    refused=$(mktemp -d)
+    if out=$(cd "$refused" && VALKEY_PASSWORD=$canary EXPORTER_PASSWORD=x POD_NAME=mimic-valkey-0 POD_NAMESPACE=mimic-system sh -c "$script" 2>&1); then
+      fail "ha_13: $label: the init script accepted a password with a control character"
+    fi
+    grep -q 'canary' <<<"$out" && fail "ha_13: $label: the refusal message holds a part of the password"
+    [[ -z $(ls -A "$refused") ]] || fail "ha_13: $label: the init script wrote a file for a refused password"
+    rm -rf "$refused"
+  done
+  # Only the 3 pod names of the StatefulSet are taken as the primary that a Sentinel names.
+  grep -qF 'for k in 0 1 2; do' <<<"$script" && grep -qF '[ "$answer" = "$(peer "$k")" ]' <<<"$script" \
+    || fail "ha_13: $label: the init script does not accept only the 3 pod names as the primary"
+  # The DNS egress is the pods of loadTest.dnsSelector (one namespace, its labels), not a whole namespace.
+  jq -e '.spec.egress | any(.[]; ([.ports[].port] | sort) == [53, 53]
+      and ([.to[] | .namespaceSelector.matchLabels["kubernetes.io/metadata.name"]] == ["'"$dns_ns"'"])
+      and ([.to[] | .podSelector.matchLabels] == [{"k8s-app": "'"$dns_app"'"}]))' <<<"$(o NetworkPolicy mimic-valkey)" >/dev/null \
+    || fail "ha_13: $label: the DNS egress of the Valkey pods is not the pods of loadTest.dnsSelector ($dns_ns, k8s-app=$dns_app)"
+  # The announced names are the hosts of MIMIC_VALKEY_SENTINELS.
+  for line in 'replica-announce-ip \"$self\"' 'sentinel announce-ip \"$self\"' 'sentinel resolve-hostnames yes' 'sentinel announce-hostnames yes' \
+              'sentinel monitor mimic' 'min-replicas-to-write 1' 'min-replicas-max-lag 10' 'sentinel down-after-milliseconds mimic 5000'; do
+    grep -qF -- "$line" <<<"$script" || fail "ha_13: $label: the configuration script has no '$line'"
+  done
+  grep -qF 'self="${POD_NAME}.mimic-valkey-headless.${POD_NAMESPACE}.svc"' <<<"$script" \
+    || fail "ha_13: $label: the announced name is not <pod>.mimic-valkey-headless.<namespace>.svc"
+}
+
+render --set valkey.ha.enabled=true > "$tmp/ha.yaml"
+ha_13 "$tmp/ha.yaml" "ha" no
+render --set valkey.ha.enabled=true --set valkey.metrics.enabled=true > "$tmp/ha-metrics.yaml"
+ha_13 "$tmp/ha-metrics.yaml" "ha with the exporter" yes
+render --set valkey.ha.enabled=true --set loadTest.dnsSelector.namespace=dns --set loadTest.dnsSelector.podLabels.k8s-app=coredns > "$tmp/ha-dns.yaml"
+ha_13 "$tmp/ha-dns.yaml" "ha with another DNS selector" no dns coredns
+ha_13 "$tmp/prod.yaml" "the production overlay" yes
+# Off: none of these objects, and the StatefulSet is the one of the default render (the golden file above).
+for kind_name in "Service mimic-valkey-headless" "PodDisruptionBudget mimic-valkey"; do
+  [[ -z $(jq -c --arg k "${kind_name% *}" --arg n "${kind_name#* }" '.[] | select(.kind == $k and .metadata.name == $n)' <<<"$(render_docs "$tmp/default.yaml")") ]] \
+    || fail "ha_13: the default render has $kind_name"
+done
+jq -e '.[] | select(.kind == "StatefulSet" and .metadata.name == "mimic-valkey") | .spec.replicas == 1 and (.spec.template.spec.containers | map(.name) | index("sentinel") == null)' \
+  <<<"$(render_docs "$tmp/default.yaml")" >/dev/null || fail "ha_13: the default Valkey StatefulSet is not the single pod without a Sentinel"
+# HA-13 (upgrade): serviceName and podManagementPolicy of a StatefulSet cannot change, so the chart stops an upgrade of a single Valkey
+# to HA with a fixed message that names the one-time command. `lookup` returns nothing under `helm template`: the guard is
+# read in the template, and the render stays the same.
+guard=$chart/templates/valkey-ha.yaml
+grep -qF 'lookup "apps/v1" "StatefulSet"' "$guard" && grep -qF 'kubectl -n %s delete statefulset %s --cascade=orphan' "$guard" \
+  || fail "ha_13: the HA template has no guard for the StatefulSet of a single Valkey"
+grep -qF 'cascade=orphan' docs/wiki/Operations.md || fail "ha_13: Operations.md does not give the one-time command of the upgrade to HA"
+echo "ha_13: valkey.ha.enabled renders 3 pods with Sentinels, the headless Service, the PDB, the NetworkPolicy and the Sentinels of the controller; off renders none"
+
 # CHT-06: no secret in the file: no non-empty scalar at a key named like a secret, and no key material or token.
 secrets=$(secret_keys "$overlay")
 [[ -z $secrets ]] || fail "cht_06: values-production.yaml sets a secret-like value: $secrets"
@@ -860,6 +1007,11 @@ crd_props=$(yq 'select(.kind == "CustomResourceDefinition" and .metadata.name ==
 [[ $(printf '%s\n' "$crd_props" | yq -o=json -I=0 '.status.properties.mode.properties.mode.enum') == '["none","discovery","mock"]' ]] \
   || fail "non_07: status.mode.mode does not accept none, discovery and mock"
 echo "non_07: the MimicWorkload CRD accepts none, discovery and mock and defaults to none"
+
+# MSX-06 (#607): spec.mock.match accepts strict and lenient and defaults to strict.
+[[ $(printf '%s\n' "$crd_props" | yq -o=json -I=0 '.spec.properties.mock.properties.match | [.type, .enum, .default]') == '["string",["strict","lenient"],"strict"]' ]] \
+  || fail "msx_06: spec.mock.match is not a string enum [strict, lenient] defaulting to strict"
+echo "msx_06: spec.mock.match accepts strict and lenient and defaults to strict"
 
 # MSH-15 (#440): the MimicConfig CRD of the mesh view (spec §7, §7.9).
 mc=$(yq 'select(.kind == "CustomResourceDefinition" and .metadata.name == "mimicconfigs.mimic.platform.io")' "$tmp/default.yaml")

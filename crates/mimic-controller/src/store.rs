@@ -24,6 +24,7 @@ use redis::aio::MultiplexedConnection;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot};
 
+use crate::valkey::{ConnectError, Connector};
 use crate::workloads::WorkloadCache;
 
 pub mod load;
@@ -110,7 +111,8 @@ local version = redis.call('HINCRBY', KEYS[2], 'version', 1)
 redis.call('HSET', KEYS[2], 'updated', now, 'exchanges', ARGV[9],
   'endpoints_inbound', ARGV[10], 'endpoints_outbound', ARGV[11],
   'sample_bytes', ARGV[12], 'report_bytes', ARGV[13],
-  'outbound_digest', version .. ':' .. ARGV[out_at + 1])
+  'outbound_digest', version .. ':' .. ARGV[out_at + 1],
+  'redaction_digest', ARGV[out_at + 4])
 redis.call('PEXPIRE', KEYS[2], ttl)
 for i = 15, 14 + n_pods do
   redis.call('HSET', KEYS[3], ARGV[i], now)
@@ -127,7 +129,7 @@ redis.call('ZADD', KEYS[5], now, ARGV[7])
 redis.call('PEXPIRE', KEYS[5], ttl)
 redis.call('ZADD', KEYS[6], now, ARGV[6] .. '/' .. ARGV[7])
 redis.call('PEXPIRE', KEYS[6], ttl)
-local sess_at = out_at + 4
+local sess_at = out_at + 5
 local n_open = tonumber(ARGV[sess_at])
 for i = 1, n_open do
   local field = ARGV[sess_at + i]
@@ -202,9 +204,6 @@ redis.call('ZADD', KEYS[6], 'XX', 'GT', now, ARGV[4])
 redis.call('PEXPIRE', KEYS[6], ttl)
 return 1
 ";
-
-/// Deployments whose last re-redaction the store remembers, at most; past that it forgets all.
-const MAX_REDACTED: usize = 10_000;
 
 /// A namespace, deployment or pod name that is not DNS-1123, or a session or sequence that
 /// is out of range.
@@ -646,12 +645,13 @@ enum Attempt {
 /// What a read of the parts gets: `:report`, `:outbound` and `:grpc`.
 type ReadParts = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
 
-/// What one write reads: `:report`, `:outbound`, `:grpc`, the `:meta` version and the `:seq` fields.
+/// What one write reads: `:report`, `:outbound`, `:grpc`, `:meta` (`version`, `redaction_digest`),
+/// and the `:seq` fields.
 type Read = (
     Option<Vec<u8>>,
     Option<Vec<u8>>,
     Option<Vec<u8>>,
-    Option<String>,
+    (Option<String>, Option<String>),
     Vec<Option<String>>,
 );
 
@@ -661,7 +661,7 @@ type Intruder = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 type Queues = BTreeMap<(String, String), Vec<Pending>>;
 
 pub struct Store {
-    client: redis::Client,
+    client: Connector,
     config: StoreConfig,
     metrics: StoreMetrics,
     connection: AsyncMutex<Option<MultiplexedConnection>>,
@@ -670,9 +670,6 @@ pub struct Store {
     sweep_sessions: redis::Script,
     /// The script of a pull in mock (spec §7.7).
     keep_mock: redis::Script,
-    /// The set of redaction rules each deployment's stored report was last re-redacted with, in
-    /// a write that went through (spec §7.3).
-    redacted: Mutex<BTreeMap<(String, String), u64>>,
     writers: Semaphore,
     /// The cache of `MimicWorkload`s: the mode of a deployment decides what a write drops.
     workloads: OnceLock<Arc<WorkloadCache>>,
@@ -684,6 +681,8 @@ pub struct Store {
     logged: Mutex<BTreeSet<(String, String, String)>>,
     /// A failed write was logged and none succeeded since: one WARN per failure streak.
     failing: AtomicBool,
+    /// The refusal of a primary was logged and no write succeeded since (HA-12).
+    refused: AtomicBool,
     /// Test hook: `:pulls` writes wait while this is set.
     #[cfg(test)]
     pub stall_pulls: AtomicBool,
@@ -842,16 +841,19 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Store {
-    pub fn new(client: redis::Client, config: StoreConfig, metrics: StoreMetrics) -> Arc<Store> {
+    pub fn new(
+        client: impl Into<Connector>,
+        config: StoreConfig,
+        metrics: StoreMetrics,
+    ) -> Arc<Store> {
         Arc::new(Store {
-            client,
+            client: client.into(),
             config,
             metrics,
             connection: AsyncMutex::new(None),
             script: redis::Script::new(WRITE),
             sweep_sessions: redis::Script::new(SWEEP_SESSIONS),
             keep_mock: redis::Script::new(KEEP_MOCK),
-            redacted: Mutex::new(BTreeMap::new()),
             writers: Semaphore::new(MAX_WRITERS),
             workloads: OnceLock::new(),
             pull_writes: Arc::new(Semaphore::new(MAX_PULL_WRITES)),
@@ -860,6 +862,7 @@ impl Store {
             queues: Mutex::new(BTreeMap::new()),
             logged: Mutex::new(BTreeSet::new()),
             failing: AtomicBool::new(false),
+            refused: AtomicBool::new(false),
             #[cfg(test)]
             redactions: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -884,34 +887,26 @@ impl Store {
             .is_some_and(|w| !w.is_synced() || w.effective(namespace, deployment).mock)
     }
 
-    /// The `spec.discovery.redact` names of the deployment (§7), and a digest of them and of the
-    /// built-in rules (the version of this build).
-    fn rules(&self, namespace: &str, deployment: &str) -> (u64, Vec<String>) {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        let names = self
+    /// The `spec.discovery.redact` names of the deployment (§7), and a deterministic SHA-256
+    /// hex digest of them and of the built-in rules (the version of this build).
+    fn rules(&self, namespace: &str, deployment: &str) -> (String, Vec<String>) {
+        let mut names = self
             .workloads
             .get()
             .map(|w| w.redact(namespace, deployment))
             .unwrap_or_default();
-        let mut hasher = DefaultHasher::new();
-        env!("CARGO_PKG_VERSION").hash(&mut hasher);
-        names.hash(&mut hasher);
-        (hasher.finish(), names)
-    }
-
-    /// The rules the stored report of the deployment was last re-redacted with.
-    fn redacted_with(&self, namespace: &str, deployment: &str) -> Option<u64> {
-        lock(&self.redacted)
-            .get(&(namespace.to_string(), deployment.to_string()))
-            .copied()
-    }
-
-    fn mark_redacted(&self, namespace: &str, deployment: &str, rules: u64) {
-        let mut redacted = lock(&self.redacted);
-        if redacted.len() >= MAX_REDACTED {
-            redacted.clear();
+        names.sort();
+        names.dedup();
+        let mut input = Vec::new();
+        let pkg = env!("CARGO_PKG_VERSION").as_bytes();
+        input.extend_from_slice(&(pkg.len() as u64).to_le_bytes());
+        input.extend_from_slice(pkg);
+        for name in &names {
+            let bytes = name.as_bytes();
+            input.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            input.extend_from_slice(bytes);
         }
-        redacted.insert((namespace.to_string(), deployment.to_string()), rules);
+        (sha256_hex(&input), names)
     }
 
     /// The store limits (the push check uses `max_authorities` too).
@@ -1055,11 +1050,11 @@ impl Store {
                 .observe(started.elapsed().as_secs_f64());
             match result {
                 Ok(Attempt::Done(outcomes)) => {
-                    self.failing.store(false, Ordering::Relaxed);
+                    self.healthy();
                     return Ok(outcomes);
                 }
                 Ok(Attempt::Conflict) => {
-                    self.failing.store(false, Ordering::Relaxed);
+                    self.healthy();
                     self.metrics.write("conflict");
                     if attempt + 1 < ATTEMPTS {
                         tokio::time::sleep(Duration::from_millis(rand::random_range(BACKOFF_MS)))
@@ -1069,7 +1064,7 @@ impl Store {
                 Err(e) => {
                     match e {
                         StoreError::Unavailable => self.metrics.write("error"),
-                        _ => self.failing.store(false, Ordering::Relaxed),
+                        _ => self.healthy(),
                     }
                     return Err(e);
                 }
@@ -1698,18 +1693,29 @@ impl Store {
         let config = redis::AsyncConnectionConfig::new()
             .set_connection_timeout(Some(CONNECT_TIMEOUT))
             .set_response_timeout(Some(RESPONSE_TIMEOUT));
-        let conn = self
-            .client
-            .get_multiplexed_async_connection_with_config(&config)
-            .await
-            .map_err(|error| {
-                if self.first_failure() {
-                    tracing::warn!(%error, "valkey connection failed");
+        let conn = self.client.connect(&config).await.map_err(|error| {
+            match error {
+                ConnectError::Refused { host } => {
+                    if !self.refused.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(host, "valkey primary refused");
+                    }
                 }
-                StoreError::Unavailable
-            })?;
+                ConnectError::Failed(error) => {
+                    if self.first_failure() {
+                        tracing::warn!(%error, "valkey connection failed");
+                    }
+                }
+            }
+            StoreError::Unavailable
+        })?;
         *guard = Some(conn.clone());
         Ok(conn)
+    }
+
+    /// A write went through: the next failure starts a new streak.
+    fn healthy(&self) {
+        self.failing.store(false, Ordering::Relaxed);
+        self.refused.store(false, Ordering::Relaxed);
     }
 
     /// Whether this failure starts a streak (the one to log).
@@ -1723,12 +1729,16 @@ impl Store {
         if self.first_failure() {
             tracing::warn!(%error, "valkey command failed");
         }
-        let reply = matches!(
-            error.kind(),
-            redis::ErrorKind::Server(_)
-                | redis::ErrorKind::Extension
-                | redis::ErrorKind::UnexpectedReturnType
-        );
+        // `READONLY`: the node is a replica now. Drop the connection and ask the Sentinels again.
+        let reply = match error.kind() {
+            redis::ErrorKind::Server(redis::ServerErrorKind::ReadOnly) => false,
+            kind => matches!(
+                kind,
+                redis::ErrorKind::Server(_)
+                    | redis::ErrorKind::Extension
+                    | redis::ErrorKind::UnexpectedReturnType
+            ),
+        };
         if !reply {
             *self.connection.lock().await = None;
         }
@@ -1773,25 +1783,27 @@ impl Store {
         if fields.is_empty() {
             fields.push(String::new());
         }
-        let (stored, stored_outbound, stored_grpc, version, seqs): Read = match redis::pipe()
-            .cmd("GET")
-            .arg(&keys.report)
-            .cmd("GET")
-            .arg(&keys.outbound)
-            .cmd("GET")
-            .arg(&keys.grpc)
-            .cmd("HGET")
-            .arg(&keys.meta)
-            .arg("version")
-            .cmd("HMGET")
-            .arg(&keys.seq)
-            .arg(&fields)
-            .query_async(&mut conn)
-            .await
-        {
-            Ok(read) => read,
-            Err(e) => return Err(self.failed(e).await),
-        };
+        let (stored, stored_outbound, stored_grpc, (version, stored_redaction_digest), seqs): Read =
+            match redis::pipe()
+                .cmd("GET")
+                .arg(&keys.report)
+                .cmd("GET")
+                .arg(&keys.outbound)
+                .cmd("GET")
+                .arg(&keys.grpc)
+                .cmd("HMGET")
+                .arg(&keys.meta)
+                .arg("version")
+                .arg("redaction_digest")
+                .cmd("HMGET")
+                .arg(&keys.seq)
+                .arg(&fields)
+                .query_async(&mut conn)
+                .await
+            {
+                Ok(read) => read,
+                Err(e) => return Err(self.failed(e).await),
+            };
         #[cfg(test)]
         let intruder = lock(&self.intruder).take();
         #[cfg(test)]
@@ -1911,13 +1923,10 @@ impl Store {
             return Ok(Attempt::Done(outcomes));
         }
 
-        // Once for each set of rules (spec §7.3): the stored samples meet a rule that is newer
-        // than they are, also those of a deployment in mock. Not marked before the write is.
-        let rules = self.rules(namespace, deployment);
-        let redacted =
-            (self.redacted_with(namespace, deployment) != Some(rules.0)).then_some(rules.0);
-        if redacted.is_some() {
-            let names = rules.1;
+        // Once per rule digest stored in `:meta` (spec §7.3, MRT-05/MRT-06): if any replica wrote
+        // with older or absent rules, re-redact in this write and store the updated digest.
+        let (rules_digest, names) = self.rules(namespace, deployment);
+        if stored_redaction_digest.as_deref() != Some(rules_digest.as_str()) {
             report = tokio::task::spawn_blocking(move || {
                 report.re_redact(&Redactor::new(names.iter().map(String::as_str)));
                 report
@@ -2049,6 +2058,7 @@ impl Store {
             grpc_json.len().to_string()
         });
         script.arg(sha256_hex(grpc_json.as_bytes()));
+        script.arg(&rules_digest);
         script.arg(session_plan.open.len());
         for field in &session_plan.open {
             script.arg(field);
@@ -2074,12 +2084,7 @@ impl Store {
             }
         };
         let hdel_closed = match result {
-            r if r >= 1 => {
-                if let Some(rules) = redacted {
-                    self.mark_redacted(namespace, deployment, rules);
-                }
-                u64::try_from(r - 1).unwrap_or(0)
-            }
+            r if r >= 1 => u64::try_from(r - 1).unwrap_or(0),
             0 => return Ok(Attempt::Conflict),
             _ => {
                 self.metrics.write("refused");

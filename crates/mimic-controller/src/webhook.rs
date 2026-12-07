@@ -189,7 +189,6 @@ struct Outcome {
 /// Why a review could not be answered with a decision.
 struct Failure {
     reason: &'static str,
-    message: &'static str,
 }
 
 impl Admission {
@@ -211,31 +210,42 @@ impl Admission {
             self.record("", "", "", "error", "malformed");
             return StatusCode::BAD_REQUEST.into_response();
         };
+        match self.answer(&uid, &namespace, &pod, self.admit(mode, &namespace, &pod)) {
+            Some(json) => Json(json).into_response(),
+            None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    }
+
+    /// The review for `outcome`. A pod that cannot be decided is admitted with the `unavailable`
+    /// annotation only (fail-open, #635, HA-03, HA-04).
+    fn answer(
+        &self,
+        uid: &str,
+        namespace: &str,
+        pod: &Pod,
+        outcome: Result<Outcome, Failure>,
+    ) -> Option<Value> {
         let name = pod
             .metadata
             .name
             .as_deref()
             .or(pod.metadata.generate_name.as_deref())
             .unwrap_or_default();
-        let response = match self.admit(mode, &namespace, &pod) {
+        match outcome {
             Ok(outcome) => {
                 self.record(
-                    &namespace,
+                    namespace,
                     name,
                     &outcome.deployment,
                     outcome.result,
                     outcome.reason,
                 );
-                allowed(&uid, &outcome.patch)
+                allowed(uid, &outcome.patch)
             }
             Err(failure) => {
-                self.record(&namespace, name, "", "error", failure.reason);
-                Some(denied(&uid, failure.message))
+                self.record(namespace, name, "", "fallback", failure.reason);
+                allowed(uid, &[skip_patch(pod, SkipReason::Unavailable)])
             }
-        };
-        match response {
-            Some(json) => Json(json).into_response(),
-            None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     }
 
@@ -243,7 +253,6 @@ impl Admission {
         if mode == NamespaceMode::Selected && !self.cache.is_synced() {
             return Err(Failure {
                 reason: "cache-not-synced",
-                message: "MimicWorkload cache not synced yet",
             });
         }
         let decision = decide(
@@ -256,10 +265,8 @@ impl Admission {
         Ok(match decision {
             Decision::Inject { deployment } => {
                 let tls = self.wiring(namespace, &deployment)?;
-                let patch = patch(pod, &deployment, &self.inject, &tls).map_err(|_| Failure {
-                    reason: "patch",
-                    message: "cannot build the injection patch",
-                })?;
+                let patch = patch(pod, &deployment, &self.inject, &tls)
+                    .map_err(|_| Failure { reason: "patch" })?;
                 Outcome {
                     patch,
                     deployment,
@@ -283,23 +290,18 @@ impl Admission {
     }
 
     /// What the sidecar of `deployment` needs for TLS interception; fails while the seed or the
-    /// webhook CA is not loaded, or the root cannot be derived (the pod is then not created).
+    /// webhook CA is not loaded, or the root cannot be derived (the pod is then admitted with the fallback patch).
     fn wiring(&self, namespace: &str, deployment: &str) -> Result<TlsWiring, Failure> {
         let seed = self.seed.get().ok_or(Failure {
             reason: "seed-not-loaded",
-            message: "TLS seed not loaded yet",
         })?;
         let controller_ca = self.cert.ca_pem().ok_or(Failure {
             reason: "ca-not-loaded",
-            message: "webhook CA not loaded yet",
         })?;
         let root = self
             .roots
             .get(&seed, namespace, deployment)
-            .map_err(|_| Failure {
-                reason: "root",
-                message: "cannot derive the deployment root",
-            })?;
+            .map_err(|_| Failure { reason: "root" })?;
         let effective = self.cache.effective(namespace, deployment);
         Ok(TlsWiring {
             root_pem: root.to_string(),
@@ -315,6 +317,18 @@ impl Admission {
 
     fn record(&self, namespace: &str, pod: &str, deployment: &str, result: &str, reason: &str) {
         self.metrics.count(result, reason);
+        if result == "fallback" {
+            tracing::warn!(
+                target: "webhook",
+                namespace,
+                pod,
+                deployment,
+                result,
+                reason,
+                "admission"
+            );
+            return;
+        }
         tracing::info!(
             target: "webhook",
             namespace,
@@ -361,14 +375,6 @@ fn allowed(uid: &str, patch: &[JsonPatchOp]) -> Option<Value> {
         response["patch"] = json!(base64::engine::general_purpose::STANDARD.encode(raw));
     }
     Some(review_of(response))
-}
-
-fn denied(uid: &str, message: &str) -> Value {
-    review_of(json!({
-        "uid": uid,
-        "allowed": false,
-        "status": {"code": 500, "message": message},
-    }))
 }
 
 fn review_of(response: Value) -> Value {
@@ -463,13 +469,27 @@ pub(crate) mod tests {
     }
 
     fn setup_cache(cache: WorkloadCache, seeded: bool) -> (Router, Arc<Metrics>, Arc<SeedSlot>) {
+        let (admission, metrics, seed) = admission_of(cache, seeded, true);
+        (router(admission), metrics, seed)
+    }
+
+    /// An admission with the webhook CA loaded or not.
+    fn admission_of(
+        cache: WorkloadCache,
+        seeded: bool,
+        with_ca: bool,
+    ) -> (Arc<Admission>, Arc<Metrics>, Arc<SeedSlot>) {
         let mut metrics = Metrics::new("controller", "test");
         let seed = Arc::new(SeedSlot::new());
         if seeded {
             seed.set(Seed::generate(std::time::SystemTime::now()));
         }
         let cert = Arc::new(CertSlot::new());
-        cert.set_ca_pem(b"-----BEGIN CERTIFICATE-----\nWEBHOOK-CA\n-----END CERTIFICATE-----\n");
+        if with_ca {
+            cert.set_ca_pem(
+                b"-----BEGIN CERTIFICATE-----\nWEBHOOK-CA\n-----END CERTIFICATE-----\n",
+            );
+        }
         let admission = Arc::new(Admission {
             controller_namespace: "mimic-system".into(),
             inject: InjectConfig {
@@ -488,7 +508,7 @@ pub(crate) mod tests {
             roots: RootCache::default(),
             metrics: AdmissionMetrics::register(metrics.registry_mut()),
         });
-        (router(admission), Arc::new(metrics), seed)
+        (admission, Arc::new(metrics), seed)
     }
 
     fn pod() -> Value {
@@ -664,22 +684,31 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn inj_08_internal_error_is_denied_with_a_message() {
+    async fn inj_08_internal_error_is_admitted_with_the_fallback_patch() {
         // The workload endpoint cannot tell whether a MimicWorkload exists before the cache
-        // is synced: fail closed.
+        // is synced: fail open (#635, HA-03).
         let (router, _) = setup(false, &[]);
         let out = admit(&router, "/inject/workload", review("u5", "shop", &pod())).await;
         assert_eq!(out["response"]["uid"], "u5");
-        assert_eq!(out["response"]["allowed"], false);
-        assert!(
-            out["response"]["status"]["message"]
-                .as_str()
-                .is_some_and(|m| !m.is_empty())
-        );
-        assert!(out["response"].get("patch").is_none());
+        assert_eq!(out["response"]["allowed"], true);
+        assert!(out["response"].get("status").is_none());
+        assert_eq!(patch_of(&out), vec![unavailable_op()]);
         // The other endpoints do not read the cache.
         let out = admit(&router, "/inject/namespace", review("u6", "shop", &pod())).await;
         assert_eq!(out["response"]["allowed"], true);
+        assert!(
+            patch_of(&out)
+                .iter()
+                .any(|op| op["path"] == "/spec/initContainers")
+        );
+    }
+
+    /// The only operation of the fallback patch for a pod without annotations (HA-03).
+    fn unavailable_op() -> Value {
+        json!({
+            "op": "add", "path": "/metadata/annotations",
+            "value": {"mimic.platform.io/skipped": "unavailable"},
+        })
     }
 
     #[tokio::test]
@@ -846,7 +875,7 @@ pub(crate) mod tests {
         admit(&router, "/inject/namespace", review("b", "shop", &host)).await;
         // untouched
         admit(&router, "/inject/workload", review("c", "shop", &object)).await;
-        // error
+        // fallback
         let (router_unsynced, _) = setup(false, &[]);
         admit(
             &router_unsynced,
@@ -887,7 +916,8 @@ pub(crate) mod tests {
             fields(&logs[2]),
             s("shop", "shop-5d9c-", "shop", "skipped", "not-selected")
         );
-        assert_eq!(logs[3]["result"], "error");
+        assert_eq!(logs[3]["result"], "fallback");
+        assert_eq!(logs[3]["level"], "WARN");
         assert_eq!(logs[3]["reason"], "cache-not-synced");
 
         let text = metrics.encode();
@@ -977,7 +1007,7 @@ pub(crate) mod tests {
             .split('`')
             .skip(1)
             .step_by(2)
-            .filter(|t| !["injected", "skipped", "error"].contains(t))
+            .filter(|t| !["injected", "skipped", "error", "fallback"].contains(t))
             .collect();
         let mut code: std::collections::BTreeSet<&str> = ["ok"].into();
         code.extend(
@@ -1139,6 +1169,7 @@ pub(crate) mod tests {
             factor,
             passthrough: passthrough.iter().map(|p| p.to_string()).collect(),
             tcp: crate::workloads::TcpPolicy::Relay,
+            matching: mimic_core::mock::MatchPolicy::Strict,
         };
         cache.set_mock("shop", "w2", mock(50, &["db.test", "a.test"]));
         cache.set_mock("shop", "w3", mock(300, &["not-mine.test"]));
@@ -1220,6 +1251,46 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn msx_05_the_injection_patch_is_the_same_for_both_policies() {
+        use crate::workloads::MockSettings;
+        use mimic_core::mock::MatchPolicy;
+        // The root certificate differs between two routers (each has its own seed): the rest is the same.
+        let patch_for = |policy| async move {
+            let cache = WorkloadCache::synced_with_settings(&[("shop", "w1", "shop", &[], &[])]);
+            cache.set_mock(
+                "shop",
+                "w1",
+                MockSettings {
+                    mock: true,
+                    matching: policy,
+                    ..MockSettings::default()
+                },
+            );
+            let (router, _, _) = setup_cache(cache, true);
+            let out = admit(&router, "/inject/namespace", review("u", "shop", &pod())).await;
+            let mut env = sidecar_env(&out);
+            env.remove("MIMIC_TLS_CA");
+            let ops: Vec<(Value, Value)> = patch_of(&out)
+                .into_iter()
+                .map(|op| (op["op"].clone(), op["path"].clone()))
+                .collect();
+            (env, ops)
+        };
+        let (strict, lenient) = (
+            patch_for(MatchPolicy::Strict).await,
+            patch_for(MatchPolicy::Lenient).await,
+        );
+        assert_eq!(strict.0["MIMIC_MODE"], "mock");
+        assert_eq!(strict, lenient);
+        assert!(
+            !strict
+                .0
+                .keys()
+                .any(|name| name.to_ascii_lowercase().contains("match"))
+        );
+    }
+
+    #[tokio::test]
     async fn dsc_20_no_redaction_means_no_variable() {
         let (router, _, _) = setup_tls(true, &[("shop", "w1", "shop", &[])], true);
         let out = admit(&router, "/inject/namespace", review("u", "shop", &pod())).await;
@@ -1234,18 +1305,196 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn tls_12_admission_without_a_seed_is_denied() {
+    async fn tls_12_admission_without_a_seed_gets_the_fallback_patch() {
         let (router, metrics, _) = setup_tls(true, &[], false);
         let out = admit(&router, "/inject/namespace", review("u", "shop", &pod())).await;
         assert_eq!(out["response"]["uid"], "u");
-        assert_eq!(out["response"]["allowed"], false);
-        assert!(metrics.encode().contains(
-            r#"mimic_webhook_admissions_total{result="error",reason="seed-not-loaded"} 1"#
+        assert_eq!(out["response"]["allowed"], true);
+        assert_eq!(patch_of(&out), vec![unavailable_op()]);
+        let text = metrics.encode();
+        assert!(text.contains(
+            r#"mimic_webhook_admissions_total{result="fallback",reason="seed-not-loaded"} 1"#
         ));
+        assert!(!text.contains(r#"result="error",reason="seed-not-loaded""#));
         // A pod that is not injected does not need the seed.
         let mut host = pod();
         host["spec"]["hostNetwork"] = json!(true);
         let out = admit(&router, "/inject/namespace", review("u", "shop", &host)).await;
         assert_eq!(out["response"]["allowed"], true);
+        assert_eq!(
+            patch_of(&out)[0]["value"]["mimic.platform.io/skipped"],
+            "host-network"
+        );
+    }
+
+    #[tokio::test]
+    async fn ha_03_the_fallback_patch_is_one_add_for_each_shape_of_annotations() {
+        let (router, _, _) = setup_tls(true, &[], false);
+        let object = pod();
+        let first = admit(&router, "/inject/namespace", review("a", "shop", &object)).await;
+        let again = admit(&router, "/inject/namespace", review("b", "shop", &object)).await;
+        assert_eq!(first["response"]["patch"], again["response"]["patch"]);
+        assert_eq!(patch_of(&first), vec![unavailable_op()]);
+        let mut annotated = pod();
+        annotated["metadata"]["annotations"] = json!({"a": "b"});
+        let out = admit(
+            &router,
+            "/inject/namespace",
+            review("c", "shop", &annotated),
+        )
+        .await;
+        assert_eq!(
+            patch_of(&out),
+            vec![json!({
+                "op": "add", "path": "/metadata/annotations/mimic.platform.io~1skipped",
+                "value": "unavailable",
+            })]
+        );
+    }
+
+    /// One admission that cannot be answered with a decision: the answer, the line and the
+    /// counter of HA-04.
+    async fn assert_fallback(cause: &str, path: &str, router_and_metrics: (Router, Arc<Metrics>)) {
+        let (capture, _guard) = capture_logs();
+        let (router, metrics) = router_and_metrics;
+        let out = admit(&router, path, review("ha-04", "shop", &pod())).await;
+        assert_eq!(out["response"]["uid"], "ha-04", "{cause}");
+        assert_eq!(out["response"]["allowed"], true, "{cause}");
+        assert!(out["response"].get("status").is_none(), "{cause}");
+        assert_eq!(patch_of(&out), vec![unavailable_op()], "{cause}");
+        let logs = webhook_logs(&capture);
+        assert_eq!(logs.len(), 1, "{cause}: {logs:?}");
+        assert_eq!(logs[0]["level"], "WARN", "{cause}");
+        assert_eq!(logs[0]["result"], "fallback", "{cause}");
+        assert_eq!(logs[0]["reason"], cause);
+        let text = metrics.encode();
+        let counter =
+            format!(r#"mimic_webhook_admissions_total{{result="fallback",reason="{cause}"}} 1"#);
+        assert!(text.contains(&counter), "{cause}");
+        assert!(
+            !text.contains(&format!(r#"result="error",reason="{cause}""#)),
+            "{cause}"
+        );
+        // INJ-09: nothing of the pod spec.
+        let lines = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(!lines.contains(CANARY), "{cause}: canary in a log line");
+        assert!(!text.contains(CANARY), "{cause}: canary in a metric");
+    }
+
+    #[tokio::test]
+    async fn ha_04_cache_not_synced_is_admitted_with_the_fallback_patch() {
+        let (router, metrics) = setup(false, &[]);
+        assert_fallback("cache-not-synced", "/inject/workload", (router, metrics)).await;
+    }
+
+    #[tokio::test]
+    async fn ha_04_seed_not_loaded_is_admitted_with_the_fallback_patch() {
+        let (router, metrics, _) = setup_tls(true, &[], false);
+        assert_fallback("seed-not-loaded", "/inject/namespace", (router, metrics)).await;
+    }
+
+    #[tokio::test]
+    async fn ha_04_ca_not_loaded_is_admitted_with_the_fallback_patch() {
+        let (admission, metrics, _) =
+            admission_of(WorkloadCache::synced_with_settings(&[]), true, false);
+        assert_fallback(
+            "ca-not-loaded",
+            "/inject/namespace",
+            (router(admission), metrics),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn ha_04_the_causes_root_and_patch_give_the_same_answer_line_and_counter() {
+        for reason in ["root", "patch"] {
+            let (capture, _guard) = capture_logs();
+            let (admission, metrics, _) =
+                admission_of(WorkloadCache::synced_with_settings(&[]), true, true);
+            let object: Pod = serde_json::from_value(pod()).unwrap();
+            let answer = admission
+                .answer("ha-04", "shop", &object, Err(Failure { reason }))
+                .unwrap();
+            assert_eq!(answer["response"]["allowed"], true, "{reason}");
+            assert!(answer["response"].get("status").is_none(), "{reason}");
+            assert_eq!(patch_of(&answer), vec![unavailable_op()], "{reason}");
+            let logs = webhook_logs(&capture);
+            assert_eq!(logs.len(), 1, "{reason}: {logs:?}");
+            assert_eq!(logs[0]["level"], "WARN", "{reason}");
+            assert_eq!(logs[0]["result"], "fallback", "{reason}");
+            assert_eq!(logs[0]["reason"], reason);
+            let text = metrics.encode();
+            let counter = format!(
+                r#"mimic_webhook_admissions_total{{result="fallback",reason="{reason}"}} 1"#
+            );
+            assert!(text.contains(&counter), "{reason}");
+            assert!(!text.contains(r#"result="error""#), "{reason}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ha_04_a_malformed_body_still_gets_400_and_a_large_one_413() {
+        let (router, _) = setup(false, &[]);
+        let (status, _) = call(&router, Method::POST, "/inject/pod", b"nope".to_vec()).await;
+        assert_eq!(status, 400);
+        let (status, _) = call(
+            &router,
+            Method::POST,
+            "/inject/pod",
+            vec![b' '; MAX_BODY + 1],
+        )
+        .await;
+        assert_eq!(status, 413);
+    }
+
+    #[tokio::test]
+    async fn inj_02_volume_mount_name_conflict_is_skipped_without_injection() {
+        for (target, init) in [
+            ("mimic-trust", false),
+            ("mimic-token", false),
+            ("mimic-trust", true),
+            ("mimic-token", true),
+        ] {
+            let (capture, _guard) = capture_logs();
+            let (router, metrics) = setup(true, &[]);
+            let mut object = pod();
+            if init {
+                object["spec"]["initContainers"] = json!([{
+                    "name": "migrate",
+                    "image": "busybox:1",
+                    "volumeMounts": [{"name": target, "mountPath": "/data"}],
+                }]);
+            } else {
+                object["spec"]["containers"][0]["volumeMounts"] =
+                    json!([{"name": target, "mountPath": "/data"}]);
+            }
+            let out = admit(&router, "/inject/namespace", review("u", "shop", &object)).await;
+            assert_eq!(out["response"]["allowed"], true);
+            assert_eq!(
+                patch_of(&out),
+                vec![json!({
+                    "op": "add",
+                    "path": "/metadata/annotations",
+                    "value": {"mimic.platform.io/skipped": "name-conflict"},
+                })]
+            );
+            let logs = webhook_logs(&capture);
+            assert_eq!(logs.len(), 1);
+            assert_eq!(logs[0]["result"], "skipped");
+            assert_eq!(logs[0]["reason"], "name-conflict");
+            let text = metrics.encode();
+            assert!(
+                text.contains(
+                    r#"mimic_webhook_admissions_total{result="skipped",reason="name-conflict"} 1"#
+                ),
+                "missing skipped name-conflict counter"
+            );
+            assert!(
+                !String::from_utf8(capture.0.lock().unwrap().clone())
+                    .unwrap()
+                    .contains(CANARY)
+            );
+            assert!(!text.contains(CANARY));
+        }
     }
 }

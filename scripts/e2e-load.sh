@@ -79,7 +79,7 @@ cleanup() {
   fi
   rm -rf "$WORK"
   [[ $KEEP_CLUSTER == 1 ]] || kind delete cluster --name "$CLUSTER"
-  [[ -z ${E2E_KUBECONFIG:-} ]] || rm -f "$E2E_KUBECONFIG"
+  e2e_kubeconfig_cleanup
 }
 trap cleanup EXIT
 
@@ -488,7 +488,11 @@ suite_main() {
   local clusters repo mimic_ref users1 prov1 users2 prov2 sent missing job_a job_b job_c creds
   clusters=$(kind get clusters) || fail "ldt_16: kind get clusters failed"
   found -x "$CLUSTER" <<<"$clusters" || fail "ldt_16: no kind cluster $CLUSTER: --suite runs after scripts/e2e.sh"
-  kubectl config use-context "kind-$CLUSTER" >/dev/null
+  if [[ -z ${E2E_KUBECONFIG:-} ]]; then
+    e2e_kubeconfig_load
+  else
+    e2e_on_cluster || fail "ldt_16: current context is not kind-$CLUSTER"
+  fi
   START_TIMEOUT=$(start_timeout_seconds)
   kubectl -n mck-19 get mimicworkload front >/dev/null 2>&1 && kubectl -n disc-22 get mimicworkload users-a >/dev/null 2>&1 \
     || fail "ldt_16: the MCK-19 setup is not there: --suite runs from scripts/e2e.sh after its F10 section"
@@ -503,6 +507,27 @@ suite_main() {
   helm upgrade "$RELEASE" deploy/helm/mimic -n "$NS" --reuse-values --set loadTest.enabled=true \
     --set image.digest="$digest" --wait --timeout 4m >/dev/null || fail "ldt_16: helm upgrade with loadTest.enabled"
   kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m
+  controller_endpoints_settled() {
+    local pods_json pod_ips ep_ips
+    pods_json=$(kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o json) || return 1
+    pod_ips=$(jq -re '
+      .items as $pods
+      | ($pods | length) >= 2
+        and all($pods[];
+          .metadata.deletionTimestamp == null
+          and any(.status.conditions[]?; .type == "Ready" and .status == "True")
+          and (.status.podIP // "" | length) > 0
+          and ((.spec.containers | map(.env[]? | select(.name == "MIMIC_LOAD_MAX_RUNS") | .value) | first) // "") != "0"
+        )
+      | if . then ($pods | map(.status.podIP) | unique | sort | join(" ")) else empty end
+    ' <<<"$pods_json") || return 1
+    ep_ips=$(kubectl -n "$NS" get endpointslices -l kubernetes.io/service-name=$RELEASE-controller -o json \
+      | jq -r '[.items[].endpoints[]? | select(.conditions.ready == true) | .addresses[]?] | unique | sort | join(" ")') || return 1
+    [[ -n $pod_ips && $pod_ips == "$ep_ips" ]]
+  }
+  wait_for 60 controller_endpoints_settled || fail "ldt_16: controller endpoints did not settle after loadTest.enabled upgrade"
+  # Let kube-proxy drop terminating controller pod IPs before restarting front.
+  sleep 2
   # The webhook sets MIMIC_LOAD_ENABLED on the sidecars it injects while load testing is on (§10.3): the pods of front
   # were injected before, so they are restarted to get it (§10.3: a pod injected before keeps its env).
   kubectl -n mck-19 rollout restart deploy/front >/dev/null

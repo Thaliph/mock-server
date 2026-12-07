@@ -599,3 +599,117 @@ async fn mrt_05_a_write_that_conflicts_does_not_mark_the_rules_as_applied() {
         "the attempt that conflicted did not mark the rules, so the next one applies them"
     );
 }
+
+fn replica_store(ns: &str, redact: &[&str]) -> Arc<Store> {
+    let mut metrics = Metrics::new("controller", "test");
+    let store = Store::new(
+        redis::Client::open(valkey_url().as_str()).expect("a valid URL"),
+        StoreConfig {
+            ttl: Duration::from_secs(30 * DAY),
+            limits: LIMITS,
+            max_deployments: 50,
+        },
+        StoreMetrics::register(metrics.registry_mut()),
+    );
+    let workloads = Arc::new(WorkloadCache::synced_with_settings(&[(
+        ns,
+        "pay-workload",
+        "pay",
+        &[],
+        redact,
+    )]));
+    store.set_workloads(workloads);
+    store
+}
+
+#[tokio::test]
+async fn mrt_06_two_replicas_share_redaction_digest_in_meta_across_all_orders() {
+    let mut c = conn().await;
+
+    // Order 1: A(new) -> B(old) -> A(new) -> A2(new).
+    let ns = unique("mrt06a");
+    let k = keys(&ns, "pay").unwrap();
+    let store_a = replica_store(&ns, &["xtrafield"]);
+    let store_b = replica_store(&ns, &[]);
+    let store_a2 = replica_store(&ns, &["xtrafield"]);
+    let mut fresh = report_of(&["/fresh"]);
+    fresh.stamp(today());
+    let tainted = outbound_with_header("x-xtrafield", TENANT);
+
+    assert_eq!(
+        store_a.push(&ns, "pay", push_of("pay", 1, &fresh)).await,
+        Ok(Outcome::Applied)
+    );
+    assert_eq!(store_a.redactions.load(Ordering::SeqCst), 1);
+
+    // B (stale cache without `xtrafield`) writes a sample containing `TENANT`.
+    assert_eq!(
+        store_b.push(&ns, "pay", push_of("pay", 2, &tainted)).await,
+        Ok(Outcome::Applied)
+    );
+    assert!(
+        get(&k.outbound).await.unwrap().contains(TENANT),
+        "stale replica stored unredacted sample"
+    );
+
+    // Next push on A (already saw its own digest earlier in memory) MUST see `:meta` changed
+    // and re-redact the sample B stored!
+    assert_eq!(
+        store_a.push(&ns, "pay", push_of("pay", 3, &fresh)).await,
+        Ok(Outcome::Applied)
+    );
+    assert_eq!(store_a.redactions.load(Ordering::SeqCst), 2);
+    assert!(
+        !get(&k.outbound).await.unwrap().contains(TENANT),
+        "up-to-date replica re-redacted stored sample after stale write"
+    );
+
+    // Fresh replica A2 with the same rule digest skips redundant re-redaction.
+    assert_eq!(
+        store_a2.push(&ns, "pay", push_of("pay", 4, &fresh)).await,
+        Ok(Outcome::Applied)
+    );
+    assert_eq!(store_a2.redactions.load(Ordering::SeqCst), 0);
+
+    // Rolling upgrade: missing `redaction_digest` in `:meta` triggers one re-redaction, then caches.
+    let _: i64 = redis::cmd("HDEL")
+        .arg(&k.meta)
+        .arg("redaction_digest")
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(
+        store_a2.push(&ns, "pay", push_of("pay", 5, &fresh)).await,
+        Ok(Outcome::Applied)
+    );
+    assert_eq!(store_a2.redactions.load(Ordering::SeqCst), 1);
+    let digest: Option<String> = redis::cmd("HGET")
+        .arg(&k.meta)
+        .arg("redaction_digest")
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    assert!(digest.as_ref().is_some_and(|d| d.len() == 64));
+    assert_eq!(
+        store_a2.push(&ns, "pay", push_of("pay", 6, &fresh)).await,
+        Ok(Outcome::Applied)
+    );
+    assert_eq!(store_a2.redactions.load(Ordering::SeqCst), 1);
+
+    // Order 2: B(old) -> A(new).
+    let ns2 = unique("mrt06b");
+    let k2 = keys(&ns2, "pay").unwrap();
+    let old_b = replica_store(&ns2, &[]);
+    let new_a = replica_store(&ns2, &["xtrafield"]);
+    assert_eq!(
+        old_b.push(&ns2, "pay", push_of("pay", 1, &tainted)).await,
+        Ok(Outcome::Applied)
+    );
+    assert!(get(&k2.outbound).await.unwrap().contains(TENANT));
+    assert_eq!(
+        new_a.push(&ns2, "pay", push_of("pay", 2, &fresh)).await,
+        Ok(Outcome::Applied)
+    );
+    assert!(!get(&k2.outbound).await.unwrap().contains(TENANT));
+    assert_eq!(new_a.redactions.load(Ordering::SeqCst), 1);
+}

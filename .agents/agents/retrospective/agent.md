@@ -44,3 +44,5 @@ You run the continuous agent improvement retrospective after substantial tasks o
 Reply concisely with: agent/provider/model/tier/escalation/quota metadata, path to the written
 observation file, classified findings, model-tier fit verdict (could a cheaper tier have worked,
 or was escalation justified?), and any proposed improvement entries awaiting review.
+
+- Add `Confidence` (`high|medium|low` with a percentage grounded in verification coverage), `Confidence gaps` and `To improve confidence`, per the report contract in `.claude/skills/deliver-feature/references/policy.md`.

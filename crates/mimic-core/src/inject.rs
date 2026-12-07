@@ -56,6 +56,8 @@ pub enum SkipReason {
     PortConflict,
     UidConflict,
     NameConflict,
+    /// The webhook could not decide or build the patch (#635, HA-03). `decide` never gives it.
+    Unavailable,
 }
 
 /// Why a pod is left alone without any patch.
@@ -89,6 +91,7 @@ impl SkipReason {
             SkipReason::PortConflict => "port-conflict",
             SkipReason::UidConflict => "uid-conflict",
             SkipReason::NameConflict => "name-conflict",
+            SkipReason::Unavailable => "unavailable",
         }
     }
 }
@@ -194,11 +197,12 @@ pub fn decide(
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     };
     let reserved = |name: &str| name == INIT_NAME || name == SIDECAR_NAME || trust_name(name);
-    let mounts_trust_path = |c: &Container| {
-        c.volume_mounts
-            .iter()
-            .flatten()
-            .any(|m| m.mount_path.trim_end_matches('/') == APP_TRUST_PATH)
+    let mounts_conflict = |c: &Container| {
+        c.volume_mounts.iter().flatten().any(|m| {
+            m.mount_path.trim_end_matches('/') == APP_TRUST_PATH
+                || m.name == TRUST_VOLUME
+                || m.name == TOKEN_VOLUME
+        })
     };
     let name_conflict = spec.containers.iter().any(|c| reserved(&c.name))
         || spec
@@ -215,7 +219,7 @@ pub fn decide(
             .containers
             .iter()
             .chain(spec.init_containers.iter().flatten())
-            .any(mounts_trust_path);
+            .any(mounts_conflict);
     if name_conflict {
         return skip(SkipReason::NameConflict);
     }
@@ -894,6 +898,41 @@ mod tests {
                 not_selected(),
                 "case {i}"
             );
+        }
+    }
+
+    #[test]
+    fn ha_03_the_unavailable_reason_is_the_annotation_value_and_no_selection_gives_it() {
+        use NamespaceMode::*;
+        assert_eq!(SkipReason::Unavailable.as_str(), "unavailable");
+        for reason in [
+            SkipReason::HostNetwork,
+            SkipReason::UnsupportedOwner,
+            SkipReason::PortConflict,
+            SkipReason::UidConflict,
+            SkipReason::NameConflict,
+        ] {
+            assert_ne!(reason.as_str(), "unavailable");
+        }
+        let mut host = pod();
+        spec(&mut host).host_network = Some(true);
+        let mut orphan = pod();
+        orphan.metadata.owner_references = None;
+        for p in [pod(), host, orphan, with_label(pod(), "enabled")] {
+            for ns in [Enabled, Selected, Absent] {
+                for workload in [false, true] {
+                    assert!(
+                        !matches!(
+                            run(&p, ns, workload),
+                            Decision::Skip {
+                                reason: SkipReason::Unavailable,
+                                ..
+                            }
+                        ),
+                        "{ns:?} {workload}"
+                    );
+                }
+            }
         }
     }
 
@@ -2028,5 +2067,48 @@ mod tests {
             ..Default::default()
         }]);
         assert_eq!(run(&p, NamespaceMode::Enabled, false), injected());
+    }
+
+    #[test]
+    fn tls_11_volume_mount_name_conflict() {
+        use k8s_openapi::api::core::v1::VolumeMount;
+        for mount_name in ["mimic-trust", "mimic-token"] {
+            // App container volumeMount reusing a mimic volume name (even with no volume entry).
+            let mut app = pod();
+            spec(&mut app).containers[0].volume_mounts = Some(vec![VolumeMount {
+                name: mount_name.into(),
+                mount_path: "/data".into(),
+                ..Default::default()
+            }]);
+            assert_eq!(
+                run(&app, NamespaceMode::Enabled, false),
+                skip(SkipReason::NameConflict),
+                "app container mount {mount_name}"
+            );
+
+            // Init container volumeMount reusing a mimic volume name.
+            let mut init = pod();
+            let mut migrate = container("migrate", "busybox");
+            migrate.volume_mounts = Some(vec![VolumeMount {
+                name: mount_name.into(),
+                mount_path: "/data".into(),
+                ..Default::default()
+            }]);
+            spec(&mut init).init_containers = Some(vec![migrate]);
+            assert_eq!(
+                run(&init, NamespaceMode::Enabled, false),
+                skip(SkipReason::NameConflict),
+                "init container mount {mount_name}"
+            );
+        }
+
+        // Unrelated volumeMount name still injects.
+        let mut ok = pod();
+        spec(&mut ok).containers[0].volume_mounts = Some(vec![VolumeMount {
+            name: "mimic-other".into(),
+            mount_path: "/data".into(),
+            ..Default::default()
+        }]);
+        assert_eq!(run(&ok, NamespaceMode::Enabled, false), injected());
     }
 }
