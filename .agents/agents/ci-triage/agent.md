@@ -45,3 +45,5 @@ log-extraction runs.)
   test name, run URL, cause, and local repro count.
 - Reply in at most 10 lines: agent/provider/model/tier/escalation/quota metadata, classification,
   first error line, likely `file:line`, and whether `gh run rerun <id> --failed` is appropriate.
+
+- Add `Confidence` (`high|medium|low` with a percentage grounded in verification coverage), `Confidence gaps` and `To improve confidence`, per the report contract in `.claude/skills/deliver-feature/references/policy.md`.

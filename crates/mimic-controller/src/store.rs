@@ -111,7 +111,8 @@ local version = redis.call('HINCRBY', KEYS[2], 'version', 1)
 redis.call('HSET', KEYS[2], 'updated', now, 'exchanges', ARGV[9],
   'endpoints_inbound', ARGV[10], 'endpoints_outbound', ARGV[11],
   'sample_bytes', ARGV[12], 'report_bytes', ARGV[13],
-  'outbound_digest', version .. ':' .. ARGV[out_at + 1])
+  'outbound_digest', version .. ':' .. ARGV[out_at + 1],
+  'redaction_digest', ARGV[out_at + 4])
 redis.call('PEXPIRE', KEYS[2], ttl)
 for i = 15, 14 + n_pods do
   redis.call('HSET', KEYS[3], ARGV[i], now)
@@ -149,9 +150,6 @@ redis.call('ZADD', KEYS[6], 'XX', 'GT', now, ARGV[4])
 redis.call('PEXPIRE', KEYS[6], ttl)
 return 1
 ";
-
-/// Deployments whose last re-redaction the store remembers, at most; past that it forgets all.
-const MAX_REDACTED: usize = 10_000;
 
 /// A namespace, deployment or pod name that is not DNS-1123, or a session or sequence that
 /// is out of range.
@@ -513,12 +511,13 @@ enum Attempt {
 /// What a read of the parts gets: `:report`, `:outbound` and `:grpc`.
 type ReadParts = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
 
-/// What one write reads: `:report`, `:outbound`, `:grpc`, the `:meta` version and the `:seq` fields.
+/// What one write reads: `:report`, `:outbound`, `:grpc`, `:meta` (`version`, `redaction_digest`),
+/// and the `:seq` fields.
 type Read = (
     Option<Vec<u8>>,
     Option<Vec<u8>>,
     Option<Vec<u8>>,
-    Option<String>,
+    (Option<String>, Option<String>),
     Vec<Option<String>>,
 );
 
@@ -535,9 +534,6 @@ pub struct Store {
     script: redis::Script,
     /// The script of a pull in mock (spec §7.7).
     keep_mock: redis::Script,
-    /// The set of redaction rules each deployment's stored report was last re-redacted with, in
-    /// a write that went through (spec §7.3).
-    redacted: Mutex<BTreeMap<(String, String), u64>>,
     writers: Semaphore,
     /// The cache of `MimicWorkload`s: the mode of a deployment decides what a write drops.
     workloads: OnceLock<Arc<WorkloadCache>>,
@@ -721,7 +717,6 @@ impl Store {
             connection: AsyncMutex::new(None),
             script: redis::Script::new(WRITE),
             keep_mock: redis::Script::new(KEEP_MOCK),
-            redacted: Mutex::new(BTreeMap::new()),
             writers: Semaphore::new(MAX_WRITERS),
             workloads: OnceLock::new(),
             pull_writes: Arc::new(Semaphore::new(MAX_PULL_WRITES)),
@@ -755,34 +750,26 @@ impl Store {
             .is_some_and(|w| !w.is_synced() || w.effective(namespace, deployment).mock)
     }
 
-    /// The `spec.discovery.redact` names of the deployment (§7), and a digest of them and of the
-    /// built-in rules (the version of this build).
-    fn rules(&self, namespace: &str, deployment: &str) -> (u64, Vec<String>) {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        let names = self
+    /// The `spec.discovery.redact` names of the deployment (§7), and a deterministic SHA-256
+    /// hex digest of them and of the built-in rules (the version of this build).
+    fn rules(&self, namespace: &str, deployment: &str) -> (String, Vec<String>) {
+        let mut names = self
             .workloads
             .get()
             .map(|w| w.redact(namespace, deployment))
             .unwrap_or_default();
-        let mut hasher = DefaultHasher::new();
-        env!("CARGO_PKG_VERSION").hash(&mut hasher);
-        names.hash(&mut hasher);
-        (hasher.finish(), names)
-    }
-
-    /// The rules the stored report of the deployment was last re-redacted with.
-    fn redacted_with(&self, namespace: &str, deployment: &str) -> Option<u64> {
-        lock(&self.redacted)
-            .get(&(namespace.to_string(), deployment.to_string()))
-            .copied()
-    }
-
-    fn mark_redacted(&self, namespace: &str, deployment: &str, rules: u64) {
-        let mut redacted = lock(&self.redacted);
-        if redacted.len() >= MAX_REDACTED {
-            redacted.clear();
+        names.sort();
+        names.dedup();
+        let mut input = Vec::new();
+        let pkg = env!("CARGO_PKG_VERSION").as_bytes();
+        input.extend_from_slice(&(pkg.len() as u64).to_le_bytes());
+        input.extend_from_slice(pkg);
+        for name in &names {
+            let bytes = name.as_bytes();
+            input.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            input.extend_from_slice(bytes);
         }
-        redacted.insert((namespace.to_string(), deployment.to_string()), rules);
+        (sha256_hex(&input), names)
     }
 
     /// The store limits (the push check uses `max_authorities` too).
@@ -1617,25 +1604,27 @@ impl Store {
         if fields.is_empty() {
             fields.push(String::new());
         }
-        let (stored, stored_outbound, stored_grpc, version, seqs): Read = match redis::pipe()
-            .cmd("GET")
-            .arg(&keys.report)
-            .cmd("GET")
-            .arg(&keys.outbound)
-            .cmd("GET")
-            .arg(&keys.grpc)
-            .cmd("HGET")
-            .arg(&keys.meta)
-            .arg("version")
-            .cmd("HMGET")
-            .arg(&keys.seq)
-            .arg(&fields)
-            .query_async(&mut conn)
-            .await
-        {
-            Ok(read) => read,
-            Err(e) => return Err(self.failed(e).await),
-        };
+        let (stored, stored_outbound, stored_grpc, (version, stored_redaction_digest), seqs): Read =
+            match redis::pipe()
+                .cmd("GET")
+                .arg(&keys.report)
+                .cmd("GET")
+                .arg(&keys.outbound)
+                .cmd("GET")
+                .arg(&keys.grpc)
+                .cmd("HMGET")
+                .arg(&keys.meta)
+                .arg("version")
+                .arg("redaction_digest")
+                .cmd("HMGET")
+                .arg(&keys.seq)
+                .arg(&fields)
+                .query_async(&mut conn)
+                .await
+            {
+                Ok(read) => read,
+                Err(e) => return Err(self.failed(e).await),
+            };
         #[cfg(test)]
         let intruder = lock(&self.intruder).take();
         #[cfg(test)]
@@ -1742,13 +1731,10 @@ impl Store {
             return Ok(Attempt::Done(outcomes));
         }
 
-        // Once for each set of rules (spec §7.3): the stored samples meet a rule that is newer
-        // than they are, also those of a deployment in mock. Not marked before the write is.
-        let rules = self.rules(namespace, deployment);
-        let redacted =
-            (self.redacted_with(namespace, deployment) != Some(rules.0)).then_some(rules.0);
-        if redacted.is_some() {
-            let names = rules.1;
+        // Once per rule digest stored in `:meta` (spec §7.3, MRT-05/MRT-06): if any replica wrote
+        // with older or absent rules, re-redact in this write and store the updated digest.
+        let (rules_digest, names) = self.rules(namespace, deployment);
+        if stored_redaction_digest.as_deref() != Some(rules_digest.as_str()) {
             report = tokio::task::spawn_blocking(move || {
                 report.re_redact(&Redactor::new(names.iter().map(String::as_str)));
                 report
@@ -1879,6 +1865,7 @@ impl Store {
             grpc_json.len().to_string()
         });
         script.arg(sha256_hex(grpc_json.as_bytes()));
+        script.arg(&rules_digest);
         drop((json, outbound_json, grpc_json));
         let result: i64 = match script.invoke_async(&mut conn).await {
             Ok(result) => {
@@ -1892,11 +1879,7 @@ impl Store {
             }
         };
         match result {
-            1 => {
-                if let Some(rules) = redacted {
-                    self.mark_redacted(namespace, deployment, rules);
-                }
-            }
+            1 => {}
             0 => return Ok(Attempt::Conflict),
             _ => {
                 self.metrics.write("refused");

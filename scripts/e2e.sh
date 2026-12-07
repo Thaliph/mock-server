@@ -249,10 +249,9 @@ cleanup() {
   [[ -z ${CHROME:-} ]] || docker rm -f "$CHROME" >/dev/null 2>&1 || true
   [[ -z $WORK ]] || rm -rf "$WORK"
   [[ $KEEP_CLUSTER == 1 ]] || kind delete cluster --name "$CLUSTER"
-  [[ -z ${E2E_KUBECONFIG:-} ]] || rm -f "$E2E_KUBECONFIG"
+  e2e_kubeconfig_cleanup
 }
 trap cleanup EXIT
-
 
 install() {
   # The injector must use the images under test too: otherwise injected pods pull the chart's default
@@ -563,6 +562,7 @@ rty_count() {
 
 e2e_bootstrap() {
 WORK=$(mktemp -d)
+bash scripts/e2e/test_lib.sh >/dev/null
 e2e_cluster_up
 server=$(kubectl version -o json | sed -n 's/.*"gitVersion": "v\([0-9]*\.[0-9]*\).*/\1/p' | tail -1)
 log "kubernetes $server"
@@ -4654,7 +4654,6 @@ echo "mtc_09: relay, refuse (0 server connections), passthrough, and CRD drop re
 # The sidecar API's mesh route and the controller's watches, with objects of this section only: two namespaces, the pinned
 # standard Gateway API CRDs (installed here, removed at the end), a MimicConfig, a ReferenceGrant, one Deployment and
 # Service per namespace. The CRDs come after the controller started: it must notice them without a restart.
-
 
 sec_mesh_lb() {
 log "msh_28: the mesh view is served per deployment, follows a ReferenceGrant and a scale, and long-polls"

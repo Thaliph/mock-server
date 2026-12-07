@@ -79,7 +79,7 @@ cleanup() {
   fi
   rm -rf "$WORK"
   [[ $KEEP_CLUSTER == 1 ]] || kind delete cluster --name "$CLUSTER"
-  [[ -z ${E2E_KUBECONFIG:-} ]] || rm -f "$E2E_KUBECONFIG"
+  e2e_kubeconfig_cleanup
 }
 trap cleanup EXIT
 
@@ -488,7 +488,11 @@ suite_main() {
   local clusters repo mimic_ref users1 prov1 users2 prov2 sent missing job_a job_b job_c creds
   clusters=$(kind get clusters) || fail "ldt_16: kind get clusters failed"
   found -x "$CLUSTER" <<<"$clusters" || fail "ldt_16: no kind cluster $CLUSTER: --suite runs after scripts/e2e.sh"
-  kubectl config use-context "kind-$CLUSTER" >/dev/null
+  if [[ -z ${E2E_KUBECONFIG:-} ]]; then
+    e2e_kubeconfig_load
+  else
+    e2e_on_cluster || fail "ldt_16: current context is not kind-$CLUSTER"
+  fi
   START_TIMEOUT=$(start_timeout_seconds)
   kubectl -n mck-19 get mimicworkload front >/dev/null 2>&1 && kubectl -n disc-22 get mimicworkload users-a >/dev/null 2>&1 \
     || fail "ldt_16: the MCK-19 setup is not there: --suite runs from scripts/e2e.sh after its F10 section"

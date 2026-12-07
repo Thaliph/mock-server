@@ -14,7 +14,12 @@ Never conflate a raw post-task observation with a permanent policy change.
 | Layer | Location | Who Writes | Governance |
 |---|---|---|---|
 | **Raw observations** | `docs/agents/observations/YYYY-MM-DD--<task-id>.md` | `retrospective` sub-agent (`flash` / `haiku`) or coordinator after any substantial task | Append-only evidence record; does not alter agent behaviour by itself |
-| **Validated improvements** | `docs/agents/improvements.md` | Proposed by `retrospective` / coordinator; adopted only after validation & review | Versioned history (`proposed` -> `adopted` -> `reverted` if ineffective); high-impact changes require maintainer approval |
+| **Validated improvements** | `docs/agents/improvements.md` | Proposed by `retrospective` / coordinator; implemented by `agent-maintainer` (low-risk) or after maintainer approval (high-impact); adopted only after validation & review | Versioned history (`proposed` -> `adopted` -> `reverted` if ineffective); high-impact changes require maintainer approval |
+
+**Confidence signals.** Every agent report ends with `Confidence`, `Confidence gaps` and
+`To improve confidence` (`policy.md`, report contract). `retrospective` copies them into the
+`## Agent Confidence Signals` table of the observation file. A gap that appears in at least 2
+observations becomes a `proposed` entry. `agent-maintainer` implements it, within the safeguards of §4.
 
 ---
 

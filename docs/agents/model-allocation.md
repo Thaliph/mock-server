@@ -63,6 +63,7 @@ No persistent sub-agent uses `model: inherit`.
 | `security-auditor` | `pro` | `gemini-4-neon-high` or `claude-opus-5-5-high` | `opus` (`high`) | Cross-provider audit preferred (Gemini audits Claude code; Claude audits Gemini code) | Milestone and high-risk PR security audits against STRIDE threat model |
 | `repo-explorer` | `flash` | `gemini-4-hydrogen-medium` | `haiku` (`low`) | Escalate architectural ambiguity to `architect` (`pro`) | Read-only codebase mapping, caller lookup, fresh Graphify queries |
 | `retrospective` | `flash` | `gemini-4-hydrogen-medium` | `haiku` (`low`) | Escalate systemic policy changes to human maintainer | Post-task evidence-based retrospective, observation logging, model-fit audit |
+| `agent-maintainer` | `flash` | `gemini-4-hydrogen-medium` (or `claude-sonnet-5-5-medium`) | `sonnet` (`medium`) | Escalate to `pro` (`gemini-4-neon-medium` / `opus`) on safety hooks, permissions, or core policy governance | Implements validated improvements: agent definitions, shared skills, agent docs, and agent tooling; proposes high-impact changes only |
 
 ### B. Task-Category Guidance (For Direct Sessions, Orchestrator, and Swarm Workers)
 
