@@ -471,7 +471,25 @@ pub(crate) struct H2Pool {
     conns: Mutex<Vec<Conn>>,
     /// One connection is opened at a time, so that streams opened together share it.
     connecting: tokio::sync::Mutex<()>,
+    /// Checkouts waiting for or performing a connect; keeps `sweep()` from dropping the pool.
+    pending: AtomicUsize,
     draining: AtomicBool,
+}
+
+/// Keeps `H2Pool::pending` above 0 across a checkout until it opens a connection or ends.
+struct H2Pending(Arc<H2Pool>);
+
+impl H2Pending {
+    fn new(pool: &Arc<H2Pool>) -> H2Pending {
+        pool.pending.fetch_add(1, Ordering::AcqRel);
+        H2Pending(pool.clone())
+    }
+}
+
+impl Drop for H2Pending {
+    fn drop(&mut self) {
+        self.0.pending.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl H2Pool {
@@ -489,6 +507,7 @@ impl H2Pool {
             started: Instant::now(),
             conns: Mutex::new(Vec::new()),
             connecting: tokio::sync::Mutex::new(()),
+            pending: AtomicUsize::new(0),
             draining: AtomicBool::new(false),
         }
     }
@@ -763,7 +782,11 @@ impl Pool {
     fn is_empty(&self) -> bool {
         match self {
             Pool::Http1(pool) => pool.open.load(Ordering::Acquire) == 0,
-            Pool::Http2(pool) => lock(&pool.conns).is_empty(),
+            Pool::Http2(pool) => {
+                // Read `pending` (`Acquire`) before locking `conns` so a finished checkout that
+                // pushed its connection before dropping `H2Pending` (`AcqRel`) is never missed.
+                pool.pending.load(Ordering::Acquire) == 0 && lock(&pool.conns).is_empty()
+            }
         }
     }
 
@@ -835,9 +858,9 @@ impl Pools {
         let again = again.map(Lease::id);
         self.ensure_sweeper();
         let key = (addr, protocol, origin.map(|o| o.key().clone()));
-        let pool = {
+        let (pool, _h2_pending) = {
             let mut pools = lock(&self.pools);
-            if let Some(pool) = pools.get(&key) {
+            let pool = if let Some(pool) = pools.get(&key) {
                 pool.clone()
             } else {
                 if pools.keys().filter(|(at, ..)| *at == addr).count() >= MAX_POOLS_PER_POD {
@@ -862,7 +885,12 @@ impl Pools {
                 });
                 pools.insert(key, pool.clone());
                 pool
-            }
+            };
+            let pending = match &*pool {
+                Pool::Http1(_) => None,
+                Pool::Http2(h2) => Some(H2Pending::new(h2)),
+            };
+            (pool, pending)
         };
         if fresh
             && self
@@ -1231,16 +1259,35 @@ mod tests {
         let (addr, accepted) = pod(false).await;
         let pools = Pools::new(Duration::from_secs(60), super::Redirect::default());
         let pools_task = pools.clone();
+        let origin = Arc::new(Origin::for_test("cart.shop.svc"));
         let handle = tokio::spawn(async move {
             let limit = Arc::new(AtomicU32::new(1024));
+            // `Some(&origin)` triggers a TLS handshake against the silent TCP listener so
+            // checkout stays in flight with `conns` empty until aborted.
             pools_task
-                .checkout(addr, Protocol::Http2, None, None, (TIMEOUT, &limit))
+                .checkout(
+                    addr,
+                    Protocol::Http2,
+                    Some(&origin),
+                    None,
+                    (TIMEOUT, &limit),
+                )
                 .await
         });
         while accepted.load(Ordering::Acquire) == 0 {
             tokio::task::yield_now().await;
         }
-        // The TCP connection is accepted and the HTTP/2 handshake is pending while `conns` is empty.
+        {
+            let map = pools.pools.lock().unwrap();
+            assert_eq!(map.len(), 1);
+            match &**map.values().next().unwrap() {
+                Pool::Http2(h2) => {
+                    assert_eq!(h2.conns.lock().unwrap().len(), 0);
+                    assert_eq!(h2.pending.load(Ordering::Acquire), 1);
+                }
+                Pool::Http1(_) => unreachable!("an HTTP/2 pool"),
+            }
+        }
         pools.sweep();
         assert_eq!(
             pools.pools.lock().unwrap().len(),
