@@ -48,7 +48,7 @@ while (( $# > 0 )); do
 done
 
 SUITES=(core discovery mesh-ha)
-SUITE_CORE=(sec_chart_crd sec_inj_proxy sec_ha_failopen sec_tls sec_monitoring_reinstall)
+SUITE_CORE=(sec_chart_crd sec_inj_proxy sec_ha_failopen sec_tls sec_monitoring_reinstall sec_mwc_03 sec_mtc_09)
 SUITE_DISCOVERY=(sec_discovery_ctl sec_ui_egress sec_grpc sec_mock_load)
 SUITE_MESH_HA=(sec_mesh_lb sec_retries sec_gateway_routes sec_resilience sec_failure_modes sec_prod_valkey_ha)
 
@@ -204,6 +204,12 @@ cleanup() {
   if [[ -n ${HA_14_CLEANUP:-} ]]; then
     kubectl delete namespace ha-14 --ignore-not-found --wait=false >/dev/null 2>&1 || true
     kubectl -n "$NS" delete pod ha-14-probe --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  fi
+  if [[ -n ${MWC_03_CLEANUP:-} ]]; then
+    kubectl delete namespace mwc-03 --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  fi
+  if [[ -n ${MTC_09_CLEANUP:-} ]]; then
+    kubectl delete namespace mtc-09 --ignore-not-found --wait=false >/dev/null 2>&1 || true
   fi
   if [[ -n ${HA_07_CLEANUP:-} ]]; then
     if e2e_on_cluster; then
@@ -4406,12 +4412,248 @@ kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m
 [[ $(kubectl -n default get mimicworkload kept -o jsonpath='{.spec.deployment}' 2>/dev/null) == api ]] \
   || fail "inj_23: the MimicWorkload was not kept by the reinstall"
 kubectl -n default delete mimicworkload kept --ignore-not-found >/dev/null
+}
+
+sec_mwc_03() {
+log "mwc_03: ModeApplied tracks PodsWithoutSidecar, PodsFollowing after rollout, steady resourceVersion, and deployments/status RBAC"
+MWC_03_CLEANUP=1
+install --set controller.status.podWindow=30s --set controller.status.interval=5s >/dev/null || fail "mwc_03: helm upgrade failed"
+kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m >/dev/null
+ns_fresh mwc-03 mimic.platform.io/inject=selected pod-security.kubernetes.io/enforce=privileged
+local mwc03_canary mwc03_trans mwc03_rv mwc03_gen mwc03_ctl_log mwc03_status sa="system:serviceaccount:$NS:$RELEASE-controller"
+mwc03_canary="mwc03-canary-$(openssl rand -hex 8)"
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: app, namespace: mwc-03}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: app}}
+  template:
+    metadata: {labels: {app: app}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: app
+          image: $PY
+          command: [python3, -m, http.server, "8080"]
+          env: [{name: CANARY_SECRET, value: "$mwc03_canary"}]
+          ports: [{containerPort: 8080}]
+          readinessProbe: {tcpSocket: {port: 8080}, periodSeconds: 1}
+YAML
+kubectl -n mwc-03 rollout status deploy/app --timeout=2m >/dev/null || fail "mwc_03: app did not roll out"
+for p in $(live_pods mwc-03 app=app); do
+  [[ $(jp mwc-03 "$p" '{.spec.initContainers[*].name}') != *mimic-sidecar* ]] \
+    || fail "mwc_03: pod $p was injected before MimicWorkload existed"
+done
+
+kubectl apply -f - >/dev/null <<'YAML'
+apiVersion: mimic.platform.io/v1alpha1
+kind: MimicWorkload
+metadata: {name: app, namespace: mwc-03}
+spec: {deployment: app, mode: mock}
+YAML
+mwc03_gen=$(kubectl -n mwc-03 get mimicworkload app -o jsonpath='{.metadata.generation}')
+mwc03_without_sidecar() {
+  kubectl -n mwc-03 get mimicworkload app -o json | jq -e --argjson g "$mwc03_gen" '
+    .status.observedGeneration == $g
+    and .status.mode.readyReplicas == 2
+    and .status.mode.pods == 0
+    and any(.status.conditions[]?; .type == "ModeApplied" and .status == "False" and .reason == "PodsWithoutSidecar")
+  ' >/dev/null
+}
+e2e_until mwc_03 30 "ModeApplied=False (PodsWithoutSidecar), readyReplicas=2, pods=0, observedGeneration=$mwc03_gen" mwc03_without_sidecar
+[[ $(kubectl -n mwc-03 get mimicworkload app --no-headers | awk '{print $NF}') == False ]] \
+  || fail "mwc_03: kubectl get mimicworkload Applied column is not False"
+mwc03_trans=$(kubectl -n mwc-03 get mimicworkload app -o jsonpath='{.status.conditions[?(@.type=="ModeApplied")].lastTransitionTime}')
+
+kubectl -n mwc-03 rollout restart deploy/app >/dev/null
+kubectl -n mwc-03 rollout status deploy/app --timeout=3m >/dev/null || fail "mwc_03: app did not roll out after restart"
+mwc03_following() {
+  kubectl -n mwc-03 get mimicworkload app -o json | jq -e --arg prev "$mwc03_trans" '
+    .status.mode.pods == 2
+    and .status.mode.readyReplicas == 2
+    and any(.status.conditions[]?; .type == "ModeApplied" and .status == "True" and .reason == "PodsFollowing" and .lastTransitionTime > $prev)
+  ' >/dev/null
+}
+e2e_until mwc_03 100 "ModeApplied=True (PodsFollowing), pods=2, and newer lastTransitionTime" mwc03_following
+
+mwc03_rv=$(kubectl -n mwc-03 get mimicworkload app -o jsonpath='{.metadata.resourceVersion}')
+sleep 15
+[[ $(kubectl -n mwc-03 get mimicworkload app -o jsonpath='{.metadata.resourceVersion}') == "$mwc03_rv" ]] \
+  || fail "mwc_03: resourceVersion changed during 2 steady status intervals"
+
+kubectl -n mwc-03 patch mimicworkload app --type merge -p '{"spec":{"mode":"discovery"}}' >/dev/null
+mwc03_gen=$(kubectl -n mwc-03 get mimicworkload app -o jsonpath='{.metadata.generation}')
+mwc03_observed() {
+  [[ $(kubectl -n mwc-03 get mimicworkload app -o jsonpath='{.status.observedGeneration}') == "$mwc03_gen" ]]
+}
+e2e_until mwc_03 30 "status.observedGeneration=$mwc03_gen after spec.mode: discovery" mwc03_observed
+
+CAN_ID=mwc_03 can yes "get deployments/status" get deployments.apps --subresource=status -A
+CAN_ID=mwc_03 can no "list deployments/status" list deployments.apps --subresource=status -A
+CAN_ID=mwc_03 can no "watch deployments/status" watch deployments.apps --subresource=status -A
+CAN_ID=mwc_03 can no "patch deployments/status" patch deployments.apps --subresource=status -A
+CAN_ID=mwc_03 can no "update deployments/status" update deployments.apps --subresource=status -A
+
+mwc03_ctl_log=$(kubectl -n "$NS" logs "deploy/$RELEASE-controller" --all-containers --tail=-1 2>/dev/null || true)
+! found -F "$mwc03_canary" <<<"$mwc03_ctl_log" || fail "mwc_03: canary leaked into controller logs"
+mwc03_status=$(kubectl -n mwc-03 get mimicworkload app -o jsonpath='{.status}')
+! found -F "$mwc03_canary" <<<"$mwc03_status" || fail "mwc_03: canary leaked into MimicWorkload status"
+
+kubectl delete namespace mwc-03 --wait=false >/dev/null
+MWC_03_CLEANUP=
+echo "mwc_03: ModeApplied PodsWithoutSidecar -> PodsFollowing, steady resourceVersion, deployments/status RBAC, no canary leak"
+}
+
+sec_mtc_09() {
+log "mtc_09: mock TCP policy relay, refuse (client-first and silent), passthrough, and CRD drop refusal"
+MTC_09_CLEANUP=1
+ns_fresh mtc-09 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
+local mtc09_ip mtc09_client mtc09_db_before mtc09_db_after mtc09_relayed mtc09_pt
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: db, namespace: mtc-09}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: db}}
+  template:
+    metadata: {labels: {app: db}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: app
+          image: $PY
+          command:
+            - python3
+            - -u
+            - -c
+            - |
+              import socket
+              s = socket.socket()
+              s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+              s.bind(("0.0.0.0", 9000))
+              s.listen(32)
+              open("/tmp/ready", "w").close()
+              while True:
+                  c, _ = s.accept()
+                  print("accepted", flush=True)
+                  try:
+                      data = c.recv(1024)
+                      if data:
+                          c.sendall(data)
+                  finally:
+                      c.close()
+          ports: [{containerPort: 9000}]
+          readinessProbe: {exec: {command: [test, -f, /tmp/ready]}, periodSeconds: 1}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: db, namespace: mtc-09}
+spec:
+  selector: {app: db}
+  ports: [{port: 9000, targetPort: 9000}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: client, namespace: mtc-09}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: client}}
+  template:
+    metadata: {labels: {app: client}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers: [{name: app, image: $PY, command: [sleep, infinity]}]
+YAML
+kubectl -n mtc-09 rollout status deploy/db --timeout=2m >/dev/null || fail "mtc_09: db did not roll out"
+kubectl -n mtc-09 rollout status deploy/client --timeout=2m >/dev/null || fail "mtc_09: client did not roll out"
+mtc09_ip=$(kubectl -n mtc-09 get svc db -o jsonpath='{.spec.clusterIP}')
+mtc09_client=$(live_pods mtc-09 app=client)
+
+kubectl apply -f - >/dev/null <<'YAML'
+apiVersion: mimic.platform.io/v1alpha1
+kind: MimicWorkload
+metadata: {name: client, namespace: mtc-09}
+spec: {deployment: client, mode: mock}
+YAML
+
+mtc09_echo() {
+  kubectl -n mtc-09 exec "$mtc09_client" -c app -- python3 -c '
+import socket, sys
+s = socket.create_connection((sys.argv[1], 9000), timeout=3)
+s.sendall(b"ping\n")
+assert s.recv(16) == b"ping\n"
+s.close()
+' "$mtc09_ip"
+}
+mtc09_relayed_ready() {
+  mtc09_echo >/dev/null 2>&1 || return 1
+  kubectl -n mtc-09 get mimicworkload client -o json \
+    | jq -e --arg dst "$mtc09_ip:9000" '(.status.mode.relayed // []) | index($dst) != null' >/dev/null
+}
+e2e_until mtc_09 150 "client echoes through db in mock relay and status.mode.relayed lists $mtc09_ip:9000" mtc09_relayed_ready
+(( $(tls_count mtc-09 "$mtc09_client" '.message == "tcp relayed in mock"') >= 1 )) \
+  || fail "mtc_09: missing 'tcp relayed in mock' log"
+mtc09_relayed=$(rty_metric_sum mtc-09 "$mtc09_client" mimic_mock_relayed_total 'port="9000"')
+(( mtc09_relayed >= 1 )) || fail "mtc_09: mimic_mock_relayed_total{port=\"9000\"} is $mtc09_relayed"
+
+kubectl -n mtc-09 patch mimicworkload client --type merge -p '{"spec":{"mock":{"tcp":"refuse"}}}' >/dev/null
+mtc09_refused_now() {
+  ! mtc09_echo >/dev/null 2>&1
+}
+e2e_until mtc_09 150 "spec.mock.tcp: refuse rejects client-first TCP without restart" mtc09_refused_now
+
+mtc09_db_before=$(kubectl -n mtc-09 logs deploy/db -c app | grep -c '^accepted$' || true)
+! mtc09_echo >/dev/null 2>&1 || fail "mtc_09: client-first TCP unexpectedly succeeded under refuse"
+kubectl -n mtc-09 exec "$mtc09_client" -c app -- python3 -c '
+import socket, sys, time
+s = socket.create_connection((sys.argv[1], 9000), timeout=3)
+time.sleep(1)
+s.close()
+' "$mtc09_ip" >/dev/null 2>&1 || true
+mtc09_db_after=$(kubectl -n mtc-09 logs deploy/db -c app | grep -c '^accepted$' || true)
+[[ $mtc09_db_after == "$mtc09_db_before" ]] \
+  || fail "mtc_09: db accepted $((mtc09_db_after - mtc09_db_before)) new connection(s) under refuse"
+(( $(tls_count mtc-09 "$mtc09_client" '.message == "tcp refused in mock"') >= 1 )) \
+  || fail "mtc_09: missing 'tcp refused in mock' log"
+
+kubectl -n mtc-09 patch mimicworkload client --type merge \
+  -p "{\"spec\":{\"mock\":{\"tcp\":\"refuse\",\"passthrough\":[\"$mtc09_ip\"]}}}" >/dev/null
+kubectl -n mtc-09 rollout restart deploy/client >/dev/null
+kubectl -n mtc-09 rollout status deploy/client --timeout=2m >/dev/null || fail "mtc_09: client did not roll out after passthrough"
+mtc09_client=$(live_pods mtc-09 app=client)
+e2e_until mtc_09 90 "passthrough restores TCP echo while tcp: refuse stays set" mtc09_echo
+mtc09_pt=$(rty_metric_sum mtc-09 "$mtc09_client" mimic_mock_connections_total 'decision="passthrough"')
+(( mtc09_pt >= 1 )) || fail "mtc_09: mimic_mock_connections_total{decision=\"passthrough\"} is $mtc09_pt"
+mtc09_relayed_cleared() {
+  [[ -z $(kubectl -n mtc-09 get mimicworkload client -o jsonpath='{.status.mode.relayed}') ]]
+}
+e2e_until mtc_09 50 "status.mode.relayed becomes absent after passthrough" mtc09_relayed_cleared
+
+if kubectl apply -f - >/dev/null 2>&1 <<'YAML'; then
+apiVersion: mimic.platform.io/v1alpha1
+kind: MimicWorkload
+metadata: {name: mtc09-drop, namespace: mtc-09}
+spec:
+  deployment: client
+  mock: {tcp: drop}
+YAML
+  fail "mtc_09: CRD accepted spec.mock.tcp: drop"
+fi
+
+kubectl delete namespace mtc-09 --wait=false >/dev/null
+MTC_09_CLEANUP=
+install >/dev/null || fail "mtc_09: restore default install failed"
+kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m >/dev/null
+echo "mtc_09: relay, refuse (0 server connections), passthrough, and CRD drop refusal"
+}
 
 # --- Mesh view (#441, spec §12.21 MSH-28) ---------------------------------------------------------------------------------
 # The sidecar API's mesh route and the controller's watches, with objects of this section only: two namespaces, the pinned
 # standard Gateway API CRDs (installed here, removed at the end), a MimicConfig, a ReferenceGrant, one Deployment and
 # Service per namespace. The CRDs come after the controller started: it must notice them without a restart.
-}
 
 sec_mesh_lb() {
 log "msh_28: the mesh view is served per deployment, follows a ReferenceGrant and a scale, and long-polls"
