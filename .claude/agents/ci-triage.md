@@ -41,3 +41,5 @@ URL, the cause and the local repro count. Reply per
 (agent, provider, model/tier, selection reason, escalation, quota status), classification, the first
 error line, the likely cause with file:line, and whether a re-run (`gh run rerun <id> --failed`)
 is reasonable. Never re-run, push or edit code yourself.
+
+- Add `Confidence` (`high|medium|low` with a percentage grounded in verification coverage), `Confidence gaps` and `To improve confidence`, per the report contract in `.claude/skills/deliver-feature/references/policy.md`.

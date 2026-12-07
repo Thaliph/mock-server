@@ -9,6 +9,7 @@
 #   INIT_IMAGE=ghcr.io/thaliph/mimic-init:$TAG  mimic-init image (built here unless SKIP_BUILD=1)
 #   CLUSTER=mimic-e2e                           kind cluster name
 #   NODE_IMAGE=kindest/node:v1.33.12@sha256:…    kind node image (default: kind's own)
+#   E2E_SUITE=all                               suite to run: all (default), core, discovery, or mesh-ha
 #   KEEP_CLUSTER=1                              keep the cluster afterwards (default: keep locally, delete in CI)
 set -Eeuo pipefail
 # A command that fails outside a condition ends the run: name it, so that no exit (141 from a SIGPIPE included) is
@@ -18,6 +19,53 @@ cd "$(dirname "$0")/.."
 # shellcheck source=scripts/e2e/lib.sh
 source scripts/e2e/lib.sh
 
+E2E_SUITE=${E2E_SUITE:-all}
+LIST_SUITES=0
+while (( $# > 0 )); do
+  case "$1" in
+    --list-suites)
+      LIST_SUITES=1
+      shift
+      ;;
+    --suite)
+      (( $# >= 2 )) || { echo "usage: $0 [--suite all|core|discovery|mesh-ha] [--list-suites]" >&2; exit 2; }
+      E2E_SUITE=$2
+      shift 2
+      ;;
+    --suite=*)
+      E2E_SUITE=${1#--suite=}
+      shift
+      ;;
+    -h|--help)
+      echo "usage: $0 [--suite all|core|discovery|mesh-ha] [--list-suites]"
+      exit 0
+      ;;
+    *)
+      echo "usage: $0 [--suite all|core|discovery|mesh-ha] [--list-suites]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+SUITES=(core discovery mesh-ha)
+SUITE_CORE=(sec_chart_crd sec_inj_proxy sec_ha_failopen sec_tls sec_monitoring_reinstall)
+SUITE_DISCOVERY=(sec_discovery_ctl sec_ui_egress sec_grpc sec_mock_load)
+SUITE_MESH_HA=(sec_mesh_lb sec_retries sec_gateway_routes sec_resilience sec_failure_modes sec_prod_valkey_ha)
+
+if (( LIST_SUITES == 1 )); then
+  printf '%s\n' "${SUITES[@]}"
+  exit 0
+fi
+
+case "$E2E_SUITE" in
+  all|core|discovery|mesh-ha) ;;
+  *)
+    echo "unknown E2E_SUITE: $E2E_SUITE (expected: all, core, discovery, mesh-ha)" >&2
+    exit 2
+    ;;
+esac
+
+
 TAG=${TAG:-e2e-$(git rev-parse --short HEAD 2>/dev/null || echo local)-$$}
 IMAGE=${IMAGE:-ghcr.io/thaliph/mimic:$TAG}
 INIT_IMAGE=${INIT_IMAGE:-ghcr.io/thaliph/mimic-init:$TAG}
@@ -26,6 +74,10 @@ NS=mimic-system
 RELEASE=mimic
 # Application image for the scenarios: Python with a shell. Pinned in images/Dockerfile (#273).
 PY=$(scripts/pinned-image.sh e2e-app)
+PY_SLIM=$(scripts/pinned-image.sh e2e-python)
+gw_version=v1.7.0
+gw_sha256=4e2602c4cbe1afbc394d86f4ac6522e1a5263b01133bba1e40a6d1a549e753a1
+DERIVED_PYTHON=0
 KEEP_CLUSTER=${KEEP_CLUSTER:-$([[ -n ${CI:-} ]] && echo 0 || echo 1)}
 BUILT=0
 PIDS=()
@@ -191,23 +243,10 @@ cleanup() {
   [[ -z ${CHROME:-} ]] || docker rm -f "$CHROME" >/dev/null 2>&1 || true
   [[ -z $WORK ]] || rm -rf "$WORK"
   [[ $KEEP_CLUSTER == 1 ]] || kind delete cluster --name "$CLUSTER"
-  [[ -z ${E2E_KUBECONFIG:-} ]] || rm -f "$E2E_KUBECONFIG"
+  e2e_kubeconfig_cleanup
 }
 trap cleanup EXIT
 
-e2e_cluster_up
-server=$(kubectl version -o json | sed -n 's/.*"gitVersion": "v\([0-9]*\.[0-9]*\).*/\1/p' | tail -1)
-log "kubernetes $server"
-
-e2e_load_images
-
-log "fnd_08: namespace enforces Pod Security restricted"
-kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
-kubectl label --overwrite namespace "$NS" \
-  pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/warn=restricted
-
-repo=${IMAGE%:*}; tag=${IMAGE##*:}
-init_repo=${INIT_IMAGE%:*}; init_tag=${INIT_IMAGE##*:}
 install() {
   # The injector must use the images under test too: otherwise injected pods pull the chart's default
   # mimic-init tag from the registry. Extra arguments are further helm flags.
@@ -227,6 +266,312 @@ admin_forward() {
   fail "admin port-forward to the controller"
 }
 
+# ns_fresh <namespace> [key=value...]: the namespace recreated with the given labels.
+ns_fresh() {
+  kubectl delete namespace "$1" --ignore-not-found --wait=true --timeout=2m >/dev/null
+  # The kept cluster's Valkey outlives the namespace: drop what an earlier run stored for its
+  # deployments, or merged counts (ctl_20) add up across runs. No Valkey yet: nothing to drop.
+  kubectl -n "$NS" exec statefulset/$RELEASE-valkey -- sh -c \
+    'valkey-cli --raw --scan --pattern "mimic:v1:{$0/*" | xargs -r valkey-cli DEL' "$1" \
+    >/dev/null 2>&1 || true
+  kubectl create namespace "$1" >/dev/null
+  if [[ $# -gt 1 ]]; then kubectl label namespace "$1" "${@:2}" >/dev/null; fi
+}
+
+# secret_key <key>: the base64 value of a key of the webhook Secret.
+secret_key() { kubectl -n "$NS" get secret $RELEASE-webhook-tls -o jsonpath="{.data.$1}"; }
+
+# serving_fp <pod>: SHA-256 fingerprint of the certificate the pod serves on its webhook port.
+serving_fp() {
+  local port=$((28000 + RANDOM % 1000)) fp="" pf
+  kubectl -n "$NS" port-forward "$1" "$port:8443" >/dev/null 2>&1 &
+  pf=$!
+  for _ in $(seq 30); do
+    fp=$(openssl s_client -connect "127.0.0.1:$port" -servername "$RELEASE-controller.$NS.svc" </dev/null 2>/dev/null \
+      | openssl x509 -noout -fingerprint -sha256 2>/dev/null) || true
+    [[ -n $fp ]] && break
+    sleep 1
+  done
+  kill "$pf" 2>/dev/null || true
+  wait "$pf" 2>/dev/null || true
+  printf '%s\n' "$fp"
+}
+
+# wait_controller_pods <n>: waits until exactly <n> controller pods exist (terminating ones are gone).
+wait_controller_pods() {
+  for _ in $(seq 120); do
+    [[ $(kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o name | wc -l) == "$1" ]] && return 0
+    sleep 1
+  done
+  fail "inj_11: controller pods did not settle at $1"
+}
+
+# can <yes|no> <description> <verb and resource...>: `kubectl auth can-i` as the controller account.
+can() {
+  local want=$1 desc=$2 got
+  shift 2
+  got=$(kubectl auth can-i --as="$sa" "$@" 2>/dev/null) || true
+  [[ $got == "$want" ]] || fail "${CAN_ID:-inj_12}: $desc (want $want, got '$got')"
+}
+
+accepted() { local desc=$1; shift; "$@" >/dev/null 2>&1 || fail "inj_12: $desc was rejected"; }
+
+denied() { local desc=$1; shift; if "$@" >/dev/null 2>&1; then fail "inj_12: $desc was accepted"; fi; }
+
+# The CRD: spec.deployment is required, DNS-1123, immutable; spec.mode defaults to none (M0).
+workload() {
+  printf 'apiVersion: mimic.platform.io/v1alpha1\nkind: MimicWorkload\nmetadata: {name: %s, namespace: default}\n%s\n' "$1" "$2" \
+    | kubectl apply -f - >/dev/null
+}
+
+mimicconfig() {
+  printf 'apiVersion: mimic.platform.io/v1alpha1\nkind: MimicConfig\nmetadata: {name: %s, namespace: default}\nspec:\n%s\n' "$1" "$2" \
+    | kubectl apply -f - >/dev/null
+}
+
+jp() { kubectl -n "$1" get pod "$2" -o jsonpath="$3"; }
+
+# deploy_sleeper <namespace> <name> [pod label]: a Deployment of one sleeping Python container.
+deploy_sleeper() {
+  local labels="app: $2"
+  if [[ -n ${3:-} ]]; then labels="$labels, $3"; fi
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: $2, namespace: $1}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: $2}}
+  template:
+    metadata: {labels: {$labels}}
+    spec:
+      containers:
+        - name: app
+          image: $PY
+          command: [sleep, "3600"]
+YAML
+}
+
+# has_mimic <namespace> <label selector>: a pod matched carries a mimic.platform.io annotation.
+has_mimic() {
+  local annotations
+  annotations=$(kubectl -n "$1" get pods -l "$2" -o jsonpath='{.items[*].metadata.annotations}')
+  [[ $annotations == *'"mimic.platform.io/injected"'* || $annotations == *'"mimic.platform.io/skipped"'* ]]
+}
+
+# ha_wait <seconds> <command...>: the command succeeds within the time, polled once a second (a clock, not a count).
+ha_wait() {
+  local end=$((SECONDS + $1))
+  shift
+  while ! "$@" 2>/dev/null; do
+    (( SECONDS < end )) || return 1
+    sleep 1
+  done
+}
+
+# ha_injected <namespace> <pod>: a mimic-sidecar init container and the injected annotation.
+ha_injected() {
+  [[ $(jp "$1" "$2" '{.spec.initContainers[*].name}') == *mimic-sidecar* && $(jp "$1" "$2" '{.metadata.annotations}') == *mimic.platform.io/injected* ]]
+}
+
+# ha_metric <controller pod> <exact series>: its value, through a port-forward of the admin port; empty when unreadable.
+ha_metric() {
+  local port=$((29000 + RANDOM % 1000)) pf v=""
+  kubectl -n "$NS" port-forward "pod/$1" "$port:8081" >/dev/null 2>&1 &
+  pf=$!
+  for _ in $(seq 20); do
+    v=$(curl -fs --max-time 2 "localhost:$port/metrics" | awk -v s="$2" '$1 == s { print $2; exit }') && [[ -n $v ]] && break
+    sleep 0.5
+  done
+  kill "$pf" 2>/dev/null || true
+  wait "$pf" 2>/dev/null || true
+  echo "$v"
+}
+
+# ha_valkey_up <controller pod>: the controller pod's mimic_valkey_up, through a port-forward of its admin port.
+ha_valkey_up() { ha_metric "$1" mimic_valkey_up; }
+
+# ha_all_up <0|1>: mimic_valkey_up of every controller pod is <0|1>.
+ha_all_up() {
+  local p
+  for p in $(kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o jsonpath='{.items[*].metadata.name}'); do
+    [[ $(ha_valkey_up "$p") == "$1" ]] || return 1
+  done
+}
+
+# port-forward, so the peer is loopback (as for /discovery). Empty when the request fails.
+sidecar_get() {
+  local port=$((29000 + RANDOM % 1000)) pf out=""
+  kubectl -n "$1" port-forward "$2" "$port:15100" >/dev/null 2>&1 &
+  pf=$!
+  for _ in $(seq 20); do
+    out=$(curl -fs "localhost:$port$3") && break
+    sleep 0.5
+  done
+  kill "$pf" 2>/dev/null || true
+  wait "$pf" 2>/dev/null || true
+  printf '%s\n' "$out"
+}
+
+# port-forward so that the check does not depend on the application image.
+sidecar_metrics() { sidecar_get "$1" "$2" /metrics; }
+
+# tls_line <namespace> <pod> <jq boolean>: waits up to 15 s until a sidecar log line matches.
+tls_line() {
+  for _ in $(seq 15); do
+    if kubectl -n "$1" logs "$2" -c mimic-sidecar | jq -R -e "fromjson? | select($3)" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# tls_count <namespace> <pod> <jq boolean>: how many sidecar log lines match.
+tls_count() {
+  kubectl -n "$1" logs "$2" -c mimic-sidecar | jq -R -r "fromjson? | select($3) | 1" | wc -l | tr -d ' '
+}
+
+# e2e_until <id> <timeout seconds> <description> <command...>: polls the command once a second, else fails "<id>: <description>".
+e2e_until() {
+  local id=$1 limit=$2 desc=$3; shift 3
+  for _ in $(seq "$limit"); do "$@" && return 0; sleep 1; done
+  fail "$id: $desc"
+}
+
+# issue <name> <ca name> <dns name>: a server certificate for the name, signed by the CA in $WORK.
+issue() {
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=$3" \
+    -keyout "$WORK/$1.key" -out "$WORK/$1.csr" 2>/dev/null
+  printf 'basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:%s\n' "$3" \
+    > "$WORK/$1.ext"
+  openssl x509 -req -in "$WORK/$1.csr" -CA "$WORK/$2.crt" -CAkey "$WORK/$2.key" -CAcreateserial \
+    -days 30 -extfile "$WORK/$1.ext" -out "$WORK/$1.crt" 2>/dev/null
+}
+
+# Node does not read the system store: its ENV names the CA file too (NODE_EXTRA_CA_CERTS). mimic's
+# sidecar takes an image's system store as upstream roots, but not NODE_EXTRA_CA_CERTS (spec §7.1).
+derive() {
+  local dir="$WORK/img-$1" tag="mimic-e2e-$1:$TAG"
+  mkdir -p "$dir"
+  cp "$WORK/e2e-ca.crt" "$dir/mimic-e2e-ca.crt"
+  {
+    printf 'FROM %s\nUSER root\n' "$2"
+    printf 'COPY mimic-e2e-ca.crt /usr/local/share/ca-certificates/mimic-e2e.crt\n'
+    if [[ -n ${5:-} ]]; then
+      cp "$5" "$dir/requirements.txt"
+      printf 'COPY requirements.txt /tmp/requirements.txt\n'
+    fi
+    [[ -z ${3:-} ]] || printf 'RUN %s\n' "$3"
+    [[ -z ${4:-} ]] || printf 'ENV %s\n' "$4"
+  } > "$dir/Dockerfile"
+  docker build -q -t "$tag" "$dir" >/dev/null || fail "tls_25: cannot build $tag"
+  DERIVED+=("$tag")
+  kind load docker-image --name "$CLUSTER" "$tag" >/dev/null
+}
+
+# endpoints <report file>: the endpoints of a /discovery report (spec §6) as a JSON array.
+endpoints() {
+  if [[ ! -s $WORK/endpoints.jq ]]; then
+    cat > "$WORK/endpoints.jq" <<'JQ'
+def sanitize: ascii_downcase | gsub("[^a-z0-9]"; "_");
+def walk_node($node; $prefix; $depth; $lit):
+  ( ($node.endpoints // {}) | to_entries[]
+    | {method: .key, template: (if $prefix == "" then "/" else $prefix end), stats: .value} ),
+  ( ($node.literals // {}) | to_entries[]
+    | walk_node(.value; "\($prefix)/\(.key)"; $depth + 1; .key) ),
+  ( $node.param // empty
+    | walk_node(.; "\($prefix)/{\(if ($lit // "") != "" then ($lit | sanitize) + "_id" else "param\($depth + 1)" end)}"; $depth + 1; null) );
+[ .scopes | to_entries[] | .key as $direction | .value | to_entries[] | .key as $port | .value.root
+  | walk_node(.; ""; 0; null) | {direction: $direction, port: $port, method, template, stats} ]
+JQ
+  fi
+  jq -c -f "$WORK/endpoints.jq" "$1"
+}
+
+# ui_forward: (re)starts the port-forward to the read API (MIMIC_UI_ADDR, loopback in the pod) of a controller
+# pod on localhost:18082. A forward goes to one pod, not to a Service, so it follows the pod it was given.
+ui_forward() {
+  local pod
+  if [[ -n ${UI_PF:-} ]]; then kill "$UI_PF" 2>/dev/null || true; wait "$UI_PF" 2>/dev/null || true; fi
+  pod=$(live_pods "$NS" app.kubernetes.io/name=mimic-controller | awk 'NR == 1')
+  [[ -n $pod ]] || fail "ctl_20: no controller pod to forward to"
+  kubectl -n "$NS" port-forward "pod/$pod" 18082:8080 >/dev/null 2>&1 &
+  UI_PF=$!
+  PIDS+=("$UI_PF")
+  for _ in $(seq 30); do curl -fs localhost:18082/v1/workloads >/dev/null && return 0; sleep 1; done
+  fail "ctl_20: port-forward to the read API of $pod"
+}
+
+ensure_e2e_cas() {
+  if [[ -s $WORK/e2e-ca.crt && -s $WORK/e2e-ca.key && -s $WORK/untrusted-ca.crt && -s $WORK/untrusted-ca.key ]]; then
+    return 0
+  fi
+  local ca
+  for ca in "e2e-ca|mimic e2e test CA" "untrusted-ca|mimic untrusted test CA"; do
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+      -keyout "$WORK/${ca%%|*}.key" -out "$WORK/${ca%%|*}.crt" -subj "/CN=${ca#*|}" \
+      -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" 2>/dev/null \
+      || fail "ensure_e2e_cas: cannot create the CA ${ca%%|*}"
+  done
+}
+
+ensure_derived_python() {
+  (( DERIVED_PYTHON == 0 )) || return 0
+  ensure_e2e_cas
+  derive python "$PY_SLIM" 'update-ca-certificates && pip install --no-cache-dir requests==2.32.5'
+  DERIVED_PYTHON=1
+}
+
+ensure_gateway_crds() {
+  [[ -s $WORK/gateway-standard.yaml ]] && return 0
+  curl -fsSL --max-time 120 -o "$WORK/gateway-standard.yaml" \
+    "https://github.com/kubernetes-sigs/gateway-api/releases/download/$gw_version/standard-install.yaml" \
+    || fail "ensure_gateway_crds: cannot download the Gateway API $gw_version standard CRDs"
+  [[ $(sha256sum "$WORK/gateway-standard.yaml" | cut -d' ' -f1) == "$gw_sha256" ]] \
+    || fail "ensure_gateway_crds: the Gateway API standard CRDs do not match the pinned digest"
+}
+
+# rty_metric_sum <namespace> <pod> <series> [fragment]: the sum of the series of the pod's sidecar whose labels hold the
+# fragment (any, by default); 0 when there is none.
+rty_metric_sum() {
+  # A series without labels is printed `name value` (prometheus-client 0.26), with labels `name{...} value`.
+  # An empty scrape (a port-forward that failed under load, #515) is retried, never read as 0.
+  local text i
+  for i in 1 2 3; do text=$(sidecar_metrics "$1" "$2"); [[ -n $text ]] && break; sleep 2; done
+  [[ -n $text ]] || fail "rty_metric_sum: the metrics of $1/$2 stayed empty"
+  printf '%s\n' "$text" | awk -v n="$3" -v f="${4:-}" '(index($0, n "{") == 1 || index($0, n " ") == 1) && (f == "" || index($0, f) > 0) { s += $NF } END { print s + 0 }'
+}
+# rty_metric <namespace> <pod> <series>: the value of a series without labels, empty when absent.
+rty_metric() { sidecar_metrics "$1" "$2" | awk -v n="$3" '!found && index($0, n " ") == 1 { print $2; found = 1 }'; }
+# rty_count <namespace> <app label>: the requests counted by the pods of an app (GET /__count on each, from inside it).
+rty_count() {
+  local pod n total=0
+  for pod in $(kubectl -n "$1" get pods -l "app=$2" -o jsonpath='{.items[*].metadata.name}'); do
+    n=$(kubectl -n "$1" exec "$pod" -c app -- python3 -c 'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:8080/__count").read().decode())') || return 1
+    total=$((total + n))
+  done
+  echo "$total"
+}
+
+e2e_bootstrap() {
+WORK=$(mktemp -d)
+bash scripts/e2e/test_lib.sh >/dev/null
+e2e_cluster_up
+server=$(kubectl version -o json | sed -n 's/.*"gitVersion": "v\([0-9]*\.[0-9]*\).*/\1/p' | tail -1)
+log "kubernetes $server"
+
+e2e_load_images
+
+log "fnd_08: namespace enforces Pod Security restricted"
+kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
+kubectl label --overwrite namespace "$NS" \
+  pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/warn=restricted
+
+repo=${IMAGE%:*}; tag=${IMAGE##*:}
+init_repo=${INIT_IMAGE%:*}; init_tag=${INIT_IMAGE##*:}
+
+
 log "fnd_09: helm install"
 install || fail "fnd_09: helm install"
 kubectl -n "$NS" rollout status statefulset/$RELEASE-valkey --timeout=2m
@@ -240,6 +585,9 @@ curl -fs localhost:18081/metrics | grep '^mimic_build_info{component="controller
 
 # The chart defaults (the install above sets no replica count) and the controller NetworkPolicy. Admission
 # under the policy is exercised by every injection check below, which runs after this install.
+}
+
+sec_chart_crd() {
 log "inj_23: chart defaults: 2 controller replicas, PodDisruptionBudget maxUnavailable 1, hostname anti-affinity, NetworkPolicy, CRD kept"
 [[ $(kubectl -n "$NS" get deploy $RELEASE-controller -o jsonpath='{.spec.replicas}') == 2 ]] \
   || fail "inj_23: the controller does not run 2 replicas by default"
@@ -315,36 +663,8 @@ after=$(kubectl -n "$NS" get secret $RELEASE-valkey -o jsonpath='{.data.password
 kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m
 [[ $(curl -s -o /dev/null -w '%{http_code}' localhost:18081/readyz) == 200 ]] || fail "fnd_08: not ready after upgrade"
 
-# ns_fresh <namespace> [key=value...]: the namespace recreated with the given labels.
-ns_fresh() {
-  kubectl delete namespace "$1" --ignore-not-found --wait=true --timeout=2m >/dev/null
-  # The kept cluster's Valkey outlives the namespace: drop what an earlier run stored for its
-  # deployments, or merged counts (ctl_20) add up across runs. No Valkey yet: nothing to drop.
-  kubectl -n "$NS" exec statefulset/$RELEASE-valkey -- sh -c \
-    'valkey-cli --raw --scan --pattern "mimic:v1:{$0/*" | xargs -r valkey-cli DEL' "$1" \
-    >/dev/null 2>&1 || true
-  kubectl create namespace "$1" >/dev/null
-  if [[ $# -gt 1 ]]; then kubectl label namespace "$1" "${@:2}" >/dev/null; fi
-}
 
-# secret_key <key>: the base64 value of a key of the webhook Secret.
-secret_key() { kubectl -n "$NS" get secret $RELEASE-webhook-tls -o jsonpath="{.data.$1}"; }
 
-# serving_fp <pod>: SHA-256 fingerprint of the certificate the pod serves on its webhook port.
-serving_fp() {
-  local port=$((28000 + RANDOM % 1000)) fp="" pf
-  kubectl -n "$NS" port-forward "$1" "$port:8443" >/dev/null 2>&1 &
-  pf=$!
-  for _ in $(seq 30); do
-    fp=$(openssl s_client -connect "127.0.0.1:$port" -servername "$RELEASE-controller.$NS.svc" </dev/null 2>/dev/null \
-      | openssl x509 -noout -fingerprint -sha256 2>/dev/null) || true
-    [[ -n $fp ]] && break
-    sleep 1
-  done
-  kill "$pf" 2>/dev/null || true
-  wait "$pf" 2>/dev/null || true
-  printf '%s\n' "$fp"
-}
 
 log "inj_11: the webhook certificate is created, served by both replicas, and kept on restart and upgrade"
 ca_b64=$(secret_key 'ca\.crt'); tls_b64=$(secret_key 'tls\.crt')
@@ -360,14 +680,6 @@ admin_forward
 curl -fs localhost:18081/metrics | grep '^mimic_webhook_certificate_expiry_timestamp_seconds' >/dev/null \
   || fail "inj_11: mimic_webhook_certificate_expiry_timestamp_seconds not exposed"
 tls_fp=$(printf '%s' "$tls_b64" | base64 -d | openssl x509 -noout -fingerprint -sha256)
-# wait_controller_pods <n>: waits until exactly <n> controller pods exist (terminating ones are gone).
-wait_controller_pods() {
-  for _ in $(seq 120); do
-    [[ $(kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o name | wc -l) == "$1" ]] && return 0
-    sleep 1
-  done
-  fail "inj_11: controller pods did not settle at $1"
-}
 wait_controller_pods 2
 served=0
 for pod in $(kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o name); do
@@ -396,16 +708,7 @@ done
 log "inj_12: the controller's RBAC, the CRD, the webhook fields and the ValidatingAdmissionPolicy hold"
 sa="system:serviceaccount:$NS:$RELEASE-controller"
 cfg=$RELEASE-injector
-# can <yes|no> <description> <verb and resource...>: `kubectl auth can-i` as the controller account.
-can() {
-  local want=$1 desc=$2 got
-  shift 2
-  got=$(kubectl auth can-i --as="$sa" "$@" 2>/dev/null) || true
-  [[ $got == "$want" ]] || fail "${CAN_ID:-inj_12}: $desc (want $want, got '$got')"
-}
 # accepted <description> <command...>: the command succeeds. denied: it fails.
-accepted() { local desc=$1; shift; "$@" >/dev/null 2>&1 || fail "inj_12: $desc was rejected"; }
-denied() { local desc=$1; shift; if "$@" >/dev/null 2>&1; then fail "inj_12: $desc was accepted"; fi; }
 
 can yes "list mimicworkloads" list mimicworkloads.mimic.platform.io -A
 can yes "watch mimicworkloads" watch mimicworkloads.mimic.platform.io -A
@@ -468,11 +771,6 @@ crd_columns=$(kubectl get crd mimicworkloads.mimic.platform.io -o jsonpath='{ran
 [[ $(kubectl get crd mimicworkloads.mimic.platform.io -o jsonpath='{.spec.versions[0].subresources.status}') == '{}' ]] \
   || fail "ctl_19: the CRD has no status subresource"
 
-# The CRD: spec.deployment is required, DNS-1123, immutable; spec.mode defaults to none (M0).
-workload() {
-  printf 'apiVersion: mimic.platform.io/v1alpha1\nkind: MimicWorkload\nmetadata: {name: %s, namespace: default}\n%s\n' "$1" "$2" \
-    | kubectl apply -f - >/dev/null
-}
 denied "a MimicWorkload without spec" workload t1 ""
 denied "a MimicWorkload without spec.deployment" workload t2 "spec: {mode: mock}"
 denied "a MimicWorkload with an invalid spec.deployment" workload t3 "spec: {deployment: Bad_Name}"
@@ -489,10 +787,6 @@ kubectl -n default delete mimicworkload t5 --ignore-not-found >/dev/null
 # MSH-17 (#440): the MimicConfig CRD's schema and CEL rules, evaluated by the API server. Objects of this section only,
 # in the default namespace, all deleted at its end.
 log "msh_17: the MimicConfig CRD accepts a valid object and the API server refuses what the CEL rules and the schema forbid"
-mimicconfig() {
-  printf 'apiVersion: mimic.platform.io/v1alpha1\nkind: MimicConfig\nmetadata: {name: %s, namespace: default}\nspec:\n%s\n' "$1" "$2" \
-    | kubectl apply -f - >/dev/null
-}
 # mc_id: the criterion the next refusals and acceptances check.
 mc_id=msh_17
 mc_accepted() { local desc=$1; shift; mimicconfig "$@" 2>/dev/null || fail "$mc_id: $desc was rejected"; }
@@ -668,6 +962,9 @@ want_hooks=$(printf '%s\n' "Ignore None IfNeeded 2 CREATE pods /inject/namespace
 [[ $(kubectl get mutatingwebhookconfiguration $cfg -o jsonpath='{.webhooks[*].namespaceSelector}') == *kube-system* ]] \
   || fail "inj_12: kube-system is not excluded from injection"
 
+}
+
+sec_inj_proxy() {
 log "inj_17: mimic-init installs the redirection rules in a pod network namespace"
 # Privileged namespace: mimic-init needs NET_ADMIN and NET_RAW as UID 0 (spec §11). Checks that
 # the nft-backed iptables-restore accepts the rules on this Kubernetes version.
@@ -698,7 +995,6 @@ kubectl -n inj-17 logs mimic-init | grep '"message":"redirection installed"' >/d
   || fail "inj_17: mimic-init did not log the installed redirection"
 
 # Scenarios below use Deployments of the Python image. `pod` and `jp` read a pod's fields.
-jp() { kubectl -n "$1" get pod "$2" -o jsonpath="$3"; }
 
 # tcp_count <namespace> <direction> <result>: the app pod's mimic_tcp_connections_total (sidecar_scrape).
 tcp_count() {
@@ -718,26 +1014,6 @@ wait_tcp_increase() {
   return 1
 }
 
-# deploy_sleeper <namespace> <name> [pod label]: a Deployment of one sleeping Python container.
-deploy_sleeper() {
-  local labels="app: $2"
-  if [[ -n ${3:-} ]]; then labels="$labels, $3"; fi
-  kubectl apply -f - >/dev/null <<YAML
-apiVersion: apps/v1
-kind: Deployment
-metadata: {name: $2, namespace: $1}
-spec:
-  replicas: 1
-  selector: {matchLabels: {app: $2}}
-  template:
-    metadata: {labels: {$labels}}
-    spec:
-      containers:
-        - name: app
-          image: $PY
-          command: [sleep, "3600"]
-YAML
-}
 
 log "inj_13: an injected app rolls out Ready, carries traffic both ways and follows its readiness"
 ns_fresh inj-13-up
@@ -1050,12 +1326,6 @@ for d in inj-15-off/plain inj-15-off/labelled inj-15-on/disabled inj-15-sel/web 
   kubectl -n "${d%/*}" rollout status "deploy/${d#*/}" --timeout=3m >/dev/null \
     || fail "inj_15: deployment $d did not roll out"
 done
-# has_mimic <namespace> <label selector>: a pod matched carries a mimic.platform.io annotation.
-has_mimic() {
-  local annotations
-  annotations=$(kubectl -n "$1" get pods -l "$2" -o jsonpath='{.items[*].metadata.annotations}')
-  [[ $annotations == *'"mimic.platform.io/injected"'* || $annotations == *'"mimic.platform.io/skipped"'* ]]
-}
 has_mimic inj-15-off app=plain && fail "inj_15: a pod of an unlabelled namespace was changed"
 has_mimic inj-15-off app=labelled || fail "inj_15: a pod labelled enabled in an unlabelled namespace was not injected"
 has_mimic inj-15-on app=disabled && fail "inj_15: a pod labelled disabled in an enabled namespace was changed"
@@ -1135,15 +1405,9 @@ done
 # the API server cannot reach the webhook port. A Valkey outage does not stop injection. Each section puts back what it
 # changes (the controller's replicas, the values of the release, Valkey); its trap does the same on a failure.
 
-# ha_wait <seconds> <command...>: the command succeeds within the time, polled once a second (a clock, not a count).
-ha_wait() {
-  local end=$((SECONDS + $1))
-  shift
-  while ! "$@" 2>/dev/null; do
-    (( SECONDS < end )) || return 1
-    sleep 1
-  done
 }
+
+sec_ha_failopen() {
 # ha_live <namespace> <count>: the Deployment app has exactly <count> Running pods (not being deleted).
 ha_live() { [[ $(live_pods "$1" app=app | wc -l) == "$2" ]]; }
 # ha_plain <namespace> <pod>: no mimic-sidecar init container, no injected or skipped annotation.
@@ -1152,10 +1416,6 @@ ha_plain() {
   names=$(jp "$1" "$2" '{.spec.initContainers[*].name}') || return 1
   annotations=$(jp "$1" "$2" '{.metadata.annotations}') || return 1
   [[ $names != *mimic-sidecar* && $annotations != *mimic.platform.io/injected* && $annotations != *mimic.platform.io/skipped* ]]
-}
-# ha_injected <namespace> <pod>: a mimic-sidecar init container and the injected annotation.
-ha_injected() {
-  [[ $(jp "$1" "$2" '{.spec.initContainers[*].name}') == *mimic-sidecar* && $(jp "$1" "$2" '{.metadata.annotations}') == *mimic.platform.io/injected* ]]
 }
 # ha_answered <namespace> <pod>: the webhook answered for the pod. A bare Pod has no Deployment owner: the webhook skips it with
 # the annotation mimic.platform.io/skipped, so the annotation shows that the webhook was called and answered.
@@ -1175,7 +1435,6 @@ ha_replicas=$(kubectl -n "$NS" get deploy $RELEASE-controller -o jsonpath='{.spe
 log "ha_05: with the controller down, pods in scope start without a sidecar and no FailedCreate names the webhook; a rollout after the restore injects"
 ha_05_start=$SECONDS
 HA_05_CLEANUP=1
-[[ -n $WORK ]] || WORK=$(mktemp -d)
 ns_fresh ha-05 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
 ns_fresh ha-05-p pod-security.kubernetes.io/enforce=privileged
 deploy_sleeper ha-05 app
@@ -1286,28 +1545,6 @@ kubectl delete namespace ha-06 ha-06-t --wait=false >/dev/null
 HA_06_CLEANUP=
 echo "ha_06: a webhook that does not answer admitted a pod without a sidecar; $((SECONDS - ha_06_start)) s"
 
-# ha_metric <controller pod> <exact series>: its value, through a port-forward of the admin port; empty when unreadable.
-ha_metric() {
-  local port=$((29000 + RANDOM % 1000)) pf v=""
-  kubectl -n "$NS" port-forward "pod/$1" "$port:8081" >/dev/null 2>&1 &
-  pf=$!
-  for _ in $(seq 20); do
-    v=$(curl -fs --max-time 2 "localhost:$port/metrics" | awk -v s="$2" '$1 == s { print $2; exit }') && [[ -n $v ]] && break
-    sleep 0.5
-  done
-  kill "$pf" 2>/dev/null || true
-  wait "$pf" 2>/dev/null || true
-  echo "$v"
-}
-# ha_valkey_up <controller pod>: the controller pod's mimic_valkey_up, through a port-forward of its admin port.
-ha_valkey_up() { ha_metric "$1" mimic_valkey_up; }
-# ha_all_up <0|1>: mimic_valkey_up of every controller pod is <0|1>.
-ha_all_up() {
-  local p
-  for p in $(kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o jsonpath='{.items[*].metadata.name}'); do
-    [[ $(ha_valkey_up "$p") == "$1" ]] || return 1
-  done
-}
 ha_valkey_ready() { [[ $(kubectl -n "$NS" get statefulset $RELEASE-valkey -o jsonpath='{.status.readyReplicas}') == 1 ]]; }
 
 log "ha_07: a Valkey outage does not stop injection or the readiness of the controller"
@@ -1473,27 +1710,13 @@ echo "ha_08: meshed and plain pods called each other in both directions; $((SECO
 # to its trust store. The clients' code talks only to the destinations; mimic is not visible to it.
 # Helpers defined here take the namespace as an argument where the other sections use `$NS`.
 
+}
+
+sec_tls() {
 # tls_pod <client>: the pod of a client Deployment (label app=<client>).
 tls_pod() { kubectl -n tls-clients get pods -l "app=$1" -o jsonpath='{.items[0].metadata.name}'; }
 # tls_exec <client> <command...>: runs the command in the client's app container; stderr joins stdout.
 tls_exec() { local c=$1; shift; kubectl -n tls-clients exec "deploy/$c" -c app -- "$@" 2>&1; }
-# sidecar_get <namespace> <pod> <path>: the body of GET <path> on the sidecar's admin port (15100) through a
-# port-forward, so the peer is loopback (as for /discovery). Empty when the request fails.
-sidecar_get() {
-  local port=$((29000 + RANDOM % 1000)) pf out=""
-  kubectl -n "$1" port-forward "$2" "$port:15100" >/dev/null 2>&1 &
-  pf=$!
-  for _ in $(seq 20); do
-    out=$(curl -fs "localhost:$port$3") && break
-    sleep 0.5
-  done
-  kill "$pf" 2>/dev/null || true
-  wait "$pf" 2>/dev/null || true
-  printf '%s\n' "$out"
-}
-# sidecar_metrics <namespace> <pod>: the Prometheus text of the sidecar's admin port (15100), through a
-# port-forward so that the check does not depend on the application image.
-sidecar_metrics() { sidecar_get "$1" "$2" /metrics; }
 # ready_tls <client>: waits until the client's sidecar holds an intermediate (TLS-15). Before that the
 # sidecar passes TLS through (`no_ca`), which would hide what the checks below look for.
 ready_tls() {
@@ -1507,57 +1730,6 @@ ready_tls() {
     sleep 1
   done
   fail "tls_15: the sidecar of $1 holds no intermediate after 90 s"
-}
-# tls_line <namespace> <pod> <jq boolean>: waits up to 15 s until a sidecar log line matches.
-tls_line() {
-  for _ in $(seq 15); do
-    if kubectl -n "$1" logs "$2" -c mimic-sidecar | jq -R -e "fromjson? | select($3)" >/dev/null 2>&1; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
-}
-# tls_count <namespace> <pod> <jq boolean>: how many sidecar log lines match.
-tls_count() {
-  kubectl -n "$1" logs "$2" -c mimic-sidecar | jq -R -r "fromjson? | select($3) | 1" | wc -l | tr -d ' '
-}
-# e2e_until <id> <timeout seconds> <description> <command...>: polls the command once a second, else fails "<id>: <description>".
-e2e_until() {
-  local id=$1 limit=$2 desc=$3; shift 3
-  for _ in $(seq "$limit"); do "$@" && return 0; sleep 1; done
-  fail "$id: $desc"
-}
-# issue <name> <ca name> <dns name>: a server certificate for the name, signed by the CA in $WORK.
-issue() {
-  openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=$3" \
-    -keyout "$WORK/$1.key" -out "$WORK/$1.csr" 2>/dev/null
-  printf 'basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:%s\n' "$3" \
-    > "$WORK/$1.ext"
-  openssl x509 -req -in "$WORK/$1.csr" -CA "$WORK/$2.crt" -CAkey "$WORK/$2.key" -CAcreateserial \
-    -days 30 -extfile "$WORK/$1.ext" -out "$WORK/$1.crt" 2>/dev/null
-}
-# derive <name> <base image> <RUN instruction> [ENV line] [requirements file, copied to /tmp/requirements.txt]: the client image mimic-e2e-<name> with the
-# e2e CA in its system store (Debian and Ubuntu: update-ca-certificates; the curl image: its bundle).
-# Node does not read the system store: its ENV names the CA file too (NODE_EXTRA_CA_CERTS). mimic's
-# sidecar takes an image's system store as upstream roots, but not NODE_EXTRA_CA_CERTS (spec §7.1).
-derive() {
-  local dir="$WORK/img-$1" tag="mimic-e2e-$1:$TAG"
-  mkdir -p "$dir"
-  cp "$WORK/e2e-ca.crt" "$dir/mimic-e2e-ca.crt"
-  {
-    printf 'FROM %s\nUSER root\n' "$2"
-    printf 'COPY mimic-e2e-ca.crt /usr/local/share/ca-certificates/mimic-e2e.crt\n'
-    if [[ -n ${5:-} ]]; then
-      cp "$5" "$dir/requirements.txt"
-      printf 'COPY requirements.txt /tmp/requirements.txt\n'
-    fi
-    [[ -z ${3:-} ]] || printf 'RUN %s\n' "$3"
-    [[ -z ${4:-} ]] || printf 'ENV %s\n' "$4"
-  } > "$dir/Dockerfile"
-  docker build -q -t "$tag" "$dir" >/dev/null || fail "tls_25: cannot build $tag"
-  DERIVED+=("$tag")
-  kind load docker-image --name "$CLUSTER" "$tag" >/dev/null
 }
 # client_deploy <name> <image> [env line]: one injected client Deployment, sleeping until exec'd into.
 client_deploy() {
@@ -1641,13 +1813,7 @@ kubectl -n default delete mimicworkload tls1 --ignore-not-found >/dev/null
 log "tls_25: destinations (an HTTPS Service signed by the e2e CA, one signed by an unknown CA) and client images"
 ns_fresh tls-dest
 ns_fresh tls-clients mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
-[[ -n $WORK ]] || WORK=$(mktemp -d)
-for ca in "e2e-ca|mimic e2e test CA" "untrusted-ca|mimic untrusted test CA"; do
-  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
-    -keyout "$WORK/${ca%%|*}.key" -out "$WORK/${ca%%|*}.crt" -subj "/CN=${ca#*|}" \
-    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" 2>/dev/null \
-    || fail "tls_25: cannot create the CA ${ca%%|*}"
-done
+ensure_e2e_cas
 issue dest e2e-ca tls-dest.tls-dest.svc
 issue untrusted untrusted-ca tls-untrusted.tls-dest.svc
 kubectl -n tls-dest create secret tls tls-dest-cert --cert="$WORK/dest.crt" --key="$WORK/dest.key" >/dev/null
@@ -1690,11 +1856,10 @@ kubectl -n tls-dest rollout status deploy/tls-untrusted --timeout=2m >/dev/null 
 
 # The pinned base images (images/Dockerfile, #273), with the e2e CA in their trust store.
 CURL_BASE=$(scripts/pinned-image.sh e2e-curl)
-PY_SLIM=$(scripts/pinned-image.sh e2e-python)
 NODE_SLIM=$(scripts/pinned-image.sh e2e-node)
 JDK=$(scripts/pinned-image.sh e2e-jdk)
 derive curl "$CURL_BASE" 'cat /usr/local/share/ca-certificates/mimic-e2e.crt >> /etc/ssl/certs/ca-certificates.crt'
-derive python "$PY_SLIM" 'update-ca-certificates && pip install --no-cache-dir requests==2.32.5'
+ensure_derived_python
 derive node "$NODE_SLIM" 'apt-get update && apt-get install -y --no-install-recommends ca-certificates && update-ca-certificates && rm -rf /var/lib/apt/lists/*' \
   'NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/mimic-e2e.crt'
 derive jdk "$JDK" 'update-ca-certificates'
@@ -1906,6 +2071,9 @@ kubectl delete namespace tls-clients tls-dest --wait=false >/dev/null
 
 # --- Endpoint discovery (F4, F5, spec §6, §7, §12.5 DSC-20, DSC-22, CTL-20, CTL-21) ---------------------------------------
 # The CRD takes spec.discovery.redact: an entry with /, an empty entry and 65 entries are refused.
+}
+
+sec_discovery_ctl() {
 log "dsc_20: the CRD accepts spec.discovery.redact and rejects an entry with /, an empty entry and 65 entries"
 accepted "a MimicWorkload with spec.discovery.redact" workload dsc20-ok \
   "spec: {deployment: api, discovery: {redact: [x-tenant-key, pin]}}"
@@ -1915,35 +2083,7 @@ denied "an empty spec.discovery.redact entry" workload dsc20-empty 'spec: {deplo
 denied "65 spec.discovery.redact entries" workload dsc20-many \
   "spec: {deployment: api, discovery: {redact: [$(seq -s, -f 'r%g' 0 64)]}}"
 
-# endpoints <report file>: the endpoints of a /discovery report (spec §6) as a JSON array. The template
-# tree is walked: a parameter is named after the literal before it, {<literal>_id}, or {param<n>}.
-cat > "$WORK/endpoints.jq" <<'JQ'
-def sanitize: ascii_downcase | gsub("[^a-z0-9]"; "_");
-def walk_node($node; $prefix; $depth; $lit):
-  ( ($node.endpoints // {}) | to_entries[]
-    | {method: .key, template: (if $prefix == "" then "/" else $prefix end), stats: .value} ),
-  ( ($node.literals // {}) | to_entries[]
-    | walk_node(.value; "\($prefix)/\(.key)"; $depth + 1; .key) ),
-  ( $node.param // empty
-    | walk_node(.; "\($prefix)/{\(if ($lit // "") != "" then ($lit | sanitize) + "_id" else "param\($depth + 1)" end)}"; $depth + 1; null) );
-[ .scopes | to_entries[] | .key as $direction | .value | to_entries[] | .key as $port | .value.root
-  | walk_node(.; ""; 0; null) | {direction: $direction, port: $port, method, template, stats} ]
-JQ
-endpoints() { jq -c -f "$WORK/endpoints.jq" "$1"; }
 
-# ui_forward: (re)starts the port-forward to the read API (MIMIC_UI_ADDR, loopback in the pod) of a controller
-# pod on localhost:18082. A forward goes to one pod, not to a Service, so it follows the pod it was given.
-ui_forward() {
-  local pod
-  if [[ -n ${UI_PF:-} ]]; then kill "$UI_PF" 2>/dev/null || true; wait "$UI_PF" 2>/dev/null || true; fi
-  pod=$(live_pods "$NS" app.kubernetes.io/name=mimic-controller | awk 'NR == 1')
-  [[ -n $pod ]] || fail "ctl_20: no controller pod to forward to"
-  kubectl -n "$NS" port-forward "pod/$pod" 18082:8080 >/dev/null 2>&1 &
-  UI_PF=$!
-  PIDS+=("$UI_PF")
-  for _ in $(seq 30); do curl -fs localhost:18082/v1/workloads >/dev/null && return 0; sleep 1; done
-  fail "ctl_20: port-forward to the read API of $pod"
-}
 # fetch_merged: the merged report of the users deployment, from the read API, into $WORK/merged.json.
 # Fails while the controller has none (404) or the forward is broken.
 fetch_merged() { curl -fs --max-time 10 localhost:18082/v1/workloads/disc-22/users/report > "$WORK/merged.json"; }
@@ -2371,6 +2511,9 @@ echo "ctl_21: merged GET $got_get, between $min_get (the client's 200s) and $max
 # --- Discovery UI (F6, spec §7.5, §12.7 UI-11, UI-12) -------------------------------------------------------------
 # The same apps and the same port-forward to a controller pod. Two more PUTs record hostile bodies: a key and a value
 # that are HTML, and a "$ref" that points to a server of this script. Both end up in the users document.
+}
+
+sec_ui_egress() {
 log "ui_11: the read API serves the users document, the endpoints and the pages through the port-forward"
 ui_url=http://localhost:18082
 ref_port=18090
@@ -3027,7 +3170,11 @@ docker rm -f "$CHROME" >/dev/null 2>&1 || true
 # record the unary messages and the trailers redacted, the controller's report for B (inbound) and for A (outbound)
 # holds them as version 3, and its document shows the message. The image is the pinned python:3.13-slim plus grpcio
 # (scripts/e2e/apps/grpc_app.py), built here like the TLS client images.
+}
+
+sec_grpc() {
 log "grp_28: a Python gRPC pair A to B: the reports of both hold the redacted messages and trailers, version 3, and no canary"
+ensure_e2e_cas
 derive grpc "$PY_SLIM" 'pip install --no-cache-dir --require-hashes -r /tmp/requirements.txt' "" scripts/e2e/apps/grpc-requirements.txt
 ns_fresh grpc-28 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
 kubectl -n grpc-28 create configmap grpc-code --from-file=grpc_app.py=scripts/e2e/apps/grpc_app.py >/dev/null
@@ -3211,7 +3358,12 @@ done
 # discovery until the egress is pulled. spec.mode mock then answers its calls, a pod created by a scale-up starts in
 # mock, and spec.mode discovery brings the calls back. A keep-alive connection of front's app to users is open across
 # both switches (MCK-16 in the cluster). Each switch waits up to 2 pull intervals (60 s by default) and a status pass.
+}
+
+sec_mock_load() {
 log "mck_19: front in discovery calls users and an HTTPS provider; its egress is pulled"
+ensure_e2e_cas
+ensure_derived_python
 ns_fresh mck-19 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
 ns_fresh mck-19-provider
 issue mck-provider e2e-ca provider.mck-19-provider.svc
@@ -3672,6 +3824,9 @@ kubectl delete namespace disc-22 disc-22-client egr-19 --wait=false >/dev/null
 # --- MON-02 (spec §12.13, §10.7, #378): the Valkey exporter, and a sidecar's /metrics from another pod ----------------
 # The upgrade enables valkey.metrics: the Valkey pod restarts once. The scraper is a pod of the release namespace (the
 # metrics namespace of the exporter's NetworkPolicy), restricted-compliant, that reads both endpoints by pod IP.
+}
+
+sec_monitoring_reinstall() {
 log "mon_02: the Valkey exporter is enabled by an upgrade, its container is Ready as UID 65532"
 install --set valkey.metrics.enabled=true || fail "mon_02: helm upgrade with valkey.metrics.enabled"
 kubectl -n "$NS" rollout status statefulset/$RELEASE-valkey --timeout=3m
@@ -4159,6 +4314,7 @@ logs=$(kubectl -n "$NS" logs --all-containers --selector "app.kubernetes.io/inst
 if grep -qF -- "$grafana_pw" <<<"$logs"; then fail "mon_21: the admin password appears in a log of the release namespace"; fi
 
 # The Prometheus and Grafana ServiceAccounts cannot read Secrets, in the release namespace or the injected one.
+local sa
 for sa in $RELEASE-prometheus $RELEASE-grafana; do
   for ns in $NS $mon21_ns; do
     [[ $(kubectl auth can-i get secrets -n "$ns" --as=system:serviceaccount:$NS:$sa || true) == no ]] \
@@ -4345,14 +4501,11 @@ kubectl -n default delete mimicworkload kept --ignore-not-found >/dev/null
 # The sidecar API's mesh route and the controller's watches, with objects of this section only: two namespaces, the pinned
 # standard Gateway API CRDs (installed here, removed at the end), a MimicConfig, a ReferenceGrant, one Deployment and
 # Service per namespace. The CRDs come after the controller started: it must notice them without a restart.
+}
+
+sec_mesh_lb() {
 log "msh_28: the mesh view is served per deployment, follows a ReferenceGrant and a scale, and long-polls"
-gw_version=v1.7.0
-gw_sha256=4e2602c4cbe1afbc394d86f4ac6522e1a5263b01133bba1e40a6d1a549e753a1
-curl -fsSL --max-time 120 -o "$WORK/gateway-standard.yaml" \
-  "https://github.com/kubernetes-sigs/gateway-api/releases/download/$gw_version/standard-install.yaml" \
-  || fail "msh_28: cannot download the Gateway API $gw_version standard CRDs"
-[[ $(sha256sum "$WORK/gateway-standard.yaml" | cut -d' ' -f1) == "$gw_sha256" ]] \
-  || fail "msh_28: the Gateway API standard CRDs do not match the pinned digest"
+ensure_gateway_crds
 MSH_28_CLEANUP=1
 if [[ -z $(kubectl get crd referencegrants.gateway.networking.k8s.io -o name 2>/dev/null || true) ]]; then MSH_28_CRDS=1; fi
 kubectl apply --server-side -f "$WORK/gateway-standard.yaml" >/dev/null
@@ -4865,6 +5018,8 @@ echo "msh_70: 300 non-HTTP connections were spread over the 3 pods (each 100 +- 
 # client, the e2e Python image, which trusts the e2e CA, so that the sidecar does too). It reuses the CAs and the
 # derived client image of tls_25. Nothing is scaled or deleted outside the section.
 log "msh_75: intercepted TLS is re-originated to the 3 pods of a Service with the certificate verified against its name; a wrong certificate is a 503"
+ensure_e2e_cas
+ensure_derived_python
 MSH_75_CLEANUP=1
 ns_fresh msh-75 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
 issue msh75-cart e2e-ca cart.msh-75.svc
@@ -5189,28 +5344,9 @@ echo "msh_87: calls were answered with both controller replicas away, and none f
 # Objects of these sections only: the namespaces rty-21 and rty-22 (injected, privileged), each deleted at the end of its
 # section and by the trap. Nothing outside them is changed. No sidecar writes a refusal yet (M5 will), so the refusing
 # pods are not injected and put their own address in x-mimic-endpoint, as the spec says.
-# rty_metric_sum <namespace> <pod> <series> [fragment]: the sum of the series of the pod's sidecar whose labels hold the
-# fragment (any, by default); 0 when there is none.
-rty_metric_sum() {
-  # A series without labels is printed `name value` (prometheus-client 0.26), with labels `name{...} value`.
-  # An empty scrape (a port-forward that failed under load, #515) is retried, never read as 0.
-  local text i
-  for i in 1 2 3; do text=$(sidecar_metrics "$1" "$2"); [[ -n $text ]] && break; sleep 2; done
-  [[ -n $text ]] || fail "rty_metric_sum: the metrics of $1/$2 stayed empty"
-  printf '%s\n' "$text" | awk -v n="$3" -v f="${4:-}" '(index($0, n "{") == 1 || index($0, n " ") == 1) && (f == "" || index($0, f) > 0) { s += $NF } END { print s + 0 }'
-}
-# rty_metric <namespace> <pod> <series>: the value of a series without labels, empty when absent.
-rty_metric() { sidecar_metrics "$1" "$2" | awk -v n="$3" '!found && index($0, n " ") == 1 { print $2; found = 1 }'; }
-# rty_count <namespace> <app label>: the requests counted by the pods of an app (GET /__count on each, from inside it).
-rty_count() {
-  local pod n total=0
-  for pod in $(kubectl -n "$1" get pods -l "app=$2" -o jsonpath='{.items[*].metadata.name}'); do
-    n=$(kubectl -n "$1" exec "$pod" -c app -- python3 -c 'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:8080/__count").read().decode())') || return 1
-    total=$((total + n))
-  done
-  echo "$total"
 }
 
+sec_retries() {
 # RTY-21: a Service of 3 pods, one of them not injected and listening on no port while Ready. An injected client sends
 # 300 requests, half GET and half POST with a body, each on a new connection (so each is balanced): every one is answered
 # 200 (the sidecar skips the refusing pod and sends the request again, nothing was written), and the client's sidecar
@@ -5828,7 +5964,11 @@ echo "rty_22: through b-mesh A got a bare 503 (c-mesh counted $rty_22_cmesh trie
 # its backends; pods, a Service of 3 replicas) and rte-21-b (ext, a Service that needs a ReferenceGrant). The Gateway API
 # CRDs are the pinned manifest msh_28 downloaded and checked ($WORK/gateway-standard.yaml); a cluster that has them keeps
 # them, one that has not gets them here and loses them at the end. RTE-23 deletes and installs them again while the mesh runs.
+}
+
+sec_gateway_routes() {
 log "rte_21: an HTTPRoute gets its status and is in the view; an unsupported route, a cross-namespace backend and another controller's entry; the CRDs removed and installed again"
+ensure_gateway_crds
 [[ -s $WORK/gateway-standard.yaml ]] || fail "rte_21: the pinned Gateway API manifest of msh_28 is missing"
 RTE_21_CLEANUP=1
 if [[ -z $(kubectl get crd httproutes.gateway.networking.k8s.io -o name 2>/dev/null || true) ]]; then RTE_21_CRDS=1; fi
@@ -6624,6 +6764,9 @@ echo "rte_93: copies reached cart-shadow with their bodies while the route mirro
 # --- Outlier detection and circuit breaker (#451, spec §12.27 CBR-32) ------------------------------------------------------
 # Objects of this section only: cbr-32 (injected: client, which calls; good, reset, ok, err and slow, the backends of the
 # Services broken, five and slow). Python test services: one script, its behaviour set by environment variables.
+}
+
+sec_resilience() {
 log "cbr_32: a resetting pod ejected and restored, a 500 pod ejected by consecutive5xx, maxRequests 2 answering breaker-open"
 CBR_32_CLEANUP=1
 ns_fresh cbr-32 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
@@ -7333,6 +7476,9 @@ echo "adm_31: 60 POST were 200 with $adm_31_retried queue-timeout retries ($adm_
 # `mimic-injector` and the Valkey pod. The cleanup of each puts them back (a controller scaled to 0, a deleted
 # `mimic-injector` through `helm upgrade --reuse-values`, Valkey and the controller Ready).
 
+}
+
+sec_failure_modes() {
 # fmm_wait <seconds> <command...>: the command succeeds within the time, polled once a second (a clock, not a count).
 fmm_wait() {
   local end=$((SECONDS + $1))
@@ -7655,6 +7801,9 @@ echo "fmm_03: $fmm_03_calls calls were answered by the mock during the restart o
 #   The PriorityClass mimic-critical is created here: the chart does not create it.
 # ha_14 setup (HA-14): a deployment with data in the store before the overlay turns Valkey into 3 pods. Its namespace stays until the
 # section ha_14 below, after cht_08.
+}
+
+sec_prod_valkey_ha() {
 log "ha_14: a deployment with stored data exists before the upgrade to Valkey HA"
 HA_14_CLEANUP=1
 ns_fresh ha-14 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
@@ -7705,7 +7854,8 @@ for n in range(5):
 }
 # ha_14_listed: GET /v1/workloads lists ha-14/app (read API of the first controller pod, through a port-forward).
 ha_14_listed() { curl -fs --max-time 5 localhost:18082/v1/workloads | jq -e '[.workloads[] | select(.namespace == "ha-14" and .deployment == "app")] | length == 1' >/dev/null; }
-ha_14_requests || fail "ha_14: the requests to app failed"
+# Wait for app.ha-14.svc endpoints and kube-proxy programming after rollout status.
+ha_wait 30 ha_14_requests || fail "ha_14: the requests to app failed"
 ui_forward
 for _ in $(seq 45); do ha_14_listed && break; ha_14_requests >/dev/null 2>&1 || true; sleep 2; done
 ha_14_listed || fail "ha_14: /v1/workloads does not list ha-14/app before the upgrade"
@@ -7880,4 +8030,34 @@ HA_14_CLEANUP=
 echo "ha_14: the failover and the deletion of the primary kept the store, the readiness and injection; $((SECONDS - ha_14_start)) s"
 
 
-log "e2e passed on kubernetes $server"
+}
+
+run_suite() {
+  local sec
+  for sec in "$@"; do
+    "$sec"
+  done
+}
+
+e2e_bootstrap
+case "$E2E_SUITE" in
+  all)
+    run_suite "${SUITE_CORE[@]}"
+    run_suite "${SUITE_DISCOVERY[@]}"
+    # Reset ctl_21 podWindow=30s and e2e-load loadTest.enabled=true before mesh-ha.
+    install >/dev/null
+    kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m >/dev/null
+    run_suite "${SUITE_MESH_HA[@]}"
+    ;;
+  core)
+    run_suite "${SUITE_CORE[@]}"
+    ;;
+  discovery)
+    run_suite "${SUITE_DISCOVERY[@]}"
+    ;;
+  mesh-ha)
+    run_suite "${SUITE_MESH_HA[@]}"
+    ;;
+esac
+
+log "e2e passed on kubernetes $server (suite: $E2E_SUITE)"

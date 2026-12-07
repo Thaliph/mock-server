@@ -30,3 +30,5 @@ Return a concise structured summary:
 - Direct answer with exact `path:line` citations.
 - Relevant callers, sibling modules, existing helpers to reuse, and existing tests.
 - Open ambiguities or gaps noticed.
+
+- Add `Confidence` (`high|medium|low` with a percentage grounded in verification coverage), `Confidence gaps` and `To improve confidence`, per the report contract in `.claude/skills/deliver-feature/references/policy.md`.

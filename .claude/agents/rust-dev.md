@@ -65,3 +65,5 @@ Nothing else. If the step spec and the code disagree, stop and report.
   `timeout 600 taskset -c 0,1 cargo test … -- --test-threads=2` before calling it fixed.
 - Memory limits in tests leave headroom over the measured RSS.
 - `cargo test` needs Valkey: `eval "$(bash .claude/skills/deliver-feature/test-valkey.sh)"`.
+
+- Add `Confidence` (`high|medium|low` with a percentage grounded in verification coverage), `Confidence gaps` and `To improve confidence`, per the report contract in `.claude/skills/deliver-feature/references/policy.md`.

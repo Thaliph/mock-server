@@ -26,6 +26,12 @@
 13. **Did escalation to a stronger model improve the outcome?**: `n/a` | `yes` | `no` — <details>
 14. **Actionable improvement idea for next execution**: <concrete suggestion or `none`>
 
+## Agent Confidence Signals
+
+| Agent | Task | Confidence | Gap | Proposed Improvement |
+|---|---|---|---|---|
+| `<agent>` | `<task>` | `<high\|medium\|low (NN%)>` | `<evidence>` | `<change or none>` |
+
 ## Proposed Follow-Up (If Warranted by Evidence)
 
 - `none` (single-run observation only) OR reference to `IMP-<NNN>` added as `proposed` in

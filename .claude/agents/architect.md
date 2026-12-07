@@ -48,3 +48,5 @@ whole repository.
   the `Co-Authored-By` trailer of the model you run on (`.claude/skills/deliver-feature/references/policy.md`).
 - Report per `.claude/skills/deliver-feature/references/policy.md` (include agent, provider,
   model/tier, selection reason, escalation, and quota status).
+
+- Add `Confidence` (`high|medium|low` with a percentage grounded in verification coverage), `Confidence gaps` and `To improve confidence`, per the report contract in `.claude/skills/deliver-feature/references/policy.md`.
