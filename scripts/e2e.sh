@@ -2577,9 +2577,16 @@ done
 (( shp_pushed )) || fail "shp_03: replacement pod $shp_pod did not push before force-delete"
 
 shp_expired_before2=$(shp_sessions_sum expired)
+# Send SIGKILL to mimic-sidecar before deleting the pod: `kubectl delete --force` still delivers
+# SIGTERM via kubelet, fast enough for the sidecar to ship its final push before SIGKILL arrives.
+shp_cid=$(kubectl -n disc-22 get pod "$shp_pod" -o jsonpath='{.status.containerStatuses[?(@.name=="mimic-sidecar")].containerID}')
+shp_cid=${shp_cid#containerd://}
+[[ -n $shp_cid ]] || fail "shp_03: cannot read containerID of mimic-sidecar in $shp_pod"
+docker exec "$CLUSTER-control-plane" ctr -n k8s.io tasks kill -s SIGKILL "$shp_cid" >/dev/null \
+  || fail "shp_03: cannot SIGKILL mimic-sidecar ($shp_cid) in $shp_pod"
 kubectl -n disc-22 delete pod "$shp_pod" --grace-period=0 --force >/dev/null || fail "shp_03: cannot force-delete $shp_pod"
 shp_expired_ok=0
-end=$((SECONDS + 45))
+end=$((SECONDS + 60))
 while (( SECONDS < end )); do
   if (( $(shp_sessions_sum expired) > shp_expired_before2 )); then
     shp_expired_ok=1
@@ -2587,7 +2594,7 @@ while (( SECONDS < end )); do
   fi
   sleep 3
 done
-(( shp_expired_ok )) || fail "shp_03: mimic_store_sessions_total{end=\"expired\"} did not increase within 45 s after force-delete"
+(( shp_expired_ok )) || fail "shp_03: mimic_store_sessions_total{end=\"expired\"} did not increase within 60 s after SIGKILL"
 kubectl -n disc-22 rollout status deploy/users --timeout=3m >/dev/null || fail "shp_03: users did not recover after force-delete"
 
 # --- Discovery UI (F6, spec §7.5, §12.7 UI-11, UI-12) -------------------------------------------------------------
