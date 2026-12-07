@@ -1225,4 +1225,35 @@ mod tests {
         stream.feed(&two);
         assert_eq!(max.load(Ordering::Acquire), 6);
     }
+
+    #[tokio::test]
+    async fn msh_69_sweep_keeps_h2_pool_while_connect_is_in_flight() {
+        let (addr, accepted) = pod(false).await;
+        let pools = Pools::new(Duration::from_secs(60), super::Redirect::default());
+        let pools_task = pools.clone();
+        let handle = tokio::spawn(async move {
+            let limit = Arc::new(AtomicU32::new(1024));
+            pools_task
+                .checkout(addr, Protocol::Http2, None, None, (TIMEOUT, &limit))
+                .await
+        });
+        while accepted.load(Ordering::Acquire) == 0 {
+            tokio::task::yield_now().await;
+        }
+        // The TCP connection is accepted and the HTTP/2 handshake is pending while `conns` is empty.
+        pools.sweep();
+        assert_eq!(
+            pools.pools.lock().unwrap().len(),
+            1,
+            "sweep must keep an H2 pool while a connect is in flight"
+        );
+        handle.abort();
+        let _ = handle.await;
+        pools.sweep();
+        assert_eq!(
+            pools.pools.lock().unwrap().len(),
+            0,
+            "sweep drops the empty H2 pool once the pending checkout ends"
+        );
+    }
 }

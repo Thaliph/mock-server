@@ -888,12 +888,12 @@ mod tests {
     #[test]
     fn flt_26_fault_series_live_as_long_as_a_port_of_their_service() {
         let metrics = MeshMetrics::new(10);
-        for backend in ["shop/cart:80", "shop/cart:81", "shop/cart-v1:80"] {
-            metrics.backend_seen(backend);
-        }
-        metrics.fault("shop/cart:80", "abort");
-        metrics.fault("shop/cart:81", "delay");
-        metrics.fault("shop/cart-v1:80", "abort");
+        metrics.backend_seen("shop/cart", "shop/cart:80");
+        metrics.backend_seen("shop/cart", "shop/cart:81");
+        metrics.backend_seen("shop/cart-v1", "shop/cart-v1:80");
+        metrics.fault("shop/cart", "shop/cart:80", "abort");
+        metrics.fault("shop/cart", "shop/cart:81", "delay");
+        metrics.fault("shop/cart-v1", "shop/cart-v1:80", "abort");
         let abort = "mesh_faults_total{service=\"shop/cart\",kind=\"abort\"} 1";
         let delay = "mesh_faults_total{service=\"shop/cart\",kind=\"delay\"} 1";
         let other = "mesh_faults_total{service=\"shop/cart-v1\",kind=\"abort\"} 1";
@@ -910,10 +910,95 @@ mod tests {
         assert!(!has(abort) && !has(delay), "{}", text(&metrics));
         assert!(has(other), "{}", text(&metrics));
         // A count made after the Service left is evicted 5 minutes later.
-        metrics.fault("shop/cart:80", "abort");
+        metrics.fault("shop/cart", "shop/cart:80", "abort");
         assert!(has(abort), "{}", text(&metrics));
         metrics.evict(Instant::now() + EVICT_AFTER);
         assert!(!has(abort), "{}", text(&metrics));
         assert!(has(other), "{}", text(&metrics));
+    }
+
+    #[test]
+    fn flt_26_evict_backends_uses_explicit_service_without_splitting_label() {
+        let metrics = MeshMetrics::new(10);
+        // Backend label intentionally omits `:port` so `rsplit_once(':')` would not yield `shop/cart`.
+        metrics.backend_seen("shop/cart", "custom-backend");
+        metrics.fault("shop/cart", "custom-backend", "abort");
+        let abort = "mesh_faults_total{service=\"shop/cart\",kind=\"abort\"} 1";
+        assert!(text(&metrics).lines().any(|l| l == abort));
+        let now = Instant::now();
+        metrics.backend_left("custom-backend", now);
+        metrics.evict(now + EVICT_AFTER);
+        assert!(
+            !text(&metrics).contains("mesh_faults_total{service=\"shop/cart\""),
+            "fault series must be evicted via carried service"
+        );
+    }
+
+    #[test]
+    fn msh_54_late_count_keeps_existing_left_time() {
+        let metrics = MeshMetrics::new(10);
+        metrics.backend_seen("shop/cart", "shop/cart:80");
+        let left_at = Instant::now();
+        metrics.backend_left("shop/cart:80", left_at);
+        std::thread::sleep(Duration::from_millis(5));
+        metrics.fallback("shop/cart:80");
+        metrics.evict(left_at + EVICT_AFTER);
+        assert!(
+            !text(&metrics).contains("shop/cart:80"),
+            "late count before eviction keeps original left timestamp"
+        );
+        // A count arriving after eviction creates a series evicted 5 minutes later.
+        metrics.fallback("shop/cart:80");
+        assert!(text(&metrics).contains("shop/cart:80"));
+        metrics.evict(Instant::now() + EVICT_AFTER);
+        assert!(
+            !text(&metrics).contains("shop/cart:80"),
+            "post-eviction count is evicted 5 minutes later"
+        );
+    }
+
+    #[test]
+    fn msh_54_track_and_get_or_create_are_atomic_across_evict() {
+        let metrics = Arc::new(MeshMetrics::new(10));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_metrics = metrics.clone();
+        let writer = std::thread::spawn(move || {
+            for _ in 0..20_000 {
+                writer_metrics.fallback("shop/cart:80");
+                writer_metrics.fault("shop/cart", "shop/cart:80", "abort");
+                writer_metrics.request(
+                    &Call {
+                        service: "shop/cart",
+                        route: "shop/r",
+                        backend: "shop/cart:80",
+                        status_class: "2xx",
+                        reason: None,
+                    },
+                    Duration::ZERO,
+                );
+            }
+        });
+        let evictor_metrics = metrics.clone();
+        let evictor_stop = stop.clone();
+        let evictor = std::thread::spawn(move || {
+            let empty = BTreeSet::new();
+            while !evictor_stop.load(std::sync::atomic::Ordering::Acquire) {
+                let now = Instant::now();
+                evictor_metrics.backend_left("shop/cart:80", now);
+                evictor_metrics.routes_in_view(&empty, now);
+                evictor_metrics.evict(now + EVICT_AFTER + Duration::from_secs(1));
+            }
+        });
+        writer.join().unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        evictor.join().unwrap();
+        let now = Instant::now();
+        metrics.backend_left("shop/cart:80", now);
+        metrics.routes_in_view(&BTreeSet::new(), now);
+        metrics.evict(now + EVICT_AFTER + Duration::from_secs(10));
+        assert!(
+            !text(&metrics).contains("shop/cart"),
+            "no series may be created untracked and leak past final eviction"
+        );
     }
 }
