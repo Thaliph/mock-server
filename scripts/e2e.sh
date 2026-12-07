@@ -2566,13 +2566,13 @@ done
 
 # Check 2: after a replacement pod pushes, abrupt force-delete increments end="expired".
 shp_pod=$(kubectl -n disc-22 get pods -l app=users -o jsonpath='{.items[0].metadata.name}')
-[[ -n $shp_pod ]] || fail "shp_03: no users pod found"
-kubectl -n disc-22 exec "$shp_pod" -c app -- python3 -c 'import urllib.request; urllib.request.urlopen("http://users.disc-22.svc:8080/users/99", timeout=10).read()' >/dev/null 2>&1 || true
-kubectl -n disc-22-client exec client -- python3 -c '
+shp_pod_ip=$(kubectl -n disc-22 get pod "$shp_pod" -o jsonpath='{.status.podIP}')
+[[ -n $shp_pod && -n $shp_pod_ip ]] || fail "shp_03: no users pod found"
+kubectl -n disc-22-client exec client -- python3 -c "
 import urllib.request
 for _ in range(4):
-    urllib.request.urlopen("http://users.disc-22.svc:8080/users/99", timeout=10).read()
-' >/dev/null || fail "shp_03: client traffic to users failed"
+    urllib.request.urlopen('http://$shp_pod_ip:8080/users/99', timeout=10).read()
+" >/dev/null || fail "shp_03: client traffic to users pod $shp_pod failed"
 shp_pushed=0
 end=$((SECONDS + 45))
 while (( SECONDS < end )); do
