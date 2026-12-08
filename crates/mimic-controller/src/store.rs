@@ -1131,6 +1131,12 @@ impl Store {
                 }
             }
         }
+        #[cfg(test)]
+        let intruder = lock(&self.intruder).take();
+        #[cfg(test)]
+        if let Some(intruder) = intruder {
+            intruder.await;
+        }
         let ttl_ms = u64::try_from(self.config.ttl.as_millis())
             .unwrap_or(u64::MAX)
             .max(1);

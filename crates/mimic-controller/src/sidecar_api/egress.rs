@@ -334,6 +334,16 @@ impl Cache {
         running
     }
 
+    /// Tests: pulls that wait for a build of another pull.
+    #[cfg(test)]
+    pub fn waiting(&self) -> usize {
+        self.lock()
+            .flights
+            .values()
+            .map(|tx| tx.receiver_count().saturating_sub(1))
+            .sum()
+    }
+
     /// Tests: builds in their blocking part now.
     #[cfg(test)]
     pub fn running(&self) -> usize {

@@ -133,3 +133,35 @@ async fn map_02_pin_list_read_cap_and_hash_check() {
     let _: i64 = cmd(&mut c, &["DEL", &k.asset(&d1)]).await;
     assert_eq!(store.asset_exists(&ns, dep, &d1).await, Ok(false));
 }
+
+#[tokio::test]
+async fn map_02_pin_keeps_a_member_that_another_replica_pinned_again_during_the_stale_check() {
+    let (store, _) = replica(None, config(Duration::from_secs(3600)));
+    let (ns, dep) = (unique("map02r"), "pay");
+    let k = keys(&ns, dep).expect("valid keys");
+    let (d1, b1) = sample_set_bytes("one");
+    let (d2, b2) = sample_set_bytes("two");
+
+    // `d1` is a member of `:assets` whose key expired: the stale check finds it.
+    assert_eq!(
+        store.pin_asset(&ns, dep, &d1, &b1, 1000).await,
+        Ok(PinOutcome::Created)
+    );
+    let mut c = conn(None).await;
+    let _: i64 = cmd(&mut c, &["DEL", &k.asset(&d1)]).await;
+
+    // Another replica pins `d1` again between the stale check and the write of this pin.
+    let (key, bytes) = (k.asset(&d1), b1.clone());
+    store.intrude_once(Box::pin(async move {
+        let mut c = conn(None).await;
+        let _: () = cmd(&mut c, &["SET", &key, &String::from_utf8(bytes).unwrap()]).await;
+    }));
+    assert_eq!(
+        store.pin_asset(&ns, dep, &d2, &b2, 2000).await,
+        Ok(PinOutcome::Created)
+    );
+
+    let members: Vec<String> = cmd(&mut c, &["ZRANGE", &k.assets, "0", "-1"]).await;
+    assert!(members.contains(&d1), "a live pinned asset left `:assets`");
+    assert!(members.contains(&d2));
+}

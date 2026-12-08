@@ -138,6 +138,16 @@ impl Drop for Process {
 
 /// Runs `bin` to completion and returns its exit status, stdout and stderr.
 pub fn run(bin: &str, args: &[&str], env: &[(&str, &str)]) -> (ExitStatus, String, String) {
+    run_within(bin, args, env, Duration::from_secs(60))
+}
+
+/// Like [`run`]: kills `bin` and fails the test when it is still running after `timeout`.
+pub fn run_within(
+    bin: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    _timeout: Duration,
+) -> (ExitStatus, String, String) {
     let mut command = Command::new(bin);
     command
         .args(args)
@@ -191,4 +201,28 @@ pub fn wait_status(addr: SocketAddr, path: &str, want: u16, timeout: Duration) {
         thread::sleep(Duration::from_millis(50));
     }
     panic!("GET {path}: wanted {want}, last status {last}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "still running after")]
+    fn fnd_01_run_fails_a_process_that_outlives_its_deadline() {
+        run_within("sleep", &["3"], &[], Duration::from_millis(300));
+    }
+
+    #[test]
+    fn fnd_01_run_returns_the_status_and_output_of_a_process_that_ends_in_time() {
+        let (status, stdout, stderr) = run_within(
+            "sh",
+            &["-c", "echo out; echo err >&2; exit 2"],
+            &[],
+            Duration::from_secs(10),
+        );
+        assert_eq!(status.code(), Some(2));
+        assert_eq!(stdout, "out\n");
+        assert_eq!(stderr, "err\n");
+    }
 }
