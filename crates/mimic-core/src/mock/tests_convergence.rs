@@ -97,7 +97,7 @@ fn mav_03_sets_status_collects_in_window_deduped_sorted_and_capped() {
         ("a", "2-zeta"),
         ("b", "\"2-alpha\""),
         ("c", "2-eta"),
-        ("d", "2-gamma"),
+        ("d", "2-beta"),
         ("e", "2-beta"),
         ("f", "2-delta"),
         ("old", "2-old"),
