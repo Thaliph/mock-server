@@ -68,10 +68,10 @@ async fn send(
 fn outbound_push(pod: &str, seq: u64, path: &str, secret_header: Option<&str>) -> Push {
     let mut report = Report::new(Some(pod.to_string()));
     let headers: Vec<(&str, &str)> = secret_header
-        .map(|secret| vec![("x-pin-secret", secret)])
+        .map(|secret| vec![("x-pin-tenant", secret)])
         .unwrap_or_default();
     let obs = Observation {
-        req_headers: &headers,
+        resp_headers: &headers,
         ..Default::default()
     };
     report.record_at(
@@ -155,11 +155,11 @@ async fn map_02_post_and_get_assets_pin_list_cap_reredact_and_csrf() {
         .push(
             &ns,
             "pay",
-            outbound_push("pay-1", 1, "/v1/items", Some("CANARY-PIN-SECRET")),
+            outbound_push("pay-1", 1, "/v1/items", Some("CANARY-PIN-TENANT")),
         )
         .await
         .expect("outbound pushed");
-    workloads.apply(&ns, "w1", "pay", vec![], vec!["x-pin-secret".to_string()]);
+    workloads.apply(&ns, "w1", "pay", vec![], vec!["x-pin-tenant".to_string()]);
 
     let route = format!("/v1/workloads/{ns}/pay/assets");
 
@@ -255,7 +255,10 @@ async fn map_02_post_and_get_assets_pin_list_cap_reredact_and_csrf() {
         .expect("read ok")
         .expect("asset stored");
     let stored_str = String::from_utf8(stored_1.clone()).unwrap();
-    assert!(!stored_str.contains("CANARY-PIN-SECRET"));
+    // Outbound request headers are all redacted at record time, so the canary rides a response
+    // header: the default rules keep `x-pin-tenant`, only the rule added after the push redacts it.
+    assert!(!stored_str.contains("CANARY-PIN-TENANT"));
+    assert!(stored_str.contains(r#"["x-pin-tenant","mimic-secret"]"#));
     let parsed_set = EgressSet::from_json(&stored_str).expect("valid egress set");
     assert_eq!(parsed_set.format, FORMAT);
     assert_eq!(sha256_hex(&stored_1), digest_1);

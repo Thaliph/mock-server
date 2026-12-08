@@ -1880,7 +1880,7 @@ async fn ha_10_a_failed_read_of_the_deployment_status_adds_nothing() {
 }
 
 #[tokio::test]
-async fn map_04_sync_assets_persists_pinned_expires_unpinned_and_requires_synced_cache() {
+async fn map_04_sync_assets_slides_pinned_expires_unpinned_and_requires_synced_cache() {
     use crate::store::{PinOutcome, sha256_hex};
     use crate::workloads::MockSettings;
     use mimic_core::discovery::egress::{EgressSet, FORMAT};
@@ -2018,7 +2018,7 @@ async fn map_04_sync_assets_persists_pinned_expires_unpinned_and_requires_synced
     assert!(pttl_d1 > 0);
     assert_eq!(pttl_d2, -1);
 
-    // Now with a synced cache pinning d1: d1 and :assets are PERSISTed, d2 gets PEXPIREd.
+    // Now with a synced cache pinning d1: d1 and :assets slide to the full TTL, d2 keeps its own.
     let synced = Arc::new(WorkloadCache::synced_with(&[(&ns, "w1", "users")]));
     synced.set_held(&ns, "w1", 1, None, None);
     synced.set_mock(
@@ -2048,8 +2048,8 @@ async fn map_04_sync_assets_persists_pinned_expires_unpinned_and_requires_synced
         .query_async(&mut c)
         .await
         .unwrap();
-    assert_eq!(pttl_d1, -1);
-    assert_eq!(pttl_idx, -1);
+    assert!(pttl_d1 > 0 && pttl_d1 <= 3_600_000);
+    assert!(pttl_idx > 0 && pttl_idx <= 3_600_000);
     assert!(pttl_d2 > 0 && pttl_d2 <= 3_600_000);
 
     // Second tick does not reset d2's existing TTL back up, and removes expired members from :assets.
@@ -2100,6 +2100,123 @@ async fn map_04_sync_assets_persists_pinned_expires_unpinned_and_requires_synced
         .unwrap();
     assert!(pttl_d1 > 0 && pttl_d1 <= 3_600_000);
     assert!(pttl_idx > 0 && pttl_idx <= 3_600_000);
+}
+
+#[tokio::test]
+async fn map_04_pinned_asset_slides_ttl_each_pass_and_expires_once_the_workload_is_gone() {
+    use crate::store::{PinOutcome, sha256_hex};
+    use crate::workloads::MockSettings;
+    use mimic_core::discovery::egress::{EgressSet, FORMAT};
+
+    let ns = unique("map04g");
+    let mut metrics = Metrics::new("controller", "test");
+    let store = Store::new(
+        redis::Client::open(valkey_url().as_str()).expect("valid URL"),
+        StoreConfig {
+            ttl: Duration::from_secs(3600),
+            limits: LIMITS,
+            max_deployments: 50,
+            max_assets: 8,
+        },
+        StoreMetrics::register(metrics.registry_mut()),
+    );
+    let mut report = Report::new(None);
+    report.record_at(
+        ScopeKey::Authority("api.test:80".to_string()),
+        &Via {
+            tls: false,
+            sni: None,
+            dst: None,
+        },
+        &LIMITS,
+        &Redactor::default(),
+        &Exchange {
+            direction: Direction::Outbound,
+            port: 80,
+            method: "GET",
+            path: "/a",
+            status: 200,
+            head_ms: 1,
+            host: None,
+            grpc: false,
+            observation: Observation::default(),
+        },
+    );
+    let bytes = EgressSet::project_as(&report, FORMAT)
+        .to_json()
+        .unwrap()
+        .into_bytes();
+    let digest = sha256_hex(&bytes);
+    assert_eq!(
+        store.pin_asset(&ns, "users", &digest, &bytes, 1000).await,
+        Ok(PinOutcome::Created)
+    );
+    let k = crate::store::keys(&ns, "users").unwrap();
+    let mut c = redis::Client::open(valkey_url().as_str())
+        .expect("valid URL")
+        .get_multiplexed_async_connection()
+        .await
+        .expect("Valkey connection");
+    let reader_conn = c.clone();
+    let pttl = |key: String| {
+        let mut c = reader_conn.clone();
+        async move {
+            redis::cmd("PTTL")
+                .arg(key)
+                .query_async::<i64>(&mut c)
+                .await
+                .unwrap()
+        }
+    };
+
+    let cache = Arc::new(WorkloadCache::synced_with(&[(&ns, "w1", "users")]));
+    cache.set_held(&ns, "w1", 1, None, None);
+    cache.set_mock(
+        &ns,
+        "w1",
+        MockSettings {
+            mock: true,
+            asset: Some(digest.clone()),
+            ..MockSettings::default()
+        },
+    );
+    let reader = Arc::new(FakeReader::default());
+    reader.answer(&ns, "users", Answer::Ready(0));
+    let reconciler = Reconciler::new(
+        store,
+        cache.clone(),
+        Arc::new(FakeSink::default()),
+        reader,
+        StatusMetrics::register(metrics.registry_mut()),
+        WINDOW,
+    );
+
+    // Each pass moves the expiry out to the full TTL: a key that was about to expire slides back.
+    let _: i64 = redis::cmd("PEXPIRE")
+        .arg(k.asset(&digest))
+        .arg(1_000)
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    let _: i64 = redis::cmd("PEXPIRE")
+        .arg(&k.assets)
+        .arg(1_000)
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    reconciler.tick(now_ms()).await;
+    for key in [k.asset(&digest), k.assets.clone()] {
+        let left = pttl(key).await;
+        assert!(left > 3_000_000 && left <= 3_600_000, "{left}");
+    }
+
+    // The `MimicWorkload` goes away: no pass visits the deployment, the keys keep a finite TTL.
+    cache.remove(&ns, "w1");
+    reconciler.tick(now_ms()).await;
+    for key in [k.asset(&digest), k.assets.clone()] {
+        let left = pttl(key).await;
+        assert!(left > 0 && left <= 3_600_000, "{left}");
+    }
 }
 
 #[tokio::test]

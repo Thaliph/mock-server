@@ -279,3 +279,27 @@ async fn map_03_concurrent_waiters_fail_closed_on_corrupt_pinned_asset() {
         assert!(empty.authorities.is_empty());
     }
 }
+
+#[tokio::test]
+async fn map_03_corrupt_asset_with_a_held_content_etag_gets_304() {
+    let s = setup(Options::default());
+    let k = keys(&s.ns, "pay").expect("valid keys");
+    let digest = "d".repeat(64);
+    let _: () = redis::cmd("SET")
+        .arg(k.asset(&digest))
+        .arg("corrupt-bytes")
+        .query_async(&mut conn().await)
+        .await
+        .unwrap();
+    workload_asset(&s, "mock", Some(&digest));
+
+    // The ETag is the content hash: a pod that holds `"2-<digest>"` holds the right set, so the
+    // `304` is safe even when the stored bytes are damaged now. Only a missing key never gets it.
+    let held = pull_fmt(&s, 2, Some(&format!("\"2-{digest}\""))).await;
+    assert_eq!(held.status, 304);
+    assert_eq!(held.etag(), format!("\"2-{digest}\""));
+    // A pod that holds nothing gets the fail-closed empty set.
+    let fresh = pull_fmt(&s, 2, None).await;
+    assert_eq!(fresh.status, 200);
+    assert_eq!(fresh.etag(), format!("\"2-missing-{digest}\""));
+}
