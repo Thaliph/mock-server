@@ -71,6 +71,12 @@ impl Seen {
         self.json()["session"].as_str().unwrap().to_string()
     }
 
+    fn is_final(&self) -> Option<bool> {
+        self.json()
+            .get("final")
+            .and_then(serde_json::Value::as_bool)
+    }
+
     fn report(&self) -> Report {
         Report::from_json(&self.json()["report"].to_string()).unwrap()
     }
@@ -97,6 +103,16 @@ impl FakeApi {
             .unwrap()
             .iter()
             .map(|s| (s.sequence(), s.status, s.report().exchanges()))
+            .collect()
+    }
+
+    /// `(sequence, status, final)` of every post so far.
+    fn finals(&self) -> Vec<(u64, u16, Option<bool>)> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| (s.sequence(), s.status, s.is_final()))
             .collect()
     }
 
@@ -1842,4 +1858,174 @@ async fn grp_25_a_400_to_version_3_posts_the_same_sequence_without_the_grpc_part
     assert_eq!(lines[0]["level"], "WARN");
     drop(stop);
     task.await.unwrap();
+}
+
+// ---------------------------------------------------------------------------------------
+// SHP-01: periodic pushes omit `final`, and SIGTERM flush marks the last shipped report
+// `final: true` across all four shutdown states and fallback re-encodes (spec §7.2, #615).
+
+#[tokio::test]
+async fn shp_01_periodic_pushes_omit_final() {
+    let _logs = capture_logs();
+    let rig = Rig::new(vec![], INTERVAL, DiscoveryConfig::default()).await;
+    let (stop, task) = rig.start();
+    rig.call("users", 1).await;
+    wait(|| rig.api.acknowledged() == 1).await;
+    rig.call("orders", 1).await;
+    wait(|| rig.api.acknowledged() == 2).await;
+    assert_eq!(rig.api.finals(), vec![(1, 200, None), (2, 200, None)]);
+    drop(stop);
+    let _ = task.await.unwrap();
+}
+
+#[tokio::test]
+async fn shp_01_sigterm_case_1_pending_and_current_ship_final_only_on_last() {
+    let _logs = capture_logs();
+    let rig = Rig::new(
+        vec![Reply::Status(503)],
+        Duration::from_secs(1),
+        DiscoveryConfig::default(),
+    )
+    .await;
+    let (stop, task) = rig.start();
+    rig.call("users", 1).await;
+    wait(|| rig.api.count() >= 1).await;
+    rig.call("orders", 1).await;
+    rig.recorded(1).await;
+    drop(stop);
+    let mut shipper = task.await.unwrap();
+    shipper.flush(Duration::from_secs(5)).await;
+    assert_eq!(
+        rig.api.finals(),
+        vec![(1, 503, None), (1, 200, None), (2, 200, Some(true))]
+    );
+}
+
+#[tokio::test]
+async fn shp_01_sigterm_case_2_pending_only_marks_pending_final_and_ships_once() {
+    let _logs = capture_logs();
+    let rig = Rig::new(
+        vec![Reply::Status(503)],
+        Duration::from_secs(1),
+        DiscoveryConfig::default(),
+    )
+    .await;
+    let (stop, task) = rig.start();
+    rig.call("users", 1).await;
+    wait(|| rig.api.count() >= 1).await;
+    drop(stop);
+    let mut shipper = task.await.unwrap();
+    shipper.flush(Duration::from_secs(5)).await;
+    assert_eq!(rig.api.finals(), vec![(1, 503, None), (1, 200, Some(true))]);
+    assert_eq!(rig.api.acknowledged(), 1);
+}
+
+#[tokio::test]
+async fn shp_01_sigterm_case_3_empty_after_prior_push_ships_one_empty_final_report() {
+    let _logs = capture_logs();
+    let rig = Rig::new(vec![], INTERVAL, DiscoveryConfig::default()).await;
+    let (stop, task) = rig.start();
+    rig.call("users", 1).await;
+    wait(|| metric(&rig, "mimic_discovery_pushes_total{result=\"ok\"}") == 1).await;
+    drop(stop);
+    let mut shipper = task.await.unwrap();
+    shipper.flush(Duration::from_secs(5)).await;
+    assert_eq!(rig.api.finals(), vec![(1, 200, None), (2, 200, Some(true))]);
+    let seen = rig.api.seen.lock().unwrap();
+    assert_eq!(seen[1].session(), seen[0].session());
+    assert_eq!(seen[1].report().exchanges(), 0);
+    assert_eq!(seen[1].report().outbound_exchanges(), 0);
+    seen[1].report().check(200, 100).unwrap();
+}
+
+#[tokio::test]
+async fn shp_01_sigterm_case_4_empty_with_zero_sequence_sends_nothing() {
+    let _logs = capture_logs();
+    let rig = Rig::new(vec![], Duration::from_secs(60), DiscoveryConfig::default()).await;
+    let (stop, task) = rig.start();
+    drop(stop);
+    let mut shipper = task.await.unwrap();
+    shipper.flush(Duration::from_secs(5)).await;
+    assert_eq!(rig.api.count(), 0);
+}
+
+#[tokio::test]
+async fn shp_01_sigterm_fallback_reencodes_preserve_final() {
+    let _logs = capture_logs();
+
+    // 413 sample strip keeps `final: true`.
+    let rig = Rig::new(
+        vec![Reply::Status(413)],
+        Duration::from_secs(60),
+        DiscoveryConfig::default(),
+    )
+    .await;
+    rig.call("users", 1).await;
+    rig.recorded(1).await;
+    let (stop, task) = rig.start();
+    drop(stop);
+    let mut shipper = task.await.unwrap();
+    shipper.flush(Duration::from_secs(5)).await;
+    assert_eq!(
+        rig.api.finals(),
+        vec![(1, 413, Some(true)), (1, 200, Some(true))]
+    );
+    {
+        let seen = rig.api.seen.lock().unwrap();
+        assert!(seen[0].report().sample_bytes() > 0);
+        assert_eq!(seen[1].report().sample_bytes(), 0);
+    }
+
+    // 400 gRPC drop keeps `final: true`.
+    let rig = Rig::new(
+        vec![Reply::Status(400)],
+        Duration::from_secs(60),
+        DiscoveryConfig::default(),
+    )
+    .await;
+    let payload = [0x0a, 0x05, b'a', b'l', b'i', b'c', b'e'];
+    let mut body = vec![0, 0, 0, 0, payload.len() as u8];
+    body.extend(payload);
+    let mut c = TcpStream::connect(rig.proxy.addr).await.unwrap();
+    let head = format!(
+        "POST /pkg.Users/Get HTTP/1.1\r\nHost: svc.ns:8080\r\nContent-Type: application/grpc\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    c.write_all(head.as_bytes()).await.unwrap();
+    c.write_all(&body).await.unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), c.read_to_end(&mut out))
+        .await
+        .expect("answered in time")
+        .unwrap();
+    rig.recorded(1).await;
+    let (stop, task) = rig.start();
+    drop(stop);
+    let mut shipper = task.await.unwrap();
+    shipper.flush(Duration::from_secs(5)).await;
+    assert_eq!(
+        rig.api.finals(),
+        vec![(1, 400, Some(true)), (1, 200, Some(true))]
+    );
+    assert_eq!(rig.api.versions(), vec![(1, 3, 400), (1, 1, 200)]);
+
+    // 400 and 507 inbound-only fallbacks keep `final: true`.
+    for status in [400, 507] {
+        let rig = Rig::new(
+            vec![Reply::Status(status)],
+            Duration::from_secs(60),
+            DiscoveryConfig::default(),
+        )
+        .await;
+        traffic(&rig, 2, 3).await;
+        let (stop, task) = rig.start();
+        drop(stop);
+        let mut shipper = task.await.unwrap();
+        shipper.flush(Duration::from_secs(5)).await;
+        assert_eq!(
+            rig.api.finals(),
+            vec![(1, status, Some(true)), (1, 200, Some(true))]
+        );
+        assert_eq!(rig.api.versions(), vec![(1, 2, status), (1, 1, 200)]);
+    }
 }

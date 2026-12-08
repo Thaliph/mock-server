@@ -104,6 +104,7 @@ struct Ui {
     hook: Option<Hook>,
     resources: Arc<ResourceCache>,
     mesh: Option<Arc<Hub>>,
+    map_limits: MapLimits,
 }
 
 /// The router with the mimic resources of the cluster's watches (spec §7.5, explorer shell).
@@ -136,12 +137,32 @@ pub(crate) fn router_with_hook(store: Arc<Store>, metrics: UiMetrics, hook: Hook
     build(store, metrics, Some(hook), ResourceCache::new(), None)
 }
 
+#[cfg(test)]
+pub(crate) fn router_map_limits(
+    store: Arc<Store>,
+    metrics: UiMetrics,
+    map_limits: MapLimits,
+) -> Router {
+    build_with_limits(store, metrics, None, ResourceCache::new(), None, map_limits)
+}
+
 fn build(
     store: Arc<Store>,
     metrics: UiMetrics,
     hook: Option<Hook>,
     resources: Arc<ResourceCache>,
     mesh: Option<Arc<Hub>>,
+) -> Router {
+    build_with_limits(store, metrics, hook, resources, mesh, MapLimits::default())
+}
+
+fn build_with_limits(
+    store: Arc<Store>,
+    metrics: UiMetrics,
+    hook: Option<Hook>,
+    resources: Arc<ResourceCache>,
+    mesh: Option<Arc<Hub>>,
+    map_limits: MapLimits,
 ) -> Router {
     let ui = Ui {
         store,
@@ -150,6 +171,7 @@ fn build(
         hook,
         resources,
         mesh,
+        map_limits,
     };
     Router::new()
         .route("/", get(|| async { Redirect::permanent("/ui/") }))
@@ -734,7 +756,8 @@ async fn map(
         .skipped
         .get_or_create(&labels(&[("reason", "meta-unreadable")]))
         .inc_by(skipped);
-    let limits = MapLimits::default();
+    let limits = ui.map_limits;
+    let unread = summaries.len().saturating_sub(limits.max_deployments);
     let sources = read_sources(&ui, summaries, limits.max_deployments).await?;
     // The view of the hub counts only once every list is complete (spec §7.5, *Not declared*).
     let published = ui
@@ -750,10 +773,11 @@ async fn map(
         .map_err(|_| ReadError::Unreadable)?;
     let body = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let map = mimic_core::ui::map::build(
+        let map = mimic_core::ui::map::build_with_unread(
             &sources,
             published.as_deref().map(|p| &p.snapshot),
             &limits,
+            unread,
         );
         if svg { map.to_svg() } else { map.to_json() }
     })

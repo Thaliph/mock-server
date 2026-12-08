@@ -1,8 +1,9 @@
 //! The mode state of the sidecar (spec §3, §8 "Mode state"): `none`, `discovery` or `mock`, with the
-//! latency factor and the TCP policy (#608). It starts from the state file of the pod, else from
-//! `MIMIC_MODE` and `MIMIC_MOCK_TCP`, and follows the `Mimic-Mode`, `Mimic-Latency-Factor` and
-//! `Mimic-Mock-Tcp` headers of the egress pulls (§7.7). The mock (`crate::mock`) reads it when an
-//! outbound connection begins.
+//! latency factor, the TCP policy (#608) and the match policy (#607). It starts from the state
+//! file of the pod, else from `MIMIC_MODE` and `MIMIC_MOCK_TCP` (match always starts `strict`),
+//! and follows the `Mimic-Mode`, `Mimic-Latency-Factor`, `Mimic-Mock-Tcp` and `Mimic-Mock-Match`
+//! headers of the egress pulls (§7.7). The mock (`crate::mock`) reads it when an outbound
+//! connection or request begins.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -11,8 +12,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use mimic_core::Mode;
 use mimic_core::mock::{
-    DEFAULT_FACTOR, TcpPolicy, factor_number, parse_factor, parse_factor_header, parse_mode_header,
-    parse_tcp_header,
+    DEFAULT_FACTOR, MatchPolicy, TcpPolicy, factor_number, parse_factor, parse_factor_header,
+    parse_match_header, parse_mode_header, parse_tcp_header,
 };
 use mimic_core::proxy::tls::Exclusions;
 use mimic_runtime::config::{ConfigError, Env};
@@ -126,10 +127,13 @@ pub struct Announced {
     pub factor: Option<u32>,
     /// `Mimic-Mock-Tcp` (#608): `None` when absent, `Err` with the value (cut) when invalid.
     pub tcp: Option<Result<TcpPolicy, String>>,
+    /// `Mimic-Mock-Match` (#607): `None` when absent, `Err` with the value (cut) when invalid.
+    pub matching: Option<Result<MatchPolicy, String>>,
 }
 
 impl Announced {
-    /// Reads `Mimic-Mode` and `Mimic-Latency-Factor` of an answer.
+    /// Reads `Mimic-Mode`, `Mimic-Latency-Factor`, `Mimic-Mock-Tcp` and `Mimic-Mock-Match` of an
+    /// answer.
     pub fn from_headers(headers: &reqwest::header::HeaderMap) -> Announced {
         let values = |name: &str| -> Vec<&str> {
             headers
@@ -141,11 +145,14 @@ impl Announced {
         let modes = values("mimic-mode");
         let mode = parse_mode_header(&modes).ok_or_else(|| cut(&modes.join(",")));
         let tcp = values("mimic-mock-tcp");
+        let matching = values("mimic-mock-match");
         Announced {
             mode,
             factor: parse_factor_header(&values("mimic-latency-factor")),
             tcp: (!tcp.is_empty())
                 .then(|| parse_tcp_header(&tcp).ok_or_else(|| cut(&tcp.join(",")))),
+            matching: (!matching.is_empty())
+                .then(|| parse_match_header(&matching).ok_or_else(|| cut(&matching.join(",")))),
         }
     }
 }
@@ -193,10 +200,13 @@ struct Current {
     mode: Mode,
     factor: u32,
     tcp: TcpPolicy,
+    matching: MatchPolicy,
     /// Answers without a valid mode are under way: their warning is written.
     unknown: bool,
     /// Answers in mock with an invalid `Mimic-Mock-Tcp` are under way: their warning is written.
     tcp_unknown: bool,
+    /// Answers with an invalid `Mimic-Mock-Match` are under way: their warning is written.
+    match_unknown: bool,
     /// The last write of the state file failed: its warning is written.
     unsaved: bool,
 }
@@ -242,8 +252,10 @@ impl ModeState {
                 mode: config.mode,
                 factor: config.factor,
                 tcp: config.tcp,
+                matching: MatchPolicy::Strict,
                 unknown: false,
                 tcp_unknown: false,
+                match_unknown: false,
                 unsaved: false,
             }),
             state_file: config.state_file.clone(),
@@ -313,9 +325,10 @@ impl ModeState {
         }
         let (mode, factor) = state.get();
         let tcp = state.tcp();
+        let matching = state.matching();
         state.0.watch.send_replace((mode, tcp));
         state.publish(mode, factor);
-        changed(mode, None, factor, tcp, source);
+        changed(mode, None, factor, tcp, matching, source);
         state
     }
 
@@ -432,6 +445,11 @@ impl ModeState {
         self.current().tcp
     }
 
+    /// The match policy held (spec §8 "Match policy", #607).
+    pub fn matching(&self) -> MatchPolicy {
+        self.current().matching
+    }
+
     /// The latency factor in hundredths.
     pub fn factor(&self) -> u32 {
         self.get().1
@@ -440,6 +458,8 @@ impl ModeState {
     /// Applies the mode of a `200` or `304`. An answer without a valid `Mimic-Mode` keeps
     /// the current one (one warning per streak of them). In mock, a valid `Mimic-Mock-Tcp`
     /// gives the policy; an absent or invalid one keeps it (one warning per streak, #608).
+    /// In every mode, a valid `Mimic-Mock-Match` gives the match policy; an absent or invalid
+    /// one keeps it (one warning per streak, #607).
     pub async fn observe(&self, announced: Announced) {
         let mode = match announced.mode {
             Ok(mode) => mode,
@@ -452,10 +472,10 @@ impl ModeState {
                 return;
             }
         };
-        let (previous, previous_factor, previous_tcp) = {
+        let (previous, previous_factor, previous_tcp, previous_matching) = {
             let mut current = self.current();
             current.unknown = false;
-            (current.mode, current.factor, current.tcp)
+            (current.mode, current.factor, current.tcp, current.matching)
         };
         let factor = announced.factor.unwrap_or(previous_factor);
         let tcp = match announced.tcp {
@@ -477,20 +497,48 @@ impl ModeState {
             }
             _ => previous_tcp,
         };
-        if (mode, factor, tcp) == (previous, previous_factor, previous_tcp) {
+        let matching = match announced.matching {
+            Some(Ok(matching)) => {
+                self.current().match_unknown = false;
+                matching
+            }
+            Some(Err(value)) => {
+                let mut current = self.current();
+                if !std::mem::replace(&mut current.match_unknown, true) {
+                    drop(current);
+                    tracing::warn!(target: "mock", value, "mock match unknown");
+                }
+                previous_matching
+            }
+            None => {
+                self.current().match_unknown = false;
+                previous_matching
+            }
+        };
+        if (mode, factor, tcp, matching)
+            == (previous, previous_factor, previous_tcp, previous_matching)
+        {
             return;
         }
-        // Saved before it is applied, so that a restart never resumes an older mode.
-        self.save(mode, factor, tcp).await;
+        // Saved before it is applied, so that a restart never resumes an older mode. The state
+        // file does not hold the match policy (#607).
+        if (mode, factor, tcp) != (previous, previous_factor, previous_tcp) {
+            self.save(mode, factor, tcp).await;
+        }
         {
             let mut current = self.current();
-            (current.mode, current.factor, current.tcp) = (mode, factor, tcp);
+            (current.mode, current.factor, current.tcp, current.matching) =
+                (mode, factor, tcp, matching);
             if mode != previous {
                 self.0.epoch.fetch_add(1, Ordering::AcqRel);
             }
         }
-        self.0.watch.send_replace((mode, tcp));
-        self.publish(mode, factor);
+        if (mode, tcp) != (previous, previous_tcp) {
+            self.0.watch.send_replace((mode, tcp));
+        }
+        if (mode, factor) != (previous, previous_factor) {
+            self.publish(mode, factor);
+        }
         // Counted when applied, whether or not the state file was written (spec §9).
         if mode != previous {
             self.0
@@ -498,7 +546,7 @@ impl ModeState {
                 .get_or_create(&ToLabel { to: mode.as_str() })
                 .inc();
         }
-        changed(mode, Some(previous), factor, tcp, Source::Pull);
+        changed(mode, Some(previous), factor, tcp, matching, Source::Pull);
     }
 
     /// Writes the state file through a temporary file and a rename. A failure is one warning
@@ -522,13 +570,21 @@ impl ModeState {
     }
 }
 
-fn changed(mode: Mode, previous: Option<Mode>, factor: u32, tcp: TcpPolicy, source: Source) {
+fn changed(
+    mode: Mode,
+    previous: Option<Mode>,
+    factor: u32,
+    tcp: TcpPolicy,
+    matching: MatchPolicy,
+    source: Source,
+) {
     tracing::info!(
         target: "mock",
         mode = mode.as_str(),
         previous = previous.map(Mode::as_str),
         latency_factor = f64::from(factor) / 100.0,
         tcp = tcp.as_str(),
+        r#match = matching.as_str(),
         source = source.as_str(),
         "mode changed"
     );

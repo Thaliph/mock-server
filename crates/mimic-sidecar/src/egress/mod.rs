@@ -4,8 +4,10 @@
 
 mod metrics;
 mod pull;
+mod store;
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -44,10 +46,12 @@ pub struct EgressConfig {
     pub timeout: Duration,
     /// `None` without `MIMIC_CONTROLLER_URL`: nothing is pulled.
     pub target: Option<Target>,
+    /// `<MIMIC_TRUST_DIR>/state/egress.json`. Empty disables persistence (unit tests).
+    pub state_file: PathBuf,
 }
 
 impl EgressConfig {
-    pub fn from_env(env: &Env) -> Result<EgressConfig, ConfigError> {
+    pub fn from_env(env: &Env, trust_dir: &Path) -> Result<EgressConfig, ConfigError> {
         let interval = env.duration_or(INTERVAL_VAR, Duration::from_secs(60))?;
         if !(Duration::from_secs(1)..=Duration::from_secs(3600)).contains(&interval) {
             return Err(ConfigError::invalid(
@@ -61,6 +65,11 @@ impl EgressConfig {
             max_bytes: size(env, MAX_BYTES_VAR, 4 * MIB)?,
             timeout: PULL_TIMEOUT,
             target: Target::from_env(env)?,
+            state_file: if trust_dir.as_os_str().is_empty() {
+                PathBuf::new()
+            } else {
+                trust_dir.join("state").join("egress.json")
+            },
         })
     }
 }
@@ -104,8 +113,8 @@ struct Held {
     bytes: usize,
 }
 
-/// The egress snapshot, shared between the pull client and its readers. Memory only: a
-/// restarted sidecar pulls again.
+/// The egress snapshot, shared between the pull client and its readers. Persisted across sidecar
+/// restarts in `<MIMIC_TRUST_DIR>/state/egress.json` (spec §7.7, #612).
 #[derive(Clone, Default)]
 pub struct Snapshot(Arc<Mutex<Held>>, ModeState);
 
@@ -113,6 +122,36 @@ impl Snapshot {
     /// An empty snapshot of a sidecar in this mode state.
     pub fn new(mode: ModeState) -> Snapshot {
         Snapshot(Arc::default(), mode)
+    }
+
+    /// Restores the saved egress snapshot from `state_file` before listeners bind (SNP-02, SNP-03).
+    /// Missing files stay silent; invalid, oversized or non-regular files log one WARN.
+    pub async fn restore(&self, state_file: &Path, max_bytes: usize, metrics: &EgressMetrics) {
+        if state_file.as_os_str().is_empty() {
+            return;
+        }
+        let path = state_file.to_path_buf();
+        let read = tokio::task::spawn_blocking(move || {
+            store::read(&path, max_bytes).map(|found| {
+                found.map(|(set, bytes, mtime)| {
+                    let endpoints = set.endpoint_count();
+                    (Index::build(set), endpoints, bytes, mtime)
+                })
+            })
+        })
+        .await
+        .unwrap_or_else(|_| Err("read task failed".to_string()));
+        match read {
+            Ok(Some((index, endpoints, bytes, mtime))) => {
+                self.replace(index, None, bytes, mtime);
+                metrics.set_snapshot(endpoints, bytes);
+                tracing::info!(target: "egress", endpoints, bytes, "egress snapshot restored");
+            }
+            Ok(None) => {}
+            Err(reason) => {
+                tracing::warn!(target: "egress", reason, "egress state ignored");
+            }
+        }
     }
 
     /// The mode the pulls update and the summary shows.

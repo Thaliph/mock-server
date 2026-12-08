@@ -9,6 +9,12 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Upgrade notes
 
+- **Match policy `strict` is the new default (#607).** `spec.mock.match` defaults to `strict`. Existing
+  `MimicWorkload` objects without `spec.mock.match` become `strict` at upgrade, so unrecorded request
+  shapes or IDs in `mock` return `599` (`no_match`) instead of `endpoint` or `fallback`. To keep
+  the old behaviour, set `spec.mock.match: lenient` on the `MimicWorkload`. A running pod keeps its
+  old sidecar, which applies `lenient`, until the pod is recreated.
+
 - **Mode `none` is the new default (#439).** A Deployment injected by label with no `MimicWorkload` is now in
   `none`: proxied, nothing recorded, no report shipped, outbound TLS passed through. It was in `discovery`. To
   record it, create a `MimicWorkload` with `spec.mode: discovery`; pods follow within one egress pull interval,
@@ -20,6 +26,16 @@ All notable changes to mimic are documented in this file. The format follows
   explicitly in your manifests.
 
 ### Features
+
+- Opaque TCP policy in `mock` (#608): added `spec.mock.tcp` (`relay` default, or `refuse` to close
+  opaque TCP without connecting) and sidecar startup `MIMIC_MOCK_TCP`; added
+  `mimic_mock_relayed_total{port}`, `Mimic-Relayed`, and `status.mode.relayed` /
+  `status.mode.relayedTruncated`; opaque traffic to a `spec.mock.passthrough` IP entry now counts as
+  `passthrough` instead of `tunnel`.
+- `MimicWorkload` `ModeApplied` condition (#606): added `status.observedGeneration`,
+  `status.mode.readyReplicas`, condition `ModeApplied` (`PodsFollowing`, `PodsNotFollowing`,
+  `PodsWithoutSidecar`, `NoPulls`), printer column `Applied`, and
+  `mimic_status_deployment_reads_total{result}`.
 
 - Autoscaling on the admission contract (#455, M5), with KEDA's Prometheus scaler on `mimic_admission_utilization`.
   Mimic installs neither KEDA nor a `ScaledObject` and its controller gains no RBAC: reviewed examples ship in

@@ -1,6 +1,7 @@
 //! The pull loop (spec §7.7): one pull at a time, every `MIMIC_EGRESS_PULL_INTERVAL`.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mimic_core::Mode;
@@ -72,11 +73,14 @@ pub struct Puller {
     target: Target,
     interval: Duration,
     max_bytes: usize,
+    state_file: PathBuf,
     snapshot: Snapshot,
     metrics: EgressMetrics,
     backoff: Backoff,
     /// A failure streak is under way: its warning is written, a `200` or `304` ends it.
     failing: bool,
+    /// The last write of `state/egress.json` failed: its warning is written.
+    unsaved: bool,
     /// The controller refused `format=2` (it is of F13 or older): the pulls since, which ask
     /// `format=1` until `PROBE_EVERY` of them have passed (spec §7.7, "Pull client").
     format_one_pulls: Option<u32>,
@@ -104,10 +108,12 @@ impl Puller {
             target,
             interval: config.interval,
             max_bytes: config.max_bytes,
+            state_file: config.state_file,
             snapshot,
             metrics,
             backoff: Backoff::default(),
             failing: false,
+            unsaved: false,
             format_one_pulls: None,
         }))
     }
@@ -320,9 +326,9 @@ impl Puller {
         (fetched, announced)
     }
 
-    /// Reads the body of a `200`, at most `max_bytes` of it, and checks it. The buffer is
-    /// freed before the set is returned.
-    async fn read(&self, response: reqwest::Response) -> Fetched {
+    /// Reads the body of a `200`, at most `max_bytes` of it, and checks it. On acceptance, writes
+    /// `<MIMIC_TRUST_DIR>/state/egress.json` before freeing the buffer (`PUL-18`, `SNP-01`).
+    async fn read(&mut self, response: reqwest::Response) -> Fetched {
         let etag = response
             .headers()
             .get(reqwest::header::ETAG)
@@ -338,30 +344,44 @@ impl Puller {
             }
         };
         let bytes = body.len();
+        let path = self.state_file.clone();
         // On a blocking thread: parsing a large set must not stall the proxy's workers.
         let parsed = tokio::task::spawn_blocking(move || {
-            let parsed = std::str::from_utf8(&body)
+            let set = std::str::from_utf8(&body)
                 .map_err(|_| Refusal::Malformed)
-                .and_then(EgressSet::from_json);
+                .and_then(EgressSet::from_json)?;
+            let save_err = super::store::write(&path, &body).err();
             drop(body);
-            parsed.map(|set| {
-                let (authorities, endpoints) = (set.authorities.len(), set.endpoint_count());
-                (Index::build(set), authorities, endpoints)
-            })
+            let (authorities, endpoints) = (set.authorities.len(), set.endpoint_count());
+            Ok::<_, Refusal>((Index::build(set), authorities, endpoints, save_err))
         })
         .await;
         match parsed {
-            Ok(Ok((set, authorities, endpoints))) => Fetched::Set {
-                set,
-                authorities,
-                endpoints,
-                etag,
-                bytes,
-            },
+            Ok(Ok((set, authorities, endpoints, save_err))) => {
+                self.record_save(save_err);
+                Fetched::Set {
+                    set,
+                    authorities,
+                    endpoints,
+                    etag,
+                    bytes,
+                }
+            }
             Ok(Err(refusal)) => {
                 Fetched::Failed(Failure::refused("invalid", None, Some(refusal.reason())))
             }
             Err(e) => Fetched::Failed(Failure::error(None, Some(e.to_string()), None)),
+        }
+    }
+
+    fn record_save(&mut self, save_err: Option<String>) {
+        match save_err {
+            None => self.unsaved = false,
+            Some(reason) => {
+                if !std::mem::replace(&mut self.unsaved, true) {
+                    tracing::warn!(target: "egress", reason, "egress state not saved");
+                }
+            }
         }
     }
 }

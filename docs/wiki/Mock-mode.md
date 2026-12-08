@@ -87,11 +87,16 @@ kubectl -n demo patch mimicworkload front --type merge -p '{"spec":{"mode":"disc
 - **The switch is live.** Pods pick the mode up from the sidecar's next egress pull (`MIMIC_EGRESS_PULL_INTERVAL`,
   60 s by default): within one interval a pod answers from its snapshot, and back in discovery it records again.
   No pod is restarted. Connections that are open at the switch follow the rules below.
-- **Convergence.** `kubectl -n demo get mimicworkload front` prints `Mode` and `Mode pods`. `status.mode` says how many
-  pods follow the effective mode (`pods`) and how many still carry the other one (`otherPods`). A load test can
-  start when `otherPods` is `0` and `pods` equals the ready replicas. To wait for it from a shell (the
-  [Quick start](Quick-start) app, `front` with 1 replica; it takes up to one pull interval, and gives up after
-  3 minutes):
+- **Convergence and `ModeApplied`.** `kubectl -n demo get mimicworkload front` prints `Mode`,
+  `Mode pods` and `Applied`. `status.observedGeneration` tracks the last spec generation that the
+  status pass read. `status.mode.readyReplicas` shows the ready replicas of the Deployment, `pods`
+  shows how many follow the effective mode, and `otherPods` shows how many still carry another mode.
+  Condition `ModeApplied` is `True` (`PodsFollowing`) when `pods` equals `readyReplicas` and
+  `otherPods` is `0`. Otherwise it is `False` with `PodsNotFollowing` (some pods still pull the old
+  mode), `PodsWithoutSidecar` (fewer sidecar pods than `readyReplicas`), or `NoPulls` (zero pods
+  pulled within `MIMIC_STATUS_POD_WINDOW`). A load test can start when `ModeApplied` is `True`. To
+  wait for it from a shell (the [Quick start](Quick-start) app, `front` with 1 replica; it takes up
+  to one pull interval, and gives up after 3 minutes):
 
   ```bash
   kubectl -n demo patch mimicworkload front --type merge -p '{"spec":{"mode":"mock"}}'
@@ -127,6 +132,25 @@ The sidecar answers from the **egress snapshot** of its own Deployment, and from
 4. **Miss.** No authority, endpoint or matching status: `599` with `x-mimic-miss: 1` and an empty body, at once.
    The destination is still not called. Each distinct miss is logged once per mock period (WARN `mock miss`, the
    path without its query).
+
+## Match policy
+
+`spec.mock.match` sets how strictly the sidecar matches a request in `mock`. It has two values:
+
+- **`strict`** (the default). The sidecar answers only on an `exact` match. An `endpoint` or `fallback`
+  tier is a miss: the sidecar answers `599` with `x-mimic-miss: 1`, logs `mock_miss: no_match` on the
+  access line, increments `mimic_mock_miss_total{reason="no_match"}`, and logs a deduplicated WARN
+  `mock miss` (`reason: no_match`).
+- **`lenient`**. The sidecar tries `exact`, then `endpoint`, then `fallback`.
+
+Changing `spec.mock.match` takes effect at the next egress pull (`MIMIC_EGRESS_PULL_INTERVAL`), with no
+pod restart. When several `MimicWorkload`s name one Deployment, `strict` wins over `lenient`.
+
+Limits (§11.1):
+
+- Existing `MimicWorkload`s without `spec.mock.match` become `strict` after upgrade.
+- A running pod keeps its old sidecar (which applies `lenient`) until the pod is recreated.
+- If a sidecar misses a pull, it keeps its last `spec.mock.match` policy until the next pull succeeds.
 
 ### gRPC calls
 
@@ -171,6 +195,31 @@ behind it: [Egress aggregation](Egress-aggregation) shows what has been recorded
 Nothing is connected for an HTTP or TLS connection: the sidecar waits for the first bytes to tell them apart.
 A server-first protocol that sends nothing within 1 s is connected to, as in discovery.
 
+## Opaque TCP
+
+`spec.mock.tcp` sets how the sidecar handles non-HTTP TCP connections in `mock`. It has two values:
+
+- **`relay`** (the default). The sidecar connects and relays opaque TCP tunnels as in discovery.
+  Each relayed destination (`<ip>:<port>`) is counted in `mimic_mock_relayed_total{port}`, logged
+  once per mode period as INFO `tcp relayed in mock`, and sent to the controller in `Mimic-Relayed`.
+- **`refuse`**. The sidecar closes `tcp` connections at once without connecting, and closes
+  `silent` connections if the client sends non-HTTP bytes, closes, or stalls. Each close logs
+  `result: mock_closed` and INFO `tcp refused in mock`, and counts in
+  `mimic_mock_connections_total{decision="closed"}`.
+
+To allow one opaque destination while `spec.mock.tcp` is `refuse`, add its IP entry to
+`spec.mock.passthrough`: the sidecar handles it as `passthrough` instead of `tunnel`.
+
+`status.mode.relayed` lists up to 8 relayed destinations from the active pods in `mock`;
+`status.mode.relayedTruncated` is `true` when more than 8 destinations exist.
+
+Limits (§11.1):
+
+- A `silent` connection that later sends HTTP still makes one TCP handshake with the destination
+  under `relay`.
+- `spec.mock.tcp: refuse` closes existing relayed tunnels within 1 s; switching back to `relay`
+  applies to new connections.
+
 ## Switching on open connections
 
 - **To mock.** A request read after the switch is answered by mock, never forwarded. The destination connection
@@ -197,8 +246,11 @@ A server-first protocol that sends nothing within 1 s is connected to, as in dis
 | Where | Setting | Default | Meaning |
 |---|---|---|---|
 | `MimicWorkload` | `spec.mode` | `none` | `none`, `discovery` or `mock`. Leave `mock` for `discovery` or `none` and mocked connections close once their answers are sent. A pod in `none` records nothing, so a deployment must be in `discovery` first to have recordings to mock. |
+| `MimicWorkload` | `spec.mock.match` | `strict` | `strict` (only `exact` matches; others get `599` `no_match`) or `lenient` (tries `exact`, `endpoint`, `fallback`). |
 | `MimicWorkload` | `spec.mock.latencyFactor` | `1` | Multiplies the recorded latency (0 to 100). |
 | `MimicWorkload` | `spec.mock.passthrough` | empty | Destinations that stay real in mock. |
+| `MimicWorkload` | `spec.mock.tcp` | `relay` | `relay` (allow opaque TCP tunnels and report them in `status.mode.relayed`) or `refuse` (close opaque TCP without connecting). |
+| Sidecar | `MIMIC_MOCK_TCP` | `relay` | Startup opaque TCP policy before the first egress pull (`relay` or `refuse`). |
 | Sidecar | `MIMIC_MOCK_MAX_PENDING` | `1024` | Pending mocked answers; more get `599` with reason `overload`. |
 | Controller | `MIMIC_STATUS_POD_WINDOW` | `5m` | How recent a pod's last pull must be to count in `Mode pods`. |
 

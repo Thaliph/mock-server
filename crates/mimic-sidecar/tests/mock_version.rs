@@ -1,5 +1,5 @@
 //! MAV-01 (`mock_set` access log field) and MAV-02 (`mimic_mock_set_info{etag}` gauge): spec
-//! §4.1, §9, §12.NN (#610).
+//! §4.1, §9, §12.40 (#610).
 
 mod common;
 
@@ -302,6 +302,7 @@ async fn mav_01_access_line_carries_lookup_time_mock_set_and_omits_pre_lookup_or
         mode: Ok(Mode::Discovery),
         factor: Some(100),
         tcp: Some(Ok(mimic_core::mock::TcpPolicy::Relay)),
+        matching: None,
     })
     .await;
     let rep = send_http1(
@@ -462,6 +463,7 @@ async fn mav_02_mock_set_info_tracks_active_etag_with_at_most_one_series_per_pod
                 token_file: token_path,
                 workload: "pay".to_string(),
             }),
+            state_file: Default::default(),
         },
         egress_metrics,
         snapshot,
