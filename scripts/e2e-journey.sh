@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Clean-cluster SRE journey e2e (spec §12.NN JRN-01..JRN-05, #616).
+# Clean-cluster SRE journey e2e (spec §12.42 JRN-01..JRN-05, #616).
 # Usage: CLUSTER=<name> [KEEP_CLUSTER=0|1] [SKIP_BUILD=0|1] [JOURNEY_TIMINGS_OUT=<path>] scripts/e2e-journey.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."

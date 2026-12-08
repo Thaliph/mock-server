@@ -8012,7 +8012,7 @@ The spec text is §7, §7.3, §7.4, §7.5, §7.7, §10.2 and §11.1. Levels are 
 | MAP-05 | **E** (`helm template`, `scripts/check-chart.sh`). The `MimicWorkload` CRD accepts `spec.mock.asset` (string, exact length 64, pattern `^[0-9a-f]{64}$`) and `status.mock.{asset, assetAvailable}` (`string`, `boolean`), and `deploy/helm/golden/default.yaml` matches. |
 | MAP-06 | **U** (`push_config`) and **I** (controller binary). `MIMIC_STORE_TTL` below three times `MIMIC_STATUS_INTERVAL` exits `2` before listening (FND-01) with a message that names both variables and repeats no value; exactly three times is valid. `MIMIC_STORE_TTL=20s` with the default interval exits `2`. The chart and e2e defaults (`30d`, `30s`) stay valid. |
 
-### 12.NN JRN — Clean-cluster SRE journey (#616)
+### 12.42 JRN — Clean-cluster SRE journey (#616)
 
 Levels: **E** kind e2e in `scripts/e2e-journey.sh`, **C** CI pipeline (`ci.yml`, `scripts/ci_plan.py`).
 
