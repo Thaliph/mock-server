@@ -34,11 +34,14 @@ const MAX_LOGGED: usize = 1024;
 /// The most builds that run at once on a replica.
 const MAX_BUILDS: usize = 2;
 
+const MISSING_ASSET: &str = "missing-asset";
+const UNREADABLE_ASSET: &str = "unreadable-asset";
 const UNREADABLE: Refusal = refusal(StatusCode::INTERNAL_SERVER_ERROR, "error");
 const EGRESS_LIMIT: Refusal = refusal(StatusCode::INSUFFICIENT_STORAGE, "egress_limit");
 
 /// The `egress limit reached` warnings already written: one per namespace, deployment and
-/// reason for the life of the process.
+/// reason for the life of the process. The pinned-asset errors end their streak, see
+/// [`Logged::pinned_answered`].
 #[derive(Clone, Default)]
 pub struct Logged(Arc<Mutex<BTreeSet<LoggedKey>>>);
 
@@ -51,6 +54,16 @@ impl Logged {
             seen.clear();
         }
         seen.insert((namespace.to_string(), deployment.to_string(), reason))
+    }
+
+    /// Ends the streak of a pinned asset that could not be answered: the next failure logs again.
+    fn pinned_answered(&self, namespace: &str, deployment: &str) {
+        let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if !seen.is_empty() {
+            for reason in [MISSING_ASSET, UNREADABLE_ASSET] {
+                seen.remove(&(namespace.to_string(), deployment.to_string(), reason));
+            }
+        }
     }
 }
 
@@ -332,6 +345,16 @@ impl Cache {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         running
+    }
+
+    /// Tests: pulls that wait for a build of another pull.
+    #[cfg(test)]
+    pub fn waiting(&self) -> usize {
+        self.lock()
+            .flights
+            .values()
+            .map(|tx| tx.receiver_count().saturating_sub(1))
+            .sum()
     }
 
     /// Tests: builds in their blocking part now.
@@ -713,7 +736,7 @@ impl Job {
                 Err(self.too_large(namespace, deployment, size, "projection"))
             }
             Err(_) => {
-                if self.logged.first(namespace, deployment, "missing-asset") {
+                if self.logged.first(namespace, deployment, UNREADABLE_ASSET) {
                     tracing::error!(
                         namespace,
                         deployment,
@@ -907,7 +930,7 @@ impl SidecarApi {
             if !exists {
                 if self
                     .egress_logged
-                    .first(namespace, deployment, "missing-asset")
+                    .first(namespace, deployment, MISSING_ASSET)
                 {
                     tracing::error!(
                         namespace,
@@ -925,6 +948,7 @@ impl SidecarApi {
                 .await
                 .map_err(|denied| refuse(denied, caller))?;
             if let Some(projection) = cached {
+                self.egress_logged.pinned_answered(namespace, deployment);
                 caller.bytes = Some(projection.body.len());
                 return Ok(Answered::Set(projection));
             }

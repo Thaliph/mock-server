@@ -2297,8 +2297,10 @@ async fn map_04_status_mock_reflects_availability_clears_when_unpinned_and_warns
         mocks.last().unwrap().2,
         Some(json!({ "asset": d1, "assetAvailable": true }))
     );
+    // One WARN per streak: later passes with the same conflict write none.
+    s.reconciler.tick(now + 500).await;
     let raw = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
-    assert!(raw.contains("mock asset conflict"));
+    assert_eq!(raw.matches("mock asset conflict").count(), 1);
 
     // Resolve conflict and delete d1 from Valkey -> assetAvailable flips false.
     s.reconciler
@@ -2322,6 +2324,25 @@ async fn map_04_status_mock_reflects_availability_clears_when_unpinned_and_warns
         mocks.last().unwrap().2,
         Some(json!({ "asset": d1, "assetAvailable": false }))
     );
+    let raw = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(raw.matches("mock asset conflict").count(), 1);
+
+    // A new conflict starts a new streak and logs again.
+    s.reconciler.cache.set_mock(
+        &ns,
+        "w2",
+        MockSettings {
+            mock: true,
+            asset: Some(d2.clone()),
+            ..MockSettings::default()
+        },
+    );
+    s.reconciler.tick(now + 1500).await;
+    let raw = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(raw.matches("mock asset conflict").count(), 2);
+    s.reconciler
+        .cache
+        .set_mock(&ns, "w2", MockSettings::default());
 
     // Unpinning passes None so SSA clears status.mock.
     s.reconciler.cache.set_mock(

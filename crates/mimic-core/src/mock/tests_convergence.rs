@@ -96,8 +96,8 @@ fn mav_03_sets_status_collects_in_window_deduped_sorted_and_capped() {
     let s = pulls(&[
         ("a", "2-zeta"),
         ("b", "\"2-alpha\""),
-        ("c", "2-gamma"),
-        ("d", "2-gamma"),
+        ("c", "2-eta"),
+        ("d", "2-beta"),
         ("e", "2-beta"),
         ("f", "2-delta"),
         ("old", "2-old"),
@@ -113,7 +113,7 @@ fn mav_03_sets_status_collects_in_window_deduped_sorted_and_capped() {
                 "2-alpha".into(),
                 "2-beta".into(),
                 "2-delta".into(),
-                "2-gamma".into(),
+                "2-eta".into(),
             ],
             unreadable: 0,
         }
