@@ -456,3 +456,58 @@ fn grp_10_the_field_budget_does_not_depend_on_the_wire_order() {
 fn grp_10_the_fuzz_input_of_682_is_a_fixed_point() {
     assert_fixed_point(include_bytes!("../../../fuzz/seeds/grpc/budget_order"));
 }
+
+#[test]
+fn grp_10_decoded_fields_keep_their_wire_order() {
+    // Nested payloads take the budget in field-number order; the fields stay in wire order.
+    let bytes = [len(3, &var(1, 1)), var(2, 1), len(1, b"x"), var(2, 2)].concat();
+    let fields = Message::decode(&bytes).expect("decodes").fields;
+    let read: Vec<(u32, Value)> = fields.into_iter().map(|f| (f.number, f.value)).collect();
+    let inner = Message {
+        fields: vec![Field {
+            number: 1,
+            value: Value::Varint(1),
+        }],
+    };
+    assert_eq!(
+        read,
+        [
+            (3, Value::Message(inner)),
+            (2, Value::Varint(1)),
+            (1, Value::Str("x".into())),
+            (2, Value::Varint(2)),
+        ]
+    );
+}
+
+#[test]
+fn grp_10_the_budget_goes_to_repeated_payloads_in_wire_order() {
+    // 4094 direct fields leave a budget of 2: the first field 1 takes it, the second does not fit.
+    let pair = [var(1, 0), var(1, 0)].concat();
+    let bytes = [
+        var(2, 0).repeat(MAX_FIELDS - 4),
+        len(1, &pair),
+        len(1, &pair),
+    ]
+    .concat();
+    let values: Vec<Value> = Message::decode(&bytes)
+        .expect("decodes")
+        .fields
+        .into_iter()
+        .filter(|f| f.number == 1)
+        .map(|f| f.value)
+        .collect();
+    let message = Message {
+        fields: vec![
+            Field {
+                number: 1,
+                value: Value::Varint(0),
+            };
+            2
+        ],
+    };
+    assert_eq!(
+        values,
+        [Value::Message(message), Value::Str("\u{8}\0\u{8}\0".into())]
+    );
+}
