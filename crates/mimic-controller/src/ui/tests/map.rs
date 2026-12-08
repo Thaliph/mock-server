@@ -244,6 +244,7 @@ async fn exp_23_only_the_first_deployments_by_name_are_read() {
         hook: None,
         resources: ResourceCache::new(),
         mesh: None,
+        max_egress: DEFAULT_MAX_EGRESS,
         map_limits: MapLimits::default(),
     };
     let (summaries, _) = store.list().await.expect("lists");
@@ -520,6 +521,7 @@ async fn exp_23_map_source_warns_once_on_non_unavailable_read_error() {
         hook: None,
         resources: ResourceCache::new(),
         mesh: None,
+        max_egress: DEFAULT_MAX_EGRESS,
         map_limits: MapLimits::default(),
     };
     let down = map_source(

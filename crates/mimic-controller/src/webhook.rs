@@ -1170,6 +1170,7 @@ pub(crate) mod tests {
             passthrough: passthrough.iter().map(|p| p.to_string()).collect(),
             tcp: crate::workloads::TcpPolicy::Relay,
             matching: mimic_core::mock::MatchPolicy::Strict,
+            asset: None,
         };
         cache.set_mock("shop", "w2", mock(50, &["db.test", "a.test"]));
         cache.set_mock("shop", "w3", mock(300, &["not-mine.test"]));

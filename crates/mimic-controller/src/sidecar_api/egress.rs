@@ -18,7 +18,7 @@ use axum::http::HeaderName;
 use axum::http::HeaderValue;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use mimic_core::discovery::egress::{EgressSet, composite_hex, etag, matches_etag, normalize_etag};
-use mimic_core::mock::Relayed;
+use mimic_core::mock::{Relayed, missing_asset_etag};
 use prometheus_client::metrics::gauge::Gauge;
 use tokio::sync::{Semaphore, watch};
 
@@ -110,15 +110,16 @@ impl AsRef<[u8]> for Sent {
     }
 }
 
-type Served = Result<Arc<Projection>, Denied>;
+type Served = Result<Option<Arc<Projection>>, Denied>;
 type Slot = Option<Served>;
 /// Namespace, deployment, format.
 type EntryKey = (String, String, u32);
-/// Namespace, deployment, format and the digest `:meta` gave (`None`: stale).
-type FlightKey = (String, String, u32, Option<String>);
+/// Namespace, deployment, format, digest (`None`: stale) and whether the digest names a pinned asset.
+type FlightKey = (String, String, u32, Option<String>, bool);
 
 struct Entry {
     digest: String,
+    pinned: bool,
     projection: Arc<Projection>,
     /// When it was last served, in ticks of the cache.
     served: u64,
@@ -225,13 +226,21 @@ impl Cache {
     /// The cached projection of `digest`, a build to wait for, or the lead of a new one. The
     /// cache is read under the lock that guards the flights, and a build caches before it
     /// leaves them: a pull never starts a build that has just ended.
-    fn join(&self, namespace: &str, deployment: &str, format: u32, digest: Option<&str>) -> Joined {
+    fn join(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        format: u32,
+        digest: Option<&str>,
+        pinned: bool,
+    ) -> Joined {
         let mut state = self.lock();
         let key = (
             namespace.to_string(),
             deployment.to_string(),
             format,
             digest.map(str::to_string),
+            pinned,
         );
         if let Some(tx) = state.flights.get(&key) {
             return Joined::Wait(tx.subscribe());
@@ -241,6 +250,7 @@ impl Cache {
             let tick = state.tick;
             let entry_key = (key.0.clone(), key.1.clone(), format);
             if let Some(entry) = state.entries.get_mut(&entry_key)
+                && entry.pinned == pinned
                 && entry.digest == digest
             {
                 entry.served = tick;
@@ -269,6 +279,7 @@ impl Cache {
         deployment: &str,
         format: u32,
         hex: &str,
+        pinned: bool,
         body: Vec<u8>,
     ) -> Option<Arc<Projection>> {
         let size = body.len() as u64;
@@ -297,6 +308,7 @@ impl Cache {
             key,
             Entry {
                 digest: hex.to_string(),
+                pinned,
                 projection: projection.clone(),
                 served,
             },
@@ -341,6 +353,17 @@ enum Answered {
     NotModified(String),
     /// `200`: the projection, which carries its `ETag`.
     Set(Arc<Projection>),
+    /// `200` fail-closed empty set when a pinned asset is missing or unreadable (#611).
+    Missing { etag: String, body: Vec<u8> },
+}
+
+fn missing_set(format: u32, digest: &str) -> (String, Vec<u8>) {
+    let body = serde_json::to_vec(&EgressSet {
+        authorities: Default::default(),
+        format,
+    })
+    .unwrap_or_default();
+    (missing_asset_etag(format, digest), body)
 }
 
 /// What building a projection gives.
@@ -547,7 +570,7 @@ impl Job {
             #[cfg(test)]
             let _running = cache.gate();
             match project(bytes, grpc, format, max) {
-                Built::Set(hex, body) => Ok(cache.admit(&ns, &dep, format, &hex, body)),
+                Built::Set(hex, body) => Ok(cache.admit(&ns, &dep, format, &hex, false, body)),
                 other => Err(other),
             }
         })
@@ -569,7 +592,9 @@ impl Job {
                 self.metrics
                     .egress_build_duration
                     .observe(started.elapsed().as_secs_f64());
-                projection.ok_or(denied(UNAVAILABLE, "egress budget spent"))
+                projection
+                    .map(Some)
+                    .ok_or(denied(UNAVAILABLE, "egress budget spent"))
             }
             Err(Built::TooLarge(size)) => {
                 Err(self.too_large(namespace, deployment, size, "projection"))
@@ -583,6 +608,120 @@ impl Job {
                     "stored report unreadable"
                 );
                 Err(UNREADABLE.into())
+            }
+        }
+    }
+
+    /// Reads and verifies a pinned asset on a blocking thread, converting to `format=1` if
+    /// requested (#611). Returns `Ok(None)` when the asset is missing or corrupt (fail-closed)
+    /// rather than caching an empty set under the digest key.
+    async fn build_pinned(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        format: u32,
+        digest: &str,
+    ) -> Served {
+        let _permit = self
+            .cache
+            .builds
+            .acquire()
+            .await
+            .map_err(|_| denied(UNAVAILABLE, "egress builds closed"))?;
+        let started = Instant::now();
+        let stored = self
+            .store
+            .asset_len(namespace, deployment, digest)
+            .await
+            .map_err(read_denied)?;
+        let share = stored.saturating_add(self.max_egress as u64);
+        if share > self.budget.capacity() {
+            let stored = usize::try_from(stored).unwrap_or(usize::MAX);
+            return Err(self.too_large(namespace, deployment, stored, "stored"));
+        }
+        let reservation = self
+            .budget
+            .reserve(share)
+            .ok_or(denied(UNAVAILABLE, "body budget spent"))?;
+        let Some(bytes) = self
+            .store
+            .read_asset_raw(namespace, deployment, digest)
+            .await
+            .map_err(read_denied)?
+        else {
+            return Ok(None);
+        };
+        let max = self.max_egress;
+        let cache = self.cache.clone();
+        let (ns, dep, dig) = (
+            namespace.to_string(),
+            deployment.to_string(),
+            digest.to_string(),
+        );
+        let built = tokio::task::spawn_blocking(move || {
+            let _share = reservation;
+            #[cfg(test)]
+            let _running = cache.gate();
+            if sha256_hex(&bytes) != dig {
+                return Err(Built::Unreadable);
+            }
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return Err(Built::Unreadable);
+            };
+            let Ok(set) = EgressSet::from_json(text) else {
+                return Err(Built::Unreadable);
+            };
+            let body = if format == 1 {
+                let Some(json) = set
+                    .as_format(1)
+                    .to_json_capped(max)
+                    .map_err(|_| Built::Unreadable)?
+                else {
+                    return Err(Built::TooLarge(max.saturating_add(1)));
+                };
+                json
+            } else {
+                if bytes.len() > max {
+                    return Err(Built::TooLarge(bytes.len()));
+                }
+                bytes
+            };
+            Ok(cache.admit(&ns, &dep, format, &dig, true, body))
+        })
+        .await
+        .map_err(|e| {
+            denied(
+                UNAVAILABLE,
+                if e.is_panic() {
+                    "egress task panicked"
+                } else {
+                    "egress task cancelled"
+                },
+            )
+        })?;
+        match built {
+            Ok(projection) => {
+                self.count_build("ok");
+                self.metrics
+                    .egress_build_duration
+                    .observe(started.elapsed().as_secs_f64());
+                projection
+                    .map(Some)
+                    .ok_or(denied(UNAVAILABLE, "egress budget spent"))
+            }
+            Err(Built::TooLarge(size)) => {
+                Err(self.too_large(namespace, deployment, size, "projection"))
+            }
+            Err(_) => {
+                if self.logged.first(namespace, deployment, "missing-asset") {
+                    tracing::error!(
+                        namespace,
+                        deployment,
+                        asset = digest,
+                        "pinned mock asset unreadable"
+                    );
+                }
+                Ok(None)
             }
         }
     }
@@ -624,7 +763,7 @@ impl SidecarApi {
             .authorize_and_answer(deployment, headers, query, peer, &mut caller)
             .await;
         let result = match &outcome {
-            Ok(Answered::Set(_)) => "ok",
+            Ok(Answered::Set(_) | Answered::Missing { .. }) => "ok",
             Ok(Answered::NotModified(_)) => "not_modified",
             Err(refusal) => refusal.result,
         };
@@ -633,6 +772,9 @@ impl SidecarApi {
         let mode = match &outcome {
             Ok(Answered::Set(projection)) => {
                 Some(self.pulled(&caller, headers, normalize_etag(&projection.etag)))
+            }
+            Ok(Answered::Missing { etag, .. }) => {
+                Some(self.pulled(&caller, headers, normalize_etag(etag)))
             }
             Ok(Answered::NotModified(etag)) => {
                 Some(self.pulled(&caller, headers, normalize_etag(etag)))
@@ -648,6 +790,17 @@ impl SidecarApi {
                         (CACHE_CONTROL, HeaderValue::from_static("no-store")),
                     ],
                     Body::from(Bytes::from_owner(Sent(projection))),
+                )
+                    .into_response();
+                with_etag(response, &etag)
+            }
+            Ok(Answered::Missing { etag, body }) => {
+                let response = (
+                    [
+                        (CONTENT_TYPE, HeaderValue::from_static("application/json")),
+                        (CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                    ],
+                    Body::from(body),
                 )
                     .into_response();
                 with_etag(response, &etag)
@@ -731,6 +884,55 @@ impl SidecarApi {
         };
 
         let namespace = identity.namespace.as_str();
+        let effective = self.workloads.effective(namespace, deployment);
+        if let Some(digest) = effective.asset.as_deref() {
+            let exists = self
+                .store
+                .asset_exists(namespace, deployment, digest)
+                .await
+                .map_err(|e| refuse(read_denied(e), caller))?;
+            let expected_etag = if exists {
+                etag(format, digest)
+            } else {
+                missing_asset_etag(format, digest)
+            };
+            let mut held = headers
+                .get_all(IF_NONE_MATCH)
+                .iter()
+                .filter_map(|v| v.to_str().ok());
+            if held.any(|h| matches_etag(h, &expected_etag)) {
+                caller.bytes = Some(0);
+                return Ok(Answered::NotModified(expected_etag));
+            }
+            if !exists {
+                if self
+                    .egress_logged
+                    .first(namespace, deployment, "missing-asset")
+                {
+                    tracing::error!(
+                        namespace,
+                        deployment,
+                        asset = digest,
+                        "pinned mock asset missing"
+                    );
+                }
+                let (etag, body) = missing_set(format, digest);
+                caller.bytes = Some(body.len());
+                return Ok(Answered::Missing { etag, body });
+            }
+            let cached = self
+                .pinned_projection(namespace, deployment, format, digest)
+                .await
+                .map_err(|denied| refuse(denied, caller))?;
+            if let Some(projection) = cached {
+                caller.bytes = Some(projection.body.len());
+                return Ok(Answered::Set(projection));
+            }
+            let (etag, body) = missing_set(format, digest);
+            caller.bytes = Some(body.len());
+            return Ok(Answered::Missing { etag, body });
+        }
+
         // `:outbound` is read only when the digest cannot answer.
         let digest = self
             .store
@@ -761,12 +963,57 @@ impl SidecarApi {
                 return Ok(Answered::NotModified(current));
             }
         }
-        let projection = self
+        let Some(projection) = self
             .projection(namespace, deployment, format, digest.as_deref())
             .await
-            .map_err(|denied| refuse(denied, caller))?;
+            .map_err(|denied| refuse(denied, caller))?
+        else {
+            return Err(refuse(UNREADABLE.into(), caller));
+        };
         caller.bytes = Some(projection.body.len());
         Ok(Answered::Set(projection))
+    }
+
+    async fn pinned_projection(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        format: u32,
+        digest: &str,
+    ) -> Served {
+        let mut rx = match self
+            .egress
+            .join(namespace, deployment, format, Some(digest), true)
+        {
+            Joined::Cached(projection) => return Ok(Some(projection)),
+            Joined::Wait(rx) => rx,
+            Joined::Lead(rx, flight) => {
+                let job = Job {
+                    store: self.store.clone(),
+                    budget: self.budget.clone(),
+                    cache: self.egress.clone(),
+                    metrics: self.metrics.clone(),
+                    logged: self.egress_logged.clone(),
+                    max_egress: self.max_egress,
+                };
+                let (ns, dep, dig) = (
+                    namespace.to_string(),
+                    deployment.to_string(),
+                    digest.to_string(),
+                );
+                tokio::spawn(async move {
+                    let served = job.build_pinned(&ns, &dep, format, &dig).await;
+                    flight.finish(served);
+                });
+                rx
+            }
+        };
+        match rx.wait_for(Option::is_some).await {
+            Ok(slot) => slot
+                .clone()
+                .unwrap_or(Err(denied(UNAVAILABLE, "egress build lost"))),
+            Err(_) => Err(denied(UNAVAILABLE, "egress build lost")),
+        }
     }
 
     /// The projection for a digest: from the cache, from the build that is running, or from a
@@ -778,8 +1025,11 @@ impl SidecarApi {
         format: u32,
         digest: Option<&str>,
     ) -> Served {
-        let mut rx = match self.egress.join(namespace, deployment, format, digest) {
-            Joined::Cached(projection) => return Ok(projection),
+        let mut rx = match self
+            .egress
+            .join(namespace, deployment, format, digest, false)
+        {
+            Joined::Cached(projection) => return Ok(Some(projection)),
             Joined::Wait(rx) => rx,
             Joined::Lead(rx, flight) => {
                 let job = Job {
@@ -817,17 +1067,17 @@ mod tests {
     #[test]
     fn pul_09_an_old_flight_that_drops_leaves_the_newer_one_of_its_key() {
         let cache = Cache::new(1 << 20, &ApiMetrics::register(&mut Registry::default()));
-        let Joined::Lead(_rx, old) = cache.join("shop", "pay", 1, None) else {
+        let Joined::Lead(_rx, old) = cache.join("shop", "pay", 1, None, false) else {
             panic!("the first pull leads");
         };
         // The old build failed and left the table; a new pull starts a build of the same key.
         cache.lock().flights.remove(&old.key);
-        let Joined::Lead(_rx, _new) = cache.join("shop", "pay", 1, None) else {
+        let Joined::Lead(_rx, _new) = cache.join("shop", "pay", 1, None, false) else {
             panic!("a new build starts");
         };
         drop(old);
         assert!(
-            matches!(cache.join("shop", "pay", 1, None), Joined::Wait(_)),
+            matches!(cache.join("shop", "pay", 1, None, false), Joined::Wait(_)),
             "the old guard removed the newer flight: a duplicate build would start"
         );
     }
@@ -852,6 +1102,8 @@ mod tests {
                     passthrough: Vec::new(),
                     tcp: TcpPolicy::Relay,
                     matching: policy,
+                    asset: None,
+                    asset_conflict: false,
                 };
                 for status in [StatusCode::OK, StatusCode::NOT_MODIFIED] {
                     let response = with_mode(status.into_response(), &effective);

@@ -16,6 +16,7 @@ use mimic_core::discovery::redact::Redactor;
 use mimic_core::discovery::report::{Direction, Limits, Report};
 use mimic_core::discovery::status::Meta as StatusMeta;
 use mimic_core::discovery::store::{Kind, Refusal, drop_expired, merge_bounded_json};
+use mimic_core::mock::valid_asset_digest;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::histogram::Histogram;
@@ -205,6 +206,29 @@ redis.call('PEXPIRE', KEYS[6], ttl)
 return 1
 ";
 
+/// Pins an immutable format-2 egress snapshot in Valkey under `:asset:<sha256>` and `:assets`
+/// with `MIMIC_STORE_TTL` (#611). `ARGV[6..]` holds stale digests removed before checking the cap.
+/// `sync_assets` slides both expiries out to `MIMIC_STORE_TTL` on each pass while pinned.
+const PIN_ASSET: &str = r"
+for i = 6, #ARGV do
+  redis.call('ZREM', KEYS[1], ARGV[i])
+end
+local ttl = tonumber(ARGV[5])
+if redis.call('EXISTS', KEYS[2]) == 1 and redis.call('ZSCORE', KEYS[1], ARGV[3]) then
+  return 0
+end
+if not redis.call('ZSCORE', KEYS[1], ARGV[3]) and redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[1]) then
+  return -1
+end
+redis.call('SET', KEYS[2], ARGV[4], 'PX', ttl)
+local idx_pttl = redis.call('PTTL', KEYS[1])
+redis.call('ZADD', KEYS[1], ARGV[2], ARGV[3])
+if idx_pttl ~= -1 then
+  redis.call('PEXPIRE', KEYS[1], ttl)
+end
+return 1
+";
+
 /// A namespace, deployment or pod name that is not DNS-1123, or a session or sequence that
 /// is out of range.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,6 +268,8 @@ pub struct Keys {
     pub relayed: String,
     /// The normalised unquoted `ETag` of each pod's last egress pull (#610).
     pub sets: String,
+    /// Sorted set of live pinned mock asset digests for the deployment (#611).
+    pub assets: String,
     pub seq: String,
     /// Open discovery push sessions of this deployment (spec §7.3, #615).
     pub sessions: String,
@@ -256,6 +282,12 @@ pub struct Keys {
 }
 
 impl Keys {
+    /// Key holding the canonical format-2 `EgressSet` JSON for `digest` (#611).
+    pub fn asset(&self, digest: &str) -> String {
+        let base = self.meta.strip_suffix(":meta").unwrap_or(&self.meta);
+        format!("{base}:asset:{digest}")
+    }
+
     /// A temporary key of one write attempt (same hash tag as the other keys of the deployment).
     fn staged(&self, id: u128, part: &str) -> String {
         let base = self.meta.strip_suffix(":meta").unwrap_or(&self.meta);
@@ -277,6 +309,7 @@ pub fn keys(namespace: &str, deployment: &str) -> Result<Keys, NameError> {
         pulls: format!("{base}:pulls"),
         relayed: format!("{base}:relayed"),
         sets: format!("{base}:sets"),
+        assets: format!("{base}:assets"),
         seq: format!("{base}:seq"),
         sessions: format!("{base}:sessions"),
         ns_index: format!("mimic:v1:ns:{namespace}"),
@@ -390,6 +423,28 @@ pub struct StoreConfig {
     pub limits: Limits,
     /// `MIMIC_STORE_MAX_DEPLOYMENTS`, per namespace.
     pub max_deployments: usize,
+    /// `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT`, per deployment (#611).
+    pub max_assets: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinOutcome {
+    Created,
+    Exists,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinError {
+    Name,
+    Cap,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetSummary {
+    pub digest: String,
+    pub pinned_at_ms: u64,
+    pub bytes: u64,
 }
 
 type Labels = Vec<(String, String)>;
@@ -892,7 +947,7 @@ impl Store {
 
     /// The `spec.discovery.redact` names of the deployment (§7), and a deterministic SHA-256
     /// hex digest of them and of the built-in rules (the version of this build).
-    fn rules(&self, namespace: &str, deployment: &str) -> (String, Vec<String>) {
+    pub(crate) fn rules(&self, namespace: &str, deployment: &str) -> (String, Vec<String>) {
         let mut names = self
             .workloads
             .get()
@@ -910,6 +965,328 @@ impl Store {
             input.extend_from_slice(bytes);
         }
         (sha256_hex(&input), names)
+    }
+
+    /// Reads raw `:asset:<digest>` bytes from Valkey without hashing on the async executor (#611).
+    pub async fn read_asset_raw(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        digest: &str,
+    ) -> Result<Option<Vec<u8>>, ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        if !valid_asset_digest(digest) {
+            return Ok(None);
+        }
+        let mut conn = self
+            .connection()
+            .await
+            .map_err(|_| ReadError::Unavailable)?;
+        match redis::cmd("GET")
+            .arg(k.asset(digest))
+            .query_async(&mut conn)
+            .await
+        {
+            Ok(bytes) => Ok(bytes),
+            Err(e) => Err(self.read_failed(e).await),
+        }
+    }
+
+    /// Reads `:asset:<digest>` and checks its SHA-256 against `digest` on a blocking thread (#611).
+    /// Fails closed to `Ok(None)` when absent or tampered.
+    #[cfg(test)]
+    pub async fn read_asset(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        digest: &str,
+    ) -> Result<Option<Vec<u8>>, ReadError> {
+        let Some(bytes) = self.read_asset_raw(namespace, deployment, digest).await? else {
+            return Ok(None);
+        };
+        let expected = digest.to_string();
+        let checked = tokio::task::spawn_blocking(move || {
+            if sha256_hex(&bytes) == expected {
+                Some(bytes)
+            } else {
+                None
+            }
+        })
+        .await
+        .map_err(|_| ReadError::Unreadable)?;
+        if checked.is_none() {
+            tracing::error!(
+                namespace,
+                deployment,
+                asset = digest,
+                "pinned mock asset unreadable"
+            );
+        }
+        Ok(checked)
+    }
+
+    /// True when `:asset:<digest>` exists in Valkey (#611).
+    pub async fn asset_exists(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        digest: &str,
+    ) -> Result<bool, ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        if !valid_asset_digest(digest) {
+            return Ok(false);
+        }
+        let mut conn = self
+            .connection()
+            .await
+            .map_err(|_| ReadError::Unavailable)?;
+        match redis::cmd("EXISTS")
+            .arg(k.asset(digest))
+            .query_async::<i64>(&mut conn)
+            .await
+        {
+            Ok(n) => Ok(n == 1),
+            Err(e) => Err(self.read_failed(e).await),
+        }
+    }
+
+    /// Byte size (`STRLEN`) of `:asset:<digest>` (#611).
+    pub async fn asset_len(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        digest: &str,
+    ) -> Result<u64, ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        if !valid_asset_digest(digest) {
+            return Ok(0);
+        }
+        let mut conn = self
+            .connection()
+            .await
+            .map_err(|_| ReadError::Unavailable)?;
+        match redis::cmd("STRLEN")
+            .arg(k.asset(digest))
+            .query_async(&mut conn)
+            .await
+        {
+            Ok(len) => Ok(len),
+            Err(e) => Err(self.read_failed(e).await),
+        }
+    }
+
+    /// Pins canonical format-2 `EgressSet` `bytes` under `digest` with `MIMIC_STORE_TTL` (#611).
+    pub async fn pin_asset(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        digest: &str,
+        bytes: &[u8],
+        now_ms: u64,
+    ) -> Result<PinOutcome, PinError> {
+        let k = keys(namespace, deployment).map_err(|_| PinError::Name)?;
+        if !valid_asset_digest(digest) {
+            return Err(PinError::Name);
+        }
+        let hash_ok = {
+            let expected = digest.to_string();
+            let owned = bytes.to_vec();
+            tokio::task::spawn_blocking(move || sha256_hex(&owned) == expected)
+                .await
+                .unwrap_or(false)
+        };
+        if !hash_ok {
+            return Err(PinError::Name);
+        }
+        let mut conn = self.connection().await.map_err(|_| PinError::Unavailable)?;
+        let members: Vec<String> = match redis::cmd("ZRANGE")
+            .arg(&k.assets)
+            .arg(0)
+            .arg(-1)
+            .query_async(&mut conn)
+            .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                self.failed(e).await;
+                return Err(PinError::Unavailable);
+            }
+        };
+        let mut stale = Vec::new();
+        if !members.is_empty() {
+            let mut pipe = redis::pipe();
+            for m in &members {
+                pipe.cmd("EXISTS").arg(k.asset(m));
+            }
+            let exists: Vec<i64> = match pipe.query_async(&mut conn).await {
+                Ok(e) => e,
+                Err(e) => {
+                    self.failed(e).await;
+                    return Err(PinError::Unavailable);
+                }
+            };
+            for (m, present) in members.into_iter().zip(exists) {
+                if present == 0 {
+                    stale.push(m);
+                }
+            }
+        }
+        let ttl_ms = u64::try_from(self.config.ttl.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let raw = redis::Script::new(PIN_ASSET);
+        let mut script = raw.prepare_invoke();
+        script
+            .key(&k.assets)
+            .key(k.asset(digest))
+            .arg(self.config.max_assets as u64)
+            .arg(now_ms)
+            .arg(digest)
+            .arg(bytes)
+            .arg(ttl_ms);
+        for s in &stale {
+            script.arg(s);
+        }
+        let code: i64 = match script.invoke_async(&mut conn).await {
+            Ok(c) => c,
+            Err(e) => {
+                self.failed(e).await;
+                return Err(PinError::Unavailable);
+            }
+        };
+        match code {
+            0 => Ok(PinOutcome::Exists),
+            1 => Ok(PinOutcome::Created),
+            _ => Err(PinError::Cap),
+        }
+    }
+
+    /// Lists live pinned assets of `<namespace>/<deployment>`, newest first (#611).
+    pub async fn list_assets(
+        &self,
+        namespace: &str,
+        deployment: &str,
+    ) -> Result<Vec<AssetSummary>, ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        let mut conn = self
+            .connection()
+            .await
+            .map_err(|_| ReadError::Unavailable)?;
+        let raw: Vec<(String, f64)> = match redis::cmd("ZREVRANGE")
+            .arg(&k.assets)
+            .arg(0)
+            .arg(-1)
+            .arg("WITHSCORES")
+            .query_async(&mut conn)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return Err(self.read_failed(e).await),
+        };
+        let candidates: Vec<(String, u64)> = raw
+            .into_iter()
+            .filter(|(d, _)| valid_asset_digest(d))
+            .map(|(d, s)| (d, if s >= 0.0 { s as u64 } else { 0 }))
+            .collect();
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut pipe = redis::pipe();
+        for (d, _) in &candidates {
+            pipe.cmd("STRLEN").arg(k.asset(d));
+        }
+        let lens: Vec<u64> = match pipe.query_async(&mut conn).await {
+            Ok(l) => l,
+            Err(e) => return Err(self.read_failed(e).await),
+        };
+        Ok(candidates
+            .into_iter()
+            .zip(lens)
+            .filter(|(_, len)| *len > 0)
+            .map(|((digest, pinned_at_ms), bytes)| AssetSummary {
+                digest,
+                pinned_at_ms,
+                bytes,
+            })
+            .collect())
+    }
+
+    /// Syncs Valkey expirations of pinned and unpinned assets for `<namespace>/<deployment>` (#611).
+    /// Must be called only while the `MimicWorkload` cache is synced.
+    pub async fn sync_assets(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        pinned: Option<&str>,
+    ) -> Result<(), ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        let mut conn = self
+            .connection()
+            .await
+            .map_err(|_| ReadError::Unavailable)?;
+        let members: Vec<String> = match redis::cmd("ZRANGE")
+            .arg(&k.assets)
+            .arg(0)
+            .arg(-1)
+            .query_async(&mut conn)
+            .await
+        {
+            Ok(m) => m,
+            Err(e) => return Err(self.read_failed(e).await),
+        };
+        if members.is_empty() {
+            return Ok(());
+        }
+        let mut pttl_pipe = redis::pipe();
+        pttl_pipe.cmd("PTTL").arg(&k.assets);
+        for m in &members {
+            if valid_asset_digest(m) {
+                pttl_pipe.cmd("PTTL").arg(k.asset(m));
+            }
+        }
+        let pttls: Vec<i64> = match pttl_pipe.query_async(&mut conn).await {
+            Ok(p) => p,
+            Err(e) => return Err(self.read_failed(e).await),
+        };
+        let mut it = pttls.into_iter();
+        let assets_pttl = it.next().unwrap_or(-2);
+        let ttl_ms = u64::try_from(self.config.ttl.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let mut pipe = redis::pipe();
+        let mut ops = 0usize;
+        let mut live_pinned = false;
+        for m in &members {
+            if !valid_asset_digest(m) {
+                pipe.cmd("ZREM").arg(&k.assets).arg(m).ignore();
+                ops += 1;
+                continue;
+            }
+            let pttl = it.next().unwrap_or(-2);
+            if pttl == -2 {
+                pipe.cmd("ZREM").arg(&k.assets).arg(m).ignore();
+                ops += 1;
+            } else if Some(m.as_str()) == pinned {
+                // Sliding: each pass moves the expiry out to `MIMIC_STORE_TTL`, so a key that no
+                // pass visits any more (its `MimicWorkload` is gone) expires that long after.
+                live_pinned = true;
+                pipe.cmd("PEXPIRE").arg(k.asset(m)).arg(ttl_ms).ignore();
+                ops += 1;
+            } else if pttl == -1 {
+                pipe.cmd("PEXPIRE").arg(k.asset(m)).arg(ttl_ms).ignore();
+                ops += 1;
+            }
+        }
+        if live_pinned || assets_pttl == -1 {
+            pipe.cmd("PEXPIRE").arg(&k.assets).arg(ttl_ms).ignore();
+            ops += 1;
+        }
+        if ops > 0
+            && let Err(e) = pipe.query_async::<()>(&mut conn).await
+        {
+            return Err(self.read_failed(e).await);
+        }
+        Ok(())
     }
 
     /// The store limits (the push check uses `max_authorities` too).

@@ -261,7 +261,13 @@ async fn run(config: Config) -> std::io::Result<()> {
             reconciler.run().await;
         });
     }
-    let ui_router = ui::router_mesh(store.clone(), ui_metrics, resources, mesh.clone());
+    let ui_router = ui::router_full(
+        store.clone(),
+        ui_metrics,
+        resources,
+        mesh.clone(),
+        config.push.max_egress,
+    );
     tokio::spawn(
         status::Reconciler::new(
             store.clone(),

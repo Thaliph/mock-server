@@ -283,6 +283,19 @@ spec:
                       type: integer
                       format: int64
                       default: 0
+                mock:
+                  description: Active pinned mock asset of the Deployment and whether its bytes are available in Valkey (spec §7.4). Absent when unpinned.
+                  type: object
+                  properties:
+                    asset:
+                      description: Effective pinned asset SHA-256 hex digest (spec §7.4, §7.7).
+                      type: string
+                      minLength: 64
+                      maxLength: 64
+                      pattern: '^[0-9a-f]{64}$'
+                    assetAvailable:
+                      description: True when the pinned asset bytes exist in Valkey and match their SHA-256 digest.
+                      type: boolean
                 discovery:
                   description: What the controller holds of the Deployment's discovery data (spec §7.4).
                   type: object
@@ -375,6 +388,14 @@ spec:
                       type: string
                       enum: [relay, refuse]
                       default: relay
+                    asset:
+                      description: >-
+                        64-character lower-case hex SHA-256 digest of a pinned format-2 egress set snapshot (spec §7.7).
+                        When set in `mock`, sidecars receive this immutable snapshot instead of live aggregated outbound discovery.
+                      type: string
+                      minLength: 64
+                      maxLength: 64
+                      pattern: '^[0-9a-f]{64}$'
                     match:
                       description: >-
                         Match policy in mock (spec §8): `strict` answers only an `exact` sample and turns any

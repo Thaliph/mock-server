@@ -78,6 +78,7 @@ pub trait StatusSink: Send + Sync {
         name: &'a str,
         discovery: &'a Value,
         mode: &'a Value,
+        mock: Option<&'a Value>,
         applied: &'a Applied,
     ) -> ApplyFuture<'a>;
 }
@@ -164,17 +165,27 @@ impl KubeSink {
 }
 
 /// The body of the status apply: what the controller owns of the status.
-fn status_body(name: &str, discovery: &Value, mode: &Value, applied: &Applied) -> Value {
+fn status_body(
+    name: &str,
+    discovery: &Value,
+    mode: &Value,
+    mock: Option<&Value>,
+    applied: &Applied,
+) -> Value {
+    let mut status = json!({
+        "discovery": discovery,
+        "mode": mode,
+        "observedGeneration": applied.observed_generation,
+        "conditions": [applied.condition.to_json()],
+    });
+    if let Some(mock) = mock {
+        status["mock"] = mock.clone();
+    }
     json!({
         "apiVersion": "mimic.platform.io/v1alpha1",
         "kind": "MimicWorkload",
         "metadata": {"name": name},
-        "status": {
-            "discovery": discovery,
-            "mode": mode,
-            "observedGeneration": applied.observed_generation,
-            "conditions": [applied.condition.to_json()],
-        },
+        "status": status,
     })
 }
 
@@ -185,6 +196,7 @@ impl StatusSink for KubeSink {
         name: &'a str,
         discovery: &'a Value,
         mode: &'a Value,
+        mock: Option<&'a Value>,
         applied: &'a Applied,
     ) -> ApplyFuture<'a> {
         Box::pin(async move {
@@ -195,7 +207,7 @@ impl StatusSink for KubeSink {
                 "MimicWorkload",
             ));
             let api = Api::<DynamicObject>::namespaced_with(client.clone(), namespace, &resource);
-            let body = status_body(name, discovery, mode, applied);
+            let body = status_body(name, discovery, mode, mock, applied);
             api.patch_status(name, &apply_params(), &Patch::Apply(&body))
                 .await
                 .map(|_| ())
@@ -266,6 +278,8 @@ pub struct Reconciler {
     pub unread: Mutex<BTreeSet<(String, String)>>,
     /// Whether `status not updated` was already logged for the current outage.
     pub down: AtomicBool,
+    /// Deployments whose last conflict status already logged `mock asset conflict` (#611).
+    pub mock_conflicts: Mutex<BTreeSet<(String, String)>>,
 }
 
 impl Reconciler {
@@ -290,6 +304,7 @@ impl Reconciler {
             read_timeout: READ_TIMEOUT,
             unread: Default::default(),
             down: Default::default(),
+            mock_conflicts: Default::default(),
         }
     }
 }
@@ -299,6 +314,8 @@ struct Computed {
     status: Value,
     /// `status.mode` without `readyReplicas`.
     mode: Value,
+    /// `status.mock`, `None` when unpinned (#611).
+    mock: Option<Value>,
     pods: u64,
     other_pods: u64,
     discovery_pods: u64,
@@ -309,6 +326,7 @@ struct Change {
     target: crate::workloads::Target,
     status: Value,
     mode: Value,
+    mock: Option<Value>,
     applied: Applied,
     /// The `status` or the `reason` of `ModeApplied` changes: the apply writes `mode applied
     /// changed`.
@@ -435,7 +453,55 @@ impl Reconciler {
                             valkey_down = true;
                         }
                         let status = discovery(meta.as_ref(), &pods, window_ms, now_ms);
-                        let effective = self.cache.effective(&key.0, &key.1).mode();
+                        let eff = self.cache.effective(&key.0, &key.1);
+                        let conflict = eff.asset_conflict;
+                        {
+                            let mut seen = self
+                                .mock_conflicts
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            if conflict {
+                                if seen.insert(key.clone()) {
+                                    tracing::warn!(
+                                        namespace = key.0.as_str(),
+                                        deployment = key.1.as_str(),
+                                        "mock asset conflict"
+                                    );
+                                }
+                            } else {
+                                seen.remove(&key);
+                            }
+                        }
+                        if self.cache.is_synced()
+                            && let Err(ReadError::Unavailable) = self
+                                .store
+                                .sync_assets(&key.0, &key.1, eff.asset.as_deref())
+                                .await
+                        {
+                            if !self.down.swap(true, Ordering::SeqCst) {
+                                tracing::warn!("status not updated");
+                            }
+                            break;
+                        }
+                        let mock_status = match eff.asset.as_deref() {
+                            Some(asset) => {
+                                match self.store.asset_exists(&key.0, &key.1, asset).await {
+                                    Ok(available) => Some(json!({
+                                        "asset": asset,
+                                        "assetAvailable": available,
+                                    })),
+                                    Err(ReadError::Unavailable) => {
+                                        if !self.down.swap(true, Ordering::SeqCst) {
+                                            tracing::warn!("status not updated");
+                                        }
+                                        break;
+                                    }
+                                    Err(_) => None,
+                                }
+                            }
+                            None => None,
+                        };
+                        let effective = eff.mode();
                         let found = convergence(effective, &pulls, window_ms, now_ms);
                         self.store
                             .pulls_unreadable(&key.0, &key.1, found.unreadable);
@@ -466,6 +532,7 @@ impl Reconciler {
                             Computed {
                                 status,
                                 mode,
+                                mock: mock_status,
                                 pods: found.pods,
                                 other_pods: found.other_pods,
                                 discovery_pods,
@@ -533,6 +600,7 @@ impl Reconciler {
             });
             if target.status.as_ref().map(defaulted) == Some(defaulted(&found.status))
                 && target.mode_status.as_ref().map(defaulted_mode) == Some(defaulted_mode(&mode))
+                && target.mock_status == found.mock
                 && target.observed_generation == Some(applied.observed_generation)
                 && cached.as_ref() == Some(&applied.condition)
             {
@@ -545,6 +613,7 @@ impl Reconciler {
                 target,
                 status: found.status.clone(),
                 mode,
+                mock: found.mock.clone(),
                 applied,
                 announce,
             });
@@ -562,13 +631,20 @@ impl Reconciler {
             target,
             status,
             mode,
+            mock,
             applied,
             announce,
         } = change;
         let result = match tokio::time::timeout(
             self.apply_timeout,
-            self.sink
-                .apply(&target.namespace, &target.name, status, mode, applied),
+            self.sink.apply(
+                &target.namespace,
+                &target.name,
+                status,
+                mode,
+                mock.as_ref(),
+                applied,
+            ),
         )
         .await
         {

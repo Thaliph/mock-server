@@ -1355,6 +1355,7 @@ the recorder keeps the first message of each side:
   `spec.mock.passthrough` (at most 256 entries of the `spec.tls.exclude` grammar, §8),
   from #608 `spec.mock.tcp` (`relay` | `refuse`, default `relay`, §8 "Opaque TCP in mock");
   from #607 `spec.mock.match` (`strict` | `lenient`, default `strict`, §8 "Match policy");
+  and from #611 `spec.mock.asset` (64-character lower-case hex SHA-256 of a pinned format-2 egress set, optional, §7.7);
   `status` reports the deployment's discovery counts and pushing pods
   (F5, §7.4), from F10 mode convergence, and from #606 `observedGeneration` and the condition
   `ModeApplied` (§7.4 "Mode applied"). F1 introduces the CRD with `spec.deployment` and `spec.mode` only; other fields arrive
@@ -1370,6 +1371,11 @@ the recorder keeps the first message of each side:
   (#608) The effective TCP policy is `refuse` when at least one of them has `spec.mock.tcp:
   refuse`, whatever its `spec.mode`. Else it is `relay`. `refuse` wins for the same reason as
   mock.
+  (#611) In `mock`, the effective pinned asset is the `spec.mock.asset` of the first `mock`
+  `MimicWorkload` in name order that sets one, or absent when none sets it. When two or more
+  `mock` `MimicWorkload`s of the deployment hold distinct `spec.mock.asset` values, the
+  deployment has a mock asset conflict (§7.4). In `discovery` and `none`, the effective pinned
+  asset is absent.
   (#607) The *effective match policy* (pure, `mock::effective`) is `lenient` only when at least
   one `MimicWorkload` names the deployment and each of them has `spec.mock.match: lenient`.
   Else it is `strict`. A `MimicWorkload` without `spec.mock.match` reads as `strict`, whatever
@@ -1826,6 +1832,8 @@ the recorder keeps the first message of each side:
   | `mimic:v1:{<ns>/<dep>}:pulls` | hash | (F10) field `<pod>` → `<mode> <ms>`: the mode the last `200` or `304` egress answer to that pod carried and when (§7.7) | same as `:pods` fields; the key itself `MIMIC_STORE_TTL` after its last write |
   | `mimic:v1:{<ns>/<dep>}:relayed` | hash | (#608) field `<pod>` → the checked `Mimic-Relayed` value of the last egress pull of that pod (§7.7): at most 8 destinations `<ip>:<port>`, then `more` when the pod relayed more. The controller removes the field when a pull has no such header. It holds no byte of a stream | same as `:pulls` |
   | `mimic:v1:{<ns>/<dep>}:sets` | hash | (#610) field `<pod>` → the normalised unquoted `ETag` (`1..=128` ASCII bytes `[A-Za-z0-9._:-]`) of the last `200` or `304` egress answer of that pod in `discovery` or `mock` (§7.7); cleared when the pod pulls in `none`. It holds no traffic content | same as `:pulls` |
+  | `mimic:v1:{<ns>/<dep>}:asset:<sha256>` | string | (#611) canonical format-2 `EgressSet` JSON (§7.7) whose SHA-256 is `<sha256>`, pinned by `POST /v1/workloads/<ns>/<dep>/assets` | `MIMIC_STORE_TTL` on pin, and again on each status pass while `spec.mock.asset` equals `<sha256>`; `MIMIC_STORE_TTL` after the last pass that saw it pinned (unpinned, or the `MimicWorkload` gone) |
+  | `mimic:v1:{<ns>/<dep>}:assets` | sorted set | (#611) member `<sha256>`, score = `pinned_at` Unix ms; at most `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` live members | `MIMIC_STORE_TTL` on pin, and again on each status pass while any live member is pinned; `MIMIC_STORE_TTL` after the last pass that saw one pinned |
   | `mimic:v1:ns:<ns>` | sorted set | member `<dep>`, score = `updated` | `MIMIC_STORE_TTL` after the last write; members older than it removed by each write |
   | `mimic:v1:{<ns>/<dep>}:load:<uid>` | hash | (F11) a load test run (§7.8): `spec` (the `MimicLoadTest` name and spec, no Secret value), `stop` (`0`/`1`), `start` and `end` (ms), `phase`, `reason`; while active `plan`, `ticket` and per generator worker index `<i>` → its last cumulative results (at most 256 KiB each); once ended only `summary` (at most 192 KiB, enforced by the end script) and `pods` (the number of pod fields the end script found) besides the small fields; ended runs together hold at most deployments × 20 × 192 KiB at the defaults (each expires `MIMIC_STORE_TTL` after its last write) | `MIMIC_STORE_TTL` after its last write |
   | `mimic:v1:{<ns>/<dep>}:loads` | sorted set | (F11) member `<uid>`, score = start ms; at most 20, the oldest ended run (and its `:load:<uid>`) removed by each admission | `MIMIC_STORE_TTL` after the last write |
@@ -2186,6 +2194,26 @@ the recorder keeps the first message of each side:
   The field is absent when the set is empty. An unreadable `:sets` field is skipped and logged
   once, as `:pods`. The pass is a pure function of `:pulls`, `:sets`, the window and the time
   (`mimic-core` `mock::convergence`).
+- **Pinned mock asset (#611).** While the `MimicWorkload` cache is synced
+  (`WorkloadCache::is_synced()`), the status pass syncs `:asset:<sha256>` and `:assets` expiry
+  in Valkey: it sets the expiry of the effective pinned `:asset:<sha256>` and of `:assets` to
+  `MIMIC_STORE_TTL` (`PEXPIRE`) on each pass, so the expiry slides while the pin holds and the keys
+  expire `MIMIC_STORE_TTL` after the last pass when the `MimicWorkload` is deleted or no longer
+  selects the deployment. It sets `MIMIC_STORE_TTL` on unpinned `:asset:<sha256>` keys that
+  currently have no expiry, and removes stale members from `:assets` whose `:asset:<sha256>` key has expired.
+  `MIMIC_STATUS_INTERVAL` is at most a third of `MIMIC_STORE_TTL`: the controller checks it at start (§10.2, §11.1).
+  When the effective pinned asset is present, the pass writes in the same apply:
+
+  ```yaml
+  status:
+    mock:
+      asset: "0123..."         # effective spec.mock.asset
+      assetAvailable: true     # true when :asset:<sha256> exists in Valkey
+  ```
+
+  When the deployment has no effective pinned asset, the pass omits `status.mock` so server-side
+  apply clears it. When two or more `mock` `MimicWorkload`s of the deployment hold distinct
+  `spec.mock.asset` values, the pass logs one WARN `mock asset conflict` per conflict streak.
 - **Mode applied (#606).** The status tells if the ready pods of the deployment follow the
   effective mode. The pass of §7.4 also reads the ready replicas of the deployment. It writes
   these fields in the same apply:
@@ -2268,9 +2296,10 @@ the recorder keeps the first message of each side:
   reach an open port-forward through DNS rebinding; an empty port (`127.0.0.1:`) is not a port
   and gets `403` as well. The chart declares the port on the controller container as `mimic-ui`
   8080/TCP, for information only (UI-14). `GET` and, from F6, `HEAD` (RFC 9110: the same status and headers as
-  `GET`, no body); every other method gets `405` with `Allow: GET, HEAD`. In F5 `HEAD` got `405`
-  (`Allow: GET`); F6 serves it because browsers and link checkers expect it wherever `GET` is
-  served (#293 note 28). JSON, sorted keys:
+  `GET`, no body); from #611 `/v1/workloads/<ns>/<dep>/assets` also accepts `POST` and answers
+  `Allow: GET, HEAD, POST` on `405`, while every other route answers `405` with `Allow: GET, HEAD`.
+  In F5 `HEAD` got `405` (`Allow: GET`); F6 serves it because browsers and link checkers expect it
+  wherever `GET` is served (#293 note 28). JSON, sorted keys:
   - `GET /v1/workloads` → `{"workloads": [{"namespace", "deployment", "endpoints",
     "exchanges", "sample_bytes", "last_push"}]}`, sorted by namespace then deployment
     (`endpoints` counts both directions);
@@ -2297,11 +2326,23 @@ the recorder keeps the first message of each side:
     below) is percent-decoded once (RFC 3986) before it is matched against the grammar, so an
     outbound id is written with its `[`, `]`, `<` and `>` percent-encoded and `:` raw or encoded;
     a segment that does not decode (bad `%` escape, not UTF-8) is `400`, and `mimic.js` builds
-    links with `encodeURIComponent`.
+    links with `encodeURIComponent`;
+  - `GET /v1/workloads/<ns>/<dep>/assets` (#611) → `{"assets": [{"asset", "pinned_at", "bytes"}]}`,
+    live pinned assets in `mimic:v1:{<ns>/<dep>}:assets` (`pinned_at` in RFC 3339, newest first,
+    `[]` when none exist);
+  - `POST /v1/workloads/<ns>/<dep>/assets` (#611) → pins an immutable format-2 `EgressSet` snapshot
+    from the deployment's stored `:outbound` (and `:grpc`) after re-redaction under active
+    `spec.discovery.redact` rules. CSRF checks on `POST` reject requests without
+    `Content-Type: application/json` (`415`), reject non-loopback `Origin` (`403`), reject
+    `Sec-Fetch-Site` outside `same-origin` or `none` (`403`), limit the body to 1 KiB (`413`), and
+    accept only an empty body or `{}` (`400`). Returns `201` on creation or `200` when already
+    pinned, with `{"asset": "<sha256>", "pinned_at": "<RFC 3339>", "bytes": <len>}`; `404` when the
+    deployment has no outbound endpoints; `507` when `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` live
+    assets already exist or the snapshot exceeds `MIMIC_SIDECAR_API_MAX_EGRESS`.
 
   `404` for a deployment without data, `400` for a name that is not DNS-1123, `503` while
   Valkey is unavailable. A timestamp beyond year 9999 is shown as `9999-12-31T23:59:59.999Z`.
-  No write and no delete: data leaves by expiry (§7.3).
+  `GET` routes read only and never delete: stored data leaves by expiry (§7.3).
   A stored value that does not parse is `500` with one ERROR line per read, with the fields
   `namespace` and `deployment`: `stored report unreadable` for `:report` (§7.3), `stored meta
   unreadable` for `:meta` and `stored pods unreadable` for `:pods`. In the list, an entry whose `:meta` is unreadable is
@@ -2686,6 +2727,20 @@ held, measured and summarised, never used to answer a request.
     to the normalised unquoted `ETag` of that `200` or `304` answer (`§7.3`). In `none`, the
     task clears `<pod>` from `:sets` (`HDEL`) so a pod in `none` leaves only `:pulls` (`NON-06`,
     `NON-08`).
+  - (#611) When effective mode is `mock` and `spec.mock.asset` pins `<sha256>`, the controller
+    reads `:asset:<sha256>` instead of `:outbound` and `:grpc`, and never falls back to `:outbound`.
+    Format 2 answers the verified pinned bytes with `ETag: "2-<sha256>"` (`304` on matching
+    `If-None-Match` only when `:asset:<sha256>` exists). Format 1 strips gRPC sample parts and
+    answers with `ETag: "1-<sha256>"` (`304` on matching `If-None-Match` only when
+    `:asset:<sha256>` exists). When `:asset:<sha256>` is absent, fails its SHA-256 check, or fails
+    `EgressSet::from_json`, the controller logs ERROR once (`pinned mock asset missing` or
+    `pinned mock asset unreadable`) and fails closed: `200` `{"authorities": {}, "format": <asked>}`
+    with `ETag: "<format>-missing-<sha256>"` and `Mimic-Mode: mock` (or `304` when `If-None-Match`
+    already holds that missing `ETag`). When `:asset:<sha256>` exists, a pod that holds
+    `"<format>-<sha256>"` gets `304` without a read of the bytes, also when they are corrupted
+    now: that `ETag` is the content hash of the set the pod holds. On Valkey outage, the
+    controller answers `503`. In `none`
+    and `discovery`, `spec.mock.asset` is ignored.
 
   `400` (`format`) for a missing or unknown `format`, `400` for a deployment name that is not
   DNS-1123, `401`/`403`/`429` as §7.2, `405` with `Allow: GET` for another method, `500` with
@@ -4841,14 +4896,15 @@ The restarts come from `process_start_time_seconds`, so no kube-state-metrics se
 | `MIMIC_SIDECAR_API_BODY_BUDGET` | `32Mi` | Push bodies being read at once, in bytes (same syntax; at least `MIMIC_SIDECAR_API_MAX_REPORT`, at most 4Gi); from F9 egress builds hold a share too (§7.7). |
 | `MIMIC_SIDECAR_API_MAX_EGRESS` | `4Mi` | (F9) Largest egress set answered (§7.7; same syntax, 64Ki–1Gi); a larger one gets `507`. Keep it at most the sidecars' `MIMIC_EGRESS_MAX_BYTES`. |
 | `MIMIC_SIDECAR_API_EGRESS_BUDGET` | `32Mi` | (F9) Bytes of egress sets cached or being sent at once per replica (§7.7; same syntax, at least `MIMIC_SIDECAR_API_MAX_EGRESS`, at most 4Gi). |
-| `MIMIC_STORE_TTL` | `30d` | Retention of a deployment's data after its last push, and of endpoints and samples after they were last seen (§7.3); 10s–365d. From #609, in mock, outbound data does not expire for its age, and an egress answer that carries `mock` refreshes the data keys and the index entries of a deployment that is in the index (§7.3, §7.7). |
+| `MIMIC_STORE_TTL` | `30d` | Retention of a deployment's data after its last push, and of endpoints and samples after they were last seen (§7.3); 10s–365d, and at least three times `MIMIC_STATUS_INTERVAL` (#611): else the controller exits with code 2 (§11.1). From #609, in mock, outbound data does not expire for its age, and an egress answer that carries `mock` refreshes the data keys and the index entries of a deployment that is in the index (§7.3, §7.7). |
 | `MIMIC_STORE_MAX_ENDPOINTS` | `512` | Endpoints per direction and deployment in the store, 1–10000. |
 | `MIMIC_STORE_MAX_PUSH_ENDPOINTS` | `256` | Endpoints per direction in one pushed report (§7.2), 1–10000, at most `MIMIC_STORE_MAX_ENDPOINTS`. |
 | `MIMIC_STORE_MAX_AUTHORITIES` | `128` | (F8) Outbound scopes (authorities) per deployment in the store and in one push (§7.3), 1–10000. |
 | `MIMIC_STORE_MAX_LITERALS` | `32` | Literal limit of the store's templating (§6), 2–1000. |
 | `MIMIC_STORE_SAMPLE_BUDGET` | `4Mi` | Sample bytes per deployment in the store (1Mi–1Gi). |
 | `MIMIC_STORE_MAX_DEPLOYMENTS` | `50` | Deployments with data per namespace (§7.3), 1–100000. |
-| `MIMIC_STATUS_INTERVAL` | `30s` | Period of the `MimicWorkload` status update (§7.4), 1s–1h. |
+| `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` | `8` | (#611) Live pinned mock assets per deployment (§7.3, §7.5), 1–64. |
+| `MIMIC_STATUS_INTERVAL` | `30s` | Period of the `MimicWorkload` status update (§7.4), 1s–1h, and at most a third of `MIMIC_STORE_TTL` (#611): else the controller exits with code 2 (§11.1). |
 | `MIMIC_STATUS_POD_WINDOW` | `5m` | A pod counts in `status.discovery.pods` while its last push is this recent, 1s–24h. |
 | `MIMIC_MESH_MAX_SERVICES` | `1024` | (M1) Services in one mesh view (§7.9), 1–100000; the rest is left out. Read by the controller (#441); `mesh::view` enforces it. |
 | `MIMIC_MESH_MAX_ENDPOINTS` | `10000` | (M1) Endpoints in one mesh view, 1–1000000. |
@@ -5463,6 +5519,11 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
 - Passthrough in mock (#609): a destination of `spec.mock.passthrough` is recorded in mock
   (§3). Its new endpoints and samples go through the bounded merge, and at a limit they can
   evict mocked endpoints or samples (`mimic_store_evicted_total`).
+- Pinned mock assets (#611, §7.3, §7.5, §7.7): anyone allowed `pods/portforward` to the controller
+  UI can pin up to `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` immutable snapshots per deployment
+  through `POST /v1/workloads/<ns>/<dep>/assets`. A pinned asset stays free of TTL while
+  `spec.mock.asset` names it. When a pinned asset is missing or fails its digest check, egress
+  pulls fail closed with an empty mock set instead of reading live `:outbound`.
 - The `caBundle` of the webhook configuration and the data of the webhook Secret are owned by
   the controller: GitOps tools must ignore those fields.
 - Only the `iptables-nft` backend is supported (the node kernel needs `nf_tables`).
@@ -6199,6 +6260,13 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   deployment sets `MIMIC_EGRESS_MAX_BYTES` too large for the remaining `emptyDir` space,
   writing fails open with one WARN `egress state not saved` per streak and mock continues in
   memory.
+- (#611) **A pinned asset expires when no replica runs a status pass for longer than
+  `MIMIC_STORE_TTL`.** Only a status pass moves the expiry of `:asset:<sha256>` and `:assets` out
+  to `MIMIC_STORE_TTL` again (§7.4). If no replica runs a pass for longer than `MIMIC_STORE_TTL`,
+  the pinned asset expires. This happens when all replicas are down, when Valkey is down, or
+  when the `MimicWorkload` cache never synced. Each mock pull then fails closed (§7.7) until the
+  asset is pinned again. The controller does not start when `MIMIC_STORE_TTL` is less than three
+  times `MIMIC_STATUS_INTERVAL` (§10.2), so a slow pass cannot cause this alone.
 
 ### 11.2 Failure modes (#614)
 
@@ -7930,6 +7998,19 @@ The spec text is §4.1, §7.3, §7.4 and §9. Levels are as in §12.2.
 | MAV-01 | **I** (sidecar HTTP mock and access logs). A pod receives an egress snapshot with `ETag: "2-<hex>"`. Outbound mocked exchanges that reach snapshot lookup (`exact`, `endpoint`, `fallback`, or `miss` with reason `authority`, `endpoint` or `no_match` (#607)) write `mock_set` with the unquoted `ETag` `2-<hex>` on their `http exchange` access line. While an exchange waits in simulated response latency, a newer snapshot with `ETag: "2-<hex2>"` arrives; the waiting exchange still logs `mock_set: "2-<hex>"`, and later exchanges log `"2-<hex2>"`. Pre-lookup misses (`overload`, `connect`, `upgrade`), non-mocked exchanges, exchanges before the first pull, and exchanges served from a disk-restored snapshot with no `ETag` omit `mock_set`. |
 | MAV-02 | **I** (sidecar `/metrics`). Before the first snapshot, `/metrics` holds no `mimic_mock_set_info` series. After a `200` pull with `ETag: "2-a"`, `/metrics` exposes `mimic_mock_set_info{etag="2-a"} 1` (one series). After a `200` pull with `ETag: "2-b"`, `/metrics` exposes `mimic_mock_set_info{etag="2-b"} 1` and removes `etag="2-a"`, so at most one series exists per pod. A `304` answer refreshes the current series; an invalid `ETag` clears the series and writes no invalid label value. |
 | MAV-03 | **U** (`mimic-core`), **I** (controller, real Valkey) and **E** (`helm template`, `scripts/check-chart.sh`). `normalize_etag` strips one pair of quotes and accepts 1 to 128 ASCII bytes `[A-Za-z0-9._:-]`, returning `None` for other input. `sets_status` takes `:pulls`, `:sets`, a window and a time, returns at most 4 distinct valid `ETag` values of pods within the window (any valid mode) in lexicographical order, ignores pods outside the window or with unreadable `:pulls`, and counts unreadable `:sets` fields. The controller writes each `200` and `304` pod `ETag` in `:sets` in `discovery` and `mock` with the expiry of `:pulls`, clears `<pod>` from `:sets` (`HDEL`) in `none` (keeping `NON-06` and `NON-08`), keeps `:pulls` unchanged (`<mode> <ms>`), and writes `status.mode.sets` (absent when empty). The `MimicWorkload` CRD accepts `status.mode.sets` with at most 4 strings of 1 to 128 bytes. |
+
+### 12.41 MAP — Pinned mock asset (#611)
+
+The spec text is §7, §7.3, §7.4, §7.5, §7.7, §10.2 and §11.1. Levels are as in §12.2.
+
+| ID | Criterion |
+|---|---|
+| MAP-01 | **U** (`mimic-core`). `MockSettings.asset` and `Effective.{asset, asset_conflict}` compute the first `mock` `MimicWorkload` in name order with a valid 64-char lower-case hex SHA-256 (`valid_asset_digest`), mark `asset_conflict` only when multiple distinct valid digests exist among `mock` workloads, and ignore `spec.mock.asset` in `discovery` and `none`. `missing_asset_etag` produces `"<format>-missing-<digest>"`. `EgressSet::as_format(1)` removes gRPC parts from every sample while preserving non-gRPC fields. |
+| MAP-02 | **I** (controller store + UI router, real Valkey). `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` defaults to `8` (`1..=64`, invalid exits `2`). `Keys` includes `:assets` and `:asset:<sha256>` under the `{<ns>/<dep>}` hash tag. `pin_asset` creates new `:asset:<sha256>` keys with `MIMIC_STORE_TTL` (never calling `PERSIST` directly), sets `MIMIC_STORE_TTL` on `:assets` if not already persisted, and leaves TTL finite on idempotent re-pin. `POST /v1/workloads/<ns>/<dep>/assets` acquires the render permit before reading Valkey, re-redacts `:outbound`/`:grpc` with `spec.discovery.redact`, serialises within `MIMIC_SIDECAR_API_MAX_EGRESS` using a capped writer, pins canonical format-2 `EgressSet` bytes under their SHA-256, returns `201` on creation and `200` when already pinned, `404` when no outbound data exists, `507` at cap (after cleaning expired `:assets` members) or over `max_egress`, rejects bad `Content-Type` (`415`), cross-site `Origin` or `Sec-Fetch-Site` (`403`), bodies over 1 KiB (`413`), and bad names or non-empty JSON bodies (`400`), keeps pinned bytes unchanged after later pushes, and returns `Allow: GET, HEAD, POST` on `405`. `GET /v1/workloads/<ns>/<dep>/assets` lists live pinned assets (`pinned_at` in RFC 3339, `bytes`). `read_asset` verifies SHA-256 on a blocking thread and fails closed when stored bytes do not match their `<sha256>` digest. |
+| MAP-03 | **I** (controller sidecar API `/egress`, real Valkey). In `mock` with `spec.mock.asset`, `/egress` serves `:asset:<sha256>` (`200` and `304`, verifying SHA-256 off the async executor, stripping gRPC parts for `format=1`, recording `ETag` in `:sets`) and ignores changes to `:outbound`. Removing `spec.mock.asset` returns pulls to `:outbound`. When `:asset:<sha256>` is missing or corrupted, `/egress` (including concurrent single-flight waiters) fails closed (`200` `{"authorities":{},"format":<asked>}` with `ETag: "<format>-missing-<sha256>"` and `Mimic-Mode: mock`, never `304` on `"<format>-<sha256>"` while the key is missing, and never falling back to `:outbound`). When the key exists, `/egress` answers `304` to a pod that holds `"<format>-<sha256>"`, also when the stored bytes are corrupted now (that `ETag` is the content hash of the set the pod holds); a pod that holds nothing gets the fail-closed answer. On Valkey outage, `/egress` returns `503`. |
+| MAP-04 | **I** (controller status reconciler, real Valkey). While `WorkloadCache::is_synced()` is true, `sync_assets` sets `MIMIC_STORE_TTL` (`PEXPIRE`) on the active pinned `:asset:<sha256>` and on `:assets` at each pass (a sliding expiry: with no `MimicWorkload` left, both keys have a finite `PTTL` of at most `MIMIC_STORE_TTL` and expire), sets `MIMIC_STORE_TTL` on unpinned assets without an expiry, and drops expired members from `:assets`; before sync it touches no expiry. The status reconciler writes `status.mock.asset` and `status.mock.assetAvailable` (`true` or `false`), clears `status.mock` when unpinned, and writes WARN `mock asset conflict` when `mock` workloads disagree on `spec.mock.asset`. |
+| MAP-05 | **E** (`helm template`, `scripts/check-chart.sh`). The `MimicWorkload` CRD accepts `spec.mock.asset` (string, exact length 64, pattern `^[0-9a-f]{64}$`) and `status.mock.{asset, assetAvailable}` (`string`, `boolean`), and `deploy/helm/golden/default.yaml` matches. |
+| MAP-06 | **U** (`push_config`) and **I** (controller binary). `MIMIC_STORE_TTL` below three times `MIMIC_STATUS_INTERVAL` exits `2` before listening (FND-01) with a message that names both variables and repeats no value; exactly three times is valid. `MIMIC_STORE_TTL=20s` with the default interval exits `2`. The chart and e2e defaults (`30d`, `30s`) stay valid. |
 
 ## 13. Test strategy
 

@@ -1102,6 +1102,24 @@ fn ctl_14_invalid_push_api_and_store_settings_exit_2_before_listening() {
 }
 
 #[test]
+fn map_06_a_store_ttl_below_three_status_intervals_exits_2_before_listening() {
+    let (status, _, stderr) = run(
+        BIN,
+        &[],
+        &env(&[
+            ("MIMIC_VALKEY_URL", "redis://127.0.0.1:1"),
+            ("MIMIC_STORE_TTL", "20s"),
+        ]),
+    );
+    assert_eq!(status.code(), Some(2));
+    assert!(
+        stderr.contains("MIMIC_STORE_TTL") && stderr.contains("MIMIC_STATUS_INTERVAL"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("20s"), "{stderr}");
+}
+
+#[test]
 fn shr_11_an_invalid_max_authorities_exits_2_before_listening() {
     for value in ["0", "10001", "many", "-1"] {
         let (status, _, stderr) = run(

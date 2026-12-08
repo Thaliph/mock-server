@@ -130,6 +130,7 @@ fn setup(options: Options) -> Setup {
             ttl: options.ttl,
             limits,
             max_deployments: options.max_deployments,
+            max_assets: 8,
         },
         StoreMetrics::register(metrics.registry_mut()),
     );
@@ -1026,6 +1027,8 @@ async fn ctl_12_one_line_per_push_and_the_expected_metrics() {
         assert!(!exposition.contains(needle), "{needle} in the metrics");
     }
 }
+
+mod assets;
 
 #[tokio::test]
 async fn shp_02_http_push_defaults_missing_final_to_false_and_honors_final_true() {

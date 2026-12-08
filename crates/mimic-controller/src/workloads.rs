@@ -25,6 +25,8 @@ pub struct Target {
     pub status: Option<serde_json::Value>,
     /// The `status.mode` the cluster holds for it.
     pub mode_status: Option<serde_json::Value>,
+    /// The `status.mock` the cluster holds for it.
+    pub mock_status: Option<serde_json::Value>,
     /// `metadata.generation`; 0 until the cache holds one.
     pub generation: i64,
     /// `status.observedGeneration` the cluster holds for it.
@@ -53,6 +55,8 @@ struct State {
     statuses: BTreeMap<(String, String), serde_json::Value>,
     /// `(namespace, MimicWorkload name)` to the `status.mode` the cluster holds for it.
     mode_statuses: BTreeMap<(String, String), serde_json::Value>,
+    /// `(namespace, MimicWorkload name)` to the `status.mock` the cluster holds for it.
+    mock_statuses: BTreeMap<(String, String), serde_json::Value>,
     /// `(namespace, MimicWorkload name)` to its generation and the condition status it holds.
     held: BTreeMap<(String, String), Held>,
     /// `(namespace, MimicWorkload name)` to its mock settings (absent: the defaults).
@@ -116,6 +120,7 @@ impl WorkloadCache {
         let existed = state.items.remove(&key).is_some();
         state.statuses.remove(&key);
         state.mode_statuses.remove(&key);
+        state.mock_statuses.remove(&key);
         state.held.remove(&key);
         state.mocks.remove(&key);
         drop(state);
@@ -133,6 +138,7 @@ impl WorkloadCache {
             .collect();
         state.statuses.clear();
         state.mode_statuses.clear();
+        state.mock_statuses.clear();
         state.held.clear();
         state.mocks.clear();
         state.synced = true;
@@ -202,6 +208,19 @@ impl WorkloadCache {
         };
     }
 
+    /// Records the `status.mock` the cluster holds for a `MimicWorkload`.
+    pub fn set_mock_status(&self, namespace: &str, name: &str, status: Option<serde_json::Value>) {
+        let mut state = self.write();
+        let key = (namespace.to_string(), name.to_string());
+        if !state.items.contains_key(&key) {
+            return;
+        }
+        match status {
+            Some(status) => state.mock_statuses.insert(key, status),
+            None => state.mock_statuses.remove(&key),
+        };
+    }
+
     /// Records the generation of a `MimicWorkload` and the `status.observedGeneration` and
     /// `status.conditions` the cluster holds for it.
     pub fn set_held(
@@ -239,6 +258,7 @@ impl WorkloadCache {
                     deployment: deployment.clone(),
                     status: state.statuses.get(key).cloned(),
                     mode_status: state.mode_statuses.get(key).cloned(),
+                    mock_status: state.mock_statuses.get(key).cloned(),
                     generation: held.generation,
                     observed_generation: held.observed_generation,
                     conditions: held.conditions,
@@ -379,6 +399,7 @@ pub async fn watch(client: kube::Client, cache: Arc<WorkloadCache>) {
     let mut listing = Vec::new();
     let mut statuses = Vec::new();
     let mut mode_statuses = Vec::new();
+    let mut mock_statuses = Vec::new();
     let mut helds = Vec::new();
     let mut mocks = Vec::new();
     while let Some(event) = events.next().await {
@@ -387,6 +408,7 @@ pub async fn watch(client: kube::Client, cache: Arc<WorkloadCache>) {
                 listing.clear();
                 statuses.clear();
                 mode_statuses.clear();
+                mock_statuses.clear();
                 helds.clear();
                 mocks.clear();
             }
@@ -394,6 +416,7 @@ pub async fn watch(client: kube::Client, cache: Arc<WorkloadCache>) {
                 if let Some(found) = entry(&object) {
                     statuses.push((found.0.clone(), found.1.clone(), held_status(&object)));
                     mode_statuses.push((found.0.clone(), found.1.clone(), held_mode(&object)));
+                    mock_statuses.push((found.0.clone(), found.1.clone(), held_mock(&object)));
                     helds.push((found.0.clone(), found.1.clone(), held_of(&object)));
                     mocks.push((found.0.clone(), found.1.clone(), mock_of(&object)));
                     listing.push(found);
@@ -406,6 +429,9 @@ pub async fn watch(client: kube::Client, cache: Arc<WorkloadCache>) {
                 }
                 for (ns, name, status) in std::mem::take(&mut mode_statuses) {
                     cache.set_mode_status(&ns, &name, status);
+                }
+                for (ns, name, status) in std::mem::take(&mut mock_statuses) {
+                    cache.set_mock_status(&ns, &name, status);
                 }
                 for (ns, name, (generation, observed, conditions)) in std::mem::take(&mut helds) {
                     cache.set_held(&ns, &name, generation, observed, conditions);
@@ -420,6 +446,7 @@ pub async fn watch(client: kube::Client, cache: Arc<WorkloadCache>) {
                     cache.apply(&ns, &name, &deployment, exclude, redact);
                     cache.set_status(&ns, &name, held_status(&object));
                     cache.set_mode_status(&ns, &name, held_mode(&object));
+                    cache.set_mock_status(&ns, &name, held_mock(&object));
                     let (generation, observed, conditions) = held_of(&object);
                     cache.set_held(&ns, &name, generation, observed, conditions);
                     cache.set_mock(&ns, &name, mock_of(&object));
@@ -446,6 +473,11 @@ fn held_status(object: &DynamicObject) -> Option<serde_json::Value> {
 /// `status.mode` of a `MimicWorkload`, as the cluster holds it.
 fn held_mode(object: &DynamicObject) -> Option<serde_json::Value> {
     object.data.get("status")?.get("mode").cloned()
+}
+
+/// `status.mock` of a `MimicWorkload`, as the cluster holds it.
+fn held_mock(object: &DynamicObject) -> Option<serde_json::Value> {
+    object.data.get("status")?.get("mock").cloned()
 }
 
 /// `metadata.generation`, `status.observedGeneration` and `status.conditions` of a
@@ -494,6 +526,11 @@ pub fn mock_of(object: &DynamicObject) -> MockSettings {
             .and_then(|m| m.as_str())
             .and_then(|m| m.parse::<mock::MatchPolicy>().ok())
             .unwrap_or_default(),
+        asset: mock
+            .and_then(|m| m.get("asset"))
+            .and_then(|a| a.as_str())
+            .filter(|digest| mock::valid_asset_digest(digest))
+            .map(str::to_string),
     }
 }
 
@@ -672,6 +709,7 @@ mod tests {
             passthrough: passthrough.iter().map(|p| p.to_string()).collect(),
             tcp: TcpPolicy::Relay,
             matching: mock::MatchPolicy::Strict,
+            asset: None,
         }
     }
 
@@ -783,6 +821,8 @@ mod tests {
                 passthrough: Vec::new(),
                 tcp: TcpPolicy::Relay,
                 matching: mock::MatchPolicy::Strict,
+                asset: None,
+                asset_conflict: false,
             }
             .factor_text()
         };

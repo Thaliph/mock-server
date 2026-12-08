@@ -92,6 +92,7 @@ fn build(mesh: Option<MeshConfig>, rate: u32, run: bool, feed: bool) -> Setup {
                     sample_budget: 1 << 20,
                 },
                 max_deployments: 50,
+                max_assets: 8,
             },
             StoreMetrics::register(metrics.registry_mut()),
         ),

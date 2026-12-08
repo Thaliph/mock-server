@@ -42,7 +42,7 @@ async fn pulls(s: &Setup) -> BTreeMap<String, String> {
         .unwrap()
 }
 
-async fn sets_when(
+pub(super) async fn sets_when(
     s: &Setup,
     done: impl Fn(&BTreeMap<String, String>) -> bool,
 ) -> BTreeMap<String, String> {
