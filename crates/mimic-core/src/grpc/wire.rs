@@ -135,19 +135,30 @@ fn scan(bytes: &[u8]) -> Result<usize, WireError> {
 
 /// Builds the fields of a payload that `scan` accepted; `budget` is what the tree may still
 /// spend on fields, the direct fields of this payload already taken out of it.
+///
+/// Nested payloads take from the budget in field-number order (wire order within a number), the
+/// order of the JSON and of its encoding: the re-encoding then reads the same tree (GRP-10).
 fn build(bytes: &[u8], depth: usize, budget: &mut usize) -> Result<Message, WireError> {
     let mut reader = Reader { rest: bytes };
-    let mut fields = Vec::new();
+    let mut raws = Vec::new();
     while let Some((number, raw)) = reader.next()? {
+        raws.push((raws.len(), number, raw));
+    }
+    raws.sort_by_key(|(_, number, _)| *number);
+    let mut fields = Vec::with_capacity(raws.len());
+    for (at, number, raw) in raws {
         let value = match raw {
             Raw::Varint(v) => Value::Varint(v),
             Raw::Fixed32(v) => Value::Fixed32(v),
             Raw::Fixed64(v) => Value::Fixed64(v),
             Raw::Len(payload) => classify(payload, depth, budget)?,
         };
-        fields.push(Field { number, value });
+        fields.push((at, Field { number, value }));
     }
-    Ok(Message { fields })
+    fields.sort_unstable_by_key(|(at, _)| *at);
+    Ok(Message {
+        fields: fields.into_iter().map(|(_, field)| field).collect(),
+    })
 }
 
 /// A length-delimited value: empty is `""`, then a message that parses fully (within the
