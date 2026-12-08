@@ -430,3 +430,29 @@ fn grp_08_from_json_bounds_depth_and_size() {
     let message = Message::from_json(&too_big).expect("reads");
     assert_eq!(message.encode(), Err(WireError::TooLarge));
 }
+
+/// The GRP-10 fixed point: what a payload decodes to, read back from its JSON and encoded,
+/// decodes and re-encodes to the same bytes.
+fn assert_fixed_point(bytes: &[u8]) {
+    let message = Message::decode(bytes).expect("decodes");
+    let read = Message::from_json(&message.to_json()).expect("reads");
+    let encoded = read.encode().expect("encodes");
+    let again = Message::decode(&encoded).expect("decodes again");
+    // `assert!`: the trees hold thousands of fields.
+    assert!(again == read);
+    assert!(again.encode().expect("encodes again") == encoded);
+}
+
+#[test]
+fn grp_10_the_field_budget_does_not_depend_on_the_wire_order() {
+    // Field 2 comes first on the wire and fills the budget; field 1 (an overlong varint, so not
+    // its canonical encoding) does not fit. The JSON puts field 1 first.
+    let fills = len(2, &var(1, 1).repeat(MAX_FIELDS - 2));
+    let overlong = len(1, &[0x08, 0x81, 0x00]);
+    assert_fixed_point(&[fills, overlong].concat());
+}
+
+#[test]
+fn grp_10_the_fuzz_input_of_682_is_a_fixed_point() {
+    assert_fixed_point(include_bytes!("../../../fuzz/seeds/grpc/budget_order"));
+}

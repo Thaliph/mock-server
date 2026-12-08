@@ -2725,7 +2725,7 @@ held, measured and summarised, never used to answer a request.
     cannot take a place that a push would be refused. A deployment that left the index (no
     applied push and no pull for `MIMIC_STORE_TTL`) is not refreshed again.
   - (#610) In `discovery` and `mock`, the task that writes `:pulls` also writes `:sets` `<pod>`
-    to the normalised unquoted `ETag` of that `200` or `304` answer (`§7.3`). In `none`, the
+    to the normalised unquoted `ETag` of that `200` or `304` answer (§7.3). In `none`, the
     task clears `<pod>` from `:sets` (`HDEL`) so a pod in `none` leaves only `:pulls` (`NON-06`,
     `NON-08`).
   - (#611) When effective mode is `mock` and `spec.mock.asset` pins `<sha256>`, the controller

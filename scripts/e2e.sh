@@ -2545,8 +2545,27 @@ shp_final_before=$(shp_sessions_sum final) || fail "shp_03: cannot read mimic_st
 shp_old_pods=$(kubectl -n disc-22 get pods -l app=users -o jsonpath='{.items[*].metadata.name}')
 
 # Check 1: graceful SIGTERM rollout restart increments end="final" and does not expire the restarted pods.
+# Idle sidecars push nothing, so the 30 s window of ctl_21 would expire them before the SIGTERM final report
+# (§11.1, #615): one request per old pod every 5 s, from the client to the podIP, keeps a push in every window.
+shp_ips=$(kubectl -n disc-22 get pods -l app=users -o jsonpath='{.items[*].status.podIP}')
+(
+  while :; do
+    kubectl -n disc-22-client exec client -- python3 -c "
+import sys, urllib.request
+for ip in sys.argv[1:]:
+    try:
+        urllib.request.urlopen('http://%s:8080/users/98' % ip, timeout=3).read()
+    except Exception:
+        pass
+" $shp_ips >/dev/null 2>&1 || true
+    sleep 5
+  done
+) &
+shp_keep=$!
+PIDS+=("$shp_keep")
 kubectl -n disc-22 rollout restart deploy/users >/dev/null
-kubectl -n disc-22 rollout status deploy/users --timeout=3m >/dev/null || fail "shp_03: users did not roll out"
+kubectl -n disc-22 rollout status deploy/users --timeout=3m >/dev/null || { kill_tree "$shp_keep"; fail "shp_03: users did not roll out"; }
+kill_tree "$shp_keep"
 shp_final_ok=0
 end=$((SECONDS + 60))
 while (( SECONDS < end )); do
