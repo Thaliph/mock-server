@@ -406,7 +406,7 @@ pub fn patch(
         }
     }
     let volumes = json!([
-        {"name": TRUST_VOLUME, "emptyDir": {"sizeLimit": "16Mi"}},
+        {"name": TRUST_VOLUME, "emptyDir": {"sizeLimit": "32Mi"}},
         {"name": TOKEN_VOLUME, "projected": {"sources": [{"serviceAccountToken": {
             "audience": "mimic.platform.io", "expirationSeconds": 3600, "path": "token",
         }}]}},
@@ -1652,7 +1652,7 @@ mod tests {
         assert_eq!(
             doc["spec"]["volumes"],
             json!([
-                {"name": "mimic-trust", "emptyDir": {"sizeLimit": "16Mi"}},
+                {"name": "mimic-trust", "emptyDir": {"sizeLimit": "32Mi"}},
                 {"name": "mimic-token", "projected": {"sources": [{"serviceAccountToken": {
                     "audience": "mimic.platform.io", "expirationSeconds": 3600, "path": "token"
                 }}]}}

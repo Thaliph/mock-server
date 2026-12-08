@@ -196,6 +196,7 @@ async fn run(mode: Mode, set: EgressSet, script: Vec<Reply>, fallback: Reply, an
             token_file: token,
             workload: "pay".to_string(),
         }),
+        state_file: Default::default(),
     };
     let egress_metrics = EgressMetrics::default();
     let mut metrics = Metrics::new("sidecar", "test");

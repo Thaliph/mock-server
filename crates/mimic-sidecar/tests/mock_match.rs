@@ -250,6 +250,7 @@ fn start_puller(
         interval,
         max_bytes: 4 << 20,
         timeout: Duration::from_secs(5),
+        state_file: Default::default(),
         target: Some(Target {
             url: format!("https://{}", api.addr),
             ca: api.ca_pem.clone(),

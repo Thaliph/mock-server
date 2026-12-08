@@ -1495,12 +1495,13 @@ the recorder keeps the first message of each side:
   pod's API service account token. Every literal `env` value the patch writes has each `$`
   doubled, so the kubelet's `$(VAR)` expansion gives the container the value unchanged.
 - **TLS trust wiring** (F3, §5). The patch adds two volumes: `mimic-trust` (`emptyDir`,
-  `sizeLimit: 16Mi`) and `mimic-token` (projected service account token of the pod's own
+  `sizeLimit: 32Mi`) and `mimic-token` (projected service account token of the pod's own
   service account, `audience: mimic.platform.io`, `expirationSeconds: 3600`, path `token`;
   the API server rejects that audience, so the token is only good for the sidecar API).
   - `mimic-sidecar` mounts `mimic-trust` at `/mimic` (read-write; its own mount, in which it
-    owns `/mimic/state`, where it saves its mode, §8, while `mimic-trust-<n>` writes only
-    `trust/<n>` and the app containers only see a `trust/<n>` subpath, read-only) and `mimic-token` at
+    owns `/mimic/state`, where it saves its mode, §8, mesh view, §7.9, and egress snapshot,
+    §7.7, while `mimic-trust-<n>` writes only `trust/<n>` and the app containers only see a
+    `trust/<n>` subpath, read-only) and `mimic-token` at
     `/var/run/secrets/mimic.platform.io` (read-only), and gets `MIMIC_TLS_CA` (the
     deployment's root certificate, PEM), `MIMIC_TLS_EXCLUDE` (§5), `MIMIC_CONTROLLER_URL`
     (`https://<webhook service>.<namespace>.svc:<sidecar API port>`) and `MIMIC_CONTROLLER_CA`
@@ -2749,8 +2750,17 @@ held, measured and summarised, never used to answer a request.
   One WARN `egress pull failed` (`status` or `error`, `result`) per failure streak, INFO
   `egress pull recovered` when a `200` or `304` ends it; DEBUG `egress pulled` (`result`,
   `bytes`, `authorities`, `endpoints`). Logs (`target` = `egress`) never hold the token or
-  snapshot content. The snapshot lives in memory only: a restarted sidecar pulls again. At
-  `SIGTERM` the pull loop stops at once (a pull in flight is abandoned).
+  snapshot content. Each accepted `200` snapshot (an empty set included) is written (`0600`) to
+  `<MIMIC_TRUST_DIR>/state/egress.json` through `egress.tmp` and a rename before its buffer
+  is freed (`PUL-18`), removing `egress.tmp` and logging one WARN `egress state not saved`
+  per streak if writing fails; `304` and refused `200` bodies do not overwrite the file.
+  Before binding proxy listeners, a restarted sidecar reads `<MIMIC_TRUST_DIR>/state/egress.json`
+  (regular file at most `MIMIC_EGRESS_MAX_BYTES`), restores valid snapshots with `ETag` `None`
+  and `pulled` set to the file mtime (setting `mimic_egress_endpoints` and `mimic_egress_bytes`,
+  leaving `mimic_egress_last_pull_timestamp_seconds` at `0` until a live `200` or `304`, and
+  logging INFO `egress snapshot restored`), or ignores non-regular, oversized or invalid files
+  with one WARN `egress state ignored` (`target` = `egress`) and starts with an empty
+  snapshot. At `SIGTERM` the pull loop stops at once (a pull in flight is abandoned).
 - **Local view.** `GET /egress` on the sidecar admin port, loopback peers only (403 otherwise,
   as `/discovery`), answers a summary of the snapshot, sorted keys: `{"etag": "<ETag>" | null,
   "pulled": "<RFC 3339 of the last 200 or 304>" | null, "authorities": {"<authority>":
@@ -6160,6 +6170,13 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   authenticated workload pod can send arbitrary `session` IDs with `final: true` or omit
   `final` to inflate `mimic_store_sessions_total`, bounded by the per-deployment push rate
   limit and per-pod hash size.
+- (#612) **The pod `emptyDir` holds the saved egress snapshot on node disk.** While the pod
+  lives, `<MIMIC_TRUST_DIR>/state/egress.json` (`0600`) holds redacted outbound samples (the
+  same redaction guarantees as Valkey). App containers mount only their read-only `trust/<n>`
+  subpath. Existing pods keep `sizeLimit: 16Mi` until recreated; new pods use `32Mi`. If a
+  deployment sets `MIMIC_EGRESS_MAX_BYTES` too large for the remaining `emptyDir` space,
+  writing fails open with one WARN `egress state not saved` per streak and mock continues in
+  memory.
 
 ### 11.2 Failure modes (#614)
 
@@ -7871,6 +7888,16 @@ Out of scope: a policy per endpoint or per authority, a new tier, and a change o
 | SHP-01 | **F** | Periodic discovery pushes omit `"final"` or set `"final": false`. At `SIGTERM` (`Shipper::flush`), the sidecar ensures its last shipped report carries `"final": true` across all four cases: when both a pending report and current exchanges wait, it posts the pending report without `"final": true` and then the current report with `"final": true`; when only a pending report waits, it marks that pending report `"final": true` and posts it; when no exchanges wait and `sequence > 0`, it freezes and posts one empty `Report` at `sequence + 1` with `"final": true`; when `sequence == 0` and no exchanges wait, it posts nothing (NON-06). Fallback re-encodes (`413` sample strip, `400` gRPC drop, `400`/`507` inbound-only) keep `"final": true`. |
 | SHP-02 | **F** | The controller discovery-report Lua `WRITE` tracks open sessions in `mimic:v1:{<ns>/<dep>}:sessions` (`<pod>/<session>` → ms). On an applied push (`final: false`), it writes `<pod>/<session>` and refreshes the key TTL; on an applied push (`final: true`) or a duplicate `sequence` (`final: true`) whose `<pod>/<session>` field exists in `:sessions`, it removes `<pod>/<session>` and increments `mimic_store_sessions_total{end="final"}`. A status pass removes each `<pod>/<session>` older than `MIMIC_STATUS_POD_WINDOW` whose `<pod>` has no `:pulls` timestamp within `MIMIC_STATUS_POD_WINDOW`, increments `mimic_store_sessions_total{end="expired"}`, and logs WARN `session expired without final report`. |
 | SHP-03 | **F** | The `mimic_store_sessions_total` counter exposes `end="final"` and `end="expired"` in `/metrics` and is documented in the wiki operations reference. |
+
+### 12.39 SNP — Persist the egress snapshot in the pod (#612)
+
+The spec text is §7.1 "TLS trust wiring", §7.7 "Pull client", and the #612 item of §11.1. Levels are as in §12.2.
+
+| ID | Criterion |
+|---|---|
+| SNP-01 | **I.** When the sidecar accepts a `200` egress snapshot, it writes the validated JSON bytes to `<MIMIC_TRUST_DIR>/state/egress.json` (`0600`) through a temporary file (`egress.tmp`) and a rename, leaving no temporary file behind. An invalid or oversized `200` leaves the previous file unchanged. An accepted empty snapshot overwrites the file. |
+| SNP-02 | **I.** A sidecar restarted in `mock` mode with a silent or unreachable controller restores `<MIMIC_TRUST_DIR>/state/egress.json` before binding its proxy listeners and answers its first matching request from the saved snapshot with zero outbound connections. `GET /egress` lists the restored authorities, `mimic_egress_endpoints` and `mimic_egress_bytes` match the restored snapshot, and `mimic_egress_last_pull_timestamp_seconds` stays `0` until a live `200` or `304` arrives. |
+| SNP-03 | **I.** When `<MIMIC_TRUST_DIR>/state/egress.json` is not a regular file, does not parse as a valid `EgressSet`, or is larger than `MIMIC_EGRESS_MAX_BYTES`, the sidecar ignores it with one WARN `egress state ignored` (`target: "egress"`, no file content logged) and starts with an empty snapshot. |
 
 ## 13. Test strategy
 
