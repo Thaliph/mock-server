@@ -977,17 +977,24 @@ async fn pin_asset(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     let len = payload.len();
-    let (status, pinned_at_ms) = match ui
+    let (status, pinned_at_ms, outcome) = match ui
         .store
         .pin_asset(&namespace, &deployment, &digest, &payload, now_ms)
         .await
     {
-        Ok(PinOutcome::Created) => (StatusCode::CREATED, now_ms),
-        Ok(PinOutcome::Exists(at)) => (StatusCode::OK, at),
+        Ok(PinOutcome::Created) => (StatusCode::CREATED, now_ms, "created"),
+        Ok(PinOutcome::Exists(at)) => (StatusCode::OK, at, "exists"),
         Err(PinError::Name) => return StatusCode::BAD_REQUEST.into_response(),
         Err(PinError::Cap) => return StatusCode::INSUFFICIENT_STORAGE.into_response(),
         Err(PinError::Unavailable) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
+    tracing::info!(
+        namespace,
+        deployment,
+        asset = digest,
+        outcome,
+        "mock asset pinned"
+    );
     (
         status,
         Json(json!({
