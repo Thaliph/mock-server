@@ -48,6 +48,15 @@ impl PushConfig {
         let max_endpoints = number(env, "MIMIC_STORE_MAX_ENDPOINTS", 512, 1, 10_000)?;
         let var = "MIMIC_STORE_MAX_PUSH_ENDPOINTS";
         let max_push_endpoints = number(env, var, 256, 1, max_endpoints)?;
+        let ttl = duration(env, "MIMIC_STORE_TTL", 30 * DAY, 10, 365 * DAY)?;
+        let status_interval = duration(env, "MIMIC_STATUS_INTERVAL", 30, 1, 3600)?;
+        // A pinned asset keeps its expiry only while a status pass slides it (spec §7.4, §11.1).
+        if ttl < status_interval * 3 {
+            return Err(ConfigError::Rejected {
+                var: "MIMIC_STORE_TTL".into(),
+                reason: "must be at least three times MIMIC_STATUS_INTERVAL".into(),
+            });
+        }
         Ok(PushConfig {
             rate: number(env, "MIMIC_SIDECAR_API_RATE", 10, 1, 10_000)?,
             max_report: usize_of(max_report),
@@ -56,7 +65,7 @@ impl PushConfig {
             max_egress: usize_of(max_egress),
             egress_budget,
             store: StoreConfig {
-                ttl: duration(env, "MIMIC_STORE_TTL", 30 * DAY, 10, 365 * DAY)?,
+                ttl,
                 limits: Limits {
                     max_literals: number(env, "MIMIC_STORE_MAX_LITERALS", 32, 2, 1000)?,
                     max_endpoints,
@@ -72,7 +81,7 @@ impl PushConfig {
                 max_deployments: number(env, "MIMIC_STORE_MAX_DEPLOYMENTS", 50, 1, 100_000)?,
                 max_assets: number(env, "MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT", 8, 1, 64)?,
             },
-            status_interval: duration(env, "MIMIC_STATUS_INTERVAL", 30, 1, 3600)?,
+            status_interval,
             pod_window: duration(env, "MIMIC_STATUS_POD_WINDOW", 300, 1, DAY)?,
             ui_addr: env.parse_or("MIMIC_UI_ADDR", DEFAULT_UI)?,
         })

@@ -2201,6 +2201,7 @@ the recorder keeps the first message of each side:
   expire `MIMIC_STORE_TTL` after the last pass when the `MimicWorkload` is deleted or no longer
   selects the deployment. It sets `MIMIC_STORE_TTL` on unpinned `:asset:<sha256>` keys that
   currently have no expiry, and removes stale members from `:assets` whose `:asset:<sha256>` key has expired.
+  `MIMIC_STATUS_INTERVAL` is at most a third of `MIMIC_STORE_TTL`: the controller checks it at start (§10.2, §11.1).
   When the effective pinned asset is present, the pass writes in the same apply:
 
   ```yaml
@@ -4895,7 +4896,7 @@ The restarts come from `process_start_time_seconds`, so no kube-state-metrics se
 | `MIMIC_SIDECAR_API_BODY_BUDGET` | `32Mi` | Push bodies being read at once, in bytes (same syntax; at least `MIMIC_SIDECAR_API_MAX_REPORT`, at most 4Gi); from F9 egress builds hold a share too (§7.7). |
 | `MIMIC_SIDECAR_API_MAX_EGRESS` | `4Mi` | (F9) Largest egress set answered (§7.7; same syntax, 64Ki–1Gi); a larger one gets `507`. Keep it at most the sidecars' `MIMIC_EGRESS_MAX_BYTES`. |
 | `MIMIC_SIDECAR_API_EGRESS_BUDGET` | `32Mi` | (F9) Bytes of egress sets cached or being sent at once per replica (§7.7; same syntax, at least `MIMIC_SIDECAR_API_MAX_EGRESS`, at most 4Gi). |
-| `MIMIC_STORE_TTL` | `30d` | Retention of a deployment's data after its last push, and of endpoints and samples after they were last seen (§7.3); 10s–365d. From #609, in mock, outbound data does not expire for its age, and an egress answer that carries `mock` refreshes the data keys and the index entries of a deployment that is in the index (§7.3, §7.7). |
+| `MIMIC_STORE_TTL` | `30d` | Retention of a deployment's data after its last push, and of endpoints and samples after they were last seen (§7.3); 10s–365d, and at least three times `MIMIC_STATUS_INTERVAL` (#611): else the controller exits with code 2 (§11.1). From #609, in mock, outbound data does not expire for its age, and an egress answer that carries `mock` refreshes the data keys and the index entries of a deployment that is in the index (§7.3, §7.7). |
 | `MIMIC_STORE_MAX_ENDPOINTS` | `512` | Endpoints per direction and deployment in the store, 1–10000. |
 | `MIMIC_STORE_MAX_PUSH_ENDPOINTS` | `256` | Endpoints per direction in one pushed report (§7.2), 1–10000, at most `MIMIC_STORE_MAX_ENDPOINTS`. |
 | `MIMIC_STORE_MAX_AUTHORITIES` | `128` | (F8) Outbound scopes (authorities) per deployment in the store and in one push (§7.3), 1–10000. |
@@ -4903,7 +4904,7 @@ The restarts come from `process_start_time_seconds`, so no kube-state-metrics se
 | `MIMIC_STORE_SAMPLE_BUDGET` | `4Mi` | Sample bytes per deployment in the store (1Mi–1Gi). |
 | `MIMIC_STORE_MAX_DEPLOYMENTS` | `50` | Deployments with data per namespace (§7.3), 1–100000. |
 | `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` | `8` | (#611) Live pinned mock assets per deployment (§7.3, §7.5), 1–64. |
-| `MIMIC_STATUS_INTERVAL` | `30s` | Period of the `MimicWorkload` status update (§7.4), 1s–1h. |
+| `MIMIC_STATUS_INTERVAL` | `30s` | Period of the `MimicWorkload` status update (§7.4), 1s–1h, and at most a third of `MIMIC_STORE_TTL` (#611): else the controller exits with code 2 (§11.1). |
 | `MIMIC_STATUS_POD_WINDOW` | `5m` | A pod counts in `status.discovery.pods` while its last push is this recent, 1s–24h. |
 | `MIMIC_MESH_MAX_SERVICES` | `1024` | (M1) Services in one mesh view (§7.9), 1–100000; the rest is left out. Read by the controller (#441); `mesh::view` enforces it. |
 | `MIMIC_MESH_MAX_ENDPOINTS` | `10000` | (M1) Endpoints in one mesh view, 1–1000000. |
@@ -6259,6 +6260,13 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   deployment sets `MIMIC_EGRESS_MAX_BYTES` too large for the remaining `emptyDir` space,
   writing fails open with one WARN `egress state not saved` per streak and mock continues in
   memory.
+- (#611) **A pinned asset expires when no replica runs a status pass for longer than
+  `MIMIC_STORE_TTL`.** Only a status pass moves the expiry of `:asset:<sha256>` and `:assets` out
+  to `MIMIC_STORE_TTL` again (§7.4). If no replica runs a pass for longer than `MIMIC_STORE_TTL`,
+  the pinned asset expires. This happens when all replicas are down, when Valkey is down, or
+  when the `MimicWorkload` cache never synced. Each mock pull then fails closed (§7.7) until the
+  asset is pinned again. The controller does not start when `MIMIC_STORE_TTL` is less than three
+  times `MIMIC_STATUS_INTERVAL` (§10.2), so a slow pass cannot cause this alone.
 
 ### 11.2 Failure modes (#614)
 
@@ -8002,6 +8010,7 @@ The spec text is §7, §7.3, §7.4, §7.5, §7.7, §10.2 and §11.1. Levels are 
 | MAP-03 | **I** (controller sidecar API `/egress`, real Valkey). In `mock` with `spec.mock.asset`, `/egress` serves `:asset:<sha256>` (`200` and `304`, verifying SHA-256 off the async executor, stripping gRPC parts for `format=1`, recording `ETag` in `:sets`) and ignores changes to `:outbound`. Removing `spec.mock.asset` returns pulls to `:outbound`. When `:asset:<sha256>` is missing or corrupted, `/egress` (including concurrent single-flight waiters) fails closed (`200` `{"authorities":{},"format":<asked>}` with `ETag: "<format>-missing-<sha256>"` and `Mimic-Mode: mock`, never `304` on `"<format>-<sha256>"` while the key is missing, and never falling back to `:outbound`). When the key exists, `/egress` answers `304` to a pod that holds `"<format>-<sha256>"`, also when the stored bytes are corrupted now (that `ETag` is the content hash of the set the pod holds); a pod that holds nothing gets the fail-closed answer. On Valkey outage, `/egress` returns `503`. |
 | MAP-04 | **I** (controller status reconciler, real Valkey). While `WorkloadCache::is_synced()` is true, `sync_assets` sets `MIMIC_STORE_TTL` (`PEXPIRE`) on the active pinned `:asset:<sha256>` and on `:assets` at each pass (a sliding expiry: with no `MimicWorkload` left, both keys have a finite `PTTL` of at most `MIMIC_STORE_TTL` and expire), sets `MIMIC_STORE_TTL` on unpinned assets without an expiry, and drops expired members from `:assets`; before sync it touches no expiry. The status reconciler writes `status.mock.asset` and `status.mock.assetAvailable` (`true` or `false`), clears `status.mock` when unpinned, and writes WARN `mock asset conflict` when `mock` workloads disagree on `spec.mock.asset`. |
 | MAP-05 | **E** (`helm template`, `scripts/check-chart.sh`). The `MimicWorkload` CRD accepts `spec.mock.asset` (string, exact length 64, pattern `^[0-9a-f]{64}$`) and `status.mock.{asset, assetAvailable}` (`string`, `boolean`), and `deploy/helm/golden/default.yaml` matches. |
+| MAP-06 | **U** (`push_config`) and **I** (controller binary). `MIMIC_STORE_TTL` below three times `MIMIC_STATUS_INTERVAL` exits `2` before listening (FND-01) with a message that names both variables and repeats no value; exactly three times is valid. `MIMIC_STORE_TTL=20s` with the default interval exits `2`. The chart and e2e defaults (`30d`, `30s`) stay valid. |
 
 ## 13. Test strategy
 
