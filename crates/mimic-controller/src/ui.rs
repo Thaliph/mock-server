@@ -888,6 +888,12 @@ async fn list_assets(
     Ok(Json(json!({ "assets": assets })))
 }
 
+/// Why a snapshot cannot be built from the stored `:outbound`.
+enum Unpinnable {
+    Status(StatusCode),
+    Unreadable,
+}
+
 async fn pin_asset(
     State(ui): State<Ui>,
     Path((namespace, deployment)): Path<(String, String)>,
@@ -951,18 +957,18 @@ async fn pin_asset(
             hook();
         }
         let Some(mut report) = stored.parse() else {
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            return Err(Unpinnable::Unreadable);
         };
         report.re_redact(&Redactor::new(redact_names.iter().map(String::as_str)));
         let set = EgressSet::project_as(&report, FORMAT);
         if set.authorities.is_empty() {
-            return Err(StatusCode::NOT_FOUND);
+            return Err(Unpinnable::Status(StatusCode::NOT_FOUND));
         }
         let Some(payload) = set
             .to_json_capped(max_egress)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map_err(|_| Unpinnable::Status(StatusCode::INTERNAL_SERVER_ERROR))?
         else {
-            return Err(StatusCode::INSUFFICIENT_STORAGE);
+            return Err(Unpinnable::Status(StatusCode::INSUFFICIENT_STORAGE));
         };
         let digest = sha256_hex(&payload);
         Ok((digest, payload))
@@ -970,7 +976,16 @@ async fn pin_asset(
     .await;
     let (digest, payload) = match built {
         Ok(Ok(pair)) => pair,
-        Ok(Err(status)) => return status.into_response(),
+        Ok(Err(Unpinnable::Status(status))) => return status.into_response(),
+        Ok(Err(Unpinnable::Unreadable)) => {
+            tracing::error!(
+                namespace,
+                deployment,
+                key = "outbound",
+                "stored report unreadable"
+            );
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     let now_ms = SystemTime::now()
