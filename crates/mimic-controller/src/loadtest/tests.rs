@@ -222,6 +222,7 @@ fn fx_on(client: redis::Client, edit: impl FnOnce(&mut Config)) -> Fx {
             ttl: Duration::from_secs(3600),
             limits: LIMITS,
             max_deployments: 50,
+            max_assets: 8,
         },
         StoreMetrics::register(metrics.registry_mut()),
     );
@@ -335,6 +336,7 @@ impl Fx {
             pod,
             seq: None,
             json: report.to_json().unwrap(),
+            is_final: false,
         };
         self.rec.store.push(ns, dep, push).await.expect("pushed");
     }

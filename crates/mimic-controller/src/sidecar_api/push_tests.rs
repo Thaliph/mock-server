@@ -130,6 +130,7 @@ fn setup(options: Options) -> Setup {
             ttl: options.ttl,
             limits,
             max_deployments: options.max_deployments,
+            max_assets: 8,
         },
         StoreMetrics::register(metrics.registry_mut()),
     );
@@ -1027,12 +1028,63 @@ async fn ctl_12_one_line_per_push_and_the_expected_metrics() {
     }
 }
 
+mod assets;
+
+#[tokio::test]
+async fn shp_02_http_push_defaults_missing_final_to_false_and_honors_final_true() {
+    let s = setup(Options::default());
+    let report = report_of(&["/a"]);
+    let mut c = conn().await;
+    let sessions_key = format!("mimic:v1:{{{}/pay}}:sessions", s.ns);
+    let field = format!("{}/{SESSION}", pod_of("pay"));
+
+    // Omitted `final` defaults to false -> session recorded in `:sessions`.
+    let ans = push(&s, "pay", payload(SESSION, 1, &report)).await;
+    assert_eq!(ans.status, 200);
+    let open: i64 = redis::cmd("HEXISTS")
+        .arg(&sessions_key)
+        .arg(&field)
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(open, 1);
+    assert_eq!(
+        series(&s.metrics, "mimic_store_sessions_total{end=\"final\"}"),
+        None
+    );
+
+    // Non-bool `final` is malformed (400).
+    let mut bad = envelope(SESSION, 2, &report);
+    bad["final"] = json!("yes");
+    let ans = push(&s, "pay", serde_json::to_vec(&bad).unwrap()).await;
+    assert_eq!(ans.status, 400);
+
+    // Explicit `final: true` closes `:sessions` and increments `end="final"`.
+    let mut last = envelope(SESSION, 2, &report);
+    last["final"] = json!(true);
+    let ans = push(&s, "pay", serde_json::to_vec(&last).unwrap()).await;
+    assert_eq!(ans.status, 200);
+    let still_open: i64 = redis::cmd("HEXISTS")
+        .arg(&sessions_key)
+        .arg(&field)
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(still_open, 0);
+    assert_eq!(
+        series(&s.metrics, "mimic_store_sessions_total{end=\"final\"}"),
+        Some(1.0)
+    );
+}
+
 mod disconnect;
 mod egress;
 mod egress_cache;
 mod grpc;
+mod match_policy;
 mod memory;
 mod mode;
 mod relayed;
 mod retention;
+mod sets;
 mod v2;

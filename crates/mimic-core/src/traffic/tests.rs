@@ -174,7 +174,12 @@ fn all_tiers() -> Vec<Tier> {
 
 fn all_misses() -> Vec<Miss> {
     let _ = |m: Miss| match m {
-        Miss::Authority | Miss::Endpoint | Miss::Connect | Miss::Upgrade | Miss::Overload => (),
+        Miss::Authority
+        | Miss::Endpoint
+        | Miss::Connect
+        | Miss::Upgrade
+        | Miss::Overload
+        | Miss::NoMatch => (),
     };
     vec![
         Miss::Authority,
@@ -182,6 +187,8 @@ fn all_misses() -> Vec<Miss> {
         Miss::Connect,
         Miss::Upgrade,
         Miss::Overload,
+        // `NoMatch` is a `miss` request like the others: the table has one `miss` value, and the
+        // state does not depend on the reason (the match policy of #607 is the Match column).
     ]
 }
 

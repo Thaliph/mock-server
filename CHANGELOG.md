@@ -9,6 +9,12 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Upgrade notes
 
+- **Match policy `strict` is the new default (#607).** `spec.mock.match` defaults to `strict`. Existing
+  `MimicWorkload` objects without `spec.mock.match` become `strict` at upgrade, so unrecorded request
+  shapes or IDs in `mock` return `599` (`no_match`) instead of `endpoint` or `fallback`. To keep
+  the old behaviour, set `spec.mock.match: lenient` on the `MimicWorkload`. A running pod keeps its
+  old sidecar, which applies `lenient`, until the pod is recreated.
+
 - **Mode `none` is the new default (#439).** A Deployment injected by label with no `MimicWorkload` is now in
   `none`: proxied, nothing recorded, no report shipped, outbound TLS passed through. It was in `discovery`. To
   record it, create a `MimicWorkload` with `spec.mode: discovery`; pods follow within one egress pull interval,

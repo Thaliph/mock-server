@@ -221,9 +221,14 @@ impl Req {
     }
 }
 
-/// Looks up and renders the answer: `(tier, response)` or the miss.
+/// Looks up (`lenient`, as MCK-03 and MSX-02 say) and renders the answer: `(tier, response)` or the miss.
 fn ask(index: &Index, r: &Req) -> Result<(Tier, Response), Miss> {
-    r.with(|q| index.lookup(&Redactor::default(), q))
+    ask_as(index, r, MatchPolicy::Lenient)
+}
+
+/// The same under `policy`.
+fn ask_as(index: &Index, r: &Req, policy: MatchPolicy) -> Result<(Tier, Response), Miss> {
+    r.with(|q| index.lookup(&Redactor::default(), q, policy))
         .map(|hit| (hit.tier, hit.response(&r.method)))
 }
 
@@ -691,7 +696,12 @@ fn mck_04_answers_are_shared_not_copied() {
     let set = record(&[ex("GET", "/s", 200).resp(JSON, r#"{"a":1}"#)]);
     let index = index(&set);
     let r = req("GET", "/s");
-    let hit = |i: &Index| r.with(|q| i.lookup(&Redactor::default(), q).map(|h| h.answer));
+    let hit = |i: &Index| {
+        r.with(|q| {
+            i.lookup(&Redactor::default(), q, MatchPolicy::Lenient)
+                .map(|h| h.answer)
+        })
+    };
     let (a, b) = (hit(&index).expect("a hit"), hit(&index).expect("a hit"));
     assert!(std::sync::Arc::ptr_eq(&a, &b));
 }
@@ -1061,6 +1071,8 @@ fn settings(on: bool, factor: u32, passthrough: &[&str]) -> MockSettings {
         factor,
         passthrough: passthrough.iter().map(|p| p.to_string()).collect(),
         tcp: TcpPolicy::Relay,
+        matching: MatchPolicy::Strict,
+        asset: None,
     }
 }
 
@@ -1592,3 +1604,181 @@ fn grp_41_offsets_are_the_scaled_delays_summed_and_capped() {
     assert_eq!(offsets(&[], 100), Vec::<u64>::new());
     assert_eq!(offsets(&[300_000, 300_000], 100), [300_000, 300_000]);
 }
+
+// --- MAP-01 -----------------------------------------------------------------------------
+
+#[test]
+fn map_01_effective_asset_precedence_and_conflict() {
+    use super::{missing_asset_etag, valid_asset_digest};
+
+    let h1 = "0".repeat(64);
+    let h2 = "f".repeat(64);
+    assert!(valid_asset_digest(&h1));
+    assert!(valid_asset_digest(&h2));
+    assert!(!valid_asset_digest(&"0".repeat(63)));
+    assert!(!valid_asset_digest(&"0".repeat(65)));
+    assert!(!valid_asset_digest(&"A".repeat(64)));
+    assert!(!valid_asset_digest(&format!("g{}", "0".repeat(63))));
+    assert!(!valid_asset_digest(""));
+
+    assert_eq!(missing_asset_etag(2, &h1), format!("\"2-missing-{h1}\""));
+    assert_eq!(missing_asset_etag(1, &h1), format!("\"1-missing-{h1}\""));
+
+    let none_pin = MockSettings {
+        asset: Some(h1.clone()),
+        ..MockSettings::default()
+    };
+    let disc_pin = MockSettings {
+        discovery: true,
+        asset: Some(h2.clone()),
+        ..MockSettings::default()
+    };
+    let mock_plain = MockSettings {
+        mock: true,
+        ..MockSettings::default()
+    };
+    let mock_pin_1 = MockSettings {
+        mock: true,
+        asset: Some(h1.clone()),
+        ..MockSettings::default()
+    };
+    let mock_pin_2 = MockSettings {
+        mock: true,
+        asset: Some(h2.clone()),
+        ..MockSettings::default()
+    };
+    let mock_bad = MockSettings {
+        mock: true,
+        asset: Some("bad".to_string()),
+        ..MockSettings::default()
+    };
+
+    // Ignored outside mock.
+    let e = effective([&none_pin, &disc_pin]);
+    assert_eq!(e.asset, None);
+    assert!(!e.asset_conflict);
+
+    // Mock without pin ignores discovery pin; mock_plain + mock_pin_1 selects mock_pin_1 cleanly.
+    let e = effective([&disc_pin, &mock_plain]);
+    assert_eq!(e.asset, None);
+    assert!(!e.asset_conflict);
+
+    let e = effective([&mock_plain, &mock_pin_1]);
+    assert_eq!(e.asset.as_deref(), Some(h1.as_str()));
+    assert!(!e.asset_conflict);
+
+    // Identical mock pins do not conflict.
+    let e = effective([&mock_pin_1, &mock_pin_1]);
+    assert_eq!(e.asset.as_deref(), Some(h1.as_str()));
+    assert!(!e.asset_conflict);
+
+    // Distinct mock pins: first in name order wins and raises conflict.
+    let e = effective([&disc_pin, &mock_pin_1, &mock_pin_2]);
+    assert_eq!(e.asset.as_deref(), Some(h1.as_str()));
+    assert!(e.asset_conflict);
+
+    // Invalid digest is ignored and raises no conflict.
+    let e = effective([&mock_bad, &mock_pin_2]);
+    assert_eq!(e.asset.as_deref(), Some(h2.as_str()));
+    assert!(!e.asset_conflict);
+}
+
+#[test]
+fn map_01_egress_set_as_format_1_strips_grpc_and_preserves_http() {
+    use crate::discovery::egress::{FORMAT, FORMAT_1};
+    use crate::discovery::report::{Direction, Exchange, Limits, Report, Via};
+    use crate::discovery::sample::Sample;
+    use crate::grpc::frame::encode_frame;
+    use crate::grpc::wire::{Field, Message, Value as Wire};
+
+    let limits = Limits {
+        max_literals: 32,
+        max_endpoints: 64,
+        max_authorities: 16,
+        sample_budget: 1 << 20,
+    };
+    let mut report = Report::new(None);
+    let via = Via {
+        tls: false,
+        sni: None,
+        dst: None,
+    };
+    report.record_at(
+        crate::discovery::scope::ScopeKey::Authority("api.test:80".into()),
+        &via,
+        &limits,
+        &Redactor::default(),
+        &Exchange {
+            direction: Direction::Outbound,
+            port: 80,
+            method: "GET",
+            path: "/users/1",
+            status: 200,
+            head_ms: 4,
+            host: None,
+            grpc: false,
+            observation: Default::default(),
+        },
+    );
+    let framed = encode_frame(
+        false,
+        &Message {
+            fields: vec![Field {
+                number: 1,
+                value: Wire::Str("ok".into()),
+            }],
+        }
+        .encode()
+        .unwrap(),
+    )
+    .unwrap();
+    let headers = [("content-type", "application/grpc")];
+    let trailers = [("grpc-status", "0")];
+    let grpc_obs = crate::discovery::observed::Observation {
+        resp_headers: &headers,
+        resp_body: Some(&framed),
+        resp_trailers: &trailers,
+        ..Default::default()
+    };
+    report.record_at(
+        crate::discovery::scope::ScopeKey::Authority("api.test:80".into()),
+        &via,
+        &limits,
+        &Redactor::default(),
+        &Exchange {
+            direction: Direction::Outbound,
+            port: 80,
+            method: "POST",
+            path: "/pkg.Svc/Call",
+            status: 200,
+            head_ms: 5,
+            host: None,
+            grpc: true,
+            observation: grpc_obs,
+        },
+    );
+
+    let set2 = EgressSet::project_as(&report, FORMAT);
+    assert_eq!(set2.format, FORMAT);
+    let set1 = set2.clone().as_format(FORMAT_1);
+    assert_eq!(set1.format, FORMAT_1);
+    let json1 = set1.to_json().expect("serialises");
+    let reparsed = EgressSet::from_json(&json1).expect("format 1 checks cleanly");
+    assert_eq!(reparsed.format, FORMAT_1);
+    let has_grpc = reparsed
+        .authorities
+        .values()
+        .flat_map(|a| &a.endpoints)
+        .flat_map(|e| &e.samples)
+        .any(Sample::is_grpc);
+    assert!(!has_grpc);
+    let http_count = reparsed
+        .authorities
+        .values()
+        .flat_map(|a| &a.endpoints)
+        .filter(|e| !e.grpc && e.method == "GET")
+        .count();
+    assert_eq!(http_count, 1);
+}
+
+mod msx;

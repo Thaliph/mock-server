@@ -498,6 +498,8 @@ struct IntermediateRequest {
 struct PushRequest<'a> {
     session: String,
     sequence: u64,
+    #[serde(rename = "final", default)]
+    final_push: bool,
     #[serde(borrow)]
     report: &'a RawValue,
 }
@@ -742,7 +744,7 @@ impl SidecarApi {
         let extra = self.workloads.redact(&identity.namespace, deployment);
         let max_push = self.max_push_endpoints;
         let max_authorities = self.store.limits().max_authorities;
-        let (seq, version, report) =
+        let (seq, version, is_final, report) =
             tokio::task::spawn_blocking(move || prepare(&bytes, max_push, max_authorities, &extra))
                 .await
                 .map_err(|e| {
@@ -766,6 +768,7 @@ impl SidecarApi {
             pod: pod.to_string(),
             seq,
             json: report?,
+            is_final,
         };
         // The reservation goes with the push: the write goes on if the client disconnects, and
         // so does the memory it holds (SHR-18).
@@ -793,14 +796,15 @@ fn prepare(
     max_push_endpoints: usize,
     max_authorities: usize,
     extra: &[String],
-) -> (Option<SeqId>, Option<u64>, Result<String, Refusal>) {
+) -> (Option<SeqId>, Option<u64>, bool, Result<String, Refusal>) {
     let Ok(request) = serde_json::from_slice::<PushRequest>(bytes) else {
-        return (None, None, Err(invalid("malformed")));
+        return (None, None, false, Err(invalid("malformed")));
     };
+    let is_final = request.final_push;
     let Ok(seq) = SeqId::parse(&request.session, request.sequence) else {
         let hex = SeqId::parse(&request.session, 1).is_ok();
         let reason = if hex { "sequence" } else { "session" };
-        return (None, None, Err(invalid(reason)));
+        return (None, None, is_final, Err(invalid(reason)));
     };
     // The version as pushed, for the log line, also when the check refuses the report.
     #[derive(Deserialize)]
@@ -830,7 +834,7 @@ fn prepare(
         report
     });
     let report = report.and_then(|report| report.to_json().map_err(|_| UNAVAILABLE));
-    (Some(seq), version, report)
+    (Some(seq), version, is_final, report)
 }
 
 /// The Content-Length of a push, required.
@@ -1055,6 +1059,7 @@ mod tests {
                         sample_budget: 1 << 20,
                     },
                     max_deployments: 50,
+                    max_assets: 8,
                 },
                 StoreMetrics::register(metrics.registry_mut()),
             ),

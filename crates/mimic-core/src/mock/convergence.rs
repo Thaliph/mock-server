@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::relayed::{MAX_RELAYED, Relayed};
 use crate::Mode;
+use crate::discovery::egress::normalize_etag;
 
 /// The pods of a deployment by what their last egress answer carried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -119,5 +120,49 @@ pub fn relayed_status(
         .take(MAX_RELAYED)
         .map(ToString::to_string)
         .collect();
+    found
+}
+
+/// Maximum number of distinct `ETag` values in `status.mode.sets` (spec §7.4, #610).
+pub const MAX_SETS: usize = 4;
+
+/// `status.mode.sets` of a deployment (spec §7.4 "Visible mock version", #610).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SetsStatus {
+    /// At most [`MAX_SETS`] distinct valid unquoted `ETag`s in lexicographical order.
+    pub sets: Vec<String>,
+    /// `:sets` fields of in-window pods that do not pass [`normalize_etag`].
+    pub unreadable: u64,
+}
+
+/// Collects the `:sets` values of pods whose `:pulls` entry falls within `window_ms` (any valid
+/// mode, respecting clock skew), validated and deduplicated in lexicographical order up to
+/// [`MAX_SETS`] entries.
+pub fn sets_status(
+    pulls: &BTreeMap<String, String>,
+    sets: &BTreeMap<String, String>,
+    window_ms: u64,
+    now_ms: u64,
+) -> SetsStatus {
+    let mut found = SetsStatus::default();
+    let mut unique = BTreeSet::new();
+    for (pod, field) in sets {
+        let in_window = pulls.get(pod).is_some_and(|pull| {
+            matches!(
+                pulled(Mode::Mock, pull, window_ms, now_ms),
+                Pulled::Effective | Pulled::Other
+            )
+        });
+        if !in_window {
+            continue;
+        }
+        match normalize_etag(field) {
+            Some(etag) => {
+                unique.insert(etag);
+            }
+            None => found.unreadable += 1,
+        }
+    }
+    found.sets = unique.into_iter().take(MAX_SETS).collect();
     found
 }
