@@ -8012,6 +8012,18 @@ The spec text is §7, §7.3, §7.4, §7.5, §7.7, §10.2 and §11.1. Levels are 
 | MAP-05 | **E** (`helm template`, `scripts/check-chart.sh`). The `MimicWorkload` CRD accepts `spec.mock.asset` (string, exact length 64, pattern `^[0-9a-f]{64}$`) and `status.mock.{asset, assetAvailable}` (`string`, `boolean`), and `deploy/helm/golden/default.yaml` matches. |
 | MAP-06 | **U** (`push_config`) and **I** (controller binary). `MIMIC_STORE_TTL` below three times `MIMIC_STATUS_INTERVAL` exits `2` before listening (FND-01) with a message that names both variables and repeats no value; exactly three times is valid. `MIMIC_STORE_TTL=20s` with the default interval exits `2`. The chart and e2e defaults (`30d`, `30s`) stay valid. |
 
+### 12.42 JRN — Clean-cluster SRE journey (#616)
+
+Level: **E** kind e2e in `scripts/e2e-journey.sh`. It is a manual run: `CLUSTER=<new name> scripts/e2e-journey.sh`. The script exits `2` when the kind cluster `$CLUSTER` already exists, because it deletes that cluster on exit. Issue #681 tracks a CI job for it.
+
+| ID | Criterion |
+| --- | --- |
+| JRN-01 | **E.** On a clean `kind` cluster with an isolated `0600` kubeconfig, `scripts/e2e-journey.sh` installs the chart from built images into a Pod Security `restricted` namespace, creates a `selected` app namespace (`jrn-app`) with a `MimicWorkload` for `front` (`mode: none`), and deploys `front`, `users`, an HTTPS `provider`, an opaque TCP listener `tcp-echo`, and an uninjected `client`. The `front` pods carry `mimic-init`, `mimic-sidecar`, `mimic-trust-0`, and `mimic.platform.io/injected`; un-targeted workloads are not injected; calls from `client` through `front` to `users` and `provider` return `200`. |
+| JRN-02 | **E.** While `front` is in `mode: none`, requests with secret canaries succeed and the controller stores no report (`404` on `/v1/workloads/jrn-app/front`). Switching `front` to `mode: discovery` (with `spec.discovery.redact: [x-tenant-key]`) and sending HTTP and HTTPS traffic populates `status.discovery.totalEndpoints >= 3` and `status.discovery.pods >= 1` within 90 s. |
+| JRN-03 | **E.** Through a loopback port-forward to the controller read API, `GET /v1/workloads/jrn-app/front/endpoints` lists the expected inbound and outbound templates (`users.jrn-upstream.svc:8080` and `provider.jrn-upstream.svc`), `GET /v1/workloads/jrn-app/front/openapi` exports valid OpenAPI 3.1 documents matching those templates, and zero secret canaries appear in any API response, controller log, or sidecar log. |
+| JRN-04 | **E.** Switching `front` to `mode: mock` with `spec.mock.match: strict` and `spec.mock.tcp: refuse` converges `status.mode.mode == "mock"`, `status.mode.pods == 2`, and `ModeApplied=True`. Recorded HTTP and HTTPS calls return `200`; an unrecorded call returns `599` with `x-mimic-miss: 1`; an opaque TCP connection to `tcp-echo` is refused; and `users`, `provider`, and `tcp-echo` record a zero request/connection delta. |
+| JRN-05 | **E.** Enabling `loadTest.enabled=true` runs one `MimicLoadTest` against `front` in `mock` to `Succeeded` with a non-empty summary and zero real upstream calls. Uninstalling the release, deleting mimic CRDs and `mimic-system`, and restarting `front` leaves `front` running with zero mimic containers or annotations and serving `200` against live `users` and `provider`. The script writes a deterministic JSON timing summary (`schema_version: 1`, sorted keys, no secrets). |
+
 ## 13. Test strategy
 
 - **Unit** tests in `mimic-core` (pure logic) and next to the code.

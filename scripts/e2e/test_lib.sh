@@ -117,4 +117,33 @@ STUB_NO_CLUSTERS=1 TMP="$TMP" e2e_cluster_up
 grep -qx "current-context: prod-cluster" "$FAKE_HOME/.kube/config" || { echo "FAIL kind create mutated ~/.kube/config" >&2; exit 1; }
 e2e_kubeconfig_cleanup
 
-echo "test_lib: all kubeconfig isolation checks passed"
+# 5. Shared helpers from #616 are exported and e2e_ca_init + e2e_issue_cert produce valid X.509 certs.
+for fn in e2e_image_digest e2e_helm_install e2e_ui_forward e2e_ca_init e2e_issue_cert e2e_derive_python; do
+  declare -F "$fn" >/dev/null || { echo "FAIL missing helper $fn" >&2; exit 1; }
+done
+mkdir -p "$TMP/certs"
+e2e_ca_init "$TMP/certs" e2e-ca
+e2e_issue_cert "$TMP/certs" provider e2e-ca provider.jrn-upstream.svc
+openssl verify -CAfile "$TMP/certs/e2e-ca.crt" "$TMP/certs/provider.crt" >/dev/null \
+  || { echo "FAIL e2e_issue_cert did not verify against e2e_ca_init CA" >&2; exit 1; }
+ca_text=$(openssl x509 -in "$TMP/certs/e2e-ca.crt" -noout -text)
+grep -q "CA:TRUE" <<<"$ca_text" || { echo "FAIL e2e-ca.crt missing CA:TRUE" >&2; exit 1; }
+grep -q "Certificate Sign" <<<"$ca_text" || { echo "FAIL e2e-ca.crt missing Certificate Sign" >&2; exit 1; }
+
+# 6. e2e-journey.sh refuses an existing cluster (it deletes its cluster on exit): exit 2, no kind delete or create.
+cat > "$BIN_DIR/kind-log-stub" <<'SH'
+#!/usr/bin/env bash
+echo "$*" >> "$KIND_LOG"
+[[ ${1:-} == get && ${2:-} == clusters ]] && echo "$CLUSTER"
+exit 0
+SH
+mkdir -p "$TMP/jbin"
+cp "$BIN_DIR/kind-log-stub" "$TMP/jbin/kind"
+chmod +x "$TMP/jbin/kind"
+rc=0
+KIND_LOG="$TMP/kind.log" CLUSTER=jrn-exists PATH="$TMP/jbin:$PATH" bash "$ROOT/scripts/e2e-journey.sh" 2>"$TMP/jrn.err" || rc=$?
+[[ $rc == 2 ]] || { echo "FAIL e2e-journey.sh exited $rc on an existing cluster, expected 2" >&2; exit 1; }
+grep -q "jrn-exists" "$TMP/jrn.err" || { echo "FAIL refusal message does not name the cluster" >&2; exit 1; }
+! grep -qE '^(delete|create)' "$TMP/kind.log" || { echo "FAIL e2e-journey.sh ran kind delete or create on an existing cluster" >&2; exit 1; }
+
+echo "test_lib: all kubeconfig isolation and shared helper checks passed"
