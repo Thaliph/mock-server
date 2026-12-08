@@ -245,10 +245,8 @@ impl Snapshot {
                 .ok()
         });
         match (&set, &pulled) {
-            // A controller that sent no `ETag`: the set is held, but nothing names it.
-            (Some(set), Some(pulled)) => {
-                set.summary(etag.as_deref().unwrap_or(""), pulled, mode, factor)
-            }
+            // No `ETag` (a restored file, or a controller that sent none): `etag` is `null`.
+            (Some(set), Some(pulled)) => set.summary(etag.as_deref(), pulled, mode, factor),
             _ => mimic_core::discovery::egress::summary(None, mode, factor),
         }
     }

@@ -393,14 +393,14 @@ struct View<'a> {
 /// The local view of a snapshot given as its authorities, with its `ETag` and pull time.
 pub(crate) fn render_summary<'a>(
     authorities: SortedMap<&'a str, ViewAuthority<'a>>,
-    etag: &'a str,
+    etag: Option<&'a str>,
     pulled: &'a str,
     mode: Mode,
     factor: u32,
 ) -> String {
     let view = View {
         authorities,
-        etag: Some(etag),
+        etag,
         latency_factor: factor_number(factor),
         mode: mode.as_str(),
         pulled: Some(pulled),

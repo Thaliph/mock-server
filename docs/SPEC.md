@@ -2829,17 +2829,26 @@ held, measured and summarised, never used to answer a request.
   One WARN `egress pull failed` (`status` or `error`, `result`) per failure streak, INFO
   `egress pull recovered` when a `200` or `304` ends it; DEBUG `egress pulled` (`result`,
   `bytes`, `authorities`, `endpoints`). Logs (`target` = `egress`) never hold the token or
-  snapshot content. Each accepted `200` snapshot (an empty set included) is written (`0600`) to
-  `<MIMIC_TRUST_DIR>/state/egress.json` through `egress.tmp` and a rename before its buffer
-  is freed (`PUL-18`), removing `egress.tmp` and logging one WARN `egress state not saved`
-  per streak if writing fails; `304` and refused `200` bodies do not overwrite the file.
-  Before binding proxy listeners, a restarted sidecar reads `<MIMIC_TRUST_DIR>/state/egress.json`
-  (regular file at most `MIMIC_EGRESS_MAX_BYTES`), restores valid snapshots with `ETag` `None`
-  and `pulled` set to the file mtime (setting `mimic_egress_endpoints` and `mimic_egress_bytes`,
-  leaving `mimic_egress_last_pull_timestamp_seconds` at `0` until a live `200` or `304`, and
-  logging INFO `egress snapshot restored`), or ignores non-regular, oversized or invalid files
-  with one WARN `egress state ignored` (`target` = `egress`) and starts with an empty
-  snapshot. At `SIGTERM` the pull loop stops at once (a pull in flight is abandoned).
+  snapshot content.
+
+  The sidecar keeps the accepted snapshot in a file (#612):
+  - The sidecar writes each accepted `200` snapshot, an empty set included, to
+    `<MIMIC_TRUST_DIR>/state/egress.json` with mode `0600`. It writes a temporary file
+    `egress.tmp` and renames it, before it frees the buffer (`PUL-18`).
+  - A `304` and a refused `200` do not change the file.
+  - If the write fails, the sidecar removes `egress.tmp` and keeps the snapshot in memory. It
+    logs one WARN `egress state not saved` for each failure streak. A good write ends the streak.
+  - Before the sidecar binds the proxy listeners, it reads the file. The file must be a regular
+    file of at most `MIMIC_EGRESS_MAX_BYTES`.
+  - If the file holds a valid snapshot, the sidecar holds it with `ETag` `None` and sets
+    `pulled` to the modification time of the file. `GET /egress` shows `"etag": null`.
+  - The sidecar sets `mimic_egress_endpoints` and `mimic_egress_bytes` from the file and logs
+    INFO `egress snapshot restored`. `mimic_egress_last_pull_timestamp_seconds` stays `0` until a
+    live `200` or `304` arrives.
+  - If the file is not a regular file, is too large or is not valid, the sidecar starts with an
+    empty snapshot and logs one WARN `egress state ignored` (`target` = `egress`).
+
+  At `SIGTERM` the pull loop stops at once. A pull in flight is abandoned.
 - **Local view.** `GET /egress` on the sidecar admin port, loopback peers only (403 otherwise,
   as `/discovery`), answers a summary of the snapshot, sorted keys: `{"etag": "<ETag>" | null,
   "pulled": "<RFC 3339 of the last 200 or 304>" | null, "authorities": {"<authority>":
@@ -6259,10 +6268,17 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
 - (#612) **The pod `emptyDir` holds the saved egress snapshot on node disk.** While the pod
   lives, `<MIMIC_TRUST_DIR>/state/egress.json` (`0600`) holds redacted outbound samples (the
   same redaction guarantees as Valkey). App containers mount only their read-only `trust/<n>`
-  subpath. Existing pods keep `sizeLimit: 16Mi` until recreated; new pods use `32Mi`. If a
-  deployment sets `MIMIC_EGRESS_MAX_BYTES` too large for the remaining `emptyDir` space,
-  writing fails open with one WARN `egress state not saved` per streak and mock continues in
-  memory.
+  subpath. Existing pods keep `sizeLimit: 16Mi` until recreated. New pods use `32Mi`.
+  - A write does not fail when the volume reaches `sizeLimit`. The kubelet checks the size of
+    an `emptyDir` from time to time. If the volume is over `sizeLimit`, the kubelet evicts the
+    pod.
+  - `egress.tmp` and `egress.json` exist together while the sidecar writes. The two files need
+    about twice the size of the snapshot.
+  - Set `MIMIC_EGRESS_MAX_BYTES` to less than half of the `sizeLimit` of `mimic-trust`. Keep
+    room for the other files of `/mimic`.
+  - A write can fail for another reason, for example a full node disk. Then the sidecar fails
+    open. It logs one WARN `egress state not saved` for each failure streak, and mock
+    continues from memory.
 - (#611) **A pinned asset expires when no replica runs a status pass for longer than
   `MIMIC_STORE_TTL`.** Only a status pass moves the expiry of `:asset:<sha256>` and `:assets` out
   to `MIMIC_STORE_TTL` again (§7.4). If no replica runs a pass for longer than `MIMIC_STORE_TTL`,
