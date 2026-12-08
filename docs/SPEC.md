@@ -2845,8 +2845,9 @@ held, measured and summarised, never used to answer a request.
   - The sidecar sets `mimic_egress_endpoints` and `mimic_egress_bytes` from the file and logs
     INFO `egress snapshot restored`. `mimic_egress_last_pull_timestamp_seconds` stays `0` until a
     live `200` or `304` arrives.
-  - If the file is not a regular file, is too large or is not valid, the sidecar starts with an
-    empty snapshot and logs one WARN `egress state ignored` (`target` = `egress`).
+  - The file can be wrong: it is not a regular file, it is too large, or it is not valid. Then
+    the sidecar starts with an empty snapshot. It logs one WARN `egress state ignored`
+    (`target` = `egress`).
 
   At `SIGTERM` the pull loop stops at once. A pull in flight is abandoned.
 - **Local view.** `GET /egress` on the sidecar admin port, loopback peers only (403 otherwise,
@@ -4899,7 +4900,7 @@ The restarts come from `process_start_time_seconds`, so no kube-state-metrics se
 | `MIMIC_WEBHOOK_CONFIGURATION` | required | Name of the `MutatingWebhookConfiguration` whose `caBundle` the controller maintains. |
 | `MIMIC_INJECT_SIDECAR_IMAGE` | required | Image of `mimic-sidecar` in injected pods (digest recommended); the shared `mimic` image, so the injected container sets `command: [/usr/local/bin/mimic-sidecar]`. |
 | `MIMIC_INJECT_INIT_IMAGE` | required | Image of `mimic-init` in injected pods. |
-| `MIMIC_INJECT_SIDECAR_RESOURCES` | `{"requests":{"cpu":"50m","memory":"64Mi"},"limits":{"memory":"128Mi"}}` | Sidecar `resources`, JSON. |
+| `MIMIC_INJECT_SIDECAR_RESOURCES` | `{"requests":{"cpu":"50m","memory":"64Mi"},"limits":{"memory":"128Mi"}}` | Sidecar `resources`, JSON. The `sizeLimit` of the `mimic-trust` volume is fixed at `32Mi`: no variable sets it, and `MIMIC_EGRESS_MAX_BYTES` must stay less than half of it (§11.1). |
 | `MIMIC_INJECT_SIDECAR_LOG` | `info` | `MIMIC_LOG` given to injected sidecars. |
 | `MIMIC_TLS_CA_SECRET` | required | Secret of the controller's namespace holding the TLS seed (§5). |
 | `MIMIC_SIDECAR_API_ADDR` | `0.0.0.0:8444` | Sidecar API HTTPS listener (§7.2); its port is also the one given to sidecars in `MIMIC_CONTROLLER_URL`. |
@@ -4975,7 +4976,7 @@ Set by the webhook; the defaults are the values it sets.
 | `MIMIC_DISCOVERY_PUSH_INTERVAL` | `30s` | Period of the discovery push (§6, §7.2), 1s–1h. Not set by the webhook. |
 | `MIMIC_DISCOVERY_REDACT_NAMES` | empty | Extra names redacted by name (§6), comma-separated, at most 64, each 1–64 characters of `a-z0-9-_` (compared like the built-in names); the webhook sets the sorted, deduplicated union, lower-cased, of `spec.discovery.redact` of every `MimicWorkload` naming the deployment. |
 | `MIMIC_EGRESS_PULL_INTERVAL` | `60s` | (F9) Period of the egress pull (§7.7), 1s–1h. Not set by the webhook. |
-| `MIMIC_EGRESS_MAX_BYTES` | `4Mi` | (F9) Largest egress set read from the controller (§7.7; `<n>`, `<n>Ki`, `<n>Mi`, `<n>Gi`; 64Ki–1Gi). Not set by the webhook. Sized so that the pull peak and the discovery worst case fit the 128 Mi sidecar limit (PUL-18): raising it needs a larger `MIMIC_INJECT_SIDECAR_RESOURCES` memory limit. |
+| `MIMIC_EGRESS_MAX_BYTES` | `4Mi` | (F9) Largest egress set read from the controller (§7.7; `<n>`, `<n>Ki`, `<n>Mi`, `<n>Gi`; 64Ki–1Gi). Not set by the webhook. Sized so that the pull peak and the discovery worst case fit the 128 Mi sidecar limit (PUL-18): raising it needs a larger `MIMIC_INJECT_SIDECAR_RESOURCES` memory limit. It must also be less than half of the `32Mi` `sizeLimit` of the `mimic-trust` volume (§11.1, #612). |
 | `MIMIC_MODE` | `discovery` | (F10) Mode until the first pull answer (§3, §8): `none` (M0), `discovery` or `mock`. The webhook always sets it to the effective mode at admission (§7), `none` for a deployment without a `MimicWorkload`; the sidecar's own default when it is unset stays `discovery`. |
 | `MIMIC_MOCK_LATENCY_FACTOR` | `1` | (F10) Latency factor until the first pull answer (§8), a decimal 0–100 with at most 2 fractional digits. Set by the webhook when the effective factor is not 1. |
 | `MIMIC_MOCK_MAX_PENDING` | `1024` | (F10) Mocked requests pending at once (§8 "Bounds"), 1–65536; more are answered `599` (`overload`). Not set by the webhook. Sized with the 128 Mi sidecar limit (MCK-18): raising it needs a larger `MIMIC_INJECT_SIDECAR_RESOURCES` memory limit. |
@@ -6274,8 +6275,10 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
     pod.
   - `egress.tmp` and `egress.json` exist together while the sidecar writes. The two files need
     about twice the size of the snapshot.
-  - Set `MIMIC_EGRESS_MAX_BYTES` to less than half of the `sizeLimit` of `mimic-trust`. Keep
-    room for the other files of `/mimic`.
+  - `MIMIC_EGRESS_MAX_BYTES` must be less than half of the `sizeLimit` of `mimic-trust`. Keep
+    room for the other files of `/mimic`. The webhook sets `sizeLimit` to `32Mi` and does not
+    set `MIMIC_EGRESS_MAX_BYTES`, and the chart has no value for either. The two values are
+    in the code, and a unit test checks that the default `4Mi` is less than half of `32Mi`.
   - A write can fail for another reason, for example a full node disk. Then the sidecar fails
     open. It logs one WARN `egress state not saved` for each failure streak, and mock
     continues from memory.

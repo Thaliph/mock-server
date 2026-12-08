@@ -293,7 +293,7 @@ mod tests {
         assert_eq!(config.max_bytes, 4 * MIB);
         assert!(mimic_core::inject::egress_cap_fits(
             config.max_bytes,
-            (mimic_core::inject::TRUST_VOLUME_LIMIT_MIB as usize) * MIB,
+            mimic_core::inject::TRUST_VOLUME_LIMIT_MIB as usize * MIB,
         ));
     }
 }
