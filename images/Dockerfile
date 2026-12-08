@@ -6,7 +6,7 @@
 # Changing a digest here is the only way to change these images.
 
 # Valkey exporter (#378): the chart's valkey.metrics image (deploy/helm/mimic/values.yaml), v1.95.0 published 2026-10-21.
-FROM docker.io/oliver006/redis_exporter:v1.97.0@sha256:f5f903fbe77571d455ede0453b084d6840bc62fc105efac001034421cab83b99 AS redis-exporter
+FROM docker.io/oliver006/redis_exporter:v1.99.0@sha256:2c0cdc2452096b5af460d870e72fa6ee2ebb971780f443a616885685d2c0ebad AS redis-exporter
 
 # Bundled Prometheus (#379, spec §10.7): the chart's monitoring.prometheus.image, v3.15.1 published 2026-10-21
 # (GitHub release), outside the 14-day cooldown.
@@ -40,7 +40,7 @@ FROM docker.io/chromedp/headless-shell:159.0.8154.6@sha256:0a09ac93fbc9e0849dc2b
 
 # Benchmarks (#436, scripts/bench.sh): fortio v1.76.0, the load generator and the echo server of the baseline, published
 # 2026-10-11 (GitHub release), outside the 14-day cooldown.
-FROM docker.io/fortio/fortio:1.76.1@sha256:67bd926e04360c8ec39854ed1644c26c6d850b616c2f8de285f86fa4940fba3b AS fortio
+FROM docker.io/fortio/fortio:1.77.0@sha256:516a4d9369652532ce85c1a7bb7893478fb8deb8f984df01d0a7cd7bcc3afeec AS fortio
 
 # KEDA 2.21.1 (#455, spec §10.7 "Autoscaling on the admission contract"): the images of deploy/autoscaling/keda-values.yaml,
 # published 2026-11-15 (inside the 14-day cooldown until 2026-11-30; the PR merges on or after that date).
