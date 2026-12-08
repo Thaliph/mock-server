@@ -521,6 +521,28 @@ fn snp_03_invalid_oversized_or_non_regular_egress_state_is_ignored_with_one_warn
         assert!(p.wait_exit(Duration::from_secs(5)).success());
     }
 
+    // Case 1b: a FIFO at state/egress.json: an open for read would block the start (needs the regular-file guard).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(state_path(dir.path()).parent().unwrap()).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(state_path(dir.path()))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let api = rt.block_on(fake_api(vec![], Reply::Silent));
+        let mut p = sidecar(&api, dir.path(), "60s", &[]);
+        let admin = p.admin_addr();
+        p.wait_log(Duration::from_secs(5), |v| {
+            v["message"] == "egress state ignored"
+                && v["level"] == "WARN"
+                && v["target"] == "egress"
+        });
+        assert_eq!(metric(admin, "mimic_egress_endpoints "), Some(0.0));
+        p.terminate();
+        assert!(p.wait_exit(Duration::from_secs(5)).success());
+    }
+
     // Case 2: invalid JSON containing canary content -> logged once, no canary in logs.
     {
         let dir = tempfile::tempdir().unwrap();
