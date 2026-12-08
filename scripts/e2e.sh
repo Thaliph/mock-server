@@ -8314,8 +8314,9 @@ ha_14_two() { [[ $(kubectl -n ha-14 get deploy app -o jsonpath='{.status.readyRe
 ha_wait 120 ha_14_two || fail "ha_14: the second pod of app is not Ready within 2 min of the deletion of the primary"
 for ha_14_pod in $(live_pods ha-14 app=app); do ha_injected ha-14 "$ha_14_pod" || fail "ha_14: the pod $ha_14_pod has no sidecar during the failover"; done
 ha_wait 180 ha_14_valkey_ready || fail "ha_14: the 3 Valkey pods are not Ready again within 3 min"
-ha_14_replica_back() { [[ $(ha_14_role "$ha_14_primary") == slave ]] && ha_14_one_master; }
-ha_wait 120 ha_14_replica_back || fail "ha_14: the deleted pod $ha_14_primary is not a replica, or there is not exactly one primary, within 2 min"
+# A pod back within down-after-milliseconds (5 s) is never seen down: no failover, and it stays the one primary (#665).
+ha_14_replica_back() { [[ $(ha_14_role "$ha_14_primary") =~ ^(slave|master)$ ]] && ha_14_one_master; }
+ha_wait 120 ha_14_replica_back || fail "ha_14: the deleted pod $ha_14_primary has no role, or there is not exactly one primary, within 2 min"
 
 # 5. The controller stayed Ready.
 kill "$ha_14_poll" 2>/dev/null || true
