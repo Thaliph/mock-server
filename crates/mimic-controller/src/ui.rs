@@ -977,13 +977,13 @@ async fn pin_asset(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     let len = payload.len();
-    let status = match ui
+    let (status, pinned_at_ms) = match ui
         .store
         .pin_asset(&namespace, &deployment, &digest, &payload, now_ms)
         .await
     {
-        Ok(PinOutcome::Created) => StatusCode::CREATED,
-        Ok(PinOutcome::Exists) => StatusCode::OK,
+        Ok(PinOutcome::Created) => (StatusCode::CREATED, now_ms),
+        Ok(PinOutcome::Exists(at)) => (StatusCode::OK, at),
         Err(PinError::Name) => return StatusCode::BAD_REQUEST.into_response(),
         Err(PinError::Cap) => return StatusCode::INSUFFICIENT_STORAGE.into_response(),
         Err(PinError::Unavailable) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -993,7 +993,7 @@ async fn pin_asset(
         Json(json!({
             "asset": digest,
             "bytes": len,
-            "pinned_at": rfc3339(now_ms),
+            "pinned_at": rfc3339(pinned_at_ms),
         })),
     )
         .into_response()

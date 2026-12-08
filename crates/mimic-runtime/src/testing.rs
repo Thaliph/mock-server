@@ -136,21 +136,56 @@ impl Drop for Process {
     }
 }
 
+fn read_all(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    })
+}
+
 /// Runs `bin` to completion and returns its exit status, stdout and stderr.
 pub fn run(bin: &str, args: &[&str], env: &[(&str, &str)]) -> (ExitStatus, String, String) {
+    run_within(bin, args, env, Duration::from_secs(60))
+}
+
+/// Like [`run`]: kills `bin` and fails the test when it is still running after `timeout`.
+pub fn run_within(
+    bin: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+) -> (ExitStatus, String, String) {
     let mut command = Command::new(bin);
     command
         .args(args)
         .env_clear()
-        .env("PATH", std::env::var("PATH").unwrap_or_default());
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     for (k, v) in env {
         command.env(k, v);
     }
-    let out = command.output().expect("binary runs");
+    let mut child = command.spawn().expect("binary runs");
+    // The pipes are read on threads, so that a full pipe cannot block the child.
+    let stdout = read_all(child.stdout.take().expect("piped"));
+    let stderr = read_all(child.stderr.take().expect("piped"));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("process still running after {timeout:?}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
     (
-        out.status,
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
+        status,
+        stdout.join().unwrap_or_default(),
+        stderr.join().unwrap_or_default(),
     )
 }
 
@@ -191,4 +226,28 @@ pub fn wait_status(addr: SocketAddr, path: &str, want: u16, timeout: Duration) {
         thread::sleep(Duration::from_millis(50));
     }
     panic!("GET {path}: wanted {want}, last status {last}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "still running after")]
+    fn fnd_01_run_fails_a_process_that_outlives_its_deadline() {
+        run_within("sleep", &["3"], &[], Duration::from_millis(300));
+    }
+
+    #[test]
+    fn fnd_01_run_returns_the_status_and_output_of_a_process_that_ends_in_time() {
+        let (status, stdout, stderr) = run_within(
+            "sh",
+            &["-c", "echo out; echo err >&2; exit 2"],
+            &[],
+            Duration::from_secs(10),
+        );
+        assert_eq!(status.code(), Some(2));
+        assert_eq!(stdout, "out\n");
+        assert_eq!(stderr, "err\n");
+    }
 }

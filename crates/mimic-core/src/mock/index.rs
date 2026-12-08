@@ -426,7 +426,7 @@ impl Index {
 
     /// The local view of the snapshot (spec §7.7), the same as
     /// [`egress::summary`](crate::discovery::egress::summary) gives for the set it was built from.
-    pub fn summary(&self, etag: &str, pulled: &str, mode: Mode, factor: u32) -> String {
+    pub fn summary(&self, etag: Option<&str>, pulled: &str, mode: Mode, factor: u32) -> String {
         let authorities = self
             .authorities
             .iter()

@@ -159,22 +159,20 @@ async fn http_echo_server() -> SocketAddr {
     addr
 }
 
-#[tokio::test]
-async fn mav_01_access_line_carries_lookup_time_mock_set_and_omits_pre_lookup_or_no_etag() {
-    let logs = capture_logs();
+/// A mock-mode outbound listener in front of an echo server, with its snapshot and mode.
+async fn mock_listener(metrics: &mut Metrics) -> (SocketAddr, Snapshot, ModeState) {
     let dst = http_echo_server().await;
-    let mut metrics = Metrics::new("sidecar", "test");
     let config = ModeConfig {
         mode: Mode::Mock,
         factor: 100,
         ..ModeConfig::default()
     };
-    let mode = ModeState::start(&config, &mut metrics).await;
+    let mode = ModeState::start(&config, metrics).await;
     let snapshot = Snapshot::new(mode.clone());
     let mock = Mock::new(snapshot.clone(), 1, Redactor::default());
-    mock.register(&mut metrics);
-    let tunnel = TunnelMetrics::register(&mut metrics);
-    let proxy = ProxyMetrics::register(&mut metrics, 50);
+    mock.register(metrics);
+    let tunnel = TunnelMetrics::register(metrics);
+    let proxy = ProxyMetrics::register(metrics, 50);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let original: OriginalDst = Arc::new(move |_| Ok(dst));
@@ -184,6 +182,25 @@ async fn mav_01_access_line_carries_lookup_time_mock_set_and_omits_pre_lookup_or
             .with_mock(mock),
     );
     spawn_listener(listener, Direction::Outbound, shared);
+    (addr, snapshot, mode)
+}
+
+fn mock_pending(metrics: &Metrics) -> Option<u64> {
+    metrics
+        .encode()
+        .lines()
+        .find(|line| line.starts_with("mimic_mock_pending "))?
+        .rsplit(' ')
+        .next()?
+        .parse()
+        .ok()
+}
+
+#[tokio::test]
+async fn mav_01_access_line_carries_lookup_time_mock_set_and_omits_pre_lookup_or_no_etag() {
+    let logs = capture_logs();
+    let mut metrics = Metrics::new("sidecar", "test");
+    let (addr, snapshot, mode) = mock_listener(&mut metrics).await;
 
     // Check 1: verify Snapshot::current() exposes (Index, Option<Arc<str>>).
     assert!(snapshot.current().is_none());
@@ -269,7 +286,16 @@ async fn mav_01_access_line_carries_lookup_time_mock_set_and_omits_pre_lookup_or
         addr,
         b"GET /users/1 HTTP/1.1\r\nHost: users.test:8080\r\nConnection: close\r\n\r\n",
     ));
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The slow request holds the only slot once the pending gauge reads 1; it then decides
+    // without another await point, so the snapshot swap below comes after its lookup.
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    while mock_pending(&metrics) != Some(1) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for the slow request to take the slot"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     // Overload while first is pending -> omits mock_set.
     let over = send_http1(
         addr,
@@ -326,6 +352,37 @@ async fn mav_01_access_line_carries_lookup_time_mock_set_and_omits_pre_lookup_or
     let lines = wait_exchanges(&logs, 12).await;
     assert!(lines[11].get("mock").is_none());
     assert!(lines[11].get("mock_set").is_none());
+}
+
+#[tokio::test]
+async fn mav_01_snapshot_restored_from_disk_serves_without_mock_set() {
+    let logs = capture_logs();
+    let mut metrics = Metrics::new("sidecar", "test");
+    let (addr, snapshot, _mode) = mock_listener(&mut metrics).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state").join("egress.json");
+    tokio::fs::create_dir(state.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&state, egress_set(0).to_json().unwrap())
+        .await
+        .unwrap();
+
+    snapshot
+        .restore(&state, 4 << 20, &EgressMetrics::default())
+        .await;
+    assert!(snapshot.etag().is_none());
+    assert!(snapshot.current().is_some_and(|(_, set)| set.is_none()));
+
+    let rep = send_http1(
+        addr,
+        b"GET /users/1 HTTP/1.1\r\nHost: users.test:8080\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(rep.starts_with("HTTP/1.1 200"));
+    let lines = wait_exchanges(&logs, 1).await;
+    assert_eq!(lines[0]["mock"], "exact");
+    assert!(lines[0].get("mock_set").is_none());
 }
 
 #[derive(Clone)]
@@ -438,18 +495,16 @@ async fn wait_pulls(metrics: &Metrics, want: u64) {
     }
 }
 
-#[tokio::test]
-async fn mav_02_mock_set_info_tracks_active_etag_with_at_most_one_series_per_pod() {
-    let set_json = egress_set(0).to_json().unwrap();
-    let script = Arc::new(Mutex::new(VecDeque::from([
-        ApiReply::Ok(set_json.clone(), Some("\"2-aaa\"")),
-        ApiReply::NotModified,
-        ApiReply::Ok(set_json.clone(), Some("\"2-bbb\"")),
-        ApiReply::Ok(set_json.clone(), Some("\"bad etag value\"")),
-        ApiReply::Ok(set_json.clone(), Some("\"2-ccc\"")),
-        ApiReply::Ok(set_json, None),
-    ])));
-    let (addr, ca) = start_fake_api(script).await;
+type Running = (
+    tempfile::TempDir,
+    Arc<Metrics>,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+);
+
+/// A puller of the fake API with this script, over a snapshot that `held` may fill first.
+async fn start_puller(script: Vec<ApiReply>, held: Option<&str>) -> Running {
+    let (addr, ca) = start_fake_api(Arc::new(Mutex::new(VecDeque::from(script)))).await;
     let dir = tempfile::tempdir().unwrap();
     let token_path = dir.path().join("token");
     tokio::fs::write(&token_path, "test-token").await.unwrap();
@@ -458,11 +513,12 @@ async fn mav_02_mock_set_info_tracks_active_etag_with_at_most_one_series_per_pod
     let config = ModeConfig::default();
     let mode = ModeState::start(&config, &mut metrics).await;
     let snapshot = Snapshot::new(mode);
+    if let Some(etag) = held {
+        snapshot.load(egress_set(0), etag);
+    }
     let egress_metrics = EgressMetrics::default();
     egress_metrics.register(&mut metrics);
     let metrics = Arc::new(metrics);
-
-    assert!(mock_set_info_lines(&metrics).is_empty());
 
     let puller = Puller::new(
         EgressConfig {
@@ -487,6 +543,41 @@ async fn mav_02_mock_set_info_tracks_active_etag_with_at_most_one_series_per_pod
     let task = tokio::spawn(puller.run(async move {
         let _ = stop_rx.await;
     }));
+    (dir, metrics, stop_tx, task)
+}
+
+/// A `304` carries no body, so only its own branch can export the series of a snapshot that
+/// was held before the first pull (here loaded, as a restore with an `ETag` would).
+#[tokio::test]
+async fn mav_02_not_modified_exports_the_series_of_the_held_snapshot() {
+    let (_dir, metrics, stop_tx, task) =
+        start_puller(vec![ApiReply::NotModified], Some("\"2-held\"")).await;
+    assert!(mock_set_info_lines(&metrics).is_empty());
+    wait_pulls(&metrics, 1).await;
+    assert_eq!(
+        mock_set_info_lines(&metrics),
+        vec![r#"mimic_mock_set_info{etag="2-held"} 1"#]
+    );
+    let _ = stop_tx.send(());
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn mav_02_mock_set_info_tracks_active_etag_with_at_most_one_series_per_pod() {
+    let set_json = egress_set(0).to_json().unwrap();
+    let (_dir, metrics, stop_tx, task) = start_puller(
+        vec![
+            ApiReply::Ok(set_json.clone(), Some("\"2-aaa\"")),
+            ApiReply::NotModified,
+            ApiReply::Ok(set_json.clone(), Some("\"2-bbb\"")),
+            ApiReply::Ok(set_json.clone(), Some("\"bad etag value\"")),
+            ApiReply::Ok(set_json.clone(), Some("\"2-ccc\"")),
+            ApiReply::Ok(set_json, None),
+        ],
+        None,
+    )
+    .await;
+    assert!(mock_set_info_lines(&metrics).is_empty());
 
     wait_pulls(&metrics, 1).await;
     assert_eq!(

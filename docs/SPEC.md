@@ -2340,7 +2340,8 @@ the recorder keeps the first message of each side:
     `Content-Type: application/json` (`415`), reject non-loopback `Origin` (`403`), reject
     `Sec-Fetch-Site` outside `same-origin` or `none` (`403`), limit the body to 1 KiB (`413`), and
     accept only an empty body or `{}` (`400`). Returns `201` on creation or `200` when already
-    pinned, with `{"asset": "<sha256>", "pinned_at": "<RFC 3339>", "bytes": <len>}`; `404` when the
+    pinned, with `{"asset": "<sha256>", "pinned_at": "<RFC 3339>", "bytes": <len>}`. `pinned_at`
+    is the time stored in `:assets`, also on `200`. `404` when the
     deployment has no outbound endpoints; `507` when `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` live
     assets already exist or the snapshot exceeds `MIMIC_SIDECAR_API_MAX_EGRESS`.
 
@@ -2728,7 +2729,7 @@ held, measured and summarised, never used to answer a request.
     cannot take a place that a push would be refused. A deployment that left the index (no
     applied push and no pull for `MIMIC_STORE_TTL`) is not refreshed again.
   - (#610) In `discovery` and `mock`, the task that writes `:pulls` also writes `:sets` `<pod>`
-    to the normalised unquoted `ETag` of that `200` or `304` answer (`§7.3`). In `none`, the
+    to the normalised unquoted `ETag` of that `200` or `304` answer (§7.3). In `none`, the
     task clears `<pod>` from `:sets` (`HDEL`) so a pod in `none` leaves only `:pulls` (`NON-06`,
     `NON-08`).
   - (#611) When effective mode is `mock` and `spec.mock.asset` pins `<sha256>`, the controller
@@ -2737,10 +2738,12 @@ held, measured and summarised, never used to answer a request.
     `If-None-Match` only when `:asset:<sha256>` exists). Format 1 strips gRPC sample parts and
     answers with `ETag: "1-<sha256>"` (`304` on matching `If-None-Match` only when
     `:asset:<sha256>` exists). When `:asset:<sha256>` is absent, fails its SHA-256 check, or fails
-    `EgressSet::from_json`, the controller logs ERROR once (`pinned mock asset missing` or
-    `pinned mock asset unreadable`) and fails closed: `200` `{"authorities": {}, "format": <asked>}`
-    with `ETag: "<format>-missing-<sha256>"` and `Mimic-Mode: mock` (or `304` when `If-None-Match`
-    already holds that missing `ETag`). When `:asset:<sha256>` exists, a pod that holds
+    `EgressSet::from_json`, the controller logs ERROR once per failure streak of the deployment
+    (`pinned mock asset missing` or `pinned mock asset unreadable`, one streak for each message;
+    a `200` answer with the set of the asset ends both, a `304` does not) and fails closed: `200`
+    `{"authorities": {}, "format": <asked>}` with `ETag: "<format>-missing-<sha256>"` and
+    `Mimic-Mode: mock` (or `304` when `If-None-Match` already holds
+    that missing `ETag`). When `:asset:<sha256>` exists, a pod that holds
     `"<format>-<sha256>"` gets `304` without a read of the bytes, also when they are corrupted
     now: that `ETag` is the content hash of the set the pod holds. On Valkey outage, the
     controller answers `503`. In `none`
@@ -2830,17 +2833,26 @@ held, measured and summarised, never used to answer a request.
   One WARN `egress pull failed` (`status` or `error`, `result`) per failure streak, INFO
   `egress pull recovered` when a `200` or `304` ends it; DEBUG `egress pulled` (`result`,
   `bytes`, `authorities`, `endpoints`). Logs (`target` = `egress`) never hold the token or
-  snapshot content. Each accepted `200` snapshot (an empty set included) is written (`0600`) to
-  `<MIMIC_TRUST_DIR>/state/egress.json` through `egress.tmp` and a rename before its buffer
-  is freed (`PUL-18`), removing `egress.tmp` and logging one WARN `egress state not saved`
-  per streak if writing fails; `304` and refused `200` bodies do not overwrite the file.
-  Before binding proxy listeners, a restarted sidecar reads `<MIMIC_TRUST_DIR>/state/egress.json`
-  (regular file at most `MIMIC_EGRESS_MAX_BYTES`), restores valid snapshots with `ETag` `None`
-  and `pulled` set to the file mtime (setting `mimic_egress_endpoints` and `mimic_egress_bytes`,
-  leaving `mimic_egress_last_pull_timestamp_seconds` at `0` until a live `200` or `304`, and
-  logging INFO `egress snapshot restored`), or ignores non-regular, oversized or invalid files
-  with one WARN `egress state ignored` (`target` = `egress`) and starts with an empty
-  snapshot. At `SIGTERM` the pull loop stops at once (a pull in flight is abandoned).
+  snapshot content.
+
+  The sidecar keeps the accepted snapshot in a file (#612):
+  - The sidecar writes each accepted `200` snapshot, an empty set included, to
+    `<MIMIC_TRUST_DIR>/state/egress.json` with mode `0600`. It writes a temporary file
+    `egress.tmp` and renames it, before it frees the buffer (`PUL-18`).
+  - A `304` and a refused `200` do not change the file.
+  - If the write fails, the sidecar removes `egress.tmp` and keeps the snapshot in memory. It
+    logs one WARN `egress state not saved` for each failure streak. A good write ends the streak.
+  - Before the sidecar binds the proxy listeners, it reads the file. The file must be a regular
+    file of at most `MIMIC_EGRESS_MAX_BYTES`.
+  - If the file holds a valid snapshot, the sidecar holds it with `ETag` `None` and sets
+    `pulled` to the modification time of the file. `GET /egress` shows `"etag": null`.
+  - The sidecar sets `mimic_egress_endpoints` and `mimic_egress_bytes` from the file and logs
+    INFO `egress snapshot restored`. `mimic_egress_last_pull_timestamp_seconds` stays `0` until a
+    live `200` or `304` arrives.
+  - If the file is not a regular file, is too large or is not valid, the sidecar starts with an
+    empty snapshot and logs one WARN `egress state ignored` (`target` = `egress`).
+
+  At `SIGTERM` the pull loop stops at once. A pull in flight is abandoned.
 - **Local view.** `GET /egress` on the sidecar admin port, loopback peers only (403 otherwise,
   as `/discovery`), answers a summary of the snapshot, sorted keys: `{"etag": "<ETag>" | null,
   "pulled": "<RFC 3339 of the last 200 or 304>" | null, "authorities": {"<authority>":
@@ -6260,17 +6272,34 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
 - (#612) **The pod `emptyDir` holds the saved egress snapshot on node disk.** While the pod
   lives, `<MIMIC_TRUST_DIR>/state/egress.json` (`0600`) holds redacted outbound samples (the
   same redaction guarantees as Valkey). App containers mount only their read-only `trust/<n>`
-  subpath. Existing pods keep `sizeLimit: 16Mi` until recreated; new pods use `32Mi`. If a
-  deployment sets `MIMIC_EGRESS_MAX_BYTES` too large for the remaining `emptyDir` space,
-  writing fails open with one WARN `egress state not saved` per streak and mock continues in
-  memory.
+  subpath. Existing pods keep `sizeLimit: 16Mi` until recreated. New pods use `32Mi`.
+  - A write does not fail when the volume reaches `sizeLimit`. The kubelet checks the size of
+    an `emptyDir` from time to time. If the volume is over `sizeLimit`, the kubelet evicts the
+    pod.
+  - `egress.tmp` and `egress.json` exist together while the sidecar writes. The two files need
+    about twice the size of the snapshot.
+  - Set `MIMIC_EGRESS_MAX_BYTES` to less than half of the `sizeLimit` of `mimic-trust`. Keep
+    room for the other files of `/mimic`.
+  - A write can fail for another reason, for example a full node disk. Then the sidecar fails
+    open. It logs one WARN `egress state not saved` for each failure streak, and mock
+    continues from memory.
 - (#611) **A pinned asset expires when no replica runs a status pass for longer than
   `MIMIC_STORE_TTL`.** Only a status pass moves the expiry of `:asset:<sha256>` and `:assets` out
   to `MIMIC_STORE_TTL` again (§7.4). If no replica runs a pass for longer than `MIMIC_STORE_TTL`,
   the pinned asset expires. This happens when all replicas are down, when Valkey is down, or
   when the `MimicWorkload` cache never synced. Each mock pull then fails closed (§7.7) until the
   asset is pinned again. The controller does not start when `MIMIC_STORE_TTL` is less than three
-  times `MIMIC_STATUS_INTERVAL` (§10.2), so a slow pass cannot cause this alone.
+  times `MIMIC_STATUS_INTERVAL` (§10.2), so the settings leave a margin of three passes. This check
+  limits the configuration. It does not limit how long a pass takes. A slow API server (#606) can
+  make a pass last longer than `MIMIC_STORE_TTL`. This is most likely when `MIMIC_STORE_TTL` is
+  near its minimum of 10 s.
+- (#611) **A rule added to `spec.discovery.redact` after a pin never reaches the pinned asset.**
+  `:asset:<sha256>` holds the bytes that were redacted when the asset was pinned. They never
+  change, because the digest is their hash. The controller applies a new redaction rule to
+  `:report`, `:outbound` and `:grpc` only (§6). To remove a value that a new rule covers, pin the
+  asset again after the rule is active. Then point `spec.mock.asset` at the new digest and wait for
+  `MIMIC_STORE_TTL`, or delete the old `:asset:<sha256>` key (Operations, reset), so that the old
+  asset goes away.
 
 ### 11.2 Failure modes (#614)
 
@@ -7788,7 +7817,7 @@ The spec text is in §7.3 (*Retention in mock*, *The store holds the mocks*, the
 | MRT-01 | **U** (`mimic-core`). `drop_expired` with the directions `inbound` only and a report whose inbound and outbound endpoints, samples and outbound scopes all have `last_seen` older than the TTL: it drops every inbound item and keeps every outbound item byte for byte. With both directions, it drops all of them, as CTL-04 and SHR-05. **I** (controller, fake API server, Valkey). With `MIMIC_STORE_TTL=1d`, a stored `:outbound` and `:grpc` with `last_seen` 40 days old, and a `MimicWorkload` in `mock`: an applied push of fresh inbound data leaves `:outbound` and `:grpc` byte-identical and keeps the `ETag` of the egress answer. `mimic_store_expired_total` does not change. The same push with the effective mode `discovery` drops the outbound endpoints, samples and scopes and counts them in `mimic_store_expired_total`. With a `MimicWorkload` cache that has not synced, a push of aged data and then a push of fresh data leave `:outbound` and `:grpc` byte-identical. |
 | MRT-02 | **I** (sidecar, fake sidecar API). A sidecar in mock that holds a snapshot with 3 endpoints receives a `200` with `Mimic-Mode: mock` and an empty set: it writes exactly one WARN `mock set emptied` with `endpoints` 3, counts `mimic_egress_pulls_total{result="emptied"}` 1 and `result="ok"` 0 for that pull, and a mocked call then gets `599`. The next pull gets `304` and writes no WARN. A sidecar in `discovery`, a sidecar in mock that holds an empty snapshot, a `200` with `Mimic-Mode: discovery` and an empty set, and a `200` with `Mimic-Mode: mock` and a set of 2 endpoints received by a sidecar in mock that holds 3, write no WARN and count `ok`. The log line holds no snapshot content. |
 | MRT-03 | **D** (documentation review). `docs/wiki/Operations.md` "Reset" says that the store holds the mocks: a reset of a deployment's keys, or of a Valkey without persistence, empties its mock, and every mocked call gets `599`. It no longer says that the store is safe to delete. It names `mock set emptied` and `mimic_egress_pulls_total{result="emptied"}` as the signals. `docs/wiki/Egress-endpoint.md` lists `emptied`. |
-| MRT-04 | **I** (controller, fake API server, Valkey). With `MIMIC_STORE_TTL=10s` and a `MimicWorkload` in `mock`, a pod that pulls every 2 s and pushes nothing keeps `:report`, `:outbound`, `:grpc` and `:meta` of its deployment for 30 s, each with an expiry of at most 10 s. The keys of another deployment of the namespace expire after 10 s (+ 2 s). With the effective mode `discovery`, the pulls do not refresh the keys, and they expire after 10 s (+ 2 s). A pull when the keys are absent creates no key but the `:pulls` field. **Cap** (`MIMIC_STORE_MAX_DEPLOYMENTS=2`, `MIMIC_STORE_TTL=10s`): with deployments `a` and `b` in mock, which pull every 2 s and push nothing, for 25 s, `mimic:v1:ns:<ns>` still holds both with a score that is at most 10 s old, `mimic:v1:workloads` too, and a push of a third deployment `c` is refused with `507`. A pull of a deployment that is not in the index (`d`, with a `:report` key set by hand) refreshes nothing and adds nothing to the indexes. |
+| MRT-04 | **I** (controller, fake API server, Valkey). With the store configured directly with a TTL of 10 s (not with `MIMIC_STORE_TTL=10s`, which the controller refuses at the default `MIMIC_STATUS_INTERVAL`, §10.2) and a `MimicWorkload` in `mock`, a pod that pulls every 2 s and pushes nothing keeps `:report`, `:outbound`, `:grpc` and `:meta` of its deployment for 30 s, each with an expiry of at most 10 s. The keys of another deployment of the namespace expire after 10 s (+ 2 s). With the effective mode `discovery`, the pulls do not refresh the keys, and they expire after 10 s (+ 2 s). A pull when the keys are absent creates no key but the `:pulls` field. **Cap** (`MIMIC_STORE_MAX_DEPLOYMENTS=2` and a store TTL of 10 s): with deployments `a` and `b` in mock, which pull every 2 s and push nothing, for 25 s, `mimic:v1:ns:<ns>` still holds both with a score that is at most 10 s old, `mimic:v1:workloads` too, and a push of a third deployment `c` is refused with `507`. A pull of a deployment that is not in the index (`d`, with a `:report` key set by hand) refreshes nothing and adds nothing to the indexes. |
 | MRT-05 | **I** (controller, fake API server, Valkey). A stored `:outbound` holds a sample with the value `v` in the response header `x-xtrafield`. Without a `spec.discovery.redact` name for it, a push leaves the value. After a `MimicWorkload` of the deployment gets `spec.discovery.redact: [xtrafield]`, the next applied push stores that header redacted in `:outbound` and in the answer of the egress route, also with the effective mode `mock`, and a report that the rules do not change is byte-identical before and after. The controller re-redacts once for a set of rules: a second push does not run the redaction again (counted by a test hook), and a new name runs it again. A write that fails (the script refuses it) does not mark the set as done. |
 | MRT-06 | **I** (controller, two `Store` replicas on one Valkey). Replica A holds `spec.discovery.redact: [xtrafield]` and Replica B holds the older empty rule set. After an `A -> B -> A` write sequence (where B introduces a sample holding header `x-xtrafield`), a `B -> A` write sequence, or an upgrade from stored `:meta` without `redaction_digest`, the next applied write by A sees `:meta` `redaction_digest` differs or is absent, re-redacts `:outbound`, and updates `:meta` `redaction_digest` to A's rule digest; a subsequent write by a second replica holding A's rule digest skips re-redaction. |
 
@@ -8010,7 +8039,7 @@ The spec text is §7, §7.3, §7.4, §7.5, §7.7, §10.2 and §11.1. Levels are 
 | ID | Criterion |
 |---|---|
 | MAP-01 | **U** (`mimic-core`). `MockSettings.asset` and `Effective.{asset, asset_conflict}` compute the first `mock` `MimicWorkload` in name order with a valid 64-char lower-case hex SHA-256 (`valid_asset_digest`), mark `asset_conflict` only when multiple distinct valid digests exist among `mock` workloads, and ignore `spec.mock.asset` in `discovery` and `none`. `missing_asset_etag` produces `"<format>-missing-<digest>"`. `EgressSet::as_format(1)` removes gRPC parts from every sample while preserving non-gRPC fields. |
-| MAP-02 | **I** (controller store + UI router, real Valkey). `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` defaults to `8` (`1..=64`, invalid exits `2`). `Keys` includes `:assets` and `:asset:<sha256>` under the `{<ns>/<dep>}` hash tag. `pin_asset` creates new `:asset:<sha256>` keys with `MIMIC_STORE_TTL` (never calling `PERSIST` directly), sets `MIMIC_STORE_TTL` on `:assets` if not already persisted, and leaves TTL finite on idempotent re-pin. `POST /v1/workloads/<ns>/<dep>/assets` acquires the render permit before reading Valkey, re-redacts `:outbound`/`:grpc` with `spec.discovery.redact`, serialises within `MIMIC_SIDECAR_API_MAX_EGRESS` using a capped writer, pins canonical format-2 `EgressSet` bytes under their SHA-256, returns `201` on creation and `200` when already pinned, `404` when no outbound data exists, `507` at cap (after cleaning expired `:assets` members) or over `max_egress`, rejects bad `Content-Type` (`415`), cross-site `Origin` or `Sec-Fetch-Site` (`403`), bodies over 1 KiB (`413`), and bad names or non-empty JSON bodies (`400`), keeps pinned bytes unchanged after later pushes, and returns `Allow: GET, HEAD, POST` on `405`. `GET /v1/workloads/<ns>/<dep>/assets` lists live pinned assets (`pinned_at` in RFC 3339, `bytes`). `read_asset` verifies SHA-256 on a blocking thread and fails closed when stored bytes do not match their `<sha256>` digest. |
+| MAP-02 | **I** (controller store + UI router, real Valkey). `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` defaults to `8` (`1..=64`, invalid exits `2`). `Keys` includes `:assets` and `:asset:<sha256>` under the `{<ns>/<dep>}` hash tag. `pin_asset` creates new `:asset:<sha256>` keys with `MIMIC_STORE_TTL` (never calling `PERSIST` directly), sets `MIMIC_STORE_TTL` on `:assets` if not already persisted, and leaves TTL finite on idempotent re-pin. `POST /v1/workloads/<ns>/<dep>/assets` acquires the render permit before reading Valkey, re-redacts `:outbound`/`:grpc` with `spec.discovery.redact`, serialises within `MIMIC_SIDECAR_API_MAX_EGRESS` using a capped writer, pins canonical format-2 `EgressSet` bytes under their SHA-256, returns `201` on creation and `200` when already pinned (with `pinned_at` of the stored pin time on both), `404` when no outbound data exists, `507` at cap (after cleaning expired `:assets` members) or over `max_egress`, rejects bad `Content-Type` (`415`), cross-site `Origin` or `Sec-Fetch-Site` (`403`), bodies over 1 KiB (`413`), and bad names or non-empty JSON bodies (`400`), keeps pinned bytes unchanged after later pushes, and returns `Allow: GET, HEAD, POST` on `405`. `GET /v1/workloads/<ns>/<dep>/assets` lists live pinned assets (`pinned_at` in RFC 3339, `bytes`). `read_asset` verifies SHA-256 on a blocking thread and fails closed when stored bytes do not match their `<sha256>` digest. |
 | MAP-03 | **I** (controller sidecar API `/egress`, real Valkey). In `mock` with `spec.mock.asset`, `/egress` serves `:asset:<sha256>` (`200` and `304`, verifying SHA-256 off the async executor, stripping gRPC parts for `format=1`, recording `ETag` in `:sets`) and ignores changes to `:outbound`. Removing `spec.mock.asset` returns pulls to `:outbound`. When `:asset:<sha256>` is missing or corrupted, `/egress` (including concurrent single-flight waiters) fails closed (`200` `{"authorities":{},"format":<asked>}` with `ETag: "<format>-missing-<sha256>"` and `Mimic-Mode: mock`, never `304` on `"<format>-<sha256>"` while the key is missing, and never falling back to `:outbound`). When the key exists, `/egress` answers `304` to a pod that holds `"<format>-<sha256>"`, also when the stored bytes are corrupted now (that `ETag` is the content hash of the set the pod holds); a pod that holds nothing gets the fail-closed answer. On Valkey outage, `/egress` returns `503`. |
 | MAP-04 | **I** (controller status reconciler, real Valkey). While `WorkloadCache::is_synced()` is true, `sync_assets` sets `MIMIC_STORE_TTL` (`PEXPIRE`) on the active pinned `:asset:<sha256>` and on `:assets` at each pass (a sliding expiry: with no `MimicWorkload` left, both keys have a finite `PTTL` of at most `MIMIC_STORE_TTL` and expire), sets `MIMIC_STORE_TTL` on unpinned assets without an expiry, and drops expired members from `:assets`; before sync it touches no expiry. The status reconciler writes `status.mock.asset` and `status.mock.assetAvailable` (`true` or `false`), clears `status.mock` when unpinned, and writes WARN `mock asset conflict` when `mock` workloads disagree on `spec.mock.asset`. |
 | MAP-05 | **E** (`helm template`, `scripts/check-chart.sh`). The `MimicWorkload` CRD accepts `spec.mock.asset` (string, exact length 64, pattern `^[0-9a-f]{64}$`) and `status.mock.{asset, assetAvailable}` (`string`, `boolean`), and `deploy/helm/golden/default.yaml` matches. |

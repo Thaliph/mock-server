@@ -9,6 +9,12 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Upgrade notes
 
+- **The controller exits `2` when `MIMIC_STORE_TTL` is less than 3 times `MIMIC_STATUS_INTERVAL` (#611).**
+  A pinned mock asset stays in Valkey only while a status pass moves its expiry again. The check keeps
+  a margin of three passes. The defaults (`30d` and `30s`) are far inside the limit, and the chart does not
+  set `MIMIC_STORE_TTL`. If you set a custom `MIMIC_STORE_TTL`, check it against `MIMIC_STATUS_INTERVAL`
+  before you upgrade.
+
 - **Match policy `strict` is the new default (#607).** `spec.mock.match` defaults to `strict`. Existing
   `MimicWorkload` objects without `spec.mock.match` become `strict` at upgrade, so unrecorded request
   shapes or IDs in `mock` return `599` (`no_match`) instead of `endpoint` or `fallback`. To keep
