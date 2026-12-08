@@ -10,7 +10,7 @@ use crate::resources::KINDS;
 use crate::store::{ReadError, keys, valid_name};
 
 /// The pinned `swagger-ui-dist` version (`ui/package.json`; a test checks they agree).
-const SWAGGER_VERSION: &str = "5.35.0";
+const SWAGGER_VERSION: &str = "5.36.0";
 
 const HTML: &str = "text/html; charset=utf-8";
 const JS: &str = "text/javascript; charset=utf-8";
