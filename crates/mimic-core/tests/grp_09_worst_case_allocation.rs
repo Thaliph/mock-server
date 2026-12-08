@@ -6,7 +6,8 @@ use mimic_core::grpc::wire::{MAX_FIELDS, Message};
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
-/// The GRP-09 bound on what `Message::decode` allocates, as a multiple of the input.
+/// The GRP-09 bound on what `Message::decode` allocates, as a multiple of the input: a field
+/// costs 40 B, 72 B when length-delimited, plus the bytes of a string, and owns 2 bytes or more.
 const BOUND: u64 = 36;
 
 fn var(number: u8, v: u8) -> Vec<u8> {

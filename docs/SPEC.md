@@ -1244,7 +1244,9 @@ the payload not a message. A length-delimited value is, in this order: empty, th
 a **nested message** when its bytes parse fully as fields; a **string** when valid UTF-8;
 else **bytes**. Bounds: nesting depth 32 (below it a value is a string or bytes), 4096
 fields per payload tree, 256 KiB per payload; beyond them a top-level payload is an error and
-a nested one stays a string or bytes. No recursion on untrusted depth other than the bound.
+a nested one stays a string or bytes. When the field budget runs out, nested payloads get it
+depth first, in field-number order, then in wire order. No recursion on untrusted depth other
+than the bound.
 
 Canonical JSON, keys in field-number order: a message is an object keyed by the decimal
 field number (`{"1": "abc", "2": {"1": 5}}`); a field that occurs more than once is an array
@@ -6850,7 +6852,7 @@ Levels as in §12.2, plus **F**, a fuzz target run by CI. Criteria `GRP-xx`; the
 | GRP-06 | **U.** Bounds: 32 nested messages are read as messages and the 33rd level is a string or bytes; 4096 fields are read and 4097 are an error at the top level and leave a nested payload as bytes; 256 KiB is read and 256 KiB + 1 is an error; a 200 000-level nested input does not overflow the stack; no input panics (property, random bytes). |
 | GRP-07 | **U.** Canonical JSON (§6.2): `{"1": "abc", "2": {"1": 5}}` for its encoding; repeats as arrays; `$bytes`, `$fixed32` and `$fixed64` forms; keys in numeric order; the same bytes always give the same text. |
 | GRP-08 | **U.** Round trip: for a canonical encoding, `encode(from_json(to_json(decode(b))))` is `b` (property, ≥ 10 000 random trees); `from_json` refuses a depth beyond 32, a key that is not a canonical field number (`0`, `01`, `a`), a negative or fractional number, a boolean, a null, an empty array, a nested array, an unknown `$` key, and an encoding beyond 256 KiB. |
-| GRP-09 | **U.** A recorded 4 KiB message (a fixture holding every wire type, nested messages, a repeated field and a string) decodes to its expected JSON, the decoder allocates less than 8 times the input, and the JSON re-encodes to the fixture. |
+| GRP-09 | **U.** A recorded 4 KiB message (a fixture holding every wire type, nested messages, a repeated field and a string) decodes to its expected JSON, the decoder allocates less than 8 times the input, and the JSON re-encodes to the fixture. On any payload, the decoder allocates at most 36 times the input (64-bit targets). Adversarial payloads of 2-byte fields (4096 varints, 4096 empty values, nested one-field payloads, 31 levels of 128 fields) stay at or below this bound. |
 | GRP-10 | **F.** A fuzz target `grpc` feeds arbitrary bytes, split at arbitrary offsets, to the frame parser (the same messages whatever the split) and each payload to the wire reader and the gzip decoder: no panic, no allocation beyond the bounds of §6.2, and a payload that decodes writes JSON that reads back, whose encoding decodes and re-encodes to the same bytes. Same CI schedule as DSC-23. |
 | GRP-11 | **D** (review). §6.2 describes the decoded form; the security review of #459 finds no recursion beyond depth 32, no allocation beyond the bounds, and a bounded gzip inflation. |
 | GRP-12 | **U.** Metadata (§6.3): `authorization: Bearer x` gives `Bearer mimic-token`, `x-api-key` gives `mimic-api-key`, a neutral name and value are kept; any `-bin` value (`trace-bin`, `x-note-bin`, any case) gives `mimic-secret`, and `authorization-bin` gives `mimic-auth`; a name of the extra names gives `mimic-secret`. |
