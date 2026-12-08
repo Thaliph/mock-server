@@ -1654,7 +1654,7 @@ mod tests {
     const JAVA: &str = "-Djavax.net.ssl.trustStore=/etc/mimic/tls/truststore.p12 -Djavax.net.ssl.trustStoreType=PKCS12 -Djavax.net.ssl.trustStorePassword=mimic";
 
     #[test]
-    fn snp_01_a_cap_of_half_the_trust_volume_or_more_is_refused() {
+    fn snp_04_a_cap_of_half_the_trust_volume_or_more_is_refused() {
         let limit = TRUST_VOLUME_LIMIT_MIB as usize * 1024 * 1024;
         assert!(egress_cap_fits(4 * 1024 * 1024, limit));
         assert!(egress_cap_fits(limit / 2 - 1, limit));
@@ -1663,7 +1663,7 @@ mod tests {
     }
 
     #[test]
-    fn snp_01_the_patch_gives_the_trust_volume_its_limit_constant() {
+    fn snp_04_the_patch_gives_the_trust_volume_its_limit_constant() {
         let doc = apply(&pod());
         assert_eq!(
             doc["spec"]["volumes"][0]["emptyDir"]["sizeLimit"],

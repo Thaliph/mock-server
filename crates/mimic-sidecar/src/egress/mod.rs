@@ -288,7 +288,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn snp_01_the_default_cap_fits_the_trust_volume() {
+    fn snp_04_the_default_cap_fits_the_trust_volume() {
         let config = EgressConfig::from_env(&Env::from_pairs([]), Path::new("")).unwrap();
         assert_eq!(config.max_bytes, 4 * MIB);
         assert!(mimic_core::inject::egress_cap_fits(
