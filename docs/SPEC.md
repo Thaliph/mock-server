@@ -2738,7 +2738,8 @@ held, measured and summarised, never used to answer a request.
     (`pinned mock asset missing` or `pinned mock asset unreadable`, one streak for each message;
     a `200` answer with the set of the asset ends both, a `304` does not) and fails closed: `200`
     `{"authorities": {}, "format": <asked>}` with `ETag: "<format>-missing-<sha256>"` and
-    `Mimic-Mode: mock` (or `304` when `If-None-Match` already holds that missing `ETag`). When `:asset:<sha256>` exists, a pod that holds
+    `Mimic-Mode: mock` (or `304` when `If-None-Match` already holds
+    that missing `ETag`). When `:asset:<sha256>` exists, a pod that holds
     `"<format>-<sha256>"` gets `304` without a read of the bytes, also when they are corrupted
     now: that `ETag` is the content hash of the set the pod holds. On Valkey outage, the
     controller answers `503`. In `none`
