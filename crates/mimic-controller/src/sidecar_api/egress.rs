@@ -17,7 +17,7 @@ use axum::body::Bytes;
 use axum::http::HeaderName;
 use axum::http::HeaderValue;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
-use mimic_core::discovery::egress::{EgressSet, composite_hex, etag, matches_etag};
+use mimic_core::discovery::egress::{EgressSet, composite_hex, etag, matches_etag, normalize_etag};
 use mimic_core::mock::Relayed;
 use prometheus_client::metrics::gauge::Gauge;
 use tokio::sync::{Semaphore, watch};
@@ -631,7 +631,12 @@ impl SidecarApi {
         let reason = outcome.as_ref().err().and_then(|r| r.reason);
         self.record(ENDPOINT, &caller, result, reason);
         let mode = match &outcome {
-            Ok(_) => Some(self.pulled(&caller, headers)),
+            Ok(Answered::Set(projection)) => {
+                Some(self.pulled(&caller, headers, normalize_etag(&projection.etag)))
+            }
+            Ok(Answered::NotModified(etag)) => {
+                Some(self.pulled(&caller, headers, normalize_etag(etag)))
+            }
             Err(_) => None,
         };
         let response = match outcome {
@@ -659,17 +664,22 @@ impl SidecarApi {
     }
 
     /// The mode a `200` or `304` carries, read when the answer is written, and noted in
-    /// `:pulls`, with the checked `Mimic-Relayed` of the pull in `:relayed`.
-    fn pulled(&self, caller: &Caller, headers: &HeaderMap) -> Effective {
+    /// `:pulls`, with the checked `Mimic-Relayed` of the pull in `:relayed` and the normalised
+    /// `ETag` in `:sets` (when mode is `discovery` or `mock`; cleared when `none`).
+    fn pulled(&self, caller: &Caller, headers: &HeaderMap, etag: Option<String>) -> Effective {
         let mode = self
             .workloads
             .effective(&caller.namespace, &caller.deployment);
+        let sets_etag = (mode.mode() != mimic_core::Mode::None)
+            .then_some(etag)
+            .flatten();
         self.store.record_pull(
             &caller.namespace,
             &caller.deployment,
             &caller.pod,
             mode.mode().as_str(),
             self.relayed(caller, headers),
+            sets_etag,
         );
         mode
     }

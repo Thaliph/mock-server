@@ -14,7 +14,7 @@ use futures::StreamExt;
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, Patch, PatchParams};
 use mimic_core::discovery::status::discovery;
 use mimic_core::mock::{
-    Applied, Condition, ModeAppliedInput, convergence, mode_applied, relayed_status,
+    Applied, Condition, ModeAppliedInput, convergence, mode_applied, relayed_status, sets_status,
 };
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -409,17 +409,20 @@ impl Reconciler {
             if !computed.contains_key(&key) {
                 let read = match self.store.status_input(&key.0, &key.1).await {
                     Ok((meta, pods)) => match self.store.pulls(&key.0, &key.1).await {
-                        Ok(pulls) => self
-                            .store
-                            .relayed(&key.0, &key.1)
-                            .await
-                            .map(|relayed| (meta, pods, pulls, relayed)),
+                        Ok(pulls) => match self.store.relayed(&key.0, &key.1).await {
+                            Ok(relayed) => self
+                                .store
+                                .sets(&key.0, &key.1)
+                                .await
+                                .map(|sets| (meta, pods, pulls, relayed, sets)),
+                            Err(e) => Err(e),
+                        },
                         Err(e) => Err(e),
                     },
                     Err(e) => Err(e),
                 };
                 match read {
-                    Ok((meta, pods, pulls, relayed)) => {
+                    Ok((meta, pods, pulls, relayed, sets)) => {
                         self.down.store(false, Ordering::SeqCst);
                         if let Err(ReadError::Unavailable) = self
                             .store
@@ -439,6 +442,9 @@ impl Reconciler {
                         let listed = relayed_status(effective, &pulls, &relayed, window_ms, now_ms);
                         self.store
                             .relayed_unreadable(&key.0, &key.1, listed.unreadable);
+                        let active_sets = sets_status(&pulls, &sets, window_ms, now_ms);
+                        self.store
+                            .sets_unreadable(&key.0, &key.1, active_sets.unreadable);
                         let mut mode = json!({
                             "mode": effective.as_str(),
                             "pods": found.pods,
@@ -450,6 +456,9 @@ impl Reconciler {
                         }
                         if listed.truncated {
                             mode["relayedTruncated"] = json!(true);
+                        }
+                        if !active_sets.sets.is_empty() {
+                            mode["sets"] = json!(active_sets.sets);
                         }
                         let discovery_pods = status["pods"].as_u64().unwrap_or(0);
                         computed.insert(

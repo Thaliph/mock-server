@@ -581,6 +581,7 @@ would see without mimic, except for the limits listed at the end of this section
   | `interception` | — | outbound TLS only: the §5 decision other than `intercepted` (an intercepted connection writes exchange lines instead) |
   | `result` | `ok`, `upstream_reset`, `client_abort`, `unframed` (HTTP/1 the codec cannot frame), `rejected` (HTTP/2 connection error), `shutdown` (closed at the end of the grace), (M3, #449) `timeout` (a route timeout expired: `status` 504 before the response head, the pod's status after it, §7.9 "Routing") | `ok`, `upstream_reset`, `client_abort`, `shutdown`, (F10) `mock_closed` (§8) |
   | `mock`, `mock_miss` | (F10) outbound in mock only: `exact` \| `endpoint` \| `fallback` \| `miss`, and the miss reason (§8) | — |
+  | `mock_set` | (#610) outbound mocked exchanges that reach snapshot lookup (`exact`, `endpoint`, `fallback`, or `miss` with reason `authority`, `endpoint` or `no_match` (#607)): unquoted `ETag` of the snapshot that answered; absent before a pull, on pre-lookup misses (`overload`, `connect`, `upgrade`), and when the snapshot has no `ETag` | — |
   | `load_run` | (F11) the uid of the load test run that sent a request carrying the load marker (§7.8); absent otherwise | — |
   | `duration_ms`, `head_ms` | until the response end; until the final (non-`1xx`) response head; both absent for `unframed` and `rejected` | `duration_ms` |
   | `bytes_in`, `bytes_out` | request / response body bytes | client → destination / destination → client |
@@ -1824,6 +1825,7 @@ the recorder keeps the first message of each side:
   | `mimic:v1:{<ns>/<dep>}:sessions` | hash | field `<pod>/<session>` → ms of its last non-final push | removed on `final: true` or expiry sweep; field TTL cap min(24 h, `MIMIC_STORE_TTL`) |
   | `mimic:v1:{<ns>/<dep>}:pulls` | hash | (F10) field `<pod>` → `<mode> <ms>`: the mode the last `200` or `304` egress answer to that pod carried and when (§7.7) | same as `:pods` fields; the key itself `MIMIC_STORE_TTL` after its last write |
   | `mimic:v1:{<ns>/<dep>}:relayed` | hash | (#608) field `<pod>` → the checked `Mimic-Relayed` value of the last egress pull of that pod (§7.7): at most 8 destinations `<ip>:<port>`, then `more` when the pod relayed more. The controller removes the field when a pull has no such header. It holds no byte of a stream | same as `:pulls` |
+  | `mimic:v1:{<ns>/<dep>}:sets` | hash | (#610) field `<pod>` → the normalised unquoted `ETag` (`1..=128` ASCII bytes `[A-Za-z0-9._:-]`) of the last `200` or `304` egress answer of that pod in `discovery` or `mock` (§7.7); cleared when the pod pulls in `none`. It holds no traffic content | same as `:pulls` |
   | `mimic:v1:ns:<ns>` | sorted set | member `<dep>`, score = `updated` | `MIMIC_STORE_TTL` after the last write; members older than it removed by each write |
   | `mimic:v1:{<ns>/<dep>}:load:<uid>` | hash | (F11) a load test run (§7.8): `spec` (the `MimicLoadTest` name and spec, no Secret value), `stop` (`0`/`1`), `start` and `end` (ms), `phase`, `reason`; while active `plan`, `ticket` and per generator worker index `<i>` → its last cumulative results (at most 256 KiB each); once ended only `summary` (at most 192 KiB, enforced by the end script) and `pods` (the number of pod fields the end script found) besides the small fields; ended runs together hold at most deployments × 20 × 192 KiB at the defaults (each expires `MIMIC_STORE_TTL` after its last write) | `MIMIC_STORE_TTL` after its last write |
   | `mimic:v1:{<ns>/<dep>}:loads` | sorted set | (F11) member `<uid>`, score = start ms; at most 20, the oldest ended run (and its `:load:<uid>`) removed by each admission | `MIMIC_STORE_TTL` after the last write |
@@ -2169,6 +2171,21 @@ the recorder keeps the first message of each side:
   are absent when the union is empty. An unreadable `:relayed` field is skipped and logged
   once, as `:pods`. The pass is a pure function of `:pulls`, `:relayed`, the window and the
   time (`mimic-core` `mock::convergence`).
+- **Visible mock version (#610).** The same pass also reads `:sets` and writes, in the same
+  apply:
+
+  ```yaml
+  status:
+    mode:
+      sets: ["2-0123456789abcdef"]   # at most 4 distinct unquoted ETags, lexicographical order
+  ```
+
+  The pass reads every pod whose `:pulls` entry is within `MIMIC_STATUS_POD_WINDOW`
+  (any valid mode, ignoring older or unreadable `:pulls` fields). `sets` holds the distinct valid
+  unquoted `ETag` values of their `:sets` fields in lexicographical order, cut to the first 4.
+  The field is absent when the set is empty. An unreadable `:sets` field is skipped and logged
+  once, as `:pods`. The pass is a pure function of `:pulls`, `:sets`, the window and the time
+  (`mimic-core` `mock::convergence`).
 - **Mode applied (#606).** The status tells if the ready pods of the deployment follow the
   effective mode. The pass of §7.4 also reads the ready replicas of the deployment. It writes
   these fields in the same apply:
@@ -2665,6 +2682,10 @@ held, measured and summarised, never used to answer a request.
     listed (§7.5) and stays counted against `MIMIC_STORE_MAX_DEPLOYMENTS`, so that a pull
     cannot take a place that a push would be refused. A deployment that left the index (no
     applied push and no pull for `MIMIC_STORE_TTL`) is not refreshed again.
+  - (#610) In `discovery` and `mock`, the task that writes `:pulls` also writes `:sets` `<pod>`
+    to the normalised unquoted `ETag` of that `200` or `304` answer (`§7.3`). In `none`, the
+    task clears `<pod>` from `:sets` (`HDEL`) so a pod in `none` leaves only `:pulls` (`NON-06`,
+    `NON-08`).
 
   `400` (`format`) for a missing or unknown `format`, `400` for a deployment name that is not
   DNS-1123, `401`/`403`/`429` as §7.2, `405` with `Allow: GET` for another method, `500` with
@@ -4370,6 +4391,7 @@ random numbers it hands to the draw.
   | `mimic_egress_endpoints` | gauge (F9, sidecar), endpoints in the egress snapshot | — |
   | `mimic_egress_bytes` | gauge (F9, sidecar), size of the snapshot's body as received, 0 without one | — |
   | `mimic_egress_last_pull_timestamp_seconds` | gauge (F9, sidecar), time of the last `200` or `304` pull, 0 before | — |
+  | `mimic_mock_set_info` | gauge (#610, sidecar), `1` for the active snapshot's unquoted `ETag`; the sidecar removes the previous series on change (at most one series per pod; absent before a valid `ETag`) | `etag` |
   | `mimic_mock_mode` | gauge (F10, sidecar), 1 in mock, 0 in `discovery` and `none` (§8) | — |
   | `mimic_mode` | gauge (M0, sidecar), 1 for the mode the sidecar is in, 0 for the other two; the three series exist from the start (§3) | `mode` (`none`, `discovery`, `mock`) |
   | `mimic_mock_requests_total` | counter (F10), outbound requests answered by the mock (§8) | `result` (`exact`, `endpoint`, `fallback`, `miss`) |
@@ -7898,6 +7920,16 @@ The spec text is §7.1 "TLS trust wiring", §7.7 "Pull client", and the #612 ite
 | SNP-01 | **I.** When the sidecar accepts a `200` egress snapshot, it writes the validated JSON bytes to `<MIMIC_TRUST_DIR>/state/egress.json` (`0600`) through a temporary file (`egress.tmp`) and a rename, leaving no temporary file behind. An invalid or oversized `200` leaves the previous file unchanged. An accepted empty snapshot overwrites the file. |
 | SNP-02 | **I.** A sidecar restarted in `mock` mode with a silent or unreachable controller restores `<MIMIC_TRUST_DIR>/state/egress.json` before binding its proxy listeners and answers its first matching request from the saved snapshot with zero outbound connections. `GET /egress` lists the restored authorities, `mimic_egress_endpoints` and `mimic_egress_bytes` match the restored snapshot, and `mimic_egress_last_pull_timestamp_seconds` stays `0` until a live `200` or `304` arrives. |
 | SNP-03 | **I.** When `<MIMIC_TRUST_DIR>/state/egress.json` is not a regular file, does not parse as a valid `EgressSet`, or is larger than `MIMIC_EGRESS_MAX_BYTES`, the sidecar ignores it with one WARN `egress state ignored` (`target: "egress"`, no file content logged) and starts with an empty snapshot. |
+
+### 12.40 MAV — Visible mock version (#610)
+
+The spec text is §4.1, §7.3, §7.4 and §9. Levels are as in §12.2.
+
+| ID | Criterion |
+|---|---|
+| MAV-01 | **I** (sidecar HTTP mock and access logs). A pod receives an egress snapshot with `ETag: "2-<hex>"`. Outbound mocked exchanges that reach snapshot lookup (`exact`, `endpoint`, `fallback`, or `miss` with reason `authority`, `endpoint` or `no_match` (#607)) write `mock_set` with the unquoted `ETag` `2-<hex>` on their `http exchange` access line. While an exchange waits in simulated response latency, a newer snapshot with `ETag: "2-<hex2>"` arrives; the waiting exchange still logs `mock_set: "2-<hex>"`, and later exchanges log `"2-<hex2>"`. Pre-lookup misses (`overload`, `connect`, `upgrade`), non-mocked exchanges, exchanges before the first pull, and exchanges served from a disk-restored snapshot with no `ETag` omit `mock_set`. |
+| MAV-02 | **I** (sidecar `/metrics`). Before the first snapshot, `/metrics` holds no `mimic_mock_set_info` series. After a `200` pull with `ETag: "2-a"`, `/metrics` exposes `mimic_mock_set_info{etag="2-a"} 1` (one series). After a `200` pull with `ETag: "2-b"`, `/metrics` exposes `mimic_mock_set_info{etag="2-b"} 1` and removes `etag="2-a"`, so at most one series exists per pod. A `304` answer refreshes the current series; an invalid `ETag` clears the series and writes no invalid label value. |
+| MAV-03 | **U** (`mimic-core`), **I** (controller, real Valkey) and **E** (`helm template`, `scripts/check-chart.sh`). `normalize_etag` strips one pair of quotes and accepts 1 to 128 ASCII bytes `[A-Za-z0-9._:-]`, returning `None` for other input. `sets_status` takes `:pulls`, `:sets`, a window and a time, returns at most 4 distinct valid `ETag` values of pods within the window (any valid mode) in lexicographical order, ignores pods outside the window or with unreadable `:pulls`, and counts unreadable `:sets` fields. The controller writes each `200` and `304` pod `ETag` in `:sets` in `discovery` and `mock` with the expiry of `:pulls`, clears `<pod>` from `:sets` (`HDEL`) in `none` (keeping `NON-06` and `NON-08`), keeps `:pulls` unchanged (`<mode> <ms>`), and writes `status.mode.sets` (absent when empty). The `MimicWorkload` CRD accepts `status.mode.sets` with at most 4 strings of 1 to 128 bytes. |
 
 ## 13. Test strategy
 

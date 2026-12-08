@@ -132,6 +132,9 @@ fn ctl_05_key_names_are_byte_exact() {
     assert_eq!(k.report, "mimic:v1:{shop/pay.v2}:report");
     assert_eq!(k.meta, "mimic:v1:{shop/pay.v2}:meta");
     assert_eq!(k.pods, "mimic:v1:{shop/pay.v2}:pods");
+    assert_eq!(k.pulls, "mimic:v1:{shop/pay.v2}:pulls");
+    assert_eq!(k.relayed, "mimic:v1:{shop/pay.v2}:relayed");
+    assert_eq!(k.sets, "mimic:v1:{shop/pay.v2}:sets");
     assert_eq!(k.seq, "mimic:v1:{shop/pay.v2}:seq");
     assert_eq!(k.sessions, "mimic:v1:{shop/pay.v2}:sessions");
     assert_eq!(k.ns_index, "mimic:v1:ns:shop");

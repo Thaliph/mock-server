@@ -267,6 +267,16 @@ spec:
                     relayedTruncated:
                       description: The pods relayed more destinations than `relayed` lists. Absent when false.
                       type: boolean
+                    sets:
+                      description: >-
+                        Distinct unquoted snapshot ETag values held by pods in `MIMIC_STATUS_POD_WINDOW`
+                        (spec §7.4), in lexicographical order, at most 4. Absent when empty.
+                      type: array
+                      maxItems: 4
+                      items:
+                        type: string
+                        minLength: 1
+                        maxLength: 128
                     # Defaulted like the counts above (spec §7.4 "Mode applied").
                     readyReplicas:
                       description: status.readyReplicas of the Deployment at the last status pass; 0 when it is absent.

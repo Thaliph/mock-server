@@ -3722,7 +3722,7 @@ mock_before_switch=$(mck_sidecar "$MOCKED") || fail "mck_19: cannot read the sid
 kubectl -n mck-19 patch mimicworkload front --type merge -p '{"spec":{"mode":"mock"}}' >/dev/null
 mode_wait mock 2 0 150 || fail "mck_19: status.mode did not converge to mock with 2 pods within 2 pull intervals: $(kubectl -n mck-19 get mimicworkload front -o jsonpath='{.status.mode}')"
 
-# MSX-04 (E), spec §12.NN: spec.mock.match CRD validation, strict default (599 no_match), switch to lenient and back.
+# MSX-04 (E), spec §12.37: spec.mock.match CRD validation, strict default (599 no_match), switch to lenient and back.
 log "msx_04: spec.mock.match defaults to strict (599 no_match), switches to lenient and back with no restart"
 msx_04_apply() {
   printf 'apiVersion: mimic.platform.io/v1alpha1\nkind: MimicWorkload\nmetadata: {name: msx-04-crd, namespace: mck-19}\n%s\n' "$1" \

@@ -16,7 +16,7 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use mimic_core::discovery::egress::EgressSet;
+use mimic_core::discovery::egress::{EgressSet, normalize_etag};
 use mimic_core::mock::Index;
 use mimic_runtime::config::{ConfigError, Env};
 
@@ -105,6 +105,8 @@ struct Held {
     /// The snapshot as the mock reads it; it replaces the typed set (spec §8 "Bounds").
     set: Option<Arc<Index>>,
     etag: Option<String>,
+    /// Validated unquoted `ETag` for `mock_set` logs and `mimic_mock_set_info` (spec §4.1, §9, #610).
+    mock_set: Option<Arc<str>>,
     /// The last `200` or `304`.
     pulled: Option<SystemTime>,
     /// Size of the body the set was read from.
@@ -189,6 +191,16 @@ impl Snapshot {
         self.held().set.clone()
     }
 
+    /// The index and validated unquoted `ETag` of the snapshot held under one lock (#610).
+    pub fn current(&self) -> Option<(Arc<Index>, Option<Arc<str>>)> {
+        let held = self.held();
+        held.set.clone().map(|set| (set, held.mock_set.clone()))
+    }
+
+    pub(super) fn mock_set(&self) -> Option<Arc<str>> {
+        self.held().mock_set.clone()
+    }
+
     /// Holds `set` as if it was pulled now, with this `ETag`.
     pub fn load(&self, set: EgressSet, etag: &str) {
         self.replace(
@@ -202,11 +214,16 @@ impl Snapshot {
     /// Replaces the set. The old one is dropped here, after the new one was accepted and
     /// outside the lock.
     fn replace(&self, set: Index, etag: Option<String>, bytes: usize, now: SystemTime) {
+        let mock_set = etag
+            .as_deref()
+            .and_then(normalize_etag)
+            .map(Arc::<str>::from);
         let old = std::mem::replace(
             &mut *self.held(),
             Held {
                 set: Some(Arc::new(set)),
                 etag,
+                mock_set,
                 pulled: Some(now),
                 bytes,
             },

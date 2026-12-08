@@ -6,7 +6,9 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 use xxhash_rust::xxh3::xxh3_64;
 
-use super::egress::{EgressSet, FORMAT, Refusal, digest, etag, fresh_hex, matches_etag, summary};
+use super::egress::{
+    EgressSet, FORMAT, Refusal, digest, etag, fresh_hex, matches_etag, normalize_etag, summary,
+};
 use super::observed::Observation;
 use super::openapi::document;
 use super::redact::Redactor;
@@ -876,4 +878,32 @@ fn pul_05_an_empty_snapshot_still_has_an_etag() {
         ),
         r#"{"authorities":{},"etag":"\"1-ab\"","latency_factor":1,"mode":"discovery","pulled":"2026-11-06T10:00:00Z"}"#
     );
+}
+
+#[test]
+fn mav_03_normalize_etag_strips_quotes_and_checks_charset_and_length() {
+    assert_eq!(normalize_etag("\"2-abc\"").as_deref(), Some("2-abc"));
+    assert_eq!(normalize_etag("2-abc").as_deref(), Some("2-abc"));
+    assert_eq!(normalize_etag("A_Z.0:9-z").as_deref(), Some("A_Z.0:9-z"));
+    let max_128 = "a".repeat(128);
+    assert_eq!(
+        normalize_etag(&format!("\"{max_128}\"")).as_deref(),
+        Some(max_128.as_str())
+    );
+    let over_128 = "a".repeat(129);
+    assert_eq!(normalize_etag(&over_128), None);
+    assert_eq!(normalize_etag(&format!("\"{over_128}\"")), None);
+    for bad in [
+        "",
+        "\"\"",
+        "\"2-abc",
+        "2-abc\"",
+        "W/\"2-abc\"",
+        "\"2 abc\"",
+        "\"2\nabc\"",
+        "\"2\\\"abc\"",
+        "\"2/abc\"",
+    ] {
+        assert_eq!(normalize_etag(bad), None, "{bad:?}");
+    }
 }
