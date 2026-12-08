@@ -50,6 +50,7 @@ fn config(ttl: Duration) -> StoreConfig {
         ttl,
         limits: LIMITS,
         max_deployments: 50,
+        max_assets: 8,
     }
 }
 
@@ -94,6 +95,7 @@ fn push_of(pod: &str, seq: Option<u64>, paths: &[(&str, u16)]) -> Push {
         pod: pod.to_string(),
         seq: seq.map(|n| SeqId::parse(SESSION, n).expect("valid seq")),
         json: report.to_json().expect("serialises"),
+        is_final: false,
     }
 }
 
@@ -131,7 +133,16 @@ fn ctl_05_key_names_are_byte_exact() {
     assert_eq!(k.report, "mimic:v1:{shop/pay.v2}:report");
     assert_eq!(k.meta, "mimic:v1:{shop/pay.v2}:meta");
     assert_eq!(k.pods, "mimic:v1:{shop/pay.v2}:pods");
+    assert_eq!(k.pulls, "mimic:v1:{shop/pay.v2}:pulls");
+    assert_eq!(k.relayed, "mimic:v1:{shop/pay.v2}:relayed");
+    assert_eq!(k.sets, "mimic:v1:{shop/pay.v2}:sets");
+    assert_eq!(k.assets, "mimic:v1:{shop/pay.v2}:assets");
+    assert_eq!(
+        k.asset(&"a".repeat(64)),
+        format!("mimic:v1:{{shop/pay.v2}}:asset:{}", "a".repeat(64))
+    );
     assert_eq!(k.seq, "mimic:v1:{shop/pay.v2}:seq");
+    assert_eq!(k.sessions, "mimic:v1:{shop/pay.v2}:sessions");
     assert_eq!(k.ns_index, "mimic:v1:ns:shop");
     assert_eq!(k.workloads, "mimic:v1:workloads");
 }
@@ -347,6 +358,7 @@ async fn ctl_09_torn_staged_write_is_refused_and_never_visible() {
         .key(&tmp_out)
         .key(&k.grpc)
         .key(format!("{tmp}-grpc"))
+        .key(&k.sessions)
         .arg(&version)
         .arg(3_600_000)
         .arg(1000)
@@ -367,6 +379,9 @@ async fn ctl_09_torn_staged_write_is_refused_and_never_visible() {
         .arg("")
         .arg("")
         .arg("redaction")
+        .arg(0)
+        .arg(0)
+        .arg(0)
         .invoke_async(&mut c)
         .await
         .expect("the script runs");
@@ -400,6 +415,7 @@ async fn invoke(
         .key(tmp_out)
         .key(&k.grpc)
         .key(format!("{tmp}-grpc"))
+        .key(&k.sessions)
         .arg(&version)
         .arg(3_600_000)
         .arg(1000)
@@ -420,6 +436,9 @@ async fn invoke(
         .arg("")
         .arg("")
         .arg("redaction")
+        .arg(0)
+        .arg(0)
+        .arg(0)
         .invoke_async(c)
         .await
         .expect("the script runs")
@@ -647,6 +666,7 @@ async fn ctl_10_keys_types_and_field_expiry_with_the_default_ttl() {
         k.pods.clone(),
         k.report.clone(),
         k.seq.clone(),
+        k.sessions.clone(),
     ];
     want.sort();
     assert_eq!(found, want);
@@ -655,6 +675,7 @@ async fn ctl_10_keys_types_and_field_expiry_with_the_default_ttl() {
         (&k.meta, "hash"),
         (&k.pods, "hash"),
         (&k.seq, "hash"),
+        (&k.sessions, "hash"),
         (&k.ns_index, "zset"),
         (&k.workloads, "zset"),
     ] {
@@ -704,6 +725,7 @@ async fn ctl_10_keys_types_and_field_expiry_with_the_default_ttl() {
     for (key, field) in [
         (&k.pods, "pod-a".to_string()),
         (&k.seq, format!("pod-a/{SESSION}")),
+        (&k.sessions, format!("pod-a/{SESSION}")),
     ] {
         let ttl: Vec<i64> = cmd(&mut c, &["HPTTL", key, "FIELDS", "1", &field]).await;
         assert!(
@@ -732,13 +754,14 @@ async fn ctl_10_expiry_refreshed_by_applied_pushes_and_everything_expires() {
         .push(&ns, dep, push_of("pod-a", Some(1), &[("/a", 200)]))
         .await;
     assert_eq!(first, Ok(Outcome::Applied));
-    for key in [&k.report, &k.meta, &k.ns_index, &k.workloads] {
+    for key in [&k.report, &k.meta, &k.sessions, &k.ns_index, &k.workloads] {
         let ttl = ttl_of(key.clone()).await;
         assert!(ttl > 0 && ttl <= 10_000, "{key}: {ttl}");
     }
     for (key, field) in [
         (&k.pods, "pod-a".to_string()),
         (&k.seq, format!("pod-a/{SESSION}")),
+        (&k.sessions, format!("pod-a/{SESSION}")),
     ] {
         let ttl: Vec<i64> = cmd(&mut c, &["HPTTL", key, "FIELDS", "1", &field]).await;
         assert!(ttl[0] > 0 && ttl[0] <= 10_000, "{key}: {ttl:?}");
@@ -750,7 +773,7 @@ async fn ctl_10_expiry_refreshed_by_applied_pushes_and_everything_expires() {
         .push(&ns, dep, push_of("pod-a", Some(2), &[("/a", 200)]))
         .await;
     assert_eq!(second, Ok(Outcome::Applied));
-    for key in [&k.report, &k.meta, &k.ns_index, &k.workloads] {
+    for key in [&k.report, &k.meta, &k.sessions, &k.ns_index, &k.workloads] {
         assert!(ttl_of(key.clone()).await > 9_000, "{key} not refreshed");
     }
 
@@ -909,6 +932,198 @@ fn ctl_18_the_logged_set_stays_bounded_for_deployments_that_never_come_back() {
     // A streak still logs once while it lasts.
     assert!(store.once("ns", "live", "stored meta unreadable"));
     assert!(!store.once("ns", "live", "stored meta unreadable"));
+}
+
+mod assets;
+
+const SESSION_2: &str = "fedcba9876543210fedcba9876543210";
+
+fn push_with(pod: &str, session: &str, seq: u64, is_final: bool) -> Push {
+    let mut push = push_of(pod, Some(seq), &[("/a", 200)]);
+    push.seq = Some(SeqId::parse(session, seq).expect("valid seq"));
+    push.is_final = is_final;
+    push
+}
+
+#[test]
+fn shp_02_session_actions_cover_applied_duplicate_and_same_batch_upgrades() {
+    let pending = |pod: &str, session: &str, seq: u64, is_final: bool| Pending {
+        push: push_with(pod, session, seq, is_final),
+        _hold: Box::new(()),
+        reply: tokio::sync::oneshot::channel().0,
+    };
+    let batch = vec![
+        pending("pod-a", SESSION, 1, false),
+        pending("pod-a", SESSION, 1, true),
+        pending("pod-b", SESSION, 1, true),
+        pending("pod-b", SESSION, 1, false),
+        pending("pod-c", SESSION, 2, false),
+        pending("pod-d", SESSION, 3, true),
+    ];
+    let outcomes = vec![
+        Outcome::Applied,
+        Outcome::Duplicate,
+        Outcome::Applied,
+        Outcome::Duplicate,
+        Outcome::Applied,
+        Outcome::Duplicate,
+    ];
+    let plan = session_actions(&batch, &outcomes);
+    assert_eq!(plan.open, vec![format!("pod-c/{SESSION}")]);
+    assert_eq!(
+        plan.close_always,
+        vec![format!("pod-a/{SESSION}"), format!("pod-b/{SESSION}")]
+    );
+    assert_eq!(plan.close_if_open, vec![format!("pod-d/{SESSION}")]);
+}
+
+#[tokio::test]
+async fn shp_02_applied_and_duplicate_final_transitions_and_pods_format() {
+    let (store, metrics) = replica(None, config(Duration::from_secs(3600)));
+    let (ns, dep) = (unique("shp02f"), "pay");
+    let k = keys(&ns, dep).expect("keys");
+    let mut c = conn(None).await;
+    let sessions_final = || counter(&metrics, "mimic_store_sessions_total", "end=\"final\"");
+
+    // 1. Applied non-final opens `:sessions` and keeps `:pods` plain ms.
+    assert_eq!(
+        store
+            .push(&ns, dep, push_with("pod-a", SESSION, 1, false))
+            .await,
+        Ok(Outcome::Applied)
+    );
+    let pod_ts: String = cmd(&mut c, &["HGET", &k.pods, "pod-a"]).await;
+    assert!(pod_ts.parse::<u64>().is_ok(), "non-numeric :pods {pod_ts}");
+    let open_ts: Option<String> =
+        cmd(&mut c, &["HGET", &k.sessions, &format!("pod-a/{SESSION}")]).await;
+    assert!(open_ts.is_some());
+    assert_eq!(sessions_final(), 0.0);
+
+    // 2. Applied `final: true` deletes `<pod>/<session>` and increments `end="final"`.
+    assert_eq!(
+        store
+            .push(&ns, dep, push_with("pod-a", SESSION, 2, true))
+            .await,
+        Ok(Outcome::Applied)
+    );
+    let exists: i64 = cmd(
+        &mut c,
+        &["HEXISTS", &k.sessions, &format!("pod-a/{SESSION}")],
+    )
+    .await;
+    assert_eq!(exists, 0);
+    assert_eq!(sessions_final(), 1.0);
+
+    // 3. Duplicate `final: true` retry after close does not double count.
+    assert_eq!(
+        store
+            .push(&ns, dep, push_with("pod-a", SESSION, 2, true))
+            .await,
+        Ok(Outcome::Duplicate)
+    );
+    assert_eq!(sessions_final(), 1.0);
+
+    // 4. Duplicate `final: false` never re-opens a closed session.
+    assert_eq!(
+        store
+            .push(&ns, dep, push_with("pod-a", SESSION, 1, false))
+            .await,
+        Ok(Outcome::Duplicate)
+    );
+    let exists: i64 = cmd(
+        &mut c,
+        &["HEXISTS", &k.sessions, &format!("pod-a/{SESSION}")],
+    )
+    .await;
+    assert_eq!(exists, 0);
+    assert_eq!(sessions_final(), 1.0);
+
+    // 5. Duplicate `final: true` on an open session closes it and counts once.
+    assert_eq!(
+        store
+            .push(&ns, dep, push_with("pod-a", SESSION_2, 1, false))
+            .await,
+        Ok(Outcome::Applied)
+    );
+    assert_eq!(
+        store
+            .push(&ns, dep, push_with("pod-a", SESSION_2, 1, true))
+            .await,
+        Ok(Outcome::Duplicate)
+    );
+    let exists: i64 = cmd(
+        &mut c,
+        &["HEXISTS", &k.sessions, &format!("pod-a/{SESSION_2}")],
+    )
+    .await;
+    assert_eq!(exists, 0);
+    assert_eq!(sessions_final(), 2.0);
+    assert_eq!(
+        store
+            .push(&ns, dep, push_with("pod-a", SESSION_2, 1, true))
+            .await,
+        Ok(Outcome::Duplicate)
+    );
+    assert_eq!(sessions_final(), 2.0);
+
+    // 6. First push of a pod directly with `final: true` leaves no `:sessions` entry and counts 1.
+    assert_eq!(
+        store
+            .push(&ns, dep, push_with("pod-b", SESSION, 1, true))
+            .await,
+        Ok(Outcome::Applied)
+    );
+    let exists: i64 = cmd(
+        &mut c,
+        &["HEXISTS", &k.sessions, &format!("pod-b/{SESSION}")],
+    )
+    .await;
+    assert_eq!(exists, 0);
+    assert_eq!(sessions_final(), 3.0);
+}
+
+#[tokio::test]
+async fn shp_02_sweep_is_atomic_across_two_replicas_and_respects_pulls_liveness() {
+    let (r1, m1) = replica(None, config(Duration::from_secs(3600)));
+    let (r2, m2) = replica(None, config(Duration::from_secs(3600)));
+    let (ns, dep) = (unique("shp02s"), "pay");
+    let k = keys(&ns, dep).expect("keys");
+    let mut c = conn(None).await;
+
+    for pod in ["pod-stale", "pod-mock", "pod-old-pull", "pod-live"] {
+        assert_eq!(
+            r1.push(&ns, dep, push_with(pod, SESSION, 1, false)).await,
+            Ok(Outcome::Applied)
+        );
+    }
+
+    let now = now_ms();
+    let stale_ts = now.saturating_sub(400_000).to_string();
+    let recent_ts = now.saturating_sub(10_000).to_string();
+    for pod in ["pod-stale", "pod-mock", "pod-old-pull"] {
+        let field = format!("{pod}/{SESSION}");
+        let _: () = cmd(&mut c, &["HSET", &k.sessions, &field, &stale_ts]).await;
+    }
+    let mock_pull = format!("mock {recent_ts}");
+    let old_pull = format!("discovery {stale_ts}");
+    let _: () = cmd(&mut c, &["HSET", &k.pulls, "pod-mock", &mock_pull]).await;
+    let _: () = cmd(&mut c, &["HSET", &k.pulls, "pod-old-pull", &old_pull]).await;
+
+    let (e1, e2) = tokio::join!(
+        r1.sweep_sessions(&ns, dep, 300_000, now),
+        r2.sweep_sessions(&ns, dep, 300_000, now),
+    );
+    assert_eq!(e1.unwrap() + e2.unwrap(), 2);
+    let total_expired = counter(&m1, "mimic_store_sessions_total", "end=\"expired\"")
+        + counter(&m2, "mimic_store_sessions_total", "end=\"expired\"");
+    assert_eq!(total_expired, 2.0);
+    assert_eq!(r1.sweep_sessions(&ns, dep, 300_000, now).await.unwrap(), 0);
+
+    let mut left: Vec<String> = cmd(&mut c, &["HKEYS", &k.sessions]).await;
+    left.sort();
+    let mut want = vec![format!("pod-live/{SESSION}"), format!("pod-mock/{SESSION}")];
+    want.sort();
+    assert_eq!(left, want);
 }
 
 mod digest;

@@ -48,6 +48,7 @@ fn push_of(deployment: &str, seq: u64, report: &Report) -> Push {
         pod: pod_of(deployment),
         seq: Some(SeqId::parse(SESSION, seq).expect("valid seq")),
         json: report.to_json().expect("serialises"),
+        is_final: false,
     }
 }
 
@@ -182,6 +183,7 @@ async fn mrt_01_a_write_before_the_workload_cache_has_synced_keeps_the_outbound_
             ttl: Duration::from_secs(DAY),
             limits: LIMITS,
             max_deployments: 50,
+            max_assets: 8,
         },
         StoreMetrics::register(metrics.registry_mut()),
     );
@@ -607,6 +609,7 @@ fn replica_store(ns: &str, redact: &[&str]) -> Arc<Store> {
             ttl: Duration::from_secs(30 * DAY),
             limits: LIMITS,
             max_deployments: 50,
+            max_assets: 8,
         },
         StoreMetrics::register(metrics.registry_mut()),
     );

@@ -48,3 +48,5 @@ PR does not touch unless the PR duplicates it. If the PR is fine, say so in one 
 code. Reply per `.claude/skills/deliver-feature/references/policy.md` in at most 10 lines:
 model-usage metadata (agent, provider, model/tier, selection reason, escalation, quota status) and
 the Must list.
+
+- Add `Confidence` (`high|medium|low` with a percentage grounded in verification coverage), `Confidence gaps` and `To improve confidence`, per the report contract in `.claude/skills/deliver-feature/references/policy.md`.

@@ -111,3 +111,17 @@ Statuses:
   waiting on external CI or `ship.sh`, `@monitor` stays quiet until CI completes or a worker stalls.
 - **Verification**: Zero spurious coordinator wakeups during `ship.sh` waits in the next `/swarm` run.
 - **Revert condition**: Revert `@monitor` prompt wording without touching code.
+
+### IMP-009 — Deterministic `.agents/` / `.claude/` agent parity and rule-size check (2026-12-06)
+- **Status**: `adopted` (on branch `tooling/check-agent-parity`)
+- **Category**: `tooling-issue`
+- **Evidence**: Two independent retrospective observations (`#187` and `#189`) requested an automated
+  check enforcing 1:1 parity between `.agents/agents/<name>/agent.md` and `.claude/agents/<name>.md`,
+  valid YAML frontmatter, confidence reporting references, `model-allocation.md` coverage, and the
+  24 KB rule-file truncation cap.
+- **Change**: Added `.agents/hooks/test_guard_agent_parity.sh` (runs automatically in `ci/hooks` via
+  `.agents/hooks/test_guard_*.sh` and includes 3 negative-case self-tests in `mktemp -d`), keeping
+  `scripts/ci_plan.py` and `docs/SPEC.md` untouched so changes trigger only `gate_hooks` + `gate_docs`.
+- **Verification**: `bash .agents/hooks/test_guard_agent_parity.sh` passes (live repo + 3 negative cases).
+- **Revert condition**: Remove `.agents/hooks/test_guard_agent_parity.sh` without affecting
+  application crates or runtime behavior.

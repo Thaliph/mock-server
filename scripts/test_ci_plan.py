@@ -283,10 +283,12 @@ class Fnd10Classification(unittest.TestCase):
         self.assertFalse(run(["docs-extra/x.md"])["full"])
 
     def test_fnd_10_e2e_scripts_run_the_image_and_e2e_jobs(self):
-        r = run(["scripts/e2e/apps/provider.py"])
-        self.assertFalse(r["full"])
-        self.assertTrue(r["gate_e2e"] and r["gate_image"] and r["gate_e2e_load"])
-        self.assertFalse(r["gate_lint"])
+        for path in ("scripts/e2e/apps/provider.py", "scripts/test_e2e_suites.py"):
+            with self.subTest(path=path):
+                r = run([path])
+                self.assertFalse(r["full"])
+                self.assertTrue(r["gate_e2e"] and r["gate_image"] and r["gate_e2e_load"])
+                self.assertFalse(r["gate_lint"])
 
     def test_fnd_10_codec_path_runs_only_the_codec_fuzz_job(self):
         r = run(["crates/mimic-core/src/proxy/http1/codec.rs"])

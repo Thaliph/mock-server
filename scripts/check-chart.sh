@@ -1008,6 +1008,11 @@ crd_props=$(yq 'select(.kind == "CustomResourceDefinition" and .metadata.name ==
   || fail "non_07: status.mode.mode does not accept none, discovery and mock"
 echo "non_07: the MimicWorkload CRD accepts none, discovery and mock and defaults to none"
 
+# MSX-06 (#607): spec.mock.match accepts strict and lenient and defaults to strict.
+[[ $(printf '%s\n' "$crd_props" | yq -o=json -I=0 '.spec.properties.mock.properties.match | [.type, .enum, .default]') == '["string",["strict","lenient"],"strict"]' ]] \
+  || fail "msx_06: spec.mock.match is not a string enum [strict, lenient] defaulting to strict"
+echo "msx_06: spec.mock.match accepts strict and lenient and defaults to strict"
+
 # MSH-15 (#440): the MimicConfig CRD of the mesh view (spec §7, §7.9).
 mc=$(yq 'select(.kind == "CustomResourceDefinition" and .metadata.name == "mimicconfigs.mimic.platform.io")' "$tmp/default.yaml")
 [[ -n $mc ]] || fail "msh_15: the default render has no MimicConfig CRD"
@@ -1174,6 +1179,18 @@ mw_status=$(printf '%s\n' "$crd_props" | yq '.status.properties')
   == '.status.conditions[?(@.type=="ModeApplied")].status' ]] \
   || fail "mwc_03: the CRD does not print Applied from the ModeApplied condition"
 echo "mwc_03: get on deployments/status only, the CRD holds observedGeneration, readyReplicas and conditions, and prints Applied"
+
+# MAV-03 (#610): the MimicWorkload CRD accepts status.mode.sets with at most 4 strings of 1 to 128 bytes.
+[[ $(printf '%s\n' "$mw_status" | yq -o=json -I=0 '.mode.properties.sets | [.type, .maxItems, .items.type, .items.minLength, .items.maxLength]') == '["array",4,"string",1,128]' ]] \
+  || fail "mav_03: status.mode.sets is not an array of at most 4 strings of 1 to 128 bytes"
+echo "mav_03: status.mode.sets holds at most 4 strings of 1 to 128 bytes"
+
+# MAP-05 (#611): the MimicWorkload CRD accepts spec.mock.asset and status.mock.{asset, assetAvailable}.
+[[ $(printf '%s\n' "$crd_props" | yq -o=json -I=0 '.spec.properties.mock.properties.asset | [.type, .minLength, .maxLength, .pattern]') == '["string",64,64,"^[0-9a-f]{64}$"]' ]] \
+  || fail "map_05: spec.mock.asset does not match the 64-hex SHA-256 schema"
+[[ $(printf '%s\n' "$mw_status" | yq -o=json -I=0 '.mock.properties | [.asset.type, .asset.minLength, .asset.maxLength, .asset.pattern, .assetAvailable.type]') == '["string",64,64,"^[0-9a-f]{64}$","boolean"]' ]] \
+  || fail "map_05: status.mock does not hold asset and assetAvailable"
+echo "map_05: MimicWorkload CRD holds spec.mock.asset and status.mock.{asset, assetAvailable}"
 
 # MSH-84 (#441): the load test rules do not repeat the endpointslices rule of the mesh ones.
 slices=$(render --set loadTest.enabled=true --set image.digest="$digest" | yq 'select(.kind == "ClusterRole" and .metadata.name == "mimic-controller")' \

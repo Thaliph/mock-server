@@ -122,11 +122,46 @@ impl Endpoints {
         &self,
         now: Duration,
         in_flight: impl Fn(usize) -> u32,
-        draw: &mut impl FnMut(usize) -> usize,
+        draw: &mut (impl FnMut(usize) -> usize + ?Sized),
         ejected: impl Fn(SocketAddr) -> bool,
     ) -> Option<usize> {
+        self.pick_unejected_with(
+            now,
+            &in_flight,
+            draw,
+            |i| self.members.get(i).is_some_and(|m| !ejected(m.addr)),
+            |in_flight, draw| self.pick_where(now, in_flight, draw, |a| !ejected(a)),
+        )
+    }
+
+    /// Like [`Endpoints::pick_unejected`], reading ejection from a bitset indexed parallel to
+    /// [`Endpoints`] (1 = ejected), so high-ejection fallback takes O(n / 64) word ops with zero
+    /// `BTreeMap` lookups (#551).
+    pub fn pick_unejected_bits(
+        &self,
+        now: Duration,
+        in_flight: impl Fn(usize) -> u32,
+        draw: &mut (impl FnMut(usize) -> usize + ?Sized),
+        ejected_bits: &[u64],
+    ) -> Option<usize> {
+        self.pick_unejected_with(
+            now,
+            &in_flight,
+            draw,
+            |i| i < self.members.len() && !bit_set(ejected_bits, i),
+            |in_flight, draw| self.pick_live_bits(now, in_flight, draw, ejected_bits),
+        )
+    }
+
+    fn pick_unejected_with<F: Fn(usize) -> u32, D: FnMut(usize) -> usize + ?Sized>(
+        &self,
+        now: Duration,
+        in_flight: &F,
+        draw: &mut D,
+        live: impl Fn(usize) -> bool,
+        fallback: impl FnOnce(&F, &mut D) -> Option<usize>,
+    ) -> Option<usize> {
         let n = self.members.len();
-        let live = |i: usize| self.members.get(i).is_some_and(|m| !ejected(m.addr));
         match n {
             0 => return None,
             1 => return live(0).then_some(0),
@@ -149,9 +184,33 @@ impl Endpoints {
         let pair = live_draw(n, None)
             .and_then(|first| live_draw(n - 1, Some(first)).map(|second| (first, second)));
         match pair {
-            Some((first, second)) => Some(self.better(first, second, now, &in_flight)),
-            None => self.pick_where(now, in_flight, draw, |a| !ejected(a)),
+            Some((first, second)) => Some(self.better(first, second, now, in_flight)),
+            None => fallback(in_flight, draw),
         }
+    }
+
+    fn pick_live_bits(
+        &self,
+        now: Duration,
+        in_flight: &impl Fn(usize) -> u32,
+        draw: &mut (impl FnMut(usize) -> usize + ?Sized),
+        ejected_bits: &[u64],
+    ) -> Option<usize> {
+        let total = self.members.len();
+        let n = live_in_bits(total, ejected_bits);
+        match n {
+            0 => return None,
+            1 => return nth_live_bit(total, ejected_bits, 0),
+            _ => {}
+        }
+        let first = draw(n).min(n - 1);
+        let mut second = draw(n - 1).min(n - 2);
+        if second >= first {
+            second += 1;
+        }
+        let first = nth_live_bit(total, ejected_bits, first)?;
+        let second = nth_live_bit(total, ejected_bits, second)?;
+        Some(self.better(first, second, now, &in_flight))
     }
 
     /// Of two endpoints, the one with the lower `(in_flight + 1) / weight`, `first` on a tie.
@@ -172,7 +231,16 @@ impl Endpoints {
 
     /// How many endpoints `allowed` accepts. O(n).
     pub fn count_where(&self, allowed: impl Fn(SocketAddr) -> bool) -> usize {
-        self.members.iter().filter(|m| allowed(m.addr)).count()
+        self.count_where_indexed(|_, addr| allowed(addr))
+    }
+
+    /// Index-aware variant of [`Endpoints::count_where`].
+    pub fn count_where_indexed(&self, allowed: impl Fn(usize, SocketAddr) -> bool) -> usize {
+        self.members
+            .iter()
+            .enumerate()
+            .filter(|(i, m)| allowed(*i, m.addr))
+            .count()
     }
 
     /// [`Endpoints::pick`] among the endpoints `allowed` accepts: the draws are over their
@@ -182,16 +250,27 @@ impl Endpoints {
         &self,
         now: Duration,
         in_flight: impl Fn(usize) -> u32,
-        draw: &mut impl FnMut(usize) -> usize,
+        draw: &mut (impl FnMut(usize) -> usize + ?Sized),
         allowed: impl Fn(SocketAddr) -> bool,
     ) -> Option<usize> {
-        let n = self.count_where(&allowed);
+        self.pick_where_indexed(now, in_flight, draw, |_, addr| allowed(addr))
+    }
+
+    /// Index-aware variant of [`Endpoints::pick_where`].
+    pub fn pick_where_indexed(
+        &self,
+        now: Duration,
+        in_flight: impl Fn(usize) -> u32,
+        draw: &mut (impl FnMut(usize) -> usize + ?Sized),
+        allowed: impl Fn(usize, SocketAddr) -> bool,
+    ) -> Option<usize> {
+        let n = self.count_where_indexed(&allowed);
         // The index in the whole set of the `k`th allowed endpoint.
         let nth = |k: usize| {
             self.members
                 .iter()
                 .enumerate()
-                .filter(|(_, m)| allowed(m.addr))
+                .filter(|(i, m)| allowed(*i, m.addr))
                 .nth(k)
                 .map(|(i, _)| i)
         };
@@ -208,4 +287,48 @@ impl Endpoints {
         let (first, second) = (nth(first)?, nth(second)?);
         Some(self.better(first, second, now, &in_flight))
     }
+}
+
+/// Whether bit `i` is set in `bits`.
+pub fn bit_set(bits: &[u64], i: usize) -> bool {
+    bits.get(i / 64).is_some_and(|w| (w >> (i % 64)) & 1 != 0)
+}
+
+fn live_in_bits(n: usize, ejected_bits: &[u64]) -> usize {
+    let full = n / 64;
+    let rem = n % 64;
+    let mut live = 0usize;
+    for i in 0..full {
+        let e = ejected_bits.get(i).copied().unwrap_or(0);
+        live += (!e).count_ones() as usize;
+    }
+    if rem > 0 {
+        let mask = (1u64 << rem) - 1;
+        let e = ejected_bits.get(full).copied().unwrap_or(0);
+        live += ((!e) & mask).count_ones() as usize;
+    }
+    live
+}
+
+fn nth_live_bit(n: usize, ejected_bits: &[u64], mut k: usize) -> Option<usize> {
+    let full = n / 64;
+    let rem = n % 64;
+    let words = full + usize::from(rem > 0);
+    for word_idx in 0..words {
+        let mask = if word_idx == full {
+            (1u64 << rem) - 1
+        } else {
+            u64::MAX
+        };
+        let mut live_bits = (!ejected_bits.get(word_idx).copied().unwrap_or(0)) & mask;
+        let count = live_bits.count_ones() as usize;
+        if k < count {
+            for _ in 0..k {
+                live_bits &= live_bits - 1;
+            }
+            return Some(word_idx * 64 + live_bits.trailing_zeros() as usize);
+        }
+        k -= count;
+    }
+    None
 }

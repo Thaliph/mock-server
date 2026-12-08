@@ -28,6 +28,7 @@ const WINDOW: Duration = Duration::from_secs(300);
 struct FakeSink {
     calls: Mutex<Vec<(String, String, Value)>>,
     modes: Mutex<Vec<(String, String, Value)>>,
+    mock_statuses: Mutex<Vec<(String, String, Option<Value>)>>,
     applied: Mutex<Vec<(String, String, Applied)>>,
     fail: AtomicBool,
     hang: AtomicBool,
@@ -58,6 +59,11 @@ impl FakeSink {
     fn applied(&self) -> Vec<(String, String, Applied)> {
         self.applied.lock().unwrap().clone()
     }
+
+    /// The `status.mock` of each apply, in the order of `calls`.
+    fn mock_statuses(&self) -> Vec<(String, String, Option<Value>)> {
+        self.mock_statuses.lock().unwrap().clone()
+    }
 }
 
 impl StatusSink for FakeSink {
@@ -67,6 +73,7 @@ impl StatusSink for FakeSink {
         name: &'a str,
         discovery: &'a Value,
         mode: &'a Value,
+        mock: Option<&'a Value>,
         applied: &'a Applied,
     ) -> ApplyFuture<'a> {
         Box::pin(async move {
@@ -81,6 +88,10 @@ impl StatusSink for FakeSink {
                 .lock()
                 .unwrap()
                 .push((ns.into(), name.into(), mode.clone()));
+            self.mock_statuses
+                .lock()
+                .unwrap()
+                .push((ns.into(), name.into(), mock.cloned()));
             self.applied
                 .lock()
                 .unwrap()
@@ -193,6 +204,7 @@ fn setup(url: &str, workloads: &[(&str, &str, &str)]) -> Setup {
         ttl: Duration::from_secs(3600),
         limits: LIMITS,
         max_deployments: 50,
+        max_assets: 8,
     };
     let client = redis::Client::open(url).expect("valid URL");
     let sink = Arc::new(FakeSink::default());
@@ -208,6 +220,7 @@ fn setup(url: &str, workloads: &[(&str, &str, &str)]) -> Setup {
         read_timeout: Duration::from_millis(200),
         unread: Default::default(),
         down: AtomicBool::new(false),
+        mock_conflicts: Default::default(),
     };
     Setup {
         reconciler,
@@ -231,6 +244,14 @@ fn deliver(s: &Setup, ns: &str, name: &str, generation: i64) {
     let cache = &s.reconciler.cache;
     cache.set_status(ns, name, Some(last(s.sink.calls())));
     cache.set_mode_status(ns, name, Some(last(s.sink.modes())));
+    let last_mock = s
+        .sink
+        .mock_statuses()
+        .into_iter()
+        .rev()
+        .find(|c| c.0 == ns && c.1 == name)
+        .and_then(|c| c.2);
+    cache.set_mock_status(ns, name, last_mock);
     let applied = s
         .sink
         .applied()
@@ -299,6 +320,7 @@ async fn push(store: &Arc<Store>, ns: &str, dep: &str, pod: &str, paths: &[&str]
         pod: pod.to_string(),
         seq: None,
         json: report.to_json().expect("serialises"),
+        is_final: false,
     };
     store.push(ns, dep, push).await.expect("push applied");
 }
@@ -341,6 +363,7 @@ async fn push_both(store: &Arc<Store>, ns: &str, dep: &str, pod: &str) {
         pod: pod.to_string(),
         seq: None,
         json: report.to_json().expect("serialises"),
+        is_final: false,
     };
     store.push(ns, dep, push).await.expect("push applied");
 }
@@ -838,6 +861,103 @@ async fn relayed_field(ns: &str, dep: &str, pod: &str, field: Option<&str>) {
     let _: () = cmd.query_async(&mut conn).await.unwrap();
 }
 
+async fn sets_field(ns: &str, dep: &str, pod: &str, field: Option<&str>) {
+    let k = crate::store::keys(ns, dep).unwrap();
+    let mut conn = redis::Client::open(valkey_url().as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let mut cmd = match field {
+        Some(_) => redis::cmd("HSET"),
+        None => redis::cmd("HDEL"),
+    };
+    cmd.arg(k.sets).arg(pod);
+    if let Some(field) = field {
+        cmd.arg(field);
+    }
+    let _: () = cmd.query_async(&mut conn).await.unwrap();
+}
+
+#[tokio::test]
+async fn mav_03_status_mode_lists_at_most_4_distinct_in_window_sets_and_skips_unreadable() {
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
+    let ns = unique("mav03");
+    let mut s = setup(&valkey_url(), &[(&ns, "w1", "front")]);
+    s.reconciler.window = Duration::from_secs(10);
+    s.reconciler.cache.set_mock(&ns, "w1", mock_settings());
+    let now = now_ms();
+    pulled(&ns, "front", "front-a", &format!("mock {now}")).await;
+    pulled(&ns, "front", "front-b", &format!("discovery {now}")).await;
+    pulled(&ns, "front", "front-c", &format!("mock {now}")).await;
+    pulled(&ns, "front", "front-d", &format!("mock {now}")).await;
+    pulled(&ns, "front", "front-e", &format!("mock {now}")).await;
+    pulled(
+        &ns,
+        "front",
+        "front-old",
+        &format!("mock {}", now.saturating_sub(20_000)),
+    )
+    .await;
+
+    sets_field(&ns, "front", "front-a", Some("2-zeta")).await;
+    sets_field(&ns, "front", "front-b", Some("2-alpha")).await;
+    sets_field(&ns, "front", "front-c", Some("2-gamma")).await;
+    sets_field(&ns, "front", "front-d", Some("2-delta")).await;
+    sets_field(&ns, "front", "front-e", Some("2-beta")).await;
+    sets_field(&ns, "front", "front-old", Some("2-old")).await;
+
+    s.reconciler.tick(now).await;
+    assert_eq!(
+        s.sink.modes()[0].2,
+        json!({
+            "mode": "mock",
+            "pods": 4,
+            "otherPods": 1,
+            "readyReplicas": 0,
+            "sets": ["2-alpha", "2-beta", "2-delta", "2-gamma"],
+        })
+    );
+
+    // An unreadable `:sets` field is skipped and logged once per streak.
+    sets_field(&ns, "front", "front-a", Some("bad etag")).await;
+    sets_field(&ns, "front", "front-c", None).await;
+    sets_field(&ns, "front", "front-d", None).await;
+    sets_field(&ns, "front", "front-e", None).await;
+    s.reconciler.tick(now).await;
+    s.reconciler.tick(now).await;
+    assert_eq!(
+        s.sink.modes().last().unwrap().2,
+        json!({
+            "mode": "mock",
+            "pods": 4,
+            "otherPods": 1,
+            "readyReplicas": 0,
+            "sets": ["2-alpha"],
+        })
+    );
+    let raw = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        raw.matches("stored sets unreadable").count(),
+        1,
+        "logged once per streak"
+    );
+
+    // Empty sets omits `status.mode.sets`.
+    sets_field(&ns, "front", "front-a", None).await;
+    sets_field(&ns, "front", "front-b", None).await;
+    s.reconciler.tick(now).await;
+    assert_eq!(
+        s.sink.modes().last().unwrap().2,
+        json!({
+            "mode": "mock",
+            "pods": 4,
+            "otherPods": 1,
+            "readyReplicas": 0,
+        })
+    );
+}
+
 #[tokio::test]
 async fn mtc_06_status_mode_lists_the_relayed_destinations_of_the_pods_in_mock() {
     let (capture, _guard) = crate::webhook::tests::capture_logs();
@@ -938,6 +1058,26 @@ fn mtc_01_the_crd_has_spec_mock_tcp_relay_or_refuse_with_relay_by_default() {
         crd.contains("\n                    relayedTruncated:\n"),
         "no relayedTruncated"
     );
+}
+
+#[test]
+fn msx_06_the_crd_has_spec_mock_match_strict_or_lenient_with_strict_by_default() {
+    let crd = include_str!("../../../../deploy/helm/mimic/templates/crd.yaml");
+    let matching = crd
+        .split_once("\n                    match:\n")
+        .map(|(_, rest)| rest)
+        .expect("spec.mock.match");
+    let block: String = matching
+        .lines()
+        .take_while(|line| line.starts_with("                      "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(block.contains("type: string"), "not a string");
+    assert!(
+        block.contains("enum: [strict, lenient]"),
+        "not strict or lenient"
+    );
+    assert!(block.contains("default: strict"), "not strict by default");
 }
 
 fn deployments_gauge(metrics: &Metrics) -> i64 {
@@ -1373,7 +1513,7 @@ fn mwc_04_the_status_apply_holds_the_counts_the_generation_and_the_condition() {
     let discovery = json!({"pods": 0});
     let mode = json!({"mode": "none", "pods": 2, "otherPods": 0, "readyReplicas": 2});
     assert_eq!(
-        status_body("w1", &discovery, &mode, &applied),
+        status_body("w1", &discovery, &mode, None, &applied),
         json!({
             "apiVersion": "mimic.platform.io/v1alpha1",
             "kind": "MimicWorkload",
@@ -1591,6 +1731,105 @@ async fn mwc_04_an_invalid_deployment_name_is_counted_as_an_error_and_never_requ
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn shp_02_status_pass_sweeps_stale_sessions_once_across_two_replicas_and_keeps_pulling_pods()
+{
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
+    let ns = unique("shp02st");
+    let url = valkey_url();
+    let r1 = setup(&url, &[(&ns, "w1", "users")]);
+    let r2 = setup(&url, &[(&ns, "w1", "users")]);
+    r1.reader.answer(&ns, "users", Answer::Ready(2));
+    r2.reader.answer(&ns, "users", Answer::Ready(2));
+
+    let sess = "0123456789abcdef0123456789abcdef";
+    let mut c = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let k = crate::store::keys(&ns, "users").unwrap();
+    for pod in ["pod-stale", "pod-mock"] {
+        let mut report = Report::new(Some(pod.to_string()));
+        report.record(
+            &LIMITS,
+            &Redactor::default(),
+            &Exchange {
+                direction: Direction::Inbound,
+                port: 80,
+                method: "GET",
+                path: "/a",
+                status: 200,
+                head_ms: 3,
+                host: Some("svc"),
+                grpc: false,
+                observation: Observation::default(),
+            },
+        );
+        report.stamp(now_ms() / 86_400_000);
+        r1.reconciler
+            .store
+            .push(
+                &ns,
+                "users",
+                Push {
+                    pod: pod.to_string(),
+                    seq: Some(crate::store::SeqId::parse(sess, 1).unwrap()),
+                    json: report.to_json().unwrap(),
+                    is_final: false,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let now = now_ms();
+    let old = now.saturating_sub(301_000).to_string();
+    let recent = now.saturating_sub(10_000).to_string();
+    for pod in ["pod-stale", "pod-mock"] {
+        let _: () = redis::cmd("HSET")
+            .arg(&k.sessions)
+            .arg(format!("{pod}/{sess}"))
+            .arg(&old)
+            .query_async(&mut c)
+            .await
+            .unwrap();
+    }
+    let _: () = redis::cmd("HSET")
+        .arg(&k.pulls)
+        .arg("pod-mock")
+        .arg(format!("mock {recent}"))
+        .query_async(&mut c)
+        .await
+        .unwrap();
+
+    r1.reconciler.tick(now).await;
+    r2.reconciler.tick(now).await;
+
+    let expired = |metrics: &Metrics| -> f64 {
+        metrics
+            .encode()
+            .lines()
+            .find(|l| l.starts_with("mimic_store_sessions_total") && l.contains("end=\"expired\""))
+            .and_then(|l| l.rsplit(' ').next())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0)
+    };
+    assert_eq!(expired(&r1.metrics) + expired(&r2.metrics), 1.0);
+    let left: Vec<String> = redis::cmd("HKEYS")
+        .arg(&k.sessions)
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(left, vec![format!("pod-mock/{sess}")]);
+
+    let warns = logged(&capture, "session expired without final report", &ns);
+    assert_eq!(warns.len(), 1);
+    assert_eq!(warns[0]["deployment"], "users");
+    assert_eq!(warns[0]["pod"], "pod-stale");
+    assert_eq!(warns[0]["session"], sess);
+}
+
 fn without_sidecar_gauge(metrics: &Metrics) -> Option<i64> {
     metrics
         .encode()
@@ -1638,4 +1877,463 @@ async fn ha_10_a_failed_read_of_the_deployment_status_adds_nothing() {
     s.reader.answer(&ns, "users", Answer::Fail("500"));
     s.reconciler.tick(now + 1000).await;
     assert_eq!(without_sidecar_gauge(&s.metrics), Some(0));
+}
+
+#[tokio::test]
+async fn map_04_sync_assets_slides_pinned_expires_unpinned_and_requires_synced_cache() {
+    use crate::store::{PinOutcome, sha256_hex};
+    use crate::workloads::MockSettings;
+    use mimic_core::discovery::egress::{EgressSet, FORMAT};
+
+    let ns = unique("map04e");
+    let mut metrics = Metrics::new("controller", "test");
+    let store_metrics = StoreMetrics::register(metrics.registry_mut());
+    let status_metrics = StatusMetrics::register(metrics.registry_mut());
+    let cfg = StoreConfig {
+        ttl: Duration::from_secs(3600),
+        limits: LIMITS,
+        max_deployments: 50,
+        max_assets: 8,
+    };
+    let client = redis::Client::open(valkey_url().as_str()).expect("valid URL");
+    let store = Store::new(client, cfg, store_metrics);
+    let sink = Arc::new(FakeSink::default());
+    let reader = Arc::new(FakeReader::default());
+
+    let mut report = Report::new(None);
+    report.record_at(
+        ScopeKey::Authority("api.test:80".to_string()),
+        &Via {
+            tls: false,
+            sni: None,
+            dst: None,
+        },
+        &LIMITS,
+        &Redactor::default(),
+        &Exchange {
+            direction: Direction::Outbound,
+            port: 80,
+            method: "GET",
+            path: "/a",
+            status: 200,
+            head_ms: 1,
+            host: None,
+            grpc: false,
+            observation: Observation::default(),
+        },
+    );
+    let b1 = EgressSet::project_as(&report, FORMAT)
+        .to_json()
+        .unwrap()
+        .into_bytes();
+    let d1 = sha256_hex(&b1);
+
+    let mut report2 = Report::new(None);
+    report2.record_at(
+        ScopeKey::Authority("api.test:80".to_string()),
+        &Via {
+            tls: false,
+            sni: None,
+            dst: None,
+        },
+        &LIMITS,
+        &Redactor::default(),
+        &Exchange {
+            direction: Direction::Outbound,
+            port: 80,
+            method: "GET",
+            path: "/b",
+            status: 200,
+            head_ms: 1,
+            host: None,
+            grpc: false,
+            observation: Observation::default(),
+        },
+    );
+    let b2 = EgressSet::project_as(&report2, FORMAT)
+        .to_json()
+        .unwrap()
+        .into_bytes();
+    let d2 = sha256_hex(&b2);
+
+    assert_eq!(
+        store.pin_asset(&ns, "users", &d1, &b1, 1000).await,
+        Ok(PinOutcome::Created)
+    );
+    assert_eq!(
+        store.pin_asset(&ns, "users", &d2, &b2, 2000).await,
+        Ok(PinOutcome::Created)
+    );
+
+    let k = crate::store::keys(&ns, "users").unwrap();
+    let mut c = redis::Client::open(valkey_url().as_str())
+        .expect("valid URL")
+        .get_multiplexed_async_connection()
+        .await
+        .expect("Valkey connection");
+    // Set an expiry on d1 and PERSIST d2 before cache is synced: unsynced reconciler must NOT PERSIST d1 or expire d2.
+    let _: i64 = redis::cmd("PEXPIRE")
+        .arg(k.asset(&d1))
+        .arg(60_000)
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    let _: i64 = redis::cmd("PERSIST")
+        .arg(k.asset(&d2))
+        .query_async(&mut c)
+        .await
+        .unwrap();
+
+    let unsynced = Arc::new(WorkloadCache::new());
+    unsynced.apply(&ns, "w1", "users", vec![], vec![]);
+    unsynced.set_mock(
+        &ns,
+        "w1",
+        MockSettings {
+            mock: true,
+            asset: Some(d1.clone()),
+            ..MockSettings::default()
+        },
+    );
+    let r_unsynced = Reconciler::new(
+        store.clone(),
+        unsynced,
+        sink.clone(),
+        reader.clone(),
+        status_metrics.clone(),
+        WINDOW,
+    );
+    r_unsynced.tick(now_ms()).await;
+
+    let pttl_d1: i64 = redis::cmd("PTTL")
+        .arg(k.asset(&d1))
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    let pttl_d2: i64 = redis::cmd("PTTL")
+        .arg(k.asset(&d2))
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    assert!(pttl_d1 > 0);
+    assert_eq!(pttl_d2, -1);
+
+    // Now with a synced cache pinning d1: d1 and :assets slide to the full TTL, d2 keeps its own.
+    let synced = Arc::new(WorkloadCache::synced_with(&[(&ns, "w1", "users")]));
+    synced.set_held(&ns, "w1", 1, None, None);
+    synced.set_mock(
+        &ns,
+        "w1",
+        MockSettings {
+            mock: true,
+            asset: Some(d1.clone()),
+            ..MockSettings::default()
+        },
+    );
+    let r_synced = Reconciler::new(store, synced.clone(), sink, reader, status_metrics, WINDOW);
+    r_synced.tick(now_ms()).await;
+
+    let pttl_d1: i64 = redis::cmd("PTTL")
+        .arg(k.asset(&d1))
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    let pttl_idx: i64 = redis::cmd("PTTL")
+        .arg(&k.assets)
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    let pttl_d2: i64 = redis::cmd("PTTL")
+        .arg(k.asset(&d2))
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    assert!(pttl_d1 > 0 && pttl_d1 <= 3_600_000);
+    assert!(pttl_idx > 0 && pttl_idx <= 3_600_000);
+    assert!(pttl_d2 > 0 && pttl_d2 <= 3_600_000);
+
+    // Second tick does not reset d2's existing TTL back up, and removes expired members from :assets.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    r_synced.tick(now_ms()).await;
+    let pttl_d2_after: i64 = redis::cmd("PTTL")
+        .arg(k.asset(&d2))
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    assert!(pttl_d2_after > 0 && pttl_d2_after <= pttl_d2);
+
+    // Delete d2 key manually -> next tick prunes stale d2 member from :assets.
+    let _: i64 = redis::cmd("DEL")
+        .arg(k.asset(&d2))
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    r_synced.tick(now_ms()).await;
+    let score: Option<f64> = redis::cmd("ZSCORE")
+        .arg(&k.assets)
+        .arg(&d2)
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(score, None);
+
+    // Unpinning d1 starts expiry on both d1 and :assets.
+    synced.set_mock(
+        &ns,
+        "w1",
+        MockSettings {
+            mock: true,
+            asset: None,
+            ..MockSettings::default()
+        },
+    );
+    r_synced.tick(now_ms()).await;
+    let pttl_d1: i64 = redis::cmd("PTTL")
+        .arg(k.asset(&d1))
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    let pttl_idx: i64 = redis::cmd("PTTL")
+        .arg(&k.assets)
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    assert!(pttl_d1 > 0 && pttl_d1 <= 3_600_000);
+    assert!(pttl_idx > 0 && pttl_idx <= 3_600_000);
+}
+
+#[tokio::test]
+async fn map_04_pinned_asset_slides_ttl_each_pass_and_expires_once_the_workload_is_gone() {
+    use crate::store::{PinOutcome, sha256_hex};
+    use crate::workloads::MockSettings;
+    use mimic_core::discovery::egress::{EgressSet, FORMAT};
+
+    let ns = unique("map04g");
+    let mut metrics = Metrics::new("controller", "test");
+    let store = Store::new(
+        redis::Client::open(valkey_url().as_str()).expect("valid URL"),
+        StoreConfig {
+            ttl: Duration::from_secs(3600),
+            limits: LIMITS,
+            max_deployments: 50,
+            max_assets: 8,
+        },
+        StoreMetrics::register(metrics.registry_mut()),
+    );
+    let mut report = Report::new(None);
+    report.record_at(
+        ScopeKey::Authority("api.test:80".to_string()),
+        &Via {
+            tls: false,
+            sni: None,
+            dst: None,
+        },
+        &LIMITS,
+        &Redactor::default(),
+        &Exchange {
+            direction: Direction::Outbound,
+            port: 80,
+            method: "GET",
+            path: "/a",
+            status: 200,
+            head_ms: 1,
+            host: None,
+            grpc: false,
+            observation: Observation::default(),
+        },
+    );
+    let bytes = EgressSet::project_as(&report, FORMAT)
+        .to_json()
+        .unwrap()
+        .into_bytes();
+    let digest = sha256_hex(&bytes);
+    assert_eq!(
+        store.pin_asset(&ns, "users", &digest, &bytes, 1000).await,
+        Ok(PinOutcome::Created)
+    );
+    let k = crate::store::keys(&ns, "users").unwrap();
+    let mut c = redis::Client::open(valkey_url().as_str())
+        .expect("valid URL")
+        .get_multiplexed_async_connection()
+        .await
+        .expect("Valkey connection");
+    let reader_conn = c.clone();
+    let pttl = |key: String| {
+        let mut c = reader_conn.clone();
+        async move {
+            redis::cmd("PTTL")
+                .arg(key)
+                .query_async::<i64>(&mut c)
+                .await
+                .unwrap()
+        }
+    };
+
+    let cache = Arc::new(WorkloadCache::synced_with(&[(&ns, "w1", "users")]));
+    cache.set_held(&ns, "w1", 1, None, None);
+    cache.set_mock(
+        &ns,
+        "w1",
+        MockSettings {
+            mock: true,
+            asset: Some(digest.clone()),
+            ..MockSettings::default()
+        },
+    );
+    let reader = Arc::new(FakeReader::default());
+    reader.answer(&ns, "users", Answer::Ready(0));
+    let reconciler = Reconciler::new(
+        store,
+        cache.clone(),
+        Arc::new(FakeSink::default()),
+        reader,
+        StatusMetrics::register(metrics.registry_mut()),
+        WINDOW,
+    );
+
+    // Each pass moves the expiry out to the full TTL: a key that was about to expire slides back.
+    let _: i64 = redis::cmd("PEXPIRE")
+        .arg(k.asset(&digest))
+        .arg(1_000)
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    let _: i64 = redis::cmd("PEXPIRE")
+        .arg(&k.assets)
+        .arg(1_000)
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    reconciler.tick(now_ms()).await;
+    for key in [k.asset(&digest), k.assets.clone()] {
+        let left = pttl(key).await;
+        assert!(left > 3_000_000 && left <= 3_600_000, "{left}");
+    }
+
+    // The `MimicWorkload` goes away: no pass visits the deployment, the keys keep a finite TTL.
+    cache.remove(&ns, "w1");
+    reconciler.tick(now_ms()).await;
+    for key in [k.asset(&digest), k.assets.clone()] {
+        let left = pttl(key).await;
+        assert!(left > 0 && left <= 3_600_000, "{left}");
+    }
+}
+
+#[tokio::test]
+async fn map_04_status_mock_reflects_availability_clears_when_unpinned_and_warns_conflict() {
+    use crate::store::{PinOutcome, sha256_hex};
+    use crate::workloads::MockSettings;
+    use mimic_core::discovery::egress::{EgressSet, FORMAT};
+
+    let ns = unique("map04s");
+    let s = setup(&valkey_url(), &[(&ns, "w1", "users"), (&ns, "w2", "users")]);
+    s.reconciler.cache.set_held(&ns, "w1", 1, None, None);
+    s.reconciler.cache.set_held(&ns, "w2", 1, None, None);
+    s.reader.answer(&ns, "users", Answer::Ready(0));
+
+    let mut report = Report::new(None);
+    report.record_at(
+        ScopeKey::Authority("api.test:80".to_string()),
+        &Via {
+            tls: false,
+            sni: None,
+            dst: None,
+        },
+        &LIMITS,
+        &Redactor::default(),
+        &Exchange {
+            direction: Direction::Outbound,
+            port: 80,
+            method: "GET",
+            path: "/a",
+            status: 200,
+            head_ms: 1,
+            host: None,
+            grpc: false,
+            observation: Observation::default(),
+        },
+    );
+    let b1 = EgressSet::project_as(&report, FORMAT)
+        .to_json()
+        .unwrap()
+        .into_bytes();
+    let d1 = sha256_hex(&b1);
+    let d2 = "b".repeat(64);
+    assert_eq!(
+        s.reconciler
+            .store
+            .pin_asset(&ns, "users", &d1, &b1, 1000)
+            .await,
+        Ok(PinOutcome::Created)
+    );
+
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
+    s.reconciler.cache.set_mock(
+        &ns,
+        "w1",
+        MockSettings {
+            mock: true,
+            asset: Some(d1.clone()),
+            ..MockSettings::default()
+        },
+    );
+    s.reconciler.cache.set_mock(
+        &ns,
+        "w2",
+        MockSettings {
+            mock: true,
+            asset: Some(d2.clone()),
+            ..MockSettings::default()
+        },
+    );
+
+    let now = now_ms();
+    s.reconciler.tick(now).await;
+    deliver(&s, &ns, "w1", 1);
+    deliver(&s, &ns, "w2", 1);
+
+    let mocks = s.sink.mock_statuses();
+    assert_eq!(
+        mocks.last().unwrap().2,
+        Some(json!({ "asset": d1, "assetAvailable": true }))
+    );
+    let raw = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(raw.contains("mock asset conflict"));
+
+    // Resolve conflict and delete d1 from Valkey -> assetAvailable flips false.
+    s.reconciler
+        .cache
+        .set_mock(&ns, "w2", MockSettings::default());
+    let k = crate::store::keys(&ns, "users").unwrap();
+    let mut c = redis::Client::open(valkey_url().as_str())
+        .expect("valid URL")
+        .get_multiplexed_async_connection()
+        .await
+        .expect("Valkey connection");
+    let _: i64 = redis::cmd("DEL")
+        .arg(k.asset(&d1))
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    s.reconciler.tick(now + 1000).await;
+    deliver(&s, &ns, "w1", 1);
+    let mocks = s.sink.mock_statuses();
+    assert_eq!(
+        mocks.last().unwrap().2,
+        Some(json!({ "asset": d1, "assetAvailable": false }))
+    );
+
+    // Unpinning passes None so SSA clears status.mock.
+    s.reconciler.cache.set_mock(
+        &ns,
+        "w1",
+        MockSettings {
+            mock: true,
+            asset: None,
+            ..MockSettings::default()
+        },
+    );
+    s.reconciler.tick(now + 2000).await;
+    let mocks = s.sink.mock_statuses();
+    assert_eq!(mocks.last().unwrap().2, None);
 }

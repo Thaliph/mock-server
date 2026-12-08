@@ -63,3 +63,5 @@ spec sections named in the issue or brief. Do not read the whole repository.
 Include: agent (`architect`), provider (`antigravity`), model/tier (`pro`), selection reason,
 escalation (`none` or details), quota status, branch & commit SHA, issue comment URL, criteria
 added, risk triggers, step count, and any open product questions.
+
+- Add `Confidence` (`high|medium|low` with a percentage grounded in verification coverage), `Confidence gaps` and `To improve confidence`, per the report contract in `.claude/skills/deliver-feature/references/policy.md`.

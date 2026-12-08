@@ -133,6 +133,25 @@ The sidecar answers from the **egress snapshot** of its own Deployment, and from
    The destination is still not called. Each distinct miss is logged once per mock period (WARN `mock miss`, the
    path without its query).
 
+## Match policy
+
+`spec.mock.match` sets how strictly the sidecar matches a request in `mock`. It has two values:
+
+- **`strict`** (the default). The sidecar answers only on an `exact` match. An `endpoint` or `fallback`
+  tier is a miss: the sidecar answers `599` with `x-mimic-miss: 1`, logs `mock_miss: no_match` on the
+  access line, increments `mimic_mock_miss_total{reason="no_match"}`, and logs a deduplicated WARN
+  `mock miss` (`reason: no_match`).
+- **`lenient`**. The sidecar tries `exact`, then `endpoint`, then `fallback`.
+
+Changing `spec.mock.match` takes effect at the next egress pull (`MIMIC_EGRESS_PULL_INTERVAL`), with no
+pod restart. When several `MimicWorkload`s name one Deployment, `strict` wins over `lenient`.
+
+Limits (§11.1):
+
+- Existing `MimicWorkload`s without `spec.mock.match` become `strict` after upgrade.
+- A running pod keeps its old sidecar (which applies `lenient`) until the pod is recreated.
+- If a sidecar misses a pull, it keeps its last `spec.mock.match` policy until the next pull succeeds.
+
 ### gRPC calls
 
 A unary gRPC call (HTTP/2, `content-type: application/grpc`) is matched on its method path, then on its first
@@ -227,6 +246,7 @@ Limits (§11.1):
 | Where | Setting | Default | Meaning |
 |---|---|---|---|
 | `MimicWorkload` | `spec.mode` | `none` | `none`, `discovery` or `mock`. Leave `mock` for `discovery` or `none` and mocked connections close once their answers are sent. A pod in `none` records nothing, so a deployment must be in `discovery` first to have recordings to mock. |
+| `MimicWorkload` | `spec.mock.match` | `strict` | `strict` (only `exact` matches; others get `599` `no_match`) or `lenient` (tries `exact`, `endpoint`, `fallback`). |
 | `MimicWorkload` | `spec.mock.latencyFactor` | `1` | Multiplies the recorded latency (0 to 100). |
 | `MimicWorkload` | `spec.mock.passthrough` | empty | Destinations that stay real in mock. |
 | `MimicWorkload` | `spec.mock.tcp` | `relay` | `relay` (allow opaque TCP tunnels and report them in `status.mode.relayed`) or `refuse` (close opaque TCP without connecting). |

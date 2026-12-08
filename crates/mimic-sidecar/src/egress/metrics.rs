@@ -1,4 +1,6 @@
-//! `mimic_egress_*` metrics of the pull client (spec §9).
+//! `mimic_egress_*` and `mimic_mock_set_info` metrics of the pull client (spec §9).
+
+use std::sync::{Arc, Mutex, PoisonError};
 
 use mimic_runtime::metrics::Metrics;
 use prometheus_client::encoding::EncodeLabelSet;
@@ -12,6 +14,11 @@ struct ResultLabel {
     result: &'static str,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
+struct EtagLabel {
+    etag: String,
+}
+
 /// Unregistered until [`EgressMetrics::register`].
 #[derive(Clone, Default)]
 pub struct EgressMetrics {
@@ -19,6 +26,8 @@ pub struct EgressMetrics {
     endpoints: Gauge,
     bytes: Gauge,
     last_pull: Gauge,
+    set_info: Family<EtagLabel, Gauge>,
+    active_etag: Arc<Mutex<Option<String>>>,
 }
 
 impl EgressMetrics {
@@ -58,6 +67,11 @@ impl EgressMetrics {
             Unit::Seconds,
             self.last_pull.clone(),
         );
+        registry.register(
+            "mock_set_info",
+            "Active egress snapshot unquoted ETag held by the sidecar (1 when held)",
+            self.set_info.clone(),
+        );
     }
 
     pub(super) fn pull(&self, result: &'static str) {
@@ -73,5 +87,36 @@ impl EgressMetrics {
     pub(super) fn set_last_pull(&self, unix_seconds: u64) {
         self.last_pull
             .set(i64::try_from(unix_seconds).unwrap_or(i64::MAX));
+    }
+
+    /// Exports `mimic_mock_set_info{etag="<etag>"} 1`, removing any previous label series so at
+    /// most one series exists per pod (spec §9, #610).
+    pub(super) fn set_etag(&self, etag: Option<&str>) {
+        let mut active = self
+            .active_etag
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if active.as_deref() == etag {
+            if let Some(current) = etag {
+                self.set_info
+                    .get_or_create(&EtagLabel {
+                        etag: current.to_string(),
+                    })
+                    .set(1);
+            }
+            return;
+        }
+        if let Some(prev) = active.take() {
+            self.set_info.remove(&EtagLabel { etag: prev });
+        }
+        if let Some(next) = etag {
+            let owned = next.to_string();
+            self.set_info
+                .get_or_create(&EtagLabel {
+                    etag: owned.clone(),
+                })
+                .set(1);
+            *active = Some(owned);
+        }
     }
 }

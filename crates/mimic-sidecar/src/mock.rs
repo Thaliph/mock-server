@@ -523,6 +523,8 @@ struct Flight {
     entered: Instant,
     slept: Duration,
     answered: bool,
+    /// Snapshot `mock_set` captured at lookup time (#610).
+    mock_set: Option<Arc<str>>,
     /// Held until the answer is returned.
     slot: Option<Pending>,
 }
@@ -590,6 +592,7 @@ impl Flight {
             bytes_out,
             mock: Some(mock),
             mock_miss: miss.map(Miss::as_str),
+            mock_set: self.mock_set.take(),
             load_run: None,
             backend: None,
             upstream: None,
@@ -638,6 +641,7 @@ impl Drop for Flight {
             bytes_out: 0,
             mock: None,
             mock_miss: None,
+            mock_set: None,
             load_run: None,
             backend: None,
             upstream: None,
@@ -935,6 +939,7 @@ impl Mock {
             bytes_out: 0,
             mock: None,
             mock_miss: None,
+            mock_set: None,
             load_run: None,
             backend: None,
             upstream: None,
@@ -1012,6 +1017,7 @@ impl Conn {
             entered,
             slept: Duration::ZERO,
             answered: false,
+            mock_set: None,
             slot: None,
         };
         // The cap comes first: an overloaded sidecar reads nothing more of the request.
@@ -1043,8 +1049,15 @@ impl Conn {
         }
 
         let (matched, reservation, bytes_in) = read_body(&self.mock, body).await?;
-        let (response, label, miss, delay, offsets) =
-            self.decide(&parts, target, matched.as_deref());
+        let Decision {
+            response,
+            label,
+            miss,
+            delay,
+            offsets,
+            mock_set,
+        } = self.decide(&parts, target, matched.as_deref());
+        flight.mock_set = mock_set;
         // From here the answer is all that is held: the body and the index are let go before
         // the wait (spec §8 "Bounds").
         drop((matched, reservation, parts));
@@ -1079,6 +1092,15 @@ impl Conn {
     }
 }
 
+struct Decision {
+    response: mock::Response,
+    label: &'static str,
+    miss: Option<Miss>,
+    delay: u64,
+    offsets: Vec<u64>,
+    mock_set: Option<Arc<str>>,
+}
+
 impl Conn {
     /// The answer to a request, the label of its tier or `miss`, the miss, and the delay in
     /// milliseconds. Holds the snapshot only for the time of the call.
@@ -1087,7 +1109,7 @@ impl Conn {
         parts: &hyper::http::request::Parts,
         target: Option<&str>,
         body: Option<&[u8]>,
-    ) -> (mock::Response, &'static str, Option<Miss>, u64, Vec<u64>) {
+    ) -> Decision {
         let ctx = &self.ctx;
         let decoded = body.and_then(|data| {
             let encoding = parts
@@ -1114,30 +1136,40 @@ impl Conn {
             body: decoded.as_deref(),
         };
         let inner = &self.mock.0;
-        let Some(index) = inner.snapshot.index() else {
-            return (
-                Miss::Authority.response(),
-                "miss",
-                Some(Miss::Authority),
-                0,
-                Vec::new(),
-            );
+        let Some((index, mock_set)) = inner.snapshot.current() else {
+            return Decision {
+                response: Miss::Authority.response(),
+                label: "miss",
+                miss: Some(Miss::Authority),
+                delay: 0,
+                offsets: Vec::new(),
+                mock_set: None,
+            };
         };
-        match index.lookup(&inner.redactor, &request) {
+        let policy = inner.snapshot.mode().matching();
+        match index.lookup(&inner.redactor, &request, policy) {
             Ok(hit) => {
                 let factor = inner.snapshot.mode().factor();
                 let delay = mock::draw(hit.latency, factor, &mut ThreadRandom);
                 let response = hit.response(parts.method.as_str());
                 let delays: Vec<u64> = response.steps().iter().map(|s| s.delay_ms).collect();
-                (
+                Decision {
                     response,
-                    hit.tier.as_str(),
-                    None,
+                    label: hit.tier.as_str(),
+                    miss: None,
                     delay,
-                    mock::offsets(&delays, factor),
-                )
+                    offsets: mock::offsets(&delays, factor),
+                    mock_set,
+                }
             }
-            Err(reason) => (reason.response(), "miss", Some(reason), 0, Vec::new()),
+            Err(reason) => Decision {
+                response: reason.response(),
+                label: "miss",
+                miss: Some(reason),
+                delay: 0,
+                offsets: Vec::new(),
+                mock_set,
+            },
         }
     }
 }

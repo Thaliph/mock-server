@@ -51,6 +51,7 @@ fn store(url: &str) -> Arc<Store> {
             ttl: Duration::from_secs(30 * DAY),
             limits: LIMITS,
             max_deployments: 50,
+            max_assets: 8,
         },
         StoreMetrics::register(metrics.registry_mut()),
     )
@@ -83,6 +84,7 @@ fn push_of(pod: &str, seq: u64, paths: &[(&str, u16)]) -> Push {
         pod: pod.to_string(),
         seq: Some(SeqId::parse(SESSION, seq).expect("valid seq")),
         json: report.to_json().expect("serialises"),
+        is_final: false,
     }
 }
 
@@ -1082,6 +1084,7 @@ async fn ui_10_a_panicking_render_is_a_500_with_one_error() {
     assert_eq!(errors(&capture, &ns, "openapi render failed"), 2);
 }
 
+mod assets;
 mod explorer;
 mod loadtab;
 mod loadtests;
