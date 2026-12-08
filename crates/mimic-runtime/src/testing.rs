@@ -136,6 +136,14 @@ impl Drop for Process {
     }
 }
 
+fn read_all(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    })
+}
+
 /// Runs `bin` to completion and returns its exit status, stdout and stderr.
 pub fn run(bin: &str, args: &[&str], env: &[(&str, &str)]) -> (ExitStatus, String, String) {
     run_within(bin, args, env, Duration::from_secs(60))
@@ -146,21 +154,38 @@ pub fn run_within(
     bin: &str,
     args: &[&str],
     env: &[(&str, &str)],
-    _timeout: Duration,
+    timeout: Duration,
 ) -> (ExitStatus, String, String) {
     let mut command = Command::new(bin);
     command
         .args(args)
         .env_clear()
-        .env("PATH", std::env::var("PATH").unwrap_or_default());
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     for (k, v) in env {
         command.env(k, v);
     }
-    let out = command.output().expect("binary runs");
+    let mut child = command.spawn().expect("binary runs");
+    // The pipes are read on threads, so that a full pipe cannot block the child.
+    let stdout = read_all(child.stdout.take().expect("piped"));
+    let stderr = read_all(child.stderr.take().expect("piped"));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("process still running after {timeout:?}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
     (
-        out.status,
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
+        status,
+        stdout.join().unwrap_or_default(),
+        stderr.join().unwrap_or_default(),
     )
 }
 

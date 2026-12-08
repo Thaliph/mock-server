@@ -77,7 +77,7 @@ async fn map_02_pin_list_read_cap_and_hash_check() {
         .pin_asset(&ns, dep, &d1, &b1, 2000)
         .await
         .expect("idempotent pin");
-    assert_eq!(again, PinOutcome::Exists);
+    assert_eq!(again, PinOutcome::Exists(1000));
 
     let pttl_asset: i64 = cmd(&mut c, &["PTTL", &k.asset(&d1)]).await;
     let pttl_index: i64 = cmd(&mut c, &["PTTL", &k.assets]).await;
@@ -106,7 +106,7 @@ async fn map_02_pin_list_read_cap_and_hash_check() {
     );
     assert_eq!(
         store.pin_asset(&ns, dep, &d1, &b1, 4500).await,
-        Ok(PinOutcome::Exists)
+        Ok(PinOutcome::Exists(1000))
     );
 
     let listed = store.list_assets(&ns, dep).await.expect("list");

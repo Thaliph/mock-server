@@ -207,18 +207,25 @@ return 1
 ";
 
 /// Pins an immutable format-2 egress snapshot in Valkey under `:asset:<sha256>` and `:assets`
-/// with `MIMIC_STORE_TTL` (#611). `ARGV[6..]` holds stale digests removed before checking the cap.
+/// with `MIMIC_STORE_TTL` (#611). `KEYS[3..]` are the asset keys of the members that `:assets` held
+/// when the caller read it, and `ARGV[6..]` are their digests in the same order: the script drops
+/// those whose key is gone, so that no pin can run between the check and the removal.
 /// `sync_assets` slides both expiries out to `MIMIC_STORE_TTL` on each pass while pinned.
+/// Returns `{0, pinned_at}` when the digest is already pinned, `{1, 0}` when it is new, `{-1, 0}`
+/// at the cap.
 const PIN_ASSET: &str = r"
-for i = 6, #ARGV do
-  redis.call('ZREM', KEYS[1], ARGV[i])
+for i = 3, #KEYS do
+  if redis.call('EXISTS', KEYS[i]) == 0 then
+    redis.call('ZREM', KEYS[1], ARGV[i + 3])
+  end
 end
 local ttl = tonumber(ARGV[5])
-if redis.call('EXISTS', KEYS[2]) == 1 and redis.call('ZSCORE', KEYS[1], ARGV[3]) then
-  return 0
+local at = redis.call('ZSCORE', KEYS[1], ARGV[3])
+if at and redis.call('EXISTS', KEYS[2]) == 1 then
+  return {0, tonumber(at)}
 end
-if not redis.call('ZSCORE', KEYS[1], ARGV[3]) and redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[1]) then
-  return -1
+if not at and redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[1]) then
+  return {-1, 0}
 end
 redis.call('SET', KEYS[2], ARGV[4], 'PX', ttl)
 local idx_pttl = redis.call('PTTL', KEYS[1])
@@ -226,7 +233,7 @@ redis.call('ZADD', KEYS[1], ARGV[2], ARGV[3])
 if idx_pttl ~= -1 then
   redis.call('PEXPIRE', KEYS[1], ttl)
 end
-return 1
+return {1, 0}
 ";
 
 /// A namespace, deployment or pod name that is not DNS-1123, or a session or sequence that
@@ -430,7 +437,8 @@ pub struct StoreConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinOutcome {
     Created,
-    Exists,
+    /// Already pinned, at this time (Unix ms).
+    Exists(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1112,25 +1120,6 @@ impl Store {
                 return Err(PinError::Unavailable);
             }
         };
-        let mut stale = Vec::new();
-        if !members.is_empty() {
-            let mut pipe = redis::pipe();
-            for m in &members {
-                pipe.cmd("EXISTS").arg(k.asset(m));
-            }
-            let exists: Vec<i64> = match pipe.query_async(&mut conn).await {
-                Ok(e) => e,
-                Err(e) => {
-                    self.failed(e).await;
-                    return Err(PinError::Unavailable);
-                }
-            };
-            for (m, present) in members.into_iter().zip(exists) {
-                if present == 0 {
-                    stale.push(m);
-                }
-            }
-        }
         #[cfg(test)]
         let intruder = lock(&self.intruder).take();
         #[cfg(test)]
@@ -1150,10 +1139,13 @@ impl Store {
             .arg(digest)
             .arg(bytes)
             .arg(ttl_ms);
-        for s in &stale {
-            script.arg(s);
+        for m in &members {
+            script.key(k.asset(m));
         }
-        let code: i64 = match script.invoke_async(&mut conn).await {
+        for m in &members {
+            script.arg(m);
+        }
+        let (code, pinned_at): (i64, u64) = match script.invoke_async(&mut conn).await {
             Ok(c) => c,
             Err(e) => {
                 self.failed(e).await;
@@ -1161,7 +1153,7 @@ impl Store {
             }
         };
         match code {
-            0 => Ok(PinOutcome::Exists),
+            0 => Ok(PinOutcome::Exists(pinned_at)),
             1 => Ok(PinOutcome::Created),
             _ => Err(PinError::Cap),
         }

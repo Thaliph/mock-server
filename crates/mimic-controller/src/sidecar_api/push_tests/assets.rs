@@ -254,6 +254,14 @@ async fn map_03_concurrent_waiters_fail_closed_on_corrupt_pinned_asset() {
     workload_asset(&s, "mock", Some(&corrupt_digest));
 
     // Hold the blocking build so two concurrent pulls enter Lead + Wait on the same flight.
+    // A failed test must not leave it held: the runtime waits for the blocked threads.
+    struct Release(crate::sidecar_api::egress::Cache);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.pause.store(false, Ordering::SeqCst);
+        }
+    }
+    let _release = Release(s.api.egress.clone());
     s.api.egress.pause.store(true, Ordering::SeqCst);
     let first = tokio::spawn({
         let router = s.router.clone();
