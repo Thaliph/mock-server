@@ -253,6 +253,34 @@ mod tests {
     }
 
     #[test]
+    fn map_06_a_ttl_below_three_status_intervals_is_refused_and_both_variables_are_named() {
+        // Exactly three intervals is the smallest valid pair.
+        let config = PushConfig::from_env(&env(&[
+            ("MIMIC_STORE_TTL", "90s"),
+            ("MIMIC_STATUS_INTERVAL", "30s"),
+        ]))
+        .unwrap();
+        assert_eq!(config.store.ttl, Duration::from_secs(90));
+        // The default interval (30 s) with a TTL of 20 s, and a TTL just under three intervals.
+        for pairs in [
+            &[("MIMIC_STORE_TTL", "20s")][..],
+            &[("MIMIC_STORE_TTL", "89s")][..],
+            &[("MIMIC_STORE_TTL", "10s"), ("MIMIC_STATUS_INTERVAL", "4s")][..],
+            &[("MIMIC_STORE_TTL", "2h"), ("MIMIC_STATUS_INTERVAL", "1h")][..],
+        ] {
+            let error = PushConfig::from_env(&env(pairs))
+                .err()
+                .unwrap_or_else(|| panic!("{pairs:?} was accepted"))
+                .to_string();
+            assert!(error.contains("MIMIC_STORE_TTL"), "{error}");
+            assert!(error.contains("MIMIC_STATUS_INTERVAL"), "{error}");
+            for (_, value) in pairs {
+                assert!(!error.contains(value), "{error}");
+            }
+        }
+    }
+
+    #[test]
     fn ctl_14_invalid_values_are_refused_and_named() {
         let invalid: &[(&str, &str)] = &[
             ("MIMIC_SIDECAR_API_RATE", "0"),
