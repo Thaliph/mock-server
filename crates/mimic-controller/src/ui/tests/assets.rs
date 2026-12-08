@@ -502,3 +502,44 @@ async fn map_02_post_assets_writes_one_info_audit_line_per_pin() {
         assert!(!line.to_string().contains("/v1/items"), "no asset content");
     }
 }
+
+#[tokio::test]
+async fn map_02_post_assets_with_an_unreadable_outbound_is_a_500_with_one_error_line() {
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
+    let store = store_with_cap(&valkey_url(), 2);
+    let app = app_with(&store, 1 << 20);
+    let ns = unique("map02u");
+    store
+        .push(&ns, "pay", outbound_push("pay-1", 1, "/v1/items", None))
+        .await
+        .expect("outbound pushed");
+    let k = keys(&ns, "pay").expect("valid keys");
+    let _: () = redis::cmd("SET")
+        .arg(&k.outbound)
+        .arg("{\"version\":2,\"bogus\":1}")
+        .query_async(&mut connection().await)
+        .await
+        .unwrap();
+
+    let (status, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/v1/workloads/{ns}/pay/assets"),
+        &[("content-type", "application/json")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, 500);
+
+    let raw = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let errors: Vec<Value> = raw
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|l| l["level"] == "ERROR" && l["namespace"] == ns.as_str())
+        .collect();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(errors[0]["message"], "stored report unreadable");
+    assert_eq!(errors[0]["key"], "outbound");
+    assert_eq!(errors[0]["deployment"], "pay");
+    assert!(store.list_assets(&ns, "pay").await.unwrap().is_empty());
+}
