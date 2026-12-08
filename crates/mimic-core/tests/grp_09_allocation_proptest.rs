@@ -6,7 +6,7 @@ use std::cell::Cell;
 
 use mimic_core::grpc::wire::{MAX_PAYLOAD, Message};
 use proptest::prelude::*;
-use proptest::test_runner::{Config, TestCaseError, TestRunner};
+use proptest::test_runner::{Config, RngAlgorithm, TestCaseError, TestRng, TestRunner};
 
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
@@ -48,6 +48,8 @@ fn leaf() -> impl Strategy<Value = Vec<u8>> {
         (number.clone(), any::<u32>()).prop_map(|(n, v)| field(n, 5, &v.to_le_bytes())),
         (number.clone(), any::<u64>()).prop_map(|(n, v)| field(n, 1, &v.to_le_bytes())),
         (number.clone(), "[a-z ]{0,40}").prop_map(|(n, s)| len_field(n, s.as_bytes())),
+        // The costliest field per byte: 2 bytes, 72 B, exactly 36 times.
+        (1u32..16).prop_map(|n| len_field(n, b"")),
         (number, prop::collection::vec(any::<u8>(), 0..40)).prop_map(|(n, b)| len_field(n, &b)),
     ]
 }
@@ -76,11 +78,15 @@ fn random_bytes() -> impl Strategy<Value = Vec<u8>> {
 fn grp_09_decode_allocates_at_most_36_times_the_input_on_any_payload() {
     let _profiler = dhat::Profiler::builder().testing().build();
     let (decoded, worst) = (Cell::new(0u32), Cell::new(0f64));
-    let mut runner = TestRunner::new(Config {
-        cases: 3000,
-        failure_persistence: None,
-        ..Config::default()
-    });
+    // A fixed seed: the same 3000 inputs on every run.
+    let mut runner = TestRunner::new_with_rng(
+        Config {
+            cases: 3000,
+            failure_persistence: None,
+            ..Config::default()
+        },
+        TestRng::from_seed(RngAlgorithm::ChaCha, &[7; 32]),
+    );
     let result = runner.run(
         &prop_oneof![3 => structured(), 1 => random_bytes()],
         |bytes: Vec<u8>| {
@@ -107,11 +113,18 @@ fn grp_09_decode_allocates_at_most_36_times_the_input_on_any_payload() {
     );
     let (decoded, worst) = (decoded.get(), worst.get());
     eprintln!("{decoded} of 3000 inputs decoded, worst ratio {worst:.4}x");
+    if let Err(e) = result {
+        panic!("{e}");
+    }
+    // With the seed above 1366 inputs decode; the floor leaves a margin for a change of the
+    // strategy. The worst ratio of the seed is exactly 36 (an empty field of 2 bytes costs
+    // 72 B): the run reaches the bound, so a decoder that allocates more fails it.
     assert!(
         decoded >= 1000,
         "only {decoded} inputs decode: the strategy tests too little"
     );
-    if let Err(e) = result {
-        panic!("{e}");
-    }
+    assert!(
+        worst >= BOUND as f64,
+        "the worst ratio is {worst:.4}x: the run does not reach the bound"
+    );
 }
