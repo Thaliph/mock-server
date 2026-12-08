@@ -2734,10 +2734,11 @@ held, measured and summarised, never used to answer a request.
     `If-None-Match` only when `:asset:<sha256>` exists). Format 1 strips gRPC sample parts and
     answers with `ETag: "1-<sha256>"` (`304` on matching `If-None-Match` only when
     `:asset:<sha256>` exists). When `:asset:<sha256>` is absent, fails its SHA-256 check, or fails
-    `EgressSet::from_json`, the controller logs ERROR once per failure streak of the deployment (`pinned mock asset missing` or
-    `pinned mock asset unreadable`, one streak for each message; a pull that the asset answers ends both) and fails closed: `200` `{"authorities": {}, "format": <asked>}`
-    with `ETag: "<format>-missing-<sha256>"` and `Mimic-Mode: mock` (or `304` when `If-None-Match`
-    already holds that missing `ETag`). When `:asset:<sha256>` exists, a pod that holds
+    `EgressSet::from_json`, the controller logs ERROR once per failure streak of the deployment
+    (`pinned mock asset missing` or `pinned mock asset unreadable`, one streak for each message;
+    a `200` answer with the set of the asset ends both, a `304` does not) and fails closed: `200`
+    `{"authorities": {}, "format": <asked>}` with `ETag: "<format>-missing-<sha256>"` and
+    `Mimic-Mode: mock` (or `304` when `If-None-Match` already holds that missing `ETag`). When `:asset:<sha256>` exists, a pod that holds
     `"<format>-<sha256>"` gets `304` without a read of the bytes, also when they are corrupted
     now: that `ETag` is the content hash of the set the pod holds. On Valkey outage, the
     controller answers `503`. In `none`
@@ -6274,8 +6275,8 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
 - (#611) **A rule added to `spec.discovery.redact` after a pin never reaches the pinned asset.**
   `:asset:<sha256>` holds the bytes that were redacted when the asset was pinned. They never
   change, because the digest is their hash. The controller applies a new redaction rule to
-  `:outbound` and `:grpc` only (§6). To remove a value that a new rule covers, pin the asset again
-  after the rule is active. Then point `spec.mock.asset` at the new digest and wait for
+  `:report`, `:outbound` and `:grpc` only (§6). To remove a value that a new rule covers, pin the
+  asset again after the rule is active. Then point `spec.mock.asset` at the new digest and wait for
   `MIMIC_STORE_TTL`, or delete the old `:asset:<sha256>` key (Operations, reset), so that the old
   asset goes away.
 
