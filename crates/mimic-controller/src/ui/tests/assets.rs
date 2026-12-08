@@ -411,3 +411,50 @@ async fn map_02_post_assets_acquires_render_slot_before_read_and_serialization()
     assert!(matches!(r2, 200 | 201));
     assert_eq!(r3, 404);
 }
+
+#[tokio::test]
+async fn map_02_post_on_an_already_pinned_asset_returns_the_stored_pin_time() {
+    let store = store_with_cap(&valkey_url(), 2);
+    let app = app_with(&store, 1 << 20);
+    let ns = unique("map02t");
+    store
+        .push(&ns, "pay", outbound_push("pay-1", 1, "/v1/items", None))
+        .await
+        .expect("outbound pushed");
+    let route = format!("/v1/workloads/{ns}/pay/assets");
+    let post = || {
+        send(
+            &app,
+            Method::POST,
+            &route,
+            &[("content-type", "application/json")],
+            Vec::new(),
+        )
+    };
+
+    let (created, _, body) = post().await;
+    assert_eq!(created, 201);
+    let digest = serde_json::from_slice::<Value>(&body).unwrap()["asset"]
+        .as_str()
+        .expect("digest")
+        .to_string();
+
+    // Move the pin time into the past: only the stored score can answer with it.
+    let k = keys(&ns, "pay").expect("valid keys");
+    let _: i64 = redis::cmd("ZADD")
+        .arg(&k.assets)
+        .arg(1500)
+        .arg(&digest)
+        .query_async(&mut connection().await)
+        .await
+        .unwrap();
+
+    let (again, _, body) = post().await;
+    assert_eq!(again, 200);
+    let again: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(again["asset"], digest);
+    assert_eq!(again["pinned_at"], "1970-01-01T00:00:01.5Z");
+    let (_, _, listed) = send(&app, Method::GET, &route, &[], Vec::new()).await;
+    let listed: Value = serde_json::from_slice(&listed).unwrap();
+    assert_eq!(listed["assets"][0]["pinned_at"], again["pinned_at"]);
+}

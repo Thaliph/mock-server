@@ -1760,6 +1760,14 @@ fn map_01_egress_set_as_format_1_strips_grpc_and_preserves_http() {
 
     let set2 = EgressSet::project_as(&report, FORMAT);
     assert_eq!(set2.format, FORMAT);
+    // The format-2 set holds the gRPC sample that format 1 strips: the check below means it.
+    assert!(
+        set2.authorities
+            .values()
+            .flat_map(|a| &a.endpoints)
+            .flat_map(|e| &e.samples)
+            .any(Sample::is_grpc)
+    );
     let set1 = set2.clone().as_format(FORMAT_1);
     assert_eq!(set1.format, FORMAT_1);
     let json1 = set1.to_json().expect("serialises");

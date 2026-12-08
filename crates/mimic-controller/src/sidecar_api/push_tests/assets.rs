@@ -254,21 +254,28 @@ async fn map_03_concurrent_waiters_fail_closed_on_corrupt_pinned_asset() {
     workload_asset(&s, "mock", Some(&corrupt_digest));
 
     // Hold the blocking build so two concurrent pulls enter Lead + Wait on the same flight.
+    // A failed test must not leave it held: the runtime waits for the blocked threads.
+    struct Release(crate::sidecar_api::egress::Cache);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.pause.store(false, Ordering::SeqCst);
+        }
+    }
+    let _release = Release(s.api.egress.clone());
     s.api.egress.pause.store(true, Ordering::SeqCst);
     let first = tokio::spawn({
         let router = s.router.clone();
         let tok = token(&s.ns, "pay", "p1");
         async move { request(&router, Method::GET, Some(&tok), "pay", "?format=2", None).await }
     });
-    while s.api.egress.running() == 0 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until("the lead build runs", || s.api.egress.running() == 1).await;
     let second = tokio::spawn({
         let router = s.router.clone();
         let tok = token(&s.ns, "pay", "p2");
         async move { request(&router, Method::GET, Some(&tok), "pay", "?format=2", None).await }
     });
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    // The second pull joined the flight of the first: it waits, and no second build starts.
+    wait_until("the second pull waits", || s.api.egress.waiting() == 1).await;
     s.api.egress.pause.store(false, Ordering::SeqCst);
 
     for ans in [first.await.unwrap(), second.await.unwrap()] {
@@ -278,6 +285,18 @@ async fn map_03_concurrent_waiters_fail_closed_on_corrupt_pinned_asset() {
         let empty: EgressSet = EgressSet::from_json(&ans.text()).expect("empty set");
         assert!(empty.authorities.is_empty());
     }
+    assert_eq!(s.api.egress.peak(), 1);
+}
+
+/// Polls `ready` for at most 5 s, then fails the test.
+async fn wait_until(what: &str, ready: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        if ready() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("timed out: {what}");
 }
 
 #[tokio::test]
@@ -302,4 +321,70 @@ async fn map_03_corrupt_asset_with_a_held_content_etag_gets_304() {
     let fresh = pull_fmt(&s, 2, None).await;
     assert_eq!(fresh.status, 200);
     assert_eq!(fresh.etag(), format!("\"2-missing-{digest}\""));
+}
+
+#[tokio::test]
+async fn map_03_asset_errors_log_once_per_streak_and_missing_and_unreadable_are_separate() {
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
+    let count = |text: &str| {
+        let raw = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        raw.matches(text).count()
+    };
+    let s = setup(Options::default());
+    let k = keys(&s.ns, "pay").expect("valid keys");
+    let mut c = conn().await;
+
+    // A missing asset logs once, however many pulls it fails.
+    let gone = "a".repeat(64);
+    workload_asset(&s, "mock", Some(&gone));
+    for _ in 0..3 {
+        assert_eq!(pull_fmt(&s, 2, None).await.status, 200);
+    }
+    assert_eq!(count("pinned mock asset missing"), 1);
+
+    // An unreadable asset of the same deployment is another failure: it logs too, once.
+    let corrupt = "b".repeat(64);
+    let _: () = redis::cmd("SET")
+        .arg(k.asset(&corrupt))
+        .arg("corrupt-bytes")
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    workload_asset(&s, "mock", Some(&corrupt));
+    for _ in 0..3 {
+        assert_eq!(pull_fmt(&s, 2, None).await.status, 200);
+    }
+    assert_eq!(count("pinned mock asset unreadable"), 1);
+
+    // An answer from a good asset ends the streak: the next loss of an asset logs again.
+    push_report(&s, "pay", SESSION, 1, &live_report("/good")).await;
+    let report = s
+        .api
+        .store
+        .stored_report(&s.ns, "pay", crate::store::Half::Outbound)
+        .await
+        .expect("outbound")
+        .parse()
+        .expect("parses");
+    let json = EgressSet::project_as(&report, FORMAT).to_json().unwrap();
+    let good = sha256_hex(json.as_bytes());
+    assert_eq!(
+        s.api
+            .store
+            .pin_asset(&s.ns, "pay", &good, json.as_bytes(), 1000)
+            .await,
+        Ok(PinOutcome::Created)
+    );
+    workload_asset(&s, "mock", Some(&good));
+    let ok = pull_fmt(&s, 2, None).await;
+    assert!(ok.text().contains("/good"));
+    let _: i64 = redis::cmd("DEL")
+        .arg(k.asset(&good))
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    // The cached projection answers until the digest changes: another missing asset follows.
+    workload_asset(&s, "mock", Some(&gone));
+    assert_eq!(pull_fmt(&s, 2, None).await.status, 200);
+    assert_eq!(count("pinned mock asset missing"), 2);
 }
