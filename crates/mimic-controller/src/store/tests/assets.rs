@@ -84,7 +84,7 @@ async fn map_02_pin_list_read_cap_and_hash_check() {
     assert!(pttl_asset > 0 && pttl_asset <= pttl_initial);
     assert!(pttl_index > 0 && pttl_index <= pttl_idx_initial);
 
-    // If `:assets` is already persisted by `sync_assets`, a new unreferenced pin keeps
+    // If `:assets` is already persisted (written before the sliding expiry), a new pin keeps
     // `:assets` persisted while setting finite TTL on `:asset:<d2>`.
     let _: i64 = cmd(&mut c, &["PERSIST", &k.assets]).await;
     let second = store

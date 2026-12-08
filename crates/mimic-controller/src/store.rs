@@ -208,7 +208,7 @@ return 1
 
 /// Pins an immutable format-2 egress snapshot in Valkey under `:asset:<sha256>` and `:assets`
 /// with `MIMIC_STORE_TTL` (#611). `ARGV[6..]` holds stale digests removed before checking the cap.
-/// `sync_assets` alone calls `PERSIST` while referenced by a `MimicWorkload`.
+/// `sync_assets` slides both expiries out to `MIMIC_STORE_TTL` on each pass while pinned.
 const PIN_ASSET: &str = r"
 for i = 6, #ARGV do
   redis.call('ZREM', KEYS[1], ARGV[i])
@@ -1267,22 +1267,17 @@ impl Store {
                 pipe.cmd("ZREM").arg(&k.assets).arg(m).ignore();
                 ops += 1;
             } else if Some(m.as_str()) == pinned {
+                // Sliding: each pass moves the expiry out to `MIMIC_STORE_TTL`, so a key that no
+                // pass visits any more (its `MimicWorkload` is gone) expires that long after.
                 live_pinned = true;
-                if pttl >= 0 {
-                    pipe.cmd("PERSIST").arg(k.asset(m)).ignore();
-                    ops += 1;
-                }
+                pipe.cmd("PEXPIRE").arg(k.asset(m)).arg(ttl_ms).ignore();
+                ops += 1;
             } else if pttl == -1 {
                 pipe.cmd("PEXPIRE").arg(k.asset(m)).arg(ttl_ms).ignore();
                 ops += 1;
             }
         }
-        if live_pinned {
-            if assets_pttl >= 0 {
-                pipe.cmd("PERSIST").arg(&k.assets).ignore();
-                ops += 1;
-            }
-        } else if assets_pttl == -1 {
+        if live_pinned || assets_pttl == -1 {
             pipe.cmd("PEXPIRE").arg(&k.assets).arg(ttl_ms).ignore();
             ops += 1;
         }
