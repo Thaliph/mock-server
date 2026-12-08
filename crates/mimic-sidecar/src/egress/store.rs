@@ -79,3 +79,52 @@ pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snp_01_a_failed_write_leaves_no_egress_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("egress.json");
+        let temporary = dir.path().join("egress.tmp");
+
+        // The rename fails: a directory holds the place of the state file.
+        fs::create_dir(&path).unwrap();
+        let reason = write(&path, b"{}").unwrap_err();
+        assert!(reason.starts_with("rename: "), "unexpected reason {reason}");
+        assert!(!temporary.exists(), "egress.tmp left after a rename error");
+        fs::remove_dir(&path).unwrap();
+
+        // The write fails: a read-only egress.tmp from a crashed write cannot be opened.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&temporary, b"old").unwrap();
+            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o400)).unwrap();
+            // A superuser opens the file anyway: nothing to prove then.
+            if fs::OpenOptions::new().write(true).open(&temporary).is_err() {
+                let reason = write(&path, b"{}").unwrap_err();
+                assert!(reason.starts_with("open: "), "unexpected reason {reason}");
+                assert!(!temporary.exists(), "egress.tmp left after a write error");
+            }
+        }
+    }
+
+    #[test]
+    fn snp_01_the_state_file_is_replaced_by_a_rename_not_written_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("egress.json");
+        let held = dir.path().join("held.json");
+        fs::write(&path, b"old").unwrap();
+        // A second name of the old file: an in-place write would change it too.
+        fs::hard_link(&path, &held).unwrap();
+
+        write(&path, b"new").unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read(&held).unwrap(), b"old", "the old file was changed");
+        assert!(!dir.path().join("egress.tmp").exists());
+    }
+}

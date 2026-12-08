@@ -1244,7 +1244,11 @@ the payload not a message. A length-delimited value is, in this order: empty, th
 a **nested message** when its bytes parse fully as fields; a **string** when valid UTF-8;
 else **bytes**. Bounds: nesting depth 32 (below it a value is a string or bytes), 4096
 fields per payload tree, 256 KiB per payload; beyond them a top-level payload is an error and
-a nested one stays a string or bytes. No recursion on untrusted depth other than the bound.
+a nested one stays a string or bytes. The 4096 fields are a budget for the payload tree. The
+fields of a payload take from the budget first. Then its nested payloads take from it, depth
+first, in field-number order. Nested payloads with the same field number take from it in wire
+order. If a nested payload has more fields than the remaining budget, it stays a string or
+bytes. No recursion on untrusted depth other than the bound.
 
 Canonical JSON, keys in field-number order: a message is an object keyed by the decimal
 field number (`{"1": "abc", "2": {"1": 5}}`); a field that occurs more than once is an array
@@ -2836,17 +2840,26 @@ held, measured and summarised, never used to answer a request.
   One WARN `egress pull failed` (`status` or `error`, `result`) per failure streak, INFO
   `egress pull recovered` when a `200` or `304` ends it; DEBUG `egress pulled` (`result`,
   `bytes`, `authorities`, `endpoints`). Logs (`target` = `egress`) never hold the token or
-  snapshot content. Each accepted `200` snapshot (an empty set included) is written (`0600`) to
-  `<MIMIC_TRUST_DIR>/state/egress.json` through `egress.tmp` and a rename before its buffer
-  is freed (`PUL-18`), removing `egress.tmp` and logging one WARN `egress state not saved`
-  per streak if writing fails; `304` and refused `200` bodies do not overwrite the file.
-  Before binding proxy listeners, a restarted sidecar reads `<MIMIC_TRUST_DIR>/state/egress.json`
-  (regular file at most `MIMIC_EGRESS_MAX_BYTES`), restores valid snapshots with `ETag` `None`
-  and `pulled` set to the file mtime (setting `mimic_egress_endpoints` and `mimic_egress_bytes`,
-  leaving `mimic_egress_last_pull_timestamp_seconds` at `0` until a live `200` or `304`, and
-  logging INFO `egress snapshot restored`), or ignores non-regular, oversized or invalid files
-  with one WARN `egress state ignored` (`target` = `egress`) and starts with an empty
-  snapshot. At `SIGTERM` the pull loop stops at once (a pull in flight is abandoned).
+  snapshot content.
+
+  The sidecar keeps the accepted snapshot in a file (#612):
+  - The sidecar writes each accepted `200` snapshot, an empty set included, to
+    `<MIMIC_TRUST_DIR>/state/egress.json` with mode `0600`. It writes a temporary file
+    `egress.tmp` and renames it, before it frees the buffer (`PUL-18`).
+  - A `304` and a refused `200` do not change the file.
+  - If the write fails, the sidecar removes `egress.tmp` and keeps the snapshot in memory. It
+    logs one WARN `egress state not saved` for each failure streak. A good write ends the streak.
+  - Before the sidecar binds the proxy listeners, it reads the file. The file must be a regular
+    file of at most `MIMIC_EGRESS_MAX_BYTES`.
+  - If the file holds a valid snapshot, the sidecar holds it with `ETag` `None` and sets
+    `pulled` to the modification time of the file. `GET /egress` shows `"etag": null`.
+  - The sidecar sets `mimic_egress_endpoints` and `mimic_egress_bytes` from the file and logs
+    INFO `egress snapshot restored`. `mimic_egress_last_pull_timestamp_seconds` stays `0` until a
+    live `200` or `304` arrives.
+  - If the file is not a regular file, is too large or is not valid, the sidecar starts with an
+    empty snapshot and logs one WARN `egress state ignored` (`target` = `egress`).
+
+  At `SIGTERM` the pull loop stops at once. A pull in flight is abandoned.
 - **Local view.** `GET /egress` on the sidecar admin port, loopback peers only (403 otherwise,
   as `/discovery`), answers a summary of the snapshot, sorted keys: `{"etag": "<ETag>" | null,
   "pulled": "<RFC 3339 of the last 200 or 304>" | null, "authorities": {"<authority>":
@@ -6266,10 +6279,17 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
 - (#612) **The pod `emptyDir` holds the saved egress snapshot on node disk.** While the pod
   lives, `<MIMIC_TRUST_DIR>/state/egress.json` (`0600`) holds redacted outbound samples (the
   same redaction guarantees as Valkey). App containers mount only their read-only `trust/<n>`
-  subpath. Existing pods keep `sizeLimit: 16Mi` until recreated; new pods use `32Mi`. If a
-  deployment sets `MIMIC_EGRESS_MAX_BYTES` too large for the remaining `emptyDir` space,
-  writing fails open with one WARN `egress state not saved` per streak and mock continues in
-  memory.
+  subpath. Existing pods keep `sizeLimit: 16Mi` until recreated. New pods use `32Mi`.
+  - A write does not fail when the volume reaches `sizeLimit`. The kubelet checks the size of
+    an `emptyDir` from time to time. If the volume is over `sizeLimit`, the kubelet evicts the
+    pod.
+  - `egress.tmp` and `egress.json` exist together while the sidecar writes. The two files need
+    about twice the size of the snapshot.
+  - Set `MIMIC_EGRESS_MAX_BYTES` to less than half of the `sizeLimit` of `mimic-trust`. Keep
+    room for the other files of `/mimic`.
+  - A write can fail for another reason, for example a full node disk. Then the sidecar fails
+    open. It logs one WARN `egress state not saved` for each failure streak, and mock
+    continues from memory.
 - (#611) **A pinned asset expires when no replica runs a status pass for longer than
   `MIMIC_STORE_TTL`.** Only a status pass moves the expiry of `:asset:<sha256>` and `:assets` out
   to `MIMIC_STORE_TTL` again (§7.4). If no replica runs a pass for longer than `MIMIC_STORE_TTL`,
@@ -6870,7 +6890,7 @@ Levels as in §12.2, plus **F**, a fuzz target run by CI. Criteria `GRP-xx`; the
 | GRP-06 | **U.** Bounds: 32 nested messages are read as messages and the 33rd level is a string or bytes; 4096 fields are read and 4097 are an error at the top level and leave a nested payload as bytes; 256 KiB is read and 256 KiB + 1 is an error; a 200 000-level nested input does not overflow the stack; no input panics (property, random bytes). |
 | GRP-07 | **U.** Canonical JSON (§6.2): `{"1": "abc", "2": {"1": 5}}` for its encoding; repeats as arrays; `$bytes`, `$fixed32` and `$fixed64` forms; keys in numeric order; the same bytes always give the same text. |
 | GRP-08 | **U.** Round trip: for a canonical encoding, `encode(from_json(to_json(decode(b))))` is `b` (property, ≥ 10 000 random trees); `from_json` refuses a depth beyond 32, a key that is not a canonical field number (`0`, `01`, `a`), a negative or fractional number, a boolean, a null, an empty array, a nested array, an unknown `$` key, and an encoding beyond 256 KiB. |
-| GRP-09 | **U.** A recorded 4 KiB message (a fixture holding every wire type, nested messages, a repeated field and a string) decodes to its expected JSON, the decoder allocates less than 8 times the input, and the JSON re-encodes to the fixture. |
+| GRP-09 | **U.** A recorded 4 KiB message (a fixture holding every wire type, nested messages, a repeated field and a string) decodes to its expected JSON, the decoder allocates less than 8 times the input, and the JSON re-encodes to the fixture. On any payload, the decoder allocates at most 36 times the input (64-bit targets). Adversarial payloads of 2-byte fields (4096 varints, 4096 empty values, nested one-field payloads, 31 levels of 128 fields) stay at or below this bound. |
 | GRP-10 | **F.** A fuzz target `grpc` feeds arbitrary bytes, split at arbitrary offsets, to the frame parser (the same messages whatever the split) and each payload to the wire reader and the gzip decoder: no panic, no allocation beyond the bounds of §6.2, and a payload that decodes writes JSON that reads back, whose encoding decodes and re-encodes to the same bytes. Same CI schedule as DSC-23. |
 | GRP-11 | **D** (review). §6.2 describes the decoded form; the security review of #459 finds no recursion beyond depth 32, no allocation beyond the bounds, and a bounded gzip inflation. |
 | GRP-12 | **U.** Metadata (§6.3): `authorization: Bearer x` gives `Bearer mimic-token`, `x-api-key` gives `mimic-api-key`, a neutral name and value are kept; any `-bin` value (`trace-bin`, `x-note-bin`, any case) gives `mimic-secret`, and `authorization-bin` gives `mimic-auth`; a name of the extra names gives `mimic-secret`. |

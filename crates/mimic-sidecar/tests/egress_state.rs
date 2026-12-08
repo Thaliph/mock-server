@@ -1,6 +1,8 @@
 //! SNP-01, SNP-02, SNP-03: persist the egress snapshot in `<MIMIC_TRUST_DIR>/state/egress.json`
 //! and restore it at startup on the real `mimic-sidecar` binary (spec §7.7, §12).
 
+mod common;
+
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -11,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use common::capture_logs;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
@@ -362,6 +365,7 @@ fn snp_01_valid_200_persists_egress_json_0600_empty_overwrites_and_invalid_keeps
 
 #[test]
 fn snp_02_restarted_mock_sidecar_answers_first_request_from_saved_snapshot_without_controller() {
+    let logs = capture_logs();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let valid = sample_egress_json("api.example.com:8080", r#"{"cached":"yes"}"#);
     let dir = tempfile::tempdir().unwrap();
@@ -395,7 +399,7 @@ fn snp_02_restarted_mock_sidecar_answers_first_request_from_saved_snapshot_witho
         view["authorities"].get("api.example.com:8080").is_some(),
         "restored authority absent in /egress"
     );
-    assert_eq!(view["etag"], "");
+    assert_eq!(view["etag"], Value::Null);
     assert!(view["pulled"].is_string());
 
     assert_eq!(metric(admin, "mimic_egress_endpoints "), Some(1.0));
@@ -446,6 +450,8 @@ fn snp_02_restarted_mock_sidecar_answers_first_request_from_saved_snapshot_witho
         snapshot
             .restore(&state_path(dir.path()), 4 << 20, &egress_metrics)
             .await;
+        logs.settled().await;
+        assert!(logs.text().contains("egress snapshot restored"));
 
         let mock = Mock::new(snapshot, DEFAULT_MAX_PENDING, Redactor::default());
         mock.register(&mut metrics);
@@ -650,4 +656,57 @@ fn snp_01_write_failure_logs_one_warn_per_streak_and_applies_in_memory() {
     assert_eq!(unsaved.len(), 1);
     assert_eq!(unsaved[0]["level"], "WARN");
     assert_eq!(unsaved[0]["target"], "egress");
+}
+
+#[test]
+fn snp_01_a_good_save_ends_the_write_failure_streak() {
+    let _logs = capture_logs();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let valid = sample_egress_json("api.example.com:8080", r#"{"streak":"yes"}"#);
+    let dir = tempfile::tempdir().unwrap();
+    // A regular file at `mimic/state` makes every save fail until the test removes it.
+    let state_dir = dir.path().join("mimic/state");
+    std::fs::create_dir_all(dir.path().join("mimic")).unwrap();
+    std::fs::write(&state_dir, "blocker").unwrap();
+
+    let api = rt.block_on(fake_api(
+        vec![],
+        Reply::Body {
+            body: valid,
+            etag: "\"2-aa\"",
+            mode: Some("discovery"),
+        },
+    ));
+    let mut process = sidecar(&api, dir.path(), "1s", &[]);
+    let unsaved = |process: &mut Process| {
+        process
+            .logs()
+            .into_iter()
+            .filter(|v| v["message"] == "egress state not saved")
+            .count()
+    };
+
+    // First streak: one WARN for the failing saves.
+    wait_for("first failing save", || api.count() >= 2);
+    wait_for("first WARN", || unsaved(&mut process) == 1);
+
+    // A good save: the state directory can be made.
+    std::fs::remove_file(&state_dir).unwrap();
+    wait_for("good save", || state_path(dir.path()).is_file());
+
+    // Second streak: a directory at the state file fails the rename again.
+    // A save may land between the two calls: retry until the directory stands.
+    wait_for("a directory at the state file", || {
+        let _ = std::fs::remove_file(state_path(dir.path()));
+        std::fs::create_dir(state_path(dir.path())).is_ok()
+    });
+    wait_for("second WARN", || unsaved(&mut process) == 2);
+    // The streak holds: more failing saves add no WARN.
+    let seen = api.count();
+    wait_for("more failing saves", || api.count() >= seen + 3);
+    assert_eq!(unsaved(&mut process), 2);
+    assert!(!tmp_path(dir.path()).exists());
+
+    process.terminate();
+    assert!(process.wait_exit(Duration::from_secs(5)).success());
 }
