@@ -35,6 +35,7 @@ async fn switch(rig: &Rig, mode: Mode) {
             mode: Ok(mode),
             factor: None,
             tcp: None,
+            matching: None,
         })
         .await;
 }

@@ -331,7 +331,11 @@ fn hello(snapshot: &Snapshot) -> Vec<u8> {
         body: None,
     };
     let hit = index
-        .lookup(&Redactor::default(), &request)
+        .lookup(
+            &Redactor::default(),
+            &request,
+            mimic_core::mock::MatchPolicy::Lenient,
+        )
         .expect("an answer");
     hit.response("POST").body().to_vec()
 }
@@ -1346,7 +1350,11 @@ async fn plh_07_an_f12_set_is_upgraded_by_the_pull_and_the_mock_answers_placehol
             body: None,
         };
         let hit = index
-            .lookup(&Redactor::default(), &request)
+            .lookup(
+                &Redactor::default(),
+                &request,
+                mimic_core::mock::MatchPolicy::Lenient,
+            )
             .map_err(|_| "a miss")
             .unwrap();
         (hit.tier, hit.response(method))

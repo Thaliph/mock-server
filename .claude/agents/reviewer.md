@@ -63,3 +63,5 @@ non-blocking ones. Request changes only for blocking findings. Do not edit code.
 `.claude/skills/deliver-feature/references/policy.md` in at most 10 lines: model-usage metadata
 (agent, provider, model/tier, selection reason, escalation, quota status), the verdict, and the
 blocking list.
+
+- Add `Confidence` (`high|medium|low` with a percentage grounded in verification coverage), `Confidence gaps` and `To improve confidence`, per the report contract in `.claude/skills/deliver-feature/references/policy.md`.

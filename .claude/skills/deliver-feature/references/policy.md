@@ -67,7 +67,13 @@ Every final report gives:
 - the criteria covered and files changed;
 - each command run with its result (**passed**, **failed**, **not run**, or **not applicable**);
 - the tests added and the mutation each one catches;
-- security or operational concerns and open questions.
+- security or operational concerns and open questions;
+- `Confidence`: `high`, `medium` or `low`, with a percentage (for example `high (90%)`), grounded in the
+  verification that ran, never in impression;
+- `Confidence gaps`: the evidence that kept confidence below `high` (a skipped gate, an ambiguous
+  spec, a missing helper or script, a sandbox limit, a stale Graphify index);
+- `To improve confidence`: one specific change to docs, skills, scripts, hooks or tooling that
+  would raise confidence on a similar task. `retrospective` and `agent-maintainer` read it.
 
 "All tests pass" is allowed only when the full command ran.
 

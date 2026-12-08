@@ -10,7 +10,7 @@ For Google Antigravity's reciprocal configuration (`.agents/` sub-agents, hooks,
 
 ## Claude Code Configuration
 
-- **Sub-agents**: `.claude/agents/` (`architect`, `spec-writer`, `rust-dev`, `ops`, `code-critic`, `reviewer`, `ci-triage`, `security-auditor`, `repo-explorer`, `retrospective`).
+- **Sub-agents**: `.claude/agents/` (`architect`, `spec-writer`, `rust-dev`, `ops`, `code-critic`, `reviewer`, `ci-triage`, `security-auditor`, `repo-explorer`, `retrospective`, `agent-maintainer`).
 - **Skills**: `.claude/skills/` (`deliver-feature`, `kind-e2e`, `bench`, `session-handover`, `retrospective`, `rust-proxy-dev`, `worktree-isolation`, `graphify-nav`). These are shared with Antigravity via `.agents/skills.json`.
 - **Policy and templates**: [`.claude/skills/deliver-feature/references/policy.md`](.claude/skills/deliver-feature/references/policy.md) defines authority, brief/report formats, security review triggers, and commit attribution.
 - **Safety enforcement**:

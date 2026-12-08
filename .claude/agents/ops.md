@@ -38,3 +38,5 @@ only the files your brief names.
 - Never wait in a loop on `pgrep -f <pattern>`: it matches the waiting shell's own command line and
   never ends. Run the work in the foreground, or chain the steps in one command. Leave no
   background loop, container or cluster behind when you report.
+
+- Add `Confidence` (`high|medium|low` with a percentage grounded in verification coverage), `Confidence gaps` and `To improve confidence`, per the report contract in `.claude/skills/deliver-feature/references/policy.md`.

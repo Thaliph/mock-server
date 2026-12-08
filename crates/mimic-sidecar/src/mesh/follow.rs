@@ -128,6 +128,7 @@ impl Follower {
                             mode: Ok(mode),
                             factor: None,
                             tcp: None,
+                            matching: None,
                         })
                         .await;
                     // The view has no TCP policy: the egress pull brings it at once (#608).
