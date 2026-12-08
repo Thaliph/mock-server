@@ -10,6 +10,12 @@ if [[ -z $CLUSTER || $CLUSTER == mimic-e2e ]]; then
   exit 2
 fi
 
+# The cleanup below deletes $CLUSTER, so never adopt a cluster that already exists.
+if kind get clusters 2>/dev/null | grep -qx -- "$CLUSTER"; then
+  echo "FAIL kind cluster $CLUSTER already exists; use a new CLUSTER name (this script deletes its cluster on exit)" >&2
+  exit 2
+fi
+
 RELEASE=${RELEASE:-mimic}
 NS=${NS:-mimic-system}
 TAG=${TAG:-jrn-$(git rev-parse --short HEAD 2>/dev/null || echo dev)}
@@ -337,7 +343,7 @@ YAML
   for p in $(live_pods jrn-app app=front); do
     kubectl -n jrn-app get pod "$p" -o json | jq -e '
       (.metadata.annotations["mimic.platform.io/injected"] != null)
-      and ([.spec.initContainers[].name] | index("mimic-init") != null and index("mimic-sidecar") != null)
+      and ([.spec.initContainers[].name] | index("mimic-init") != null and index("mimic-sidecar") != null and index("mimic-trust-0") != null)
       and ([.spec.volumes[].name] | index("mimic-trust") != null)
     ' >/dev/null || fail "jrn_01: pod $p missing mimic injection"
   done
@@ -397,7 +403,8 @@ jrn_03() {
   jq -e '
     ([.endpoints[] | select(.direction == "outbound") | .authority] | any(startswith("users.jrn-upstream.svc:8080")))
     and ([.endpoints[] | select(.direction == "outbound") | .authority] | any(startswith("provider.jrn-upstream.svc")))
-  ' "$WORK/jrn-endpoints.json" >/dev/null || fail "jrn_03: missing expected outbound authorities in /endpoints"
+    and ([.endpoints[] | select(.direction == "inbound")] | length >= 1)
+  ' "$WORK/jrn-endpoints.json" >/dev/null || fail "jrn_03: missing expected inbound or outbound templates in /endpoints"
 
   curl -fs "http://127.0.0.1:$UI_PORT/v1/workloads/jrn-app/front/openapi" > "$WORK/jrn-openapi-index.json" \
     || fail "jrn_03: /openapi failed"
@@ -412,6 +419,13 @@ jrn_03() {
       || fail "jrn_03: invalid OpenAPI 3.1.1 document for $doc_id"
     cat "$WORK/jrn-openapi-$doc_id.json" >> "$WORK/jrn-openapi-docs.json"
   done
+
+  local row
+  while IFS= read -r row; do
+    jq -e --argjson r "$row" '.paths[$r.template][$r.method | ascii_downcase] != null' \
+      "$WORK/jrn-openapi-$(jq -r '.document' <<< "$row").json" >/dev/null \
+      || fail "jrn_03: OpenAPI paths do not match endpoint template $(jq -r '.template' <<< "$row")"
+  done < <(jq -c '.endpoints[]' "$WORK/jrn-endpoints.json")
 
   if grep -qF -- "$CANARY" "$WORK/jrn-endpoints.json" "$WORK/jrn-openapi-index.json" "$WORK/jrn-openapi-docs.json"; then
     fail "jrn_03: secret canary leaked in read API output"
@@ -441,7 +455,7 @@ jrn_04() {
 
   local mock_t0=$SECONDS
   kubectl -n jrn-app patch mimicworkload front --type merge \
-    -p '{"spec":{"mode":"mock","mock":{"tcp":"refuse"}}}' >/dev/null
+    -p '{"spec":{"mode":"mock","mock":{"match":"strict","tcp":"refuse"}}}' >/dev/null
 
   local end=$((SECONDS + 180)) ok=0
   while (( SECONDS < end )); do
@@ -468,11 +482,11 @@ jrn_04() {
 import urllib.error, urllib.request
 try:
     with urllib.request.urlopen("http://users.jrn-upstream.svc:8080/never-recorded", timeout=10) as r:
-        print(r.status)
+        print(r.status, "")
 except urllib.error.HTTPError as e:
-    print(e.code)
+    print(e.code, e.headers.get("x-mimic-miss", ""))
 ')
-  [[ $miss_code == 599 ]] || fail "jrn_04: expected 599 on unrecorded endpoint, got $miss_code"
+  [[ $miss_code == "599 1" ]] || fail "jrn_04: expected 599 with x-mimic-miss: 1 on unrecorded endpoint, got $miss_code"
 
   local tcp_refused
   tcp_refused=$(kubectl -n jrn-app exec "$fpod" -c app -- python3 -c '
