@@ -2562,9 +2562,10 @@ for ip in sys.argv[1:]:
   done
 ) &
 shp_keep=$!
+PIDS+=("$shp_keep")
 kubectl -n disc-22 rollout restart deploy/users >/dev/null
-kubectl -n disc-22 rollout status deploy/users --timeout=3m >/dev/null || { kill "$shp_keep" >/dev/null 2>&1 || true; fail "shp_03: users did not roll out"; }
-kill "$shp_keep" >/dev/null 2>&1 || true
+kubectl -n disc-22 rollout status deploy/users --timeout=3m >/dev/null || { kill_tree "$shp_keep"; fail "shp_03: users did not roll out"; }
+kill_tree "$shp_keep"
 shp_final_ok=0
 end=$((SECONDS + 60))
 while (( SECONDS < end )); do
