@@ -1246,6 +1246,12 @@ impl Store {
             Ok(p) => p,
             Err(e) => return Err(self.read_failed(e).await),
         };
+        #[cfg(test)]
+        let intruder = lock(&self.intruder).take();
+        #[cfg(test)]
+        if let Some(intruder) = intruder {
+            intruder.await;
+        }
         let mut it = pttls.into_iter();
         let assets_pttl = it.next().unwrap_or(-2);
         let ttl_ms = u64::try_from(self.config.ttl.as_millis())

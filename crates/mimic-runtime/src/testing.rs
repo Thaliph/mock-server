@@ -250,4 +250,26 @@ mod tests {
         assert_eq!(stdout, "out\n");
         assert_eq!(stderr, "err\n");
     }
+
+    #[test]
+    fn fnd_01_run_gives_the_process_no_stdin() {
+        let (_, stdout, _) = run_within(
+            "sh",
+            &["-c", "readlink /proc/self/fd/0"],
+            &[],
+            Duration::from_secs(10),
+        );
+        assert_eq!(stdout, "/dev/null\n");
+    }
+
+    #[test]
+    #[should_panic(expected = "output still open after")]
+    fn fnd_01_run_fails_when_a_grandchild_keeps_the_pipes_open_past_the_deadline() {
+        run_within(
+            "sh",
+            &["-c", "sleep 3 & echo started"],
+            &[],
+            Duration::from_millis(500),
+        );
+    }
 }

@@ -458,3 +458,47 @@ async fn map_02_post_on_an_already_pinned_asset_returns_the_stored_pin_time() {
     let listed: Value = serde_json::from_slice(&listed).unwrap();
     assert_eq!(listed["assets"][0]["pinned_at"], again["pinned_at"]);
 }
+
+#[tokio::test]
+async fn map_02_post_assets_writes_one_info_audit_line_per_pin() {
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
+    let store = store_with_cap(&valkey_url(), 2);
+    let app = app_with(&store, 1 << 20);
+    let ns = unique("map02a");
+    store
+        .push(&ns, "pay", outbound_push("pay-1", 1, "/v1/items", None))
+        .await
+        .expect("outbound pushed");
+    let route = format!("/v1/workloads/{ns}/pay/assets");
+    let mut digest = String::new();
+    for want in [201, 200] {
+        let (status, _, body) = send(
+            &app,
+            Method::POST,
+            &route,
+            &[("content-type", "application/json")],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, want);
+        digest = serde_json::from_slice::<Value>(&body).unwrap()["asset"]
+            .as_str()
+            .expect("digest")
+            .to_string();
+    }
+
+    let raw = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let audit: Vec<Value> = raw
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|l| l["message"] == "mock asset pinned" && l["namespace"] == ns.as_str())
+        .collect();
+    assert_eq!(audit.len(), 2, "{audit:#?}");
+    for (line, outcome) in audit.iter().zip(["created", "exists"]) {
+        assert_eq!(line["level"], "INFO");
+        assert_eq!(line["deployment"], "pay");
+        assert_eq!(line["asset"], digest.as_str());
+        assert_eq!(line["outcome"], outcome);
+        assert!(!line.to_string().contains("/v1/items"), "no asset content");
+    }
+}
