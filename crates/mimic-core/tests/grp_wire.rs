@@ -479,3 +479,35 @@ fn grp_10_decoded_fields_keep_their_wire_order() {
         ]
     );
 }
+
+#[test]
+fn grp_10_the_budget_goes_to_repeated_payloads_in_wire_order() {
+    // 4094 direct fields leave a budget of 2: the first field 1 takes it, the second does not fit.
+    let pair = [var(1, 0), var(1, 0)].concat();
+    let bytes = [
+        var(2, 0).repeat(MAX_FIELDS - 4),
+        len(1, &pair),
+        len(1, &pair),
+    ]
+    .concat();
+    let values: Vec<Value> = Message::decode(&bytes)
+        .expect("decodes")
+        .fields
+        .into_iter()
+        .filter(|f| f.number == 1)
+        .map(|f| f.value)
+        .collect();
+    let message = Message {
+        fields: vec![
+            Field {
+                number: 1,
+                value: Value::Varint(0),
+            };
+            2
+        ],
+    };
+    assert_eq!(
+        values,
+        [Value::Message(message), Value::Str("\u{8}\0\u{8}\0".into())]
+    );
+}

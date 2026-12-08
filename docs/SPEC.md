@@ -1244,9 +1244,11 @@ the payload not a message. A length-delimited value is, in this order: empty, th
 a **nested message** when its bytes parse fully as fields; a **string** when valid UTF-8;
 else **bytes**. Bounds: nesting depth 32 (below it a value is a string or bytes), 4096
 fields per payload tree, 256 KiB per payload; beyond them a top-level payload is an error and
-a nested one stays a string or bytes. When the field budget runs out, nested payloads get it
-depth first, in field-number order, then in wire order. No recursion on untrusted depth other
-than the bound.
+a nested one stays a string or bytes. The 4096 fields are a budget for the payload tree. The
+fields of a payload take from the budget first. Then its nested payloads take from it, depth
+first, in field-number order. Nested payloads with the same field number take from it in wire
+order. If a nested payload has more fields than the remaining budget, it stays a string or
+bytes. No recursion on untrusted depth other than the bound.
 
 Canonical JSON, keys in field-number order: a message is an object keyed by the decimal
 field number (`{"1": "abc", "2": {"1": 5}}`); a field that occurs more than once is an array
