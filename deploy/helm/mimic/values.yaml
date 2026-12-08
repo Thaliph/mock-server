@@ -131,9 +131,9 @@ valkey:
     enabled: false
     image:
       repository: docker.io/oliver006/redis_exporter
-      tag: v1.97.0
+      tag: v1.99.0
       # Pinned in images/Dockerfile (stage redis-exporter); scripts/check-pins.sh keeps the two equal.
-      digest: sha256:f5f903fbe77571d455ede0453b084d6840bc62fc105efac001034421cab83b99
+      digest: sha256:2c0cdc2452096b5af460d870e72fa6ee2ebb971780f443a616885685d2c0ebad
     resources:
       requests: {cpu: 10m, memory: 16Mi}
       limits: {memory: 32Mi}
