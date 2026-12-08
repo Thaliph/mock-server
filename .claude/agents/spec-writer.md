@@ -71,3 +71,5 @@ Post it as one issue comment (`gh issue comment <n> --body-file -`), first line
 - Reply per `.claude/skills/deliver-feature/references/policy.md` in at most 8 lines: model-usage
   metadata (agent, provider, model/tier, selection reason, escalation, quota status), the comment
   URL, and any open question.
+
+- Add `Confidence` (`high|medium|low` with a percentage grounded in verification coverage), `Confidence gaps` and `To improve confidence`, per the report contract in `.claude/skills/deliver-feature/references/policy.md`.

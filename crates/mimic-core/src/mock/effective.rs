@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use super::latency::format_factor;
+use super::matching::MatchPolicy;
 use super::tcp::TcpPolicy;
 use crate::Mode;
 use crate::proxy::tls::MAX_EXCLUDES;
@@ -23,6 +24,8 @@ pub struct MockSettings {
     pub passthrough: Vec<String>,
     /// `spec.mock.tcp`, whatever `spec.mode` says (#608).
     pub tcp: TcpPolicy,
+    /// `spec.mock.match`, whatever `spec.mode` says (#607). A workload without it is `strict`.
+    pub matching: MatchPolicy,
     /// `spec.mock.asset` (64 lower-case hex chars when valid, `None` when absent, #611).
     pub asset: Option<String>,
 }
@@ -35,6 +38,7 @@ impl Default for MockSettings {
             factor: DEFAULT_FACTOR,
             passthrough: Vec::new(),
             tcp: TcpPolicy::Relay,
+            matching: MatchPolicy::Strict,
             asset: None,
         }
     }
@@ -52,6 +56,8 @@ pub struct Effective {
     pub passthrough: Vec<String>,
     /// The effective TCP policy: `refuse` when any workload says so (#608).
     pub tcp: TcpPolicy,
+    /// The effective match policy: `lenient` only when each workload says so (#607).
+    pub matching: MatchPolicy,
     /// Effective pinned asset SHA-256 hex digest in `mock` (#611).
     pub asset: Option<String>,
     /// True when two or more `mock` `MimicWorkload`s disagree on `spec.mock.asset` (#611).
@@ -92,8 +98,9 @@ pub fn missing_asset_etag(format: u32, digest: &str) -> String {
 /// The effective mode of the `MimicWorkload`s of one deployment, given in name order:
 /// `mock` when any of them says so, else `discovery` when any of them does, else `none`, with
 /// the latency factor of the first `mock` one and the union of all their passthrough lists.
-/// The TCP policy is `refuse` when any of them says so, whatever its mode (#608). No workload
-/// gives `none`, factor 1, `relay`.
+/// The TCP policy is `refuse` when any of them says so, whatever its mode (#608). The match
+/// policy is `lenient` only when each of them says so, whatever its mode (#607). No workload
+/// gives `none`, factor 1, `relay`, `strict`.
 pub fn effective<'a>(workloads: impl IntoIterator<Item = &'a MockSettings>) -> Effective {
     let mut found = Effective {
         mock: false,
@@ -101,9 +108,12 @@ pub fn effective<'a>(workloads: impl IntoIterator<Item = &'a MockSettings>) -> E
         factor: DEFAULT_FACTOR,
         passthrough: Vec::new(),
         tcp: TcpPolicy::Relay,
+        matching: MatchPolicy::Strict,
         asset: None,
         asset_conflict: false,
     };
+    let mut lenient = true;
+    let mut any = false;
     let mut union = BTreeSet::new();
     for settings in workloads {
         if settings.mock {
@@ -124,6 +134,11 @@ pub fn effective<'a>(workloads: impl IntoIterator<Item = &'a MockSettings>) -> E
             found.tcp = TcpPolicy::Refuse;
         }
         union.extend(settings.passthrough.iter().cloned());
+        any = true;
+        lenient &= settings.matching == MatchPolicy::Lenient;
+    }
+    if any && lenient {
+        found.matching = MatchPolicy::Lenient;
     }
     found.passthrough = union.into_iter().take(MAX_EXCLUDES).collect();
     found

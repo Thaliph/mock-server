@@ -103,6 +103,7 @@ fn outbound_push(pod: &str, seq: u64, path: &str, secret_header: Option<&str>) -
         pod: pod.to_string(),
         seq: Some(SeqId::parse(SESSION, seq).expect("valid seq")),
         json: report.to_json().expect("serialises"),
+        is_final: false,
     }
 }
 

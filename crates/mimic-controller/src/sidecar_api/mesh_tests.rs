@@ -872,3 +872,56 @@ async fn msh_88_the_not_modified_on_the_timeout_is_not_delayed() {
         started.elapsed()
     );
 }
+
+#[tokio::test]
+async fn msh_20_mesh_view_logs_info_only_when_etag_changes() {
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
+    let s = setup();
+    let secret = token("shop", "cart");
+
+    let first = get(&s, "cart", "shop", &[]).await;
+    assert_eq!(first.status, 200);
+    // Repeated cached 200 and 304 Not Modified must not emit extra INFO view-change logs.
+    assert_eq!(get(&s, "cart", "shop", &[]).await.status, 200);
+    assert_eq!(
+        get(&s, "cart", "shop", &[("if-none-match", &first.etag())])
+            .await
+            .status,
+        304
+    );
+
+    // Unrelated namespace update bumps epoch without changing shop's ETag: no extra INFO log.
+    put_slice(&s.hub, slice("risk", "fraud", "fraud-a", &["10.244.9.1"]));
+    s.hub.publish_now();
+    let unchanged = get(&s, "cart", "shop", &[]).await;
+    assert_eq!(unchanged.status, 200);
+    assert_eq!(unchanged.etag(), first.etag());
+
+    // Changing shop's endpoints produces a new ETag and logs once across pods.
+    put_slice(&s.hub, cart_a(&["10.244.0.99"]));
+    s.hub.publish_now();
+    let updated = get(&s, "cart", "shop", &[]).await;
+    assert_eq!(updated.status, 200);
+    assert_ne!(updated.etag(), first.etag());
+    let second_pod = get_at(
+        &s.router,
+        "/v1/workloads/cart/mesh?format=1",
+        Some("ns|shop|cart-7d9f8b6c4d-zzzzz|t"),
+        &[],
+    )
+    .await;
+    assert_eq!(second_pod.status, 200);
+    assert_eq!(second_pod.etag(), updated.etag());
+
+    let raw = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(!raw.contains(&secret), "no bearer token secret in logs");
+    let info_etags: Vec<String> = raw
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| {
+            v["level"] == "INFO" && v["message"] == "mesh view changed" && v["namespace"] == "shop"
+        })
+        .map(|v| v["etag"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(info_etags, vec![first.etag(), updated.etag()]);
+}

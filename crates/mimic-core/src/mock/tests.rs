@@ -221,9 +221,14 @@ impl Req {
     }
 }
 
-/// Looks up and renders the answer: `(tier, response)` or the miss.
+/// Looks up (`lenient`, as MCK-03 and MSX-02 say) and renders the answer: `(tier, response)` or the miss.
 fn ask(index: &Index, r: &Req) -> Result<(Tier, Response), Miss> {
-    r.with(|q| index.lookup(&Redactor::default(), q))
+    ask_as(index, r, MatchPolicy::Lenient)
+}
+
+/// The same under `policy`.
+fn ask_as(index: &Index, r: &Req, policy: MatchPolicy) -> Result<(Tier, Response), Miss> {
+    r.with(|q| index.lookup(&Redactor::default(), q, policy))
         .map(|hit| (hit.tier, hit.response(&r.method)))
 }
 
@@ -691,7 +696,12 @@ fn mck_04_answers_are_shared_not_copied() {
     let set = record(&[ex("GET", "/s", 200).resp(JSON, r#"{"a":1}"#)]);
     let index = index(&set);
     let r = req("GET", "/s");
-    let hit = |i: &Index| r.with(|q| i.lookup(&Redactor::default(), q).map(|h| h.answer));
+    let hit = |i: &Index| {
+        r.with(|q| {
+            i.lookup(&Redactor::default(), q, MatchPolicy::Lenient)
+                .map(|h| h.answer)
+        })
+    };
     let (a, b) = (hit(&index).expect("a hit"), hit(&index).expect("a hit"));
     assert!(std::sync::Arc::ptr_eq(&a, &b));
 }
@@ -1061,7 +1071,8 @@ fn settings(on: bool, factor: u32, passthrough: &[&str]) -> MockSettings {
         factor,
         passthrough: passthrough.iter().map(|p| p.to_string()).collect(),
         tcp: TcpPolicy::Relay,
-        ..MockSettings::default()
+        matching: MatchPolicy::Strict,
+        asset: None,
     }
 }
 
@@ -1769,3 +1780,5 @@ fn map_01_egress_set_as_format_1_strips_grpc_and_preserves_http() {
         .count();
     assert_eq!(http_count, 1);
 }
+
+mod msx;

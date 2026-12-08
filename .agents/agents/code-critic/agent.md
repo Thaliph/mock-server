@@ -48,3 +48,5 @@ one line. Do not edit code (read-only role).
 
 Reply to the coordinator in at most 10 lines: agent/provider/model/tier/escalation/quota metadata,
 comment URL, and the Must list.
+
+- Add `Confidence` (`high|medium|low` with a percentage grounded in verification coverage), `Confidence gaps` and `To improve confidence`, per the report contract in `.claude/skills/deliver-feature/references/policy.md`.

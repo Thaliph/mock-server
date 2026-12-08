@@ -1008,6 +1008,11 @@ crd_props=$(yq 'select(.kind == "CustomResourceDefinition" and .metadata.name ==
   || fail "non_07: status.mode.mode does not accept none, discovery and mock"
 echo "non_07: the MimicWorkload CRD accepts none, discovery and mock and defaults to none"
 
+# MSX-06 (#607): spec.mock.match accepts strict and lenient and defaults to strict.
+[[ $(printf '%s\n' "$crd_props" | yq -o=json -I=0 '.spec.properties.mock.properties.match | [.type, .enum, .default]') == '["string",["strict","lenient"],"strict"]' ]] \
+  || fail "msx_06: spec.mock.match is not a string enum [strict, lenient] defaulting to strict"
+echo "msx_06: spec.mock.match accepts strict and lenient and defaults to strict"
+
 # MSH-15 (#440): the MimicConfig CRD of the mesh view (spec §7, §7.9).
 mc=$(yq 'select(.kind == "CustomResourceDefinition" and .metadata.name == "mimicconfigs.mimic.platform.io")' "$tmp/default.yaml")
 [[ -n $mc ]] || fail "msh_15: the default render has no MimicConfig CRD"

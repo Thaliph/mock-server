@@ -7,6 +7,7 @@ mod convergence;
 mod effective;
 mod index;
 mod latency;
+mod matching;
 mod relayed;
 mod signature;
 mod tcp;
@@ -37,6 +38,7 @@ pub use latency::{
     MAX_DELAY_MS, MAX_FACTOR, Random, draw, factor_number, format_factor, offsets, parse_factor,
     parse_factor_header, parse_mode_header, scale,
 };
+pub use matching::{MatchPolicy, parse_match_header};
 pub use relayed::{Destination, MAX_RELAYED, MAX_RELAYED_BYTES, Relayed, relayed_header};
 pub use signature::{Signature, signature};
 pub use tcp::{Opaque, OpaqueAction, TcpPolicy, opaque, parse_tcp_header};
@@ -90,6 +92,8 @@ pub enum Miss {
     Connect,
     Upgrade,
     Overload,
+    /// The request is not `exact` and the policy is `strict` (#607).
+    NoMatch,
 }
 
 impl Miss {
@@ -100,6 +104,7 @@ impl Miss {
             Miss::Connect => "connect",
             Miss::Upgrade => "upgrade",
             Miss::Overload => "overload",
+            Miss::NoMatch => "no_match",
         }
     }
 

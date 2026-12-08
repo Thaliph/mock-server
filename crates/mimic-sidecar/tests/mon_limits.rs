@@ -29,7 +29,7 @@ fn parsed(pairs: &[(&str, &str)]) -> BTreeMap<&'static str, u64> {
     limits(
         &TunnelConfig::from_env(&env).unwrap(),
         &DiscoveryConfig::from_env(&env).unwrap(),
-        &EgressConfig::from_env(&env).unwrap(),
+        &EgressConfig::from_env(&env, std::path::Path::new("/mimic")).unwrap(),
         &ModeConfig::from_env(&env, std::path::Path::new("/mimic")).unwrap(),
     )
 }

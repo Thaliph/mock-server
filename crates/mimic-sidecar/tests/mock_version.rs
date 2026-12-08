@@ -1,5 +1,5 @@
 //! MAV-01 (`mock_set` access log field) and MAV-02 (`mimic_mock_set_info{etag}` gauge): spec
-//! §4.1, §9, §12.NN (#610).
+//! §4.1, §9, §12.40 (#610).
 
 mod common;
 
@@ -251,6 +251,18 @@ async fn mav_01_access_line_carries_lookup_time_mock_set_and_omits_pre_lookup_or
     assert_eq!(lines[5]["mock_miss"], "upgrade");
     assert!(lines[5].get("mock_set").is_none());
 
+    // Under the default strict policy (#607), a lookup that only an endpoint tier would answer is a
+    // `no_match` miss: it reached the snapshot, so it carries mock_set.
+    let rep = send_http1(
+        addr,
+        b"GET /users/1?page=2 HTTP/1.1\r\nHost: users.test:8080\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(rep.starts_with("HTTP/1.1 599"));
+    let lines = wait_exchanges(&logs, 7).await;
+    assert_eq!(lines[6]["mock_miss"], "no_match");
+    assert_eq!(lines[6]["mock_set"], "2-alpha");
+
     // Snapshot swap during simulated latency + overload miss (max_pending = 1):
     snapshot.load(egress_set(500), "\"2-first\"");
     let slow = tokio::spawn(send_http1(
@@ -276,13 +288,13 @@ async fn mav_01_access_line_carries_lookup_time_mock_set_and_omits_pre_lookup_or
     .await;
     assert!(after.starts_with("HTTP/1.1 200"));
 
-    let lines = wait_exchanges(&logs, 9).await;
-    assert_eq!(lines[6]["mock_miss"], "overload");
-    assert!(lines[6].get("mock_set").is_none());
-    assert_eq!(lines[7]["mock"], "exact");
-    assert_eq!(lines[7]["mock_set"], "2-first");
+    let lines = wait_exchanges(&logs, 10).await;
+    assert_eq!(lines[7]["mock_miss"], "overload");
+    assert!(lines[7].get("mock_set").is_none());
     assert_eq!(lines[8]["mock"], "exact");
-    assert_eq!(lines[8]["mock_set"], "2-second");
+    assert_eq!(lines[8]["mock_set"], "2-first");
+    assert_eq!(lines[9]["mock"], "exact");
+    assert_eq!(lines[9]["mock_set"], "2-second");
 
     // Snapshot loaded with empty/invalid ETag omits mock_set.
     snapshot.load(egress_set(0), "");
@@ -292,9 +304,9 @@ async fn mav_01_access_line_carries_lookup_time_mock_set_and_omits_pre_lookup_or
     )
     .await;
     assert!(rep.starts_with("HTTP/1.1 200"));
-    let lines = wait_exchanges(&logs, 10).await;
-    assert_eq!(lines[9]["mock"], "exact");
-    assert!(lines[9].get("mock_set").is_none());
+    let lines = wait_exchanges(&logs, 11).await;
+    assert_eq!(lines[10]["mock"], "exact");
+    assert!(lines[10].get("mock_set").is_none());
 
     // Non-mock mode (discovery) omits mock_set even when snapshot holds a valid ETag.
     snapshot.load(egress_set(0), "\"2-second\"");
@@ -302,6 +314,7 @@ async fn mav_01_access_line_carries_lookup_time_mock_set_and_omits_pre_lookup_or
         mode: Ok(Mode::Discovery),
         factor: Some(100),
         tcp: Some(Ok(mimic_core::mock::TcpPolicy::Relay)),
+        matching: None,
     })
     .await;
     let rep = send_http1(
@@ -310,9 +323,9 @@ async fn mav_01_access_line_carries_lookup_time_mock_set_and_omits_pre_lookup_or
     )
     .await;
     assert!(rep.starts_with("HTTP/1.1 200"));
-    let lines = wait_exchanges(&logs, 11).await;
-    assert!(lines[10].get("mock").is_none());
-    assert!(lines[10].get("mock_set").is_none());
+    let lines = wait_exchanges(&logs, 12).await;
+    assert!(lines[11].get("mock").is_none());
+    assert!(lines[11].get("mock_set").is_none());
 }
 
 #[derive(Clone)]
@@ -462,6 +475,7 @@ async fn mav_02_mock_set_info_tracks_active_etag_with_at_most_one_series_per_pod
                 token_file: token_path,
                 workload: "pay".to_string(),
             }),
+            state_file: Default::default(),
         },
         egress_metrics,
         snapshot,

@@ -70,8 +70,8 @@ while IFS= read -r seg; do
       eff_cluster="$exported_cluster"
     fi
     [[ $eff_cluster != "mimic-e2e" ]] || block "scripts/e2e-autoscaling.sh on the maintainer's cluster mimic-e2e"
-  elif grep -Eq '^([^[:space:]]*/)?scripts/e2e(-load)?\.sh([[:space:]]|$)' <<<"$run"; then
-    # e2e.sh and e2e-load.sh default to mimic-e2e; require a non-empty, non-mimic-e2e CLUSTER.
+  elif grep -Eq '^([^[:space:]]*/)?scripts/e2e(-load|-journey)?\.sh([[:space:]]|$)' <<<"$run"; then
+    # e2e.sh, e2e-load.sh, and e2e-journey.sh default to mimic-e2e; require a non-empty, non-mimic-e2e CLUSTER.
     if grep -Eq '(^|[[:space:]])CLUSTER=' <<<"$seg"; then
       eff_cluster=$(sed -En 's/.*(^|[[:space:]])CLUSTER=("([^"]*)"|'\''([^'\'']*)'\''|([^[:space:]"'\'']*)).*/\3\4\5/p' <<<"$seg" | tail -n 1)
     else

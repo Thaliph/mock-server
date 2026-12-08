@@ -1146,7 +1146,8 @@ impl Conn {
                 mock_set: None,
             };
         };
-        match index.lookup(&inner.redactor, &request) {
+        let policy = inner.snapshot.mode().matching();
+        match index.lookup(&inner.redactor, &request, policy) {
             Ok(hit) => {
                 let factor = inner.snapshot.mode().factor();
                 let delay = mock::draw(hit.latency, factor, &mut ThreadRandom);

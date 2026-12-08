@@ -197,11 +197,12 @@ pub fn decide(
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     };
     let reserved = |name: &str| name == INIT_NAME || name == SIDECAR_NAME || trust_name(name);
-    let mounts_trust_path = |c: &Container| {
-        c.volume_mounts
-            .iter()
-            .flatten()
-            .any(|m| m.mount_path.trim_end_matches('/') == APP_TRUST_PATH)
+    let mounts_conflict = |c: &Container| {
+        c.volume_mounts.iter().flatten().any(|m| {
+            m.mount_path.trim_end_matches('/') == APP_TRUST_PATH
+                || m.name == TRUST_VOLUME
+                || m.name == TOKEN_VOLUME
+        })
     };
     let name_conflict = spec.containers.iter().any(|c| reserved(&c.name))
         || spec
@@ -218,7 +219,7 @@ pub fn decide(
             .containers
             .iter()
             .chain(spec.init_containers.iter().flatten())
-            .any(mounts_trust_path);
+            .any(mounts_conflict);
     if name_conflict {
         return skip(SkipReason::NameConflict);
     }
@@ -405,7 +406,7 @@ pub fn patch(
         }
     }
     let volumes = json!([
-        {"name": TRUST_VOLUME, "emptyDir": {"sizeLimit": "16Mi"}},
+        {"name": TRUST_VOLUME, "emptyDir": {"sizeLimit": "32Mi"}},
         {"name": TOKEN_VOLUME, "projected": {"sources": [{"serviceAccountToken": {
             "audience": "mimic.platform.io", "expirationSeconds": 3600, "path": "token",
         }}]}},
@@ -1651,7 +1652,7 @@ mod tests {
         assert_eq!(
             doc["spec"]["volumes"],
             json!([
-                {"name": "mimic-trust", "emptyDir": {"sizeLimit": "16Mi"}},
+                {"name": "mimic-trust", "emptyDir": {"sizeLimit": "32Mi"}},
                 {"name": "mimic-token", "projected": {"sources": [{"serviceAccountToken": {
                     "audience": "mimic.platform.io", "expirationSeconds": 3600, "path": "token"
                 }}]}}
@@ -2066,5 +2067,48 @@ mod tests {
             ..Default::default()
         }]);
         assert_eq!(run(&p, NamespaceMode::Enabled, false), injected());
+    }
+
+    #[test]
+    fn tls_11_volume_mount_name_conflict() {
+        use k8s_openapi::api::core::v1::VolumeMount;
+        for mount_name in ["mimic-trust", "mimic-token"] {
+            // App container volumeMount reusing a mimic volume name (even with no volume entry).
+            let mut app = pod();
+            spec(&mut app).containers[0].volume_mounts = Some(vec![VolumeMount {
+                name: mount_name.into(),
+                mount_path: "/data".into(),
+                ..Default::default()
+            }]);
+            assert_eq!(
+                run(&app, NamespaceMode::Enabled, false),
+                skip(SkipReason::NameConflict),
+                "app container mount {mount_name}"
+            );
+
+            // Init container volumeMount reusing a mimic volume name.
+            let mut init = pod();
+            let mut migrate = container("migrate", "busybox");
+            migrate.volume_mounts = Some(vec![VolumeMount {
+                name: mount_name.into(),
+                mount_path: "/data".into(),
+                ..Default::default()
+            }]);
+            spec(&mut init).init_containers = Some(vec![migrate]);
+            assert_eq!(
+                run(&init, NamespaceMode::Enabled, false),
+                skip(SkipReason::NameConflict),
+                "init container mount {mount_name}"
+            );
+        }
+
+        // Unrelated volumeMount name still injects.
+        let mut ok = pod();
+        spec(&mut ok).containers[0].volume_mounts = Some(vec![VolumeMount {
+            name: "mimic-other".into(),
+            mount_path: "/data".into(),
+            ..Default::default()
+        }]);
+        assert_eq!(run(&ok, NamespaceMode::Enabled, false), injected());
     }
 }

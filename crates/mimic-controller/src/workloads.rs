@@ -171,13 +171,14 @@ impl WorkloadCache {
     /// the union of their passthrough lists.
     pub fn effective(&self, namespace: &str, deployment: &str) -> Effective {
         let state = self.read();
+        let default = MockSettings::default();
         // `items` is sorted by `(namespace, name)`, so the settings come in name order.
         mock::effective(
             state
                 .items
                 .iter()
                 .filter(|(key, (d, _, _))| key.0 == namespace && d == deployment)
-                .filter_map(|(key, _)| state.mocks.get(key)),
+                .map(|(key, _)| state.mocks.get(key).unwrap_or(&default)),
         )
     }
 
@@ -493,7 +494,7 @@ fn held_of(object: &DynamicObject) -> (i64, Option<i64>, Option<serde_json::Valu
 }
 
 /// `spec.mode` and `spec.mock` of a `MimicWorkload`; what the CRD would refuse, and a missing mode, read as
-/// the default (`none`, factor 1, `relay`, spec §7).
+/// the default (`none`, factor 1, `relay`, `strict`, spec §7).
 pub fn mock_of(object: &DynamicObject) -> MockSettings {
     let Some(spec) = object.data.get("spec") else {
         return MockSettings::default();
@@ -519,6 +520,11 @@ pub fn mock_of(object: &DynamicObject) -> MockSettings {
             .and_then(|m| m.get("tcp"))
             .and_then(|t| t.as_str())
             .and_then(|t| t.parse::<TcpPolicy>().ok())
+            .unwrap_or_default(),
+        matching: mock
+            .and_then(|m| m.get("match"))
+            .and_then(|m| m.as_str())
+            .and_then(|m| m.parse::<mock::MatchPolicy>().ok())
             .unwrap_or_default(),
         asset: mock
             .and_then(|m| m.get("asset"))
@@ -702,7 +708,8 @@ mod tests {
             factor,
             passthrough: passthrough.iter().map(|p| p.to_string()).collect(),
             tcp: TcpPolicy::Relay,
-            ..MockSettings::default()
+            matching: mock::MatchPolicy::Strict,
+            asset: None,
         }
     }
 
@@ -813,6 +820,7 @@ mod tests {
                 factor,
                 passthrough: Vec::new(),
                 tcp: TcpPolicy::Relay,
+                matching: mock::MatchPolicy::Strict,
                 asset: None,
                 asset_conflict: false,
             }
@@ -920,6 +928,88 @@ mod tests {
         assert_eq!(cache.effective("shop", "api").tcp, TcpPolicy::Refuse);
         cache.remove("shop", "a");
         assert_eq!(cache.effective("shop", "api").tcp, TcpPolicy::Relay);
+    }
+
+    #[test]
+    fn msx_06_mock_of_reads_spec_mock_match_and_defaults_to_strict() {
+        let object = |spec: serde_json::Value| -> DynamicObject {
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "mimic.platform.io/v1alpha1", "kind": "MimicWorkload",
+                "metadata": {"name": "w", "namespace": "shop"}, "spec": spec,
+            }))
+            .unwrap()
+        };
+        let matching = |spec| mock_of(&object(spec)).matching;
+        assert_eq!(
+            matching(serde_json::json!({"deployment": "api", "mock": {"match": "lenient"}})),
+            mock::MatchPolicy::Lenient
+        );
+        assert_eq!(
+            matching(
+                serde_json::json!({"deployment": "api", "mode": "mock", "mock": {"match": "strict"}})
+            ),
+            mock::MatchPolicy::Strict
+        );
+        assert_eq!(
+            matching(serde_json::json!({"deployment": "api"})),
+            mock::MatchPolicy::Strict
+        );
+        assert_eq!(
+            matching(serde_json::json!({"deployment": "api", "mock": {"latencyFactor": 0.5}})),
+            mock::MatchPolicy::Strict
+        );
+        // Values the CRD would refuse read as the default (`strict`).
+        for bad in [
+            serde_json::json!("Strict"),
+            serde_json::json!("LENIENT"),
+            serde_json::json!("exact"),
+            serde_json::json!(1),
+        ] {
+            assert_eq!(
+                matching(serde_json::json!({"deployment": "api", "mock": {"match": bad}})),
+                mock::MatchPolicy::Strict
+            );
+        }
+
+        // Two workloads: `lenient` only when every MimicWorkload of the deployment says `lenient`,
+        // including a workload without `spec.mock` (stored as default, absent from `mocks`).
+        let cache = WorkloadCache::synced_with(&[("shop", "a", "api"), ("shop", "b", "api")]);
+        let lenient_mock = mock_of(&object(
+            serde_json::json!({"deployment": "api", "mode": "mock", "mock": {"match": "lenient"}}),
+        ));
+        let lenient_none = mock_of(&object(
+            serde_json::json!({"deployment": "api", "mock": {"match": "lenient"}}),
+        ));
+        let bare = mock_of(&object(serde_json::json!({"deployment": "api"})));
+        cache.set_mock("shop", "a", lenient_mock);
+        cache.set_mock("shop", "b", lenient_none.clone());
+        assert_eq!(
+            cache.effective("shop", "api").matching,
+            mock::MatchPolicy::Lenient
+        );
+        cache.set_mock("shop", "b", bare);
+        assert_eq!(
+            cache.effective("shop", "api").matching,
+            mock::MatchPolicy::Strict
+        );
+        cache.remove("shop", "b");
+        assert_eq!(
+            cache.effective("shop", "api").matching,
+            mock::MatchPolicy::Lenient
+        );
+        // Adding a workload in `discovery` with `strict` turns it back to `strict`.
+        cache.apply("shop", "b", "api", vec![], vec![]);
+        cache.set_mock(
+            "shop",
+            "b",
+            mock_of(&object(
+                serde_json::json!({"deployment": "api", "mode": "discovery", "mock": {"match": "strict"}}),
+            )),
+        );
+        assert_eq!(
+            cache.effective("shop", "api").matching,
+            mock::MatchPolicy::Strict
+        );
     }
 
     #[test]

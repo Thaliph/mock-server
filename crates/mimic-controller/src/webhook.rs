@@ -1169,7 +1169,8 @@ pub(crate) mod tests {
             factor,
             passthrough: passthrough.iter().map(|p| p.to_string()).collect(),
             tcp: crate::workloads::TcpPolicy::Relay,
-            ..MockSettings::default()
+            matching: mimic_core::mock::MatchPolicy::Strict,
+            asset: None,
         };
         cache.set_mock("shop", "w2", mock(50, &["db.test", "a.test"]));
         cache.set_mock("shop", "w3", mock(300, &["not-mine.test"]));
@@ -1248,6 +1249,46 @@ pub(crate) mod tests {
         assert_eq!(env["MIMIC_MODE"], "discovery");
         assert!(!env.contains_key("MIMIC_MOCK_LATENCY_FACTOR"));
         assert!(!env.contains_key("MIMIC_MOCK_PASSTHROUGH"));
+    }
+
+    #[tokio::test]
+    async fn msx_05_the_injection_patch_is_the_same_for_both_policies() {
+        use crate::workloads::MockSettings;
+        use mimic_core::mock::MatchPolicy;
+        // The root certificate differs between two routers (each has its own seed): the rest is the same.
+        let patch_for = |policy| async move {
+            let cache = WorkloadCache::synced_with_settings(&[("shop", "w1", "shop", &[], &[])]);
+            cache.set_mock(
+                "shop",
+                "w1",
+                MockSettings {
+                    mock: true,
+                    matching: policy,
+                    ..MockSettings::default()
+                },
+            );
+            let (router, _, _) = setup_cache(cache, true);
+            let out = admit(&router, "/inject/namespace", review("u", "shop", &pod())).await;
+            let mut env = sidecar_env(&out);
+            env.remove("MIMIC_TLS_CA");
+            let ops: Vec<(Value, Value)> = patch_of(&out)
+                .into_iter()
+                .map(|op| (op["op"].clone(), op["path"].clone()))
+                .collect();
+            (env, ops)
+        };
+        let (strict, lenient) = (
+            patch_for(MatchPolicy::Strict).await,
+            patch_for(MatchPolicy::Lenient).await,
+        );
+        assert_eq!(strict.0["MIMIC_MODE"], "mock");
+        assert_eq!(strict, lenient);
+        assert!(
+            !strict
+                .0
+                .keys()
+                .any(|name| name.to_ascii_lowercase().contains("match"))
+        );
     }
 
     #[tokio::test]
@@ -1405,5 +1446,56 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(status, 413);
+    }
+
+    #[tokio::test]
+    async fn inj_02_volume_mount_name_conflict_is_skipped_without_injection() {
+        for (target, init) in [
+            ("mimic-trust", false),
+            ("mimic-token", false),
+            ("mimic-trust", true),
+            ("mimic-token", true),
+        ] {
+            let (capture, _guard) = capture_logs();
+            let (router, metrics) = setup(true, &[]);
+            let mut object = pod();
+            if init {
+                object["spec"]["initContainers"] = json!([{
+                    "name": "migrate",
+                    "image": "busybox:1",
+                    "volumeMounts": [{"name": target, "mountPath": "/data"}],
+                }]);
+            } else {
+                object["spec"]["containers"][0]["volumeMounts"] =
+                    json!([{"name": target, "mountPath": "/data"}]);
+            }
+            let out = admit(&router, "/inject/namespace", review("u", "shop", &object)).await;
+            assert_eq!(out["response"]["allowed"], true);
+            assert_eq!(
+                patch_of(&out),
+                vec![json!({
+                    "op": "add",
+                    "path": "/metadata/annotations",
+                    "value": {"mimic.platform.io/skipped": "name-conflict"},
+                })]
+            );
+            let logs = webhook_logs(&capture);
+            assert_eq!(logs.len(), 1);
+            assert_eq!(logs[0]["result"], "skipped");
+            assert_eq!(logs[0]["reason"], "name-conflict");
+            let text = metrics.encode();
+            assert!(
+                text.contains(
+                    r#"mimic_webhook_admissions_total{result="skipped",reason="name-conflict"} 1"#
+                ),
+                "missing skipped name-conflict counter"
+            );
+            assert!(
+                !String::from_utf8(capture.0.lock().unwrap().clone())
+                    .unwrap()
+                    .contains(CANARY)
+            );
+            assert!(!text.contains(CANARY));
+        }
     }
 }

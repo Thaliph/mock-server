@@ -1,0 +1,226 @@
+//! #607 step 2: `Mimic-Mock-Match` on the egress answer (spec §7.7): MSX-06 (I).
+
+use kube::api::DynamicObject;
+use mimic_core::mock::MatchPolicy;
+
+use super::egress::{Pulled, pull, push_report, request};
+use super::v2::{AUTHORITY, outbound_report};
+use super::*;
+use crate::workloads::{MockSettings, mock_of};
+
+/// Applies a `MimicWorkload` for `deployment` in `namespace` built from `spec` via `mock_of`.
+fn apply_workload(s: &Setup, namespace: &str, name: &str, spec: serde_json::Value) {
+    let object: DynamicObject = serde_json::from_value(serde_json::json!({
+        "apiVersion": "mimic.platform.io/v1alpha1",
+        "kind": "MimicWorkload",
+        "metadata": {"name": name, "namespace": namespace},
+        "spec": spec,
+    }))
+    .unwrap();
+    let deployment = object.data["spec"]["deployment"].as_str().unwrap();
+    s.api
+        .workloads
+        .apply(namespace, name, deployment, vec![], vec![]);
+    s.api.workloads.set_mock(namespace, name, mock_of(&object));
+}
+
+fn match_header(answer: &Pulled) -> Option<&str> {
+    answer.header("mimic-mock-match")
+}
+
+#[tokio::test]
+async fn msx_06_200_and_304_carry_mimic_mock_match_in_every_mode_and_refusals_do_not() {
+    let s = setup(Options::default());
+    push_report(&s, "pay", SESSION, 1, &outbound_report(&[AUTHORITY])).await;
+
+    // Without a `MimicWorkload`: `none`, `200` and `304` carry `Mimic-Mock-Match: strict`.
+    let none_200 = pull(&s, "pay", None).await;
+    assert_eq!(
+        (none_200.status, match_header(&none_200)),
+        (200, Some("strict"))
+    );
+    let none_etag = none_200.etag();
+    let none_304 = pull(&s, "pay", Some(&none_etag)).await;
+    assert_eq!(
+        (none_304.status, none_304.etag(), match_header(&none_304)),
+        (304, none_etag, Some("strict"))
+    );
+
+    // One `MimicWorkload` in mock has `spec.mock.match: lenient`: `200` and `304` carry `lenient`.
+    apply_workload(
+        &s,
+        &s.ns,
+        "pay-workload",
+        serde_json::json!({"deployment": "pay", "mode": "mock", "mock": {"match": "lenient"}}),
+    );
+    let first = pull(&s, "pay", None).await;
+    assert_eq!(first.status, 200);
+    assert_eq!(match_header(&first), Some("lenient"));
+    let held = first.etag();
+    let cached = pull(&s, "pay", Some(&held)).await;
+    assert_eq!(
+        (cached.status, cached.etag(), match_header(&cached)),
+        (304, held.clone(), Some("lenient"))
+    );
+
+    // Setting `strict` gives `304`, the same `ETag`, and `Mimic-Mock-Match: strict`.
+    apply_workload(
+        &s,
+        &s.ns,
+        "pay-workload",
+        serde_json::json!({"deployment": "pay", "mode": "mock", "mock": {"match": "strict"}}),
+    );
+    let strict = pull(&s, "pay", Some(&held)).await;
+    assert_eq!(
+        (strict.status, strict.etag(), match_header(&strict)),
+        (304, held.clone(), Some("strict"))
+    );
+
+    // A second `MimicWorkload` of the deployment, without `spec.mock`, gives `strict`.
+    apply_workload(
+        &s,
+        &s.ns,
+        "pay-workload",
+        serde_json::json!({"deployment": "pay", "mode": "mock", "mock": {"match": "lenient"}}),
+    );
+    assert_eq!(
+        match_header(&pull(&s, "pay", Some(&held)).await),
+        Some("lenient")
+    );
+    apply_workload(
+        &s,
+        &s.ns,
+        "pay-second",
+        serde_json::json!({"deployment": "pay"}),
+    );
+    let with_second_304 = pull(&s, "pay", Some(&held)).await;
+    assert_eq!(
+        (
+            with_second_304.status,
+            with_second_304.etag(),
+            match_header(&with_second_304)
+        ),
+        (304, held.clone(), Some("strict"))
+    );
+    let with_second_200 = pull(&s, "pay", None).await;
+    assert_eq!(
+        (with_second_200.status, match_header(&with_second_200)),
+        (200, Some("strict"))
+    );
+    s.api.workloads.remove(&s.ns, "pay-second");
+
+    // In `none` and `discovery`, `200` and `304` carry `Mimic-Mock-Match`.
+    for mode in ["none", "discovery"] {
+        for (policy, expected) in [
+            (MatchPolicy::Lenient, "lenient"),
+            (MatchPolicy::Strict, "strict"),
+        ] {
+            s.api.workloads.set_mock(
+                &s.ns,
+                "pay-workload",
+                MockSettings {
+                    discovery: mode == "discovery",
+                    matching: policy,
+                    ..MockSettings::default()
+                },
+            );
+            let full = pull(&s, "pay", None).await;
+            assert_eq!(
+                (full.status, full.etag(), match_header(&full)),
+                (200, held.clone(), Some(expected))
+            );
+            let cached = pull(&s, "pay", Some(&held)).await;
+            assert_eq!(
+                (cached.status, cached.etag(), match_header(&cached)),
+                (304, held.clone(), Some(expected))
+            );
+        }
+    }
+
+    // A pod of namespace `b` gets the policy of its own deployment, never that of namespace `a`.
+    let b = unique("elsewhere");
+    apply_workload(
+        &s,
+        &s.ns,
+        "pay-workload",
+        serde_json::json!({"deployment": "pay", "mode": "mock", "mock": {"match": "lenient"}}),
+    );
+    apply_workload(
+        &s,
+        &b,
+        "pay-workload",
+        serde_json::json!({"deployment": "pay", "mode": "mock", "mock": {"match": "strict"}}),
+    );
+    let tok_b = token(&b, "pay", "t");
+    let answer_b = request(
+        &s.router,
+        Method::GET,
+        Some(&tok_b),
+        "pay",
+        "?format=1",
+        None,
+    )
+    .await;
+    assert_eq!(
+        (answer_b.status, match_header(&answer_b)),
+        (200, Some("strict"))
+    );
+    assert_eq!(
+        match_header(&pull(&s, "pay", Some(&held)).await),
+        Some("lenient")
+    );
+
+    // Refusals (`400`, `401`, `403`, `405`, `429`, `503` and `507`) carry no `Mimic-Mock-Match`.
+    let tok = token(&s.ns, "pay", "t");
+    for (method, credential, query, status) in [
+        (Method::GET, None, "?format=1", 401),
+        (Method::GET, Some("other-pod"), "?format=1", 403),
+        (Method::GET, Some(tok.as_str()), "?format=3", 400),
+        (Method::POST, Some(tok.as_str()), "?format=1", 405),
+    ] {
+        let answer = request(&s.router, method, credential, "pay", query, None).await;
+        assert_eq!((answer.status, match_header(&answer)), (status, None));
+    }
+
+    let limited = setup(Options {
+        rate: 1,
+        ..Options::default()
+    });
+    apply_workload(
+        &limited,
+        &limited.ns,
+        "pay-workload",
+        serde_json::json!({"deployment": "pay", "mode": "mock", "mock": {"match": "lenient"}}),
+    );
+    let _ = pull(&limited, "pay", None).await;
+    let _ = pull(&limited, "pay", None).await;
+    let answer_429 = pull(&limited, "pay", None).await;
+    assert_eq!((answer_429.status, match_header(&answer_429)), (429, None));
+
+    let down = setup(Options {
+        valkey: "redis://127.0.0.1:1".to_string(),
+        ..Options::default()
+    });
+    apply_workload(
+        &down,
+        &down.ns,
+        "pay-workload",
+        serde_json::json!({"deployment": "pay", "mode": "mock", "mock": {"match": "lenient"}}),
+    );
+    let answer_503 = pull(&down, "pay", None).await;
+    assert_eq!((answer_503.status, match_header(&answer_503)), (503, None));
+
+    let large = setup(Options {
+        max_egress: 64 << 10,
+        ..Options::default()
+    });
+    apply_workload(
+        &large,
+        &large.ns,
+        "pay-workload",
+        serde_json::json!({"deployment": "pay", "mode": "mock", "mock": {"match": "lenient"}}),
+    );
+    push_report(&large, "pay", SESSION, 1, &super::egress::fat_report("k")).await;
+    let answer_507 = pull(&large, "pay", None).await;
+    assert_eq!((answer_507.status, match_header(&answer_507)), (507, None));
+}
