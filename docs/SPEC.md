@@ -687,7 +687,8 @@ Accepted limits of the proxy:
   9. A client that sends nothing for 50 ms after it connects (§7.9), or whose first request head
      is not whole within the first 16 KiB read, stays on the byte relay for
      the life of that connection: its requests are never balanced. So "balanced per request"
-     holds for clients that send their first request at once, not for every client.
+     holds for clients that send their first request at once, not for every client. In `mock`, a
+     passthrough connection is silent only after 1 s (§7.9, "Passthrough connections in `mock`").
   The mesh adds answers of its own: `503` `x-mimic-error: no-endpoint` (the Service port has
   no endpoint) and `503` `x-mimic-error: connect-failed`, `502` `x-mimic-error:
   invalid-response`, from #448 `404` `no-route` and `500` `no-backend` and `invalid-backend`,
@@ -808,8 +809,8 @@ client or the destination sees, the connection is **passed through** untouched i
   `MimicWorkload` naming the deployment, in `MIMIC_TLS_EXCLUDE`; a union of more than 256
   entries is cut to its first 256 in sorted order, with one WARN `tls exclude truncated`; a change applies to pods
   created afterwards (`kubectl rollout restart`), like the injection itself.
-- **Mock mode (F10)**: the sidecar answers intercepted connections (except a passthrough SNI,
-  §8; from #549 the mesh can route it, §7.9) without connecting to the
+- **Mock mode (F10)**: the sidecar answers intercepted connections (except a passthrough SNI or IP
+  entry, §8; from #549 the mesh can route it, §7.9) without connecting to the
   destination (it issues the leaf for the SNI, or for the destination IP without SNI, and
   picks `h2` when offered, else `http/1.1`), and a connection that the table above would pass
   through before any upstream handshake (`unsupported`, `excluded`, a remembered destination,
@@ -3539,7 +3540,8 @@ no insignificant whitespace):
   5432, 6379, 9300, 11211, 22, 21`, protocols that are server-first or never HTTP; replaced by
   `MIMIC_MESH_OPAQUE_PORTS`, later by `MimicConfig`): a connection to an opaque port keeps the
   byte relay of §4.1 exactly, with no wait. On any other port the sidecar waits for the
-  client's first bytes without connecting, for at most 50 ms; a client that is silent after that
+  client's first bytes without connecting, for at most 50 ms (in `mock`, see "Passthrough
+  connections in `mock`"); a client that is silent after that
   is a byte relay as before (the sidecar connects to the original destination and §4.1
   detection, server-first and the HTTP/2 SETTINGS exception included, takes over from there).
   When the first bytes are the HTTP/2 preface, or an HTTP/1
@@ -3652,9 +3654,10 @@ no insignificant whitespace):
   **L4 balancing** (#443 step 2). A connection to an in-scope, non-opaque port that is neither
   HTTP/2 nor an HTTP/1 request head, and that is not TLS intercepted by §5, is balanced **per
   connection**: the sidecar waits for the client's first bytes as above (a client silent for
-  50 ms, a first request with `Upgrade` or `CONNECT` and every connection while the mode is
-  `mock` keep the byte relay to the original destination, except a passthrough connection in
-  `mock`, #549, "Passthrough connections in `mock`" above), chooses a pod with the same P2C (the
+  50 ms, a first request with `Upgrade` or `CONNECT`, and every connection while the mode is
+  `mock` keep the byte relay to the original destination; in `mock`, a passthrough connection is
+  the one exception, see "Passthrough connections in `mock`" above, #549), chooses a pod with
+  the same P2C (the
   connection counts as one request in flight to it for as long as it lasts), connects to
   `<pod IP>:<target port>` and relays the bytes untouched, in both directions, as the byte relay
   does (§4.1: TLS ClientHello, SNI and server certificate are the client's and the pod's own,
@@ -5708,6 +5711,10 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
     sends only a pinned asset that the current redaction of the source deployment leaves
     unchanged. The import gate applies the redaction of the target again. Treat an asset file as
     production data.
+  - A stored gRPC message keeps field numbers only (§6.2, §6.4). So no name rule, built-in or
+    from `spec.discovery.redact`, reaches a field of a gRPC message, at capture, at the controller
+    redaction or in the export and import checks. Only the value detectors and the entropy rule
+    (§6.3) find a value in such a field.
   - A name added to the `spec.discovery.redact` of the target after an import never reaches the
     imported asset, as for a pin. To apply it, reset the data of the deployment (wiki
     `Operations.md` "Reset") and import a new file.
@@ -8267,7 +8274,7 @@ The spec text is §7.3, §7.5, §9, §10.2 and §11.1. Levels are as in §12.2. 
 | ID | Criterion |
 |---|---|
 | AEX-01 | **U** (`mimic-core` `asset` module, and the fuzz target `fuzz/fuzz_targets/asset.rs`). `AssetFile::from_json(text, max)` reads an asset file (§7.5). <ul><li>A text longer than `max` bytes gives `too_large` before any parse.</li><li>Each of these gives `invalid`: a text that is not JSON; an unknown key at any level of the file outside `set`; a `format` other than `mimic-asset/1`; a `set` that `EgressSet::from_json` refuses, or of format 1; an `asset` that is not 64 lower-case hex; a `namespace` that is not a DNS-1123 label (a name of 64 characters, or with a `.`); a `deployment` that is not a DNS-1123 name (254 characters); an `environment` that is not a DNS-1123 label; a `pinned_at` that is not RFC 3339.</li><li>A `pinned_at` of `2026-12-09T10:00:00.123456789012345678901234567890+01:00` gives `2026-12-09T09:00:00.123Z`. A `pinned_at` of `9999-12-31T23:59:59-01:00` (year 10000 in UTC) or `0000-01-01T00:30:00+01:00` (year -1 in UTC) gives `invalid`. A `source` with a `deployment` of 253 characters, a `namespace` and an `environment` of 63 characters each, and such a `pinned_at` serialises to at most 467 bytes.</li><li>A file whose `asset` is not the SHA-256 of the canonical bytes of `set` (`EgressSet::to_json`) gives `digest`.</li><li>A valid file gives the canonical bytes of `set` and the `source`. The same set with other whitespace or key order gives the same bytes and digest.</li><li>`AssetFile::to_json(set_bytes, source)` writes sorted keys, puts `set_bytes` in the file unchanged, and omits `environment` when it is absent. For each set that `EgressSet::project` makes in the property test, `from_json(to_json(…))` gives the same bytes.</li><li>The fuzz target reads arbitrary bytes with `from_json`: it never panics, and an accepted file writes and reads back byte for byte.</li></ul> |
-| AEX-02 | **U** (`mimic-core`, `proptest`, at least 10 000 cases). `EgressSet::redaction_change(&Redactor)` gives `None` when the redaction of §7.3 changes nothing in the set, else the first class of change in this order: `authority` (an authority key), `template` (an endpoint template), `sample` (a sample, with the outbound request view on the request). <ul><li>The generator of reports makes gRPC samples (with messages, trailers and `-bin` metadata) in at least a quarter of the cases.</li><li>For each report `R` that passes the §7.3 check and each redactor `X`, `EgressSet::project(R.re_redact(X))` gives `None` for `X`, for `Redactor::default()`, and for each redactor `Y` whose names are a subset of the names of `X`.</li><li>A canary under a name of `X` that the pin redactor lacks, at a random place of a sample, gives `Some(sample)` for `X`. The places are: a query, a header, a form or a JSON body at any depth, in the request or the response; the query of a URL-valued header (`Location`, `Referer`, `Link`); a field of a gRPC message; a gRPC trailer; a `-bin` metadata header.</li><li>A JWT as a literal segment of a template gives `Some(template)`. A host that a detector catches as an authority key gives `Some(authority)`.</li><li>The function returns no value of the set.</li></ul> |
+| AEX-02 | **U** (`mimic-core`, `proptest`, at least 10 000 cases). `EgressSet::redaction_change(&Redactor)` gives `None` when the redaction of §7.3 changes nothing in the set, else the first class of change in this order: `authority` (an authority key), `template` (an endpoint template), `sample` (a sample, with the outbound request view on the request). <ul><li>The generator of reports makes gRPC samples (with messages, trailers and `-bin` metadata) in at least a quarter of the cases.</li><li>For each report `R` that passes the §7.3 check and each redactor `X`, `EgressSet::project(R.re_redact(X))` gives `None` for `X`, for `Redactor::default()`, and for each redactor `Y` whose names are a subset of the names of `X`.</li><li>A canary under a name of `X` that the pin redactor lacks, at a random place of a sample, gives `Some(sample)` for `X`. The places are: a query, a header, a form or a JSON body at any depth, in the request or the response; the query of a URL-valued header (`Location`, `Referer`, `Link`); a JSON key in the place of a gRPC message (the body is then not a message, so each redactor replaces it); a gRPC trailer; a `-bin` metadata header.</li><li>A JWT as a literal segment of a template gives `Some(template)`. A host that a detector catches as an authority key gives `Some(authority)`.</li><li>The function returns no value of the set.</li></ul> |
 | AEX-03 | **I** (controller UI router, real Valkey). An asset pinned by `POST /v1/workloads/<ns>/<dep>/assets` exists. <ul><li>`GET /v1/workloads/<ns>/<dep>/assets/<sha256>` answers `200` `application/json` with the `Content-Disposition` of §7.5. The body reads with `AssetFile::from_json`. Its `set` bytes are the bytes of `:asset:<sha256>`, its `asset` is `<sha256>`, and its `source` holds `namespace`, `deployment` and `pinned_at` (the score in `:assets`).</li><li>`HEAD` gives the same status and headers, with no body.</li><li>A digest that is not 64 lower-case hex gives `400`. A digest that is not a live member of `:assets` gives `404`. Stored bytes changed in Valkey give `500`, the ERROR `pinned mock asset unreadable`, and no byte of the asset. Valkey stopped gives `503`.</li><li>A name added to `spec.discovery.redact` of `<ns>/<dep>` after the pin, with a value under that name in a sample of the asset, gives `422` `{"error": "redaction", "class": "sample"}` and one WARN `mock asset export refused` with `reason` `redaction`. No answer and no log line holds the value. After a new pin, the export of the new asset answers `200`.</li><li>A request with `Host: evil.example` gives `403`.</li><li>Each `200` `GET` writes one INFO `mock asset exported` with `namespace`, `deployment`, `asset` and `bytes`. A canary in a sample of the set is in no log line.</li><li>`mimic_asset_transfers_total{direction="export"}` counts `ok`, `not_found`, `unreadable`, `redaction` and `unavailable`.</li><li>`PATCH` gives `405` with `Allow: GET, HEAD, PUT`.</li></ul> |
 | AEX-04 | **I** (controller binary) and **E** (`helm template`, `scripts/check-chart.sh`). <ul><li>Without `MIMIC_ENVIRONMENT`, the exported `source` has no `environment`. With `MIMIC_ENVIRONMENT=prod`, it has `"environment": "prod"`.</li><li>`MIMIC_ENVIRONMENT=Prod_1` or a value of 64 characters exits `2` before the controller listens (FND-01). The message names the variable and repeats no value.</li><li>The controller env of the default render has no `MIMIC_ENVIRONMENT`. `--set environment=prod` sets `MIMIC_ENVIRONMENT=prod` on the controller container.</li></ul> |
 
