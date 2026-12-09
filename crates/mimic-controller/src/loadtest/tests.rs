@@ -999,6 +999,33 @@ async fn ldt_10_a_failed_job_with_a_mode_left_final_post_landing_late_is_mode_le
 }
 
 #[tokio::test]
+async fn ldt_09_a_failed_job_with_a_late_unverified_or_no_targets_post_ends_with_it() {
+    for (reason, phase) in [("Unverified", "Aborted"), ("NoTargets", "Failed")] {
+        let f = fx(None, |_| {}).await;
+        let ns = running_fixture_ns();
+        f.deployment(&ns, "pay", true).await;
+        let t0 = now_ms();
+        let test = f.test(&ns, "t1", "pay", t0);
+        f.pass(t0 + 1000).await;
+        let post = StoredPost {
+            final_post: true,
+            reason: Some(reason.to_string()),
+            results: PodResults {
+                endpoints: vec![Stats::default()],
+            },
+        };
+        *f.cluster.late_post.lock().unwrap() = Some((f.rec.store.clone(), test.clone(), post));
+        f.cluster
+            .states
+            .lock()
+            .unwrap()
+            .insert(job_name(&test.uid), JobState::Failed);
+        f.pass(t0 + 2000).await;
+        assert_eq!(f.phase(&test), (phase.into(), reason.into()));
+    }
+}
+
+#[tokio::test]
 async fn ldt_09_a_failed_job_with_a_completed_final_post_landing_late_stays_job_failed() {
     let f = fx(None, |_| {}).await;
     let ns = running_fixture_ns();
