@@ -687,7 +687,8 @@ Accepted limits of the proxy:
   9. A client that sends nothing for 50 ms after it connects (§7.9), or whose first request head
      is not whole within the first 16 KiB read, stays on the byte relay for
      the life of that connection: its requests are never balanced. So "balanced per request"
-     holds for clients that send their first request at once, not for every client.
+     holds for clients that send their first request at once, not for every client. In `mock`, a
+     passthrough connection is silent only after 1 s (§7.9, "Passthrough connections in `mock`").
   The mesh adds answers of its own: `503` `x-mimic-error: no-endpoint` (the Service port has
   no endpoint) and `503` `x-mimic-error: connect-failed`, `502` `x-mimic-error:
   invalid-response`, from #448 `404` `no-route` and `500` `no-backend` and `invalid-backend`,
@@ -808,8 +809,8 @@ client or the destination sees, the connection is **passed through** untouched i
   `MimicWorkload` naming the deployment, in `MIMIC_TLS_EXCLUDE`; a union of more than 256
   entries is cut to its first 256 in sorted order, with one WARN `tls exclude truncated`; a change applies to pods
   created afterwards (`kubectl rollout restart`), like the injection itself.
-- **Mock mode (F10)**: the sidecar answers intercepted connections (except a passthrough SNI,
-  §8; from #549 the mesh can route it, §7.9) without connecting to the
+- **Mock mode (F10)**: the sidecar answers intercepted connections (except a passthrough SNI or IP
+  entry, §8; from #549 the mesh can route it, §7.9) without connecting to the
   destination (it issues the leaf for the SNI, or for the destination IP without SNI, and
   picks `h2` when offered, else `http/1.1`), and a connection that the table above would pass
   through before any upstream handshake (`unsupported`, `excluded`, a remembered destination,
@@ -3539,7 +3540,8 @@ no insignificant whitespace):
   5432, 6379, 9300, 11211, 22, 21`, protocols that are server-first or never HTTP; replaced by
   `MIMIC_MESH_OPAQUE_PORTS`, later by `MimicConfig`): a connection to an opaque port keeps the
   byte relay of §4.1 exactly, with no wait. On any other port the sidecar waits for the
-  client's first bytes without connecting, for at most 50 ms; a client that is silent after that
+  client's first bytes without connecting, for at most 50 ms (in `mock`, see "Passthrough
+  connections in `mock`"); a client that is silent after that
   is a byte relay as before (the sidecar connects to the original destination and §4.1
   detection, server-first and the HTTP/2 SETTINGS exception included, takes over from there).
   When the first bytes are the HTTP/2 preface, or an HTTP/1
@@ -3652,9 +3654,10 @@ no insignificant whitespace):
   **L4 balancing** (#443 step 2). A connection to an in-scope, non-opaque port that is neither
   HTTP/2 nor an HTTP/1 request head, and that is not TLS intercepted by §5, is balanced **per
   connection**: the sidecar waits for the client's first bytes as above (a client silent for
-  50 ms, a first request with `Upgrade` or `CONNECT` and every connection while the mode is
-  `mock` keep the byte relay to the original destination, except a passthrough connection in
-  `mock`, #549, "Passthrough connections in `mock`" above), chooses a pod with the same P2C (the
+  50 ms, a first request with `Upgrade` or `CONNECT`, and every connection while the mode is
+  `mock` keep the byte relay to the original destination; in `mock`, a passthrough connection is
+  the one exception, see "Passthrough connections in `mock`" above, #549), chooses a pod with
+  the same P2C (the
   connection counts as one request in flight to it for as long as it lasts), connects to
   `<pod IP>:<target port>` and relays the bytes untouched, in both directions, as the byte relay
   does (§4.1: TLS ClientHello, SNI and server certificate are the client's and the pod's own,
