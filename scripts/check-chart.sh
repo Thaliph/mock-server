@@ -1090,7 +1090,7 @@ for list in headers queryParams; do
   [[ $(printf '%s\n' "$mc_spec" | yq -o=json -I=0 "$fm.$list | [.type, .maxItems]") == '["array",16]' ]] \
     || fail "flt_04: faults[].match.$list is not an array of at most 16 items"
   [[ $(printf '%s\n' "$mc_spec" | yq -o=json -I=0 "$fm.$list.items.properties.type.enum") == '["Exact"]' ]] \
-    || fail "flt_04: faults[].match.$list[].type is not Exact"
+    || fail "flt_04: faults[].match.${list}[].type is not Exact"
 done
 for kind in delay abort; do
   [[ $(printf '%s\n' "$mc_spec" | yq -o=json -I=0 "$f.items.properties.$kind.properties.percent | [.type, .minimum, .maximum]") == '["integer",0,100]' ]] \
@@ -1217,5 +1217,23 @@ gw_rules() { # gw_rules <render file>: "resource verbs" of each rule of the Clus
 render --set mesh.enabled=false > "$tmp/mesh-off.yaml"
 [[ -z $(gw_rules "$tmp/mesh-off.yaml") ]] || fail "rte_26: mesh.enabled=false renders a Gateway API rule"
 echo "rte_26: the controller reads HTTPRoutes and ReferenceGrants, patches only the HTTPRoute status; none with the mesh off"
+
+# CHT-10: the rules of every Role and ClusterRole of the chart are the rules of scripts/rbac-allowlist.txt, no more and no
+# fewer. Rendered: the default, the production overlay and one render with every optional feature on.
+rbac_rules() { # rbac_rules <rendered file>: "Kind/name|apiGroups|resources|verbs|resourceNames" per rule, each list sorted
+  yq -o=json -I0 'select(.kind == "Role" or .kind == "ClusterRole") | [.kind + "/" + .metadata.name, .rules]' "$1" \
+    | jq -r '.[0] as $r | .[1][]? | [$r] + [.apiGroups, .resources, .verbs, .resourceNames | (. // []) | sort | join(",")] | join("|")'
+}
+render --set loadTest.enabled=true --set image.digest="$digest" --set valkey.ha.enabled=true --set valkey.metrics.enabled=true \
+  --set metrics.podMonitor.enabled=true --set monitoring.prometheus.enabled=true --set monitoring.grafana.enabled=true \
+  --set monitoring.dashboards.enabled=true > "$tmp/rbac-all.yaml"
+render --set monitoring.prometheus.enabled=true --set 'monitoring.prometheus.namespaces[0]=apps' > "$tmp/rbac-ns.yaml"
+for f in default prod rbac-all rbac-ns; do rbac_rules "$tmp/$f.yaml"; done | sort -u > "$tmp/rbac-got.txt"
+sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' scripts/rbac-allowlist.txt | sort -u > "$tmp/rbac-want.txt"
+[[ -s $tmp/rbac-got.txt ]] || fail "cht_10: the render has no Role or ClusterRole rule"
+extra=$(comm -23 "$tmp/rbac-got.txt" "$tmp/rbac-want.txt"); missing=$(comm -13 "$tmp/rbac-got.txt" "$tmp/rbac-want.txt")
+[[ -z $extra ]] || fail "cht_10: rule not in scripts/rbac-allowlist.txt (role|apiGroups|resources|verbs|resourceNames): $(tr '\n' ';' <<<"$extra") update scripts/rbac-allowlist.txt on purpose"
+[[ -z $missing ]] || fail "cht_10: rule of scripts/rbac-allowlist.txt that no render has: $(tr '\n' ';' <<<"$missing") update scripts/rbac-allowlist.txt"
+echo "cht_10: the Role and ClusterRole rules are the rules of scripts/rbac-allowlist.txt"
 
 echo "chart checks passed"

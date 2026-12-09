@@ -1,0 +1,40 @@
+# CHT-10: the allowed rules of every Role and ClusterRole of deploy/helm/mimic, one per line:
+#   Kind/name|apiGroups|resources|verbs|resourceNames   (each list sorted, joined with commas; empty when absent)
+# scripts/check-chart.sh fails on a rule that is not here and on a rule here that no render has.
+# To change RBAC on purpose: change the template and the line here in one commit, and say why in the PR.
+
+# Controller: its own CRDs (read, and patch of the status).
+ClusterRole/mimic-controller|mimic.platform.io|mimicworkloads|get,list,watch|
+ClusterRole/mimic-controller|mimic.platform.io|mimicworkloads/status|patch|
+ClusterRole/mimic-controller|mimic.platform.io|mimicconfigs|get,list,watch|
+ClusterRole/mimic-controller|mimic.platform.io|mimicconfigs/status|patch|
+ClusterRole/mimic-controller|mimic.platform.io|mimicloadtests|get,list,watch|
+ClusterRole/mimic-controller|mimic.platform.io|mimicloadtests/status|patch|
+
+# Controller: the webhook configuration (patched for the CA bundle) and the token review of the mesh.
+ClusterRole/mimic-controller|admissionregistration.k8s.io|mutatingwebhookconfigurations|get,list,patch,watch|mimic-injector
+ClusterRole/mimic-controller|authentication.k8s.io|tokenreviews|create|
+
+# Controller: workloads, Services and EndpointSlices it reads (mesh, status).
+ClusterRole/mimic-controller|apps|deployments|get,list,watch|
+ClusterRole/mimic-controller|apps|deployments/status|get|
+ClusterRole/mimic-controller||services|get,list,watch|
+ClusterRole/mimic-controller|discovery.k8s.io|endpointslices|get,list,watch|
+
+# Controller: Gateway API (read HTTPRoutes and ReferenceGrants, patch the HTTPRoute status).
+ClusterRole/mimic-controller|gateway.networking.k8s.io|httproutes|get,list,watch|
+ClusterRole/mimic-controller|gateway.networking.k8s.io|httproutes/status|patch|
+ClusterRole/mimic-controller|gateway.networking.k8s.io|referencegrants|get,list,watch|
+
+# Controller: load tests (Jobs and NetworkPolicies).
+ClusterRole/mimic-controller|batch|jobs|create,delete,get,list,watch|
+ClusterRole/mimic-controller|networking.k8s.io|networkpolicies|create,delete|
+
+# Controller: its two TLS Secrets, by name, in the release namespace.
+Role/mimic-controller||secrets|get,update|mimic-tls-ca
+Role/mimic-controller||secrets|get,update|mimic-webhook-tls
+
+# Bundled monitoring: Prometheus discovers pods; Grafana reads the dashboard ConfigMaps.
+ClusterRole/mimic-prometheus||pods|list,watch|
+Role/mimic-prometheus||pods|list,watch|
+Role/mimic-grafana-dashboards||configmaps|get,list,watch|
