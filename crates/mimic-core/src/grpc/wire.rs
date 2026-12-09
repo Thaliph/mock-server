@@ -165,6 +165,8 @@ fn build(
         };
         fields.push(Field { number, value });
     }
+    // `scan` and this loop read the same bytes: the capacities above are exact.
+    debug_assert!(fields.len() == count && pending.len() == lens);
     // The indices are distinct: an unstable sort keeps wire order within a number, with no
     // scratch buffer.
     pending.sort_unstable_by_key(|&(number, at, _)| (number, at));
