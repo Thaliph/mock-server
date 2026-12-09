@@ -1634,7 +1634,55 @@ async fn first_bytes(
 
 #[cfg(test)]
 mod settings_tests {
-    use super::could_be_h2_settings;
+    use std::time::{Duration, Instant};
+
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::{Early, First, could_be_h2_settings, first_bytes};
+
+    /// A connected pair: `(the end the code reads, the other end)`.
+    async fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let far = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        (listener.accept().await.unwrap().0, far)
+    }
+
+    #[tokio::test]
+    async fn grp_72_a_shutdown_ends_the_wait_for_the_client_after_the_settings() {
+        // The destination wrote the header of its SETTINGS, the client wrote nothing, and the
+        // stall is far off: only the end of the grace can end the wait, at once.
+        let (mut client, _silent_client) = pair().await;
+        let (mut upstream, mut server) = pair().await;
+        server.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+        let (abort, aborted) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            first_bytes(&mut client, &mut upstream, Vec::new(), Duration::from_secs(30), async {
+                let _ = aborted.await;
+            })
+            .await
+        });
+        // The detection reads the SETTINGS header and waits for the client.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!task.is_finished(), "the wait ended before the shutdown");
+        let fired = Instant::now();
+        abort.send(()).unwrap();
+        let first = tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("the shutdown ends the wait at once")
+            .unwrap();
+        assert!(fired.elapsed() < Duration::from_millis(500));
+        match first {
+            First::Opaque {
+                to_upstream,
+                to_client,
+                early: Some(Early::Shutdown),
+            } => assert!(to_upstream.is_empty() && to_client.is_empty()),
+            _ => panic!("expected an opaque tunnel ended by the shutdown"),
+        }
+    }
 
     #[test]
     fn grp_37_only_the_header_of_a_settings_frame_is_one() {

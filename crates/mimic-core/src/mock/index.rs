@@ -416,6 +416,10 @@ impl Index {
         Index { authorities }
     }
 
+    pub fn invalid_trailers(&self) -> Vec<&str> {
+        Vec::new()
+    }
+
     pub fn endpoint_count(&self) -> usize {
         self.authorities.values().map(Vec::len).sum()
     }

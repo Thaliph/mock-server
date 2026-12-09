@@ -1789,4 +1789,5 @@ fn map_01_egress_set_as_format_1_strips_grpc_and_preserves_http() {
     assert_eq!(http_count, 1);
 }
 
+mod grp_edges;
 mod msx;

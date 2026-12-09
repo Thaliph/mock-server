@@ -1,4 +1,4 @@
-//! GRP-44 and GRP-45 (#464): a recorded server-streaming call is replayed over h2c with its
+//! GRP-44, GRP-45 and GRP-71 (#464): a recorded server-streaming call is replayed over h2c with its
 //! pace, and a client that cancels stops the replay. Every wait has a deadline.
 
 mod common;
@@ -44,6 +44,11 @@ fn unframed(body: &[u8]) -> String {
 
 /// A recorded call of five messages `{"1": n}` that arrived 100 ms apart, then the trailers.
 fn recorded() -> EgressSet {
+    recorded_after(1)
+}
+
+/// The same call, whose head took `head_ms` to arrive: the latency of the replay.
+fn recorded_after(head_ms: u64) -> EgressSet {
     let request = framed(r#"{"1":"watch"}"#);
     let mut body = Vec::new();
     let mut marks = Vec::new();
@@ -77,7 +82,7 @@ fn recorded() -> EgressSet {
             method: "POST",
             path: PATH,
             status: 200,
-            head_ms: 1,
+            head_ms,
             host: None,
             grpc: true,
             observation: Observation {
@@ -292,4 +297,22 @@ async fn grp_45_a_closed_connection_stops_the_replay() {
     task.abort();
     drop((body, sender));
     pending_is_zero_within(&rig, Duration::from_millis(900)).await;
+}
+
+#[tokio::test]
+async fn grp_71_the_pace_of_a_stream_counts_from_its_head_not_from_the_request() {
+    let _logs = common::capture_logs();
+    // The latency of about 400 ms comes first; the messages are 107 ms apart after the head.
+    // Counted from the request, the 2nd to the 5th message would be due before the head and
+    // would follow it at once.
+    let rig = rig(recorded_after(400), 100, 1024).await;
+    let mut sender = h2c(&rig).await;
+    let started = Instant::now();
+    let response = start(&mut sender).await;
+    assert!(started.elapsed() >= Duration::from_millis(300), "{:?}", started.elapsed());
+    let (at, data, _) = read_all(response).await;
+    assert_eq!(data.len(), 5);
+    for gap in gaps(&at) {
+        assert!((87..=127).contains(&gap), "{gap}");
+    }
 }

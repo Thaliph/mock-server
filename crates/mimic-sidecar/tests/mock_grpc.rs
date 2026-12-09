@@ -175,6 +175,17 @@ async fn grp_33_a_unary_call_gets_the_recorded_message_and_trailers() {
         unframed(&body),
         r#"{"1":"hello alice","2":"mimic-jwt","3":7}"#
     );
+    // The frame as it goes on the wire: the flag 0, the 4-byte length, then the payload.
+    assert_eq!(body[0], 0, "the flag of the frame");
+    assert_eq!(
+        usize::try_from(u32::from_be_bytes(body[1..5].try_into().unwrap())).unwrap(),
+        body.len() - 5,
+        "the length of the frame"
+    );
+    assert_eq!(
+        body.as_ref(),
+        framed(r#"{"1":"hello alice","2":"mimic-jwt","3":7}"#)
+    );
     let trailers = trailers.expect("trailers");
     assert_eq!(trailers["grpc-status"], "0");
     assert_eq!(trailers["x-neutral"], "v");
@@ -221,4 +232,46 @@ async fn grp_33_an_unrecorded_method_is_599() {
     assert_eq!(head.headers()["x-mimic-miss"], "1");
     assert!(body.is_empty());
     assert_eq!(rig.accepted.load(Ordering::SeqCst), 0);
+}
+
+/// A set whose answers hold a trailer that the transport cannot send, on two samples.
+fn with_invalid_trailer() -> EgressSet {
+    let mut report = Report::new(None);
+    let trailers = [("grpc-status", "0"), ("x-bad", "ab\ncd-secret-value")];
+    for who in ["alice", "bob"] {
+        record(
+            &mut report,
+            "/pkg.Greeter/Hello",
+            &format!(r#"{{"1":"{who}"}}"#),
+            Some(r#"{"1":"hello"}"#),
+            &[],
+            &trailers,
+        );
+    }
+    EgressSet::project(&report)
+}
+
+#[tokio::test]
+async fn grp_69_an_invalid_recorded_trailer_is_logged_once_by_name() {
+    let rig = rig(with_invalid_trailer(), 100, 1024).await;
+    let lines = rig.logs.messages("mock trailer invalid").await;
+    assert_eq!(lines.len(), 1, "{}", rig.logs.text());
+    assert_eq!(lines[0]["level"], "WARN");
+    assert_eq!(lines[0]["count"], 1);
+    assert_eq!(lines[0]["names"], serde_json::json!(["x-bad"]));
+    assert!(!rig.logs.text().contains("secret-value"));
+    // The call is still answered, with the trailers that the transport can send.
+    let mut sender = h2c(&rig).await;
+    let (head, _, trailers) = call(&mut sender, "/pkg.Greeter/Hello", framed(r#"{"1":"bob"}"#)).await;
+    assert_eq!(head.status(), 200);
+    let trailers = trailers.expect("trailers");
+    assert_eq!(trailers["grpc-status"], "0");
+    assert!(trailers.get("x-bad").is_none());
+    assert_eq!(rig.logs.messages("mock trailer invalid").await.len(), 1);
+}
+
+#[tokio::test]
+async fn grp_69_a_set_without_an_invalid_trailer_logs_nothing() {
+    let rig = rig(recorded(), 100, 1024).await;
+    assert!(rig.logs.messages("mock trailer invalid").await.is_empty());
 }
