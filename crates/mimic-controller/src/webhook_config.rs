@@ -305,6 +305,9 @@ mod tests {
                 ("memory", "1Gi", "128974848"),
                 ("memory", "129e6", "128974847"),
                 ("ephemeral-storage", "2Gi", "1G"),
+                // Quantities below 1n round up, as Kubernetes does.
+                ("cpu", "1.5n", "1n"),
+                ("cpu", "1e-50", "0"),
             ] {
                 let value = format!(
                     r#"{{"requests":{{"{key}":"{request}"}},"limits":{{"{key}":"{limit}"}}}}"#
@@ -319,6 +322,7 @@ mod tests {
                 r#"{"requests":{"memory":"128974848"},"limits":{"memory":"123Mi"}}"#,
                 r#"{"requests":{"cpu":"1000m","memory":"1Gi"},"limits":{"cpu":"1","memory":"1024Mi"}}"#,
                 r#"{"requests":{"cpu":"2"},"limits":{"memory":"1Mi"}}"#,
+                r#"{"requests":{"cpu":"0.5n"},"limits":{"cpu":"1n"}}"#,
             ] {
                 with_resources(var, value).unwrap_or_else(|e| panic!("{value}: {e}"));
             }
