@@ -188,3 +188,20 @@ fn grp_71_the_offsets_of_a_stream_stop_at_300_seconds_from_the_head() {
     );
     assert_eq!(latency::offsets(&[400_000, 1], 100), [300_000, 300_000]);
 }
+
+#[test]
+fn grp_70_a_mixed_case_request_content_type_still_records_the_trailers() {
+    // The recorder keeps the trailers of a gRPC call only (spec §6.4): the call is told by its
+    // request `content-type`, whatever its case.
+    let (index, response) = answer_of_call(call_with(
+        "Application/GRPC",
+        r#"{"1":"q"}"#,
+        &[],
+        &[("grpc-status", "5"), ("x-neutral", "v")],
+    ));
+    assert_eq!(
+        response.trailers,
+        pairs(&[("grpc-status", "5"), ("x-neutral", "v")])
+    );
+    assert!(index.invalid_trailers().is_empty());
+}

@@ -307,7 +307,7 @@ fn bin_values(redactor: &Redactor, list: &mut [(String, String)]) {
 fn grpc_call(headers: &[(String, String)]) -> bool {
     headers
         .iter()
-        .any(|(n, v)| n == "content-type" && v.starts_with("application/grpc"))
+        .any(|(n, v)| n == "content-type" && crate::grpc::record::is_grpc_content_type(v))
 }
 
 fn body(parsed: Option<Parsed>) -> Option<Body> {
