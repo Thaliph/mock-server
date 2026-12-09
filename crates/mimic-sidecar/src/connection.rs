@@ -108,6 +108,8 @@ pub(crate) async fn handle(
     };
     // Whether a passthrough entry makes this connection one of discovery's.
     let mut passthrough = false;
+    // When the first byte of a passthrough connection arrived: one stall from it (spec §8).
+    let mut first_byte = None;
     // The kind of an opaque connection that mock relays (spec §8 "Opaque TCP in mock").
     let mut relaying = None;
     if let Some(mock) = &mock {
@@ -116,10 +118,11 @@ pub(crate) async fn handle(
                 serve_mock(&shared, mock, dst, started, client, route, abort.as_mut()).await;
                 return;
             }
-            MockFirst::Passthrough(buf) => {
+            MockFirst::Passthrough(buf, first) => {
                 mock.connection("passthrough");
                 passthrough = true;
                 read = buf;
+                first_byte = Some(first);
             }
             MockFirst::Other(buf) => {
                 let kind = if buf.is_empty() {
@@ -162,7 +165,7 @@ pub(crate) async fn handle(
                                 .await;
                                 return;
                             }
-                            MockFirst::Passthrough(buf) => {
+                            MockFirst::Passthrough(buf, _) => {
                                 mock.connection("passthrough");
                                 passthrough = true;
                                 read = buf;
@@ -200,6 +203,7 @@ pub(crate) async fn handle(
         match mesh_first(
             &mut client,
             std::mem::take(&mut read),
+            first_byte,
             stall,
             abort.as_mut(),
         )
@@ -739,17 +743,20 @@ enum MeshFirst {
 /// Waits for the first bytes of the client without connecting: at most [`MESH_WAIT`] for the
 /// first byte (after that the byte relay connects and detects a server-first protocol), then the usual stall of an incomplete prefix, and for
 /// an HTTP/1 request until its head is whole. `buf` holds the bytes already read (§8 in mock):
-/// they come first, are not read again and not dropped, and the stall starts now.
+/// they come first, are not read again and not dropped, and the stall runs from `first`, when
+/// the first of them arrived.
 async fn mesh_first(
     client: &mut TcpStream,
     mut buf: Vec<u8>,
+    first: Option<Instant>,
     stall: Duration,
     abort: impl Future<Output = ()>,
 ) -> MeshFirst {
     let mut abort = pin!(abort);
     let silent = tokio::time::sleep(MESH_WAIT);
     let mut silent = pin!(silent);
-    let deadline = tokio::time::sleep(stall);
+    let start = first.map_or_else(tokio::time::Instant::now, tokio::time::Instant::from_std);
+    let deadline = tokio::time::sleep_until(start + stall);
     let mut deadline = pin!(deadline);
     loop {
         if !buf.is_empty() {
@@ -946,8 +953,8 @@ enum MockFirst {
     /// Served by the mock.
     Route(MockRoute),
     /// Handled as in discovery (`MIMIC_MOCK_PASSTHROUGH`): the bytes read, to detect again once
-    /// connected.
-    Passthrough(Vec<u8>),
+    /// connected, and when the first one arrived.
+    Passthrough(Vec<u8>, Instant),
     /// Anything else: the bytes read so far (possibly none), to detect again once connected.
     Other(Vec<u8>),
     /// The client closed, failed or was told to stop: nothing is dialled.
@@ -986,7 +993,7 @@ async fn mock_first(
                     return MockFirst::Gone;
                 }
                 if matches!(pick(mock, &detection, &buf, dst, false), Pick::Passthrough) {
-                    return MockFirst::Passthrough(buf);
+                    return MockFirst::Passthrough(buf, first.unwrap_or_else(Instant::now));
                 }
                 return MockFirst::Route(MockRoute::Http(
                     false,
@@ -1010,7 +1017,9 @@ async fn mock_first(
                     }
                     match pick(mock, &detection, &buf, dst, true) {
                         Pick::More => {}
-                        Pick::Passthrough => return MockFirst::Passthrough(buf),
+                        Pick::Passthrough => {
+                            return MockFirst::Passthrough(buf, first.unwrap_or_else(Instant::now));
+                        }
                         Pick::Mock => {
                             let at = first.unwrap_or_else(Instant::now);
                             return MockFirst::Route(MockRoute::at(detection, buf, at));
