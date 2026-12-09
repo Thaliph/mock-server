@@ -14,6 +14,9 @@ const DEFAULT_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIE
 const DEFAULT_API_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8444);
 const DEFAULT_RESOURCES: &str =
     r#"{"requests":{"cpu":"50m","memory":"64Mi"},"limits":{"memory":"128Mi"}}"#;
+/// `mimic-init` runs for tens of milliseconds and `iptables-restore` peaks near 12 MiB (INJ-25).
+const DEFAULT_INIT_RESOURCES: &str =
+    r#"{"requests":{"cpu":"10m","memory":"16Mi"},"limits":{"cpu":"100m","memory":"32Mi"}}"#;
 
 pub struct WebhookConfig {
     pub addr: SocketAddr,
@@ -29,11 +32,9 @@ pub struct WebhookConfig {
 
 impl WebhookConfig {
     pub fn from_env(env: &Env, version: &str) -> Result<WebhookConfig, ConfigError> {
-        let resources = env
-            .optional("MIMIC_INJECT_SIDECAR_RESOURCES")
-            .unwrap_or(DEFAULT_RESOURCES);
-        let sidecar_resources: ResourceRequirements = serde_json::from_str(resources)
-            .map_err(|e| ConfigError::invalid("MIMIC_INJECT_SIDECAR_RESOURCES", resources, e))?;
+        let sidecar_resources =
+            resources(env, "MIMIC_INJECT_SIDECAR_RESOURCES", DEFAULT_RESOURCES)?;
+        let init_resources = resources(env, "MIMIC_INJECT_INIT_RESOURCES", DEFAULT_INIT_RESOURCES)?;
         let sidecar_log = env.optional("MIMIC_INJECT_SIDECAR_LOG").unwrap_or("info");
         mimic_runtime::logging::filter(sidecar_log)
             .map_err(|e| ConfigError::invalid("MIMIC_INJECT_SIDECAR_LOG", sidecar_log, e))?;
@@ -55,6 +56,7 @@ impl WebhookConfig {
                 sidecar_image: env.required("MIMIC_INJECT_SIDECAR_IMAGE")?.to_string(),
                 init_image: env.required("MIMIC_INJECT_INIT_IMAGE")?.to_string(),
                 sidecar_resources,
+                init_resources,
                 sidecar_log: sidecar_log.to_string(),
                 controller_url,
                 load_enabled: env.parse_or("MIMIC_LOAD_MAX_RUNS", 0_u32)? > 0,
@@ -62,6 +64,12 @@ impl WebhookConfig {
             },
         })
     }
+}
+
+/// `resources` of an injected container from the JSON in `var`, else `default`.
+fn resources(env: &Env, var: &str, default: &str) -> Result<ResourceRequirements, ConfigError> {
+    let value = env.optional(var).unwrap_or(default);
+    serde_json::from_str(value).map_err(|e| ConfigError::invalid(var, value, e))
 }
 
 /// The `MIMIC_MESH*` variables the sidecars get (spec §7.1): the switch and the ages always, the
@@ -171,6 +179,39 @@ mod tests {
         assert_eq!(cfg.inject.version, "1.2.3");
         let limits = cfg.inject.sidecar_resources.limits.unwrap();
         assert_eq!(limits["memory"].0, "128Mi");
+    }
+
+    #[test]
+    fn inj_25_init_resources_default_valid_and_invalid() {
+        let init = |pairs: &[(&str, &str)]| WebhookConfig::from_env(&env(pairs), "1");
+        let default = init(&[]).unwrap().inject.init_resources;
+        assert_eq!(
+            serde_json::to_value(&default).unwrap(),
+            serde_json::json!({
+                "requests": {"cpu": "10m", "memory": "16Mi"},
+                "limits": {"cpu": "100m", "memory": "32Mi"}
+            })
+        );
+        let custom = r#"{"requests":{"cpu":"20m","memory":"24Mi"},"limits":{"memory":"48Mi"}}"#;
+        let cfg = init(&[("MIMIC_INJECT_INIT_RESOURCES", custom)]).unwrap();
+        assert_eq!(
+            serde_json::to_value(&cfg.inject.init_resources).unwrap(),
+            serde_json::from_str::<serde_json::Value>(custom).unwrap()
+        );
+        // The sidecar value is not touched by the init value.
+        assert_eq!(
+            cfg.inject.sidecar_resources.limits.unwrap()["memory"].0,
+            "128Mi"
+        );
+        for bad in ["{not json", r#"{"limits":"128Mi"}"#, "[]"] {
+            let err = init(&[("MIMIC_INJECT_INIT_RESOURCES", bad)])
+                .err()
+                .expect(bad);
+            assert!(
+                err.to_string().contains("MIMIC_INJECT_INIT_RESOURCES"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     #[test]

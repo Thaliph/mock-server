@@ -256,6 +256,8 @@ pub struct InjectConfig {
     pub sidecar_image: String,
     pub init_image: String,
     pub sidecar_resources: ResourceRequirements,
+    /// `resources` of `mimic-init` (spec §10.2, INJ-24).
+    pub init_resources: ResourceRequirements,
     /// `MIMIC_LOG` given to the sidecar.
     pub sidecar_log: String,
     /// `MIMIC_CONTROLLER_URL` given to the sidecar (spec §7.1).
@@ -311,6 +313,7 @@ pub fn patch(
         "name": INIT_NAME,
         "image": cfg.init_image,
         "env": [{"name": "MIMIC_EXCLUDE_INBOUND_PORTS", "value": literal(&exclusions)}],
+        "resources": serde_json::to_value(&cfg.init_resources)?,
         "securityContext": {
             "runAsUser": 0,
             "runAsNonRoot": false,
@@ -1033,6 +1036,11 @@ mod tests {
                 "limits": {"memory": "128Mi"}
             }))
             .unwrap(),
+            init_resources: serde_json::from_value(json!({
+                "requests": {"cpu": "10m", "memory": "16Mi"},
+                "limits": {"cpu": "100m", "memory": "32Mi"}
+            }))
+            .unwrap(),
             sidecar_log: "debug".into(),
             controller_url: "https://mimic.mimic-system.svc:8444".into(),
             load_enabled: false,
@@ -1362,6 +1370,30 @@ mod tests {
         );
         assert!(init.get("volumeMounts").is_none());
         assert!(init.get("restartPolicy").is_none());
+    }
+
+    #[test]
+    fn inj_24_init_container_resources_come_from_the_configuration() {
+        let doc = apply(&pod());
+        assert_eq!(
+            doc["spec"]["initContainers"][0]["resources"],
+            json!({
+                "requests": {"cpu": "10m", "memory": "16Mi"},
+                "limits": {"cpu": "100m", "memory": "32Mi"}
+            })
+        );
+        // The sidecar keeps its own value.
+        assert_eq!(
+            doc["spec"]["initContainers"][1]["resources"],
+            json!({"requests": {"cpu": "50m", "memory": "64Mi"}, "limits": {"memory": "128Mi"}})
+        );
+        let cfg = InjectConfig {
+            init_resources: ResourceRequirements::default(),
+            ..cfg()
+        };
+        let ops = patch(&pod(), "shop-api", &cfg, &wiring()).unwrap();
+        let doc = serde_json::to_value(&ops).unwrap();
+        assert_eq!(doc[0]["value"][0]["resources"], json!({}));
     }
 
     #[test]

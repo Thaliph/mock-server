@@ -73,6 +73,7 @@ Chart `deploy/helm/mimic` (`oci://ghcr.io/thaliph/charts/mimic` once a v2 releas
 | `inject.initImage.repository` | `ghcr.io/thaliph/mimic-init` | |
 | `inject.initImage.tag` / `.digest` | `""` / `""` | Tag defaults to the appVersion; digest wins. |
 | `inject.sidecarResources` | requests `50m` / `64Mi`; limit memory `128Mi` | Resources of `mimic-sidecar` in injected pods (JSON in `MIMIC_INJECT_SIDECAR_RESOURCES`). |
+| `inject.initResources` | requests `10m` / `16Mi`; limits `100m` / `32Mi` | Resources of `mimic-init` in injected pods (JSON in `MIMIC_INJECT_INIT_RESOURCES`). Namespaces with a LimitRange or ResourceQuota that requires requests and limits admit the pod. |
 | `inject.sidecarLogLevel` | `info` | `MIMIC_LOG` given to injected sidecars. |
 | `valkey.image.repository` / `.tag` / `.digest` | `ghcr.io/thaliph/mimic-valkey` / a date-and-commit tag / pinned index digest | Valkey 9.0 or later is required (hash field expiry). |
 | `valkey.existingSecret` | `""` | Secret with key `password`. Empty: the chart creates a random one, kept on upgrade and uninstall. |
@@ -132,6 +133,7 @@ sidecar's `MIMIC_DISCOVERY_*` tunables: their defaults apply.
 | `MIMIC_INJECT_SIDECAR_IMAGE` | required (chart) | Sidecar image in injected pods. |
 | `MIMIC_INJECT_INIT_IMAGE` | required (chart) | `mimic-init` image. |
 | `MIMIC_INJECT_SIDECAR_RESOURCES` | requests `50m`/`64Mi`, limit `128Mi` (JSON) | Sidecar resources. |
+| `MIMIC_INJECT_INIT_RESOURCES` | requests `10m`/`16Mi`, limits `100m`/`32Mi` (JSON) | `mimic-init` resources. An invalid value makes the controller exit `2`. |
 | `MIMIC_INJECT_SIDECAR_LOG` | `info` | `MIMIC_LOG` for sidecars. |
 | `MIMIC_TLS_CA_SECRET` | required (chart) | Secret holding the TLS seed. |
 | `MIMIC_SIDECAR_API_ADDR` | `0.0.0.0:8444` | Sidecar API HTTPS listener. |
