@@ -388,3 +388,44 @@ async fn map_03_asset_errors_log_once_per_streak_and_missing_and_unreadable_are_
     assert_eq!(pull_fmt(&s, 2, None).await.status, 200);
     assert_eq!(count("pinned mock asset missing"), 2);
 }
+
+#[tokio::test]
+async fn map_03_pinning_a_deployment_ends_its_unreadable_outbound_streak() {
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
+    let s = setup(Options::default());
+    push_report(&s, "pay", SESSION, 1, &live_report("/good")).await;
+    let report = s
+        .api
+        .store
+        .stored_report(&s.ns, "pay", crate::store::Half::Outbound)
+        .await
+        .expect("outbound")
+        .parse()
+        .expect("parses");
+    let json = EgressSet::project_as(&report, FORMAT).to_json().unwrap();
+    let good = sha256_hex(json.as_bytes());
+    assert_eq!(
+        s.api
+            .store
+            .pin_asset(&s.ns, "pay", &good, json.as_bytes(), 1000)
+            .await,
+        Ok(PinOutcome::Created)
+    );
+    super::egress::set_outbound(&s, "pay", "{\"version\":2,\"bogus\":1}").await;
+    super::egress::hdel_meta(&s, "pay", "outbound_digest").await;
+    let errors = || {
+        super::lines(&capture)
+            .into_iter()
+            .filter(|l| l["message"] == "stored report unreadable")
+            .count()
+    };
+
+    assert_eq!(pull_fmt(&s, 2, None).await.status, 500);
+    assert_eq!(errors(), 1);
+    // The pinned asset answers: the streak of the unreadable `:outbound` ends there.
+    workload_asset(&s, "mock", Some(&good));
+    assert_eq!(pull_fmt(&s, 2, None).await.status, 200);
+    workload_asset(&s, "mock", None);
+    assert_eq!(pull_fmt(&s, 2, None).await.status, 500);
+    assert_eq!(errors(), 2);
+}
