@@ -5675,9 +5675,10 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
     sends only a pinned asset that the current redaction of the source deployment leaves
     unchanged. The import gate applies the redaction of the target again. Treat an asset file as
     production data.
-  - A stored gRPC message keeps field numbers only (§6.2). So no name rule, built-in or from
-    `spec.discovery.redact`, reaches a field of a gRPC message in an asset. The export and import
-    checks do not find a value in such a field by its name. Only the value detectors find it.
+  - A stored gRPC message keeps field numbers only (§6.2, §6.4). So no name rule, built-in or
+    from `spec.discovery.redact`, reaches a field of a gRPC message, at capture, at the controller
+    redaction or in the export and import checks. Only the value detectors and the entropy rule
+    (§6.3) find a value in such a field.
   - A name added to the `spec.discovery.redact` of the target after an import never reaches the
     imported asset, as for a pin. To apply it, reset the data of the deployment (wiki
     `Operations.md` "Reset") and import a new file.
