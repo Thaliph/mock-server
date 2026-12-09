@@ -170,6 +170,9 @@ pub fn run_within(
     for (k, v) in env {
         command.env(k, v);
     }
+    // Its own process group, so that the deadline can kill the grandchildren too.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = command.spawn().expect("binary runs");
     // The pipes are read on threads, so that a full pipe cannot block the child.
     let stdout = read_all(child.stdout.take().expect("piped"));
@@ -180,18 +183,34 @@ pub fn run_within(
             break status;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_group(&mut child);
             panic!("process still running after {timeout:?}");
         }
         thread::sleep(Duration::from_millis(20));
     };
-    // A grandchild that keeps a pipe open must not hold the test past the deadline either.
-    let output = |rx: Receiver<String>| {
-        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .unwrap_or_else(|_| panic!("output still open after {timeout:?}"))
+    // A grandchild that keeps a pipe open must not hold the test past the deadline either; the
+    // pipes get a short minimum wait, so that a process that ends just before it is not failed.
+    let output_until = deadline.max(Instant::now() + Duration::from_millis(500));
+    let mut output = |rx: Receiver<String>| {
+        rx.recv_timeout(output_until.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|_| {
+                kill_group(&mut child);
+                panic!("output still open after {timeout:?}")
+            })
     };
     (status, output(stdout), output(stderr))
+}
+
+/// Kills `child` and, where the platform allows, its whole process group; reaps `child`.
+fn kill_group(child: &mut Child) {
+    // `kill(1)` instead of `libc::kill`: the crate has no `unsafe` and no `libc`.
+    #[cfg(unix)]
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{}", child.id())])
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Minimal HTTP/1.1 GET; returns the status code and the body.
