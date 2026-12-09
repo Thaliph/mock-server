@@ -109,3 +109,8 @@ monitoring:
 # Load tests stay off: they add a CRD and admission policies that a production cluster does not need unless it runs them.
 loadTest:
   enabled: false
+
+# Mock asset import stays off (#709, spec §10.2): production exports assets, a dev environment imports them.
+assets:
+  import:
+    enabled: false
