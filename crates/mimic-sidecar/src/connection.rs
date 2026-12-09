@@ -166,6 +166,8 @@ pub(crate) async fn handle(
                                 mock.connection("passthrough");
                                 passthrough = true;
                                 read = buf;
+                                // Silent for the 1 s of §8: the byte relay (spec §7.9).
+                                route = None;
                             }
                             MockFirst::Other(buf) => {
                                 refuse_opaque(&shared, mock, dst, started, "silent", buf.len());
@@ -185,13 +187,24 @@ pub(crate) async fn handle(
         }
     }
     // An in-scope Service is balanced per request when the client speaks cleartext HTTP (spec
-    // §7.9): what it sends first decides, so the original destination is not dialled yet.
-    let route = if mock.is_none() { route } else { None };
+    // §7.9): what it sends first decides, so the original destination is not dialled yet. In
+    // mock only a passthrough connection is, from the bytes read for §8 ("Passthrough
+    // connections in `mock`", #549).
+    let route = route.filter(|_| {
+        mock.is_none() || (passthrough && matches!(detect(&read), Detection::Http1 | Detection::H2))
+    });
     // Balanced per connection (spec §7.9 "L4 balancing"), and the §5 decision made on the way.
     let mut balanced = None;
     let mut decided = None;
     if let Some((mesh, backend)) = route {
-        match mesh_first(&mut client, stall, abort.as_mut()).await {
+        match mesh_first(
+            &mut client,
+            std::mem::take(&mut read),
+            stall,
+            abort.as_mut(),
+        )
+        .await
+        {
             MeshFirst::Http(h2, buf) => {
                 let routed = Routed {
                     mesh,
@@ -201,7 +214,16 @@ pub(crate) async fn handle(
                     tls: None,
                 };
                 let stream = Stream::plain_with_prefix(client, buf.clone());
-                serve_mesh(&shared, routed, stream, &buf, h2, abort.as_mut()).await;
+                serve_mesh(
+                    &shared,
+                    routed,
+                    stream,
+                    &buf,
+                    h2,
+                    passthrough,
+                    abort.as_mut(),
+                )
+                .await;
                 return;
             }
             MeshFirst::Relay(buf) => read = buf,
@@ -449,13 +471,14 @@ struct TlsRoute {
 }
 
 /// Serves a connection per request over the pods of its Service (spec §7.9); `client` starts
-/// with the bytes already read.
+/// with the bytes already read. `passthrough`: §8 decided it at the accept in mock.
 async fn serve_mesh(
     shared: &Arc<Shared>,
     routed: Routed,
     client: Stream,
     first: &[u8],
     h2: bool,
+    passthrough: bool,
     abort: Pin<&mut (impl Future<Output = ()> + Send)>,
 ) {
     let direction = Direction::Outbound;
@@ -490,11 +513,14 @@ async fn serve_mesh(
         if h2 { "h2" } else { "http1" },
         &conn.authority(false),
     );
-    // A passthrough destination is never mocked (spec §8), as on the byte relay.
+    // A passthrough destination is never mocked (spec §8), as on the byte relay: decided once,
+    // at the accept in mock, else at the first request.
     let detection = if h2 { Detection::H2 } else { Detection::Http1 };
     let mock = shared
         .mock()
-        .filter(|mock| !matches!(pick(mock, &detection, first, dst, false), Pick::Passthrough))
+        .filter(|mock| {
+            !passthrough && !matches!(pick(mock, &detection, first, dst, false), Pick::Passthrough)
+        })
         .cloned();
     let serving = Serving::new(
         mesh.clone(),
@@ -624,7 +650,7 @@ async fn serve_mesh_tls(
         ..routed
     };
     if alpn == Some(b"h2") {
-        serve_mesh(shared, routed, client, &[], true, abort.as_mut()).await;
+        serve_mesh(shared, routed, client, &[], true, false, abort.as_mut()).await;
         return;
     }
     // A client that agreed no ALPN may speak anything: what it sends first decides, and a
@@ -636,7 +662,7 @@ async fn serve_mesh_tls(
         Decrypted::Found(detected @ (Detection::Http1 | Detection::H2), buf) => {
             let h2 = detected == Detection::H2;
             let stream = client.with_prefix(buf.clone());
-            serve_mesh(shared, routed, stream, &buf, h2, abort.as_mut()).await;
+            serve_mesh(shared, routed, stream, &buf, h2, false, abort.as_mut()).await;
         }
         found => {
             // Not HTTP: one pod, over TLS verified as above, and the bytes relayed.
@@ -712,19 +738,35 @@ enum MeshFirst {
 
 /// Waits for the first bytes of the client without connecting: at most [`MESH_WAIT`] for the
 /// first byte (after that the byte relay connects and detects a server-first protocol), then the usual stall of an incomplete prefix, and for
-/// an HTTP/1 request until its head is whole.
+/// an HTTP/1 request until its head is whole. `buf` holds the bytes already read (§8 in mock):
+/// they come first, are not read again and not dropped, and the stall starts now.
 async fn mesh_first(
     client: &mut TcpStream,
+    mut buf: Vec<u8>,
     stall: Duration,
     abort: impl Future<Output = ()>,
 ) -> MeshFirst {
     let mut abort = pin!(abort);
-    let mut buf = Vec::new();
     let silent = tokio::time::sleep(MESH_WAIT);
     let mut silent = pin!(silent);
     let deadline = tokio::time::sleep(stall);
     let mut deadline = pin!(deadline);
     loop {
+        if !buf.is_empty() {
+            match detect(&buf) {
+                Detection::NeedMore => {}
+                Detection::H2 => return MeshFirst::Http(true, buf),
+                Detection::Http1 => match mesh::head_kind(&buf) {
+                    mesh::Head::Partial => {}
+                    mesh::Head::Relay => return MeshFirst::Relay(buf),
+                    mesh::Head::Routed => return MeshFirst::Http(false, buf),
+                },
+                _ => return MeshFirst::Other(buf),
+            }
+            if buf.len() >= DETECT_LIMIT {
+                return MeshFirst::Relay(buf);
+            }
+        }
         let mut chunk = [0u8; READ_CHUNK];
         let want = READ_CHUNK.min(DETECT_LIMIT.saturating_sub(buf.len()).max(1));
         tokio::select! {
@@ -736,19 +778,6 @@ async fn mesh_first(
                         deadline.as_mut().reset(tokio::time::Instant::now() + stall);
                     }
                     buf.extend_from_slice(&chunk[..n]);
-                    match detect(&buf) {
-                        Detection::NeedMore => {}
-                        Detection::H2 => return MeshFirst::Http(true, buf),
-                        Detection::Http1 => match mesh::head_kind(&buf) {
-                            mesh::Head::Partial => {}
-                            mesh::Head::Relay => return MeshFirst::Relay(buf),
-                            mesh::Head::Routed => return MeshFirst::Http(false, buf),
-                        },
-                        _ => return MeshFirst::Other(buf),
-                    }
-                    if buf.len() >= DETECT_LIMIT {
-                        return MeshFirst::Relay(buf);
-                    }
                 }
                 _ => return MeshFirst::Gone,
             },

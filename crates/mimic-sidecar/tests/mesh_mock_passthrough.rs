@@ -22,7 +22,6 @@ use mimic_core::Mode;
 use mimic_core::discovery::egress::EgressSet;
 use mimic_core::discovery::report::Report;
 use mimic_core::mock::TcpPolicy;
-use mimic_core::proxy::tls::Exclusions;
 use mimic_sidecar::discovery::{Discovery, DiscoveryConfig};
 use mimic_sidecar::mesh::MeshState;
 use mimic_sidecar::mode::Announced;
@@ -96,24 +95,51 @@ async fn h2c(addr: SocketAddr) -> H2 {
     sender
 }
 
-/// `GET /users/1` with the authority `users.test:8080`: the status, the header lines lower-cased,
-/// and the body.
-async fn h2_get(sender: &mut H2) -> (u16, String, Bytes) {
-    let request = Request::get(format!("http://{AUTHORITY}/users/1"))
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    let response = tokio::time::timeout(TIMEOUT, sender.send_request(request))
-        .await
-        .expect("answered in time")
-        .expect("an answer");
-    let status = response.status().as_u16();
-    let head: String = response
-        .headers()
-        .iter()
-        .map(|(n, v)| format!("{n}: {}\r\n", v.to_str().unwrap_or("")))
-        .collect();
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    (status, head, body)
+/// A client of one connection, HTTP/1 keep-alive or `h2c`.
+enum Client {
+    H1(H1Client),
+    H2(H2),
+}
+
+impl Client {
+    async fn connect(addr: SocketAddr, h2: bool) -> Client {
+        if h2 {
+            Client::H2(h2c(addr).await)
+        } else {
+            Client::H1(H1Client::connect(addr).await)
+        }
+    }
+
+    /// `GET path` with the authority `users.test:8080`: the status, the head lower-cased, and the
+    /// body.
+    async fn get(&mut self, path: &str) -> (u16, String, Vec<u8>) {
+        match self {
+            Client::H1(client) => {
+                client
+                    .send(format!("GET {path} HTTP/1.1\r\nHost: {AUTHORITY}\r\n\r\n").as_bytes())
+                    .await;
+                let (head, body) = client.read().await.expect("an answer");
+                (status(&head), lower(&head), body)
+            }
+            Client::H2(sender) => {
+                let request = Request::get(format!("http://{AUTHORITY}{path}"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+                let response = tokio::time::timeout(TIMEOUT, sender.send_request(request))
+                    .await
+                    .expect("answered in time")
+                    .expect("an answer");
+                let status = response.status().as_u16();
+                let head: String = response
+                    .headers()
+                    .iter()
+                    .map(|(n, v)| format!("{n}: {}\r\n", v.to_str().unwrap_or("")))
+                    .collect();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                (status, head, body.to_vec())
+            }
+        }
+    }
 }
 
 /// `shop/users` on two ports of the ClusterIP `127.0.0.1`: one with three HTTP/1 pods, one with
@@ -170,9 +196,16 @@ impl Users {
         .await
     }
 
-    /// The next connections go to `cluster`.
-    fn to(&self, cluster: SocketAddr) {
-        *self.dst.lock().unwrap() = cluster;
+    /// The fake ClusterIP and the pods of the HTTP/1 port, or of the `h2c` port; the next
+    /// connections go to that port.
+    fn to(&self, h2: bool) -> (&Pod, &[Pod], &'static str) {
+        let (cluster, pods, name) = if h2 {
+            (&self.h2, &self.h2_pods[..], "h2-")
+        } else {
+            (&self.h1, &self.h1_pods[..], "h1-")
+        };
+        *self.dst.lock().unwrap() = cluster.addr;
+        (cluster, pods, name)
     }
 
     fn pods_accepted(&self) -> usize {
@@ -186,13 +219,22 @@ impl Users {
     fn cluster_accepted(&self) -> usize {
         self.h1.counts.accepted() + self.h2.counts.accepted()
     }
+}
 
-    /// The last arrival of a request at a pod of `pods`.
-    fn last_arrival(pods: &[Pod]) -> Instant {
-        pods.iter()
-            .flat_map(|p| p.counts.arrivals())
-            .max()
-            .expect("a pod received a request")
+/// The last arrival of a request at a pod of `pods`.
+fn last_arrival(pods: &[Pod]) -> Instant {
+    pods.iter()
+        .flat_map(|p| p.counts.arrivals())
+        .max()
+        .expect("a pod received a request")
+}
+
+/// `h2c` carries no name: only an IP entry of the ClusterIP makes it passthrough (spec §8).
+fn passthrough_of(h2: bool) -> &'static str {
+    if h2 {
+        "users.test,127.0.0.1"
+    } else {
+        "users.test"
     }
 }
 
@@ -212,72 +254,57 @@ fn recorded(discovery: &Discovery, authority: &str, path: &str) -> bool {
 #[tokio::test]
 async fn msh_89_cleartext_http_accepted_in_mock_is_balanced_over_the_pods() {
     let _logs = capture_logs();
-    let users = Users::start().await;
-    let state = mesh_state(&[users.svc()], |_| {});
-    let discovery = discovery();
-    let rig = users
-        .sidecar(&state, Mode::Mock, |o| o.discovery = Some(discovery.tap()))
-        .await;
-    let mut client = H1Client::connect(rig.addr).await;
-    for n in 0..30 {
-        client.send(REQUEST).await;
-        let (head, body) = client.read().await.expect("an answer");
-        assert!(
-            head.starts_with("HTTP/1.1 200") && unmocked(&head) && body.starts_with(b"h1-"),
-            "request {n} reaches a pod: {head}"
-        );
-    }
-    for pod in &users.h1_pods {
-        assert!(pod.counts.requests() >= 1, "each pod receives a request");
-    }
-    // `h2c` carries no name: only an IP entry makes it passthrough.
-    rig.mock
-        .set_passthrough(Exclusions::parse("users.test,127.0.0.1").unwrap());
-    users.to(users.h2.addr);
-    let mut sender = h2c(rig.addr).await;
-    for n in 0..30 {
-        let (status, head, body) = h2_get(&mut sender).await;
-        assert!(
-            status == 200 && unmocked(&head) && body.starts_with(b"h2-"),
-            "stream {n} reaches a pod: {status} {head}"
-        );
-    }
-    assert_eq!(users.cluster_accepted(), 0, "the fake ClusterIP");
+    // One sidecar per passthrough list (it is set at the start): the counts add up.
+    let (mut passthrough, mut mesh_requests) = (0, 0.0);
+    for h2 in [false, true] {
+        let users = Users::start().await;
+        let state = mesh_state(&[users.svc()], |_| {});
+        let discovery = discovery();
+        let rig = users
+            .sidecar(&state, Mode::Mock, |o| {
+                o.discovery = Some(discovery.tap());
+                o.passthrough = passthrough_of(h2);
+            })
+            .await;
+        let (cluster, pods, name) = users.to(h2);
+        let mut client = Client::connect(rig.addr, h2).await;
+        for n in 0..30 {
+            let (status, head, body) = client.get("/users/1").await;
+            assert!(
+                status == 200 && unmocked(&head) && body.starts_with(name.as_bytes()),
+                "h2 {h2}, request {n} reaches a pod: {status} {head}"
+            );
+        }
+        if !h2 {
+            for pod in pods {
+                assert!(pod.counts.requests() >= 1, "each pod receives a request");
+            }
+        }
+        assert_eq!(users.cluster_accepted(), 0, "the fake ClusterIP");
 
-    let scrape = rig.metrics.encode();
-    assert_eq!(
-        rig.counter("mimic_mock_connections_total{decision=\"passthrough\"}"),
-        2
-    );
-    assert!(no_series(&scrape, "mimic_mock_requests_total"), "{scrape}");
-    assert_eq!(
-        metric(&scrape, "mimic_mesh_requests_total{", &[]),
-        60.0,
-        "{scrape}"
-    );
+        let scrape = rig.metrics.encode();
+        passthrough += rig.counter("mimic_mock_connections_total{decision=\"passthrough\"}");
+        mesh_requests += metric(&scrape, "mimic_mesh_requests_total{", &[]);
+        assert!(no_series(&scrape, "mimic_mock_requests_total"), "{scrape}");
 
-    let lines = rig.logs.access_exactly(60).await;
-    for (cluster, pods) in [(&users.h1, &users.h1_pods), (&users.h2, &users.h2_pods)] {
         let backend = format!("shop/users:{}", cluster.addr.port());
-        let of_port: Vec<_> = lines
-            .iter()
-            .filter(|l| l["dst"] == cluster.addr.to_string())
-            .collect();
-        assert_eq!(of_port.len(), 30, "the access lines of {backend}");
-        for entry in of_port {
+        for entry in rig.logs.access_exactly(30).await {
             assert_eq!(entry["backend"], backend.as_str(), "{entry}");
+            assert_eq!(entry["dst"], cluster.addr.to_string(), "{entry}");
             let upstream = entry["upstream"].as_str().unwrap_or_default();
             assert!(
                 pods.iter().any(|p| p.addr.to_string() == upstream),
                 "a pod address: {entry}"
             );
-            assert!(absent(entry, "mock"), "{entry}");
+            assert!(absent(&entry, "mock"), "{entry}");
         }
+        until("discovery records the exchanges", || {
+            recorded(&discovery, AUTHORITY, "/users")
+        })
+        .await;
     }
-    until("discovery records the exchanges", || {
-        recorded(&discovery, AUTHORITY, "/users")
-    })
-    .await;
+    assert_eq!(passthrough, 2);
+    assert_eq!(mesh_requests, 60.0);
 }
 
 /// The answer of the fake ClusterIP of MSH-92: it keeps the bytes it receives (MSH-51).
@@ -437,53 +464,42 @@ fn hello(sni: &str) -> Vec<u8> {
 #[tokio::test]
 async fn msh_93_a_passthrough_connection_accepted_in_mock_follows_the_mode_switches() {
     let _logs = capture_logs();
-    let users = Users::start().await;
-    let state = mesh_state(&[users.svc()], |_| {});
-    let discovery = discovery();
-    let rig = users
-        .sidecar(&state, Mode::Mock, |o| o.discovery = Some(discovery.tap()))
-        .await;
-    let mut client = H1Client::connect(rig.addr).await;
-    for (n, path, then) in [
-        (1, "/users/1", Some(Mode::Discovery)),
-        (2, "/orders/2", Some(Mode::Mock)),
-        (3, "/users/3", None),
-    ] {
-        client
-            .send(format!("GET {path} HTTP/1.1\r\nHost: {AUTHORITY}\r\n\r\n").as_bytes())
-            .await;
-        let (head, body) = client.read().await.expect("an answer");
-        assert!(
-            unmocked(&head) && body.starts_with(b"h1-"),
-            "request {n} reaches a pod: {head}"
-        );
-        if n == 2 {
-            until("discovery records request 2", || {
-                recorded(&discovery, AUTHORITY, "/orders")
+    for h2 in [false, true] {
+        let users = Users::start().await;
+        let state = mesh_state(&[users.svc()], |_| {});
+        let discovery = discovery();
+        let rig = users
+            .sidecar(&state, Mode::Mock, |o| {
+                o.discovery = Some(discovery.tap());
+                o.passthrough = passthrough_of(h2);
             })
             .await;
+        let (_, _, name) = users.to(h2);
+        let mut client = Client::connect(rig.addr, h2).await;
+        for (n, path, then) in [
+            (1, "/users/1", Some(Mode::Discovery)),
+            (2, "/orders/2", Some(Mode::Mock)),
+            (3, "/users/3", None),
+        ] {
+            let (status, head, body) = client.get(path).await;
+            assert!(
+                status == 200 && unmocked(&head) && body.starts_with(name.as_bytes()),
+                "h2 {h2}, request {n} reaches a pod: {status} {head}"
+            );
+            if n == 2 {
+                until("discovery records request 2", || {
+                    recorded(&discovery, AUTHORITY, "/orders")
+                })
+                .await;
+            }
+            if let Some(mode) = then {
+                switch(&rig, mode).await;
+            }
         }
-        if let Some(mode) = then {
-            switch(&rig, mode).await;
-        }
+        let scrape = rig.metrics.encode();
+        assert!(no_series(&scrape, "mimic_mock_requests_total"), "{scrape}");
+        assert_eq!(users.cluster_accepted(), 0);
     }
-    rig.mock
-        .set_passthrough(Exclusions::parse("users.test,127.0.0.1").unwrap());
-    users.to(users.h2.addr);
-    let mut sender = h2c(rig.addr).await;
-    for (n, then) in [(1, Some(Mode::Discovery)), (2, Some(Mode::Mock)), (3, None)] {
-        let (status, head, body) = h2_get(&mut sender).await;
-        assert!(
-            status == 200 && unmocked(&head) && body.starts_with(b"h2-"),
-            "stream {n} reaches a pod: {status} {head}"
-        );
-        if let Some(mode) = then {
-            switch(&rig, mode).await;
-        }
-    }
-    let scrape = rig.metrics.encode();
-    assert!(no_series(&scrape, "mimic_mock_requests_total"), "{scrape}");
-    assert_eq!(users.cluster_accepted(), 0);
 }
 
 const MIXED: &[u8] = b"GET /users/1 HTTP/1.1\r\nHost: users.test:8080\r\nX-Mixed-Case: yes\r\n\r\n";
@@ -756,36 +772,23 @@ fn faults(rig: &Rig, kind: &str) -> f64 {
     )
 }
 
-fn assert_aborted(head: &str) {
-    assert_eq!(status(head), 503, "{head}");
-    let head = lower(head);
-    assert_eq!(head.matches("x-mimic-error").count(), 1, "{head}");
-    assert!(head.contains("x-mimic-error: fault-injected"), "{head}");
-}
-
 #[tokio::test]
 async fn flt_33_cleartext_passthrough_connections_accepted_in_mock_are_faulted() {
     let _logs = capture_logs();
     let users = Users::start().await;
     let state = mesh_state(&[users.svc().faults(ABORT)], |_| {});
     let rig = users
-        .sidecar(&state, Mode::Mock, |o| {
-            o.passthrough = "users.test,127.0.0.1"
-        })
+        .sidecar(&state, Mode::Mock, |o| o.passthrough = passthrough_of(true))
         .await;
-    let mut client = H1Client::connect(rig.addr).await;
-    for _ in 0..3 {
-        client.send(REQUEST).await;
-        let (head, _) = client.read().await.expect("an answer");
-        assert_aborted(&head);
-    }
-    users.to(users.h2.addr);
-    let mut sender = h2c(rig.addr).await;
-    for _ in 0..3 {
-        let (status, head, _) = h2_get(&mut sender).await;
-        assert_eq!(status, 503, "{head}");
-        assert_eq!(head.matches("x-mimic-error").count(), 1, "{head}");
-        assert!(head.contains("x-mimic-error: fault-injected"), "{head}");
+    for h2 in [false, true] {
+        users.to(h2);
+        let mut client = Client::connect(rig.addr, h2).await;
+        for _ in 0..3 {
+            let (status, head, _) = client.get("/users/1").await;
+            assert_eq!(status, 503, "{head}");
+            assert_eq!(head.matches("x-mimic-error").count(), 1, "{head}");
+            assert!(head.contains("x-mimic-error: fault-injected"), "{head}");
+        }
     }
     assert_eq!(users.pods_accepted() + users.cluster_accepted(), 0);
     assert_eq!(faults(&rig, "abort"), 6.0);
@@ -795,32 +798,27 @@ async fn flt_33_cleartext_passthrough_connections_accepted_in_mock_are_faulted()
         view_services(&[users.svc().faults(&delay(100, 200))]),
         "\"1-b\"",
     );
-    users.to(users.h1.addr);
-    let mut client = H1Client::connect(rig.addr).await;
-    for _ in 0..3 {
-        let sent = Instant::now();
-        client.send(REQUEST).await;
-        let (head, _) = client.read().await.expect("an answer");
-        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-        let waited = Users::last_arrival(&users.h1_pods) - sent;
-        assert!(waited >= Duration::from_millis(200), "{waited:?}");
-    }
-    users.to(users.h2.addr);
-    let mut sender = h2c(rig.addr).await;
-    for _ in 0..3 {
-        let sent = Instant::now();
-        let (status, head, _) = h2_get(&mut sender).await;
-        assert_eq!(status, 200, "{head}");
-        let waited = Users::last_arrival(&users.h2_pods) - sent;
-        assert!(waited >= Duration::from_millis(200), "{waited:?}");
+    for h2 in [false, true] {
+        let (_, pods, _) = users.to(h2);
+        let mut client = Client::connect(rig.addr, h2).await;
+        for _ in 0..3 {
+            let sent = Instant::now();
+            let (status, head, _) = client.get("/users/1").await;
+            assert_eq!(status, 200, "{head}");
+            let waited = last_arrival(pods) - sent;
+            assert!(waited >= Duration::from_millis(200), "{waited:?}");
+        }
     }
     assert_eq!(users.cluster_accepted(), 0);
+}
 
-    // A connection that does not match passthrough is mocked, not faulted.
-    let counted = metric(&rig.metrics.encode(), "mimic_mesh_faults_total{", &[]);
-    rig.mock
-        .set_passthrough(Exclusions::parse("users.test").unwrap());
-    users.to(users.h1.addr);
+#[tokio::test]
+async fn flt_33_a_connection_that_does_not_match_passthrough_is_mocked_not_faulted() {
+    let _logs = capture_logs();
+    let users = Users::start().await;
+    let state = mesh_state(&[users.svc().faults(ABORT)], |_| {});
+    let rig = users.sidecar(&state, Mode::Mock, |_| {}).await;
+    users.to(false);
     let mut client = H1Client::connect(rig.addr).await;
     client
         .send(b"GET /users/1 HTTP/1.1\r\nHost: other.test:8080\r\n\r\n")
@@ -828,8 +826,6 @@ async fn flt_33_cleartext_passthrough_connections_accepted_in_mock_are_faulted()
     let (head, _) = client.read().await.expect("an answer");
     assert_eq!(status(&head), 599, "{head}");
     assert!(lower(&head).contains("x-mimic-miss: 1"), "{head}");
-    assert_eq!(
-        metric(&rig.metrics.encode(), "mimic_mesh_faults_total{", &[]),
-        counted
-    );
+    assert!(no_series(&rig.metrics.encode(), "mimic_mesh_faults_total"));
+    assert_eq!(users.pods_accepted() + users.cluster_accepted(), 0);
 }
