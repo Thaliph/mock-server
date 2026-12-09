@@ -313,6 +313,7 @@ pub fn patch(
         "name": INIT_NAME,
         "image": cfg.init_image,
         "env": [{"name": "MIMIC_EXCLUDE_INBOUND_PORTS", "value": literal(&exclusions)}],
+        "resources": serde_json::to_value(&cfg.init_resources)?,
         "securityContext": {
             "runAsUser": 0,
             "runAsNonRoot": false,

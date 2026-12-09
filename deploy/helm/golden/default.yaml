@@ -1086,6 +1086,8 @@ spec:
               value: "ghcr.io/thaliph/mimic-init:0.2.0-alpha.3"
             - name: MIMIC_INJECT_SIDECAR_RESOURCES
               value: "{\"limits\":{\"memory\":\"128Mi\"},\"requests\":{\"cpu\":\"50m\",\"memory\":\"64Mi\"}}"
+            - name: MIMIC_INJECT_INIT_RESOURCES
+              value: "{\"limits\":{\"cpu\":\"100m\",\"memory\":\"32Mi\"},\"requests\":{\"cpu\":\"10m\",\"memory\":\"16Mi\"}}"
             - name: MIMIC_INJECT_SIDECAR_LOG
               value: "info"
           ports:
