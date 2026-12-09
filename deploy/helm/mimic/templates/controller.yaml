@@ -131,6 +131,8 @@ spec:
               value: {{ include "mimic.initImage" . | quote }}
             - name: MIMIC_INJECT_SIDECAR_RESOURCES
               value: {{ toJson .Values.inject.sidecarResources | quote }}
+            - name: MIMIC_INJECT_INIT_RESOURCES
+              value: {{ toJson .Values.inject.initResources | quote }}
             - name: MIMIC_INJECT_SIDECAR_LOG
               value: {{ .Values.inject.sidecarLogLevel | quote }}
           ports:

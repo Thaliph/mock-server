@@ -497,6 +497,7 @@ pub(crate) mod tests {
                 sidecar_image: "mimic-sidecar:test".into(),
                 init_image: "mimic-init:test".into(),
                 sidecar_resources: ResourceRequirements::default(),
+                init_resources: ResourceRequirements::default(),
                 sidecar_log: "info".into(),
                 controller_url: "https://mimic.mimic-system.svc:8444".into(),
                 load_enabled: false,

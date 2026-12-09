@@ -19,6 +19,10 @@ inject:
   sidecarResources:
     requests: {cpu: 50m, memory: 64Mi}
     limits: {cpu: "1", memory: 128Mi}
+  # Resources of the injected mimic-init: requests and limits on every container of the pod (CHT-03).
+  initResources:
+    requests: {cpu: 10m, memory: 16Mi}
+    limits: {cpu: 100m, memory: 32Mi}
   sidecarLogLevel: info
 
 controller:
