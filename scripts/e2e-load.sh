@@ -99,6 +99,43 @@ image_digest() {
   printf '%s\n' "$digest"
 }
 
+# front_evidence: on a failed front check, name, phase, deletionTimestamp and the MIMIC_LOAD_* env of the sidecar of each front
+# pod, and the controller log lines (every replica) that name the pod. Only MIMIC_LOAD_* names and values; each call is bounded.
+front_evidence() {
+  local p c
+  {
+    echo "-- evidence: pods of front (name phase deletionTimestamp sidecar MIMIC_LOAD_* env)"
+    timeout 20 kubectl -n mck-19 get pods -l app=front -o json 2>&1 | jq -r '.items[] | [.metadata.name, .status.phase, (.metadata.deletionTimestamp // "-"),
+      ([.spec.initContainers[]?, .spec.containers[]? | select(.name == "mimic-sidecar") | .env[]? | select(.name | startswith("MIMIC_LOAD_")) | "\(.name)=\(.value)"] | join(",") | if . == "" then "none" else . end)] | join(" ")' 2>&1
+    echo "-- evidence: controller pods"
+    timeout 20 kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o wide 2>&1
+    for p in $(timeout 20 kubectl -n mck-19 get pods -l app=front -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+      echo "-- evidence: controller log lines naming $p"
+      for c in $(timeout 20 kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+        timeout 30 kubectl -n "$NS" logs "$c" --tail=-1 2>&1 | grep -F -- "$p" | tail -5 | sed "s|^|$c: |"
+      done
+    done
+  } >&2 || true
+}
+# run_evidence <ns> <run> <Job> <dir>: on a failed run, its Job's conditions and the last 50 log lines of its pods (live, else the
+# snapshots of <dir>). Each call is bounded.
+run_evidence() {
+  local ns=$1 job=$3 dir=$4 p f
+  {
+    echo "-- evidence: Job $job conditions"
+    timeout 20 kubectl -n "$ns" get job "$job" -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}' 2>&1
+    for p in $(timeout 20 kubectl -n "$ns" get pods -l "job-name=$job" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+      echo "-- evidence: last 50 lines of $p"
+      timeout 30 kubectl -n "$ns" logs "$p" --all-containers --tail=50 2>&1
+    done
+    for f in "$dir"/*.log; do
+      [[ -e $f ]] || continue
+      echo "-- evidence: last 50 lines of the snapshot $(basename "$f")"
+      tail -n 50 "$f"
+    done
+  } >&2 || true
+}
+
 # --- --suite: LDT-16 and LDT-19 (E), spec §12.12 -----------------------------------------------------------
 # scripts/e2e.sh calls this after its F10 section, before that section removes its namespaces. There mck-19 holds front
 # (in discovery, 3 pods, injected), disc-22 users (discovery) and mck-19-provider. The run below switches front to mock
@@ -526,19 +563,17 @@ suite_main() {
     [[ -n $pod_ips && $pod_ips == "$ep_ips" ]]
   }
   wait_for 60 controller_endpoints_settled || fail "ldt_16: controller endpoints did not settle after loadTest.enabled upgrade"
-  # Let kube-proxy drop terminating controller pod IPs before restarting front.
-  sleep 2
   # The webhook sets MIMIC_LOAD_ENABLED on the sidecars it injects while load testing is on (§10.3): the pods of front
   # were injected before, so they are restarted to get it (§10.3: a pod injected before keeps its env).
   kubectl -n mck-19 rollout restart deploy/front >/dev/null
   kubectl -n mck-19 rollout status deploy/front --timeout=3m >/dev/null || fail "ldt_16: front did not roll out after enabling load tests"
-  # The old pods may still be listed right after the rollout: wait until every pod of front has the variable.
+  # Terminating pods are not the rollout's: every other pod of front must have the variable.
   front_load_enabled() {
     local envs
-    envs=$(kubectl -n mck-19 get pods -l app=front -o json | jq -r '[.items[] | [.spec.initContainers[]? | select(.name == "mimic-sidecar") | .env[]? | select(.name == "MIMIC_LOAD_ENABLED") | .value][0] // "none"] | join(" ")') || return 1
+    envs=$(kubectl -n mck-19 get pods -l app=front -o json | jq -r '[.items[] | select(.metadata.deletionTimestamp == null) | [.spec.initContainers[]? | select(.name == "mimic-sidecar") | .env[]? | select(.name == "MIMIC_LOAD_ENABLED") | .value][0] // "none"] | join(" ")') || return 1
     [[ -n $envs && $envs != *none* ]]
   }
-  wait_for 120 front_load_enabled || fail "ldt_16: the pods of front have no MIMIC_LOAD_ENABLED=1 120 s after the restart"
+  wait_for 120 front_load_enabled || { front_evidence; fail "ldt_16: the pods of front have no MIMIC_LOAD_ENABLED=1 120 s after the restart"; }
 
   # The Secret of the credentials: a canary, held by the Secret and by the generator's requests only.
   canary="ldt16-$(openssl rand -hex 16)"
@@ -651,7 +686,7 @@ suite_main() {
   [[ $users1 == "$users0" && $prov1 == "$prov0" ]] || fail "ldt_16: users or the provider logged calls before the switch of run B"
   kubectl -n mck-19 patch mimicworkload front --type merge -p '{"spec":{"mode":"discovery"}}' >/dev/null
   wait_run_logged mck-19 ldt16-b "$job_b" 'Aborted/ModeLeft' 150 "$WORK/gen-b" \
-    || fail "ldt_16: run B ended $(run_status mck-19 ldt16-b), not Aborted/ModeLeft"
+    || { run_evidence mck-19 ldt16-b "$job_b" "$WORK/gen-b"; fail "ldt_16: run B ended $(run_status mck-19 ldt16-b), not Aborted/ModeLeft"; }
   check_run_logs "$WORK/gen-b" ldt16-b
   wait_for 10 absent job "$job_b" -n mck-19 || fail "ldt_16: the Job of run B is still there 10 s after it ended"
   wait_for 10 absent networkpolicy "$job_b" -n mck-19 || fail "ldt_16: the NetworkPolicy of run B is still there 10 s after it ended"
