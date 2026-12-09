@@ -165,3 +165,68 @@ async fn map_02_pin_keeps_a_member_that_another_replica_pinned_again_during_the_
     assert!(members.contains(&d1), "a live pinned asset left `:assets`");
     assert!(members.contains(&d2));
 }
+
+#[tokio::test]
+async fn map_04_sync_assets_keeps_a_member_that_another_replica_pinned_again_during_the_pass() {
+    let (store, _) = replica(None, config(Duration::from_secs(3600)));
+    let (ns, dep) = (unique("map04r"), "pay");
+    let k = keys(&ns, dep).expect("valid keys");
+    let (d1, b1) = sample_set_bytes("one");
+
+    // `d1` is a member of `:assets` whose key expired: the pass finds it.
+    assert_eq!(
+        store.pin_asset(&ns, dep, &d1, &b1, 1000).await,
+        Ok(PinOutcome::Created)
+    );
+    let mut c = conn(None).await;
+    let _: i64 = cmd(&mut c, &["DEL", &k.asset(&d1)]).await;
+
+    // Another replica pins `d1` again while the pass runs, before it removes members.
+    let (key, bytes) = (k.asset(&d1), b1.clone());
+    store.intrude_once(Box::pin(async move {
+        let mut c = conn(None).await;
+        let _: () = cmd(&mut c, &["SET", &key, &String::from_utf8(bytes).unwrap()]).await;
+    }));
+    store
+        .sync_assets(&ns, dep, Some(&d1))
+        .await
+        .expect("the pass runs");
+
+    let members: Vec<String> = cmd(&mut c, &["ZRANGE", &k.assets, "0", "-1"]).await;
+    assert_eq!(
+        members,
+        vec![d1.clone()],
+        "a live pinned asset left `:assets`"
+    );
+    let pttl: i64 = cmd(&mut c, &["PTTL", &k.asset(&d1)]).await;
+    assert!(
+        pttl > 0 && pttl <= 3_600_000,
+        "the pass slides the expiry: {pttl}"
+    );
+}
+
+#[tokio::test]
+async fn map_04_sync_assets_removes_expired_and_invalid_members_only() {
+    let (store, _) = replica(None, config(Duration::from_secs(3600)));
+    let (ns, dep) = (unique("map04e"), "pay");
+    let k = keys(&ns, dep).expect("valid keys");
+    let (d1, b1) = sample_set_bytes("one");
+    let (d2, b2) = sample_set_bytes("two");
+    for (d, b) in [(&d1, &b1), (&d2, &b2)] {
+        assert_eq!(
+            store.pin_asset(&ns, dep, d, b, 1000).await,
+            Ok(PinOutcome::Created)
+        );
+    }
+    let mut c = conn(None).await;
+    let _: i64 = cmd(&mut c, &["DEL", &k.asset(&d2)]).await;
+    let _: i64 = cmd(&mut c, &["ZADD", &k.assets, "1", "not-a-digest"]).await;
+
+    store
+        .sync_assets(&ns, dep, Some(&d1))
+        .await
+        .expect("the pass runs");
+
+    let members: Vec<String> = cmd(&mut c, &["ZRANGE", &k.assets, "0", "-1"]).await;
+    assert_eq!(members, vec![d1]);
+}

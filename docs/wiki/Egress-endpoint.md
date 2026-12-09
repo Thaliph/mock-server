@@ -100,7 +100,8 @@ sidecars' `MIMIC_EGRESS_MAX_BYTES` together, and the injected memory limit.
 refused. `429`: the source is rate limited (`MIMIC_SIDECAR_API_RATE`).
 
 **Controller ERROR `stored report unreadable` (`key` `outbound`) and pulls get `500`.** The stored outbound part
-fails the structural check; it is never overwritten. See [Troubleshooting](Troubleshooting#no-data).
+fails the structural check; it is never overwritten. The ERROR is written once for each failure streak of
+a deployment, and a `200` answer ends the streak. See [Troubleshooting](Troubleshooting#no-data).
 
 ## Checking it
 
