@@ -145,7 +145,8 @@ jobs:
     needs: [changes, lint]
     if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_test == 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Measured on main 2026-12-08/09 with a warm cache: 14-19 min (about 4 min compile, 10 min tests); cold about 9 + 10 (#560).
+    timeout-minutes: 30
     permissions:
       contents: read
     env:
