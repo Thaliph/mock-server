@@ -811,7 +811,11 @@ sidecar=$(jq -r '.[] | select(.kind == "Deployment" and .metadata.name == "mimic
   | select(.name == "MIMIC_INJECT_SIDECAR_RESOURCES") | .value' <<<"$docs")
 jq -e '.requests.cpu and .requests.memory and .limits.cpu and .limits.memory' <<<"$sidecar" >/dev/null \
   || fail "cht_03: MIMIC_INJECT_SIDECAR_RESOURCES lacks requests or limits: $sidecar"
-echo "cht_03: every container has requests and a memory limit; the controller, Valkey, exporter and sidecar have a cpu limit"
+init=$(jq -r '.[] | select(.kind == "Deployment" and .metadata.name == "mimic-controller") | .spec.template.spec.containers[0].env[]
+  | select(.name == "MIMIC_INJECT_INIT_RESOURCES") | .value' <<<"$docs")
+jq -e '.requests.cpu and .requests.memory and .limits.cpu and .limits.memory' <<<"$init" >/dev/null \
+  || fail "cht_03: MIMIC_INJECT_INIT_RESOURCES lacks requests or limits: $init"
+echo "cht_03: every container has requests and a memory limit; the controller, Valkey, exporter, sidecar and mimic-init have a cpu limit"
 
 # CHT-04: every image of the render and the two MIMIC_INJECT_* images is repository@sha256:<64 hex>, and the overlay pins both.
 digest_re='^sha256:[0-9a-f]{64}$'

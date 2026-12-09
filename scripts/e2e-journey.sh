@@ -92,20 +92,6 @@ wait_client_200() {
   return 1
 }
 
-wait_webhook_ready() {
-  local end=$((SECONDS + 60)) ca ready
-  while (( SECONDS < end )); do
-    ca=$(kubectl get mutatingwebhookconfiguration "$RELEASE-injector" -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null || true)
-    ready=$(kubectl -n "$NS" get endpointslices -l "kubernetes.io/service-name=$RELEASE-controller" -o json 2>/dev/null \
-      | jq -r '[.items[].endpoints[]? | select(.conditions.ready == true)] | length' 2>/dev/null || echo 0)
-    if [[ -n $ca && ${ready:-0} -ge 1 ]]; then
-      return 0
-    fi
-    sleep 2
-  done
-  return 1
-}
-
 client_put() {
   local path=$1 canary=$2
   kubectl -n jrn-client exec deploy/client -- python3 -c '
@@ -133,20 +119,6 @@ wait_client_200() {
   return 1
 }
 
-wait_webhook_ready() {
-  local end=$((SECONDS + 60)) ca ready
-  while (( SECONDS < end )); do
-    ca=$(kubectl get mutatingwebhookconfiguration "$RELEASE-injector" -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null || true)
-    ready=$(kubectl -n "$NS" get endpointslices -l "kubernetes.io/service-name=$RELEASE-controller" -o json 2>/dev/null \
-      | jq -r '[.items[].endpoints[]? | select(.conditions.ready == true)] | length' 2>/dev/null || echo 0)
-    if [[ -n $ca && ${ready:-0} -ge 1 ]]; then
-      return 0
-    fi
-    sleep 2
-  done
-  return 1
-}
-
 TOTAL_T0=$SECONDS
 K8S_VER=""
 CANARY="jrn-$(openssl rand -hex 16)"
@@ -163,7 +135,6 @@ jrn_01() {
   kubectl label --overwrite namespace "$NS" \
     pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/warn=restricted >/dev/null
   e2e_helm_install "$RELEASE" "$NS" "$IMAGE" "$INIT_IMAGE"
-  wait_webhook_ready || fail "jrn_01: webhook caBundle or controller EndpointSlice not ready"
 
   e2e_ca_init "$WORK" e2e-ca
   e2e_issue_cert "$WORK" provider e2e-ca provider.jrn-upstream.svc
@@ -177,6 +148,7 @@ jrn_01() {
   done
   kubectl label --overwrite namespace jrn-app \
     mimic.platform.io/inject=selected pod-security.kubernetes.io/enforce=privileged >/dev/null
+  wait_webhook_ready jrn-app || fail "jrn_01: the injection webhook is not ready for jrn-app"
 
   kubectl -n jrn-app create configmap apps-code --from-file=service.py=scripts/e2e/apps/service.py \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
@@ -522,7 +494,7 @@ jrn_05() {
   e2e_helm_install "$RELEASE" "$NS" "$IMAGE" "$INIT_IMAGE" \
     --set loadTest.enabled=true --set image.digest="$digest"
   kubectl -n "$NS" rollout status deploy/"$RELEASE"-controller --timeout=3m >/dev/null
-  wait_webhook_ready || fail "jrn_05: controller EndpointSlice not ready after loadTest upgrade"
+  wait_webhook_ready jrn-app || fail "jrn_05: the injection webhook is not ready for jrn-app after the loadTest upgrade"
   sleep 2
   kubectl -n jrn-app rollout restart deploy/front >/dev/null
   kubectl -n jrn-app rollout status deploy/front --timeout=3m >/dev/null || fail "jrn_05: front did not roll out after enabling loadTest"
