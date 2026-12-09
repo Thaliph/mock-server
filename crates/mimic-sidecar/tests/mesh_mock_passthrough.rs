@@ -254,8 +254,8 @@ fn recorded(discovery: &Discovery, authority: &str, path: &str) -> bool {
 #[tokio::test]
 async fn msh_89_cleartext_http_accepted_in_mock_is_balanced_over_the_pods() {
     let _logs = capture_logs();
-    // One sidecar per passthrough list (it is set at the start): the counts add up.
-    let (mut passthrough, mut mesh_requests) = (0, 0.0);
+    // One sidecar per passthrough list (it is set at the start): 1 + 1 connections and 30 + 30
+    // requests.
     for h2 in [false, true] {
         let users = Users::start().await;
         let state = mesh_state(&[users.svc()], |_| {});
@@ -283,8 +283,11 @@ async fn msh_89_cleartext_http_accepted_in_mock_is_balanced_over_the_pods() {
         assert_eq!(users.cluster_accepted(), 0, "the fake ClusterIP");
 
         let scrape = rig.metrics.encode();
-        passthrough += rig.counter("mimic_mock_connections_total{decision=\"passthrough\"}");
-        mesh_requests += metric(&scrape, "mimic_mesh_requests_total{", &[]);
+        assert_eq!(
+            rig.counter("mimic_mock_connections_total{decision=\"passthrough\"}"),
+            1
+        );
+        assert_eq!(metric(&scrape, "mimic_mesh_requests_total{", &[]), 30.0);
         assert!(no_series(&scrape, "mimic_mock_requests_total"), "{scrape}");
 
         let backend = format!("shop/users:{}", cluster.addr.port());
@@ -303,8 +306,6 @@ async fn msh_89_cleartext_http_accepted_in_mock_is_balanced_over_the_pods() {
         })
         .await;
     }
-    assert_eq!(passthrough, 2);
-    assert_eq!(mesh_requests, 60.0);
 }
 
 /// The answer of the fake ClusterIP of MSH-92: it keeps the bytes it receives (MSH-51).
@@ -572,6 +573,85 @@ async fn msh_93_an_h2c_preface_and_its_first_headers_in_two_reads_reach_a_pod() 
     }
     assert_eq!(pod.counts.requests(), 1);
     assert_eq!(cluster.counts.accepted(), 0);
+}
+
+/// Waits until `cluster` accepts a connection, and returns the time from `since`.
+async fn decided(cluster: &RawPod, since: Instant) -> Duration {
+    until("the ClusterIP accepts the connection", || {
+        cluster.counts.accepted() == 1
+    })
+    .await;
+    since.elapsed()
+}
+
+#[tokio::test]
+async fn msh_93_a_partial_head_in_mock_waits_one_stall_from_its_first_byte() {
+    let _logs = capture_logs();
+    let stall = Duration::from_secs(1);
+    // The IP entry decides once the request line is whole, 0.8 s after the first byte; the name
+    // entry decides at the stall, from a head that holds its `Host` line.
+    let pieces: [(&str, &[&[u8]]); 2] = [
+        ("users.test,127.0.0.1", &[b"G", b"ET /users/1 HTTP/1.1\r\n"]),
+        (
+            "users.test",
+            &[b"GET /users/1 HTTP/1.1\r\nHost: users.test:8080\r\n"],
+        ),
+    ];
+    for (passthrough, pieces) in pieces {
+        let (pod, cluster) = (Pod::http1("pod", 0).await, RawPod::start(canned).await);
+        let svc = Svc::new("shop/users", "127.0.0.1", cluster.addr.port(), &[pod.addr]);
+        let state = mesh_state(&[svc], |_| {});
+        let rig = sidecar(&state, cluster.addr, Mode::Mock, |o| {
+            o.passthrough = passthrough;
+            o.stall = Some(stall);
+        })
+        .await;
+        let mut client = TcpStream::connect(rig.addr).await.unwrap();
+        let first = Instant::now();
+        for (n, piece) in pieces.iter().enumerate() {
+            if n > 0 {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+            }
+            client.write_all(piece).await.unwrap();
+        }
+        // The rest of the head never comes: the byte relay takes the partial head at the stall
+        // after the first byte, not one stall after the decision of §8.
+        let waited = decided(&cluster, first).await;
+        assert!(
+            waited >= stall && waited < stall + Duration::from_millis(600),
+            "{passthrough}: decided after {waited:?}"
+        );
+        assert_eq!(pod.counts.accepted(), 0, "{passthrough}: no pod");
+    }
+}
+
+/// Until #549 step 3 (MSH-90, MSH-91), TLS that §5 passes through and opaque TCP keep the byte
+/// relay in `mock`, also as passthrough connections. Step 3 changes this test.
+#[tokio::test]
+async fn msh_91_until_step_3_tls_passed_through_and_opaque_tcp_keep_the_byte_relay_in_mock() {
+    let _logs = capture_logs();
+    let hello = hello("users.test");
+    let opaque: &[u8] = b"QZ7-opaque-payload\n";
+    for (passthrough, first) in [("users.test", &hello[..]), ("users.test,127.0.0.1", opaque)] {
+        let (pod, cluster) = (RawPod::start(canned).await, RawPod::start(canned).await);
+        let svc = Svc::new("shop/users", "127.0.0.1", cluster.addr.port(), &[pod.addr]);
+        let state = mesh_state(&[svc], |_| {});
+        let rig = sidecar(&state, cluster.addr, Mode::Mock, |o| {
+            o.passthrough = passthrough
+        })
+        .await;
+        let mut client = TcpStream::connect(rig.addr).await.unwrap();
+        client.write_all(first).await.unwrap();
+        until("the ClusterIP receives the bytes", || {
+            cluster.received() == first
+        })
+        .await;
+        assert_eq!(pod.counts.accepted(), 0, "{passthrough}: no pod");
+        assert_eq!(
+            rig.counter("mimic_mock_connections_total{decision=\"passthrough\"}"),
+            1
+        );
+    }
 }
 
 const MODES: [Mode; 2] = [Mode::Discovery, Mode::Mock];
