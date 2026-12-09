@@ -15,6 +15,25 @@ use crate::discovery::template::split_path;
 
 use super::Request;
 
+/// The media type that a body is compared under (spec §8): the media types of a gRPC message,
+/// `application/grpc` and `application/grpc+proto`, are one.
+pub(super) fn compared_media(media: &str) -> &str {
+    if media == "application/grpc+proto" {
+        "application/grpc"
+    } else {
+        media
+    }
+}
+
+/// A field name of a list of the endpoint (`volatile`, `redacted`) with the media type of a
+/// gRPC body in the compared form.
+pub(super) fn compared_name(name: &str) -> String {
+    match name.strip_prefix("request.body/application/grpc+proto/") {
+        Some(rest) => format!("request.body/application/grpc/{rest}"),
+        None => name.to_string(),
+    }
+}
+
 /// One field: the name it has in the endpoint's `volatile` and `redacted` lists (array
 /// indices written `*`), its values in order, and whether one of them holds the marker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,7 +97,7 @@ impl Fields {
     /// `request.body/<media><pointer>` of every scalar leaf of a JSON body, as the recorder
     /// names them.
     pub(super) fn json(&mut self, media: &str, value: &Value) {
-        let prefix = format!("request.body/{media}");
+        let prefix = format!("request.body/{}", compared_media(media));
         self.leaves(&prefix, (String::new(), String::new()), value, 1);
     }
 
@@ -230,7 +249,7 @@ pub fn signature(redactor: &Redactor, req: &Request<'_>) -> Signature {
             Content::Opaque => {}
             Content::Json { value, .. } => {
                 fields.json(&parsed.media, value);
-                media = Some(parsed.media.clone());
+                media = Some(compared_media(&parsed.media).to_string());
             }
             Content::Form { pairs, .. } => {
                 fields.form(

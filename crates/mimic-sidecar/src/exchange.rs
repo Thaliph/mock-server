@@ -507,7 +507,10 @@ impl Tracker {
             .headers
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.starts_with("application/grpc"));
+            .is_some_and(|v| {
+                v.get(..16)
+                    .is_some_and(|m| m.eq_ignore_ascii_case("application/grpc"))
+            });
         let mut tee = self.capture.as_ref().map(|c| {
             let tee = Tee::new(c, false);
             if grpc { tee.timed() } else { tee }

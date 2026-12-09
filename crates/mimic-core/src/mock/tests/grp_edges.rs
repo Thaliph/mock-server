@@ -55,7 +55,12 @@ fn grp_66_the_encoding_headers_are_not_replayed_with_an_uncompressed_frame() {
     let names: Vec<&str> = response.headers.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(
         names,
-        ["content-type", "x-neutral", "content-length", "x-mimic-match"]
+        [
+            "content-type",
+            "x-neutral",
+            "content-length",
+            "x-mimic-match"
+        ]
     );
 }
 
@@ -177,6 +182,9 @@ fn grp_68_a_set_without_an_invalid_trailer_reports_none() {
 
 #[test]
 fn grp_71_the_offsets_of_a_stream_stop_at_300_seconds_from_the_head() {
-    assert_eq!(latency::offsets(&[200_000, 200_000], 100), [200_000, 300_000]);
+    assert_eq!(
+        latency::offsets(&[200_000, 200_000], 100),
+        [200_000, 300_000]
+    );
     assert_eq!(latency::offsets(&[400_000, 1], 100), [300_000, 300_000]);
 }

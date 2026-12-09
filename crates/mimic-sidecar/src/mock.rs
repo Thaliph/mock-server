@@ -746,6 +746,8 @@ impl Body for Replay {
         self.first_sent && self.next >= self.offsets.len() && self.trailers.is_none()
     }
 
+    // The default (no length known) on purpose: a replay does not announce its length (spec §8),
+    // as its later messages and its end depend on the clock and on the client.
     fn size_hint(&self) -> SizeHint {
         SizeHint::default()
     }

@@ -258,11 +258,12 @@ async fn grp_69_an_invalid_recorded_trailer_is_logged_once_by_name() {
     assert_eq!(lines.len(), 1, "{}", rig.logs.text());
     assert_eq!(lines[0]["level"], "WARN");
     assert_eq!(lines[0]["count"], 1);
-    assert_eq!(lines[0]["names"], serde_json::json!(["x-bad"]));
+    assert_eq!(lines[0]["names"], "x-bad");
     assert!(!rig.logs.text().contains("secret-value"));
     // The call is still answered, with the trailers that the transport can send.
     let mut sender = h2c(&rig).await;
-    let (head, _, trailers) = call(&mut sender, "/pkg.Greeter/Hello", framed(r#"{"1":"bob"}"#)).await;
+    let (head, _, trailers) =
+        call(&mut sender, "/pkg.Greeter/Hello", framed(r#"{"1":"bob"}"#)).await;
     assert_eq!(head.status(), 200);
     let trailers = trailers.expect("trailers");
     assert_eq!(trailers["grpc-status"], "0");

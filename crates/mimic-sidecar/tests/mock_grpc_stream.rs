@@ -309,7 +309,11 @@ async fn grp_71_the_pace_of_a_stream_counts_from_its_head_not_from_the_request()
     let mut sender = h2c(&rig).await;
     let started = Instant::now();
     let response = start(&mut sender).await;
-    assert!(started.elapsed() >= Duration::from_millis(300), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "{:?}",
+        started.elapsed()
+    );
     let (at, data, _) = read_all(response).await;
     assert_eq!(data.len(), 5);
     for gap in gaps(&at) {

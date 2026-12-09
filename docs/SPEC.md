@@ -4352,11 +4352,11 @@ random numbers it hands to the draw.
   order, without `-bin` trailers (their value is a placeholder, not base64, which a client would
   refuse) and without the framing names of the list above. A recorded trailer whose value holds
   a control character (other than tab) or DEL is not replayed, as the transport cannot send it.
-  A `grpc-status` that is not a decimal number of at most 10 digits is such a trailer too: the
+  A `grpc-status` that is not a number of digits only, at most 4 294 967 295, is such a trailer too: the
   status is then the first valid one of the response header of a trailers-only response and `0`,
   so the answer always holds a valid `grpc-status`. When a snapshot is installed (pull, restore
   or load), the sidecar writes one WARN `mock trailer invalid` if its answers drop such a trailer,
-  with `count` (the distinct names) and `names` (the first 16 in byte order); it never writes a
+  with `count` (the distinct names) and `names` (the first 16 in byte order, separated by commas); it never writes a
   value. The message is what the report holds,
   redacted: a field that a detector or a name rule replaced is sent as a string field holding
   its placeholder (`{"1": "mimic-token"}` is field 1 of wire type 2 with the text `mimic-token`),
@@ -6960,8 +6960,8 @@ the wait for the HTTP/2 SETTINGS.
 |---|---|
 | GRP-66 | **U** (`mimic_core::mock`, as GRP-31). A sample whose response headers hold `grpc-encoding: gzip`, `grpc-accept-encoding: gzip` and `x-neutral: v` is answered with the header `x-neutral: v` and with neither encoding header. The frame of the body has flag 0. The other headers keep their order. |
 | GRP-67 | **U** (as GRP-32). A sample recorded as `application/grpc` and a request with `content-type: application/grpc+proto` (and one with `Application/GRPC`) get tier `exact` with the sample of the same message. A sample recorded as `application/grpc+proto` and a request of `application/grpc` do the same. A field in the `volatile` list of the endpoint under one name of the family is also left out of the comparison for the other. A request of `application/grpc+json` has no message fields and gets tier `fallback`. |
-| GRP-68 | **U** (as GRP-31). A sample with the trailers `grpc-status: 5`, `x-bad: a<LF>b` and `x-neutral: v` is answered with the trailers `grpc-status: 5` and `x-neutral: v`. A sample whose `grpc-status` trailer is `5<LF>` is answered with `grpc-status: 0`, and with the status of its response header when that is valid. A `grpc-status` of `abc` or of 11 digits is invalid too. The distinct names of the trailers dropped (`grpc-status`, `x-bad`) are in `Index::invalid_trailers`, in byte order, with no value. A set without such a trailer gives an empty list. |
-| GRP-69 | **I** (sidecar, `Snapshot`, captured logs). Installing a snapshot with two samples that hold the trailer `x-bad` with a control character, `canary-value` as part of the value, writes one WARN `mock trailer invalid` with `count` 1 and `names` `["x-bad"]`. The line has no part of the value. Installing a snapshot without such a trailer writes none. |
+| GRP-68 | **U** (as GRP-31). A sample with the trailers `grpc-status: 5`, `x-bad: a<LF>b` and `x-neutral: v` is answered with the trailers `grpc-status: 5` and `x-neutral: v`. A sample whose `grpc-status` trailer is `5<LF>` is answered with `grpc-status: 0`, and with the status of its response header when that is valid. A `grpc-status` of `abc`, of `5<LF>`, of 11 digits or empty is invalid too. The distinct names of the trailers dropped (`grpc-status`, `x-bad`) are in `Index::invalid_trailers`, in byte order, with no value. A set without such a trailer gives an empty list. |
+| GRP-69 | **I** (sidecar, `Snapshot`, captured logs). Installing a snapshot with two samples that hold the trailer `x-bad` with a control character, `canary-value` as part of the value, writes one WARN `mock trailer invalid` with `count` 1 and `names` `x-bad`. The line has no part of the value. Installing a snapshot without such a trailer writes none. |
 | GRP-70 | **I** (sidecar, as GRP-42, a real `h2c` gRPC server). The server answers a stream of 5 messages 100 ms apart with `content-type: Application/GRPC`. The sample of the next push has 4 steps, as for `application/grpc`. |
 | GRP-71 | **I** (sidecar in mock, as GRP-44) and **U**. A set whose latency histogram draws about 400 ms and whose stream paces 100 ms is answered with the head after the latency, then each message 107 ms ± 20 ms after the one before: the pace counts from the head, not from the request. `mimic_core::mock::offsets` of two delays of 200 s gives 200 000 and 300 000 ms. |
 | GRP-72 | **I** (sidecar, a real server that writes its HTTP/2 SETTINGS at accept, no client byte). A shutdown during the wait of §4.1 for the client preface ends the detection within 500 ms with `Early::Shutdown`, not after the stall. |

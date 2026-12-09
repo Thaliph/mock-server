@@ -1656,12 +1656,21 @@ mod settings_tests {
         // stall is far off: only the end of the grace can end the wait, at once.
         let (mut client, _silent_client) = pair().await;
         let (mut upstream, mut server) = pair().await;
-        server.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+        server
+            .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
         let (abort, aborted) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            first_bytes(&mut client, &mut upstream, Vec::new(), Duration::from_secs(30), async {
-                let _ = aborted.await;
-            })
+            first_bytes(
+                &mut client,
+                &mut upstream,
+                Vec::new(),
+                Duration::from_secs(30),
+                async {
+                    let _ = aborted.await;
+                },
+            )
             .await
         });
         // The detection reads the SETTINGS header and waits for the client.
