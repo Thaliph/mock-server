@@ -306,21 +306,21 @@ mod tests {
                 ("memory", "129e6", "128974847"),
                 ("ephemeral-storage", "2Gi", "1G"),
             ] {
-                let json = format!(
+                let value = format!(
                     r#"{{"requests":{{"{key}":"{request}"}},"limits":{{"{key}":"{limit}"}}}}"#
                 );
-                let err = with_resources(var, &json).err().expect(&json).to_string();
-                assert!(err.contains(var), "{json}: {err}");
-                assert!(err.contains(key), "{json}: {err}");
-                assert!(!err.contains(&json), "{json}: {err}");
+                let err = with_resources(var, &value).err().expect(&value).to_string();
+                assert!(err.contains(var), "{value}: {err}");
+                assert!(err.contains(key), "{value}: {err}");
+                assert!(!err.contains(&value), "{value}: {err}");
             }
             // Equal quantities in other units, a key without a limit, and other keys pass.
-            for json in [
+            for value in [
                 r#"{"requests":{"memory":"128974848"},"limits":{"memory":"123Mi"}}"#,
                 r#"{"requests":{"cpu":"1000m","memory":"1Gi"},"limits":{"cpu":"1","memory":"1024Mi"}}"#,
                 r#"{"requests":{"cpu":"2"},"limits":{"memory":"1Mi"}}"#,
             ] {
-                with_resources(var, json).unwrap_or_else(|e| panic!("{json}: {e}"));
+                with_resources(var, value).unwrap_or_else(|e| panic!("{value}: {e}"));
             }
         }
     }
