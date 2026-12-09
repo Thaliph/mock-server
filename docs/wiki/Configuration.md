@@ -133,7 +133,7 @@ sidecar's `MIMIC_DISCOVERY_*` tunables: their defaults apply.
 | `MIMIC_INJECT_SIDECAR_IMAGE` | required (chart) | Sidecar image in injected pods. |
 | `MIMIC_INJECT_INIT_IMAGE` | required (chart) | `mimic-init` image. |
 | `MIMIC_INJECT_SIDECAR_RESOURCES` | requests `50m`/`64Mi`, limit `128Mi` (JSON) | Sidecar resources. |
-| `MIMIC_INJECT_INIT_RESOURCES` | requests `10m`/`16Mi`, limits `100m`/`32Mi` (JSON) | `mimic-init` resources. An invalid value makes the controller exit `2`. |
+| `MIMIC_INJECT_INIT_RESOURCES` | requests `10m`/`16Mi`, limits `100m`/`32Mi` (JSON) | `mimic-init` resources. An invalid value, an invalid quantity, or a request above its limit makes the controller exit `2`. |
 | `MIMIC_INJECT_SIDECAR_LOG` | `info` | `MIMIC_LOG` for sidecars. |
 | `MIMIC_TLS_CA_SECRET` | required (chart) | Secret holding the TLS seed. |
 | `MIMIC_SIDECAR_API_ADDR` | `0.0.0.0:8444` | Sidecar API HTTPS listener. |
