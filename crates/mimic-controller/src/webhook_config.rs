@@ -55,6 +55,7 @@ impl WebhookConfig {
                 sidecar_image: env.required("MIMIC_INJECT_SIDECAR_IMAGE")?.to_string(),
                 init_image: env.required("MIMIC_INJECT_INIT_IMAGE")?.to_string(),
                 sidecar_resources,
+                init_resources: ResourceRequirements::default(),
                 sidecar_log: sidecar_log.to_string(),
                 controller_url,
                 load_enabled: env.parse_or("MIMIC_LOAD_MAX_RUNS", 0_u32)? > 0,
@@ -171,6 +172,36 @@ mod tests {
         assert_eq!(cfg.inject.version, "1.2.3");
         let limits = cfg.inject.sidecar_resources.limits.unwrap();
         assert_eq!(limits["memory"].0, "128Mi");
+    }
+
+    #[test]
+    fn inj_25_init_resources_default_valid_and_invalid() {
+        let init = |pairs: &[(&str, &str)]| WebhookConfig::from_env(&env(pairs), "1");
+        let default = init(&[]).unwrap().inject.init_resources;
+        assert_eq!(
+            serde_json::to_value(&default).unwrap(),
+            serde_json::json!({
+                "requests": {"cpu": "10m", "memory": "16Mi"},
+                "limits": {"cpu": "100m", "memory": "32Mi"}
+            })
+        );
+        let custom = r#"{"requests":{"cpu":"20m","memory":"24Mi"},"limits":{"memory":"48Mi"}}"#;
+        let cfg = init(&[("MIMIC_INJECT_INIT_RESOURCES", custom)]).unwrap();
+        assert_eq!(
+            serde_json::to_value(&cfg.inject.init_resources).unwrap(),
+            serde_json::from_str::<serde_json::Value>(custom).unwrap()
+        );
+        // The sidecar value is not touched by the init value.
+        assert_eq!(cfg.inject.sidecar_resources.limits.unwrap()["memory"].0, "128Mi");
+        for bad in ["{not json", r#"{"limits":{"memory":5}}"#, "[]"] {
+            let err = init(&[("MIMIC_INJECT_INIT_RESOURCES", bad)])
+                .err()
+                .expect(bad);
+            assert!(
+                err.to_string().contains("MIMIC_INJECT_INIT_RESOURCES"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     #[test]
