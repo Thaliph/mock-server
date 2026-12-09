@@ -103,11 +103,12 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::write(&temporary, b"old").unwrap();
             fs::set_permissions(&temporary, fs::Permissions::from_mode(0o400)).unwrap();
-            // A superuser opens the file anyway: nothing to prove then.
             if fs::OpenOptions::new().write(true).open(&temporary).is_err() {
                 let reason = write(&path, b"{}").unwrap_err();
                 assert!(reason.starts_with("open: "), "unexpected reason {reason}");
                 assert!(!temporary.exists(), "egress.tmp left after a write error");
+            } else {
+                eprintln!("skipped the open-error half of snp_01: a superuser opens a 0400 file");
             }
         }
     }

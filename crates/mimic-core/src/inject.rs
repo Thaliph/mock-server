@@ -29,6 +29,13 @@ pub const RESERVED_PORTS: [i32; 3] = [15001, 15006, 15100];
 pub const PROXY_UID: i64 = 1337;
 /// Volume holding the trust bundles, written by the sidecar and the `mimic-trust-<n>` containers.
 const TRUST_VOLUME: &str = "mimic-trust";
+/// `sizeLimit` of `mimic-trust`, in MiB.
+pub const TRUST_VOLUME_LIMIT_MIB: u64 = 32;
+/// Whether an egress cap leaves room in a volume of `limit_bytes` for `egress.tmp` and
+/// `egress.json`, which exist together while the sidecar writes (§11.1).
+pub fn egress_cap_fits(max_bytes: usize, limit_bytes: usize) -> bool {
+    max_bytes < limit_bytes / 2
+}
 /// Volume holding the projected token for the sidecar API.
 const TOKEN_VOLUME: &str = "mimic-token";
 /// Where app containers see their image's trust bundle.
@@ -406,7 +413,7 @@ pub fn patch(
         }
     }
     let volumes = json!([
-        {"name": TRUST_VOLUME, "emptyDir": {"sizeLimit": "32Mi"}},
+        {"name": TRUST_VOLUME, "emptyDir": {"sizeLimit": format!("{TRUST_VOLUME_LIMIT_MIB}Mi")}},
         {"name": TOKEN_VOLUME, "projected": {"sources": [{"serviceAccountToken": {
             "audience": "mimic.platform.io", "expirationSeconds": 3600, "path": "token",
         }}]}},
@@ -1645,6 +1652,24 @@ mod tests {
     }
 
     const JAVA: &str = "-Djavax.net.ssl.trustStore=/etc/mimic/tls/truststore.p12 -Djavax.net.ssl.trustStoreType=PKCS12 -Djavax.net.ssl.trustStorePassword=mimic";
+
+    #[test]
+    fn snp_04_a_cap_of_half_the_trust_volume_or_more_is_refused() {
+        let limit = TRUST_VOLUME_LIMIT_MIB as usize * 1024 * 1024;
+        assert!(egress_cap_fits(4 * 1024 * 1024, limit));
+        assert!(egress_cap_fits(limit / 2 - 1, limit));
+        assert!(!egress_cap_fits(limit / 2, limit));
+        assert!(!egress_cap_fits(1024 * 1024 * 1024, limit));
+    }
+
+    #[test]
+    fn snp_04_the_patch_gives_the_trust_volume_its_limit_constant() {
+        let doc = apply(&pod());
+        assert_eq!(
+            doc["spec"]["volumes"][0]["emptyDir"]["sizeLimit"],
+            json!(format!("{TRUST_VOLUME_LIMIT_MIB}Mi"))
+        );
+    }
 
     #[test]
     fn tls_11_volumes() {
