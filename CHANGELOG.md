@@ -33,6 +33,11 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Features
 
+- **Resources for the injected `mimic-init` (#477).** The chart value `inject.initResources` (default requests
+  `10m` / `16Mi`, limits `100m` / `32Mi`, also set in `values-production.yaml`) reaches the webhook as
+  `MIMIC_INJECT_INIT_RESOURCES`, and the webhook sets it on `mimic-init`. Namespaces with a LimitRange or a
+  ResourceQuota that needs requests and limits now admit injected pods. A value that is not JSON for `resources`
+  makes the controller exit `2`, as for `MIMIC_INJECT_SIDECAR_RESOURCES`.
 - Opaque TCP policy in `mock` (#608): added `spec.mock.tcp` (`relay` default, or `refuse` to close
   opaque TCP without connecting) and sidecar startup `MIMIC_MOCK_TCP`; added
   `mimic_mock_relayed_total{port}`, `Mimic-Relayed`, and `status.mode.relayed` /

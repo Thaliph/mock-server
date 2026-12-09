@@ -6,6 +6,7 @@ mod certs;
 mod loadtest;
 mod mesh;
 mod push_config;
+mod quantity;
 mod resources;
 mod sidecar_api;
 mod status;

@@ -1360,6 +1360,8 @@ the recorder keeps the first message of each side:
   from #608 `spec.mock.tcp` (`relay` | `refuse`, default `relay`, §8 "Opaque TCP in mock");
   from #607 `spec.mock.match` (`strict` | `lenient`, default `strict`, §8 "Match policy");
   and from #611 `spec.mock.asset` (64-character lower-case hex SHA-256 of a pinned format-2 egress set, optional, §7.7);
+  from #709 `spec.mock.assetImport` (boolean, default `false`, §7.5: `true` permits the import of
+  an asset file for the deployment);
   `status` reports the deployment's discovery counts and pushing pods
   (F5, §7.4), from F10 mode convergence, and from #606 `observedGeneration` and the condition
   `ModeApplied` (§7.4 "Mode applied"). F1 introduces the CRD with `spec.deployment` and `spec.mode` only; other fields arrive
@@ -1380,6 +1382,10 @@ the recorder keeps the first message of each side:
   `mock` `MimicWorkload`s of the deployment hold distinct `spec.mock.asset` values, the
   deployment has a mock asset conflict (§7.4). In `discovery` and `none`, the effective pinned
   asset is absent.
+  (#709) The deployment *accepts imports* only when at least one `MimicWorkload` names it and
+  each of them has `spec.mock.assetImport: true`, whatever its `spec.mode`. A `MimicWorkload`
+  without the field reads as `false`. Only a user who can edit `MimicWorkload`s in the namespace
+  can set it. So a deployment accepts no import until the owner of its namespace opts in.
   (#607) The *effective match policy* (pure, `mock::effective`) is `lenient` only when at least
   one `MimicWorkload` names the deployment and each of them has `spec.mock.match: lenient`.
   Else it is `strict`. A `MimicWorkload` without `spec.mock.match` reads as `strict`, whatever
@@ -1502,7 +1508,8 @@ the recorder keeps the first message of each side:
 - **Injected** pods get, in front of their own init containers: `mimic-init`, then
   `mimic-sidecar` (`restartPolicy: Always`, startup and liveness probes on its admin port), then
   one `mimic-trust-<n>` per distinct app image (from F3), and the annotation
-  `mimic.platform.io/injected: <version>`. No mimic container mounts an app volume or the
+  `mimic.platform.io/injected: <version>`. `mimic-init` and `mimic-sidecar` get `resources` from
+  `MIMIC_INJECT_INIT_RESOURCES` and `MIMIC_INJECT_SIDECAR_RESOURCES` (§10.2, INJ-24). No mimic container mounts an app volume or the
   pod's API service account token. Every literal `env` value the patch writes has each `$`
   doubled, so the kubelet's `$(VAR)` expansion gives the container the value unchanged.
 - **TLS trust wiring** (F3, §5). The patch adds two volumes: `mimic-trust` (`emptyDir`,
@@ -1836,8 +1843,9 @@ the recorder keeps the first message of each side:
   | `mimic:v1:{<ns>/<dep>}:pulls` | hash | (F10) field `<pod>` → `<mode> <ms>`: the mode the last `200` or `304` egress answer to that pod carried and when (§7.7) | same as `:pods` fields; the key itself `MIMIC_STORE_TTL` after its last write |
   | `mimic:v1:{<ns>/<dep>}:relayed` | hash | (#608) field `<pod>` → the checked `Mimic-Relayed` value of the last egress pull of that pod (§7.7): at most 8 destinations `<ip>:<port>`, then `more` when the pod relayed more. The controller removes the field when a pull has no such header. It holds no byte of a stream | same as `:pulls` |
   | `mimic:v1:{<ns>/<dep>}:sets` | hash | (#610) field `<pod>` → the normalised unquoted `ETag` (`1..=128` ASCII bytes `[A-Za-z0-9._:-]`) of the last `200` or `304` egress answer of that pod in `discovery` or `mock` (§7.7); cleared when the pod pulls in `none`. It holds no traffic content | same as `:pulls` |
-  | `mimic:v1:{<ns>/<dep>}:asset:<sha256>` | string | (#611) canonical format-2 `EgressSet` JSON (§7.7) whose SHA-256 is `<sha256>`, pinned by `POST /v1/workloads/<ns>/<dep>/assets` | `MIMIC_STORE_TTL` on pin, and again on each status pass while `spec.mock.asset` equals `<sha256>`; `MIMIC_STORE_TTL` after the last pass that saw it pinned (unpinned, or the `MimicWorkload` gone) |
+  | `mimic:v1:{<ns>/<dep>}:asset:<sha256>` | string | (#611) canonical format-2 `EgressSet` JSON (§7.7) whose SHA-256 is `<sha256>`, pinned by `POST /v1/workloads/<ns>/<dep>/assets` or, from #709, imported by `PUT /v1/workloads/<ns>/<dep>/assets/<sha256>` (§7.5) | `MIMIC_STORE_TTL` on pin, and again on each status pass while `spec.mock.asset` equals `<sha256>`; `MIMIC_STORE_TTL` after the last pass that saw it pinned (unpinned, or the `MimicWorkload` gone) |
   | `mimic:v1:{<ns>/<dep>}:assets` | sorted set | (#611) member `<sha256>`, score = `pinned_at` Unix ms; at most `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` live members | `MIMIC_STORE_TTL` on pin, and again on each status pass while any live member is pinned; `MIMIC_STORE_TTL` after the last pass that saw one pinned |
+  | `mimic:v1:{<ns>/<dep>}:asset-sources` | hash | (#709) field `<sha256>` → the canonical JSON of the `source` object of the imported file (§7.5 "Asset file"), at most 467 bytes by the bounds of the file. The import script writes it only when it creates the asset. A field exists only for an imported asset. It holds no traffic content | the same as `:assets`; a status pass removes a field whose `<sha256>` is not a live member of `:assets` |
   | `mimic:v1:ns:<ns>` | sorted set | member `<dep>`, score = `updated` | `MIMIC_STORE_TTL` after the last write; members older than it removed by each write |
   | `mimic:v1:{<ns>/<dep>}:load:<uid>` | hash | (F11) a load test run (§7.8): `spec` (the `MimicLoadTest` name and spec, no Secret value), `stop` (`0`/`1`), `start` and `end` (ms), `phase`, `reason`; while active `plan`, `ticket` and per generator worker index `<i>` → its last cumulative results (at most 256 KiB each); once ended only `summary` (at most 192 KiB, enforced by the end script) and `pods` (the number of pod fields the end script found) besides the small fields; ended runs together hold at most deployments × 20 × 192 KiB at the defaults (each expires `MIMIC_STORE_TTL` after its last write) | `MIMIC_STORE_TTL` after its last write |
   | `mimic:v1:{<ns>/<dep>}:loads` | sorted set | (F11) member `<uid>`, score = start ms; at most 20, the oldest ended run (and its `:load:<uid>`) removed by each admission | `MIMIC_STORE_TTL` after the last write |
@@ -2304,7 +2312,8 @@ the recorder keeps the first message of each side:
   and gets `403` as well. The chart declares the port on the controller container as `mimic-ui`
   8080/TCP, for information only (UI-14). `GET` and, from F6, `HEAD` (RFC 9110: the same status and headers as
   `GET`, no body); from #611 `/v1/workloads/<ns>/<dep>/assets` also accepts `POST` and answers
-  `Allow: GET, HEAD, POST` on `405`, while every other route answers `405` with `Allow: GET, HEAD`.
+  `Allow: GET, HEAD, POST` on `405`; from #709 `/v1/workloads/<ns>/<dep>/assets/<sha256>` also
+  accepts `PUT` and answers `Allow: GET, HEAD, PUT` on `405`; every other route answers `405` with `Allow: GET, HEAD`.
   In F5 `HEAD` got `405` (`Allow: GET`); F6 serves it because browsers and link checkers expect it
   wherever `GET` is served (#293 note 28). JSON, sorted keys:
   - `GET /v1/workloads` → `{"workloads": [{"namespace", "deployment", "endpoints",
@@ -2336,7 +2345,9 @@ the recorder keeps the first message of each side:
     links with `encodeURIComponent`;
   - `GET /v1/workloads/<ns>/<dep>/assets` (#611) → `{"assets": [{"asset", "pinned_at", "bytes"}]}`,
     live pinned assets in `mimic:v1:{<ns>/<dep>}:assets` (`pinned_at` in RFC 3339, newest first,
-    `[]` when none exist);
+    `[]` when none exist). From #709 each entry also has `origin`: `imported` when `:asset-sources`
+    has a field for the asset, else `pinned`. An imported entry has `source`, the stored object.
+    If the stored object does not parse, the entry has no `source`;
   - `POST /v1/workloads/<ns>/<dep>/assets` (#611) → pins an immutable format-2 `EgressSet` snapshot
     from the deployment's stored `:outbound` (and `:grpc`) after re-redaction under active
     `spec.discovery.redact` rules. CSRF checks on `POST` reject requests without
@@ -2350,6 +2361,95 @@ the recorder keeps the first message of each side:
     `outbound`, one line for each request) when `:outbound` fails the check. `404` when the
     deployment has no outbound endpoints; `507` when `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` live
     assets already exist or the snapshot exceeds `MIMIC_SIDECAR_API_MAX_EGRESS`.
+  - `GET /v1/workloads/<ns>/<dep>/assets/<sha256>` (#709, export) → the asset file (below) of a
+    live asset of `:assets`, `application/json`, with
+    `Content-Disposition: attachment; filename="<dep>-<first 12 hex of sha256>.mimic-asset.json"`.
+    The controller takes the render permit and reads the asset with the digest check of
+    `read_asset` (§7.7). `400` for a `<sha256>` that is not 64 lower-case hex. `404` when the asset is
+    not a live member of `:assets` or its key is missing. `500` when the stored bytes fail the
+    digest check, with the ERROR `pinned mock asset unreadable` of §7.7 and no byte of the asset in
+    the answer. Then the controller runs the redaction check (below) with the *current* redaction
+    of `<ns>/<dep>`: the built-in rules and its `spec.discovery.redact` names. If the check finds
+    a change, the controller answers `422` `{"error": "redaction", "class": "<class>"}` and
+    writes one WARN `mock asset export refused` (`namespace`, `deployment`, `asset`, `reason`
+    `redaction`, `class`). The SRE must pin the asset again: a new pin applies the current
+    redaction. Each `200` answer to `GET` writes one INFO `mock asset exported` (`namespace`,
+    `deployment`, `asset`, `bytes`). No line holds content of the asset. Export is always on. It
+    sends only bytes that the current redaction of the deployment leaves unchanged, and that a
+    reader of `GET …/report` could read at pin time.
+  - `PUT /v1/workloads/<ns>/<dep>/assets/<sha256>` (#709, import) → stores the set of an asset file
+    as an asset of `<ns>/<dep>`. The controller does the checks below in this order. It stops at
+    the first refusal. The checks of steps 1 to 4 read no byte of the body:
+    1. `400` for a bad name or a `<sha256>` that is not 64 lower-case hex.
+    2. The `Origin`, `Sec-Fetch-Site` and `Content-Type` checks of `POST …/assets`: `403`
+       `{"error": "csrf"}` or `415`.
+    3. `403` `{"error": "import_disabled"}` while `MIMIC_ASSET_IMPORT` is `false` (§10.2).
+    4. The gate, from the `MimicWorkload` cache, with no call to the API server: `503`
+       `{"error": "not_synced"}` while the cache is not synced; `404` `{"error": "workload"}`
+       when no `MimicWorkload` names `<dep>` in `<ns>`; `403` `{"error": "workload"}` when the
+       deployment does not accept imports (§7, `spec.mock.assetImport`).
+    5. `413` when `Content-Length` is larger than `MIMIC_SIDECAR_API_MAX_EGRESS` plus 64 KiB.
+    6. The *import permit*: one import at a time for each controller replica. While another
+       import holds it, the controller answers `503` `{"error": "busy"}` with `Retry-After: 1`.
+       It does not wait. With the permit, the controller reads the body with the cap of step 5,
+       also without `Content-Length`. `413` when the body exceeds the cap: the controller reads
+       no byte past it. Two deadlines apply to the read. Each one gives `408` and frees the permit:
+       - the *idle deadline*: 30 s with no byte of the body;
+       - the *total deadline*: the cap of step 5 read at 256 KiB/s, rounded up to the next
+         second, and at least 60 s. At the default cap (4 MiB plus 64 KiB) it is 60 s. At the
+         largest cap (1 GiB plus 64 KiB) it is 4097 s.
+
+       A separate
+       permit is used, because a slow body that holds a render permit would stop the UI renders.
+    7. With the import permit and a render permit, on a blocking thread: `400`
+       `{"error": "invalid"}` when the body is not an asset file. `422` `{"error": "digest"}` when
+       the `asset` of the file is not `<sha256>`, or when the SHA-256 of the canonical bytes of
+       `set` is not `<sha256>`. `422` `{"error": "redaction", "class": "<class>"}` when the
+       redaction check (below) finds a change. `<class>` is `authority`, `template` or `sample`.
+       It never names a value. `507` when the canonical bytes of `set` exceed
+       `MIMIC_SIDECAR_API_MAX_EGRESS`.
+    8. The gate again: the controller reads the `MimicWorkload` cache again, because the read
+       of step 6 can take minutes. A refusal gives the answer of step 4.
+    9. One Valkey script (the import variant of the pin script of #611) removes the expired
+       members of `:assets`. If `<sha256>` is a live member, it changes nothing, and the answer is
+       `200`. Else, if `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` live members exist, the answer is
+       `507`. Else, the script creates the asset (below), and the answer is `201`. `503` while
+       Valkey is unavailable.
+
+    The *redaction check* applies the built-in redaction and the `spec.discovery.redact` names of
+    `<ns>/<dep>` to the set, as the re-redaction of §7.3 does. The outbound request view applies to
+    the requests. The check is a gate, not a transform: the controller never stores changed bytes.
+    So the digest of an asset is the same in each environment.
+
+    To create the asset, the script writes the canonical bytes of `set` to `:asset:<sha256>`,
+    adds `<sha256>` to `:assets` with the time of the import as score, and writes the canonical
+    `source` to `:asset-sources`, in one call. It sets `MIMIC_STORE_TTL` on the three keys and
+    never calls `PERSIST`. So an imported asset never shows `origin: pinned`. Both `201` and
+    `200` give `{"asset", "pinned_at", "bytes"}`, with the stored `pinned_at` on `200`. Each `201` or `200` writes one INFO `mock asset imported` (`namespace`,
+    `deployment`, `asset`, `bytes`, `outcome`: `created` or `exists`, and `source_environment`,
+    `source_namespace`, `source_deployment` when the file has them). Each refusal after step 1
+    writes one WARN `mock asset import refused` (`namespace`, `deployment`, `reason`). `reason`
+    is the `error` of the answer, or for an answer without one: `media_type` (`415`),
+    `too_large` (`413`), `timeout` (`408`), `limit` (`507`), `unavailable` (Valkey). The
+    metric `result` of §9 is the same value. No line
+    holds content of the file.
+
+    An import changes no traffic. The egress answers of `<ns>/<dep>` stay the same until a
+    `MimicWorkload` in `mock` sets `spec.mock.asset` to `<sha256>`. Then §7.7 serves the asset as
+    a pinned asset.
+  - *Asset file* (#709, `mimic-core` `asset` module): the JSON object
+    `{"asset": "<sha256>", "format": "mimic-asset/1", "set": <format-2 EgressSet>, "source":
+    {"deployment", "environment", "namespace", "pinned_at"}}`, with sorted keys. On export, `set` is
+    the stored bytes as they are, and `source` describes the exporting controller: `environment`
+    is `MIMIC_ENVIRONMENT` (absent when it is not set), `namespace` and `deployment` are those of
+    the route, and `pinned_at` is the score in `:assets` in RFC 3339. On import, the file must have
+    no other key. `set` must pass the check of `EgressSet::from_json` (§7.7) and have format 2.
+    `namespace` must be a DNS-1123 label (at most 63 characters). `deployment` must be a DNS-1123
+    name (at most 253 characters). `environment`, when present, must be a DNS-1123 label.
+    `pinned_at` must be RFC 3339, with a year from 0000 to 9999 after the conversion to UTC.
+    The controller writes it again as UTC with milliseconds
+    (`YYYY-MM-DDTHH:MM:SS.sssZ`, a longer fraction is cut). So the canonical `source` is at most
+    467 bytes. `source` is a claim: the controller does not verify it (§11.1).
 
   `404` for a deployment without data, `400` for a name that is not DNS-1123, `503` while
   Valkey is unavailable. A timestamp beyond year 9999 is shown as `9999-12-31T23:59:59.999Z`.
@@ -2950,7 +3050,12 @@ no `MimicLoadTest` and creates no Job).
      failed (pod error, `activeDeadlineSeconds`) → `Failed`/`JobFailed`; a generator reported
      a refusal → `Aborted`/`ModeLeft`, an unverified answer → `Aborted`/`Unverified`, no verified target → `Failed`/`NoTargets`.
      `spec.stop: true` → `Aborted`/`Stopped`; the effective mode leaving `mock` →
-     `Aborted`/`ModeLeft`. On `Stopped` and `ModeLeft` the controller deletes the Job
+     `Aborted`/`ModeLeft`. A generator that stops for a refusal, an unverified answer or no
+     verified target exits 1. Thus, before the controller decides `Failed`/`JobFailed`, it
+     reads the effective mode and the final posts again. If the effective mode is not `mock`,
+     the run is `Aborted`/`ModeLeft`. If a final post has the reason `ModeLeft`,
+     `Unverified` or `NoTargets`, the run ends with that reason, as above. On `Stopped` and
+     `ModeLeft` the controller deletes the Job
      (propagation `Background`) at the watch event, and the run's Valkey `stop` flag is set so
      that the next generator poll stops it. At every end, in one Valkey script, the run's
      `plan`, `ticket` and per-pod fields are deleted and replaced by `summary` (the `results`
@@ -4573,6 +4678,7 @@ random numbers it hands to the draw.
 | `mimic_ui_requests_total` | counter (F6), answers of the UI listener (§7.5) | `route` (route pattern or `other`), `code` |
 | `mimic_ui_skipped_total` | counter, `/v1/workloads` entries left out of the list (§7.5) | `reason` (`meta-unreadable`: the `:meta` of the deployment does not parse; also logged) |
 | `mimic_ui_render_duration_seconds` | histogram (F6), parse and render of a stored report for `endpoints`, `openapi` and a document; buckets as `mimic_store_write_duration_seconds` | `route` |
+| `mimic_asset_transfers_total` | counter (#709), answers of the export and import routes of §7.5, except the `400` for a bad name or digest. For the import, `result` is the WARN `reason` of §7.5 | `direction` (`export`, `import`), `result`: `ok`, `exists`, `host` (the `403` of the `Host` check), `method` (`405`), and one value for each other refusal of §7.5 (`not_found`, `unreadable`, `redaction`, `csrf`, `media_type`, `import_disabled`, `not_synced`, `workload`, `too_large`, `busy`, `timeout`, `invalid`, `digest`, `limit`, `unavailable`) |
 | `mimic_sidecar_api_egress_builds_total` | counter (F9, controller; the sidecar's pull metrics are `mimic_egress_*`), egress projections built (§7.7); `too_large` also counts a pull refused `507` before its build | `result` (`ok`, `too_large`, `unreadable`, `error`) |
 | `mimic_sidecar_api_egress_build_duration_seconds` | histogram (F9, controller), read, check, projection and serialisation of one build; buckets as `mimic_store_write_duration_seconds` | — |
 | `mimic_sidecar_api_egress_cache_bytes` | gauge (F9, controller), bytes of `MIMIC_SIDECAR_API_EGRESS_BUDGET` held by projections, cached or being sent (a build refused by this budget is still counted `ok` in `mimic_sidecar_api_egress_builds_total`) | — |
@@ -4925,6 +5031,7 @@ The restarts come from `process_start_time_seconds`, so no kube-state-metrics se
 | `MIMIC_INJECT_SIDECAR_IMAGE` | required | Image of `mimic-sidecar` in injected pods (digest recommended); the shared `mimic` image, so the injected container sets `command: [/usr/local/bin/mimic-sidecar]`. |
 | `MIMIC_INJECT_INIT_IMAGE` | required | Image of `mimic-init` in injected pods. |
 | `MIMIC_INJECT_SIDECAR_RESOURCES` | `{"requests":{"cpu":"50m","memory":"64Mi"},"limits":{"memory":"128Mi"}}` | Sidecar `resources`, JSON. The `sizeLimit` of the `mimic-trust` volume is fixed at `32Mi`: no variable sets it. The webhook does not set `MIMIC_EGRESS_MAX_BYTES`, so injected pods use the `4Mi` default (§11.1). |
+| `MIMIC_INJECT_INIT_RESOURCES` | `{"requests":{"cpu":"10m","memory":"16Mi"},"limits":{"cpu":"100m","memory":"32Mi"}}` | `mimic-init` `resources`, JSON. `mimic-init` runs for tens of milliseconds and `iptables-restore` peaks near 12 MiB, so the limits leave about 2.5 times headroom. A value that is not JSON for `resources`, a quantity that is not valid, or a request above its limit makes the controller exit `2` (INJ-26). |
 | `MIMIC_INJECT_SIDECAR_LOG` | `info` | `MIMIC_LOG` given to injected sidecars. |
 | `MIMIC_TLS_CA_SECRET` | required | Secret of the controller's namespace holding the TLS seed (§5). |
 | `MIMIC_SIDECAR_API_ADDR` | `0.0.0.0:8444` | Sidecar API HTTPS listener (§7.2); its port is also the one given to sidecars in `MIMIC_CONTROLLER_URL`. |
@@ -4941,6 +5048,8 @@ The restarts come from `process_start_time_seconds`, so no kube-state-metrics se
 | `MIMIC_STORE_SAMPLE_BUDGET` | `4Mi` | Sample bytes per deployment in the store (1Mi–1Gi). |
 | `MIMIC_STORE_MAX_DEPLOYMENTS` | `50` | Deployments with data per namespace (§7.3), 1–100000. |
 | `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` | `8` | (#611) Live pinned mock assets per deployment (§7.3, §7.5), 1–64. |
+| `MIMIC_ENVIRONMENT` | absent | (#709) Name of the environment of this controller, for example `prod`: a DNS-1123 label, 1–63 characters. The export route writes it in the `source` of an asset file (§7.5). It changes no other behaviour. The chart sets it from the value `environment` (default `""`: absent). |
+| `MIMIC_ASSET_IMPORT` | `false` | (#709) `true` or `false`. `true` opens the import route `PUT /v1/workloads/<ns>/<dep>/assets/<sha256>` (§7.5) for deployments whose `MimicWorkload`s set `spec.mock.assetImport: true` (§7). The chart sets it from the value `assets.import.enabled` (default `false`). `values-production.yaml` sets `assets.import.enabled: false`. It needs no RBAC rule. Keep it `false` in production. |
 | `MIMIC_STATUS_INTERVAL` | `30s` | Period of the `MimicWorkload` status update (§7.4), 1s–1h, and at most a third of `MIMIC_STORE_TTL` (#611): else the controller exits with code 2 (§11.1). |
 | `MIMIC_STATUS_POD_WINDOW` | `5m` | A pod counts in `status.discovery.pods` while its last push is this recent, 1s–24h. |
 | `MIMIC_MESH_MAX_SERVICES` | `1024` | (M1) Services in one mesh view (§7.9), 1–100000; the rest is left out. Read by the controller (#441); `mesh::view` enforces it. |
@@ -5561,6 +5670,24 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   through `POST /v1/workloads/<ns>/<dep>/assets`. A pinned asset stays free of TTL while
   `spec.mock.asset` names it. When a pinned asset is missing or fails its digest check, egress
   pulls fail closed with an empty mock set instead of reading live `:outbound`.
+- Mock asset export and import (#709, §7.5):
+  - An exported mock asset carries the personal data that redaction does not detect. Export
+    sends only a pinned asset that the current redaction of the source deployment leaves
+    unchanged. The import gate applies the redaction of the target again. Treat an asset file as
+    production data.
+  - A name added to the `spec.discovery.redact` of the target after an import never reaches the
+    imported asset, as for a pin. To apply it, reset the data of the deployment (wiki
+    `Operations.md` "Reset") and import a new file.
+  - The `source` of an asset file is a claim. The importing controller checks its form only. A
+    file can name an environment that did not make it. The `asset` digest proves the content,
+    not the origin.
+  - mimic does not protect an asset file at rest. The file is outside the cluster, on the disk or
+    in the repository where the SRE writes it. mimic cannot delete it.
+  - With import on, anyone allowed `pods/portforward` to the controller can store an asset with
+    any content for a deployment whose `MimicWorkload`s set `spec.mock.assetImport: true`. The
+    asset changes no traffic until a user of that namespace sets `spec.mock.asset` to its digest.
+  - Whoever can edit a `MimicWorkload` decides whether import can write the assets of its
+    deployment. The namespace stays the trust domain, as for `spec.mock.asset`.
 - The `caBundle` of the webhook configuration and the data of the webhook Secret are owned by
   the controller: GitOps tools must ignore those fields.
 - Only the `iptables-nft` backend is supported (the node kernel needs `nf_tables`).
@@ -6401,6 +6528,7 @@ names contain the criterion ID (`fnd_02_…`).
 | MTC | Opaque TCP in mock: the `relay` and `refuse` policies, the passthrough IP entries and the relayed destinations in the status (#608) | (added 2026-12-02) |
 | FMM | Failure-mode matrix (§11.2) and the emergency stop of injection (#614) | (added 2026-12-02) |
 | HA | Resilient injection: the webhook fails open, readiness without Valkey, Valkey HA with Sentinel, and pods with and without a sidecar work together (#635) | (added 2026-12-03) |
+| AEX, AIM, DEV | Multi-environment: export a pinned mock asset as a file, import it in another environment, and use it there (#709) | (added 2026-12-09) |
 
 ### 12.1 F0 — Foundations
 
@@ -6447,6 +6575,9 @@ Levels: **U** unit in `mimic-core`, **I** integration in `crates/*/tests`, **E**
 | INJ-22 | **I.** Running `mimic-init` twice, and after a first run whose IPv6 restore failed, results in rules that contain exactly one jump from each built-in chain per family (the fake restore scripts record the inputs; the generated input makes the jumps idempotent). **U.** With only `::1` (or no line) in `/proc/net/if_inet6` content, IPv6 is skipped; with a link-local or global address it is installed (unit test of the parser). |
 | INJ-23 | **E.** By default the chart runs 2 controller replicas with a PodDisruptionBudget `maxUnavailable: 1` and preferred anti-affinity on `kubernetes.io/hostname`; the controller NetworkPolicy exists and the webhook still admits pods with it applied; `helm uninstall` leaves the CRD and an existing `MimicWorkload`, and a reinstall with the same release name succeeds and keeps it. |
 | INJ-17 | **C.** `ghcr.io/thaliph/mimic-init` is built multi-arch, contains no shell, passes the image scan (no fixable HIGH/CRITICAL), and is signed with SBOM and provenance on release. The kind e2e runs on Kubernetes 1.33 (floor) and on the latest kind node image. |
+| INJ-24 | **U.** The injection patch sets `resources` of `mimic-init` to the `init_resources` of the injection configuration, as it sets those of `mimic-sidecar` (INJ-03). With the default configuration they are requests `10m` CPU and `16Mi` memory, limits `100m` CPU and `32Mi` memory; with `{}` the container has an empty `resources` and the rest of the patch is the same. |
+| INJ-25 | **U.** `MIMIC_INJECT_INIT_RESOURCES` is JSON, read as `MIMIC_INJECT_SIDECAR_RESOURCES` is (INJ-08). Absent, it has the default of INJ-24. A valid value replaces the default. A value that is not JSON for `resources` makes the controller exit `2` with a message that names the variable; the sidecar value is checked the same way. Pods still start: while the controller is down, the webhook has `failurePolicy: Ignore` (HA-01, HA-05). |
+| INJ-26 | **U.** The controller checks every quantity in `MIMIC_INJECT_SIDECAR_RESOURCES` and `MIMIC_INJECT_INIT_RESOURCES` at startup, with the Kubernetes quantity grammar. The grammar is a decimal number, then an optional suffix: `n`, `u`, `m`, `k`, `M`, `G`, `T`, `P`, `E`, `Ki`, `Mi`, `Gi`, `Ti`, `Pi`, `Ei`, or an exponent such as `e6`. These values pass: `100m`, `0.5`, `1Gi`, `128974848`, `129e6`. These values make the controller exit `2`: `abc`, `1.2.3Mi`, `-1`, an empty string, and a unit that does not exist. The controller also exits `2` if a request is greater than the limit of the same key, for `cpu`, `memory`, and every other key. The `ConfigError` names the variable and the resource key, for example `limits.memory`. It does not repeat the whole value. Pods still start (INJ-25). |
 
 ### 12.3 F2 — HTTP-aware proxy, access logs, RED metrics
 
@@ -7042,13 +7173,14 @@ Levels as in §12.2, plus **M** (main session, recorded on the PR).
 |---|---|
 | CHT-01 | **E** (`helm lint`, `scripts/check-chart.sh`). `helm lint --strict deploy/helm/mimic -f deploy/helm/mimic/values-production.yaml` passes. |
 | CHT-02 | **E** (`helm template`, `scripts/check-chart.sh`). Pod Security `restricted` for every pod template of the overlay render: no `hostNetwork`, `hostPID`, `hostIPC` or `hostPath` volume; `runAsNonRoot: true` and `seccompProfile.type: RuntimeDefault` on the pod or on each container; every container and init container has `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]` and no `capabilities.add`. The overlay adds no privilege: no rendered container adds a capability (`mimic-init`, which needs `NET_ADMIN` and `NET_RAW`, is injected, not rendered). |
-| CHT-03 | **E** (`helm template`, `scripts/check-chart.sh`). Every container and init container of the overlay render has `resources.requests` with `cpu` and `memory`, and `resources.limits` with `memory`. The controller, Valkey and exporter containers and the injected sidecar (`MIMIC_INJECT_SIDECAR_RESOURCES`) also have `limits.cpu`. Two containers are outside this check: `mimic-init` (added to injected pods by the webhook, which sets no resources: a gap of the injection patch, §7.1) and `mimic-load` (resources from the controller's `MIMIC_LOAD_RESOURCES` default, not a chart value). They are not in the render. |
+| CHT-03 | **E** (`helm template`, `scripts/check-chart.sh`). Every container and init container of the overlay render has `resources.requests` with `cpu` and `memory`, and `resources.limits` with `memory`. The controller, Valkey and exporter containers and the injected sidecar (`MIMIC_INJECT_SIDECAR_RESOURCES`) also have `limits.cpu`. The injected `mimic-init` (`MIMIC_INJECT_INIT_RESOURCES`) has requests with `cpu` and `memory` and limits with `cpu` and `memory`. One container is outside this check: `mimic-load` (resources from the controller's `MIMIC_LOAD_RESOURCES` default, not a chart value). It is not in the render. |
 | CHT-04 | **E** (`helm template`, `scripts/check-chart.sh`). Every `image` of the overlay render, and the values of `MIMIC_INJECT_SIDECAR_IMAGE` and `MIMIC_INJECT_INIT_IMAGE`, is `repository@sha256:` followed by 64 lowercase hex digits; no reference is by tag alone. `image.digest` and `inject.initImage.digest` of the overlay are set. |
 | CHT-05 | **E** (`helm template`, `scripts/check-chart.sh`). The overlay render has: the controller Deployment with 3 replicas and two `topologySpreadConstraints` (`maxSkew: 1`, `whenUnsatisfiable: ScheduleAnyway`, on `topology.kubernetes.io/zone` and on `kubernetes.io/hostname`, selecting `app.kubernetes.io/name: mimic-controller`); the PodDisruptionBudget `<release>-controller` with `maxUnavailable: 1`; `priorityClassName: mimic-critical` on the controller and Valkey pods; the ServiceMonitor `<release>-controller`, the PodMonitors `<release>-sidecar` and `<release>-valkey`, and the Valkey exporter; no object `<release>-prometheus*` or `<release>-grafana*`, no MimicLoadTest CRD and no ValidatingAdmissionPolicy `mimic-load-job` (the one of `<release>-injector` stays); `networkPolicy.webhookFrom` holds one `ipBlock`; `MIMIC_LOG` of the controller and `MIMIC_LOG` of the injected sidecars are `info`; `valkey.persistence.enabled` is true; from #635 `valkey.ha.enabled` is true (HA-13). |
 | CHT-06 | **E** (`scripts/check-chart.sh`). `values-production.yaml` holds no secret: no non-empty scalar other than a boolean at a key path that names a password, passwd, token, secret, credential or private key, and no PEM block (`-----BEGIN`), known token prefix (`AKIA`, `ghp_`, `sk_live_`) or JWT (`eyJ` followed by a dot-separated token). The rules are in `scripts/lib/render-checks.sh`, shared with ADM-68. |
 | CHT-07 | **M** (main session, recorded on the PR). `trivy config` on a directory holding the overlay render (`helm template … -f values-production.yaml`) reports no HIGH or CRITICAL finding. |
 | CHT-08 | **E** (kind, `scripts/e2e.sh` section `cht_08`). One install with the overlay, with the kind adaptations listed in the script header (locally built images by tag, no Prometheus Operator CRDs, no webhook source CIDR, a PriorityClass `mimic-critical` created by the script): the controller Deployment has 3 Ready replicas, the Valkey StatefulSet is Ready, and the live PodDisruptionBudget, topology spread constraints and priority class are those of CHT-05. |
 | CHT-09 | **D** (review). `docs/wiki/Install.md` has a section *Production install* that explains each value of the overlay and each placeholder; `docs/wiki/Configuration.md` lists `controller.priorityClassName`, `valkey.priorityClassName` and `controller.topologySpreadConstraints`, and the overlay's values that differ from the defaults. |
+| CHT-10 | **E** (`helm template`, `scripts/check-chart.sh`). The rules of every `Role` and `ClusterRole` in five renders are the lines of `scripts/rbac-allowlist.txt`. The renders are: the default values; the overlay `values-production.yaml`; `loadTest.enabled`, `valkey.ha.enabled`, `valkey.metrics.enabled`, `metrics.podMonitor.enabled`, `monitoring.prometheus.enabled`, `monitoring.grafana.enabled` and `monitoring.dashboards.enabled` all set to `true`; `monitoring.prometheus.enabled` with `monitoring.prometheus.namespaces` set to `[apps]`; `mesh.enabled=false` with `loadTest.enabled=true`. The file has one line per rule: `Kind/name\|apiGroups\|resources\|verbs\|resourceNames`. A rule that the file does not hold fails the check. A line that no render has fails the check. The message names the rule and the role, and tells you to update the file. |
 
 ### 12.19 Benchmarks (#436)
 
@@ -7878,7 +8010,7 @@ of a risk: a criterion is a mitigation, and a §11.1 item is an accepted risk.
 
 | ID | Criterion |
 |---|---|
-| THM-01 | **D** (review). `docs/security/THREAT_MODEL.md` has the threat table between the lines `<!-- thm-threats:begin -->` and `<!-- thm-threats:end -->`. <ul><li>The columns are, in this order: `ID`, `Attacker`, `STRIDE`, `Asset`, `Impact`, `Mitigation`, `Residual risk`, `Detection`, `References`.</li><li>The table has one row for each attacker of backlog §5.1 (`docs/engineering/backlog-2026-11-28.md`), and no other row: <ol><li>a malicious workload (an app container of an injected pod);</li><li>a namespace user;</li><li>a compromised sidecar;</li><li>a compromised controller;</li><li>a compromised Valkey;</li><li>a malicious client;</li><li>a malicious upstream;</li><li>a poisoned capture;</li><li>a user of the UI and the read API;</li><li>a cross-namespace attacker;</li><li>a CA thief;</li><li>a supply-chain attacker;</li><li>a denial of service.</li></ol></li><li>The row IDs are `T-01` to `T-13`, in the order of the list.</li><li>`STRIDE` holds one or more of the letters `S`, `T`, `R`, `I`, `D` and `E`.</li><li>`Detection` names a log line, a metric, a Kubernetes event or a Kubernetes audit log that exists in this spec or in Kubernetes. If no signal exists, the cell starts with `none`.</li><li>`Residual risk` is `none`, or it states what stays possible after the mitigation.</li></ul>The review checks each statement against §11 and §11.1, and each criterion against its text. |
+| THM-01 | **D** (review). `docs/security/THREAT_MODEL.md` has the threat table between the lines `<!-- thm-threats:begin -->` and `<!-- thm-threats:end -->`. <ul><li>The columns are, in this order: `ID`, `Attacker`, `STRIDE`, `Asset`, `Impact`, `Mitigation`, `Residual risk`, `Detection`, `References`.</li><li>The table has one row for each attacker of backlog §5.1 (`docs/engineering/backlog-2026-11-28.md`) and of #709, and no other row: <ol><li>a malicious workload (an app container of an injected pod);</li><li>a namespace user;</li><li>a compromised sidecar;</li><li>a compromised controller;</li><li>a compromised Valkey;</li><li>a malicious client;</li><li>a malicious upstream;</li><li>a poisoned capture;</li><li>a user of the UI and the read API;</li><li>a cross-namespace attacker;</li><li>a CA thief;</li><li>a supply-chain attacker;</li><li>a denial of service;</li><li>from #709, a cross-environment user (asset export and import).</li></ol></li><li>The row IDs are `T-01` to `T-14`, in the order of the list.</li><li>`STRIDE` holds one or more of the letters `S`, `T`, `R`, `I`, `D` and `E`.</li><li>`Detection` names a log line, a metric, a Kubernetes event or a Kubernetes audit log that exists in this spec or in Kubernetes. If no signal exists, the cell starts with `none`.</li><li>`Residual risk` is `none`, or it states what stays possible after the mitigation.</li></ul>The review checks each statement against §11 and §11.1, and each criterion against its text. |
 | THM-02 | **D** (review). `docs/security/THREAT_MODEL.md` has the data inventory between the lines `<!-- thm-data:begin -->` and `<!-- thm-data:end -->`. <ul><li>The columns are, in this order: `ID`, `Place`, `Content`, `Redaction`, `Retention`, `Deletion`, `References`.</li><li>The row IDs are `D-01`, `D-02` and so on.</li><li>The table has one row for each place where captured data, or data that mimic derives from it, can exist: <ul><li>the memory of the sidecar;</li><li>the admin routes `/discovery` and `/egress` of the sidecar;</li><li>the `emptyDir` `mimic-trust` of the pod (`/mimic`);</li><li>a push or a pull in flight;</li><li>the memory of the controller;</li><li>the data keys of a deployment in Valkey;</li><li>the bookkeeping keys and the indexes in Valkey;</li><li>the load-test keys in Valkey;</li><li>the generator pod of a load test;</li><li>the files of Valkey on its volume (AOF and `dump.rdb`);</li><li>a backup;</li><li>the read API and the UI;</li><li>the logs;</li><li>the metrics and the bundled Prometheus;</li><li>the Kubernetes objects that mimic writes.</li></ul></li><li>`Retention` gives the event or the time that ends the data, and the variable that sets it. The row of the data keys gives the retention in mock of #609 (MRT-01, MRT-04).</li><li>`Deletion` gives the action of an operator. If no action exists, the cell starts with `none`, and `References` names a §11.1 item.</li></ul> |
 | THM-03 | **C** (`scripts/check-threat-model.sh`, in the `docs` job of `ci.yml`; the self-test `scripts/test_check_threat_model.sh` runs first in the same job). The script reads `docs/security/THREAT_MODEL.md` and `docs/SPEC.md`, or two files given as arguments. It exits 0 when every row of both tables is valid. Otherwise it exits 1 and writes one line for each invalid row, with the file, the row ID and the cause. A row is invalid when: <ul><li>its number of cells is not the number of columns of its table, or a cell is empty;</li><li>its ID is not unique in its table;</li><li>its `References` cell names no criterion and no §11.1 item;</li><li>it names a criterion ID that has no row in a criteria table of `docs/SPEC.md`;</li><li>it names a §11.1 text that no item of §11.1 holds;</li><li>in the threat table, its `Residual risk` is not `none` and it names no §11.1 item.</li></ul>The script also exits 1 when: <ul><li>a marker line is missing, or a table has no row;</li><li>a line between the markers is blank, has an indent, or does not start and end with `|` (GFM renders such a line as a row, or ends the table);</li><li>the line after the header is not a separator (`|---|`) with the number of columns of the header.</li></ul> The self-test runs the script on fixture files: a valid pair exits 0, and each invalid case above exits 1 with its cause. It runs under gawk and under mawk (the `awk` of the runner). `scripts/ci_plan.py` classifies both scripts as `docs`, so that a change to them runs the `docs` job (`scripts/test_ci_plan.py`). |
 
@@ -8099,6 +8231,37 @@ Level: **E** kind e2e in `scripts/e2e-journey.sh`. It is a manual run: `CLUSTER=
 | JRN-03 | **E.** Through a loopback port-forward to the controller read API, `GET /v1/workloads/jrn-app/front/endpoints` lists the expected inbound and outbound templates (`users.jrn-upstream.svc:8080` and `provider.jrn-upstream.svc`), `GET /v1/workloads/jrn-app/front/openapi` exports valid OpenAPI 3.1 documents matching those templates, and zero secret canaries appear in any API response, controller log, or sidecar log. |
 | JRN-04 | **E.** Switching `front` to `mode: mock` with `spec.mock.match: strict` and `spec.mock.tcp: refuse` converges `status.mode.mode == "mock"`, `status.mode.pods == 2`, and `ModeApplied=True`. Recorded HTTP and HTTPS calls return `200`; an unrecorded call returns `599` with `x-mimic-miss: 1`; an opaque TCP connection to `tcp-echo` is refused; and `users`, `provider`, and `tcp-echo` record a zero request/connection delta. |
 | JRN-05 | **E.** Enabling `loadTest.enabled=true` runs one `MimicLoadTest` against `front` in `mock` to `Succeeded` with a non-empty summary and zero real upstream calls. Uninstalling the release, deleting mimic CRDs and `mimic-system`, and restarting `front` leaves `front` running with zero mimic containers or annotations and serving `200` against live `users` and `provider`. The script writes a deterministic JSON timing summary (`schema_version: 1`, sorted keys, no secrets). |
+
+### 12.43 AEX — Export of a mock asset (#709)
+
+The spec text is §7.3, §7.5, §9, §10.2 and §11.1. Levels are as in §12.2. Test names start with the criterion ID (`aex_01_…`).
+
+| ID | Criterion |
+|---|---|
+| AEX-01 | **U** (`mimic-core` `asset` module, and the fuzz target `fuzz/fuzz_targets/asset.rs`). `AssetFile::from_json(text, max)` reads an asset file (§7.5). <ul><li>A text longer than `max` bytes gives `too_large` before any parse.</li><li>Each of these gives `invalid`: a text that is not JSON; an unknown key at any level of the file outside `set`; a `format` other than `mimic-asset/1`; a `set` that `EgressSet::from_json` refuses, or of format 1; an `asset` that is not 64 lower-case hex; a `namespace` that is not a DNS-1123 label (a name of 64 characters, or with a `.`); a `deployment` that is not a DNS-1123 name (254 characters); an `environment` that is not a DNS-1123 label; a `pinned_at` that is not RFC 3339.</li><li>A `pinned_at` of `2026-12-09T10:00:00.123456789012345678901234567890+01:00` gives `2026-12-09T09:00:00.123Z`. A `pinned_at` of `9999-12-31T23:59:59-01:00` (year 10000 in UTC) or `0000-01-01T00:30:00+01:00` (year -1 in UTC) gives `invalid`. A `source` with a `deployment` of 253 characters, a `namespace` and an `environment` of 63 characters each, and such a `pinned_at` serialises to at most 467 bytes.</li><li>A file whose `asset` is not the SHA-256 of the canonical bytes of `set` (`EgressSet::to_json`) gives `digest`.</li><li>A valid file gives the canonical bytes of `set` and the `source`. The same set with other whitespace or key order gives the same bytes and digest.</li><li>`AssetFile::to_json(set_bytes, source)` writes sorted keys, puts `set_bytes` in the file unchanged, and omits `environment` when it is absent. For each set that `EgressSet::project` makes in the property test, `from_json(to_json(…))` gives the same bytes.</li><li>The fuzz target reads arbitrary bytes with `from_json`: it never panics, and an accepted file writes and reads back byte for byte.</li></ul> |
+| AEX-02 | **U** (`mimic-core`, `proptest`, at least 10 000 cases). `EgressSet::redaction_change(&Redactor)` gives `None` when the redaction of §7.3 changes nothing in the set, else the first class of change in this order: `authority` (an authority key), `template` (an endpoint template), `sample` (a sample, with the outbound request view on the request). <ul><li>The generator of reports makes gRPC samples (with messages, trailers and `-bin` metadata) in at least a quarter of the cases.</li><li>For each report `R` that passes the §7.3 check and each redactor `X`, `EgressSet::project(R.re_redact(X))` gives `None` for `X`, for `Redactor::default()`, and for each redactor `Y` whose names are a subset of the names of `X`.</li><li>A canary under a name of `X` that the pin redactor lacks, at a random place of a sample, gives `Some(sample)` for `X`. The places are: a query, a header, a form or a JSON body at any depth, in the request or the response; the query of a URL-valued header (`Location`, `Referer`, `Link`); a field of a gRPC message; a gRPC trailer; a `-bin` metadata header.</li><li>A JWT as a literal segment of a template gives `Some(template)`. A host that a detector catches as an authority key gives `Some(authority)`.</li><li>The function returns no value of the set.</li></ul> |
+| AEX-03 | **I** (controller UI router, real Valkey). An asset pinned by `POST /v1/workloads/<ns>/<dep>/assets` exists. <ul><li>`GET /v1/workloads/<ns>/<dep>/assets/<sha256>` answers `200` `application/json` with the `Content-Disposition` of §7.5. The body reads with `AssetFile::from_json`. Its `set` bytes are the bytes of `:asset:<sha256>`, its `asset` is `<sha256>`, and its `source` holds `namespace`, `deployment` and `pinned_at` (the score in `:assets`).</li><li>`HEAD` gives the same status and headers, with no body.</li><li>A digest that is not 64 lower-case hex gives `400`. A digest that is not a live member of `:assets` gives `404`. Stored bytes changed in Valkey give `500`, the ERROR `pinned mock asset unreadable`, and no byte of the asset. Valkey stopped gives `503`.</li><li>A name added to `spec.discovery.redact` of `<ns>/<dep>` after the pin, with a value under that name in a sample of the asset, gives `422` `{"error": "redaction", "class": "sample"}` and one WARN `mock asset export refused` with `reason` `redaction`. No answer and no log line holds the value. After a new pin, the export of the new asset answers `200`.</li><li>A request with `Host: evil.example` gives `403`.</li><li>Each `200` `GET` writes one INFO `mock asset exported` with `namespace`, `deployment`, `asset` and `bytes`. A canary in a sample of the set is in no log line.</li><li>`mimic_asset_transfers_total{direction="export"}` counts `ok`, `not_found`, `unreadable`, `redaction` and `unavailable`.</li><li>`PATCH` gives `405` with `Allow: GET, HEAD, PUT`.</li></ul> |
+| AEX-04 | **I** (controller binary) and **E** (`helm template`, `scripts/check-chart.sh`). <ul><li>Without `MIMIC_ENVIRONMENT`, the exported `source` has no `environment`. With `MIMIC_ENVIRONMENT=prod`, it has `"environment": "prod"`.</li><li>`MIMIC_ENVIRONMENT=Prod_1` or a value of 64 characters exits `2` before the controller listens (FND-01). The message names the variable and repeats no value.</li><li>The controller env of the default render has no `MIMIC_ENVIRONMENT`. `--set environment=prod` sets `MIMIC_ENVIRONMENT=prod` on the controller container.</li></ul> |
+
+### 12.44 AIM — Import of a mock asset (#709)
+
+The spec text is §7.3, §7.5, §9, §10.2, §11 and §11.1. Levels are as in §12.2. Test names start with the criterion ID (`aim_01_…`).
+
+| ID | Criterion |
+|---|---|
+| AIM-01 | **E** (`helm template`, `scripts/check-chart.sh`), **U** (`mimic-core` `mock::effective`) and **I** (controller binary). <ul><li>The default render sets `MIMIC_ASSET_IMPORT=false` on the controller container. With `--set assets.import.enabled=true`, it sets `MIMIC_ASSET_IMPORT=true`. `values-production.yaml` sets `assets.import.enabled: false`, and its render sets `MIMIC_ASSET_IMPORT=false`.</li><li>No render gives the controller a rule that names `namespaces`. The ClusterRole of the controller is the same with and without `assets.import.enabled`.</li><li>The `MimicWorkload` CRD accepts `spec.mock.assetImport` (`boolean`, default `false`, with a `description`) and refuses a string value. `deploy/helm/golden/default.yaml` holds the field and the variable, and matches the default render.</li><li>**U**: the deployment accepts imports only when at least one `MimicWorkload` names it and each of them has `spec.mock.assetImport: true`. One `MimicWorkload` without the field, or with `false`, makes it refuse, whatever the `spec.mode` of each.</li><li>`MIMIC_ASSET_IMPORT=yes` exits `2` before the controller listens (FND-01), with a message that names the variable.</li></ul> |
+| AIM-02 | **I** (controller UI router, real Valkey, fake API server that counts the requests of the controller). A file exported by AEX-03 from `prod/pay` is sent with `PUT /v1/workloads/dev/pay/assets/<sha256>`. Each case gives the status, the JSON `error`, and the WARN `mock asset import refused` `reason` and `mimic_asset_transfers_total{direction="import"}` `result` of §7.5: <ul><li>`Host: evil.example`: `403`, with no WARN, `result` `host`. `PATCH`: `405`, with no WARN, `result` `method`.</li><li>A cross-site `Origin`, or `Sec-Fetch-Site: cross-site`: `403` `csrf`. No `Content-Type: application/json`: `415`, `media_type`.</li><li>`MIMIC_ASSET_IMPORT=false`: `403` `import_disabled`.</li><li>The `MimicWorkload` cache is not synced: `503` `not_synced`. No `MimicWorkload` names `pay` in `dev`: `404` `workload`. The `MimicWorkload` of `dev/pay` has no `spec.mock.assetImport`, or `false`: `403` `workload`. A second `MimicWorkload` of `dev/pay` without the field makes a first one with `true` refuse the same way.</li><li>`Content-Length` of `MIMIC_SIDECAR_API_MAX_EGRESS` plus 64 KiB plus one byte: `413`, `too_large`. A chunked body over the cap: `413`, and the controller reads no byte past the cap.</li><li>Order, with a counting body stream: a body that is not JSON, sent to a deployment that does not accept imports, gives `403` `workload`, and the controller reads no byte of the body. A body over the cap, sent while import is off, gives `403` `import_disabled`.</li><li>While an import reads a body that the test holds open, a second import gets `503` `busy` with `Retry-After: 1`, at once. A body that sends no byte for 30 s gives `408` `timeout` and frees the permit. A body that sends one byte each 20 s gives `408` `timeout` at the total deadline (60 s at the default cap), and frees the permit. A valid file sent in 3 parts with 20 s between them (40 s in all, longer than the idle deadline) gives `201`.</li><li>The `MimicWorkload` of `dev/pay` changes to `spec.mock.assetImport: false` while the test holds the body open. When the body ends, the answer is `403` `workload`, and `valkey-cli --scan` shows no new key.</li><li>A body that is not JSON, or a file with an extra key: `400` `invalid`.</li><li>A path digest other than `asset`, or a `set` changed after the export: `422` `digest`.</li><li>A `set` with a canary under a name of the `spec.discovery.redact` of `dev/pay`: `422` with `"class": "sample"`, `redaction`. No answer and no log line holds the canary.</li><li>`MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` live assets exist, and `<sha256>` is not one of them: `507`, `limit`. Valkey stopped: `503`, `unavailable`.</li><li>No case sends a request to the fake API server.</li></ul> After each refusal, `valkey-cli --scan` shows no new key of `dev/pay`. |
+| AIM-03 | **I** (controller UI router and sidecar API `/egress`, real Valkey). A `MimicWorkload` names `pay` in `dev`, in `discovery`, with `spec.mock.assetImport: true`. <ul><li>The first `PUT` of the file answers `201` with `{"asset", "bytes", "pinned_at"}`. `:asset:<sha256>` of `dev/pay` holds the exact `set` bytes of `prod/pay`. `:assets` has the member `<sha256>`. `:asset-sources` has the `source` of the file. Each of the three keys has a finite `PTTL` of at most `MIMIC_STORE_TTL`.</li><li>A second `PUT` answers `200` with the same `pinned_at`, also when `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` live assets exist. The three keys are unchanged. One Valkey script makes the three writes, after all its checks, so no other client sees one of the keys without the others. A `PUT` that gets `200` writes no `:asset-sources` field. An asset that `dev/pay` pinned itself and that a file then imports keeps `origin: pinned`.</li><li>Each `201` and `200` writes one INFO `mock asset imported` with `outcome` `created` or `exists` and the `source_*` fields. `mimic_asset_transfers_total{direction="import"}` counts `ok` and `exists`.</li><li>Before and after the import, a pull of a `dev/pay` pod gets the same `ETag` and `Mimic-Mode`.</li><li>After `spec.mode: mock` and `spec.mock.asset: <sha256>`, a pull gets `200` with `ETag: "2-<sha256>"`, the `ETag` that a `prod/pay` pod pinned to the same asset gets (MAP-03).</li></ul> |
+| AIM-04 | **I** (controller status reconciler and UI router, real Valkey). <ul><li>`GET /v1/workloads/dev/pay/assets` lists an imported asset with `origin: imported` and its `source`, and a pinned asset with `origin: pinned` and no `source`. A field of `:asset-sources` that does not parse gives `origin: imported` and no `source`.</li><li>Each status pass sets the expiry of `:asset-sources` as it sets the expiry of `:assets` (MAP-04). It removes each field whose `<sha256>` is not a live member of `:assets`.</li><li>With no `MimicWorkload` left, `:asset-sources` has a finite `PTTL` of at most `MIMIC_STORE_TTL`.</li></ul> |
+
+### 12.45 DEV — A dev environment uses the mocks of production (#709)
+
+Level: **E** kind e2e, section `dev_01` of `scripts/e2e-journey.sh`, after `jrn_04` and before `jrn_05`. It is a manual run, as for JRN (§12.42). One cluster plays both environments: the namespace `jrn-app` is production, and `jrn-dev` is dev. The trap deletes `jrn-dev` and the asset file.
+
+| ID | Criterion |
+|---|---|
+| DEV-01 | **E.** Setup: the script runs `helm upgrade` with `assets.import.enabled=true` and `environment=jrn`. It creates the namespace `jrn-dev` with the injection label of `jrn-app`. It deploys `front` in `jrn-dev` with a `MimicWorkload` in `discovery` and `spec.mock.assetImport: true`. The `MimicWorkload` of `jrn-app/front` has no `spec.mock.assetImport`. Steps and results: <ol><li>The script pins the outbound set of `jrn-app/front` (`POST …/assets`, `201`). It exports the asset with `GET …/assets/<sha256>` to a file of mode `0600` in a temporary directory. The `source` of the file names `jrn`, `jrn-app` and `front`.</li><li>`PUT /v1/workloads/jrn-dev/front/assets/<sha256>` answers `201`. A second `PUT` answers `200`.</li><li>Until the next step, the `/egress` `ETag` of each `jrn-dev/front` pod stays as it was before the import.</li><li>The script sets `jrn-dev/front` to `mode: mock`, `spec.mock.match: strict` and `spec.mock.asset: <sha256>`. It sets the same `spec.mock.asset` on `jrn-app/front`. Both converge to `ModeApplied=True`.</li><li>From `client`, the recorded HTTP and HTTPS calls through `jrn-dev/front` answer `200`. An unrecorded call answers `599` with `x-mimic-miss: 1`. `users` and `provider` record a zero delta of requests.</li><li>Each pod of `front` in both namespaces exposes `mimic_mock_set_info{etag="2-<sha256>"} 1`.</li></ol> The JSON summary of JRN-05 has the step key `dev_01_promote_s`. |
+| DEV-02 | **E.** On the cluster of DEV-01: <ul><li>`PUT /v1/workloads/jrn-app/front/assets/<sha256>` answers `403` `{"error": "workload"}`, because the `MimicWorkload` of `jrn-app/front` does not set `spec.mock.assetImport`. The controller writes one WARN `mock asset import refused` with `reason` `workload`.</li><li>`kubectl auth can-i` as the controller service account answers `no` for `get`, `list` and `watch` on `namespaces`.</li><li>No secret canary of JRN-02 is in the asset file, in an answer of the export or import routes, or in a controller log line.</li></ul> |
 
 ## 13. Test strategy
 

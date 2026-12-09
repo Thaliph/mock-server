@@ -1024,6 +1024,7 @@ wait_tcp_increase() {
 log "inj_13: an injected app rolls out Ready, carries traffic both ways and follows its readiness"
 ns_fresh inj-13-up
 ns_fresh inj-13 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
+wait_webhook_ready inj-13 || fail "inj_13: the injection webhook is not ready for inj-13"
 kubectl apply -f - >/dev/null <<YAML
 apiVersion: apps/v1
 kind: Deployment

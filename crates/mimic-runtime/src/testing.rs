@@ -170,6 +170,9 @@ pub fn run_within(
     for (k, v) in env {
         command.env(k, v);
     }
+    // Its own process group, so that the deadline can kill the grandchildren too.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = command.spawn().expect("binary runs");
     // The pipes are read on threads, so that a full pipe cannot block the child.
     let stdout = read_all(child.stdout.take().expect("piped"));
@@ -180,18 +183,34 @@ pub fn run_within(
             break status;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_group(&mut child);
             panic!("process still running after {timeout:?}");
         }
         thread::sleep(Duration::from_millis(20));
     };
-    // A grandchild that keeps a pipe open must not hold the test past the deadline either.
-    let output = |rx: Receiver<String>| {
-        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .unwrap_or_else(|_| panic!("output still open after {timeout:?}"))
+    // A grandchild that keeps a pipe open must not hold the test past the deadline either; the
+    // pipes get a short minimum wait, so that a process that ends just before it is not failed.
+    let output_until = deadline.max(Instant::now() + Duration::from_secs(1));
+    let mut output = |rx: Receiver<String>| {
+        rx.recv_timeout(output_until.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|_| {
+                kill_group(&mut child);
+                panic!("output still open after {timeout:?}")
+            })
     };
     (status, output(stdout), output(stderr))
+}
+
+/// Kills `child` and, where the platform allows, its whole process group; reaps `child`.
+fn kill_group(child: &mut Child) {
+    // `kill(1)` instead of `libc::kill`: the crate has no `unsafe` and no `libc`.
+    #[cfg(unix)]
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{}", child.id())])
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Minimal HTTP/1.1 GET; returns the status code and the body.
@@ -276,5 +295,84 @@ mod tests {
             &[],
             Duration::from_millis(500),
         );
+    }
+
+    /// Runs `script` under `run_within` with `$PIDFILE` set; returns the panic message and the
+    /// pid the script wrote to `$PIDFILE`.
+    fn run_failing(name: &str, script: &str, timeout: Duration) -> (String, u32) {
+        let pidfile = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&pidfile);
+        let path = pidfile.to_str().unwrap().to_string();
+        let started = Instant::now();
+        let failed = std::panic::catch_unwind(|| {
+            run_within("sh", &["-c", script], &[("PIDFILE", &path)], timeout)
+        })
+        .expect_err("the deadline fails the call");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let message = failed
+            .downcast_ref::<String>()
+            .cloned()
+            .expect("panic message");
+        let pid = std::fs::read_to_string(&pidfile)
+            .expect("script wrote its pid")
+            .trim()
+            .parse()
+            .expect("pid");
+        let _ = std::fs::remove_file(&pidfile);
+        (message, pid)
+    }
+
+    /// True once `pid` is gone; a zombie that nobody reaped yet counts as gone.
+    fn gone(pid: u32) -> bool {
+        for _ in 0..100 {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Err(_) => return true,
+                Ok(stat)
+                    if stat
+                        .rsplit_once(')')
+                        .is_some_and(|(_, r)| r.starts_with(" Z")) =>
+                {
+                    return true;
+                }
+                Ok(_) => thread::sleep(Duration::from_millis(50)),
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn fnd_01_run_kills_the_grandchildren_at_the_deadline() {
+        let (message, pid) = run_failing(
+            "fnd01-running",
+            "sleep 300 & echo $! > $PIDFILE; wait",
+            Duration::from_millis(500),
+        );
+        assert!(message.contains("still running after"), "{message}");
+        assert!(gone(pid), "grandchild {pid} outlives the call");
+    }
+
+    #[test]
+    fn fnd_01_run_kills_a_grandchild_that_keeps_the_pipes_open() {
+        let (message, pid) = run_failing(
+            "fnd01-open",
+            "sleep 300 & echo $! > $PIDFILE",
+            Duration::from_millis(500),
+        );
+        assert!(message.contains("output still open after"), "{message}");
+        assert!(gone(pid), "grandchild {pid} outlives the call");
+    }
+
+    #[test]
+    fn fnd_01_run_waits_for_the_pipes_of_a_process_that_ends_just_before_the_deadline() {
+        // Ends at 0.3 s of 0.5 s; the grandchild closes the pipes at 0.7 s: 0.2 s past the deadline,
+        // 0.6 s before the 1 s minimum wait ends.
+        let (status, stdout, _) = run_within(
+            "sh",
+            &["-c", "(sleep 0.7; echo late) & sleep 0.3"],
+            &[],
+            Duration::from_millis(500),
+        );
+        assert!(status.success());
+        assert_eq!(stdout, "late\n");
     }
 }

@@ -83,6 +83,11 @@ inject:
   sidecarResources:
     requests: {cpu: 50m, memory: 64Mi}
     limits: {memory: 128Mi}
+  # Resources of mimic-init in injected pods (INJ-24). It runs for tens of milliseconds; iptables-restore peaks near
+  # 12 MiB, so the memory limit leaves about 2.5 times headroom.
+  initResources:
+    requests: {cpu: 10m, memory: 16Mi}
+    limits: {cpu: 100m, memory: 32Mi}
   # MIMIC_LOG given to mimic-sidecar.
   sidecarLogLevel: info
 

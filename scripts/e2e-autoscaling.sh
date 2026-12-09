@@ -103,6 +103,7 @@ for ns in "$APP_NS" "$CLIENT_NS"; do
   kubectl create namespace "$ns" >/dev/null
 done
 kubectl label namespace "$APP_NS" mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged >/dev/null
+wait_webhook_ready "$APP_NS" || fail "the injection webhook is not ready for $APP_NS"
 kubectl -n "$APP_NS" create configmap apps-code --from-file=service.py=scripts/e2e/apps/service.py >/dev/null
 kubectl apply -f - >/dev/null <<YAML
 apiVersion: apps/v1
