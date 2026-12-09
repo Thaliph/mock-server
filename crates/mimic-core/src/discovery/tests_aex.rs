@@ -473,3 +473,29 @@ fn aex_02_the_first_class_is_authority_then_template_then_sample() {
     let debug = format!("{:?}", all.redaction_change(&x()));
     assert_eq!(debug, "Some(Authority)");
 }
+
+#[test]
+fn aex_02_the_request_has_the_outbound_view_and_the_response_not() {
+    let base = pinned(false);
+    let header = |side: &str| {
+        let mut v = serde_json::to_value(&base).unwrap();
+        let sample = &mut v["authorities"][AUTHORITY]["endpoints"][0]["samples"][0];
+        sample[side]["headers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["x-plain", "visible"]));
+        let mut s: Sample = serde_json::from_value(sample.take()).unwrap();
+        s.reseal();
+        *sample = serde_json::to_value(&s).unwrap();
+        EgressSet::from_json(&v.to_string()).unwrap()
+    };
+    // A header outside the allowlist of §6.1 is redacted in a request only.
+    assert_eq!(
+        header("request").redaction_change(&Redactor::default()),
+        Some(RedactionChange::Sample)
+    );
+    assert_eq!(
+        header("response").redaction_change(&Redactor::default()),
+        None
+    );
+}

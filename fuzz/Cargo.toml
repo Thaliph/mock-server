@@ -84,3 +84,10 @@ path = "fuzz_targets/held_request.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "asset"
+path = "fuzz_targets/asset.rs"
+test = false
+doc = false
+bench = false
