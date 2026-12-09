@@ -30,6 +30,14 @@ pub fn is_protobuf_media(media: &str) -> bool {
     media == "application/grpc" || media == "application/grpc+proto"
 }
 
+/// True for a `content-type` value of the `application/grpc*` family, in any case (RFC 9110: a
+/// media type is case-insensitive).
+pub fn is_grpc_content_type(value: &str) -> bool {
+    value
+        .get(.."application/grpc".len())
+        .is_some_and(|m| m.eq_ignore_ascii_case("application/grpc"))
+}
+
 /// The first message of `body`, a whole captured body, under the `grpc-encoding` header value.
 pub fn first_message(encoding: Option<&str>, body: &[u8]) -> Result<Message, Failure> {
     let mut parser = Parser::new();

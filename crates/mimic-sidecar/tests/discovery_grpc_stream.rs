@@ -64,6 +64,11 @@ impl Body for Paced {
 /// `grpc-status: 0`, `x-trace-bin` and `x-request-id`; the messages are the same whatever the
 /// request holds, and `size` bytes of padding go into each when it is not 0.
 async fn server(count: u64, size: usize) -> SocketAddr {
+    server_as(count, size, "application/grpc").await
+}
+
+/// As [`server`], with the `content-type` the server answers with.
+async fn server_as(count: u64, size: usize, content_type: &'static str) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -98,7 +103,7 @@ async fn server(count: u64, size: usize) -> SocketAddr {
                     Ok::<_, Infallible>(
                         Response::builder()
                             .status(200)
-                            .header("content-type", "application/grpc")
+                            .header("content-type", content_type)
                             .body(Paced(rx))
                             .unwrap(),
                     )
@@ -322,4 +327,31 @@ async fn grp_42_a_stream_over_256_kib_is_relayed_whole_and_recorded_without_mess
         ),
         1
     );
+}
+
+#[tokio::test]
+async fn grp_70_a_mixed_case_content_type_is_a_grpc_stream_too() {
+    let _logs = capture_logs();
+    let app = server_as(5, 0, "Application/GRPC").await;
+    let discovery = Discovery::start(&DiscoveryConfig::default(), Some("pod-a".into())).unwrap();
+    let f = fixture_discovery(Direction::Inbound, &discovery, move |_| Some(app)).await;
+    let mut sender = client(f.addr).await;
+    let (_, body, _) = call(&mut sender, message(0)).await;
+    assert_eq!(body, (1..=5).flat_map(message).collect::<Vec<u8>>());
+    counted(
+        &f.metrics,
+        "mimic_discovery_exchanges_total{direction=\"inbound\",result=\"recorded\"} 1",
+    )
+    .await;
+    let json = discovery.report().to_json().unwrap();
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let samples = find_samples(&value);
+    assert_eq!(samples.len(), 1);
+    let stream = samples[0]["response"]["stream"]
+        .as_array()
+        .expect("a stream");
+    assert_eq!(stream.len(), 4);
+    // The marks hold the pace of the stream: 4 gaps of 100 ms.
+    let total: u64 = stream.iter().map(|s| s["delay_ms"].as_u64().unwrap()).sum();
+    assert!((380..=600).contains(&total), "{total}");
 }

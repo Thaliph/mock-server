@@ -11,8 +11,8 @@
 #                 with the message {1: "ann"}.
 #
 # Each call writes one JSON access line to stdout (app, role, method, status), never a message or metadata. A client
-# line also says whether the answer carries the placeholder `mimic-token` (`mocked`, GRP-35): the server of the e2e
-# sends a real token, which only a mock replaces by its placeholder. A Watch line of the client also holds the
+# line also says whether the answer is the recorded message in full, with the placeholder `mimic-token` in the place of
+# the token (`mocked`, GRP-35): the server of the e2e sends a real token, which only a mock replaces. A Watch line of the client also holds the
 # numbers of the messages in the order they came (`order`) and the time from the first to the last (`span_ms`).
 import json
 import os
@@ -28,6 +28,7 @@ PORT = int(os.environ.get("PORT", "50051"))
 METHOD = "/pkg.Users/Get"
 WATCH = "/pkg.Users/Watch"
 STEP_SECONDS = 0.2
+PLACEHOLDER = "mimic-token"
 
 
 def varint(n):
@@ -47,6 +48,12 @@ def string(number, text):
 
 def message(number, inner):
     return varint(number << 3 | 2) + varint(len(inner)) + inner
+
+
+# What a mock replays of the answers of the server (GRP-35): every field of the recorded message, byte for byte, the real
+# token replaced by its placeholder. A server answer holds the real token, so it never equals these.
+REPLAYED_GET = string(1, "ann") + string(2, PLACEHOLDER) + message(3, varint(1 << 3 | 0) + varint(7))
+REPLAYED_WATCH = [varint(1 << 3 | 0) + varint(n) + (string(2, PLACEHOLDER) if n == 3 else b"") for n in range(1, 6)]
 
 
 def log(status, mocked=None, method=METHOD, **extra):
@@ -97,7 +104,7 @@ def call():
     while True:
         try:
             reply = stub(request, metadata=metadata, timeout=5)
-            log("OK", b"mimic-token" in reply)
+            log("OK", reply == REPLAYED_GET)
         except grpc.RpcError as error:
             log(error.code().name)
         try:
@@ -106,7 +113,7 @@ def call():
             span = round((time.monotonic() - first) * 1000)
             # Each message starts with field 1 (the tag 0x08), a number below 128.
             order = [r[1] for r in replies]
-            log("OK", any(b"mimic-token" in r for r in replies), method=WATCH, order=order, span_ms=span)
+            log("OK", replies == REPLAYED_WATCH, method=WATCH, order=order, span_ms=span)
         except grpc.RpcError as error:
             log(error.code().name, method=WATCH)
         time.sleep(1)

@@ -160,7 +160,10 @@ between calls are not compared, so with few recorded calls the first sample answ
 the recorded headers, the recorded **response message** framed as gRPC expects (5-byte prefix, uncompressed,
 `content-type: application/grpc`), and the recorded trailers: `grpc-status`, `grpc-message` and the others, in
 HTTP/2 trailers. A recorded error (`grpc-status` other than 0, no message) is answered with its status and message
-and no message. `-bin` trailers are not replayed.
+and no message. `-bin` trailers are not replayed, and neither are `grpc-encoding` and `grpc-accept-encoding` (the
+frame is never compressed). A trailer whose value no transport can send is dropped, `grpc-status` stays a valid
+number (else `0`), and the sidecar writes one WARN `mock trailer invalid` with the names (never the values) when it
+installs the set. `application/grpc` and `application/grpc+proto` are one media type for matching.
 
 The message is what was recorded, so it is redacted: a JWT, a token, a card or any high-entropy value is the
 placeholder (`mimic-jwt`, `mimic-token`, `mimic-secret`…), sent as a string in that field. A client that reads the

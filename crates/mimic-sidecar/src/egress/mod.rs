@@ -118,6 +118,9 @@ struct Held {
 #[derive(Clone, Default)]
 pub struct Snapshot(Arc<Mutex<Held>>, ModeState);
 
+/// The names listed by the line `mock trailer invalid`.
+const MAX_INVALID_NAMES: usize = 16;
+
 impl Snapshot {
     /// An empty snapshot of a sidecar in this mode state.
     pub fn new(mode: ModeState) -> Snapshot {
@@ -218,6 +221,17 @@ impl Snapshot {
             .as_deref()
             .and_then(normalize_etag)
             .map(Arc::<str>::from);
+        // Names only, once per installed set (spec §8, "Answer"): a recorded value is never logged.
+        let invalid = set.invalid_trailers();
+        if !invalid.is_empty() {
+            let count = invalid.len();
+            let names = invalid
+                .into_iter()
+                .take(MAX_INVALID_NAMES)
+                .collect::<Vec<_>>()
+                .join(",");
+            tracing::warn!(target: "egress", count, names, "mock trailer invalid");
+        }
         let old = std::mem::replace(
             &mut *self.held(),
             Held {

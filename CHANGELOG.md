@@ -251,6 +251,7 @@ All notable changes to mimic are documented in this file. The format follows
 
 - Every TCP socket of the sidecar (accepted, connected to the destination, pass-through) and of the controller's listeners and Valkey connections sets `TCP_NODELAY`: HTTP/2 through the sidecar no longer pays a ~40 ms Nagle and delayed-ACK stall per request (#480).
 - The read-only YAML of the resource view escapes U+0085, U+2028 and U+2029 in strings and keys (YAML 1.1 line breaks); the UI router serves the resource view only under `/ui/workloads/<ns>/<dep>/resources/` and the document page only under `/openapi/` (#474).
+- gRPC mock replay edges (#489): a replayed answer no longer holds the recorded `grpc-encoding` and `grpc-accept-encoding` (its frame is never compressed); `application/grpc` and `application/grpc+proto` match as one media type; a recorded trailer that no transport can send is dropped, `grpc-status` stays a valid number (else the status of the response header, else `0`), and the sidecar writes one WARN `mock trailer invalid` (names only) when it installs the snapshot; the sidecar records a gRPC response whose `content-type` is not lower case (`Application/GRPC`) as a stream. The 300 s cap of a replayed stream counts from its head, not from the request (documented, no change of behaviour).
 
 ### Documentation
 

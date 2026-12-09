@@ -134,6 +134,9 @@ pub struct Answer {
     pub(crate) trailers: Vec<(Box<str>, Box<str>)>,
     /// gRPC server streaming: the messages after the first, framed, with their recorded delay.
     pub(crate) steps: Vec<Step>,
+    /// gRPC: the names of the recorded trailers that were not kept, as no transport can send
+    /// them (spec §8, "Answer"). Never a value.
+    pub(crate) invalid: Vec<Box<str>>,
 }
 
 /// A message of a streamed answer after the first: its frame, and the recorded delay since the

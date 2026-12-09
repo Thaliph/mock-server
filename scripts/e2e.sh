@@ -3466,9 +3466,20 @@ kubectl -n grpc-28 logs deploy/grpc-a -c app --tail=-1 | jq -R -s -e --argjson n
 {
   for p in $(kubectl -n grpc-28 get pods -o jsonpath='{.items[*].metadata.name}'); do kubectl -n grpc-28 logs "$p" --all-containers --tail=-1; done
 } > "$WORK/grp35-logs.txt"
-for c in "${grpc_canaries[@]}"; do
-  if found -F "$c" "$WORK/grp35-logs.txt"; then fail "grp_35: a canary appears in a log"; fi
+# The reports of both workloads too: a mock never writes a raw value into one (GRP-35).
+for d in grpc-a grpc-b; do
+  curl -fs --max-time 10 "localhost:18082/v1/workloads/grpc-28/$d/report" > "$WORK/grp35-$d.json" \
+    || fail "grp_35: cannot read the report of $d"
 done
+for c in "${grpc_canaries[@]}"; do
+  for f in "$WORK/grp35-logs.txt" "$WORK/grp35-grpc-a.json" "$WORK/grp35-grpc-b.json"; do
+    if found -F "$c" "$f"; then fail "grp_35: a canary appears in ${f##*/}"; fi
+  done
+done
+# Leave grpc-b as the section found it (GRP-46): scaled back to its replica.
+kubectl -n grpc-28 scale deploy/grpc-b --replicas=1 >/dev/null
+kubectl -n grpc-28 rollout status deploy/grpc-b --timeout=3m >/dev/null \
+  || fail "grp_46: grpc-b did not come back after the scale-up"
 
 # --- Mock mode (F10, spec §8, §12.11 MCK-19; MCK-16 on a live connection) --------------------------------------------
 # front (injected, 2 pods) in mck-19 calls users (disc-22) and an HTTPS provider (mck-19-provider, not injected) in
