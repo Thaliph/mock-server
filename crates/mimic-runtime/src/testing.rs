@@ -190,7 +190,7 @@ pub fn run_within(
     };
     // A grandchild that keeps a pipe open must not hold the test past the deadline either; the
     // pipes get a short minimum wait, so that a process that ends just before it is not failed.
-    let output_until = deadline.max(Instant::now() + Duration::from_millis(500));
+    let output_until = deadline.max(Instant::now() + Duration::from_secs(1));
     let mut output = |rx: Receiver<String>| {
         rx.recv_timeout(output_until.saturating_duration_since(Instant::now()))
             .unwrap_or_else(|_| {
@@ -364,7 +364,8 @@ mod tests {
 
     #[test]
     fn fnd_01_run_waits_for_the_pipes_of_a_process_that_ends_just_before_the_deadline() {
-        // The process ends at 0.3 s of 0.5 s; its grandchild closes the pipes at 0.7 s.
+        // Ends at 0.3 s of 0.5 s; the grandchild closes the pipes at 0.7 s: 0.2 s past the deadline,
+        // 0.6 s before the 1 s minimum wait ends.
         let (status, stdout, _) = run_within(
             "sh",
             &["-c", "(sleep 0.7; echo late) & sleep 0.3"],
