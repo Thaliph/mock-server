@@ -214,6 +214,97 @@ mod tests {
         }
     }
 
+    const RESOURCE_VARS: [&str; 2] = [
+        "MIMIC_INJECT_SIDECAR_RESOURCES",
+        "MIMIC_INJECT_INIT_RESOURCES",
+    ];
+
+    fn with_resources(var: &str, json: &str) -> Result<WebhookConfig, ConfigError> {
+        WebhookConfig::from_env(&env(&[(var, json)]), "1")
+    }
+
+    #[test]
+    fn inj_26_bad_quantity_names_variable_and_key() {
+        for var in RESOURCE_VARS {
+            for bad in [
+                "abc",
+                "1.2.3Mi",
+                "-1",
+                "",
+                "1Xi",
+                "1mi",
+                "Mi",
+                "1e",
+                "1e+",
+                "1.5.",
+            ] {
+                let json = format!(r#"{{"limits":{{"memory":{bad:?}}}}}"#);
+                let err = with_resources(var, &json).err().expect(bad).to_string();
+                assert!(err.contains(var), "{bad:?}: {err}");
+                assert!(err.contains("limits.memory"), "{bad:?}: {err}");
+                assert!(!err.contains(&json), "{bad:?}: {err}");
+            }
+            let json = r#"{"requests":{"cpu":"50m","ephemeral-storage":"x1"}}"#;
+            let err = with_resources(var, json).err().unwrap().to_string();
+            assert!(err.contains("requests.ephemeral-storage"), "{err}");
+            assert!(!err.contains(json), "{err}");
+        }
+    }
+
+    #[test]
+    fn inj_26_good_quantities_pass() {
+        for var in RESOURCE_VARS {
+            for good in [
+                "100m",
+                "0.5",
+                "1Gi",
+                "128974848",
+                "129e6",
+                "1E3",
+                "1E",
+                "+1",
+                ".5",
+                "5.",
+                "0",
+                "1.5Ki",
+                "12e-3",
+                "1n",
+            ] {
+                let json = format!(r#"{{"limits":{{"memory":{good:?}}}}}"#);
+                with_resources(var, &json).unwrap_or_else(|e| panic!("{good:?}: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn inj_26_request_above_limit_is_refused() {
+        for var in RESOURCE_VARS {
+            for (key, request, limit) in [
+                ("cpu", "200m", "100m"),
+                ("cpu", "1.5", "1"),
+                ("memory", "129Mi", "128Mi"),
+                ("memory", "1Gi", "128974848"),
+                ("memory", "129e6", "128974847"),
+                ("ephemeral-storage", "2Gi", "1G"),
+            ] {
+                let json =
+                    format!(r#"{{"requests":{{"{key}":"{request}"}},"limits":{{"{key}":"{limit}"}}}}"#);
+                let err = with_resources(var, &json).err().expect(&json).to_string();
+                assert!(err.contains(var), "{json}: {err}");
+                assert!(err.contains(key), "{json}: {err}");
+                assert!(!err.contains(&json), "{json}: {err}");
+            }
+            // Equal quantities in other units, a key without a limit, and other keys pass.
+            for json in [
+                r#"{"requests":{"memory":"128974848"},"limits":{"memory":"123Mi"}}"#,
+                r#"{"requests":{"cpu":"1000m","memory":"1Gi"},"limits":{"cpu":"1","memory":"1024Mi"}}"#,
+                r#"{"requests":{"cpu":"2"},"limits":{"memory":"1Mi"}}"#,
+            ] {
+                with_resources(var, json).unwrap_or_else(|e| panic!("{json}: {e}"));
+            }
+        }
+    }
+
     #[test]
     fn msh_39_the_mesh_variables_for_the_sidecars() {
         let cfg = WebhookConfig::from_env(&env(&[]), "1").unwrap();
