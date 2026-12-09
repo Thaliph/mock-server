@@ -1,0 +1,835 @@
+//! MSH-89, MSH-92 to MSH-94 and the HTTP cases of FLT-33 (spec §12.46, #549): a cleartext
+//! passthrough connection accepted in mode `mock` is mesh-routed as in `discovery`, and a
+//! connection that does not match passthrough never reaches a pod. The mode is flipped the way
+//! a pull does.
+
+mod common;
+
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use common::faults::{absent, delay, lower, no_series, status};
+use common::mesh_pods::{H1Client, Pod, RawPod, Svc, mesh_state, meshed, view_services, view_text};
+use common::mock_rig::{Options, Rig, rig_with};
+use common::{capture_logs, metric, until};
+use http_body_util::{BodyExt, Full};
+use hyper::Request;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use mimic_core::Mode;
+use mimic_core::discovery::egress::EgressSet;
+use mimic_core::discovery::report::Report;
+use mimic_core::mock::TcpPolicy;
+use mimic_core::proxy::tls::Exclusions;
+use mimic_sidecar::discovery::{Discovery, DiscoveryConfig};
+use mimic_sidecar::mesh::MeshState;
+use mimic_sidecar::mode::Announced;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+const AUTHORITY: &str = "users.test:8080";
+const REQUEST: &[u8] = b"GET /users/1 HTTP/1.1\r\nHost: users.test:8080\r\n\r\n";
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// An empty egress snapshot: a mocked request gets `599`.
+fn empty() -> EgressSet {
+    EgressSet::project(&Report::new(None))
+}
+
+async fn switch(rig: &Rig, mode: Mode) {
+    rig.mode
+        .observe(Announced {
+            mode: Ok(mode),
+            factor: None,
+            tcp: None,
+            matching: None,
+        })
+        .await;
+}
+
+/// The sidecar of §12.46, started in `mode` with `MIMIC_MOCK_PASSTHROUGH=users.test`, holding
+/// `state`: the original destination of each connection is `dst`, unless `configure` says else.
+async fn sidecar(
+    state: &MeshState,
+    dst: SocketAddr,
+    mode: Mode,
+    configure: impl FnOnce(&mut Options),
+) -> Rig {
+    let mut options = Options {
+        mode: Some(mode),
+        dst: Some(dst),
+        mesh: Some(state.clone()),
+        passthrough: "users.test",
+        ..Options::default()
+    };
+    configure(&mut options);
+    rig_with(empty(), 100, 1024, None, options).await
+}
+
+/// A sidecar holding `services`, whose connections go to `cluster`, started in `mode`.
+async fn listener(services: &[Svc], cluster: SocketAddr, mode: Mode) -> Rig {
+    let state = mesh_state(services, |_| {});
+    sidecar(&state, cluster, mode, |_| {}).await
+}
+
+/// Neither mocked nor missed by the mock.
+fn unmocked(head: &str) -> bool {
+    let head = lower(head);
+    !head.contains("x-mimic-match") && !head.contains("x-mimic-miss")
+}
+
+fn addrs(pods: &[Pod]) -> Vec<SocketAddr> {
+    pods.iter().map(|p| p.addr).collect()
+}
+
+type H2 = hyper::client::conn::http2::SendRequest<Full<Bytes>>;
+
+async fn h2c(addr: SocketAddr) -> H2 {
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let (sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tcp))
+            .await
+            .unwrap();
+    tokio::spawn(conn);
+    sender
+}
+
+/// `GET /users/1` with the authority `users.test:8080`: the status, the header lines lower-cased,
+/// and the body.
+async fn h2_get(sender: &mut H2) -> (u16, String, Bytes) {
+    let request = Request::get(format!("http://{AUTHORITY}/users/1"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let response = tokio::time::timeout(TIMEOUT, sender.send_request(request))
+        .await
+        .expect("answered in time")
+        .expect("an answer");
+    let status = response.status().as_u16();
+    let head: String = response
+        .headers()
+        .iter()
+        .map(|(n, v)| format!("{n}: {}\r\n", v.to_str().unwrap_or("")))
+        .collect();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, head, body)
+}
+
+/// `shop/users` on two ports of the ClusterIP `127.0.0.1`: one with three HTTP/1 pods, one with
+/// three `h2c` pods. The fake ClusterIP of each port answers with its own name.
+struct Users {
+    h1: Pod,
+    h2: Pod,
+    h1_pods: Vec<Pod>,
+    h2_pods: Vec<Pod>,
+    /// The original destination of the next connection.
+    dst: Arc<Mutex<SocketAddr>>,
+}
+
+impl Users {
+    async fn start() -> Users {
+        let h1 = Pod::http1("cluster", 0).await;
+        let mut h1_pods = Vec::new();
+        let mut h2_pods = Vec::new();
+        for n in 0..3 {
+            h1_pods.push(Pod::http1(&format!("h1-{n}"), 0).await);
+            h2_pods.push(Pod::h2c(&format!("h2-{n}"), 0, None).await);
+        }
+        Users {
+            dst: Arc::new(Mutex::new(h1.addr)),
+            h1,
+            h2: Pod::h2c("cluster", 0, None).await,
+            h1_pods,
+            h2_pods,
+        }
+    }
+
+    fn svc(&self) -> Svc {
+        let mut svc = Svc::new(
+            "shop/users",
+            "127.0.0.1",
+            self.h1.addr.port(),
+            &addrs(&self.h1_pods),
+        );
+        svc.ports.push((self.h2.addr.port(), addrs(&self.h2_pods)));
+        svc
+    }
+
+    async fn sidecar(
+        &self,
+        state: &MeshState,
+        mode: Mode,
+        configure: impl FnOnce(&mut Options),
+    ) -> Rig {
+        let dst = self.dst.clone();
+        sidecar(state, self.h1.addr, mode, |o| {
+            o.original = Some(Arc::new(move |_: &_| Ok(*dst.lock().unwrap())));
+            configure(o);
+        })
+        .await
+    }
+
+    /// The next connections go to `cluster`.
+    fn to(&self, cluster: SocketAddr) {
+        *self.dst.lock().unwrap() = cluster;
+    }
+
+    fn pods_accepted(&self) -> usize {
+        self.h1_pods
+            .iter()
+            .chain(&self.h2_pods)
+            .map(|p| p.counts.accepted())
+            .sum()
+    }
+
+    fn cluster_accepted(&self) -> usize {
+        self.h1.counts.accepted() + self.h2.counts.accepted()
+    }
+
+    /// The last arrival of a request at a pod of `pods`.
+    fn last_arrival(pods: &[Pod]) -> Instant {
+        pods.iter()
+            .flat_map(|p| p.counts.arrivals())
+            .max()
+            .expect("a pod received a request")
+    }
+}
+
+fn discovery() -> Discovery {
+    Discovery::start(&DiscoveryConfig::default(), Some("pod-a".into())).unwrap()
+}
+
+/// Whether discovery holds an endpoint under `authority` whose template starts with `path`.
+fn recorded(discovery: &Discovery, authority: &str, path: &str) -> bool {
+    discovery
+        .report()
+        .endpoints()
+        .iter()
+        .any(|e| e.authority == Some(authority) && e.template.starts_with(path))
+}
+
+#[tokio::test]
+async fn msh_89_cleartext_http_accepted_in_mock_is_balanced_over_the_pods() {
+    let _logs = capture_logs();
+    let users = Users::start().await;
+    let state = mesh_state(&[users.svc()], |_| {});
+    let discovery = discovery();
+    let rig = users
+        .sidecar(&state, Mode::Mock, |o| o.discovery = Some(discovery.tap()))
+        .await;
+    let mut client = H1Client::connect(rig.addr).await;
+    for n in 0..30 {
+        client.send(REQUEST).await;
+        let (head, body) = client.read().await.expect("an answer");
+        assert!(
+            head.starts_with("HTTP/1.1 200") && unmocked(&head) && body.starts_with(b"h1-"),
+            "request {n} reaches a pod: {head}"
+        );
+    }
+    for pod in &users.h1_pods {
+        assert!(pod.counts.requests() >= 1, "each pod receives a request");
+    }
+    // `h2c` carries no name: only an IP entry makes it passthrough.
+    rig.mock
+        .set_passthrough(Exclusions::parse("users.test,127.0.0.1").unwrap());
+    users.to(users.h2.addr);
+    let mut sender = h2c(rig.addr).await;
+    for n in 0..30 {
+        let (status, head, body) = h2_get(&mut sender).await;
+        assert!(
+            status == 200 && unmocked(&head) && body.starts_with(b"h2-"),
+            "stream {n} reaches a pod: {status} {head}"
+        );
+    }
+    assert_eq!(users.cluster_accepted(), 0, "the fake ClusterIP");
+
+    let scrape = rig.metrics.encode();
+    assert_eq!(
+        rig.counter("mimic_mock_connections_total{decision=\"passthrough\"}"),
+        2
+    );
+    assert!(no_series(&scrape, "mimic_mock_requests_total"), "{scrape}");
+    assert_eq!(
+        metric(&scrape, "mimic_mesh_requests_total{", &[]),
+        60.0,
+        "{scrape}"
+    );
+
+    let lines = rig.logs.access_exactly(60).await;
+    for (cluster, pods) in [(&users.h1, &users.h1_pods), (&users.h2, &users.h2_pods)] {
+        let backend = format!("shop/users:{}", cluster.addr.port());
+        let of_port: Vec<_> = lines
+            .iter()
+            .filter(|l| l["dst"] == cluster.addr.to_string())
+            .collect();
+        assert_eq!(of_port.len(), 30, "the access lines of {backend}");
+        for entry in of_port {
+            assert_eq!(entry["backend"], backend.as_str(), "{entry}");
+            let upstream = entry["upstream"].as_str().unwrap_or_default();
+            assert!(
+                pods.iter().any(|p| p.addr.to_string() == upstream),
+                "a pod address: {entry}"
+            );
+            assert!(absent(entry, "mock"), "{entry}");
+        }
+    }
+    until("discovery records the exchanges", || {
+        recorded(&discovery, AUTHORITY, "/users")
+    })
+    .await;
+}
+
+/// The answer of the fake ClusterIP of MSH-92: it keeps the bytes it receives (MSH-51).
+fn canned(_head: &[u8]) -> Vec<u8> {
+    b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\ncluster".to_vec()
+}
+
+/// Sends `request` on a new connection and reads the answer of `cluster`: the connection is on
+/// the byte relay, the bytes reach `cluster` unchanged, no pod receives a byte, the access line
+/// has no `backend`, and `passthrough` counts the connection.
+async fn assert_relayed(what: &str, rig: &Rig, cluster: &RawPod, pod: &Pod, request: &[u8]) {
+    let before = cluster.received().len();
+    let mut client = TcpStream::connect(rig.addr).await.unwrap();
+    client.write_all(request).await.unwrap();
+    let mut got = vec![0u8; canned(b"").len()];
+    tokio::time::timeout(TIMEOUT, client.read_exact(&mut got))
+        .await
+        .expect("answered in time")
+        .unwrap();
+    assert_eq!(got, canned(b""), "{what}: the answer of the ClusterIP");
+    assert_eq!(cluster.received()[before..], *request, "{what}: the bytes");
+    assert_eq!(pod.counts.accepted(), 0, "{what}: no pod");
+    drop(client);
+    until("the access line", || !rig.logs.access().is_empty()).await;
+    rig.logs.settled().await;
+    for entry in rig.logs.access() {
+        assert!(absent(&entry, "backend"), "{what}: {entry}");
+    }
+    assert_eq!(
+        rig.counter("mimic_mock_connections_total{decision=\"passthrough\"}"),
+        1,
+        "{what}"
+    );
+}
+
+#[tokio::test]
+async fn msh_92_out_of_view_stale_mesh_off_and_a_first_upgrade_keep_the_byte_relay() {
+    let _logs = capture_logs();
+    let pod = Pod::http1("pod", 0).await;
+    let users =
+        |cluster: &RawPod| Svc::new("shop/users", "127.0.0.1", cluster.addr.port(), &[pod.addr]);
+    {
+        // A destination outside the view: the view holds another port.
+        let (cluster, other) = (RawPod::start(canned).await, RawPod::start(canned).await);
+        let rig = listener(&[users(&other)], cluster.addr, Mode::Mock).await;
+        assert_relayed("outside the view", &rig, &cluster, &pod, REQUEST).await;
+    }
+    {
+        let cluster = RawPod::start(canned).await;
+        let state = mesh_state(&[users(&cluster)], |c| {
+            c.stale_after = Duration::from_millis(200);
+        });
+        let rig = sidecar(&state, cluster.addr, Mode::Mock, |_| {}).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        state.tick();
+        assert_relayed("a stale view", &rig, &cluster, &pod, REQUEST).await;
+    }
+    {
+        let cluster = RawPod::start(canned).await;
+        let state = meshed(None, |_| {});
+        state.hold(view_text(&[pod.addr], 0, false), "\"1-a\"");
+        let rig = sidecar(&state, cluster.addr, Mode::Mock, |_| {}).await;
+        assert_relayed("\"mesh\": false", &rig, &cluster, &pod, REQUEST).await;
+    }
+    {
+        let cluster = RawPod::start(canned).await;
+        let state = mesh_state(&[users(&cluster)], |_| {});
+        let rig = sidecar(&state, cluster.addr, Mode::Mock, |o| o.mesh = None).await;
+        assert_relayed("MIMIC_MESH=off", &rig, &cluster, &pod, REQUEST).await;
+    }
+    let upgrade: &[u8] = b"GET /ws HTTP/1.1\r\nHost: users.test:8080\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+    let connect: &[u8] = b"CONNECT users.test:443 HTTP/1.1\r\nHost: users.test:443\r\n\r\n";
+    for (what, request) in [("a first Upgrade", upgrade), ("a first CONNECT", connect)] {
+        let cluster = RawPod::start(canned).await;
+        let rig = listener(&[users(&cluster)], cluster.addr, Mode::Mock).await;
+        assert_relayed(what, &rig, &cluster, &pod, request).await;
+    }
+}
+
+#[tokio::test]
+async fn msh_92_a_connection_that_does_not_match_passthrough_never_reaches_a_pod() {
+    let _logs = capture_logs();
+    let (pod, cluster) = (Pod::http1("pod", 0).await, Pod::http1("cluster", 0).await);
+    let svc = Svc::new("shop/users", "127.0.0.1", cluster.addr.port(), &[pod.addr]);
+    let rig = listener(&[svc], cluster.addr, Mode::Mock).await;
+    let mut client = H1Client::connect(rig.addr).await;
+    client
+        .send(b"GET /users/1 HTTP/1.1\r\nHost: other.test:8080\r\n\r\n")
+        .await;
+    let (head, _) = client.read().await.expect("an answer");
+    assert_eq!(status(&head), 599, "{head}");
+    assert!(lower(&head).contains("x-mimic-miss: 1"), "{head}");
+    assert_eq!(pod.counts.accepted() + cluster.counts.accepted(), 0);
+    assert_eq!(
+        rig.counter("mimic_mock_connections_total{decision=\"passthrough\"}"),
+        0
+    );
+}
+
+/// The first bytes of a client silent for longer than the 1 s of §8, sent to a sidecar with
+/// `policy`: the connection keeps the byte relay to the ClusterIP, as before #549.
+async fn silent_then(policy: TcpPolicy, first: &[u8], pod: &Pod) -> Vec<u8> {
+    let cluster = RawPod::start(canned).await;
+    let svc = Svc::new("shop/users", "127.0.0.1", cluster.addr.port(), &[pod.addr]);
+    let state = mesh_state(&[svc], |_| {});
+    let rig = sidecar(&state, cluster.addr, Mode::Mock, |o| o.tcp = Some(policy)).await;
+    let mut client = TcpStream::connect(rig.addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    client.write_all(first).await.unwrap();
+    until("the ClusterIP receives the bytes", || {
+        cluster.received().len() >= first.len()
+    })
+    .await;
+    assert_eq!(pod.counts.accepted(), 0, "no pod");
+    cluster.received()
+}
+
+#[tokio::test]
+async fn msh_92_a_client_silent_for_one_second_keeps_the_byte_relay() {
+    let _logs = capture_logs();
+    let pod = Pod::http1("pod", 0).await;
+    // `refuse`: never connected until the first bytes, which match passthrough.
+    assert_eq!(silent_then(TcpPolicy::Refuse, REQUEST, &pod).await, REQUEST);
+    // `relay`: connected after the 1 s, then a ClientHello that matches passthrough.
+    let hello = hello("users.test");
+    assert_eq!(silent_then(TcpPolicy::Relay, &hello, &pod).await, hello);
+}
+
+/// A TLS ClientHello offering TLS 1.1 at most, with this SNI.
+fn hello(sni: &str) -> Vec<u8> {
+    let mut ext = Vec::new();
+    let host = sni.as_bytes();
+    let mut list = vec![0u8];
+    list.extend_from_slice(&(host.len() as u16).to_be_bytes());
+    list.extend_from_slice(host);
+    let mut data = (list.len() as u16).to_be_bytes().to_vec();
+    data.extend_from_slice(&list);
+    ext.extend_from_slice(&[0, 0]);
+    ext.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    ext.extend_from_slice(&data);
+    let mut body = vec![0x03, 0x02];
+    body.extend_from_slice(&[7u8; 32]);
+    body.push(0);
+    body.extend_from_slice(&[0, 2, 0x00, 0x2f]);
+    body.extend_from_slice(&[1, 0]);
+    body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+    body.extend_from_slice(&ext);
+    let mut handshake = vec![1, 0];
+    handshake.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    handshake.extend_from_slice(&body);
+    let mut record = vec![0x16, 0x03, 0x01];
+    record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+    record.extend_from_slice(&handshake);
+    record
+}
+
+#[tokio::test]
+async fn msh_93_a_passthrough_connection_accepted_in_mock_follows_the_mode_switches() {
+    let _logs = capture_logs();
+    let users = Users::start().await;
+    let state = mesh_state(&[users.svc()], |_| {});
+    let discovery = discovery();
+    let rig = users
+        .sidecar(&state, Mode::Mock, |o| o.discovery = Some(discovery.tap()))
+        .await;
+    let mut client = H1Client::connect(rig.addr).await;
+    for (n, path, then) in [
+        (1, "/users/1", Some(Mode::Discovery)),
+        (2, "/orders/2", Some(Mode::Mock)),
+        (3, "/users/3", None),
+    ] {
+        client
+            .send(format!("GET {path} HTTP/1.1\r\nHost: {AUTHORITY}\r\n\r\n").as_bytes())
+            .await;
+        let (head, body) = client.read().await.expect("an answer");
+        assert!(
+            unmocked(&head) && body.starts_with(b"h1-"),
+            "request {n} reaches a pod: {head}"
+        );
+        if n == 2 {
+            until("discovery records request 2", || {
+                recorded(&discovery, AUTHORITY, "/orders")
+            })
+            .await;
+        }
+        if let Some(mode) = then {
+            switch(&rig, mode).await;
+        }
+    }
+    rig.mock
+        .set_passthrough(Exclusions::parse("users.test,127.0.0.1").unwrap());
+    users.to(users.h2.addr);
+    let mut sender = h2c(rig.addr).await;
+    for (n, then) in [(1, Some(Mode::Discovery)), (2, Some(Mode::Mock)), (3, None)] {
+        let (status, head, body) = h2_get(&mut sender).await;
+        assert!(
+            status == 200 && unmocked(&head) && body.starts_with(b"h2-"),
+            "stream {n} reaches a pod: {status} {head}"
+        );
+        if let Some(mode) = then {
+            switch(&rig, mode).await;
+        }
+    }
+    let scrape = rig.metrics.encode();
+    assert!(no_series(&scrape, "mimic_mock_requests_total"), "{scrape}");
+    assert_eq!(users.cluster_accepted(), 0);
+}
+
+const MIXED: &[u8] = b"GET /users/1 HTTP/1.1\r\nHost: users.test:8080\r\nX-Mixed-Case: yes\r\n\r\n";
+
+#[tokio::test]
+async fn msh_93_a_head_in_three_reads_reaches_the_pod_once_as_in_discovery() {
+    let _logs = capture_logs();
+    let mut seen = Vec::new();
+    for mode in [Mode::Discovery, Mode::Mock] {
+        let cluster = Pod::http1("cluster", 0).await;
+        let pod = RawPod::start(canned).await;
+        let svc = Svc::new("shop/users", "127.0.0.1", cluster.addr.port(), &[pod.addr]);
+        let rig = listener(&[svc], cluster.addr, mode).await;
+        let mut client = TcpStream::connect(rig.addr).await.unwrap();
+        for chunk in [&MIXED[..10], &MIXED[10..30], &MIXED[30..]] {
+            client.write_all(chunk).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let mut got = vec![0u8; canned(b"").len()];
+        tokio::time::timeout(TIMEOUT, client.read_exact(&mut got))
+            .await
+            .expect("answered in time")
+            .unwrap();
+        assert_eq!(pod.counts.requests(), 1, "{mode:?}: the head once");
+        assert_eq!(cluster.counts.accepted(), 0, "{mode:?}: not the ClusterIP");
+        seen.push(pod.received());
+    }
+    assert!(seen[0].starts_with(b"GET /users/1 HTTP/1.1\r\n"));
+    assert_eq!(
+        String::from_utf8_lossy(&seen[1]),
+        String::from_utf8_lossy(&seen[0]),
+        "the bytes of the pod in mock and in discovery"
+    );
+}
+
+#[tokio::test]
+async fn msh_93_an_h2c_preface_and_its_first_headers_in_two_reads_reach_a_pod() {
+    let _logs = capture_logs();
+    let (pod, cluster) = (
+        Pod::h2c("pod", 0, None).await,
+        Pod::h2c("cluster", 0, None).await,
+    );
+    let svc = Svc::new("shop/users", "127.0.0.1", cluster.addr.port(), &[pod.addr]);
+    let state = mesh_state(&[svc], |_| {});
+    let rig = sidecar(&state, cluster.addr, Mode::Mock, |o| {
+        o.passthrough = "users.test,127.0.0.1";
+    })
+    .await;
+    let mut client = TcpStream::connect(rig.addr).await.unwrap();
+    // The preface and an empty SETTINGS frame.
+    let mut first = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    first.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+    client.write_all(&first).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // HEADERS of stream 1, END_STREAM and END_HEADERS: GET, http, `/`, and `:authority`.
+    let mut block = vec![0x82, 0x86, 0x84, 0x01, AUTHORITY.len() as u8];
+    block.extend_from_slice(AUTHORITY.as_bytes());
+    let mut headers = vec![0, 0, block.len() as u8, 1, 0x05, 0, 0, 0, 1];
+    headers.extend_from_slice(&block);
+    client.write_all(&headers).await.unwrap();
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    while !got.windows(3).any(|w| w == b"pod") {
+        let n = tokio::time::timeout(TIMEOUT, client.read(&mut buf))
+            .await
+            .expect("an answer in time")
+            .unwrap();
+        assert!(n > 0, "closed before the answer");
+        got.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(pod.counts.requests(), 1);
+    assert_eq!(cluster.counts.accepted(), 0);
+}
+
+const MODES: [Mode; 2] = [Mode::Discovery, Mode::Mock];
+
+/// The route `shop/r` of `shop/users`: one rule to `service:port` for every path, with `extra`.
+fn rule(service: &str, port: u16, extra: &str) -> String {
+    format!(
+        r#"{{"name":"shop/r","rules":[{{"backends":[{{"port":{port},"service":"{service}","weight":1}}],"matches":[{{"path":{{"type":"PathPrefix","value":"/"}}}}]{extra}}}]}}"#
+    )
+}
+
+/// `n` requests on one connection: the status and the body of each.
+async fn gets(rig: &Rig, n: usize) -> Vec<(u16, Vec<u8>)> {
+    let mut client = H1Client::connect(rig.addr).await;
+    let mut out = Vec::new();
+    for _ in 0..n {
+        client.send(REQUEST).await;
+        let (head, body) = client.read().await.expect("an answer");
+        out.push((status(&head), body));
+    }
+    out
+}
+
+#[tokio::test]
+async fn msh_94_an_httproute_sends_each_request_to_its_backend_in_both_modes() {
+    let _logs = capture_logs();
+    let mut results = Vec::new();
+    for mode in MODES {
+        let (cluster, pod, v2) = (
+            Pod::http1("cluster", 0).await,
+            Pod::http1("pod", 0).await,
+            Pod::http1("v2", 0).await,
+        );
+        let users = Svc::new("shop/users", "127.0.0.1", cluster.addr.port(), &[pod.addr])
+            .routes(&rule("shop/users-v2", 80, ""));
+        let users_v2 = Svc::new("shop/users-v2", "127.0.0.2", 80, &[v2.addr]).headless();
+        let rig = listener(&[users, users_v2], cluster.addr, mode).await;
+        let got = gets(&rig, 5).await;
+        assert_eq!(got, vec![(200, b"v2".to_vec()); 5], "{mode:?}");
+        assert_eq!(pod.counts.requests() + cluster.counts.requests(), 0);
+        results.push(got);
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+#[tokio::test]
+async fn msh_94_retries_reach_the_pod_that_answers_in_both_modes() {
+    let _logs = capture_logs();
+    let mut results = Vec::new();
+    for mode in MODES {
+        let (cluster, ok) = (Pod::http1("cluster", 0).await, Pod::http1("ok", 0).await);
+        let mut refusing = Vec::new();
+        for _ in 0..2 {
+            let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            refusing.push(gone.local_addr().unwrap());
+        }
+        let pods = [refusing[0], refusing[1], ok.addr];
+        let users = Svc::new("shop/users", "127.0.0.1", cluster.addr.port(), &pods);
+        let rig = listener(&[users], cluster.addr, mode).await;
+        let got = gets(&rig, 10).await;
+        assert_eq!(got, vec![(200, b"ok".to_vec()); 10], "{mode:?}");
+        let attempts = metric(&rig.metrics.encode(), "mimic_mesh_attempts_total{", &[]);
+        assert!(attempts > 10.0, "{mode:?}: {attempts} tries");
+        assert_eq!(cluster.counts.requests(), 0);
+        results.push(got);
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+#[tokio::test]
+async fn msh_94_a_mirror_gets_a_copy_of_each_request_in_both_modes() {
+    let _logs = capture_logs();
+    for mode in MODES {
+        let (cluster, pod, shadow) = (
+            Pod::http1("cluster", 0).await,
+            Pod::http1("pod", 0).await,
+            Pod::http1("shadow", 0).await,
+        );
+        let port = cluster.addr.port();
+        let mirror = r#","filters":{"mirrors":[{"denominator":100,"numerator":100,"port":80,"service":"shop/users-shadow"}]}"#;
+        let users = Svc::new("shop/users", "127.0.0.1", port, &[pod.addr]).routes(&rule(
+            "shop/users",
+            port,
+            mirror,
+        ));
+        let users_shadow =
+            Svc::new("shop/users-shadow", "127.0.0.2", 80, &[shadow.addr]).headless();
+        let rig = listener(&[users, users_shadow], cluster.addr, mode).await;
+        assert_eq!(
+            gets(&rig, 5).await,
+            vec![(200, b"pod".to_vec()); 5],
+            "{mode:?}"
+        );
+        until("every copy", || shadow.counts.requests() == 5).await;
+        let scrape = rig.metrics.encode();
+        assert_eq!(
+            metric(&scrape, "mimic_mesh_mirrored_total{", &[]),
+            5.0,
+            "{mode:?}: {scrape}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn msh_94_the_breaker_answers_breaker_open_in_both_modes() {
+    let _logs = capture_logs();
+    for mode in MODES {
+        let (cluster, pod) = (
+            Pod::http1("cluster", 0).await,
+            Pod::http1("pod", 1500).await,
+        );
+        let users =
+            Svc::new("shop/users", "127.0.0.1", cluster.addr.port(), &[pod.addr]).breaker(1, 1024);
+        let rig = listener(&[users], cluster.addr, mode).await;
+        let addr = rig.addr;
+        let held = tokio::spawn(async move {
+            let mut client = H1Client::connect(addr).await;
+            client.send(REQUEST).await;
+            client.read().await.expect("an answer")
+        });
+        until("the slot is held", || {
+            pod.counts.in_flight.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        let mut client = H1Client::connect(rig.addr).await;
+        client.send(REQUEST).await;
+        let (head, _) = client.read().await.expect("an answer");
+        assert_eq!(status(&head), 503, "{mode:?}: {head}");
+        assert!(
+            lower(&head).contains("x-mimic-error: breaker-open"),
+            "{mode:?}: {head}"
+        );
+        let (head, body) = held.await.unwrap();
+        assert!(head.starts_with("HTTP/1.1 200") && body == b"pod", "{head}");
+    }
+}
+
+#[tokio::test]
+async fn msh_94_a_route_timeout_answers_504_in_both_modes() {
+    let _logs = capture_logs();
+    for mode in MODES {
+        let (cluster, pod) = (Pod::http1("cluster", 0).await, Pod::http1("pod", 500).await);
+        let port = cluster.addr.port();
+        let users = Svc::new("shop/users", "127.0.0.1", port, &[pod.addr]).routes(&rule(
+            "shop/users",
+            port,
+            r#","timeouts":{"requestMs":100}"#,
+        ));
+        let rig = listener(&[users], cluster.addr, mode).await;
+        let mut client = H1Client::connect(rig.addr).await;
+        client.send(REQUEST).await;
+        let (head, _) = client.read().await.expect("an answer");
+        assert_eq!(status(&head), 504, "{mode:?}: {head}");
+        assert!(
+            lower(&head).contains("x-mimic-error: timeout"),
+            "{mode:?}: {head}"
+        );
+    }
+}
+
+fn unavailable(_head: &[u8]) -> Vec<u8> {
+    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_vec()
+}
+
+#[tokio::test]
+async fn msh_94_outlier_detection_ejects_a_pod_in_both_modes() {
+    let _logs = capture_logs();
+    for mode in MODES {
+        let (cluster, ok) = (Pod::http1("cluster", 0).await, Pod::http1("ok", 0).await);
+        let five = RawPod::start(unavailable).await;
+        let users = Svc::new(
+            "shop/users",
+            "127.0.0.1",
+            cluster.addr.port(),
+            &[ok.addr, five.addr],
+        )
+        .outlier(30, 1, 5, 50);
+        let rig = listener(&[users], cluster.addr, mode).await;
+        gets(&rig, 20).await;
+        assert_eq!(five.counts.requests(), 1, "{mode:?}: one 503, then none");
+        let scrape = rig.metrics.encode();
+        assert_eq!(
+            metric(&scrape, "mimic_mesh_ejections_total{", &[]),
+            1.0,
+            "{mode:?}: {scrape}"
+        );
+    }
+}
+
+/// `abort` 100 % with `503` on every request.
+const ABORT: &str = r#"[{"abort":{"percent":100,"status":503}}]"#;
+
+fn faults(rig: &Rig, kind: &str) -> f64 {
+    metric(
+        &rig.metrics.encode(),
+        "mimic_mesh_faults_total{",
+        &["service=\"shop/users\"", &format!("kind=\"{kind}\"")],
+    )
+}
+
+fn assert_aborted(head: &str) {
+    assert_eq!(status(head), 503, "{head}");
+    let head = lower(head);
+    assert_eq!(head.matches("x-mimic-error").count(), 1, "{head}");
+    assert!(head.contains("x-mimic-error: fault-injected"), "{head}");
+}
+
+#[tokio::test]
+async fn flt_33_cleartext_passthrough_connections_accepted_in_mock_are_faulted() {
+    let _logs = capture_logs();
+    let users = Users::start().await;
+    let state = mesh_state(&[users.svc().faults(ABORT)], |_| {});
+    let rig = users
+        .sidecar(&state, Mode::Mock, |o| {
+            o.passthrough = "users.test,127.0.0.1"
+        })
+        .await;
+    let mut client = H1Client::connect(rig.addr).await;
+    for _ in 0..3 {
+        client.send(REQUEST).await;
+        let (head, _) = client.read().await.expect("an answer");
+        assert_aborted(&head);
+    }
+    users.to(users.h2.addr);
+    let mut sender = h2c(rig.addr).await;
+    for _ in 0..3 {
+        let (status, head, _) = h2_get(&mut sender).await;
+        assert_eq!(status, 503, "{head}");
+        assert_eq!(head.matches("x-mimic-error").count(), 1, "{head}");
+        assert!(head.contains("x-mimic-error: fault-injected"), "{head}");
+    }
+    assert_eq!(users.pods_accepted() + users.cluster_accepted(), 0);
+    assert_eq!(faults(&rig, "abort"), 6.0);
+
+    // A delay instead: each request reaches a pod 200 ms after its head was written.
+    state.hold(
+        view_services(&[users.svc().faults(&delay(100, 200))]),
+        "\"1-b\"",
+    );
+    users.to(users.h1.addr);
+    let mut client = H1Client::connect(rig.addr).await;
+    for _ in 0..3 {
+        let sent = Instant::now();
+        client.send(REQUEST).await;
+        let (head, _) = client.read().await.expect("an answer");
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let waited = Users::last_arrival(&users.h1_pods) - sent;
+        assert!(waited >= Duration::from_millis(200), "{waited:?}");
+    }
+    users.to(users.h2.addr);
+    let mut sender = h2c(rig.addr).await;
+    for _ in 0..3 {
+        let sent = Instant::now();
+        let (status, head, _) = h2_get(&mut sender).await;
+        assert_eq!(status, 200, "{head}");
+        let waited = Users::last_arrival(&users.h2_pods) - sent;
+        assert!(waited >= Duration::from_millis(200), "{waited:?}");
+    }
+    assert_eq!(users.cluster_accepted(), 0);
+
+    // A connection that does not match passthrough is mocked, not faulted.
+    let counted = metric(&rig.metrics.encode(), "mimic_mesh_faults_total{", &[]);
+    rig.mock
+        .set_passthrough(Exclusions::parse("users.test").unwrap());
+    users.to(users.h1.addr);
+    let mut client = H1Client::connect(rig.addr).await;
+    client
+        .send(b"GET /users/1 HTTP/1.1\r\nHost: other.test:8080\r\n\r\n")
+        .await;
+    let (head, _) = client.read().await.expect("an answer");
+    assert_eq!(status(&head), 599, "{head}");
+    assert!(lower(&head).contains("x-mimic-miss: 1"), "{head}");
+    assert_eq!(
+        metric(&rig.metrics.encode(), "mimic_mesh_faults_total{", &[]),
+        counted
+    );
+}

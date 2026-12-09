@@ -412,9 +412,8 @@ async fn drive_mesh(o: &Outbound, request: Result<Tier, Miss>) -> Seen {
     let mut seen = http_seen(&rig, o.matching, request, head, b"", &received, accepted).await;
     if accepted > 0 {
         let (_, body) = answer.expect("an answer");
-        // Live is the destination or a pod of its Service (spec §3.1): in `mock` a connection
-        // that starts in passthrough goes to the ClusterIP as in `discovery` before its first
-        // balanced request.
+        // Live is the destination or a pod of its Service (spec §3.1): in `mock` a passthrough
+        // connection is mesh-routed as in `discovery` (#549).
         let served = pod.counts.requests() + cluster.counts.requests();
         seen.delivered = (body == b"pod" || body == b"cluster") && served == 1;
     }

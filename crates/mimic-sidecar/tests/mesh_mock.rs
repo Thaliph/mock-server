@@ -283,7 +283,7 @@ async fn flt_23_in_mode_mock_the_mock_answers_and_no_fault_is_counted() {
 }
 
 #[tokio::test]
-async fn flt_23_a_passthrough_destination_on_a_mesh_routed_connection_is_aborted_in_mode_mock() {
+async fn flt_23_a_passthrough_destination_is_aborted_in_mode_mock_whenever_it_was_accepted() {
     // Every test that drives the sidecar captures: see `capture_logs` (the rig captures too).
     let _logs = capture_logs();
     let (pod, cluster) = (Pod::http1("pod", 0).await, Pod::http1("cluster", 0).await);
@@ -299,14 +299,12 @@ async fn flt_23_a_passthrough_destination_on_a_mesh_routed_connection_is_aborted
     assert!(aborted(&head) && !matched(&head), "not mocked: {head}");
     assert_eq!(mocked_requests(&rig), 0);
     assert_eq!(aborts(&rig), 2.0);
-    // A connection accepted in `mock` takes the byte relay (spec §11.1).
+    // A new connection accepted in `mock` is mesh-routed too (#549, FLT-33).
     let mut client = H1Client::connect(rig.addr).await;
     client.send(REQUEST.as_bytes()).await;
-    let (head, body) = client.read().await.unwrap();
-    assert!(
-        head.starts_with("HTTP/1.1 200") && body == b"cluster",
-        "the ClusterIP: {head}"
-    );
-    assert_eq!(aborts(&rig), 2.0);
-    assert_eq!(pod.counts.requests(), 0);
+    let (head, _) = client.read().await.unwrap();
+    assert!(aborted(&head) && !matched(&head), "not mocked: {head}");
+    assert_eq!(aborts(&rig), 3.0);
+    assert_eq!(mocked_requests(&rig), 0);
+    assert_eq!(pod.counts.requests() + cluster.counts.requests(), 0);
 }
