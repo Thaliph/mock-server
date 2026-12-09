@@ -2950,7 +2950,12 @@ no `MimicLoadTest` and creates no Job).
      failed (pod error, `activeDeadlineSeconds`) → `Failed`/`JobFailed`; a generator reported
      a refusal → `Aborted`/`ModeLeft`, an unverified answer → `Aborted`/`Unverified`, no verified target → `Failed`/`NoTargets`.
      `spec.stop: true` → `Aborted`/`Stopped`; the effective mode leaving `mock` →
-     `Aborted`/`ModeLeft`. On `Stopped` and `ModeLeft` the controller deletes the Job
+     `Aborted`/`ModeLeft`. A generator that stops for a refusal, an unverified answer or no
+     verified target exits 1. Thus, before the controller decides `Failed`/`JobFailed`, it
+     reads the effective mode and the final posts again. If the effective mode is not `mock`,
+     the run is `Aborted`/`ModeLeft`. If a final post has the reason `ModeLeft`,
+     `Unverified` or `NoTargets`, the run ends with that reason, as above. On `Stopped` and
+     `ModeLeft` the controller deletes the Job
      (propagation `Background`) at the watch event, and the run's Valkey `stop` flag is set so
      that the next generator poll stops it. At every end, in one Valkey script, the run's
      `plan`, `ticket` and per-pod fields are deleted and replaced by `summary` (the `results`

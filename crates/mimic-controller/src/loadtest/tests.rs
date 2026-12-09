@@ -68,6 +68,8 @@ struct FakeCluster {
     /// A post that lands while `job_state` is being answered: after the pass read the pods'
     /// results and before it judges the Job.
     late_post: Mutex<Option<(Arc<Store>, Test, StoredPost)>>,
+    /// An event that lands while `job_state` is being answered (the mode watch, for one).
+    late_event: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 fn kind_of(kind: Kind) -> &'static str {
@@ -101,6 +103,10 @@ impl Cluster for FakeCluster {
 
     fn job_state<'a>(&'a self, _ns: &'a str, name: &'a str) -> ClusterFuture<'a, JobState> {
         Box::pin(async move {
+            let event = self.late_event.lock().unwrap().take();
+            if let Some(event) = event {
+                event();
+            }
             let late = self.late_post.lock().unwrap().take();
             if let Some((store, test, post)) = late {
                 let (ns, dep, uid) = (&test.namespace, &test.deployment, &test.uid);
@@ -932,6 +938,116 @@ async fn ldt_09_a_failed_job_fails_the_run_with_the_results_posted_so_far() {
     assert_eq!(f.phase(&test), ("Failed".into(), "JobFailed".into()));
     assert_eq!(f.status(&test)["results"]["total"]["requests"], 4);
     assert_eq!(f.active(&test).await, None);
+}
+
+#[tokio::test]
+async fn ldt_10_a_failed_job_after_the_mode_left_during_the_check_is_mode_left() {
+    let f = fx(None, |_| {}).await;
+    let ns = running_fixture_ns();
+    f.deployment(&ns, "pay", true).await;
+    let t0 = now_ms();
+    let test = f.test(&ns, "t1", "pay", t0);
+    f.pass(t0 + 1000).await;
+    let workloads = f.rec.workloads.clone();
+    let wns = ns.clone();
+    // The pass saw mock mode; the generator then died of the refusal, and the watch event
+    // reached the controller while the Job was read.
+    *f.cluster.late_event.lock().unwrap() = Some(Box::new(move || {
+        workloads.set_mock(&wns, "pay-w", MockSettings::default());
+    }));
+    f.cluster
+        .states
+        .lock()
+        .unwrap()
+        .insert(job_name(&test.uid), JobState::Failed);
+    f.pass(t0 + 2000).await;
+    assert_eq!(f.phase(&test), ("Aborted".into(), "ModeLeft".into()));
+    assert!(f.cluster.was_deleted("Job", &job_name(&test.uid)));
+    let fields = f
+        .rec
+        .store
+        .load_fields(&ns, "pay", &test.uid)
+        .await
+        .unwrap();
+    assert_eq!(fields["stop"], "1");
+    assert_eq!(f.active(&test).await, None);
+}
+
+#[tokio::test]
+async fn ldt_10_a_failed_job_with_a_mode_left_final_post_landing_late_is_mode_left() {
+    let f = fx(None, |_| {}).await;
+    let ns = running_fixture_ns();
+    f.deployment(&ns, "pay", true).await;
+    let t0 = now_ms();
+    let test = f.test(&ns, "t1", "pay", t0);
+    f.pass(t0 + 1000).await;
+    let post = StoredPost {
+        final_post: true,
+        reason: Some("ModeLeft".to_string()),
+        results: PodResults {
+            endpoints: vec![Stats::default()],
+        },
+    };
+    *f.cluster.late_post.lock().unwrap() = Some((f.rec.store.clone(), test.clone(), post));
+    f.cluster
+        .states
+        .lock()
+        .unwrap()
+        .insert(job_name(&test.uid), JobState::Failed);
+    f.pass(t0 + 2000).await;
+    assert_eq!(f.phase(&test), ("Aborted".into(), "ModeLeft".into()));
+}
+
+#[tokio::test]
+async fn ldt_09_a_failed_job_with_a_late_unverified_or_no_targets_post_ends_with_it() {
+    for (reason, phase) in [("Unverified", "Aborted"), ("NoTargets", "Failed")] {
+        let f = fx(None, |_| {}).await;
+        let ns = running_fixture_ns();
+        f.deployment(&ns, "pay", true).await;
+        let t0 = now_ms();
+        let test = f.test(&ns, "t1", "pay", t0);
+        f.pass(t0 + 1000).await;
+        let post = StoredPost {
+            final_post: true,
+            reason: Some(reason.to_string()),
+            results: PodResults {
+                endpoints: vec![Stats::default()],
+            },
+        };
+        *f.cluster.late_post.lock().unwrap() = Some((f.rec.store.clone(), test.clone(), post));
+        f.cluster
+            .states
+            .lock()
+            .unwrap()
+            .insert(job_name(&test.uid), JobState::Failed);
+        f.pass(t0 + 2000).await;
+        assert_eq!(f.phase(&test), (phase.into(), reason.into()));
+    }
+}
+
+#[tokio::test]
+async fn ldt_09_a_failed_job_with_a_completed_final_post_landing_late_stays_job_failed() {
+    let f = fx(None, |_| {}).await;
+    let ns = running_fixture_ns();
+    f.deployment(&ns, "pay", true).await;
+    let t0 = now_ms();
+    let test = f.test(&ns, "t1", "pay", t0);
+    f.pass(t0 + 1000).await;
+    let post = StoredPost {
+        final_post: true,
+        reason: Some("Completed".to_string()),
+        results: PodResults {
+            endpoints: vec![Stats::default()],
+        },
+    };
+    *f.cluster.late_post.lock().unwrap() = Some((f.rec.store.clone(), test.clone(), post));
+    f.cluster
+        .states
+        .lock()
+        .unwrap()
+        .insert(job_name(&test.uid), JobState::Failed);
+    f.pass(t0 + 2000).await;
+    assert_eq!(f.phase(&test), ("Failed".into(), "JobFailed".into()));
 }
 
 #[tokio::test]
