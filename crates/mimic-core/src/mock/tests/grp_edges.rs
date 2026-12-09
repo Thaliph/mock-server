@@ -44,8 +44,13 @@ fn grp_66_the_encoding_headers_are_not_replayed_with_an_uncompressed_frame() {
             ("x-neutral", "v"),
             ("grpc-accept-encoding", "gzip"),
         ],
-        &[("grpc-status", "0")],
+        &[("grpc-status", "0"), ("grpc-encoding", "gzip")],
     ));
+    assert_eq!(
+        response.trailers,
+        pairs(&[("grpc-status", "0")]),
+        "the encodings are not trailers either"
+    );
     assert_eq!(header(&response, "grpc-encoding"), None);
     assert_eq!(header(&response, "grpc-accept-encoding"), None);
     assert_eq!(header(&response, "x-neutral"), Some("v"));
@@ -142,7 +147,7 @@ fn grp_68_an_invalid_trailer_is_dropped_and_grpc_status_stays_valid() {
 
 #[test]
 fn grp_68_an_invalid_status_gives_the_header_status_else_zero() {
-    for bad in ["5\n", "abc", "12345678901", ""] {
+    for bad in ["5\n", "abc", "12345678901", "", "+5"] {
         let (index, response) = answer_of_call(call_with(
             "application/grpc",
             r#"{"1":"q"}"#,

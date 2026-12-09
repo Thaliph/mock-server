@@ -276,3 +276,26 @@ async fn grp_69_a_set_without_an_invalid_trailer_logs_nothing() {
     let rig = rig(recorded(), 100, 1024).await;
     assert!(rig.logs.messages("mock trailer invalid").await.is_empty());
 }
+
+#[tokio::test]
+async fn grp_69_the_warning_names_the_first_16_in_byte_order_and_counts_all() {
+    // 17 distinct names, recorded in reverse order: the line lists the 16 first in byte order.
+    let names: Vec<String> = (0..17).map(|n| format!("x-bad-{n:02}")).collect();
+    let mut trailers = vec![("grpc-status", "0".to_string())];
+    trailers.extend(names.iter().rev().map(|n| (n.as_str(), "a\nb".to_string())));
+    let trailers: Vec<(&str, &str)> = trailers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+    let mut report = Report::new(None);
+    record(
+        &mut report,
+        "/pkg.Greeter/Hello",
+        r#"{"1":"alice"}"#,
+        Some(r#"{"1":"hello"}"#),
+        &[],
+        &trailers,
+    );
+    let rig = rig(EgressSet::project(&report), 100, 1024).await;
+    let lines = rig.logs.messages("mock trailer invalid").await;
+    assert_eq!(lines.len(), 1, "{}", rig.logs.text());
+    assert_eq!(lines[0]["count"], 17);
+    assert_eq!(lines[0]["names"], names[..16].join(","));
+}
