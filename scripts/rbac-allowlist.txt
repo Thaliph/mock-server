@@ -21,6 +21,9 @@ ClusterRole/mimic-controller|apps|deployments/status|get|
 ClusterRole/mimic-controller||services|get,list,watch|
 ClusterRole/mimic-controller|discovery.k8s.io|endpointslices|get,list,watch|
 
+# Controller: with the mesh off and the load tests on, the endpoints of a Service are read by this rule only.
+ClusterRole/mimic-controller|discovery.k8s.io|endpointslices|list,watch|
+
 # Controller: Gateway API (read HTTPRoutes and ReferenceGrants, patch the HTTPRoute status).
 ClusterRole/mimic-controller|gateway.networking.k8s.io|httproutes|get,list,watch|
 ClusterRole/mimic-controller|gateway.networking.k8s.io|httproutes/status|patch|

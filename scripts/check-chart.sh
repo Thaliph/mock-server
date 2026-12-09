@@ -1219,7 +1219,7 @@ render --set mesh.enabled=false > "$tmp/mesh-off.yaml"
 echo "rte_26: the controller reads HTTPRoutes and ReferenceGrants, patches only the HTTPRoute status; none with the mesh off"
 
 # CHT-10: the rules of every Role and ClusterRole of the chart are the rules of scripts/rbac-allowlist.txt, no more and no
-# fewer. Rendered: the default, the production overlay and one render with every optional feature on.
+# fewer. Five renders: see CHT-10 in the spec.
 rbac_rules() { # rbac_rules <rendered file>: "Kind/name|apiGroups|resources|verbs|resourceNames" per rule, each list sorted
   yq -o=json -I0 'select(.kind == "Role" or .kind == "ClusterRole") | [.kind + "/" + .metadata.name, .rules]' "$1" \
     | jq -r '.[0] as $r | .[1][]? | [$r] + [.apiGroups, .resources, .verbs, .resourceNames | (. // []) | sort | join(",")] | join("|")'
@@ -1228,7 +1228,8 @@ render --set loadTest.enabled=true --set image.digest="$digest" --set valkey.ha.
   --set metrics.podMonitor.enabled=true --set monitoring.prometheus.enabled=true --set monitoring.grafana.enabled=true \
   --set monitoring.dashboards.enabled=true > "$tmp/rbac-all.yaml"
 render --set monitoring.prometheus.enabled=true --set 'monitoring.prometheus.namespaces[0]=apps' > "$tmp/rbac-ns.yaml"
-for f in default prod rbac-all rbac-ns; do rbac_rules "$tmp/$f.yaml"; done | sort -u > "$tmp/rbac-got.txt"
+render --set mesh.enabled=false --set loadTest.enabled=true --set image.digest="$digest" > "$tmp/rbac-nomesh.yaml"
+for f in default prod rbac-all rbac-ns rbac-nomesh; do rbac_rules "$tmp/$f.yaml"; done | sort -u > "$tmp/rbac-got.txt"
 sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' scripts/rbac-allowlist.txt | sort -u > "$tmp/rbac-want.txt"
 [[ -s $tmp/rbac-got.txt ]] || fail "cht_10: the render has no Role or ClusterRole rule"
 extra=$(comm -23 "$tmp/rbac-got.txt" "$tmp/rbac-want.txt"); missing=$(comm -13 "$tmp/rbac-got.txt" "$tmp/rbac-want.txt")
