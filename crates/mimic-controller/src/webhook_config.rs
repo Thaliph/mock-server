@@ -1,14 +1,17 @@
 //! Webhook and injection settings of the controller (spec §10.2).
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::ResourceRequirements;
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use mimic_core::inject::InjectConfig;
 use mimic_core::mesh::view::Limits;
 use mimic_runtime::config::{ConfigError, Env};
 
 use crate::mesh::MeshConfig;
+use crate::quantity;
 
 const DEFAULT_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8443);
 const DEFAULT_API_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8444);
@@ -69,7 +72,32 @@ impl WebhookConfig {
 /// `resources` of an injected container from the JSON in `var`, else `default`.
 fn resources(env: &Env, var: &str, default: &str) -> Result<ResourceRequirements, ConfigError> {
     let value = env.optional(var).unwrap_or(default);
-    serde_json::from_str(value).map_err(|e| ConfigError::invalid(var, value, e))
+    let resources: ResourceRequirements =
+        serde_json::from_str(value).map_err(|e| ConfigError::invalid(var, value, e))?;
+    // The API server rejects a pod with a bad quantity, so the controller must not patch one (INJ-26).
+    let rejected = |reason: String| ConfigError::Rejected {
+        var: var.into(),
+        reason,
+    };
+    let nano = |section: &str, map: &Option<BTreeMap<String, Quantity>>| {
+        let mut parsed = BTreeMap::new();
+        for (key, quantity) in map.iter().flatten() {
+            let n = quantity::nano(&quantity.0)
+                .ok_or_else(|| rejected(format!("{section}.{key} is not a quantity")))?;
+            parsed.insert(key.clone(), n);
+        }
+        Ok::<_, ConfigError>(parsed)
+    };
+    let requests = nano("requests", &resources.requests)?;
+    let limits = nano("limits", &resources.limits)?;
+    for (key, request) in &requests {
+        if limits.get(key).is_some_and(|limit| request > limit) {
+            return Err(rejected(format!(
+                "requests.{key} is greater than limits.{key}"
+            )));
+        }
+    }
+    Ok(resources)
 }
 
 /// The `MIMIC_MESH*` variables the sidecars get (spec §7.1): the switch and the ages always, the
@@ -227,16 +255,7 @@ mod tests {
     fn inj_26_bad_quantity_names_variable_and_key() {
         for var in RESOURCE_VARS {
             for bad in [
-                "abc",
-                "1.2.3Mi",
-                "-1",
-                "",
-                "1Xi",
-                "1mi",
-                "Mi",
-                "1e",
-                "1e+",
-                "1.5.",
+                "abc", "1.2.3Mi", "-1", "", "1Xi", "1mi", "Mi", "1e", "1e+", "1.5.",
             ] {
                 let json = format!(r#"{{"limits":{{"memory":{bad:?}}}}}"#);
                 let err = with_resources(var, &json).err().expect(bad).to_string();
@@ -287,8 +306,9 @@ mod tests {
                 ("memory", "129e6", "128974847"),
                 ("ephemeral-storage", "2Gi", "1G"),
             ] {
-                let json =
-                    format!(r#"{{"requests":{{"{key}":"{request}"}},"limits":{{"{key}":"{limit}"}}}}"#);
+                let json = format!(
+                    r#"{{"requests":{{"{key}":"{request}"}},"limits":{{"{key}":"{limit}"}}}}"#
+                );
                 let err = with_resources(var, &json).err().expect(&json).to_string();
                 assert!(err.contains(var), "{json}: {err}");
                 assert!(err.contains(key), "{json}: {err}");
