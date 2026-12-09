@@ -92,20 +92,6 @@ wait_client_200() {
   return 1
 }
 
-wait_webhook_ready() {
-  local end=$((SECONDS + 60)) ca ready
-  while (( SECONDS < end )); do
-    ca=$(kubectl get mutatingwebhookconfiguration "$RELEASE-injector" -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null || true)
-    ready=$(kubectl -n "$NS" get endpointslices -l "kubernetes.io/service-name=$RELEASE-controller" -o json 2>/dev/null \
-      | jq -r '[.items[].endpoints[]? | select(.conditions.ready == true)] | length' 2>/dev/null || echo 0)
-    if [[ -n $ca && ${ready:-0} -ge 1 ]]; then
-      return 0
-    fi
-    sleep 2
-  done
-  return 1
-}
-
 client_put() {
   local path=$1 canary=$2
   kubectl -n jrn-client exec deploy/client -- python3 -c '
@@ -128,20 +114,6 @@ wait_client_200() {
   while (( SECONDS < end )); do
     status=$(client_get "$path" | jq -r '.status' 2>/dev/null || echo 0)
     [[ $status == 200 ]] && return 0
-    sleep 2
-  done
-  return 1
-}
-
-wait_webhook_ready() {
-  local end=$((SECONDS + 60)) ca ready
-  while (( SECONDS < end )); do
-    ca=$(kubectl get mutatingwebhookconfiguration "$RELEASE-injector" -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null || true)
-    ready=$(kubectl -n "$NS" get endpointslices -l "kubernetes.io/service-name=$RELEASE-controller" -o json 2>/dev/null \
-      | jq -r '[.items[].endpoints[]? | select(.conditions.ready == true)] | length' 2>/dev/null || echo 0)
-    if [[ -n $ca && ${ready:-0} -ge 1 ]]; then
-      return 0
-    fi
     sleep 2
   done
   return 1

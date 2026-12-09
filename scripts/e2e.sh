@@ -582,6 +582,7 @@ log "fnd_09: helm install"
 install || fail "fnd_09: helm install"
 kubectl -n "$NS" rollout status statefulset/$RELEASE-valkey --timeout=2m
 kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m
+wait_webhook_ready || fail "fnd_09: the injection webhook has no caBundle or the controller has no ready endpoint within 60 s"
 
 log "fnd_09: controller readyz and metrics through a port-forward"
 admin_forward

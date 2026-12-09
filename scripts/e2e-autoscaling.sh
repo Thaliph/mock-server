@@ -95,6 +95,7 @@ helm upgrade --install "$RELEASE" deploy/helm/mimic -n "$NS" \
   --set inject.initImage.repository="${INIT_IMAGE%:*}" --set inject.initImage.tag="${INIT_IMAGE##*:}" \
   -f "$WORK/mimic-values.yaml" --wait --timeout 5m || fail "helm install mimic"
 kubectl -n "$NS" rollout status deploy/$RELEASE-prometheus --timeout=3m || fail "the bundled Prometheus is not Ready"
+wait_webhook_ready || fail "the injection webhook has no caBundle or the controller has no ready endpoint within 60 s"
 
 # The application: cart (1 replica, injected) and its Service in shop, and a client in a namespace mimic does not inject.
 log "deploy cart in $APP_NS and the client in $CLIENT_NS"

@@ -85,6 +85,22 @@ wait_for() {
   done
 }
 
+# wait_webhook_ready: within 60 s the webhook has its caBundle and the controller Service a ready endpoint ($RELEASE, $NS).
+# A pod created before that starts uninjected: the webhook fails open.
+wait_webhook_ready() {
+  local end=$((SECONDS + 60)) ca ready
+  while (( SECONDS < end )); do
+    ca=$(kubectl get mutatingwebhookconfiguration "$RELEASE-injector" -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null || true)
+    ready=$(kubectl -n "$NS" get endpointslices -l "kubernetes.io/service-name=$RELEASE-controller" -o json 2>/dev/null \
+      | jq -r '[.items[].endpoints[]? | select(.conditions.ready == true)] | length' 2>/dev/null || echo 0)
+    if [[ -n $ca && ${ready:-0} -ge 1 ]]; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
 # e2e_image_digest <tag>: prints the sha256 manifest digest that the kind node's containerd holds for <tag>.
 e2e_image_digest() {
   local digest
