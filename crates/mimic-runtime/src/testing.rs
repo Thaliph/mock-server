@@ -277,4 +277,78 @@ mod tests {
             Duration::from_millis(500),
         );
     }
+
+    /// Runs `script` under `run_within` with `$PIDFILE` set; returns the panic message and the
+    /// pid the script wrote to `$PIDFILE`.
+    fn run_failing(name: &str, script: &str, timeout: Duration) -> (String, u32) {
+        let pidfile = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&pidfile);
+        let path = pidfile.to_str().unwrap().to_string();
+        let started = Instant::now();
+        let failed = std::panic::catch_unwind(|| {
+            run_within("sh", &["-c", script], &[("PIDFILE", &path)], timeout)
+        })
+        .expect_err("the deadline fails the call");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let message = failed
+            .downcast_ref::<String>()
+            .cloned()
+            .expect("panic message");
+        let pid = std::fs::read_to_string(&pidfile)
+            .expect("script wrote its pid")
+            .trim()
+            .parse()
+            .expect("pid");
+        let _ = std::fs::remove_file(&pidfile);
+        (message, pid)
+    }
+
+    /// True once `pid` is gone; a zombie that nobody reaped yet counts as gone.
+    fn gone(pid: u32) -> bool {
+        for _ in 0..100 {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Err(_) => return true,
+                Ok(stat) if stat.rsplit_once(')').is_some_and(|(_, r)| r.starts_with(" Z")) => {
+                    return true;
+                }
+                Ok(_) => thread::sleep(Duration::from_millis(50)),
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn fnd_01_run_kills_the_grandchildren_at_the_deadline() {
+        let (message, pid) = run_failing(
+            "fnd01-running",
+            "sleep 300 & echo $! > $PIDFILE; wait",
+            Duration::from_millis(500),
+        );
+        assert!(message.contains("still running after"), "{message}");
+        assert!(gone(pid), "grandchild {pid} outlives the call");
+    }
+
+    #[test]
+    fn fnd_01_run_kills_a_grandchild_that_keeps_the_pipes_open() {
+        let (message, pid) = run_failing(
+            "fnd01-open",
+            "sleep 300 & echo $! > $PIDFILE",
+            Duration::from_millis(500),
+        );
+        assert!(message.contains("output still open after"), "{message}");
+        assert!(gone(pid), "grandchild {pid} outlives the call");
+    }
+
+    #[test]
+    fn fnd_01_run_waits_for_the_pipes_of_a_process_that_ends_just_before_the_deadline() {
+        // The process ends at 0.3 s of 0.5 s; its grandchild closes the pipes at 0.7 s.
+        let (status, stdout, _) = run_within(
+            "sh",
+            &["-c", "(sleep 0.7; echo late) & sleep 0.3"],
+            &[],
+            Duration::from_millis(500),
+        );
+        assert!(status.success());
+        assert_eq!(stdout, "late\n");
+    }
 }
