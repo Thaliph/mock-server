@@ -582,7 +582,6 @@ log "fnd_09: helm install"
 install || fail "fnd_09: helm install"
 kubectl -n "$NS" rollout status statefulset/$RELEASE-valkey --timeout=2m
 kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m
-wait_webhook_ready || fail "fnd_09: the injection webhook has no caBundle or the controller has no ready endpoint within 60 s"
 
 log "fnd_09: controller readyz and metrics through a port-forward"
 admin_forward
@@ -1025,6 +1024,7 @@ wait_tcp_increase() {
 log "inj_13: an injected app rolls out Ready, carries traffic both ways and follows its readiness"
 ns_fresh inj-13-up
 ns_fresh inj-13 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
+wait_webhook_ready inj-13 || fail "inj_13: the injection webhook is not ready for inj-13"
 kubectl apply -f - >/dev/null <<YAML
 apiVersion: apps/v1
 kind: Deployment

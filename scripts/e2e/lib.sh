@@ -85,20 +85,25 @@ wait_for() {
   done
 }
 
-# wait_webhook_ready: within 60 s the webhook has its caBundle and the controller Service a ready endpoint ($RELEASE, $NS).
-# A pod created before that starts uninjected: the webhook fails open.
+# wait_webhook_ready <namespace>: within ${WEBHOOK_WAIT:-60} s the injection webhook has its caBundle ($RELEASE) and answers
+# a server-side dry-run of a pod in <namespace> (injected or skipped annotation). A pod created before that starts uninjected:
+# the webhook fails open. The namespace must be labelled for injection and PSA privileged. Prints the failed gate.
 wait_webhook_ready() {
-  local end=$((SECONDS + 60)) ca ready
-  while (( SECONDS < end )); do
-    ca=$(kubectl get mutatingwebhookconfiguration "$RELEASE-injector" -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null || true)
-    ready=$(kubectl -n "$NS" get endpointslices -l "kubernetes.io/service-name=$RELEASE-controller" -o json 2>/dev/null \
-      | jq -r '[.items[].endpoints[]? | select(.conditions.ready == true)] | length' 2>/dev/null || echo 0)
-    if [[ -n $ca && ${ready:-0} -ge 1 ]]; then
-      return 0
-    fi
+  local ns=$1 end=$((SECONDS + ${WEBHOOK_WAIT:-60})) ca out
+  until ca=$(kubectl get mutatingwebhookconfiguration "$RELEASE-injector" -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null) && [[ -n $ca ]]; do
+    (( SECONDS < end )) || { echo "webhook caBundle of $RELEASE-injector is empty" >&2; return 1; }
     sleep 2
   done
-  return 1
+  until out=$(kubectl -n "$ns" create --dry-run=server -o json -f - 2>/dev/null <<'YAML'
+apiVersion: v1
+kind: Pod
+metadata: {name: webhook-probe, labels: {mimic.platform.io/inject: enabled}}
+spec: {containers: [{name: probe, image: probe}]}
+YAML
+  ) && jq -e '.metadata.annotations | has("mimic.platform.io/injected") or has("mimic.platform.io/skipped")' <<<"$out" >/dev/null 2>&1; do
+    (( SECONDS < end )) || { echo "webhook did not answer a dry-run pod in $ns" >&2; return 1; }
+    sleep 2
+  done
 }
 
 # e2e_image_digest <tag>: prints the sha256 manifest digest that the kind node's containerd holds for <tag>.

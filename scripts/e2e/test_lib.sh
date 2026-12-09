@@ -146,4 +146,24 @@ KIND_LOG="$TMP/kind.log" CLUSTER=jrn-exists PATH="$TMP/jbin:$PATH" bash "$ROOT/s
 grep -q "jrn-exists" "$TMP/jrn.err" || { echo "FAIL refusal message does not name the cluster" >&2; exit 1; }
 ! grep -qE '^(delete|create)' "$TMP/kind.log" || { echo "FAIL e2e-journey.sh ran kind delete or create on an existing cluster" >&2; exit 1; }
 
+# 5. wait_webhook_ready passes when the dry-run pod gets an annotation on the second try, and names the gate that fails.
+cat > "$BIN_DIR/kubectl" <<'SH'
+#!/usr/bin/env bash
+case "$*" in
+  *mutatingwebhookconfiguration*) [[ ${STUB_CA:-1} == 1 ]] && printf 'Y2E=' ; exit 0 ;;
+  *--dry-run=server*)
+    n=$(cat "$STUB_N" 2>/dev/null || echo 0); echo $((n + 1)) > "$STUB_N"
+    if [[ ${STUB_ANNOTATE:-1} == 1 && $n -ge 1 ]]; then echo '{"metadata":{"annotations":{"mimic.platform.io/skipped":"unsupported-owner"}}}'; else echo '{"metadata":{}}'; fi ;;
+esac
+exit 0
+SH
+sleep() { :; }
+RELEASE=mimic STUB_N="$TMP/n" wait_webhook_ready ns || { echo "FAIL wait_webhook_ready did not pass on the second try" >&2; exit 1; }
+[[ $(cat "$TMP/n") == 2 ]] || { echo "FAIL wait_webhook_ready did not retry the dry-run once" >&2; exit 1; }
+rc=0; RELEASE=mimic STUB_ANNOTATE=0 STUB_N="$TMP/n" WEBHOOK_WAIT=0 wait_webhook_ready ns 2>"$TMP/w.err" || rc=$?
+[[ $rc == 1 ]] && grep -q "did not answer a dry-run pod in ns" "$TMP/w.err" || { echo "FAIL wait_webhook_ready: no answer gives rc=$rc" >&2; exit 1; }
+rc=0; RELEASE=mimic STUB_CA=0 WEBHOOK_WAIT=0 wait_webhook_ready ns 2>"$TMP/w.err" || rc=$?
+[[ $rc == 1 ]] && grep -q "caBundle" "$TMP/w.err" || { echo "FAIL wait_webhook_ready: empty caBundle gives rc=$rc" >&2; exit 1; }
+unset -f sleep
+
 echo "test_lib: all kubeconfig isolation and shared helper checks passed"
