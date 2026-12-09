@@ -236,6 +236,35 @@ end
 return {1, 0}
 ";
 
+/// One pass of `sync_assets` over the members of `:assets` that the caller read (#611). `KEYS[2..]`
+/// are the asset keys of the valid members, `ARGV[4..3 + ARGV[3]]` their digests in the same order,
+/// and the digests after them are members that are not digests. A member whose key is gone is
+/// dropped in the same script that checks it, so that no pin can run between the check and the
+/// removal. `ARGV[1]` is `MIMIC_STORE_TTL` in ms and `ARGV[2]` the pinned digest (empty for none).
+const SYNC_ASSETS: &str = r"
+local ttl = tonumber(ARGV[1])
+local n = tonumber(ARGV[3])
+local live = false
+for i = 1, n do
+  local pttl = redis.call('PTTL', KEYS[i + 1])
+  if pttl == -2 then
+    redis.call('ZREM', KEYS[1], ARGV[i + 3])
+  elseif ARGV[i + 3] == ARGV[2] then
+    live = true
+    redis.call('PEXPIRE', KEYS[i + 1], ttl)
+  elseif pttl == -1 then
+    redis.call('PEXPIRE', KEYS[i + 1], ttl)
+  end
+end
+for i = n + 4, #ARGV do
+  redis.call('ZREM', KEYS[1], ARGV[i])
+end
+if live or redis.call('PTTL', KEYS[1]) == -1 then
+  redis.call('PEXPIRE', KEYS[1], ttl)
+end
+return 0
+";
+
 /// A namespace, deployment or pod name that is not DNS-1123, or a session or sequence that
 /// is out of range.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1235,53 +1264,31 @@ impl Store {
         if members.is_empty() {
             return Ok(());
         }
-        let mut pttl_pipe = redis::pipe();
-        pttl_pipe.cmd("PTTL").arg(&k.assets);
-        for m in &members {
-            if valid_asset_digest(m) {
-                pttl_pipe.cmd("PTTL").arg(k.asset(m));
-            }
+        #[cfg(test)]
+        let intruder = lock(&self.intruder).take();
+        #[cfg(test)]
+        if let Some(intruder) = intruder {
+            intruder.await;
         }
-        let pttls: Vec<i64> = match pttl_pipe.query_async(&mut conn).await {
-            Ok(p) => p,
-            Err(e) => return Err(self.read_failed(e).await),
-        };
-        let mut it = pttls.into_iter();
-        let assets_pttl = it.next().unwrap_or(-2);
         let ttl_ms = u64::try_from(self.config.ttl.as_millis())
             .unwrap_or(u64::MAX)
             .max(1);
-        let mut pipe = redis::pipe();
-        let mut ops = 0usize;
-        let mut live_pinned = false;
-        for m in &members {
-            if !valid_asset_digest(m) {
-                pipe.cmd("ZREM").arg(&k.assets).arg(m).ignore();
-                ops += 1;
-                continue;
-            }
-            let pttl = it.next().unwrap_or(-2);
-            if pttl == -2 {
-                pipe.cmd("ZREM").arg(&k.assets).arg(m).ignore();
-                ops += 1;
-            } else if Some(m.as_str()) == pinned {
-                // Sliding: each pass moves the expiry out to `MIMIC_STORE_TTL`, so a key that no
-                // pass visits any more (its `MimicWorkload` is gone) expires that long after.
-                live_pinned = true;
-                pipe.cmd("PEXPIRE").arg(k.asset(m)).arg(ttl_ms).ignore();
-                ops += 1;
-            } else if pttl == -1 {
-                pipe.cmd("PEXPIRE").arg(k.asset(m)).arg(ttl_ms).ignore();
-                ops += 1;
-            }
+        let (valid, invalid): (Vec<&String>, Vec<&String>) =
+            members.iter().partition(|m| valid_asset_digest(m));
+        let raw = redis::Script::new(SYNC_ASSETS);
+        let mut script = raw.prepare_invoke();
+        script.key(&k.assets);
+        for m in &valid {
+            script.key(k.asset(m));
         }
-        if live_pinned || assets_pttl == -1 {
-            pipe.cmd("PEXPIRE").arg(&k.assets).arg(ttl_ms).ignore();
-            ops += 1;
+        script
+            .arg(ttl_ms)
+            .arg(pinned.unwrap_or(""))
+            .arg(valid.len());
+        for m in valid.iter().chain(&invalid) {
+            script.arg(m);
         }
-        if ops > 0
-            && let Err(e) = pipe.query_async::<()>(&mut conn).await
-        {
+        if let Err(e) = script.invoke_async::<()>(&mut conn).await {
             return Err(self.read_failed(e).await);
         }
         Ok(())

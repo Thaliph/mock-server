@@ -36,32 +36,60 @@ const MAX_BUILDS: usize = 2;
 
 const MISSING_ASSET: &str = "missing-asset";
 const UNREADABLE_ASSET: &str = "unreadable-asset";
+const UNREADABLE_OUTBOUND: &str = "unreadable-outbound";
 const UNREADABLE: Refusal = refusal(StatusCode::INTERNAL_SERVER_ERROR, "error");
 const EGRESS_LIMIT: Refusal = refusal(StatusCode::INSUFFICIENT_STORAGE, "egress_limit");
 
-/// The `egress limit reached` warnings already written: one per namespace, deployment and
-/// reason for the life of the process. The pinned-asset errors end their streak, see
-/// [`Logged::pinned_answered`].
+/// The warnings and errors already written: one per namespace, deployment and reason for the
+/// life of the process. The errors of a pinned asset and of an unreadable `:outbound` end their
+/// streak, see [`Logged::answered`].
 #[derive(Clone, Default)]
-pub struct Logged(Arc<Mutex<BTreeSet<LoggedKey>>>);
+pub struct Logged(Arc<Mutex<Seen>>);
 
-type LoggedKey = (String, String, &'static str);
+/// Reasons by namespace and deployment: a nested map, so that a lookup by `&str` builds no key.
+#[derive(Default)]
+struct Seen {
+    by_name: BTreeMap<String, BTreeMap<String, BTreeSet<&'static str>>>,
+    len: usize,
+}
 
 impl Logged {
     fn first(&self, namespace: &str, deployment: &str, reason: &'static str) -> bool {
-        let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if seen.len() >= MAX_LOGGED {
-            seen.clear();
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = &mut *guard;
+        if seen.len >= MAX_LOGGED {
+            seen.by_name.clear();
+            seen.len = 0;
         }
-        seen.insert((namespace.to_string(), deployment.to_string(), reason))
+        let new = seen
+            .by_name
+            .entry(namespace.to_string())
+            .or_default()
+            .entry(deployment.to_string())
+            .or_default()
+            .insert(reason);
+        seen.len += usize::from(new);
+        new
     }
 
-    /// Ends the streak of a pinned asset that could not be answered: the next failure logs again.
-    fn pinned_answered(&self, namespace: &str, deployment: &str) {
-        let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if !seen.is_empty() {
-            for reason in [MISSING_ASSET, UNREADABLE_ASSET] {
-                seen.remove(&(namespace.to_string(), deployment.to_string(), reason));
+    /// Ends the streaks of `reasons` of a deployment that was answered: the next failure logs
+    /// again. Builds no key, so it costs little on every answered pull.
+    fn answered(&self, namespace: &str, deployment: &str, reasons: &[&str]) {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = &mut *guard;
+        let Some(deployments) = seen.by_name.get_mut(namespace) else {
+            return;
+        };
+        let Some(set) = deployments.get_mut(deployment) else {
+            return;
+        };
+        for reason in reasons {
+            seen.len -= usize::from(set.remove(*reason));
+        }
+        if set.is_empty() {
+            deployments.remove(deployment);
+            if deployments.is_empty() {
+                seen.by_name.remove(namespace);
             }
         }
     }
@@ -624,12 +652,17 @@ impl Job {
             }
             Err(_) => {
                 self.count_build("error");
-                tracing::error!(
-                    namespace,
-                    deployment,
-                    key = "outbound",
-                    "stored report unreadable"
-                );
+                if self
+                    .logged
+                    .first(namespace, deployment, UNREADABLE_OUTBOUND)
+                {
+                    tracing::error!(
+                        namespace,
+                        deployment,
+                        key = "outbound",
+                        "stored report unreadable"
+                    );
+                }
                 Err(UNREADABLE.into())
             }
         }
@@ -948,7 +981,11 @@ impl SidecarApi {
                 .await
                 .map_err(|denied| refuse(denied, caller))?;
             if let Some(projection) = cached {
-                self.egress_logged.pinned_answered(namespace, deployment);
+                self.egress_logged.answered(
+                    namespace,
+                    deployment,
+                    &[MISSING_ASSET, UNREADABLE_ASSET],
+                );
                 caller.bytes = Some(projection.body.len());
                 return Ok(Answered::Set(projection));
             }
@@ -994,6 +1031,8 @@ impl SidecarApi {
         else {
             return Err(refuse(UNREADABLE.into(), caller));
         };
+        self.egress_logged
+            .answered(namespace, deployment, &[UNREADABLE_OUTBOUND]);
         caller.bytes = Some(projection.body.len());
         Ok(Answered::Set(projection))
     }
@@ -1148,5 +1187,36 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod logged_tests {
+    use super::*;
+
+    #[test]
+    fn pul_08_the_logged_set_is_bounded_and_a_streak_ends_once_answered() {
+        let logged = Logged::default();
+        for i in 0..MAX_LOGGED * 3 {
+            assert!(logged.first("ns", &format!("gone-{i}"), MISSING_ASSET));
+            assert!(logged.0.lock().unwrap().len <= MAX_LOGGED);
+        }
+        assert!(logged.first("ns", "live", MISSING_ASSET));
+        assert!(!logged.first("ns", "live", MISSING_ASSET));
+        assert!(logged.first("ns", "live", UNREADABLE_ASSET));
+        // Another deployment's answer ends nothing; an answer of this one ends what it names.
+        logged.answered("ns", "other", &[MISSING_ASSET]);
+        assert!(!logged.first("ns", "live", MISSING_ASSET));
+        logged.answered("ns", "live", &[MISSING_ASSET, UNREADABLE_OUTBOUND]);
+        assert!(logged.first("ns", "live", MISSING_ASSET));
+        assert!(!logged.first("ns", "live", UNREADABLE_ASSET));
+        logged.answered("ns", "live", &[MISSING_ASSET, UNREADABLE_ASSET]);
+        let seen = logged.0.lock().unwrap();
+        assert!(
+            seen.by_name
+                .get("ns")
+                .is_none_or(|d| !d.contains_key("live")),
+            "no empty entry is kept"
+        );
     }
 }

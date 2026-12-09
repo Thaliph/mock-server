@@ -140,6 +140,7 @@ Key messages:
 |---|---|---|---|
 | ERROR | `controller stopped` / `sidecar stopped` | both | The process exited on error. |
 | ERROR | `stored report unreadable` / `stored meta unreadable` / `stored pods unreadable` | controller | Corrupt Valkey value; see [Troubleshooting](Troubleshooting). |
+| INFO | `mock asset pinned` | controller | A pin through the UI: `namespace`, `deployment`, `asset` (the digest) and `outcome` (`created` or `exists`). |
 | ERROR | `store writer failed` | controller | A writer panicked; pushes of its batch got `503`. Report it. |
 | ERROR | `tls ca mismatch` | sidecar | No interception until the pod is recreated. |
 | ERROR | `trust volume not published` | sidecar | No interception. |
@@ -204,11 +205,13 @@ Pushes go every 30 s per pod, so controller load grows with pods, not traffic.
   (`REDISCLI_AUTH` is set in the container, so `valkey-cli` authenticates.)
 
 - **Reset.** The store holds discovery data and, for a deployment in `mock`, its mocks: the egress
-  answer is its `:outbound` and `:grpc` keys. A reset of the keys of a deployment, or of a Valkey
-  without persistence, empties its mock. Every mocked call of that deployment then gets `599`.
+  answer is its `:outbound` and `:grpc` keys, or the `:asset:<sha256>` key when `spec.mock.asset`
+  pins an asset. A reset of the keys of a deployment, or of a Valkey without persistence, empties
+  its mock, and the pinned assets go with it. Every mocked call of that deployment then gets `599`.
   The sidecar writes one WARN `mock set emptied` and counts
   `mimic_egress_pulls_total{result="emptied"}`: alert on them. To get the mocks back, leave the
   deployment in `discovery` until its traffic fills the store again, or keep a persistent Valkey.
+  A pinned asset does not come back from traffic: pin it again, or point `spec.mock.asset` at a new one.
   A deployment in `mock` keeps its outbound data without an age limit (`MIMIC_STORE_TTL` applies
   to its inbound data). To delete that data, leave `mock` or reset the keys of the deployment. A
   new `spec.discovery.redact` name applies to the samples that are already stored at the next push
