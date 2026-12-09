@@ -808,7 +808,8 @@ client or the destination sees, the connection is **passed through** untouched i
   `MimicWorkload` naming the deployment, in `MIMIC_TLS_EXCLUDE`; a union of more than 256
   entries is cut to its first 256 in sorted order, with one WARN `tls exclude truncated`; a change applies to pods
   created afterwards (`kubectl rollout restart`), like the injection itself.
-- **Mock mode (F10)**: the sidecar answers intercepted connections without connecting to the
+- **Mock mode (F10)**: the sidecar answers intercepted connections (except a passthrough SNI,
+  §8; from #549 the mesh can route it, §7.9) without connecting to the
   destination (it issues the leaf for the SNI, or for the destination IP without SNI, and
   picks `h2` when offered, else `http/1.1`), and a connection that the table above would pass
   through before any upstream handshake (`unsupported`, `excluded`, a remembered destination,
@@ -3617,14 +3618,19 @@ no insignificant whitespace):
     destination outside the view, a stale view and `"mesh": false` keep the byte relay.
 
   The bytes that the sidecar read before the §8 decision are the first bytes of the accept
-  decision. The sidecar does not read them again and does not drop them. §8 decides the
-  passthrough match once per connection, with the key of §8 "Passthrough" for the kind of
-  traffic. For TLS, the key is the SNI, or the destination IP when the ClientHello has no SNI.
-  The mesh path must not decide the match again from decrypted bytes. On a connection accepted
-  in `none` or `discovery`, the mesh path decides the match at the first request, with the same
-  key: the SNI for intercepted TLS. In `mock`, a connection that does not match is never
-  mesh-routed. §8 decides it (mocked, closed or relayed), and no pod of the view receives a
-  byte of it.
+  decision. The sidecar does not read them again and does not drop them. In `mock`, a
+  connection is silent when §8 finds no client byte within 1 s. The sidecar does not apply the
+  wait of 50 ms again. Thus a passthrough client whose first byte comes after 300 ms is
+  balanced, not relayed.
+
+  In `mock`, §8 decides the passthrough match once per connection, with the key of §8
+  "Passthrough" for the kind of traffic. For TLS, the key is the SNI, or the destination IP
+  when the ClientHello has no SNI. The mesh path must not decide the match again from decrypted bytes. On a
+  connection accepted in `none` or `discovery`, the mesh path decides the match once, at the
+  first request of the connection, with the same key. For intercepted TLS, that key is the SNI.
+
+  In `mock`, a connection that does not match is never mesh-routed. §8 decides it (mocked,
+  closed or relayed), and no pod of the view receives a byte of it.
   A request whose pooled connection the pod had closed before the request was written (nothing
   was sent) is sent once more on a new connection to the
   same pod, whatever its method, and counted in `mimic_mesh_reconnects_total`; it is part of the
@@ -3647,7 +3653,8 @@ no insignificant whitespace):
   HTTP/2 nor an HTTP/1 request head, and that is not TLS intercepted by §5, is balanced **per
   connection**: the sidecar waits for the client's first bytes as above (a client silent for
   50 ms, a first request with `Upgrade` or `CONNECT` and every connection while the mode is
-  `mock` keep the byte relay to the original destination), chooses a pod with the same P2C (the
+  `mock` keep the byte relay to the original destination, except a passthrough connection in
+  `mock`, #549, "Passthrough connections in `mock`" above), chooses a pod with the same P2C (the
   connection counts as one request in flight to it for as long as it lasts), connects to
   `<pod IP>:<target port>` and relays the bytes untouched, in both directions, as the byte relay
   does (§4.1: TLS ClientHello, SNI and server certificate are the client's and the pod's own,
@@ -3660,7 +3667,8 @@ no insignificant whitespace):
   §5 passes through (every ClientHello in `none`) is balanced this way; TLS that §5 intercepts
   is not (next paragraph).
   **Intercepted TLS** (#443 step 3). A connection to an in-scope Service whose ClientHello §5
-  intercepts (in `discovery`; in `mock` the mock answers) is not dialled to the original
+  intercepts (in `discovery`; in `mock` the mock answers, except a passthrough connection,
+  #549, "Passthrough connections in `mock`" above) is not dialled to the original
   destination first: the sidecar terminates the app's TLS as §5 says and each decrypted request
   is balanced like a cleartext one, over a pooled connection to `<pod IP>:<target port>` that
   the sidecar **re-originates over TLS**, with SNI the one the app sent (when it sent none, the
@@ -5901,8 +5909,9 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   §8) and its `spec.mock.passthrough` destinations: the load reaches them through the app.
   A shared database or an internal service kept real is loaded too. (#549) If a passthrough
   destination is in the view, its mesh policies apply in mock (§7.9). The load then also
-  reaches the backends and the mirror Services of its routes. Retries add requests to it,
-  within its retry budget. Its faults abort or delay the calls of the app under test.
+  reaches the backends and the mirror Services of its routes. Retries add requests to the pods
+  of the destination, within the retry budget of its Service. Its faults abort or delay the
+  calls of the app under test.
 - (F11) **A load ticket is a bearer value until its run's deadline.** Whoever holds it (the
   generator pods, and the load API answer to them) can keep requests to the deployment's pods
   out of discovery while they are in mock; anyone can get `599` for their own requests by
@@ -8302,19 +8311,21 @@ Decisions recorded on #549 (autonomous mode, 2026-12-09):
 
 In the **I** tests, the sidecar runs in process as in §12.27 and §12.28. A fake controller gives
 the views. The test changes the mode as a pull does (`ModeState::observe`, as MSH-62). The view
-holds the Service `shop/users` with three echo pods. A fake ClusterIP counts the connections that
-it accepts. Unless a criterion says otherwise, the sidecar starts in `mock` with
-`MIMIC_MOCK_PASSTHROUGH=users.test` and an empty egress snapshot. Thus a mocked request gets `599`.
+holds the Service `shop/users` with three pods. Each criterion says what the pods answer.
+
+A fake ClusterIP counts the connections that it accepts. Unless a criterion says otherwise, the
+sidecar starts in `mock` with `MIMIC_MOCK_PASSTHROUGH=users.test` and an empty egress snapshot.
+Thus a mocked request gets `599`.
 
 | ID | Criterion |
 |---|---|
-| MSH-89 | **I** (cleartext HTTP accepted in `mock`). <ul><li>An HTTP/1 keep-alive connection to the ClusterIP sends 30 requests with `Host: users.test`. Each request reaches a pod. Each pod receives at least one of them.</li><li>With the ClusterIP added to `MIMIC_MOCK_PASSTHROUGH` as an IP entry, an `h2c` connection sends 30 streams. Each stream reaches a pod.</li><li>The fake ClusterIP accepts no connection. No answer has `x-mimic-match` or `x-mimic-miss`.</li><li>Each access line has `backend` `shop/users:80`, `upstream` a pod address, `dst` the ClusterIP, and no `mock` field.</li><li>`mimic_mock_connections_total{decision="passthrough"}` is 2. `mimic_mock_requests_total` has no series. `mimic_mesh_requests_total` counts 60 requests.</li><li>`GET /discovery` holds the exchanges under the authority that the app sent, as MSH-52.</li></ul> |
-| MSH-90 | **I** (TLS passthrough, intercepted). The sidecar has `MIMIC_TLS_CA`. The pods speak TLS with a certificate that the sidecar trusts, as MSH-74. <ul><li>In `mock`, a ClientHello with SNI `users.test` and ALPN `h2` opens a connection that sends 20 streams. Each stream reaches a pod over TLS. No answer has `x-mimic-match` or `x-mimic-miss`.</li><li>The same with ALPN `http/1.1` and 20 keep-alive requests.</li><li>A connection with SNI `users.test` and ALPN `h2` is accepted in `discovery`. After the switch to `mock`, its next stream reaches a pod. The mock does not answer it.</li><li>In `mock`, a ClientHello with SNI `other.test` to the same ClusterIP gives a mocked connection. Its request gets `599` with `x-mimic-miss: 1`. No pod and no ClusterIP receives a byte.</li><li>`mimic_mock_connections_total` counts `passthrough` 2 and `mocked` 1.</li></ul> |
-| MSH-91 | **I** (L4 passthrough accepted in `mock`). `MIMIC_MOCK_PASSTHROUGH` holds `users.test` and the ClusterIP. Each check runs with `MIMIC_MOCK_TCP=relay` and again with `refuse`. <ul><li>30 connections, one after the other, send client-first non-HTTP bytes. Each pod receives at least one connection. The bytes come back unchanged.</li><li>The same with a ClientHello with SNI `users.test` that §5 passes through (`MIMIC_TLS_EXCLUDE=users.test`). The pod receives the ClientHello byte for byte.</li><li>The access line of each of these connections has `backend` and `upstream`.</li><li>With a server-first fake ClusterIP, a silent client gets its greeting. The sidecar connects to the ClusterIP between 1 s and 1.5 s after the accept. No pod receives a connection.</li><li>A client-first connection to a port of `MIMIC_MESH_OPAQUE_PORTS` reaches the ClusterIP and no pod.</li><li>`mimic_mock_connections_total{decision="passthrough"}` counts each connection once. `decision="tunnel"` counts none. `mimic_mock_relayed_total` has no series.</li></ul> |
+| MSH-89 | **I** (cleartext HTTP accepted in `mock`). <ul><li>An HTTP/1 keep-alive connection to the ClusterIP sends 30 requests with `Host: users.test`. Each request reaches a pod. Each pod receives at least one of them.</li><li>With the ClusterIP added to `MIMIC_MOCK_PASSTHROUGH` as an IP entry, an `h2c` connection sends 30 streams. Each stream reaches a pod.</li><li>The fake ClusterIP accepts no connection. No answer has `x-mimic-match` or `x-mimic-miss`.</li><li>The pods answer HTTP with their name. Each access line has `backend` `shop/users:<the ClusterIP port>`, `upstream` a pod address, `dst` the ClusterIP, and no `mock` field.</li><li>`mimic_mock_connections_total{decision="passthrough"}` is 2. `mimic_mock_requests_total` has no series. `mimic_mesh_requests_total` counts 60 requests.</li><li>`GET /discovery` holds the exchanges under the authority that the app sent, as MSH-52.</li></ul> |
+| MSH-90 | **I** (TLS passthrough, intercepted). The sidecar has `MIMIC_TLS_CA`. The pods speak TLS with a certificate that the sidecar trusts, as MSH-74. <ul><li>In `mock`, a ClientHello with SNI `users.test` and ALPN `h2` opens a connection that sends 20 streams. Each stream reaches a pod over TLS. No answer has `x-mimic-match` or `x-mimic-miss`.</li><li>The same with ALPN `http/1.1` and 20 keep-alive requests.</li><li>A connection with SNI `users.test` and ALPN `h2` is accepted in `discovery`. After the switch to `mock`, its next stream reaches a pod. The mock does not answer it.</li><li>A connection with SNI `other.test`, ALPN `http/1.1` and `Host: users.test` is accepted in `discovery`. After the switch to `mock`, its next request gets `599` with `x-mimic-miss: 1`. No pod and no ClusterIP receives a byte of that request.</li><li>A connection with SNI `users.test`, ALPN `http/1.1` and `Host: other.test` runs once accepted in `mock`, and once accepted in `discovery` and then switched to `mock`. Each request of the connection reaches a pod.</li><li>In `mock`, a ClientHello with SNI `other.test` to the same ClusterIP gives a mocked connection. Its request gets `599` with `x-mimic-miss: 1`. No pod and no ClusterIP receives a byte.</li><li>`mimic_mock_connections_total` counts `passthrough` 3 and `mocked` 1. A connection accepted in `discovery` adds to neither value.</li></ul> |
+| MSH-91 | **I** (L4 passthrough accepted in `mock`). `MIMIC_MOCK_PASSTHROUGH` holds `users.test` and the ClusterIP. Each check runs with `MIMIC_MOCK_TCP=relay` and again with `refuse`. <ul><li>30 connections, one after the other, send client-first non-HTTP bytes. Each pod receives at least one connection. The bytes come back unchanged.</li><li>The same with a ClientHello with SNI `users.test` that §5 passes through (`MIMIC_TLS_EXCLUDE=users.test`). The pod receives the ClientHello byte for byte.</li><li>The access line of each of these connections has `backend` and `upstream`.</li><li>A client sends client-first non-HTTP bytes 300 ms after the accept. The connection reaches a pod, not the ClusterIP (the silence of `mock` is 1 s, §7.9).</li><li>With a server-first fake ClusterIP, a silent client gets its greeting. The sidecar connects to the ClusterIP between 1 s and 1.5 s after the accept. No pod receives a connection.</li><li>A client-first connection to a port of `MIMIC_MESH_OPAQUE_PORTS` reaches the ClusterIP and no pod.</li><li>`mimic_mock_connections_total{decision="passthrough"}` counts each connection once. `decision="tunnel"` counts none. `mimic_mock_relayed_total` has no series.</li></ul> |
 | MSH-92 | **I** (scope and kill switches in `mock`). Each of these passthrough connections with `Host: users.test` reaches its original destination on the byte relay, with the same bytes as MSH-51. No pod receives a byte. <ul><li>A destination outside the view.</li><li>A view older than `MIMIC_MESH_STALE_AFTER` (200 ms in the test).</li><li>A view of `"mesh": false`, and `MIMIC_MESH=off`.</li><li>A first request with `Upgrade: websocket`, and a first `CONNECT`.</li></ul>The access line of each has no `backend`. `decision="passthrough"` counts each connection. With the fresh view, a connection with `Host: other.test` to the ClusterIP gets `599` with `x-mimic-miss: 1`. No pod and no ClusterIP receives a byte of it. |
 | MSH-93 | **I** (mode switches and first bytes). <ul><li>An HTTP/1 keep-alive connection and an `h2c` connection are accepted in `mock`, as MSH-89. Request 1 reaches a pod. After the switch to `discovery`, request 2 reaches a pod, and discovery records it. After the switch back to `mock`, request 3 reaches a pod. `mimic_mock_requests_total` has no series.</li><li>The first request head with `Host: users.test` arrives in three reads, 100 ms apart. The pod receives the head once, with the bytes of the same request in `discovery` (MSH-67).</li><li>The preface and the first `HEADERS` frame of an `h2c` connection arrive in two reads. The stream reaches a pod.</li></ul> |
 | MSH-94 | **I** (mesh policies in `mock`). Each case runs with a connection accepted in `discovery`, and again with a connection accepted in `mock`. The requests have `Host: users.test`. The two runs give the same result. <ul><li>An HTTPRoute of `shop/users` sends 100 % to `shop/users-v2`. Each request reaches a pod of `users-v2`.</li><li>Two of the three pods refuse connections. Each `GET` gets `200` from the third pod. `mimic_mesh_attempts_total` counts more tries than requests.</li><li>A rule has a mirror of 100/100 to `shop/users-shadow`. The mirror pod receives a copy of each request. `mimic_mesh_mirrored_total` counts each copy.</li><li>With `maxRequests: 1` and a slow request in flight, a concurrent request gets `503` with `x-mimic-error: breaker-open`.</li><li>With a route `request: 100ms` and a pod that answers after 500 ms, the request gets `504` with `x-mimic-error: timeout`.</li><li>With `consecutive5xx: 1` and a pod that answers `503`, the sidecar ejects the pod. `mimic_mesh_ejections_total` counts it.</li></ul> |
-| MSH-95 | **D** (documentation review, recorded on #549). <ul><li>`docs/wiki/Mesh.md` does not say that a passthrough connection accepted in `mock` takes the byte relay or is not faulted.</li><li>`docs/wiki/Mock-mode.md` says that the mesh routes a passthrough destination of the view, and that its policies apply.</li><li>`docs/wiki/Load-test.md` gives the limit of §11.1 (F11): the load reaches the route backends and the mirror Services of a passthrough destination.</li><li>`docs/wiki/Troubleshooting.md` does not tell the user to run a fault test of a passthrough destination in `discovery`.</li><li>`CHANGELOG.md` *Unreleased* names the change.</li></ul> |
+| MSH-95 | **D** (documentation review, recorded on #549). <ul><li>`docs/wiki/Mesh.md` does not say that a passthrough connection accepted in `mock` takes the byte relay or is not faulted. Its table of the byte-relay cases gives the passthrough exception to mode `mock`.</li><li>`docs/wiki/Mock-mode.md` says that the mesh routes a passthrough destination of the view, and that its policies apply.</li><li>`docs/wiki/Load-test.md` gives the limit of §11.1 (F11): the load reaches the route backends and the mirror Services of a passthrough destination.</li><li>`docs/wiki/Troubleshooting.md` does not tell the user to run a fault test of a passthrough destination in `discovery`.</li><li>`CHANGELOG.md` *Unreleased* names the change.</li></ul> |
 | FLT-33 | **I** (faults on passthrough connections accepted in `mock`). The policy of `shop/users` has `abort` 100 % with `status: 503`. The ClusterIP is also an IP entry of `MIMIC_MOCK_PASSTHROUGH`. <ul><li>In `mock`, three new connections send requests: HTTP/1 with `Host: users.test`, `h2c`, and intercepted TLS with SNI `users.test`. Each request gets `503` with exactly one `x-mimic-error: fault-injected`. No pod and no ClusterIP receives a byte.</li><li>`mimic_mesh_faults_total{service="shop/users",kind="abort"}` counts each request once.</li><li>The abort is then replaced by `delay` 100 % with `fixed: 200ms`. Each request reaches a pod at least 200 ms after the client wrote its head.</li><li>With only `users.test` in `MIMIC_MOCK_PASSTHROUGH`, a connection with `Host: other.test` to the ClusterIP gets `599` with `x-mimic-miss: 1`. The count of faults does not change.</li><li>A TLS connection that §5 passes through and an opaque TCP connection, both passthrough, reach a pod. The sidecar does not fault them (L4, FLT-23).</li></ul> |
 | FLT-34 | **D** (security review by `security-auditor`, before the merge of each step of #549 that changes the routing of a connection). <ul><li>In `mock`, only a connection that §8 decides as passthrough reaches a pod of the view (MSH-90, MSH-92, FLT-33).</li><li>The sidecar decides the passthrough match once per connection, with the key of §8 (MSH-90).</li><li>The new destinations in `mock` are the pods, the route backends and the mirror Services of a passthrough destination. Each is in the view: in the namespace of the deployment, or in a namespace that consents (MSH-03).</li><li>#549 adds no log field, metric label, `MIMIC_*` variable or RBAC rule.</li><li>§11.1 (F11) gives the new limit. §11.1 has no item that says that a passthrough connection accepted in `mock` is never faulted.</li></ul> |
 
