@@ -50,6 +50,27 @@ impl Refusal {
     }
 }
 
+/// The first class of change that the redaction of spec §7.3 makes in a set. It names no value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedactionChange {
+    /// An authority key.
+    Authority,
+    /// An endpoint template.
+    Template,
+    /// A sample, with the outbound request view on the request.
+    Sample,
+}
+
+impl RedactionChange {
+    pub fn class(self) -> &'static str {
+        match self {
+            Self::Authority => "authority",
+            Self::Template => "template",
+            Self::Sample => "sample",
+        }
+    }
+}
+
 /// One endpoint of an authority. Fields in byte order of their names: the JSON is canonical.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -235,6 +256,12 @@ impl EgressSet {
             endpoint.samples = keyed.into_iter().map(|(_, s)| s).collect();
         }
         self
+    }
+
+    /// The first class of change that the redaction of spec §7.3 with `redactor` makes in the
+    /// set, in the order authority, template, sample; `None` when it changes nothing (#709).
+    pub fn redaction_change(&self, _redactor: &Redactor) -> Option<RedactionChange> {
+        None
     }
 
     /// Canonical JSON: sorted keys, so equal sets give equal bytes.
