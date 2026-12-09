@@ -305,7 +305,7 @@ async fn grp_45_a_closed_connection_stops_the_replay() {
 #[tokio::test]
 async fn grp_71_the_pace_of_a_stream_counts_from_its_head_not_from_the_request() {
     let _logs = common::capture_logs();
-    // The latency of about 1.6 s comes first; the messages are 431 ms apart after the head.
+    // The latency of about 1.6 s comes first; the messages are 430 ms apart after the head.
     // Counted from the request, the 2nd to the 4th message would be due before the head and
     // would follow it at once (a gap of 0 ms).
     let rig = rig(recorded_with(1500, 400), 100, 1024).await;
@@ -320,7 +320,7 @@ async fn grp_71_the_pace_of_a_stream_counts_from_its_head_not_from_the_request()
     let (at, data, _) = read_all(response).await;
     assert_eq!(data.len(), 5);
     for gap in gaps(&at) {
-        // 431 ms: the bucket bound of 400 ms. The upper margin is 150 ms, the lower 180 ms.
+        // 430 ms: the bucket bound of 400 ms. The upper margin is 150 ms, the lower 180 ms.
         assert!((250..=581).contains(&gap), "{gap}");
     }
 }
