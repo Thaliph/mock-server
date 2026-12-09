@@ -942,6 +942,9 @@ impl SidecarApi {
         let namespace = identity.namespace.as_str();
         let effective = self.workloads.effective(namespace, deployment);
         if let Some(digest) = effective.asset.as_deref() {
+            // `:outbound` is not read while pinned: its streak ends here, not when the set fills.
+            self.egress_logged
+                .answered(namespace, deployment, &[UNREADABLE_OUTBOUND]);
             let exists = self
                 .store
                 .asset_exists(namespace, deployment, digest)

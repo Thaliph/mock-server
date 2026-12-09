@@ -327,7 +327,11 @@ mod tests {
         for _ in 0..100 {
             match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
                 Err(_) => return true,
-                Ok(stat) if stat.rsplit_once(')').is_some_and(|(_, r)| r.starts_with(" Z")) => {
+                Ok(stat)
+                    if stat
+                        .rsplit_once(')')
+                        .is_some_and(|(_, r)| r.starts_with(" Z")) =>
+                {
                     return true;
                 }
                 Ok(_) => thread::sleep(Duration::from_millis(50)),
