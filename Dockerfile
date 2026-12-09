@@ -7,7 +7,7 @@
 ARG RUST_IMAGE=rust:1.99.1-trixie@sha256:931c2c0531a8b143e044f0f3914dfe802f15bb3d1955f0b657e9359327ac2ffc
 # Runtime base published 2026-11-25 (inside the 14-day cooldown): it is the only digest with the libzstd1 fix
 # 1.5.7+dfsg-1+deb13u1 (CVE-2026-124851, HIGH); the cooldown tooling does not cover images (crates and npm only).
-ARG RUNTIME_IMAGE=gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2
+ARG RUNTIME_IMAGE=gcr.io/distroless/cc-debian13:nonroot@sha256:46bae1955087b0be4992274c775bbc94896c664fad4a45c0ab0cbbb6d4cf47ea
 
 FROM ${RUST_IMAGE} AS build
 ARG TARGETARCH
