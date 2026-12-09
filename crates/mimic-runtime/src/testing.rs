@@ -136,12 +136,15 @@ impl Drop for Process {
     }
 }
 
-fn read_all(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<String> {
+/// Reads `pipe` to its end on a thread; the text comes through the channel.
+fn read_all(mut pipe: impl Read + Send + 'static) -> Receiver<String> {
+    let (tx, rx) = channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
         let _ = pipe.read_to_end(&mut bytes);
-        String::from_utf8_lossy(&bytes).into_owned()
-    })
+        let _ = tx.send(String::from_utf8_lossy(&bytes).into_owned());
+    });
+    rx
 }
 
 /// Runs `bin` to completion and returns its exit status, stdout and stderr.
@@ -161,6 +164,7 @@ pub fn run_within(
         .args(args)
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (k, v) in env {
@@ -182,11 +186,12 @@ pub fn run_within(
         }
         thread::sleep(Duration::from_millis(20));
     };
-    (
-        status,
-        stdout.join().unwrap_or_default(),
-        stderr.join().unwrap_or_default(),
-    )
+    // A grandchild that keeps a pipe open must not hold the test past the deadline either.
+    let output = |rx: Receiver<String>| {
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|_| panic!("output still open after {timeout:?}"))
+    };
+    (status, output(stdout), output(stderr))
 }
 
 /// Minimal HTTP/1.1 GET; returns the status code and the body.
@@ -249,5 +254,27 @@ mod tests {
         assert_eq!(status.code(), Some(2));
         assert_eq!(stdout, "out\n");
         assert_eq!(stderr, "err\n");
+    }
+
+    #[test]
+    fn fnd_01_run_gives_the_process_no_stdin() {
+        let (_, stdout, _) = run_within(
+            "sh",
+            &["-c", "readlink /proc/self/fd/0"],
+            &[],
+            Duration::from_secs(10),
+        );
+        assert_eq!(stdout, "/dev/null\n");
+    }
+
+    #[test]
+    #[should_panic(expected = "output still open after")]
+    fn fnd_01_run_fails_when_a_grandchild_keeps_the_pipes_open_past_the_deadline() {
+        run_within(
+            "sh",
+            &["-c", "sleep 3 & echo started"],
+            &[],
+            Duration::from_millis(500),
+        );
     }
 }
