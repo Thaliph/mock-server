@@ -114,11 +114,11 @@ fn gate(store: &Store, namespace: &str, deployment: &str) -> Result<(), Refused>
     Ok(())
 }
 
-// Test hook: while it is set on a thread, a growth reservation of `read` on that thread fails as
-// if the allocator had refused it.
+// Test hook: while it is set on a thread, each reservation on that thread fails as if the
+// allocator had refused it.
 #[cfg(test)]
 thread_local! {
-    pub(crate) static FAIL_GROWTH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static FAIL_RESERVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The refusal of a body whose memory cannot be reserved. It is not the asset cap (`limit`).
@@ -129,6 +129,10 @@ fn memory() -> Refused {
 /// Makes room for `total` bytes in `bytes` with a fallible allocation: a failure is a `507`, never
 /// an abort of the process (spec §7.5 step 6).
 fn reserve(bytes: &mut Vec<u8>, total: usize) -> Result<(), Refused> {
+    #[cfg(test)]
+    if FAIL_RESERVE.get() {
+        return Err(memory());
+    }
     bytes
         .try_reserve_exact(total.saturating_sub(bytes.len()))
         .map_err(|_| memory())
@@ -165,10 +169,6 @@ pub(crate) async fn read(
                 let needed = bytes.len() + frame.len();
                 if needed > bytes.capacity() {
                     let grown = needed.max(bytes.capacity().saturating_mul(2)).min(cap);
-                    #[cfg(test)]
-                    if FAIL_GROWTH.get() {
-                        return Err(memory());
-                    }
                     reserve(&mut bytes, grown)?;
                 }
                 bytes.extend_from_slice(&frame);

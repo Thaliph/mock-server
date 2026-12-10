@@ -18,7 +18,7 @@ use mimic_core::mock::MockSettings;
 use super::*;
 use crate::resources::ResourceCache;
 use crate::store::sha256_hex;
-use crate::ui::asset_import::{FAIL_GROWTH, IDLE, Import, total_deadline};
+use crate::ui::asset_import::{FAIL_RESERVE, IDLE, Import, total_deadline};
 use crate::workloads::WorkloadCache;
 
 /// `MIMIC_SIDECAR_API_MAX_EGRESS` of these tests: the body cap is 128 KiB.
@@ -1170,10 +1170,10 @@ async fn aim_02_a_failed_growth_reservation_is_507_memory_and_frees_the_permit()
 
     // A chunked body has no `Content-Length`: the buffer grows with the first chunk, and the hook
     // makes that reservation fail.
-    FAIL_GROWTH.set(true);
+    FAIL_RESERVE.set(true);
     let (body, read) = counted(file.chunks(200).map(<[u8]>::to_vec).collect());
     let answer = put(&app, &path(&ns, &digest), &[JSON], body).await;
-    FAIL_GROWTH.set(false);
+    FAIL_RESERVE.set(false);
     assert_eq!(answer.status, 507);
     assert!(answer.body.is_empty());
     assert_eq!(
