@@ -1398,11 +1398,15 @@ fn aex_04_an_invalid_environment_exits_2_before_listening_and_repeats_no_value()
         );
         assert_eq!(status.code(), Some(2), "MIMIC_ENVIRONMENT={value:?}");
         assert!(stderr.contains("MIMIC_ENVIRONMENT"), "{value:?}: {stderr}");
-        // `ConfigError::Invalid` writes the value quoted: the message of this variable never does.
+        // The reason names `a-z`, so `-a` and `a-` can only be checked in the quoted form of
+        // `ConfigError::Invalid`; the other values must not appear at all.
         assert!(
             !stderr.contains(&format!("{value:?}")),
             "{value:?}: {stderr}"
         );
+        if !matches!(value, "-a" | "a-") {
+            assert!(!stderr.contains(value), "{value:?}: {stderr}");
+        }
     }
 }
 

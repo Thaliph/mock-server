@@ -9,6 +9,13 @@ use super::*;
 use crate::resources::ResourceCache;
 use crate::workloads::WorkloadCache;
 
+/// A cache that has listed the `MimicWorkload`s: export refuses before that (#727).
+fn synced() -> Arc<WorkloadCache> {
+    let cache = Arc::new(WorkloadCache::new());
+    cache.replace(std::iter::empty());
+    cache
+}
+
 /// A value that no answer and no log line may hold.
 const CANARY: &str = "CANARY-EXPORT-TENANT";
 
@@ -76,6 +83,7 @@ fn lines(capture: &crate::webhook::tests::Capture, message: &str, ns: &str) -> V
 async fn aex_03_get_answers_the_asset_file_of_a_pinned_asset() {
     let (capture, _guard) = crate::webhook::tests::capture_logs();
     let store = store_with_cap(&valkey_url(), 8);
+    store.set_workloads(synced());
     let app = app(&store);
     let ns = unique("aex03a");
     push(&store, &ns, 1).await;
@@ -132,6 +140,7 @@ async fn aex_03_get_answers_the_asset_file_of_a_pinned_asset() {
 async fn aex_03_head_answers_the_headers_of_get_with_no_body_and_no_log_line() {
     let (capture, _guard) = crate::webhook::tests::capture_logs();
     let store = store_with_cap(&valkey_url(), 8);
+    store.set_workloads(synced());
     let app = app(&store);
     let ns = unique("aex03h");
     push(&store, &ns, 1).await;
@@ -154,6 +163,7 @@ async fn aex_03_head_answers_the_headers_of_get_with_no_body_and_no_log_line() {
 #[tokio::test]
 async fn aex_03_the_source_has_the_environment_of_the_controller() {
     let store = store_with_cap(&valkey_url(), 8);
+    store.set_workloads(synced());
     let ns = unique("aex03e");
     push(&store, &ns, 1).await;
     let app = app_env(&store, UiMetrics::default(), Some("prod"));
@@ -168,6 +178,7 @@ async fn aex_03_the_source_has_the_environment_of_the_controller() {
 #[tokio::test]
 async fn aex_03_refuses_a_bad_digest_and_an_absent_asset() {
     let store = store_with_cap(&valkey_url(), 8);
+    store.set_workloads(synced());
     let app = app(&store);
     let ns = unique("aex03b");
     push(&store, &ns, 1).await;
@@ -220,6 +231,7 @@ async fn aex_03_refuses_a_bad_digest_and_an_absent_asset() {
 async fn aex_03_changed_stored_bytes_are_a_500_with_one_error_line_and_no_asset_byte() {
     let (capture, _guard) = crate::webhook::tests::capture_logs();
     let store = store_with_cap(&valkey_url(), 8);
+    store.set_workloads(synced());
     let app = app(&store);
     let ns = unique("aex03t");
     push(&store, &ns, 1).await;
@@ -247,6 +259,7 @@ async fn aex_03_changed_stored_bytes_are_a_500_with_one_error_line_and_no_asset_
 #[tokio::test]
 async fn aex_03_valkey_stopped_is_a_503() {
     let store = store_with_cap("redis://127.0.0.1:1", 8);
+    store.set_workloads(synced());
     let app = app(&store);
     let (status, _, _) = export(&app, Method::GET, "shop", &"a".repeat(64)).await;
     assert_eq!(status, 503);
@@ -256,7 +269,7 @@ async fn aex_03_valkey_stopped_is_a_503() {
 async fn aex_03_a_name_added_after_the_pin_is_a_422_with_one_warn_line_and_no_value() {
     let (capture, _guard) = crate::webhook::tests::capture_logs();
     let store = store_with_cap(&valkey_url(), 8);
-    let workloads = Arc::new(WorkloadCache::new());
+    let workloads = synced();
     store.set_workloads(workloads.clone());
     let app = app(&store);
     let ns = unique("aex03r");
@@ -301,6 +314,7 @@ async fn aex_03_a_name_added_after_the_pin_is_a_422_with_one_warn_line_and_no_va
 async fn aex_03_a_canary_in_a_sample_is_in_no_log_line() {
     let (capture, _guard) = crate::webhook::tests::capture_logs();
     let store = store_with_cap(&valkey_url(), 8);
+    store.set_workloads(synced());
     let app = app(&store);
     let ns = unique("aex03c");
     push(&store, &ns, 1).await;
@@ -316,6 +330,7 @@ async fn aex_03_a_canary_in_a_sample_is_in_no_log_line() {
 #[tokio::test]
 async fn aex_03_a_foreign_host_is_a_403_and_patch_a_405_with_the_allow_header() {
     let store = store_with_cap(&valkey_url(), 8);
+    store.set_workloads(synced());
     let app = app(&store);
     let ns = unique("aex03m");
     push(&store, &ns, 1).await;
@@ -344,7 +359,7 @@ async fn aex_03_a_foreign_host_is_a_403_and_patch_a_405_with_the_allow_header() 
 #[tokio::test]
 async fn aex_03_the_transfers_counter_counts_each_answer_by_result() {
     let store = store_with_cap(&valkey_url(), 8);
-    let workloads = Arc::new(WorkloadCache::new());
+    let workloads = synced();
     store.set_workloads(workloads.clone());
     let mut metrics = Metrics::new("controller", "test");
     let ui = UiMetrics::register(metrics.registry_mut());
@@ -378,6 +393,13 @@ async fn aex_03_the_transfers_counter_counts_each_answer_by_result() {
             .find_map(|l| l.strip_prefix(series.as_str()))
             .map(str::to_string)
     };
+    // The bad digest adds no series: the five counts below are all of them.
+    assert_eq!(
+        text.lines()
+            .filter(|l| l.starts_with("mimic_asset_transfers_total{"))
+            .count(),
+        5
+    );
     for (result, want) in [
         ("ok", "2"),
         ("not_found", "1"),
@@ -394,6 +416,7 @@ async fn aex_03_the_redaction_check_runs_on_a_blocking_thread_with_a_render_perm
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let store = store_with_cap(&valkey_url(), 8);
+    store.set_workloads(synced());
     let ns = unique("aex03p");
     push(&store, &ns, 1).await;
     let digest = pin(&app(&store), &ns).await;
@@ -432,4 +455,69 @@ async fn aex_03_the_redaction_check_runs_on_a_blocking_thread_with_a_render_perm
         assert_eq!(task.await.unwrap(), 200);
     }
     assert_eq!(third.await.unwrap(), 200);
+}
+
+#[tokio::test]
+async fn aex_03_an_unsynced_cache_refuses_the_export_with_503() {
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
+    let store = store_with_cap(&valkey_url(), 8);
+    let workloads = Arc::new(WorkloadCache::new());
+    store.set_workloads(workloads.clone());
+    let mut metrics = Metrics::new("controller", "test");
+    let app = app_env(&store, UiMetrics::register(metrics.registry_mut()), None);
+    let ns = unique("aex03s");
+    push(&store, &ns, 1).await;
+    let digest = pin(&app, &ns).await;
+    workloads.apply(&ns, "w1", "pay", vec![], vec!["x-pin-tenant".to_string()]);
+    assert!(!workloads.is_synced());
+    for method in [Method::GET, Method::HEAD] {
+        let (status, _, body) = export(&app, method.clone(), &ns, &digest).await;
+        assert_eq!(status, 503);
+        if method == Method::GET {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                serde_json::json!({"error": "not_synced"})
+            );
+        }
+    }
+    let warns = lines(&capture, "mock asset export refused", &ns);
+    assert_eq!(warns.len(), 2, "{warns:#?}");
+    assert_eq!(warns[0]["level"], "WARN");
+    assert_eq!(warns[0]["deployment"], "pay");
+    assert_eq!(warns[0]["asset"], digest.as_str());
+    assert_eq!(warns[0]["reason"], "not_synced");
+    assert!(lines(&capture, "mock asset exported", &ns).is_empty());
+    let text = metrics.encode();
+    assert!(
+        text.contains("mimic_asset_transfers_total{direction=\"export\",result=\"not_synced\"} 2")
+    );
+    // Once the cache has listed, the same export answers 422: the name is now known.
+    workloads.replace([(
+        ns.clone(),
+        "w1".to_string(),
+        "pay".to_string(),
+        vec![],
+        vec!["x-pin-tenant".to_string()],
+    )]);
+    let (status, _, _) = export(&app, Method::GET, &ns, &digest).await;
+    assert_eq!(status, 422);
+}
+
+#[tokio::test]
+async fn aex_03_a_panic_in_the_check_is_a_500_with_one_error_line_and_no_value() {
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
+    let store = store_with_cap(&valkey_url(), 8);
+    store.set_workloads(synced());
+    let ns = unique("aex03x");
+    push(&store, &ns, 1).await;
+    let digest = pin(&app(&store), &ns).await;
+    let hook: Hook = Arc::new(|| panic!("hook"));
+    let app = router_with_hook(store.clone(), UiMetrics::default(), hook);
+    let (status, _, body) = export(&app, Method::GET, &ns, &digest).await;
+    assert_eq!(status, 500);
+    assert!(body.is_empty());
+    let errors = lines(&capture, "mock asset export failed", &ns);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(errors[0]["level"], "ERROR");
+    assert_eq!(errors[0]["asset"], digest.as_str());
 }
