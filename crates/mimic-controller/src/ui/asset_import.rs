@@ -72,7 +72,7 @@ fn refused(namespace: &str, deployment: &str, Refused(status, reason): Refused) 
     tracing::warn!(namespace, deployment, reason, "mock asset import refused");
     let bodiless = matches!(
         reason,
-        "media_type" | "too_large" | "timeout" | "limit" | "unavailable"
+        "media_type" | "too_large" | "timeout" | "limit" | "memory" | "unavailable"
     );
     let mut response = if bodiless {
         status.into_response()
@@ -114,12 +114,28 @@ fn gate(store: &Store, namespace: &str, deployment: &str) -> Result<(), Refused>
     Ok(())
 }
 
+// Test hook: while it is set on a thread, each reservation on that thread fails as if the
+// allocator had refused it.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_RESERVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The refusal of a body whose memory cannot be reserved. It is not the asset cap (`limit`).
+fn memory() -> Refused {
+    Refused(StatusCode::INSUFFICIENT_STORAGE, "memory")
+}
+
 /// Makes room for `total` bytes in `bytes` with a fallible allocation: a failure is a `507`, never
 /// an abort of the process (spec §7.5 step 6).
 fn reserve(bytes: &mut Vec<u8>, total: usize) -> Result<(), Refused> {
+    #[cfg(test)]
+    if FAIL_RESERVE.get() {
+        return Err(memory());
+    }
     bytes
         .try_reserve_exact(total.saturating_sub(bytes.len()))
-        .map_err(|_| Refused(StatusCode::INSUFFICIENT_STORAGE, "limit"))
+        .map_err(|_| memory())
 }
 
 /// Reads at most `cap` bytes of `body` within the idle and total deadlines. It stops at the
