@@ -46,8 +46,15 @@ fn store_with_cap(url: &str, max_assets: usize) -> Arc<Store> {
 fn import_app(store: &Arc<Store>, enabled: bool, max_egress: usize) -> (Router, Metrics) {
     let mut metrics = Metrics::new("controller", "test");
     let ui = UiMetrics::register(metrics.registry_mut());
-    let app = router_full(store.clone(), ui, ResourceCache::new(), None, max_egress)
-        .layer(Extension(Import::new(enabled)));
+    let app = router_full(
+        store.clone(),
+        ui,
+        ResourceCache::new(),
+        None,
+        max_egress,
+        None,
+    )
+    .layer(Extension(Import::new(enabled)));
     (app, metrics)
 }
 
@@ -374,6 +381,7 @@ async fn aim_02_import_off_is_refused_before_the_gate_and_the_body() {
         ResourceCache::new(),
         None,
         MAX_EGRESS,
+        None,
     );
     let answer = put(&bare, &path(&ns, &digest), &[JSON], Body::from(file)).await;
     assert_eq!(

@@ -1400,3 +1400,96 @@ fn wait_until(condition: impl Fn() -> bool) {
         thread::sleep(Duration::from_millis(100));
     }
 }
+
+#[test]
+fn aex_04_an_invalid_environment_exits_2_before_listening_and_repeats_no_value() {
+    for value in ["Prod_1", "a_b", "-a", "a-", &"a".repeat(64), "a.b"] {
+        let (status, _, stderr) = run(
+            BIN,
+            &[],
+            &env(&[
+                ("MIMIC_VALKEY_URL", "redis://127.0.0.1:1"),
+                ("MIMIC_ENVIRONMENT", value),
+            ]),
+        );
+        assert_eq!(status.code(), Some(2), "MIMIC_ENVIRONMENT={value:?}");
+        assert!(stderr.contains("MIMIC_ENVIRONMENT"), "{value:?}: {stderr}");
+        // The reason names `a-z`, so `-a` and `a-` can only be checked in the quoted form of
+        // `ConfigError::Invalid`; the other values must not appear at all.
+        assert!(
+            !stderr.contains(&format!("{value:?}")),
+            "{value:?}: {stderr}"
+        );
+        if !matches!(value, "-a" | "a-") {
+            assert!(!stderr.contains(value), "{value:?}: {stderr}");
+        }
+    }
+}
+
+/// The `source` of the file that a controller exports for a seeded asset.
+fn exported_source(environment: Option<&str>) -> serde_json::Value {
+    use sha2::{Digest, Sha256};
+
+    let url = std::env::var("MIMIC_TEST_VALKEY_URL").expect("MIMIC_TEST_VALKEY_URL is set");
+    let set = r#"{"authorities":{},"format":2}"#;
+    let digest: String = Sha256::digest(set.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let ns = format!("aex04-{}", free_addr().port());
+    let base = format!("mimic:v1:{{{ns}/pay}}");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut conn = redis::Client::open(url.as_str())
+                .unwrap()
+                .get_multiplexed_async_connection()
+                .await
+                .unwrap();
+            let _: () = redis::cmd("SET")
+                .arg(format!("{base}:asset:{digest}"))
+                .arg(set)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            let _: () = redis::cmd("ZADD")
+                .arg(format!("{base}:assets"))
+                .arg(1_765_274_400_123_u64)
+                .arg(&digest)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+        });
+    let kube = FakeKube::start("aex04");
+    let mut vars = vec![
+        ("MIMIC_VALKEY_URL", url.as_str()),
+        ("KUBECONFIG", &kube.kubeconfig),
+    ];
+    vars.extend(environment.map(|e| ("MIMIC_ENVIRONMENT", e)));
+    let mut controller = Process::spawn(BIN, &env(&vars));
+    let line = controller.wait_log(Duration::from_secs(10), |v| {
+        v["message"] == "read api listening"
+    });
+    let addr: SocketAddr = line["addr"].as_str().unwrap().parse().unwrap();
+    // Ready: the `MimicWorkload` cache has listed, so the export is not refused (#727).
+    wait_status(
+        controller.admin_addr(),
+        "/readyz",
+        200,
+        Duration::from_secs(15),
+    );
+    let (status, body) = http_get(addr, &format!("/v1/workloads/{ns}/pay/assets/{digest}"));
+    assert_eq!(status, 200);
+    serde_json::from_str::<serde_json::Value>(&body).unwrap()["source"].clone()
+}
+
+#[test]
+fn aex_04_the_exported_source_has_the_environment_only_when_it_is_set() {
+    let prod = exported_source(Some("prod"));
+    assert_eq!(prod["environment"], "prod");
+    assert_eq!(prod["pinned_at"], "2025-12-09T10:00:00.123Z");
+    let none = exported_source(None);
+    assert!(none.get("environment").is_none(), "{none}");
+}

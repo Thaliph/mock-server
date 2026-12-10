@@ -93,6 +93,10 @@ spec:
               value: {{ .Values.controller.status.interval | quote }}
             - name: MIMIC_STATUS_POD_WINDOW
               value: {{ .Values.controller.status.podWindow | quote }}
+            {{- with .Values.environment }}
+            - name: MIMIC_ENVIRONMENT
+              value: {{ . | quote }}
+            {{- end }}
             # The mesh view (spec §7.2, §10.2); off: no view is served (404) and nothing is watched.
             - name: MIMIC_MESH
               value: {{ ternary "on" "off" .Values.mesh.enabled | quote }}

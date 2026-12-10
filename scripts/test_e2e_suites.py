@@ -6,6 +6,7 @@ The `changes` job of ci.yml runs these before running any suite, so a dropped or
 section fails fast instead of silently skipping criteria.
 """
 
+import json
 import os
 import re
 import subprocess
@@ -123,6 +124,27 @@ class Fnd10E2eSuites(unittest.TestCase):
         self.assertEqual(sm.group(1).split()[-1], "mesh-ha")
         suite_arrays = dict(SUITE_ARRAY_RE.findall(self.e2e_text))
         self.assertEqual(suite_arrays["SUITE_MESH_HA"].split()[-1], "sec_prod_valkey_ha")
+
+
+class JrnTimingJson(unittest.TestCase):
+    def test_jrn_05_timing_json_shape(self):
+        text = (ROOT / "scripts" / "e2e-journey.sh").read_text(encoding="utf-8")
+        m = re.search(r"TIMING_JSON=\$\(jq -n -S(.*?)\n  '(\{.*?\})'\)", text, re.S)
+        self.assertIsNotNone(m, "TIMING_JSON jq program not found")
+        args = ["--arg", "k8s", "1.31"]
+        for name in re.findall(r"--argjson (\w+)", m.group(1)):
+            args += ["--argjson", name, "7"]
+        out = subprocess.run(["jq", "-n", "-S", *args, m.group(2)], capture_output=True, text=True, check=True).stdout
+        doc = json.loads(out)
+        self.assertEqual(doc["schema_version"], 1)
+        self.assertEqual(
+            sorted(doc),
+            ["kubernetes", "schema_version", "steps", "time_to_discover_s", "time_to_load_s",
+             "time_to_mock_s", "time_to_remove_s", "total_s"],
+        )
+        self.assertEqual(len(doc["steps"]), 5)
+        self.assertTrue(all(isinstance(v, int) for v in doc["steps"].values()))
+        self.assertEqual(out, json.dumps(doc, indent=2, sort_keys=True) + "\n")
 
 
 if __name__ == "__main__":

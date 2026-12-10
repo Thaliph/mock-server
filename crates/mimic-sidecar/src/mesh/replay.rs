@@ -274,9 +274,9 @@ impl Shared {
             trailers: self.trailers.clone(),
             hint: self.hint,
         });
-        self.given |= held.is_some();
         for copy in self.copies.drain(..) {
-            let _ = copy.send(held.clone());
+            // A copy that gave up dropped its receiver: it was handed nothing.
+            self.given |= copy.send(held.clone()).is_ok() && held.is_some();
         }
         if self.delivered {
             self.replay.release();
@@ -894,5 +894,26 @@ mod tests {
         assert!(!source.detach());
         drop(source);
         assert_eq!(gauge.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn rte_84_a_body_is_not_given_when_its_copy_is_gone() {
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let body = incoming(&mut client, server).await;
+        let (total, _) = budget(1 << 20);
+        let source = Source::new(ReqBody::plain(body), total.replay(64 * 1024));
+        let gone = source.defer();
+        let kept = source.defer();
+        drop(gone);
+        lock(&source.shared).end();
+        assert!(source.whole().given(), "the copy that is there has it");
+        assert!(kept.await.unwrap().is_some());
+        // With every copy gone, nothing was handed over.
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let body = incoming(&mut client, server).await;
+        let source = Source::new(ReqBody::plain(body), total.replay(64 * 1024));
+        drop(source.defer());
+        lock(&source.shared).end();
+        assert!(!source.whole().given(), "no copy took the body");
     }
 }

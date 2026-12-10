@@ -189,13 +189,11 @@ pub(crate) async fn handle(
             MockFirst::Gone => return,
         }
     }
-    // An in-scope Service is balanced per request when the client speaks cleartext HTTP (spec
-    // §7.9): what it sends first decides, so the original destination is not dialled yet. In
-    // mock only a passthrough connection is, from the bytes read for §8 ("Passthrough
+    // An in-scope Service is balanced (spec §7.9): what the client sends first decides, so the
+    // original destination is not dialled yet. In mock only a passthrough connection is, from
+    // the bytes read for §8; one silent for the 1 s of §8 keeps the byte relay ("Passthrough
     // connections in `mock`", #549).
-    let route = route.filter(|_| {
-        mock.is_none() || (passthrough && matches!(detect(&read), Detection::Http1 | Detection::H2))
-    });
+    let route = route.filter(|_| mock.is_none() || (passthrough && !read.is_empty()));
     // Balanced per connection (spec §7.9 "L4 balancing"), and the §5 decision made on the way.
     let mut balanced = None;
     let mut decided = None;
@@ -217,17 +215,9 @@ pub(crate) async fn handle(
                     started,
                     tls: None,
                 };
-                let stream = Stream::plain_with_prefix(client, buf.clone());
-                serve_mesh(
-                    &shared,
-                    routed,
-                    stream,
-                    &buf,
-                    h2,
-                    passthrough,
-                    abort.as_mut(),
-                )
-                .await;
+                let passthrough = passthrough || listed(&shared, &buf, dst);
+                let stream = Stream::plain_with_prefix(client, buf);
+                serve_mesh(&shared, routed, stream, h2, passthrough, abort.as_mut()).await;
                 return;
             }
             MeshFirst::Relay(buf) => read = buf,
@@ -243,7 +233,17 @@ pub(crate) async fn handle(
                             started,
                             tls: None,
                         };
-                        serve_mesh_tls(&shared, routed, client, read, plan, abort.as_mut()).await;
+                        let passthrough = passthrough || listed(&shared, &read, dst);
+                        serve_mesh_tls(
+                            &shared,
+                            routed,
+                            client,
+                            read,
+                            plan,
+                            passthrough,
+                            abort.as_mut(),
+                        )
+                        .await;
                         return;
                     }
                     other => {
@@ -457,6 +457,14 @@ fn tls_decision(shared: &Shared, buf: &[u8], dst: SocketAddr) -> Option<Result<P
     matches!(detect(buf), Detection::Tls { .. }).then(|| decide_tls(shared, buf, dst))
 }
 
+/// Whether `MIMIC_MOCK_PASSTHROUGH` lists the connection whose first bytes are `buf`, with the
+/// key of §8: the authority of the first request, the SNI of a ClientHello (spec §7.9).
+fn listed(shared: &Shared, buf: &[u8], dst: SocketAddr) -> bool {
+    shared
+        .mock()
+        .is_some_and(|mock| matches!(pick(mock, &detect(buf), buf, dst, false), Pick::Passthrough))
+}
+
 /// An in-scope connection the mesh balances.
 struct Routed {
     mesh: MeshState,
@@ -475,12 +483,12 @@ struct TlsRoute {
 }
 
 /// Serves a connection per request over the pods of its Service (spec §7.9); `client` starts
-/// with the bytes already read. `passthrough`: §8 decided it at the accept in mock.
+/// with the bytes already read. `passthrough`: the connection matches `MIMIC_MOCK_PASSTHROUGH`,
+/// decided once (spec §7.9 "Passthrough connections in `mock`").
 async fn serve_mesh(
     shared: &Arc<Shared>,
     routed: Routed,
     client: Stream,
-    first: &[u8],
     h2: bool,
     passthrough: bool,
     abort: Pin<&mut (impl Future<Output = ()> + Send)>,
@@ -517,15 +525,8 @@ async fn serve_mesh(
         if h2 { "h2" } else { "http1" },
         &conn.authority(false),
     );
-    // A passthrough destination is never mocked (spec §8), as on the byte relay: decided once,
-    // at the accept in mock, else at the first request.
-    let detection = if h2 { Detection::H2 } else { Detection::Http1 };
-    let mock = shared
-        .mock()
-        .filter(|mock| {
-            !passthrough && !matches!(pick(mock, &detection, first, dst, false), Pick::Passthrough)
-        })
-        .cloned();
+    // A passthrough destination is never mocked (spec §8), as on the byte relay.
+    let mock = shared.mock().filter(|_| !passthrough).cloned();
     let serving = Serving::new(
         mesh.clone(),
         backend.clone(),
@@ -592,13 +593,15 @@ async fn serve_mesh(
 /// An in-scope connection whose TLS §5 intercepts (spec §7.9 "Intercepted TLS"): the app's
 /// handshake is answered at once, with the ALPN protocol the sidecar chooses, since no pod was
 /// connected yet; the decrypted requests go to the pods over TLS verified against the name
-/// the app called (its SNI, else the Service name), never the IP.
+/// the app called (its SNI, else the Service name), never the IP. `passthrough` is decided by the
+/// SNI, never by the decrypted bytes (spec §7.9).
 async fn serve_mesh_tls(
     shared: &Arc<Shared>,
     routed: Routed,
     client: TcpStream,
     hello: Vec<u8>,
     plan: Plan,
+    passthrough: bool,
     abort: Pin<&mut (impl Future<Output = ()> + Send)>,
 ) {
     let mut abort = abort;
@@ -654,7 +657,7 @@ async fn serve_mesh_tls(
         ..routed
     };
     if alpn == Some(b"h2") {
-        serve_mesh(shared, routed, client, &[], true, false, abort.as_mut()).await;
+        serve_mesh(shared, routed, client, true, passthrough, abort.as_mut()).await;
         return;
     }
     // A client that agreed no ALPN may speak anything: what it sends first decides, and a
@@ -665,8 +668,8 @@ async fn serve_mesh_tls(
     match found {
         Decrypted::Found(detected @ (Detection::Http1 | Detection::H2), buf) => {
             let h2 = detected == Detection::H2;
-            let stream = client.with_prefix(buf.clone());
-            serve_mesh(shared, routed, stream, &buf, h2, false, abort.as_mut()).await;
+            let stream = client.with_prefix(buf);
+            serve_mesh(shared, routed, stream, h2, passthrough, abort.as_mut()).await;
         }
         found => {
             // Not HTTP: one pod, over TLS verified as above, and the bytes relayed.

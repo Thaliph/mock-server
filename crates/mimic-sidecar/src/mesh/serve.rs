@@ -1369,6 +1369,7 @@ impl Serving {
             router.metrics.mirrored(label, result);
         }
         Some(MirrorGate {
+            mesh: self.mesh.clone(),
             open: Some(open),
             sent: sent.clone(),
             bodiless,
@@ -1530,6 +1531,7 @@ impl CopyHead {
 /// ended without one (spec §7.9 "Mirrors", "Start"): dropping it, when the call ends or its
 /// future is dropped (the client left), opens it as well.
 struct MirrorGate {
+    mesh: MeshState,
     open: Option<watch::Sender<()>>,
     /// Set when it opens before the deadline and a copy without a body, or one that already has
     /// its body, is then sent (or fails).
@@ -1542,7 +1544,9 @@ struct MirrorGate {
 impl Drop for MirrorGate {
     fn drop(&mut self) {
         let ready = self.bodiless || self.body.as_ref().is_some_and(Whole::given);
-        if ready && Instant::now() < self.deadline {
+        // No copy starts after `SIGTERM`: one that is not sent is not claimed.
+        // No copy starts after `SIGTERM`: one that is not sent is not claimed.
+        if ready && Instant::now() < self.deadline && !self.mesh.stopping() {
             self.sent.store(true, Ordering::SeqCst);
         }
         self.open.take();
@@ -1598,12 +1602,12 @@ impl Copy {
             }
             return;
         }
-        if held.is_some() && Instant::now() < self.deadline {
-            self.sent.store(true, Ordering::SeqCst);
-        }
         // No copy starts after `SIGTERM`; those in flight are dropped with the process.
         if self.mesh.stopping() {
             return;
+        }
+        if held.is_some() && Instant::now() < self.deadline {
+            self.sent.store(true, Ordering::SeqCst);
         }
         let result = self.attempt(held.as_ref()).await;
         router.metrics.mirrored(&self.backend.label, result);
@@ -1848,7 +1852,33 @@ fn head_end(buf: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use super::{Arc, AtomicBool, Duration, Instant, MeshState, MirrorGate, Ordering};
     use super::{REFUSED, Reason};
+
+    fn gate(mesh: &MeshState, sent: &Arc<AtomicBool>) -> MirrorGate {
+        MirrorGate {
+            mesh: mesh.clone(),
+            open: None,
+            sent: sent.clone(),
+            bodiless: true,
+            body: None,
+            deadline: Instant::now() + Duration::from_secs(10),
+        }
+    }
+
+    // The shutdown race itself (`SIGTERM` between the check and the store) cannot be timed
+    // without a sleep: this checks the guard, the state at the moment the gate opens.
+    #[test]
+    fn rte_84_a_gate_that_opens_while_the_mesh_stops_does_not_claim_a_copy_as_sent() {
+        let mesh = MeshState::default();
+        let sent = Arc::new(AtomicBool::new(false));
+        drop(gate(&mesh, &sent));
+        assert!(sent.load(Ordering::SeqCst), "a copy that is sure to go");
+        mesh.stop();
+        let sent = Arc::new(AtomicBool::new(false));
+        drop(gate(&mesh, &sent));
+        assert!(!sent.load(Ordering::SeqCst), "no copy starts after SIGTERM");
+    }
 
     #[test]
     fn adm_51_the_refused_head_answer_carries_the_invalid_request_reason() {

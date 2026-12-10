@@ -101,7 +101,7 @@ pub(crate) fn transfer(
 /// Step 4, from the `MimicWorkload` cache, with no call to the API server. A store without a
 /// cache is not synced.
 fn gate(store: &Store, namespace: &str, deployment: &str) -> Result<(), Refused> {
-    let Some(cache) = store.workloads().filter(|c| c.is_synced()) else {
+    let Some(cache) = store.workloads().filter(|_| store.workloads_synced()) else {
         return Err(Refused(StatusCode::SERVICE_UNAVAILABLE, "not_synced"));
     };
     if !cache.has(namespace, deployment) {

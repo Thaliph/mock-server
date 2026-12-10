@@ -11,7 +11,7 @@ use crate::resources::ResourceCache;
 use crate::store::sha256_hex;
 use crate::workloads::WorkloadCache;
 
-fn store_with_cap(url: &str, max_assets: usize) -> Arc<Store> {
+pub(super) fn store_with_cap(url: &str, max_assets: usize) -> Arc<Store> {
     let mut metrics = Metrics::new("controller", "test");
     Store::new(
         redis::Client::open(url).expect("a valid URL"),
@@ -32,10 +32,11 @@ fn app_with(store: &Arc<Store>, max_egress: usize) -> Router {
         ResourceCache::new(),
         None,
         max_egress,
+        None,
     )
 }
 
-async fn send(
+pub(super) async fn send(
     app: &Router,
     method: Method,
     path: &str,
@@ -65,7 +66,7 @@ async fn send(
     (status, resp_headers, bytes)
 }
 
-fn outbound_push(pod: &str, seq: u64, path: &str, secret_header: Option<&str>) -> Push {
+pub(super) fn outbound_push(pod: &str, seq: u64, path: &str, secret_header: Option<&str>) -> Push {
     let mut report = Report::new(Some(pod.to_string()));
     let headers: Vec<(&str, &str)> = secret_header
         .map(|secret| vec![("x-pin-tenant", secret)])

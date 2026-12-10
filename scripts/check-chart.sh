@@ -1243,6 +1243,16 @@ render --set mesh.enabled=false > "$tmp/mesh-off.yaml"
 [[ -z $(gw_rules "$tmp/mesh-off.yaml") ]] || fail "rte_26: mesh.enabled=false renders a Gateway API rule"
 echo "rte_26: the controller reads HTTPRoutes and ReferenceGrants, patches only the HTTPRoute status; none with the mesh off"
 
+# AEX-04 (#709): the controller has MIMIC_ENVIRONMENT only when the value `environment` is set.
+env_vars() { # env_vars [helm flags...]: the names of the controller variables, one line each
+  render "$@" | yq -r 'select(.kind == "Deployment" and .metadata.name == "mimic-controller") | .spec.template.spec.containers[0].env[].name'
+}
+[[ -z $(env_vars | grep -x MIMIC_ENVIRONMENT) ]] || fail "aex_04: the default render has MIMIC_ENVIRONMENT"
+[[ $(mesh_env MIMIC_ENVIRONMENT --set environment=prod) == prod ]] || fail "aex_04: environment=prod does not render MIMIC_ENVIRONMENT=prod"
+[[ -z $(env_vars --set environment= | grep -x MIMIC_ENVIRONMENT) ]] || fail "aex_04: an empty environment renders MIMIC_ENVIRONMENT"
+lint environment --set environment=prod
+echo "aex_04: environment renders MIMIC_ENVIRONMENT on the controller, and only when it is set"
+
 # CHT-10: the rules of every Role and ClusterRole of the chart are the rules of scripts/rbac-allowlist.txt, no more and no
 # fewer. Five renders: see CHT-10 in the spec.
 rbac_rules() { # rbac_rules <rendered file>: "Kind/name|apiGroups|resources|verbs|resourceNames" per rule, each list sorted

@@ -12,14 +12,17 @@ use axum::extract::{ConnectInfo, MatchedPath, Path, RawQuery, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, put};
+use axum::routing::get;
 use futures::{StreamExt, TryStreamExt};
+use mimic_core::asset::{AssetFile, Source};
 use mimic_core::discovery::egress::{EgressSet, FORMAT};
 use mimic_core::discovery::openapi;
 use mimic_core::discovery::redact::Redactor;
 use mimic_core::discovery::report::{Direction, Report};
 use mimic_core::load::summary::Summary as LoadSummary;
+use mimic_core::mock::valid_asset_digest;
 use mimic_core::ui::map::{Call as MapCall, Limits as MapLimits, Source as MapSource};
+use mimic_runtime::config::{ConfigError, Env};
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::histogram::Histogram;
@@ -36,6 +39,18 @@ use crate::store::{Half, PinError, PinOutcome, ReadError, Store, Summary, keys, 
 pub(crate) mod asset_import;
 mod assets;
 pub(crate) mod yaml;
+
+/// `MIMIC_ENVIRONMENT` (spec §10.2): a DNS-1123 label, or absent. The error repeats no value.
+pub fn environment(env: &Env) -> Result<Option<String>, ConfigError> {
+    match env.optional("MIMIC_ENVIRONMENT") {
+        None => Ok(None),
+        Some(name) if crate::mesh::cluster_name(name) => Ok(Some(name.to_string())),
+        Some(_) => Err(ConfigError::Rejected {
+            var: "MIMIC_ENVIRONMENT".to_string(),
+            reason: "expected 1 to 63 characters of a-z, 0-9 and -, starting and ending with a letter or digit".to_string(),
+        }),
+    }
+}
 
 /// Renders at once per replica (spec §7.5).
 const MAX_RENDERS: usize = 2;
@@ -121,6 +136,8 @@ struct Ui {
     mesh: Option<Arc<Hub>>,
     max_egress: usize,
     map_limits: MapLimits,
+    /// `MIMIC_ENVIRONMENT`: the `source.environment` of an exported asset file (#709).
+    environment: Option<String>,
 }
 
 /// The router with the mimic resources of the cluster's watches (spec §7.5, explorer shell).
@@ -151,8 +168,18 @@ pub fn router_full(
     resources: Arc<ResourceCache>,
     mesh: Option<Arc<Hub>>,
     max_egress: usize,
+    environment: Option<String>,
 ) -> Router {
-    build(store, metrics, None, resources, mesh, max_egress)
+    build_with_limits(
+        store,
+        metrics,
+        None,
+        resources,
+        mesh,
+        max_egress,
+        MapLimits::default(),
+        environment,
+    )
 }
 
 #[cfg(test)]
@@ -193,6 +220,7 @@ pub(crate) fn router_map_limits(
         None,
         DEFAULT_MAX_EGRESS,
         map_limits,
+        None,
     )
 }
 
@@ -212,9 +240,11 @@ fn build(
         mesh,
         max_egress,
         MapLimits::default(),
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_with_limits(
     store: Arc<Store>,
     metrics: UiMetrics,
@@ -223,6 +253,7 @@ fn build_with_limits(
     mesh: Option<Arc<Hub>>,
     max_egress: usize,
     map_limits: MapLimits,
+    environment: Option<String>,
 ) -> Router {
     let ui = Ui {
         store,
@@ -233,6 +264,7 @@ fn build_with_limits(
         mesh,
         max_egress,
         map_limits,
+        environment,
     };
     Router::new()
         .route("/", get(|| async { Redirect::permanent("/ui/") }))
@@ -291,7 +323,10 @@ fn build_with_limits(
             "/v1/workloads/{namespace}/{deployment}/assets",
             get(list_assets).post(pin_asset),
         )
-        .route(ASSET_FILE, put(asset_import::import_asset))
+        .route(
+            ASSET_FILE,
+            get(export_asset).put(asset_import::import_asset),
+        )
         .layer(middleware::from_fn(loopback_only))
         .layer(middleware::from_fn_with_state(ui.clone(), count))
         .layer(middleware::from_fn(security_headers))
@@ -438,6 +473,23 @@ fn rfc3339(ms: u64) -> String {
         .and_then(|ns| OffsetDateTime::from_unix_timestamp_nanos(ns).ok())
         .and_then(|at| at.format(&Rfc3339).ok())
         .unwrap_or_default()
+}
+
+/// UTC with exactly three digits of fraction (`YYYY-MM-DDTHH:MM:SS.sssZ`), the form of
+/// `source.pinned_at` in an asset file; a later instant than [`MAX_MS`] is shown as [`MAX_MS`].
+fn utc_millis(ms: u64) -> String {
+    let at = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms.min(MAX_MS)) * 1_000_000)
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        at.year(),
+        u8::from(at.month()),
+        at.day(),
+        at.hour(),
+        at.minute(),
+        at.second(),
+        at.millisecond()
+    )
 }
 
 /// A `serde_json` map is sorted by key.
@@ -917,6 +969,168 @@ async fn list_assets(
         })
         .collect();
     Ok(Json(json!({ "assets": assets })))
+}
+
+/// What the blocking part of an export found.
+enum Checked {
+    /// The asset file, and the length of its set.
+    Ready(Vec<u8>, usize),
+    Unreadable,
+    Changed(&'static str),
+}
+
+/// `GET` and `HEAD` of `…/assets/<sha256>`: the asset file of a live pinned asset (spec §7.5,
+/// #709). Counts the answer in `mimic_asset_transfers_total`, except the `400`.
+async fn export_asset(
+    State(ui): State<Ui>,
+    method: Method,
+    Path((namespace, deployment, digest)): Path<(String, String, String)>,
+) -> Response {
+    if keys(&namespace, &deployment).is_err() || !valid_asset_digest(&digest) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let (response, result) = export(&ui, &namespace, &deployment, &digest, method).await;
+    ui.metrics
+        .transfers
+        .get_or_create(&labels(&[("direction", "export"), ("result", result)]))
+        .inc();
+    response
+}
+
+async fn export(
+    ui: &Ui,
+    namespace: &str,
+    deployment: &str,
+    digest: &str,
+    method: Method,
+) -> (Response, &'static str) {
+    let refused = |status: StatusCode, result| (status.into_response(), result);
+    let read_failed = |e: ReadError| match e {
+        ReadError::Unavailable => refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        _ => refused(StatusCode::INTERNAL_SERVER_ERROR, "unreadable"),
+    };
+    // Before the cache has listed, the redaction names of the deployment are unknown (#727).
+    if !ui.store.workloads_synced() {
+        tracing::warn!(
+            namespace,
+            deployment,
+            asset = digest,
+            reason = "not_synced",
+            "mock asset export refused"
+        );
+        let body = Json(json!({ "error": "not_synced" }));
+        return (
+            (StatusCode::SERVICE_UNAVAILABLE, body).into_response(),
+            "not_synced",
+        );
+    }
+    // The permit covers the reads, the check and the file body, as for a render.
+    let Ok(permit) = ui.renders.clone().acquire_owned().await else {
+        return refused(StatusCode::INTERNAL_SERVER_ERROR, "unreadable");
+    };
+    let pinned_at_ms = match ui
+        .store
+        .asset_pinned_at(namespace, deployment, digest)
+        .await
+    {
+        Ok(Some(ms)) => ms,
+        Ok(None) => return refused(StatusCode::NOT_FOUND, "not_found"),
+        Err(e) => return read_failed(e),
+    };
+    let stored = match ui.store.read_asset_raw(namespace, deployment, digest).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return refused(StatusCode::NOT_FOUND, "not_found"),
+        Err(e) => return read_failed(e),
+    };
+    let redact_names = ui.store.rules(namespace, deployment).1;
+    let hook = ui.hook.clone();
+    let expected = digest.to_string();
+    let source = Source {
+        deployment: deployment.to_string(),
+        environment: ui.environment.clone(),
+        namespace: namespace.to_string(),
+        pinned_at: utc_millis(pinned_at_ms),
+    };
+    let checked = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if let Some(hook) = hook {
+            hook();
+        }
+        if sha256_hex(&stored) != expected {
+            return Checked::Unreadable;
+        }
+        let Some(set) = std::str::from_utf8(&stored)
+            .ok()
+            .and_then(|text| EgressSet::from_json(text).ok())
+        else {
+            return Checked::Unreadable;
+        };
+        let redactor = Redactor::new(redact_names.iter().map(String::as_str));
+        match set.redaction_change(&redactor) {
+            Some(change) => Checked::Changed(change.class()),
+            None => Checked::Ready(AssetFile::to_json(&stored, &source), stored.len()),
+        }
+    })
+    .await;
+    let (body, set_len) = match checked {
+        Ok(Checked::Ready(body, set_len)) => (body, set_len),
+        Ok(Checked::Unreadable) => {
+            tracing::error!(
+                namespace,
+                deployment,
+                asset = digest,
+                "pinned mock asset unreadable"
+            );
+            return refused(StatusCode::INTERNAL_SERVER_ERROR, "unreadable");
+        }
+        Ok(Checked::Changed(class)) => {
+            tracing::warn!(
+                namespace,
+                deployment,
+                asset = digest,
+                reason = "redaction",
+                class,
+                "mock asset export refused"
+            );
+            let body = Json(json!({ "error": "redaction", "class": class }));
+            return (
+                (StatusCode::UNPROCESSABLE_ENTITY, body).into_response(),
+                "redaction",
+            );
+        }
+        Err(_) => {
+            tracing::error!(
+                namespace,
+                deployment,
+                asset = digest,
+                "mock asset export failed"
+            );
+            return refused(StatusCode::INTERNAL_SERVER_ERROR, "unreadable");
+        }
+    };
+    if method == Method::GET {
+        tracing::info!(
+            namespace,
+            deployment,
+            asset = digest,
+            bytes = set_len,
+            "mock asset exported"
+        );
+    }
+    let disposition = format!(
+        "attachment; filename=\"{deployment}-{}.mimic-asset.json\"",
+        &digest[..12]
+    );
+    let response = (
+        [
+            (header::CONTENT_TYPE, "application/json".to_string()),
+            (header::CONTENT_DISPOSITION, disposition),
+            (header::CONTENT_LENGTH, body.len().to_string()),
+        ],
+        body,
+    )
+        .into_response();
+    (response, "ok")
 }
 
 /// Why a snapshot cannot be built from the stored `:outbound`.
