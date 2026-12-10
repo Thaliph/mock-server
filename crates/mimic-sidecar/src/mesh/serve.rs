@@ -1544,13 +1544,19 @@ struct MirrorGate {
 impl Drop for MirrorGate {
     fn drop(&mut self) {
         let ready = self.bodiless || self.body.as_ref().is_some_and(Whole::given);
-        // No copy starts after `SIGTERM`: one that is not sent is not claimed.
-        // No copy starts after `SIGTERM`: one that is not sent is not claimed.
-        if ready && Instant::now() < self.deadline && !self.mesh.stopping() {
-            self.sent.store(true, Ordering::SeqCst);
-        }
+        claim(&self.sent, &self.mesh, ready, self.deadline);
         self.open.take();
     }
+}
+
+/// The one place that sets `sent`, for the gate and the copy: a copy that is `ready` and is before
+/// its deadline is claimed as sent, and none is claimed after `SIGTERM`. Returns `false` once the
+/// mesh stops: no copy starts then.
+fn claim(sent: &AtomicBool, mesh: &MeshState, ready: bool, deadline: Instant) -> bool {
+    if ready && Instant::now() < deadline {
+        sent.store(true, Ordering::SeqCst);
+    }
+    !mesh.stopping()
 }
 
 /// A copy of a request on its way to a pod of a mirror (spec §7.9 "Mirrors"): one try, in its
@@ -1603,11 +1609,8 @@ impl Copy {
             return;
         }
         // No copy starts after `SIGTERM`; those in flight are dropped with the process.
-        if self.mesh.stopping() {
+        if !claim(&self.sent, &self.mesh, held.is_some(), self.deadline) {
             return;
-        }
-        if held.is_some() && Instant::now() < self.deadline {
-            self.sent.store(true, Ordering::SeqCst);
         }
         let result = self.attempt(held.as_ref()).await;
         router.metrics.mirrored(&self.backend.label, result);
@@ -1878,6 +1881,26 @@ mod tests {
         let sent = Arc::new(AtomicBool::new(false));
         drop(gate(&mesh, &sent));
         assert!(!sent.load(Ordering::SeqCst), "no copy starts after SIGTERM");
+    }
+
+    #[test]
+    fn rte_84_claim_is_made_only_when_ready_before_the_deadline_and_not_stopped() {
+        let mesh = MeshState::default();
+        let ahead = Instant::now() + Duration::from_secs(10);
+        let claimed = |mesh: &MeshState, ready: bool, deadline: Instant| {
+            let sent = AtomicBool::new(false);
+            let go = super::claim(&sent, mesh, ready, deadline);
+            (go, sent.load(Ordering::SeqCst))
+        };
+        assert_eq!(claimed(&mesh, true, ahead), (true, true), "ready copy");
+        assert_eq!(claimed(&mesh, false, ahead), (true, false), "no body yet");
+        assert_eq!(
+            claimed(&mesh, true, Instant::now()),
+            (true, false),
+            "at deadline"
+        );
+        mesh.stop();
+        assert_eq!(claimed(&mesh, true, ahead), (false, false), "after SIGTERM");
     }
 
     #[test]
