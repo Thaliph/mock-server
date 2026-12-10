@@ -28,6 +28,8 @@ pub struct MockSettings {
     pub matching: MatchPolicy,
     /// `spec.mock.asset` (64 lower-case hex chars when valid, `None` when absent, #611).
     pub asset: Option<String>,
+    /// `spec.mock.assetImport`, whatever `spec.mode` says (#709). A workload without it is `false`.
+    pub asset_import: bool,
 }
 
 impl Default for MockSettings {
@@ -40,6 +42,7 @@ impl Default for MockSettings {
             tcp: TcpPolicy::Relay,
             matching: MatchPolicy::Strict,
             asset: None,
+            asset_import: false,
         }
     }
 }
@@ -62,6 +65,8 @@ pub struct Effective {
     pub asset: Option<String>,
     /// True when two or more `mock` `MimicWorkload`s disagree on `spec.mock.asset` (#611).
     pub asset_conflict: bool,
+    /// The deployment accepts imports: each workload sets `spec.mock.assetImport` (#709).
+    pub accepts_import: bool,
 }
 
 impl Effective {
@@ -111,6 +116,7 @@ pub fn effective<'a>(workloads: impl IntoIterator<Item = &'a MockSettings>) -> E
         matching: MatchPolicy::Strict,
         asset: None,
         asset_conflict: false,
+        accepts_import: false,
     };
     let mut lenient = true;
     let mut any = false;

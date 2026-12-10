@@ -1073,6 +1073,7 @@ fn settings(on: bool, factor: u32, passthrough: &[&str]) -> MockSettings {
         tcp: TcpPolicy::Relay,
         matching: MatchPolicy::Strict,
         asset: None,
+        asset_import: false,
     }
 }
 
@@ -1787,6 +1788,31 @@ fn map_01_egress_set_as_format_1_strips_grpc_and_preserves_http() {
         .filter(|e| !e.grpc && e.method == "GET")
         .count();
     assert_eq!(http_count, 1);
+}
+
+// --- AIM-01 (#709): a deployment accepts imports only when each of its workloads says so ----
+
+#[test]
+fn aim_01_a_deployment_accepts_imports_only_when_each_workload_says_so() {
+    let open = |mock: bool, discovery: bool| MockSettings {
+        mock,
+        discovery,
+        asset_import: true,
+        ..MockSettings::default()
+    };
+    let (none, discovery, mock) = (silent(), settings(false, 100, &[]), settings(true, 50, &[]));
+    assert!(!MockSettings::default().asset_import);
+    // No workload: nothing opts in.
+    assert!(!effective([]).accepts_import);
+    // Each of them says so, whatever its mode.
+    assert!(effective([&open(false, false)]).accepts_import);
+    assert!(effective([&open(true, false), &open(false, true), &open(false, false)]).accepts_import);
+    // One workload without the field (or with `false`) refuses, whatever the modes.
+    for other in [&none, &discovery, &mock] {
+        assert!(!effective([&open(true, false), other]).accepts_import);
+        assert!(!effective([other, &open(false, true)]).accepts_import);
+        assert!(!effective([other]).accepts_import);
+    }
 }
 
 mod grp_edges;

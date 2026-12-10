@@ -531,6 +531,7 @@ pub fn mock_of(object: &DynamicObject) -> MockSettings {
             .and_then(|a| a.as_str())
             .filter(|digest| mock::valid_asset_digest(digest))
             .map(str::to_string),
+        asset_import: false,
     }
 }
 
@@ -710,6 +711,7 @@ mod tests {
             tcp: TcpPolicy::Relay,
             matching: mock::MatchPolicy::Strict,
             asset: None,
+            asset_import: false,
         }
     }
 
@@ -823,6 +825,7 @@ mod tests {
                 matching: mock::MatchPolicy::Strict,
                 asset: None,
                 asset_conflict: false,
+                accepts_import: false,
             }
             .factor_text()
         };
@@ -928,6 +931,35 @@ mod tests {
         assert_eq!(cache.effective("shop", "api").tcp, TcpPolicy::Refuse);
         cache.remove("shop", "a");
         assert_eq!(cache.effective("shop", "api").tcp, TcpPolicy::Relay);
+    }
+
+    #[test]
+    fn aim_01_mock_of_reads_spec_mock_asset_import_and_the_cache_needs_each_workload() {
+        let object = |name: &str, spec: serde_json::Value| -> DynamicObject {
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "mimic.platform.io/v1alpha1", "kind": "MimicWorkload",
+                "metadata": {"name": name, "namespace": "dev"}, "spec": spec,
+            }))
+            .unwrap()
+        };
+        let import = |spec| mock_of(&object("w", spec)).asset_import;
+        assert!(import(
+            serde_json::json!({"deployment": "pay", "mock": {"assetImport": true}})
+        ));
+        for spec in [
+            serde_json::json!({"deployment": "pay"}),
+            serde_json::json!({"deployment": "pay", "mock": {"assetImport": false}}),
+            // A value the CRD would refuse reads as the default (`false`).
+            serde_json::json!({"deployment": "pay", "mock": {"assetImport": "true"}}),
+        ] {
+            assert!(!import(spec));
+        }
+        let cache = WorkloadCache::synced_with(&[("dev", "a", "pay"), ("dev", "b", "pay")]);
+        let on = serde_json::json!({"deployment": "pay", "mode": "mock", "mock": {"assetImport": true}});
+        cache.set_mock("dev", "a", mock_of(&object("a", on.clone())));
+        assert!(!cache.effective("dev", "pay").accepts_import);
+        cache.set_mock("dev", "b", mock_of(&object("b", on)));
+        assert!(cache.effective("dev", "pay").accepts_import);
     }
 
     #[test]

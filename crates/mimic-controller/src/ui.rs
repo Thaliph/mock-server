@@ -33,6 +33,7 @@ use crate::mesh::Hub;
 use crate::resources::ResourceCache;
 use crate::store::{Half, PinError, PinOutcome, ReadError, Store, Summary, keys, sha256_hex};
 
+pub(crate) mod asset_import;
 mod assets;
 pub(crate) mod yaml;
 

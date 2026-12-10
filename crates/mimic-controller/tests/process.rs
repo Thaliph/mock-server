@@ -1164,6 +1164,22 @@ fn msh_18_an_invalid_mesh_setting_exits_2_before_listening() {
 }
 
 #[test]
+fn aim_01_an_invalid_asset_import_switch_exits_2_before_listening() {
+    for value in ["yes", "1", "TRUE", "on"] {
+        let (status, _, stderr) = run(
+            BIN,
+            &[],
+            &env(&[
+                ("MIMIC_VALKEY_URL", "redis://127.0.0.1:1"),
+                ("MIMIC_ASSET_IMPORT", value),
+            ]),
+        );
+        assert_eq!(status.code(), Some(2), "MIMIC_ASSET_IMPORT={value:?}");
+        assert!(stderr.contains("MIMIC_ASSET_IMPORT"), "{value:?}: {stderr}");
+    }
+}
+
+#[test]
 fn inj_19_invalid_listener_limits_exit_2() {
     for (var, value) in [
         ("MIMIC_WEBHOOK_MAX_CONNECTIONS", "0"),
