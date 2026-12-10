@@ -186,11 +186,7 @@ fn counted(chunks: Vec<Vec<u8>>) -> (Body, Arc<AtomicUsize>) {
 }
 
 /// A body that the test holds open: it ends when the sender is dropped. Counts the bytes pulled.
-fn held() -> (
-    mpsc::UnboundedSender<Vec<u8>>,
-    Body,
-    Arc<AtomicUsize>,
-) {
+fn held() -> (mpsc::UnboundedSender<Vec<u8>>, Body, Arc<AtomicUsize>) {
     let (tx, rx) = mpsc::unbounded::<Vec<u8>>();
     let read = Arc::new(AtomicUsize::new(0));
     let seen = read.clone();
@@ -290,7 +286,10 @@ async fn aim_02_host_and_method_refusals_are_counted_without_a_warn() {
         "the Allow of the asset file route"
     );
     assert_eq!(transfers(&metrics, "method"), 1);
-    assert!(warns(&capture, &ns).is_empty(), "a host or method refusal logs");
+    assert!(
+        warns(&capture, &ns).is_empty(),
+        "a host or method refusal logs"
+    );
     assert!(keys_of(&ns).await.is_empty());
 }
 
@@ -322,7 +321,8 @@ async fn aim_02_csrf_and_media_type_are_refused_before_the_body() {
     store.set_workloads(gate(&ns, &[Some(true)], &[]));
     let (app, metrics) = import_app(&store, true, MAX_EGRESS);
     let (digest, file) = exported(false);
-    let cases: [(&[(&str, &str)], u16, &str); 5] = [
+    type Headers<'a> = &'a [(&'a str, &'a str)];
+    let cases: [(Headers, u16, &str); 5] = [
         (&[JSON, ("origin", "https://evil.example")], 403, "csrf"),
         (&[JSON, ("sec-fetch-site", "cross-site")], 403, "csrf"),
         (&[], 415, "media_type"),
@@ -337,7 +337,10 @@ async fn aim_02_csrf_and_media_type_are_refused_before_the_body() {
             assert_eq!(answer.error(), reason, "case {i}");
         }
         assert_eq!(read.load(Ordering::SeqCst), 0, "case {i} read the body");
-        assert_eq!(warns(&capture, &ns).last().map(String::as_str), Some(reason));
+        assert_eq!(
+            warns(&capture, &ns).last().map(String::as_str),
+            Some(reason)
+        );
     }
     assert_eq!(warns(&capture, &ns).len(), 5);
     assert_eq!(transfers(&metrics, "csrf"), 2);
@@ -373,7 +376,10 @@ async fn aim_02_import_off_is_refused_before_the_gate_and_the_body() {
         MAX_EGRESS,
     );
     let answer = put(&bare, &path(&ns, &digest), &[JSON], Body::from(file)).await;
-    assert_eq!((answer.status, answer.error()), (403, "import_disabled".into()));
+    assert_eq!(
+        (answer.status, answer.error()),
+        (403, "import_disabled".into())
+    );
     assert!(keys_of(&ns).await.is_empty());
 }
 
@@ -506,7 +512,10 @@ async fn aim_02_a_second_import_is_busy_at_once_while_one_reads_its_body() {
 fn aim_02_the_deadlines_follow_the_spec() {
     assert_eq!(IDLE, Duration::from_secs(30));
     // At least 60 s; else the cap at 256 KiB/s, rounded up to the next second.
-    assert_eq!(total_deadline(4 * 1024 * 1024 + 64 * 1024), Duration::from_secs(60));
+    assert_eq!(
+        total_deadline(4 * 1024 * 1024 + 64 * 1024),
+        Duration::from_secs(60)
+    );
     assert_eq!(total_deadline(CAP), Duration::from_secs(60));
     assert_eq!(
         total_deadline(1024 * 1024 * 1024 + 64 * 1024),
@@ -667,7 +676,11 @@ async fn aim_02_invalid_digest_and_redaction_refusals_store_nothing() {
     ];
     for (i, (target, body, status, error)) in cases.into_iter().enumerate() {
         let answer = put(&app, &path(&ns, &target), &[JSON], Body::from(body)).await;
-        assert_eq!((answer.status, answer.error()), (status, error.into()), "case {i}");
+        assert_eq!(
+            (answer.status, answer.error()),
+            (status, error.into()),
+            "case {i}"
+        );
         assert!(keys_of(&ns).await.is_empty(), "case {i}");
     }
 
@@ -693,7 +706,14 @@ async fn aim_02_invalid_digest_and_redaction_refusals_store_nothing() {
 
     assert_eq!(
         warns(&capture, &ns),
-        ["invalid", "invalid", "invalid", "digest", "digest", "redaction"]
+        [
+            "invalid",
+            "invalid",
+            "invalid",
+            "digest",
+            "digest",
+            "redaction"
+        ]
     );
     assert_eq!(transfers(&metrics, "invalid"), 3);
     assert_eq!(transfers(&metrics, "digest"), 2);

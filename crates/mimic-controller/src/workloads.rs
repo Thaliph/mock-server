@@ -531,7 +531,10 @@ pub fn mock_of(object: &DynamicObject) -> MockSettings {
             .and_then(|a| a.as_str())
             .filter(|digest| mock::valid_asset_digest(digest))
             .map(str::to_string),
-        asset_import: false,
+        asset_import: mock
+            .and_then(|m| m.get("assetImport"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
     }
 }
 
@@ -955,7 +958,8 @@ mod tests {
             assert!(!import(spec));
         }
         let cache = WorkloadCache::synced_with(&[("dev", "a", "pay"), ("dev", "b", "pay")]);
-        let on = serde_json::json!({"deployment": "pay", "mode": "mock", "mock": {"assetImport": true}});
+        let on =
+            serde_json::json!({"deployment": "pay", "mode": "mock", "mock": {"assetImport": true}});
         cache.set_mock("dev", "a", mock_of(&object("a", on.clone())));
         assert!(!cache.effective("dev", "pay").accepts_import);
         cache.set_mock("dev", "b", mock_of(&object("b", on)));

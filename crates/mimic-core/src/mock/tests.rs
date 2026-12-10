@@ -1806,7 +1806,9 @@ fn aim_01_a_deployment_accepts_imports_only_when_each_workload_says_so() {
     assert!(!effective([]).accepts_import);
     // Each of them says so, whatever its mode.
     assert!(effective([&open(false, false)]).accepts_import);
-    assert!(effective([&open(true, false), &open(false, true), &open(false, false)]).accepts_import);
+    assert!(
+        effective([&open(true, false), &open(false, true), &open(false, false)]).accepts_import
+    );
     // One workload without the field (or with `false`) refuses, whatever the modes.
     for other in [&none, &discovery, &mock] {
         assert!(!effective([&open(true, false), other]).accepts_import);

@@ -261,6 +261,12 @@ spec:
                       type: string
                       enum: [strict, lenient]
                       default: strict
+                    assetImport:
+                      description: >-
+                        Permits the import of a mock asset file for the Deployment (spec §7.5). The Deployment accepts
+                        imports only when every MimicWorkload that names it sets `true`, whatever its mode.
+                      type: boolean
+                      default: false
                 discovery:
                   description: Endpoint discovery settings of the Deployment's pods (spec §6). Applied to pods created afterwards.
                   type: object

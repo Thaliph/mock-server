@@ -51,6 +51,8 @@ struct Config {
     load: loadtest::Config,
     /// The `MIMIC_MESH*` and `MIMIC_CLUSTER_NAME` settings (spec §10.2).
     mesh: mesh::MeshConfig,
+    /// `MIMIC_ASSET_IMPORT`: the import route of mock asset files is open (spec §7.5, #709).
+    asset_import: bool,
 }
 
 fn config(env: &Env) -> Result<Config, ConfigError> {
@@ -78,6 +80,7 @@ fn config(env: &Env) -> Result<Config, ConfigError> {
         push,
         load,
         mesh: mesh::MeshConfig::from_env(env)?,
+        asset_import: env.parse_or("MIMIC_ASSET_IMPORT", false)?,
     })
 }
 
@@ -268,7 +271,10 @@ async fn run(config: Config) -> std::io::Result<()> {
         resources,
         mesh.clone(),
         config.push.max_egress,
-    );
+    )
+    .layer(axum::Extension(ui::asset_import::Import::new(
+        config.asset_import,
+    )));
     tokio::spawn(
         status::Reconciler::new(
             store.clone(),
