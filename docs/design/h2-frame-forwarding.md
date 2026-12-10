@@ -8,9 +8,10 @@
 **No-go.** A hand-written relay on the `h2` crate does not make the h2c hop faster for the
 traffic that #493 targets. A micro-benchmark (below) measured the change:
 
-- With 1 KiB bodies, the hop CPU falls by 2 %, and the hop latency stays the same (±4 %).
+- With 1 KiB bodies, the hop CPU falls by 2 %. The hop latency stays the same (±5 %).
 - With 64 KiB bodies, the hop CPU falls by about 11 %. The latency of one run falls by 18 %.
-- #493 expected −30 %. The measured gain is 0 to 4 % on the 200 rps h2c bench (1 KiB).
+- #493 expected −30 %. The micro-benchmark projects 0 to 5 % on the 200 rps h2c bench (1 KiB).
+  This is a projection: `scripts/bench.sh` was not run.
 
 The change has a high cost and a high risk:
 
@@ -19,8 +20,9 @@ The change has a high cost and a high risk:
 - It replaces code that already passes the PRX, GRP, MCK, LDT and ADM tests.
 - It adds flow-control and reset logic that we must write and keep correct.
 
-On kind, the h2c pair adds 2.76 ms (#439). A 4 % cut of the userland part of one hop is less
-than 10 µs, and the bench cannot show it. Close #493 with this note. Open it again only when
+On kind, the h2c pair adds 2.76 ms (#439). The sidecar's own code takes 5 to 9 µs per exchange
+(#439, #490). A 5 % cut of the part of the hop that is not the pod legs is less than 15 µs.
+The bench cannot show a change of that size. Close #493 with this note. Open it again only when
 one of the conditions of "When to look again" is true.
 
 ## The question
@@ -37,19 +39,22 @@ that uses `h2` directly removes enough of that cost:
 ## Measurement
 
 The harness is a scratch crate. It is not in the repository, and its source is on #493. It
-runs on loopback, with no cluster, on a 12-core machine. It uses the versions of
-`Cargo.lock`: `h2` 0.4.20, `hyper` 1.12.0, `tokio` 1.54.1.
+runs on loopback, on a 12-core machine. No kind run and no `scripts/bench.sh` run were made.
+It uses the versions of `Cargo.lock`: `h2` 0.4.20, `hyper` 1.12.0, `tokio` 1.54.1.
 
 - The client is a `hyper` h2c client. It sends a `GET` and reads a body of 1 KiB or 64 KiB.
 - The server is a `hyper` h2c server with no service time.
 - The relay runs on a runtime of its own, one worker per core, as the sidecar binary does.
 - The relays have no observation. Each one is the smallest correct relay of its kind.
+- Each connection carries one stream at a time. There is no run with many streams on one
+  connection.
+- No profiler ran (`perf` is not installed). The split of the cost is not measured.
 
 | Variant | What it does |
 |---|---|
 | `plain` | No relay. |
 | `l4` | `tokio::io::copy_bidirectional`. Nothing parsed. |
-| `hyper` | As `crates/mimic-sidecar/src/h2.rs`: a `hyper` server connection and a `hyper` client connection. The request is forwarded as received. |
+| `hyper` | As `crates/mimic-sidecar/src/h2.rs`, without observation: a `hyper` server connection and a `hyper` client connection. The request is forwarded as received. The harness does not set `auto_date_header(false)`, which `h2.rs` sets. The server sends `date`, so the effect is small. |
 | `h2-spawn` | Hand-written: `h2::server` and `h2::client`, one task per stream. The DATA frames are pumped under flow control. The connection settings are the `hyper` defaults. |
 | `h2-inline` | As `h2-spawn`, but the stream futures run in the connection task (`FuturesUnordered`): no task per stream. |
 
@@ -77,7 +82,8 @@ includes the client and the server, so only the difference between variants is m
 | `h2-inline` | 424 µs | 357 µs | 620 µs | 660 µs |
 
 Runs 1 to 3 used the default settings of `h2`, and run 4 used the `hyper` settings. A 1 KiB body
-fits in both windows. The hop of `h2-spawn` is within 4 % of the hop of `hyper` in each run.
+fits in both windows. The hop of `h2-spawn` is within 5 % of the hop of `hyper` in each run
+(run 4: 286 µs against 299 µs, 4.3 %).
 
 **64 KiB, same settings on both relays:**
 
@@ -95,7 +101,8 @@ design, not a detail.
 
 ### Why the gain is small
 
-The cost is in the `h2` crate, and a hand-written relay keeps the `h2` crate on both sides:
+The cost is in the `h2` crate: `h2-spawn` costs the same as `hyper`. A hand-written relay keeps
+the `h2` crate on both sides. We did not profile the split. We expect these parts:
 
 - two HPACK decodes and two HPACK encodes per request;
 - the frame codec, two times;
@@ -103,9 +110,9 @@ The cost is in the `h2` crate, and a hand-written relay keeps the `h2` crate on 
 - the wake-ups between the connection task and the stream tasks.
 
 For HTTP/2, the `hyper` layer above `h2` is thin. `hyper` already pipes a body into a
-`SendStream` under flow control, as the hand-written pump does. The task per stream is not a
-cost: `h2-inline` removes it and is slower, because all the streams of a connection then share
-one task.
+`SendStream` under flow control, as the hand-written pump does. With one stream at a time per
+connection, the task per stream is not a cost: `h2-inline` removes it and is slower. With many
+streams per connection, one shared task is expected to be worse, not better.
 
 ## Where the observation hooks go
 
@@ -147,11 +154,22 @@ So the relay holds at most one chunk per stream. A slow reader slows its writer,
 | `SIGTERM` (PRX-13) | Send a graceful `GOAWAY` to the client. Let the open streams end within `MIMIC_SHUTDOWN_GRACE`. |
 | `SETTINGS`, `PING`, `WINDOW_UPDATE`, `PRIORITY` | Each `h2` connection answers its own. The relay forwards none, as today (accepted limit of §4.1). |
 
-The relay must copy the settings of `hyper` on purpose. The defaults of `h2` are different:
+The relay must set the `hyper` values on purpose, because the defaults of `h2` 0.4.20 are
+different. The defaults of `h2` 0.4.20:
 
-- server: `max_concurrent_streams` 200, stream and connection windows 1 MiB, send buffer
-  400 KiB, header list 16 KiB, `max_local_error_reset_streams` 1024;
+- stream and connection windows 65 535 bytes;
+- no limit on `max_concurrent_streams`;
+- header list 16 MiB;
+- send buffer 400 KiB.
+
+The `hyper` 1.12.0 values that differ from the `h2` defaults:
+
+- server: `max_concurrent_streams` 200, stream window 1 MiB, connection window 1 MiB, header
+  list 16 KiB;
 - client: stream window 2 MiB, connection window 5 MiB, send buffer 1 MiB, header list 16 KiB.
+
+The reset limits are `h2` defaults, and `hyper` keeps them: `reset_stream_max` 50,
+`max_pending_accept_reset_streams` 20, `max_local_error_reset_streams` 1024.
 
 ## What stays on `hyper`
 
@@ -172,12 +190,13 @@ So the outbound sidecar of a meshed pair keeps `hyper`, and only the inbound sid
 | Smuggling | Both sides are HTTP/2, and `h2` checks both sides: pseudo-headers, connection-specific fields, and `content-length` against the DATA frames. There is no downgrade to HTTP/1 on this path. A hand-written relay must reset a stream that `send_request` refuses. It must not drop the error. | Low |
 | Flow-control deadlock | Windows connect only through `release_capacity`. If the relay releases before it sends, the memory has no bound. If it never releases on an error path, the stream and the connection window stall. A stream that stalls can hold the connection window of the client. `hyper` has this property today, with stream window = connection window = 1 MiB. | Medium |
 | Memory per stream | A stream holds one chunk (up to 16 KiB) and its observation state. The bound is `max_concurrent_streams` × (send buffer + chunk). The defaults of `h2` (no limit on concurrent streams) remove this bound. | Medium |
-| Rapid reset and CONTINUATION floods | `h2` has the limits. The relay must set them, because `hyper` sets them for us today. | Medium |
+| Rapid reset and CONTINUATION floods | The limits are `h2` defaults, so a relay on `h2` gets them. `hyper` sets only `max_local_error_reset_streams`, to 1024, the `h2` default. The relay must not lower or remove a limit. | Low |
 | Two relays | The mock switch takes a `hyper` request. Two code paths for one behaviour can diverge, and every PRX, GRP, MCK, LDT and ADM test of h2c must run on the new path. | High |
 
 ## When to look again
 
-- A bench on kind shows that the userland part of the h2c hop is more than 25 % of the pair.
+- A bench on kind shows that the part of the h2c hop that is not the pod legs is more than
+  25 % of the pair.
 - Large h2c bodies (64 KiB and more) become a product goal. The gain is then about 11 % of the
   hop CPU.
 - `hyper` or `h2` changes its HTTP/2 design in a way that moves the cost.
