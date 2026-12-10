@@ -18,7 +18,7 @@ use mimic_core::mock::MockSettings;
 use super::*;
 use crate::resources::ResourceCache;
 use crate::store::sha256_hex;
-use crate::ui::asset_import::{IDLE, Import, total_deadline};
+use crate::ui::asset_import::{FAIL_GROWTH, IDLE, Import, total_deadline};
 use crate::workloads::WorkloadCache;
 
 /// `MIMIC_SIDECAR_API_MAX_EGRESS` of these tests: the body cap is 128 KiB.
@@ -1149,12 +1149,46 @@ async fn aim_02_a_failed_buffer_reservation_is_507_and_frees_the_permit() {
     assert_eq!(answer.status, 507);
     assert!(answer.body.is_empty());
     assert_eq!(read.load(Ordering::SeqCst), 0);
-    assert_eq!(warns(&capture, &ns), ["limit"]);
-    assert_eq!(transfers(&metrics, "import", "limit"), 1);
+    assert_eq!(warns(&capture, &ns), ["memory"]);
+    assert_eq!(transfers(&metrics, "import", "memory"), 1);
+    assert_eq!(transfers(&metrics, "import", "limit"), 0);
     assert!(keys_of(&ns).await.is_empty());
 
     // The permit is free again, and the process still runs.
     let answer = put(&app, &path(&ns, &digest), &[JSON], Body::from(file)).await;
+    assert_eq!(answer.status, 201);
+}
+
+#[tokio::test]
+async fn aim_02_a_failed_growth_reservation_is_507_memory_and_frees_the_permit() {
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
+    let store = store_with_cap(&valkey_url(), 8);
+    let ns = unique("aim02g");
+    store.set_workloads(gate(&ns, &[Some(true)], &[]));
+    let (app, metrics) = import_app(&store, true, 4 * 1024 * 1024);
+    let (digest, file) = exported(false);
+
+    // A chunked body has no `Content-Length`: the buffer grows with the first chunk, and the hook
+    // makes that reservation fail.
+    FAIL_GROWTH.set(true);
+    let (body, read) = counted(file.chunks(200).map(<[u8]>::to_vec).collect());
+    let answer = put(&app, &path(&ns, &digest), &[JSON], body).await;
+    FAIL_GROWTH.set(false);
+    assert_eq!(answer.status, 507);
+    assert!(answer.body.is_empty());
+    assert_eq!(
+        read.load(Ordering::SeqCst),
+        200,
+        "only the first chunk is pulled"
+    );
+    assert_eq!(warns(&capture, &ns), ["memory"]);
+    assert_eq!(transfers(&metrics, "import", "memory"), 1);
+    assert_eq!(transfers(&metrics, "import", "limit"), 0);
+    assert!(keys_of(&ns).await.is_empty());
+
+    // The permit is free again, and the same chunked body is imported.
+    let (body, _) = counted(file.chunks(200).map(<[u8]>::to_vec).collect());
+    let answer = put(&app, &path(&ns, &digest), &[JSON], body).await;
     assert_eq!(answer.status, 201);
 }
 
@@ -1166,5 +1200,5 @@ async fn aim_02_read_refuses_a_reservation_that_fails() {
         crate::ui::asset_import::read(body, usize::MAX, Some(usize::MAX / 2 + 1), IDLE, total)
             .await
             .expect_err("no allocator reserves more than isize::MAX bytes");
-    assert_eq!(format!("{refused:?}"), "Refused(507, \"limit\")");
+    assert_eq!(format!("{refused:?}"), "Refused(507, \"memory\")");
 }
