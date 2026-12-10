@@ -329,8 +329,9 @@ jrn_02() {
   e2e_ui_forward "$NS" "$RELEASE" "$UI_PORT" E2E_UI_PF_PID || fail "jrn_02: UI port-forward failed"
 
   # Wait until the controller reports mode none for every pod, then assert the report is absent.
-  wait_for 60 bash -c '[[ $(kubectl -n jrn-app get mimicworkload front -o jsonpath="{.status.mode.mode}") == none ]]' \
-    || fail "jrn_02: front did not report mode none"
+  # pods == 2: with no pull yet the status is already {mode: none, pods: 0}, which proves nothing.
+  wait_for 60 bash -c 'kubectl -n jrn-app get mimicworkload front -o json | jq -e ".status.mode.mode == \"none\" and .status.mode.pods == 2" >/dev/null' \
+    || fail "jrn_02: front did not report mode none for its 2 pods"
   local code
   code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$UI_PORT/v1/workloads/jrn-app/front")
   [[ $code == 404 ]] || fail "jrn_02: expected 404 in mode none, got $code"
