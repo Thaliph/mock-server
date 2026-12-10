@@ -9,17 +9,20 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, MatchedPath, Path, RawQuery, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use futures::{StreamExt, TryStreamExt};
+use mimic_core::asset::{AssetFile, Source};
 use mimic_core::discovery::egress::{EgressSet, FORMAT};
 use mimic_core::discovery::openapi;
 use mimic_core::discovery::redact::Redactor;
 use mimic_core::discovery::report::{Direction, Report};
 use mimic_core::load::summary::Summary as LoadSummary;
+use mimic_core::mock::valid_asset_digest;
 use mimic_core::ui::map::{Call as MapCall, Limits as MapLimits, Source as MapSource};
+use mimic_runtime::config::{ConfigError, Env};
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::histogram::Histogram;
@@ -35,6 +38,18 @@ use crate::store::{Half, PinError, PinOutcome, ReadError, Store, Summary, keys, 
 
 mod assets;
 pub(crate) mod yaml;
+
+/// `MIMIC_ENVIRONMENT` (spec §10.2): a DNS-1123 label, or absent. The error repeats no value.
+pub fn environment(env: &Env) -> Result<Option<String>, ConfigError> {
+    match env.optional("MIMIC_ENVIRONMENT") {
+        None => Ok(None),
+        Some(name) if crate::mesh::cluster_name(name) => Ok(Some(name.to_string())),
+        Some(_) => Err(ConfigError::Rejected {
+            var: "MIMIC_ENVIRONMENT".to_string(),
+            reason: "expected 1 to 63 characters of a-z, 0-9 and -, starting and ending with a letter or digit".to_string(),
+        }),
+    }
+}
 
 /// Renders at once per replica (spec §7.5).
 const MAX_RENDERS: usize = 2;
@@ -67,6 +82,8 @@ pub struct UiMetrics {
     requests: Family<Labels, Counter>,
     renders: Family<Labels, Histogram, fn() -> Histogram>,
     skipped: Family<Labels, Counter>,
+    /// `mimic_asset_transfers_total{direction,result}` (spec §9, #709).
+    transfers: Family<Labels, Counter>,
 }
 
 impl Default for UiMetrics {
@@ -75,6 +92,7 @@ impl Default for UiMetrics {
             requests: Family::default(),
             renders: Family::new_with_constructor(render_histogram),
             skipped: Family::default(),
+            transfers: Family::default(),
         }
     }
 }
@@ -97,6 +115,11 @@ impl UiMetrics {
             "ui_skipped",
             "Entries left out of the workload list",
             metrics.skipped.clone(),
+        );
+        registry.register(
+            "asset_transfers",
+            "Answers of the export and import routes of mock asset files",
+            metrics.transfers.clone(),
         );
         metrics
     }
@@ -299,6 +322,10 @@ fn build_with_limits(
             "/v1/workloads/{namespace}/{deployment}/assets",
             get(list_assets).post(pin_asset),
         )
+        .route(
+            "/v1/workloads/{namespace}/{deployment}/assets/{digest}",
+            get(export_asset),
+        )
         .layer(middleware::from_fn(loopback_only))
         .layer(middleware::from_fn_with_state(ui.clone(), count))
         .layer(middleware::from_fn(security_headers))
@@ -366,16 +393,16 @@ async fn loopback_only(
         .get(header::HOST)
         .and_then(|h| h.to_str().ok());
     if peer.ip().to_canonical().is_loopback() && host.is_some_and(loopback_host) {
-        let is_assets = request
+        let route = request
             .extensions()
             .get::<MatchedPath>()
-            .is_some_and(|p| p.as_str() == "/v1/workloads/{namespace}/{deployment}/assets");
+            .map(|p| p.as_str().to_string());
         let mut response = next.run(request).await;
         if response.status() == StatusCode::METHOD_NOT_ALLOWED {
-            let allow = if is_assets {
-                "GET, HEAD, POST"
-            } else {
-                "GET, HEAD"
+            let allow = match route.as_deref() {
+                Some("/v1/workloads/{namespace}/{deployment}/assets") => "GET, HEAD, POST",
+                Some("/v1/workloads/{namespace}/{deployment}/assets/{digest}") => "GET, HEAD, PUT",
+                _ => "GET, HEAD",
             };
             response
                 .headers_mut()
@@ -424,6 +451,23 @@ fn rfc3339(ms: u64) -> String {
         .and_then(|ns| OffsetDateTime::from_unix_timestamp_nanos(ns).ok())
         .and_then(|at| at.format(&Rfc3339).ok())
         .unwrap_or_default()
+}
+
+/// UTC with exactly three digits of fraction (`YYYY-MM-DDTHH:MM:SS.sssZ`), the form of
+/// `source.pinned_at` in an asset file; a later instant than [`MAX_MS`] is shown as [`MAX_MS`].
+fn utc_millis(ms: u64) -> String {
+    let at = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms.min(MAX_MS)) * 1_000_000)
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        at.year(),
+        u8::from(at.month()),
+        at.day(),
+        at.hour(),
+        at.minute(),
+        at.second(),
+        at.millisecond()
+    )
 }
 
 /// A `serde_json` map is sorted by key.
@@ -903,6 +947,145 @@ async fn list_assets(
         })
         .collect();
     Ok(Json(json!({ "assets": assets })))
+}
+
+/// What the blocking part of an export found.
+enum Checked {
+    Ready(Vec<u8>),
+    Unreadable,
+    Changed(&'static str),
+}
+
+/// `GET` and `HEAD` of `…/assets/<sha256>`: the asset file of a live pinned asset (spec §7.5,
+/// #709). Counts the answer in `mimic_asset_transfers_total`, except the `400`.
+async fn export_asset(
+    State(ui): State<Ui>,
+    method: Method,
+    Path((namespace, deployment, digest)): Path<(String, String, String)>,
+) -> Response {
+    if keys(&namespace, &deployment).is_err() || !valid_asset_digest(&digest) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let (response, result) = export(&ui, &namespace, &deployment, &digest, method).await;
+    ui.metrics
+        .transfers
+        .get_or_create(&labels(&[("direction", "export"), ("result", result)]))
+        .inc();
+    response
+}
+
+async fn export(
+    ui: &Ui,
+    namespace: &str,
+    deployment: &str,
+    digest: &str,
+    method: Method,
+) -> (Response, &'static str) {
+    let refused = |status: StatusCode, result| (status.into_response(), result);
+    let read_failed = |e: ReadError| match e {
+        ReadError::Unavailable => refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        _ => refused(StatusCode::INTERNAL_SERVER_ERROR, "unreadable"),
+    };
+    // The permit covers the reads and the check, as for a render.
+    let Ok(permit) = ui.renders.clone().acquire_owned().await else {
+        return refused(StatusCode::INTERNAL_SERVER_ERROR, "unreadable");
+    };
+    let pinned_at_ms = match ui
+        .store
+        .asset_pinned_at(namespace, deployment, digest)
+        .await
+    {
+        Ok(Some(ms)) => ms,
+        Ok(None) => return refused(StatusCode::NOT_FOUND, "not_found"),
+        Err(e) => return read_failed(e),
+    };
+    let stored = match ui.store.read_asset_raw(namespace, deployment, digest).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return refused(StatusCode::NOT_FOUND, "not_found"),
+        Err(e) => return read_failed(e),
+    };
+    let redact_names = ui.store.rules(namespace, deployment).1;
+    let hook = ui.hook.clone();
+    let expected = digest.to_string();
+    let checked = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if let Some(hook) = hook {
+            hook();
+        }
+        if sha256_hex(&stored) != expected {
+            return Checked::Unreadable;
+        }
+        let Some(set) = std::str::from_utf8(&stored)
+            .ok()
+            .and_then(|text| EgressSet::from_json(text).ok())
+        else {
+            return Checked::Unreadable;
+        };
+        let redactor = Redactor::new(redact_names.iter().map(String::as_str));
+        match set.redaction_change(&redactor) {
+            Some(change) => Checked::Changed(change.class()),
+            None => Checked::Ready(stored),
+        }
+    })
+    .await;
+    let stored = match checked {
+        Ok(Checked::Ready(stored)) => stored,
+        Ok(Checked::Unreadable) => {
+            tracing::error!(
+                namespace,
+                deployment,
+                asset = digest,
+                "pinned mock asset unreadable"
+            );
+            return refused(StatusCode::INTERNAL_SERVER_ERROR, "unreadable");
+        }
+        Ok(Checked::Changed(class)) => {
+            tracing::warn!(
+                namespace,
+                deployment,
+                asset = digest,
+                reason = "redaction",
+                class,
+                "mock asset export refused"
+            );
+            let body = Json(json!({ "error": "redaction", "class": class }));
+            return (
+                (StatusCode::UNPROCESSABLE_ENTITY, body).into_response(),
+                "redaction",
+            );
+        }
+        Err(_) => return refused(StatusCode::INTERNAL_SERVER_ERROR, "unreadable"),
+    };
+    let source = Source {
+        deployment: deployment.to_string(),
+        environment: ui.environment.clone(),
+        namespace: namespace.to_string(),
+        pinned_at: utc_millis(pinned_at_ms),
+    };
+    let body = AssetFile::to_json(&stored, &source);
+    if method == Method::GET {
+        tracing::info!(
+            namespace,
+            deployment,
+            asset = digest,
+            bytes = stored.len(),
+            "mock asset exported"
+        );
+    }
+    let disposition = format!(
+        "attachment; filename=\"{deployment}-{}.mimic-asset.json\"",
+        &digest[..12]
+    );
+    let response = (
+        [
+            (header::CONTENT_TYPE, "application/json".to_string()),
+            (header::CONTENT_DISPOSITION, disposition),
+            (header::CONTENT_LENGTH, body.len().to_string()),
+        ],
+        body,
+    )
+        .into_response();
+    (response, "ok")
 }
 
 /// Why a snapshot cannot be built from the stored `:outbound`.

@@ -1062,6 +1062,33 @@ impl Store {
         Ok(checked)
     }
 
+    /// The time (Unix ms) at which `digest` was pinned: its score in `:assets`; `None` when it is
+    /// not a member (#709).
+    pub async fn asset_pinned_at(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        digest: &str,
+    ) -> Result<Option<u64>, ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        if !valid_asset_digest(digest) {
+            return Ok(None);
+        }
+        let mut conn = self
+            .connection()
+            .await
+            .map_err(|_| ReadError::Unavailable)?;
+        match redis::cmd("ZSCORE")
+            .arg(&k.assets)
+            .arg(digest)
+            .query_async::<Option<f64>>(&mut conn)
+            .await
+        {
+            Ok(score) => Ok(score.map(|s| if s >= 0.0 { s as u64 } else { 0 })),
+            Err(e) => Err(self.read_failed(e).await),
+        }
+    }
+
     /// True when `:asset:<digest>` exists in Valkey (#611).
     pub async fn asset_exists(
         &self,

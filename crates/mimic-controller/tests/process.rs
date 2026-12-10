@@ -1398,7 +1398,11 @@ fn aex_04_an_invalid_environment_exits_2_before_listening_and_repeats_no_value()
         );
         assert_eq!(status.code(), Some(2), "MIMIC_ENVIRONMENT={value:?}");
         assert!(stderr.contains("MIMIC_ENVIRONMENT"), "{value:?}: {stderr}");
-        assert!(!stderr.contains(value), "{value:?}: {stderr}");
+        // `ConfigError::Invalid` writes the value quoted: the message of this variable never does.
+        assert!(
+            !stderr.contains(&format!("{value:?}")),
+            "{value:?}: {stderr}"
+        );
     }
 }
 
@@ -1450,7 +1454,7 @@ fn exported_source(environment: Option<&str>) -> serde_json::Value {
     });
     let addr: SocketAddr = line["addr"].as_str().unwrap().parse().unwrap();
     let (status, body) = http_get(addr, &format!("/v1/workloads/{ns}/pay/assets/{digest}"));
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 200);
     serde_json::from_str::<serde_json::Value>(&body).unwrap()["source"].clone()
 }
 

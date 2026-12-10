@@ -320,14 +320,21 @@ async fn aex_03_a_foreign_host_is_a_403_and_patch_a_405_with_the_allow_header() 
     let ns = unique("aex03m");
     push(&store, &ns, 1).await;
     let digest = pin(&app, &ns).await;
-    let (status, _, _) = send(
-        &app,
-        Method::GET,
-        &export_path(&ns, &digest),
-        &[("host", "evil.example")],
-        Vec::new(),
-    )
-    .await;
+    let mut request = Request::builder()
+        .uri(export_path(&ns, &digest))
+        .header("host", "evil.example")
+        .body(Body::empty())
+        .unwrap();
+    request.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:40000".parse::<SocketAddr>().unwrap(),
+    ));
+    let status = app
+        .clone()
+        .oneshot(request)
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
     assert_eq!(status, 403);
     let (status, headers, _) = export(&app, Method::PATCH, &ns, &digest).await;
     assert_eq!(status, 405);
@@ -378,7 +385,7 @@ async fn aex_03_the_transfers_counter_counts_each_answer_by_result() {
         ("unreadable", "1"),
         ("unavailable", "1"),
     ] {
-        assert_eq!(count(result).as_deref(), Some(want), "{result}: {text}");
+        assert_eq!(count(result).as_deref(), Some(want), "{result}");
     }
 }
 
