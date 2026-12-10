@@ -109,16 +109,6 @@ except urllib.error.HTTPError as e:
 ' "http://front.jrn-app.svc:8080$path" "$canary"
 }
 
-wait_client_200() {
-  local path=$1 end=$((SECONDS + 30)) status
-  while (( SECONDS < end )); do
-    status=$(client_get "$path" | jq -r '.status' 2>/dev/null || echo 0)
-    [[ $status == 200 ]] && return 0
-    sleep 2
-  done
-  return 1
-}
-
 TOTAL_T0=$SECONDS
 K8S_VER=""
 CANARY="jrn-$(openssl rand -hex 16)"
@@ -345,8 +335,8 @@ jrn_02() {
   local disc_t0=$SECONDS
   kubectl -n jrn-app patch mimicworkload front --type merge \
     -p '{"spec":{"mode":"discovery","discovery":{"redact":["x-tenant-key"]}}}' >/dev/null
-  wait_for 90 kubectl -n jrn-app get mimicworkload front -o jsonpath='{.status.mode.mode}' | grep -qx discovery \
-    || true
+  wait_for 90 bash -c '[[ $(kubectl -n jrn-app get mimicworkload front -o jsonpath="{.status.mode.mode}") == discovery ]]' \
+    || fail "jrn_02: front did not converge to mode discovery"
 
   # Drive traffic until sidecars pull discovery and push reports (status.discovery >= 3 endpoints).
   local end=$((SECONDS + 90)) ok=0
