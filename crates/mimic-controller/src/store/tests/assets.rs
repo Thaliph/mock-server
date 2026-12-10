@@ -230,3 +230,194 @@ async fn map_04_sync_assets_removes_expired_and_invalid_members_only() {
     let members: Vec<String> = cmd(&mut c, &["ZRANGE", &k.assets, "0", "-1"]).await;
     assert_eq!(members, vec![d1]);
 }
+
+fn prod_source() -> mimic_core::asset::Source {
+    mimic_core::asset::Source {
+        deployment: "pay".to_string(),
+        environment: Some("prod".to_string()),
+        namespace: "prod".to_string(),
+        pinned_at: "2026-12-09T10:00:00.000Z".to_string(),
+    }
+}
+
+#[tokio::test]
+async fn aim_03_import_asset_writes_the_three_keys_with_a_finite_ttl() {
+    let (store, _) = replica(None, config(Duration::from_secs(3600)));
+    let (ns, dep) = (unique("aim03s"), "pay");
+    let k = keys(&ns, dep).expect("valid keys");
+    let (d0, b0) = sample_set_bytes("zero");
+    let (d1, b1) = sample_set_bytes("one");
+    let src = prod_source();
+    assert_eq!(
+        store.pin_asset(&ns, dep, &d0, &b0, 500).await,
+        Ok(PinOutcome::Created)
+    );
+    let mut c = conn(None).await;
+    // A `:assets` without expiry (MAP-02): the import still gives it one.
+    let _: i64 = cmd(&mut c, &["PERSIST", &k.assets]).await;
+
+    assert_eq!(
+        store.import_asset(&ns, dep, &d1, &b1, 1000, &src).await,
+        Ok(PinOutcome::Created)
+    );
+
+    let stored: Vec<u8> = cmd(&mut c, &["GET", &k.asset(&d1)]).await;
+    assert_eq!(stored, b1);
+    let score: f64 = cmd(&mut c, &["ZSCORE", &k.assets, &d1]).await;
+    assert_eq!(score, 1000.0);
+    let field: Option<String> = cmd(&mut c, &["HGET", &k.asset_sources, &d1]).await;
+    assert_eq!(field, Some(serde_json::to_string(&src).unwrap()));
+    for key in [k.asset(&d1), k.assets.clone(), k.asset_sources.clone()] {
+        let pttl: i64 = cmd(&mut c, &["PTTL", &key]).await;
+        assert!(pttl > 0 && pttl <= 3_600_000, "{key}: {pttl}");
+    }
+}
+
+#[tokio::test]
+async fn aim_03_import_asset_on_a_live_member_or_at_the_cap_writes_no_field() {
+    let mut cfg = config(Duration::from_secs(3600));
+    cfg.max_assets = 1;
+    let (store, _) = replica(None, cfg);
+    let (ns, dep) = (unique("aim03c"), "pay");
+    let k = keys(&ns, dep).expect("valid keys");
+    let (d1, b1) = sample_set_bytes("one");
+    let (d2, b2) = sample_set_bytes("two");
+    let src = prod_source();
+    assert_eq!(
+        store.pin_asset(&ns, dep, &d1, &b1, 1000).await,
+        Ok(PinOutcome::Created)
+    );
+
+    assert_eq!(
+        store.import_asset(&ns, dep, &d1, &b1, 2000, &src).await,
+        Ok(PinOutcome::Exists(1000))
+    );
+    assert_eq!(
+        store.import_asset(&ns, dep, &d2, &b2, 3000, &src).await,
+        Err(PinError::Cap)
+    );
+
+    let mut c = conn(None).await;
+    let sources: i64 = cmd(&mut c, &["EXISTS", &k.asset_sources]).await;
+    assert_eq!(sources, 0);
+    let asset: i64 = cmd(&mut c, &["EXISTS", &k.asset(&d2)]).await;
+    assert_eq!(asset, 0);
+}
+
+#[tokio::test]
+async fn aim_04_a_pin_over_an_expired_import_removes_its_field() {
+    let (store, _) = replica(None, config(Duration::from_secs(3600)));
+    let (ns, dep) = (unique("aim04p"), "pay");
+    let k = keys(&ns, dep).expect("valid keys");
+    let (d1, b1) = sample_set_bytes("one");
+    assert_eq!(
+        store
+            .import_asset(&ns, dep, &d1, &b1, 1000, &prod_source())
+            .await,
+        Ok(PinOutcome::Created)
+    );
+    let mut c = conn(None).await;
+    let present: i64 = cmd(&mut c, &["HEXISTS", &k.asset_sources, &d1]).await;
+    assert_eq!(present, 1, "the import writes its field");
+    let _: i64 = cmd(&mut c, &["DEL", &k.asset(&d1)]).await;
+
+    assert_eq!(
+        store.pin_asset(&ns, dep, &d1, &b1, 2000).await,
+        Ok(PinOutcome::Created)
+    );
+
+    let present: i64 = cmd(&mut c, &["HEXISTS", &k.asset_sources, &d1]).await;
+    assert_eq!(present, 0);
+}
+
+#[tokio::test]
+async fn aim_04_sync_assets_slides_sources_and_removes_dead_fields() {
+    let (store, _) = replica(None, config(Duration::from_secs(3600)));
+    let (ns, dep) = (unique("aim04y"), "pay");
+    let k = keys(&ns, dep).expect("valid keys");
+    let (d1, b1) = sample_set_bytes("one");
+    let (d2, b2) = sample_set_bytes("two");
+    let (d3, _) = sample_set_bytes("three");
+    for (d, b) in [(&d1, &b1), (&d2, &b2)] {
+        assert_eq!(
+            store
+                .import_asset(&ns, dep, d, b, 1000, &prod_source())
+                .await,
+            Ok(PinOutcome::Created)
+        );
+    }
+    let mut c = conn(None).await;
+    let _: i64 = cmd(&mut c, &["HSET", &k.asset_sources, &d3, "x"]).await;
+    let _: i64 = cmd(&mut c, &["DEL", &k.asset(&d2)]).await;
+    let _: i64 = cmd(&mut c, &["PEXPIRE", &k.asset_sources, "1000"]).await;
+
+    store
+        .sync_assets(&ns, dep, Some(&d1))
+        .await
+        .expect("the pass runs");
+
+    let fields: Vec<String> = cmd(&mut c, &["HKEYS", &k.asset_sources]).await;
+    assert_eq!(fields, vec![d1.clone()]);
+    let pttl: i64 = cmd(&mut c, &["PTTL", &k.asset_sources]).await;
+    assert!(pttl > 3_000_000 && pttl <= 3_600_000, "pinned: {pttl}");
+
+    let _: i64 = cmd(&mut c, &["PERSIST", &k.asset_sources]).await;
+    store
+        .sync_assets(&ns, dep, None)
+        .await
+        .expect("the pass runs");
+    let pttl: i64 = cmd(&mut c, &["PTTL", &k.asset_sources]).await;
+    assert!(pttl > 0 && pttl <= 3_600_000, "not pinned: {pttl}");
+}
+
+#[tokio::test]
+async fn aim_04_sync_assets_without_members_removes_every_field() {
+    let (store, _) = replica(None, config(Duration::from_secs(3600)));
+    let (ns, dep) = (unique("aim04n"), "pay");
+    let k = keys(&ns, dep).expect("valid keys");
+    let (d1, _) = sample_set_bytes("one");
+    let mut c = conn(None).await;
+    let _: i64 = cmd(&mut c, &["HSET", &k.asset_sources, &d1, "x"]).await;
+
+    store
+        .sync_assets(&ns, dep, None)
+        .await
+        .expect("the pass runs");
+
+    let sources: i64 = cmd(&mut c, &["EXISTS", &k.asset_sources]).await;
+    assert_eq!(sources, 0);
+}
+
+#[tokio::test]
+async fn map_02_the_stale_check_of_a_pin_removes_only_the_dead_member() {
+    let mut cfg = config(Duration::from_secs(3600));
+    cfg.max_assets = 2;
+    let (store, _) = replica(None, cfg);
+    let (d1, b1) = sample_set_bytes("one");
+    let (d2, b2) = sample_set_bytes("two");
+    let (d3, b3) = sample_set_bytes("three");
+    for (dead, live) in [(&d1, &d2), (&d2, &d1)] {
+        let (ns, dep) = (unique("map02d"), "pay");
+        let k = keys(&ns, dep).expect("valid keys");
+        for (d, b) in [(&d1, &b1), (&d2, &b2)] {
+            assert_eq!(
+                store.pin_asset(&ns, dep, d, b, 1000).await,
+                Ok(PinOutcome::Created)
+            );
+        }
+        let mut c = conn(None).await;
+        let _: i64 = cmd(&mut c, &["DEL", &k.asset(dead)]).await;
+
+        assert_eq!(
+            store.pin_asset(&ns, dep, &d3, &b3, 2000).await,
+            Ok(PinOutcome::Created),
+            "dead {dead}"
+        );
+        let members: BTreeSet<String> = cmd(&mut c, &["ZRANGE", &k.assets, "0", "-1"]).await;
+        assert_eq!(
+            members,
+            BTreeSet::from([live.clone(), d3.clone()]),
+            "dead {dead}"
+        );
+    }
+}

@@ -427,10 +427,11 @@ async fn loopback_only(
         if !is_file {
             return response;
         }
-        let direction = if request.method() == Method::PUT {
-            "import"
-        } else {
+        // Each method that does not read is an import attempt, as for the `405`.
+        let direction = if matches!(*request.method(), Method::GET | Method::HEAD) {
             "export"
+        } else {
+            "import"
         };
         asset_import::transfer(response, direction, "host")
     }
@@ -953,6 +954,9 @@ fn loopback_origin(origin: &str) -> bool {
     !authority.contains(['/', '?', '#', '@']) && loopback_host(authority)
 }
 
+/// The longest canonical `source` of an asset file (spec §7.5): a longer field is not read.
+const SOURCE_MAX: usize = 467;
+
 async fn list_assets(
     State(Ui { store, .. }): State<Ui>,
     Path((namespace, deployment)): Path<(String, String)>,
@@ -961,11 +965,22 @@ async fn list_assets(
     let assets: Vec<Value> = items
         .into_iter()
         .map(|item| {
-            json!({
+            let mut entry = json!({
                 "asset": item.digest,
                 "bytes": item.bytes,
+                "origin": if item.source.is_some() { "imported" } else { "pinned" },
                 "pinned_at": rfc3339(item.pinned_at_ms),
-            })
+            });
+            // A field that is too long or does not parse shows no `source`, never `null`.
+            let source = item
+                .source
+                .filter(|s| s.len() <= SOURCE_MAX)
+                .and_then(|s| serde_json::from_slice::<Source>(&s).ok())
+                .and_then(|s| serde_json::to_value(s).ok());
+            if let Some(source) = source {
+                entry["source"] = source;
+            }
+            entry
         })
         .collect();
     Ok(Json(json!({ "assets": assets })))
