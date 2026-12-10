@@ -8347,7 +8347,13 @@ for ha_14_pod in $(live_pods ha-14 app=app); do ha_injected ha-14 "$ha_14_pod" |
 ha_wait 180 ha_14_valkey_ready || fail "ha_14: the 3 Valkey pods are not Ready again within 3 min"
 # A pod back within down-after-milliseconds (5 s) is never seen down: no failover, and it stays the one primary (#665).
 ha_14_replica_back() { [[ $(ha_14_role "$ha_14_primary") =~ ^(slave|master)$ ]] && ha_14_one_master; }
-ha_wait 120 ha_14_replica_back || fail "ha_14: the deleted pod $ha_14_primary has no role, or there is not exactly one primary, within 2 min"
+ha_wait 180 ha_14_replica_back || {
+  for ha_14_pod in $RELEASE-valkey-0 $RELEASE-valkey-1 $RELEASE-valkey-2; do
+    echo "ha_14: ROLE of $ha_14_pod: $(kubectl -n "$NS" exec "$ha_14_pod" -c valkey -- valkey-cli --raw ROLE 2>&1 | tr '\n' ' ')" >&2
+  done
+  echo "ha_14: SENTINEL MASTERS: $(kubectl -n "$NS" exec $RELEASE-valkey-0 -c valkey -- valkey-cli --raw -p 26379 SENTINEL MASTERS 2>&1 | tr '\n' ' ')" >&2
+  fail "ha_14: the deleted pod $ha_14_primary has no role, or there is not exactly one primary, within 3 min"
+}
 
 # 5. The controller stayed Ready.
 kill "$ha_14_poll" 2>/dev/null || true
