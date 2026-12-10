@@ -207,14 +207,17 @@ return 1
 ";
 
 /// Pins an immutable format-2 egress snapshot in Valkey under `:asset:<sha256>` and `:assets`
-/// with `MIMIC_STORE_TTL` (#611). `KEYS[3..]` are the asset keys of the members that `:assets` held
-/// when the caller read it, and `ARGV[6..]` are their digests in the same order: the script drops
-/// those whose key is gone, so that no pin can run between the check and the removal.
-/// `sync_assets` slides both expiries out to `MIMIC_STORE_TTL` on each pass while pinned.
-/// Returns `{0, pinned_at}` when the digest is already pinned, `{1, 0}` when it is new, `{-1, 0}`
-/// at the cap.
+/// with `MIMIC_STORE_TTL` (#611). `KEYS[3]` is `:asset-sources` and `ARGV[6]` the canonical
+/// `source` of an import, empty for a pin (#709). `KEYS[4..]` are the asset keys of the members
+/// that `:assets` held when the caller read it, and `ARGV[7..]` are their digests in the same
+/// order: the script drops those whose key is gone, so that no pin can run between the check and
+/// the removal. An import writes its `source` field and sets the expiry of `:assets` and
+/// `:asset-sources`; a pin removes a field left by an expired import and keeps a persisted
+/// `:assets` persisted. `sync_assets` slides the expiries out to `MIMIC_STORE_TTL` on each pass
+/// while pinned. Returns `{0, pinned_at}` when the digest is already pinned, `{1, 0}` when it is
+/// new, `{-1, 0}` at the cap.
 const PIN_ASSET: &str = r"
-for i = 3, #KEYS do
+for i = 4, #KEYS do
   if redis.call('EXISTS', KEYS[i]) == 0 then
     redis.call('ZREM', KEYS[1], ARGV[i + 3])
   end
@@ -230,8 +233,15 @@ end
 redis.call('SET', KEYS[2], ARGV[4], 'PX', ttl)
 local idx_pttl = redis.call('PTTL', KEYS[1])
 redis.call('ZADD', KEYS[1], ARGV[2], ARGV[3])
-if idx_pttl ~= -1 then
+if ARGV[6] ~= '' then
+  redis.call('HSET', KEYS[3], ARGV[3], ARGV[6])
   redis.call('PEXPIRE', KEYS[1], ttl)
+  redis.call('PEXPIRE', KEYS[3], ttl)
+else
+  redis.call('HDEL', KEYS[3], ARGV[3])
+  if idx_pttl ~= -1 then
+    redis.call('PEXPIRE', KEYS[1], ttl)
+  end
 end
 return {1, 0}
 ";
@@ -241,6 +251,8 @@ return {1, 0}
 /// and the digests after them are members that are not digests. A member whose key is gone is
 /// dropped in the same script that checks it, so that no pin can run between the check and the
 /// removal. `ARGV[1]` is `MIMIC_STORE_TTL` in ms and `ARGV[2]` the pinned digest (empty for none).
+/// `KEYS[n + 2]` is `:asset-sources`: the pass removes each field with no member of `:assets` and
+/// sets its expiry by the rule of `:assets` (#709).
 const SYNC_ASSETS: &str = r"
 local ttl = tonumber(ARGV[1])
 local n = tonumber(ARGV[3])
@@ -261,6 +273,15 @@ for i = n + 4, #ARGV do
 end
 if live or redis.call('PTTL', KEYS[1]) == -1 then
   redis.call('PEXPIRE', KEYS[1], ttl)
+end
+local sources = KEYS[n + 2]
+for _, d in ipairs(redis.call('HKEYS', sources)) do
+  if not redis.call('ZSCORE', KEYS[1], d) then
+    redis.call('HDEL', sources, d)
+  end
+end
+if live or redis.call('PTTL', sources) == -1 then
+  redis.call('PEXPIRE', sources, ttl)
 end
 return 0
 ";
@@ -1163,6 +1184,36 @@ impl Store {
         bytes: &[u8],
         now_ms: u64,
     ) -> Result<PinOutcome, PinError> {
+        self.store_asset(namespace, deployment, digest, bytes, now_ms, None)
+            .await
+    }
+
+    /// The import variant of `pin_asset` (§7.5 step 9): also stores the canonical `source` (#709).
+    pub async fn import_asset(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        digest: &str,
+        bytes: &[u8],
+        now_ms: u64,
+        source: &mimic_core::asset::Source,
+    ) -> Result<PinOutcome, PinError> {
+        // Never an empty text: the script reads it as a pin and stores no field.
+        let source = serde_json::to_string(source).map_err(|_| PinError::Name)?;
+        self.store_asset(namespace, deployment, digest, bytes, now_ms, Some(&source))
+            .await
+    }
+
+    /// Stores `bytes` under `digest`, with the `source` field of an import (`None` for a pin).
+    async fn store_asset(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        digest: &str,
+        bytes: &[u8],
+        now_ms: u64,
+        source: Option<&str>,
+    ) -> Result<PinOutcome, PinError> {
         let k = keys(namespace, deployment).map_err(|_| PinError::Name)?;
         if !valid_asset_digest(digest) {
             return Err(PinError::Name);
@@ -1205,11 +1256,13 @@ impl Store {
         script
             .key(&k.assets)
             .key(k.asset(digest))
+            .key(&k.asset_sources)
             .arg(self.config.max_assets as u64)
             .arg(now_ms)
             .arg(digest)
             .arg(bytes)
-            .arg(ttl_ms);
+            .arg(ttl_ms)
+            .arg(source.unwrap_or(""));
         for m in &members {
             script.key(k.asset(m));
         }
@@ -1228,20 +1281,6 @@ impl Store {
             1 => Ok(PinOutcome::Created),
             _ => Err(PinError::Cap),
         }
-    }
-
-    /// The import variant of `pin_asset` (§7.5 step 9): also stores `source` (#709).
-    pub async fn import_asset(
-        &self,
-        namespace: &str,
-        deployment: &str,
-        digest: &str,
-        bytes: &[u8],
-        now_ms: u64,
-        _source: &mimic_core::asset::Source,
-    ) -> Result<PinOutcome, PinError> {
-        self.pin_asset(namespace, deployment, digest, bytes, now_ms)
-            .await
     }
 
     /// Lists live pinned assets of `<namespace>/<deployment>`, newest first (#611).
@@ -1277,20 +1316,21 @@ impl Store {
         let mut pipe = redis::pipe();
         for (d, _) in &candidates {
             pipe.cmd("STRLEN").arg(k.asset(d));
+            pipe.cmd("HGET").arg(&k.asset_sources).arg(d);
         }
-        let lens: Vec<u64> = match pipe.query_async(&mut conn).await {
-            Ok(l) => l,
+        let found: Vec<(u64, Option<String>)> = match pipe.query_async(&mut conn).await {
+            Ok(f) => f,
             Err(e) => return Err(self.read_failed(e).await),
         };
         Ok(candidates
             .into_iter()
-            .zip(lens)
-            .filter(|(_, len)| *len > 0)
-            .map(|((digest, pinned_at_ms), bytes)| AssetSummary {
+            .zip(found)
+            .filter(|(_, (len, _))| *len > 0)
+            .map(|((digest, pinned_at_ms), (bytes, source))| AssetSummary {
                 digest,
                 pinned_at_ms,
                 bytes,
-                source: None,
+                source,
             })
             .collect())
     }
@@ -1308,17 +1348,20 @@ impl Store {
             .connection()
             .await
             .map_err(|_| ReadError::Unavailable)?;
-        let members: Vec<String> = match redis::cmd("ZRANGE")
+        let (members, sources): (Vec<String>, bool) = match redis::pipe()
+            .cmd("ZRANGE")
             .arg(&k.assets)
             .arg(0)
             .arg(-1)
+            .cmd("EXISTS")
+            .arg(&k.asset_sources)
             .query_async(&mut conn)
             .await
         {
             Ok(m) => m,
             Err(e) => return Err(self.read_failed(e).await),
         };
-        if members.is_empty() {
+        if members.is_empty() && !sources {
             return Ok(());
         }
         #[cfg(test)]
@@ -1339,6 +1382,7 @@ impl Store {
             script.key(k.asset(m));
         }
         script
+            .key(&k.asset_sources)
             .arg(ttl_ms)
             .arg(pinned.unwrap_or(""))
             .arg(valid.len());

@@ -115,17 +115,23 @@ fn gate(store: &Store, namespace: &str, deployment: &str) -> Result<(), Refused>
 }
 
 /// Reads at most `cap` bytes of `body` within the idle and total deadlines. It stops at the
-/// frame that crosses the cap and pulls none after it.
+/// frame that crosses the cap and pulls none after it. `declared` is the `Content-Length` that
+/// passed step 5 (so at most `cap`): the buffer is reserved once from it, and else grows to `cap`
+/// at most.
 pub(crate) async fn read(
     body: Body,
     cap: usize,
-    _declared: Option<usize>,
+    declared: Option<usize>,
     idle: Duration,
     total: Duration,
 ) -> Result<Vec<u8>, Refused> {
     let end = Instant::now() + total;
     let mut frames = body.into_data_stream();
     let mut bytes = Vec::new();
+    // Not `with_capacity`: a failed allocation of up to 1 GiB must not abort the process.
+    if let Some(n) = declared {
+        let _ = bytes.try_reserve_exact(n);
+    }
     loop {
         let deadline = end.min(Instant::now() + idle);
         match tokio::time::timeout_at(deadline, frames.next()).await {
@@ -136,6 +142,11 @@ pub(crate) async fn read(
             Ok(Some(Ok(frame))) => {
                 if bytes.len().saturating_add(frame.len()) > cap {
                     return Err(Refused(StatusCode::PAYLOAD_TOO_LARGE, "too_large"));
+                }
+                let needed = bytes.len() + frame.len();
+                if needed > bytes.capacity() {
+                    let grown = needed.max(bytes.capacity().saturating_mul(2)).min(cap);
+                    let _ = bytes.try_reserve_exact(grown - bytes.len());
                 }
                 bytes.extend_from_slice(&frame);
             }
@@ -180,9 +191,24 @@ fn check(
     Ok(file)
 }
 
-/// Step 9: stores the set of `file` as the asset `file.asset` of the deployment.
-// shortcut: the pin script of #611, which writes no `:asset-sources`; #709 step 5 (AIM-03) puts
-// the import script here, with the `source` of the file.
+/// One ERROR `mock asset import failed` and a `500` with no body, for a failure inside the
+/// controller.
+fn failed(namespace: &str, deployment: &str, digest: &str) -> Response {
+    tracing::error!(
+        namespace,
+        deployment,
+        asset = digest,
+        "mock asset import failed"
+    );
+    transfer(
+        StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        "import",
+        "error",
+    )
+}
+
+/// Step 9: stores the set of `file` as the asset `file.asset` of the deployment, with its
+/// `source`.
 async fn write(
     store: &Store,
     namespace: &str,
@@ -191,12 +217,13 @@ async fn write(
     now_ms: u64,
 ) -> Result<PinOutcome, PinError> {
     store
-        .pin_asset(
+        .import_asset(
             namespace,
             deployment,
             &file.asset,
             file.bytes.as_bytes(),
             now_ms,
+            &file.source,
         )
         .await
 }
@@ -233,21 +260,26 @@ pub(super) async fn import_asset(
     if declared.is_some_and(|len| len > u64::try_from(cap).unwrap_or(u64::MAX)) {
         return refuse(Refused(StatusCode::PAYLOAD_TOO_LARGE, "too_large"));
     }
+    let declared = declared.and_then(|len| usize::try_from(len).ok());
     // Held to the end of the import; a slow body must not hold a render permit.
     let Ok(_permit) = import.permit.clone().try_acquire_owned() else {
         return refuse(Refused(StatusCode::SERVICE_UNAVAILABLE, "busy"));
     };
-    let bytes = match read(body, cap, None, IDLE, total_deadline(cap)).await {
+    let bytes = match read(body, cap, declared, IDLE, total_deadline(cap)).await {
         Ok(bytes) => bytes,
         Err(refusal) => return refuse(refusal),
     };
     let Ok(render) = ui.renders.clone().acquire_owned().await else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        return failed(&namespace, &deployment, &digest);
     };
     let redact = ui.store.rules(&namespace, &deployment).1;
     let (max_egress, expected) = (ui.max_egress, digest.clone());
+    let hook = ui.hook.clone();
     let checked = tokio::task::spawn_blocking(move || {
         let _render = render;
+        if let Some(hook) = hook {
+            hook();
+        }
         check(&bytes, &expected, &redact, cap, max_egress)
     })
     .await;
@@ -268,7 +300,8 @@ pub(super) async fn import_asset(
                 "redaction",
             );
         }
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        // Logged here, not in the closure: the line must reach the subscriber of this task.
+        Err(_) => return failed(&namespace, &deployment, &digest),
     };
     // The read can take minutes: the `MimicWorkload`s may have changed.
     if let Err(refusal) = gate(&ui.store, &namespace, &deployment) {
@@ -288,7 +321,7 @@ pub(super) async fn import_asset(
                 return refuse(Refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable"));
             }
             // The names and the digest passed step 1 and step 7.
-            Err(PinError::Name) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            Err(PinError::Name) => return failed(&namespace, &deployment, &digest),
         };
     let bytes = file.bytes.len();
     tracing::info!(
