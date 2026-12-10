@@ -9,6 +9,10 @@ image:
 
 imagePullSecrets: []
 
+# Name of this environment, for example prod (a DNS-1123 label; MIMIC_ENVIRONMENT). The controller writes it in
+# the source of an exported mock asset file (spec §7.5). Empty: no name, and no variable.
+environment: ""
+
 controller:
   # Two replicas: one pod down leaves the other to answer the webhook (the webhook fails open, HA-01).
   replicas: 2

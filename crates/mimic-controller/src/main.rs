@@ -51,6 +51,8 @@ struct Config {
     load: loadtest::Config,
     /// The `MIMIC_MESH*` and `MIMIC_CLUSTER_NAME` settings (spec §10.2).
     mesh: mesh::MeshConfig,
+    /// `MIMIC_ENVIRONMENT`: the environment named in an exported asset file (spec §10.2).
+    environment: Option<String>,
 }
 
 fn config(env: &Env) -> Result<Config, ConfigError> {
@@ -78,6 +80,7 @@ fn config(env: &Env) -> Result<Config, ConfigError> {
         push,
         load,
         mesh: mesh::MeshConfig::from_env(env)?,
+        environment: ui::environment(env)?,
     })
 }
 
@@ -268,6 +271,7 @@ async fn run(config: Config) -> std::io::Result<()> {
         resources,
         mesh.clone(),
         config.push.max_egress,
+        config.environment.clone(),
     );
     tokio::spawn(
         status::Reconciler::new(
