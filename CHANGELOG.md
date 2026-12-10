@@ -33,6 +33,13 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Features
 
+- **Passthrough connections in mode `mock` go through the mesh (#549).** A connection to a
+  `spec.mock.passthrough` destination that is in the mesh view now gets the mesh policies in `mock`, as in
+  `discovery`: routes, retries, mirrors, the breaker, outlier detection and faults. Cleartext HTTP/1 and `h2c`
+  (PR #720), intercepted TLS, TLS passed through and opaque TCP (PR #729) all take this path. The SNI decides
+  once per connection. A load test in `mock` now also reaches route backends and mirror Services of a
+  passthrough destination, and retries add requests. A connection that is silent for 1 s and a connection to an
+  opaque port keep the byte relay. No new variable, metric or log field.
 - **Resources for the injected `mimic-init` (#477).** The chart value `inject.initResources` (default requests
   `10m` / `16Mi`, limits `100m` / `32Mi`, also set in `values-production.yaml`) reaches the webhook as
   `MIMIC_INJECT_INIT_RESOURCES`, and the webhook sets it on `mimic-init`. Namespaces with a LimitRange or a
