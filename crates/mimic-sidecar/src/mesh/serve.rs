@@ -1553,10 +1553,13 @@ impl Drop for MirrorGate {
 /// its deadline is claimed as sent, and none is claimed after `SIGTERM`. Returns `false` once the
 /// mesh stops: no copy starts then.
 fn claim(sent: &AtomicBool, mesh: &MeshState, ready: bool, deadline: Instant) -> bool {
+    if mesh.stopping() {
+        return false;
+    }
     if ready && Instant::now() < deadline {
         sent.store(true, Ordering::SeqCst);
     }
-    !mesh.stopping()
+    true
 }
 
 /// A copy of a request on its way to a pod of a mirror (spec §7.9 "Mirrors"): one try, in its

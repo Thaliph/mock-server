@@ -577,7 +577,7 @@ would see without mimic, except for the limits listed at the end of this section
   | `route`, `rule` | (M3, #448) mesh-routed requests that a route rule matched (§7.9 "Routing"): the route's `<namespace>/<name>` and the index of the rule in it (0 first); absent otherwise. `backend` is then the backend Service port drawn, absent when none was (a `no-route`, `no-backend` or `invalid-backend` answer) | — |
   | `reason` | (M4, #451) mesh-routed requests the caller's sidecar answered itself: the `x-mimic-error` value it wrote (`breaker-open`, `no-endpoint`, `connect-failed`, `no-route`, from #452 `fault-injected`, …; §7.9); from M5 (#453) inbound requests the admission refused (`overloaded`, `queue-timeout`, §4.1 "Admission contract"); absent otherwise, also for a trusted refusal passed as received. A `breaker-open` or `fault-injected` line has `backend` (and `route`, `rule` when a rule matched) but no `upstream` and no `attempts` | — |
   | `timeout` | (M3, #449) with `result: timeout` only: the route timeout that expired, `request` or `backendRequest` (§7.9 "Routing") | — |
-  | `mirrored` | (M3, #450) `true` when at least one copy of the request was sent to a mirror of the matched rule (§7.9 "Routing", "Mirrors"; result `sent` or `error`), absent otherwise (no mirror, none drawn, every one skipped). It is read when the line is written: a copy still waiting for a body that has not ended then (HTTP/2 full duplex, the request body ending after the response) is not counted, so the field never claims a copy that was not sent | — |
+  | `mirrored` | (M3, #450) `true` when at least one copy of the request was sent to a mirror of the matched rule (§7.9 "Routing", "Mirrors"; result `sent` or `error`), absent otherwise (no mirror, none drawn, every one skipped). It is read when the line is written: a copy still waiting for a body that has not ended then (HTTP/2 full duplex, the request body ending after the response) is not counted. The field is `true` for a copy that is counted just before `SIGTERM` and then not sent: this window is short and exists only at the stop | — |
   | `fault` | (M4, #452) mesh-routed requests a fault of the backend Service's policy was injected into (§7.9 "Fault injection"): `abort` (the line has `status` the configured one and `reason: fault-injected`) or `delay` (the line is otherwise the request's own; `duration_ms` and `head_ms` include the delay; `fault_delay_ms` the delay injected); absent otherwise | — |
   | `tls` | `true` when the exchange was decrypted by interception (§5) | — |
   | `interception` | — | outbound TLS only: the §5 decision other than `intercepted` (an intercepted connection writes exchange lines instead) |
@@ -3888,9 +3888,9 @@ no insignificant whitespace):
       primary's head, connecting, sending, reading the response), at the earliest of **10 s**
       (the `mirror_timeout` field of `MeshConfig`) and the rule's non-zero `requestMs` and
       `backendRequestMs`, all counted from the request head. An expiry is `result="error"`,
-      also while the copy still waits for the primary's head. It is `skipped_body` while the
-      copy still waited for the body. At the expiry the HTTP/1 pod connection is closed and
-      the HTTP/2 stream is reset with `CANCEL`.
+      also while the copy waits for the primary's head. It is `skipped_body` while the copy
+      waits for the body. At the expiry the HTTP/1 pod connection is closed and the HTTP/2
+      stream is reset with `CANCEL`.
       One timer per copy, in the copy's own task: with mirrors a request arms at most 2 timers
       (#449) plus one per copy in flight.
     - **Independence**: the copy runs in its own task and is never awaited; the primary's
@@ -6493,6 +6493,12 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   asset again after the rule is active. Then point `spec.mock.asset` at the new digest and wait for
   `MIMIC_STORE_TTL`, or delete the old `:asset:<sha256>` key (Operations, reset), so that the old
   asset goes away.
+- (#542) **A mirror's copy holds its request body in memory while it waits for the primary's
+  response head.** A copy with a body keeps the bytes (at most `MIMIC_MESH_RETRY_BUFFER` per
+  request, `MIMIC_MESH_RETRY_BUFFER_TOTAL` for the sidecar) until it ends, at most its deadline
+  (§7.9 "Mirrors" "Body", "Deadline"). A slow primary therefore keeps the bytes of its copies
+  charged for as long as it is slow. The slot limits of §7.9 and the two buffer limits bound
+  this memory.
 
 ### 11.2 Failure modes (#614)
 
