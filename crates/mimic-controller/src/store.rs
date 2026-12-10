@@ -982,6 +982,11 @@ impl Store {
             .is_some_and(|w| !w.is_synced() || w.effective(namespace, deployment).mock)
     }
 
+    /// Whether the `MimicWorkload` cache has listed. False without a cache: fail closed (#727).
+    pub fn workloads_synced(&self) -> bool {
+        self.workloads.get().is_some_and(|w| w.is_synced())
+    }
+
     /// The `spec.discovery.redact` names of the deployment (§7), and a deterministic SHA-256
     /// hex digest of them and of the built-in rules (the version of this build).
     pub(crate) fn rules(&self, namespace: &str, deployment: &str) -> (String, Vec<String>) {

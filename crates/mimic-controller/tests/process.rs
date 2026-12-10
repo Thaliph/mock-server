@@ -1457,6 +1457,13 @@ fn exported_source(environment: Option<&str>) -> serde_json::Value {
         v["message"] == "read api listening"
     });
     let addr: SocketAddr = line["addr"].as_str().unwrap().parse().unwrap();
+    // Ready: the `MimicWorkload` cache has listed, so the export is not refused (#727).
+    wait_status(
+        controller.admin_addr(),
+        "/readyz",
+        200,
+        Duration::from_secs(15),
+    );
     let (status, body) = http_get(addr, &format!("/v1/workloads/{ns}/pay/assets/{digest}"));
     assert_eq!(status, 200);
     serde_json::from_str::<serde_json::Value>(&body).unwrap()["source"].clone()

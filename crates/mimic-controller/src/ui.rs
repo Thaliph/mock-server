@@ -951,7 +951,8 @@ async fn list_assets(
 
 /// What the blocking part of an export found.
 enum Checked {
-    Ready(Vec<u8>),
+    /// The asset file, and the length of its set.
+    Ready(Vec<u8>, usize),
     Unreadable,
     Changed(&'static str),
 }
@@ -986,7 +987,22 @@ async fn export(
         ReadError::Unavailable => refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         _ => refused(StatusCode::INTERNAL_SERVER_ERROR, "unreadable"),
     };
-    // The permit covers the reads and the check, as for a render.
+    // Before the cache has listed, the redaction names of the deployment are unknown (#727).
+    if !ui.store.workloads_synced() {
+        tracing::warn!(
+            namespace,
+            deployment,
+            asset = digest,
+            reason = "not_synced",
+            "mock asset export refused"
+        );
+        let body = Json(json!({ "error": "not_synced" }));
+        return (
+            (StatusCode::SERVICE_UNAVAILABLE, body).into_response(),
+            "not_synced",
+        );
+    }
+    // The permit covers the reads, the check and the file body, as for a render.
     let Ok(permit) = ui.renders.clone().acquire_owned().await else {
         return refused(StatusCode::INTERNAL_SERVER_ERROR, "unreadable");
     };
@@ -1007,6 +1023,12 @@ async fn export(
     let redact_names = ui.store.rules(namespace, deployment).1;
     let hook = ui.hook.clone();
     let expected = digest.to_string();
+    let source = Source {
+        deployment: deployment.to_string(),
+        environment: ui.environment.clone(),
+        namespace: namespace.to_string(),
+        pinned_at: utc_millis(pinned_at_ms),
+    };
     let checked = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         if let Some(hook) = hook {
@@ -1024,12 +1046,12 @@ async fn export(
         let redactor = Redactor::new(redact_names.iter().map(String::as_str));
         match set.redaction_change(&redactor) {
             Some(change) => Checked::Changed(change.class()),
-            None => Checked::Ready(stored),
+            None => Checked::Ready(AssetFile::to_json(&stored, &source), stored.len()),
         }
     })
     .await;
-    let stored = match checked {
-        Ok(Checked::Ready(stored)) => stored,
+    let (body, set_len) = match checked {
+        Ok(Checked::Ready(body, set_len)) => (body, set_len),
         Ok(Checked::Unreadable) => {
             tracing::error!(
                 namespace,
@@ -1054,21 +1076,22 @@ async fn export(
                 "redaction",
             );
         }
-        Err(_) => return refused(StatusCode::INTERNAL_SERVER_ERROR, "unreadable"),
+        Err(_) => {
+            tracing::error!(
+                namespace,
+                deployment,
+                asset = digest,
+                "mock asset export failed"
+            );
+            return refused(StatusCode::INTERNAL_SERVER_ERROR, "unreadable");
+        }
     };
-    let source = Source {
-        deployment: deployment.to_string(),
-        environment: ui.environment.clone(),
-        namespace: namespace.to_string(),
-        pinned_at: utc_millis(pinned_at_ms),
-    };
-    let body = AssetFile::to_json(&stored, &source);
     if method == Method::GET {
         tracing::info!(
             namespace,
             deployment,
             asset = digest,
-            bytes = stored.len(),
+            bytes = set_len,
             "mock asset exported"
         );
     }

@@ -261,8 +261,10 @@ async fn aex_03_valkey_stopped_is_a_503() {
     let store = store_with_cap("redis://127.0.0.1:1", 8);
     store.set_workloads(synced());
     let app = app(&store);
-    let (status, _, _) = export(&app, Method::GET, "shop", &"a".repeat(64)).await;
+    let (status, _, body) = export(&app, Method::GET, "shop", &"a".repeat(64)).await;
     assert_eq!(status, 503);
+    // Not the refusal of an unsynced cache.
+    assert!(body.is_empty());
 }
 
 #[tokio::test]
@@ -383,7 +385,9 @@ async fn aex_03_the_transfers_counter_counts_each_answer_by_result() {
         .await
         .unwrap();
     export(&app, Method::GET, &ns, &digest).await;
-    let dead = app_env(&store_with_cap("redis://127.0.0.1:1", 8), ui, None);
+    let down = store_with_cap("redis://127.0.0.1:1", 8);
+    down.set_workloads(synced());
+    let dead = app_env(&down, ui, None);
     export(&dead, Method::GET, &ns, &digest).await;
     let text = metrics.encode();
     let count = |result: &str| {
