@@ -387,3 +387,37 @@ async fn aim_04_sync_assets_without_members_removes_every_field() {
     let sources: i64 = cmd(&mut c, &["EXISTS", &k.asset_sources]).await;
     assert_eq!(sources, 0);
 }
+
+#[tokio::test]
+async fn map_02_the_stale_check_of_a_pin_removes_only_the_dead_member() {
+    let mut cfg = config(Duration::from_secs(3600));
+    cfg.max_assets = 2;
+    let (store, _) = replica(None, cfg);
+    let (d1, b1) = sample_set_bytes("one");
+    let (d2, b2) = sample_set_bytes("two");
+    let (d3, b3) = sample_set_bytes("three");
+    for (dead, live) in [(&d1, &d2), (&d2, &d1)] {
+        let (ns, dep) = (unique("map02d"), "pay");
+        let k = keys(&ns, dep).expect("valid keys");
+        for (d, b) in [(&d1, &b1), (&d2, &b2)] {
+            assert_eq!(
+                store.pin_asset(&ns, dep, d, b, 1000).await,
+                Ok(PinOutcome::Created)
+            );
+        }
+        let mut c = conn(None).await;
+        let _: i64 = cmd(&mut c, &["DEL", &k.asset(dead)]).await;
+
+        assert_eq!(
+            store.pin_asset(&ns, dep, &d3, &b3, 2000).await,
+            Ok(PinOutcome::Created),
+            "dead {dead}"
+        );
+        let members: BTreeSet<String> = cmd(&mut c, &["ZRANGE", &k.assets, "0", "-1"]).await;
+        assert_eq!(
+            members,
+            BTreeSet::from([live.clone(), d3.clone()]),
+            "dead {dead}"
+        );
+    }
+}

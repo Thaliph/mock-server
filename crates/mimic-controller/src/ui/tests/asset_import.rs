@@ -970,7 +970,7 @@ async fn aim_04_the_list_shows_origin_and_source() {
         201
     );
     let mut pinned = Vec::new();
-    for tag in ["b", "c", "d"] {
+    for tag in ["b", "c", "d", "e"] {
         let bytes = format!("{{\"{tag}\":1}}");
         let digest = sha256_hex(bytes.as_bytes());
         store
@@ -979,7 +979,7 @@ async fn aim_04_the_list_shows_origin_and_source() {
             .expect("pinned");
         pinned.push(digest);
     }
-    let [b, c, d] = <[String; 3]>::try_from(pinned).unwrap();
+    let [b, c, d, e] = <[String; 4]>::try_from(pinned).unwrap();
     let long = serde_json::to_string(&Source {
         deployment: "d".repeat(440),
         ..prod_source("2026-12-09T10:00:00.000Z")
@@ -993,6 +993,8 @@ async fn aim_04_the_list_shows_origin_and_source() {
         .arg("not json")
         .arg(&d)
         .arg(&long)
+        .arg(&e)
+        .arg(&b"\xff\xfe"[..])
         .query_async(&mut connection().await)
         .await
         .unwrap();
@@ -1009,11 +1011,12 @@ async fn aim_04_the_list_shows_origin_and_source() {
         })
     );
     assert_eq!(list[&b]["origin"], "pinned");
-    for digest in [&b, &c, &d] {
+    for digest in [&b, &c, &d, &e] {
         assert!(list[digest].get("source").is_none(), "{digest}");
     }
-    assert_eq!(list[&c]["origin"], "imported");
-    assert_eq!(list[&d]["origin"], "imported");
+    for digest in [&c, &d, &e] {
+        assert_eq!(list[digest]["origin"], "imported", "{digest}");
+    }
 }
 
 #[tokio::test]
@@ -1121,4 +1124,47 @@ async fn aim_02_the_body_buffer_is_reserved_from_content_length() {
         .expect("the body is read");
     assert_eq!(bytes.len(), 120_000);
     assert!(bytes.capacity() <= 131_072, "{}", bytes.capacity());
+}
+
+#[tokio::test]
+async fn aim_02_a_failed_buffer_reservation_is_507_and_frees_the_permit() {
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
+    let store = store_with_cap(&valkey_url(), 8);
+    let ns = unique("aim02m");
+    store.set_workloads(gate(&ns, &[Some(true)], &[]));
+    // The largest cap: a `Content-Length` above `isize::MAX` passes step 5, and no allocator
+    // can reserve it.
+    let (app, metrics) = import_app(&store, true, usize::MAX);
+    let (digest, file) = exported(false);
+    let huge = (usize::MAX / 2 + 1).to_string();
+
+    let (body, read) = counted(vec![file.clone()]);
+    let answer = put(
+        &app,
+        &path(&ns, &digest),
+        &[JSON, ("content-length", huge.as_str())],
+        body,
+    )
+    .await;
+    assert_eq!(answer.status, 507);
+    assert!(answer.body.is_empty());
+    assert_eq!(read.load(Ordering::SeqCst), 0);
+    assert_eq!(warns(&capture, &ns), ["limit"]);
+    assert_eq!(transfers(&metrics, "import", "limit"), 1);
+    assert!(keys_of(&ns).await.is_empty());
+
+    // The permit is free again, and the process still runs.
+    let answer = put(&app, &path(&ns, &digest), &[JSON], Body::from(file)).await;
+    assert_eq!(answer.status, 201);
+}
+
+#[tokio::test]
+async fn aim_02_read_refuses_a_reservation_that_fails() {
+    let total = total_deadline(CAP);
+    let (body, _) = counted(vec![vec![b' '; 16]]);
+    let refused =
+        crate::ui::asset_import::read(body, usize::MAX, Some(usize::MAX / 2 + 1), IDLE, total)
+            .await
+            .expect_err("no allocator reserves more than isize::MAX bytes");
+    assert_eq!(format!("{refused:?}"), "Refused(507, \"limit\")");
 }

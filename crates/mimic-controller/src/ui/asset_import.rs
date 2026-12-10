@@ -114,10 +114,18 @@ fn gate(store: &Store, namespace: &str, deployment: &str) -> Result<(), Refused>
     Ok(())
 }
 
+/// Makes room for `total` bytes in `bytes` with a fallible allocation: a failure is a `507`, never
+/// an abort of the process (spec §7.5 step 6).
+fn reserve(bytes: &mut Vec<u8>, total: usize) -> Result<(), Refused> {
+    bytes
+        .try_reserve_exact(total.saturating_sub(bytes.len()))
+        .map_err(|_| Refused(StatusCode::INSUFFICIENT_STORAGE, "limit"))
+}
+
 /// Reads at most `cap` bytes of `body` within the idle and total deadlines. It stops at the
 /// frame that crosses the cap and pulls none after it. `declared` is the `Content-Length` that
 /// passed step 5 (so at most `cap`): the buffer is reserved once from it, and else grows to `cap`
-/// at most.
+/// at most. Each growth is reserved before the copy, so the copy does not allocate.
 pub(crate) async fn read(
     body: Body,
     cap: usize,
@@ -128,9 +136,8 @@ pub(crate) async fn read(
     let end = Instant::now() + total;
     let mut frames = body.into_data_stream();
     let mut bytes = Vec::new();
-    // Not `with_capacity`: a failed allocation of up to 1 GiB must not abort the process.
     if let Some(n) = declared {
-        let _ = bytes.try_reserve_exact(n);
+        reserve(&mut bytes, n)?;
     }
     loop {
         let deadline = end.min(Instant::now() + idle);
@@ -146,7 +153,7 @@ pub(crate) async fn read(
                 let needed = bytes.len() + frame.len();
                 if needed > bytes.capacity() {
                     let grown = needed.max(bytes.capacity().saturating_mul(2)).min(cap);
-                    let _ = bytes.try_reserve_exact(grown - bytes.len());
+                    reserve(&mut bytes, grown)?;
                 }
                 bytes.extend_from_slice(&frame);
             }

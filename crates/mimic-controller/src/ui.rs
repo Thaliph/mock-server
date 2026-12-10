@@ -975,7 +975,7 @@ async fn list_assets(
             let source = item
                 .source
                 .filter(|s| s.len() <= SOURCE_MAX)
-                .and_then(|s| serde_json::from_str::<Source>(&s).ok())
+                .and_then(|s| serde_json::from_slice::<Source>(&s).ok())
                 .and_then(|s| serde_json::to_value(s).ok());
             if let Some(source) = source {
                 entry["source"] = source;

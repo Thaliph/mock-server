@@ -506,8 +506,9 @@ pub struct AssetSummary {
     pub digest: String,
     pub pinned_at_ms: u64,
     pub bytes: u64,
-    /// The raw `:asset-sources` field of the digest; `None` when there is no field.
-    pub source: Option<String>,
+    /// The raw `:asset-sources` field of the digest, as bytes (it may not be UTF-8); `None` when
+    /// there is no field.
+    pub source: Option<Vec<u8>>,
 }
 
 type Labels = Vec<(String, String)>;
@@ -1318,7 +1319,7 @@ impl Store {
             pipe.cmd("STRLEN").arg(k.asset(d));
             pipe.cmd("HGET").arg(&k.asset_sources).arg(d);
         }
-        let found: Vec<(u64, Option<String>)> = match pipe.query_async(&mut conn).await {
+        let found: Vec<(u64, Option<Vec<u8>>)> = match pipe.query_async(&mut conn).await {
             Ok(f) => f,
             Err(e) => return Err(self.read_failed(e).await),
         };
