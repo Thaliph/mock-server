@@ -25,6 +25,13 @@ pub(super) fn store_with_cap(url: &str, max_assets: usize) -> Arc<Store> {
     )
 }
 
+/// A store whose `MimicWorkload` cache has listed (no workload), as in a running controller.
+fn synced_store(url: &str, max_assets: usize) -> Arc<Store> {
+    let store = store_with_cap(url, max_assets);
+    store.set_workloads(Arc::new(WorkloadCache::synced_with(&[])));
+    store
+}
+
 fn app_with(store: &Arc<Store>, max_egress: usize) -> Router {
     router_full(
         store.clone(),
@@ -111,7 +118,7 @@ pub(super) fn outbound_push(pod: &str, seq: u64, path: &str, secret_header: Opti
 #[tokio::test]
 async fn map_02_post_and_get_assets_pin_list_cap_reredact_and_csrf() {
     let store = store_with_cap(&valkey_url(), 2);
-    let workloads = Arc::new(WorkloadCache::new());
+    let workloads = Arc::new(WorkloadCache::synced_with(&[]));
     store.set_workloads(workloads.clone());
     let app = app_with(&store, 1 << 20);
     let ns = unique("map02u");
@@ -334,7 +341,7 @@ async fn map_02_post_and_get_assets_pin_list_cap_reredact_and_csrf() {
 async fn map_02_post_assets_acquires_render_slot_before_read_and_serialization() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    let store = store_with_cap(&valkey_url(), 8);
+    let store = synced_store(&valkey_url(), 8);
     let ns = unique("map02sem");
     store
         .push(&ns, "pay", outbound_push("pay-1", 1, "/v1/items", None))
@@ -415,7 +422,7 @@ async fn map_02_post_assets_acquires_render_slot_before_read_and_serialization()
 
 #[tokio::test]
 async fn map_02_post_on_an_already_pinned_asset_returns_the_stored_pin_time() {
-    let store = store_with_cap(&valkey_url(), 2);
+    let store = synced_store(&valkey_url(), 2);
     let app = app_with(&store, 1 << 20);
     let ns = unique("map02t");
     store
@@ -463,7 +470,7 @@ async fn map_02_post_on_an_already_pinned_asset_returns_the_stored_pin_time() {
 #[tokio::test]
 async fn map_02_post_assets_writes_one_info_audit_line_per_pin() {
     let (capture, _guard) = crate::webhook::tests::capture_logs();
-    let store = store_with_cap(&valkey_url(), 2);
+    let store = synced_store(&valkey_url(), 2);
     let app = app_with(&store, 1 << 20);
     let ns = unique("map02a");
     store
@@ -507,7 +514,7 @@ async fn map_02_post_assets_writes_one_info_audit_line_per_pin() {
 #[tokio::test]
 async fn map_02_post_assets_with_an_unreadable_outbound_is_a_500_with_one_error_line() {
     let (capture, _guard) = crate::webhook::tests::capture_logs();
-    let store = store_with_cap(&valkey_url(), 2);
+    let store = synced_store(&valkey_url(), 2);
     let app = app_with(&store, 1 << 20);
     let ns = unique("map02u");
     store
@@ -543,4 +550,71 @@ async fn map_02_post_assets_with_an_unreadable_outbound_is_a_500_with_one_error_
     assert_eq!(errors[0]["key"], "outbound");
     assert_eq!(errors[0]["deployment"], "pay");
     assert!(store.list_assets(&ns, "pay").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn map_02_an_unsynced_cache_refuses_the_pin_with_503() {
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
+    let store = store_with_cap(&valkey_url(), 2);
+    let workloads = Arc::new(WorkloadCache::new());
+    store.set_workloads(workloads.clone());
+    let app = app_with(&store, 1 << 20);
+    let ns = unique("map02n");
+    store
+        .push(
+            &ns,
+            "pay",
+            outbound_push("pay-1", 1, "/v1/items", Some("CANARY-PIN-TENANT")),
+        )
+        .await
+        .expect("outbound pushed");
+    workloads.apply(&ns, "w1", "pay", vec![], vec!["x-pin-tenant".to_string()]);
+    assert!(!workloads.is_synced());
+    let route = format!("/v1/workloads/{ns}/pay/assets");
+    let pin = || {
+        send(
+            &app,
+            Method::POST,
+            &route,
+            &[("content-type", "application/json")],
+            Vec::new(),
+        )
+    };
+    let (status, _, body) = pin().await;
+    assert_eq!(status, 503);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        serde_json::json!({"error": "not_synced"})
+    );
+    let raw = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let lines = |message: &str| -> Vec<Value> {
+        raw.lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|l| l["message"] == message && l["namespace"] == ns.as_str())
+            .collect()
+    };
+    let warns = lines("mock asset pin refused");
+    assert_eq!(warns.len(), 1, "{warns:#?}");
+    assert_eq!(warns[0]["level"], "WARN");
+    assert_eq!(warns[0]["deployment"], "pay");
+    assert_eq!(warns[0]["reason"], "not_synced");
+    assert!(lines("mock asset pinned").is_empty());
+    // No pin was written.
+    let k = keys(&ns, "pay").expect("valid keys");
+    let count: i64 = redis::cmd("ZCARD")
+        .arg(&k.assets)
+        .query_async(&mut connection().await)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    // Once the cache has listed, the same pin works, with the name redacted.
+    workloads.replace([(
+        ns.clone(),
+        "w1".to_string(),
+        "pay".to_string(),
+        vec![],
+        vec!["x-pin-tenant".to_string()],
+    )]);
+    let (status, _, _) = pin().await;
+    assert_eq!(status, 201);
 }
