@@ -215,7 +215,7 @@ the caller's sidecar ([Mesh](Mesh#mirroring)); a copy is best effort and each re
   or did not answer within 10 s (or the rule's `timeouts`). Over intercepted TLS the mirror pods must present a
   certificate valid for the name the app sent. A copy is never retried.
 - no series at all: the mirror was never drawn (`percent: 0`), the request was not routed to a backend (`no-route`,
-  `Upgrade`, `CONNECT`, L4, mode `mock`, stale view), or the route is not in the view (`kubectl describe httproute`:
+  `Upgrade`, `CONNECT`, L4, mode `mock` except a passthrough destination, stale view), or the route is not in the view (`kubectl describe httproute`:
   `RefNotPermitted` for a mirror in another namespace without a `ReferenceGrant`).
 
 The app's own answer never depends on the mirror, and the mirror's answer is discarded: a `500` from the mirror

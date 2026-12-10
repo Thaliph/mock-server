@@ -8,7 +8,8 @@ delays for resilience tests) and, on the inbound side, an **admission contract**
 milestones (see [What is coming](#what-is-coming)).
 It works the same in modes `none` and `discovery` (see [Concepts](Concepts)); in `mock` the mock
 answers, and nothing is sent to a pod except the connections to a `spec.mock.passthrough` destination, which go
-through the mesh as in `discovery` (see [Passthrough in mock](#passthrough-destinations-in-mock)). It is on by default and has its own kill switches (below).
+through the mesh as in `discovery` (see [Passthrough in mock](#passthrough-destinations-in-mock)).
+It is on by default and has its own kill switches (below).
 
 ## What it does today
 
@@ -31,13 +32,15 @@ For an in-scope call the sidecar waits up to 50 ms for the client's first bytes,
 
 In mode `mock`, the sidecar still sends a connection to a `spec.mock.passthrough` destination through the mesh
 when the destination is in a fresh view with the mesh on. Routes, weighted backends, timeouts, retries, the
-breaker, outlier detection, mirrors and faults apply, as in `discovery`. This holds for cleartext HTTP/1, `h2c`,
-intercepted TLS, TLS passed through and opaque TCP. The SNI (or, without SNI, the destination IP) decides once per
-connection. A connection that does not match passthrough is answered by the mock and never reaches a pod.
+breaker, outlier detection, mirrors and faults apply, as in `discovery`.
+This holds for cleartext HTTP/1, `h2c`, intercepted TLS, TLS passed through and opaque TCP. The sidecar decides once per connection. For TLS, the SNI
+decides (without SNI, the destination IP). For cleartext HTTP, the authority of the first request decides, or the
+destination IP. A connection that does not match passthrough is answered by the mock and never reaches a pod.
 
 A load test in `mock` therefore also reaches the route backends and the mirror Services of a passthrough
-destination. Retries add requests. A connection that sends no byte for 1 s, a connection to an opaque port, a
-destination outside the view, a stale view and `MIMIC_MESH=off` keep the byte relay to the original destination.
+destination. Retries add requests. These cases keep the byte relay to the original destination: a connection
+that sends no byte for 1 s, a connection to an opaque port, a destination outside the view, a stale view and
+`MIMIC_MESH=off`.
 
 **Choosing a pod**: power of two choices, least request. Two distinct endpoints are drawn at random
 and the one with the lower `(in_flight + 1) / weight` is taken; `in_flight` counts the requests of
@@ -478,7 +481,8 @@ query matches, then the oldest route, then the first rule written. The backend i
 request, and the request goes to a pod of that backend with **that backend's** retry policy and budget: retries
 and the fallback never leave the backend. `RequestHeaderModifier` is applied once, before the first try, and
 `ResponseHeaderModifier` to the final response head from the pod. Upgrade and `CONNECT` requests and L4
-connections are not routed, a stale view or mode `mock` routes nothing.
+connections are not routed, a stale view routes nothing, and mode `mock` routes nothing except a connection to a passthrough destination
+([Passthrough destinations in mock](#passthrough-destinations-in-mock)).
 
 **When nothing matches.** A port that has routes answers a request that no rule matches `404` with
 `x-mimic-error: no-route` (nothing is sent to a pod; the answer is not recorded by discovery). This is the
@@ -564,7 +568,7 @@ rules:
 - **A timeout is never retried** and asks nothing of the retry budget ([Retries](#retries)). The pod is not
   avoided either.
 - `0s` turns a timeout off, same as leaving it out. **There is no default timeout**: a request that no rule
-  routes (no route, a stale view, mode `mock`, `Upgrade`, `CONNECT`, L4) has none.
+  routes (no route, a stale view, mode `mock` except a passthrough destination, `Upgrade`, `CONNECT`, L4) has none.
 - Nothing in the request sets or extends a timeout: `grpc-timeout`, `x-envoy-upstream-rq-timeout-ms` and
   `x-mimic-*` fields are never read.
 - The expiry is in the access line (`result: timeout` and `timeout`, [Access logs](Access-logs)) and in
@@ -628,7 +632,8 @@ sent or failed ([Access logs](Access-logs)). Copies write no log line of their o
 records them.
 
 **Not mirrored**: a request that no rule matched, an answer `no-route`, `no-backend` or `invalid-backend`, a
-stale view, mode `mock`, an `Upgrade` or `CONNECT`, L4 connections.
+stale view, mode `mock` (except a passthrough destination, which is mirrored as in `discovery`), an `Upgrade` or
+`CONNECT`, L4 connections.
 
 > **Warning: copies carry the caller's credentials.** A copy is the request the backend sees: its
 > `Authorization` and `Cookie` fields, tokens in the query and the body go **unredacted** to the pods of the

@@ -687,9 +687,9 @@ Accepted limits of the proxy:
   9. A client that sends nothing for 50 ms after it connects (§7.9), or whose first request head
      is not whole within the first 16 KiB read, stays on the byte relay for
      the life of that connection: its requests are never balanced. So "balanced per request"
-     holds for clients that send their first request at once, not for every client. In `mock`, a
-     passthrough connection stays on the byte relay for silence only when it sends no byte for
-     1 s (§7.9, "Passthrough connections in `mock`").
+     holds for clients that send their first request at once, not for every client. In `mock`,
+     the silence limit is 1 s, not 50 ms. A passthrough connection stays on the byte relay for
+     silence only when it sends no byte for 1 s (§7.9, "Passthrough connections in `mock`").
   The mesh adds answers of its own: `503` `x-mimic-error: no-endpoint` (the Service port has
   no endpoint) and `503` `x-mimic-error: connect-failed`, `502` `x-mimic-error:
   invalid-response`, from #448 `404` `no-route` and `500` `no-backend` and `invalid-backend`,
@@ -816,8 +816,9 @@ client or the destination sees, the connection is **passed through** untouched i
   picks `h2` when offered, else `http/1.1`), and a connection that the table above would pass
   through before any upstream handshake (`unsupported`, `excluded`, a remembered destination,
   `no_ca`) is closed instead, without any byte towards the destination (the real destination
-  is never called, §3), unless its SNI matches `MIMIC_MOCK_PASSTHROUGH`, or its destination IP
-  matches an IP entry when the ClientHello has no SNI (§8), in which case it is handled as in discovery. The decisions
+  is never called, §3), unless its SNI matches `MIMIC_MOCK_PASSTHROUGH`, or its destination
+  IP matches an IP entry when the ClientHello has no SNI (§8). In that case it is handled as in
+  discovery. The decisions
   that need the destination (`upstream_untrusted`, `client_cert_requested`) cannot arise in
   mock; `client_rejected` closes the connection as in discovery (and remembers the
   destination). Every close by mock counts `mimic_tls_connections_total` under its decision
