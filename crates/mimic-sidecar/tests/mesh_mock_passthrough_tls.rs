@@ -259,16 +259,9 @@ async fn msh_90_intercepted_tls_accepted_in_discovery_keeps_the_sni_decision_aft
         .await;
     assert_eq!(users.requests(), before, "no pod receives a byte of it");
     assert_eq!(users.cluster.counts.accepted(), 0, "the fake ClusterIP");
-    // A connection accepted in `discovery` adds to no decision.
-    assert!(
-        !users
-            .rig
-            .metrics
-            .encode()
-            .contains("mimic_mock_connections_total{"),
-        "{}",
-        users.rig.metrics.encode()
-    );
+    // A connection accepted in `discovery` is not counted `passthrough`. (The one that the mock
+    // answers after the switch counts `mocked`, as MCK-16 does for a switched connection.)
+    assert_eq!(users.passthrough(), 0);
 }
 
 /// The last arrival of a request at a pod.
