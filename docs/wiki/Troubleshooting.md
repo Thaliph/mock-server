@@ -197,8 +197,8 @@ can follow.
   `match` sees the request as the app sent it, before the route's `RequestHeaderModifier`.
 - The call is never faulted: a caller without a sidecar or with the mesh off, mode `mock` (the mock answers), a stale
   view, `Upgrade`, `CONNECT`, an L4 connection (opaque TCP, TLS passed through), inbound traffic, a mirror copy, or a
-  connection to a `spec.mock.passthrough` destination accepted while in `mock` (byte relay, #549: run the test in
-  `discovery`).
+  passthrough connection on the byte relay (silent for 1 s, or to an opaque port). A connection to a
+  `spec.mock.passthrough` destination is faulted in `mock` as in `discovery` (#549).
 - `percent` is drawn per request by each caller sidecar: at low traffic a small percentage may not show yet.
 
 **Mirrored requests do not arrive, or not all of them.** Look at `mimic_mesh_mirrored_total{backend,result}` of

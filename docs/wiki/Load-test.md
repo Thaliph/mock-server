@@ -299,7 +299,7 @@ A run over a limit fails with `Busy`, `NamespaceBusy`, `ClusterBusy`, `StoreFull
 
 Accepted limits: requests in flight when the deployment leaves mock can still reach real
 destinations (at most the concurrency); the application's real datastores and `spec.mock.passthrough`
-destinations are loaded too; load and credentials cross the network in cleartext; a secret that redaction
+destinations are loaded too, and so are their route backends and mirror Services when the mesh routes them (retries add requests, [Mesh](Mesh#passthrough-destinations-in-mock)); load and credentials cross the network in cleartext; a secret that redaction
 misses is replayed, so add `spec.discovery.redact`; the namespace is the trust domain of a run. See
 [Security](Security#accepted-limits).
 

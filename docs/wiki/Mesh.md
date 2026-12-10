@@ -7,7 +7,8 @@ header modifiers, timeouts, mirrors), **outlier detection**, a **circuit breaker
 delays for resilience tests) and, on the inbound side, an **admission contract** per pod; the rest comes in later
 milestones (see [What is coming](#what-is-coming)).
 It works the same in modes `none` and `discovery` (see [Concepts](Concepts)); in `mock` the mock
-answers and nothing is sent to a pod. It is on by default and has its own kill switches (below).
+answers, and nothing is sent to a pod except the connections to a `spec.mock.passthrough` destination, which go
+through the mesh as in `discovery` (see [Passthrough in mock](#passthrough-destinations-in-mock)). It is on by default and has its own kill switches (below).
 
 ## What it does today
 
@@ -24,7 +25,19 @@ For an in-scope call the sidecar waits up to 50 ms for the client's first bytes,
 | HTTP/1 request head (not `Upgrade`, not `CONNECT`) or the HTTP/2 preface (`h2c`) | **Per request**: each request goes to a pod, over a pooled connection to `<pod IP>:<target port>`. |
 | TLS that mimic intercepts ([TLS interception](TLS-interception)) | Decrypted, balanced per request, then **re-originated over TLS** to the pod. SNI is the one the app sent (none: `<name>.<namespace>.svc`) and the pod's certificate is verified against that name, never the pod IP. Hostname verification cannot be turned off, and a pod is never spoken to in cleartext. A route that sends such a request to another Service still verifies against the name the app sent, so the other Service's pods fail verification and the call is answered `503` (fails closed): route intercepted-TLS traffic only to Services whose certificates also cover the parent's name. |
 | Anything else client-first (binary protocols, TLS that is not intercepted) | **L4, per connection**: one pod is chosen, the bytes are relayed untouched. |
-| Silence for 50 ms, a first request with `Upgrade` or `CONNECT`, an opaque port, mode `mock` | The plain byte relay to the original destination, as without the mesh. |
+| Silence for 50 ms (in mode `mock`: silence for 1 s), a first request with `Upgrade` or `CONNECT`, an opaque port | The plain byte relay to the original destination, as without the mesh. |
+
+### Passthrough destinations in mock
+
+In mode `mock`, the sidecar still sends a connection to a `spec.mock.passthrough` destination through the mesh
+when the destination is in a fresh view with the mesh on. Routes, weighted backends, timeouts, retries, the
+breaker, outlier detection, mirrors and faults apply, as in `discovery`. This holds for cleartext HTTP/1, `h2c`,
+intercepted TLS, TLS passed through and opaque TCP. The SNI (or, without SNI, the destination IP) decides once per
+connection. A connection that does not match passthrough is answered by the mock and never reaches a pod.
+
+A load test in `mock` therefore also reaches the route backends and the mirror Services of a passthrough
+destination. Retries add requests. A connection that sends no byte for 1 s, a connection to an opaque port, a
+destination outside the view, a stale view and `MIMIC_MESH=off` keep the byte relay to the original destination.
 
 **Choosing a pod**: power of two choices, least request. Two distinct endpoints are drawn at random
 and the one with the lower `(in_flight + 1) / weight` is taken; `in_flight` counts the requests of
@@ -735,9 +748,9 @@ field ([Retries](#retries)).
 **Never faulted**: callers without a sidecar or with the mesh off, calls the mock answers (mode `mock`),
 destinations outside the view, a stale view or a view of `"mesh": false`, `Upgrade` and `CONNECT` requests,
 L4-balanced connections (opaque TCP, TLS passed through: there is no request to answer), inbound traffic and mirror
-copies. A connection to a `spec.mock.passthrough` destination that was accepted in `none` or `discovery` stays
-mesh-routed after a switch to `mock`, and its requests are faulted; a passthrough connection accepted while in
-`mock` takes the byte relay and is not (#549): test faults on a passthrough destination in `discovery`. Every
+copies. A connection to a `spec.mock.passthrough` destination is mesh-routed in `mock` too, whether it was
+accepted before or after the switch (#549), so its requests are faulted as in `discovery`. A passthrough
+connection that is silent for 1 s, or that goes to an opaque port, keeps the byte relay and is not faulted. Every
 mesh-routed request is faulted the same way over cleartext HTTP/1, `h2c` and intercepted TLS.
 
 **What you see.** `mimic_mesh_faults_total{service,kind}` in the caller's sidecar counts each injection once
@@ -1090,8 +1103,8 @@ INFO line `admission contract changed` are in [Monitoring](Monitoring#admission-
 - **An HTTP/1 app leaving a delayed request with a body is seen only when the delay ends**: its slot and its timer
   are held until then, at most 60 s. HTTP/2 streams and HTTP/1 requests without a body are released at once.
 - **Faults are drawn per caller sidecar**: `percent` is a share in expectation, not an exact count per window.
-  Callers without a sidecar, mocked calls, L4 connections, `Upgrade`, `CONNECT`, inbound traffic and a passthrough
-  connection accepted in mode `mock` (#549) are never faulted.
+  Callers without a sidecar, mocked calls, L4 connections, `Upgrade`, `CONNECT` and inbound traffic are never
+  faulted.
 - **The admission contract is per pod and does not tell callers apart.** The workload's capacity is
   `replicas × contract`, nothing is shared between pods, and one caller (or anyone who can reach the pod IP) can take
   every slot and token, so the other callers are refused too. It protects the app from overload; it is no access
