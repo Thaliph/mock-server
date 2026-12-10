@@ -10,12 +10,3 @@ misconfigurations:
       - "chart.yaml"
     statement: "patch is limited to the controller's own MutatingWebhookConfiguration, by name (spec §11, INJ-20)"
 
-vulnerabilities:
-  # CVE-2026-136270 (HIGH, glibc does not sanitize OUTPUT_CHARSET) in libc6 2.41-12+deb13u5 of
-  # gcr.io/distroless/cc-debian13:nonroot (Dockerfile:10). Debian published 2.41-12+deb13u6, but
-  # Google Distroless has not published a rebuilt cc-debian13:nonroot digest yet. mimic runs as
-  # nonroot with no setuid binary; its environment comes from the pod spec. Maintainer approved
-  # this temporary exception on 2026-12-09. Track #713.
-  - id: CVE-2026-136270
-    statement: "No setuid binary; the environment comes from the pod spec. Temporary, track #713."
-    expired_at: 2026-12-16
