@@ -2,12 +2,12 @@
 # The cluster and image helpers read CLUSTER, NODE_IMAGE, SKIP_BUILD, IMAGE and INIT_IMAGE and set BUILT; the caller defines log().
 # shellcheck shell=bash disable=SC2329,SC2034 # the helpers are called by the scripts that source this file
 
-# sidecar_scrape <namespace> <pod>: the Prometheus text of the pod's sidecar, read from its admin port over loopback
+# sidecar_scrape <namespace> <pod> [path=/metrics]: the Prometheus text of the pod's sidecar, read from its admin port over loopback
 # (not captured) through the app container's Python. <pod> is anything kubectl exec takes (deploy/app too). Non-zero on
 # any failure.
 sidecar_scrape() {
   kubectl -n "$1" exec "$2" -c app -- python3 -c \
-    'import sys, urllib.request; sys.stdout.write(urllib.request.urlopen("http://127.0.0.1:15100/metrics", timeout=5).read().decode())'
+    'import sys, urllib.request; sys.stdout.write(urllib.request.urlopen("http://127.0.0.1:15100" + sys.argv[1], timeout=5).read(1048576).decode())' "${3:-/metrics}"
 }
 
 # series <file> <series>: the value of the exact series (name and labels, or a bare name), empty when absent. Never a
