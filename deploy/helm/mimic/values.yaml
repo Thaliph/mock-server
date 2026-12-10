@@ -166,6 +166,13 @@ networkPolicy:
   # and 6443 (spec §10.7, #379). Empty: any destination on those ports, since the address depends on the cluster.
   apiServerCIDR: ""
 
+# Import of mock asset files (#709, spec §7.5, §10.2): MIMIC_ASSET_IMPORT. Off by default. When on, the controller
+# stores an asset file sent to it only for a deployment whose MimicWorkloads all set spec.mock.assetImport: true.
+# It needs no RBAC rule. Keep it off in production: production exports assets, a dev environment imports them.
+assets:
+  import:
+    enabled: false
+
 # Load tests of a deployment in mock mode (spec §7.8, F11). Off by default: it adds the
 # MimicLoadTest CRD, Job and EndpointSlice RBAC and two ValidatingAdmissionPolicies. Needs image.digest:
 # the policies pin the mimic image by digest.

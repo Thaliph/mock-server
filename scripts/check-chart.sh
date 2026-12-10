@@ -1196,6 +1196,27 @@ echo "mav_03: status.mode.sets holds at most 4 strings of 1 to 128 bytes"
   || fail "map_05: status.mock does not hold asset and assetAvailable"
 echo "map_05: MimicWorkload CRD holds spec.mock.asset and status.mock.{asset, assetAvailable}"
 
+# AIM-01 (#709): assets.import.enabled sets MIMIC_ASSET_IMPORT, false by default and in the production overlay. Import
+# needs no RBAC rule: no render gives the controller a rule on namespaces, and the switch does not change its ClusterRole.
+# The MimicWorkload CRD accepts spec.mock.assetImport, a boolean that defaults to false.
+[[ $(mesh_env MIMIC_ASSET_IMPORT) == false ]] || fail "aim_01: MIMIC_ASSET_IMPORT is not false by default"
+[[ $(mesh_env MIMIC_ASSET_IMPORT --set assets.import.enabled=true) == true ]] \
+  || fail "aim_01: assets.import.enabled=true does not set MIMIC_ASSET_IMPORT=true"
+[[ $(yq -r 'select(.kind == "Deployment" and .metadata.name == "mimic-controller") | .spec.template.spec.containers[0].env[] | select(.name == "MIMIC_ASSET_IMPORT") | .value' "$tmp/prod.yaml") == false ]] \
+  || fail "aim_01: the production overlay does not set MIMIC_ASSET_IMPORT=false"
+[[ $(yq -r '.assets.import.enabled' "$overlay") == false ]] || fail "aim_01: values-production.yaml does not set assets.import.enabled: false"
+controller_role() { yq -o=json -I=0 'select(.kind == "ClusterRole" and .metadata.name == "mimic-controller") | .rules' "$@"; }
+render --set assets.import.enabled=true > "$tmp/import-on.yaml"
+for f in default prod import-on; do
+  [[ $(controller_role "$tmp/$f.yaml" | jq '[.[] | select(.resources | index("namespaces"))] | length') == 0 ]] \
+    || fail "aim_01: the controller has a rule on namespaces ($f)"
+done
+[[ $(controller_role "$tmp/import-on.yaml") == "$(controller_role "$tmp/default.yaml")" ]] \
+  || fail "aim_01: assets.import.enabled changes the ClusterRole of the controller"
+[[ $(printf '%s\n' "$crd_props" | yq -o=json -I=0 '.spec.properties.mock.properties.assetImport | [.type, .default, (.description | length > 0)]') == '["boolean",false,true]' ]] \
+  || fail "aim_01: spec.mock.assetImport is not a described boolean that defaults to false"
+echo "aim_01: MIMIC_ASSET_IMPORT follows assets.import.enabled (false by default and in production), no rule on namespaces, spec.mock.assetImport is a boolean"
+
 # MSH-84 (#441): the load test rules do not repeat the endpointslices rule of the mesh ones.
 slices=$(render --set loadTest.enabled=true --set image.digest="$digest" | yq 'select(.kind == "ClusterRole" and .metadata.name == "mimic-controller")' \
   | yq -r '[.rules[] | select(.resources[] == "endpointslices")] | length')

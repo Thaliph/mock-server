@@ -129,6 +129,9 @@ spec:
             - name: MIMIC_LOAD_NETWORK_POLICY
               value: {{ include "mimic.loadNetworkPolicy" . | quote }}
             {{- end }}
+            # Import of mock asset files (spec §7.5, §10.2), for deployments whose MimicWorkloads set spec.mock.assetImport.
+            - name: MIMIC_ASSET_IMPORT
+              value: {{ .Values.assets.import.enabled | quote }}
             - name: MIMIC_INJECT_SIDECAR_IMAGE
               value: {{ include "mimic.image" . | quote }}
             - name: MIMIC_INJECT_INIT_IMAGE

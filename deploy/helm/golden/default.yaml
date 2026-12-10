@@ -405,6 +405,12 @@ spec:
                       type: string
                       enum: [strict, lenient]
                       default: strict
+                    assetImport:
+                      description: >-
+                        Permits the import of a mock asset file for the Deployment (spec §7.5). The Deployment accepts
+                        imports only when every MimicWorkload that names it sets `true`, whatever its mode.
+                      type: boolean
+                      default: false
                 discovery:
                   description: Endpoint discovery settings of the Deployment's pods (spec §6). Applied to pods created afterwards.
                   type: object
@@ -1080,6 +1086,9 @@ spec:
             # Load test runs active at once in the cluster (spec §10.2): 0 disables load tests.
             - name: MIMIC_LOAD_MAX_RUNS
               value: "0"
+            # Import of mock asset files (spec §7.5, §10.2), for deployments whose MimicWorkloads set spec.mock.assetImport.
+            - name: MIMIC_ASSET_IMPORT
+              value: "false"
             - name: MIMIC_INJECT_SIDECAR_IMAGE
               value: "ghcr.io/thaliph/mimic:0.2.0-alpha.3"
             - name: MIMIC_INJECT_INIT_IMAGE

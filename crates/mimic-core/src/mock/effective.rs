@@ -11,7 +11,7 @@ use crate::proxy::tls::MAX_EXCLUDES;
 /// The latency factor, in hundredths, of a `MimicWorkload` that sets none: 1.
 pub const DEFAULT_FACTOR: u32 = 100;
 
-/// `spec.mode`, `spec.mock.latencyFactor`, `spec.mock.passthrough` and `spec.mock.tcp` of a
+/// `spec.mode`, `spec.mock.latencyFactor`, `spec.mock.passthrough`, `spec.mock.tcp` and the rest of `spec.mock` of a
 /// `MimicWorkload` (spec §7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MockSettings {
@@ -28,6 +28,8 @@ pub struct MockSettings {
     pub matching: MatchPolicy,
     /// `spec.mock.asset` (64 lower-case hex chars when valid, `None` when absent, #611).
     pub asset: Option<String>,
+    /// `spec.mock.assetImport`, whatever `spec.mode` says (#709). A workload without it is `false`.
+    pub asset_import: bool,
 }
 
 impl Default for MockSettings {
@@ -40,6 +42,7 @@ impl Default for MockSettings {
             tcp: TcpPolicy::Relay,
             matching: MatchPolicy::Strict,
             asset: None,
+            asset_import: false,
         }
     }
 }
@@ -62,6 +65,8 @@ pub struct Effective {
     pub asset: Option<String>,
     /// True when two or more `mock` `MimicWorkload`s disagree on `spec.mock.asset` (#611).
     pub asset_conflict: bool,
+    /// The deployment accepts imports: each workload sets `spec.mock.assetImport` (#709).
+    pub accepts_import: bool,
 }
 
 impl Effective {
@@ -99,8 +104,9 @@ pub fn missing_asset_etag(format: u32, digest: &str) -> String {
 /// `mock` when any of them says so, else `discovery` when any of them does, else `none`, with
 /// the latency factor of the first `mock` one and the union of all their passthrough lists.
 /// The TCP policy is `refuse` when any of them says so, whatever its mode (#608). The match
-/// policy is `lenient` only when each of them says so, whatever its mode (#607). No workload
-/// gives `none`, factor 1, `relay`, `strict`.
+/// policy is `lenient` only when each of them says so, whatever its mode (#607). The deployment
+/// accepts imports only when each of them sets `spec.mock.assetImport` (#709). No workload
+/// gives `none`, factor 1, `relay`, `strict`, no import.
 pub fn effective<'a>(workloads: impl IntoIterator<Item = &'a MockSettings>) -> Effective {
     let mut found = Effective {
         mock: false,
@@ -111,8 +117,10 @@ pub fn effective<'a>(workloads: impl IntoIterator<Item = &'a MockSettings>) -> E
         matching: MatchPolicy::Strict,
         asset: None,
         asset_conflict: false,
+        accepts_import: false,
     };
     let mut lenient = true;
+    let mut imports = true;
     let mut any = false;
     let mut union = BTreeSet::new();
     for settings in workloads {
@@ -136,10 +144,12 @@ pub fn effective<'a>(workloads: impl IntoIterator<Item = &'a MockSettings>) -> E
         union.extend(settings.passthrough.iter().cloned());
         any = true;
         lenient &= settings.matching == MatchPolicy::Lenient;
+        imports &= settings.asset_import;
     }
     if any && lenient {
         found.matching = MatchPolicy::Lenient;
     }
+    found.accepts_import = any && imports;
     found.passthrough = union.into_iter().take(MAX_EXCLUDES).collect();
     found
 }

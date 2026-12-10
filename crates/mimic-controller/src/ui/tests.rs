@@ -1084,6 +1084,7 @@ async fn ui_10_a_panicking_render_is_a_500_with_one_error() {
     assert_eq!(errors(&capture, &ns, "openapi render failed"), 2);
 }
 
+mod asset_import;
 mod assets;
 mod explorer;
 mod export;

@@ -1172,6 +1172,7 @@ pub(crate) mod tests {
             tcp: crate::workloads::TcpPolicy::Relay,
             matching: mimic_core::mock::MatchPolicy::Strict,
             asset: None,
+            asset_import: false,
         };
         cache.set_mock("shop", "w2", mock(50, &["db.test", "a.test"]));
         cache.set_mock("shop", "w3", mock(300, &["not-mine.test"]));
