@@ -1545,7 +1545,8 @@ impl Drop for MirrorGate {
     fn drop(&mut self) {
         let ready = self.bodiless || self.body.as_ref().is_some_and(Whole::given);
         // No copy starts after `SIGTERM`: one that is not sent is not claimed.
-        if ready && Instant::now() < self.deadline {
+        // No copy starts after `SIGTERM`: one that is not sent is not claimed.
+        if ready && Instant::now() < self.deadline && !self.mesh.stopping() {
             self.sent.store(true, Ordering::SeqCst);
         }
         self.open.take();
@@ -1601,12 +1602,12 @@ impl Copy {
             }
             return;
         }
-        if held.is_some() && Instant::now() < self.deadline {
-            self.sent.store(true, Ordering::SeqCst);
-        }
         // No copy starts after `SIGTERM`; those in flight are dropped with the process.
         if self.mesh.stopping() {
             return;
+        }
+        if held.is_some() && Instant::now() < self.deadline {
+            self.sent.store(true, Ordering::SeqCst);
         }
         let result = self.attempt(held.as_ref()).await;
         router.metrics.mirrored(&self.backend.label, result);

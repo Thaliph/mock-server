@@ -276,8 +276,7 @@ impl Shared {
         });
         for copy in self.copies.drain(..) {
             // A copy that gave up dropped its receiver: it was handed nothing.
-            let _ = copy.send(held.clone());
-            self.given |= held.is_some();
+            self.given |= copy.send(held.clone()).is_ok() && held.is_some();
         }
         if self.delivered {
             self.replay.release();
