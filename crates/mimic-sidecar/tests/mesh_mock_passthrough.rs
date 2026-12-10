@@ -1,6 +1,7 @@
-//! MSH-89, MSH-92 to MSH-94 and the HTTP cases of FLT-33 (spec §12.46, #549): a cleartext
-//! passthrough connection accepted in mode `mock` is mesh-routed as in `discovery`, and a
-//! connection that does not match passthrough never reaches a pod. The mode is flipped the way
+//! MSH-89, MSH-91 to MSH-94 and the HTTP and L4 cases of FLT-33 (spec §12.46, #549): a
+//! cleartext, opaque or passed-through TLS passthrough connection accepted in mode `mock` is
+//! mesh-routed as in `discovery`, and a connection that does not match passthrough never reaches
+//! a pod. The mode is flipped the way
 //! a pull does.
 
 mod common;
@@ -12,8 +13,11 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use common::faults::{absent, delay, lower, no_series, status};
-use common::mesh_pods::{H1Client, Pod, RawPod, Svc, mesh_state, meshed, view_services, view_text};
-use common::mock_rig::{Options, Rig, rig_with};
+use common::mesh_pods::{
+    EchoPod, H1Client, Pod, RawPod, Svc, echoed, mesh_state, meshed, view_services, view_text,
+};
+use common::mock_rig::{Options, Rig, TlsSetup, rig_with};
+use common::tls_rig::ca_state;
 use common::{capture_logs, metric, until};
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
@@ -625,32 +629,158 @@ async fn msh_93_a_partial_head_in_mock_waits_one_stall_from_its_first_byte() {
     }
 }
 
-/// Until #549 step 3 (MSH-90, MSH-91), TLS that §5 passes through and opaque TCP keep the byte
-/// relay in `mock`, also as passthrough connections. Step 3 changes this test.
+/// Client-first bytes that are neither HTTP nor TLS.
+const OPAQUE: &[u8] = b"QZ7-opaque-payload\n";
+
+/// The sidecar of MSH-91 with `policy`: `shop/users` on `cluster` has three echo pods,
+/// `users.test` and the ClusterIP are passthrough, and §5 passes `users.test` through.
+async fn l4(
+    policy: TcpPolicy,
+    cluster: SocketAddr,
+    faults: Option<&str>,
+    configure: impl FnOnce(&mut mimic_sidecar::mesh::MeshConfig),
+) -> (Rig, Vec<EchoPod>) {
+    let mut pods = Vec::new();
+    for _ in 0..3 {
+        pods.push(EchoPod::start().await);
+    }
+    let addrs: Vec<SocketAddr> = pods.iter().map(|p| p.addr).collect();
+    let mut svc = Svc::new("shop/users", "127.0.0.1", cluster.port(), &addrs);
+    if let Some(faults) = faults {
+        svc = svc.faults(faults);
+    }
+    let state = mesh_state(&[svc], configure);
+    let (ca, _) = ca_state();
+    let rig = sidecar(&state, cluster, Mode::Mock, |o| {
+        o.passthrough = "users.test,127.0.0.1";
+        o.tcp = Some(policy);
+        o.tls = Some(TlsSetup {
+            exclude: "users.test",
+            ca: Some(ca),
+        });
+    })
+    .await;
+    (rig, pods)
+}
+
+fn accepted(pods: &[EchoPod]) -> usize {
+    pods.iter().map(EchoPod::accepted).sum()
+}
+
 #[tokio::test]
-async fn msh_91_until_step_3_tls_passed_through_and_opaque_tcp_keep_the_byte_relay_in_mock() {
+async fn msh_91_tls_passed_through_and_opaque_tcp_accepted_in_mock_are_balanced_per_connection() {
     let _logs = capture_logs();
     let hello = hello("users.test");
-    let opaque: &[u8] = b"QZ7-opaque-payload\n";
-    for (passthrough, first) in [("users.test", &hello[..]), ("users.test,127.0.0.1", opaque)] {
-        let (pod, cluster) = (RawPod::start(canned).await, RawPod::start(canned).await);
-        let svc = Svc::new("shop/users", "127.0.0.1", cluster.addr.port(), &[pod.addr]);
-        let state = mesh_state(&[svc], |_| {});
-        let rig = sidecar(&state, cluster.addr, Mode::Mock, |o| {
-            o.passthrough = passthrough
-        })
-        .await;
-        let mut client = TcpStream::connect(rig.addr).await.unwrap();
-        client.write_all(first).await.unwrap();
-        until("the ClusterIP receives the bytes", || {
-            cluster.received() == first
-        })
-        .await;
-        assert_eq!(pod.counts.accepted(), 0, "{passthrough}: no pod");
+    for policy in [TcpPolicy::Relay, TcpPolicy::Refuse] {
+        let cluster = EchoPod::start().await;
+        let (rig, pods) = l4(policy, cluster.addr, None, |_| {}).await;
+        for (what, first) in [("opaque TCP", OPAQUE), ("TLS passed through", &hello[..])] {
+            let before: Vec<usize> = pods.iter().map(EchoPod::accepted).collect();
+            for n in 0..30 {
+                assert_eq!(
+                    echoed(rig.addr, first).await,
+                    first,
+                    "{policy:?} {what} {n}"
+                );
+            }
+            for (pod, before) in pods.iter().zip(before) {
+                assert!(pod.accepted() > before, "{policy:?} {what}: each pod");
+            }
+        }
+        assert!(
+            pods.iter()
+                .any(|p| p.received().windows(hello.len()).any(|w| w == hello)),
+            "{policy:?}: a pod receives the ClientHello byte for byte"
+        );
+        assert_eq!(cluster.accepted(), 0, "{policy:?}: the ClusterIP");
+        let backend = format!("shop/users:{}", cluster.addr.port());
+        for entry in rig.logs.access_exactly(60).await {
+            assert_eq!(entry["backend"], backend.as_str(), "{entry}");
+            let upstream = entry["upstream"].as_str().unwrap_or_default();
+            assert!(
+                pods.iter().any(|p| p.addr.to_string() == upstream),
+                "a pod address: {entry}"
+            );
+        }
         assert_eq!(
             rig.counter("mimic_mock_connections_total{decision=\"passthrough\"}"),
-            1
+            60
         );
+        let scrape = rig.metrics.encode();
+        assert!(
+            !scrape.contains("decision=\"tunnel\""),
+            "{policy:?}: {scrape}"
+        );
+        assert!(no_series(&scrape, "mimic_mock_relayed_total"), "{scrape}");
+    }
+}
+
+#[tokio::test]
+async fn msh_91_a_first_byte_after_300_ms_is_balanced_not_relayed() {
+    let _logs = capture_logs();
+    for policy in [TcpPolicy::Relay, TcpPolicy::Refuse] {
+        let cluster = EchoPod::start().await;
+        let (rig, pods) = l4(policy, cluster.addr, None, |_| {}).await;
+        let mut client = TcpStream::connect(rig.addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        client.write_all(OPAQUE).await.unwrap();
+        let mut got = vec![0u8; OPAQUE.len()];
+        tokio::time::timeout(TIMEOUT, client.read_exact(&mut got))
+            .await
+            .expect("an echo in time")
+            .unwrap();
+        assert_eq!(got, OPAQUE, "{policy:?}");
+        assert_eq!(accepted(&pods), 1, "{policy:?}: a pod");
+        assert_eq!(cluster.accepted(), 0, "{policy:?}: not the ClusterIP");
+    }
+}
+
+#[tokio::test]
+async fn msh_91_a_silent_client_and_an_opaque_port_keep_the_cluster_ip() {
+    let _logs = capture_logs();
+    const GREETING: &[u8] = b"220 server first\r\n";
+    for policy in [TcpPolicy::Relay, TcpPolicy::Refuse] {
+        // A server-first fake ClusterIP: it greets each connection and keeps when it accepted.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cluster = listener.local_addr().unwrap();
+        let accepted_at = Arc::new(Mutex::new(Vec::new()));
+        let at = accepted_at.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                at.lock().unwrap().push(Instant::now());
+                tokio::spawn(async move {
+                    let _ = s.write_all(GREETING).await;
+                    let mut buf = [0u8; 64];
+                    while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        let (rig, pods) = l4(policy, cluster, None, |_| {}).await;
+        let since = Instant::now();
+        let mut client = TcpStream::connect(rig.addr).await.unwrap();
+        let mut got = vec![0u8; GREETING.len()];
+        tokio::time::timeout(TIMEOUT, client.read_exact(&mut got))
+            .await
+            .expect("the greeting in time")
+            .unwrap();
+        assert_eq!(got, GREETING, "{policy:?}");
+        let connected = accepted_at.lock().unwrap()[0] - since;
+        assert!(
+            connected >= Duration::from_secs(1) && connected < Duration::from_millis(1500),
+            "{policy:?}: connected after {connected:?}"
+        );
+        assert_eq!(accepted(&pods), 0, "{policy:?}: no pod");
+
+        // A client-first connection to an opaque port.
+        let cluster = EchoPod::start().await;
+        let port = cluster.addr.port();
+        let (rig, pods) = l4(policy, cluster.addr, None, |c| {
+            c.opaque_ports = std::collections::BTreeSet::from([port]);
+        })
+        .await;
+        assert_eq!(echoed(rig.addr, OPAQUE).await, OPAQUE, "{policy:?}");
+        assert_eq!(cluster.accepted(), 1, "{policy:?}: the ClusterIP");
+        assert_eq!(accepted(&pods), 0, "{policy:?}: no pod");
     }
 }
 
@@ -908,4 +1038,18 @@ async fn flt_33_a_connection_that_does_not_match_passthrough_is_mocked_not_fault
     assert!(lower(&head).contains("x-mimic-miss: 1"), "{head}");
     assert!(no_series(&rig.metrics.encode(), "mimic_mesh_faults_total"));
     assert_eq!(users.pods_accepted() + users.cluster_accepted(), 0);
+}
+
+#[tokio::test]
+async fn flt_33_tls_passed_through_and_opaque_tcp_passthrough_in_mock_reach_a_pod_unfaulted() {
+    let _logs = capture_logs();
+    let hello = hello("users.test");
+    let cluster = EchoPod::start().await;
+    let (rig, pods) = l4(TcpPolicy::Relay, cluster.addr, Some(ABORT), |_| {}).await;
+    for first in [&hello[..], OPAQUE] {
+        assert_eq!(echoed(rig.addr, first).await, first);
+    }
+    assert_eq!(accepted(&pods), 2, "a pod for each");
+    assert_eq!(cluster.accepted(), 0);
+    assert!(no_series(&rig.metrics.encode(), "mimic_mesh_faults_total"));
 }
