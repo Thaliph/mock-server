@@ -197,8 +197,8 @@ can follow.
   `match` sees the request as the app sent it, before the route's `RequestHeaderModifier`.
 - The call is never faulted: a caller without a sidecar or with the mesh off, mode `mock` (the mock answers), a stale
   view, `Upgrade`, `CONNECT`, an L4 connection (opaque TCP, TLS passed through), inbound traffic, a mirror copy, or a
-  connection to a `spec.mock.passthrough` destination accepted while in `mock` (byte relay, #549: run the test in
-  `discovery`).
+  passthrough connection on the byte relay (silent for 1 s, or to an opaque port). A connection to a
+  `spec.mock.passthrough` destination is faulted in `mock` as in `discovery` (#549).
 - `percent` is drawn per request by each caller sidecar: at low traffic a small percentage may not show yet.
 
 **Mirrored requests do not arrive, or not all of them.** Look at `mimic_mesh_mirrored_total{backend,result}` of
@@ -215,7 +215,7 @@ the caller's sidecar ([Mesh](Mesh#mirroring)); a copy is best effort and each re
   or did not answer within 10 s (or the rule's `timeouts`). Over intercepted TLS the mirror pods must present a
   certificate valid for the name the app sent. A copy is never retried.
 - no series at all: the mirror was never drawn (`percent: 0`), the request was not routed to a backend (`no-route`,
-  `Upgrade`, `CONNECT`, L4, mode `mock`, stale view), or the route is not in the view (`kubectl describe httproute`:
+  `Upgrade`, `CONNECT`, L4, mode `mock` except a passthrough destination, stale view), or the route is not in the view (`kubectl describe httproute`:
   `RefNotPermitted` for a mirror in another namespace without a `ReferenceGrant`).
 
 The app's own answer never depends on the mirror, and the mirror's answer is discarded: a `500` from the mirror

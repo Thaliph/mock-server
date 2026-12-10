@@ -246,6 +246,7 @@ async fn exp_23_only_the_first_deployments_by_name_are_read() {
         mesh: None,
         max_egress: DEFAULT_MAX_EGRESS,
         map_limits: MapLimits::default(),
+        environment: None,
     };
     let (summaries, _) = store.list().await.expect("lists");
     let ours: Vec<_> = summaries
@@ -523,6 +524,7 @@ async fn exp_23_map_source_warns_once_on_non_unavailable_read_error() {
         mesh: None,
         max_egress: DEFAULT_MAX_EGRESS,
         map_limits: MapLimits::default(),
+        environment: None,
     };
     let down = map_source(
         &down_ui,

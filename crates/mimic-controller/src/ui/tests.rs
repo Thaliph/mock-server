@@ -1086,6 +1086,7 @@ async fn ui_10_a_panicking_render_is_a_500_with_one_error() {
 
 mod assets;
 mod explorer;
+mod export;
 mod loadtab;
 mod loadtests;
 mod map;

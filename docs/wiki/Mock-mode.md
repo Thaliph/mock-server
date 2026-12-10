@@ -193,7 +193,7 @@ behind it: [Egress aggregation](Egress-aggregation) shows what has been recorded
 | TLS intercepted (on a name the sidecar intercepts) | Decrypted and answered the same way. The leaf certificate is issued for the name; no handshake with the destination. |
 | TLS passed through (excluded, or not intercepted) | Closed. Nothing reaches the destination. |
 | Non-HTTP TCP (databases, brokers) | Relayed to the real destination and recorded as a tunnel: mimic cannot answer them. |
-| `spec.mock.passthrough` destinations | Handled as in discovery: really called and recorded. |
+| `spec.mock.passthrough` destinations | Handled as in discovery: really called and recorded. If the destination is in the mesh view, the mesh routes the connection: its routes, retries, mirrors, breaker, outlier detection and faults apply ([Mesh](Mesh#passthrough-destinations-in-mock)). A connection silent for 1 s, or to an opaque port, keeps the byte relay. |
 
 Nothing is connected for an HTTP or TLS connection: the sidecar waits for the first bytes to tell them apart.
 A server-first protocol that sends nothing within 1 s is connected to, as in discovery.
