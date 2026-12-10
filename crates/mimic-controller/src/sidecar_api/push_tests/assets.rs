@@ -429,3 +429,65 @@ async fn map_03_pinning_a_deployment_ends_its_unreadable_outbound_streak() {
     assert_eq!(pull_fmt(&s, 2, None).await.status, 500);
     assert_eq!(errors(), 2);
 }
+
+#[tokio::test]
+async fn aim_03_an_import_changes_no_pull_and_serves_the_asset_once_pinned() {
+    let s = setup(Options::default());
+    push_report(&s, "pay", SESSION, 1, &live_report("/live-only")).await;
+    workload_asset(&s, "discovery", None);
+    let before = pull_fmt(&s, 2, None).await;
+    assert_eq!(before.status, 200);
+
+    let mut other = Report::new(Some(pod_of("pay")));
+    other.record_at(
+        ScopeKey::Authority(AUTHORITY.to_string()),
+        &Via {
+            tls: false,
+            sni: None,
+            dst: None,
+        },
+        &LIMITS,
+        &Redactor::default(),
+        &Exchange {
+            direction: Direction::Outbound,
+            port: 80,
+            method: "GET",
+            path: "/imported",
+            status: 200,
+            head_ms: 4,
+            host: None,
+            grpc: false,
+            observation: Observation::default(),
+        },
+    );
+    let set = EgressSet::project_as(&other, FORMAT)
+        .to_json()
+        .expect("serialises");
+    let d = sha256_hex(set.as_bytes());
+    let source = mimic_core::asset::Source {
+        deployment: "pay".to_string(),
+        environment: Some("prod".to_string()),
+        namespace: "prod".to_string(),
+        pinned_at: "2026-12-09T10:00:00.000Z".to_string(),
+    };
+    assert_eq!(
+        s.api
+            .store
+            .import_asset(&s.ns, "pay", &d, set.as_bytes(), 1000, &source)
+            .await,
+        Ok(PinOutcome::Created)
+    );
+
+    let after = pull_fmt(&s, 2, None).await;
+    assert_eq!(after.status, 200);
+    assert_eq!(after.etag(), before.etag());
+    assert_eq!(after.header("mimic-mode"), before.header("mimic-mode"));
+    assert!(!after.text().contains("/imported"));
+
+    workload_asset(&s, "mock", Some(&d));
+    let pinned = pull_fmt(&s, 2, None).await;
+    assert_eq!(pinned.status, 200);
+    assert_eq!(pinned.etag(), format!("\"2-{d}\""));
+    assert_eq!(pinned.header("mimic-mode"), Some("mock"));
+    assert!(pinned.text().contains("/imported"));
+}

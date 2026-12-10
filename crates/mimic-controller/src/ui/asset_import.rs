@@ -63,7 +63,8 @@ pub(crate) struct Transfer {
 }
 
 /// A refusal of the import: its status and its WARN `reason`, which is also the metric `result`.
-struct Refused(StatusCode, &'static str);
+#[derive(Debug)]
+pub(crate) struct Refused(StatusCode, &'static str);
 
 /// The answer to a refusal after step 1, with its WARN line. `reason` is the `error` of the body,
 /// except for the refusals that have none (spec §7.5).
@@ -115,7 +116,13 @@ fn gate(store: &Store, namespace: &str, deployment: &str) -> Result<(), Refused>
 
 /// Reads at most `cap` bytes of `body` within the idle and total deadlines. It stops at the
 /// frame that crosses the cap and pulls none after it.
-async fn read(body: Body, cap: usize, idle: Duration, total: Duration) -> Result<Vec<u8>, Refused> {
+pub(crate) async fn read(
+    body: Body,
+    cap: usize,
+    _declared: Option<usize>,
+    idle: Duration,
+    total: Duration,
+) -> Result<Vec<u8>, Refused> {
     let end = Instant::now() + total;
     let mut frames = body.into_data_stream();
     let mut bytes = Vec::new();
@@ -230,7 +237,7 @@ pub(super) async fn import_asset(
     let Ok(_permit) = import.permit.clone().try_acquire_owned() else {
         return refuse(Refused(StatusCode::SERVICE_UNAVAILABLE, "busy"));
     };
-    let bytes = match read(body, cap, IDLE, total_deadline(cap)).await {
+    let bytes = match read(body, cap, None, IDLE, total_deadline(cap)).await {
         Ok(bytes) => bytes,
         Err(refusal) => return refuse(refusal),
     };

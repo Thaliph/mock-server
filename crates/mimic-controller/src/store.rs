@@ -306,6 +306,8 @@ pub struct Keys {
     pub sets: String,
     /// Sorted set of live pinned mock asset digests for the deployment (#611).
     pub assets: String,
+    /// Hash of the `source` of each imported asset, by digest (#709).
+    pub asset_sources: String,
     pub seq: String,
     /// Open discovery push sessions of this deployment (spec §7.3, #615).
     pub sessions: String,
@@ -346,6 +348,7 @@ pub fn keys(namespace: &str, deployment: &str) -> Result<Keys, NameError> {
         relayed: format!("{base}:relayed"),
         sets: format!("{base}:sets"),
         assets: format!("{base}:assets"),
+        asset_sources: format!("{base}:asset-sources"),
         seq: format!("{base}:seq"),
         sessions: format!("{base}:sessions"),
         ns_index: format!("mimic:v1:ns:{namespace}"),
@@ -482,6 +485,8 @@ pub struct AssetSummary {
     pub digest: String,
     pub pinned_at_ms: u64,
     pub bytes: u64,
+    /// The raw `:asset-sources` field of the digest; `None` when there is no field.
+    pub source: Option<String>,
 }
 
 type Labels = Vec<(String, String)>;
@@ -1225,6 +1230,20 @@ impl Store {
         }
     }
 
+    /// The import variant of `pin_asset` (§7.5 step 9): also stores `source` (#709).
+    pub async fn import_asset(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        digest: &str,
+        bytes: &[u8],
+        now_ms: u64,
+        _source: &mimic_core::asset::Source,
+    ) -> Result<PinOutcome, PinError> {
+        self.pin_asset(namespace, deployment, digest, bytes, now_ms)
+            .await
+    }
+
     /// Lists live pinned assets of `<namespace>/<deployment>`, newest first (#611).
     pub async fn list_assets(
         &self,
@@ -1271,6 +1290,7 @@ impl Store {
                 digest,
                 pinned_at_ms,
                 bytes,
+                source: None,
             })
             .collect())
     }

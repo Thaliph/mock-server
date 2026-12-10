@@ -2358,3 +2358,116 @@ async fn map_04_status_mock_reflects_availability_clears_when_unpinned_and_warns
     let mocks = s.sink.mock_statuses();
     assert_eq!(mocks.last().unwrap().2, None);
 }
+
+#[tokio::test]
+async fn aim_04_sources_keep_a_finite_ttl_once_the_workload_is_gone() {
+    use crate::store::{PinOutcome, sha256_hex};
+    use crate::workloads::MockSettings;
+    use mimic_core::asset::Source;
+    use mimic_core::discovery::egress::{EgressSet, FORMAT};
+
+    let ns = unique("aim04g");
+    let mut metrics = Metrics::new("controller", "test");
+    let store = Store::new(
+        redis::Client::open(valkey_url().as_str()).expect("valid URL"),
+        StoreConfig {
+            ttl: Duration::from_secs(3600),
+            limits: LIMITS,
+            max_deployments: 50,
+            max_assets: 8,
+        },
+        StoreMetrics::register(metrics.registry_mut()),
+    );
+    let mut report = Report::new(None);
+    report.record_at(
+        ScopeKey::Authority("api.test:80".to_string()),
+        &Via {
+            tls: false,
+            sni: None,
+            dst: None,
+        },
+        &LIMITS,
+        &Redactor::default(),
+        &Exchange {
+            direction: Direction::Outbound,
+            port: 80,
+            method: "GET",
+            path: "/a",
+            status: 200,
+            head_ms: 1,
+            host: None,
+            grpc: false,
+            observation: Observation::default(),
+        },
+    );
+    let bytes = EgressSet::project_as(&report, FORMAT)
+        .to_json()
+        .unwrap()
+        .into_bytes();
+    let digest = sha256_hex(&bytes);
+    let source = Source {
+        deployment: "users".to_string(),
+        environment: None,
+        namespace: "prod".to_string(),
+        pinned_at: "2026-12-09T10:00:00.000Z".to_string(),
+    };
+    assert_eq!(
+        store
+            .import_asset(&ns, "users", &digest, &bytes, 1000, &source)
+            .await,
+        Ok(PinOutcome::Created)
+    );
+    let k = crate::store::keys(&ns, "users").unwrap();
+    let mut c = redis::Client::open(valkey_url().as_str())
+        .expect("valid URL")
+        .get_multiplexed_async_connection()
+        .await
+        .expect("Valkey connection");
+
+    let cache = Arc::new(WorkloadCache::synced_with(&[(&ns, "w1", "users")]));
+    cache.set_held(&ns, "w1", 1, None, None);
+    cache.set_mock(
+        &ns,
+        "w1",
+        MockSettings {
+            mock: true,
+            asset: Some(digest.clone()),
+            ..MockSettings::default()
+        },
+    );
+    let reader = Arc::new(FakeReader::default());
+    reader.answer(&ns, "users", Answer::Ready(0));
+    let reconciler = Reconciler::new(
+        store,
+        cache.clone(),
+        Arc::new(FakeSink::default()),
+        reader,
+        StatusMetrics::register(metrics.registry_mut()),
+        WINDOW,
+    );
+
+    // A pass slides the sources out to the full TTL, as it does `:assets`.
+    let _: i64 = redis::cmd("PEXPIRE")
+        .arg(&k.asset_sources)
+        .arg(1_000)
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    reconciler.tick(now_ms()).await;
+    let left: i64 = redis::cmd("PTTL")
+        .arg(&k.asset_sources)
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    assert!(left > 3_000_000 && left <= 3_600_000, "{left}");
+
+    // The `MimicWorkload` goes away: no pass visits the deployment, the sources keep a finite TTL.
+    cache.remove(&ns, "w1");
+    reconciler.tick(now_ms()).await;
+    let left: i64 = redis::cmd("PTTL")
+        .arg(&k.asset_sources)
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    assert!(left > 0 && left <= 3_600_000, "{left}");
+}
