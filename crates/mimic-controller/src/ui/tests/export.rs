@@ -471,7 +471,10 @@ async fn aex_03_an_unsynced_cache_refuses_the_export_with_503() {
     let app = app_env(&store, UiMetrics::register(metrics.registry_mut()), None);
     let ns = unique("aex03s");
     push(&store, &ns, 1).await;
-    let digest = pin(&app, &ns).await;
+    // The pin refuses while the cache is unsynced (#731): pin through a store whose cache has listed.
+    let pinner = store_with_cap(&valkey_url(), 8);
+    pinner.set_workloads(Arc::new(WorkloadCache::synced_with(&[])));
+    let digest = pin(&app_env(&pinner, UiMetrics::default(), None), &ns).await;
     workloads.apply(&ns, "w1", "pay", vec![], vec!["x-pin-tenant".to_string()]);
     assert!(!workloads.is_synced());
     for method in [Method::GET, Method::HEAD] {

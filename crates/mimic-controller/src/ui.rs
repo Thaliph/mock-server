@@ -1160,6 +1160,17 @@ async fn pin_asset(
             return StatusCode::BAD_REQUEST.into_response();
         }
     }
+    // Before the cache has listed, the redaction names of the deployment are unknown (#731).
+    if !ui.store.workloads_synced() {
+        tracing::warn!(
+            namespace,
+            deployment,
+            reason = "not_synced",
+            "mock asset pin refused"
+        );
+        let body = Json(json!({ "error": "not_synced" }));
+        return (StatusCode::SERVICE_UNAVAILABLE, body).into_response();
+    }
     let Ok(permit) = ui.renders.clone().acquire_owned().await else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
