@@ -77,12 +77,18 @@ e2e_load_images() {
 
 # wait_for <seconds> <command...>: the command succeeds within the time. Its errors are no failure while it polls.
 wait_for() {
-  local end=$((SECONDS + $1))
+  local end=$((SECONDS + $1)) err
   shift
-  until "$@" 2>/dev/null; do
-    (( SECONDS < end )) || return 1
+  err=$(mktemp)
+  until "$@" 2>"$err"; do
+    if (( SECONDS >= end )); then
+      echo "wait_for timeout: $* (last stderr: $(tail -c 500 "$err"))" >&2
+      rm -f "$err"
+      return 1
+    fi
     sleep 2
   done
+  rm -f "$err"
 }
 
 # wait_webhook_ready <namespace>: within ${WEBHOOK_WAIT:-60} s the injection webhook has its caBundle ($RELEASE) and answers

@@ -328,6 +328,9 @@ jrn_02() {
   [[ $(client_get /front/users/2 "$CANARY" | jq -r '.status') == 200 ]] || fail "jrn_02: mode none request failed"
   e2e_ui_forward "$NS" "$RELEASE" "$UI_PORT" E2E_UI_PF_PID || fail "jrn_02: UI port-forward failed"
 
+  # Wait until the controller reports mode none for every pod, then assert the report is absent.
+  wait_for 60 bash -c '[[ $(kubectl -n jrn-app get mimicworkload front -o jsonpath="{.status.mode.mode}") == none ]]' \
+    || fail "jrn_02: front did not report mode none"
   local code
   code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$UI_PORT/v1/workloads/jrn-app/front")
   [[ $code == 404 ]] || fail "jrn_02: expected 404 in mode none, got $code"
@@ -453,7 +456,11 @@ except urllib.error.HTTPError as e:
   local tcp_refused
   tcp_refused=$(kubectl -n jrn-app exec "$fpod" -c app -- python3 -c '
 import socket
-s = socket.create_connection(("tcp-echo.jrn-upstream.svc", 9000), timeout=5)
+try:
+    s = socket.create_connection(("tcp-echo.jrn-upstream.svc", 9000), timeout=5)
+except ConnectionRefusedError:
+    print("connect-refused")
+    raise SystemExit(0)
 s.settimeout(5)
 s.sendall(b"ping\n")
 try:
@@ -464,6 +471,7 @@ except Exception:
 finally:
     s.close()
 ')
+  [[ $tcp_refused != connect-refused ]] || fail "jrn_04: tcp-echo connection was refused at connect; the mock must accept and close it"
   [[ $tcp_refused == closed ]] || fail "jrn_04: opaque TCP to tcp-echo was not refused ($tcp_refused)"
 
   [[ $(upstream_count jrn-upstream app=users app) == "$u0" ]] || fail "jrn_04: users received live requests in mock"
