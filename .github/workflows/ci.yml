@@ -12,7 +12,7 @@ name: ci
 #   hooks, docs, security (cargo deny, zizmor); supply chain (cooldown, vendored-ui, dependency-review, gitleaks, trivy-config, codeql-actions)
 #   lint ──▶ fuzz (a matrix: HTTP/1 codec and held request head, spec PRX-28, ADM-36; its gate is the codec,
 #                 mesh::refusal, mesh::reason, load::answer and load::summary paths)
-#        └─▶ fuzz-discovery (a matrix: recorder, egress set, mock, load plan and gRPC codec, spec DSC-23, PUL-20, MCK-20, LDT-18, GRP-10, MSH-13, MSH-66, RTY-07; same rule for their own paths)
+#        └─▶ fuzz-discovery (a matrix: recorder, egress set, asset file, mock, load plan and gRPC codec, spec DSC-23, PUL-20, MCK-20, LDT-18, GRP-10, MSH-13, MSH-66, RTY-07; same rule for their own paths)
 # `ci-ok` sums them up; it is the only required check on main. It accepts a skipped job only when that
 # job's gate is off, and never a skipped job of the ungated ones (gitleaks, dependency-review).
 #
@@ -675,7 +675,7 @@ jobs:
           retention-days: 14
 
   fuzz-discovery:
-    # DSC-23, PUL-20, MCK-20, LDT-18: one job per target (the recorder, the egress set, the mock, the load plan), so that
+    # DSC-23, PUL-20, AEX-01, MCK-20, LDT-18: one job per target (the recorder, the egress set, the asset file, the mock, the load plan), so that
     # each has its own time limit and corpus: 60 s on a pull request that touches the discovery
     # or mock modules, 10 min on the weekly schedule. Skipped otherwise; `ci-ok` accepts that skip,
     # as its gate is off, and sums the matrix jobs up as one result.
@@ -687,7 +687,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        target: [discovery, egress, mock, load, grpc, mesh, mesh_head, mesh_strip]
+        target: [discovery, egress, asset, mock, load, grpc, mesh, mesh_head, mesh_strip]
     env:
       FUZZ_SECONDS: ${{ github.event_name == 'schedule' && 600 || 60 }}
       TARGET: ${{ matrix.target }}

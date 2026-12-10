@@ -9,10 +9,10 @@ use sha2::{Digest, Sha256};
 
 use super::check::Violation;
 use super::histogram::Histogram;
-use super::redact::{MARKER, Redactor};
+use super::redact::{self, MARKER, Redactor};
 use super::report::{Direction, MAX_PATH, MAX_SEGMENTS, Report};
 use super::sample::{MAX_SAMPLES, Sample};
-use super::scope::ScopeKey;
+use super::scope::{self, ScopeKey};
 use super::template::split_path;
 use crate::Mode;
 use crate::mock::factor_number;
@@ -46,6 +46,27 @@ impl Refusal {
             Self::Authority => "authority",
             Self::Limit => "limit",
             Self::Malformed => "malformed",
+        }
+    }
+}
+
+/// The first class of change that the redaction of spec §7.3 makes in a set. It names no value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedactionChange {
+    /// An authority key.
+    Authority,
+    /// An endpoint template.
+    Template,
+    /// A sample, with the outbound request view on the request.
+    Sample,
+}
+
+impl RedactionChange {
+    pub fn class(self) -> &'static str {
+        match self {
+            Self::Authority => "authority",
+            Self::Template => "template",
+            Self::Sample => "sample",
         }
     }
 }
@@ -235,6 +256,29 @@ impl EgressSet {
             endpoint.samples = keyed.into_iter().map(|(_, s)| s).collect();
         }
         self
+    }
+
+    /// The first class of change that the redaction of spec §7.3 with `redactor` makes in the
+    /// set, in the order authority, template, sample; `None` when it changes nothing (#709).
+    /// The set is never changed: the check is a gate, not a transform.
+    pub fn redaction_change(&self, redactor: &Redactor) -> Option<RedactionChange> {
+        if self
+            .authorities
+            .keys()
+            .any(|key| scope::redact_authority(key) != key.as_str())
+        {
+            return Some(RedactionChange::Authority);
+        }
+        let endpoints = || self.authorities.values().flat_map(|a| &a.endpoints);
+        if endpoints().any(|e| redact::path(&e.template) != e.template) {
+            return Some(RedactionChange::Template);
+        }
+        // The outbound request view of §6.1 applies to the requests, as in the re-redaction.
+        let request = redactor.outbound_request();
+        endpoints()
+            .flat_map(|e| &e.samples)
+            .any(|s| s.clone().redact(&request, redactor))
+            .then_some(RedactionChange::Sample)
     }
 
     /// Canonical JSON: sorted keys, so equal sets give equal bytes.

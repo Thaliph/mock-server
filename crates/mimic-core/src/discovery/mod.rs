@@ -22,6 +22,8 @@ pub mod volatile;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_aex;
+#[cfg(test)]
 mod tests_check;
 #[cfg(test)]
 mod tests_ctl;
