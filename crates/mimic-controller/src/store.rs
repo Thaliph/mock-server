@@ -973,6 +973,11 @@ impl Store {
         let _ = self.workloads.set(workloads);
     }
 
+    /// The `MimicWorkload` cache, once set.
+    pub(crate) fn workloads(&self) -> Option<&Arc<WorkloadCache>> {
+        self.workloads.get()
+    }
+
     /// Whether the outbound part of the deployment is kept whatever its age: its effective mode
     /// is `mock`, or the `MimicWorkload` cache has not synced (fail safe). A store without a
     /// cache (tests) has no modes: nothing is kept.

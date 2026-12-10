@@ -23,6 +23,7 @@ fn workload(s: &Setup, namespace: &str, name: &str, mock: bool, factor: u32) {
             tcp: crate::workloads::TcpPolicy::Relay,
             matching: mimic_core::mock::MatchPolicy::Strict,
             asset: None,
+            asset_import: false,
         },
     );
 }
