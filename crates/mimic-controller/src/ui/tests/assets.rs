@@ -618,3 +618,87 @@ async fn map_02_an_unsynced_cache_refuses_the_pin_with_503() {
     let (status, _, _) = pin().await;
     assert_eq!(status, 201);
 }
+
+fn unsynced_app(store: &Arc<Store>, hook: Option<Hook>) -> Router {
+    store.set_workloads(Arc::new(WorkloadCache::new()));
+    match hook {
+        Some(hook) => router_with_hook(store.clone(), UiMetrics::default(), hook),
+        None => app_with(store, 1 << 20),
+    }
+}
+
+#[tokio::test]
+async fn map_02_an_unsynced_pin_checks_content_type_and_body_before_the_gate() {
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
+    let store = store_with_cap(&valkey_url(), 2);
+    let app = unsynced_app(&store, None);
+    let ns = unique("map02o");
+    let route = format!("/v1/workloads/{ns}/pay/assets");
+    let (media, _, _) = send(
+        &app,
+        Method::POST,
+        &route,
+        &[("content-type", "text/plain")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(media, 415);
+    let (large, _, _) = send(
+        &app,
+        Method::POST,
+        &route,
+        &[("content-type", "application/json")],
+        vec![b' '; 2048],
+    )
+    .await;
+    assert_eq!(large, 413);
+    let raw = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let refused = raw
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|l| l["message"] == "mock asset pin refused" && l["namespace"] == ns.as_str())
+        .count();
+    assert_eq!(refused, 0, "the gate comes after the request checks");
+}
+
+#[tokio::test]
+async fn map_02_an_unsynced_pin_is_refused_while_both_render_slots_are_held() {
+    use std::sync::atomic::Ordering;
+    let store = store_with_cap(&valkey_url(), 2);
+    let (hook, entered, release) = gate();
+    let app = unsynced_app(&store, Some(hook));
+    let ns = unique("map02h");
+    seed(&store, &ns, "front", &["front-1"]).await;
+    // Two GET renders hold both slots (MAX_RENDERS = 2); they do not need the cache.
+    let path = format!("/v1/workloads/{ns}/front/openapi/inbound-80");
+    let held: Vec<_> = (0..2)
+        .map(|_| {
+            let (app, path) = (app.clone(), path.clone());
+            tokio::spawn(async move { fetch(&app, &path).await.status })
+        })
+        .collect();
+    until("two renders", || entered.load(Ordering::SeqCst) == 2).await;
+    let pin = tokio::time::timeout(
+        Duration::from_secs(3),
+        send(
+            &app,
+            Method::POST,
+            &format!("/v1/workloads/{ns}/pay/assets"),
+            &[("content-type", "application/json")],
+            Vec::new(),
+        ),
+    )
+    .await;
+    // Free the slots before any assertion, so a failure cannot leave a render blocked.
+    release();
+    release();
+    for task in held {
+        assert_eq!(task.await.unwrap(), 200);
+    }
+    let (status, _, body) = pin.expect("the pin is refused without waiting for a render slot");
+    assert_eq!(status, 503);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        serde_json::json!({"error": "not_synced"})
+    );
+}
