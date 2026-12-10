@@ -142,7 +142,8 @@ class JrnTimingJson(unittest.TestCase):
             ["kubernetes", "schema_version", "steps", "time_to_discover_s", "time_to_load_s",
              "time_to_mock_s", "time_to_remove_s", "total_s"],
         )
-        self.assertEqual(len(doc["steps"]), 5)
+        self.assertEqual(len(doc["steps"]), 6)
+        self.assertIn("dev_01_promote_s", doc["steps"])
         self.assertTrue(all(isinstance(v, int) for v in doc["steps"].values()))
         self.assertEqual(out, json.dumps(doc, indent=2, sort_keys=True) + "\n")
 
