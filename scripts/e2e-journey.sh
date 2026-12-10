@@ -523,8 +523,8 @@ dev_01() {
     [[ $(kubectl auth can-i --as="$sa" $what 2>/dev/null || true) == no ]] || fail "dev_02: the controller can '$what'"
   done
 
+  DEV_NS_CREATED=1 # before the apply: an apply that fails after it creates the namespace still gets cleaned
   kubectl create namespace jrn-dev --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-  DEV_NS_CREATED=1
   kubectl label --overwrite namespace jrn-dev \
     mimic.platform.io/inject=selected pod-security.kubernetes.io/enforce=privileged >/dev/null
   wait_webhook_ready jrn-dev || fail "dev_01: the injection webhook is not ready for jrn-dev"
@@ -581,7 +581,7 @@ YAML
   done
 
   # The local view of each dev pod before the import: its etag and mode must not change when the import runs.
-  local -A etag0=() mode0=() pulled0=()
+  local -A etag0=() mode0=()
   local view
   for p in $(live_pods jrn-dev app=front); do
     wait_for 90 bash -c '
@@ -591,7 +591,6 @@ YAML
     view=$(sidecar_scrape jrn-dev "$p" /egress)
     etag0[$p]=$(jq -r '.etag' <<< "$view")
     mode0[$p]=$(jq -r '.mode' <<< "$view")
-    pulled0[$p]=$(jq -r '.pulled' <<< "$view")
   done
 
   # Pin. The controller answers 503 not_synced until its cache has synced after the restart.
@@ -627,12 +626,15 @@ YAML
   [[ $code == 403 ]] || fail "dev_02: import into production answered $code, expected 403"
   [[ $(jq -r '.error' "$WORK/dev-refused.json") == workload ]] || fail "dev_02: import into production was not refused with error workload"
 
-  # The import changes no egress view: after a new pull the etag and the mode of each dev pod are the same.
+  # The import changes no egress view: after a pull that starts after the import, the etag and the mode of
+  # each dev pod are the same. The reference `pulled` is read after the import, so an earlier pull cannot pass.
+  local pulled1
   for p in $(live_pods jrn-dev app=front); do
+    pulled1=$(sidecar_scrape jrn-dev "$p" /egress | jq -r '.pulled')
     wait_for 90 bash -c '
       source scripts/e2e/lib.sh
       [[ $(sidecar_scrape jrn-dev "$1" /egress | jq -r ".pulled") != "$2" ]]
-    ' _ "$p" "${pulled0[$p]}" || fail "dev_01: pod $p of jrn-dev did not pull again in 90 s"
+    ' _ "$p" "$pulled1" || fail "dev_01: pod $p of jrn-dev did not pull again in 90 s"
     view=$(sidecar_scrape jrn-dev "$p" /egress)
     [[ $(jq -r '.etag' <<< "$view") == "${etag0[$p]}" && $(jq -r '.mode' <<< "$view") == "${mode0[$p]}" ]] \
       || fail "dev_01: the import changed the egress view of pod $p"
