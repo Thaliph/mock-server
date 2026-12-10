@@ -409,6 +409,26 @@ async fn msh_92_a_connection_that_does_not_match_passthrough_never_reaches_a_pod
     );
 }
 
+#[tokio::test]
+async fn msh_92_an_opaque_connection_that_does_not_match_passthrough_is_relayed_not_balanced() {
+    let _logs = capture_logs();
+    let (pod, cluster) = (EchoPod::start().await, EchoPod::start().await);
+    let svc = Svc::new("shop/users", "127.0.0.1", cluster.addr.port(), &[pod.addr]);
+    let state = mesh_state(&[svc], |_| {});
+    // Only a host entry: client-first bytes carry no name, so `relay` relays them (spec §8).
+    let rig = sidecar(&state, cluster.addr, Mode::Mock, |o| {
+        o.tcp = Some(TcpPolicy::Relay);
+    })
+    .await;
+    assert_eq!(echoed(rig.addr, OPAQUE).await, OPAQUE);
+    assert_eq!(cluster.accepted(), 1, "the ClusterIP");
+    assert_eq!(pod.accepted(), 0, "no pod");
+    assert_eq!(
+        rig.counter("mimic_mock_connections_total{decision=\"tunnel\"}"),
+        1
+    );
+}
+
 /// The first bytes of a client silent for longer than the 1 s of §8, sent to a sidecar with
 /// `policy`: the connection keeps the byte relay to the ClusterIP, as before #549.
 async fn silent_then(policy: TcpPolicy, first: &[u8], pod: &Pod) -> Vec<u8> {
