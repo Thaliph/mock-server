@@ -268,6 +268,7 @@ async fn run(config: Config) -> std::io::Result<()> {
         resources,
         mesh.clone(),
         config.push.max_egress,
+        None,
     );
     tokio::spawn(
         status::Reconciler::new(

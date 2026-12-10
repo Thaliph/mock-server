@@ -112,6 +112,8 @@ struct Ui {
     mesh: Option<Arc<Hub>>,
     max_egress: usize,
     map_limits: MapLimits,
+    /// `MIMIC_ENVIRONMENT`: the `source.environment` of an exported asset file (#709).
+    environment: Option<String>,
 }
 
 /// The router with the mimic resources of the cluster's watches (spec §7.5, explorer shell).
@@ -142,8 +144,18 @@ pub fn router_full(
     resources: Arc<ResourceCache>,
     mesh: Option<Arc<Hub>>,
     max_egress: usize,
+    environment: Option<String>,
 ) -> Router {
-    build(store, metrics, None, resources, mesh, max_egress)
+    build_with_limits(
+        store,
+        metrics,
+        None,
+        resources,
+        mesh,
+        max_egress,
+        MapLimits::default(),
+        environment,
+    )
 }
 
 #[cfg(test)]
@@ -184,6 +196,7 @@ pub(crate) fn router_map_limits(
         None,
         DEFAULT_MAX_EGRESS,
         map_limits,
+        None,
     )
 }
 
@@ -203,9 +216,11 @@ fn build(
         mesh,
         max_egress,
         MapLimits::default(),
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_with_limits(
     store: Arc<Store>,
     metrics: UiMetrics,
@@ -214,6 +229,7 @@ fn build_with_limits(
     mesh: Option<Arc<Hub>>,
     max_egress: usize,
     map_limits: MapLimits,
+    environment: Option<String>,
 ) -> Router {
     let ui = Ui {
         store,
@@ -224,6 +240,7 @@ fn build_with_limits(
         mesh,
         max_egress,
         map_limits,
+        environment,
     };
     Router::new()
         .route("/", get(|| async { Redirect::permanent("/ui/") }))
