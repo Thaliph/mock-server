@@ -1170,6 +1170,7 @@ mod tests {
                     matching: policy,
                     asset: None,
                     asset_conflict: false,
+                    accepts_import: false,
                 };
                 for status in [StatusCode::OK, StatusCode::NOT_MODIFIED] {
                     let response = with_mode(status.into_response(), &effective);

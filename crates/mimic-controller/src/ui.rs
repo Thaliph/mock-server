@@ -36,6 +36,7 @@ use crate::mesh::Hub;
 use crate::resources::ResourceCache;
 use crate::store::{Half, PinError, PinOutcome, ReadError, Store, Summary, keys, sha256_hex};
 
+pub(crate) mod asset_import;
 mod assets;
 pub(crate) mod yaml;
 
@@ -323,8 +324,8 @@ fn build_with_limits(
             get(list_assets).post(pin_asset),
         )
         .route(
-            "/v1/workloads/{namespace}/{deployment}/assets/{digest}",
-            get(export_asset),
+            ASSET_FILE,
+            get(export_asset).put(asset_import::import_asset),
         )
         .layer(middleware::from_fn(loopback_only))
         .layer(middleware::from_fn_with_state(ui.clone(), count))
@@ -365,7 +366,11 @@ async fn security_headers(request: Request, next: Next) -> Response {
     response
 }
 
-/// Counts every answer, the `403` and `405` ones included, by route pattern.
+/// The route of one asset file: export and import (#709).
+const ASSET_FILE: &str = "/v1/workloads/{namespace}/{deployment}/assets/{digest}";
+
+/// Counts every answer, the `403` and `405` ones included, by route pattern, and the asset
+/// transfer that an answer carries (spec §9).
 async fn count(State(ui): State<Ui>, request: Request, next: Next) -> Response {
     let route = request
         .extensions()
@@ -377,6 +382,10 @@ async fn count(State(ui): State<Ui>, request: Request, next: Next) -> Response {
         .requests
         .get_or_create(&labels(&[("route", &route), ("code", &code)]))
         .inc();
+    if let Some(t) = response.extensions().get::<asset_import::Transfer>() {
+        let pairs = [("direction", t.direction), ("result", t.result)];
+        ui.metrics.transfers.get_or_create(&labels(&pairs)).inc();
+    }
     response
 }
 
@@ -392,25 +401,38 @@ async fn loopback_only(
         .headers()
         .get(header::HOST)
         .and_then(|h| h.to_str().ok());
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|p| p.as_str().to_string());
+    let is_file = route.as_deref() == Some(ASSET_FILE);
     if peer.ip().to_canonical().is_loopback() && host.is_some_and(loopback_host) {
-        let route = request
-            .extensions()
-            .get::<MatchedPath>()
-            .map(|p| p.as_str().to_string());
         let mut response = next.run(request).await;
         if response.status() == StatusCode::METHOD_NOT_ALLOWED {
             let allow = match route.as_deref() {
                 Some("/v1/workloads/{namespace}/{deployment}/assets") => "GET, HEAD, POST",
-                Some("/v1/workloads/{namespace}/{deployment}/assets/{digest}") => "GET, HEAD, PUT",
+                Some(ASSET_FILE) => "GET, HEAD, PUT",
                 _ => "GET, HEAD",
             };
             response
                 .headers_mut()
                 .insert(header::ALLOW, HeaderValue::from_static(allow));
+            if is_file {
+                return asset_import::transfer(response, "import", "method");
+            }
         }
         response
     } else {
-        StatusCode::FORBIDDEN.into_response()
+        let response = StatusCode::FORBIDDEN.into_response();
+        if !is_file {
+            return response;
+        }
+        let direction = if request.method() == Method::PUT {
+            "import"
+        } else {
+            "export"
+        };
+        asset_import::transfer(response, direction, "host")
     }
 }
 
@@ -1117,6 +1139,32 @@ enum Unpinnable {
     Unreadable,
 }
 
+/// The CSRF checks of a write route (spec §7.5): `403` for a non-loopback `Origin` or a
+/// `Sec-Fetch-Site` other than `same-origin` or `none`, `415` without `application/json`.
+fn csrf_refusal(headers: &HeaderMap) -> Option<StatusCode> {
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        let ok = origin.to_str().ok().is_some_and(loopback_origin);
+        if !ok {
+            return Some(StatusCode::FORBIDDEN);
+        }
+    }
+    if let Some(site) = headers.get("sec-fetch-site") {
+        let ok = site
+            .to_str()
+            .ok()
+            .is_some_and(|v| v == "same-origin" || v == "none");
+        if !ok {
+            return Some(StatusCode::FORBIDDEN);
+        }
+    }
+    let ct_ok = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("application/json"));
+    (!ct_ok).then_some(StatusCode::UNSUPPORTED_MEDIA_TYPE)
+}
+
 async fn pin_asset(
     State(ui): State<Ui>,
     Path((namespace, deployment)): Path<(String, String)>,
@@ -1126,28 +1174,8 @@ async fn pin_asset(
     if keys(&namespace, &deployment).is_err() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    if let Some(origin) = headers.get(header::ORIGIN) {
-        let ok = origin.to_str().ok().is_some_and(loopback_origin);
-        if !ok {
-            return StatusCode::FORBIDDEN.into_response();
-        }
-    }
-    if let Some(site) = headers.get("sec-fetch-site") {
-        let ok = site
-            .to_str()
-            .ok()
-            .is_some_and(|v| v == "same-origin" || v == "none");
-        if !ok {
-            return StatusCode::FORBIDDEN.into_response();
-        }
-    }
-    let ct_ok = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(';').next())
-        .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("application/json"));
-    if !ct_ok {
-        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    if let Some(status) = csrf_refusal(&headers) {
+        return status.into_response();
     }
     let Ok(bytes) = axum::body::to_bytes(body, MAX_PIN_BODY).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
