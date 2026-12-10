@@ -238,14 +238,16 @@ fn transfers(metrics: &Metrics, result: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// The keys of `ns/pay` in Valkey.
+/// The keys of `ns/pay` in Valkey, sorted (`KEYS` gives no stable order).
 async fn keys_of(ns: &str) -> Vec<String> {
     let mut conn = connection().await;
-    redis::cmd("KEYS")
+    let mut keys: Vec<String> = redis::cmd("KEYS")
         .arg(format!("mimic:v1:{{{ns}/pay}}*"))
         .query_async(&mut conn)
         .await
-        .unwrap()
+        .unwrap();
+    keys.sort();
+    keys
 }
 
 /// Polls `done` until it holds, for at most 10 s.
