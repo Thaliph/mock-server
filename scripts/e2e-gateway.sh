@@ -579,7 +579,7 @@ log "gw_25: a namespace not listed gets no status"
 gw_apply_gateway gw-e2e-other web '{"name": "http", "port": 80, "protocol": "HTTP"}'
 end=$((SECONDS + 30))
 while (( SECONDS < end )); do
-  kubectl -n gw-e2e-other get gateway web -o json | jq -e '
+  kubectl -n gw-e2e-other get gateway web --show-managed-fields -o json | jq -e '
     [.status.conditions[] | [.type, .status, .reason]] == [["Accepted", "Unknown", "Pending"], ["Programmed", "Unknown", "Pending"]]
     and ([.metadata.managedFields[] | select(.manager == "mimic-gateway" and .subresource == "status")] | length) == 0' >/dev/null \
     || gw_fail "gw_25: gw-e2e-other/web got a status from mimic"
