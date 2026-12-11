@@ -214,44 +214,13 @@ spec:
         && oldObject.spec.template.metadata.annotations[k] == object.spec.template.metadata.annotations[k])))
       message: "gateway deployment: spec.template.metadata.annotations must hold no key on CREATE, and on UPDATE only the keys and values already in the cluster, besides gateway.admittedAnnotations"
     - expression: >-
-        {{ $dp }}variables.pod.all(k, k in ['containers', 'automountServiceAccountToken', 'enableServiceLinks', 'securityContext', 'topologySpreadConstraints', 'dnsPolicy', 'restartPolicy', 'terminationGracePeriodSeconds', 'schedulerName'])
-        && (!has(variables.pod.dnsPolicy) || variables.pod.dnsPolicy == 'ClusterFirst')
-        && (!has(variables.pod.restartPolicy) || variables.pod.restartPolicy == 'Always')
-        && (!has(variables.pod.terminationGracePeriodSeconds) || variables.pod.terminationGracePeriodSeconds == 30))
-      message: "gateway deployment: pod spec keys must be containers, automountServiceAccountToken, enableServiceLinks, securityContext, topologySpreadConstraints, and dnsPolicy ClusterFirst, restartPolicy Always, terminationGracePeriodSeconds 30 and schedulerName at their defaults"
-    - expression: >-
         {{ $dp }}has(variables.pod.topologySpreadConstraints) && variables.pod.topologySpreadConstraints == [{'labelSelector': dyn({'matchLabels': {'mimic.platform.io/gateway': variables.v}}),
         'maxSkew': dyn(1), 'topologyKey': dyn('kubernetes.io/hostname'), 'whenUnsatisfiable': dyn('ScheduleAnyway')}])
       message: "gateway deployment: topologySpreadConstraints must be exactly the spread of the gateway pods over kubernetes.io/hostname (spec 7.10)"
     - expression: >-
-        {{ $dc }}variables.container.all(k, k in ['name', 'image', 'command', 'env', 'ports', 'readinessProbe', 'livenessProbe', 'resources', 'securityContext', 'imagePullPolicy', 'terminationMessagePath', 'terminationMessagePolicy'])
-        && variables.container.name == 'gateway'
-        && (!has(variables.container.imagePullPolicy) || variables.container.imagePullPolicy == 'IfNotPresent')
-        && (!has(variables.container.terminationMessagePath) || variables.container.terminationMessagePath == '/dev/termination-log')
-        && (!has(variables.container.terminationMessagePolicy) || variables.container.terminationMessagePolicy == 'File'))
-      message: "gateway deployment: container keys must be name gateway, image, command, env, ports, readinessProbe, livenessProbe, resources, securityContext, and imagePullPolicy, terminationMessagePath and terminationMessagePolicy at their defaults"
-    - expression: >-
-        {{ $dc }}has(variables.container.env) && size(variables.container.env) == 4
-        && ['MIMIC_GATEWAY_PORTS', 'MIMIC_LOG', 'MIMIC_MAX_CONNECTIONS', 'MIMIC_ROLE'].all(n, variables.container.env.exists(e, e.name == n))
-        && variables.container.env.all(e, e.all(k, k in ['name', 'value'])))
-      message: "gateway deployment: env names must be exactly MIMIC_GATEWAY_PORTS, MIMIC_LOG, MIMIC_MAX_CONNECTIONS and MIMIC_ROLE, each with a literal value"
-    - expression: >-
         {{ $dc }}has(variables.container.env)
         && variables.container.env.exists(e, e.name == 'MIMIC_MAX_CONNECTIONS' && has(e.value) && e.value == '{{ $maxConnections }}'))
       message: "gateway deployment: env MIMIC_MAX_CONNECTIONS must be gateway.maxConnections"
-    - expression: >-
-        {{ $dc }}!has(variables.container.ports) || variables.container.ports.all(p, p.all(k, k in ['containerPort', 'name', 'protocol'])
-        && (!has(p.protocol) || p.protocol == 'TCP')))
-      message: "gateway deployment: container port keys must be containerPort, name and protocol TCP"
-{{- range $probe := list "readinessProbe" "livenessProbe" }}
-    - expression: >-
-        {{ $dc }}!has(variables.container.{{ $probe }}) || (
-        variables.container.{{ $probe }}.all(k, k in ['httpGet', 'initialDelaySeconds', 'timeoutSeconds', 'periodSeconds', 'successThreshold', 'failureThreshold', 'terminationGracePeriodSeconds'])
-        && has(variables.container.{{ $probe }}.httpGet)
-        && variables.container.{{ $probe }}.httpGet.all(k, k in ['path', 'port', 'scheme'])
-        && (!has(variables.container.{{ $probe }}.httpGet.scheme) || variables.container.{{ $probe }}.httpGet.scheme == 'HTTP')))
-      message: "gateway deployment: {{ $probe }} keys must be httpGet with path, port and scheme HTTP, and the timing keys"
-{{- end }}
     - expression: >-
         {{ $dp }}has(object.spec.template.metadata.labels)
         && 'mimic.platform.io/gateway' in object.spec.template.metadata.labels
@@ -299,6 +268,8 @@ spec:
 {{- end }}
     - expression: '{{ $dc }}!has(variables.container.lifecycle))'
       message: "gateway deployment: lifecycle must be absent"
+    - expression: '{{ $dp }}!has(variables.pod.hostNetwork) || variables.pod.hostNetwork == false)'
+      message: "gateway deployment: hostNetwork must be absent or false"
     - expression: >-
         {{ $dc }}!has(variables.container.ports)
         || variables.container.ports.all(p, (!has(p.hostPort) || p.hostPort == 0) && (!has(p.hostIP) || p.hostIP == '')))
@@ -311,8 +282,6 @@ spec:
       message: "gateway deployment: serviceAccountName must be default"
     - expression: '{{ $dp }}has(variables.pod.enableServiceLinks) && variables.pod.enableServiceLinks == false)'
       message: "gateway deployment: enableServiceLinks must be false"
-    - expression: '{{ $dp }}!has(variables.pod.hostNetwork) || variables.pod.hostNetwork == false)'
-      message: "gateway deployment: hostNetwork must be absent or false"
     - expression: '{{ $dp }}!has(variables.pod.hostPID) || variables.pod.hostPID == false)'
       message: "gateway deployment: hostPID must be absent or false"
     - expression: '{{ $dp }}!has(variables.pod.hostIPC) || variables.pod.hostIPC == false)'
@@ -365,6 +334,37 @@ spec:
     - expression: >-
         {{ $dc }}has(variables.container.resources) && variables.container.resources == {{ toJson .Values.gateway.resources }})
       message: "gateway deployment: resources must be those of gateway.resources"
+    - expression: >-
+        {{ $dp }}variables.pod.all(k, k in ['containers', 'automountServiceAccountToken', 'enableServiceLinks', 'securityContext', 'topologySpreadConstraints', 'dnsPolicy', 'restartPolicy', 'terminationGracePeriodSeconds', 'schedulerName'])
+        && (!has(variables.pod.dnsPolicy) || variables.pod.dnsPolicy == 'ClusterFirst')
+        && (!has(variables.pod.restartPolicy) || variables.pod.restartPolicy == 'Always')
+        && (!has(variables.pod.terminationGracePeriodSeconds) || variables.pod.terminationGracePeriodSeconds == 30))
+      message: "gateway deployment: pod spec keys must be containers, automountServiceAccountToken, enableServiceLinks, securityContext, topologySpreadConstraints, and dnsPolicy ClusterFirst, restartPolicy Always, terminationGracePeriodSeconds 30 and schedulerName at their defaults"
+    - expression: >-
+        {{ $dc }}variables.container.all(k, k in ['name', 'image', 'command', 'env', 'ports', 'readinessProbe', 'livenessProbe', 'resources', 'securityContext', 'imagePullPolicy', 'terminationMessagePath', 'terminationMessagePolicy'])
+        && variables.container.name == 'gateway'
+        && (!has(variables.container.imagePullPolicy) || variables.container.imagePullPolicy == 'IfNotPresent')
+        && (!has(variables.container.terminationMessagePath) || variables.container.terminationMessagePath == '/dev/termination-log')
+        && (!has(variables.container.terminationMessagePolicy) || variables.container.terminationMessagePolicy == 'File'))
+      message: "gateway deployment: container keys must be name gateway, image, command, env, ports, readinessProbe, livenessProbe, resources, securityContext, and imagePullPolicy, terminationMessagePath and terminationMessagePolicy at their defaults"
+    - expression: >-
+        {{ $dc }}has(variables.container.env) && size(variables.container.env) == 4
+        && ['MIMIC_GATEWAY_PORTS', 'MIMIC_LOG', 'MIMIC_MAX_CONNECTIONS', 'MIMIC_ROLE'].all(n, variables.container.env.exists(e, e.name == n))
+        && variables.container.env.all(e, e.all(k, k in ['name', 'value'])))
+      message: "gateway deployment: env names must be exactly MIMIC_GATEWAY_PORTS, MIMIC_LOG, MIMIC_MAX_CONNECTIONS and MIMIC_ROLE, each with a literal value"
+    - expression: >-
+        {{ $dc }}!has(variables.container.ports) || variables.container.ports.all(p, p.all(k, k in ['containerPort', 'name', 'protocol'])
+        && (!has(p.protocol) || p.protocol == 'TCP')))
+      message: "gateway deployment: container port keys must be containerPort, name and protocol TCP"
+{{- range $probe := list "readinessProbe" "livenessProbe" }}
+    - expression: >-
+        {{ $dc }}!has(variables.container.{{ $probe }}) || (
+        variables.container.{{ $probe }}.all(k, k in ['httpGet', 'initialDelaySeconds', 'timeoutSeconds', 'periodSeconds', 'successThreshold', 'failureThreshold', 'terminationGracePeriodSeconds'])
+        && has(variables.container.{{ $probe }}.httpGet)
+        && variables.container.{{ $probe }}.httpGet.all(k, k in ['path', 'port', 'scheme'])
+        && (!has(variables.container.{{ $probe }}.httpGet.scheme) || variables.container.{{ $probe }}.httpGet.scheme == 'HTTP')))
+      message: "gateway deployment: {{ $probe }} keys must be httpGet with path, port and scheme HTTP, and the timing keys"
+{{- end }}
     # Services.
 {{- $serviceKeys := list "'type'" "'selector'" "'ports'" "'sessionAffinity'" "'internalTrafficPolicy'" }}
 {{- if has .Values.gateway.serviceType (list "NodePort" "LoadBalancer") }}
@@ -375,21 +375,22 @@ spec:
 {{- end }}
 {{- $serviceKeys = concat $serviceKeys (list "'clusterIP'" "'clusterIPs'" "'ipFamilies'" "'ipFamilyPolicy'") }}
     - expression: >-
-        !variables.isService || (object.spec.all(k, k in [{{ join ", " $serviceKeys }}])
-        && (!has(object.spec.allocateLoadBalancerNodePorts) || object.spec.allocateLoadBalancerNodePorts == true))
-      message: "gateway service: spec keys must be type, selector, ports, the defaults sessionAffinity, internalTrafficPolicy, externalTrafficPolicy and allocateLoadBalancerNodePorts of the type, and the addresses"
-    - expression: >-
         !variables.isService || request.operation == 'CREATE' || (
         (has(object.spec.clusterIP) ? object.spec.clusterIP : '') == (has(oldObject.spec.clusterIP) ? oldObject.spec.clusterIP : '')
         && (has(object.spec.clusterIPs) ? object.spec.clusterIPs : dyn([])) == (has(oldObject.spec.clusterIPs) ? oldObject.spec.clusterIPs : dyn([])))
       message: "gateway service: clusterIP and clusterIPs must not change on UPDATE"
     - expression: >-
-        !variables.isService || !has(object.spec.ports) || object.spec.ports.all(p, p.all(k, k in ['name', 'port', 'targetPort', 'protocol', 'nodePort']))
-      message: "gateway service: port keys must be name, port, targetPort, protocol and nodePort"
-    - expression: >-
         !variables.isService || request.operation == 'CREATE' || !has(object.spec.ports) || !has(oldObject.spec.ports)
         || object.spec.ports.all(p, !has(p.nodePort) || oldObject.spec.ports.all(o, o.port != p.port || !has(o.nodePort) || o.nodePort == p.nodePort))
       message: "gateway service: nodePort must not change on UPDATE"
+    - expression: >-
+        !variables.isService || (
+        (!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0)
+        && (!has(object.spec.externalName) || object.spec.externalName == '')
+        && (!has(object.spec.loadBalancerIP) || object.spec.loadBalancerIP == '')
+        && (!has(object.spec.loadBalancerSourceRanges) || size(object.spec.loadBalancerSourceRanges) == 0)
+        && (!has(object.spec.loadBalancerClass) || object.spec.loadBalancerClass == ''))
+      message: "gateway service: externalIPs, externalName, loadBalancerIP, loadBalancerSourceRanges and loadBalancerClass must be absent"
     - expression: "!variables.isService || (has(object.spec.type) ? object.spec.type : 'ClusterIP') == '{{ .Values.gateway.serviceType }}'"
       message: "gateway service: spec.type must be gateway.serviceType"
     - expression: >-
@@ -403,14 +404,6 @@ spec:
       message: "gateway service: spec.ports must be TCP, not 15100, with targetPort equal to port"
     - expression: >-
         !variables.isService || (
-        (!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0)
-        && (!has(object.spec.externalName) || object.spec.externalName == '')
-        && (!has(object.spec.loadBalancerIP) || object.spec.loadBalancerIP == '')
-        && (!has(object.spec.loadBalancerSourceRanges) || size(object.spec.loadBalancerSourceRanges) == 0)
-        && (!has(object.spec.loadBalancerClass) || object.spec.loadBalancerClass == ''))
-      message: "gateway service: externalIPs, externalName, loadBalancerIP, loadBalancerSourceRanges and loadBalancerClass must be absent"
-    - expression: >-
-        !variables.isService || (
         (!has(object.spec.externalTrafficPolicy) || object.spec.externalTrafficPolicy == 'Cluster')
         && (!has(object.spec.internalTrafficPolicy) || object.spec.internalTrafficPolicy == 'Cluster'))
       message: "gateway service: externalTrafficPolicy and internalTrafficPolicy must be absent or Cluster"
@@ -418,19 +411,26 @@ spec:
       message: "gateway service: sessionAffinity must be absent or None"
     - expression: '!variables.isService || !has(object.spec.publishNotReadyAddresses) || object.spec.publishNotReadyAddresses == false'
       message: "gateway service: publishNotReadyAddresses must be absent or false"
+    - expression: >-
+        !variables.isService || (object.spec.all(k, k in [{{ join ", " $serviceKeys }}])
+        && (!has(object.spec.allocateLoadBalancerNodePorts) || object.spec.allocateLoadBalancerNodePorts == true))
+      message: "gateway service: spec keys must be type, selector, ports, the defaults sessionAffinity, internalTrafficPolicy, externalTrafficPolicy and allocateLoadBalancerNodePorts of the type, and the addresses"
+    - expression: >-
+        !variables.isService || !has(object.spec.ports) || object.spec.ports.all(p, p.all(k, k in ['name', 'port', 'targetPort', 'protocol', 'nodePort']))
+      message: "gateway service: port keys must be name, port, targetPort, protocol and nodePort"
     # PodDisruptionBudgets.
-    - expression: "!variables.isPdb || object.spec.all(k, k in ['selector', 'maxUnavailable'])"
-      message: "gateway poddisruptionbudget: spec keys must be selector and maxUnavailable only"
     - expression: >-
         !variables.isPdb || (has(object.spec.selector)
         && object.spec.selector == {'matchLabels': {'mimic.platform.io/gateway': variables.v}})
       message: "gateway poddisruptionbudget: spec.selector must be matchLabels mimic.platform.io/gateway only"
+    - expression: '!variables.isPdb || !has(object.spec.minAvailable)'
+      message: "gateway poddisruptionbudget: spec.minAvailable must be absent"
     - expression: >-
         !variables.isPdb || (has(object.spec.maxUnavailable)
         && type(object.spec.maxUnavailable) == int && object.spec.maxUnavailable == 1)
       message: "gateway poddisruptionbudget: spec.maxUnavailable must be the number 1"
-    - expression: '!variables.isPdb || !has(object.spec.minAvailable)'
-      message: "gateway poddisruptionbudget: spec.minAvailable must be absent"
+    - expression: "!variables.isPdb || object.spec.all(k, k in ['selector', 'maxUnavailable'])"
+      message: "gateway poddisruptionbudget: spec keys must be selector and maxUnavailable only"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
