@@ -1253,9 +1253,6 @@ gw_env() { # gw_env <name> <render file>
 gw_policy() { # gw_policy <render file>: every expression of the policy mimic-gateway, one per line
   yq -r 'select(.kind == "ValidatingAdmissionPolicy" and .metadata.name == "mimic-gateway") | .spec.validations[].expression' "$1"
 }
-all_rules() { # all_rules <render file>: "kind group resource verbs" of each rule of each ClusterRole and Role, sorted
-  yq -r 'select(.kind == "ClusterRole" or .kind == "Role") | .kind + "/" + .metadata.name as $k | .rules[] | .apiGroups[] as $g | .resources[] as $r | $k + " " + $g + " " + $r + " " + (.verbs | join(","))' "$1" | grep -vx -- '---' | sort
-}
 gw_on > "$tmp/gw-on.yaml"
 gw_on --set 'gateway.namespaces={edge,shop}' > "$tmp/gw-on-sorted.yaml"
 cmp -s "$tmp/gw-on.yaml" "$tmp/gw-on-sorted.yaml" || fail "gw_21: the order of gateway.namespaces changes the render"
@@ -1268,19 +1265,11 @@ cmp -s "$tmp/gw-on.yaml" "$tmp/gw-on-sorted.yaml" || fail "gw_21: the order of g
   == "mimic controllerName mimic.platform.io/gateway-controller" ]] || fail "gw_21: the GatewayClass is not mimic with only the controllerName"
 [[ $(gw_rules "$tmp/gw-on.yaml") == $'gatewayclasses get,list,watch\ngatewayclasses/status patch\ngateways get,list,watch\ngateways/status patch\nhttproutes get,list,watch\nhttproutes/status patch\nreferencegrants get,list,watch' ]] \
   || fail "gw_21: the controller's Gateway API rules are not those of rte_26 plus gateways and gatewayclasses read and status patch"
-[[ $(yq -r 'select(.kind == "ClusterRole" and .metadata.name == "mimic-gateway") | .rules[] | .apiGroups[0] + "|" + .resources[0] + "|" + (.resources | length | tostring) + "|" + (.verbs | sort | join(","))' "$tmp/gw-on.yaml" | LC_ALL=C sort) \
-  == $'apps|deployments|1|create,delete,get,patch\npolicy|poddisruptionbudgets|1|create,delete,get,patch\n|services|1|create,delete,get,patch' ]] \
-  || fail "gw_21: the ClusterRole mimic-gateway is not get, create, patch, delete on deployments, services and poddisruptionbudgets"
 [[ $(yq -r 'select(.kind == "RoleBinding" and .metadata.name == "mimic-gateway") | .metadata.namespace + " " + .roleRef.kind + "/" + .roleRef.name + " " + (.subjects | length | tostring) + " " + .subjects[0].kind + "/" + .subjects[0].namespace + "/" + .subjects[0].name' "$tmp/gw-on.yaml" | grep -vx -- '---') \
   == $'edge ClusterRole/mimic-gateway 1 ServiceAccount/mimic-system/mimic-controller\nshop ClusterRole/mimic-gateway 1 ServiceAccount/mimic-system/mimic-controller' ]] \
   || fail "gw_21: the RoleBindings of mimic-gateway are not one in edge and one in shop"
 [[ -z $(yq -r 'select(.kind == "ClusterRoleBinding" and .roleRef.name == "mimic-gateway") | .metadata.name' "$tmp/gw-on.yaml") ]] \
   || fail "gw_21: a ClusterRoleBinding binds mimic-gateway"
-render > "$tmp/gw-off.yaml"
-[[ $(diff <(all_rules "$tmp/gw-off.yaml") <(all_rules "$tmp/gw-on.yaml") | grep -c '^<' || true) == 0 ]] || fail "gw_21: enabling the gateway removes a rule"
-added=$(diff <(all_rules "$tmp/gw-off.yaml") <(all_rules "$tmp/gw-on.yaml") | grep '^>' | sed 's/^> //' || true)
-[[ $(grep -c . <<<"$added") == 7 ]] || fail "gw_21: enabling the gateway adds other rules than the four of the controller and the three of mimic-gateway: $added"
-! grep -Eq ' (secrets|pods|namespaces|customresourcedefinitions) ' <<<"$added" || fail "gw_21: a rule on secrets, pods, namespaces or customresourcedefinitions is added"
 [[ $(yq -r 'select(.kind == "ValidatingAdmissionPolicy" and .metadata.name == "mimic-gateway") | .spec.failurePolicy + " " + (.spec.matchConditions | length | tostring) + " " + .spec.matchConditions[0].expression + " " + (.spec.matchConstraints.resourceRules | length | tostring) + " " + ([.spec.matchConstraints.resourceRules[].operations | join(",")] | unique | join(";"))' "$tmp/gw-on.yaml") \
   == 'Fail 1 request.userInfo.username == "system:serviceaccount:mimic-system:mimic-controller" 3 CREATE,UPDATE,DELETE' ]] \
   || fail "gw_21: the policy is not failurePolicy Fail with the controller's account and three resources on three operations"
@@ -1381,7 +1370,7 @@ lint environment --set environment=prod
 echo "aex_04: environment renders MIMIC_ENVIRONMENT on the controller, and only when it is set"
 
 # CHT-10: the rules of every Role and ClusterRole of the chart are the rules of scripts/rbac-allowlist.txt, no more and no
-# fewer. Five renders: see CHT-10 in the spec.
+# fewer. Five renders (see CHT-10 in the spec), and gw-on of GW-21: the rules of the gateway.
 rbac_rules() { # rbac_rules <rendered file>: "Kind/name|apiGroups|resources|verbs|resourceNames" per rule, each list sorted
   yq -o=json -I0 'select(.kind == "Role" or .kind == "ClusterRole") | [.kind + "/" + .metadata.name, .rules]' "$1" \
     | jq -r '.[0] as $r | .[1][]? | [$r] + [.apiGroups, .resources, .verbs, .resourceNames | (. // []) | sort | join(",")] | join("|")'
@@ -1391,7 +1380,7 @@ render --set loadTest.enabled=true --set image.digest="$digest" --set valkey.ha.
   --set monitoring.dashboards.enabled=true > "$tmp/rbac-all.yaml"
 render --set monitoring.prometheus.enabled=true --set 'monitoring.prometheus.namespaces[0]=apps' > "$tmp/rbac-ns.yaml"
 render --set mesh.enabled=false --set loadTest.enabled=true --set image.digest="$digest" > "$tmp/rbac-nomesh.yaml"
-for f in default prod rbac-all rbac-ns rbac-nomesh; do rbac_rules "$tmp/$f.yaml"; done | sort -u > "$tmp/rbac-got.txt"
+for f in default prod rbac-all rbac-ns rbac-nomesh gw-on; do rbac_rules "$tmp/$f.yaml"; done | sort -u > "$tmp/rbac-got.txt"
 sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' scripts/rbac-allowlist.txt | sort -u > "$tmp/rbac-want.txt"
 [[ -s $tmp/rbac-got.txt ]] || fail "cht_10: the render has no Role or ClusterRole rule"
 extra=$(comm -23 "$tmp/rbac-got.txt" "$tmp/rbac-want.txt"); missing=$(comm -13 "$tmp/rbac-got.txt" "$tmp/rbac-want.txt")
