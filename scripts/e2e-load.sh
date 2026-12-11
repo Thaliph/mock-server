@@ -51,16 +51,6 @@ WORK=$(mktemp -d)
 # Set while the objects of ADM-61 may exist: cleanup() deletes them (a failed or killed --suite).
 ADM_61_CLEANUP=""
 
-# found <grep args>: 0 on a match, 1 on none; an error of grep stops the script.
-found() {
-  local status=0
-  grep "$@" >/dev/null || status=$?
-  if (( status > 1 )); then
-    echo "FAIL grep exited with status $status" >&2
-    exit 1
-  fi
-  return "$status"
-}
 log() { printf '\n== %s\n' "$*"; }
 fail() {
   echo "FAIL $*" >&2
@@ -156,12 +146,6 @@ c_t0=0
 
 # exists <kubectl get arguments>: the object is there.
 exists() { kubectl get "$@" -o name >/dev/null 2>&1; }
-# absent <kubectl get arguments>: the object is NotFound; any other error is not an absence.
-absent() {
-  local out
-  if out=$(kubectl get "$@" -o name 2>&1); then return 1; fi
-  [[ $out == *NotFound* ]]
-}
 # run_status <ns> <name>: phase/reason of a MimicLoadTest.
 run_status() { kubectl -n "$1" get mimicloadtest "$2" -o jsonpath='{.status.phase}/{.status.reason}' 2>/dev/null; }
 # run_is <ns> <name> <pattern>: the status of the run matches the glob pattern (Running/*, Aborted/ModeLeft).

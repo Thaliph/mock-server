@@ -10,6 +10,7 @@ use super::input::{
     Config, FaultSpec, MIMIC_GROUP, ReferenceGrant, RouteMatch, Snapshot, TargetKind,
 };
 use super::route::{MatchView, match_unsupported, match_view};
+pub use crate::condition::Condition;
 
 /// `loadBalancer.slowStart` when no `MimicConfig` sets it, in seconds.
 pub const DEFAULT_SLOW_START_SECS: u32 = 30;
@@ -523,32 +524,6 @@ pub fn consents(
                 })
         })
     })
-}
-
-/// One status condition.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Condition {
-    pub ok: bool,
-    pub reason: String,
-    pub message: String,
-}
-
-impl Condition {
-    pub(super) fn ok(reason: &str) -> Condition {
-        Condition {
-            ok: true,
-            reason: reason.into(),
-            message: String::new(),
-        }
-    }
-
-    pub(super) fn refused(reason: &str, message: String) -> Condition {
-        Condition {
-            ok: false,
-            reason: reason.into(),
-            message,
-        }
-    }
 }
 
 /// `status.conditions` of a `MimicConfig`.

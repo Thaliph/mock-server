@@ -29,6 +29,15 @@ ClusterRole/mimic-controller|gateway.networking.k8s.io|httproutes|get,list,watch
 ClusterRole/mimic-controller|gateway.networking.k8s.io|httproutes/status|patch|
 ClusterRole/mimic-controller|gateway.networking.k8s.io|referencegrants|get,list,watch|
 
+# Controller, gateway.enabled: read the Gateways and the GatewayClasses, patch their status (spec §7.10).
+ClusterRole/mimic-controller|gateway.networking.k8s.io|gatewayclasses,gateways|get,list,watch|
+ClusterRole/mimic-controller|gateway.networking.k8s.io|gatewayclasses/status,gateways/status|patch|
+
+# The gateway objects, gateway.enabled: bound by a RoleBinding in each listed namespace only, never cluster-wide.
+ClusterRole/mimic-gateway|apps|deployments|create,delete,get,patch|
+ClusterRole/mimic-gateway||services|create,delete,get,patch|
+ClusterRole/mimic-gateway|policy|poddisruptionbudgets|create,delete,get,patch|
+
 # Controller: load tests (Jobs and NetworkPolicies).
 ClusterRole/mimic-controller|batch|jobs|create,delete,get,list,watch|
 ClusterRole/mimic-controller|networking.k8s.io|networkpolicies|create,delete|

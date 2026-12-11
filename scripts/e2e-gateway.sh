@@ -1,0 +1,610 @@
+#!/usr/bin/env bash
+# The mimic Gateway on a kind cluster of its own (spec §12.47 GW-23 to GW-28, #456; the audit fixes #574, #575, #576).
+# Usage: CLUSTER=<name> [NODE_IMAGE=kindest/node:…] [KEEP_CLUSTER=0|1] [SKIP_BUILD=0|1] [TAG=…] [IMAGE=…] [INIT_IMAGE=…]
+#        scripts/e2e-gateway.sh
+# The script creates the cluster and deletes it on exit (KEEP_CLUSTER=1: only its namespaces). Exit 2 on a usage error.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+if (( $# > 0 )); then
+  sed -n '3,4s/^# //p' "$0" >&2
+  exit 2
+fi
+
+CLUSTER=${CLUSTER:-}
+if [[ -z $CLUSTER || $CLUSTER == mimic-e2e ]]; then
+  echo "FAIL CLUSTER must be set to a non-default cluster name (never mimic-e2e)" >&2
+  exit 2
+fi
+
+# The cleanup below deletes $CLUSTER, so never adopt a cluster that already exists.
+if kind get clusters 2>/dev/null | grep -qx -- "$CLUSTER"; then
+  echo "FAIL kind cluster $CLUSTER already exists; use a new CLUSTER name (this script deletes its cluster on exit)" >&2
+  exit 2
+fi
+
+NS=mimic-system
+RELEASE=mimic
+CTL=system:serviceaccount:mimic-system:mimic-controller
+POLICY="ValidatingAdmissionPolicy 'mimic-gateway' with binding 'mimic-gateway' denied request"
+TAG=${TAG:-gw-$(git rev-parse --short HEAD 2>/dev/null || echo dev)}
+IMAGE=${IMAGE:-ghcr.io/thaliph/mimic:$TAG}
+INIT_IMAGE=${INIT_IMAGE:-ghcr.io/thaliph/mimic-init:$TAG}
+KEEP_CLUSTER=${KEEP_CLUSTER:-0}
+SKIP_BUILD=${SKIP_BUILD:-0}
+NAMESPACES=(gw-e2e gw-e2e-other gw-e2e-bound gw-e2e-client)
+
+BUILT=0
+WORK=$(mktemp -d)
+
+log() { echo "==> $*"; }
+
+# shellcheck source=scripts/e2e/lib.sh
+source scripts/e2e/lib.sh
+
+cleanup() {
+  if [[ $KEEP_CLUSTER == 1 && -n ${E2E_KUBECONFIG:-} ]] && e2e_on_cluster; then
+    kubectl delete namespace "${NAMESPACES[@]}" --ignore-not-found --wait=false --request-timeout=20s >/dev/null 2>&1 || true
+  fi
+  if [[ $BUILT == 1 ]]; then
+    docker rmi "$IMAGE" "$INIT_IMAGE" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$WORK"
+  if [[ $KEEP_CLUSTER != 1 ]]; then
+    timeout 120 kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
+  fi
+  e2e_kubeconfig_cleanup
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# --- helpers ---------------------------------------------------------------------------------------------------------
+# gw_fail <text>: the FAIL line, then the Gateways with their status, the gateway pods, both controller logs and the
+# last events. No other object body. Exit 1.
+gw_fail() {
+  echo "FAIL $*" >&2
+  {
+    echo "--- Gateways (status)"
+    kubectl get gateways.gateway.networking.k8s.io -A -o json \
+      | jq -c '.items[] | {namespace: .metadata.namespace, name: .metadata.name, status}'
+    echo "--- gateway pods"
+    kubectl get pods -A -l app.kubernetes.io/name=mimic-gateway -o wide
+    echo "--- controller logs"
+    kubectl -n "$NS" logs -l app.kubernetes.io/name=mimic-controller --prefix --tail=50
+    echo "--- events"
+    kubectl get events -A --sort-by=.lastTimestamp | tail -n 15
+  } >&2 2>&1 || true
+  exit 1
+}
+
+# gw_cond <ns> <kind/name> <type>: "<status> <reason>" of the condition; "" when absent; "stale" when its
+# observedGeneration is not metadata.generation.
+gw_cond() {
+  local args=()
+  [[ -z $1 ]] || args=(-n "$1")
+  kubectl "${args[@]}" get "$2" -o json | jq -r --arg t "$3" '
+    .metadata.generation as $g | ([.status.conditions[]? | select(.type == $t)] | first) as $c
+    | if $c == null then "" elif ($c.observedGeneration // $g) != $g then "stale" else "\($c.status) \($c.reason)" end'
+}
+
+# gw_admitted <id> <file>: the controller's server dry run of the file is admitted.
+gw_admitted() {
+  local out
+  out=$(kubectl --as="$CTL" create --dry-run=server -f "$2" 2>&1) || gw_fail "gw_27: $1: $out"
+}
+
+# gw_refused <id> <part> <kubectl args...>: the command, as the controller, fails, and its output holds $POLICY and <part>.
+gw_refused() {
+  local id=$1 part=$2 out
+  shift 2
+  if out=$(kubectl --as="$CTL" "$@" 2>&1); then gw_fail "gw_27: $id was admitted"; fi
+  found -F -e "$POLICY" <<<"$out" || gw_fail "gw_27: $id: $out"
+  found -F -e "$part" <<<"$out" || gw_fail "gw_27: $id: $out"
+}
+
+# gw_jq <base> <filter> <out>: the base object of $WORK, changed by the filter (with as_gateway, $ref, $repo, $tag).
+gw_jq() {
+  jq --arg ref "$ref" --arg repo "$repo" --arg tag "$TAG" "$JQ_DEFS $2" "$WORK/$1.json" > "$3"
+}
+
+# gw_case <id> <part> <base> <filter>: the filter on $WORK/<base>.json, then gw_refused … create --dry-run=server.
+gw_case() {
+  gw_jq "$3" "$4" "$WORK/case.json" || gw_fail "gw_27: $1: the filter does not apply: $4"
+  gw_refused "$1" "$2" create --dry-run=server -f "$WORK/case.json"
+}
+
+# can_i <yes|no> <args...>: `kubectl auth can-i` as the controller answers <yes|no>.
+can_i() {
+  local want=$1 got
+  shift
+  got=$(kubectl auth can-i --as="$CTL" "$@" 2>/dev/null) || true
+  [[ $got == "$want" ]]
+}
+# gw_can <yes|no> <desc> <args...>: as can_i, a mismatch fails.
+gw_can() {
+  local want=$1 desc=$2
+  shift 2
+  can_i "$want" "$@" || gw_fail "gw_26: $desc (want $want, got '$(kubectl auth can-i --as="$CTL" "$@" 2>/dev/null || true)')"
+}
+
+# gw_http <url>: from container curl, "<status> <x-mimic-error or -> <content-length or ->".
+gw_http() {
+  local head
+  head=$(timeout 90 kubectl -n gw-e2e-client exec client -c curl -- curl -sS -D - -o /dev/null --max-time 5 "$1") || return 1
+  awk 'NR == 1 { s = $2 } tolower($1) == "x-mimic-error:" { e = $2 } tolower($1) == "content-length:" { l = $2 }
+    END { printf "%s %s %s\n", s, (e == "" ? "-" : e), (l == "" ? "-" : l) }' <<<"${head//$'\r'/}"
+}
+
+# gw_restarts: the sum of restartCount over the gateway pods in gw-e2e.
+gw_restarts() {
+  kubectl -n gw-e2e get pods -l app.kubernetes.io/name=mimic-gateway -o json \
+    | jq '[.items[].status.containerStatuses[]?.restartCount] | add // 0'
+}
+
+# gw_py <timeout> <args...>: scripts/e2e/apps/gateway_client.py in container py of the client pod.
+gw_py() {
+  local t=$1
+  shift
+  timeout "$t" kubectl -n gw-e2e-client exec client -c py -- python3 /app/gateway_client.py "$@"
+}
+
+# gw_apply_gateway <ns> <name> <listener JSON>: a Gateway of class mimic with one listener.
+gw_apply_gateway() {
+  jq -n --arg ns "$1" --arg name "$2" --argjson listener "$3" '{apiVersion: "gateway.networking.k8s.io/v1", kind: "Gateway",
+    metadata: {namespace: $ns, name: $name}, spec: {gatewayClassName: "mimic", listeners: [$listener]}}' \
+    | kubectl apply -f - >/dev/null
+}
+
+# gw_versions: the resource versions of the Gateway web, its Deployment and its Service, one line.
+gw_versions() {
+  kubectl -n gw-e2e get gateway/web deploy/web-mimic svc/web-mimic -o json \
+    | jq -r '[.items[] | .kind + "/" + .metadata.name + "=" + .metadata.resourceVersion] | join(" ")'
+}
+
+# controllers_ready: the number of Ready controller pods that are not being deleted.
+controllers_ready() {
+  kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o json \
+    | jq '[.items[] | select(.metadata.deletionTimestamp == null)
+           | select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))] | length'
+}
+
+# --- set-up ----------------------------------------------------------------------------------------------------------
+e2e_cluster_up
+e2e_load_images
+
+digest=$(e2e_image_digest "$IMAGE" || true)
+[[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || gw_fail "gw_27: no digest of $IMAGE on the node (got '$digest')"
+repo=${IMAGE%:*}
+ref="$repo@$digest"
+# The chart pulls the image by digest and pullPolicy is Never: containerd knows the image by its tag only, so the node
+# gets the digest reference as an alias of the same image.
+docker exec "$CLUSTER-control-plane" ctr -n k8s.io images tag --force "$IMAGE" "$ref" >/dev/null
+
+# The Gateway API standard CRDs pinned by scripts/e2e.sh (RTE-25): one pin, read from there. Never deleted here: the
+# cluster goes anyway.
+gw_version=$(sed -n 's/^gw_version=//p' scripts/e2e.sh)
+gw_sha256=$(sed -n 's/^gw_sha256=//p' scripts/e2e.sh)
+[[ -n $gw_version && $gw_sha256 =~ ^[0-9a-f]{64}$ ]] || gw_fail "the Gateway API pin of scripts/e2e.sh is not readable"
+curl -fsSL --max-time 120 -o "$WORK/gateway-standard.yaml" \
+  "https://github.com/kubernetes-sigs/gateway-api/releases/download/$gw_version/standard-install.yaml" \
+  || gw_fail "cannot download the Gateway API $gw_version standard CRDs"
+[[ $(sha256sum "$WORK/gateway-standard.yaml" | cut -d' ' -f1) == "$gw_sha256" ]] \
+  || gw_fail "the Gateway API $gw_version standard CRDs do not match the pinned digest"
+kubectl apply --server-side -f "$WORK/gateway-standard.yaml" >/dev/null
+kubectl wait --for=condition=Established --timeout=60s \
+  crd/gateways.gateway.networking.k8s.io crd/gatewayclasses.gateway.networking.k8s.io >/dev/null
+
+for ns in "$NS" "${NAMESPACES[@]}"; do
+  kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+done
+kubectl label --overwrite namespace gw-e2e \
+  mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=restricted >/dev/null
+
+GW_VALUES=(--set image.digest="$digest" --set gateway.enabled=true --set 'gateway.namespaces={gw-e2e}'
+  --set-json 'gateway.admittedAnnotations=["example.com/neg"]')
+
+log "gw_27: the API server admits the rendered policy (server dry run)"
+helm template "$RELEASE" deploy/helm/mimic -n "$NS" --show-only templates/gateway.yaml \
+  --set image.repository="$repo" --set image.tag="$TAG" "${GW_VALUES[@]}" \
+  --api-versions gateway.networking.k8s.io/v1/Gateway --api-versions gateway.networking.k8s.io/v1/GatewayClass \
+  > "$WORK/gateway.yaml" || gw_fail "gw_27: the gateway template does not render"
+out=$(kubectl create --dry-run=server -f "$WORK/gateway.yaml" 2>&1) \
+  || gw_fail "gw_27: the API server refuses the gateway template: $out"
+
+log "helm install with gateway.enabled"
+e2e_helm_install "$RELEASE" "$NS" "$IMAGE" "$INIT_IMAGE" "${GW_VALUES[@]}" >/dev/null
+
+kubectl -n gw-e2e-client create configmap gateway-client --from-file=gateway_client.py=scripts/e2e/apps/gateway_client.py >/dev/null
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata: {name: client, namespace: gw-e2e-client}
+spec:
+  terminationGracePeriodSeconds: 1
+  containers:
+    - {name: curl, image: "$(scripts/pinned-image.sh e2e-curl)", command: [sleep, "3600"]}
+    - name: py
+      image: "$(scripts/pinned-image.sh e2e-app)"
+      command: [sleep, "3600"]
+      volumeMounts: [{name: code, mountPath: /app, readOnly: true}]
+  volumes:
+    - {name: code, configMap: {name: gateway-client}}
+YAML
+kubectl -n gw-e2e-client wait --for=condition=Ready pod/client --timeout=120s >/dev/null || gw_fail "the client pod is not Ready"
+
+# --- GW-27: the admission policy -------------------------------------------------------------------------------------
+# The base objects: the goldens of mimic_core, in gw-e2e, the Deployment with the image under test.
+golden=crates/mimic-core/src/gateway/golden
+jq --arg ref "$ref" '.metadata.namespace = "gw-e2e" | .spec.template.spec.containers[0].image = $ref' \
+  "$golden/deployment.json" > "$WORK/deployment.json"
+jq '.metadata.namespace = "gw-e2e"' "$golden/service.json" > "$WORK/service.json"
+jq '.metadata.namespace = "gw-e2e"' "$golden/pod_disruption_budget.json" > "$WORK/pdb.json"
+# as_gateway(g): the object of the Gateway g: its name, labels, owner reference, selectors and pod label.
+JQ_DEFS='def as_gateway(g): .metadata.name = (g + "-mimic")
+  | .metadata.labels["mimic.platform.io/gateway"] = g | .metadata.labels["gateway.networking.k8s.io/gateway-name"] = g
+  | .metadata.ownerReferences[0].name = g
+  | if .kind == "Deployment" then
+      .spec.selector.matchLabels["mimic.platform.io/gateway"] = g
+      | .spec.template.metadata.labels["mimic.platform.io/gateway"] = g
+      | .spec.template.spec.topologySpreadConstraints[0].labelSelector.matchLabels["mimic.platform.io/gateway"] = g
+    elif .kind == "Service" then .spec.selector["mimic.platform.io/gateway"] = g
+    else .spec.selector.matchLabels["mimic.platform.io/gateway"] = g end;'
+P='.spec.template.spec'
+C='.spec.template.spec.containers[0]'
+
+# args_refused: the args case is refused by the policy.
+args_refused() {
+  local out
+  gw_jq deployment "$C.args = [\"--x\"]" "$WORK/args.json" || return 1
+  if out=$(kubectl --as="$CTL" create --dry-run=server -f "$WORK/args.json" 2>&1); then return 1; fi
+  found -F -e "$POLICY" <<<"$out" && found -F -e "args must be absent" <<<"$out"
+}
+policy_observed() {
+  kubectl get validatingadmissionpolicy mimic-gateway -o json | jq -e '.status.observedGeneration == .metadata.generation' >/dev/null
+}
+log "gw_27: the policy is enforced and type checked"
+wait_for 30 args_refused || gw_fail "gw_27: the policy mimic-gateway is not enforced"
+wait_for 30 policy_observed || gw_fail "gw_27: the policy mimic-gateway has no type check of its generation"
+warnings=$(kubectl get validatingadmissionpolicy mimic-gateway -o json | jq -c '.status.typeChecking.expressionWarnings // []')
+[[ $warnings == "[]" ]] || gw_fail "gw_27: type warnings: $warnings"
+
+log "gw_27: the generated objects are admitted"
+for base in deployment service pdb; do gw_admitted "the $base" "$WORK/$base.json"; done
+for n in 1 10; do
+  gw_jq deployment ".spec.replicas = $n" "$WORK/replicas.json"
+  gw_admitted "the deployment with $n replicas" "$WORK/replicas.json"
+done
+gw_jq deployment '.metadata.annotations = {"example.com/neg": "x"}' "$WORK/admitted.json"
+gw_admitted "the deployment with an annotation of gateway.admittedAnnotations" "$WORK/admitted.json"
+
+log "gw_27: each case is refused, naming its field"
+img="image must be the mimic image"
+gw_case "another digest" "$img" deployment "$C.image = \$repo + \"@sha256:$(printf '1%.0s' {1..64})\""
+gw_case "the tag" "$img" deployment "$C.image = \$repo + \":\" + \$tag"
+gw_case "args" "args must be absent" deployment "$C.args = [\"--x\"]"
+gw_case "a second container" "exactly one container" deployment "$P.containers += [{name: \"side\", image: \$ref}]"
+gw_case "an init container" "no init or ephemeral container" deployment "$P.initContainers = [{name: \"init\", image: \$ref}]"
+gw_case "valueFrom" "env must hold literal values" deployment \
+  "$C.env |= map(if .name == \"MIMIC_LOG\" then {name, valueFrom: {fieldRef: {fieldPath: \"metadata.name\"}}} else . end)"
+gw_case "another env name" "env names must be exactly" deployment "$C.env += [{name: \"MIMIC_EXTRA\", value: \"1\"}]"
+mc="env MIMIC_MAX_CONNECTIONS must be gateway.maxConnections"
+gw_case "MIMIC_MAX_CONNECTIONS other" "$mc" deployment \
+  "$C.env |= map(if .name == \"MIMIC_MAX_CONNECTIONS\" then .value = \"2\" else . end)"
+gw_case "MIMIC_MAX_CONNECTIONS absent" "$mc" deployment "$C.env |= map(select(.name != \"MIMIC_MAX_CONNECTIONS\"))"
+gw_case "envFrom" "envFrom must be absent" deployment "$C.envFrom = [{configMapRef: {name: \"x\"}}]"
+vol="volumes, volumeMounts and volumeDevices must be absent"
+gw_case "a hostPath volume" "$vol" deployment "$P.volumes = [{name: \"v\", hostPath: {path: \"/\"}}]"
+gw_case "a secret volume" "$vol" deployment "$P.volumes = [{name: \"v\", secret: {secretName: \"x\"}}]"
+gw_case "an emptyDir volume" "$vol" deployment "$P.volumes = [{name: \"v\", emptyDir: {}}]"
+tok="automountServiceAccountToken must be false"
+gw_case "the token absent" "$tok" deployment "del($P.automountServiceAccountToken)"
+gw_case "the token true" "$tok" deployment "$P.automountServiceAccountToken = true"
+gw_case "another service account" "serviceAccountName must be default" deployment "$P.serviceAccountName = \"mimic-controller\""
+# Validation refuses the port sysctl with hostNetwork, before the policy.
+gw_case "hostNetwork" "hostNetwork must be absent or false" deployment "$P.hostNetwork = true | del($P.securityContext.sysctls)"
+gw_case "hostPID" "hostPID must be absent or false" deployment "$P.hostPID = true"
+gw_case "a hostPort" "container ports must have no hostPort" deployment "$C.ports[0].hostPort = 80"
+gw_case "privileged" "privileged must be absent or false" deployment \
+  "$C.securityContext.privileged = true | del($C.securityContext.allowPrivilegeEscalation)"
+gw_case "runAsUser 0" "runAsUser must be 65532" deployment "$P.securityContext.runAsUser = 0"
+gw_case "an added capability" "capabilities.add must be absent" deployment "$C.securityContext.capabilities.add = [\"NET_ADMIN\"]"
+gw_case "another sysctl" "sysctls must be net.ipv4.ip_unprivileged_port_start 0 only" deployment \
+  "$P.securityContext.sysctls += [{name: \"kernel.shm_rmid_forced\", value: \"1\"}]"
+gw_case "nodeName" "nodeName must be absent" deployment "$P.nodeName = \"x\""
+gw_case "a toleration" "tolerations must be absent" deployment "$P.tolerations = [{operator: \"Exists\"}]"
+gw_case "an exec probe" "readinessProbe must be an httpGet" deployment "$C.readinessProbe = {exec: {command: [\"/bin/true\"]}}"
+gw_case "a probe host" "livenessProbe must be an httpGet" deployment "$C.livenessProbe.httpGet.host = \"169.254.169.254\""
+gw_case "a lifecycle hook" "lifecycle must be absent" deployment "$C.lifecycle = {preStop: {exec: {command: [\"/bin/true\"]}}}"
+gw_case "replicas 11" "spec.replicas must be from 1 to gateway.maxReplicas" deployment ".spec.replicas = 11"
+gw_case "other resources" "resources must be those of gateway.resources" deployment "$C.resources.limits.memory = \"256Mi\""
+gw_case "the selector and pod label other" "spec.selector must be matchLabels" deployment \
+  '.spec.selector.matchLabels["mimic.platform.io/gateway"] = "other" | .spec.template.metadata.labels["mimic.platform.io/gateway"] = "other"'
+gw_case "the inject label absent" "spec.template.metadata.labels must be exactly" deployment \
+  'del(.spec.template.metadata.labels["mimic.platform.io/inject"])'
+gw_case "the labels missing" "metadata.labels must hold" deployment 'del(.metadata.labels)'
+gw_case "the owner reference missing" "metadata.ownerReferences must be the one Gateway" deployment 'del(.metadata.ownerReferences)'
+gw_case "an extra object label" "metadata.labels must be exactly" deployment '.metadata.labels.x = "y"'
+gw_case "an extra pod label" "spec.template.metadata.labels must be exactly" deployment '.spec.template.metadata.labels.x = "y"'
+gw_case "a pod annotation on CREATE" "spec.template.metadata.annotations must hold no key on CREATE" deployment \
+  '.spec.template.metadata.annotations = {"example.com/x": "1"}'
+pod_keys="pod spec keys must be"
+gw_case "nodeSelector" "$pod_keys" deployment "$P.nodeSelector = {a: \"b\"}"
+gw_case "dnsConfig" "$pod_keys" deployment "$P.dnsConfig = {options: [{name: \"ndots\", value: \"1\"}]}"
+gw_case "dnsPolicy None" "$pod_keys" deployment "$P.dnsPolicy = \"None\" | $P.dnsConfig = {nameservers: [\"192.0.2.53\"]}"
+gw_case "imagePullSecrets" "$pod_keys" deployment "$P.imagePullSecrets = [{name: \"x\"}]"
+gw_case "readinessGates" "$pod_keys" deployment "$P.readinessGates = [{conditionType: \"example.com/x\"}]"
+gw_case "schedulingGates" "$pod_keys" deployment "$P.schedulingGates = [{name: \"example.com/x\"}]"
+gw_case "minReadySeconds" "spec keys must be replicas, selector, strategy, template" deployment ".spec.minReadySeconds = 5"
+gw_case "workingDir" "container keys must be" deployment "$C.workingDir = \"/\""
+gw_case "startupProbe" "container keys must be" deployment "$C.startupProbe = $C.readinessProbe"
+gw_case "httpHeaders" "readinessProbe keys must be" deployment "$C.readinessProbe.httpGet.httpHeaders = [{name: \"x\", value: \"y\"}]"
+ext="externalIPs, externalName, loadBalancerIP, loadBalancerSourceRanges"
+gw_case "a Service annotation" "metadata.annotations must hold no key on CREATE" service '.metadata.annotations = {"example.com/x": "1"}'
+gw_case "externalIPs" "$ext" service '.spec.externalIPs = ["192.0.2.10"]'
+gw_case "LoadBalancer" "spec.type must be gateway.serviceType" service '.spec.type = "LoadBalancer"'
+gw_case "loadBalancerSourceRanges" "$ext" service '.spec.type = "LoadBalancer" | .spec.loadBalancerSourceRanges = ["192.0.2.0/24"]'
+gw_case "healthCheckNodePort" "spec.type must be gateway.serviceType" service \
+  '.spec.type = "LoadBalancer" | .spec.externalTrafficPolicy = "Local" | .spec.healthCheckNodePort = 30999'
+gw_case "port 15100" "spec.ports must be TCP, not 15100" service \
+  '.spec.ports += [{name: "admin", port: 15100, protocol: "TCP", targetPort: 15100}]'
+gw_case "a targetPort" "spec.ports must be TCP, not 15100" service '.spec.ports[0].targetPort = 8080'
+gw_case "a Service selector" "spec.selector must be mimic.platform.io/gateway only" service '.spec.selector = {app: "x"}'
+gw_case "publishNotReadyAddresses" "publishNotReadyAddresses must be absent or false" service '.spec.publishNotReadyAddresses = true'
+gw_case "sessionAffinity" "sessionAffinity must be absent or None" service '.spec.sessionAffinity = "ClientIP"'
+gw_case "minAvailable" "spec.minAvailable must be absent" pdb 'del(.spec.maxUnavailable) | .spec.minAvailable = 1'
+gw_case "a PDB selector" "spec.selector must be matchLabels" pdb '.spec.selector.matchLabels["mimic.platform.io/gateway"] = "other"'
+gw_case "unhealthyPodEvictionPolicy" "spec keys must be selector and maxUnavailable only" pdb \
+  '.spec.unhealthyPodEvictionPolicy = "AlwaysAllow"'
+
+# Q5 (step 7 spec): the API server validates an object before the policies run, so these never reach the policy.
+log "gw_27: cases refused by the API server before the policy"
+gw_jq deployment "$P.activeDeadlineSeconds = 30" "$WORK/case.json"
+if kubectl --as="$CTL" create --dry-run=server -f "$WORK/case.json" >/dev/null 2>&1; then
+  gw_fail "gw_27: activeDeadlineSeconds was admitted"
+fi
+echo "gw_27: activeDeadlineSeconds: refused by the API server before the policy"
+
+log "gw_27: resourceClaims"
+gw_jq deployment "$P.resourceClaims = [{name: \"c\", resourceClaimName: \"c\"}]" "$WORK/claims.json"
+claims=$(kubectl create --dry-run=server -o json -f "$WORK/claims.json" 2>&1) || gw_fail "gw_27: resourceClaims: $claims"
+if jq -e '.spec.template.spec.resourceClaims == null' <<<"$claims" >/dev/null; then
+  echo "skip: resourceClaims dropped by this API server"
+else
+  gw_case "resourceClaims" "pod spec keys must be" deployment "$P.resourceClaims = [{name: \"c\", resourceClaimName: \"c\"}]"
+fi
+
+log "gw_27: an UPDATE and a DELETE of unlabelled objects are refused"
+for base in deployment service pdb; do
+  gw_jq "$base" 'as_gateway("plain") | del(.metadata.labels, .metadata.ownerReferences) | if .kind == "Deployment" then .spec.replicas = 0 else . end' \
+    "$WORK/plain-$base.json"
+  kubectl create -f "$WORK/plain-$base.json" >/dev/null
+  gw_jq "$base" 'as_gateway("plain")' "$WORK/plain-$base-ctl.json"
+done
+for base in deployment service pdb; do
+  gw_refused "the UPDATE of the unlabelled $base" "must already carry the labels" \
+    apply --server-side --field-manager=mimic-gateway --force-conflicts --dry-run=server -f "$WORK/plain-$base-ctl.json"
+done
+for kind in deployment service poddisruptionbudget; do
+  gw_refused "the DELETE of the unlabelled $kind" "metadata.labels must hold" -n gw-e2e delete "$kind/plain-mimic" --dry-run=server
+done
+if kubectl --as="$CTL" -n gw-e2e patch svc/plain-mimic --type=merge --dry-run=server \
+  -p '{"spec":{"clusterIP":"10.96.200.200","clusterIPs":["10.96.200.200"]}}' >/dev/null 2>&1; then
+  gw_fail "gw_27: a clusterIP change was admitted"
+fi
+echo "gw_27: a clusterIP change: refused by the API server before the policy"
+if kubectl --as="$CTL" -n gw-e2e patch svc/plain-mimic --type=merge --dry-run=server \
+  -p '{"spec":{"ports":[{"port":80,"targetPort":80,"nodePort":30080}]}}' >/dev/null 2>&1; then
+  gw_fail "gw_27: a nodePort on a ClusterIP Service was admitted"
+fi
+echo "gw_27: a nodePort change: refused by the API server before the policy"
+kubectl -n gw-e2e delete deployment/plain-mimic service/plain-mimic poddisruptionbudget/plain-mimic >/dev/null
+
+log "gw_27: a namespace not listed is refused by the policy, not only by RBAC"
+kubectl -n gw-e2e-bound create rolebinding mimic-gateway-e2e --clusterrole=mimic-gateway --serviceaccount=mimic-system:mimic-controller >/dev/null
+wait_for 10 can_i yes create deployments.apps -n gw-e2e-bound || gw_fail "gw_27: the RoleBinding in gw-e2e-bound gives no create"
+for base in deployment service pdb; do
+  gw_case "the $base in gw-e2e-bound" "the namespace must be one of gateway.namespaces" "$base" '.metadata.namespace = "gw-e2e-bound"'
+done
+kubectl -n gw-e2e-bound delete rolebinding mimic-gateway-e2e >/dev/null
+
+log "gw_27: the cluster admin is not matched"
+out=$(kubectl create --dry-run=server -f "$WORK/args.json" 2>&1) || gw_fail "gw_27: the args Deployment of the admin was refused: $out"
+echo "gw_27: the policy is admitted by the API server, enforced, and refuses each case naming its field"
+
+# --- GW-26: RBAC -----------------------------------------------------------------------------------------------------
+log "gw_26: RBAC of the controller"
+for ns in gw-e2e gw-e2e-other; do
+  want=yes
+  [[ $ns == gw-e2e ]] || want=no
+  for verb in create patch delete; do
+    for resource in deployments.apps services poddisruptionbudgets.policy; do
+      gw_can "$want" "$verb $resource $ns" "$verb" "$resource" -n "$ns"
+    done
+  done
+done
+gw_can yes "patch gateways/status gw-e2e" patch gateways.gateway.networking.k8s.io --subresource=status -n gw-e2e
+gw_can no "update gateways gw-e2e" update gateways.gateway.networking.k8s.io -n gw-e2e
+gw_can no "create gateways gw-e2e" create gateways.gateway.networking.k8s.io -n gw-e2e
+gw_can no "get secrets gw-e2e" get secrets -n gw-e2e
+gw_can no "get pods gw-e2e" get pods -n gw-e2e
+gw_can no "create pods gw-e2e" create pods -n gw-e2e
+gw_can no "list namespaces" list namespaces
+echo "gw_26: the controller writes the gateway objects in gw-e2e only, patches the Gateway status, reads no Secret or pod"
+
+# --- GW-23: the lifecycle --------------------------------------------------------------------------------------------
+class_accepted() { [[ $(gw_cond "" gatewayclass/mimic Accepted) == "True Accepted" ]]; }
+log "gw_23: the class is accepted within 10 s"
+wait_for 10 class_accepted || gw_fail "gw_23: the GatewayClass mimic is not True Accepted"
+class_at=$(kubectl get gatewayclass mimic -o json \
+  | jq -r '.status.conditions[] | select(.type == "Accepted") | .lastTransitionTime | fromdateiso8601')
+ready_at=$(kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o json \
+  | jq -r '[.items[].status.conditions[]? | select(.type == "Ready" and .status == "True") | .lastTransitionTime | fromdateiso8601] | min')
+(( class_at - ready_at <= 10 )) || gw_fail "gw_23: the class was accepted $((class_at - ready_at)) s after the first controller pod Ready"
+echo "gw_23: the GatewayClass mimic is Accepted $((class_at - ready_at)) s after the first controller pod Ready"
+
+# web_programmed: Accepted, Programmed, the listener conditions and the address of the Service.
+web_programmed() {
+  local ip
+  ip=$(kubectl -n gw-e2e get svc web-mimic -o jsonpath='{.spec.clusterIP}') || return 1
+  [[ -n $ip ]] || return 1
+  [[ $(gw_cond gw-e2e gateway/web Accepted) == "True Accepted" && $(gw_cond gw-e2e gateway/web Programmed) == "True Programmed" ]] || return 1
+  kubectl -n gw-e2e get gateway web -o json | jq -e --arg ip "$ip" '
+    (.status.listeners[0].conditions | map({(.type): (.status + " " + .reason)}) | add) as $l
+    | $l.Accepted[:5] == "True " and $l.ResolvedRefs[:5] == "True " and $l.Programmed[:5] == "True "
+    and $l.Conflicted == "False NoConflicts"
+    and .status.addresses == [{"type": "IPAddress", "value": $ip}]' >/dev/null
+}
+log "gw_23: web is accepted and programmed within 60 s"
+gw_apply_gateway gw-e2e web '{"name": "http", "port": 80, "protocol": "HTTP"}'
+wait_for 60 web_programmed || gw_fail "gw_23: web is not Accepted and Programmed with the address of web-mimic"
+
+# two_pods: 2 available replicas; each live pod has one container, no init container, no injection, and runs.
+two_pods() {
+  local pods
+  [[ $(kubectl -n gw-e2e get deploy web-mimic -o jsonpath='{.status.availableReplicas}') == 2 ]] || return 1
+  pods=$(kubectl -n gw-e2e get pods -l mimic.platform.io/gateway=web -o json) || return 1
+  jq -e '[.items[] | select(.metadata.deletionTimestamp == null)] as $p | ($p | length) == 2
+    and ($p | all(.status.phase == "Running" and (.spec.containers | length) == 1 and (.spec.initContainers // [] | length) == 0
+      and ((.metadata.annotations // {}) | has("mimic.platform.io/injected") | not)))' <<<"$pods" >/dev/null
+}
+log "gw_23: two pods, not injected, under Pod Security restricted"
+wait_for 60 two_pods || gw_fail "gw_23: web-mimic has not 2 running pods with one container and no injection"
+
+log "gw_23: curl gets 404 no-route"
+got=$(gw_http http://web-mimic.gw-e2e/) || gw_fail "gw_23: curl to web-mimic failed"
+[[ $got == "404 no-route 0" ]] || gw_fail "gw_23: curl to web-mimic got '$got', want '404 no-route 0'"
+
+settled() {
+  kubectl -n gw-e2e get gateway web -o json | jq -r '.status.conditions[] | select(.type == "Programmed") | .message' \
+    | found -F -e "2 of 2 replicas available" || return 1
+  [[ $(kubectl -n gw-e2e get deploy web-mimic -o jsonpath='{.status.conditions[?(@.type=="Progressing")].reason}') == NewReplicaSetAvailable ]] \
+    || return 1
+  [[ $(controllers_ready) == 2 ]]
+}
+log "gw_23: the resource versions hold for 10 s"
+wait_for 60 settled || gw_fail "gw_23: web did not settle (2 of 2 replicas, NewReplicaSetAvailable, 2 controller pods Ready)"
+before=$(gw_versions)
+[[ $(wc -w <<<"$before") == 3 ]] || gw_fail "gw_23: not 3 resource versions: $before"
+sleep 10
+after=$(gw_versions)
+[[ $before == "$after" ]] || gw_fail "gw_23: an object moved: $before -> $after"
+[[ $(controllers_ready) == 2 ]] || gw_fail "gw_23: not 2 controller pods Ready"
+[[ $(gw_restarts) == 0 ]] || gw_fail "gw_28: gateway pods restarted"
+echo "gw_23: the class, web, its 2 pods and the 404 no-route; the versions hold for 10 s with 2 controllers"
+
+# --- GW-28: the data path skeleton -----------------------------------------------------------------------------------
+log "gw_28: 200 connections get 404 no-route"
+got=$(gw_py 90 burst web-mimic.gw-e2e 80 200) || gw_fail "gw_28: the burst failed"
+jq -e '. == {"404 no-route": 200}' <<<"$got" >/dev/null || gw_fail "gw_28: 200 connections got $got"
+
+log "gw_28: a half head is closed within 15 s"
+got=$(gw_py 90 half web-mimic.gw-e2e 80) || gw_fail "gw_28: the half head failed"
+jq -e '.closed != null and .closed >= 5.0 and .closed < 15.0' <<<"$got" >/dev/null || gw_fail "gw_28: a half head got $got"
+
+log "gw_28: 1024 held connections fit the pod"
+pod=$(live_pods gw-e2e mimic.platform.io/gateway=web | head -n 1)
+[[ -n $pod ]] || gw_fail "gw_28: no live gateway pod"
+pod_state() {
+  kubectl -n gw-e2e get pod "$pod" -o json | jq -r '[.status.podIP,
+    (.status.conditions[] | select(.type == "Ready") | .status + "@" + .lastTransitionTime),
+    (.status.containerStatuses[0].restartCount | tostring)] | join(" ")'
+}
+state=$(pod_state)
+ip=${state%% *}
+got=$(gw_py 90 hold "$ip" 80 1024 30) || gw_fail "gw_28: the hold failed: $got"
+jq -e '.opened == 1024 and .open_s < 8 and .cap_bytes == 0 and .cap_closed_s >= 0 and .cap_closed_s < 2
+  and .held_s >= 30 and .readyz_bad == 0' <<<"$got" >/dev/null || gw_fail "gw_28: the hold got $got"
+[[ $(pod_state) == "$state" && $state == *" True@"* ]] || gw_fail "gw_28: the pod changed: $state -> $(pod_state)"
+[[ $(gw_restarts) == 0 ]] || gw_fail "gw_28: gateway pods restarted"
+echo "gw_28: 200 connections, a half head closed, 1024 held and the 1025th closed at accept: $got"
+
+# --- GW-27: UPDATE and DELETE of managed objects ---------------------------------------------------------------------
+web_programmed_true() { [[ $(gw_cond gw-e2e gateway/web Programmed) == "True Programmed" ]]; }
+log "gw_27: an UPDATE after rollout restart is admitted"
+kubectl -n gw-e2e rollout restart deploy/web-mimic >/dev/null
+kubectl -n gw-e2e rollout status deploy/web-mimic --timeout=120s >/dev/null || gw_fail "gw_27: the rollout restart did not end"
+out=$(kubectl --as="$CTL" -n gw-e2e patch deploy/web-mimic --type=merge -p '{"spec":{"replicas":2}}' --dry-run=server 2>&1) \
+  || gw_fail "gw_27: the UPDATE after rollout restart was refused: $out"
+wait_for 60 web_programmed_true || gw_fail "gw_27: web is not Programmed after the rollout restart"
+
+log "gw_27: an annotation UPDATE is refused"
+ann="metadata.annotations must hold no key on CREATE, and on UPDATE only"
+gw_refused "an added annotation" "$ann" -n gw-e2e annotate deploy/web-mimic example.com/x=1 --dry-run=server
+gw_refused "a changed annotation" "$ann" -n gw-e2e annotate --overwrite deploy/web-mimic deployment.kubernetes.io/revision=99 --dry-run=server
+
+log "gw_23: a managed DELETE is admitted"
+out=$(kubectl --as="$CTL" -n gw-e2e delete deploy/web-mimic --dry-run=server 2>&1) || gw_fail "gw_23: the managed DELETE was refused: $out"
+echo "gw_27: an UPDATE after rollout restart and a managed DELETE are admitted; annotation UPDATEs are refused"
+
+# --- GW-24: the lifecycle --------------------------------------------------------------------------------------------
+rolled_8080() {
+  [[ $(kubectl -n gw-e2e get svc web-mimic -o json | jq -c '[.spec.ports[].port]') == "[8080]" ]] || return 1
+  kubectl -n gw-e2e get deploy web-mimic -o json | jq -e '.status.observedGeneration == .metadata.generation
+    and .status.updatedReplicas == .spec.replicas and .status.availableReplicas == .spec.replicas and .spec.replicas == 2
+    and (.status.replicas == .spec.replicas)' >/dev/null || return 1
+  kubectl -n gw-e2e get pods -l mimic.platform.io/gateway=web -o json | jq -e '[.items[] | select(.metadata.deletionTimestamp == null)]
+    | length > 0 and all(.spec.containers[0].env[] | select(.name == "MIMIC_GATEWAY_PORTS") | .value == "8080")' >/dev/null || return 1
+  web_programmed_true
+}
+log "gw_24: port 8080 rolls the gateway"
+kubectl -n gw-e2e patch gateway web --type=json -p '[{"op": "replace", "path": "/spec/listeners/0/port", "value": 8080}]' >/dev/null
+wait_for 60 rolled_8080 || gw_fail "gw_24: web did not roll to port 8080"
+got=$(gw_http http://web-mimic.gw-e2e:8080/) || gw_fail "gw_24: curl to web-mimic:8080 failed"
+[[ $got == "404 no-route 0" ]] || gw_fail "gw_24: curl to web-mimic:8080 got '$got'"
+
+three() {
+  kubectl -n gw-e2e get deploy web-mimic -o json | jq -e '.spec.replicas == 3 and .status.availableReplicas == 3' >/dev/null
+}
+log "gw_24: the replicas annotation 3"
+kubectl -n gw-e2e patch gateway web --type=merge -p '{"spec":{"infrastructure":{"annotations":{"mimic.platform.io/replicas":"3"}}}}' >/dev/null
+wait_for 60 three || gw_fail "gw_24: web-mimic has not 3 available replicas"
+
+gone() { absent -n gw-e2e deploy/web-mimic && absent -n gw-e2e svc/web-mimic && absent -n gw-e2e pdb/web-mimic; }
+log "gw_24: a deleted Gateway loses its objects"
+kubectl -n gw-e2e delete gateway web --wait=false >/dev/null
+wait_for 60 gone || gw_fail "gw_24: the objects of web are not gone in 60 s"
+sleep 5
+gone || gw_fail "gw_24: an object of web came back"
+echo "gw_24: port 8080 rolled, 3 replicas, and the objects gone with the Gateway"
+
+# --- GW-25: refusals -------------------------------------------------------------------------------------------------
+tcp_refused() { [[ $(gw_cond gw-e2e gateway/tcp Accepted) == "False ListenersNotValid" ]]; }
+log "gw_25: a TCP-only Gateway is not accepted"
+gw_apply_gateway gw-e2e tcp '{"name": "tcp", "port": 9000, "protocol": "TCP"}'
+wait_for 30 tcp_refused || gw_fail "gw_25: tcp is not False ListenersNotValid"
+absent -n gw-e2e deploy/tcp-mimic || gw_fail "gw_25: tcp has a Deployment"
+
+log "gw_25: a namespace not listed gets no status"
+gw_apply_gateway gw-e2e-other web '{"name": "http", "port": 80, "protocol": "HTTP"}'
+end=$((SECONDS + 30))
+while (( SECONDS < end )); do
+  kubectl -n gw-e2e-other get gateway web --show-managed-fields -o json | jq -e '
+    [.status.conditions[] | [.type, .status, .reason]] == [["Accepted", "Unknown", "Pending"], ["Programmed", "Unknown", "Pending"]]
+    and ([.metadata.managedFields[] | select(.manager == "mimic-gateway" and .subresource == "status")] | length) == 0' >/dev/null \
+    || gw_fail "gw_25: gw-e2e-other/web got a status from mimic"
+  absent -n gw-e2e-other deploy/web-mimic || gw_fail "gw_25: gw-e2e-other/web has a Deployment"
+  sleep 2
+done
+
+log "gw_25: an unmanaged Deployment is kept"
+gw_jq deployment 'as_gateway("taken") | del(.metadata.labels, .metadata.ownerReferences) | .spec.replicas = 0' "$WORK/taken.json"
+kubectl create -f "$WORK/taken.json" >/dev/null
+taken_observed() {
+  kubectl -n gw-e2e get deploy taken-mimic -o json | jq -e '.status.observedGeneration == .metadata.generation' >/dev/null
+}
+wait_for 30 taken_observed || gw_fail "gw_25: taken-mimic was not observed"
+taken() { kubectl -n gw-e2e get deploy taken-mimic -o json | jq -cS '[.metadata.resourceVersion, .spec]'; }
+taken_before=$(taken)
+taken_invalid() { [[ $(gw_cond gw-e2e gateway/taken Programmed) == "False Invalid" ]]; }
+gw_apply_gateway gw-e2e taken '{"name": "http", "port": 80, "protocol": "HTTP"}'
+wait_for 60 taken_invalid || gw_fail "gw_25: taken is not Programmed False Invalid"
+[[ $(taken) == "$taken_before" ]] || gw_fail "gw_25: taken-mimic changed"
+sleep 10
+[[ $(taken) == "$taken_before" ]] || gw_fail "gw_25: taken-mimic changed"
+absent -n gw-e2e svc/taken-mimic || gw_fail "gw_25: taken has a Service"
+absent -n gw-e2e deploy/tcp-mimic || gw_fail "gw_25: tcp has a Deployment"
+[[ $(gw_restarts) == 0 ]] || gw_fail "gw_28: gateway pods restarted"
+echo "gw_25: tcp is ListenersNotValid, gw-e2e-other/web has no mimic status, taken is Invalid and taken-mimic unchanged"
+
+echo "e2e-gateway passed"

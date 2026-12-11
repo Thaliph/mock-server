@@ -60,6 +60,7 @@ SRE, without any change to application code:
 | `mimic-trust` | init container per app image, exits (from F3) | Runs mimic's static `mimic-trust` binary inside an app image to build that image's trust bundle plus the deployment's root CA (§5, §7.1). UID 1337, no capability, no network. |
 | `mimic-load` | Job per load test, in the namespace of the deployment under test (F11) | Sends the planned HTTP load to the deployment's pods while they are in mock, posts its results to the controller (§7.8). UID 65532, no capability, no Kubernetes API token. |
 | `mimic-controller` | Deployment in `mimic-system` | Mutating webhook (injection), `MimicWorkload` reconciler, sidecar API (§7.2), UI. Stateless: all state is in Valkey, except the TLS seed kept in a Secret (§5). |
+| `mimic-gateway` | Deployment per `Gateway` of class `mimic`, in the Gateway's namespace (M6, #456, only with `gateway.enabled`) | `mimic-sidecar` in the gateway role: listens on the Gateway's listeners for north-south traffic (§7.10). UID 65532, no capability, no Kubernetes API token in #456. |
 | Valkey | StatefulSet in `mimic-system` | Shared store: merged endpoints and egress recordings per deployment. AOF persistence on a PVC. From #635, with `valkey.ha.enabled`, 3 pods: one primary, two replicas and a Sentinel in each pod (§7.3 "High availability"). Injection does not use Valkey (§7.1). |
 
 Crates: `mimic-core` (pure logic: no tokio, no I/O, no clock), `mimic-runtime` (shared process
@@ -76,7 +77,7 @@ controller logs one WARN `gateway api crds missing`, sets `mimic_mesh_gateway_ap
 and the mesh works without routes and without `ReferenceGrant` consent (§7.9). Older or
 experimental-channel CRDs are not supported: an older API server prunes the fields it does not
 know (§11.1), and a field the controller does not know keeps a route from being programmed (§7.9
-"Routes").
+"Routes"). The mimic Gateway (M6, `gateway.enabled`, §7.10) needs these CRDs at install.
 
 ## 3. Modes
 
@@ -4314,6 +4315,285 @@ no insignificant whitespace):
   label carries a path, a header or any caller-controlled string: a route name is the
   configuration of the namespace's own authors, never a value of a request.
 
+### 7.10 The mimic Gateway (M6)
+
+North-south traffic (design `docs/design/mimic-mesh.md` §5, §15). A `Gateway` of a class whose
+`controllerName` is `mimic.platform.io/gateway-controller` gets, in its own namespace, a gateway
+`Deployment`, `Service` and `PodDisruptionBudget` running `mimic-sidecar` in the gateway role,
+and the standard Gateway API status (#456). The gateway routes the HTTPRoutes attached to it
+with the mesh client (#457) and terminates TLS (#458). The pure parts (conversion results,
+acceptance, generated objects, status) are `mimic-core` `gateway`; the controller does the
+Kubernetes I/O; the gateway role is plumbing in `mimic-sidecar`. GRPCRoute, TLSRoute, TCPRoute,
+UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the design are v2.
+
+- **Enabling** (chart, default off). `gateway.enabled` needs `mesh.enabled` (the data plane is
+  the mesh client), `image.digest` (the admission policy pins the image by digest), a non-empty
+  `gateway.namespaces`, and the Gateway API CRDs at install (§2; checked with
+  `.Capabilities.APIVersions`): the chart fails with a message naming the missing one otherwise.
+  The chart also fails when `gateway.resources` has no `limits.memory`, or when
+  `gateway.maxConnections` × 96 KiB + 32 MiB is more than `limits.memory` (the memory budget of
+  the gateway role, "Gateway role" below).
+  It renders the `GatewayClass` `mimic`, the RBAC of §11, the admission policy below and the
+  controller variables `MIMIC_GATEWAY_*` (§10.2). With `gateway.enabled: false` none of them is
+  rendered and the controller watches no Gateway API object but those of §7.9.
+
+  | Value | Default | Meaning |
+  |---|---|---|
+  | `gateway.enabled` | `false` | The GatewayClass, its RBAC, its admission policy. |
+  | `gateway.namespaces` | `[]` | Namespaces whose Gateways get objects (`MIMIC_GATEWAY_NAMESPACES`). Each must exist at install (a RoleBinding is rendered in it). |
+  | `gateway.serviceType` | `ClusterIP` | `type` of every gateway Service: `ClusterIP`, `NodePort` or `LoadBalancer` (`MIMIC_GATEWAY_SERVICE_TYPE`). |
+  | `gateway.maxReplicas` | `10` | Highest replica count a Gateway may ask for (`MIMIC_GATEWAY_MAX_REPLICAS`). |
+  | `gateway.maxConnections` | `1024` | Connections that one gateway pod serves at once (`MIMIC_GATEWAY_MAX_CONNECTIONS`, given to the pod as `MIMIC_MAX_CONNECTIONS`). It must fit `gateway.resources.limits.memory` (above). |
+  | `gateway.admittedAnnotations` | `[]` | Annotation keys that a mutating webhook of the platform adds to the gateway objects (for example `cloud.google.com/neg`). The admission policy admits these keys. The controller never writes them. |
+  | `gateway.resources` | `{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"memory":"192Mi"}}` | `resources` of the gateway container (`MIMIC_GATEWAY_RESOURCES`). |
+
+- **GatewayClass.** The chart creates `mimic` (`controllerName:
+  mimic.platform.io/gateway-controller`, no `parametersRef`). The controller writes the status of
+  every GatewayClass with that `controllerName` (creating one is the cluster admin's act):
+  `Accepted: True`, reason `Accepted`; with a name longer than 63 characters (it would not fit
+  the `gateway-class-name` label), `Accepted: False`, `Unsupported`, message `name longer than
+  63 characters`; else with a `parametersRef`, `Accepted: False`, `InvalidParameters`, message
+  `parametersRef is not supported`. A GatewayClass of another
+  `controllerName`, and every Gateway of it, is never read beyond its class name nor written.
+  No `SupportedVersion` condition and no `supportedFeatures` are written (they need a CRD read,
+  §11.1).
+- **What is read.** Both replicas (no leader) run reflectors on `gatewayclasses` and `gateways`
+  (`gateway.networking.k8s.io/v1`, cluster-wide), and on `deployments` and `services` with the
+  label selector `mimic.platform.io/gateway` (cluster-wide, full objects: the status of the
+  gateway Deployment and the addresses of its Service are needed). The CRD presence rule of
+  §7.9 "Routes" applies to `gateways` (one probe every 30 s while absent, the same gauge, WARN
+  and INFO lines): while it is absent nothing is applied, written or deleted. A Gateway converts
+  to `mimic-core` `gateway::input::Gateway` (namespace, name, UID, generation, class name,
+  `spec`, and the conditions and listener statuses already in the cluster), a field the
+  converter does not know at any level of `spec` kept as its path only (as §7.9 "Routes"); a
+  `spec` over 64 KiB of JSON converts to its key, generation and class only. Gateway labels and
+  `metadata.annotations` are not read. The controller converts a Gateway in full only when its
+  class is a mimic class and its namespace is in `MIMIC_GATEWAY_NAMESPACES`. For every other
+  Gateway it keeps a stub: the namespace, the name and the class name, without listeners or
+  status. A change of a stub that keeps its class starts no pass. When a GatewayClass becomes a
+  mimic class, the controller lists the `gateways` again. A pass copies no table when no full
+  Gateway, mimic class or labelled object changed.
+- **Acceptance** (pure, `gateway::accept`). The Gateway's `Accepted` condition is the first that
+  applies of (a Gateway of a mimic class outside `MIMIC_GATEWAY_NAMESPACES` gets no condition,
+  no status and no object, §11.1):
+  1. the class's own `Accepted` is `False`: `False`, `InvalidParameters`, message `GatewayClass
+     <name> is not accepted`;
+  2. name longer than 63 characters, `spec` over 64 KiB, an unknown field, `spec.tls`,
+     `spec.allowedListeners` with `namespaces.from` other than `None`,
+     `spec.infrastructure.labels`, or a key of `spec.infrastructure.annotations` other than
+     `mimic.platform.io/replicas`: `False`, `UnsupportedValue`, message `unsupported: <field
+     path>` naming the first in document order (`name longer than 63 characters`, `gateway
+     larger than 64 KiB`; annotation keys are named, their values never);
+  3. `spec.addresses` not empty: `False`, `UnsupportedAddress`, message `spec.addresses is not
+     supported`;
+  4. `spec.infrastructure.parametersRef`, or a `mimic.platform.io/replicas` value that is not a
+     decimal integer from 1 to `MIMIC_GATEWAY_MAX_REPLICAS` without sign or leading zero:
+     `False`, `InvalidParameters`, the message naming the field (`must be 1 to <max>`);
+  5. no listener accepted (below): `False`, `ListenersNotValid`, message `no valid listener`;
+  6. some listeners not accepted: `True`, `ListenersNotValid`, message naming them (at most
+     1024 bytes);
+  7. else `True`, `Accepted`.
+
+  **Listeners**, each in `spec.listeners` order, with conditions `Accepted`, `ResolvedRefs`,
+  `Conflicted` and `Programmed`:
+  - `protocol: HTTP` is supported. `HTTPS` is `Accepted: False`, `UnsupportedProtocol` until
+    #458; `TLS`, `TCP`, `UDP` and any other protocol are `Accepted: False`,
+    `UnsupportedProtocol`, message `protocol <p> is not supported`.
+  - port `15100` (the gateway's admin port) is `Accepted: False`, `PortUnavailable`.
+  - an unknown field or `filters`, and `allowedRoutes.namespaces.from: Selector` (it needs a
+    cluster-wide Namespace read), are `Accepted: False`, `UnsupportedValue`, message
+    `unsupported: <field path>`.
+  - `supportedKinds` is `[{group: gateway.networking.k8s.io, kind: HTTPRoute}]` when
+    `allowedRoutes.kinds` is absent, else the entries of it that are that kind; any other entry
+    makes `ResolvedRefs: False`, `InvalidRouteKinds` (the listener stays accepted, with the
+    supported kinds only). Else `ResolvedRefs: True`, `ResolvedRefs`.
+  - `Conflicted` is `False`, `NoConflicts` (the CRD's rules make port, protocol and hostname
+    unique; HTTP and HTTPS on one port is `ProtocolConflict` from #458).
+  - `attachedRoutes` is 0 until #457 attaches routes.
+- **Generated objects** (pure, `gateway::objects`, `serde_json::Value` with sorted keys, as
+  `load::job`). Only for an accepted Gateway. All three have one **name**: `<gateway>-mimic`
+  when that is a DNS-1035 label of at most 63 characters (GEP-1762), else the Gateway name with
+  `.` turned into `-`, prefixed with `g` when it does not start with a letter, cut to 46
+  characters, trailing `-` removed, then `-`, the first 10 hex digits of the SHA-256 of the
+  Gateway name, and `-mimic`. In the Gateway's namespace, with the labels
+  `app.kubernetes.io/managed-by: mimic`, `app.kubernetes.io/name: mimic-gateway`,
+  `mimic.platform.io/gateway: <gateway>`, `gateway.networking.k8s.io/gateway-name: <gateway>`
+  and `gateway.networking.k8s.io/gateway-class-name: <class>`, and one owner reference
+  (`gateway.networking.k8s.io/v1`, `Gateway`, name, UID, `controller: true`, no
+  `blockOwnerDeletion`), so that deleting the Gateway deletes them (garbage collector).
+  - **Deployment**: `replicas` from `mimic.platform.io/replicas`, else
+    `min(2, MIMIC_GATEWAY_MAX_REPLICAS)`; selector
+    `{mimic.platform.io/gateway: <gateway>}`; strategy `RollingUpdate` `maxSurge: 1`,
+    `maxUnavailable: 0`; pod labels: the selector's, `app.kubernetes.io/name: mimic-gateway` and
+    `mimic.platform.io/inject: disabled` (never injected, §7.1); one `topologySpreadConstraints`
+    entry (`maxSkew: 1`, `kubernetes.io/hostname`, `ScheduleAnyway`, the selector);
+    `automountServiceAccountToken: false`, `enableServiceLinks: false`, no volume; pod security
+    context `runAsNonRoot: true`, `runAsUser` and `runAsGroup` 65532, `seccompProfile:
+    RuntimeDefault`, `sysctls: [{name: net.ipv4.ip_unprivileged_port_start, value: "0"}]` (a
+    safe, namespaced sysctl allowed by Pod Security `restricted`, so that the non-root process
+    binds ports below 1024 without a capability); one container `gateway`: image
+    `MIMIC_INJECT_SIDECAR_IMAGE`, `command: [/usr/local/bin/mimic-sidecar]`, env `MIMIC_ROLE=gateway`,
+    `MIMIC_GATEWAY_PORTS` (the distinct ports of the accepted listeners, ascending,
+    comma-separated), `MIMIC_LOG` (`MIMIC_INJECT_SIDECAR_LOG`) and `MIMIC_MAX_CONNECTIONS`
+    (`MIMIC_GATEWAY_MAX_CONNECTIONS`), literal values only; ports:
+    each listener port (`TCP`, no `hostPort`) and `15100` named `mimic-admin`; readiness
+    `/readyz` and liveness `/healthz` (`httpGet`, port `15100`, no `host`); `resources`
+    `MIMIC_GATEWAY_RESOURCES`; security context `allowPrivilegeEscalation: false`,
+    `readOnlyRootFilesystem: true`, `capabilities: {drop: [ALL]}`. #457 adds the projected
+    token volume and the sidecar API variables, #458 the certificate volumes.
+  - **Service**: `type` `MIMIC_GATEWAY_SERVICE_TYPE`, the selector above, one port per distinct
+    accepted listener port, ascending, named `<protocol in lower case>-<port>`, `TCP`,
+    `targetPort` the same number. Nothing else is set (no `externalIPs`, `loadBalancerIP`,
+    `loadBalancerSourceRanges`, `loadBalancerClass`, `externalTrafficPolicy`, `sessionAffinity`,
+    `publishNotReadyAddresses`); the admin port is never a Service port.
+  - **PodDisruptionBudget** (`policy/v1`): the selector above, `maxUnavailable: 1`.
+- **Apply, ownership and deletion** (controller). For each Gateway of a mimic class, on any
+  change of it, its class, its objects, and at least every 5 minutes: an object is **managed**
+  when it carries `app.kubernetes.io/managed-by: mimic` and `mimic.platform.io/gateway:
+  <gateway>`. An existing object of the generated name that is not managed is never changed or
+  deleted: the Gateway gets `Programmed: False`, `Invalid`, message `<kind> <name> exists and is
+  not managed by mimic`, and one WARN `gateway object not managed` (`gateway`, `kind`, `name`) per
+  streak. Otherwise the three objects are sent by server-side apply (field manager
+  `mimic-gateway`, `force: true`; an apply that changes nothing writes nothing, so both replicas
+  converge without a resource version change); a managed object owned by an older Gateway of the
+  same name (another UID) is adopted by that apply. The managed objects of a Gateway that is not
+  accepted, or that has left the mimic classes, are deleted (the three names, managed ones only);
+  so are managed Deployments and Services whose `mimic.platform.io/gateway` names no Gateway of
+  their namespace, and their PodDisruptionBudget. A Gateway deletion is otherwise left to the
+  garbage collector. The controller deletes nothing before the first full list of `gateways`,
+  `deployments` and `services` of the replica, and nothing while the `gateways` CRD is absent. A
+  failed request is retried for that Gateway after 1 s, doubled up to 30 s, with one WARN
+  `gateway reconcile failed` (`gateway`, `kind`, `error`) per Gateway and streak; the `error` is
+  the API status reason and code, never an object body. A Gateway in a namespace no longer
+  listed keeps its objects (the controller has no RBAC there any more, §11.1).
+- **Status** (pure `gateway::status`, the time passed in; the controller writes it). The
+  Gateway's `status` holds `conditions` `Accepted` (above) and `Programmed`, `listeners` (one
+  entry per listener, in order, with `name`, `supportedKinds`, `attachedRoutes` and the four
+  conditions) and `addresses`. `Programmed` is the first that applies of: not accepted (`False`,
+  `Invalid`, message `not accepted`); an object not managed (above); the Deployment missing, its
+  `observedGeneration` below its `generation`, or `availableReplicas` 0 (`False`, `Pending`,
+  message `<a> of <r> replicas available`); a `ReplicaFailure` condition `True` (`False`,
+  `NoResources`, message `replica creation failed`); no address to list: the Service missing, a
+  `ClusterIP` or `NodePort` Service without `clusterIPs`, or a `LoadBalancer` Service without
+  `status.loadBalancer.ingress` (`False`, `AddressNotAssigned`, message `no address assigned`);
+  else `True`, `Programmed` (so always with at least one address),
+  message `<a> of <r> replicas available`. `addresses` lists the Service's `clusterIPs` (type
+  `IPAddress`) for `ClusterIP` and `NodePort`, the ingress `ip`s (`IPAddress`) then `hostname`s
+  (`Hostname`) for `LoadBalancer`, at most 16, empty while not programmed. A listener's
+  `Programmed` is `True`, `Programmed` when it is accepted and the Gateway is programmed,
+  `False`, `Invalid` when it is not accepted, else `False`, `Pending`. Every condition has
+  `observedGeneration` the Gateway's generation and messages are cut to 1024 bytes on a
+  character boundary. A message holds only field paths, annotation keys and identifiers the API
+  server has already validated and bounded (namespace, GatewayClass, listener and object names,
+  kinds, protocols, port numbers, replica counts), never a hostname, an annotation value or any
+  other `spec` value; `lastTransitionTime` follows the rule of §7.9 "Routes" (kept while the
+  `status` is unchanged, else the replica's clock, RFC 3339, seconds). The status is sent by
+  server-side apply on the `status` subresource (field manager `mimic-gateway`, `force: true`;
+  the class's controller is the only writer of a Gateway's status) only when it differs from the
+  cluster's, ignoring `lastTransitionTime` of unchanged conditions. A change of a Gateway's
+  `status` alone triggers no apply. Only a Gateway of a mimic class in a namespace of
+  `MIMIC_GATEWAY_NAMESPACES` gets a status.
+- **Admission policy.** A `ValidatingAdmissionPolicy` `<release>-gateway` and its binding
+  (`failurePolicy: Fail`, `validationActions: [Deny]`, `matchConditions` on the controller's
+  service account user name), on `CREATE`, `UPDATE` and `DELETE` of `deployments` (`apps`),
+  `services` and `poddisruptionbudgets` (`policy`), admits only, messages naming the refused
+  field:
+  - `DELETE`: an `oldObject` with the labels `app.kubernetes.io/managed-by: mimic` and
+    `mimic.platform.io/gateway`;
+  - `CREATE` and `UPDATE`: a namespace of `gateway.namespaces`; on `UPDATE` an `oldObject` with
+    those two labels (no take-over of another object); the object with those labels,
+    `gateway.networking.k8s.io/gateway-name` equal to `mimic.platform.io/gateway` (`v` below),
+    and exactly one owner reference, `gateway.networking.k8s.io/v1` `Gateway` named `v`,
+    `controller: true`, `blockOwnerDeletion` absent or false;
+  - the shapes below, by **key allowlists**: the policy refuses a key that is not listed, so it
+    also refuses a field that a later Kubernetes version adds. A key that the API server sets
+    by default is listed with its default value only.
+  - `metadata` of each object: the labels are exactly the five of "Generated objects"; there
+    is no `finalizers`. The policy admits no annotation on `CREATE`. On `UPDATE` the controller
+    adds or changes no annotation key of `oldObject`: other writers can add keys (the Deployment
+    controller, `kubectl rollout restart`), so the policy compares with `oldObject`. A key of
+    `gateway.admittedAnnotations` is admitted at all times.
+  - a Deployment: `spec` keys `replicas` (1 to `gateway.maxReplicas`), `selector` (exactly
+    `matchLabels: {mimic.platform.io/gateway: v}`), `strategy`, `template`, and the defaults
+    `revisionHistoryLimit` (10) and `progressDeadlineSeconds` (600). The pod template
+    `metadata` has the keys `labels` and `annotations` only. Its labels are exactly
+    `app.kubernetes.io/name: mimic-gateway`, `mimic.platform.io/gateway: v` and
+    `mimic.platform.io/inject: disabled`. Its annotations follow the `metadata` rule above.
+  - the pod `spec`: keys `containers` (exactly one), `automountServiceAccountToken` (`false`),
+    `enableServiceLinks` (`false`), `securityContext` and `topologySpreadConstraints` (each
+    exactly as "Generated objects" gives it), and the defaults `dnsPolicy` (`ClusterFirst`),
+    `restartPolicy` (`Always`), `terminationGracePeriodSeconds` (30) and `schedulerName`
+    (`default-scheduler`). The policy thus refuses `nodeSelector`, `nodeName`, `affinity`,
+    `tolerations`, `dnsConfig`, `hostAliases`, `hostNetwork`, `hostPID`, `hostIPC`,
+    `hostUsers`, `shareProcessNamespace`, `serviceAccountName`, `imagePullSecrets`,
+    `priorityClassName`, `runtimeClassName`, `resourceClaims`, `readinessGates`,
+    `schedulingGates`, `activeDeadlineSeconds`, `volumes`, `initContainers` and
+    `ephemeralContainers`.
+  - the container: keys `name` (`gateway`), `image` (the chart's image by digest), `command`
+    (`[/usr/local/bin/mimic-sidecar]`), `env`, `ports`, `readinessProbe`, `livenessProbe`,
+    `resources` (equal to `gateway.resources`), `securityContext` (exactly as "Generated
+    objects" gives it: UID and GID 65532, no capability added, no `privileged`), and the
+    defaults `imagePullPolicy`, `terminationMessagePath` and `terminationMessagePolicy`. The
+    policy thus refuses `args`, `envFrom`, `volumeMounts`, `lifecycle`, `startupProbe`, `stdin`,
+    `tty`, `workingDir` and `resizePolicy`. The `env` names are exactly `MIMIC_GATEWAY_PORTS`,
+    `MIMIC_LOG`, `MIMIC_MAX_CONNECTIONS` (equal to `gateway.maxConnections`) and `MIMIC_ROLE`
+    (equal to `gateway`), each with a literal `value` and no `valueFrom`. A port has the keys
+    `containerPort`, `name` and `protocol` (`TCP`), so it has no `hostPort` or `hostIP`. A probe
+    has `httpGet` with the keys `path`, `port` (15100) and `scheme` (`HTTP`), and the timing
+    keys; it has no `host`, `httpHeaders`, `exec`, `tcpSocket` or `grpc`.
+  - a Service: `spec` keys `type` (`gateway.serviceType`), `selector` (exactly
+    `{mimic.platform.io/gateway: v}`), `ports`, the defaults `sessionAffinity` (`None`) and
+    `internalTrafficPolicy` (`Cluster`), for `NodePort` and `LoadBalancer` the default
+    `externalTrafficPolicy` (`Cluster`), for `LoadBalancer` the default
+    `allocateLoadBalancerNodePorts` (`true`), and `clusterIP`, `clusterIPs`, `ipFamilies` and
+    `ipFamilyPolicy`. The API server allocates `clusterIP` and `clusterIPs` before the policy
+    runs, so the policy admits any value on `CREATE` and only the `oldObject` value on `UPDATE`
+    (§11.1). A port has the keys `name`, `port` (not 15100), `targetPort` (equal to `port`),
+    `protocol` (`TCP`) and `nodePort`, which follows the same `CREATE` and `UPDATE` rule as
+    `clusterIP` (compared with the `oldObject` port of the same `port`). The policy thus refuses
+    `externalIPs`, `externalName`, `loadBalancerIP`, `loadBalancerSourceRanges`,
+    `loadBalancerClass`, `healthCheckNodePort`, `publishNotReadyAddresses`,
+    `sessionAffinityConfig` and `trafficDistribution`.
+  - a PodDisruptionBudget: `spec` keys `selector` (exactly `matchLabels:
+    {mimic.platform.io/gateway: v}`) and `maxUnavailable` (1) only.
+
+  It cannot check that the objects match a real Gateway (it reads no other object): a stolen
+  controller token can still create, scale to `gateway.maxReplicas` or delete gateway objects
+  of that shape in the listed namespaces (§11.1).
+- **Gateway role** (`mimic-sidecar` with `MIMIC_ROLE=gateway`, §10.3). It installs nothing (no
+  iptables, no trust, no state file), records nothing, mocks nothing and needs none of the
+  sidecar's required variables. It binds `0.0.0.0:<port>` and `[::]:<port>` for each port of
+  `MIMIC_GATEWAY_PORTS` (a bind failure exits 1 with one ERROR `gateway listener failed`
+  naming the port) and serves HTTP/1.1 and HTTP/2 with prior knowledge on them (`hyper`):
+  until #457 every request is answered `404`, `x-mimic-error: no-route`, `content-length: 0`
+  (the mesh's no-match answer, §7.9 "Routing"), its body not read. Bounds, since the listeners
+  face untrusted clients:
+  - at most `MIMIC_MAX_CONNECTIONS` connections over all listeners (the process closes more at
+    accept). The generated pod sets it from `gateway.maxConnections`.
+  - a request head must arrive within `MIMIC_GATEWAY_HEADER_TIMEOUT` and fit 64 KiB (else `431`
+    or the connection is closed). The time starts when the connection is accepted, and again
+    after each answer. This applies to HTTP/1 and to HTTP/2: an HTTP/2 connection that sends
+    only the preface and `SETTINGS`, and no `HEADERS`, is closed at the header timeout.
+  - `MIMIC_GATEWAY_IDLE_TIMEOUT` applies only to a connection with no request in progress after
+    its first answer. When it expires, the process closes the connection.
+  - HTTP/2 allows 100 concurrent streams per connection, a 64 KiB header list, connection and
+    stream windows of 64 KiB, and `hyper`'s reset-flood limits.
+  - **Memory budget.** One held connection uses at most 96 KiB of the process memory, in the
+    worst case (a 63 KiB head without its end, or an HTTP/2 stream with 64 KiB of unread data).
+    The process itself uses at most 32 MiB. The chart and the controller check that
+    `MIMIC_GATEWAY_MAX_CONNECTIONS` × 96 KiB + 32 MiB fits the memory limit (GW-19 measures the
+    two numbers). `/readyz` answers `200` once every listener is
+  bound; on `SIGTERM` it answers `503`, the listeners stop accepting and open connections are
+  drained within `MIMIC_SHUTDOWN_GRACE`.
+- **Metrics and logs** (controller). `mimic_gateway_reconciles_total{result}` counts Gateway
+  reconciles: `ok` (objects and status in line, after writes or none), `invalid` (not accepted:
+  no object), `conflict` (an object not managed), `error` (a failed request);
+  `mimic_gateway_gateways{state}` counts the Gateways of mimic classes in the listed namespaces at the last pass
+  (`programmed`, `pending`, `not_accepted`). No label holds a Gateway name, a hostname or any
+  `spec` value. Log lines: the two WARNs above and one INFO `gateway programmed` (`gateway`,
+  `generation`) when a Gateway's `Programmed` turns `True`; no listener hostname, annotation
+  value or object body is logged.
+
 ## 8. Mock
 
 F10. The sidecar answers the app's outbound HTTP from the egress snapshot it pulled (§7.7),
@@ -4620,7 +4900,8 @@ random numbers it hands to the draw.
   component logs. Level from `MIMIC_LOG` (`tracing` filter syntax, default `info`).
 - **Metrics**: OpenMetrics text format (Prometheus-compatible) on the admin port at `/metrics`. Every component exposes
   `mimic_build_info{component,version} 1` and `mimic_log_lines_dropped_total` (§4.1), and from
-  #385 the `process_*` metrics below. The sidecar exposes RED metrics with bounded cardinality:
+  #385 the `process_*` metrics below. `component` is the name of the process. From M6 (#456),
+  `mimic-sidecar` in the gateway role (§7.10) gives `component="gateway"`. The sidecar exposes RED metrics with bounded cardinality:
 
   | Metric | Type | Labels |
   |---|---|---|
@@ -4752,6 +5033,8 @@ random numbers it hands to the draw.
 | `mimic_mesh_watches` | gauge (M1, controller), requests of `GET /v1/workloads/<deployment>/mesh` held now, at most `MIMIC_SIDECAR_API_MAX_WATCHES` | — |
 | `mimic_mesh_view_truncated_total` | counter (M1, controller), Services left out of built views because of a bound of §7.9 | — |
 | `mimic_mesh_view_cache_bytes` | gauge (M1, controller), bytes held by the view cache, at most `MIMIC_MESH_VIEW_CACHE_BYTES` | — |
+| `mimic_gateway_reconciles_total` | counter (M6, controller), reconciles of Gateways of a mimic class (§7.10) | `result` (`ok`, `invalid`, `conflict`, `error`) |
+| `mimic_gateway_gateways` | gauge (M6, controller), Gateways of a mimic class in the listed namespaces at the last pass (§7.10) | `state` (`programmed`, `pending`, `not_accepted`) |
 | `mimic_load_runs_total` | counter (F11, controller), load test runs ended (§7.8); a run that fails before its admission is counted by every replica that writes its status, so two replicas can count it twice in a rare race (an admitted run is counted once, by the replica whose end script wins) | `phase` (`Succeeded`, `Failed`, `Aborted`), `reason` |
 | `mimic_load_active_runs` | gauge (F11, controller), members of `mimic:v1:loads:active` at the last status pass | — |
 
@@ -5126,6 +5409,11 @@ The restarts come from `process_start_time_seconds`, so no kube-state-metrics se
 | `MIMIC_SIDECAR_API_MAX_WATCHES` | `10000` | (M1) Held mesh requests at once per replica (§7.2), 1–1000000; over it `503` with `Retry-After: 1`. |
 | `MIMIC_SIDECAR_API_MAX_WATCHES_PER_POD` | `2` | (M1) Held mesh requests at once per pod (§7.2), 1–100; over it `503` `watch_limit` at once. |
 | `MIMIC_SIDECAR_API_WATCH_NAMESPACE_PERCENT` | `25` | (M1) Share of `MIMIC_SIDECAR_API_MAX_WATCHES` one namespace may hold at once (§7.2), 1–100 %, at least the per-pod cap. |
+| `MIMIC_GATEWAY_NAMESPACES` | empty | (M6) Namespaces whose Gateways of a mimic class get objects (§7.10), comma-separated DNS-1123 labels, at most 256, distinct; empty: no Gateway, GatewayClass, labelled Deployment or Service is watched. Set with `MIMIC_MESH=off`: exit 2. The chart sets it, sorted, from `gateway.namespaces` when `gateway.enabled`. |
+| `MIMIC_GATEWAY_SERVICE_TYPE` | `ClusterIP` | (M6) `type` of the gateway Services: `ClusterIP`, `NodePort` or `LoadBalancer`. |
+| `MIMIC_GATEWAY_MAX_REPLICAS` | `10` | (M6) Highest `mimic.platform.io/replicas` accepted (§7.10), 1–100. |
+| `MIMIC_GATEWAY_MAX_CONNECTIONS` | `1024` | (M6) `MIMIC_MAX_CONNECTIONS` of the generated gateway pods (§7.10), 1–1000000. The controller exits 2 when `MIMIC_GATEWAY_RESOURCES` has no memory limit, or when this value × 96 KiB + 32 MiB is more than that limit. |
+| `MIMIC_GATEWAY_RESOURCES` | `{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"memory":"192Mi"}}` | (M6) Gateway container `resources`, JSON. The gateway's image is `MIMIC_INJECT_SIDECAR_IMAGE` and its `MIMIC_LOG` is `MIMIC_INJECT_SIDECAR_LOG`. |
 | `MIMIC_LOAD_MAX_RUNS` | `0` | (F11) Load test runs active at once in the cluster (§7.8), 0–100; `0` disables load tests. The chart sets `4` when `loadTest.enabled`. |
 | `MIMIC_LOAD_MAX_NAMESPACE_RUNS` | `2` | (F11) Active runs per namespace, 1–100, at most `MIMIC_LOAD_MAX_RUNS` when that is not 0. |
 | `MIMIC_LOAD_MAX_PENDING` | `16` | (F11) `Pending` runs per namespace; newer ones fail `TooManyPending`, 1–1000. |
@@ -5187,6 +5475,10 @@ Set by the webhook; the defaults are the values it sets.
 | `MIMIC_MESH_RETRY_BUFFER_TOTAL` | `8Mi` | (M2) Request body bytes held for replay by all requests together (§7.9 "Retries"); same syntax, 1Mi–64Mi. Sized for the 128 Mi sidecar limit: raising it needs a larger `MIMIC_INJECT_SIDECAR_RESOURCES` memory limit. Not set by the webhook. |
 | `MIMIC_METRICS_MAX_ENDPOINTS` | `256` | (M1) Endpoints with a label of their own in the per-pod mesh metrics (§7.9), 1–10000; the next ones are `other`. Not set by the webhook. |
 | `MIMIC_LOAD_ENABLED` | absent | (F11) `1`: the sidecar honours the load marker of inbound requests and answers `GET /load` (§4.1, §7.8). The webhook sets it when `MIMIC_LOAD_MAX_RUNS` is above 0 (chart `loadTest.enabled`); absent otherwise. A pod injected before load testing was enabled keeps its env: it is no target (its `/load` answers 404) until a rollout restarts it. |
+| `MIMIC_ROLE` | `sidecar` | (M6) `sidecar` or `gateway` (anything else exits 2). `gateway`: the gateway role of §7.10, set by the gateway Deployment and never by the webhook; the variables of this table but `MIMIC_MAX_CONNECTIONS` and the `MIMIC_GATEWAY_*` ones are then ignored and none of them is required (the common variables of §10.1 apply). |
+| `MIMIC_GATEWAY_PORTS` | required in the gateway role | (M6) Listener ports, comma-separated, 1 to 64 distinct numbers from 1 to 65535 other than the admin port. Set by the controller (§7.10). |
+| `MIMIC_GATEWAY_HEADER_TIMEOUT` | `10s` | (M6) Time allowed for a request head on a gateway listener, 1s–5m. Not set by the controller. |
+| `MIMIC_GATEWAY_IDLE_TIMEOUT` | `60s` | (M6) An idle keep-alive connection of a gateway listener is closed after this long, 1s–1h. Not set by the controller. |
 
 ### 10.4 `mimic-init` variables
 
@@ -5480,6 +5772,16 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   `gateways`, `gatewayclasses` or `customresourcedefinitions` (M6 adds the Gateway ones). The
   controller writes only the `status.parents[]` entries whose `controllerName` is
   `mimic.platform.io/mesh` (§7.9 "Routes"); RBAC cannot narrow the patch to them (accepted, §11.1).
+- Gateway RBAC (M6, #456, only with `gateway.enabled`): `get`/`list`/`watch` on `gateways` and
+  `gatewayclasses` and `patch` on `gateways/status` and `gatewayclasses/status`, cluster-wide;
+  `get`/`create`/`patch`/`delete` on `deployments`, `services` and `poddisruptionbudgets` through
+  a ClusterRole `<release>-gateway` bound by a RoleBinding in each namespace of
+  `gateway.namespaces` and nowhere else, restricted by the `ValidatingAdmissionPolicy`
+  `<release>-gateway` (§7.10) to mimic's labelled gateway objects of a fixed shape. The labelled
+  Deployments and Services are watched with the mesh's cluster-wide read. No Secret, pod or
+  Namespace read is added; never `update`, `create` or `delete` on a Gateway API object. Gateway
+  pods run as UID 65532 with no capability, no service account token, no volume and the Pod
+  Security `restricted` profile; their only sysctl is `net.ipv4.ip_unprivileged_port_start`.
 - Every pod mimic owns runs with `runAsNonRoot`, `readOnlyRootFilesystem`, all capabilities
   dropped, `seccompProfile: RuntimeDefault`, no service account token unless needed (the
   controller needs one from F1). The only exception is `mimic-init`: UID 0 (iptables needs
@@ -6417,6 +6719,67 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   address the caller dialled and the pod name, as the `connect-failed` answer of #518 does. A
   caller that reached the pod already knows its address. The pod name is not a secret
   (Kubernetes objects, DNS of headless Services).
+- (M6, #456) **A Gateway writer gets a Deployment and an exposed Service.** Whoever may create a
+  `Gateway` of class `mimic` in a listed namespace gets pods of the fixed shape of §7.10 and a
+  Service of the chart's `gateway.serviceType`, a `LoadBalancer` reachable from outside the
+  cluster when the admin chose it, even without RBAC on Deployments or Services. The cluster
+  admin opts namespaces in (`gateway.namespaces`) and picks the type; the namespace's
+  `ResourceQuota` counts the pods and `gateway.maxReplicas` bounds one Gateway. Many Gateways
+  are bounded only by a quota on `count/gateways.gateway.networking.k8s.io`.
+- (M6, #456, #576) **Any namespace can send Gateway events to the controller.** The controller
+  watches `gateways` in all namespaces. It receives and decodes each change of each Gateway,
+  also of other classes and of namespaces that are not listed. It keeps only a stub of these
+  Gateways (namespace, name, class) and does no work for them (§7.10 "What is read"). A Gateway
+  of class `mimic` in a namespace that is not listed gets no status, so its author sees no
+  condition from mimic. `docs/wiki/Troubleshooting.md` gives this cause.
+- (M6, #456, #575) **The admission policy checks the shape, not the intent.** It reads no
+  Gateway. A stolen controller token can thus create, scale to `gateway.maxReplicas`, change the
+  ports of, or delete the gateway objects of the §7.10 shape in the listed namespaces (a denial
+  of service of the gateways). It can also write any Gateway or GatewayClass status. The policy
+  fixes the rest by key allowlists and exact label sets (§7.10 "Admission policy"). So the
+  token cannot run another image or command, mount a volume, use the host, add a capability,
+  add a pod label or an annotation, pin pods to nodes, or change their DNS. It cannot take over
+  or delete an object without mimic's labels. It cannot select pods other than those labelled
+  `mimic.platform.io/gateway`. RBAC cannot narrow `create`, `patch` and `delete` to labelled
+  objects; the policy does.
+- (M6, #575) **A `CREATE` can choose the Service addresses.** The API server allocates
+  `clusterIP`, `clusterIPs` and `nodePort` before the policy runs, so the policy cannot tell an
+  allocated value from a value that the client sends. A stolen controller token can thus take
+  a free cluster IP or node port when it creates a gateway Service. An `UPDATE` cannot change
+  them.
+- (M6, #575) **A platform webhook that annotates the gateway objects needs
+  `gateway.admittedAnnotations`.** The policy runs after the mutating webhooks. When a platform
+  webhook adds an annotation key that is not in the list, the policy refuses the controller's
+  `CREATE`, and the Gateway stays `Programmed: False` (`error`).
+- (M6, #574) **One client with many addresses can hold the connection cap.** The cap
+  (`gateway.maxConnections`) keeps each gateway pod inside its memory limit. It counts all
+  clients together, so a client that opens connections from many source addresses can fill it
+  and delay other clients. Per-source limits belong to an upstream load balancer or WAF.
+- (M6, #456) **The namespace is the trust domain of a Gateway.** A namespace user can label pods
+  `mimic.platform.io/gateway: <gateway>` so that the gateway Service sends them traffic, edit
+  the generated objects with their own RBAC (the next apply restores mimic's fields; an added
+  container makes the apply fail the policy, `error`), or take a generated name first (the
+  Gateway stays `Programmed: False`). Each needs rights that already reach the namespace's
+  pods and Services.
+- (M6, #456) **Not propagated, not supported.** `spec.infrastructure` labels and annotations
+  (GEP-1762 says implementations should copy them: no cloud load balancer annotation reaches the
+  Service), `spec.addresses`, `spec.tls`, ListenerSets (`allowedListeners`) and
+  `allowedRoutes.namespaces.from: Selector` make the Gateway or the listener not accepted, never
+  half-applied. A `ListenerSet` naming a mimic Gateway gets no status from mimic. No
+  `SupportedVersion` condition: the controller reads no CRD.
+- (M6, #456) **No autoscaling of gateways.** The replica count is the annotation's (or 2) and the
+  apply forces it: an HPA or a `kubectl scale` on a gateway Deployment is undone at the next
+  reconcile, at least every 5 minutes.
+- (M6, #456) **Disabling and unlisting leave objects.** With `gateway.enabled: false`, or a
+  namespace removed from `gateway.namespaces`, the controller has no right left there: the
+  gateway objects keep running unreconciled until their Gateway is deleted (garbage collector).
+  Delete the Gateways first. Status written by mimic stays after `helm uninstall`.
+- (M6, #456) **Upgrades roll every gateway.** A new image digest, a new `gateway.resources` or a
+  new gateway variable changes every generated pod template: each gateway Deployment rolls
+  (`maxUnavailable: 0`). During a chart upgrade an old controller replica's apply with the old
+  digest is refused by the new policy (`error`) until it is replaced.
+- (M6, #456) **The gateway names itself.** Its no-match answer carries `x-mimic-error: no-route`
+  to any client, as in the mesh, so an outside client learns that the edge is mimic.
 - (#613) **Valkey is trusted.** Whoever can write to Valkey (with its password, or with an
   `exec` in its pod) reads the redacted data of every namespace. That person also changes the
   recordings, and so decides the mock answers of every deployment in mock, within the egress
@@ -6592,6 +6955,7 @@ names contain the criterion ID (`fnd_02_…`).
 | M3 | Gateway API prerequisite and HTTPRoute (GAMMA) ingestion in the controller (#447, design `docs/design/mimic-mesh.md` §4.2, §5); route matching, header modifiers and weighted backends in the sidecar (#448); timeouts #449, mirrors #450 | (added 2026-11-14) |
 | M4 | Outlier detection and circuit breaker (#451), fault injection (#452), passthrough connections in mode `mock` through the mesh (#549) (design `docs/design/mimic-mesh.md` §3.2, §6, §9, §12) | (added 2026-11-15) |
 | M5 | Admission contract in the inbound sidecar, concurrency and rps (#453, design `docs/design/mimic-mesh.md` §9); signalling and dashboards #454, autoscaling #455 | (added 2026-11-18) |
+| M6 | North-south gateway: GatewayClass `mimic` and the Gateway reconciler (#456, design `docs/design/mimic-mesh.md` §5, §15); HTTP listeners data plane #457, HTTPS listeners #458 | (added 2026-11-24) |
 | TSM | Normative outbound traffic state table (§3.1) and its pure function (#605) | (added 2026-12-01) |
 | THM | Threat model and data inventory, `docs/security/THREAT_MODEL.md`, and its check (#613) | (added 2026-12-02) |
 | MWC | `MimicWorkload` condition `ModeApplied`: the mode that the user asks for, compared with the mode that the ready pods follow (#606) | (added 2026-12-02) |
@@ -7250,7 +7614,7 @@ Levels as in §12.2, plus **M** (main session, recorded on the PR).
 | CHT-07 | **M** (main session, recorded on the PR). `trivy config` on a directory holding the overlay render (`helm template … -f values-production.yaml`) reports no HIGH or CRITICAL finding. |
 | CHT-08 | **E** (kind, `scripts/e2e.sh` section `cht_08`). One install with the overlay, with the kind adaptations listed in the script header (locally built images by tag, no Prometheus Operator CRDs, no webhook source CIDR, a PriorityClass `mimic-critical` created by the script): the controller Deployment has 3 Ready replicas, the Valkey StatefulSet is Ready, and the live PodDisruptionBudget, topology spread constraints and priority class are those of CHT-05. |
 | CHT-09 | **D** (review). `docs/wiki/Install.md` has a section *Production install* that explains each value of the overlay and each placeholder; `docs/wiki/Configuration.md` lists `controller.priorityClassName`, `valkey.priorityClassName` and `controller.topologySpreadConstraints`, and the overlay's values that differ from the defaults. |
-| CHT-10 | **E** (`helm template`, `scripts/check-chart.sh`). The rules of every `Role` and `ClusterRole` in five renders are the lines of `scripts/rbac-allowlist.txt`. The renders are: the default values; the overlay `values-production.yaml`; `loadTest.enabled`, `valkey.ha.enabled`, `valkey.metrics.enabled`, `metrics.podMonitor.enabled`, `monitoring.prometheus.enabled`, `monitoring.grafana.enabled` and `monitoring.dashboards.enabled` all set to `true`; `monitoring.prometheus.enabled` with `monitoring.prometheus.namespaces` set to `[apps]`; `mesh.enabled=false` with `loadTest.enabled=true`. The file has one line per rule: `Kind/name\|apiGroups\|resources\|verbs\|resourceNames`. A rule that the file does not hold fails the check. A line that no render has fails the check. The message names the rule and the role, and tells you to update the file. |
+| CHT-10 | **E** (`helm template`, `scripts/check-chart.sh`). The rules of every `Role` and `ClusterRole` in six renders are the lines of `scripts/rbac-allowlist.txt`. The renders are: the default values; the overlay `values-production.yaml`; `loadTest.enabled`, `valkey.ha.enabled`, `valkey.metrics.enabled`, `metrics.podMonitor.enabled`, `monitoring.prometheus.enabled`, `monitoring.grafana.enabled` and `monitoring.dashboards.enabled` all set to `true`; `monitoring.prometheus.enabled` with `monitoring.prometheus.namespaces` set to `[apps]`; `mesh.enabled=false` with `loadTest.enabled=true`; `gateway.enabled=true` with `gateway.namespaces` set (§7.10). The file has one line per rule: `Kind/name\|apiGroups\|resources\|verbs\|resourceNames`. A rule that the file does not hold fails the check. A line that no render has fails the check. The message names the rule and the role, and tells you to update the file. |
 
 ### 12.19 Benchmarks (#436)
 
@@ -8370,6 +8734,58 @@ Thus a mocked request gets `599`.
 | MSH-95 | **D** (documentation review, recorded on #549). <ul><li>`docs/wiki/Mesh.md` does not say that a passthrough connection accepted in `mock` takes the byte relay or is not faulted. Its table of the byte-relay cases gives the passthrough exception to mode `mock`.</li><li>`docs/wiki/Mock-mode.md` says that the mesh routes a passthrough destination of the view, and that its policies apply.</li><li>`docs/wiki/Load-test.md` gives the limit of §11.1 (F11): the load reaches the route backends and the mirror Services of a passthrough destination.</li><li>`docs/wiki/Troubleshooting.md` does not tell the user to run a fault test of a passthrough destination in `discovery`.</li><li>`CHANGELOG.md` *Unreleased* names the change.</li></ul> |
 | FLT-33 | **I** (faults on passthrough connections accepted in `mock`). The policy of `shop/users` has `abort` 100 % with `status: 503`. The ClusterIP is also an IP entry of `MIMIC_MOCK_PASSTHROUGH`. <ul><li>In `mock`, three new connections send requests: HTTP/1 with `Host: users.test`, `h2c`, and intercepted TLS with SNI `users.test`. Each request gets `503` with exactly one `x-mimic-error: fault-injected`. No pod and no ClusterIP receives a byte.</li><li>`mimic_mesh_faults_total{service="shop/users",kind="abort"}` counts each request once.</li><li>The abort is then replaced by `delay` 100 % with `fixed: 200ms`. Each request reaches a pod at least 200 ms after the client wrote its head.</li><li>With only `users.test` in `MIMIC_MOCK_PASSTHROUGH`, a connection with `Host: other.test` to the ClusterIP gets `599` with `x-mimic-miss: 1`. The count of faults does not change.</li><li>A TLS connection that §5 passes through and an opaque TCP connection, both passthrough, reach a pod. The sidecar does not fault them (L4, FLT-23).</li></ul> |
 | FLT-34 | **D** (security review by `security-auditor`, before the merge of each step of #549 that changes the routing of a connection). <ul><li>In `mock`, only a connection that §8 decides as passthrough reaches a pod of the view (MSH-90, MSH-92, FLT-33).</li><li>The sidecar decides the passthrough match once per connection, with the key of §8 (MSH-90).</li><li>The new destinations in `mock` are the pods, the route backends and the mirror Services of a passthrough destination. Each is in the view: in the namespace of the deployment, or in a namespace that consents (MSH-03).</li><li>#549 adds no log field, metric label, `MIMIC_*` variable or RBAC rule.</li><li>§11.1 (F11) gives the new limit. §11.1 has no item that says that a passthrough connection accepted in `mock` is never faulted.</li></ul> |
+
+### 12.47 M6 — GatewayClass `mimic` and the Gateway reconciler (#456)
+
+Design: `docs/design/mimic-mesh.md` §5, §15. Spec text: §2 (components, prerequisites), §7.10,
+§9, §10.2, §10.3, §11, §11.1 (M6). Levels as in §12.2, plus **D** (review). GW-01 to GW-39 are
+#456; the HTTP data plane (#457) takes GW-40 to GW-69, HTTPS listeners (#458) GW-70 and after.
+Out of scope: route attachment, the gateway view and request routing (#457); HTTPS, certificates
+and `ProtocolConflict` (#458); GRPCRoute, TLSRoute, ListenerSets, `spec.addresses`,
+`spec.infrastructure` propagation and HPA on gateways (§11.1). In the **I** tests of the
+controller the reconciler runs in process with objects fed to its reflector inputs and a fake
+API (an in-memory store of Deployments, Services, PodDisruptionBudgets and Gateway statuses that
+records every request and answers server-side apply as the API server does), as RTE-16.
+
+**Decisions recorded on #456** (taken with the recommended option while the maintainer is away):
+generated names follow GEP-1762 (`<gateway>-mimic`); `spec.infrastructure` labels and other
+annotations are refused, not propagated; `allowedRoutes.namespaces.from: Selector` is refused (no
+Namespace read); a Gateway outside `gateway.namespaces` gets no status (changed by #576, it was `NamespaceNotAllowed`); a Gateway
+that is not accepted has no objects; ports below 1024 through the safe sysctl, not a port remap;
+the gateway needs the mesh; replicas come from the annotation only (no HPA in M6). The security audit of #456 adds: a connection cap that fits the memory limit (#574), key allowlists in the admission policy (#575), and stubs for the Gateways that mimic does not serve (#576).
+
+| ID | Criterion |
+|---|---|
+| GW-01 | **U** (`mimic-core` `gateway::objects`, names). `web` gives `web-mimic`; a 57-character name gives itself plus `-mimic` (63 characters); a 58-character name, `a.b`, `1web` and `web.prod.example` give the hashed form of §7.10 (`g` prefix for `1web`, `.` turned into `-`, the 10 hex digits of the SHA-256 of the original name); property (`proptest`): for any DNS-1123 subdomain of at most 63 characters the name is a DNS-1035 label of at most 63 characters and the same input gives the same name. |
+| GW-02 | **U** (next to the adapters, as RTE-13). A `Gateway` object converts to `gateway::input::Gateway` (namespace, name, UID, generation, class, `spec`, existing conditions and listener statuses); a field the converter does not know at any level of `spec` is kept as its path only, with the experimental `defaultScope`, a listener `filters` entry and a made-up field as examples; a `spec` over 64 KiB of JSON converts to the key, generation and class only; labels, `metadata.annotations` and `managedFields` are in no input struct, so two objects differing only there convert equal. |
+| GW-03 | **U** (`gateway::accept`, the Gateway). Each case of §7.10 "Acceptance" gives its exact `Accepted` status, reason and message, and the first one applies when several do: class not accepted (`InvalidParameters`); a 64-character name, a 65 KiB `spec`, an unknown field, `spec.tls`, `allowedListeners` with `from: All`, `Same` and `Selector` (but not `None`), `infrastructure.labels` and an annotation `example.com/x` (`UnsupportedValue`, the key named, the value in no message); `spec.addresses` (`UnsupportedAddress`); `parametersRef` and a replicas value of `0`, `11` (max 10), `+3`, `03`, `2.0` and `two` (`InvalidParameters`); `1` and `10` accepted. No message holds a listener hostname or an annotation value. |
+| GW-04 | **U** (`gateway::accept`, listeners). `HTTP` is accepted; `HTTPS`, `TLS`, `TCP`, `UDP` and `example.com/proto` give `Accepted: False`, `UnsupportedProtocol`; port 15100 gives `PortUnavailable`; `allowedRoutes.namespaces.from: Selector` and an unknown listener field give `UnsupportedValue` naming the path; `allowedRoutes.kinds` absent gives `supportedKinds` `[HTTPRoute]` and `ResolvedRefs: True`, `[HTTPRoute, TCPRoute]` gives `[HTTPRoute]` and `ResolvedRefs: False`, `InvalidRouteKinds`, `[GRPCRoute]` gives `[]` and the same; `Conflicted` is `False`, `NoConflicts` and `attachedRoutes` 0 everywhere. One valid and one `TCP` listener give the Gateway `Accepted: True`, `ListenersNotValid`, a message naming the `TCP` one; only invalid listeners give `Accepted: False`, `ListenersNotValid`. |
+| GW-05 | **U** (`gateway::objects`, Deployment). For a Gateway `shop/web` with HTTP listeners on 80 and 8080 and the replicas annotation `3`, the Deployment is the golden JSON byte for byte: name, namespace, the five labels, the owner reference (`controller: true`, no `blockOwnerDeletion`), `replicas` 3 (without the annotation 2, and 1 with `MIMIC_GATEWAY_MAX_REPLICAS=1`), selector, strategy, pod labels with `mimic.platform.io/inject: disabled`, the spread constraint, `automountServiceAccountToken: false`, `enableServiceLinks: false`, no volume, the pod security context with the one sysctl, one container `gateway` with the image, the command, exactly the env `MIMIC_GATEWAY_PORTS=80,8080`, `MIMIC_LOG`, `MIMIC_MAX_CONNECTIONS=1024`, `MIMIC_ROLE=gateway`, the ports 80, 8080 and `mimic-admin` 15100, the two probes, the resources and the container security context of §7.10. A listener that is not accepted adds no port. |
+| GW-06 | **U** (`gateway::objects`, Service and PodDisruptionBudget). The same Gateway gives the golden Service (`type` from the configuration for each of the three types, the selector, ports `http-80` and `http-8080` with `targetPort` equal, nothing else in `spec`) and the golden PodDisruptionBudget (`maxUnavailable: 1`). Two listeners on port 80 with different hostnames give one Service port and one container port. |
+| GW-07 | **U** (`proptest`). For any converted Gateway: an accepted one gives three objects with the same valid name, label values of at most 63 characters, distinct ports from 1 to 65535 other than 15100 and env names among the four of §7.10 only; a permutation of its listeners gives byte-identical objects; a Gateway that is not accepted gives no object; the same input twice gives the same bytes. |
+| GW-08 | **U** (`gateway::status`, `Programmed`). Each case of §7.10 "Status" gives its reason and message: not accepted (`Invalid`), an object not managed (`Invalid`, naming kind and name), no Deployment, `observedGeneration` behind and 0 of 2 available (`Pending`), `ReplicaFailure` (`NoResources`), no Service, a `ClusterIP` and a `NodePort` Service without `clusterIPs` and a `LoadBalancer` Service without ingress (each `AddressNotAssigned`, `no address assigned`), 1 of 2 available (`True`, `1 of 2 replicas available`). `addresses`: both `clusterIPs` of a dual-stack `ClusterIP` Service, the same for `NodePort`, ingress `ip`s then `hostname`s for `LoadBalancer`, at most 16, none while not programmed. Listener `Programmed` is `True`, `Invalid` or `Pending` as specified. |
+| GW-09 | **U** (`gateway::status`, writing). As RTE-14: `lastTransitionTime` kept from the cluster's condition while its `status` is unchanged (a new reason or message keeps it), the time passed in when it changes; `observedGeneration` on every condition; messages cut to 1024 bytes on a character boundary; "write needed" false when only `lastTransitionTime` of unchanged conditions differ. GatewayClass: `Accepted: True`; `False`, `Unsupported`, `name longer than 63 characters` for a 64-character name (checked before `parametersRef`, and its Gateways then get case 2 of §7.10); `False`, `InvalidParameters` with a `parametersRef`. |
+| GW-10 | **I** (apply). A Gateway of class `mimic` in a listed namespace makes the controller send three server-side applies (field manager `mimic-gateway`, `force: true`) whose bodies equal the GW-05 and GW-06 objects, and one status apply; with the fake API reporting the Deployment available and the Service with a ClusterIP, the next status apply has `Programmed: True` and the address. 10 more publications of the same objects change nothing in the store (no resource version moves) and send no status apply. A listener port change gives new Deployment and Service applies with the new port; a status change of the Gateway alone sends no object apply. |
+| GW-11 | **I** (two replicas). Two reconcilers fed the same objects converge on the same store content; per transition at most one status write per replica changes the store; once converged, 10 more publications to each leave every resource version unchanged. |
+| GW-12 | **I** (ownership). A Deployment `web-mimic` without the two managed labels in the namespace: no apply and no delete of any of the three objects, `Programmed: False`, `Invalid`, message `Deployment web-mimic exists and is not managed by mimic`, `mimic_gateway_reconciles_total{result="conflict"}` grows, one WARN `gateway object not managed` (`gateway`, `kind`, `name`) per streak; once it is deleted the next reconcile creates the three objects. Managed objects owned by a Gateway of the same name with another UID are adopted: the apply carries the new UID as the only owner reference. |
+| GW-13 | **I** (deletion). The three managed objects are deleted when the Gateway becomes not accepted (its only listener changed to `TCP`) and when its class changes to one of another controller; a managed Deployment and Service naming a Gateway that does not exist are deleted with their PodDisruptionBudget; an unmanaged object of a generated name, and objects of a Gateway in a namespace no longer listed, are never deleted. Before the first full list of `gateways`, `deployments` and `services`, and while `gateways` answers `404`, no delete is sent. Deleting a Gateway sends no delete (garbage collector). |
+| GW-14 | **I** (failures). An apply answered `500`, then `422` `Invalid` (the policy's denial: a policy without a `reason` gives `422`, not `403`). The controller handles every error code in the same way: `mimic_gateway_reconciles_total{result="error"}` grows, one WARN `gateway reconcile failed` (`gateway`, `kind`, `error`) per Gateway and streak whose `error` is the status reason and code only, retries after about 1 s, 2 s, 4 s up to 30 s, and success once the API answers; the WARN and every log line of the run hold no listener hostname, annotation value or object body. |
+| GW-15 | **I** (CRD presence, switch and stubs). <ul><li>With `gateways` answering `404`, the controller applies and deletes nothing. `mimic_mesh_gateway_api_present` is 0, and there is one WARN `gateway api crds missing`. When `gateways` is served again, reconciles start.</li><li>With `MIMIC_GATEWAY_NAMESPACES` empty, no request goes to `gateways`, `gatewayclasses`, labelled `deployments` or `services`, or to a write path of §7.10.</li><li>A Gateway of class `mimic` in a namespace that is not listed gets no status write and no object request. A GatewayClass of another `controllerName` and its Gateways get no request.</li><li>The converted value of a Gateway of another class, and of a Gateway in a namespace that is not listed, holds the namespace, the name and the class only: no listener, hostname or status.</li><li>Load (#576): 1000 Gateways of another class and 1000 Gateways of class `mimic` in a namespace that is not listed change their `spec` in a loop. A new Gateway in a listed namespace then gets its first apply within 2 s of its creation, and no request names one of the 2000 Gateways.</li><li>When a new GatewayClass with mimic's `controllerName` appears, the controller lists `gateways` again, and its Gateways in listed namespaces get their objects.</li></ul> |
+| GW-16 | **I** (controller configuration, the binary as a child process). Each exits 2 naming the variable: `MIMIC_GATEWAY_NAMESPACES` with an invalid name, a duplicate or 257 entries, or set with `MIMIC_MESH=off`; `MIMIC_GATEWAY_SERVICE_TYPE=ExternalName`; `MIMIC_GATEWAY_MAX_REPLICAS` `0` and `101`; `MIMIC_GATEWAY_MAX_CONNECTIONS` `0`, and `2000` with the default resources (2000 × 96 KiB + 32 MiB is more than 192 MiB); `MIMIC_GATEWAY_RESOURCES` that is not a JSON `resources` object, or that has no `limits.memory`. The defaults of §10.2 start. |
+| GW-17 | **I** (metrics). `mimic_gateway_reconciles_total` has the `result` label only, with values among `ok`, `invalid`, `conflict`, `error`; `mimic_gateway_gateways{state}` counts one programmed, one pending and one not accepted Gateway; no series carries a Gateway name, namespace or hostname; one INFO `gateway programmed` (`gateway`, `generation`) per transition to `True`. |
+| GW-18 | **I** (gateway role configuration, `mimic-sidecar` as a child process). Without `MIMIC_ROLE`, or `sidecar`, the sidecar behaves as before (an existing sidecar test passes unchanged); `MIMIC_ROLE=gateway` with `MIMIC_GATEWAY_PORTS=18080,18081` starts without `MIMIC_WORKLOAD`, `MIMIC_POD_*` or any other sidecar variable, writes no file and opens no outbound connection; each exits 2 naming the variable: `MIMIC_ROLE=proxy`, `MIMIC_GATEWAY_PORTS` absent, empty, `0`, `65536`, `15100`, `80,80`, 65 ports, `http`; `MIMIC_GATEWAY_HEADER_TIMEOUT` `0s` and `6m`; `MIMIC_GATEWAY_IDLE_TIMEOUT` `0s` and `2h`. A port already bound exits 1 with one ERROR `gateway listener failed` naming the port. |
+| GW-19 | **I** (gateway role, answers and bounds; release build). <ul><li>On each port, HTTP/1.1 (`GET`, and `POST` with a 1 MiB body that the process does not read) and HTTP/2 with prior knowledge get `404`, `x-mimic-error: no-route`, `content-length: 0`. Keep-alive carries a second request.</li><li>With `MIMIC_GATEWAY_HEADER_TIMEOUT=1s`, the process closes each of these within 1 s after the bound: a head sent byte by byte; an HTTP/1 connection that sends nothing; an HTTP/2 connection that sends the preface and `SETTINGS` and no `HEADERS`. With `MIMIC_GATEWAY_IDLE_TIMEOUT=2s`, it closes a connection that is idle after its first answer within 1 s after the bound.</li><li>A 65 KiB head gets `431` or a close. An HTTP/2 client that opens 101 streams has the 101st refused. A rapid-reset flood ends with `GOAWAY`.</li><li>With `MIMIC_MAX_CONNECTIONS=4`, the process closes the fifth connection at accept while four are open.</li><li>**Memory budget** (#574), with the configuration of the generated pod (`MIMIC_MAX_CONNECTIONS=1024`, the cgroup memory limit of `gateway.resources`, 192 MiB): a client holds 1024 connections, each with a 63 KiB head without its end. In a second run, it holds 1024 HTTP/2 connections, each with the preface only. In a third run, each connection has one HTTP/2 stream with 64 KiB of unread data. In each run, the process RSS stays below 75% of the limit (144 MiB), and the 1025th connection is closed at accept. The test writes the RSS per held connection and the RSS of the process with no connection: they must be at most 96 KiB and 32 MiB (§7.10, the memory budget).</li></ul> |
+| GW-20 | **I** (gateway role, readiness and shutdown). `/readyz` answers `503` until every listener is bound, then `200`; `/metrics` and `/healthz` answer on 15100 only; after `SIGTERM` `/readyz` answers `503`, a new connection is refused, an in-flight HTTP/1 request completes and the process exits 0 within `MIMIC_SHUTDOWN_GRACE`. |
+| GW-21 | **E** (chart, `scripts/check-chart.sh`, as RTE-26). The default render is the golden file (no GatewayClass, no policy `<release>-gateway`, no `gateways` rule, no `MIMIC_GATEWAY_*`). With `gateway.enabled`, `image.digest`, `gateway.namespaces: [shop, edge]` and the Gateway API version passed (`--api-versions`): the GatewayClass `mimic` with the `controllerName` of §7.10; the controller ClusterRole adds exactly `get`, `list`, `watch` on `gateways` and `gatewayclasses` and `patch` on `gateways/status` and `gatewayclasses/status`; a ClusterRole `<release>-gateway` with exactly `get`, `create`, `patch`, `delete` on `deployments`, `services` and `poddisruptionbudgets` and no other rule, bound by one RoleBinding in `shop` and one in `edge` and nowhere else (no ClusterRoleBinding of it); no rule on `secrets`, `pods`, `namespaces` or `customresourcedefinitions` is added; the policy and its binding (`failurePolicy: Fail`, `validationActions: [Deny]`, the service account `matchConditions`, the three resources and three operations, the image digest, namespaces, service type, max replicas and resources of the values); the controller env `MIMIC_GATEWAY_NAMESPACES=edge,shop` and the four others, `MIMIC_GATEWAY_MAX_CONNECTIONS=1024` included. The policy holds: the rule that admits `MIMIC_MAX_CONNECTIONS` with the value of `gateway.maxConnections` only; the exact label sets of the objects and of the pod template; the annotation rule with the keys of `gateway.admittedAnnotations`; and the key allowlists of the Deployment `spec`, the pod `spec`, the container, the Service `spec`, a Service port and the PodDisruptionBudget `spec` (#575). |
+| GW-22 | **E** (chart, same script). `helm template` fails with a message naming the cause for `gateway.enabled` with `mesh.enabled: false`, without `image.digest`, with `gateway.namespaces: []`, without the Gateway API version, with `gateway.serviceType: ExternalName`, with `gateway.resources` without `limits.memory`, and with `gateway.maxConnections: 2000` and the default resources (a `fail` in the template; the chart has no values schema). |
+| GW-23 | **E** (kind, `scripts/e2e-gateway.sh`, own kind cluster and namespaces, cleaned by a trap, the pinned CRDs of RTE-25). The gated CI job `e2e-gateway` runs this script on Kubernetes 1.33 and on the latest Kubernetes that kind supports. The checks are not in `scripts/e2e.sh`: that job has no time left, and its `msh_28` and `rte_*` sections delete the CRDs. With `gateway.enabled` and namespace `gw-e2e` listed (labels `mimic.platform.io/inject: enabled` and `pod-security.kubernetes.io/enforce: restricted`): the GatewayClass `mimic` gets `Accepted: True` within 10 s; a Gateway `web` with one HTTP listener on port 80 gets, within 60 s, `Accepted: True`, `Programmed: True`, `status.addresses` the Service's ClusterIP and its listener `Accepted`, `ResolvedRefs`, `Programmed` `True`, `Conflicted` `False`; the Deployment `web-mimic` has 2 available replicas whose pods have one container and no init container (not injected) and are admitted by Pod Security `restricted`; `curl` from a client pod to `http://web-mimic.gw-e2e/` gets `404` with `x-mimic-error: no-route`; once converged, with both controller replicas, the resource versions of the Gateway, the Deployment and the Service do not change over 10 s. |
+| GW-24 | **E** (same script, lifecycle). The listener port changed to 8080: within 60 s the Service has port 8080 only, the Deployment has rolled, the Gateway is `Programmed: True` again and `curl` on 8080 gets the `404`; the replicas annotation `3` gives 3 available replicas; the Gateway deleted: the Deployment, Service and PodDisruptionBudget are gone within 60 s. |
+| GW-25 | **E** (same script, refusals). A Gateway with only a `TCP` listener gets `Accepted: False`, `ListenersNotValid` and no Deployment; a Gateway of class `mimic` in a namespace that is not listed gets no `status.conditions` and no Deployment within 30 s; a Deployment `taken-mimic` created beforehand without the labels keeps its spec and resource version, and the Gateway `taken` gets `Programmed: False`, `Invalid`. |
+| GW-26 | **E** (same script, RBAC). `kubectl auth can-i` as the controller is `yes` for `create`, `patch` and `delete` on `deployments`, `services` and `poddisruptionbudgets` in `gw-e2e` and for `patch gateways/status`; `no` for the same verbs in a namespace not listed, for `update gateways`, `create gateways`, `get secrets` in `gw-e2e`, `get pods`, `list namespaces` and `create pods` in `gw-e2e`. |
+| GW-27 | **E** (same script, the policy). As the controller (impersonation, `--dry-run=server`), the policy refuses in `gw-e2e`, each with a message naming the field: a Deployment of the generated shape with another image (another digest, and the tag instead of the digest), `args`, a second container, an init container, an `env` with `valueFrom` or another name, `envFrom`, a volume (`hostPath`, `secret`, `emptyDir`), `automountServiceAccountToken` absent or `true`, another service account, `hostNetwork`, `hostPID`, a `hostPort`, `privileged`, `runAsUser: 0`, an added capability, another sysctl, `nodeName`, a toleration, an `exec` probe, an `httpGet` probe with `host`, a `lifecycle` hook, replicas 11, other resources, a selector or pod label other than the label's value, `mimic.platform.io/inject` absent from the pod labels, the labels or the owner reference missing; a Service with `externalIPs`, `type: LoadBalancer` (the chart says `ClusterIP`), `loadBalancerSourceRanges`, port 15100, a `targetPort` other than its port or another selector; a PodDisruptionBudget with `minAvailable` or another selector; an `UPDATE` and a `DELETE` of an unlabelled Deployment, Service and PodDisruptionBudget; the same objects in a namespace not listed. Key allowlists (#575): the policy also refuses a Deployment with an extra label on the object or on the pod template, a pod template annotation on `CREATE`, an annotation key that the `UPDATE` adds or changes, `nodeSelector`, `dnsConfig`, `dnsPolicy: None`, `imagePullSecrets`, `resourceClaims`, `readinessGates`, `schedulingGates`, `activeDeadlineSeconds`, `minReadySeconds`, a container `workingDir` or `startupProbe`, a probe with `httpHeaders`, and `MIMIC_MAX_CONNECTIONS` with another value or absent. It refuses a Service with an annotation, `healthCheckNodePort`, `publishNotReadyAddresses: true`, `sessionAffinity: ClientIP`, an `UPDATE` that changes a `nodePort` or the `clusterIP`, and a PodDisruptionBudget with `unhealthyPodEvictionPolicy`. The objects of GW-05 and GW-06 are admitted. An `UPDATE` by the controller after `kubectl rollout restart` of the Deployment is admitted, and so is an annotation key of `gateway.admittedAnnotations` on `CREATE`. The same refused Deployment created by the cluster admin is not matched. |
+| GW-28 | **E** (same script, the data path skeleton). <ul><li>From a client pod, 200 concurrent connections each send one request to the gateway Service, and each gets `404` `no-route`.</li><li>A connection that sends half a head and waits is closed by the gateway within 15 s.</li><li>Memory budget (#574): a client pod holds 1024 connections to one gateway pod for 30 s, each with a 63 KiB head without its end (the pod's cap). The 1025th is closed at accept, and the pod stays `Ready`.</li><li>The gateway pods restart 0 times during the script.</li></ul> |
+| GW-29 | **D** (documentation review). `docs/wiki/Gateway.md` (new): enabling (`gateway.*`, the CRDs, the mesh, the digest), creating a Gateway, the generated objects and their names, replicas, the Service type, how to read the status, what is refused and why (§7.10, §11.1), and that routing comes with #457 and HTTPS with #458; `Security.md`: the gateway RBAC (namespaced, the ClusterRole bound only in the listed namespaces), the admission policy and what it does not check, the gateway pod (no token, no capability, restricted); `Monitoring.md`: the two metrics; `Troubleshooting.md`: a Gateway with no status (its namespace is not listed), `UnsupportedValue`, `gateway object not managed`, `gateway reconcile failed`, a gateway stuck `Pending`; `CHANGELOG.md` *Unreleased*: the feature, the RBAC, the policy and the chart values. `Gateway.md` also gives `gateway.maxConnections` and its memory rule, and `gateway.admittedAnnotations`. |
+| GW-30 | **D** (security review). Privileges reviewed by the reviewer agent: no Secret, pod or Namespace read is added (GW-21, GW-26); writes only in the listed namespaces (GW-21, GW-26) and only of the policy's shape (GW-27), never of an object the controller does not manage (GW-12, GW-25, GW-27); the gateway pod has no token, capability, volume or host access and runs under Pod Security `restricted` (GW-05, GW-23); the listeners are bounded, and the default connection cap fits the memory limit (GW-19, GW-28, #574); the policy uses key allowlists and exact label sets (GW-27, #575); the controller keeps only a stub of the Gateways it does not serve (GW-15, #576); no hostname, annotation value or other `spec` value reaches a log, a metric label or a status message: only field paths, annotation keys and the validated, bounded identifiers of §7.10 "Status" (namespace, class, listener and object names, kinds, protocols, ports, counts) (GW-03, GW-14, GW-17); status and objects are idempotent across replicas (GW-10, GW-11); nothing is deleted on a partial picture (GW-13); the §11.1 limits of M6 are written. |
 
 ## 13. Test strategy
 

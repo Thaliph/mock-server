@@ -1243,6 +1243,122 @@ render --set mesh.enabled=false > "$tmp/mesh-off.yaml"
 [[ -z $(gw_rules "$tmp/mesh-off.yaml") ]] || fail "rte_26: mesh.enabled=false renders a Gateway API rule"
 echo "rte_26: the controller reads HTTPRoutes and ReferenceGrants, patches only the HTTPRoute status; none with the mesh off"
 
+# GW-21, GW-22 (#456): the mimic Gateway. Off, the render is the golden file and holds no gateway object; on, the
+# class, the namespaced write RBAC, the admission policy and the controller variables of spec §7.10.
+gw_on() { render --set gateway.enabled=true --set image.digest="$digest" --set 'gateway.namespaces={shop,edge}' \
+  --api-versions gateway.networking.k8s.io/v1/Gateway --api-versions gateway.networking.k8s.io/v1/GatewayClass "$@"; }
+gw_env() { # gw_env <name> <render file>
+  yq -r 'select(.kind == "Deployment" and .metadata.name == "mimic-controller") | .spec.template.spec.containers[0].env[] | select(.name == "'"$1"'") | .value' "$2"
+}
+gw_policy() { # gw_policy <render file>: every expression of the policy mimic-gateway, one per line
+  yq -r 'select(.kind == "ValidatingAdmissionPolicy" and .metadata.name == "mimic-gateway") | .spec.validations[].expression' "$1"
+}
+gw_on > "$tmp/gw-on.yaml"
+gw_on --set 'gateway.namespaces={edge,shop}' > "$tmp/gw-on-sorted.yaml"
+cmp -s "$tmp/gw-on.yaml" "$tmp/gw-on-sorted.yaml" || fail "gw_21: the order of gateway.namespaces changes the render"
+[[ -z $(yq -r 'select(.kind == "GatewayClass" or (.kind == "ValidatingAdmissionPolicy" and .metadata.name == "mimic-gateway")) | .kind' "$tmp/default.yaml") ]] \
+  || fail "gw_21: the default render holds a GatewayClass or the gateway policy"
+[[ -z $(gw_rules "$tmp/default.yaml" | grep -E '^gateway' || true) ]] || fail "gw_21: the default render has a rule on gateways"
+[[ -z $(yq -r 'select(.kind == "Deployment") | .spec.template.spec.containers[].env[]? | select(.name | test("^MIMIC_GATEWAY_")) | .name' "$tmp/default.yaml") ]] \
+  || fail "gw_21: the default render has a MIMIC_GATEWAY_ variable"
+[[ $(yq -r 'select(.kind == "GatewayClass") | .metadata.name + " " + (.spec | keys | join(",")) + " " + .spec.controllerName' "$tmp/gw-on.yaml") \
+  == "mimic controllerName mimic.platform.io/gateway-controller" ]] || fail "gw_21: the GatewayClass is not mimic with only the controllerName"
+[[ $(gw_rules "$tmp/gw-on.yaml") == $'gatewayclasses get,list,watch\ngatewayclasses/status patch\ngateways get,list,watch\ngateways/status patch\nhttproutes get,list,watch\nhttproutes/status patch\nreferencegrants get,list,watch' ]] \
+  || fail "gw_21: the controller's Gateway API rules are not those of rte_26 plus gateways and gatewayclasses read and status patch"
+[[ $(yq -r 'select(.kind == "RoleBinding" and .metadata.name == "mimic-gateway") | .metadata.namespace + " " + .roleRef.kind + "/" + .roleRef.name + " " + (.subjects | length | tostring) + " " + .subjects[0].kind + "/" + .subjects[0].namespace + "/" + .subjects[0].name' "$tmp/gw-on.yaml" | grep -vx -- '---') \
+  == $'edge ClusterRole/mimic-gateway 1 ServiceAccount/mimic-system/mimic-controller\nshop ClusterRole/mimic-gateway 1 ServiceAccount/mimic-system/mimic-controller' ]] \
+  || fail "gw_21: the RoleBindings of mimic-gateway are not one in edge and one in shop"
+[[ -z $(yq -r 'select(.kind == "ClusterRoleBinding" and .roleRef.name == "mimic-gateway") | .metadata.name' "$tmp/gw-on.yaml") ]] \
+  || fail "gw_21: a ClusterRoleBinding binds mimic-gateway"
+[[ $(yq -r 'select(.kind == "ValidatingAdmissionPolicy" and .metadata.name == "mimic-gateway") | .spec.failurePolicy + " " + (.spec.matchConditions | length | tostring) + " " + .spec.matchConditions[0].expression + " " + (.spec.matchConstraints.resourceRules | length | tostring) + " " + ([.spec.matchConstraints.resourceRules[].operations | join(",")] | unique | join(";"))' "$tmp/gw-on.yaml") \
+  == 'Fail 1 request.userInfo.username == "system:serviceaccount:mimic-system:mimic-controller" 3 CREATE,UPDATE,DELETE' ]] \
+  || fail "gw_21: the policy is not failurePolicy Fail with the controller's account and three resources on three operations"
+[[ $(yq -r 'select(.kind == "ValidatingAdmissionPolicyBinding" and .metadata.name == "mimic-gateway") | .spec.policyName + " " + (.spec.validationActions | join(","))' "$tmp/gw-on.yaml") == "mimic-gateway Deny" ]] \
+  || fail "gw_21: the policy binding is not mimic-gateway with [Deny]"
+for want in "ghcr.io/thaliph/mimic@$digest" "['edge', 'shop']" "'ClusterIP'" "<= 10" '{"limits":{"memory":"192Mi"},"requests":{"cpu":"100m","memory":"128Mi"}}' \
+  "e.name == 'MIMIC_MAX_CONNECTIONS' && has(e.value) && e.value == '1024'"; do
+  grep -qF -- "$want" <<<"$(gw_policy "$tmp/gw-on.yaml")" || fail "gw_21: the policy does not hold $want"
+done
+# #575: exact label sets, the annotation rule and the key allowlists, each a rule of its own (spec 7.10).
+gw_rule() { # gw_rule <render file> <message part>: the expression of the policy rule whose message holds the part
+  yq -r 'select(.kind == "ValidatingAdmissionPolicy" and .metadata.name == "mimic-gateway") | .spec.validations[] | select(.message | contains("'"$2"'")) | .expression' "$1"
+}
+gw_holds() { # gw_holds <render file> <message part> <expression part>...: that rule exists and holds each part
+  local file=$1 message=$2 rule; shift 2
+  rule=$(gw_rule "$file" "$message")
+  [[ -n $rule ]] || fail "gw_21: the policy has no rule '$message'"
+  for want in "$@"; do grep -qF -- "$want" <<<"$rule" || fail "gw_21: the rule '$message' does not hold $want"; done
+}
+gw_holds "$tmp/gw-on.yaml" "metadata.labels must be exactly" "variables.labels.all(k, k in ['app.kubernetes.io/managed-by', 'app.kubernetes.io/name', 'gateway.networking.k8s.io/gateway-class-name', 'gateway.networking.k8s.io/gateway-name', 'mimic.platform.io/gateway'])" "size(variables.labels) == 5"
+gw_holds "$tmp/gw-on.yaml" "metadata.finalizers" "!has(variables.target.metadata.finalizers)"
+gw_holds "$tmp/gw-on.yaml" "spec.template.metadata.labels must be exactly" "['app.kubernetes.io/name', 'mimic.platform.io/gateway', 'mimic.platform.io/inject']" "size(variables.spec.template.metadata.labels) == 3"
+gw_holds "$tmp/gw-on.yaml" "spec.template.metadata keys" "variables.spec.template.metadata.all(k, k in ['labels', 'annotations']" \
+  "k == 'creationTimestamp' && dyn(variables.spec.template.metadata.creationTimestamp) == null"
+# A CEL map literal holds one value type: the API server refuses a policy that mixes them without dyn().
+gw_holds "$tmp/gw-on.yaml" "the pod securityContext must be exactly" "{'runAsNonRoot': dyn(true), 'runAsUser': dyn(65532), 'runAsGroup': dyn(65532)"
+gw_holds "$tmp/gw-on.yaml" "the container securityContext must be exactly" "{'allowPrivilegeEscalation': dyn(false), 'readOnlyRootFilesystem': dyn(true)"
+gw_holds "$tmp/gw-on.yaml" "topologySpreadConstraints must be exactly" "'maxSkew': dyn(1)"
+gw_holds "$tmp/gw-on.yaml" "objects: metadata.annotations" "!has(object.metadata.annotations)" "request.operation == 'UPDATE'" "oldObject.metadata.annotations[k] == object.metadata.annotations[k]" "k in variables.admitted"
+gw_holds "$tmp/gw-on.yaml" "spec.template.metadata.annotations" "request.operation == 'UPDATE'" "variables.oldSpec.template.metadata.annotations[k] == variables.spec.template.metadata.annotations[k]" "k in variables.admitted"
+gw_holds "$tmp/gw-on.yaml" "deployment: spec keys" "variables.spec.all(k, k in ['replicas', 'selector', 'strategy', 'template', 'revisionHistoryLimit', 'progressDeadlineSeconds'])"
+gw_holds "$tmp/gw-on.yaml" "deployment: pod spec keys" "variables.pod.all(k, k in ['containers', 'automountServiceAccountToken', 'enableServiceLinks', 'securityContext', 'topologySpreadConstraints', 'dnsPolicy', 'restartPolicy', 'terminationGracePeriodSeconds', 'schedulerName'])"
+gw_holds "$tmp/gw-on.yaml" "deployment: container keys" "variables.container.all(k, k in ['name', 'image', 'command', 'env', 'ports', 'readinessProbe', 'livenessProbe', 'resources', 'securityContext', 'imagePullPolicy', 'terminationMessagePath', 'terminationMessagePolicy'])"
+gw_holds "$tmp/gw-on.yaml" "deployment: env names" "['MIMIC_GATEWAY_PORTS', 'MIMIC_LOG', 'MIMIC_MAX_CONNECTIONS', 'MIMIC_ROLE']" "size(variables.container.env) == 4"
+gw_holds "$tmp/gw-on.yaml" "deployment: container port keys" "p.all(k, k in ['containerPort', 'name', 'protocol'])"
+gw_holds "$tmp/gw-on.yaml" "deployment: readinessProbe keys" "variables.container.readinessProbe.httpGet.all(k, k in ['path', 'port', 'scheme'])"
+gw_holds "$tmp/gw-on.yaml" "service: spec keys" "variables.spec.all(k, k in ['type', 'selector', 'ports', 'sessionAffinity', 'internalTrafficPolicy', 'clusterIP', 'clusterIPs', 'ipFamilies', 'ipFamilyPolicy'])"
+gw_holds "$tmp/gw-on.yaml" "service: port keys" "p.all(k, k in ['name', 'port', 'targetPort', 'protocol', 'nodePort'])"
+gw_holds "$tmp/gw-on.yaml" "service: clusterIP" "request.operation == 'CREATE'" "variables.oldSpec.clusterIP"
+gw_holds "$tmp/gw-on.yaml" "service: nodePort" "request.operation == 'CREATE'" "variables.oldSpec.ports.all(o, o.port != p.port || !has(o.nodePort) || o.nodePort == p.nodePort)"
+gw_holds "$tmp/gw-on.yaml" "poddisruptionbudget: spec keys" "variables.spec.all(k, k in ['selector', 'maxUnavailable'])"
+[[ $(yq -r 'select(.kind == "ValidatingAdmissionPolicy" and .metadata.name == "mimic-gateway") | .spec.variables[] | select(.name == "admitted") | .expression' "$tmp/gw-on.yaml") == '[]' ]] \
+  || fail "gw_21: the admitted annotations are not [] by default"
+gw_on --set 'gateway.admittedAnnotations={cloud.google.com/neg}' > "$tmp/gw-annotations.yaml"
+[[ $(yq -r 'select(.kind == "ValidatingAdmissionPolicy" and .metadata.name == "mimic-gateway") | .spec.variables[] | select(.name == "admitted") | .expression' "$tmp/gw-annotations.yaml") == "['cloud.google.com/neg']" ]] \
+  || fail "gw_21: the admitted annotations do not follow gateway.admittedAnnotations"
+[[ $(gw_env MIMIC_GATEWAY_NAMESPACES "$tmp/gw-on.yaml") == edge,shop ]] || fail "gw_21: MIMIC_GATEWAY_NAMESPACES is not edge,shop"
+[[ $(gw_env MIMIC_GATEWAY_SERVICE_TYPE "$tmp/gw-on.yaml") == ClusterIP ]] || fail "gw_21: MIMIC_GATEWAY_SERVICE_TYPE is not ClusterIP"
+[[ $(gw_env MIMIC_GATEWAY_MAX_REPLICAS "$tmp/gw-on.yaml") == 10 ]] || fail "gw_21: MIMIC_GATEWAY_MAX_REPLICAS is not 10"
+[[ $(gw_env MIMIC_GATEWAY_RESOURCES "$tmp/gw-on.yaml") == '{"limits":{"memory":"192Mi"},"requests":{"cpu":"100m","memory":"128Mi"}}' ]] \
+  || fail "gw_21: MIMIC_GATEWAY_RESOURCES is not the resources as JSON"
+[[ $(gw_env MIMIC_GATEWAY_MAX_CONNECTIONS "$tmp/gw-on.yaml") == 1024 ]] || fail "gw_21: MIMIC_GATEWAY_MAX_CONNECTIONS is not 1024"
+gw_on --set gateway.serviceType=LoadBalancer --set gateway.maxReplicas=3 --set gateway.resources.limits.memory=256Mi \
+  --set gateway.maxConnections=2000 > "$tmp/gw-vals.yaml"
+[[ $(gw_env MIMIC_GATEWAY_SERVICE_TYPE "$tmp/gw-vals.yaml") == LoadBalancer && $(gw_env MIMIC_GATEWAY_MAX_REPLICAS "$tmp/gw-vals.yaml") == 3 \
+  && $(gw_env MIMIC_GATEWAY_RESOURCES "$tmp/gw-vals.yaml") == *'"memory":"256Mi"'* && $(gw_env MIMIC_GATEWAY_MAX_CONNECTIONS "$tmp/gw-vals.yaml") == 2000 ]] \
+  || fail "gw_21: the controller variables do not follow the gateway values"
+for want in "'LoadBalancer'" "<= 3" "256Mi" "e.value == '2000'"; do
+  grep -qF -- "$want" <<<"$(gw_policy "$tmp/gw-vals.yaml")" || fail "gw_21: the policy does not follow the gateway values ($want)"
+done
+gw_holds "$tmp/gw-vals.yaml" "service: spec keys" "variables.spec.all(k, k in ['type', 'selector', 'ports', 'sessionAffinity', 'internalTrafficPolicy', 'externalTrafficPolicy', 'allocateLoadBalancerNodePorts', 'clusterIP', 'clusterIPs', 'ipFamilies', 'ipFamilyPolicy'])"
+gw_on --set gateway.serviceType=NodePort > "$tmp/gw-nodeport.yaml"
+gw_holds "$tmp/gw-nodeport.yaml" "service: spec keys" "variables.spec.all(k, k in ['type', 'selector', 'ports', 'sessionAffinity', 'internalTrafficPolicy', 'externalTrafficPolicy', 'clusterIP', 'clusterIPs', 'ipFamilies', 'ipFamilyPolicy'])"
+echo "gw_21: default render without gateway objects; GatewayClass, namespaced RBAC, policy and variables with gateway.enabled"
+
+# refuse <message part> <helm flags...>: helm template of the gateway render with one fault fails with the message.
+gw_refuse() {
+  local want=$1; shift
+  if "$@" > /dev/null 2> "$tmp/gw-err"; then fail "gw_22: no failure for $want"; fi
+  grep -qF -- "$want" "$tmp/gw-err" || fail "gw_22: the failure does not name $want: $(cat "$tmp/gw-err")"
+}
+gw_refuse "needs mesh.enabled" gw_on --set mesh.enabled=false
+gw_refuse "needs image.digest" gw_on --set image.digest=""
+gw_refuse "gateway.namespaces" gw_on --set gateway.namespaces=null
+gw_refuse "Gateway API CRDs" render --set gateway.enabled=true --set image.digest="$digest" --set 'gateway.namespaces={shop}' --api-versions gateway.networking.k8s.io/v1/GatewayClass
+gw_refuse "Gateway API CRDs" render --set gateway.enabled=true --set image.digest="$digest" --set 'gateway.namespaces={shop}' --api-versions gateway.networking.k8s.io/v1/Gateway
+gw_refuse "gateway.serviceType" gw_on --set gateway.serviceType=ExternalName
+gw_refuse "gateway.serviceType" gw_on --set gateway.serviceType=clusterip
+gw_refuse "needs mesh.enabled" gw_on --set mesh.enabled=false --set image.digest="" --set gateway.namespaces=null
+# #574: the memory budget, maxConnections x 96 KiB + 32 MiB, must fit limits.memory.
+gw_refuse "gateway.resources needs limits.memory" gw_on --set gateway.resources.limits=null
+gw_refuse "gateway.maxConnections 2000" gw_on --set gateway.maxConnections=2000
+gw_refuse "gateway.maxConnections 1025" gw_on --set gateway.maxConnections=1025 --set gateway.resources.limits.memory=128Mi
+gw_refuse "gateway.maxConnections" gw_on --set gateway.maxConnections=0
+gw_refuse "gateway.maxConnections" gw_on --set gateway.maxConnections=1000001 --set gateway.resources.limits.memory=1Ti
+gw_refuse "gateway.resources.limits.memory" gw_on --set gateway.resources.limits.memory=0.5Gi
+gw_on --set gateway.maxConnections=1024 --set gateway.resources.limits.memory=128Mi > /dev/null || fail "gw_22: 1024 connections in 128Mi, exactly the budget, fail"
+gw_on --set gateway.maxConnections=1706 > /dev/null || fail "gw_22: 1706 connections in the default 192Mi fail"
+echo "gw_22: each missing prerequisite, a bad serviceType and a cap over the memory budget fail helm template, the first check in order"
 # AEX-04 (#709): the controller has MIMIC_ENVIRONMENT only when the value `environment` is set.
 env_vars() { # env_vars [helm flags...]: the names of the controller variables, one line each
   render "$@" | yq -r 'select(.kind == "Deployment" and .metadata.name == "mimic-controller") | .spec.template.spec.containers[0].env[].name'
@@ -1254,7 +1370,7 @@ lint environment --set environment=prod
 echo "aex_04: environment renders MIMIC_ENVIRONMENT on the controller, and only when it is set"
 
 # CHT-10: the rules of every Role and ClusterRole of the chart are the rules of scripts/rbac-allowlist.txt, no more and no
-# fewer. Five renders: see CHT-10 in the spec.
+# fewer. Five renders (see CHT-10 in the spec), and gw-on of GW-21: the rules of the gateway.
 rbac_rules() { # rbac_rules <rendered file>: "Kind/name|apiGroups|resources|verbs|resourceNames" per rule, each list sorted
   yq -o=json -I0 'select(.kind == "Role" or .kind == "ClusterRole") | [.kind + "/" + .metadata.name, .rules]' "$1" \
     | jq -r '.[0] as $r | .[1][]? | [$r] + [.apiGroups, .resources, .verbs, .resourceNames | (. // []) | sort | join(",")] | join("|")'
@@ -1264,7 +1380,7 @@ render --set loadTest.enabled=true --set image.digest="$digest" --set valkey.ha.
   --set monitoring.dashboards.enabled=true > "$tmp/rbac-all.yaml"
 render --set monitoring.prometheus.enabled=true --set 'monitoring.prometheus.namespaces[0]=apps' > "$tmp/rbac-ns.yaml"
 render --set mesh.enabled=false --set loadTest.enabled=true --set image.digest="$digest" > "$tmp/rbac-nomesh.yaml"
-for f in default prod rbac-all rbac-ns rbac-nomesh; do rbac_rules "$tmp/$f.yaml"; done | sort -u > "$tmp/rbac-got.txt"
+for f in default prod rbac-all rbac-ns rbac-nomesh gw-on; do rbac_rules "$tmp/$f.yaml"; done | sort -u > "$tmp/rbac-got.txt"
 sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' scripts/rbac-allowlist.txt | sort -u > "$tmp/rbac-want.txt"
 [[ -s $tmp/rbac-got.txt ]] || fail "cht_10: the render has no Role or ClusterRole rule"
 extra=$(comm -23 "$tmp/rbac-got.txt" "$tmp/rbac-want.txt"); missing=$(comm -13 "$tmp/rbac-got.txt" "$tmp/rbac-want.txt")

@@ -74,7 +74,7 @@ CHART_FILES = frozenset(
 )
 
 E2E_PREFIXES = ("scripts/e2e/",)
-E2E_FILES = frozenset({"scripts/e2e.sh", "scripts/e2e-load.sh", "scripts/test_e2e_suites.py"})
+E2E_FILES = frozenset({"scripts/e2e.sh", "scripts/e2e-gateway.sh", "scripts/e2e-load.sh", "scripts/test_e2e_suites.py"})
 
 # Everything under .github (except narrowed workflow/scan files) is a workflow concern: it sets `full`
 # (see below). So does the classifier itself: a pull request or push that changes it runs every job.

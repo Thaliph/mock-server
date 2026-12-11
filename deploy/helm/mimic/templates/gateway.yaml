@@ -1,0 +1,450 @@
+{{- if .Values.gateway.enabled }}
+{{- if not .Values.mesh.enabled }}
+{{- fail "gateway.enabled needs mesh.enabled: the gateway data plane is the mesh client (spec §7.10)" }}
+{{- end }}
+{{- if not .Values.image.digest }}
+{{- fail "gateway.enabled needs image.digest: the gateway policy pins the mimic image by digest (spec §7.10)" }}
+{{- end }}
+{{- if empty .Values.gateway.namespaces }}
+{{- fail "gateway.enabled needs at least one namespace in gateway.namespaces (spec §7.10)" }}
+{{- end }}
+{{- if not (and (.Capabilities.APIVersions.Has "gateway.networking.k8s.io/v1/Gateway") (.Capabilities.APIVersions.Has "gateway.networking.k8s.io/v1/GatewayClass")) }}
+{{- fail "gateway.enabled needs the Gateway API CRDs (gateway.networking.k8s.io/v1 Gateway and GatewayClass) at install (spec §2)" }}
+{{- end }}
+{{- if not (has .Values.gateway.serviceType (list "ClusterIP" "NodePort" "LoadBalancer")) }}
+{{- fail "gateway.serviceType must be ClusterIP, NodePort or LoadBalancer" }}
+{{- end }}
+{{- $memory := dig "limits" "memory" "" (.Values.gateway.resources | default dict) }}
+{{- if not $memory }}
+{{- fail "gateway.resources needs limits.memory: the connection cap is sized against it (spec §7.10)" }}
+{{- end }}
+{{- $maxRaw := .Values.gateway.maxConnections }}
+{{- $maxConnections := int64 $maxRaw }}
+{{- if or (lt $maxConnections 1) (gt $maxConnections 1000000) (ne (float64 $maxConnections) (float64 $maxRaw)) }}
+{{- fail (printf "gateway.maxConnections %v must be a whole number from 1 to 1000000" $maxRaw) }}
+{{- end }}
+{{- $memoryBytes := include "mimic.memoryBytes" (dict "name" "gateway.resources.limits.memory" "value" $memory) | int64 }}
+{{- if gt (add (mul $maxConnections 98304) 33554432) $memoryBytes }}
+{{- fail (printf "gateway.maxConnections %d x 96 KiB + 32 MiB is more than gateway.resources.limits.memory %v: lower the cap or raise the limit (spec §7.10)" $maxConnections $memory) }}
+{{- end }}
+{{- $admittedKeys := list }}
+{{- range .Values.gateway.admittedAnnotations }}
+{{- if not (regexMatch "^([a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$" (toString .)) }}
+{{- fail (printf "gateway.admittedAnnotations: %q is not an annotation key" (toString .)) }}
+{{- end }}
+{{- $admittedKeys = append $admittedKeys (printf "'%s'" .) }}
+{{- end }}
+{{- $ns := .Values.gateway.namespaces | sortAlpha }}
+{{- $nsList := printf "['%s']" (join "', '" $ns) }}
+{{- $sysctls := "[{'name': 'net.ipv4.ip_unprivileged_port_start', 'value': '0'}]" }}
+{{- /* A CEL map literal holds one value type: dyn() mixes them, else the API server refuses the policy. */}}
+{{- $dp := "!variables.isDeployment || (" }}
+{{- $dc := "!variables.isDeployment || (size(variables.pod.containers) == 1 && " }}
+# The mimic Gateway (spec §7.10, M6): the class, the namespaced write RBAC and the admission policy
+# that restricts what the controller may write with it. Messages name the field that refused the object.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: mimic
+  labels:
+    {{- include "mimic.labels" . | nindent 4 }}
+spec:
+  controllerName: mimic.platform.io/gateway-controller
+---
+# Namespaced writes only: this ClusterRole is bound by one RoleBinding per listed namespace, never by a
+# ClusterRoleBinding. No list or watch: the controller reads the objects through its own ClusterRole.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Name }}-gateway
+  labels:
+    {{- include "mimic.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, create, patch, delete]
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get, create, patch, delete]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: [get, create, patch, delete]
+{{- range $ns }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $.Release.Name }}-gateway
+  namespace: {{ . }}
+  labels:
+    {{- include "mimic.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $.Release.Name }}-gateway
+subjects:
+  - kind: ServiceAccount
+    name: {{ $.Release.Name }}-controller
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+---
+# Only the controller's account is matched, so the objects of any other user are not this policy's business.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ .Release.Name }}-gateway
+  labels:
+    {{- include "mimic.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [apps]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [deployments]
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [services]
+      - apiGroups: [policy]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [poddisruptionbudgets]
+  matchConditions:
+    - name: controller-service-account
+      expression: 'request.userInfo.username == "system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-controller"'
+  variables:
+    # DELETE: only the labels of the deleted object (oldObject) are checked. object is null on DELETE and
+    # oldObject on CREATE, so every read below goes through target or is guarded by the operation.
+    - name: isDelete
+      expression: 'request.operation == "DELETE"'
+    - name: target
+      expression: 'variables.isDelete ? oldObject : object'
+    - name: labels
+      expression: 'has(variables.target.metadata.labels) ? variables.target.metadata.labels : dyn({})'
+    - name: v
+      expression: '''mimic.platform.io/gateway'' in variables.labels ? string(variables.labels[''mimic.platform.io/gateway'']) : '''''
+    - name: isDeployment
+      expression: 'request.resource.resource == "deployments" && !variables.isDelete'
+    - name: isService
+      expression: 'request.resource.resource == "services" && !variables.isDelete'
+    - name: isPdb
+      expression: 'request.resource.resource == "poddisruptionbudgets" && !variables.isDelete'
+    # The API server type-checks each rule against the three kinds and cannot see the guards, nor range over
+    # a typed Service spec: the rules read the spec through dyn(). Evaluated only behind a guard, never on DELETE.
+    - name: spec
+      expression: 'dyn(object.spec)'
+    - name: oldSpec
+      expression: 'dyn(oldObject.spec)'
+    # Deployments only: the lazy variables below are evaluated only behind `!variables.isDeployment ||`.
+    - name: pod
+      expression: 'object.spec.template.spec'
+    - name: container
+      expression: 'variables.pod.containers[0]'
+    - name: psc
+      expression: 'has(variables.pod.securityContext) ? variables.pod.securityContext : dyn({})'
+    - name: sc
+      expression: 'has(variables.container.securityContext) ? variables.container.securityContext : dyn({})'
+    # The annotation keys of gateway.admittedAnnotations, admitted at all times (spec 7.10).
+    - name: admitted
+      expression: "[{{ join ", " $admittedKeys }}]"
+  validations:
+    # All three kinds.
+    - expression: >-
+        'app.kubernetes.io/managed-by' in variables.labels
+        && variables.labels['app.kubernetes.io/managed-by'] == 'mimic'
+        && 'mimic.platform.io/gateway' in variables.labels
+      message: "gateway objects: metadata.labels must hold app.kubernetes.io/managed-by mimic and mimic.platform.io/gateway (spec 7.10)"
+    # #575: key allowlists and exact sets, so that a field nobody listed (a later Kubernetes one too) is refused.
+    - expression: >-
+        variables.isDelete || (size(variables.labels) == 5
+        && variables.labels.all(k, k in ['app.kubernetes.io/managed-by', 'app.kubernetes.io/name', 'gateway.networking.k8s.io/gateway-class-name', 'gateway.networking.k8s.io/gateway-name', 'mimic.platform.io/gateway'])
+        && variables.labels['app.kubernetes.io/name'] == 'mimic-gateway')
+      message: "gateway objects: metadata.labels must be exactly app.kubernetes.io/managed-by, app.kubernetes.io/name mimic-gateway, gateway.networking.k8s.io/gateway-class-name, gateway.networking.k8s.io/gateway-name and mimic.platform.io/gateway"
+    - expression: 'variables.isDelete || !has(variables.target.metadata.finalizers) || size(variables.target.metadata.finalizers) == 0'
+      message: "gateway objects: metadata.finalizers must be absent"
+    - expression: >-
+        variables.isDelete || !has(object.metadata.annotations) || object.metadata.annotations.all(k, k in variables.admitted
+        || (request.operation == 'UPDATE' && has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations
+        && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))
+      message: "gateway objects: metadata.annotations must hold no key on CREATE, and on UPDATE only the keys and values already in the cluster, besides gateway.admittedAnnotations"
+    - expression: >-
+        variables.isDelete || request.namespace in {{ $nsList }}
+      message: "gateway objects: the namespace must be one of gateway.namespaces (spec 7.10)"
+    - expression: >-
+        variables.isDelete || request.operation != 'UPDATE' || (
+        has(oldObject.metadata.labels)
+        && 'app.kubernetes.io/managed-by' in oldObject.metadata.labels
+        && oldObject.metadata.labels['app.kubernetes.io/managed-by'] == 'mimic'
+        && 'mimic.platform.io/gateway' in oldObject.metadata.labels)
+      message: "gateway objects: the object being updated must already carry the labels app.kubernetes.io/managed-by mimic and mimic.platform.io/gateway"
+    - expression: >-
+        variables.isDelete || (
+        'gateway.networking.k8s.io/gateway-name' in variables.labels
+        && variables.labels['gateway.networking.k8s.io/gateway-name'] == variables.v)
+      message: "gateway objects: metadata.labels gateway.networking.k8s.io/gateway-name must equal mimic.platform.io/gateway"
+    - expression: >-
+        variables.isDelete || (
+        has(object.metadata.ownerReferences)
+        && size(object.metadata.ownerReferences) == 1
+        && object.metadata.ownerReferences[0].apiVersion == 'gateway.networking.k8s.io/v1'
+        && object.metadata.ownerReferences[0].kind == 'Gateway'
+        && object.metadata.ownerReferences[0].name == variables.v
+        && has(object.metadata.ownerReferences[0].controller)
+        && object.metadata.ownerReferences[0].controller == true
+        && (!has(object.metadata.ownerReferences[0].blockOwnerDeletion) || object.metadata.ownerReferences[0].blockOwnerDeletion == false))
+      message: "gateway objects: metadata.ownerReferences must be the one Gateway named by mimic.platform.io/gateway, controller true, blockOwnerDeletion absent or false"
+    # Deployments.
+    - expression: >-
+        {{ $dp }}variables.spec.all(k, k in ['replicas', 'selector', 'strategy', 'template', 'revisionHistoryLimit', 'progressDeadlineSeconds'])
+        && (!has(variables.spec.revisionHistoryLimit) || variables.spec.revisionHistoryLimit == 10)
+        && (!has(variables.spec.progressDeadlineSeconds) || variables.spec.progressDeadlineSeconds == 600))
+      message: "gateway deployment: spec keys must be replicas, selector, strategy, template, and revisionHistoryLimit 10 and progressDeadlineSeconds 600 at their defaults"
+    - expression: >-
+        {{ $dp }}variables.spec.selector == {'matchLabels': {'mimic.platform.io/gateway': variables.v}})
+      message: "gateway deployment: spec.selector must be matchLabels mimic.platform.io/gateway only"
+    # The API server serialises the empty creationTimestamp of a template as null.
+    - expression: >-
+        {{ $dp }}variables.spec.template.metadata.all(k, k in ['labels', 'annotations']
+        || (k == 'creationTimestamp' && dyn(variables.spec.template.metadata.creationTimestamp) == null)))
+      message: "gateway deployment: spec.template.metadata keys must be labels and annotations only"
+    - expression: >-
+        {{ $dp }}has(variables.spec.template.metadata.labels) && size(variables.spec.template.metadata.labels) == 3
+        && variables.spec.template.metadata.labels.all(k, k in ['app.kubernetes.io/name', 'mimic.platform.io/gateway', 'mimic.platform.io/inject'])
+        && variables.spec.template.metadata.labels['app.kubernetes.io/name'] == 'mimic-gateway')
+      message: "gateway deployment: spec.template.metadata.labels must be exactly app.kubernetes.io/name mimic-gateway, mimic.platform.io/gateway and mimic.platform.io/inject"
+    - expression: >-
+        {{ $dp }}!has(variables.spec.template.metadata.annotations) || variables.spec.template.metadata.annotations.all(k, k in variables.admitted
+        || (request.operation == 'UPDATE' && has(variables.oldSpec.template.metadata.annotations) && k in variables.oldSpec.template.metadata.annotations
+        && variables.oldSpec.template.metadata.annotations[k] == variables.spec.template.metadata.annotations[k])))
+      message: "gateway deployment: spec.template.metadata.annotations must hold no key on CREATE, and on UPDATE only the keys and values already in the cluster, besides gateway.admittedAnnotations"
+    - expression: >-
+        {{ $dp }}has(variables.pod.topologySpreadConstraints) && variables.pod.topologySpreadConstraints == [{'labelSelector': dyn({'matchLabels': {'mimic.platform.io/gateway': variables.v}}),
+        'maxSkew': dyn(1), 'topologyKey': dyn('kubernetes.io/hostname'), 'whenUnsatisfiable': dyn('ScheduleAnyway')}])
+      message: "gateway deployment: topologySpreadConstraints must be exactly the spread of the gateway pods over kubernetes.io/hostname (spec 7.10)"
+    - expression: >-
+        {{ $dp }}has(variables.spec.template.metadata.labels)
+        && 'mimic.platform.io/gateway' in variables.spec.template.metadata.labels
+        && variables.spec.template.metadata.labels['mimic.platform.io/gateway'] == variables.v
+        && 'mimic.platform.io/inject' in variables.spec.template.metadata.labels
+        && variables.spec.template.metadata.labels['mimic.platform.io/inject'] == 'disabled')
+      message: "gateway deployment: spec.template.metadata.labels must hold mimic.platform.io/gateway and mimic.platform.io/inject disabled"
+    - expression: '{{ $dp }}has(variables.spec.replicas) && variables.spec.replicas >= 1 && variables.spec.replicas <= {{ .Values.gateway.maxReplicas }})'
+      message: "gateway deployment: spec.replicas must be from 1 to gateway.maxReplicas"
+    - expression: '{{ $dp }}size(variables.pod.containers) == 1)'
+      message: "gateway deployment: exactly one container"
+    - expression: >-
+        {{ $dp }}(!has(variables.pod.initContainers) || size(variables.pod.initContainers) == 0)
+        && (!has(variables.pod.ephemeralContainers) || size(variables.pod.ephemeralContainers) == 0))
+      message: "gateway deployment: no init or ephemeral container"
+    - expression: '{{ $dc }}variables.container.image == "{{ include "mimic.image" . }}")'
+      message: "gateway deployment: image must be the mimic image of the chart, by digest"
+    - expression: '{{ $dc }}has(variables.container.command) && variables.container.command == ["/usr/local/bin/mimic-sidecar"])'
+      message: "gateway deployment: command must be [/usr/local/bin/mimic-sidecar]"
+    - expression: '{{ $dc }}!has(variables.container.args))'
+      message: "gateway deployment: args must be absent"
+    - expression: '{{ $dc }}has(variables.container.env) && variables.container.env.all(e, !has(e.valueFrom)))'
+      message: "gateway deployment: env must hold literal values, no valueFrom"
+    - expression: >-
+        {{ $dc }}has(variables.container.env)
+        && variables.container.env.exists(e, e.name == 'MIMIC_ROLE' && has(e.value) && e.value == 'gateway'))
+      message: "gateway deployment: env MIMIC_ROLE must be gateway"
+    - expression: >-
+        {{ $dc }}has(variables.container.env)
+        && variables.container.env.exists(e, e.name == 'MIMIC_MAX_CONNECTIONS' && has(e.value) && e.value == '{{ $maxConnections }}'))
+      message: "gateway deployment: env MIMIC_MAX_CONNECTIONS must be gateway.maxConnections"
+    - expression: '{{ $dc }}!has(variables.container.envFrom) || size(variables.container.envFrom) == 0)'
+      message: "gateway deployment: envFrom must be absent"
+    - expression: >-
+        {{ $dc }}(!has(variables.pod.volumes) || size(variables.pod.volumes) == 0)
+        && (!has(variables.container.volumeMounts) || size(variables.container.volumeMounts) == 0)
+        && (!has(variables.container.volumeDevices) || size(variables.container.volumeDevices) == 0))
+      message: "gateway deployment: volumes, volumeMounts and volumeDevices must be absent"
+{{- range $probe := list "readinessProbe" "livenessProbe" "startupProbe" }}
+    - expression: >-
+        {{ $dc }}!has(variables.container.{{ $probe }}) || (
+        has(variables.container.{{ $probe }}.httpGet)
+        && variables.container.{{ $probe }}.httpGet.port == 15100
+        && !has(variables.container.{{ $probe }}.httpGet.host)
+        && !has(variables.container.{{ $probe }}.exec)
+        && !has(variables.container.{{ $probe }}.tcpSocket)
+        && !has(variables.container.{{ $probe }}.grpc)))
+      message: "gateway deployment: {{ $probe }} must be an httpGet on port 15100 without host, no exec, tcpSocket or grpc"
+{{- end }}
+    - expression: '{{ $dc }}!has(variables.container.lifecycle))'
+      message: "gateway deployment: lifecycle must be absent"
+    - expression: '{{ $dp }}!has(variables.pod.hostNetwork) || variables.pod.hostNetwork == false)'
+      message: "gateway deployment: hostNetwork must be absent or false"
+    - expression: >-
+        {{ $dc }}!has(variables.container.ports)
+        || variables.container.ports.all(p, (!has(p.hostPort) || p.hostPort == 0) && (!has(p.hostIP) || p.hostIP == '')))
+      message: "gateway deployment: container ports must have no hostPort and no hostIP"
+    - expression: '{{ $dp }}has(variables.pod.automountServiceAccountToken) && variables.pod.automountServiceAccountToken == false)'
+      message: "gateway deployment: automountServiceAccountToken must be false"
+    - expression: >-
+        {{ $dp }}(!has(variables.pod.serviceAccountName) || variables.pod.serviceAccountName in ['', 'default'])
+        && (!has(variables.pod.serviceAccount) || variables.pod.serviceAccount in ['', 'default']))
+      message: "gateway deployment: serviceAccountName must be default"
+    - expression: '{{ $dp }}has(variables.pod.enableServiceLinks) && variables.pod.enableServiceLinks == false)'
+      message: "gateway deployment: enableServiceLinks must be false"
+    - expression: '{{ $dp }}!has(variables.pod.hostPID) || variables.pod.hostPID == false)'
+      message: "gateway deployment: hostPID must be absent or false"
+    - expression: '{{ $dp }}!has(variables.pod.hostIPC) || variables.pod.hostIPC == false)'
+      message: "gateway deployment: hostIPC must be absent or false"
+    - expression: '{{ $dp }}!has(variables.pod.shareProcessNamespace) || variables.pod.shareProcessNamespace == false)'
+      message: "gateway deployment: shareProcessNamespace must be absent or false"
+    - expression: '{{ $dp }}!has(variables.pod.hostUsers) || variables.pod.hostUsers != true)'
+      message: "gateway deployment: hostUsers must not be true"
+    - expression: '{{ $dp }}!has(variables.pod.nodeName) || variables.pod.nodeName == "")'
+      message: "gateway deployment: nodeName must be absent"
+    - expression: '{{ $dp }}!has(variables.pod.tolerations) || size(variables.pod.tolerations) == 0)'
+      message: "gateway deployment: tolerations must be absent"
+    - expression: '{{ $dp }}!has(variables.pod.hostAliases) || size(variables.pod.hostAliases) == 0)'
+      message: "gateway deployment: hostAliases must be absent"
+    - expression: '{{ $dp }}!has(variables.pod.priorityClassName) || variables.pod.priorityClassName == "")'
+      message: "gateway deployment: priorityClassName must be absent"
+    - expression: '{{ $dp }}!has(variables.pod.runtimeClassName) || variables.pod.runtimeClassName == "")'
+      message: "gateway deployment: runtimeClassName must be absent"
+    - expression: '{{ $dp }}!has(variables.pod.affinity))'
+      message: "gateway deployment: affinity must be absent"
+    - expression: '{{ $dp }}!has(variables.pod.schedulerName) || variables.pod.schedulerName in ["", "default-scheduler"])'
+      message: "gateway deployment: schedulerName must be default-scheduler"
+    - expression: '{{ $dc }}!has(variables.psc.seLinuxOptions) && !has(variables.sc.seLinuxOptions))'
+      message: "gateway deployment: seLinuxOptions must be absent"
+    - expression: '{{ $dc }}!has(variables.psc.appArmorProfile) && !has(variables.sc.appArmorProfile))'
+      message: "gateway deployment: appArmorProfile must be absent"
+    # One rule per field before the two exact maps, so that a refusal names the field.
+    - expression: '{{ $dc }}has(variables.psc.runAsUser) && variables.psc.runAsUser == 65532 && !has(variables.sc.runAsUser))'
+      message: "gateway deployment: the pod securityContext runAsUser must be 65532 and the container's absent"
+    - expression: '{{ $dc }}has(variables.psc.runAsGroup) && variables.psc.runAsGroup == 65532 && !has(variables.sc.runAsGroup))'
+      message: "gateway deployment: the pod securityContext runAsGroup must be 65532 and the container's absent"
+    - expression: '{{ $dc }}!has(variables.sc.privileged) || variables.sc.privileged == false)'
+      message: "gateway deployment: privileged must be absent or false"
+    - expression: '{{ $dc }}has(variables.sc.capabilities) && !has(variables.sc.capabilities.add))'
+      message: "gateway deployment: capabilities.add must be absent"
+    - expression: >-
+        {{ $dc }}has(variables.psc.sysctls) && variables.psc.sysctls == {{ $sysctls }})
+      message: "gateway deployment: the pod securityContext sysctls must be net.ipv4.ip_unprivileged_port_start 0 only"
+    - expression: >-
+        {{ $dc }}variables.psc == {'runAsNonRoot': dyn(true), 'runAsUser': dyn(65532), 'runAsGroup': dyn(65532),
+        'seccompProfile': dyn({'type': 'RuntimeDefault'}), 'sysctls': dyn({{ $sysctls }})})
+      message: "gateway deployment: the pod securityContext must be exactly runAsNonRoot, runAsUser 65532, runAsGroup 65532, seccompProfile RuntimeDefault and the one sysctl (spec 7.10)"
+    - expression: >-
+        {{ $dc }}has(variables.sc.capabilities) && variables.sc.capabilities == {'drop': ['ALL']})
+      message: "gateway deployment: capabilities must be exactly drop ALL"
+    - expression: >-
+        {{ $dc }}variables.sc == {'allowPrivilegeEscalation': dyn(false), 'readOnlyRootFilesystem': dyn(true),
+        'capabilities': dyn({'drop': ['ALL']})})
+      message: "gateway deployment: the container securityContext must be exactly allowPrivilegeEscalation false, readOnlyRootFilesystem true and capabilities drop ALL (spec 7.10)"
+    - expression: >-
+        {{ $dc }}has(variables.container.resources) && variables.container.resources == {{ toJson .Values.gateway.resources }})
+      message: "gateway deployment: resources must be those of gateway.resources"
+    - expression: >-
+        {{ $dp }}variables.pod.all(k, k in ['containers', 'automountServiceAccountToken', 'enableServiceLinks', 'securityContext', 'topologySpreadConstraints', 'dnsPolicy', 'restartPolicy', 'terminationGracePeriodSeconds', 'schedulerName'])
+        && (!has(variables.pod.dnsPolicy) || variables.pod.dnsPolicy == 'ClusterFirst')
+        && (!has(variables.pod.restartPolicy) || variables.pod.restartPolicy == 'Always')
+        && (!has(variables.pod.terminationGracePeriodSeconds) || variables.pod.terminationGracePeriodSeconds == 30))
+      message: "gateway deployment: pod spec keys must be containers, automountServiceAccountToken, enableServiceLinks, securityContext, topologySpreadConstraints, and dnsPolicy ClusterFirst, restartPolicy Always, terminationGracePeriodSeconds 30 and schedulerName at their defaults"
+    - expression: >-
+        {{ $dc }}variables.container.all(k, k in ['name', 'image', 'command', 'env', 'ports', 'readinessProbe', 'livenessProbe', 'resources', 'securityContext', 'imagePullPolicy', 'terminationMessagePath', 'terminationMessagePolicy'])
+        && variables.container.name == 'gateway'
+        && (!has(variables.container.imagePullPolicy) || variables.container.imagePullPolicy == 'IfNotPresent')
+        && (!has(variables.container.terminationMessagePath) || variables.container.terminationMessagePath == '/dev/termination-log')
+        && (!has(variables.container.terminationMessagePolicy) || variables.container.terminationMessagePolicy == 'File'))
+      message: "gateway deployment: container keys must be name gateway, image, command, env, ports, readinessProbe, livenessProbe, resources, securityContext, and imagePullPolicy, terminationMessagePath and terminationMessagePolicy at their defaults"
+    - expression: >-
+        {{ $dc }}has(variables.container.env) && size(variables.container.env) == 4
+        && ['MIMIC_GATEWAY_PORTS', 'MIMIC_LOG', 'MIMIC_MAX_CONNECTIONS', 'MIMIC_ROLE'].all(n, variables.container.env.exists(e, e.name == n))
+        && variables.container.env.all(e, e.all(k, k in ['name', 'value'])))
+      message: "gateway deployment: env names must be exactly MIMIC_GATEWAY_PORTS, MIMIC_LOG, MIMIC_MAX_CONNECTIONS and MIMIC_ROLE, each with a literal value"
+    - expression: >-
+        {{ $dc }}!has(variables.container.ports) || variables.container.ports.all(p, p.all(k, k in ['containerPort', 'name', 'protocol'])
+        && (!has(p.protocol) || p.protocol == 'TCP')))
+      message: "gateway deployment: container port keys must be containerPort, name and protocol TCP"
+{{- range $probe := list "readinessProbe" "livenessProbe" }}
+    - expression: >-
+        {{ $dc }}!has(variables.container.{{ $probe }}) || (
+        variables.container.{{ $probe }}.all(k, k in ['httpGet', 'initialDelaySeconds', 'timeoutSeconds', 'periodSeconds', 'successThreshold', 'failureThreshold', 'terminationGracePeriodSeconds'])
+        && has(variables.container.{{ $probe }}.httpGet)
+        && variables.container.{{ $probe }}.httpGet.all(k, k in ['path', 'port', 'scheme'])
+        && (!has(variables.container.{{ $probe }}.httpGet.scheme) || variables.container.{{ $probe }}.httpGet.scheme == 'HTTP')))
+      message: "gateway deployment: {{ $probe }} keys must be httpGet with path, port and scheme HTTP, and the timing keys"
+{{- end }}
+    # Services.
+{{- $serviceKeys := list "'type'" "'selector'" "'ports'" "'sessionAffinity'" "'internalTrafficPolicy'" }}
+{{- if has .Values.gateway.serviceType (list "NodePort" "LoadBalancer") }}
+{{- $serviceKeys = append $serviceKeys "'externalTrafficPolicy'" }}
+{{- end }}
+{{- if eq .Values.gateway.serviceType "LoadBalancer" }}
+{{- $serviceKeys = append $serviceKeys "'allocateLoadBalancerNodePorts'" }}
+{{- end }}
+{{- $serviceKeys = concat $serviceKeys (list "'clusterIP'" "'clusterIPs'" "'ipFamilies'" "'ipFamilyPolicy'") }}
+    - expression: >-
+        !variables.isService || request.operation == 'CREATE' || (
+        (has(variables.spec.clusterIP) ? variables.spec.clusterIP : '') == (has(variables.oldSpec.clusterIP) ? variables.oldSpec.clusterIP : '')
+        && (has(variables.spec.clusterIPs) ? variables.spec.clusterIPs : dyn([])) == (has(variables.oldSpec.clusterIPs) ? variables.oldSpec.clusterIPs : dyn([])))
+      message: "gateway service: clusterIP and clusterIPs must not change on UPDATE"
+    - expression: >-
+        !variables.isService || request.operation == 'CREATE' || !has(variables.spec.ports) || !has(variables.oldSpec.ports)
+        || variables.spec.ports.all(p, !has(p.nodePort) || variables.oldSpec.ports.all(o, o.port != p.port || !has(o.nodePort) || o.nodePort == p.nodePort))
+      message: "gateway service: nodePort must not change on UPDATE"
+    - expression: >-
+        !variables.isService || (
+        (!has(variables.spec.externalIPs) || size(variables.spec.externalIPs) == 0)
+        && (!has(variables.spec.externalName) || variables.spec.externalName == '')
+        && (!has(variables.spec.loadBalancerIP) || variables.spec.loadBalancerIP == '')
+        && (!has(variables.spec.loadBalancerSourceRanges) || size(variables.spec.loadBalancerSourceRanges) == 0)
+        && (!has(variables.spec.loadBalancerClass) || variables.spec.loadBalancerClass == ''))
+      message: "gateway service: externalIPs, externalName, loadBalancerIP, loadBalancerSourceRanges and loadBalancerClass must be absent"
+    - expression: "!variables.isService || (has(variables.spec.type) ? variables.spec.type : 'ClusterIP') == '{{ .Values.gateway.serviceType }}'"
+      message: "gateway service: spec.type must be gateway.serviceType"
+    - expression: >-
+        !variables.isService || (has(variables.spec.selector)
+        && variables.spec.selector == {'mimic.platform.io/gateway': variables.v})
+      message: "gateway service: spec.selector must be mimic.platform.io/gateway only"
+    - expression: >-
+        !variables.isService || !has(variables.spec.ports) || variables.spec.ports.all(p,
+        (!has(p.protocol) || p.protocol == 'TCP') && p.port != 15100
+        && has(p.targetPort) && type(p.targetPort) == int && p.targetPort == p.port)
+      message: "gateway service: spec.ports must be TCP, not 15100, with targetPort equal to port"
+    - expression: >-
+        !variables.isService || (
+        (!has(variables.spec.externalTrafficPolicy) || variables.spec.externalTrafficPolicy == 'Cluster')
+        && (!has(variables.spec.internalTrafficPolicy) || variables.spec.internalTrafficPolicy == 'Cluster'))
+      message: "gateway service: externalTrafficPolicy and internalTrafficPolicy must be absent or Cluster"
+    - expression: '!variables.isService || !has(variables.spec.sessionAffinity) || variables.spec.sessionAffinity == ''None'''
+      message: "gateway service: sessionAffinity must be absent or None"
+    - expression: '!variables.isService || !has(variables.spec.publishNotReadyAddresses) || variables.spec.publishNotReadyAddresses == false'
+      message: "gateway service: publishNotReadyAddresses must be absent or false"
+    - expression: >-
+        !variables.isService || (variables.spec.all(k, k in [{{ join ", " $serviceKeys }}])
+        && (!has(variables.spec.allocateLoadBalancerNodePorts) || variables.spec.allocateLoadBalancerNodePorts == true))
+      message: "gateway service: spec keys must be type, selector, ports, the defaults sessionAffinity, internalTrafficPolicy, externalTrafficPolicy and allocateLoadBalancerNodePorts of the type, and the addresses"
+    - expression: >-
+        !variables.isService || !has(variables.spec.ports) || variables.spec.ports.all(p, p.all(k, k in ['name', 'port', 'targetPort', 'protocol', 'nodePort']))
+      message: "gateway service: port keys must be name, port, targetPort, protocol and nodePort"
+    # PodDisruptionBudgets.
+    - expression: >-
+        !variables.isPdb || (has(variables.spec.selector)
+        && variables.spec.selector == {'matchLabels': {'mimic.platform.io/gateway': variables.v}})
+      message: "gateway poddisruptionbudget: spec.selector must be matchLabels mimic.platform.io/gateway only"
+    - expression: '!variables.isPdb || !has(variables.spec.minAvailable)'
+      message: "gateway poddisruptionbudget: spec.minAvailable must be absent"
+    - expression: >-
+        !variables.isPdb || (has(variables.spec.maxUnavailable)
+        && type(variables.spec.maxUnavailable) == int && variables.spec.maxUnavailable == 1)
+      message: "gateway poddisruptionbudget: spec.maxUnavailable must be the number 1"
+    - expression: "!variables.isPdb || variables.spec.all(k, k in ['selector', 'maxUnavailable'])"
+      message: "gateway poddisruptionbudget: spec keys must be selector and maxUnavailable only"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ .Release.Name }}-gateway
+  labels:
+    {{- include "mimic.labels" . | nindent 4 }}
+spec:
+  policyName: {{ .Release.Name }}-gateway
+  validationActions: [Deny]
+{{- end }}

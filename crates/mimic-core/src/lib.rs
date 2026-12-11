@@ -3,8 +3,10 @@
 
 pub mod asset;
 pub mod compact;
+pub mod condition;
 pub mod discovery;
 pub mod fd;
+pub mod gateway;
 pub mod grpc;
 pub mod identity;
 pub mod inject;
