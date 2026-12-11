@@ -71,6 +71,8 @@ pub struct Exchange {
     pub mock: Option<&'static str>,
     /// Why a mocked request was a miss.
     pub mock_miss: Option<&'static str>,
+    /// Unquoted `ETag` of the mock snapshot that decided the request (#610).
+    pub mock_set: Option<Arc<str>>,
     /// The uid of the load test run that sent the request (spec §7.8).
     pub load_run: Option<String>,
     /// Mesh-routed requests only (spec §7.9): `<namespace>/<name>:<port>` of the Service port.
@@ -113,6 +115,8 @@ pub struct Connection {
     pub upstream: Option<SocketAddr>,
     /// The connects it took (spec §7.9 "Retries").
     pub attempts: Option<u32>,
+    /// A connection that the TCP policy closed in mock (spec §8, #608): `tcp` or `silent`.
+    pub traffic: Option<&'static str>,
 }
 
 fn millis(d: Duration) -> u64 {
@@ -153,6 +157,7 @@ pub fn exchange(e: &Exchange) {
         bytes_out = e.bytes_out,
         mock = e.mock,
         mock_miss = e.mock_miss,
+        mock_set = e.mock_set.as_deref(),
         load_run = e.load_run.as_deref(),
         backend = e.backend.as_deref(),
         upstream = e.upstream.map(|a| a.to_string()).as_deref(),
@@ -183,6 +188,7 @@ pub fn connection(c: &Connection) {
         backend = c.backend.as_deref(),
         upstream = c.upstream.map(|a| a.to_string()).as_deref(),
         attempts = c.attempts,
+        traffic = c.traffic,
         "connection"
     );
 }

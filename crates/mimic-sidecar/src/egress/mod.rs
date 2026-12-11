@@ -4,8 +4,10 @@
 
 mod metrics;
 mod pull;
+mod store;
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -14,7 +16,7 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use mimic_core::discovery::egress::EgressSet;
+use mimic_core::discovery::egress::{EgressSet, normalize_etag};
 use mimic_core::mock::Index;
 use mimic_runtime::config::{ConfigError, Env};
 
@@ -44,10 +46,12 @@ pub struct EgressConfig {
     pub timeout: Duration,
     /// `None` without `MIMIC_CONTROLLER_URL`: nothing is pulled.
     pub target: Option<Target>,
+    /// `<MIMIC_TRUST_DIR>/state/egress.json`. Empty disables persistence (unit tests).
+    pub state_file: PathBuf,
 }
 
 impl EgressConfig {
-    pub fn from_env(env: &Env) -> Result<EgressConfig, ConfigError> {
+    pub fn from_env(env: &Env, trust_dir: &Path) -> Result<EgressConfig, ConfigError> {
         let interval = env.duration_or(INTERVAL_VAR, Duration::from_secs(60))?;
         if !(Duration::from_secs(1)..=Duration::from_secs(3600)).contains(&interval) {
             return Err(ConfigError::invalid(
@@ -61,6 +65,11 @@ impl EgressConfig {
             max_bytes: size(env, MAX_BYTES_VAR, 4 * MIB)?,
             timeout: PULL_TIMEOUT,
             target: Target::from_env(env)?,
+            state_file: if trust_dir.as_os_str().is_empty() {
+                PathBuf::new()
+            } else {
+                trust_dir.join("state").join("egress.json")
+            },
         })
     }
 }
@@ -96,21 +105,56 @@ struct Held {
     /// The snapshot as the mock reads it; it replaces the typed set (spec §8 "Bounds").
     set: Option<Arc<Index>>,
     etag: Option<String>,
+    /// Validated unquoted `ETag` for `mock_set` logs and `mimic_mock_set_info` (spec §4.1, §9, #610).
+    mock_set: Option<Arc<str>>,
     /// The last `200` or `304`.
     pulled: Option<SystemTime>,
     /// Size of the body the set was read from.
     bytes: usize,
 }
 
-/// The egress snapshot, shared between the pull client and its readers. Memory only: a
-/// restarted sidecar pulls again.
+/// The egress snapshot, shared between the pull client and its readers. Persisted across sidecar
+/// restarts in `<MIMIC_TRUST_DIR>/state/egress.json` (spec §7.7, #612).
 #[derive(Clone, Default)]
 pub struct Snapshot(Arc<Mutex<Held>>, ModeState);
+
+/// The names listed by the line `mock trailer invalid`.
+const MAX_INVALID_NAMES: usize = 16;
 
 impl Snapshot {
     /// An empty snapshot of a sidecar in this mode state.
     pub fn new(mode: ModeState) -> Snapshot {
         Snapshot(Arc::default(), mode)
+    }
+
+    /// Restores the saved egress snapshot from `state_file` before listeners bind (SNP-02, SNP-03).
+    /// Missing files stay silent; invalid, oversized or non-regular files log one WARN.
+    pub async fn restore(&self, state_file: &Path, max_bytes: usize, metrics: &EgressMetrics) {
+        if state_file.as_os_str().is_empty() {
+            return;
+        }
+        let path = state_file.to_path_buf();
+        let read = tokio::task::spawn_blocking(move || {
+            store::read(&path, max_bytes).map(|found| {
+                found.map(|(set, bytes, mtime)| {
+                    let endpoints = set.endpoint_count();
+                    (Index::build(set), endpoints, bytes, mtime)
+                })
+            })
+        })
+        .await
+        .unwrap_or_else(|_| Err("read task failed".to_string()));
+        match read {
+            Ok(Some((index, endpoints, bytes, mtime))) => {
+                self.replace(index, None, bytes, mtime);
+                metrics.set_snapshot(endpoints, bytes);
+                tracing::info!(target: "egress", endpoints, bytes, "egress snapshot restored");
+            }
+            Ok(None) => {}
+            Err(reason) => {
+                tracing::warn!(target: "egress", reason, "egress state ignored");
+            }
+        }
     }
 
     /// The mode the pulls update and the summary shows.
@@ -150,6 +194,16 @@ impl Snapshot {
         self.held().set.clone()
     }
 
+    /// The index and validated unquoted `ETag` of the snapshot held under one lock (#610).
+    pub fn current(&self) -> Option<(Arc<Index>, Option<Arc<str>>)> {
+        let held = self.held();
+        held.set.clone().map(|set| (set, held.mock_set.clone()))
+    }
+
+    pub(super) fn mock_set(&self) -> Option<Arc<str>> {
+        self.held().mock_set.clone()
+    }
+
     /// Holds `set` as if it was pulled now, with this `ETag`.
     pub fn load(&self, set: EgressSet, etag: &str) {
         self.replace(
@@ -163,11 +217,27 @@ impl Snapshot {
     /// Replaces the set. The old one is dropped here, after the new one was accepted and
     /// outside the lock.
     fn replace(&self, set: Index, etag: Option<String>, bytes: usize, now: SystemTime) {
+        let mock_set = etag
+            .as_deref()
+            .and_then(normalize_etag)
+            .map(Arc::<str>::from);
+        // Names only, once per installed set (spec §8, "Answer"): a recorded value is never logged.
+        let invalid = set.invalid_trailers();
+        if !invalid.is_empty() {
+            let count = invalid.len();
+            let names = invalid
+                .into_iter()
+                .take(MAX_INVALID_NAMES)
+                .collect::<Vec<_>>()
+                .join(",");
+            tracing::warn!(target: "egress", count, names, "mock trailer invalid");
+        }
         let old = std::mem::replace(
             &mut *self.held(),
             Held {
                 set: Some(Arc::new(set)),
                 etag,
+                mock_set,
                 pulled: Some(now),
                 bytes,
             },
@@ -189,10 +259,8 @@ impl Snapshot {
                 .ok()
         });
         match (&set, &pulled) {
-            // A controller that sent no `ETag`: the set is held, but nothing names it.
-            (Some(set), Some(pulled)) => {
-                set.summary(etag.as_deref().unwrap_or(""), pulled, mode, factor)
-            }
+            // No `ETag` (a restored file, or a controller that sent none): `etag` is `null`.
+            (Some(set), Some(pulled)) => set.summary(etag.as_deref(), pulled, mode, factor),
             _ => mimic_core::discovery::egress::summary(None, mode, factor),
         }
     }
@@ -226,5 +294,20 @@ async fn serve(
     match tokio::task::spawn_blocking(move || snapshot.summary()).await {
         Ok(json) => ([(header::CONTENT_TYPE, "application/json")], json).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snp_04_the_default_cap_fits_the_trust_volume() {
+        let config = EgressConfig::from_env(&Env::from_pairs([]), Path::new("")).unwrap();
+        assert_eq!(config.max_bytes, 4 * MIB);
+        assert!(mimic_core::inject::egress_cap_fits(
+            config.max_bytes,
+            mimic_core::inject::TRUST_VOLUME_LIMIT_MIB as usize * MIB,
+        ));
     }
 }

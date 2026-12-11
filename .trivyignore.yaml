@@ -9,3 +9,4 @@ misconfigurations:
     paths:
       - "chart.yaml"
     statement: "patch is limited to the controller's own MutatingWebhookConfiguration, by name (spec §11, INJ-20)"
+

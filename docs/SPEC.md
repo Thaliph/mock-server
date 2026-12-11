@@ -61,7 +61,7 @@ SRE, without any change to application code:
 | `mimic-load` | Job per load test, in the namespace of the deployment under test (F11) | Sends the planned HTTP load to the deployment's pods while they are in mock, posts its results to the controller (§7.8). UID 65532, no capability, no Kubernetes API token. |
 | `mimic-controller` | Deployment in `mimic-system` | Mutating webhook (injection), `MimicWorkload` reconciler, sidecar API (§7.2), UI. Stateless: all state is in Valkey, except the TLS seed kept in a Secret (§5). |
 | `mimic-gateway` | Deployment per `Gateway` of class `mimic`, in the Gateway's namespace (M6, #456, only with `gateway.enabled`) | `mimic-sidecar` in the gateway role: listens on the Gateway's listeners for north-south traffic (§7.10). UID 65532, no capability, no Kubernetes API token in #456. |
-| Valkey | StatefulSet in `mimic-system` | Shared store: merged endpoints and egress recordings per deployment. AOF persistence on a PVC. |
+| Valkey | StatefulSet in `mimic-system` | Shared store: merged endpoints and egress recordings per deployment. AOF persistence on a PVC. From #635, with `valkey.ha.enabled`, 3 pods: one primary, two replicas and a Sentinel in each pod (§7.3 "High availability"). Injection does not use Valkey (§7.1). |
 
 Crates: `mimic-core` (pure logic: no tokio, no I/O, no clock), `mimic-runtime` (shared process
 plumbing: configuration, logs, metrics, health, shutdown), `mimic-sidecar`, `mimic-controller`,
@@ -85,7 +85,7 @@ know (§11.1), and a field the controller does not know keeps a route from being
 |---|---|---|
 | `none` (default, M0) | forwarded to the app, not recorded | forwarded to the destination, not recorded; outbound TLS passed through, never intercepted (§5) |
 | `discovery` | forwarded to the app, recorded | forwarded to the destination, recorded |
-| `mock` | forwarded to the app, recorded | HTTP answered from recordings, never forwarded nor recorded; non-HTTP cleartext TCP and `spec.mock.passthrough` destinations forwarded and recorded; other TLS closed (§8) |
+| `mock` | forwarded to the app, recorded | HTTP answered from recordings, never forwarded nor recorded; with `spec.mock.match: strict` (the default, #607) only an exact sample answers, else all tiers of §8 answer (`lenient`); `spec.mock.passthrough` destinations forwarded and recorded; non-HTTP cleartext TCP relayed and recorded with `spec.mock.tcp: relay` (the default), closed with `refuse` (#608); other TLS closed (§8). §3.1 gives the state of each outbound request and connection. |
 
 The mode is set per deployment on its `MimicWorkload` (`spec.mode`); when several
 `MimicWorkload`s name the deployment, it is `mock` as soon as one of them says `mock`, else
@@ -99,7 +99,8 @@ and the egress snapshot (§7.7). It runs no recorder: no exchange, no tunnel and
 captured, nothing is held in memory for discovery, no report is shipped (§6 "Shipping"), and
 outbound TLS is passed through with `interception: mode_none` (§5), so no plaintext is ever
 read. The mimic mesh (design `docs/design/mimic-mesh.md` §3, available from M1) is independent
-of the mode: it works the same in `none` and `discovery`, and has its own kill switches, the
+of the mode: it works the same in `none` and `discovery`, and, from #549, for the passthrough
+connections of `mock` (§8). It has its own kill switches, the
 chart value `mesh.enabled` and `MimicConfig.spec.mesh.enabled` (design §3.4). Switching `none`
 ⇄ `discovery` ⇄ `mock` never restarts a pod. A connection kept open across a switch to `none`
 stops being recorded from its next exchange; one switched from `none` to `discovery` is recorded
@@ -120,6 +121,88 @@ connections reach the real destinations and are recorded again (§8 "Switching")
 sidecar's first pull answer it follows the mode it last saved in its pod (a restarted sidecar
 container), else `MIMIC_MODE` (§8 "Mode state"); when the controller cannot be reached, it
 keeps the mode it has.
+
+### 3.1 Outbound traffic state (#605)
+
+This table is normative. It gives the state of the outbound traffic of an app container. On an
+HTTP connection, the state applies to each request. For other traffic, the state applies to the
+connection. Inbound traffic always goes to the app (§3 table). The pure function
+`mimic_core::traffic::state` gives the same state for each combination of inputs (TSM-02).
+
+The states are:
+
+- `live`: the traffic reaches the real destination, or a pod of its Service (§7.9). The sidecar
+  records it as the mode says (§3).
+- `mocked`: the sidecar answers from the egress snapshot (§8). The sidecar makes no connection
+  to the destination.
+- `miss`: the sidecar answers `599` with `x-mimic-miss: 1` (§8 "Miss"). The sidecar makes no
+  connection to the destination.
+- `closed`: the connection closes before a byte reaches the destination. The sidecar writes a
+  `connection` line with `result: mock_closed` (§8). For `udp-443`, the iptables rule of §4
+  refuses the datagram.
+- `relayed`: in `mock`, the sidecar connects to the real destination and relays the bytes as an
+  opaque tunnel (§8). The mock does not cover this traffic.
+
+The input columns are:
+
+- **Sidecar**: `yes` when the webhook injected the pod (§7.1). `no` when the pod has no sidecar.
+  The webhook skipped the pod, or the pod existed before its deployment was in scope. From
+  #635, the pod also has no sidecar when injection fell back (§7.1 "Fallback").
+- **Mode**: the mode that the sidecar applies (§8 "Mode state"). Until the next pull, it can be
+  different from the effective mode of the `MimicWorkload`s (§3).
+- **Passthrough**: `yes` when the traffic matches `MIMIC_MOCK_PASSTHROUGH`. The key is the one
+  that §8 "Passthrough" reads for the kind of traffic.
+- **Traffic**: the kind of traffic that the sidecar detects (§4.1, §5, §8):
+  - `http`: a cleartext HTTP/1.x request line or the HTTP/2 preface, gRPC included;
+  - `tls-http`: a ClientHello that §5 intercepts, then a decrypted HTTP stream;
+  - `tls-other`: a ClientHello that §5 intercepts, then decrypted bytes that are not HTTP, no
+    byte for 30 s, or an alert from the client (`client_rejected`);
+  - `tls-passed`: a ClientHello that §5 passes through. The `interception` value is `excluded`
+    (`spec.tls.exclude`), `no_ca`, `unsupported`, `mode_none` or a remembered reason;
+  - `tcp`: client-first bytes that are not HTTP and not TLS (PostgreSQL, Redis, Kafka);
+  - `silent`: no client byte within 1 s (a server-first protocol: MySQL, SMTP);
+  - `udp-443`: UDP to port 443;
+  - `udp`: other UDP, DNS included.
+- **Request**: the result of the §8 tiers for one request with the match policy `lenient`. The
+  values are `exact`, `endpoint`, `fallback`, and `miss` for each miss reason of §8 except
+  `no_match`. `—` means that the traffic has no request. The miss `no_match` is the result of
+  row 8.
+- **Match**: the match policy that the sidecar applies (§8 "Match policy"), `strict` or
+  `lenient` (#607). It comes from `spec.mock.match`. The default is `strict`.
+- **TCP**: `spec.mock.tcp`, `relay` or `refuse` (#608).
+
+`any` matches each value of the column. Exactly one row matches each combination of inputs.
+Some combinations cannot occur, for example `tls-http` in `none`. The table gives them a state
+too. **Later** names the issue that changes the row. Until #608, each workload is `relay`.
+
+<!-- tsm-table:begin -->
+| Row | Sidecar | Mode | Passthrough | Traffic | Request | Match | TCP | State | Criteria | Later |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | `no` | any | any | any | any | any | any | `live` | INJ-02, INJ-15 | #606 shows these pods in the status (MWC-03). |
+| 2 | `yes` | any | any | `udp` | `—` | any | any | `live` | INJ-14 | — |
+| 3 | `yes` | any | any | `udp-443` | `—` | any | any | `closed` | INJ-14 | — |
+| 4 | `yes` | `none`, `discovery` | any | `http`, `tls-http`, `tls-other`, `tls-passed`, `tcp`, `silent` | any | any | any | `live` | NON-03, NON-04, PRX-03, PRX-05, TLS-17, TLS-18, TSM-03 | — |
+| 5 | `yes` | `mock` | `yes` | `http`, `tls-http`, `tls-other`, `tls-passed`, `tcp`, `silent` | any | any | any | `live` | MCK-14, MSH-62, MSH-89, MSH-90, MSH-91, TSM-03 | #608 checks it with `refuse`. |
+| 6 | `yes` | `mock` | `no` | `http`, `tls-http` | `exact` | any | any | `mocked` | MCK-11, MCK-12, MCK-13, TSM-03 | — |
+| 7 | `yes` | `mock` | `no` | `http`, `tls-http` | `endpoint`, `fallback` | `lenient` | any | `mocked` | MCK-03, MSX-02, MSX-07, TSM-03 | — |
+| 8 | `yes` | `mock` | `no` | `http`, `tls-http` | `endpoint`, `fallback` | `strict` | any | `miss` | MSX-01, MSX-03, MSX-04, TSM-03 | — |
+| 9 | `yes` | `mock` | `no` | `http`, `tls-http` | `miss` | any | any | `miss` | MCK-11, MCK-12, MSH-65, TSM-03 | — |
+| 10 | `yes` | `mock` | `no` | `tls-other`, `tls-passed` | `—` | any | any | `closed` | MCK-13, TSM-03 | — |
+| 11 | `yes` | `mock` | `no` | `tcp`, `silent` | `—` | any | `relay` | `relayed` | MCK-14, TSM-03 | #608 counts, logs and lists each relayed destination. |
+| 12 | `yes` | `mock` | `no` | `tcp`, `silent` | `—` | any | `refuse` | `closed` | #608 | #608 adds `refuse`. |
+<!-- tsm-table:end -->
+
+The mesh switches are not a column, because no state depends on them. The switches are the
+chart value `mesh.enabled`, `MimicConfig.spec.mesh.enabled` and a fresh view (§7.9). In `none`
+and `discovery`, the mesh only selects the pod of `live` traffic. In `mock`, the mock decides
+before any route (§7.9, MSH-62). From #549, the mesh then selects the pod of a passthrough
+connection in `mock` as in `discovery` (row 5). A load test (§7.8) is not a column either. It runs only in
+`mock` and does not change the state of outbound traffic.
+
+In row 11, a `silent` client can send HTTP before the destination sends a byte. Then the
+sidecar closes the destination socket without a byte, and the request gets one of rows 6 to 9.
+Only a TCP handshake reaches the destination (§8, MCK-14). When the mode changes, §8
+"Switching" gives the state of the connections that are open.
 
 ## 4. Traffic capture
 
@@ -333,6 +416,14 @@ would see without mimic, except for the limits listed at the end of this section
     and holds its slot until the connection ends, because the codec no longer sees its response
     end. If it is refused, nothing of it is forwarded and the answer carries
     `connection: close`. A head that is not yet whole holds neither a slot nor a place.
+  - **Scan of a held head** (#602). When a socket read adds bytes to a held head, the relay
+    scans only the new bytes. It does not scan the head again from its first byte. When the head
+    is whole, the relay examines it again a fixed number of times (its fields, its folded lines,
+    the load marker). A held response head (load marker, removal of `x-mimic-*` fields) follows
+    the same rule. The blank lines before a held response head count in its 64 KiB. If they
+    reach 64 KiB and the mesh does not remove `x-mimic-*` fields, the relay stops the hold of
+    this head and forwards the bytes as the codec reads them. If the mesh removes the fields,
+    the relay closes the connection ("Mimic fields of app responses").
   - **Refusal.** The sidecar writes the refusal itself, after the removal of the app's
     `x-mimic-*` fields ("Mimic fields of app responses", which never sees it); it is never
     relayed from the app. The answer is `503 Service Unavailable` with exactly these fields:
@@ -487,12 +578,13 @@ would see without mimic, except for the limits listed at the end of this section
   | `route`, `rule` | (M3, #448) mesh-routed requests that a route rule matched (§7.9 "Routing"): the route's `<namespace>/<name>` and the index of the rule in it (0 first); absent otherwise. `backend` is then the backend Service port drawn, absent when none was (a `no-route`, `no-backend` or `invalid-backend` answer) | — |
   | `reason` | (M4, #451) mesh-routed requests the caller's sidecar answered itself: the `x-mimic-error` value it wrote (`breaker-open`, `no-endpoint`, `connect-failed`, `no-route`, from #452 `fault-injected`, …; §7.9); from M5 (#453) inbound requests the admission refused (`overloaded`, `queue-timeout`, §4.1 "Admission contract"); absent otherwise, also for a trusted refusal passed as received. A `breaker-open` or `fault-injected` line has `backend` (and `route`, `rule` when a rule matched) but no `upstream` and no `attempts` | — |
   | `timeout` | (M3, #449) with `result: timeout` only: the route timeout that expired, `request` or `backendRequest` (§7.9 "Routing") | — |
-  | `mirrored` | (M3, #450) `true` when at least one copy of the request was sent to a mirror of the matched rule (§7.9 "Routing", "Mirrors"; result `sent` or `error`), absent otherwise (no mirror, none drawn, every one skipped). It is read when the line is written: a copy still waiting for a body that has not ended then (HTTP/2 full duplex, the request body ending after the response) is not counted, so the field never claims a copy that was not sent | — |
+  | `mirrored` | (M3, #450) `true` when at least one copy of the request was sent to a mirror of the matched rule (§7.9 "Routing", "Mirrors"; result `sent` or `error`), absent otherwise (no mirror, none drawn, every one skipped). It is read when the line is written: a copy still waiting for a body that has not ended then (HTTP/2 full duplex, the request body ending after the response) is not counted. The field is `true` for a copy that is counted just before `SIGTERM` and then not sent: this window is short and exists only at the stop | — |
   | `fault` | (M4, #452) mesh-routed requests a fault of the backend Service's policy was injected into (§7.9 "Fault injection"): `abort` (the line has `status` the configured one and `reason: fault-injected`) or `delay` (the line is otherwise the request's own; `duration_ms` and `head_ms` include the delay; `fault_delay_ms` the delay injected); absent otherwise | — |
   | `tls` | `true` when the exchange was decrypted by interception (§5) | — |
   | `interception` | — | outbound TLS only: the §5 decision other than `intercepted` (an intercepted connection writes exchange lines instead) |
   | `result` | `ok`, `upstream_reset`, `client_abort`, `unframed` (HTTP/1 the codec cannot frame), `rejected` (HTTP/2 connection error), `shutdown` (closed at the end of the grace), (M3, #449) `timeout` (a route timeout expired: `status` 504 before the response head, the pod's status after it, §7.9 "Routing") | `ok`, `upstream_reset`, `client_abort`, `shutdown`, (F10) `mock_closed` (§8) |
   | `mock`, `mock_miss` | (F10) outbound in mock only: `exact` \| `endpoint` \| `fallback` \| `miss`, and the miss reason (§8) | — |
+  | `mock_set` | (#610) outbound mocked exchanges that reach snapshot lookup (`exact`, `endpoint`, `fallback`, or `miss` with reason `authority`, `endpoint` or `no_match` (#607)): unquoted `ETag` of the snapshot that answered; absent before a pull, on pre-lookup misses (`overload`, `connect`, `upgrade`), and when the snapshot has no `ETag` | — |
   | `load_run` | (F11) the uid of the load test run that sent a request carrying the load marker (§7.8); absent otherwise | — |
   | `duration_ms`, `head_ms` | until the response end; until the final (non-`1xx`) response head; both absent for `unframed` and `rejected` | `duration_ms` |
   | `bytes_in`, `bytes_out` | request / response body bytes | client → destination / destination → client |
@@ -596,7 +688,9 @@ Accepted limits of the proxy:
   9. A client that sends nothing for 50 ms after it connects (§7.9), or whose first request head
      is not whole within the first 16 KiB read, stays on the byte relay for
      the life of that connection: its requests are never balanced. So "balanced per request"
-     holds for clients that send their first request at once, not for every client.
+     holds for clients that send their first request at once, not for every client. In `mock`,
+     the silence limit is 1 s, not 50 ms. A passthrough connection stays on the byte relay for
+     silence only when it sends no byte for 1 s (§7.9, "Passthrough connections in `mock`").
   The mesh adds answers of its own: `503` `x-mimic-error: no-endpoint` (the Service port has
   no endpoint) and `503` `x-mimic-error: connect-failed`, `502` `x-mimic-error:
   invalid-response`, from #448 `404` `no-route` and `500` `no-backend` and `invalid-backend`,
@@ -717,13 +811,15 @@ client or the destination sees, the connection is **passed through** untouched i
   `MimicWorkload` naming the deployment, in `MIMIC_TLS_EXCLUDE`; a union of more than 256
   entries is cut to its first 256 in sorted order, with one WARN `tls exclude truncated`; a change applies to pods
   created afterwards (`kubectl rollout restart`), like the injection itself.
-- **Mock mode (F10)**: the sidecar answers intercepted connections without connecting to the
+- **Mock mode (F10)**: the sidecar answers intercepted connections (except a passthrough SNI or IP
+  entry, §8; from #549 the mesh can route it, §7.9) without connecting to the
   destination (it issues the leaf for the SNI, or for the destination IP without SNI, and
   picks `h2` when offered, else `http/1.1`), and a connection that the table above would pass
   through before any upstream handshake (`unsupported`, `excluded`, a remembered destination,
   `no_ca`) is closed instead, without any byte towards the destination (the real destination
-  is never called, §3), unless its SNI (or destination IP without SNI) matches
-  `MIMIC_MOCK_PASSTHROUGH` (§8), in which case it is handled as in discovery. The decisions
+  is never called, §3), unless its SNI matches `MIMIC_MOCK_PASSTHROUGH`, or its destination
+  IP matches an IP entry when the ClientHello has no SNI (§8). In that case it is handled as in
+  discovery. The decisions
   that need the destination (`upstream_untrusted`, `client_cert_requested`) cannot arise in
   mock; `client_rejected` closes the connection as in discovery (and remembers the
   destination). Every close by mock counts `mimic_tls_connections_total` under its decision
@@ -1155,7 +1251,11 @@ the payload not a message. A length-delimited value is, in this order: empty, th
 a **nested message** when its bytes parse fully as fields; a **string** when valid UTF-8;
 else **bytes**. Bounds: nesting depth 32 (below it a value is a string or bytes), 4096
 fields per payload tree, 256 KiB per payload; beyond them a top-level payload is an error and
-a nested one stays a string or bytes. No recursion on untrusted depth other than the bound.
+a nested one stays a string or bytes. The 4096 fields are a budget for the payload tree. The
+fields of a payload take from the budget first. Then its nested payloads take from it, depth
+first, in field-number order. Nested payloads with the same field number take from it in wire
+order. If a nested payload has more fields than the remaining budget, it stays a string or
+bytes. No recursion on untrusted depth other than the bound.
 
 Canonical JSON, keys in field-number order: a message is an object keyed by the decimal
 field number (`{"1": "abc", "2": {"1": 5}}`); a field that occurs more than once is an array
@@ -1263,9 +1363,15 @@ the recorder keeps the first message of each side:
   lower-cased by the webhook, applied like `spec.tls.exclude` to pods created afterwards),
   from F10 `spec.mock.latencyFactor` (number, 0–100, default 1, §8; the controller rounds it
   to the nearest hundredth, halves up) and
-  `spec.mock.passthrough` (at most 256 entries of the `spec.tls.exclude` grammar, §8);
+  `spec.mock.passthrough` (at most 256 entries of the `spec.tls.exclude` grammar, §8),
+  from #608 `spec.mock.tcp` (`relay` | `refuse`, default `relay`, §8 "Opaque TCP in mock");
+  from #607 `spec.mock.match` (`strict` | `lenient`, default `strict`, §8 "Match policy");
+  and from #611 `spec.mock.asset` (64-character lower-case hex SHA-256 of a pinned format-2 egress set, optional, §7.7);
+  from #709 `spec.mock.assetImport` (boolean, default `false`, §7.5: `true` permits the import of
+  an asset file for the deployment);
   `status` reports the deployment's discovery counts and pushing pods
-  (F5, §7.4) and from F10 mode convergence. F1 introduces the CRD with `spec.deployment` and `spec.mode` only; other fields arrive
+  (F5, §7.4), from F10 mode convergence, and from #606 `observedGeneration` and the condition
+  `ModeApplied` (§7.4 "Mode applied"). F1 introduces the CRD with `spec.deployment` and `spec.mode` only; other fields arrive
   with their feature. When several `MimicWorkload`s name the same deployment, any of them
   selects it for injection. **Effective mode** (F10, pure, `mimic-core` `mock::effective`):
   `mock` when at least one of them has `spec.mode: mock`, else `discovery` when at least one
@@ -1275,6 +1381,24 @@ the recorder keeps the first message of each side:
   the latency factor is the
   `spec.mock.latencyFactor` of the first `mock` one in name order; `spec.mock.passthrough` is
   the sorted, deduplicated union over all of them (cut to its first 256, as `spec.tls.exclude`).
+  (#608) The effective TCP policy is `refuse` when at least one of them has `spec.mock.tcp:
+  refuse`, whatever its `spec.mode`. Else it is `relay`. `refuse` wins for the same reason as
+  mock.
+  (#611) In `mock`, the effective pinned asset is the `spec.mock.asset` of the first `mock`
+  `MimicWorkload` in name order that sets one, or absent when none sets it. When two or more
+  `mock` `MimicWorkload`s of the deployment hold distinct `spec.mock.asset` values, the
+  deployment has a mock asset conflict (§7.4). In `discovery` and `none`, the effective pinned
+  asset is absent.
+  (#709) The deployment *accepts imports* only when at least one `MimicWorkload` names it and
+  each of them has `spec.mock.assetImport: true`, whatever its `spec.mode`. A `MimicWorkload`
+  without the field reads as `false`. Only a user who can edit `MimicWorkload`s in the namespace
+  can set it. So a deployment accepts no import until the owner of its namespace opts in.
+  (#607) The *effective match policy* (pure, `mock::effective`) is `lenient` only when at least
+  one `MimicWorkload` names the deployment and each of them has `spec.mock.match: lenient`.
+  Else it is `strict`. A `MimicWorkload` without `spec.mock.match` reads as `strict`, whatever
+  its `spec.mode`. The CRD default applies only when `spec.mock` is given. The API server also
+  applies it when it reads an object that it stored before #607. Thus, after the upgrade to
+  #607, each `MimicWorkload` without `spec.mock.match: lenient` is `strict` (§11.1).
   Mock wins so that nobody's load test calls a real provider because another
   `MimicWorkload` still says `discovery`. *Upgrade to M0*: the CRD default becomes `none`, but
   the API server persists defaults when it writes an object, so every `MimicWorkload` created
@@ -1383,30 +1507,34 @@ the recorder keeps the first message of each side:
   the pod sets `runAsUser: 1337`), `name-conflict` (an app container is named `mimic-init`,
   `mimic-sidecar` or `mimic-trust-<n>`, or an init container is named `mimic-init` in a pod
   without a `mimic-sidecar` init container, or the pod has a volume named `mimic-trust` or
-  `mimic-token`, or an app container already mounts something at `/etc/mimic/tls`). `unsupported-owner` applies only when injection was asked by
+  `mimic-token`, or any container or init container mounts volume `mimic-trust` or `mimic-token`
+  or mounts anything at `/etc/mimic/tls`). `unsupported-owner` applies only when injection was asked by
   an `enabled` label (pod or namespace); in a `selected` namespace, an unlabelled pod not owned
   by a Deployment is not selected and stays untouched, without annotation. A pod that already has a `mimic-sidecar` init container is
   admitted unchanged (idempotent, `reinvocationPolicy: IfNeeded`).
 - **Injected** pods get, in front of their own init containers: `mimic-init`, then
   `mimic-sidecar` (`restartPolicy: Always`, startup and liveness probes on its admin port), then
   one `mimic-trust-<n>` per distinct app image (from F3), and the annotation
-  `mimic.platform.io/injected: <version>`. No mimic container mounts an app volume or the
+  `mimic.platform.io/injected: <version>`. `mimic-init` and `mimic-sidecar` get `resources` from
+  `MIMIC_INJECT_INIT_RESOURCES` and `MIMIC_INJECT_SIDECAR_RESOURCES` (§10.2, INJ-24). No mimic container mounts an app volume or the
   pod's API service account token. Every literal `env` value the patch writes has each `$`
   doubled, so the kubelet's `$(VAR)` expansion gives the container the value unchanged.
 - **TLS trust wiring** (F3, §5). The patch adds two volumes: `mimic-trust` (`emptyDir`,
-  `sizeLimit: 16Mi`) and `mimic-token` (projected service account token of the pod's own
+  `sizeLimit: 32Mi`) and `mimic-token` (projected service account token of the pod's own
   service account, `audience: mimic.platform.io`, `expirationSeconds: 3600`, path `token`;
   the API server rejects that audience, so the token is only good for the sidecar API).
   - `mimic-sidecar` mounts `mimic-trust` at `/mimic` (read-write; its own mount, in which it
-    owns `/mimic/state`, where it saves its mode, §8, while `mimic-trust-<n>` writes only
-    `trust/<n>` and the app containers only see a `trust/<n>` subpath, read-only) and `mimic-token` at
+    owns `/mimic/state`, where it saves its mode, §8, mesh view, §7.9, and egress snapshot,
+    §7.7, while `mimic-trust-<n>` writes only `trust/<n>` and the app containers only see a
+    `trust/<n>` subpath, read-only) and `mimic-token` at
     `/var/run/secrets/mimic.platform.io` (read-only), and gets `MIMIC_TLS_CA` (the
     deployment's root certificate, PEM), `MIMIC_TLS_EXCLUDE` (§5), `MIMIC_CONTROLLER_URL`
     (`https://<webhook service>.<namespace>.svc:<sidecar API port>`) and `MIMIC_CONTROLLER_CA`
     (the webhook CA, PEM); from F10 also `MIMIC_MODE`, `MIMIC_MOCK_LATENCY_FACTOR` and
     `MIMIC_MOCK_PASSTHROUGH` (the effective mode, factor and passthrough list of §7 at
     admission; the last two absent when they are the default or empty, `MIMIC_MODE` always
-    set); from M1 also `MIMIC_MESH`, `MIMIC_MESH_STALE_AFTER` and `MIMIC_MESH_STARTUP_WAIT`
+    set); from #608 also `MIMIC_MOCK_TCP=refuse` when the effective TCP policy (§7) is
+    `refuse` (absent for `relay`); from M1 also `MIMIC_MESH`, `MIMIC_MESH_STALE_AFTER` and `MIMIC_MESH_STARTUP_WAIT`
     (the controller's own values, §10.2) and, when they differ from the defaults,
     `MIMIC_MESH_MAX_SERVICES`, `MIMIC_MESH_MAX_ENDPOINTS` and `MIMIC_MESH_MAX_VIEW_BYTES`
     (the sidecar must read what the controller may serve); always `MALLOC_ARENA_MAX=2` and `MALLOC_MMAP_THRESHOLD_=131072` (bound the glibc
@@ -1441,12 +1569,33 @@ the recorder keeps the first message of each side:
     deduplicated, in first-seen order; unparsable blocks are skipped and counted. It logs one
     INFO `trust bundle written` (sources, counts) and exits 0, 1 when it cannot write, 2 on an
     invalid variable.
-- The webhook computes the deployment's root certificate from the TLS seed (§5); while the
-  seed is not loaded the controller is unready and an admission that needs it is answered
-  `allowed: false`.
-- The webhook uses `failurePolicy: Fail`: while the controller is unavailable, pod creation in
-  the selected scope fails (fail-closed, consistent with mock mode never calling the real
-  destination). Pods outside the scope are never sent to the webhook.
+- The webhook computes the deployment's root certificate from the TLS seed (§5). While the
+  seed is not loaded, the controller is unready. From #635, an admission that needs the seed
+  then falls back ("Fallback" below).
+- **Fallback** (#635, fail-open). Pods must always start. A controller or Valkey outage must
+  not stop pod creation in the scope. Pods outside the scope are never sent to the webhook.
+  - Injection does not use Valkey. The webhook reads only the `MimicWorkload` cache, the TLS
+    seed and the webhook CA, which come from the Kubernetes API and stay in memory. The
+    readiness of the controller does not depend on Valkey (FND-06, HA-02).
+  - Each of the three webhooks has `failurePolicy: Ignore` and `timeoutSeconds: 2`. If no
+    controller replica answers within 2 s, the API server admits the pod without a change.
+    The pod has no sidecar and no mimic annotation.
+  - If the webhook gets a review that it can parse but cannot build the decision or the patch,
+    it admits the pod. The only change is the annotation `mimic.platform.io/skipped:
+    unavailable`. The causes are `cache-not-synced`, `seed-not-loaded`, `ca-not-loaded`, `root`
+    and `patch`. The admission line is a WARN with `result: fallback` (§9, HA-04).
+  - A pod without a sidecar is outside the mesh. Its traffic is in row 1 of §3.1 (`live`), also
+    when the effective mode is `mock`. It is not recorded, it gets no mesh policy (§7.9), no TLS
+    interception (§5) and no admission contract (§4.1). It is never a load test target (§7.8).
+  - Meshed pods and pods without a sidecar work together in both directions (HA-08). A caller
+    sidecar sends plain traffic to a pod without a sidecar, as to any endpoint of the view.
+  - Signals: the annotation above, `mimic_webhook_admissions_total{result="fallback"}`, the
+    `ModeApplied` condition `PodsWithoutSidecar` of the `MimicWorkload` (§7.4, #606), the gauge
+    `mimic_status_pods_without_sidecar` (§9), and the API server's
+    `apiserver_admission_webhook_fail_open_count`. A pod that the webhook never saw has no
+    annotation (§11.1).
+  - After an outage, `kubectl rollout restart` of a deployment injects its new pods. Nothing
+    re-injects a pod automatically.
 - Injection happens at pod creation only: labelling a namespace or creating a `MimicWorkload`
   does not restart running pods; `kubectl rollout restart` does.
 - **Webhook certificate, self-managed**: the controller keeps a CA (10 years) and a serving
@@ -1457,16 +1606,23 @@ the recorder keeps the first message of each side:
   remain, without changing the CA. Concurrent replicas converge on one certificate (optimistic
   concurrency on the Secret). A `ValidatingAdmissionPolicy` lets the controller's service
   account change nothing in that configuration except `caBundle`.
-- **Webhook availability** (it fails closed, so a stalled webhook stalls pod creation in scope):
-  the chart runs 2 controller replicas by default, spread across nodes (preferred pod
+- **Webhook availability** (from #635 it fails open after 2 s, so a stalled webhook gives pods
+  without a sidecar, "Fallback" above): the chart runs 2 controller replicas by default, spread across nodes (preferred pod
   anti-affinity), with a PodDisruptionBudget `maxUnavailable: 1`. The webhook listener serves
   at most `MIMIC_WEBHOOK_MAX_CONNECTIONS` connections at once (further ones wait in the accept
   backlog); a connection must complete its TLS handshake, and then each request (headers and
   body), within `MIMIC_WEBHOOK_REQUEST_TIMEOUT`, or it is closed; an idle keep-alive connection
-  is closed after 60 s. A NetworkPolicy admits ingress to the controller only on the webhook
+  is closed after `MIMIC_WEBHOOK_REQUEST_TIMEOUT` too (#637), so a connection holds its slot for
+  that time only. The sidecar API listener keeps an idle time of 60 s. A NetworkPolicy admits ingress to the controller only on the webhook
   port (from any source by default, since the API server's source address depends on the
   cluster; `networkPolicy.webhookFrom` narrows it) and on the admin port (from the release
   namespace and the namespaces selected by `networkPolicy.metricsNamespaceSelector`).
+- **Emergency stop** (#614): if the controller cannot come back soon, an operator stops
+  injection by hand. The operator removes the label of a namespace, or deletes the
+  `MutatingWebhookConfiguration` (§11.2, the wiki page `Operations.md` "Emergency: stop
+  injection"). The controller has no `create` right on that configuration. Only a
+  `helm upgrade` creates it again. While the configuration does not exist, a controller that
+  starts stays unready and writes WARN `webhook certificate not in place yet` (FMM-02).
 - The CRD carries `helm.sh/resource-policy: keep`: `helm uninstall` leaves the CRD and every
   `MimicWorkload`; removing them is explicit (`kubectl delete crd
   mimicworkloads.mimic.platform.io`). A later install with the same release name and namespace
@@ -1511,9 +1667,10 @@ the recorder keeps the first message of each side:
   serve the webhook.
 - `POST /v1/workloads/<deployment>/report` (F5): the discovery push of §6 "Shipping". Headers
   `Authorization`, `Content-Type: application/json` and `Content-Length` (required); body
-  `{"session": "<32 lower-case hex>", "sequence": <1 … 2^53>, "report": <§6 report>}` (from F8
-  version 1 or 2, §6.1, from F14 also 3, §6.4; a controller up to F7 accepts version 1 only,
-  up to F13 versions 1 and 2). The
+  `{"session": "<32 lower-case hex>", "sequence": <1 … 2^53>, "final": <bool, optional, default false>, "report": <§6 report>}`
+  (from F8 version 1 or 2, §6.1, from F14 also 3, §6.4; a controller up to F7 accepts version 1
+  only, up to F13 versions 1 and 2). Periodic pushes omit `"final"` or set it to `false`; the
+  last push at `SIGTERM` sets `"final": true`. The
   deployment is in the path, so it is authorised before the body is read. → `200`
   `{"applied": true}` once the push is merged into the deployment's store (§7.3), or
   `{"applied": false}` when this pod and session already had this or a later sequence
@@ -1641,11 +1798,19 @@ the recorder keeps the first message of each side:
   *Rollout order*: the chart upgrades the controller; a sidecar changes only when its pod is
   recreated (the webhook sets the image at admission), so F8 sidecars meet F8 controllers in the
   normal order, and the fallback covers the window where both versions answer, and rollbacks.
-  Pending and current samples share `MIMIC_DISCOVERY_SAMPLE_BUDGET`. At `SIGTERM`, once the
-  proxy has drained (at most three quarters of `MIMIC_SHUTDOWN_GRACE`, so that the flush has
-  at least a quarter of it), the sidecar posts the pending then the current report within what
-  remains of `MIMIC_SHUTDOWN_GRACE`; what is not acknowledged then is lost, with one WARN
-  `report not shipped` (`exchanges`). The kubelet stops a sidecar after the app containers
+  Pending and current samples share `MIMIC_DISCOVERY_SAMPLE_BUDGET`. Periodic pushes never set
+  `"final": true`. At `SIGTERM`, once the proxy drains (at most three quarters of
+  `MIMIC_SHUTDOWN_GRACE`, so that the flush keeps at least a quarter of it), the sidecar closes
+  its session within what remains of `MIMIC_SHUTDOWN_GRACE`: if both a pending report and
+  current exchanges wait, it posts the pending report without `"final": true` and then freezes
+  and posts the current report with `"final": true`; if only a pending report waits, it marks
+  that pending report `"final": true`, serialises it again and posts it; if no exchanges wait
+  and the session already posted a report (`sequence > 0`), it freezes and posts one empty
+  `Report` at `sequence + 1` with `"final": true`; if no report was posted (`sequence == 0`)
+  and no exchanges wait, it posts nothing (NON-06). Any fallback re-encode (`413` sample strip,
+  `400` gRPC drop, `400`/`507` inbound-only) preserves `"final": true`. What is not
+  acknowledged before the deadline is lost, with one WARN `report not shipped` (`exchanges`).
+  The kubelet stops a sidecar after the app containers
   and leaves it only what is left of the pod's grace period, at least 2 s (an app that
   ignores `SIGTERM` uses the whole period, and the README asks apps to exit on it), so the
   flush does not back off: a failed post is repeated after a fixed 200 ms, whatever the backoff
@@ -1675,13 +1840,19 @@ the recorder keeps the first message of each side:
 
   | Key | Type | Content | Expiry |
   |---|---|---|---|
-  | `mimic:v1:{<ns>/<dep>}:report` | string | merged report: canonical §6 JSON, `pod` null, with `last_seen`; from F8 its inbound part only, always `"version": 1` | `MIMIC_STORE_TTL` after the last applied push |
+  | `mimic:v1:{<ns>/<dep>}:report` | string | merged report: canonical §6 JSON, `pod` null, with `last_seen`; from F8 its inbound part only, always `"version": 1` | `MIMIC_STORE_TTL` after the last applied push or, from #609, after the last egress answer that carries `mock` (§7.7) |
   | `mimic:v1:{<ns>/<dep>}:outbound` | string | (F8) merged outbound part: canonical §6.1 JSON, `"version": 2`, outbound scopes only, `pod` null, with `last_seen`; absent while the deployment has no outbound scope | same |
   | `mimic:v1:{<ns>/<dep>}:grpc` | string | (F14) the gRPC overlay: `{"version": 1, "scopes": {"<direction>": {"<scope>": {"<path>": {"<method>": {"<hash>": <§6 sample>}}}}}}`, the full samples (with message and trailers) of the gRPC endpoints, which `:report` and `:outbound` hold without their gRPC parts; absent while no sample holds one. `:meta` `grpc_digest` is the hex SHA-256 of its bytes (absent with it) | same |
-  | `mimic:v1:{<ns>/<dep>}:meta` | hash | `version` (write counter), `updated` (ms of the last applied push), `exchanges`, `endpoints_inbound`, `endpoints_outbound`, `sample_bytes`, `report_bytes` (from F8 of `:report` and `:outbound` together), from F9 `outbound_digest` (`<version>:<hex SHA-256 of :outbound>`, §7.7) | same |
+  | `mimic:v1:{<ns>/<dep>}:meta` | hash | `version` (write counter), `updated` (ms of the last applied push), `exchanges`, `endpoints_inbound`, `endpoints_outbound`, `sample_bytes`, `report_bytes` (from F8 of `:report` and `:outbound` together), from F9 `outbound_digest` (`<version>:<hex SHA-256 of :outbound>`, §7.7), from #621 `redaction_digest` (`<64 hex SHA-256 of rules>`) | same |
   | `mimic:v1:{<ns>/<dep>}:pods` | hash | field `<pod>` → ms of its last push (applied or not) | each field min(24 h, `MIMIC_STORE_TTL`) after its last write |
   | `mimic:v1:{<ns>/<dep>}:seq` | hash | field `<pod>/<session>` → last applied sequence | same as `:pods` fields |
+  | `mimic:v1:{<ns>/<dep>}:sessions` | hash | field `<pod>/<session>` → ms of its last non-final push | removed on `final: true` or expiry sweep; field TTL cap min(24 h, `MIMIC_STORE_TTL`) |
   | `mimic:v1:{<ns>/<dep>}:pulls` | hash | (F10) field `<pod>` → `<mode> <ms>`: the mode the last `200` or `304` egress answer to that pod carried and when (§7.7) | same as `:pods` fields; the key itself `MIMIC_STORE_TTL` after its last write |
+  | `mimic:v1:{<ns>/<dep>}:relayed` | hash | (#608) field `<pod>` → the checked `Mimic-Relayed` value of the last egress pull of that pod (§7.7): at most 8 destinations `<ip>:<port>`, then `more` when the pod relayed more. The controller removes the field when a pull has no such header. It holds no byte of a stream | same as `:pulls` |
+  | `mimic:v1:{<ns>/<dep>}:sets` | hash | (#610) field `<pod>` → the normalised unquoted `ETag` (`1..=128` ASCII bytes `[A-Za-z0-9._:-]`) of the last `200` or `304` egress answer of that pod in `discovery` or `mock` (§7.7); cleared when the pod pulls in `none`. It holds no traffic content | same as `:pulls` |
+  | `mimic:v1:{<ns>/<dep>}:asset:<sha256>` | string | (#611) canonical format-2 `EgressSet` JSON (§7.7) whose SHA-256 is `<sha256>`, pinned by `POST /v1/workloads/<ns>/<dep>/assets` or, from #709, imported by `PUT /v1/workloads/<ns>/<dep>/assets/<sha256>` (§7.5) | `MIMIC_STORE_TTL` on pin, and again on each status pass while `spec.mock.asset` equals `<sha256>`; `MIMIC_STORE_TTL` after the last pass that saw it pinned (unpinned, or the `MimicWorkload` gone) |
+  | `mimic:v1:{<ns>/<dep>}:assets` | sorted set | (#611) member `<sha256>`, score = `pinned_at` Unix ms; at most `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` live members | `MIMIC_STORE_TTL` on pin, and again on each status pass while any live member is pinned; `MIMIC_STORE_TTL` after the last pass that saw one pinned |
+  | `mimic:v1:{<ns>/<dep>}:asset-sources` | hash | (#709) field `<sha256>` → the canonical JSON of the `source` object of the imported file (§7.5 "Asset file"), at most 467 bytes by the bounds of the file. The import script writes it only when it creates the asset. A field exists only for an imported asset. It holds no traffic content | the same as `:assets`; a status pass removes a field whose `<sha256>` is not a live member of `:assets` |
   | `mimic:v1:ns:<ns>` | sorted set | member `<dep>`, score = `updated` | `MIMIC_STORE_TTL` after the last write; members older than it removed by each write |
   | `mimic:v1:{<ns>/<dep>}:load:<uid>` | hash | (F11) a load test run (§7.8): `spec` (the `MimicLoadTest` name and spec, no Secret value), `stop` (`0`/`1`), `start` and `end` (ms), `phase`, `reason`; while active `plan`, `ticket` and per generator worker index `<i>` → its last cumulative results (at most 256 KiB each); once ended only `summary` (at most 192 KiB, enforced by the end script) and `pods` (the number of pod fields the end script found) besides the small fields; ended runs together hold at most deployments × 20 × 192 KiB at the defaults (each expires `MIMIC_STORE_TTL` after its last write) | `MIMIC_STORE_TTL` after its last write |
   | `mimic:v1:{<ns>/<dep>}:loads` | sorted set | (F11) member `<uid>`, score = start ms; at most 20, the oldest ended run (and its `:load:<uid>`) removed by each admission | `MIMIC_STORE_TTL` after the last write |
@@ -1766,7 +1937,8 @@ the recorder keeps the first message of each side:
     second parsed report is built, and a write that starts again reads it again; the result
     is byte-identical to the bounded merge of the parsed push, SHR-21);
     drops endpoints and samples whose `last_seen` is older than `MIMIC_STORE_TTL` (in whole
-    days), and from F8 the outbound scopes that are older and hold no endpoint any more; and
+    days), and from F8 the outbound scopes that are older and hold no endpoint any more
+    (from #609 the inbound part only while the deployment is in mock, see *Retention in mock*); and
     stages the two parts under temporary keys `mimic:v1:{<ns>/<dep>}:stage:<128-bit random,
     hex>:report` and `…:outbound` (1 MiB per command: `SET`, then `APPEND`s, so that no command
     holds a copy of a whole part, #339; every command also renews the 60 s expiry of both keys,
@@ -1780,9 +1952,13 @@ the recorder keeps the first message of each side:
     between the first chunk and the script's answer, deletes them, best effort: the expiry
     bounds what a crash leaves; a write holds up to about 3 times the size of a report in
     Valkey, the old value, the staged parts and the new value, which `maxmemory` sizing must
-    allow), writes `:meta` (`version` + 1), `:seq`, `:pods` and both indexes,
-    refreshes the expiries and prunes the indexes, refusing a new deployment past
-    `MIMIC_STORE_MAX_DEPLOYMENTS` in the namespace (`507`). Otherwise nothing is written and
+    allow), writes `:meta` (`version` + 1), `:seq`, `:pods`, `:sessions` (deletes `<pod>/<session>`
+    and counts `end="final"` when `final` is `true` on an open session; otherwise sets
+    `<pod>/<session>` to the current ms) and both indexes, refreshes the expiries and prunes
+    the indexes, refusing a new deployment past `MIMIC_STORE_MAX_DEPLOYMENTS` in the namespace
+    (`507`). On a duplicate `sequence` with `final: true` whose `<pod>/<session>` field still
+    exists in `:sessions`, it deletes that field and counts `end="final"`. Otherwise nothing is
+    written and
     the write starts again (at most 5 attempts, 10–100 ms random backoff, then `503`). So a
     push is applied once, whichever replica receives it and however often it is retried
     (within the `:seq` field expiry, §11.1). A stored value that does not parse or fails the
@@ -1792,6 +1968,41 @@ the recorder keeps the first message of each side:
     the outbound part in its own key leaves `:report` readable by a controller up to F7: a
     rollback keeps serving and merging the inbound data and ignores `:outbound`, which expires
     unless an F8 controller writes again (§11.1).
+  - *Retention in mock* (#609): the mock answers from the outbound part (§7.7, §8). A mocked
+    exchange is not recorded, so it does not stamp `last_seen`. The age drop must therefore
+    not apply to the outbound part while the deployment is in mock:
+    - Each write attempt reads the effective mode of the deployment (§7) from the controller's
+      `MimicWorkload` cache, once, before its merge.
+    - With the effective mode `mock`, the write drops by age in the inbound part only. It
+      keeps every outbound scope, endpoint, sample and `:grpc` entry, whatever its `last_seen`.
+    - A write before the `MimicWorkload` cache has synced also keeps the outbound part.
+    - With the effective mode `none` or `discovery`, the write drops by age in both parts, as
+      above.
+    - The bounded merge still applies in mock. Its limits still bound the outbound part.
+    - `mimic_store_expired_total` counts only what the write drops. In mock, it counts no
+      outbound item.
+    - The pure function `drop_expired` (`mimic-core`) takes the set of directions to drop.
+      The controller gives it `inbound` only in mock.
+    - Consequence: when the deployment leaves mock, its next write drops the outbound items
+      that are older than `MIMIC_STORE_TTL`. Discovery records the dependencies that the app
+      still calls again.
+  - *Re-redaction of the stored report* (#609): a write that applies a push also applies the
+    redaction of §6 again to the stored report (hosts, samples, volatile fields and gRPC paths),
+    with the built-in rules and the `spec.discovery.redact` names of the deployment (§7), before
+    it drops by age and writes. A sample that an older rule let through, and that a newer rule
+    or a new `spec.discovery.redact` name now redacts, is therefore redacted by the next
+    applied push, also when the deployment is in mock. The controller does it once for each
+    deployment and each set of rules (the names and the mimic version), and stores a
+    deterministic SHA-256 digest of those rules (`redaction_digest`) in `:meta`: a write runs
+    re-redaction whenever `:meta` `redaction_digest` is absent or differs from the replica's
+    rule digest, so a new name, a new release or a stale replica never leaves stored values
+    unredacted, and an already up-to-date replica skips redundant work. A write that fails
+    does not update `:meta`. The result is the same as the one of the re-redaction of
+    a push (idempotent), so a report that the rules do not change stays byte-identical.
+  - *The store holds the mocks* (#609): the egress answer of a deployment in mock is its
+    `:outbound` and `:grpc` (§7.7). A deletion of these keys, or a restart of a Valkey without
+    persistence, empties the mock of the deployment: every mocked call then gets `599` (§8).
+    The sidecar reports this with `mock set emptied` (§7.7).
   - *Failures*: the connection to Valkey is shared by all writers. A Valkey reply error (`OOM`
     under `noeviction`, a script error, `WRONGTYPE`) answers the pushes of the write `503` and
     keeps the connection; only a connection error (I/O, timeout, closed, refused) drops it, so
@@ -1801,6 +2012,32 @@ the recorder keeps the first message of each side:
     ERROR `store writer failed` (`namespace`, `deployment`), drops its queue entry and answers
     `503` to the pushes of its batch and to those waiting; the next push for the deployment
     starts a new writer, so no push waits for a writer that is gone.
+  - *High availability* (#635, chart value `valkey.ha.enabled`, default `false`; the production
+    overlay sets `true`, §12.18). The chart then runs 3 Valkey pods. Each pod has a `valkey`
+    container and a `sentinel` container (Valkey Sentinel, master name `mimic`, quorum 2).
+    - One pod is the primary. The two others replicate it (asynchronous replication).
+    - The Sentinels promote a replica when the primary does not answer for 5 s.
+    - The primary refuses writes when no replica is connected with a lag of at most 10 s
+      (`min-replicas-to-write 1`, `min-replicas-max-lag 10`). The pushes then get `503`.
+    - Each Sentinel and each replica announces the host name of its pod,
+      `<pod>.<release>-valkey-headless.<namespace>.svc`, and the Sentinels resolve host names
+      (`resolve-hostnames`, `announce-hostnames`). These are the host names of
+      `MIMIC_VALKEY_SENTINELS`, so after a failover the Sentinels still name a primary that the
+      controller accepts. The chart does not render the Service `<release>-valkey` in this setup.
+    - At start, a pod asks the Sentinels of the other pods for the primary and replicates it.
+      If no Sentinel answers, pod 0 starts as the primary and the others replicate pod 0.
+    - The controller reads the address of the primary from the Sentinels
+      (`MIMIC_VALKEY_SENTINELS`, §10.2). It asks again after each connection error.
+    - The controller accepts a primary only if its host is one of the hosts of
+      `MIMIC_VALKEY_SENTINELS`. Otherwise it writes one WARN `valkey primary refused` (`host`)
+      per failure streak and does not connect.
+    - The controller reads at most 1 KiB of the reply of a Sentinel. A larger reply is a failure
+      of that Sentinel: the controller asks the next one (#636). `mimic_valkey_up` is 1 only for a
+      node that answers `PING` and has `ROLE` `master` (FND-06).
+    - A `READONLY` reply is a connection error: the controller drops the connection and asks the
+      Sentinels again. The WARN `valkey connection failed` follows the streak rule above.
+    - A failover can lose the writes of the replication lag (§11.1). Injection does not depend
+      on Valkey in either setup (§7.1 "Fallback").
 - **Bounded merge** (pure, `mimic-core`): the §6 merge under the store limits
   (`MIMIC_STORE_MAX_LITERALS`, `MIMIC_STORE_MAX_ENDPOINTS` per direction,
   `MIMIC_STORE_SAMPLE_BUDGET` per deployment, from F8 `MIMIC_STORE_MAX_AUTHORITIES`);
@@ -1869,10 +2106,12 @@ the recorder keeps the first message of each side:
   the egress set of format 2 (§7.7) apply it; format 1 never does. An unreadable `:grpc` is
   `stored report unreadable` (`key` `grpc`) like the parts.
 - **Pod churn**: no pod is read. A deleted pod's data stays merged (the deployment's API is
-  the union over its life) and it ships its last report at `SIGTERM`; the pods of a rolling
-  update push into the same key; a deleted pod's `:pods` and `:seq` fields expire after
-  min(24 h, `MIMIC_STORE_TTL`). A deployment's keys outlive it until `MIMIC_STORE_TTL`, and a
-  deployment created again with the same name continues them.
+  the union over its life) and it ships its last report with `final: true` at `SIGTERM`; the
+  pods of a rolling update push into the same key; a deleted pod's `:pods` and `:seq` fields
+  expire after min(24 h, `MIMIC_STORE_TTL`), while unclosed `:sessions` fields expire during the
+  status pass (§7.4) once older than `MIMIC_STATUS_POD_WINDOW` and absent from active `:pulls`.
+  A deployment's keys outlive it until `MIMIC_STORE_TTL`, and a deployment created again with
+  the same name continues them.
 - **Valkey memory**: the chart runs Valkey with `maxmemory` (75 % of its memory limit) and
   `maxmemory-policy noeviction`: a full Valkey refuses writes (pushes get `503`, sidecars
   keep merging locally within their bounds) instead of evicting one key of a deployment and
@@ -1890,8 +2129,12 @@ the recorder keeps the first message of each side:
 ### 7.4 `MimicWorkload` status (F5)
 
 - The CRD has a `status` subresource. Every `MIMIC_STATUS_INTERVAL` each controller replica
-  computes, for each `MimicWorkload` of its cache, from the `:meta` and `:pods` keys of its
-  deployment (a pure function of them, the window and the current time):
+  runs one `:sessions` expiry sweep per deployment (removes any `<pod>/<session>` whose last
+  push time is older than `MIMIC_STATUS_POD_WINDOW` and whose `<pod>` has no `:pulls` entry
+  within `MIMIC_STATUS_POD_WINDOW`, counting `end="expired"` and logging one WARN
+  `session expired without final report` with `namespace`, `deployment`, `pod` and `session`),
+  then computes, for each `MimicWorkload` of its cache, from the `:meta` and `:pods` keys of
+  its deployment (a pure function of them, the window and the current time):
 
   ```yaml
   status:
@@ -1938,6 +2181,133 @@ the recorder keeps the first message of each side:
   deployment's ready replicas. `kubectl get mimicworkload` also prints `Mode pods`
   (`.status.mode.pods`). An unreadable `:pulls` field is skipped (not counted) and logged once,
   as `:pods`. Pods that never pull (no `MIMIC_CONTROLLER_URL`) are in neither count.
+- **Relayed destinations (#608).** The same pass also reads `:relayed` and writes, in the same
+  apply:
+
+  ```yaml
+  status:
+    mode:
+      relayed: ["10.96.0.12:5432", "10.96.0.40:6379"]  # at most 8, address order
+      relayedTruncated: true                           # absent when false
+  ```
+
+  The pass uses only the pods that `pods` counts, and only when the effective mode is `mock`.
+  `relayed` is the union of the destinations of their `:relayed` fields, in address order (IPv4
+  before IPv6, then by number, then by port), cut to the first 8. `relayedTruncated` is `true`
+  when the union has more than 8 destinations or when one field ends with `more`. Both fields
+  are absent when the union is empty. An unreadable `:relayed` field is skipped and logged
+  once, as `:pods`. The pass is a pure function of `:pulls`, `:relayed`, the window and the
+  time (`mimic-core` `mock::convergence`).
+- **Visible mock version (#610).** The same pass also reads `:sets` and writes, in the same
+  apply:
+
+  ```yaml
+  status:
+    mode:
+      sets: ["2-0123456789abcdef"]   # at most 4 distinct unquoted ETags, lexicographical order
+  ```
+
+  The pass reads every pod whose `:pulls` entry is within `MIMIC_STATUS_POD_WINDOW`
+  (any valid mode, ignoring older or unreadable `:pulls` fields). `sets` holds the distinct valid
+  unquoted `ETag` values of their `:sets` fields in lexicographical order, cut to the first 4.
+  The field is absent when the set is empty. An unreadable `:sets` field is skipped and logged
+  once, as `:pods`. The pass is a pure function of `:pulls`, `:sets`, the window and the time
+  (`mimic-core` `mock::convergence`).
+- **Pinned mock asset (#611).** While the `MimicWorkload` cache is synced
+  (`WorkloadCache::is_synced()`), the status pass syncs `:asset:<sha256>` and `:assets` expiry
+  in Valkey: it sets the expiry of the effective pinned `:asset:<sha256>` and of `:assets` to
+  `MIMIC_STORE_TTL` (`PEXPIRE`) on each pass, so the expiry slides while the pin holds and the keys
+  expire `MIMIC_STORE_TTL` after the last pass when the `MimicWorkload` is deleted or no longer
+  selects the deployment. It sets `MIMIC_STORE_TTL` on unpinned `:asset:<sha256>` keys that
+  currently have no expiry, and removes stale members from `:assets` whose `:asset:<sha256>` key has expired.
+  Each pass reads the members of `:assets`. Then one Lua script checks each member and removes it
+  only when its `:asset:<sha256>` key has expired. A pin that runs at the same time thus never
+  loses its member.
+  `MIMIC_STATUS_INTERVAL` is at most a third of `MIMIC_STORE_TTL`: the controller checks it at start (§10.2, §11.1).
+  When the effective pinned asset is present, the pass writes in the same apply:
+
+  ```yaml
+  status:
+    mock:
+      asset: "0123..."         # effective spec.mock.asset
+      assetAvailable: true     # true when :asset:<sha256> exists in Valkey
+  ```
+
+  When the deployment has no effective pinned asset, the pass omits `status.mock` so server-side
+  apply clears it. When two or more `mock` `MimicWorkload`s of the deployment hold distinct
+  `spec.mock.asset` values, the pass logs one WARN `mock asset conflict` per conflict streak.
+- **Mode applied (#606).** The status tells if the ready pods of the deployment follow the
+  effective mode. The pass of §7.4 also reads the ready replicas of the deployment. It writes
+  these fields in the same apply:
+
+  ```yaml
+  status:
+    observedGeneration: 4      # metadata.generation of this MimicWorkload, from the cache of the pass
+    mode:
+      readyReplicas: 2         # status.readyReplicas of the Deployment; 0 when it is absent
+    conditions:
+      - type: ModeApplied
+        status: "False"        # "True" or "False"
+        reason: PodsWithoutSidecar
+        message: Some ready pods do not pull the mode. They have no sidecar, or their sidecar cannot reach the controller.
+        observedGeneration: 4
+        lastTransitionTime: "2026-12-02T10:00:00Z"
+  ```
+
+  - *Ready replicas.* The controller sends a `GET` to the `status` subresource of the
+    Deployment that `spec.deployment` names (`apps/v1`, `deployments/status`). The controller
+    reads only `status.readyReplicas` from the answer. It must not keep, log or store another
+    field of the Deployment. If the API server answers `404`, the ready replicas are 0. One read
+    serves all the `MimicWorkload`s of the deployment in the pass. At most 8 reads run at the
+    same time. The controller stops a read after 10 s.
+  - *Failed read.* If a read fails or stops, the controller does not change the status of the
+    `MimicWorkload`s of that deployment in this pass. It writes one WARN `deployment status not
+    read` with `namespace`, `deployment` and `error`. `error` is one of these fixed
+    texts, never the body: the HTTP status code, `timeout`, `request failed` (any other error
+    of the request), `invalid name` (§11.1) and `no Kubernetes client yet`. The controller does not write the line again for that deployment
+    until a read succeeds. `mimic_status_deployment_reads_total` counts each read (§9).
+  - *Condition.* The pure function `mimic_core::mock::mode_applied` gives the condition
+    `ModeApplied`. Its inputs are the effective mode, `status.mode.pods`,
+    `status.mode.otherPods`, `status.mode.readyReplicas`, `status.discovery.pods`, the
+    generation, the condition in the cache and the time of the pass. The first row that
+    applies gives `status`, `reason` and `message`:
+
+    | Row | When | `status` | `reason` | `message` |
+    |---|---|---|---|---|
+    | 1 | `otherPods` is more than 0. | `False` | `PodsNotFollowing` | `Some pods pulled a mode that is not the effective mode.` |
+    | 2 | `pods` is 0, `readyReplicas` is more than 0, and `status.discovery.pods` is more than 0. | `False` | `NoPulls` | `Pods push reports, but no pod pulled the mode.` |
+    | 3 | `pods` is less than `readyReplicas`. | `False` | `PodsWithoutSidecar` | `Some ready pods do not pull the mode. They have no sidecar, or their sidecar cannot reach the controller.` |
+    | 4 | Any other case. | `True` | `PodsFollowing` | `Each ready pod follows the effective mode.` |
+
+    The rows apply in each mode, `none` included. `pods` can be more than `readyReplicas`.
+    A pod that stopped less than `MIMIC_STATUS_POD_WINDOW` ago still counts (§11.1). Row 2
+    uses the pushes as a proof that sidecars exist: pods push, but no pull reaches the
+    controller. The controller cannot tell a pod without a sidecar from a sidecar that does
+    not reach the controller (§11.1). `observedGeneration` of the condition is the
+    generation.
+  - *Transition time.* While the `status` of the condition does not change, `lastTransitionTime`
+    is the one in the cache. A new `reason` or `message` keeps it. When the `status` changes,
+    `lastTransitionTime` is the time of the pass (RFC 3339, UTC, seconds).
+  - *Write only on change.* The controller applies the status only when the computed status is
+    different from the status in its cache, with the CRD defaults applied. Because the
+    controller keeps `lastTransitionTime`, a pass without a change sends no request. A change
+    of `metadata.generation` alone changes `observedGeneration`, so it causes one apply. Both
+    replicas can apply one transition with two different times. Then the next passes keep the
+    last time, and no more applies occur.
+  - *Log.* After an apply that changes the `status` or the `reason` of `ModeApplied`, the
+    replica writes one INFO line `mode applied changed`. The line has `namespace`, `workload`,
+    `deployment`, `mode`, `status` and `reason`. Each replica that applies the change writes
+    the line.
+  - *Schema.* The CRD declares `status.conditions` as a list map with the key `type`
+    (`x-kubernetes-list-type: map`), with at most 8 items. Each item has the fields of a
+    Kubernetes `metav1.Condition`. `status.mode.readyReplicas` defaults to `0`.
+    `status.observedGeneration` is an integer, 0 or more. `kubectl get mimicworkload` also
+    prints `Applied` (`.status.conditions[?(@.type=="ModeApplied")].status`).
+  - *Upgrade and rollback.* `helm rollback` to a chart before #606 applies the old schema.
+    Then the API server prunes `observedGeneration`, `conditions` and `readyReplicas`, as for
+    F10 above. A controller before #606 with the new CRD does not change the condition. After a
+    change of the spec, `observedGeneration` then stays lower than `metadata.generation`.
+  - The load test gate (§7.8) does not read the condition.
 
 ### 7.5 Read API and UI (F5, F6)
 
@@ -1948,9 +2318,11 @@ the recorder keeps the first message of each side:
   reach an open port-forward through DNS rebinding; an empty port (`127.0.0.1:`) is not a port
   and gets `403` as well. The chart declares the port on the controller container as `mimic-ui`
   8080/TCP, for information only (UI-14). `GET` and, from F6, `HEAD` (RFC 9110: the same status and headers as
-  `GET`, no body); every other method gets `405` with `Allow: GET, HEAD`. In F5 `HEAD` got `405`
-  (`Allow: GET`); F6 serves it because browsers and link checkers expect it wherever `GET` is
-  served (#293 note 28). JSON, sorted keys:
+  `GET`, no body); from #611 `/v1/workloads/<ns>/<dep>/assets` also accepts `POST` and answers
+  `Allow: GET, HEAD, POST` on `405`; from #709 `/v1/workloads/<ns>/<dep>/assets/<sha256>` also
+  accepts `PUT` and answers `Allow: GET, HEAD, PUT` on `405`; every other route answers `405` with `Allow: GET, HEAD`.
+  In F5 `HEAD` got `405` (`Allow: GET`); F6 serves it because browsers and link checkers expect it
+  wherever `GET` is served (#293 note 28). JSON, sorted keys:
   - `GET /v1/workloads` → `{"workloads": [{"namespace", "deployment", "endpoints",
     "exchanges", "sample_bytes", "last_push"}]}`, sorted by namespace then deployment
     (`endpoints` counts both directions);
@@ -1977,11 +2349,134 @@ the recorder keeps the first message of each side:
     below) is percent-decoded once (RFC 3986) before it is matched against the grammar, so an
     outbound id is written with its `[`, `]`, `<` and `>` percent-encoded and `:` raw or encoded;
     a segment that does not decode (bad `%` escape, not UTF-8) is `400`, and `mimic.js` builds
-    links with `encodeURIComponent`.
+    links with `encodeURIComponent`;
+  - `GET /v1/workloads/<ns>/<dep>/assets` (#611) → `{"assets": [{"asset", "pinned_at", "bytes"}]}`,
+    live pinned assets in `mimic:v1:{<ns>/<dep>}:assets` (`pinned_at` in RFC 3339, newest first,
+    `[]` when none exist). From #709 each entry also has `origin`: `imported` when `:asset-sources`
+    has a field for the asset, else `pinned`. An imported entry has `source`, the stored object.
+    If the stored object is longer than 467 bytes or does not parse, the entry has no `source`;
+  - `POST /v1/workloads/<ns>/<dep>/assets` (#611) → pins an immutable format-2 `EgressSet` snapshot
+    from the deployment's stored `:outbound` (and `:grpc`) after re-redaction under active
+    `spec.discovery.redact` rules. CSRF checks on `POST` reject requests without
+    `Content-Type: application/json` (`415`), reject non-loopback `Origin` (`403`), reject
+    `Sec-Fetch-Site` outside `same-origin` or `none` (`403`), limit the body to 1 KiB (`413`), and
+    accept only an empty body or `{}` (`400`). Returns `201` on creation or `200` when already
+    pinned, with `{"asset": "<sha256>", "pinned_at": "<RFC 3339>", "bytes": <len>}`. `pinned_at`
+    is the time stored in `:assets`, also on `200`. A successful pin writes one INFO
+    `mock asset pinned` (`namespace`, `deployment`, `asset`, `outcome`: `created` or `exists`).
+    The line holds no content of the asset. `500` with ERROR `stored report unreadable` (`key`
+    `outbound`, one line for each request) when `:outbound` fails the check. `404` when the
+    deployment has no outbound endpoints; `507` when `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` live
+    assets already exist or the snapshot exceeds `MIMIC_SIDECAR_API_MAX_EGRESS`. From #731, while
+    the `MimicWorkload` cache is not synced, the route answers `503` `{"error": "not_synced"}`
+    with one WARN `mock asset pin refused` (`namespace`, `deployment`, `reason`: `not_synced`).
+    The check comes after the `Content-Type` and body checks, and before the render permit and
+    any Valkey read. The redaction names of the deployment are unknown until the cache has
+    listed, so no snapshot is built.
+  - `GET /v1/workloads/<ns>/<dep>/assets/<sha256>` (#709, export) → the asset file (below) of a
+    live asset of `:assets`, `application/json`, with
+    `Content-Disposition: attachment; filename="<dep>-<first 12 hex of sha256>.mimic-asset.json"`.
+    `400` for a `<sha256>` that is not 64 lower-case hex. `503` `{"error": "not_synced"}`, with
+    one WARN `mock asset export refused` (`reason` `not_synced`), while the `MimicWorkload` cache
+    is not synced: before the sync, the controller does not know the `spec.discovery.redact`
+    names. Then the controller takes the render permit and reads the asset from Valkey. On a
+    blocking thread, it does the digest check of `read_asset` (§7.7), runs the redaction check
+    and writes the file.
+    This is the same for `HEAD`. `404` when the asset is
+    not a live member of `:assets` or its key is missing. `500` when the stored bytes fail the
+    digest check, with the ERROR `pinned mock asset unreadable` of §7.7 and no byte of the asset in
+    the answer. Then the controller runs the redaction check (below) with the *current* redaction
+    of `<ns>/<dep>`: the built-in rules and its `spec.discovery.redact` names. If the check finds
+    a change, the controller answers `422` `{"error": "redaction", "class": "<class>"}` and
+    writes one WARN `mock asset export refused` (`namespace`, `deployment`, `asset`, `reason`
+    `redaction`, `class`). The SRE must pin the asset again: a new pin applies the current
+    redaction. Each `200` answer to `GET` writes one INFO `mock asset exported` (`namespace`,
+    `deployment`, `asset`, `bytes`). No line holds content of the asset. Export is always on. It
+    sends only bytes that the current redaction of the deployment leaves unchanged, and that a
+    reader of `GET …/report` could read at pin time.
+  - `PUT /v1/workloads/<ns>/<dep>/assets/<sha256>` (#709, import) → stores the set of an asset file
+    as an asset of `<ns>/<dep>`. The controller does the checks below in this order. It stops at
+    the first refusal. The checks of steps 1 to 4 read no byte of the body:
+    1. `400` for a bad name or a `<sha256>` that is not 64 lower-case hex.
+    2. The `Origin`, `Sec-Fetch-Site` and `Content-Type` checks of `POST …/assets`: `403`
+       `{"error": "csrf"}` or `415`.
+    3. `403` `{"error": "import_disabled"}` while `MIMIC_ASSET_IMPORT` is `false` (§10.2).
+    4. The gate, from the `MimicWorkload` cache, with no call to the API server: `503`
+       `{"error": "not_synced"}` while the cache is not synced; `404` `{"error": "workload"}`
+       when no `MimicWorkload` names `<dep>` in `<ns>`; `403` `{"error": "workload"}` when the
+       deployment does not accept imports (§7, `spec.mock.assetImport`).
+    5. `413` when `Content-Length` is larger than `MIMIC_SIDECAR_API_MAX_EGRESS` plus 64 KiB.
+    6. The *import permit*: one import at a time for each controller replica. While another
+       import holds it, the controller answers `503` `{"error": "busy"}` with `Retry-After: 1`.
+       It does not wait. With the permit, the controller reads the body with the cap of step 5,
+       also without `Content-Length`. `413` when the body exceeds the cap: the controller reads
+       no byte past it. The controller reserves the memory of the body with an allocation that
+       can fail: from `Content-Length` before it reads, else before each growth. If a
+       reservation fails, the answer is `507` (reason `memory`), and the process continues.
+       Two deadlines apply to the read. Each one gives `408` and frees the permit:
+       - the *idle deadline*: 30 s with no byte of the body;
+       - the *total deadline*: the cap of step 5 read at 256 KiB/s, rounded up to the next
+         second, and at least 60 s. At the default cap (4 MiB plus 64 KiB) it is 60 s. At the
+         largest cap (1 GiB plus 64 KiB) it is 4097 s.
+
+       The controller uses a separate permit, because a slow body that holds a render permit
+       stops the UI renders.
+    7. With the import permit and a render permit, on a blocking thread: `400`
+       `{"error": "invalid"}` when the body is not an asset file. `422` `{"error": "digest"}` when
+       the `asset` of the file is not `<sha256>`, or when the SHA-256 of the canonical bytes of
+       `set` is not `<sha256>`. `422` `{"error": "redaction", "class": "<class>"}` when the
+       redaction check (below) finds a change. `<class>` is `authority`, `template` or `sample`.
+       It never names a value. `507` when the canonical bytes of `set` exceed
+       `MIMIC_SIDECAR_API_MAX_EGRESS`.
+    8. The gate again: the controller reads the `MimicWorkload` cache again, because the read
+       of step 6 can take minutes. A refusal gives the answer of step 4.
+    9. One Valkey script (the import variant of the pin script of #611) removes the expired
+       members of `:assets`. If `<sha256>` is a live member, it changes nothing, and the answer is
+       `200`. Else, if `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` live members exist, the answer is
+       `507`. Else, the script creates the asset (below), and the answer is `201`. `503` while
+       Valkey is unavailable.
+
+    The *redaction check* applies the built-in redaction and the `spec.discovery.redact` names of
+    `<ns>/<dep>` to the set, as the re-redaction of §7.3 does. The outbound request view applies to
+    the requests. The check is a gate, not a transform: the controller never stores changed bytes.
+    So the digest of an asset is the same in each environment.
+
+    To create the asset, the script writes the canonical bytes of `set` to `:asset:<sha256>`,
+    adds `<sha256>` to `:assets` with the time of the import as score, and writes the canonical
+    `source` to `:asset-sources`, in one call. It sets `MIMIC_STORE_TTL` on the three keys and
+    never calls `PERSIST`. So an imported asset never shows `origin: pinned`. Both `201` and
+    `200` give `{"asset", "pinned_at", "bytes"}`, with the stored `pinned_at` on `200`. Each `201` or `200` writes one INFO `mock asset imported` (`namespace`,
+    `deployment`, `asset`, `bytes`, `outcome`: `created` or `exists`, and `source_environment`,
+    `source_namespace`, `source_deployment` when the file has them). Each refusal after step 1
+    writes one WARN `mock asset import refused` (`namespace`, `deployment`, `reason`). `reason`
+    is the `error` of the answer, or for an answer without one: `media_type` (`415`),
+    `too_large` (`413`), `timeout` (`408`), `limit` (`507`: the cap of assets or of `max_egress`),
+    `memory` (`507`: the memory of the body cannot be reserved), `unavailable` (Valkey). The
+    metric `result` of §9 is the same value. If the controller fails inside (a check that
+    panics, no render permit), it answers `500` with no body and writes one ERROR
+    `mock asset import failed` (`namespace`, `deployment`, `asset`). No line holds content of
+    the file.
+
+    An import changes no traffic. The egress answers of `<ns>/<dep>` stay the same until a
+    `MimicWorkload` in `mock` sets `spec.mock.asset` to `<sha256>`. Then §7.7 serves the asset as
+    a pinned asset.
+  - *Asset file* (#709, `mimic-core` `asset` module): the JSON object
+    `{"asset": "<sha256>", "format": "mimic-asset/1", "set": <format-2 EgressSet>, "source":
+    {"deployment", "environment", "namespace", "pinned_at"}}`, with sorted keys. On export, `set` is
+    the stored bytes as they are, and `source` describes the exporting controller: `environment`
+    is `MIMIC_ENVIRONMENT` (absent when it is not set), `namespace` and `deployment` are those of
+    the route, and `pinned_at` is the score in `:assets` in RFC 3339. On import, the file must have
+    no other key. `set` must pass the check of `EgressSet::from_json` (§7.7) and have format 2.
+    `namespace` must be a DNS-1123 label (at most 63 characters). `deployment` must be a DNS-1123
+    name (at most 253 characters). `environment`, when present, must be a DNS-1123 label.
+    `pinned_at` must be RFC 3339, with a year from 0000 to 9999 after the conversion to UTC.
+    The controller writes it again as UTC with milliseconds
+    (`YYYY-MM-DDTHH:MM:SS.sssZ`, a longer fraction is cut). So the canonical `source` is at most
+    467 bytes. `source` is a claim: the controller does not verify it (§11.1).
 
   `404` for a deployment without data, `400` for a name that is not DNS-1123, `503` while
   Valkey is unavailable. A timestamp beyond year 9999 is shown as `9999-12-31T23:59:59.999Z`.
-  No write and no delete: data leaves by expiry (§7.3).
+  `GET` routes read only and never delete: stored data leaves by expiry (§7.3).
   A stored value that does not parse is `500` with one ERROR line per read, with the fields
   `namespace` and `deployment`: `stored report unreadable` for `:report` (§7.3), `stored meta
   unreadable` for `:meta` and `stored pods unreadable` for `:pods`. In the list, an entry whose `:meta` is unreadable is
@@ -2335,11 +2830,59 @@ held, measured and summarised, never used to answer a request.
     counted `mimic_store_writes_total{result="error"}`; at most 16 such writes are in flight,
     and a pull over that is counted `result="dropped"` and writes nothing; neither changes
     the answer). No other answer carries the headers.
+  - (#608) in mock, every `200` and `304` also carries `Mimic-Mock-Tcp: relay|refuse`, the
+    effective TCP policy of §7. In `none` and `discovery` the answer does not carry it.
+  - (#607) every `200` and `304` also carries `Mimic-Mock-Match: strict|lenient`, the effective
+    match policy of §7. The answer carries it in each mode, `none` and `discovery` included. Thus
+    the sidecar holds the policy before a view (§7.9) switches it to mock. The policy is not
+    part of the `ETag` nor of the cached projection. No other answer carries the header.
+  - (#608) the request can carry `Mimic-Relayed` (sidecar, below). The controller checks it:
+    at most 512 bytes, at most 8 destinations `<ip>:<port>` separated by `,`, then an
+    optional last token `more`. An IPv6 destination is written `[<ip>]:<port>`. The port is
+    1–65535. If the check fails, the controller ignores the header and writes one WARN
+    `relayed header refused` (`namespace`, `deployment`) per deployment per process. A bad
+    header never changes the answer. After the answer, the task that writes `:pulls` also
+    writes `:relayed` `<pod>`: the value in canonical form (sorted, deduplicated) when the
+    header passed the check, else it removes the field. The two writes go in one pipeline and
+    count as one write in `mimic_store_writes_total`.
+  - (#609) When the answer carries `mock`, the same task also runs one Lua script, after the
+    `:pulls` write. The script does nothing when the deployment is not in the index
+    `mimic:v1:ns:<ns>` with a score that is not older than `MIMIC_STORE_TTL`. Otherwise it sets
+    the expiry of `:report`, `:outbound`, `:grpc` and `:meta` of the deployment to
+    `MIMIC_STORE_TTL` (`PEXPIRE` does not create a key that is absent), and it sets the score of
+    the deployment in `mimic:v1:ns:<ns>` and in `mimic:v1:workloads` to the time of the pull
+    (`ZADD XX GT`).
+    The script never adds a deployment to an index. So the data of a deployment in mock does
+    not expire while one of its pods pulls, also when no pod pushes; the deployment stays
+    listed (§7.5) and stays counted against `MIMIC_STORE_MAX_DEPLOYMENTS`, so that a pull
+    cannot take a place that a push would be refused. A deployment that left the index (no
+    applied push and no pull for `MIMIC_STORE_TTL`) is not refreshed again.
+  - (#610) In `discovery` and `mock`, the task that writes `:pulls` also writes `:sets` `<pod>`
+    to the normalised unquoted `ETag` of that `200` or `304` answer (§7.3). In `none`, the
+    task clears `<pod>` from `:sets` (`HDEL`) so a pod in `none` leaves only `:pulls` (`NON-06`,
+    `NON-08`).
+  - (#611) When effective mode is `mock` and `spec.mock.asset` pins `<sha256>`, the controller
+    reads `:asset:<sha256>` instead of `:outbound` and `:grpc`, and never falls back to `:outbound`.
+    Format 2 answers the verified pinned bytes with `ETag: "2-<sha256>"` (`304` on matching
+    `If-None-Match` only when `:asset:<sha256>` exists). Format 1 strips gRPC sample parts and
+    answers with `ETag: "1-<sha256>"` (`304` on matching `If-None-Match` only when
+    `:asset:<sha256>` exists). When `:asset:<sha256>` is absent, fails its SHA-256 check, or fails
+    `EgressSet::from_json`, the controller logs ERROR once per failure streak of the deployment
+    (`pinned mock asset missing` or `pinned mock asset unreadable`, one streak for each message;
+    a `200` answer with the set of the asset ends both, a `304` does not) and fails closed: `200`
+    `{"authorities": {}, "format": <asked>}` with `ETag: "<format>-missing-<sha256>"` and
+    `Mimic-Mode: mock` (or `304` when `If-None-Match` already holds
+    that missing `ETag`). When `:asset:<sha256>` exists, a pod that holds
+    `"<format>-<sha256>"` gets `304` without a read of the bytes, also when they are corrupted
+    now: that `ETag` is the content hash of the set the pod holds. On Valkey outage, the
+    controller answers `503`. In `none`
+    and `discovery`, `spec.mock.asset` is ignored.
 
   `400` (`format`) for a missing or unknown `format`, `400` for a deployment name that is not
   DNS-1123, `401`/`403`/`429` as §7.2, `405` with `Allow: GET` for another method, `500` with
   ERROR `stored report unreadable` (`key` `outbound`) for an `:outbound` that fails the check
-  (never overwritten, §7.3), `503` (`Retry-After: 1`) while Valkey is unavailable, when the
+  (never overwritten, §7.3; one line for each failure streak of the deployment, a `200` answer
+  from `:outbound` ends it), `503` (`Retry-After: 1`) while Valkey is unavailable, when the
   `TokenReview` fails or when the budgets below are spent, `507` (`egress_limit`) when the
   projection is larger than `MIMIC_SIDECAR_API_MAX_EGRESS` or when the build's body-budget
   share (below) is larger than the whole `MIMIC_SIDECAR_API_BODY_BUDGET` (it could never be
@@ -2381,11 +2924,33 @@ held, measured and summarised, never used to answer a request.
   set together, and a refused body leaves the old snapshot untouched. That peak, on top of the
   worst case of discovery, must fit the injected memory limit (PUL-18). (F10) The mode of a
   `200` or `304` is applied after the snapshot of the same answer is swapped in (or kept), so
-  a sidecar that enters mock answers from the snapshot that came with the mode; a `200` whose
-  body is refused (`too_large`, `invalid`) still applies its mode, with the snapshot held.
+  a sidecar that enters mock answers from the snapshot that came with the mode;
+  (#609) a `200` that carries `Mimic-Mode: mock` and an accepted set with no endpoint, received
+  while the sidecar is in mock and holds a snapshot with at least one endpoint, is an
+  *emptied* pull:
+  - The sidecar writes one WARN `mock set emptied`. Its fields are `target` `egress` and
+    `endpoints`: the number of endpoints of the snapshot it held.
+  - The sidecar counts the pull `mimic_egress_pulls_total{result="emptied"}`, not `ok`.
+  - The empty set replaces the snapshot, as for any `200`.
+  - The next pulls get `304` for the same empty set, so the WARN is not repeated.
+
+  A `200` whose body is refused (`too_large`, `invalid`) still applies its mode, with the
+  snapshot held.
   An answer without `Mimic-Mode` (a controller up to F9) or with an invalid value keeps the
   current mode (one WARN `mode unknown` per streak, `value` cut to 32 bytes); so does every
-  failed pull. Every other outcome keeps the snapshot held, and is counted with its `result`:
+  failed pull. (#608) The TCP policy of a `200` or `304` in mock is applied with its
+  mode, before the next connection is decided. An answer in mock without `Mimic-Mock-Tcp` (a
+  controller before #608) keeps the policy that the sidecar holds. An invalid value also keeps
+  it, with one WARN `mock tcp unknown` per streak (`value` cut to 32 bytes). An answer never
+  turns `refuse` into `relay` without a valid `Mimic-Mock-Tcp: relay`. (#607) The match
+  policy of a `200` or `304` is applied with its mode and its snapshot, before the next request
+  is matched. The sidecar applies it in each mode. An answer without `Mimic-Mock-Match` (a
+  controller before #607) keeps the policy that the sidecar holds. An invalid value also keeps
+  it, with one WARN `mock match unknown` per streak (`value` cut to 32 bytes). A valid value is
+  exactly `strict` or `lenient`, in one header field. (#608) In mock, each
+  pull sends `Mimic-Relayed` when the relayed set of §8 is not empty: its first 8
+  destinations in address order, then `more` when the set holds more than 8 or is full. In `none` and
+  `discovery` the pull does not send it. Every other outcome keeps the snapshot held, and is counted with its `result`:
   - a body over the cap (`too_large`: the read stops at the cap), a body the check refuses
     (`invalid`, with WARN `egress rejected` and its `reason`), `507` (`too_large`): retried at
     the next interval;
@@ -2398,8 +2963,27 @@ held, measured and summarised, never used to answer a request.
   One WARN `egress pull failed` (`status` or `error`, `result`) per failure streak, INFO
   `egress pull recovered` when a `200` or `304` ends it; DEBUG `egress pulled` (`result`,
   `bytes`, `authorities`, `endpoints`). Logs (`target` = `egress`) never hold the token or
-  snapshot content. The snapshot lives in memory only: a restarted sidecar pulls again. At
-  `SIGTERM` the pull loop stops at once (a pull in flight is abandoned).
+  snapshot content.
+
+  The sidecar keeps the accepted snapshot in a file (#612):
+  - The sidecar writes each accepted `200` snapshot, an empty set included, to
+    `<MIMIC_TRUST_DIR>/state/egress.json` with mode `0600`. It writes a temporary file
+    `egress.tmp` and renames it, before it frees the buffer (`PUL-18`).
+  - A `304` and a refused `200` do not change the file.
+  - If the write fails, the sidecar removes `egress.tmp` and keeps the snapshot in memory. It
+    logs one WARN `egress state not saved` for each failure streak. A good write ends the streak.
+  - Before the sidecar binds the proxy listeners, it reads the file. The file must be a regular
+    file of at most `MIMIC_EGRESS_MAX_BYTES`.
+  - If the file holds a valid snapshot, the sidecar holds it with `ETag` `None` and sets
+    `pulled` to the modification time of the file. `GET /egress` shows `"etag": null`.
+  - The sidecar sets `mimic_egress_endpoints` and `mimic_egress_bytes` from the file and logs
+    INFO `egress snapshot restored`. `mimic_egress_last_pull_timestamp_seconds` stays `0` until a
+    live `200` or `304` arrives.
+  - The file can be wrong: it is not a regular file, it is too large, or it is not valid. Then
+    the sidecar starts with an empty snapshot. It logs one WARN `egress state ignored`
+    (`target` = `egress`).
+
+  At `SIGTERM` the pull loop stops at once. A pull in flight is abandoned.
 - **Local view.** `GET /egress` on the sidecar admin port, loopback peers only (403 otherwise,
   as `/discovery`), answers a summary of the snapshot, sorted keys: `{"etag": "<ETag>" | null,
   "pulled": "<RFC 3339 of the last 200 or 304>" | null, "authorities": {"<authority>":
@@ -2489,7 +3073,12 @@ no `MimicLoadTest` and creates no Job).
      failed (pod error, `activeDeadlineSeconds`) → `Failed`/`JobFailed`; a generator reported
      a refusal → `Aborted`/`ModeLeft`, an unverified answer → `Aborted`/`Unverified`, no verified target → `Failed`/`NoTargets`.
      `spec.stop: true` → `Aborted`/`Stopped`; the effective mode leaving `mock` →
-     `Aborted`/`ModeLeft`. On `Stopped` and `ModeLeft` the controller deletes the Job
+     `Aborted`/`ModeLeft`. A generator that stops for a refusal, an unverified answer or no
+     verified target exits 1. Thus, before the controller decides `Failed`/`JobFailed`, it
+     reads the effective mode and the final posts again. If the effective mode is not `mock`,
+     the run is `Aborted`/`ModeLeft`. If a final post has the reason `ModeLeft`,
+     `Unverified` or `NoTargets`, the run ends with that reason, as above. On `Stopped` and
+     `ModeLeft` the controller deletes the Job
      (propagation `Background`) at the watch event, and the run's Valkey `stop` flag is set so
      that the next generator poll stops it. At every end, in one Valkey script, the run's
      `plan`, `ticket` and per-pod fields are deleted and replaced by `summary` (the `results`
@@ -2923,6 +3512,9 @@ no insignificant whitespace):
   mix. The **table** maps `<ClusterIP>:<port>` of each Service port of the view to the Service; a
   headless Service has no entry. `mode` of an accepted view is applied as a pulled mode (`mode
   changed`, `source: pull`, §8 "Mode state"); the mode is never inferred from the absence of a view.
+  (#608) The view does not carry the TCP policy of §8. If a view changes the mode, the sidecar
+  starts an egress pull at once, so that the policy arrives within one round trip. Pulls stay
+  sequential: if a pull is in flight, the sidecar starts the next pull after it ends.
   With `"mesh": false` the table is empty and nothing is classified. With `MIMIC_MESH=off` no
   view is pulled, no table exists and the egress pull alone gives the mode.
 - **Admission** (M5, #453; design §9). The view's top-level `admission` is the `spec.admission`
@@ -2967,7 +3559,8 @@ no insignificant whitespace):
   5432, 6379, 9300, 11211, 22, 21`, protocols that are server-first or never HTTP; replaced by
   `MIMIC_MESH_OPAQUE_PORTS`, later by `MimicConfig`): a connection to an opaque port keeps the
   byte relay of §4.1 exactly, with no wait. On any other port the sidecar waits for the
-  client's first bytes without connecting, for at most 50 ms; a client that is silent after that
+  client's first bytes without connecting, for at most 50 ms (in `mock`, see "Passthrough
+  connections in `mock`"); a client that is silent after that
   is a byte relay as before (the sidecar connects to the original destination and §4.1
   detection, server-first and the HTTP/2 SETTINGS exception included, takes over from there).
   When the first bytes are the HTTP/2 preface, or an HTTP/1
@@ -3034,6 +3627,32 @@ no insignificant whitespace):
   connection was routed, goes to the ClusterIP like a fallback; a kill switch thus never leaves a
   connection erroring. Whether a connection is mesh-routed is decided when it is accepted (a
   connection on the byte relay stays on it).
+  **Passthrough connections in `mock`** (#549). In mode `mock`, the sidecar first applies §8
+  "Connections in mock". If §8 decides a passthrough connection, the sidecar then applies the
+  accept decision of this section, as in `discovery`:
+  - Cleartext HTTP/1 and `h2c` are mesh-routed per request. Routes, weighted backends, timeouts,
+    retries, the retry budget, the breaker, outlier detection, mirrors and faults apply.
+  - TLS that §5 intercepts is decrypted and re-originated to the pods, per request.
+  - TLS that §5 passes through and client-first opaque TCP are balanced per connection ("L4
+    balancing").
+  - A silent connection, an opaque port, a first request with `Upgrade` or `CONNECT`, a
+    destination outside the view, a stale view and `"mesh": false` keep the byte relay.
+
+  The bytes that the sidecar read before the §8 decision are the first bytes of the accept
+  decision. The sidecar does not read them again and does not drop them. In `mock`, a
+  connection is silent when §8 finds no client byte within 1 s. The sidecar does not apply the
+  wait of 50 ms again. Thus a passthrough client whose first byte comes after 300 ms is
+  balanced, not relayed.
+
+  In `mock`, §8 decides the passthrough match once per connection, with the key of §8
+  "Passthrough" for the kind of traffic. For TLS, the key is the SNI, or the destination IP
+  when the ClientHello has no SNI. The mesh path must not decide the match again from
+  decrypted bytes. On a connection accepted in `none` or `discovery`, the mesh path decides
+  the match once, at the first request of the connection, with the same key. For intercepted
+  TLS, that key is the SNI.
+
+  In `mock`, a connection that does not match is never mesh-routed. §8 decides it (mocked,
+  closed or relayed), and no pod of the view receives a byte of it.
   A request whose pooled connection the pod had closed before the request was written (nothing
   was sent) is sent once more on a new connection to the
   same pod, whatever its method, and counted in `mimic_mesh_reconnects_total`; it is part of the
@@ -3055,8 +3674,10 @@ no insignificant whitespace):
   **L4 balancing** (#443 step 2). A connection to an in-scope, non-opaque port that is neither
   HTTP/2 nor an HTTP/1 request head, and that is not TLS intercepted by §5, is balanced **per
   connection**: the sidecar waits for the client's first bytes as above (a client silent for
-  50 ms, a first request with `Upgrade` or `CONNECT` and every connection while the mode is
-  `mock` keep the byte relay to the original destination), chooses a pod with the same P2C (the
+  50 ms, a first request with `Upgrade` or `CONNECT`, and every connection while the mode is
+  `mock` keep the byte relay to the original destination; in `mock`, a passthrough connection is
+  the one exception, see "Passthrough connections in `mock`" above, #549), chooses a pod with
+  the same P2C (the
   connection counts as one request in flight to it for as long as it lasts), connects to
   `<pod IP>:<target port>` and relays the bytes untouched, in both directions, as the byte relay
   does (§4.1: TLS ClientHello, SNI and server certificate are the client's and the pod's own,
@@ -3069,7 +3690,8 @@ no insignificant whitespace):
   §5 passes through (every ClientHello in `none`) is balanced this way; TLS that §5 intercepts
   is not (next paragraph).
   **Intercepted TLS** (#443 step 3). A connection to an in-scope Service whose ClientHello §5
-  intercepts (in `discovery`; in `mock` the mock answers) is not dialled to the original
+  intercepts (in `discovery`; in `mock` the mock answers, except a passthrough connection,
+  #549, "Passthrough connections in `mock`" above) is not dialled to the original
   destination first: the sidecar terminates the app's TLS as §5 says and each decrypted request
   is balanced like a cleartext one, over a pooled connection to `<pod IP>:<target port>` that
   the sidecar **re-originates over TLS**, with SNI the one the app sent (when it sent none, the
@@ -3253,8 +3875,10 @@ no insignificant whitespace):
       over the request's share is skipped at the head (`result="skipped_body"`, nothing held);
       a body that grows past its share or finds the total in use, fails, or has not ended by
       the copy's deadline (below), is skipped `skipped_body` and its bytes and slot are given
-      back. Once the primary's response head came back the bytes stay held only for the copies
-      still waiting for the body's end (no retry is possible any more). The copy is started
+      back. A copy that has its whole body keeps the bytes charged while it waits for the
+      primary's response head, at most until its deadline. Once the primary's response head came
+      back the bytes stay held only for the copies still waiting for the body's end (no retry is
+      possible any more). The copy is started
       when the **end of the body was read from the app** and the primary's head arrived ("Start"
       above; by the primary's try, at the pace the
       primary pod reads it; trailers included): the primary is never slowed down, held back or
@@ -3280,11 +3904,13 @@ no insignificant whitespace):
       not looked at: no mirror of a mirror). The copy's response is never trusted (no
       `x-mimic-error` is read), never recorded, never modified; its body is read and dropped as
       it comes (no byte held), and the pod connection goes back to its pool at its end.
-    - **Deadline**: each copy ends, wherever it is (waiting for the body, connecting, sending,
-      reading the response), at the earliest of **10 s** (the `mirror_timeout` field of
-      `MeshConfig`) and the rule's non-zero `requestMs` and `backendRequestMs`, all counted
-      from the request head; an expiry is `result="error"` (also while it still waits for the
-      primary's head), or `skipped_body` while it still waited for the body, the HTTP/1 pod connection closed, the HTTP/2 stream reset `CANCEL`.
+    - **Deadline**: each copy ends, wherever it is (waiting for the body, waiting for the
+      primary's head, connecting, sending, reading the response), at the earliest of **10 s**
+      (the `mirror_timeout` field of `MeshConfig`) and the rule's non-zero `requestMs` and
+      `backendRequestMs`, all counted from the request head. An expiry is `result="error"`,
+      also while the copy waits for the primary's head. It is `skipped_body` while the copy
+      waits for the body. At the expiry the HTTP/1 pod connection is closed and the HTTP/2
+      stream is reset with `CANCEL`.
       One timer per copy, in the copy's own task: with mirrors a request arms at most 2 timers
       (#449) plus one per copy in flight.
     - **Independence**: the copy runs in its own task and is never awaited; the primary's
@@ -3381,7 +4007,9 @@ no insignificant whitespace):
     whose body grows past its share, or that finds the total in use, is streamed: it is still
     retried after a connect failure (nothing of it was written, nothing was read), never once a
     byte of it was written (counted `mimic_mesh_retries_skipped_total{reason="buffer"}`). The bytes
-    held are released when a try gets its response head or the request can no longer be retried.
+    held are released when a try gets its response head or the request can no longer be retried,
+    except for a mirror's copy that still waits for the body or for the primary's head (the
+    bytes stay charged until it ends, at most its deadline: "Mirrors" "Body", "Deadline").
     A retry sends the same head (method, target, fields with their case, as `hyper` holds them)
     and the same body bytes. A request body that failed (the client left in the middle of a
     chunked upload, a decode error) is never replayed: the request is not retried and every later
@@ -3601,11 +4229,9 @@ no insignificant whitespace):
     its line). On `SIGTERM` a delay in flight is
     not shortened: the grace bounds it like any slow request.
   - **Not faulted**: requests the mock answers (a passthrough request on a mesh-routed
-    connection, accepted in `none` or `discovery` and then switched to `mock`, is faulted like
-    any; a passthrough connection accepted while in `mock` is on the byte relay, §8, because
-    mesh routing is decided when the connection is accepted, and is not faulted; §11.1),
-    out-of-scope destinations (not in the view), a stale view
-    and `"mesh": false` (no policy applies), an `Upgrade` or a `CONNECT` request (not routed),
+    connection is faulted like any, whatever the mode was when the sidecar accepted the
+    connection; #549, "Passthrough connections in `mock`" above), out-of-scope destinations
+    (not in the view), a stale view and `"mesh": false` (no policy applies), an `Upgrade` or a `CONNECT` request (not routed),
     L4-balanced connections (opaque TCP, TLS passed through: there is no request to answer;
     §11.1), inbound traffic and the copies of mirrors. Every mesh-routed request is faulted the
     same way whatever its protocol: cleartext HTTP/1, `h2c` and intercepted TLS.
@@ -3990,9 +4616,23 @@ random numbers it hands to the draw.
   factor; the `mode` and `previous` values are `none`, `discovery` or `mock` (M0: the state file
   and `MIMIC_MODE` accept `none`). The latency factor is a number of hundredths, 0–10000 (the controller and the
   sidecar round a written factor to the nearest hundredth, halves up). The snapshot is pulled and refreshed in both
-  modes; an empty snapshot in mock answers every request `599`.
+  modes; an empty snapshot in mock answers every request `599`. (#608) The state file
+  holds `"tcp": "refuse"` only when the policy is `refuse`. For `relay` the file has no `tcp`,
+  so that the file of MCK-10 does not change. A file without `tcp` stays valid: the policy
+  then comes from `MIMIC_MOCK_TCP`, else it is `relay`. Thus, if `MIMIC_MOCK_TCP` is `refuse`
+  and a pull gave `relay`, a restarted sidecar refuses until its next pull answer in mock.
+  This is the safe side: a restart never relays when the sidecar refused before. After the
+  start, the mode, the factor and the policy come from each pull answer (§7.7). The `mode
+  changed` line gains `tcp`. The sidecar writes the line and the file at each change of mode,
+  factor or policy. (#607) The sidecar starts with the match policy `strict`. Then it takes the
+  policy from each pull answer (§7.7). The state file does not hold the match policy. A
+  restarted sidecar holds an empty snapshot until its first pull answer (§11.2 F-02), and that
+  answer gives the policy. Thus the policy before the first pull answer changes no answer. The
+  `mode changed` line gains `match`. The sidecar also writes the line at each change of the
+  match policy (`source`: `pull`). No `MIMIC_*` variable sets the match policy.
 - **Connections in mock.** The sidecar does not connect to the destination before it knows
-  what the connection is. It waits for the client's first bytes (detection of §4.1):
+  what the connection is. §3.1 gives the resulting state of each request and connection. The
+  sidecar waits for the client's first bytes (detection of §4.1):
   - an HTTP/1.x request line or the HTTP/2 preface: a **mocked connection**, served by the
     sidecar itself, with no connection to the destination, unless the target authority of its
     first request matches `MIMIC_MOCK_PASSTHROUGH` (below);
@@ -4000,17 +4640,13 @@ random numbers it hands to the draw.
     a mocked connection, any other decrypted stream is closed (`result: mock_closed`), and so
     is one that sends no byte for 30 s (nothing is connected, so no server could speak first;
     the stall of an incomplete prefix applies from the handshake on);
-  - other client bytes (a client-first non-HTTP protocol: PostgreSQL, Redis, Kafka …):
-    connected and relayed as an opaque tunnel, as in discovery, and recorded as a `tcp` tunnel
-    (§6.1): mimic cannot answer them, and the workload under test needs its own datastores;
-  - no byte within **1 s**: the sidecar connects (a server-first protocol: MySQL, SMTP) and
-    keeps waiting for the first bytes of either side; the destination first, or non-HTTP
-    client bytes: an opaque tunnel; an HTTP request line, the preface or a ClientHello from the
-    client before the destination spoke: the destination socket is closed without a byte
-    written to it and the connection is handled as above. Only a TCP handshake reaches such a
-    destination.
+  - other client bytes (a client-first non-HTTP protocol: PostgreSQL, Redis, Kafka …): a
+    `tcp` connection, handled as "Opaque TCP in mock" says;
+  - no byte within **1 s** (a server-first protocol: MySQL, SMTP): a `silent` connection,
+    handled as "Opaque TCP in mock" says.
   - Each connection is counted once in `mimic_mock_connections_total{decision}`: `mocked`,
-    `tunnel` (an opaque tunnel), `passthrough` or `closed`.
+    `tunnel` (an opaque tunnel), `passthrough` or `closed`. (#608) A `tcp` or `silent`
+    connection that matches a passthrough IP entry counts `passthrough`, not `tunnel`.
   - **Passthrough** (`MIMIC_MOCK_PASSTHROUGH`, from `spec.mock.passthrough`, grammar and
     matching of `spec.tls.exclude`, §5): a connection whose first request's target authority
     host, SNI, or destination IP (IP literal entries) matches is handled exactly as in
@@ -4019,7 +4655,61 @@ random numbers it hands to the draw.
     of an incomplete prefix) to read the authority; the authority of an `h2c` connection is
     not read: only the destination IP entries match it. It is how internal
     services the load test needs (an auth service, a TLS datastore excluded from interception)
-    stay real. Applied at pod creation, like `spec.tls.exclude`.
+    stay real. Applied at pod creation, like `spec.tls.exclude`. (#549) "As in discovery"
+    includes the mesh. If the destination is in a fresh view with `"mesh": true`, the mesh
+    routes the connection as §7.9 "Passthrough connections in `mock`" says. Else the sidecar
+    connects to the original destination. `mimic_mock_connections_total{decision="passthrough"}`
+    counts each passthrough connection once, mesh-routed or not. A mesh-routed passthrough
+    connection adds nothing to `mimic_mock_requests_total`.
+  - **Opaque TCP in mock** (#608). mimic cannot answer a `tcp` or a `silent` connection. The
+    *TCP policy* (`MIMIC_MOCK_TCP`, from `spec.mock.tcp`, §7; then the pull, §7.7) decides
+    the connections that do not match passthrough. The sidecar applies these rules in this
+    order:
+    1. If the original destination IP matches an IP entry of `MIMIC_MOCK_PASSTHROUGH`, the
+       connection is a passthrough connection, as in discovery. Host entries cannot match
+       it, because it carries no name. For `silent`, the sidecar connects after the 1 s.
+    2. If the policy is `relay`, a `tcp` connection is connected and relayed as an opaque
+       tunnel, as in discovery. The sidecar records it as a `tcp` tunnel (§6.1).
+    3. If the policy is `relay`, the sidecar connects a `silent` connection after the 1 s. Then
+       it waits for the first bytes of either side. If the destination speaks first, or the
+       client sends non-HTTP bytes, the connection is an opaque tunnel. If the client sends an
+       HTTP request line, the preface or a ClientHello first, the sidecar closes the
+       destination socket without a byte written to it. Then it handles the connection as
+       above. Only a TCP handshake reaches such a destination.
+    4. If the policy is `refuse`, the sidecar closes a `tcp` connection at once. It never
+       connects to the destination.
+    5. If the policy is `refuse`, the sidecar never connects a `silent` connection. It keeps
+       waiting for the client's first bytes. HTTP gives a mocked connection, and a ClientHello
+       goes to §5 "Mock mode". Other bytes close the connection. If no byte arrives within
+       30 s of the accept, the sidecar closes the connection.
+
+    Each close of rules 4 and 5 writes a `connection` line with `result: mock_closed` and
+    `traffic`: `tcp` for rule 4, `silent` for rule 5. Rule 5 writes `silent` also when the
+    client sends non-HTTP bytes, closes, stalls in an incomplete prefix during the wait, or is
+    still waiting at graceful shutdown. Each close counts
+    `mimic_mock_connections_total{decision="closed"}`.
+    The sidecar writes one INFO `tcp refused in mock` (`target` = `mock`, `destination`,
+    `traffic`) per distinct destination per mode period. It writes at most 256 such lines per
+    period, then one WARN `tcp refuse log limit reached` until the mode changes.
+  - **Relayed connections** (#608). A *relayed connection* is a connection that mock decides
+    as an opaque tunnel (`decision="tunnel"`). A non-HTTP cleartext tunnel that stays open at
+    an entry into mock with `relay` is also a relayed connection, unless it matches a
+    passthrough IP entry. Its *destination* is the original destination `<ip>:<port>` (`dst`
+    of the access line), never a pod that the mesh chose. For each relayed connection, the
+    sidecar does these steps:
+    1. It adds 1 to `mimic_mock_relayed_total{port}`, with the destination port. The counter
+       has at most 32 port values per process. The next ports count as `other`.
+    2. It adds the destination to the *relayed set*, if the set has fewer than 256
+       destinations.
+    3. If the destination is new in the set, it writes one INFO `tcp relayed in mock`
+       (`target` = `mock`, `destination`, `traffic`).
+    4. If the set already holds 256 destinations and the destination is not in it, the
+       sidecar writes no INFO line. It writes one WARN `tcp relay log limit reached` per mode
+       period. The set is then *full*.
+
+    The sidecar empties the relayed set at each entry into mock. The set lives in memory only.
+    The pull sends it to the controller in `Mimic-Relayed` (§7.7), and the controller lists it
+    in `status.mode.relayed` (§7.4). A log line and the set never hold a byte of the stream.
 - **Requests on a mocked connection.** HTTP/1.1 (keep-alive, pipelining, `Expect:
   100-continue` answered `100`) and HTTP/2 (each stream on its own, concurrently) are served by
   the sidecar's own `hyper` server; mocked answers are mimic's, so the byte exactness of §4.1
@@ -4053,7 +4743,10 @@ random numbers it hands to the draw.
   body `request.body/<media><pointer>` (JSON pointer, form field `/<key>`). (From #463) for a
   gRPC call the body is its first request message, read and redacted as the recorder reads it
   (§6.4, no field names, no per-field rule): its leaves are named by the canonical JSON of §6.2,
-  `request.body/application/grpc/1/2` for field 2 of the message in field 1 (a repeated field
+  `request.body/application/grpc/1/2` for field 2 of the message in field 1 (the media types
+  `application/grpc` and `application/grpc+proto` are one media type, named `application/grpc`,
+  for the sample and for the request; a body of another media type, `application/grpc+json` for
+  example, is not read as a message; a repeated field
   by index), so the tiers below choose, among the samples of the method, the one whose request
   message is the same (`exact`) or shares the most leaves (`endpoint`). A message that cannot
   be read (compressed under an encoding that is not decoded, over the bounds of §6.2, not a
@@ -4070,6 +4763,17 @@ random numbers it hands to the draw.
   3. `fallback`: the endpoint's most frequent status other than `1xx` (ties: the lowest); the
      first sample with that status, else that status alone with an empty body. An endpoint
      with only `1xx` statuses is a miss (`endpoint`).
+- **Match policy** (#607). The match policy decides which tiers can answer. It comes from
+  `spec.mock.match` (§7), through the pull (§7.7).
+  - `strict` (the default): only the `exact` tier answers. If the request has no `exact`
+    sample, and the `endpoint` or `fallback` tier gives a sample or a status, the request is a
+    miss `no_match`.
+  - `lenient`: the three tiers answer, as above.
+
+  The policy does not change the misses `authority`, `endpoint`, `connect`, `upgrade` and
+  `overload`. The pure lookup of `mimic-core` takes the policy as an input. An `exact` sample
+  can differ from the request in the fields that the tiers do not compare: volatile and
+  redacted fields, placeholders and header values (§11.1).
 - **Answer.** The sample's status and response headers in their order, without
   `content-length`, `content-encoding`, `transfer-encoding`, `connection`, `keep-alive`,
   `te`, `trailer`, `upgrade` and `proxy-connection`, plus `content-length` of the body sent and
@@ -4082,7 +4786,9 @@ random numbers it hands to the draw.
   (§7.7), so a set served by an F12 controller is answered with placeholders too, never with
   `<redacted>`. No Secret overrides a mock answer (§11.1). **gRPC** (from #463): status 200 and the sample's response headers (`content-type`
   kept, `application/grpc` when the sample has none; `grpc-status`, `grpc-message` and `-bin`
-  headers left out), a body, then trailers. *Body*: when the sample holds a response message,
+  headers left out; also `grpc-encoding` and `grpc-accept-encoding`: a replayed frame is never
+  compressed, so the recorded encodings of the server would mislead a client; the two names are left out of the trailers too), a body, then
+  trailers. *Body*: when the sample holds a response message,
   one frame (flag 0, never compressed, 4-byte big-endian length) of the message encoded from its
   canonical JSON (§6.2, `Message::from_json` then `encode`); with no recorded message, one
   message of length zero (5 bytes `00 00 00 00 00`, the default value of any message) when the
@@ -4090,7 +4796,14 @@ random numbers it hands to the draw.
   `grpc-status` (the recorded trailer, else the recorded response header of a trailers-only
   response, else `0`), `grpc-message` when recorded, then the other recorded trailers in their
   order, without `-bin` trailers (their value is a placeholder, not base64, which a client would
-  refuse) and without the framing names of the list above. The message is what the report holds,
+  refuse) and without the framing names of the list above. A recorded trailer whose value holds
+  a control character (other than tab) or DEL is not replayed, as the transport cannot send it.
+  A `grpc-status` that is not a number of digits only, at most 4 294 967 295, is such a trailer too: the
+  status is then the first valid one of the response header of a trailers-only response and `0`,
+  so the answer always holds a valid `grpc-status`. When a snapshot is installed (pull, restore
+  or load), the sidecar writes one WARN `mock trailer invalid` if its answers drop such a trailer,
+  with `count` (the distinct names) and `names` (the first 16 in byte order, separated by commas); it never writes a
+  value. The message is what the report holds,
   redacted: a field that a detector or a name rule replaced is sent as a string field holding
   its placeholder (`{"1": "mimic-token"}` is field 1 of wire type 2 with the text `mimic-token`),
   so a client whose schema declares that field as a number reads it as an unknown field, that is
@@ -4101,8 +4814,9 @@ random numbers it hands to the draw.
   above), then each step as one frame of its own (flag 0) after the step's `delay_ms` scaled by
   the latency factor (`(d × f + 50) / 100`, as "Latency", no draw: the recorded pace), counted
   from the previous message, then the trailers; its answer has no `content-length` (its length
-  is not announced) and its replay is over within 300 s of its head: a message whose due time
-  would pass that bound is sent at the bound. One timer is held at a time, never one per step.
+  is not announced) and its replay is over within 300 s of its head (not of the request: the
+  latency of "Latency", at most 300 s, comes before the head and does not count): a message
+  whose due time would pass that bound is sent at the bound. One timer is held at a time, never one per step.
   The stream holds its pending slot ("Bounds") and the shared answer until it ends. A client
   that cancels the stream (`RST_STREAM`) or closes the connection stops the replay at once: the
   timer, the shared answer and the slot are released and nothing more is written, no trailer
@@ -4122,7 +4836,7 @@ random numbers it hands to the draw.
 - **Miss.** Status **599**, headers `x-mimic-miss: 1` and `content-length: 0`, empty body,
   gRPC included (its client sees an HTTP error, not a `grpc-status`). The real destination is
   never called. The overload answer of "Bounds" has the same form. One WARN `mock miss`
-  (`reason`: `authority`, `endpoint`, `connect`, `upgrade`; `overload` is logged as "Bounds"
+  (`reason`: `authority`, `endpoint`, `connect`, `upgrade`, from #607 `no_match`; `overload` is logged as "Bounds"
   says, not here; `authority`, `method`, `path` as in the access line: redacted, no query) per
   distinct (`reason`, `authority`, `method`, `path`) per mode period (from one entry into
   mock to the next), at most 256 lines per period, then one WARN `mock miss log limit reached` until the mode changes; every miss is
@@ -4143,7 +4857,12 @@ random numbers it hands to the draw.
     connection is closed (FIN; `GOAWAY` for h2) and the connection continues as mocked. Open
     tunnels that mock would not keep (TLS passed through, decrypted opaque streams, `CONNECT`
     and upgraded tunnels) are closed at once (`result: mock_closed`); non-HTTP cleartext
-    tunnels and passthrough connections continue.
+    tunnels and passthrough connections continue. (#608) With `refuse`, the sidecar also
+    closes each non-HTTP cleartext tunnel that does not match a passthrough IP entry, in the
+    same way. With `relay`, these tunnels continue as relayed connections.
+  - *`relay` → `refuse` in mock* (#608): the sidecar closes each relayed connection at once
+    (`result: mock_closed`). Passthrough connections continue. *`refuse` → `relay`*: only
+    new connections change.
   - *mock → discovery*: on a mocked connection the requests read before the switch are
     answered (latency included); then an HTTP/1 connection is closed (FIN) and an HTTP/2 one
     gets `GOAWAY` naming its last stream opened before the switch. New connections are handled
@@ -4207,16 +4926,18 @@ random numbers it hands to the draw.
   | `mimic_discovery_pushes_total` | counter (F5), settled or failed push attempts (§7.2) | `result` (`ok`, `duplicate`, `too_large`, `rejected`, `error`, from F8 `inbound_only`: a version 2 report answered `400` or `507`, followed by the fallback of §7.2, from F14 `grpc_dropped`: a version 3 report answered `400`, posted again without its gRPC parts) |
   | `mimic_discovery_outbound_dropped_total` | counter (F8), outbound parts dropped by the inbound-only fallback after an attempt with an unknown outcome (§7.2) | — |
   | `mimic_discovery_last_push_timestamp_seconds` | gauge (F5), time of the last acknowledged push, 0 before | — |
-  | `mimic_egress_pulls_total` | counter (F9, sidecar), egress pull attempts (§7.7) | `result` (`ok`, `not_modified`, `too_large`, `invalid`, `unsupported`, `error`) |
+  | `mimic_egress_pulls_total` | counter (F9, sidecar), egress pull attempts (§7.7) | `result` (`ok`, `not_modified`, `too_large`, `invalid`, `unsupported`, `error`, from #609 `emptied`: a `200` in mock that empties a non-empty snapshot) |
   | `mimic_egress_endpoints` | gauge (F9, sidecar), endpoints in the egress snapshot | — |
   | `mimic_egress_bytes` | gauge (F9, sidecar), size of the snapshot's body as received, 0 without one | — |
   | `mimic_egress_last_pull_timestamp_seconds` | gauge (F9, sidecar), time of the last `200` or `304` pull, 0 before | — |
+  | `mimic_mock_set_info` | gauge (#610, sidecar), `1` for the active snapshot's unquoted `ETag`; the sidecar removes the previous series on change (at most one series per pod; absent before a valid `ETag`) | `etag` |
   | `mimic_mock_mode` | gauge (F10, sidecar), 1 in mock, 0 in `discovery` and `none` (§8) | — |
   | `mimic_mode` | gauge (M0, sidecar), 1 for the mode the sidecar is in, 0 for the other two; the three series exist from the start (§3) | `mode` (`none`, `discovery`, `mock`) |
   | `mimic_mock_requests_total` | counter (F10), outbound requests answered by the mock (§8) | `result` (`exact`, `endpoint`, `fallback`, `miss`) |
-  | `mimic_mock_miss_total` | counter (F10), misses answered `599` | `reason` (`authority`, `endpoint`, `connect`, `upgrade`, `overload`) |
+  | `mimic_mock_miss_total` | counter (F10), misses answered `599` | `reason` (`authority`, `endpoint`, `connect`, `upgrade`, `overload`, from #607 `no_match`: a request without an `exact` sample in `strict`, §8 "Match policy") |
   | `mimic_mock_pending` | gauge (F10), mocked requests pending (§8 "Bounds") | — |
-  | `mimic_mock_connections_total` | counter (F10), outbound connections whose kind was decided in mock | `decision` (`mocked`, `tunnel`: non-HTTP relayed, `passthrough`, `closed`) |
+  | `mimic_mock_connections_total` | counter (F10), outbound connections whose kind was decided in mock | `decision` (`mocked`, `tunnel`: non-HTTP relayed, `passthrough`: mesh-routed or not, #549, `closed`) |
+  | `mimic_mock_relayed_total` | counter (#608, sidecar), relayed connections in mock (§8 "Relayed connections"); a series is created by its first count | `port` (the destination port, at most 32 values per process, then `other`) |
   | `mimic_load_inbound_total` | counter (F11, sidecar), inbound requests carrying `mimic-load-run` (§7.8) | `result` (`forwarded`, `refused_mode`, `refused_workload`, `refused_ticket`, from #454 `refused_admission`) |
   | `mimic_mesh_view_pulls_total` | counter (M1, sidecar), mesh view requests (§7.9) | `result` (`ok`, `not_modified`, `older`, `invalid`, `error`) |
   | `mimic_mesh_view_age_seconds` | gauge (M1, sidecar), seconds since the last `200` or `304` of the mesh view, 0 without a view | — |
@@ -4288,13 +5009,18 @@ random numbers it hands to the draw.
   | `mimic_store_write_duration_seconds` | histogram, one write from read to script result; buckets 0.005 … 10 as `mimic_http_request_duration_seconds` | — |
   | `mimic_store_report_bytes` | histogram, size of each report written; buckets 4Ki, 16Ki, 64Ki, 256Ki, 1Mi, 4Mi, 16Mi, 64Mi | — |
   | `mimic_store_pushes_total` | counter, pushes by outcome | `result` (`applied`, `duplicate`) |
+  | `mimic_store_sessions_total` | counter, discovery push sessions closed or expired | `end` (`final`, `expired`) |
   | `mimic_store_refused_total` | counter, growth refused by the bounded merge | `kind` (`endpoint`, `sample`, from F8 `authority`), `reason` (`endpoint_limit`, `budget`, from F8 `authority_limit`) |
   | `mimic_store_evicted_total` | counter, stored endpoints and samples displaced by the bounded merge (§7.3) | `kind` (`endpoint`, `sample`, from F8 `authority`) |
   | `mimic_store_expired_total` | counter, endpoints and samples dropped by retention | `kind` |
   | `mimic_status_updates_total` | counter, `MimicWorkload` status applies | `result` (`ok`, `error`) |
+  | `mimic_valkey_up` | gauge (#635), 1 when the last `PING` of the controller to Valkey (the primary, with `valkey.ha.enabled`) got an answer within 2 s and, with Sentinels, `ROLE` says `master`, else 0; 0 before the first `PING` (FND-06, HA-02) | — |
+  | `mimic_status_pods_without_sidecar` | gauge (#635, #606), at the last status pass: the sum over the deployments that a `MimicWorkload` names of `readyReplicas` minus `pods` minus `otherPods` (§7.4 "Mode applied"), each term at least 0; 0 before the first pass (HA-10) | — |
+  | `mimic_status_deployment_reads_total` | counter (#606), reads of `deployments/status` by the status pass (§7.4 "Mode applied") | `result` (`ok`, `not_found`, `error`; `error` includes a read that stops after 10 s) |
 | `mimic_ui_requests_total` | counter (F6), answers of the UI listener (§7.5) | `route` (route pattern or `other`), `code` |
 | `mimic_ui_skipped_total` | counter, `/v1/workloads` entries left out of the list (§7.5) | `reason` (`meta-unreadable`: the `:meta` of the deployment does not parse; also logged) |
 | `mimic_ui_render_duration_seconds` | histogram (F6), parse and render of a stored report for `endpoints`, `openapi` and a document; buckets as `mimic_store_write_duration_seconds` | `route` |
+| `mimic_asset_transfers_total` | counter (#709), answers of the export (`GET` and `HEAD`) and import routes of §7.5, except the `400` for a bad name or digest. `result` is the WARN `reason` of §7.5, except `ok`, `exists`, `host`, `method` and `error` | `direction` (`export`, `import`), `result`: `ok`, `exists`, `host` (the `403` of the `Host` check: `export` for `GET` and `HEAD`, else `import`), `method` (`405`), `error` (the `500` of the import), and one value for each other refusal of §7.5 (`not_found`, `unreadable`, `redaction`, `csrf`, `media_type`, `import_disabled`, `not_synced`, `workload`, `too_large`, `busy`, `timeout`, `invalid`, `digest`, `limit`, `memory`, `unavailable`) |
 | `mimic_sidecar_api_egress_builds_total` | counter (F9, controller; the sidecar's pull metrics are `mimic_egress_*`), egress projections built (§7.7); `too_large` also counts a pull refused `507` before its build | `result` (`ok`, `too_large`, `unreadable`, `error`) |
 | `mimic_sidecar_api_egress_build_duration_seconds` | histogram (F9, controller), read, check, projection and serialisation of one build; buckets as `mimic_store_write_duration_seconds` | — |
 | `mimic_sidecar_api_egress_cache_bytes` | gauge (F9, controller), bytes of `MIMIC_SIDECAR_API_EGRESS_BUDGET` held by projections, cached or being sent (a build refused by this budget is still counted `ok` in `mimic_sidecar_api_egress_builds_total`) | — |
@@ -4330,7 +5056,7 @@ random numbers it hands to the draw.
   | `process_open_fds` | same | gauge, "Number of open file descriptors" | — |
   | `process_max_fds` | same | gauge, "Maximum number of open file descriptors" (the soft `RLIMIT_NOFILE`; `+Inf` when it is unlimited, the series stays present) | — |
   | `process_start_time_seconds` | same | gauge, "Start time of the process since unix epoch in seconds" | — |
-  | `mimic_webhook_admissions_total` | controller (F1, INJ-09) | counter, "Pod admissions by result and reason" | `result` (`injected`, `skipped`, `error`), `reason`: with `injected` `ok`; with `skipped` the skip reasons of §7.1 (`host-network`, `unsupported-owner`, `port-conflict`, `uid-conflict`, `name-conflict`) and the untouched ones (`excluded-namespace`, `pod-disabled`, `not-selected`, `already-injected`); with `error` `too-large`, `unreadable`, `malformed`, `cache-not-synced`, `seed-not-loaded`, `ca-not-loaded`, `root`, `patch` |
+  | `mimic_webhook_admissions_total` | controller (F1, INJ-09) | counter, "Pod admissions by result and reason" | `result` (`injected`, `skipped`, `error`, from #635 `fallback`), `reason`: with `injected` `ok`; with `skipped` the skip reasons of §7.1 (`host-network`, `unsupported-owner`, `port-conflict`, `uid-conflict`, `name-conflict`) and the untouched ones (`excluded-namespace`, `pod-disabled`, `not-selected`, `already-injected`); with `error` `too-large`, `unreadable`, `malformed`; with `fallback` (§7.1 "Fallback", HA-04) `cache-not-synced`, `seed-not-loaded`, `ca-not-loaded`, `root`, `patch` (they were `error` before #635) |
   | `mimic_webhook_certificate_expiry_timestamp_seconds` | controller (F1, INJ-11) | gauge, "Expiry of the webhook serving certificate, in seconds since the Unix epoch": `notAfter` of the loaded serving certificate, 0 before one is loaded | — |
   | `mimic_webhook_admission_duration_seconds` | controller | histogram, "Time to answer one admission request": from the request head read on `/inject/*` to the response handed to the HTTP codec (body read, decision, patch), for every answered request, `4xx` included; the TLS handshake is not included; buckets 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10 | — |
   | `mimic_store_deployments` | controller | gauge, "Deployments with data in the store at the last status pass": members of `mimic:v1:workloads` (all namespaces) counted by each status pass (§7.4), 0 before the first | — |
@@ -4635,8 +5361,10 @@ The restarts come from `process_start_time_seconds`, so no kube-state-metrics se
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `MIMIC_VALKEY_URL` | required | `redis://host:port[/db]`, without credentials. |
-| `MIMIC_VALKEY_PASSWORD` | empty | Valkey password (from a Secret). |
+| `MIMIC_VALKEY_URL` | required, unless `MIMIC_VALKEY_SENTINELS` is set | `redis://host:port[/db]`, without credentials. If both variables are set, or neither, the process exits 2 (#635, HA-11). |
+| `MIMIC_VALKEY_SENTINELS` | absent | (#635) Sentinels of a Valkey with high availability (§7.3): 1 to 8 `host:port` entries, separated by commas, no credentials. The controller reads the primary from them. The chart sets it with `valkey.ha.enabled`. |
+| `MIMIC_VALKEY_SENTINEL_MASTER` | `mimic` | (#635) Master name that the Sentinels monitor: 1 to 64 characters of `a-z`, `A-Z`, `0-9`, `.`, `_`, `-`. An empty value is the default. Read only with `MIMIC_VALKEY_SENTINELS`. |
+| `MIMIC_VALKEY_PASSWORD` | empty | Valkey password (from a Secret). From #635 the controller also sends it to the Sentinels. |
 | `MIMIC_NAMESPACE` | required | Controller namespace (downward API). |
 | `MIMIC_WEBHOOK_ADDR` | `0.0.0.0:8443` | Webhook HTTPS listener. |
 | `MIMIC_WEBHOOK_SERVICE` | required | Service name of the webhook (certificate SAN). |
@@ -4646,7 +5374,8 @@ The restarts come from `process_start_time_seconds`, so no kube-state-metrics se
 | `MIMIC_WEBHOOK_CONFIGURATION` | required | Name of the `MutatingWebhookConfiguration` whose `caBundle` the controller maintains. |
 | `MIMIC_INJECT_SIDECAR_IMAGE` | required | Image of `mimic-sidecar` in injected pods (digest recommended); the shared `mimic` image, so the injected container sets `command: [/usr/local/bin/mimic-sidecar]`. |
 | `MIMIC_INJECT_INIT_IMAGE` | required | Image of `mimic-init` in injected pods. |
-| `MIMIC_INJECT_SIDECAR_RESOURCES` | `{"requests":{"cpu":"50m","memory":"64Mi"},"limits":{"memory":"128Mi"}}` | Sidecar `resources`, JSON. |
+| `MIMIC_INJECT_SIDECAR_RESOURCES` | `{"requests":{"cpu":"50m","memory":"64Mi"},"limits":{"memory":"128Mi"}}` | Sidecar `resources`, JSON. The `sizeLimit` of the `mimic-trust` volume is fixed at `32Mi`: no variable sets it. The webhook does not set `MIMIC_EGRESS_MAX_BYTES`, so injected pods use the `4Mi` default (§11.1). |
+| `MIMIC_INJECT_INIT_RESOURCES` | `{"requests":{"cpu":"10m","memory":"16Mi"},"limits":{"cpu":"100m","memory":"32Mi"}}` | `mimic-init` `resources`, JSON. `mimic-init` runs for tens of milliseconds and `iptables-restore` peaks near 12 MiB, so the limits leave about 2.5 times headroom. A value that is not JSON for `resources`, a quantity that is not valid, or a request above its limit makes the controller exit `2` (INJ-26). |
 | `MIMIC_INJECT_SIDECAR_LOG` | `info` | `MIMIC_LOG` given to injected sidecars. |
 | `MIMIC_TLS_CA_SECRET` | required | Secret of the controller's namespace holding the TLS seed (§5). |
 | `MIMIC_SIDECAR_API_ADDR` | `0.0.0.0:8444` | Sidecar API HTTPS listener (§7.2); its port is also the one given to sidecars in `MIMIC_CONTROLLER_URL`. |
@@ -4655,14 +5384,17 @@ The restarts come from `process_start_time_seconds`, so no kube-state-metrics se
 | `MIMIC_SIDECAR_API_BODY_BUDGET` | `32Mi` | Push bodies being read at once, in bytes (same syntax; at least `MIMIC_SIDECAR_API_MAX_REPORT`, at most 4Gi); from F9 egress builds hold a share too (§7.7). |
 | `MIMIC_SIDECAR_API_MAX_EGRESS` | `4Mi` | (F9) Largest egress set answered (§7.7; same syntax, 64Ki–1Gi); a larger one gets `507`. Keep it at most the sidecars' `MIMIC_EGRESS_MAX_BYTES`. |
 | `MIMIC_SIDECAR_API_EGRESS_BUDGET` | `32Mi` | (F9) Bytes of egress sets cached or being sent at once per replica (§7.7; same syntax, at least `MIMIC_SIDECAR_API_MAX_EGRESS`, at most 4Gi). |
-| `MIMIC_STORE_TTL` | `30d` | Retention of a deployment's data after its last push, and of endpoints and samples after they were last seen (§7.3); 10s–365d. |
+| `MIMIC_STORE_TTL` | `30d` | Retention of a deployment's data after its last push, and of endpoints and samples after they were last seen (§7.3); 10s–365d, and at least three times `MIMIC_STATUS_INTERVAL` (#611): else the controller exits with code 2 (§11.1). From #609, in mock, outbound data does not expire for its age, and an egress answer that carries `mock` refreshes the data keys and the index entries of a deployment that is in the index (§7.3, §7.7). |
 | `MIMIC_STORE_MAX_ENDPOINTS` | `512` | Endpoints per direction and deployment in the store, 1–10000. |
 | `MIMIC_STORE_MAX_PUSH_ENDPOINTS` | `256` | Endpoints per direction in one pushed report (§7.2), 1–10000, at most `MIMIC_STORE_MAX_ENDPOINTS`. |
 | `MIMIC_STORE_MAX_AUTHORITIES` | `128` | (F8) Outbound scopes (authorities) per deployment in the store and in one push (§7.3), 1–10000. |
 | `MIMIC_STORE_MAX_LITERALS` | `32` | Literal limit of the store's templating (§6), 2–1000. |
 | `MIMIC_STORE_SAMPLE_BUDGET` | `4Mi` | Sample bytes per deployment in the store (1Mi–1Gi). |
 | `MIMIC_STORE_MAX_DEPLOYMENTS` | `50` | Deployments with data per namespace (§7.3), 1–100000. |
-| `MIMIC_STATUS_INTERVAL` | `30s` | Period of the `MimicWorkload` status update (§7.4), 1s–1h. |
+| `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` | `8` | (#611) Live pinned mock assets per deployment (§7.3, §7.5), 1–64. |
+| `MIMIC_ENVIRONMENT` | absent | (#709) Name of the environment of this controller, for example `prod`: a DNS-1123 label, 1–63 characters. The export route writes it in the `source` of an asset file (§7.5). It changes no other behaviour. The chart sets it from the value `environment` (default `""`: absent). |
+| `MIMIC_ASSET_IMPORT` | `false` | (#709) `true` or `false`. `true` opens the import route `PUT /v1/workloads/<ns>/<dep>/assets/<sha256>` (§7.5) for deployments whose `MimicWorkload`s set `spec.mock.assetImport: true` (§7). The chart sets it from the value `assets.import.enabled` (default `false`). `values-production.yaml` sets `assets.import.enabled: false`. It needs no RBAC rule. Keep it `false` in production. |
+| `MIMIC_STATUS_INTERVAL` | `30s` | Period of the `MimicWorkload` status update (§7.4), 1s–1h, and at most a third of `MIMIC_STORE_TTL` (#611): else the controller exits with code 2 (§11.1). |
 | `MIMIC_STATUS_POD_WINDOW` | `5m` | A pod counts in `status.discovery.pods` while its last push is this recent, 1s–24h. |
 | `MIMIC_MESH_MAX_SERVICES` | `1024` | (M1) Services in one mesh view (§7.9), 1–100000; the rest is left out. Read by the controller (#441); `mesh::view` enforces it. |
 | `MIMIC_MESH_MAX_ENDPOINTS` | `10000` | (M1) Endpoints in one mesh view, 1–1000000. |
@@ -4726,11 +5458,12 @@ Set by the webhook; the defaults are the values it sets.
 | `MIMIC_DISCOVERY_PUSH_INTERVAL` | `30s` | Period of the discovery push (§6, §7.2), 1s–1h. Not set by the webhook. |
 | `MIMIC_DISCOVERY_REDACT_NAMES` | empty | Extra names redacted by name (§6), comma-separated, at most 64, each 1–64 characters of `a-z0-9-_` (compared like the built-in names); the webhook sets the sorted, deduplicated union, lower-cased, of `spec.discovery.redact` of every `MimicWorkload` naming the deployment. |
 | `MIMIC_EGRESS_PULL_INTERVAL` | `60s` | (F9) Period of the egress pull (§7.7), 1s–1h. Not set by the webhook. |
-| `MIMIC_EGRESS_MAX_BYTES` | `4Mi` | (F9) Largest egress set read from the controller (§7.7; `<n>`, `<n>Ki`, `<n>Mi`, `<n>Gi`; 64Ki–1Gi). Not set by the webhook. Sized so that the pull peak and the discovery worst case fit the 128 Mi sidecar limit (PUL-18): raising it needs a larger `MIMIC_INJECT_SIDECAR_RESOURCES` memory limit. |
+| `MIMIC_EGRESS_MAX_BYTES` | `4Mi` | (F9) Largest egress set read from the controller (§7.7; `<n>`, `<n>Ki`, `<n>Mi`, `<n>Gi`; 64Ki–1Gi). Not set by the webhook. Sized so that the pull peak and the discovery worst case fit the 128 Mi sidecar limit (PUL-18): raising it needs a larger `MIMIC_INJECT_SIDECAR_RESOURCES` memory limit. The webhook sets the `32Mi` `sizeLimit` of the `mimic-trust` volume. A cap of `16Mi` or more can fill it, and the kubelet then evicts the pod (§11.1, #612). |
 | `MIMIC_MODE` | `discovery` | (F10) Mode until the first pull answer (§3, §8): `none` (M0), `discovery` or `mock`. The webhook always sets it to the effective mode at admission (§7), `none` for a deployment without a `MimicWorkload`; the sidecar's own default when it is unset stays `discovery`. |
 | `MIMIC_MOCK_LATENCY_FACTOR` | `1` | (F10) Latency factor until the first pull answer (§8), a decimal 0–100 with at most 2 fractional digits. Set by the webhook when the effective factor is not 1. |
 | `MIMIC_MOCK_MAX_PENDING` | `1024` | (F10) Mocked requests pending at once (§8 "Bounds"), 1–65536; more are answered `599` (`overload`). Not set by the webhook. Sized with the 128 Mi sidecar limit (MCK-18): raising it needs a larger `MIMIC_INJECT_SIDECAR_RESOURCES` memory limit. |
 | `MIMIC_MOCK_PASSTHROUGH` | empty | (F10) Destinations handled as in discovery while in mock (§8), comma-separated, the `MIMIC_TLS_EXCLUDE` grammar; an invalid entry or more than 256 exits with code 2. The webhook sets the union of `spec.mock.passthrough` (§7), absent when empty. |
+| `MIMIC_MOCK_TCP` | `relay` | (#608) TCP policy until the first pull answer in mock (§8 "Opaque TCP in mock"): `relay` or `refuse`. Another value exits with code 2. The webhook sets it to `refuse` when the effective policy is `refuse` (§7), and leaves it absent for `relay`. |
 | `MIMIC_MESH` | `off` | (M1) `on` or `off` (anything else exits 2). `off`: no mesh view is pulled, nothing is classified (§7.9), no `x-mimic-*` field is removed and no admission contract applies (§4.1). The webhook always sets it from the controller's own `MIMIC_MESH` (default `on`, §10.2); the sidecar's own default when it is unset stays `off`, as before M1 (a pod injected before M1 pulls nothing). |
 | `MIMIC_MESH_STALE_AFTER` | `60s` | (M1) Age of the view after which it is stale (§7.9), 1s–1h. Set by the webhook. |
 | `MIMIC_MESH_STARTUP_WAIT` | `2s` | (M1) Wait for the first view before `/readyz` answers `200` (§7.9), 0s–1m. Set by the webhook. |
@@ -4793,7 +5526,7 @@ so the default render is the one of §12.13 (MON-01).
 | Value | Default | Meaning |
 |---|---|---|
 | `valkey.metrics.enabled` | `false` | The Redis exporter as a container of the Valkey pod, with the Secret `<release>-valkey-exporter` (its password, kept on upgrade; or `valkey.metrics.existingSecret`), and the init container `valkey-acl` builds the ACL file at each pod start (§10.7). Enabling restarts Valkey once; with `valkey.persistence.enabled: false` the store is lost on that restart. |
-| `valkey.metrics.image` | `docker.io/oliver006/redis_exporter:v1.95.0@sha256:afb2…` | Pinned by digest in `images/Dockerfile` (stage `redis-exporter`, checked by `scripts/check-pins.sh`). Released 2026-10-21, outside the 14-day cooldown. |
+| `valkey.metrics.image` | `docker.io/oliver006/redis_exporter:v1.99.0@sha256:2c0c…` | Pinned by digest in `images/Dockerfile` (stage `redis-exporter`, checked by `scripts/check-pins.sh`). Released 2026-11-24, outside the 14-day cooldown. |
 | `valkey.metrics.resources` | requests 10m CPU and 16Mi memory, limit 32Mi memory | Resources of the exporter container. |
 | `valkey.metrics.existingSecret` | `""` | Secret holding the exporter's password under the key `password`, for GitOps users (#399). Set: the chart renders no `<release>-valkey-exporter` Secret, and the exporter and the init container `valkey-acl` read this one. Empty: the chart's own Secret, kept by `lookup` (below). |
 | `metrics.podMonitor.enabled` | `false` | Prometheus Operator PodMonitors, the admin port by its name `mimic-admin` (15100): `<release>-sidecar` (job `mimic-sidecar`) of the injected pods, selected by `mimic.platform.io/deployment` Exists, with the target labels `namespace`, `pod` and `deployment`; `<release>-load` (job `mimic-load`) of the generator pods, selected by `mimic.platform.io/load-test` Exists, with the target label `load_test`; and, when `valkey.metrics.enabled`, `<release>-valkey` (job `mimic-valkey`, port `metrics`, 9121) of the Valkey pods in the release namespace. Needs the `monitoring.coreos.com` CRDs at install; the bundled Prometheus of #379 does not read it. No NetworkPolicy is added for the sidecar port (§11.1). |
@@ -4846,15 +5579,16 @@ storage and ingress are out of scope; the dashboards are those of §9.1, shipped
 | Value | Default | Meaning |
 |---|---|---|
 | `monitoring.prometheus.enabled` | `false` | Renders `<release>-prometheus`: a Deployment (1 replica, `Recreate`), a Service `ClusterIP` on 9090 only, a ConfigMap `prometheus.yml`, a ServiceAccount, its RBAC (below) and, with `networkPolicy.enabled`, a NetworkPolicy (§11). |
-| `monitoring.prometheus.image` | `quay.io/prometheus/prometheus:v3.15.1@sha256:fa33…` | Pinned by digest in `images/Dockerfile` (stage `prometheus`, checked by `scripts/check-pins.sh`). Built 2026-10-21, outside the 14-day cooldown. |
+| `monitoring.prometheus.image` | `quay.io/prometheus/prometheus:v3.16.0@sha256:9332…` | Pinned by digest in `images/Dockerfile` (stage `prometheus`, checked by `scripts/check-pins.sh`). Built 2026-11-05, outside the 14-day cooldown. |
 | `monitoring.prometheus.retention` | `24h` | `--storage.tsdb.retention.time`. |
 | `monitoring.prometheus.retentionSize` | `800MB` | `--storage.tsdb.retention.size`, below the emptyDir limit so that the kubelet never evicts the pod for its data. |
 | `monitoring.prometheus.storageSizeLimit` | `1Gi` | `sizeLimit` of the `emptyDir` that holds the TSDB. There is no persistent volume: the data are lost when the pod restarts. |
 | `monitoring.prometheus.resources` | requests 100m CPU and 256Mi memory, limit 512Mi memory | Resources of the Prometheus container. |
 | `monitoring.prometheus.namespaces` | `[]` | Namespaces of the sidecar and load jobs. Empty: every namespace, through a ClusterRole. A list: those namespaces and the release namespace, through a Role and a RoleBinding in each (each namespace must exist at install). |
+| `monitoring.prometheus.queryFrom` | `[]` | NetworkPolicy `from` peers admitted to TCP 9090 of the bundled Prometheus besides the Grafana pods, rendered only with `networkPolicy.enabled`: for example the KEDA operator of the autoscaling example (below, #455), `{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: keda}}, podSelector: {matchLabels: {app: keda-operator}}}`. Each peer reads every series (§11.1). Empty: no rule is added, and the policy is that of MON-20. |
 | `monitoring.grafana.enabled` | `false` | Renders `<release>-grafana`: a Deployment (1 replica, `Recreate`) with the containers `grafana` and `dashboards` (the k8s-sidecar), a Service `ClusterIP` on 3000 only, the ConfigMaps `<release>-grafana` (`grafana.ini`) and `<release>-grafana-provisioning` (the datasource and the dashboards provider), the Secret `<release>-grafana-admin`, a ServiceAccount, the Role and RoleBinding `<release>-grafana-dashboards` and, with `networkPolicy.enabled`, a NetworkPolicy (§11). Grafana can be enabled without the bundled Prometheus (see `datasourceUrl`). |
-| `monitoring.grafana.image` | `docker.io/grafana/grafana:13.2.4-distroless@sha256:ae3d…` | Pinned by digest in `images/Dockerfile` (stage `grafana`, checked by `scripts/check-pins.sh`). Built 2026-10-12, outside the 14-day cooldown. |
-| `monitoring.grafana.sidecarImage` | `quay.io/kiwigrid/k8s-sidecar:2.14.1@sha256:092d…` | The dashboard sidecar. Pinned by digest in `images/Dockerfile` (stage `k8s-sidecar`, checked by `scripts/check-pins.sh`). Built 2026-10-08. |
+| `monitoring.grafana.image` | `docker.io/grafana/grafana:13.3.1-distroless@sha256:54e2…` | Pinned by digest in `images/Dockerfile` (stage `grafana`, checked by `scripts/check-pins.sh`). Built 2026-11-10, outside the 14-day cooldown. |
+| `monitoring.grafana.sidecarImage` | `quay.io/kiwigrid/k8s-sidecar:2.14.3@sha256:52d3…` | The dashboard sidecar. Pinned by digest in `images/Dockerfile` (stage `k8s-sidecar`, checked by `scripts/check-pins.sh`). Built 2026-11-02. |
 | `monitoring.grafana.datasourceUrl` | `""` | URL of the provisioned Prometheus datasource. Empty: `http://<release>-prometheus:9090`, the bundled Prometheus, also when it is off. An external datasource needs `datasourceEgress` as well, with `networkPolicy.enabled`. |
 | `monitoring.grafana.datasourceEgress` | `[]` | NetworkPolicy egress rules appended to the Grafana NetworkPolicy, rendered only when `datasourceUrl` is set. Required for an external datasource with `networkPolicy.enabled`: the bundled policy admits only the bundled Prometheus, the DNS and the API server, so without a rule the datasource is unreachable. Each entry is a NetworkPolicy egress rule (`to`, `ports`), for example `{to: [{ipBlock: {cidr: 10.20.0.0/16}}], ports: [{port: 9090, protocol: TCP}]}`. Nothing is added when empty. |
 | `monitoring.grafana.resources` | requests 50m CPU and 192Mi memory, limit 384Mi memory (about 180 MiB measured with the plugins of §10.7) | Resources of the `grafana` container. |
@@ -4863,7 +5597,9 @@ storage and ingress are out of scope; the dashboards are those of §9.1, shipped
 
 Prometheus runs with exactly the arguments `--config.file=/etc/prometheus/prometheus.yml`,
 `--storage.tsdb.path=/prometheus`, `--storage.tsdb.retention.time=<retention>`,
-`--storage.tsdb.retention.size=<retentionSize>`, `--web.listen-address=:9090` and `--log.format=json`:
+`--storage.tsdb.retention.size=<retentionSize>`, `--web.listen-address=:9090`, `--log.format=json`,
+`--query.timeout=15s`, `--query.max-samples=5000000` and `--query.max-concurrency=4` (fixed, #563: since
+#455 its queries can come from any `ScaledObject` author through KEDA, §11.1):
 no `--web.enable-admin-api`, `--web.enable-lifecycle`, `--web.enable-remote-write-receiver` or
 `--web.enable-otlp-receiver`. A change of `prometheus.yml` rolls the pod through a checksum annotation,
 since there is no reload endpoint. Its security context: `runAsUser` and `runAsGroup` 65534 (the image
@@ -4901,7 +5637,7 @@ The Grafana Deployment:
   `security.admin_password = $__file{/etc/grafana-admin/admin-password}`. The user is `admin`
   (`security.admin_user`). The password is never a value, an argument, an env value or a log field, and
   the `grafana` container has no env at all. The env form `GF_SECURITY_ADMIN_PASSWORD__FILE` is not used:
-  Grafana 13.2.4 logs it as an override, but the default admin is created with `admin` as password, so
+  Grafana 13.2.4 (checked again on 13.3.1) logs it as an override, but the default admin is created with `admin` as password, so
   every login with the Secret answers `401 password-auth.invalid` (reproduced with the pinned image).
 - `grafana.ini`: `analytics.reporting_enabled = false`, `analytics.check_for_updates = false`,
   `analytics.check_for_plugin_updates = false`, `news.news_feed_enabled = false`,
@@ -4961,7 +5697,72 @@ Default off, because a dashboard is useless without a Grafana that reads the rel
 render stays the golden file of MON-01, and a production Grafana that watches every namespace would otherwise
 receive them unasked; on with the bundled Grafana, because that is its only purpose.
 
+#### Autoscaling on the admission contract (#455)
+
+KEDA (maintainer decision on #455) scales a Deployment on `mimic_admission_utilization` (§4.1
+"Signals", §9). A `ScaledObject` holds one Prometheus trigger, and KEDA creates and owns the
+`autoscaling/v2` HPA, which reads the value as an `External` metric through KEDA's
+`v1beta1.external.metrics.k8s.io`. Mimic installs neither KEDA nor a `ScaledObject`:
+- the chart renders no KEDA object and has no `autoscaling.*` value;
+- the controller gains no RBAC;
+- the only chart change is `monitoring.prometheus.queryFrom` (above).
+
+Mimic ships reviewed example files in `deploy/autoscaling/`, outside the chart, so the published
+chart is unchanged. KEDA v2.21 supports Kubernetes 1.34 to 1.36, so the example needs 1.34 or
+later, above mimic's floor of 1.33 (INJ-17).
+
+| File | Content |
+|---|---|
+| `keda-values.yaml` | Values of the chart `keda` 2.21.1 of `https://kedacore.github.io/charts` (no OCI artefact), pinned by version and by the SHA-256 of its archive, `76b45621e48e18c9872cdc0c46295e4cbac1236fd379d06bca38ef91d8fb883e`. The file header and the wiki give the commands that check the archive before installing it. The three images are pinned by tag and digest: `ghcr.io/kedacore/keda:2.21.1@sha256:d09d92c0a310e3057a3c54df387b99abf2bf31352218dbe1adcb00e807886488`, `ghcr.io/kedacore/keda-metrics-apiserver:2.21.1@sha256:747e376b3e80dc4f72bf4f7043f47cc4cdb56f34b1aed9531789f474996e1c84` and `ghcr.io/kedacore/keda-admission-webhooks:2.21.1@sha256:5f4b0b0f7831b9f53738be85e99449a1747a5effa970305fe602455ab0f4fcd3`. Each is a stage of `images/Dockerfile` (`keda`, `keda-metrics-apiserver`, `keda-admission-webhooks`), kept equal by `scripts/check-pins.sh`, so that Dependabot proposes their bumps. It also sets: <ul><li>`permissions.operator.restrict.secret: true` and `permissions.metricServer.restrict.secret: true`: Secrets are read in KEDA's own namespace only.</li><li>`rbac.enabledCustomScaledRefKinds: false`: no `get` on `*/*` and no `*/scale`. Deployments and StatefulSets stay scalable.</li><li>`networkPolicy: {enabled: true, flavor: kubernetes}`: KEDA's own policies, plus `networkPolicy.kubernetes.{operator,metricsServer,webhooks}.extraEgressRules` admitting TCP 443 and 6443 to any destination: the API server is not a pod, so KEDA's pod-only egress would cut the operator from it (it then crash-loops and never creates `kedaorg-certs`). As with mimic's `networkPolicy.apiServerCIDR` empty, a comment shows how to narrow it to the API server's address (§11.1).</li></ul>`rbac.aggregateToDefaultRoles` keeps its default `false`, as do the chart's security contexts (non-root, read-only root, no privilege escalation, `drop: [ALL]`, `RuntimeDefault`) and resources. |
+| `scaledobject.yaml` | One `ScaledObject` `cart` of the Deployment `cart` in namespace `shop`: `minReplicaCount: 1`, `maxReplicaCount: 4`, no `fallback`, no `idleReplicaCount`. One trigger `prometheus` with `serverAddress: http://mimic-prometheus.mimic-system.svc:9090` (the bundled Prometheus of release `mimic`), `query: sum(mimic_admission_utilization{job="mimic-sidecar",namespace="shop",deployment="cart"})`, `threshold: "0.7"` (70 % of the contract), `metricType: AverageValue` and `ignoreNullValues: "false"`. |
+| `scaledobject-external.yaml` | The variant for an external Prometheus. A `ClusterTriggerAuthentication` `mimic-prometheus` takes `bearerToken` and `ca` from the keys `token` and `ca.crt` of a Secret `mimic-prometheus-auth` in KEDA's namespace (`secretTargetRef`). The same `ScaledObject` adds `authModes: bearer`, an `https://` placeholder `serverAddress` and `authenticationRef: {name: mimic-prometheus, kind: ClusterTriggerAuthentication}`. A namespaced `TriggerAuthentication` is not used: its Secret would sit in the app's namespace, which the restricted operator cannot read. The token is never a value of the file, a `customHeaders` entry or an argument. It is applied together with `keda-auth-policy.yaml`, which binds the credential to that address (#562). |
+| `keda-auth-policy.yaml` | A `ValidatingAdmissionPolicy` `mimic-prometheus-address` and its `ValidatingAdmissionPolicyBinding` `mimic-prometheus-address` (`admissionregistration.k8s.io/v1`, GA since Kubernetes 1.30, below KEDA's 1.34 floor), #562. It matches `CREATE` and `UPDATE` of `scaledobjects` and `scaledjobs` in `keda.sh` (every version), with `failurePolicy: Fail`. Its one variable `address` is the literal configured address, the same placeholder as the `serverAddress` of `scaledobject-external.yaml` (`https://prometheus.example.com:9090`), edited together with it. A trigger *uses the credential* when its `authenticationRef.name` is `mimic-prometheus` and its `authenticationRef.kind`, compared case-insensitively, is `ClusterTriggerAuthentication`. Each such trigger must: <ul><li>be `type: prometheus`;</li><li>have `metadata.serverAddress` exactly equal to `address`;</li><li>have no `metadata.unsafeSsl` other than `"false"`;</li><li>have no metadata key ending in `FromEnv` (KEDA's indirection through the target's environment).</li></ul>Otherwise the request is refused with a message that names `mimic-prometheus` and the configured address, never the Secret. A trigger that does not use the credential is not checked. The binding has `validationActions: [Deny]`, no parameters and no namespace selector. |
+| `keda-scaledobject-editor.yaml` | A ClusterRole `keda-scaledobject-editor` with one rule, `keda.sh` `scaledobjects`, verbs `get`, `list`, `watch`, `create`, `update`, `patch` and `delete`, to bind per namespace with a RoleBinding (#565). It grants neither `scaledjobs` nor `triggerauthentications` nor `clustertriggerauthentications` (§11.1). |
+
+- **The query.** It sums the gauge over the Deployment's pods: the `deployment` target label is
+  the one the webhook sets on injected pods, and `job="mimic-sidecar"` is the job of the bundled
+  Prometheus and of the PodMonitor `<release>-sidecar` (§10.7 above). With `AverageValue` the
+  HPA wants `ceil(sum / 0.7)` replicas, which is the same as an average of 0.7 per pod. The
+  `job` matcher keeps out a series of the same name from any other scrape job (an app's own
+  `/metrics`). A Deployment whose name is longer than 63 characters has no label (INJ-03), so
+  it has no series and is never scaled.
+- **No contract.** Without a contract the pods have no series (§4.1), so the query is empty.
+  `ignoreNullValues: "false"` makes that a scaler error, not a 0. KEDA then gives the HPA no
+  metric (its default error behaviour, since there is no `fallback`). The HPA sets
+  `ScalingActive` to `False` with reason `FailedGetExternalMetric` and keeps its replicas:
+  neither up nor down on a false 0. `minReplicaCount` is at least 1, because at 0 replicas
+  there is no sidecar to measure demand. A new pod not yet scraped adds nothing to the sum
+  until its first scrape.
+- **Delay.** The signal reaches the HPA after the 15 s EWMA, one scrape interval
+  (`metrics.podMonitor.interval`, 30 s by default) and the HPA sync period (15 s). KEDA runs the
+  query when the HPA asks for the metric.
+- **Network.** The KEDA operator runs the scalers, so it is the pod that queries Prometheus.
+  With the mimic chart's NetworkPolicy, `monitoring.prometheus.queryFrom` admits it:
+  `{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: keda}}, podSelector:
+  {matchLabels: {app: keda-operator}}}`. KEDA's own policies admit its egress (§11.1).
+- **TLS.** The operator generates the metrics server's certificate and patches its CA into the
+  `APIService` (KEDA's default). The API server therefore verifies it: there is no
+  `insecureSkipTLSVerify`.
+- **One provider.** A cluster can have only one `v1beta1.external.metrics.k8s.io`. A cluster
+  that already runs KEDA uses `scaledobject.yaml` alone, with its own KEDA settings.
+- **The `rate()` variant** (wiki only) uses two triggers in one `ScaledObject`, each with
+  `threshold: "0.7"`:
+  - `sum(rate(mimic_admission_requests_total{job="mimic-sidecar",namespace="shop",deployment="cart",result=~"admitted|overloaded|queue-timeout"}[2m])) / max(mimic_admission_limit{job="mimic-sidecar",namespace="shop",deployment="cart",kind="rps"})`
+  - `sum(rate(mimic_admission_in_flight_seconds_total{job="mimic-sidecar",namespace="shop",deployment="cart"}[2m])) / max(mimic_admission_limit{job="mimic-sidecar",namespace="shop",deployment="cart",kind="concurrency"})`
+
+  The HPA follows the larger replica count. The limit gauge is absent without a contract, so
+  both queries are empty then, and the HPA holds as above. The window is at least four scrape
+  intervals. The variant has no 15 s smoothing of its own.
+- **Image scans** (Trivy, 2026-11-24). The three 2.21.1 images show no finding at any
+  severity (Debian 13.7 distroless base). The 2.21.0 images, outside the cooldown, have 7, 7
+  and 6 HIGH (Go standard library, `golang.org/x/net`, `go-jose`), all fixed in 2.21.1.
+  2.21.1 was published on 2026-11-15 (images) and 2026-11-16 (chart), so the PR that pins it
+  merges on or after **2026-11-30**, when the 14-day cooldown ends.
+
 ## 11. Security baseline
+
+The threat model and the data inventory are in `docs/security/THREAT_MODEL.md` (#613, §12.32).
+That file adds no requirement. Each of its rows refers to criteria of §12 and to items of §11.1.
 
 - Mesh RBAC (M1, with `mesh.enabled`): `get`/`list`/`watch` on `services`, `endpointslices`,
   `mimicconfigs`, `referencegrants` and `deployments` (metadata only asked for) and `patch` on
@@ -4992,7 +5793,11 @@ receive them unasked; on with the bundled Grafana, because that is its only purp
   on its own `MutatingWebhookConfiguration` only (by name, and restricted to `caBundle` by a
   `ValidatingAdmissionPolicy`); `get`/`update` on its webhook Secret and its TLS seed Secret only (by name, in its
   namespace); `create` on `tokenreviews` (sidecar API authentication, §7.2). No access to
-  pods, Deployments or other Secrets. From F11, only with `loadTest.enabled`: `get`/`list`/
+  pods or other Secrets. With `mesh.enabled` (the default), the Mesh RBAC above also reads
+  Deployments in every namespace (§11.1). With any `mesh.enabled` setting, the rule of #606 gives `get` on
+  `deployments/status` (`apps`), cluster-wide, with no `list`, `watch`, `patch` or `update`. The
+  status pass reads the ready replicas with it (§7.4 "Mode applied"). RBAC cannot limit the read
+  to `status`: the answer holds the whole Deployment (§11.1). From F11, only with `loadTest.enabled`: `get`/`list`/
   `watch` on `mimicloadtests` and `patch` on `mimicloadtests/status`; `list`/`watch` on
   `endpointslices` (pod names and addresses, §7.8); `create`/`delete`/`get`/`list`/`watch` on
   `jobs` and, with `loadTest.networkPolicy`, `create`/`delete` on `networkpolicies`, both
@@ -5071,6 +5876,13 @@ receive them unasked; on with the bundled Grafana, because that is its only purp
   `MIMIC_EGRESS_MAX_BYTES`.
 - The sidecar API port is admitted by the controller NetworkPolicy from any source by
   default (injected pods can be in any namespace; `networkPolicy.sidecarApiFrom` narrows it).
+- Resilient injection (#635, §7.1 "Fallback") adds no RBAC rule and no access to pods. The
+  `ValidatingAdmissionPolicy` of INJ-12 still keeps the controller from a change of
+  `failurePolicy` or `timeoutSeconds`. With `valkey.ha.enabled`, the Valkey NetworkPolicy
+  admits ports 6379 and 26379 from the controller pods and from the Valkey pods only (and
+  9121 as §10.7 says). The Sentinels require the Valkey password. The password is never in
+  an argument or a ConfigMap: each container writes its configuration file into an `emptyDir`
+  at start, with mode `0600` (HA-13).
 - Load tests (F11, §7.8) are off unless the chart enables them. Load reaches only the
   addresses of the deployment's ready pods, each verified by its sidecar's `/load` probe
   before each connection, each request is refused by the target sidecar unless it is in mock
@@ -5091,7 +5903,7 @@ receive them unasked; on with the bundled Grafana, because that is its only purp
 - The bundled Prometheus and Grafana (#379, §10.7) are off unless the chart enables them, for a
   demo or a dev cluster. Prometheus may `list` and `watch` pods only, has no admin, lifecycle,
   remote-write or OTLP endpoint, and its NetworkPolicy admits 9090 from the Grafana pods of the
-  release only (none when Grafana is off) and lets it out to 15100 in its namespaces, 8081 of the
+  release and the peers of `monitoring.prometheus.queryFrom` only (none when both are absent) and lets it out to 15100 in its namespaces, 8081 of the
   controller pods, 9121 of the Valkey pods (with `valkey.metrics.enabled`) and the API server, and
   nowhere else (no DNS: it scrapes pod IPs). Grafana may read the ConfigMaps of the release
   namespace only, never a Secret; its admin password is in a generated Secret; anonymous access,
@@ -5129,13 +5941,29 @@ receive them unasked; on with the bundled Grafana, because that is its only purp
   could be recovered by brute force.
 - Loopback traffic (an app calling itself) and non-TCP traffic other than UDP 443 are not
   captured.
+- (#605) In `mock`, some outbound traffic still reaches a real destination. The rows of §3.1
+  are:
+  - row 1: a pod without a sidecar. From #606, the `ModeApplied` condition
+    (`PodsWithoutSidecar`) of `MimicWorkload` shows it (§7.4). From #635, an injection fallback
+    also gives such pods (§7.1 "Fallback").
+  - row 2: UDP other than port 443, DNS included.
+  - row 5: a `spec.mock.passthrough` destination. The user lists it.
+  - row 11: `tcp` and `silent` traffic with `relay`. From #608, `status.mode.relayed`,
+    `mimic_mock_relayed_total{port}` and `tcp relayed in mock` show it, and `spec.mock.tcp: refuse`
+    closes it.
+
+  A `silent` connection that then sends HTTP makes one TCP handshake with the destination
+  (§3.1). An app container that runs as UID 1337 or has `NET_ADMIN` escapes capture (above).
 - Namespaces whose Pod Security level is `baseline` or `restricted` reject injected pods
   (`mimic-init` needs `NET_ADMIN`/`NET_RAW`); injection needs the `privileged` level. The
   rejection is visible as a `FailedCreate` event on the ReplicaSet.
 - The webhook does not authenticate the API server (any client that reaches port 8443 can call
   it); it has no side effect and only computes a patch. Such a client can hold at most
   `MIMIC_WEBHOOK_MAX_CONNECTIONS` connections, each for at most `MIMIC_WEBHOOK_REQUEST_TIMEOUT`
-  without completing a request, which bounds how long it can delay admission.
+  without completing a request, or while it is idle after a request (#637). From #635 the API server waits at most 2 s for the webhook,
+  then admits the pod without a sidecar. So such a client cannot delay admission for more than
+  2 s, but it can make new pods start without a sidecar ("Injection fails open" below).
+  `networkPolicy.webhookFrom` limits the sources of port 8443.
 - The workload identity comes from the pod's `ownerReferences`, which the pod's creator
   controls: a user of the namespace can obtain a sidecar named after another deployment of the
   same namespace. The sidecar API checks only that the token's bound pod exists and has a name
@@ -5147,6 +5975,30 @@ receive them unasked; on with the bundled Grafana, because that is its only purp
   would replay as mocks; the authority limit ranks by the counts the pods push, which such a
   user also chooses). Other namespaces are out of reach: the namespace
   comes from the token.
+- (#606) The condition `ModeApplied` (§7.4 "Mode applied") compares counts. It does not
+  identify pods. These limits apply:
+  - The controller does not read pods. So it cannot tell a pod without a sidecar from a sidecar
+    that does not reach the controller. Both give `PodsWithoutSidecar`, except row 2 (`NoPulls`).
+  - A pod that stopped less than `MIMIC_STATUS_POD_WINDOW` ago still counts in `pods`. For that
+    time, it can hide a ready pod that does not follow the mode, and `ModeApplied` can be `True`.
+  - A user who can create pods in the namespace can pull as a forged pod of the deployment (the
+    limit above). Each forged pod adds 1 to `pods`, so this user can make `ModeApplied` `True`.
+    Other namespaces are out of reach.
+  - The rule `get` on `deployments/status` is cluster-wide. Its answer holds the whole
+    Deployment, literal `env` values included. A person who controls the controller can read
+    each Deployment of the cluster. The mesh RBAC (§11) gives the same read when `mesh.enabled`
+    is `true`, the default.
+  - A controller before #606 with the new CRD does not change `ModeApplied`. After a change of
+    the spec, the condition can be wrong. Then `observedGeneration` is lower than
+    `metadata.generation`.
+  - Each replica of the controller sends one `GET` on `deployments/status` for each deployment
+    that a `MimicWorkload` names, in each pass. A deployment that does not exist also costs one
+    `GET`. At most 8 reads run at the same time, and each read stops after 10 s. When the API
+    server is slow, a pass takes longer, for all namespaces. So one namespace with many
+    `MimicWorkload`s can delay the status of every namespace. The mitigation is a
+    `ResourceQuota` on `count/mimicworkloads.mimic.platform.io` in each namespace. The
+    controller also checks that the namespace and `spec.deployment` are DNS-1123 names before it
+    builds the path of a read. For an invalid name it sends no request and counts one `error`.
 - Store (§7.3): a push retried more than min(24 h, `MIMIC_STORE_TTL`) after it was applied is
   applied again (its `:seq` field has expired). A pod that dies without `SIGTERM` (node loss,
   sidecar killed) loses its unshipped report: at most one push interval plus a pending
@@ -5158,6 +6010,55 @@ receive them unasked; on with the bundled Grafana, because that is its only purp
   memory is added. The per-source rate limit assumes pod source addresses are not translated
   between nodes (a CNI that masquerades pod traffic makes the pods of a node share a bucket).
   `status.discovery.pods` can differ by one between replicas at a window edge.
+- Retention in mock (#609, §7.3): while a deployment is in mock, its outbound data (redacted
+  samples included) has no age limit. Only the count limits of the bounded merge bound it. To
+  delete it, leave mock, or delete the keys of the deployment (wiki `Operations.md` "Reset").
+  A pod of the deployment that pulls keeps the data keys of its own deployment, and of no other
+  deployment, from expiry while the deployment is in mock. A user who can edit a
+  `MimicWorkload` can already set mock. The pull also refreshes the deployment in the indexes
+  `mimic:v1:ns:<ns>` and `mimic:v1:workloads`, but only while the deployment is in the index
+  already: it never adds one, so `MIMIC_STORE_MAX_DEPLOYMENTS` still bounds the namespace. A
+  deployment that left the index (no applied push and no pull for `MIMIC_STORE_TTL`, for
+  example before an upgrade to #609) expires as before, and its next applied push can get
+  `507` when the namespace is full. The redaction rules apply to stored samples at the next
+  applied push of the deployment (§7.3, *Re-redaction of the stored report*). A deployment in
+  mock that no pod pushes for keeps the samples as they were redacted when stored: after you
+  add a `spec.discovery.redact` name, reset the data of the deployment (wiki `Operations.md`
+  "Reset") if the old samples must go at once.
+- Passthrough in mock (#609): a destination of `spec.mock.passthrough` is recorded in mock
+  (§3). Its new endpoints and samples go through the bounded merge, and at a limit they can
+  evict mocked endpoints or samples (`mimic_store_evicted_total`).
+- Pinned mock assets (#611, §7.3, §7.5, §7.7): anyone allowed `pods/portforward` to the controller
+  UI can pin up to `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` immutable snapshots per deployment
+  through `POST /v1/workloads/<ns>/<dep>/assets`. A pinned asset stays free of TTL while
+  `spec.mock.asset` names it. When a pinned asset is missing or fails its digest check, egress
+  pulls fail closed with an empty mock set instead of reading live `:outbound`.
+- Mock asset export and import (#709, §7.5):
+  - An exported mock asset carries the personal data that redaction does not detect. Export
+    sends only a pinned asset that the current redaction of the source deployment leaves
+    unchanged. The import gate applies the redaction of the target again. Treat an asset file as
+    production data.
+  - A stored gRPC message keeps field numbers only (§6.2, §6.4). So no name rule, built-in or
+    from `spec.discovery.redact`, reaches a field of a gRPC message, at capture, at the controller
+    redaction or in the export and import checks. Only the value detectors and the entropy rule
+    (§6.3) find a value in such a field.
+  - A name added to the `spec.discovery.redact` of the target after an import never reaches the
+    imported asset, as for a pin. To apply it, reset the data of the deployment (wiki
+    `Operations.md` "Reset") and import a new file.
+  - The `source` of an asset file is a claim. The importing controller checks its form only. A
+    file can name an environment that did not make it. The `asset` digest proves the content,
+    not the origin.
+  - mimic does not protect an asset file at rest. The file is outside the cluster, on the disk or
+    in the repository where the SRE writes it. mimic cannot delete it.
+  - With import on, anyone allowed `pods/portforward` to the controller can store an asset with
+    any content for a deployment whose `MimicWorkload`s set `spec.mock.assetImport: true`. The
+    asset changes no traffic until a user of that namespace sets `spec.mock.asset` to its digest.
+  - With import on, one port-forward user can hold the import permit of a controller replica
+    until the total deadline. Each import on that replica, into any namespace, then gets `503`
+    `busy`. During the check and the write, an import holds about four times the body cap in
+    memory.
+  - Whoever can edit a `MimicWorkload` decides whether import can write the assets of its
+    deployment. The namespace stays the trust domain, as for `spec.mock.asset`.
 - The `caBundle` of the webhook configuration and the data of the webhook Secret are owned by
   the controller: GitOps tools must ignore those fields.
 - Only the `iptables-nft` backend is supported (the node kernel needs `nf_tables`).
@@ -5266,6 +6167,45 @@ receive them unasked; on with the bundled Grafana, because that is its only purp
   real destination in mock (§8), and so is every `spec.mock.passthrough` destination; a client
   that stays silent for 1 s on a new connection makes a TCP handshake (no byte) reach its
   destination, and server-first protocols wait 1 s more per new connection in mock.
+- (#608) **`relay` is the default TCP policy.** In mock, non-HTTP cleartext TCP (STARTTLS
+  included) reaches its real destination unless `spec.mock.tcp` is `refuse`. The sidecar
+  counts, logs and lists each relayed destination (§8, §7.4), but it does not stop it. The
+  maintainer chose this default on #608: a workload under test needs its own datastores.
+- (#608) **With `refuse`, opaque TCP fails.** An app that needs a datastore fails unless the
+  datastore IP is a `spec.mock.passthrough` entry. Only IP entries match opaque TCP, because
+  it carries no name. A ClusterIP stays the same for the life of its Service. The IPs of the
+  pods behind a headless Service change, so they are not a stable entry. A server-first client
+  waits 30 s before the sidecar closes its connection.
+- (#608) **The relayed list is partial and late.** `status.mode.relayed` lists at most 8
+  destinations, as `<ip>:<port>` without a name. It follows the pulls, so it can be one pull
+  interval plus one status interval late. A restarted sidecar starts with an empty set.
+  `mimic_mock_relayed_total` and the logs of each pod are complete.
+- (#608) **The TCP policy can lag the mode until a pull succeeds.** The view (§7.9) carries the
+  mode but not the policy. If a view applies `mock` first, the sidecar uses the policy that it
+  holds until a pull answer in mock gives the policy. The view starts a pull at once. If that
+  pull fails (for example `5xx`, `429` or a timeout), the policy stays the same until a later
+  pull succeeds. During that time a pod that holds `relay` relays opaque TCP, also when
+  `spec.mock.tcp` is `refuse`. A pod admitted after the change has the policy in
+  `MIMIC_MOCK_TCP`. A controller before #608 sends no policy, so its sidecars keep theirs. A
+  sidecar before #608 always relays. A rollback of the CRD prunes `spec.mock.tcp`.
+- (#608) **A failed save can relay after a restart.** The sidecar applies a change to
+  `refuse` also when it cannot write the state file (one WARN `mode state not saved` per
+  streak). If the container then restarts, it reads the older file. Without `tcp` in that file
+  and without `MIMIC_MOCK_TCP=refuse`, it relays until its first pull answer in mock.
+- (#607) **`strict` is the default, also for a `MimicWorkload` created before #607.** After
+  the upgrade, each `MimicWorkload` without `spec.mock.match: lenient` is `strict` (§7). A
+  request that the `endpoint` or `fallback` tier answered before gets `599` with the miss
+  `no_match`. To keep the old answers, set `spec.mock.match: lenient`. The maintainer chose
+  this default on #607.
+- (#607) **`strict` compares only the fields of §8.** The tiers do not compare volatile fields,
+  redacted fields, placeholders and header values. Thus an `exact` sample can hold the values
+  of another recorded request in these fields.
+- (#607) **The match policy can lag a change.** A sidecar applies the policy of its last pull
+  answer. A change reaches a pod within one pull interval while the controller answers. A view
+  (§7.9) can switch a pod to mock before the pull that gives a new policy. A sidecar before
+  #607 always applies `lenient`, until its pod is recreated. A controller before #607 sends no
+  policy, so a sidecar after #607 stays `strict`. A rollback of the CRD prunes
+  `spec.mock.match`. With either policy, the sidecar makes no connection to the destination.
 - (F10) **Mode changes are eventually consistent.** A change reaches a pod within one pull
   interval (60 s by default) while the controller answers; a sidecar that cannot reach it keeps
   the mode it has (stuck in mock, or in discovery), which `status.mode.otherPods` shows. A
@@ -5305,7 +6245,11 @@ receive them unasked; on with the bundled Grafana, because that is its only purp
   then. Leave mock after the run ended.
 - (F11) **The mocked deployment still uses its real datastores** (non-HTTP TCP is relayed,
   §8) and its `spec.mock.passthrough` destinations: the load reaches them through the app.
-  A shared database or an internal service kept real is loaded too.
+  A shared database or an internal service kept real is loaded too. (#549) If a passthrough
+  destination is in the view, its mesh policies apply in mock (§7.9). The load then also
+  reaches the backends and the mirror Services of its routes. Retries add requests to the pods
+  of the destination, within the retry budget of its Service. Its faults abort or delay the
+  calls of the app under test.
 - (F11) **A load ticket is a bearer value until its run's deadline.** Whoever holds it (the
   generator pods, and the load API answer to them) can keep requests to the deployment's pods
   out of discovery while they are in mock; anyone can get `599` for their own requests by
@@ -5346,7 +6290,8 @@ receive them unasked; on with the bundled Grafana, because that is its only purp
   `monitoring.prometheus.namespaces` narrows it to a list of namespaces.
 - (#379) **The Prometheus HTTP API has no authentication.** Whoever reaches 9090 reads every
   series: authorities of the egress, endpoint templates of load tests, pod and deployment names.
-  The NetworkPolicy (Grafana pods only) needs a CNI that enforces it, and `kubectl port-forward`
+  The NetworkPolicy (Grafana pods and the `monitoring.prometheus.queryFrom` peers only, so a peer
+  given for the KEDA operator of #455 reads every series too) needs a CNI that enforces it, and `kubectl port-forward`
   (RBAC `pods/portforward` in the release namespace) bypasses it by design: it is how the demo is
   reached.
 - (#379) **Grafana has one admin user** and no SSO. Its password is in the Secret
@@ -5621,15 +6566,6 @@ receive them unasked; on with the bundled Grafana, because that is its only purp
   in expectation (10 % of 10 000 requests is 1000 ± about 60 at 2σ), not an exact count per
   window. An abort may carry any status from 200 to 599: a `200` `fault-injected` with an empty
   body is a success to an app that ignores the header; the author chose it.
-- (M4, #452) **A passthrough connection accepted in mode `mock` is never faulted.** Mesh routing
-  is decided when a connection is accepted (§8): a connection to a `spec.mock.passthrough`
-  destination accepted while the mode is `mock` takes the byte relay to the original
-  destination (the ClusterIP), so no route, retry, breaker or fault applies to it, even when the
-  destination is in the view. Only a passthrough connection accepted in `none` or `discovery`
-  and still open after the switch to `mock` stays mesh-routed (MSH-62), and its requests are
-  faulted (FLT-23). A fault test of a passthrough destination runs in `discovery`. Mesh-routing
-  passthrough connections accepted in `mock` changes the routing of every mesh feature, not
-  only faults: follow-up #549.
 - (M5, #453) **The contract is per pod and does not tell callers apart.** Each sidecar admits
   from what it sees itself. The workload's capacity is `replicas × contract`, and nothing is
   shared between pods. One caller, or one attacker that can reach the pod IP, can take every
@@ -5646,9 +6582,13 @@ receive them unasked; on with the bundled Grafana, because that is its only purp
   or one that reads its response slowly keeps its slot for as long as that lasts, as it would
   keep one of the app's own workers without mimic. A client holds nothing while its head is
   incomplete. The head stays in the connection's buffer: at most 64 KiB, up to the 30 s stall
-  restarted at each byte, within `MIMIC_MAX_CONNECTIONS` (§4.1). So a slow-loris client takes
-  no slot before its head is whole. `concurrency` slow admitted requests can still starve the
-  contract of that pod, as they would starve the app's workers.
+  restarted at each byte, within `MIMIC_MAX_CONNECTIONS` (§4.1). The scanner of the hold keeps
+  a second copy of the head, also at most 64 KiB, so a held head takes at most 2 × 64 KiB. At
+  the default 16 384 connections, held heads take at most 2 GiB. The relay scans only the new
+  bytes of each socket read, so the CPU cost of a head is linear in its size, also when the
+  head comes one byte per read (ADM-35). So a slow-loris client takes no slot before its head
+  is whole. `concurrency` slow admitted requests can still starve the contract of that pod, as
+  they would starve the app's workers.
 - (M5, #453) **A head that cannot be judged keeps its slot until its connection ends.** Such a
   head is over 64 KiB, unframed, stalled or cut (§4.1 "Admission contract"). Its response end
   is no longer seen, so its slot is freed only when the connection closes. A client that sends
@@ -5686,7 +6626,90 @@ receive them unasked; on with the bundled Grafana, because that is its only purp
   meshed or not, and a namespace writer that lowers the contract, raise it. An HPA built on it
   (#455) can then be driven up to its `maxReplicas`. NetworkPolicy bounds who can reach the
   pods, `maxReplicas` bounds the cost, and the contract is the namespace's own configuration.
-  The app can move only its own pod's signal, by answering slowly or by calling itself.
+  The app can move only its own pod's signal, by answering slowly or by calling itself; with the
+  `ScaledObject` of `deploy/autoscaling/scaledobject.yaml` that is enough to hold the Deployment
+  at `maxReplicaCount` (§10.7 "Autoscaling"). The example always sets it (ADM-69).
+- (M5, #455) **Whoever can write a `ScaledObject` reads any series KEDA's Prometheus holds.**
+  The query is the author's own, and KEDA cannot scope it to a namespace. The value shows in
+  the HPA's status, one aggregate at a time, so a `ScaledObject` in one namespace can read
+  another namespace's series in the bundled Prometheus (authorities of the egress, endpoint
+  templates, pod names; the #379 limit). The example keeps `rbac.aggregateToDefaultRoles: false`,
+  so namespace `edit` and `admin` do not grant `keda.sh` objects: granting them is the cluster
+  admin's decision. An external Prometheus can scope the query with KEDA's `namespace`
+  parameter behind prom-label-proxy (the wiki says so).
+- (M5, #455) **KEDA's operator is a cluster-wide scaler.** Its chart grants it, in every namespace:
+  - `get`, `list` and `watch` on pods, services, ConfigMaps, ServiceAccounts, EndpointSlices,
+    Deployments, ReplicaSets and StatefulSets;
+  - `patch` and `update` on `deployments/scale` and `statefulsets/scale`;
+  - create, update and delete of HPAs and Jobs;
+  - patch of `APIService` and `ValidatingWebhookConfiguration` objects, for its certificates.
+
+  The example removes the Secret rules outside KEDA's namespace and the `*/*` and `*/scale`
+  rules (ADM-68). A compromised operator can still scale any Deployment and edit any HPA. It can
+  also disable admission, by patching any `ValidatingWebhookConfiguration` (mimic's injection
+  webhook included), or re-point an aggregated API, by patching any `APIService` (Trivy
+  KSV-0114). It has no right on `ValidatingAdmissionPolicy` objects, so the #562 policy stays
+  in force (ADM-73). KEDA is the operator's cluster component, installed by the operator, not
+  by mimic.
+- (M5, #455) **KEDA's operator may reach any pod.** The chart's `kubernetes` NetworkPolicy admits
+  the operator's egress to every pod on every port, since its scalers can query any source.
+  The example keeps it: a narrower policy would break other teams' scalers on a shared KEDA.
+  The Prometheus side is the narrow one: `queryFrom` admits the operator pods only.
+- (M5, #455, #564) **The three KEDA pods may reach any address on TCP 443 and 6443.**
+  `keda-values.yaml` adds one `extraEgressRules` entry of TCP 443 and 6443 with no peer, to the
+  operator, the metrics server and the admission webhooks, because the API server is not a pod.
+  As with mimic's empty `networkPolicy.apiServerCIDR`, this also admits the internet and every
+  host-network address on those ports, until the operator narrows it with an `ipBlock` of the
+  API server (the comment in the file). On a shared KEDA, 443 also serves other teams' HTTPS
+  scalers, so a `ScaledObject` author can make the operator dial any HTTPS address. With the
+  #562 policy, no mimic credential goes with such a request. ADM-68 checks the exact rules, so
+  a wider edit fails.
+- (M5, #455, #562) **A `ClusterTriggerAuthentication` can be used from every namespace.** KEDA
+  binds `mimic-prometheus` neither to namespaces nor to a destination, and the Prometheus scaler
+  sends `Authorization: Bearer <token>` to whatever `serverAddress` the trigger names.
+  - **Without `keda-auth-policy.yaml`** (not applied, edited out, or its binding deleted), whoever
+    can write a `ScaledObject` or `ScaledJob` anywhere obtains the external Prometheus token,
+    with every scope its issuer gave it.
+  - **With the policy**, the token goes only to the configured address, over verified TLS
+    (`unsafeSsl` refused), and the author's own query still reads, one aggregate at a time,
+    anything the token can read (the first #455 limit above).
+
+  Recommended: a read-only token, scoped by prom-label-proxy or by the hosted Prometheus.
+  To allow the credential in some namespaces only, add that rule to the policy (refuse a
+  reference to `mimic-prometheus` from another namespace). Do not put a namespace selector on
+  the binding: the policy does not check a namespace outside the selector, so a `ScaledObject`
+  there could send the token to any address. The policy covers `ScaledObject` and `ScaledJob`, the KEDA kinds whose triggers
+  take a `serverAddress`. A KEDA bump that adds another kind able to reference a
+  `ClusterTriggerAuthentication` needs the policy extended (ADM-72).
+- (M5, #455, #563) **Autoscaling is as available as the least trusted `ScaledObject` author.** One
+  KEDA operator and one Prometheus serve every namespace. An author can write expensive PromQL,
+  or a `serverAddress` that answers an endless body with a long `timeout` and a short
+  `pollingInterval`. KEDA has no per-namespace quota, and its Prometheus scaler reads the body
+  unbounded. The shared Prometheus or the operator then slows down or is OOM-killed, and other
+  namespaces' HPAs report `FailedGetExternalMetric` and hold: they do not scale up under load,
+  and nothing scales down on a false 0. The bundled Prometheus bounds each query (15 s,
+  5,000,000 samples, 4 at once, ADM-76). An external Prometheus needs its own limits.
+  Recommended: `ScaledObject` rights for trusted teams only.
+- (M5, #455, #565) **`keda.sh` rights beyond `scaledobjects` escalate through the operator.**
+  - `ScaledJob` holds a whole Job template, and the operator, which may create Jobs in every
+    namespace, creates it. A subject that may write `scaledjobs` therefore runs pods with any
+    ServiceAccount of its namespace, within its Pod Security level, without `pods` or `jobs`
+    rights.
+  - A `TriggerAuthentication` can ask for a `podIdentity` owned by the operator (for example
+    `aws` with `identityOwner: keda`), so its scalers use KEDA's cloud identity where one is
+    configured.
+  - `clustertriggerauthentications` is cluster-wide.
+
+  Grant `keda-scaledobject-editor` (ADM-75) only. Grant `scaledjobs` only to subjects that may
+  already create pods and use every ServiceAccount of the namespace. Grant
+  `triggerauthentications` only when KEDA has no operator-owned pod identity. Keep
+  `clustertriggerauthentications` for cluster admins.
+- (M5, #455) **A namespace writer can feed a fake series.** A namespace writer can add a pod
+  that the query reads. That pod needs the label `mimic.platform.io/deployment: <deployment>`
+  and a container port named `mimic-admin`, so that it is scraped as job `mimic-sidecar` and
+  serves any `mimic_admission_utilization`. That writer can already edit the `ScaledObject`
+  and the Deployment. The `job` matcher keeps out the series of other scrape jobs (an app's own
+  `/metrics` scraped by annotation).
 - (M5, #454) **The admission metrics lag by up to 100 ms and miss the last tick at exit.**
   They are taken from the admission counts every 100 ms (§4.1 "Signals"), so a scrape can miss
   the latest 100 ms of requests, and the requests of the last 100 ms before the process exits
@@ -5757,6 +6780,150 @@ receive them unasked; on with the bundled Grafana, because that is its only purp
   digest is refused by the new policy (`error`) until it is replaced.
 - (M6, #456) **The gateway names itself.** Its no-match answer carries `x-mimic-error: no-route`
   to any client, as in the mesh, so an outside client learns that the edge is mimic.
+- (#613) **Valkey is trusted.** Whoever can write to Valkey (with its password, or with an
+  `exec` in its pod) reads the redacted data of every namespace. That person also changes the
+  recordings, and so decides the mock answers of every deployment in mock, within the egress
+  set check of §7.7. A deletion of the data empties the mocks: every mocked call gets `599`.
+  The controller connects to Valkey in cleartext, with the password. The NetworkPolicy of
+  FND-08 admits the controller only, and it needs a CNI that enforces NetworkPolicy.
+- (#613) **The mesh RBAC reads every Deployment whole.** With `mesh.enabled` (the default), the
+  ClusterRole of the controller has `get`, `list` and `watch` on `deployments`, `services` and
+  `endpointslices` in every namespace (MSH-29). The controller asks for metadata only, but RBAC
+  cannot enforce it. So a stolen token of the controller reads every Deployment spec of the
+  cluster, with the literal `env` values that can hold credentials. `mesh.enabled: false`
+  removes these rules.
+- (#635) **Injection fails open.** If no controller replica answers within 2 s, the API server
+  admits the pod without a sidecar (§7.1 "Fallback"). These persons can cause it:
+  - a person who stops the controller pods or blocks their webhook port;
+  - a client that holds the connections of the webhook (item above);
+  - an operator who keeps the placeholder `networkPolicy.webhookFrom` of the production overlay.
+
+  The pod is outside the mesh: its egress is `live` also in `mock`, nothing records it, and no
+  mesh policy applies to it. mimic is not a security boundary (above), so no security control
+  is lost. A load test never sends load to such a pod, because its `/load` probe fails (§7.8).
+- (#635) **A pod that the webhook never saw has no annotation.** The controller has no access to
+  pods (§11), so it cannot mark them. These signals show such pods:
+  - `apiserver_admission_webhook_fail_open_count` of the API server (a Kubernetes metric);
+  - the `ModeApplied` condition `PodsWithoutSidecar` of the `MimicWorkload` (#606);
+  - `mimic_status_pods_without_sidecar` (§9).
+
+  A deployment injected by a label, without a `MimicWorkload`, shows only in the API server
+  metric and in the command of the wiki page `Operations.md` "Pods without a sidecar".
+- (#635) **A late webhook answer counts as injected.** If the webhook answers after the 2 s of
+  the API server, `mimic_webhook_admissions_total` counts the pod as `injected`. The API server
+  has admitted it without the patch.
+- (#635) **A Valkey failover can lose writes.** Replication is asynchronous. The primary can
+  take writes that no replica has yet. A failover loses them: pushes that the controller
+  acknowledged, and `:pulls` fields. `min-replicas-to-write 1` stops writes on a primary without a replica, so
+  that two primaries do not both take writes for more than 10 s. If all 3 pods restart at
+  once, pod 0 is the primary, also if another pod has newer data. The Sentinels are trusted
+  like Valkey: they decide the primary, within the hosts of `MIMIC_VALKEY_SENTINELS` (§7.3).
+- (#613) **mimic makes no backup and cannot delete one.** A backup of the Valkey volume, or of
+  the cluster, holds the redacted data of every deployment, as the AOF does. `MIMIC_STORE_TTL`
+  and the reset of the wiki page `Operations.md` do not apply to that backup. The operator who
+  makes the backup sets its retention and deletes it.
+- (#614) **An emergency stop of injection opens real egress.** A pod that starts while
+  injection is stopped (§11.2, F-03) has no sidecar. Its traffic is `live` (§3.1 row 1), also
+  when its deployment is in `mock`. mimic does not record that traffic. The pod stays without a
+  sidecar until a rollout after the restore. Whoever may delete the
+  `MutatingWebhookConfiguration`, or change the labels of a namespace, can stop injection. These
+  are cluster rights. The controller does not create a deleted configuration again, because it
+  has no `create` right.
+- (#614) **A Valkey outage stops pod creation in scope.** The readiness of the controller needs
+  Valkey (FND-06). If Valkey does not answer for about 20 s, both replicas are unready. The
+  Service of the controller then has no endpoint, and the webhook fails closed (§11.2, F-05).
+  The traffic of running pods does not change.
+- (#615) **Deleting all `MimicWorkload` CRs in a namespace drops `:sessions` before expiry.**
+  When no `MimicWorkload` selects a deployment, the controller status loop no longer visits it
+  and `:sessions` fields expire silently via TTL without incrementing
+  `mimic_store_sessions_total{end="expired"}`.
+- (#615) **`MIMIC_EGRESS_PULL_INTERVAL` larger than `MIMIC_STATUS_POD_WINDOW` can hide a live
+  idle pod.** A pod that pulls egress less often than `MIMIC_STATUS_POD_WINDOW` and pushes no
+  discovery traffic looks absent to the `:sessions` sweep and counts as `expired`.
+- (#615) **A compromised sidecar can forge session ends within the push rate limit.** An
+  authenticated workload pod can send arbitrary `session` IDs with `final: true` or omit
+  `final` to inflate `mimic_store_sessions_total`, bounded by the per-deployment push rate
+  limit and per-pod hash size.
+- (#612) **The pod `emptyDir` holds the saved egress snapshot on node disk.** While the pod
+  lives, `<MIMIC_TRUST_DIR>/state/egress.json` (`0600`) holds redacted outbound samples (the
+  same redaction guarantees as Valkey). App containers mount only their read-only `trust/<n>`
+  subpath. Existing pods keep `sizeLimit: 16Mi` until recreated. New pods use `32Mi`.
+  - A write does not fail when the volume reaches `sizeLimit`. The kubelet checks the size of
+    an `emptyDir` from time to time. If the volume is over `sizeLimit`, the kubelet evicts the
+    pod.
+  - `egress.tmp` and `egress.json` exist together while the sidecar writes. The two files need
+    about twice the size of the snapshot.
+  - The webhook sets only `sizeLimit` (`32Mi`). It does not set `MIMIC_EGRESS_MAX_BYTES`, and
+    the chart has no value for either. Injected pods use the default `4Mi`, which is less than
+    half of `32Mi`. A unit test checks this.
+  - Nothing enforces the cap against the volume. A cap of `16Mi` or more can fill the volume
+    while `egress.tmp` and `egress.json` exist together. The kubelet then evicts the pod. Keep
+    the cap less than half of `sizeLimit`, and keep room for the other files of `/mimic`.
+  - A write can fail for another reason, for example a full node disk. Then the sidecar fails
+    open. It logs one WARN `egress state not saved` for each failure streak, and mock
+    continues from memory.
+- (#611) **A pinned asset expires when no replica runs a status pass for longer than
+  `MIMIC_STORE_TTL`.** Only a status pass moves the expiry of `:asset:<sha256>` and `:assets` out
+  to `MIMIC_STORE_TTL` again (§7.4). If no replica runs a pass for longer than `MIMIC_STORE_TTL`,
+  the pinned asset expires. This happens when all replicas are down, when Valkey is down, or
+  when the `MimicWorkload` cache never synced. Each mock pull then fails closed (§7.7) until the
+  asset is pinned again. The controller does not start when `MIMIC_STORE_TTL` is less than three
+  times `MIMIC_STATUS_INTERVAL` (§10.2), so the settings leave a margin of three passes. This check
+  limits the configuration. It does not limit how long a pass takes. A slow API server (#606) can
+  make a pass last longer than `MIMIC_STORE_TTL`. This is most likely when `MIMIC_STORE_TTL` is
+  near its minimum of 10 s.
+- (#611) **A rule added to `spec.discovery.redact` after a pin never reaches the pinned asset.**
+  `:asset:<sha256>` holds the bytes that were redacted when the asset was pinned. They never
+  change, because the digest is their hash. The controller applies a new redaction rule to
+  `:report`, `:outbound` and `:grpc` only (§6). To remove a value that a new rule covers, pin the
+  asset again after the rule is active. Then point `spec.mock.asset` at the new digest and wait for
+  `MIMIC_STORE_TTL`, or delete the old `:asset:<sha256>` key (Operations, reset), so that the old
+  asset goes away.
+- (#542) **A mirror's copy holds its request body in memory while it waits for the primary's
+  response head.** A copy with a body keeps the bytes (at most `MIMIC_MESH_RETRY_BUFFER` per
+  request, `MIMIC_MESH_RETRY_BUFFER_TOTAL` for the sidecar) until it ends, at most its deadline
+  (§7.9 "Mirrors" "Body", "Deadline"). A slow primary therefore keeps the bytes of its copies
+  charged for as long as it is slow. The slot limits of §7.9 and the two buffer limits bound
+  this memory.
+
+### 11.2 Failure modes (#614)
+
+This table is normative. It gives the behaviour of mimic when one of its parts fails, or when a
+part of Kubernetes that mimic uses fails. The columns are:
+
+- **Detection**: the component that sees the failure first, and how it sees it.
+- **Traffic impact**: the state of the traffic of the app pods (§3.1: `live`, `mocked`, `miss`,
+  `closed`, `relayed`), and the effect on pod creation.
+- **Recovery**: what ends the failure, and what the operator does.
+- **Signal**: the log lines, metrics and Kubernetes events that show the failure.
+- **Runbook**: the section of a page of the wiki that gives the steps. `none` gives the reason.
+- **Tests**: the criteria that test the row. If a part has no test, the cell names the §1.2 or
+  §11.1 item that accepts the gap.
+- **Later**: the issue that changes the row, or `—`.
+
+*Pod creation in scope* is the creation of a pod that the API server sends to a webhook of §7.1.
+These are the pods of a namespace with the label `enabled` or `selected`, and the pods with the
+label `enabled`. Commands and names assume the release `mimic` in the namespace `mimic-system`.
+
+<!-- fmm-table:begin -->
+| ID | Failure | Detection | Traffic impact | Recovery | Signal | Runbook | Tests | Later |
+|---|---|---|---|---|---|---|---|---|
+| F-01 | The `mimic-sidecar` container crashes or is in a crash loop: a defect, an OOM kill, or an invalid `MIMIC_*` value (exit 2). | The kubelet: the process exits, or the startup or liveness probe on port 15100 fails. | Only that pod changes. The iptables rules stay, and no listener accepts. Each new redirected connection of the app is refused, inbound and outbound (§4, fail closed). The app probes that §4 rewrote fail. If the outage is longer than `failureThreshold` × `periodSeconds`, the kubelet restarts the app container. | The kubelet restarts the sidecar with a backoff. The sidecar resumes the mode that it saved (§8 "Mode state"). For a crash loop, stop injection for the deployment (runbook, option C). | The restart count of `mimic-sidecar` and the `BackOff` events of the pod. The scrape of port 15100 fails. For exit 2, the stderr message of FND-01. | `Operations.md` "Emergency: stop injection", option C. `Troubleshooting.md` "Liveness probes of the app fail while the sidecar restarts". | FND-01, MCK-10. The refusal has no test: §1.2 "Fail-open when the sidecar is down". | — |
+| F-02 | The sidecar restarts in `mock` (F-01 in a pod in `mock`). | The sidecar at start: it reads its saved mode in `/mimic/state`. | The mode stays `mock`. The egress snapshot is empty until the first pull, which the sidecar sends at once. Until that pull, each HTTP request is a `miss` (`599`). No traffic is `live`. | Automatic: the first `200` pull fills the snapshot. If the controller does not answer, the `miss` state stays until it answers (F-03). | INFO `mode changed` with `source` `state`. `mimic_mock_miss_total{reason="authority"}`. `mimic_egress_endpoints` is 0. | none: the recovery is automatic. | MCK-10, PUL-13 | #612 keeps the snapshot in the pod. |
+| F-03 | The controller is unavailable: both replicas are down, unready or in a crash loop. | The API server: the call to the webhook fails. The sidecars: pulls and pushes fail. | Running pods keep their mode, egress snapshot and mesh view, and their traffic does not change. A mode change does not reach them. The status of the `MimicWorkload`s does not change. The sidecars keep their reports within their bounds. Pod creation in scope does not fail. If no controller replica answers within 2 s, the API server admits the pod without a change (`failurePolicy: Ignore`, §7.1 "Fallback"). A scale-up, a rollout, an eviction and a node drain create pods without a sidecar. Their traffic is `live` (row 1 of §3.1), also when the deployment is in `mock` (§11.1 "Injection fails open"). | Restore the controller. Then run `kubectl rollout restart` of each deployment that has pods without a sidecar. Nothing re-injects a pod by itself. | Pods without the annotation `mimic.platform.io/injected`. `/readyz` of the controller is `503`, or no controller pod runs. Sidecar WARN `egress pull failed` and `mimic_egress_pulls_total{result="error"}`. `mimic_mesh_view_age_seconds` increases. In the API server: `apiserver_admission_webhook_fail_open_count`. After the controller is back, the condition `ModeApplied` of the `MimicWorkload` is `False` with `PodsWithoutSidecar` while pods without a sidecar run, and with `PodsNotFollowing` until each pod pulled the last mode change (§7.4 "Mode applied"). If more than one reason applies, the first matching row of the table of §7.4 "Mode applied" decides the reason. `mimic_status_pods_without_sidecar` counts the pods. | `Operations.md` "Pods without a sidecar". | INJ-16, HA-05, MSH-87, CTL-21, FMM-02, MWC-02, MWC-03 | — |
+| F-04 | The webhook is not reachable while the controller is ready. The causes are: <ul><li>a NetworkPolicy blocks port 8443 from the API server;</li><li>`networkPolicy.webhookFrom` does not match the API server;</li><li>another client changed the `caBundle`;</li><li>held connections use all of `MIMIC_WEBHOOK_MAX_CONNECTIONS`.</li></ul> | The API server: the call fails, or it does not end within `timeoutSeconds` (2 s). | Pods in scope start without a sidecar, as in F-03. The traffic of running pods does not change. | The controller restores a changed `caBundle` within 10 s. A held connection closes after `MIMIC_WEBHOOK_REQUEST_TIMEOUT`. Correct a NetworkPolicy that blocks the API server. Then restart the pods without a sidecar (F-03). | `apiserver_admission_webhook_fail_open_count`. INFO `caBundle updated`. `mimic_webhook_admissions_total` does not increase while pods in scope are created. | `Troubleshooting.md` "Pods cannot be created in an injected namespace", then `Operations.md` "Pods without a sidecar". | INJ-19, INJ-20, INJ-23, HA-06, FMM-02 | — |
+| F-05 | Valkey is unavailable: its pod restarts, is evicted, or does not answer. | The controller: `PING` and the writes fail. | Pushes get `503`, and the sidecars keep their reports within their bounds. Pulls get `503`, and the sidecars keep their mode and snapshot. The status does not change. The controller stays Ready (FND-06, HA-02), so the webhook injects the pods as before (HA-07). A new pod in `mock` has an empty snapshot until its first pull works: each HTTP request is a `miss` (`599`, row 9 of §3.1). The traffic of running pods does not change. | Automatic when Valkey answers `PING`. With `valkey.persistence.enabled` (the default), Valkey loads its data from the AOF, and the mocks do not change. Without persistence, F-06 follows. | Controller WARN `valkey unreachable`, `valkey connection failed` and `status not updated`. `mimic_valkey_up` is 0. Sidecar WARN `egress pull failed`. | `Operations.md` "Valkey". | FND-06, HA-02, HA-07, CTL-07, PUL-08, PUL-14, FMM-03 | — |
+| F-06 | The data in Valkey is lost: a restart without persistence, a lost volume, or a reset of keys. | The sidecar in `mock`: a `200` pull with `Mimic-Mode: mock` and an empty set, while it holds endpoints. | Each deployment in `mock` that lost its keys loses its mock: each HTTP request is a `miss` (`599`). No traffic is `live`. The discovery data of the lost deployments is gone. | mimic makes no backup (§11.1 "mimic makes no backup and cannot delete one"). Put the deployment in `discovery` until its traffic fills the store again. Then put it in `mock` again. | Sidecar WARN `mock set emptied`, `mimic_egress_pulls_total{result="emptied"}` and `mimic_mock_miss_total{reason="authority"}`. | `Operations.md` "Valkey", item "Reset". | MRT-02, MRT-03, FMM-03 | #611 pins a mock asset. |
+| F-07 | Valkey is full: it reached `maxmemory` under `noeviction`. | Valkey refuses the writes with `OOM`. | Pushes of every namespace get `503`, and the sidecars keep their reports within their bounds. Pulls, mocks and traffic do not change. | Let data expire, reset keys, or increase `valkey.resources.limits.memory`. | Controller WARN `valkey command failed`. `mimic_store_writes_total{result="error"}`. The `used_memory` of the Valkey exporter. | `Operations.md` "Valkey", item "`noeviction`". `Troubleshooting.md` "Pushes get `503`". | CTL-07, CTL-19 | — |
+| F-08 | The seed Secret `mimic-tls-ca` is emptied or replaced: every root changes. | The sidecar: the intermediate that it gets does not chain to its `MIMIC_TLS_CA`. | Running sidecars do not intercept TLS (`no_ca`). In `none` and `discovery`, TLS traffic is `live` and not recorded. In `mock`, TLS traffic is `closed` (§3.1 row 10). New pods get the new root. | `kubectl rollout restart` of each injected deployment. | Sidecar ERROR `tls ca mismatch`. `mimic_tls_connections_total{interception="no_ca"}`. | none: §11.1 "Emptying the seed Secret rotates every root" gives the recovery. | TLS-08, TLS-15, TLS-23 | — |
+| F-09 | A `MIMIC_*` value of the controller or of `mimic-init` is not valid. | The process at start: exit code 2. | Controller: a crash loop, then F-03. `mimic-init`: the pod stays in init, and its app containers do not start. | Correct the value (a Helm value for the controller), then roll out. | The stderr message of FND-01 names the variable. The restart count and the `BackOff` events. | `Troubleshooting.md` "A process exits immediately with code 2". | FND-01, INJ-06 | — |
+| F-10 | The API server is unavailable or slow. | The controller: its watches and its `TokenReview` calls fail. | No pod is created, with or without mimic. The traffic of running pods does not change. When a `TokenReview` is necessary, the sidecar API answers `503`. A `TokenReview` result stays in the cache for 60 s. The sidecars keep their mode, snapshot and reports. Mode changes and status updates wait. A mesh view that gets stale sends the requests to the ClusterIP (§7.9). | Automatic when the API server answers. | `mimic_sidecar_api_requests_total{result="unavailable"}`. Sidecar WARN `egress pull failed`. `mimic_mesh_view_age_seconds` increases. | none: the recovery is automatic, and the cluster has the same failure without mimic. | CTL-07, CTL-08, MSH-86 | — |
+| F-11 | A NetworkPolicy blocks the egress of injected pods to the sidecar API of the controller, for example a default-deny egress policy in an app namespace. | The sidecar: its pulls, pushes and certificate requests fail. | Discovery data does not reach the store. A sidecar does not get mode changes. A new pod starts in the mode of its admission with an empty snapshot: in `mock`, each HTTP request is a `miss`. Without an intermediate, TLS is not intercepted (`no_ca`). | Allow the egress of the injected pods to the controller Service on the port `controller.sidecarApiPort`. | Sidecar WARN `egress pull failed` and `intermediate request failed`. `mimic_egress_pulls_total{result="error"}`. `status.discovery.pods` of the `MimicWorkload` is 0. The condition `ModeApplied` is `False` with `PodsWithoutSidecar`: pushes also fail, so row 2 of §7.4 "Mode applied" does not apply. | `Troubleshooting.md` "Sidecars log `egress pull failed`". | PUL-14, TLS-05, TLS-15, MWC-02 | — |
+| F-12 | A voluntary disruption of the controller: a node drain, a rollout of the chart, or a deleted controller pod. | The PodDisruptionBudget (`maxUnavailable: 1`). | One replica serves the webhook and the sidecar API. A push to the stopped replica is sent again. Traffic and pod creation do not change. A drain of both nodes at once, or `controller.replicas: 1`, gives F-03. | Automatic. | The status of the PodDisruptionBudget (`disruptionsAllowed`). | `Operations.md` "Scaling the controller". | INJ-23, CTL-21 | — |
+<!-- fmm-table:end -->
+
+The failure modes of the mesh view (stale view, ejection, circuit breaker) are in §7.9 and in
+`docs/design/mimic-mesh.md` §13. This table does not repeat them. Mesh traffic management is v2.
 
 ## 12. Delivery plan
 
@@ -5786,9 +6953,16 @@ names contain the criterion ID (`fnd_02_…`).
 | M1 | `MimicConfig` CRD and the pure mesh view (#440, design `docs/design/mimic-mesh.md` §4.2, §6, §16) | (added 2026-11-12) |
 | M2 | Retries of proxy-level failures on another pod (#445, design `docs/design/mimic-mesh.md` §7); the retry budget is #446 | (added 2026-11-14) |
 | M3 | Gateway API prerequisite and HTTPRoute (GAMMA) ingestion in the controller (#447, design `docs/design/mimic-mesh.md` §4.2, §5); route matching, header modifiers and weighted backends in the sidecar (#448); timeouts #449, mirrors #450 | (added 2026-11-14) |
-| M4 | Outlier detection and circuit breaker (#451), fault injection (#452) (design `docs/design/mimic-mesh.md` §3.2, §6, §9) | (added 2026-11-15) |
+| M4 | Outlier detection and circuit breaker (#451), fault injection (#452), passthrough connections in mode `mock` through the mesh (#549) (design `docs/design/mimic-mesh.md` §3.2, §6, §9, §12) | (added 2026-11-15) |
 | M5 | Admission contract in the inbound sidecar, concurrency and rps (#453, design `docs/design/mimic-mesh.md` §9); signalling and dashboards #454, autoscaling #455 | (added 2026-11-18) |
 | M6 | North-south gateway: GatewayClass `mimic` and the Gateway reconciler (#456, design `docs/design/mimic-mesh.md` §5, §15); HTTP listeners data plane #457, HTTPS listeners #458 | (added 2026-11-24) |
+| TSM | Normative outbound traffic state table (§3.1) and its pure function (#605) | (added 2026-12-01) |
+| THM | Threat model and data inventory, `docs/security/THREAT_MODEL.md`, and its check (#613) | (added 2026-12-02) |
+| MWC | `MimicWorkload` condition `ModeApplied`: the mode that the user asks for, compared with the mode that the ready pods follow (#606) | (added 2026-12-02) |
+| MTC | Opaque TCP in mock: the `relay` and `refuse` policies, the passthrough IP entries and the relayed destinations in the status (#608) | (added 2026-12-02) |
+| FMM | Failure-mode matrix (§11.2) and the emergency stop of injection (#614) | (added 2026-12-02) |
+| HA | Resilient injection: the webhook fails open, readiness without Valkey, Valkey HA with Sentinel, and pods with and without a sidecar work together (#635) | (added 2026-12-03) |
+| AEX, AIM, DEV | Multi-environment: export a pinned mock asset as a file, import it in another environment, and use it there (#709) | (added 2026-12-09) |
 
 ### 12.1 F0 — Foundations
 
@@ -5799,11 +6973,11 @@ names contain the criterion ID (`fnd_02_…`).
 | FND-03 | `/metrics` answers 200 in OpenMetrics text format (scraped natively by Prometheus) and contains `mimic_build_info{component="<component>",version="<crate version>"} 1`. |
 | FND-04 | Every line written on stdout is one JSON object with `timestamp`, `level`, `target` and `message`. `MIMIC_LOG` filters it. |
 | FND-05 | On `SIGTERM` the process stops accepting connections, lets in-flight requests finish, and exits 0 within `MIMIC_SHUTDOWN_GRACE`; it logs the start and the end of the shutdown. |
-| FND-06 | The controller is ready only when Valkey answers `PING` (with the configured password); it becomes unready, without exiting, when Valkey is unreachable, and ready again when it comes back. |
+| FND-06 | (Amended by #635, HA-02.) The controller sends `PING` to Valkey (with the configured password) every second. It does not exit when Valkey is unreachable. Its readiness does not depend on Valkey. `mimic_valkey_up` is 1 while Valkey answers and 0 while it does not. With `MIMIC_VALKEY_SENTINELS` the check goes to the primary that the Sentinels name, and it is 1 only if that node answers `PING` and its `ROLE` is `master`: a replica, a `READONLY` reply, a refused primary and a Sentinel that names none count as down (#635, HA-12). One WARN `valkey unreachable` and one INFO `valkey reachable` mark each transition. |
 | FND-07 | The image runs as UID 65532, contains no shell, and both binaries answer `--version` with the crate version. |
 | FND-08 | `helm lint` passes; every rendered pod is Pod Security `restricted` (non-root, read-only root filesystem, no capability, `RuntimeDefault` seccomp, no privilege escalation). Valkey requires a password generated at install and kept on upgrade, and only accepts connections from the controller (NetworkPolicy; needs a CNI that enforces NetworkPolicy, as kind's default does). |
 | FND-09 | On kind (Kubernetes ≥ 1.33), `helm install` brings the controller and Valkey to Ready, and the controller's `/readyz` and `/metrics` answer through a port-forward. |
-| FND-10 | CI runs as dependent stages: lint → unit and integration tests, and lint → image build and scan (in parallel with the tests; the image builds its own Rust) → kind e2e (after the image and the chart stage; not after the tests), plus a chart stage (`helm lint --strict`; the release-pinned chart renders both mimic images by digest, `scripts/check-release-chart.sh`; the pins of `images/Dockerfile` match `values.yaml` and the kind node image in ci.yml, `scripts/check-pins.sh`) and a supply-chain stage: `cargo deny` (advisories, licences, sources, and the bans of `deny.toml`, which deny the Brotli crates), `zizmor`, `actions/dependency-review-action` on a pull request, a dependency cooldown (`scripts/check-cooldown.py`: a crate that a pull request adds or bumps in a `Cargo.lock` must be published at least 14 days before, unless `scripts/cooldown-allowlist.toml` lists it with a reason), gitleaks on a pull request, `trivy config` on the rendered chart and on the Dockerfile (HIGH and CRITICAL fail), and CodeQL for Rust and GitHub Actions. The image job scans the mimic, mimic-init and Valkey images with Trivy; an accepted finding is listed in `.trivyignore.yaml` with its reason, its issue and an expiry date, after which the scan fails again. A weekly and a push-to-main OpenSSF Scorecard run reports its result without gating. The lint stage also runs `scripts/check-test-messages.sh` on the added lines of a change: an assert whose message interpolates a secret-like or raw value fails (CodeQL's cleartext logging), and its own self-test runs first. A `changes` job runs first and classifies the files of a pull request with `scripts/ci_plan.py` (its offline tests, `scripts/test_ci_plan.py`, run in the same job before it). A file sets the categories `rust` (`crates/`, `fuzz/`, the Cargo files, `deny.toml`, the cooldown and Swagger UI scripts), `image` (the `rust` files, `Dockerfile`, `.dockerignore`, `images/`, `.trivyignore.yaml`, the image scripts), `chart` (`deploy/`, `images/`, the workspace `Cargo.toml`, the chart scripts), `e2e` (`scripts/e2e.sh`, `scripts/e2e-load.sh`, `scripts/e2e/`), `workflows` (`.github/`), `docs` (`docs/`, every `*.md`, the release notes and wiki scripts) and `spec` (`docs/SPEC.md`); a file of no category sets `other`. A job runs only when its gate is set: lint, test and the Rust CodeQL leg on `rust`; security on `rust` or `workflows`; cooldown on `rust`; vendored-ui on `rust`, `chart`, `docs` or `spec`; chart on `chart`, `docs`, `spec`, `image` or `e2e`; trivy-config on `chart` or `image`; image, e2e and e2e-load on `image`, `chart` or `e2e`; the HTTP/1 codec fuzz job (PRX-28) on a change under `crates/mimic-core/src/proxy/http1/`, `crates/mimic-core/src/proxy.rs`, the workspace `Cargo.toml` and `Cargo.lock`, or `fuzz/`; the discovery fuzz job (one matrix job per target: the recorder, the egress set, the mock, the load plan and the gRPC codec; DSC-23, PUL-20, MCK-20, LDT-18 and GRP-10) on a change under `crates/mimic-core/src/discovery/`, `crates/mimic-core/src/mock/`, `crates/mimic-core/src/mock.rs`, `crates/mimic-core/src/load/` or `fuzz/`; the gRPC codec target (GRP-10) also on a change under `crates/mimic-core/src/grpc/` or `crates/mimic-core/src/grpc.rs`. Gitleaks, dependency review, `changes` and `ci-ok` run on every event, so a docs-only pull request runs no build, scan or kind run. Every gate is set, so everything runs, for `other`, a change under `.github/`, a push to `main`, a schedule, a workflow dispatch, and a pull request with no changed file; the diff lists both sides of a rename. `ci-ok` sums up every job except Scorecard: it fails if any job fails or is cancelled, and accepts a skipped job only when that job's gate is off. A `v*` tag is released only from a commit on `main`; it publishes multi-arch signed images with SBOM and provenance, and the signed Helm chart pinned to the digests of both mimic images. From F12 the release workflow also gates on `ci-ok`, tests its own digests before tagging them, and has a dry run (REL-04 to REL-11). From F6 the cooldown also covers the npm lockfile of the vendored Swagger UI, and the supply-chain stage checks the vendored files against it (UI-13). |
+| FND-10 | **C** (`ci.yml`, `scripts/ci_plan.py`). CI runs dependent jobs: <ul><li>`lint` runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked`, `scripts/test_check_test_messages.sh`, and `scripts/check-test-messages.sh` (an assert whose message prints a secret-like or raw value fails).</li><li>`test`, `image`, `codeql-rust`, `fuzz`, and `fuzz-discovery` wait for `lint` (`needs: [changes, lint]`), so a `lint` failure skips them.</li><li>`test` and `image` run in parallel; `image` builds its own Rust binaries.</li><li>`e2e` and `e2e-load` wait for `image` and `chart`, not `test`.</li><li>`e2e`, `e2e-load`, `fuzz`, and `fuzz-discovery` set `fail-fast: true` on their matrices.</li><li>`chart` runs `helm lint --strict`, `scripts/check-release-chart.sh` (the release-pinned chart renders both mimic images by digest), `scripts/check-pins.sh` (pins in `images/Dockerfile` match `values.yaml`, `deploy/autoscaling/keda-values.yaml`, `docs/SPEC.md`, `docs/wiki/Install.md`, and `ci.yml`), `scripts/check-chart.sh`, and `scripts/check-autoscaling.sh`.</li><li>`docs` runs `scripts/check-release.sh`, `scripts/test_check_threat_model.sh`, `scripts/check-threat-model.sh`, and `scripts/test_release_notes.py`.</li><li>`hooks` runs `.claude/hooks/test_guard_bash.sh`, any `.agents/hooks/test_guard_*.sh` when present, and `jq empty` on `.claude/settings.json` and any `.agents/*.json` when present.</li><li>`security` runs `cargo deny` (advisories, licences, sources, and the Brotli bans of `deny.toml`) and `zizmor`.</li><li>`cooldown` runs `scripts/test_check_cooldown.py` and `scripts/check-cooldown.py`. Each new or bumped lockfile version must be at least 14 days old. Otherwise the check fails unless `scripts/cooldown-allowlist.toml` lists it with a reason (UI-13).</li><li>`vendored-ui` runs `scripts/test_vendor_swagger_ui.py` and `scripts/vendor-swagger-ui.py --check` (UI-13).</li><li>`trivy-config` runs `trivy config` on the rendered chart and `Dockerfile` (HIGH and CRITICAL fail).</li><li>`codeql-rust` and `codeql-actions` run CodeQL for Rust and GitHub Actions.</li><li>`gitleaks` and `actions/dependency-review-action` (on pull requests) run on every change.</li></ul> The `image` job scans `mimic`, `mimic-init`, and `mimic-valkey` with Trivy. `mimic-valkey` builds from `images/valkey/Dockerfile` (#570): the pinned upstream digest, then `apk upgrade --no-cache`, and nothing else. `image` scans this built image, not the upstream digest. `publish-valkey` publishes `ghcr.io/thaliph/mimic-valkey` on a push to `main` that changes `images/valkey/**` and weekly, signed with provenance and an SBOM. A pull request never pushes it. The chart pins the index digest of the published image, and `scripts/check-pins.sh` fails if `valkey.image` is not `ghcr.io/thaliph/mimic-valkey` with a digest. `image` also scans the Valkey reference of `values.yaml`. A new fixed CVE in that image fails CI until the weekly publish and a pin PR replace it. An accepted finding is listed in `.trivyignore.yaml` with its reason, its issue, and an expiry date, after which the scan fails again. A weekly and push-to-main OpenSSF Scorecard workflow (`scorecard.yml`) reports its result and gates no job. The `changes` job runs `scripts/test_ci_plan.py` first, then `scripts/ci_plan.py`. On `pull_request`, it diffs `$BASE` to `HEAD` with `--no-renames` so both sides of a rename appear. On `push`, if `$BEFORE` is a valid ancestor commit in history, it diffs `$BEFORE` to `HEAD` with `--no-renames`. Otherwise the diff is empty. A changed path sets categories: <ul><li>`rust`: `crates/`, `fuzz/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `deny.toml`, `scripts/cooldown-allowlist.toml`, `scripts/check-cooldown.py`, `scripts/test_check_cooldown.py`, `scripts/check-test-messages.sh`, `scripts/test_check_test_messages.sh`, `docs/SPEC.md`, and `deploy/helm/mimic/templates/crd.yaml`.</li><li>`image`: `crates/`, `images/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `Dockerfile`, `.dockerignore`, `scripts/check-image.sh`, `scripts/check-init-image.sh`, and `scripts/pinned-image.sh`.</li><li>`chart`: `deploy/`, `images/`, `Cargo.toml`, `scripts/check-chart.sh`, `scripts/check-release-chart.sh`, `scripts/check-pins.sh`, `scripts/check-autoscaling.sh`, `scripts/keda-chart.sh`, `scripts/lib/render-checks.sh`, `scripts/check-dashboards.py`, `scripts/test_check_dashboards.py`, `scripts/pin-chart.sh`, and `scripts/pinned-image.sh`.</li><li>`e2e`: `scripts/e2e.sh`, `scripts/e2e-load.sh`, `scripts/e2e/`, and `scripts/test_e2e_suites.py`.</li><li>`workflows`: `.github/` (except `.github/dependabot.yml` and `.github/workflows/scorecard.yml`), `scripts/ci_plan.py`, and `scripts/test_ci_plan.py`.</li><li>`tooling`: `.claude/`, `.agents/`, and `scripts/lib/guard-command.sh`.</li><li>`docs`: `docs/`, every `*.md` outside `tooling`, `scripts/check-release.sh`, `scripts/release-notes.py`, `scripts/test_release_notes.py`, `scripts/publish-wiki.sh`, `scripts/check-threat-model.sh`, and `scripts/test_check_threat_model.sh`.</li><li>`spec`: `docs/SPEC.md`.</li><li>`trivy`: `.trivyignore.yaml`.</li><li>`other`: any path outside every category, ADM-70 path, Swagger UI path, and narrowed `.github/` file.</li></ul> A gated job runs only when its gate is `true`: <ul><li>`lint`, `test`, `codeql-rust`, and `cooldown` on `rust`;</li><li>`hooks` on `tooling`;</li><li>`docs` on `docs`, `spec`, or `chart`;</li><li>`vendored-ui` on `crates/mimic-controller/ui/`, `scripts/vendor-swagger-ui.py`, or `scripts/test_vendor_swagger_ui.py`;</li><li>`security` on `rust`, `workflows`, `.github/dependabot.yml`, or `.github/workflows/scorecard.yml`;</li><li>`codeql-actions` on `workflows`, `.github/dependabot.yml`, or `.github/workflows/scorecard.yml`;</li><li>`chart` on `chart`, `spec`, `image`, `e2e`, ADM-70 inputs, `docs/wiki/Install.md`, or `docs/wiki/Operations.md`;</li><li>`trivy-config` on `chart`, `image`, or `trivy`;</li><li>`image` on `image`, `chart`, `e2e`, ADM-70 inputs, or `trivy`;</li><li>`e2e` and `e2e-load` on `image`, `chart`, or `e2e` (not `trivy`);</li><li>`fuzz` (PRX-28, ADM-36) on `crates/mimic-core/src/proxy/http1/`, `crates/mimic-core/src/proxy.rs`, `crates/mimic-core/src/mesh/refusal.rs`, `crates/mimic-core/src/mesh/reason.rs`, `crates/mimic-core/src/load/answer.rs`, `crates/mimic-core/src/load/summary.rs`, `Cargo.toml`, `Cargo.lock`, or `fuzz/`;</li><li>`fuzz-discovery` (DSC-23, PUL-20, MCK-20, LDT-18, GRP-10, MSH-13, MSH-66) on `crates/mimic-core/src/discovery/`, `crates/mimic-core/src/mock/`, `crates/mimic-core/src/mock.rs`, `crates/mimic-core/src/load/`, `crates/mimic-core/src/grpc/`, `crates/mimic-core/src/grpc.rs`, `crates/mimic-core/src/mesh/`, `crates/mimic-core/src/mesh.rs`, or `fuzz/`.</li></ul> Every gate is `true` for `other`, `workflows`, `schedule`, `workflow_dispatch`, an unknown event, a `push` without a valid ancestor commit, or an empty diff. `ci-ok` checks every job of `ci.yml`. It fails if any job fails or is cancelled. It accepts a skipped job only when that job's gate is `false`. `scripts/e2e.sh` splits its end-to-end checks into three independent suites: `core`, `discovery`, and `mesh-ha`. A caller selects one suite with `--suite <name>` or `E2E_SUITE=<name>`, and the default value `all` runs all three suites in sequence. Each suite starts from a clean `kind` cluster install and depends on no state from another suite. In `ci.yml`, the `e2e` job runs a matrix of all three suites across both Kubernetes versions with `fail-fast: true`. `ci-ok` accepts `e2e` only when every matrix leg succeeds or when `gate_e2e` is `false`. The `changes` job runs `scripts/test_e2e_suites.py`, which checks that every section of `scripts/e2e.sh` belongs to exactly one suite and matches the `ci.yml` matrix. A `v*` tag is released only from `main`, with multi-arch signed images, SBOM, provenance, and a digest-pinned signed chart. From F12, `release.yml` gates on `ci-ok`, tests its digests before it tags them, and supports a dry run (REL-04 to REL-11). |
 
 ### 12.2 F1 — Injection
 
@@ -5819,22 +6993,25 @@ Levels: **U** unit in `mimic-core`, **I** integration in `crates/*/tests`, **E**
 | INJ-05 | **U.** The `iptables-restore` input generated for IPv4 and for IPv6 is deterministic and: redirects inbound TCP to a local destination (`addrtype LOCAL`) to the inbound port except the excluded ports; returns outbound traffic of the proxy UID and on `lo`; redirects other outbound TCP to the outbound port; rejects outbound UDP to port 443 in `filter`; uses only mimic-owned chains (`MIMIC_INBOUND`, `MIMIC_OUTPUT`) plus one jump from each built-in chain it hooks, which it flushes first (§4). |
 | INJ-06 | **I.** `mimic-init` pipes the rules to `iptables-restore` and `ip6tables-restore` found on `PATH`, logs one JSON line `redirection installed` with the families and excluded ports, and exits 0; it skips IPv6 with an INFO log when the pod has no IPv6; it exits 1 with an ERROR log naming the family when a restore command fails or is missing, and 2 on an invalid variable (FND-01). It never logs other content of its environment. |
 | INJ-07 | **I.** The sidecar binds its inbound and outbound listeners from §10.3 before `/readyz` answers 200; the outbound listeners accept connections on loopback only. A connection without an original destination, or whose original destination is a sidecar listener, is closed and counted in `mimic_tcp_connections_total{direction,result}` (`no_original_dst` or `loop`, PRX-10); tunnelled connections are counted with `result="ok"` or `result="connect_error"`. |
-| INJ-08 | **I.** The webhook answers only HTTPS on `MIMIC_WEBHOOK_ADDR`. `POST /inject/namespace`, `/inject/pod` and `/inject/workload` with an `AdmissionReview` v1 return an `AdmissionReview` with the same `uid`, `allowed: true` and a base64 `JSONPatch` (or none when the patch is empty). A malformed body gets 400, a body over 4 MiB gets 413, another method gets 405, and an internal error gets `allowed: false` with a message (fail-closed). |
-| INJ-09 | **I.** Each admission writes one log line (`target` = `webhook`) with namespace, pod name or `generateName`, deployment, `result` (`injected`, `skipped`, `error`) and `reason`, and increments `mimic_webhook_admissions_total{result,reason}`. Neither the logs nor the metrics contain any env value, annotation value or other pod spec content (checked with a canary env value). |
+| INJ-08 | **I.** The webhook answers only HTTPS on `MIMIC_WEBHOOK_ADDR`. `POST /inject/namespace`, `/inject/pod` and `/inject/workload` with an `AdmissionReview` v1 return an `AdmissionReview` with the same `uid`, `allowed: true` and a base64 `JSONPatch` (or none when the patch is empty). A malformed body gets 400, a body over 4 MiB gets 413, another method gets 405, and an internal error gets `allowed: true` with the fallback patch of HA-03 (fail-open, amended by #635: it was `allowed: false`). |
+| INJ-09 | **I.** Each admission writes one log line (`target` = `webhook`) with namespace, pod name or `generateName`, deployment, `result` (`injected`, `skipped`, `error`, from #635 `fallback` at level WARN) and `reason`, and increments `mimic_webhook_admissions_total{result,reason}`. Neither the logs nor the metrics contain any env value, annotation value or other pod spec content (checked with a canary env value). |
 | INJ-10 | **U.** The certificate decision is a pure function of the stored certificates and the current time (passed in): no or unparsable CA → new CA and serving certificate; serving certificate missing, expiring within 30 days or with the wrong SAN → new serving certificate signed by the existing CA; otherwise keep. |
 | INJ-11 | **E.** After install, the webhook Secret holds a CA and a serving certificate for `<service>.<namespace>.svc`, the `caBundle` equals the CA, and `mimic_webhook_certificate_expiry_timestamp_seconds` is exposed. With 2 controller replicas both serve the same certificate; after a restart and a `helm upgrade` the certificate and `caBundle` are unchanged. The controller is unready until its CA is in every webhook's `caBundle`, the certificate is loaded (in that order) and the `MimicWorkload` cache is synced. |
-| INJ-12 | **E.** The chart installs the `MimicWorkload` CRD (an invalid `spec.mode` or a missing or invalid `spec.deployment` is rejected, a change of `spec.deployment` is rejected, `spec.mode` defaults to `discovery` up to F15 and to `none` from M0, NON-05), a `MutatingWebhookConfiguration` with the three webhooks of §7.1 (`failurePolicy: Fail`, `sideEffects: None`, `reinvocationPolicy: IfNeeded`, pod `CREATE` only, excluded namespaces), and the RBAC of §11: `kubectl auth can-i` as the controller service account is `yes` exactly for the listed verbs and `no` for creating Secrets, reading other Secrets, reading pods and patching another webhook configuration. Patching anything but `caBundle` of its own configuration as that account is denied by the `ValidatingAdmissionPolicy`. |
+| INJ-12 | **E.** The chart installs the `MimicWorkload` CRD (an invalid `spec.mode` or a missing or invalid `spec.deployment` is rejected, a change of `spec.deployment` is rejected, `spec.mode` defaults to `discovery` up to F15 and to `none` from M0, NON-05), a `MutatingWebhookConfiguration` with the three webhooks of §7.1 (`failurePolicy: Ignore` and `timeoutSeconds: 2` from #635, HA-01; `sideEffects: None`, `reinvocationPolicy: IfNeeded`, pod `CREATE` only, excluded namespaces), and the RBAC of §11: `kubectl auth can-i` as the controller service account is `yes` exactly for the listed verbs and `no` for creating Secrets, reading other Secrets, reading pods and patching another webhook configuration. Patching anything but `caBundle` of its own configuration as that account is denied by the `ValidatingAdmissionPolicy`. |
 | INJ-13 | **E.** In a namespace labelled `enabled` (Pod Security `privileged`), a Deployment with an HTTP readiness and liveness probe on its API port, a `tcpSocket` probe on a second port (rewritten to `/app-health/…` and its port still intercepted: a connection to it from another pod increments the inbound counter) and an init container that opens a TCP connection to a Service rolls out Ready: `mimic-init` terminated with exit code 0, `mimic-sidecar` running, the injected annotation present, no restart. A request from another pod to the app Service succeeds and increments the sidecar's `mimic_tcp_connections_total{direction="inbound",result="ok"}`; a request from the app container to another Service succeeds and increments `{direction="outbound",result="ok"}`. The pod's readiness probe points to `/app-health/…` on 15100. When the app's readiness path starts failing, the pod becomes NotReady, and Ready again when the path recovers. |
 | INJ-18 | **I.** The sidecar serves `GET /app-health/<container>/<kind>` on its admin port only for the probes in `MIMIC_APP_PROBES`, and 404 for any other path under `/app-health/`. For a `tcpSocket` probe it answers 200 when it connects to the port and 503 when the connection is refused or exceeds `timeoutSeconds`; for a `grpc` probe it answers 200 only when `grpc.health.v1.Health/Check` (h2c, the probe's `service`) answers `SERVING`, and 503 for `NOT_SERVING`, `UNKNOWN`, a gRPC error, a non-gRPC server, a refused connection or a timeout. For an `httpGet` probe: It forwards the original method, path, port and headers and answers the app's status code (2xx, 3xx without following, 4xx and 5xx unchanged). It answers 503 when the app refuses the connection or exceeds the probe's `timeoutSeconds`, and talks HTTPS without verifying the certificate when the probe's scheme is HTTPS. An invalid `MIMIC_APP_PROBES` exits with code 2 (FND-01). |
 | INJ-14 | **E.** From an injected app container, a UDP datagram to port 443 is refused (connected socket reports `ECONNREFUSED`), while DNS resolution over UDP 53 works. |
 | INJ-15 | **E.** On the cluster: pods of an unlabelled namespace are unchanged; in a `selected` namespace only the deployment with a `MimicWorkload` is injected; a pod labelled `disabled` in an `enabled` namespace is unchanged; a pod labelled `enabled` in an unlabelled namespace is injected; the controller's namespace is never injected; labelling a namespace does not restart its running pods. |
-| INJ-16 | **E.** With the controller scaled to 0, creating a pod in an `enabled` namespace fails (`FailedCreate` naming the webhook) while pods of unlabelled namespaces are created; once it is back, the ReplicaSet creates injected pods. In an `enabled` namespace enforcing Pod Security `baseline`, the injected pod is rejected by Pod Security (§11.1). |
-| INJ-19 | **I.** With `MIMIC_WEBHOOK_MAX_CONNECTIONS=4` and `MIMIC_WEBHOOK_REQUEST_TIMEOUT=500ms`: a TCP client that never starts TLS, and a TLS client that sends headers byte by byte without finishing, are each closed within the timeout (+ 1 s margin); while 4 such clients are connected, a well-formed AdmissionReview is answered once they are closed, within 2 × the timeout; an idle keep-alive connection is closed after 60 s (test with an injectable idle duration). Invalid values of both variables exit with code 2 (FND-01). |
+| INJ-16 | **E.** (Amended by #635, HA-05.) With the controller scaled to 0, a pod in an `enabled` namespace is created without a sidecar, and pods of unlabelled namespaces are created; once the controller is back, `kubectl rollout restart` creates injected pods. In an `enabled` namespace enforcing Pod Security `baseline`, the injected pod is rejected by Pod Security (§11.1). |
+| INJ-19 | **I.** With `MIMIC_WEBHOOK_MAX_CONNECTIONS=4` and `MIMIC_WEBHOOK_REQUEST_TIMEOUT=500ms`: a TCP client that never starts TLS, and a TLS client that sends headers byte by byte without finishing, are each closed within the timeout (+ 1 s margin); while 4 such clients are connected, a well-formed AdmissionReview is answered once they are closed, within 2 × the timeout; on the webhook listener, an idle keep-alive connection is closed after `MIMIC_WEBHOOK_REQUEST_TIMEOUT` (test with 1 s): with 2 slots held by idle connections, a well-formed AdmissionReview on a new connection is answered within the timeout + 1 s, and the idle connections are closed. On the sidecar API listener, an idle keep-alive connection stays open for 60 s (test with an injectable idle duration, and an open connection after 500 ms). Invalid values of both variables exit with code 2 (FND-01). |
 | INJ-20 | **I.** The controller watches its `MutatingWebhookConfiguration`: when a webhook's `caBundle` is changed or emptied by another client, the controller restores the Secret's CA in every webhook within 10 s, without issuing a new certificate (process test against the fake API server). |
 | INJ-21 | **U.** Every literal `env` value in the patch has each `$` doubled (`MIMIC_APP_PROBES` with a probe path `/x/$(HOME)/$$` and a header value `a$b` decodes, after applying the kubelet's expansion rules, to the original probes). A pod with an app container named `mimic-init` or `mimic-sidecar`, or with an init container named `mimic-init` and no `mimic-sidecar`, is skipped as `name-conflict`. |
 | INJ-22 | **I.** Running `mimic-init` twice, and after a first run whose IPv6 restore failed, results in rules that contain exactly one jump from each built-in chain per family (the fake restore scripts record the inputs; the generated input makes the jumps idempotent). **U.** With only `::1` (or no line) in `/proc/net/if_inet6` content, IPv6 is skipped; with a link-local or global address it is installed (unit test of the parser). |
 | INJ-23 | **E.** By default the chart runs 2 controller replicas with a PodDisruptionBudget `maxUnavailable: 1` and preferred anti-affinity on `kubernetes.io/hostname`; the controller NetworkPolicy exists and the webhook still admits pods with it applied; `helm uninstall` leaves the CRD and an existing `MimicWorkload`, and a reinstall with the same release name succeeds and keeps it. |
 | INJ-17 | **C.** `ghcr.io/thaliph/mimic-init` is built multi-arch, contains no shell, passes the image scan (no fixable HIGH/CRITICAL), and is signed with SBOM and provenance on release. The kind e2e runs on Kubernetes 1.33 (floor) and on the latest kind node image. |
+| INJ-24 | **U.** The injection patch sets `resources` of `mimic-init` to the `init_resources` of the injection configuration, as it sets those of `mimic-sidecar` (INJ-03). With the default configuration they are requests `10m` CPU and `16Mi` memory, limits `100m` CPU and `32Mi` memory; with `{}` the container has an empty `resources` and the rest of the patch is the same. |
+| INJ-25 | **U.** `MIMIC_INJECT_INIT_RESOURCES` is JSON, read as `MIMIC_INJECT_SIDECAR_RESOURCES` is (INJ-08). Absent, it has the default of INJ-24. A valid value replaces the default. A value that is not JSON for `resources` makes the controller exit `2` with a message that names the variable; the sidecar value is checked the same way. Pods still start: while the controller is down, the webhook has `failurePolicy: Ignore` (HA-01, HA-05). |
+| INJ-26 | **U.** The controller checks every quantity in `MIMIC_INJECT_SIDECAR_RESOURCES` and `MIMIC_INJECT_INIT_RESOURCES` at startup, with the Kubernetes quantity grammar. The grammar is a decimal number, then an optional suffix: `n`, `u`, `m`, `k`, `M`, `G`, `T`, `P`, `E`, `Ki`, `Mi`, `Gi`, `Ti`, `Pi`, `Ei`, or an exponent such as `e6`. These values pass: `100m`, `0.5`, `1Gi`, `128974848`, `129e6`. These values make the controller exit `2`: `abc`, `1.2.3Mi`, `-1`, an empty string, and a unit that does not exist. The controller also exits `2` if a request is greater than the limit of the same key, for `cpu`, `memory`, and every other key. The `ConfigError` names the variable and the resource key, for example `limits.memory`. It does not repeat the whole value. Pods still start (INJ-25). |
 
 ### 12.3 F2 — HTTP-aware proxy, access logs, RED metrics
 
@@ -5897,7 +7074,7 @@ from test CAs placed in a temporary `MIMIC_TRUST_DIR`.
 | TLS-09 | **I** (controller, fake API server answering `TokenReview`). `POST /v1/tls/intermediate` answers as §7.2 says: `200` with an intermediate for the posted key that chains to the root of (token namespace, requested deployment); `401` without token, with an unauthenticated token and with a token for another audience (the `TokenReview` is sent with `audiences: [mimic.platform.io]`); `403` for a pod name of another deployment and without bound-pod claim; `400`, `413`, `405`; `503` when the `TokenReview` call fails. The listener applies the INJ-19 limits with its own budget. |
 | TLS-10 | **I** (controller). Each sidecar API request writes one `sidecar_api` line with the §7.2 fields and increments `mimic_sidecar_api_requests_total{endpoint,result}`; a canary token and the posted key appear in no log line and no metric. |
 | TLS-11 | **U.** The injection patch adds what §7.1 "TLS trust wiring" lists, byte-identical for the same input: the two volumes (token audience, expiry, path), the sidecar mounts and variables, one `mimic-trust-<n>` per distinct app image in first-appearance order with its image, pull policy, command, security context, resources, mount and variables; in every app container and app init container the read-only `subPath` mount of its image and the five variables, except those its `env` defines; a literal `JAVA_TOOL_OPTIONS` gets mimic's options prepended, a `valueFrom` one is untouched. No mimic container mounts an app volume; app containers get no `mimic-token` mount. The new `name-conflict` cases skip the pod. |
-| TLS-12 | **U.** `MIMIC_TLS_EXCLUDE` is the sorted, deduplicated union of `spec.tls.exclude` of every `MimicWorkload` naming the deployment (absent when none); `MIMIC_TLS_CA` is the deployment's root, `MIMIC_CONTROLLER_URL` and `MIMIC_CONTROLLER_CA` as §7.1 says. **I.** An admission while the seed is not loaded gets `allowed: false`. |
+| TLS-12 | **U.** `MIMIC_TLS_EXCLUDE` is the sorted, deduplicated union of `spec.tls.exclude` of every `MimicWorkload` naming the deployment (absent when none); `MIMIC_TLS_CA` is the deployment's root, `MIMIC_CONTROLLER_URL` and `MIMIC_CONTROLLER_CA` as §7.1 says. **I.** An admission while the seed is not loaded gets `allowed: true` with the fallback patch of HA-03 (amended by #635: it was `allowed: false`). |
 | TLS-13 | **I** (`mimic-trust`, temporary root directory). With a Debian-style store, a RHEL-style store, an image whose own `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS` name extra files, and an image without store, it writes the five files of §7.1 with the documented contents and order, mode `0644`, duplicates removed, unparsable blocks skipped and counted; the PKCS12 file lists every bundle certificate as a trusted entry readable with password `mimic` (read back with the `p12-keystore` crate). It logs one JSON `trust bundle written` line (WARN `no image trust store` in the last case), exits 0; 1 when the output is not writable; 2 when `MIMIC_TRUST_CA` is missing or not a certificate. |
 | TLS-14 | **C.** `mimic-trust` in the `mimic` image (amd64 and arm64) is statically linked (no `PT_INTERP`, no `DT_NEEDED`); `scripts/check-image.sh` runs it in a `busybox:musl` container and in an empty (`scratch`) image with a store copied in, and both exit 0 with a bundle. |
 | TLS-15 | **I** (sidecar, fake sidecar API). With `MIMIC_TLS_CA` set, the sidecar is ready before it has an intermediate; it reads the token file for each request (a changed file sends the new token), posts its public key, and starts intercepting once it holds an intermediate that chains to `MIMIC_TLS_CA` (`mimic_tls_intermediate_expiry_timestamp_seconds` set); before that, and when the API fails, outbound TLS is passed through (`no_ca`) and failures are retried with the TLS-05 backoff (`result="error"`). An intermediate from another root is refused: ERROR `tls ca mismatch`, `result="mismatch"`, no interception. A 4 s intermediate is renewed about 2 s after issuance. A canary token appears in no log line, and no line contains `PRIVATE KEY`. A missing `MIMIC_CONTROLLER_URL` with `MIMIC_TLS_CA` set exits with code 2. |
@@ -6098,7 +7275,7 @@ route in place.
 | PUL-05 | **U.** Local view (§7.7): the summary is a function of the snapshot, its `ETag`, the `pulled` time and (from F10) the mode and latency factor; it lists every authority and endpoint with `method`, `template`, `grpc`, `exchanges` (the sum of `statuses`) and `statuses`, sorted keys, byte-identical for equal inputs (snapshot, `ETag`, `pulled`, mode and factor); it holds no sample, no field name and none of the PUL-03 canaries; without snapshot in discovery with factor 1 it is `{"authorities":{},"etag":null,"latency_factor":1,"mode":"discovery","pulled":null}` (amended by F10: up to F9 it was `{"authorities":{},"etag":null,"pulled":null}`). |
 | PUL-06 | **I.** Digest in the store (§7.3, §7.7): after a version 2 push `:meta` `outbound_digest` is `<version>:<SHA-256 of the :outbound bytes>`; after a version 1 push that leaves `:outbound` unchanged its hash part is unchanged and its version follows `version`; a deployment without `:outbound` holds the empty-string digest; `:report`, `:outbound` and the other `:meta` fields are byte-identical to what F8 writes for the same pushes. After an F8-style write (digest removed or left at an older version, `:outbound` changed), the route answers the projection of the stored bytes with their `ETag`, and an `If-None-Match` of the earlier `ETag` gets `200`. |
 | PUL-07 | **I.** Route (§7.7): a token of a pod of the deployment gets `200` `application/json` with `ETag` and `Cache-Control: no-store`, the body byte-identical to the `mimic-core` projection of the stored `:outbound`; the same `If-None-Match` gets `304` with the `ETag`, an empty body and no `GET` of `:outbound` (Valkey `INFO commandstats`); after a version 2 push that changes the outbound part the next pull is `200` with a new `ETag`, after a version 1 push it is still `304`; a deployment without data and one with inbound data only get `200` `{"authorities":{},"format":1}`; two replicas answer the same `ETag` and bytes. |
-| PUL-08 | **I.** Refusals (§7.7): missing, invalid and foreign-audience tokens get `401`; a pod of another deployment or without bound-pod claim `403`; a pod of namespace `b` naming a deployment that has data only in namespace `a` gets the empty set; over `MIMIC_SIDECAR_API_RATE` `429` with no `TokenReview`; `format` absent, `2` or `abc` `400` (`format`); a name that is not DNS-1123 `400`; `POST` and `PUT` `405` with `Allow: GET`; Valkey stopped `503` with `Retry-After: 1`; a corrupted `:outbound` `500` with one ERROR `stored report unreadable` (`key` `outbound`), the key left unchanged; a projection over `MIMIC_SIDECAR_API_MAX_EGRESS` (64Ki in the test) `507` (`egress_limit`) with one WARN `egress limit reached` (`reason` `projection`) per deployment. |
+| PUL-08 | **I.** Refusals (§7.7): missing, invalid and foreign-audience tokens get `401`; a pod of another deployment or without bound-pod claim `403`; a pod of namespace `b` naming a deployment that has data only in namespace `a` gets the empty set; over `MIMIC_SIDECAR_API_RATE` `429` with no `TokenReview`; `format` absent, `2` or `abc` `400` (`format`); a name that is not DNS-1123 `400`; `POST` and `PUT` `405` with `Allow: GET`; Valkey stopped `503` with `Retry-After: 1`; a corrupted `:outbound` `500` with one ERROR `stored report unreadable` (`key` `outbound`) for the whole failure streak (three pulls log it once, and a `200` answer from a good `:outbound` ends the streak), the key left unchanged; a projection over `MIMIC_SIDECAR_API_MAX_EGRESS` (64Ki in the test) `507` (`egress_limit`) with one WARN `egress limit reached` (`reason` `projection`) per deployment. |
 | PUL-09 | **I.** Builds and budgets (§7.7): 32 concurrent pulls of one deployment at a new digest make one build (`mimic_sidecar_api_egress_builds_total{result="ok"}` + 1) and 32 identical `200` answers; with `MIMIC_SIDECAR_API_EGRESS_BUDGET` twice a projection, pulls of three deployments in turn keep `mimic_sidecar_api_egress_cache_bytes` at most the budget and the least recently served is built again at its next pull; a projection that cannot fit while others are being sent gets `503` with `Retry-After: 1`; while pushes hold the whole `MIMIC_SIDECAR_API_BODY_BUDGET`, a pull that needs a build gets `503` and a pull answered from the cache or by `304` does not; a stale digest (PUL-06) takes the same share (it gets `503` too while the pushes hold the budget); an `:outbound` whose `STRLEN` plus `MIMIC_SIDECAR_API_MAX_EGRESS` exceeds the whole body budget (256Ki budget in the test) gets `507` (`egress_limit`) at every pull, never `503`, without a `GET` of `:outbound`, with one WARN `egress limit reached` (`reason` `stored`) and `mimic_sidecar_api_egress_builds_total{result="too_large"}` counting each; two deployments of the same name in two namespaces never get each other's projection from the cache. |
 | PUL-10 | **I.** Logs and metrics of the route: one `sidecar_api` line per pull with `endpoint` `/v1/workloads/{deployment}/egress`, `namespace`, `pod`, `deployment`, `result` (`ok`, `not_modified`, `unauthenticated`, `forbidden`, `invalid` with `reason` `format`, `egress_limit`, `unavailable`; `rate_limited` at DEBUG) and `bytes`; `mimic_sidecar_api_requests_total{endpoint="/v1/workloads/{deployment}/egress",result}` follows. With the SHR-10 canary pushes applied, no answer of the route, no line of stdout and no `/metrics` series holds a canary, its XXH3 hash or the token, and no series holds a template or an authority. |
 | PUL-11 | **I.** Controller configuration: `MIMIC_SIDECAR_API_MAX_EGRESS` at `0`, `63Ki`, `2Gi` or `abc`, and `MIMIC_SIDECAR_API_EGRESS_BUDGET` below `MIMIC_SIDECAR_API_MAX_EGRESS` or over `4Gi`, exit 2 before listening (FND-01); unset, they are `4Mi` and `32Mi`. |
@@ -6204,11 +7381,11 @@ Levels as in §12.2. The chart criteria are checked by `scripts/check-chart.sh` 
 | MON-13 | **E** (kind, folded into `scripts/e2e.sh` section `mon_02`). The `/metrics` of every controller pod, read after the application's rollout, together have a `# TYPE` line for every controller metric of the #385 table of §9 and a `mimic_limit` series for each controller name (a labelled family has no `# TYPE` line before its first series, and an admission reaches one replica only); one scrape of an injected sidecar has the same for the sidecar, `process_open_fds` included although the sidecar is non-dumpable (TLS-16); one scrape of the Valkey exporter has every name of the exporter list of §9. |
 | MON-14 | **E** (`helm template`, `scripts/check-chart.sh`). Bundled monitoring off (#379): with the defaults the render is still the golden file of MON-01, and the renders with `metrics.podMonitor.enabled`, `valkey.metrics.enabled` or `loadTest.enabled` hold no object named `<release>-prometheus*` or `<release>-grafana*`. `Chart.yaml` has no `dependencies`, and there is no `Chart.lock` or `charts/` in the chart directory. `helm lint --strict` passes for Prometheus on, Grafana on, both, and both with `valkey.metrics.enabled`, `metrics.podMonitor.enabled` and `loadTest.enabled`. |
 | MON-15 | **E** (`scripts/check-pins.sh`, `scripts/check-release-chart.sh`). The Prometheus, Grafana and k8s-sidecar references of `values.yaml` (`monitoring.prometheus.image`, `monitoring.grafana.image`, `monitoring.grafana.sidecarImage`) equal the stages `prometheus`, `grafana` and `k8s-sidecar` of `images/Dockerfile`, and a mismatch (a copy with one digest changed) fails the check. With both enabled, every `image:` of the render of the chart as published has `@sha256:`. |
-| MON-16 | **E** (`helm template`, `scripts/check-chart.sh`). With `monitoring.prometheus.enabled`: the Deployment `<release>-prometheus` has 1 replica, strategy `Recreate`, the image of the values, exactly the six arguments of §10.7 (none of the four disabled flags), a checksum annotation that changes when `metrics.podMonitor.interval` changes, `runAsUser` and `runAsGroup` 65534, `runAsNonRoot`, a read-only root filesystem, `allowPrivilegeEscalation: false`, `drop: [ALL]`, `RuntimeDefault`, the resources of the values, an emptyDir with `sizeLimit` `1Gi` mounted at `/prometheus`, the ConfigMap mounted read-only at `/etc/prometheus`, and probes on `/-/ready` and `/-/healthy`; the Service `<release>-prometheus` is `ClusterIP` with the single port 9090. |
+| MON-16 | **E** (`helm template`, `scripts/check-chart.sh`). With `monitoring.prometheus.enabled`: the Deployment `<release>-prometheus` has 1 replica, strategy `Recreate`, the image of the values, exactly the nine arguments of §10.7 (none of the four disabled flags; the three query limits from #563, ADM-76), a checksum annotation that changes when `metrics.podMonitor.interval` changes, `runAsUser` and `runAsGroup` 65534, `runAsNonRoot`, a read-only root filesystem, `allowPrivilegeEscalation: false`, `drop: [ALL]`, `RuntimeDefault`, the resources of the values, an emptyDir with `sizeLimit` `1Gi` mounted at `/prometheus`, the ConfigMap mounted read-only at `/etc/prometheus`, and probes on `/-/ready` and `/-/healthy`; the Service `<release>-prometheus` is `ClusterIP` with the single port 9090. |
 | MON-17 | **E** (`helm template`, `scripts/check-chart.sh`). The jobs of `prometheus.yml` are exactly those of the §10.7 table: names, `role: pod`, label selectors, namespaces (the release namespace; for `mimic-sidecar` and `mimic-load` none, i.e. all, or the set of `monitoring.prometheus.namespaces` plus the release namespace), port names, path `/metrics`, intervals, the drop of `Succeeded` and `Failed` pods, and target labels; `mimic-valkey` is present only with `valkey.metrics.enabled`. Equivalence: with `metrics.serviceMonitor.enabled`, `metrics.podMonitor.enabled` and `valkey.metrics.enabled` also on, for each ServiceMonitor and PodMonitor the job of the same `job` value has the same selector labels, port name, path, interval and the same `(source labels, target label, replacement)` relabel rules as the monitor, except `namespace` and `pod`: those are the Operator's implicit target labels, so the ServiceMonitor and the PodMonitors carry no relabelings for them (the ServiceMonitor has none at all, the PodMonitors name them only where §12.13 MON-01 lists them), and the comparison leaves them out, while `prometheus.yml` sets them for every job; a monitor changed in a copy of the chart without its job fails the check. No job scrapes a node, the kubelet, cAdvisor, the API server or Prometheus, and the file has none of `authorization`, `basic_auth`, `bearer_token`, `bearer_token_file`, `oauth2`, `tls_config`. |
 | MON-18 | **E** (`helm template`, `scripts/check-chart.sh`). RBAC: with `monitoring.prometheus.enabled` and `namespaces: []`, one ClusterRole `<release>-prometheus` with the single rule `apiGroups: [""]`, `resources: [pods]`, `verbs: [list, watch]`, bound by a ClusterRoleBinding to the ServiceAccount `<release>-prometheus`, and no Role; with `namespaces: [a, b]`, a Role and a RoleBinding with that rule in `a`, `b` and the release namespace (each once, also when the release namespace is listed) and no ClusterRole. With `monitoring.grafana.enabled`, the Role `<release>-grafana-dashboards` in the release namespace has the single rule `get`, `list`, `watch` on `configmaps`, its RoleBinding names the ServiceAccount `<release>-grafana`, and no ClusterRole or other Role names that ServiceAccount. Over every render of MON-14, no rule names `secrets`, `nodes`, `nodes/*`, `pods/exec`, `pods/log`, `pods/portforward` or `*`, or a verb other than `get`, `list`, `watch` in a monitoring object. |
 | MON-19 | **E** (`helm template`, `scripts/check-chart.sh`). With `monitoring.grafana.enabled`: the Deployment `<release>-grafana` has 1 replica, strategy `Recreate`, exactly the containers `grafana` and `dashboards` with the pinned images of the values, no init container, a checksum annotation that changes with `grafana.ini` and with the provisioning, `automountServiceAccountToken: false`, and the projected token volume mounted in `dashboards` only. The Secret `<release>-grafana-admin` has a 32-character alphanumeric `admin-password` (its template reads the existing Secret with `lookup` first, as the Valkey one does; kept across upgrades, MON-21); it is mounted read-only in `grafana` only, `grafana.ini` sets `security.admin_password` to `$__file{/etc/grafana-admin/admin-password}` (the `grafana` container has no env), no env of any container holds or references the password, and the password appears in no other rendered object. The rendered `grafana.ini` holds every setting of §10.7, and its `plugins.disable_plugins` lists every bundled datasource plugin but `prometheus`, the legacy `postgres` ID included (#407); the provisioned datasource has `uid` `mimic-prometheus`, `type` `prometheus`, URL `http://<release>-prometheus:9090` (the value of `monitoring.grafana.datasourceUrl` when set) and `editable: false`; the provider reads `/tmp/dashboards`; the `dashboards` container has `LABEL=grafana_dashboard`, `LABEL_VALUE=1`, `RESOURCE=configmap`, `NAMESPACE` the release namespace and no `REQ_URL`, `REQ_USERNAME` or `REQ_PASSWORD`. The Service `<release>-grafana` is `ClusterIP` with the single port 3000; there is no Ingress, HTTPRoute or PersistentVolumeClaim; `grafana` mounts a memory emptyDir on `/tmp`; the pod has `fsGroup` 472 and `supplementalGroups` [472] (§10.7: the sidecar writes the emptyDir of grafana's dashboards); both containers have `runAsNonRoot`, the UIDs of §10.7, a read-only root filesystem, `allowPrivilegeEscalation: false`, `drop: [ALL]`, `RuntimeDefault` and the resources of the values (Pod Security `restricted`, FND-08). |
-| MON-20 | **E** (`helm template`, `scripts/check-chart.sh`). With `networkPolicy.enabled`, Grafana on and `datasourceUrl` set, the Grafana NetworkPolicy has the rules of `datasourceEgress` after its DNS and API server rules, and with `datasourceUrl` empty it has none of them; with `datasourceUrl` empty the 9090 rule admits the bundled Prometheus only (MON-20 covers both cases). With `networkPolicy.enabled` and Prometheus on, the NetworkPolicy `<release>-prometheus` selects the Prometheus pods with `policyTypes: [Ingress, Egress]`; its ingress is TCP 9090 from the Grafana pods of the release when Grafana is on, and empty otherwise; its egress is exactly TCP 15100 to every namespace (or to the namespaces of `monitoring.prometheus.namespaces` and the release namespace), TCP 8081 to the controller pods, TCP 9121 to the Valkey pods only with `valkey.metrics.enabled`, and TCP 443 and 6443 to `networkPolicy.apiServerCIDR` (no peer when empty). With Grafana on, `<release>-grafana` selects the Grafana pods with both types; ingress TCP 3000 from the release namespace; egress exactly TCP 9090 to the Prometheus pods, UDP and TCP 53 to `loadTest.dnsSelector`, and TCP 443 and 6443 as above. With `networkPolicy.enabled: false` neither is rendered. With `loadTest.enabled` and Prometheus on, `loadTest.metricsFrom` empty falls back to the namespace peer as with `metrics.podMonitor.enabled` (MON-01), and a set value wins. The controller and Valkey NetworkPolicies are the same as with monitoring off. |
+| MON-20 | **E** (`helm template`, `scripts/check-chart.sh`). With `networkPolicy.enabled`, Grafana on and `datasourceUrl` set, the Grafana NetworkPolicy has the rules of `datasourceEgress` after its DNS and API server rules, and with `datasourceUrl` empty it has none of them; with `datasourceUrl` empty the 9090 rule admits the bundled Prometheus only (MON-20 covers both cases). With `networkPolicy.enabled` and Prometheus on, the NetworkPolicy `<release>-prometheus` selects the Prometheus pods with `policyTypes: [Ingress, Egress]`; its ingress is TCP 9090 from the Grafana pods of the release when Grafana is on, then TCP 9090 from the peers of `monitoring.prometheus.queryFrom` when it is set (ADM-67), and empty when neither applies; its egress is exactly TCP 15100 to every namespace (or to the namespaces of `monitoring.prometheus.namespaces` and the release namespace), TCP 8081 to the controller pods, TCP 9121 to the Valkey pods only with `valkey.metrics.enabled`, and TCP 443 and 6443 to `networkPolicy.apiServerCIDR` (no peer when empty). With Grafana on, `<release>-grafana` selects the Grafana pods with both types; ingress TCP 3000 from the release namespace; egress exactly TCP 9090 to the Prometheus pods, UDP and TCP 53 to `loadTest.dnsSelector`, and TCP 443 and 6443 as above. With `networkPolicy.enabled: false` neither is rendered. With `loadTest.enabled` and Prometheus on, `loadTest.metricsFrom` empty falls back to the namespace peer as with `metrics.podMonitor.enabled` (MON-01), and a set value wins. The controller and Valkey NetworkPolicies are the same as with monitoring off. |
 | MON-21 | **E** (kind, `scripts/e2e.sh` section `mon_21`, after `mon_02`). After an upgrade with `monitoring.prometheus.enabled` and `monitoring.grafana.enabled` (and `valkey.metrics.enabled` of `mon_02`), checked from pods of the release namespace. The Prometheus API is reached from a pod that the Prometheus NetworkPolicy admits: a pod carrying exactly the labels of that policy's ingress selector (the Grafana pods' labels, read from the live NetworkPolicy, not hard-coded). Within 120 s Prometheus `/-/ready` answers 200 from that pod and `/api/v1/targets` lists the `<release>-controller`, `mimic-sidecar` and `mimic-valkey` targets with health `up`, the injected pod's target carrying its `namespace`, `pod` and `deployment`; `POST /-/reload` and `POST /api/v1/admin/tsdb/snapshot` from that pod answer non-2xx. An unlabelled pod of the release namespace gets no HTTP answer from port 9090 (a timeout or a connection failure, status 0), so the policy is enforced, not vacuous. Grafana `/api/search` without credentials answers 401; with the admin credentials (read from the Secret into a variable, never printed) `/api/datasources/uid/mimic-prometheus/health` answers status `OK`, and a dashboard (uid `mimic-e2e`) put in a ConfigMap labelled `grafana_dashboard: "1"` by the test is listed by `/api/search` within 60 s, while one labelled `"0"` is not. The admin password appears in no log of any container of the release namespace (`grep -qF`, never printed), and a second `helm upgrade` with the same values keeps it (the sha256 of the Secret's data is unchanged). `kubectl auth can-i get secrets` answers `no` as the Prometheus and the Grafana ServiceAccounts, in the release namespace and in the app namespace.; the default login `admin:admin` gets 401. |
 | MON-22 | **E** (no cluster: `scripts/check-dashboards.py`, Python 3 standard library run with `python3 -I`, called by `scripts/check-chart.sh`). For every `deploy/helm/mimic/dashboards/*.json`: the file parses as JSON, is at most 150 KiB and equals its own re-serialisation with 2-space indentation and sorted keys; it holds every convention of §9.1 (`uid` equal to the base name and unique across files, `title`, `tags`, `id` null, `editable` false, `refresh` `30s`, `time`, `graphTooltip` 1, the single `dashboards` link, the variables of its dashboard with their queries); every `datasource` object anywhere in the file is `{"type": "prometheus", "uid": "${datasource}"}` and the string `mimic-prometheus` does not occur; panel types are in the §9.1 list, text panels are in `markdown` mode, no panel or link has a `url` and no panel has `alert`; every panel's unit is in the §9.1 list. Every PromQL expression (targets, variable queries, annotations), with `$__rate_interval` read as `1m`, `$__range` as `1h` and `$<var>` / `${<var>}` as a placeholder value, is tokenised; every metric name in it is a name of §9 (the backticked `mimic_*`, `process_*` and `redis_*` names of §9, the exporter list included) or `up`, with `_bucket`, `_count` and `_sum` accepted only after a §9 histogram; every label name obeys the §9.1 rule (labels of that metric, or of a metric inside the aggregation for `by`, the target labels, `le` on `_bucket`), and `without`, `label_replace`, `label_join` and a regex matcher on `authority` are absent. The panels of each file, by row and title, are exactly the rows of its §9.1 table, and every query the table lists for a panel is a query of that panel, once **C**, **S**, **V** and **L** are expanded and the table's escaped pipes read as plain ones. **U** (`scripts/test_check_dashboards.py`, run in CI with the other script tests): the shipped files pass, and a copy with each of these changes fails with a message naming the file and the cause: an unknown metric (`mimic_nope_total`), `_bucket` after a counter, an unknown label (`pod_ip` on `mimic_http_requests_total`), `by (authority)` over `mimic_store_writes_total`, a datasource uid `mimic-prometheus`, an `html` text panel, a duplicated `uid`, keys out of order, a file of 151 KiB, a panel missing from the §9.1 table. |
 | MON-23 | **E** (`helm template`, `scripts/check-chart.sh`). With the defaults no ConfigMap carries `grafana_dashboard` (the render is still the golden file of MON-01). With `monitoring.dashboards.enabled`, and also with `monitoring.grafana.enabled` alone, the render has exactly one ConfigMap per file of `dashboards/` (five), named `<release>-dashboard-<basename>`, in the release namespace, with the chart's labels and `grafana_dashboard: "1"`, and a single data key `<basename>.json` whose value is byte-identical to the file; `monitoring.dashboards.annotations` appear on each of them and on no other object. The two renders with and without `monitoring.dashboards.enabled` (Grafana off) differ by these ConfigMaps only. In a copy of the chart with one byte of a dashboard changed, the Grafana Deployment's checksum annotation is unchanged. `helm lint --strict` passes for `monitoring.dashboards.enabled`, and for it with `monitoring.grafana.enabled` and `monitoring.prometheus.enabled`. |
@@ -6240,7 +7417,7 @@ run), and **M**, a step the main session runs by hand and records on the issue.
 
 | ID | Criterion |
 |---|---|
-| REL-01 | **C** (`scripts/check-release.sh`, run in the chart stage of `ci.yml`). `[workspace.package].version` in `Cargo.toml`, and `version` and `appVersion` in `deploy/helm/mimic/Chart.yaml`, are the same string, which matches `^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$`; otherwise the script exits 1 with one line naming the file and the value. It is the version being released (`0.2.0-alpha.1` for F12, then `0.2.0-alpha.2`, …). The internal path dependencies (`mimic-core`, `mimic-runtime`) carry no `version` requirement, so a version change touches `Cargo.toml`, `Cargo.lock`, `Chart.yaml` and the golden render only. With it, `cargo test --workspace` and `helm lint --strict` pass, `mimic_build_info` reports `version="0.2.0-alpha.1"`, and every rendered object carries `app.kubernetes.io/version: "0.2.0-alpha.1"` and `helm.sh/chart: mimic-0.2.0-alpha.1`. |
+| REL-01 | **C** (`scripts/check-release.sh`, run in the `docs` job of `ci.yml`). `[workspace.package].version` in `Cargo.toml`, and `version` and `appVersion` in `deploy/helm/mimic/Chart.yaml`, are the same string, which matches `^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$`; otherwise the script exits 1 with one line naming the file and the value. It is the version being released (`0.2.0-alpha.1` for F12, then `0.2.0-alpha.2`, …). The internal path dependencies (`mimic-core`, `mimic-runtime`) carry no `version` requirement, so a version change touches `Cargo.toml`, `Cargo.lock`, `Chart.yaml` and the golden render only. With it, `cargo test --workspace` and `helm lint --strict` pass, `mimic_build_info` reports `version="0.2.0-alpha.1"`, and every rendered object carries `app.kubernetes.io/version: "0.2.0-alpha.1"` and `helm.sh/chart: mimic-0.2.0-alpha.1`. |
 | REL-02 | **C** (`scripts/test_release_notes.py`, run in CI). `CHANGELOG.md` (repository root, Keep a Changelog 1.1.0) starts with `## [Unreleased]`, then `## [0.2.0-alpha.1] - <YYYY-MM-DD>` with exactly the subsections `### Features`, `### Accepted limits` and `### Upgrade notes`, in that order. Features has one entry per feature F0 to F11 and one for monitoring (#378 to #385), each naming its issue. Accepted limits links `https://github.com/Thaliph/mock-server/blob/v<version>/docs/SPEC.md#111-accepted-limits` and the wiki Security page, and summarises the limits an operator meets first (capture is not a security boundary, roll back only out of mock, replay fidelity, whoever may edit a `MimicWorkload` decides the egress). Upgrade notes say at least: there is no upgrade from the legacy `v0.1.0` (uninstall it, install fresh); roll back only out of mock; a pre-release chart is installed with an explicit `--version`; the `v1alpha1` CRDs may change incompatibly before `0.2.0`; the CRDs are kept on uninstall. `scripts/release-notes.py <version>` prints that section's body without its heading, and exits 1 with a one-line reason when the section, its date, one of the three subsections or the spec link at the tag is missing, or when `[Unreleased]` is not the first section. |
 | REL-03 | **C** (`scripts/check-release.sh`). `docs/wiki/Home.md` has, before its first section, the line `This wiki documents mimic **<version>** (pre-release).` (without `(pre-release)` for a version without a pre-release part) with the workspace version, and describes F0 to F11 and monitoring; `docs/wiki/Install.md` installs `oci://ghcr.io/thaliph/charts/mimic --version <version>` and shows `cosign verify` for both images and the chart with the identity of REL-07; no page contains `No v2 release`; a `Load-test` page exists; every page of `docs/wiki/` is linked from `_Sidebar.md` and every `_Sidebar.md` link resolves to a page. `SECURITY.md` names the supported release and uses the same verify command. A mismatch exits 1 naming the file. |
 | REL-04 | **R** (`gates` job, `scripts/release-gates.sh`). Before any build, the run fails with one line naming the failed gate, and no other job starts, unless all of these hold: the event is a push of `refs/tags/v*` or a `workflow_dispatch` on `refs/heads/main` (any other ref is refused); on a tag push the tag is `v` + the workspace version; the version matches the pattern of REL-01; the commit is on `main` (compare status `behind` or `identical`); the latest check run named `ci-ok` on the commit concluded `success`; `scripts/check-release.sh` and `scripts/release-notes.py <version>` pass; none of `ghcr.io/thaliph/mimic:<version>`, `ghcr.io/thaliph/mimic-init:<version>` and `ghcr.io/thaliph/charts/mimic:<version>` exists; no GitHub release `v<version>` exists; on a dry run no tag `v<version>` exists, on a tag push the tag points to the run's commit. The tag value reaches shell only through `env:`. A dry run of a branch where the workspace version is `0.1.0` is refused because `ghcr.io/thaliph/mimic:0.1.0` exists (the script is run locally for that check, `gh` and `docker` only). |
@@ -6296,7 +7473,7 @@ Levels as in §12.2, plus **F**, a fuzz target run by CI. Criteria `GRP-xx`; the
 | GRP-06 | **U.** Bounds: 32 nested messages are read as messages and the 33rd level is a string or bytes; 4096 fields are read and 4097 are an error at the top level and leave a nested payload as bytes; 256 KiB is read and 256 KiB + 1 is an error; a 200 000-level nested input does not overflow the stack; no input panics (property, random bytes). |
 | GRP-07 | **U.** Canonical JSON (§6.2): `{"1": "abc", "2": {"1": 5}}` for its encoding; repeats as arrays; `$bytes`, `$fixed32` and `$fixed64` forms; keys in numeric order; the same bytes always give the same text. |
 | GRP-08 | **U.** Round trip: for a canonical encoding, `encode(from_json(to_json(decode(b))))` is `b` (property, ≥ 10 000 random trees); `from_json` refuses a depth beyond 32, a key that is not a canonical field number (`0`, `01`, `a`), a negative or fractional number, a boolean, a null, an empty array, a nested array, an unknown `$` key, and an encoding beyond 256 KiB. |
-| GRP-09 | **U.** A recorded 4 KiB message (a fixture holding every wire type, nested messages, a repeated field and a string) decodes to its expected JSON, the decoder allocates less than 8 times the input, and the JSON re-encodes to the fixture. |
+| GRP-09 | **U.** A recorded 4 KiB message (a fixture holding every wire type, nested messages, a repeated field and a string) decodes to its expected JSON, the decoder allocates less than 8 times the input, and the JSON re-encodes to the fixture. On any payload, the decoder allocates at most 36 times the input (64-bit targets). Adversarial payloads of 2-byte fields (4096 varints, 4096 empty values, nested one-field payloads, 31 levels of 128 fields) stay at or below this bound. |
 | GRP-10 | **F.** A fuzz target `grpc` feeds arbitrary bytes, split at arbitrary offsets, to the frame parser (the same messages whatever the split) and each payload to the wire reader and the gzip decoder: no panic, no allocation beyond the bounds of §6.2, and a payload that decodes writes JSON that reads back, whose encoding decodes and re-encodes to the same bytes. Same CI schedule as DSC-23. |
 | GRP-11 | **D** (review). §6.2 describes the decoded form; the security review of #459 finds no recursion beyond depth 32, no allocation beyond the bounds, and a bounded gzip inflation. |
 | GRP-12 | **U.** Metadata (§6.3): `authorization: Bearer x` gives `Bearer mimic-token`, `x-api-key` gives `mimic-api-key`, a neutral name and value are kept; any `-bin` value (`trace-bin`, `x-note-bin`, any case) gives `mimic-secret`, and `authorization-bin` gives `mimic-auth`; a name of the extra names gives `mimic-secret`. |
@@ -6320,9 +7497,9 @@ Levels as in §12.2, plus **F**, a fuzz target run by CI. Criteria `GRP-xx`; the
 | GRP-30 | **U** and **I** (controller, real Valkey). Upgrade safety (§7.3): everything a controller writes after pushes of gRPC traffic (inbound, outbound, both) is read by the rules of F13 (`:report` version 1 and `:outbound` version 2 and holds no inbound scope, no `trailers`, no gRPC body, no unknown field), `:grpc` is absent without gRPC samples and has the bounds and the TTL of the parts, the reads of §7.5 and `format=2` hold the messages, `format=1` does not, a later push without gRPC data keeps the messages (the write applies `:grpc` and splits again), `split_grpc` then `apply_grpc` gives the report back, and the `format=2` `ETag` changes when only `:grpc` changes while the `format=1` one does not. |
 | GRP-31 | **U.** Replay (§8, `mimic_core::mock`): a sample whose response message is `{"1": "alice", "2": {"1": 5}, "3": [1, 2]}` is answered with the body `00` + 4-byte big-endian length + the bytes that `Message::from_json(..).encode()` gives (the frame is read back by `grpc::frame::Parser` as one identity frame whose payload decodes to the same JSON), `content-type: application/grpc`, `content-length` equal to the body, and trailers `grpc-status: 0`; recorded trailers `grpc-status: 5`, `grpc-message: not found` and `x-neutral: v` are sent in that order, `x-trace-bin` (placeholder) and the framing names are not; a trailers-only sample (status and message in the response headers, no message) gives status 200, no body and trailers from the headers; a status `0` sample without a message gives the empty message; no recorded status gives `0`; a message recorded from a JWT and a `ghp_` token is replayed with the strings `mimic-jwt` and `mimic-token`, the other fields unchanged, and no `eyJ` or `ghp_` byte in the body |
 | GRP-32 | **U.** Matching (§8): two samples of one method whose request messages are `{"1": "a"}` and `{"1": "b"}` and whose responses differ: a request carrying the framed `{"1": "b"}` gets the second with `x-mimic-match: exact`; `{"1": "b", "2": 7}` gets it as `endpoint`; `{"1": "zzz"}` and a request with no body get `fallback` (the most frequent status, the first sample); a request whose message is a placeholder in the sample (`mimic-token`) or whose field has a placeholder is not compared on that field; a gzip request message (`grpc-encoding: gzip`) matches as the plain one; a compressed frame under `br`, a truncated frame and a message over 256 KiB give no fields. |
-| GRP-33 | **I** (sidecar in mock, real `h2c` client, `mock_rig`). A set recorded by the recorder from a framed request and response message and trailers (`grpc-status: 0`, `x-neutral`) is answered over h2c to a unary call: status 200, `content-type: application/grpc`, the recorded response frame byte for byte (the placeholders included), the trailers, `x-mimic-match`; a second call with another request message gets the sample of that message; an `grpc-status: 5` sample gives its status and message in the trailers and no frame; an unrecorded method is `599`; the destination receives no connection; the access line has `grpc_status` as replayed. |
+| GRP-33 | **I** (sidecar in mock, real `h2c` client, `mock_rig`). A set recorded by the recorder from a framed request and response message and trailers (`grpc-status: 0`, `x-neutral`) is answered over h2c to a unary call: status 200, `content-type: application/grpc`, the recorded response frame byte for byte (flag 0, the 4-byte length and the payload; the placeholders included), the trailers, `x-mimic-match`; a second call with another request message gets the sample of that message; an `grpc-status: 5` sample gives its status and message in the trailers and no frame; an unrecorded method is `599`; the destination receives no connection; the access line has `grpc_status` as replayed. |
 | GRP-34 | **I** (sidecar pull, fake controller). The pull asks `?format=2`; a fake controller of F13 or of 0.2.0-alpha.3 (`400` to every format but 1, `format=1` served) makes the same pull ask `?format=1` at once, with no wait between the two requests, and the snapshot is the set of format 1 (a gRPC call is answered with the empty message); the next pulls ask `format=1` and every 10th pulls `format=2` first; one INFO `egress format 2 refused, using format 1` is written; once the fake answers format 2 the sidecar holds the set of format 2 and replays the message; a `400` to `format=1` too is a failed pull (`mimic_egress_pulls_total{result="error"}`); a controller of this version answers `format=2` at the first request, with the `ETag` `"2-…"`. |
-| GRP-35 | **E.** On kind (`scripts/e2e.sh`, after GRP-28): `grpc-a`'s `MimicWorkload` set to `mock` and `grpc-b` scaled to 0, the client of `grpc-a` still gets `OK` and the recorded response message (placeholders as strings, field numbers) for its call, with no canary; `grpc-b` receives nothing. |
+| GRP-35 | **E.** On kind (`scripts/e2e.sh`, after GRP-28): `grpc-a`'s `MimicWorkload` set to `mock` and `grpc-b` scaled to 0, the client of `grpc-a` still gets `OK` and the recorded response message for its call: the bytes of the whole message (every field, the placeholders as strings), not the placeholder alone. The logs and the reports of `grpc-a` and `grpc-b` hold no canary. `grpc-b` receives nothing. |
 | GRP-36 | **D** (review). Security review of #463: a replay holds placeholders only (the report never held a raw value; the mock re-encodes what it was given), no Secret overrides it, `-bin` trailers are not replayed, the message is bounded by §6.2, and a request message is redacted before it is compared and never logged; `docs/wiki/Mock-mode.md` has a gRPC section; `CHANGELOG.md` `[Unreleased]` names the replay, `format=2` as the default pull and the fallback to `format=1`. |
 | GRP-37 | **I** (sidecar, a real `h2c` gRPC server, which writes its SETTINGS at accept). Inbound, in discovery: the client's preface sent 10 ms after the connection is opened is detected as HTTP/2, the call is relayed and recorded (`mimic_discovery_exchanges_total{direction="inbound",result="recorded"}` 1, a version 3 report); a destination that writes a banner (`220 hello\r\n`) is tunnelled with no added wait (the banner reaches the client in under 500 ms on loopback, far below the 30 s detection stall a wait would cost). **U** (`could_be_h2_settings`): a SETTINGS header with length 0, 6 and 18, and its prefixes, are accepted; another type, a flag, a stream id, a length of 7 or over 16384, and a banner are not. |
 | GRP-38 | **U.** Steps (§6.4, `grpc::record::steps`): a body of 5 frames and marks that show them arriving at 0, 50, 100, 100 and 400 ms gives 4 steps whose messages are the 2nd to 5th, with `delay_ms` 53, 53, 0 and 304 (the largest whole number of the bucket of 50, 50, 0 and 300); several frames in one chunk have delay 0; a message split over chunks arrives with its last chunk; no marks give delay 0; 70 frames give 63 steps; a gzip frame under `grpc-encoding: gzip` is read, one under `br` ends the list; a frame that is not a message, a bad flag and a partial last frame end the list with the steps before them; `bucketed` (the delay rounding) gives 0 for 0, 1 for 1, 2 for 2, 53 for 50, 107 for 100, 131 072 for 131 073 and more, is idempotent and never below its input up to 131 072; `single_message` is true for one frame and false for none, two, a partial one and a bad flag. |
@@ -6331,11 +7508,28 @@ Levels as in §12.2, plus **F**, a fuzz target run by CI. Criteria `GRP-xx`; the
 | GRP-41 | **U.** Replay (§8, `mimic_core::mock`): a sample with a response message and 3 steps is answered with the first frame as `body`, the three step frames in order (flag 0, `Message::from_json(..).encode()`), delays `(d × f + 50) / 100` for factors 100, 250, 0 and 10 000 (the sums `stream_offsets` gives are cumulative, 0 for factor 0), a cumulative offset capped at 300 000 ms, trailers as for a unary sample, and no `content-length`; a sample without `stream` is answered byte for byte as before #464 (with `content-length`). |
 | GRP-42 | **I** (sidecar, a real `h2c` gRPC server that sends 5 messages 100 ms apart, then `grpc-status: 0`, `-bin` trailer included). Inbound, in discovery: the call is relayed unchanged (bytes, order, trailers, timing within 50 ms); the next push is version 3 and its sample holds 4 steps with `delay_ms` values that are bucket bounds from 107 up (no exact time) and the redacted messages, the `grpc-status` trailer; a client-streaming call (3 request messages, one response) and a bidirectional one (2 and 2) are relayed and recorded as before: the first response message and no `stream`; a stream whose body is over 256 KiB is relayed whole and recorded without messages (`too_large`). |
 | GRP-43 | **I** (controller, real Valkey). A version 3 push whose sample holds a `stream` is `200`; `:grpc` holds the redacted steps and no raw byte, `:report` and `:outbound` hold the sample without them (a controller of 0.2.0-alpha.3 or F13 reads both as before: version 1 or 2, the check passes, no `stream`, no trailers); a push that holds a JWT in a step is stored as `mimic-jwt`; `?format=2` of the egress route holds the steps and `?format=1` does not; `?format=2` follows a change of `:grpc` alone with a new `ETag` and `?format=1` does not; a stream over the bounds in a push is `400`. |
-| GRP-44 | **I** (sidecar in mock, real `h2c` client, `mock_rig`). A set recorded by the recorder from a server-streaming call of 5 messages 100 ms apart is answered over h2c: status 200, the 5 messages in order, then the trailers (`grpc-status: 0`, `x-neutral`, no `-bin`); the first message arrives with the head and each next one 107 ms ± 20 ms after the one before (factor 100), 214 ms ± 20 ms with factor 200, together with no delay with factor 0; no `content-length`; `mimic_mock_pending` is 1 during the replay and 0 after it; the access line is written once with `mock` `exact` and `grpc_status` 0. |
+| GRP-44 | **I** (sidecar in mock, real `h2c` client, `mock_rig`). A set recorded by the recorder from a server-streaming call of 5 messages 100 ms apart is answered over h2c: status 200, the 5 messages in order, then the trailers (`grpc-status: 0`, `x-neutral`, no `-bin`); the first message arrives with the head and each next one 107 ms after the one before (factor 100; from 87 ms to 257 ms), 214 ms with factor 200 (from 194 ms to 364 ms), together within 200 ms with factor 0; no `content-length`; `mimic_mock_pending` is 1 during the replay and 0 after it; the access line is written once with `mock` `exact` and `grpc_status` 0. |
 | GRP-45 | **I** (sidecar in mock, as GRP-44). A client that resets the stream (`RST_STREAM`) after the 2nd message stops the replay: no more message is written within 500 ms, `mimic_mock_pending` is 0 within 500 ms, the connection serves another call, and 100 streams reset the same way leave the task count and the pending gauge as they were; a connection closed by the client during a replay does the same. |
-| GRP-46 | **E.** On kind (`scripts/e2e.sh`, after GRP-28 and GRP-35): a server-streaming method of the Python gRPC service (5 messages 200 ms apart, one of them holding a secret-looking field) is called by `grpc-a`'s client through `grpc-b`; the report for `grpc-b` holds 4 steps (placeholders, no canary, `delay_ms` bucket values); with `grpc-a` in `mock` and `grpc-b` scaled to 0 the client gets the 5 messages in order (the first as recorded, the others over at least 600 ms in all) and `OK`. |
+| GRP-46 | **E.** On kind (`scripts/e2e.sh`, after GRP-28 and GRP-35): a server-streaming method of the Python gRPC service (5 messages 200 ms apart, one of them holding a secret-looking field) is called by `grpc-a`'s client through `grpc-b`; the report for `grpc-b` holds 4 steps (placeholders, no canary, `delay_ms` bucket values); with `grpc-a` in `mock` and `grpc-b` scaled to 0 the client gets the 5 messages in order (the first as recorded, the others over at least 600 ms in all) and `OK`. At the end of the test `grpc-b` is scaled back to its replicas. |
 | GRP-47 | **F.** The `grpc` fuzz target also feeds arbitrary bytes and arbitrary marks to `steps`: no panic, at most 63 steps, every `delay_ms` a bucket bound, marks in any order give steps in order, no allocation beyond the bounds of §6.2. |
 | GRP-48 | **D** (review). Security review of #464: memory per stream is bounded (64 messages, 256 KiB, 256 marks in the capture budget; a replay holds a shared answer, one timer and one slot), no timer is unbounded (300 s), a cancel frees them, no exact timestamp or raw message reaches Valkey, a log or a label, steps are redacted before the sample exists and again by the controller, the stream joins the unreleased format 2 and `format=1` stays what a sidecar of 0.2.0-alpha.3 reads; `docs/wiki/Mock-mode.md` and `docs/wiki/Reading-the-API.md` describe streams; `CHANGELOG.md` `[Unreleased]` names them. |
+
+#### Replay edges (#489)
+
+Edge cases of the replay of #463 and #464, found in the reviews of #488 and #499. Levels as
+above. The tests of GRP-33 and of GRP-72 also cover the points that these reviews raised:
+GRP-33 compares the frame bytes (flag, length, payload), and GRP-72 holds the shutdown during
+the wait for the HTTP/2 SETTINGS.
+
+| ID | Criterion |
+|---|---|
+| GRP-66 | **U** (`mimic_core::mock`, as GRP-31). A sample whose response headers hold `grpc-encoding: gzip`, `grpc-accept-encoding: gzip` and `x-neutral: v` is answered with the header `x-neutral: v` and with neither encoding header. A recorded trailer `grpc-encoding: gzip` is not replayed either. The frame of the body has flag 0. The other headers keep their order. |
+| GRP-67 | **U** (as GRP-32). A sample recorded as `application/grpc` and a request with `content-type: application/grpc+proto` (and one with `Application/GRPC`) get tier `exact` with the sample of the same message. A sample recorded as `application/grpc+proto` and a request of `application/grpc` do the same. A field in the `volatile` list of the endpoint under one name of the family is also left out of the comparison for the other. A request of `application/grpc+json` has no message fields and gets tier `fallback`. |
+| GRP-68 | **U** (as GRP-31). A sample with the trailers `grpc-status: 5`, `x-bad: a<LF>b` and `x-neutral: v` is answered with the trailers `grpc-status: 5` and `x-neutral: v`. A sample whose `grpc-status` trailer is `5<LF>` is answered with `grpc-status: 0`, and with the status of its response header when that is valid. A `grpc-status` of `abc`, of `+5`, of `5<LF>`, of 11 digits or empty is invalid too. The distinct names of the trailers dropped (`grpc-status`, `x-bad`) are in `Index::invalid_trailers`, in byte order, with no value. A set without such a trailer gives an empty list. |
+| GRP-69 | **I** (sidecar, `Snapshot`, captured logs). Installing a snapshot with two samples that hold the trailer `x-bad` with a control character, `secret-value` as part of the value, writes one WARN `mock trailer invalid` with `count` 1 and `names` `x-bad`. The line has no part of the value. A set with 17 such names writes `count` 17 and in `names` the first 16 in byte order. Installing a snapshot without such a trailer writes none. |
+| GRP-70 | **I** (sidecar, as GRP-42, a real `h2c` gRPC server). The server answers a stream of 5 messages 100 ms apart with `content-type: Application/GRPC`. The sample of the next push has 4 steps, as for `application/grpc`. A request with `content-type: Application/GRPC` is a gRPC call for the recorder too: its sample keeps the response trailers, as for `application/grpc`. |
+| GRP-71 | **I** (sidecar in mock, as GRP-44) and **U**. A set whose latency histogram draws about 1.6 s and whose stream paces 400 ms is answered with the head after the latency, then each message 430 ms after the one before (from 250 ms to 581 ms): the pace counts from the head, not from the request. `mimic_core::mock::offsets` of two delays of 200 s gives 200 000 and 300 000 ms. |
+| GRP-72 | **U** (sidecar, `first_bytes`, a local server that writes its HTTP/2 SETTINGS header at accept, no client byte). A shutdown during the wait of §4.1 for the client preface ends the detection within 500 ms with `Early::Shutdown`, not after the stall. |
 
 ### 12.17 F15 — Explorer UI shell and the Workloads tab (#465)
 
@@ -6413,13 +7607,14 @@ Levels as in §12.2, plus **M** (main session, recorded on the PR).
 |---|---|
 | CHT-01 | **E** (`helm lint`, `scripts/check-chart.sh`). `helm lint --strict deploy/helm/mimic -f deploy/helm/mimic/values-production.yaml` passes. |
 | CHT-02 | **E** (`helm template`, `scripts/check-chart.sh`). Pod Security `restricted` for every pod template of the overlay render: no `hostNetwork`, `hostPID`, `hostIPC` or `hostPath` volume; `runAsNonRoot: true` and `seccompProfile.type: RuntimeDefault` on the pod or on each container; every container and init container has `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]` and no `capabilities.add`. The overlay adds no privilege: no rendered container adds a capability (`mimic-init`, which needs `NET_ADMIN` and `NET_RAW`, is injected, not rendered). |
-| CHT-03 | **E** (`helm template`, `scripts/check-chart.sh`). Every container and init container of the overlay render has `resources.requests` with `cpu` and `memory`, and `resources.limits` with `memory`. The controller, Valkey and exporter containers and the injected sidecar (`MIMIC_INJECT_SIDECAR_RESOURCES`) also have `limits.cpu`. Two containers are outside this check: `mimic-init` (added to injected pods by the webhook, which sets no resources: a gap of the injection patch, §7.1) and `mimic-load` (resources from the controller's `MIMIC_LOAD_RESOURCES` default, not a chart value). They are not in the render. |
+| CHT-03 | **E** (`helm template`, `scripts/check-chart.sh`). Every container and init container of the overlay render has `resources.requests` with `cpu` and `memory`, and `resources.limits` with `memory`. The controller, Valkey and exporter containers and the injected sidecar (`MIMIC_INJECT_SIDECAR_RESOURCES`) also have `limits.cpu`. The injected `mimic-init` (`MIMIC_INJECT_INIT_RESOURCES`) has requests with `cpu` and `memory` and limits with `cpu` and `memory`. One container is outside this check: `mimic-load` (resources from the controller's `MIMIC_LOAD_RESOURCES` default, not a chart value). It is not in the render. |
 | CHT-04 | **E** (`helm template`, `scripts/check-chart.sh`). Every `image` of the overlay render, and the values of `MIMIC_INJECT_SIDECAR_IMAGE` and `MIMIC_INJECT_INIT_IMAGE`, is `repository@sha256:` followed by 64 lowercase hex digits; no reference is by tag alone. `image.digest` and `inject.initImage.digest` of the overlay are set. |
-| CHT-05 | **E** (`helm template`, `scripts/check-chart.sh`). The overlay render has: the controller Deployment with 3 replicas and two `topologySpreadConstraints` (`maxSkew: 1`, `whenUnsatisfiable: ScheduleAnyway`, on `topology.kubernetes.io/zone` and on `kubernetes.io/hostname`, selecting `app.kubernetes.io/name: mimic-controller`); the PodDisruptionBudget `<release>-controller` with `maxUnavailable: 1`; `priorityClassName: mimic-critical` on the controller and Valkey pods; the ServiceMonitor `<release>-controller`, the PodMonitors `<release>-sidecar` and `<release>-valkey`, and the Valkey exporter; no object `<release>-prometheus*` or `<release>-grafana*`, no MimicLoadTest CRD and no ValidatingAdmissionPolicy `mimic-load-job` (the one of `<release>-injector` stays); `networkPolicy.webhookFrom` holds one `ipBlock`; `MIMIC_LOG` of the controller and `MIMIC_LOG` of the injected sidecars are `info`; `valkey.persistence.enabled` is true. |
-| CHT-06 | **E** (`scripts/check-chart.sh`). `values-production.yaml` holds no secret: no non-empty scalar at a key path that names a password, passwd, token, secret, credential or private key, and no PEM block (`-----BEGIN`) or known token prefix (`AKIA`, `ghp_`, `sk_live_`). |
+| CHT-05 | **E** (`helm template`, `scripts/check-chart.sh`). The overlay render has: the controller Deployment with 3 replicas and two `topologySpreadConstraints` (`maxSkew: 1`, `whenUnsatisfiable: ScheduleAnyway`, on `topology.kubernetes.io/zone` and on `kubernetes.io/hostname`, selecting `app.kubernetes.io/name: mimic-controller`); the PodDisruptionBudget `<release>-controller` with `maxUnavailable: 1`; `priorityClassName: mimic-critical` on the controller and Valkey pods; the ServiceMonitor `<release>-controller`, the PodMonitors `<release>-sidecar` and `<release>-valkey`, and the Valkey exporter; no object `<release>-prometheus*` or `<release>-grafana*`, no MimicLoadTest CRD and no ValidatingAdmissionPolicy `mimic-load-job` (the one of `<release>-injector` stays); `networkPolicy.webhookFrom` holds one `ipBlock`; `MIMIC_LOG` of the controller and `MIMIC_LOG` of the injected sidecars are `info`; `valkey.persistence.enabled` is true; from #635 `valkey.ha.enabled` is true (HA-13). |
+| CHT-06 | **E** (`scripts/check-chart.sh`). `values-production.yaml` holds no secret: no non-empty scalar other than a boolean at a key path that names a password, passwd, token, secret, credential or private key, and no PEM block (`-----BEGIN`), known token prefix (`AKIA`, `ghp_`, `sk_live_`) or JWT (`eyJ` followed by a dot-separated token). The rules are in `scripts/lib/render-checks.sh`, shared with ADM-68. |
 | CHT-07 | **M** (main session, recorded on the PR). `trivy config` on a directory holding the overlay render (`helm template … -f values-production.yaml`) reports no HIGH or CRITICAL finding. |
 | CHT-08 | **E** (kind, `scripts/e2e.sh` section `cht_08`). One install with the overlay, with the kind adaptations listed in the script header (locally built images by tag, no Prometheus Operator CRDs, no webhook source CIDR, a PriorityClass `mimic-critical` created by the script): the controller Deployment has 3 Ready replicas, the Valkey StatefulSet is Ready, and the live PodDisruptionBudget, topology spread constraints and priority class are those of CHT-05. |
 | CHT-09 | **D** (review). `docs/wiki/Install.md` has a section *Production install* that explains each value of the overlay and each placeholder; `docs/wiki/Configuration.md` lists `controller.priorityClassName`, `valkey.priorityClassName` and `controller.topologySpreadConstraints`, and the overlay's values that differ from the defaults. |
+| CHT-10 | **E** (`helm template`, `scripts/check-chart.sh`). The rules of every `Role` and `ClusterRole` in five renders are the lines of `scripts/rbac-allowlist.txt`. The renders are: the default values; the overlay `values-production.yaml`; `loadTest.enabled`, `valkey.ha.enabled`, `valkey.metrics.enabled`, `metrics.podMonitor.enabled`, `monitoring.prometheus.enabled`, `monitoring.grafana.enabled` and `monitoring.dashboards.enabled` all set to `true`; `monitoring.prometheus.enabled` with `monitoring.prometheus.namespaces` set to `[apps]`; `mesh.enabled=false` with `loadTest.enabled=true`. The file has one line per rule: `Kind/name\|apiGroups\|resources\|verbs\|resourceNames`. A rule that the file does not hold fails the check. A line that no render has fails the check. The message names the rule and the role, and tells you to update the file. |
 
 ### 12.19 Benchmarks (#436)
 
@@ -6483,7 +7678,7 @@ is M1; here `none` only stops recording, intercepting and shipping.
 
 Design: `docs/design/mimic-mesh.md` §3.4, §4.2, §4.3, §6, §16. Spec text: §7 (`MimicConfig`),
 §7.2 (the route), §7.9 (the view), §10.2. Levels as in §12.2, plus **M** (main session). MSH-01 to MSH-17 are #440,
-MSH-18 to MSH-30, MSH-80 to MSH-84 and MSH-88 are #441 (the watches, the route, the chart, the watch isolation, the view pacing), MSH-31 to MSH-42 are #442 (the sidecar follows the view, §7.9), MSH-43 and after #443 (load balancing, §7.9, §4.1).
+MSH-18 to MSH-30, MSH-80 to MSH-84 and MSH-88 are #441 (the watches, the route, the chart, the watch isolation, the view pacing), MSH-31 to MSH-42 are #442 (the sidecar follows the view, §7.9), MSH-43 and after #443 (load balancing, §7.9, §4.1). MSH-89 to MSH-95 are #549 (§12.46).
 
 | ID | Criterion |
 |---|---|
@@ -6836,7 +8031,7 @@ on the median of 50 requests with a tolerance of 50 ms.
 | RTE-81 | **U** (`mesh::mirror`, decisions). For a rule's mirrors, their draws, the free slots per mirror Service port and in total, and the body state at the head (none, a declared length, unknown) with the request's share: a mirror not drawn gives nothing and takes no slot; a drawn one without a free slot of its port or of the total gives `SkipLimit`; with a slot, a declared length over the share gives `SkipBody` and gives the slot back; otherwise `Send` (no body) or `AwaitBody`; two drawn mirrors of the same port take two slots; slots taken never exceed 256 per port and 1024 in total. The deadline from the head is the minimum of `mirror_timeout` and the non-zero `requestMs` and `backendRequestMs` (`0` ignored; values up to 1 439 985 600 000 ms without overflow): 10 s with no timeouts, 300 ms with `requestMs` 300, 200 ms with `backendRequestMs` 200 and `requestMs` 0. |
 | RTE-82 | **U** (compile and `View::from_json`). A rule whose `filters` are `RequestMirror`, `RequestHeaderModifier`, `RequestMirror` compiles to two mirrors, the first with `"beforeModifier":true`, the second without; a rule with a mirror and no request modifier, or the mirror after it, has no `beforeModifier`; every RTE-01 view is byte for byte unchanged. `View::from_json` reads `beforeModifier` `true` and `false` (absent and `false` are the same) and refuses a non-boolean value; RTE-12 still holds. |
 | RTE-83 | **I** (the copy on the wire, HTTP/1 keep-alive and `h2c`). A rule to `shop/cart-v1:80` with a mirror 100/100 to `shop/cart-shadow:80` and a request modifier (`set x-env: prod`, `remove x-debug`): for a `GET` and a `POST` with a 1 KiB body (HTTP/1 with `content-length` and chunked; HTTP/2 with trailers), the mirror pod receives exactly one request with the same method, target, `Host`/`:authority`, the modified fields (HTTP/1: case and order of the others as sent), no added field, the same body bytes and the same trailers; with the mirror before the modifier in `filters` it receives the fields as the app sent them while the backend still receives the modified ones. The app gets the backend's response, never the mirror's (a mirror answering `500`, or `503` `overloaded` with its own `x-mimic-endpoint`, changes nothing and is not retried). `mimic_mesh_mirrored_total{backend="shop/cart-shadow:80",result="sent"}` counts one per request; the access line has `mirrored` `true` and the `route`, `backend` and `upstream` of the primary. |
-| RTE-84 | **I** (mirrors never slow the primary). With the mirror silent, slow (2 s), resetting after the head, refusing connections, and with no endpoint: the primary's status, fields, body, `attempts` and `upstream` equal those of the same requests without a mirror, and its median latency is within 50 ms of theirs; with `mirror_timeout` 300 ms the silent and slow mirrors' copies are counted `error` 300 to 400 ms after the request head, the refusing and endpoint-less ones `error` at once, the resetting one `error`, and a mirror answering after 50 ms `sent`; a copy does not reach the mirror pod before the primary's response head (a primary answering after 300 ms: the mirror pod sees nothing for 300 ms, then the copy), one whose primary fails (connect refused, no endpoint) or whose client leaves before the head still has its copy sent, and a primary that times out (`request: 100ms`, #449) is answered `504` while its copy, whose deadline passed with it, is counted `error` and never reaches the mirror pod. |
+| RTE-84 | **I** (mirrors never slow the primary). With the mirror silent, slow (2 s), resetting after the head, refusing connections, and with no endpoint: the primary's status, fields, body, `attempts` and `upstream` equal those of the same requests without a mirror, and its median latency is within 50 ms of theirs; with `mirror_timeout` 300 ms the silent and slow mirrors' copies are counted `error` 300 to 400 ms after the request head, the refusing and endpoint-less ones `error` at their start (the primary's head, which here comes at once), the resetting one `error`, and a mirror answering after 50 ms `sent`; a copy does not reach the mirror pod before the primary's response head (a primary answering after 300 ms: the mirror pod sees nothing for 300 ms, then the copy), one whose primary fails (connect refused, no endpoint) or whose client leaves before the head still has its copy sent, and a primary that times out (`request: 100ms`, #449) is answered `504` while its copy, whose deadline passed with it, is counted `error` and never reaches the mirror pod. |
 | RTE-85 | **I** (bodies). With `MIMIC_MESH_RETRY_BUFFER` 64 KiB: a body of exactly 64 KiB is mirrored byte for byte; one of 64 KiB + 1 declared by `content-length` is `skipped_body` at the head (`mimic_mesh_retry_buffer_bytes` never above 0 for it); the same chunked is `skipped_body` once it passes 64 KiB and the primary still receives every byte; with the total held by other requests a new body is `skipped_body`; a client that leaves in the middle of a chunked upload (HTTP/1) or resets its stream (`h2c`) sends nothing to the mirror (`skipped_body`); a body that has not ended at the copy's deadline is `skipped_body`; with `MIMIC_MESH_RETRY_BUFFER` 0 a `GET` is `sent` and any `POST` with a body `skipped_body`. Three mirrors and a retried primary of one 32 KiB body raise `mimic_mesh_retry_buffer_bytes` by the cost of one copy of the body, not four, and it is back to 0 within 1 s after the last copy and try ended. |
 | RTE-86 | **I** (slots). With a silent mirror and `mirror_max_in_flight` 4: of 10 concurrent requests 4 copies are in flight and 6 counted `skipped_limit`, all 10 primaries answered `200`; once those copies end at their deadline the next request is mirrored again (`sent` or `error`, a slot was free). With `mirror_max_in_flight_total` 6 and two silent mirror Services, at most 6 copies are in flight together. A `skipped_limit` copy holds no body byte. |
 | RTE-87 | **I** (share and scope). A mirror of `percent: 10`: of 10 000 requests 1000 ± 200 are mirrored, the counts of `sent` and the mirror pod agree; `percent: 0` mirrors nothing and creates no series; two mirrors of one rule each receive their copies. The `no-route`, `no-backend` and `invalid-backend` answers, a stale view, mode `mock`, `"mesh": false`, an HTTP/1 `Upgrade` and an L4 connection to the routed Service mirror nothing and count nothing in `mimic_mesh_mirrored_total`. A view removing the mirror applies from the next request; a copy in flight under the old view finishes and is counted. |
@@ -6896,7 +8091,7 @@ criterion says so and `baseEjectionSeconds` is set in the view (1 s at least).
 | CBR-11 | **U** (views). An endpoint that leaves the port drops its state (no restoration reported) and one that comes back is a candidate with counters 0 and streak 0; with 4 endpoints and 2 ejected at 50 %, a view with 2 of them (both ejected) restores at once the one whose ejection ends first (equal ends: the lower address), reported with cause `max_percent`; a lower `maxEjectionPercent` does the same, 0 restores all; a lower `consecutiveFailures` makes a counter already over it eject at its next failure; a new `baseEjectionSeconds` applies to the next ejection only. |
 | CBR-12 | **U** (`proptest`). Over any policy within the bounds, any sequence of outcomes on up to 16 endpoints, view changes and non-decreasing times: at every step no more than `⌊n × maxEjectionPercent / 100⌋` endpoints are ejected; an endpoint is ejected only right after `consecutiveFailures` failures (or `consecutive5xx` `5xx` heads) counted as the table says since its last ejection, restoration or arrival; every ejection lasts between `baseEjectionSeconds` and 300 s; the same sequence gives the same states and reports (no hidden clock or random source). |
 | CBR-13 | **U** (`mesh::lb` and `mesh::retry::Planner` with ejection). Over sets of 1 to 8 endpoints with any ejected subset and any draws: the choice never returns an ejected endpoint while one is not ejected, says "all ejected" when every one is, and among the others keeps P2C, avoidance and slow start exactly as without ejection (the M1 choice criteria hold); the planner never plans an ejected endpoint, treats one ejected by this request's own try as no candidate, and takes the original destination only by the rule of §7.9 "Retries". |
-| CBR-14 | **B** (criterion, results in `docs/bench/`). A P2C pick over 1000 endpoints with 10 % ejected stays within the M1 budget of 2 µs, and recording an outcome is measured. |
+| CBR-14 | **B** (criterion, results in `docs/bench/`) and **U** (`mimic-core`, `mimic-sidecar`). Over 10 000 endpoints, the sidecar's recording of an outcome that ejects nothing and the breaker's admission each stay within 100 ns with 0 %, 50 % and 100 % of the endpoints ejected (ejected ones sorting first); the P2C pick over 1000 endpoints with 90 % ejected stays within the M1 budget of 2 µs. |
 | CBR-15 | **I** (the issue's ejection, default policy but `baseEjectionSeconds` 1). A Service of 3 pods, one resetting: 100 sequential `GET`s, HTTP/1 keep-alive and `h2c`, are all answered `200` by the two others; the resetting pod receives exactly 5 request heads, then none while ejected; one INFO `endpoint ejected` (`service`, `backend`, `endpoint` its `ip:port`, `reason` `consecutive_failures`, `ejection_seconds` 1, `ejections` 1), `mimic_mesh_ejections_total{reason="consecutive_failures"}` 1 and `mimic_mesh_ejected_endpoints` 1; requests reach it again from 1 s after the ejection, INFO `endpoint restored` (`cause` `elapsed`) and the gauge 0 within 2 s of it; its next ejection lasts 2 s (`ejections` 2). A `POST` that the pod resets (not retried, the app sees the close) counts as a failure too. |
 | CBR-16 | **I** (composed with avoidance, `avoid_failed_for` 100 ms). A pod refusing connections is avoided after its first failed connect (MSH criteria unchanged) and ejected after its fifth; while ejected it receives no connect at all, also when the two others are avoided; a connect that succeeds ends the avoidance and resets `failures`. |
 | CBR-17 | **I** (neutral outcomes). 200 requests each to: an overloaded pod (trusted refusals, retried elsewhere), a pod whose HTTP/2 streams are refused, a silent pod under a route rule with `backendRequest: 50ms` (504s), and a healthy pod whose requests the app abandons before the head: none is ejected (`mimic_mesh_ejections_total` absent, no `endpoint ejected` line); tries on the original destination (a stale view) eject nothing. |
@@ -6928,7 +8123,7 @@ access line `fault`, `fault_delay_ms` and `reason`), §7 (`MimicConfig` `faults`
 retried", "Circuit breaker" "What holds a slot", "Fault injection", "Configuration", "Metrics"),
 §9 (metric and the `x-mimic-error` reasons table), §11.1 (M4 #452). Levels as in §12.2, plus
 **F** (fuzz), **B** (criterion micro-benchmark) and **D** (review). FLT-01 to FLT-39 are #452
-(FLT-33 to FLT-39 reserved). Decisions recorded on #452: a fault is decided once per request,
+(FLT-33 and FLT-34 are its follow-up #549, §12.46; FLT-35 to FLT-39 reserved). Decisions recorded on #452: a fault is decided once per request,
 after the route match and the backend draw and with the **drawn backend's** policy, before the
 mirror draws, the `no-endpoint` check and the breaker; `match` is one `HTTPRouteMatch` (path,
 method, headers and query parameters, the route matcher of #448), absent matching everything,
@@ -6939,8 +8134,8 @@ delay is waited **inside** the breaker slot, before the first try, counts agains
 never against `backendRequest`, holds no body byte, and is subtracted from the latency that
 discovery records; mirror copies, L4 connections, `Upgrade`, `CONNECT`, mocked calls, stale
 views and inbound traffic are never faulted (a passthrough request on a mesh-routed connection
-switched to mode `mock` is; a passthrough connection accepted in `mock` takes the byte relay and
-is not, §11.1, follow-up #549);
+is faulted in every mode; from #549, §12.46, a passthrough connection accepted in `mock` is
+mesh-routed too);
 `mimic_mesh_faults_total{service,kind}` labels the Service whose policy injected the fault.
 Out of scope: inbound faults, bandwidth, reset and gRPC-status faults, a percentage finer than 1 %,
 a delay drawn from a distribution, `MIMIC_*` switches (v2). In the **I** tests the sidecar runs in
@@ -6973,7 +8168,7 @@ below the time the wrong behaviour would give, as RTE-63 to RTE-66 (181ad61).
 | FLT-20 | **I** (outlier detection). With `consecutiveFailures: 1` and `consecutive5xx: 1`: 100 requests aborted with `500` or `503` and 100 delayed requests to healthy pods eject nothing (`mimic_mesh_ejections_total` absent); a delayed request whose try is reset counts that one failure as without a fault (CBR-08). |
 | FLT-21 | **I** (which policy). A route of `shop/cart` sending 100 % to `shop/cart-v1`: `abort` 100 % on `cart` aborts nothing, on `cart-v1` aborts every request with `mimic_mesh_faults_total{service="shop/cart-v1"}`; a rule 50/50 to `cart-v1` (abort 100 %) and `cart-v2` (no faults) aborts 50 % ± 5 % of 2000 requests, all of them drawn to `cart-v1`; a request answered `no-route`, `no-backend` or `invalid-backend` on a port whose Service has `abort` 100 % carries that answer, not a fault. |
 | FLT-22 | **I** (match through the sidecar). Faults `[{match: POST PathPrefix /checkout, abort 100 %}, {match: {headers: [{name: x-chaos, value: "on"}]}, delay 100 % 50ms}, {delay 100 % 10ms}]`: `POST /checkout` is aborted (also with `x-chaos: on`), `GET /checkout` with `X-Chaos: on` is delayed 50 ms, `GET /cart` 10 ms; a query match `?v=2` behaves as in RTE-42; the request modifier of the rule (`set x-chaos: on`) changes no decision (the match sees the request as the app sent it). |
-| FLT-23 | **I** (not faulted). With `abort` 100 % on every Service of the view: in mode `mock` the mocked calls are answered by the mock (MCK criteria unchanged) and `mimic_mesh_faults_total` stays absent; on a connection to a `spec.mock.passthrough` destination of the view accepted in `discovery`, the requests before and after the switch to `mock` are aborted (not mocked), while a new connection to it accepted in `mock` reaches the ClusterIP on the byte relay and leaves the count unchanged; a destination outside the view, a stale view, a view of `"mesh": false`, an `Upgrade`, a `CONNECT` and an L4-balanced connection (opaque TCP and TLS passed through) reach their destination; inbound requests to the faulted Service's own pods are not aborted by their inbound sidecar. |
+| FLT-23 | **I** (not faulted). With `abort` 100 % on every Service of the view: in mode `mock` the mocked calls are answered by the mock (MCK criteria unchanged) and `mimic_mesh_faults_total` stays absent; on a connection to a `spec.mock.passthrough` destination of the view accepted in `discovery`, the requests before and after the switch to `mock` are aborted (not mocked), and so are the requests of a new connection to it accepted in `mock` (from #549, FLT-33); a destination outside the view, a stale view, a view of `"mesh": false`, an `Upgrade`, a `CONNECT` and an L4-balanced connection (opaque TCP and TLS passed through) reach their destination; inbound requests to the faulted Service's own pods are not aborted by their inbound sidecar. |
 | FLT-24 | **I** (forwarded aborts). A pod whose app answers `503` with `x-mimic-error: fault-injected` (as an app forwarding its own sidecar's abort): the caller's sidecar passes it as received, never retries it, counts no fault and no `reason`, and a meshed inbound sidecar strips the field before it leaves the pod (§4.1, MSH strip criteria). |
 | FLT-25 | **I** (discovery). In mode `discovery`, `delay` 100 % `fixed: 300ms` over a pod answering in 10 ms: the recorded exchanges' latency histogram holds them under 100 ms while their access lines have a `head_ms` of at least 300; aborts are not recorded (FLT-13). |
 | FLT-26 | **I** (view changes and labels). A view adding faults applies from the next request; a delay in flight when a view removes its fault finishes its delay; with faults on 300 Services and one injection each, `mimic_mesh_faults_total` has one series per Service and `kind`, both `kind` values only, created by their first count; the series of a Service that left the view are gone 5 minutes after (the scrape before still has them); no label or line of #452 carries a path, a header or query value or a body byte of a request (a canary in each is in none). |
@@ -6990,8 +8185,9 @@ Design: `docs/design/mimic-mesh.md` §8, §9, §12, §13, §14 (M5 row) and §15
 (`MimicConfig.spec.admission`), §7.9 ("Admission" of the view), §9 (`synthetic`), §10.3
 (`MIMIC_MESH`) and §11.1 (M5 #453). Levels are as in §12.2, plus **F** (fuzz), **B** (criterion
 micro-benchmark), **M** (a `scripts/bench.sh` run by hand, recorded on #453, as §12.19 "Mesh
-setups") and **D** (review). ADM-01 to ADM-49 are #453 (ADM-35 to ADM-49 reserved). #454 (the
-signalling) continues at ADM-50.
+setups") and **D** (review). ADM-01 to ADM-49 are #453. ADM-35 and ADM-36 are fixes of the M5
+audit (#602 and #603), and ADM-37 to ADM-49 are reserved. #454 (the signalling) continues at
+ADM-50.
 
 **Already covered.** The scope item "stripping" of #453 was delivered with M2. The inbound
 removal of `x-mimic-*` fields from app responses, its counter and the closing of unframed
@@ -7066,6 +8262,8 @@ time, and stay below the time the wrong behaviour would give (as RTE-63).
 | ADM-32 | **M** (benchmark, design §14 M5 row). Setup `mesh-admission` of `scripts/bench.sh`, accepted by BEN-02 and BEN-11 and not in the default matrix. A 50 ms fortio backend runs behind a contract: <ul><li>the cost of admission: for each protocol (http1, h2c) and rate (50, 100, 200 rps), runs without any contract and under one that never binds alternate in ABBA order with every request's latency logged; at each rate the delta is the mean over the two runs under the contract of the exact p90 minus that mean over the two runs without; per protocol the median of the deltas over the rates is at most +0.5 ms, with no error under the contract. The p50 and p99 deltas are recorded, not judged. The p90 replaces the p99 of the first version ("at most 0.5 ms of p99 over the M4 run"), backed by data: in three quiet runs, even paired in ABBA order with exact percentiles, the p99 delta ranged from −10.5 to +8.3 ms with both signs, while the p50 and p90 deltas stayed within ±0.5 ms (p90 at most +0.48 ms, medians −0.02 and −0.01 ms) and a decision costs about 23 ns (ADM-08): over a 50 ms backend the p99 measures scheduling, not admission, whereas a cost paid by one request in ten or more still moves the p90;</li><li>the p99 of the time from the decision to the refusal written is at most 1 ms (the access `duration_ms` of the `overloaded` lines);</li><li>the longest `queue-timeout` wait is at most 160 ms;</li><li>at 2× `rps` the admitted rate is within ±5 % of `rps`.</li></ul> The report goes in `docs/bench/` and on #453. |
 | ADM-33 | **D** (documentation review). The spec text of §4.1, §7, §7.9 and §11.1 above. `docs/wiki/Mesh.md` has "Admission contract": the fields, per pod, the queue and its 150 ms, what is and is not metered, slots held by long-lived responses, how to size a contract with a load test, refusals retried by meshed callers and not by others. `Troubleshooting.md` has `overloaded` and `queue-timeout`. `Access-logs.md` has the inbound `reason`. |
 | ADM-34 | **D** (security review). <ul><li>The queue is bounded by `⌈concurrency / 10⌉` entries of a waker each (ADM-02, ADM-05).</li><li>A held head is bounded by 64 KiB, the stall and `MIMIC_MAX_CONNECTIONS`, and holds no slot (ADM-22). A held `h2c` stream is bounded by the 200 streams and the 16 KiB header list of the `h2` server per connection.</li><li>A refusal costs one write and no allocation proportional to the request (ADM-08).</li><li>An app cannot forge a refusal through its own sidecar (ADM-25). A namespace writer sets the contract of its own Deployments only (ADM-13, `targetRefs`).</li><li>A refusal and its access line carry no header value, body or query (ADM-15, ADM-27).</li><li>`mimic-core` `mesh::admission` has no clock, I/O or random source.</li><li>The §11.1 limits of #453 are written. No RBAC, capability or `MIMIC_*` variable is added.</li></ul> |
+| ADM-35 | **U** (work of a held head, #602). Each test counts the bytes that the scanner of a hold scans, as its counter gives them (`HeldScan::bytes_read`, `ResponseScan` `read`). It does not measure time. <ul><li>A request head of 64 KiB (250 lines, `HEAD_LIMIT` bytes with its blank line) comes one byte per read. After each read of `k` bytes in total, the scanner of the hold (`HeldScan`) has scanned at most `k` bytes. The verdict of `held_head` is `Whole` at the last byte. With the scan of its lines by `HeldScan::request`, the total is at most 2 × 64 KiB.</li><li>The same is true for a head that reaches 64 KiB without its end. Its verdict is `Unjudged`.</li><li>A response head of 64 KiB comes one byte per read. After each read of `k` bytes in total, the scanner of the response hold (`ResponseScan`) has scanned at most 2 × `k` bytes, the status line included.</li><li>The bound does not include what `held_head` examines outside the scanner. It examines the held bytes (`folded`, `values`) only when the head is whole, one time for each head.</li><li>**U** (`proptest`, `mimic-core`). For any bytes cut into any reads, `HeldScan` gives after each read the same result as `held_request` on the bytes read so far: the state, the request line, the framing (`end`, body, `close`, `expect`) and so the keep-or-close choice.</li><li>**U** (`proptest`, `mimic-sidecar`). For any bytes cut into any reads, `held_head` gives the same verdict (open, whole, unjudged) and the same request as one read of all the bytes. `ResponseScan` gives the same response verdict, and while the head is open, its blank bytes equal `leading_blanks`.</li><li>**I** (`load_marker`). An app answers a load request with 96 KiB of blank lines and then sends nothing. The client receives at least 64 KiB of these blank lines within 2 s, before the 30 s stall.</li></ul> |
+| ADM-36 | **F** (fuzz target `held_request`, #603, in the HTTP/1 fuzz job with `http1`). For arbitrary bytes: <ol><li>`held_request` does not panic.</li><li>If it gives a `framing` with body `None` or `Length(n)` and `n` is at most 1 MiB, a `Codec::new().one_request_at_a_time()` gets the head, then `n` body bytes, then `GET / HTTP/1.1` and its blank line. In its first `client_bytes_limited` call, the codec uses exactly `end + n` bytes, ends the request and reports no `Unframed`. If `n` is more than 1 MiB, the codec gets the head and 1 MiB of body bytes. It uses exactly `end` + 1 MiB bytes, does not end the request and reports no `Unframed`.</li><li>`held_request` gives a `framing` if and only if the codec frames the head (it reports a `Request` and no `Unframed`).</li><li>The same bytes, read as a list of fields, go to `refusal_head`, `origin`, `displays` and `load::answer::classify`. These functions do not panic. If `classify` gives `Answer::Inbound`, then the status is 503, no field is `x-mimic-load`, exactly one `x-mimic-error` is one of the three trusted reasons, exactly one `x-mimic-origin` is `inbound; pod=<expected>`, and exactly one `x-mimic-endpoint` is byte-equal to the expected address in its display form.</li></ol>The scan of the hold, fed in reads of arbitrary sizes, gives the same result as `held_request` (ADM-35). The seeds hold the heads of the `adm_20` table. CI runs the target for 60 s on a pull request that changes the codec, `mesh::refusal`, `mesh::reason`, `load::answer` or `load::summary`, and for 10 min each week, as PRX-28. `scripts/ci_plan.py` gates it on those paths. |
 
 #### M5 signalling (#454)
 
@@ -7101,8 +8299,8 @@ files of the chart).
   reached the app.
 - **Metrics from a 100 ms tick**, not from the request path (ADM-32 headroom).
 
-**Out of scope:** the HPA, prometheus-adapter and its rule (#455, which reads
-`mimic_admission_utilization` per pod, or the `rate()` of `mimic_admission_requests_total`
+**Out of scope:** autoscaling (#455, KEDA's Prometheus scaler on
+`mimic_admission_utilization`, or the `rate()` of `mimic_admission_requests_total`
 over `mimic_admission_limit{kind="rps"}`); alert rules; showing `mimicErrors` in the explorer
 UI (the read API returns it with the stored summary); a printer column for refusals. Mesh
 traffic management beyond the milestones of the design is v2.
@@ -7127,7 +8325,417 @@ traffic management beyond the milestones of the design is v2.
 | ADM-65 | **D** (documentation review). `docs/wiki/Monitoring.md`: the `mimic_admission_*` metrics, what the utilisation means (in flight and demand, 15 s, above 1 is refused demand, absent without a contract), the *Mesh* and *Admission* rows. `Load-test.md`: "Finding and setting the contract", in four steps. First, an open-model run without a contract, with rising `rate`, finds where latency breaks. Then a contract is set below it. A second run shows `mimicErrors` instead of the latency collapse. Then `utilization` at the planned load is read (the #455 `averageValue` of 700m is 70 %). It also says why the closed model spins on refusals. `Troubleshooting.md`: `mimicErrors` in a run's results, the utilisation above 1, `refused_admission`, `admission contract changed`. |
 | ADM-66 | **D** (security review). <ul><li>Every new label value is a fixed enumeration (`result`: 5 values, `kind`: 2, `mimic_load_requests_total{result}`: 3 more per endpoint, within `MIMIC_LOAD_MAX_ENDPOINTS`). No label, log field or results key comes from a header value, a path or a pod name.</li><li>The INFO line carries two integers, their previous values and the ETag.</li><li>The generator's trust of a refusal needs the target's pod and address (ADM-57). The app cannot forge one (ADM-57, ADM-25).</li><li>The controller refuses unknown `mimicErrors` keys (ADM-60).</li><li>`mesh::utilization` and `load::answer` have no clock, I/O or random source.</li><li>The request path gains no lock, counter or allocation: the metrics come from the 100 ms tick (§4.1 "Signals"), and ADM-64 measures it.</li><li>The §11.1 limits of #454 are written.</li><li>No `MIMIC_*` variable, RBAC rule, capability or chart value is added.</li></ul> |
 
-### 12.30 M6 — GatewayClass `mimic` and the Gateway reconciler (#456)
+#### M5 autoscaling (#455)
+
+Design: `docs/design/mimic-mesh.md` §11, as amended by #455. The spec text is in:
+- §10.7: `monitoring.prometheus.queryFrom`, and "Autoscaling on the admission contract";
+- §11: the bundled Prometheus;
+- §11.1: M5 #455.
+
+It amends MON-20 (§12.13). Levels are as above, plus **E** for a check script without a
+cluster.
+
+No Rust code, `MIMIC_*` variable, metric, controller RBAC rule or capability is added. The
+signal is the gauge of #454, and ADM-52, ADM-54 and ADM-61 cover its value. Every earlier row
+must still pass.
+
+**Decisions recorded on #455:**
+- **KEDA, not prometheus-adapter** (maintainer decision, 2026-11-24): the Prometheus scaler on
+  `mimic_admission_utilization`. The adapter has had no release since 2024-05, and its image
+  has 57 HIGH or CRITICAL findings. This replaces the issue's `autoscaling.enabled` adapter and
+  the custom metrics API.
+
+The rest were taken with the recommended option while the maintainer is away:
+- **Examples only, no `ScaledObject` template.** KEDA is installed by the user.
+  - A `ScaledObject` belongs to the app's namespace and team.
+  - A chart template would make the mimic release own autoscaling objects in other
+    namespaces, which is "Mimic creating HPAs", out of scope in the issue.
+  - It would also need KEDA's CRDs at render.
+- **The bundled Prometheus is the example's default** (the issue's default). An external one is
+  `scaledobject-external.yaml`, with its token and CA in a Secret of KEDA's namespace, read
+  through a `ClusterTriggerAuthentication`, because the operator's Secret access is restricted
+  to that namespace.
+- **KEDA 2.21.1**, whose images show no Trivy finding, instead of 2.21.0, which has 7 HIGH and
+  is outside the cooldown. The pinning PR waits for the end of the cooldown on 2026-11-30.
+- **`values-production.yaml` is unchanged.** Its PodMonitors already give the labels the query
+  reads.
+- **The `rate()` variant is in the wiki only.** ADM-70 evaluates its queries.
+- **The kind e2e is a job of its own**, on Kubernetes 1.36 only, the pinned `kind-node-keda` stage (KEDA 2.21 needs 1.34 or
+  later). It does not add to the 35-minute e2e job.
+
+- **Audit fixes (#562 to #565)**, with the recommended options:
+  - **#562.** `keda-auth-policy.yaml` binds the `ClusterTriggerAuthentication` to its address
+    (ADM-73, ADM-74). It is a literal edited with the `ScaledObject`, not a parameter object,
+    to keep one file and no ConfigMap.
+  - **#563.** The bundled Prometheus gets fixed query limits, not values (ADM-76).
+  - **#564.** ADM-68 checks the exact NetworkPolicy rules.
+  - **#565.** `keda-scaledobject-editor.yaml` makes the narrow grant the easy one (ADM-75).
+  - The remaining risks are §11.1 limits.
+
+**Out of scope:**
+- mimic creating HPAs or `ScaledObject`s;
+- scale to zero;
+- KEDA's `fallback`;
+- alert rules;
+- prometheus-adapter.
+
+Mesh traffic management beyond the milestones of the design is v2.
+
+| ID | Criterion |
+|---|---|
+| ADM-67 | **E** (`helm template`, `scripts/check-chart.sh`). <ul><li>With `monitoring.prometheus.queryFrom` empty, MON-01 and MON-20 hold unchanged.</li><li>With `monitoring.prometheus.enabled`, `networkPolicy.enabled` and `queryFrom` set to two peers (a `namespaceSelector` with a `podSelector`, and an `ipBlock`), the NetworkPolicy `<release>-prometheus` has exactly one more ingress rule, after the Grafana rule when Grafana is on: TCP 9090 from those two peers, in order. With Grafana off it is the only ingress rule. Its egress is that of MON-20.</li><li>With `networkPolicy.enabled: false`, or Prometheus off, nothing is rendered for it.</li><li>The variants with Grafana on and off pass `helm lint --strict`.</li></ul> |
+| ADM-68 | **E** (no cluster: `scripts/check-autoscaling.sh`, run by the CI chart job). The script downloads the `keda` chart archive 2.21.1 and refuses it unless its SHA-256 is the one of §10.7. It then renders it (`helm template keda … -n keda`) with `deploy/autoscaling/keda-values.yaml`. In the render: <ul><li>There is exactly one `APIService`, `v1beta1.external.metrics.k8s.io`, with no `insecureSkipTLSVerify`.</li><li>The three Deployments use the three image references of §10.7, by tag and `@sha256:` with 64 hex digits, equal to the `images/Dockerfile` stages (`scripts/check-pins.sh`).</li><li>Every pod meets CHT-02 (Pod Security `restricted`). Every container has requests `cpu` and `memory` and a `memory` limit.</li><li>No ClusterRole rule names `secrets`, a `*` resource or a `*` API group. The only Role granting `secrets` is in namespace `keda`.</li><li>No ClusterRole carries an `aggregate-to-*` label.</li><li>Each of the three Deployments' pods is selected by exactly one NetworkPolicy, with `policyTypes: [Ingress, Egress]` (#564). <ul><li>Its ingress is exactly the chart's: TCP 9666 from every namespace (operator), TCP 6443 from any source (metrics server), TCP 9443 from any source (webhooks).</li><li>Its egress is exactly the chart's rules, in order: UDP and TCP 53 with no peer; TCP 443 and 6443 to every namespace; for the metrics server, TCP 9666 to the operator pods; every port to every namespace.</li><li>Then comes exactly one more rule: TCP 443 and 6443 with no peer and no other port.</li></ul></li><li>No rule grants any verb on `validatingadmissionpolicies` or `validatingadmissionpolicybindings`.</li></ul>The files of `deploy/autoscaling/` pass the CHT-06 secret scan. |
+| ADM-69 | **E** (`scripts/check-autoscaling.sh`). `scaledobject.yaml` is exactly one `keda.sh/v1alpha1` `ScaledObject`: <ul><li>Its `scaleTargetRef` names a Deployment. `minReplicaCount` is 1. `maxReplicaCount` is set and at least `minReplicaCount`.</li><li>There is no `fallback` and no `idleReplicaCount`.</li><li>It has exactly one trigger, `type: prometheus`, `metricType: AverageValue`, with the metadata of §10.7: `threshold` `"0.7"` and `ignoreNullValues` `"false"`. Its `query` holds `job="mimic-sidecar"`, the `ScaledObject`'s namespace and the target's name as `deployment`, and the gauge `mimic_admission_utilization` of §9.</li></ul>`scaledobject-external.yaml` has the same `ScaledObject` with `authModes: bearer`, an `https://` `serverAddress` and an `authenticationRef` to a `ClusterTriggerAuthentication`. That object takes exactly `bearerToken` and `ca` from `secretTargetRef` entries, and has no `customHeaders`. |
+| ADM-70 | **E** (kind, `scripts/e2e-autoscaling.sh`, its own cluster, CI job `e2e-autoscaling` on the kind node image of the newest Kubernetes minor that KEDA 2.21 supports, 1.36, pinned by digest as the `kind-node-keda` stage of `images/Dockerfile`). Its `scripts/ci_plan.py` gate covers `deploy/autoscaling/`, the script, the chart's Prometheus templates and values, and the sidecar and `mimic-core` admission sources, and is tested in `scripts/test_ci_plan.py`. **Set-up:**<ul><li>Release `mimic` in `mimic-system`, with `monitoring.prometheus.enabled`, `metrics.podMonitor.interval: 5s` and the `queryFrom` peer of §10.7.</li><li>KEDA in `keda`, from the checked archive and `keda-values.yaml` unchanged.</li><li>An injected namespace `shop` with a Deployment `cart` (1 replica, a Python app answering at once) and its Service.</li><li>The `ScaledObject` of `scaledobject.yaml`, with `maxReplicaCount: 2` and `advanced.horizontalPodAutoscalerConfig.behavior.scaleDown.stabilizationWindowSeconds: 0`, so that a false 0 would scale down at once.</li><li>A non-injected client sending 6 requests/s, open model, to the Service for the whole test.</li></ul>**Checks:**<ul><li>**TLS.** The `APIService` `v1beta1.external.metrics.k8s.io` is `Available` with a non-empty `caBundle`.</li><li>**No contract.** Over 60 s, the HPA named by the `ScaledObject`'s `status.hpaName` has `ScalingActive` `False` with reason `FailedGetExternalMetric`. `cart` stays at 1 replica.</li><li>**Scale-up.** A `MimicConfig` with `admission: {concurrency: 50, rps: 5}` on `cart` is then applied. Within 60 s, `kubectl get --raw /apis/external.metrics.k8s.io/v1beta1/namespaces/shop/<status.externalMetricNames[0]>?labelSelector=scaledobject.keda.sh/name=cart` answers one item with a value above 0. Within 180 s of the apply, `cart` has 2 Ready pods, and the HPA has `ScalingActive` `True` and `status.currentReplicas` 2.</li><li>**`rate()` variant.** While the load runs, the two queries of §10.7 sent to the bundled Prometheus each return a value above 0.</li><li>**Contract removed.** The `MimicConfig` is deleted, with the load still running. For the next 90 s `cart` keeps 2 replicas, and from 60 s at most the HPA has `ScalingActive` `False` with `FailedGetExternalMetric`.</li><li>**Delegated authentication.** From the client pod, an unauthenticated `GET https://keda-operator-metrics-apiserver.keda.svc/apis/external.metrics.k8s.io/v1beta1` answers `401` or `403`.</li><li>**Secrets.** `kubectl auth can-i get secrets -n shop --as system:serviceaccount:keda:keda-operator` answers `no`.</li></ul>The whole job takes under 15 minutes. |
+| ADM-71 | **D** (documentation review). `docs/wiki/Monitoring.md` has "Autoscaling on the admission contract", covering: <ul><li>What mimic ships and what it does not.</li><li>The KEDA install with the archive check, and `queryFrom`.</li><li>A cluster that already runs KEDA or another external metrics provider.</li><li>The external variant and its Secret keys, in KEDA's namespace.</li><li>The `ScaledObject`, why `0.7` with `AverageValue` and a sum, `maxReplicaCount` as the bound of what callers can drive (§11.1), and why `minReplicaCount` is at least 1.</li><li>The absent metric (`ignoreNullValues: "false"`, `FailedGetExternalMetric`, the HPA holds), new pods, and the delay from load to scale.</li><li>The `rate()` variant.</li><li>Who may write `ScaledObject`s (§11.1), and the Kubernetes 1.34 floor.</li><li>`keda-scaledobject-editor` with its RoleBinding, and why not `scaledjobs`, `triggerauthentications` or `clustertriggerauthentications` (#565).</li><li>`keda-auth-policy.yaml`: always applied with the external variant, its address edited together with the `serverAddress`, a read-only scoped token, and why a namespace restriction goes into the policy, never into a namespace selector on the binding (#562).</li><li>The shared-operator availability limit (#563).</li></ul>`Install.md` has an optional *Autoscaling* step that links to it. `Mesh.md` "Admission contract" links to it and to `Load-test.md` "Finding and setting the contract". `Configuration.md` lists `monitoring.prometheus.queryFrom`. |
+| ADM-72 | **M** (security review and scans, recorded on #455). <ul><li>`trivy config` runs on the render of ADM-68 and on every file of `deploy/autoscaling/`. The post lists **every** finding with its reason. For the 2.21.1 render that is 13 findings (audit of 2026-11-24): <ul><li>CRITICAL KSV-0114: the operator patches every `ValidatingWebhookConfiguration` and `APIService` for its certificates. Recorded in §11.1 "cluster-wide scaler" with its impact.</li><li>MEDIUM KSV-0048: Jobs, for `ScaledJob`. Recorded in §11.1 (#565).</li><li>MEDIUM KSV-0113 ×2: Secrets in `keda`, which is the restrict mode, intended.</li><li>MEDIUM KSV-0125 ×3: `ghcr.io` is not in Trivy's trusted registries. The images are pinned by digest.</li><li>LOW KSV-0020 and KSV-0021 ×6: UID and GID not above 10000. The pods are non-root and `restricted`.</li></ul>A finding not in this list is fixed, or added with its reason.</li><li>A Trivy image scan of the three pinned images is posted with its date and its counts by severity. A HIGH or CRITICAL finding is fixed by a bump, or written as a §11.1 limit with a review date.</li><li>The review checks: KEDA's RBAC (Secrets in its namespace only, no `*`, no aggregation, ADM-68, ADM-70); the `APIService` TLS (ADM-70); the Prometheus NetworkPolicy (ADM-67); the `job`, namespace and `deployment` matchers; `ignoreNullValues`; the #562 policy against the KEDA version's kinds that reference a `ClusterTriggerAuthentication`; and that mimic adds no RBAC, `MIMIC_*` variable, capability or Rust code.</li><li>Every §11.1 limit of #455 is written.</li></ul>Then the M5 security audit runs (one per milestone). |
+| ADM-73 | **E** (`scripts/check-autoscaling.sh`, #562). `keda-auth-policy.yaml` holds exactly one `admissionregistration.k8s.io/v1` `ValidatingAdmissionPolicy` and exactly one binding, both named `mimic-prometheus-address` (not the name of the Secret, so that a refusal message never holds the Secret's name). <ul><li>The policy has `failurePolicy: Fail` and matches `CREATE` and `UPDATE` of `scaledobjects` and `scaledjobs` in `keda.sh`.</li><li>Its variable `address` is a literal starting with `https://` and equal to the `serverAddress` of `scaledobject-external.yaml`.</li><li>Its validations name `mimic-prometheus` and `ClusterTriggerAuthentication`, and check `type`, `serverAddress`, `unsafeSsl` and the `FromEnv` keys.</li><li>The binding names the policy, has `validationActions: [Deny]`, and has no `paramRef`.</li></ul> |
+| ADM-74 | **E** (kind, `scripts/e2e-autoscaling.sh`, after ADM-70, #562). The policy and binding of `keda-auth-policy.yaml` are applied unchanged, with the `ClusterTriggerAuthentication` of `scaledobject-external.yaml` (no Secret is needed), in a namespace `other` holding a non-injected Deployment `cart`. The wait is until the first refused case is refused, at most 30 s. Each object below is sent with `kubectl apply --dry-run=server`. <ul><li>**Admitted:** <ul><li>the `ScaledObject` of `scaledobject-external.yaml`, moved to `other`;</li><li>the same with another `serverAddress` and no `authenticationRef`.</li></ul></li><li>**Refused, each with a message naming `mimic-prometheus`:** the same `ScaledObject` with <ul><li>`serverAddress: https://collector.other.svc:443`;</li><li>`unsafeSsl: "true"`;</li><li>a `serverAddressFromEnv` key;</li><li>`type: loki`;</li><li>`kind: clustertriggerauthentication` in lower case with another `serverAddress`: KEDA's CRD enum refuses it first (`Unsupported value`), so this one case is checked as a schema refusal; the policy's `lowerAscii` is defence in depth.</li></ul>A `ScaledJob` of `other` using the credential with another `serverAddress` is refused too.</li><li>**Update:** a patch of the live `shop/cart` `ScaledObject` of ADM-70, adding the credential and another `serverAddress`, is refused, and the object is unchanged.</li></ul>The messages hold neither the token nor the Secret's name. |
+| ADM-75 | **E** (`scripts/check-autoscaling.sh`, #565). `keda-scaledobject-editor.yaml` holds exactly one `ClusterRole` `keda-scaledobject-editor`, with exactly one rule: `apiGroups: [keda.sh]`, `resources: [scaledobjects]`, the seven verbs of §10.7. It has no `aggregationRule` and no `aggregate-to-*` label. |
+| ADM-76 | **E** (`helm template`, `scripts/check-chart.sh`, #563). With `monitoring.prometheus.enabled`, the Prometheus container's arguments hold `--query.timeout=15s`, `--query.max-samples=5000000` and `--query.max-concurrency=4` (MON-16 amended to nine arguments). In kind, MON-21 and MON-24 still pass with them. |
+
+### 12.30 TSM — Outbound traffic state table (#605)
+
+The spec text is §3.1, and the §11.1 limit of #605. Levels are as in §12.2, plus **D**, a
+documentation review.
+
+No `MIMIC_*` variable, metric, log line, CRD field or RBAC rule is added. The behaviour of the
+sidecar does not change. Every earlier row must still pass.
+
+The decisions of #598 apply:
+- `strict` is the default of `spec.mock.match` (#607). The table has rows for `strict` and
+  `lenient`.
+- Opaque TCP in `mock` is `relay` by default, and visible (#608). The table has rows for `relay`
+  and `refuse`.
+
+| ID | Criterion |
+|---|---|
+| TSM-01 | **D** (review). §3.1 has one table between the markers `<!-- tsm-table:begin -->` and `<!-- tsm-table:end -->`. <ul><li>The input columns are Sidecar, Mode, Passthrough, Traffic, Request, Match and TCP. The states are `live`, `mocked`, `miss`, `closed` and `relayed`.</li><li>§3.1 defines each input value and each state.</li><li>The TLS exclusion is the `excluded` value of `tls-passed`. §3.1 tells why the mesh switches and the load test are not columns.</li><li>Each row names at least one criterion that tests it. If a later issue changes a row, the row names that issue in Later.</li><li>The §3 mode table, §8 "Connections in mock" and §11.1 refer to §3.1.</li></ul> |
+| TSM-02 | **U.** The module `traffic` of `mimic-core` has the pure function `state`. It takes the inputs of §3.1 and the mesh switch, and returns one state. A test reads the §3.1 table from `docs/SPEC.md` at compile time (`include_str!`). For each combination of the values of the input types: <ul><li>exactly one row matches;</li><li>`state` returns the state of that row;</li><li>`state` returns the same state with the mesh switch on and off.</li></ul> If a check fails, the failure message gives the combination and the numbers of the rows that match. A row with an unknown value, or with a number of cells that is not 11, makes the test fail. |
+| TSM-03 | **I** (sidecar, the fixtures of MCK-11 to MCK-14 and MSH-62). For each Traffic value of rows 4, 5, 6, 7, 8, 9, 10 and 11 that can occur in the Mode of the row, a test sets the inputs of the row. It then checks the observable result of the state that `traffic::state` gives for these inputs: <ul><li>`live`: the destination accepts one connection. The bytes of the client reach the destination unchanged. For `silent`, the bytes of the destination reach the client unchanged.</li><li>`mocked`: the answer has `x-mimic-match`. The destination accepts 0 connections.</li><li>`miss`: the answer is `599` with `x-mimic-miss: 1`. The destination accepts 0 connections. For row 8, the access line has `mock_miss: no_match`.</li><li>`closed`: the client sees the close. The `connection` line has `result: mock_closed`. The destination accepts 0 connections.</li><li>`relayed`: the bytes reach the other side unchanged. `mimic_mock_connections_total{decision="tunnel"}` counts the connection.</li></ul> Rows 5, 6 and 9 also run on a mesh-routed connection, with the same result. For row 10, `tls-other` runs with a decrypted stream that is not HTTP, and `tls-passed` runs with `excluded`, `no_ca` and `unsupported`. Row 7 runs with the pull answer `Mimic-Mock-Match: lenient`. Rows 6, 8 and 9 run with `Mimic-Mock-Match: strict`. Row 8 uses the request of row 7. Rows 1 to 3 have their kind tests (INJ-14, INJ-15). Row 12 joins this test in the step of #608 that adds `refuse`. |
+
+### 12.31 MRT — Mock data does not decay while in mock (#609)
+
+The spec text is in §7.3 (*Retention in mock*, *The store holds the mocks*, the expiry of
+`:report`), §7.7 (the `:pulls` task, the *emptied* pull), §9 (`mimic_egress_pulls_total`),
+§10.2 (`MIMIC_STORE_TTL`) and §11.1. Levels are as in §12.2, plus **D** (documentation review).
+
+| ID | Criterion |
+|---|---|
+| MRT-01 | **U** (`mimic-core`). `drop_expired` with the directions `inbound` only and a report whose inbound and outbound endpoints, samples and outbound scopes all have `last_seen` older than the TTL: it drops every inbound item and keeps every outbound item byte for byte. With both directions, it drops all of them, as CTL-04 and SHR-05. **I** (controller, fake API server, Valkey). With `MIMIC_STORE_TTL=1d`, a stored `:outbound` and `:grpc` with `last_seen` 40 days old, and a `MimicWorkload` in `mock`: an applied push of fresh inbound data leaves `:outbound` and `:grpc` byte-identical and keeps the `ETag` of the egress answer. `mimic_store_expired_total` does not change. The same push with the effective mode `discovery` drops the outbound endpoints, samples and scopes and counts them in `mimic_store_expired_total`. With a `MimicWorkload` cache that has not synced, a push of aged data and then a push of fresh data leave `:outbound` and `:grpc` byte-identical. |
+| MRT-02 | **I** (sidecar, fake sidecar API). A sidecar in mock that holds a snapshot with 3 endpoints receives a `200` with `Mimic-Mode: mock` and an empty set: it writes exactly one WARN `mock set emptied` with `endpoints` 3, counts `mimic_egress_pulls_total{result="emptied"}` 1 and `result="ok"` 0 for that pull, and a mocked call then gets `599`. The next pull gets `304` and writes no WARN. A sidecar in `discovery`, a sidecar in mock that holds an empty snapshot, a `200` with `Mimic-Mode: discovery` and an empty set, and a `200` with `Mimic-Mode: mock` and a set of 2 endpoints received by a sidecar in mock that holds 3, write no WARN and count `ok`. The log line holds no snapshot content. |
+| MRT-03 | **D** (documentation review). `docs/wiki/Operations.md` "Reset" says that the store holds the mocks: a reset of a deployment's keys, or of a Valkey without persistence, empties its mock, and every mocked call gets `599`. It no longer says that the store is safe to delete. It names `mock set emptied` and `mimic_egress_pulls_total{result="emptied"}` as the signals. `docs/wiki/Egress-endpoint.md` lists `emptied`. |
+| MRT-04 | **I** (controller, fake API server, Valkey). With the store configured directly with a TTL of 10 s (not with `MIMIC_STORE_TTL=10s`, which the controller refuses at the default `MIMIC_STATUS_INTERVAL`, §10.2) and a `MimicWorkload` in `mock`, a pod that pulls every 2 s and pushes nothing keeps `:report`, `:outbound`, `:grpc` and `:meta` of its deployment for 30 s, each with an expiry of at most 10 s. The keys of another deployment of the namespace expire after 10 s (+ 2 s). With the effective mode `discovery`, the pulls do not refresh the keys, and they expire after 10 s (+ 2 s). A pull when the keys are absent creates no key but the `:pulls` field. **Cap** (`MIMIC_STORE_MAX_DEPLOYMENTS=2` and a store TTL of 10 s): with deployments `a` and `b` in mock, which pull every 2 s and push nothing, for 25 s, `mimic:v1:ns:<ns>` still holds both with a score that is at most 10 s old, `mimic:v1:workloads` too, and a push of a third deployment `c` is refused with `507`. A pull of a deployment that is not in the index (`d`, with a `:report` key set by hand) refreshes nothing and adds nothing to the indexes. |
+| MRT-05 | **I** (controller, fake API server, Valkey). A stored `:outbound` holds a sample with the value `v` in the response header `x-xtrafield`. Without a `spec.discovery.redact` name for it, a push leaves the value. After a `MimicWorkload` of the deployment gets `spec.discovery.redact: [xtrafield]`, the next applied push stores that header redacted in `:outbound` and in the answer of the egress route, also with the effective mode `mock`, and a report that the rules do not change is byte-identical before and after. The controller re-redacts once for a set of rules: a second push does not run the redaction again (counted by a test hook), and a new name runs it again. A write that fails (the script refuses it) does not mark the set as done. |
+| MRT-06 | **I** (controller, two `Store` replicas on one Valkey). Replica A holds `spec.discovery.redact: [xtrafield]` and Replica B holds the older empty rule set. After an `A -> B -> A` write sequence (where B introduces a sample holding header `x-xtrafield`), a `B -> A` write sequence, or an upgrade from stored `:meta` without `redaction_digest`, the next applied write by A sees `:meta` `redaction_digest` differs or is absent, re-redacts `:outbound`, and updates `:meta` `redaction_digest` to A's rule digest; a subsequent write by a second replica holding A's rule digest skips re-redaction. |
+
+Out of scope: versioned and immutable mock assets, a deletion API and backups (gap analysis
+#598, other issues). Mesh traffic management is v2.
+
+### 12.32 THM — Threat model and data inventory (#613)
+
+Levels: **D** documentation review, **C** CI pipeline.
+
+`docs/security/THREAT_MODEL.md` holds two tables: the threat table and the data inventory. It adds
+no behaviour. A row refers to a criterion by its ID, for example `CTL-11`. A row refers to an
+accepted limit as `§11.1 "<text>"`. `<text>` is a part of one item of §11.1, copied exactly.
+Line breaks and repeated spaces do not count in the comparison. The references give the treatment
+of a risk: a criterion is a mitigation, and a §11.1 item is an accepted risk.
+
+| ID | Criterion |
+|---|---|
+| THM-01 | **D** (review). `docs/security/THREAT_MODEL.md` has the threat table between the lines `<!-- thm-threats:begin -->` and `<!-- thm-threats:end -->`. <ul><li>The columns are, in this order: `ID`, `Attacker`, `STRIDE`, `Asset`, `Impact`, `Mitigation`, `Residual risk`, `Detection`, `References`.</li><li>The table has one row for each attacker of backlog §5.1 (`docs/engineering/backlog-2026-11-28.md`) and of #709, and no other row: <ol><li>a malicious workload (an app container of an injected pod);</li><li>a namespace user;</li><li>a compromised sidecar;</li><li>a compromised controller;</li><li>a compromised Valkey;</li><li>a malicious client;</li><li>a malicious upstream;</li><li>a poisoned capture;</li><li>a user of the UI and the read API;</li><li>a cross-namespace attacker;</li><li>a CA thief;</li><li>a supply-chain attacker;</li><li>a denial of service;</li><li>from #709, a cross-environment user (asset export and import).</li></ol></li><li>The row IDs are `T-01` to `T-14`, in the order of the list.</li><li>`STRIDE` holds one or more of the letters `S`, `T`, `R`, `I`, `D` and `E`.</li><li>`Detection` names a log line, a metric, a Kubernetes event or a Kubernetes audit log that exists in this spec or in Kubernetes. If no signal exists, the cell starts with `none`.</li><li>`Residual risk` is `none`, or it states what stays possible after the mitigation.</li></ul>The review checks each statement against §11 and §11.1, and each criterion against its text. |
+| THM-02 | **D** (review). `docs/security/THREAT_MODEL.md` has the data inventory between the lines `<!-- thm-data:begin -->` and `<!-- thm-data:end -->`. <ul><li>The columns are, in this order: `ID`, `Place`, `Content`, `Redaction`, `Retention`, `Deletion`, `References`.</li><li>The row IDs are `D-01`, `D-02` and so on.</li><li>The table has one row for each place where captured data, or data that mimic derives from it, can exist: <ul><li>the memory of the sidecar;</li><li>the admin routes `/discovery` and `/egress` of the sidecar;</li><li>the `emptyDir` `mimic-trust` of the pod (`/mimic`);</li><li>a push or a pull in flight;</li><li>the memory of the controller;</li><li>the data keys of a deployment in Valkey;</li><li>the bookkeeping keys and the indexes in Valkey;</li><li>the load-test keys in Valkey;</li><li>the generator pod of a load test;</li><li>the files of Valkey on its volume (AOF and `dump.rdb`);</li><li>a backup;</li><li>the read API and the UI;</li><li>the logs;</li><li>the metrics and the bundled Prometheus;</li><li>the Kubernetes objects that mimic writes.</li></ul></li><li>`Retention` gives the event or the time that ends the data, and the variable that sets it. The row of the data keys gives the retention in mock of #609 (MRT-01, MRT-04).</li><li>`Deletion` gives the action of an operator. If no action exists, the cell starts with `none`, and `References` names a §11.1 item.</li></ul> |
+| THM-03 | **C** (`scripts/check-threat-model.sh`, in the `docs` job of `ci.yml`; the self-test `scripts/test_check_threat_model.sh` runs first in the same job). The script reads `docs/security/THREAT_MODEL.md` and `docs/SPEC.md`, or two files given as arguments. It exits 0 when every row of both tables is valid. Otherwise it exits 1 and writes one line for each invalid row, with the file, the row ID and the cause. A row is invalid when: <ul><li>its number of cells is not the number of columns of its table, or a cell is empty;</li><li>its ID is not unique in its table;</li><li>its `References` cell names no criterion and no §11.1 item;</li><li>it names a criterion ID that has no row in a criteria table of `docs/SPEC.md`;</li><li>it names a §11.1 text that no item of §11.1 holds;</li><li>in the threat table, its `Residual risk` is not `none` and it names no §11.1 item.</li></ul>The script also exits 1 when: <ul><li>a marker line is missing, or a table has no row;</li><li>a line between the markers is blank, has an indent, or does not start and end with `|` (GFM renders such a line as a row, or ends the table);</li><li>the line after the header is not a separator (`|---|`) with the number of columns of the header.</li></ul> The self-test runs the script on fixture files: a valid pair exits 0, and each invalid case above exits 1 with its cause. It runs under gawk and under mawk (the `awk` of the runner). `scripts/ci_plan.py` classifies both scripts as `docs`, so that a change to them runs the `docs` job (`scripts/test_ci_plan.py`). |
+
+### 12.33 MWC — `MimicWorkload` condition `ModeApplied` (#606)
+
+The spec text is §7.4 "Mode applied", the `deployments/status` rule of §11 and the #606 limits
+of §11.1. Levels are as in §12.2.
+
+#606 adds the status fields `observedGeneration`, `mode.readyReplicas` and `conditions`, one
+printer column, one RBAC rule, one metric and one log line. It adds no `MIMIC_*` variable. Every
+earlier criterion must still pass. INJ-12 and CTL-19 apply to the new rule and to the new
+printer column.
+
+| ID | Criterion |
+|---|---|
+| MWC-01 | **U** (`mimic_core::mock::mode_applied`). The generations are 1, 2 and `i64::MAX`, and the other inputs do not change. For each generation: <ul><li>The output `observedGeneration` equals the generation.</li><li>The `observedGeneration` of the condition equals the generation.</li><li>No other output value changes.</li></ul> |
+| MWC-02 | **U** (`mimic_core::mock::mode_applied`, time passed in). The output follows the table of §7.4 "Mode applied": <ul><li>`otherPods` 1, `pods` 2, `readyReplicas` 2 give `False` `PodsNotFollowing`. `otherPods` 1, `pods` 0, `status.discovery.pods` 1 also give `PodsNotFollowing`.</li><li>`pods` 0, `readyReplicas` 2, `status.discovery.pods` 1 give `False` `NoPulls`.</li><li>`pods` 1, `readyReplicas` 2 give `False` `PodsWithoutSidecar`. `pods` 0, `readyReplicas` 2, `status.discovery.pods` 0 also give `PodsWithoutSidecar`.</li><li>`pods` 2 and 3 with `readyReplicas` 2, and `pods` 0 with `readyReplicas` 0, give `True` `PodsFollowing`.</li><li>Each `message` is the text of its row.</li></ul> For each combination of the three modes and of the counts 0 to 3, exactly one row applies, and the mode does not change the row. `lastTransitionTime`: <ul><li>Without a condition in the cache, it is the time of the pass.</li><li>If the cached condition has the same `status` and another `reason`, it is the cached time.</li><li>If the cached condition has another `status`, it is the time of the pass.</li><li>The format is RFC 3339, UTC, in seconds.</li></ul> |
+| MWC-03 | **E** (kind, `scripts/e2e.sh` section `mwc_03`, its own namespace, cleaned by a trap). The namespace has the label `selected` and Pod Security `privileged`. A Deployment of 2 replicas of the shared app is Ready, without a `MimicWorkload`. Its pod template has a canary literal `env` value. The test creates a `MimicWorkload` with `spec.mode: mock` for it. <ul><li>Within `MIMIC_STATUS_INTERVAL` + 10 s, `ModeApplied` is `False` with reason `PodsWithoutSidecar`. `status.mode.readyReplicas` is 2 and `status.mode.pods` is 0.</li><li>`status.observedGeneration` equals `metadata.generation`. `kubectl get mimicworkload` prints `False` under `Applied`.</li></ul> Then the test does `kubectl rollout restart` and waits for the rollout. <ul><li>Within the pull interval of the e2e + `MIMIC_STATUS_INTERVAL` + 10 s, `ModeApplied` is `True` with reason `PodsFollowing`. `status.mode.pods` is 2. `lastTransitionTime` is later than before.</li><li>After that, the `resourceVersion` of the `MimicWorkload` does not change for 2 status intervals.</li></ul> Then the test sets `spec.mode: discovery`. Within `MIMIC_STATUS_INTERVAL` + 10 s, `status.observedGeneration` equals the new `metadata.generation`. RBAC: `kubectl auth can-i` as the controller service account is `yes` for `get deployments/status`. It is `no` for `list`, `watch`, `patch` and `update` on `deployments/status`. With `mesh.enabled=false`, the ClusterRole of `helm template` has no rule on `deployments` and one rule on `deployments/status` (`scripts/check-chart.sh`). The canary is in no controller log line and in no `MimicWorkload` status. |
+| MWC-04 | **I** (controller status pass, test Valkey, a fake status sink, a fake reader of `deployments/status`). One `MimicWorkload` names a deployment with 2 ready replicas and 2 pods that pull the effective mode. <ul><li>Pass 1 applies `observedGeneration`, `status.mode.readyReplicas` 2 and `ModeApplied` `True`. It writes one INFO `mode applied changed` with `namespace`, `workload`, `deployment`, `mode`, `status` and `reason`.</li><li>Passes 2 and 3, with the applied status in the cache, send no apply and write no line.</li><li>A new `metadata.generation` alone causes one apply. Only the two `observedGeneration` values change. `lastTransitionTime` does not change, and no `mode applied changed` line is written.</li><li>3 ready replicas cause one apply with `False` `PodsWithoutSidecar`, a new `lastTransitionTime` and one line.</li><li>A change from `PodsWithoutSidecar` to `NoPulls` causes one apply and one line, and keeps `lastTransitionTime`.</li><li>A `404` from the reader gives `readyReplicas` 0 and `True`.</li></ul> Read failures: <ul><li>A `403`, and a read that does not answer within 10 s (paused clock), cause no apply for that deployment. Over 3 passes, one WARN `deployment status not read` is written. The other deployment of the test still gets its apply.</li><li>After a successful read, the next failure writes the line again.</li><li>`mimic_status_deployment_reads_total` counts `ok`, `not_found` and `error`.</li></ul> Bounds: two `MimicWorkload`s of one deployment cause one read per pass. With 20 deployments, at most 8 reads are in flight. The `deployments/status` reader of the controller, against a fake API server, returns `readyReplicas` from a Deployment with a canary literal `env` value. The canary is in no log line and in no status. |
+
+### 12.34 MTC — Opaque TCP in mock (#608)
+
+Source: gap analysis #598 (section 2.2, section 5 item 4). The spec text is in:
+- §3: the `mock` row;
+- §7: `spec.mock.tcp` and the effective TCP policy;
+- §7.1: `MIMIC_MOCK_TCP` in the injection patch;
+- §7.3: the `:relayed` key;
+- §7.4: "Relayed destinations";
+- §7.7: `Mimic-Mock-Tcp`, `Mimic-Relayed` and the pull client;
+- §7.9: the pull that a mode change of the view starts;
+- §8: "Mode state", "Opaque TCP in mock", "Relayed connections" and "Switching";
+- §9: `mimic_mock_relayed_total`;
+- §10.3: `MIMIC_MOCK_TCP`;
+- §11.1: the four limits of #608.
+
+Levels are those of §12.2, plus **D** for a documentation and security review. Every earlier
+row must still pass. MCK-14 keeps its text: it runs with the default policy, `relay`.
+
+**Decisions recorded on #608:**
+- **`relay` stays the default** (maintainer, Q2, 2026-12-01). It must be visible: a counter, a
+  log line per destination and the `MimicWorkload` status. `refuse` is an opt-in. Its allow
+  list is `spec.mock.passthrough`.
+- **Opaque traffic goes through the passthrough match** (PM, 2026-12-01). In mock, a `tcp` or
+  `silent` connection that matches a passthrough IP entry counts `passthrough`, not `tunnel`.
+  The network behaviour does not change.
+
+**§3.1 after #617 merges.** The table of #617 changes in these rows:
+- Row 5 (`mock`, passthrough `yes`): add MTC-04 to Criteria. Set Later to `—`.
+- Row 11 (`tcp`, `silent`, `relay`, `relayed`): add MTC-05, MTC-06 and MTC-08. Set Later to
+  `—`.
+- Row 12 (`tcp`, `silent`, `refuse`, `closed`): set Criteria to MTC-02, MTC-03 and MTC-08. Set
+  Later to `—`.
+- The Passthrough column: for `tcp` and `silent`, the key is the original destination IP, and
+  only IP entries match it.
+- The sentence "Until #608, each workload is `relay`" is removed.
+- The paragraph after the table gains: "In row 12, the sidecar never connects a `silent`
+  connection. It closes the connection 30 s after the accept, unless the client sends HTTP or
+  a ClientHello first."
+- The `relayed` state gains: "The sidecar counts, logs and lists each relayed destination (§8
+  "Relayed connections")."
+- TSM-03 gains two cases: `tcp` and `silent` to a passthrough IP entry count
+  `decision="passthrough"`.
+
+| ID | Criterion |
+|---|---|
+| MTC-01 | **U.** Effective TCP policy (§7). <ul><li>Without a `MimicWorkload`, the policy is `relay`.</li><li>If one `MimicWorkload` has `spec.mock.tcp: refuse`, the policy is `refuse`. This is also true when its `spec.mode` is `discovery` and another `MimicWorkload` has `relay`.</li><li>For `refuse`, the injection patch sets `MIMIC_MOCK_TCP=refuse`. For `relay`, the patch does not set it.</li></ul>**I** (sidecar). `MIMIC_MOCK_TCP=drop` and `MIMIC_MOCK_TCP=RELAY` stop the sidecar with exit code 2 before it listens (FND-01). Without the variable, the policy is `relay`. **E.** The CRD accepts `spec.mock.tcp: relay` and `refuse`. It refuses `drop`, `Relay` and `1`. If `spec.mock` is given without `tcp`, the stored object has `spec.mock.tcp: relay`. |
+| MTC-02 | **I** (sidecar in mock, `MIMIC_MOCK_TCP=refuse`, a fake TCP destination). A client sends a PostgreSQL `SSLRequest`. <ul><li>The sidecar closes the client connection within 1 s.</li><li>The destination accepts 0 connections.</li><li>One `connection` line has `result: mock_closed` and `traffic: tcp`.</li><li>`mimic_mock_connections_total{decision="closed"}` is 1.</li><li>`mimic_mock_relayed_total` has no series.</li></ul>Ten such connections to one destination write exactly one INFO `tcp refused in mock` with its `destination`. Connections to 300 different destinations write 256 such lines and one WARN `tcp refuse log limit reached`. |
+| MTC-03 | **I** (sidecar in mock, `MIMIC_MOCK_TCP=refuse`). A client connects to a destination that sends a greeting when it accepts a connection. The client sends no byte. <ul><li>5 s after the accept, the destination has accepted 0 connections.</li><li>The sidecar closes the client connection between 30 s and 31 s after the accept.</li><li>One `connection` line has `result: mock_closed` and `traffic: silent`.</li></ul>A second client sends an HTTP request 2 s after the accept. It gets the answer of the mock (a sample, or `599` with `x-mimic-miss: 1`), and the destination accepts 0 connections. A third client sends non-HTTP bytes 2 s after the accept. The sidecar closes its connection, and the destination accepts 0 connections. |
+| MTC-04 | **I** (sidecar in mock, `MIMIC_MOCK_PASSTHROUGH` holding the IP of the fake destinations). Each check runs with `MIMIC_MOCK_TCP=relay` and again with `refuse`. <ul><li>A client-first non-HTTP stream reaches its destination. The bytes are the same in both directions.</li><li>The sidecar records the stream as a `tcp` tunnel.</li><li>A silent client gets the greeting of a server-first destination. The sidecar connects between 1 s and 1.5 s after the accept.</li><li>`mimic_mock_connections_total{decision="passthrough"}` counts each of these connections, and `decision="tunnel"` counts none.</li><li>Neither connection adds to `mimic_mock_relayed_total`, writes `tcp relayed in mock`, or goes into `Mimic-Relayed`.</li></ul>With only a host entry (`users.test`) in `MIMIC_MOCK_PASSTHROUGH` and `refuse`, a client-first stream to the same IP is closed (MTC-02). |
+| MTC-05 | **I** (sidecar in mock, `MIMIC_MOCK_TCP=relay`, fake sidecar API). Three client-first connections go to port A. One silent connection goes to port B, where the destination speaks first. <ul><li>`mimic_mock_relayed_total{port="<A>"}` is 3 and `{port="<B>"}` is 1.</li><li>`mimic_mock_connections_total{decision="tunnel"}` is 4.</li><li>Exactly two INFO `tcp relayed in mock` lines exist, each with `destination` and `traffic`.</li><li>The next pull sends `Mimic-Relayed` with the two destinations in address order.</li><li>No log line holds a byte that a client sent.</li></ul>Connections to 40 different ports give 32 port series and `port="other"`. The next pull sends the first 8 destinations, then `more`. Connections to 300 different destinations write 256 INFO lines and one WARN `tcp relay log limit reached`. After a switch to `discovery`, a pull sends no `Mimic-Relayed`. After the switch back to mock, the set is empty, and the next relay to port A writes the INFO line again. |
+| MTC-06 | **U.** Relayed status (§7.4) and header check (§7.7). <ul><li>The status function reads `:pulls`, `:relayed`, a window and a time.</li><li>It takes the fields of the pods that `pods` counts in mock. It writes their union in address order, cut to 8.</li><li>`relayedTruncated` is `true` for a union of 9 destinations, and for a field that ends with `more`.</li><li>A field of a pod in `discovery`, out of the window, or unreadable is not used.</li><li>With an effective mode other than `mock`, or an empty union, both fields are absent.</li><li>The check accepts `10.0.0.1:5432,[fd00::1]:6379,more` and gives its canonical form.</li><li>The check refuses 9 destinations, port 0, port 65536, `db:5432`, `more` before a destination, an empty token, a space and 513 bytes.</li></ul>**I** (controller, real Valkey, fake API server). <ul><li>In mock with `refuse`, `200` and `304` carry `Mimic-Mock-Tcp: refuse`. With `relay`, they carry `relay`. In `discovery` and `none`, and on `4xx` and `5xx`, no answer carries it.</li><li>A pull with a valid `Mimic-Relayed` writes its canonical form to `:relayed` `<pod>`, with the expiry of `:pulls`.</li><li>A next pull without the header removes the field.</li><li>A pull with a bad header gets the same answer and `ETag` as without it. The field is removed. One WARN `relayed header refused` is written per deployment.</li><li>After a status pass, `status.mode.relayed` and `relayedTruncated` follow the U rules.</li></ul> |
+| MTC-07 | **I** (sidecar, fake sidecar API). Delivery of the policy (§7.7, §8 "Mode state"). <ul><li>Started with `MIMIC_MODE=mock` and no `MIMIC_MOCK_TCP`, the sidecar relays. A pull answer with `Mimic-Mock-Tcp: refuse` makes it close the next client-first stream (MTC-02), with no restart.</li><li>One `mode changed` line has `tcp: refuse` and `source: pull`. The state file holds `"tcp":"refuse"`.</li><li>An answer in mock without `Mimic-Mock-Tcp` keeps `refuse`. An answer with `Mimic-Mock-Tcp: drop` keeps `refuse` and writes one WARN `mock tcp unknown` per streak.</li><li>A sidecar restarted with the same `/mimic`, no `MIMIC_MOCK_TCP` and a silent controller refuses from its first connection (`source: state`). The destination accepts 0 connections.</li><li>A state file `{"latency_factor":1,"mode":"mock"}` with `MIMIC_MOCK_TCP=refuse` gives `refuse`.</li><li>With `MIMIC_EGRESS_PULL_INTERVAL=1h`, a mesh view that changes the mode makes the sidecar send an egress pull within 1 s.</li></ul> |
+| MTC-08 | **I** (sidecar, the mode and the policy changed as a pull does). <ul><li>In `discovery`, tunnel A goes to a client-first echo destination. Tunnel P goes to a passthrough IP entry.</li><li>After a switch to mock with `refuse`, the sidecar closes A within 1 s with `result: mock_closed`. P still echoes.</li><li>The same test with `relay`: A still echoes. `mimic_mock_relayed_total` counts A once, one INFO `tcp relayed in mock` names it, and the next pull sends it in `Mimic-Relayed`.</li><li>In mock with `relay`, a pull answer with `Mimic-Mock-Tcp: refuse` makes the sidecar close each relayed tunnel within 1 s. P still echoes.</li><li>A pull answer back to `relay` closes nothing. The next client-first stream is relayed.</li></ul> |
+| MTC-09 | **E** (kind, `scripts/e2e.sh` section `mtc_09`). A Python TCP echo Service `db` (client-first) and the e2e client Deployment are in an injected namespace. The client's `MimicWorkload` has `spec.mode: mock`. <ul><li>With the default policy, the client's connection to `db` echoes. Within two pull intervals plus one status interval, `status.mode.relayed` holds `<ClusterIP of db>:<port>`. The sidecar wrote one `tcp relayed in mock`, and its `/metrics` has `mimic_mock_relayed_total` for the port.</li><li>After `spec.mock.tcp: refuse`, with no restart, a new connection fails within two pull intervals. The `db` server logs no new connection. The sidecar writes `tcp refused in mock`.</li><li>After the ClusterIP of `db` is added to `spec.mock.passthrough` and a rollout restart, the connection echoes again. `mimic_mock_connections_total{decision="passthrough"}` counts it. `status.mode.relayed` becomes absent within one window.</li><li>The CRD refuses `spec.mock.tcp: drop`.</li></ul> |
+| MTC-10 | **D** (review, recorded on #608). <ul><li>`docs/wiki/Mock-mode.md` has an "Opaque TCP" section: the two policies, the default, the allow list with IP entries, how to read `status.mode.relayed`, the counter and the log lines, and the limits of §11.1.</li><li>`CHANGELOG.md` *Unreleased* names `spec.mock.tcp`, `MIMIC_MOCK_TCP`, `mimic_mock_relayed_total`, `status.mode.relayed`, and the change of `tunnel` to `passthrough` for opaque traffic to a passthrough IP entry.</li><li>A `security-auditor` pass runs before the merge of each step that changes destination selection (steps 3, 4 and 5 on #608) or adds the header parser (step 2).</li><li>§3.1 holds the rows of the note above after #617 merges.</li></ul> |
+
+### 12.35 FMM — Failure modes and the emergency stop of injection (#614)
+
+The spec text is §11.2, the #614 items of §11.1 and the item "Emergency stop" of §7.1. Levels
+are as in §12.2, plus **D** (documentation review).
+
+No `MIMIC_*` variable, metric, log line, CRD field or RBAC rule is added. The behaviour of the
+processes does not change. If a test shows a defect of a process, the step stops and reports it.
+
+The e2e sections change objects of the release: the replicas of the controller, the
+`MutatingWebhookConfiguration` and the Valkey pod. They must leave the release as they found it,
+also when they fail. A trap restores each object that the section changed.
+
+| ID | Criterion |
+|---|---|
+| FMM-01 | **D** (review). §11.2 has one table between the lines `<!-- fmm-table:begin -->` and `<!-- fmm-table:end -->`. <ul><li>The columns are, in this order: `ID`, `Failure`, `Detection`, `Traffic impact`, `Recovery`, `Signal`, `Runbook`, `Tests`, `Later`.</li><li>The table has one row for each failure of §2.4 of the gap analysis #598. It also has one row for each of these failures: the API server is unavailable, a NetworkPolicy blocks the sidecar API, and a voluntary disruption of the controller. The row IDs are `F-01` to `F-12`.</li><li>`Traffic impact` gives the traffic as states of §3.1. It tells if pod creation in scope fails.</li><li>Each name in `Signal` is a log line, a metric or a Kubernetes event that this spec or Kubernetes defines.</li><li>Each ID in `Tests` has a row in a criteria table of §12. If a part of a row has no test, the cell names a §1.2 or §11.1 item.</li><li>Each `Runbook` cell names a section of a page of `docs/wiki/` that exists, or it starts with `none` and gives the reason.</li></ul> `docs/wiki/Operations.md` has the section "Emergency: stop injection". In this order, it gives: <ol><li>when to use it, and the check of the cause;</li><li>the warning of §11.1 "An emergency stop of injection opens real egress", before the first command;</li><li>the cluster rights that are necessary;</li><li>option A, the removal of the label of a namespace, with its command. It tells that a pod with the label `mimic.platform.io/inject: enabled` still calls the webhook;</li><li>option B, the deletion of the `MutatingWebhookConfiguration`, with its command. It tells that only a `helm upgrade` creates it again;</li><li>option C, the label `disabled` in the pod template of one deployment. It tells that option C needs a working webhook;</li><li>the retry of the ReplicaSets after the stop;</li><li>"Restore injection", with the steps in order. The steps give the `helm upgrade --reuse-values` command and the check that each of the 3 webhooks has a `caBundle`. They put the labels back, and restart the pods without a sidecar.</li></ol> A GitOps tool that manages the namespace or the release must be suspended first: the section says so. `Troubleshooting.md` "Pods cannot be created in an injected namespace" and `Operations.md` "Scaling the controller" link to the section. The review checks each cell and each command against the section of the spec that it names. |
+| FMM-02 | **E** (kind, `scripts/e2e.sh` section `fmm_02`, namespaces `fmm-02-a`, `fmm-02-b` and `fmm-02-p`, cleaned by a trap). Setup: <ul><li>`fmm-02-a` and `fmm-02-b` have the label `mimic.platform.io/inject=enabled`. `fmm-02-p` has no mimic label. The three namespaces have Pod Security `privileged`.</li><li>`fmm-02-a` and `fmm-02-b` each have a Deployment `app` that `deploy_sleeper` creates (one sleeping Python container), with 1 replica, Ready and injected.</li><li>The test records the values of the release (`helm get values -o json`) and the replicas of the controller. It also records the data of the Secrets `mimic-webhook-tls` and `mimic-tls-ca`. The test checks that the current context is `kind-$CLUSTER` before the scale of the controller to 0, before the deletion of `mimic-injector`, before the scale of the controller back up, and before `helm upgrade`.</li></ul> Steps and results: <ol><li>The webhook fails open (HA-05). The test scales the controller to 0 and waits until no controller pod exists. It scales `app` of `fmm-02-a` to 2. Within 30 s, the second pod is Running. It has no `mimic-sidecar` init container and neither the annotation `mimic.platform.io/injected` nor `mimic.platform.io/skipped`. The ReplicaSet has no `FailedCreate` event that names `inject.mimic.platform.io`.</li><li>Option A: the test removes the label of `fmm-02-a`. It scales `app` to 3. Within 30 s, the third pod is Running without a sidecar.</li><li>The test creates a bare Pod with the label `mimic.platform.io/inject=enabled` in `fmm-02-p`. `kubectl create` exits 0 within 5 s. The pod has no `mimic-sidecar` init container and neither annotation.</li><li>Option B: the test deletes `mimic-injector`. It scales `app` of `fmm-02-b` to 2. Within 30 s, the second pod is Running without a sidecar. The test creates the bare Pod of step 3 again. The API server accepts it, and it has neither annotation.</li><li>Restore, with the commands of the runbook: the test scales the controller to the recorded replicas. Within 60 s, each controller pod wrote WARN `webhook certificate not in place yet`. Then `/readyz` of each controller pod answers `503` through a port-forward, no controller pod is Ready, and `mimic-injector` does not exist.</li><li>`helm upgrade --reuse-values --wait`, with the chart of the run, exits 0 within 4 min. Then both replicas are Ready, and `mimic-injector` has the 3 webhooks of §7.1. The `caBundle` of each webhook is the recorded CA.</li><li>The values of the release equal the recorded values. The data of both Secrets are byte-identical to the recorded data.</li><li>The test puts the label `enabled` back on `fmm-02-a`. It runs `kubectl rollout restart` on both Deployments. Each rolls out within 3 min, and each new pod has `mimic-sidecar` and `mimic.platform.io/injected`.</li></ol> The trap scales the controller to the recorded replicas. If `mimic-injector` does not exist, it runs `helm upgrade --reuse-values --wait`. Then it deletes the three namespaces. If the current context is not `kind-$CLUSTER`, the trap does not restore anything. |
+| FMM-03 | **E** (kind, `scripts/e2e.sh` section `fmm_03`, namespaces `fmm-03` and `fmm-03-users`, cleaned by a trap). The test simulates a restart of a Valkey without persistence in two parts: a restart of the Valkey pod, then the loss of the keys of one deployment. Setup: <ul><li>`fmm-03-users` has no mimic label. It has a Deployment `users` of the shared app, with 1 replica and no `UPSTREAM`.</li><li>`fmm-03` has the label `enabled` and Pod Security `privileged`. It has a Deployment `front` of the shared app, with 1 replica, and a `MimicWorkload` `front` in `discovery`.</li><li>From the app container of `front`, the test sends 5 `GET http://users.fmm-03-users.svc:8080/users/1`. `users` writes 5 access lines.</li><li>Within one push interval plus two pull intervals (+ 10 s), the `/egress` of the `front` pod lists `GET /users/{users_id}`.</li><li>The test sets `spec.mode: mock`. Within two pull intervals (+ 30 s), `status.mode` shows 1 pod in `mock`. `U` is the number of access lines of `users`.</li></ul> Part 1, Valkey restarts (with persistence, the chart default): <ol><li>The test deletes the pod `mimic-valkey-0`. Until the StatefulSet and both controller replicas are Ready again (at most 3 min), the test sends one call each second. Each call gets `200` from the mock. `mimic_mock_requests_total{result="exact"}` of the sidecar increases by the number of calls.</li><li>Within two pull intervals (+ 10 s) after the controller is Ready, `mimic_egress_pulls_total` with `result` `ok` or `not_modified` increases. The sidecar wrote no `mock set emptied`.</li></ol> Part 2, the data is lost: <ol><li>The test deletes the keys of `fmm-03/front` with the commands of `Operations.md` "Reset". The Valkey password is in no argument and in no output of the test.</li><li>Within two pull intervals (+ 10 s), the sidecar writes exactly one WARN `mock set emptied`. Its `endpoints` equals the `mimic_egress_endpoints` that the test read before the deletion. `mimic_egress_pulls_total{result="emptied"}` is 1.</li><li>Then 5 calls get `599` with `x-mimic-miss: 1`. `mimic_mock_miss_total{reason="authority"}` increases by 5.</li></ol> During both parts, the number of access lines of `users` stays `U`. The trap waits until Valkey and both controller replicas are Ready, then deletes the two namespaces. If the current context is not `kind-$CLUSTER`, the trap does not wait and does not delete. |
+
+Out of scope: backups, a node drain test and a rotation runbook for the seed. Mesh
+traffic management is v2.
+
+### 12.36 HA — Resilient injection (#635)
+
+The spec text is §7.1 "Fallback", §7.3 "High availability", §9, §10.2, §11 and the #635 items of
+§11.1. Levels are as in §12.2, plus **D** (documentation review). Mesh traffic management stays
+v2: this feature changes no routing of the mesh.
+
+HA-06 does not close port 8443 with a NetworkPolicy. On kind, the policy does not stop the calls of the
+API server to the webhook, so the test cannot prove the result with it. The test points the webhooks
+at a Service whose pod accepts TCP and never answers. The shape of the NetworkPolicy has a static
+check in `scripts/check-chart.sh` (HA-06, level **C**).
+
+This feature amends FND-06, INJ-08, INJ-09, INJ-12, INJ-16, TLS-12 and CHT-05. It also amends
+FMM-02 and the rows F-03, F-04 and F-05 of §11.2 (#614): a pod in scope is created without a
+sidecar, and no `FailedCreate` event shows it. The emergency stop of injection stays for a
+webhook that works but injects pods that fail.
+
+| ID | Criterion |
+|---|---|
+| HA-01 | **E** (`helm template`, `scripts/check-chart.sh`). In the default render and in the render of the production overlay, each of the three webhooks of the `MutatingWebhookConfiguration` has `failurePolicy: Ignore` and `timeoutSeconds: 2`. The other fields of INJ-12 do not change. The golden render of MON-01 changes only in these two fields. The comment of `networkPolicy.webhookFrom` in `values-production.yaml` says that the placeholder gives pods without a sidecar, not a refusal. |
+| HA-02 | **I** (controller process, fake RESP server of FND-06). Setup: the fake API server makes the other conditions of INJ-11 true. <ol><li>With the fake RESP server stopped, `/readyz` answers 200 within 5 s of the start, and `mimic_valkey_up` is 0.</li><li>The test starts the fake RESP server. Within 3 s, `mimic_valkey_up` is 1 and the process wrote one INFO `valkey reachable`.</li><li>The test stops it. Within 3 s, `mimic_valkey_up` is 0 and the process wrote one WARN `valkey unreachable`. During the next 5 s, `/readyz` answers 200 at each request, and the process writes no other `valkey unreachable`.</li><li>While the fake RESP server is stopped, an `AdmissionReview` for a pod of an `enabled` namespace gets `allowed: true` and the injection patch. The patch is byte-identical to the patch for the same review while the server runs.</li></ol> |
+| HA-03 | **U** (`mimic-core`). The skip reason `unavailable` gives the annotation `mimic.platform.io/skipped: unavailable` with the INJ-02 patch: one `add` of `/metadata/annotations` when the pod has no annotations, else one `add` of `/metadata/annotations/mimic.platform.io~1skipped`. The patch has no other operation, and it is byte-identical for the same pod. The reason is not one of the skip reasons that the selection gives (INJ-01, INJ-02). |
+| HA-04 | **I** (controller, in-process router, as INJ-08). Each of these cases gets an `AdmissionReview` with the same `uid`, `allowed: true` and the HA-03 patch: <ul><li>`/inject/workload` before the `MimicWorkload` cache is synced (`cache-not-synced`);</li><li>`/inject/namespace` before the seed is loaded (`seed-not-loaded`);</li><li>`/inject/namespace` with the seed loaded and no webhook CA (`ca-not-loaded`).</li></ul> For each case: <ol><li>The answer has no `status` and no other patch operation.</li><li>The admission line is at level WARN, with `result` `fallback` and `reason` the cause in parentheses above.</li><li>`mimic_webhook_admissions_total{result="fallback",reason="<cause>"}` increases by 1, and no series with `result="error"` and that reason exists.</li><li>A canary `env` value of the pod is in no log line and no metric (INJ-09).</li></ol> **U** (controller unit test). The causes `root` and `patch` map to the same answer, line and counter. A malformed body still gets 400, and a body over 4 MiB gets 413 (INJ-08). |
+| HA-05 | **E** (kind, `scripts/e2e.sh` section `ha_05`, namespaces `ha-05` and `ha-05-p`, cleaned by a trap). Setup: `ha-05` has the label `enabled` and Pod Security `privileged`, with a Deployment `app` of the shared app, 1 replica, Ready and injected. `ha-05-p` has no mimic label. <ol><li>The test scales the controller to 0 and waits until no controller pod exists. It scales `app` to 2. Within 30 s, the second pod is Running. It has no `mimic-sidecar` init container and neither the annotation `mimic.platform.io/injected` nor `mimic.platform.io/skipped`.</li><li>The ReplicaSet of `app` has no `FailedCreate` event that names `inject.mimic.platform.io`.</li><li>The test creates a bare Pod with the label `mimic.platform.io/inject=enabled` in `ha-05-p`. `kubectl create` exits 0 within 5 s, and the pod has no sidecar.</li><li>The test scales the controller back to the recorded replicas and waits until they are Ready. It creates bare Pods with the label `enabled` in `ha-05-p` until one has the annotation `mimic.platform.io/skipped`, for at most 90 s: the Service of the webhook needs time to send calls to the controller. Then `kubectl rollout restart` of `app` rolls out within 3 min, and each new pod has `mimic-sidecar` and `mimic.platform.io/injected`.</li></ol> The trap scales the controller to the recorded replicas. |
+| HA-06 | **E** (kind, section `ha_06`, namespaces `ha-06` and `ha-06-t`, cleaned by a trap) and **C** (`helm template`, `scripts/check-chart.sh`). The controller is Ready, and the webhook does not answer within `timeoutSeconds`. Setup: `ha-06` has the label `enabled` and Pod Security `privileged`. `ha-06-t` has no mimic label. It has a Pod, the tarpit, that accepts TCP connections on port 8443 and never answers, and a Service `tarpit` for it. The test records `clientConfig.service` of each webhook of `mimic-injector`. <ol><li>The test checks that the current context is `kind-$CLUSTER`. It sets `clientConfig.service` of the 3 webhooks to the Service `tarpit` (port 8443, the same path). It reads the counter `apiserver_admission_webhook_fail_open_count` of the 3 webhooks through `kubectl get --raw /metrics`. If the API server does not give this counter, the test skips this check and says so.</li><li>The test creates a bare Pod in `ha-06`. `kubectl create` exits 0 within 2 s + 8 s, and the pod has no sidecar. If the counter is readable, it increased.</li><li>The test sets the recorded `clientConfig.service` back. Within 60 s, a new bare Pod in `ha-06` has the annotation `mimic.platform.io/skipped` (the webhook answers and skips a Pod without a Deployment owner). Then a Deployment `app` of the shared sleeper in `ha-06` rolls out, and its pod has `mimic-sidecar` and `mimic.platform.io/injected`.</li></ol> The trap sets the recorded `clientConfig.service` back, if the current context is `kind-$CLUSTER`, then deletes the two namespaces. Check **C**: in the default render, the ingress rule of port 8443 of the NetworkPolicy has no `from`. With `networkPolicy.webhookFrom` set, that rule has exactly this `from`, and no other rule opens port 8443. |
+| HA-07 | **E** (kind, section `ha_07`, namespace `ha-07`, cleaned by a trap). A Valkey outage does not stop injection. Setup: `ha-07` has the label `enabled`, with a Deployment `app` of the shared app, 1 replica, Ready and injected. <ol><li>The test scales the Valkey StatefulSet to 0 and waits until no Valkey pod exists.</li><li>Within 10 s, `mimic_valkey_up` is 0 on each controller pod.</li><li>The test scales `app` to 2. Within 60 s, the new pod is Ready, with `mimic-sidecar` and `mimic.platform.io/injected`.</li><li>From the start of step 1 to the end of step 3, the test reads the `readyReplicas` of the controller each second. It equals the replicas of the controller at each read.</li><li>The test scales Valkey back to 1. Within 60 s of the Ready Valkey pod, `mimic_valkey_up` is 1 on each controller pod.</li></ol> The trap scales Valkey back to 1 and waits until it is Ready. |
+| HA-08 | **E** (kind, section `ha_08`, namespace `ha-08`, cleaned by a trap). Meshed pods and pods without a sidecar work together. Setup: `ha-08` has the label `enabled`. <ul><li>The Service `b` selects two Deployments of the shared app, `b-mesh` and `b-plain`, with 1 replica each. The pod template of `b-plain` has the label `mimic.platform.io/inject: disabled`.</li><li>The Deployment `a` is injected. The Deployment `c` has the label `disabled`.</li><li>The test waits until the mesh view of `a` holds both endpoints of `b` (`mimic_mesh_view_endpoints` of the sidecar of `a` is at least 2).</li></ul> Steps and results: <ol><li>From the app container of `a`, 100 `GET http://b.ha-08.svc:8080/users/1?delay_ms=100`, 10 at a time, all get `200`. (The sidecar of `a` sends sequential requests to one endpoint, so the test sends them in parallel.) `b-mesh` and `b-plain` each write at least one access line.</li><li>From the app container of `a`, 20 `GET /users/1` to the pod IP of `b-plain`, port 8080, all get `200`. `b-plain` writes 20 access lines.</li><li>From the app container of `c`, 100 `GET /users/1?delay_ms=100` to the Service `b` and 20 to the pod IP of `b-mesh` all get `200`. The sidecar of `b-mesh` counts the 20 in `mimic_http_requests_total{direction="inbound"}`.</li><li>No answer of steps 1 to 3 has a field `x-mimic-error`.</li></ol> |
+| HA-09 | **D** (review). `docs/wiki/Operations.md` has the section "Pods without a sidecar". In this order, it gives: <ol><li>the causes: the fallback of §7.1 and the items of §11.1 (#635);</li><li>what such a pod loses: mocks, recording, mesh policy, TLS interception, load test traffic;</li><li>the signals: the annotation `mimic.platform.io/skipped: unavailable`, `mimic_webhook_admissions_total{result="fallback"}`, `mimic_status_pods_without_sidecar`, the condition `PodsWithoutSidecar` and `apiserver_admission_webhook_fail_open_count`;</li><li>one `kubectl` command that lists the pods of the namespaces with the label `enabled` or `selected` that have no annotation `mimic.platform.io/injected`;</li><li>the re-injection: `kubectl rollout restart` of each deployment, after the controller is Ready.</li></ol> `Troubleshooting.md` "Pods cannot be created in an injected namespace" says that from #635 a controller outage gives pods without a sidecar, and links to the section. `docs/security/THREAT_MODEL.md` rows T-05 and T-13 name HA criteria and the #635 items of §11.1, and `scripts/check-threat-model.sh` passes (THM-03). |
+| HA-10 | **I** (controller, status pass with the fake sink of #606, after #606). Two `MimicWorkload`s name the same deployment. The fake API server answers `readyReplicas` 3. The `:pulls` of the deployment give `pods` 1 and `otherPods` 0. <ol><li>After one pass, `mimic_status_pods_without_sidecar` is 2. The deployment counts once.</li><li>With `pods` 4, the gauge is 0 after the next pass.</li><li>If the read of `deployments/status` fails, the deployment adds 0 to the gauge.</li></ol> |
+| HA-11 | **I** (controller process). Configuration (FND-01): <ul><li>`MIMIC_VALKEY_URL` and `MIMIC_VALKEY_SENTINELS` both set, or both absent: exit 2.</li><li>`MIMIC_VALKEY_SENTINELS` with 0 or 9 entries, an entry without a port, a port 0 or over 65535, or an entry with `@`: exit 2.</li><li>`MIMIC_VALKEY_SENTINEL_MASTER` over 64 characters or with a character outside the §10.2 set: exit 2. An empty value is the default `mimic`, as for every `MIMIC_*` variable (FND-01).</li></ul> The stderr message names the variable. It never holds the value of `MIMIC_VALKEY_PASSWORD` (canary password). |
+| HA-12 | **I** (controller store, a real Valkey and fake Sentinels that speak RESP). Setup: two fake Sentinels, on `127.0.0.1` and on `localhost`. Each answers `SENTINEL get-master-addr-by-name mimic` with an address that the test sets. <ol><li>Both answer `127.0.0.1` and the port of the real Valkey. A push is applied (CTL-07). The fake Sentinels received `AUTH` with the password before any other command.</li><li>The test sets the answer to `localhost` and the same port, and closes the client connections of the real Valkey (`CLIENT KILL TYPE normal`). A fake Sentinel receives a new `SENTINEL get-master-addr-by-name mimic`, and the next push is applied.</li><li>The test sets the answer to `192.0.2.1`. After the connection fails, the controller does not connect to `192.0.2.1`. It writes one WARN `valkey primary refused` with `host` `192.0.2.1` for the streak, and `mimic_valkey_up` is 0.</li><li>A fake primary answers each write with `-READONLY`. The writer drops the connection, asks the Sentinels again, and the next push is applied on the address that they give.</li><li>A node that answers `PING` but says `ROLE` `slave`, or answers `-READONLY` to `ROLE`, and that the Sentinels name: `mimic_valkey_up` is 0 within 3 s. When its `ROLE` is `master`, it is 1 within 3 s.</li><li>A Sentinel answers a bulk string of 1 GB announced and streamed, or a well-formed reply of more than 1 KiB: the controller reads at most 1 KiB, counts that Sentinel as failed and asks the next one within 500 ms (#636).</li></ol> No log line holds the password (canary). |
+| HA-13 | **E** (`helm template`, `scripts/check-chart.sh`). With `valkey.ha.enabled=true`: <ul><li>The StatefulSet `<release>-valkey` has 3 replicas and `podManagementPolicy: Parallel`. Each pod has the containers `valkey` and `sentinel`, and the exporter with `valkey.metrics.enabled`. Each container passes the Pod Security `restricted` checks of CHT-02.</li><li>Preferred pod anti-affinity on `kubernetes.io/hostname` spreads the Valkey pods.</li><li>A headless Service `<release>-valkey-headless` has the ports 6379 and 26379 and `publishNotReadyAddresses: true`.</li><li>A PodDisruptionBudget `<release>-valkey` has `maxUnavailable: 1`.</li><li>The controller has `MIMIC_VALKEY_SENTINELS` with the 3 pod host names of the headless Service on port 26379, and no `MIMIC_VALKEY_URL`.</li><li>The Valkey NetworkPolicy admits 6379 and 26379 from the controller pods and from the Valkey pods only, and 9121 as §10.7 says.</li><li>The Valkey NetworkPolicy lets the Valkey pods call only the Valkey pods (6379, 26379) and the DNS pods of `loadTest.dnsSelector` (its namespace and its labels).</li><li>The `valkey` and `sentinel` containers start with `sh -c "umask 077 && exec <program> <file>"`, so that a rewrite of their configuration keeps the mode `0600` (#638).</li><li>With a canary password that has a line feed (inside, at the end) or a carriage return, the init script exits 1 with a fixed message that holds no part of the password, and it writes no file (#639). The script takes only the host names of the 3 pods as the primary that a Sentinel names.</li><li>The init container writes the configuration with the announced name `<pod>.<release>-valkey-headless.<namespace>.svc` for the Sentinel and the replica, `resolve-hostnames yes`, `announce-hostnames yes`, a quorum of 2, `down-after-milliseconds` 5000 and the two `min-replicas` settings of §7.3.</li><li>No `args`, `command` or ConfigMap holds the password. The configuration files are written into an `emptyDir` with mode `0600`.</li></ul> With `valkey.ha.enabled=false`, the render has none of these objects, and the Valkey StatefulSet is as before #635. |
+| HA-14 | **E** (kind, `scripts/e2e.sh` section `ha_14`, after `cht_08`, on the production overlay install with `valkey.ha.enabled`, namespace `ha-14`, cleaned by a trap). The kind adaptations of CHT-08 apply, and the Valkey resources are smaller (in the script header). The password is in no argument and no output of the test. `ha-14` has the label `enabled`, with a Deployment `app` of the shared app, 1 replica, and a `MimicWorkload` in `discovery`. Before each check of a push, the test sends 5 requests to `app`. <ol><li>The upgrade of `cht_08` from one Valkey pod to 3 keeps the data: a deployment that `GET /v1/workloads` listed before the upgrade is still listed after.</li><li>Within 3 min, the 3 Valkey pods are Ready. `ROLE` gives `master` on exactly one pod. `INFO replication` of that pod gives `connected_slaves:2`.</li><li>The test sends `SENTINEL FAILOVER mimic` to one Sentinel. Within 30 s, `ROLE` gives `master` on exactly one other pod. Within 30 s more, `mimic_valkey_up` is 1 on each controller pod, and a push from an injected pod of `ha-14` increases `mimic_store_writes_total{result="ok"}`.</li><li>After the failover, `stat -c %a` gives `600` for `/etc/valkey/valkey.conf` and for `/etc/sentinel/sentinel.conf` in each Valkey pod (#638).</li><li>The test deletes the pod of the primary. Within 60 s, a push is applied again. When the deleted pod is Ready again, `ROLE` gives `master` on exactly one pod. The deleted pod gives `slave` after a failover. If the pod is back before `down-after-milliseconds` (5 s), the Sentinels do not see it down, no failover occurs, and the pod stays the one `master` (#665).</li><li>During steps 3 and 4, the controller `readyReplicas` equals its replicas at each read (one each second). A pod created in `ha-14` during step 4 has `mimic-sidecar`.</li><li>From a pod of the release namespace without the controller labels, a connection to port 26379 of a Valkey pod gets no answer.</li></ol> |
+
+### 12.37 MSX — Explicit miss policy (#607)
+
+Source: gap analysis #598 (section 5, item 3). The spec text is in:
+- §3: the `mock` row;
+- §3.1: rows 7 and 8, the Request and Match columns;
+- §7: `spec.mock.match` and the effective match policy;
+- §7.7: `Mimic-Mock-Match` and the pull client;
+- §8: "Mode state", "Match policy" and "Miss";
+- §9: the reason `no_match` of `mimic_mock_miss_total`;
+- §11.1: the three limits of #607.
+
+Levels are those of §12.2, plus **D** for a documentation and security review.
+
+**Decision recorded on #607** (maintainer, Q1, 2026-12-01): `strict` is the default of
+`spec.mock.match`. `lenient` stays available.
+
+#607 adds one CRD field, one header of the egress answer, one miss reason, one log line and the
+field `match` of the `mode changed` line. It adds no `MIMIC_*` variable, no metric, no RBAC
+rule and no Kubernetes object. Every earlier criterion must still pass. A test of an earlier
+criterion can need the `endpoint` or `fallback` tier. Then its fake sidecar API sends
+`Mimic-Mock-Match: lenient`, or its `MimicWorkload` sets `spec.mock.match: lenient`. The step
+that changes such a test names it on #607.
+
+| ID | Criterion |
+|---|---|
+| MSX-01 | **U** (`mimic_core::mock`, the sets of MCK-03, built by the recorder). The lookup gets the policy `strict`. <ul><li>A request equal to a sample, but for a volatile query key, a redacted JSON field, a placeholder field and a header value, is `exact` with that sample.</li><li>A request that differs from each sample in one non-volatile body leaf is a miss `no_match`.</li><li>A request that shares no field with a sample is a miss `no_match`. This is also true when no sample has the most frequent status of the endpoint.</li><li>An absent authority is a miss `authority`. An unknown method or path is a miss `endpoint`. An endpoint with only `101` statuses is a miss `endpoint`.</li><li>A gRPC call with the request message of a sample is `exact`. A gRPC call that differs in a non-volatile field of the message is a miss `no_match`.</li><li>The name of the miss is `no_match`. Its answer is the miss answer of MCK-04.</li></ul> Property (`proptest`, at least 10 000 cases, any set and any request): <ul><li>If `lenient` gives `exact` or a miss, `strict` gives the same result.</li><li>If `lenient` gives `endpoint` or `fallback`, `strict` gives the miss `no_match`.</li></ul> |
+| MSX-02 | **U.** The lookup gets the policy `lenient`. Each case of MCK-03 gives the result that MCK-03 gives. **C.** The fuzz target of MCK-20 runs each input with both policies. It does not panic, and the property of MSX-01 holds. |
+| MSX-03 | **I** (sidecar in mock, fake sidecar API, a fake destination that listens and counts the connections that it accepts). The pull answers carry `Mimic-Mock-Match: strict`. The snapshot holds `GET /users/{users_id}` for `users.test:8080`, with one sample of `GET /users/1` and status 200. It also holds one gRPC method with one sample. <ul><li>`GET /users/1` gets the sample with `x-mimic-match: exact`.</li><li>`GET /users/1?msx=1` and `GET /users/2` each get `599` with `x-mimic-miss: 1` and `content-length: 0`.</li><li>The access line of each miss has `mock: miss` and `mock_miss: no_match`.</li><li>`mimic_mock_miss_total{reason="no_match"}` and `mimic_mock_requests_total{result="miss"}` count each miss.</li><li>1000 misses over these 2 signatures write exactly 2 WARN `mock miss` lines with `reason: no_match`.</li><li>The destination accepts 0 connections.</li></ul> The same checks pass on `h2c` and on TLS that the sidecar intercepts with SNI `users.test`. A gRPC unary call to that method, with a message that differs from its sample in a non-volatile field, gets HTTP status `599` at the client. A request with a canary in its query, in a header and in its body is a miss `no_match`. No stdout line, `/metrics` series or answer holds the canary. |
+| MSX-04 | **E** (kind, `scripts/e2e.sh` section `msx_04`, in the mock phase of `mck_19`). CRD: <ul><li>The CRD accepts `spec.mock.match: strict` and `lenient`. It refuses `Strict`, `exact` and `1`.</li><li>If `spec.mock` is given without `match`, the stored object has `spec.mock.match: strict`.</li></ul> Behaviour: the `MimicWorkload` `front` is in mock, and the test does not set `spec.mock.match`. The app container of a `front` pod sends `GET http://users.disc-22.svc:8080/users/340001?msx=1`. <ul><li>The call gets `599`. A sidecar access line of `front` has `mock_miss: no_match`.</li><li>The test sets `spec.mock.match: lenient`. Within 2 pull intervals, the same call gets `200` with `x-mimic-match` `endpoint` or `fallback`.</li><li>The restart count of each container of `front` does not change.</li><li>The test sets `spec.mock.match: strict`. Within 2 pull intervals, the same call gets `599` again.</li><li>During the section, the `users` pods log no request.</li></ul> |
+| MSX-05 | **U.** Effective match policy (§7) and header (§7.7). <ul><li>Without a `MimicWorkload`, the policy is `strict`.</li><li>One or two `MimicWorkload`s with `lenient` give `lenient`.</li><li>`lenient` and a `MimicWorkload` without `spec.mock.match` give `strict`.</li><li>`lenient` and `strict` give `strict`. This is also true when the `strict` one has `spec.mode` `discovery` or `none`.</li><li>The injection patch is the same for both policies.</li><li>`Mimic-Mock-Match` reads `strict` and `lenient`. `Strict`, `LENIENT`, an empty value, `strict,lenient` and two header fields are invalid.</li><li>The controller writes exactly `strict` and `lenient`.</li></ul> |
+| MSX-06 | **I** (controller, real Valkey, fake API server). Header on the egress route (§7.7). <ul><li>One `MimicWorkload` in mock has `spec.mock.match: lenient`. Its `200` and `304` answers carry `Mimic-Mock-Match: lenient`.</li><li>The fake API server sets `strict`. The next pull with the same `If-None-Match` gets `304`, the same `ETag`, and `Mimic-Mock-Match: strict`.</li><li>A second `MimicWorkload` of the deployment, without `spec.mock`, gives `strict`.</li><li>In `none` and `discovery`, the `200` and `304` answers carry the header.</li><li>`400`, `401`, `403`, `429`, `503` and `507` answers carry no `Mimic-Mock-Match`.</li><li>A pod of namespace `b` gets the policy of its own deployment, never that of namespace `a`.</li></ul> |
+| MSX-07 | **I** (sidecar, fake sidecar API, the snapshot of MSX-03). Delivery of the policy (§7.7, §8 "Mode state"). <ul><li>Started with `MIMIC_MODE=mock`, the sidecar writes one `mode changed` line with `match: strict` and `source: env`.</li><li>A `304` with `Mimic-Mock-Match: lenient` makes the next `GET /users/2` get `200` with `x-mimic-match: fallback`, with no restart. One `mode changed` line has `match: lenient` and `source: pull`.</li><li>An answer without `Mimic-Mock-Match` keeps `lenient`. A failed pull keeps `lenient`.</li><li>Answers with `LENIENT`, then with `exact`, keep `lenient`. They write one WARN `mock match unknown` for the streak, with `value` of at most 32 bytes.</li><li>In `discovery`, a pull answer gives `strict`. Then a mesh view applies `mock`. The first `GET /users/2` after the switch is a miss `no_match`.</li><li>A sidecar holds `lenient` in mock. It restarts with the same `/mimic`, and the controller is silent. Its `mode changed` line has `match: strict` and `source: state`. Each request gets `599`. The state file has no `match`.</li></ul> |
+| MSX-08 | **D** (review, recorded on #607). <ul><li>`docs/wiki/Mock-mode.md` has a "Match policy" section. It gives the two policies, the default, the switch with no restart, the miss `no_match`, its signals and the limits of §11.1.</li><li>The "Settings" section of that page lists `spec.mock.match`.</li><li>`CHANGELOG.md` *Unreleased* "Upgrade notes" tells that each existing `MimicWorkload` becomes `strict`. It tells how to keep `lenient`. It tells that a running pod keeps its old sidecar, which applies `lenient`, until the pod is recreated.</li><li>`docs/security/THREAT_MODEL.md` row `T-01` names MSX-01. `scripts/check-threat-model.sh` exits 0.</li><li>A `security-auditor` pass runs before the merge of step 3 on #607.</li></ul> |
+
+Out of scope: a policy per endpoint or per authority, a new tier, and a change of the tiers of
+§8. Mesh traffic management is v2.
+
+### 12.38 SHP — Signal for reports lost at SIGTERM (#615)
+
+| ID | Class | Criterion |
+| --- | --- | --- |
+| SHP-01 | **F** | Periodic discovery pushes omit `"final"` or set `"final": false`. At `SIGTERM` (`Shipper::flush`), the sidecar ensures its last shipped report carries `"final": true` across all four cases: when both a pending report and current exchanges wait, it posts the pending report without `"final": true` and then the current report with `"final": true`; when only a pending report waits, it marks that pending report `"final": true` and posts it; when no exchanges wait and `sequence > 0`, it freezes and posts one empty `Report` at `sequence + 1` with `"final": true`; when `sequence == 0` and no exchanges wait, it posts nothing (NON-06). Fallback re-encodes (`413` sample strip, `400` gRPC drop, `400`/`507` inbound-only) keep `"final": true`. |
+| SHP-02 | **F** | The controller discovery-report Lua `WRITE` tracks open sessions in `mimic:v1:{<ns>/<dep>}:sessions` (`<pod>/<session>` → ms). On an applied push (`final: false`), it writes `<pod>/<session>` and refreshes the key TTL; on an applied push (`final: true`) or a duplicate `sequence` (`final: true`) whose `<pod>/<session>` field exists in `:sessions`, it removes `<pod>/<session>` and increments `mimic_store_sessions_total{end="final"}`. A status pass removes each `<pod>/<session>` older than `MIMIC_STATUS_POD_WINDOW` whose `<pod>` has no `:pulls` timestamp within `MIMIC_STATUS_POD_WINDOW`, increments `mimic_store_sessions_total{end="expired"}`, and logs WARN `session expired without final report`. |
+| SHP-03 | **F** | The `mimic_store_sessions_total` counter exposes `end="final"` and `end="expired"` in `/metrics` and is documented in the wiki operations reference. |
+
+### 12.39 SNP — Persist the egress snapshot in the pod (#612)
+
+The spec text is §7.1 "TLS trust wiring", §7.7 "Pull client", and the #612 item of §11.1. Levels are as in §12.2.
+
+| ID | Criterion |
+|---|---|
+| SNP-01 | **I.** When the sidecar accepts a `200` egress snapshot, it writes the validated JSON bytes to `<MIMIC_TRUST_DIR>/state/egress.json` (`0600`) through a temporary file (`egress.tmp`) and a rename, leaving no temporary file behind. An invalid or oversized `200` leaves the previous file unchanged. An accepted empty snapshot overwrites the file. |
+| SNP-02 | **I.** A sidecar restarted in `mock` mode with a silent or unreachable controller restores `<MIMIC_TRUST_DIR>/state/egress.json` before binding its proxy listeners and answers its first matching request from the saved snapshot with zero outbound connections. `GET /egress` lists the restored authorities, `mimic_egress_endpoints` and `mimic_egress_bytes` match the restored snapshot, and `mimic_egress_last_pull_timestamp_seconds` stays `0` until a live `200` or `304` arrives. |
+| SNP-03 | **I.** When `<MIMIC_TRUST_DIR>/state/egress.json` is not a regular file, does not parse as a valid `EgressSet`, or is larger than `MIMIC_EGRESS_MAX_BYTES`, the sidecar ignores it with one WARN `egress state ignored` (`target: "egress"`, no file content logged) and starts with an empty snapshot. |
+| SNP-04 | **U** (`mimic-core`, `mimic-sidecar`). `egress_cap_fits` is true for a cap less than half of the volume limit and false for half or more (`16Mi` and `1Gi` against `32Mi`). The `sizeLimit` of `mimic-trust` in the injection patch is `TRUST_VOLUME_LIMIT_MIB` MiB. The default `MIMIC_EGRESS_MAX_BYTES` (`4Mi`) fits that limit. |
+
+### 12.40 MAV — Visible mock version (#610)
+
+The spec text is §4.1, §7.3, §7.4 and §9. Levels are as in §12.2.
+
+| ID | Criterion |
+|---|---|
+| MAV-01 | **I** (sidecar HTTP mock and access logs). A pod receives an egress snapshot with `ETag: "2-<hex>"`. Outbound mocked exchanges that reach snapshot lookup (`exact`, `endpoint`, `fallback`, or `miss` with reason `authority`, `endpoint` or `no_match` (#607)) write `mock_set` with the unquoted `ETag` `2-<hex>` on their `http exchange` access line. While an exchange waits in simulated response latency, a newer snapshot with `ETag: "2-<hex2>"` arrives; the waiting exchange still logs `mock_set: "2-<hex>"`, and later exchanges log `"2-<hex2>"`. Pre-lookup misses (`overload`, `connect`, `upgrade`), non-mocked exchanges, exchanges before the first pull, and exchanges served from a disk-restored snapshot with no `ETag` omit `mock_set`. |
+| MAV-02 | **I** (sidecar `/metrics`). Before the first snapshot, `/metrics` holds no `mimic_mock_set_info` series. After a `200` pull with `ETag: "2-a"`, `/metrics` exposes `mimic_mock_set_info{etag="2-a"} 1` (one series). After a `200` pull with `ETag: "2-b"`, `/metrics` exposes `mimic_mock_set_info{etag="2-b"} 1` and removes `etag="2-a"`, so at most one series exists per pod. A `304` answer refreshes the current series; an invalid `ETag` clears the series and writes no invalid label value. |
+| MAV-03 | **U** (`mimic-core`), **I** (controller, real Valkey) and **E** (`helm template`, `scripts/check-chart.sh`). `normalize_etag` strips one pair of quotes and accepts 1 to 128 ASCII bytes `[A-Za-z0-9._:-]`, returning `None` for other input. `sets_status` takes `:pulls`, `:sets`, a window and a time, returns at most 4 distinct valid `ETag` values of pods within the window (any valid mode) in lexicographical order, ignores pods outside the window or with unreadable `:pulls`, and counts unreadable `:sets` fields. The controller writes each `200` and `304` pod `ETag` in `:sets` in `discovery` and `mock` with the expiry of `:pulls`, clears `<pod>` from `:sets` (`HDEL`) in `none` (keeping `NON-06` and `NON-08`), keeps `:pulls` unchanged (`<mode> <ms>`), and writes `status.mode.sets` (absent when empty). The `MimicWorkload` CRD accepts `status.mode.sets` with at most 4 strings of 1 to 128 bytes. |
+
+### 12.41 MAP — Pinned mock asset (#611)
+
+The spec text is §7, §7.3, §7.4, §7.5, §7.7, §10.2 and §11.1. Levels are as in §12.2.
+
+| ID | Criterion |
+|---|---|
+| MAP-01 | **U** (`mimic-core`). `MockSettings.asset` and `Effective.{asset, asset_conflict}` compute the first `mock` `MimicWorkload` in name order with a valid 64-char lower-case hex SHA-256 (`valid_asset_digest`), mark `asset_conflict` only when multiple distinct valid digests exist among `mock` workloads, and ignore `spec.mock.asset` in `discovery` and `none`. `missing_asset_etag` produces `"<format>-missing-<digest>"`. `EgressSet::as_format(1)` removes gRPC parts from every sample while preserving non-gRPC fields. |
+| MAP-02 | **I** (controller store + UI router, real Valkey). `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` defaults to `8` (`1..=64`, invalid exits `2`). `Keys` includes `:assets` and `:asset:<sha256>` under the `{<ns>/<dep>}` hash tag. `pin_asset` creates new `:asset:<sha256>` keys with `MIMIC_STORE_TTL` (never calling `PERSIST` directly), sets `MIMIC_STORE_TTL` on `:assets` if not already persisted, and leaves TTL finite on idempotent re-pin. `POST /v1/workloads/<ns>/<dep>/assets` acquires the render permit before reading Valkey, re-redacts `:outbound`/`:grpc` with `spec.discovery.redact`, serialises within `MIMIC_SIDECAR_API_MAX_EGRESS` using a capped writer, pins canonical format-2 `EgressSet` bytes under their SHA-256, returns `201` on creation and `200` when already pinned (with `pinned_at` of the stored pin time on both), `404` when no outbound data exists, `507` at cap (after cleaning expired `:assets` members) or over `max_egress`, rejects bad `Content-Type` (`415`), cross-site `Origin` or `Sec-Fetch-Site` (`403`), bodies over 1 KiB (`413`), and bad names or non-empty JSON bodies (`400`), keeps pinned bytes unchanged after later pushes, and returns `Allow: GET, HEAD, POST` on `405`. `GET /v1/workloads/<ns>/<dep>/assets` lists live pinned assets (`pinned_at` in RFC 3339, `bytes`). `read_asset` verifies SHA-256 on a blocking thread and fails closed when stored bytes do not match their `<sha256>` digest. Each successful `POST` writes one INFO `mock asset pinned` with `namespace`, `deployment`, `asset` and `outcome` (`created` on `201`, `exists` on `200`), and no content of the asset. `POST` on an `:outbound` that fails the check answers `500` with one ERROR `stored report unreadable` (`key` `outbound`). While the `MimicWorkload` cache is not synced, `POST` answers `503` `{"error": "not_synced"}` with one WARN `mock asset pin refused` (`reason` `not_synced`), writes no pin and holds no render permit (#731). |
+| MAP-03 | **I** (controller sidecar API `/egress`, real Valkey). In `mock` with `spec.mock.asset`, `/egress` serves `:asset:<sha256>` (`200` and `304`, verifying SHA-256 off the async executor, stripping gRPC parts for `format=1`, recording `ETag` in `:sets`) and ignores changes to `:outbound`. Removing `spec.mock.asset` returns pulls to `:outbound`. When `:asset:<sha256>` is missing or corrupted, `/egress` (including concurrent single-flight waiters) fails closed (`200` `{"authorities":{},"format":<asked>}` with `ETag: "<format>-missing-<sha256>"` and `Mimic-Mode: mock`, never `304` on `"<format>-<sha256>"` while the key is missing, and never falling back to `:outbound`). When the key exists, `/egress` answers `304` to a pod that holds `"<format>-<sha256>"`, also when the stored bytes are corrupted now (that `ETag` is the content hash of the set the pod holds); a pod that holds nothing gets the fail-closed answer. On Valkey outage, `/egress` returns `503`. |
+| MAP-04 | **I** (controller status reconciler, real Valkey). While `WorkloadCache::is_synced()` is true, `sync_assets` sets `MIMIC_STORE_TTL` (`PEXPIRE`) on the active pinned `:asset:<sha256>` and on `:assets` at each pass (a sliding expiry: with no `MimicWorkload` left, both keys have a finite `PTTL` of at most `MIMIC_STORE_TTL` and expire), sets `MIMIC_STORE_TTL` on unpinned assets without an expiry, and drops expired members from `:assets`; before sync it touches no expiry. A member whose key a concurrent pin recreates between the read of `:assets` and the script of the same pass stays in `:assets`. The status reconciler writes `status.mock.asset` and `status.mock.assetAvailable` (`true` or `false`), clears `status.mock` when unpinned, and writes WARN `mock asset conflict` when `mock` workloads disagree on `spec.mock.asset`. |
+| MAP-05 | **E** (`helm template`, `scripts/check-chart.sh`). The `MimicWorkload` CRD accepts `spec.mock.asset` (string, exact length 64, pattern `^[0-9a-f]{64}$`) and `status.mock.{asset, assetAvailable}` (`string`, `boolean`), and `deploy/helm/golden/default.yaml` matches. |
+| MAP-06 | **U** (`push_config`) and **I** (controller binary). `MIMIC_STORE_TTL` below three times `MIMIC_STATUS_INTERVAL` exits `2` before listening (FND-01) with a message that names both variables and repeats no value; exactly three times is valid. `MIMIC_STORE_TTL=20s` with the default interval exits `2`. The chart and e2e defaults (`30d`, `30s`) stay valid. |
+
+### 12.42 JRN — Clean-cluster SRE journey (#616)
+
+Level: **E** kind e2e in `scripts/e2e-journey.sh`. CI runs it (JRN-05). To run it by hand: `CLUSTER=<new name> scripts/e2e-journey.sh`. The script exits `2` when the kind cluster `$CLUSTER` already exists, because it deletes that cluster on exit.
+
+| ID | Criterion |
+| --- | --- |
+| JRN-01 | **E.** On a clean `kind` cluster with an isolated `0600` kubeconfig, `scripts/e2e-journey.sh` installs the chart from built images into a Pod Security `restricted` namespace, creates a `selected` app namespace (`jrn-app`) with a `MimicWorkload` for `front` (`mode: none`), and deploys `front`, `users`, an HTTPS `provider`, an opaque TCP listener `tcp-echo`, and an uninjected `client`. The `front` pods carry `mimic-init`, `mimic-sidecar`, `mimic-trust-0`, and `mimic.platform.io/injected`; un-targeted workloads are not injected; calls from `client` through `front` to `users` and `provider` return `200`. |
+| JRN-02 | **E.** While `front` is in `mode: none`, requests with secret canaries succeed and the controller stores no report (`404` on `/v1/workloads/jrn-app/front`). Switching `front` to `mode: discovery` (with `spec.discovery.redact: [x-tenant-key]`) and sending HTTP and HTTPS traffic populates `status.discovery.totalEndpoints >= 3` and `status.discovery.pods >= 1` within 90 s. |
+| JRN-03 | **E.** Through a loopback port-forward to the controller read API, `GET /v1/workloads/jrn-app/front/endpoints` lists the expected inbound and outbound templates (`users.jrn-upstream.svc:8080` and `provider.jrn-upstream.svc`), `GET /v1/workloads/jrn-app/front/openapi` exports valid OpenAPI 3.1 documents matching those templates, and zero secret canaries appear in any API response, controller log, or sidecar log. |
+| JRN-04 | **E.** Switching `front` to `mode: mock` with `spec.mock.match: strict` and `spec.mock.tcp: refuse` converges `status.mode.mode == "mock"`, `status.mode.pods == 2`, and `ModeApplied=True`. Recorded HTTP and HTTPS calls return `200`; an unrecorded call returns `599` with `x-mimic-miss: 1`; an opaque TCP connection to `tcp-echo` is refused; and `users`, `provider`, and `tcp-echo` record a zero request/connection delta. |
+| JRN-05 | **E, C.** Enabling `loadTest.enabled=true` runs one `MimicLoadTest` against `front` in `mock` to `Succeeded` with a non-empty summary and zero real upstream calls. Uninstalling the release, deleting mimic CRDs and `mimic-system`, and restarting `front` leaves `front` running with zero mimic containers or annotations and serving `200` against live `users` and `provider`. The script writes a JSON timing summary (`schema_version: 1`, keys in sorted order, no secrets). Two runs write the same keys. The values can differ. The CI job `e2e-journey` runs the script on a clean kind cluster `mimic-journey` when `gate_e2e` is true, and `ci-ok` requires it. |
+
+### 12.43 AEX — Export of a mock asset (#709)
+
+The spec text is §7.3, §7.5, §9, §10.2 and §11.1. Levels are as in §12.2. Test names start with the criterion ID (`aex_01_…`).
+
+| ID | Criterion |
+|---|---|
+| AEX-01 | **U** (`mimic-core` `asset` module, and the fuzz target `fuzz/fuzz_targets/asset.rs`). `AssetFile::from_json(text, max)` reads an asset file (§7.5). <ul><li>A text longer than `max` bytes gives `too_large` before any parse.</li><li>Each of these gives `invalid`: a text that is not JSON; an unknown key at any level of the file outside `set`; a `format` other than `mimic-asset/1`; a `set` that `EgressSet::from_json` refuses, or of format 1; an `asset` that is not 64 lower-case hex; a `namespace` that is not a DNS-1123 label (a name of 64 characters, or with a `.`); a `deployment` that is not a DNS-1123 name (254 characters); an `environment` that is not a DNS-1123 label; a `pinned_at` that is not RFC 3339.</li><li>A `pinned_at` of `2026-12-09T10:00:00.123456789012345678901234567890+01:00` gives `2026-12-09T09:00:00.123Z`. A `pinned_at` of `9999-12-31T23:59:59-01:00` (year 10000 in UTC) or `0000-01-01T00:30:00+01:00` (year -1 in UTC) gives `invalid`. A `source` with a `deployment` of 253 characters, a `namespace` and an `environment` of 63 characters each, and such a `pinned_at` serialises to at most 467 bytes.</li><li>A file whose `asset` is not the SHA-256 of the canonical bytes of `set` (`EgressSet::to_json`) gives `digest`.</li><li>A valid file gives the canonical bytes of `set` and the `source`. The same set with other whitespace or key order gives the same bytes and digest.</li><li>`AssetFile::to_json(set_bytes, source)` writes sorted keys, puts `set_bytes` in the file unchanged, and omits `environment` when it is absent. For each set that `EgressSet::project` makes in the property test, `from_json(to_json(…))` gives the same bytes.</li><li>The fuzz target reads arbitrary bytes with `from_json`: it never panics, and an accepted file writes and reads back byte for byte.</li></ul> |
+| AEX-02 | **U** (`mimic-core`, `proptest`, at least 10 000 cases). `EgressSet::redaction_change(&Redactor)` gives `None` when the redaction of §7.3 changes nothing in the set, else the first class of change in this order: `authority` (an authority key), `template` (an endpoint template), `sample` (a sample, with the outbound request view on the request). <ul><li>The generator of reports makes gRPC samples (with messages, trailers and `-bin` metadata) in at least a quarter of the cases.</li><li>For each report `R` that passes the §7.3 check and each redactor `X`, `EgressSet::project(R.re_redact(X))` gives `None` for `X`, for `Redactor::default()`, and for each redactor `Y` whose names are a subset of the names of `X`.</li><li>A canary under a name of `X` that the pin redactor lacks, at a random place of a sample, gives `Some(sample)` for `X`. The places are: a query, a header, a form or a JSON body at any depth, in the request or the response; the query of a URL-valued header (`Location`, `Referer`, `Link`); a JSON key in the place of a gRPC message (the body is then not a message, so each redactor replaces it); a gRPC trailer; a `-bin` metadata header.</li><li>A JWT as a literal segment of a template gives `Some(template)`. A host that a detector catches as an authority key gives `Some(authority)`.</li><li>The function returns no value of the set.</li></ul> |
+| AEX-03 | **I** (controller UI router, real Valkey). An asset pinned by `POST /v1/workloads/<ns>/<dep>/assets` exists. <ul><li>`GET /v1/workloads/<ns>/<dep>/assets/<sha256>` answers `200` `application/json` with the `Content-Disposition` of §7.5. The body reads with `AssetFile::from_json`. Its `set` bytes are the bytes of `:asset:<sha256>`, its `asset` is `<sha256>`, and its `source` holds `namespace`, `deployment` and `pinned_at` (the score in `:assets`).</li><li>`HEAD` gives the same status and headers, with no body.</li><li>A digest that is not 64 lower-case hex gives `400`. A digest that is not a live member of `:assets` gives `404`. Stored bytes changed in Valkey give `500`, the ERROR `pinned mock asset unreadable`, and no byte of the asset. Valkey stopped gives `503`. While the `MimicWorkload` cache is not synced, `GET` and `HEAD` give `503` `{"error": "not_synced"}` and one WARN `mock asset export refused` with `reason` `not_synced` each; after the sync, the same request gives its normal answer.</li><li>A name added to `spec.discovery.redact` of `<ns>/<dep>` after the pin, with a value under that name in a sample of the asset, gives `422` `{"error": "redaction", "class": "sample"}` and one WARN `mock asset export refused` with `reason` `redaction`. No answer and no log line holds the value. After a new pin, the export of the new asset answers `200`.</li><li>A request with `Host: evil.example` gives `403`.</li><li>Each `200` `GET` writes one INFO `mock asset exported` with `namespace`, `deployment`, `asset` and `bytes`. A canary in a sample of the set is in no log line.</li><li>`mimic_asset_transfers_total{direction="export"}` counts `ok`, `not_found`, `unreadable`, `redaction`, `not_synced` and `unavailable`, for `GET` and `HEAD`.</li><li>`PATCH` gives `405` with `Allow: GET, HEAD, PUT`.</li></ul> |
+| AEX-04 | **I** (controller binary) and **E** (`helm template`, `scripts/check-chart.sh`). <ul><li>Without `MIMIC_ENVIRONMENT`, the exported `source` has no `environment`. With `MIMIC_ENVIRONMENT=prod`, it has `"environment": "prod"`.</li><li>`MIMIC_ENVIRONMENT=Prod_1` or a value of 64 characters exits `2` before the controller listens (FND-01). The message names the variable and repeats no value.</li><li>The controller env of the default render has no `MIMIC_ENVIRONMENT`. `--set environment=prod` sets `MIMIC_ENVIRONMENT=prod` on the controller container.</li></ul> |
+
+### 12.44 AIM — Import of a mock asset (#709)
+
+The spec text is §7.3, §7.5, §9, §10.2, §11 and §11.1. Levels are as in §12.2. Test names start with the criterion ID (`aim_01_…`).
+
+| ID | Criterion |
+|---|---|
+| AIM-01 | **E** (`helm template`, `scripts/check-chart.sh`), **U** (`mimic-core` `mock::effective`) and **I** (controller binary). <ul><li>The default render sets `MIMIC_ASSET_IMPORT=false` on the controller container. With `--set assets.import.enabled=true`, it sets `MIMIC_ASSET_IMPORT=true`. `values-production.yaml` sets `assets.import.enabled: false`, and its render sets `MIMIC_ASSET_IMPORT=false`.</li><li>No render gives the controller a rule that names `namespaces`. The ClusterRole of the controller is the same with and without `assets.import.enabled`.</li><li>The `MimicWorkload` CRD accepts `spec.mock.assetImport` (`boolean`, default `false`, with a `description`) and refuses a string value. `deploy/helm/golden/default.yaml` holds the field and the variable, and matches the default render.</li><li>**U**: the deployment accepts imports only when at least one `MimicWorkload` names it and each of them has `spec.mock.assetImport: true`. One `MimicWorkload` without the field, or with `false`, makes it refuse, whatever the `spec.mode` of each.</li><li>`MIMIC_ASSET_IMPORT=yes` exits `2` before the controller listens (FND-01), with a message that names the variable.</li></ul> |
+| AIM-02 | **I** (controller UI router, real Valkey, a `MimicWorkload` cache; the router has no Kubernetes client). A file exported by AEX-03 from `prod/pay` is sent with `PUT /v1/workloads/dev/pay/assets/<sha256>`. Each case gives the status, the JSON `error`, and the WARN `mock asset import refused` `reason` and `mimic_asset_transfers_total{direction="import"}` `result` of §7.5: <ul><li>`Host: evil.example`: `403`, with no WARN, `result` `host`. `PATCH`: `405`, with no WARN, `result` `method`.</li><li>A cross-site `Origin`, or `Sec-Fetch-Site: cross-site`: `403` `csrf`. No `Content-Type: application/json`: `415`, `media_type`.</li><li>`MIMIC_ASSET_IMPORT=false`: `403` `import_disabled`.</li><li>The `MimicWorkload` cache is not synced: `503` `not_synced`. No `MimicWorkload` names `pay` in `dev`: `404` `workload`. The `MimicWorkload` of `dev/pay` has no `spec.mock.assetImport`, or `false`: `403` `workload`. A second `MimicWorkload` of `dev/pay` without the field makes a first one with `true` refuse the same way.</li><li>`Content-Length` of `MIMIC_SIDECAR_API_MAX_EGRESS` plus 64 KiB plus one byte: `413`, `too_large`. A chunked body over the cap: `413`, and the controller reads no byte past the cap.</li><li>Order, with a counting body stream: a body that is not JSON, sent to a deployment that does not accept imports, gives `403` `workload`, and the controller reads no byte of the body. A body over the cap, sent while import is off, gives `403` `import_disabled`.</li><li>While an import reads a body that the test holds open, a second import gets `503` `busy` with `Retry-After: 1`, at once. A body that sends no byte for 30 s gives `408` `timeout` and frees the permit. A body that sends one byte each 20 s gives `408` `timeout` at the total deadline (60 s at the default cap), and frees the permit. A valid file sent in 3 parts with 20 s between them (40 s in all, longer than the idle deadline) gives `201`.</li><li>The `MimicWorkload` of `dev/pay` changes to `spec.mock.assetImport: false` while the test holds the body open. When the body ends, the answer is `403` `workload`, and `valkey-cli --scan` shows no new key.</li><li>A body that is not JSON, or a file with an extra key: `400` `invalid`.</li><li>A path digest other than `asset`, or a `set` changed after the export: `422` `digest`.</li><li>A `set` with a canary under a name of the `spec.discovery.redact` of `dev/pay`: `422` with `"class": "sample"`, `redaction`. No answer and no log line holds the canary.</li><li>`MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` live assets exist, and `<sha256>` is not one of them: `507`, `limit`. Valkey stopped: `503`, `unavailable`.</li><li>The controller cannot reserve the memory of the body: `507`, `memory` (not `limit`), with no body in the answer. For a `Content-Length` above what the allocator gives, the controller reads no byte of the body. For a chunked body, the controller reads no byte after the failed growth. The process continues, and the next import gets the permit.</li><li>The gate reads only the `MimicWorkload` cache.</li></ul> After each refusal, `valkey-cli --scan` shows no new key of `dev/pay`. |
+| AIM-03 | **I** (controller UI router and sidecar API `/egress`, real Valkey). A `MimicWorkload` names `pay` in `dev`, in `discovery`, with `spec.mock.assetImport: true`. <ul><li>The first `PUT` of the file answers `201` with `{"asset", "bytes", "pinned_at"}`. `:asset:<sha256>` of `dev/pay` holds the exact `set` bytes of `prod/pay`. `:assets` has the member `<sha256>`. `:asset-sources` has the `source` of the file. Each of the three keys has a finite `PTTL` of at most `MIMIC_STORE_TTL`.</li><li>A second `PUT` answers `200` with the same `pinned_at`, also when `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` live assets exist. The three keys are unchanged. One Valkey script makes the three writes, after all its checks, so no other client sees one of the keys without the others. A `PUT` that gets `200` writes no `:asset-sources` field. An asset that `dev/pay` pinned itself and that a file then imports keeps `origin: pinned`.</li><li>Each `201` and `200` writes one INFO `mock asset imported` with `outcome` `created` or `exists` and the `source_*` fields. `mimic_asset_transfers_total{direction="import"}` counts `ok` and `exists`.</li><li>Before and after the import, a pull of a `dev/pay` pod gets the same `ETag` and `Mimic-Mode`.</li><li>After `spec.mode: mock` and `spec.mock.asset: <sha256>`, a pull gets `200` with `ETag: "2-<sha256>"`, the `ETag` that a `prod/pay` pod pinned to the same asset gets (MAP-03).</li></ul> |
+| AIM-04 | **I** (controller status reconciler and UI router, real Valkey). <ul><li>`GET /v1/workloads/dev/pay/assets` lists an imported asset with `origin: imported` and its `source`, and a pinned asset with `origin: pinned` and no `source`. A field of `:asset-sources` that is longer than 467 bytes, is not UTF-8 or does not parse gives `origin: imported` and no `source`.</li><li>Each status pass sets the expiry of `:asset-sources` as it sets the expiry of `:assets` (MAP-04). It removes each field whose `<sha256>` is not a live member of `:assets`.</li><li>With no `MimicWorkload` left, `:asset-sources` has a finite `PTTL` of at most `MIMIC_STORE_TTL`.</li></ul> |
+
+### 12.45 DEV — A dev environment uses the mocks of production (#709)
+
+Level: **E** kind e2e, section `dev_01` of `scripts/e2e-journey.sh`, after `jrn_04` and before `jrn_05`. CI runs it with the journey (JRN-05, §12.42). One cluster plays both environments: the namespace `jrn-app` is production, and `jrn-dev` is dev. The trap deletes `jrn-dev` and the asset file.
+
+| ID | Criterion |
+|---|---|
+| DEV-01 | **E.** Setup: the script runs `helm upgrade` with `assets.import.enabled=true` and `environment=jrn`. It creates the namespace `jrn-dev` with the injection label of `jrn-app`. It deploys `front` in `jrn-dev` with a `MimicWorkload` in `discovery` and `spec.mock.assetImport: true`. The `MimicWorkload` of `jrn-app/front` has no `spec.mock.assetImport`. Steps and results: <ol><li>The script pins the outbound set of `jrn-app/front` (`POST …/assets`, `201`). It exports the asset with `GET …/assets/<sha256>` to a file of mode `0600` in a temporary directory. The `source` of the file names `jrn`, `jrn-app` and `front`.</li><li>`PUT /v1/workloads/jrn-dev/front/assets/<sha256>` answers `201`. A second `PUT` answers `200`.</li><li>Until the next step, the `/egress` `ETag` of each `jrn-dev/front` pod stays as it was before the import.</li><li>The script sets `jrn-dev/front` to `mode: mock`, `spec.mock.match: strict` and `spec.mock.asset: <sha256>`. It sets the same `spec.mock.asset` on `jrn-app/front`. Both converge to `ModeApplied=True`.</li><li>From `client`, the recorded HTTP and HTTPS calls through `jrn-dev/front` answer `200`. An unrecorded call answers `599` with `x-mimic-miss: 1`. `users` and `provider` record a zero delta of requests.</li><li>Each pod of `front` in both namespaces exposes `mimic_mock_set_info{etag="2-<sha256>"} 1`.</li></ol> The JSON summary of JRN-05 has the step key `dev_01_promote_s`. |
+| DEV-02 | **E.** On the cluster of DEV-01: <ul><li>`PUT /v1/workloads/jrn-app/front/assets/<sha256>` answers `403` `{"error": "workload"}`, because the `MimicWorkload` of `jrn-app/front` does not set `spec.mock.assetImport`. The controller writes one WARN `mock asset import refused` with `reason` `workload`.</li><li>`kubectl auth can-i` as the controller service account answers `no` for `get`, `list` and `watch` on `namespaces`.</li><li>No secret canary of JRN-02 is in the asset file, in an answer of the export or import routes, or in a controller log line.</li></ul> |
+
+### 12.46 MSH, FLT — Passthrough connections in mode `mock` through the mesh (#549)
+
+#549 is option B of the question Q1 of #452. The spec text is §3, §3.1 (row 5), §7.9
+("Passthrough connections in `mock`", "Fault injection"), §8 "Passthrough", §9 and §11.1 (F11).
+Levels are as in §12.2, plus **D** (review). Test names start with the criterion ID (`msh_89_…`,
+`flt_33_…`).
+
+Decisions recorded on #549 (autonomous mode, 2026-12-09):
+
+- A load test in `mock` sees the mesh policies of its passthrough destinations. This agrees with
+  §8 ("as in discovery"), MSH-62 and design §12.
+- All the policies apply: routes, weighted backends, timeouts, retries, the retry budget, the
+  breaker, outlier detection, mirrors and faults. The sidecar has no second set of policies for
+  `mock`.
+- `mimic_mock_connections_total` keeps its four `decision` values. The mesh metrics and the
+  `backend` and `upstream` fields of the access line show the routing.
+- #549 adds no `MIMIC_*` variable, CRD field, RBAC rule, metric or log line.
+
+In the **I** tests, the sidecar runs in process as in §12.27 and §12.28. A fake controller gives
+the views. The test changes the mode as a pull does (`ModeState::observe`, as MSH-62). The view
+holds the Service `shop/users` with three pods. Each criterion says what the pods answer.
+
+A fake ClusterIP counts the connections that it accepts. Unless a criterion says otherwise, the
+sidecar starts in `mock` with `MIMIC_MOCK_PASSTHROUGH=users.test` and an empty egress snapshot.
+Thus a mocked request gets `599`.
+
+| ID | Criterion |
+|---|---|
+| MSH-89 | **I** (cleartext HTTP accepted in `mock`). <ul><li>An HTTP/1 keep-alive connection to the ClusterIP sends 30 requests with `Host: users.test`. Each request reaches a pod. Each pod receives at least one of them.</li><li>With the ClusterIP added to `MIMIC_MOCK_PASSTHROUGH` as an IP entry, an `h2c` connection sends 30 streams. Each stream reaches a pod.</li><li>The fake ClusterIP accepts no connection. No answer has `x-mimic-match` or `x-mimic-miss`.</li><li>The pods answer HTTP with their name. Each access line has `backend` `shop/users:<the ClusterIP port>`, `upstream` a pod address, `dst` the ClusterIP, and no `mock` field.</li><li>`mimic_mock_connections_total{decision="passthrough"}` is 2. `mimic_mock_requests_total` has no series. `mimic_mesh_requests_total` counts 60 requests.</li><li>`GET /discovery` holds the exchanges under the authority that the app sent, as MSH-52.</li></ul> |
+| MSH-90 | **I** (TLS passthrough, intercepted). The sidecar has `MIMIC_TLS_CA`. The pods speak TLS with a certificate that the sidecar trusts, as MSH-74. <ul><li>In `mock`, a ClientHello with SNI `users.test` and ALPN `h2` opens a connection that sends 20 streams. Each stream reaches a pod over TLS. No answer has `x-mimic-match` or `x-mimic-miss`.</li><li>The same with ALPN `http/1.1` and 20 keep-alive requests.</li><li>A connection with SNI `users.test` and ALPN `h2` is accepted in `discovery`. After the switch to `mock`, its next stream reaches a pod. The mock does not answer it.</li><li>A connection with SNI `other.test`, ALPN `http/1.1` and `Host: users.test` is accepted in `discovery`. After the switch to `mock`, its next request gets `599` with `x-mimic-miss: 1`. No pod and no ClusterIP receives a byte of that request.</li><li>A connection with SNI `users.test`, ALPN `http/1.1` and `Host: other.test` runs once accepted in `mock`, and once accepted in `discovery` and then switched to `mock`. Each request of the connection reaches a pod.</li><li>In `mock`, a ClientHello with SNI `other.test` to the same ClusterIP gives a mocked connection. Its request gets `599` with `x-mimic-miss: 1`. No pod and no ClusterIP receives a byte.</li><li>`mimic_mock_connections_total` counts `passthrough` 3 and `mocked` 1. A connection accepted in `discovery` adds nothing to `passthrough`. It adds one `mocked` when it is mocked after the switch (MCK-16, MSH-62).</li></ul> |
+| MSH-91 | **I** (L4 passthrough accepted in `mock`). `MIMIC_MOCK_PASSTHROUGH` holds `users.test` and the ClusterIP. Each check runs with `MIMIC_MOCK_TCP=relay` and again with `refuse`. <ul><li>30 connections, one after the other, send client-first non-HTTP bytes. Each pod receives at least one connection. The bytes come back unchanged.</li><li>The same with a ClientHello with SNI `users.test` that §5 passes through (`MIMIC_TLS_EXCLUDE=users.test`). The pod receives the ClientHello byte for byte.</li><li>The access line of each of these connections has `backend` and `upstream`.</li><li>A client sends client-first non-HTTP bytes 300 ms after the accept. The connection reaches a pod, not the ClusterIP (the silence of `mock` is 1 s, §7.9).</li><li>With a server-first fake ClusterIP, a silent client gets its greeting. The sidecar connects to the ClusterIP between 1 s and 1.5 s after the accept. No pod receives a connection.</li><li>A client-first connection to a port of `MIMIC_MESH_OPAQUE_PORTS` reaches the ClusterIP and no pod.</li><li>`mimic_mock_connections_total{decision="passthrough"}` counts each connection once. `decision="tunnel"` counts none. `mimic_mock_relayed_total` has no series.</li></ul> |
+| MSH-92 | **I** (scope and kill switches in `mock`). Each of these passthrough connections with `Host: users.test` reaches its original destination on the byte relay, with the same bytes as MSH-51. No pod receives a byte. <ul><li>A destination outside the view.</li><li>A view older than `MIMIC_MESH_STALE_AFTER` (200 ms in the test).</li><li>A view of `"mesh": false`, and `MIMIC_MESH=off`.</li><li>A first request with `Upgrade: websocket`, and a first `CONNECT`.</li></ul>The access line of each has no `backend`. `decision="passthrough"` counts each connection. With the fresh view, a connection with `Host: other.test` to the ClusterIP gets `599` with `x-mimic-miss: 1`. No pod and no ClusterIP receives a byte of it. |
+| MSH-93 | **I** (mode switches and first bytes). <ul><li>An HTTP/1 keep-alive connection and an `h2c` connection are accepted in `mock`, as MSH-89. Request 1 reaches a pod. After the switch to `discovery`, request 2 reaches a pod, and discovery records it. After the switch back to `mock`, request 3 reaches a pod. `mimic_mock_requests_total` has no series.</li><li>The first request head with `Host: users.test` arrives in three reads, 100 ms apart. The pod receives the head once, with the bytes of the same request in `discovery` (MSH-67).</li><li>The preface and the first `HEADERS` frame of an `h2c` connection arrive in two reads. The stream reaches a pod.</li></ul> |
+| MSH-94 | **I** (mesh policies in `mock`). Each case runs with a connection accepted in `discovery`, and again with a connection accepted in `mock`. The requests have `Host: users.test`. The two runs give the same result. <ul><li>An HTTPRoute of `shop/users` sends 100 % to `shop/users-v2`. Each request reaches a pod of `users-v2`.</li><li>Two of the three pods refuse connections. Each `GET` gets `200` from the third pod. `mimic_mesh_attempts_total` counts more tries than requests.</li><li>A rule has a mirror of 100/100 to `shop/users-shadow`. The mirror pod receives a copy of each request. `mimic_mesh_mirrored_total` counts each copy.</li><li>With `maxRequests: 1` and a slow request in flight, a concurrent request gets `503` with `x-mimic-error: breaker-open`.</li><li>With a route `request: 100ms` and a pod that answers after 500 ms, the request gets `504` with `x-mimic-error: timeout`.</li><li>With `consecutive5xx: 1` and a pod that answers `503`, the sidecar ejects the pod. `mimic_mesh_ejections_total` counts it.</li></ul> |
+| MSH-95 | **D** (documentation review, recorded on #549). <ul><li>`docs/wiki/Mesh.md` does not say that a passthrough connection accepted in `mock` takes the byte relay or is not faulted. Its table of the byte-relay cases gives the passthrough exception to mode `mock`.</li><li>`docs/wiki/Mock-mode.md` says that the mesh routes a passthrough destination of the view, and that its policies apply.</li><li>`docs/wiki/Load-test.md` gives the limit of §11.1 (F11): the load reaches the route backends and the mirror Services of a passthrough destination.</li><li>`docs/wiki/Troubleshooting.md` does not tell the user to run a fault test of a passthrough destination in `discovery`.</li><li>`CHANGELOG.md` *Unreleased* names the change.</li></ul> |
+| FLT-33 | **I** (faults on passthrough connections accepted in `mock`). The policy of `shop/users` has `abort` 100 % with `status: 503`. The ClusterIP is also an IP entry of `MIMIC_MOCK_PASSTHROUGH`. <ul><li>In `mock`, three new connections send requests: HTTP/1 with `Host: users.test`, `h2c`, and intercepted TLS with SNI `users.test`. Each request gets `503` with exactly one `x-mimic-error: fault-injected`. No pod and no ClusterIP receives a byte.</li><li>`mimic_mesh_faults_total{service="shop/users",kind="abort"}` counts each request once.</li><li>The abort is then replaced by `delay` 100 % with `fixed: 200ms`. Each request reaches a pod at least 200 ms after the client wrote its head.</li><li>With only `users.test` in `MIMIC_MOCK_PASSTHROUGH`, a connection with `Host: other.test` to the ClusterIP gets `599` with `x-mimic-miss: 1`. The count of faults does not change.</li><li>A TLS connection that §5 passes through and an opaque TCP connection, both passthrough, reach a pod. The sidecar does not fault them (L4, FLT-23).</li></ul> |
+| FLT-34 | **D** (security review by `security-auditor`, before the merge of each step of #549 that changes the routing of a connection). <ul><li>In `mock`, only a connection that §8 decides as passthrough reaches a pod of the view (MSH-90, MSH-92, FLT-33).</li><li>The sidecar decides the passthrough match once per connection, with the key of §8 (MSH-90).</li><li>The new destinations in `mock` are the pods, the route backends and the mirror Services of a passthrough destination. Each is in the view: in the namespace of the deployment, or in a namespace that consents (MSH-03).</li><li>#549 adds no log field, metric label, `MIMIC_*` variable or RBAC rule.</li><li>§11.1 (F11) gives the new limit. §11.1 has no item that says that a passthrough connection accepted in `mock` is never faulted.</li></ul> |
+
+### 12.47 M6 — GatewayClass `mimic` and the Gateway reconciler (#456)
 
 Design: `docs/design/mimic-mesh.md` §5, §15. Spec text: §2 (components, prerequisites), §7.10,
 §9, §10.2, §10.3, §11, §11.1 (M6). Levels as in §12.2, plus **D** (review). GW-01 to GW-39 are

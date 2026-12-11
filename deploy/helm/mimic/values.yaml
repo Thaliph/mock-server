@@ -9,8 +9,12 @@ image:
 
 imagePullSecrets: []
 
+# Name of this environment, for example prod (a DNS-1123 label; MIMIC_ENVIRONMENT). The controller writes it in
+# the source of an exported mock asset file (spec §7.5). Empty: no name, and no variable.
+environment: ""
+
 controller:
-  # Two replicas: the webhook fails closed, so one pod being down stalls pod creation in scope.
+  # Two replicas: one pod down leaves the other to answer the webhook (the webhook fails open, HA-01).
   replicas: 2
   logLevel: info
   resources:
@@ -83,14 +87,20 @@ inject:
   sidecarResources:
     requests: {cpu: 50m, memory: 64Mi}
     limits: {memory: 128Mi}
+  # Resources of mimic-init in injected pods (INJ-24). It runs for tens of milliseconds; iptables-restore peaks near
+  # 12 MiB, so the memory limit leaves about 2.5 times headroom.
+  initResources:
+    requests: {cpu: 10m, memory: 16Mi}
+    limits: {cpu: 100m, memory: 32Mi}
   # MIMIC_LOG given to mimic-sidecar.
   sidecarLogLevel: info
 
 valkey:
   image:
-    repository: docker.io/valkey/valkey
-    tag: 9.0-alpine
-    digest: sha256:2d04268dfa26ab31cfa3fdc538866e76438b2d00e41db41b8cb86d780ac5a416
+    # The image of the project (images/valkey/Dockerfile, workflow publish-valkey, #570): the index digest.
+    repository: ghcr.io/thaliph/mimic-valkey
+    tag: 20261202-cc1b781
+    digest: sha256:80be63306e1f7dbf83e0b16b95f7d0d25aa6af71d3ead62c14f512a3d048fcd9
   # Secret holding the key `password`. Empty: the chart creates one with a random password,
   # kept across upgrades and on uninstall.
   existingSecret: ""
@@ -108,6 +118,17 @@ valkey:
   resources:
     requests: {cpu: 50m, memory: 768Mi}
     limits: {memory: 1Gi}
+  # High availability (spec §7.3, #635): 3 Valkey pods, each with a Sentinel (quorum 2). The controller reads the primary
+  # from the Sentinels (MIMIC_VALKEY_SENTINELS) and the Valkey Service is not rendered. Each pod has the memory, CPU and
+  # storage settings of this section, so the cost is three times that of one pod. Off by default; the production
+  # overlay turns it on. Switching it changes the Valkey StatefulSet: plan a restart of the store.
+  ha:
+    enabled: false
+    # The Sentinel container of each pod.
+    sentinel:
+      resources:
+        requests: {cpu: 10m, memory: 32Mi}
+        limits: {cpu: 100m, memory: 64Mi}
   nodeSelector: {}
   tolerations: []
   # PriorityClass of the Valkey pod (a name; the cluster must have the class). Empty: none (spec §12.18).
@@ -119,9 +140,9 @@ valkey:
     enabled: false
     image:
       repository: docker.io/oliver006/redis_exporter
-      tag: v1.95.0
+      tag: v1.99.0
       # Pinned in images/Dockerfile (stage redis-exporter); scripts/check-pins.sh keeps the two equal.
-      digest: sha256:afb21407aba3df1b4010899f155fc6b1ba2026c97b725d72aca4019d772e7b6b
+      digest: sha256:2c0cdc2452096b5af460d870e72fa6ee2ebb971780f443a616885685d2c0ebad
     resources:
       requests: {cpu: 10m, memory: 16Mi}
       limits: {memory: 32Mi}
@@ -145,6 +166,13 @@ networkPolicy:
   # and 6443 (spec §10.7, #379). Empty: any destination on those ports, since the address depends on the cluster.
   apiServerCIDR: ""
 
+# Import of mock asset files (#709, spec §7.5, §10.2): MIMIC_ASSET_IMPORT. Off by default. When on, the controller
+# stores an asset file sent to it only for a deployment whose MimicWorkloads all set spec.mock.assetImport: true.
+# It needs no RBAC rule. Keep it off in production: production exports assets, a dev environment imports them.
+assets:
+  import:
+    enabled: false
+
 # Load tests of a deployment in mock mode (spec §7.8, F11). Off by default: it adds the
 # MimicLoadTest CRD, Job and EndpointSlice RBAC and two ValidatingAdmissionPolicies. Needs image.digest:
 # the policies pin the mimic image by digest.
@@ -157,7 +185,8 @@ loadTest:
   # metrics.podMonitor.enabled or monitoring.prometheus.enabled, which admit the namespace peer of
   # networkPolicy.metricsNamespaceSelector (the release namespace when that is empty). A set value wins (spec §10.7).
   metricsFrom: []
-  # DNS of the generator's controller name lookups: the namespace and the labels of the DNS pods.
+  # DNS of the generator's controller name lookups and of the Valkey pods with valkey.ha.enabled: the namespace and
+  # the labels of the DNS pods.
   dnsSelector:
     namespace: kube-system
     podLabels: {k8s-app: kube-dns}
@@ -214,11 +243,17 @@ monitoring:
     # Namespaces of the sidecar and load jobs, besides the release namespace. Empty: every namespace, through
     # a ClusterRole. A list: a Role in each of them and in the release namespace.
     namespaces: []
+    # NetworkPolicy `from` peers admitted to TCP 9090 of the bundled Prometheus besides the Grafana pods (spec §10.7,
+    # ADM-67), rendered only with networkPolicy.enabled. Each peer reads every series, so name pods, not namespaces.
+    # For the KEDA operator of the autoscaling example:
+    #   - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: keda}}
+    #     podSelector: {matchLabels: {app: keda-operator}}
+    queryFrom: []
     image:
       repository: quay.io/prometheus/prometheus
-      tag: v3.15.1
+      tag: v3.16.0
       # Pinned in images/Dockerfile (stage prometheus); scripts/check-pins.sh keeps the two equal.
-      digest: sha256:fa3302279710be2f21a8301ec17a8b4f2301fd829bd113839b3b6b02b6f191a2
+      digest: sha256:9332054523223e2ddc18d8101799d54a4a8d823b030c53216f063a6c117773cd
     # --storage.tsdb.retention.time, and --storage.tsdb.retention.size below the emptyDir limit, so that the kubelet
     # never evicts the pod for its data.
     retention: 24h
@@ -234,15 +269,15 @@ monitoring:
     enabled: false
     image:
       repository: docker.io/grafana/grafana
-      tag: 13.2.4-distroless
+      tag: 13.3.1-distroless
       # Pinned in images/Dockerfile (stage grafana); scripts/check-pins.sh keeps the two equal.
-      digest: sha256:ae3d3add290adbe6a88412229f5d76fd7bb82743050881698642d3d62f277e35
+      digest: sha256:54e297ac67e2b72572f926892f4e06074dc4f79f2a56ed9a9ca9a88a46f28733
     # The dashboard sidecar: it writes the dashboard files and never calls Grafana (no credential).
     sidecarImage:
       repository: quay.io/kiwigrid/k8s-sidecar
-      tag: 2.14.1
+      tag: 2.14.3
       # Pinned in images/Dockerfile (stage k8s-sidecar).
-      digest: sha256:092dbe0c335fba9af414a27630ca68f34df6185784fa847d9954187e69dbfdd7
+      digest: sha256:52d311dcedd587421a236c4d6c621f05614c40a51386e955e0699dca97ec0880
     # URL of the provisioned Prometheus datasource. Empty: the bundled Prometheus, http://<release>-prometheus:9090.
     datasourceUrl: ""
     # NetworkPolicy egress rules for an external datasource, appended to the Grafana policy only when datasourceUrl is set

@@ -8,6 +8,7 @@ use std::convert::Infallible;
 use std::error::Error;
 use std::future::Future;
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -23,7 +24,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use mimic_core::Mode;
 use mimic_core::discovery::redact::{self, Redactor};
-use mimic_core::mock::{self, Miss, Random, SharedBody};
+use mimic_core::mock::{self, Miss, Random, SharedBody, TcpPolicy};
 use mimic_core::proxy::authority::{normalise_authority, target_authority};
 use mimic_core::proxy::http1::CAPTURE_BODY_LIMIT;
 use mimic_core::proxy::tls::Exclusions;
@@ -211,6 +212,45 @@ impl Mock {
     /// Resolves once the mode is not `mock`, at once when it is not.
     pub(crate) async fn left(&self) {
         self.0.snapshot.mode().leaves(Mode::Mock).await;
+    }
+
+    /// The TCP policy held (spec §8 "Opaque TCP in mock").
+    pub(crate) fn tcp(&self) -> TcpPolicy {
+        self.0.snapshot.mode().tcp()
+    }
+
+    /// Resolves when an open non-HTTP cleartext tunnel to `dst` must close: once the mode is
+    /// `mock` with `refuse`. Each entry into `mock` with `relay` counts it as a relayed
+    /// connection, once per mode period; `counted` is the period it was counted in already
+    /// (spec §8 "Relayed connections" and "Switching").
+    pub(crate) async fn guard_tunnel(
+        &self,
+        dst: SocketAddr,
+        traffic: &'static str,
+        mut counted: Option<u64>,
+    ) {
+        let mode = self.0.snapshot.mode();
+        loop {
+            let Some(epoch) = mode.in_mock().await else {
+                return;
+            };
+            if counted != Some(epoch) {
+                mode.tcp_log().relayed(epoch, dst, traffic);
+                counted = Some(epoch);
+            }
+            mode.leaves_relay().await;
+        }
+    }
+
+    /// A relayed connection to `dst`: counted, kept and logged; returns its mode period.
+    pub(crate) fn relayed(&self, dst: SocketAddr, traffic: &'static str) -> u64 {
+        self.0.snapshot.mode().relayed(dst, traffic)
+    }
+
+    /// A connection that `refuse` closed: logged once per destination and mode period.
+    pub(crate) fn refused(&self, dst: SocketAddr, traffic: &'static str) {
+        let mode = self.0.snapshot.mode();
+        mode.tcp_log().refused(mode.epoch(), dst, traffic);
     }
 
     pub(crate) fn connection(&self, decision: &'static str) {
@@ -483,6 +523,8 @@ struct Flight {
     entered: Instant,
     slept: Duration,
     answered: bool,
+    /// Snapshot `mock_set` captured at lookup time (#610).
+    mock_set: Option<Arc<str>>,
     /// Held until the answer is returned.
     slot: Option<Pending>,
 }
@@ -550,6 +592,7 @@ impl Flight {
             bytes_out,
             mock: Some(mock),
             mock_miss: miss.map(Miss::as_str),
+            mock_set: self.mock_set.take(),
             load_run: None,
             backend: None,
             upstream: None,
@@ -598,6 +641,7 @@ impl Drop for Flight {
             bytes_out: 0,
             mock: None,
             mock_miss: None,
+            mock_set: None,
             load_run: None,
             backend: None,
             upstream: None,
@@ -702,6 +746,8 @@ impl Body for Replay {
         self.first_sent && self.next >= self.offsets.len() && self.trailers.is_none()
     }
 
+    // The default (no length known) on purpose: a replay does not announce its length (spec §8),
+    // as its later messages and its end depend on the clock and on the client.
     fn size_hint(&self) -> SizeHint {
         SizeHint::default()
     }
@@ -895,6 +941,7 @@ impl Mock {
             bytes_out: 0,
             mock: None,
             mock_miss: None,
+            mock_set: None,
             load_run: None,
             backend: None,
             upstream: None,
@@ -972,6 +1019,7 @@ impl Conn {
             entered,
             slept: Duration::ZERO,
             answered: false,
+            mock_set: None,
             slot: None,
         };
         // The cap comes first: an overloaded sidecar reads nothing more of the request.
@@ -1003,8 +1051,15 @@ impl Conn {
         }
 
         let (matched, reservation, bytes_in) = read_body(&self.mock, body).await?;
-        let (response, label, miss, delay, offsets) =
-            self.decide(&parts, target, matched.as_deref());
+        let Decision {
+            response,
+            label,
+            miss,
+            delay,
+            offsets,
+            mock_set,
+        } = self.decide(&parts, target, matched.as_deref());
+        flight.mock_set = mock_set;
         // From here the answer is all that is held: the body and the index are let go before
         // the wait (spec §8 "Bounds").
         drop((matched, reservation, parts));
@@ -1039,6 +1094,15 @@ impl Conn {
     }
 }
 
+struct Decision {
+    response: mock::Response,
+    label: &'static str,
+    miss: Option<Miss>,
+    delay: u64,
+    offsets: Vec<u64>,
+    mock_set: Option<Arc<str>>,
+}
+
 impl Conn {
     /// The answer to a request, the label of its tier or `miss`, the miss, and the delay in
     /// milliseconds. Holds the snapshot only for the time of the call.
@@ -1047,7 +1111,7 @@ impl Conn {
         parts: &hyper::http::request::Parts,
         target: Option<&str>,
         body: Option<&[u8]>,
-    ) -> (mock::Response, &'static str, Option<Miss>, u64, Vec<u64>) {
+    ) -> Decision {
         let ctx = &self.ctx;
         let decoded = body.and_then(|data| {
             let encoding = parts
@@ -1074,30 +1138,40 @@ impl Conn {
             body: decoded.as_deref(),
         };
         let inner = &self.mock.0;
-        let Some(index) = inner.snapshot.index() else {
-            return (
-                Miss::Authority.response(),
-                "miss",
-                Some(Miss::Authority),
-                0,
-                Vec::new(),
-            );
+        let Some((index, mock_set)) = inner.snapshot.current() else {
+            return Decision {
+                response: Miss::Authority.response(),
+                label: "miss",
+                miss: Some(Miss::Authority),
+                delay: 0,
+                offsets: Vec::new(),
+                mock_set: None,
+            };
         };
-        match index.lookup(&inner.redactor, &request) {
+        let policy = inner.snapshot.mode().matching();
+        match index.lookup(&inner.redactor, &request, policy) {
             Ok(hit) => {
                 let factor = inner.snapshot.mode().factor();
                 let delay = mock::draw(hit.latency, factor, &mut ThreadRandom);
                 let response = hit.response(parts.method.as_str());
                 let delays: Vec<u64> = response.steps().iter().map(|s| s.delay_ms).collect();
-                (
+                Decision {
                     response,
-                    hit.tier.as_str(),
-                    None,
+                    label: hit.tier.as_str(),
+                    miss: None,
                     delay,
-                    mock::offsets(&delays, factor),
-                )
+                    offsets: mock::offsets(&delays, factor),
+                    mock_set,
+                }
             }
-            Err(reason) => (reason.response(), "miss", Some(reason), 0, Vec::new()),
+            Err(reason) => Decision {
+                response: reason.response(),
+                label: "miss",
+                miss: Some(reason),
+                delay: 0,
+                offsets: Vec::new(),
+                mock_set,
+            },
         }
     }
 }

@@ -3,7 +3,7 @@
 > Page of [the mesh milestones](README.md), written with #456 (step 8). Issue #456. Spec: §2 (components,
 > prerequisites), §7.10 "The mimic Gateway", §9 (the `mimic_gateway_*` rows, `component="gateway"`), §10.2
 > (`MIMIC_GATEWAY_*`), §10.3 (`MIMIC_ROLE`, `MIMIC_GATEWAY_PORTS`, the two timeouts), §11 (gateway RBAC), §11.1
-> (M6), criteria §12.30. Design: [`../mimic-mesh.md`](../mimic-mesh.md) §5 and §15. The routing of the attached
+> (M6), criteria §12.47. Design: [`../mimic-mesh.md`](../mimic-mesh.md) §5 and §15. The routing of the attached
 > `HTTPRoute`s is #457 (`GW-40` to `GW-69`); HTTPS listeners are #458 (`GW-70` and after).
 
 ## Goal

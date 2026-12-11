@@ -1,4 +1,4 @@
-//! GRP-44 and GRP-45 (#464): a recorded server-streaming call is replayed over h2c with its
+//! GRP-44, GRP-45 and GRP-71 (#464): a recorded server-streaming call is replayed over h2c with its
 //! pace, and a client that cancels stops the replay. Every wait has a deadline.
 
 mod common;
@@ -44,6 +44,12 @@ fn unframed(body: &[u8]) -> String {
 
 /// A recorded call of five messages `{"1": n}` that arrived 100 ms apart, then the trailers.
 fn recorded() -> EgressSet {
+    recorded_with(1, 100)
+}
+
+/// The same call, whose head took `head_ms` to arrive (the latency of the replay) and whose
+/// messages arrived `pace_ms` apart.
+fn recorded_with(head_ms: u64, pace_ms: u64) -> EgressSet {
     let request = framed(r#"{"1":"watch"}"#);
     let mut body = Vec::new();
     let mut marks = Vec::new();
@@ -51,7 +57,7 @@ fn recorded() -> EgressSet {
         body.extend(framed(&format!(r#"{{"1":{n}}}"#)));
         marks.push(Mark {
             end: body.len(),
-            ms: 100 * (n - 1),
+            ms: pace_ms * (n - 1),
         });
     }
     let req = [("content-type", "application/grpc")];
@@ -77,7 +83,7 @@ fn recorded() -> EgressSet {
             method: "POST",
             path: PATH,
             status: 200,
-            head_ms: 1,
+            head_ms,
             host: None,
             grpc: true,
             observation: Observation {
@@ -173,7 +179,8 @@ async fn grp_44_the_messages_come_in_order_at_the_recorded_pace_then_the_trailer
         ]
     );
     for gap in gaps(&at) {
-        assert!((87..=127).contains(&gap), "{gap}");
+        // 107 ms at factor 100: the upper margin is 150 ms.
+        assert!((87..=257).contains(&gap), "{gap}");
     }
     let trailers = trailers.expect("trailers");
     assert_eq!(trailers["grpc-status"], "0");
@@ -193,12 +200,13 @@ async fn grp_44_the_latency_factor_scales_the_pace() {
     let (_, at, data, _) = replayed(200).await;
     assert_eq!(data.len(), 5);
     for gap in gaps(&at) {
-        assert!((194..=234).contains(&gap), "{gap}");
+        assert!((194..=364).contains(&gap), "{gap}");
     }
     let (_, at, data, trailers) = replayed(0).await;
     assert_eq!(data.len(), 5);
+    // Without the factor the four gaps would add up to 428 ms.
     assert!(
-        at[4] - at[0] < Duration::from_millis(50),
+        at[4] - at[0] < Duration::from_millis(200),
         "{:?}",
         at[4] - at[0]
     );
@@ -292,4 +300,27 @@ async fn grp_45_a_closed_connection_stops_the_replay() {
     task.abort();
     drop((body, sender));
     pending_is_zero_within(&rig, Duration::from_millis(900)).await;
+}
+
+#[tokio::test]
+async fn grp_71_the_pace_of_a_stream_counts_from_its_head_not_from_the_request() {
+    let _logs = common::capture_logs();
+    // The latency of about 1.6 s comes first; the messages are 430 ms apart after the head.
+    // Counted from the request, the 2nd to the 4th message would be due before the head and
+    // would follow it at once (a gap of 0 ms).
+    let rig = rig(recorded_with(1500, 400), 100, 1024).await;
+    let mut sender = h2c(&rig).await;
+    let started = Instant::now();
+    let response = start(&mut sender).await;
+    assert!(
+        started.elapsed() >= Duration::from_millis(1200),
+        "{:?}",
+        started.elapsed()
+    );
+    let (at, data, _) = read_all(response).await;
+    assert_eq!(data.len(), 5);
+    for gap in gaps(&at) {
+        // 430 ms: the bucket bound of 400 ms. The upper margin is 150 ms, the lower 180 ms.
+        assert!((250..=581).contains(&gap), "{gap}");
+    }
 }

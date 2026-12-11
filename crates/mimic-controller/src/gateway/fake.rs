@@ -1,4 +1,4 @@
-//! A fake API server for the gateway reconciler (spec §12.30): one store of objects that
+//! A fake API server for the gateway reconciler (spec §12.47): one store of objects that
 //! records each call, answers an apply by replacing `labels`, `ownerReferences` and `spec`,
 //! moves `resourceVersion` and `generation` only on a change, and fails the calls scripted.
 //! `Rig` runs one `Reconciler` per replica on it, fed from the store through the real

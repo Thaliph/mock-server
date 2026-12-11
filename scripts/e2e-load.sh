@@ -79,6 +79,7 @@ cleanup() {
   fi
   rm -rf "$WORK"
   [[ $KEEP_CLUSTER == 1 ]] || kind delete cluster --name "$CLUSTER"
+  e2e_kubeconfig_cleanup
 }
 trap cleanup EXIT
 
@@ -96,6 +97,43 @@ image_digest() {
       | awk -v ref="$1" '$1 == ref { print $3; exit }')
   fi
   printf '%s\n' "$digest"
+}
+
+# front_evidence: on a failed front check, name, phase, deletionTimestamp and the MIMIC_LOAD_* env of the sidecar of each front
+# pod, and the controller log lines (every replica) that name the pod. Only MIMIC_LOAD_* names and values; each call is bounded.
+front_evidence() {
+  local p c
+  {
+    echo "-- evidence: pods of front (name phase deletionTimestamp sidecar MIMIC_LOAD_* env)"
+    timeout 20 kubectl -n mck-19 get pods -l app=front -o json 2>&1 | jq -r '.items[] | [.metadata.name, .status.phase, (.metadata.deletionTimestamp // "-"),
+      ([.spec.initContainers[]?, .spec.containers[]? | select(.name == "mimic-sidecar") | .env[]? | select(.name | startswith("MIMIC_LOAD_")) | "\(.name)=\(.value)"] | join(",") | if . == "" then "none" else . end)] | join(" ")' 2>&1
+    echo "-- evidence: controller pods"
+    timeout 20 kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o wide 2>&1
+    for p in $(timeout 20 kubectl -n mck-19 get pods -l app=front -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+      echo "-- evidence: controller log lines naming $p"
+      for c in $(timeout 20 kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+        timeout 30 kubectl -n "$NS" logs "$c" --tail=-1 2>&1 | grep -F -- "$p" | tail -5 | sed "s|^|$c: |"
+      done
+    done
+  } >&2 || true
+}
+# run_evidence <ns> <run> <Job> <dir>: on a failed run, its Job's conditions and the last 50 log lines of its pods (live, else the
+# snapshots of <dir>). Each call is bounded.
+run_evidence() {
+  local ns=$1 job=$3 dir=$4 p f
+  {
+    echo "-- evidence: Job $job conditions"
+    timeout 20 kubectl -n "$ns" get job "$job" -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}' 2>&1
+    for p in $(timeout 20 kubectl -n "$ns" get pods -l "job-name=$job" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+      echo "-- evidence: last 50 lines of $p"
+      timeout 30 kubectl -n "$ns" logs "$p" --all-containers --tail=50 2>&1
+    done
+    for f in "$dir"/*.log; do
+      [[ -e $f ]] || continue
+      echo "-- evidence: last 50 lines of the snapshot $(basename "$f")"
+      tail -n 50 "$f"
+    done
+  } >&2 || true
 }
 
 # --- --suite: LDT-16 and LDT-19 (E), spec §12.12 -----------------------------------------------------------
@@ -116,15 +154,6 @@ START_TIMEOUT=0
 START_MARGIN=60
 c_t0=0
 
-# wait_for <seconds> <command...>: the command succeeds within the time. Its errors are no failure while it polls.
-wait_for() {
-  local end=$((SECONDS + $1))
-  shift
-  until "$@" 2>/dev/null; do
-    (( SECONDS < end )) || return 1
-    sleep 2
-  done
-}
 # exists <kubectl get arguments>: the object is there.
 exists() { kubectl get "$@" -o name >/dev/null 2>&1; }
 # absent <kubectl get arguments>: the object is NotFound; any other error is not an absence.
@@ -496,7 +525,11 @@ suite_main() {
   local clusters repo mimic_ref users1 prov1 users2 prov2 sent missing job_a job_b job_c creds
   clusters=$(kind get clusters) || fail "ldt_16: kind get clusters failed"
   found -x "$CLUSTER" <<<"$clusters" || fail "ldt_16: no kind cluster $CLUSTER: --suite runs after scripts/e2e.sh"
-  kubectl config use-context "kind-$CLUSTER" >/dev/null
+  if [[ -z ${E2E_KUBECONFIG:-} ]]; then
+    e2e_kubeconfig_load
+  else
+    e2e_on_cluster || fail "ldt_16: current context is not kind-$CLUSTER"
+  fi
   START_TIMEOUT=$(start_timeout_seconds)
   kubectl -n mck-19 get mimicworkload front >/dev/null 2>&1 && kubectl -n disc-22 get mimicworkload users-a >/dev/null 2>&1 \
     || fail "ldt_16: the MCK-19 setup is not there: --suite runs from scripts/e2e.sh after its F10 section"
@@ -511,17 +544,36 @@ suite_main() {
   helm upgrade "$RELEASE" deploy/helm/mimic -n "$NS" --reuse-values --set loadTest.enabled=true \
     --set image.digest="$digest" --wait --timeout 4m >/dev/null || fail "ldt_16: helm upgrade with loadTest.enabled"
   kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m
+  controller_endpoints_settled() {
+    local pods_json pod_ips ep_ips
+    pods_json=$(kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o json) || return 1
+    pod_ips=$(jq -re '
+      .items as $pods
+      | ($pods | length) >= 2
+        and all($pods[];
+          .metadata.deletionTimestamp == null
+          and any(.status.conditions[]?; .type == "Ready" and .status == "True")
+          and (.status.podIP // "" | length) > 0
+          and ((.spec.containers | map(.env[]? | select(.name == "MIMIC_LOAD_MAX_RUNS") | .value) | first) // "") != "0"
+        )
+      | if . then ($pods | map(.status.podIP) | unique | sort | join(" ")) else empty end
+    ' <<<"$pods_json") || return 1
+    ep_ips=$(kubectl -n "$NS" get endpointslices -l kubernetes.io/service-name=$RELEASE-controller -o json \
+      | jq -r '[.items[].endpoints[]? | select(.conditions.ready == true) | .addresses[]?] | unique | sort | join(" ")') || return 1
+    [[ -n $pod_ips && $pod_ips == "$ep_ips" ]]
+  }
+  wait_for 60 controller_endpoints_settled || fail "ldt_16: controller endpoints did not settle after loadTest.enabled upgrade"
   # The webhook sets MIMIC_LOAD_ENABLED on the sidecars it injects while load testing is on (§10.3): the pods of front
   # were injected before, so they are restarted to get it (§10.3: a pod injected before keeps its env).
   kubectl -n mck-19 rollout restart deploy/front >/dev/null
   kubectl -n mck-19 rollout status deploy/front --timeout=3m >/dev/null || fail "ldt_16: front did not roll out after enabling load tests"
-  # The old pods may still be listed right after the rollout: wait until every pod of front has the variable.
+  # Terminating pods are not the rollout's: every other pod of front must have the variable.
   front_load_enabled() {
     local envs
-    envs=$(kubectl -n mck-19 get pods -l app=front -o json | jq -r '[.items[] | [.spec.initContainers[]? | select(.name == "mimic-sidecar") | .env[]? | select(.name == "MIMIC_LOAD_ENABLED") | .value][0] // "none"] | join(" ")') || return 1
+    envs=$(kubectl -n mck-19 get pods -l app=front -o json | jq -r '[.items[] | select(.metadata.deletionTimestamp == null) | [.spec.initContainers[]? | select(.name == "mimic-sidecar") | .env[]? | select(.name == "MIMIC_LOAD_ENABLED") | .value][0] // "none"] | join(" ")') || return 1
     [[ -n $envs && $envs != *none* ]]
   }
-  wait_for 120 front_load_enabled || fail "ldt_16: the pods of front have no MIMIC_LOAD_ENABLED=1 120 s after the restart"
+  wait_for 120 front_load_enabled || { front_evidence; fail "ldt_16: the pods of front have no MIMIC_LOAD_ENABLED=1 120 s after the restart"; }
 
   # The Secret of the credentials: a canary, held by the Secret and by the generator's requests only.
   canary="ldt16-$(openssl rand -hex 16)"
@@ -634,7 +686,7 @@ suite_main() {
   [[ $users1 == "$users0" && $prov1 == "$prov0" ]] || fail "ldt_16: users or the provider logged calls before the switch of run B"
   kubectl -n mck-19 patch mimicworkload front --type merge -p '{"spec":{"mode":"discovery"}}' >/dev/null
   wait_run_logged mck-19 ldt16-b "$job_b" 'Aborted/ModeLeft' 150 "$WORK/gen-b" \
-    || fail "ldt_16: run B ended $(run_status mck-19 ldt16-b), not Aborted/ModeLeft"
+    || { run_evidence mck-19 ldt16-b "$job_b" "$WORK/gen-b"; fail "ldt_16: run B ended $(run_status mck-19 ldt16-b), not Aborted/ModeLeft"; }
   check_run_logs "$WORK/gen-b" ldt16-b
   wait_for 10 absent job "$job_b" -n mck-19 || fail "ldt_16: the Job of run B is still there 10 s after it ended"
   wait_for 10 absent networkpolicy "$job_b" -n mck-19 || fail "ldt_16: the NetworkPolicy of run B is still there 10 s after it ended"
@@ -711,22 +763,8 @@ on=$(helm template "$RELEASE" deploy/helm/mimic -n "$NS" --set loadTest.enabled=
   || fail "ldt_06: loadTest.enabled does not set MIMIC_LOAD_MAX_RUNS to 4"
 
 # --- cluster, images, release -------------------------------------------------------------------
-clusters=$(kind get clusters) || { echo "FAIL kind get clusters failed" >&2; exit 1; }
-if ! found -x "$CLUSTER" <<<"$clusters"; then
-  log "create kind cluster $CLUSTER"
-  node_args=()
-  [[ -z ${NODE_IMAGE:-} ]] || node_args=(--image "$NODE_IMAGE")
-  kind create cluster --name "$CLUSTER" --wait 120s "${node_args[@]}"
-fi
-kubectl config use-context "kind-$CLUSTER" >/dev/null
-
-if [[ ${SKIP_BUILD:-0} != 1 ]]; then
-  log "build $IMAGE and $INIT_IMAGE"
-  docker build -q -t "$IMAGE" .
-  docker build -q -t "$INIT_IMAGE" --target init .
-  BUILT=1
-fi
-kind load docker-image --name "$CLUSTER" "$IMAGE" "$INIT_IMAGE"
+e2e_cluster_up
+e2e_load_images
 
 digest=$(image_digest "$IMAGE" || true)
 [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || fail "ldt_06: no digest of $IMAGE on the node (got '$digest')"

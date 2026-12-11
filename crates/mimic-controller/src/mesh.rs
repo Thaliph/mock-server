@@ -12,6 +12,7 @@ pub(crate) mod table;
 pub(crate) mod watch;
 
 pub use config::MeshConfig;
+pub(crate) use config::cluster_name;
 pub use hub::{Answer, Entry, Event, Hub};
 pub use metrics::MeshMetrics;
 pub use watch::spawn;

@@ -1,0 +1,4 @@
+x-mimic-error: overloaded
+x-mimic-error: connect-failed
+x-mimic-endpoint: 10.0.0.7:8080
+x-mimic-origin: inbound; pod=p-1

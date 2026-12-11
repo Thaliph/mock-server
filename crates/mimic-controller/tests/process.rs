@@ -1,4 +1,4 @@
-//! FND-01, FND-04, FND-05, FND-06, FND-07 on the real `mimic-controller` binary.
+//! FND-01, FND-04, FND-05, FND-06, FND-07, HA-02 on the real `mimic-controller` binary.
 //!
 //! Valkey is replaced by a minimal RESP server that answers `PING` with `PONG` and anything
 //! else with `OK`, and records the commands it receives.
@@ -156,7 +156,83 @@ fn fnd_01_credentials_in_the_url_are_refused() {
 }
 
 #[test]
-fn fnd_06_ready_only_while_valkey_answers() {
+fn ha_11_the_valkey_variables_are_checked_before_the_controller_listens() {
+    const CANARY: &str = "canary-valkey-pw-4c1e";
+    let nine = (1..=9)
+        .map(|i| format!("s{i}:26379"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let long = "m".repeat(65);
+    let url = ("MIMIC_VALKEY_URL", "redis://127.0.0.1:1");
+    fn sentinels(value: &str) -> (&'static str, &str) {
+        ("MIMIC_VALKEY_SENTINELS", value)
+    }
+    fn master(value: &str) -> (&'static str, &str) {
+        ("MIMIC_VALKEY_SENTINEL_MASTER", value)
+    }
+    let one = sentinels("s1:26379");
+    let cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        ("MIMIC_VALKEY_SENTINELS", vec![url, one]),
+        ("MIMIC_VALKEY_URL", vec![]),
+        ("MIMIC_VALKEY_SENTINELS", vec![sentinels(",")]),
+        ("MIMIC_VALKEY_SENTINELS", vec![sentinels(&nine)]),
+        ("MIMIC_VALKEY_SENTINELS", vec![sentinels("s1")]),
+        ("MIMIC_VALKEY_SENTINELS", vec![sentinels("s1:0")]),
+        ("MIMIC_VALKEY_SENTINELS", vec![sentinels("s1:65536")]),
+        ("MIMIC_VALKEY_SENTINELS", vec![sentinels("s1:26379,s2:x")]),
+        (
+            "MIMIC_VALKEY_SENTINELS",
+            vec![sentinels("user:pw@s1:26379")],
+        ),
+        ("MIMIC_VALKEY_SENTINEL_MASTER", vec![one, master(&long)]),
+        ("MIMIC_VALKEY_SENTINEL_MASTER", vec![one, master("a b")]),
+        ("MIMIC_VALKEY_SENTINEL_MASTER", vec![one, master("a/b")]),
+    ];
+    for (i, (var, extra)) in cases.into_iter().enumerate() {
+        let mut vars = extra;
+        vars.push(("MIMIC_VALKEY_PASSWORD", CANARY));
+        let (status, _, stderr) = run(BIN, &[], &env(&vars));
+        assert_eq!(status.code(), Some(2), "case {i}");
+        assert!(stderr.contains(var), "case {i}: the message names {var}");
+        assert!(
+            !stderr.contains(CANARY),
+            "case {i}: the password is in the message"
+        );
+        assert!(
+            !stderr.contains("pw@"),
+            "case {i}: credentials are in the message"
+        );
+    }
+    // The accepted settings: 8 entries, a master name of 64 characters.
+    let eight = (1..=8)
+        .map(|i| format!("s{i}.mimic-valkey:26379"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sixty_four = "m".repeat(64);
+    let kube = FakeKube::start("ha11");
+    let mut controller = Process::spawn(
+        BIN,
+        &env(&[
+            sentinels(&eight),
+            master(&sixty_four),
+            ("KUBECONFIG", &kube.kubeconfig),
+        ]),
+    );
+    controller.admin_addr();
+    // An empty master name is the default, as for every variable.
+    let mut defaulted = Process::spawn(
+        BIN,
+        &env(&[
+            sentinels("s1.mimic-valkey:26379"),
+            master(""),
+            ("KUBECONFIG", &kube.kubeconfig),
+        ]),
+    );
+    defaulted.admin_addr();
+}
+
+#[test]
+fn fnd_06_valkey_down_does_not_exit_nor_unready_and_each_transition_is_logged_once() {
     let kube = FakeKube::start("fnd06a");
     let valkey_addr = free_addr();
     let url = format!("redis://{valkey_addr}");
@@ -166,26 +242,307 @@ fn fnd_06_ready_only_while_valkey_answers() {
     );
     let addr = controller.admin_addr();
 
-    // Valkey down at start: alive but not ready, and still running.
+    // Valkey down at start: alive, ready, and still running.
     assert_eq!(http_get(addr, "/healthz").0, 200);
-    wait_status(addr, "/readyz", 503, Duration::from_secs(5));
-
-    let valkey = FakeValkey::start(valkey_addr);
-    wait_status(addr, "/readyz", 200, Duration::from_secs(10));
-
-    let valkey_addr = valkey.stop();
-    wait_status(addr, "/readyz", 503, Duration::from_secs(10));
-    assert_eq!(http_get(addr, "/healthz").0, 200);
-
-    let _valkey = FakeValkey::start(valkey_addr);
-    wait_status(addr, "/readyz", 200, Duration::from_secs(10));
-
-    controller.wait_log(Duration::from_secs(1), |v| {
+    wait_status(addr, "/readyz", 200, Duration::from_secs(15));
+    controller.wait_log(Duration::from_secs(5), |v| {
         v["level"] == "WARN" && v["message"] == "valkey unreachable"
     });
-    controller.wait_log(Duration::from_secs(1), |v| {
-        v["message"] == "valkey reachable"
+
+    let valkey = FakeValkey::start(valkey_addr);
+    controller.wait_log(Duration::from_secs(10), |v| {
+        v["level"] == "INFO" && v["message"] == "valkey reachable"
     });
+    assert_eq!(http_get(addr, "/readyz").0, 200);
+
+    let valkey_addr = valkey.stop();
+    wait_gauge(addr, "mimic_valkey_up", 0, Duration::from_secs(10));
+    assert_eq!(http_get(addr, "/healthz").0, 200);
+    assert_eq!(http_get(addr, "/readyz").0, 200);
+
+    let _valkey = FakeValkey::start(valkey_addr);
+    wait_gauge(addr, "mimic_valkey_up", 1, Duration::from_secs(10));
+
+    // One line for each transition: down, up, down, up.
+    let count = |controller: &mut Process, message: &str| {
+        controller
+            .logs()
+            .iter()
+            .filter(|v| v["message"] == message)
+            .count()
+    };
+    assert_eq!(count(&mut controller, "valkey unreachable"), 2);
+    assert_eq!(count(&mut controller, "valkey reachable"), 2);
+}
+
+/// The value of the gauge `name` in the `/metrics` of `addr`, `None` when it is not exposed.
+fn gauge(addr: SocketAddr, name: &str) -> Option<i64> {
+    let (_, metrics) = http_get(addr, "/metrics");
+    metrics
+        .lines()
+        .find(|l| l.split_whitespace().next() == Some(name))
+        .and_then(|l| l.split_whitespace().last())
+        .and_then(|v| v.parse().ok())
+}
+
+fn wait_gauge(addr: SocketAddr, name: &str, want: i64, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    while gauge(addr, name) != Some(want) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{name} is not {want} within {timeout:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+
+/// A TLS client for the serving certificate of the controller (SAN `mimic.mimic-system.svc`).
+/// `ca_pem` is the CA that signed it. The handshake runs with the first write or read.
+fn tls_client(addr: SocketAddr, ca_pem: &[u8]) -> Tls {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName};
+
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(ca_pem) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = ServerName::try_from("mimic.mimic-system.svc").unwrap();
+    let connection = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    rustls::StreamOwned::new(connection, tcp)
+}
+
+/// The `AdmissionReview` of a pod of an enabled namespace.
+fn review_body() -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview",
+        "request": {"uid": "ha-02", "namespace": "shop", "operation": "CREATE", "object": {
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"generateName": "shop-5d9c-", "labels": {"pod-template-hash": "5d9c"},
+                "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet",
+                    "name": "shop-5d9c", "uid": "u", "controller": true}]},
+            "spec": {"containers": [{"name": "app", "image": "app:1"}]}}},
+    }))
+    .unwrap()
+}
+
+/// One `AdmissionReview` for a pod of an enabled namespace, over HTTPS, as the API server sends
+/// it. `ca_pem` is the CA that signed the serving certificate. Returns the parsed answer.
+fn admit_over_https(addr: SocketAddr, ca_pem: &[u8]) -> serde_json::Value {
+    let mut tls = tls_client(addr, ca_pem);
+    let body = review_body();
+    write!(
+        tls,
+        "POST /inject/namespace HTTP/1.1\r\nHost: mimic\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .unwrap();
+    tls.write_all(&body).unwrap();
+    let mut response = Vec::new();
+    // The server closes the connection without a close_notify: the data is read all the same.
+    let _ = tls.read_to_end(&mut response);
+    let response = String::from_utf8(response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let (_, body) = response.split_once("\r\n\r\n").unwrap();
+    serde_json::from_str(body).unwrap()
+}
+
+/// Sends one request on a keep-alive connection and reads the answer by its `content-length`.
+fn keep_alive_request(tls: &mut Tls, request: &str, body: &[u8]) -> Option<String> {
+    write!(
+        tls,
+        "{request} HTTP/1.1\r\nHost: mimic\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .ok()?;
+    tls.write_all(body).ok()?;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        tls.read_exact(&mut byte).ok()?;
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head).unwrap();
+    let length = head
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .map(|v| v.trim().parse::<usize>().unwrap())
+        })
+        .unwrap_or(0);
+    let mut answer = vec![0; length];
+    tls.read_exact(&mut answer).ok()?;
+    Some(head)
+}
+
+/// Whether the server closes `tls` within `within` (nothing is sent meanwhile).
+fn tls_closed_within(tls: &mut Tls, within: Duration) -> bool {
+    tls.sock.set_read_timeout(Some(within)).unwrap();
+    let mut buf = [0u8; 16];
+    match tls.read(&mut buf) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+    }
+}
+
+#[test]
+fn inj_19_an_idle_webhook_connection_is_closed_after_the_request_timeout_and_frees_its_slot() {
+    use base64::Engine;
+    const TIMEOUT: Duration = Duration::from_secs(1);
+    let valkey = FakeValkey::start("127.0.0.1:0".parse().unwrap());
+    let url = format!("redis://{}", valkey.addr);
+    let kube = FakeKube::start("inj19idle");
+    let mut controller = Process::spawn(
+        BIN,
+        &env(&[
+            ("MIMIC_VALKEY_URL", &url),
+            ("KUBECONFIG", &kube.kubeconfig),
+            ("MIMIC_WEBHOOK_MAX_CONNECTIONS", "2"),
+            ("MIMIC_WEBHOOK_REQUEST_TIMEOUT", "1s"),
+        ]),
+    );
+    let admin = controller.admin_addr();
+    let mut addr_of = |message: &str| -> SocketAddr {
+        let line = controller.wait_log(Duration::from_secs(10), |v| v["message"] == message);
+        line["addr"].as_str().expect("addr field").parse().unwrap()
+    };
+    let webhook = addr_of("webhook listening");
+    let api = addr_of("sidecar api listening");
+    wait_status(admin, "/readyz", 200, Duration::from_secs(15));
+    let ca = base64::engine::general_purpose::STANDARD
+        .decode(kube.secret()["ca.crt"].as_str().unwrap())
+        .unwrap();
+
+    // The sidecar API keeps its idle time of 60 s: an idle connection is still open after 3 timeouts.
+    let mut api_conn = tls_client(api, &ca);
+    assert!(keep_alive_request(&mut api_conn, "GET /nothing", b"").is_some());
+
+    // Two idle keep-alive connections fill the 2 slots of the webhook.
+    let mut idle = Vec::new();
+    for _ in 0..2 {
+        let mut conn = tls_client(webhook, &ca);
+        let head = keep_alive_request(&mut conn, "POST /inject/namespace", &review_body());
+        assert!(
+            head.is_some_and(|h| h.starts_with("HTTP/1.1 200")),
+            "the review was not answered"
+        );
+        idle.push(conn);
+    }
+    // A third review waits for a slot: it is answered once an idle connection closes, within the
+    // idle time (the request timeout) + 1 s. With an idle time of 60 s it is not answered in time.
+    let started = std::time::Instant::now();
+    let mut third = tls_client(webhook, &ca);
+    let head = keep_alive_request(&mut third, "POST /inject/namespace", &review_body());
+    assert!(
+        head.is_some_and(|h| h.starts_with("HTTP/1.1 200")),
+        "the third review was not answered within 5 s"
+    );
+    assert!(
+        started.elapsed() < TIMEOUT * 2,
+        "the third review waited for a slot past the idle time"
+    );
+    // The idle connections were closed by the server.
+    for conn in &mut idle {
+        assert!(tls_closed_within(conn, TIMEOUT + Duration::from_secs(1)));
+    }
+    assert!(
+        !tls_closed_within(&mut api_conn, Duration::from_millis(500)),
+        "the sidecar API closed an idle connection early"
+    );
+}
+
+#[test]
+fn ha_02_the_controller_is_ready_and_injects_while_valkey_is_down() {
+    use base64::Engine;
+    let kube = FakeKube::start("ha02");
+    let valkey_addr = free_addr();
+    let url = format!("redis://{valkey_addr}");
+    let mut controller = Process::spawn(
+        BIN,
+        &env(&[("MIMIC_VALKEY_URL", &url), ("KUBECONFIG", &kube.kubeconfig)]),
+    );
+    let admin = controller.admin_addr();
+    let webhook: SocketAddr = controller.wait_log(Duration::from_secs(10), |v| {
+        v["message"] == "webhook listening"
+    })["addr"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let lines = |controller: &mut Process, message: &str| {
+        controller
+            .logs()
+            .iter()
+            .filter(|v| v["message"] == message)
+            .map(|v| v["level"].as_str().unwrap_or_default().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    // 1. Valkey stopped: ready within 5 s, `mimic_valkey_up` is 0.
+    wait_status(admin, "/readyz", 200, Duration::from_secs(5));
+    wait_gauge(admin, "mimic_valkey_up", 0, Duration::from_secs(3));
+    let ca = base64::engine::general_purpose::STANDARD
+        .decode(kube.secret()["ca.crt"].as_str().unwrap())
+        .unwrap();
+    let down = admit_over_https(webhook, &ca);
+
+    // 2. Valkey starts: up within 3 s, one INFO line.
+    let valkey = FakeValkey::start(valkey_addr);
+    wait_gauge(admin, "mimic_valkey_up", 1, Duration::from_secs(3));
+    assert_eq!(lines(&mut controller, "valkey reachable"), ["INFO"]);
+    let up = admit_over_https(webhook, &ca);
+
+    // 3. Valkey stops: down within 3 s, one WARN line more, ready at each request.
+    let before = lines(&mut controller, "valkey unreachable").len();
+    valkey.stop();
+    wait_gauge(admin, "mimic_valkey_up", 0, Duration::from_secs(3));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        assert_eq!(http_get(admin, "/readyz").0, 200);
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        lines(&mut controller, "valkey unreachable")[before..],
+        ["WARN"]
+    );
+    assert_eq!(lines(&mut controller, "valkey reachable"), ["INFO"]);
+
+    // 4. Injected the same while Valkey is down and up.
+    let stopped = admit_over_https(webhook, &ca);
+    for review in [&down, &up, &stopped] {
+        assert_eq!(review["response"]["uid"], "ha-02");
+        assert_eq!(review["response"]["allowed"], true);
+        assert_eq!(review["response"]["patchType"], "JSONPatch");
+        let patch = base64::engine::general_purpose::STANDARD
+            .decode(review["response"]["patch"].as_str().unwrap())
+            .unwrap();
+        let patch: serde_json::Value = serde_json::from_slice(&patch).unwrap();
+        assert!(
+            patch
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|op| op["path"] == "/spec/initContainers"),
+            "no init container in the patch"
+        );
+    }
+    assert_eq!(down["response"]["patch"], up["response"]["patch"]);
+    assert_eq!(stopped["response"]["patch"], up["response"]["patch"]);
 }
 
 #[test]
@@ -745,6 +1102,24 @@ fn ctl_14_invalid_push_api_and_store_settings_exit_2_before_listening() {
 }
 
 #[test]
+fn map_06_a_store_ttl_below_three_status_intervals_exits_2_before_listening() {
+    let (status, _, stderr) = run(
+        BIN,
+        &[],
+        &env(&[
+            ("MIMIC_VALKEY_URL", "redis://127.0.0.1:1"),
+            ("MIMIC_STORE_TTL", "20s"),
+        ]),
+    );
+    assert_eq!(status.code(), Some(2));
+    assert!(
+        stderr.contains("MIMIC_STORE_TTL") && stderr.contains("MIMIC_STATUS_INTERVAL"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("20s"), "{stderr}");
+}
+
+#[test]
 fn shr_11_an_invalid_max_authorities_exits_2_before_listening() {
     for value in ["0", "10001", "many", "-1"] {
         let (status, _, stderr) = run(
@@ -835,6 +1210,22 @@ fn gw_16_invalid_gateway_variables_exit_2_naming_the_variable() {
             !stdout.contains("admin listening"),
             "{var}: checked before the start"
         );
+    }
+}
+
+#[test]
+fn aim_01_an_invalid_asset_import_switch_exits_2_before_listening() {
+    for value in ["yes", "1", "TRUE", "on"] {
+        let (status, _, stderr) = run(
+            BIN,
+            &[],
+            &env(&[
+                ("MIMIC_VALKEY_URL", "redis://127.0.0.1:1"),
+                ("MIMIC_ASSET_IMPORT", value),
+            ]),
+        );
+        assert_eq!(status.code(), Some(2), "MIMIC_ASSET_IMPORT={value:?}");
+        assert!(stderr.contains("MIMIC_ASSET_IMPORT"), "{value:?}: {stderr}");
     }
 }
 
@@ -1077,4 +1468,97 @@ fn wait_until(condition: impl Fn() -> bool) {
         assert!(std::time::Instant::now() < deadline, "not restored in 10 s");
         thread::sleep(Duration::from_millis(100));
     }
+}
+
+#[test]
+fn aex_04_an_invalid_environment_exits_2_before_listening_and_repeats_no_value() {
+    for value in ["Prod_1", "a_b", "-a", "a-", &"a".repeat(64), "a.b"] {
+        let (status, _, stderr) = run(
+            BIN,
+            &[],
+            &env(&[
+                ("MIMIC_VALKEY_URL", "redis://127.0.0.1:1"),
+                ("MIMIC_ENVIRONMENT", value),
+            ]),
+        );
+        assert_eq!(status.code(), Some(2), "MIMIC_ENVIRONMENT={value:?}");
+        assert!(stderr.contains("MIMIC_ENVIRONMENT"), "{value:?}: {stderr}");
+        // The reason names `a-z`, so `-a` and `a-` can only be checked in the quoted form of
+        // `ConfigError::Invalid`; the other values must not appear at all.
+        assert!(
+            !stderr.contains(&format!("{value:?}")),
+            "{value:?}: {stderr}"
+        );
+        if !matches!(value, "-a" | "a-") {
+            assert!(!stderr.contains(value), "{value:?}: {stderr}");
+        }
+    }
+}
+
+/// The `source` of the file that a controller exports for a seeded asset.
+fn exported_source(environment: Option<&str>) -> serde_json::Value {
+    use sha2::{Digest, Sha256};
+
+    let url = std::env::var("MIMIC_TEST_VALKEY_URL").expect("MIMIC_TEST_VALKEY_URL is set");
+    let set = r#"{"authorities":{},"format":2}"#;
+    let digest: String = Sha256::digest(set.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let ns = format!("aex04-{}", free_addr().port());
+    let base = format!("mimic:v1:{{{ns}/pay}}");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut conn = redis::Client::open(url.as_str())
+                .unwrap()
+                .get_multiplexed_async_connection()
+                .await
+                .unwrap();
+            let _: () = redis::cmd("SET")
+                .arg(format!("{base}:asset:{digest}"))
+                .arg(set)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            let _: () = redis::cmd("ZADD")
+                .arg(format!("{base}:assets"))
+                .arg(1_765_274_400_123_u64)
+                .arg(&digest)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+        });
+    let kube = FakeKube::start("aex04");
+    let mut vars = vec![
+        ("MIMIC_VALKEY_URL", url.as_str()),
+        ("KUBECONFIG", &kube.kubeconfig),
+    ];
+    vars.extend(environment.map(|e| ("MIMIC_ENVIRONMENT", e)));
+    let mut controller = Process::spawn(BIN, &env(&vars));
+    let line = controller.wait_log(Duration::from_secs(10), |v| {
+        v["message"] == "read api listening"
+    });
+    let addr: SocketAddr = line["addr"].as_str().unwrap().parse().unwrap();
+    // Ready: the `MimicWorkload` cache has listed, so the export is not refused (#727).
+    wait_status(
+        controller.admin_addr(),
+        "/readyz",
+        200,
+        Duration::from_secs(15),
+    );
+    let (status, body) = http_get(addr, &format!("/v1/workloads/{ns}/pay/assets/{digest}"));
+    assert_eq!(status, 200);
+    serde_json::from_str::<serde_json::Value>(&body).unwrap()["source"].clone()
+}
+
+#[test]
+fn aex_04_the_exported_source_has_the_environment_only_when_it_is_set() {
+    let prod = exported_source(Some("prod"));
+    assert_eq!(prod["environment"], "prod");
+    assert_eq!(prod["pinned_at"], "2025-12-09T10:00:00.123Z");
+    let none = exported_source(None);
+    assert!(none.get("environment").is_none(), "{none}");
 }

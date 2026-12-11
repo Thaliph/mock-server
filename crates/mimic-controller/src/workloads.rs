@@ -9,7 +9,7 @@ use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind};
 use kube::runtime::WatchStreamExt;
 use kube::runtime::watcher::{self, Event};
 use mimic_core::mock;
-pub use mimic_core::mock::{Effective, MockSettings};
+pub use mimic_core::mock::{Effective, MockSettings, TcpPolicy};
 use mimic_core::proxy::tls::MAX_EXCLUDES;
 
 /// `(namespace, name, spec.deployment, spec.tls.exclude, spec.discovery.redact)` of a
@@ -25,6 +25,23 @@ pub struct Target {
     pub status: Option<serde_json::Value>,
     /// The `status.mode` the cluster holds for it.
     pub mode_status: Option<serde_json::Value>,
+    /// The `status.mock` the cluster holds for it.
+    pub mock_status: Option<serde_json::Value>,
+    /// `metadata.generation`; 0 until the cache holds one.
+    pub generation: i64,
+    /// `status.observedGeneration` the cluster holds for it.
+    pub observed_generation: Option<i64>,
+    /// `status.conditions` the cluster holds for it.
+    pub conditions: Option<serde_json::Value>,
+}
+
+/// `metadata.generation`, `status.observedGeneration` and `status.conditions` of a
+/// `MimicWorkload` (spec §7.4 "Mode applied").
+#[derive(Debug, Clone, Default)]
+struct Held {
+    generation: i64,
+    observed_generation: Option<i64>,
+    conditions: Option<serde_json::Value>,
 }
 
 /// `spec.deployment`, `spec.tls.exclude` and `spec.discovery.redact` of a `MimicWorkload`.
@@ -38,6 +55,10 @@ struct State {
     statuses: BTreeMap<(String, String), serde_json::Value>,
     /// `(namespace, MimicWorkload name)` to the `status.mode` the cluster holds for it.
     mode_statuses: BTreeMap<(String, String), serde_json::Value>,
+    /// `(namespace, MimicWorkload name)` to the `status.mock` the cluster holds for it.
+    mock_statuses: BTreeMap<(String, String), serde_json::Value>,
+    /// `(namespace, MimicWorkload name)` to its generation and the condition status it holds.
+    held: BTreeMap<(String, String), Held>,
     /// `(namespace, MimicWorkload name)` to its mock settings (absent: the defaults).
     mocks: BTreeMap<(String, String), MockSettings>,
     synced: bool,
@@ -99,6 +120,8 @@ impl WorkloadCache {
         let existed = state.items.remove(&key).is_some();
         state.statuses.remove(&key);
         state.mode_statuses.remove(&key);
+        state.mock_statuses.remove(&key);
+        state.held.remove(&key);
         state.mocks.remove(&key);
         drop(state);
         if existed {
@@ -115,6 +138,8 @@ impl WorkloadCache {
             .collect();
         state.statuses.clear();
         state.mode_statuses.clear();
+        state.mock_statuses.clear();
+        state.held.clear();
         state.mocks.clear();
         state.synced = true;
         drop(state);
@@ -146,13 +171,14 @@ impl WorkloadCache {
     /// the union of their passthrough lists.
     pub fn effective(&self, namespace: &str, deployment: &str) -> Effective {
         let state = self.read();
+        let default = MockSettings::default();
         // `items` is sorted by `(namespace, name)`, so the settings come in name order.
         mock::effective(
             state
                 .items
                 .iter()
                 .filter(|(key, (d, _, _))| key.0 == namespace && d == deployment)
-                .filter_map(|(key, _)| state.mocks.get(key)),
+                .map(|(key, _)| state.mocks.get(key).unwrap_or(&default)),
         )
     }
 
@@ -182,18 +208,61 @@ impl WorkloadCache {
         };
     }
 
+    /// Records the `status.mock` the cluster holds for a `MimicWorkload`.
+    pub fn set_mock_status(&self, namespace: &str, name: &str, status: Option<serde_json::Value>) {
+        let mut state = self.write();
+        let key = (namespace.to_string(), name.to_string());
+        if !state.items.contains_key(&key) {
+            return;
+        }
+        match status {
+            Some(status) => state.mock_statuses.insert(key, status),
+            None => state.mock_statuses.remove(&key),
+        };
+    }
+
+    /// Records the generation of a `MimicWorkload` and the `status.observedGeneration` and
+    /// `status.conditions` the cluster holds for it.
+    pub fn set_held(
+        &self,
+        namespace: &str,
+        name: &str,
+        generation: i64,
+        observed_generation: Option<i64>,
+        conditions: Option<serde_json::Value>,
+    ) {
+        let mut state = self.write();
+        let key = (namespace.to_string(), name.to_string());
+        if !state.items.contains_key(&key) {
+            return;
+        }
+        let held = Held {
+            generation,
+            observed_generation,
+            conditions,
+        };
+        state.held.insert(key, held);
+    }
+
     /// Every `MimicWorkload` with the status it holds, sorted by namespace then name.
     pub fn targets(&self) -> Vec<Target> {
         let state = self.read();
         state
             .items
             .iter()
-            .map(|(key, (deployment, _, _))| Target {
-                namespace: key.0.clone(),
-                name: key.1.clone(),
-                deployment: deployment.clone(),
-                status: state.statuses.get(key).cloned(),
-                mode_status: state.mode_statuses.get(key).cloned(),
+            .map(|(key, (deployment, _, _))| {
+                let held = state.held.get(key).cloned().unwrap_or_default();
+                Target {
+                    namespace: key.0.clone(),
+                    name: key.1.clone(),
+                    deployment: deployment.clone(),
+                    status: state.statuses.get(key).cloned(),
+                    mode_status: state.mode_statuses.get(key).cloned(),
+                    mock_status: state.mock_statuses.get(key).cloned(),
+                    generation: held.generation,
+                    observed_generation: held.observed_generation,
+                    conditions: held.conditions,
+                }
             })
             .collect()
     }
@@ -330,6 +399,8 @@ pub async fn watch(client: kube::Client, cache: Arc<WorkloadCache>) {
     let mut listing = Vec::new();
     let mut statuses = Vec::new();
     let mut mode_statuses = Vec::new();
+    let mut mock_statuses = Vec::new();
+    let mut helds = Vec::new();
     let mut mocks = Vec::new();
     while let Some(event) = events.next().await {
         match event {
@@ -337,12 +408,16 @@ pub async fn watch(client: kube::Client, cache: Arc<WorkloadCache>) {
                 listing.clear();
                 statuses.clear();
                 mode_statuses.clear();
+                mock_statuses.clear();
+                helds.clear();
                 mocks.clear();
             }
             Ok(Event::InitApply(object)) => {
                 if let Some(found) = entry(&object) {
                     statuses.push((found.0.clone(), found.1.clone(), held_status(&object)));
                     mode_statuses.push((found.0.clone(), found.1.clone(), held_mode(&object)));
+                    mock_statuses.push((found.0.clone(), found.1.clone(), held_mock(&object)));
+                    helds.push((found.0.clone(), found.1.clone(), held_of(&object)));
                     mocks.push((found.0.clone(), found.1.clone(), mock_of(&object)));
                     listing.push(found);
                 }
@@ -355,6 +430,12 @@ pub async fn watch(client: kube::Client, cache: Arc<WorkloadCache>) {
                 for (ns, name, status) in std::mem::take(&mut mode_statuses) {
                     cache.set_mode_status(&ns, &name, status);
                 }
+                for (ns, name, status) in std::mem::take(&mut mock_statuses) {
+                    cache.set_mock_status(&ns, &name, status);
+                }
+                for (ns, name, (generation, observed, conditions)) in std::mem::take(&mut helds) {
+                    cache.set_held(&ns, &name, generation, observed, conditions);
+                }
                 for (ns, name, mock) in std::mem::take(&mut mocks) {
                     cache.set_mock(&ns, &name, mock);
                 }
@@ -365,6 +446,9 @@ pub async fn watch(client: kube::Client, cache: Arc<WorkloadCache>) {
                     cache.apply(&ns, &name, &deployment, exclude, redact);
                     cache.set_status(&ns, &name, held_status(&object));
                     cache.set_mode_status(&ns, &name, held_mode(&object));
+                    cache.set_mock_status(&ns, &name, held_mock(&object));
+                    let (generation, observed, conditions) = held_of(&object);
+                    cache.set_held(&ns, &name, generation, observed, conditions);
                     cache.set_mock(&ns, &name, mock_of(&object));
                 }
                 None => remove(&cache, &object),
@@ -391,8 +475,26 @@ fn held_mode(object: &DynamicObject) -> Option<serde_json::Value> {
     object.data.get("status")?.get("mode").cloned()
 }
 
+/// `status.mock` of a `MimicWorkload`, as the cluster holds it.
+fn held_mock(object: &DynamicObject) -> Option<serde_json::Value> {
+    object.data.get("status")?.get("mock").cloned()
+}
+
+/// `metadata.generation`, `status.observedGeneration` and `status.conditions` of a
+/// `MimicWorkload`, as the cluster holds them.
+fn held_of(object: &DynamicObject) -> (i64, Option<i64>, Option<serde_json::Value>) {
+    let status = object.data.get("status");
+    (
+        object.metadata.generation.unwrap_or(0),
+        status
+            .and_then(|s| s.get("observedGeneration"))
+            .and_then(serde_json::Value::as_i64),
+        status.and_then(|s| s.get("conditions")).cloned(),
+    )
+}
+
 /// `spec.mode` and `spec.mock` of a `MimicWorkload`; what the CRD would refuse, and a missing mode, read as
-/// the default (`none`, spec §7).
+/// the default (`none`, factor 1, `relay`, `strict`, spec §7).
 pub fn mock_of(object: &DynamicObject) -> MockSettings {
     let Some(spec) = object.data.get("spec") else {
         return MockSettings::default();
@@ -414,6 +516,25 @@ pub fn mock_of(object: &DynamicObject) -> MockSettings {
             .flatten()
             .filter_map(|entry| entry.as_str().map(str::to_string))
             .collect(),
+        tcp: mock
+            .and_then(|m| m.get("tcp"))
+            .and_then(|t| t.as_str())
+            .and_then(|t| t.parse::<TcpPolicy>().ok())
+            .unwrap_or_default(),
+        matching: mock
+            .and_then(|m| m.get("match"))
+            .and_then(|m| m.as_str())
+            .and_then(|m| m.parse::<mock::MatchPolicy>().ok())
+            .unwrap_or_default(),
+        asset: mock
+            .and_then(|m| m.get("asset"))
+            .and_then(|a| a.as_str())
+            .filter(|digest| mock::valid_asset_digest(digest))
+            .map(str::to_string),
+        asset_import: mock
+            .and_then(|m| m.get("assetImport"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
     }
 }
 
@@ -590,6 +711,10 @@ mod tests {
             discovery: !on,
             factor,
             passthrough: passthrough.iter().map(|p| p.to_string()).collect(),
+            tcp: TcpPolicy::Relay,
+            matching: mock::MatchPolicy::Strict,
+            asset: None,
+            asset_import: false,
         }
     }
 
@@ -699,6 +824,11 @@ mod tests {
                 discovery: false,
                 factor,
                 passthrough: Vec::new(),
+                tcp: TcpPolicy::Relay,
+                matching: mock::MatchPolicy::Strict,
+                asset: None,
+                asset_conflict: false,
+                accepts_import: false,
             }
             .factor_text()
         };
@@ -750,5 +880,200 @@ mod tests {
         // A value the CRD would refuse reads as the default.
         assert_eq!(factor(101.0), 100);
         assert_eq!(factor(-1.0), 100);
+    }
+
+    #[test]
+    fn mtc_01_mock_of_reads_spec_mock_tcp_and_one_refuse_wins_whatever_its_mode() {
+        let object = |spec: serde_json::Value| -> DynamicObject {
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "mimic.platform.io/v1alpha1", "kind": "MimicWorkload",
+                "metadata": {"name": "w", "namespace": "shop"}, "spec": spec,
+            }))
+            .unwrap()
+        };
+        let tcp = |spec| mock_of(&object(spec)).tcp;
+        assert_eq!(
+            tcp(serde_json::json!({"deployment": "api", "mock": {"tcp": "refuse"}})),
+            TcpPolicy::Refuse
+        );
+        assert_eq!(
+            tcp(serde_json::json!({"deployment": "api", "mode": "mock", "mock": {"tcp": "relay"}})),
+            TcpPolicy::Relay
+        );
+        assert_eq!(
+            tcp(serde_json::json!({"deployment": "api"})),
+            TcpPolicy::Relay
+        );
+        // A value the CRD would refuse reads as the default.
+        assert_eq!(
+            tcp(serde_json::json!({"deployment": "api", "mock": {"tcp": "Refuse"}})),
+            TcpPolicy::Relay
+        );
+
+        let cache = WorkloadCache::synced_with(&[("shop", "a", "api"), ("shop", "b", "api")]);
+        cache.set_mock("shop", "b", mock(true, 100, &[]));
+        assert_eq!(cache.effective("shop", "api").tcp, TcpPolicy::Relay);
+        // `a` says `discovery` and `refuse`: the deployment is in mock, with `refuse`.
+        let mut refuse = mock(false, 100, &[]);
+        refuse.tcp = TcpPolicy::Refuse;
+        cache.set_mock("shop", "a", refuse);
+        let found = cache.effective("shop", "api");
+        assert_eq!(
+            (found.mode().as_str(), found.tcp),
+            ("mock", TcpPolicy::Refuse)
+        );
+        // A workload in `none` that only says `refuse` still counts.
+        cache.set_mock(
+            "shop",
+            "a",
+            MockSettings {
+                tcp: TcpPolicy::Refuse,
+                ..MockSettings::default()
+            },
+        );
+        assert_eq!(cache.effective("shop", "api").tcp, TcpPolicy::Refuse);
+        cache.remove("shop", "a");
+        assert_eq!(cache.effective("shop", "api").tcp, TcpPolicy::Relay);
+    }
+
+    #[test]
+    fn aim_01_mock_of_reads_spec_mock_asset_import_and_the_cache_needs_each_workload() {
+        let object = |name: &str, spec: serde_json::Value| -> DynamicObject {
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "mimic.platform.io/v1alpha1", "kind": "MimicWorkload",
+                "metadata": {"name": name, "namespace": "dev"}, "spec": spec,
+            }))
+            .unwrap()
+        };
+        let import = |spec| mock_of(&object("w", spec)).asset_import;
+        assert!(import(
+            serde_json::json!({"deployment": "pay", "mock": {"assetImport": true}})
+        ));
+        for spec in [
+            serde_json::json!({"deployment": "pay"}),
+            serde_json::json!({"deployment": "pay", "mock": {"assetImport": false}}),
+            // A value the CRD would refuse reads as the default (`false`).
+            serde_json::json!({"deployment": "pay", "mock": {"assetImport": "true"}}),
+        ] {
+            assert!(!import(spec));
+        }
+        let cache = WorkloadCache::synced_with(&[("dev", "a", "pay"), ("dev", "b", "pay")]);
+        let on =
+            serde_json::json!({"deployment": "pay", "mode": "mock", "mock": {"assetImport": true}});
+        cache.set_mock("dev", "a", mock_of(&object("a", on.clone())));
+        assert!(!cache.effective("dev", "pay").accepts_import);
+        cache.set_mock("dev", "b", mock_of(&object("b", on)));
+        assert!(cache.effective("dev", "pay").accepts_import);
+    }
+
+    #[test]
+    fn msx_06_mock_of_reads_spec_mock_match_and_defaults_to_strict() {
+        let object = |spec: serde_json::Value| -> DynamicObject {
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "mimic.platform.io/v1alpha1", "kind": "MimicWorkload",
+                "metadata": {"name": "w", "namespace": "shop"}, "spec": spec,
+            }))
+            .unwrap()
+        };
+        let matching = |spec| mock_of(&object(spec)).matching;
+        assert_eq!(
+            matching(serde_json::json!({"deployment": "api", "mock": {"match": "lenient"}})),
+            mock::MatchPolicy::Lenient
+        );
+        assert_eq!(
+            matching(
+                serde_json::json!({"deployment": "api", "mode": "mock", "mock": {"match": "strict"}})
+            ),
+            mock::MatchPolicy::Strict
+        );
+        assert_eq!(
+            matching(serde_json::json!({"deployment": "api"})),
+            mock::MatchPolicy::Strict
+        );
+        assert_eq!(
+            matching(serde_json::json!({"deployment": "api", "mock": {"latencyFactor": 0.5}})),
+            mock::MatchPolicy::Strict
+        );
+        // Values the CRD would refuse read as the default (`strict`).
+        for bad in [
+            serde_json::json!("Strict"),
+            serde_json::json!("LENIENT"),
+            serde_json::json!("exact"),
+            serde_json::json!(1),
+        ] {
+            assert_eq!(
+                matching(serde_json::json!({"deployment": "api", "mock": {"match": bad}})),
+                mock::MatchPolicy::Strict
+            );
+        }
+
+        // Two workloads: `lenient` only when every MimicWorkload of the deployment says `lenient`,
+        // including a workload without `spec.mock` (stored as default, absent from `mocks`).
+        let cache = WorkloadCache::synced_with(&[("shop", "a", "api"), ("shop", "b", "api")]);
+        let lenient_mock = mock_of(&object(
+            serde_json::json!({"deployment": "api", "mode": "mock", "mock": {"match": "lenient"}}),
+        ));
+        let lenient_none = mock_of(&object(
+            serde_json::json!({"deployment": "api", "mock": {"match": "lenient"}}),
+        ));
+        let bare = mock_of(&object(serde_json::json!({"deployment": "api"})));
+        cache.set_mock("shop", "a", lenient_mock);
+        cache.set_mock("shop", "b", lenient_none.clone());
+        assert_eq!(
+            cache.effective("shop", "api").matching,
+            mock::MatchPolicy::Lenient
+        );
+        cache.set_mock("shop", "b", bare);
+        assert_eq!(
+            cache.effective("shop", "api").matching,
+            mock::MatchPolicy::Strict
+        );
+        cache.remove("shop", "b");
+        assert_eq!(
+            cache.effective("shop", "api").matching,
+            mock::MatchPolicy::Lenient
+        );
+        // Adding a workload in `discovery` with `strict` turns it back to `strict`.
+        cache.apply("shop", "b", "api", vec![], vec![]);
+        cache.set_mock(
+            "shop",
+            "b",
+            mock_of(&object(
+                serde_json::json!({"deployment": "api", "mode": "discovery", "mock": {"match": "strict"}}),
+            )),
+        );
+        assert_eq!(
+            cache.effective("shop", "api").matching,
+            mock::MatchPolicy::Strict
+        );
+    }
+
+    #[test]
+    fn mwc_04_the_generation_and_the_status_conditions_are_read_from_the_object() {
+        let object: DynamicObject = serde_json::from_value(serde_json::json!({
+            "apiVersion": "mimic.platform.io/v1alpha1",
+            "kind": "MimicWorkload",
+            "metadata": {"name": "w1", "namespace": "shop", "generation": 4},
+            "spec": {"deployment": "api"},
+            "status": {"observedGeneration": 3, "conditions": [{"type": "ModeApplied"}]},
+        }))
+        .unwrap();
+        assert_eq!(
+            held_of(&object),
+            (
+                4,
+                Some(3),
+                Some(serde_json::json!([{"type": "ModeApplied"}]))
+            )
+        );
+        // A new object has neither status nor generation yet.
+        let bare: DynamicObject = serde_json::from_value(serde_json::json!({
+            "apiVersion": "mimic.platform.io/v1alpha1",
+            "kind": "MimicWorkload",
+            "metadata": {"name": "w1", "namespace": "shop"},
+            "spec": {"deployment": "api"},
+        }))
+        .unwrap();
+        assert_eq!(held_of(&bare), (0, None, None));
     }
 }

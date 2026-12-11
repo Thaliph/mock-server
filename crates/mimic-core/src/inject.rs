@@ -1,5 +1,6 @@
 //! Injection decision (spec §7.1): which pods get the sidecar, which are skipped and why.
 
+use crate::mock::TcpPolicy;
 use k8s_openapi::api::core::v1::{Container, HTTPGetAction, Pod, Probe, ResourceRequirements};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use serde_json::{Value, json};
@@ -28,6 +29,13 @@ pub const RESERVED_PORTS: [i32; 3] = [15001, 15006, 15100];
 pub const PROXY_UID: i64 = 1337;
 /// Volume holding the trust bundles, written by the sidecar and the `mimic-trust-<n>` containers.
 const TRUST_VOLUME: &str = "mimic-trust";
+/// `sizeLimit` of `mimic-trust`, in MiB.
+pub const TRUST_VOLUME_LIMIT_MIB: u64 = 32;
+/// Whether an egress cap leaves room in a volume of `limit_bytes` for `egress.tmp` and
+/// `egress.json`, which exist together while the sidecar writes (§11.1).
+pub fn egress_cap_fits(max_bytes: usize, limit_bytes: usize) -> bool {
+    max_bytes < limit_bytes / 2
+}
 /// Volume holding the projected token for the sidecar API.
 const TOKEN_VOLUME: &str = "mimic-token";
 /// Where app containers see their image's trust bundle.
@@ -55,6 +63,8 @@ pub enum SkipReason {
     PortConflict,
     UidConflict,
     NameConflict,
+    /// The webhook could not decide or build the patch (#635, HA-03). `decide` never gives it.
+    Unavailable,
 }
 
 /// Why a pod is left alone without any patch.
@@ -88,6 +98,7 @@ impl SkipReason {
             SkipReason::PortConflict => "port-conflict",
             SkipReason::UidConflict => "uid-conflict",
             SkipReason::NameConflict => "name-conflict",
+            SkipReason::Unavailable => "unavailable",
         }
     }
 }
@@ -193,11 +204,12 @@ pub fn decide(
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     };
     let reserved = |name: &str| name == INIT_NAME || name == SIDECAR_NAME || trust_name(name);
-    let mounts_trust_path = |c: &Container| {
-        c.volume_mounts
-            .iter()
-            .flatten()
-            .any(|m| m.mount_path.trim_end_matches('/') == APP_TRUST_PATH)
+    let mounts_conflict = |c: &Container| {
+        c.volume_mounts.iter().flatten().any(|m| {
+            m.mount_path.trim_end_matches('/') == APP_TRUST_PATH
+                || m.name == TRUST_VOLUME
+                || m.name == TOKEN_VOLUME
+        })
     };
     let name_conflict = spec.containers.iter().any(|c| reserved(&c.name))
         || spec
@@ -214,7 +226,7 @@ pub fn decide(
             .containers
             .iter()
             .chain(spec.init_containers.iter().flatten())
-            .any(mounts_trust_path);
+            .any(mounts_conflict);
     if name_conflict {
         return skip(SkipReason::NameConflict);
     }
@@ -244,6 +256,8 @@ pub struct InjectConfig {
     pub sidecar_image: String,
     pub init_image: String,
     pub sidecar_resources: ResourceRequirements,
+    /// `resources` of `mimic-init` (spec §10.2, INJ-24).
+    pub init_resources: ResourceRequirements,
     /// `MIMIC_LOG` given to the sidecar.
     pub sidecar_log: String,
     /// `MIMIC_CONTROLLER_URL` given to the sidecar (spec §7.1).
@@ -274,6 +288,8 @@ pub struct TlsWiring {
     pub latency_factor: String,
     /// `spec.mock.passthrough` of the deployment, sorted and deduplicated.
     pub mock_passthrough: Vec<String>,
+    /// The effective TCP policy of the deployment (spec §7, #608).
+    pub mock_tcp: TcpPolicy,
 }
 
 /// Injection patch of `pod`, owned by `deployment`.
@@ -297,6 +313,7 @@ pub fn patch(
         "name": INIT_NAME,
         "image": cfg.init_image,
         "env": [{"name": "MIMIC_EXCLUDE_INBOUND_PORTS", "value": literal(&exclusions)}],
+        "resources": serde_json::to_value(&cfg.init_resources)?,
         "securityContext": {
             "runAsUser": 0,
             "runAsNonRoot": false,
@@ -337,6 +354,9 @@ pub fn patch(
     }
     if !tls.mock_passthrough.is_empty() {
         sidecar_env.push(json!({"name": "MIMIC_MOCK_PASSTHROUGH", "value": literal(&tls.mock_passthrough.join(","))}));
+    }
+    if tls.mock_tcp == TcpPolicy::Refuse {
+        sidecar_env.push(json!({"name": "MIMIC_MOCK_TCP", "value": TcpPolicy::Refuse.as_str()}));
     }
     // Bounds the glibc allocator of the sidecar (spec §7.1, MCK-18).
     sidecar_env.push(json!({"name": "MALLOC_ARENA_MAX", "value": "2"}));
@@ -396,7 +416,7 @@ pub fn patch(
         }
     }
     let volumes = json!([
-        {"name": TRUST_VOLUME, "emptyDir": {"sizeLimit": "16Mi"}},
+        {"name": TRUST_VOLUME, "emptyDir": {"sizeLimit": format!("{TRUST_VOLUME_LIMIT_MIB}Mi")}},
         {"name": TOKEN_VOLUME, "projected": {"sources": [{"serviceAccountToken": {
             "audience": "mimic.platform.io", "expirationSeconds": 3600, "path": "token",
         }}]}},
@@ -892,6 +912,41 @@ mod tests {
     }
 
     #[test]
+    fn ha_03_the_unavailable_reason_is_the_annotation_value_and_no_selection_gives_it() {
+        use NamespaceMode::*;
+        assert_eq!(SkipReason::Unavailable.as_str(), "unavailable");
+        for reason in [
+            SkipReason::HostNetwork,
+            SkipReason::UnsupportedOwner,
+            SkipReason::PortConflict,
+            SkipReason::UidConflict,
+            SkipReason::NameConflict,
+        ] {
+            assert_ne!(reason.as_str(), "unavailable");
+        }
+        let mut host = pod();
+        spec(&mut host).host_network = Some(true);
+        let mut orphan = pod();
+        orphan.metadata.owner_references = None;
+        for p in [pod(), host, orphan, with_label(pod(), "enabled")] {
+            for ns in [Enabled, Selected, Absent] {
+                for workload in [false, true] {
+                    assert!(
+                        !matches!(
+                            run(&p, ns, workload),
+                            Decision::Skip {
+                                reason: SkipReason::Unavailable,
+                                ..
+                            }
+                        ),
+                        "{ns:?} {workload}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn inj_02_host_network() {
         let mut p = pod();
         spec(&mut p).host_network = Some(true);
@@ -981,6 +1036,11 @@ mod tests {
                 "limits": {"memory": "128Mi"}
             }))
             .unwrap(),
+            init_resources: serde_json::from_value(json!({
+                "requests": {"cpu": "10m", "memory": "16Mi"},
+                "limits": {"cpu": "100m", "memory": "32Mi"}
+            }))
+            .unwrap(),
             sidecar_log: "debug".into(),
             controller_url: "https://mimic.mimic-system.svc:8444".into(),
             load_enabled: false,
@@ -998,6 +1058,7 @@ mod tests {
             mode: "discovery".into(),
             latency_factor: "1".into(),
             mock_passthrough: Vec::new(),
+            mock_tcp: TcpPolicy::Relay,
         }
     }
 
@@ -1312,6 +1373,30 @@ mod tests {
     }
 
     #[test]
+    fn inj_24_init_container_resources_come_from_the_configuration() {
+        let doc = apply(&pod());
+        assert_eq!(
+            doc["spec"]["initContainers"][0]["resources"],
+            json!({
+                "requests": {"cpu": "10m", "memory": "16Mi"},
+                "limits": {"cpu": "100m", "memory": "32Mi"}
+            })
+        );
+        // The sidecar keeps its own value.
+        assert_eq!(
+            doc["spec"]["initContainers"][1]["resources"],
+            json!({"requests": {"cpu": "50m", "memory": "64Mi"}, "limits": {"memory": "128Mi"}})
+        );
+        let cfg = InjectConfig {
+            init_resources: ResourceRequirements::default(),
+            ..cfg()
+        };
+        let ops = patch(&pod(), "shop-api", &cfg, &wiring()).unwrap();
+        let doc = serde_json::to_value(&ops).unwrap();
+        assert_eq!(doc[0]["value"][0]["resources"], json!({}));
+    }
+
+    #[test]
     fn mon_03_the_sidecar_declares_the_named_admin_port() {
         let a = apply(&pod());
         assert_eq!(
@@ -1601,12 +1686,30 @@ mod tests {
     const JAVA: &str = "-Djavax.net.ssl.trustStore=/etc/mimic/tls/truststore.p12 -Djavax.net.ssl.trustStoreType=PKCS12 -Djavax.net.ssl.trustStorePassword=mimic";
 
     #[test]
+    fn snp_04_a_cap_of_half_the_trust_volume_or_more_is_refused() {
+        let limit = TRUST_VOLUME_LIMIT_MIB as usize * 1024 * 1024;
+        assert!(egress_cap_fits(4 * 1024 * 1024, limit));
+        assert!(egress_cap_fits(limit / 2 - 1, limit));
+        assert!(!egress_cap_fits(limit / 2, limit));
+        assert!(!egress_cap_fits(1024 * 1024 * 1024, limit));
+    }
+
+    #[test]
+    fn snp_04_the_patch_gives_the_trust_volume_its_limit_constant() {
+        let doc = apply(&pod());
+        assert_eq!(
+            doc["spec"]["volumes"][0]["emptyDir"]["sizeLimit"],
+            json!(format!("{TRUST_VOLUME_LIMIT_MIB}Mi"))
+        );
+    }
+
+    #[test]
     fn tls_11_volumes() {
         let doc = apply(&pod());
         assert_eq!(
             doc["spec"]["volumes"],
             json!([
-                {"name": "mimic-trust", "emptyDir": {"sizeLimit": "16Mi"}},
+                {"name": "mimic-trust", "emptyDir": {"sizeLimit": "32Mi"}},
                 {"name": "mimic-token", "projected": {"sources": [{"serviceAccountToken": {
                     "audience": "mimic.platform.io", "expirationSeconds": 3600, "path": "token"
                 }}]}}
@@ -1718,6 +1821,23 @@ mod tests {
             "*.corp.example,db.example.com"
         );
         // Byte-identical for the same input (INJ-03).
+        assert_eq!(apply_with(&pod(), &tls), apply_with(&pod(), &tls));
+    }
+
+    #[test]
+    fn mtc_01_the_patch_sets_mimic_mock_tcp_for_refuse_only() {
+        let env = |tls: &TlsWiring| {
+            let doc = apply_with(&pod(), tls);
+            env_of(&doc["spec"]["initContainers"][1])
+        };
+        let mut tls = wiring();
+        tls.mode = "mock".into();
+        assert!(!env(&tls).contains_key("MIMIC_MOCK_TCP"));
+        tls.mock_tcp = TcpPolicy::Refuse;
+        assert_eq!(env(&tls)["MIMIC_MOCK_TCP"]["value"], "refuse");
+        // The policy goes with the pod whatever its mode: a later switch to mock uses it.
+        tls.mode = "discovery".into();
+        assert_eq!(env(&tls)["MIMIC_MOCK_TCP"]["value"], "refuse");
         assert_eq!(apply_with(&pod(), &tls), apply_with(&pod(), &tls));
     }
 
@@ -2004,5 +2124,48 @@ mod tests {
             ..Default::default()
         }]);
         assert_eq!(run(&p, NamespaceMode::Enabled, false), injected());
+    }
+
+    #[test]
+    fn tls_11_volume_mount_name_conflict() {
+        use k8s_openapi::api::core::v1::VolumeMount;
+        for mount_name in ["mimic-trust", "mimic-token"] {
+            // App container volumeMount reusing a mimic volume name (even with no volume entry).
+            let mut app = pod();
+            spec(&mut app).containers[0].volume_mounts = Some(vec![VolumeMount {
+                name: mount_name.into(),
+                mount_path: "/data".into(),
+                ..Default::default()
+            }]);
+            assert_eq!(
+                run(&app, NamespaceMode::Enabled, false),
+                skip(SkipReason::NameConflict),
+                "app container mount {mount_name}"
+            );
+
+            // Init container volumeMount reusing a mimic volume name.
+            let mut init = pod();
+            let mut migrate = container("migrate", "busybox");
+            migrate.volume_mounts = Some(vec![VolumeMount {
+                name: mount_name.into(),
+                mount_path: "/data".into(),
+                ..Default::default()
+            }]);
+            spec(&mut init).init_containers = Some(vec![migrate]);
+            assert_eq!(
+                run(&init, NamespaceMode::Enabled, false),
+                skip(SkipReason::NameConflict),
+                "init container mount {mount_name}"
+            );
+        }
+
+        // Unrelated volumeMount name still injects.
+        let mut ok = pod();
+        spec(&mut ok).containers[0].volume_mounts = Some(vec![VolumeMount {
+            name: "mimic-other".into(),
+            mount_path: "/data".into(),
+            ..Default::default()
+        }]);
+        assert_eq!(run(&ok, NamespaceMode::Enabled, false), injected());
     }
 }

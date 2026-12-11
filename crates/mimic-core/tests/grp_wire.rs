@@ -430,3 +430,84 @@ fn grp_08_from_json_bounds_depth_and_size() {
     let message = Message::from_json(&too_big).expect("reads");
     assert_eq!(message.encode(), Err(WireError::TooLarge));
 }
+
+/// The GRP-10 fixed point: what a payload decodes to, read back from its JSON and encoded,
+/// decodes and re-encodes to the same bytes.
+fn assert_fixed_point(bytes: &[u8]) {
+    let message = Message::decode(bytes).expect("decodes");
+    let read = Message::from_json(&message.to_json()).expect("reads");
+    let encoded = read.encode().expect("encodes");
+    let again = Message::decode(&encoded).expect("decodes again");
+    // `assert!`: the trees hold thousands of fields.
+    assert!(again == read);
+    assert!(again.encode().expect("encodes again") == encoded);
+}
+
+#[test]
+fn grp_10_the_field_budget_does_not_depend_on_the_wire_order() {
+    // Field 2 comes first on the wire and fills the budget; field 1 (an overlong varint, so not
+    // its canonical encoding) does not fit. The JSON puts field 1 first.
+    let fills = len(2, &var(1, 1).repeat(MAX_FIELDS - 2));
+    let overlong = len(1, &[0x08, 0x81, 0x00]);
+    assert_fixed_point(&[fills, overlong].concat());
+}
+
+#[test]
+fn grp_10_the_fuzz_input_of_682_is_a_fixed_point() {
+    assert_fixed_point(include_bytes!("../../../fuzz/seeds/grpc/budget_order"));
+}
+
+#[test]
+fn grp_10_decoded_fields_keep_their_wire_order() {
+    // Nested payloads take the budget in field-number order; the fields stay in wire order.
+    let bytes = [len(3, &var(1, 1)), var(2, 1), len(1, b"x"), var(2, 2)].concat();
+    let fields = Message::decode(&bytes).expect("decodes").fields;
+    let read: Vec<(u32, Value)> = fields.into_iter().map(|f| (f.number, f.value)).collect();
+    let inner = Message {
+        fields: vec![Field {
+            number: 1,
+            value: Value::Varint(1),
+        }],
+    };
+    assert_eq!(
+        read,
+        [
+            (3, Value::Message(inner)),
+            (2, Value::Varint(1)),
+            (1, Value::Str("x".into())),
+            (2, Value::Varint(2)),
+        ]
+    );
+}
+
+#[test]
+fn grp_10_the_budget_goes_to_repeated_payloads_in_wire_order() {
+    // 4094 direct fields leave a budget of 2: the first field 1 takes it, the second does not fit.
+    let pair = [var(1, 0), var(1, 0)].concat();
+    let bytes = [
+        var(2, 0).repeat(MAX_FIELDS - 4),
+        len(1, &pair),
+        len(1, &pair),
+    ]
+    .concat();
+    let values: Vec<Value> = Message::decode(&bytes)
+        .expect("decodes")
+        .fields
+        .into_iter()
+        .filter(|f| f.number == 1)
+        .map(|f| f.value)
+        .collect();
+    let message = Message {
+        fields: vec![
+            Field {
+                number: 1,
+                value: Value::Varint(0),
+            };
+            2
+        ],
+    };
+    assert_eq!(
+        values,
+        [Value::Message(message), Value::Str("\u{8}\0\u{8}\0".into())]
+    );
+}

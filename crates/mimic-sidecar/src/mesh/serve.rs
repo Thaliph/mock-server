@@ -891,7 +891,7 @@ impl Serving {
             if !drawn.has_endpoints() {
                 return Ok(self.no_endpoint(tracker, route, backend, began));
             }
-            router.metrics.fault(backend, "delay");
+            router.metrics.fault(&drawn.service, backend, "delay");
             tracker.backend(backend);
             tracker.fault(fault::Kind::Delay { ms });
             if let Err(kind) = self.delay(ms, bounds).await {
@@ -1170,7 +1170,10 @@ impl Serving {
     ) -> Response<MeshBody> {
         // The view holds statuses 200 to 599 only.
         let status = StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
-        self.mesh.router().metrics.fault(&backend.label, "abort");
+        self.mesh
+            .router()
+            .metrics
+            .fault(&backend.service, &backend.label, "abort");
         tracker.backend(&backend.label);
         tracker.fault(fault::Kind::Abort {
             status: status.as_u16(),
@@ -1366,6 +1369,7 @@ impl Serving {
             router.metrics.mirrored(label, result);
         }
         Some(MirrorGate {
+            mesh: self.mesh.clone(),
             open: Some(open),
             sent: sent.clone(),
             bodiless,
@@ -1527,6 +1531,7 @@ impl CopyHead {
 /// ended without one (spec §7.9 "Mirrors", "Start"): dropping it, when the call ends or its
 /// future is dropped (the client left), opens it as well.
 struct MirrorGate {
+    mesh: MeshState,
     open: Option<watch::Sender<()>>,
     /// Set when it opens before the deadline and a copy without a body, or one that already has
     /// its body, is then sent (or fails).
@@ -1539,11 +1544,22 @@ struct MirrorGate {
 impl Drop for MirrorGate {
     fn drop(&mut self) {
         let ready = self.bodiless || self.body.as_ref().is_some_and(Whole::given);
-        if ready && Instant::now() < self.deadline {
-            self.sent.store(true, Ordering::SeqCst);
-        }
+        claim(&self.sent, &self.mesh, ready, self.deadline);
         self.open.take();
     }
+}
+
+/// The one place that sets `sent`, for the gate and the copy: a copy that is `ready` and is before
+/// its deadline is claimed as sent, and none is claimed after `SIGTERM`. Returns `false` once the
+/// mesh stops: no copy starts then.
+fn claim(sent: &AtomicBool, mesh: &MeshState, ready: bool, deadline: Instant) -> bool {
+    if mesh.stopping() {
+        return false;
+    }
+    if ready && Instant::now() < deadline {
+        sent.store(true, Ordering::SeqCst);
+    }
+    true
 }
 
 /// A copy of a request on its way to a pod of a mirror (spec §7.9 "Mirrors"): one try, in its
@@ -1595,11 +1611,8 @@ impl Copy {
             }
             return;
         }
-        if held.is_some() && Instant::now() < self.deadline {
-            self.sent.store(true, Ordering::SeqCst);
-        }
         // No copy starts after `SIGTERM`; those in flight are dropped with the process.
-        if self.mesh.stopping() {
+        if !claim(&self.sent, &self.mesh, held.is_some(), self.deadline) {
             return;
         }
         let result = self.attempt(held.as_ref()).await;
@@ -1845,7 +1858,53 @@ fn head_end(buf: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use super::{Arc, AtomicBool, Duration, Instant, MeshState, MirrorGate, Ordering};
     use super::{REFUSED, Reason};
+
+    fn gate(mesh: &MeshState, sent: &Arc<AtomicBool>) -> MirrorGate {
+        MirrorGate {
+            mesh: mesh.clone(),
+            open: None,
+            sent: sent.clone(),
+            bodiless: true,
+            body: None,
+            deadline: Instant::now() + Duration::from_secs(10),
+        }
+    }
+
+    // The shutdown race itself (`SIGTERM` between the check and the store) cannot be timed
+    // without a sleep: this checks the guard, the state at the moment the gate opens.
+    #[test]
+    fn rte_84_a_gate_that_opens_while_the_mesh_stops_does_not_claim_a_copy_as_sent() {
+        let mesh = MeshState::default();
+        let sent = Arc::new(AtomicBool::new(false));
+        drop(gate(&mesh, &sent));
+        assert!(sent.load(Ordering::SeqCst), "a copy that is sure to go");
+        mesh.stop();
+        let sent = Arc::new(AtomicBool::new(false));
+        drop(gate(&mesh, &sent));
+        assert!(!sent.load(Ordering::SeqCst), "no copy starts after SIGTERM");
+    }
+
+    #[test]
+    fn rte_84_claim_is_made_only_when_ready_before_the_deadline_and_not_stopped() {
+        let mesh = MeshState::default();
+        let ahead = Instant::now() + Duration::from_secs(10);
+        let claimed = |mesh: &MeshState, ready: bool, deadline: Instant| {
+            let sent = AtomicBool::new(false);
+            let go = super::claim(&sent, mesh, ready, deadline);
+            (go, sent.load(Ordering::SeqCst))
+        };
+        assert_eq!(claimed(&mesh, true, ahead), (true, true), "ready copy");
+        assert_eq!(claimed(&mesh, false, ahead), (true, false), "no body yet");
+        assert_eq!(
+            claimed(&mesh, true, Instant::now()),
+            (true, false),
+            "at deadline"
+        );
+        mesh.stop();
+        assert_eq!(claimed(&mesh, true, ahead), (false, false), "after SIGTERM");
+    }
 
     #[test]
     fn adm_51_the_refused_head_answer_carries_the_invalid_request_reason() {

@@ -507,7 +507,7 @@ impl Tracker {
             .headers
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.starts_with("application/grpc"));
+            .is_some_and(mimic_core::grpc::record::is_grpc_content_type);
         let mut tee = self.capture.as_ref().map(|c| {
             let tee = Tee::new(c, false);
             if grpc { tee.timed() } else { tee }
@@ -602,6 +602,7 @@ impl Tracker {
             bytes_out,
             mock: None,
             mock_miss: None,
+            mock_set: None,
             load_run: self.load_run.take(),
             backend: self.backend.take().map(|b| b.to_string()),
             upstream: self.upstream,
@@ -749,6 +750,7 @@ pub(crate) fn rejected(ctx: &Ctx) {
         bytes_out: 0,
         mock: None,
         mock_miss: None,
+        mock_set: None,
         load_run: None,
         backend: None,
         upstream: None,
@@ -794,6 +796,7 @@ pub(crate) fn refused(ctx: &Ctx, request: Option<&RequestHead>) {
         bytes_out: 0,
         mock: None,
         mock_miss: None,
+        mock_set: None,
         load_run: None,
         backend: None,
         upstream: None,
@@ -865,6 +868,7 @@ pub(crate) fn admission_refused(
         bytes_out: 0,
         mock: None,
         mock_miss: None,
+        mock_set: None,
         load_run: None,
         backend: None,
         upstream: None,
@@ -1223,6 +1227,7 @@ impl Http1Tracker {
             bytes_out: open.bytes_out,
             mock: None,
             mock_miss: None,
+            mock_set: None,
             load_run: open.load_run.take(),
             backend: None,
             upstream: None,

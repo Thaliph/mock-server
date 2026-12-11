@@ -331,7 +331,11 @@ fn hello(snapshot: &Snapshot) -> Vec<u8> {
         body: None,
     };
     let hit = index
-        .lookup(&Redactor::default(), &request)
+        .lookup(
+            &Redactor::default(),
+            &request,
+            mimic_core::mock::MatchPolicy::Lenient,
+        )
         .expect("an answer");
     hit.response("POST").body().to_vec()
 }
@@ -376,6 +380,7 @@ impl Rig {
             max_bytes,
             timeout,
             target: Some(target(&api, &token)),
+            state_file: Default::default(),
         };
         let snapshot = Snapshot::default();
         let egress_metrics = EgressMetrics::default();
@@ -764,6 +769,7 @@ async fn pul_15_without_a_target_the_puller_is_not_built() {
         max_bytes: 4 << 20,
         timeout: Duration::from_secs(1),
         target: None,
+        state_file: Default::default(),
     };
     let puller = Puller::new(config, EgressMetrics::default(), Snapshot::default()).unwrap();
     assert!(puller.is_none());
@@ -870,7 +876,8 @@ async fn pul_14_a_one_gib_body_is_read_up_to_the_cap_only() {
 
 #[test]
 fn pul_17_defaults_are_60s_and_4mi() {
-    let config = EgressConfig::from_env(&env(&[])).unwrap();
+    let empty = std::path::Path::new("");
+    let config = EgressConfig::from_env(&env(&[]), empty).unwrap();
     assert_eq!(config.interval, Duration::from_secs(60));
     assert_eq!(config.max_bytes, 4 << 20);
     assert_eq!(config.timeout, Duration::from_secs(30));
@@ -879,17 +886,24 @@ fn pul_17_defaults_are_60s_and_4mi() {
 
 #[test]
 fn pul_17_values_are_read_and_bounded() {
-    let config = EgressConfig::from_env(&env(&[
-        ("MIMIC_EGRESS_PULL_INTERVAL", "1s"),
-        ("MIMIC_EGRESS_MAX_BYTES", "64Ki"),
-    ]))
+    let empty = std::path::Path::new("");
+    let config = EgressConfig::from_env(
+        &env(&[
+            ("MIMIC_EGRESS_PULL_INTERVAL", "1s"),
+            ("MIMIC_EGRESS_MAX_BYTES", "64Ki"),
+        ]),
+        empty,
+    )
     .unwrap();
     assert_eq!(config.interval, Duration::from_secs(1));
     assert_eq!(config.max_bytes, 64 * 1024);
-    let config = EgressConfig::from_env(&env(&[
-        ("MIMIC_EGRESS_PULL_INTERVAL", "1h"),
-        ("MIMIC_EGRESS_MAX_BYTES", "1024Mi"),
-    ]))
+    let config = EgressConfig::from_env(
+        &env(&[
+            ("MIMIC_EGRESS_PULL_INTERVAL", "1h"),
+            ("MIMIC_EGRESS_MAX_BYTES", "1024Mi"),
+        ]),
+        empty,
+    )
     .unwrap();
     assert_eq!(config.interval, Duration::from_secs(3600));
     assert_eq!(config.max_bytes, 1 << 30);
@@ -902,7 +916,7 @@ fn pul_17_values_are_read_and_bounded() {
         ("MIMIC_EGRESS_MAX_BYTES", "1025Mi"),
         ("MIMIC_EGRESS_MAX_BYTES", "abc"),
     ] {
-        let e = EgressConfig::from_env(&env(&[(var, value)])).unwrap_err();
+        let e = EgressConfig::from_env(&env(&[(var, value)]), empty).unwrap_err();
         assert!(e.to_string().contains(var), "{var}={value}: {e}");
     }
 }
@@ -929,10 +943,12 @@ fn pul_17_the_binary_exits_2_on_an_invalid_value() {
 
 #[test]
 fn pul_17_gi_is_a_size_unit_and_1gi_is_the_maximum() {
-    let config = EgressConfig::from_env(&env(&[("MIMIC_EGRESS_MAX_BYTES", "1Gi")])).unwrap();
+    let empty = std::path::Path::new("");
+    let config = EgressConfig::from_env(&env(&[("MIMIC_EGRESS_MAX_BYTES", "1Gi")]), empty).unwrap();
     assert_eq!(config.max_bytes, 1 << 30);
     for value in ["2Gi", "0Gi", "Gi", "1.5Gi"] {
-        let e = EgressConfig::from_env(&env(&[("MIMIC_EGRESS_MAX_BYTES", value)])).unwrap_err();
+        let e =
+            EgressConfig::from_env(&env(&[("MIMIC_EGRESS_MAX_BYTES", value)]), empty).unwrap_err();
         assert!(
             e.to_string().contains("MIMIC_EGRESS_MAX_BYTES"),
             "{value}: {e}"
@@ -1323,7 +1339,11 @@ async fn plh_07_an_f12_set_is_upgraded_by_the_pull_and_the_mock_answers_placehol
             body: None,
         };
         let hit = index
-            .lookup(&Redactor::default(), &request)
+            .lookup(
+                &Redactor::default(),
+                &request,
+                mimic_core::mock::MatchPolicy::Lenient,
+            )
             .map_err(|_| "a miss")
             .unwrap();
         (hit.tier, hit.response(method))

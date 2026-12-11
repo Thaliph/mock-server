@@ -9,6 +9,18 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Upgrade notes
 
+- **The controller exits `2` when `MIMIC_STORE_TTL` is less than 3 times `MIMIC_STATUS_INTERVAL` (#611).**
+  A pinned mock asset stays in Valkey only while a status pass moves its expiry again. The check keeps
+  a margin of three passes. The defaults (`30d` and `30s`) are far inside the limit, and the chart does not
+  set `MIMIC_STORE_TTL`. If you set a custom `MIMIC_STORE_TTL`, check it against `MIMIC_STATUS_INTERVAL`
+  before you upgrade.
+
+- **Match policy `strict` is the new default (#607).** `spec.mock.match` defaults to `strict`. Existing
+  `MimicWorkload` objects without `spec.mock.match` become `strict` at upgrade, so unrecorded request
+  shapes or IDs in `mock` return `599` (`no_match`) instead of `endpoint` or `fallback`. To keep
+  the old behaviour, set `spec.mock.match: lenient` on the `MimicWorkload`. A running pod keeps its
+  old sidecar, which applies `lenient`, until the pod is recreated.
+
 - **Mode `none` is the new default (#439).** A Deployment injected by label with no `MimicWorkload` is now in
   `none`: proxied, nothing recorded, no report shipped, outbound TLS passed through. It was in `discovery`. To
   record it, create a `MimicWorkload` with `spec.mode: discovery`; pods follow within one egress pull interval,
@@ -20,6 +32,48 @@ All notable changes to mimic are documented in this file. The format follows
   explicitly in your manifests.
 
 ### Features
+
+- **Passthrough connections in mode `mock` go through the mesh (#549).** A connection to a
+  `spec.mock.passthrough` destination that is in the mesh view now gets the mesh policies in `mock`, as in
+  `discovery`: routes, retries, mirrors, the breaker, outlier detection and faults. Cleartext HTTP/1 and `h2c`
+  (PR #720), intercepted TLS, TLS passed through and opaque TCP (PR #729) all take this path. The SNI decides
+  once per connection. A load test in `mock` now also reaches route backends and mirror Services of a
+  passthrough destination, and retries add requests. A connection that is silent for 1 s and a connection to an
+  opaque port keep the byte relay. No new variable, metric or log field.
+- **Resources for the injected `mimic-init` (#477).** The chart value `inject.initResources` (default requests
+  `10m` / `16Mi`, limits `100m` / `32Mi`, also set in `values-production.yaml`) reaches the webhook as
+  `MIMIC_INJECT_INIT_RESOURCES`, and the webhook sets it on `mimic-init`. Namespaces with a LimitRange or a
+  ResourceQuota that needs requests and limits now admit injected pods. A value that is not JSON for `resources`
+  makes the controller exit `2`, as for `MIMIC_INJECT_SIDECAR_RESOURCES`.
+- Opaque TCP policy in `mock` (#608): added `spec.mock.tcp` (`relay` default, or `refuse` to close
+  opaque TCP without connecting) and sidecar startup `MIMIC_MOCK_TCP`; added
+  `mimic_mock_relayed_total{port}`, `Mimic-Relayed`, and `status.mode.relayed` /
+  `status.mode.relayedTruncated`; opaque traffic to a `spec.mock.passthrough` IP entry now counts as
+  `passthrough` instead of `tunnel`.
+- `MimicWorkload` `ModeApplied` condition (#606): added `status.observedGeneration`,
+  `status.mode.readyReplicas`, condition `ModeApplied` (`PodsFollowing`, `PodsNotFollowing`,
+  `PodsWithoutSidecar`, `NoPulls`), printer column `Applied`, and
+  `mimic_status_deployment_reads_total{result}`.
+
+- Autoscaling on the admission contract (#455, M5), with KEDA's Prometheus scaler on `mimic_admission_utilization`.
+  Mimic installs neither KEDA nor a `ScaledObject` and its controller gains no RBAC: reviewed examples ship in
+  `deploy/autoscaling/`, outside the chart. `keda-values.yaml` installs the chart `keda` 2.21.1, pinned by the
+  SHA-256 of its archive and its three images by digest, with Secrets read in KEDA's namespace only, no `*/*` or
+  `*/scale` rule, no aggregation to the default roles, and KEDA's NetworkPolicies plus egress to the API server on
+  TCP 443 and 6443. `scaledobject.yaml` scales `shop/cart` on
+  `sum(mimic_admission_utilization{job="mimic-sidecar",namespace="shop",deployment="cart"})` with `threshold: "0.7"`
+  and `AverageValue` (70 % of the contract per pod), `minReplicaCount: 1`, `maxReplicaCount` set, no `fallback`, and
+  `ignoreNullValues: "false"`, so that without a contract the HPA reports `FailedGetExternalMetric` and holds its
+  replicas. It reads the bundled Prometheus; `scaledobject-external.yaml` reads an external one through a
+  `ClusterTriggerAuthentication` whose token and CA are in a Secret of KEDA's namespace. New chart value
+  `monitoring.prometheus.queryFrom`: NetworkPolicy peers admitted to port 9090 of the bundled Prometheus besides
+  Grafana, for the KEDA operator (each peer reads every series). `keda-auth-policy.yaml`, a
+  `ValidatingAdmissionPolicy` applied with the external variant, refuses a `ScaledObject` or `ScaledJob` whose
+  trigger uses that credential with another `serverAddress`, another type, `unsafeSsl` or a `FromEnv` key, so the
+  token reaches the configured address only. `keda-scaledobject-editor.yaml` is a ClusterRole granting `scaledobjects`
+  only, to bind per namespace. The bundled Prometheus bounds each query: `--query.timeout=15s`,
+  `--query.max-samples=5000000` and `--query.max-concurrency=4`. KEDA 2.21 needs Kubernetes 1.34 or later. No new
+  `MIMIC_*` variable, metric or Rust code. See Autoscaling on the admission contract in the wiki page Monitoring.
 
 - The mimic Gateway: GatewayClass `mimic` and the Gateway reconciler (#456, M6, off by default). With
   `gateway.enabled`, the chart creates the GatewayClass `mimic` (`controllerName: mimic.platform.io/gateway-controller`).
@@ -239,6 +293,7 @@ All notable changes to mimic are documented in this file. The format follows
 
 - Every TCP socket of the sidecar (accepted, connected to the destination, pass-through) and of the controller's listeners and Valkey connections sets `TCP_NODELAY`: HTTP/2 through the sidecar no longer pays a ~40 ms Nagle and delayed-ACK stall per request (#480).
 - The read-only YAML of the resource view escapes U+0085, U+2028 and U+2029 in strings and keys (YAML 1.1 line breaks); the UI router serves the resource view only under `/ui/workloads/<ns>/<dep>/resources/` and the document page only under `/openapi/` (#474).
+- gRPC mock replay edges (#489): a replayed answer no longer holds the recorded `grpc-encoding` and `grpc-accept-encoding` (its frame is never compressed); `application/grpc` and `application/grpc+proto` match as one media type; a recorded trailer that no transport can send is dropped, `grpc-status` stays a valid number (else the status of the response header, else `0`), and the sidecar writes one WARN `mock trailer invalid` (names only) when it installs the snapshot; the sidecar records a gRPC response whose `content-type` is not lower case (`Application/GRPC`) as a stream. The 300 s cap of a replayed stream counts from its head, not from the request (documented, no change of behaviour).
 
 ### Documentation
 

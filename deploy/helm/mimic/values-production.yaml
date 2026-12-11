@@ -19,6 +19,10 @@ inject:
   sidecarResources:
     requests: {cpu: 50m, memory: 64Mi}
     limits: {cpu: "1", memory: 128Mi}
+  # Resources of the injected mimic-init: requests and limits on every container of the pod (CHT-03).
+  initResources:
+    requests: {cpu: 10m, memory: 16Mi}
+    limits: {cpu: 100m, memory: 32Mi}
   sidecarLogLevel: info
 
 controller:
@@ -50,8 +54,11 @@ controller:
   # stays Pending. Keep it below system-cluster-critical: the controller is important, not a node component.
   priorityClassName: mimic-critical
 
-# Valkey: the store of every report. One replica (a StatefulSet), so no spread.
+# Valkey: the store of every report. Three pods with a Sentinel each (spec §7.3, HA-13): a primary and two replicas. The
+# pods spread over nodes by a preferred anti-affinity, and the PodDisruptionBudget keeps two of them during a drain.
 valkey:
+  ha:
+    enabled: true
   persistence:
     enabled: true
     # AOF rewrites need about twice the data (spec §7.3).
@@ -74,8 +81,9 @@ networkPolicy:
   enabled: true
   # PLACEHOLDER: the source of the admission webhook calls, the API server. Replace the CIDR with the address range
   # the API server calls from (the control plane nodes on most clusters; check your provider). Until it is replaced,
-  # the documentation range below admits no real source and pod creation in injected namespaces is refused (the
-  # webhook fails closed): an unedited copy fails loudly instead of admitting every source.
+  # the documentation range below admits no real source. The webhook fails open (failurePolicy Ignore): the API
+  # server then admits every pod in scope WITHOUT a sidecar, and pod creation does not fail. An unedited copy is
+  # silent: check that new pods carry the annotation mimic.platform.io/injected.
   webhookFrom:
     - ipBlock:
         cidr: 192.0.2.0/24
@@ -101,3 +109,8 @@ monitoring:
 # Load tests stay off: they add a CRD and admission policies that a production cluster does not need unless it runs them.
 loadTest:
   enabled: false
+
+# Mock asset import stays off (#709, spec §10.2): production exports assets, a dev environment imports them.
+assets:
+  import:
+    enabled: false

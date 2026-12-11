@@ -57,8 +57,14 @@ spec:
               value: {{ .Values.controller.logLevel | quote }}
             - name: MIMIC_ADMIN_ADDR
               value: "0.0.0.0:8081"
+            {{- if .Values.valkey.ha.enabled }}
+            # The Sentinels name the primary (spec §7.3, HA-13): the host names that they announce are these.
+            - name: MIMIC_VALKEY_SENTINELS
+              value: {{ include "mimic.valkeySentinels" . | quote }}
+            {{- else }}
             - name: MIMIC_VALKEY_URL
               value: "redis://{{ .Release.Name }}-valkey:6379"
+            {{- end }}
             - name: MIMIC_VALKEY_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -87,6 +93,10 @@ spec:
               value: {{ .Values.controller.status.interval | quote }}
             - name: MIMIC_STATUS_POD_WINDOW
               value: {{ .Values.controller.status.podWindow | quote }}
+            {{- with .Values.environment }}
+            - name: MIMIC_ENVIRONMENT
+              value: {{ . | quote }}
+            {{- end }}
             # The mesh view (spec §7.2, §10.2); off: no view is served (404) and nothing is watched.
             - name: MIMIC_MESH
               value: {{ ternary "on" "off" .Values.mesh.enabled | quote }}
@@ -119,12 +129,17 @@ spec:
             - name: MIMIC_LOAD_NETWORK_POLICY
               value: {{ include "mimic.loadNetworkPolicy" . | quote }}
             {{- end }}
+            # Import of mock asset files (spec §7.5, §10.2), for deployments whose MimicWorkloads set spec.mock.assetImport.
+            - name: MIMIC_ASSET_IMPORT
+              value: {{ .Values.assets.import.enabled | quote }}
             - name: MIMIC_INJECT_SIDECAR_IMAGE
               value: {{ include "mimic.image" . | quote }}
             - name: MIMIC_INJECT_INIT_IMAGE
               value: {{ include "mimic.initImage" . | quote }}
             - name: MIMIC_INJECT_SIDECAR_RESOURCES
               value: {{ toJson .Values.inject.sidecarResources | quote }}
+            - name: MIMIC_INJECT_INIT_RESOURCES
+              value: {{ toJson .Values.inject.initResources | quote }}
             - name: MIMIC_INJECT_SIDECAR_LOG
               value: {{ .Values.inject.sidecarLogLevel | quote }}
             {{- if .Values.gateway.enabled }}

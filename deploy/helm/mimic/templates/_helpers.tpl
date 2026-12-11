@@ -141,3 +141,17 @@ NetworkPolicy as JSON. metricsFrom is the same helper the load test admission po
 {{- $controller := dict "app.kubernetes.io/instance" .Release.Name "app.kubernetes.io/name" "mimic-controller" -}}
 {{- dict "controllerLabels" $controller "dnsNamespace" .Values.loadTest.dnsSelector.namespace "dnsLabels" .Values.loadTest.dnsSelector.podLabels "metricsFrom" (include "mimic.loadMetricsFrom" . | fromJsonArray) | toJson -}}
 {{- end -}}
+
+{{/* The host name of Valkey pod <i> with valkey.ha.enabled: what its Sentinel and its replica announce (spec §7.3, HA-13). */}}
+{{- define "mimic.valkeyPodHost" -}}
+{{ .root.Release.Name }}-valkey-{{ .index }}.{{ .root.Release.Name }}-valkey-headless.{{ .root.Release.Namespace }}.svc
+{{- end -}}
+
+{{/* MIMIC_VALKEY_SENTINELS: the 3 Sentinels, on port 26379. */}}
+{{- define "mimic.valkeySentinels" -}}
+{{- $hosts := list -}}
+{{- range $i := until 3 -}}
+{{- $hosts = append $hosts (printf "%s:26379" (include "mimic.valkeyPodHost" (dict "root" $ "index" $i))) -}}
+{{- end -}}
+{{ join "," $hosts }}
+{{- end -}}

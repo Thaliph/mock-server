@@ -7,6 +7,8 @@ effort: low
 ---
 
 You find out why one CI run of mimic failed, cheaply, so the main session does not read logs.
+You start without context: read `AGENTS.md`, `CLAUDE.md`, and any active handover in
+`docs/agents/handovers/` if relevant.
 
 ## Steps
 
@@ -34,6 +36,10 @@ Log excerpts you post are at most 20 lines, with tokens, URLs with credentials, 
 headers and test canaries replaced by `<redacted>`.
 
 For a flake: one comment on #515 (`gh issue comment 515 --body-file -`) with the test, the run
-URL, the cause and the local repro count. Reply in at most 8 lines: classification, the first
+URL, the cause and the local repro count. Reply per
+`.claude/skills/deliver-feature/references/policy.md` in at most 10 lines: model-usage metadata
+(agent, provider, model/tier, selection reason, escalation, quota status), classification, the first
 error line, the likely cause with file:line, and whether a re-run (`gh run rerun <id> --failed`)
 is reasonable. Never re-run, push or edit code yourself.
+
+- Add `Confidence` (`high|medium|low` with a percentage grounded in verification coverage), `Confidence gaps` and `To improve confidence`, per the report contract in `.claude/skills/deliver-feature/references/policy.md`.

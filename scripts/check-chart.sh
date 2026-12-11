@@ -5,6 +5,8 @@
 #   assertions on the rendered objects with yq. Exit 0 when all hold, 1 on the first failure.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=scripts/lib/render-checks.sh
+source scripts/lib/render-checks.sh
 
 chart=deploy/helm/mimic
 digest="sha256:$(printf '0%.0s' $(seq 64))"
@@ -25,6 +27,8 @@ lint default
 lint podMonitor --set metrics.podMonitor.enabled=true
 lint valkey.metrics --set valkey.metrics.enabled=true
 lint both --set metrics.podMonitor.enabled=true --set valkey.metrics.enabled=true
+lint valkey.ha --set valkey.ha.enabled=true
+lint valkey.ha.metrics --set valkey.ha.enabled=true --set valkey.metrics.enabled=true
 lint valkey.metrics.existingSecret --set valkey.metrics.enabled=true --set valkey.metrics.existingSecret=gitops-exporter
 lint loadTest.podMonitor --set loadTest.enabled=true --set image.digest="$digest" --set metrics.podMonitor.enabled=true
 # #379 (MON-14): the bundled monitoring lints strictly, alone and with the monitors and the load test.
@@ -55,6 +59,33 @@ if ! cmp -s <(nonblank "$tmp/default.yaml") <(nonblank deploy/helm/golden/defaul
   fail "mon_01: the default render differs from deploy/helm/golden/default.yaml"
 fi
 echo "mon_01: the default render is the golden file"
+
+# HA-01: each of the three webhooks fails open, with a 2 s timeout, in the default render and in the production overlay (checked
+# below). The other fields stay as INJ-12 says.
+ha_01() { # ha_01 <rendered file> <name>
+  local out
+  out=$(yq -r 'select(.kind == "MutatingWebhookConfiguration") | .webhooks[] | "\(.failurePolicy) \(.timeoutSeconds) \(.sideEffects) \(.reinvocationPolicy)"' "$1" | sed -n '/[A-Za-z]/p') \
+    || fail "ha_01: cannot read the webhooks of $2"
+  [[ $(sort -u <<<"$out") == "Ignore 2 None IfNeeded" && $(wc -l <<<"$out") == 3 ]] \
+    || fail "ha_01: the 3 webhooks of $2 are not failurePolicy Ignore, timeoutSeconds 2 (got: $(tr '\n' ';' <<<"$out"))"
+}
+ha_01 "$tmp/default.yaml" "the default render"
+
+# HA-06 (C): the NetworkPolicy keeps the shape of the webhook port: open to any source by default, narrowed to
+# networkPolicy.webhookFrom when it is set, and no other rule opens port 8443.
+webhook_rule() { # webhook_rule <rendered file>: the ingress rules of the controller NetworkPolicy that open port 8443, as JSON lines
+  yq -o=json -I=0 'select(.kind == "NetworkPolicy" and .metadata.name == "mimic-controller") | .spec.ingress[] | select(.ports[]?.port == 8443)' "$1" \
+    | sed -n '/^{/p'
+}
+rules=$(webhook_rule "$tmp/default.yaml")
+[[ $(wc -l <<<"$rules") == 1 && $(jq -r 'has("from")' <<<"$rules") == false ]] \
+  || fail "ha_06: in the default render the rule of port 8443 is not one rule without from: $rules"
+render --set-json 'networkPolicy.webhookFrom=[{"ipBlock":{"cidr":"192.0.2.0/24"}}]' > "$tmp/from.yaml"
+rules=$(webhook_rule "$tmp/from.yaml")
+[[ $(wc -l <<<"$rules") == 1 && $(jq -c '.from' <<<"$rules") == '[{"ipBlock":{"cidr":"192.0.2.0/24"}}]' ]] \
+  || fail "ha_06: with webhookFrom set, the rule of port 8443 is not one rule with exactly that from: $rules"
+echo "ha_06: the NetworkPolicy opens port 8443 to any source, or only to networkPolicy.webhookFrom"
+echo "ha_01: the 3 webhooks of the default render have failurePolicy Ignore and timeoutSeconds 2"
 
 # MON-01, exporter and PodMonitor on: the rendered objects of §10.7.
 render --set valkey.metrics.enabled=true --set metrics.podMonitor.enabled=true > "$tmp/on.yaml"
@@ -397,8 +428,8 @@ ctr=$(yq '.spec.template.spec.containers[0]' <<<"$prom_dep")
 pod_sc=$(yq '.spec.template.spec.securityContext' <<<"$prom_dep")
 [[ $(yq -r '.spec.replicas' <<<"$prom_dep") == 1 ]] || fail "mon_16: the Deployment has not 1 replica"
 [[ $(yq -r '.spec.strategy.type' <<<"$prom_dep") == Recreate ]] || fail "mon_16: the strategy is not Recreate"
-[[ $(yq -r '.image' <<<"$ctr") == quay.io/prometheus/prometheus:v3.15.1@sha256:* ]] || fail "mon_16: the image is not the pinned Prometheus"
-[[ $(yq -r '.args | join(" ")' <<<"$ctr") == "--config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus --storage.tsdb.retention.time=24h --storage.tsdb.retention.size=800MB --web.listen-address=:9090 --log.format=json" ]] \
+[[ $(yq -r '.image' <<<"$ctr") == quay.io/prometheus/prometheus:v3.16.0@sha256:* ]] || fail "mon_16: the image is not the pinned Prometheus"
+[[ $(yq -r '.args | join(" ")' <<<"$ctr") == "--config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus --storage.tsdb.retention.time=24h --storage.tsdb.retention.size=800MB --web.listen-address=:9090 --log.format=json --query.timeout=15s --query.max-samples=5000000 --query.max-concurrency=4" ]] \
   || fail "mon_16: the Prometheus arguments are not those of §10.7: $(yq -r '.args | join(" ")' <<<"$ctr")"
 grep -qE 'enable-admin-api|enable-lifecycle|remote-write|otlp' <<<"$ctr" && fail "mon_16: an admin, lifecycle, remote-write or OTLP flag is set"
 cs() { yq -r 'select(.kind == "Deployment" and .metadata.name == "mimic-prometheus") | .spec.template.metadata.annotations["checksum/config"]' "$1"; }
@@ -528,8 +559,8 @@ gdep=$(yq 'select(.kind == "Deployment" and .metadata.name == "mimic-grafana")' 
 [[ $(yq -r '.spec.template.spec.automountServiceAccountToken' <<<"$gdep") == false ]] || fail "mon_19: the token is automounted"
 gctr=$(yq '.spec.template.spec.containers[] | select(.name == "grafana")' <<<"$gdep")
 dctr=$(yq '.spec.template.spec.containers[] | select(.name == "dashboards")' <<<"$gdep")
-[[ $(yq -r '.image' <<<"$gctr") == docker.io/grafana/grafana:13.2.4-distroless@sha256:* ]] || fail "mon_19: the grafana image is not the pinned one"
-[[ $(yq -r '.image' <<<"$dctr") == quay.io/kiwigrid/k8s-sidecar:2.14.1@sha256:* ]] || fail "mon_19: the sidecar image is not the pinned one"
+[[ $(yq -r '.image' <<<"$gctr") == docker.io/grafana/grafana:13.3.1-distroless@sha256:* ]] || fail "mon_19: the grafana image is not the pinned one"
+[[ $(yq -r '.image' <<<"$dctr") == quay.io/kiwigrid/k8s-sidecar:2.14.3@sha256:* ]] || fail "mon_19: the sidecar image is not the pinned one"
 tmpvol=$(yq -r '.volumeMounts[] | select(.mountPath == "/tmp") | .name' <<<"$gctr")
 [[ -n $tmpvol && $(yq -r ".spec.template.spec.volumes[] | select(.name == \"$tmpvol\") | .emptyDir.medium" <<<"$gdep") == Memory ]] \
   || fail "mon_19: grafana has no memory emptyDir on /tmp (its backend plugins need it on the read-only root)"
@@ -663,6 +694,35 @@ render --set monitoring.grafana.enabled=true --set networkPolicy.enabled=false >
   || fail "mon_20: a monitoring NetworkPolicy is rendered with networkPolicy.enabled false"
 echo "mon_20: the Grafana NetworkPolicy admits 3000 from the release namespace, and Prometheus admits 9090 from Grafana only"
 
+# ADM-67: monitoring.prometheus.queryFrom adds one ingress rule, after the Grafana rule; empty changes nothing.
+qf=(--set 'monitoring.prometheus.queryFrom[0].namespaceSelector.matchLabels.kubernetes\.io/metadata\.name=keda'
+  --set 'monitoring.prometheus.queryFrom[0].podSelector.matchLabels.app=keda-operator'
+  --set 'monitoring.prometheus.queryFrom[1].ipBlock.cidr=10.30.0.0/16')
+pnp() { yq 'select(.kind == "NetworkPolicy" and .metadata.name == "mimic-prometheus")' "$1"; }
+render --set monitoring.prometheus.enabled=true "${qf[@]}" > "$tmp/qf-nog.yaml"
+render --set monitoring.prometheus.enabled=true --set monitoring.grafana.enabled=true "${qf[@]}" > "$tmp/qf-g.yaml"
+for f in qf-nog qf-g; do
+  np=$(pnp "$tmp/$f.yaml")
+  n=$([[ $f == qf-g ]] && echo 1 || echo 0)
+  [[ $(yq -r '.spec.ingress | length' <<<"$np") == $((n + 1)) ]] || fail "adm_67: $f: the ingress has not $((n + 1)) rule(s)"
+  [[ $(yq -o json -I0 ".spec.ingress[$n].ports" <<<"$np") == '[{"port":9090,"protocol":"TCP"}]' ]] || fail "adm_67: $f: the queryFrom rule is not TCP 9090"
+  [[ $(yq -o json -I0 ".spec.ingress[$n].from" <<<"$np") == '[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"keda"}},"podSelector":{"matchLabels":{"app":"keda-operator"}}},{"ipBlock":{"cidr":"10.30.0.0/16"}}]' ]] \
+    || fail "adm_67: $f: the queryFrom peers are not the two given, in order"
+  [[ $(yq -r '[.spec.egress[].ports[].port] | join(",")' <<<"$np") == "15100,8081,443,6443" ]] || fail "adm_67: $f: the egress changed"
+done
+[[ $(yq -r '.spec.ingress[0].from[0].podSelector.matchLabels["app.kubernetes.io/name"]' <<<"$(pnp "$tmp/qf-g.yaml")") == mimic-grafana ]] \
+  || fail "adm_67: the Grafana rule is not first"
+render --set monitoring.prometheus.enabled=true --set networkPolicy.enabled=false "${qf[@]}" > "$tmp/qf-off.yaml"
+render "${qf[@]}" > "$tmp/qf-noprom.yaml"
+[[ -z $(pnp "$tmp/qf-off.yaml") && -z $(pnp "$tmp/qf-noprom.yaml") ]] || fail "adm_67: the Prometheus policy is rendered with networkPolicy off or Prometheus off"
+render --set monitoring.prometheus.enabled=true --set monitoring.prometheus.queryFrom=null > "$tmp/qf-null.yaml"
+cmp -s <(pnp "$tmp/np-prom-novalkey.yaml") <(pnp "$tmp/qf-null.yaml") || fail "adm_67: an empty queryFrom changes the policy"
+for g in true false; do
+  helm lint --strict "$chart" --set monitoring.prometheus.enabled=true --set monitoring.grafana.enabled=$g "${qf[@]}" >/dev/null \
+    || fail "adm_67: helm lint --strict fails with grafana $g"
+done
+echo "adm_67: queryFrom adds one TCP 9090 ingress rule after Grafana's; empty, networkPolicy off and Prometheus off change nothing"
+
 # MON-20 (#379, datasourceEgress): the rules of datasourceEgress are appended only with datasourceUrl set.
 ext=(--set monitoring.grafana.enabled=true --set networkPolicy.enabled=true
   --set 'monitoring.grafana.datasourceEgress[0].to[0].ipBlock.cidr=10.20.0.0/16'
@@ -724,26 +784,18 @@ lint production -f "$overlay"
 
 helm template mimic "$chart" -n mimic-system --set valkey.existingSecret=golden -f "$overlay" > "$tmp/prod.yaml" \
   || fail "cht_02: the overlay does not render"
+ha_01 "$tmp/prod.yaml" "the production overlay"
+echo "ha_01: the 3 webhooks of the production overlay have failurePolicy Ignore and timeoutSeconds 2"
+grep -q 'WITHOUT a sidecar' "$overlay" || fail "ha_01: the comment of networkPolicy.webhookFrom in the overlay does not say that the placeholder gives pods without a sidecar"
 # docs: the rendered objects as one JSON array; pods: the pod specs of the Deployments and StatefulSets.
-docs=$(yq -o=json -I0 '.' "$tmp/prod.yaml" | jq -cs '[.[] | select(. != null)]')
+docs=$(render_docs "$tmp/prod.yaml")
 pods=$(jq -c '[.[] | select(.kind == "Deployment" or .kind == "StatefulSet") | .spec.template.spec]' <<<"$docs")
 # obj <kind> <name>: the rendered object, as JSON, or nothing.
 obj() { jq -c --arg k "$1" --arg n "$2" '.[] | select(.kind == $k and .metadata.name == $n)' <<<"$docs"; }
 
 # CHT-02, Pod Security restricted: no host namespace or hostPath; runAsNonRoot and seccomp RuntimeDefault on each
 # container (its own setting, else the pod's); allowPrivilegeEscalation false, drop ALL, no added capability.
-violations=$(jq -r '
-  def eff($sc; $p; $f): if ($sc | has($f)) then $sc[$f] else ($p.securityContext[$f]) end;
-  .[] | . as $p
-  | (if ($p.hostNetwork // false) or ($p.hostPID // false) or ($p.hostIPC // false) then "host namespace" else empty end),
-    ((.volumes // [])[] | select(has("hostPath")) | "hostPath volume \(.name)"),
-    (((.containers // []) + (.initContainers // []))[] | . as $c | ($c.securityContext // {}) as $sc
-      | (if eff($sc; $p; "runAsNonRoot") == true then empty else "\($c.name): not runAsNonRoot" end),
-        (if (eff($sc; $p; "seccompProfile") // {}).type == "RuntimeDefault" then empty else "\($c.name): seccomp is not RuntimeDefault" end),
-        (if $sc.allowPrivilegeEscalation == false then empty else "\($c.name): allowPrivilegeEscalation is not false" end),
-        (if (($sc.capabilities.drop // []) | index("ALL")) != null then empty else "\($c.name): capabilities are not dropped ALL" end),
-        (if (($sc.capabilities.add // []) | length) == 0 then empty else "\($c.name): a capability is added" end))
-' <<<"$pods")
+violations=$(pss_violations <<<"$pods")
 [[ -z $violations ]] || fail "cht_02: Pod Security restricted: $(tr '\n' ';' <<<"$violations")"
 echo "cht_02: every pod of the overlay render is Pod Security restricted"
 
@@ -759,7 +811,11 @@ sidecar=$(jq -r '.[] | select(.kind == "Deployment" and .metadata.name == "mimic
   | select(.name == "MIMIC_INJECT_SIDECAR_RESOURCES") | .value' <<<"$docs")
 jq -e '.requests.cpu and .requests.memory and .limits.cpu and .limits.memory' <<<"$sidecar" >/dev/null \
   || fail "cht_03: MIMIC_INJECT_SIDECAR_RESOURCES lacks requests or limits: $sidecar"
-echo "cht_03: every container has requests and a memory limit; the controller, Valkey, exporter and sidecar have a cpu limit"
+init=$(jq -r '.[] | select(.kind == "Deployment" and .metadata.name == "mimic-controller") | .spec.template.spec.containers[0].env[]
+  | select(.name == "MIMIC_INJECT_INIT_RESOURCES") | .value' <<<"$docs")
+jq -e '.requests.cpu and .requests.memory and .limits.cpu and .limits.memory' <<<"$init" >/dev/null \
+  || fail "cht_03: MIMIC_INJECT_INIT_RESOURCES lacks requests or limits: $init"
+echo "cht_03: every container has requests and a memory limit; the controller, Valkey, exporter, sidecar and mimic-init have a cpu limit"
 
 # CHT-04: every image of the render and the two MIMIC_INJECT_* images is repository@sha256:<64 hex>, and the overlay pins both.
 digest_re='^sha256:[0-9a-f]{64}$'
@@ -804,11 +860,125 @@ jq -e '.spec.ingress[0].from | length == 1 and (.[0].ipBlock.cidr | type == "str
   || fail "cht_05: Valkey has no persistent volume claim"
 echo "cht_05: 3 spread controllers with a PDB, priority class, monitors, no bundled monitoring, no load test, webhook narrowed"
 
+# CHT-05 (#635): the overlay runs the Valkey of HA-13.
+[[ $(yq -r '.valkey.ha.enabled' "$overlay") == true ]] || fail "cht_05: the overlay does not set valkey.ha.enabled"
+echo "cht_05: the overlay sets valkey.ha.enabled"
+
+# HA-13: valkey.ha.enabled renders 3 Valkey pods with a Sentinel each, a headless Service, a PodDisruptionBudget, the Sentinels
+# in the controller and the NetworkPolicy of §7.3; the password is only in env (from the Secret) and in 0600 files of an
+# emptyDir. ha_13 <rendered file> <label> <with the exporter: yes|no>
+ha_13() {
+  local file=$1 label=$2 exporter=$3 dns_ns=${4:-kube-system} dns_app=${5:-kube-dns} d p names sts svc script
+  d=$(render_docs "$file")
+  p=$(jq -c '[.[] | select(.kind == "Deployment" or .kind == "StatefulSet") | .spec.template.spec]' <<<"$d")
+  o() { jq -c --arg k "$1" --arg n "$2" '.[] | select(.kind == $k and .metadata.name == $n)' <<<"$d"; }
+  sts=$(o StatefulSet mimic-valkey)
+  jq -e '.spec.replicas == 3 and .spec.podManagementPolicy == "Parallel" and .spec.serviceName == "mimic-valkey-headless"' <<<"$sts" >/dev/null     || fail "ha_13: $label: the StatefulSet is not 3 replicas, Parallel, on mimic-valkey-headless"
+  names=$(jq -r '[.spec.template.spec.containers[].name] | sort | join(" ")' <<<"$sts")
+  if [[ $exporter == yes ]]; then
+    [[ $names == "exporter sentinel valkey" ]] || fail "ha_13: $label: the containers are '$names'"
+  else
+    [[ $names == "sentinel valkey" ]] || fail "ha_13: $label: the containers are '$names'"
+  fi
+  violations=$(pss_violations <<<"$p")
+  [[ -z $violations ]] || fail "ha_13: $label: Pod Security restricted: $(tr '\n' ';' <<<"$violations")"
+  jq -e '.spec.template.spec.affinity.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution
+    | length == 1 and .[0].podAffinityTerm.topologyKey == "kubernetes.io/hostname"
+      and .[0].podAffinityTerm.labelSelector.matchLabels["app.kubernetes.io/name"] == "mimic-valkey"' <<<"$sts" >/dev/null     || fail "ha_13: $label: no preferred pod anti-affinity on kubernetes.io/hostname"
+  svc=$(o Service mimic-valkey-headless)
+  jq -e '.spec.clusterIP == "None" and .spec.publishNotReadyAddresses == true and ([.spec.ports[].port] | sort) == [6379, 26379]' <<<"$svc" >/dev/null     || fail "ha_13: $label: the headless Service is not None, publishNotReadyAddresses, ports 6379 and 26379: $svc"
+  jq -e '.spec.maxUnavailable == 1 and .spec.selector.matchLabels["app.kubernetes.io/name"] == "mimic-valkey"' <<<"$(o PodDisruptionBudget mimic-valkey)" >/dev/null     || fail "ha_13: $label: the PodDisruptionBudget mimic-valkey is not maxUnavailable 1"
+  # The Sentinels of the controller are the 3 pod host names, which the Sentinels and the replicas announce (the controller
+  # accepts a primary only at one of these hosts).
+  jq -e '(.spec.template.spec.containers[0].env | map(select(.name == "MIMIC_VALKEY_SENTINELS")) | .[0].value)
+      == ([range(0; 3) | "mimic-valkey-\(.).mimic-valkey-headless.mimic-system.svc:26379"] | join(","))
+    and (.spec.template.spec.containers[0].env | map(select(.name == "MIMIC_VALKEY_URL")) | length == 0)' \
+    <<<"$(o Deployment mimic-controller)" >/dev/null || fail "ha_13: $label: the controller has no MIMIC_VALKEY_SENTINELS of the 3 pod hosts, or still has MIMIC_VALKEY_URL"
+  jq -e '(.spec.ingress | any(.[]; ([.ports[].port] | sort) == [6379, 26379]
+      and ([.from[].podSelector.matchLabels["app.kubernetes.io/name"]] | sort) == ["mimic-controller", "mimic-valkey"]))
+    and ([.spec.ingress[].ports[].port] | map(select(. == 6379 or . == 26379)) | length) == 2' <<<"$(o NetworkPolicy mimic-valkey)" >/dev/null \
+    || fail "ha_13: $label: the NetworkPolicy does not admit 6379 and 26379 from the controller and Valkey pods only"
+  if [[ $exporter == yes ]]; then
+    jq -e '.spec.ingress | any(.[]; [.ports[].port] == [9121])' <<<"$(o NetworkPolicy mimic-valkey)" >/dev/null \
+      || fail "ha_13: $label: the NetworkPolicy has no 9121 rule"
+  fi
+  jq -e '.spec.egress | length > 0 and all(.[]; .ports != null)' <<<"$(o NetworkPolicy mimic-valkey)" >/dev/null \
+    || fail "ha_13: $label: the Valkey pods may call out without a port list"
+  # The password: env from the Secret only; no ConfigMap, and not in a command or an argument of any container.
+  [[ -z $(jq -r '.[] | select(.kind == "ConfigMap" and (.metadata.name | test("valkey"))) | .metadata.name' <<<"$d") ]] \
+    || fail "ha_13: $label: a ConfigMap of Valkey is rendered"
+  jq -e '[.spec.template.spec | ((.containers // []) + (.initContainers // []))[] | (.env // [])[]
+      | select(.name | test("PASSWORD|AUTH")) | .valueFrom.secretKeyRef != null] | all' <<<"$sts" >/dev/null \
+    || fail "ha_13: $label: a password is a literal env value"
+  jq -e '[.spec.template.spec.containers[] | ((.command // []) + (.args // []))[] | select(test("requirepass|masterauth|auth-pass|pass"; "i"))] | length == 0' <<<"$sts" >/dev/null \
+    || fail "ha_13: $label: a command or argument of a container names a password"
+  # The configuration files: written by an init container into an emptyDir, mode 0600.
+  jq -e '.spec.template.spec.initContainers | length == 1 and (.[0].securityContext.readOnlyRootFilesystem == true)' <<<"$sts" >/dev/null \
+    || fail "ha_13: $label: no init container writes the configuration"
+  script=$(jq -r '.spec.template.spec.initContainers[0] | .args | join("\n")' <<<"$sts")
+  grep -qF 'umask 077' <<<"$script" || fail "ha_13: $label: the configuration files are not mode 0600"
+  jq -e '[.spec.template.spec.volumes[] | select(.name | test("conf")) | has("emptyDir")] | length > 0 and all' <<<"$sts" >/dev/null \
+    || fail "ha_13: $label: the configuration is not in an emptyDir"
+  # #638: Valkey and the Sentinel write their configuration again (a failover, a new Sentinel id) with the mode that their
+  # umask gives, and the files hold the password: both containers start under umask 077.
+  jq -e '[.spec.template.spec.containers[] | select(.name == "valkey" or .name == "sentinel") | .command | join(" ")]
+      == ["sh -c umask 077 && exec valkey-server /etc/valkey/valkey.conf", "sh -c umask 077 && exec valkey-sentinel /etc/sentinel/sentinel.conf"]' \
+    <<<"$sts" >/dev/null || fail "ha_13: $label: the valkey and sentinel containers do not start under umask 077 with exec"
+  # #639: a password with a line feed or a carriage return is refused with a fixed message, before any file is written.
+  grep -qF 'holds a line feed or a carriage return' <<<"$script" || fail "ha_13: $label: the init script does not refuse a line feed or a carriage return"
+  for canary in $'canary-a\nb' $'canary-a\n' $'canary-a\r' $'canary-a\r\nb'; do
+    refused=$(mktemp -d)
+    if out=$(cd "$refused" && VALKEY_PASSWORD=$canary EXPORTER_PASSWORD=x POD_NAME=mimic-valkey-0 POD_NAMESPACE=mimic-system sh -c "$script" 2>&1); then
+      fail "ha_13: $label: the init script accepted a password with a control character"
+    fi
+    grep -q 'canary' <<<"$out" && fail "ha_13: $label: the refusal message holds a part of the password"
+    [[ -z $(ls -A "$refused") ]] || fail "ha_13: $label: the init script wrote a file for a refused password"
+    rm -rf "$refused"
+  done
+  # Only the 3 pod names of the StatefulSet are taken as the primary that a Sentinel names.
+  grep -qF 'for k in 0 1 2; do' <<<"$script" && grep -qF '[ "$answer" = "$(peer "$k")" ]' <<<"$script" \
+    || fail "ha_13: $label: the init script does not accept only the 3 pod names as the primary"
+  # The DNS egress is the pods of loadTest.dnsSelector (one namespace, its labels), not a whole namespace.
+  jq -e '.spec.egress | any(.[]; ([.ports[].port] | sort) == [53, 53]
+      and ([.to[] | .namespaceSelector.matchLabels["kubernetes.io/metadata.name"]] == ["'"$dns_ns"'"])
+      and ([.to[] | .podSelector.matchLabels] == [{"k8s-app": "'"$dns_app"'"}]))' <<<"$(o NetworkPolicy mimic-valkey)" >/dev/null \
+    || fail "ha_13: $label: the DNS egress of the Valkey pods is not the pods of loadTest.dnsSelector ($dns_ns, k8s-app=$dns_app)"
+  # The announced names are the hosts of MIMIC_VALKEY_SENTINELS.
+  for line in 'replica-announce-ip \"$self\"' 'sentinel announce-ip \"$self\"' 'sentinel resolve-hostnames yes' 'sentinel announce-hostnames yes' \
+              'sentinel monitor mimic' 'min-replicas-to-write 1' 'min-replicas-max-lag 10' 'sentinel down-after-milliseconds mimic 5000'; do
+    grep -qF -- "$line" <<<"$script" || fail "ha_13: $label: the configuration script has no '$line'"
+  done
+  grep -qF 'self="${POD_NAME}.mimic-valkey-headless.${POD_NAMESPACE}.svc"' <<<"$script" \
+    || fail "ha_13: $label: the announced name is not <pod>.mimic-valkey-headless.<namespace>.svc"
+}
+
+render --set valkey.ha.enabled=true > "$tmp/ha.yaml"
+ha_13 "$tmp/ha.yaml" "ha" no
+render --set valkey.ha.enabled=true --set valkey.metrics.enabled=true > "$tmp/ha-metrics.yaml"
+ha_13 "$tmp/ha-metrics.yaml" "ha with the exporter" yes
+render --set valkey.ha.enabled=true --set loadTest.dnsSelector.namespace=dns --set loadTest.dnsSelector.podLabels.k8s-app=coredns > "$tmp/ha-dns.yaml"
+ha_13 "$tmp/ha-dns.yaml" "ha with another DNS selector" no dns coredns
+ha_13 "$tmp/prod.yaml" "the production overlay" yes
+# Off: none of these objects, and the StatefulSet is the one of the default render (the golden file above).
+for kind_name in "Service mimic-valkey-headless" "PodDisruptionBudget mimic-valkey"; do
+  [[ -z $(jq -c --arg k "${kind_name% *}" --arg n "${kind_name#* }" '.[] | select(.kind == $k and .metadata.name == $n)' <<<"$(render_docs "$tmp/default.yaml")") ]] \
+    || fail "ha_13: the default render has $kind_name"
+done
+jq -e '.[] | select(.kind == "StatefulSet" and .metadata.name == "mimic-valkey") | .spec.replicas == 1 and (.spec.template.spec.containers | map(.name) | index("sentinel") == null)' \
+  <<<"$(render_docs "$tmp/default.yaml")" >/dev/null || fail "ha_13: the default Valkey StatefulSet is not the single pod without a Sentinel"
+# HA-13 (upgrade): serviceName and podManagementPolicy of a StatefulSet cannot change, so the chart stops an upgrade of a single Valkey
+# to HA with a fixed message that names the one-time command. `lookup` returns nothing under `helm template`: the guard is
+# read in the template, and the render stays the same.
+guard=$chart/templates/valkey-ha.yaml
+grep -qF 'lookup "apps/v1" "StatefulSet"' "$guard" && grep -qF 'kubectl -n %s delete statefulset %s --cascade=orphan' "$guard" \
+  || fail "ha_13: the HA template has no guard for the StatefulSet of a single Valkey"
+grep -qF 'cascade=orphan' docs/wiki/Operations.md || fail "ha_13: Operations.md does not give the one-time command of the upgrade to HA"
+echo "ha_13: valkey.ha.enabled renders 3 pods with Sentinels, the headless Service, the PDB, the NetworkPolicy and the Sentinels of the controller; off renders none"
+
 # CHT-06: no secret in the file: no non-empty scalar at a key named like a secret, and no key material or token.
-secrets=$(yq -o=json '.' "$overlay" | jq -r '[paths(scalars) as $p | {k: ($p | map(tostring) | join(".")), v: getpath($p)}]
-  | .[] | select(.k | test("pass|token|secret|credential|private"; "i")) | select(.v != "" and .v != null and .v != false) | .k')
+secrets=$(secret_keys "$overlay")
 [[ -z $secrets ]] || fail "cht_06: values-production.yaml sets a secret-like value: $secrets"
-if grep -qE -- '-----BEGIN|AKIA|ghp_|sk_live_' "$overlay"; then fail "cht_06: values-production.yaml holds key or token material"; fi
+if has_token_material "$overlay"; then fail "cht_06: values-production.yaml holds key or token material"; fi
 echo "cht_06: values-production.yaml holds no secret"
 
 # UI-14 (#437, spec §12.7): the controller container declares mimic-ui on 8080/TCP, for information only. The read API
@@ -841,6 +1011,11 @@ crd_props=$(yq 'select(.kind == "CustomResourceDefinition" and .metadata.name ==
 [[ $(printf '%s\n' "$crd_props" | yq -o=json -I=0 '.status.properties.mode.properties.mode.enum') == '["none","discovery","mock"]' ]] \
   || fail "non_07: status.mode.mode does not accept none, discovery and mock"
 echo "non_07: the MimicWorkload CRD accepts none, discovery and mock and defaults to none"
+
+# MSX-06 (#607): spec.mock.match accepts strict and lenient and defaults to strict.
+[[ $(printf '%s\n' "$crd_props" | yq -o=json -I=0 '.spec.properties.mock.properties.match | [.type, .enum, .default]') == '["string",["strict","lenient"],"strict"]' ]] \
+  || fail "msx_06: spec.mock.match is not a string enum [strict, lenient] defaulting to strict"
+echo "msx_06: spec.mock.match accepts strict and lenient and defaults to strict"
 
 # MSH-15 (#440): the MimicConfig CRD of the mesh view (spec §7, §7.9).
 mc=$(yq 'select(.kind == "CustomResourceDefinition" and .metadata.name == "mimicconfigs.mimic.platform.io")' "$tmp/default.yaml")
@@ -919,7 +1094,7 @@ for list in headers queryParams; do
   [[ $(printf '%s\n' "$mc_spec" | yq -o=json -I=0 "$fm.$list | [.type, .maxItems]") == '["array",16]' ]] \
     || fail "flt_04: faults[].match.$list is not an array of at most 16 items"
   [[ $(printf '%s\n' "$mc_spec" | yq -o=json -I=0 "$fm.$list.items.properties.type.enum") == '["Exact"]' ]] \
-    || fail "flt_04: faults[].match.$list[].type is not Exact"
+    || fail "flt_04: faults[].match.${list}[].type is not Exact"
 done
 for kind in delay abort; do
   [[ $(printf '%s\n' "$mc_spec" | yq -o=json -I=0 "$f.items.properties.$kind.properties.percent | [.type, .minimum, .maximum]") == '["integer",0,100]' ]] \
@@ -982,6 +1157,65 @@ for pair in MIMIC_CLUSTER_NAME:mesh.clusterName:eu1 MIMIC_MESH_WATCH_TIMEOUT:mes
 done
 lint mesh.off --set mesh.enabled=false
 echo "msh_29: the mesh RBAC is read-only on what it watches, patch on mimicconfigs/status; the mesh values render their variables"
+
+# MWC-03 (#606): the controller reads the ready replicas with `get` on deployments/status and nothing else of
+# it; the CRD holds observedGeneration, readyReplicas and the conditions list map, and prints Applied.
+for variant in "" "--set mesh.enabled=false"; do
+  # shellcheck disable=SC2086
+  rbac=$(render $variant | yq 'select(.kind == "ClusterRole" and .metadata.name == "mimic-controller")')
+  [[ $(printf '%s\n' "$rbac" | yq -o=json -I=0 '[.rules[] | select(.resources[] == "deployments/status")]') \
+    == '[{"apiGroups":["apps"],"resources":["deployments/status"],"verbs":["get"]}]' ]] \
+    || fail "mwc_03: the ClusterRole does not have exactly one rule, get on deployments/status ($variant)"
+done
+[[ $(render --set mesh.enabled=false | yq 'select(.kind == "ClusterRole" and .metadata.name == "mimic-controller")' | yq -r '[.rules[] | select(.resources[] == "deployments")] | length') == 0 ]] \
+  || fail "mwc_03: with mesh.enabled=false the ClusterRole has a rule on deployments"
+mw_status=$(printf '%s\n' "$crd_props" | yq '.status.properties')
+[[ $(printf '%s\n' "$mw_status" | yq -o=json -I=0 '.observedGeneration | [.type, .minimum]') == '["integer",0]' ]] \
+  || fail "mwc_03: status.observedGeneration is not an integer of 0 or more"
+[[ $(printf '%s\n' "$mw_status" | yq -o=json -I=0 '.mode.properties.readyReplicas | [.type, .default]') == '["integer",0]' ]] \
+  || fail "mwc_03: status.mode.readyReplicas is not an integer that defaults to 0"
+[[ $(printf '%s\n' "$mw_status" | yq -o=json -I=0 '.conditions | [.type, .maxItems, ."x-kubernetes-list-type", ."x-kubernetes-list-map-keys"]') == '["array",8,"map",["type"]]' ]] \
+  || fail "mwc_03: status.conditions is not an array of at most 8 items, a list map by type"
+[[ $(printf '%s\n' "$mw_status" | yq -o=json -I=0 '.conditions.items | [(.required | sort), (.properties | keys | sort)]') \
+  == '[["lastTransitionTime","message","reason","status","type"],["lastTransitionTime","message","observedGeneration","reason","status","type"]]' ]] \
+  || fail "mwc_03: a condition does not have the fields of metav1.Condition"
+[[ $(yq 'select(.kind == "CustomResourceDefinition" and .metadata.name == "mimicworkloads.mimic.platform.io") | .spec.versions[0].additionalPrinterColumns[] | select(.name == "Applied") | .jsonPath' "$tmp/default.yaml") \
+  == '.status.conditions[?(@.type=="ModeApplied")].status' ]] \
+  || fail "mwc_03: the CRD does not print Applied from the ModeApplied condition"
+echo "mwc_03: get on deployments/status only, the CRD holds observedGeneration, readyReplicas and conditions, and prints Applied"
+
+# MAV-03 (#610): the MimicWorkload CRD accepts status.mode.sets with at most 4 strings of 1 to 128 bytes.
+[[ $(printf '%s\n' "$mw_status" | yq -o=json -I=0 '.mode.properties.sets | [.type, .maxItems, .items.type, .items.minLength, .items.maxLength]') == '["array",4,"string",1,128]' ]] \
+  || fail "mav_03: status.mode.sets is not an array of at most 4 strings of 1 to 128 bytes"
+echo "mav_03: status.mode.sets holds at most 4 strings of 1 to 128 bytes"
+
+# MAP-05 (#611): the MimicWorkload CRD accepts spec.mock.asset and status.mock.{asset, assetAvailable}.
+[[ $(printf '%s\n' "$crd_props" | yq -o=json -I=0 '.spec.properties.mock.properties.asset | [.type, .minLength, .maxLength, .pattern]') == '["string",64,64,"^[0-9a-f]{64}$"]' ]] \
+  || fail "map_05: spec.mock.asset does not match the 64-hex SHA-256 schema"
+[[ $(printf '%s\n' "$mw_status" | yq -o=json -I=0 '.mock.properties | [.asset.type, .asset.minLength, .asset.maxLength, .asset.pattern, .assetAvailable.type]') == '["string",64,64,"^[0-9a-f]{64}$","boolean"]' ]] \
+  || fail "map_05: status.mock does not hold asset and assetAvailable"
+echo "map_05: MimicWorkload CRD holds spec.mock.asset and status.mock.{asset, assetAvailable}"
+
+# AIM-01 (#709): assets.import.enabled sets MIMIC_ASSET_IMPORT, false by default and in the production overlay. Import
+# needs no RBAC rule: no render gives the controller a rule on namespaces, and the switch does not change its ClusterRole.
+# The MimicWorkload CRD accepts spec.mock.assetImport, a boolean that defaults to false.
+[[ $(mesh_env MIMIC_ASSET_IMPORT) == false ]] || fail "aim_01: MIMIC_ASSET_IMPORT is not false by default"
+[[ $(mesh_env MIMIC_ASSET_IMPORT --set assets.import.enabled=true) == true ]] \
+  || fail "aim_01: assets.import.enabled=true does not set MIMIC_ASSET_IMPORT=true"
+[[ $(yq -r 'select(.kind == "Deployment" and .metadata.name == "mimic-controller") | .spec.template.spec.containers[0].env[] | select(.name == "MIMIC_ASSET_IMPORT") | .value' "$tmp/prod.yaml") == false ]] \
+  || fail "aim_01: the production overlay does not set MIMIC_ASSET_IMPORT=false"
+[[ $(yq -r '.assets.import.enabled' "$overlay") == false ]] || fail "aim_01: values-production.yaml does not set assets.import.enabled: false"
+controller_role() { yq -o=json -I=0 'select(.kind == "ClusterRole" and .metadata.name == "mimic-controller") | .rules' "$@"; }
+render --set assets.import.enabled=true > "$tmp/import-on.yaml"
+for f in default prod import-on; do
+  [[ $(controller_role "$tmp/$f.yaml" | jq '[.[] | select(.resources | index("namespaces"))] | length') == 0 ]] \
+    || fail "aim_01: the controller has a rule on namespaces ($f)"
+done
+[[ $(controller_role "$tmp/import-on.yaml") == "$(controller_role "$tmp/default.yaml")" ]] \
+  || fail "aim_01: assets.import.enabled changes the ClusterRole of the controller"
+[[ $(printf '%s\n' "$crd_props" | yq -o=json -I=0 '.spec.properties.mock.properties.assetImport | [.type, .default, (.description | length > 0)]') == '["boolean",false,true]' ]] \
+  || fail "aim_01: spec.mock.assetImport is not a described boolean that defaults to false"
+echo "aim_01: MIMIC_ASSET_IMPORT follows assets.import.enabled (false by default and in production), no rule on namespaces, spec.mock.assetImport is a boolean"
 
 # MSH-84 (#441): the load test rules do not repeat the endpointslices rule of the mesh ones.
 slices=$(render --set loadTest.enabled=true --set image.digest="$digest" | yq 'select(.kind == "ClusterRole" and .metadata.name == "mimic-controller")' \
@@ -1136,5 +1370,33 @@ gw_refuse "gateway.resources.limits.memory" gw_on --set gateway.resources.limits
 gw_on --set gateway.maxConnections=1024 --set gateway.resources.limits.memory=128Mi > /dev/null || fail "gw_22: 1024 connections in 128Mi, exactly the budget, fail"
 gw_on --set gateway.maxConnections=1706 > /dev/null || fail "gw_22: 1706 connections in the default 192Mi fail"
 echo "gw_22: each missing prerequisite, a bad serviceType and a cap over the memory budget fail helm template, the first check in order"
+# AEX-04 (#709): the controller has MIMIC_ENVIRONMENT only when the value `environment` is set.
+env_vars() { # env_vars [helm flags...]: the names of the controller variables, one line each
+  render "$@" | yq -r 'select(.kind == "Deployment" and .metadata.name == "mimic-controller") | .spec.template.spec.containers[0].env[].name'
+}
+[[ -z $(env_vars | grep -x MIMIC_ENVIRONMENT) ]] || fail "aex_04: the default render has MIMIC_ENVIRONMENT"
+[[ $(mesh_env MIMIC_ENVIRONMENT --set environment=prod) == prod ]] || fail "aex_04: environment=prod does not render MIMIC_ENVIRONMENT=prod"
+[[ -z $(env_vars --set environment= | grep -x MIMIC_ENVIRONMENT) ]] || fail "aex_04: an empty environment renders MIMIC_ENVIRONMENT"
+lint environment --set environment=prod
+echo "aex_04: environment renders MIMIC_ENVIRONMENT on the controller, and only when it is set"
+
+# CHT-10: the rules of every Role and ClusterRole of the chart are the rules of scripts/rbac-allowlist.txt, no more and no
+# fewer. Five renders: see CHT-10 in the spec.
+rbac_rules() { # rbac_rules <rendered file>: "Kind/name|apiGroups|resources|verbs|resourceNames" per rule, each list sorted
+  yq -o=json -I0 'select(.kind == "Role" or .kind == "ClusterRole") | [.kind + "/" + .metadata.name, .rules]' "$1" \
+    | jq -r '.[0] as $r | .[1][]? | [$r] + [.apiGroups, .resources, .verbs, .resourceNames | (. // []) | sort | join(",")] | join("|")'
+}
+render --set loadTest.enabled=true --set image.digest="$digest" --set valkey.ha.enabled=true --set valkey.metrics.enabled=true \
+  --set metrics.podMonitor.enabled=true --set monitoring.prometheus.enabled=true --set monitoring.grafana.enabled=true \
+  --set monitoring.dashboards.enabled=true > "$tmp/rbac-all.yaml"
+render --set monitoring.prometheus.enabled=true --set 'monitoring.prometheus.namespaces[0]=apps' > "$tmp/rbac-ns.yaml"
+render --set mesh.enabled=false --set loadTest.enabled=true --set image.digest="$digest" > "$tmp/rbac-nomesh.yaml"
+for f in default prod rbac-all rbac-ns rbac-nomesh; do rbac_rules "$tmp/$f.yaml"; done | sort -u > "$tmp/rbac-got.txt"
+sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' scripts/rbac-allowlist.txt | sort -u > "$tmp/rbac-want.txt"
+[[ -s $tmp/rbac-got.txt ]] || fail "cht_10: the render has no Role or ClusterRole rule"
+extra=$(comm -23 "$tmp/rbac-got.txt" "$tmp/rbac-want.txt"); missing=$(comm -13 "$tmp/rbac-got.txt" "$tmp/rbac-want.txt")
+[[ -z $extra ]] || fail "cht_10: rule not in scripts/rbac-allowlist.txt (role|apiGroups|resources|verbs|resourceNames): $(tr '\n' ';' <<<"$extra") update scripts/rbac-allowlist.txt on purpose"
+[[ -z $missing ]] || fail "cht_10: rule of scripts/rbac-allowlist.txt that no render has: $(tr '\n' ';' <<<"$missing") update scripts/rbac-allowlist.txt"
+echo "cht_10: the Role and ClusterRole rules are the rules of scripts/rbac-allowlist.txt"
 
 echo "chart checks passed"

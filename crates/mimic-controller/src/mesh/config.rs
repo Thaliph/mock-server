@@ -170,6 +170,7 @@ impl MeshConfig {
     }
 }
 
+/// A DNS-1123 label: also the form of `MIMIC_ENVIRONMENT` (#709).
 pub(crate) fn cluster_name(name: &str) -> bool {
     let edge = |c: Option<char>| c.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
     name.len() <= 63

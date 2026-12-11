@@ -18,8 +18,8 @@ use crate::grpc::frame::encode_frame;
 use crate::grpc::wire::Message;
 
 use super::Step;
-use super::signature::{Fields, Hashed, Signature, signature};
-use super::{Answer, Hit, Miss, Request, Response, Tier};
+use super::signature::{Fields, Hashed, Signature, compared_media, compared_name, signature};
+use super::{Answer, Hit, MatchPolicy, Miss, Request, Response, Tier};
 
 /// Headers of a sample that an answer never carries: framing, and hop-by-hop ones. The answer
 /// sets its own `content-length`.
@@ -105,7 +105,27 @@ fn encode_form(pairs: &[(String, String)]) -> Vec<u8> {
 /// Whether a recorded header or trailer is replayed in a gRPC answer: not `-bin` metadata (its
 /// value is a placeholder, not base64), not a framing name, not a pseudo-header.
 fn replayed(name: &str) -> bool {
-    !DROPPED.contains(&name) && !name.ends_with("-bin") && !name.starts_with(':')
+    !DROPPED.contains(&name)
+        && !name.ends_with("-bin")
+        && !name.starts_with(':')
+        // The frame is never compressed: the encodings of the replaced server would mislead.
+        && !matches!(name, "grpc-encoding" | "grpc-accept-encoding")
+}
+
+/// A header value that the transport can send: no control character but tab, and no DEL.
+fn sendable(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
+}
+
+/// A `grpc-status` value: digits only, a `u32` at most.
+fn status_number(value: &str) -> Option<u32> {
+    value
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| value.parse().ok())
+        .flatten()
 }
 
 /// The answer to a gRPC call (spec §8): status 200, the headers, the response message framed,
@@ -123,28 +143,52 @@ fn grpc_answer(sample: &Sample) -> Answer {
         headers.insert(0, ("content-type".into(), "application/grpc".into()));
     }
     // The status and the message: the trailers, else the response headers of a trailers-only
-    // response.
+    // response. A status that is not a number is not used (the next source or `0` is), and a
+    // trailer that no transport can send is dropped; both are reported by name.
+    let lists = [sample.trailers(), sample.response_headers()];
     let find = |name: &str| {
-        let from = |list: &[(String, String)]| {
-            list.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())
-        };
-        from(sample.trailers()).or_else(|| from(sample.response_headers()))
+        lists.iter().find_map(|list| {
+            list.iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.as_str())
+        })
     };
-    let status = find("grpc-status").unwrap_or_else(|| "0".to_string());
+    let mut invalid: BTreeSet<Box<str>> = BTreeSet::new();
+    let mut status = None;
+    for list in lists {
+        let Some((_, value)) = list.iter().find(|(n, _)| n == "grpc-status") else {
+            continue;
+        };
+        match status_number(value) {
+            Some(n) => {
+                status = Some(n.to_string());
+                break;
+            }
+            None => {
+                invalid.insert("grpc-status".into());
+            }
+        }
+    }
+    let status = status.unwrap_or_else(|| "0".to_string());
     let mut trailers: Vec<(Box<str>, Box<str>)> =
         vec![("grpc-status".into(), status.as_str().into())];
     if let Some(message) = find("grpc-message") {
-        trailers.push(("grpc-message".into(), message.into()));
+        if sendable(message) {
+            trailers.push(("grpc-message".into(), message.into()));
+        } else {
+            invalid.insert("grpc-message".into());
+        }
     }
-    trailers.extend(
-        sample
-            .trailers()
-            .iter()
-            .filter(|(name, _)| {
-                replayed(name) && !matches!(name.as_str(), "grpc-status" | "grpc-message")
-            })
-            .map(|(name, value)| (name.as_str().into(), value.as_str().into())),
-    );
+    for (name, value) in sample.trailers() {
+        if !replayed(name) || matches!(name.as_str(), "grpc-status" | "grpc-message") {
+            continue;
+        }
+        if sendable(value) {
+            trailers.push((name.as_str().into(), value.as_str().into()));
+        } else {
+            invalid.insert(name.as_str().into());
+        }
+    }
     let message = sample.response_message().and_then(|(_, json)| {
         let payload = Message::from_json(&json).ok()?.encode().ok()?;
         encode_frame(false, &payload).ok()
@@ -176,6 +220,7 @@ fn grpc_answer(sample: &Sample) -> Answer {
         grpc: true,
         trailers,
         steps,
+        invalid: invalid.into_iter().collect(),
     }
 }
 
@@ -201,6 +246,7 @@ fn answer_of(sample: &Sample, grpc: bool) -> Answer {
         grpc: false,
         trailers: Vec::new(),
         steps: Vec::new(),
+        invalid: Vec::new(),
     }
 }
 
@@ -226,6 +272,7 @@ fn bare_answer(status: u16, grpc: bool) -> Answer {
             Vec::new()
         },
         steps: Vec::new(),
+        invalid: Vec::new(),
     }
 }
 
@@ -252,7 +299,7 @@ fn index_sample(
         media = Some(m.into());
     } else if let Some((m, json)) = sample.request_message() {
         fields.json(m, &json);
-        media = Some(m.into());
+        media = Some(compared_media(m).into());
     }
     let segments: Vec<String> = split_path(sample.path())
         .into_iter()
@@ -278,7 +325,12 @@ fn index_endpoint(e: Endpoint) -> IndexEndpoint {
         .filter(|(_, s)| s.is_none())
         .map(|(i, _)| i)
         .collect();
-    let excluded: BTreeSet<String> = e.volatile.iter().chain(&e.redacted).cloned().collect();
+    let excluded: BTreeSet<String> = e
+        .volatile
+        .iter()
+        .chain(&e.redacted)
+        .map(|name| compared_name(name))
+        .collect();
     let mut kept: Vec<(u16, IndexSample)> = Vec::new();
     for sample in e.samples.iter().filter(|s| s.status() >= 200) {
         kept.push((
@@ -416,6 +468,19 @@ impl Index {
         Index { authorities }
     }
 
+    /// The names of the recorded trailers that no answer can send, in byte order, without
+    /// their values (spec §8, "Answer"); the sidecar logs them when it installs the snapshot.
+    pub fn invalid_trailers(&self) -> Vec<&str> {
+        let names: BTreeSet<&str> = self
+            .authorities
+            .values()
+            .flatten()
+            .flat_map(|e| &e.samples)
+            .flat_map(|s| s.answer.invalid.iter().map(|n| &**n))
+            .collect();
+        names.into_iter().collect()
+    }
+
     pub fn endpoint_count(&self) -> usize {
         self.authorities.values().map(Vec::len).sum()
     }
@@ -426,7 +491,7 @@ impl Index {
 
     /// The local view of the snapshot (spec §7.7), the same as
     /// [`egress::summary`](crate::discovery::egress::summary) gives for the set it was built from.
-    pub fn summary(&self, etag: &str, pulled: &str, mode: Mode, factor: u32) -> String {
+    pub fn summary(&self, etag: Option<&str>, pulled: &str, mode: Mode, factor: u32) -> String {
         let authorities = self
             .authorities
             .iter()
@@ -448,7 +513,15 @@ impl Index {
     }
 
     /// The answer to a request, or why there is none (spec §8, "Endpoint lookup" and "Tiers").
-    pub fn lookup<'a>(&'a self, redactor: &Redactor, req: &Request<'_>) -> Result<Hit<'a>, Miss> {
+    ///
+    /// With `strict`, only an `exact` sample answers: a request that would get the tier `endpoint`
+    /// or `fallback` is the miss `no_match` (#607).
+    pub fn lookup<'a>(
+        &'a self,
+        redactor: &Redactor,
+        req: &Request<'_>,
+        policy: MatchPolicy,
+    ) -> Result<Hit<'a>, Miss> {
         let signature = signature(redactor, req);
         let endpoints = self
             .authorities
@@ -466,6 +539,9 @@ impl Index {
         }
         let (_, endpoint) = chosen.ok_or(Miss::Endpoint)?;
         let (tier, answer) = endpoint.answer(&signature).ok_or(Miss::Endpoint)?;
+        if policy == MatchPolicy::Strict && tier != Tier::Exact {
+            return Err(Miss::NoMatch);
+        }
         Ok(Hit {
             tier,
             answer: Arc::clone(answer),

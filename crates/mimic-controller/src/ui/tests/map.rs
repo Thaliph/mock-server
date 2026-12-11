@@ -244,6 +244,9 @@ async fn exp_23_only_the_first_deployments_by_name_are_read() {
         hook: None,
         resources: ResourceCache::new(),
         mesh: None,
+        max_egress: DEFAULT_MAX_EGRESS,
+        map_limits: MapLimits::default(),
+        environment: None,
     };
     let (summaries, _) = store.list().await.expect("lists");
     let ours: Vec<_> = summaries
@@ -351,4 +354,214 @@ fn exp_24_the_map_tab_reads_the_svg_and_copies_an_allowlist() {
     ] {
         assert!(!js.contains(banned), "mimic.js holds {banned}");
     }
+    let copy_start = js
+        .find("function copySvg(")
+        .expect("mimic.js defines copySvg");
+    let copy_end = js[copy_start..]
+        .find("\n  function ")
+        .expect("copySvg ends before the next function");
+    let copy_svg = &js[copy_start..copy_start + copy_end];
+    let safe_href_call = copy_svg
+        .find("safeHref(")
+        .expect("copySvg must call safeHref");
+    let set_attribute = copy_svg
+        .find("setAttribute(")
+        .expect("copySvg sets attributes");
+    assert!(
+        safe_href_call < set_attribute,
+        "copySvg must check safeHref before calling setAttribute"
+    );
+    assert!(
+        copy_svg[safe_href_call..set_attribute].contains("return;"),
+        "copySvg must return early when safeHref rejects an href"
+    );
+    let map_start = js
+        .find("function mapPage(")
+        .expect("mimic.js defines mapPage");
+    assert!(
+        js[map_start..].contains("copySvg("),
+        "mapPage must copy the SVG through copySvg"
+    );
+}
+
+fn db_url(db: u8) -> String {
+    let base = valkey_url();
+    let trimmed = base.trim_end_matches('/');
+    let root = match trimmed.rsplit_once('/') {
+        Some((prefix, tail))
+            if !prefix.ends_with(":/") && tail.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            prefix
+        }
+        _ => trimmed,
+    };
+    format!("{root}/{db}")
+}
+
+async fn flush_db(url: &str) {
+    let mut conn = redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let _: () = redis::cmd("FLUSHDB").query_async(&mut conn).await.unwrap();
+}
+
+#[tokio::test]
+async fn exp_23_map_route_passes_max_deployments_and_counts_unread_in_dropped_nodes() {
+    let url = db_url(13);
+    flush_db(&url).await;
+    let store = store(&url);
+    let ns = unique("exp23cap");
+    seed_calls(
+        &store,
+        &ns,
+        "alpha",
+        &[(&format!("bravo.{ns}.svc:80"), 200, 1)],
+    )
+    .await;
+    seed_calls(&store, &ns, "bravo", &[("ext-b.example.com:443", 200, 1)]).await;
+    seed_calls(&store, &ns, "charlie", &[("ext-c.example.com:443", 200, 1)]).await;
+    seed_calls(&store, &ns, "delta", &[("ext-d.example.com:443", 200, 1)]).await;
+
+    // Corrupt charlie's outbound half: if read_sources ignores limits.max_deployments,
+    // parsing charlie emits an ERROR ("stored report unreadable") log.
+    let mut conn = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let _: () = redis::cmd("SET")
+        .arg(&keys(&ns, "charlie").unwrap().outbound)
+        .arg("{not json")
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
+    let limits = mimic_core::ui::map::Limits {
+        max_deployments: 2,
+        ..mimic_core::ui::map::Limits::default()
+    };
+    let app = router_map_limits(store, UiMetrics::default(), limits);
+
+    let json_resp = fetch(&app, "/v1/map").await;
+    assert_eq!(json_resp.status, 200);
+    let body = json_of(&json_resp);
+    assert!(node(&body, &format!("dep:{ns}/alpha")).is_some());
+    assert!(node(&body, &format!("dep:{ns}/bravo")).is_some());
+    assert!(node(&body, &format!("dep:{ns}/charlie")).is_none());
+    assert!(node(&body, &format!("dep:{ns}/delta")).is_none());
+    assert_eq!(
+        body["dropped"],
+        serde_json::json!({ "nodes": 2, "edges": 0 })
+    );
+
+    let svg_resp = fetch(&app, "/v1/map?format=svg").await;
+    assert_eq!(svg_resp.status, 200);
+    let svg = String::from_utf8(svg_resp.body).unwrap();
+    assert!(
+        svg.contains("2 nodes and 0 edges left out"),
+        "SVG footer reports the unread deployments"
+    );
+
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let unexpected_reads = logs
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| {
+            (v["message"] == "stored outbound calls not read"
+                || v["message"] == "stored report unreadable")
+                && v["namespace"] == ns.as_str()
+        })
+        .count();
+    assert_eq!(
+        unexpected_reads, 0,
+        "deployments past max_deployments must not be read"
+    );
+}
+
+#[tokio::test]
+async fn exp_23_map_source_warns_once_on_non_unavailable_read_error() {
+    let url = db_url(14);
+    flush_db(&url).await;
+    let store = store(&url);
+    let ns = unique("exp23warn");
+
+    // Inbound-only deployment has :meta and :report, no :outbound -> ReadError::NotFound.
+    seed(&store, &ns, "inbound", &["p1"]).await;
+    // Corrupt :meta version -> stored_report(..., Half::Outbound) returns ReadError::Unreadable.
+    seed_calls(&store, &ns, "corrupt", &[("api.example.com:443", 200, 1)]).await;
+    let mut conn = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let _: () = redis::cmd("HSET")
+        .arg(&keys(&ns, "corrupt").unwrap().meta)
+        .arg("version")
+        .arg("not-a-number")
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
+    let (app, _) = app_with(&store, None);
+    let resp = fetch(&app, "/v1/map").await;
+    assert_eq!(resp.status, 200);
+    let body = json_of(&resp);
+    assert!(node(&body, &format!("dep:{ns}/inbound")).is_some());
+    assert!(node(&body, &format!("dep:{ns}/corrupt")).is_some());
+    assert_eq!(body["edges"].as_array().unwrap().len(), 0);
+
+    let mut metrics = Metrics::new("controller", "test");
+    let down_ui = Ui {
+        store: self::store("redis://127.0.0.1:1"),
+        metrics: UiMetrics::register(metrics.registry_mut()),
+        renders: Arc::new(Semaphore::new(MAX_RENDERS)),
+        hook: None,
+        resources: ResourceCache::new(),
+        mesh: None,
+        max_egress: DEFAULT_MAX_EGRESS,
+        map_limits: MapLimits::default(),
+        environment: None,
+    };
+    let down = map_source(
+        &down_ui,
+        &crate::store::Summary {
+            namespace: ns.clone(),
+            deployment: "down".to_string(),
+            endpoints: 1,
+            exchanges: 1,
+            sample_bytes: 0,
+            last_push_ms: 0,
+        },
+    )
+    .await;
+    assert_eq!(down.unwrap_err(), ReadError::Unavailable);
+
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let mut warns: Vec<(String, String)> = logs
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| {
+            v["level"] == "WARN"
+                && v["message"] == "stored outbound calls not read"
+                && v["namespace"] == ns.as_str()
+        })
+        .map(|v| {
+            (
+                v["deployment"].as_str().unwrap().to_string(),
+                v["error"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    warns.sort();
+    assert_eq!(
+        warns,
+        vec![
+            ("corrupt".to_string(), "Unreadable".to_string()),
+            ("inbound".to_string(), "NotFound".to_string()),
+        ]
+    );
 }

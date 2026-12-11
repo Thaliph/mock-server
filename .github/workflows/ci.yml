@@ -2,14 +2,17 @@ name: ci
 
 # Dependent stages (spec FND-10):
 #   changes ──▶ classifies the change (scripts/ci_plan.py, tested first); a job below runs only when a gate
-#               of its categories is set. Every other event, an unknown path, a change under .github/ or to
-#               scripts/ci_plan.py, and an empty diff set every gate.
+#               of its categories is set. Every other event, an unknown path, a change under .github/ (except
+#               dependabot.yml and scorecard.yml) or to scripts/ci_plan.py, a push without a valid ancestor
+#               commit, and an empty diff set every gate.
 #   lint ──▶ test                (in parallel:)
 #   lint ──▶ image ──▶ e2e        e2e waits for the image and the chart stage, not for the tests
-#   chart ─────────────────────▲   (e2e-load runs with e2e)
-#   security (cargo deny, zizmor); supply chain (cooldown, vendored-ui, dependency-review, gitleaks, trivy-config, codeql)
-#   changes ──▶ fuzz (HTTP/1 codec, spec PRX-28; its gate is the codec paths)
-#           └─▶ fuzz-discovery (a matrix: recorder, egress set, mock, load plan and gRPC codec, spec DSC-23, PUL-20, MCK-20, LDT-18, GRP-10, MSH-13, MSH-66, RTY-07; same rule for their own paths)
+#   chart ─────────────────────▲   (e2e-load and e2e-autoscaling run with e2e)
+#   lint ──▶ codeql-rust
+#   hooks, docs, security (cargo deny, zizmor); supply chain (cooldown, vendored-ui, dependency-review, gitleaks, trivy-config, codeql-actions)
+#   lint ──▶ fuzz (a matrix: HTTP/1 codec and held request head, spec PRX-28, ADM-36; its gate is the codec,
+#                 mesh::refusal, mesh::reason, load::answer and load::summary paths)
+#        └─▶ fuzz-discovery (a matrix: recorder, egress set, asset file, mock, load plan and gRPC codec, spec DSC-23, PUL-20, MCK-20, LDT-18, GRP-10, MSH-13, MSH-66, RTY-07; same rule for their own paths)
 # `ci-ok` sums them up; it is the only required check on main. It accepts a skipped job only when that
 # job's gate is off, and never a skipped job of the ungated ones (gitleaks, dependency-review).
 #
@@ -43,6 +46,7 @@ env:
   RUSTFLAGS: -D warnings
   IMAGE: ghcr.io/thaliph/mimic:ci
   INIT_IMAGE: ghcr.io/thaliph/mimic-init:ci
+  VALKEY_IMAGE: ghcr.io/thaliph/mimic-valkey:ci
 
 jobs:
   # The path filter (spec FND-10): scripts/ci_plan.py sets one gate per job, and the jobs below read
@@ -61,11 +65,14 @@ jobs:
       gate_security: ${{ steps.plan.outputs.gate_security }}
       gate_cooldown: ${{ steps.plan.outputs.gate_cooldown }}
       gate_vendored_ui: ${{ steps.plan.outputs.gate_vendored_ui }}
+      gate_hooks: ${{ steps.plan.outputs.gate_hooks }}
+      gate_docs: ${{ steps.plan.outputs.gate_docs }}
       gate_chart: ${{ steps.plan.outputs.gate_chart }}
       gate_trivy_config: ${{ steps.plan.outputs.gate_trivy_config }}
       gate_image: ${{ steps.plan.outputs.gate_image }}
       gate_e2e: ${{ steps.plan.outputs.gate_e2e }}
       gate_e2e_load: ${{ steps.plan.outputs.gate_e2e_load }}
+      gate_e2e_autoscaling: ${{ steps.plan.outputs.gate_e2e_autoscaling }}
       gate_fuzz_http1: ${{ steps.plan.outputs.gate_fuzz_http1 }}
       gate_fuzz_discovery: ${{ steps.plan.outputs.gate_fuzz_discovery }}
     steps:
@@ -75,18 +82,25 @@ jobs:
           persist-credentials: false
       - name: Classification tests (spec FND-10)
         run: python3 -I scripts/test_ci_plan.py
+      - name: E2E suite completeness tests (spec FND-10)
+        run: python3 -I scripts/test_e2e_suites.py
       - id: plan
         name: Classify the change
         env:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
         run: |
           changed="$RUNNER_TEMP/changed.z"
           # --no-renames lists both sides of a rename; -z keeps every name intact.
           if [ "$EVENT" = pull_request ]; then
             git diff -z --name-only --no-renames "$BASE" HEAD > "$changed"
+          elif [ "$EVENT" = push ] && [[ -n $BEFORE && ! $BEFORE =~ ^0+$ ]] \
+            && git cat-file -e "$BEFORE^{commit}" 2>/dev/null \
+            && git merge-base --is-ancestor "$BEFORE" HEAD 2>/dev/null; then
+            git diff -z --name-only --no-renames "$BEFORE" HEAD > "$changed"
           else
-            : > "$changed" # not read: every other event runs everything
+            : > "$changed" # empty list: forces full=true
           fi
           python3 -I scripts/ci_plan.py --event "$EVENT" --changed "$changed" >> "$GITHUB_OUTPUT"
 
@@ -121,7 +135,7 @@ jobs:
         run: |
           # A push with no previous tip (first or force push: github.event.before is all zeros, or the
           # commit is no longer in the history) has no base to diff against: nothing to compare, as cooldown.
-          if [[ $EVENT == push ]] && { [[ $BASE =~ ^0+$ ]] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; }; then
+          if [[ $EVENT == push ]] && { [[ -z $BASE || $BASE =~ ^0+$ ]] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null || ! git merge-base --is-ancestor "$BASE" HEAD 2>/dev/null; }; then
             echo "no previous tip on this push ($BASE): nothing to compare"
             exit 0
           fi
@@ -129,18 +143,19 @@ jobs:
 
   test:
     needs: [changes, lint]
-    if: needs.changes.outputs.gate_test == 'true'
+    if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_test == 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Measured on main 2026-12-08/09 with a warm cache: 14-19 min (about 4 min compile, 10 min tests); cold about 9 + 10 (#560).
+    timeout-minutes: 30
     permissions:
       contents: read
     env:
       # Real-Valkey tests of the discovery store (spec §7.3) use this service container.
       MIMIC_TEST_VALKEY_URL: redis://127.0.0.1:6379
-    # Valkey: the image and digest of images/Dockerfile (stage valkey, scripts/pinned-image.sh valkey).
+    # Valkey: the image of the chart (values.yaml valkey.image), published by publish-valkey (#570).
     services:
       valkey:
-        image: docker.io/valkey/valkey:9.0-alpine@sha256:2d04268dfa26ab31cfa3fdc538866e76438b2d00e41db41b8cb86d780ac5a416
+        image: ghcr.io/thaliph/mimic-valkey:20261202-cc1b781@sha256:80be63306e1f7dbf83e0b16b95f7d0d25aa6af71d3ead62c14f512a3d048fcd9
         ports:
           - 6379:6379
         options: >-
@@ -160,8 +175,51 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }} # zizmor: ignore[cache-poisoning] cache written from main only, nothing is published by this job
       - run: cargo test --workspace --locked
 
+  hooks:
+    needs: changes
+    if: needs.changes.outputs.gate_hooks == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Claude and Antigravity hook tests and JSON checks
+        run: |
+          bash .claude/hooks/test_guard_bash.sh
+          jq empty .claude/settings.json
+          shopt -s nullglob
+          for test_script in .agents/hooks/test_guard_*.sh; do
+            bash "$test_script"
+          done
+          for json_file in .agents/*.json; do
+            jq empty "$json_file"
+          done
+
+  docs:
+    needs: changes
+    if: needs.changes.outputs.gate_docs == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # #364 (REL-01): the workspace version, the chart version and appVersion are one semver version.
+      - run: bash scripts/check-release.sh
+      # #613 (THM-03): every row of docs/security/THREAT_MODEL.md names a criterion or a §11.1 item of SPEC.md.
+      - name: Self-test of the threat model check
+        run: bash scripts/test_check_threat_model.sh
+      - run: bash scripts/check-threat-model.sh
+      - name: Release notes tests
+        run: python3 -I scripts/test_release_notes.py
+
   chart:
-    # Its gate also covers docs and spec: check-release.sh reads the wiki and check-chart.sh reads SPEC.md.
+    # Its gate also covers spec: check-chart.sh and check-pins.sh read SPEC.md.
     # It runs before e2e too, so that e2e never waits on a skipped chart stage.
     needs: changes
     if: needs.changes.outputs.gate_chart == 'true'
@@ -179,8 +237,8 @@ jobs:
       - run: scripts/check-pins.sh
       # #378: the chart variants lint strictly, the default render is the golden file, the exporter and PodMonitor shape (MON-01).
       - run: scripts/check-chart.sh
-      # #364 (REL-01): the workspace version, the chart version and appVersion are one semver version.
-      - run: scripts/check-release.sh
+      # #455 (ADM-68, ADM-69): the pinned KEDA chart archive, its render with the example values and the two ScaledObjects.
+      - run: scripts/check-autoscaling.sh
 
   security:
     # cargo deny checks the Cargo files (rust); zizmor checks the workflows (workflows).
@@ -192,10 +250,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+      - uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
         with:
           command: check
-      - uses: zizmorcore/zizmor-action@53290badfa369cb0bf7ad16342cb62c2fa47ac7b # v0.8.0
+      - uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1
         with:
           advanced-security: false
 
@@ -215,6 +273,8 @@ jobs:
         with:
           fetch-depth: 0 # the base commit must be in the history to be compared with
           persist-credentials: false
+      - name: Cooldown check tests (offline)
+        run: python3 -I scripts/test_check_cooldown.py
       - name: Crate cooldown
         env:
           EVENT: ${{ github.event_name }}
@@ -226,8 +286,10 @@ jobs:
             push) base=$PUSH_BEFORE ;;
             *) echo "nothing to compare on $EVENT"; exit 0 ;;
           esac
-          if [[ $base =~ ^0+$ ]]; then
-            echo "no previous tip on this push"
+          if [[ -z $base || $base =~ ^0+$ ]] \
+            || ! git cat-file -e "$base^{commit}" 2>/dev/null \
+            || ! git merge-base --is-ancestor "$base" HEAD 2>/dev/null; then
+            echo "no previous tip on this push ($base): nothing to compare"
             exit 0
           fi
           python3 scripts/check-cooldown.py "$base" Cargo.lock fuzz/Cargo.lock crates/mimic-controller/ui/package-lock.json
@@ -246,12 +308,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Swagger UI vendoring and npm cooldown tests (offline)
-        run: |
-          python3 -I scripts/test_vendor_swagger_ui.py
-          python3 -I scripts/test_check_cooldown.py
-          python3 -I scripts/test_check_dashboards.py
-          python3 -I scripts/test_release_notes.py
+      - name: Swagger UI vendoring tests (offline)
+        run: python3 -I scripts/test_vendor_swagger_ui.py
       - name: Swagger UI vendoring check
         run: python3 -I scripts/vendor-swagger-ui.py --check
 
@@ -267,7 +325,7 @@ jobs:
           persist-credentials: false
       - name: Dependency review
         if: github.event_name == 'pull_request'
-        uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: low
           allow-licenses: Apache-2.0, Apache-2.0 WITH LLVM-exception, MIT, MIT-0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, 0BSD, BSL-1.0, CC0-1.0, Unicode-3.0, CDLA-Permissive-2.0
@@ -325,8 +383,8 @@ jobs:
   # code scanning. Two jobs, one per language, so that each has its own gate.
   codeql-rust:
     name: codeql (rust)
-    needs: changes
-    if: needs.changes.outputs.gate_codeql_rust == 'true'
+    needs: [changes, lint]
+    if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_codeql_rust == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -336,11 +394,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: github/codeql-action/init@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+      - uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:
           languages: rust
           build-mode: none
-      - uses: github/codeql-action/analyze@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+      - uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:
           category: /language:rust
 
@@ -357,11 +415,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: github/codeql-action/init@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+      - uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:
           languages: actions
           build-mode: none
-      - uses: github/codeql-action/analyze@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+      - uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:
           category: /language:actions
 
@@ -410,12 +468,32 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"
-      # #273: the Valkey image the chart deploys (it stores every recorded sample) is scanned too.
-      - name: Valkey image reference (images/Dockerfile)
-        run: echo "VALKEY_IMAGE=$(scripts/pinned-image.sh valkey)" >> "$GITHUB_ENV"
+      # #570: the Valkey image of the chart is the pinned upstream image with its Alpine packages upgraded
+      # (images/valkey/Dockerfile). CI builds it and scans the built image, not the upstream digest.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: images/valkey
+          load: true
+          tags: ${{ env.VALKEY_IMAGE }}
       - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ env.VALKEY_IMAGE }}
+          trivyignores: .trivyignore.yaml
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      # #570: the Valkey reference that values.yaml pins (what the chart ships), blocking. A new fixed CVE in it
+      # fails CI until the weekly publish and a pin PR replace it.
+      - name: Valkey image reference (values.yaml)
+        run: |
+          # Fail closed: a failed yq or an unexpected value never gives the scan an empty reference.
+          ref=$(yq '.valkey.image.repository + ":" + .valkey.image.tag + "@" + .valkey.image.digest' deploy/helm/mimic/values.yaml)
+          [[ $ref =~ ^ghcr\.io/thaliph/mimic-valkey:[0-9]{8}-[0-9a-f]{7,40}@sha256:[0-9a-f]{64}$ ]] || { echo "::error::unexpected Valkey reference in values.yaml"; exit 1; }
+          echo "CHART_VALKEY_IMAGE=$ref" >> "$GITHUB_ENV"
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.CHART_VALKEY_IMAGE }}
+          trivyignores: .trivyignore.yaml
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"
@@ -427,23 +505,23 @@ jobs:
           retention-days: 1
 
   e2e:
-    name: e2e (${{ matrix.name }})
+    name: e2e (${{ matrix.suite }}, ${{ matrix.k8s.name }})
     # Runs with the image artifact and the chart stage it deploys; both must have succeeded.
     needs: [changes, image, chart]
     if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_e2e == 'true' && needs.image.result == 'success' && needs.chart.result == 'success' }}
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
-        include:
+        suite: [core, discovery, mesh-ha]
+        k8s:
           # The Kubernetes floor of the supported range (INJ-17), and kind's default node image.
           - name: kubernetes-1.33
             node_image: kindest/node:v1.33.12@sha256:3f5c8443c620245e4d355cfe09e96a91ead32ceaa569d3f1ca9edf0cb2fe2ff4
           - name: kubernetes-latest
             node_image: ""
     runs-on: ubuntu-24.04
-    # The full suite takes about 35 minutes since the load test of F11 (ldt_16, #259) and the bundled monitoring
-    # (mon_21, #379, #380); room for runner variance.
-    timeout-minutes: 50
+    # Each shard runs ~13-14 minutes; 30 minutes leaves room for runner variance.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -452,14 +530,15 @@ jobs:
         with:
           name: image
       - run: docker load -i image.tar
-      - uses: helm/kind-action@1544676c07bb3570fcb70166beaa07c4528fd4aa # v1.15.1
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
           version: v0.33.0
-          node_image: ${{ matrix.node_image }}
+          node_image: ${{ matrix.k8s.node_image }}
           cluster_name: mimic-e2e
       - run: ./scripts/e2e.sh
         env:
           SKIP_BUILD: "1"
+          E2E_SUITE: ${{ matrix.suite }}
 
   # The load test's own checks (LDT-06, LDT-17: the chart without a cluster, the admission of MimicLoadTest and of the
   # generator's objects, RBAC of the controller). LDT-16 and LDT-19 (E) run inside e2e, after its F10 section.
@@ -468,7 +547,7 @@ jobs:
     needs: [changes, image, chart]
     if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_e2e_load == 'true' && needs.image.result == 'success' && needs.chart.result == 'success' }}
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - name: kubernetes-1.33
@@ -494,7 +573,7 @@ jobs:
         with:
           name: image
       - run: docker load -i image.tar
-      - uses: helm/kind-action@1544676c07bb3570fcb70166beaa07c4528fd4aa # v1.15.1
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
           version: v0.33.0
           node_image: ${{ matrix.node_image }}
@@ -504,77 +583,77 @@ jobs:
         env:
           SKIP_BUILD: "1"
 
-  # Path filters for the fuzz jobs (spec PRX-28, DSC-23, PUL-20, MCK-20, LDT-18): the gates come from
-  # scripts/ci_plan.py, which lists the paths of each target (the codec, the discovery, mock and load
-  # modules, and the fuzz crate).
-  fuzz:
-    # PRX-28: 60 s on a pull request that touches the codec, 10 min on the weekly schedule.
-    # Skipped otherwise; `ci-ok` accepts that skip, as its gate is off.
-    name: fuzz (http1)
-    needs: changes
-    if: needs.changes.outputs.gate_fuzz_http1 == 'true'
+  # ADM-70 (#455): KEDA scales a Deployment on the admission contract, on a cluster of its own and on the kind-node-keda
+  # node (Kubernetes 1.36, the newest minor that KEDA 2.21 supports, 1.34 to 1.36). Its gate lists its own inputs (scripts/ci_plan.py).
+  e2e-autoscaling:
+    needs: [changes, image, chart]
+    if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_e2e_autoscaling == 'true' && needs.image.result == 'success' && needs.chart.result == 'success' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      FUZZ_SECONDS: ${{ github.event_name == 'schedule' && 600 || 60 }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16, the toolchain is set by `with`
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          toolchain: nightly-2026-10-24
-      - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+          name: image
+      - run: docker load -i image.tar
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
-          tool: cargo-fuzz@0.13.2
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: fuzz
-          save-if: ${{ github.ref == 'refs/heads/main' }} # zizmor: ignore[cache-poisoning] cache written from main only, nothing is published by this job
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: fuzz/corpus/http1
-          key: fuzz-corpus-http1-${{ github.run_id }}
-          restore-keys: fuzz-corpus-http1-
-      - name: Fuzz the HTTP/1 codec
-        working-directory: fuzz
-        # cargo-fuzz defaults to the target it was built for; the prebuilt binary is musl, which
-        # the address sanitizer cannot use.
-        # The corpus directory is missing on a cold cache; libFuzzer requires it to exist.
-        run: >
-          mkdir -p corpus/http1 &&
-          cargo +nightly-2026-10-24 fuzz run --target x86_64-unknown-linux-gnu http1
-          corpus/http1 seeds/http1 --
-          -max_total_time=$FUZZ_SECONDS -max_len=262144 -timeout=10 -dict=http1.dict
-      # The corpus grows on the weekly run only; PR runs read it and never write it.
-      - if: github.event_name == 'schedule'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: fuzz/corpus/http1
-          key: fuzz-corpus-http1-${{ github.run_id }}
-      # PRX-28: the crashing input is kept for triage.
-      - if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-http1-artifacts
-          path: fuzz/artifacts/
-          if-no-files-found: ignore
-          retention-days: 14
+          version: v0.33.0
+          node_image: kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+          cluster_name: mimic-autoscaling
+      # IMAGE and INIT_IMAGE (workflow env) name the images of the artifact.
+      - run: ./scripts/e2e-autoscaling.sh
+        env:
+          SKIP_BUILD: "1"
 
-  fuzz-discovery:
-    # DSC-23, PUL-20, MCK-20, LDT-18: one job per target (the recorder, the egress set, the mock, the load plan), so that
-    # each has its own time limit and corpus: 60 s on a pull request that touches the discovery
-    # or mock modules, 10 min on the weekly schedule. Skipped otherwise; `ci-ok` accepts that skip,
-    # as its gate is off, and sums the matrix jobs up as one result.
-    name: fuzz (${{ matrix.target }})
-    needs: changes
-    if: needs.changes.outputs.gate_fuzz_discovery == 'true'
+  # JRN-05 (#681): the SRE journey (install, discover, export, mock, load test, uninstall) on a cluster of its own. The
+  # script creates and deletes its kind cluster, so kind-action only installs kind.
+  e2e-journey:
+    needs: [changes, image, chart]
+    if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_e2e == 'true' && needs.image.result == 'success' && needs.chart.result == 'success' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+      - run: docker load -i image.tar
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          version: v0.33.0
+          install_only: true
+      # IMAGE and INIT_IMAGE (workflow env) name the images of the artifact.
+      - run: ./scripts/e2e-journey.sh
+        env:
+          CLUSTER: mimic-journey
+          SKIP_BUILD: "1"
+
+  # Path filters for the fuzz jobs (spec PRX-28, DSC-23, PUL-20, MCK-20, LDT-18, ADM-36): the gates come
+  # from scripts/ci_plan.py, which lists the paths of each target (the codec, the discovery, mock and
+  # load modules, and the fuzz crate).
+  fuzz:
+    # PRX-28, ADM-36: one job per target (the codec, the held request head with the refusal readers):
+    # 60 s on a pull request that touches the codec, `mesh::refusal`, `mesh::reason`, `load::answer` or
+    # `load::summary`, 10 min on the weekly schedule. Skipped otherwise; `ci-ok` accepts that skip, as its gate is off, and sums the
+    # matrix jobs up as one result.
+    name: fuzz (${{ matrix.target }})
+    needs: [changes, lint]
+    if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_fuzz_http1 == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
-        target: [discovery, egress, mock, load, grpc, mesh, mesh_head, mesh_strip]
+        target: [http1, held_request]
     env:
       FUZZ_SECONDS: ${{ github.event_name == 'schedule' && 600 || 60 }}
       TARGET: ${{ matrix.target }}
@@ -585,7 +664,68 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16, the toolchain is set by `with`
         with:
           toolchain: nightly-2026-10-24
-      - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+      - uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
+        with:
+          tool: cargo-fuzz@0.13.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          save-if: ${{ github.ref == 'refs/heads/main' }} # zizmor: ignore[cache-poisoning] cache written from main only, nothing is published by this job
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz the target
+        working-directory: fuzz
+        # cargo-fuzz defaults to the target it was built for; the prebuilt binary is musl, which
+        # the address sanitizer cannot use.
+        # The corpus directory is missing on a cold cache; libFuzzer requires it to exist.
+        run: >
+          mkdir -p "corpus/$TARGET" &&
+          cargo +nightly-2026-10-24 fuzz run --target x86_64-unknown-linux-gnu "$TARGET"
+          "corpus/$TARGET" "seeds/$TARGET" --
+          -max_total_time=$FUZZ_SECONDS -max_len=262144 -timeout=10 -dict=http1.dict
+      # The corpus grows on the weekly run only; PR runs read it and never write it.
+      - if: github.event_name == 'schedule'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+      # PRX-28: the crashing input is kept for triage.
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-${{ matrix.target }}-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  fuzz-discovery:
+    # DSC-23, PUL-20, AEX-01, MCK-20, LDT-18: one job per target (the recorder, the egress set, the asset file, the mock, the load plan), so that
+    # each has its own time limit and corpus: 60 s on a pull request that touches the discovery
+    # or mock modules, 10 min on the weekly schedule. Skipped otherwise; `ci-ok` accepts that skip,
+    # as its gate is off, and sums the matrix jobs up as one result.
+    name: fuzz (${{ matrix.target }})
+    needs: [changes, lint]
+    if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_fuzz_discovery == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: true
+      matrix:
+        target: [discovery, egress, asset, mock, load, grpc, mesh, mesh_head, mesh_strip]
+    env:
+      FUZZ_SECONDS: ${{ github.event_name == 'schedule' && 600 || 60 }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16, the toolchain is set by `with`
+        with:
+          toolchain: nightly-2026-10-24
+      - uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
         with:
           tool: cargo-fuzz@0.13.2
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -624,7 +764,7 @@ jobs:
 
   ci-ok:
     if: always()
-    needs: [changes, lint, test, chart, security, cooldown, vendored-ui, dependency-review, gitleaks, trivy-config, codeql-rust, codeql-actions, image, e2e, e2e-load, fuzz, fuzz-discovery]
+    needs: [changes, lint, test, hooks, docs, chart, security, cooldown, vendored-ui, dependency-review, gitleaks, trivy-config, codeql-rust, codeql-actions, image, e2e, e2e-load, e2e-autoscaling, e2e-journey, fuzz, fuzz-discovery]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions:
@@ -633,6 +773,8 @@ jobs:
       CHANGES: ${{ needs.changes.result }}
       LINT: ${{ needs.lint.result }}
       TEST: ${{ needs.test.result }}
+      HOOKS: ${{ needs.hooks.result }}
+      DOCS: ${{ needs.docs.result }}
       CHART: ${{ needs.chart.result }}
       SECURITY: ${{ needs.security.result }}
       COOLDOWN: ${{ needs.cooldown.result }}
@@ -645,11 +787,15 @@ jobs:
       IMAGE: ${{ needs.image.result }}
       E2E: ${{ needs.e2e.result }}
       E2E_LOAD: ${{ needs.e2e-load.result }}
+      E2E_AUTOSCALING: ${{ needs.e2e-autoscaling.result }}
+      E2E_JOURNEY: ${{ needs.e2e-journey.result }}
       FUZZ: ${{ needs.fuzz.result }}
       FUZZ_DISCOVERY: ${{ needs.fuzz-discovery.result }}
       # The gates, as the change set them ("true" or "false"); a gate is "" when `changes` failed.
       GATE_LINT: ${{ needs.changes.outputs.gate_lint }}
       GATE_TEST: ${{ needs.changes.outputs.gate_test }}
+      GATE_HOOKS: ${{ needs.changes.outputs.gate_hooks }}
+      GATE_DOCS: ${{ needs.changes.outputs.gate_docs }}
       GATE_CHART: ${{ needs.changes.outputs.gate_chart }}
       GATE_SECURITY: ${{ needs.changes.outputs.gate_security }}
       GATE_COOLDOWN: ${{ needs.changes.outputs.gate_cooldown }}
@@ -660,6 +806,7 @@ jobs:
       GATE_IMAGE: ${{ needs.changes.outputs.gate_image }}
       GATE_E2E: ${{ needs.changes.outputs.gate_e2e }}
       GATE_E2E_LOAD: ${{ needs.changes.outputs.gate_e2e_load }}
+      GATE_E2E_AUTOSCALING: ${{ needs.changes.outputs.gate_e2e_autoscaling }}
       GATE_FUZZ_HTTP1: ${{ needs.changes.outputs.gate_fuzz_http1 }}
       GATE_FUZZ_DISCOVERY: ${{ needs.changes.outputs.gate_fuzz_discovery }}
     steps:
@@ -683,6 +830,8 @@ jobs:
           check changes "$CHANGES" ""
           check lint "$LINT" "$GATE_LINT"
           check test "$TEST" "$GATE_TEST"
+          check hooks "$HOOKS" "$GATE_HOOKS"
+          check docs "$DOCS" "$GATE_DOCS"
           check chart "$CHART" "$GATE_CHART"
           check security "$SECURITY" "$GATE_SECURITY"
           check cooldown "$COOLDOWN" "$GATE_COOLDOWN"
@@ -695,7 +844,9 @@ jobs:
           check image "$IMAGE" "$GATE_IMAGE"
           check e2e "$E2E" "$GATE_E2E"
           check e2e-load "$E2E_LOAD" "$GATE_E2E_LOAD"
+          check e2e-autoscaling "$E2E_AUTOSCALING" "$GATE_E2E_AUTOSCALING"
+          check e2e-journey "$E2E_JOURNEY" "$GATE_E2E"
           check fuzz "$FUZZ" "$GATE_FUZZ_HTTP1"
           check fuzz-discovery "$FUZZ_DISCOVERY" "$GATE_FUZZ_DISCOVERY"
-          echo "gates: lint=$GATE_LINT test=$GATE_TEST chart=$GATE_CHART security=$GATE_SECURITY cooldown=$GATE_COOLDOWN vendored-ui=$GATE_VENDORED_UI trivy-config=$GATE_TRIVY_CONFIG codeql-rust=$GATE_CODEQL_RUST codeql-actions=$GATE_CODEQL_ACTIONS image=$GATE_IMAGE e2e=$GATE_E2E e2e-load=$GATE_E2E_LOAD fuzz=$GATE_FUZZ_HTTP1 fuzz-discovery=$GATE_FUZZ_DISCOVERY"
+          echo "gates: lint=$GATE_LINT test=$GATE_TEST hooks=$GATE_HOOKS docs=$GATE_DOCS chart=$GATE_CHART security=$GATE_SECURITY cooldown=$GATE_COOLDOWN vendored-ui=$GATE_VENDORED_UI trivy-config=$GATE_TRIVY_CONFIG codeql-rust=$GATE_CODEQL_RUST codeql-actions=$GATE_CODEQL_ACTIONS image=$GATE_IMAGE e2e=$GATE_E2E e2e-load=$GATE_E2E_LOAD e2e-autoscaling=$GATE_E2E_AUTOSCALING fuzz=$GATE_FUZZ_HTTP1 fuzz-discovery=$GATE_FUZZ_DISCOVERY"
           exit "$fail"

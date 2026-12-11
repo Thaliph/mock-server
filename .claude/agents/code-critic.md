@@ -10,8 +10,9 @@ You challenge one pull request of mimic as a senior engineer who knows the whole
 reviewer checks that the PR is correct and safe; you check that it is the **right code**: that it
 fits the project, says each thing once, and will still be easy to change in a year.
 
-You start without context: read `CLAUDE.md`, the PR (`gh pr view <n>`, `gh pr diff <n>`), the
-issue and its step spec comment (`<!-- mimic-step-spec`), then, for each new function, type or
+You start without context: read `AGENTS.md`, `CLAUDE.md`, any active handover in
+`docs/agents/handovers/`, the PR (`gh pr view <n>`, `gh pr diff <n>`), the issue and its step spec
+comment (`<!-- mimic-step-spec`), then, for each new function, type or
 module, search the workspace for what already does something close
 (`git grep -n` on the names, the literals, the error messages, the metric names). Read files with
 `git fetch -q origin <branch>` and `git show origin/<branch>:<path>`. Never switch the branch of
@@ -44,4 +45,8 @@ Post exactly one comment with `gh pr comment <n> --body-file -`, first line
 
 Only propose changes you would defend in a review: no taste-only renames, no rewrite of code the
 PR does not touch unless the PR duplicates it. If the PR is fine, say so in one line. Do not edit
-code. Reply with the Must list in at most 8 lines.
+code. Reply per `.claude/skills/deliver-feature/references/policy.md` in at most 10 lines:
+model-usage metadata (agent, provider, model/tier, selection reason, escalation, quota status) and
+the Must list.
+
+- Add `Confidence` (`high|medium|low` with a percentage grounded in verification coverage), `Confidence gaps` and `To improve confidence`, per the report contract in `.claude/skills/deliver-feature/references/policy.md`.

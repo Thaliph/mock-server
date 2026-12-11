@@ -1329,3 +1329,67 @@ fn adm_20_held_request_frames_a_head_as_the_codec_does() {
     }
     assert!(!codec_frames(&big));
 }
+
+/// A request head of 250 lines and exactly [`HEAD_LIMIT`] bytes, its blank line included.
+fn head_of_64_kib() -> Vec<u8> {
+    let mut head = b"GET /big HTTP/1.1\r\n".to_vec();
+    for i in 0..248 {
+        head.extend_from_slice(format!("x-pad-{i:03}: {}\r\n", "a".repeat(250)).as_bytes());
+    }
+    let room = HEAD_LIMIT - head.len() - "x-last: \r\n\r\n".len();
+    head.extend_from_slice(format!("x-last: {}\r\n\r\n", "b".repeat(room)).as_bytes());
+    head
+}
+
+#[test]
+fn adm_35_a_held_head_fed_one_byte_per_read_is_read_once() {
+    let head = head_of_64_kib();
+    assert_eq!(head.len(), HEAD_LIMIT);
+    assert_eq!(
+        head.split(|&b| b == b'\n').count(),
+        252,
+        "250 lines and the blank one"
+    );
+    let mut scan = HeldScan::new();
+    for n in 1..head.len() {
+        assert_eq!(scan.feed(&head[..n]), HeadState::Open, "at {n}");
+        // Checked at each read, so that a rescan fails at once and not after minutes.
+        let read = scan.bytes_read();
+        assert!(read <= n, "at {n}: {read} bytes read");
+    }
+    assert_eq!(scan.feed(&head), HeadState::Whole(HEAD_LIMIT));
+    // A whole head stays whole, and nothing more is read.
+    assert_eq!(scan.feed(&head), HeadState::Whole(HEAD_LIMIT));
+    assert_eq!(scan.bytes_read(), HEAD_LIMIT);
+    let request = scan.request();
+    let read = scan.bytes_read();
+    assert!(read <= 2 * HEAD_LIMIT, "{read} bytes read");
+    assert_eq!(request, held_request(&head));
+    assert_eq!(
+        request.framing.map(|f| (f.end, f.body)),
+        Some((HEAD_LIMIT, RequestBody::None))
+    );
+}
+
+#[test]
+fn adm_35_a_held_head_of_64_kib_without_its_end_is_read_once() {
+    let mut head = head_of_64_kib();
+    head.truncate(HEAD_LIMIT - 2);
+    head.extend_from_slice(b"bbb\r\n\r\n");
+    let mut scan = HeldScan::new();
+    let mut state = HeadState::Open;
+    for n in 1..=head.len() {
+        state = scan.feed(&head[..n]);
+        let read = scan.bytes_read();
+        assert!(read <= n, "at {n}: {read} bytes read");
+        if state != HeadState::Open {
+            // The scanner rejects the byte after the limit.
+            assert_eq!(n, HEAD_LIMIT + 1);
+            break;
+        }
+    }
+    assert_eq!(state, HeadState::Unframed);
+    let request = scan.request();
+    assert!(scan.bytes_read() <= 2 * (HEAD_LIMIT + 1));
+    assert_eq!(request, held_request(&head));
+}

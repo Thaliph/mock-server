@@ -120,32 +120,60 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The number of fields when the whole payload is well formed, without building anything.
-fn scan(bytes: &[u8]) -> Result<usize, WireError> {
+/// The number of fields and of length-delimited ones when the whole payload is well formed,
+/// without building anything.
+fn scan(bytes: &[u8]) -> Result<(usize, usize), WireError> {
     let mut reader = Reader { rest: bytes };
-    let mut count = 0usize;
-    while reader.next()?.is_some() {
+    let (mut count, mut lens) = (0usize, 0usize);
+    while let Some((_, raw)) = reader.next()? {
         count += 1;
         if count > MAX_FIELDS {
             return Err(WireError::TooManyFields);
         }
+        if matches!(raw, Raw::Len(_)) {
+            lens += 1;
+        }
     }
-    Ok(count)
+    Ok((count, lens))
 }
 
-/// Builds the fields of a payload that `scan` accepted; `budget` is what the tree may still
-/// spend on fields, the direct fields of this payload already taken out of it.
-fn build(bytes: &[u8], depth: usize, budget: &mut usize) -> Result<Message, WireError> {
+/// Builds the fields of a payload that `scan` accepted, with its counts; `budget` is what the
+/// tree may still spend on fields, the direct fields of this payload already taken out of it.
+///
+/// The fields keep their wire order. Nested payloads take from the budget in field-number order
+/// (wire order within a number), the order of the JSON and of its encoding: the re-encoding then
+/// reads the same tree (GRP-10).
+fn build(
+    bytes: &[u8],
+    (count, lens): (usize, usize),
+    depth: usize,
+    budget: &mut usize,
+) -> Result<Message, WireError> {
     let mut reader = Reader { rest: bytes };
-    let mut fields = Vec::new();
+    let mut fields = Vec::with_capacity(count);
+    // The length-delimited values, classified once all fields are read: (number, index, payload).
+    let mut pending = Vec::with_capacity(lens);
     while let Some((number, raw)) = reader.next()? {
         let value = match raw {
             Raw::Varint(v) => Value::Varint(v),
             Raw::Fixed32(v) => Value::Fixed32(v),
             Raw::Fixed64(v) => Value::Fixed64(v),
-            Raw::Len(payload) => classify(payload, depth, budget)?,
+            Raw::Len(payload) => {
+                pending.push((number, fields.len(), payload));
+                Value::Varint(0)
+            }
         };
         fields.push(Field { number, value });
+    }
+    // `scan` and this loop read the same bytes: the capacities above are exact.
+    debug_assert!(fields.len() == count && pending.len() == lens);
+    // The indices are distinct: an unstable sort keeps wire order within a number, with no
+    // scratch buffer.
+    pending.sort_unstable_by_key(|&(number, at, _)| (number, at));
+    for (_, at, payload) in pending {
+        if let Some(field) = fields.get_mut(at) {
+            field.value = classify(payload, depth, budget)?;
+        }
     }
     Ok(Message { fields })
 }
@@ -157,11 +185,11 @@ fn classify(payload: &[u8], depth: usize, budget: &mut usize) -> Result<Value, W
         return Ok(Value::Str(String::new()));
     }
     if depth < MAX_DEPTH
-        && let Ok(count) = scan(payload)
+        && let Ok((count, lens)) = scan(payload)
         && count <= *budget
     {
         *budget -= count;
-        return build(payload, depth + 1, budget).map(Value::Message);
+        return build(payload, (count, lens), depth + 1, budget).map(Value::Message);
     }
     Ok(match std::str::from_utf8(payload) {
         Ok(text) => Value::Str(text.to_owned()),
@@ -195,9 +223,9 @@ impl Message {
         if bytes.len() > MAX_PAYLOAD {
             return Err(WireError::TooLarge);
         }
-        let count = scan(bytes)?;
-        let mut budget = MAX_FIELDS - count;
-        build(bytes, 1, &mut budget)
+        let counts = scan(bytes)?;
+        let mut budget = MAX_FIELDS - counts.0;
+        build(bytes, counts, 1, &mut budget)
     }
 
     /// Canonical JSON text, keys in field-number order (spec §6.2).

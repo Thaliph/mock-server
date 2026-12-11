@@ -1,6 +1,7 @@
 //! Pure logic of mimic: no tokio, no I/O, no clock. Everything testable without a network
 //! lives here; the binaries are adapters around it.
 
+pub mod asset;
 pub mod compact;
 pub mod condition;
 pub mod discovery;
@@ -14,6 +15,7 @@ pub mod mesh;
 pub mod mock;
 pub mod proxy;
 pub mod redirect;
+pub mod traffic;
 pub mod trust;
 pub mod ui;
 

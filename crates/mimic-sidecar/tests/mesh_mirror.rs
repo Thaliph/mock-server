@@ -1764,6 +1764,8 @@ async fn rte_87_mode_mock_mirrors_nothing() {
         .observe(mimic_sidecar::mode::Announced {
             mode: Ok(mimic_core::Mode::Mock),
             factor: None,
+            tcp: None,
+            matching: None,
         })
         .await;
     client.send(request).await;

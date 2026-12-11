@@ -76,6 +76,7 @@ readable through a small API. [Concepts](Concepts) explains the parts.
 | [Egress endpoint](Egress-endpoint) | What each sidecar pulls from the controller |
 | [Egress aggregation](Egress-aggregation) | Outbound calls per pod, merged by the controller, outbound documents, fallback to older controllers |
 | [Reading the API](Reading-the-API) | The read API endpoints (reports, OpenAPI documents, load test runs) and example output |
+| [Multi-environment](Multi-environment) | Export the mocks of production, import them into dev, and the failure answers |
 | [Load test](Load-test) | Load-testing a mocked deployment: the `MimicLoadTest`, safety guarantees, results |
 | [Gateway](Gateway) | The mimic Gateway: enabling it, creating a Gateway, the generated objects, reading the status, what is refused |
 | [Monitoring](Monitoring) | Scrape objects, Valkey exporter, bundled Prometheus and Grafana, dashboards |

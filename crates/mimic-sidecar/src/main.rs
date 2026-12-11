@@ -65,7 +65,7 @@ fn main() -> ExitCode {
         Ok(ship) => ship,
         Err(e) => return mimic_runtime::config_failure(BINARY, &e),
     };
-    let egress = match EgressConfig::from_env(&env) {
+    let egress = match EgressConfig::from_env(&env, &tls.trust_dir) {
         Ok(egress) => egress,
         Err(e) => return mimic_runtime::config_failure(BINARY, &e),
     };
@@ -163,6 +163,9 @@ async fn run(
     let recording = mode.recording();
     let load = load.map(|config| Marker::new(config, mode.clone(), &mut metrics));
     let snapshot = Snapshot::new(mode);
+    snapshot
+        .restore(&egress.state_file, egress.max_bytes, &egress_metrics)
+        .await;
     let mock = Mock::with_budget(
         snapshot.clone(),
         max_pending,
