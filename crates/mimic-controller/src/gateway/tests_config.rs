@@ -195,3 +195,34 @@ fn gw_16_the_other_variables_are_checked_while_the_gateway_is_off() {
         assert!(error.contains(var), "{var}: {error}");
     }
 }
+
+#[test]
+fn gw_16_a_negative_quantity_or_a_request_over_its_limit_is_refused() {
+    for (value, reason) in [
+        (
+            r#"{"requests":{"cpu":"-1"},"limits":{"memory":"192Mi"}}"#,
+            "requests.cpu is not a quantity",
+        ),
+        (
+            r#"{"limits":{"memory":"-1Gi"}}"#,
+            "limits.memory is not a quantity",
+        ),
+        (
+            r#"{"requests":{"memory":"256Mi"},"limits":{"memory":"192Mi"}}"#,
+            "requests.memory is greater than limits.memory",
+        ),
+    ] {
+        let error = parse(
+            &[
+                ("MIMIC_GATEWAY_NAMESPACES", "shop"),
+                ("MIMIC_GATEWAY_RESOURCES", value),
+            ],
+            true,
+        )
+        .expect_err(value);
+        assert!(
+            error.contains("MIMIC_GATEWAY_RESOURCES") && error.contains(reason),
+            "{value}: {error}"
+        );
+    }
+}
