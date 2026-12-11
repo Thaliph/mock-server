@@ -304,6 +304,10 @@ impl Reconciler {
             tombstones: t.tombstones.clone(),
         });
         t.picture = Some(picture.clone());
+        #[cfg(test)]
+        {
+            t.copies += 1;
+        }
         Some(picture)
     }
 
