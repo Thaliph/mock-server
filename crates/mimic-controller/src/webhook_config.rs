@@ -69,8 +69,12 @@ impl WebhookConfig {
     }
 }
 
-/// `resources` of an injected container from the JSON in `var`, else `default`.
-fn resources(env: &Env, var: &str, default: &str) -> Result<ResourceRequirements, ConfigError> {
+/// `resources` of an injected container (or the gateway) from the JSON in `var`, else `default`.
+pub(crate) fn resources(
+    env: &Env,
+    var: &str,
+    default: &str,
+) -> Result<ResourceRequirements, ConfigError> {
     let value = env.optional(var).unwrap_or(default);
     let resources: ResourceRequirements =
         serde_json::from_str(value).map_err(|e| ConfigError::invalid(var, value, e))?;

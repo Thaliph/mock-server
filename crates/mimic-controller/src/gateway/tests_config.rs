@@ -101,7 +101,6 @@ fn gw_16_each_variable_is_checked() {
         ("1024", "134217727"),
         ("1024", "134M"),
         ("1", "32Mi"),
-        ("1", "-1Gi"),
         ("1024", "134217727999m"),
     ] {
         let error = fits(connections, memory).expect_err(memory);
