@@ -9,12 +9,10 @@ use super::{
     ADMIN_PORT, ADMIN_PORT_NAME, GATEWAY_API_VERSION, GATEWAY_LABEL, MANAGED_BY, MANAGER, MAX_NAME,
     Settings, UID,
 };
-use crate::inject::literal;
+use crate::inject::{INJECT_DISABLED, INJECT_LABEL, literal};
 
 /// `app.kubernetes.io/name` of the generated objects and pods.
 const APP_NAME: &str = "mimic-gateway";
-/// The pod label that keeps the webhook away (§7.1).
-const INJECT_LABEL: &str = "mimic.platform.io/inject";
 /// The gateway's entry point.
 const COMMAND: &str = "/usr/local/bin/mimic-sidecar";
 
@@ -136,7 +134,7 @@ pub fn objects(gw: &Gateway, acceptance: &Acceptance, settings: &Settings) -> Op
                 "metadata": {"labels": {
                     "app.kubernetes.io/name": APP_NAME,
                     GATEWAY_LABEL: gw.name,
-                    INJECT_LABEL: "disabled",
+                    INJECT_LABEL: INJECT_DISABLED,
                 }},
                 "spec": {
                     "automountServiceAccountToken": false,

@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 
 /// Label key read on namespaces and pods.
 pub const INJECT_LABEL: &str = "mimic.platform.io/inject";
+/// The value of [`INJECT_LABEL`] on a pod that the webhook leaves untouched.
+pub const INJECT_DISABLED: &str = "disabled";
 /// Name of the injected sidecar init container, also the idempotence marker.
 pub const SIDECAR_NAME: &str = "mimic-sidecar";
 /// Name of the injected iptables init container.
@@ -151,7 +153,7 @@ pub fn decide(
         .map(String::as_str);
     let deployment = deployment_of(pod);
     let selected = match (pod_label, namespace_mode) {
-        (Some("disabled"), _) => return Decision::Untouched(Untouched::PodDisabled),
+        (Some(INJECT_DISABLED), _) => return Decision::Untouched(Untouched::PodDisabled),
         (Some("enabled"), _) | (_, NamespaceMode::Enabled) => true,
         (_, NamespaceMode::Selected) => deployment.as_deref().is_some_and(&workload_exists),
         (_, NamespaceMode::Absent) => false,
