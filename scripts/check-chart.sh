@@ -1291,26 +1291,26 @@ gw_holds() { # gw_holds <render file> <message part> <expression part>...: that 
 }
 gw_holds "$tmp/gw-on.yaml" "metadata.labels must be exactly" "variables.labels.all(k, k in ['app.kubernetes.io/managed-by', 'app.kubernetes.io/name', 'gateway.networking.k8s.io/gateway-class-name', 'gateway.networking.k8s.io/gateway-name', 'mimic.platform.io/gateway'])" "size(variables.labels) == 5"
 gw_holds "$tmp/gw-on.yaml" "metadata.finalizers" "!has(variables.target.metadata.finalizers)"
-gw_holds "$tmp/gw-on.yaml" "spec.template.metadata.labels must be exactly" "['app.kubernetes.io/name', 'mimic.platform.io/gateway', 'mimic.platform.io/inject']" "size(object.spec.template.metadata.labels) == 3"
-gw_holds "$tmp/gw-on.yaml" "spec.template.metadata keys" "object.spec.template.metadata.all(k, k in ['labels', 'annotations']" \
-  "k == 'creationTimestamp' && dyn(object.spec.template.metadata.creationTimestamp) == null"
+gw_holds "$tmp/gw-on.yaml" "spec.template.metadata.labels must be exactly" "['app.kubernetes.io/name', 'mimic.platform.io/gateway', 'mimic.platform.io/inject']" "size(variables.spec.template.metadata.labels) == 3"
+gw_holds "$tmp/gw-on.yaml" "spec.template.metadata keys" "variables.spec.template.metadata.all(k, k in ['labels', 'annotations']" \
+  "k == 'creationTimestamp' && dyn(variables.spec.template.metadata.creationTimestamp) == null"
 # A CEL map literal holds one value type: the API server refuses a policy that mixes them without dyn().
 gw_holds "$tmp/gw-on.yaml" "the pod securityContext must be exactly" "{'runAsNonRoot': dyn(true), 'runAsUser': dyn(65532), 'runAsGroup': dyn(65532)"
 gw_holds "$tmp/gw-on.yaml" "the container securityContext must be exactly" "{'allowPrivilegeEscalation': dyn(false), 'readOnlyRootFilesystem': dyn(true)"
 gw_holds "$tmp/gw-on.yaml" "topologySpreadConstraints must be exactly" "'maxSkew': dyn(1)"
 gw_holds "$tmp/gw-on.yaml" "objects: metadata.annotations" "!has(object.metadata.annotations)" "request.operation == 'UPDATE'" "oldObject.metadata.annotations[k] == object.metadata.annotations[k]" "k in variables.admitted"
-gw_holds "$tmp/gw-on.yaml" "spec.template.metadata.annotations" "request.operation == 'UPDATE'" "oldObject.spec.template.metadata.annotations[k] == object.spec.template.metadata.annotations[k]" "k in variables.admitted"
-gw_holds "$tmp/gw-on.yaml" "deployment: spec keys" "object.spec.all(k, k in ['replicas', 'selector', 'strategy', 'template', 'revisionHistoryLimit', 'progressDeadlineSeconds'])"
+gw_holds "$tmp/gw-on.yaml" "spec.template.metadata.annotations" "request.operation == 'UPDATE'" "variables.oldSpec.template.metadata.annotations[k] == variables.spec.template.metadata.annotations[k]" "k in variables.admitted"
+gw_holds "$tmp/gw-on.yaml" "deployment: spec keys" "variables.spec.all(k, k in ['replicas', 'selector', 'strategy', 'template', 'revisionHistoryLimit', 'progressDeadlineSeconds'])"
 gw_holds "$tmp/gw-on.yaml" "deployment: pod spec keys" "variables.pod.all(k, k in ['containers', 'automountServiceAccountToken', 'enableServiceLinks', 'securityContext', 'topologySpreadConstraints', 'dnsPolicy', 'restartPolicy', 'terminationGracePeriodSeconds', 'schedulerName'])"
 gw_holds "$tmp/gw-on.yaml" "deployment: container keys" "variables.container.all(k, k in ['name', 'image', 'command', 'env', 'ports', 'readinessProbe', 'livenessProbe', 'resources', 'securityContext', 'imagePullPolicy', 'terminationMessagePath', 'terminationMessagePolicy'])"
 gw_holds "$tmp/gw-on.yaml" "deployment: env names" "['MIMIC_GATEWAY_PORTS', 'MIMIC_LOG', 'MIMIC_MAX_CONNECTIONS', 'MIMIC_ROLE']" "size(variables.container.env) == 4"
 gw_holds "$tmp/gw-on.yaml" "deployment: container port keys" "p.all(k, k in ['containerPort', 'name', 'protocol'])"
 gw_holds "$tmp/gw-on.yaml" "deployment: readinessProbe keys" "variables.container.readinessProbe.httpGet.all(k, k in ['path', 'port', 'scheme'])"
-gw_holds "$tmp/gw-on.yaml" "service: spec keys" "object.spec.all(k, k in ['type', 'selector', 'ports', 'sessionAffinity', 'internalTrafficPolicy', 'clusterIP', 'clusterIPs', 'ipFamilies', 'ipFamilyPolicy'])"
+gw_holds "$tmp/gw-on.yaml" "service: spec keys" "variables.spec.all(k, k in ['type', 'selector', 'ports', 'sessionAffinity', 'internalTrafficPolicy', 'clusterIP', 'clusterIPs', 'ipFamilies', 'ipFamilyPolicy'])"
 gw_holds "$tmp/gw-on.yaml" "service: port keys" "p.all(k, k in ['name', 'port', 'targetPort', 'protocol', 'nodePort'])"
-gw_holds "$tmp/gw-on.yaml" "service: clusterIP" "request.operation == 'CREATE'" "oldObject.spec.clusterIP"
-gw_holds "$tmp/gw-on.yaml" "service: nodePort" "request.operation == 'CREATE'" "oldObject.spec.ports.all(o, o.port != p.port || !has(o.nodePort) || o.nodePort == p.nodePort)"
-gw_holds "$tmp/gw-on.yaml" "poddisruptionbudget: spec keys" "object.spec.all(k, k in ['selector', 'maxUnavailable'])"
+gw_holds "$tmp/gw-on.yaml" "service: clusterIP" "request.operation == 'CREATE'" "variables.oldSpec.clusterIP"
+gw_holds "$tmp/gw-on.yaml" "service: nodePort" "request.operation == 'CREATE'" "variables.oldSpec.ports.all(o, o.port != p.port || !has(o.nodePort) || o.nodePort == p.nodePort)"
+gw_holds "$tmp/gw-on.yaml" "poddisruptionbudget: spec keys" "variables.spec.all(k, k in ['selector', 'maxUnavailable'])"
 [[ $(yq -r 'select(.kind == "ValidatingAdmissionPolicy" and .metadata.name == "mimic-gateway") | .spec.variables[] | select(.name == "admitted") | .expression' "$tmp/gw-on.yaml") == '[]' ]] \
   || fail "gw_21: the admitted annotations are not [] by default"
 gw_on --set 'gateway.admittedAnnotations={cloud.google.com/neg}' > "$tmp/gw-annotations.yaml"
@@ -1330,9 +1330,9 @@ gw_on --set gateway.serviceType=LoadBalancer --set gateway.maxReplicas=3 --set g
 for want in "'LoadBalancer'" "<= 3" "256Mi" "e.value == '2000'"; do
   grep -qF -- "$want" <<<"$(gw_policy "$tmp/gw-vals.yaml")" || fail "gw_21: the policy does not follow the gateway values ($want)"
 done
-gw_holds "$tmp/gw-vals.yaml" "service: spec keys" "object.spec.all(k, k in ['type', 'selector', 'ports', 'sessionAffinity', 'internalTrafficPolicy', 'externalTrafficPolicy', 'allocateLoadBalancerNodePorts', 'clusterIP', 'clusterIPs', 'ipFamilies', 'ipFamilyPolicy'])"
+gw_holds "$tmp/gw-vals.yaml" "service: spec keys" "variables.spec.all(k, k in ['type', 'selector', 'ports', 'sessionAffinity', 'internalTrafficPolicy', 'externalTrafficPolicy', 'allocateLoadBalancerNodePorts', 'clusterIP', 'clusterIPs', 'ipFamilies', 'ipFamilyPolicy'])"
 gw_on --set gateway.serviceType=NodePort > "$tmp/gw-nodeport.yaml"
-gw_holds "$tmp/gw-nodeport.yaml" "service: spec keys" "object.spec.all(k, k in ['type', 'selector', 'ports', 'sessionAffinity', 'internalTrafficPolicy', 'externalTrafficPolicy', 'clusterIP', 'clusterIPs', 'ipFamilies', 'ipFamilyPolicy'])"
+gw_holds "$tmp/gw-nodeport.yaml" "service: spec keys" "variables.spec.all(k, k in ['type', 'selector', 'ports', 'sessionAffinity', 'internalTrafficPolicy', 'externalTrafficPolicy', 'clusterIP', 'clusterIPs', 'ipFamilies', 'ipFamilyPolicy'])"
 echo "gw_21: default render without gateway objects; GatewayClass, namespaced RBAC, policy and variables with gateway.enabled"
 
 # refuse <message part> <helm flags...>: helm template of the gateway render with one fault fails with the message.
