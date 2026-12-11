@@ -1,4 +1,4 @@
-# Helpers shared by scripts/e2e.sh, scripts/e2e-load.sh and scripts/e2e-autoscaling.sh, sourced from the repository root.
+# Helpers shared by scripts/e2e.sh, scripts/e2e-load.sh, scripts/e2e-autoscaling.sh and scripts/e2e-gateway.sh, sourced from the repository root.
 # The cluster and image helpers read CLUSTER, NODE_IMAGE, SKIP_BUILD, IMAGE and INIT_IMAGE and set BUILT; the caller defines log().
 # shellcheck shell=bash disable=SC2329,SC2034 # the helpers are called by the scripts that source this file
 
@@ -18,6 +18,24 @@ series() { awk -v s="$2" '$1 == s { print $2; exit }' "$1"; }
 live_pods() {
   kubectl -n "$1" get pods -l "$2" -o json \
     | jq -r '.items[] | select(.metadata.deletionTimestamp == null and .status.phase == "Running") | .metadata.name'
+}
+
+# found <grep args>: 0 on a match, 1 on none; an error of grep stops the script.
+found() {
+  local status=0
+  grep "$@" >/dev/null || status=$?
+  if (( status > 1 )); then
+    echo "FAIL grep exited with status $status" >&2
+    exit 1
+  fi
+  return "$status"
+}
+
+# absent <kubectl get arguments>: the object is NotFound; any other error is not an absence.
+absent() {
+  local out
+  if out=$(kubectl get "$@" -o name 2>&1); then return 1; fi
+  [[ $out == *NotFound* ]]
 }
 
 # e2e_kubeconfig_init: allocates a private 0600 kubeconfig file and exports KUBECONFIG before any kind/kubectl call.
