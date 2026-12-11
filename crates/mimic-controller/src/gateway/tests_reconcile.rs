@@ -131,6 +131,42 @@ async fn gw_15_a_gateway_of_an_unknown_class_gets_nothing() {
     assert_eq!(state(&rig.metrics[0], "not_accepted"), 0);
 }
 
+#[tokio::test(start_paused = true)]
+async fn gw_15_a_pass_copies_no_table_when_nothing_served_changed() {
+    let rig = fixture(1);
+    let mut other = gateway_object("shop", "other", http(80));
+    other["spec"]["gatewayClassName"] = json!("other-class");
+    rig.api.put("Gateway", other);
+    rig.api
+        .put("Gateway", gateway_object("edge", "web", http(80)));
+    converged(&rig).await;
+    let copies = || rig.replicas[0].copies();
+    let c = copies();
+    for _ in 0..3 {
+        rig.pass(0).await;
+    }
+    assert_eq!(copies(), c, "a pass copies the tables again");
+    for _ in 0..3 {
+        rig.round(0).await;
+    }
+    assert_eq!(copies(), c, "an equal relist copies the tables again");
+    for (namespace, name) in [("shop", "other"), ("edge", "web")] {
+        rig.api.edit("Gateway", namespace, name, |g| {
+            g["spec"]["listeners"][0]["port"] = json!(81);
+        });
+    }
+    rig.round(0).await;
+    assert_eq!(copies(), c, "a stub edit copies the tables again");
+    tokio::time::sleep(Duration::from_secs(301)).await;
+    rig.pass(0).await;
+    assert_eq!(copies(), c, "the resync copies the tables again");
+    rig.api.edit("Gateway", "shop", "web", |g| {
+        g["spec"]["listeners"][0]["port"] = json!(8080);
+    });
+    rig.round(0).await;
+    assert_eq!(copies(), c + 1, "a served edit takes one new copy");
+}
+
 fn count(metrics: &GatewayMetrics, result: &str) -> u64 {
     metrics
         .reconciles

@@ -47,6 +47,9 @@ struct Tables {
     tombstones: BTreeSet<String>,
     /// The copy of the last pass, while no table changed: a retry or the resync copies nothing.
     picture: Option<Arc<Picture>>,
+    /// The copies `picture()` took.
+    #[cfg(test)]
+    copies: u64,
 }
 
 /// A copy of the tables a pass works on, taken once they all listed.
@@ -186,6 +189,12 @@ impl Reconciler {
         tables.picture = None;
         drop(tables);
         self.changes.send_modify(|n| *n += 1);
+    }
+
+    /// The table copies taken for passes so far.
+    #[cfg(test)]
+    pub(super) fn copies(&self) -> u64 {
+        lock(&self.tables).copies
     }
 
     /// The Gateway `namespace`/… of class `class` is served: converted in full and reconciled.
