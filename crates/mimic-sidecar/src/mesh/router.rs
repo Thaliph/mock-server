@@ -641,6 +641,40 @@ impl Router {
         }
     }
 
+    /// Takes one mirror slot for `port` under an already-held slots lock.
+    fn take_mirror_slot(
+        slots: &Arc<Slots>,
+        held: &mut (usize, BTreeMap<String, usize>),
+        port: &str,
+    ) -> Slot {
+        held.0 += 1;
+        *held.1.entry(port.to_string()).or_insert(0) += 1;
+        Slot {
+            slots: slots.clone(),
+            port: port.to_string(),
+        }
+    }
+
+    /// Fast-path mirror decision for a single drawn mirror (no `Vec` or `BTreeMap` allocation).
+    pub(crate) fn mirror_decide_one(
+        &self,
+        port: &str,
+        body: Body,
+        share: u64,
+    ) -> (Mirrored, Option<Slot>) {
+        let slots = &self.mirror_slots;
+        let mut held = lock(&slots.held);
+        let free_total = slots.max_total.saturating_sub(held.0);
+        let free_port = slots
+            .max_port
+            .saturating_sub(held.1.get(port).copied().unwrap_or(0));
+        let decision = mirror::decide_one(free_total, free_port, body, share);
+        let slot = decision
+            .holds_slot()
+            .then(|| Self::take_mirror_slot(slots, &mut held, port));
+        (decision, slot)
+    }
+
     /// What each mirror of a rule does (spec §7.9 "Mirrors"): `candidates` are drawn or not,
     /// each drawn one that sends takes a slot, held until the guard is dropped.
     pub(crate) fn mirror_decide(
@@ -667,14 +701,9 @@ impl Router {
             .zip(candidates)
             .map(|(decision, candidate)| {
                 let decision = decision?;
-                let slot = decision.holds_slot().then(|| {
-                    held.0 += 1;
-                    *held.1.entry(candidate.port.to_string()).or_insert(0) += 1;
-                    Slot {
-                        slots: slots.clone(),
-                        port: candidate.port.to_string(),
-                    }
-                });
+                let slot = decision
+                    .holds_slot()
+                    .then(|| Self::take_mirror_slot(slots, &mut held, candidate.port));
                 Some((decision, slot))
             })
             .collect()
