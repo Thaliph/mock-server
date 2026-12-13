@@ -719,8 +719,18 @@ impl Scope {
             return Err(Violation::Tunnels);
         }
         let mut hosts = false;
-        self.for_each_stats(&mut |s| hosts |= !s.hosts.is_empty());
-        if hosts { Err(Violation::Hosts) } else { Ok(()) }
+        let mut fields = false;
+        self.for_each_stats(&mut |s| {
+            hosts |= !s.hosts.is_empty();
+            fields |= s.samples().iter().any(|(_, sample)| sample.has_fields());
+        });
+        if hosts {
+            Err(Violation::Hosts)
+        } else if fields {
+            Err(Violation::Malformed)
+        } else {
+            Ok(())
+        }
     }
 
     /// The value detectors again on the literal segments and the gRPC paths; keys that become

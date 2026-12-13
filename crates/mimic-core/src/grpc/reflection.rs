@@ -155,7 +155,12 @@ impl Response {
                     bytes(raw)?;
                 }
                 4 => {
-                    let files = file_descriptors(bytes(raw)?)?;
+                    let used = match &response {
+                        Response::Files(held) => held.len(),
+                        _ => 0,
+                    };
+                    let limit = MAX_RESPONSE_ENTRIES.saturating_sub(used);
+                    let files = file_descriptors(bytes(raw)?, limit)?;
                     match &mut response {
                         Response::Files(held) => held.extend(files),
                         _ => response = Response::Files(files),
@@ -166,7 +171,12 @@ impl Response {
                     response = Response::Other;
                 }
                 6 => {
-                    let services = services(bytes(raw)?)?;
+                    let used = match &response {
+                        Response::Services(held) => held.len(),
+                        _ => 0,
+                    };
+                    let limit = MAX_RESPONSE_ENTRIES.saturating_sub(used);
+                    let services = services(bytes(raw)?, limit)?;
                     match &mut response {
                         Response::Services(held) => held.extend(services),
                         _ => response = Response::Services(services),
@@ -184,12 +194,12 @@ impl Response {
 }
 
 /// `FileDescriptorResponse`: the bytes of each `file_descriptor_proto` (1).
-fn file_descriptors(payload: &[u8]) -> Result<Vec<Vec<u8>>, ReflectionError> {
+fn file_descriptors(payload: &[u8], limit: usize) -> Result<Vec<Vec<u8>>, ReflectionError> {
     let mut files = Vec::new();
     let mut reader = Reader::new(payload);
     while let Some((number, raw)) = reader.next()? {
         if number == 1 {
-            if files.len() == MAX_RESPONSE_ENTRIES {
+            if files.len() >= limit {
                 return Err(ReflectionError::TooLarge);
             }
             files.push(bytes(raw)?.to_vec());
@@ -199,14 +209,14 @@ fn file_descriptors(payload: &[u8]) -> Result<Vec<Vec<u8>>, ReflectionError> {
 }
 
 /// `ListServiceResponse`: the `name` (1) of each `ServiceResponse` (1).
-fn services(payload: &[u8]) -> Result<Vec<String>, ReflectionError> {
+fn services(payload: &[u8], limit: usize) -> Result<Vec<String>, ReflectionError> {
     let mut names = Vec::new();
     let mut reader = Reader::new(payload);
     while let Some((number, raw)) = reader.next()? {
         if number != 1 {
             continue;
         }
-        if names.len() == MAX_RESPONSE_ENTRIES {
+        if names.len() >= limit {
             return Err(ReflectionError::TooLarge);
         }
         let mut name = String::new();

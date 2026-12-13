@@ -2,6 +2,8 @@
 //! the set of candidates, so any arrival order, and any partition merged later, gives the
 //! same samples.
 
+use std::collections::BTreeSet;
+
 use crate::compact::{Name, SortedMap, SortedSet};
 
 use serde::ser::SerializeMap;
@@ -11,9 +13,9 @@ use serde_json::value::RawValue;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::grpc::record::{MAX_MESSAGES, bucketed, is_protobuf_media, single_message, steps};
-use crate::grpc::redact::{Direction, FieldNames, GrpcRedactor};
-use crate::grpc::schema::Schema as GrpcSchema;
-use crate::grpc::wire::Message;
+use crate::grpc::redact::{Direction, FieldNames, GrpcRedactor, is_identifier};
+use crate::grpc::schema::{MAX_NAME_LEN, Schema as GrpcSchema};
+use crate::grpc::wire::{MAX_DEPTH, MAX_FIELD_NUMBER, MAX_FIELDS, Message, Value as WireValue};
 
 use super::check::Violation;
 use super::observed::{
@@ -155,32 +157,36 @@ impl Body {
         (&self.media, Value::Object(object))
     }
 
-    /// The body is parsed for the redaction only, and kept as text again.
-    fn redact(&mut self, redactor: &Redactor) {
+    /// The body is parsed for the redaction only, and kept as text again; returns any kept
+    /// gRPC field names for the redacted message.
+    fn redact(&mut self, redactor: &Redactor, names: &FieldNames) -> FieldNames {
         let mut value = self.value.value();
         if is_protobuf_media(&self.media) {
             // A message again (spec §7.3): what is not one is not kept.
-            let redacted = Message::from_json(&value).ok().and_then(|message| {
-                GrpcRedactor::new(redactor.clone(), Vec::new())
-                    .message("", Direction::Request, &message, &FieldNames::new())
-                    .ok()
-            });
-            self.value = Text::new(&redacted.map_or_else(
-                || Value::String(Placeholder::Secret.to_string()),
-                |m| m.to_json(),
-            ));
-            return;
+            let redacted = Message::from_json(&value)
+                .ok()
+                .and_then(|message| grpc_redacted(redactor, &message, names));
+            return match redacted {
+                Some((val, kept)) => {
+                    self.value = Text::new(&val);
+                    kept
+                }
+                None => {
+                    self.value = Text::new(&Value::String(Placeholder::Secret.to_string()));
+                    FieldNames::new()
+                }
+            };
         }
         if self.media != "application/x-www-form-urlencoded" {
             redactor.json(&mut value);
             self.value = Text::new(&value);
-            return;
+            return FieldNames::new();
         }
         let pairs = form_pairs(&value);
         // A form that does not have the shape the recorder gives it is not kept.
         if value.as_array().is_none_or(|a| a.len() != pairs.len()) {
             self.value = Text::new(&Value::String(Placeholder::Secret.to_string()));
-            return;
+            return FieldNames::new();
         }
         self.value = Text::new(&Value::Array(
             pairs
@@ -191,6 +197,7 @@ impl Body {
                 })
                 .collect(),
         ));
+        FieldNames::new()
     }
 
     fn shape(&self) -> u64 {
@@ -256,6 +263,100 @@ impl Fields {
         self.entries.clear();
         self.empty = false;
     }
+
+    fn to_field_names(&self) -> FieldNames {
+        let mut out = FieldNames::new();
+        for (key, name) in &self.entries {
+            if let Some(path) = parse_field_path(key) {
+                out.insert(path, name.clone());
+            }
+        }
+        out
+    }
+
+    fn check(&self, body: Option<&Body>, extra_messages: &[&Text]) -> Result<(), Violation> {
+        if self.is_absent() {
+            return Ok(());
+        }
+        if self.empty || self.entries.is_empty() || self.entries.len() > MAX_FIELD_NAMES {
+            return Err(Violation::Malformed);
+        }
+        let Some(body) = body.filter(|b| is_protobuf_media(&b.media)) else {
+            return Err(Violation::Malformed);
+        };
+        if serde_json::to_vec(self).map_or(usize::MAX, |v| v.len()) > MAX_FIELDS_JSON {
+            return Err(Violation::Malformed);
+        }
+        let mut held = BTreeSet::new();
+        if let Ok(msg) = Message::from_json(&body.value.value()) {
+            collect_paths(&msg, &mut held);
+        }
+        for extra in extra_messages {
+            if let Ok(msg) = Message::from_json(&extra.value()) {
+                collect_paths(&msg, &mut held);
+            }
+        }
+        let mut prev: Option<Vec<u32>> = None;
+        for (key, value) in &self.entries {
+            let path = parse_field_path(key).ok_or(Violation::Malformed)?;
+            if prev.as_ref().is_some_and(|p| &path <= p) {
+                return Err(Violation::Malformed);
+            }
+            prev = Some(path.clone());
+            if value.is_empty() || value.len() > MAX_NAME_LEN || !is_identifier(value) {
+                return Err(Violation::Malformed);
+            }
+            if !held.contains(&path) {
+                return Err(Violation::Malformed);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_field_path(key: &str) -> Option<Vec<u32>> {
+    if key.is_empty() {
+        return None;
+    }
+    let mut path = Vec::new();
+    for seg in key.split('.') {
+        if path.len() >= MAX_DEPTH || seg.is_empty() || seg.starts_with('0') {
+            return None;
+        }
+        let num: u32 = seg.parse().ok()?;
+        if !(1..=MAX_FIELD_NUMBER).contains(&num) || num.to_string() != seg {
+            return None;
+        }
+        path.push(num);
+    }
+    (!path.is_empty()).then_some(path)
+}
+
+fn collect_paths(message: &Message, out: &mut BTreeSet<Vec<u32>>) {
+    fn walk(
+        message: &Message,
+        path: &mut Vec<u32>,
+        depth: usize,
+        budget: &mut usize,
+        out: &mut BTreeSet<Vec<u32>>,
+    ) {
+        for field in &message.fields {
+            if *budget == 0 {
+                return;
+            }
+            *budget -= 1;
+            path.push(field.number);
+            out.insert(path.clone());
+            if let WireValue::Message(inner) = &field.value
+                && depth < MAX_DEPTH
+            {
+                walk(inner, path, depth + 1, budget, out);
+            }
+            path.pop();
+        }
+    }
+    let mut budget = MAX_FIELDS;
+    walk(message, &mut Vec::new(), 1, &mut budget, out);
 }
 
 impl Serialize for Fields {
@@ -334,12 +435,17 @@ struct Step {
 
 /// A gRPC message as its canonical JSON read again and redacted (spec §6.3); what is not a
 /// message is the secret placeholder.
-fn redact_message(redactor: &Redactor, message: &Text) -> Text {
+fn redact_message(redactor: &Redactor, message: &Text, names: &FieldNames) -> (Text, FieldNames) {
     let redacted = Message::from_json(&message.value())
         .ok()
-        .and_then(|m| grpc_redacted(redactor, &m, &FieldNames::new()))
-        .map(|(v, _)| v);
-    Text::new(&redacted.unwrap_or_else(|| Value::String(Placeholder::Secret.to_string())))
+        .and_then(|m| grpc_redacted(redactor, &m, names));
+    match redacted {
+        Some((val, kept)) => (Text::new(&val), kept),
+        None => (
+            Text::new(&Value::String(Placeholder::Secret.to_string())),
+            FieldNames::new(),
+        ),
+    }
 }
 
 /// The steps of a gRPC stream (spec §6.4): the messages after the first of the response, read
@@ -639,6 +745,11 @@ impl Sample {
         (hash, sample)
     }
 
+    /// Whether either side holds `fields` (including an explicit empty `"fields": {}`).
+    pub(super) fn has_fields(&self) -> bool {
+        !self.request.fields.is_absent() || !self.response.fields.is_absent()
+    }
+
     /// A status in 100..=599; bodies of a parsed media type and at most `MAX_BODY` bytes.
     pub(super) fn check(&self) -> Result<(), Violation> {
         if !(100..=599).contains(&self.response.status) {
@@ -657,6 +768,11 @@ impl Sample {
             return Err(Violation::Malformed);
         }
         self.check_stream()?;
+        self.request.fields.check(self.request.body.as_ref(), &[])?;
+        let stream_msgs: Vec<&Text> = self.response.stream.iter().map(|s| &s.message).collect();
+        self.response
+            .fields
+            .check(self.response.body.as_ref(), &stream_msgs)?;
         // `bytes` is what the sample budget counts: it must be the size of the content.
         let total = serde_json::to_vec(self).map_or(usize::MAX, |v| v.len());
         let digits = |n: String| n.len();
@@ -731,14 +847,29 @@ impl Sample {
                 *value = grpc.metadata(name, value);
             }
         }
+        let req_names = self.request.fields.to_field_names();
+        let resp_names = self.response.fields.to_field_names();
         if let Some(body) = &mut self.request.body {
-            body.redact(request_redactor);
+            let kept = body.redact(request_redactor, &req_names);
+            self.request.fields = Fields::bounded(&kept);
+        } else {
+            self.request.fields.clear();
         }
         if let Some(body) = &mut self.response.body {
-            body.redact(response_redactor);
-        }
-        for step in &mut self.response.stream {
-            step.message = redact_message(response_redactor, &step.message);
+            let mut kept = body.redact(response_redactor, &resp_names);
+            for step in &mut self.response.stream {
+                let (msg, step_kept) =
+                    redact_message(response_redactor, &step.message, &resp_names);
+                step.message = msg;
+                kept.extend(step_kept);
+            }
+            self.response.fields = Fields::bounded(&kept);
+        } else {
+            self.response.fields.clear();
+            for step in &mut self.response.stream {
+                let (msg, _) = redact_message(response_redactor, &step.message, &FieldNames::new());
+                step.message = msg;
+            }
         }
         let changed = before != (self.request.clone(), self.response.clone());
         if changed {

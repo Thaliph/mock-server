@@ -123,9 +123,60 @@ fn params(
     out
 }
 
+/// Field titles collected across all samples of the operation: dotted number path to the
+/// first field name in byte order (spec §7.6).
+fn grpc_titles(
+    e: &Endpoint<'_>,
+    extract: fn(&Sample) -> &[(String, String)],
+) -> BTreeMap<String, String> {
+    let mut titles: BTreeMap<String, String> = BTreeMap::new();
+    for (_, sample) in e.stats.samples().iter() {
+        for (path, name) in extract(sample) {
+            if name.len() <= crate::grpc::schema::MAX_NAME_LEN
+                && crate::grpc::redact::is_identifier(name)
+            {
+                titles
+                    .entry(path.clone())
+                    .and_modify(|cur| {
+                        if name < cur {
+                            *cur = name.clone();
+                        }
+                    })
+                    .or_insert_with(|| name.clone());
+            }
+        }
+    }
+    titles
+}
+
+fn apply_titles(schema: &mut Value, titles: &BTreeMap<String, String>, prefix: &str) {
+    let Some(obj) = schema.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::Object(props)) = obj.get_mut("properties") {
+        for (key, prop) in props.iter_mut() {
+            let path = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            if let Some(name) = titles.get(&path)
+                && let Some(prop_obj) = prop.as_object_mut()
+            {
+                prop_obj.insert("title".into(), Value::String(name.clone()));
+            }
+            apply_titles(prop, titles, &path);
+        }
+    }
+    if let Some(items) = obj.get_mut("items") {
+        apply_titles(items, titles, prefix);
+    }
+}
+
 /// `requestBody`: one entry per media type with its §6 schema and the samples' bodies.
 pub(super) fn request_body(e: &Endpoint<'_>, observed: &Value) -> Option<Value> {
     let bodies = observed["request"]["body"].as_object()?;
+    let titles = grpc_titles(e, Sample::request_fields);
     let mut content = Map::new();
     let mut counted = 0u64;
     for (media, m) in bodies
@@ -145,7 +196,11 @@ pub(super) fn request_body(e: &Endpoint<'_>, observed: &Value) -> Option<Value> 
         }
         let mut o = Map::new();
         if let Some(schema) = m.get("schema") {
-            o.insert("schema".into(), schema.clone());
+            let mut schema = schema.clone();
+            if crate::grpc::record::is_protobuf_media(media) && !titles.is_empty() {
+                apply_titles(&mut schema, &titles, "");
+            }
+            o.insert("schema".into(), schema);
         }
         if !list.is_empty() {
             o.insert("examples".into(), examples_map(list));
@@ -206,11 +261,16 @@ pub(super) fn responses(e: &Endpoint<'_>, observed: &Value) -> Value {
                 }
             }
         }
+        let titles = grpc_titles(e, Sample::response_fields);
         let mut content = Map::new();
         for (m, list) in media.into_iter().filter(|(m, _)| m != REF).take(MAX_MEDIA) {
             let mut o = Map::new();
             if let Some(schema) = observed["response"]["body"][&m].get("schema") {
-                o.insert("schema".into(), schema.clone());
+                let mut schema = schema.clone();
+                if crate::grpc::record::is_protobuf_media(&m) && !titles.is_empty() {
+                    apply_titles(&mut schema, &titles, "");
+                }
+                o.insert("schema".into(), schema);
             }
             if !list.is_empty() {
                 o.insert("examples".into(), examples_map(list));

@@ -717,6 +717,7 @@ fn grp_56_check_rejects_malformed_fields() {
     let mut json_val: serde_json::Value =
         serde_json::from_str(&no_grpc_body.to_json().expect("serialises")).expect("json");
     set_sample_fields(&mut json_val, "response", json!({"1": "name"}));
+    json_val["version"] = json!(3);
     assert_eq!(
         Report::parse_checked(&json_val.to_string(), 64, 16),
         Err(Violation::Malformed)
@@ -925,8 +926,8 @@ fn grp_56_re_redaction_uses_fields_prunes_subtrees_and_is_idempotent() {
     );
 
     // Now simulate subtree replacement at re-redaction: start with an unredacted subtree under
-    // field 4 (`label` -> `customsecret`), then add `customsecret` to controller `Redactor`.
-    let custom_msg = field("customsecret", 4, Some(11), Some(".pkg.Sub"));
+    // field 4 (`label` -> `custombox`), then add `custombox` to controller `Redactor`.
+    let custom_msg = field("custombox", 4, Some(11), Some(".pkg.Sub"));
     let sub_msg = message("Sub", &[field("inner", 1, Some(9), None)], &[]);
     let req_msg = message("Req", &[field("name", 1, Some(9), None), custom_msg], &[]);
     let proto = file_proto(
@@ -947,28 +948,25 @@ fn grp_56_re_redaction_uses_fields_prunes_subtrees_and_is_idempotent() {
     );
     assert_eq!(
         kv(single_sample(&custom_rep).request_fields()),
-        [("1", "name"), ("4", "customsecret"), ("4.1", "inner")]
+        [("1", "name"), ("4", "custombox"), ("4.1", "inner")]
     );
-    custom_rep.re_redact(&Redactor::new(["customsecret"]));
+    custom_rep.re_redact(&Redactor::new(["custombox"]));
     let s = single_sample(&custom_rep);
     assert_eq!(
         s.request_message().expect("msg").1["4"],
         serde_json::json!("mimic-secret")
     );
-    assert_eq!(
-        kv(s.request_fields()),
-        [("1", "name"), ("4", "customsecret")]
-    );
+    assert_eq!(kv(s.request_fields()), [("1", "name"), ("4", "custombox")]);
 
     // Idempotent.
     let mut again = custom_rep.clone();
-    again.re_redact(&Redactor::new(["customsecret"]));
+    again.re_redact(&Redactor::new(["custombox"]));
     assert_eq!(again, custom_rep);
 }
 
 #[test]
 fn grp_56_re_redaction_uses_response_fields_on_stream_steps() {
-    let custom_msg = field("customsecret", 4, Some(11), Some(".pkg.Sub"));
+    let custom_msg = field("custombox", 4, Some(11), Some(".pkg.Sub"));
     let sub_msg = message("Sub", &[field("inner", 1, Some(9), None)], &[]);
     let resp_msg = message("Resp", &[field("name", 1, Some(9), None), custom_msg], &[]);
     let proto = file_proto(
@@ -979,7 +977,7 @@ fn grp_56_re_redaction_uses_response_fields_on_stream_steps() {
     );
     let custom_schema = Schema::read([proto.as_slice()]).expect("reads");
     let m1 = frame(&decoded(json!({"1": "ann"})));
-    let m2 = frame(&decoded(json!({"4": {"1": "stream-secret"}})));
+    let m2 = frame(&decoded(json!({"4": {"1": "stream-plain"}})));
     let mut resp_bytes = Vec::new();
     resp_bytes.extend(&m1);
     let e1 = resp_bytes.len();
@@ -997,19 +995,16 @@ fn grp_56_re_redaction_uses_response_fields_on_stream_steps() {
     );
     assert_eq!(
         kv(single_sample(&report).response_fields()),
-        [("1", "name"), ("4", "customsecret"), ("4.1", "inner")]
+        [("1", "name"), ("4", "custombox"), ("4.1", "inner")]
     );
-    report.re_redact(&Redactor::new(["customsecret"]));
+    report.re_redact(&Redactor::new(["custombox"]));
     let s = single_sample(&report);
     let stream = s.response_stream();
     assert_eq!(stream.len(), 1);
     assert_eq!(stream[0].1["4"], serde_json::json!("mimic-secret"));
-    assert!(!report.to_json().expect("json").contains("stream-secret"));
+    assert!(!report.to_json().expect("json").contains("stream-plain"));
     // Subtree entry `4.1` is pruned while `1` and `4` survive.
-    assert_eq!(
-        kv(s.response_fields()),
-        [("1", "name"), ("4", "customsecret")]
-    );
+    assert_eq!(kv(s.response_fields()), [("1", "name"), ("4", "custombox")]);
 }
 
 // --- GRP-57: OpenAPI titles ------------------------------------------------------------
@@ -1021,7 +1016,10 @@ fn grp_57_openapi_titles_on_properties_nested_and_arrays() {
         "1": "ann",
         "2": "hunter2",
         "3": {"1": 7},
-        "7": [{"1": "home", "2": {"1": 9}}]
+        "7": [
+            {"1": "home", "2": {"1": 9}},
+            {"1": "work", "2": {"1": 10}}
+        ]
     })));
     let resp = frame(&decoded(json!({
         "1": "ann",

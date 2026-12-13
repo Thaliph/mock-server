@@ -517,16 +517,21 @@ async fn grp_62_fields_push_splits_into_grpc_serves_report_and_titles_and_reject
         crate::ui::UiMetrics::default(),
         std::sync::Arc::new(crate::resources::ResourceCache::default()),
     );
-    let rep_resp = ui
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("/v1/workloads/{}/pay/report", s.ns))
+    let ui_get = |path: String| {
+        let ui = ui.clone();
+        async move {
+            let mut req = Request::builder()
+                .uri(path)
+                .header("host", "localhost:8080")
                 .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+                .unwrap();
+            let peer: std::net::SocketAddr = "127.0.0.1:40000".parse().unwrap();
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(peer));
+            ui.oneshot(req).await.unwrap()
+        }
+    };
+    let rep_resp = ui_get(format!("/v1/workloads/{}/pay/report", s.ns)).await;
     assert_eq!(rep_resp.status(), 200);
     let rep_body = String::from_utf8(
         rep_resp
@@ -540,15 +545,7 @@ async fn grp_62_fields_push_splits_into_grpc_serves_report_and_titles_and_reject
     .unwrap();
     assert!(rep_body.contains("\"fields\":{\"1\":\"name\",\"2\":\"password\"}"));
 
-    let doc_resp = ui
-        .oneshot(
-            Request::builder()
-                .uri(format!("/v1/workloads/{}/pay/openapi/inbound-50051", s.ns))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let doc_resp = ui_get(format!("/v1/workloads/{}/pay/openapi/inbound-50051", s.ns)).await;
     assert_eq!(doc_resp.status(), 200);
     let doc_bytes = doc_resp.into_body().collect().await.unwrap().to_bytes();
     let doc: Value = serde_json::from_slice(&doc_bytes).unwrap();
@@ -582,6 +579,13 @@ async fn grp_62_fields_push_splits_into_grpc_serves_report_and_titles_and_reject
         &format!("\"bytes\":{new_b}"),
         1,
     );
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
     let bad_resp = push(&s, "pay", bad.into_bytes()).await;
     assert_eq!(bad_resp.status, 400);
+    drop(_guard);
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logs.contains("\"reason\":\"malformed\""),
+        "expected reason malformed in push log"
+    );
 }
