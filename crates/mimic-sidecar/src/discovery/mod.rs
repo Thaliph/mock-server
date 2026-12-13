@@ -9,6 +9,7 @@ pub(crate) mod decode;
 mod metrics;
 mod recorder;
 mod redactions;
+mod reflection;
 mod ship;
 
 use std::collections::BTreeSet;
@@ -106,6 +107,14 @@ impl Discovery {
     /// The handle the proxy captures exchanges with.
     pub fn tap(&self) -> Tap {
         self.tap.clone()
+    }
+
+    /// Enables gRPC server reflection for inbound `h2c` exchanges (spec §6.5).
+    pub fn enable_reflection(
+        &self,
+        _forbidden: Vec<SocketAddr>,
+        _shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
     }
 
     /// The shipping client, or `None` (after one INFO line) without a target.

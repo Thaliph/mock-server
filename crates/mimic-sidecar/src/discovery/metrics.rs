@@ -64,6 +64,7 @@ pub struct DiscoveryMetrics {
     pushes: Family<ResultLabel, Counter>,
     outbound_dropped: Counter,
     last_push: Gauge,
+    grpc_reflection: Family<ResultLabel, Counter>,
 }
 
 impl DiscoveryMetrics {
@@ -146,6 +147,12 @@ impl DiscoveryMetrics {
             "Time of the last acknowledged push, 0 before",
             Unit::Seconds,
             self.last_push.clone(),
+        );
+        // Lazy: `mimic_grpc_reflection_total` stays absent until a lookup completes or hits limit.
+        registry.register(
+            "grpc_reflection",
+            "gRPC server reflection lookups, by result",
+            self.grpc_reflection.clone(),
         );
     }
 
