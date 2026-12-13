@@ -7,7 +7,9 @@ header modifiers, timeouts, mirrors), **outlier detection**, a **circuit breaker
 delays for resilience tests) and, on the inbound side, an **admission contract** per pod; the rest comes in later
 milestones (see [What is coming](#what-is-coming)).
 It works the same in modes `none` and `discovery` (see [Concepts](Concepts)); in `mock` the mock
-answers and nothing is sent to a pod. It is on by default and has its own kill switches (below).
+answers, and nothing is sent to a pod except the connections to a `spec.mock.passthrough` destination, which go
+through the mesh as in `discovery` (see [Passthrough in mock](#passthrough-destinations-in-mock)).
+It is on by default and has its own kill switches (below).
 
 ## What it does today
 
@@ -24,7 +26,21 @@ For an in-scope call the sidecar waits up to 50 ms for the client's first bytes,
 | HTTP/1 request head (not `Upgrade`, not `CONNECT`) or the HTTP/2 preface (`h2c`) | **Per request**: each request goes to a pod, over a pooled connection to `<pod IP>:<target port>`. |
 | TLS that mimic intercepts ([TLS interception](TLS-interception)) | Decrypted, balanced per request, then **re-originated over TLS** to the pod. SNI is the one the app sent (none: `<name>.<namespace>.svc`) and the pod's certificate is verified against that name, never the pod IP. Hostname verification cannot be turned off, and a pod is never spoken to in cleartext. A route that sends such a request to another Service still verifies against the name the app sent, so the other Service's pods fail verification and the call is answered `503` (fails closed): route intercepted-TLS traffic only to Services whose certificates also cover the parent's name. |
 | Anything else client-first (binary protocols, TLS that is not intercepted) | **L4, per connection**: one pod is chosen, the bytes are relayed untouched. |
-| Silence for 50 ms, a first request with `Upgrade` or `CONNECT`, an opaque port, mode `mock` | The plain byte relay to the original destination, as without the mesh. |
+| Silence for 50 ms (in mode `mock`: silence for 1 s), a first request with `Upgrade` or `CONNECT`, an opaque port | The plain byte relay to the original destination, as without the mesh. |
+
+### Passthrough destinations in mock
+
+In mode `mock`, the sidecar still sends a connection to a `spec.mock.passthrough` destination through the mesh
+when the destination is in a fresh view with the mesh on. Routes, weighted backends, timeouts, retries, the
+breaker, outlier detection, mirrors and faults apply, as in `discovery`.
+This holds for cleartext HTTP/1, `h2c`, intercepted TLS, TLS passed through and opaque TCP. The sidecar decides once per connection. For TLS, the SNI
+decides (without SNI, the destination IP). For cleartext HTTP, the authority of the first request decides, or the
+destination IP. A connection that does not match passthrough is answered by the mock and never reaches a pod.
+
+A load test in `mock` therefore also reaches the route backends and the mirror Services of a passthrough
+destination. Retries add requests. These cases keep the byte relay to the original destination: a connection
+that sends no byte for 1 s, a connection to an opaque port, a destination outside the view, a stale view and
+`MIMIC_MESH=off`.
 
 **Choosing a pod**: power of two choices, least request. Two distinct endpoints are drawn at random
 and the one with the lower `(in_flight + 1) / weight` is taken; `in_flight` counts the requests of
@@ -465,7 +481,8 @@ query matches, then the oldest route, then the first rule written. The backend i
 request, and the request goes to a pod of that backend with **that backend's** retry policy and budget: retries
 and the fallback never leave the backend. `RequestHeaderModifier` is applied once, before the first try, and
 `ResponseHeaderModifier` to the final response head from the pod. Upgrade and `CONNECT` requests and L4
-connections are not routed, a stale view or mode `mock` routes nothing.
+connections are not routed, a stale view routes nothing, and mode `mock` routes nothing except a connection to a passthrough destination
+([Passthrough destinations in mock](#passthrough-destinations-in-mock)).
 
 **When nothing matches.** A port that has routes answers a request that no rule matches `404` with
 `x-mimic-error: no-route` (nothing is sent to a pod; the answer is not recorded by discovery). This is the
@@ -551,7 +568,7 @@ rules:
 - **A timeout is never retried** and asks nothing of the retry budget ([Retries](#retries)). The pod is not
   avoided either.
 - `0s` turns a timeout off, same as leaving it out. **There is no default timeout**: a request that no rule
-  routes (no route, a stale view, mode `mock`, `Upgrade`, `CONNECT`, L4) has none.
+  routes (no route, a stale view, mode `mock` except a passthrough destination, `Upgrade`, `CONNECT`, L4) has none.
 - Nothing in the request sets or extends a timeout: `grpc-timeout`, `x-envoy-upstream-rq-timeout-ms` and
   `x-mimic-*` fields are never read.
 - The expiry is in the access line (`result: timeout` and `timeout`, [Access logs](Access-logs)) and in
@@ -615,7 +632,8 @@ sent or failed ([Access logs](Access-logs)). Copies write no log line of their o
 records them.
 
 **Not mirrored**: a request that no rule matched, an answer `no-route`, `no-backend` or `invalid-backend`, a
-stale view, mode `mock`, an `Upgrade` or `CONNECT`, L4 connections.
+stale view, mode `mock` (except a passthrough destination, which is mirrored as in `discovery`), an `Upgrade` or
+`CONNECT`, L4 connections.
 
 > **Warning: copies carry the caller's credentials.** A copy is the request the backend sees: its
 > `Authorization` and `Cookie` fields, tokens in the query and the body go **unredacted** to the pods of the
@@ -735,9 +753,9 @@ field ([Retries](#retries)).
 **Never faulted**: callers without a sidecar or with the mesh off, calls the mock answers (mode `mock`),
 destinations outside the view, a stale view or a view of `"mesh": false`, `Upgrade` and `CONNECT` requests,
 L4-balanced connections (opaque TCP, TLS passed through: there is no request to answer), inbound traffic and mirror
-copies. A connection to a `spec.mock.passthrough` destination that was accepted in `none` or `discovery` stays
-mesh-routed after a switch to `mock`, and its requests are faulted; a passthrough connection accepted while in
-`mock` takes the byte relay and is not (#549): test faults on a passthrough destination in `discovery`. Every
+copies. A connection to a `spec.mock.passthrough` destination is mesh-routed in `mock` too, whether it was
+accepted before or after the switch (#549), so its requests are faulted as in `discovery`. A passthrough
+connection that is silent for 1 s, or that goes to an opaque port, keeps the byte relay and is not faulted. Every
 mesh-routed request is faulted the same way over cleartext HTTP/1, `h2c` and intercepted TLS.
 
 **What you see.** `mimic_mesh_faults_total{service,kind}` in the caller's sidecar counts each injection once
@@ -961,7 +979,16 @@ like any other. The generator counts the refusals of the targets' sidecars in th
 so a run above the contract shows its refusals instead of a latency collapse. The four steps (an open-model run
 without a contract at rising rates, a contract below the break, a second run, then the utilisation at the planned
 load) are in [Finding and setting the contract](Load-test#finding-and-setting-the-contract). The capacity is then
-`replicas × contract`; size the replicas (or the HPA) from it.
+`replicas × contract`; size the replicas from it, or let KEDA scale them on the utilisation.
+
+### Scaling on the contract
+
+KEDA can scale the Deployment on `mimic_admission_utilization`: a `ScaledObject` with one Prometheus trigger on
+`sum(mimic_admission_utilization{job="mimic-sidecar",namespace="shop",deployment="cart"})` and a threshold of `0.7`
+(70 % of the contract per pod), bounded by `maxReplicaCount`. Without a contract there is no series, and the HPA
+holds its replicas. Mimic ships the examples in `deploy/autoscaling/` and installs neither KEDA nor a `ScaledObject`;
+see [Autoscaling on the admission contract](Monitoring#autoscaling-on-the-admission-contract). Find the contract
+first with [Finding and setting the contract](Load-test#finding-and-setting-the-contract).
 
 ## Observability
 
@@ -1081,8 +1108,8 @@ INFO line `admission contract changed` are in [Monitoring](Monitoring#admission-
 - **An HTTP/1 app leaving a delayed request with a body is seen only when the delay ends**: its slot and its timer
   are held until then, at most 60 s. HTTP/2 streams and HTTP/1 requests without a body are released at once.
 - **Faults are drawn per caller sidecar**: `percent` is a share in expectation, not an exact count per window.
-  Callers without a sidecar, mocked calls, L4 connections, `Upgrade`, `CONNECT`, inbound traffic and a passthrough
-  connection accepted in mode `mock` (#549) are never faulted.
+  Callers without a sidecar, mocked calls, L4 connections, `Upgrade`, `CONNECT` and inbound traffic are never
+  faulted.
 - **The admission contract is per pod and does not tell callers apart.** The workload's capacity is
   `replicas × contract`, nothing is shared between pods, and one caller (or anyone who can reach the pod IP) can take
   every slot and token, so the other callers are refused too. It protects the app from overload; it is no access
@@ -1128,6 +1155,7 @@ INFO line `admission contract changed` are in [Monitoring](Monitoring#admission-
   ([Fault injection](#fault-injection)) are in.
 - **M5**: the admission contract is in ([Admission contract](#admission-contract)), and so are its metrics, the line
   `admission contract changed`, the dashboard rows and load tests counting refusals (#454,
-  [Monitoring](Monitoring#admission-metrics)); the HPA (#455) is coming.
+  [Monitoring](Monitoring#admission-metrics)), and so are the KEDA examples to scale on it (#455,
+  [Autoscaling](Monitoring#autoscaling-on-the-admission-contract)).
 - **M6**: north-south gateway. The GatewayClass `mimic` and the Gateway reconciler are in ([Gateway](Gateway)):
   each Gateway gets its own gateway pods, which answer `404` `no-route`. Routing comes with #457, HTTPS with #458.

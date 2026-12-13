@@ -31,6 +31,8 @@ async fn switch(rig: &Rig, mode: Mode) {
         .observe(Announced {
             mode: Ok(mode),
             factor: None,
+            tcp: None,
+            matching: None,
         })
         .await;
 }

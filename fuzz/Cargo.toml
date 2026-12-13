@@ -77,3 +77,17 @@ path = "fuzz_targets/mesh_strip.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "held_request"
+path = "fuzz_targets/held_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "asset"
+path = "fuzz_targets/asset.rs"
+test = false
+doc = false
+bench = false

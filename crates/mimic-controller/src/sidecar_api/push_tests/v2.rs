@@ -29,6 +29,7 @@ pub(super) fn outbound_report(authorities: &[&str]) -> Report {
                 head_ms: 3,
                 host: None,
                 grpc: false,
+                grpc_schema: None,
                 observation: Observation::default(),
             },
         );
@@ -266,7 +267,12 @@ async fn shr_09_a_hostile_last_seen_does_not_keep_stored_data_alive_past_the_ttl
     let mut stored = Report::join(inbound, Some(outbound));
     assert!(!stored.endpoints().is_empty());
     // The TTL is 30 days: one day past it, everything the push brought is expired.
-    mimic_core::discovery::store::drop_expired(&mut stored, today() + 31, 30);
+    mimic_core::discovery::store::drop_expired(
+        &mut stored,
+        today() + 31,
+        30,
+        &mimic_core::discovery::report::Direction::ALL,
+    );
     assert!(stored.endpoints().is_empty());
     assert_eq!(stored.authorities(), 0);
 }

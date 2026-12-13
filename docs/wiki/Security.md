@@ -38,8 +38,11 @@ See [Discovery and redaction](Discovery-and-redaction).
 
 Every pod the chart creates is Pod Security `restricted`, and so is every gateway pod that the controller creates. Application namespaces must be `privileged`
 for `mimic-init`. No mimic container mounts an app volume or the pod's API token. mimic's images are
-distroless (no shell). Valkey is the pinned upstream Alpine image (`valkey/valkey:9.0-alpine`, which has
-a shell). mimic's images are pinned by digest only when `image.digest` and `inject.initImage.digest`
+distroless (no shell). Valkey is the project's own image, `ghcr.io/thaliph/mimic-valkey`. It is built
+from the pinned upstream Alpine image (`valkey/valkey:9.1-alpine`, which has a shell) with `apk upgrade`,
+so a fixed CVE of an Alpine package does not wait for an upstream rebuild. A weekly workflow publishes it
+(signed with cosign, with provenance and an SBOM) after a Trivy scan, and the chart pins its index digest.
+mimic's images are pinned by digest only when `image.digest` and `inject.initImage.digest`
 are set; the default is the chart appVersion tag, so set both to pin them. CI scans images and checks
 dependencies with `cargo deny`.
 
@@ -58,8 +61,8 @@ Controller (ClusterRole / Role):
 | `httproutes`, `gateway.networking.k8s.io` (when `mesh.enabled`) | `get`, `list`, `watch` |
 | `httproutes/status`, `gateway.networking.k8s.io` (when `mesh.enabled`) | `patch` (JSON merge patch, field manager `mimic-mesh`) |
 | `gateways`, `gatewayclasses`, `gateway.networking.k8s.io`, cluster-wide (when `gateway.enabled`) | `get`, `list`, `watch` |
-| `gateways/status`, `gatewayclasses/status`, cluster-wide (when `gateway.enabled`) | `patch` (the Gateway status by server-side apply, field manager `mimic-gateway`) |
-| `deployments`, `services`, `poddisruptionbudgets`, only in the namespaces of `gateway.namespaces` (when `gateway.enabled`) | `get`, `create`, `patch`, `delete` (see [Gateway](#gateway)) |
+| `gatewayclasses/status`, cluster-wide (when `gateway.enabled`) | `patch` |
+| `gateways/status`, `deployments`, `services`, `poddisruptionbudgets`, only in the namespaces of `gateway.namespaces` (when `gateway.enabled`) | `patch` on `gateways/status` (server-side apply, field manager `mimic-gateway`); `get`, `create`, `patch`, `delete` on the objects (see [Gateway](#gateway)) |
 | Secrets, only `<release>-webhook-tls` and `<release>-tls-ca` in its namespace | `get`, `update` |
 
 No access to pods, ReplicaSets or other Secrets, no `create`, `update` or `delete` on any Gateway API object and nothing on `customresourcedefinitions`. Without `gateway.enabled` there is no write on Deployments and nothing on `gateways` or `gatewayclasses`. RBAC cannot narrow the `httproutes/status` patch to mimic's entries: the controller changes only `status.parents[]` entries of `controllerName: mimic.platform.io/mesh`, but a compromised controller could rewrite the status (never the `spec`) of any route. The mesh view a sidecar fetches holds the Services of its own namespace and the destinations its `MimicConfig` declares in a namespace that consents with a `ReferenceGrant`; a pod reads its own deployment's view only, and no Secret, label or annotation reaches a view. Whoever can `exec`/`get` the two Secrets
@@ -142,9 +145,8 @@ The [gateway](Gateway) is off by default (`gateway.enabled`). With `false` the c
 
 **RBAC.** The controller gets two kinds of rules:
 
-- cluster-wide: `get`, `list`, `watch` on `gateways` and `gatewayclasses`, and `patch` on `gateways/status` and
-  `gatewayclasses/status`;
-- namespaced: `get`, `create`, `patch`, `delete` on `deployments`, `services` and `poddisruptionbudgets`, through a
+- cluster-wide: `get`, `list`, `watch` on `gateways` and `gatewayclasses`, and `patch` on `gatewayclasses/status`;
+- namespaced: `patch` on `gateways/status` and `get`, `create`, `patch`, `delete` on `deployments`, `services` and `poddisruptionbudgets`, through a
   ClusterRole `<release>-gateway`. One RoleBinding in each namespace of `gateway.namespaces` binds it, and nothing
   else binds it (no ClusterRoleBinding).
 
@@ -161,12 +163,32 @@ Deployments, Services and PodDisruptionBudgets. It admits only:
 - a `DELETE` of an object with the labels `app.kubernetes.io/managed-by: mimic` and `mimic.platform.io/gateway`;
 - a `CREATE` or an `UPDATE` in a namespace of `gateway.namespaces`, of an object with those labels and one owner
   reference to the Gateway that the label names; an `UPDATE` only of an object that had those labels before;
+- objects whose labels are exactly the five labels of the generated objects, with no finalizer;
 - a Deployment of the fixed gateway shape: one container, the image of the chart by digest, the fixed `command`
-  and no `args`, the three `env` names with literal values, no volume, no host access, the exact security contexts,
-  replicas from 1 to `gateway.maxReplicas`, `resources` equal to `gateway.resources`;
+  and no `args`, exactly the four `env` names with literal values (`MIMIC_MAX_CONNECTIONS` equal to
+  `gateway.maxConnections`), no volume, no host access, the exact security contexts, replicas from 1 to
+  `gateway.maxReplicas`, `resources` equal to `gateway.resources`, and pod labels that are exactly
+  `app.kubernetes.io/name`, `mimic.platform.io/gateway` and `mimic.platform.io/inject: disabled`;
 - a Service of the type `gateway.serviceType`, with the gateway selector, no port 15100 and no `externalIPs`,
-  `externalName`, `loadBalancerIP`, `loadBalancerSourceRanges` or `loadBalancerClass`;
+  `externalName`, `loadBalancerIP`, `loadBalancerSourceRanges`, `loadBalancerClass` or `healthCheckNodePort`;
 - a PodDisruptionBudget with the gateway selector and `maxUnavailable: 1`.
+
+The policy checks these shapes by **key allowlists**: the Deployment `spec`, the pod `spec`, the container, its
+ports and probes, the Service `spec` and its ports, and the PodDisruptionBudget `spec` may hold only the keys that
+the controller writes, plus the keys that the API server sets by default, at their default values. So the policy
+also refuses `nodeSelector`, `dnsConfig`, `imagePullSecrets`, `resourceClaims`, `schedulingGates` and every field that
+a later Kubernetes version adds.
+
+**Annotations.** On `CREATE` the policy admits no annotation, on the objects and on the pod template. On `UPDATE`
+the controller cannot add or change an annotation key of the object in the cluster: other writers can (the
+Deployment controller, `kubectl rollout restart`). If a mutating webhook of your platform annotates the gateway
+objects (for example GKE's `cloud.google.com/neg`), list its keys in `gateway.admittedAnnotations`. Otherwise the
+policy refuses the controller's `CREATE`, and the Gateway stays `Programmed: False` with `gateway reconcile failed`
+in the log.
+
+**Service addresses.** The API server allocates `clusterIP`, `clusterIPs` and `nodePort` before the policy runs, so
+the policy admits any value on `CREATE`: a stolen controller token can choose a free cluster IP or node port when it
+creates a gateway Service. An `UPDATE` cannot change them.
 
 Each refusal message names the refused field. The full list is in section 7.10 of
 [the spec](https://github.com/Thaliph/mock-server/blob/main/docs/SPEC.md#710-the-mimic-gateway-m6).
@@ -177,10 +199,21 @@ real Gateway. A stolen controller token can still do these things in the listed 
 - create gateway objects of the fixed shape;
 - scale a gateway Deployment to `gateway.maxReplicas`;
 - change the ports of a gateway, or delete the gateway objects (a denial of service of the gateways);
-- write the status of any Gateway or GatewayClass.
+- write the status of any GatewayClass, and the status of any Gateway in the listed namespaces.
 
-It cannot run another image or command, mount a volume, use the host or add a capability. It cannot take over or
-delete an object without the labels of mimic, or select pods other than those labelled `mimic.platform.io/gateway`.
+It cannot run another image or command, mount a volume, use the host or add a capability. It cannot add a pod
+label or an annotation, pin the pods to nodes, or change their DNS. It cannot take over or delete an object without
+the labels of mimic, or select pods other than those labelled `mimic.platform.io/gateway`.
+
+**Gateways that mimic does not serve.** The controller watches `gateways` in all namespaces, so any namespace can
+send it Gateway events. For a Gateway of another class, or in a namespace that is not listed, it keeps only the
+namespace, the name and the class, and does no work: no status, no request. A change of such a Gateway that keeps
+its class starts no reconcile.
+
+**Connections.** Each gateway pod serves at most `gateway.maxConnections` connections, sized so that the pod stays
+inside its memory limit ([the memory rule](Gateway#the-memory-rule)). The cap counts all clients together: a client
+with many source addresses can fill it and delay other clients. Per-source limits belong to a load balancer or a
+WAF in front of the gateway.
 
 **The gateway pod.** It runs as UID and GID 65532, with `runAsNonRoot`, `RuntimeDefault` seccomp, a read-only root
 filesystem and all capabilities dropped. It has no service account token (`automountServiceAccountToken: false`), no
@@ -198,7 +231,8 @@ server, never an object body.
 - **Webhook (8443):** open to any source by default, because the API server's address depends on the
   cluster; narrow with `networkPolicy.webhookFrom`. It does not authenticate the API server, has no side
   effect, and bounds clients with `MIMIC_WEBHOOK_MAX_CONNECTIONS` and `MIMIC_WEBHOOK_REQUEST_TIMEOUT`.
-  `failurePolicy: Fail`: if it is down, pod creation in scope fails.
+  `failurePolicy: Ignore`, `timeoutSeconds: 2`: if it is down, the API server admits the pod without a
+  sidecar ([Operations](Operations#pods-without-a-sidecar)).
 - **Sidecar API (8444):** HTTPS with the webhook certificate; callers authenticate with a projected
   service-account token of audience `mimic.platform.io` (useless against the Kubernetes API), validated
   by `TokenReview`. Open to any source by default (injected pods can be anywhere); narrow with
@@ -270,6 +304,12 @@ The main ones (full list: [the spec](https://github.com/Thaliph/mock-server/blob
   policy checks the shape, not the intent ([Gateway](#gateway)). The no-match answer `x-mimic-error: no-route` tells
   any client that the edge is mimic. See [Gateway](Gateway#disable-unlist-upgrade) for what disabling and
   unlisting leave behind.
+- **Autoscaling with KEDA** (examples only, mimic installs none of it). Without `keda-auth-policy.yaml`, anyone who
+  can write a `ScaledObject` or `ScaledJob` in any namespace gets the external Prometheus token of the
+  `ClusterTriggerAuthentication` (#562): apply the policy with `scaledobject-external.yaml`, and use a read-only,
+  scoped token. Whoever can write a `ScaledObject` reads any series KEDA's Prometheus holds through the HPA's status;
+  a `queryFrom` peer reads every series; the KEDA operator pod is a cluster-wide scaler that can reach any pod; a
+  namespace writer can feed a fake series. See [Monitoring](Monitoring#limits).
 - **Release.** Images are rebuilt from the tagged commit; arm64 gets image checks and a scan but no kind
   e2e; repository admins can bypass the tag ruleset (a signature names its tag); signing depends on the public
   Sigstore service. This wiki is not versioned: `docs/wiki/` at a release tag documents that release.

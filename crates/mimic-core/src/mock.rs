@@ -2,30 +2,46 @@
 //! snapshot, the tiers, the answer and the latency draw. No I/O, no clock: the sidecar owns
 //! the sockets and the timers, and hands the draw its random numbers.
 
+mod applied;
 mod convergence;
 mod effective;
 mod index;
 mod latency;
+mod matching;
+mod relayed;
 mod signature;
+mod tcp;
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_applied;
+#[cfg(test)]
 mod tests_convergence;
+#[cfg(test)]
+mod tests_tcp;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::discovery::histogram::Histogram;
 
-pub use convergence::{Convergence, convergence};
-pub use effective::{DEFAULT_FACTOR, Effective, MockSettings, effective};
+pub use applied::{Applied, Condition, ConditionStatus, ModeAppliedInput, mode_applied};
+pub use convergence::{
+    Convergence, MAX_SETS, RelayedStatus, SetsStatus, convergence, relayed_status, sets_status,
+};
+pub use effective::{
+    DEFAULT_FACTOR, Effective, MockSettings, effective, missing_asset_etag, valid_asset_digest,
+};
 pub use index::Index;
 pub use latency::{
     MAX_DELAY_MS, MAX_FACTOR, Random, draw, factor_number, format_factor, offsets, parse_factor,
     parse_factor_header, parse_mode_header, scale,
 };
+pub use matching::{MatchPolicy, parse_match_header};
+pub use relayed::{Destination, MAX_RELAYED, MAX_RELAYED_BYTES, Relayed, relayed_header};
 pub use signature::{Signature, signature};
+pub use tcp::{Opaque, OpaqueAction, TcpPolicy, opaque, parse_tcp_header};
 
 /// A request as a mocked connection reads it. Bodies are already content-decoded and cut to
 /// the capture limit of spec §8.
@@ -76,6 +92,8 @@ pub enum Miss {
     Connect,
     Upgrade,
     Overload,
+    /// The request is not `exact` and the policy is `strict` (#607).
+    NoMatch,
 }
 
 impl Miss {
@@ -86,6 +104,7 @@ impl Miss {
             Miss::Connect => "connect",
             Miss::Upgrade => "upgrade",
             Miss::Overload => "overload",
+            Miss::NoMatch => "no_match",
         }
     }
 
@@ -115,6 +134,9 @@ pub struct Answer {
     pub(crate) trailers: Vec<(Box<str>, Box<str>)>,
     /// gRPC server streaming: the messages after the first, framed, with their recorded delay.
     pub(crate) steps: Vec<Step>,
+    /// gRPC: the names of the recorded trailers that were not kept, as no transport can send
+    /// them (spec §8, "Answer"). Never a value.
+    pub(crate) invalid: Vec<Box<str>>,
 }
 
 /// A message of a streamed answer after the first: its frame, and the recorded delay since the

@@ -48,6 +48,15 @@ impl PushConfig {
         let max_endpoints = number(env, "MIMIC_STORE_MAX_ENDPOINTS", 512, 1, 10_000)?;
         let var = "MIMIC_STORE_MAX_PUSH_ENDPOINTS";
         let max_push_endpoints = number(env, var, 256, 1, max_endpoints)?;
+        let ttl = duration(env, "MIMIC_STORE_TTL", 30 * DAY, 10, 365 * DAY)?;
+        let status_interval = duration(env, "MIMIC_STATUS_INTERVAL", 30, 1, 3600)?;
+        // A pinned asset keeps its expiry only while a status pass slides it (spec §7.4, §11.1).
+        if ttl < status_interval * 3 {
+            return Err(ConfigError::Rejected {
+                var: "MIMIC_STORE_TTL".into(),
+                reason: "must be at least three times MIMIC_STATUS_INTERVAL".into(),
+            });
+        }
         Ok(PushConfig {
             rate: number(env, "MIMIC_SIDECAR_API_RATE", 10, 1, 10_000)?,
             max_report: usize_of(max_report),
@@ -56,7 +65,7 @@ impl PushConfig {
             max_egress: usize_of(max_egress),
             egress_budget,
             store: StoreConfig {
-                ttl: duration(env, "MIMIC_STORE_TTL", 30 * DAY, 10, 365 * DAY)?,
+                ttl,
                 limits: Limits {
                     max_literals: number(env, "MIMIC_STORE_MAX_LITERALS", 32, 2, 1000)?,
                     max_endpoints,
@@ -70,8 +79,9 @@ impl PushConfig {
                     )?),
                 },
                 max_deployments: number(env, "MIMIC_STORE_MAX_DEPLOYMENTS", 50, 1, 100_000)?,
+                max_assets: number(env, "MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT", 8, 1, 64)?,
             },
-            status_interval: duration(env, "MIMIC_STATUS_INTERVAL", 30, 1, 3600)?,
+            status_interval,
             pod_window: duration(env, "MIMIC_STATUS_POD_WINDOW", 300, 1, DAY)?,
             ui_addr: env.parse_or("MIMIC_UI_ADDR", DEFAULT_UI)?,
         })
@@ -252,6 +262,34 @@ mod tests {
     }
 
     #[test]
+    fn map_06_a_ttl_below_three_status_intervals_is_refused_and_both_variables_are_named() {
+        // Exactly three intervals is the smallest valid pair.
+        let config = PushConfig::from_env(&env(&[
+            ("MIMIC_STORE_TTL", "90s"),
+            ("MIMIC_STATUS_INTERVAL", "30s"),
+        ]))
+        .unwrap();
+        assert_eq!(config.store.ttl, Duration::from_secs(90));
+        // The default interval (30 s) with a TTL of 20 s, and a TTL just under three intervals.
+        for pairs in [
+            &[("MIMIC_STORE_TTL", "20s")][..],
+            &[("MIMIC_STORE_TTL", "89s")][..],
+            &[("MIMIC_STORE_TTL", "10s"), ("MIMIC_STATUS_INTERVAL", "4s")][..],
+            &[("MIMIC_STORE_TTL", "2h"), ("MIMIC_STATUS_INTERVAL", "1h")][..],
+        ] {
+            let error = PushConfig::from_env(&env(pairs))
+                .err()
+                .unwrap_or_else(|| panic!("{pairs:?} was accepted"))
+                .to_string();
+            assert!(error.contains("MIMIC_STORE_TTL"), "{error}");
+            assert!(error.contains("MIMIC_STATUS_INTERVAL"), "{error}");
+            for (_, value) in pairs {
+                assert!(!error.contains(value), "{error}");
+            }
+        }
+    }
+
+    #[test]
     fn ctl_14_invalid_values_are_refused_and_named() {
         let invalid: &[(&str, &str)] = &[
             ("MIMIC_SIDECAR_API_RATE", "0"),
@@ -357,5 +395,36 @@ mod tests {
             (config.max_egress, config.egress_budget),
             (64 << 10, 64 << 10)
         );
+    }
+
+    #[test]
+    fn map_02_max_assets_per_deployment_has_default_and_bounds() {
+        let config = PushConfig::from_env(&env(&[])).expect("the defaults are valid");
+        assert_eq!(config.store.max_assets, 8);
+        assert_eq!(
+            PushConfig::from_env(&env(&[("MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT", "1")]))
+                .expect("min bound")
+                .store
+                .max_assets,
+            1
+        );
+        assert_eq!(
+            PushConfig::from_env(&env(&[("MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT", "64")]))
+                .expect("max bound")
+                .store
+                .max_assets,
+            64
+        );
+        for value in ["0", "65", "many", "-1"] {
+            let error =
+                PushConfig::from_env(&env(&[("MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT", value)]))
+                    .err()
+                    .expect("invalid max_assets refused");
+            assert!(
+                error
+                    .to_string()
+                    .contains("MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT")
+            );
+        }
     }
 }

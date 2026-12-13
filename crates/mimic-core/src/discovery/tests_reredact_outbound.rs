@@ -59,6 +59,7 @@ fn leaked_json(observation: Observation<'_>, authority: &str, sni: &[&str]) -> S
             head_ms: 1,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation,
         },
     );
@@ -305,6 +306,7 @@ fn shr_02_userinfo_in_an_h2_authority_never_reaches_the_report() {
             head_ms: 1,
             host: Some(&target),
             grpc: false,
+            grpc_schema: None,
             observation: Observation::default(),
         },
     );
@@ -334,6 +336,7 @@ fn two_scopes(a: &str, b: &str) -> Report {
                 head_ms: 1,
                 host: None,
                 grpc: false,
+                grpc_schema: None,
                 observation: Observation::default(),
             },
         );
@@ -461,6 +464,7 @@ fn shr_02_idempotent_and_unchanged_for_a_report_recorded_with_the_same_rules() {
             head_ms: 1,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation {
                 query: "key=v&ok=1",
                 req_headers: &[("x-anything", "v"), ("accept", "a/b")],

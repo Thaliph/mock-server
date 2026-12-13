@@ -30,6 +30,7 @@ fn record_outbound(report: &mut Report, authority: &str, path: &str, times: usiz
                 head_ms: 3,
                 host: None,
                 grpc: false,
+                grpc_schema: None,
                 observation: Observation::default(),
             },
         );

@@ -654,3 +654,26 @@ fn exp_22_two_hundred_deployments_render_within_200_ms() {
     assert!(map.nodes.len() >= 200 && !json.is_empty() && !svg.is_empty());
     assert!(took.as_millis() <= 200, "took {took:?}");
 }
+
+#[test]
+fn exp_22_unread_deployments_are_counted_in_dropped_and_svg_note() {
+    let sources = [
+        source("ns", "a", vec![call("b.ns.svc:80", 10, 0)]),
+        source("ns", "b", vec![]),
+    ];
+    let without = build(&sources, None, &Limits::default());
+    let with_unread = build_with_unread(&sources, None, &Limits::default(), 3);
+    assert_eq!(with_unread.nodes.len(), 2);
+    assert_eq!(with_unread.edges.len(), 1);
+    assert_eq!(with_unread.dropped, Dropped { nodes: 3, edges: 0 });
+    assert!(
+        with_unread.height > without.height,
+        "the dropped footer allocates height when unread deployments exist"
+    );
+    let svg = with_unread.to_svg();
+    well_formed(&svg).expect("well-formed");
+    assert!(
+        svg.contains("3 nodes and 0 edges left out"),
+        "the SVG footer reports unread deployments"
+    );
+}

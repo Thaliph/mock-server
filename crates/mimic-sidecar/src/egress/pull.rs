@@ -1,8 +1,10 @@
 //! The pull loop (spec §7.7): one pull at a time, every `MIMIC_EGRESS_PULL_INTERVAL`.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use mimic_core::Mode;
 use mimic_core::discovery::egress::{EgressSet, Refusal};
 use mimic_core::mock::Index;
 use mimic_core::proxy::tls::Backoff;
@@ -71,11 +73,14 @@ pub struct Puller {
     target: Target,
     interval: Duration,
     max_bytes: usize,
+    state_file: PathBuf,
     snapshot: Snapshot,
     metrics: EgressMetrics,
     backoff: Backoff,
     /// A failure streak is under way: its warning is written, a `200` or `304` ends it.
     failing: bool,
+    /// The last write of `state/egress.json` failed: its warning is written.
+    unsaved: bool,
     /// The controller refused `format=2` (it is of F13 or older): the pulls since, which ask
     /// `format=1` until `PROBE_EVERY` of them have passed (spec §7.7, "Pull client").
     format_one_pulls: Option<u32>,
@@ -103,10 +108,12 @@ impl Puller {
             target,
             interval: config.interval,
             max_bytes: config.max_bytes,
+            state_file: config.state_file,
             snapshot,
             metrics,
             backoff: Backoff::default(),
             failing: false,
+            unsaved: false,
             format_one_pulls: None,
         }))
     }
@@ -124,14 +131,18 @@ impl Puller {
         // app sends much traffic (spec §7.7).
         loop {
             let wait = self.pull().await;
-            sleep(wait).await;
+            // A view that changed the mode asks for the policy at once (spec §7.9, #608).
+            tokio::select! {
+                () = sleep(wait) => {}
+                () = self.snapshot.mode().pull_requested() => {}
+            }
         }
     }
 
     /// One pull; how long to wait before the next.
     async fn pull(&mut self) -> Duration {
         let (fetched, announced) = self.fetch().await;
-        let wait = self.settle(fetched);
+        let wait = self.settle(fetched, announced.as_ref());
         // After the snapshot of the same answer: a sidecar that enters mock answers from it.
         if let Some(announced) = announced {
             self.snapshot.mode().observe(announced).await;
@@ -140,7 +151,7 @@ impl Puller {
     }
 
     /// Keeps or replaces the snapshot; how long to wait before the next pull.
-    fn settle(&mut self, fetched: Fetched) -> Duration {
+    fn settle(&mut self, fetched: Fetched, announced: Option<&Announced>) -> Duration {
         match fetched {
             Fetched::Set {
                 set,
@@ -149,13 +160,27 @@ impl Puller {
                 etag,
                 bytes,
             } => {
+                // An *emptied* pull (spec §7.7): in mock, a set of no endpoint replaces a
+                // snapshot that had some, and the controller still says `mock`. The store
+                // lost the mocks. The mode is the one held before this answer.
+                let held = self.snapshot.endpoints();
+                let emptied = endpoints == 0
+                    && held > 0
+                    && self.snapshot.mode().mode() == Mode::Mock
+                    && announced.is_some_and(|a| a.mode == Ok(Mode::Mock));
                 self.snapshot.replace(set, etag, bytes, SystemTime::now());
-                self.metrics.pull("ok");
+                if emptied {
+                    self.metrics.pull("emptied");
+                    tracing::warn!(target: "egress", endpoints = held, "mock set emptied");
+                } else {
+                    self.metrics.pull("ok");
+                }
                 self.metrics.set_snapshot(endpoints, bytes);
                 self.metrics.set_last_pull(unix_now());
+                self.metrics.set_etag(self.snapshot.mock_set().as_deref());
                 tracing::debug!(
                     target: "egress",
-                    result = "ok",
+                    result = if emptied { "emptied" } else { "ok" },
                     bytes,
                     authorities,
                     endpoints,
@@ -168,6 +193,7 @@ impl Puller {
                 self.snapshot.touch(SystemTime::now());
                 self.metrics.pull("not_modified");
                 self.metrics.set_last_pull(unix_now());
+                self.metrics.set_etag(self.snapshot.mock_set().as_deref());
                 tracing::debug!(
                     target: "egress",
                     result = "not_modified",
@@ -237,6 +263,10 @@ impl Puller {
         if let Some(etag) = self.snapshot.etag() {
             request = request.header(reqwest::header::IF_NONE_MATCH, etag);
         }
+        // In mock, the relayed destinations (spec §7.7, #608); never a byte of a stream.
+        if let Some(relayed) = self.snapshot.mode().relayed_header() {
+            request = request.header("mimic-relayed", relayed);
+        }
         // Without the URL: it is the configured one, and nothing else is useful here.
         request.send().await.map_err(|e| {
             let error = e.without_url().to_string();
@@ -296,9 +326,9 @@ impl Puller {
         (fetched, announced)
     }
 
-    /// Reads the body of a `200`, at most `max_bytes` of it, and checks it. The buffer is
-    /// freed before the set is returned.
-    async fn read(&self, response: reqwest::Response) -> Fetched {
+    /// Reads the body of a `200`, at most `max_bytes` of it, and checks it. On acceptance, writes
+    /// `<MIMIC_TRUST_DIR>/state/egress.json` before freeing the buffer (`PUL-18`, `SNP-01`).
+    async fn read(&mut self, response: reqwest::Response) -> Fetched {
         let etag = response
             .headers()
             .get(reqwest::header::ETAG)
@@ -314,30 +344,44 @@ impl Puller {
             }
         };
         let bytes = body.len();
+        let path = self.state_file.clone();
         // On a blocking thread: parsing a large set must not stall the proxy's workers.
         let parsed = tokio::task::spawn_blocking(move || {
-            let parsed = std::str::from_utf8(&body)
+            let set = std::str::from_utf8(&body)
                 .map_err(|_| Refusal::Malformed)
-                .and_then(EgressSet::from_json);
+                .and_then(EgressSet::from_json)?;
+            let save_err = super::store::write(&path, &body).err();
             drop(body);
-            parsed.map(|set| {
-                let (authorities, endpoints) = (set.authorities.len(), set.endpoint_count());
-                (Index::build(set), authorities, endpoints)
-            })
+            let (authorities, endpoints) = (set.authorities.len(), set.endpoint_count());
+            Ok::<_, Refusal>((Index::build(set), authorities, endpoints, save_err))
         })
         .await;
         match parsed {
-            Ok(Ok((set, authorities, endpoints))) => Fetched::Set {
-                set,
-                authorities,
-                endpoints,
-                etag,
-                bytes,
-            },
+            Ok(Ok((set, authorities, endpoints, save_err))) => {
+                self.record_save(save_err);
+                Fetched::Set {
+                    set,
+                    authorities,
+                    endpoints,
+                    etag,
+                    bytes,
+                }
+            }
             Ok(Err(refusal)) => {
                 Fetched::Failed(Failure::refused("invalid", None, Some(refusal.reason())))
             }
             Err(e) => Fetched::Failed(Failure::error(None, Some(e.to_string()), None)),
+        }
+    }
+
+    fn record_save(&mut self, save_err: Option<String>) {
+        match save_err {
+            None => self.unsaved = false,
+            Some(reason) => {
+                if !std::mem::replace(&mut self.unsaved, true) {
+                    tracing::warn!(target: "egress", reason, "egress state not saved");
+                }
+            }
         }
     }
 }

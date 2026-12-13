@@ -34,6 +34,7 @@ fn record(r: &mut Report, direction: Direction, path: &str, status: u16, q: usiz
         head_ms: 1,
         host: None,
         grpc: false,
+        grpc_schema: None,
         observation: Observation {
             query: &query,
             ..Observation::default()

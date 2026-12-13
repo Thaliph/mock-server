@@ -25,6 +25,7 @@ fn outbound_exchange(report: &mut Report, authority: &str, path: &str, times: us
                 head_ms: 3,
                 host: None,
                 grpc: false,
+                grpc_schema: None,
                 observation: Observation::default(),
             },
         );
@@ -50,6 +51,7 @@ pub(super) fn push_v2(
         pod: pod.to_string(),
         seq: Some(SeqId::parse(SESSION, seq).expect("valid seq")),
         json: report.to_json().expect("serialises"),
+        is_final: false,
     }
 }
 

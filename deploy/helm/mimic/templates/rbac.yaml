@@ -2,6 +2,7 @@
 # release creates. The only create is TokenReview (sidecar API authentication, spec §7.2).
 # No pods, no other Secrets; Deployments are read for the mesh view (below): RBAC cannot limit a read to
 # metadata, so the grant covers whole Deployments cluster-wide, the controller only asks for their metadata.
+# The status pass reads the ready replicas of a Deployment (deployments/status, #606), with the mesh on or off.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -16,6 +17,13 @@ rules:
   - apiGroups: [mimic.platform.io]
     resources: [mimicworkloads/status]
     verbs: [patch]
+  # The ready replicas of a Deployment for the condition ModeApplied (spec §7.4, #606): one get per
+  # Deployment and pass. RBAC cannot limit the read to a field: the answer is the whole Deployment, the
+  # controller keeps status.readyReplicas only. No list, no watch, no write. Always rendered: the rule
+  # `get deployments` of the mesh below does not cover the subresource, and the mesh can be off.
+  - apiGroups: [apps]
+    resources: [deployments/status]
+    verbs: [get]
   - apiGroups: [admissionregistration.k8s.io]
     resources: [mutatingwebhookconfigurations]
     # list and watch are limited by name too: the controller watches only its own configuration.
@@ -59,13 +67,14 @@ rules:
     verbs: [patch]
   {{- end }}
   {{- if .Values.gateway.enabled }}
-  # The mimic Gateway (spec §7.10, M6): Gateways and GatewayClasses are read, and only their status is written.
-  # The objects of a Gateway are written through the namespaced ClusterRole of gateway.yaml, never from here.
+  # The mimic Gateway (spec §7.10, M6): Gateways and GatewayClasses are read, and GatewayClass status is written
+  # cluster-wide. Gateway status and Gateway objects are written only through the namespaced ClusterRole of
+  # gateway.yaml, never from here (#746).
   - apiGroups: [gateway.networking.k8s.io]
     resources: [gateways, gatewayclasses]
     verbs: [get, list, watch]
   - apiGroups: [gateway.networking.k8s.io]
-    resources: [gateways/status, gatewayclasses/status]
+    resources: [gatewayclasses/status]
     verbs: [patch]
   {{- end }}
   {{- if .Values.loadTest.enabled }}

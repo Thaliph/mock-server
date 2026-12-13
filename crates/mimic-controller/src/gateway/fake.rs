@@ -1,4 +1,4 @@
-//! A fake API server for the gateway reconciler (spec §12.30): one store of objects that
+//! A fake API server for the gateway reconciler (spec §12.47): one store of objects that
 //! records each call, answers an apply by replacing `labels`, `ownerReferences` and `spec`,
 //! moves `resourceVersion` and `generation` only on a change, and fails the calls scripted.
 //! `Rig` runs one `Reconciler` per replica on it, fed from the store through the real
@@ -33,8 +33,9 @@ pub(super) fn settings(namespaces: &[&str]) -> Settings {
         service_type: ServiceType::ClusterIP,
         image: "ghcr.io/thaliph/mimic-sidecar@sha256:00".into(),
         log: "info".into(),
-        resources: json!({"requests": {"cpu": "100m", "memory": "64Mi"},
-                          "limits": {"memory": "128Mi"}}),
+        resources: json!({"requests": {"cpu": "100m", "memory": "128Mi"},
+                          "limits": {"memory": "256Mi"}}),
+        max_connections: 512,
     }
 }
 
@@ -448,7 +449,7 @@ impl Rig {
         relist(
             self.of("Gateway")
                 .into_iter()
-                .filter_map(|v| convert::gateway(&dynamic(v)))
+                .filter_map(|v| convert::entry(&dynamic(v), |n, c| r.serves(n, c)))
                 .collect(),
             |e| r.feed_gateways(e),
         );

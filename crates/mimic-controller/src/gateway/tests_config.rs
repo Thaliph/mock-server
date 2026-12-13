@@ -32,8 +32,9 @@ fn gw_16_each_variable_is_checked() {
             service_type: ServiceType::ClusterIP,
             image: "mimic-sidecar:test".into(),
             log: "debug".into(),
-            resources: json!({"requests": {"cpu": "100m", "memory": "64Mi"},
-                              "limits": {"memory": "128Mi"}}),
+            resources: json!({"requests": {"cpu": "100m", "memory": "128Mi"},
+                              "limits": {"memory": "256Mi"}}),
+            max_connections: 512,
         }
     );
 
@@ -64,11 +65,51 @@ fn gw_16_each_variable_is_checked() {
     assert_eq!(
         on(
             "MIMIC_GATEWAY_RESOURCES",
-            r#"{"requests":{"cpu":"0.5","memory":"1e3"}}"#
+            r#"{"requests":{"cpu":"0.5","memory":"1e3"},"limits":{"memory":"0.3e9"}}"#
         )
         .resources,
-        json!({"requests": {"cpu": "0.5", "memory": "1e3"}})
+        json!({"requests": {"cpu": "0.5", "memory": "1e3"}, "limits": {"memory": "0.3e9"}})
     );
+    assert_eq!(on("MIMIC_GATEWAY_MAX_CONNECTIONS", "1").max_connections, 1);
+    // The budget of §7.10: 597 × 384 KiB + 32 MiB fits 256 MiB, 598 does not.
+    assert_eq!(
+        on("MIMIC_GATEWAY_MAX_CONNECTIONS", "597").max_connections,
+        597
+    );
+    let fits = |connections: &str, memory: &str| {
+        let resources = format!(r#"{{"limits":{{"memory":"{memory}"}}}}"#);
+        parse(
+            &[
+                ("MIMIC_GATEWAY_NAMESPACES", "shop"),
+                ("MIMIC_GATEWAY_MAX_CONNECTIONS", connections),
+                ("MIMIC_GATEWAY_RESOURCES", &resources),
+            ],
+            true,
+        )
+        .map(|s| s.expect("on").max_connections)
+    };
+    // Exactly the budget: 512 × 384 KiB + 32 MiB = 224 MiB = 234_881_024 B, in each notation.
+    assert_eq!(fits("512", "224Mi"), Ok(512));
+    assert_eq!(fits("512", "229376Ki"), Ok(512));
+    assert_eq!(fits("512", "234881024"), Ok(512));
+    assert_eq!(fits("512", "234881.024k"), Ok(512));
+    assert_eq!(fits("512", "234881024000m"), Ok(512));
+    assert_eq!(fits("512", "2.34881024e8"), Ok(512));
+    assert_eq!(fits("1000000", "400Gi"), Ok(1_000_000));
+    for (connections, memory) in [
+        ("513", "224Mi"),
+        ("598", "256Mi"),
+        ("512", "234881023"),
+        ("512", "234M"),
+        ("1", "32Mi"),
+        ("512", "234881023999m"),
+    ] {
+        let error = fits(connections, memory).expect_err(memory);
+        assert!(
+            error.contains("MIMIC_GATEWAY_MAX_CONNECTIONS") && error.contains("384 KiB"),
+            "{connections} with {memory}: {error}"
+        );
+    }
     let mut many: Vec<String> = (0..256).map(|i| format!("ns-{i}")).collect();
     assert_eq!(
         on("MIMIC_GATEWAY_NAMESPACES", &many.join(","))
@@ -107,6 +148,32 @@ fn gw_16_each_variable_is_checked() {
         ),
         ("MIMIC_GATEWAY_RESOURCES", r#"{"requests":{"memory":""}}"#),
         ("MIMIC_GATEWAY_RESOURCES", r#"{"claims":[{"name":"a"}]}"#),
+        (
+            "MIMIC_GATEWAY_RESOURCES",
+            r#"{"limits":{"memory":"192Mi"},"claims":[{"name":"gpu"}]}"#,
+        ),
+        (
+            "MIMIC_GATEWAY_RESOURCES",
+            r#"{"limits":{"memory":"192Mi"},"cpu":"1"}"#,
+        ),
+        // The memory budget needs a limit.
+        (
+            "MIMIC_GATEWAY_RESOURCES",
+            r#"{"requests":{"memory":"128Mi"}}"#,
+        ),
+        ("MIMIC_GATEWAY_RESOURCES", r#"{"limits":{"cpu":"1"}}"#),
+        (
+            "MIMIC_GATEWAY_RESOURCES",
+            r#"{"limits":{"memory":"192Mi"},"claims":[{"name":"gpu"}]}"#,
+        ),
+        (
+            "MIMIC_GATEWAY_RESOURCES",
+            r#"{"limits":{"memory":"192Mi"},"cpu":"1"}"#,
+        ),
+        ("MIMIC_GATEWAY_MAX_CONNECTIONS", "0"),
+        ("MIMIC_GATEWAY_MAX_CONNECTIONS", "1000001"),
+        ("MIMIC_GATEWAY_MAX_CONNECTIONS", "2000"),
+        ("MIMIC_GATEWAY_MAX_CONNECTIONS", "many"),
     ];
     let joined = many.join(",");
     for (var, value) in refused
@@ -136,8 +203,50 @@ fn gw_16_the_other_variables_are_checked_while_the_gateway_is_off() {
         ("MIMIC_GATEWAY_SERVICE_TYPE", "ExternalName"),
         ("MIMIC_GATEWAY_MAX_REPLICAS", "0"),
         ("MIMIC_GATEWAY_RESOURCES", "[]"),
+        ("MIMIC_GATEWAY_RESOURCES", r#"{"limits":{"cpu":"1"}}"#),
+        (
+            "MIMIC_GATEWAY_RESOURCES",
+            r#"{"limits":{"memory":"192Mi"},"claims":[{"name":"gpu"}]}"#,
+        ),
+        (
+            "MIMIC_GATEWAY_RESOURCES",
+            r#"{"limits":{"memory":"192Mi"},"cpu":"1"}"#,
+        ),
+        ("MIMIC_GATEWAY_MAX_CONNECTIONS", "0"),
+        ("MIMIC_GATEWAY_MAX_CONNECTIONS", "2000"),
     ] {
         let error = parse(&[(var, value)], false).expect_err(var);
         assert!(error.contains(var), "{var}: {error}");
+    }
+}
+
+#[test]
+fn gw_16_a_negative_quantity_or_a_request_over_its_limit_is_refused() {
+    for (value, reason) in [
+        (
+            r#"{"requests":{"cpu":"-1"},"limits":{"memory":"192Mi"}}"#,
+            "requests.cpu is not a quantity",
+        ),
+        (
+            r#"{"limits":{"memory":"-1Gi"}}"#,
+            "limits.memory is not a quantity",
+        ),
+        (
+            r#"{"requests":{"memory":"256Mi"},"limits":{"memory":"192Mi"}}"#,
+            "requests.memory is greater than limits.memory",
+        ),
+    ] {
+        let error = parse(
+            &[
+                ("MIMIC_GATEWAY_NAMESPACES", "shop"),
+                ("MIMIC_GATEWAY_RESOURCES", value),
+            ],
+            true,
+        )
+        .expect_err(value);
+        assert!(
+            error.contains("MIMIC_GATEWAY_RESOURCES") && error.contains(reason),
+            "{value}: {error}"
+        );
     }
 }

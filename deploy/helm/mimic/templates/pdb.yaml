@@ -12,3 +12,19 @@ spec:
     matchLabels:
       app.kubernetes.io/instance: {{ .Release.Name }}
       app.kubernetes.io/name: mimic-controller
+{{- if .Values.valkey.ha.enabled }}
+---
+# One Valkey pod down at a time (spec §7.3, HA-13): with 3 pods and a quorum of 2 Sentinels, a drain keeps both.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}-valkey
+  labels:
+    {{- include "mimic.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/name: mimic-valkey
+{{- end }}

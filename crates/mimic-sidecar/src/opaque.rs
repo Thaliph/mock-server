@@ -5,6 +5,7 @@
 
 use std::future::Future;
 use std::io;
+use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -108,9 +109,24 @@ pub async fn tunnel(
     mock_close: impl Future<Output = ()>,
 ) -> Tunnelled {
     let (client_socket, upstream_socket) = (client.socket(), upstream.socket());
-    let up_count = AtomicU64::new(to_upstream.len() as u64);
-    let down_count = AtomicU64::new(to_client.len() as u64);
+    let mut mock_close = pin!(mock_close);
+    let mut abort_signal = pin!(abort_signal);
+    // A close already due (a switch during detection) wins before any byte is written to
+    // either side (#608).
+    let closed = tokio::select! {
+        biased;
+        () = &mut mock_close => true,
+        () = std::future::ready(()) => false,
+    };
+    let (up, down) = if closed {
+        (0, 0)
+    } else {
+        (to_upstream.len() as u64, to_client.len() as u64)
+    };
+    let up_count = AtomicU64::new(up);
+    let down_count = AtomicU64::new(down);
     let result = match early {
+        _ if closed => Err(Ended::MockClosed),
         Some(Early::Shutdown) => Err(Ended::Shutdown),
         early => {
             let (up, down) = tokio::join!(send(upstream, &to_upstream), send(client, &to_client));
@@ -121,7 +137,11 @@ pub async fn tunnel(
                 _ => {
                     let (mut client_read, mut client_write) = tokio::io::split(&mut *client);
                     let (mut upstream_read, mut upstream_write) = tokio::io::split(&mut *upstream);
+                    // The close is polled first: no further copy once it is due.
                     tokio::select! {
+                        biased;
+                        () = &mut mock_close => Err(Ended::MockClosed),
+                        () = &mut abort_signal => Err(Ended::Shutdown),
                         r = async {
                             tokio::try_join!(
                                 copy(&mut client_read, Side::Client, &mut upstream_write, Side::Upstream, &up_count),
@@ -130,8 +150,6 @@ pub async fn tunnel(
                         } => r.map(|_| ()).map_err(|(side, e)| Ended::Failed(side, e)),
                         (side, e) = failed(client_socket.tcp(), Side::Client) => Err(Ended::Failed(side, e)),
                         (side, e) = failed(upstream_socket.tcp(), Side::Upstream) => Err(Ended::Failed(side, e)),
-                        () = abort_signal => Err(Ended::Shutdown),
-                        () = mock_close => Err(Ended::MockClosed),
                     }
                 }
             }

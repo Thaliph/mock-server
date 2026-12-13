@@ -9,12 +9,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mimic_core::discovery::redact::Redactor;
 use mimic_core::discovery::report::{Direction, Limits, Report};
 use mimic_core::discovery::status::Meta as StatusMeta;
 use mimic_core::discovery::store::{Kind, Refusal, drop_expired, merge_bounded_json};
+use mimic_core::mock::valid_asset_digest;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::histogram::Histogram;
@@ -22,6 +24,9 @@ use prometheus_client::registry::{Registry, Unit};
 use redis::aio::MultiplexedConnection;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot};
+
+use crate::valkey::{ConnectError, Connector};
+use crate::workloads::WorkloadCache;
 
 pub mod load;
 
@@ -107,7 +112,8 @@ local version = redis.call('HINCRBY', KEYS[2], 'version', 1)
 redis.call('HSET', KEYS[2], 'updated', now, 'exchanges', ARGV[9],
   'endpoints_inbound', ARGV[10], 'endpoints_outbound', ARGV[11],
   'sample_bytes', ARGV[12], 'report_bytes', ARGV[13],
-  'outbound_digest', version .. ':' .. ARGV[out_at + 1])
+  'outbound_digest', version .. ':' .. ARGV[out_at + 1],
+  'redaction_digest', ARGV[out_at + 4])
 redis.call('PEXPIRE', KEYS[2], ttl)
 for i = 15, 14 + n_pods do
   redis.call('HSET', KEYS[3], ARGV[i], now)
@@ -124,7 +130,160 @@ redis.call('ZADD', KEYS[5], now, ARGV[7])
 redis.call('PEXPIRE', KEYS[5], ttl)
 redis.call('ZADD', KEYS[6], now, ARGV[6] .. '/' .. ARGV[7])
 redis.call('PEXPIRE', KEYS[6], ttl)
+local sess_at = out_at + 5
+local n_open = tonumber(ARGV[sess_at])
+for i = 1, n_open do
+  local field = ARGV[sess_at + i]
+  redis.call('HSET', KEYS[12], field, now)
+  redis.call('HPEXPIRE', KEYS[12], field_ttl, 'FIELDS', 1, field)
+end
+local close_always_at = sess_at + 1 + n_open
+local n_close_always = tonumber(ARGV[close_always_at])
+for i = 1, n_close_always do
+  redis.call('HDEL', KEYS[12], ARGV[close_always_at + i])
+end
+local close_if_open_at = close_always_at + 1 + n_close_always
+local n_close_if_open = tonumber(ARGV[close_if_open_at])
+local hdel_closed = 0
+for i = 1, n_close_if_open do
+  hdel_closed = hdel_closed + redis.call('HDEL', KEYS[12], ARGV[close_if_open_at + i])
+end
+if redis.call('EXISTS', KEYS[12]) == 1 then
+  redis.call('PEXPIRE', KEYS[12], ttl)
+end
+return 1 + hdel_closed
+";
+
+/// Atomic sweep of open discovery sessions across replicas (spec §7.3, §7.4, SHP-02).
+/// Removes `<pod>/<session>` entries older than `ARGV[1]` (`cutoff_ms`) whose `<pod>` has no
+/// `:pulls` timestamp `>= cutoff_ms`, and returns the removed field names.
+const SWEEP_SESSIONS: &str = r"
+local cutoff = tonumber(ARGV[1])
+local entries = redis.call('HGETALL', KEYS[1])
+local expired = {}
+for i = 1, #entries, 2 do
+  local field = entries[i]
+  local ts = tonumber(entries[i + 1])
+  if not ts or ts < cutoff then
+    local slash = string.find(field, '/', 1, true)
+    local alive = false
+    if slash then
+      local pod = string.sub(field, 1, slash - 1)
+      local pull = redis.call('HGET', KEYS[2], pod)
+      if pull then
+        local pull_ms = tonumber(string.match(pull, ' (%d+)$'))
+        if pull_ms and pull_ms >= cutoff then
+          alive = true
+        end
+      end
+    end
+    if not alive then
+      if redis.call('HDEL', KEYS[1], field) == 1 then
+        table.insert(expired, field)
+      end
+    end
+  end
+end
+return expired
+";
+
+/// What a pull that carries `mock` does to the data of its deployment (spec §7.7): refreshes
+/// the four data keys and the two index entries, only while the deployment is in the index with
+/// a score that is not older than the TTL. It adds nothing to an index, so that the deployments
+/// that count against `MIMIC_STORE_MAX_DEPLOYMENTS` are those that a push put there.
+const KEEP_MOCK: &str = r"
+local ttl = tonumber(ARGV[1])
+local now = tonumber(ARGV[2])
+local at = redis.call('ZSCORE', KEYS[5], ARGV[3])
+if not at or tonumber(at) < now - ttl then return 0 end
+for i = 1, 4 do
+  redis.call('PEXPIRE', KEYS[i], ttl)
+end
+redis.call('ZADD', KEYS[5], 'XX', 'GT', now, ARGV[3])
+redis.call('PEXPIRE', KEYS[5], ttl)
+redis.call('ZADD', KEYS[6], 'XX', 'GT', now, ARGV[4])
+redis.call('PEXPIRE', KEYS[6], ttl)
 return 1
+";
+
+/// Pins an immutable format-2 egress snapshot in Valkey under `:asset:<sha256>` and `:assets`
+/// with `MIMIC_STORE_TTL` (#611). `KEYS[3]` is `:asset-sources` and `ARGV[6]` the canonical
+/// `source` of an import, empty for a pin (#709). `KEYS[4..]` are the asset keys of the members
+/// that `:assets` held when the caller read it, and `ARGV[7..]` are their digests in the same
+/// order: the script drops those whose key is gone, so that no pin can run between the check and
+/// the removal. An import writes its `source` field and sets the expiry of `:assets` and
+/// `:asset-sources`; a pin removes a field left by an expired import and keeps a persisted
+/// `:assets` persisted. `sync_assets` slides the expiries out to `MIMIC_STORE_TTL` on each pass
+/// while pinned. Returns `{0, pinned_at}` when the digest is already pinned, `{1, 0}` when it is
+/// new, `{-1, 0}` at the cap.
+const PIN_ASSET: &str = r"
+for i = 4, #KEYS do
+  if redis.call('EXISTS', KEYS[i]) == 0 then
+    redis.call('ZREM', KEYS[1], ARGV[i + 3])
+  end
+end
+local ttl = tonumber(ARGV[5])
+local at = redis.call('ZSCORE', KEYS[1], ARGV[3])
+if at and redis.call('EXISTS', KEYS[2]) == 1 then
+  return {0, tonumber(at)}
+end
+if not at and redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[1]) then
+  return {-1, 0}
+end
+redis.call('SET', KEYS[2], ARGV[4], 'PX', ttl)
+local idx_pttl = redis.call('PTTL', KEYS[1])
+redis.call('ZADD', KEYS[1], ARGV[2], ARGV[3])
+if ARGV[6] ~= '' then
+  redis.call('HSET', KEYS[3], ARGV[3], ARGV[6])
+  redis.call('PEXPIRE', KEYS[1], ttl)
+  redis.call('PEXPIRE', KEYS[3], ttl)
+else
+  redis.call('HDEL', KEYS[3], ARGV[3])
+  if idx_pttl ~= -1 then
+    redis.call('PEXPIRE', KEYS[1], ttl)
+  end
+end
+return {1, 0}
+";
+
+/// One pass of `sync_assets` over the members of `:assets` that the caller read (#611). `KEYS[2..]`
+/// are the asset keys of the valid members, `ARGV[4..3 + ARGV[3]]` their digests in the same order,
+/// and the digests after them are members that are not digests. A member whose key is gone is
+/// dropped in the same script that checks it, so that no pin can run between the check and the
+/// removal. `ARGV[1]` is `MIMIC_STORE_TTL` in ms and `ARGV[2]` the pinned digest (empty for none).
+/// `KEYS[n + 2]` is `:asset-sources`: the pass removes each field with no member of `:assets` and
+/// sets its expiry by the rule of `:assets` (#709).
+const SYNC_ASSETS: &str = r"
+local ttl = tonumber(ARGV[1])
+local n = tonumber(ARGV[3])
+local live = false
+for i = 1, n do
+  local pttl = redis.call('PTTL', KEYS[i + 1])
+  if pttl == -2 then
+    redis.call('ZREM', KEYS[1], ARGV[i + 3])
+  elseif ARGV[i + 3] == ARGV[2] then
+    live = true
+    redis.call('PEXPIRE', KEYS[i + 1], ttl)
+  elseif pttl == -1 then
+    redis.call('PEXPIRE', KEYS[i + 1], ttl)
+  end
+end
+for i = n + 4, #ARGV do
+  redis.call('ZREM', KEYS[1], ARGV[i])
+end
+if live or redis.call('PTTL', KEYS[1]) == -1 then
+  redis.call('PEXPIRE', KEYS[1], ttl)
+end
+local sources = KEYS[n + 2]
+for _, d in ipairs(redis.call('HKEYS', sources)) do
+  if not redis.call('ZSCORE', KEYS[1], d) then
+    redis.call('HDEL', sources, d)
+  end
+end
+if live or redis.call('PTTL', sources) == -1 then
+  redis.call('PEXPIRE', sources, ttl)
+end
+return 0
 ";
 
 /// A namespace, deployment or pod name that is not DNS-1123, or a session or sequence that
@@ -162,12 +321,32 @@ pub struct Keys {
     pub pods: String,
     /// The mode each pod's last egress pull carried (F10).
     pub pulls: String,
+    /// The checked `Mimic-Relayed` of each pod's last egress pull (#608).
+    pub relayed: String,
+    /// The normalised unquoted `ETag` of each pod's last egress pull (#610).
+    pub sets: String,
+    /// Sorted set of live pinned mock asset digests for the deployment (#611).
+    pub assets: String,
+    /// Hash of the `source` of each imported asset, by digest (#709).
+    pub asset_sources: String,
     pub seq: String,
+    /// Open discovery push sessions of this deployment (spec §7.3, #615).
+    pub sessions: String,
     pub ns_index: String,
     pub workloads: String,
+    /// The deployment's name in `ns_index`.
+    pub deployment: String,
+    /// The deployment's member of `workloads`: `<namespace>/<deployment>`.
+    pub member: String,
 }
 
 impl Keys {
+    /// Key holding the canonical format-2 `EgressSet` JSON for `digest` (#611).
+    pub fn asset(&self, digest: &str) -> String {
+        let base = self.meta.strip_suffix(":meta").unwrap_or(&self.meta);
+        format!("{base}:asset:{digest}")
+    }
+
     /// A temporary key of one write attempt (same hash tag as the other keys of the deployment).
     fn staged(&self, id: u128, part: &str) -> String {
         let base = self.meta.strip_suffix(":meta").unwrap_or(&self.meta);
@@ -187,9 +366,16 @@ pub fn keys(namespace: &str, deployment: &str) -> Result<Keys, NameError> {
         meta: format!("{base}:meta"),
         pods: format!("{base}:pods"),
         pulls: format!("{base}:pulls"),
+        relayed: format!("{base}:relayed"),
+        sets: format!("{base}:sets"),
+        assets: format!("{base}:assets"),
+        asset_sources: format!("{base}:asset-sources"),
         seq: format!("{base}:seq"),
+        sessions: format!("{base}:sessions"),
         ns_index: format!("mimic:v1:ns:{namespace}"),
         workloads: WORKLOADS_KEY.to_string(),
+        deployment: deployment.to_string(),
+        member: format!("{namespace}/{deployment}"),
     })
 }
 
@@ -243,6 +429,8 @@ pub struct Push {
     pub pod: String,
     pub seq: Option<SeqId>,
     pub json: String,
+    /// `final: true` on a `SIGTERM` shutdown push closes the session (spec §7.2, SHP-01).
+    pub is_final: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,6 +483,32 @@ pub struct StoreConfig {
     pub limits: Limits,
     /// `MIMIC_STORE_MAX_DEPLOYMENTS`, per namespace.
     pub max_deployments: usize,
+    /// `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT`, per deployment (#611).
+    pub max_assets: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinOutcome {
+    Created,
+    /// Already pinned, at this time (Unix ms).
+    Exists(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinError {
+    Name,
+    Cap,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetSummary {
+    pub digest: String,
+    pub pinned_at_ms: u64,
+    pub bytes: u64,
+    /// The raw `:asset-sources` field of the digest, as bytes (it may not be UTF-8); `None` when
+    /// there is no field.
+    pub source: Option<Vec<u8>>,
 }
 
 type Labels = Vec<(String, String)>;
@@ -310,6 +524,7 @@ pub struct StoreMetrics {
     duration: Histogram,
     report_bytes: Histogram,
     pushes: Family<Labels, Counter>,
+    sessions: Family<Labels, Counter>,
     refused: Family<Labels, Counter>,
     evicted: Family<Labels, Counter>,
     expired: Family<Labels, Counter>,
@@ -333,6 +548,7 @@ impl StoreMetrics {
                 67_108_864.0,
             ]),
             pushes: Family::default(),
+            sessions: Family::default(),
             refused: Family::default(),
             evicted: Family::default(),
             expired: Family::default(),
@@ -356,6 +572,11 @@ impl StoreMetrics {
         );
         registry.register("store_pushes", "Pushes by outcome", metrics.pushes.clone());
         registry.register(
+            "store_sessions",
+            "Discovery push sessions closed or expired",
+            metrics.sessions.clone(),
+        );
+        registry.register(
             "store_refused",
             "Growth refused by the bounded merge",
             metrics.refused.clone(),
@@ -376,6 +597,74 @@ impl StoreMetrics {
     fn write(&self, result: &str) {
         self.writes.get_or_create(&label("result", result)).inc();
     }
+
+    fn sessions(&self, end: &str, count: u64) {
+        if count > 0 {
+            self.sessions
+                .get_or_create(&label("end", end))
+                .inc_by(count);
+        }
+    }
+}
+
+enum SessionAction {
+    Open,
+    Close { count_always: bool },
+}
+
+struct SessionPlan {
+    open: Vec<String>,
+    close_always: Vec<String>,
+    close_if_open: Vec<String>,
+}
+
+/// Computes the per-session `:sessions` updates for a batch of pushes in order.
+fn session_actions(batch: &[Pending], outcomes: &[Outcome]) -> SessionPlan {
+    let mut by_field: BTreeMap<String, SessionAction> = BTreeMap::new();
+    for (pending, outcome) in batch.iter().zip(outcomes) {
+        let Some(seq) = &pending.push.seq else {
+            continue;
+        };
+        let field = seq.field(&pending.push.pod);
+        match (outcome, pending.push.is_final) {
+            (Outcome::Applied, false) => {
+                by_field.insert(field, SessionAction::Open);
+            }
+            (Outcome::Applied, true) => {
+                by_field.insert(field, SessionAction::Close { count_always: true });
+            }
+            (Outcome::Duplicate, false) => {}
+            (Outcome::Duplicate, true) => match by_field.get_mut(&field) {
+                Some(slot @ SessionAction::Open) => {
+                    *slot = SessionAction::Close { count_always: true };
+                }
+                Some(SessionAction::Close { .. }) => {}
+                None => {
+                    by_field.insert(
+                        field,
+                        SessionAction::Close {
+                            count_always: false,
+                        },
+                    );
+                }
+            },
+        }
+    }
+    let mut plan = SessionPlan {
+        open: Vec::new(),
+        close_always: Vec::new(),
+        close_if_open: Vec::new(),
+    };
+    for (field, action) in by_field {
+        match action {
+            SessionAction::Open => plan.open.push(field),
+            SessionAction::Close { count_always: true } => plan.close_always.push(field),
+            SessionAction::Close {
+                count_always: false,
+            } => plan.close_if_open.push(field),
+        }
+    }
+    plan
 }
 
 /// Stores `bytes` under the temporary `key`, a chunk per command. Every command renews the
@@ -478,12 +767,13 @@ enum Attempt {
 /// What a read of the parts gets: `:report`, `:outbound` and `:grpc`.
 type ReadParts = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
 
-/// What one write reads: `:report`, `:outbound`, `:grpc`, the `:meta` version and the `:seq` fields.
+/// What one write reads: `:report`, `:outbound`, `:grpc`, `:meta` (`version`, `redaction_digest`),
+/// and the `:seq` fields.
 type Read = (
     Option<Vec<u8>>,
     Option<Vec<u8>>,
     Option<Vec<u8>>,
-    Option<String>,
+    (Option<String>, Option<String>),
     Vec<Option<String>>,
 );
 
@@ -493,12 +783,18 @@ type Intruder = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 type Queues = BTreeMap<(String, String), Vec<Pending>>;
 
 pub struct Store {
-    client: redis::Client,
+    client: Connector,
     config: StoreConfig,
     metrics: StoreMetrics,
     connection: AsyncMutex<Option<MultiplexedConnection>>,
     script: redis::Script,
+    /// Atomic expiry sweep of open discovery sessions (spec §7.4, SHP-02).
+    sweep_sessions: redis::Script,
+    /// The script of a pull in mock (spec §7.7).
+    keep_mock: redis::Script,
     writers: Semaphore,
+    /// The cache of `MimicWorkload`s: the mode of a deployment decides what a write drops.
+    workloads: OnceLock<Arc<WorkloadCache>>,
     /// `:pulls` writes in flight (F10).
     pull_writes: Arc<Semaphore>,
     /// A deployment with a writer has an entry: the pushes waiting for its next write.
@@ -507,9 +803,14 @@ pub struct Store {
     logged: Mutex<BTreeSet<(String, String, String)>>,
     /// A failed write was logged and none succeeded since: one WARN per failure streak.
     failing: AtomicBool,
+    /// The refusal of a primary was logged and no write succeeded since (HA-12).
+    refused: AtomicBool,
     /// Test hook: `:pulls` writes wait while this is set.
     #[cfg(test)]
     pub stall_pulls: AtomicBool,
+    /// Test hook: the re-redactions of a stored report that the writes ran (#609).
+    #[cfg(test)]
+    pub redactions: std::sync::atomic::AtomicU64,
     /// Test hook: the next write panics.
     #[cfg(test)]
     panic_next_write: AtomicBool,
@@ -662,25 +963,437 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Store {
-    pub fn new(client: redis::Client, config: StoreConfig, metrics: StoreMetrics) -> Arc<Store> {
+    pub fn new(
+        client: impl Into<Connector>,
+        config: StoreConfig,
+        metrics: StoreMetrics,
+    ) -> Arc<Store> {
         Arc::new(Store {
-            client,
+            client: client.into(),
             config,
             metrics,
             connection: AsyncMutex::new(None),
             script: redis::Script::new(WRITE),
+            sweep_sessions: redis::Script::new(SWEEP_SESSIONS),
+            keep_mock: redis::Script::new(KEEP_MOCK),
             writers: Semaphore::new(MAX_WRITERS),
+            workloads: OnceLock::new(),
             pull_writes: Arc::new(Semaphore::new(MAX_PULL_WRITES)),
             #[cfg(test)]
             stall_pulls: AtomicBool::new(false),
             queues: Mutex::new(BTreeMap::new()),
             logged: Mutex::new(BTreeSet::new()),
             failing: AtomicBool::new(false),
+            refused: AtomicBool::new(false),
+            #[cfg(test)]
+            redactions: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             panic_next_write: AtomicBool::new(false),
             #[cfg(test)]
             intruder: Mutex::new(None),
         })
+    }
+
+    /// The `MimicWorkload` cache the writes read the effective mode from (spec §7.3, "Retention
+    /// in mock"). Set once.
+    pub fn set_workloads(&self, workloads: Arc<WorkloadCache>) {
+        let _ = self.workloads.set(workloads);
+    }
+
+    /// The `MimicWorkload` cache, once set.
+    pub(crate) fn workloads(&self) -> Option<&Arc<WorkloadCache>> {
+        self.workloads.get()
+    }
+
+    /// Whether the outbound part of the deployment is kept whatever its age: its effective mode
+    /// is `mock`, or the `MimicWorkload` cache has not synced (fail safe). A store without a
+    /// cache (tests) has no modes: nothing is kept.
+    fn in_mock(&self, namespace: &str, deployment: &str) -> bool {
+        self.workloads
+            .get()
+            .is_some_and(|w| !w.is_synced() || w.effective(namespace, deployment).mock)
+    }
+
+    /// Whether the `MimicWorkload` cache has listed. False without a cache: fail closed (#727).
+    pub fn workloads_synced(&self) -> bool {
+        self.workloads.get().is_some_and(|w| w.is_synced())
+    }
+
+    /// The `spec.discovery.redact` names of the deployment (§7), and a deterministic SHA-256
+    /// hex digest of them and of the built-in rules (the version of this build).
+    pub(crate) fn rules(&self, namespace: &str, deployment: &str) -> (String, Vec<String>) {
+        let mut names = self
+            .workloads
+            .get()
+            .map(|w| w.redact(namespace, deployment))
+            .unwrap_or_default();
+        names.sort();
+        names.dedup();
+        let mut input = Vec::new();
+        let pkg = env!("CARGO_PKG_VERSION").as_bytes();
+        input.extend_from_slice(&(pkg.len() as u64).to_le_bytes());
+        input.extend_from_slice(pkg);
+        for name in &names {
+            let bytes = name.as_bytes();
+            input.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            input.extend_from_slice(bytes);
+        }
+        (sha256_hex(&input), names)
+    }
+
+    /// Reads raw `:asset:<digest>` bytes from Valkey without hashing on the async executor (#611).
+    pub async fn read_asset_raw(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        digest: &str,
+    ) -> Result<Option<Vec<u8>>, ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        if !valid_asset_digest(digest) {
+            return Ok(None);
+        }
+        let mut conn = self
+            .connection()
+            .await
+            .map_err(|_| ReadError::Unavailable)?;
+        match redis::cmd("GET")
+            .arg(k.asset(digest))
+            .query_async(&mut conn)
+            .await
+        {
+            Ok(bytes) => Ok(bytes),
+            Err(e) => Err(self.read_failed(e).await),
+        }
+    }
+
+    /// Reads `:asset:<digest>` and checks its SHA-256 against `digest` on a blocking thread (#611).
+    /// Fails closed to `Ok(None)` when absent or tampered.
+    #[cfg(test)]
+    pub async fn read_asset(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        digest: &str,
+    ) -> Result<Option<Vec<u8>>, ReadError> {
+        let Some(bytes) = self.read_asset_raw(namespace, deployment, digest).await? else {
+            return Ok(None);
+        };
+        let expected = digest.to_string();
+        let checked = tokio::task::spawn_blocking(move || {
+            if sha256_hex(&bytes) == expected {
+                Some(bytes)
+            } else {
+                None
+            }
+        })
+        .await
+        .map_err(|_| ReadError::Unreadable)?;
+        if checked.is_none() {
+            tracing::error!(
+                namespace,
+                deployment,
+                asset = digest,
+                "pinned mock asset unreadable"
+            );
+        }
+        Ok(checked)
+    }
+
+    /// The time (Unix ms) at which `digest` was pinned: its score in `:assets`; `None` when it is
+    /// not a member (#709).
+    pub async fn asset_pinned_at(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        digest: &str,
+    ) -> Result<Option<u64>, ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        if !valid_asset_digest(digest) {
+            return Ok(None);
+        }
+        let mut conn = self
+            .connection()
+            .await
+            .map_err(|_| ReadError::Unavailable)?;
+        match redis::cmd("ZSCORE")
+            .arg(&k.assets)
+            .arg(digest)
+            .query_async::<Option<f64>>(&mut conn)
+            .await
+        {
+            Ok(score) => Ok(score.map(|s| if s >= 0.0 { s as u64 } else { 0 })),
+            Err(e) => Err(self.read_failed(e).await),
+        }
+    }
+
+    /// True when `:asset:<digest>` exists in Valkey (#611).
+    pub async fn asset_exists(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        digest: &str,
+    ) -> Result<bool, ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        if !valid_asset_digest(digest) {
+            return Ok(false);
+        }
+        let mut conn = self
+            .connection()
+            .await
+            .map_err(|_| ReadError::Unavailable)?;
+        match redis::cmd("EXISTS")
+            .arg(k.asset(digest))
+            .query_async::<i64>(&mut conn)
+            .await
+        {
+            Ok(n) => Ok(n == 1),
+            Err(e) => Err(self.read_failed(e).await),
+        }
+    }
+
+    /// Byte size (`STRLEN`) of `:asset:<digest>` (#611).
+    pub async fn asset_len(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        digest: &str,
+    ) -> Result<u64, ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        if !valid_asset_digest(digest) {
+            return Ok(0);
+        }
+        let mut conn = self
+            .connection()
+            .await
+            .map_err(|_| ReadError::Unavailable)?;
+        match redis::cmd("STRLEN")
+            .arg(k.asset(digest))
+            .query_async(&mut conn)
+            .await
+        {
+            Ok(len) => Ok(len),
+            Err(e) => Err(self.read_failed(e).await),
+        }
+    }
+
+    /// Pins canonical format-2 `EgressSet` `bytes` under `digest` with `MIMIC_STORE_TTL` (#611).
+    pub async fn pin_asset(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        digest: &str,
+        bytes: &[u8],
+        now_ms: u64,
+    ) -> Result<PinOutcome, PinError> {
+        self.store_asset(namespace, deployment, digest, bytes, now_ms, None)
+            .await
+    }
+
+    /// The import variant of `pin_asset` (§7.5 step 9): also stores the canonical `source` (#709).
+    pub async fn import_asset(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        digest: &str,
+        bytes: &[u8],
+        now_ms: u64,
+        source: &mimic_core::asset::Source,
+    ) -> Result<PinOutcome, PinError> {
+        // Never an empty text: the script reads it as a pin and stores no field.
+        let source = serde_json::to_string(source).map_err(|_| PinError::Name)?;
+        self.store_asset(namespace, deployment, digest, bytes, now_ms, Some(&source))
+            .await
+    }
+
+    /// Stores `bytes` under `digest`, with the `source` field of an import (`None` for a pin).
+    async fn store_asset(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        digest: &str,
+        bytes: &[u8],
+        now_ms: u64,
+        source: Option<&str>,
+    ) -> Result<PinOutcome, PinError> {
+        let k = keys(namespace, deployment).map_err(|_| PinError::Name)?;
+        if !valid_asset_digest(digest) {
+            return Err(PinError::Name);
+        }
+        let hash_ok = {
+            let expected = digest.to_string();
+            let owned = bytes.to_vec();
+            tokio::task::spawn_blocking(move || sha256_hex(&owned) == expected)
+                .await
+                .unwrap_or(false)
+        };
+        if !hash_ok {
+            return Err(PinError::Name);
+        }
+        let mut conn = self.connection().await.map_err(|_| PinError::Unavailable)?;
+        let members: Vec<String> = match redis::cmd("ZRANGE")
+            .arg(&k.assets)
+            .arg(0)
+            .arg(-1)
+            .query_async(&mut conn)
+            .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                self.failed(e).await;
+                return Err(PinError::Unavailable);
+            }
+        };
+        #[cfg(test)]
+        let intruder = lock(&self.intruder).take();
+        #[cfg(test)]
+        if let Some(intruder) = intruder {
+            intruder.await;
+        }
+        let ttl_ms = u64::try_from(self.config.ttl.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let raw = redis::Script::new(PIN_ASSET);
+        let mut script = raw.prepare_invoke();
+        script
+            .key(&k.assets)
+            .key(k.asset(digest))
+            .key(&k.asset_sources)
+            .arg(self.config.max_assets as u64)
+            .arg(now_ms)
+            .arg(digest)
+            .arg(bytes)
+            .arg(ttl_ms)
+            .arg(source.unwrap_or(""));
+        for m in &members {
+            script.key(k.asset(m));
+        }
+        for m in &members {
+            script.arg(m);
+        }
+        let (code, pinned_at): (i64, u64) = match script.invoke_async(&mut conn).await {
+            Ok(c) => c,
+            Err(e) => {
+                self.failed(e).await;
+                return Err(PinError::Unavailable);
+            }
+        };
+        match code {
+            0 => Ok(PinOutcome::Exists(pinned_at)),
+            1 => Ok(PinOutcome::Created),
+            _ => Err(PinError::Cap),
+        }
+    }
+
+    /// Lists live pinned assets of `<namespace>/<deployment>`, newest first (#611).
+    pub async fn list_assets(
+        &self,
+        namespace: &str,
+        deployment: &str,
+    ) -> Result<Vec<AssetSummary>, ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        let mut conn = self
+            .connection()
+            .await
+            .map_err(|_| ReadError::Unavailable)?;
+        let raw: Vec<(String, f64)> = match redis::cmd("ZREVRANGE")
+            .arg(&k.assets)
+            .arg(0)
+            .arg(-1)
+            .arg("WITHSCORES")
+            .query_async(&mut conn)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return Err(self.read_failed(e).await),
+        };
+        let candidates: Vec<(String, u64)> = raw
+            .into_iter()
+            .filter(|(d, _)| valid_asset_digest(d))
+            .map(|(d, s)| (d, if s >= 0.0 { s as u64 } else { 0 }))
+            .collect();
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut pipe = redis::pipe();
+        for (d, _) in &candidates {
+            pipe.cmd("STRLEN").arg(k.asset(d));
+            pipe.cmd("HGET").arg(&k.asset_sources).arg(d);
+        }
+        let found: Vec<(u64, Option<Vec<u8>>)> = match pipe.query_async(&mut conn).await {
+            Ok(f) => f,
+            Err(e) => return Err(self.read_failed(e).await),
+        };
+        Ok(candidates
+            .into_iter()
+            .zip(found)
+            .filter(|(_, (len, _))| *len > 0)
+            .map(|((digest, pinned_at_ms), (bytes, source))| AssetSummary {
+                digest,
+                pinned_at_ms,
+                bytes,
+                source,
+            })
+            .collect())
+    }
+
+    /// Syncs Valkey expirations of pinned and unpinned assets for `<namespace>/<deployment>` (#611).
+    /// Must be called only while the `MimicWorkload` cache is synced.
+    pub async fn sync_assets(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        pinned: Option<&str>,
+    ) -> Result<(), ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        let mut conn = self
+            .connection()
+            .await
+            .map_err(|_| ReadError::Unavailable)?;
+        let (members, sources): (Vec<String>, bool) = match redis::pipe()
+            .cmd("ZRANGE")
+            .arg(&k.assets)
+            .arg(0)
+            .arg(-1)
+            .cmd("EXISTS")
+            .arg(&k.asset_sources)
+            .query_async(&mut conn)
+            .await
+        {
+            Ok(m) => m,
+            Err(e) => return Err(self.read_failed(e).await),
+        };
+        if members.is_empty() && !sources {
+            return Ok(());
+        }
+        #[cfg(test)]
+        let intruder = lock(&self.intruder).take();
+        #[cfg(test)]
+        if let Some(intruder) = intruder {
+            intruder.await;
+        }
+        let ttl_ms = u64::try_from(self.config.ttl.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let (valid, invalid): (Vec<&String>, Vec<&String>) =
+            members.iter().partition(|m| valid_asset_digest(m));
+        let raw = redis::Script::new(SYNC_ASSETS);
+        let mut script = raw.prepare_invoke();
+        script.key(&k.assets);
+        for m in &valid {
+            script.key(k.asset(m));
+        }
+        script
+            .key(&k.asset_sources)
+            .arg(ttl_ms)
+            .arg(pinned.unwrap_or(""))
+            .arg(valid.len());
+        for m in valid.iter().chain(&invalid) {
+            script.arg(m);
+        }
+        if let Err(e) = script.invoke_async::<()>(&mut conn).await {
+            return Err(self.read_failed(e).await);
+        }
+        Ok(())
     }
 
     /// The store limits (the push check uses `max_authorities` too).
@@ -824,11 +1537,11 @@ impl Store {
                 .observe(started.elapsed().as_secs_f64());
             match result {
                 Ok(Attempt::Done(outcomes)) => {
-                    self.failing.store(false, Ordering::Relaxed);
+                    self.healthy();
                     return Ok(outcomes);
                 }
                 Ok(Attempt::Conflict) => {
-                    self.failing.store(false, Ordering::Relaxed);
+                    self.healthy();
                     self.metrics.write("conflict");
                     if attempt + 1 < ATTEMPTS {
                         tokio::time::sleep(Duration::from_millis(rand::random_range(BACKOFF_MS)))
@@ -838,7 +1551,7 @@ impl Store {
                 Err(e) => {
                     match e {
                         StoreError::Unavailable => self.metrics.write("error"),
-                        _ => self.failing.store(false, Ordering::Relaxed),
+                        _ => self.healthy(),
                     }
                     return Err(e);
                 }
@@ -1018,28 +1731,109 @@ impl Store {
         deployment: &str,
     ) -> Result<BTreeMap<String, String>, ReadError> {
         let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        self.hash(&k.pulls).await
+    }
+
+    /// The `:relayed` fields of a deployment (pod to a checked `Mimic-Relayed` value), unparsed
+    /// (#608).
+    pub async fn relayed(
+        &self,
+        namespace: &str,
+        deployment: &str,
+    ) -> Result<BTreeMap<String, String>, ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        self.hash(&k.relayed).await
+    }
+
+    /// The `:sets` fields of a deployment (pod to normalised unquoted `ETag`), unparsed (#610).
+    pub async fn sets(
+        &self,
+        namespace: &str,
+        deployment: &str,
+    ) -> Result<BTreeMap<String, String>, ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        self.hash(&k.sets).await
+    }
+
+    async fn hash(&self, key: &str) -> Result<BTreeMap<String, String>, ReadError> {
         let mut conn = self
             .connection()
             .await
             .map_err(|_| ReadError::Unavailable)?;
-        match redis::cmd("HGETALL")
-            .arg(&k.pulls)
-            .query_async(&mut conn)
-            .await
-        {
-            Ok(pulls) => Ok(pulls),
+        match redis::cmd("HGETALL").arg(key).query_async(&mut conn).await {
+            Ok(fields) => Ok(fields),
             Err(e) => Err(self.read_failed(e).await),
         }
+    }
+
+    /// Removes open `<pod>/<session>` entries in `:sessions` older than `window_ms` at
+    /// `now_ms` whose pod has no `:pulls` timestamp within `window_ms` (spec §7.3, §7.4, SHP-02).
+    /// Atomic in Valkey, so across replicas each expired session is counted once.
+    pub async fn sweep_sessions(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        window_ms: u64,
+        now_ms: u64,
+    ) -> Result<u64, ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        let mut conn = self
+            .connection()
+            .await
+            .map_err(|_| ReadError::Unavailable)?;
+        let cutoff = now_ms.saturating_sub(window_ms);
+        let expired: Vec<String> = match self
+            .sweep_sessions
+            .key(&k.sessions)
+            .key(&k.pulls)
+            .arg(cutoff)
+            .invoke_async(&mut conn)
+            .await
+        {
+            Ok(expired) => expired,
+            Err(e) => return Err(self.read_failed(e).await),
+        };
+        let count = u64::try_from(expired.len()).unwrap_or(u64::MAX);
+        self.metrics.sessions("expired", count);
+        for field in &expired {
+            let (pod, session) = field.split_once('/').unwrap_or((field.as_str(), ""));
+            tracing::warn!(
+                namespace,
+                deployment,
+                pod,
+                session,
+                "session expired without final report"
+            );
+        }
+        Ok(count)
     }
 
     /// Logs once per streak that the `:pulls` of a deployment hold a field that cannot be read;
     /// `unreadable` 0 ends the streak.
     pub fn pulls_unreadable(&self, namespace: &str, deployment: &str, unreadable: u64) {
-        const WHAT: &str = "stored pulls unreadable";
+        self.unreadable_streak(namespace, deployment, "stored pulls unreadable", unreadable);
+    }
+
+    /// The same for the `:relayed` fields of the pods that the status uses (#608).
+    pub fn relayed_unreadable(&self, namespace: &str, deployment: &str, unreadable: u64) {
+        self.unreadable_streak(
+            namespace,
+            deployment,
+            "stored relayed unreadable",
+            unreadable,
+        );
+    }
+
+    /// The same for the `:sets` fields of the in-window pods (#610).
+    pub fn sets_unreadable(&self, namespace: &str, deployment: &str, unreadable: u64) {
+        self.unreadable_streak(namespace, deployment, "stored sets unreadable", unreadable);
+    }
+
+    fn unreadable_streak(&self, namespace: &str, deployment: &str, what: &str, unreadable: u64) {
         if unreadable == 0 {
-            lock(&self.logged).remove(&(namespace.into(), deployment.into(), WHAT.into()));
-        } else if self.once(namespace, deployment, WHAT) {
-            tracing::error!(namespace, deployment, "{WHAT}");
+            lock(&self.logged).remove(&(namespace.into(), deployment.into(), what.into()));
+        } else if self.once(namespace, deployment, what) {
+            tracing::error!(namespace, deployment, "{what}");
         }
     }
 
@@ -1292,15 +2086,17 @@ impl Store {
         }
     }
 
-    /// Notes that `pod` pulled the egress set and was answered `mode` (spec §7.3 `:pulls`), in a
-    /// task of its own: the answer never waits for Valkey. At most [`MAX_PULL_WRITES`] run at
-    /// once; a pull over that is counted `dropped` and not recorded. A failure is counted `error`.
+    /// Notes that `pod` pulled the egress set and was answered `mode` (spec §7.3 `:pulls`), the
+    /// checked `Mimic-Relayed` it sent (`:relayed`, removed when `None`, #608), and its normalised
+    /// unquoted `ETag` (`:sets`, #610), in a task of its own: the answer never waits for Valkey.
     pub fn record_pull(
         self: &Arc<Self>,
         namespace: &str,
         deployment: &str,
         pod: &str,
         mode: &'static str,
+        relayed: Option<String>,
+        etag: Option<String>,
     ) {
         let Ok(k) = keys(namespace, deployment) else {
             return;
@@ -1312,12 +2108,21 @@ impl Store {
         let store = self.clone();
         let pod = pod.to_string();
         tokio::spawn(async move {
-            store.write_pull(&k, &pod, mode).await;
+            store
+                .write_pull(&k, &pod, mode, relayed.as_deref(), etag.as_deref())
+                .await;
             drop(permit);
         });
     }
 
-    async fn write_pull(&self, k: &Keys, pod: &str, mode: &str) {
+    async fn write_pull(
+        &self,
+        k: &Keys,
+        pod: &str,
+        mode: &str,
+        relayed: Option<&str>,
+        etag: Option<&str>,
+    ) {
         #[cfg(test)]
         while self.stall_pulls.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1330,28 +2135,60 @@ impl Store {
             self.metrics.write("error");
             return;
         };
-        let written = redis::pipe()
-            .cmd("HSET")
-            .arg(&k.pulls)
-            .arg(pod)
-            .arg(format!("{mode} {now}"))
-            .ignore()
-            .cmd("HPEXPIRE")
-            .arg(&k.pulls)
-            .arg(ttl_ms.min(FIELD_TTL_MS))
-            .arg("FIELDS")
-            .arg(1)
-            .arg(pod)
-            .ignore()
-            .cmd("PEXPIRE")
-            .arg(&k.pulls)
-            .arg(ttl_ms)
-            .ignore()
-            .query_async::<()>(&mut conn)
-            .await;
+        let mut pipe = redis::pipe();
+        for (key, value) in [
+            (&k.pulls, Some(format!("{mode} {now}"))),
+            (&k.relayed, relayed.map(str::to_string)),
+            (&k.sets, etag.map(str::to_string)),
+        ] {
+            let Some(value) = value else {
+                pipe.cmd("HDEL").arg(key).arg(pod).ignore();
+                continue;
+            };
+            pipe.cmd("HSET")
+                .arg(key)
+                .arg(pod)
+                .arg(value)
+                .ignore()
+                .cmd("HPEXPIRE")
+                .arg(key)
+                .arg(ttl_ms.min(FIELD_TTL_MS))
+                .arg("FIELDS")
+                .arg(1)
+                .arg(pod)
+                .ignore()
+                .cmd("PEXPIRE")
+                .arg(key)
+                .arg(ttl_ms)
+                .ignore();
+        }
+        let written = pipe.query_async::<()>(&mut conn).await;
         if let Err(e) = written {
             self.failed(e).await;
             self.metrics.write("error");
+            return;
+        }
+        // A deployment in mock that nobody pushes for keeps its mocks (spec §7.7), as long as it
+        // is in the index: the script adds nothing to it.
+        if mode == "mock" {
+            let kept = self
+                .keep_mock
+                .key(&k.report)
+                .key(&k.outbound)
+                .key(&k.grpc)
+                .key(&k.meta)
+                .key(&k.ns_index)
+                .key(&k.workloads)
+                .arg(ttl_ms)
+                .arg(now)
+                .arg(&k.deployment)
+                .arg(&k.member)
+                .invoke_async::<i64>(&mut conn)
+                .await;
+            if let Err(e) = kept {
+                self.failed(e).await;
+                self.metrics.write("error");
+            }
         }
     }
 
@@ -1368,18 +2205,29 @@ impl Store {
         let config = redis::AsyncConnectionConfig::new()
             .set_connection_timeout(Some(CONNECT_TIMEOUT))
             .set_response_timeout(Some(RESPONSE_TIMEOUT));
-        let conn = self
-            .client
-            .get_multiplexed_async_connection_with_config(&config)
-            .await
-            .map_err(|error| {
-                if self.first_failure() {
-                    tracing::warn!(%error, "valkey connection failed");
+        let conn = self.client.connect(&config).await.map_err(|error| {
+            match error {
+                ConnectError::Refused { host } => {
+                    if !self.refused.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(host, "valkey primary refused");
+                    }
                 }
-                StoreError::Unavailable
-            })?;
+                ConnectError::Failed(error) => {
+                    if self.first_failure() {
+                        tracing::warn!(%error, "valkey connection failed");
+                    }
+                }
+            }
+            StoreError::Unavailable
+        })?;
         *guard = Some(conn.clone());
         Ok(conn)
+    }
+
+    /// A write went through: the next failure starts a new streak.
+    fn healthy(&self) {
+        self.failing.store(false, Ordering::Relaxed);
+        self.refused.store(false, Ordering::Relaxed);
     }
 
     /// Whether this failure starts a streak (the one to log).
@@ -1393,12 +2241,16 @@ impl Store {
         if self.first_failure() {
             tracing::warn!(%error, "valkey command failed");
         }
-        let reply = matches!(
-            error.kind(),
-            redis::ErrorKind::Server(_)
-                | redis::ErrorKind::Extension
-                | redis::ErrorKind::UnexpectedReturnType
-        );
+        // `READONLY`: the node is a replica now. Drop the connection and ask the Sentinels again.
+        let reply = match error.kind() {
+            redis::ErrorKind::Server(redis::ServerErrorKind::ReadOnly) => false,
+            kind => matches!(
+                kind,
+                redis::ErrorKind::Server(_)
+                    | redis::ErrorKind::Extension
+                    | redis::ErrorKind::UnexpectedReturnType
+            ),
+        };
         if !reply {
             *self.connection.lock().await = None;
         }
@@ -1443,25 +2295,27 @@ impl Store {
         if fields.is_empty() {
             fields.push(String::new());
         }
-        let (stored, stored_outbound, stored_grpc, version, seqs): Read = match redis::pipe()
-            .cmd("GET")
-            .arg(&keys.report)
-            .cmd("GET")
-            .arg(&keys.outbound)
-            .cmd("GET")
-            .arg(&keys.grpc)
-            .cmd("HGET")
-            .arg(&keys.meta)
-            .arg("version")
-            .cmd("HMGET")
-            .arg(&keys.seq)
-            .arg(&fields)
-            .query_async(&mut conn)
-            .await
-        {
-            Ok(read) => read,
-            Err(e) => return Err(self.failed(e).await),
-        };
+        let (stored, stored_outbound, stored_grpc, (version, stored_redaction_digest), seqs): Read =
+            match redis::pipe()
+                .cmd("GET")
+                .arg(&keys.report)
+                .cmd("GET")
+                .arg(&keys.outbound)
+                .cmd("GET")
+                .arg(&keys.grpc)
+                .cmd("HMGET")
+                .arg(&keys.meta)
+                .arg("version")
+                .arg("redaction_digest")
+                .cmd("HMGET")
+                .arg(&keys.seq)
+                .arg(&fields)
+                .query_async(&mut conn)
+                .await
+            {
+                Ok(read) => read,
+                Err(e) => return Err(self.failed(e).await),
+            };
         #[cfg(test)]
         let intruder = lock(&self.intruder).take();
         #[cfg(test)]
@@ -1504,6 +2358,14 @@ impl Store {
         let read_sequences = sequences.clone();
 
         let (now, today) = (now_ms(), now_ms() / 1000 / DAY_SECS);
+        // Read once, before the merge (spec §7.3, "Retention in mock"): a deployment in mock
+        // answers from its outbound part, which no exchange stamps, so only the inbound part
+        // expires by age. Before the cache has synced the outbound part is kept too.
+        let directions: &[Direction] = if self.in_mock(namespace, deployment) {
+            &[Direction::Inbound]
+        } else {
+            &Direction::ALL
+        };
         let ttl_ms = u64::try_from(self.config.ttl.as_millis()).unwrap_or(u64::MAX);
         let mut outcomes = Vec::with_capacity(batch.len());
         let mut refused: BTreeMap<Refusal, u64> = BTreeMap::new();
@@ -1539,9 +2401,10 @@ impl Store {
         }
 
         let pods: BTreeSet<&str> = batch.iter().map(|p| p.push.pod.as_str()).collect();
+        let session_plan = session_actions(batch, &outcomes);
         let field_ttl = ttl_ms.min(FIELD_TTL_MS);
         if !outcomes.contains(&Outcome::Applied) {
-            // Duplicates only: they refresh their :pods field and nothing else.
+            // Duplicates only: refresh `:pods` and close any still-open `:sessions` for `final: true`.
             let mut pipe = redis::pipe();
             for pod in &pods {
                 pipe.cmd("HSET").arg(&keys.pods).arg(*pod).arg(now).ignore();
@@ -1556,11 +2419,45 @@ impl Store {
             if let Err(e) = pipe.query_async::<()>(&mut conn).await {
                 return Err(self.failed(e).await);
             }
+            if !session_plan.close_if_open.is_empty() {
+                let closed: u64 = match redis::cmd("HDEL")
+                    .arg(&keys.sessions)
+                    .arg(&session_plan.close_if_open)
+                    .query_async(&mut conn)
+                    .await
+                {
+                    Ok(closed) => closed,
+                    Err(e) => return Err(self.failed(e).await),
+                };
+                self.metrics.sessions("final", closed);
+            }
             self.count_pushes(&outcomes);
             return Ok(Attempt::Done(outcomes));
         }
 
-        let expired = drop_expired(&mut report, today, self.config.ttl.as_secs() / DAY_SECS);
+        // Once per rule digest stored in `:meta` (spec §7.3, MRT-05/MRT-06): if any replica wrote
+        // with older or absent rules, re-redact in this write and store the updated digest.
+        let (rules_digest, names) = self.rules(namespace, deployment);
+        if stored_redaction_digest.as_deref() != Some(rules_digest.as_str()) {
+            report = tokio::task::spawn_blocking(move || {
+                report.re_redact(&Redactor::new(names.iter().map(String::as_str)));
+                report
+            })
+            .await
+            .map_err(|_| {
+                // Never the panic payload: it could hold stored content.
+                tracing::error!(namespace, deployment, "re-redaction task failed");
+                StoreError::Unavailable
+            })?;
+            #[cfg(test)]
+            self.redactions.fetch_add(1, Ordering::SeqCst);
+        }
+        let expired = drop_expired(
+            &mut report,
+            today,
+            self.config.ttl.as_secs() / DAY_SECS,
+            directions,
+        );
         let unserialisable = |error: serde_json::Error| {
             tracing::error!(%error, namespace, deployment, "report not serialisable");
             StoreError::Unavailable
@@ -1629,6 +2526,7 @@ impl Store {
             .key(&staged_outbound)
             .key(&keys.grpc)
             .key(&staged_grpc)
+            .key(&keys.sessions)
             .arg(version)
             .arg(ttl_ms)
             .arg(field_ttl)
@@ -1672,6 +2570,19 @@ impl Store {
             grpc_json.len().to_string()
         });
         script.arg(sha256_hex(grpc_json.as_bytes()));
+        script.arg(&rules_digest);
+        script.arg(session_plan.open.len());
+        for field in &session_plan.open {
+            script.arg(field);
+        }
+        script.arg(session_plan.close_always.len());
+        for field in &session_plan.close_always {
+            script.arg(field);
+        }
+        script.arg(session_plan.close_if_open.len());
+        for field in &session_plan.close_if_open {
+            script.arg(field);
+        }
         drop((json, outbound_json, grpc_json));
         let result: i64 = match script.invoke_async(&mut conn).await {
             Ok(result) => {
@@ -1684,8 +2595,8 @@ impl Store {
                 return Err(self.failed(e).await);
             }
         };
-        match result {
-            1 => {}
+        let hdel_closed = match result {
+            r if r >= 1 => u64::try_from(r - 1).unwrap_or(0),
             0 => return Ok(Attempt::Conflict),
             _ => {
                 self.metrics.write("refused");
@@ -1699,10 +2610,13 @@ impl Store {
                 }
                 return Err(StoreError::Deployments);
             }
-        }
+        };
         self.metrics.write("ok");
         self.metrics.report_bytes.observe(stored_bytes as f64);
         self.count_pushes(&outcomes);
+        let closed_always = u64::try_from(session_plan.close_always.len()).unwrap_or(u64::MAX);
+        self.metrics
+            .sessions("final", closed_always.saturating_add(hdel_closed));
         for (reason, n) in &refused {
             self.metrics
                 .refused

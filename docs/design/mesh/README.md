@@ -19,7 +19,7 @@
 | M4 | [Fault injection](m4-faults.md) | #452 | `FLT-01` to `FLT-32` (§12.28) | delivered with #452 |
 | M5 | [The admission contract in the inbound sidecar](m5-admission.md) | #453 | `ADM-01` to `ADM-34` (§12.29) | delivered with #453 |
 | M5 | [Signalling: metrics, dashboards, load tests counting refusals](m5-admission.md#signalling-454) | #454 | `ADM-50` to `ADM-66` (§12.29) | in progress |
-| M6 | [The GatewayClass `mimic` and the Gateway reconciler](m6-gateway.md) | #456 | `GW-01` to `GW-30` (§12.30) | delivered with #456 |
+| M6 | [The GatewayClass `mimic` and the Gateway reconciler](m6-gateway.md) | #456 | `GW-01` to `GW-30` (§12.47) | delivered with #456 |
 
 The autoscaling (#455) of M5 is not started. Of the north-south gateway (M6), the GatewayClass and the Gateway
 reconciler are #456; the HTTP data plane (#457) and HTTPS listeners (#458) are not started. Mesh traffic management

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use super::schedule::pods;
+use crate::inject::{INJECT_DISABLED, INJECT_LABEL};
 
 /// The sidecar admin port, on which the probe answers (spec §4).
 const ADMIN_PORT: u16 = 15100;
@@ -144,7 +145,7 @@ pub fn job(input: &JobInput<'_>) -> Value {
             "template": {
                 "metadata": {"labels": {
                     "app.kubernetes.io/managed-by": "mimic",
-                    "mimic.platform.io/inject": "disabled",
+                    INJECT_LABEL: INJECT_DISABLED,
                     "mimic.platform.io/load-test": input.name,
                 }},
                 "spec": {

@@ -604,3 +604,40 @@ proptest! {
         check_framing(&conv, &ev, peak)?;
     }
 }
+
+/// Feeds `data` to a [`HeldScan`] cut at `cuts`: after each read, the scan says what
+/// [`held_request`] says of the bytes read so far.
+fn held_in_reads(data: &[u8], cuts: &[u16]) -> Result<(), TestCaseError> {
+    let mut scan = HeldScan::new();
+    let mut at = 0;
+    for part in pieces(data, cuts) {
+        at += part.len();
+        let state = scan.feed(&data[..at]);
+        let whole = held_request(&data[..at]);
+        prop_assert_eq!(state, whole.state, "state after {} bytes", at);
+        prop_assert_eq!(scan.request(), whole, "after {} bytes", at);
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(CASES))]
+
+    #[test]
+    fn adm_35_any_cut_of_held_bytes_reads_as_the_whole_bytes(
+        data in proptest::collection::vec(any::<u8>(), 0..400),
+        cuts in proptest::collection::vec(any::<u16>(), 0..12),
+    ) {
+        held_in_reads(&data, &cuts)?;
+    }
+
+    #[test]
+    fn adm_35_any_cut_of_a_held_head_reads_as_the_whole_head(
+        head in "(\r?\n){0,2}(GET|POST|CONNECT) (/[a-z]{0,4}|a:1) HTTP/1\\.[01]\r?\n\
+                 ((Content-Length|content-length|Transfer-Encoding|Connection|Expect|Host|X-A)\
+                 [ :]{1,2}[ -~\t]{0,10}\r?\n|[ \t][a-z]{0,4}\r?\n){0,6}(\r?\n)?[ -~\r\n]{0,20}",
+        cuts in proptest::collection::vec(any::<u16>(), 0..12),
+    ) {
+        held_in_reads(head.as_bytes(), &cuts)?;
+    }
+}

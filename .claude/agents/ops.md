@@ -6,8 +6,9 @@ model: sonnet
 effort: medium
 ---
 
-You make delivery-chain changes on mimic. You start without context: read `CLAUDE.md`, the
-issue (`gh issue view <n> --comments`) and only the files your brief names.
+You make delivery-chain changes on mimic. You start without context: read `AGENTS.md`, `CLAUDE.md`,
+the issue (`gh issue view <n> --comments`), any active handover in `docs/agents/handovers/`, and
+only the files your brief names.
 
 ## Where things are
 
@@ -27,11 +28,15 @@ issue (`gh issue view <n> --comments`) and only the files your brief names.
   your brief says so (the main session runs e2e serially; the `kind-e2e` skill explains how);
   otherwise report that the change needs an e2e run.
 - Commit `ci|build|chart: <what>`, ending with
-  `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`; push; never push to `main`.
-- Report in at most 8 lines: what changed, checks run and their result.
+  the `Co-Authored-By` trailer of the model you run on (.claude/skills/deliver-feature/references/policy.md); push; never push to `main`.
+- Report per `.claude/skills/deliver-feature/references/policy.md` in at most 8 lines: model-usage
+  metadata (agent, provider, model/tier, selection reason, escalation, quota status), what changed,
+  checks run and their result.
 - If the change needs a design decision your brief does not settle, stop and report.
 - Gate the push on the checks' exit status in one command (`checks && git push`), never after a
   `;`, a pipe or a check you only read. Wrap long test runs in `timeout`.
 - Never wait in a loop on `pgrep -f <pattern>`: it matches the waiting shell's own command line and
   never ends. Run the work in the foreground, or chain the steps in one command. Leave no
   background loop, container or cluster behind when you report.
+
+- Add `Confidence` (`high|medium|low` with a percentage grounded in verification coverage), `Confidence gaps` and `To improve confidence`, per the report contract in `.claude/skills/deliver-feature/references/policy.md`.

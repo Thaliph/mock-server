@@ -1,5 +1,5 @@
 //! `mimic-controller`: webhook, reconciler, sidecar API and UI (spec §2, §7). F0 provides the
-//! process skeleton and the Valkey connection that gates readiness.
+//! process skeleton and the Valkey health check, which does not gate readiness (HA-02).
 
 mod cert_manager;
 mod certs;
@@ -7,6 +7,7 @@ mod gateway;
 mod loadtest;
 mod mesh;
 mod push_config;
+mod quantity;
 mod resources;
 mod sidecar_api;
 mod status;
@@ -42,7 +43,7 @@ const DEFAULT_SIDECAR_API: SocketAddr =
 
 struct Config {
     common: CommonConfig,
-    valkey: redis::Client,
+    valkey: valkey::Connector,
     webhook: WebhookConfig,
     tls_ca: tls_ca::TlsCaConfig,
     sidecar_api_addr: SocketAddr,
@@ -53,6 +54,10 @@ struct Config {
     mesh: mesh::MeshConfig,
     /// The `MIMIC_GATEWAY_*` settings; `None` when no namespace is listed (spec §7.10).
     gateway: Option<mimic_core::gateway::Settings>,
+    /// `MIMIC_ASSET_IMPORT`: the import route of mock asset files is open (spec §7.5, #709).
+    asset_import: bool,
+    /// `MIMIC_ENVIRONMENT`: the environment named in an exported asset file (spec §10.2).
+    environment: Option<String>,
 }
 
 fn config(env: &Env) -> Result<Config, ConfigError> {
@@ -80,7 +85,7 @@ fn config(env: &Env) -> Result<Config, ConfigError> {
     )?;
     Ok(Config {
         common: CommonConfig::from_env(env, DEFAULT_ADMIN)?,
-        valkey: valkey::client_from_env(env)?,
+        valkey: valkey::connector_from_env(env)?,
         webhook,
         tls_ca: tls_ca::TlsCaConfig::from_env(env)?,
         sidecar_api_addr,
@@ -88,6 +93,8 @@ fn config(env: &Env) -> Result<Config, ConfigError> {
         load,
         mesh,
         gateway,
+        asset_import: env.parse_or("MIMIC_ASSET_IMPORT", false)?,
+        environment: ui::environment(env)?,
     })
 }
 
@@ -159,6 +166,7 @@ async fn run(config: Config) -> std::io::Result<()> {
     let store_metrics = store::StoreMetrics::register(metrics.registry_mut());
     let ui_metrics = ui::UiMetrics::register(metrics.registry_mut());
     let status_metrics = status::StatusMetrics::register(metrics.registry_mut());
+    let valkey_metrics = valkey::ValkeyMetrics::register(metrics.registry_mut());
     let load_metrics = loadtest::LoadMetrics::register(metrics.registry_mut());
     let mesh_metrics = mesh::MeshMetrics::register(metrics.registry_mut());
     let gateway_metrics = config
@@ -257,6 +265,7 @@ async fn run(config: Config) -> std::io::Result<()> {
         }
     });
     let store = store::Store::new(config.valkey.clone(), config.push.store, store_metrics);
+    store.set_workloads(cache.clone());
     if let Some((runs, slices)) = load_parts {
         let reconciler = Arc::new(loadtest::Reconciler {
             config: config.load.clone(),
@@ -283,29 +292,36 @@ async fn run(config: Config) -> std::io::Result<()> {
             reconciler.run().await;
         });
     }
-    let ui_router = ui::router_mesh(store.clone(), ui_metrics, resources, mesh.clone());
+    let ui_router = ui::router_full(
+        store.clone(),
+        ui_metrics,
+        resources,
+        mesh.clone(),
+        config.push.max_egress,
+        config.environment.clone(),
+    )
+    .layer(axum::Extension(ui::asset_import::Import::new(
+        config.asset_import,
+    )));
     tokio::spawn(
-        status::Reconciler {
-            store: store.clone(),
-            cache: cache.clone(),
-            sink: Arc::new(status::KubeSink::new(kube_client.clone())),
-            metrics: status_metrics,
-            window: config.push.pod_window,
-            apply_timeout: Duration::from_secs(10),
-            down: Default::default(),
-        }
+        status::Reconciler::new(
+            store.clone(),
+            cache.clone(),
+            Arc::new(status::KubeSink::new(kube_client.clone())),
+            Arc::new(status::KubeReader::new(kube_client.clone())),
+            status_metrics,
+            config.push.pod_window,
+        )
         .run(config.push.status_interval),
     );
-    let health = valkey::Health::spawn(config.valkey);
+    valkey::spawn_health(config.valkey, valkey_metrics);
     let readiness = Readiness::new({
         let (cache, cert, seed) = (cache.clone(), cert.clone(), seed.clone());
         move || {
-            let up = health.is_up();
             let (certificate, synced) = (cert.is_loaded(), cache.is_synced());
             let seeded = seed.is_loaded();
             async move {
                 let missing: Vec<&str> = [
-                    (up, "valkey unreachable"),
                     (certificate, "webhook certificate not loaded"),
                     (synced, "MimicWorkload cache not synced"),
                     (seeded, "TLS seed not loaded"),
@@ -365,11 +381,17 @@ async fn run(config: Config) -> std::io::Result<()> {
         request_timeout: webhook.request_timeout,
         idle_timeout: tls::IDLE_TIMEOUT,
     };
+    // An idle connection of the webhook keeps its slot for the request timeout only (#637): the API
+    // server fails open after 2 s, so a client that holds all the slots makes pods start without a sidecar.
+    let webhook_limits = tls::Limits {
+        idle_timeout: webhook.request_timeout,
+        ..limits
+    };
     let webhook_server = tls::serve(
         webhook_listener,
         cert.clone(),
         webhook::router(admission),
-        limits,
+        webhook_limits,
         grace,
         shutdown.clone().wait(),
     );

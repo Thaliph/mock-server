@@ -46,49 +46,71 @@ fn pick(c: &mut Criterion) {
     group.finish();
 }
 
-/// CBR-14: a pick over 1000 endpoints with 10 % ejected (the budget is the same 2 µs), and the
-/// cost of recording one outcome.
+/// CBR-14: over 10 000 endpoints with 0 %, 50 % and 100 % ejected (ejected ones sorting first),
+/// outcome recording and `all_ejected` stay O(1); over 1000 endpoints with 10 % and 90 % ejected,
+/// `pick_unejected_bits` stays within the 2 µs M1 budget.
 fn eject(c: &mut Criterion) {
-    let n = 1000usize;
+    let now = Duration::from_secs(5);
+    let mut group = c.benchmark_group("mesh_outlier");
+
+    for pct in [10usize, 90] {
+        let n = 1000usize;
+        let set = endpoints(n, false);
+        let addrs: Vec<SocketAddr> = (0..n).map(|i| set.addr(i).expect("an endpoint")).collect();
+        let policy = OutlierDetection {
+            consecutive_failures: 1,
+            consecutive_5xx: 0,
+            base_ejection_seconds: 300,
+            max_ejection_percent: 100,
+        };
+        let mut outlier = Outlier::new(&policy);
+        outlier.reconcile(&policy, &addrs, now);
+        for &addr in addrs.iter().take(n * pct / 100) {
+            outlier.record(addr, Outcome::Reset, now);
+        }
+        assert_eq!(outlier.ejected_count_mut(now), n * pct / 100);
+        let load: Vec<u32> = (0..n).map(|i| (i % 7) as u32).collect();
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        group.bench_function(format!("pick-1000-{pct}pct-ejected"), |b| {
+            b.iter(|| {
+                let mut draw = |m: usize| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state % m as u64) as usize
+                };
+                let bits = outlier.ejected_bits(black_box(now));
+                black_box(set.pick_unejected_bits(black_box(now), |i| load[i], &mut draw, bits))
+            });
+        });
+    }
+
+    let n = 10_000usize;
     let set = endpoints(n, false);
     let addrs: Vec<SocketAddr> = (0..n).map(|i| set.addr(i).expect("an endpoint")).collect();
-    let policy = OutlierDetection {
-        consecutive_failures: 1,
-        consecutive_5xx: 0,
-        base_ejection_seconds: 300,
-        max_ejection_percent: 100,
-    };
-    let now = Duration::from_secs(5);
-    let mut outlier = Outlier::new(&policy);
-    outlier.reconcile(&policy, &addrs, now);
-    for addr in addrs.iter().step_by(10) {
-        outlier.record(*addr, Outcome::Reset, now);
-    }
-    assert_eq!(outlier.ejected_count(now), n / 10);
-    let load: Vec<u32> = (0..n).map(|i| (i % 7) as u32).collect();
-    let mut state = 0x2545_F491_4F6C_DD1Du64;
-    let mut group = c.benchmark_group("mesh_outlier");
-    group.bench_function("pick-1000-10pct-ejected", |b| {
-        b.iter(|| {
-            let mut draw = |m: usize| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                (state % m as u64) as usize
-            };
-            black_box(set.pick_unejected(
-                black_box(now),
-                |i| load[i],
-                &mut draw,
-                |a| outlier.is_ejected(a, now),
-            ))
+    for pct in [0usize, 50, 100] {
+        let policy = OutlierDetection {
+            consecutive_failures: 1,
+            consecutive_5xx: 0,
+            base_ejection_seconds: 300,
+            max_ejection_percent: 100,
+        };
+        let mut outlier = Outlier::new(&policy);
+        outlier.reconcile(&policy, &addrs, now);
+        for &addr in addrs.iter().take(n * pct / 100) {
+            outlier.record(addr, Outcome::Reset, now);
+        }
+        assert_eq!(outlier.ejected_count_mut(now), n * pct / 100);
+        let healthy = addrs[n - 1];
+        group.bench_function(format!("record-10000-{pct}pct-ejected"), |b| {
+            b.iter(|| {
+                black_box(outlier.record(black_box(healthy), Outcome::Head(200), black_box(now)))
+            });
         });
-    });
-    // A healthy endpoint answering: the counters reset, nothing is ejected.
-    let target = addrs[1];
-    group.bench_function("record-1000", |b| {
-        b.iter(|| black_box(outlier.record(black_box(target), Outcome::Head(200), black_box(now))));
-    });
+        group.bench_function(format!("all-ejected-10000-{pct}pct"), |b| {
+            b.iter(|| black_box(outlier.all_ejected(black_box(now))));
+        });
+    }
     group.finish();
 }
 

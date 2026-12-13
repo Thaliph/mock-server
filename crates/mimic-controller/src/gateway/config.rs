@@ -3,19 +3,20 @@
 use std::collections::BTreeSet;
 
 use k8s_openapi::api::core::v1::ResourceRequirements;
-use mimic_core::gateway::{ServiceType, Settings};
+use mimic_core::gateway::{MEMORY_BASE, MEMORY_PER_CONNECTION, ServiceType, Settings};
 use mimic_runtime::config::{ConfigError, Env};
-use serde_json::Value;
 
 use crate::mesh::config::cluster_name;
 use crate::push_config::number;
+use crate::{quantity, webhook_config};
 
 const NAMESPACES: &str = "MIMIC_GATEWAY_NAMESPACES";
 const SERVICE_TYPE: &str = "MIMIC_GATEWAY_SERVICE_TYPE";
 const MAX_REPLICAS: &str = "MIMIC_GATEWAY_MAX_REPLICAS";
+const MAX_CONNECTIONS: &str = "MIMIC_GATEWAY_MAX_CONNECTIONS";
 const RESOURCES: &str = "MIMIC_GATEWAY_RESOURCES";
 const DEFAULT_RESOURCES: &str =
-    r#"{"requests":{"cpu":"100m","memory":"64Mi"},"limits":{"memory":"128Mi"}}"#;
+    r#"{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"memory":"256Mi"}}"#;
 /// Most entries of `MIMIC_GATEWAY_NAMESPACES`.
 const MAX_NAMESPACES: usize = 256;
 
@@ -40,7 +41,22 @@ pub fn from_env(
         }
     };
     let max_replicas = number(env, MAX_REPLICAS, 10_u32, 1, 100)?;
-    let resources = resources(env.optional(RESOURCES).unwrap_or(DEFAULT_RESOURCES))?;
+    let resources_value = env.optional(RESOURCES).unwrap_or(DEFAULT_RESOURCES);
+    let resources = webhook_config::resources(env, RESOURCES, DEFAULT_RESOURCES)?;
+    let raw: serde_json::Value = serde_json::from_str(resources_value)
+        .map_err(|e| ConfigError::invalid(RESOURCES, resources_value, e))?;
+    if let Some(map) = raw.as_object() {
+        for key in map.keys() {
+            if !matches!(key.as_str(), "limits" | "requests") {
+                return Err(ConfigError::Rejected {
+                    var: RESOURCES.into(),
+                    reason: format!("unexpected key {key:?}, expected limits or requests"),
+                });
+            }
+        }
+    }
+    let max_connections = number(env, MAX_CONNECTIONS, 512_u32, 1, 1_000_000)?;
+    fits_memory(&resources, resources_value, max_connections)?;
     let namespaces = match env.optional(NAMESPACES).filter(|v| !v.is_empty()) {
         None => return Ok(None),
         Some(value) => namespaces(value)?,
@@ -58,8 +74,44 @@ pub fn from_env(
         service_type,
         image: image.to_string(),
         log: log.to_string(),
-        resources,
+        resources: serde_json::to_value(&resources)
+            .map_err(|e| ConfigError::invalid(RESOURCES, resources_value, e))?,
+        max_connections,
     }))
+}
+
+/// The memory budget of the gateway role (§7.10): `max_connections` × 384 KiB + 32 MiB fits the
+/// `limits.memory` of `resources`, which must exist.
+fn fits_memory(
+    resources: &ResourceRequirements,
+    value: &str,
+    max_connections: u32,
+) -> Result<(), ConfigError> {
+    let limit = resources
+        .limits
+        .as_ref()
+        .and_then(|l| l.get("memory"))
+        .map(|q| q.0.as_str());
+    let limit = limit.ok_or_else(|| {
+        ConfigError::invalid(
+            RESOURCES,
+            value,
+            format!("needs limits.memory: {MAX_CONNECTIONS} is sized against it"),
+        )
+    })?;
+    let budget =
+        u128::from(max_connections) * u128::from(MEMORY_PER_CONNECTION) + u128::from(MEMORY_BASE);
+    // In nano-units, so a limit a fraction of a byte short of the budget is refused.
+    if quantity::nano(limit).is_some_and(|n| n >= budget * 1_000_000_000) {
+        return Ok(());
+    }
+    Err(ConfigError::invalid(
+        MAX_CONNECTIONS,
+        &max_connections.to_string(),
+        format!(
+            "{max_connections} × 384 KiB + 32 MiB is more than the memory limit {limit} of {RESOURCES}"
+        ),
+    ))
 }
 
 /// Comma-separated DNS-1123 labels, at most 256, distinct.
@@ -90,55 +142,4 @@ fn namespaces(value: &str) -> Result<BTreeSet<String>, ConfigError> {
         }
     }
     Ok(set)
-}
-
-/// A JSON `resources` object: `limits` and `requests` only, each a map of quantities.
-fn resources(value: &str) -> Result<Value, ConfigError> {
-    let invalid = |reason: String| ConfigError::invalid(RESOURCES, value, reason);
-    let parsed: Value = serde_json::from_str(value).map_err(|e| invalid(e.to_string()))?;
-    let object = parsed
-        .as_object()
-        .ok_or_else(|| invalid("expected a JSON object".into()))?;
-    for (field, entries) in object {
-        if field != "limits" && field != "requests" {
-            return Err(invalid(format!("unexpected field {field}")));
-        }
-        let entries = entries
-            .as_object()
-            .ok_or_else(|| invalid(format!("{field} must be an object")))?;
-        for (name, quantity) in entries {
-            if !quantity.as_str().is_some_and(is_quantity) {
-                return Err(invalid(format!("{field}.{name} is not a quantity")));
-            }
-        }
-    }
-    serde_json::from_value::<ResourceRequirements>(parsed.clone())
-        .map_err(|e| invalid(e.to_string()))?;
-    Ok(parsed)
-}
-
-/// A Kubernetes quantity: a decimal number, then a binary (`Ki` to `Ei`) or decimal (`m`, `k` to
-/// `E`) suffix or an exponent (`e3`).
-fn is_quantity(text: &str) -> bool {
-    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
-    let digits = unsigned
-        .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .unwrap_or(unsigned.len());
-    let (number, suffix) = unsigned.split_at(digits);
-    let number_ok = match number.split_once('.') {
-        None => !number.is_empty(),
-        Some((whole, fraction)) => {
-            !(whole.is_empty() && fraction.is_empty()) && !fraction.contains('.')
-        }
-    };
-    let exponent = |e: &str| {
-        let e = e.strip_prefix(['+', '-']).unwrap_or(e);
-        !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit())
-    };
-    number_ok
-        && match suffix {
-            "" | "m" | "k" | "M" | "G" | "T" | "P" | "E" => true,
-            "Ki" | "Mi" | "Gi" | "Ti" | "Pi" | "Ei" => true,
-            s => s.strip_prefix(['e', 'E']).is_some_and(exponent),
-        }
 }

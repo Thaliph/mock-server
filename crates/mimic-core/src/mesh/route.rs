@@ -84,6 +84,9 @@ pub struct MirrorView {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub before_modifier: bool,
     pub denominator: u32,
+    /// Precomputed `<service>:<port>` metric and slot label, populated on build and view load.
+    #[serde(skip)]
+    pub label: String,
     pub numerator: u32,
     pub port: u16,
     pub service: String,
@@ -473,6 +476,7 @@ fn compile_rule(rule: &RouteRule, resolver: &mut Resolver) -> RuleView {
                     filters.mirrors.push(MirrorView {
                         before_modifier,
                         denominator,
+                        label: format!("{service}:{port}"),
                         numerator,
                         port,
                         service,

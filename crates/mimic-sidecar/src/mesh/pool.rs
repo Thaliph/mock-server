@@ -34,6 +34,18 @@ pub(crate) const MAX_H2_CONNECTIONS: usize = 16;
 pub(crate) const MAX_POOLS_PER_POD: usize = 8;
 /// How long a connection just handed back may take to be ready for its next request.
 const READY_WAIT: Duration = Duration::from_secs(1);
+/// Larger initial HTTP/2 flow-control windows on outbound mesh client pools (trusted intra-mesh
+/// peers, unlike the untrusted gateway listener) cut per-response `WINDOW_UPDATE` frames.
+const H2_STREAM_WINDOW: u32 = 512 * 1024;
+const H2_CONN_WINDOW: u32 = 1024 * 1024;
+
+fn h2_builder() -> http2::Builder<TokioExecutor> {
+    let mut builder = http2::Builder::new(TokioExecutor::new());
+    builder
+        .initial_stream_window_size(H2_STREAM_WINDOW)
+        .initial_connection_window_size(H2_CONN_WINDOW);
+    builder
+}
 
 /// The protocol the app spoke: the pool never upgrades one to the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -177,7 +189,7 @@ impl Lease {
             Err(mut failed) => {
                 self.discard();
                 match failed.take_message() {
-                    Some(_) => Sent::Unsent,
+                    Some(req) => Sent::Unsent(Box::new(req)),
                     None => Sent::Failed(failed.into_error()),
                 }
             }
@@ -226,8 +238,8 @@ pub(crate) fn failure(e: &hyper::Error, goaway: Option<u32>) -> mimic_core::mesh
 /// What came of sending a request.
 pub(crate) enum Sent {
     Response(Response<hyper::body::Incoming>),
-    /// Nothing of the request was written.
-    Unsent,
+    /// Nothing of the request was written; the unsent request is returned for reuse.
+    Unsent(Box<Request<Attempt>>),
     /// The request was written (or partly) and no response came.
     Failed(hyper::Error),
 }
@@ -471,7 +483,25 @@ pub(crate) struct H2Pool {
     conns: Mutex<Vec<Conn>>,
     /// One connection is opened at a time, so that streams opened together share it.
     connecting: tokio::sync::Mutex<()>,
+    /// Checkouts waiting for or performing a connect; keeps `sweep()` from dropping the pool.
+    pending: AtomicUsize,
     draining: AtomicBool,
+}
+
+/// Keeps `H2Pool::pending` above 0 across a checkout until it opens a connection or ends.
+struct H2Pending(Arc<H2Pool>);
+
+impl H2Pending {
+    fn new(pool: &Arc<H2Pool>) -> H2Pending {
+        pool.pending.fetch_add(1, Ordering::AcqRel);
+        H2Pending(pool.clone())
+    }
+}
+
+impl Drop for H2Pending {
+    fn drop(&mut self) {
+        self.0.pending.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl H2Pool {
@@ -489,6 +519,7 @@ impl H2Pool {
             started: Instant::now(),
             conns: Mutex::new(Vec::new()),
             connecting: tokio::sync::Mutex::new(()),
+            pending: AtomicUsize::new(0),
             draining: AtomicBool::new(false),
         }
     }
@@ -496,7 +527,7 @@ impl H2Pool {
     /// A lease on a connection whose driver is gone (test hook).
     async fn closed_lease(&self) -> io::Result<Lease> {
         let stream = dial_wire(self.dial, self.connect_timeout, self.origin.as_deref()).await?;
-        let (sender, connection) = http2::Builder::new(TokioExecutor::new())
+        let (sender, connection) = h2_builder()
             .handshake(TokioIo::new(stream))
             .await
             .map_err(io::Error::other)?;
@@ -549,7 +580,7 @@ impl H2Pool {
             let max_streams = Arc::new(AtomicU32::new(u32::MAX));
             let goaway = Arc::new(AtomicU32::new(u32::MAX));
             let snoop = Snoop::new(stream, max_streams.clone()).with_goaway(goaway.clone());
-            let (sender, connection) = http2::Builder::new(TokioExecutor::new())
+            let (sender, connection) = h2_builder()
                 .handshake(TokioIo::new(snoop))
                 .await
                 .map_err(io::Error::other)?;
@@ -763,7 +794,11 @@ impl Pool {
     fn is_empty(&self) -> bool {
         match self {
             Pool::Http1(pool) => pool.open.load(Ordering::Acquire) == 0,
-            Pool::Http2(pool) => lock(&pool.conns).is_empty(),
+            Pool::Http2(pool) => {
+                // Read `pending` (`Acquire`) before locking `conns` so a finished checkout that
+                // pushed its connection before dropping `H2Pending` (`AcqRel`) is never missed.
+                pool.pending.load(Ordering::Acquire) == 0 && lock(&pool.conns).is_empty()
+            }
         }
     }
 
@@ -835,9 +870,9 @@ impl Pools {
         let again = again.map(Lease::id);
         self.ensure_sweeper();
         let key = (addr, protocol, origin.map(|o| o.key().clone()));
-        let pool = {
+        let (pool, _h2_pending) = {
             let mut pools = lock(&self.pools);
-            if let Some(pool) = pools.get(&key) {
+            let pool = if let Some(pool) = pools.get(&key) {
                 pool.clone()
             } else {
                 if pools.keys().filter(|(at, ..)| *at == addr).count() >= MAX_POOLS_PER_POD {
@@ -862,7 +897,12 @@ impl Pools {
                 });
                 pools.insert(key, pool.clone());
                 pool
-            }
+            };
+            let pending = match &*pool {
+                Pool::Http1(_) => None,
+                Pool::Http2(h2) => Some(H2Pending::new(h2)),
+            };
+            (pool, pending)
         };
         if fresh
             && self
@@ -1224,5 +1264,81 @@ mod tests {
         two.extend(settings(&[(3, 6)], 0));
         stream.feed(&two);
         assert_eq!(max.load(Ordering::Acquire), 6);
+    }
+
+    #[tokio::test]
+    async fn msh_69_sweep_keeps_h2_pool_while_connect_is_in_flight() {
+        let (addr, accepted) = pod(false).await;
+        let pools = Pools::new(Duration::from_secs(60), super::Redirect::default());
+        let pools_task = pools.clone();
+        let origin = Arc::new(Origin::for_test("cart.shop.svc"));
+        let handle = tokio::spawn(async move {
+            let limit = Arc::new(AtomicU32::new(1024));
+            // `Some(&origin)` triggers a TLS handshake against the silent TCP listener so
+            // checkout stays in flight with `conns` empty until aborted.
+            pools_task
+                .checkout(
+                    addr,
+                    Protocol::Http2,
+                    Some(&origin),
+                    None,
+                    (TIMEOUT, &limit),
+                )
+                .await
+        });
+        while accepted.load(Ordering::Acquire) == 0 {
+            tokio::task::yield_now().await;
+        }
+        {
+            let map = pools.pools.lock().unwrap();
+            assert_eq!(map.len(), 1);
+            match &**map.values().next().unwrap() {
+                Pool::Http2(h2) => {
+                    assert_eq!(h2.conns.lock().unwrap().len(), 0);
+                    assert_eq!(h2.pending.load(Ordering::Acquire), 1);
+                }
+                Pool::Http1(_) => unreachable!("an HTTP/2 pool"),
+            }
+        }
+        pools.sweep();
+        assert_eq!(
+            pools.pools.lock().unwrap().len(),
+            1,
+            "sweep must keep an H2 pool while a connect is in flight"
+        );
+        handle.abort();
+        let _ = handle.await;
+        pools.sweep();
+        assert_eq!(
+            pools.pools.lock().unwrap().len(),
+            0,
+            "sweep drops the empty H2 pool once the pending checkout ends"
+        );
+    }
+
+    #[tokio::test]
+    async fn msh_50_unsent_returns_the_request_with_its_parts() {
+        let (addr, _accepted) = pod(false).await;
+        let pools = Pools::new(Duration::from_secs(60), super::Redirect::default());
+        pools.poison_next();
+        let limit = Arc::new(AtomicU32::new(1024));
+        let mut lease = pools
+            .checkout(addr, Protocol::Http1, None, None, (TIMEOUT, &limit))
+            .await
+            .unwrap();
+        let req = hyper::Request::builder()
+            .method(hyper::Method::POST)
+            .uri("/cart/items")
+            .header("x-test", "one")
+            .body(super::Attempt::bodiless())
+            .unwrap();
+        match lease.send(req).await {
+            super::Sent::Unsent(returned) => {
+                assert_eq!(returned.method(), hyper::Method::POST);
+                assert_eq!(returned.uri(), "/cart/items");
+                assert_eq!(returned.headers().get("x-test").unwrap(), "one");
+            }
+            _ => panic!("expected Sent::Unsent(Request)"),
+        }
     }
 }

@@ -65,7 +65,7 @@ fn main() -> ExitCode {
         Ok(ship) => ship,
         Err(e) => return mimic_runtime::config_failure(BINARY, &e),
     };
-    let egress = match EgressConfig::from_env(&env) {
+    let egress = match EgressConfig::from_env(&env, &tls.trust_dir) {
         Ok(egress) => egress,
         Err(e) => return mimic_runtime::config_failure(BINARY, &e),
     };
@@ -163,6 +163,9 @@ async fn run(
     let recording = mode.recording();
     let load = load.map(|config| Marker::new(config, mode.clone(), &mut metrics));
     let snapshot = Snapshot::new(mode);
+    snapshot
+        .restore(&egress.state_file, egress.max_bytes, &egress_metrics)
+        .await;
     let mock = Mock::with_budget(
         snapshot.clone(),
         max_pending,
@@ -190,7 +193,14 @@ async fn run(
     let ipv6 = listener::pod_has_ipv6();
     let inbound = listener::bind_all(Direction::Inbound, &tunnel.inbound, ipv6)?;
     let outbound = listener::bind_all(Direction::Outbound, &tunnel.outbound, ipv6)?;
-    let bound = inbound.iter().chain(&outbound).map(|(_, a)| *a).collect();
+    let bound: Vec<_> = inbound.iter().chain(&outbound).map(|(_, a)| *a).collect();
+    let listener = admin::bind(config.admin_addr).await?;
+    let mut forbidden = bound.clone();
+    forbidden.push(listener.local_addr()?);
+    discovery.enable_reflection(forbidden, {
+        let stop = shutdown.clone();
+        async move { stop.wait().await }
+    });
     let mut shared = Shared::new(
         bound,
         tunnel_metrics,
@@ -223,7 +233,6 @@ async fn run(
         listener::spawn_listener(listener, Direction::Outbound, shared.clone());
     }
 
-    let listener = admin::bind(config.admin_addr).await?;
     let grace = config.shutdown_grace;
     // Pulling stops at the signal: a pull in flight is abandoned.
     if let Some(puller) = puller {

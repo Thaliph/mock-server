@@ -72,18 +72,28 @@ guarded with has(); dyn() keeps the map literal heterogeneous.
 {{- end -}}
 
 {{/*
-Valkey maxmemory in bytes: 75 % of valkey.resources.limits.memory (spec §7.3). The limit is a whole
-number with an optional binary (Ki, Mi, Gi, Ti) or decimal (K, M, G, T) suffix, as Kubernetes writes it.
+A memory quantity in bytes: (dict "name" <value path> "value" <quantity>). The quantity is a whole number with
+an optional binary (Ki, Mi, Gi, Ti) or decimal (K, M, G, T) suffix, as Kubernetes writes it; else the chart
+fails naming the value.
 */}}
-{{- define "mimic.valkeyMaxmemory" -}}
-{{- $limit := required "valkey.resources.limits.memory is required" .Values.valkey.resources.limits.memory | toString -}}
+{{- define "mimic.memoryBytes" -}}
+{{- $limit := .value | toString -}}
 {{- if not (regexMatch "^[1-9][0-9]*(Ki|Mi|Gi|Ti|K|M|G|T)?$" $limit) -}}
-{{- fail (printf "valkey.resources.limits.memory %q is not a whole quantity such as 1Gi" $limit) -}}
+{{- fail (printf "%s %q is not a whole quantity such as 1Gi" .name $limit) -}}
 {{- end -}}
 {{- $num := regexFind "^[0-9]+" $limit -}}
 {{- $unit := trimPrefix $num $limit -}}
 {{- $multiplier := dict "" 1 "K" 1000 "M" 1000000 "G" 1000000000 "T" 1000000000000 "Ki" 1024 "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 -}}
-{{- div (mul (mul (int64 $num) (index $multiplier $unit)) 3) 4 -}}
+{{- mul (int64 $num) (index $multiplier $unit) -}}
+{{- end -}}
+
+{{/*
+Valkey maxmemory in bytes: 75 % of valkey.resources.limits.memory (spec §7.3).
+*/}}
+{{- define "mimic.valkeyMaxmemory" -}}
+{{- $limit := required "valkey.resources.limits.memory is required" .Values.valkey.resources.limits.memory -}}
+{{- $bytes := include "mimic.memoryBytes" (dict "name" "valkey.resources.limits.memory" "value" $limit) | int64 -}}
+{{- div (mul $bytes 3) 4 -}}
 {{- end -}}
 
 {{/* Pod Security "restricted" container settings (spec §11). */}}
@@ -130,4 +140,18 @@ NetworkPolicy as JSON. metricsFrom is the same helper the load test admission po
 {{- define "mimic.loadNetworkPolicy" -}}
 {{- $controller := dict "app.kubernetes.io/instance" .Release.Name "app.kubernetes.io/name" "mimic-controller" -}}
 {{- dict "controllerLabels" $controller "dnsNamespace" .Values.loadTest.dnsSelector.namespace "dnsLabels" .Values.loadTest.dnsSelector.podLabels "metricsFrom" (include "mimic.loadMetricsFrom" . | fromJsonArray) | toJson -}}
+{{- end -}}
+
+{{/* The host name of Valkey pod <i> with valkey.ha.enabled: what its Sentinel and its replica announce (spec §7.3, HA-13). */}}
+{{- define "mimic.valkeyPodHost" -}}
+{{ .root.Release.Name }}-valkey-{{ .index }}.{{ .root.Release.Name }}-valkey-headless.{{ .root.Release.Namespace }}.svc
+{{- end -}}
+
+{{/* MIMIC_VALKEY_SENTINELS: the 3 Sentinels, on port 26379. */}}
+{{- define "mimic.valkeySentinels" -}}
+{{- $hosts := list -}}
+{{- range $i := until 3 -}}
+{{- $hosts = append $hosts (printf "%s:26379" (include "mimic.valkeyPodHost" (dict "root" $ "index" $i))) -}}
+{{- end -}}
+{{ join "," $hosts }}
 {{- end -}}

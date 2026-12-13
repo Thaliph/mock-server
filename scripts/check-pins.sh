@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # #273: the images that the chart and CI use outside the product images are the ones pinned in
-# images/Dockerfile, which Dependabot updates. Fails when the Valkey image of values.yaml or the kind
-# node image of ci.yml differs from its stage there, so a bump of images/Dockerfile must be carried
-# into both places (the e2e script reads images/Dockerfile directly).
+# images/Dockerfile, which Dependabot updates. Fails when an image of values.yaml or the kind node image
+# of ci.yml differs from its stage there, so a bump of images/Dockerfile must be carried into both places
+# (the e2e script reads images/Dockerfile directly). The Valkey image is the published one (#570).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail_rte25() { echo "rte_25: $*" >&2; exit 1; }
 
 valkey_chart=$(yq '.valkey.image.repository + ":" + .valkey.image.tag + "@" + .valkey.image.digest' deploy/helm/mimic/values.yaml)
-valkey_pin=$(scripts/pinned-image.sh valkey)
-if [ "$valkey_chart" != "$valkey_pin" ]; then
-  echo "values.yaml valkey.image is $valkey_chart, images/Dockerfile says $valkey_pin" >&2
+# #570: the Valkey image of the chart is the image that the project publishes (workflow publish-valkey),
+# pinned by the digest of its index. The upstream pin in images/valkey/Dockerfile is its base, not the chart's image.
+if [[ ! $valkey_chart =~ ^ghcr\.io/thaliph/mimic-valkey:[0-9]{8}-[0-9a-f]{7}@sha256:[0-9a-f]{64}$ ]]; then
+  echo "values.yaml valkey.image is $valkey_chart, not ghcr.io/thaliph/mimic-valkey:<date>-<commit>@sha256:<digest>" >&2
   exit 1
 fi
 
@@ -82,4 +83,30 @@ if grep -q 'Gateway API (optional)' docs/wiki/Install.md; then
 fi
 echo "rte_25: the Gateway API manifest is pinned once at $gw_version with its SHA-256, the same in the spec and the wiki"
 
-echo "pins: the e2e gRPC requirements are hashed; the Valkey image, the Valkey exporter image, the Prometheus and Grafana images and the kind node image match images/Dockerfile"
+# ADM-68 (#455): the KEDA images of deploy/autoscaling/keda-values.yaml are the stages keda, keda-metrics-apiserver and
+# keda-admission-webhooks, by tag and digest; the chart archive SHA-256 is the same in the values header, the check
+# script and the spec.
+keda_values=deploy/autoscaling/keda-values.yaml
+for pair in keda:keda keda-metrics-apiserver:metricsApiServer keda-admission-webhooks:webhooks; do
+  stage=${pair%%:*}; key=${pair##*:}
+  keda_chart=$(yq ".image.$key.registry + \"/\" + .image.$key.repository + \":\" + .image.$key.tag" "$keda_values")
+  keda_pin=$(scripts/pinned-image.sh "$stage")
+  if [ "$keda_chart" != "$keda_pin" ]; then
+    echo "$keda_values image.$key is $keda_chart, images/Dockerfile says $keda_pin" >&2
+    exit 1
+  fi
+done
+read -r keda_version keda_sha < <(scripts/keda-chart.sh --pin)
+[[ $keda_sha =~ ^[0-9a-f]{64}$ ]] || { echo "scripts/keda-chart.sh does not pin the keda chart archive by SHA-256" >&2; exit 1; }
+grep -qF "$keda_sha  keda-$keda_version.tgz" "$keda_values" || { echo "$keda_values does not give the archive SHA-256 of scripts/keda-chart.sh" >&2; exit 1; }
+grep -qF "$keda_sha" docs/SPEC.md || { echo "docs/SPEC.md does not name the keda archive SHA-256 of scripts/keda-chart.sh" >&2; exit 1; }
+# ADM-70: the e2e-autoscaling job runs on the kind-node-keda stage, which is Kubernetes 1.36 at most (KEDA 2.21 supports 1.34 to 1.36),
+# and the script defaults to it.
+keda_node=$(scripts/pinned-image.sh kind-node-keda)
+[[ $keda_node == kindest/node:v1.3[4-6].* ]] || { echo "kind-node-keda is $keda_node, not a Kubernetes 1.34 to 1.36 node" >&2; exit 1; }
+job_node=$(yq '.jobs.e2e-autoscaling.steps[] | select(.uses | test("^helm/kind-action@")) | .with.node_image' .github/workflows/ci.yml)
+[[ $job_node == "$keda_node" ]] || { echo "the e2e-autoscaling job uses '$job_node', images/Dockerfile says $keda_node" >&2; exit 1; }
+grep -qF 'pinned-image.sh kind-node-keda' scripts/e2e-autoscaling.sh || { echo "scripts/e2e-autoscaling.sh does not default to the kind-node-keda stage" >&2; exit 1; }
+echo "pins: the KEDA images match images/Dockerfile; the keda chart archive SHA-256 is the same in scripts/keda-chart.sh, the values and the spec; the e2e-autoscaling node is kind-node-keda"
+
+echo "pins: the e2e gRPC requirements are hashed; the Valkey image is the published digest, the Valkey exporter image, the Prometheus and Grafana images and the kind node image match images/Dockerfile"

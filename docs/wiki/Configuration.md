@@ -55,7 +55,7 @@ Chart `deploy/helm/mimic` (`oci://ghcr.io/thaliph/charts/mimic` once a v2 releas
 | `image.digest` | `""` | `sha256:...`; takes precedence over `tag`. |
 | `image.pullPolicy` | `IfNotPresent` | |
 | `imagePullSecrets` | `[]` | |
-| `controller.replicas` | `2` | Keep 2 or more: the webhook fails closed. |
+| `controller.replicas` | `2` | Keep 2 or more: with no controller replica, new pods start without a sidecar. |
 | `controller.logLevel` | `info` | `MIMIC_LOG` of the controller (`tracing` filter syntax). |
 | `controller.resources` | requests `50m` / `64Mi`; limit memory `768Mi` | Sized for the pushes the body budget lets through at once, each at the store limits, plus allocator headroom. |
 | `controller.nodeSelector`, `controller.tolerations` | `{}`, `[]` | |
@@ -74,12 +74,15 @@ Chart `deploy/helm/mimic` (`oci://ghcr.io/thaliph/charts/mimic` once a v2 releas
 | `gateway.namespaces` | `[]` | Namespaces whose Gateways get objects. Each must exist at install (the chart renders a RoleBinding in it). `MIMIC_GATEWAY_NAMESPACES`, sorted. |
 | `gateway.serviceType` | `ClusterIP` | `ClusterIP`, `NodePort` or `LoadBalancer`. `MIMIC_GATEWAY_SERVICE_TYPE`. |
 | `gateway.maxReplicas` | `10` | 1-100. `MIMIC_GATEWAY_MAX_REPLICAS`. |
-| `gateway.resources` | requests `100m` / `64Mi`; limit memory `128Mi` | Resources of the gateway container. `MIMIC_GATEWAY_RESOURCES`. |
+| `gateway.maxConnections` | `512` | Connections of one gateway pod (`MIMIC_GATEWAY_MAX_CONNECTIONS`). × 384 KiB + 32 MiB must fit `gateway.resources.limits.memory` ([the memory rule](Gateway#the-memory-rule)). |
+| `gateway.admittedAnnotations` | `[]` | Annotation keys that a platform webhook adds to the gateway objects; the admission policy admits them. |
+| `gateway.resources` | requests `100m` / `128Mi`; limit memory `256Mi` | Resources of the gateway container, with `limits.memory`. `MIMIC_GATEWAY_RESOURCES`. |
 | `inject.initImage.repository` | `ghcr.io/thaliph/mimic-init` | |
 | `inject.initImage.tag` / `.digest` | `""` / `""` | Tag defaults to the appVersion; digest wins. |
 | `inject.sidecarResources` | requests `50m` / `64Mi`; limit memory `128Mi` | Resources of `mimic-sidecar` in injected pods (JSON in `MIMIC_INJECT_SIDECAR_RESOURCES`). |
+| `inject.initResources` | requests `10m` / `16Mi`; limits `100m` / `32Mi` | Resources of `mimic-init` in injected pods (JSON in `MIMIC_INJECT_INIT_RESOURCES`). Namespaces with a LimitRange or ResourceQuota that requires requests and limits admit the pod. |
 | `inject.sidecarLogLevel` | `info` | `MIMIC_LOG` given to injected sidecars. |
-| `valkey.image.repository` / `.tag` / `.digest` | `docker.io/valkey/valkey` / `9.0-alpine` / pinned digest | Valkey 9.0 or later is required (hash field expiry). |
+| `valkey.image.repository` / `.tag` / `.digest` | `ghcr.io/thaliph/mimic-valkey` / a date-and-commit tag / pinned index digest | Valkey 9.0 or later is required (hash field expiry). |
 | `valkey.existingSecret` | `""` | Secret with key `password`. Empty: the chart creates a random one, kept on upgrade and uninstall. |
 | `valkey.persistence.enabled` | `true` | `false`: `emptyDir`, store lost on pod restart. |
 | `valkey.persistence.size` | `4Gi` | AOF rewrites need about twice the data. Immutable after install, see the [upgrade note](Install#known-issue-upgrading-a-chart-installed-from-an-earlier-main-build-293). |
@@ -93,6 +96,7 @@ Chart `deploy/helm/mimic` (`oci://ghcr.io/thaliph/charts/mimic` once a v2 releas
 | `networkPolicy.sidecarApiFrom` | `[]` | `from` peers for the sidecar API port. Empty: any source (injected pods can be anywhere). |
 | `metrics.serviceMonitor.enabled` | `false` | Prometheus Operator `ServiceMonitor` for the controller admin port. |
 | `metrics.serviceMonitor.interval` | `30s` | |
+| `monitoring.prometheus.queryFrom` | `[]` | NetworkPolicy `from` peers admitted to TCP 9090 of the bundled Prometheus besides the Grafana pods, rendered only with `networkPolicy.enabled`. Empty: no rule is added. For the KEDA operator: `{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: keda}}, podSelector: {matchLabels: {app: keda-operator}}}` ([Autoscaling](Monitoring#autoscaling-on-the-admission-contract)). Each peer reads every series. |
 
 The mesh values are the variables of the same name (an invalid one exits the controller with 2); see [Mesh](Mesh).
 
@@ -136,6 +140,7 @@ sidecar's `MIMIC_DISCOVERY_*` tunables: their defaults apply.
 | `MIMIC_INJECT_SIDECAR_IMAGE` | required (chart) | Sidecar image in injected pods. |
 | `MIMIC_INJECT_INIT_IMAGE` | required (chart) | `mimic-init` image. |
 | `MIMIC_INJECT_SIDECAR_RESOURCES` | requests `50m`/`64Mi`, limit `128Mi` (JSON) | Sidecar resources. |
+| `MIMIC_INJECT_INIT_RESOURCES` | requests `10m`/`16Mi`, limits `100m`/`32Mi` (JSON) | `mimic-init` resources. An invalid value, an invalid quantity, or a request above its limit makes the controller exit `2`. |
 | `MIMIC_INJECT_SIDECAR_LOG` | `info` | `MIMIC_LOG` for sidecars. |
 | `MIMIC_TLS_CA_SECRET` | required (chart) | Secret holding the TLS seed. |
 | `MIMIC_SIDECAR_API_ADDR` | `0.0.0.0:8444` | Sidecar API HTTPS listener. |
@@ -144,12 +149,13 @@ sidecar's `MIMIC_DISCOVERY_*` tunables: their defaults apply.
 | `MIMIC_SIDECAR_API_BODY_BUDGET` | `32Mi` | Push bodies being read at once; at least `MAX_REPORT`, at most 4Gi. |
 | `MIMIC_SIDECAR_API_MAX_EGRESS` | `4Mi` | Largest egress set answered; larger gets `507`. 64Ki-1Gi. See [Egress endpoint](Egress-endpoint). |
 | `MIMIC_SIDECAR_API_EGRESS_BUDGET` | `32Mi` | Egress sets cached or being sent at once; at least `MAX_EGRESS`, at most 4Gi. |
-| `MIMIC_STORE_TTL` | `30d` | Retention after last push / last seen. 10s-365d. |
+| `MIMIC_STORE_TTL` | `30d` | Retention after last push / last seen. 10s-365d, and at least 3 times `MIMIC_STATUS_INTERVAL`: the controller exits `2` otherwise. A pinned mock asset keeps its keys only while a status pass moves their expiry again, every `MIMIC_STATUS_INTERVAL`. |
 | `MIMIC_STORE_MAX_ENDPOINTS` | `512` | Per direction and deployment. 1-10000. |
 | `MIMIC_STORE_MAX_PUSH_ENDPOINTS` | `256` | Per direction in one push; 1-10000, at most `MAX_ENDPOINTS`. |
 | `MIMIC_STORE_MAX_LITERALS` | `32` | Literal limit of the store's templating. 2-1000. |
 | `MIMIC_STORE_SAMPLE_BUDGET` | `4Mi` | Sample bytes per deployment. 1Mi-1Gi. |
 | `MIMIC_STORE_MAX_DEPLOYMENTS` | `50` | Deployments with data per namespace. 1-100000. |
+| `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` | `8` | Pinned mock assets that a deployment keeps at once. A pin over this number gets `507`. 1-64. |
 | `MIMIC_STATUS_INTERVAL` | `30s` | 1s-1h (chart: `controller.status.interval`). |
 | `MIMIC_STATUS_POD_WINDOW` | `5m` | 1s-24h (chart: `controller.status.podWindow`). |
 | `MIMIC_MESH` | `on` | `on` or `off` (chart: `mesh.enabled`). `off`: `GET /v1/workloads/<deployment>/mesh` answers `404` and nothing is watched. |
@@ -165,7 +171,8 @@ sidecar's `MIMIC_DISCOVERY_*` tunables: their defaults apply.
 | `MIMIC_GATEWAY_NAMESPACES` | empty | Namespaces whose Gateways of a mimic class get objects ([Gateway](Gateway)): comma-separated DNS-1123 labels, at most 256, distinct. Empty: no Gateway, GatewayClass, labelled Deployment or Service is watched. Set with `MIMIC_MESH=off`: exit 2 (chart: `gateway.namespaces`). |
 | `MIMIC_GATEWAY_SERVICE_TYPE` | `ClusterIP` | `type` of the gateway Services: `ClusterIP`, `NodePort` or `LoadBalancer` (chart: `gateway.serviceType`). |
 | `MIMIC_GATEWAY_MAX_REPLICAS` | `10` | Highest `mimic.platform.io/replicas` accepted, 1-100 (chart: `gateway.maxReplicas`). |
-| `MIMIC_GATEWAY_RESOURCES` | `{"requests":{"cpu":"100m","memory":"64Mi"},"limits":{"memory":"128Mi"}}` | Gateway container `resources`, JSON (chart: `gateway.resources`). The gateway image is `MIMIC_INJECT_SIDECAR_IMAGE` and its `MIMIC_LOG` is `MIMIC_INJECT_SIDECAR_LOG`. |
+| `MIMIC_GATEWAY_MAX_CONNECTIONS` | `512` | `MIMIC_MAX_CONNECTIONS` of the gateway pods, 1-1000000 (chart: `gateway.maxConnections`). Exits 2 when `MIMIC_GATEWAY_RESOURCES` has no memory limit, or when this × 384 KiB + 32 MiB is more than that limit. |
+| `MIMIC_GATEWAY_RESOURCES` | `{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"memory":"256Mi"}}` | Gateway container `resources`, JSON (chart: `gateway.resources`). The gateway image is `MIMIC_INJECT_SIDECAR_IMAGE` and its `MIMIC_LOG` is `MIMIC_INJECT_SIDECAR_LOG`. |
 | `MIMIC_UI_ADDR` | `127.0.0.1:8080` | Read API; plain HTTP, loopback peers only. |
 
 ### Sidecar
@@ -215,8 +222,8 @@ Set by the webhook; the defaults are what it sets unless noted.
 ### Gateway role
 
 The gateway Deployment sets `MIMIC_ROLE=gateway` ([Gateway](Gateway#the-gateway-pod)). In this role the sidecar
-variables above are ignored and none is required, except `MIMIC_MAX_CONNECTIONS` (over all listeners). The common
-variables apply.
+variables above are ignored and none is required, except `MIMIC_MAX_CONNECTIONS` (over all listeners), which the
+controller sets from `gateway.maxConnections`. The common variables apply.
 
 | Variable | Default | Meaning |
 |---|---|---|

@@ -2,7 +2,7 @@
 //! port, the failures of each endpoint in a row, its ejection and its restoration. Pure: the
 //! sidecar's monotonic clock is passed in; there is no I/O and no random source.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -127,13 +127,21 @@ impl State {
 }
 
 /// The endpoints of one Service port under one `outlierDetection` policy.
+///
+/// `addrs`, `states` and `ejected_bits` are kept parallel and sorted ascending by `SocketAddr`;
+/// `index` is a non-serialised O(1) lookup table into those parallel vectors.
 #[derive(Debug, Clone)]
 pub struct Outlier {
     consecutive_failures: u32,
     consecutive_5xx: u32,
     base_ejection_seconds: u32,
     max_ejection_percent: u32,
-    endpoints: BTreeMap<SocketAddr, State>,
+    addrs: Vec<SocketAddr>,
+    states: Vec<State>,
+    index: HashMap<SocketAddr, usize>,
+    ejected_bits: Vec<u64>,
+    ejected_total: usize,
+    earliest_until: Option<Duration>,
 }
 
 impl Outlier {
@@ -144,37 +152,99 @@ impl Outlier {
             consecutive_5xx: policy.consecutive_5xx,
             base_ejection_seconds: policy.base_ejection_seconds,
             max_ejection_percent: policy.max_ejection_percent,
-            endpoints: BTreeMap::new(),
+            addrs: Vec::new(),
+            states: Vec::new(),
+            index: HashMap::new(),
+            ejected_bits: Vec::new(),
+            ejected_total: 0,
+            earliest_until: None,
         }
     }
 
     /// `⌊n × maxEjectionPercent / 100⌋`, `n` the endpoints of the view.
     fn allowed(&self) -> usize {
-        let n = self.endpoints.len() as u64;
+        let n = self.addrs.len() as u64;
         usize::try_from(n * u64::from(self.max_ejection_percent) / 100).unwrap_or(usize::MAX)
+    }
+
+    fn find(&self, addr: SocketAddr) -> Option<usize> {
+        self.index.get(&addr).copied()
+    }
+
+    fn set_bit(&mut self, idx: usize) {
+        self.ejected_bits[idx / 64] |= 1u64 << (idx % 64);
+    }
+
+    /// Settles all ejections whose end time `<= now`, rebuilding the cached bitset and count.
+    /// O(1) while no active ejection has reached `now`.
+    fn sync_expired(&mut self, now: Duration) {
+        if !self.earliest_until.is_some_and(|u| u <= now) {
+            return;
+        }
+        self.rebuild_ejected(Some(now));
+    }
+
+    fn rebuild_ejected(&mut self, settle_at: Option<Duration>) {
+        self.ejected_bits.fill(0);
+        let mut count = 0usize;
+        let mut earliest: Option<Duration> = None;
+        for (idx, state) in self.states.iter_mut().enumerate() {
+            if let Some(now) = settle_at {
+                state.settle(now);
+            }
+            if let Some(until) = state.ejected_until {
+                self.ejected_bits[idx / 64] |= 1u64 << (idx % 64);
+                count += 1;
+                earliest = Some(earliest.map_or(until, |e| e.min(until)));
+            }
+        }
+        self.ejected_total = count;
+        self.earliest_until = earliest;
     }
 
     /// Whether `addr` is ejected at `now` (left out of every choice). The end time compared
     /// with the clock decides, so the answer is exact whatever the sweep did.
     pub fn is_ejected(&self, addr: SocketAddr, now: Duration) -> bool {
-        self.endpoints.get(&addr).is_some_and(|s| s.ejected(now))
+        self.find(addr).is_some_and(|i| self.states[i].ejected(now))
     }
 
-    /// The endpoints ejected at `now`.
+    /// The endpoints ejected at `now`. O(1) when no active ejection has expired by `now`.
     pub fn ejected_count(&self, now: Duration) -> usize {
-        self.endpoints.values().filter(|s| s.ejected(now)).count()
+        if self.earliest_until.is_none_or(|until| now < until) {
+            return self.ejected_total;
+        }
+        self.states.iter().filter(|s| s.ejected(now)).count()
+    }
+
+    /// Settles expired ejections if needed and returns the count of ejected endpoints in O(1)
+    /// between expirations (#551).
+    pub fn ejected_count_mut(&mut self, now: Duration) -> usize {
+        self.sync_expired(now);
+        self.ejected_total
+    }
+
+    /// Whether every endpoint of the view is currently ejected. O(1) between expirations (#551).
+    pub fn all_ejected(&mut self, now: Duration) -> bool {
+        !self.addrs.is_empty() && self.ejected_count_mut(now) == self.addrs.len()
+    }
+
+    /// Bitset of currently ejected indices (parallel to sorted addresses), settled up to `now`.
+    pub fn ejected_bits(&mut self, now: Duration) -> &[u64] {
+        self.sync_expired(now);
+        &self.ejected_bits
     }
 
     /// The `(failures, 5xx)` counters of `addr`.
     pub fn counters(&self, addr: SocketAddr) -> Option<(u32, u32)> {
-        self.endpoints.get(&addr).map(|s| (s.failures, s.fives))
+        self.find(addr)
+            .map(|i| (self.states[i].failures, self.states[i].fives))
     }
 
     #[cfg(test)]
     pub(super) fn set_counters_for_test(&mut self, addr: SocketAddr, failures: u32, fives: u32) {
-        if let Some(s) = self.endpoints.get_mut(&addr) {
-            s.failures = failures;
-            s.fives = fives;
+        if let Some(i) = self.find(addr) {
+            self.states[i].failures = failures;
+            self.states[i].fives = fives;
         }
     }
 
@@ -187,8 +257,9 @@ impl Outlier {
         outcome: Outcome,
         now: Duration,
     ) -> Option<Ejection> {
-        let state = self.endpoints.get_mut(&addr)?;
-        state.settle(now);
+        let idx = self.find(addr)?;
+        self.sync_expired(now);
+        let state = &mut self.states[idx];
         if state.ejected(now) {
             return None;
         }
@@ -225,12 +296,11 @@ impl Outlier {
         } else {
             return None;
         };
-        // The room is counted only for an endpoint at its threshold.
-        if self.ejected_count(now) >= self.allowed() {
+        if self.ejected_total >= self.allowed() {
             return None;
         }
         let base = self.base_ejection_seconds;
-        let state = self.endpoints.get_mut(&addr)?;
+        let state = &mut self.states[idx];
         if state
             .restored_at
             .is_some_and(|r| now >= r.saturating_add(STREAK_END))
@@ -239,13 +309,18 @@ impl Outlier {
         }
         let seconds = ejection_seconds(base, state.streak);
         state.streak = state.streak.saturating_add(1);
+        let ejections = state.streak;
         state.failures = 0;
         state.fives = 0;
-        state.ejected_until = Some(now.saturating_add(Duration::from_secs(u64::from(seconds))));
+        let until = now.saturating_add(Duration::from_secs(u64::from(seconds)));
+        state.ejected_until = Some(until);
+        self.set_bit(idx);
+        self.ejected_total += 1;
+        self.earliest_until = Some(self.earliest_until.map_or(until, |e| e.min(until)));
         Some(Ejection {
             reason,
             seconds,
-            ejections: state.streak,
+            ejections,
         })
     }
 
@@ -264,35 +339,61 @@ impl Outlier {
         self.consecutive_5xx = policy.consecutive_5xx;
         self.base_ejection_seconds = policy.base_ejection_seconds;
         self.max_ejection_percent = policy.max_ejection_percent;
-        // O(n log n): the view is searched sorted, not scanned for each endpoint.
         let mut sorted = addrs.to_vec();
         sorted.sort_unstable();
-        self.endpoints
-            .retain(|a, _| sorted.binary_search(a).is_ok());
-        for addr in addrs {
-            self.endpoints.entry(*addr).or_default();
-        }
-        for state in self.endpoints.values_mut() {
+        sorted.dedup();
+
+        // Merge sorted old `(addrs, states)` into the new sorted view in O(n).
+        let old_addrs = std::mem::take(&mut self.addrs);
+        let old_states = std::mem::take(&mut self.states);
+        let mut old_iter = old_addrs.into_iter().zip(old_states).peekable();
+        let mut new_states = Vec::with_capacity(sorted.len());
+        for &addr in &sorted {
+            while let Some((old_a, _)) = old_iter.peek()
+                && *old_a < addr
+            {
+                old_iter.next();
+            }
+            let mut state = match old_iter.peek() {
+                Some((old_a, _)) if *old_a == addr => {
+                    old_iter.next().map_or_else(State::default, |(_, s)| s)
+                }
+                _ => State::default(),
+            };
             state.settle(now);
+            new_states.push(state);
         }
-        let allowed = self.allowed();
-        let mut ending: Vec<(Duration, SocketAddr)> = self
-            .endpoints
+        self.addrs = sorted;
+        self.states = new_states;
+        self.index = self
+            .addrs
             .iter()
-            .filter(|(_, s)| s.ejected(now))
-            .filter_map(|(a, s)| s.ejected_until.map(|until| (until, *a)))
+            .enumerate()
+            .map(|(i, a)| (*a, i))
+            .collect();
+        self.ejected_bits.resize(self.addrs.len().div_ceil(64), 0);
+
+        let allowed = self.allowed();
+        let mut ending: Vec<(Duration, SocketAddr, usize)> = self
+            .addrs
+            .iter()
+            .zip(&self.states)
+            .enumerate()
+            .filter(|(_, (_, s))| s.ejected(now))
+            .filter_map(|(idx, (addr, s))| s.ejected_until.map(|until| (until, *addr, idx)))
             .collect();
         ending.sort_unstable();
         let excess = ending.len().saturating_sub(allowed);
-        for (_, addr) in ending.into_iter().take(excess) {
-            if let Some(state) = self.endpoints.get_mut(&addr) {
-                state.ejected_until = None;
-                state.restored_at = Some(now);
-                state.unreported = Some(Cause::MaxPercent);
-            }
+        for (_, _, idx) in ending.into_iter().take(excess) {
+            let state = &mut self.states[idx];
+            state.ejected_until = None;
+            state.restored_at = Some(now);
+            state.unreported = Some(Cause::MaxPercent);
         }
-        self.endpoints
-            .iter_mut()
+        self.rebuild_ejected(None);
+        self.addrs
+            .iter()
+            .zip(&mut self.states)
             .filter_map(|(addr, s)| {
                 s.unreported
                     .take()

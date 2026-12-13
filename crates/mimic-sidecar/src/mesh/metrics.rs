@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use prometheus_client::encoding::EncodeLabelSet;
@@ -54,11 +54,6 @@ pub(crate) const FAULT_KINDS: [&str; 2] = ["abort", "delay"];
 
 /// Every `status_class` value, to remove the series of an evicted endpoint.
 const CLASSES: [&str; 6] = ["1xx", "2xx", "3xx", "4xx", "5xx", "none"];
-
-/// `<namespace>/<name>` of a backend label `<namespace>/<name>:<port>`.
-fn service_of(backend: &str) -> &str {
-    backend.rsplit_once(':').map_or(backend, |(s, _)| s)
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
 struct RequestLabels {
@@ -127,6 +122,8 @@ struct Slot {
 /// What a backend (Service port) has made series of, to remove them when it leaves.
 #[derive(Default)]
 struct Series {
+    /// `<namespace>/<name>` of the backend's Service, carried explicitly for fault eviction.
+    service: Option<String>,
     /// (`service`, `route`, `status_class`, `reason`) of the `mimic_mesh_requests_total` series.
     requests: BTreeSet<(String, String, &'static str, &'static str)>,
     /// When the backend left the view; `None` while it is in it.
@@ -193,7 +190,7 @@ pub(crate) struct MeshMetrics {
     slots: Mutex<Slots>,
     routes: Mutex<RouteSlots>,
     /// By backend label.
-    series: Mutex<BTreeMap<String, Series>>,
+    series: RwLock<BTreeMap<String, Series>>,
     max_labels: usize,
 }
 
@@ -219,7 +216,7 @@ impl MeshMetrics {
             inbound_refusals: Family::default(),
             slots: Mutex::new(Slots::default()),
             routes: Mutex::new(RouteSlots::default()),
-            series: Mutex::new(BTreeMap::new()),
+            series: RwLock::new(BTreeMap::new()),
             max_labels,
         }
     }
@@ -330,134 +327,168 @@ impl MeshMetrics {
 
     /// A request sent to the original destination instead of a pod.
     pub(crate) fn fallback(&self, backend: &str) {
-        self.track(backend, None);
-        self.fallbacks
-            .get_or_create(&BackendLabels {
-                backend: backend.to_string(),
-            })
-            .inc();
+        self.track_with(backend, None, None, || {
+            self.fallbacks
+                .get_or_create(&BackendLabels {
+                    backend: backend.to_string(),
+                })
+                .inc();
+        });
     }
 
     /// A retry the budget refused.
     pub(crate) fn budget_exhausted(&self, backend: &str) {
-        self.track(backend, None);
-        self.budget_exhausted
-            .get_or_create(&BackendLabels {
-                backend: backend.to_string(),
-            })
-            .inc();
+        self.track_with(backend, None, None, || {
+            self.budget_exhausted
+                .get_or_create(&BackendLabels {
+                    backend: backend.to_string(),
+                })
+                .inc();
+        });
     }
 
     /// One try of a request ended with `outcome`.
     pub(crate) fn attempt(&self, backend: &str, outcome: Outcome) {
-        self.track(backend, None);
-        self.attempts
-            .get_or_create(&ResultLabels {
-                backend: backend.to_string(),
-                result: outcome.label(),
-            })
-            .inc();
+        self.track_with(backend, None, None, || {
+            self.attempts
+                .get_or_create(&ResultLabels {
+                    backend: backend.to_string(),
+                    result: outcome.label(),
+                })
+                .inc();
+        });
     }
 
     /// A try after the first, because the one before ended with `outcome`.
     pub(crate) fn retry(&self, backend: &str, outcome: Outcome) {
-        self.track(backend, None);
-        self.retries
-            .get_or_create(&ReasonLabels {
-                backend: backend.to_string(),
-                reason: outcome.label(),
-            })
-            .inc();
+        self.track_with(backend, None, None, || {
+            self.retries
+                .get_or_create(&ReasonLabels {
+                    backend: backend.to_string(),
+                    reason: outcome.label(),
+                })
+                .inc();
+        });
     }
 
     /// A failure of a retried kind that was not retried (`reason`: `Skip::label` or
     /// `exhausted`).
     pub(crate) fn skipped(&self, backend: &str, reason: &'static str) {
-        self.track(backend, None);
-        self.skipped
-            .get_or_create(&ReasonLabels {
-                backend: backend.to_string(),
-                reason,
-            })
-            .inc();
+        self.track_with(backend, None, None, || {
+            self.skipped
+                .get_or_create(&ReasonLabels {
+                    backend: backend.to_string(),
+                    reason,
+                })
+                .inc();
+        });
     }
 
     /// A copy of a request for a mirror of `backend` ended with `result` (one of [`MIRRORED`]).
     pub(crate) fn mirrored(&self, backend: &str, result: &'static str) {
-        self.track(backend, None);
-        self.mirrored
-            .get_or_create(&ResultLabels {
-                backend: backend.to_string(),
-                result,
-            })
-            .inc();
+        self.track_with(backend, None, None, || {
+            self.mirrored
+                .get_or_create(&ResultLabels {
+                    backend: backend.to_string(),
+                    result,
+                })
+                .inc();
+        });
     }
 
     /// An endpoint of `backend` was ejected for `reason`.
     pub(crate) fn ejection(&self, backend: &str, reason: &'static str) {
-        self.track(backend, None);
-        self.ejections
-            .get_or_create(&ReasonLabels {
-                backend: backend.to_string(),
-                reason,
-            })
-            .inc();
+        self.track_with(backend, None, None, || {
+            self.ejections
+                .get_or_create(&ReasonLabels {
+                    backend: backend.to_string(),
+                    reason,
+                })
+                .inc();
+        });
     }
 
-    /// A fault of `kind` (one of [`FAULT_KINDS`]) of the policy of `backend`'s Service was
-    /// injected. Its series goes with the last port of the Service (`evict_backends`).
-    pub(crate) fn fault(&self, backend: &str, kind: &'static str) {
+    /// A fault of `kind` (one of [`FAULT_KINDS`]) of the policy of `service` was injected for
+    /// `backend`. Its series goes with the last port of `service` (`evict_backends`).
+    pub(crate) fn fault(&self, service: &str, backend: &str, kind: &'static str) {
         debug_assert!(FAULT_KINDS.contains(&kind), "{kind}");
-        self.track(backend, None);
-        self.faults
-            .get_or_create(&FaultLabels {
-                service: service_of(backend).to_string(),
-                kind,
-            })
-            .inc();
+        self.track_with(backend, Some(service), None, || {
+            self.faults
+                .get_or_create(&FaultLabels {
+                    service: service.to_string(),
+                    kind,
+                })
+                .inc();
+        });
     }
 
     /// `n` endpoints of `backend` are ejected now.
     pub(crate) fn ejected_endpoints(&self, backend: &str, n: usize) {
-        self.track(backend, None);
-        self.ejected
-            .get_or_create(&BackendLabels {
-                backend: backend.to_string(),
-            })
-            .set(i64::try_from(n).unwrap_or(i64::MAX));
+        self.track_with(backend, None, None, || {
+            self.ejected
+                .get_or_create(&BackendLabels {
+                    backend: backend.to_string(),
+                })
+                .set(i64::try_from(n).unwrap_or(i64::MAX));
+        });
     }
 
     /// The series of a backend exists from the moment it is in the view, at 0.
-    pub(crate) fn backend_seen(&self, backend: &str) {
+    pub(crate) fn backend_seen(&self, service: &str, backend: &str) {
         let labels = BackendLabels {
             backend: backend.to_string(),
         };
+        let mut all = self.series.write().unwrap_or_else(PoisonError::into_inner);
+        let series = all.entry(backend.to_string()).or_default();
+        series.left = None;
+        series.service = Some(service.to_string());
         let _ = self.ejected.get_or_create(&labels);
         let _ = self.reconnects.get_or_create(&labels);
         let _ = self.fallbacks.get_or_create(&labels);
         let _ = self.budget_exhausted.get_or_create(&labels);
-        self.series
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(backend.to_string())
-            .or_default()
-            .left = None;
     }
 
-    /// Notes that a series of `backend` exists. One made after the backend left the view (a
-    /// request that ends late) starts the 5 minutes anew.
-    fn track(&self, backend: &str, request: Option<(String, String, &'static str, &'static str)>) {
-        let mut all = self.series.lock().unwrap_or_else(PoisonError::into_inner);
-        if !all.contains_key(backend) {
-            all.insert(
-                backend.to_string(),
-                Series {
-                    left: Some(Instant::now()),
-                    ..Series::default()
-                },
-            );
+    /// Notes that a series of `backend` exists and runs `record` while holding the `series` lock so
+    /// `evict_backends` cannot remove the entry before `get_or_create` creates it. Keeps an
+    /// existing `left` timestamp (so eviction stays 5 minutes after leaving), or sets `left` to now
+    /// when `backend` was already absent so a late count is still evicted.
+    fn track_with(
+        &self,
+        backend: &str,
+        service: Option<&str>,
+        request: Option<(String, String, &'static str, &'static str)>,
+        record: impl FnOnce(),
+    ) {
+        {
+            let all = self.series.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(series) = all.get(backend)
+                && (service.is_none() || series.service.is_some())
+                && request.as_ref().is_none_or(|r| series.requests.contains(r))
+            {
+                record();
+                return;
+            }
         }
-        if let (Some(series), Some(request)) = (all.get_mut(backend), request) {
+        let mut all = self.series.write().unwrap_or_else(PoisonError::into_inner);
+        Self::track_locked(&mut all, backend, service, request);
+        record();
+    }
+
+    fn track_locked(
+        all: &mut BTreeMap<String, Series>,
+        backend: &str,
+        service: Option<&str>,
+        request: Option<(String, String, &'static str, &'static str)>,
+    ) {
+        let series = all.entry(backend.to_string()).or_insert_with(|| Series {
+            service: service.map(str::to_string),
+            requests: BTreeSet::new(),
+            left: Some(Instant::now()),
+        });
+        if let Some(service) = service {
+            series.service.get_or_insert_with(|| service.to_string());
+        }
+        if let Some(request) = request {
             series.requests.insert(request);
         }
     }
@@ -466,7 +497,7 @@ impl MeshMetrics {
     pub(crate) fn backend_left(&self, backend: &str, now: Instant) {
         if let Some(series) = self
             .series
-            .lock()
+            .write()
             .unwrap_or_else(PoisonError::into_inner)
             .get_mut(backend)
         {
@@ -476,12 +507,13 @@ impl MeshMetrics {
 
     /// A request that was sent again on a new connection.
     pub(crate) fn reconnect(&self, backend: &str) {
-        self.track(backend, None);
-        self.reconnects
-            .get_or_create(&BackendLabels {
-                backend: backend.to_string(),
-            })
-            .inc();
+        self.track_with(backend, None, None, || {
+            self.reconnects
+                .get_or_create(&BackendLabels {
+                    backend: backend.to_string(),
+                })
+                .inc();
+        });
     }
 
     /// The label of an endpoint, given when it first appears in a view: its address while a
@@ -575,7 +607,7 @@ impl MeshMetrics {
 
     /// Removes the per-Service series of the backends that left the view 5 minutes before `now`.
     fn evict_backends(&self, now: Instant) {
-        let mut all = self.series.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut all = self.series.write().unwrap_or_else(PoisonError::into_inner);
         // The Services of the backends removed: their fault series go with their last port.
         let mut gone = BTreeSet::new();
         all.retain(|backend, series| {
@@ -585,9 +617,11 @@ impl MeshMetrics {
             if !due {
                 return true;
             }
-            let service = service_of(backend);
-            gone.insert(service.to_string());
-            let mut services = BTreeSet::from([service.to_string()]);
+            let mut services = BTreeSet::new();
+            if let Some(service) = &series.service {
+                gone.insert(service.clone());
+                services.insert(service.clone());
+            }
             for (called, route, status_class, reason) in &series.requests {
                 services.insert(called.clone());
                 self.requests.remove(&RequestLabels {
@@ -645,7 +679,10 @@ impl MeshMetrics {
             false
         });
         for service in gone {
-            if all.keys().any(|backend| service_of(backend) == service) {
+            if all
+                .values()
+                .any(|series| series.service.as_deref() == Some(service.as_str()))
+            {
                 continue;
             }
             for kind in FAULT_KINDS {
@@ -668,51 +705,59 @@ impl MeshMetrics {
 
     /// One mesh-routed request that got a response (or none: `status_class` `none`).
     pub(crate) fn request(&self, call: &Call<'_>, elapsed: Duration) {
-        let route = self.route_label(call);
         let reason = call.reason.map_or("none", Reason::as_str);
-        // The answers of the sidecar that name no backend have no series to evict.
-        if !matches!(call.backend, NO_BACKEND | INVALID_BACKEND) {
-            self.track(
-                call.backend,
-                Some((
-                    call.service.to_string(),
-                    route.clone(),
-                    call.status_class,
+        // Lock `routes` then `series` across `get_or_create` so neither `evict_routes` nor
+        // `evict_backends` can drop a tracking entry before its Prometheus series is inserted.
+        let mut routes_guard = (call.route != "none")
+            .then(|| self.routes.lock().unwrap_or_else(PoisonError::into_inner));
+        let route = match routes_guard.as_deref_mut() {
+            Some(routes) => Self::route_label_locked(routes, call, reason),
+            None => "none".to_string(),
+        };
+        let record = |route: String| {
+            self.requests
+                .get_or_create(&RequestLabels {
+                    service: call.service.to_string(),
+                    route,
+                    backend: call.backend.to_string(),
+                    status_class: call.status_class,
                     reason,
-                )),
-            );
-        }
-        self.requests
-            .get_or_create(&RequestLabels {
-                service: call.service.to_string(),
-                route,
-                backend: call.backend.to_string(),
-                status_class: call.status_class,
+                })
+                .inc();
+            self.durations
+                .get_or_create(&DurationLabels {
+                    service: call.service.to_string(),
+                    backend: call.backend.to_string(),
+                    status_class: call.status_class,
+                })
+                .observe(elapsed.as_secs_f64());
+        };
+        if matches!(call.backend, NO_BACKEND | INVALID_BACKEND) {
+            record(route);
+        } else {
+            let entry = (
+                call.service.to_string(),
+                route.clone(),
+                call.status_class,
                 reason,
-            })
-            .inc();
-        self.durations
-            .get_or_create(&DurationLabels {
-                service: call.service.to_string(),
-                backend: call.backend.to_string(),
-                status_class: call.status_class,
-            })
-            .observe(elapsed.as_secs_f64());
+            );
+            self.track_with(call.backend, None, Some(entry), || record(route));
+        }
+        drop(routes_guard);
     }
 
     /// The `route` label of a request: `none`, the route's name while a slot is free for it,
     /// else `other`. The series is noted under the route, to be removed with it.
-    fn route_label(&self, call: &Call<'_>) -> String {
-        if call.route == "none" {
-            return "none".to_string();
-        }
-        let mut routes = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
-        let routes = &mut *routes;
+    fn route_label_locked(
+        routes: &mut RouteSlots,
+        call: &Call<'_>,
+        reason: &'static str,
+    ) -> String {
         let series = (
             call.service.to_string(),
             call.backend.to_string(),
             call.status_class,
-            call.reason.map_or("none", Reason::as_str),
+            reason,
         );
         if !routes.map.contains_key(call.route) {
             let label = if routes.labelled < MAX_ROUTES {
@@ -873,7 +918,7 @@ mod tests {
         let label = metrics.slot(backend, addr(1));
         metrics.endpoint_try(backend, &label, "2xx");
         let _ = metrics.in_flight_gauge(backend, &label);
-        metrics.backend_seen(backend);
+        metrics.backend_seen("shop/cart", backend);
         let now = Instant::now();
         metrics.backend_left(backend, now);
         metrics.left(backend, addr(1), now);
@@ -888,12 +933,12 @@ mod tests {
     #[test]
     fn flt_26_fault_series_live_as_long_as_a_port_of_their_service() {
         let metrics = MeshMetrics::new(10);
-        for backend in ["shop/cart:80", "shop/cart:81", "shop/cart-v1:80"] {
-            metrics.backend_seen(backend);
-        }
-        metrics.fault("shop/cart:80", "abort");
-        metrics.fault("shop/cart:81", "delay");
-        metrics.fault("shop/cart-v1:80", "abort");
+        metrics.backend_seen("shop/cart", "shop/cart:80");
+        metrics.backend_seen("shop/cart", "shop/cart:81");
+        metrics.backend_seen("shop/cart-v1", "shop/cart-v1:80");
+        metrics.fault("shop/cart", "shop/cart:80", "abort");
+        metrics.fault("shop/cart", "shop/cart:81", "delay");
+        metrics.fault("shop/cart-v1", "shop/cart-v1:80", "abort");
         let abort = "mesh_faults_total{service=\"shop/cart\",kind=\"abort\"} 1";
         let delay = "mesh_faults_total{service=\"shop/cart\",kind=\"delay\"} 1";
         let other = "mesh_faults_total{service=\"shop/cart-v1\",kind=\"abort\"} 1";
@@ -910,10 +955,124 @@ mod tests {
         assert!(!has(abort) && !has(delay), "{}", text(&metrics));
         assert!(has(other), "{}", text(&metrics));
         // A count made after the Service left is evicted 5 minutes later.
-        metrics.fault("shop/cart:80", "abort");
+        metrics.fault("shop/cart", "shop/cart:80", "abort");
         assert!(has(abort), "{}", text(&metrics));
         metrics.evict(Instant::now() + EVICT_AFTER);
         assert!(!has(abort), "{}", text(&metrics));
         assert!(has(other), "{}", text(&metrics));
+    }
+
+    #[test]
+    fn flt_26_evict_backends_uses_explicit_service_without_splitting_label() {
+        let metrics = MeshMetrics::new(10);
+        // Backend label intentionally omits `:port` so `rsplit_once(':')` would not yield `shop/cart`.
+        metrics.backend_seen("shop/cart", "custom-backend");
+        metrics.fault("shop/cart", "custom-backend", "abort");
+        let abort = "mesh_faults_total{service=\"shop/cart\",kind=\"abort\"} 1";
+        assert!(text(&metrics).lines().any(|l| l == abort));
+        let now = Instant::now();
+        metrics.backend_left("custom-backend", now);
+        metrics.evict(now + EVICT_AFTER);
+        assert!(
+            !text(&metrics).contains("mesh_faults_total{service=\"shop/cart\""),
+            "fault series must be evicted via carried service"
+        );
+    }
+
+    #[test]
+    fn msh_54_late_count_keeps_existing_left_time() {
+        let metrics = MeshMetrics::new(10);
+        metrics.backend_seen("shop/cart", "shop/cart:80");
+        let left_at = Instant::now();
+        metrics.backend_left("shop/cart:80", left_at);
+        std::thread::sleep(Duration::from_millis(5));
+        metrics.fallback("shop/cart:80");
+        metrics.evict(left_at + EVICT_AFTER);
+        assert!(
+            !text(&metrics).contains("shop/cart:80"),
+            "late count before eviction keeps original left timestamp"
+        );
+        // A count arriving after eviction creates a series evicted 5 minutes later.
+        metrics.fallback("shop/cart:80");
+        assert!(text(&metrics).contains("shop/cart:80"));
+        metrics.evict(Instant::now() + EVICT_AFTER);
+        assert!(
+            !text(&metrics).contains("shop/cart:80"),
+            "post-eviction count is evicted 5 minutes later"
+        );
+    }
+
+    #[test]
+    fn msh_54_track_and_get_or_create_are_atomic_across_evict() {
+        let metrics = Arc::new(MeshMetrics::new(10));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_metrics = metrics.clone();
+        let writer = std::thread::spawn(move || {
+            for _ in 0..20_000 {
+                writer_metrics.fallback("shop/cart:80");
+                writer_metrics.fault("shop/cart", "shop/cart:80", "abort");
+                writer_metrics.request(
+                    &Call {
+                        service: "shop/cart",
+                        route: "shop/r",
+                        backend: "shop/cart:80",
+                        status_class: "2xx",
+                        reason: None,
+                    },
+                    Duration::ZERO,
+                );
+            }
+        });
+        let evictor_metrics = metrics.clone();
+        let evictor_stop = stop.clone();
+        let evictor = std::thread::spawn(move || {
+            let empty = BTreeSet::new();
+            while !evictor_stop.load(std::sync::atomic::Ordering::Acquire) {
+                let now = Instant::now();
+                evictor_metrics.backend_left("shop/cart:80", now);
+                evictor_metrics.routes_in_view(&empty, now);
+                evictor_metrics.evict(now + EVICT_AFTER + Duration::from_secs(1));
+            }
+        });
+        writer.join().unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        evictor.join().unwrap();
+        let now = Instant::now();
+        metrics.backend_left("shop/cart:80", now);
+        metrics.routes_in_view(&BTreeSet::new(), now);
+        metrics.evict(now + EVICT_AFTER + Duration::from_secs(10));
+        assert!(
+            !text(&metrics).contains("shop/cart"),
+            "no series may be created untracked and leak past final eviction"
+        );
+    }
+
+    #[test]
+    fn msh_54_rwlock_fast_path_reads_existing_series_without_upgrading() {
+        let metrics = Arc::new(MeshMetrics::new(10));
+        let backend = "shop/cart-shadow:80";
+        let call = Call {
+            service: "shop/cart",
+            route: "shop/r",
+            backend,
+            status_class: "2xx",
+            reason: None,
+        };
+        metrics.backend_seen("shop/cart-shadow", backend);
+        metrics.request(&call, Duration::ZERO);
+        metrics.mirrored(backend, "sent");
+
+        // Hold a shared read guard across concurrent `request` and `mirrored` calls: if either
+        // upgraded to a write lock on the steady-state fast path, the spawned call would block.
+        let _read = metrics.series.read().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader_metrics = metrics.clone();
+        std::thread::spawn(move || {
+            reader_metrics.mirrored(backend, "sent");
+            reader_metrics.request(&call, Duration::ZERO);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_millis(500))
+            .expect("steady-state track_with and request must take read lock only");
     }
 }

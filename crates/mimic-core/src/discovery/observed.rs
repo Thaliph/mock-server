@@ -14,6 +14,9 @@ use super::schema::{
     MAX_NAME, MAX_NODES, MAX_PARAMS, Pair, Params, Schema, cut_name, header_pairs, query_pairs,
 };
 use super::volatile::{MAX_FIELDS, Volatility};
+use crate::grpc::redact::{Direction as GrpcDirection, FieldNames, GrpcRedactor};
+use crate::grpc::schema::Schema as GrpcSchema;
+use crate::grpc::wire::{MAX_DEPTH, MAX_FIELDS as MAX_GRPC_FIELDS, Message, Value as WireValue};
 
 /// A body over this is not parsed (encoded or decoded): media type and size only.
 pub const MAX_BODY: usize = 256 * 1024;
@@ -265,6 +268,8 @@ pub(crate) struct Parsed {
     pub content: Content,
     /// XXH3 of the schema skeleton; 0 for an opaque body.
     pub shape: u64,
+    /// Field names held by the redacted gRPC message (spec §6.5); empty otherwise.
+    pub fields: FieldNames,
 }
 
 /// True for the media types whose bodies are parsed (JSON and urlencoded forms); the others
@@ -325,26 +330,85 @@ fn named_secret(redactor: &Redactor, field: &str) -> Option<String> {
     None
 }
 
-/// The canonical JSON of the redacted message, as §6.4 keeps it.
-pub(super) fn grpc_redacted(
-    redactor: &Redactor,
-    message: &crate::grpc::wire::Message,
-) -> Option<Value> {
-    use crate::grpc::redact::{Direction, FieldNames, GrpcRedactor};
-    let redacted = GrpcRedactor::new(redactor.clone(), Vec::new())
-        .message("", Direction::Request, message, &FieldNames::new())
-        .ok()?;
-    Some(redacted.to_json())
+/// The names context of one side.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Naming<'a> {
+    pub schema: &'a GrpcSchema,
+    pub method: &'a str,
+    pub direction: GrpcDirection,
 }
 
-/// The canonical JSON of the redacted first message of a gRPC body (spec §6.4).
-fn grpc_value(redactor: &Redactor, encoding: Option<&str>, body: &[u8]) -> Option<Value> {
+/// The subset of `names` whose paths exist as fields in the redacted `message` (spec §6.5).
+fn held(names: &FieldNames, message: &Message) -> FieldNames {
+    fn walk(
+        names: &FieldNames,
+        message: &Message,
+        path: &mut Vec<u32>,
+        depth: usize,
+        budget: &mut usize,
+        out: &mut FieldNames,
+    ) {
+        for field in &message.fields {
+            if *budget == 0 {
+                return;
+            }
+            *budget -= 1;
+            path.push(field.number);
+            if let Some(name) = names.get(path.as_slice()) {
+                out.entry(path.clone()).or_insert_with(|| name.clone());
+            }
+            if let WireValue::Message(inner) = &field.value
+                && depth < MAX_DEPTH
+            {
+                walk(names, inner, path, depth + 1, budget, out);
+            }
+            path.pop();
+        }
+    }
+    let mut out = FieldNames::new();
+    let mut budget = MAX_GRPC_FIELDS;
+    walk(names, message, &mut Vec::new(), 1, &mut budget, &mut out);
+    out
+}
+
+/// The canonical JSON of the redacted message and the held field names, as §6.4 and §6.5 keep them.
+pub(super) fn grpc_redacted(
+    redactor: &Redactor,
+    message: &Message,
+    names: &FieldNames,
+) -> Option<(Value, FieldNames)> {
+    let redacted = GrpcRedactor::new(redactor.clone(), Vec::new())
+        .message("", GrpcDirection::Request, message, names)
+        .ok()?;
+    let fields = if names.is_empty() {
+        FieldNames::new()
+    } else {
+        held(names, &redacted)
+    };
+    Some((redacted.to_json(), fields))
+}
+
+/// The canonical JSON of the redacted first message of a gRPC body (spec §6.4) and its held names.
+fn grpc_value(
+    redactor: &Redactor,
+    encoding: Option<&str>,
+    body: &[u8],
+    naming: Option<Naming<'_>>,
+) -> Option<(Value, FieldNames)> {
     let message = crate::grpc::record::first_message(encoding, body).ok()?;
-    grpc_redacted(redactor, &message)
+    let names = naming
+        .map(|n| n.schema.names(n.method, n.direction, &message))
+        .unwrap_or_default();
+    grpc_redacted(redactor, &message, &names)
 }
 
 /// Parses a body (already content-decoded) by its `content-type`; nothing without one.
-pub(crate) fn parse(redactor: &Redactor, headers: &[(&str, &str)], body: &[u8]) -> Option<Parsed> {
+pub(crate) fn parse(
+    redactor: &Redactor,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    naming: Option<Naming<'_>>,
+) -> Option<Parsed> {
     let media = header(headers, "content-type")?
         .split(';')
         .next()
@@ -356,13 +420,17 @@ pub(crate) fn parse(redactor: &Redactor, headers: &[(&str, &str)], body: &[u8]) 
     }
     let mut content = Content::Opaque;
     let mut shape = 0;
+    let mut fields = FieldNames::new();
     if body.len() <= MAX_BODY {
         if crate::grpc::record::is_protobuf_media(&media) {
             // The first message, redacted before anything keeps it (spec §6.4).
-            if let Some(value) = grpc_value(redactor, header(headers, "grpc-encoding"), body) {
+            if let Some((value, kept)) =
+                grpc_value(redactor, header(headers, "grpc-encoding"), body, naming)
+            {
                 let schema = Schema::infer(&value);
                 shape = xxh3_64(schema.to_json().to_string().as_bytes());
                 content = Content::Json { value, schema };
+                fields = kept;
             }
         } else if media == "application/json" || media.ends_with("+json") {
             if let Ok(mut value) = serde_json::from_slice::<Value>(body) {
@@ -384,13 +452,14 @@ pub(crate) fn parse(redactor: &Redactor, headers: &[(&str, &str)], body: &[u8]) 
         size: body.len(),
         content,
         shape,
+        fields,
     })
 }
 
 impl Observed {
     /// Records one exchange: the same as merging the one-exchange value.
     pub fn record(&mut self, redactor: &Redactor, o: &Observation<'_>) {
-        self.record_parsed(redactor, redactor, o);
+        self.record_parsed(redactor, redactor, o, None);
     }
 
     /// As `record`, and hands back the parsed request and response bodies for the samples.
@@ -399,6 +468,7 @@ impl Observed {
         request_redactor: &Redactor,
         response_redactor: &Redactor,
         o: &Observation<'_>,
+        naming: Option<(&GrpcSchema, &str)>,
     ) -> (Option<Parsed>, Option<Parsed>) {
         let query = query_pairs(request_redactor, o.query);
         let mut seen = Seen::new();
@@ -425,6 +495,11 @@ impl Observed {
             &mut request,
             o.req_headers,
             o.req_body,
+            naming.map(|(schema, method)| Naming {
+                schema,
+                method,
+                direction: GrpcDirection::Request,
+            }),
         );
         let resp_body = self.body(
             response_redactor,
@@ -433,12 +508,18 @@ impl Observed {
             &mut response,
             o.resp_headers,
             o.resp_body,
+            naming.map(|(schema, method)| Naming {
+                schema,
+                method,
+                direction: GrpcDirection::Response,
+            }),
         );
         self.request = std::mem::take(&mut self.request).merge(request);
         self.response = std::mem::take(&mut self.response).merge(response);
         (req_body, resp_body)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn body(
         &mut self,
         redactor: &Redactor,
@@ -447,8 +528,9 @@ impl Observed {
         side: &mut Side,
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
+        naming: Option<Naming<'_>>,
     ) -> Option<Parsed> {
-        let parsed = parse(redactor, headers, body?)?;
+        let parsed = parse(redactor, headers, body?, naming)?;
         let field = format!("{prefix}/{}", parsed.media);
         let mut m = Media {
             count: 1,

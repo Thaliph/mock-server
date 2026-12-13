@@ -79,3 +79,68 @@ fn non_02_a_none_field_counts_like_any_other_mode() {
     let c = convergence(Mode::Discovery, &p, WINDOW, NOW);
     assert_eq!((c.pods, c.other_pods), (1, 2));
 }
+
+#[test]
+fn mav_03_sets_status_collects_in_window_deduped_sorted_and_capped() {
+    let p = pulls(&[
+        ("a", "mock 999000"),
+        ("b", "discovery 995000"),
+        ("c", "none 990000"),
+        ("d", "mock 999000"),
+        ("e", "mock 999000"),
+        ("f", "mock 999000"),
+        ("old", "mock 989999"),
+        ("future", "mock 2000000"),
+        ("bad", "bogus"),
+    ]);
+    let s = pulls(&[
+        ("a", "2-zeta"),
+        ("b", "\"2-alpha\""),
+        ("c", "2-eta"),
+        ("d", "2-beta"),
+        ("e", "2-beta"),
+        ("f", "2-delta"),
+        ("old", "2-old"),
+        ("future", "2-future"),
+        ("bad", "2-badpull"),
+        ("missing-pull", "2-nopull"),
+    ]);
+    let out = sets_status(&p, &s, WINDOW, NOW);
+    assert_eq!(
+        out,
+        SetsStatus {
+            sets: vec![
+                "2-alpha".into(),
+                "2-beta".into(),
+                "2-delta".into(),
+                "2-eta".into(),
+            ],
+            unreadable: 0,
+        }
+    );
+    assert_eq!(MAX_SETS, 4);
+}
+
+#[test]
+fn mav_03_sets_status_skips_and_counts_unreadable_sets_on_in_window_pods() {
+    let p = pulls(&[
+        ("ok", "mock 999000"),
+        ("bad1", "discovery 999000"),
+        ("bad2", "mock 999000"),
+        ("old-bad", "mock 100"),
+    ]);
+    let s = pulls(&[
+        ("ok", "2-valid"),
+        ("bad1", "2 bad space"),
+        ("bad2", ""),
+        ("old-bad", "bad old"),
+    ]);
+    let out = sets_status(&p, &s, WINDOW, NOW);
+    assert_eq!(
+        out,
+        SetsStatus {
+            sets: vec!["2-valid".into()],
+            unreadable: 2,
+        }
+    );
+}

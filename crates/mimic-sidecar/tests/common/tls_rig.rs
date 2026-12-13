@@ -27,13 +27,13 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use super::mesh_pods::cluster_ip;
 
-type Authority = Issuer<'static, KeyPair>;
+pub type Authority = Issuer<'static, KeyPair>;
 
-fn provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
+pub fn provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
     Arc::new(tokio_rustls::rustls::crypto::ring::default_provider())
 }
 
-fn authority(name: &str) -> (Authority, CertificateDer<'static>) {
+pub fn authority(name: &str) -> (Authority, CertificateDer<'static>) {
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
@@ -46,7 +46,7 @@ fn authority(name: &str) -> (Authority, CertificateDer<'static>) {
     (Issuer::new(params, key), cert.der().clone())
 }
 
-fn pem(der: &CertificateDer<'_>) -> String {
+pub fn pem(der: &CertificateDer<'_>) -> String {
     use base64::Engine;
     let b64 = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
     let lines: Vec<&str> = b64
@@ -60,7 +60,7 @@ fn pem(der: &CertificateDer<'_>) -> String {
     )
 }
 
-fn ca_state() -> (Arc<CaState>, CertificateDer<'static>) {
+pub fn ca_state() -> (Arc<CaState>, CertificateDer<'static>) {
     let (root, root_der) = authority("mimic root");
     let key = KeyPair::generate().unwrap();
     let mut params = CertificateParams::default();
@@ -196,3 +196,102 @@ pub async fn client(rig: &Rig) -> tokio_rustls::client::TlsStream<TcpStream> {
 }
 
 pub use tokio::net::TcpStream;
+
+/// A pod serving TLS for `sans`: HTTP/2 when it agreed `h2`, else HTTP/1, each request answered
+/// `200` with the pod's name; it counts its connections, requests and their arrivals.
+pub async fn http_tls_pod(name: &str, ca: &Authority, sans: &[&str]) -> super::mesh_pods::Pod {
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use std::sync::atomic::Ordering;
+
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::default();
+    params.subject_alt_names = sans
+        .iter()
+        .map(|n| SanType::DnsName((*n).try_into().unwrap()))
+        .collect();
+    let cert = params.signed_by(&key, ca).unwrap();
+    let mut config = ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .unwrap();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pod = super::mesh_pods::Pod {
+        addr: listener.local_addr().unwrap(),
+        counts: super::mesh_pods::Counts::default(),
+    };
+    let (counts, name) = (pod.counts.clone(), name.to_string());
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            counts.accepted.fetch_add(1, Ordering::SeqCst);
+            let (acceptor, counts, name) = (acceptor.clone(), counts.clone(), name.clone());
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let h2 = tls.get_ref().1.alpn_protocol() == Some(&b"h2"[..]);
+                let service = service_fn(move |_req: hyper::Request<hyper::body::Incoming>| {
+                    counts
+                        .arrivals
+                        .lock()
+                        .unwrap()
+                        .push(std::time::Instant::now());
+                    counts.requests.fetch_add(1, Ordering::SeqCst);
+                    let body = bytes::Bytes::from(name.clone());
+                    async move {
+                        Ok::<_, std::io::Error>(hyper::Response::new(http_body_util::Full::new(
+                            body,
+                        )))
+                    }
+                });
+                let io = TokioIo::new(tls);
+                if h2 {
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(io, service)
+                        .await;
+                } else {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, service)
+                        .await;
+                }
+            });
+        }
+    });
+    pod
+}
+
+/// A TLS client of the sidecar that trusts `root`, offering `alpn`, with the SNI `sni`.
+pub async fn tls_to(
+    addr: SocketAddr,
+    root: &CertificateDer<'static>,
+    sni: &str,
+    alpn: &[u8],
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let mut roots = RootCertStore::empty();
+    roots.add(root.clone()).unwrap();
+    let mut config = ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![alpn.to_vec()];
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let name = ServerName::try_from(sni.to_string()).unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        TlsConnector::from(Arc::new(config)).connect(name, tcp),
+    )
+    .await
+    .expect("handshake in time")
+    .expect("handshake")
+}

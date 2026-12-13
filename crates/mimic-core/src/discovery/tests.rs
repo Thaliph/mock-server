@@ -16,6 +16,7 @@ fn ex<'a>(path: &'a str, status: u16, head_ms: u64) -> Exchange<'a> {
         head_ms,
         host: None,
         grpc: false,
+        grpc_schema: None,
         observation: Observation::default(),
     }
 }
@@ -271,6 +272,7 @@ fn build(l: &Limits, items: &[(u16, String, u16, u64, u8)]) -> Report {
                 head_ms: *ms,
                 host: Some(HOSTS[*h as usize]),
                 grpc: false,
+                grpc_schema: None,
                 observation: Observation::default(),
             },
         );

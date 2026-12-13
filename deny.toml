@@ -35,6 +35,7 @@ deny = [
   { crate = "brotli", reason = "distrusted: no Brotli decoder or encoder is linked (#269)" },
   { crate = "brotli-decompressor", reason = "distrusted: no Brotli decoder or encoder is linked (#269)" },
   { crate = "brotli-sys", reason = "distrusted: no Brotli decoder or encoder is linked (#269)" },
+  { crate = "openssl-sys", reason = "distrusted: TLS is rustls only, no OpenSSL is linked (#578)" },
 ]
 
 [sources]

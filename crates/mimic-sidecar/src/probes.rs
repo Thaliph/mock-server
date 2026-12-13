@@ -314,10 +314,10 @@ async fn health_check(
         .body(Full::new(hyper::body::Bytes::from(frame)))?;
     let response = sender.send_request(request).await?;
     let (head, body) = response.into_parts();
-    let is_grpc = head
-        .headers
-        .get(header::CONTENT_TYPE)
-        .is_some_and(|v| v.as_bytes().starts_with(b"application/grpc"));
+    let is_grpc = head.headers.get(header::CONTENT_TYPE).is_some_and(|v| {
+        v.to_str()
+            .is_ok_and(mimic_core::grpc::record::is_grpc_content_type)
+    });
     if head.status != StatusCode::OK || !is_grpc {
         return Ok(false);
     }

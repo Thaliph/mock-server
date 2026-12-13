@@ -243,6 +243,16 @@ fn href_endpoints(namespace: &str, deployment: &str) -> String {
 /// The map of `sources`; `mesh` is the hub's snapshot once its lists are complete (`None`: the
 /// mesh is off or not listed yet, nothing is flagged and only names resolve).
 pub fn build(sources: &[Source], mesh: Option<&Snapshot>, limits: &Limits) -> Map {
+    build_with_unread(sources, mesh, limits, 0)
+}
+
+/// Like [`build`], adding `unread` deployments skipped before reading into `dropped.nodes`.
+pub fn build_with_unread(
+    sources: &[Source],
+    mesh: Option<&Snapshot>,
+    limits: &Limits,
+    unread: usize,
+) -> Map {
     // What each deployment sent to each authority, summed over duplicated sources and calls.
     let mut called: BTreeMap<(&str, &str), Sums> = BTreeMap::new();
     for source in sources {
@@ -285,7 +295,7 @@ pub fn build(sources: &[Source], mesh: Option<&Snapshot>, limits: &Limits) -> Ma
         .take(limits.max_deployments)
         .collect();
     let mut dropped = Dropped {
-        nodes: called.len() - kept.len(),
+        nodes: (called.len() - kept.len()).saturating_add(unread),
         edges: 0,
     };
 

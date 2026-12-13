@@ -2,16 +2,20 @@
 //! the set of candidates, so any arrival order, and any partition merged later, gives the
 //! same samples.
 
+use std::collections::BTreeSet;
+
 use crate::compact::{Name, SortedMap, SortedSet};
 
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::grpc::record::{MAX_MESSAGES, bucketed, is_protobuf_media, single_message, steps};
-use crate::grpc::redact::{Direction, FieldNames, GrpcRedactor};
-use crate::grpc::wire::Message;
+use crate::grpc::redact::{Direction, FieldNames, GrpcRedactor, is_identifier};
+use crate::grpc::schema::{MAX_NAME_LEN, Schema as GrpcSchema};
+use crate::grpc::wire::{MAX_DEPTH, MAX_FIELD_NUMBER, MAX_FIELDS, Message, Value as WireValue};
 
 use super::check::Violation;
 use super::observed::{
@@ -30,6 +34,10 @@ pub const MAX_SAMPLES: usize = 20;
 pub const MAX_TRAILERS: usize = 64;
 /// Stream steps kept per sample: the messages after the first (spec §6.4).
 pub const MAX_STEPS: usize = MAX_MESSAGES - 1;
+/// Most entries in `fields` per side of a sample (spec §6.5).
+pub const MAX_FIELD_NAMES: usize = 1024;
+/// Maximum compact JSON byte size of `fields` per side (spec §6.5).
+pub const MAX_FIELDS_JSON: usize = 64 * 1024;
 
 /// A JSON value kept as its canonical text (compact, object keys sorted: what `serde_json`
 /// writes a `Value` as), which costs the length of the text instead of a tree of maps and
@@ -149,32 +157,36 @@ impl Body {
         (&self.media, Value::Object(object))
     }
 
-    /// The body is parsed for the redaction only, and kept as text again.
-    fn redact(&mut self, redactor: &Redactor) {
+    /// The body is parsed for the redaction only, and kept as text again; returns any kept
+    /// gRPC field names for the redacted message.
+    fn redact(&mut self, redactor: &Redactor, names: &FieldNames) -> FieldNames {
         let mut value = self.value.value();
         if is_protobuf_media(&self.media) {
             // A message again (spec §7.3): what is not one is not kept.
-            let redacted = Message::from_json(&value).ok().and_then(|message| {
-                GrpcRedactor::new(redactor.clone(), Vec::new())
-                    .message("", Direction::Request, &message, &FieldNames::new())
-                    .ok()
-            });
-            self.value = Text::new(&redacted.map_or_else(
-                || Value::String(Placeholder::Secret.to_string()),
-                |m| m.to_json(),
-            ));
-            return;
+            let redacted = Message::from_json(&value)
+                .ok()
+                .and_then(|message| grpc_redacted(redactor, &message, names));
+            return match redacted {
+                Some((val, kept)) => {
+                    self.value = Text::new(&val);
+                    kept
+                }
+                None => {
+                    self.value = Text::new(&Value::String(Placeholder::Secret.to_string()));
+                    FieldNames::new()
+                }
+            };
         }
         if self.media != "application/x-www-form-urlencoded" {
             redactor.json(&mut value);
             self.value = Text::new(&value);
-            return;
+            return FieldNames::new();
         }
         let pairs = form_pairs(&value);
         // A form that does not have the shape the recorder gives it is not kept.
         if value.as_array().is_none_or(|a| a.len() != pairs.len()) {
             self.value = Text::new(&Value::String(Placeholder::Secret.to_string()));
-            return;
+            return FieldNames::new();
         }
         self.value = Text::new(&Value::Array(
             pairs
@@ -185,12 +197,201 @@ impl Body {
                 })
                 .collect(),
         ));
+        FieldNames::new()
     }
 
     fn shape(&self) -> u64 {
         let value = self.value.value();
         let form = (self.media == "application/x-www-form-urlencoded").then(|| form_pairs(&value));
         body_shape(&self.media, &value, form)
+    }
+}
+
+/// `fields` of one side (spec §6.5): dotted paths of field numbers to field names, in path order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Fields {
+    entries: Vec<(String, String)>,
+    /// Distinguishes an explicit `"fields": {}` on the wire from an omitted `fields` member.
+    empty: bool,
+}
+
+impl Fields {
+    fn bounded(names: &FieldNames) -> Fields {
+        if names.is_empty() {
+            return Fields::default();
+        }
+        let mut entries = Vec::new();
+        let mut json_len = 2usize;
+        for (path, name) in names {
+            if entries.len() == MAX_FIELD_NAMES {
+                break;
+            }
+            let key = path
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(".");
+            let key_len = serde_json::to_string(&key).map_or(usize::MAX, |s| s.len());
+            let val_len = serde_json::to_string(name).map_or(usize::MAX, |s| s.len());
+            let comma = usize::from(!entries.is_empty());
+            let next = json_len
+                .saturating_add(comma)
+                .saturating_add(key_len)
+                .saturating_add(1)
+                .saturating_add(val_len);
+            if next > MAX_FIELDS_JSON {
+                break;
+            }
+            json_len = next;
+            entries.push((key, name.clone()));
+        }
+        Fields {
+            entries,
+            empty: false,
+        }
+    }
+
+    fn is_absent(&self) -> bool {
+        self.entries.is_empty() && !self.empty
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.empty = false;
+    }
+
+    fn to_field_names(&self) -> FieldNames {
+        let mut out = FieldNames::new();
+        for (key, name) in &self.entries {
+            if let Some(path) = parse_field_path(key) {
+                out.insert(path, name.clone());
+            }
+        }
+        out
+    }
+
+    fn check(&self, body: Option<&Body>, extra_messages: &[&Text]) -> Result<(), Violation> {
+        if self.is_absent() {
+            return Ok(());
+        }
+        if self.empty || self.entries.is_empty() || self.entries.len() > MAX_FIELD_NAMES {
+            return Err(Violation::Malformed);
+        }
+        let Some(body) = body.filter(|b| is_protobuf_media(&b.media)) else {
+            return Err(Violation::Malformed);
+        };
+        if serde_json::to_vec(self).map_or(usize::MAX, |v| v.len()) > MAX_FIELDS_JSON {
+            return Err(Violation::Malformed);
+        }
+        let mut held = BTreeSet::new();
+        if let Ok(msg) = Message::from_json(&body.value.value()) {
+            collect_paths(&msg, &mut held);
+        }
+        for extra in extra_messages {
+            if let Ok(msg) = Message::from_json(&extra.value()) {
+                collect_paths(&msg, &mut held);
+            }
+        }
+        let mut prev: Option<Vec<u32>> = None;
+        for (key, value) in &self.entries {
+            let path = parse_field_path(key).ok_or(Violation::Malformed)?;
+            if prev.as_ref().is_some_and(|p| &path <= p) {
+                return Err(Violation::Malformed);
+            }
+            prev = Some(path.clone());
+            if value.is_empty() || value.len() > MAX_NAME_LEN || !is_identifier(value) {
+                return Err(Violation::Malformed);
+            }
+            if !held.contains(&path) {
+                return Err(Violation::Malformed);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_field_path(key: &str) -> Option<Vec<u32>> {
+    if key.is_empty() {
+        return None;
+    }
+    let mut path = Vec::new();
+    for seg in key.split('.') {
+        if path.len() >= MAX_DEPTH || seg.is_empty() || seg.starts_with('0') {
+            return None;
+        }
+        let num: u32 = seg.parse().ok()?;
+        if !(1..=MAX_FIELD_NUMBER).contains(&num) || num.to_string() != seg {
+            return None;
+        }
+        path.push(num);
+    }
+    (!path.is_empty()).then_some(path)
+}
+
+fn collect_paths(message: &Message, out: &mut BTreeSet<Vec<u32>>) {
+    fn walk(
+        message: &Message,
+        path: &mut Vec<u32>,
+        depth: usize,
+        budget: &mut usize,
+        out: &mut BTreeSet<Vec<u32>>,
+    ) {
+        for field in &message.fields {
+            if *budget == 0 {
+                return;
+            }
+            *budget -= 1;
+            path.push(field.number);
+            out.insert(path.clone());
+            if let WireValue::Message(inner) = &field.value
+                && depth < MAX_DEPTH
+            {
+                walk(inner, path, depth + 1, budget, out);
+            }
+            path.pop();
+        }
+    }
+    let mut budget = MAX_FIELDS;
+    walk(message, &mut Vec::new(), 1, &mut budget, out);
+}
+
+impl Serialize for Fields {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.entries.len()))?;
+        for (key, value) in &self.entries {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Fields {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FieldsVisitor;
+        impl<'de> serde::de::Visitor<'de> for FieldsVisitor {
+            type Value = Fields;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a map of dotted field paths to field names")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Fields, M::Error> {
+                let mut entries = Vec::new();
+                while let Some((key, value)) = map.next_entry::<String, String>()? {
+                    entries.push((key, value));
+                }
+                let empty = entries.is_empty();
+                Ok(Fields { entries, empty })
+            }
+        }
+        deserializer.deserialize_map(FieldsVisitor)
     }
 }
 
@@ -202,6 +403,8 @@ struct Request {
     query: Vec<(String, String)>,
     headers: Vec<(String, String)>,
     body: Option<Body>,
+    #[serde(default, skip_serializing_if = "Fields::is_absent")]
+    fields: Fields,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +420,8 @@ struct Response {
     /// when there are some.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     stream: Vec<Step>,
+    #[serde(default, skip_serializing_if = "Fields::is_absent")]
+    fields: Fields,
 }
 
 /// A response message after the first of a gRPC stream.
@@ -230,25 +435,32 @@ struct Step {
 
 /// A gRPC message as its canonical JSON read again and redacted (spec §6.3); what is not a
 /// message is the secret placeholder.
-fn redact_message(redactor: &Redactor, message: &Text) -> Text {
+fn redact_message(redactor: &Redactor, message: &Text, names: &FieldNames) -> (Text, FieldNames) {
     let redacted = Message::from_json(&message.value())
         .ok()
-        .and_then(|m| grpc_redacted(redactor, &m));
-    Text::new(&redacted.unwrap_or_else(|| Value::String(Placeholder::Secret.to_string())))
+        .and_then(|m| grpc_redacted(redactor, &m, names));
+    match redacted {
+        Some((val, kept)) => (Text::new(&val), kept),
+        None => (
+            Text::new(&Value::String(Placeholder::Secret.to_string())),
+            FieldNames::new(),
+        ),
+    }
 }
 
 /// The steps of a gRPC stream (spec §6.4): the messages after the first of the response, read
-/// and redacted as the first is, within 256 KiB of canonical JSON with it.
+/// and redacted as the first is, within 256 KiB of canonical JSON with it, plus held names.
 fn stream_steps(
     redactor: &Redactor,
     o: &super::observed::Observation<'_>,
     first: Option<&Body>,
-) -> Vec<Step> {
+    naming: Option<(&GrpcSchema, &str)>,
+) -> (Vec<Step>, FieldNames) {
     let (Some(first), Some(request), Some(response)) = (first, o.req_body, o.resp_body) else {
-        return Vec::new();
+        return (Vec::new(), FieldNames::new());
     };
     if !is_protobuf_media(&first.media) || !single_message(request) {
-        return Vec::new();
+        return (Vec::new(), FieldNames::new());
     }
     let encoding = o
         .resp_headers
@@ -257,8 +469,12 @@ fn stream_steps(
         .map(|(_, v)| *v);
     let mut size = first.value.len();
     let mut out = Vec::new();
+    let mut step_names = FieldNames::new();
     for step in steps(encoding, response, o.resp_marks) {
-        let Some(value) = grpc_redacted(redactor, &step.message) else {
+        let names = naming
+            .map(|(schema, method)| schema.names(method, Direction::Response, &step.message))
+            .unwrap_or_default();
+        let Some((value, kept)) = grpc_redacted(redactor, &step.message, &names) else {
             break;
         };
         let message = Text::new(&value);
@@ -266,12 +482,13 @@ fn stream_steps(
         if size > MAX_BODY {
             break;
         }
+        step_names.extend(kept);
         out.push(Step {
             delay_ms: step.delay_ms,
             message,
         });
     }
-    out
+    (out, step_names)
 }
 
 /// One redacted exchange.
@@ -307,7 +524,7 @@ fn bin_values(redactor: &Redactor, list: &mut [(String, String)]) {
 fn grpc_call(headers: &[(String, String)]) -> bool {
     headers
         .iter()
-        .any(|(n, v)| n == "content-type" && v.starts_with("application/grpc"))
+        .any(|(n, v)| n == "content-type" && crate::grpc::record::is_grpc_content_type(v))
 }
 
 fn body(parsed: Option<Parsed>) -> Option<Body> {
@@ -340,12 +557,27 @@ impl Sample {
         let o = &exchange.observation;
         let request_shape = request_body.as_ref().map_or(0, |p| p.shape);
         let response_shape = response_body.as_ref().map_or(0, |p| p.shape);
+        let naming = (exchange.direction == super::report::Direction::Inbound && exchange.grpc)
+            .then_some(exchange.grpc_schema)
+            .flatten()
+            .map(|schema| (schema, exchange.path));
+        let req_names = request_body
+            .as_ref()
+            .filter(|_| naming.is_some())
+            .map(|p| p.fields.clone())
+            .unwrap_or_default();
+        let mut resp_names = response_body
+            .as_ref()
+            .filter(|_| naming.is_some())
+            .map(|p| p.fields.clone())
+            .unwrap_or_default();
         let mut request = Request {
             method: exchange.method.to_string(),
             path: redact::path(exchange.path),
             query: pairs(query_pairs(request_redactor, o.query)),
             headers: pairs(header_pairs(request_redactor, o.req_headers)),
             body: body(request_body),
+            fields: Fields::default(),
         };
         let mut response = Response {
             status: exchange.status,
@@ -353,12 +585,18 @@ impl Sample {
             body: body(response_body),
             trailers: pairs(header_pairs(response_redactor, o.resp_trailers)),
             stream: Vec::new(),
+            fields: Fields::default(),
         };
         if grpc_call(&request.headers) {
             bin_values(request_redactor, &mut request.headers);
             bin_values(response_redactor, &mut response.headers);
             bin_values(response_redactor, &mut response.trailers);
-            response.stream = stream_steps(response_redactor, o, response.body.as_ref());
+            let (steps, step_names) =
+                stream_steps(response_redactor, o, response.body.as_ref(), naming);
+            response.stream = steps;
+            resp_names.extend(step_names);
+            request.fields = Fields::bounded(&req_names);
+            response.fields = Fields::bounded(&resp_names);
         } else {
             response.trailers.clear();
         }
@@ -460,28 +698,42 @@ impl Sample {
         self.response.stream.iter().map(step).collect()
     }
 
+    /// The field names of the recorded request message, in path order (spec §6.5).
+    pub fn request_fields(&self) -> &[(String, String)] {
+        &self.request.fields.entries
+    }
+
+    /// The field names of the recorded response messages, in path order (spec §6.5).
+    pub fn response_fields(&self) -> &[(String, String)] {
+        &self.response.fields.entries
+    }
+
     /// The response trailers, redacted (HTTP/2, gRPC).
     pub fn trailers(&self) -> &[(String, String)] {
         &self.response.trailers
     }
 
-    /// The sample holds a gRPC message or trailers, which a sidecar or controller up to F13
-    /// does not know (spec §6.4): the report that holds it is version 3.
+    /// The sample holds a gRPC message, trailers or field names, which a sidecar or controller
+    /// up to F13 does not know (spec §6.4, §6.5): the report that holds it is version 3.
     pub fn is_grpc(&self) -> bool {
         !self.response.trailers.is_empty()
             || !self.response.stream.is_empty()
+            || !self.request.fields.is_empty()
+            || !self.response.fields.is_empty()
             || [&self.request.body, &self.response.body]
                 .into_iter()
                 .flatten()
                 .any(|b| is_protobuf_media(&b.media))
     }
 
-    /// The sample as a sidecar up to F13 reads it: no trailers and no gRPC body, size and
-    /// shapes from what is left. With its content hash.
+    /// The sample as a sidecar up to F13 reads it: no trailers, no field names and no gRPC body,
+    /// size and shapes from what is left. With its content hash.
     pub(super) fn without_grpc(&self) -> (u64, Sample) {
         let mut sample = self.clone();
         sample.response.trailers.clear();
         sample.response.stream.clear();
+        sample.request.fields.clear();
+        sample.response.fields.clear();
         for body in [&mut sample.request.body, &mut sample.response.body] {
             if body.as_ref().is_some_and(|b| is_protobuf_media(&b.media)) {
                 *body = None;
@@ -491,6 +743,11 @@ impl Sample {
         sample.response_shape = sample.response.body.as_ref().map_or(0, Body::shape);
         let hash = sample.reseal();
         (hash, sample)
+    }
+
+    /// Whether either side holds `fields` (including an explicit empty `"fields": {}`).
+    pub(super) fn has_fields(&self) -> bool {
+        !self.request.fields.is_absent() || !self.response.fields.is_absent()
     }
 
     /// A status in 100..=599; bodies of a parsed media type and at most `MAX_BODY` bytes.
@@ -511,6 +768,11 @@ impl Sample {
             return Err(Violation::Malformed);
         }
         self.check_stream()?;
+        self.request.fields.check(self.request.body.as_ref(), &[])?;
+        let stream_msgs: Vec<&Text> = self.response.stream.iter().map(|s| &s.message).collect();
+        self.response
+            .fields
+            .check(self.response.body.as_ref(), &stream_msgs)?;
         // `bytes` is what the sample budget counts: it must be the size of the content.
         let total = serde_json::to_vec(self).map_or(usize::MAX, |v| v.len());
         let digits = |n: String| n.len();
@@ -585,14 +847,29 @@ impl Sample {
                 *value = grpc.metadata(name, value);
             }
         }
+        let req_names = self.request.fields.to_field_names();
+        let resp_names = self.response.fields.to_field_names();
         if let Some(body) = &mut self.request.body {
-            body.redact(request_redactor);
+            let kept = body.redact(request_redactor, &req_names);
+            self.request.fields = Fields::bounded(&kept);
+        } else {
+            self.request.fields.clear();
         }
         if let Some(body) = &mut self.response.body {
-            body.redact(response_redactor);
-        }
-        for step in &mut self.response.stream {
-            step.message = redact_message(response_redactor, &step.message);
+            let mut kept = body.redact(response_redactor, &resp_names);
+            for step in &mut self.response.stream {
+                let (msg, step_kept) =
+                    redact_message(response_redactor, &step.message, &resp_names);
+                step.message = msg;
+                kept.extend(step_kept);
+            }
+            self.response.fields = Fields::bounded(&kept);
+        } else {
+            self.response.fields.clear();
+            for step in &mut self.response.stream {
+                let (msg, _) = redact_message(response_redactor, &step.message, &FieldNames::new());
+                step.message = msg;
+            }
         }
         let changed = before != (self.request.clone(), self.response.clone());
         if changed {

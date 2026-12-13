@@ -189,7 +189,7 @@ What the overlay sets, and why:
 | Value | Overlay | Why |
 |---|---|---|
 | `image.digest`, `inject.initImage.digest` | the digests of the release the overlay was written for | Images by digest, so a tag cannot move. A digest set in the overlay wins over the chart's own pins: when you move to a newer release, set both to that release's index digests (`docker buildx imagetools inspect ghcr.io/thaliph/mimic:<version>`). |
-| `controller.replicas` | `3` | The webhook fails closed: one pod down stalls pod creation in injected namespaces. Three pods survive a zone or node loss with one drained. |
+| `controller.replicas` | `3` | The webhook fails open: with no controller replica, new pods start without a sidecar. Three pods survive a zone or node loss with one drained. |
 | `controller.topologySpreadConstraints` | zone and hostname, `maxSkew: 1`, `ScheduleAnyway` | Spreads the controllers across zones and nodes. `ScheduleAnyway` keeps a cluster with fewer zones or nodes than replicas schedulable. The selector is `app.kubernetes.io/name: mimic-controller`. |
 | `controller.priorityClassName`, `valkey.priorityClassName` | `mimic-critical` | Keeps the controller and Valkey ahead of application pods under node pressure. A pod stays Pending until the class exists. |
 | `controller.resources`, `valkey.resources`, `valkey.metrics.resources`, `inject.sidecarResources` | requests and limits, CPU limits as ceilings | Every container has requests and a memory limit (the chart's `valkey-acl` init container included). Valkey's memory request equals its `maxmemory` (75 % of the limit). |
@@ -208,6 +208,19 @@ requirements above); the release namespace stays at Pod Security `restricted`.
 Two containers have no requests or limits from the chart: `mimic-init`, which the webhook adds to injected pods (the
 injection patch sets none), and the load generator `mimic-load`, whose resources come from the controller's default
 (`MIMIC_LOAD_RESOURCES`), not from a chart value. Both are known gaps of the injection and load paths, not settings of the overlay.
+
+### Autoscaling (optional)
+
+*Ops.* A Deployment with an [admission contract](Mesh#admission-contract) can be scaled on its utilisation with
+[KEDA](https://keda.sh/). Mimic does not install KEDA and its chart renders no KEDA object: it ships reviewed example
+files in `deploy/autoscaling/` of its repository. The steps, in
+[Autoscaling on the admission contract](Monitoring#autoscaling-on-the-admission-contract):
+
+1. Install KEDA 2.21.1 from its archive, after checking its SHA-256, with `deploy/autoscaling/keda-values.yaml`. KEDA
+   2.21 needs Kubernetes **1.34 or later**.
+2. Let the KEDA operator query Prometheus: with the bundled one, `monitoring.prometheus.queryFrom` admits it; with an
+   external one, `scaledobject-external.yaml` reads its token and CA from a Secret in KEDA's namespace.
+3. Apply a `ScaledObject` per Deployment, from `deploy/autoscaling/scaledobject.yaml`.
 
 ## Namespaces
 
@@ -260,9 +273,9 @@ is immutable, so `helm upgrade` of such an install fails with an error such as
 - or **start with the new size** by deleting the Valkey StatefulSet and its PVC before upgrading. The
   stored reports are lost; sidecars rebuild them from new traffic.
 
-  Warning: while Valkey is gone the controller is unready, and the webhook fails closed, so **pod
-  creation in injected namespaces is blocked** until `helm upgrade` has recreated Valkey and it is
-  ready. Do it in a quiet window.
+  Warning: while Valkey is gone, the pushes of the sidecars get `503` and the controller keeps its
+  readiness. The webhook still injects pods. Do it in a quiet window anyway: a new pod in `mock`
+  has no egress set until Valkey is back, so each HTTP request gets `599`.
 
   ```bash
   kubectl -n mimic-system delete statefulset mimic-valkey

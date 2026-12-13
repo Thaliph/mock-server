@@ -376,3 +376,51 @@ fn rte_82_a_view_with_a_marker_reads_back_with_the_same_bytes() {
     assert_eq!(back, b.view);
     assert_eq!(back.to_json(), b.json);
 }
+
+#[test]
+fn rte_81_decide_one_matches_single_candidate_decide() {
+    use super::mirror::decide_one;
+    for body in [
+        Body::None,
+        Body::Declared(10),
+        Body::Declared(100),
+        Body::Unknown,
+    ] {
+        for free_total in [0, 1, 5] {
+            for free_port in [0, 1, 5] {
+                let single = decide_one(free_total, free_port, body, 50);
+                let batch = decide(&[cand("a:80", true)], free_total, |_| free_port, body, 50);
+                assert_eq!(Some(single), batch[0]);
+            }
+        }
+    }
+}
+
+#[test]
+fn rte_82_from_json_precomputes_mirror_label_without_changing_json() {
+    let mut s = snapshot();
+    s.services = cluster();
+    s.routes = vec![route_with(vec![mirror_filter("cart-shadow")])];
+    let b = build(&s, "shop", "cart", Mode::Mock, &Limits::default());
+    assert!(!b.json.contains("label"));
+    assert_eq!(
+        b.view.services["shop/cart"].routes[0].rules[0]
+            .filters
+            .as_ref()
+            .expect("filters")
+            .mirrors[0]
+            .label,
+        "shop/cart-shadow:80"
+    );
+    let back = read(&b.json).expect("reads back");
+    assert_eq!(
+        back.services["shop/cart"].routes[0].rules[0]
+            .filters
+            .as_ref()
+            .expect("filters")
+            .mirrors[0]
+            .label,
+        "shop/cart-shadow:80"
+    );
+    assert_eq!(back.to_json(), b.json);
+}
