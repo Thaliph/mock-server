@@ -381,10 +381,10 @@ fn grp_53_unknown_parts_give_no_name() {
         schema.names("/pkg.Users/Get", Direction::Request, &undeclared),
         expected(&[(&[1], "name")])
     );
-    let not_a_message = decoded(json!({"3": "x"}));
+    let not_a_message = decoded(json!({"3": "x", "4": "x"}));
     assert_eq!(
         schema.names("/pkg.Users/Get", Direction::Request, &not_a_message),
-        FieldNames::new()
+        expected(&[(&[3], "address"), (&[4], "token")])
     );
     for path in ["/pkg.Users/Nope", "/nope", ""] {
         assert_eq!(
@@ -393,6 +393,37 @@ fn grp_53_unknown_parts_give_no_name() {
             "{path}"
         );
     }
+}
+
+#[test]
+fn grp_53_8192_fields_and_duplicates() {
+    // 8192 field declarations in reverse order with a duplicate for field 1: first declaration
+    // wins, and walking a 4096-field message finishes cleanly.
+    let mut fields: Vec<Vec<u8>> = (1..=8191)
+        .rev()
+        .map(|n| field(&format!("f{n}"), n, STRING, None))
+        .collect();
+    fields.push(field("shadow", 1, STRING, None));
+    let big = message("Big", &fields, &[]);
+    let proto = file_proto(
+        "big.proto",
+        "pkg",
+        &[big],
+        &[service("S", &[method("M", ".pkg.Big", ".pkg.Big")])],
+    );
+    let schema = read(&[proto]).expect("8192 fields read");
+    let decoded_msg = Message {
+        fields: (1..=4096)
+            .map(|n| Field {
+                number: n,
+                value: Value::Str("v".into()),
+            })
+            .collect(),
+    };
+    let names = schema.names("/pkg.S/M", Direction::Request, &decoded_msg);
+    assert_eq!(names.len(), 4096);
+    assert_eq!(names.get(&vec![1]).map(String::as_str), Some("f1"));
+    assert_eq!(names.get(&vec![4096]).map(String::as_str), Some("f4096"));
 }
 
 #[test]

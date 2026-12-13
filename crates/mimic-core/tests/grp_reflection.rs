@@ -627,6 +627,39 @@ fn grp_50_the_methods_of_an_error_service_have_no_names() {
     );
 }
 
+#[test]
+fn grp_50_imports_are_capped_and_overlong_deps_skipped() {
+    // 260 distinct dependencies + one >128-byte dependency: at most MAX_FILES (256) asked in
+    // byte order, overlong name skipped, and Round.body <= 64 KiB.
+    let too_long = format!("{}.proto", "x".repeat(128));
+    let deps_owned: Vec<String> = (0..260).map(|i| format!("d{i:03}.proto")).collect();
+    let mut dep_refs: Vec<&str> = deps_owned.iter().map(String::as_str).collect();
+    dep_refs.push(&too_long);
+    let root = file("root.proto", &dep_refs);
+
+    let mut world = World::with_services(&["pkg.A"]).answers("pkg.A", vec![root]);
+    for d in &deps_owned {
+        world.errors.insert(d.clone());
+    }
+    let (rounds, result) = drive(&world);
+    assert!(result.is_ok());
+    assert_eq!(rounds.len(), 3);
+    assert!(rounds[2].body.len() <= 64 * 1024);
+
+    let mut asked = Vec::new();
+    let mut parser = Parser::with_max(MAX_RESPONSE_BYTES);
+    for frame in parser.push(&rounds[2].body).frames {
+        let msg = Message::decode(&frame.payload).expect("request decodes");
+        if let Some(Value::Str(name)) = msg.fields.first().map(|f| &f.value) {
+            asked.push(name.clone());
+        }
+    }
+    assert_eq!(asked.len(), 256);
+    assert_eq!(asked.first().map(String::as_str), Some("d000.proto"));
+    assert_eq!(asked.last().map(String::as_str), Some("d255.proto"));
+    assert!(!asked.contains(&too_long));
+}
+
 /// One answer of the property test: random bytes, a 404, or a response of the small world.
 fn answer_strategy() -> impl Strategy<Value = (u16, Vec<u8>)> {
     let name = proptest::sample::select(vec!["a", "b", "c", "d"]);
