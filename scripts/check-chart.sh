@@ -1263,8 +1263,8 @@ cmp -s "$tmp/gw-on.yaml" "$tmp/gw-on-sorted.yaml" || fail "gw_21: the order of g
   || fail "gw_21: the default render has a MIMIC_GATEWAY_ variable"
 [[ $(yq -r 'select(.kind == "GatewayClass") | .metadata.name + " " + (.spec | keys | join(",")) + " " + .spec.controllerName' "$tmp/gw-on.yaml") \
   == "mimic controllerName mimic.platform.io/gateway-controller" ]] || fail "gw_21: the GatewayClass is not mimic with only the controllerName"
-[[ $(gw_rules "$tmp/gw-on.yaml") == $'gatewayclasses get,list,watch\ngatewayclasses/status patch\ngateways get,list,watch\ngateways/status patch\nhttproutes get,list,watch\nhttproutes/status patch\nreferencegrants get,list,watch' ]] \
-  || fail "gw_21: the controller's Gateway API rules are not those of rte_26 plus gateways and gatewayclasses read and status patch"
+[[ $(gw_rules "$tmp/gw-on.yaml") == $'gatewayclasses get,list,watch\ngatewayclasses/status patch\ngateways get,list,watch\nhttproutes get,list,watch\nhttproutes/status patch\nreferencegrants get,list,watch' ]] \
+  || fail "gw_21: the controller's Gateway API rules are not those of rte_26 plus gateways and gatewayclasses read and gatewayclasses/status patch"
 controller_rules() { # controller_rules <render file>: sorted rules of ClusterRole/mimic-controller
   yq -o=json -I0 'select(.kind == "ClusterRole" and .metadata.name == "mimic-controller") | .rules[]' "$1" \
     | jq -r '[.apiGroups, .resources, .verbs, .resourceNames | (. // []) | sort | join(",")] | join("|")' | sort
@@ -1273,8 +1273,14 @@ controller_rules "$tmp/default.yaml" > "$tmp/gw-ctrl-off.txt"
 controller_rules "$tmp/gw-on.yaml" > "$tmp/gw-ctrl-on.txt"
 [[ -z $(comm -23 "$tmp/gw-ctrl-off.txt" "$tmp/gw-ctrl-on.txt") ]] \
   || fail "gw_21: gateway.enabled=true removed a ClusterRole/mimic-controller rule"
-[[ $(comm -13 "$tmp/gw-ctrl-off.txt" "$tmp/gw-ctrl-on.txt") == $'gateway.networking.k8s.io|gatewayclasses,gateways|get,list,watch|\ngateway.networking.k8s.io|gatewayclasses/status,gateways/status|patch|' ]] \
-  || fail "gw_21: gateway.enabled=true did not add exactly the gatewayclasses and gateways rules to ClusterRole/mimic-controller"
+[[ $(comm -13 "$tmp/gw-ctrl-off.txt" "$tmp/gw-ctrl-on.txt") == $'gateway.networking.k8s.io|gatewayclasses,gateways|get,list,watch|\ngateway.networking.k8s.io|gatewayclasses/status|patch|' ]] \
+  || fail "gw_21: gateway.enabled=true did not add exactly the gatewayclasses/gateways read and gatewayclasses/status patch rules to ClusterRole/mimic-controller"
+gw_role_rules=$(yq -o=json -I0 'select(.kind == "ClusterRole" and .metadata.name == "mimic-gateway") | .rules[]' "$tmp/gw-on.yaml" \
+  | jq -r '[.apiGroups, .resources, .verbs, .resourceNames | (. // []) | sort | join(",")] | join("|")' | sort)
+[[ $gw_role_rules == $'|services|create,delete,get,patch|\napps|deployments|create,delete,get,patch|\ngateway.networking.k8s.io|gateways/status|patch|\npolicy|poddisruptionbudgets|create,delete,get,patch|' ]] \
+  || fail "gw_21: ClusterRole/mimic-gateway rules differ from gateways/status patch + deployments/services/poddisruptionbudgets"
+[[ $(yq -r 'select(.kind == "ClusterRole" and (.rules[]?.resources[]? == "gateways/status")) | .metadata.name' "$tmp/gw-on.yaml" | sort -u) == "mimic-gateway" ]] \
+  || fail "gw_21: gateways/status must appear only in ClusterRole/mimic-gateway"
 [[ $(yq -r 'select(.kind == "RoleBinding" and .metadata.name == "mimic-gateway") | .metadata.namespace + " " + .roleRef.kind + "/" + .roleRef.name + " " + (.subjects | length | tostring) + " " + .subjects[0].kind + "/" + .subjects[0].namespace + "/" + .subjects[0].name' "$tmp/gw-on.yaml" | grep -vx -- '---') \
   == $'edge ClusterRole/mimic-gateway 1 ServiceAccount/mimic-system/mimic-controller\nshop ClusterRole/mimic-gateway 1 ServiceAccount/mimic-system/mimic-controller' ]] \
   || fail "gw_21: the RoleBindings of mimic-gateway are not one in edge and one in shop"
