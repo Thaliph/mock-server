@@ -8,9 +8,9 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 fail=0
 
-# case <name> <want exit: 0|1> <base lib.rs> <head lib.rs>
+# case <name> <want exit: 0|1> <base lib.rs> <head lib.rs> [mode: committed|unstaged|staged|untracked|default_base_unstaged|subdir_unstaged]
 case_run() {
-  local name=$1 want=$2 base_src=$3 head_src=$4 dir rc=0
+  local name=$1 want=$2 base_src=$3 head_src=$4 mode=${5:-committed} dir rc=0
   dir="$tmp/$name"
   mkdir -p "$dir"
   (
@@ -18,13 +18,49 @@ case_run() {
     git init -q
     git config user.email test@example.invalid
     git config user.name test
-    printf '%s\n' "$base_src" > lib.rs
-    git add lib.rs
+    if [[ $mode == subdir_unstaged ]]; then
+      mkdir -p crates/foo
+      printf '%s\n' "$base_src" > crates/foo/lib.rs
+      git add crates/foo/lib.rs
+    else
+      printf '%s\n' "$base_src" > lib.rs
+      git add lib.rs
+    fi
     git commit -qm base
     base=$(git rev-parse HEAD)
-    printf '%s\n' "$head_src" > lib.rs
-    git commit -qam head
-    "$check" "$base" > out.txt 2>&1 || exit $?
+    case "$mode" in
+      committed)
+        printf '%s\n' "$head_src" > lib.rs
+        git commit -qam head
+        "$check" "$base" > out.txt 2>&1 || exit $?
+        ;;
+      unstaged)
+        printf '%s\n' "$head_src" > lib.rs
+        "$check" "$base" > out.txt 2>&1 || exit $?
+        ;;
+      staged)
+        printf '%s\n' "$head_src" > lib.rs
+        git add lib.rs
+        "$check" "$base" > out.txt 2>&1 || exit $?
+        ;;
+      untracked)
+        printf '%s\n' "$head_src" > extra.rs
+        "$check" "$base" > out.txt 2>&1 || exit $?
+        ;;
+      default_base_unstaged)
+        git update-ref refs/remotes/origin/main "$base"
+        printf '%s\n' "$head_src" > lib.rs
+        "$check" > out.txt 2>&1 || exit $?
+        ;;
+      subdir_unstaged)
+        printf '%s\n' "$head_src" > crates/foo/lib.rs
+        (cd crates/foo && "$check" "$base") > out.txt 2>&1 || exit $?
+        ;;
+      *)
+        echo "unknown mode: $mode" >&2
+        exit 2
+        ;;
+    esac
   ) || rc=$?
   # rc 0 or 1 is a verdict; anything else is a usage or git error of the script.
   if [[ $rc -gt 1 ]]; then
@@ -95,6 +131,32 @@ case_run statement_boundary_then_format 0 "$clean" "fn a() {
 case_run context_is_not_text 0 "$clean" "fn a() {
     assert!(ok, \"{context}\");
 }"
+
+# IMP-005 regression cases: uncommitted (unstaged, staged, untracked) and subdirectory runs.
+case_run unstaged_added_raw_fails 1 "$clean" "fn a() {
+    assert_eq!(lines.len(), 1, \"{raw}\");
+}" unstaged
+
+case_run staged_added_token_fails 1 "$clean" "fn a() {
+    assert!(ok, \"{api_token}\");
+}" staged
+
+case_run untracked_file_raw_fails 1 "$clean" "fn b() {
+    assert!(ok, \"{raw}\");
+}" untracked
+
+case_run unstaged_safe_edit_passes 0 "$base_leak" "$base_leak
+fn b() {
+    assert!(ok, \"status {code}\");
+}" unstaged
+
+case_run default_base_uncommitted_fails 1 "$clean" "fn a() {
+    assert!(ok, \"{raw}\");
+}" default_base_unstaged
+
+case_run subdir_invocation_uncommitted_fails 1 "$clean" "fn a() {
+    assert!(ok, \"{raw}\");
+}" subdir_unstaged
 
 if [[ $fail -ne 0 ]]; then
   echo "test_check_test_messages: FAILED"

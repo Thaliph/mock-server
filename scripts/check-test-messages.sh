@@ -3,7 +3,9 @@
 # that a change adds (CodeQL's cleartext-logging rule fails on them; a pre-existing hit is not reported).
 #
 #   scripts/check-test-messages.sh [BASE]   BASE: the commit to diff against (default: the merge base
-#                                           of HEAD and origin/main). Compares BASE with HEAD, *.rs only.
+#                                           of HEAD and origin/main). Compares BASE with the working
+#                                           tree (committed, staged, and unstaged) plus untracked *.rs
+#                                           files.
 #
 # Flagged: an added line, or a line of the same assert statement up to 12 lines above it, that holds
 # an assert!/assert_eq!/assert_ne!/prop_assert*!/debug_assert* macro and a placeholder such as {raw},
@@ -12,18 +14,24 @@
 # Tests: scripts/test_check_test_messages.sh.
 set -euo pipefail
 
+repo_root=$(git rev-parse --show-toplevel 2>/dev/null) \
+  || { echo "check-test-messages: not inside a git repository" >&2; exit 2; }
+
 base=${1:-}
 if [[ -z $base ]]; then
-  base=$(git merge-base HEAD origin/main) || { echo "check-test-messages: no BASE and no merge base with origin/main" >&2; exit 2; }
+  base=$(git -C "$repo_root" merge-base HEAD origin/main) \
+    || { echo "check-test-messages: no BASE and no merge base with origin/main" >&2; exit 2; }
 fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-git diff -U0 --no-renames --diff-filter=AM "$base" HEAD -- '*.rs' > "$tmp/diff" \
-  || { echo "check-test-messages: git diff $base HEAD failed" >&2; exit 2; }
+# Diff BASE against the working tree so committed, staged, and unstaged edits are all checked.
+git -C "$repo_root" -c core.quotePath=false -c diff.relative=false -c diff.noprefix=false \
+  diff -U0 --no-renames --diff-filter=AM "$base" -- '*.rs' > "$tmp/diff" \
+  || { echo "check-test-messages: git diff $base failed" >&2; exit 2; }
 
-# The added line numbers of each file of the diff: "path<TAB>number" (the post-image numbering of HEAD).
+# The added line numbers of each file of the diff: "path<TAB>number" (working-tree numbering).
 awk '
   /^\+\+\+ / { path = substr($0, 7); next }
   /^@@ / {
@@ -33,10 +41,17 @@ awk '
   }
 ' "$tmp/diff" > "$tmp/added"
 
+# Also include every line of untracked (non-ignored) *.rs files so new files are checked before git add.
+while IFS= read -r -d '' path; do
+  [[ -n $path ]] || continue
+  [[ -f "$repo_root/$path" ]] || continue
+  awk -v file="$path" '{ printf "%s\t%d\n", file, FNR }' "$repo_root/$path" >> "$tmp/added"
+done < <(git -C "$repo_root" -c core.quotePath=false ls-files -z --others --exclude-standard -- '*.rs')
+
 status=0
 while IFS= read -r path; do
   [[ -n $path ]] || continue
-  git show "HEAD:$path" > "$tmp/src" 2>/dev/null || continue
+  [[ -f "$repo_root/$path" ]] || continue
   awk -F'\t' -v file="$path" '
     FILENAME == ARGV[1] { if ($1 == file) added[$2] = 1; next }
     { line[FNR] = $0 }
@@ -63,7 +78,7 @@ while IFS= read -r path; do
       }
       exit bad
     }
-  ' "$tmp/added" "$tmp/src" || status=1
+  ' "$tmp/added" "$repo_root/$path" || status=1
 done < <(cut -f1 "$tmp/added" | sort -u)
 
 if [[ $status -ne 0 ]]; then
