@@ -57,6 +57,18 @@ impl Decision {
     }
 }
 
+/// The decision for one drawn mirror given `free_total`, `free_port`, `body`, and `share`.
+pub fn decide_one(free_total: usize, free_port: usize, body: Body, share: u64) -> Decision {
+    if free_total == 0 || free_port == 0 {
+        return Decision::SkipLimit;
+    }
+    match body {
+        Body::None => Decision::Send,
+        Body::Declared(len) if len > share => Decision::SkipBody,
+        Body::Declared(_) | Body::Unknown => Decision::AwaitBody,
+    }
+}
+
 /// One decision per candidate, in order; `None` for a mirror not drawn. `free_port` is the number
 /// of free slots of a mirror Service port, `free_total` those of the sidecar; `share` is the
 /// bytes the request may hold. Two drawn mirrors of one port take two slots.
@@ -76,16 +88,16 @@ pub fn decide(
                 return None;
             }
             let taken = per_port.entry(c.port).or_insert(0);
-            if total >= free_total || *taken >= free_port(c.port) {
-                return Some(Decision::SkipLimit);
+            let decision = decide_one(
+                free_total.saturating_sub(total),
+                free_port(c.port).saturating_sub(*taken),
+                body,
+                share,
+            );
+            if decision.holds_slot() {
+                total += 1;
+                *taken += 1;
             }
-            let decision = match body {
-                Body::None => Decision::Send,
-                Body::Declared(len) if len > share => return Some(Decision::SkipBody),
-                Body::Declared(_) | Body::Unknown => Decision::AwaitBody,
-            };
-            total += 1;
-            *taken += 1;
             Some(decision)
         })
         .collect()

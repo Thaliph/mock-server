@@ -556,7 +556,7 @@ impl Serving {
             Ok(sent) => sent,
             Err(kind) => return Self::timed_out(lease, pick, kind, true),
         };
-        if let Sent::Unsent = sent {
+        if let Sent::Unsent(req) = sent {
             if !source.intact() {
                 return Tried::Failed {
                     failure: Failure::Reset,
@@ -592,9 +592,7 @@ impl Serving {
                     return Tried::unwritten(pick);
                 }
             }
-            let resent = bounds
-                .within(lease.send(source.request(head)), deadline)
-                .await;
+            let resent = bounds.within(lease.send(*req), deadline).await;
             sent = match resent {
                 Ok(resent) => resent,
                 Err(kind) => return Self::timed_out(lease, pick, kind, true),
@@ -612,7 +610,7 @@ impl Serving {
                 pick,
                 written: true,
             },
-            Sent::Unsent => {
+            Sent::Unsent(_) => {
                 tracing::debug!(%upstream, "the request could not be written twice");
                 Tried::unwritten(pick)
             }
@@ -1016,7 +1014,6 @@ impl Serving {
                         other => self.not_retried(&drawn, other),
                     }
                     source.release();
-                    drop(gate.take());
                     let Conn { pick, lease } = conn;
                     if let Some(modifier) = response_modifier {
                         modifier.apply(&mut Fields(response.headers_mut()));
@@ -1031,6 +1028,9 @@ impl Serving {
                     }
                     let reason = refusal.map(Refusal::reason);
                     self.count(route, backend, answered.status(), reason, began);
+                    // Open after answering and counting the primary so deferred mirror spawns do
+                    // not preempt primary completion or pollute head latency.
+                    drop(gate.take());
                     return Ok(answered.map(|body| MeshBody {
                         upstream: Some(body),
                         mocked: None,
@@ -1287,10 +1287,9 @@ impl Serving {
         }
     }
 
-    /// Decides the copies of the request for the `mirrors` of its rule and spawns their tasks
-    /// (spec §7.9 "Mirrors"). Nothing here waits: the copies start when the returned [`MirrorGate`]
-    /// opens. `sent` is set when a copy is sure to be sent: when the gate opens for a request
-    /// without a body (before its deadline), else by the copy once it has its body.
+    /// Decides the copies of the request for the `mirrors` of its rule (spec §7.9 "Mirrors").
+    /// Bodiless copies stay deferred in the returned [`MirrorGate`] and spawn only when it opens;
+    /// copies awaiting a body spawn now and wait on the gate.
     fn mirror(
         &self,
         mirrors: &[MirrorView],
@@ -1304,75 +1303,104 @@ impl Serving {
             return None;
         }
         let router = self.mesh.router();
-        let labels: Vec<String> = mirrors
-            .iter()
-            .map(|m| format!("{}:{}", m.service, m.port))
-            .collect();
-        // Each mirror takes its own random value, drawn or not.
-        let candidates: Vec<Candidate<'_>> = mirrors
-            .iter()
-            .zip(&labels)
-            .map(|(m, port)| Candidate {
-                port,
-                drawn: mirror::drawn(m.numerator, m.denominator, router.random()),
-            })
-            .collect();
         let share = u64::try_from(self.mesh.replay_share()).unwrap_or(u64::MAX);
         let timeout = u64::try_from(router.mirror_timeout.as_millis()).unwrap_or(u64::MAX);
         let ms = mirror::deadline_ms(timeout, timeouts);
         let deadline = began
             .checked_add(Duration::from_millis(ms))
             .unwrap_or_else(|| Instant::now() + router.mirror_timeout);
-        let decided = router.mirror_decide(&candidates, body, share);
-        let (open, go) = watch::channel(());
-        let (mut bodiless, mut awaiting) = (false, false);
-        for ((m, label), decision) in mirrors.iter().zip(&labels).zip(decided) {
-            let Some((decision, slot)) = decision else {
-                continue;
-            };
+        let mut open: Option<(watch::Sender<()>, watch::Receiver<()>)> = None;
+        let mut deferred = Vec::new();
+        let mut awaiting = false;
+        let mut schedule = |m: &MirrorView, decision: mirror::Decision, slot: Option<Slot>| {
             let result = match (decision, slot) {
                 (decision @ (mirror::Decision::Send | mirror::Decision::AwaitBody), Some(slot)) => {
                     // The mirror left the view since the decision: no request is made, the
                     // copy counts as `error` (spec: "sent or error").
                     let Some(backend) = router.backend(&m.service, m.port) else {
-                        router.metrics.mirrored(label, "error");
+                        router.metrics.mirrored(&m.label, "error");
                         sent.store(true, Ordering::SeqCst);
-                        continue;
+                        return;
                     };
-                    // A body is waited for by the copy, in its own task, never by the request.
-                    let body = (decision == mirror::Decision::AwaitBody).then(|| source.defer());
-                    bodiless |= decision == mirror::Decision::Send;
-                    awaiting |= decision == mirror::Decision::AwaitBody;
-                    let copy = Copy {
-                        body,
-                        go: go.clone(),
-                        sent: sent.clone(),
-                        mesh: self.mesh.clone(),
-                        backend,
-                        protocol,
-                        origin: self.origin.clone(),
-                        head: CopyHead::of(
-                            head,
-                            as_sent
-                                .filter(|_| m.before_modifier)
-                                .unwrap_or(&head.headers),
-                        ),
-                        deadline,
-                        _slot: slot,
-                    };
-                    tokio::spawn(copy.run());
-                    continue;
+                    let copy_head = CopyHead::of(
+                        head,
+                        as_sent
+                            .filter(|_| m.before_modifier)
+                            .unwrap_or(&head.headers),
+                    );
+                    if decision == mirror::Decision::AwaitBody {
+                        // A body is waited for by the copy, in its own task, never by the request.
+                        let (_, go) = open.get_or_insert_with(|| watch::channel(()));
+                        awaiting = true;
+                        let copy = Copy {
+                            body: Some(source.defer()),
+                            go: Some(go.clone()),
+                            sent: sent.clone(),
+                            mesh: self.mesh.clone(),
+                            backend,
+                            protocol,
+                            origin: self.origin.clone(),
+                            head: copy_head,
+                            deadline,
+                            _slot: slot,
+                        };
+                        tokio::spawn(copy.run());
+                    } else {
+                        deferred.push(Copy {
+                            body: None,
+                            go: None,
+                            sent: sent.clone(),
+                            mesh: self.mesh.clone(),
+                            backend,
+                            protocol,
+                            origin: self.origin.clone(),
+                            head: copy_head,
+                            deadline,
+                            _slot: slot,
+                        });
+                    }
+                    return;
                 }
                 (mirror::Decision::SkipLimit, _) => "skipped_limit",
                 _ => "skipped_body",
             };
-            router.metrics.mirrored(label, result);
+            router.metrics.mirrored(&m.label, result);
+        };
+        if let [m] = mirrors {
+            if !mirror::drawn(m.numerator, m.denominator, router.random()) {
+                return None;
+            }
+            let (decision, slot) = router.mirror_decide_one(&m.label, body, share);
+            schedule(m, decision, slot);
+        } else {
+            // Each mirror takes its own random value, drawn or not.
+            let candidates: Vec<Candidate<'_>> = mirrors
+                .iter()
+                .map(|m| Candidate {
+                    port: &m.label,
+                    drawn: mirror::drawn(m.numerator, m.denominator, router.random()),
+                })
+                .collect();
+            if !candidates.iter().any(|c| c.drawn) {
+                return None;
+            }
+            let decided = router.mirror_decide(&candidates, body, share);
+            for (m, decision) in mirrors.iter().zip(decided) {
+                if let Some((decision, slot)) = decision {
+                    schedule(m, decision, slot);
+                }
+            }
+        }
+        let bodiless = !deferred.is_empty();
+        if !bodiless && !awaiting {
+            return None;
         }
         Some(MirrorGate {
             mesh: self.mesh.clone(),
-            open: Some(open),
+            open: open.map(|(tx, _)| tx),
             sent: sent.clone(),
             bodiless,
+            deferred,
             body: awaiting.then(|| source.whole()),
             deadline,
         })
@@ -1516,13 +1544,13 @@ impl CopyHead {
         }
     }
 
-    fn request(&self, body: Option<&Held>) -> Request<Attempt> {
+    fn into_request(self, body: Option<&Held>) -> Request<Attempt> {
         let mut request = Request::new(body.map_or_else(Attempt::bodiless, Held::attempt));
-        *request.method_mut() = self.method.clone();
-        *request.uri_mut() = self.uri.clone();
+        *request.method_mut() = self.method;
+        *request.uri_mut() = self.uri;
         *request.version_mut() = self.version;
-        *request.headers_mut() = self.headers.clone();
-        *request.extensions_mut() = self.extensions.clone();
+        *request.headers_mut() = self.headers;
+        *request.extensions_mut() = self.extensions;
         request
     }
 }
@@ -1537,14 +1565,26 @@ struct MirrorGate {
     /// its body, is then sent (or fails).
     sent: Arc<AtomicBool>,
     bodiless: bool,
+    deferred: Vec<Copy>,
     body: Option<Whole>,
     deadline: Instant,
 }
 
 impl Drop for MirrorGate {
     fn drop(&mut self) {
-        let ready = self.bodiless || self.body.as_ref().is_some_and(Whole::given);
-        claim(&self.sent, &self.mesh, ready, self.deadline);
+        let ready = self.bodiless
+            || !self.deferred.is_empty()
+            || self.body.as_ref().is_some_and(Whole::given);
+        if claim(&self.sent, &self.mesh, ready, self.deadline) {
+            let router = self.mesh.router();
+            for copy in self.deferred.drain(..) {
+                if Instant::now() < copy.deadline {
+                    tokio::spawn(copy.run());
+                } else {
+                    router.metrics.mirrored(&copy.backend.label, "error");
+                }
+            }
+        }
         self.open.take();
     }
 }
@@ -1574,8 +1614,9 @@ struct Copy {
     /// The body, when the request has one: it comes once its end was read from the app, whole,
     /// or never (`None`).
     body: Option<oneshot::Receiver<Option<Held>>>,
-    /// Opens at the primary's response head, or at its end without one.
-    go: watch::Receiver<()>,
+    /// Opens at the primary's response head, or at its end without one; `None` when spawned
+    /// directly by [`MirrorGate::drop`].
+    go: Option<watch::Receiver<()>>,
     /// Set once a copy with a body has it and the primary's head is there.
     sent: Arc<AtomicBool>,
     /// When the copy is given up, wherever it is.
@@ -1602,9 +1643,8 @@ impl Copy {
             },
         };
         // Not before the primary's head; the sender is dropped when the call ends.
-        if tokio::time::timeout_at(at, self.go.changed())
-            .await
-            .is_err()
+        if let Some(go) = self.go.as_mut()
+            && tokio::time::timeout_at(at, go.changed()).await.is_err()
         {
             if !self.mesh.stopping() {
                 router.metrics.mirrored(&self.backend.label, "error");
@@ -1615,97 +1655,114 @@ impl Copy {
         if !claim(&self.sent, &self.mesh, held.is_some(), self.deadline) {
             return;
         }
-        let result = self.attempt(held.as_ref()).await;
+        let result = attempt_copy(
+            &self.mesh,
+            &self.backend,
+            self.protocol,
+            self.origin.as_ref(),
+            self.deadline,
+            self.head,
+            held.as_ref(),
+        )
+        .await;
         router.metrics.mirrored(&self.backend.label, result);
     }
+}
 
-    /// `sent` when a response head came back, else `error`.
-    async fn attempt(&self, held: Option<&Held>) -> &'static str {
-        let router = self.mesh.router();
-        let at = tokio::time::Instant::from(self.deadline);
-        let Plan::Pod(pick) = self.backend.plan(router, &mut Planner::new(0)) else {
-            return "error";
-        };
-        let backend = &self.backend;
-        let upstream = pick.endpoint().addr;
-        let mut lease: Option<Lease> = None;
-        // An unwritten request, because the pod had closed the connection, goes once more on a
-        // new one: the same try.
-        let response = loop {
-            let connected = tokio::time::timeout_at(
-                at,
-                router.mirror_pools.checkout(
-                    upstream,
-                    self.protocol,
-                    self.origin.as_ref(),
-                    lease.as_ref(),
-                    (
-                        router.connect_timeout,
-                        &self.backend.retry.max_connections(),
-                    ),
-                ),
-            )
-            .await;
-            let mut connected = match connected {
-                Ok(Ok(connected)) => {
-                    router.succeeded(&pick);
-                    connected
-                }
-                Ok(Err(e)) => {
-                    tracing::debug!(%upstream, error = %e, "connect to the mirror's pod failed");
-                    router.failed(&pick);
-                    backend.record(router, upstream, Counted::ConnectFailed);
-                    return "error";
-                }
-                Err(_) => return "error",
-            };
-            let sent = tokio::time::timeout_at(at, connected.send(self.head.request(held))).await;
-            match sent {
-                Err(_) => {
-                    connected.discard();
-                    return "error";
-                }
-                Ok(Sent::Response(response)) => {
-                    // A copy's status is never read: a head says the pod answers.
-                    backend.record(router, upstream, Counted::Head(200));
-                    lease = Some(connected);
-                    break response;
-                }
-                Ok(Sent::Unsent) if lease.is_none() => lease = Some(connected),
-                Ok(Sent::Unsent) => {
-                    backend.record(router, upstream, Counted::ConnectFailed);
-                    return "error";
-                }
-                Ok(Sent::Failed(e)) => {
-                    let counted = match pool::failure(&e, connected.goaway()) {
-                        Failure::RefusedStream => Counted::RefusedStream,
-                        Failure::Response => Counted::InvalidResponse,
-                        _ => Counted::Reset,
-                    };
-                    backend.record(router, upstream, counted);
-                    return "error";
-                }
-            }
-        };
-        // The answer is read and dropped as it comes; one that is not over at the deadline
-        // costs the connection.
-        let mut body = response.into_body();
-        let drained = tokio::time::timeout_at(at, async {
-            while let Some(frame) = body.frame().await {
-                if frame.is_err() {
-                    return false;
-                }
-            }
-            true
-        })
+/// `sent` when a response head came back, else `error`.
+async fn attempt_copy(
+    mesh: &MeshState,
+    backend: &Backend,
+    protocol: Protocol,
+    origin: Option<&Arc<Origin>>,
+    deadline: Instant,
+    head: CopyHead,
+    held: Option<&Held>,
+) -> &'static str {
+    let router = mesh.router();
+    let at = tokio::time::Instant::from(deadline);
+    let Plan::Pod(pick) = backend.plan(router, &mut Planner::new(0)) else {
+        return "error";
+    };
+    let upstream = pick.endpoint().addr;
+    let mut lease: Option<Lease> = None;
+    let mut req = head.into_request(held);
+    // An unwritten request, because the pod had closed the connection, goes once more on a
+    // new one: the same try.
+    let response = loop {
+        let connected = tokio::time::timeout_at(
+            at,
+            router.mirror_pools.checkout(
+                upstream,
+                protocol,
+                origin,
+                lease.as_ref(),
+                (router.connect_timeout, &backend.retry.max_connections()),
+            ),
+        )
         .await;
-        if !matches!(drained, Ok(true))
-            && let Some(lease) = lease.as_mut()
-        {
-            lease.discard();
+        let mut connected = match connected {
+            Ok(Ok(connected)) => {
+                router.succeeded(&pick);
+                connected
+            }
+            Ok(Err(e)) => {
+                tracing::debug!(%upstream, error = %e, "connect to the mirror's pod failed");
+                router.failed(&pick);
+                backend.record(router, upstream, Counted::ConnectFailed);
+                return "error";
+            }
+            Err(_) => return "error",
+        };
+        let sent = tokio::time::timeout_at(at, connected.send(req)).await;
+        match sent {
+            Err(_) => {
+                connected.discard();
+                return "error";
+            }
+            Ok(Sent::Response(response)) => {
+                // A copy's status is never read: a head says the pod answers.
+                backend.record(router, upstream, Counted::Head(200));
+                lease = Some(connected);
+                break response;
+            }
+            Ok(Sent::Unsent(unsent)) if lease.is_none() => {
+                req = *unsent;
+                lease = Some(connected);
+            }
+            Ok(Sent::Unsent(_)) => {
+                backend.record(router, upstream, Counted::ConnectFailed);
+                return "error";
+            }
+            Ok(Sent::Failed(e)) => {
+                let counted = match pool::failure(&e, connected.goaway()) {
+                    Failure::RefusedStream => Counted::RefusedStream,
+                    Failure::Response => Counted::InvalidResponse,
+                    _ => Counted::Reset,
+                };
+                backend.record(router, upstream, counted);
+                return "error";
+            }
         }
-        "sent"
+    };
+    // The answer is read and dropped as it comes; one that is not over at the deadline
+    // costs the connection.
+    let mut body = response.into_body();
+    let drained = tokio::time::timeout_at(at, async {
+        while let Some(frame) = body.frame().await {
+            if frame.is_err() {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    if !matches!(drained, Ok(true))
+        && let Some(lease) = lease.as_mut()
+    {
+        lease.discard();
     }
+    "sent"
 }
 
 /// Whether the answer is a trusted refusal of the pod the try went to (spec §7.9 "Retries").
@@ -1867,6 +1924,7 @@ mod tests {
             open: None,
             sent: sent.clone(),
             bodiless: true,
+            deferred: Vec::new(),
             body: None,
             deadline: Instant::now() + Duration::from_secs(10),
         }

@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use prometheus_client::encoding::EncodeLabelSet;
@@ -190,7 +190,7 @@ pub(crate) struct MeshMetrics {
     slots: Mutex<Slots>,
     routes: Mutex<RouteSlots>,
     /// By backend label.
-    series: Mutex<BTreeMap<String, Series>>,
+    series: RwLock<BTreeMap<String, Series>>,
     max_labels: usize,
 }
 
@@ -216,7 +216,7 @@ impl MeshMetrics {
             inbound_refusals: Family::default(),
             slots: Mutex::new(Slots::default()),
             routes: Mutex::new(RouteSlots::default()),
-            series: Mutex::new(BTreeMap::new()),
+            series: RwLock::new(BTreeMap::new()),
             max_labels,
         }
     }
@@ -438,7 +438,7 @@ impl MeshMetrics {
         let labels = BackendLabels {
             backend: backend.to_string(),
         };
-        let mut all = self.series.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut all = self.series.write().unwrap_or_else(PoisonError::into_inner);
         let series = all.entry(backend.to_string()).or_default();
         series.left = None;
         series.service = Some(service.to_string());
@@ -459,7 +459,17 @@ impl MeshMetrics {
         request: Option<(String, String, &'static str, &'static str)>,
         record: impl FnOnce(),
     ) {
-        let mut all = self.series.lock().unwrap_or_else(PoisonError::into_inner);
+        {
+            let all = self.series.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(series) = all.get(backend)
+                && (service.is_none() || series.service.is_some())
+                && request.as_ref().is_none_or(|r| series.requests.contains(r))
+            {
+                record();
+                return;
+            }
+        }
+        let mut all = self.series.write().unwrap_or_else(PoisonError::into_inner);
         Self::track_locked(&mut all, backend, service, request);
         record();
     }
@@ -487,7 +497,7 @@ impl MeshMetrics {
     pub(crate) fn backend_left(&self, backend: &str, now: Instant) {
         if let Some(series) = self
             .series
-            .lock()
+            .write()
             .unwrap_or_else(PoisonError::into_inner)
             .get_mut(backend)
         {
@@ -597,7 +607,7 @@ impl MeshMetrics {
 
     /// Removes the per-Service series of the backends that left the view 5 minutes before `now`.
     fn evict_backends(&self, now: Instant) {
-        let mut all = self.series.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut all = self.series.write().unwrap_or_else(PoisonError::into_inner);
         // The Services of the backends removed: their fault series go with their last port.
         let mut gone = BTreeSet::new();
         all.retain(|backend, series| {
@@ -704,38 +714,35 @@ impl MeshMetrics {
             Some(routes) => Self::route_label_locked(routes, call, reason),
             None => "none".to_string(),
         };
-        let tracked = (!matches!(call.backend, NO_BACKEND | INVALID_BACKEND)).then(|| {
-            let mut all = self.series.lock().unwrap_or_else(PoisonError::into_inner);
-            Self::track_locked(
-                &mut all,
-                call.backend,
-                None,
-                Some((
-                    call.service.to_string(),
-                    route.clone(),
-                    call.status_class,
+        let record = |route: String| {
+            self.requests
+                .get_or_create(&RequestLabels {
+                    service: call.service.to_string(),
+                    route,
+                    backend: call.backend.to_string(),
+                    status_class: call.status_class,
                     reason,
-                )),
-            );
-            all
-        });
-        self.requests
-            .get_or_create(&RequestLabels {
-                service: call.service.to_string(),
-                route,
-                backend: call.backend.to_string(),
-                status_class: call.status_class,
+                })
+                .inc();
+            self.durations
+                .get_or_create(&DurationLabels {
+                    service: call.service.to_string(),
+                    backend: call.backend.to_string(),
+                    status_class: call.status_class,
+                })
+                .observe(elapsed.as_secs_f64());
+        };
+        if matches!(call.backend, NO_BACKEND | INVALID_BACKEND) {
+            record(route);
+        } else {
+            let entry = (
+                call.service.to_string(),
+                route.clone(),
+                call.status_class,
                 reason,
-            })
-            .inc();
-        self.durations
-            .get_or_create(&DurationLabels {
-                service: call.service.to_string(),
-                backend: call.backend.to_string(),
-                status_class: call.status_class,
-            })
-            .observe(elapsed.as_secs_f64());
-        drop(tracked);
+            );
+            self.track_with(call.backend, None, Some(entry), || record(route));
+        }
         drop(routes_guard);
     }
 

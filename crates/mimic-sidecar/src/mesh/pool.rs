@@ -34,6 +34,18 @@ pub(crate) const MAX_H2_CONNECTIONS: usize = 16;
 pub(crate) const MAX_POOLS_PER_POD: usize = 8;
 /// How long a connection just handed back may take to be ready for its next request.
 const READY_WAIT: Duration = Duration::from_secs(1);
+/// Larger initial HTTP/2 flow-control windows on outbound mesh client pools (trusted intra-mesh
+/// peers, unlike the untrusted gateway listener) cut per-response `WINDOW_UPDATE` frames.
+const H2_STREAM_WINDOW: u32 = 512 * 1024;
+const H2_CONN_WINDOW: u32 = 1024 * 1024;
+
+fn h2_builder() -> http2::Builder<TokioExecutor> {
+    let mut builder = http2::Builder::new(TokioExecutor::new());
+    builder
+        .initial_stream_window_size(H2_STREAM_WINDOW)
+        .initial_connection_window_size(H2_CONN_WINDOW);
+    builder
+}
 
 /// The protocol the app spoke: the pool never upgrades one to the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -177,7 +189,7 @@ impl Lease {
             Err(mut failed) => {
                 self.discard();
                 match failed.take_message() {
-                    Some(_) => Sent::Unsent,
+                    Some(req) => Sent::Unsent(Box::new(req)),
                     None => Sent::Failed(failed.into_error()),
                 }
             }
@@ -226,8 +238,8 @@ pub(crate) fn failure(e: &hyper::Error, goaway: Option<u32>) -> mimic_core::mesh
 /// What came of sending a request.
 pub(crate) enum Sent {
     Response(Response<hyper::body::Incoming>),
-    /// Nothing of the request was written.
-    Unsent,
+    /// Nothing of the request was written; the unsent request is returned for reuse.
+    Unsent(Box<Request<Attempt>>),
     /// The request was written (or partly) and no response came.
     Failed(hyper::Error),
 }
@@ -515,7 +527,7 @@ impl H2Pool {
     /// A lease on a connection whose driver is gone (test hook).
     async fn closed_lease(&self) -> io::Result<Lease> {
         let stream = dial_wire(self.dial, self.connect_timeout, self.origin.as_deref()).await?;
-        let (sender, connection) = http2::Builder::new(TokioExecutor::new())
+        let (sender, connection) = h2_builder()
             .handshake(TokioIo::new(stream))
             .await
             .map_err(io::Error::other)?;
@@ -568,7 +580,7 @@ impl H2Pool {
             let max_streams = Arc::new(AtomicU32::new(u32::MAX));
             let goaway = Arc::new(AtomicU32::new(u32::MAX));
             let snoop = Snoop::new(stream, max_streams.clone()).with_goaway(goaway.clone());
-            let (sender, connection) = http2::Builder::new(TokioExecutor::new())
+            let (sender, connection) = h2_builder()
                 .handshake(TokioIo::new(snoop))
                 .await
                 .map_err(io::Error::other)?;

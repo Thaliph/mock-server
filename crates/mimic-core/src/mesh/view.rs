@@ -101,7 +101,7 @@ impl View {
         if text.len() > limits.max_view_bytes {
             return Err(format!("view over {} bytes", limits.max_view_bytes));
         }
-        let view: View = serde_json::from_str(text).map_err(|e| short(&e.to_string()))?;
+        let mut view: View = serde_json::from_str(text).map_err(|e| short(&e.to_string()))?;
         if view.format != FORMAT {
             return Err(format!("unsupported view format {}", view.format));
         }
@@ -164,6 +164,17 @@ impl View {
             }
         }
         check_routes(&view)?;
+        for service in view.services.values_mut() {
+            for route in &mut service.routes {
+                for rule in &mut route.rules {
+                    if let Some(filters) = &mut rule.filters {
+                        for mirror in &mut filters.mirrors {
+                            mirror.label = format!("{}:{}", mirror.service, mirror.port);
+                        }
+                    }
+                }
+            }
+        }
         Ok(view)
     }
 
