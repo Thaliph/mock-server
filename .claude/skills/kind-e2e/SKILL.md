@@ -14,6 +14,7 @@ missing). The user's account is in the `docker` group.
 CLUSTER=mimic-e2e2 scripts/e2e.sh    # agents: build image, create/reuse cluster mimic-e2e2, install, check
 CLUSTER=mimic-e2e2 SKIP_BUILD=1 IMAGE=ghcr.io/thaliph/mimic:dev scripts/e2e.sh   # reuse an image already built
 CLUSTER=mimic-e2e2 KEEP_CLUSTER=0 scripts/e2e.sh   # delete the cluster at the end (CI default)
+CLUSTER=mimic-gw-1 [NODE_IMAGE=kindest/node:…] scripts/e2e-gateway.sh   # the mimic Gateway (GW-23..28): new cluster, deleted on exit
 scripts/check-image.sh ghcr.io/thaliph/mimic:dev               # image-only checks (FND-07)
 ```
 

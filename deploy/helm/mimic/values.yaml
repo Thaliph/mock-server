@@ -191,6 +191,28 @@ loadTest:
     namespace: kube-system
     podLabels: {k8s-app: kube-dns}
 
+# The mimic Gateway (spec §7.10, M6). Off by default. Needs mesh.enabled, image.digest, one namespace or
+# more and the Gateway API CRDs at install.
+gateway:
+  enabled: false
+  # Namespaces whose Gateways get objects. Each must exist at install: a RoleBinding is rendered in it.
+  namespaces: []
+  # type of every gateway Service: ClusterIP, NodePort or LoadBalancer.
+  serviceType: ClusterIP
+  # Highest mimic.platform.io/replicas a Gateway can ask for (1 to 100).
+  maxReplicas: 10
+  # Connections that one gateway pod serves at once (1 to 1000000). The memory budget: maxConnections x 96 KiB
+  # + 32 MiB must fit resources.limits.memory, else the chart fails (1706 fit the default 192Mi).
+  maxConnections: 1024
+  # Annotation keys that a mutating webhook of the platform adds to the gateway objects (for example
+  # cloud.google.com/neg). The admission policy admits them; the controller never writes them.
+  admittedAnnotations: []
+  # resources of the gateway container, with limits.memory. Write the quantities in canonical form (100m,
+  # 128Mi, 1Gi): the API server stores them so, and the admission policy compares them as written here.
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {memory: 192Mi}
+
 metrics:
   # Prometheus Operator ServiceMonitor for the controller.
   serviceMonitor:
