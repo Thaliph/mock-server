@@ -58,13 +58,21 @@ fn record_users(
 fn single_sample(report: &Report) -> &mimic_core::discovery::sample::Sample {
     let endpoints = report.endpoints();
     assert_eq!(endpoints.len(), 1);
-    let samples: Vec<_> = endpoints[0].stats.samples().iter().map(|(_, s)| s).collect();
+    let samples: Vec<_> = endpoints[0]
+        .stats
+        .samples()
+        .iter()
+        .map(|(_, s)| s)
+        .collect();
     assert_eq!(samples.len(), 1);
     samples[0]
 }
 
 fn kv(slice: &[(String, String)]) -> Vec<(&str, &str)> {
-    slice.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
+    slice
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect()
 }
 
 fn any_sample_has_fields(text: &str) -> bool {
@@ -103,7 +111,12 @@ fn grp_54_a_password_under_name_is_redacted_only_with_schema() {
     assert_eq!(with_names.to_json()["2"], "mimic-password");
 
     let without_names = redactor
-        .message("/pkg.Users/Get", Direction::Request, &msg, &FieldNames::new())
+        .message(
+            "/pkg.Users/Get",
+            Direction::Request,
+            &msg,
+            &FieldNames::new(),
+        )
         .expect("redacts");
     assert_eq!(without_names.to_json()["2"], "hunter2");
 }
@@ -146,7 +159,8 @@ fn grp_54_a_message_field_named_token_replaces_subtree() {
         number: 4,
         value: Value::Bytes(raw_bytes),
     });
-    let exhausted = Message::decode(&Message { fields }.encode().expect("encodes")).expect("decodes");
+    let exhausted =
+        Message::decode(&Message { fields }.encode().expect("encodes")).expect("decodes");
     let names = schema.names("/pkg.Users/Get", Direction::Request, &exhausted);
     assert_eq!(names.get(&vec![4]).map(String::as_str), Some("token"));
     let redacted = redactor
@@ -160,7 +174,9 @@ fn grp_54_a_message_field_named_token_replaces_subtree() {
 #[test]
 fn grp_54_detectors_still_fire_on_named_fields() {
     let schema = users_schema();
-    let blob: Vec<u8> = (0u8..32).map(|b| b.wrapping_mul(7).wrapping_add(3)).collect();
+    let blob: Vec<u8> = (0u8..32)
+        .map(|b| b.wrapping_mul(7).wrapping_add(3))
+        .collect();
     let msg = Message {
         fields: vec![
             Field {
@@ -203,7 +219,12 @@ fn grp_54_a_field_rule_with_name_segment() {
     assert_eq!(with_names.to_json()["3"]["1"], "mimic-secret");
 
     let without_names = redactor
-        .message("pkg.Users/Get", Direction::Request, &msg, &FieldNames::new())
+        .message(
+            "pkg.Users/Get",
+            Direction::Request,
+            &msg,
+            &FieldNames::new(),
+        )
         .expect("redacts");
     assert_eq!(without_names.to_json()["3"]["1"], 7);
 }
@@ -247,9 +268,9 @@ fn grp_55_an_inbound_call_records_fields_and_redacts() {
     let text = report.to_json().expect("serialises");
     assert!(!text.contains("hunter2"));
     assert!(text.contains("\"2\":\"mimic-password\""));
-    assert!(
-        text.contains("\"fields\":{\"1\":\"name\",\"2\":\"password\",\"3\":\"address\",\"3.1\":\"zip\"}")
-    );
+    assert!(text.contains(
+        "\"fields\":{\"1\":\"name\",\"2\":\"password\",\"3\":\"address\",\"3.1\":\"zip\"}"
+    ));
     assert!(text.contains("\"fields\":{\"1\":\"name\",\"2\":\"email\"}"));
     let sample = single_sample(&report);
     assert_eq!(
@@ -435,7 +456,9 @@ fn grp_55_names_passing_64_kib_end_the_list() {
         "a".repeat(128 - format!("f{next_num}_").len())
     );
     let next_cost = 1
-        + serde_json::to_string(&next_num.to_string()).expect("k").len()
+        + serde_json::to_string(&next_num.to_string())
+            .expect("k")
+            .len()
         + 1
         + serde_json::to_string(&next_name).expect("v").len();
     assert!(size + next_cost > MAX_FIELDS_JSON);
@@ -511,7 +534,12 @@ fn grp_55_fields_make_version_3_and_without_grpc_clears_them() {
         Some(&schema),
     );
     assert_eq!(report.version(), 3);
-    assert!(report.to_json().expect("serialises").contains("\"version\":3"));
+    assert!(
+        report
+            .to_json()
+            .expect("serialises")
+            .contains("\"version\":3")
+    );
 
     let stripped = report.without_grpc();
     let stripped_json = stripped.to_json().expect("serialises");
