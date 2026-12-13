@@ -275,14 +275,17 @@ async fn start_app(behavior: ReflectBehavior) -> FakeApp {
 
                         match behavior {
                             ReflectBehavior::V1 { gate } => {
-                                if let Some(gate) = gate {
-                                    gate.notified().await;
-                                }
                                 if !v1 {
                                     return Ok(grpc_box(Vec::new(), "12", None));
                                 }
+                                let reqs = parse_reflection_req(&req_bytes);
+                                if let Some(gate) = gate
+                                    && reqs.iter().any(|m| m.fields.iter().any(|f| f.number == 7))
+                                {
+                                    gate.notified().await;
+                                }
                                 let mut reply = Vec::new();
-                                for msg in parse_reflection_req(&req_bytes) {
+                                for msg in reqs {
                                     if msg.fields.iter().any(|f| f.number == 7) {
                                         reply.extend(response_services(&["pkg.Users"]));
                                     } else {
@@ -319,8 +322,10 @@ async fn start_app(behavior: ReflectBehavior) -> FakeApp {
                                     if msg.fields.iter().any(|f| f.number == 7) {
                                         reply.extend(response_services(&["pkg.Users"]));
                                     } else {
-                                        let big = vec![b'a'; (1 << 20) + 1];
-                                        reply.extend(response_files(&[&big]));
+                                        let chunk = vec![b'a'; 220 * 1024];
+                                        for _ in 0..5 {
+                                            reply.extend(response_files(&[&chunk]));
+                                        }
                                     }
                                 }
                                 Ok(grpc_box(reply, "0", None))
@@ -604,7 +609,7 @@ async fn grp_58_v1_lookup_loads_schema_redacts_by_name_and_runs_once() {
     .await;
     counted(
         &f2.metrics,
-        "mimic_grpc_reflection_total{result=\"loaded\"} 1",
+        "mimic_grpc_reflection_total{result=\"loaded\"} 2",
     )
     .await;
     assert_eq!(app2.reflection_conns.load(Ordering::SeqCst), 1);
@@ -793,7 +798,15 @@ async fn grp_60_budget_too_large_timeout_invalid_port_limit_and_sigterm() {
     )
     .await;
     assert_eq!(app_5th.reflection_conns.load(Ordering::SeqCst), 0);
-    assert!(!discovery.report().to_json().unwrap().contains("\"fields\""));
+    let report_val: serde_json::Value =
+        serde_json::from_str(&discovery.report().to_json().unwrap()).unwrap();
+    let samples = find_samples(&report_val);
+    assert_eq!(samples.len(), 5);
+    assert!(
+        samples
+            .iter()
+            .all(|s| s["request"].get("fields").is_none() && s["response"].get("fields").is_none())
+    );
 
     // SIGTERM during a stalled lookup exits < 500 ms without waiting 2 s.
     let app_term = start_app(ReflectBehavior::Stall).await;

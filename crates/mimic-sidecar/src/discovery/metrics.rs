@@ -231,4 +231,10 @@ impl DiscoveryMetrics {
         self.last_push
             .set(i64::try_from(unix_seconds).unwrap_or(i64::MAX));
     }
+
+    pub(super) fn grpc_reflection(&self, result: &'static str) {
+        self.grpc_reflection
+            .get_or_create(&ResultLabel { result })
+            .inc();
+    }
 }

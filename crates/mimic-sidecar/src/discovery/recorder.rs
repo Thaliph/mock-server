@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use mimic_core::discovery::observed::Observation;
 use mimic_core::discovery::redact::Redactor;
@@ -15,13 +15,14 @@ use mimic_core::discovery::report::{
     Direction, Exchange, Limits, Outcome, Report, Sampled, Tunneled, Via,
 };
 use mimic_core::discovery::scope::{ScopeKey, authority_key};
-use mimic_core::grpc::record::first_message;
+use mimic_core::grpc::record::{first_message, is_protobuf_media};
 
 use super::Handoff;
 use super::capture::{Item, Part, Record, Tunnel};
 use super::decode;
 use super::metrics::DiscoveryMetrics;
 use super::redactions::{self, Counts};
+use super::reflection::{PortLookup, Reflection};
 
 /// Longest authority kept, as in the codec.
 const MAX_AUTHORITY: usize = 1024;
@@ -106,6 +107,7 @@ pub(super) struct Recorder {
     endpoint_limit_logged: BTreeSet<&'static str>,
     authority_limit_logged: bool,
     sample_bytes: usize,
+    reflection: Arc<OnceLock<Arc<Reflection>>>,
 }
 
 /// The scope of an outbound exchange (spec §6.1): its target authority, else the SNI, else the
@@ -279,6 +281,7 @@ impl Recorder {
         redactor: Redactor,
         metrics: DiscoveryMetrics,
         handoff: Arc<Handoff>,
+        reflection: Arc<OnceLock<Arc<Reflection>>>,
     ) -> Recorder {
         Recorder {
             report,
@@ -295,6 +298,7 @@ impl Recorder {
             endpoint_limit_logged: BTreeSet::new(),
             authority_limit_logged: false,
             sample_bytes: 0,
+            reflection,
         }
     }
 
@@ -367,6 +371,22 @@ impl Recorder {
         };
         let response_lines = lines(&record.response_head);
         let response_headers = header_pairs(&response_lines);
+        let mut grpc_schema = None;
+        if record.direction == Direction::Inbound
+            && record.h2
+            && !record.tls
+            && is_protobuf_media(&media(&response_headers))
+            && let Some(reflection) = self.reflection.get()
+        {
+            match reflection.lookup_or_start(record.dst) {
+                PortLookup::Pending => {
+                    self.metrics.exchange(direction, "reflection_pending");
+                    return;
+                }
+                PortLookup::Loaded(schema) => grpc_schema = Some(schema),
+                PortLookup::None => {}
+            }
+        }
         // `header_pairs` skips a first line, which trailers do not have.
         let mut trailer_lines = lines(&record.response_trailers);
         trailer_lines.insert(0, String::new());
@@ -402,7 +422,7 @@ impl Recorder {
             head_ms: record.head_ms,
             host: authority,
             grpc: media(&request.headers).starts_with("application/grpc"),
-            grpc_schema: None,
+            grpc_schema: grpc_schema.as_deref(),
             observation: Observation {
                 query: &request.query,
                 req_headers: &req,
@@ -780,6 +800,7 @@ mod tests {
             },
             Redactor::default(),
             metrics.clone(),
+            Arc::default(),
             Arc::default(),
         )
     }
