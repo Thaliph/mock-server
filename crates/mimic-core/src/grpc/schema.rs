@@ -58,7 +58,7 @@ struct Method {
 
 #[derive(Clone, PartialEq, Eq)]
 struct MessageType {
-    /// Declaration order.
+    /// Sorted by field number; first declaration kept on duplicates.
     fields: Vec<FieldDecl>,
 }
 
@@ -334,8 +334,12 @@ impl<'a> Build<'a> {
         let types = self
             .messages
             .iter()
-            .map(|fields| MessageType {
-                fields: fields.iter().map(|field| self.decl(field)).collect(),
+            .map(|fields| {
+                let mut decls: Vec<FieldDecl> =
+                    fields.iter().map(|field| self.decl(field)).collect();
+                decls.sort_by_key(|d| d.number);
+                decls.dedup_by_key(|d| d.number);
+                MessageType { fields: decls }
             })
             .collect();
         let mut methods = BTreeMap::new();
@@ -375,19 +379,21 @@ impl Walk<'_> {
                 return;
             }
             self.budget -= 1;
-            let Some(decl) = declared.fields.iter().find(|d| d.number == field.number) else {
+            let Ok(idx) = declared
+                .fields
+                .binary_search_by_key(&field.number, |d| d.number)
+            else {
                 continue;
             };
+            let decl = &declared.fields[idx];
             self.path.push(field.number);
-            match (decl.message, &field.value) {
-                (None, _) => self.entry(decl),
-                (Some(inner_id), Value::Message(inner)) => {
-                    self.entry(decl);
-                    if depth < MAX_DEPTH {
-                        self.message(inner, inner_id, depth + 1);
-                    }
-                }
-                (Some(_), _) => {}
+            // Always record the declared field name regardless of decoded value type so name-based
+            // redaction still fires when wire::classify falls back to Str/Bytes (§6.3, GRP-53).
+            self.entry(decl);
+            if let (Some(inner_id), Value::Message(inner)) = (decl.message, &field.value)
+                && depth < MAX_DEPTH
+            {
+                self.message(inner, inner_id, depth + 1);
             }
             self.path.pop();
         }

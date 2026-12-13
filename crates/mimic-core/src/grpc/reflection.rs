@@ -6,16 +6,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use super::frame::{FrameError, Parser, encode_frame};
+use super::frame::{HEADER, encode_frame};
+use super::schema::MAX_NAME_LEN;
 use super::wire::{Field, Message, Raw, Reader, Value, WireError};
 
 /// All answer bodies of one lookup, 5-byte frame headers included.
 pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Outbound request body bytes of one round.
+pub const MAX_ROUND_BYTES: usize = 64 * 1024;
 /// Distinct file names held.
 pub const MAX_FILES: usize = 256;
 /// `file_containing_symbol` requests.
 pub const MAX_SERVICES: usize = 64;
 pub const MAX_DEPENDENCY_ROUNDS: usize = 6;
+/// Maximum gRPC frames accepted in one answer body.
+const MAX_ANSWER_FRAMES: usize = 1024;
+/// Maximum entries decoded in a single `ListServiceResponse` or `FileDescriptorResponse`.
+const MAX_RESPONSE_ENTRIES: usize = 1024;
 /// Listed by a reflection server but never asked.
 pub const REFLECTION_SERVICES: [&str; 2] = [
     "grpc.reflection.v1.ServerReflection",
@@ -182,6 +189,9 @@ fn file_descriptors(payload: &[u8]) -> Result<Vec<Vec<u8>>, ReflectionError> {
     let mut reader = Reader::new(payload);
     while let Some((number, raw)) = reader.next()? {
         if number == 1 {
+            if files.len() == MAX_RESPONSE_ENTRIES {
+                return Err(ReflectionError::TooLarge);
+            }
             files.push(bytes(raw)?.to_vec());
         }
     }
@@ -195,6 +205,9 @@ fn services(payload: &[u8]) -> Result<Vec<String>, ReflectionError> {
     while let Some((number, raw)) = reader.next()? {
         if number != 1 {
             continue;
+        }
+        if names.len() == MAX_RESPONSE_ENTRIES {
+            return Err(ReflectionError::TooLarge);
         }
         let mut name = String::new();
         let mut service = Reader::new(bytes(raw)?);
@@ -221,19 +234,32 @@ fn check_error(payload: &[u8]) -> Result<(), ReflectionError> {
     Ok(())
 }
 
-/// The `name` (1) and the `dependency` list (3) of a `FileDescriptorProto`.
-fn file_head(file: &[u8]) -> Result<(&str, Vec<&str>), ReflectionError> {
+/// The `name` (1) of a `FileDescriptorProto`, checking UTF-8 on `name` (1) and `dependency` (3).
+fn file_head_name(file: &[u8]) -> Result<&str, ReflectionError> {
     let mut name = "";
-    let mut deps = Vec::new();
     let mut reader = Reader::new(file);
     while let Some((number, raw)) = reader.next()? {
         match number {
             1 => name = string(raw)?,
-            3 => deps.push(string(raw)?),
+            3 => {
+                string(raw)?;
+            }
             _ => {}
         }
     }
-    Ok((name, deps))
+    Ok(name)
+}
+
+/// Visits each `dependency` (3) of a `FileDescriptorProto` without allocating.
+fn visit_file_deps<'a>(file: &'a [u8], mut f: impl FnMut(&'a str)) {
+    let mut reader = Reader::new(file);
+    while let Ok(Some((number, raw))) = reader.next() {
+        if number == 3
+            && let Ok(dep) = string(raw)
+        {
+            f(dep);
+        }
+    }
 }
 
 /// The requests of one round, one §6.2 frame each.
@@ -399,6 +425,9 @@ impl Lookup {
             else {
                 return self.finish(Err(LookupResult::TooLarge));
             };
+            if body.len().saturating_add(frame.len()) > MAX_ROUND_BYTES {
+                return self.finish(Err(LookupResult::TooLarge));
+            }
             body.extend(frame);
         }
         self.round = Some(Round {
@@ -423,23 +452,38 @@ impl Lookup {
         if answer.http_status != 200 || answer.grpc_status != Some("0") {
             return Err(LookupResult::Unavailable);
         }
-        let responses = responses(answer.body)?;
-        let mut services = Vec::new();
-        let mut files = Vec::new();
-        for response in responses {
+        validate_frames(answer.body)?;
+        let mut services = BTreeSet::new();
+        visit_frames(answer.body, |payload| {
+            let response = match Response::decode(payload) {
+                Ok(response) => response,
+                Err(ReflectionError::TooLarge) => return Err(LookupResult::TooLarge),
+                Err(ReflectionError::Malformed) => return Err(LookupResult::Invalid),
+            };
             match response {
-                Response::Services(names) if self.stage == Stage::List => services.extend(names),
-                Response::Files(more) => files.extend(more),
+                Response::Services(names) if self.stage == Stage::List => {
+                    for name in names {
+                        if REFLECTION_SERVICES.contains(&name.as_str()) {
+                            continue;
+                        }
+                        if services.len() < MAX_SERVICES {
+                            services.insert(name);
+                        } else if let Some(last) = services.last()
+                            && name < *last
+                            && !services.contains(&name)
+                        {
+                            services.pop_last();
+                            services.insert(name);
+                        }
+                    }
+                }
+                Response::Files(more) => self.keep(more)?,
                 _ => {}
             }
-        }
-        self.keep(files)?;
+            Ok(())
+        })?;
         match self.stage {
             Stage::List => {
-                services.sort_unstable();
-                services.dedup();
-                services.retain(|name| !REFLECTION_SERVICES.contains(&name.as_str()));
-                services.truncate(MAX_SERVICES);
                 let requests: Vec<Request<'_>> = services
                     .iter()
                     .map(|name| Request::FileContainingSymbol(name))
@@ -457,40 +501,51 @@ impl Lookup {
     /// Holds the files not held yet; a name already held keeps its first copy. Every head is
     /// read before one file is held.
     fn keep(&mut self, files: Vec<Vec<u8>>) -> Result<(), LookupResult> {
-        let mut heads = Vec::with_capacity(files.len());
         for file in &files {
-            let (name, _) = file_head(file).map_err(|_| LookupResult::Invalid)?;
-            heads.push(name.to_string());
+            file_head_name(file).map_err(|_| LookupResult::Invalid)?;
         }
-        for (name, file) in heads.into_iter().zip(files) {
-            if self.files.contains_key(&name) {
+        for file in files {
+            let name = file_head_name(&file).map_err(|_| LookupResult::Invalid)?;
+            if self.files.contains_key(name) {
                 continue;
             }
             if self.files.len() == MAX_FILES {
                 return Err(LookupResult::TooLarge);
             }
-            self.files.insert(name, file);
+            self.files.insert(name.to_string(), file);
         }
         Ok(())
     }
 
     /// Plans dependency round `n`: the imports of the held files that are neither held nor
-    /// asked, in byte order.
+    /// asked, in byte order, bounded by `MAX_FILES` and `MAX_NAME_LEN`.
     fn imports(&mut self, n: usize) {
+        let cap = MAX_FILES.saturating_sub(self.asked.len());
+        self.stage = Stage::Imports(n);
+        if cap == 0 {
+            return self.plan(&[]);
+        }
         let mut missing = BTreeSet::new();
         for file in self.files.values() {
-            // Every held file read its head when it was kept.
-            let Ok((_, deps)) = file_head(file) else {
-                continue;
-            };
-            for dep in deps {
-                if !self.files.contains_key(dep) && !self.asked.contains(dep) {
+            visit_file_deps(file, |dep| {
+                if dep.len() > MAX_NAME_LEN
+                    || self.files.contains_key(dep)
+                    || self.asked.contains(dep)
+                {
+                    return;
+                }
+                if missing.len() < cap {
+                    missing.insert(dep.to_string());
+                } else if let Some(last) = missing.last()
+                    && dep < last.as_str()
+                    && !missing.contains(dep)
+                {
+                    missing.pop_last();
                     missing.insert(dep.to_string());
                 }
-            }
+            });
         }
         self.asked.extend(missing.iter().cloned());
-        self.stage = Stage::Imports(n);
         let requests: Vec<Request<'_>> = missing
             .iter()
             .map(|name| Request::FileByFilename(name))
@@ -499,25 +554,45 @@ impl Lookup {
     }
 }
 
-/// The responses of an answer body: frames of at most the budget, plain, none cut.
-fn responses(body: &[u8]) -> Result<Vec<Response>, LookupResult> {
-    let mut parser = Parser::with_max(MAX_RESPONSE_BYTES);
-    let pushed = parser.push(body);
-    if pushed.frames.iter().any(|frame| frame.compressed) {
-        return Err(LookupResult::Invalid);
-    }
-    match parser.finish() {
-        Ok(()) => {}
-        Err(FrameError::Oversize(_)) => return Err(LookupResult::TooLarge),
-        Err(_) => return Err(LookupResult::Invalid),
-    }
-    let mut responses = Vec::with_capacity(pushed.frames.len());
-    for frame in &pushed.frames {
-        match Response::decode(&frame.payload) {
-            Ok(response) => responses.push(response),
-            Err(ReflectionError::TooLarge) => return Err(LookupResult::TooLarge),
-            Err(ReflectionError::Malformed) => return Err(LookupResult::Invalid),
+/// Validates all frame headers and bounds without copying payloads.
+fn validate_frames(mut body: &[u8]) -> Result<(), LookupResult> {
+    let mut count = 0usize;
+    while !body.is_empty() {
+        if body.len() < HEADER {
+            return Err(LookupResult::Invalid);
         }
+        let flag = body[0];
+        let len = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
+        if flag != 0 {
+            return Err(LookupResult::Invalid);
+        }
+        if len > MAX_RESPONSE_BYTES {
+            return Err(LookupResult::TooLarge);
+        }
+        count += 1;
+        if count > MAX_ANSWER_FRAMES {
+            return Err(LookupResult::TooLarge);
+        }
+        let rest = &body[HEADER..];
+        if rest.len() < len {
+            return Err(LookupResult::Invalid);
+        }
+        body = &rest[len..];
     }
-    Ok(responses)
+    Ok(())
+}
+
+/// Calls `f` on each frame payload in `body` (must have passed `validate_frames`).
+fn visit_frames<'a>(
+    mut body: &'a [u8],
+    mut f: impl FnMut(&'a [u8]) -> Result<(), LookupResult>,
+) -> Result<(), LookupResult> {
+    while body.len() >= HEADER {
+        let (header, rest) = body.split_at(HEADER);
+        let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+        let (payload, tail) = rest.split_at(len);
+        f(payload)?;
+        body = tail;
+    }
+    Ok(())
 }
