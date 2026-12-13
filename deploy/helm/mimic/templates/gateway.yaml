@@ -69,6 +69,9 @@ metadata:
   labels:
     {{- include "mimic.labels" . | nindent 4 }}
 rules:
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gateways/status]
+    verbs: [patch]
   - apiGroups: [apps]
     resources: [deployments]
     verbs: [get, create, patch, delete]

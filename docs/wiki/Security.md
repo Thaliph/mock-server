@@ -61,8 +61,8 @@ Controller (ClusterRole / Role):
 | `httproutes`, `gateway.networking.k8s.io` (when `mesh.enabled`) | `get`, `list`, `watch` |
 | `httproutes/status`, `gateway.networking.k8s.io` (when `mesh.enabled`) | `patch` (JSON merge patch, field manager `mimic-mesh`) |
 | `gateways`, `gatewayclasses`, `gateway.networking.k8s.io`, cluster-wide (when `gateway.enabled`) | `get`, `list`, `watch` |
-| `gateways/status`, `gatewayclasses/status`, cluster-wide (when `gateway.enabled`) | `patch` (the Gateway status by server-side apply, field manager `mimic-gateway`) |
-| `deployments`, `services`, `poddisruptionbudgets`, only in the namespaces of `gateway.namespaces` (when `gateway.enabled`) | `get`, `create`, `patch`, `delete` (see [Gateway](#gateway)) |
+| `gatewayclasses/status`, cluster-wide (when `gateway.enabled`) | `patch` |
+| `gateways/status`, `deployments`, `services`, `poddisruptionbudgets`, only in the namespaces of `gateway.namespaces` (when `gateway.enabled`) | `patch` on `gateways/status` (server-side apply, field manager `mimic-gateway`); `get`, `create`, `patch`, `delete` on the objects (see [Gateway](#gateway)) |
 | Secrets, only `<release>-webhook-tls` and `<release>-tls-ca` in its namespace | `get`, `update` |
 
 No access to pods, ReplicaSets or other Secrets, no `create`, `update` or `delete` on any Gateway API object and nothing on `customresourcedefinitions`. Without `gateway.enabled` there is no write on Deployments and nothing on `gateways` or `gatewayclasses`. RBAC cannot narrow the `httproutes/status` patch to mimic's entries: the controller changes only `status.parents[]` entries of `controllerName: mimic.platform.io/mesh`, but a compromised controller could rewrite the status (never the `spec`) of any route. The mesh view a sidecar fetches holds the Services of its own namespace and the destinations its `MimicConfig` declares in a namespace that consents with a `ReferenceGrant`; a pod reads its own deployment's view only, and no Secret, label or annotation reaches a view. Whoever can `exec`/`get` the two Secrets
@@ -145,9 +145,8 @@ The [gateway](Gateway) is off by default (`gateway.enabled`). With `false` the c
 
 **RBAC.** The controller gets two kinds of rules:
 
-- cluster-wide: `get`, `list`, `watch` on `gateways` and `gatewayclasses`, and `patch` on `gateways/status` and
-  `gatewayclasses/status`;
-- namespaced: `get`, `create`, `patch`, `delete` on `deployments`, `services` and `poddisruptionbudgets`, through a
+- cluster-wide: `get`, `list`, `watch` on `gateways` and `gatewayclasses`, and `patch` on `gatewayclasses/status`;
+- namespaced: `patch` on `gateways/status` and `get`, `create`, `patch`, `delete` on `deployments`, `services` and `poddisruptionbudgets`, through a
   ClusterRole `<release>-gateway`. One RoleBinding in each namespace of `gateway.namespaces` binds it, and nothing
   else binds it (no ClusterRoleBinding).
 
@@ -200,7 +199,7 @@ real Gateway. A stolen controller token can still do these things in the listed 
 - create gateway objects of the fixed shape;
 - scale a gateway Deployment to `gateway.maxReplicas`;
 - change the ports of a gateway, or delete the gateway objects (a denial of service of the gateways);
-- write the status of any Gateway or GatewayClass.
+- write the status of any GatewayClass, and the status of any Gateway in the listed namespaces.
 
 It cannot run another image or command, mount a volume, use the host or add a capability. It cannot add a pod
 label or an annotation, pin the pods to nodes, or change their DNS. It cannot take over or delete an object without

@@ -1276,8 +1276,8 @@ controller_rules "$tmp/gw-on.yaml" > "$tmp/gw-ctrl-on.txt"
 [[ $(comm -13 "$tmp/gw-ctrl-off.txt" "$tmp/gw-ctrl-on.txt") == $'gateway.networking.k8s.io|gatewayclasses,gateways|get,list,watch|\ngateway.networking.k8s.io|gatewayclasses/status|patch|' ]] \
   || fail "gw_21: gateway.enabled=true did not add exactly the gatewayclasses/gateways read and gatewayclasses/status patch rules to ClusterRole/mimic-controller"
 gw_role_rules=$(yq -o=json -I0 'select(.kind == "ClusterRole" and .metadata.name == "mimic-gateway") | .rules[]' "$tmp/gw-on.yaml" \
-  | jq -r '[.apiGroups, .resources, .verbs, .resourceNames | (. // []) | sort | join(",")] | join("|")' | sort)
-[[ $gw_role_rules == $'|services|create,delete,get,patch|\napps|deployments|create,delete,get,patch|\ngateway.networking.k8s.io|gateways/status|patch|\npolicy|poddisruptionbudgets|create,delete,get,patch|' ]] \
+  | jq -r '[.apiGroups, .resources, .verbs, .resourceNames | (. // []) | sort | join(",")] | join("|")' | LC_ALL=C sort)
+[[ $gw_role_rules == $'apps|deployments|create,delete,get,patch|\ngateway.networking.k8s.io|gateways/status|patch|\npolicy|poddisruptionbudgets|create,delete,get,patch|\n|services|create,delete,get,patch|' ]] \
   || fail "gw_21: ClusterRole/mimic-gateway rules differ from gateways/status patch + deployments/services/poddisruptionbudgets"
 [[ $(yq -r 'select(.kind == "ClusterRole" and (.rules[]?.resources[]? == "gateways/status")) | .metadata.name' "$tmp/gw-on.yaml" | sort -u) == "mimic-gateway" ]] \
   || fail "gw_21: gateways/status must appear only in ClusterRole/mimic-gateway"
