@@ -147,12 +147,28 @@ fn gw_16_each_variable_is_checked() {
         ),
         ("MIMIC_GATEWAY_RESOURCES", r#"{"requests":{"memory":""}}"#),
         ("MIMIC_GATEWAY_RESOURCES", r#"{"claims":[{"name":"a"}]}"#),
+        (
+            "MIMIC_GATEWAY_RESOURCES",
+            r#"{"limits":{"memory":"192Mi"},"claims":[{"name":"gpu"}]}"#,
+        ),
+        (
+            "MIMIC_GATEWAY_RESOURCES",
+            r#"{"limits":{"memory":"192Mi"},"cpu":"1"}"#,
+        ),
         // The memory budget needs a limit.
         (
             "MIMIC_GATEWAY_RESOURCES",
             r#"{"requests":{"memory":"128Mi"}}"#,
         ),
         ("MIMIC_GATEWAY_RESOURCES", r#"{"limits":{"cpu":"1"}}"#),
+        (
+            "MIMIC_GATEWAY_RESOURCES",
+            r#"{"limits":{"memory":"192Mi"},"claims":[{"name":"gpu"}]}"#,
+        ),
+        (
+            "MIMIC_GATEWAY_RESOURCES",
+            r#"{"limits":{"memory":"192Mi"},"cpu":"1"}"#,
+        ),
         ("MIMIC_GATEWAY_MAX_CONNECTIONS", "0"),
         ("MIMIC_GATEWAY_MAX_CONNECTIONS", "1000001"),
         ("MIMIC_GATEWAY_MAX_CONNECTIONS", "2000"),
@@ -187,6 +203,14 @@ fn gw_16_the_other_variables_are_checked_while_the_gateway_is_off() {
         ("MIMIC_GATEWAY_MAX_REPLICAS", "0"),
         ("MIMIC_GATEWAY_RESOURCES", "[]"),
         ("MIMIC_GATEWAY_RESOURCES", r#"{"limits":{"cpu":"1"}}"#),
+        (
+            "MIMIC_GATEWAY_RESOURCES",
+            r#"{"limits":{"memory":"192Mi"},"claims":[{"name":"gpu"}]}"#,
+        ),
+        (
+            "MIMIC_GATEWAY_RESOURCES",
+            r#"{"limits":{"memory":"192Mi"},"cpu":"1"}"#,
+        ),
         ("MIMIC_GATEWAY_MAX_CONNECTIONS", "0"),
         ("MIMIC_GATEWAY_MAX_CONNECTIONS", "2000"),
     ] {
