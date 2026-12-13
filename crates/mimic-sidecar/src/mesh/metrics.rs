@@ -1039,4 +1039,33 @@ mod tests {
             "no series may be created untracked and leak past final eviction"
         );
     }
+
+    #[test]
+    fn msh_54_rwlock_fast_path_reads_existing_series_without_upgrading() {
+        let metrics = Arc::new(MeshMetrics::new(10));
+        let backend = "shop/cart-shadow:80";
+        let call = Call {
+            service: "shop/cart",
+            route: "shop/r",
+            backend,
+            status_class: "2xx",
+            reason: None,
+        };
+        metrics.backend_seen("shop/cart-shadow", backend);
+        metrics.request(&call, Duration::ZERO);
+        metrics.mirrored(backend, "sent");
+
+        // Hold a shared read guard across concurrent `request` and `mirrored` calls: if either
+        // upgraded to a write lock on the steady-state fast path, the spawned call would block.
+        let _read = metrics.series.read().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader_metrics = metrics.clone();
+        std::thread::spawn(move || {
+            reader_metrics.mirrored(backend, "sent");
+            reader_metrics.request(&call, Duration::ZERO);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_millis(500))
+            .expect("steady-state track_with and request must take read lock only");
+    }
 }

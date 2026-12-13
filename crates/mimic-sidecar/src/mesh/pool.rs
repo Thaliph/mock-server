@@ -1303,4 +1303,30 @@ mod tests {
             "sweep drops the empty H2 pool once the pending checkout ends"
         );
     }
+
+    #[tokio::test]
+    async fn msh_50_unsent_returns_the_request_with_its_parts() {
+        let (addr, _accepted) = pod(false).await;
+        let pools = Pools::new(Duration::from_secs(60), super::Redirect::default());
+        pools.poison_next();
+        let limit = Arc::new(AtomicU32::new(1024));
+        let mut lease = pools
+            .checkout(addr, Protocol::Http1, None, None, (TIMEOUT, &limit))
+            .await
+            .unwrap();
+        let req = hyper::Request::builder()
+            .method(hyper::Method::POST)
+            .uri("/cart/items")
+            .header("x-test", "one")
+            .body(super::Attempt::bodiless())
+            .unwrap();
+        match lease.send(req).await {
+            super::Sent::Unsent(returned) => {
+                assert_eq!(returned.method(), hyper::Method::POST);
+                assert_eq!(returned.uri(), "/cart/items");
+                assert_eq!(returned.headers().get("x-test").unwrap(), "one");
+            }
+            _ => panic!("expected Sent::Unsent(Request)"),
+        }
+    }
 }

@@ -1914,4 +1914,114 @@ mod tests {
             "REFUSED does not write Reason::InvalidRequest"
         );
     }
+
+    #[tokio::test]
+    async fn rte_84_a_deferred_bodiless_copy_only_spawns_when_gate_drops_before_deadline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_task = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepted_task.fetch_add(1, Ordering::AcqRel);
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await;
+            }
+        });
+        let json = format!(
+            r#"{{"cluster":"local","format":1,"generations":{{}},"mesh":true,"mode":"none","services":{{"shop/cart-shadow":{{"endpoints":{{"80":[{{"ip":"{}","port":{},"ready":true}}]}},"generations":{{}},"ips":[],"policy":{{"circuitBreaker":{{"maxConnections":1024,"maxRequests":1024}},"faults":[],"loadBalancer":{{"slowStartSeconds":0}},"outlierDetection":{{"baseEjectionSeconds":30,"consecutive5xx":0,"consecutiveFailures":5,"maxEjectionPercent":50}},"retries":3,"retryBudget":{{"minPerSecond":10,"percent":20,"windowSeconds":10}}}},"ports":{{"80":{{"targetPort":8080}}}}}}}}}}"#,
+            addr.ip(),
+            addr.port()
+        );
+        let view = mimic_core::mesh::view::View::from_json(&json, &Default::default()).unwrap();
+        let mesh = MeshState::default();
+        let router = mesh.router();
+        router.apply(&view);
+        let backend = router.backend("shop/cart-shadow", 80).unwrap();
+        let req = hyper::Request::get("/x").body(()).unwrap();
+        let (parts, _) = req.into_parts();
+
+        // 1) Before deadline and not stopping: nothing spawns while gate lives; spawns on drop.
+        let sent = Arc::new(AtomicBool::new(false));
+        let (_, slot) = router.mirror_decide_one(
+            "shop/cart-shadow:80",
+            mimic_core::mesh::mirror::Body::None,
+            0,
+        );
+        let copy = super::Copy {
+            mesh: mesh.clone(),
+            backend: backend.clone(),
+            protocol: super::Protocol::Http1,
+            origin: None,
+            head: super::CopyHead::of(&parts, &parts.headers),
+            body: None,
+            go: None,
+            sent: sent.clone(),
+            deadline: Instant::now() + Duration::from_secs(5),
+            _slot: slot.unwrap(),
+        };
+        let gate = MirrorGate {
+            mesh: mesh.clone(),
+            open: None,
+            sent: sent.clone(),
+            bodiless: true,
+            deferred: vec![copy],
+            body: None,
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        tokio::task::yield_now().await;
+        assert_eq!(mesh.armed_timers_for_test(), 0);
+        assert_eq!(accepted.load(Ordering::Acquire), 0);
+        assert!(!sent.load(Ordering::SeqCst));
+        drop(gate);
+        assert!(sent.load(Ordering::SeqCst));
+        while accepted.load(Ordering::Acquire) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // 2) Past deadline and not stopping: no spawn on drop; counted as error.
+        let sent = Arc::new(AtomicBool::new(false));
+        let (_, slot) = router.mirror_decide_one(
+            "shop/cart-shadow:80",
+            mimic_core::mesh::mirror::Body::None,
+            0,
+        );
+        let past = Instant::now() - Duration::from_millis(1);
+        let copy = super::Copy {
+            mesh: mesh.clone(),
+            backend,
+            protocol: super::Protocol::Http1,
+            origin: None,
+            head: super::CopyHead::of(&parts, &parts.headers),
+            body: None,
+            go: None,
+            sent: sent.clone(),
+            deadline: past,
+            _slot: slot.unwrap(),
+        };
+        let gate = MirrorGate {
+            mesh: mesh.clone(),
+            open: None,
+            sent: sent.clone(),
+            bodiless: true,
+            deferred: vec![copy],
+            body: None,
+            deadline: past,
+        };
+        drop(gate);
+        tokio::task::yield_now().await;
+        assert!(!sent.load(Ordering::SeqCst));
+        assert_eq!(accepted.load(Ordering::Acquire), 1);
+
+        let mut reg = prometheus_client::registry::Registry::default();
+        router.metrics.register(&mut reg);
+        let mut out = String::new();
+        prometheus_client::encoding::text::encode(&mut out, &reg).unwrap();
+        assert!(
+            out.contains(r#"mesh_mirrored_total{backend="shop/cart-shadow:80",result="error"} 1"#)
+        );
+    }
 }
