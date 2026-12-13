@@ -201,9 +201,9 @@ gateway:
   serviceType: ClusterIP
   # Highest mimic.platform.io/replicas a Gateway can ask for (1 to 100).
   maxReplicas: 10
-  # Connections that one gateway pod serves at once (1 to 1000000). The memory budget: maxConnections x 96 KiB
-  # + 32 MiB must fit resources.limits.memory, else the chart fails (1706 fit the default 192Mi).
-  maxConnections: 1024
+  # Connections that one gateway pod serves at once (1 to 1000000). The memory budget: maxConnections x 384 KiB
+  # + 32 MiB must fit resources.limits.memory, else the chart fails (597 fit the default 256Mi).
+  maxConnections: 512
   # Annotation keys that a mutating webhook of the platform adds to the gateway objects (for example
   # cloud.google.com/neg). The admission policy admits them; the controller never writes them.
   admittedAnnotations: []
@@ -211,7 +211,7 @@ gateway:
   # 128Mi, 1Gi): the API server stores them so, and the admission policy compares them as written here.
   resources:
     requests: {cpu: 100m, memory: 128Mi}
-    limits: {memory: 192Mi}
+    limits: {memory: 256Mi}
 
 metrics:
   # Prometheus Operator ServiceMonitor for the controller.
@@ -269,9 +269,9 @@ monitoring:
     enabled: false
     image:
       repository: docker.io/grafana/grafana
-      tag: 13.3.1-distroless
+      tag: 13.3.2-distroless
       # Pinned in images/Dockerfile (stage grafana); scripts/check-pins.sh keeps the two equal.
-      digest: sha256:54e297ac67e2b72572f926892f4e06074dc4f79f2a56ed9a9ca9a88a46f28733
+      digest: sha256:d9425e704fa9dff189966b827fbc9b63befc5b443999c7b82193f1b1a73c74f7
     # The dashboard sidecar: it writes the dashboard files and never calls Grafana (no credential).
     sidecarImage:
       repository: quay.io/kiwigrid/k8s-sidecar

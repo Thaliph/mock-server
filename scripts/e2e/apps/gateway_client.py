@@ -3,9 +3,10 @@
 Standard library only. Prints one JSON line with sorted keys; wrong arguments exit 2. Nothing reads more than
 64 KiB per connection.
 
-  burst <host> <port> <n>         n connections at once, one request each -> {"<status> <x-mimic-error or ->": count}
-  half <host> <port>              half a head, then wait -> {"closed": seconds} or {"open": 30.0}
-  hold <ip> <port> <n> <seconds>  n held 63 KiB heads, then one more connection, then keep the n open
+  burst <host> <port> <n>             n connections at once, one request each -> {"<status> <x-mimic-error or ->": count}
+  half <host> <port>                  half a head, then wait -> {"closed": seconds} or {"open": 30.0}
+  hold <ip> <port> <n> <seconds>      n held 63 KiB heads, then one more connection, then keep the n open
+  pipeline <ip> <port> <n> <seconds>  n pipelined unread HTTP/1 connections until stalled, then one more connection, then keep open
 """
 
 import json
@@ -220,6 +221,97 @@ def hold(ip, port, n, seconds):
     }
 
 
+def open_pipelined(ip, port):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    sock.settimeout(5)
+    sock.connect((ip, port))
+    sock.setblocking(False)
+    return sock
+
+
+def pipeline(ip, port, n, seconds):
+    chunk = b"GET / HTTP/1.1\r\nhost: x\r\n\r\n" * 512
+    start = time.monotonic()
+    socks = []
+    for _ in range(n):
+        socks.append(open_pipelined(ip, port))
+        if time.monotonic() - start > 8:
+            print("open_s over 8 s", file=sys.stderr)
+            sys.exit(1)
+    offsets = [0] * n
+    pump_deadline = start + 12
+    while time.monotonic() < pump_deadline:
+        wrote_any = False
+        for i, sock in enumerate(socks):
+            for _ in range(4):
+                try:
+                    sent = sock.send(chunk[offsets[i]:])
+                    if sent > 0:
+                        offsets[i] = (offsets[i] + sent) % len(chunk)
+                        wrote_any = True
+                    else:
+                        break
+                except BlockingIOError:
+                    break
+        if not wrote_any:
+            time.sleep(0.05)
+            # Confirm one extra round stays blocked so kernel queues settled.
+            still_blocked = True
+            for i, sock in enumerate(socks):
+                try:
+                    sent = sock.send(chunk[offsets[i]:])
+                    if sent > 0:
+                        offsets[i] = (offsets[i] + sent) % len(chunk)
+                        still_blocked = False
+                        break
+                except BlockingIOError:
+                    pass
+            if still_blocked:
+                break
+    open_s = time.monotonic() - start
+
+    extra = socket.create_connection((ip, port), timeout=5)
+    cap_bytes, cap_closed_s = 0, -1.0
+    extra_start = time.monotonic()
+    try:
+        extra.sendall(b"GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n")
+        while cap_bytes < READ_CAP:
+            left = extra_start + 2 - time.monotonic()
+            if left <= 0:
+                break
+            extra.settimeout(left)
+            chunk_in = extra.recv(READ_CAP - cap_bytes)
+            if not chunk_in:
+                cap_closed_s = time.monotonic() - extra_start
+                break
+            cap_bytes += len(chunk_in)
+    except socket.timeout:
+        pass
+    except OSError:
+        cap_closed_s = time.monotonic() - extra_start
+    finally:
+        extra.close()
+
+    readyz_bad = 0
+    held_start = time.monotonic()
+    while time.monotonic() - held_start < seconds:
+        if not readyz(ip):
+            readyz_bad += 1
+        time.sleep(0.5)
+    held_s = time.monotonic() - held_start
+    for sock in socks:
+        sock.close()
+    return {
+        "cap_bytes": cap_bytes,
+        "cap_closed_s": round(cap_closed_s, 2),
+        "held_s": round(held_s, 1),
+        "open_s": round(open_s, 2),
+        "opened": n,
+        "readyz_bad": readyz_bad,
+    }
+
+
 def main(args):
     if len(args) == 4 and args[0] == "burst":
         result = burst(args[1], bounded(args[2], 1, 65535), bounded(args[3], 1, 1100))
@@ -227,6 +319,8 @@ def main(args):
         result = half(args[1], bounded(args[2], 1, 65535))
     elif len(args) == 5 and args[0] == "hold":
         result = hold(args[1], bounded(args[2], 1, 65535), bounded(args[3], 1, 1100), bounded(args[4], 1, 60))
+    elif len(args) == 5 and args[0] == "pipeline":
+        result = pipeline(args[1], bounded(args[2], 1, 65535), bounded(args[3], 1, 1100), bounded(args[4], 1, 60))
     else:
         usage()
     print(json.dumps(result, sort_keys=True))

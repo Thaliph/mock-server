@@ -33,8 +33,8 @@
 {{- fail (printf "gateway.maxConnections %v must be a whole number from 1 to 1000000" $maxRaw) }}
 {{- end }}
 {{- $memoryBytes := include "mimic.memoryBytes" (dict "name" "gateway.resources.limits.memory" "value" $memory) | int64 }}
-{{- if gt (add (mul $maxConnections 98304) 33554432) $memoryBytes }}
-{{- fail (printf "gateway.maxConnections %d x 96 KiB + 32 MiB is more than gateway.resources.limits.memory %v: lower the cap or raise the limit (spec §7.10)" $maxConnections $memory) }}
+{{- if gt (add (mul $maxConnections 393216) 33554432) $memoryBytes }}
+{{- fail (printf "gateway.maxConnections %d x 384 KiB + 32 MiB is more than gateway.resources.limits.memory %v: lower the cap or raise the limit (spec §7.10)" $maxConnections $memory) }}
 {{- end }}
 {{- $admittedKeys := list }}
 {{- range .Values.gateway.admittedAnnotations }}

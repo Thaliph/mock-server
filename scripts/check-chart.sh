@@ -559,7 +559,7 @@ gdep=$(yq 'select(.kind == "Deployment" and .metadata.name == "mimic-grafana")' 
 [[ $(yq -r '.spec.template.spec.automountServiceAccountToken' <<<"$gdep") == false ]] || fail "mon_19: the token is automounted"
 gctr=$(yq '.spec.template.spec.containers[] | select(.name == "grafana")' <<<"$gdep")
 dctr=$(yq '.spec.template.spec.containers[] | select(.name == "dashboards")' <<<"$gdep")
-[[ $(yq -r '.image' <<<"$gctr") == docker.io/grafana/grafana:13.3.1-distroless@sha256:* ]] || fail "mon_19: the grafana image is not the pinned one"
+[[ $(yq -r '.image' <<<"$gctr") == docker.io/grafana/grafana:13.3.2-distroless@sha256:* ]] || fail "mon_19: the grafana image is not the pinned one"
 [[ $(yq -r '.image' <<<"$dctr") == quay.io/kiwigrid/k8s-sidecar:2.14.3@sha256:* ]] || fail "mon_19: the sidecar image is not the pinned one"
 tmpvol=$(yq -r '.volumeMounts[] | select(.mountPath == "/tmp") | .name' <<<"$gctr")
 [[ -n $tmpvol && $(yq -r ".spec.template.spec.volumes[] | select(.name == \"$tmpvol\") | .emptyDir.medium" <<<"$gdep") == Memory ]] \
@@ -1291,8 +1291,8 @@ gw_role_rules=$(yq -o=json -I0 'select(.kind == "ClusterRole" and .metadata.name
   || fail "gw_21: the policy is not failurePolicy Fail with the controller's account and three resources on three operations"
 [[ $(yq -r 'select(.kind == "ValidatingAdmissionPolicyBinding" and .metadata.name == "mimic-gateway") | .spec.policyName + " " + (.spec.validationActions | join(","))' "$tmp/gw-on.yaml") == "mimic-gateway Deny" ]] \
   || fail "gw_21: the policy binding is not mimic-gateway with [Deny]"
-for want in "ghcr.io/thaliph/mimic@$digest" "['edge', 'shop']" "'ClusterIP'" "<= 10" '{"limits":{"memory":"192Mi"},"requests":{"cpu":"100m","memory":"128Mi"}}' \
-  "e.name == 'MIMIC_MAX_CONNECTIONS' && has(e.value) && e.value == '1024'"; do
+for want in "ghcr.io/thaliph/mimic@$digest" "['edge', 'shop']" "'ClusterIP'" "<= 10" '{"limits":{"memory":"256Mi"},"requests":{"cpu":"100m","memory":"128Mi"}}' \
+  "e.name == 'MIMIC_MAX_CONNECTIONS' && has(e.value) && e.value == '512'"; do
   grep -qF -- "$want" <<<"$(gw_policy "$tmp/gw-on.yaml")" || fail "gw_21: the policy does not hold $want"
 done
 # #575: exact label sets, the annotation rule and the key allowlists, each a rule of its own (spec 7.10).
@@ -1335,15 +1335,15 @@ gw_on --set 'gateway.admittedAnnotations={cloud.google.com/neg}' > "$tmp/gw-anno
 [[ $(gw_env MIMIC_GATEWAY_NAMESPACES "$tmp/gw-on.yaml") == edge,shop ]] || fail "gw_21: MIMIC_GATEWAY_NAMESPACES is not edge,shop"
 [[ $(gw_env MIMIC_GATEWAY_SERVICE_TYPE "$tmp/gw-on.yaml") == ClusterIP ]] || fail "gw_21: MIMIC_GATEWAY_SERVICE_TYPE is not ClusterIP"
 [[ $(gw_env MIMIC_GATEWAY_MAX_REPLICAS "$tmp/gw-on.yaml") == 10 ]] || fail "gw_21: MIMIC_GATEWAY_MAX_REPLICAS is not 10"
-[[ $(gw_env MIMIC_GATEWAY_RESOURCES "$tmp/gw-on.yaml") == '{"limits":{"memory":"192Mi"},"requests":{"cpu":"100m","memory":"128Mi"}}' ]] \
+[[ $(gw_env MIMIC_GATEWAY_RESOURCES "$tmp/gw-on.yaml") == '{"limits":{"memory":"256Mi"},"requests":{"cpu":"100m","memory":"128Mi"}}' ]] \
   || fail "gw_21: MIMIC_GATEWAY_RESOURCES is not the resources as JSON"
-[[ $(gw_env MIMIC_GATEWAY_MAX_CONNECTIONS "$tmp/gw-on.yaml") == 1024 ]] || fail "gw_21: MIMIC_GATEWAY_MAX_CONNECTIONS is not 1024"
-gw_on --set gateway.serviceType=LoadBalancer --set gateway.maxReplicas=3 --set gateway.resources.limits.memory=256Mi \
+[[ $(gw_env MIMIC_GATEWAY_MAX_CONNECTIONS "$tmp/gw-on.yaml") == 512 ]] || fail "gw_21: MIMIC_GATEWAY_MAX_CONNECTIONS is not 512"
+gw_on --set gateway.serviceType=LoadBalancer --set gateway.maxReplicas=3 --set gateway.resources.limits.memory=1Gi \
   --set gateway.maxConnections=2000 > "$tmp/gw-vals.yaml"
 [[ $(gw_env MIMIC_GATEWAY_SERVICE_TYPE "$tmp/gw-vals.yaml") == LoadBalancer && $(gw_env MIMIC_GATEWAY_MAX_REPLICAS "$tmp/gw-vals.yaml") == 3 \
-  && $(gw_env MIMIC_GATEWAY_RESOURCES "$tmp/gw-vals.yaml") == *'"memory":"256Mi"'* && $(gw_env MIMIC_GATEWAY_MAX_CONNECTIONS "$tmp/gw-vals.yaml") == 2000 ]] \
+  && $(gw_env MIMIC_GATEWAY_RESOURCES "$tmp/gw-vals.yaml") == *'"memory":"1Gi"'* && $(gw_env MIMIC_GATEWAY_MAX_CONNECTIONS "$tmp/gw-vals.yaml") == 2000 ]] \
   || fail "gw_21: the controller variables do not follow the gateway values"
-for want in "'LoadBalancer'" "<= 3" "256Mi" "e.value == '2000'"; do
+for want in "'LoadBalancer'" "<= 3" "1Gi" "e.value == '2000'"; do
   grep -qF -- "$want" <<<"$(gw_policy "$tmp/gw-vals.yaml")" || fail "gw_21: the policy does not follow the gateway values ($want)"
 done
 gw_holds "$tmp/gw-vals.yaml" "service: spec keys" "variables.spec.all(k, k in ['type', 'selector', 'ports', 'sessionAffinity', 'internalTrafficPolicy', 'externalTrafficPolicy', 'allocateLoadBalancerNodePorts', 'clusterIP', 'clusterIPs', 'ipFamilies', 'ipFamilyPolicy'])"
@@ -1365,17 +1365,18 @@ gw_refuse "Gateway API CRDs" render --set gateway.enabled=true --set image.diges
 gw_refuse "gateway.serviceType" gw_on --set gateway.serviceType=ExternalName
 gw_refuse "gateway.serviceType" gw_on --set gateway.serviceType=clusterip
 gw_refuse "needs mesh.enabled" gw_on --set mesh.enabled=false --set image.digest="" --set gateway.namespaces=null
-# #574: the memory budget, maxConnections x 96 KiB + 32 MiB, must fit limits.memory.
+# #574, #745: the memory budget, maxConnections x 384 KiB + 32 MiB, must fit limits.memory.
 gw_refuse "gateway.resources: unknown key" gw_on --set 'gateway.resources.claims[0].name=gpu'
 gw_refuse "gateway.resources: unknown key" gw_on --set gateway.resources.cpu=1
 gw_refuse "gateway.resources needs limits.memory" gw_on --set gateway.resources.limits=null
 gw_refuse "gateway.maxConnections 2000" gw_on --set gateway.maxConnections=2000
-gw_refuse "gateway.maxConnections 1025" gw_on --set gateway.maxConnections=1025 --set gateway.resources.limits.memory=128Mi
+gw_refuse "gateway.maxConnections 513" gw_on --set gateway.maxConnections=513 --set gateway.resources.limits.memory=224Mi
+gw_refuse "gateway.maxConnections 598" gw_on --set gateway.maxConnections=598
 gw_refuse "gateway.maxConnections" gw_on --set gateway.maxConnections=0
 gw_refuse "gateway.maxConnections" gw_on --set gateway.maxConnections=1000001 --set gateway.resources.limits.memory=1Ti
 gw_refuse "gateway.resources.limits.memory" gw_on --set gateway.resources.limits.memory=0.5Gi
-gw_on --set gateway.maxConnections=1024 --set gateway.resources.limits.memory=128Mi > /dev/null || fail "gw_22: 1024 connections in 128Mi, exactly the budget, fail"
-gw_on --set gateway.maxConnections=1706 > /dev/null || fail "gw_22: 1706 connections in the default 192Mi fail"
+gw_on --set gateway.maxConnections=512 --set gateway.resources.limits.memory=224Mi > /dev/null || fail "gw_22: 512 connections in 224Mi, exactly the budget, fail"
+gw_on --set gateway.maxConnections=597 > /dev/null || fail "gw_22: 597 connections in the default 256Mi fail"
 echo "gw_22: each missing prerequisite, a bad serviceType and a cap over the memory budget fail helm template, the first check in order"
 # AEX-04 (#709): the controller has MIMIC_ENVIRONMENT only when the value `environment` is set.
 env_vars() { # env_vars [helm flags...]: the names of the controller variables, one line each

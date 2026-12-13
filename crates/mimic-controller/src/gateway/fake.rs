@@ -34,8 +34,8 @@ pub(super) fn settings(namespaces: &[&str]) -> Settings {
         image: "ghcr.io/thaliph/mimic-sidecar@sha256:00".into(),
         log: "info".into(),
         resources: json!({"requests": {"cpu": "100m", "memory": "128Mi"},
-                          "limits": {"memory": "192Mi"}}),
-        max_connections: 1024,
+                          "limits": {"memory": "256Mi"}}),
+        max_connections: 512,
     }
 }
 
