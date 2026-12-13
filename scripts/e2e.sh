@@ -3411,14 +3411,12 @@ done
 # request.fields, OpenAPI document holds property titles, and grpc-b (without reflection) stays without fields.
 log "grp_63: Python gRPC service with v1alpha reflection gives request.fields, mimic-password, and OpenAPI titles"
 grp63_pw="e2e-login-pw-$(openssl rand -hex 3)"
-for d in grpc-r-server grpc-r-client; do
-  kubectl apply -f - >/dev/null <<YAML
+kubectl apply -f - >/dev/null <<YAML
 apiVersion: mimic.platform.io/v1alpha1
 kind: MimicWorkload
-metadata: {name: $d, namespace: grpc-28}
-spec: {deployment: $d, mode: discovery}
+metadata: {name: grpc-r-server, namespace: grpc-28}
+spec: {deployment: grpc-r-server, mode: discovery}
 YAML
-done
 grpc_deploy grpc-r-server server "            - {name: REFLECT, value: \"1\"}"
 kubectl -n grpc-28 rollout status deploy/grpc-r-server --timeout=3m >/dev/null \
   || { kubectl -n grpc-28 describe pods -l app=grpc-r-server >&2 || true; fail "grp_63: deployment grpc-r-server did not roll out"; }
