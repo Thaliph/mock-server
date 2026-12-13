@@ -4,12 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use super::host::Host;
-use super::view::GatewayView;
+use super::host::{self, Host};
+use super::view::{GatewayView, ListenerView};
 use crate::mesh::route::{RequestParts, Table};
-
-#[allow(dead_code)]
-fn unused(_: Listener, _: Group, _: Table) {}
 
 /// The selection tables of one gateway view.
 pub struct GatewayTable {
@@ -54,15 +51,80 @@ pub struct Hit<'t> {
 }
 
 impl GatewayTable {
-    pub fn new(_view: &GatewayView) -> GatewayTable {
-        GatewayTable {
-            ports: BTreeMap::new(),
+    pub fn new(view: &GatewayView) -> GatewayTable {
+        let mut ports = BTreeMap::new();
+        for (&port, raw_listeners) in &view.listeners {
+            let mut listeners: Vec<(Listener, &str)> = raw_listeners
+                .iter()
+                .enumerate()
+                .map(|(index, l)| (build_listener(index, l), l.name.as_str()))
+                .collect();
+            listeners.sort_by(|(a, a_name), (b, b_name)| {
+                (host::specificity(&a.hostname), *a_name)
+                    .cmp(&(host::specificity(&b.hostname), *b_name))
+            });
+            ports.insert(port, listeners.into_iter().map(|(l, _)| l).collect());
         }
+        GatewayTable { ports }
     }
 
     /// The listener of `port` that `host` selects and the entry that wins in it. `None`: no
     /// listener of the port matches the host (`404` `no-route`, no `listener` field).
-    pub fn select(&self, _port: u16, _host: &Host, _req: &RequestParts) -> Option<Choice<'_>> {
-        None
+    pub fn select(&self, port: u16, host: &Host, req: &RequestParts) -> Option<Choice<'_>> {
+        let listener = self
+            .ports
+            .get(&port)?
+            .iter()
+            .find(|l| host::matches(&l.hostname, host))?;
+        let hit = listener
+            .groups
+            .iter()
+            .filter(|g| host::matches(&g.hostname, host))
+            .find_map(|g| {
+                listener
+                    .table
+                    .select_where(req, |r| {
+                        u32::try_from(r).is_ok_and(|idx| g.routes.binary_search(&idx).is_ok())
+                    })
+                    .map(|(route, rule)| Hit {
+                        hostname: &g.hostname,
+                        route,
+                        rule,
+                    })
+            });
+        Some(Choice {
+            listener: listener.index,
+            hit,
+        })
+    }
+}
+
+fn build_listener(index: usize, l: &ListenerView) -> Listener {
+    let table = Table::from_rules(l.routes.iter().map(|r| r.rules.as_slice()));
+    let mut by_host: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    for (route_idx, r) in l.routes.iter().enumerate() {
+        let Ok(idx) = u32::try_from(route_idx) else {
+            continue;
+        };
+        for h in &r.hostnames {
+            let routes = by_host.entry(h.clone()).or_default();
+            if routes.last() != Some(&idx) {
+                routes.push(idx);
+            }
+        }
+    }
+    let mut groups: Vec<Group> = by_host
+        .into_iter()
+        .map(|(hostname, routes)| Group { hostname, routes })
+        .collect();
+    groups.sort_by(|a, b| {
+        (host::specificity(&a.hostname), a.hostname.as_str())
+            .cmp(&(host::specificity(&b.hostname), b.hostname.as_str()))
+    });
+    Listener {
+        index,
+        hostname: l.hostname.clone(),
+        table,
+        groups,
     }
 }
