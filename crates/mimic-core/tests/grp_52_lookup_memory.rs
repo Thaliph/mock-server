@@ -2,7 +2,9 @@
 //! reflection answers and sends at most 64 KiB per round. One test per binary: `dhat` allows
 //! one profiler at a time.
 
-use mimic_core::grpc::reflection::{Action, Answer, Lookup, MAX_RESPONSE_BYTES};
+use mimic_core::grpc::reflection::{
+    Action, Answer, Lookup, MAX_RESPONSE_BYTES, ReflectionError, Response,
+};
 
 mod common;
 
@@ -82,6 +84,15 @@ fn empty_frames_answer() -> Vec<u8> {
     out
 }
 
+fn repeated_merge_answer(outer_field: u32, entry: &[u8], per_chunk: usize) -> Vec<u8> {
+    let chunk = len(outer_field, &entry.repeat(per_chunk));
+    let repeats = (MAX_RESPONSE_BYTES - 16) / chunk.len();
+    let payload = chunk.repeat(repeats);
+    let framed = raw_frame(&payload);
+    assert!(framed.len() <= MAX_RESPONSE_BYTES);
+    framed
+}
+
 #[test]
 fn grp_52_lookup_adversarial_answers_stay_within_8_mib() {
     let listed = raw_frame(&response_services(&["pkg.A"]));
@@ -89,6 +100,18 @@ fn grp_52_lookup_adversarial_answers_stay_within_8_mib() {
     let empty_services = empty_services_answer();
     let imports_storm = imports_storm_answer();
     let empty_frames = empty_frames_answer();
+    let merge_files = repeated_merge_answer(4, &[0x0a, 0x00], 500);
+    let merge_services = repeated_merge_answer(6, &[0x0a, 0x02, 0x0a, 0x00], 250);
+
+    // Direct Response::decode rejects >1024 entries merged across repeated field 4 / 6.
+    assert_eq!(
+        Response::decode(&merge_files[5..]),
+        Err(ReflectionError::TooLarge)
+    );
+    assert_eq!(
+        Response::decode(&merge_services[5..]),
+        Err(ReflectionError::TooLarge)
+    );
 
     let _profiler = dhat::Profiler::builder().testing().build();
 
@@ -125,6 +148,19 @@ fn grp_52_lookup_adversarial_answers_stay_within_8_mib() {
     let mut lookup = Lookup::new();
     assert!(matches!(lookup.next(), Action::Send(_)));
     lookup.answer(ok(&empty_frames));
+    drop(lookup);
+
+    // Case 5: repeated field 4 & 6 merge inside one ServerReflectionResponse.
+    let mut lookup = Lookup::new();
+    assert!(matches!(lookup.next(), Action::Send(_)));
+    lookup.answer(ok(&listed));
+    assert!(matches!(lookup.next(), Action::Send(_)));
+    lookup.answer(ok(&merge_files));
+    drop(lookup);
+
+    let mut lookup = Lookup::new();
+    assert!(matches!(lookup.next(), Action::Send(_)));
+    lookup.answer(ok(&merge_services));
     drop(lookup);
 
     let stats = dhat::HeapStats::get();
