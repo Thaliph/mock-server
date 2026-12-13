@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use common::capture_logs;
 use common::gateway_rig::{
-    BIN, closed, connect, free_port, local, server_connections, server_holds, server_socket_queues,
-    server_stalled,
+    BIN, closed, connect, free_port, local, server_connections, server_holds, server_is_stalled,
+    server_queues_by_peer, server_socket_queues, server_stalled,
 };
 use common::h2_frames::{self, DATA, END_HEADERS, END_STREAM, HEADERS};
 use mimic_runtime::testing::{Process, wait_status};
@@ -131,6 +131,9 @@ fn connect_stalled(port: u16) -> TcpStream {
     SockRef::from(&sock)
         .set_recv_buffer_size(4096)
         .expect("set client SO_RCVBUF");
+    SockRef::from(&sock)
+        .set_send_buffer_size(16_384)
+        .expect("set client SO_SNDBUF");
     sock.connect_timeout(&local(port).into(), Duration::from_secs(2))
         .expect("connect");
     sock.set_nonblocking(true).expect("set_nonblocking");
@@ -139,8 +142,11 @@ fn connect_stalled(port: u16) -> TcpStream {
 
 struct PumpState {
     stream: TcpStream,
+    peer_port: u16,
     pending: Vec<u8>,
     pos: usize,
+    total_sent: usize,
+    init_len: usize,
     next_stream: u32,
 }
 
@@ -151,10 +157,20 @@ impl PumpState {
             Held::H2Stalled => Held::Stream.fixed_bytes(),
             _ => unreachable!(),
         };
+        let init_len = match held {
+            Held::Pipelined => 0,
+            Held::H2Stalled => initial.len(),
+            _ => unreachable!(),
+        };
+        let stream = connect_stalled(port);
+        let peer_port = stream.local_addr().unwrap().port();
         Self {
-            stream: connect_stalled(port),
+            stream,
+            peer_port,
             pending: initial,
             pos: 0,
+            total_sent: 0,
+            init_len,
             next_stream: 3,
         }
     }
@@ -174,7 +190,9 @@ impl PumpState {
                 }
             }
             Held::H2Stalled => {
-                for _ in 0..16 {
+                // Fewer than H2_STREAMS (32) frames per batch so even multi-round scheduling lag on
+                // 2-CPU runners stays below H2_STREAMS + H2_PENDING_ACCEPT_RESETS (32 + 20).
+                for _ in 0..12 {
                     self.pending.extend(h2_frames::frame(
                         HEADERS,
                         END_HEADERS | END_STREAM,
@@ -189,16 +207,29 @@ impl PumpState {
     }
 }
 
-/// Pumps `CAP` non-blocking sockets in rounds until every socket stalls (`WouldBlock`) and both
-/// kernel queues (`tx_queue > 0 && rx_queue > 0`) are non-empty on the server.
+/// Pumps `CAP` non-blocking sockets in rounds until every socket stalls (`WouldBlock` or
+/// `WriteGated`-paused) and both kernel queues (`tx_queue > 0 && rx_queue > 0`) are non-empty.
 fn open_stalled(port: u16, held: Held) -> Vec<TcpStream> {
     let mut states: Vec<PumpState> = (0..CAP).map(|_| PumpState::new(port, held)).collect();
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
+        let queues = matches!(held, Held::H2Stalled).then(|| server_queues_by_peer(port));
         let mut wrote_any = false;
         let mut peer_closed = false;
+        let rounds = match held {
+            Held::Pipelined => 4,
+            Held::H2Stalled => 1,
+            _ => unreachable!(),
+        };
         for state in &mut states {
-            for _ in 0..1 {
+            if let Some(ref queues) = queues
+                && state.total_sent >= state.init_len
+                && queues.get(&state.peer_port).is_some_and(|&(_, rx)| rx > 0)
+            {
+                // Wait until the server drained this socket's previous batch (or WriteGated stalled).
+                continue;
+            }
+            for _ in 0..rounds {
                 state.refill(held);
                 match state.stream.write(&state.pending[state.pos..]) {
                     Ok(0) => {
@@ -207,6 +238,7 @@ fn open_stalled(port: u16, held: Held) -> Vec<TcpStream> {
                     }
                     Ok(n) => {
                         state.pos += n;
+                        state.total_sent += n;
                         wrote_any = true;
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -224,14 +256,20 @@ fn open_stalled(port: u16, held: Held) -> Vec<TcpStream> {
             return states.into_iter().map(|s| s.stream).collect();
         }
         if matches!(held, Held::H2Stalled) && wrote_any {
-            std::thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(Duration::from_millis(25));
         }
         if !wrote_any {
             // Give hyper a moment to answer the latest batch so server tx_queue fills too.
             std::thread::sleep(Duration::from_millis(50));
-            let (tx, rx) = server_socket_queues(port);
-            if server_connections(port) == CAP && tx > 0 && rx > 0 {
-                break;
+            if matches!(held, Held::H2Stalled) {
+                if server_is_stalled(port, CAP) {
+                    break;
+                }
+            } else {
+                let (tx, rx) = server_socket_queues(port);
+                if server_connections(port) == CAP && tx > 0 && rx > 0 {
+                    break;
+                }
             }
         }
     }

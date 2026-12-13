@@ -255,6 +255,30 @@ pub fn server_socket_queues(port: u16) -> (u64, u64) {
         })
 }
 
+/// Returns a map from client ephemeral port to `(tx_queue, rx_queue)` for all `ESTABLISHED`
+/// server sockets on `port`.
+pub fn server_queues_by_peer(port: u16) -> std::collections::HashMap<u16, (u32, u32)> {
+    tcp_sockets()
+        .iter()
+        .filter(|&&(l, _, state, _, _)| l == port && state == ESTABLISHED)
+        .map(|&(_, r, _, tx, rx)| (r, (tx, rx)))
+        .collect()
+}
+
+/// True when `n` connections to `port` are `ESTABLISHED` with `tx_queue > 0 && rx_queue > 0` and
+/// an empty listener accept queue.
+pub fn server_is_stalled(port: u16, n: usize) -> bool {
+    let sockets = tcp_sockets();
+    let listening = sockets
+        .iter()
+        .any(|&(l, _, state, _, rx)| l == port && state == LISTEN && rx == 0);
+    let held: Vec<_> = sockets
+        .iter()
+        .filter(|&&(l, _, state, _, _)| l == port && state == ESTABLISHED)
+        .collect();
+    listening && held.len() == n && held.iter().all(|&&(_, _, _, tx, rx)| tx > 0 && rx > 0)
+}
+
 /// The connections to `port` that the server holds open now.
 pub fn server_connections(port: u16) -> usize {
     tcp_sockets()
