@@ -465,12 +465,30 @@ pub fn pod_has_ipv6() -> bool {
 
 /// Binds `addr`; an IPv6 socket is `V6ONLY` so that `0.0.0.0` and `[::]` can share a port.
 pub fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
+    bind_socket(addr, None)
+}
+
+/// Like [`bind`], setting `SO_RCVBUF` and `SO_SNDBUF` before `listen` so the initial SYN-ACK
+/// window and child sockets inherit bounded, locked buffers (spec §7.10).
+pub fn bind_with_buffers(
+    addr: SocketAddr,
+    rcvbuf: usize,
+    sndbuf: usize,
+) -> io::Result<TcpListener> {
+    bind_socket(addr, Some((rcvbuf, sndbuf)))
+}
+
+fn bind_socket(addr: SocketAddr, buffers: Option<(usize, usize)>) -> io::Result<TcpListener> {
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
     if addr.is_ipv6() {
         socket.set_only_v6(true)?;
     }
     socket.set_reuse_address(true)?;
     socket.set_nonblocking(true)?;
+    if let Some((rcvbuf, sndbuf)) = buffers {
+        socket.set_recv_buffer_size(rcvbuf)?;
+        socket.set_send_buffer_size(sndbuf)?;
+    }
     socket.bind(&addr.into())?;
     socket.listen(backlog())?;
     TcpListener::from_std(socket.into())

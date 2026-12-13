@@ -201,9 +201,9 @@ gateway:
   serviceType: ClusterIP
   # Highest mimic.platform.io/replicas a Gateway can ask for (1 to 100).
   maxReplicas: 10
-  # Connections that one gateway pod serves at once (1 to 1000000). The memory budget: maxConnections x 96 KiB
-  # + 32 MiB must fit resources.limits.memory, else the chart fails (1706 fit the default 192Mi).
-  maxConnections: 1024
+  # Connections that one gateway pod serves at once (1 to 1000000). The memory budget: maxConnections x 384 KiB
+  # + 32 MiB must fit resources.limits.memory, else the chart fails (597 fit the default 256Mi).
+  maxConnections: 512
   # Annotation keys that a mutating webhook of the platform adds to the gateway objects (for example
   # cloud.google.com/neg). The admission policy admits them; the controller never writes them.
   admittedAnnotations: []
@@ -211,7 +211,7 @@ gateway:
   # 128Mi, 1Gi): the API server stores them so, and the admission policy compares them as written here.
   resources:
     requests: {cpu: 100m, memory: 128Mi}
-    limits: {memory: 192Mi}
+    limits: {memory: 256Mi}
 
 metrics:
   # Prometheus Operator ServiceMonitor for the controller.

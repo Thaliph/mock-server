@@ -318,7 +318,7 @@ gw_case "an exec probe" "readinessProbe must be an httpGet" deployment "$C.readi
 gw_case "a probe host" "livenessProbe must be an httpGet" deployment "$C.livenessProbe.httpGet.host = \"169.254.169.254\""
 gw_case "a lifecycle hook" "lifecycle must be absent" deployment "$C.lifecycle = {preStop: {exec: {command: [\"/bin/true\"]}}}"
 gw_case "replicas 11" "spec.replicas must be from 1 to gateway.maxReplicas" deployment ".spec.replicas = 11"
-gw_case "other resources" "resources must be those of gateway.resources" deployment "$C.resources.limits.memory = \"256Mi\""
+gw_case "other resources" "resources must be those of gateway.resources" deployment "$C.resources.limits.memory = \"512Mi\""
 gw_case "the selector and pod label other" "spec.selector must be matchLabels" deployment \
   '.spec.selector.matchLabels["mimic.platform.io/gateway"] = "other" | .spec.template.metadata.labels["mimic.platform.io/gateway"] = "other"'
 gw_case "the inject label absent" "spec.template.metadata.labels must be exactly" deployment \
@@ -503,7 +503,7 @@ log "gw_28: a half head is closed within 15 s"
 got=$(gw_py 90 half web-mimic.gw-e2e 80) || gw_fail "gw_28: the half head failed"
 jq -e '.closed != null and .closed >= 5.0 and .closed < 15.0' <<<"$got" >/dev/null || gw_fail "gw_28: a half head got $got"
 
-log "gw_28: 1024 held connections fit the pod"
+log "gw_28: 512 held connections fit the pod"
 pod=$(live_pods gw-e2e mimic.platform.io/gateway=web | head -n 1)
 [[ -n $pod ]] || gw_fail "gw_28: no live gateway pod"
 pod_state() {
@@ -513,12 +513,19 @@ pod_state() {
 }
 state=$(pod_state)
 ip=${state%% *}
-got=$(gw_py 90 hold "$ip" 80 1024 30) || gw_fail "gw_28: the hold failed: $got"
-jq -e '.opened == 1024 and .open_s < 8 and .cap_bytes == 0 and .cap_closed_s >= 0 and .cap_closed_s < 2
+got=$(gw_py 90 hold "$ip" 80 512 30) || gw_fail "gw_28: the hold failed: $got"
+jq -e '.opened == 512 and .open_s < 8 and .cap_bytes == 0 and .cap_closed_s >= 0 and .cap_closed_s < 2
   and .held_s >= 30 and .readyz_bad == 0' <<<"$got" >/dev/null || gw_fail "gw_28: the hold got $got"
 [[ $(pod_state) == "$state" && $state == *" True@"* ]] || gw_fail "gw_28: the pod changed: $state -> $(pod_state)"
 [[ $(gw_restarts) == 0 ]] || gw_fail "gw_28: gateway pods restarted"
-echo "gw_28: 200 connections, a half head closed, 1024 held and the 1025th closed at accept: $got"
+
+log "gw_28: 512 pipelined unread HTTP/1 connections fit the pod"
+got_pipe=$(gw_py 90 pipeline "$ip" 80 512 30) || gw_fail "gw_28: the pipeline hold failed: $got_pipe"
+jq -e '.opened == 512 and .cap_bytes == 0 and .cap_closed_s >= 0 and .cap_closed_s < 2
+  and .held_s >= 30 and .readyz_bad == 0' <<<"$got_pipe" >/dev/null || gw_fail "gw_28: the pipeline hold got $got_pipe"
+[[ $(pod_state) == "$state" && $state == *" True@"* ]] || gw_fail "gw_28: the pod changed during pipeline: $state -> $(pod_state)"
+[[ $(gw_restarts) == 0 ]] || gw_fail "gw_28: gateway pods restarted during pipeline"
+echo "gw_28: 200 connections, a half head closed, 512 held and 512 pipelined and the 513th closed at accept: $got / $got_pipe"
 
 # --- GW-27: UPDATE and DELETE of managed objects ---------------------------------------------------------------------
 web_programmed_true() { [[ $(gw_cond gw-e2e gateway/web Programmed) == "True Programmed" ]]; }

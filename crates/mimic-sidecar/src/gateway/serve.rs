@@ -22,6 +22,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use mimic_core::mesh::reason::Reason;
 use mimic_core::proxy::H2_PREFACE;
 use mimic_runtime::admin::Readiness;
+use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -37,13 +38,18 @@ const ACCEPT_LOG_INTERVAL: Duration = Duration::from_secs(1);
 const ABORT_WAIT: Duration = Duration::from_millis(200);
 /// Most bytes of a request head (and of hyper's read buffer).
 const MAX_HEAD: usize = 64 * 1024;
-const H2_STREAMS: u32 = 100;
+const H2_STREAMS: u32 = 32;
 const H2_HEADER_LIST: u32 = 64 * 1024;
 /// The connection and stream windows: the protocol's initial 64 KiB, not hyper's 1 MiB, so that a
 /// stream holds at most that much unread data (the memory budget, §7.10).
 const H2_WINDOW: u32 = 65_535;
+const H2_SEND_BUF: usize = 16 * 1024;
 const H2_PENDING_ACCEPT_RESETS: usize = 20;
 const H2_LOCAL_ERROR_RESETS: usize = 1024;
+/// Kernel receive and send buffer targets set before `listen` (and defensively on accept) so
+/// Linux locks autotuning off and bounds `sk_rcvbuf`/`sk_sndbuf` at ~32 KiB each (spec §7.10).
+const SOCKET_RCVBUF: usize = 16 * 1024;
+const SOCKET_SNDBUF: usize = 16 * 1024;
 
 /// A port that could not be bound.
 #[derive(Debug)]
@@ -116,7 +122,8 @@ impl Gateway {
             let v6 = SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port);
             for addr in std::iter::once(v4).chain(ipv6.then_some(v6)) {
                 let error = |source| BindError { port, addr, source };
-                let listener = listener::bind(addr).map_err(error)?;
+                let listener = listener::bind_with_buffers(addr, SOCKET_RCVBUF, SOCKET_SNDBUF)
+                    .map_err(error)?;
                 let local = listener.local_addr().map_err(error)?;
                 tracing::info!(addr = %local, "gateway listening");
                 bound.push((listener, local));
@@ -233,6 +240,9 @@ pub(crate) fn deadline(phase: &Phase, header: Duration, idle: Duration) -> Optio
 /// Serves one accepted connection, HTTP/2 when it starts with the preface, else HTTP/1.1.
 async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, _active: Active) {
     let _ = tcp.set_nodelay(true);
+    let sock = SockRef::from(&tcp);
+    let _ = sock.set_recv_buffer_size(SOCKET_RCVBUF);
+    let _ = sock.set_send_buffer_size(SOCKET_SNDBUF);
     let (header, idle) = (gateway.config.header_timeout, gateway.config.idle_timeout);
     let accepted = Instant::now();
     let mut stop = gateway.stop.subscribe();
@@ -284,6 +294,7 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, _active: Active) 
         // From the accept, the first request has the header timeout: a connection that sends
         // only the preface and SETTINGS is closed then (#574). The idle timeout starts at the
         // first answer.
+        let guarded = WriteGated::new(stream);
         let served = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
             .timer(TokioTimer::new())
             .auto_date_header(false)
@@ -291,9 +302,11 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, _active: Active) 
             .max_header_list_size(H2_HEADER_LIST)
             .initial_stream_window_size(H2_WINDOW)
             .initial_connection_window_size(H2_WINDOW)
+            .adaptive_window(false)
+            .max_send_buf_size(H2_SEND_BUF)
             .max_pending_accept_reset_streams(H2_PENDING_ACCEPT_RESETS)
             .max_local_error_reset_streams(H2_LOCAL_ERROR_RESETS)
-            .serve_connection(TokioIo::new(stream), service);
+            .serve_connection(TokioIo::new(guarded), service);
         drive(served, |c| c.graceful_shutdown(), timers, stop, abort).await;
     } else {
         let watched = Watched {
@@ -392,6 +405,73 @@ async fn drive<F: Future>(
     }
 }
 
+/// Pauses reads on an HTTP/2 stream while the kernel write path is backpressured
+/// (`Poll::Pending`), so a client that stops reading cannot push frames past `sk_sndbuf` into
+/// unbounded `h2` userspace stream queues (spec §7.10, #745).
+struct WriteGated {
+    inner: Stream,
+    write_blocked: bool,
+    read_waker: Option<std::task::Waker>,
+}
+
+impl WriteGated {
+    fn new(inner: Stream) -> Self {
+        Self {
+            inner,
+            write_blocked: false,
+            read_waker: None,
+        }
+    }
+}
+
+impl AsyncRead for WriteGated {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.write_blocked {
+            match &mut self.read_waker {
+                Some(w) if w.will_wake(cx.waker()) => {}
+                slot => *slot = Some(cx.waker().clone()),
+            }
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for WriteGated {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.inner).poll_write(cx, buf);
+        match written {
+            Poll::Pending => {
+                self.write_blocked = true;
+            }
+            Poll::Ready(_) if self.write_blocked => {
+                self.write_blocked = false;
+                if let Some(w) = self.read_waker.take() {
+                    w.wake();
+                }
+            }
+            Poll::Ready(_) => {}
+        }
+        written
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 /// The HTTP/1 stream of a connection: a read that returns bytes while it is idle starts the
 /// time allowed for the next head.
 struct Watched {
@@ -480,17 +560,15 @@ mod tests {
             client
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let req = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
             // Transfer > 2 MiB across the connection so kernel TCP autotuning runs if unlocked.
+            let mut req = b"GET / HTTP/1.1\r\nHost: a\r\nx-pad: ".to_vec();
+            req.resize(55 * 1024, b'a');
+            req.extend_from_slice(b"\r\n\r\n");
             let count = (2 * 1024 * 1024) / req.len() + 1;
             let mut writer = client.try_clone().unwrap();
             let send = std::thread::spawn(move || {
-                let batch = req.repeat(256);
-                let mut left = count;
-                while left > 0 {
-                    let take = left.min(256);
-                    writer.write_all(&batch[..take * req.len()]).unwrap();
-                    left -= take;
+                for _ in 0..count {
+                    writer.write_all(&req).unwrap();
                 }
                 let _ = writer.shutdown(std::net::Shutdown::Write);
             });

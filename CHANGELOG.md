@@ -91,10 +91,12 @@ All notable changes to mimic are documented in this file. The format follows
   `gateway object not managed`). A Gateway of a mimic class in a namespace that is not listed gets no status, and the
   controller keeps only the namespace, name and class of the Gateways it does not serve. New chart values
   `gateway.enabled`, `gateway.namespaces`, `gateway.serviceType` (`ClusterIP`, `NodePort`, `LoadBalancer`),
-  `gateway.maxReplicas` (10), `gateway.maxConnections` (1024, the connection cap of each gateway pod),
-  `gateway.admittedAnnotations` (`[]`) and `gateway.resources` (limit memory `192Mi`); the chart fails without
+  `gateway.maxReplicas` (10), `gateway.maxConnections` (512, the connection cap of each gateway pod),
+  `gateway.admittedAnnotations` (`[]`) and `gateway.resources` (limit memory `256Mi`); the chart fails without
   `mesh.enabled`, `image.digest`, a namespace, the Gateway API CRDs or `limits.memory`, and when
-  `gateway.maxConnections` × 96 KiB + 32 MiB does not fit `limits.memory`. New controller variables
+  `gateway.maxConnections` × 384 KiB + 32 MiB does not fit `limits.memory` (covering kernel socket buffers bound
+  at 16 KiB `SO_RCVBUF`/`SO_SNDBUF`, 32 HTTP/2 streams, 16 KiB HTTP/2 send buffer, and write-stalled HTTP/2 read
+  backpressure, #745). New controller variables
   `MIMIC_GATEWAY_NAMESPACES`, `MIMIC_GATEWAY_SERVICE_TYPE`, `MIMIC_GATEWAY_MAX_REPLICAS`,
   `MIMIC_GATEWAY_MAX_CONNECTIONS`, `MIMIC_GATEWAY_RESOURCES`;
   new sidecar variables `MIMIC_ROLE`, `MIMIC_GATEWAY_PORTS`, `MIMIC_GATEWAY_HEADER_TIMEOUT`,
