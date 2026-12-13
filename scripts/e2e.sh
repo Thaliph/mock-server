@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end checks on kind (FMM-02, FMM-03, MSH-28, CHT-08, NON-08, MON-02, MON-21, FND-08, FND-09, INJ-11..INJ-17, INJ-23, PRX-14, TLS-24..TLS-26, DSC-20, DSC-22, CTL-19..CTL-21, UI-11, UI-12, UI-14, EGR-19, SHR-19, SHR-20, PUL-19, GRP-28, GRP-35, GRP-46, MCK-19, LDT-16, LDT-19 E, ADM-61 via scripts/e2e-load.sh --suite).
+# End-to-end checks on kind (FMM-02, FMM-03, MSH-28, CHT-08, NON-08, MON-02, MON-21, FND-08, FND-09, INJ-11..INJ-17, INJ-23, PRX-14, TLS-24..TLS-26, DSC-20, DSC-22, CTL-19..CTL-21, UI-11, UI-12, UI-14, EGR-19, SHR-19, SHR-20, PUL-19, GRP-28, GRP-35, GRP-46, GRP-63, MCK-19, LDT-16, LDT-19 E, ADM-61 via scripts/e2e-load.sh --suite).
 # Idempotent:
 # reuses the cluster if it exists; the scenario namespaces are recreated on each run.
 #
@@ -3403,6 +3403,71 @@ for c in "${grpc_canaries[@]}"; do
   for f in "$WORK"/grp28-grpc-a.json "$WORK"/grp28-grpc-b.json "$WORK/grp28-doc.json" "$WORK/grp28-valkey.txt" "$WORK/grp28-logs.txt"; do
     if found -F "$c" "$f"; then fail "grp_28: a canary appears in ${f##*/}"; fi
   done
+done
+
+# --- gRPC reflection (#462, spec §6.5, §12.16 GRP-63) ------------------------------------------------------------------------
+# A Python gRPC service with grpcio-reflection (v1alpha, descriptors built at run time) receives unary calls holding
+# name + a plain password canary that no detector catches. Reflection names redact it to mimic-password, report holds
+# request.fields, OpenAPI document holds property titles, and grpc-b (without reflection) stays without fields.
+log "grp_63: Python gRPC service with v1alpha reflection gives request.fields, mimic-password, and OpenAPI titles"
+grp63_pw="e2e-login-pw-$(openssl rand -hex 3)"
+grpc_deploy grpc-r-server server "            - {name: REFLECT, value: \"1\"}"
+kubectl -n grpc-28 rollout status deploy/grpc-r-server --timeout=3m >/dev/null \
+  || { kubectl -n grpc-28 describe pods -l app=grpc-r-server >&2 || true; fail "grp_63: deployment grpc-r-server did not roll out"; }
+grpc_deploy grpc-r-client client "            - {name: TARGET, value: \"grpc-r-server.grpc-28.svc:50051\"}
+            - {name: REQUEST_PASSWORD, value: $grp63_pw}"
+kubectl -n grpc-28 rollout status deploy/grpc-r-client --timeout=3m >/dev/null \
+  || { kubectl -n grpc-28 describe pods -l app=grpc-r-client >&2 || true; fail "grp_63: deployment grpc-r-client did not roll out"; }
+has_mimic grpc-28 app=grpc-r-server || fail "grp_63: grpc-r-server was not injected"
+has_mimic grpc-28 app=grpc-r-client || fail "grp_63: grpc-r-client was not injected"
+
+grp63_report() {
+  curl -fs --max-time 10 "localhost:18082/v1/workloads/grpc-28/grpc-r-server/report" > "$WORK/grp63-grpc-r-server.json" 2>/dev/null \
+    && jq -e '[.. | objects | select(has("samples")) | .samples[] | select(.request.path == "/pkg.Users/Get")]
+      | length >= 1 and all(
+        .request.fields["1"] == "name"
+        and .request.fields["2"] == "password"
+        and .request.body.value["1"] == "ann"
+        and .request.body.value["2"] == "mimic-password")' "$WORK/grp63-grpc-r-server.json" >/dev/null
+}
+grp63_ok=0
+for _ in $(seq 40); do
+  if grp63_report; then grp63_ok=1; break; fi
+  sleep 3
+done
+(( grp63_ok )) || fail "grp_63: the report of grpc-r-server lacks request.fields or mimic-password: $(head -c 600 "$WORK/grp63-grpc-r-server.json" 2>/dev/null)"
+
+curl -fs --max-time 10 "localhost:18082/v1/workloads/grpc-28/grpc-r-server/openapi/inbound-50051" > "$WORK/grp63-doc.json" \
+  || fail "grp_63: cannot read the OpenAPI document of grpc-r-server"
+jq -e '.paths["/pkg.Users/Get"].post.requestBody.content["application/grpc"].schema.properties["1"].title == "name"
+  and .paths["/pkg.Users/Get"].post.requestBody.content["application/grpc"].schema.properties["2"].title == "password"' \
+  "$WORK/grp63-doc.json" >/dev/null \
+  || fail "grp_63: the OpenAPI document of grpc-r-server lacks property titles: $(head -c 600 "$WORK/grp63-doc.json")"
+
+grp63_r_pod=$(kubectl -n grpc-28 get pods -l app=grpc-r-server -o jsonpath='{.items[0].metadata.name}')
+grp63_metrics=$(sidecar_get grpc-28 "$grp63_r_pod" /metrics) || fail "grp_63: cannot scrape grpc-r-server sidecar /metrics"
+grep -qE '^mimic_grpc_reflection_total\{result="loaded"\} 1$' <<<"$grp63_metrics" \
+  || fail "grp_63: mimic_grpc_reflection_total{result=\"loaded\"} is not 1"
+
+grp63_r_log=$(kubectl -n grpc-28 logs "$grp63_r_pod" -c mimic-sidecar --tail=-1) || fail "grp_63: cannot read grpc-r-server sidecar logs"
+[[ $(jq -R -s 'split("\n") | map(fromjson? | select(. != null and .message == "grpc reflection loaded")) | length' <<<"$grp63_r_log") == 1 ]] \
+  || fail "grp_63: grpc-r-server did not log grpc reflection loaded once"
+
+grp63_b_pod=$(kubectl -n grpc-28 get pods -l app=grpc-b -o jsonpath='{.items[0].metadata.name}')
+grp63_b_log=$(kubectl -n grpc-28 logs "$grp63_b_pod" -c mimic-sidecar --tail=-1) || fail "grp_63: cannot read grpc-b sidecar logs"
+[[ $(jq -R -s 'split("\n") | map(fromjson? | select(. != null and .message == "grpc reflection unavailable")) | length' <<<"$grp63_b_log") == 1 ]] \
+  || fail "grp_63: grpc-b did not log grpc reflection unavailable once"
+jq -e '[.. | objects | select(has("samples")) | .samples[]] | all(.request.fields == null and .response.fields == null)' \
+  "$WORK/grp28-grpc-b.json" >/dev/null \
+  || fail "grp_63: grpc-b report unexpectedly holds fields"
+
+valkey_dump > "$WORK/grp63-valkey.txt"
+{
+  for p in $(kubectl -n grpc-28 get pods -o jsonpath='{.items[*].metadata.name}'); do kubectl -n grpc-28 logs "$p" --all-containers --tail=-1; done
+  kubectl -n "$NS" logs deploy/"$RELEASE"-controller --tail=-1
+} > "$WORK/grp63-logs.txt"
+for f in "$WORK/grp63-grpc-r-server.json" "$WORK/grp63-doc.json" "$WORK/grp63-valkey.txt" "$WORK/grp63-logs.txt"; do
+  if found -F "$grp63_pw" "$f"; then fail "grp_63: password canary appears in ${f##*/}"; fi
 done
 
 # --- gRPC server streaming, recorded (#464, spec §6.4, §12.16 GRP-46) --------------------------------------------------------

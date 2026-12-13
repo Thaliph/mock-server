@@ -148,6 +148,33 @@ added later applies to stored data from the next push.
 - Keys, seed and tokens.
 - Query strings in the access log.
 
+## gRPC reflection
+
+When an inbound HTTP/2 call gets an `application/grpc` or `application/grpc+proto` response, the
+sidecar checks the reflection cache of that port. If the port has no lookup yet, the sidecar starts
+one lookup to the original destination address.
+
+Security limits:
+
+- The lookup connects only to the local destination address of the inbound connection.
+- It never reads `:authority` or `Host` to pick a target.
+- It never runs for outbound calls, TLS ports, or in mode `none`.
+- It never sends a descriptor, a message name, or a field name to a log line or a metric label.
+
+Protocol and bounds:
+
+- The sidecar asks `grpc.reflection.v1.ServerReflection/ServerReflectionInfo`. If the first answer
+  returns `grpc-status` `12` or HTTP `404`, it tries `v1alpha` on the same connection.
+- One lookup runs per port and sidecar start, for at most 4 ports (a fifth port gets `limit`).
+- Each lookup times out after 2 seconds and reads at most 1 MiB of reflection answers in total.
+- While the lookup runs, the recorder drops gRPC exchanges of that port as `reflection_pending` so
+  no message is kept without field names.
+
+Names from reflection feed the name rules of redaction and fill `request.fields` and
+`response.fields` on inbound samples. The controller checks `fields` on each push, applies
+redaction again with those names, and adds `title` to the OpenAPI schema.
+`mimic_grpc_reflection_total{result}` counts each lookup when it ends and each `limit` refusal.
+
 ### What can still be stored
 
 A secret under an unlisted name **and** in a form no detector recognises (for example a random API key

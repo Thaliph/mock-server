@@ -2,13 +2,10 @@
 # the derived image mimic-e2e-grpc (the pinned python:3.13-slim plus grpcio): no protobuf compiler, the
 # messages are written and read by hand, which is all a gRPC client and server need to do.
 #
-#   ROLE=server   B: unary pkg.Users/Get on PORT (default 50051). The answer is the message
-#                 {1: "ann", 2: $RESPONSE_TOKEN, 3: {1: 7}} and the trailers x-trace-bin and x-request-id.
-#                 And the server-streaming pkg.Users/Watch (GRP-46): 5 messages {1: n} 200 ms apart, the third also
-#                 holding {2: $RESPONSE_TOKEN}, then the same trailers.
-#   ROLE=client   A: every second, a unary pkg.Users/Get to TARGET with the message
-#                 {1: "ann", 2: $REQUEST_JWT} and the metadata authorization and x-note-bin, then a pkg.Users/Watch
-#                 with the message {1: "ann"}.
+#   ROLE=server   B: unary pkg.Users/Get on PORT (default 50051). When REFLECT=1 (GRP-63), enables
+#                 grpcio-reflection (v1alpha) with descriptors built at run time.
+#   ROLE=client   A: every second, a unary pkg.Users/Get to TARGET with {1: "ann", 2: $REQUEST_JWT} and
+#                 Watch; or when REQUEST_PASSWORD is set (GRP-63), Get with {1: "ann", 2: $REQUEST_PASSWORD}.
 #
 # Each call writes one JSON access line to stdout (app, role, method, status), never a message or metadata. A client
 # line also says whether the answer is the recorded message in full, with the placeholder `mimic-token` in the place of
@@ -64,8 +61,57 @@ def log(status, mocked=None, method=METHOD, **extra):
     print(json.dumps(line), flush=True)
 
 
+def register_users_descriptor():
+    from google.protobuf import descriptor_pb2, descriptor_pool
+
+    fdp = descriptor_pb2.FileDescriptorProto()
+    fdp.name = "users.proto"
+    fdp.package = "pkg"
+
+    req = fdp.message_type.add()
+    req.name = "GetRequest"
+    for num, name in [(1, "name"), (2, "password")]:
+        f = req.field.add()
+        f.name = name
+        f.number = num
+        f.label = descriptor_pb2.FieldDescriptorProto.LABEL_OPTIONAL
+        f.type = descriptor_pb2.FieldDescriptorProto.TYPE_STRING
+
+    addr = fdp.message_type.add()
+    addr.name = "Address"
+    a1 = addr.field.add()
+    a1.name = "zip"
+    a1.number = 1
+    a1.label = descriptor_pb2.FieldDescriptorProto.LABEL_OPTIONAL
+    a1.type = descriptor_pb2.FieldDescriptorProto.TYPE_INT64
+
+    resp = fdp.message_type.add()
+    resp.name = "GetReply"
+    for num, name, ftype, tname in [
+        (1, "name", descriptor_pb2.FieldDescriptorProto.TYPE_STRING, None),
+        (2, "token", descriptor_pb2.FieldDescriptorProto.TYPE_STRING, None),
+        (3, "address", descriptor_pb2.FieldDescriptorProto.TYPE_MESSAGE, ".pkg.Address"),
+    ]:
+        f = resp.field.add()
+        f.name = name
+        f.number = num
+        f.label = descriptor_pb2.FieldDescriptorProto.LABEL_OPTIONAL
+        f.type = ftype
+        if tname:
+            f.type_name = tname
+
+    svc = fdp.service.add()
+    svc.name = "Users"
+    m = svc.method.add()
+    m.name = "Get"
+    m.input_type = ".pkg.GetRequest"
+    m.output_type = ".pkg.GetReply"
+
+    descriptor_pool.Default().AddSerializedFile(fdp.SerializeToString())
+
+
 def serve():
-    token = os.environ["RESPONSE_TOKEN"]
+    token = os.environ.get("RESPONSE_TOKEN", "ok")
     answer = string(1, "ann") + string(2, token) + message(3, varint(1 << 3 | 0) + varint(7))
 
     def get(request, context):
@@ -90,16 +136,32 @@ def serve():
     )
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
     server.add_generic_rpc_handlers((handler,))
+    if os.environ.get("REFLECT") == "1":
+        from grpc_reflection.v1alpha import reflection
+
+        register_users_descriptor()
+        reflection.enable_server_reflection(("pkg.Users", reflection.SERVICE_NAME), server)
     server.add_insecure_port(f"0.0.0.0:{PORT}")
     server.start()
     server.wait_for_termination()
 
 
 def call():
-    request = string(1, "ann") + string(2, os.environ["REQUEST_JWT"])
-    metadata = (("authorization", "Bearer " + os.environ["REQUEST_BEARER"]), ("x-note-bin", b"e2e-note-canary"))
     channel = grpc.insecure_channel(os.environ["TARGET"])
     stub = channel.unary_unary(METHOD, request_serializer=None, response_deserializer=None)
+    password = os.environ.get("REQUEST_PASSWORD")
+    if password is not None:
+        request = string(1, "ann") + string(2, password)
+        while True:
+            try:
+                stub(request, timeout=5)
+                log("OK")
+            except grpc.RpcError as error:
+                log(error.code().name)
+            time.sleep(1)
+
+    request = string(1, "ann") + string(2, os.environ["REQUEST_JWT"])
+    metadata = (("authorization", "Bearer " + os.environ["REQUEST_BEARER"]), ("x-note-bin", b"e2e-note-canary"))
     watch = channel.unary_stream(WATCH, request_serializer=None, response_deserializer=None)
     while True:
         try:
