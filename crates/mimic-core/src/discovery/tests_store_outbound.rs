@@ -359,10 +359,10 @@ fn shr_05_retention_drops_a_scope_only_when_stale_and_without_endpoint() {
     tunnels(&mut r, &l, "t.example.com:443", 3);
     r.stamp(10);
     assert!(
-        drop_expired(&mut r.clone(), 20, 10).is_empty(),
+        drop_expired(&mut r.clone(), 20, 10, &Direction::ALL).is_empty(),
         "10 + 10 < 20 is false"
     );
-    let dropped = drop_expired(&mut r, 100, 10);
+    let dropped = drop_expired(&mut r, 100, 10, &Direction::ALL);
     assert_eq!(dropped, BTreeMap::from([(Kind::Authority, 1)]));
     assert!(authorities(&r).is_empty());
     assert_eq!(r.version(), 1);
@@ -374,13 +374,13 @@ fn shr_05_retention_drops_a_scope_only_when_stale_and_without_endpoint() {
     let mut v: Value = serde_json::from_str(&r.to_json().unwrap()).unwrap();
     v["scopes"]["outbound"]["a.example.com:443"]["last_seen"] = json!(10);
     let mut r = Report::from_json(&v.to_string()).unwrap();
-    assert!(drop_expired(&mut r, 100, 10).is_empty());
+    assert!(drop_expired(&mut r, 100, 10, &Direction::ALL).is_empty());
     assert_eq!(authorities(&r), ["a.example.com:443"]);
     // Once its endpoint expires too, the scope goes in the same pass.
     let mut r = Report::new(None);
     outbound(&mut r, &l, "a.example.com:443", "/x", 1);
     r.stamp(10);
-    let dropped = drop_expired(&mut r, 100, 10);
+    let dropped = drop_expired(&mut r, 100, 10, &Direction::ALL);
     assert_eq!(dropped.get(&Kind::Endpoint), Some(&1));
     assert_eq!(dropped.get(&Kind::Authority), Some(&1));
     assert!(authorities(&r).is_empty());
@@ -534,7 +534,7 @@ fn shr_05_the_split_is_exact_when_every_outbound_scope_expired() {
     inbound(&mut fresh, &l, "/in", 1);
     fresh.stamp(100);
     r.merge(&l, fresh);
-    drop_expired(&mut r, 100, 5);
+    drop_expired(&mut r, 100, 5, &Direction::ALL);
     assert!(authorities(&r).is_empty());
     // The expired outbound exchanges leave with their scope: a valid version 1 report.
     assert_round_trip_is_inbound_only(&r, 4);
@@ -642,4 +642,69 @@ proptest! {
         prop_assert_eq!(inbound_part.exchanges(), inbound_n);
         prop_assert_eq!(outbound_part.map_or(0, |o| o.exchanges()), outbound_n);
     }
+}
+
+/// Inbound endpoints, outbound endpoints with samples and a tunnel-only scope, all last seen on
+/// `day`.
+fn mixed(day: u64) -> Report {
+    let l = wide();
+    let mut r = Report::new(None);
+    inbound(&mut r, &l, "/in/a", 2);
+    inbound(&mut r, &l, "/in/b", 1);
+    outbound(&mut r, &l, "a.example.com:443", "/x", 3);
+    outbound(&mut r, &l, "b.example.com:443", "/y", 1);
+    tunnels(&mut r, &l, "t.example.com:443", 2);
+    r.stamp(day);
+    r
+}
+
+fn outbound_json(r: Report) -> String {
+    r.into_split()
+        .1
+        .map_or_else(String::new, |part| part.to_json().unwrap())
+}
+
+#[test]
+fn mrt_01_inbound_only_drops_every_inbound_item_and_keeps_the_outbound_part_byte_for_byte() {
+    let mut r = mixed(10);
+    let before = outbound_json(r.clone());
+    assert!(before.contains("t.example.com:443"), "{before}");
+    let dropped = drop_expired(&mut r, 100, 10, &[Direction::Inbound]);
+    assert_eq!(
+        dropped,
+        BTreeMap::from([(Kind::Endpoint, 2), (Kind::Sample, 2)])
+    );
+    assert!(
+        r.endpoints()
+            .iter()
+            .all(|e| e.direction == Direction::Outbound)
+    );
+    assert_eq!(r.endpoints().len(), 2);
+    assert_eq!(outbound_json(r), before);
+}
+
+#[test]
+fn mrt_01_both_directions_drop_every_item_as_before() {
+    let mut r = mixed(10);
+    let dropped = drop_expired(&mut r, 100, 10, &Direction::ALL);
+    assert_eq!(
+        dropped,
+        BTreeMap::from([(Kind::Endpoint, 4), (Kind::Sample, 4), (Kind::Authority, 3)])
+    );
+    assert!(r.endpoints().is_empty());
+    assert!(authorities(&r).is_empty());
+}
+
+#[test]
+fn mrt_01_outbound_only_keeps_the_inbound_items() {
+    let mut r = mixed(10);
+    let dropped = drop_expired(&mut r, 100, 10, &[Direction::Outbound]);
+    assert_eq!(dropped.get(&Kind::Endpoint), Some(&2));
+    assert_eq!(dropped.get(&Kind::Authority), Some(&3));
+    assert!(
+        r.endpoints()
+            .iter()
+            .all(|e| e.direction == Direction::Inbound)
+    );
+    assert_eq!(r.endpoints().len(), 2);
 }

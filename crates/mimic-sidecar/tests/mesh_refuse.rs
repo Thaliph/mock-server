@@ -355,7 +355,7 @@ fn state_label_free(scrape: &str) -> bool {
     scrape
         .lines()
         .filter(|l| l.starts_with("mimic_mesh_inbound_refusals_total"))
-        .all(|l| l.starts_with("mimic_mesh_inbound_refusals_total{} "))
+        .all(|l| l.starts_with("mimic_mesh_inbound_refusals_total "))
 }
 
 #[tokio::test]

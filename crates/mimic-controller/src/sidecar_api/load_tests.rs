@@ -117,6 +117,7 @@ async fn setup(rate: u32) -> Setup {
                 sample_budget: 1 << 20,
             },
             max_deployments: 50,
+            max_assets: 8,
         },
         StoreMetrics::register(metrics.registry_mut()),
     );
@@ -367,6 +368,7 @@ async fn ldt_08_the_plan_stored_at_admission_is_served_after_the_report_changed(
                 pod: "pay-7d9f8b6c4d-x2k9p".into(),
                 seq: None,
                 json: report.to_json().unwrap(),
+                is_final: false,
             },
         )
         .await

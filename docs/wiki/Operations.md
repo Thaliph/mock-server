@@ -11,10 +11,11 @@ Audience: ops.
 | Controller | 8081 | `/healthz` (process alive), `/readyz` (ready), `/metrics` |
 | Sidecar | 15100 | same, plus `/discovery` (loopback only) |
 
-The controller is **ready** only when Valkey answers `PING`, the webhook certificate is loaded, the
-`MimicWorkload` cache is synced and the TLS seed is loaded. It becomes unready without exiting when
-Valkey is unreachable, and ready again when it returns. The sidecar is ready once its listeners are
-bound (app containers start after that); its readiness does not depend on the controller.
+The controller is **ready** only when the webhook certificate is loaded, the `MimicWorkload` cache is
+synced and the TLS seed is loaded. Its readiness does not depend on Valkey: the webhook injects pods
+while Valkey is down. The metric `mimic_valkey_up` is 1 while Valkey answers and 0 while it does not.
+The sidecar is ready once its listeners are bound (app containers start after that); its readiness
+does not depend on the controller.
 
 ## Metrics
 
@@ -45,6 +46,7 @@ pod on the controller.
 | `mimic_tls_passthrough_destinations` | gauge | none |
 | `mimic_tls_intermediate_expiry_timestamp_seconds` | gauge | none |
 | `mimic_tls_intermediate_requests_total` | counter | `result` (`ok`, `error`, `mismatch`) |
+| `mimic_mock_relayed_total` | counter | `port` (destination port of relayed opaque TCP in mock, up to 32 values then `other`) |
 | `mimic_discovery_exchanges_total` | counter | `direction`, `result` (`recorded`, `not_found`, `invalid`, `endpoint_limit`, `dropped`, `panic`) |
 | `mimic_discovery_bodies_total` | counter | `direction`, `part`, `result` (`parsed`, `empty`, `opaque`, `too_large`, `encoding`, `invalid`, `budget`) |
 | `mimic_discovery_samples_total` | counter | `direction`, `result` (`kept`, `budget`; `replaced`, `rejected` reserved) |
@@ -64,10 +66,12 @@ pod on the controller.
 | `mimic_store_write_duration_seconds` | histogram | none |
 | `mimic_store_report_bytes` | histogram (4Ki to 64Mi) | none |
 | `mimic_store_pushes_total` | counter | `result` (`applied`, `duplicate`) |
+| `mimic_store_sessions_total` | counter | `end` (`final`: sidecar closed its session with a `"final": true` push at `SIGTERM`; `expired`: session expired in `:sessions` without a final push after `MIMIC_STATUS_POD_WINDOW`) |
 | `mimic_store_refused_total` | counter | `kind` (`endpoint`, `sample`), `reason` (`endpoint_limit`, `budget`) |
 | `mimic_store_evicted_total` | counter | `kind` |
 | `mimic_store_expired_total` | counter | `kind` |
 | `mimic_status_updates_total` | counter | `result` (`ok`, `error`) |
+| `mimic_status_deployment_reads_total` | counter | `result` (`ok`, `not_found`, `error`) |
 | `mimic_ui_requests_total` | counter | `route` (route pattern or `other`), `code` (read API and UI listener) |
 | `mimic_ui_render_duration_seconds` | histogram | `route` (parse and render of a stored report for `endpoints`, `openapi` and a document) |
 | `mimic_ui_skipped_total` | counter | `reason` (`meta-unreadable`: a list entry left out) |
@@ -86,6 +90,7 @@ Starting alerts (tune to taste):
 | `mimic_discovery_pushes_total{result="error"}` rising, or `time() - mimic_discovery_last_push_timestamp_seconds` large on a sidecar that has traffic | Reports are not reaching the controller |
 | `mimic_store_writes_total{result="error"}` rising | Valkey unavailable or full |
 | `mimic_store_refused_total`, `mimic_store_evicted_total` rising | A deployment hit the store limits |
+| `mimic_store_sessions_total{end="expired"}` rising | Sidecars stopped without a final discovery push (for example node loss, `SIGKILL`, or a pod unreachable for `MIMIC_STATUS_POD_WINDOW`). Compare with `end="final"`, which counts clean `SIGTERM` shutdowns. `WARN session expired without final report` names the pod and session. |
 | `mimic_discovery_exchanges_total{result="dropped"}` or `{result="panic"}` | Discovery is losing records |
 | `mimic_webhook_certificate_expiry_timestamp_seconds - time()` under a few days | The webhook certificate is not being renewed |
 | `mimic_webhook_admissions_total{result="error"}` rising | Admissions failing; the `reason` label says why: `too-large`, `unreadable`, `cache-not-synced`, `patch`, `seed-not-loaded`, `ca-not-loaded`, `root` or `malformed` |
@@ -135,16 +140,19 @@ Key messages:
 |---|---|---|---|
 | ERROR | `controller stopped` / `sidecar stopped` | both | The process exited on error. |
 | ERROR | `stored report unreadable` / `stored meta unreadable` / `stored pods unreadable` | controller | Corrupt Valkey value; see [Troubleshooting](Troubleshooting). |
+| INFO | `mock asset pinned` | controller | A pin through the UI: `namespace`, `deployment`, `asset` (the digest) and `outcome` (`created` or `exists`). |
 | ERROR | `store writer failed` | controller | A writer panicked; pushes of its batch got `503`. Report it. |
 | ERROR | `tls ca mismatch` | sidecar | No interception until the pod is recreated. |
 | ERROR | `trust volume not published` | sidecar | No interception. |
 | ERROR | `recorder panic` | sidecar | One exchange skipped; counted `panic`. |
 | ERROR | `redirection failed` | `mimic-init` | The pod's traffic is not captured. |
-| WARN | `valkey unreachable` / INFO `valkey reachable` | controller | Readiness flips. |
+| WARN | `valkey unreachable` / INFO `valkey reachable` | controller | `mimic_valkey_up` changes. Readiness does not change. |
+| WARN | `valkey primary refused` (`host`) | controller | The Sentinels named a primary that is not one of their hosts. The controller does not connect to it. |
 | WARN | `valkey command failed`, `valkey connection failed` | controller | Once per failure streak. |
 | WARN | `store write kept conflicting` | controller | Five optimistic attempts lost; pushes get `503` and are retried. |
 | WARN | `store limit reached`, `store evicted` | controller | Once per deployment and reason per process. |
 | WARN | `status not updated` | controller | Valkey unavailable; status left as is. |
+| WARN | `session expired without final report` | controller | A sidecar session expired without a final push (`mimic_store_sessions_total{end="expired"}`); fields `namespace`, `deployment`, `pod`, `session`. |
 | WARN | `report push failed` | sidecar | Once per failure streak; INFO `report push recovered` follows. |
 | WARN | `report rejected` (`status`) | sidecar | The controller refused the report (400, 405, 507); it is dropped. |
 | WARN | `report not shipped` | sidecar | Shutdown ended before the last report was acknowledged; it is lost. |
@@ -171,6 +179,19 @@ Pushes go every 30 s per pod, so controller load grows with pods, not traffic.
 - **Persistence.** AOF on a PVC (`valkey.persistence.enabled`). With `false` the store is lost when the
   pod restarts; sidecars rebuild it from new traffic. The AOF is not encrypted by mimic: it holds
   redacted reports only; use an encrypted StorageClass.
+- **High availability.** With `valkey.ha.enabled` (on in the production overlay), the chart runs 3 Valkey
+  pods, each with a Sentinel container. One pod is the primary. The Sentinels promote a replica when the
+  primary does not answer for 5 s. The controller reads the primary from the Sentinels
+  (`MIMIC_VALKEY_SENTINELS`), and accepts it only at one of their hosts. A failover can lose the
+  writes of the replication lag. Injection does not use Valkey in either setup. To see the primary:
+
+  ```bash
+  kubectl -n mimic-system exec mimic-valkey-0 -c valkey -- valkey-cli ROLE
+  ```
+
+  To upgrade an existing release from a single Valkey to Valkey HA, see
+  [Upgrade from single Valkey to Valkey HA](#upgrade-from-single-valkey-to-valkey-ha).
+
 - **`noeviction`.** Valkey runs with `maxmemory` at 75 % of its limit and `maxmemory-policy noeviction`.
   When full it refuses writes: pushes get `503` and sidecars keep merging locally within their bounds,
   rather than evicting part of a deployment. Free space by letting data expire, resetting keys, or
@@ -183,8 +204,21 @@ Pushes go every 30 s per pod, so controller load grows with pods, not traffic.
 
   (`REDISCLI_AUTH` is set in the container, so `valkey-cli` authenticates.)
 
-- **Reset.** The store only holds discovery data; it is safe to delete. All mimic keys start with
-  `mimic:v1:`. One deployment:
+- **Reset.** The store holds discovery data and, for a deployment in `mock`, its mocks: the egress
+  answer is its `:outbound` and `:grpc` keys, or the `:asset:<sha256>` key when `spec.mock.asset`
+  pins an asset. A reset of the keys of a deployment, or of a Valkey without persistence, empties
+  its mock, and the pinned assets go with it. Every mocked call of that deployment then gets `599`.
+  The sidecar writes one WARN `mock set emptied` and counts
+  `mimic_egress_pulls_total{result="emptied"}`: alert on them. To get the mocks back, leave the
+  deployment in `discovery` until its traffic fills the store again, or keep a persistent Valkey.
+  A pinned asset does not come back from traffic: pin it again, or point `spec.mock.asset` at a new one.
+  A deployment in `mock` keeps its outbound data without an age limit (`MIMIC_STORE_TTL` applies
+  to its inbound data). To delete that data, leave `mock` or reset the keys of the deployment. A
+  new `spec.discovery.redact` name applies to the samples that are already stored at the next push
+  of the deployment. A deployment in `mock` that no pod pushes for keeps its old samples as they
+  were stored: reset its data after you add a name, if the old samples must go at once. All mimic
+  keys start with `mimic:v1:`.
+  One deployment:
 
   ```bash
   kubectl -n mimic-system exec mimic-valkey-0 -- sh -c \
@@ -231,7 +265,195 @@ The controller is stateless; run two or more replicas (`controller.replicas`, de
 converge on one webhook certificate and one TLS seed, any replica can receive any push (applied once,
 by sequence number), and each computes the status (no leader; a pod count can differ by one at a window
 edge). `PodDisruptionBudget` `maxUnavailable: 1` and preferred anti-affinity spread them. Do not scale
-to 0 or drain both at once: the webhook fails closed and pod creation in the selected scope fails.
+to 0 or drain both at once: the webhook then fails open, and each new pod in the selected scope
+starts without a sidecar. See [Pods without a sidecar](#pods-without-a-sidecar).
+
+## Pods without a sidecar
+
+A pod without a sidecar is outside the mesh. mimic never makes pod creation fail. The webhook
+fails open (`failurePolicy: Ignore`, `timeoutSeconds: 2`).
+
+**Causes.**
+
+1. No controller replica answers within 2 s. The controller is down, unready or slow. The API server
+   admits the pod without a change. The pod has no mimic annotation.
+2. A client holds the connections of the webhook, or a NetworkPolicy blocks port 8443. The effect
+   is the same as cause 1. An unedited placeholder `networkPolicy.webhookFrom` of the production
+   overlay gives it too, and it is silent.
+3. The webhook answers, but it cannot build the patch: the `MimicWorkload` cache is not synced, the
+   TLS seed or the webhook CA is not loaded, or an internal step fails. The webhook admits the pod
+   with the annotation `mimic.platform.io/skipped: unavailable`.
+4. The pod starts while injection is stopped by hand ([Emergency: stop injection](#emergency-stop-injection)).
+
+**What such a pod loses.** The pod has no mocks: its calls go to the real destinations (`live`),
+also when its deployment is in `mock`. mimic does not record its traffic. It gets no mesh policy
+(retries, routes, faults, circuit breaker), no TLS interception and no load test traffic, because
+its `/load` probe fails. Meshed pods and pods without a sidecar call each other as before.
+
+**Signals.**
+
+- The annotation `mimic.platform.io/skipped: unavailable` (cause 3 only). A pod that the webhook
+  never saw has no annotation.
+- The counter `mimic_webhook_admissions_total{result="fallback"}` (cause 3), with the label `reason`.
+- The gauge `mimic_status_pods_without_sidecar`: the ready pods that no sidecar counts.
+- The condition `ModeApplied` of the `MimicWorkload`: `False` with `PodsWithoutSidecar`.
+- The metric `apiserver_admission_webhook_fail_open_count` of the API server (causes 1 and 2).
+
+**List the pods.** This command lists the pods of the namespaces with the label `enabled` or
+`selected` that have no annotation `mimic.platform.io/injected`:
+
+```bash
+for ns in $(kubectl get namespaces -l 'mimic.platform.io/inject in (enabled,selected)' \
+    -o jsonpath='{.items[*].metadata.name}'); do
+  kubectl -n "$ns" get pods -o json | jq -r '.items[]
+    | select(.metadata.annotations["mimic.platform.io/injected"] == null)
+    | "\(.metadata.namespace)/\(.metadata.name)"'
+done
+```
+
+A pod that mimic skips on purpose is in the list too (`mimic.platform.io/skipped` with a reason such
+as `host-network`). So is a pod of a `selected` namespace whose deployment has no `MimicWorkload`.
+
+**Re-inject.** Nothing re-injects a pod by itself. First wait until the controller is Ready:
+
+```bash
+kubectl -n mimic-system rollout status deployment/mimic-controller
+```
+
+Then restart each deployment that has pods without a sidecar:
+
+```bash
+kubectl -n <namespace> rollout restart deployment/<name>
+```
+
+## Emergency: stop injection
+
+The spec gives every failure mode of mimic, with its signal and its recovery, in §11.2.
+
+**When to use this section.** The webhook works, but it injects pods that fail, or the sidecar of
+a deployment is in a crash loop. Use it to stop injection by hand. If the controller is down, you
+do not need it: the webhook fails open, and pods start without a sidecar
+([Pods without a sidecar](#pods-without-a-sidecar)).
+
+First, find the cause ([Troubleshooting](Troubleshooting#injection)).
+
+> **Warning: a pod that starts while injection is stopped has no sidecar.** Its traffic goes to the
+> real destinations, also when its deployment is in `mock`. mimic does not record that traffic. The
+> pod stays like this until you restore injection and restart it. Stop the load tests of the scope
+> before you continue.
+
+You need cluster rights: `patch` on `namespaces` for option A, `delete` on
+`mutatingwebhookconfigurations` for option B. If a GitOps tool manages the namespace or the release,
+suspend its sync first. Otherwise it reverts your change, and injection starts again.
+
+### Option A: remove the label of a namespace
+
+Use option A for a namespace with the label `mimic.platform.io/inject` (`enabled` or `selected`).
+The other namespaces keep injection.
+
+```bash
+kubectl get namespace <namespace> -o jsonpath='{.metadata.labels.mimic\.platform\.io/inject}{"\n"}'  # note the value
+kubectl label namespace <namespace> mimic.platform.io/inject-
+```
+
+After a few seconds, the API server does not send the pods of that namespace to the webhook.
+Option A does not cover a pod that has the label `mimic.platform.io/inject: enabled` itself. The API
+server sends such a pod to the webhook in every namespace. For these pods, use option B.
+
+### Option B: delete the webhook configuration
+
+Use option B when many namespaces are in scope, or when pods have the label
+`mimic.platform.io/inject: enabled`. Option B stops injection for the whole release.
+
+```bash
+kubectl delete mutatingwebhookconfiguration mimic-injector
+```
+
+The controller cannot create the configuration again, because it has no `create` right. Only
+`helm upgrade` creates it again ([Restore injection](#restore-injection)). Do not delete the Secrets
+`mimic-webhook-tls` and `mimic-tls-ca`. A new `mimic-tls-ca` changes the root of every deployment, and
+running sidecars stop the interception of TLS ([TLS interception](TLS-interception)).
+
+### Option C: stop injection for one deployment
+
+Use option C when the sidecar of one deployment is in a crash loop and the controller works. Add the
+label `disabled` to the pod template:
+
+```bash
+kubectl -n <namespace> patch deployment <name> --type merge \
+  -p '{"spec":{"template":{"metadata":{"labels":{"mimic.platform.io/inject":"disabled"}}}}}'
+```
+
+The rollout needs the webhook: the API server still sends the new pods to it, and the webhook skips
+them. So option C does not help while the controller is unavailable.
+
+### Pods that failed before the stop
+
+A ReplicaSet tries a failed pod creation again after a delay. The delay doubles after each failure,
+up to 1000 s. To try again at once, restart the rollout:
+
+```bash
+kubectl -n <namespace> rollout restart deployment/<name>
+```
+
+A restart replaces every pod of the deployment with a pod without a sidecar. If you do not want
+that, wait for the next try of the ReplicaSet.
+
+### Restore injection
+
+Do these steps in this order when the controller works again.
+
+1. Make sure that the controller has its replicas (`controller.replicas`, 2 by default):
+
+   ```bash
+   kubectl -n mimic-system scale deployment/mimic-controller --replicas=2
+   ```
+
+2. If you used option B, create the configuration again with the values of the release.
+   `helm -n mimic-system list` shows the installed chart version.
+
+   ```bash
+   helm -n mimic-system upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version <installed version> \
+     --reuse-values --wait
+   ```
+
+   Until the configuration exists, a controller pod that starts stays unready. It writes WARN
+   `webhook certificate not in place yet`. After the upgrade, the controller writes its CA into the
+   `caBundle` of the 3 webhooks. Until then, new pods in scope start without a sidecar. This command must print 3:
+
+   ```bash
+   kubectl get mutatingwebhookconfiguration mimic-injector -o jsonpath='{.webhooks[*].clientConfig.caBundle}' | wc -w
+   ```
+
+3. If you used option A, put the label back, with the value that you noted:
+
+   ```bash
+   kubectl label namespace <namespace> mimic.platform.io/inject=<enabled or selected>
+   ```
+
+4. Find the pods in scope without a sidecar. Their `INJECTED` column shows `<none>`:
+
+   ```bash
+   kubectl -n <namespace> get pods \
+     -o custom-columns='NAME:.metadata.name,INJECTED:.metadata.annotations.mimic\.platform\.io/injected'
+   ```
+
+   The `Applied` column of `kubectl -n <namespace> get mimicworkload` is `False` while such pods
+   run, and `kubectl describe` shows the reason `PodsWithoutSidecar`. A running pod is never
+   injected. Restart their deployments:
+
+   ```bash
+   kubectl -n <namespace> rollout restart deployment/<name>
+   ```
+
+5. If you used option C, remove the label when the sidecar is corrected, then let the rollout end:
+
+   ```bash
+   kubectl -n <namespace> patch deployment <name> --type merge \
+     -p '{"spec":{"template":{"metadata":{"labels":{"mimic.platform.io/inject":null}}}}}'
+   ```
+
+6. Resume the sync of your GitOps tool.
 
 ## Shutdown
 
@@ -250,3 +472,29 @@ that dies without `SIGTERM` loses its unshipped report: at most one push interva
 
 See [Install](Install#upgrade). A rolling update of an app pushes into the same key; the data of old
 pods stays merged.
+
+### Upgrade from single Valkey to Valkey HA
+
+Kubernetes does not allow an in-place change of `spec.serviceName` or `spec.podManagementPolicy` on a
+`StatefulSet`. The chart stops an upgrade from a single Valkey to `valkey.ha.enabled=true` until you
+delete the old `StatefulSet` once.
+
+> **Warning: do this step in a quiet window.** While Valkey restarts, sidecar pushes get `503`. A new
+> pod in `mock` has no egress set until Valkey answers, so its HTTP requests get `599`. Injection
+> continues while Valkey restarts.
+
+1. Delete the single Valkey `StatefulSet`, and keep its pod and its PVC `data-<release>-valkey-0`:
+
+   ```bash
+   kubectl -n <namespace> delete statefulset <release>-valkey --cascade=orphan
+   ```
+
+2. Run `helm upgrade` with `valkey.ha.enabled=true`:
+
+   ```bash
+   helm upgrade <release> <chart> -n <namespace> --reuse-values --set valkey.ha.enabled=true
+   ```
+
+   Helm creates the new `StatefulSet`, the headless `Service`, and the `PodDisruptionBudget`.
+   Kubernetes keeps and reuses the existing PVC `data-<release>-valkey-0` for pod `0`. Then
+   Kubernetes starts pods `1` and `2`, and they replicate from pod `0`.

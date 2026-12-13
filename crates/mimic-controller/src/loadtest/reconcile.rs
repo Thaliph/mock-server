@@ -667,26 +667,12 @@ impl Reconciler {
             match tokio::time::timeout(API_TIMEOUT, call).await {
                 Ok(Ok(JobState::Failed)) => {
                     return self
-                        .end(
-                            test,
-                            "Failed",
-                            "JobFailed",
-                            "the generator Job failed",
-                            now_ms,
-                            false,
-                        )
+                        .job_lost(test, workers, "the generator Job failed", now_ms)
                         .await;
                 }
                 Ok(Ok(JobState::Gone)) => {
                     return self
-                        .end(
-                            test,
-                            "Failed",
-                            "JobFailed",
-                            "the generator Job is gone",
-                            now_ms,
-                            false,
-                        )
+                        .job_lost(test, workers, "the generator Job is gone", now_ms)
                         .await;
                 }
                 Ok(Ok(JobState::Complete)) => {
@@ -736,6 +722,33 @@ impl Reconciler {
         status["targets"] = json!(self.slices.targets(ns, dep).len());
         status["results"] = serde_json::from_str(&summary_json(&summary)).unwrap_or(Value::Null);
         self.set_status(test, status).await;
+    }
+
+    /// The Job failed or is gone. A generator that met a mode refusal exits 1, so the mode watch
+    /// event and the final post may be newer than this pass: look again before `JobFailed`.
+    async fn job_lost(&self, test: &Test, workers: u64, message: &str, now_ms: u64) {
+        let (ns, dep, uid) = (&test.namespace, &test.deployment, &test.uid);
+        let Some(posts) = self.read_posts(test, now_ms).await else {
+            self.with_state(uid, |s| s.last_job_check_ms = None);
+            return;
+        };
+        // The mode last: no await separates this read from the decision.
+        if !self.workloads.effective(ns, dep).mock {
+            let message = "the deployment left mock mode";
+            return self
+                .end(test, "Aborted", "ModeLeft", message, now_ms, true)
+                .await;
+        }
+        match final_verdict(&posts, workers) {
+            Some((phase, reason, message, cleanup)) if phase != "Succeeded" => {
+                self.end(test, phase, reason, message, now_ms, cleanup)
+                    .await
+            }
+            _ => {
+                self.end(test, "Failed", "JobFailed", message, now_ms, false)
+                    .await
+            }
+        }
     }
 
     /// The pods' results: read again after a wait that doubles (from 1 s to

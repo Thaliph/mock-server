@@ -5,7 +5,9 @@
 #     (nft backend) and the libraries they load. The pod runs it as UID 0 with NET_ADMIN/NET_RAW.
 # Base images are pinned by digest; Dependabot keeps them current.
 ARG RUST_IMAGE=rust:1.99.1-trixie@sha256:931c2c0531a8b143e044f0f3914dfe802f15bb3d1955f0b657e9359327ac2ffc
-ARG RUNTIME_IMAGE=gcr.io/distroless/cc-debian13:nonroot@sha256:cc66d222f0a7ec996b78a99fe76a969bc80b539a5016ad866c14d1949bc6d0ab
+# Runtime base inside the 14-day cooldown: it is the first digest with the libc6 fix 2.41-12+deb13u6
+# (CVE-2026-136270, HIGH, #713); security bumps of distroless may skip the cooldown.
+ARG RUNTIME_IMAGE=gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 
 FROM ${RUST_IMAGE} AS build
 ARG TARGETARCH

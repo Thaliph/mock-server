@@ -473,6 +473,7 @@ async fn pul_18_discovery_worst_case_with_two_pulls_and_a_refused_body_stays_und
             token_file: token,
             workload: "pay".to_string(),
         }),
+        state_file: Default::default(),
     };
     let snapshot = Snapshot::default();
     let egress_metrics = EgressMetrics::default();

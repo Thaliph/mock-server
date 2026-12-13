@@ -714,7 +714,7 @@ proptest! {
             .flat_map(|(_, s)| s)
             .filter(|d| stale(**d))
             .count() as u64;
-        let dropped = drop_expired(&mut r, today, ttl);
+        let dropped = drop_expired(&mut r, today, ttl, &Direction::ALL);
         prop_assert_eq!(dropped.get(&Kind::Endpoint).copied().unwrap_or(0), expected_endpoints);
         prop_assert_eq!(dropped.get(&Kind::Sample).copied().unwrap_or(0), expected_samples);
         let after = days(&r);
@@ -733,9 +733,9 @@ proptest! {
 fn ctl_04_drop_threshold_day_is_kept() {
     let mut r = stamped(&[(1, &["a=1"])], 90);
     // today 100, ttl 10: threshold 90, and `90 < 90` is false.
-    assert!(drop_expired(&mut r, 100, 10).is_empty());
+    assert!(drop_expired(&mut r, 100, 10, &Direction::ALL).is_empty());
     assert_eq!(r.endpoints().len(), 1);
-    let dropped = drop_expired(&mut r, 101, 10);
+    let dropped = drop_expired(&mut r, 101, 10, &Direction::ALL);
     assert_eq!(
         dropped,
         BTreeMap::from([(Kind::Endpoint, 1), (Kind::Sample, 1)])
@@ -743,7 +743,7 @@ fn ctl_04_drop_threshold_day_is_kept() {
     assert!(r.endpoints().is_empty());
     // A ttl longer than the age of the epoch drops nothing.
     let mut r = stamped(&[(1, &["a=1"])], 0);
-    assert!(drop_expired(&mut r, 5, 10).is_empty());
+    assert!(drop_expired(&mut r, 5, 10, &Direction::ALL).is_empty());
 }
 
 #[test]

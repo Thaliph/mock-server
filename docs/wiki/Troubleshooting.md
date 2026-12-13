@@ -19,10 +19,14 @@ Check the annotation: `kubectl -n demo get pod <pod> -o jsonpath='{.metadata.ann
 application namespace.
 
 **Pods cannot be created in an injected namespace: `failed calling webhook ...inject.mimic.platform.io`.**
-The webhook fails closed and the controller is unreachable or not ready. Check
-`kubectl -n mimic-system get pods`, `rollout status deploy/mimic-controller`, then the controller logs.
-An admission that needs the TLS seed is answered `allowed: false` while the seed is not loaded. Also
-check that a NetworkPolicy of yours does not block the API server from port 8443.
+Pod creation does not fail because of mimic: the webhook fails open. From #635, a controller outage
+gives pods **without a sidecar**, and no `FailedCreate` event shows it. See
+[Pods without a sidecar](Operations#pods-without-a-sidecar) for the causes, the signals and the
+re-injection. Check `kubectl -n mimic-system get pods`, `rollout status deploy/mimic-controller`,
+then the controller logs. Also check that a NetworkPolicy of yours does not block the API server
+from port 8443. A `FailedCreate` event that names `inject.mimic.platform.io` shows a chart from before #635
+(`failurePolicy: Fail`). If the webhook works but injects pods that fail, stop injection by hand:
+[Emergency: stop injection](Operations#emergency-stop-injection).
 
 **A `MimicWorkload` or label change had no effect.** It applies to pods created afterwards:
 `kubectl rollout restart`. This includes `spec.tls.exclude` and `spec.discovery.redact`.
@@ -34,10 +38,19 @@ are bound and it published the trust volume. `kubectl logs <pod> -c mimic-init` 
 
 ## Controller
 
-**Controller not Ready.** Readiness needs Valkey, the webhook certificate, the `MimicWorkload` cache
-and the TLS seed. Logs: `valkey unreachable`, `webhook certificate not in place yet`,
-`tls seed not in place yet`, `no Kubernetes client yet`. Fix Valkey first:
-`kubectl -n mimic-system get pods,pvc`; a Valkey stuck Pending usually has no StorageClass.
+**Controller not Ready.** Readiness needs the webhook certificate, the `MimicWorkload` cache and the
+TLS seed. It does not need Valkey. Logs: `webhook certificate not in place yet`,
+`tls seed not in place yet`, `no Kubernetes client yet`.
+
+**`mimic_valkey_up` is 0, or the log shows `valkey unreachable`.** The controller is still Ready and
+injects pods. Pushes get `503`. Check Valkey: `kubectl -n mimic-system get pods,pvc`; a Valkey stuck
+Pending usually has no StorageClass.
+
+**Sidecars log `egress pull failed`, and the status shows no pod.** The sidecars cannot reach the
+sidecar API of the controller. If the controller is Ready, look for a NetworkPolicy of the app
+namespace that blocks egress. Allow the egress of the injected pods to the Service `mimic-controller`
+on the port `controller.sidecarApiPort`. Until then, the pods do not get mode changes, and a new pod
+in `mock` answers each call with `599`.
 
 **A process exits immediately with code 2.** An invalid or missing `MIMIC_*` value; stderr names it
 (`MIMIC_X="value": reason` or `MIMIC_X is required`). For the controller check the Helm value that maps
@@ -184,8 +197,8 @@ can follow.
   `match` sees the request as the app sent it, before the route's `RequestHeaderModifier`.
 - The call is never faulted: a caller without a sidecar or with the mesh off, mode `mock` (the mock answers), a stale
   view, `Upgrade`, `CONNECT`, an L4 connection (opaque TCP, TLS passed through), inbound traffic, a mirror copy, or a
-  connection to a `spec.mock.passthrough` destination accepted while in `mock` (byte relay, #549: run the test in
-  `discovery`).
+  passthrough connection on the byte relay (silent for 1 s, or to an opaque port). A connection to a
+  `spec.mock.passthrough` destination is faulted in `mock` as in `discovery` (#549).
 - `percent` is drawn per request by each caller sidecar: at low traffic a small percentage may not show yet.
 
 **Mirrored requests do not arrive, or not all of them.** Look at `mimic_mesh_mirrored_total{backend,result}` of
@@ -202,7 +215,7 @@ the caller's sidecar ([Mesh](Mesh#mirroring)); a copy is best effort and each re
   or did not answer within 10 s (or the rule's `timeouts`). Over intercepted TLS the mirror pods must present a
   certificate valid for the name the app sent. A copy is never retried.
 - no series at all: the mirror was never drawn (`percent: 0`), the request was not routed to a backend (`no-route`,
-  `Upgrade`, `CONNECT`, L4, mode `mock`, stale view), or the route is not in the view (`kubectl describe httproute`:
+  `Upgrade`, `CONNECT`, L4, mode `mock` except a passthrough destination, stale view), or the route is not in the view (`kubectl describe httproute`:
   `RefNotPermitted` for a mirror in another namespace without a `ReferenceGrant`).
 
 The app's own answer never depends on the mirror, and the mirror's answer is discarded: a `500` from the mirror

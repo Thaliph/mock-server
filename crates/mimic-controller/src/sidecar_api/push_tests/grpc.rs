@@ -35,7 +35,7 @@ fn grpc_report() -> Report {
     grpc_report_of("/pkg.Users/Get", true)
 }
 
-fn grpc_report_of(path: &str, outbound: bool) -> Report {
+pub(super) fn grpc_report_of(path: &str, outbound: bool) -> Report {
     let mut report = Report::new(Some(pod_of("pay")));
     let body = framed();
     let headers = [("content-type", "application/grpc")];

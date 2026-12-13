@@ -220,3 +220,50 @@ fn cbr_13_without_ejection_the_planner_is_the_one_of_m2() {
         b.failed(Outcome::ConnectFailed);
     }
 }
+
+#[test]
+fn cbr_14_pick_unejected_bits_matches_predicate_and_picks_live_at_90pct_ejected() {
+    // 1) Draw-for-draw parity with predicate-based pick_unejected over 8 endpoints.
+    let set = endpoints(8);
+    for mask in [0u8, 0b0000_0001, 0b1111_1110, 0b1010_1010, 0b1111_1111] {
+        let bits = [u64::from(mask)];
+        let mut r1 = Rng(0xDEAD_BEEF_CAFE_BABEu64 ^ u64::from(mask));
+        let mut r2 = Rng(0xDEAD_BEEF_CAFE_BABEu64 ^ u64::from(mask));
+        let pred = set.pick_unejected(
+            Duration::ZERO,
+            |i| i as u32,
+            &mut |m| r1.below(m),
+            |a| (0..8).any(|i| (mask >> i) & 1 == 1 && addr(i + 1) == a),
+        );
+        let fast =
+            set.pick_unejected_bits(Duration::ZERO, |i| i as u32, &mut |m| r2.below(m), &bits);
+        assert_eq!(fast, pred);
+    }
+
+    // 2) Over 1000 endpoints with the first 90 % (900) ejected, fallback always picks 900..1000.
+    let n = 1000usize;
+    let list: Vec<SocketAddr> = (0..n)
+        .map(|i| SocketAddr::from(([10, 1, (i / 250) as u8, (i % 250) as u8 + 1], 8080)))
+        .collect();
+    let mut big = Endpoints::new(Duration::ZERO);
+    big.update(&list, Duration::ZERO);
+    let mut bits = vec![0u64; n.div_ceil(64)];
+    for i in 0..900 {
+        bits[i / 64] |= 1u64 << (i % 64);
+    }
+    let mut r = Rng(0x1234_5678_9ABC_DEF0u64);
+    for _ in 0..200 {
+        let got = big.pick_unejected_bits(Duration::ZERO, |i| i as u32, &mut |m| r.below(m), &bits);
+        let idx = got.expect("100 live endpoints remain");
+        assert!((900..1000).contains(&idx));
+    }
+
+    // 3) All 1000 ejected gives None.
+    for i in 900..1000 {
+        bits[i / 64] |= 1u64 << (i % 64);
+    }
+    assert_eq!(
+        big.pick_unejected_bits(Duration::ZERO, |_| 0, &mut |_| 0, &bits),
+        None
+    );
+}

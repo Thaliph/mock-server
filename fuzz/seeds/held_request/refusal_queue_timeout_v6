@@ -1,0 +1,3 @@
+X-Mimic-Error: queue-timeout
+X-Mimic-Endpoint: [fd00::7]:8080
+X-Mimic-Origin: inbound; pod=p-1

@@ -427,6 +427,34 @@ async fn pul_08_a_corrupted_outbound_is_a_500_that_is_logged_and_never_overwritt
 }
 
 #[tokio::test]
+async fn pul_08_an_unreadable_outbound_logs_once_per_streak() {
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
+    let s = setup(Options::default());
+    push_report(&s, "pay", SESSION, 1, &outbound_report(&[AUTHORITY])).await;
+    let good = stored_outbound(&s, "pay").await.expect("stored");
+    hdel_meta(&s, "pay", "outbound_digest").await;
+    let errors = || {
+        super::lines(&capture)
+            .into_iter()
+            .filter(|l| l["message"] == "stored report unreadable")
+            .count()
+    };
+
+    set_outbound(&s, "pay", "{\"version\":2,\"bogus\":1}").await;
+    for _ in 0..3 {
+        assert_eq!(pull(&s, "pay", None).await.status, 500);
+    }
+    assert_eq!(errors(), 1, "one line for the whole streak");
+
+    // An answer ends the streak: the next corruption logs again.
+    set_outbound(&s, "pay", &good).await;
+    assert_eq!(pull(&s, "pay", None).await.status, 200);
+    set_outbound(&s, "pay", "{\"version\":2,\"bogus\":1}").await;
+    assert_eq!(pull(&s, "pay", None).await.status, 500);
+    assert_eq!(errors(), 2);
+}
+
+#[tokio::test]
 async fn pul_08_a_projection_over_the_limit_is_a_507_warned_once_per_deployment() {
     let (capture, _guard) = crate::webhook::tests::capture_logs();
     let s = setup(Options {

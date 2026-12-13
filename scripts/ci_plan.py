@@ -2,13 +2,14 @@
 """Which CI jobs a change needs (spec FND-10, the `changes` job of .github/workflows/ci.yml).
 
     python3 -I scripts/ci_plan.py --event pull_request --changed FILE   # FILE: NUL-separated paths
-    python3 -I scripts/ci_plan.py --event push                          # every event but a pull request
+    python3 -I scripts/ci_plan.py --event push --changed FILE           # FILE: NUL-separated paths, empty -> full
 
 Prints one `key=true|false` line per output, for $GITHUB_OUTPUT. A file sets one or more categories
-(rust, image, chart, e2e, workflows, docs, spec); a file of no category sets `other`. A job's gate
-is set when one of its categories is. Everything is set (`full`) for `other`, a change under
-.github/, any event but a pull request, and a pull request with no changed file: an unknown change
-runs every job. The rules only add categories, so a mistake in them can only run more jobs.
+(rust, image, chart, e2e, workflows, tooling, docs, spec, trivy); a file outside every category and
+special path set sets `other`. A job's gate is set when one of its categories or special inputs is.
+Everything is set (`full`) for `other`, `workflows`, any event other than `pull_request` or `push`,
+and an empty changed-file list: an unknown change runs every job. The rules only add categories, so
+a mistake in them can only run more jobs.
 Unit tests: scripts/test_ci_plan.py.
 """
 
@@ -16,7 +17,7 @@ import argparse
 import sys
 from pathlib import Path
 
-CATEGORIES = ("rust", "image", "chart", "e2e", "workflows", "docs", "spec")
+CATEGORIES = ("rust", "image", "chart", "e2e", "workflows", "tooling", "docs", "spec", "trivy")
 
 # A path starts with one of the prefixes (a directory of the repository) or is one of the files.
 RUST_PREFIXES = ("crates/", "fuzz/")
@@ -29,8 +30,6 @@ RUST_FILES = frozenset(
         "scripts/cooldown-allowlist.toml",
         "scripts/check-cooldown.py",
         "scripts/test_check_cooldown.py",
-        "scripts/vendor-swagger-ui.py",
-        "scripts/test_vendor_swagger_ui.py",
         "scripts/check-test-messages.sh",
         "scripts/test_check_test_messages.sh",
         # Read by Rust tests at compile time (include_str!), so their assertions run with the rust gates:
@@ -49,14 +48,13 @@ IMAGE_FILES = frozenset(
         "rust-toolchain.toml",
         "Dockerfile",
         ".dockerignore",
-        ".trivyignore.yaml",
         "scripts/check-image.sh",
         "scripts/check-init-image.sh",
         "scripts/pinned-image.sh",
     }
 )
 
-# The chart and its checks: scripts/check-pins.sh reads images/, check-release.sh reads Cargo.toml.
+# The chart and its checks: scripts/check-pins.sh reads images/, Cargo.toml versions match Chart.yaml.
 CHART_PREFIXES = ("deploy/", "images/")
 CHART_FILES = frozenset(
     {
@@ -64,7 +62,10 @@ CHART_FILES = frozenset(
         "scripts/check-chart.sh",
         "scripts/check-release-chart.sh",
         "scripts/check-pins.sh",
-        "scripts/check-release.sh",
+        # ADM-68, ADM-69 run in the chart job, with the shared checks and the KEDA chart pin.
+        "scripts/check-autoscaling.sh",
+        "scripts/keda-chart.sh",
+        "scripts/lib/render-checks.sh",
         "scripts/check-dashboards.py",
         "scripts/test_check_dashboards.py",
         "scripts/pin-chart.sh",
@@ -73,19 +74,39 @@ CHART_FILES = frozenset(
 )
 
 E2E_PREFIXES = ("scripts/e2e/",)
-E2E_FILES = frozenset({"scripts/e2e.sh", "scripts/e2e-load.sh"})
+E2E_FILES = frozenset({"scripts/e2e.sh", "scripts/e2e-load.sh", "scripts/test_e2e_suites.py"})
 
-# Everything under .github is a workflow concern: it sets `full` (see below). So does the classifier
-# itself: a pull request that changes it runs every job.
+# Everything under .github (except narrowed workflow/scan files) is a workflow concern: it sets `full`
+# (see below). So does the classifier itself: a pull request or push that changes it runs every job.
 WORKFLOW_PREFIXES = (".github/",)
 WORKFLOW_FILES = frozenset({"scripts/ci_plan.py", "scripts/test_ci_plan.py"})
+WORKFLOW_SCAN_FILES = frozenset({".github/dependabot.yml", ".github/workflows/scorecard.yml"})
 
-# Markdown anywhere, the docs tree, and the scripts that check the release documentation.
+TOOLING_PREFIXES = (".claude/", ".agents/")
+TOOLING_FILES = frozenset({"scripts/lib/guard-command.sh"})
+
+# Markdown anywhere outside tooling, the docs tree, and the scripts that check the documentation:
+# release consistency, release notes, wiki publishing, and the threat model (THM-03, run in the docs job).
 DOCS_PREFIXES = ("docs/",)
 DOCS_SUFFIXES = (".md",)
-DOCS_FILES = frozenset({"scripts/release-notes.py", "scripts/test_release_notes.py", "scripts/publish-wiki.sh"})
+DOCS_FILES = frozenset(
+    {
+        "scripts/check-release.sh",
+        "scripts/release-notes.py",
+        "scripts/test_release_notes.py",
+        "scripts/publish-wiki.sh",
+        "scripts/check-threat-model.sh",
+        "scripts/test_check_threat_model.sh",
+    }
+)
 
 SPEC_FILES = frozenset({"docs/SPEC.md"})
+TRIVY_FILES = frozenset({".trivyignore.yaml"})
+
+VENDORED_UI_DIRS = ("crates/mimic-controller/ui",)
+VENDORED_UI_FILES = frozenset({"scripts/vendor-swagger-ui.py", "scripts/test_vendor_swagger_ui.py"})
+
+CHART_DOC_FILES = frozenset({"docs/wiki/Install.md", "docs/wiki/Operations.md"})
 
 # The gate of each job: it runs when one of its categories is set.
 GATES = {
@@ -95,20 +116,57 @@ GATES = {
     "codeql_actions": ("workflows",),
     "security": ("rust", "workflows"),
     "cooldown": ("rust",),
-    "vendored_ui": ("rust", "chart", "docs", "spec"),
+    "hooks": ("tooling",),
+    "docs": ("docs", "spec", "chart"),
     # The chart stage runs before e2e, so it runs whenever the images are built for e2e.
-    "chart": ("chart", "docs", "spec", "image", "e2e"),
-    "trivy_config": ("chart", "image"),
-    "image": ("image", "chart", "e2e"),
+    "chart": ("chart", "spec", "image", "e2e"),
+    "trivy_config": ("chart", "image", "trivy"),
+    "image": ("image", "chart", "e2e", "trivy"),
     "e2e": ("image", "chart", "e2e"),
     "e2e_load": ("image", "chart", "e2e"),
 }
 
-# The fuzz jobs (PRX-28, DSC-23, PUL-20, MCK-20, LDT-18, GRP-10, MSH-13): a directory entry matches itself and what is under it.
+# The e2e-autoscaling job (ADM-70, #455): the example, its script and the shared e2e apps, the chart's Prometheus templates and
+# values, the KEDA pins, and the code that decides and exposes the admission signal: the mesh modules of mimic-core (the
+# utilisation) and of the sidecar (the gauges), and the controller's admission view.
+AUTOSCALING_DIRS = ("deploy/autoscaling", "scripts/e2e", "crates/mimic-core/src/mesh", "crates/mimic-sidecar/src/mesh")
+AUTOSCALING_FILES = frozenset(
+    {
+        "scripts/e2e-autoscaling.sh",
+        "scripts/keda-chart.sh",
+        # Set the app and node images of the job.
+        "scripts/pinned-image.sh",
+        "images/Dockerfile",
+        "deploy/helm/mimic/Chart.yaml",
+        "deploy/helm/mimic/values.yaml",
+        "deploy/helm/mimic/templates/_monitoring.tpl",
+        "deploy/helm/mimic/templates/podmonitor.yaml",
+        "deploy/helm/mimic/templates/prometheus.yaml",
+        "deploy/helm/mimic/templates/prometheus-config.yaml",
+        "deploy/helm/mimic/templates/prometheus-networkpolicy.yaml",
+        "deploy/helm/mimic/templates/prometheus-rbac.yaml",
+        "crates/mimic-core/src/mesh/admission.rs",
+        "crates/mimic-sidecar/src/limits.rs",
+        "crates/mimic-controller/src/sidecar_api/admission.rs",
+    }
+)
+
+# The fuzz jobs (PRX-28, DSC-23, PUL-20, MCK-20, LDT-18, GRP-10, MSH-13, ADM-36): a directory entry matches itself and what is
+# under it. The HTTP/1 job also fuzzes the refusal readers (ADM-36).
 CODEC_DIRS = ("crates/mimic-core/src/proxy/http1", "fuzz")
-CODEC_FILES = frozenset({"crates/mimic-core/src/proxy.rs", "Cargo.toml", "Cargo.lock"})
-DISCOVERY_DIRS = ("crates/mimic-core/src/discovery", "crates/mimic-core/src/mock", "crates/mimic-core/src/load", "crates/mimic-core/src/grpc", "crates/mimic-core/src/mesh", "fuzz")
-DISCOVERY_FILES = frozenset({"crates/mimic-core/src/mock.rs", "crates/mimic-core/src/grpc.rs", "crates/mimic-core/src/mesh.rs"})
+CODEC_FILES = frozenset(
+    {
+        "crates/mimic-core/src/proxy.rs",
+        "crates/mimic-core/src/mesh/refusal.rs",
+        "crates/mimic-core/src/mesh/reason.rs",
+        "crates/mimic-core/src/load/answer.rs",
+        "crates/mimic-core/src/load/summary.rs",
+        "Cargo.toml",
+        "Cargo.lock",
+    }
+)
+DISCOVERY_DIRS = ("crates/mimic-core/src/discovery", "crates/mimic-core/src/asset", "crates/mimic-core/src/mock", "crates/mimic-core/src/load", "crates/mimic-core/src/grpc", "crates/mimic-core/src/mesh", "fuzz")
+DISCOVERY_FILES = frozenset({"crates/mimic-core/src/mock.rs", "crates/mimic-core/src/grpc.rs", "crates/mimic-core/src/mesh.rs", "crates/mimic-core/src/asset.rs"})
 
 
 def categories_of(path):
@@ -122,18 +180,33 @@ def categories_of(path):
         cats.add("chart")
     if path.startswith(E2E_PREFIXES) or path in E2E_FILES:
         cats.add("e2e")
-    if path.startswith(WORKFLOW_PREFIXES) or path in WORKFLOW_FILES:
+    if (path.startswith(WORKFLOW_PREFIXES) and path not in WORKFLOW_SCAN_FILES) or path in WORKFLOW_FILES:
         cats.add("workflows")
-    if path.startswith(DOCS_PREFIXES) or path.endswith(DOCS_SUFFIXES) or path in DOCS_FILES:
+    if path.startswith(TOOLING_PREFIXES) or path in TOOLING_FILES:
+        cats.add("tooling")
+    if not path.startswith(TOOLING_PREFIXES) and (
+        path.startswith(DOCS_PREFIXES) or path.endswith(DOCS_SUFFIXES) or path in DOCS_FILES
+    ):
         cats.add("docs")
     if path in SPEC_FILES:
         cats.add("spec")
+    if path in TRIVY_FILES:
+        cats.add("trivy")
     return cats
 
 
 def under(path, dirs, files):
     """The path is one of the files, or is a directory of `dirs` or under one (not `proxy_x` for `proxy`)."""
     return path in files or any(path == d or path.startswith(d + "/") for d in dirs)
+
+
+def is_special_path(path):
+    """Paths that open specific gates directly without setting a category or `other`."""
+    return (
+        under(path, AUTOSCALING_DIRS, AUTOSCALING_FILES)
+        or path in WORKFLOW_SCAN_FILES
+        or under(path, VENDORED_UI_DIRS, VENDORED_UI_FILES)
+    )
 
 
 def classify(event, paths):
@@ -143,12 +216,12 @@ def classify(event, paths):
     other = False
     for path in paths:
         found = categories_of(path)
-        if not found:
+        if not found and not is_special_path(path):
             other = True
         for c in found:
             cats[c] = True
 
-    full = event != "pull_request" or not paths or other or cats["workflows"]
+    full = event not in ("pull_request", "push") or not paths or other or cats["workflows"]
     if full:
         cats = {c: True for c in CATEGORIES}
 
@@ -157,6 +230,14 @@ def classify(event, paths):
     result["full"] = full
     for job, needed in GATES.items():
         result[f"gate_{job}"] = any(cats[c] for c in needed)
+    workflow_scan = any(p in WORKFLOW_SCAN_FILES for p in paths)
+    result["gate_codeql_actions"] |= workflow_scan
+    result["gate_security"] |= workflow_scan
+    result["gate_vendored_ui"] = full or any(under(p, VENDORED_UI_DIRS, VENDORED_UI_FILES) for p in paths)
+    result["gate_e2e_autoscaling"] = full or any(under(p, AUTOSCALING_DIRS, AUTOSCALING_FILES) for p in paths)
+    # The job needs the image and chart stages (its `needs` in ci.yml).
+    result["gate_image"] |= result["gate_e2e_autoscaling"]
+    result["gate_chart"] |= result["gate_e2e_autoscaling"] or any(p in CHART_DOC_FILES for p in paths)
     result["gate_fuzz_http1"] = full or any(under(p, CODEC_DIRS, CODEC_FILES) for p in paths)
     result["gate_fuzz_discovery"] = full or any(under(p, DISCOVERY_DIRS, DISCOVERY_FILES) for p in paths)
     return result
@@ -171,7 +252,7 @@ def read_paths(path):
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--event", required=True, help="the GitHub event name")
-    parser.add_argument("--changed", help="NUL-separated paths changed by the pull request")
+    parser.add_argument("--changed", help="NUL-separated paths changed by the pull request or push")
     args = parser.parse_args(argv)
 
     if args.event == "pull_request" and args.changed is None:

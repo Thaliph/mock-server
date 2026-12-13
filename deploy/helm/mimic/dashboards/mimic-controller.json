@@ -417,7 +417,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Time to answer one admission request. With failurePolicy Fail a slow webhook stalls rollouts.",
+      "description": "Time to answer one admission request. With failurePolicy Ignore a slow webhook (over 2 s) gives pods without a sidecar.",
       "fieldConfig": {
         "defaults": {
           "custom": {

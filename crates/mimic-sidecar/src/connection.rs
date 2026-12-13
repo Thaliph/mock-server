@@ -8,6 +8,7 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mimic_core::mock::{Opaque, OpaqueAction, opaque as opaque_action};
 use mimic_core::proxy::authority::{http1_request_host, normalise_authority};
 use mimic_core::proxy::tls::{ClientHello, Parsed, Reason, parse_client_hello};
 use mimic_core::proxy::{DETECT_LIMIT, Detection, detect};
@@ -107,29 +108,105 @@ pub(crate) async fn handle(
     };
     // Whether a passthrough entry makes this connection one of discovery's.
     let mut passthrough = false;
+    // When the first byte of a passthrough connection arrived: one stall from it (spec §8).
+    let mut first_byte = None;
+    // The kind of an opaque connection that mock relays (spec §8 "Opaque TCP in mock").
+    let mut relaying = None;
     if let Some(mock) = &mock {
-        match mock_first(&mut client, mock, dst, stall, abort.as_mut()).await {
+        match mock_first(&mut client, mock, dst, stall, MOCK_WAIT, abort.as_mut()).await {
             MockFirst::Route(route) => {
                 serve_mock(&shared, mock, dst, started, client, route, abort.as_mut()).await;
                 return;
             }
-            MockFirst::Passthrough(buf) => {
+            MockFirst::Passthrough(buf, first) => {
                 mock.connection("passthrough");
                 passthrough = true;
                 read = buf;
+                first_byte = Some(first);
             }
-            MockFirst::Other(buf) => read = buf,
+            MockFirst::Other(buf) => {
+                let kind = if buf.is_empty() {
+                    Opaque::Silent
+                } else {
+                    Opaque::Tcp
+                };
+                // Opaque traffic carries no name: only the IP entries match it (spec §8).
+                let listed = mock.passthrough().matches(None, dst.ip());
+                match opaque_action(kind, listed, mock.tcp()) {
+                    OpaqueAction::Passthrough => {
+                        mock.connection("passthrough");
+                        passthrough = true;
+                        read = buf;
+                    }
+                    OpaqueAction::Relay => {
+                        relaying = Some(if buf.is_empty() { "silent" } else { "tcp" });
+                        read = buf;
+                    }
+                    OpaqueAction::Close => {
+                        refuse_opaque(&shared, mock, dst, started, "tcp", buf.len());
+                        return;
+                    }
+                    OpaqueAction::Wait => {
+                        // Never connected: the client's first bytes decide, until the stall
+                        // after the accept (30 s by default).
+                        let left = stall.saturating_sub(started.elapsed());
+                        match mock_first(&mut client, mock, dst, stall, left, abort.as_mut()).await
+                        {
+                            MockFirst::Route(route) => {
+                                serve_mock(
+                                    &shared,
+                                    mock,
+                                    dst,
+                                    started,
+                                    client,
+                                    route,
+                                    abort.as_mut(),
+                                )
+                                .await;
+                                return;
+                            }
+                            MockFirst::Passthrough(buf, _) => {
+                                mock.connection("passthrough");
+                                passthrough = true;
+                                read = buf;
+                                // Silent for the 1 s of §8: the byte relay (spec §7.9).
+                                route = None;
+                            }
+                            MockFirst::Other(buf) => {
+                                refuse_opaque(&shared, mock, dst, started, "silent", buf.len());
+                                return;
+                            }
+                            // Closed, or stalled in an incomplete prefix: still a refused
+                            // connection, written and counted once.
+                            MockFirst::Gone => {
+                                refuse_opaque(&shared, mock, dst, started, "silent", 0);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
             MockFirst::Gone => return,
         }
     }
-    // An in-scope Service is balanced per request when the client speaks cleartext HTTP (spec
-    // §7.9): what it sends first decides, so the original destination is not dialled yet.
-    let route = if mock.is_none() { route } else { None };
+    // An in-scope Service is balanced (spec §7.9): what the client sends first decides, so the
+    // original destination is not dialled yet. In mock only a passthrough connection is, from
+    // the bytes read for §8; one silent for the 1 s of §8 keeps the byte relay ("Passthrough
+    // connections in `mock`", #549).
+    let route = route.filter(|_| mock.is_none() || (passthrough && !read.is_empty()));
     // Balanced per connection (spec §7.9 "L4 balancing"), and the §5 decision made on the way.
     let mut balanced = None;
     let mut decided = None;
     if let Some((mesh, backend)) = route {
-        match mesh_first(&mut client, stall, abort.as_mut()).await {
+        match mesh_first(
+            &mut client,
+            std::mem::take(&mut read),
+            first_byte,
+            stall,
+            abort.as_mut(),
+        )
+        .await
+        {
             MeshFirst::Http(h2, buf) => {
                 let routed = Routed {
                     mesh,
@@ -138,8 +215,9 @@ pub(crate) async fn handle(
                     started,
                     tls: None,
                 };
-                let stream = Stream::plain_with_prefix(client, buf.clone());
-                serve_mesh(&shared, routed, stream, &buf, h2, abort.as_mut()).await;
+                let passthrough = passthrough || listed(&shared, &buf, dst);
+                let stream = Stream::plain_with_prefix(client, buf);
+                serve_mesh(&shared, routed, stream, h2, passthrough, abort.as_mut()).await;
                 return;
             }
             MeshFirst::Relay(buf) => read = buf,
@@ -155,7 +233,17 @@ pub(crate) async fn handle(
                             started,
                             tls: None,
                         };
-                        serve_mesh_tls(&shared, routed, client, read, plan, abort.as_mut()).await;
+                        let passthrough = passthrough || listed(&shared, &read, dst);
+                        serve_mesh_tls(
+                            &shared,
+                            routed,
+                            client,
+                            read,
+                            plan,
+                            passthrough,
+                            abort.as_mut(),
+                        )
+                        .await;
                         return;
                     }
                     other => {
@@ -223,6 +311,8 @@ pub(crate) async fn handle(
         mock: None,
         balanced,
         counted: false,
+        traffic: "tcp",
+        relayed: None,
     };
     let mut upstream = upstream;
     let first = first_bytes(&mut client, &mut upstream, read, stall, abort.as_mut()).await;
@@ -265,6 +355,11 @@ pub(crate) async fn handle(
     {
         conn.mock = Some(mock.clone());
     }
+    conn.traffic = match (&first, relaying) {
+        (_, Some(traffic)) => traffic,
+        (First::Opaque { .. }, None) => "silent",
+        (First::Client(..), None) => "tcp",
+    };
     let served = match first {
         First::Client(detection, buf) => {
             tracing::debug!(direction = direction.as_str(), %dst, ?detection, "protocol detected");
@@ -305,6 +400,7 @@ pub(crate) async fn handle(
         && matches!(served, Served::Tunnel(..))
     {
         mock.connection("tunnel");
+        conn.relayed = Some(mock.relayed(dst, conn.traffic));
     }
     conn.serve(
         served,
@@ -313,6 +409,34 @@ pub(crate) async fn handle(
         abort.as_mut(),
     )
     .await;
+}
+
+/// A `tcp` or `silent` connection that `refuse` closes (spec §8 "Opaque TCP in mock"): nothing
+/// was connected. Written with its `traffic`, and logged once per destination and mode period.
+fn refuse_opaque(
+    shared: &Arc<Shared>,
+    mock: &Mock,
+    dst: SocketAddr,
+    started: Instant,
+    traffic: &'static str,
+    bytes_in: usize,
+) {
+    let conn = Conn {
+        shared,
+        direction: Direction::Outbound,
+        dst,
+        started,
+        tls: false,
+        sni: None,
+        interception: None,
+        mock: None,
+        balanced: None,
+        counted: false,
+        traffic: "tcp",
+        relayed: None,
+    };
+    conn.mock_closed_as(mock, "tcp", bytes_in as u64, Some(traffic));
+    mock.refused(dst, traffic);
 }
 
 /// The §5 decision for a ClientHello in `buf` sent to `dst`.
@@ -333,6 +457,14 @@ fn tls_decision(shared: &Shared, buf: &[u8], dst: SocketAddr) -> Option<Result<P
     matches!(detect(buf), Detection::Tls { .. }).then(|| decide_tls(shared, buf, dst))
 }
 
+/// Whether `MIMIC_MOCK_PASSTHROUGH` lists the connection whose first bytes are `buf`, with the
+/// key of §8: the authority of the first request, the SNI of a ClientHello (spec §7.9).
+fn listed(shared: &Shared, buf: &[u8], dst: SocketAddr) -> bool {
+    shared
+        .mock()
+        .is_some_and(|mock| matches!(pick(mock, &detect(buf), buf, dst, false), Pick::Passthrough))
+}
+
 /// An in-scope connection the mesh balances.
 struct Routed {
     mesh: MeshState,
@@ -351,13 +483,14 @@ struct TlsRoute {
 }
 
 /// Serves a connection per request over the pods of its Service (spec §7.9); `client` starts
-/// with the bytes already read.
+/// with the bytes already read. `passthrough`: the connection matches `MIMIC_MOCK_PASSTHROUGH`,
+/// decided once (spec §7.9 "Passthrough connections in `mock`").
 async fn serve_mesh(
     shared: &Arc<Shared>,
     routed: Routed,
     client: Stream,
-    first: &[u8],
     h2: bool,
+    passthrough: bool,
     abort: Pin<&mut (impl Future<Output = ()> + Send)>,
 ) {
     let direction = Direction::Outbound;
@@ -383,6 +516,8 @@ async fn serve_mesh(
         mock: None,
         balanced: None,
         counted: false,
+        traffic: "tcp",
+        relayed: None,
     };
     let origin = tls.map(|t| t.origin);
     shared.proxy().connection(
@@ -391,11 +526,7 @@ async fn serve_mesh(
         &conn.authority(false),
     );
     // A passthrough destination is never mocked (spec §8), as on the byte relay.
-    let detection = if h2 { Detection::H2 } else { Detection::Http1 };
-    let mock = shared
-        .mock()
-        .filter(|mock| !matches!(pick(mock, &detection, first, dst, false), Pick::Passthrough))
-        .cloned();
+    let mock = shared.mock().filter(|_| !passthrough).cloned();
     let serving = Serving::new(
         mesh.clone(),
         backend.clone(),
@@ -462,13 +593,15 @@ async fn serve_mesh(
 /// An in-scope connection whose TLS §5 intercepts (spec §7.9 "Intercepted TLS"): the app's
 /// handshake is answered at once, with the ALPN protocol the sidecar chooses, since no pod was
 /// connected yet; the decrypted requests go to the pods over TLS verified against the name
-/// the app called (its SNI, else the Service name), never the IP.
+/// the app called (its SNI, else the Service name), never the IP. `passthrough` is decided by the
+/// SNI, never by the decrypted bytes (spec §7.9).
 async fn serve_mesh_tls(
     shared: &Arc<Shared>,
     routed: Routed,
     client: TcpStream,
     hello: Vec<u8>,
     plan: Plan,
+    passthrough: bool,
     abort: Pin<&mut (impl Future<Output = ()> + Send)>,
 ) {
     let mut abort = abort;
@@ -495,6 +628,8 @@ async fn serve_mesh_tls(
         mock: None,
         balanced: None,
         counted: false,
+        traffic: "tcp",
+        relayed: None,
     };
     let accepted = tls
         .accept(client, hello, &plan, alpn.map(<[u8]>::to_vec))
@@ -522,7 +657,7 @@ async fn serve_mesh_tls(
         ..routed
     };
     if alpn == Some(b"h2") {
-        serve_mesh(shared, routed, client, &[], true, abort.as_mut()).await;
+        serve_mesh(shared, routed, client, true, passthrough, abort.as_mut()).await;
         return;
     }
     // A client that agreed no ALPN may speak anything: what it sends first decides, and a
@@ -533,8 +668,8 @@ async fn serve_mesh_tls(
     match found {
         Decrypted::Found(detected @ (Detection::Http1 | Detection::H2), buf) => {
             let h2 = detected == Detection::H2;
-            let stream = client.with_prefix(buf.clone());
-            serve_mesh(shared, routed, stream, &buf, h2, abort.as_mut()).await;
+            let stream = client.with_prefix(buf);
+            serve_mesh(shared, routed, stream, h2, passthrough, abort.as_mut()).await;
         }
         found => {
             // Not HTTP: one pod, over TLS verified as above, and the bytes relayed.
@@ -610,19 +745,38 @@ enum MeshFirst {
 
 /// Waits for the first bytes of the client without connecting: at most [`MESH_WAIT`] for the
 /// first byte (after that the byte relay connects and detects a server-first protocol), then the usual stall of an incomplete prefix, and for
-/// an HTTP/1 request until its head is whole.
+/// an HTTP/1 request until its head is whole. `buf` holds the bytes already read (§8 in mock):
+/// they come first, are not read again and not dropped, and the stall runs from `first`, when
+/// the first of them arrived.
 async fn mesh_first(
     client: &mut TcpStream,
+    mut buf: Vec<u8>,
+    first: Option<Instant>,
     stall: Duration,
     abort: impl Future<Output = ()>,
 ) -> MeshFirst {
     let mut abort = pin!(abort);
-    let mut buf = Vec::new();
     let silent = tokio::time::sleep(MESH_WAIT);
     let mut silent = pin!(silent);
-    let deadline = tokio::time::sleep(stall);
+    let start = first.map_or_else(tokio::time::Instant::now, tokio::time::Instant::from_std);
+    let deadline = tokio::time::sleep_until(start + stall);
     let mut deadline = pin!(deadline);
     loop {
+        if !buf.is_empty() {
+            match detect(&buf) {
+                Detection::NeedMore => {}
+                Detection::H2 => return MeshFirst::Http(true, buf),
+                Detection::Http1 => match mesh::head_kind(&buf) {
+                    mesh::Head::Partial => {}
+                    mesh::Head::Relay => return MeshFirst::Relay(buf),
+                    mesh::Head::Routed => return MeshFirst::Http(false, buf),
+                },
+                _ => return MeshFirst::Other(buf),
+            }
+            if buf.len() >= DETECT_LIMIT {
+                return MeshFirst::Relay(buf);
+            }
+        }
         let mut chunk = [0u8; READ_CHUNK];
         let want = READ_CHUNK.min(DETECT_LIMIT.saturating_sub(buf.len()).max(1));
         tokio::select! {
@@ -634,19 +788,6 @@ async fn mesh_first(
                         deadline.as_mut().reset(tokio::time::Instant::now() + stall);
                     }
                     buf.extend_from_slice(&chunk[..n]);
-                    match detect(&buf) {
-                        Detection::NeedMore => {}
-                        Detection::H2 => return MeshFirst::Http(true, buf),
-                        Detection::Http1 => match mesh::head_kind(&buf) {
-                            mesh::Head::Partial => {}
-                            mesh::Head::Relay => return MeshFirst::Relay(buf),
-                            mesh::Head::Routed => return MeshFirst::Http(false, buf),
-                        },
-                        _ => return MeshFirst::Other(buf),
-                    }
-                    if buf.len() >= DETECT_LIMIT {
-                        return MeshFirst::Relay(buf);
-                    }
                 }
                 _ => return MeshFirst::Gone,
             },
@@ -703,6 +844,8 @@ async fn serve_mock(
         mock: None,
         balanced: None,
         counted: false,
+        traffic: "tcp",
+        relayed: None,
     };
     match route {
         MockRoute::Http(h2, buf, first) => {
@@ -813,28 +956,29 @@ enum MockFirst {
     /// Served by the mock.
     Route(MockRoute),
     /// Handled as in discovery (`MIMIC_MOCK_PASSTHROUGH`): the bytes read, to detect again once
-    /// connected.
-    Passthrough(Vec<u8>),
+    /// connected, and when the first one arrived.
+    Passthrough(Vec<u8>, Instant),
     /// Anything else: the bytes read so far (possibly none), to detect again once connected.
     Other(Vec<u8>),
     /// The client closed, failed or was told to stop: nothing is dialled.
     Gone,
 }
 
-/// Waits for the first bytes of the client without connecting (spec §8): at most
-/// [`MOCK_WAIT`] for the first byte (a server-first protocol), then the usual stall of an
+/// Waits for the first bytes of the client without connecting (spec §8): at most `wait` for
+/// the first byte ([`MOCK_WAIT`] for a server-first protocol), then the usual stall of an
 /// incomplete prefix.
 async fn mock_first(
     client: &mut TcpStream,
     mock: &Mock,
     dst: SocketAddr,
     stall: Duration,
+    wait: Duration,
     abort: impl Future<Output = ()>,
 ) -> MockFirst {
     let mut abort = pin!(abort);
     let mut buf = Vec::new();
     let mut first = None;
-    let silent = tokio::time::sleep(MOCK_WAIT);
+    let silent = tokio::time::sleep(wait);
     let mut silent = pin!(silent);
     // One deadline from the first byte, not one per read: a client trickling bytes is cut too.
     let deadline = tokio::time::sleep(stall);
@@ -852,7 +996,7 @@ async fn mock_first(
                     return MockFirst::Gone;
                 }
                 if matches!(pick(mock, &detection, &buf, dst, false), Pick::Passthrough) {
-                    return MockFirst::Passthrough(buf);
+                    return MockFirst::Passthrough(buf, first.unwrap_or_else(Instant::now));
                 }
                 return MockFirst::Route(MockRoute::Http(
                     false,
@@ -876,7 +1020,9 @@ async fn mock_first(
                     }
                     match pick(mock, &detection, &buf, dst, true) {
                         Pick::More => {}
-                        Pick::Passthrough => return MockFirst::Passthrough(buf),
+                        Pick::Passthrough => {
+                            return MockFirst::Passthrough(buf, first.unwrap_or_else(Instant::now));
+                        }
                         Pick::Mock => {
                             let at = first.unwrap_or_else(Instant::now);
                             return MockFirst::Route(MockRoute::at(detection, buf, at));
@@ -918,6 +1064,11 @@ struct Conn<'a> {
     balanced: Option<(Arc<str>, SocketAddr, u32)>,
     /// The connection was counted in the connection metrics already (one that left `hyper`).
     counted: bool,
+    /// An opaque cleartext tunnel: `tcp` (the client spoke first) or `silent` (#608).
+    traffic: &'static str,
+    /// The mode period in which the tunnel was counted as a relayed connection (spec §8
+    /// "Relayed connections").
+    relayed: Option<u64>,
 }
 
 impl Conn<'_> {
@@ -1066,8 +1217,14 @@ impl Conn<'_> {
             tap.tunnel(kind, dst, self.tls, self.sni.clone(), None);
         }
         // TLS passed through and decrypted opaque streams are not kept by the mock; non-HTTP
-        // cleartext tunnels are (spec §8 "Switching").
+        // cleartext tunnels are (spec §8 "Switching"), unless the policy is `refuse` and no
+        // passthrough IP entry matches them (#608).
         let closes = self.mock.as_ref().filter(|_| protocol == "tls" || self.tls);
+        let refusable = self
+            .shared
+            .mock()
+            .filter(|_| direction == Direction::Outbound && protocol == "tcp" && !self.tls)
+            .filter(|mock| !mock.passthrough().matches(None, dst.ip()));
         let tunnelled = opaque::tunnel(
             &mut client,
             &mut upstream,
@@ -1076,15 +1233,16 @@ impl Conn<'_> {
             early,
             abort.as_mut(),
             async {
-                match closes {
-                    Some(mock) => mock.entered().await,
-                    None => std::future::pending().await,
+                match (closes, refusable) {
+                    (Some(mock), _) => mock.entered().await,
+                    (None, Some(mock)) => mock.guard_tunnel(dst, self.traffic, self.relayed).await,
+                    (None, None) => std::future::pending().await,
                 }
             },
         )
         .await;
         if tunnelled.outcome == access::Outcome::MockClosed
-            && let Some(mock) = closes
+            && let Some(mock) = closes.or(refusable)
         {
             mock.connection("closed");
         }
@@ -1113,6 +1271,7 @@ impl Conn<'_> {
                 .map(|(backend, ..)| backend.to_string()),
             upstream: self.balanced.as_ref().map(|(_, upstream, _)| *upstream),
             attempts: self.balanced.as_ref().map(|(.., attempts)| *attempts),
+            traffic: None,
         });
     }
 }
@@ -1281,6 +1440,17 @@ impl Conn<'_> {
     /// A connection the mock closes (spec §8): counted and written as a `connection` line with
     /// `result: mock_closed`; nothing was sent to the destination.
     fn mock_closed(&self, mock: &Mock, protocol: &'static str, bytes_in: u64) {
+        self.mock_closed_as(mock, protocol, bytes_in, None);
+    }
+
+    /// The same, with the `traffic` of a connection that the TCP policy closed (#608).
+    fn mock_closed_as(
+        &self,
+        mock: &Mock,
+        protocol: &'static str,
+        bytes_in: u64,
+        traffic: Option<&'static str>,
+    ) {
         mock.connection("closed");
         self.shared
             .proxy()
@@ -1298,6 +1468,7 @@ impl Conn<'_> {
             backend: None,
             upstream: None,
             attempts: None,
+            traffic,
         });
     }
 }
@@ -1504,7 +1675,64 @@ async fn first_bytes(
 
 #[cfg(test)]
 mod settings_tests {
-    use super::could_be_h2_settings;
+    use std::time::{Duration, Instant};
+
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::{Early, First, could_be_h2_settings, first_bytes};
+
+    /// A connected pair: `(the end the code reads, the other end)`.
+    async fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let far = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        (listener.accept().await.unwrap().0, far)
+    }
+
+    #[tokio::test]
+    async fn grp_72_a_shutdown_ends_the_wait_for_the_client_after_the_settings() {
+        // The destination wrote the header of its SETTINGS, the client wrote nothing, and the
+        // stall is far off: only the end of the grace can end the wait, at once.
+        let (mut client, _silent_client) = pair().await;
+        let (mut upstream, mut server) = pair().await;
+        server
+            .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let (abort, aborted) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            first_bytes(
+                &mut client,
+                &mut upstream,
+                Vec::new(),
+                Duration::from_secs(30),
+                async {
+                    let _ = aborted.await;
+                },
+            )
+            .await
+        });
+        // The detection reads the SETTINGS header and waits for the client.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!task.is_finished(), "the wait ended before the shutdown");
+        let fired = Instant::now();
+        abort.send(()).unwrap();
+        let first = tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("the shutdown ends the wait at once")
+            .unwrap();
+        assert!(fired.elapsed() < Duration::from_millis(500));
+        match first {
+            First::Opaque {
+                to_upstream,
+                to_client,
+                early: Some(Early::Shutdown),
+            } => assert!(to_upstream.is_empty() && to_client.is_empty()),
+            _ => panic!("expected an opaque tunnel ended by the shutdown"),
+        }
+    }
 
     #[test]
     fn grp_37_only_the_header_of_a_settings_frame_is_one() {

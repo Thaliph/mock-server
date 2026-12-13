@@ -72,8 +72,10 @@ A pod that cannot be injected is admitted unchanged with the annotation
 HTTP, `tcpSocket` and `grpc` probes of the app are rewritten to go through the sidecar admin port, so
 that they keep working while traffic is redirected. Probe requests are never recorded.
 
-The webhook **fails closed** (`failurePolicy: Fail`): while the controller is unavailable, creating
-pods in the selected scope fails. This is why the chart runs two replicas and a PodDisruptionBudget.
+The webhook **fails open** (`failurePolicy: Ignore`, `timeoutSeconds: 2`): while the controller is
+unavailable, pods in the selected scope start without a sidecar. Pod creation never fails because of
+mimic. The chart runs two replicas and a PodDisruptionBudget to keep this rare. See
+[Operations](Operations#pods-without-a-sidecar).
 
 ## `MimicWorkload`
 

@@ -332,7 +332,7 @@ impl Backend {
         let mut state = lock(&self.state);
         let restored = state.outlier.reconcile(policy, addrs, age);
         state.policy = policy.clone();
-        let ejected = state.outlier.ejected_count(age);
+        let ejected = state.outlier.ejected_count_mut(age);
         state.set.set_window(window);
         state.set.update(addrs, age);
         let mut old: BTreeMap<SocketAddr, Arc<Endpoint>> =
@@ -383,7 +383,7 @@ impl Backend {
             let addrs: Vec<SocketAddr> = state.endpoints.iter().map(|e| e.addr).collect();
             let policy = state.policy.clone();
             let restored = state.outlier.reconcile(&policy, &addrs, now);
-            (restored, state.outlier.ejected_count(now))
+            (restored, state.outlier.ejected_count_mut(now))
         };
         self.restored(&restored, ejected, &router.metrics);
     }
@@ -392,12 +392,14 @@ impl Backend {
     /// ejection it causes is counted and logged.
     pub(crate) fn record(&self, router: &Router, addr: SocketAddr, outcome: outlier::Outcome) {
         let now = router.started.elapsed();
-        let (ejection, ejected) = {
+        let outcome = {
             let mut state = lock(&self.state);
-            let ejection = state.outlier.record(addr, outcome, now);
-            (ejection, state.outlier.ejected_count(now))
+            state
+                .outlier
+                .record(addr, outcome, now)
+                .map(|ejection| (ejection, state.outlier.ejected_count_mut(now)))
         };
-        let Some(ejection) = ejection else {
+        let Some((ejection, ejected)) = outcome else {
             return;
         };
         router
@@ -415,15 +417,10 @@ impl Backend {
         );
     }
 
-    /// Whether every endpoint of the port is ejected now.
+    /// Whether every endpoint of the port is ejected now (O(1) between expirations, #551).
     fn all_ejected(&self, router: &Router) -> bool {
         let now = router.started.elapsed();
-        let state = lock(&self.state);
-        !state.endpoints.is_empty()
-            && state
-                .endpoints
-                .iter()
-                .all(|e| state.outlier.is_ejected(e.addr, now))
+        lock(&self.state).outlier.all_ejected(now)
     }
 
     /// The breaker takes a request (spec §7.9 "Circuit breaker"): its slot, or `Err` when the
@@ -507,34 +504,32 @@ impl Backend {
     pub(crate) fn plan(&self, router: &Router, planner: &mut Planner) -> Plan {
         let now = router.started.elapsed();
         let avoid_now = now_ms();
-        let state = lock(&self.state);
+        let state = &mut *lock(&self.state);
         let mut draw = |n: usize| router.draw(n);
-        let outlier = &state.outlier;
-        let next = planner.next_unejected(
+        let ejected_bits = state.outlier.ejected_bits(now);
+        let next = planner.next_unejected_bits(
             &state.set,
             now,
             |i| state.endpoints[i].load(avoid_now),
             &mut draw,
-            |addr| outlier.is_ejected(addr, now),
+            ejected_bits,
         );
         match next {
             Next::Pod(addr) => {
                 let Some(endpoint) = state.endpoint(addr).cloned() else {
                     return Plan::Stop;
                 };
-                drop(state);
                 endpoint.in_flight.fetch_add(1, Ordering::AcqRel);
                 endpoint.gauge.inc();
                 Plan::Pod(InFlight(endpoint))
             }
             Next::Original => Plan::Original,
             Next::Stop => {
-                let all = !state.endpoints.is_empty()
-                    && state
-                        .endpoints
-                        .iter()
-                        .all(|e| state.outlier.is_ejected(e.addr, now));
-                if all { Plan::AllEjected } else { Plan::Stop }
+                if state.outlier.all_ejected(now) {
+                    Plan::AllEjected
+                } else {
+                    Plan::Stop
+                }
             }
         }
     }
@@ -824,7 +819,7 @@ impl Router {
                     .ips
                     .first()
                     .map(|ip| SocketAddr::new(ip.to_canonical(), *port));
-                self.metrics.backend_seen(&label);
+                self.metrics.backend_seen(&backend.service, &label);
                 let outliers = &service.policy.outlier_detection;
                 for gone in backend.update(&addrs, window, age, outliers, &self.metrics) {
                     self.metrics.left(&backend.label, gone, now);
@@ -945,5 +940,64 @@ mod tests {
                 "parallel to the set"
             );
         }
+    }
+
+    #[test]
+    fn cbr_14_backend_record_admit_and_plan_handle_10000_endpoints_cleanly() {
+        let mut policy = mimic_core::mesh::policy::defaults();
+        policy.outlier_detection.consecutive_failures = 1;
+        policy.outlier_detection.max_ejection_percent = 100;
+        let retry = Arc::new(ServiceRetry::new(&policy));
+        let backend = Backend::new(
+            "shop/cart",
+            "shop/cart:80".to_string(),
+            retry,
+            &policy.outlier_detection,
+        );
+        let metrics = MeshMetrics::new(10_000);
+        let addrs: Vec<SocketAddr> = (0..10_000usize)
+            .map(|i| SocketAddr::from(([10, 0, (i / 250) as u8, (i % 250) as u8 + 1], 8080)))
+            .collect();
+        backend.update(
+            &addrs,
+            Duration::ZERO,
+            Duration::ZERO,
+            &policy.outlier_detection,
+            &metrics,
+        );
+        let router = Router::new(&crate::mesh::MeshConfig::default());
+        let target = addrs[9_999];
+
+        // 0 % ejected: admit succeeds, record healthy ejects nothing.
+        let p = backend.admit(&router).expect("0% admitted");
+        drop(p);
+        backend.record(&router, target, outlier::Outcome::Head(200));
+
+        // 50 % ejected (ejected sorting first).
+        for &a in addrs.iter().take(5_000) {
+            backend.record(&router, a, outlier::Outcome::Reset);
+        }
+        let p = backend.admit(&router).expect("50% admitted");
+        drop(p);
+        backend.record(&router, target, outlier::Outcome::Head(200));
+
+        // 90 % ejected (first 9000): plan still selects from live 9000..10000.
+        for &a in addrs.iter().skip(5_000).take(4_000) {
+            backend.record(&router, a, outlier::Outcome::Reset);
+        }
+        let mut planner = Planner::new(0);
+        let Plan::Pod(picked) = backend.plan(&router, &mut planner) else {
+            panic!("live endpoints remain at 90%");
+        };
+        let picked_addr = picked.0.addr;
+        drop(picked);
+        assert!(addrs[9_000..].contains(&picked_addr));
+
+        // 100 % ejected: admit refuses all_ejected, record is a no-op.
+        for &a in addrs.iter().skip(9_000) {
+            backend.record(&router, a, outlier::Outcome::Reset);
+        }
+        assert!(backend.admit(&router).is_err());
+        backend.record(&router, target, outlier::Outcome::Head(200));
     }
 }

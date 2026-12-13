@@ -124,6 +124,8 @@ pub fn users_set(head_ms: u64) -> EgressSet {
 
 pub struct Rig {
     pub addr: SocketAddr,
+    /// The original destination of the connections, unless `Options::original` maps them.
+    pub dst: SocketAddr,
     pub metrics: Arc<Metrics>,
     pub logs: Logs,
     pub mode: ModeState,
@@ -170,6 +172,15 @@ pub struct Options {
     pub dst: Option<SocketAddr>,
     /// The mesh state of the listener (its metrics registered in the rig's).
     pub mesh: Option<mimic_sidecar::mesh::MeshState>,
+    /// The directory whose `trust/0/image-ca.pem` the sidecar trusts for destinations.
+    pub trust: Option<PathBuf>,
+    /// `MIMIC_MOCK_TCP` (default `relay`).
+    pub tcp: Option<mimic_core::mock::TcpPolicy>,
+    /// The state file of the mode (default none).
+    pub state_file: Option<PathBuf>,
+    /// The original destination of each connection, instead of `dst` (default the rig's
+    /// destination).
+    pub original: Option<OriginalDst>,
 }
 
 /// A destination that counts the connections it accepts.
@@ -275,6 +286,10 @@ pub async fn rig_with(
         mode: start,
         dst: fixed,
         mesh,
+        trust,
+        tcp,
+        state_file,
+        original: mapped,
     } = options;
     let (dst, accepted, received, closed) = destination(dest).await;
     let dst = fixed.unwrap_or(dst);
@@ -283,6 +298,8 @@ pub async fn rig_with(
     let config = ModeConfig {
         mode: start.unwrap_or(Mode::Mock),
         factor,
+        tcp: tcp.unwrap_or_default(),
+        state_file: state_file.unwrap_or_default(),
         ..ModeConfig::default()
     };
     let mode = ModeState::start(&config, &mut metrics).await;
@@ -303,7 +320,7 @@ pub async fn rig_with(
     let proxy = ProxyMetrics::register(&mut metrics, 50);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let original: OriginalDst = Arc::new(move |_| Ok(dst));
+    let original: OriginalDst = mapped.unwrap_or_else(|| Arc::new(move |_| Ok(dst)));
     let mut shared = Shared::new(vec![addr], tunnel, original)
         .with_proxy_metrics(proxy)
         .with_mock(mock.clone());
@@ -313,7 +330,7 @@ pub async fn rig_with(
             Exclusions::parse(tls.exclude).unwrap(),
             tls.ca,
             Vec::<PathBuf>::new(),
-            PathBuf::new(),
+            trust.unwrap_or_default(),
             metrics,
         ));
     }
@@ -335,6 +352,7 @@ pub async fn rig_with(
     );
     Rig {
         addr,
+        dst,
         metrics: Arc::new(metrics),
         logs,
         mode,

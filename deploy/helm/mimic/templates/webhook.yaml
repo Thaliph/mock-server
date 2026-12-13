@@ -52,10 +52,10 @@ webhooks:
         - key: kubernetes.io/metadata.name
           operator: NotIn
           values: {{ toJson $excluded }}
-    failurePolicy: Fail
+    failurePolicy: Ignore
     sideEffects: None
     reinvocationPolicy: IfNeeded
-    timeoutSeconds: 5
+    timeoutSeconds: 2
     admissionReviewVersions: [v1]
   # Namespace labelled selected: only pods of a deployment named by a MimicWorkload.
   - name: workload.inject.mimic.platform.io
@@ -79,10 +79,10 @@ webhooks:
         - key: kubernetes.io/metadata.name
           operator: NotIn
           values: {{ toJson $excluded }}
-    failurePolicy: Fail
+    failurePolicy: Ignore
     sideEffects: None
     reinvocationPolicy: IfNeeded
-    timeoutSeconds: 5
+    timeoutSeconds: 2
     admissionReviewVersions: [v1]
   # Pod labelled enabled, in any namespace: injected even when the namespace is not labelled.
   - name: pod.inject.mimic.platform.io
@@ -106,10 +106,10 @@ webhooks:
     objectSelector:
       matchLabels:
         mimic.platform.io/inject: enabled
-    failurePolicy: Fail
+    failurePolicy: Ignore
     sideEffects: None
     reinvocationPolicy: IfNeeded
-    timeoutSeconds: 5
+    timeoutSeconds: 2
     admissionReviewVersions: [v1]
 ---
 # Only the controller's service account is restricted, and only in its own configuration.

@@ -314,7 +314,12 @@ async fn fake_api(set: Bytes, gate: std::path::PathBuf) -> (SocketAddr, String) 
                         let Some(which) = which else {
                             let empty = Full::new(Bytes::new()).map_err(|e| match e {}).boxed();
                             return Ok::<_, std::io::Error>(
-                                Response::builder().status(304).body(empty).unwrap(),
+                                Response::builder()
+                                    .status(304)
+                                    .header("mimic-mode", "mock")
+                                    .header("mimic-mock-match", "lenient")
+                                    .body(empty)
+                                    .unwrap(),
                             );
                         };
                         served.fetch_add(1, Ordering::SeqCst);
@@ -345,6 +350,8 @@ async fn fake_api(set: Bytes, gate: std::path::PathBuf) -> (SocketAddr, String) 
                             .status(200)
                             .header("etag", etag)
                             .header("content-length", length)
+                            .header("mimic-mode", "mock")
+                            .header("mimic-mock-match", "lenient")
                             .body(body)
                             .unwrap())
                     }
@@ -693,6 +700,7 @@ async fn measure() {
                 token_file: token,
                 workload: "pay".to_string(),
             }),
+            state_file: Default::default(),
         },
         egress_metrics,
         snapshot.clone(),

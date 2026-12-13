@@ -266,6 +266,44 @@ impl Planner {
         draw: &mut impl FnMut(usize) -> usize,
         ejected: impl Fn(SocketAddr) -> bool,
     ) -> Next {
+        self.next_unejected_with(
+            endpoints,
+            |e, d| e.pick_unejected(now, &in_flight, d, &ejected),
+            |_, a| !ejected(a),
+            now,
+            &in_flight,
+            draw,
+        )
+    }
+
+    /// Like [`Planner::next_unejected`], reading ejection from a parallel bitset (#551).
+    pub fn next_unejected_bits(
+        &mut self,
+        endpoints: &Endpoints,
+        now: Duration,
+        in_flight: impl Fn(usize) -> u32,
+        draw: &mut impl FnMut(usize) -> usize,
+        ejected_bits: &[u64],
+    ) -> Next {
+        self.next_unejected_with(
+            endpoints,
+            |e, d| e.pick_unejected_bits(now, &in_flight, d, ejected_bits),
+            |i, _| !super::lb::bit_set(ejected_bits, i),
+            now,
+            &in_flight,
+            draw,
+        )
+    }
+
+    fn next_unejected_with<D: FnMut(usize) -> usize + ?Sized>(
+        &mut self,
+        endpoints: &Endpoints,
+        pick_all: impl FnOnce(&Endpoints, &mut D) -> Option<usize>,
+        is_live: impl Fn(usize, SocketAddr) -> bool,
+        now: Duration,
+        in_flight: &impl Fn(usize) -> u32,
+        draw: &mut D,
+    ) -> Next {
         if self.original || self.tries > self.retries {
             return Next::Stop;
         }
@@ -273,7 +311,7 @@ impl Planner {
         let untried = if self.tried.is_empty() {
             endpoints.len()
         } else {
-            endpoints.count_where(|a| !self.tried.contains(&a) && !ejected(a))
+            endpoints.count_where_indexed(|i, a| !self.tried.contains(&a) && is_live(i, a))
         };
         let last = self.tries == self.retries;
         if self.tries > 0 && self.only_connect && (untried == 0 || last) {
@@ -282,13 +320,13 @@ impl Planner {
             return Next::Original;
         }
         let picked = if self.tried.is_empty() {
-            endpoints.pick_unejected(now, &in_flight, draw, &ejected)
+            pick_all(endpoints, draw)
         } else if untried > 0 {
-            endpoints.pick_where(now, &in_flight, draw, |a| {
-                !self.tried.contains(&a) && !ejected(a)
+            endpoints.pick_where_indexed(now, in_flight, draw, |i, a| {
+                !self.tried.contains(&a) && is_live(i, a)
             })
         } else {
-            endpoints.pick_unejected(now, &in_flight, draw, &ejected)
+            pick_all(endpoints, draw)
         };
         match picked.and_then(|i| endpoints.addr(i)) {
             Some(pod) => {

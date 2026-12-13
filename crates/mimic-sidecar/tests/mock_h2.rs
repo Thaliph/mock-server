@@ -114,6 +114,14 @@ async fn mck_12_a_miss_on_h2_is_599_with_the_miss_header() {
 #[tokio::test]
 async fn mck_12_a_unary_grpc_call_gets_the_default_message_and_status_zero() {
     let rig = rig(users_set(5), 100, 1024).await;
+    rig.mode
+        .observe(mimic_sidecar::mode::Announced {
+            mode: Ok(mimic_core::Mode::Mock),
+            factor: None,
+            tcp: None,
+            matching: Some(Ok(mimic_core::mock::MatchPolicy::Lenient)),
+        })
+        .await;
     let mut sender = h2c(rig.addr).await;
     let (head, body, trailers) = send(&mut sender, grpc_call("/pkg.Greeter/Hello")).await;
     assert_eq!(head.status(), 200);

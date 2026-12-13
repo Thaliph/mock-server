@@ -131,12 +131,16 @@ struct Pending {
     /// An attempt of this sequence had an unknown outcome (spec §7.2): a replica may have
     /// applied it. Set for the life of the sequence, whatever the later answers.
     unknown: bool,
+    /// Set on the last report shipped at `SIGTERM` (spec §7.2, SHP-01).
+    is_final: bool,
 }
 
 #[derive(Serialize)]
 struct Push<'a> {
     session: &'a str,
     sequence: u64,
+    #[serde(rename = "final", skip_serializing_if = "std::ops::Not::not")]
+    is_final: bool,
     report: &'a Report,
 }
 
@@ -236,7 +240,7 @@ impl Shipper {
         let first = rand::random_range(0..=self.interval.as_millis().max(1) as u64);
         sleep(Duration::from_millis(first)).await;
         loop {
-            self.freeze(true);
+            self.freeze(true, false);
             while self.pending.is_some() {
                 match self.attempt().await {
                     Attempt::Settled | Attempt::Again => {}
@@ -259,8 +263,25 @@ impl Shipper {
         // Version 2 is tried once more; after a fallback only the inbound part is frozen, so
         // the flush does not post the outbound part again and again.
         let mut outbound = true;
+        // Once a `final: true` push has settled without an inbound-only drop to empty, the
+        // session is closed and no trailing empty report is needed.
+        let mut final_done = false;
+        let mut tried_empty = false;
         loop {
-            self.freeze(outbound);
+            if let Some(pending) = &self.pending {
+                if !pending.is_final && !self.has_unfrozen(outbound) {
+                    if let Some(pending) = &mut self.pending {
+                        pending.is_final = true;
+                    }
+                    self.encode();
+                }
+            } else {
+                self.freeze(outbound, true);
+                if self.pending.is_none() && self.sequence > 0 && !final_done && !tried_empty {
+                    tried_empty = true;
+                    self.freeze_empty_final();
+                }
+            }
             if self.pending.is_none() {
                 if !outbound {
                     let held = self.held_exchanges();
@@ -271,13 +292,20 @@ impl Shipper {
                 return;
             }
             let fallbacks = self.fallbacks;
+            let was_final = self.pending.as_ref().is_some_and(|p| p.is_final);
             let attempt = timeout_at(deadline, self.attempt()).await;
-            if self.fallbacks != fallbacks {
+            let fell_back = self.fallbacks != fallbacks;
+            if fell_back {
                 outbound = false;
             }
             match attempt {
                 Err(_) => break,
-                Ok(Attempt::Settled | Attempt::Again) => {}
+                Ok(Attempt::Settled) => {
+                    if was_final && !fell_back && self.pending.is_none() {
+                        final_done = true;
+                    }
+                }
+                Ok(Attempt::Again) => {}
                 Ok(Attempt::Retry(_)) => {
                     // The kubelet may stop the process well before the deadline: no backoff and no
                     // `Retry-After`, a fixed pause (never shorter, so a `Retry-After: 0` cannot spin).
@@ -314,10 +342,45 @@ impl Shipper {
         pending.saturating_add(current).saturating_add(egress)
     }
 
+    /// Whether the current report or, when `outbound`, the egress report holds exchanges or
+    /// outbound authorities waiting to be frozen.
+    fn has_unfrozen(&self, outbound: bool) -> bool {
+        let report = self
+            .parts
+            .report
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let egress = self
+            .parts
+            .egress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        report.exchanges() > 0 || (outbound && egress.authorities() > 0)
+    }
+
+    /// Freezes one empty `Report` at `self.sequence + 1` with `is_final: true` so `SIGTERM`
+    /// closes a previously active session (`sequence > 0`) when nothing else waits to ship.
+    fn freeze_empty_final(&mut self) {
+        if self.pending.is_some() || self.sequence == 0 {
+            return;
+        }
+        self.sequence += 1;
+        self.pending = Some(Pending {
+            sequence: self.sequence,
+            exchanges: 0,
+            body: Bytes::new(),
+            report: Report::new(self.parts.pod.clone()),
+            stripped: false,
+            unknown: false,
+            is_final: true,
+        });
+        self.encode();
+    }
+
     /// Freezes the current report, with the egress report when `outbound`, into the pending
     /// one, when nothing is pending and an exchange (or, from F8, an outbound tunnel) was
     /// recorded.
-    fn freeze(&mut self, outbound: bool) {
+    fn freeze(&mut self, outbound: bool, is_final: bool) {
         if self.pending.is_some() {
             return;
         }
@@ -374,6 +437,7 @@ impl Shipper {
             report: frozen,
             stripped: false,
             unknown: false,
+            is_final,
         });
         self.encode();
     }
@@ -386,6 +450,7 @@ impl Shipper {
         let push = Push {
             session: &self.session,
             sequence: pending.sequence,
+            is_final: pending.is_final,
             report: &pending.report,
         };
         match serde_json::to_vec(&push) {
@@ -818,5 +883,27 @@ mod tests {
         assert_eq!(retry_after("86400"), Some(Duration::from_secs(300)));
         assert_eq!(retry_after("soon"), None);
         assert_eq!(retry_after("-1"), None);
+    }
+
+    #[test]
+    fn shp_01_push_wire_omits_final_when_false() {
+        let report = Report::new(Some("pod-a".into()));
+        let periodic = serde_json::to_value(Push {
+            session: "0123456789abcdef0123456789abcdef",
+            sequence: 1,
+            is_final: false,
+            report: &report,
+        })
+        .unwrap();
+        assert_eq!(periodic.get("final"), None);
+
+        let shutdown = serde_json::to_value(Push {
+            session: "0123456789abcdef0123456789abcdef",
+            sequence: 2,
+            is_final: true,
+            report: &report,
+        })
+        .unwrap();
+        assert_eq!(shutdown.get("final"), Some(&serde_json::Value::Bool(true)));
     }
 }

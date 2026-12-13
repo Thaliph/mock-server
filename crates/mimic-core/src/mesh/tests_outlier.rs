@@ -549,3 +549,50 @@ fn cbr_08_an_outcome_of_an_endpoint_ejected_at_the_time_counts_nothing() {
     assert_eq!(o.record(addr(9), Outcome::Reset, ms(4)), None);
     assert_eq!(o.counters(addr(9)), None);
 }
+
+#[test]
+fn cbr_14_o1_ejected_count_all_ejected_and_ejected_bits_across_expiries() {
+    let list: Vec<SocketAddr> = (0..10_000usize)
+        .map(|i| SocketAddr::from(([10, 0, (i / 250) as u8, (i % 250) as u8 + 1], 8080)))
+        .collect();
+    let p = policy(1, 0, 10, 50);
+    let mut o = Outlier::new(&p);
+    assert!(o.reconcile(&p, &list, Duration::ZERO).is_empty());
+    assert_eq!(o.ejected_count(Duration::ZERO), 0);
+    assert_eq!(o.ejected_count_mut(Duration::ZERO), 0);
+    assert!(!o.all_ejected(Duration::ZERO));
+
+    // Eject the first 50 % (allowed = 5000).
+    for (i, &a) in list.iter().take(5_000).enumerate() {
+        let now = Duration::from_secs(1) + Duration::from_millis(i as u64);
+        assert!(o.record(a, Outcome::Reset, now).is_some());
+    }
+    let mid = Duration::from_secs(6);
+    assert_eq!(o.ejected_count(mid), 5_000);
+    assert_eq!(o.ejected_count_mut(mid), 5_000);
+    assert!(!o.all_ejected(mid));
+    // Blocked endpoint hits threshold without room and stays unejected.
+    assert_eq!(o.record(list[5_000], Outcome::Reset, mid), None);
+    assert_eq!(o.ejected_count_mut(mid), 5_000);
+
+    // Eject remaining 50 % when policy raises maxEjectionPercent to 100.
+    let p_all = policy(1, 0, 10, 100);
+    assert!(o.reconcile(&p_all, &list, mid).is_empty());
+    for &a in list.iter().skip(5_000) {
+        assert!(o.record(a, Outcome::Reset, mid).is_some());
+    }
+    assert!(o.all_ejected(mid));
+    assert_eq!(o.ejected_count_mut(mid), 10_000);
+    assert_eq!(
+        o.ejected_bits(mid)
+            .iter()
+            .map(|w| w.count_ones() as usize)
+            .sum::<usize>(),
+        10_000
+    );
+
+    // After first ejection expires at 11s: `all_ejected` flips false immediately.
+    let after_first = Duration::from_secs(11);
+    assert!(!o.all_ejected(after_first));
+    assert_eq!(o.ejected_count_mut(after_first), 9_999);
+}

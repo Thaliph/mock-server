@@ -140,6 +140,7 @@ async fn pul_06_the_other_meta_fields_are_what_f8_writes() {
             "endpoints_outbound",
             "exchanges",
             "outbound_digest",
+            "redaction_digest",
             "report_bytes",
             "sample_bytes",
             "updated",

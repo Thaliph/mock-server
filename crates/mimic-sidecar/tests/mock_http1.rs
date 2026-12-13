@@ -411,6 +411,14 @@ async fn mck_11_expect_100_continue_gets_100_then_the_answer() {
 #[tokio::test]
 async fn mck_11_access_lines_and_metrics_count_each_request_and_nothing_is_recorded() {
     let rig = rig(users_set(5), 100, 1024).await;
+    rig.mode
+        .observe(Announced {
+            mode: Ok(Mode::Mock),
+            factor: None,
+            tcp: None,
+            matching: Some(Ok(mimic_core::mock::MatchPolicy::Lenient)),
+        })
+        .await;
     let hit = once(rig.addr, &get("/users/3?x=1", AUTHORITY)).await;
     let tier = hit.header("x-mimic-match").unwrap();
     once(rig.addr, &get("/nothing", AUTHORITY)).await;
@@ -477,6 +485,8 @@ async fn mck_11_discovery_mode_still_forwards() {
         .observe(Announced {
             mode: Ok(Mode::Discovery),
             factor: None,
+            tcp: None,
+            matching: None,
         })
         .await;
     // The destination accepts and closes: the sidecar connected, the mock did not answer.
@@ -577,6 +587,8 @@ async fn flip(rig: &Rig) {
             .observe(Announced {
                 mode: Ok(mode),
                 factor: None,
+                tcp: None,
+                matching: None,
             })
             .await;
     }

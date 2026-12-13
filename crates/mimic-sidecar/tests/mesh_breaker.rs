@@ -400,6 +400,8 @@ async fn cbr_26_a_request_the_mock_answers_takes_no_slot_and_is_never_breaker_op
         .observe(Announced {
             mode: Ok(Mode::Mock),
             factor: None,
+            tcp: None,
+            matching: None,
         })
         .await;
     for n in 0..5 {

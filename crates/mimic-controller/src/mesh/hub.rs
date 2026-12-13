@@ -210,7 +210,8 @@ struct Cache {
     tick: u64,
 }
 
-/// The held requests of each pod and of each namespace (spec §7.2, MSH-80).
+/// The held requests of each pod and of each namespace (spec §7.2, MSH-80). Default per-pod cap
+/// 2 leaves room for one overlap when a StatefulSet pod restarts with the same name.
 #[derive(Default)]
 struct Holds {
     pods: BTreeMap<(String, String), usize>,
@@ -640,11 +641,19 @@ impl Hub {
             return entry;
         }
         let entry = self.build_entry(published, namespace, deployment, mode);
-        {
+        let changed = {
             let mut cache = lock(&self.cache);
             cache.tick += 1;
             let tick = cache.tick;
-            self.admit(&mut cache, key, published.epoch, tick, &entry);
+            self.admit(&mut cache, key, published.epoch, tick, &entry)
+        };
+        if changed {
+            tracing::info!(
+                namespace,
+                mode = mode.as_str(),
+                etag = %entry.etag,
+                "mesh view changed"
+            );
         }
         entry
     }
@@ -713,10 +722,19 @@ impl Hub {
     }
 
     /// Caches a view, least recently used out first; a view over the whole budget is not cached.
-    fn admit(&self, cache: &mut Cache, key: CacheKey, epoch: u64, tick: u64, entry: &Arc<Entry>) {
-        if let Some(old) = cache.slots.remove(&key) {
+    /// Returns true when `entry.etag` differs from the previously cached slot (or none existed).
+    fn admit(
+        &self,
+        cache: &mut Cache,
+        key: CacheKey,
+        epoch: u64,
+        tick: u64,
+        entry: &Arc<Entry>,
+    ) -> bool {
+        let changed = cache.slots.remove(&key).is_none_or(|old| {
             cache.bytes = cache.bytes.saturating_sub(old.entry.cost());
-        }
+            old.entry.etag != entry.etag
+        });
         let size = entry.cost();
         if size <= self.config.cache_bytes {
             self.make_room(cache, size, None);
@@ -733,6 +751,7 @@ impl Hub {
         self.metrics
             .cache_bytes
             .set(i64::try_from(cache.bytes).unwrap_or(i64::MAX));
+        changed
     }
 
     /// Evicts the least recently used slots (not `keep`) until `size` more bytes fit.

@@ -11,6 +11,7 @@ pub mod status;
 mod watch;
 
 pub use config::MeshConfig;
+pub(crate) use config::cluster_name;
 #[cfg(test)]
 pub use hub::Event;
 pub use hub::{Answer, Entry, Hub};

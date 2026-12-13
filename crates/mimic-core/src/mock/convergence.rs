@@ -1,8 +1,11 @@
-//! Mode convergence (spec §7.4): how many pods follow the effective mode of their deployment.
+//! Mode convergence (spec §7.4): how many pods follow the effective mode of their deployment,
+//! and the destinations that the pods in mock relayed (#608).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use super::relayed::{MAX_RELAYED, Relayed};
 use crate::Mode;
+use crate::discovery::egress::normalize_etag;
 
 /// The pods of a deployment by what their last egress answer carried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -28,19 +31,138 @@ pub fn convergence(
 ) -> Convergence {
     let mut found = Convergence::default();
     for field in pulls.values() {
-        let read = field.split_once(' ').and_then(|(mode, at)| {
-            let mode = [Mode::None, Mode::Discovery, Mode::Mock]
-                .into_iter()
-                .find(|m| m.as_str() == mode)?;
-            Some((mode, at.parse::<u64>().ok()?))
+        match pulled(effective, field, window_ms, now_ms) {
+            Pulled::Effective => found.pods += 1,
+            Pulled::Other => found.other_pods += 1,
+            Pulled::Old => {}
+            Pulled::Unreadable => found.unreadable += 1,
+        }
+    }
+    found
+}
+
+/// What a `:pulls` field says of its pod.
+enum Pulled {
+    /// Within the window, with the effective mode: counted in `pods`.
+    Effective,
+    /// Within the window, with another mode: counted in `other_pods`.
+    Other,
+    /// Older than the window: in neither count.
+    Old,
+    /// Not `<mode> <ms>`, or too far in the future.
+    Unreadable,
+}
+
+fn pulled(effective: Mode, field: &str, window_ms: u64, now_ms: u64) -> Pulled {
+    let read = field.split_once(' ').and_then(|(mode, at)| {
+        let mode = [Mode::None, Mode::Discovery, Mode::Mock]
+            .into_iter()
+            .find(|m| m.as_str() == mode)?;
+        Some((mode, at.parse::<u64>().ok()?))
+    });
+    match read {
+        Some((_, at)) if at > now_ms.saturating_add(SKEW_MS) => Pulled::Unreadable,
+        Some((_, at)) if now_ms.saturating_sub(at) > window_ms => Pulled::Old,
+        Some((mode, _)) if mode == effective => Pulled::Effective,
+        Some(_) => Pulled::Other,
+        None => Pulled::Unreadable,
+    }
+}
+
+/// `status.mode.relayed` and `relayedTruncated` of a deployment (spec §7.4 "Relayed
+/// destinations").
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RelayedStatus {
+    /// At most [`MAX_RELAYED`] destinations in address order; empty: both fields are absent.
+    pub relayed: Vec<String>,
+    /// More destinations than `relayed` holds; never `true` with `relayed` empty.
+    pub truncated: bool,
+    /// `:relayed` fields of counted pods that do not pass the check; not used.
+    pub unreadable: u64,
+}
+
+/// The union of the `:relayed` fields (pod to a checked `Mimic-Relayed` value) of the pods that
+/// [`convergence`] counts in `pods`, only when `effective` is `mock`.
+pub fn relayed_status(
+    effective: Mode,
+    pulls: &BTreeMap<String, String>,
+    relayed: &BTreeMap<String, String>,
+    window_ms: u64,
+    now_ms: u64,
+) -> RelayedStatus {
+    let mut found = RelayedStatus::default();
+    if effective != Mode::Mock {
+        return found;
+    }
+    let mut union = BTreeSet::new();
+    let mut more = false;
+    for (pod, field) in relayed {
+        let counted = pulls.get(pod).is_some_and(|pull| {
+            matches!(
+                pulled(effective, pull, window_ms, now_ms),
+                Pulled::Effective
+            )
         });
-        match read {
-            Some((_, at)) if at > now_ms.saturating_add(SKEW_MS) => found.unreadable += 1,
-            Some((_, at)) if now_ms.saturating_sub(at) > window_ms => {}
-            Some((mode, _)) if mode == effective => found.pods += 1,
-            Some(_) => found.other_pods += 1,
+        if !counted {
+            continue;
+        }
+        match Relayed::parse(field) {
+            Some(checked) => {
+                union.extend(checked.destinations);
+                more |= checked.more;
+            }
             None => found.unreadable += 1,
         }
     }
+    found.truncated = !union.is_empty() && (more || union.len() > MAX_RELAYED);
+    found.relayed = union
+        .iter()
+        .take(MAX_RELAYED)
+        .map(ToString::to_string)
+        .collect();
+    found
+}
+
+/// Maximum number of distinct `ETag` values in `status.mode.sets` (spec §7.4, #610).
+pub const MAX_SETS: usize = 4;
+
+/// `status.mode.sets` of a deployment (spec §7.4 "Visible mock version", #610).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SetsStatus {
+    /// At most [`MAX_SETS`] distinct valid unquoted `ETag`s in lexicographical order.
+    pub sets: Vec<String>,
+    /// `:sets` fields of in-window pods that do not pass [`normalize_etag`].
+    pub unreadable: u64,
+}
+
+/// Collects the `:sets` values of pods whose `:pulls` entry falls within `window_ms` (any valid
+/// mode, respecting clock skew), validated and deduplicated in lexicographical order up to
+/// [`MAX_SETS`] entries.
+pub fn sets_status(
+    pulls: &BTreeMap<String, String>,
+    sets: &BTreeMap<String, String>,
+    window_ms: u64,
+    now_ms: u64,
+) -> SetsStatus {
+    let mut found = SetsStatus::default();
+    let mut unique = BTreeSet::new();
+    for (pod, field) in sets {
+        let in_window = pulls.get(pod).is_some_and(|pull| {
+            matches!(
+                pulled(Mode::Mock, pull, window_ms, now_ms),
+                Pulled::Effective | Pulled::Other
+            )
+        });
+        if !in_window {
+            continue;
+        }
+        match normalize_etag(field) {
+            Some(etag) => {
+                unique.insert(etag);
+            }
+            None => found.unreadable += 1,
+        }
+    }
+    found.sets = unique.into_iter().take(MAX_SETS).collect();
     found
 }

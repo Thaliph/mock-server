@@ -1,5 +1,6 @@
 ---
 name: deliver-feature
+disable-model-invocation: true
 description: Deliver one mimic feature (F1…F10 of docs/SPEC.md §12) end to end with the agent team - issue, architect criteria, test-first steps by rust-dev or ops, review, CI, merge. Use when the user asks to start, continue or deliver a feature, or invokes /deliver-feature <F#>.
 ---
 
@@ -9,23 +10,17 @@ The main session runs this; sub-agents cannot spawn sub-agents. Agents start **w
 conversation: each brief is a few lines with the issue number, the branch, the step and the
 criterion IDs. Never paste the conversation into a brief.
 
-| Agent | Model (effort) | Used for |
-|---|---|---|
-| `architect` | Opus (high) | once per feature: criteria, design, threat model, steps |
-| `spec-writer` | Opus (high) | each step with Rust code: the step spec (contract, reuse, tests, Mermaid decision/workflow/sequence diagrams) |
-| `rust-dev` | Opus (high) | each Rust step, test-first, from the step spec |
-| `ops` | Sonnet (medium) | each CI / Dockerfile / Helm / kind step |
-| `code-critic` | Opus (high) | each PR, before the reviewer: duplication, layering, coherence |
-| `reviewer` | Opus (high) | each PR, one pass, plus delta re-reviews |
-| `ci-triage` | Haiku (low) | a failing CI run: diff, flake or infra |
-| `security-auditor` | Opus (high) | once per milestone, on `main`, after its last merge |
+Agent models, Antigravity tiers, Orchestrator, Swarm, and escalation rules live in
+[`docs/agents/model-allocation.md`](../../../docs/agents/model-allocation.md).
 
-Why (2026-11-18): no Fable (no credits for it, maintainer's decision); Opus for every judgment
-role, including the rare, highest-leverage ones (a wrong criterion or a missed threat costs a
-whole feature). The concurrent data-plane code and its gate review go to Opus: on Sonnet they needed repeated fix
-rounds (weak tests, wrong counters). Ops moves from Haiku to Sonnet because workflow
-changes are security-sensitive (pins, permissions). Haiku stays for log reading. Spreading the
-roles over tiers also spreads the usage limits (Sonnet's weekly limit stopped #452 once).
+Why (2026-11-28, maintainer review): the full chain on every step stalled delivery on the usage
+limits. Keep Opus/`pro` for design, review and security; use Sonnet/`flash` for the mechanical
+work. At most two agents run at the same time.
+
+Every feature must serve the goal in `docs/PRODUCT.md`: see the APIs of a workload, see its
+external services, mock them, safely in production. Check this before step 1.
+
+Briefs and reports follow the templates in `references/policy.md`.
 
 Do small mechanical things yourself instead of spawning an agent (a typo, a version bump, a
 one-line fix asked by a review): a spawn costs more than the fix.
@@ -39,22 +34,25 @@ If the feature has no issue yet: `gh issue create --title "F<n>: <name>" --label
 ## 2. Design gate
 
 Brief `architect`: issue, branch. When it returns, read its issue comment.
-- Product questions → ask the user (AskUserQuestion), record answers on the issue, re-brief
+- Product questions → ask the user, record answers on the issue, re-brief
   only if the answers change the criteria.
 - Otherwise check the criteria are testable and the steps are PR-sized, then go on.
 
 ## 3. Steps
 
 For each step, in order (steps that share no file may run in parallel):
-1. Rust step: brief `spec-writer` (issue, branch, step). Read its step spec; an open question
-   goes to the architect (criteria) or to the user (product). Skip it for a step under ~50 lines.
+1. Large or risky Rust step only (concurrency, a parser of untrusted bytes, over ~300 lines): brief
+   `spec-writer` (issue, branch, step). Read its step spec; an open question goes to the architect
+   (criteria) or to the user (product). For other steps, the architect's step list is the brief.
 2. Brief `rust-dev` (Rust) or `ops` (delivery chain): issue, branch, its own worktree, step,
    criterion IDs, the Valkey URL. Parallel agents never share a worktree.
 3. Check its report; run `cargo test --workspace` yourself only if the report is unclear.
 
 One PR per feature by default (`gh pr create` from the feature branch, body: `Closes #<n>`,
-criteria covered, how verified, `🤖 Generated with [Claude Code](https://claude.com/claude-code)`).
-Split into stacked PRs only when the diff exceeds ~1500 lines.
+criteria covered, how verified, and active provider/model footer such as
+`Generated with Claude Code` or `Generated with Google Antigravity`).
+Keep PRs small and based on `main`: never stack a feature branch on another unmerged one. Split a
+large feature into PRs that each merge on their own.
 
 ## 4. Review and merge
 
@@ -65,13 +63,21 @@ Split into stacked PRs only when the diff exceeds ~1500 lines.
    Disagreement on a product point → ask the user. After any new commit or a merge of `main`,
    brief the reviewer for a delta re-review: the approval must be newer than the head.
 4. A red CI run → brief `ci-triage` with the run id instead of reading the logs yourself.
-5. Merge when `gh pr checks <n> --watch` is green **and** the last `mimic-review` marker is
-   `APPROVE`: `gh pr merge <n> --merge --delete-branch`. A failing e2e unrelated to the diff may
+5. Merge only with `bash .claude/skills/deliver-feature/ship.sh <n>`: it waits for a green `ci-ok`
+   and needs an `APPROVE` marker newer than the head (`gh pr merge` is blocked by the hook). A failing e2e unrelated to the diff may
    be re-run once (`gh run rerun <id> --failed`).
-6. Close the loop: tick the feature in the issue, update memory with the feature status, tell the
-   user in a few lines (what works now, how to try it, what is next).
+6. Close the loop: tick the feature in the issue, close or update the handover in
+   `docs/agents/handovers/`, run the `retrospective` skill for substantial features, tell the user
+   in a few lines (what works now, how to try it, what is next).
+7. Update the weekly status issue (label `status`): the goal, what is done, what is next, what is
+   blocked, and the decisions the maintainer must make. Ping the maintainer only for a decision or a
+   release.
 
-## 5. Milestone audit
+## 5. Security audits
+
+A risk-based audit runs before the merge of a high-risk PR (triggers in `references/policy.md`).
+
+### Milestone audit
 
 When the last PR of a milestone merges, brief `security-auditor` with the milestone issues and the
 commit range. Its `[high]` and `[medium]` findings are fixed before the next milestone starts;
@@ -94,8 +100,10 @@ commit range. Its `[high]` and `[medium]` findings are fixed before the next mil
     machine: the Dockerfile's cargo cache mount is shared. Agents never run either; the main
     session runs them serially. A build failing with "unresolved import" of a committed module
     means a polluted cache: `docker builder prune -f --filter type=exec.cachemount`.
-  - after a machine reboot the kept `mimic-e2e` cluster is stale: `kind delete cluster --name
-    mimic-e2e` before the first run (the script recreates it).
+  - agents and the main session run `scripts/e2e.sh` and `scripts/e2e-load.sh` with
+    `CLUSTER=mimic-e2e2` (the hook refuses a call without `CLUSTER=`); the default `mimic-e2e` is the
+    maintainer's own cluster and is never deleted (hook). After a machine reboot the kept
+    `mimic-e2e2` cluster is stale: `kind delete cluster --name mimic-e2e2` before the first run.
 - Background waits: never `pgrep -f <cmd>` (it matches itself); chain the steps in one command
   and give long commands a `timeout`.
 - GitHub outages (a `504` or a checksum failure while downloading a release in CI) are not the
@@ -104,8 +112,8 @@ commit range. Its `[high]` and `[medium]` findings are fixed before the next mil
 ## Cost rules
 
 - Read only the spec sections and files a step needs; prefer `gh … --json` with `-q`.
-- Model per role as in the table; override with the Agent tool's `model` only for a reason
-  written in the brief (e.g. a usage limit reached on that tier). No second review pass for
-  non-blocking findings.
+- Model per role as in `docs/agents/model-allocation.md`; override only for a reason written in the
+  brief (quota limit reached on that tier, concurrency/untrusted-byte parser escalation, or high-risk
+  review). No second review pass for non-blocking findings.
 - Benchmarks follow the `bench` skill; e2e the `kind-e2e` skill.
 - Public repo + GitHub-hosted runners + GHCR only (free tier).

@@ -9,10 +9,10 @@ use sha2::{Digest, Sha256};
 
 use super::check::Violation;
 use super::histogram::Histogram;
-use super::redact::{MARKER, Redactor};
+use super::redact::{self, MARKER, Redactor};
 use super::report::{Direction, MAX_PATH, MAX_SEGMENTS, Report};
 use super::sample::{MAX_SAMPLES, Sample};
-use super::scope::ScopeKey;
+use super::scope::{self, ScopeKey};
 use super::template::split_path;
 use crate::Mode;
 use crate::mock::factor_number;
@@ -46,6 +46,27 @@ impl Refusal {
             Self::Authority => "authority",
             Self::Limit => "limit",
             Self::Malformed => "malformed",
+        }
+    }
+}
+
+/// The first class of change that the redaction of spec §7.3 makes in a set. It names no value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedactionChange {
+    /// An authority key.
+    Authority,
+    /// An endpoint template.
+    Template,
+    /// A sample, with the outbound request view on the request.
+    Sample,
+}
+
+impl RedactionChange {
+    pub fn class(self) -> &'static str {
+        match self {
+            Self::Authority => "authority",
+            Self::Template => "template",
+            Self::Sample => "sample",
         }
     }
 }
@@ -237,9 +258,91 @@ impl EgressSet {
         self
     }
 
+    /// The first class of change that the redaction of spec §7.3 with `redactor` makes in the
+    /// set, in the order authority, template, sample; `None` when it changes nothing (#709).
+    /// The set is never changed: the check is a gate, not a transform.
+    pub fn redaction_change(&self, redactor: &Redactor) -> Option<RedactionChange> {
+        if self
+            .authorities
+            .keys()
+            .any(|key| scope::redact_authority(key) != key.as_str())
+        {
+            return Some(RedactionChange::Authority);
+        }
+        let endpoints = || self.authorities.values().flat_map(|a| &a.endpoints);
+        if endpoints().any(|e| redact::path(&e.template) != e.template) {
+            return Some(RedactionChange::Template);
+        }
+        // The outbound request view of §6.1 applies to the requests, as in the re-redaction.
+        let request = redactor.outbound_request();
+        endpoints()
+            .flat_map(|e| &e.samples)
+            .any(|s| s.clone().redact(&request, redactor))
+            .then_some(RedactionChange::Sample)
+    }
+
     /// Canonical JSON: sorted keys, so equal sets give equal bytes.
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(self)
+    }
+
+    /// Canonical JSON bytes bounded by `max`; returns `Ok(None)` immediately on overflow without
+    /// allocating past `max`.
+    pub fn to_json_capped(&self, max: usize) -> Result<Option<Vec<u8>>, serde_json::Error> {
+        struct Limited {
+            buf: Vec<u8>,
+            max: usize,
+            overflow: bool,
+        }
+        impl std::io::Write for Limited {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if self.buf.len().saturating_add(data.len()) > self.max {
+                    self.overflow = true;
+                    return Err(std::io::Error::other("egress limit"));
+                }
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut out = Limited {
+            buf: Vec::new(),
+            max,
+            overflow: false,
+        };
+        match serde_json::to_writer(&mut out, self) {
+            Ok(()) => Ok(Some(out.buf)),
+            Err(_) if out.overflow => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Converts this set into `format` (`FORMAT_1` leaves gRPC parts out and deduplicates identical stripped samples).
+    pub fn as_format(mut self, format: u32) -> Self {
+        if format == FORMAT_1 {
+            self.format = FORMAT_1;
+            for endpoint in self
+                .authorities
+                .values_mut()
+                .flat_map(|a| a.endpoints.iter_mut())
+            {
+                if endpoint.samples.iter().any(Sample::is_grpc) {
+                    let mut seen = SortedSet::new();
+                    endpoint.samples = endpoint
+                        .samples
+                        .iter()
+                        .filter_map(|sample| {
+                            let (hash, stripped) = sample.without_grpc();
+                            seen.insert(hash).then_some(stripped)
+                        })
+                        .collect();
+                }
+            }
+        }
+        self
     }
 
     pub fn endpoint_count(&self) -> usize {
@@ -294,6 +397,20 @@ pub fn matches_etag(if_none_match: &str, etag: &str) -> bool {
         .any(|entry| entry.trim_matches([' ', '\t']) == etag)
 }
 
+/// Strips one matching pair of quotes around an `ETag` and checks that it holds `1..=128` ASCII
+/// bytes from `[A-Za-z0-9._:-]` (spec §7.3, §7.4, #610).
+pub fn normalize_etag(raw: &str) -> Option<String> {
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(raw);
+    let valid = (1..=128).contains(&inner.len())
+        && inner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'));
+    valid.then(|| inner.to_string())
+}
+
 #[derive(Serialize)]
 pub(crate) struct ViewEndpoint<'a> {
     pub(crate) exchanges: u64,
@@ -320,14 +437,14 @@ struct View<'a> {
 /// The local view of a snapshot given as its authorities, with its `ETag` and pull time.
 pub(crate) fn render_summary<'a>(
     authorities: SortedMap<&'a str, ViewAuthority<'a>>,
-    etag: &'a str,
+    etag: Option<&'a str>,
     pulled: &'a str,
     mode: Mode,
     factor: u32,
 ) -> String {
     let view = View {
         authorities,
-        etag: Some(etag),
+        etag,
         latency_factor: factor_number(factor),
         mode: mode.as_str(),
         pulled: Some(pulled),

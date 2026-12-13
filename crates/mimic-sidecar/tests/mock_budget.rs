@@ -112,6 +112,14 @@ async fn rig_budget(limit: usize) -> (Rig, CaptureBudget) {
 #[tokio::test]
 async fn mck_18_a_body_that_fits_the_budget_is_matched_and_the_budget_is_given_back() {
     let (rig, budget) = rig_budget(1 << 20).await;
+    rig.mode
+        .observe(mimic_sidecar::mode::Announced {
+            mode: Ok(mimic_core::Mode::Mock),
+            factor: None,
+            tcp: None,
+            matching: Some(Ok(mimic_core::mock::MatchPolicy::Lenient)),
+        })
+        .await;
     let head = post(rig.addr, "Content-Length: 2048", &json(2048)).await;
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     assert_eq!(tier(&head), "fallback");

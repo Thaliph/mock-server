@@ -37,8 +37,11 @@ See [Discovery and redaction](Discovery-and-redaction).
 
 Every pod the chart creates is Pod Security `restricted`. Application namespaces must be `privileged`
 for `mimic-init`. No mimic container mounts an app volume or the pod's API token. mimic's images are
-distroless (no shell). Valkey is the pinned upstream Alpine image (`valkey/valkey:9.1-alpine`, which has
-a shell). mimic's images are pinned by digest only when `image.digest` and `inject.initImage.digest`
+distroless (no shell). Valkey is the project's own image, `ghcr.io/thaliph/mimic-valkey`. It is built
+from the pinned upstream Alpine image (`valkey/valkey:9.1-alpine`, which has a shell) with `apk upgrade`,
+so a fixed CVE of an Alpine package does not wait for an upstream rebuild. A weekly workflow publishes it
+(signed with cosign, with provenance and an SBOM) after a Trivy scan, and the chart pins its index digest.
+mimic's images are pinned by digest only when `image.digest` and `inject.initImage.digest`
 are set; the default is the chart appVersion tag, so set both to pin them. CI scans images and checks
 dependencies with `cargo deny`.
 
@@ -137,7 +140,8 @@ passed in. See [Mesh](Mesh#fault-injection).
 - **Webhook (8443):** open to any source by default, because the API server's address depends on the
   cluster; narrow with `networkPolicy.webhookFrom`. It does not authenticate the API server, has no side
   effect, and bounds clients with `MIMIC_WEBHOOK_MAX_CONNECTIONS` and `MIMIC_WEBHOOK_REQUEST_TIMEOUT`.
-  `failurePolicy: Fail`: if it is down, pod creation in scope fails.
+  `failurePolicy: Ignore`, `timeoutSeconds: 2`: if it is down, the API server admits the pod without a
+  sidecar ([Operations](Operations#pods-without-a-sidecar)).
 - **Sidecar API (8444):** HTTPS with the webhook certificate; callers authenticate with a projected
   service-account token of audience `mimic.platform.io` (useless against the Kubernetes API), validated
   by `TokenReview`. Open to any source by default (injected pods can be anywhere); narrow with
@@ -199,6 +203,12 @@ The main ones (full list: [the spec](https://github.com/Thaliph/mock-server/blob
   can reach a pod IP, and a namespace writer that lowers the contract, raise it, and an HPA built on it can be
   driven up to its `maxReplicas`. NetworkPolicy bounds who can reach the pods and `maxReplicas` bounds the cost.
   See [Monitoring](Monitoring#limits).
+- **Autoscaling with KEDA** (examples only, mimic installs none of it). Without `keda-auth-policy.yaml`, anyone who
+  can write a `ScaledObject` or `ScaledJob` in any namespace gets the external Prometheus token of the
+  `ClusterTriggerAuthentication` (#562): apply the policy with `scaledobject-external.yaml`, and use a read-only,
+  scoped token. Whoever can write a `ScaledObject` reads any series KEDA's Prometheus holds through the HPA's status;
+  a `queryFrom` peer reads every series; the KEDA operator pod is a cluster-wide scaler that can reach any pod; a
+  namespace writer can feed a fake series. See [Monitoring](Monitoring#limits).
 - **Release.** Images are rebuilt from the tagged commit; arm64 gets image checks and a scan but no kind
   e2e; repository admins can bypass the tag ruleset (a signature names its tag); signing depends on the public
   Sigstore service. This wiki is not versioned: `docs/wiki/` at a release tag documents that release.
