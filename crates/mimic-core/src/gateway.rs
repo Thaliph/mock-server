@@ -37,6 +37,8 @@ mod tests_prop;
 mod tests_status;
 #[cfg(test)]
 mod tests_table;
+#[cfg(test)]
+mod tests_view;
 
 /// The `controllerName` of the mimic GatewayClasses.
 pub const CONTROLLER_NAME: &str = "mimic.platform.io/gateway-controller";
