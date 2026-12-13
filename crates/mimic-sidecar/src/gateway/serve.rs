@@ -77,6 +77,8 @@ pub struct Gateway {
     active: watch::Sender<usize>,
     stop: watch::Sender<bool>,
     abort: watch::Sender<bool>,
+    #[cfg(test)]
+    sockets: std::sync::Mutex<Vec<crate::transport::Socket>>,
 }
 
 /// Counts a connection as active until dropped, and holds its slot under the cap.
@@ -101,6 +103,8 @@ impl Gateway {
             active: watch::channel(0).0,
             stop: watch::channel(false).0,
             abort: watch::channel(false).0,
+            #[cfg(test)]
+            sockets: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -246,6 +250,12 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, _active: Active) 
     };
     let phase = watch::channel(Phase::Head(accepted)).0;
     let stream = Stream::plain_with_prefix(tcp, first);
+    #[cfg(test)]
+    gateway
+        .sockets
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(stream.socket());
     let service = {
         let phase = phase.clone();
         service_fn(move |_: Request<Incoming>| {
@@ -439,5 +449,80 @@ mod tests {
         assert_eq!(deadline(&Phase::Head(t), header, idle), Some(t + header));
         assert_eq!(deadline(&Phase::Idle(t), header, idle), Some(t + idle));
         assert_eq!(deadline(&Phase::Busy(2), header, idle), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gw_19_gateway_socket_buffers_are_bounded_and_locked() {
+        use std::io::{Read, Write};
+
+        use socket2::SockRef;
+
+        const MAX_KERNEL_BUF: usize = 2 * 16 * 1024;
+        let gateway = Gateway::new(GatewayConfig {
+            ports: vec![0],
+            max_connections: 8,
+            header_timeout: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(5),
+        });
+        let listeners = gateway.bind(false).unwrap();
+        let (listener, addr) = (&listeners[0].0, listeners[0].1);
+        let listen_sock = SockRef::from(listener);
+        let listen_rcv = listen_sock.recv_buffer_size().unwrap();
+        let listen_snd = listen_sock.send_buffer_size().unwrap();
+        assert!(
+            listen_rcv <= MAX_KERNEL_BUF && listen_snd <= MAX_KERNEL_BUF,
+            "listener buffers exceeded {MAX_KERNEL_BUF} B: rcv={listen_rcv}, snd={listen_snd}"
+        );
+        gateway.spawn(listeners);
+
+        let accepted = tokio::task::spawn_blocking(move || {
+            let mut client = std::net::TcpStream::connect(addr).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let req = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+            // Transfer > 2 MiB across the connection so kernel TCP autotuning runs if unlocked.
+            let count = (2 * 1024 * 1024) / req.len() + 1;
+            let mut writer = client.try_clone().unwrap();
+            let send = std::thread::spawn(move || {
+                let batch = req.repeat(256);
+                let mut left = count;
+                while left > 0 {
+                    let take = left.min(256);
+                    writer.write_all(&batch[..take * req.len()]).unwrap();
+                    left -= take;
+                }
+                let _ = writer.shutdown(std::net::Shutdown::Write);
+            });
+            let mut total = 0usize;
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = client.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                total += n;
+            }
+            send.join().unwrap();
+            assert!(
+                total > count * 40,
+                "expected {count} answers, got {total} B"
+            );
+        })
+        .await;
+        accepted.unwrap();
+
+        {
+            let sockets = gateway.sockets.lock().unwrap();
+            assert_eq!(sockets.len(), 1);
+            let sock = SockRef::from(sockets[0].tcp());
+            let rcv = sock.recv_buffer_size().unwrap();
+            let snd = sock.send_buffer_size().unwrap();
+            assert!(
+                rcv <= MAX_KERNEL_BUF && snd <= MAX_KERNEL_BUF,
+                "accepted buffers exceeded {MAX_KERNEL_BUF} B after 2 MiB: rcv={rcv}, snd={snd}"
+            );
+        }
+        gateway.shutdown();
+        gateway.drain(Duration::from_secs(1)).await;
     }
 }

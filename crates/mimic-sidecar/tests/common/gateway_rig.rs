@@ -163,8 +163,8 @@ pub fn closed_after(stream: &mut TcpStream, start: Instant) -> Duration {
     start.elapsed()
 }
 
-/// The sockets of `/proc/net/tcp` (IPv4) as `(local port, remote port, state, rx_queue)`.
-fn tcp_sockets() -> Vec<(u16, u16, u8, u32)> {
+/// The sockets of `/proc/net/tcp` (IPv4) as `(local port, remote port, state, tx_queue, rx_queue)`.
+fn tcp_sockets() -> Vec<(u16, u16, u8, u32, u32)> {
     let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
     table
         .lines()
@@ -175,8 +175,10 @@ fn tcp_sockets() -> Vec<(u16, u16, u8, u32)> {
             let local = port(cols.next()?)?;
             let remote = port(cols.next()?)?;
             let state = u8::from_str_radix(cols.next()?, 16).ok()?;
-            let rx = u32::from_str_radix(cols.next()?.split(':').nth(1)?, 16).ok()?;
-            Some((local, remote, state, rx))
+            let mut queues = cols.next()?.split(':');
+            let tx = u32::from_str_radix(queues.next()?, 16).ok()?;
+            let rx = u32::from_str_radix(queues.next()?, 16).ok()?;
+            Some((local, remote, state, tx, rx))
         })
         .collect()
 }
@@ -189,7 +191,7 @@ pub fn accept_queue_empty(port: u16) {
     wait_kernel(&format!("the accept queue of {port} drained"), || {
         tcp_sockets()
             .iter()
-            .any(|&(l, _, state, rx)| l == port && state == LISTEN && rx == 0)
+            .any(|&(l, _, state, _, rx)| l == port && state == LISTEN && rx == 0)
     });
 }
 
@@ -200,7 +202,7 @@ pub fn server_read_all(port: u16, client: &TcpStream) {
     wait_kernel(&format!("the server read {peer}"), || {
         tcp_sockets()
             .iter()
-            .any(|&(l, r, state, rx)| l == port && r == peer && state != LISTEN && rx == 0)
+            .any(|&(l, r, state, _, rx)| l == port && r == peer && state != LISTEN && rx == 0)
     });
 }
 
@@ -213,20 +215,51 @@ pub fn server_holds(port: u16, n: usize, within: Duration) {
         let sockets = tcp_sockets();
         let listening = sockets
             .iter()
-            .any(|&(l, _, state, rx)| l == port && state == LISTEN && rx == 0);
+            .any(|&(l, _, state, _, rx)| l == port && state == LISTEN && rx == 0);
         let held: Vec<_> = sockets
             .iter()
-            .filter(|&&(l, _, state, _)| l == port && state == ESTABLISHED)
+            .filter(|&&(l, _, state, _, _)| l == port && state == ESTABLISHED)
             .collect();
-        listening && held.len() == n && held.iter().all(|&&(_, _, _, rx)| rx == 0)
+        listening && held.len() == n && held.iter().all(|&&(_, _, _, _, rx)| rx == 0)
     });
+}
+
+/// Waits (at most `within`) until `n` connections to `port` are `ESTABLISHED` with both
+/// send (`tx_queue > 0`) and receive (`rx_queue > 0`) kernel queues stalled.
+pub fn server_stalled(port: u16, n: usize, within: Duration) {
+    wait_kernel_within(
+        &format!("{n} connections stalled on {port}"),
+        within,
+        || {
+            let sockets = tcp_sockets();
+            let listening = sockets
+                .iter()
+                .any(|&(l, _, state, _, rx)| l == port && state == LISTEN && rx == 0);
+            let held: Vec<_> = sockets
+                .iter()
+                .filter(|&&(l, _, state, _, _)| l == port && state == ESTABLISHED)
+                .collect();
+            listening && held.len() == n && held.iter().all(|&&(_, _, _, tx, rx)| tx > 0 && rx > 0)
+        },
+    );
+}
+
+/// Returns `(sum_tx, sum_rx)` kernel queue bytes across all `ESTABLISHED` server sockets on
+/// `port`.
+pub fn server_socket_queues(port: u16) -> (u64, u64) {
+    tcp_sockets()
+        .iter()
+        .filter(|&&(l, _, state, _, _)| l == port && state == ESTABLISHED)
+        .fold((0u64, 0u64), |(tx_sum, rx_sum), &(_, _, _, tx, rx)| {
+            (tx_sum + u64::from(tx), rx_sum + u64::from(rx))
+        })
 }
 
 /// The connections to `port` that the server holds open now.
 pub fn server_connections(port: u16) -> usize {
     tcp_sockets()
         .iter()
-        .filter(|&&(l, _, state, _)| l == port && state == ESTABLISHED)
+        .filter(|&&(l, _, state, _, _)| l == port && state == ESTABLISHED)
         .count()
 }
 
