@@ -402,7 +402,7 @@ async fn grpc_call(
     authority: &str,
     path: &str,
     name: &str,
-    password: &str,
+    field2: &str,
 ) -> (Vec<u8>, String) {
     let req_bytes = framed(vec![
         Field {
@@ -411,7 +411,7 @@ async fn grpc_call(
         },
         Field {
             number: 2,
-            value: Value::Str(password.into()),
+            value: Value::Str(field2.into()),
         },
     ]);
     let req = Request::post(format!("http://{authority}{path}"))
