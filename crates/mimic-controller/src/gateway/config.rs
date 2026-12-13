@@ -16,7 +16,7 @@ const MAX_REPLICAS: &str = "MIMIC_GATEWAY_MAX_REPLICAS";
 const MAX_CONNECTIONS: &str = "MIMIC_GATEWAY_MAX_CONNECTIONS";
 const RESOURCES: &str = "MIMIC_GATEWAY_RESOURCES";
 const DEFAULT_RESOURCES: &str =
-    r#"{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"memory":"192Mi"}}"#;
+    r#"{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"memory":"256Mi"}}"#;
 /// Most entries of `MIMIC_GATEWAY_NAMESPACES`.
 const MAX_NAMESPACES: usize = 256;
 
@@ -55,7 +55,7 @@ pub fn from_env(
             }
         }
     }
-    let max_connections = number(env, MAX_CONNECTIONS, 1024_u32, 1, 1_000_000)?;
+    let max_connections = number(env, MAX_CONNECTIONS, 512_u32, 1, 1_000_000)?;
     fits_memory(&resources, resources_value, max_connections)?;
     let namespaces = match env.optional(NAMESPACES).filter(|v| !v.is_empty()) {
         None => return Ok(None),
@@ -80,7 +80,7 @@ pub fn from_env(
     }))
 }
 
-/// The memory budget of the gateway role (§7.10): `max_connections` × 96 KiB + 32 MiB fits the
+/// The memory budget of the gateway role (§7.10): `max_connections` × 384 KiB + 32 MiB fits the
 /// `limits.memory` of `resources`, which must exist.
 fn fits_memory(
     resources: &ResourceRequirements,
@@ -109,7 +109,7 @@ fn fits_memory(
         MAX_CONNECTIONS,
         &max_connections.to_string(),
         format!(
-            "{max_connections} × 96 KiB + 32 MiB is more than the memory limit {limit} of {RESOURCES}"
+            "{max_connections} × 384 KiB + 32 MiB is more than the memory limit {limit} of {RESOURCES}"
         ),
     ))
 }

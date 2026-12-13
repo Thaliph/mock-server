@@ -61,7 +61,7 @@
               },
               {
                 "name": "MIMIC_MAX_CONNECTIONS",
-                "value": "1024"
+                "value": "512"
               },
               {
                 "name": "MIMIC_ROLE",
@@ -99,7 +99,7 @@
             },
             "resources": {
               "limits": {
-                "memory": "192Mi"
+                "memory": "256Mi"
               },
               "requests": {
                 "cpu": "100m",
