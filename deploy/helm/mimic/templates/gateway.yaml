@@ -14,7 +14,16 @@
 {{- if not (has .Values.gateway.serviceType (list "ClusterIP" "NodePort" "LoadBalancer")) }}
 {{- fail "gateway.serviceType must be ClusterIP, NodePort or LoadBalancer" }}
 {{- end }}
-{{- $memory := dig "limits" "memory" "" (.Values.gateway.resources | default dict) }}
+{{- $resources := .Values.gateway.resources | default dict }}
+{{- if not (kindIs "map" $resources) }}
+{{- fail "gateway.resources must be a mapping with limits and requests (spec §7.10)" }}
+{{- end }}
+{{- range $k := (keys $resources | sortAlpha) }}
+{{- if not (has $k (list "limits" "requests")) }}
+{{- fail (printf "gateway.resources: unknown key %q (only limits and requests are allowed)" $k) }}
+{{- end }}
+{{- end }}
+{{- $memory := dig "limits" "memory" "" $resources }}
 {{- if not $memory }}
 {{- fail "gateway.resources needs limits.memory: the connection cap is sized against it (spec §7.10)" }}
 {{- end }}

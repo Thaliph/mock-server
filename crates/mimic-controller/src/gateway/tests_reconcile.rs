@@ -16,7 +16,6 @@ use super::fake::{NOW, Request, Rig, class, gateway, key, listener, settings};
 use super::metrics::GatewayMetrics;
 use crate::mesh::Event;
 use crate::mesh::metrics::label;
-use crate::mesh::tests::Lines;
 
 /// A rig of one replica with the namespaces `{shop}`, the class `mimic` and no Gateway.
 fn mimic_only() -> Rig {
@@ -219,8 +218,7 @@ async fn gw_17_refused_gateways_are_counted_without_names() {
 
 #[tokio::test(start_paused = true)]
 async fn gw_14_an_api_that_fails_every_request_is_warned_once_per_key() {
-    let lines = Lines::default();
-    let _guard = json_lines(&lines);
+    let (lines, _guard) = crate::webhook::tests::capture_logs();
     let rig = fixture(1);
     let versions = rig.api.versions();
     rig.api.fail_all("InternalError", 500);
@@ -360,17 +358,8 @@ async fn converged(rig: &Rig) {
     rig.api.clear();
 }
 
-fn lines_of(lines: &Lines) -> String {
-    String::from_utf8(lines.0.lock().unwrap().clone()).unwrap()
-}
-
-fn json_lines(lines: &Lines) -> tracing::subscriber::DefaultGuard {
-    tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .json()
-            .with_writer(lines.clone())
-            .finish(),
-    )
+fn lines_of(capture: &crate::webhook::tests::Capture) -> String {
+    String::from_utf8(capture.0.lock().unwrap().clone()).unwrap()
 }
 
 #[tokio::test]
@@ -424,8 +413,7 @@ async fn gw_10_an_accepted_gateway_gets_three_applies_and_its_status() {
 
 #[tokio::test]
 async fn gw_10_programmed_with_the_address_once_ready() {
-    let lines = Lines::default();
-    let _guard = json_lines(&lines);
+    let (lines, _guard) = crate::webhook::tests::capture_logs();
     let rig = fixture(1);
     rig.round(0).await;
     ready(&rig, "web-mimic", 2);
@@ -624,8 +612,7 @@ fn squatter(rig: &Rig, name: &str) {
 
 #[tokio::test]
 async fn gw_12_an_unmanaged_object_blocks_the_gateway() {
-    let lines = Lines::default();
-    let _guard = json_lines(&lines);
+    let (lines, _guard) = crate::webhook::tests::capture_logs();
     let rig = fixture(1);
     squatter(&rig, "web-mimic");
     let squatted = rig.api.get("Deployment", "shop", "web-mimic").unwrap();
@@ -861,8 +848,7 @@ async fn gw_13_no_delete_before_the_first_list_or_while_the_crd_is_absent() {
 
 #[tokio::test(start_paused = true)]
 async fn gw_14_failures_back_off_and_warn_once_per_streak() {
-    let lines = Lines::default();
-    let _guard = json_lines(&lines);
+    let (lines, _guard) = crate::webhook::tests::capture_logs();
     let rig = fixture(1);
     rig.api.edit("Gateway", "shop", "web", |g| {
         g["spec"]["listeners"][0]["hostname"] = json!(format!("{CANARY}.example.com"));
@@ -989,8 +975,7 @@ async fn gw_15_no_object_request_outside_the_listed_namespaces() {
 
 #[tokio::test]
 async fn gw_17_states_results_and_programmed_lines() {
-    let lines = Lines::default();
-    let _guard = json_lines(&lines);
+    let (lines, _guard) = crate::webhook::tests::capture_logs();
     let rig = fixture(1);
     rig.api.edit("Gateway", "shop", "web", |g| {
         g["spec"]["listeners"][0]["hostname"] = json!("shop.example.com");

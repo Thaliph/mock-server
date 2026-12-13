@@ -1265,6 +1265,16 @@ cmp -s "$tmp/gw-on.yaml" "$tmp/gw-on-sorted.yaml" || fail "gw_21: the order of g
   == "mimic controllerName mimic.platform.io/gateway-controller" ]] || fail "gw_21: the GatewayClass is not mimic with only the controllerName"
 [[ $(gw_rules "$tmp/gw-on.yaml") == $'gatewayclasses get,list,watch\ngatewayclasses/status patch\ngateways get,list,watch\ngateways/status patch\nhttproutes get,list,watch\nhttproutes/status patch\nreferencegrants get,list,watch' ]] \
   || fail "gw_21: the controller's Gateway API rules are not those of rte_26 plus gateways and gatewayclasses read and status patch"
+controller_rules() { # controller_rules <render file>: sorted rules of ClusterRole/mimic-controller
+  yq -o=json -I0 'select(.kind == "ClusterRole" and .metadata.name == "mimic-controller") | .rules[]' "$1" \
+    | jq -r '[.apiGroups, .resources, .verbs, .resourceNames | (. // []) | sort | join(",")] | join("|")' | sort
+}
+controller_rules "$tmp/default.yaml" > "$tmp/gw-ctrl-off.txt"
+controller_rules "$tmp/gw-on.yaml" > "$tmp/gw-ctrl-on.txt"
+[[ -z $(comm -23 "$tmp/gw-ctrl-off.txt" "$tmp/gw-ctrl-on.txt") ]] \
+  || fail "gw_21: gateway.enabled=true removed a ClusterRole/mimic-controller rule"
+[[ $(comm -13 "$tmp/gw-ctrl-off.txt" "$tmp/gw-ctrl-on.txt") == $'gateway.networking.k8s.io|gatewayclasses,gateways|get,list,watch|\ngateway.networking.k8s.io|gatewayclasses/status,gateways/status|patch|' ]] \
+  || fail "gw_21: gateway.enabled=true did not add exactly the gatewayclasses and gateways rules to ClusterRole/mimic-controller"
 [[ $(yq -r 'select(.kind == "RoleBinding" and .metadata.name == "mimic-gateway") | .metadata.namespace + " " + .roleRef.kind + "/" + .roleRef.name + " " + (.subjects | length | tostring) + " " + .subjects[0].kind + "/" + .subjects[0].namespace + "/" + .subjects[0].name' "$tmp/gw-on.yaml" | grep -vx -- '---') \
   == $'edge ClusterRole/mimic-gateway 1 ServiceAccount/mimic-system/mimic-controller\nshop ClusterRole/mimic-gateway 1 ServiceAccount/mimic-system/mimic-controller' ]] \
   || fail "gw_21: the RoleBindings of mimic-gateway are not one in edge and one in shop"
@@ -1350,6 +1360,8 @@ gw_refuse "gateway.serviceType" gw_on --set gateway.serviceType=ExternalName
 gw_refuse "gateway.serviceType" gw_on --set gateway.serviceType=clusterip
 gw_refuse "needs mesh.enabled" gw_on --set mesh.enabled=false --set image.digest="" --set gateway.namespaces=null
 # #574: the memory budget, maxConnections x 96 KiB + 32 MiB, must fit limits.memory.
+gw_refuse "gateway.resources: unknown key" gw_on --set 'gateway.resources.claims[0].name=gpu'
+gw_refuse "gateway.resources: unknown key" gw_on --set gateway.resources.cpu=1
 gw_refuse "gateway.resources needs limits.memory" gw_on --set gateway.resources.limits=null
 gw_refuse "gateway.maxConnections 2000" gw_on --set gateway.maxConnections=2000
 gw_refuse "gateway.maxConnections 1025" gw_on --set gateway.maxConnections=1025 --set gateway.resources.limits.memory=128Mi
@@ -1370,7 +1382,7 @@ lint environment --set environment=prod
 echo "aex_04: environment renders MIMIC_ENVIRONMENT on the controller, and only when it is set"
 
 # CHT-10: the rules of every Role and ClusterRole of the chart are the rules of scripts/rbac-allowlist.txt, no more and no
-# fewer. Five renders (see CHT-10 in the spec), and gw-on of GW-21: the rules of the gateway.
+# fewer. Six renders: five of CHT-10 (see CHT-10 in the spec), plus gw-on of GW-21 (the rules of the gateway).
 rbac_rules() { # rbac_rules <rendered file>: "Kind/name|apiGroups|resources|verbs|resourceNames" per rule, each list sorted
   yq -o=json -I0 'select(.kind == "Role" or .kind == "ClusterRole") | [.kind + "/" + .metadata.name, .rules]' "$1" \
     | jq -r '.[0] as $r | .[1][]? | [$r] + [.apiGroups, .resources, .verbs, .resourceNames | (. // []) | sort | join(",")] | join("|")'

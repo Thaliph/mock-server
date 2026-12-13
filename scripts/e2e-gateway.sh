@@ -18,7 +18,8 @@ if [[ -z $CLUSTER || $CLUSTER == mimic-e2e ]]; then
 fi
 
 # The cleanup below deletes $CLUSTER, so never adopt a cluster that already exists.
-if kind get clusters 2>/dev/null | grep -qx -- "$CLUSTER"; then
+clusters=$(kind get clusters 2>/dev/null || true)
+if grep -qx -- "$CLUSTER" <<<"$clusters"; then
   echo "FAIL kind cluster $CLUSTER already exists; use a new CLUSTER name (this script deletes its cluster on exit)" >&2
   exit 2
 fi

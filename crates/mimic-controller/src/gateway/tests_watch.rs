@@ -20,7 +20,7 @@ use super::metrics::GatewayMetrics;
 use super::reconcile::Reconciler;
 use super::watch::start;
 use crate::mesh::MeshConfig;
-use crate::mesh::tests::{Lines, hub};
+use crate::mesh::tests::hub;
 use crate::mesh::tests_watch::{Body, json as reply, not_found, scripted, watch_until_gone};
 
 const GATEWAYS: &str = "/apis/gateway.networking.k8s.io/v1/gateways";
@@ -100,13 +100,14 @@ async fn gw_15_no_request_when_the_namespaces_are_empty() {
 
 #[tokio::test(start_paused = true)]
 async fn gw_15_nothing_is_written_while_gateways_answers_404() {
-    let lines = Lines::default();
-    let _guard = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .json()
-            .with_writer(lines.clone())
-            .finish(),
-    );
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
+    let count = |needle: &str| {
+        String::from_utf8(capture.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains(needle))
+            .count()
+    };
     let present = watch::channel(false).0;
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let hub = hub(MeshConfig::default());
@@ -122,11 +123,11 @@ async fn gw_15_nothing_is_written_while_gateways_answers_404() {
     // Absent: nothing written, one WARN however long it stays absent, the gauge at 0.
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(cluster.whats(), Vec::<String>::new());
-    assert_eq!(lines.count("gateway api crds missing"), 1);
+    assert_eq!(count("gateway api crds missing"), 1);
     assert_eq!(gauge(), 0);
     tokio::time::sleep(Duration::from_secs(31)).await;
     assert_eq!(cluster.whats(), Vec::<String>::new());
-    assert_eq!(lines.count("gateway api crds missing"), 1);
+    assert_eq!(count("gateway api crds missing"), 1);
     let looks = seen
         .lock()
         .unwrap()
@@ -139,14 +140,14 @@ async fn gw_15_nothing_is_written_while_gateways_answers_404() {
     // none).
     present.send_replace(true);
     tokio::time::sleep(Duration::from_secs(30)).await;
-    assert_eq!(lines.count("gateway api crds found"), 1);
+    assert_eq!(count("gateway api crds found"), 1);
     assert_eq!(gauge(), 1);
     assert_eq!(cluster.whats(), ["status GatewayClass mimic"]);
 
     // Deleted while watched: one more WARN, and nothing more is written.
     present.send_replace(false);
     tokio::time::sleep(Duration::from_secs(100)).await;
-    assert_eq!(lines.count("gateway api crds missing"), 2);
+    assert_eq!(count("gateway api crds missing"), 2);
     assert_eq!(gauge(), 0);
     assert_eq!(cluster.whats().len(), 1);
 }

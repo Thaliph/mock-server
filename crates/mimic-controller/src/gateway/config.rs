@@ -43,6 +43,18 @@ pub fn from_env(
     let max_replicas = number(env, MAX_REPLICAS, 10_u32, 1, 100)?;
     let resources_value = env.optional(RESOURCES).unwrap_or(DEFAULT_RESOURCES);
     let resources = webhook_config::resources(env, RESOURCES, DEFAULT_RESOURCES)?;
+    let raw: serde_json::Value = serde_json::from_str(resources_value)
+        .map_err(|e| ConfigError::invalid(RESOURCES, resources_value, e))?;
+    if let Some(map) = raw.as_object() {
+        for key in map.keys() {
+            if !matches!(key.as_str(), "limits" | "requests") {
+                return Err(ConfigError::Rejected {
+                    var: RESOURCES.into(),
+                    reason: format!("unexpected key {key:?}, expected limits or requests"),
+                });
+            }
+        }
+    }
     let max_connections = number(env, MAX_CONNECTIONS, 1024_u32, 1, 1_000_000)?;
     fits_memory(&resources, resources_value, max_connections)?;
     let namespaces = match env.optional(NAMESPACES).filter(|v| !v.is_empty()) {
