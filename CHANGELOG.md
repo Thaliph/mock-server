@@ -100,8 +100,8 @@ All notable changes to mimic are documented in this file. The format follows
   new sidecar variables `MIMIC_ROLE`, `MIMIC_GATEWAY_PORTS`, `MIMIC_GATEWAY_HEADER_TIMEOUT`,
   `MIMIC_GATEWAY_IDLE_TIMEOUT`. New metrics `mimic_gateway_reconciles_total{result}` and
   `mimic_gateway_gateways{state}`; the gateway pods give `component="gateway"`. **New RBAC** (only with
-  `gateway.enabled`): `get`, `list`, `watch` on `gateways` and `gatewayclasses` and `patch` on their `status`,
-  cluster-wide; `get`, `create`, `patch`, `delete` on `deployments`, `services` and `poddisruptionbudgets` through a
+  `gateway.enabled`): `get`, `list`, `watch` on `gateways` and `gatewayclasses` and `patch` on `gatewayclasses/status`,
+  cluster-wide; `patch` on `gateways/status` and `get`, `create`, `patch`, `delete` on `deployments`, `services` and `poddisruptionbudgets` through a
   ClusterRole `<release>-gateway` bound by a RoleBinding in each listed namespace only. No Secret, pod or Namespace
   read is added. **New admission policy** `<release>-gateway` (`failurePolicy: Fail`): the controller can write only
   labelled gateway objects of the fixed shape (the chart image by digest, no volume, no token, no host access, no

@@ -425,13 +425,15 @@ for ns in gw-e2e gw-e2e-other; do
   done
 done
 gw_can yes "patch gateways/status gw-e2e" patch gateways.gateway.networking.k8s.io --subresource=status -n gw-e2e
+gw_can no "patch gateways/status gw-e2e-other" patch gateways.gateway.networking.k8s.io --subresource=status -n gw-e2e-other
+gw_can yes "patch gatewayclasses/status" patch gatewayclasses.gateway.networking.k8s.io --subresource=status
 gw_can no "update gateways gw-e2e" update gateways.gateway.networking.k8s.io -n gw-e2e
 gw_can no "create gateways gw-e2e" create gateways.gateway.networking.k8s.io -n gw-e2e
 gw_can no "get secrets gw-e2e" get secrets -n gw-e2e
 gw_can no "get pods gw-e2e" get pods -n gw-e2e
 gw_can no "create pods gw-e2e" create pods -n gw-e2e
 gw_can no "list namespaces" list namespaces
-echo "gw_26: the controller writes the gateway objects in gw-e2e only, patches the Gateway status, reads no Secret or pod"
+echo "gw_26: the controller writes the gateway objects and Gateway status in gw-e2e only, reads no Secret or pod"
 
 # --- GW-23: the lifecycle --------------------------------------------------------------------------------------------
 class_accepted() { [[ $(gw_cond "" gatewayclass/mimic Accepted) == "True Accepted" ]]; }

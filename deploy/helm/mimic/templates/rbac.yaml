@@ -67,13 +67,14 @@ rules:
     verbs: [patch]
   {{- end }}
   {{- if .Values.gateway.enabled }}
-  # The mimic Gateway (spec §7.10, M6): Gateways and GatewayClasses are read, and only their status is written.
-  # The objects of a Gateway are written through the namespaced ClusterRole of gateway.yaml, never from here.
+  # The mimic Gateway (spec §7.10, M6): Gateways and GatewayClasses are read, and GatewayClass status is written
+  # cluster-wide. Gateway status and Gateway objects are written only through the namespaced ClusterRole of
+  # gateway.yaml, never from here (#746).
   - apiGroups: [gateway.networking.k8s.io]
     resources: [gateways, gatewayclasses]
     verbs: [get, list, watch]
   - apiGroups: [gateway.networking.k8s.io]
-    resources: [gateways/status, gatewayclasses/status]
+    resources: [gatewayclasses/status]
     verbs: [patch]
   {{- end }}
   {{- if .Values.loadTest.enabled }}
