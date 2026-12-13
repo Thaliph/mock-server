@@ -25,6 +25,7 @@ fn outbound_exchange(report: &mut Report, authority: &str, path: &str, times: us
                 head_ms: 3,
                 host: None,
                 grpc: false,
+                grpc_schema: None,
                 observation: Observation::default(),
             },
         );

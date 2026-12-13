@@ -100,6 +100,7 @@ pub(super) fn outbound_push(pod: &str, seq: u64, path: &str, secret_header: Opti
             head_ms: 3,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: obs,
         },
     );

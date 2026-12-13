@@ -71,6 +71,7 @@ fn egress_set(head_ms: u64) -> EgressSet {
             head_ms,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation {
                 query: "",
                 req_headers: &[],

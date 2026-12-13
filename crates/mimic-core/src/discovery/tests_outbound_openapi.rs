@@ -57,6 +57,7 @@ fn record_out(r: &mut Report, o: &Out) {
             head_ms: 7,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation {
                 req_headers: if o.bearer { &headers } else { &[] },
                 ..Observation::default()
@@ -82,6 +83,7 @@ fn inbound(r: &mut Report, port: u16, path: &str) {
             head_ms: 10,
             host: Some("svc"),
             grpc: false,
+            grpc_schema: None,
             observation: Observation::default(),
         },
     );

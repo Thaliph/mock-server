@@ -49,7 +49,7 @@ pub struct Message {
 }
 
 /// One field as it lies on the wire, before a length-delimited value is classified.
-enum Raw<'a> {
+pub(crate) enum Raw<'a> {
     Varint(u64),
     Fixed32(u32),
     Fixed64(u64),
@@ -57,11 +57,15 @@ enum Raw<'a> {
 }
 
 /// Reads the fields of a payload one after the other; every error is a malformed payload.
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     rest: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Reader<'a> {
+        Reader { rest: bytes }
+    }
+
     fn varint(&mut self) -> Result<u64, WireError> {
         let mut value = 0u64;
         for i in 0..10 {
@@ -90,7 +94,7 @@ impl<'a> Reader<'a> {
         Ok(head)
     }
 
-    fn next(&mut self) -> Result<Option<(u32, Raw<'a>)>, WireError> {
+    pub(crate) fn next(&mut self) -> Result<Option<(u32, Raw<'a>)>, WireError> {
         if self.rest.is_empty() {
             return Ok(None);
         }

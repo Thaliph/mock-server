@@ -129,6 +129,7 @@ fn record_in(authority: &str, exchanges: &[Ex]) -> EgressSet {
                 head_ms: e.head_ms,
                 host: None,
                 grpc: e.grpc,
+                grpc_schema: None,
                 observation: Observation {
                     query: &e.query,
                     req_headers: &req,
@@ -1718,6 +1719,7 @@ fn map_01_egress_set_as_format_1_strips_grpc_and_preserves_http() {
             head_ms: 4,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Default::default(),
         },
     );
@@ -1755,6 +1757,7 @@ fn map_01_egress_set_as_format_1_strips_grpc_and_preserves_http() {
             head_ms: 5,
             host: None,
             grpc: true,
+            grpc_schema: None,
             observation: grpc_obs,
         },
     );

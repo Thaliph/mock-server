@@ -15,7 +15,7 @@ pub const HEADER: usize = 5;
 pub enum FrameError {
     /// A flag byte other than 0 or 1.
     BadFlag(u8),
-    /// A frame announcing more than `MAX_MESSAGE` bytes.
+    /// A frame announcing more than the parser's maximum (`MAX_MESSAGE` by default).
     Oversize(usize),
     /// The stream ended inside a frame.
     Truncated,
@@ -97,15 +97,32 @@ pub struct Pushed {
 }
 
 /// Incremental parser: bytes in as they arrive, frames out.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Parser {
     buf: Vec<u8>,
     error: Option<FrameError>,
+    /// Largest payload a frame may announce.
+    max: usize,
+}
+
+impl Default for Parser {
+    fn default() -> Parser {
+        Parser::new()
+    }
 }
 
 impl Parser {
     pub fn new() -> Parser {
-        Parser::default()
+        Parser::with_max(MAX_MESSAGE)
+    }
+
+    /// A parser whose frames may announce up to `max` bytes (the reflection answers, §6.5).
+    pub fn with_max(max: usize) -> Parser {
+        Parser {
+            buf: Vec::new(),
+            error: None,
+            max,
+        }
     }
 
     /// Reads what arrived. Frames completed before an error are returned with it; after an
@@ -162,7 +179,7 @@ impl Parser {
             flag => return Err(FrameError::BadFlag(flag)),
         }
         match self.announced() {
-            n if n > MAX_MESSAGE => Err(FrameError::Oversize(n)),
+            n if n > self.max => Err(FrameError::Oversize(n)),
             _ => Ok(()),
         }
     }

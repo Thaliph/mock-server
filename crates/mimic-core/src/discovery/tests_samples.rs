@@ -88,6 +88,7 @@ impl Owned {
                 head_ms: self.head_ms,
                 host: None,
                 grpc: false,
+                grpc_schema: None,
                 observation: Observation {
                     query: &self.query,
                     req_headers: &req,

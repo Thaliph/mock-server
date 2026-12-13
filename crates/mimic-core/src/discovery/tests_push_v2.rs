@@ -216,6 +216,7 @@ fn exchange_of(direction: Direction, path: &str) -> Exchange<'_> {
         head_ms: 1,
         host: None,
         grpc: false,
+        grpc_schema: None,
         observation: Observation::default(),
     }
 }

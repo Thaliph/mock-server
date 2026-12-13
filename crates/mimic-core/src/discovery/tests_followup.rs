@@ -168,6 +168,7 @@ fn exchange<'a>(path: &'a str, observation: Observation<'a>) -> Exchange<'a> {
         head_ms: 1,
         host: None,
         grpc: false,
+        grpc_schema: None,
         observation,
     }
 }

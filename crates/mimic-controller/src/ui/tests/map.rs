@@ -45,6 +45,7 @@ async fn seed_calls(store: &Arc<Store>, ns: &str, dep: &str, calls: &[(&str, u16
                     head_ms: 3,
                     host: None,
                     grpc: false,
+                    grpc_schema: None,
                     observation: Observation::default(),
                 },
             );

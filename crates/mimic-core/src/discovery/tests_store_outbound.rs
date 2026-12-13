@@ -31,6 +31,7 @@ fn exchange(direction: Direction, path: &str, status: u16) -> Exchange<'_> {
         head_ms: 1,
         host: None,
         grpc: false,
+        grpc_schema: None,
         observation: Observation::default(),
     }
 }

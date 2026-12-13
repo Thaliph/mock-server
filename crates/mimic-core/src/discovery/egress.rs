@@ -111,7 +111,7 @@ impl Endpoint {
             && self
                 .samples
                 .iter()
-                .all(|s| s.last_seen().is_none() && s.check().is_ok())
+                .all(|s| s.last_seen().is_none() && !s.has_fields() && s.check().is_ok())
             && self.volatile.len() + self.redacted.len() <= MAX_NAMES
             && names.into_iter().all(|n| n.len() <= MAX_NAME);
         if ok { Ok(()) } else { Err(Refusal::Malformed) }

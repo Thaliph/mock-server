@@ -243,7 +243,7 @@ pub fn signature(redactor: &Redactor, req: &Request<'_>) -> Signature {
     let mut media = None;
     if let Some(parsed) = req
         .body
-        .and_then(|body| parse(&redactor, req.headers, body))
+        .and_then(|body| parse(&redactor, req.headers, body, None))
     {
         match &parsed.content {
             Content::Opaque => {}

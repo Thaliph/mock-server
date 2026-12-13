@@ -58,6 +58,7 @@ fn record(
         head_ms: 3 + n as u64,
         host: None,
         grpc: false,
+        grpc_schema: None,
         observation,
     };
     match direction {

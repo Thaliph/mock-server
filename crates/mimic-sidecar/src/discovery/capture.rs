@@ -133,6 +133,7 @@ pub(super) struct Record {
     /// The original destination and whether the exchange was decrypted: where an outbound
     /// exchange went (spec §6.1).
     pub(super) dst: SocketAddr,
+    pub(super) h2: bool,
     pub(super) tls: bool,
     pub(super) sni: Option<String>,
     /// The normalised authority (spec §4.1), when the request named one.
@@ -171,6 +172,7 @@ pub(crate) struct Meta {
     /// The exchange was sent by the app, not served by it.
     pub(crate) outbound: bool,
     pub(crate) dst: SocketAddr,
+    pub(crate) h2: bool,
     pub(crate) tls: bool,
     pub(crate) sni: Option<String>,
     pub(crate) port: u16,
@@ -377,6 +379,7 @@ impl Tap {
             direction,
             port: meta.port,
             dst: meta.dst,
+            h2: meta.h2,
             tls: meta.tls,
             sni: meta.sni,
             authority: meta.authority,

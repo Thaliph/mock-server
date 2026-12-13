@@ -29,6 +29,7 @@ pub(super) fn outbound_report(authorities: &[&str]) -> Report {
                 head_ms: 3,
                 host: None,
                 grpc: false,
+                grpc_schema: None,
                 observation: Observation::default(),
             },
         );

@@ -29,6 +29,7 @@ fn ex<'a>(direction: Direction, path: &'a str, status: u16) -> Exchange<'a> {
         head_ms: 5,
         host: None,
         grpc: false,
+        grpc_schema: None,
         observation: Observation::default(),
     }
 }
@@ -298,6 +299,7 @@ fn egr_05_outbound_samples_stop_at_half_the_budget() {
     };
     fn probe<'a>(obs: &Observation<'a>, direction: Direction, path: &'a str) -> Exchange<'a> {
         Exchange {
+            grpc_schema: None,
             observation: obs.clone(),
             ..ex(direction, path, 200)
         }

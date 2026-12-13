@@ -70,6 +70,7 @@ fn record(report: &mut Report, ex: &Ex<'_>) {
             head_ms: ex.head_ms,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation {
                 query: "",
                 req_headers: if ex.req_body.is_some() { &req } else { &[] },

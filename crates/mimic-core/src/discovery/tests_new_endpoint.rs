@@ -24,6 +24,7 @@ fn exchange<'a>(direction: Direction, method: &'a str, path: &'a str, status: u1
         head_ms: 1,
         host: None,
         grpc: false,
+        grpc_schema: None,
         observation: Observation::default(),
     }
 }

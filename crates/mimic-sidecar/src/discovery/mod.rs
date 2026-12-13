@@ -9,6 +9,7 @@ pub(crate) mod decode;
 mod metrics;
 mod recorder;
 mod redactions;
+mod reflection;
 mod ship;
 
 use std::collections::BTreeSet;
@@ -16,7 +17,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use axum::Router;
 use axum::extract::{ConnectInfo, State};
@@ -64,6 +65,7 @@ pub struct Discovery {
     budget: Arc<capture::Budget>,
     tap: Tap,
     metrics: DiscoveryMetrics,
+    reflection: Arc<OnceLock<Arc<reflection::Reflection>>>,
 }
 
 impl Discovery {
@@ -77,6 +79,7 @@ impl Discovery {
         let metrics = DiscoveryMetrics::default();
         let (queue, records) = sync_channel(config.queue);
         let tap = Tap::new(queue, budget.clone(), metrics.clone());
+        let reflection = Arc::new(OnceLock::new());
         let recorder = recorder::Recorder::new(
             report.clone(),
             egress.clone(),
@@ -84,6 +87,7 @@ impl Discovery {
             Redactor::new(config.redact_names.iter().map(String::as_str)),
             metrics.clone(),
             handoff.clone(),
+            reflection.clone(),
         );
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         std::thread::Builder::new()
@@ -100,12 +104,26 @@ impl Discovery {
             budget,
             tap,
             metrics,
+            reflection,
         })
     }
 
     /// The handle the proxy captures exchanges with.
     pub fn tap(&self) -> Tap {
         self.tap.clone()
+    }
+
+    /// Enables gRPC server reflection for inbound `h2c` exchanges (spec §6.5).
+    /// `forbidden` holds the sidecar's own listener addresses (proxy and admin) so a lookup
+    /// can never connect to the sidecar itself.
+    pub fn enable_reflection(
+        &self,
+        forbidden: Vec<SocketAddr>,
+        shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let _ = self.reflection.get_or_init(|| {
+            reflection::Reflection::start(forbidden, self.metrics.clone(), shutdown)
+        });
     }
 
     /// The shipping client, or `None` (after one INFO line) without a target.

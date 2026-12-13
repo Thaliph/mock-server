@@ -185,6 +185,7 @@ fn sample_egress_json(authority: &str, body_text: &str) -> String {
             head_ms: 3,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation {
                 query: "",
                 req_headers: &[],

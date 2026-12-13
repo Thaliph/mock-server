@@ -182,6 +182,7 @@ pub(super) fn fat_report(secret: &str) -> Report {
                     head_ms: 3,
                     host: None,
                     grpc: false,
+                    grpc_schema: None,
                     observation: Observation {
                         query: "",
                         req_headers: &req_headers,

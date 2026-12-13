@@ -146,6 +146,7 @@ fn record(report: &mut Report, sidecar: &Redactor, c: &Call) {
                 head_ms: 2,
                 host: None,
                 grpc: true,
+                grpc_schema: None,
                 observation: Observation {
                     query: "",
                     req_headers: &req,
@@ -191,6 +192,7 @@ fn record(report: &mut Report, sidecar: &Redactor, c: &Call) {
             head_ms: 2,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation {
                 query: &query,
                 req_headers: &req,
@@ -498,4 +500,26 @@ fn aex_02_the_request_has_the_outbound_view_and_the_response_not() {
         header("response").redaction_change(&Redactor::default()),
         None
     );
+}
+
+#[test]
+fn aex_02_a_canary_in_a_valid_grpc_message_field_gives_none() {
+    // Carry from #718 (§11.1): an outbound gRPC sample keeps field numbers only, so a plain
+    // value in a valid message field caught by no value/entropy detector gives `None`.
+    let base = pinned(true);
+    let plain_canary = "CANARYnumericfield1";
+    let with_message = |side: &str| {
+        let mut v = serde_json::to_value(&base).unwrap();
+        let sample = &mut v["authorities"][AUTHORITY]["endpoints"][0]["samples"][0];
+        sample[side]["body"]["value"] = json!({"1": "alice", "2": plain_canary});
+        let mut s: Sample = serde_json::from_value(sample.take()).unwrap();
+        s.reseal();
+        *sample = serde_json::to_value(&s).unwrap();
+        EgressSet::from_json(&v.to_string()).unwrap()
+    };
+    for side in ["request", "response"] {
+        let set = with_message(side);
+        assert_eq!(set.redaction_change(&x()), None);
+        assert_eq!(set.redaction_change(&Redactor::default()), None);
+    }
 }

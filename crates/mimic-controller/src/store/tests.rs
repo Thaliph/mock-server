@@ -80,6 +80,7 @@ fn exchange(report: &mut Report, path: &str, status: u16) {
             head_ms: 3,
             host: Some("svc"),
             grpc: false,
+            grpc_schema: None,
             observation: Observation::default(),
         },
     );

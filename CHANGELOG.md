@@ -33,6 +33,16 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Features
 
+- **gRPC field names from server reflection (#462).** When an inbound `h2c` call gets an
+  `application/grpc` or `application/grpc+proto` response, the sidecar runs one bounded reflection
+  lookup (`v1` then `v1alpha`, at most 4 ports, 2 s timeout, 1 MiB total responses, local original
+  destination only, never outbound). While the lookup runs, gRPC exchanges of that port drop as
+  `reflection_pending` in `mimic_discovery_exchanges_total`. Field names feed the name rules of
+  redaction and travel on inbound samples in `request.fields` and `response.fields` (report version 3,
+  stored in Valkey `:grpc`). The controller validates `fields` (`malformed` on error), re-redacts
+  with them, and emits property `title` in OpenAPI documents. New sidecar metric
+  `mimic_grpc_reflection_total{result}` (`loaded`, `unavailable`, `timeout`, `too_large`, `invalid`,
+  `limit`).
 - **Passthrough connections in mode `mock` go through the mesh (#549).** A connection to a
   `spec.mock.passthrough` destination that is in the mesh view now gets the mesh policies in `mock`, as in
   `discovery`: routes, retries, mirrors, the breaker, outlier detection and faults. Cleartext HTTP/1 and `h2c`

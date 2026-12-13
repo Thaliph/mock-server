@@ -507,6 +507,7 @@ fn outbound_with_header(name: &str, value: &str) -> Report {
             head_ms: 3,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation {
                 resp_headers: &headers,
                 ..Observation::default()
