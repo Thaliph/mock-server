@@ -698,6 +698,96 @@ async fn grp_59_v1alpha_fallback_and_unavailable_cases() {
     assert!(samples.iter().any(|s| s["request"].get("fields").is_none()));
 }
 
+/// Fake app that answers app requests with gRPC 200 and reflection Round 1 (`list_services`)
+/// with `200 OK` + `grpc-status: 0`, then immediately sends HTTP/2 `GOAWAY(NO_ERROR)` + TCP `FIN`
+/// so the client's `Connection` resolves `Ok(())` cleanly before Round 2.
+async fn start_goaway_after_round1_app() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let Ok(mut conn) = h2::server::handshake(stream).await else {
+                    return;
+                };
+                while let Some(Ok((req, mut respond))) = conn.accept().await {
+                    let path = req.uri().path().to_string();
+                    let mut body = req.into_body();
+                    while let Some(Ok(chunk)) = body.data().await {
+                        let _ = body.flow_control().release_capacity(chunk.len());
+                    }
+                    let resp = Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .body(())
+                        .unwrap();
+                    let Ok(mut stream) = respond.send_response(resp, false) else {
+                        return;
+                    };
+                    let is_ref =
+                        path == "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo";
+                    let payload = if is_ref {
+                        response_services(&["pkg.Users"])
+                    } else {
+                        framed(vec![Field {
+                            number: 1,
+                            value: Value::Varint(1),
+                        }])
+                    };
+                    let _ = stream.send_data(Bytes::from(payload), false);
+                    let mut trailers = HeaderMap::new();
+                    trailers.insert("grpc-status", "0".parse().unwrap());
+                    let _ = stream.send_trailers(trailers);
+                    if is_ref {
+                        // Clean GOAWAY(NO_ERROR) + flush + TCP FIN right after Round 1.
+                        conn.graceful_shutdown();
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(10),
+                            std::future::poll_fn(|cx| conn.poll_closed(cx)),
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn grp_59_goaway_after_round1_is_unavailable_without_panic() {
+    let _logs = capture_logs();
+    let app_goaway = start_goaway_after_round1_app().await;
+    let app_v1 = start_app(ReflectBehavior::V1 { gate: None }).await;
+
+    let discovery =
+        Discovery::start(&DiscoveryConfig::default(), Some("pod-goaway".into())).unwrap();
+    let f1 = fixture_discovery(Direction::Inbound, &discovery, move |_| Some(app_goaway)).await;
+    let f2 = fixture_discovery(Direction::Inbound, &discovery, move |_| Some(app_v1.addr)).await;
+    discovery.enable_reflection(vec![f1.addr, f2.addr], std::future::pending());
+
+    let mut s1 = h2_client(f1.addr).await;
+    grpc_call(&mut s1, "svc:50051", "/pkg.Users/Get", "ann", "plain").await;
+    counted(
+        &f1.metrics,
+        "mimic_grpc_reflection_total{result=\"unavailable\"} 1",
+    )
+    .await;
+
+    // Worker survived cleanly and can still load a subsequent port.
+    let mut s2 = h2_client(f2.addr).await;
+    grpc_call(&mut s2, "svc:50052", "/pkg.Users/Get", "ann", "hunter2").await;
+    counted(
+        &f2.metrics,
+        "mimic_grpc_reflection_total{result=\"loaded\"} 1",
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn grp_60_budget_too_large_timeout_invalid_port_limit_and_sigterm() {
     let _logs = capture_logs();
