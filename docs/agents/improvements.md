@@ -55,7 +55,7 @@ Statuses:
 - **Revert condition**: Revert via PR `#640` / Git without affecting application crates.
 
 ### IMP-005 — Check uncommitted diffs in `scripts/check-test-messages.sh` (2026-12-06)
-- **Status**: `adopted` (on branch `tooling/imp-005-and-log-sync`)
+- **Status**: `adopted` (in PR `#747`, merge commit `210bfb43`)
 - **Category**: `tooling-issue`
 - **Evidence**: `scripts/check-test-messages.sh origin/main` previously inspected only committed
   `origin/main..HEAD` changes, yielding false passes when workers ran it before committing
@@ -167,3 +167,35 @@ Statuses:
 - **Verification**: `scripts/check-cooldown.py` fails on a SHA pin newer than 14 days without a
   release tag, with a negative test.
 - **Revert condition**: Remove the check and keep `.github/dependabot.yml` as is.
+
+### IMP-013 — Avoid secret-named parameters on Rust test helpers receiving string literals (2026-12-13)
+- **Status**: `proposed` (Review required: maintainer; from `2026-12-13--autonomous-swarm-2026-12-13.md`)
+- **Category**: `tooling-issue`
+- **Evidence**: PR `#755` (`#462`) triggered 23 CodeQL `rust/hard-coded-cryptographic-value` alerts in
+  `crates/mimic-sidecar/tests/discovery_grpc_reflection.rs` because `grpc_call(..., password: &str)`
+  used a parameter named `password` for test string literals, requiring commit `4866ca2e` (`field2`)
+  and an extra delta review/CI cycle.
+- **Proposed change**: Document this rule in `.claude/skills/rust-proxy-dev/SKILL.md` (and/or
+  extend `scripts/check-test-messages.sh` or a CodeQL-hygiene check) to warn when test helpers
+  accepting string literals use parameter/variable names containing `password`, `secret`, `token`,
+  or `key`.
+- **Verification**: Negative self-test in `mktemp -d` confirming `grpc_call(..., password: &str)`
+  with a literal is flagged while `field2: &str` passes.
+- **Revert condition**: Revert doc/check edit without affecting application crates or runtime behavior.
+
+### IMP-014 — Harden `mock_grpc_stream.rs` (`grp_44`) against 2-CPU frame coalescing (2026-12-13)
+- **Status**: `proposed` (Review required: maintainer; from `2026-12-13--autonomous-swarm-2026-12-13.md`)
+- **Category**: `architectural-problem`
+- **Evidence**: `crates/mimic-sidecar/tests/mock_grpc_stream.rs` (`grp_44`, lines 182–185 and
+  203–205) asserts per-message receive gaps (`87..=257 ms` at factor 100, `194..=364 ms` at factor
+  200). On PR `#752` under 2-CPU CI contention (and earlier in `#515` under parallel workspace
+  load), consecutive HTTP/2 DATA frames coalesced on client read (`0 ms` / `11 ms` gaps), failing
+  the lower bound.
+- **Proposed change**: Harden `grp_44` timing assertions in `mock_grpc_stream.rs` (for example
+  checking total elapsed duration or cumulative timestamps `at[i] - at[0]` against the factor-scaled
+  lower bound while verifying non-decreasing per-frame ordering, instead of requiring every
+  consecutive pair gap to stay uncoalesced on a 2-CPU runner).
+- **Verification**: Run `taskset -c 0,1 cargo test -p mimic-sidecar --test mock_grpc_stream` under
+  CPU contention (`>=10` iterations) with zero coalescing flakes while preserving failure when
+  pacing is removed.
+- **Revert condition**: Revert the test assertion change without affecting sidecar runtime code.
