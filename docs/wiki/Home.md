@@ -78,6 +78,7 @@ readable through a small API. [Concepts](Concepts) explains the parts.
 | [Reading the API](Reading-the-API) | The read API endpoints (reports, OpenAPI documents, load test runs) and example output |
 | [Multi-environment](Multi-environment) | Export the mocks of production, import them into dev, and the failure answers |
 | [Load test](Load-test) | Load-testing a mocked deployment: the `MimicLoadTest`, safety guarantees, results |
+| [Gateway](Gateway) | The mimic Gateway: enabling it, creating a Gateway, the generated objects, reading the status, what is refused |
 | [Monitoring](Monitoring) | Scrape objects, Valkey exporter, bundled Prometheus and Grafana, dashboards |
 | [Operations](Operations) | Metrics, logs, probes, sizing, Valkey, retention, scaling, shutdown |
 | [Security](Security) | Threat model summary, what reaches Valkey, RBAC, network, accepted limits |

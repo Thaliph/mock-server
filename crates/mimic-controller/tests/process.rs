@@ -1164,6 +1164,56 @@ fn msh_18_an_invalid_mesh_setting_exits_2_before_listening() {
 }
 
 #[test]
+fn gw_16_invalid_gateway_variables_exit_2_naming_the_variable() {
+    let many = (0..257)
+        .map(|i| format!("ns-{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let shop = ("MIMIC_GATEWAY_NAMESPACES", "shop");
+    let cases: Vec<Vec<(&str, &str)>> = vec![
+        vec![("MIMIC_GATEWAY_NAMESPACES", "Shop")],
+        vec![("MIMIC_GATEWAY_NAMESPACES", "shop,shop")],
+        vec![("MIMIC_GATEWAY_NAMESPACES", &many)],
+        vec![shop, ("MIMIC_MESH", "off")],
+        vec![shop, ("MIMIC_GATEWAY_SERVICE_TYPE", "ExternalName")],
+        vec![shop, ("MIMIC_GATEWAY_MAX_REPLICAS", "0")],
+        vec![shop, ("MIMIC_GATEWAY_MAX_REPLICAS", "101")],
+        vec![shop, ("MIMIC_GATEWAY_RESOURCES", "[]")],
+        vec![
+            shop,
+            ("MIMIC_GATEWAY_RESOURCES", r#"{"limits":{"cpu":"x"}}"#),
+        ],
+        vec![shop, ("MIMIC_GATEWAY_MAX_CONNECTIONS", "0")],
+        // 2000 × 96 KiB + 32 MiB is more than the default 192 MiB limit.
+        vec![shop, ("MIMIC_GATEWAY_MAX_CONNECTIONS", "2000")],
+        vec![
+            shop,
+            (
+                "MIMIC_GATEWAY_RESOURCES",
+                r#"{"requests":{"memory":"128Mi"}}"#,
+            ),
+        ],
+    ];
+    for extra in cases {
+        let (var, value) = *extra.last().unwrap();
+        let var = if var == "MIMIC_MESH" {
+            "MIMIC_GATEWAY_NAMESPACES"
+        } else {
+            var
+        };
+        let mut pairs = vec![("MIMIC_VALKEY_URL", "redis://127.0.0.1:1")];
+        pairs.extend(extra.iter().copied());
+        let (status, stdout, stderr) = run(BIN, &[], &env(&pairs));
+        assert_eq!(status.code(), Some(2), "{var}={value:.40}");
+        assert!(stderr.contains(var), "{var}={value:.40}: {stderr}");
+        assert!(
+            !stdout.contains("admin listening"),
+            "{var}: checked before the start"
+        );
+    }
+}
+
+#[test]
 fn aim_01_an_invalid_asset_import_switch_exits_2_before_listening() {
     for value in ["yes", "1", "TRUE", "on"] {
         let (status, _, stderr) = run(
@@ -1177,6 +1227,25 @@ fn aim_01_an_invalid_asset_import_switch_exits_2_before_listening() {
         assert_eq!(status.code(), Some(2), "MIMIC_ASSET_IMPORT={value:?}");
         assert!(stderr.contains("MIMIC_ASSET_IMPORT"), "{value:?}: {stderr}");
     }
+}
+
+#[test]
+fn gw_16_the_defaults_start() {
+    let valkey = FakeValkey::start("127.0.0.1:0".parse().unwrap());
+    let url = format!("redis://{}", valkey.addr);
+    let mut controller = Process::spawn(
+        BIN,
+        &env(&[
+            ("MIMIC_VALKEY_URL", &url),
+            ("MIMIC_GATEWAY_NAMESPACES", "shop"),
+        ]),
+    );
+    controller.wait_log(Duration::from_secs(10), |v| {
+        v["message"] == "controller starting"
+    });
+    let addr = controller.admin_addr();
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(http_get(addr, "/healthz").0, 200, "still running");
 }
 
 #[test]

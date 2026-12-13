@@ -1157,4 +1157,5 @@ INFO line `admission contract changed` are in [Monitoring](Monitoring#admission-
   `admission contract changed`, the dashboard rows and load tests counting refusals (#454,
   [Monitoring](Monitoring#admission-metrics)), and so are the KEDA examples to scale on it (#455,
   [Autoscaling](Monitoring#autoscaling-on-the-admission-contract)).
-- **M6**: north-south gateway.
+- **M6**: north-south gateway. The GatewayClass `mimic` and the Gateway reconciler are in ([Gateway](Gateway)):
+  each Gateway gets its own gateway pods, which answer `404` `no-route`. Routing comes with #457, HTTPS with #458.
