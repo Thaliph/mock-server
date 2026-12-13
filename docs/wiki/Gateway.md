@@ -44,9 +44,9 @@ helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version <version> -n mim
 | `gateway.namespaces` | `[]` | Namespaces whose Gateways get objects (`MIMIC_GATEWAY_NAMESPACES`). Each must exist at install. |
 | `gateway.serviceType` | `ClusterIP` | `type` of every gateway Service: `ClusterIP`, `NodePort` or `LoadBalancer` (`MIMIC_GATEWAY_SERVICE_TYPE`). |
 | `gateway.maxReplicas` | `10` | Highest replica count that a Gateway can ask for (`MIMIC_GATEWAY_MAX_REPLICAS`), 1 to 100. |
-| `gateway.maxConnections` | `1024` | Connections that one gateway pod serves at once (`MIMIC_GATEWAY_MAX_CONNECTIONS`, given to the pod as `MIMIC_MAX_CONNECTIONS`). It must fit the memory limit: see [the memory rule](#the-memory-rule). |
+| `gateway.maxConnections` | `512` | Connections that one gateway pod serves at once (`MIMIC_GATEWAY_MAX_CONNECTIONS`, given to the pod as `MIMIC_MAX_CONNECTIONS`). It must fit the memory limit: see [the memory rule](#the-memory-rule). |
 | `gateway.admittedAnnotations` | `[]` | Annotation keys that a mutating webhook of your platform adds to the gateway objects, for example `cloud.google.com/neg`. The admission policy admits these keys. The controller never writes them. |
-| `gateway.resources` | requests `100m` / `128Mi`; limit memory `192Mi` | `resources` of the gateway container (`MIMIC_GATEWAY_RESOURCES`). It must have `limits.memory`. |
+| `gateway.resources` | requests `100m` / `128Mi`; limit memory `256Mi` | `resources` of the gateway container (`MIMIC_GATEWAY_RESOURCES`). It must have `limits.memory`. |
 
 With `gateway.enabled: false` the chart renders none of these objects. The controller then watches no Gateway API
 object other than those of the mesh (`HTTPRoute`, `ReferenceGrant`).
@@ -270,27 +270,29 @@ The listeners face clients that mimic does not trust, so they have bounds:
 
 | Bound | Value |
 |---|---|
-| Connections over all listeners | `MIMIC_MAX_CONNECTIONS`, which the controller sets from `gateway.maxConnections` (default 1024); the gateway closes the next ones at accept |
+| Connections over all listeners | `MIMIC_MAX_CONNECTIONS`, which the controller sets from `gateway.maxConnections` (default 512); the gateway closes the next ones at accept |
+| Socket buffers | `SO_RCVBUF` and `SO_SNDBUF` set to 16 KiB before `listen` (autotuning off; ~32 KiB each on Linux) |
 | Time for a request head | `MIMIC_GATEWAY_HEADER_TIMEOUT` (default `10s`), from the accept and again after each answer, for HTTP/1 and HTTP/2. An HTTP/2 connection that sends no `HEADERS` is closed at this timeout. |
 | Size of a request head | 64 KiB, else `431` or the connection is closed |
 | Idle keep-alive connection | closed after `MIMIC_GATEWAY_IDLE_TIMEOUT` (default `60s`), once the connection has had its first answer |
-| HTTP/2 | 100 concurrent streams, a 64 KiB header list, connection and stream windows of 64 KiB, and the reset-flood limits of `hyper` |
+| HTTP/2 | 32 concurrent streams, a 64 KiB header list, connection and stream windows of 64 KiB, adaptive windows off, a 16 KiB send buffer, read backpressure while kernel writes stall, and the reset-flood limits of `hyper` |
 
 The controller sets only `MIMIC_ROLE`, `MIMIC_GATEWAY_PORTS`, `MIMIC_LOG` and `MIMIC_MAX_CONNECTIONS`, so the gateway
 pods use the defaults of the other variables.
 
 ### The memory rule
 
-One held connection uses at most 96 KiB of the gateway's memory, in the worst case: a 63 KiB request head without
-its end, or an HTTP/2 stream with 64 KiB of unread data. The process itself uses at most 32 MiB. So
-`gateway.maxConnections` × 96 KiB + 32 MiB must fit `gateway.resources.limits.memory`:
+One held connection uses at most 384 KiB of the gateway pod's cgroup memory (process memory and kernel socket buffers
+together), in the worst case: a 63 KiB request head without its end, a pipelined HTTP/1 connection whose answers the
+client does not read, or an HTTP/2 connection with 64 KiB of unread data and unread answers. The process itself uses at
+most 32 MiB. So `gateway.maxConnections` × 384 KiB + 32 MiB must fit `gateway.resources.limits.memory`:
 
 | `limits.memory` | Highest `gateway.maxConnections` |
 |---|---|
-| `128Mi` | 1024 |
-| `192Mi` (default) | 1706 |
-| `256Mi` | 2389 |
-| `512Mi` | 5120 |
+| `128Mi` | 256 |
+| `192Mi` | 426 |
+| `256Mi` (default) | 597 |
+| `512Mi` | 1280 |
 
 The chart fails when the cap does not fit, or when `gateway.resources` has no `limits.memory`. The controller
 checks the same rule on `MIMIC_GATEWAY_MAX_CONNECTIONS` and exits 2. The cap counts every client together: a

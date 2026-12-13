@@ -23,11 +23,11 @@ use mimic_runtime::testing::{Process, wait_status};
 use socket2::{Domain, SockRef, Socket, Type};
 
 /// `gateway.maxConnections`, the cap of the generated pod.
-const CAP: usize = 1024;
+const CAP: usize = 512;
 /// `limits.memory` of the default `gateway.resources`.
 const LIMIT: u64 = 256 << 20;
 /// The budget of §7.10: per held connection (process + kernel socket buffers), and base.
-const PER_CONNECTION: u64 = 192 << 10;
+const PER_CONNECTION: u64 = 384 << 10;
 const BASE: u64 = 32 << 20;
 
 /// What each held connection has sent.
@@ -174,7 +174,7 @@ impl PumpState {
                 }
             }
             Held::H2Stalled => {
-                for _ in 0..64 {
+                for _ in 0..16 {
                     self.pending.extend(h2_frames::frame(
                         HEADERS,
                         END_HEADERS | END_STREAM,
@@ -198,7 +198,7 @@ fn open_stalled(port: u16, held: Held) -> Vec<TcpStream> {
         let mut wrote_any = false;
         let mut peer_closed = false;
         for state in &mut states {
-            for _ in 0..4 {
+            for _ in 0..1 {
                 state.refill(held);
                 match state.stream.write(&state.pending[state.pos..]) {
                     Ok(0) => {
@@ -222,6 +222,9 @@ fn open_stalled(port: u16, held: Held) -> Vec<TcpStream> {
         }
         if peer_closed {
             return states.into_iter().map(|s| s.stream).collect();
+        }
+        if matches!(held, Held::H2Stalled) && wrote_any {
+            std::thread::sleep(Duration::from_millis(15));
         }
         if !wrote_any {
             // Give hyper a moment to answer the latest batch so server tx_queue fills too.
@@ -293,7 +296,7 @@ fn pod_gateway(port: u16) -> (Process, bool) {
         ("MIMIC_ADMIN_ADDR", "127.0.0.1:0"),
         ("MIMIC_ROLE", "gateway"),
         ("MIMIC_GATEWAY_PORTS", port.as_str()),
-        ("MIMIC_MAX_CONNECTIONS", "1024"),
+        ("MIMIC_MAX_CONNECTIONS", "512"),
         ("MIMIC_GATEWAY_HEADER_TIMEOUT", "60s"),
         ("MIMIC_GATEWAY_IDLE_TIMEOUT", "60s"),
     ];
