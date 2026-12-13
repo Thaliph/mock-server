@@ -429,6 +429,33 @@ above the 0.2 ms budget of RTE-94 (http1 by 0.06 ms, h2c by 0.39 ms). The copy's
 primary's, what remains is the copy's own work on the same workers right after the head (the sidecar uses 0.07 to
 0.09 core more) and the run-to-run noise of the probe (routing alone moves between -0.04 and +0.13 ms).
 
+#### After #542 hot-path optimization
+
+Same setup (`MIRROR_DELAY_MS` 5, 200 rps, 8 connections, 30 s) after deferring bodiless mirror spawns into
+`MirrorGate::drop()` after answering and counting the primary, single-cloning `CopyHead`, precomputing mirror labels,
+switching `MeshMetrics.series` to `RwLock`, and raising outbound `H2Pool` windows (`512 KiB` stream / `1 MiB`
+connection); JSON `2026-12-13-mesh-mirror.json` (Run 1, with Run 2 confirming stability on the same build).
+
+| Date | Setup | Protocol | Rate (rps) | Measured (rps) | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | Errors | Caller CPU (cores) | Callee CPU (cores) | Caller RSS (MiB) | Callee RSS (MiB) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2026-12-13 | mesh-mirror (no route) | http1 | 200 | 199.95 | 6.111 | 6.82 | 6.984 | 7.00 | 0 | 0.053 | 0.017 | 16.7 | 15 |
+| 2026-12-13 | mesh-mirror (route, no mirror) | http1 | 200 | 199.96 | 6.168 | 6.84 | 6.986 | 7.07 | 0 | 0.054 | 0.018 | 16.8 | 15.2 |
+| 2026-12-13 | mesh-mirror | http1 | 200 | 199.95 | 6.318 | 6.87 | 6.989 | 8.25 | 0 | 0.072 | 0.018 | 17.4 | 15.4 |
+| 2026-12-13 | mesh-mirror (no route) | h2c | 200 | 199.95 | 6.502 | 6.91 | 6.997 | 7.29 | 0 | 0.069 | 0.024 | 17.9 | 15.9 |
+| 2026-12-13 | mesh-mirror (route, no mirror) | h2c | 200 | 199.95 | 6.503 | 6.91 | 6.997 | 7.88 | 0 | 0.069 | 0.024 | 17.9 | 16.1 |
+| 2026-12-13 | mesh-mirror | h2c | 200 | 199.95 | 6.510 | 6.92 | 7.223 | 7.43 | 0 | 0.090 | 0.025 | 17.9 | 16.2 |
+
+| Run | Protocol | Route, no mirror p50 (ms) | Route with mirror p50 (ms) | Mirror p50 delta (ms) | Mirror p99 delta (ms) | Caller CPU delta (cores) | Copies = primary requests | RTE-94 budget (≤ +0.2 ms) |
+|---|---|---|---|---|---|---|---|---|
+| Run 1 (`2026-12-13-mesh-mirror.json`) | http1 | 6.168 | 6.318 | +0.150 | +0.003 | +0.018 | 6008 = 6008 | met |
+| Run 1 (`2026-12-13-mesh-mirror.json`) | h2c | 6.503 | 6.510 | +0.007 | +0.226 | +0.021 | 6008 = 6008 | met |
+| Run 2 (repeat verification) | http1 | 6.120 | 6.292 | +0.172 | +0.059 | +0.019 | 6008 = 6008 | met |
+| Run 2 (repeat verification) | h2c | 6.507 | 6.523 | +0.016 | +0.393 | +0.021 | 6008 = 6008 | met |
+
+Both `http1` (+0.150 / +0.172 ms) and `h2c` (+0.007 / +0.016 ms) now meet the RTE-94 ≤ 0.2 ms p50 budget across
+consecutive runs, and `h2c` p99 mirror overhead drops from +0.663 ms on pre-optimization `main` (and +2.32 ms on
+2026-11-15) to +0.226 / +0.393 ms.
+
 ## M4: outlier detection and circuit breaker (#451, CBR-34)
 
 Backend of 3 pods, mode discovery, 200 rps, 30 s; JSON `2026-11-15-mesh-lb.json`, `2026-11-15-mesh-eject.json`

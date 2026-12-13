@@ -1575,10 +1575,11 @@ impl Drop for MirrorGate {
         let ready = self.bodiless
             || !self.deferred.is_empty()
             || self.body.as_ref().is_some_and(Whole::given);
-        if claim(&self.sent, &self.mesh, ready, self.deadline) {
+        let now = Instant::now();
+        if claim_at(&self.sent, &self.mesh, ready, self.deadline, now) {
             let router = self.mesh.router();
             for copy in self.deferred.drain(..) {
-                if Instant::now() < copy.deadline {
+                if now < copy.deadline {
                     tokio::spawn(copy.run());
                 } else {
                     router.metrics.mirrored(&copy.backend.label, "error");
@@ -1593,10 +1594,20 @@ impl Drop for MirrorGate {
 /// its deadline is claimed as sent, and none is claimed after `SIGTERM`. Returns `false` once the
 /// mesh stops: no copy starts then.
 fn claim(sent: &AtomicBool, mesh: &MeshState, ready: bool, deadline: Instant) -> bool {
+    claim_at(sent, mesh, ready, deadline, Instant::now())
+}
+
+fn claim_at(
+    sent: &AtomicBool,
+    mesh: &MeshState,
+    ready: bool,
+    deadline: Instant,
+    now: Instant,
+) -> bool {
     if mesh.stopping() {
         return false;
     }
-    if ready && Instant::now() < deadline {
+    if ready && now < deadline {
         sent.store(true, Ordering::SeqCst);
     }
     true

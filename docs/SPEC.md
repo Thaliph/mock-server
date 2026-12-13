@@ -4040,7 +4040,9 @@ no insignificant whitespace):
       waits for the body. At the expiry the HTTP/1 pod connection is closed and the HTTP/2
       stream is reset with `CANCEL`.
       One timer per copy, in the copy's own task: with mirrors a request arms at most 2 timers
-      (#449) plus one per copy in flight.
+      (#449) plus one per copy in flight. A bodiless copy waits in the request's gate with no
+      task or timer. If the primary ends after `mirror_timeout` (10 s) on a route without a
+      shorter timeout, the gate frees the slot and counts `result="error"` then.
     - **Independence**: the copy runs in its own task and is never awaited; the primary's
       status, fields, body, timing, tries and timeouts are those without the mirror. The end of
       the primary (complete, failed, cut by a timeout, the app gone) does not end a copy that
@@ -7040,6 +7042,10 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   (§7.9 "Mirrors" "Body", "Deadline"). A slow primary therefore keeps the bytes of its copies
   charged for as long as it is slow. The slot limits of §7.9 and the two buffer limits bound
   this memory.
+- (#542) **A deferred bodiless copy releases its slot when the primary ends.** A copy without a
+  body starts a task only when the primary's response head arrives or the primary ends. If the
+  primary ends after `mirror_timeout` (10 s) on a route without a shorter timeout, the copy frees
+  its slot and counts `result="error"` then.
 
 ### 11.2 Failure modes (#614)
 
