@@ -10,7 +10,7 @@ FROM docker.io/oliver006/redis_exporter:v1.99.0@sha256:2c0cdc2452096b5af460d870e
 
 # Bundled Prometheus (#379, spec §10.7): the chart's monitoring.prometheus.image, v3.15.1 published 2026-10-21
 # (GitHub release), outside the 14-day cooldown.
-FROM quay.io/prometheus/prometheus:v3.16.0@sha256:9332054523223e2ddc18d8101799d54a4a8d823b030c53216f063a6c117773cd AS prometheus
+FROM quay.io/prometheus/prometheus:v3.17.0@sha256:6f3b8b7ead4fb2d146b89503b5d244ee51dfa58316badee0fabbbca78c141438 AS prometheus
 
 # Bundled Grafana (#379, spec §10.7): the chart's monitoring.grafana.image, v13.3.2 published 2026-11-24 (GitHub
 # release), outside the 14-day cooldown.
