@@ -121,11 +121,9 @@ impl Discovery {
         forbidden: Vec<SocketAddr>,
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) {
-        if self.reflection.get().is_some() {
-            return;
-        }
-        let handle = reflection::Reflection::start(forbidden, self.metrics.clone(), shutdown);
-        let _ = self.reflection.set(handle);
+        let _ = self.reflection.get_or_init(|| {
+            reflection::Reflection::start(forbidden, self.metrics.clone(), shutdown)
+        });
     }
 
     /// The shipping client, or `None` (after one INFO line) without a target.

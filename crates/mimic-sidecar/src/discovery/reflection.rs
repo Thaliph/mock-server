@@ -243,22 +243,30 @@ async fn worker(
 }
 
 /// Polls `conn` concurrently with `fut` so `run_rounds` owns the HTTP/2 driver without a
-/// detached task; cancelling `run_rounds` aborts the TCP socket immediately.
-async fn drive<C, F, T>(conn: &mut Pin<&mut C>, fut: F) -> Result<T, ()>
+/// detached task; cancelling `run_rounds` aborts the TCP socket immediately. Tracks `conn_done`
+/// across rounds so a completed `Connection` is never polled again, and polls `fut` once when
+/// `conn` finishes cleanly in case all frames are already buffered before EOF.
+async fn drive<C, F, T>(conn: &mut Pin<&mut C>, conn_done: &mut bool, fut: F) -> Result<T, ()>
 where
     C: Future<Output = hyper::Result<()>>,
     F: Future<Output = T>,
 {
     let mut fut = pin!(fut);
-    let mut conn_done = false;
     loop {
+        if *conn_done {
+            return std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+                std::task::Poll::Ready(out) => std::task::Poll::Ready(Ok(out)),
+                std::task::Poll::Pending => std::task::Poll::Ready(Err(())),
+            })
+            .await;
+        }
         tokio::select! {
             biased;
-            res = conn.as_mut(), if !conn_done => {
+            res = conn.as_mut() => {
+                *conn_done = true;
                 if res.is_err() {
                     return Err(());
                 }
-                conn_done = true;
             }
             out = &mut fut => return Ok(out),
         }
@@ -283,6 +291,7 @@ async fn run_rounds(dst: SocketAddr) -> Result<(Version, Schema), LookupResult> 
             .await
             .map_err(|_| LookupResult::Unavailable)?;
         let mut conn = pin!(conn);
+        let mut conn_done = false;
         let authority = match dst.ip() {
             IpAddr::V4(ip) => format!("{ip}:{}", dst.port()),
             IpAddr::V6(ip) => format!("[{ip}]:{}", dst.port()),
@@ -292,7 +301,7 @@ async fn run_rounds(dst: SocketAddr) -> Result<(Version, Schema), LookupResult> 
                 Action::Done(Ok(files)) => break files,
                 Action::Done(Err(err)) => return Err(err),
                 Action::Send(round) => {
-                    let ready = drive(&mut conn, sender.ready())
+                    let ready = drive(&mut conn, &mut conn_done, sender.ready())
                         .await
                         .map_err(|()| LookupResult::Unavailable)?;
                     if ready.is_err() {
@@ -304,16 +313,19 @@ async fn run_rounds(dst: SocketAddr) -> Result<(Version, Schema), LookupResult> 
                         .header("te", "trailers")
                         .body(Full::new(Bytes::from(round.body)))
                         .map_err(|_| LookupResult::Unavailable)?;
-                    let resp = drive(&mut conn, sender.send_request(req))
+                    let resp = drive(&mut conn, &mut conn_done, sender.send_request(req))
                         .await
                         .map_err(|()| LookupResult::Unavailable)?
                         .map_err(|_| LookupResult::Unavailable)?;
                     let http_status = resp.status().as_u16();
                     let (parts, body) = resp.into_parts();
-                    let collected =
-                        drive(&mut conn, Limited::new(body, lookup.remaining()).collect())
-                            .await
-                            .map_err(|()| LookupResult::Unavailable)?;
+                    let collected = drive(
+                        &mut conn,
+                        &mut conn_done,
+                        Limited::new(body, lookup.remaining()).collect(),
+                    )
+                    .await
+                    .map_err(|()| LookupResult::Unavailable)?;
                     let collected = match collected {
                         Ok(c) => c,
                         Err(err) => {
