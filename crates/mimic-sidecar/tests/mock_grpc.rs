@@ -72,6 +72,7 @@ fn record(
             head_ms: 1,
             host: None,
             grpc: true,
+            grpc_schema: None,
             observation: Observation {
                 query: "",
                 req_headers: &req,

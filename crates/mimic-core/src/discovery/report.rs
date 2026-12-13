@@ -64,6 +64,8 @@ pub struct Exchange<'a> {
     pub host: Option<&'a str>,
     /// `content-type: application/grpc*`: the path is never templated.
     pub grpc: bool,
+    /// The schema of the port, from reflection (spec §6.5). Used for an inbound gRPC exchange only.
+    pub grpc_schema: Option<&'a crate::grpc::schema::Schema>,
     /// Query, headers and bodies (content-decoded).
     pub observation: Observation<'a>,
 }
@@ -717,8 +719,18 @@ impl Scope {
             return Err(Violation::Tunnels);
         }
         let mut hosts = false;
-        self.for_each_stats(&mut |s| hosts |= !s.hosts.is_empty());
-        if hosts { Err(Violation::Hosts) } else { Ok(()) }
+        let mut fields = false;
+        self.for_each_stats(&mut |s| {
+            hosts |= !s.hosts.is_empty();
+            fields |= s.samples().iter().any(|(_, sample)| sample.has_fields());
+        });
+        if hosts {
+            Err(Violation::Hosts)
+        } else if fields {
+            Err(Violation::Malformed)
+        } else {
+            Ok(())
+        }
     }
 
     /// The value detectors again on the literal segments and the gRPC paths; keys that become
@@ -1163,10 +1175,16 @@ impl Report {
             } else {
                 redactor
             };
-            let (request, response) =
-                stats
-                    .observed
-                    .record_parsed(request_redactor, redactor, &exchange.observation);
+            let naming = (exchange.direction == Direction::Inbound && exchange.grpc)
+                .then_some(exchange.grpc_schema)
+                .flatten()
+                .map(|schema| (schema, exchange.path));
+            let (request, response) = stats.observed.record_parsed(
+                request_redactor,
+                redactor,
+                &exchange.observation,
+                naming,
+            );
             let (hash, sample) =
                 Sample::new(request_redactor, redactor, exchange, request, response);
             let present = known.is_some_and(|k| k.samples.contains(hash));

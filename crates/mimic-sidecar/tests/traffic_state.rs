@@ -90,6 +90,7 @@ fn set() -> EgressSet {
             head_ms: 5,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation {
                 query: "",
                 req_headers: &headers,

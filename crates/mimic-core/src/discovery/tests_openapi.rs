@@ -111,6 +111,7 @@ fn record(report: &mut Report, e: &Ex) {
             head_ms: e.ms,
             host: e.host.as_deref(),
             grpc: e.grpc,
+            grpc_schema: None,
             observation: Observation::default(),
         },
     );

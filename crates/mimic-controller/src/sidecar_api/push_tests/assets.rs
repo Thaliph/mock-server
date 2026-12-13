@@ -63,6 +63,7 @@ fn live_report(path: &str) -> Report {
             head_ms: 4,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation::default(),
         },
     );
@@ -457,6 +458,7 @@ async fn aim_03_an_import_changes_no_pull_and_serves_the_asset_once_pinned() {
             head_ms: 4,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation::default(),
         },
     );

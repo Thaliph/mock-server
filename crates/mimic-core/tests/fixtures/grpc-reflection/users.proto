@@ -1,0 +1,31 @@
+// The schema fixture of GRP-51 to GRP-55 (#462). See README.md.
+syntax = "proto2";
+package pkg;
+import "google/protobuf/descriptor.proto";
+option java_package = "com.example.internal";
+extend google.protobuf.FieldOptions { optional string internal_note = 50001; }
+enum Status { STATUS_UNKNOWN = 0; STATUS_ACTIVE = 1; }
+service Users {
+  option deprecated = true;
+  rpc Get(GetRequest) returns (User);
+  rpc List(ListRequest) returns (stream User);
+}
+message GetRequest {
+  message Credentials { optional string value = 1; }
+  optional string name = 1;
+  optional string password = 2 [(internal_note) = "do-not-log"];
+  optional Address address = 3;
+  optional Credentials token = 4;
+  optional string note = 5 [default = "none"];
+  optional string pin = 6;
+  map<string, Address> places = 7;
+  oneof key { string email = 8; int64 id = 9; }
+  optional Node tree = 10;
+  optional Status status = 11;
+}
+message Address { optional int32 zip = 1; }
+message Node { optional Node child = 1; optional string label = 2; }
+message User { optional string name = 1; optional string email = 2; }
+message ListRequest { optional int32 page_size = 1; }
+message Ext { optional string x = 1; extensions 100 to 199; }
+extend Ext { optional string secret_ext = 100; }

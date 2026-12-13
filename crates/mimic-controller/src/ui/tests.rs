@@ -72,6 +72,7 @@ fn push_of(pod: &str, seq: u64, paths: &[(&str, u16)]) -> Push {
                 head_ms: 3,
                 host: Some("svc"),
                 grpc: false,
+                grpc_schema: None,
                 observation: Observation::default(),
             },
         );

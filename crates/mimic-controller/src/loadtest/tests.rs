@@ -334,6 +334,7 @@ impl Fx {
                 head_ms: 3,
                 host: Some("svc"),
                 grpc,
+                grpc_schema: None,
                 observation: Observation::default(),
             },
         );

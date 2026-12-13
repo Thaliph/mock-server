@@ -65,6 +65,7 @@ pub(super) fn grpc_report_of(path: &str, outbound: bool) -> Report {
                 head_ms: 3,
                 host: None,
                 grpc: true,
+                grpc_schema: None,
                 observation: Observation {
                     query: "",
                     req_headers: &headers,
@@ -300,6 +301,7 @@ fn stream_report_of(path: &str, outbound: bool) -> Report {
                 head_ms: 3,
                 host: None,
                 grpc: true,
+                grpc_schema: None,
                 observation: Observation {
                     query: "",
                     req_headers: &headers,
@@ -413,4 +415,177 @@ async fn grp_43_the_egress_formats_hold_the_steps_or_not() {
     let (two_after, one_after) = (get("?format=2").await, get("?format=1").await);
     assert_ne!(two.etag(), two_after.etag());
     assert_eq!(one.etag(), one_after.etag());
+}
+
+#[tokio::test]
+async fn grp_62_fields_push_splits_into_grpc_serves_report_and_titles_and_rejects_malformed() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use mimic_core::grpc::schema::Schema as GrpcSchema;
+
+    let s = setup(Options::default());
+    // Build a schema for `/pkg.Users/Get` with field 1 `name`, field 2 `password`.
+    let bin = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../mimic-core/tests/fixtures/grpc-reflection/users.binpb"
+    ))
+    .expect("users.binpb");
+    // Parse FileDescriptorSet (repeated field 1).
+    let mut files = Vec::new();
+    let mut at = 0usize;
+    let read_v = |buf: &[u8], i: &mut usize| -> usize {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let b = buf[*i];
+            *i += 1;
+            v |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+        v as usize
+    };
+    while at < bin.len() {
+        let tag = read_v(&bin, &mut at);
+        let n = read_v(&bin, &mut at);
+        if tag >> 3 == 1 {
+            files.push(&bin[at..at + n]);
+        }
+        at += n;
+    }
+    let schema = GrpcSchema::read(files).expect("users schema");
+
+    let req_msg = Message {
+        fields: vec![
+            Field {
+                number: 1,
+                value: Wire::Str("alice".into()),
+            },
+            Field {
+                number: 2,
+                value: Wire::Str(JWT.into()),
+            },
+        ],
+    };
+    let req_bytes = encode_frame(false, &req_msg.encode().unwrap()).unwrap();
+    let resp_bytes = framed();
+    let headers = [("content-type", "application/grpc")];
+    let trailers = [("grpc-status", "0")];
+    let mut report = Report::new(Some(pod_of("pay")));
+    report.record_at(
+        ScopeKey::Port(50051),
+        &Via {
+            tls: false,
+            sni: None,
+            dst: None,
+        },
+        &LIMITS,
+        &Redactor::default(),
+        &Exchange {
+            direction: Direction::Inbound,
+            port: 50051,
+            method: "POST",
+            path: "/pkg.Users/Get",
+            status: 200,
+            head_ms: 3,
+            host: None,
+            grpc: true,
+            grpc_schema: Some(&schema),
+            observation: Observation {
+                query: "",
+                req_headers: &headers,
+                req_body: Some(&req_bytes),
+                resp_headers: &headers,
+                resp_body: Some(&resp_bytes),
+                resp_trailers: &trailers,
+                resp_marks: &[],
+            },
+        },
+    );
+
+    let answer = push(&s, "pay", payload(SESSION, 1, &report)).await;
+    assert_eq!(answer.status, 200);
+    let inbound = stored_report(&s, "pay").await.unwrap();
+    let overlay = stored_grpc(&s, "pay").await.unwrap();
+    assert!(!inbound.contains("\"fields\":{\"1\":\"name\""));
+    assert!(overlay.contains("\"fields\":{\"1\":\"name\",\"2\":\"password\"}"));
+
+    // Report route and OpenAPI UI document route return the names and titles.
+    let ui = crate::ui::router_with(
+        std::sync::Arc::clone(&s.api.store),
+        crate::ui::UiMetrics::default(),
+        std::sync::Arc::new(crate::resources::ResourceCache::default()),
+    );
+    let ui_get = |path: String| {
+        let ui = ui.clone();
+        async move {
+            let mut req = Request::builder()
+                .uri(path)
+                .header("host", "localhost:8080")
+                .body(Body::empty())
+                .unwrap();
+            let peer: std::net::SocketAddr = "127.0.0.1:40000".parse().unwrap();
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(peer));
+            ui.oneshot(req).await.unwrap()
+        }
+    };
+    let rep_resp = ui_get(format!("/v1/workloads/{}/pay/report", s.ns)).await;
+    assert_eq!(rep_resp.status(), 200);
+    let rep_body = String::from_utf8(
+        rep_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(rep_body.contains("\"fields\":{\"1\":\"name\",\"2\":\"password\"}"));
+
+    let doc_resp = ui_get(format!("/v1/workloads/{}/pay/openapi/inbound-50051", s.ns)).await;
+    assert_eq!(doc_resp.status(), 200);
+    let doc_bytes = doc_resp.into_body().collect().await.unwrap().to_bytes();
+    let doc: Value = serde_json::from_slice(&doc_bytes).unwrap();
+    let props = &doc["paths"]["/pkg.Users/Get"]["post"]["requestBody"]["content"]["application/grpc"]
+        ["schema"]["properties"];
+    assert_eq!(props["1"]["title"], "name");
+    assert_eq!(props["2"]["title"], "password");
+
+    // Malformed `fields` (e.g. `"fields":{}`) is rejected with 400 and reason `malformed`.
+    let raw = String::from_utf8(payload(SESSION_2, 1, &report)).unwrap();
+    let bad_fields = "\"fields\":{}";
+    let old_fields = "\"fields\":{\"1\":\"name\",\"2\":\"password\"}";
+    let mut bad = raw.replacen(old_fields, bad_fields, 1);
+    let old_b = report
+        .endpoints()
+        .into_iter()
+        .next()
+        .unwrap()
+        .stats
+        .samples()
+        .iter()
+        .next()
+        .unwrap()
+        .1
+        .bytes();
+    let new_b = old_b - (old_fields.len() - bad_fields.len());
+    let digit_diff = old_b.to_string().len() as isize - new_b.to_string().len() as isize;
+    let new_b = (new_b as isize - digit_diff) as usize;
+    bad = bad.replacen(
+        &format!("\"bytes\":{old_b}"),
+        &format!("\"bytes\":{new_b}"),
+        1,
+    );
+    let (capture, _guard) = crate::webhook::tests::capture_logs();
+    let bad_resp = push(&s, "pay", bad.into_bytes()).await;
+    assert_eq!(bad_resp.status, 400);
+    drop(_guard);
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logs.contains("\"reason\":\"malformed\""),
+        "expected reason malformed in push log"
+    );
 }

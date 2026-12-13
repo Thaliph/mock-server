@@ -5,13 +5,17 @@ use mimic_core::discovery::egress::{EgressSet, Refusal, etag};
 use mimic_core::discovery::observed::Observation;
 use mimic_core::discovery::openapi;
 use mimic_core::discovery::redact::Redactor;
-use mimic_core::discovery::report::{Direction, Exchange, Limits, Report, Via};
+use mimic_core::discovery::report::{Direction, Exchange, Report, Via};
 use mimic_core::discovery::scope::ScopeKey;
 use mimic_core::grpc::frame::encode_frame;
 use mimic_core::grpc::record::{Failure, first_message};
 use mimic_core::grpc::wire::{Field, Message, Value};
 use proptest::prelude::*;
 use serde_json::Value as Json;
+
+mod common;
+
+use common::grpc::{frame, limits};
 
 const JWT: &str =
     "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk";
@@ -23,10 +27,6 @@ fn f(number: u32, value: Value) -> Field {
 
 fn message(fields: Vec<Field>) -> Message {
     Message { fields }
-}
-
-fn frame(m: &Message) -> Vec<u8> {
-    encode_frame(false, &m.encode().expect("encodes")).expect("frames")
 }
 
 /// 32 distinct bytes: a random-key stand-in.
@@ -50,15 +50,6 @@ fn canary() -> Message {
     ])
 }
 
-fn limits() -> Limits {
-    Limits {
-        max_literals: 8,
-        max_endpoints: 64,
-        max_authorities: 16,
-        sample_budget: 1 << 20,
-    }
-}
-
 struct Call<'a> {
     request: Vec<u8>,
     response: Vec<u8>,
@@ -80,35 +71,19 @@ impl Default for Call<'_> {
 }
 
 fn record(report: &mut Report, direction: Direction, call: &Call<'_>) {
-    let exchange = Exchange {
+    common::grpc::record(
+        report,
         direction,
-        port: 50051,
-        method: "POST",
-        path: "/pkg.Users/Get",
-        status: 200,
-        head_ms: 2,
-        host: None,
-        grpc: true,
-        observation: Observation {
-            query: "",
-            req_headers: &call.req_headers,
-            req_body: Some(&call.request),
-            resp_headers: &call.resp_headers,
-            resp_body: Some(&call.response),
-            resp_trailers: &call.trailers,
-            resp_marks: &[],
-        },
-    };
-    let via = Via {
-        tls: false,
-        sni: None,
-        dst: None,
-    };
-    let scope = match direction {
-        Direction::Inbound => ScopeKey::Port(50051),
-        Direction::Outbound => ScopeKey::Authority("users.example:80".into()),
-    };
-    report.record_at(scope, &via, &limits(), &Redactor::default(), &exchange);
+        "/pkg.Users/Get",
+        &call.request,
+        &call.response,
+        &call.req_headers,
+        &call.resp_headers,
+        &call.trailers,
+        &[],
+        &Redactor::default(),
+        None,
+    );
 }
 
 fn recorded(call: &Call<'_>) -> Report {
@@ -128,6 +103,7 @@ fn plain_report() -> Report {
         head_ms: 1,
         host: None,
         grpc: false,
+        grpc_schema: None,
         observation: Observation {
             query: "",
             req_headers: &[],

@@ -65,6 +65,7 @@ fn record(redactor: &Redactor, input: &Input, times: usize) -> Report {
                 head_ms: 1,
                 host: input.host.as_deref().or(Some("svc")),
                 grpc: false,
+                grpc_schema: None,
                 observation: Observation {
                     query: &input.query,
                     req_headers: &req,
@@ -309,6 +310,7 @@ fn get(path: &str, grpc: bool) -> Report {
             head_ms: 1,
             host: None,
             grpc,
+            grpc_schema: None,
             observation: Observation::default(),
         },
     );
@@ -490,6 +492,7 @@ fn ctl_03_sample_path() {
                 head_ms: 1,
                 host: None,
                 grpc: false,
+                grpc_schema: None,
                 observation: Observation::default(),
             },
         );
@@ -600,6 +603,7 @@ fn stamped(endpoints: &[(usize, &[&str])], day: u64) -> Report {
                     head_ms: 1,
                     host: None,
                     grpc: false,
+                    grpc_schema: None,
                     observation: Observation {
                         query,
                         ..Observation::default()

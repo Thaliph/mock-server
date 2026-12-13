@@ -262,6 +262,7 @@ fn report_of(paths: &[&str], body: bool) -> Report {
                 head_ms: 3,
                 host: None,
                 grpc: false,
+                grpc_schema: None,
                 observation: Observation {
                     query: "",
                     req_headers: &[],
@@ -300,6 +301,7 @@ fn set_json_as(paths: &[&str], format: u32) -> String {
             head_ms: 3,
             host: None,
             grpc: true,
+            grpc_schema: None,
             observation: Observation {
                 query: "",
                 req_headers: &grpc,
@@ -983,6 +985,7 @@ fn canary_set() -> String {
             head_ms: 3,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation {
                 query: "",
                 req_headers: &[],
@@ -1269,6 +1272,7 @@ fn f12_set() -> (EgressSet, String) {
                 head_ms: 3,
                 host: None,
                 grpc: false,
+                grpc_schema: None,
                 observation: Observation {
                     query: "",
                     req_headers,

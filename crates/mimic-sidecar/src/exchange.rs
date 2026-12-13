@@ -552,6 +552,7 @@ impl Tracker {
             Meta {
                 outbound: self.ctx.direction == Direction::Outbound,
                 dst: self.ctx.dst,
+                h2: self.protocol == PROTOCOL_H2,
                 tls: self.ctx.tls,
                 sni: self.ctx.sni.clone(),
                 port: self.ctx.dst.port(),
@@ -1178,6 +1179,7 @@ impl Http1Tracker {
             Meta {
                 outbound: self.ctx.direction == Direction::Outbound,
                 dst: self.ctx.dst,
+                h2: false,
                 tls: self.ctx.tls,
                 sni: self.ctx.sni.clone(),
                 port: self.ctx.dst.port(),

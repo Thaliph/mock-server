@@ -223,6 +223,7 @@ fn big_set() -> Bytes {
                         head_ms: 3,
                         host: None,
                         grpc: false,
+                        grpc_schema: None,
                         observation: Observation {
                             query: "",
                             req_headers: &[],

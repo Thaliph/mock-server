@@ -64,6 +64,7 @@ pub struct DiscoveryMetrics {
     pushes: Family<ResultLabel, Counter>,
     outbound_dropped: Counter,
     last_push: Gauge,
+    grpc_reflection: Family<ResultLabel, Counter>,
 }
 
 impl DiscoveryMetrics {
@@ -147,6 +148,12 @@ impl DiscoveryMetrics {
             Unit::Seconds,
             self.last_push.clone(),
         );
+        // Lazy: `mimic_grpc_reflection_total` stays absent until a lookup completes or hits limit.
+        registry.register(
+            "grpc_reflection",
+            "gRPC server reflection lookups, by result",
+            self.grpc_reflection.clone(),
+        );
     }
 
     pub(super) fn exchange(&self, direction: &'static str, result: &'static str) {
@@ -223,5 +230,11 @@ impl DiscoveryMetrics {
     pub(super) fn set_last_push(&self, unix_seconds: u64) {
         self.last_push
             .set(i64::try_from(unix_seconds).unwrap_or(i64::MAX));
+    }
+
+    pub(super) fn grpc_reflection(&self, result: &'static str) {
+        self.grpc_reflection
+            .get_or_create(&ResultLabel { result })
+            .inc();
     }
 }

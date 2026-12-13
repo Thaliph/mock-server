@@ -61,6 +61,7 @@ pub(super) fn v1_report() -> Report {
                 head_ms: 7,
                 host,
                 grpc,
+                grpc_schema: None,
                 observation: Observation {
                     query: "a=1",
                     req_headers: &h,
@@ -98,6 +99,7 @@ pub(super) fn outbound(r: &mut Report, authority: &str, path: &str, status: u16)
             head_ms: 3,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation::default(),
         },
     );
@@ -427,6 +429,7 @@ fn egr_03_one_version_rule_everywhere() {
             head_ms: 1,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation::default(),
         },
     );

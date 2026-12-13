@@ -167,6 +167,7 @@ fuzz_target!(|data: &[u8]| {
             head_ms: u64::from(byte(4, 1)) << (flags % 24),
             host: (flags & 0x80 != 0).then_some(host.as_str()),
             grpc: flags & 0x40 != 0,
+            grpc_schema: None,
             observation: Observation {
                 query: &query,
                 req_headers: &req,

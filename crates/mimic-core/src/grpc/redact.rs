@@ -58,9 +58,15 @@ impl FieldRule {
     }
 }
 
+/// A protobuf identifier: `[A-Za-z_][A-Za-z0-9_]*`.
+pub(crate) fn is_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn segment(part: &str) -> Result<Segment, &'static str> {
-    let mut chars = part.chars();
-    match chars.next() {
+    match part.chars().next() {
         Some(c) if c.is_ascii_digit() => match part.parse::<u32>() {
             Ok(n) if (1..=MAX_FIELD_NUMBER).contains(&n) && n.to_string() == part => {
                 Ok(Segment::Number(n))
@@ -68,7 +74,7 @@ fn segment(part: &str) -> Result<Segment, &'static str> {
             _ => Err("a field number is 1 to 2^29-1"),
         },
         Some(c) if c.is_ascii_alphabetic() || c == '_' => {
-            if chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            if is_identifier(part) {
                 Ok(Segment::Name(part.to_string()))
             } else {
                 Err("a field name is letters, digits and _")
