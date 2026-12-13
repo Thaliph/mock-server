@@ -132,47 +132,12 @@ impl View {
             }
         }
         for (key, service) in &view.services {
-            match key.split_once('/') {
-                Some((ns, name)) if !ns.is_empty() && !name.is_empty() && !name.contains('/') => {}
-                _ => return Err("a service key is not <namespace>/<name>".into()),
-            }
-            if service.policy.load_balancer.slow_start_seconds > MAX_SLOW_START_SECS {
-                return Err(format!("slowStartSeconds over {MAX_SLOW_START_SECS}"));
-            }
-            if service.policy.retries > MAX_RETRIES {
-                return Err(format!("retries over {MAX_RETRIES}"));
-            }
-            if !service.policy.retry_budget.in_bounds() {
-                return Err("retryBudget out of bounds".into());
-            }
-            if !service.policy.outlier_detection.in_bounds() {
-                return Err("outlierDetection out of bounds".into());
-            }
-            if !service.policy.circuit_breaker.in_bounds() {
-                return Err("circuitBreaker out of bounds".into());
-            }
-            if service.policy.faults.len() > MAX_FAULTS {
-                return Err(format!("faults over {MAX_FAULTS}"));
-            }
-            for fault in &service.policy.faults {
-                if !fault.in_bounds() {
-                    return Err("a fault is out of bounds".into());
-                }
-                if let Some(m) = &fault.r#match {
-                    check_match(m)?;
-                }
-            }
+            check_service(key, service)?;
         }
         check_routes(&view)?;
         for service in view.services.values_mut() {
             for route in &mut service.routes {
-                for rule in &mut route.rules {
-                    if let Some(filters) = &mut rule.filters {
-                        for mirror in &mut filters.mirrors {
-                            mirror.label = format!("{}:{}", mirror.service, mirror.port);
-                        }
-                    }
-                }
+                populate_mirror_labels(&mut route.rules);
             }
         }
         Ok(view)
@@ -188,13 +153,13 @@ impl View {
 }
 
 impl ServiceView {
-    fn endpoint_count(&self) -> usize {
+    pub(crate) fn endpoint_count(&self) -> usize {
         self.endpoints.values().map(Vec::len).sum()
     }
 }
 
 /// The HTTPRoute CRD maxima (spec §7.9 "`View::from_json`").
-pub(super) const MAX_RULES: usize = 16;
+pub(crate) const MAX_RULES: usize = 16;
 pub(super) const MAX_MATCHES: usize = 64;
 pub(super) const MAX_ITEMS: usize = 16;
 pub(super) const MAX_WEIGHT: u32 = 1_000_000;
@@ -289,7 +254,60 @@ fn check_match(m: &MatchView) -> Result<(), String> {
     Ok(())
 }
 
-fn check_rule(rule: &RuleView, held: &dyn Fn(&str, u16) -> bool) -> Result<(), String> {
+/// Checks `<namespace>/<name>` key format.
+pub(crate) fn valid_key(key: &str) -> bool {
+    matches!(
+        key.split_once('/'),
+        Some((ns, name)) if !ns.is_empty() && !name.is_empty() && !name.contains('/')
+    )
+}
+
+/// Validates a `ServiceView` and its key (`View::from_json` and `GatewayView::from_json`).
+pub(crate) fn check_service(key: &str, service: &ServiceView) -> Result<(), String> {
+    if !valid_key(key) {
+        return Err("a service key is not <namespace>/<name>".into());
+    }
+    if service.policy.load_balancer.slow_start_seconds > MAX_SLOW_START_SECS {
+        return Err(format!("slowStartSeconds over {MAX_SLOW_START_SECS}"));
+    }
+    if service.policy.retries > MAX_RETRIES {
+        return Err(format!("retries over {MAX_RETRIES}"));
+    }
+    if !service.policy.retry_budget.in_bounds() {
+        return Err("retryBudget out of bounds".into());
+    }
+    if !service.policy.outlier_detection.in_bounds() {
+        return Err("outlierDetection out of bounds".into());
+    }
+    if !service.policy.circuit_breaker.in_bounds() {
+        return Err("circuitBreaker out of bounds".into());
+    }
+    if service.policy.faults.len() > MAX_FAULTS {
+        return Err(format!("faults over {MAX_FAULTS}"));
+    }
+    for fault in &service.policy.faults {
+        if !fault.in_bounds() {
+            return Err("a fault is out of bounds".into());
+        }
+        if let Some(m) = &fault.r#match {
+            check_match(m)?;
+        }
+    }
+    Ok(())
+}
+
+/// Populates runtime `MirrorView.label` (`#[serde(skip)]`) after deserialization.
+pub(crate) fn populate_mirror_labels(rules: &mut [RuleView]) {
+    for rule in rules {
+        if let Some(filters) = &mut rule.filters {
+            for mirror in &mut filters.mirrors {
+                mirror.label = format!("{}:{}", mirror.service, mirror.port);
+            }
+        }
+    }
+}
+
+pub(crate) fn check_rule(rule: &RuleView, held: &dyn Fn(&str, u16) -> bool) -> Result<(), String> {
     if rule.matches.len() > MAX_MATCHES {
         return Err(format!("rule over {MAX_MATCHES} matches"));
     }
@@ -361,7 +379,7 @@ fn check_modifier(m: &ModifierView) -> Result<(), String> {
 
 /// `<kind>/<namespace>/<name>@<uid>`: the identity of an object including its UID, so that an
 /// object deleted and created again is another key (spec §7.9).
-fn generation_key(key: &str) -> bool {
+pub(crate) fn generation_key(key: &str) -> bool {
     let Some((id, uid)) = key.rsplit_once('@') else {
         return false;
     };
@@ -370,7 +388,7 @@ fn generation_key(key: &str) -> bool {
 }
 
 /// An error message cut to 200 bytes: a parser's message may quote the input.
-fn short(message: &str) -> String {
+pub(crate) fn short(message: &str) -> String {
     let mut end = message.len().min(200);
     while !message.is_char_boundary(end) {
         end -= 1;
@@ -406,13 +424,13 @@ pub struct Built {
 }
 
 /// What the Services and slices of a snapshot are looked up by.
-struct Lookup<'a> {
-    services: BTreeMap<(&'a str, &'a str), &'a Service>,
+pub(crate) struct Lookup<'a> {
+    pub(crate) services: BTreeMap<(&'a str, &'a str), &'a Service>,
     slices: BTreeMap<(&'a str, &'a str), Vec<&'a EndpointSlice>>,
 }
 
 impl<'a> Lookup<'a> {
-    fn new(snapshot: &'a Snapshot) -> Lookup<'a> {
+    pub(crate) fn new(snapshot: &'a Snapshot) -> Lookup<'a> {
         let mut slices: BTreeMap<(&str, &str), Vec<&EndpointSlice>> = BTreeMap::new();
         for slice in &snapshot.slices {
             slices
@@ -434,7 +452,7 @@ impl<'a> Lookup<'a> {
     }
 }
 
-fn service_view(lookup: &Lookup<'_>, service: &Service, policy: Policy) -> ServiceView {
+pub(crate) fn service_view(lookup: &Lookup<'_>, service: &Service, policy: Policy) -> ServiceView {
     let ips: BTreeSet<IpAddr> = service
         .cluster_ips
         .iter()
@@ -678,11 +696,11 @@ pub fn build(
 }
 
 /// The running totals of the bounds while Services are added in priority order.
-struct Fit {
-    bytes: usize,
-    endpoints: usize,
-    skipped: Vec<String>,
-    truncated: usize,
+pub(crate) struct Fit {
+    pub bytes: usize,
+    pub endpoints: usize,
+    pub skipped: Vec<String>,
+    pub truncated: usize,
 }
 
 impl Fit {
@@ -699,9 +717,7 @@ impl Fit {
     ) {
         let key = service_key(&service.namespace, &service.name);
         // Once `max_services` is reached nothing else fits: no need to build the rest.
-        let fitted = if view.services.len() >= limits.max_services {
-            None
-        } else {
+        let sv = (view.services.len() < limits.max_services).then(|| {
             let config = winners.get(TargetKind::Service, &service.namespace, &service.name);
             let mut sv = service_view(lookup, service, effective(config));
             if let Some(c) = config {
@@ -722,20 +738,35 @@ impl Fit {
                     );
                 }
             }
+            sv
+        });
+        self.place(&mut view.services, limits, key, sv);
+    }
+
+    /// Places `sv` into `services` when its endpoints and serialised bytes fit `limits`.
+    pub(crate) fn place(
+        &mut self,
+        services: &mut BTreeMap<String, ServiceView>,
+        limits: &Limits,
+        key: String,
+        sv: Option<ServiceView>,
+    ) {
+        let fitted = sv.and_then(|sv| {
             let entry = serde_json::to_string(&key).unwrap_or_default().len()
                 + 1
                 + serde_json::to_string(&sv).unwrap_or_default().len()
-                + usize::from(!view.services.is_empty());
+                + usize::from(!services.is_empty());
             let count = sv.endpoint_count();
-            (self.endpoints + count <= limits.max_endpoints
+            (services.len() < limits.max_services
+                && self.endpoints + count <= limits.max_endpoints
                 && self.bytes + entry <= limits.max_view_bytes)
                 .then_some((sv, entry, count))
-        };
+        });
         match fitted {
             Some((sv, entry, count)) => {
                 self.bytes += entry;
                 self.endpoints += count;
-                view.services.insert(key, sv);
+                services.insert(key, sv);
             }
             None => {
                 self.truncated += 1;
