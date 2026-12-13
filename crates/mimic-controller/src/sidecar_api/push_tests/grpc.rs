@@ -65,6 +65,7 @@ pub(super) fn grpc_report_of(path: &str, outbound: bool) -> Report {
                 head_ms: 3,
                 host: None,
                 grpc: true,
+                grpc_schema: None,
                 observation: Observation {
                     query: "",
                     req_headers: &headers,
@@ -300,6 +301,7 @@ fn stream_report_of(path: &str, outbound: bool) -> Report {
                 head_ms: 3,
                 host: None,
                 grpc: true,
+                grpc_schema: None,
                 observation: Observation {
                     query: "",
                     req_headers: &headers,

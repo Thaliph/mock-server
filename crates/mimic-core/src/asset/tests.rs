@@ -38,6 +38,7 @@ fn set_of(format: u32) -> EgressSet {
             head_ms: 3,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation {
                 query: "page=2",
                 req_headers: &[("accept", "application/json")],

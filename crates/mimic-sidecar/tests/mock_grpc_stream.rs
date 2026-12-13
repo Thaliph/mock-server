@@ -86,6 +86,7 @@ fn recorded_with(head_ms: u64, pace_ms: u64) -> EgressSet {
             head_ms,
             host: None,
             grpc: true,
+            grpc_schema: None,
             observation: Observation {
                 query: "",
                 req_headers: &req,

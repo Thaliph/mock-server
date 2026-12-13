@@ -86,6 +86,7 @@ fn msx_set() -> EgressSet {
             head_ms: 0,
             host: None,
             grpc: true,
+            grpc_schema: None,
             observation: mimic_core::discovery::observed::Observation {
                 query: "",
                 req_headers: &req_headers,

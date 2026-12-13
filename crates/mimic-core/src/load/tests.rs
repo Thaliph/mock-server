@@ -100,6 +100,7 @@ impl Ex {
                 head_ms: 3,
                 host: self.host.as_deref(),
                 grpc: self.grpc,
+                grpc_schema: None,
                 observation: Observation {
                     query: &self.query,
                     req_headers: &headers,

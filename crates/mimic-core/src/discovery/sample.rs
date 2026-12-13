@@ -30,6 +30,10 @@ pub const MAX_SAMPLES: usize = 20;
 pub const MAX_TRAILERS: usize = 64;
 /// Stream steps kept per sample: the messages after the first (spec §6.4).
 pub const MAX_STEPS: usize = MAX_MESSAGES - 1;
+/// Most entries in `fields` per side of a sample (spec §6.5).
+pub const MAX_FIELD_NAMES: usize = 1024;
+/// Maximum compact JSON byte size of `fields` per side (spec §6.5).
+pub const MAX_FIELDS_JSON: usize = 64 * 1024;
 
 /// A JSON value kept as its canonical text (compact, object keys sorted: what `serde_json`
 /// writes a `Value` as), which costs the length of the text instead of a tree of maps and
@@ -458,6 +462,16 @@ impl Sample {
     pub fn response_stream(&self) -> Vec<(u64, Value)> {
         let step = |s: &Step| (s.delay_ms, s.message.value());
         self.response.stream.iter().map(step).collect()
+    }
+
+    /// The field names of the recorded request message, in path order (spec §6.5).
+    pub fn request_fields(&self) -> &[(String, String)] {
+        &[]
+    }
+
+    /// The field names of the recorded response messages, in path order (spec §6.5).
+    pub fn response_fields(&self) -> &[(String, String)] {
+        &[]
     }
 
     /// The response trailers, redacted (HTTP/2, gRPC).

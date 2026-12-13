@@ -74,6 +74,7 @@ pub fn record(report: &mut Report, ex: &Ex<'_>) {
             head_ms: ex.head_ms,
             host: None,
             grpc: ex.grpc,
+            grpc_schema: None,
             observation: Observation {
                 query: "",
                 req_headers: &[],

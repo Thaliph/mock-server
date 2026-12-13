@@ -27,6 +27,7 @@ fn sample_set_bytes(tag: &str) -> (String, Vec<u8>) {
             head_ms: 3,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation::default(),
         },
     );

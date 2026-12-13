@@ -32,6 +32,7 @@ fn exchange<'a>(direction: Direction, path: &'a str, observation: Observation<'a
         head_ms: 1,
         host: None,
         grpc: false,
+        grpc_schema: None,
         observation,
     }
 }

@@ -402,6 +402,7 @@ impl Recorder {
             head_ms: record.head_ms,
             host: authority,
             grpc: media(&request.headers).starts_with("application/grpc"),
+            grpc_schema: None,
             observation: Observation {
                 query: &request.query,
                 req_headers: &req,

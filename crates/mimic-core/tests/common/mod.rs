@@ -129,6 +129,7 @@ pub fn build(ops: &[Op], limits: &Limits, day: u64) -> Report {
             head_ms: u64::try_from(1 + n % 40).expect("small"),
             host: (!op.outbound).then_some("svc.example.com"),
             grpc: PATHS[op.path] == "/pkg.Svc/Call",
+            grpc_schema: None,
             observation: Observation {
                 query: QUERIES[op.query],
                 req_headers,
@@ -200,6 +201,7 @@ pub fn full_report(salt: usize) -> Report {
                 head_ms: 3,
                 host: None,
                 grpc: false,
+                grpc_schema: None,
                 observation: Observation {
                     query: "",
                     req_headers: &headers,
@@ -227,4 +229,5 @@ pub fn full_report(salt: usize) -> Report {
     report.stamp(20_000);
     report
 }
+pub mod grpc;
 pub mod proto;

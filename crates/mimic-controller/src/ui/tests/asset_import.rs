@@ -114,6 +114,7 @@ fn exported_set(tenant: bool) -> String {
             head_ms: 3,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation {
                 resp_headers: &headers,
                 ..Default::default()

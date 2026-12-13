@@ -42,6 +42,7 @@ fn valid() -> Value {
             head_ms: 1,
             host: Some("svc"),
             grpc: false,
+            grpc_schema: None,
             observation: Observation {
                 resp_headers: &headers,
                 resp_body: Some(body.as_bytes()),
@@ -425,6 +426,7 @@ fn ctl_01_push_limit_is_per_direction() {
             head_ms: 1,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation::default(),
         };
         if direction == Direction::Outbound {
@@ -630,6 +632,7 @@ fn record_all(l: &Limits, items: &[Ex]) -> Report {
             head_ms: e.ms,
             host: Some(&e.host),
             grpc: e.grpc,
+            grpc_schema: None,
             observation: Observation {
                 query: &e.query,
                 req_headers: &headers,

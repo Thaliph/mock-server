@@ -59,6 +59,7 @@ fn record(report: &mut Report, redactor: &Redactor, x: &Rx) {
             head_ms: 5,
             host: x.host.as_deref(),
             grpc: x.grpc,
+            grpc_schema: None,
             observation: Observation {
                 query: &x.query,
                 req_headers: &req,

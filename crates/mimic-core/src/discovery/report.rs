@@ -64,6 +64,8 @@ pub struct Exchange<'a> {
     pub host: Option<&'a str>,
     /// `content-type: application/grpc*`: the path is never templated.
     pub grpc: bool,
+    /// The schema of the port, from reflection (spec §6.5). Used for an inbound gRPC exchange only.
+    pub grpc_schema: Option<&'a crate::grpc::schema::Schema>,
     /// Query, headers and bodies (content-decoded).
     pub observation: Observation<'a>,
 }

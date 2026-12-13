@@ -36,6 +36,7 @@ fn rec(r: &mut Report, l: &Limits, path: &str, status: u16, query: &str, times: 
                 head_ms: 1,
                 host: Some("svc"),
                 grpc: false,
+                grpc_schema: None,
                 observation: Observation {
                     query,
                     resp_headers: &headers,
@@ -362,6 +363,7 @@ fn ctl_02_the_endpoint_limit_is_per_direction() {
                 head_ms: 1,
                 host: None,
                 grpc: false,
+                grpc_schema: None,
                 observation: Observation::default(),
             },
         );

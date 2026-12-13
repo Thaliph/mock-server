@@ -146,6 +146,7 @@ fn record(report: &mut Report, sidecar: &Redactor, c: &Call) {
                 head_ms: 2,
                 host: None,
                 grpc: true,
+                grpc_schema: None,
                 observation: Observation {
                     query: "",
                     req_headers: &req,
@@ -191,6 +192,7 @@ fn record(report: &mut Report, sidecar: &Redactor, c: &Call) {
             head_ms: 2,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation {
                 query: &query,
                 req_headers: &req,

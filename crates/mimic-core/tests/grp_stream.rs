@@ -3,14 +3,16 @@
 
 use mimic_core::discovery::check::Violation;
 use mimic_core::discovery::egress::{EgressSet, Refusal};
-use mimic_core::discovery::observed::Observation;
 use mimic_core::discovery::redact::Redactor;
-use mimic_core::discovery::report::{Direction, Exchange, Limits, Report, Via};
-use mimic_core::discovery::scope::ScopeKey;
+use mimic_core::discovery::report::{Direction, Report};
 use mimic_core::grpc::frame::encode_frame;
 use mimic_core::grpc::record::{Mark, bucketed, first_message, single_message, steps};
 use mimic_core::grpc::wire::{Field, Message, Value};
 use serde_json::Value as Json;
+
+mod common;
+
+use common::grpc::frame;
 
 const JWT: &str =
     "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk";
@@ -31,10 +33,6 @@ fn text(s: &str) -> Message {
             value: Value::Str(s.into()),
         }],
     }
-}
-
-fn frame(m: &Message) -> Vec<u8> {
-    encode_frame(false, &m.encode().expect("encodes")).expect("frames")
 }
 
 /// The body of `n` frames, and the end offset of each.
@@ -189,15 +187,6 @@ fn grp_38_a_single_message() {
 
 // --- recording -------------------------------------------------------------------------
 
-fn limits() -> Limits {
-    Limits {
-        max_literals: 8,
-        max_endpoints: 64,
-        max_authorities: 16,
-        sample_budget: 1 << 20,
-    }
-}
-
 fn record_with(
     report: &mut Report,
     direction: Direction,
@@ -205,35 +194,19 @@ fn record_with(
     response: &[u8],
     marks: &[Mark],
 ) {
-    let exchange = Exchange {
+    common::grpc::record(
+        report,
         direction,
-        port: 50051,
-        method: "POST",
-        path: "/pkg.Users/Watch",
-        status: 200,
-        head_ms: 2,
-        host: None,
-        grpc: true,
-        observation: Observation {
-            query: "",
-            req_headers: &[("content-type", "application/grpc")],
-            req_body: Some(request),
-            resp_headers: &[("content-type", "application/grpc")],
-            resp_body: Some(response),
-            resp_trailers: &[("grpc-status", "0")],
-            resp_marks: marks,
-        },
-    };
-    let via = Via {
-        tls: false,
-        sni: None,
-        dst: None,
-    };
-    let scope = match direction {
-        Direction::Inbound => ScopeKey::Port(50051),
-        Direction::Outbound => ScopeKey::Authority("users.example:80".into()),
-    };
-    report.record_at(scope, &via, &limits(), &Redactor::default(), &exchange);
+        "/pkg.Users/Watch",
+        request,
+        response,
+        &[("content-type", "application/grpc")],
+        &[("content-type", "application/grpc")],
+        &[("grpc-status", "0")],
+        marks,
+        &Redactor::default(),
+        None,
+    );
 }
 
 fn recorded(request: &[u8], response: &[u8], marks: &[Mark]) -> Report {

@@ -311,6 +311,7 @@ async fn push(store: &Arc<Store>, ns: &str, dep: &str, pod: &str, paths: &[&str]
                 head_ms: 3,
                 host: Some("svc"),
                 grpc: false,
+                grpc_schema: None,
                 observation: Observation::default(),
             },
         );
@@ -354,6 +355,7 @@ async fn push_both(store: &Arc<Store>, ns: &str, dep: &str, pod: &str) {
                 head_ms: 3,
                 host: Some("svc"),
                 grpc: false,
+                grpc_schema: None,
                 observation: Observation::default(),
             },
         );
@@ -1763,6 +1765,7 @@ async fn shp_02_status_pass_sweeps_stale_sessions_once_across_two_replicas_and_k
                 head_ms: 3,
                 host: Some("svc"),
                 grpc: false,
+                grpc_schema: None,
                 observation: Observation::default(),
             },
         );
@@ -1919,6 +1922,7 @@ async fn map_04_sync_assets_slides_pinned_expires_unpinned_and_requires_synced_c
             head_ms: 1,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation::default(),
         },
     );
@@ -1947,6 +1951,7 @@ async fn map_04_sync_assets_slides_pinned_expires_unpinned_and_requires_synced_c
             head_ms: 1,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation::default(),
         },
     );
@@ -2139,6 +2144,7 @@ async fn map_04_pinned_asset_slides_ttl_each_pass_and_expires_once_the_workload_
             head_ms: 1,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation::default(),
         },
     );
@@ -2250,6 +2256,7 @@ async fn map_04_status_mock_reflects_availability_clears_when_unpinned_and_warns
             head_ms: 1,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation::default(),
         },
     );
@@ -2397,6 +2404,7 @@ async fn aim_04_sources_keep_a_finite_ttl_once_the_workload_is_gone() {
             head_ms: 1,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation::default(),
         },
     );

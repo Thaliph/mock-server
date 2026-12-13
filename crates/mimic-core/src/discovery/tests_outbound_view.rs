@@ -45,6 +45,7 @@ fn record(direction: Direction, o: Observation<'_>) -> Report {
         head_ms: 1,
         host: None,
         grpc: false,
+        grpc_schema: None,
         observation: o,
     };
     match direction {
@@ -273,6 +274,7 @@ fn egr_06_a_mixed_case_secret_in_a_host_is_caught_on_the_original_text() {
             head_ms: 1,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation::default(),
         },
     );
@@ -351,6 +353,7 @@ fn egr_06_removing_endpoints_keeps_the_version_in_step() {
             head_ms: 1,
             host: None,
             grpc: false,
+            grpc_schema: None,
             observation: Observation::default(),
         },
     );
@@ -567,6 +570,7 @@ proptest! {
                     head_ms: 1,
                     host: None,
                     grpc: false,
+                    grpc_schema: None,
                     observation: Observation::default(),
                 },
             );
