@@ -4,6 +4,7 @@
 
 use crate::compact::{Name, SortedMap, SortedSet};
 
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -11,6 +12,7 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::grpc::record::{MAX_MESSAGES, bucketed, is_protobuf_media, single_message, steps};
 use crate::grpc::redact::{Direction, FieldNames, GrpcRedactor};
+use crate::grpc::schema::Schema as GrpcSchema;
 use crate::grpc::wire::Message;
 
 use super::check::Violation;
@@ -198,6 +200,100 @@ impl Body {
     }
 }
 
+/// `fields` of one side (spec §6.5): dotted paths of field numbers to field names, in path order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Fields {
+    entries: Vec<(String, String)>,
+    /// Distinguishes an explicit `"fields": {}` on the wire from an omitted `fields` member.
+    empty: bool,
+}
+
+impl Fields {
+    fn bounded(names: &FieldNames) -> Fields {
+        if names.is_empty() {
+            return Fields::default();
+        }
+        let mut entries = Vec::new();
+        let mut json_len = 2usize;
+        for (path, name) in names {
+            if entries.len() == MAX_FIELD_NAMES {
+                break;
+            }
+            let key = path
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(".");
+            let key_len = serde_json::to_string(&key).map_or(usize::MAX, |s| s.len());
+            let val_len = serde_json::to_string(name).map_or(usize::MAX, |s| s.len());
+            let comma = usize::from(!entries.is_empty());
+            let next = json_len
+                .saturating_add(comma)
+                .saturating_add(key_len)
+                .saturating_add(1)
+                .saturating_add(val_len);
+            if next > MAX_FIELDS_JSON {
+                break;
+            }
+            json_len = next;
+            entries.push((key, name.clone()));
+        }
+        Fields {
+            entries,
+            empty: false,
+        }
+    }
+
+    fn is_absent(&self) -> bool {
+        self.entries.is_empty() && !self.empty
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.empty = false;
+    }
+}
+
+impl Serialize for Fields {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.entries.len()))?;
+        for (key, value) in &self.entries {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Fields {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FieldsVisitor;
+        impl<'de> serde::de::Visitor<'de> for FieldsVisitor {
+            type Value = Fields;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a map of dotted field paths to field names")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Fields, M::Error> {
+                let mut entries = Vec::new();
+                while let Some((key, value)) = map.next_entry::<String, String>()? {
+                    entries.push((key, value));
+                }
+                let empty = entries.is_empty();
+                Ok(Fields { entries, empty })
+            }
+        }
+        deserializer.deserialize_map(FieldsVisitor)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -206,6 +302,8 @@ struct Request {
     query: Vec<(String, String)>,
     headers: Vec<(String, String)>,
     body: Option<Body>,
+    #[serde(default, skip_serializing_if = "Fields::is_absent")]
+    fields: Fields,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,6 +319,8 @@ struct Response {
     /// when there are some.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     stream: Vec<Step>,
+    #[serde(default, skip_serializing_if = "Fields::is_absent")]
+    fields: Fields,
 }
 
 /// A response message after the first of a gRPC stream.
@@ -237,22 +337,24 @@ struct Step {
 fn redact_message(redactor: &Redactor, message: &Text) -> Text {
     let redacted = Message::from_json(&message.value())
         .ok()
-        .and_then(|m| grpc_redacted(redactor, &m));
+        .and_then(|m| grpc_redacted(redactor, &m, &FieldNames::new()))
+        .map(|(v, _)| v);
     Text::new(&redacted.unwrap_or_else(|| Value::String(Placeholder::Secret.to_string())))
 }
 
 /// The steps of a gRPC stream (spec §6.4): the messages after the first of the response, read
-/// and redacted as the first is, within 256 KiB of canonical JSON with it.
+/// and redacted as the first is, within 256 KiB of canonical JSON with it, plus held names.
 fn stream_steps(
     redactor: &Redactor,
     o: &super::observed::Observation<'_>,
     first: Option<&Body>,
-) -> Vec<Step> {
+    naming: Option<(&GrpcSchema, &str)>,
+) -> (Vec<Step>, FieldNames) {
     let (Some(first), Some(request), Some(response)) = (first, o.req_body, o.resp_body) else {
-        return Vec::new();
+        return (Vec::new(), FieldNames::new());
     };
     if !is_protobuf_media(&first.media) || !single_message(request) {
-        return Vec::new();
+        return (Vec::new(), FieldNames::new());
     }
     let encoding = o
         .resp_headers
@@ -261,8 +363,12 @@ fn stream_steps(
         .map(|(_, v)| *v);
     let mut size = first.value.len();
     let mut out = Vec::new();
+    let mut step_names = FieldNames::new();
     for step in steps(encoding, response, o.resp_marks) {
-        let Some(value) = grpc_redacted(redactor, &step.message) else {
+        let names = naming
+            .map(|(schema, method)| schema.names(method, Direction::Response, &step.message))
+            .unwrap_or_default();
+        let Some((value, kept)) = grpc_redacted(redactor, &step.message, &names) else {
             break;
         };
         let message = Text::new(&value);
@@ -270,12 +376,13 @@ fn stream_steps(
         if size > MAX_BODY {
             break;
         }
+        step_names.extend(kept);
         out.push(Step {
             delay_ms: step.delay_ms,
             message,
         });
     }
-    out
+    (out, step_names)
 }
 
 /// One redacted exchange.
@@ -344,12 +451,27 @@ impl Sample {
         let o = &exchange.observation;
         let request_shape = request_body.as_ref().map_or(0, |p| p.shape);
         let response_shape = response_body.as_ref().map_or(0, |p| p.shape);
+        let naming = (exchange.direction == super::report::Direction::Inbound && exchange.grpc)
+            .then_some(exchange.grpc_schema)
+            .flatten()
+            .map(|schema| (schema, exchange.path));
+        let req_names = request_body
+            .as_ref()
+            .filter(|_| naming.is_some())
+            .map(|p| p.fields.clone())
+            .unwrap_or_default();
+        let mut resp_names = response_body
+            .as_ref()
+            .filter(|_| naming.is_some())
+            .map(|p| p.fields.clone())
+            .unwrap_or_default();
         let mut request = Request {
             method: exchange.method.to_string(),
             path: redact::path(exchange.path),
             query: pairs(query_pairs(request_redactor, o.query)),
             headers: pairs(header_pairs(request_redactor, o.req_headers)),
             body: body(request_body),
+            fields: Fields::default(),
         };
         let mut response = Response {
             status: exchange.status,
@@ -357,12 +479,18 @@ impl Sample {
             body: body(response_body),
             trailers: pairs(header_pairs(response_redactor, o.resp_trailers)),
             stream: Vec::new(),
+            fields: Fields::default(),
         };
         if grpc_call(&request.headers) {
             bin_values(request_redactor, &mut request.headers);
             bin_values(response_redactor, &mut response.headers);
             bin_values(response_redactor, &mut response.trailers);
-            response.stream = stream_steps(response_redactor, o, response.body.as_ref());
+            let (steps, step_names) =
+                stream_steps(response_redactor, o, response.body.as_ref(), naming);
+            response.stream = steps;
+            resp_names.extend(step_names);
+            request.fields = Fields::bounded(&req_names);
+            response.fields = Fields::bounded(&resp_names);
         } else {
             response.trailers.clear();
         }
@@ -466,12 +594,12 @@ impl Sample {
 
     /// The field names of the recorded request message, in path order (spec §6.5).
     pub fn request_fields(&self) -> &[(String, String)] {
-        &[]
+        &self.request.fields.entries
     }
 
     /// The field names of the recorded response messages, in path order (spec §6.5).
     pub fn response_fields(&self) -> &[(String, String)] {
-        &[]
+        &self.response.fields.entries
     }
 
     /// The response trailers, redacted (HTTP/2, gRPC).
@@ -479,23 +607,27 @@ impl Sample {
         &self.response.trailers
     }
 
-    /// The sample holds a gRPC message or trailers, which a sidecar or controller up to F13
-    /// does not know (spec §6.4): the report that holds it is version 3.
+    /// The sample holds a gRPC message, trailers or field names, which a sidecar or controller
+    /// up to F13 does not know (spec §6.4, §6.5): the report that holds it is version 3.
     pub fn is_grpc(&self) -> bool {
         !self.response.trailers.is_empty()
             || !self.response.stream.is_empty()
+            || !self.request.fields.is_empty()
+            || !self.response.fields.is_empty()
             || [&self.request.body, &self.response.body]
                 .into_iter()
                 .flatten()
                 .any(|b| is_protobuf_media(&b.media))
     }
 
-    /// The sample as a sidecar up to F13 reads it: no trailers and no gRPC body, size and
-    /// shapes from what is left. With its content hash.
+    /// The sample as a sidecar up to F13 reads it: no trailers, no field names and no gRPC body,
+    /// size and shapes from what is left. With its content hash.
     pub(super) fn without_grpc(&self) -> (u64, Sample) {
         let mut sample = self.clone();
         sample.response.trailers.clear();
         sample.response.stream.clear();
+        sample.request.fields.clear();
+        sample.response.fields.clear();
         for body in [&mut sample.request.body, &mut sample.response.body] {
             if body.as_ref().is_some_and(|b| is_protobuf_media(&b.media)) {
                 *body = None;

@@ -1165,10 +1165,16 @@ impl Report {
             } else {
                 redactor
             };
-            let (request, response) =
-                stats
-                    .observed
-                    .record_parsed(request_redactor, redactor, &exchange.observation);
+            let naming = (exchange.direction == Direction::Inbound && exchange.grpc)
+                .then_some(exchange.grpc_schema)
+                .flatten()
+                .map(|schema| (schema, exchange.path));
+            let (request, response) = stats.observed.record_parsed(
+                request_redactor,
+                redactor,
+                &exchange.observation,
+                naming,
+            );
             let (hash, sample) =
                 Sample::new(request_redactor, redactor, exchange, request, response);
             let present = known.is_some_and(|k| k.samples.contains(hash));
