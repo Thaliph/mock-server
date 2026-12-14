@@ -505,10 +505,44 @@ fn gw_45_from_json_refuses_what_build_never_writes() {
     v["services"]["shop/store"]["routes"] = json!([{"name": "shop/store", "rules": []}]);
     bad(v);
 
-    // Special endpoint (IPv4-mapped loopback).
+    // Special endpoint (IPv4-mapped loopback and broadcast) and special service ClusterIPs.
     let mut v = base.clone();
     v["services"]["shop/store"]["endpoints"]["80"] =
         json!([{"ip": "::ffff:127.0.0.1", "port": 8080, "ready": true}]);
+    bad(v);
+
+    let mut v = base.clone();
+    v["services"]["shop/store"]["endpoints"]["80"] =
+        json!([{"ip": "255.255.255.255", "port": 8080, "ready": true}]);
+    bad(v);
+
+    for special_ip in [
+        "127.0.0.1",
+        "169.254.169.254",
+        "::1",
+        "::ffff:127.0.0.1",
+        "255.255.255.255",
+    ] {
+        let mut v = base.clone();
+        v["services"]["shop/store"]["ips"] = json!([special_ip]);
+        bad(v);
+    }
+
+    // Invalid listener name or empty route hostnames.
+    for lname in [
+        "",
+        "BadName",
+        "has\nnewline",
+        "*.example.com",
+        &"a".repeat(254),
+    ] {
+        let mut v = base.clone();
+        v["listeners"]["80"][0]["name"] = json!(lname);
+        bad(v);
+    }
+
+    let mut v = base.clone();
+    v["listeners"]["80"][0]["routes"][0]["hostnames"] = json!([]);
     bad(v);
 
     // Invalid gateway key.
@@ -516,10 +550,14 @@ fn gw_45_from_json_refuses_what_build_never_writes() {
     v["gateway"] = json!("web");
     bad(v);
 
-    // Builder leaves out listener with invalid hostname, ignores invalid route hostname and 17
-    // hostnames, and filters IPv4-mapped special endpoints.
+    // Builder leaves out listener with invalid hostname/name, ignores invalid route hostname
+    // and 17 hostnames, and filters IPv4-mapped/broadcast special endpoints and service IPs.
     let mut s = snapshot();
-    s.services = vec![http_svc("shop", "store", "10.96.0.7")];
+    let mut svc = http_svc("shop", "store", "10.96.0.7");
+    svc.cluster_ips.push("127.0.0.1".parse().unwrap());
+    svc.cluster_ips.push("169.254.169.254".parse().unwrap());
+    svc.cluster_ips.push("255.255.255.255".parse().unwrap());
+    s.services = vec![svc];
     s.slices = vec![slice(
         "shop",
         "store-x7k2p",
@@ -529,6 +567,7 @@ fn gw_45_from_json_refuses_what_build_never_writes() {
         vec![
             ep("::ffff:127.0.0.1", true),
             ep("::ffff:169.254.1.1", true),
+            ep("255.255.255.255", true),
             ep("10.244.1.17", true),
         ],
     )];
@@ -538,6 +577,7 @@ fn gw_45_from_json_refuses_what_build_never_writes() {
         vec![
             parent_listener("http", 80, None),
             parent_listener("bad", 80, Some("API.example.com")),
+            parent_listener("BadName", 80, None),
         ],
     )];
     let many: Vec<&str> = (0..17).map(|_| "a.com").collect();
@@ -575,6 +615,7 @@ fn gw_45_from_json_refuses_what_build_never_writes() {
     assert_eq!(b.view.listeners[&80][0].routes.len(), 1);
     assert_eq!(b.view.listeners[&80][0].routes[0].name, "shop/ok");
     assert_eq!(b.view.services["shop/store"].endpoints[&80].len(), 1);
+    assert_eq!(b.view.services["shop/store"].ips.len(), 1);
     assert!(GatewayView::from_json(&b.json).is_ok());
 }
 

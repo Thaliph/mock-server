@@ -70,11 +70,50 @@ fn gw_47_smuggling_gives_400() {
     assert_eq!(h1("/", &[HOST, ("transfer-encoding", b"identity")]), BAD);
     assert_eq!(h1("/", &[HOST, ("transfer-encoding", b"")]), BAD);
     assert_eq!(h2(Some("a.example.com"), &[chunked]), BAD);
-    // One `chunked`, in any case and with OWS, passes; so does a `content-length` alone.
+    // Duplicate or malformed `Content-Length` is rejected even without `Transfer-Encoding`.
+    assert_eq!(
+        h1(
+            "/",
+            &[HOST, ("content-length", b"5"), ("Content-Length", b"10")]
+        ),
+        BAD
+    );
+    assert_eq!(
+        h1(
+            "/",
+            &[HOST, ("content-length", b"5"), ("content-length", b"5")]
+        ),
+        BAD
+    );
+    assert_eq!(
+        h2(
+            Some("a.example.com"),
+            &[("content-length", b"5"), ("content-length", b"5")]
+        ),
+        BAD
+    );
+    for bad_cl in [
+        b"5, 10".as_slice(),
+        b"+5",
+        b"-1",
+        b"abc",
+        b"",
+        b"   ",
+        b"5 10",
+        b"99999999999999999999999",
+    ] {
+        assert_eq!(h1("/", &[HOST, ("content-length", bad_cl)]), BAD);
+        assert_eq!(
+            h2(Some("a.example.com"), &[("content-length", bad_cl)]),
+            BAD
+        );
+    }
+    // One `chunked`, in any case and with OWS, passes; so does a valid `content-length` alone.
     let one = Ok(name("a.example.com"));
     assert_eq!(h1("/", &[HOST, chunked]), one);
     assert_eq!(h1("/", &[HOST, ("transfer-encoding", b" CHUNKED\t")]), one);
     assert_eq!(h1("/", &[HOST, ("content-length", b"5")]), one);
+    assert_eq!(h1("/", &[HOST, ("content-length", b" 5\t")]), one);
     assert_eq!(
         at(
             Version::Http10,
@@ -157,6 +196,9 @@ fn gw_47_ambiguous_paths_give_400() {
         "/a#b",
         "/a#?x",
         "http://a.example.com/a/../b",
+        "http://a.example.com#x/b",
+        "http://a.example.com#../admin",
+        "http://a.example.com#frag",
     ] {
         assert_eq!(h1(path, &[HOST]), BAD, "{path:?}");
     }
@@ -170,10 +212,33 @@ fn gw_47_ambiguous_paths_give_400() {
         ),
         BAD
     );
+    for bad_h2_path in [
+        "http://other.example/admin",
+        "http://a.example.com/admin",
+        "",
+        "relative/path",
+        "*",
+    ] {
+        assert_eq!(
+            at(
+                Version::Http2,
+                "GET",
+                bad_h2_path,
+                Some("a.example.com"),
+                &[]
+            ),
+            BAD,
+            "h2 :path {bad_h2_path:?}"
+        );
+    }
 }
 
 #[test]
 fn gw_47_other_paths_pass_unchanged() {
+    assert_eq!(
+        at(Version::Http2, "OPTIONS", "*", Some("a.example.com"), &[]),
+        Ok(name("a.example.com"))
+    );
     for path in [
         "/a%2Fb",
         "/a//b",
