@@ -1,5 +1,5 @@
-//! Request routing, edge enforcement, routing concurrency reserve, stream idle watchdog, and
-//! mesh-client execution for the gateway role (spec §7.10, `GW-53..58`).
+//! Request routing, edge enforcement, routing concurrency reserve, stream idle watchdog,
+//! mesh-client execution, and observability for the gateway role (spec §7.10, `GW-53..61`).
 
 use std::error::Error;
 use std::future::pending;
@@ -12,21 +12,24 @@ use hyper::{Request, Response, StatusCode, Version as HyperVersion};
 use mimic_core::gateway::edge::{EdgeRequest, Version, check, strip_request};
 use mimic_core::mesh::reason::Reason;
 use mimic_core::mesh::route::{Pick, draw};
+use mimic_core::mesh::timeout::Kind;
 
 use super::idle::{ConnIdle, IdleWatch};
 use super::serve::{Gateway, PhaseGuard};
-use crate::exchange::ReqBody;
+use crate::exchange::{Ctx, Tracker};
 use crate::mesh::{
-    MeshBody, Protocol, RouteExec, answer, execute_route, field_list, request_parts, strip_headers,
-    strip_hop_by_hop,
+    MeshBody, Protocol, RouteExec, answer, execute_route, field_list, own_answer, request_parts,
+    strip_headers, strip_hop_by_hop,
 };
 
 pub(crate) type BoxError = Box<dyn Error + Send + Sync + 'static>;
 
 /// Routes one accepted gateway request through edge checks, listener/route selection, the
-/// `in_flight` reserve, the stream idle watchdog, and the shared mesh client.
+/// `in_flight` reserve, the stream idle watchdog, the shared mesh client, and `GW-61` metrics/logs.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     gateway: Arc<Gateway>,
+    ctx: Arc<Ctx>,
     conn_idle: Arc<ConnIdle>,
     req: Request<Incoming>,
     protocol: Protocol,
@@ -34,7 +37,12 @@ pub(crate) async fn handle(
     mut guard: PhaseGuard,
     head_exceeded: bool,
 ) -> Result<Response<MeshBody>, BoxError> {
+    let (tracker, req) = Tracker::start(&ctx, protocol.label(), None, req);
     if head_exceeded {
+        tracker.synthetic(
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE.as_u16(),
+            Reason::InvalidRequest,
+        );
         let mut res = answer(
             StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
             Reason::InvalidRequest,
@@ -50,6 +58,7 @@ pub(crate) async fn handle(
         req,
         protocol,
         dst,
+        tracker,
         &mut guard,
     )
     .await?;
@@ -57,17 +66,19 @@ pub(crate) async fn handle(
     Ok(res)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn route_inner(
     gateway: &Gateway,
     conn_idle: &Arc<ConnIdle>,
     port: u16,
-    req: Request<Incoming>,
+    req: Request<crate::exchange::ReqBody>,
     protocol: Protocol,
     dst: SocketAddr,
+    mut tracker: Tracker,
     guard: &mut PhaseGuard,
 ) -> Result<Response<MeshBody>, BoxError> {
     let began = Instant::now();
-    let (mut head, body) = req.into_parts();
+    let (mut head, mut body) = req.into_parts();
     let close = protocol == Protocol::Http1 && (!body.is_end_stream() || gateway.is_closed());
     let version = if protocol == Protocol::Http2 {
         Version::Http2
@@ -108,6 +119,7 @@ async fn route_inner(
                     .status()
                     .and_then(|s| StatusCode::from_u16(s).ok())
                     .unwrap_or(StatusCode::BAD_REQUEST);
+                tracker.synthetic(status.as_u16(), reason);
                 return Ok(answer(status, reason, protocol == Protocol::Http1 || close));
             }
         }
@@ -120,6 +132,7 @@ async fn route_inner(
 
     let state = gateway.state();
     let Some(installed) = state.current() else {
+        tracker.synthetic(StatusCode::NOT_FOUND.as_u16(), Reason::NoRoute);
         return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
     };
 
@@ -127,12 +140,15 @@ async fn route_inner(
         let fields = field_list(&head);
         let parts = request_parts(&head, &fields);
         let Some(choice) = installed.table.select(port, &host, &parts) else {
+            tracker.synthetic(StatusCode::NOT_FOUND.as_u16(), Reason::NoRoute);
             return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
         };
-        let Some(hit) = choice.hit else {
-            return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
-        };
-        ((hit.route, hit.rule), choice.listener)
+        (
+            choice
+                .hit
+                .map(|h| (h.hostname.to_string(), h.route, h.rule)),
+            choice.listener,
+        )
     };
     let Some(listener_view) = installed
         .view
@@ -140,29 +156,50 @@ async fn route_inner(
         .get(&port)
         .and_then(|ls| ls.get(choice_listener))
     else {
+        tracker.synthetic(StatusCode::NOT_FOUND.as_u16(), Reason::NoRoute);
         return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
     };
-    let Some(route_view) = listener_view.routes.get(hit.0) else {
+    tracker.set_listener(&listener_view.name);
+
+    let Some((winning_host, route_idx, rule_idx)) = hit else {
+        tracker.synthetic(StatusCode::NOT_FOUND.as_u16(), Reason::NoRoute);
         return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
     };
-    let Some(rule_view) = route_view.rules.get(hit.1) else {
+    tracker.set_authority(&winning_host);
+
+    let Some(route_view) = listener_view.routes.get(route_idx) else {
+        tracker.synthetic(StatusCode::NOT_FOUND.as_u16(), Reason::NoRoute);
         return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
     };
+    let Some(rule_view) = route_view.rules.get(rule_idx) else {
+        tracker.synthetic(StatusCode::NOT_FOUND.as_u16(), Reason::NoRoute);
+        return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
+    };
+    tracker.matched(&route_view.name, rule_idx);
 
     let env = state.env();
+    let service_label = &installed.view.gateway;
     let backend = match draw(&rule_view.backends, env.router().random()) {
         Pick::NoBackend => {
-            return Ok(answer(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Reason::NoBackend,
+            return Ok(own_answer(
+                env.router(),
+                Some(tracker),
+                service_label,
+                (&route_view.name, "no-backend"),
+                (StatusCode::INTERNAL_SERVER_ERROR, Reason::NoBackend),
                 close,
+                began,
             ));
         }
         Pick::Invalid => {
-            return Ok(answer(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Reason::InvalidBackend,
+            return Ok(own_answer(
+                env.router(),
+                Some(tracker),
+                service_label,
+                (&route_view.name, "invalid-backend"),
+                (StatusCode::INTERNAL_SERVER_ERROR, Reason::InvalidBackend),
                 close,
+                began,
             ));
         }
         Pick::Backend(i) => {
@@ -174,10 +211,14 @@ async fn route_inner(
             match found {
                 Some(backend) => backend,
                 None => {
-                    return Ok(answer(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Reason::InvalidBackend,
+                    return Ok(own_answer(
+                        env.router(),
+                        Some(tracker),
+                        service_label,
+                        (&route_view.name, "invalid-backend"),
+                        (StatusCode::INTERNAL_SERVER_ERROR, Reason::InvalidBackend),
                         close,
+                        began,
                     ));
                 }
             }
@@ -187,6 +228,8 @@ async fn route_inner(
     // Arm stream idle watchdog from request entry (before queueing on `in_flight`).
     let idle = IdleWatch::new(gateway.stream_idle_timeout(), conn_idle.notify_handle());
     guard.set_idle(conn_idle.register(idle.clone()));
+    tracker.set_idle(idle.clone());
+    body.set_idle(idle.clone());
 
     let req_deadline = rule_view
         .timeouts
@@ -209,6 +252,7 @@ async fn route_inner(
             return Err(h2::Error::from(h2::Reason::CANCEL).into());
         }
         () = req_expired => {
+            tracker.timed_out(Kind::Request);
             return Ok(answer(StatusCode::GATEWAY_TIMEOUT, Reason::Timeout, close));
         }
     };
@@ -222,8 +266,8 @@ async fn route_inner(
             env,
             protocol,
             origin: None,
-            tracker: None,
-            service_label: &installed.view.gateway,
+            tracker: Some(tracker),
+            service_label,
             route: &route_view.name,
             backend,
             original,
@@ -235,7 +279,7 @@ async fn route_inner(
             filters: rule_view.filters.as_ref(),
             timeouts: rule_view.timeouts.as_ref(),
             head,
-            body: ReqBody::with_idle(body, idle.clone()),
+            body,
             began,
         }) => res?,
         () = idle.wait() => {

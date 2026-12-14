@@ -20,6 +20,7 @@ use mimic_core::mesh::head::{Reader, Stop};
 use mimic_core::proxy::H2_PREFACE;
 use mimic_core::proxy::http1::Reason as Http1Reason;
 use mimic_runtime::admin::Readiness;
+use prometheus_client::metrics::gauge::Gauge;
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -29,7 +30,8 @@ use tokio::time::Instant;
 use super::config::GatewayConfig;
 use super::idle::{ConnIdle, IdleReg};
 use super::state::GatewayState;
-use crate::listener;
+use crate::exchange::{self, Ctx};
+use crate::listener::{self, Direction};
 use crate::mesh::{Gate, Progress, Protocol, REFUSAL_LINGER, REFUSED};
 use crate::transport::Stream;
 
@@ -97,14 +99,17 @@ pub struct Gateway {
 }
 
 /// Counts a connection as active until dropped, and holds its slot under the cap.
-struct Active(
-    watch::Sender<usize>,
-    #[allow(dead_code)] OwnedSemaphorePermit,
-);
+struct Active {
+    active: watch::Sender<usize>,
+    gauge: Gauge,
+    #[allow(dead_code)]
+    slot: OwnedSemaphorePermit,
+}
 
 impl Drop for Active {
     fn drop(&mut self) {
-        self.0.send_modify(|n| *n -= 1);
+        self.active.send_modify(|n| *n -= 1);
+        self.gauge.dec();
     }
 }
 
@@ -215,7 +220,13 @@ impl Gateway {
 
     fn track(&self, slot: OwnedSemaphorePermit) -> Active {
         self.active.send_modify(|n| *n += 1);
-        Active(self.active.clone(), slot)
+        let gauge = self.state.active_gauge();
+        gauge.inc();
+        Active {
+            active: self.active.clone(),
+            gauge,
+            slot,
+        }
     }
 }
 
@@ -239,6 +250,7 @@ async fn accept_loop(gateway: Arc<Gateway>, listener: TcpListener, addr: SocketA
                 tokio::spawn(connection(gateway.clone(), stream, addr, active));
             }
             Err(e) => {
+                gateway.state.accept_error();
                 if last_logged.is_none_or(|t| t.elapsed() >= ACCEPT_LOG_INTERVAL) {
                     last_logged = Some(Instant::now());
                     tracing::warn!(error = %e, "accept failed");
@@ -393,11 +405,24 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
         .unwrap_or_else(|e| e.into_inner())
         .push(stream.socket());
     let protocol = if h2 { Protocol::Http2 } else { Protocol::Http1 };
+    gateway
+        .state
+        .proxy()
+        .connection(Direction::Gateway, protocol.label(), "(other)");
+    let ctx = Arc::new(Ctx {
+        direction: Direction::Gateway,
+        dst: addr,
+        tls: false,
+        sni: None,
+        proxy: gateway.state.proxy().clone(),
+        aborted: abort.clone(),
+    });
     let progress = (!h2).then(|| Arc::new(Progress::default()));
     let heads_bytes = h2.then(|| Arc::new(AtomicUsize::new(0)));
     let conn_idle = ConnIdle::new();
     let service = {
         let gateway = gateway.clone();
+        let ctx = ctx.clone();
         let phase = phase.clone();
         let progress = progress.clone();
         let heads_bytes = heads_bytes.clone();
@@ -422,6 +447,7 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
             };
             super::route::handle(
                 gateway.clone(),
+                ctx.clone(),
                 conn_idle.clone(),
                 req,
                 protocol,
@@ -493,7 +519,19 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
-            if let Some((Stop::Refused { reason, .. }, _)) = decided {
+            if let Some((
+                Stop::Refused {
+                    reason, request, ..
+                },
+                _,
+            )) = decided
+            {
+                let status = if reason == Http1Reason::HeadTooLarge {
+                    431
+                } else {
+                    400
+                };
+                exchange::refused_status(&ctx, request.as_ref(), status);
                 let mut client = connection
                     .into_parts()
                     .io
