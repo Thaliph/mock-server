@@ -162,6 +162,7 @@ fn setup(options: Options) -> Setup {
         egress_logged: EgressLogged::default(),
         load: None,
         mesh: None,
+        gateway_enabled: false,
     });
     Setup {
         router: router(api.clone()),

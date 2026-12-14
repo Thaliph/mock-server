@@ -209,6 +209,7 @@ async fn run(config: Config) -> std::io::Result<()> {
             gateway::Reconciler::new(settings, cluster, mesh.clone(), cert.clone(), metrics)
         },
     );
+    let gateway_enabled = gateway.is_some();
     // The TLS seed (spec §5) is loaded into this slot by `tls_ca::manage`.
     let seed = Arc::new(tls_ca::SeedSlot::new());
     // The load API (spec §7.8) exists only when load tests are enabled.
@@ -364,6 +365,7 @@ async fn run(config: Config) -> std::io::Result<()> {
         egress_logged: sidecar_api::EgressLogged::default(),
         load,
         mesh: mesh.clone(),
+        gateway_enabled,
     });
     // The held requests end with the process, within the grace period.
     if let Some(mesh) = mesh {

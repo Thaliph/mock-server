@@ -164,6 +164,7 @@ async fn setup(rate: u32) -> Setup {
             slices: slices.clone(),
         }),
         mesh: None,
+        gateway_enabled: false,
     });
     Setup {
         router: router(api.clone()),
