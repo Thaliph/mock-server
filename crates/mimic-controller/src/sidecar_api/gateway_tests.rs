@@ -545,6 +545,8 @@ async fn gw_49_long_poll_etag_304_change_wakeup_pacing_gzip_and_shared_watch_bud
 
 #[tokio::test]
 async fn gw_49_logs_gateway_field_not_deployment_and_never_logs_credential_or_hostname() {
+    // Ensure global subscriber init completes before scoped set_default overrides interest.
+    drop(crate::webhook::tests::capture_logs());
     let lines = Lines::default();
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::DEBUG)
