@@ -40,12 +40,13 @@ use signal::Signals;
 
 pub(crate) use admit::{Admitter, Slot};
 pub use follow::Follower;
+pub(crate) use gate::{Gate, Progress};
 pub(crate) use pool::Protocol;
 pub use replay::{Replay, ReplayBudget};
 pub(crate) use router::{Backend, Router};
 pub(crate) use serve::{
-    Ended, Head, MeshBody, RouteExec, Serving, answer, execute_route, field_list, head_kind,
-    request_parts, serve,
+    Ended, Head, MeshBody, REFUSAL_LINGER, REFUSED, RouteExec, Serving, answer, execute_route,
+    field_list, head_kind, request_parts, serve, strip_headers, strip_hop_by_hop,
 };
 
 const MESH_VAR: &str = "MIMIC_MESH";

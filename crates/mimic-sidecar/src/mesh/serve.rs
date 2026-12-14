@@ -56,10 +56,10 @@ use crate::transport::Stream;
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The answer to a head the reader refuses (spec §4.1 limit 1).
-const REFUSED: &[u8] = b"HTTP/1.1 400 Bad Request\r\nx-mimic-error: invalid-request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+pub(crate) const REFUSED: &[u8] = b"HTTP/1.1 400 Bad Request\r\nx-mimic-error: invalid-request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
 /// How long the sidecar reads and discards what the client still sends after a refusal, so
 /// that closing the socket does not reset the connection before the client read the answer.
-const REFUSAL_LINGER: Duration = Duration::from_millis(250);
+pub(crate) const REFUSAL_LINGER: Duration = Duration::from_millis(250);
 const REFUSAL_DELAY: f64 = 0.025;
 const DISCARD_LIMIT: usize = 64 * 1024;
 const DISCARD_TIME: Duration = Duration::from_secs(2);
@@ -544,6 +544,7 @@ pub(crate) struct RouteExec<'a> {
     pub skip_faults_and_breaker: bool,
     pub stale_cluster_only: bool,
     pub allow_trusted_refusal: bool,
+    pub strip_response_mimic: bool,
     pub filters: Option<&'a FiltersView>,
     pub timeouts: Option<&'a TimeoutsView>,
     pub head: Parts,
@@ -803,6 +804,18 @@ pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<Me
                 }
                 source.release();
                 let Conn { pick, lease } = conn;
+                if exec.strip_response_mimic {
+                    strip_headers(
+                        response.headers_mut(),
+                        mimic_core::gateway::edge::strip_response,
+                    );
+                    if let Some(r) = refusal {
+                        response.headers_mut().insert(
+                            "x-mimic-error",
+                            HeaderValue::from_static(r.reason().as_str()),
+                        );
+                    }
+                }
                 if let Some(modifier) = response_modifier {
                     modifier.apply(&mut Fields(response.headers_mut()));
                 }
@@ -1564,6 +1577,7 @@ impl Serving {
                         skip_faults_and_breaker: false,
                         stale_cluster_only: false,
                         allow_trusted_refusal: self.origin.is_none(),
+                        strip_response_mimic: false,
                         filters: view.rules[rule].filters.as_ref(),
                         timeouts: view.rules[rule].timeouts.as_ref(),
                         head,
@@ -1609,6 +1623,7 @@ impl Serving {
             skip_faults_and_breaker: direct,
             stale_cluster_only: direct,
             allow_trusted_refusal: self.origin.is_none(),
+            strip_response_mimic: false,
             filters: None,
             timeouts: None,
             head,
@@ -2005,7 +2020,18 @@ pub(crate) fn answer(status: StatusCode, reason: Reason, close: bool) -> Respons
 /// Removes the fields that concern one hop (RFC 9110 §7.6.1): `Connection` and the fields it
 /// names, `Keep-Alive`, `Proxy-Connection`, and `TE` but for `trailers` on a request. The
 /// fields that frame or address the message are never removed by a `Connection` naming them.
-fn strip_hop_by_hop(headers: &mut HeaderMap, request: bool) {
+pub(crate) fn strip_headers(headers: &mut HeaderMap, pred: fn(&str) -> bool) {
+    let drop_names: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| pred(name.as_str()))
+        .cloned()
+        .collect();
+    for name in drop_names {
+        headers.remove(name);
+    }
+}
+
+pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap, request: bool) {
     let named: Vec<HeaderName> = headers
         .get_all(header::CONNECTION)
         .iter()

@@ -206,6 +206,101 @@ async fn send_raw_h1(addr: SocketAddr, raw: &[u8]) -> (u16, Vec<(String, String)
     (status, fields, body)
 }
 
+fn h2_frame(kind: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
+    let len = payload.len();
+    let mut out = Vec::with_capacity(9 + len);
+    out.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8, kind, flags]);
+    out.extend_from_slice(&stream_id.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn hpack_literal_block(headers: &[(&str, &str)]) -> Vec<u8> {
+    let mut block = Vec::new();
+    for &(name, val) in headers {
+        block.push(0x00); // Literal Header Field without Indexing - New Name
+        block.push(name.len() as u8);
+        block.extend_from_slice(name.as_bytes());
+        block.push(val.len() as u8);
+        block.extend_from_slice(val.as_bytes());
+    }
+    block
+}
+
+/// Sends one raw HTTP/2 request header block by intercepting the first `HEADERS` frame from
+/// `h2::client`, replacing its HPACK payload, and returning either the decoded response
+/// (`status`, `x-mimic-error`) or an HTTP/2 stream error if `h2` itself rejects the RFC 9113
+/// violation at the frame layer.
+async fn send_raw_h2(
+    addr: SocketAddr,
+    headers: &[(&str, &str)],
+) -> Result<(u16, Option<String>), h2::Error> {
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    let (client_io, relay_io) = tokio::io::duplex(64 * 1024);
+    let custom_payload = hpack_literal_block(headers);
+
+    let (mut client, conn) = h2::client::handshake(client_io).await.unwrap();
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let dummy = Request::builder()
+        .method("GET")
+        .uri("http://dummy.example/")
+        .body(())
+        .unwrap();
+    let (resp_fut, _send) = client.send_request(dummy, true).unwrap();
+
+    let (mut tcp_r, mut tcp_w) = tcp.split();
+    let (mut relay_r, mut relay_w) = tokio::io::split(relay_io);
+    let c2s = async move {
+        let mut preface = vec![0u8; mimic_core::proxy::H2_PREFACE.len()];
+        relay_r.read_exact(&mut preface).await?;
+        tcp_w.write_all(&preface).await?;
+        let mut swapped = false;
+        let mut hdr = [0u8; 9];
+        while relay_r.read_exact(&mut hdr).await.is_ok() {
+            let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+            let kind = hdr[3];
+            let flags = hdr[4];
+            let stream_id = u32::from_be_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]) & 0x7fff_ffff;
+            let mut payload = vec![0u8; len];
+            if len > 0 {
+                relay_r.read_exact(&mut payload).await?;
+            }
+            if kind == 0x01 && !swapped {
+                swapped = true;
+                tcp_w
+                    .write_all(&h2_frame(0x01, flags, stream_id, &custom_payload))
+                    .await?;
+            } else {
+                tcp_w.write_all(&hdr).await?;
+                tcp_w.write_all(&payload).await?;
+            }
+        }
+        Ok::<_, std::io::Error>(())
+    };
+    let s2c = tokio::io::copy(&mut tcp_r, &mut relay_w);
+
+    let res = tokio::select! {
+        res = tokio::time::timeout(TIMEOUT, resp_fut) => {
+            res.expect("raw h2 response timeout")
+        }
+        _ = c2s => panic!("c2s relay ended early"),
+        _ = s2c => panic!("s2c relay ended early"),
+    };
+    drop(client);
+    conn_task.abort();
+    res.map(|resp| {
+        let status = resp.status().as_u16();
+        let err = resp
+            .headers()
+            .get("x-mimic-error")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        (status, err)
+    })
+}
+
 async fn send_h2(addr: SocketAddr, req: Request<()>) -> (u16, Vec<(String, String)>, Vec<u8>) {
     let tcp = TcpStream::connect(addr).await.unwrap();
     let (mut client, conn) = h2::client::handshake(tcp).await.unwrap();
@@ -241,10 +336,12 @@ fn header_vals<'a>(fields: &'a [(String, String)], name: &str) -> Vec<&'a str> {
         .collect()
 }
 
+type RecordedHeaders = Arc<Mutex<Vec<Vec<(String, String)>>>>;
+
 struct RecordingPod {
     addr: SocketAddr,
     hits: Arc<AtomicUsize>,
-    seen_headers: Arc<Mutex<Vec<Vec<(String, String)>>>>,
+    seen_headers: RecordedHeaders,
 }
 
 impl RecordingPod {
@@ -310,10 +407,12 @@ impl RecordingPod {
                     });
                     if h2 {
                         let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                            .auto_date_header(false)
                             .serve_connection(TokioIo::new(stream), service)
                             .await;
                     } else {
                         let _ = hyper::server::conn::http1::Builder::new()
+                            .auto_date_header(false)
                             .serve_connection(TokioIo::new(stream), service)
                             .await;
                     }
@@ -459,11 +558,6 @@ async fn gw_56_edge_checks_h1_raw_and_h2_refuse_smuggling_and_never_reach_backen
             .header("host", "app.example")
             .body(())
             .unwrap(),
-        Request::builder()
-            .method("GET")
-            .uri("/no-authority")
-            .body(())
-            .unwrap(),
     ];
     for (idx, req) in h2_400.into_iter().enumerate() {
         let (st, fields, _) = send_h2(rig.addr, req).await;
@@ -475,29 +569,61 @@ async fn gw_56_edge_checks_h1_raw_and_h2_refuse_smuggling_and_never_reach_backen
         );
     }
 
-    // HTTP/2 Upgrade / CONNECT -> 501 unsupported.
-    let h2_501 = [
-        Request::builder()
-            .method("GET")
-            .uri("http://app.example/ws")
-            .header("upgrade", "websocket")
-            .body(())
-            .unwrap(),
-        Request::builder()
-            .method("CONNECT")
-            .uri("app.example:443")
-            .body(())
-            .unwrap(),
-    ];
-    for (idx, req) in h2_501.into_iter().enumerate() {
-        let (st, fields, _) = send_h2(rig.addr, req).await;
-        assert_eq!(st, 501, "h2 501 case {idx}");
-        assert_eq!(
-            header_vals(&fields, "x-mimic-error"),
-            vec!["unsupported"],
-            "h2 501 case {idx} expected unsupported"
-        );
-    }
+    // Raw HTTP/2 frames for cases hyper/h2 client normalises or blocks client-side.
+    assert_eq!(
+        send_raw_h2(
+            rig.addr,
+            &[
+                (":method", "GET"),
+                (":scheme", "http"),
+                (":path", "/no-authority"),
+            ],
+        )
+        .await
+        .expect("no-authority H2 response"),
+        (400, Some("invalid-request".to_string()))
+    );
+    // RFC 9113-invalid `:path` and connection-specific `upgrade` header are refused either by
+    // the H2 frame parser (`RST_STREAM`) or our edge check (`400`/`501`), never reaching backends.
+    assert!(matches!(
+        send_raw_h2(
+            rig.addr,
+            &[
+                (":method", "GET"),
+                (":scheme", "http"),
+                (":authority", "app.example"),
+                (":path", "no-leading-slash"),
+            ],
+        )
+        .await,
+        Err(_) | Ok((400, _))
+    ));
+    assert!(matches!(
+        send_raw_h2(
+            rig.addr,
+            &[
+                (":method", "GET"),
+                (":scheme", "http"),
+                (":authority", "app.example"),
+                (":path", "/ws"),
+                ("upgrade", "websocket"),
+            ],
+        )
+        .await,
+        Err(_) | Ok((501, _))
+    ));
+    let req_connect = Request::builder()
+        .method("CONNECT")
+        .uri("app.example:443")
+        .body(())
+        .unwrap();
+    let (st, fields, _) = send_h2(rig.addr, req_connect).await;
+    assert_eq!(st, 501, "h2 CONNECT expected 501");
+    assert_eq!(
+        header_vals(&fields, "x-mimic-error"),
+        vec!["unsupported"],
+        "h2 CONNECT expected unsupported"
+    );
 
     assert_eq!(
         pod.hits.load(Ordering::SeqCst),

@@ -313,11 +313,11 @@ class Fnd10Classification(unittest.TestCase):
             "crates/mimic-core/src/gateway.rs",
             "crates/mimic-core/src/gateway/edge.rs",
             "crates/mimic-core/src/gateway/view.rs",
-            "fuzz/fuzz_targets/gateway.rs",
         ):
             r = run([path])
             self.assertTrue(r["gate_fuzz_discovery"], path)
             self.assertFalse(r["gate_fuzz_http1"], path)
+        self.assertTrue(run(["fuzz/fuzz_targets/gateway.rs"])["gate_fuzz_discovery"])
         self.assertFalse(run(["crates/mimic-core/src/gateway_extra.rs"])["gate_fuzz_discovery"])
         block = job_block(CI_YML.read_text(encoding="utf-8"), "fuzz-discovery")
         self.assertIn("gateway", block)

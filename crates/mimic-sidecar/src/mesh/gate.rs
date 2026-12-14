@@ -58,8 +58,8 @@ impl Progress {
     }
 }
 
-pub(crate) struct Gate {
-    stream: Stream,
+pub(crate) struct Gate<S = Stream> {
+    stream: S,
     reader: Reader,
     /// Whether an `Upgrade` or `CONNECT` head leaves `hyper` now (not while the mock answers).
     upgrades: Box<dyn Fn() -> bool + Send>,
@@ -72,16 +72,31 @@ pub(crate) struct Gate {
     stopped: bool,
 }
 
-impl Gate {
+impl Gate<Stream> {
     pub(crate) fn new(
         stream: Stream,
         upgrades: impl Fn() -> bool + Send + 'static,
         progress: Arc<Progress>,
-    ) -> (Gate, Verdict) {
+    ) -> (Gate<Stream>, Verdict) {
+        Gate::new_with(stream, Reader::new(), upgrades, progress)
+    }
+
+    pub(crate) fn into_stream(self) -> Stream {
+        self.stream
+    }
+}
+
+impl<S> Gate<S> {
+    pub(crate) fn new_with(
+        stream: S,
+        reader: Reader,
+        upgrades: impl Fn() -> bool + Send + 'static,
+        progress: Arc<Progress>,
+    ) -> (Gate<S>, Verdict) {
         let verdict = Verdict::default();
         let gate = Gate {
             stream,
-            reader: Reader::new(),
+            reader,
             upgrades: Box::new(upgrades),
             ready: Vec::new(),
             taken: 0,
@@ -93,12 +108,12 @@ impl Gate {
         (gate, verdict)
     }
 
-    pub(crate) fn into_stream(self) -> Stream {
+    pub(crate) fn into_inner(self) -> S {
         self.stream
     }
 }
 
-impl AsyncRead for Gate {
+impl<S: AsyncRead + Unpin> AsyncRead for Gate<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -147,7 +162,7 @@ impl AsyncRead for Gate {
     }
 }
 
-impl AsyncWrite for Gate {
+impl<S: AsyncWrite + Unpin> AsyncWrite for Gate<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,

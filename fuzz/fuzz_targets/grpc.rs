@@ -15,9 +15,9 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use mimic_core::grpc::record::{Mark, bucketed, first_message, single_message, steps};
-use mimic_core::grpc::frame::{Encoding, Frame, FrameError, HEADER, MAX_MESSAGE, Parser, Payload};
 use mimic_core::discovery::redact::Redactor;
+use mimic_core::grpc::frame::{Encoding, Frame, FrameError, HEADER, MAX_MESSAGE, Parser, Payload};
+use mimic_core::grpc::record::{Mark, bucketed, first_message, single_message, steps};
 use mimic_core::grpc::redact::{Direction, FieldNames, FieldRule, GrpcRedactor};
 use mimic_core::grpc::reflection::{
     Action, Answer, Lookup, MAX_FILES, MAX_RESPONSE_BYTES, Response,
@@ -151,7 +151,10 @@ fn reflection(data: &[u8]) {
         let _ = Response::decode(answer);
     }
     for first_status in [200, 404] {
-        assert_eq!(lookup(&answers, first_status), lookup(&answers, first_status));
+        assert_eq!(
+            lookup(&answers, first_status),
+            lookup(&answers, first_status)
+        );
     }
 }
 
