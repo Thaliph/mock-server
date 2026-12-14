@@ -559,7 +559,8 @@ impl SidecarApi {
                     endpoint,
                     namespace = caller.namespace,
                     pod = caller.pod,
-                    deployment = caller.deployment,
+                    deployment = (endpoint != gateway::ENDPOINT).then_some(caller.deployment.as_str()),
+                    gateway = caller.gateway,
                     session = caller.session,
                     sequence = caller.sequence,
                     version = caller.version,
@@ -574,7 +575,8 @@ impl SidecarApi {
         // A long-poll answers every 30 s per sidecar at least, and a view change makes every sidecar
         // fetch the new view: not a line each. Refusals and errors stay at info.
         if result == "rate_limited"
-            || (endpoint == mesh::ENDPOINT && matches!(result, "not_modified" | "ok"))
+            || (matches!(endpoint, mesh::ENDPOINT | gateway::ENDPOINT)
+                && matches!(result, "not_modified" | "ok"))
         {
             line!(debug);
         } else {
