@@ -194,6 +194,7 @@ impl SidecarApi {
                 caller.error = Some("mesh watches not synced".to_string());
                 Err(UNAVAILABLE)
             }
+            Held::NotFound => Err(refusal(StatusCode::NOT_FOUND, "not_found")),
         }
     }
 }

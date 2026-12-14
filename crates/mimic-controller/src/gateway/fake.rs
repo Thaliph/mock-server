@@ -20,8 +20,8 @@ use super::cluster::{ApiError, Cluster, ClusterFuture, StatusTarget};
 use super::convert;
 use super::metrics::GatewayMetrics;
 use super::reconcile::Reconciler;
-use crate::mesh::Event;
 use crate::mesh::convert::Key;
+use crate::mesh::{Event, Hub, MeshConfig, MeshMetrics};
 
 /// The clock of every status the tests compute.
 pub(super) const NOW: &str = "2026-11-25T10:00:00Z";
@@ -383,6 +383,7 @@ fn relist<T>(items: Vec<(Key, T)>, feed: impl Fn(Event<T>)) {
 pub(super) struct Rig {
     pub api: Arc<FakeApi>,
     pub replicas: Vec<Arc<Reconciler>>,
+    pub hubs: Vec<Arc<Hub>>,
     pub metrics: Vec<GatewayMetrics>,
     pub registry: Registry,
 }
@@ -394,19 +395,28 @@ impl Rig {
         let mut registry = Registry::with_prefix("mimic");
         let mut metrics = vec![];
         let mut replicas = vec![];
+        let mut hubs = vec![];
         for id in 0..n {
             let m = if id == 0 {
                 GatewayMetrics::register(&mut registry)
             } else {
                 GatewayMetrics::register(&mut Registry::default())
             };
+            let hub = Hub::new(MeshConfig::default(), MeshMetrics::default());
             let cluster = Arc::new(Replica { api: api.clone() });
-            replicas.push(Reconciler::new(settings.clone(), cluster, m.clone()));
+            replicas.push(Reconciler::new(
+                settings.clone(),
+                cluster,
+                hub.clone(),
+                m.clone(),
+            ));
+            hubs.push(hub);
             metrics.push(m);
         }
         Rig {
             api,
             replicas,
+            hubs,
             metrics,
             registry,
         }

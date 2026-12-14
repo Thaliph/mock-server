@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 
 use mimic_core::Mode;
 use mimic_core::discovery::egress::matches_etag;
+use mimic_core::gateway::attach::{Attached, attach};
 use mimic_core::mesh::input::{
-    Config, EndpointSlice, ReferenceGrant, Route, Service, Snapshot, TargetKind,
+    Config, EndpointSlice, ParentGateway, ReferenceGrant, Route, Service, Snapshot, TargetKind,
 };
 use mimic_core::mesh::policy::Winners;
 use mimic_core::mesh::route::compile;
@@ -97,7 +98,11 @@ pub struct Published {
     pub epoch: u64,
     /// Every list was complete when it was taken.
     pub synced: bool,
+    /// Every Gateway list in `gateway::Reconciler` completed at least once.
+    pub gateways_synced: bool,
+    pub gateway_crd: Option<bool>,
     pub snapshot: Snapshot,
+    pub attached: Arc<Attached>,
     own: BTreeMap<Key, (String, i64)>,
 }
 
@@ -142,6 +147,8 @@ pub enum Answer {
     Busy,
     /// The watches have not listed everything yet.
     NotReady,
+    /// The Gateway is not in the published snapshot, or is not accepted.
+    NotFound,
 }
 
 type CacheKey = (String, Mode, Option<(String, i64)>);
@@ -318,7 +325,10 @@ impl Hub {
             published: watch::channel(Arc::new(Published {
                 epoch: 0,
                 synced: false,
+                gateways_synced: false,
+                gateway_crd: None,
                 snapshot: Snapshot::default(),
+                attached: Arc::new(attach(&Snapshot::default())),
                 own: BTreeMap::new(),
             }))
             .0,
@@ -462,7 +472,7 @@ impl Hub {
     /// Takes the snapshot of what the watches hold now and publishes it: the held requests
     /// look at their view again.
     pub fn publish_now(&self) {
-        let (snapshot, synced) = {
+        let (snapshot, synced, gateway_crd) = {
             let t = lock(&self.tables);
             let grants = (!t.grants_absent).then(|| t.grants.items.values().cloned().collect());
             let objects = &self.metrics.objects;
@@ -487,8 +497,9 @@ impl Hub {
                 deployments: t.deployments.items.keys().cloned().collect(),
                 gateways: Vec::new(),
             };
-            (snapshot, t.synced())
+            (snapshot, t.synced(), t.gateway_crd)
         };
+        let attached = Arc::new(attach(&snapshot));
         self.count_routes(&snapshot);
         let winners = Winners::new(&snapshot.configs);
         let targets: BTreeSet<Key> = snapshot
@@ -512,10 +523,35 @@ impl Hub {
             *current = Arc::new(Published {
                 epoch: current.epoch + 1,
                 synced,
+                gateways_synced: false,
+                gateway_crd,
                 snapshot,
+                attached,
                 own,
             });
         });
+    }
+
+    pub fn set_gateways(&self, _gateways: Vec<ParentGateway>) {}
+
+    pub async fn gateway_view(
+        &self,
+        _published: &Published,
+        _namespace: &str,
+        _name: &str,
+    ) -> Option<Arc<Entry>> {
+        None
+    }
+
+    pub async fn answer_gateway(
+        &self,
+        _namespace: &str,
+        _pod: &str,
+        _gateway: &str,
+        _held: &[&str],
+        _on_hold: &(dyn Fn() + Send + Sync),
+    ) -> Answer {
+        Answer::NotReady
     }
 
     /// `mimic_mesh_routes`: the routes with a Service parent, programmed or not.
