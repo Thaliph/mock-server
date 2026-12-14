@@ -1,0 +1,739 @@
+//! GW-44 and GW-45: `gateway::view` build, canonical JSON, ETag, bounds and `from_json`
+//! (spec §7.10 "Gateway view").
+
+use std::net::IpAddr;
+
+use proptest::prelude::*;
+use serde_json::{Value, json};
+
+use super::attach::attach;
+use super::host::ANY;
+use super::testkit::{gateway_parent, parent_gateway, parent_listener, shuffle};
+use super::view::{Built, GatewayView, build};
+use crate::Mode;
+use crate::mesh::input::*;
+use crate::mesh::testkit::{
+    backend, ep, http_svc, route_at, route_grant, slice, snapshot, to_backends,
+};
+use crate::mesh::view::{Limits, build as mesh_build, etag};
+
+const GOLDEN: &str = include_str!("golden/gateway_view.json");
+
+fn prefix_match(value: &str) -> RouteMatch {
+    RouteMatch {
+        path: Some(PathMatch {
+            kind: "PathPrefix".into(),
+            value: value.into(),
+        }),
+        ..RouteMatch::default()
+    }
+}
+
+fn gw_route(
+    ns: &str,
+    name: &str,
+    created: i64,
+    generation: i64,
+    parents: Vec<ParentRef>,
+    hostnames: &[&str],
+    backends: Vec<BackendRef>,
+) -> Route {
+    let mut r = route_at(ns, name, created, parents, vec![to_backends(backends)]);
+    r.generation = generation;
+    r.hostnames = hostnames.iter().map(|h| (*h).to_string()).collect();
+    r.rules[0].matches = vec![prefix_match("/")];
+    r
+}
+
+fn fixture() -> Snapshot {
+    let mut s = snapshot();
+    s.services = vec![
+        http_svc("shop", "store", "10.96.0.7"),
+        http_svc("shop", "cart", "10.96.0.8"),
+        http_svc("other", "own", "10.96.0.9"),
+        http_svc("shop", "unused", "10.96.0.10"),
+    ];
+    s.slices = vec![slice(
+        "shop",
+        "store-x7k2p",
+        "store",
+        1,
+        8080,
+        vec![ep("10.244.1.17", true)],
+    )];
+    let mut alt = parent_listener("alt", 8080, None);
+    alt.namespaces = RouteNamespaces::All;
+    s.gateways = vec![parent_gateway(
+        "shop",
+        "web",
+        vec![
+            parent_listener("http", 80, None),
+            parent_listener("api", 80, Some("api.example.com")),
+            alt,
+        ],
+    )];
+    s.routes = vec![
+        gw_route(
+            "shop",
+            "store",
+            1,
+            3,
+            vec![gateway_parent(None, "web", None, Some(80))],
+            &[],
+            vec![backend(None, "store", 80, None)],
+        ),
+        gw_route(
+            "shop",
+            "cart",
+            2,
+            2,
+            vec![gateway_parent(None, "web", Some("http"), None)],
+            &["cart.example.com"],
+            vec![backend(None, "cart", 80, None)],
+        ),
+        gw_route(
+            "other",
+            "shop-other",
+            3,
+            3,
+            vec![gateway_parent(Some("shop"), "web", Some("alt"), None)],
+            &["other.example.com"],
+            vec![backend(None, "own", 80, None)],
+        ),
+    ];
+    s
+}
+
+fn built(s: &Snapshot) -> Built {
+    build(s, &attach(s), "shop/web").expect("accepted Gateway has a view")
+}
+
+#[test]
+fn gw_44_the_view_is_the_golden_json() {
+    let b = built(&fixture());
+    assert_eq!(b.json, GOLDEN.trim_end());
+    assert_eq!(b.etag, etag(&b.json));
+}
+
+#[test]
+fn gw_44_listeners_are_in_specificity_order() {
+    let mut s = snapshot();
+    s.gateways = vec![parent_gateway(
+        "shop",
+        "web",
+        vec![
+            parent_listener("any-b", 80, None),
+            parent_listener("wild-short", 80, Some("*.example.com")),
+            parent_listener("exact-a", 80, Some("a.example.com")),
+            parent_listener("wild-long", 80, Some("*.a.example.com")),
+            parent_listener("exact-bb", 80, Some("bb.example.com")),
+            parent_listener("any-a", 80, None),
+        ],
+    )];
+    let b = built(&s);
+    let names: Vec<&str> = b.view.listeners[&80]
+        .iter()
+        .map(|l| l.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "exact-bb",
+            "exact-a",
+            "wild-long",
+            "wild-short",
+            "any-a",
+            "any-b",
+        ]
+    );
+}
+
+#[test]
+fn gw_44_only_named_services_are_in_the_view() {
+    let b = built(&fixture());
+    let keys: Vec<&str> = b.view.services.keys().map(String::as_str).collect();
+    assert_eq!(keys, vec!["other/own", "shop/cart", "shop/store"]);
+    assert!(!b.view.services.contains_key("shop/unused"));
+    // `shop/store` attached to both `api` and `http` with different effective hostnames.
+    let listeners = &b.view.listeners[&80];
+    assert_eq!(listeners[0].name, "api");
+    assert_eq!(listeners[0].routes[0].hostnames, vec!["api.example.com"]);
+    assert_eq!(listeners[1].name, "http");
+    assert_eq!(listeners[1].routes[0].hostnames, vec![ANY]);
+}
+
+#[test]
+fn gw_44_consent_for_cross_namespace_backends() {
+    let mut s = snapshot();
+    s.services = vec![http_svc("risk", "scoring", "10.96.0.20")];
+    s.gateways = vec![parent_gateway(
+        "shop",
+        "web",
+        vec![parent_listener("http", 80, None)],
+    )];
+    let mut b_ref = backend(Some("risk"), "scoring", 80, None);
+    b_ref.weight = Some(5);
+    s.routes = vec![gw_route(
+        "shop",
+        "score",
+        1,
+        1,
+        vec![gateway_parent(None, "web", None, None)],
+        &[],
+        vec![b_ref],
+    )];
+    let without = built(&s);
+    assert!(
+        !without.view.services.keys().any(|k| k.starts_with("risk/")),
+        "no grant: risk/ absent"
+    );
+    let back = &without.view.listeners[&80][0].routes[0].rules[0].backends[0];
+    assert_eq!(back.invalid, Some(true));
+    assert_eq!(back.weight, 5);
+    assert!(back.service.is_none());
+
+    s.grants = Some(vec![route_grant("risk", "shop")]);
+    let with_grant = built(&s);
+    assert!(with_grant.view.services.contains_key("risk/scoring"));
+    let back = &with_grant.view.listeners[&80][0].routes[0].rules[0].backends[0];
+    assert_eq!(back.invalid, None);
+    assert_eq!(back.service.as_deref(), Some("risk/scoring"));
+}
+
+#[test]
+fn gw_44_special_endpoints_are_left_out() {
+    let mut s = snapshot();
+    s.services = vec![http_svc("shop", "store", "10.96.0.7")];
+    s.slices = vec![slice(
+        "shop",
+        "store-x7k2p",
+        "store",
+        1,
+        8080,
+        vec![
+            ep("0.0.0.0", true),
+            ep("127.0.0.1", true),
+            ep("169.254.1.1", true),
+            ep("224.0.0.1", true),
+            ep("::", true),
+            ep("::1", true),
+            ep("fe80::1", true),
+            ep("ff02::1", true),
+            ep("::ffff:127.0.0.1", true),
+            ep("::ffff:169.254.1.1", true),
+            ep("10.244.1.17", true),
+        ],
+    )];
+    s.gateways = vec![parent_gateway(
+        "shop",
+        "web",
+        vec![parent_listener("http", 80, None)],
+    )];
+    s.routes = vec![gw_route(
+        "shop",
+        "store",
+        1,
+        1,
+        vec![gateway_parent(None, "web", None, None)],
+        &[],
+        vec![backend(None, "store", 80, None)],
+    )];
+    let b = built(&s);
+    let eps = &b.view.services["shop/store"].endpoints[&80];
+    assert_eq!(eps.len(), 1);
+    assert_eq!(eps[0].ip, "10.244.1.17".parse::<IpAddr>().unwrap());
+    assert_eq!(eps[0].port, 8080);
+}
+
+#[test]
+fn gw_44_generations_hold_the_gateway_and_each_route() {
+    let b = built(&fixture());
+    let keys: Vec<&str> = b.view.generations.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        vec![
+            "gateway/shop/web@uid-web",
+            "httproute/other/shop-other@uid-shop-other",
+            "httproute/shop/cart@uid-cart",
+            "httproute/shop/store@uid-store",
+        ]
+    );
+}
+
+#[test]
+fn gw_44_no_mesh_fields() {
+    let b = built(&fixture());
+    let val: Value = serde_json::from_str(&b.json).expect("valid JSON");
+    for forbidden in ["mode", "cluster", "mesh", "admission"] {
+        assert!(val.get(forbidden).is_none(), "unexpected key {forbidden}");
+    }
+}
+
+#[test]
+fn gw_45_the_gateway_view_has_the_fixed_bounds() {
+    let mut s = snapshot();
+    let services: Vec<Service> = (0..1025)
+        .map(|i| http_svc("shop", &format!("s{i:04}"), "10.96.1.1"))
+        .collect();
+    s.services = services;
+    s.gateways = vec![parent_gateway(
+        "shop",
+        "web",
+        vec![parent_listener("http", 80, None)],
+    )];
+    // Four routes of 16 rules x 16 backends cover s0000..=s1023; a fifth route names s1024.
+    let mut routes = Vec::with_capacity(5);
+    for r in 0..4usize {
+        let mut rules = Vec::with_capacity(16);
+        for rule_i in 0..16usize {
+            let mut backs = Vec::with_capacity(16);
+            for b_i in 0..16usize {
+                let idx = r * 256 + rule_i * 16 + b_i;
+                backs.push(backend(None, &format!("s{idx:04}"), 80, None));
+            }
+            rules.push(RouteRule {
+                matches: vec![prefix_match("/")],
+                backend_refs: backs,
+                ..RouteRule::default()
+            });
+        }
+        let mut route = route_at(
+            "shop",
+            &format!("r{r}"),
+            r as i64,
+            vec![gateway_parent(None, "web", None, None)],
+            rules,
+        );
+        route.generation = 1;
+        routes.push(route);
+    }
+    routes.push(gw_route(
+        "shop",
+        "r4",
+        4,
+        1,
+        vec![gateway_parent(None, "web", None, None)],
+        &[],
+        vec![backend(None, "s1024", 80, None)],
+    ));
+    s.routes = routes;
+
+    let b = built(&s);
+    assert_eq!(b.view.services.len(), 1024);
+    assert_eq!(b.truncated, 1);
+    assert_eq!(b.skipped, vec!["shop/s1024"]);
+    assert_eq!(b.skipped_routes, vec!["shop/r4"]);
+    assert!(
+        !b.view.listeners[&80][0]
+            .routes
+            .iter()
+            .any(|r| r.name == "shop/r4")
+    );
+    assert!(
+        !b.view
+            .generations
+            .keys()
+            .any(|k| k.starts_with("httproute/shop/r4@"))
+    );
+
+    let mesh = mesh_build(
+        &s,
+        "shop",
+        "web",
+        Mode::Mock,
+        &Limits {
+            max_services: 1,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(mesh.view.services.len(), 1);
+}
+
+#[test]
+fn gw_45_routes_count_in_the_byte_bound() {
+    let mut s = snapshot();
+    s.services = vec![http_svc("shop", "store", "10.96.0.7")];
+    s.gateways = vec![parent_gateway(
+        "shop",
+        "web",
+        vec![parent_listener("http", 80, None)],
+    )];
+    // 80 attached routes of ~60 KiB each (~4.8 MiB together, over the 4 MiB view limit).
+    let long_value = "v".repeat(3800);
+    s.routes = (0..80usize)
+        .map(|i| {
+            let mut r = gw_route(
+                "shop",
+                &format!("r{i:02}"),
+                i as i64,
+                1,
+                vec![gateway_parent(None, "web", None, None)],
+                &[],
+                vec![backend(None, "store", 80, None)],
+            );
+            r.rules[0].matches = (0..15)
+                .map(|m| RouteMatch {
+                    path: Some(PathMatch {
+                        kind: "PathPrefix".into(),
+                        value: format!("/p{i}-{m}"),
+                    }),
+                    headers: vec![NameMatch {
+                        kind: "Exact".into(),
+                        name: format!("x-h{m}"),
+                        value: long_value.clone(),
+                    }],
+                    ..RouteMatch::default()
+                })
+                .collect();
+            r
+        })
+        .collect();
+
+    let b = built(&s);
+    assert!(b.json.len() <= (4 << 20), "len {}", b.json.len());
+    assert!(!b.skipped_routes.is_empty());
+    assert!(
+        b.skipped_routes
+            .iter()
+            .all(|name| name.as_str() >= "shop/r60"),
+        "youngest routes skipped: {:?}",
+        b.skipped_routes
+    );
+    assert!(GatewayView::from_json(&b.json).is_ok());
+}
+
+#[test]
+fn gw_45_from_json_refuses() {
+    let base: Value = serde_json::from_str(GOLDEN.trim_end()).unwrap();
+    let bad = |v: Value| {
+        let s = serde_json::to_string(&v).unwrap();
+        assert!(GatewayView::from_json(&s).is_err(), "accepted bad view");
+    };
+
+    // Unknown field at each level.
+    let mut v = base.clone();
+    v["extra"] = json!(1);
+    bad(v);
+
+    let mut v = base.clone();
+    v["listeners"]["80"][0]["extra"] = json!(1);
+    bad(v);
+
+    let mut v = base.clone();
+    v["listeners"]["80"][0]["routes"][0]["extra"] = json!(1);
+    bad(v);
+
+    let mut v = base.clone();
+    v["listeners"]["80"][0]["routes"][0]["rules"][0]["extra"] = json!(1);
+    bad(v);
+
+    let mut v = base.clone();
+    v["services"]["shop/store"]["extra"] = json!(1);
+    bad(v);
+
+    let mut v = base.clone();
+    v["services"]["shop/store"]["endpoints"]["80"][0]["extra"] = json!(1);
+    bad(v);
+
+    // Bad format.
+    let mut v = base.clone();
+    v["format"] = json!(2);
+    bad(v);
+
+    // Bad ports: 0, 65536, 15100.
+    for port in ["0", "65536", "15100"] {
+        let mut v = base.clone();
+        let entry = v["listeners"]["80"].clone();
+        v["listeners"]
+            .as_object_mut()
+            .unwrap()
+            .insert(port.into(), entry);
+        bad(v);
+    }
+
+    // 65 listeners across ports.
+    let mut v = base.clone();
+    let mut ls = Vec::new();
+    for i in 0..65 {
+        ls.push(json!({"hostname": "*", "name": format!("l{i}"), "routes": []}));
+    }
+    v["listeners"] = json!({"80": ls});
+    bad(v);
+
+    // Invalid listener hostnames.
+    for h in ["API.example.com", "a.*.com", &"a".repeat(254)] {
+        let mut v = base.clone();
+        v["listeners"]["80"][0]["hostname"] = json!(h);
+        bad(v);
+    }
+
+    // 17 route hostnames.
+    let mut v = base.clone();
+    v["listeners"]["80"][0]["routes"][0]["hostnames"] = json!(
+        (0..17)
+            .map(|i| format!("h{i}.example.com"))
+            .collect::<Vec<_>>()
+    );
+    bad(v);
+
+    // Backend naming a Service the view does not hold.
+    let mut v = base.clone();
+    v["listeners"]["80"][0]["routes"][0]["rules"][0]["backends"][0]["service"] = json!("shop/none");
+    bad(v);
+
+    // Document over 4 MiB.
+    let huge = format!("{}{}", GOLDEN.trim_end(), " ".repeat((4 << 20) + 1));
+    assert!(GatewayView::from_json(&huge).is_err());
+}
+
+#[test]
+fn gw_45_from_json_refuses_what_build_never_writes() {
+    let base: Value = serde_json::from_str(GOLDEN.trim_end()).unwrap();
+    let bad = |v: Value| {
+        assert!(GatewayView::from_json(&serde_json::to_string(&v).unwrap()).is_err());
+    };
+
+    // Invalid route hostname.
+    let mut v = base.clone();
+    v["listeners"]["80"][0]["routes"][0]["hostnames"] = json!(["Bad.Example.com"]);
+    bad(v);
+
+    // Service holding routes.
+    let mut v = base.clone();
+    v["services"]["shop/store"]["routes"] = json!([]);
+    // Non-empty routes on Service must be rejected.
+    v["services"]["shop/store"]["routes"] = json!([{"name": "shop/store", "rules": []}]);
+    bad(v);
+
+    // Special endpoint (IPv4-mapped loopback and broadcast) and special service ClusterIPs.
+    let mut v = base.clone();
+    v["services"]["shop/store"]["endpoints"]["80"] =
+        json!([{"ip": "::ffff:127.0.0.1", "port": 8080, "ready": true}]);
+    bad(v);
+
+    let mut v = base.clone();
+    v["services"]["shop/store"]["endpoints"]["80"] =
+        json!([{"ip": "255.255.255.255", "port": 8080, "ready": true}]);
+    bad(v);
+
+    for special_ip in [
+        "127.0.0.1",
+        "169.254.169.254",
+        "::1",
+        "::ffff:127.0.0.1",
+        "255.255.255.255",
+    ] {
+        let mut v = base.clone();
+        v["services"]["shop/store"]["ips"] = json!([special_ip]);
+        bad(v);
+    }
+
+    // Invalid listener name or empty route hostnames.
+    for lname in [
+        "",
+        "BadName",
+        "has\nnewline",
+        "*.example.com",
+        &"a".repeat(254),
+    ] {
+        let mut v = base.clone();
+        v["listeners"]["80"][0]["name"] = json!(lname);
+        bad(v);
+    }
+
+    let mut v = base.clone();
+    v["listeners"]["80"][0]["routes"][0]["hostnames"] = json!([]);
+    bad(v);
+
+    // Invalid gateway key.
+    let mut v = base.clone();
+    v["gateway"] = json!("web");
+    bad(v);
+
+    // Builder leaves out listener with invalid hostname/name, ignores invalid route hostname
+    // and 17 hostnames, and filters IPv4-mapped/broadcast special endpoints and service IPs.
+    let mut s = snapshot();
+    let mut svc = http_svc("shop", "store", "10.96.0.7");
+    svc.cluster_ips.push("127.0.0.1".parse().unwrap());
+    svc.cluster_ips.push("169.254.169.254".parse().unwrap());
+    svc.cluster_ips.push("255.255.255.255".parse().unwrap());
+    s.services = vec![svc];
+    s.slices = vec![slice(
+        "shop",
+        "store-x7k2p",
+        "store",
+        1,
+        8080,
+        vec![
+            ep("::ffff:127.0.0.1", true),
+            ep("::ffff:169.254.1.1", true),
+            ep("255.255.255.255", true),
+            ep("10.244.1.17", true),
+        ],
+    )];
+    s.gateways = vec![parent_gateway(
+        "shop",
+        "web",
+        vec![
+            parent_listener("http", 80, None),
+            parent_listener("bad", 80, Some("API.example.com")),
+            parent_listener("BadName", 80, None),
+        ],
+    )];
+    let many: Vec<&str> = (0..17).map(|_| "a.com").collect();
+    let mut r_bad = gw_route(
+        "shop",
+        "bad-host",
+        1,
+        1,
+        vec![gateway_parent(None, "web", None, None)],
+        &["Bad.Host"],
+        vec![backend(None, "store", 80, None)],
+    );
+    let r_many = gw_route(
+        "shop",
+        "many-hosts",
+        2,
+        1,
+        vec![gateway_parent(None, "web", None, None)],
+        &many,
+        vec![backend(None, "store", 80, None)],
+    );
+    let r_ok = gw_route(
+        "shop",
+        "ok",
+        3,
+        1,
+        vec![gateway_parent(None, "web", None, None)],
+        &["ok.example.com"],
+        vec![backend(None, "store", 80, None)],
+    );
+    r_bad.hostnames = vec!["Bad.Host".into()];
+    s.routes = vec![r_bad, r_many, r_ok];
+    let b = built(&s);
+    assert_eq!(b.view.listeners[&80].len(), 1);
+    assert_eq!(b.view.listeners[&80][0].routes.len(), 1);
+    assert_eq!(b.view.listeners[&80][0].routes[0].name, "shop/ok");
+    assert_eq!(b.view.services["shop/store"].endpoints[&80].len(), 1);
+    assert_eq!(b.view.services["shop/store"].ips.len(), 1);
+    assert!(GatewayView::from_json(&b.json).is_ok());
+}
+
+#[test]
+fn gw_45_errors_are_short() {
+    let huge_key = "k".repeat(1 << 20);
+    let text = format!(r#"{{"{huge_key}":1}}"#);
+    let err = GatewayView::from_json(&text).unwrap_err();
+    assert!(err.len() <= 200, "err len {}", err.len());
+}
+
+fn any_gateway_snapshot() -> impl Strategy<Value = Snapshot> {
+    let hosts = prop::sample::select(vec![
+        "api.example.com",
+        "*.example.com",
+        "a.example.com",
+        "other.org",
+    ]);
+    let listeners = prop::collection::vec(
+        (
+            prop::sample::select(vec![80u16, 80, 8080]),
+            prop::option::of(hosts.clone()),
+            prop::sample::select(vec![RouteNamespaces::Same, RouteNamespaces::All]),
+        ),
+        2..=4,
+    );
+    let routes = prop::collection::vec(
+        (
+            prop::sample::select(vec!["shop", "other"]),
+            0i64..4,
+            prop::collection::vec(hosts, 0..3),
+            prop::bool::ANY,
+        ),
+        0..=8,
+    );
+    (listeners, routes).prop_map(|(listeners, routes)| {
+        let mut s = snapshot();
+        s.services = vec![
+            http_svc("shop", "store", "10.96.0.7"),
+            http_svc("other", "own", "10.96.0.9"),
+        ];
+        s.slices = vec![slice(
+            "shop",
+            "store-s",
+            "store",
+            1,
+            8080,
+            vec![ep("10.244.1.17", true), ep("127.0.0.1", true)],
+        )];
+        let ls = listeners
+            .into_iter()
+            .enumerate()
+            .map(|(i, (port, hostname, ns))| ParentListener {
+                name: format!("l{i}"),
+                port,
+                hostname: hostname.map(Into::into),
+                namespaces: ns,
+                http_route: true,
+            })
+            .collect();
+        s.gateways = vec![parent_gateway("shop", "web", ls)];
+        s.routes = routes
+            .into_iter()
+            .enumerate()
+            .map(|(i, (ns, created, hs, cross))| {
+                let target = if cross {
+                    backend(Some("other"), "own", 80, None)
+                } else {
+                    backend(Some("shop"), "store", 80, None)
+                };
+                let hs_refs: Vec<&str> = hs.to_vec();
+                gw_route(
+                    ns,
+                    &format!("r{i}"),
+                    created,
+                    1,
+                    vec![gateway_parent(Some("shop"), "web", None, None)],
+                    &hs_refs,
+                    vec![target],
+                )
+            })
+            .collect();
+        s.grants = Some(vec![route_grant("other", "shop")]);
+        s
+    })
+}
+
+fn reordered_snap(s: &Snapshot, seed: u64) -> Snapshot {
+    Snapshot {
+        services: shuffle(&s.services, seed ^ 1),
+        slices: shuffle(&s.slices, seed ^ 2),
+        routes: shuffle(&s.routes, seed ^ 3),
+        gateways: s
+            .gateways
+            .iter()
+            .map(|g| ParentGateway {
+                listeners: shuffle(&g.listeners, seed ^ 4),
+                ..g.clone()
+            })
+            .collect(),
+        ..s.clone()
+    }
+}
+
+proptest! {
+    #[test]
+    fn gw_44_any_order_gives_the_same_bytes(s in any_gateway_snapshot(), seed in any::<u64>()) {
+        let a = built(&s);
+        let b = built(&reordered_snap(&s, seed));
+        prop_assert_eq!(a.json, b.json);
+        prop_assert_eq!(a.etag, b.etag);
+    }
+
+    #[test]
+    fn gw_45_from_json_reads_every_built_view_back(s in any_gateway_snapshot()) {
+        let b = built(&s);
+        let parsed = GatewayView::from_json(&b.json);
+        prop_assert!(parsed.is_ok());
+        prop_assert_eq!(parsed.unwrap().to_json(), b.json);
+    }
+}

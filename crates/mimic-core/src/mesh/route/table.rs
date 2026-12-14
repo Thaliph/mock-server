@@ -3,7 +3,7 @@
 
 use std::cmp::Reverse;
 
-use super::{MatchView, RouteView};
+use super::{MatchView, RouteView, RuleView};
 
 /// What a match looks at. The path and the query come from [`split_target`].
 #[derive(Debug, Default, Clone, Copy)]
@@ -63,14 +63,26 @@ pub struct Table {
 impl Table {
     /// The routes of one Service port: those whose `ports` is absent or holds `port`.
     pub fn new(routes: &[RouteView], port: u16) -> Self {
+        Self::build(
+            routes
+                .iter()
+                .enumerate()
+                .filter(|(_, view)| view.ports.as_ref().is_none_or(|p| p.contains(&port)))
+                .map(|(route, view)| (route, view.rules.as_slice())),
+        )
+    }
+
+    /// Every route applies (no port filter). The route index is the position in the iterator.
+    pub fn from_rules<'a>(routes: impl IntoIterator<Item = &'a [RuleView]>) -> Table {
+        Self::build(routes.into_iter().enumerate())
+    }
+
+    fn build<'a>(routes: impl IntoIterator<Item = (usize, &'a [RuleView])>) -> Self {
         let mut keyed = vec![];
         let mut routed = false;
-        for (route, view) in routes.iter().enumerate() {
-            if view.ports.as_ref().is_some_and(|p| !p.contains(&port)) {
-                continue;
-            }
+        for (route, rules) in routes {
             routed = true;
-            for (rule, r) in view.rules.iter().enumerate() {
+            for (rule, r) in rules.iter().enumerate() {
                 for (index, m) in r.matches.iter().enumerate() {
                     let entry = entry(route, rule, m);
                     let (exact, len) = match &m.path {
@@ -100,6 +112,18 @@ impl Table {
         }
     }
 
+    /// As [`Table::select`], among the routes `r` with `keep(r)`.
+    pub fn select_where(
+        &self,
+        req: &RequestParts,
+        keep: impl Fn(usize) -> bool,
+    ) -> Option<(usize, usize)> {
+        self.entries
+            .iter()
+            .find(|e| keep(e.route) && e.holds(req))
+            .map(|e| (e.route, e.rule))
+    }
+
     /// No route applies to the port: the Service is balanced, not routed.
     pub fn is_empty(&self) -> bool {
         !self.routed
@@ -107,10 +131,7 @@ impl Table {
 
     /// `(route, rule)` indexes in the `routes` given to [`Table::new`] of the winning match.
     pub fn select(&self, req: &RequestParts) -> Option<(usize, usize)> {
-        self.entries
-            .iter()
-            .find(|e| e.holds(req))
-            .map(|e| (e.route, e.rule))
+        self.select_where(req, |_| true)
     }
 }
 

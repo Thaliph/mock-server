@@ -15,7 +15,8 @@ use std::time::Duration;
 
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, Patch, PatchParams};
 use mimic_core::condition::bounded;
-use mimic_core::mesh::input::{ParentRef, Route, Snapshot};
+use mimic_core::gateway::attach::plan_parents;
+use mimic_core::mesh::input::{Route, Snapshot};
 use mimic_core::mesh::policy::{Condition, ConfigStatus, statuses};
 use mimic_core::mesh::route::{Compiled, compile};
 use serde_json::{Value, json};
@@ -162,8 +163,8 @@ pub async fn run(hub: Arc<Hub>, sink: Arc<dyn StatusSink>) {
     }
 }
 
-/// The controller of the entries of `status.parents[]` that are mimic's.
-pub const MIMIC_CONTROLLER: &str = "mimic.platform.io/mesh";
+/// The controller of the entries of `status.parents[]` of Service parents.
+pub use mimic_core::mesh::route::CONTROLLER_NAME as MIMIC_CONTROLLER;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PatchError {
@@ -214,20 +215,9 @@ impl RouteSink for KubeRouteSink {
 
 /// A route's patch that failed is tried again after this long.
 const ROUTE_RETRY: Duration = Duration::from_secs(30);
-/// `status.parents` holds at most this many entries in the CRD.
-const MAX_PARENTS: usize = 32;
 
 /// What to do with the status of one route.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Plan {
-    /// The cluster holds mimic's entries already (up to `lastTransitionTime` of unchanged
-    /// conditions).
-    Keep,
-    /// The whole `status.parents` to write.
-    Write(Vec<Value>),
-    /// The list would exceed the 32 entries of the CRD.
-    TooMany,
-}
+pub use mimic_core::gateway::attach::RoutePlan as Plan;
 
 /// What the writer remembers between two passes.
 #[derive(Default)]
@@ -259,7 +249,9 @@ pub fn route_body(resource_version: &str, parents: &[Value]) -> Value {
 }
 
 /// A condition of mimic's entry; `previous` is the cluster's condition of the same type, whose
-/// `lastTransitionTime` stays while the `status` does not change.
+/// `lastTransitionTime` stays while the `status` does not change. `plan_parents` writes the
+/// entries; the RTE-14 tests read one condition through this.
+#[cfg(test)]
 pub fn route_condition(
     kind: &str,
     c: &Condition,
@@ -270,65 +262,15 @@ pub fn route_condition(
     c.to_json(kind, generation, previous, now)
 }
 
-/// `parent` as the route writes it, which is how its entry is told from another.
-fn parent_ref(p: &ParentRef) -> Value {
-    let mut value = json!({"group": p.group, "kind": p.kind, "name": p.name});
-    if let Some(namespace) = &p.namespace {
-        value["namespace"] = json!(namespace);
-    }
-    if let Some(section) = &p.section_name {
-        value["sectionName"] = json!(section);
-    }
-    if let Some(port) = p.port {
-        value["port"] = json!(port);
-    }
-    value
-}
-
-fn is_mimic(entry: &Value) -> bool {
-    entry["controllerName"] == MIMIC_CONTROLLER
-}
-
-/// Decides what to write for `route`, given the `status.parents` the cluster holds. The entries of
-/// other controllers are kept as they are and in their order, mimic's follow in `parentRefs`
-/// order; `now` (RFC 3339, seconds) is the time of the conditions that change.
+/// Decides what to write for `route`, given the `status.parents` the cluster holds: the entries
+/// of its Service parents (`gateway::attach::plan_parents`).
 pub fn plan_route(route: &Route, compiled: &Compiled, observed: &[Value], now: &str) -> Plan {
-    let ours: Vec<Value> = compiled
+    let entries: Vec<_> = compiled
         .parents
         .iter()
-        .map(|status| {
-            let parent_ref = parent_ref(&route.parents[status.index]);
-            let before = observed
-                .iter()
-                .find(|e| is_mimic(e) && e["parentRef"] == parent_ref);
-            let previous = |kind: &str| {
-                before
-                    .and_then(|e| e["conditions"].as_array())
-                    .and_then(|list| list.iter().find(|c| c["type"] == kind))
-            };
-            json!({
-                "parentRef": parent_ref,
-                "controllerName": MIMIC_CONTROLLER,
-                "conditions": [
-                    route_condition("Accepted", &status.accepted, route.generation,
-                        previous("Accepted"), now),
-                    route_condition("ResolvedRefs", &status.resolved_refs, route.generation,
-                        previous("ResolvedRefs"), now),
-                ],
-            })
-        })
+        .map(|p| (MIMIC_CONTROLLER, p))
         .collect();
-    let held: Vec<&Value> = observed.iter().filter(|e| is_mimic(e)).collect();
-    if held.len() == ours.len() && held.iter().zip(&ours).all(|(a, b)| *a == b) {
-        return Plan::Keep;
-    }
-    let mut list: Vec<Value> = observed.iter().filter(|e| !is_mimic(e)).cloned().collect();
-    list.extend(ours);
-    if list.len() > MAX_PARENTS {
-        Plan::TooMany
-    } else {
-        Plan::Write(list)
-    }
+    plan_parents(route, &entries, observed, now)
 }
 
 /// One pass over the published snapshot: one patch at a time, for each route whose entries differ

@@ -5,7 +5,7 @@ use proptest::prelude::*;
 
 use super::accept::gateway;
 use super::objects::{name, objects};
-use super::testkit::any_gateway;
+use super::testkit::{any_gateway, shuffle};
 use super::{ADMIN_PORT, MAX_LISTENERS};
 
 /// A DNS-1035 label of at most 63 characters, written here and not taken from the
@@ -18,19 +18,6 @@ fn dns_1035(s: &str) -> bool {
         && (b[b.len() - 1].is_ascii_lowercase() || b[b.len() - 1].is_ascii_digit())
         && b.iter()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
-}
-
-/// Deterministic shuffle: sorts by a mixed key, so every seed is one permutation.
-fn shuffle<T: Clone>(items: &[T], seed: u64) -> Vec<T> {
-    let mix = |i: usize| {
-        let mut x = seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        x ^= x >> 31;
-        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        x ^ (x >> 29)
-    };
-    let mut keyed: Vec<(u64, usize)> = (0..items.len()).map(|i| (mix(i), i)).collect();
-    keyed.sort();
-    keyed.into_iter().map(|(_, i)| items[i].clone()).collect()
 }
 
 fn label() -> impl Strategy<Value = String> {

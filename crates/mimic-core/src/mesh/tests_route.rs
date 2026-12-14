@@ -42,6 +42,7 @@ fn route(ns: &str, name: &str, parents: Vec<ParentRef>, rules: Vec<RouteRule>) -
         generation: 3,
         created: 100,
         parents,
+        hostnames: vec![],
         rules,
         unknown_fields: vec![],
         oversize: false,
@@ -460,10 +461,21 @@ fn rte_04_retry_is_ignored_and_said() {
 
 #[test]
 fn rte_04_hostnames_change_nothing() {
-    // The input has no `hostnames` field at all: two routes that differ only there convert equal.
-    let a = plain(&simple(vec![rule(vec![])]));
-    let b = plain(&simple(vec![rule(vec![])]));
-    assert_eq!(a, b);
+    // `hostnames` only reaches the gateway (#457): the compiled route and the mesh view of two
+    // routes that differ only there are equal.
+    let a = simple(vec![rule(vec![backend(None, "cart-v1", 80, None)])]);
+    let mut b = a.clone();
+    b.hostnames = vec!["cart.example.com".into(), "*.example.com".into()];
+    assert_eq!(plain(&a), plain(&b));
+    let view = |r: &Route| {
+        let mut s = snapshot();
+        s.services = cluster();
+        s.routes = vec![r.clone()];
+        view_of(&s, "shop", "cart").json
+    };
+    let (va, vb) = (view(&a), view(&b));
+    assert!(va.contains("\"name\":\"shop/r\""), "{va}");
+    assert_eq!(va, vb);
 }
 
 #[test]

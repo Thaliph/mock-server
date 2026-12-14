@@ -152,6 +152,37 @@ fn rte_13_an_httproute_converts_to_the_input_route() {
     assert_eq!(rule.request_timeout.as_deref(), Some("5s"));
     assert_eq!(rule.backend_request_timeout.as_deref(), Some("2s"));
     assert!(rule.has_retry);
+    assert_eq!(r.hostnames, ["cart.example.com"]);
+}
+
+#[test]
+fn rte_13_hostnames_convert_as_written() {
+    let with = |hostnames: Option<serde_json::Value>| {
+        let mut o = object();
+        match hostnames {
+            Some(h) => o["spec"]["hostnames"] = h,
+            None => {
+                o["spec"].as_object_mut().unwrap().remove("hostnames");
+            }
+        }
+        convert::route(&dynamic(o)).unwrap().1
+    };
+    assert!(with(None).hostnames.is_empty());
+    assert_eq!(
+        with(Some(json!(["a.com", "*.b.com", "a.com"]))).hostnames,
+        ["a.com", "*.b.com", "a.com"]
+    );
+    // An item that is not a string keeps its place as `""`, which matches no listener.
+    assert_eq!(
+        with(Some(json!(["a.com", 7, null]))).hostnames,
+        ["a.com", "", ""]
+    );
+    assert!(with(Some(json!("a.com"))).hostnames.is_empty());
+    // A `spec` over 64 KiB converts no hostname.
+    let mut o = object();
+    o["spec"]["rules"][0]["matches"][0]["headers"][0]["value"] = json!("v".repeat(70 * 1024));
+    let r = convert::route(&dynamic(o)).unwrap().1;
+    assert!(r.oversize && r.hostnames.is_empty(), "{:?}", r.hostnames);
 }
 
 #[test]
@@ -223,6 +254,7 @@ pub(crate) fn cart_route(name: &str, created: i64) -> Route {
         uid: format!("uid-{name}"),
         generation: 1,
         created,
+        hostnames: vec![],
         parents: vec![ParentRef {
             group: String::new(),
             kind: "Service".into(),

@@ -1,20 +1,32 @@
 //! The mimic Gateway, pure part (spec §7.10; design `docs/design/mimic-mesh.md` §5, §15): the
 //! plain input structs the controller fills from a `Gateway` and its `GatewayClass`, their
-//! acceptance, the generated objects and the status.
+//! acceptance, the generated objects and the status; from #457 the hostnames, the attachment
+//! of the `HTTPRoute`s, the gateway view, its selection tables and the edge checks.
 
 use std::collections::BTreeSet;
 
 use serde_json::Value;
 
 pub mod accept;
+pub mod attach;
+pub mod edge;
+pub mod host;
 pub mod input;
 pub mod objects;
 pub mod status;
+pub mod table;
+pub mod view;
 
 #[cfg(test)]
 mod testkit;
 #[cfg(test)]
 mod tests_accept;
+#[cfg(test)]
+mod tests_attach;
+#[cfg(test)]
+mod tests_edge;
+#[cfg(test)]
+mod tests_host;
 #[cfg(test)]
 mod tests_names;
 #[cfg(test)]
@@ -23,6 +35,10 @@ mod tests_objects;
 mod tests_prop;
 #[cfg(test)]
 mod tests_status;
+#[cfg(test)]
+mod tests_table;
+#[cfg(test)]
+mod tests_view;
 
 /// The `controllerName` of the mimic GatewayClasses.
 pub const CONTROLLER_NAME: &str = "mimic.platform.io/gateway-controller";
