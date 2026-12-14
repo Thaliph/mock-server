@@ -198,3 +198,82 @@ async fn gw_50_attached_routes_status_write_does_not_republish_hub() {
     assert_eq!(rig.hubs[0].published().epoch, epoch);
     assert!(rig.api.whats().is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn gw_51_missing_ca_gates_objects_then_ca_load_and_rotation_roll_deployment() {
+    let rig = Rig::without_ca(1, &settings(&["shop"]));
+    rig.api.put(
+        "GatewayClass",
+        class_object("mimic", mimic_core::gateway::CONTROLLER_NAME),
+    );
+    rig.api
+        .put("Gateway", gateway_object("shop", "web", "mimic", "HTTP"));
+    tokio::spawn(rig.replicas[0].clone().run());
+    tokio::task::yield_now().await;
+
+    rig.read(0);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Without CA: zero objects applied, zero errors/backoff, Gateway Accepted=True Programmed=False.
+    assert!(
+        !rig.api
+            .whats()
+            .iter()
+            .any(|w| w.starts_with("apply ") || w.starts_with("get ")),
+        "no objects before CA loads: {:?}",
+        rig.api.whats()
+    );
+    let gw = rig.api.get("Gateway", "shop", "web").unwrap();
+    let conds = gw["status"]["conditions"].as_array().unwrap();
+    assert_eq!(
+        conds.iter().find(|c| c["type"] == "Accepted").unwrap()["status"],
+        "True"
+    );
+    assert_eq!(
+        conds.iter().find(|c| c["type"] == "Programmed").unwrap()["status"],
+        "False"
+    );
+
+    // Loading CA immediately wakes Reconciler and applies objects.
+    let ca_one = "-----BEGIN CERTIFICATE-----\nCA-ONE\n-----END CERTIFICATE-----\n";
+    rig.certs[0].set_ca_pem(ca_one.as_bytes());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let dep1 = rig
+        .api
+        .get("Deployment", "shop", "web-mimic")
+        .expect("Deployment applied");
+    let ca_val = |d: &Value| {
+        d["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "MIMIC_CONTROLLER_CA")
+            .unwrap()["value"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(ca_val(&dep1), ca_one);
+
+    // Setting the identical CA again does not re-apply Deployment.
+    rig.read(0);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    rig.api.clear();
+    rig.certs[0].set_ca_pem(ca_one.as_bytes());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !rig.api
+            .whats()
+            .iter()
+            .any(|w| w.starts_with("apply Deployment")),
+        "identical CA must not re-apply: {:?}",
+        rig.api.whats()
+    );
+
+    // Rotating CA wakes Reconciler and rolls Deployment with the new CA PEM.
+    let ca_two = "-----BEGIN CERTIFICATE-----\nCA-TWO\n-----END CERTIFICATE-----\n";
+    rig.certs[0].set_ca_pem(ca_two.as_bytes());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let dep2 = rig.api.get("Deployment", "shop", "web-mimic").unwrap();
+    assert_eq!(ca_val(&dep2), ca_two);
+}

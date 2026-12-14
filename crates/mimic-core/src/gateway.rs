@@ -115,4 +115,6 @@ pub struct Settings {
     pub resources: Value,
     /// `MIMIC_GATEWAY_MAX_CONNECTIONS`: the `MIMIC_MAX_CONNECTIONS` of the gateway pods.
     pub max_connections: u32,
+    /// Controller sidecar API base URL (`MIMIC_CONTROLLER_URL`).
+    pub controller_url: String,
 }
