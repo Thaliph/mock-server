@@ -11,11 +11,13 @@ use std::time::Duration;
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::Service;
 use mimic_core::gateway::accept::Acceptance;
+use mimic_core::gateway::attach::ListenerRoutes;
 use mimic_core::gateway::input::{
     DeploymentState, Gateway, GatewayClass, ObjectKind, Observed, ServiceState,
 };
 use mimic_core::gateway::status::Plan;
 use mimic_core::gateway::{Settings, accept, managed_for, objects, status};
+use mimic_core::mesh::input::ParentGateway;
 use serde_json::Value;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -25,7 +27,7 @@ use super::convert::{self, GatewayEntry, Seen};
 use super::metrics::{GatewayMetrics, GatewayState, Outcome};
 use crate::mesh::convert::Key;
 use crate::mesh::table::Table;
-use crate::mesh::{Event, Hub};
+use crate::mesh::{Event, Hub, Published};
 
 /// The first retry after a failure; it doubles up to [`BACKOFF_MAX`] (GW-14).
 const BACKOFF_FIRST: Duration = Duration::from_secs(1);
@@ -265,6 +267,9 @@ impl Reconciler {
         }
         if changed {
             self.changed(tables);
+            if !present {
+                self.hub.gateway_crd(false);
+            }
         }
     }
 
@@ -339,10 +344,11 @@ impl Reconciler {
             }
             state.failing.remove(key);
         }
-        let mut states = BTreeMap::new();
+        // Feed all full mimic Gateways in listed namespaces into Hub before backoff skips, so a
+        // status backoff never drops a Gateway's routes from Hub (GW-48).
+        let mut parent_gateways: Vec<ParentGateway> = Vec::new();
+        let mut targets = Vec::new();
         for (key, entry) in &picture.gateways {
-            // A stub (another class, a namespace not listed, or a class that became a mimic one
-            // before the relist) gets nothing.
             let Some(gw) = entry.full() else {
                 continue;
             };
@@ -352,13 +358,28 @@ impl Reconciler {
             if !self.settings.namespaces.contains(&gw.namespace) {
                 continue;
             }
+            let acceptance = accept::gateway(gw, class, &self.settings);
+            parent_gateways.push(convert::parent_gateway(gw, &acceptance));
+            targets.push((key, gw, acceptance));
+        }
+        self.hub.set_gateways(parent_gateways);
+        let published = self.hub.published();
+
+        let mut states = BTreeMap::new();
+        for (key, gw, mut acceptance) in targets {
             if !state.due(key, at) {
                 if let Some(kept) = state.states.get(key) {
                     states.insert(key.clone(), *kept);
                 }
                 continue;
             }
-            let acceptance = accept::gateway(gw, class, &self.settings);
+            let gw_name = format!("{}/{}", gw.namespace, gw.name);
+            let routes = published.attached.gateways.get(&gw_name);
+            for l in &mut acceptance.listeners {
+                l.attached_routes = routes
+                    .and_then(|m| m.get(&l.name))
+                    .map_or(0, ListenerRoutes::attached_routes);
+            }
             let (result, kept) = self
                 .gateway(&mut state, &picture, gw, &acceptance, now, at)
                 .await;
@@ -690,26 +711,54 @@ impl Reconciler {
         }
     }
 
-    /// A pass after each change of a table or of the presence, and when a retry or the resync
-    /// is due.
+    /// A pass after each change of a table, `attachedRoutes` in `Hub`, or when a retry or the
+    /// resync is due.
     pub async fn run(self: Arc<Self>) {
         let mut changes = self.changes.subscribe();
+        let mut attached = self.hub.subscribe();
         loop {
             changes.borrow_and_update();
+            let last_counts = attached_counts(&attached.borrow_and_update());
             let due = self.pass(&crate::mesh::status::clock()).await;
-            tokio::select! {
-                changed = changes.changed() => {
-                    if changed.is_err() {
-                        return;
+            loop {
+                tokio::select! {
+                    changed = changes.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        break;
                     }
+                    changed = attached.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        if attached_counts(&attached.borrow_and_update()) != last_counts {
+                            break;
+                        }
+                    }
+                    () = async {
+                        match due {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => break,
                 }
-                () = async {
-                    match due {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending().await,
-                    }
-                } => {}
             }
         }
     }
+}
+
+fn attached_counts(published: &Published) -> BTreeMap<String, BTreeMap<String, u32>> {
+    published
+        .attached
+        .gateways
+        .iter()
+        .map(|(gw, listeners)| {
+            let counts = listeners
+                .iter()
+                .map(|(name, routes)| (name.clone(), routes.attached_routes()))
+                .collect();
+            (gw.clone(), counts)
+        })
+        .collect()
 }

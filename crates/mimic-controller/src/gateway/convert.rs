@@ -7,6 +7,7 @@ use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::Service;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::api::DynamicObject;
+use mimic_core::gateway::accept::Acceptance;
 use mimic_core::gateway::input::{
     DeploymentState, Gateway, GatewayClass, Infrastructure, Ingress, Listener, ObservedStatus,
     RouteKind, ServiceState,
@@ -14,7 +15,7 @@ use mimic_core::gateway::input::{
 use mimic_core::gateway::{
     CONTROLLER_NAME, GATEWAY_LABEL, MANAGED_BY, MANAGER, REPLICAS_ANNOTATION,
 };
-use mimic_core::mesh::input::GATEWAY_GROUP;
+use mimic_core::mesh::input::{GATEWAY_GROUP, ParentGateway, ParentListener, RouteNamespaces};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -100,6 +101,42 @@ pub fn entry(
         class,
     };
     Some((key, GatewayEntry::Stub(stub)))
+}
+
+/// Converts a mimic-served `Gateway` and its [`Acceptance`] into a [`ParentGateway`] for `Hub`
+/// (GW-48). Refused Gateways keep their key with `accepted: false` and empty `listeners`; status
+/// fields (`observed`, `attachedRoutes`) are excluded so status writes never change the result.
+pub fn parent_gateway(gw: &Gateway, acceptance: &Acceptance) -> ParentGateway {
+    let listeners = if acceptance.is_accepted() {
+        gw.listeners
+            .iter()
+            .zip(&acceptance.listeners)
+            .filter(|(_, la)| la.accepted.ok)
+            .map(|(l, la)| ParentListener {
+                name: l.name.clone(),
+                port: l.port,
+                hostname: l.hostname.clone(),
+                namespaces: match l.allowed_from.as_deref() {
+                    Some("All") => RouteNamespaces::All,
+                    _ => RouteNamespaces::Same,
+                },
+                http_route: la
+                    .supported_kinds
+                    .iter()
+                    .any(|k| k.group == GATEWAY_GROUP && k.kind == "HTTPRoute"),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    ParentGateway {
+        namespace: gw.namespace.clone(),
+        name: gw.name.clone(),
+        uid: gw.uid.clone(),
+        generation: gw.generation,
+        accepted: acceptance.is_accepted(),
+        listeners,
+    }
 }
 
 /// A Gateway converted in full; `None` without a namespace or a name.

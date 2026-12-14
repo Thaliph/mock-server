@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use mimic_core::Mode;
 use mimic_core::discovery::egress::matches_etag;
 use mimic_core::gateway::attach::{Attached, attach};
+use mimic_core::gateway::view as gateway_view;
 use mimic_core::mesh::input::{
     Config, EndpointSlice, ParentGateway, ReferenceGrant, Route, Service, Snapshot, TargetKind,
 };
@@ -73,6 +74,10 @@ struct Tables {
     /// The `Gateway` CRD is installed: `None` until the first look, and always with the gateway
     /// off (§7.10).
     gateway_crd: Option<bool>,
+    /// The Gateways of mimic classes in the listed namespaces, sorted by `(namespace, name)`.
+    gateways: Vec<ParentGateway>,
+    /// `gateway::Reconciler` listed Gateways at least once (cleared when CRD disappears).
+    gateways_synced: bool,
 }
 
 impl Tables {
@@ -151,7 +156,18 @@ pub enum Answer {
     NotFound,
 }
 
-type CacheKey = (String, Mode, Option<(String, i64)>);
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum CacheKey {
+    Mesh {
+        namespace: String,
+        mode: Mode,
+        own: Option<(String, i64)>,
+    },
+    Gateway {
+        namespace: String,
+        name: String,
+    },
+}
 
 struct Slot {
     epoch: u64,
@@ -426,10 +442,22 @@ impl Hub {
         }
     }
 
-    /// The `Gateway` CRD is installed or not (§7.10). No view depends on it: nothing is built.
+    /// The `Gateway` CRD is installed or not (§7.10). Clearing a missing CRD empties `gateways`.
     pub fn gateway_crd(&self, present: bool) {
-        let mut tables = lock(&self.tables);
-        self.presence(&mut tables, |t| t.gateway_crd = Some(present));
+        let changed = {
+            let mut tables = lock(&self.tables);
+            self.presence(&mut tables, |t| t.gateway_crd = Some(present));
+            if !present && (!tables.gateways.is_empty() || tables.gateways_synced) {
+                tables.gateways.clear();
+                tables.gateways_synced = false;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.dirty();
+        }
     }
 
     /// Applies a change of presence of a Gateway API kind: `mimic_mesh_gateway_api_present` is 1
@@ -472,7 +500,7 @@ impl Hub {
     /// Takes the snapshot of what the watches hold now and publishes it: the held requests
     /// look at their view again.
     pub fn publish_now(&self) {
-        let (snapshot, synced, gateway_crd) = {
+        let (snapshot, synced, gateways_synced, gateway_crd) = {
             let t = lock(&self.tables);
             let grants = (!t.grants_absent).then(|| t.grants.items.values().cloned().collect());
             let objects = &self.metrics.objects;
@@ -495,9 +523,9 @@ impl Hub {
                 grants,
                 routes: t.routes.items.values().cloned().collect(),
                 deployments: t.deployments.items.keys().cloned().collect(),
-                gateways: Vec::new(),
+                gateways: t.gateways.clone(),
             };
-            (snapshot, t.synced(), t.gateway_crd)
+            (snapshot, t.synced(), t.gateways_synced, t.gateway_crd)
         };
         let attached = Arc::new(attach(&snapshot));
         self.count_routes(&snapshot);
@@ -523,7 +551,7 @@ impl Hub {
             *current = Arc::new(Published {
                 epoch: current.epoch + 1,
                 synced,
-                gateways_synced: false,
+                gateways_synced,
                 gateway_crd,
                 snapshot,
                 attached,
@@ -532,26 +560,66 @@ impl Hub {
         });
     }
 
-    pub fn set_gateways(&self, _gateways: Vec<ParentGateway>) {}
+    /// Replaces the published Gateway list from `gateway::Reconciler`, marking `dirty` only when
+    /// the sorted list or sync state changed (prevents status-write feedback loops, GW-48).
+    pub fn set_gateways(&self, mut gateways: Vec<ParentGateway>) {
+        gateways.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
+        let changed = {
+            let mut tables = lock(&self.tables);
+            if tables.gateways_synced && tables.gateways == gateways {
+                false
+            } else {
+                tables.gateways = gateways;
+                tables.gateways_synced = true;
+                true
+            }
+        };
+        if changed {
+            self.dirty();
+        }
+    }
 
     pub async fn gateway_view(
         &self,
-        _published: &Published,
-        _namespace: &str,
-        _name: &str,
+        published: &Published,
+        namespace: &str,
+        name: &str,
     ) -> Option<Arc<Entry>> {
-        None
+        let key = CacheKey::Gateway {
+            namespace: namespace.to_string(),
+            name: name.to_string(),
+        };
+        self.view_or_build(
+            key,
+            published.epoch,
+            || self.build_gateway_entry(published, namespace, name),
+            |entry| {
+                tracing::info!(
+                    namespace,
+                    gateway = name,
+                    etag = %entry.etag,
+                    "gateway view changed"
+                );
+            },
+        )
+        .await
     }
 
     pub async fn answer_gateway(
         &self,
-        _namespace: &str,
-        _pod: &str,
-        _gateway: &str,
-        _held: &[&str],
-        _on_hold: &(dyn Fn() + Send + Sync),
+        namespace: &str,
+        pod: &str,
+        gateway: &str,
+        held: &[&str],
+        on_hold: &(dyn Fn() + Send + Sync),
     ) -> Answer {
-        Answer::NotReady
+        self.answer_with(namespace, pod, held, on_hold, |published| async move {
+            check_gateway(&published, namespace, gateway)?;
+            self.gateway_view(&published, namespace, gateway)
+                .await
+                .ok_or(Answer::NotFound)
+        })
+        .await
     }
 
     /// `mimic_mesh_routes`: the routes with a Service parent, programmed or not.
@@ -622,9 +690,37 @@ impl Hub {
             .own
             .get(&(namespace.to_string(), deployment.to_string()))
             .cloned();
-        let key = (namespace.to_string(), mode, own);
-        if let Some(entry) = self.cached(&key, published.epoch) {
-            return entry;
+        let key = CacheKey::Mesh {
+            namespace: namespace.to_string(),
+            mode,
+            own,
+        };
+        self.view_or_build(
+            key,
+            published.epoch,
+            || Some(self.build_entry(published, namespace, deployment, mode)),
+            |entry| {
+                tracing::info!(
+                    namespace,
+                    mode = mode.as_str(),
+                    etag = %entry.etag,
+                    "mesh view changed"
+                );
+            },
+        )
+        .await
+        .expect("mesh view always builds")
+    }
+
+    async fn view_or_build(
+        &self,
+        key: CacheKey,
+        epoch: u64,
+        build: impl FnOnce() -> Option<Arc<Entry>>,
+        on_change: impl FnOnce(&Entry),
+    ) -> Option<Arc<Entry>> {
+        if let Some(entry) = self.cached(&key, epoch) {
+            return Some(entry);
         }
         let gate_lock = self.gate_of(&key);
         let gate = Gate {
@@ -635,25 +731,29 @@ impl Hub {
         // Waits without blocking a worker; the gate leaves the map when this ends, also on a panic.
         let _building = gate.lock.lock().await;
         // Another request may have built it while this one waited.
-        if let Some(entry) = self.cached(&key, published.epoch) {
-            return entry;
+        if let Some(entry) = self.cached(&key, epoch) {
+            return Some(entry);
         }
-        let entry = self.build_entry(published, namespace, deployment, mode);
+        let Some(entry) = build() else {
+            let mut cache = lock(&self.cache);
+            if let Some(old) = cache.slots.remove(&key) {
+                cache.bytes = cache.bytes.saturating_sub(old.entry.cost());
+                self.metrics
+                    .cache_bytes
+                    .set(i64::try_from(cache.bytes).unwrap_or(i64::MAX));
+            }
+            return None;
+        };
         let changed = {
             let mut cache = lock(&self.cache);
             cache.tick += 1;
             let tick = cache.tick;
-            self.admit(&mut cache, key, published.epoch, tick, &entry)
+            self.admit(&mut cache, key, epoch, tick, &entry)
         };
         if changed {
-            tracing::info!(
-                namespace,
-                mode = mode.as_str(),
-                etag = %entry.etag,
-                "mesh view changed"
-            );
+            on_change(&entry);
         }
-        entry
+        Some(entry)
     }
 
     fn gate_of(&self, key: &CacheKey) -> Arc<tokio::sync::Mutex<()>> {
@@ -688,32 +788,74 @@ impl Hub {
             mode,
             &self.config.limits,
         );
+        self.record_built(
+            started,
+            built.truncated as u64,
+            built.etag,
+            built.json,
+            || {
+                tracing::warn!(
+                    namespace,
+                    deployment,
+                    left_out = built.truncated,
+                    skipped = built.skipped.join(","),
+                    routes = built.skipped_routes.join(","),
+                    "mesh view truncated"
+                );
+            },
+        )
+    }
+
+    fn build_gateway_entry(
+        &self,
+        published: &Published,
+        namespace: &str,
+        name: &str,
+    ) -> Option<Arc<Entry>> {
+        let started = Instant::now();
+        let gateway_id = format!("{namespace}/{name}");
+        let built = gateway_view::build(&published.snapshot, &published.attached, &gateway_id)?;
+        Some(self.record_built(
+            started,
+            built.truncated as u64,
+            built.etag,
+            built.json,
+            || {
+                tracing::warn!(
+                    namespace,
+                    gateway = name,
+                    left_out = built.truncated,
+                    skipped = built.skipped.join(","),
+                    routes = built.skipped_routes.join(","),
+                    "gateway view truncated"
+                );
+            },
+        ))
+    }
+
+    fn record_built(
+        &self,
+        started: Instant,
+        truncated: u64,
+        etag: String,
+        json: String,
+        warn_truncated: impl FnOnce(),
+    ) -> Arc<Entry> {
         self.metrics
             .build_duration
             .observe(started.elapsed().as_secs_f64());
-        let result = if built.truncated > 0 {
-            "truncated"
-        } else {
-            "ok"
-        };
+        let result = if truncated > 0 { "truncated" } else { "ok" };
         self.metrics
             .builds
             .get_or_create(&label("result", result))
             .inc();
-        if built.truncated > 0 {
-            self.metrics.truncated.inc_by(built.truncated as u64);
-            tracing::warn!(
-                namespace,
-                deployment,
-                left_out = built.truncated,
-                skipped = built.skipped.join(","),
-                routes = built.skipped_routes.join(","),
-                "mesh view truncated"
-            );
+        if truncated > 0 {
+            self.metrics.truncated.inc_by(truncated);
+            warn_truncated();
         }
         Arc::new(Entry {
-            etag: built.etag,
-            json: built.json,
+            etag,
+            json,
             gzip: OnceLock::new(),
             charged: Default::default(),
         })
@@ -842,16 +984,33 @@ impl Hub {
         held: &[&str],
         on_hold: &(dyn Fn() + Send + Sync),
     ) -> Answer {
+        self.answer_with(namespace, pod, held, on_hold, |published| async move {
+            if published.epoch == 0 || !published.synced {
+                return Err(Answer::NotReady);
+            }
+            Ok(self.view(&published, namespace, deployment, mode()).await)
+        })
+        .await
+    }
+
+    async fn answer_with<F, Fut>(
+        &self,
+        namespace: &str,
+        pod: &str,
+        held: &[&str],
+        on_hold: &(dyn Fn() + Send + Sync),
+        resolve: F,
+    ) -> Answer
+    where
+        F: Fn(Arc<Published>) -> Fut,
+        Fut: std::future::Future<Output = Result<Arc<Entry>, Answer>>,
+    {
         let mut changes = self.published.subscribe();
         // The snapshot is not kept while the request waits: a view is all it needs.
-        let first = {
-            let published = latest(&mut changes);
-            if published.epoch == 0 || !published.synced {
-                return Answer::NotReady;
-            }
-            self.view(&published, namespace, deployment, mode()).await
+        let mut entry = match resolve(latest(&mut changes)).await {
+            Ok(entry) => entry,
+            Err(answer) => return answer,
         };
-        let mut entry = first;
         let current = |entry: &Entry| held.iter().any(|h| matches_etag(h, &entry.etag));
         if !current(&entry) {
             self.note_view(namespace, pod);
@@ -885,8 +1044,10 @@ impl Hub {
             if !woken {
                 return Answer::NotModified(held_etag);
             }
-            let published = latest(&mut changes);
-            entry = self.view(&published, namespace, deployment, mode()).await;
+            entry = match resolve(latest(&mut changes)).await {
+                Ok(entry) => entry,
+                Err(answer) => return answer,
+            };
             if current(&entry) {
                 continue;
             }
@@ -900,8 +1061,10 @@ impl Hub {
                 if stop || tokio::time::Instant::now() >= deadline {
                     return Answer::NotModified(held_etag);
                 }
-                let published = latest(&mut changes);
-                entry = self.view(&published, namespace, deployment, mode()).await;
+                entry = match resolve(latest(&mut changes)).await {
+                    Ok(entry) => entry,
+                    Err(answer) => return answer,
+                };
                 if current(&entry) {
                     continue;
                 }
@@ -910,4 +1073,22 @@ impl Hub {
             return Answer::View(entry);
         }
     }
+}
+
+fn check_gateway(published: &Published, namespace: &str, gateway: &str) -> Result<(), Answer> {
+    if !published.gateways_synced {
+        return Err(Answer::NotReady);
+    }
+    if !published
+        .snapshot
+        .gateways
+        .iter()
+        .any(|g| g.accepted && g.namespace == namespace && g.name == gateway)
+    {
+        return Err(Answer::NotFound);
+    }
+    if published.epoch == 0 || !published.synced {
+        return Err(Answer::NotReady);
+    }
+    Ok(())
 }
