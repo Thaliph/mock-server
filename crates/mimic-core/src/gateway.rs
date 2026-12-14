@@ -70,7 +70,7 @@ pub const MAX_ADDRESSES: usize = 16;
 /// `MIMIC_GATEWAY_MAX_CONNECTIONS` × the first + the second must fit the memory limit of the
 /// gateway container.
 pub const MEMORY_PER_CONNECTION: u64 = 384 * 1024;
-pub const MEMORY_BASE: u64 = 32 * 1024 * 1024;
+pub const MEMORY_BASE: u64 = 48 * 1024 * 1024;
 /// `apiVersion` of `Gateway` and `GatewayClass`.
 pub const GATEWAY_API_VERSION: &str = "gateway.networking.k8s.io/v1";
 

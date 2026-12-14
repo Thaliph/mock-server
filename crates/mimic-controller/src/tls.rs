@@ -71,8 +71,20 @@ impl CertSlot {
 
     /// Records the CA certificate (PEM) of the serving certificate.
     pub fn set_ca_pem(&self, ca_pem: &[u8]) {
-        let ca = String::from_utf8_lossy(ca_pem);
-        *self.ca.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::from(&*ca));
+        let next: Arc<str> = Arc::from(&*String::from_utf8_lossy(ca_pem));
+        let changed = {
+            let mut slot = self.ca.write().unwrap_or_else(PoisonError::into_inner);
+            let changed = slot
+                .as_ref()
+                .is_none_or(|prev| prev.as_ref() != next.as_ref());
+            if changed {
+                *slot = Some(next);
+            }
+            changed
+        };
+        if changed {
+            self.ca_changes.send_modify(|n| *n += 1);
+        }
     }
 
     pub fn ca_pem(&self) -> Option<Arc<str>> {

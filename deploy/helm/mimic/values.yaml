@@ -202,7 +202,7 @@ gateway:
   # Highest mimic.platform.io/replicas a Gateway can ask for (1 to 100).
   maxReplicas: 10
   # Connections that one gateway pod serves at once (1 to 1000000). The memory budget: maxConnections x 384 KiB
-  # + 32 MiB must fit resources.limits.memory, else the chart fails (597 fit the default 256Mi).
+  # + 48 MiB must fit resources.limits.memory, else the chart fails (554 fit the default 256Mi).
   maxConnections: 512
   # Annotation keys that a mutating webhook of the platform adds to the gateway objects (for example
   # cloud.google.com/neg). The admission policy admits them; the controller never writes them.
