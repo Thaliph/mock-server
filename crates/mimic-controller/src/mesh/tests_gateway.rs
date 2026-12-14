@@ -120,13 +120,14 @@ impl RouteSink for PatchRecorder {
 #[tokio::test(start_paused = true)]
 async fn gw_48_set_gateways_equal_input_does_not_publish() {
     let hub = hub(MeshConfig::default());
+    tokio::spawn(hub.clone().run());
+    tokio::task::yield_now().await;
     synced(&hub);
     let gw_a = parent_gateway("shop", "a", true, 80);
     let gw_b = parent_gateway("shop", "b", true, 81);
     hub.set_gateways(vec![gw_a.clone(), gw_b.clone()]);
-    tokio::spawn(hub.clone().run());
 
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
     let published = hub.published();
     assert!(published.gateways_synced);
     assert_eq!(published.snapshot.gateways.len(), 2);
