@@ -194,6 +194,9 @@ pub(crate) struct MeshBody {
     pub(crate) hold: Option<Hold>,
     /// The timeout that cuts a response that stalls after its head.
     pub(crate) cutoff: Option<Cutoff>,
+    pub(crate) idle: Option<Arc<crate::gateway::idle::IdleWatch>>,
+    pub(crate) idle_sleep: Option<Pin<Box<Sleep>>>,
+    pub(crate) completed: bool,
     pub(crate) done: Option<Done>,
     pub(crate) on_drop: Option<crate::gateway::serve::PhaseGuard>,
 }
@@ -205,8 +208,28 @@ impl MeshBody {
             mocked: None,
             hold: None,
             cutoff: None,
+            idle: None,
+            idle_sleep: None,
+            completed: true,
             done: None,
             on_drop: None,
+        }
+    }
+
+    pub(crate) fn arm_idle(&mut self, idle: Arc<crate::gateway::idle::IdleWatch>) {
+        if self.upstream.as_ref().is_some_and(|u| !u.is_end_stream()) {
+            self.idle_sleep = Some(Box::pin(tokio::time::sleep_until(idle.deadline().into())));
+            self.idle = Some(idle);
+        }
+    }
+}
+
+impl Drop for MeshBody {
+    fn drop(&mut self) {
+        if !self.completed
+            && let Some(hold) = self.hold.as_mut()
+        {
+            hold.lease.discard();
         }
     }
 }
@@ -237,15 +260,63 @@ impl Body for MeshBody {
                 hold.lease.discard();
             }
             this.hold = None;
+            this.idle_sleep = None;
             return Poll::Ready(Some(Err(Box::new(Expired(kind)))));
+        }
+        if let (Some(body), Some(idle), Some(sleep)) = (
+            this.upstream.as_ref(),
+            this.idle.as_ref(),
+            this.idle_sleep.as_mut(),
+        ) && !body.is_end_stream()
+        {
+            loop {
+                if sleep.as_mut().poll(cx).is_pending() {
+                    break;
+                }
+                let due = idle.deadline();
+                if Instant::now() >= due {
+                    this.idle_sleep = None;
+                    this.upstream = None;
+                    if let Some(hold) = this.hold.as_mut() {
+                        hold.lease.discard();
+                    }
+                    this.hold = None;
+                    idle.log_timeout();
+                    return Poll::Ready(Some(Err(Box::new(h2::Error::from(h2::Reason::CANCEL)))));
+                }
+                sleep.as_mut().reset(due.into());
+            }
         }
         let polled = match (this.upstream.as_mut(), this.mocked.as_mut()) {
             (Some(body), _) => Pin::new(body).poll_frame(cx).map_err(BoxError::from),
             (None, Some(body)) => Pin::new(body).poll_frame(cx).map_err(BoxError::from),
             (None, None) => Poll::Ready(None),
         };
-        if matches!(polled, Poll::Ready(None | Some(Err(_)))) {
-            this.cutoff = None;
+        match &polled {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref()
+                    && !data.is_empty()
+                    && let Some(idle) = &this.idle
+                {
+                    idle.touch();
+                    if let Some(sleep) = &mut this.idle_sleep {
+                        sleep.as_mut().reset(idle.deadline().into());
+                    }
+                }
+                if this.upstream.as_ref().is_some_and(Body::is_end_stream) {
+                    this.completed = true;
+                }
+            }
+            Poll::Ready(None) => {
+                this.cutoff = None;
+                this.idle_sleep = None;
+                this.completed = true;
+            }
+            Poll::Ready(Some(Err(_))) => {
+                this.cutoff = None;
+                this.idle_sleep = None;
+            }
+            _ => {}
         }
         polled
     }
@@ -842,17 +913,23 @@ pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<Me
                     exec.began,
                 );
                 drop(gate.take());
-                return Ok(answered.map(|body| MeshBody {
-                    upstream: Some(body),
-                    mocked: None,
-                    hold: Some(Hold {
-                        _in_flight: pick,
-                        lease,
-                        _permit: permit.take(),
-                    }),
-                    cutoff: bounds.cutoff(deadline),
-                    done: None,
-                    on_drop: None,
+                return Ok(answered.map(|body| {
+                    let completed = body.is_end_stream();
+                    MeshBody {
+                        upstream: Some(body),
+                        mocked: None,
+                        hold: Some(Hold {
+                            _in_flight: pick,
+                            lease,
+                            _permit: permit.take(),
+                        }),
+                        cutoff: bounds.cutoff(deadline),
+                        idle: None,
+                        idle_sleep: None,
+                        completed,
+                        done: None,
+                        on_drop: None,
+                    }
                 }));
             }
             Tried::Timeout {
@@ -1521,6 +1598,9 @@ impl Serving {
                 mocked: Some(body.map_err(|never| match never {}).boxed_unsync()),
                 hold: None,
                 cutoff: None,
+                idle: None,
+                idle_sleep: None,
+                completed: true,
                 done: None,
                 on_drop: None,
             }));

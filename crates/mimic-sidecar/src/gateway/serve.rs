@@ -8,7 +8,7 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -27,6 +27,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
 
 use super::config::GatewayConfig;
+use super::idle::{ConnIdle, IdleReg};
 use super::state::GatewayState;
 use crate::listener;
 use crate::mesh::{Gate, Progress, Protocol, REFUSAL_LINGER, REFUSED};
@@ -72,16 +73,22 @@ impl std::error::Error for BindError {
     }
 }
 
+/// Grace given to `MeshBody::poll_frame` on HTTP/2 before the connection driver aborts a
+/// stalled stream whose client stopped reading (`GW-58`).
+const H2_IDLE_GRACE: Duration = Duration::from_millis(50);
+
 /// State shared by the listeners and the connections of the role.
 pub struct Gateway {
     config: GatewayConfig,
     state: GatewayState,
     /// Set once the last socket is bound.
     bound: AtomicBool,
-    /// Set at [`Gateway::shutdown`].
+    /// Set at [`Gateway::mark_stopping`] or [`Gateway::shutdown`].
     stopping: AtomicBool,
     /// One permit per connection served at once, over all listeners.
     slots: Arc<Semaphore>,
+    /// Routing concurrency reserve across all listeners (`GW-58`, `MIMIC_MAX_CONNECTIONS`).
+    in_flight: Arc<Semaphore>,
     active: watch::Sender<usize>,
     stop: watch::Sender<bool>,
     abort: watch::Sender<bool>,
@@ -106,6 +113,7 @@ impl Gateway {
         let state = GatewayState::new(&config);
         Arc::new(Gateway {
             slots: Arc::new(Semaphore::new(config.max_connections)),
+            in_flight: Arc::new(Semaphore::new(config.max_connections)),
             state,
             config,
             bound: AtomicBool::new(false),
@@ -120,6 +128,24 @@ impl Gateway {
 
     pub fn state(&self) -> &GatewayState {
         &self.state
+    }
+
+    pub(crate) fn in_flight(&self) -> &Arc<Semaphore> {
+        &self.in_flight
+    }
+
+    pub(crate) fn stream_idle_timeout(&self) -> Duration {
+        self.config.stream_idle_timeout
+    }
+
+    /// Marks the process unready (`/readyz` 503) at `SIGTERM` while listeners keep accepting for
+    /// `MIMIC_GATEWAY_DRAIN_DELAY` (`GW-60`).
+    pub fn mark_stopping(&self) {
+        self.stopping.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        *self.stop.borrow()
     }
 
     /// Binds `0.0.0.0:<port>`, then `[::]:<port>` when `ipv6`, for each port in order.
@@ -247,17 +273,57 @@ pub(crate) fn deadline(phase: &Phase, header: Duration, idle: Duration) -> Optio
     }
 }
 
-/// Holds a connection in `Phase::Busy` until the request and its response body end, and signals
-/// the HTTP/1 `Gate` progress tracker when finished.
+/// Reserves HTTP/2 request head bytes against a per-connection `MAX_HEAD` cap (`64 KiB`, `GW-58`).
+pub(crate) struct HeadGuard {
+    counter: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl HeadGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>, bytes: usize) -> Option<HeadGuard> {
+        counter
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_add(bytes).filter(|&next| next <= MAX_HEAD)
+            })
+            .ok()
+            .map(|_| HeadGuard {
+                counter: counter.clone(),
+                bytes,
+            })
+    }
+}
+
+impl Drop for HeadGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+fn req_head_bytes(req: &Request<Incoming>) -> usize {
+    let mut sum = req.method().as_str().len()
+        + req.uri().authority().map_or(0, |a| a.as_str().len())
+        + req.uri().path_and_query().map_or(0, |p| p.as_str().len());
+    for (name, val) in req.headers() {
+        sum = sum.saturating_add(name.as_str().len() + val.len());
+    }
+    sum
+}
+
+/// Holds a connection in `Phase::Busy` until the request and its response body end, and releases
+/// the HTTP/1 `Gate` progress, H2 head-bytes reservation, `in_flight` permit, and idle registry.
 pub(crate) struct PhaseGuard {
     phase: watch::Sender<Phase>,
     progress: Option<Arc<Progress>>,
+    _head_guard: Option<HeadGuard>,
+    permit: Option<OwnedSemaphorePermit>,
+    idle_reg: Option<IdleReg>,
 }
 
 impl PhaseGuard {
     pub(crate) fn enter(
         phase: watch::Sender<Phase>,
         progress: Option<Arc<Progress>>,
+        head_guard: Option<HeadGuard>,
     ) -> PhaseGuard {
         phase.send_modify(|p| {
             *p = match *p {
@@ -265,7 +331,21 @@ impl PhaseGuard {
                 _ => Phase::Busy(1),
             }
         });
-        PhaseGuard { phase, progress }
+        PhaseGuard {
+            phase,
+            progress,
+            _head_guard: head_guard,
+            permit: None,
+            idle_reg: None,
+        }
+    }
+
+    pub(crate) fn set_permit(&mut self, permit: OwnedSemaphorePermit) {
+        self.permit = Some(permit);
+    }
+
+    pub(crate) fn set_idle(&mut self, reg: IdleReg) {
+        self.idle_reg = Some(reg);
     }
 }
 
@@ -314,18 +394,40 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
         .push(stream.socket());
     let protocol = if h2 { Protocol::Http2 } else { Protocol::Http1 };
     let progress = (!h2).then(|| Arc::new(Progress::default()));
+    let heads_bytes = h2.then(|| Arc::new(AtomicUsize::new(0)));
+    let conn_idle = ConnIdle::new();
     let service = {
         let gateway = gateway.clone();
         let phase = phase.clone();
         let progress = progress.clone();
+        let heads_bytes = heads_bytes.clone();
+        let conn_idle = conn_idle.clone();
         service_fn(move |req: Request<Incoming>| {
+            let head_ok = match &heads_bytes {
+                Some(counter) => match HeadGuard::try_acquire(counter, req_head_bytes(&req)) {
+                    Some(guard) => Ok(Some(guard)),
+                    None => Err(()),
+                },
+                None => Ok(None),
+            };
+            let (guard, head_exceeded) = match head_ok {
+                Ok(hg) => (
+                    PhaseGuard::enter(phase.clone(), progress.clone(), hg),
+                    false,
+                ),
+                Err(()) => (
+                    PhaseGuard::enter(phase.clone(), progress.clone(), None),
+                    true,
+                ),
+            };
             super::route::handle(
-                gateway.state.clone(),
-                addr.port(),
+                gateway.clone(),
+                conn_idle.clone(),
                 req,
                 protocol,
                 addr,
-                PhaseGuard::enter(phase.clone(), progress.clone()),
+                guard,
+                head_exceeded,
             )
         })
     };
@@ -333,6 +435,13 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
         phase: phase.clone(),
         header,
         idle,
+        conn_idle,
+        idle_grace: if h2 { H2_IDLE_GRACE } else { Duration::ZERO },
+        in_head: if h2 {
+            None
+        } else {
+            Some(watch::channel(false).0)
+        },
     };
     if h2 {
         // From the accept, the first request has the header timeout: a connection that sends
@@ -358,11 +467,13 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
             inner: stream,
             phase,
         };
+        let in_head = timers.in_head.clone();
         let (gate, verdict) = Gate::new_with(
             watched,
             Reader::edge(),
             || false,
             progress.expect("http1 progress"),
+            in_head,
         );
         let mut connection = hyper::server::conn::http1::Builder::new()
             .auto_date_header(false)
@@ -433,11 +544,15 @@ struct Timers {
     phase: watch::Sender<Phase>,
     header: Duration,
     idle: Duration,
+    conn_idle: Arc<ConnIdle>,
+    idle_grace: Duration,
+    in_head: Option<watch::Sender<bool>>,
 }
 
-/// Drives `served` until it ends, the deadline of its phase passes (dropped), the abort
-/// (dropped) or the end of the grace; at the stop it is shut down gracefully, once.
-/// Returns `true` when `served` ran to completion (so the caller can recover the stream).
+/// Drives `served` until it ends, the deadline of its phase passes (dropped), an active stream's
+/// idle timeout expires, the abort (dropped) or the end of the grace; at the stop it is shut down
+/// gracefully, once. Returns `true` when `served` ran to completion (so the caller can recover
+/// the stream).
 async fn drive<F: Future>(
     mut served: Pin<&mut F>,
     graceful: impl FnOnce(Pin<&mut F>),
@@ -446,7 +561,10 @@ async fn drive<F: Future>(
     mut abort: watch::Receiver<bool>,
 ) -> bool {
     let mut graceful = Some(graceful);
+    let mut want_graceful = false;
     let mut phase = timers.phase.subscribe();
+    let mut in_head = timers.in_head.as_ref().map(watch::Sender::subscribe);
+    let idle_notify = timers.conn_idle.notify_handle();
     loop {
         let due = deadline(&phase.borrow_and_update(), timers.header, timers.idle);
         let expired = async move {
@@ -455,17 +573,53 @@ async fn drive<F: Future>(
                 None => pending().await,
             }
         };
+        let stream_due = timers
+            .conn_idle
+            .earliest()
+            .map(|(d, _)| d + timers.idle_grace);
+        let stream_expired = async move {
+            match stream_due {
+                Some(due) => tokio::time::sleep_until(due.into()).await,
+                None => pending().await,
+            }
+        };
+        let head_finished = async {
+            match &mut in_head {
+                Some(rx) => {
+                    let _ = rx.wait_for(|busy| !*busy).await;
+                }
+                None => pending().await,
+            }
+        };
+        let idle_changed = idle_notify.notified();
         tokio::select! {
             _ = served.as_mut() => return true,
             // The phase moved: a new deadline.
             _ = phase.changed() => {}
+            () = idle_changed => {}
             () = expired => {
                 let now = deadline(&phase.borrow(), timers.header, timers.idle);
                 if now.is_some_and(|due| due <= Instant::now()) {
                     return false;
                 }
             }
-            _ = stop.wait_for(|stop| *stop), if graceful.is_some() => {
+            () = stream_expired => {
+                if let Some((due, watch)) = timers.conn_idle.earliest()
+                    && Instant::from_std(due + timers.idle_grace) <= Instant::now()
+                {
+                    watch.log_timeout();
+                    return false;
+                }
+            }
+            _ = stop.wait_for(|stop| *stop), if graceful.is_some() && !want_graceful => {
+                let busy = in_head.as_mut().is_some_and(|rx| *rx.borrow_and_update());
+                if busy {
+                    want_graceful = true;
+                } else if let Some(graceful) = graceful.take() {
+                    graceful(served.as_mut());
+                }
+            }
+            () = head_finished, if graceful.is_some() && want_graceful => {
                 if let Some(graceful) = graceful.take() {
                     graceful(served.as_mut());
                 }

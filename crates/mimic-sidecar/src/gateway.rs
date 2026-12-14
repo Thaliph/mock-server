@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod follow;
+pub(crate) mod idle;
 pub mod route;
 pub mod serve;
 pub mod state;
@@ -117,14 +118,19 @@ async fn run(common: CommonConfig, config: GatewayConfig) -> ExitCode {
         }
     };
     let grace = common.shutdown_grace;
-    // The admin listener keeps answering (`/readyz` 503) while the connections drain, and stops
-    // when the drain ends.
+    let drain_delay = config.drain_delay.min(grace);
+    // The admin listener keeps answering (`/readyz` 503) while the drain delay and connection
+    // drain run, and stops when the drain ends.
     let drained = {
         let (gateway, shutdown) = (gateway.clone(), shutdown.clone());
         async move {
             shutdown.wait().await;
+            gateway.mark_stopping();
+            if !drain_delay.is_zero() {
+                tokio::time::sleep(drain_delay).await;
+            }
             gateway.shutdown();
-            gateway.drain(grace).await;
+            gateway.drain(grace.saturating_sub(drain_delay)).await;
         }
     };
     // Whatever the admin drain takes, the process ends with the grace.

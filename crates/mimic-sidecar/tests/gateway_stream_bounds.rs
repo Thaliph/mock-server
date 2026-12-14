@@ -467,6 +467,7 @@ async fn gw_58_in_flight_cap_queues_fifth_h2_stream_and_64kib_heads_cap_returns_
                     }
                 });
                 let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .max_header_list_size(64 * 1024)
                     .serve_connection(TokioIo::new(tcp), service)
                     .await;
             });
@@ -605,7 +606,8 @@ async fn gw_58_in_flight_cap_queues_fifth_h2_stream_and_64kib_heads_cap_returns_
         .expect("431 resp");
     assert_eq!(resp4.status(), StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
 
-    // Release the 3 held streams; once they complete, a new 20 KiB stream succeeds 200!
+    // Release the 3 held streams; once they complete, drain response bodies so streams finish cleanly,
+    // then send a new 20 KiB stream and release it too!
     release.notify_waiters();
     for fut in held {
         assert_eq!(fut.await.unwrap().status(), 200);
@@ -617,6 +619,11 @@ async fn gw_58_in_flight_cap_queues_fifth_h2_stream_and_64kib_heads_cap_returns_
         .body(())
         .unwrap();
     let (fut5, _) = h2_client.send_request(req5, true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while active.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    release.notify_waiters();
     assert_eq!(fut5.await.unwrap().status(), 200);
 
     rig.shutdown().await;

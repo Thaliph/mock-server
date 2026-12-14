@@ -1,8 +1,11 @@
-//! Request routing and mesh-client execution for the gateway role (spec §7.10, `GW-53..55`).
+//! Request routing, edge enforcement, routing concurrency reserve, stream idle watchdog, and
+//! mesh-client execution for the gateway role (spec §7.10, `GW-53..58`).
 
 use std::error::Error;
+use std::future::pending;
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use hyper::body::{Body, Incoming};
 use hyper::{Request, Response, StatusCode, Version as HyperVersion};
@@ -10,8 +13,8 @@ use mimic_core::gateway::edge::{EdgeRequest, Version, check, strip_request};
 use mimic_core::mesh::reason::Reason;
 use mimic_core::mesh::route::{Pick, draw};
 
-use super::serve::PhaseGuard;
-use super::state::GatewayState;
+use super::idle::{ConnIdle, IdleWatch};
+use super::serve::{Gateway, PhaseGuard};
 use crate::exchange::ReqBody;
 use crate::mesh::{
     MeshBody, Protocol, RouteExec, answer, execute_route, field_list, request_parts, strip_headers,
@@ -20,30 +23,52 @@ use crate::mesh::{
 
 pub(crate) type BoxError = Box<dyn Error + Send + Sync + 'static>;
 
-/// Routes one accepted gateway request through listener selection, route matching, backend draw,
-/// and the shared mesh client.
+/// Routes one accepted gateway request through edge checks, listener/route selection, the
+/// `in_flight` reserve, the stream idle watchdog, and the shared mesh client.
 pub(crate) async fn handle(
-    state: GatewayState,
-    port: u16,
+    gateway: Arc<Gateway>,
+    conn_idle: Arc<ConnIdle>,
     req: Request<Incoming>,
     protocol: Protocol,
     dst: SocketAddr,
-    guard: PhaseGuard,
+    mut guard: PhaseGuard,
+    head_exceeded: bool,
 ) -> Result<Response<MeshBody>, BoxError> {
-    let mut res = route_inner(&state, port, req, protocol, dst).await?;
+    if head_exceeded {
+        let mut res = answer(
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            Reason::InvalidRequest,
+            false,
+        );
+        res.body_mut().on_drop = Some(guard);
+        return Ok(res);
+    }
+    let mut res = route_inner(
+        &gateway,
+        &conn_idle,
+        dst.port(),
+        req,
+        protocol,
+        dst,
+        &mut guard,
+    )
+    .await?;
     res.body_mut().on_drop = Some(guard);
     Ok(res)
 }
 
 async fn route_inner(
-    state: &GatewayState,
+    gateway: &Gateway,
+    conn_idle: &Arc<ConnIdle>,
     port: u16,
     req: Request<Incoming>,
     protocol: Protocol,
     dst: SocketAddr,
+    guard: &mut PhaseGuard,
 ) -> Result<Response<MeshBody>, BoxError> {
+    let began = Instant::now();
     let (mut head, body) = req.into_parts();
-    let close = protocol == Protocol::Http1 && !body.is_end_stream();
+    let close = protocol == Protocol::Http1 && (!body.is_end_stream() || gateway.is_closed());
     let version = if protocol == Protocol::Http2 {
         Version::Http2
     } else if head.version == HyperVersion::HTTP_10 {
@@ -93,6 +118,7 @@ async fn route_inner(
         strip_hop_by_hop(&mut head.headers, true);
     }
 
+    let state = gateway.state();
     let Some(installed) = state.current() else {
         return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
     };
@@ -158,27 +184,72 @@ async fn route_inner(
         }
     };
 
+    // Arm stream idle watchdog from request entry (before queueing on `in_flight`).
+    let idle = IdleWatch::new(gateway.stream_idle_timeout(), conn_idle.notify_handle());
+    guard.set_idle(conn_idle.register(idle.clone()));
+
+    let req_deadline = rule_view
+        .timeouts
+        .as_ref()
+        .and_then(|t| t.request_ms)
+        .map(|ms| began + Duration::from_millis(ms));
+    let req_expired = async move {
+        match req_deadline {
+            Some(at) => tokio::time::sleep_until(at.into()).await,
+            None => pending().await,
+        }
+    };
+    let permit = tokio::select! {
+        biased;
+        permit = gateway.in_flight().clone().acquire_owned() => {
+            permit.map_err(|_| -> BoxError { "gateway in-flight semaphore closed".into() })?
+        }
+        () = idle.wait() => {
+            idle.log_timeout();
+            return Err(h2::Error::from(h2::Reason::CANCEL).into());
+        }
+        () = req_expired => {
+            return Ok(answer(StatusCode::GATEWAY_TIMEOUT, Reason::Timeout, close));
+        }
+    };
+    guard.set_permit(permit);
+
     let original = backend.original();
     let stale_cluster_only = state.stale() && original.is_some();
-    execute_route(RouteExec {
-        env,
-        protocol,
-        origin: None,
-        tracker: None,
-        service_label: &installed.view.gateway,
-        route: &route_view.name,
-        backend,
-        original,
-        fallback_dst: dst,
-        skip_faults_and_breaker: false,
-        stale_cluster_only,
-        allow_trusted_refusal: true,
-        strip_response_mimic: true,
-        filters: rule_view.filters.as_ref(),
-        timeouts: rule_view.timeouts.as_ref(),
-        head,
-        body: ReqBody::plain(body),
-        began: Instant::now(),
-    })
-    .await
+    let mut res = tokio::select! {
+        biased;
+        res = execute_route(RouteExec {
+            env,
+            protocol,
+            origin: None,
+            tracker: None,
+            service_label: &installed.view.gateway,
+            route: &route_view.name,
+            backend,
+            original,
+            fallback_dst: dst,
+            skip_faults_and_breaker: false,
+            stale_cluster_only,
+            allow_trusted_refusal: true,
+            strip_response_mimic: true,
+            filters: rule_view.filters.as_ref(),
+            timeouts: rule_view.timeouts.as_ref(),
+            head,
+            body: ReqBody::with_idle(body, idle.clone()),
+            began,
+        }) => res?,
+        () = idle.wait() => {
+            idle.log_timeout();
+            return Err(h2::Error::from(h2::Reason::CANCEL).into());
+        }
+    };
+    idle.touch();
+    res.body_mut().arm_idle(idle);
+    if protocol == Protocol::Http1 && gateway.is_closed() {
+        res.headers_mut().insert(
+            hyper::header::CONNECTION,
+            hyper::header::HeaderValue::from_static("close"),
+        );
+    }
+    Ok(res)
 }

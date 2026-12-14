@@ -252,14 +252,20 @@ impl Lease {
         }
     }
 
-    /// Sends the request. A failed HTTP/1 connection is not handed back.
+    /// Sends the request. A failed or cancelled HTTP/1 connection is not handed back.
     pub(crate) async fn send(&mut self, req: Request<Attempt>) -> Sent {
         let sent = match self {
             Lease::Http1 { sender, .. } => {
-                let Some(live) = sender.as_mut() else {
+                // Take `sender` out across `.await` so dropping this future mid-send never
+                // returns a half-written connection to the idle pool in `Lease::drop`.
+                let Some(mut live) = sender.take() else {
                     unreachable!("a lease sends once");
                 };
-                live.try_send_request(req).await
+                let res = live.try_send_request(req).await;
+                if res.is_ok() {
+                    *sender = Some(live);
+                }
+                res
             }
             Lease::Http2 { sender, .. } => sender.try_send_request(req).await,
         };
