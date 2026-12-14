@@ -1,13 +1,15 @@
 //! Configuration of the gateway role (spec §10.3): `MIMIC_ROLE`, read before any sidecar
 //! variable, and the `MIMIC_GATEWAY_*` variables with `MIMIC_MAX_CONNECTIONS`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use mimic_core::gateway::ADMIN_PORT;
 use mimic_core::gateway::host::valid as valid_hostname;
+use mimic_core::mesh::mirror;
 use mimic_runtime::config::{ConfigError, Env};
 
 use crate::discovery::controller_target;
@@ -98,6 +100,17 @@ pub struct GatewayConfig {
     pub retry_buffer_total: usize,
     /// `MIMIC_METRICS_MAX_ENDPOINTS`.
     pub max_endpoint_labels: usize,
+    /// Test-only overrides (never read from env, ADM-29 pattern).
+    #[doc(hidden)]
+    pub avoid_failed_for: Duration,
+    #[doc(hidden)]
+    pub refusal_delay: Duration,
+    #[doc(hidden)]
+    pub mirror_timeout: Duration,
+    #[doc(hidden)]
+    pub seed: Option<u64>,
+    #[doc(hidden)]
+    pub redirect: BTreeMap<SocketAddr, SocketAddr>,
 }
 
 impl Default for GatewayConfig {
@@ -116,6 +129,11 @@ impl Default for GatewayConfig {
             retry_buffer: 64 * KIB,
             retry_buffer_total: 8 * MIB,
             max_endpoint_labels: 256,
+            avoid_failed_for: Duration::from_secs(5),
+            refusal_delay: Duration::from_millis(25),
+            mirror_timeout: Duration::from_millis(mirror::TIMEOUT_MS),
+            seed: None,
+            redirect: BTreeMap::new(),
         }
     }
 }
@@ -219,6 +237,7 @@ impl GatewayConfig {
                 defaults.max_endpoint_labels,
                 10_000,
             )?,
+            ..defaults
         })
     }
 }
