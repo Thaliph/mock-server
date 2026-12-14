@@ -153,9 +153,29 @@ impl View {
 }
 
 impl ServiceView {
-    pub(crate) fn endpoint_count(&self) -> usize {
+    pub fn endpoint_count(&self) -> usize {
         self.endpoints.values().map(Vec::len).sum()
     }
+}
+
+/// Whether `new_gens`/`new_svcs` has a lower generation than `old_gens`/`old_svcs` for any shared
+/// key. Object keys include UID, so recreated objects have distinct keys.
+pub fn generations_regress(
+    old_gens: &BTreeMap<String, i64>,
+    new_gens: &BTreeMap<String, i64>,
+    old_svcs: &BTreeMap<String, ServiceView>,
+    new_svcs: &BTreeMap<String, ServiceView>,
+) -> bool {
+    let lower = |old: &BTreeMap<String, i64>, new: &BTreeMap<String, i64>| {
+        old.iter()
+            .any(|(key, generation)| new.get(key).is_some_and(|n| n < generation))
+    };
+    lower(old_gens, new_gens)
+        || old_svcs.iter().any(|(key, service)| {
+            new_svcs
+                .get(key)
+                .is_some_and(|n| lower(&service.generations, &n.generations))
+        })
 }
 
 /// The HTTPRoute CRD maxima (spec §7.9 "`View::from_json`").
