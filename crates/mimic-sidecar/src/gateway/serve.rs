@@ -18,6 +18,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use mimic_core::mesh::head::{Reader, Stop};
 use mimic_core::proxy::H2_PREFACE;
+use mimic_core::proxy::http1::Reason as Http1Reason;
 use mimic_runtime::admin::Readiness;
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -37,6 +38,7 @@ const ACCEPT_LOG_INTERVAL: Duration = Duration::from_secs(1);
 const ABORT_WAIT: Duration = Duration::from_millis(200);
 /// Most bytes of a request head (and of hyper's read buffer).
 const MAX_HEAD: usize = 64 * 1024;
+const HEAD_TOO_LARGE_REFUSED: &[u8] = b"HTTP/1.1 431 Request Header Fields Too Large\r\nx-mimic-error: invalid-request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
 const H2_STREAMS: u32 = 32;
 const H2_HEADER_LIST: u32 = 64 * 1024;
 /// The connection and stream windows: the protocol's initial 64 KiB, not hyper's 1 MiB, so that a
@@ -380,14 +382,19 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
-            if let Some((Stop::Refused { .. }, _)) = decided {
+            if let Some((Stop::Refused { reason, .. }, _)) = decided {
                 let mut client = connection
                     .into_parts()
                     .io
                     .into_inner()
                     .into_inner()
                     .into_inner();
-                let _ = client.write_all(REFUSED).await;
+                let bytes = if reason == Http1Reason::HeadTooLarge {
+                    HEAD_TOO_LARGE_REFUSED
+                } else {
+                    REFUSED
+                };
+                let _ = client.write_all(bytes).await;
                 let _ = client.shutdown().await;
                 let mut sink = [0u8; 4096];
                 let _ = tokio::time::timeout(REFUSAL_LINGER, async {
