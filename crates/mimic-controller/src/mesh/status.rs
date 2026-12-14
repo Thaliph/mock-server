@@ -18,7 +18,7 @@ use mimic_core::condition::bounded;
 use mimic_core::gateway::attach::plan_parents;
 use mimic_core::mesh::input::{Route, Snapshot};
 use mimic_core::mesh::policy::{Condition, ConfigStatus, statuses};
-use mimic_core::mesh::route::{Compiled, compile};
+use mimic_core::mesh::route::{Compiled, ParentStatus, compile};
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
@@ -264,7 +264,13 @@ pub fn route_condition(
 
 /// Decides what to write for `route`, given the `status.parents` the cluster holds: the entries
 /// of its Service parents (`gateway::attach::plan_parents`).
-pub fn plan_route(route: &Route, compiled: &Compiled, observed: &[Value], now: &str) -> Plan {
+pub fn plan_route(
+    route: &Route,
+    compiled: &Compiled,
+    _gateway_parents: &[ParentStatus],
+    observed: &[Value],
+    now: &str,
+) -> Plan {
     let entries: Vec<_> = compiled
         .parents
         .iter()
@@ -306,7 +312,7 @@ pub async fn route_pass(
             continue;
         }
         let compiled = compile(route, &snapshot.services, snapshot.grants.as_deref());
-        let failed = match plan_route(route, &compiled, &observed.parents, now) {
+        let failed = match plan_route(route, &compiled, &[], &observed.parents, now) {
             Plan::Keep => {
                 state.failing.remove(&key);
                 continue;

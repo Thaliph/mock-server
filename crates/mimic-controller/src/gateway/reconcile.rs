@@ -23,9 +23,9 @@ use tokio::time::Instant;
 use super::cluster::{ApiError, Cluster, StatusTarget};
 use super::convert::{self, GatewayEntry, Seen};
 use super::metrics::{GatewayMetrics, GatewayState, Outcome};
-use crate::mesh::Event;
 use crate::mesh::convert::Key;
 use crate::mesh::table::Table;
+use crate::mesh::{Event, Hub};
 
 /// The first retry after a failure; it doubles up to [`BACKOFF_MAX`] (GW-14).
 const BACKOFF_FIRST: Duration = Duration::from_secs(1);
@@ -95,6 +95,7 @@ struct State {
 pub struct Reconciler {
     settings: Settings,
     cluster: Arc<dyn Cluster>,
+    hub: Arc<Hub>,
     metrics: GatewayMetrics,
     tables: Mutex<Tables>,
     /// Held for a whole pass: one at a time.
@@ -164,11 +165,13 @@ impl Reconciler {
     pub fn new(
         settings: Settings,
         cluster: Arc<dyn Cluster>,
+        hub: Arc<Hub>,
         metrics: GatewayMetrics,
     ) -> Arc<Reconciler> {
         Arc::new(Reconciler {
             settings,
             cluster,
+            hub,
             metrics,
             tables: Mutex::default(),
             state: tokio::sync::Mutex::new(State {

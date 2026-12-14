@@ -83,7 +83,7 @@ fn services() -> Vec<mimic_core::mesh::input::Service> {
 
 fn plan(route: &Route, observed: &[Value], now: &str) -> Plan {
     let compiled = compile(route, &services(), Some(&[]));
-    plan_route(route, &compiled, observed, now)
+    plan_route(route, &compiled, &[], observed, now)
 }
 
 fn written(plan: Plan) -> Vec<Value> {

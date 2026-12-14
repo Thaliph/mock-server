@@ -200,13 +200,12 @@ async fn run(config: Config) -> std::io::Result<()> {
         .enabled
         .then(|| mesh::Hub::new(config.mesh, mesh_metrics));
     // Off: no reflector, metric or request (GW-15).
-    let gateway = config
-        .gateway
-        .zip(gateway_metrics)
-        .map(|(settings, metrics)| {
+    let gateway = mesh.as_ref().zip(config.gateway.zip(gateway_metrics)).map(
+        |(mesh, (settings, metrics))| {
             let cluster = Arc::new(gateway::KubeCluster::new(kube_client.clone()));
-            gateway::Reconciler::new(settings, cluster, metrics)
-        });
+            gateway::Reconciler::new(settings, cluster, mesh.clone(), metrics)
+        },
+    );
     // The serving certificate is loaded into this slot by the certificate manager.
     let cert = Arc::new(tls::CertSlot::new());
     // The TLS seed (spec §5) is loaded into this slot by `tls_ca::manage`.
