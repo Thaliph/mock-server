@@ -136,7 +136,9 @@ pub async fn mesh_api(script: Vec<Reply>, fallback: Reply) -> MeshApi {
                 let service = service_fn(move |req: Request<Incoming>| {
                     let (script, seen, fallback) = (script.clone(), seen.clone(), fallback.clone());
                     async move {
-                        if !req.uri().path().ends_with("/mesh") {
+                        if !req.uri().path().ends_with("/mesh")
+                            && !req.uri().path().ends_with("/view")
+                        {
                             let body = Full::new(Bytes::new());
                             return Ok(Response::builder().status(404).body(body).unwrap());
                         }
