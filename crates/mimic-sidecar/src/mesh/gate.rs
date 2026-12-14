@@ -12,6 +12,7 @@ use std::task::{Context, Poll, Waker};
 
 use mimic_core::mesh::head::{Reader, Stop};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::watch;
 
 use crate::transport::Stream;
 
@@ -70,6 +71,7 @@ pub(crate) struct Gate<S = Stream> {
     verdict: Verdict,
     progress: Arc<Progress>,
     stopped: bool,
+    in_head: Option<watch::Sender<bool>>,
 }
 
 impl Gate<Stream> {
@@ -78,7 +80,7 @@ impl Gate<Stream> {
         upgrades: impl Fn() -> bool + Send + 'static,
         progress: Arc<Progress>,
     ) -> (Gate<Stream>, Verdict) {
-        Gate::new_with(stream, Reader::new(), upgrades, progress)
+        Gate::new_with(stream, Reader::new(), upgrades, progress, None)
     }
 
     pub(crate) fn into_stream(self) -> Stream {
@@ -92,6 +94,7 @@ impl<S> Gate<S> {
         reader: Reader,
         upgrades: impl Fn() -> bool + Send + 'static,
         progress: Arc<Progress>,
+        in_head: Option<watch::Sender<bool>>,
     ) -> (Gate<S>, Verdict) {
         let verdict = Verdict::default();
         let gate = Gate {
@@ -104,6 +107,7 @@ impl<S> Gate<S> {
             verdict: verdict.clone(),
             progress,
             stopped: false,
+            in_head,
         };
         (gate, verdict)
     }
@@ -128,10 +132,21 @@ impl<S: AsyncRead + Unpin> AsyncRead for Gate<S> {
                 if this.taken == this.ready.len() {
                     this.ready.clear();
                     this.taken = 0;
+                    if let Some(in_head) = &this.in_head {
+                        let _ = in_head.send_if_modified(|b| {
+                            let next = this.reader.pending() > 0;
+                            let changed = *b != next;
+                            *b = next;
+                            changed
+                        });
+                    }
                 }
                 return Poll::Ready(Ok(()));
             }
             if this.stopped {
+                if let Some(in_head) = &this.in_head {
+                    let _ = in_head.send_if_modified(|b| std::mem::replace(b, false));
+                }
                 return if this.progress.idle(cx.waker()) {
                     Poll::Ready(Ok(()))
                 } else {
@@ -146,6 +161,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for Gate<S> {
             }
             let data = read.filled();
             if data.is_empty() {
+                if let Some(in_head) = &this.in_head {
+                    let _ = in_head.send_if_modified(|b| std::mem::replace(b, false));
+                }
                 return Poll::Ready(Ok(()));
             }
             let upgrades = (this.upgrades)();
@@ -153,6 +171,14 @@ impl<S: AsyncRead + Unpin> AsyncRead for Gate<S> {
             this.progress
                 .passed
                 .store(this.reader.heads(), Ordering::Release);
+            if let Some(in_head) = &this.in_head {
+                let next = this.reader.pending() > 0 || this.taken < this.ready.len();
+                let _ = in_head.send_if_modified(|b| {
+                    let changed = *b != next;
+                    *b = next;
+                    changed
+                });
+            }
             if let Some(stop) = stop {
                 let held = this.reader.held().to_vec();
                 *this.verdict.lock().unwrap_or_else(PoisonError::into_inner) = Some((stop, held));

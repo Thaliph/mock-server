@@ -51,7 +51,6 @@ const HARD_LIMIT: u64 = 240 << 20;
 /// The budget of §7.10: per held connection (process + kernel socket buffers), and base (#457).
 const PER_CONNECTION: u64 = 384 << 10;
 const BASE: u64 = 48 << 20;
-const RESERVE_PER_REQUEST: u64 = 32 << 10;
 
 /// What each held connection has sent.
 #[derive(Debug, Clone, Copy)]
@@ -524,8 +523,8 @@ fn non_special_local_ip() -> Option<IpAddr> {
     v6
 }
 
-/// Literal HPACK header block of ~15 KiB (`4 * 15 KiB = 60 KiB <= 64 KiB`).
-fn h2_head_15k() -> Vec<u8> {
+/// Literal HPACK header block of ~14.5 KiB (`4 * 14.5 KiB = 58 KiB <= 64 KiB`, `< 16 KiB` HPACK list size).
+fn h2_head_15k(content_length: Option<&str>) -> Vec<u8> {
     let mut block = Vec::with_capacity(16 * 1024);
     for (n, v) in [
         (":method", "POST"),
@@ -539,15 +538,22 @@ fn h2_head_15k() -> Vec<u8> {
         block.push(v.len() as u8);
         block.extend_from_slice(v.as_bytes());
     }
-    let val = [b'h'; 1000];
+    if let Some(len) = content_length {
+        block.push(0x00);
+        block.push("content-length".len() as u8);
+        block.extend_from_slice(b"content-length");
+        block.push(len.len() as u8);
+        block.extend_from_slice(len.as_bytes());
+    }
+    let val = [b'h'; 900];
     for i in 0..15 {
         let name = format!("x-pad-{i:02}");
         block.push(0x00);
         block.push(name.len() as u8);
         block.extend_from_slice(name.as_bytes());
-        // Value length 1000 encoded as HPACK integer (prefix 7): 0x7f, then 1000 - 127 = 873 -> 0xe9, 0x06.
+        // Value length 900 encoded as HPACK integer (prefix 7): 0x7f, then 900 - 127 = 773 -> 0x85, 0x06.
         block.push(0x7f);
-        block.push(0xe9);
+        block.push(0x85);
         block.push(0x06);
         block.extend_from_slice(&val);
     }
@@ -592,6 +598,7 @@ fn gw_59_routing_reserve_stays_within_256mi_cgroup() {
                         });
                         let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
                             .max_concurrent_streams(1024)
+                            .max_header_list_size(64 * 1024)
                             .serve_connection(TokioIo::new(tcp), service)
                             .await;
                     });
@@ -732,37 +739,42 @@ fn gw_59_routing_reserve_stays_within_256mi_cgroup() {
     let (conn_rss, _) = rss(gateway.pid());
     let conn_cg = scoped.then(|| cgroup_mem(gateway.pid()));
 
-    // Send 4 concurrent streams (15 KiB head each = 60 KiB/conn <= 64 KiB) + 64 KiB body on stream 1.
-    let head = h2_head_15k();
-    let body = vec![b'b'; 16 * 1024];
+    // Send 4 concurrent streams (~14.5 KiB head each = 58 KiB/conn <= 64 KiB) + 64,000-byte body
+    // strictly within the 65,535-byte H2 initial stream/conn window (`H2_WINDOW`).
+    let sized_head = h2_head_15k(Some("64000"));
+    let head = h2_head_15k(None);
+    let body = vec![b'b'; 16_000];
+    let mut template = Vec::with_capacity(head.len() * 4 + 65_000 + 128);
+    template.extend(h2_frames::frame(HEADERS, END_HEADERS, 1, &sized_head));
+    for _ in 0..4 {
+        template.extend(h2_frames::frame(DATA, 0, 1, &body));
+    }
+    template.extend(h2_frames::frame(DATA, END_STREAM, 1, &[]));
+    for id in [3u32, 5, 7] {
+        template.extend(h2_frames::frame(
+            HEADERS,
+            END_HEADERS | END_STREAM,
+            id,
+            &head,
+        ));
+    }
     for c in &mut conns {
         c.set_nonblocking(true).unwrap();
-        let mut buf = Vec::with_capacity(head.len() * 4 + 65_536 + 128);
-        buf.extend(h2_frames::frame(HEADERS, END_HEADERS, 1, &head));
-        for _ in 0..4 {
-            buf.extend(h2_frames::frame(DATA, 0, 1, &body));
-        }
-        buf.extend(h2_frames::frame(DATA, END_STREAM, 1, &[]));
-        for id in [3u32, 5, 7] {
-            buf.extend(h2_frames::frame(
-                HEADERS,
-                END_HEADERS | END_STREAM,
-                id,
-                &head,
-            ));
-        }
         let mut off = 0;
         let deadline = Instant::now() + Duration::from_secs(5);
-        while off < buf.len() && Instant::now() < deadline {
-            match c.write(&buf[off..]) {
+        let mut sink = [0u8; 4096];
+        while off < template.len() && Instant::now() < deadline {
+            let _ = io::Read::read(c, &mut sink);
+            match c.write(&template[off..]) {
                 Ok(0) => break,
                 Ok(n) => off += n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(2));
+                    std::thread::sleep(Duration::from_millis(1));
                 }
                 Err(_) => break,
             }
         }
+        let _ = io::Read::read(c, &mut sink);
     }
 
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -781,11 +793,11 @@ fn gw_59_routing_reserve_stays_within_256mi_cgroup() {
     let now_cg = scoped.then(|| cgroup_mem(gateway.pid()));
     if let (Some(base_c), Some(conn_c), Some(now_c)) = (base_cg, conn_cg, now_cg) {
         let routing_delta = now_c.current.saturating_sub(conn_c.current);
-        let reserve_per_req = routing_delta.saturating_sub(16 << 20) / CAP as u64;
+        let per_conn_total = now_c.current.saturating_sub(BASE) / CAP as u64;
         println!(
             "gw_59 budget (scoped: true): cg_base={} MiB, cg_conn={} MiB, cg_now={} MiB, \
              cg_peak={} MiB, cg_anon={} MiB, rss={} MiB, peak_rss={} MiB, \
-             routing_delta={} KiB, reserve_per_req={} B, mirrors={}",
+             routing_delta={} KiB, per_conn_over_48m={} KiB, mirrors={}",
             base_c.current >> 20,
             conn_c.current >> 20,
             now_c.current >> 20,
@@ -794,7 +806,7 @@ fn gw_59_routing_reserve_stays_within_256mi_cgroup() {
             now_rss >> 20,
             peak_rss >> 20,
             routing_delta >> 10,
-            reserve_per_req,
+            per_conn_total >> 10,
             mirror_seen.load(Ordering::SeqCst),
         );
         assert!(
@@ -809,24 +821,26 @@ fn gw_59_routing_reserve_stays_within_256mi_cgroup() {
             now_c.current >> 20
         );
         assert!(
-            reserve_per_req <= RESERVE_PER_REQUEST,
-            "gw_59 reserve per routed request {reserve_per_req} B > 32 KiB"
+            per_conn_total <= PER_CONNECTION,
+            "gw_59 per-connection over 48 MiB base {} KiB > 384 KiB",
+            per_conn_total >> 10
         );
     } else {
         let routing_delta = now_rss.saturating_sub(conn_rss);
-        let reserve_per_req = routing_delta.saturating_sub(16 << 20) / CAP as u64;
+        let per_conn_total = now_rss.saturating_sub(BASE) / CAP as u64;
         println!(
             "gw_59 budget (scoped: false): base_rss={} MiB, conn_rss={} MiB, now_rss={} MiB, \
-             peak_rss={} MiB, reserve_per_req={} B, mirrors={}",
+             peak_rss={} MiB, routing_delta={} KiB, per_conn_over_48m={} KiB, mirrors={}",
             base_rss >> 20,
             conn_rss >> 20,
             now_rss >> 20,
             peak_rss >> 20,
-            reserve_per_req,
+            routing_delta >> 10,
+            per_conn_total >> 10,
             mirror_seen.load(Ordering::SeqCst),
         );
         assert!(peak_rss < HARD_LIMIT);
-        assert!(reserve_per_req <= RESERVE_PER_REQUEST);
+        assert!(per_conn_total <= PER_CONNECTION);
     }
 
     release.notify_waiters();

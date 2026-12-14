@@ -64,6 +64,8 @@ pub(crate) struct ReqBody {
     count: Arc<RequestCount>,
     /// Copies the body for discovery (spec §6).
     tee: Option<Tee>,
+    /// Resets the gateway stream idle deadline when request body bytes arrive (`GW-58`).
+    idle: Option<Arc<crate::gateway::idle::IdleWatch>>,
 }
 
 /// The exchange being captured, shared by the request side, the response side and the tracker.
@@ -159,12 +161,28 @@ impl Tee {
 
 impl ReqBody {
     /// A body over `inner` with no observation.
+    #[cfg(test)]
     pub(crate) fn plain(inner: Incoming) -> ReqBody {
         ReqBody {
             inner,
             sized: false,
             count: Arc::default(),
             tee: None,
+            idle: None,
+        }
+    }
+
+    /// A body over `inner` that extends `idle` whenever body bytes arrive (`GW-58`).
+    pub(crate) fn with_idle(
+        inner: Incoming,
+        idle: Arc<crate::gateway::idle::IdleWatch>,
+    ) -> ReqBody {
+        ReqBody {
+            inner,
+            sized: false,
+            count: Arc::default(),
+            tee: None,
+            idle: Some(idle),
         }
     }
 }
@@ -182,6 +200,11 @@ impl Body for ReqBody {
         match &polled {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
+                    if !data.is_empty()
+                        && let Some(idle) = &this.idle
+                    {
+                        idle.touch();
+                    }
                     this.count
                         .bytes
                         .fetch_add(data.len() as u64, Ordering::Relaxed);
@@ -376,6 +399,7 @@ impl Tracker {
             sized: parts.headers.contains_key(header::CONTENT_LENGTH),
             count: request,
             tee,
+            idle: None,
         };
         (tracker, Request::from_parts(parts, body))
     }
