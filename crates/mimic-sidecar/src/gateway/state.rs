@@ -16,7 +16,9 @@ use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Unit;
 
 use super::config::GatewayConfig;
+use crate::listener::{Direction, DirectionLabel, TunnelMetrics};
 use crate::mesh::{MeshEnv, ResultLabel, Router, lock};
+use crate::red::{DEFAULT_MAX_AUTHORITIES, ProxyMetrics};
 
 /// A validated view paired with its pre-built selection table.
 pub(crate) struct Installed {
@@ -38,6 +40,11 @@ struct Inner {
     controller: bool,
     stale_after: Duration,
     env: MeshEnv,
+    proxy: ProxyMetrics,
+    active_fam: Family<DirectionLabel, Gauge>,
+    errors_fam: Family<DirectionLabel, Counter>,
+    active_gauge: Gauge,
+    accept_errors: Counter,
     installed: RwLock<Option<Arc<Installed>>>,
     held: Mutex<Option<Held>>,
     contact: Mutex<Contact>,
@@ -59,10 +66,18 @@ impl GatewayState {
             config.retry_buffer_total,
             config.retry_buffer,
         );
+        let (active_fam, errors_fam) = TunnelMetrics::gateway_families();
+        let (active_gauge, accept_errors) =
+            TunnelMetrics::gateway_handles(&active_fam, &errors_fam);
         GatewayState(Arc::new(Inner {
             controller: config.controller.is_some(),
             stale_after: config.stale_after,
             env,
+            proxy: ProxyMetrics::new(DEFAULT_MAX_AUTHORITIES),
+            active_fam,
+            errors_fam,
+            active_gauge,
+            accept_errors,
             installed: RwLock::new(None),
             held: Mutex::new(None),
             contact: Mutex::new(Contact {
@@ -104,6 +119,25 @@ impl GatewayState {
             self.0.endpoints.clone(),
         );
         self.0.env.register_metrics(metrics);
+        self.0.proxy.register_existing(metrics);
+        TunnelMetrics::register_conn_metrics_existing(
+            metrics,
+            &self.0.errors_fam,
+            &self.0.active_fam,
+            &[Direction::Gateway],
+        );
+    }
+
+    pub(crate) fn proxy(&self) -> &ProxyMetrics {
+        &self.0.proxy
+    }
+
+    pub(crate) fn active_gauge(&self) -> Gauge {
+        self.0.active_gauge.clone()
+    }
+
+    pub(crate) fn accept_error(&self) {
+        self.0.accept_errors.inc();
     }
 
     pub(crate) fn env(&self) -> &MeshEnv {

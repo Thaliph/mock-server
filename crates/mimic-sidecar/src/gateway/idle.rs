@@ -14,6 +14,7 @@ pub(crate) struct IdleWatch {
     origin: Instant,
     deadline_nanos: AtomicU64,
     logged: AtomicBool,
+    timed_out: AtomicBool,
     notify: Notify,
     conn_notify: Arc<Notify>,
 }
@@ -27,6 +28,7 @@ impl IdleWatch {
             origin,
             deadline_nanos: AtomicU64::new(nanos),
             logged: AtomicBool::new(false),
+            timed_out: AtomicBool::new(false),
             notify: Notify::new(),
             conn_notify,
         })
@@ -48,6 +50,7 @@ impl IdleWatch {
     }
 
     pub(crate) fn log_timeout(&self) {
+        self.timed_out.store(true, Ordering::Release);
         if !self.logged.swap(true, Ordering::AcqRel) {
             tracing::debug!(
                 result = "timeout",
@@ -55,6 +58,10 @@ impl IdleWatch {
                 "gateway stream idle timeout"
             );
         }
+    }
+
+    pub(crate) fn is_timed_out(&self) -> bool {
+        self.timed_out.load(Ordering::Acquire)
     }
 
     /// Resolves once `Instant::now() >= self.deadline()` without an intervening [`Self::touch`].

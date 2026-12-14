@@ -117,6 +117,15 @@ pub(crate) enum Protocol {
     Http2,
 }
 
+impl Protocol {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Protocol::Http1 => "http1",
+            Protocol::Http2 => "h2",
+        }
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

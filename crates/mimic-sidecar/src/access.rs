@@ -82,7 +82,8 @@ pub struct Exchange {
     /// Mesh-routed requests only: the number of tries (spec §7.9 "Retries").
     pub attempts: Option<u32>,
     /// Routed requests only (spec §7.9 "Routing"): the route that matched, `<namespace>/<name>`,
-    /// and the index of its rule.
+    /// and the index of its rule; gateway requests also record the winning `listener` name.
+    pub listener: Option<String>,
     pub route: Option<Arc<str>>,
     pub rule: Option<usize>,
     /// With `result: timeout`: the route timeout that expired, `request` or `backendRequest`.
@@ -162,6 +163,7 @@ pub fn exchange(e: &Exchange) {
         backend = e.backend.as_deref(),
         upstream = e.upstream.map(|a| a.to_string()).as_deref(),
         attempts = e.attempts,
+        listener = e.listener.as_deref(),
         route = e.route.as_deref(),
         rule = e.rule,
         timeout = e.timeout,
