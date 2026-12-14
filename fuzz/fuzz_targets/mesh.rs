@@ -24,10 +24,13 @@ fn check(text: &str, limits: &Limits) {
                 "an accepted contract is in bounds, in a view of mesh true"
             );
             let json = view.to_json();
-            let back = View::from_json(&json, &Limits {
-                max_view_bytes: json.len().max(limits.max_view_bytes),
-                ..limits.clone()
-            })
+            let back = View::from_json(
+                &json,
+                &Limits {
+                    max_view_bytes: json.len().max(limits.max_view_bytes),
+                    ..limits.clone()
+                },
+            )
             .expect("a view reads back");
             assert_eq!(back, view);
             assert_eq!(back.to_json(), json);

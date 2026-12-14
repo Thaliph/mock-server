@@ -5,9 +5,8 @@ use std::net::SocketAddr;
 use std::time::Instant;
 
 use hyper::body::{Body, Incoming};
-use hyper::header::HOST;
-use hyper::{Request, Response, StatusCode};
-use mimic_core::gateway::host::request_host;
+use hyper::{Request, Response, StatusCode, Version as HyperVersion};
+use mimic_core::gateway::edge::{EdgeRequest, Version, check, strip_request};
 use mimic_core::mesh::reason::Reason;
 use mimic_core::mesh::route::{Pick, draw};
 
@@ -15,7 +14,8 @@ use super::serve::PhaseGuard;
 use super::state::GatewayState;
 use crate::exchange::ReqBody;
 use crate::mesh::{
-    MeshBody, Protocol, RouteExec, answer, execute_route, field_list, request_parts,
+    MeshBody, Protocol, RouteExec, answer, execute_route, field_list, request_parts, strip_headers,
+    strip_hop_by_hop,
 };
 
 pub(crate) type BoxError = Box<dyn Error + Send + Sync + 'static>;
@@ -42,20 +42,56 @@ async fn route_inner(
     protocol: Protocol,
     dst: SocketAddr,
 ) -> Result<Response<MeshBody>, BoxError> {
-    let (head, body) = req.into_parts();
+    let (mut head, body) = req.into_parts();
     let close = protocol == Protocol::Http1 && !body.is_end_stream();
-    let authority = head
-        .uri
-        .authority()
-        .map(|a| a.as_str())
-        .or_else(|| head.headers.get(HOST).and_then(|v| v.to_str().ok()));
-    let Some(host) = authority.and_then(request_host) else {
-        return Ok(answer(
-            StatusCode::BAD_REQUEST,
-            Reason::InvalidRequest,
-            close,
-        ));
+    let version = if protocol == Protocol::Http2 {
+        Version::Http2
+    } else if head.version == HyperVersion::HTTP_10 {
+        Version::Http10
+    } else {
+        Version::Http11
     };
+
+    let host = {
+        let fields = field_list(&head);
+        let h1_abs;
+        let (target, authority) = if protocol == Protocol::Http2 {
+            (
+                head.uri.path_and_query().map_or("", |p| p.as_str()),
+                head.uri.authority().map(|a| a.as_str()),
+            )
+        } else {
+            let target = if head.uri.scheme().is_some() || head.uri.authority().is_some() {
+                h1_abs = head.uri.to_string();
+                h1_abs.as_str()
+            } else {
+                head.uri.path_and_query().map_or("", |p| p.as_str())
+            };
+            (target, None)
+        };
+        let edge_req = EdgeRequest {
+            version,
+            method: head.method.as_str(),
+            target,
+            authority,
+            fields: &fields,
+        };
+        match check(&edge_req) {
+            Ok(host) => host,
+            Err(reason) => {
+                let status = reason
+                    .status()
+                    .and_then(|s| StatusCode::from_u16(s).ok())
+                    .unwrap_or(StatusCode::BAD_REQUEST);
+                return Ok(answer(status, reason, protocol == Protocol::Http1 || close));
+            }
+        }
+    };
+
+    strip_headers(&mut head.headers, strip_request);
+    if protocol == Protocol::Http1 {
+        strip_hop_by_hop(&mut head.headers, true);
+    }
 
     let Some(installed) = state.current() else {
         return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
@@ -137,6 +173,7 @@ async fn route_inner(
         skip_faults_and_breaker: false,
         stale_cluster_only,
         allow_trusted_refusal: true,
+        strip_response_mimic: true,
         filters: rule_view.filters.as_ref(),
         timeouts: rule_view.timeouts.as_ref(),
         head,

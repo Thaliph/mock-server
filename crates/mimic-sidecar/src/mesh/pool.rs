@@ -299,6 +299,9 @@ pub(crate) fn failure(e: &hyper::Error, goaway: Option<u32>) -> mimic_core::mesh
     let mut cause = std::error::Error::source(e);
     while let Some(err) = cause {
         if let Some(h2) = err.downcast_ref::<h2::Error>() {
+            if !h2.is_remote() && !h2.is_io() {
+                return Failure::Response;
+            }
             let refused = h2.reason() == Some(h2::Reason::REFUSED_STREAM)
                 && h2.is_remote()
                 && !h2.is_go_away()

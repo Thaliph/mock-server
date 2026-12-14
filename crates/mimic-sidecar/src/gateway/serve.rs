@@ -16,10 +16,11 @@ use hyper::Request;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use mimic_core::mesh::head::{Reader, Stop};
 use mimic_core::proxy::H2_PREFACE;
 use mimic_runtime::admin::Readiness;
 use socket2::SockRef;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
@@ -27,7 +28,7 @@ use tokio::time::Instant;
 use super::config::GatewayConfig;
 use super::state::GatewayState;
 use crate::listener;
-use crate::mesh::Protocol;
+use crate::mesh::{Gate, Progress, Protocol, REFUSAL_LINGER, REFUSED};
 use crate::transport::Stream;
 
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
@@ -244,29 +245,39 @@ pub(crate) fn deadline(phase: &Phase, header: Duration, idle: Duration) -> Optio
     }
 }
 
-/// Holds a connection in `Phase::Busy` until the request and its response body end.
-pub(crate) struct PhaseGuard(watch::Sender<Phase>);
+/// Holds a connection in `Phase::Busy` until the request and its response body end, and signals
+/// the HTTP/1 `Gate` progress tracker when finished.
+pub(crate) struct PhaseGuard {
+    phase: watch::Sender<Phase>,
+    progress: Option<Arc<Progress>>,
+}
 
 impl PhaseGuard {
-    pub(crate) fn enter(phase: watch::Sender<Phase>) -> PhaseGuard {
+    pub(crate) fn enter(
+        phase: watch::Sender<Phase>,
+        progress: Option<Arc<Progress>>,
+    ) -> PhaseGuard {
         phase.send_modify(|p| {
             *p = match *p {
                 Phase::Busy(n) => Phase::Busy(n + 1),
                 _ => Phase::Busy(1),
             }
         });
-        PhaseGuard(phase)
+        PhaseGuard { phase, progress }
     }
 }
 
 impl Drop for PhaseGuard {
     fn drop(&mut self) {
-        self.0.send_modify(|p| {
+        self.phase.send_modify(|p| {
             *p = match *p {
                 Phase::Busy(n) if n > 1 => Phase::Busy(n - 1),
                 _ => Phase::Idle(Instant::now()),
             }
         });
+        if let Some(progress) = &self.progress {
+            progress.finish();
+        }
     }
 }
 
@@ -300,9 +311,11 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
         .unwrap_or_else(|e| e.into_inner())
         .push(stream.socket());
     let protocol = if h2 { Protocol::Http2 } else { Protocol::Http1 };
+    let progress = (!h2).then(|| Arc::new(Progress::default()));
     let service = {
         let gateway = gateway.clone();
         let phase = phase.clone();
+        let progress = progress.clone();
         service_fn(move |req: Request<Incoming>| {
             super::route::handle(
                 gateway.state.clone(),
@@ -310,7 +323,7 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
                 req,
                 protocol,
                 addr,
-                PhaseGuard::enter(phase.clone()),
+                PhaseGuard::enter(phase.clone(), progress.clone()),
             )
         })
     };
@@ -336,18 +349,53 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
             .max_pending_accept_reset_streams(H2_PENDING_ACCEPT_RESETS)
             .max_local_error_reset_streams(H2_LOCAL_ERROR_RESETS)
             .serve_connection(TokioIo::new(guarded), service);
+        let served = pin!(served);
         drive(served, |c| c.graceful_shutdown(), timers, stop, abort).await;
     } else {
         let watched = Watched {
             inner: stream,
             phase,
         };
-        let served = hyper::server::conn::http1::Builder::new()
+        let (gate, verdict) = Gate::new_with(
+            watched,
+            Reader::edge(),
+            || false,
+            progress.expect("http1 progress"),
+        );
+        let mut connection = hyper::server::conn::http1::Builder::new()
             .auto_date_header(false)
             .header_read_timeout(None)
             .max_buf_size(MAX_HEAD)
-            .serve_connection(TokioIo::new(watched), service);
-        drive(served, |c| c.graceful_shutdown(), timers, stop, abort).await;
+            .serve_connection(TokioIo::new(gate), service);
+        if drive(
+            Pin::new(&mut connection),
+            |c| c.graceful_shutdown(),
+            timers,
+            stop,
+            abort,
+        )
+        .await
+        {
+            let decided = verdict
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some((Stop::Refused { .. }, _)) = decided {
+                let mut client = connection
+                    .into_parts()
+                    .io
+                    .into_inner()
+                    .into_inner()
+                    .into_inner();
+                let _ = client.write_all(REFUSED).await;
+                let _ = client.shutdown().await;
+                let mut sink = [0u8; 4096];
+                let _ = tokio::time::timeout(REFUSAL_LINGER, async {
+                    while client.read(&mut sink).await.is_ok_and(|n| n > 0) {}
+                })
+                .await;
+            }
+        }
     }
 }
 
@@ -382,14 +430,14 @@ struct Timers {
 
 /// Drives `served` until it ends, the deadline of its phase passes (dropped), the abort
 /// (dropped) or the end of the grace; at the stop it is shut down gracefully, once.
+/// Returns `true` when `served` ran to completion (so the caller can recover the stream).
 async fn drive<F: Future>(
-    served: F,
+    mut served: Pin<&mut F>,
     graceful: impl FnOnce(Pin<&mut F>),
     timers: Timers,
     mut stop: watch::Receiver<bool>,
     mut abort: watch::Receiver<bool>,
-) {
-    let mut served = pin!(served);
+) -> bool {
     let mut graceful = Some(graceful);
     let mut phase = timers.phase.subscribe();
     loop {
@@ -401,13 +449,13 @@ async fn drive<F: Future>(
             }
         };
         tokio::select! {
-            _ = served.as_mut() => return,
+            _ = served.as_mut() => return true,
             // The phase moved: a new deadline.
             _ = phase.changed() => {}
             () = expired => {
                 let now = deadline(&phase.borrow(), timers.header, timers.idle);
                 if now.is_some_and(|due| due <= Instant::now()) {
-                    return;
+                    return false;
                 }
             }
             _ = stop.wait_for(|stop| *stop), if graceful.is_some() => {
@@ -415,7 +463,7 @@ async fn drive<F: Future>(
                     graceful(served.as_mut());
                 }
             }
-            _ = abort.wait_for(|abort| *abort) => return,
+            _ = abort.wait_for(|abort| *abort) => return false,
         }
     }
 }
@@ -492,6 +540,12 @@ impl AsyncWrite for WriteGated {
 struct Watched {
     inner: Stream,
     phase: watch::Sender<Phase>,
+}
+
+impl Watched {
+    fn into_inner(self) -> Stream {
+        self.inner
+    }
 }
 
 impl AsyncRead for Watched {

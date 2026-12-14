@@ -716,7 +716,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        target: [discovery, egress, asset, mock, load, grpc, mesh, mesh_head, mesh_strip]
+        target: [discovery, egress, asset, mock, load, grpc, mesh, mesh_head, mesh_strip, gateway]
     env:
       FUZZ_SECONDS: ${{ github.event_name == 'schedule' && 600 || 60 }}
       TARGET: ${{ matrix.target }}
