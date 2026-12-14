@@ -36,6 +36,7 @@ pub const LOAD_RUN_FIELD: &str = "mimic-load-run";
 /// `Unsupported` (`501`).
 pub fn check(req: &EdgeRequest) -> Result<Host, Reason> {
     let mut cl_count = 0usize;
+    let mut cl_valid = true;
     let mut te_count = 0usize;
     let mut te_chunked = true;
     let mut has_upgrade = false;
@@ -45,6 +46,9 @@ pub fn check(req: &EdgeRequest) -> Result<Host, Reason> {
     for &(name, value) in req.fields {
         if name.eq_ignore_ascii_case("content-length") {
             cl_count += 1;
+            if !is_valid_content_length(value) {
+                cl_valid = false;
+            }
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             te_count += 1;
             if !is_chunked(value) {
@@ -58,8 +62,10 @@ pub fn check(req: &EdgeRequest) -> Result<Host, Reason> {
         }
     }
 
-    if te_count > 0
-        && (cl_count > 0 || req.version != Version::Http11 || te_count != 1 || !te_chunked)
+    if (te_count > 0
+        && (cl_count > 0 || req.version != Version::Http11 || te_count != 1 || !te_chunked))
+        || cl_count > 1
+        || (cl_count == 1 && !cl_valid)
     {
         return Err(Reason::InvalidRequest);
     }
@@ -98,6 +104,15 @@ pub fn check(req: &EdgeRequest) -> Result<Host, Reason> {
         (None, None) => return Err(Reason::InvalidRequest),
     };
 
+    if req.version == Version::Http2
+        && !(req.target.starts_with('/') || (req.method == "OPTIONS" && req.target == "*"))
+    {
+        return Err(Reason::InvalidRequest);
+    }
+    let pre_query = req.target.split_once('?').map_or(req.target, |(h, _)| h);
+    if pre_query.contains('#') {
+        return Err(Reason::InvalidRequest);
+    }
     let (path, _) = split_target(req.target);
     if has_ambiguous_path(path) {
         return Err(Reason::InvalidRequest);
@@ -106,7 +121,7 @@ pub fn check(req: &EdgeRequest) -> Result<Host, Reason> {
     Ok(host)
 }
 
-fn is_chunked(value: &[u8]) -> bool {
+fn trim_ows(value: &[u8]) -> &[u8] {
     let start = value
         .iter()
         .position(|&b| b != b' ' && b != b'\t')
@@ -115,7 +130,21 @@ fn is_chunked(value: &[u8]) -> bool {
         .iter()
         .rposition(|&b| b != b' ' && b != b'\t')
         .map_or(start, |i| i + 1);
-    value[start..end].eq_ignore_ascii_case(b"chunked")
+    &value[start..end]
+}
+
+fn is_valid_content_length(value: &[u8]) -> bool {
+    let trimmed = trim_ows(value);
+    !trimmed.is_empty()
+        && trimmed.iter().all(|b| b.is_ascii_digit())
+        && std::str::from_utf8(trimmed)
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .is_some()
+}
+
+fn is_chunked(value: &[u8]) -> bool {
+    trim_ows(value).eq_ignore_ascii_case(b"chunked")
 }
 
 fn absolute_form_authority(target: &str) -> Option<&str> {

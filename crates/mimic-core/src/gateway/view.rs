@@ -68,11 +68,15 @@ pub struct Built {
 }
 
 /// Special addresses left out of the gateway view (§7.10, CVE-2021-25740): unspecified,
-/// loopback, link-local and multicast, after normalising IPv4-mapped IPv6 addresses.
+/// loopback, link-local, broadcast and multicast, after normalising IPv4-mapped IPv6 addresses.
 fn is_special(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => {
-            v4.is_unspecified() || v4.is_loopback() || v4.is_link_local() || v4.is_multicast()
+            v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
         }
         IpAddr::V6(v6) => {
             v6.is_unspecified()
@@ -81,6 +85,10 @@ fn is_special(ip: IpAddr) -> bool {
                 || v6.is_multicast()
         }
     }
+}
+
+fn valid_listener_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with("*.") && valid(name)
 }
 
 /// Builds the gateway view of `gateway` (`<namespace>/<name>`) using fixed `Limits::default()`.
@@ -107,7 +115,7 @@ pub fn build(snapshot: &Snapshot, attached: &Attached, gateway: &str) -> Option<
     let mut kept_names: Vec<(u16, String, Vec<&super::attach::AttachedRoute>)> = Vec::new();
     for (lname, lr) in attached_listeners {
         let hostname = lr.hostname.clone().unwrap_or_else(|| ANY.to_string());
-        if hostname != ANY && !valid(&hostname) {
+        if (hostname != ANY && !valid(&hostname)) || !valid_listener_name(lname) {
             continue;
         }
         kept_names.push((lr.port, lname.clone(), lr.routes.iter().collect()));
@@ -251,6 +259,7 @@ pub fn build(snapshot: &Snapshot, attached: &Attached, gateway: &str) -> Option<
                     c.generation,
                 );
             }
+            sv.ips.retain(|ip| !is_special(*ip));
             for eps in sv.endpoints.values_mut() {
                 eps.retain(|e| !is_special(e.ip));
             }
@@ -320,12 +329,18 @@ impl GatewayView {
                 return Err(format!("listeners over {MAX_LISTENERS}"));
             }
             for listener in list {
+                if !valid_listener_name(&listener.name) {
+                    return Err("a listener name is not valid".into());
+                }
                 if listener.hostname != ANY && !valid(&listener.hostname) {
                     return Err("a listener hostname is not valid".into());
                 }
                 for route in &listener.routes {
                     if !valid_key(&route.name) {
                         return Err("a route key is not <namespace>/<name>".into());
+                    }
+                    if route.hostnames.is_empty() {
+                        return Err("a route has no hostnames".into());
                     }
                     if route.hostnames.len() > MAX_ROUTE_HOSTNAMES {
                         return Err(format!("route over {MAX_ROUTE_HOSTNAMES} hostnames"));
@@ -363,13 +378,14 @@ impl GatewayView {
             if !service.routes.is_empty() {
                 return Err("a gateway service holds routes".into());
             }
-            if service
-                .endpoints
-                .values()
-                .flatten()
-                .any(|e| is_special(e.ip))
+            if service.ips.iter().any(|&ip| is_special(ip))
+                || service
+                    .endpoints
+                    .values()
+                    .flatten()
+                    .any(|e| is_special(e.ip))
             {
-                return Err("a gateway endpoint is a special address".into());
+                return Err("a gateway endpoint or service ip is a special address".into());
             }
         }
         for key in view
