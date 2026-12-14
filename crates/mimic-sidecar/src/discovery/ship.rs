@@ -78,13 +78,26 @@ impl Target {
     /// The controller the sidecar talks to (`MIMIC_CONTROLLER_URL` and its companions), or
     /// `None` when the URL is unset.
     pub fn from_env(env: &Env) -> Result<Option<Target>, ConfigError> {
-        env.optional(URL_VAR)
-            .map(|url| target(env, url))
-            .transpose()
+        let Some((url, ca, token_file)) = controller_target(env)? else {
+            return Ok(None);
+        };
+        Ok(Some(Target {
+            url,
+            ca,
+            token_file,
+            workload: env.required(WORKLOAD_VAR)?.to_string(),
+        }))
     }
 }
 
-fn target(env: &Env, url: &str) -> Result<Target, ConfigError> {
+/// Validates `MIMIC_CONTROLLER_URL` (`https://`), `MIMIC_CONTROLLER_CA` (PEM), and
+/// `MIMIC_TLS_TOKEN_FILE`, returning `None` when the URL is unset.
+pub(crate) fn controller_target(
+    env: &Env,
+) -> Result<Option<(String, String, PathBuf)>, ConfigError> {
+    let Some(url) = env.optional(URL_VAR) else {
+        return Ok(None);
+    };
     if !url.starts_with("https://") {
         return Err(ConfigError::invalid(
             URL_VAR,
@@ -100,12 +113,11 @@ fn target(env: &Env, url: &str) -> Result<Target, ConfigError> {
             "not a PEM certificate",
         ));
     }
-    Ok(Target {
-        url: url.trim_end_matches('/').to_string(),
-        ca: ca.to_string(),
-        token_file: PathBuf::from(env.optional(TOKEN_VAR).unwrap_or(crate::tls::DEFAULT_TOKEN)),
-        workload: env.required(WORKLOAD_VAR)?.to_string(),
-    })
+    Ok(Some((
+        url.trim_end_matches('/').to_string(),
+        ca.to_string(),
+        PathBuf::from(env.optional(TOKEN_VAR).unwrap_or(crate::tls::DEFAULT_TOKEN)),
+    )))
 }
 
 /// What the shipper takes from its [`super::Discovery`].

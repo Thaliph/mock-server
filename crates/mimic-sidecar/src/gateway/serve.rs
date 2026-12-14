@@ -29,6 +29,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
 
 use super::config::GatewayConfig;
+use super::state::GatewayState;
 use crate::listener;
 use crate::transport::Stream;
 
@@ -74,6 +75,7 @@ impl std::error::Error for BindError {
 /// State shared by the listeners and the connections of the role.
 pub struct Gateway {
     config: GatewayConfig,
+    state: GatewayState,
     /// Set once the last socket is bound.
     bound: AtomicBool,
     /// Set at [`Gateway::shutdown`].
@@ -101,8 +103,10 @@ impl Drop for Active {
 
 impl Gateway {
     pub fn new(config: GatewayConfig) -> Arc<Gateway> {
+        let state = GatewayState::new(&config);
         Arc::new(Gateway {
             slots: Arc::new(Semaphore::new(config.max_connections)),
+            state,
             config,
             bound: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
@@ -112,6 +116,10 @@ impl Gateway {
             #[cfg(test)]
             sockets: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    pub fn state(&self) -> &GatewayState {
+        &self.state
     }
 
     /// Binds `0.0.0.0:<port>`, then `[::]:<port>` when `ipv6`, for each port in order.
@@ -133,7 +141,8 @@ impl Gateway {
         Ok(bound)
     }
 
-    /// `/readyz`: `Ok` once every socket is bound, until the shutdown.
+    /// `/readyz`: `Ok` once every socket is bound and (when following a controller) a view is
+    /// held, until the shutdown.
     pub fn readiness(self: &Arc<Self>) -> Readiness {
         let gateway = self.clone();
         Readiness::new(move || {
@@ -142,7 +151,7 @@ impl Gateway {
             } else if !gateway.bound.load(Ordering::Acquire) {
                 Err("listeners not bound".to_string())
             } else {
-                Ok(())
+                gateway.state.ready()
             };
             async move { ready }
         })
@@ -543,6 +552,7 @@ mod tests {
             max_connections: 8,
             header_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(5),
+            ..GatewayConfig::default()
         });
         let listeners = gateway.bind(false).unwrap();
         let (listener, addr) = (&listeners[0].0, listeners[0].1);

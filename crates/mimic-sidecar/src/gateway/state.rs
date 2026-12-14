@@ -1,0 +1,230 @@
+//! The view state held in memory by the gateway role (spec §7.10, `GW-52`): view +
+//! selection table, generation regression protection, view age/staleness, and pull metrics.
+//! Never written to disk.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use mimic_core::gateway::table::GatewayTable;
+use mimic_core::gateway::view::GatewayView;
+use mimic_core::mesh::view::{ServiceView, generations_regress};
+use mimic_runtime::metrics::Metrics;
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::registry::Unit;
+
+use super::config::GatewayConfig;
+use crate::mesh::{ResultLabel, lock};
+
+/// A validated view paired with its pre-built selection table.
+#[allow(dead_code)]
+pub(crate) struct Installed {
+    pub(crate) view: Arc<GatewayView>,
+    pub(crate) table: Arc<GatewayTable>,
+}
+
+struct Held {
+    view: Arc<GatewayView>,
+    etag: String,
+}
+
+struct Contact {
+    at: Option<Instant>,
+    stale_warned: bool,
+}
+
+struct Inner {
+    controller: bool,
+    stale_after: Duration,
+    installed: RwLock<Option<Arc<Installed>>>,
+    held: Mutex<Option<Held>>,
+    contact: Mutex<Contact>,
+    seen: AtomicBool,
+    pulls: Family<ResultLabel, Counter>,
+    age: Gauge,
+    services: Gauge,
+    endpoints: Gauge,
+}
+
+/// Shared view state for the gateway role.
+#[derive(Clone)]
+pub struct GatewayState(Arc<Inner>);
+
+impl GatewayState {
+    pub fn new(config: &GatewayConfig) -> GatewayState {
+        GatewayState(Arc::new(Inner {
+            controller: config.controller.is_some(),
+            stale_after: config.stale_after,
+            installed: RwLock::new(None),
+            held: Mutex::new(None),
+            contact: Mutex::new(Contact {
+                at: None,
+                stale_warned: false,
+            }),
+            seen: AtomicBool::new(false),
+            pulls: Family::default(),
+            age: Gauge::default(),
+            services: Gauge::default(),
+            endpoints: Gauge::default(),
+        }))
+    }
+
+    pub fn register(&self, metrics: &mut Metrics) {
+        for result in ["ok", "not_modified", "older", "invalid", "error"] {
+            let _ = self.0.pulls.get_or_create(&ResultLabel { result });
+        }
+        let registry = metrics.registry_mut();
+        registry.register(
+            "mesh_view_pulls",
+            "Mesh view requests of the sidecar, by result",
+            self.0.pulls.clone(),
+        );
+        registry.register_with_unit(
+            "mesh_view_age",
+            "Time since the last 200 or 304 of the mesh view, 0 without a view",
+            Unit::Seconds,
+            self.0.age.clone(),
+        );
+        registry.register(
+            "mesh_view_services",
+            "Services in the mesh view held by the sidecar",
+            self.0.services.clone(),
+        );
+        registry.register(
+            "mesh_view_endpoints",
+            "Endpoints in the mesh view held by the sidecar",
+            self.0.endpoints.clone(),
+        );
+    }
+
+    pub(crate) fn pull(&self, result: &'static str) {
+        self.0.pulls.get_or_create(&ResultLabel { result }).inc();
+    }
+
+    pub(crate) fn etag(&self) -> Option<String> {
+        lock(&self.0.held).as_ref().map(|h| h.etag.clone())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn current(&self) -> Option<Arc<Installed>> {
+        self.0
+            .installed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn regresses(&self, view: &GatewayView) -> bool {
+        let held = lock(&self.0.held);
+        let Some(held) = held.as_ref() else {
+            return false;
+        };
+        generations_regress(
+            &held.view.generations,
+            &view.generations,
+            &held.view.services,
+            &view.services,
+        )
+    }
+
+    pub(crate) fn offer(&self, view: Arc<GatewayView>, etag: &str) -> bool {
+        if self.regresses(&view) {
+            return false;
+        }
+        let table = Arc::new(GatewayTable::new(&view));
+        let services = view.services.len();
+        let endpoints: usize = view
+            .services
+            .values()
+            .map(ServiceView::endpoint_count)
+            .sum();
+        *self.0.installed.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(Installed {
+            view: view.clone(),
+            table,
+        }));
+        self.0
+            .services
+            .set(i64::try_from(services).unwrap_or(i64::MAX));
+        self.0
+            .endpoints
+            .set(i64::try_from(endpoints).unwrap_or(i64::MAX));
+        *lock(&self.0.held) = Some(Held {
+            view,
+            etag: etag.to_string(),
+        });
+        self.0.seen.store(true, Ordering::Release);
+        {
+            let mut c = lock(&self.0.contact);
+            c.at = Some(Instant::now());
+            c.stale_warned = false;
+        }
+        tracing::info!(
+            target: "mesh",
+            services,
+            endpoints,
+            etag,
+            "mesh view applied"
+        );
+        true
+    }
+
+    pub(crate) fn touch(&self) {
+        let mut c = lock(&self.0.contact);
+        c.at = Some(Instant::now());
+        c.stale_warned = false;
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn stale(&self) -> bool {
+        lock(&self.0.contact)
+            .at
+            .is_some_and(|at| at.elapsed() >= self.0.stale_after)
+    }
+
+    pub(crate) fn ready(&self) -> Result<(), String> {
+        if !self.0.controller || self.0.seen.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err("waiting for the gateway view".to_string())
+        }
+    }
+
+    pub(crate) fn tick(&self) {
+        let (age, warn) = {
+            let mut c = lock(&self.0.contact);
+            let Some(at) = c.at else {
+                return;
+            };
+            let age = at.elapsed();
+            let warn = age >= self.0.stale_after && !std::mem::replace(&mut c.stale_warned, true);
+            (age, warn)
+        };
+        self.0
+            .age
+            .set(i64::try_from(age.as_secs()).unwrap_or(i64::MAX));
+        if warn {
+            tracing::warn!(
+                target: "mesh",
+                age_seconds = age.as_secs(),
+                stale_after_seconds = self.0.stale_after.as_secs(),
+                "mesh view stale"
+            );
+        }
+    }
+
+    pub async fn run_age(self, stop: impl std::future::Future<Output = ()>) {
+        let ticking = async {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                interval.tick().await;
+                self.tick();
+            }
+        };
+        tokio::select! {
+            () = stop => {}
+            () = ticking => {}
+        }
+    }
+}

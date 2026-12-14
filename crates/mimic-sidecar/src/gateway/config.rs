@@ -3,22 +3,35 @@
 
 use std::collections::BTreeSet;
 use std::ops::RangeInclusive;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use mimic_core::gateway::ADMIN_PORT;
+use mimic_core::gateway::host::valid as valid_hostname;
 use mimic_runtime::config::{ConfigError, Env};
 
+use crate::discovery::controller_target;
 use crate::listener;
-use crate::mesh::duration_in;
+use crate::mesh::{
+    CONNECT_VAR, ENDPOINT_LABELS_VAR, KIB, MIB, POOL_IDLE_VAR, RETRY_BUFFER_VAR, RETRY_TOTAL_VAR,
+    STALE_VAR, duration, duration_in, number, size,
+};
 
 const ROLE_VAR: &str = "MIMIC_ROLE";
 const PORTS_VAR: &str = "MIMIC_GATEWAY_PORTS";
 const HEADER_TIMEOUT_VAR: &str = "MIMIC_GATEWAY_HEADER_TIMEOUT";
 const IDLE_TIMEOUT_VAR: &str = "MIMIC_GATEWAY_IDLE_TIMEOUT";
+const STREAM_IDLE_TIMEOUT_VAR: &str = "MIMIC_GATEWAY_STREAM_IDLE_TIMEOUT";
+const DRAIN_DELAY_VAR: &str = "MIMIC_GATEWAY_DRAIN_DELAY";
+const GATEWAY_NAME_VAR: &str = "MIMIC_GATEWAY_NAME";
+
 const HEADER_TIMEOUT_RANGE: RangeInclusive<Duration> =
     Duration::from_secs(1)..=Duration::from_secs(5 * 60);
 const IDLE_TIMEOUT_RANGE: RangeInclusive<Duration> =
     Duration::from_secs(1)..=Duration::from_secs(60 * 60);
+const STREAM_IDLE_TIMEOUT_RANGE: RangeInclusive<Duration> =
+    Duration::from_secs(1)..=Duration::from_secs(60 * 60);
+const DRAIN_DELAY_RANGE: RangeInclusive<Duration> = Duration::ZERO..=Duration::from_secs(60);
 
 /// What `mimic-sidecar` runs as (`MIMIC_ROLE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +60,15 @@ pub const MAX_PORTS: usize = 64;
 /// Longest `MIMIC_GATEWAY_PORTS` value: `MAX_PORTS` ports of 5 digits and their commas.
 const MAX_PORTS_LEN: usize = MAX_PORTS * 6;
 
+/// Where the gateway pulls its view when `MIMIC_CONTROLLER_URL` is set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayController {
+    pub url: String,
+    pub ca: String,
+    pub token_file: PathBuf,
+    pub gateway_name: String,
+}
+
 /// The gateway role's configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayConfig {
@@ -56,29 +78,147 @@ pub struct GatewayConfig {
     pub header_timeout: Duration,
     /// An idle keep-alive connection is closed after this long.
     pub idle_timeout: Duration,
+    /// A routed request with no head or body progress for this long is ended.
+    pub stream_idle_timeout: Duration,
+    /// After `SIGTERM`, how long listeners keep accepting while `/readyz` is `503`.
+    pub drain_delay: Duration,
     /// Connections served at once, over all listeners together.
     pub max_connections: usize,
+    /// Optional controller target (`MIMIC_CONTROLLER_URL`).
+    pub controller: Option<GatewayController>,
+    /// `MIMIC_MESH_STALE_AFTER`.
+    pub stale_after: Duration,
+    /// `MIMIC_MESH_CONNECT_TIMEOUT`.
+    pub connect_timeout: Duration,
+    /// `MIMIC_MESH_POOL_IDLE_TIMEOUT`.
+    pub pool_idle_timeout: Duration,
+    /// `MIMIC_MESH_RETRY_BUFFER`.
+    pub retry_buffer: usize,
+    /// `MIMIC_MESH_RETRY_BUFFER_TOTAL`.
+    pub retry_buffer_total: usize,
+    /// `MIMIC_METRICS_MAX_ENDPOINTS`.
+    pub max_endpoint_labels: usize,
+}
+
+impl Default for GatewayConfig {
+    fn default() -> GatewayConfig {
+        GatewayConfig {
+            ports: Vec::new(),
+            header_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(60),
+            stream_idle_timeout: Duration::from_secs(300),
+            drain_delay: Duration::from_secs(5),
+            max_connections: listener::DEFAULT_MAX_CONNECTIONS,
+            controller: None,
+            stale_after: Duration::from_secs(60),
+            connect_timeout: Duration::from_secs(2),
+            pool_idle_timeout: Duration::from_secs(90),
+            retry_buffer: 64 * KIB,
+            retry_buffer_total: 8 * MIB,
+            max_endpoint_labels: 256,
+        }
+    }
 }
 
 impl GatewayConfig {
-    pub fn from_env(env: &Env) -> Result<GatewayConfig, ConfigError> {
+    pub fn from_env(env: &Env, shutdown_grace: Duration) -> Result<GatewayConfig, ConfigError> {
+        let defaults = GatewayConfig::default();
+        let drain_delay = duration_in(
+            env,
+            DRAIN_DELAY_VAR,
+            defaults.drain_delay,
+            DRAIN_DELAY_RANGE,
+            "expected a duration from 0s to 60s",
+        )?;
+        if drain_delay >= shutdown_grace {
+            return Err(ConfigError::invalid(
+                DRAIN_DELAY_VAR,
+                env.optional(DRAIN_DELAY_VAR).unwrap_or("5s"),
+                "must be less than MIMIC_SHUTDOWN_GRACE",
+            ));
+        }
+        let controller = match controller_target(env)? {
+            Some((url, ca, token_file)) => {
+                let gateway_name = env.required(GATEWAY_NAME_VAR)?;
+                if gateway_name.is_empty()
+                    || gateway_name.starts_with("*.")
+                    || !valid_hostname(gateway_name)
+                {
+                    return Err(ConfigError::invalid(
+                        GATEWAY_NAME_VAR,
+                        gateway_name,
+                        "expected a DNS-1123 subdomain of at most 253 characters",
+                    ));
+                }
+                Some(GatewayController {
+                    url,
+                    ca,
+                    token_file,
+                    gateway_name: gateway_name.to_string(),
+                })
+            }
+            None => None,
+        };
         Ok(GatewayConfig {
             ports: ports(env.required(PORTS_VAR)?)?,
             header_timeout: duration_in(
                 env,
                 HEADER_TIMEOUT_VAR,
-                Duration::from_secs(10),
+                defaults.header_timeout,
                 HEADER_TIMEOUT_RANGE,
                 "expected a duration from 1s to 5m",
             )?,
             idle_timeout: duration_in(
                 env,
                 IDLE_TIMEOUT_VAR,
-                Duration::from_secs(60),
+                defaults.idle_timeout,
                 IDLE_TIMEOUT_RANGE,
                 "expected a duration from 1s to 1h",
             )?,
+            stream_idle_timeout: duration_in(
+                env,
+                STREAM_IDLE_TIMEOUT_VAR,
+                defaults.stream_idle_timeout,
+                STREAM_IDLE_TIMEOUT_RANGE,
+                "expected a duration from 1s to 1h",
+            )?,
+            drain_delay,
             max_connections: listener::max_connections(env)?,
+            controller,
+            stale_after: duration(
+                env,
+                STALE_VAR,
+                defaults.stale_after,
+                Duration::from_secs(1),
+                Duration::from_secs(3600),
+            )?,
+            connect_timeout: duration(
+                env,
+                CONNECT_VAR,
+                defaults.connect_timeout,
+                Duration::from_millis(100),
+                Duration::from_secs(10),
+            )?,
+            pool_idle_timeout: duration(
+                env,
+                POOL_IDLE_VAR,
+                defaults.pool_idle_timeout,
+                Duration::from_secs(1),
+                Duration::from_secs(3600),
+            )?,
+            retry_buffer: size(env, RETRY_BUFFER_VAR, defaults.retry_buffer, 0..=MIB)?,
+            retry_buffer_total: size(
+                env,
+                RETRY_TOTAL_VAR,
+                defaults.retry_buffer_total,
+                MIB..=64 * MIB,
+            )?,
+            max_endpoint_labels: number(
+                env,
+                ENDPOINT_LABELS_VAR,
+                defaults.max_endpoint_labels,
+                10_000,
+            )?,
         })
     }
 }
@@ -128,9 +268,12 @@ mod tests {
     }
 
     fn ports(value: &str) -> Result<Vec<u16>, String> {
-        GatewayConfig::from_env(&env(&[("MIMIC_GATEWAY_PORTS", value)]))
-            .map(|c| c.ports)
-            .map_err(|e| e.to_string())
+        GatewayConfig::from_env(
+            &env(&[("MIMIC_GATEWAY_PORTS", value)]),
+            Duration::from_secs(30),
+        )
+        .map(|c| c.ports)
+        .map_err(|e| e.to_string())
     }
 
     #[test]
@@ -201,15 +344,19 @@ mod tests {
 
     #[test]
     fn gw_18_timeouts_default_and_bounds() {
-        let config = GatewayConfig::from_env(&env(&[("MIMIC_GATEWAY_PORTS", "80")])).unwrap();
+        let grace = Duration::from_secs(30);
+        let config =
+            GatewayConfig::from_env(&env(&[("MIMIC_GATEWAY_PORTS", "80")]), grace).unwrap();
         assert_eq!(config.header_timeout, Duration::from_secs(10));
         assert_eq!(config.idle_timeout, Duration::from_secs(60));
+        assert_eq!(config.stream_idle_timeout, Duration::from_secs(300));
+        assert_eq!(config.drain_delay, Duration::from_secs(5));
         assert_eq!(
             config.max_connections,
             crate::listener::DEFAULT_MAX_CONNECTIONS
         );
         let with = |var: &str, value: &str| {
-            GatewayConfig::from_env(&env(&[("MIMIC_GATEWAY_PORTS", "80"), (var, value)]))
+            GatewayConfig::from_env(&env(&[("MIMIC_GATEWAY_PORTS", "80"), (var, value)]), grace)
         };
         let header = "MIMIC_GATEWAY_HEADER_TIMEOUT";
         let idle = "MIMIC_GATEWAY_IDLE_TIMEOUT";
@@ -246,5 +393,51 @@ mod tests {
             4
         );
         assert!(with("MIMIC_MAX_CONNECTIONS", "0").is_err());
+    }
+
+    #[test]
+    fn gw_52_controller_and_tuning_bounds() {
+        let grace = Duration::from_secs(30);
+        let with = |extra: &[(&str, &str)]| {
+            let mut pairs = vec![("MIMIC_GATEWAY_PORTS", "80")];
+            pairs.extend_from_slice(extra);
+            GatewayConfig::from_env(&env(&pairs), grace)
+        };
+        assert_eq!(
+            with(&[("MIMIC_GATEWAY_STREAM_IDLE_TIMEOUT", "1s")])
+                .unwrap()
+                .stream_idle_timeout,
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            with(&[("MIMIC_GATEWAY_DRAIN_DELAY", "0s")])
+                .unwrap()
+                .drain_delay,
+            Duration::ZERO
+        );
+        assert_eq!(
+            with(&[("MIMIC_MESH_RETRY_BUFFER", "128Ki")])
+                .unwrap()
+                .retry_buffer,
+            128 * KIB
+        );
+        assert_eq!(
+            with(&[("MIMIC_MESH_RETRY_BUFFER_TOTAL", "16Mi")])
+                .unwrap()
+                .retry_buffer_total,
+            16 * MIB
+        );
+        assert!(
+            with(&[("MIMIC_MESH_STALE_AFTER", "0s")])
+                .unwrap_err()
+                .to_string()
+                .contains("MIMIC_MESH_STALE_AFTER")
+        );
+        assert!(
+            with(&[("MIMIC_MESH_RETRY_BUFFER_TOTAL", "512Ki")])
+                .unwrap_err()
+                .to_string()
+                .contains("MIMIC_MESH_RETRY_BUFFER_TOTAL")
+        );
     }
 }

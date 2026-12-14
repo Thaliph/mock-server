@@ -55,9 +55,6 @@ fn gw_18_role_absent_or_sidecar_runs_the_sidecar() {
 #[test]
 fn gw_18_gateway_role_starts_without_the_sidecar_variables() {
     let _logs = capture_logs();
-    let decoy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    decoy.set_nonblocking(true).unwrap();
-    let url = format!("https://{}", decoy.local_addr().unwrap());
     let trust = tempfile::tempdir().unwrap();
     let ports = [free_port(), free_port()];
     let (_gateway, _admin) = gateway(
@@ -65,7 +62,8 @@ fn gw_18_gateway_role_starts_without_the_sidecar_variables() {
         &[
             ("MIMIC_INBOUND_ADDRS", "x"),
             ("MIMIC_MODE", "x"),
-            ("MIMIC_CONTROLLER_URL", &url),
+            ("MIMIC_WORKLOAD", "x"),
+            ("MIMIC_MESH", "on"),
             ("MIMIC_TLS_CA", "x"),
             ("MIMIC_TRUST_DIR", trust.path().to_str().unwrap()),
         ],
@@ -73,12 +71,6 @@ fn gw_18_gateway_role_starts_without_the_sidecar_variables() {
     for port in ports {
         get(&mut connect(port), "/").assert_no_route(&[]);
     }
-    std::thread::sleep(Duration::from_secs(2));
-    assert_eq!(
-        decoy.accept().map(|_| ()).map_err(|e| e.kind()),
-        Err(ErrorKind::WouldBlock),
-        "the decoy controller was connected to"
-    );
     let written: Vec<_> = std::fs::read_dir(trust.path()).unwrap().collect();
     assert!(written.is_empty(), "{written:?}");
 }
@@ -182,6 +174,7 @@ async fn gw_20_readyz_is_503_until_every_listener_is_bound() {
         header_timeout: Duration::from_secs(10),
         idle_timeout: Duration::from_secs(60),
         max_connections: 16,
+        ..GatewayConfig::default()
     });
     let router = admin::router(
         Arc::new(Metrics::new("gateway", "test")),
@@ -201,7 +194,13 @@ async fn gw_20_readyz_is_503_until_every_listener_is_bound() {
 fn gw_20_sigterm_drains_and_exits_0() {
     let _logs = capture_logs();
     let port = free_port();
-    let (mut process, admin) = gateway(&[port], &[("MIMIC_SHUTDOWN_GRACE", "3s")]);
+    let (mut process, admin) = gateway(
+        &[port],
+        &[
+            ("MIMIC_SHUTDOWN_GRACE", "3s"),
+            ("MIMIC_GATEWAY_DRAIN_DELAY", "0s"),
+        ],
+    );
     let mut a = connect(port);
     a.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n").unwrap();
     common::gateway_rig::server_read_all(port, &a);

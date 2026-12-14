@@ -5,7 +5,7 @@
 
 mod admit;
 mod dial;
-mod follow;
+pub(crate) mod follow;
 mod gate;
 mod metrics;
 mod pool;
@@ -46,23 +46,23 @@ pub(crate) use router::Backend;
 pub(crate) use serve::{Ended, Head, Serving, head_kind, serve};
 
 const MESH_VAR: &str = "MIMIC_MESH";
-const STALE_VAR: &str = "MIMIC_MESH_STALE_AFTER";
+pub(crate) const STALE_VAR: &str = "MIMIC_MESH_STALE_AFTER";
 const STARTUP_VAR: &str = "MIMIC_MESH_STARTUP_WAIT";
 const SERVICES_VAR: &str = "MIMIC_MESH_MAX_SERVICES";
 const ENDPOINTS_VAR: &str = "MIMIC_MESH_MAX_ENDPOINTS";
 const BYTES_VAR: &str = "MIMIC_MESH_MAX_VIEW_BYTES";
-const POOL_IDLE_VAR: &str = "MIMIC_MESH_POOL_IDLE_TIMEOUT";
-const CONNECT_VAR: &str = "MIMIC_MESH_CONNECT_TIMEOUT";
+pub(crate) const POOL_IDLE_VAR: &str = "MIMIC_MESH_POOL_IDLE_TIMEOUT";
+pub(crate) const CONNECT_VAR: &str = "MIMIC_MESH_CONNECT_TIMEOUT";
 const OPAQUE_VAR: &str = "MIMIC_MESH_OPAQUE_PORTS";
-const RETRY_BUFFER_VAR: &str = "MIMIC_MESH_RETRY_BUFFER";
-const RETRY_TOTAL_VAR: &str = "MIMIC_MESH_RETRY_BUFFER_TOTAL";
-const ENDPOINT_LABELS_VAR: &str = "MIMIC_METRICS_MAX_ENDPOINTS";
+pub(crate) const RETRY_BUFFER_VAR: &str = "MIMIC_MESH_RETRY_BUFFER";
+pub(crate) const RETRY_TOTAL_VAR: &str = "MIMIC_MESH_RETRY_BUFFER_TOTAL";
+pub(crate) const ENDPOINT_LABELS_VAR: &str = "MIMIC_METRICS_MAX_ENDPOINTS";
 
-const KIB: usize = 1024;
-const MIB: usize = 1024 * KIB;
+pub(crate) const KIB: usize = 1024;
+pub(crate) const MIB: usize = 1024 * KIB;
 
 /// A held request lasts as long as the controller's `MIMIC_MESH_WATCH_TIMEOUT` (at most 10 m).
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(11 * 60);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(11 * 60);
 /// The period of the admission signals (spec §4.1 "Signals").
 const SIGNALS_TICK: Duration = Duration::from_millis(100);
 
@@ -256,7 +256,7 @@ fn opaque_ports(env: &Env) -> Result<std::collections::BTreeSet<u16>, ConfigErro
     Ok(ports)
 }
 
-fn duration(
+pub(crate) fn duration(
     env: &Env,
     var: &str,
     default: Duration,
@@ -291,7 +291,12 @@ pub(crate) fn duration_in(
     ))
 }
 
-fn number(env: &Env, var: &str, default: usize, max: usize) -> Result<usize, ConfigError> {
+pub(crate) fn number(
+    env: &Env,
+    var: &str,
+    default: usize,
+    max: usize,
+) -> Result<usize, ConfigError> {
     let value = env.parse_or(var, default)?;
     if (1..=max).contains(&value) {
         return Ok(value);
@@ -312,7 +317,7 @@ fn human(bytes: usize) -> String {
     }
 }
 
-fn size(
+pub(crate) fn size(
     env: &Env,
     var: &str,
     default: usize,
@@ -426,8 +431,8 @@ impl Table {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
-struct ResultLabel {
-    result: &'static str,
+pub(crate) struct ResultLabel {
+    pub(crate) result: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
@@ -490,7 +495,7 @@ impl Default for MeshState {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -675,17 +680,12 @@ impl MeshState {
         let Some(held) = held.as_ref() else {
             return false;
         };
-        let lower = |old: &std::collections::BTreeMap<String, i64>,
-                     new: &std::collections::BTreeMap<String, i64>| {
-            old.iter()
-                .any(|(key, generation)| new.get(key).is_some_and(|n| n < generation))
-        };
-        lower(&held.view.generations, &view.generations)
-            || held.view.services.iter().any(|(key, service)| {
-                view.services
-                    .get(key)
-                    .is_some_and(|n| lower(&service.generations, &n.generations))
-            })
+        mimic_core::mesh::view::generations_regress(
+            &held.view.generations,
+            &view.generations,
+            &held.view.services,
+            &view.services,
+        )
     }
 
     /// Applies a pulled view unless it is older than the one held (design §4.3).
