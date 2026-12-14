@@ -33,8 +33,8 @@
 {{- fail (printf "gateway.maxConnections %v must be a whole number from 1 to 1000000" $maxRaw) }}
 {{- end }}
 {{- $memoryBytes := include "mimic.memoryBytes" (dict "name" "gateway.resources.limits.memory" "value" $memory) | int64 }}
-{{- if gt (add (mul $maxConnections 393216) 33554432) $memoryBytes }}
-{{- fail (printf "gateway.maxConnections %d x 384 KiB + 32 MiB is more than gateway.resources.limits.memory %v: lower the cap or raise the limit (spec §7.10)" $maxConnections $memory) }}
+{{- if gt (add (mul $maxConnections 393216) 50331648) $memoryBytes }}
+{{- fail (printf "gateway.maxConnections %d x 384 KiB + 48 MiB is more than gateway.resources.limits.memory %v: lower the cap or raise the limit (spec §7.10)" $maxConnections $memory) }}
 {{- end }}
 {{- $admittedKeys := list }}
 {{- range .Values.gateway.admittedAnnotations }}
@@ -49,6 +49,7 @@
 {{- /* A CEL map literal holds one value type: dyn() mixes them, else the API server refuses the policy. */}}
 {{- $dp := "!variables.isDeployment || (" }}
 {{- $dc := "!variables.isDeployment || (size(variables.pod.containers) == 1 && " }}
+{{- $controllerUrl := printf "https://%s.%s.svc:%v" (include "mimic.controllerService" .) .Release.Namespace .Values.controller.sidecarApiPort }}
 # The mimic Gateway (spec §7.10, M6): the class, the namespaced write RBAC and the admission policy
 # that restricts what the controller may write with it. Messages name the field that refused the object.
 apiVersion: gateway.networking.k8s.io/v1
@@ -269,10 +270,28 @@ spec:
     - expression: '{{ $dc }}!has(variables.container.envFrom) || size(variables.container.envFrom) == 0)'
       message: "gateway deployment: envFrom must be absent"
     - expression: >-
-        {{ $dc }}(!has(variables.pod.volumes) || size(variables.pod.volumes) == 0)
-        && (!has(variables.container.volumeMounts) || size(variables.container.volumeMounts) == 0)
+        {{ $dc }}has(variables.pod.volumes) && size(variables.pod.volumes) == 1
+        && variables.pod.volumes.all(v,
+        v.all(k, k in ['name', 'projected'])
+        && v.name == 'mimic-token'
+        && has(v.projected)
+        && v.projected.all(k, k in ['sources', 'defaultMode'])
+        && (!has(v.projected.defaultMode) || v.projected.defaultMode == 420)
+        && has(v.projected.sources) && size(v.projected.sources) == 1
+        && v.projected.sources[0].all(k, k in ['serviceAccountToken'])
+        && has(v.projected.sources[0].serviceAccountToken)
+        && v.projected.sources[0].serviceAccountToken.all(k, k in ['audience', 'expirationSeconds', 'path'])
+        && has(v.projected.sources[0].serviceAccountToken.audience) && v.projected.sources[0].serviceAccountToken.audience == 'mimic.platform.io'
+        && has(v.projected.sources[0].serviceAccountToken.expirationSeconds) && v.projected.sources[0].serviceAccountToken.expirationSeconds == 3600
+        && has(v.projected.sources[0].serviceAccountToken.path) && v.projected.sources[0].serviceAccountToken.path == 'token')
+        && has(variables.container.volumeMounts) && size(variables.container.volumeMounts) == 1
+        && variables.container.volumeMounts.all(m,
+        m.all(k, k in ['mountPath', 'name', 'readOnly'])
+        && m.name == 'mimic-token'
+        && m.mountPath == '/var/run/secrets/mimic.platform.io'
+        && has(m.readOnly) && m.readOnly == true)
         && (!has(variables.container.volumeDevices) || size(variables.container.volumeDevices) == 0))
-      message: "gateway deployment: volumes, volumeMounts and volumeDevices must be absent"
+      message: "gateway deployment: volumes must be only mimic-token projected serviceAccountToken, volumeMounts readOnly at /var/run/secrets/mimic.platform.io, and volumeDevices absent"
 {{- range $probe := list "readinessProbe" "livenessProbe" "startupProbe" }}
     - expression: >-
         {{ $dc }}!has(variables.container.{{ $probe }}) || (
@@ -353,23 +372,26 @@ spec:
         {{ $dc }}has(variables.container.resources) && variables.container.resources == {{ toJson .Values.gateway.resources }})
       message: "gateway deployment: resources must be those of gateway.resources"
     - expression: >-
-        {{ $dp }}variables.pod.all(k, k in ['containers', 'automountServiceAccountToken', 'enableServiceLinks', 'securityContext', 'topologySpreadConstraints', 'dnsPolicy', 'restartPolicy', 'terminationGracePeriodSeconds', 'schedulerName'])
+        {{ $dp }}variables.pod.all(k, k in ['containers', 'volumes', 'automountServiceAccountToken', 'enableServiceLinks', 'securityContext', 'topologySpreadConstraints', 'dnsPolicy', 'restartPolicy', 'terminationGracePeriodSeconds', 'schedulerName'])
         && (!has(variables.pod.dnsPolicy) || variables.pod.dnsPolicy == 'ClusterFirst')
         && (!has(variables.pod.restartPolicy) || variables.pod.restartPolicy == 'Always')
         && (!has(variables.pod.terminationGracePeriodSeconds) || variables.pod.terminationGracePeriodSeconds == 30))
-      message: "gateway deployment: pod spec keys must be containers, automountServiceAccountToken, enableServiceLinks, securityContext, topologySpreadConstraints, and dnsPolicy ClusterFirst, restartPolicy Always, terminationGracePeriodSeconds 30 and schedulerName at their defaults"
+      message: "gateway deployment: pod spec keys must be containers, volumes, automountServiceAccountToken, enableServiceLinks, securityContext, topologySpreadConstraints, and dnsPolicy ClusterFirst, restartPolicy Always, terminationGracePeriodSeconds 30 and schedulerName at their defaults"
     - expression: >-
-        {{ $dc }}variables.container.all(k, k in ['name', 'image', 'command', 'env', 'ports', 'readinessProbe', 'livenessProbe', 'resources', 'securityContext', 'imagePullPolicy', 'terminationMessagePath', 'terminationMessagePolicy'])
+        {{ $dc }}variables.container.all(k, k in ['name', 'image', 'command', 'env', 'ports', 'volumeMounts', 'readinessProbe', 'livenessProbe', 'resources', 'securityContext', 'imagePullPolicy', 'terminationMessagePath', 'terminationMessagePolicy'])
         && variables.container.name == 'gateway'
         && (!has(variables.container.imagePullPolicy) || variables.container.imagePullPolicy == 'IfNotPresent')
         && (!has(variables.container.terminationMessagePath) || variables.container.terminationMessagePath == '/dev/termination-log')
         && (!has(variables.container.terminationMessagePolicy) || variables.container.terminationMessagePolicy == 'File'))
-      message: "gateway deployment: container keys must be name gateway, image, command, env, ports, readinessProbe, livenessProbe, resources, securityContext, and imagePullPolicy, terminationMessagePath and terminationMessagePolicy at their defaults"
+      message: "gateway deployment: container keys must be name gateway, image, command, env, ports, volumeMounts, readinessProbe, livenessProbe, resources, securityContext, and imagePullPolicy, terminationMessagePath and terminationMessagePolicy at their defaults"
     - expression: >-
-        {{ $dc }}has(variables.container.env) && size(variables.container.env) == 4
-        && ['MIMIC_GATEWAY_PORTS', 'MIMIC_LOG', 'MIMIC_MAX_CONNECTIONS', 'MIMIC_ROLE'].all(n, variables.container.env.exists(e, e.name == n))
-        && variables.container.env.all(e, e.all(k, k in ['name', 'value'])))
-      message: "gateway deployment: env names must be exactly MIMIC_GATEWAY_PORTS, MIMIC_LOG, MIMIC_MAX_CONNECTIONS and MIMIC_ROLE, each with a literal value"
+        {{ $dc }}has(variables.container.env) && size(variables.container.env) == 7
+        && ['MIMIC_CONTROLLER_CA', 'MIMIC_CONTROLLER_URL', 'MIMIC_GATEWAY_NAME', 'MIMIC_GATEWAY_PORTS', 'MIMIC_LOG', 'MIMIC_MAX_CONNECTIONS', 'MIMIC_ROLE'].all(n, variables.container.env.exists(e, e.name == n))
+        && variables.container.env.all(e, e.all(k, k in ['name', 'value']))
+        && variables.container.env.exists(e, e.name == 'MIMIC_CONTROLLER_URL' && has(e.value) && e.value == '{{ $controllerUrl }}')
+        && variables.container.env.exists(e, e.name == 'MIMIC_CONTROLLER_CA' && has(e.value) && e.value.startsWith('-----BEGIN CERTIFICATE-----') && size(bytes(e.value)) <= 16384)
+        && variables.container.env.exists(e, e.name == 'MIMIC_GATEWAY_NAME' && has(e.value) && e.value == variables.v))
+      message: "gateway deployment: env names must be exactly MIMIC_CONTROLLER_CA, MIMIC_CONTROLLER_URL, MIMIC_GATEWAY_NAME, MIMIC_GATEWAY_PORTS, MIMIC_LOG, MIMIC_MAX_CONNECTIONS and MIMIC_ROLE, each with a bounded literal value"
     - expression: >-
         {{ $dc }}!has(variables.container.ports) || variables.container.ports.all(p, p.all(k, k in ['containerPort', 'name', 'protocol'])
         && (!has(p.protocol) || p.protocol == 'TCP')))

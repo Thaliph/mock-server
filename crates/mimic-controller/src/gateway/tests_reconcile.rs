@@ -493,10 +493,14 @@ async fn gw_10_a_port_change_applies_the_deployment_and_service() {
     let service = rig.api.get("Service", "shop", "web-mimic").unwrap();
     assert_eq!(service["spec"]["ports"][0]["port"], 8080);
     let deployment = rig.api.get("Deployment", "shop", "web-mimic").unwrap();
-    assert_eq!(
-        deployment["spec"]["template"]["spec"]["containers"][0]["env"][0]["value"],
-        "8080"
-    );
+    let ports_val = deployment["spec"]["template"]["spec"]["containers"][0]["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "MIMIC_GATEWAY_PORTS")
+        .unwrap()["value"]
+        .clone();
+    assert_eq!(ports_val, "8080");
 }
 
 #[tokio::test]

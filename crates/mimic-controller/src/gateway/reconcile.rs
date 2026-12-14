@@ -525,7 +525,10 @@ impl Reconciler {
         key: &Key,
         object_key: &Key,
     ) -> Result<(), Failure> {
-        let Some(bodies) = objects::objects(gw, acceptance, &self.settings, "") else {
+        let Some(ca_pem) = self.cert.ca_pem() else {
+            return Ok(());
+        };
+        let Some(bodies) = objects::objects(gw, acceptance, &self.settings, &ca_pem) else {
             return Ok(());
         };
         let (namespace, name) = object_key;
@@ -715,18 +718,26 @@ impl Reconciler {
         }
     }
 
-    /// A pass after each change of a table, `attachedRoutes` in `Hub`, or when a retry or the
-    /// resync is due.
+    /// A pass after each change of a table, `attachedRoutes` in `Hub`, `CertSlot` CA, or when
+    /// a retry or the resync is due.
     pub async fn run(self: Arc<Self>) {
         let mut changes = self.changes.subscribe();
         let mut attached = self.hub.subscribe();
+        let mut ca = self.cert.ca_changes();
         loop {
             changes.borrow_and_update();
+            ca.borrow_and_update();
             let last_counts = attached_counts(&attached.borrow_and_update());
             let due = self.pass(&crate::mesh::status::clock()).await;
             loop {
                 tokio::select! {
                     changed = changes.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        break;
+                    }
+                    changed = ca.changed() => {
                         if changed.is_err() {
                             return;
                         }
