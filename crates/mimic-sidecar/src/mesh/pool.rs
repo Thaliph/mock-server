@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use hyper::client::conn::{http1, http2};
 use hyper::{Request, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
@@ -38,12 +39,74 @@ const READY_WAIT: Duration = Duration::from_secs(1);
 /// peers, unlike the untrusted gateway listener) cut per-response `WINDOW_UPDATE` frames.
 const H2_STREAM_WINDOW: u32 = 512 * 1024;
 const H2_CONN_WINDOW: u32 = 1024 * 1024;
+/// Bounded gateway backend tuning (§7.10, #745): 16 KiB socket buffers, 64 KiB H2 windows,
+/// and 16 KiB backend response head cap.
+const GATEWAY_BUF: usize = 16 * 1024;
+const GATEWAY_H2_WINDOW: u32 = 65_535;
 
-fn h2_builder() -> http2::Builder<TokioExecutor> {
+/// Role-scoped pool buffer, window, and response-head bounds (#745).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PoolTuning {
+    pub h2_stream_window: u32,
+    pub h2_conn_window: u32,
+    pub h2_adaptive_window: Option<bool>,
+    pub h2_max_send_buf_size: Option<usize>,
+    pub h2_max_header_list_size: Option<u32>,
+    pub h1_max_buf_size: Option<usize>,
+    pub sock_buf: Option<usize>,
+}
+
+impl PoolTuning {
+    pub(crate) fn mesh() -> Self {
+        PoolTuning {
+            h2_stream_window: H2_STREAM_WINDOW,
+            h2_conn_window: H2_CONN_WINDOW,
+            h2_adaptive_window: None,
+            h2_max_send_buf_size: None,
+            h2_max_header_list_size: None,
+            h1_max_buf_size: None,
+            sock_buf: None,
+        }
+    }
+
+    pub(crate) fn gateway() -> Self {
+        PoolTuning {
+            h2_stream_window: GATEWAY_H2_WINDOW,
+            h2_conn_window: GATEWAY_H2_WINDOW,
+            h2_adaptive_window: Some(false),
+            h2_max_send_buf_size: Some(GATEWAY_BUF),
+            h2_max_header_list_size: Some(GATEWAY_BUF as u32),
+            h1_max_buf_size: Some(GATEWAY_BUF),
+            sock_buf: Some(GATEWAY_BUF),
+        }
+    }
+}
+
+fn h2_builder(tuning: &PoolTuning) -> http2::Builder<TokioExecutor> {
     let mut builder = http2::Builder::new(TokioExecutor::new());
     builder
-        .initial_stream_window_size(H2_STREAM_WINDOW)
-        .initial_connection_window_size(H2_CONN_WINDOW);
+        .initial_stream_window_size(tuning.h2_stream_window)
+        .initial_connection_window_size(tuning.h2_conn_window);
+    if let Some(adaptive) = tuning.h2_adaptive_window {
+        builder.adaptive_window(adaptive);
+    }
+    if let Some(send_buf) = tuning.h2_max_send_buf_size {
+        builder.max_send_buf_size(send_buf);
+    }
+    if let Some(hdr_list) = tuning.h2_max_header_list_size {
+        builder.max_header_list_size(hdr_list);
+    }
+    builder
+}
+
+fn h1_builder(tuning: &PoolTuning) -> http1::Builder {
+    let mut builder = http1::Builder::new();
+    builder
+        .preserve_header_case(true)
+        .allow_obsolete_multiline_headers_in_responses(true);
+    if let Some(max_buf) = tuning.h1_max_buf_size {
+        builder.max_buf_size(max_buf);
+    }
     builder
 }
 
@@ -58,8 +121,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Connects to `addr` within `timeout` and sets the socket options of spec §4.1.
-pub(crate) async fn dial(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+/// Connects to `addr` within `timeout` and sets the socket options of spec §4.1, plus bounded
+/// kernel buffers when `sock_buf` is configured.
+pub(crate) async fn dial_tuned(
+    addr: SocketAddr,
+    timeout: Duration,
+    sock_buf: Option<usize>,
+) -> io::Result<TcpStream> {
     let stream = match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
         Ok(connected) => connected?,
         Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "connect timeout")),
@@ -67,7 +135,17 @@ pub(crate) async fn dial(addr: SocketAddr, timeout: Duration) -> io::Result<TcpS
     if let Err(e) = crate::connection::configure_socket(&stream) {
         tracing::debug!(upstream = %addr, error = %e, "cannot configure socket");
     }
+    if let Some(size) = sock_buf {
+        let sock = SockRef::from(&stream);
+        let _ = sock.set_recv_buffer_size(size);
+        let _ = sock.set_send_buffer_size(size);
+    }
     Ok(stream)
+}
+
+/// Connects to `addr` within `timeout` and sets the socket options of spec §4.1.
+pub(crate) async fn dial(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    dial_tuned(addr, timeout, None).await
 }
 
 /// A connection to a pod: plain TCP, or TLS when the app's TLS is re-originated (spec §7.9).
@@ -116,14 +194,15 @@ impl AsyncWrite for Wire {
     }
 }
 
-/// [`dial`], then the TLS handshake of `origin` (the same timeout) when there is one: the
-/// certificate is verified against its name, and a failure is an error, never cleartext.
+/// [`dial_tuned`], then the TLS handshake of `origin` (the same timeout) when there is one:
+/// the certificate is verified against its name, and a failure is an error, never cleartext.
 async fn dial_wire(
     addr: SocketAddr,
     timeout: Duration,
     origin: Option<&Origin>,
+    sock_buf: Option<usize>,
 ) -> io::Result<Wire> {
-    let tcp = dial(addr, timeout).await?;
+    let tcp = dial_tuned(addr, timeout, sock_buf).await?;
     match origin {
         None => Ok(Wire::Plain(tcp)),
         Some(origin) => Ok(Wire::Tls(Stream::tls(
@@ -296,6 +375,7 @@ pub(crate) struct H1Pool {
     origin: Option<Arc<Origin>>,
     idle_timeout: Duration,
     connect_timeout: Duration,
+    tuning: PoolTuning,
     idle: Mutex<Vec<Idle>>,
     /// Connections open, idle or not.
     open: AtomicUsize,
@@ -312,12 +392,14 @@ impl H1Pool {
         origin: Option<Arc<Origin>>,
         idle_timeout: Duration,
         connect_timeout: Duration,
+        tuning: PoolTuning,
     ) -> H1Pool {
         H1Pool {
             dial,
             origin,
             idle_timeout,
             connect_timeout,
+            tuning,
             idle: Mutex::new(Vec::new()),
             open: AtomicUsize::new(0),
             closing: AtomicUsize::new(0),
@@ -392,8 +474,14 @@ impl H1Pool {
 
     /// A lease on a connection whose driver is gone (test hook).
     async fn closed_lease(self: &Arc<Self>, max: &Limit) -> io::Result<Lease> {
-        let stream = dial_wire(self.dial, self.connect_timeout, self.origin.as_deref()).await?;
-        let (sender, connection) = http1::Builder::new()
+        let stream = dial_wire(
+            self.dial,
+            self.connect_timeout,
+            self.origin.as_deref(),
+            self.tuning.sock_buf,
+        )
+        .await?;
+        let (sender, connection) = h1_builder(&self.tuning)
             .handshake(TokioIo::new(stream))
             .await
             .map_err(io::Error::other)?;
@@ -419,10 +507,14 @@ impl H1Pool {
         self: &Arc<Self>,
         slot: Slot<'_>,
     ) -> io::Result<(http1::SendRequest<Attempt>, Arc<AtomicBool>)> {
-        let stream = dial_wire(self.dial, self.connect_timeout, self.origin.as_deref()).await?;
-        let (sender, connection) = http1::Builder::new()
-            .preserve_header_case(true)
-            .allow_obsolete_multiline_headers_in_responses(true)
+        let stream = dial_wire(
+            self.dial,
+            self.connect_timeout,
+            self.origin.as_deref(),
+            self.tuning.sock_buf,
+        )
+        .await?;
+        let (sender, connection) = h1_builder(&self.tuning)
             .handshake(TokioIo::new(stream))
             .await
             .map_err(io::Error::other)?;
@@ -479,6 +571,7 @@ pub(crate) struct H2Pool {
     origin: Option<Arc<Origin>>,
     idle_timeout: Duration,
     connect_timeout: Duration,
+    tuning: PoolTuning,
     started: Instant,
     conns: Mutex<Vec<Conn>>,
     /// One connection is opened at a time, so that streams opened together share it.
@@ -510,12 +603,14 @@ impl H2Pool {
         origin: Option<Arc<Origin>>,
         idle_timeout: Duration,
         connect_timeout: Duration,
+        tuning: PoolTuning,
     ) -> H2Pool {
         H2Pool {
             dial,
             origin,
             idle_timeout,
             connect_timeout,
+            tuning,
             started: Instant::now(),
             conns: Mutex::new(Vec::new()),
             connecting: tokio::sync::Mutex::new(()),
@@ -526,8 +621,14 @@ impl H2Pool {
 
     /// A lease on a connection whose driver is gone (test hook).
     async fn closed_lease(&self) -> io::Result<Lease> {
-        let stream = dial_wire(self.dial, self.connect_timeout, self.origin.as_deref()).await?;
-        let (sender, connection) = h2_builder()
+        let stream = dial_wire(
+            self.dial,
+            self.connect_timeout,
+            self.origin.as_deref(),
+            self.tuning.sock_buf,
+        )
+        .await?;
+        let (sender, connection) = h2_builder(&self.tuning)
             .handshake(TokioIo::new(stream))
             .await
             .map_err(io::Error::other)?;
@@ -576,11 +677,17 @@ impl H2Pool {
             return Ok(lease);
         }
         if lock(&self.conns).len() < MAX_H2_CONNECTIONS {
-            let stream = dial_wire(self.dial, self.connect_timeout, self.origin.as_deref()).await?;
+            let stream = dial_wire(
+                self.dial,
+                self.connect_timeout,
+                self.origin.as_deref(),
+                self.tuning.sock_buf,
+            )
+            .await?;
             let max_streams = Arc::new(AtomicU32::new(u32::MAX));
             let goaway = Arc::new(AtomicU32::new(u32::MAX));
             let snoop = Snoop::new(stream, max_streams.clone()).with_goaway(goaway.clone());
-            let (sender, connection) = h2_builder()
+            let (sender, connection) = h2_builder(&self.tuning)
                 .handshake(TokioIo::new(snoop))
                 .await
                 .map_err(io::Error::other)?;
@@ -834,6 +941,7 @@ impl Redirect {
 pub(crate) struct Pools {
     idle_timeout: Duration,
     redirect: Redirect,
+    tuning: PoolTuning,
     pools: Mutex<HashMap<PoolKey, Arc<Pool>>>,
     sweeping: AtomicBool,
     /// Checkouts left that hand out a closed connection (test hook).
@@ -843,10 +951,20 @@ pub(crate) struct Pools {
 }
 
 impl Pools {
+    #[cfg(test)]
     pub(crate) fn new(idle_timeout: Duration, redirect: Redirect) -> Arc<Pools> {
+        Pools::new_with(idle_timeout, redirect, PoolTuning::mesh())
+    }
+
+    pub(crate) fn new_with(
+        idle_timeout: Duration,
+        redirect: Redirect,
+        tuning: PoolTuning,
+    ) -> Arc<Pools> {
         Arc::new(Pools {
             idle_timeout,
             redirect,
+            tuning,
             pools: Mutex::new(HashMap::new()),
             sweeping: AtomicBool::new(false),
             poison: AtomicUsize::new(0),
@@ -887,12 +1005,14 @@ impl Pools {
                         origin,
                         self.idle_timeout,
                         connect_timeout,
+                        self.tuning,
                     ))),
                     Protocol::Http2 => Pool::Http2(Arc::new(H2Pool::new(
                         dial,
                         origin,
                         self.idle_timeout,
                         connect_timeout,
+                        self.tuning,
                     ))),
                 });
                 pools.insert(key, pool.clone());
@@ -1009,7 +1129,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use super::{Lease, Pool, Pools, Protocol, Snoop, Wire, least_busy};
+    use super::{Lease, Pool, PoolTuning, Pools, Protocol, Snoop, Wire, least_busy};
     use crate::tls::intercept::Origin;
 
     const TIMEOUT: Duration = Duration::from_secs(2);
@@ -1340,5 +1460,46 @@ mod tests {
             }
             _ => panic!("expected Sent::Unsent(Request)"),
         }
+    }
+
+    #[tokio::test]
+    async fn gw_58_gateway_backend_pool_locks_16k_sockbufs_and_64k_h2_windows() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mesh_t = PoolTuning::mesh();
+        assert_eq!(mesh_t.h2_stream_window, 512 * 1024);
+        assert_eq!(mesh_t.h2_conn_window, 1024 * 1024);
+        assert_eq!(mesh_t.sock_buf, None);
+
+        let gw_t = PoolTuning::gateway();
+        assert_eq!(gw_t.h2_stream_window, 65_535);
+        assert_eq!(gw_t.h2_conn_window, 65_535);
+        assert_eq!(gw_t.h2_adaptive_window, Some(false));
+        assert_eq!(gw_t.h2_max_send_buf_size, Some(16 * 1024));
+        assert_eq!(gw_t.h1_max_buf_size, Some(16 * 1024));
+        assert_eq!(gw_t.h2_max_header_list_size, Some(16 * 1024));
+        assert_eq!(gw_t.sock_buf, Some(16 * 1024));
+
+        // Dial with gateway sock_buf and pump > 2 MiB to confirm Linux autotuning stays locked.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            while s.read(&mut buf).await.unwrap_or(0) > 0 {}
+        });
+        let mut client = super::dial_tuned(addr, TIMEOUT, gw_t.sock_buf)
+            .await
+            .unwrap();
+        let chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..33 {
+            client.write_all(&chunk).await.unwrap();
+        }
+        client.shutdown().await.unwrap();
+        server.await.unwrap();
+        let sock = super::SockRef::from(&client);
+        const MAX_KERNEL_BUF: usize = 2 * 16 * 1024;
+        assert!(sock.recv_buffer_size().unwrap() <= MAX_KERNEL_BUF);
+        assert!(sock.send_buffer_size().unwrap() <= MAX_KERNEL_BUF);
     }
 }

@@ -157,9 +157,8 @@ impl Tee {
     }
 }
 
-#[cfg(test)]
 impl ReqBody {
-    /// A body over `inner` with no observation (tests).
+    /// A body over `inner` with no observation.
     pub(crate) fn plain(inner: Incoming) -> ReqBody {
         ReqBody {
             inner,

@@ -2,7 +2,6 @@
 //! single cap, the timers of each connection's phase, and the drain at `SIGTERM`. Every request
 //! is answered `404` `x-mimic-error: no-route`, its body not read.
 
-use std::convert::Infallible;
 use std::fmt;
 use std::future::{Future, pending};
 use std::io;
@@ -13,13 +12,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use http_body_util::Empty;
-use hyper::body::{Bytes, Incoming};
-use hyper::header::{CONTENT_LENGTH, HeaderValue};
+use hyper::Request;
+use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use mimic_core::mesh::reason::Reason;
 use mimic_core::proxy::H2_PREFACE;
 use mimic_runtime::admin::Readiness;
 use socket2::SockRef;
@@ -31,6 +27,7 @@ use tokio::time::Instant;
 use super::config::GatewayConfig;
 use super::state::GatewayState;
 use crate::listener;
+use crate::mesh::Protocol;
 use crate::transport::Stream;
 
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
@@ -159,14 +156,15 @@ impl Gateway {
 
     /// Accepts connections on each listener until [`Gateway::shutdown`].
     pub fn spawn(self: &Arc<Self>, listeners: Vec<(TcpListener, SocketAddr)>) {
-        for (listener, _) in listeners {
-            tokio::spawn(accept_loop(self.clone(), listener));
+        for (listener, addr) in listeners {
+            tokio::spawn(accept_loop(self.clone(), listener, addr));
         }
     }
 
     /// Starts the shutdown: readiness fails, the accept loops end and drop their listeners, the
     /// connections close once their requests are answered.
     pub fn shutdown(&self) {
+        self.state.stop();
         self.stopping.store(true, Ordering::Release);
         self.stop.send_replace(true);
     }
@@ -194,7 +192,7 @@ impl Gateway {
 
 /// Accepts on `listener` until the shutdown, then drops it: a new connect is refused. A
 /// connection with no slot left is closed at once.
-async fn accept_loop(gateway: Arc<Gateway>, listener: TcpListener) {
+async fn accept_loop(gateway: Arc<Gateway>, listener: TcpListener, addr: SocketAddr) {
     let mut stop = gateway.stop.subscribe();
     let mut last_logged: Option<Instant> = None;
     loop {
@@ -209,7 +207,7 @@ async fn accept_loop(gateway: Arc<Gateway>, listener: TcpListener) {
                     continue;
                 };
                 let active = gateway.track(slot);
-                tokio::spawn(connection(gateway.clone(), stream, active));
+                tokio::spawn(connection(gateway.clone(), stream, addr, active));
             }
             Err(e) => {
                 if last_logged.is_none_or(|t| t.elapsed() >= ACCEPT_LOG_INTERVAL) {
@@ -246,8 +244,34 @@ pub(crate) fn deadline(phase: &Phase, header: Duration, idle: Duration) -> Optio
     }
 }
 
+/// Holds a connection in `Phase::Busy` until the request and its response body end.
+pub(crate) struct PhaseGuard(watch::Sender<Phase>);
+
+impl PhaseGuard {
+    pub(crate) fn enter(phase: watch::Sender<Phase>) -> PhaseGuard {
+        phase.send_modify(|p| {
+            *p = match *p {
+                Phase::Busy(n) => Phase::Busy(n + 1),
+                _ => Phase::Busy(1),
+            }
+        });
+        PhaseGuard(phase)
+    }
+}
+
+impl Drop for PhaseGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|p| {
+            *p = match *p {
+                Phase::Busy(n) if n > 1 => Phase::Busy(n - 1),
+                _ => Phase::Idle(Instant::now()),
+            }
+        });
+    }
+}
+
 /// Serves one accepted connection, HTTP/2 when it starts with the preface, else HTTP/1.1.
-async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, _active: Active) {
+async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr, _active: Active) {
     let _ = tcp.set_nodelay(true);
     let sock = SockRef::from(&tcp);
     let _ = sock.set_recv_buffer_size(SOCKET_RCVBUF);
@@ -275,23 +299,19 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, _active: Active) 
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(stream.socket());
+    let protocol = if h2 { Protocol::Http2 } else { Protocol::Http1 };
     let service = {
+        let gateway = gateway.clone();
         let phase = phase.clone();
-        service_fn(move |_: Request<Incoming>| {
-            phase.send_modify(|p| {
-                *p = match *p {
-                    Phase::Busy(n) => Phase::Busy(n + 1),
-                    _ => Phase::Busy(1),
-                }
-            });
-            let answer = no_route();
-            phase.send_modify(|p| {
-                *p = match *p {
-                    Phase::Busy(n) if n > 1 => Phase::Busy(n - 1),
-                    _ => Phase::Idle(Instant::now()),
-                }
-            });
-            std::future::ready(Ok::<_, Infallible>(answer))
+        service_fn(move |req: Request<Incoming>| {
+            super::route::handle(
+                gateway.state.clone(),
+                addr.port(),
+                req,
+                protocol,
+                addr,
+                PhaseGuard::enter(phase.clone()),
+            )
         })
     };
     let timers = Timers {
@@ -351,20 +371,6 @@ async fn detect(tcp: &mut TcpStream, first: &mut Vec<u8>) -> Option<bool> {
             return Some(true);
         }
     }
-}
-
-/// The answer to every request until routing exists (#457).
-fn no_route() -> Response<Empty<Bytes>> {
-    let reason = Reason::NoRoute;
-    let mut answer = Response::new(Empty::new());
-    *answer.status_mut() = reason
-        .status()
-        .and_then(|s| StatusCode::from_u16(s).ok())
-        .unwrap_or(StatusCode::NOT_FOUND);
-    let headers = answer.headers_mut();
-    headers.insert("x-mimic-error", HeaderValue::from_static(reason.as_str()));
-    headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
-    answer
 }
 
 /// The phase of a connection and the timeouts its deadline follows.

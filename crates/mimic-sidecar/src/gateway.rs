@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod follow;
+pub mod route;
 pub mod serve;
 pub mod state;
 

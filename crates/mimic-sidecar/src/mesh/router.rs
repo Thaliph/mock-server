@@ -16,12 +16,13 @@ use mimic_core::mesh::outlier::{self, Outlier, Restoration};
 use mimic_core::mesh::policy::{OutlierDetection, Policy};
 use mimic_core::mesh::retry::{Budget, Decision, Next, Planner, Verdict, decide};
 use mimic_core::mesh::route::{RouteView, Table};
-use mimic_core::mesh::view::View;
+use mimic_core::mesh::view::{ServiceView, View};
 use prometheus_client::metrics::gauge::Gauge;
 
 use super::MeshConfig;
 use super::metrics::MeshMetrics;
-use super::pool::{self, Pools, Redirect};
+use super::pool::{self, PoolTuning, Pools, Redirect};
+use crate::gateway::config::GatewayConfig;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -613,30 +614,72 @@ pub(crate) struct Router {
 
 impl Router {
     pub(crate) fn new(config: &MeshConfig) -> Router {
-        let seed = config
-            .seed
-            .unwrap_or_else(|| rand::random_range(0..=u64::MAX));
-        let idle_timeout = config.pool_idle_timeout;
-        let redirect = Redirect::new(config.redirect.clone());
+        Self::new_with(
+            config.seed,
+            config.pool_idle_timeout,
+            config.connect_timeout,
+            config.max_endpoint_labels,
+            config.mirror_max_in_flight,
+            config.mirror_max_in_flight_total,
+            config.mirror_timeout,
+            config.avoid_failed_for,
+            config.refusal_delay,
+            config.redirect.clone(),
+            PoolTuning::mesh(),
+        )
+    }
+
+    pub(crate) fn new_gateway(config: &GatewayConfig) -> Router {
+        Self::new_with(
+            config.seed,
+            config.pool_idle_timeout,
+            config.connect_timeout,
+            config.max_endpoint_labels,
+            mirror::MAX_IN_FLIGHT,
+            256,
+            config.mirror_timeout,
+            config.avoid_failed_for,
+            config.refusal_delay,
+            config.redirect.clone(),
+            PoolTuning::gateway(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with(
+        seed: Option<u64>,
+        idle_timeout: Duration,
+        connect_timeout: Duration,
+        max_endpoint_labels: usize,
+        mirror_max_port: usize,
+        mirror_max_total: usize,
+        mirror_timeout: Duration,
+        avoid: Duration,
+        refusal_delay: Duration,
+        redirect_map: BTreeMap<SocketAddr, SocketAddr>,
+        tuning: PoolTuning,
+    ) -> Router {
+        let seed = seed.unwrap_or_else(|| rand::random_range(0..=u64::MAX));
+        let redirect = Redirect::new(redirect_map);
         Router {
             started: Instant::now(),
             seed: AtomicU64::new(seed),
             first_seed: seed,
             backends: RwLock::new(BTreeMap::new()),
-            pools: Pools::new(idle_timeout, redirect.clone()),
-            mirror_pools: Pools::new(idle_timeout, redirect.clone()),
+            pools: Pools::new_with(idle_timeout, redirect.clone(), tuning),
+            mirror_pools: Pools::new_with(idle_timeout, redirect.clone(), tuning),
             mirror_slots: Arc::new(Slots {
-                max_port: config.mirror_max_in_flight,
-                max_total: config.mirror_max_in_flight_total,
+                max_port: mirror_max_port,
+                max_total: mirror_max_total,
                 held: Mutex::new((0, BTreeMap::new())),
             }),
-            mirror_timeout: config.mirror_timeout,
-            metrics: MeshMetrics::new(config.max_endpoint_labels),
-            connect_timeout: config.connect_timeout,
+            mirror_timeout,
+            metrics: MeshMetrics::new(max_endpoint_labels),
+            connect_timeout,
             redirect,
-            avoid: config.avoid_failed_for,
+            avoid,
             services: Mutex::new(BTreeMap::new()),
-            refusal_delay: config.refusal_delay,
+            refusal_delay,
             timers: Arc::default(),
         }
     }
@@ -807,6 +850,20 @@ impl Router {
     /// Applies a view: the endpoints of every Service port, the pools of the endpoints that
     /// are gone drained, the series of the ones that left marked for eviction.
     pub(crate) fn apply(&self, view: &View) {
+        self.apply_services(
+            &view.services,
+            view.services
+                .values()
+                .flat_map(|service| service.routes.iter().map(|route| route.name.as_str())),
+        );
+    }
+
+    /// Applies parsed Services and route metric names (shared by sidecar `View` and `GatewayView`).
+    pub(crate) fn apply_services<'a>(
+        &self,
+        services: &BTreeMap<String, ServiceView>,
+        route_names: impl IntoIterator<Item = &'a str>,
+    ) {
         let now = Instant::now();
         let age = self.started.elapsed();
         let mut backends = self
@@ -816,7 +873,7 @@ impl Router {
         let mut previous = std::mem::take(&mut *backends);
         let mut live = HashSet::new();
         let mut held = std::mem::take(&mut *lock(&self.services));
-        for (key, service) in &view.services {
+        for (key, service) in services {
             let retry = held
                 .remove(key)
                 .unwrap_or_else(|| Arc::new(ServiceRetry::new(&service.policy)));
@@ -872,11 +929,7 @@ impl Router {
             }
         }
         drop(backends);
-        let names: BTreeSet<&str> = view
-            .services
-            .values()
-            .flat_map(|service| service.routes.iter().map(|route| route.name.as_str()))
-            .collect();
+        let names: BTreeSet<&str> = route_names.into_iter().collect();
         self.metrics.routes_in_view(&names, now);
         self.pools.retain(&live);
         self.mirror_pools.retain(&live);

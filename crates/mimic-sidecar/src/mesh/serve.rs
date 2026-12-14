@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use http_body_util::BodyExt;
 use http_body_util::combinators::UnsyncBoxBody;
-use hyper::body::{Body, Bytes, Frame, SizeHint};
+use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::http::Extensions;
 use hyper::http::request::Parts;
@@ -31,7 +31,8 @@ use mimic_core::mesh::retry::{
     Decision, Failure, Outcome, Planner, Refusal, Verdict, classify, delay, trusted,
 };
 use mimic_core::mesh::route::{
-    FieldList, MirrorView, Pick, RequestParts, RouteView, TimeoutsView, draw, split_target,
+    FieldList, FiltersView, MirrorView, Pick, RequestParts, RouteView, TimeoutsView, draw,
+    split_target,
 };
 use mimic_core::mesh::timeout::{self, Deadline, Kind};
 use mimic_core::proxy::authority::status_class;
@@ -39,15 +40,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{oneshot, watch};
 use tokio::time::Sleep;
 
-use super::MeshState;
 use super::dial::CLUSTER_CONNECT_TIMEOUT;
 use super::gate::{Gate, Progress};
 use super::metrics::{Call, INVALID_BACKEND, NO_BACKEND};
 use super::pool::{self, Lease, Protocol, Sent};
 use super::replay::{Attempt, Held, Source, Whole};
 use super::router::{Backend, InFlight, Permit, Plan, Routed, Slot};
+use super::{MeshEnv, MeshState};
 use crate::discovery::Tap;
-use crate::exchange::{self, Ctx, RespBody, Tracker};
+use crate::exchange::{self, Ctx, ReqBody, RespBody, Tracker};
 use crate::mock::{self, Mock};
 use crate::tls::intercept::{Origin, is_tls_error};
 use crate::transport::Stream;
@@ -59,6 +60,9 @@ const REFUSED: &[u8] = b"HTTP/1.1 400 Bad Request\r\nx-mimic-error: invalid-requ
 /// How long the sidecar reads and discards what the client still sends after a refusal, so
 /// that closing the socket does not reset the connection before the client read the answer.
 const REFUSAL_LINGER: Duration = Duration::from_millis(250);
+const REFUSAL_DELAY: f64 = 0.025;
+const DISCARD_LIMIT: usize = 64 * 1024;
+const DISCARD_TIME: Duration = Duration::from_secs(2);
 
 /// What a mesh-routed connection needs.
 pub(crate) struct Serving {
@@ -105,11 +109,46 @@ impl Serving {
 
 /// The connection to the pod and the request counted in flight, released when the response
 /// body ends or is dropped.
-struct Hold {
-    _in_flight: Option<InFlight>,
-    lease: Lease,
+pub(crate) struct Hold {
+    pub(crate) _in_flight: Option<InFlight>,
+    pub(crate) lease: Lease,
     /// The slot of the Service's breaker, held to the response's last byte.
-    _permit: Option<Permit>,
+    pub(crate) _permit: Option<Permit>,
+}
+
+/// An upstream response body, either tracked (sidecar/gateway observability) or raw.
+pub(crate) enum UpBody {
+    Tracked(Box<RespBody>),
+    Raw(Incoming),
+}
+
+impl Body for UpBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        match self.get_mut() {
+            UpBody::Tracked(b) => Pin::new(b.as_mut()).poll_frame(cx),
+            UpBody::Raw(b) => Pin::new(b).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            UpBody::Tracked(b) => b.is_end_stream(),
+            UpBody::Raw(b) => b.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            UpBody::Tracked(b) => b.size_hint(),
+            UpBody::Raw(b) => b.size_hint(),
+        }
+    }
 }
 
 /// A route deadline armed in the test hook's count while it lives.
@@ -129,7 +168,7 @@ impl Drop for Armed {
 }
 
 /// The deadline of a response that went on after its head (spec §7.9 "Timeouts").
-struct Cutoff {
+pub(crate) struct Cutoff {
     sleep: Pin<Box<Sleep>>,
     kind: Kind,
     _armed: Armed,
@@ -150,22 +189,24 @@ impl std::error::Error for Expired {}
 
 /// The body of a response: the pod's, or none for an answer of the sidecar.
 pub(crate) struct MeshBody {
-    upstream: Option<RespBody>,
-    mocked: Option<UnsyncBoxBody<Bytes, hyper::Error>>,
-    hold: Option<Hold>,
+    pub(crate) upstream: Option<UpBody>,
+    pub(crate) mocked: Option<UnsyncBoxBody<Bytes, hyper::Error>>,
+    pub(crate) hold: Option<Hold>,
     /// The timeout that cuts a response that stalls after its head.
-    cutoff: Option<Cutoff>,
-    done: Option<Done>,
+    pub(crate) cutoff: Option<Cutoff>,
+    pub(crate) done: Option<Done>,
+    pub(crate) on_drop: Option<crate::gateway::serve::PhaseGuard>,
 }
 
 impl MeshBody {
-    fn empty() -> MeshBody {
+    pub(crate) fn empty() -> MeshBody {
         MeshBody {
             upstream: None,
             mocked: None,
             hold: None,
             cutoff: None,
             done: None,
+            on_drop: None,
         }
     }
 }
@@ -187,8 +228,10 @@ impl Body for MeshBody {
             // reset by dropping it), and the app's connection or stream ends in an error.
             let kind = cutoff.kind;
             this.cutoff = None;
-            if let Some(mut body) = this.upstream.take() {
+            if let Some(UpBody::Tracked(mut body)) = this.upstream.take() {
                 body.cut(kind);
+            } else {
+                this.upstream = None;
             }
             if let Some(hold) = this.hold.as_mut() {
                 hold.lease.discard();
@@ -342,7 +385,7 @@ async fn forward(
 }
 
 /// Marks a request answered when dropped.
-struct Done(Arc<Progress>);
+pub(crate) struct Done(Arc<Progress>);
 
 impl Drop for Done {
     fn drop(&mut self) {
@@ -483,62 +526,495 @@ impl Tried {
     }
 }
 
-/// The middle of the delay [`delay`] draws around, to scale it by `MeshConfig.refusal_delay`.
-const REFUSAL_DELAY: f64 = 0.025;
-/// The body of a refused try is read and discarded up to this much (spec §7.9 "Retries").
-const DISCARD_LIMIT: usize = 64 * 1024;
-/// How long that takes at most before the connection is given up.
-const DISCARD_TIME: Duration = Duration::from_secs(2);
+/// The inputs needed to execute one routed/mesh request through faults, breaker, modifiers,
+/// mirrors, P2C + retries, and response streaming. Shared by the sidecar mesh and the gateway role.
+pub(crate) struct RouteExec<'a> {
+    pub env: &'a MeshEnv,
+    pub protocol: Protocol,
+    pub origin: Option<&'a Arc<Origin>>,
+    pub tracker: Option<Tracker>,
+    /// `service` label for `mimic_mesh_*` metrics (`<namespace>/<name>` of Service or Gateway).
+    pub service_label: &'a str,
+    pub route: &'a str,
+    pub backend: Arc<Backend>,
+    /// Fallback destination (ClusterIP:port or original dst); `None` for headless backends.
+    pub original: Option<SocketAddr>,
+    /// Fallback address for timeout debug log when `original` is `None`.
+    pub fallback_dst: SocketAddr,
+    pub skip_faults_and_breaker: bool,
+    pub stale_cluster_only: bool,
+    pub allow_trusted_refusal: bool,
+    pub filters: Option<&'a FiltersView>,
+    pub timeouts: Option<&'a TimeoutsView>,
+    pub head: Parts,
+    pub body: ReqBody,
+    pub began: Instant,
+}
 
-impl Serving {
-    /// One try on `pick` (a pod, counted in flight) or the original destination: a connection
-    /// from the pool and the request on it. An unwritten request, because the pod had closed the
-    /// connection, goes once more on a new one, which is part of the same try (spec §7.9).
-    async fn try_once(
-        &self,
-        protocol: Protocol,
-        pick: Option<InFlight>,
-        (backend, original): (&Backend, SocketAddr),
-        (source, head): (&Source, &Parts),
-        warned: &AtomicBool,
-        bounds: Bounds<'_>,
-    ) -> Tried {
-        let router = self.mesh.router();
-        let upstream = pick.as_ref().map_or(original, |p| p.endpoint().addr);
-        let timeout = if pick.is_some() {
-            router.connect_timeout
+pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<MeshBody>, BoxError> {
+    let router = exec.env.router();
+    let http1 = exec.protocol == Protocol::Http1;
+    let body_state = body_state(&exec.head.headers, exec.body.is_end_stream());
+    let source = Source::new(exec.body, exec.env.replay());
+    let close = || http1 && !source.complete();
+
+    let mut permit: Option<Permit> = None;
+    let mut delay_ms = None;
+    if !exec.skip_faults_and_breaker {
+        let decided = if exec.backend.retry.has_faults() {
+            let fields = field_list(&exec.head);
+            let parts = request_parts(&exec.head, &fields);
+            fault_decision(router, &exec.backend, &parts)
         } else {
-            CLUSTER_CONNECT_TIMEOUT
+            Ok(None)
         };
-        let connected = bounds
+        match decided {
+            Ok(ms) => delay_ms = ms,
+            Err(status) => {
+                return Ok(aborted_answer(
+                    exec.env,
+                    exec.tracker,
+                    exec.service_label,
+                    exec.route,
+                    &exec.backend,
+                    status,
+                    close(),
+                    exec.began,
+                ));
+            }
+        }
+        match exec.backend.admit(router) {
+            Ok(taken) => permit = Some(taken),
+            Err(()) => {
+                return Ok(open_answer(
+                    exec.env,
+                    exec.tracker,
+                    exec.service_label,
+                    exec.route,
+                    &exec.backend,
+                    exec.began,
+                ));
+            }
+        }
+    }
+
+    let mut response_modifier = None;
+    let mut gate = None;
+    if let Some(filters) = exec.filters {
+        let mirrors = &filters.mirrors[..];
+        let as_sent = mirrors
+            .iter()
+            .any(|m| m.before_modifier)
+            .then(|| exec.head.headers.clone());
+        if let Some(modifier) = filters.request_headers.as_ref() {
+            modifier.apply(&mut Fields(&mut exec.head.headers));
+        }
+        let mirrored = exec
+            .tracker
+            .as_ref()
+            .map_or_else(Arc::default, Tracker::mirrored);
+        gate = start_mirrors(
+            exec.env,
+            exec.origin,
+            mirrors,
+            (&exec.head, as_sent.as_ref()),
+            (body_state, &source),
+            (exec.timeouts, exec.began),
+            (exec.protocol, &mirrored),
+        );
+        response_modifier = filters.response_headers.as_ref();
+    }
+
+    let drawn = &exec.backend;
+    let backend = &drawn.label;
+    let bounds = Bounds {
+        timeouts: exec.timeouts,
+        began: exec.began,
+        timers: &router.timers,
+    };
+    if let Some(ms) = delay_ms {
+        if !drawn.has_endpoints() {
+            return Ok(no_endpoint_answer(
+                exec.env,
+                exec.tracker,
+                exec.service_label,
+                exec.route,
+                backend,
+                exec.began,
+            ));
+        }
+        router.metrics.fault(&drawn.service, backend, "delay");
+        if let Some(t) = exec.tracker.as_mut() {
+            t.backend(backend);
+            t.fault(fault::Kind::Delay { ms });
+        }
+        if let Err(kind) = delay_call(ms, bounds).await {
+            let upstream = exec.original.unwrap_or(exec.fallback_dst);
+            return Ok(cut_answer(
+                exec.env,
+                exec.tracker,
+                &source,
+                (exec.service_label, exec.route, backend, upstream),
+                (kind, exec.protocol),
+                exec.began,
+            ));
+        }
+    }
+
+    let mut planner = Planner::new(drawn.retry.retries());
+    drawn.retry.deposit(router.now());
+    let warned = AtomicBool::new(false);
+    let mut tries = 0;
+    let mut again: Option<Outcome> = None;
+    let mut next = plan_try(
+        router,
+        drawn,
+        exec.original,
+        exec.stale_cluster_only,
+        tries,
+        &mut planner,
+    );
+    loop {
+        let pick = match next {
+            Plan::Pod(pick) => Some(pick),
+            Plan::Original => None,
+            Plan::AllEjected => {
+                drawn.opened(router, "all_ejected", 0);
+                return Ok(open_answer(
+                    exec.env,
+                    exec.tracker,
+                    exec.service_label,
+                    exec.route,
+                    drawn,
+                    exec.began,
+                ));
+            }
+            Plan::Stop => {
+                return Ok(no_endpoint_answer(
+                    exec.env,
+                    exec.tracker,
+                    exec.service_label,
+                    exec.route,
+                    backend,
+                    exec.began,
+                ));
+            }
+        };
+        tries += 1;
+        if let Some(reason) = again.take() {
+            router.metrics.retry(backend, reason);
+        }
+        if pick.is_none() {
+            router.metrics.fallback(backend);
+        }
+        let dst = exec.original.unwrap_or(exec.fallback_dst);
+        let upstream = pick.as_ref().map_or(dst, |p| p.endpoint().addr);
+        if let Some(t) = exec.tracker.as_mut() {
+            t.route(backend, upstream, tries);
+        }
+        match try_once(
+            router,
+            (exec.origin, exec.protocol),
+            pick,
+            (drawn, dst),
+            (&source, &exec.head),
+            &warned,
+            bounds,
+        )
+        .await
+        {
+            Tried::Answer {
+                mut response,
+                mut conn,
+                deadline,
+            } => {
+                let status = response.status();
+                let refusal =
+                    refusal_of(&response, conn.pick.as_ref(), !exec.allow_trusted_refusal);
+                let failure = refusal.map_or(Failure::Response, Failure::Refusal);
+                let verdict = classify(failure, exec.head.method.as_str(), source.held(), true);
+                router.metrics.attempt(backend, verdict.outcome);
+                if let Some(pick) = &conn.pick {
+                    let counted = match refusal {
+                        Some(Refusal::Overloaded) => Counted::Overloaded,
+                        Some(Refusal::QueueTimeout) => Counted::QueueTimeout,
+                        Some(Refusal::AppRefused) => Counted::AppRefused,
+                        None => Counted::Head(status.as_u16()),
+                    };
+                    drawn.record(router, pick.endpoint().addr, counted);
+                    let class = status_class(status.as_u16());
+                    router
+                        .metrics
+                        .endpoint_try(backend, &pick.endpoint().label, class);
+                }
+                planner.failed(verdict.outcome);
+                match decide_try(router, drawn, exec.stale_cluster_only, verdict, &planner) {
+                    Decision::Retry => {
+                        match plan_try(
+                            router,
+                            drawn,
+                            exec.original,
+                            exec.stale_cluster_only,
+                            tries,
+                            &mut planner,
+                        ) {
+                            Plan::Stop | Plan::AllEjected => {
+                                router.metrics.skipped(backend, "exhausted");
+                            }
+                            retry if source.detach() => {
+                                let call = timeout::call_deadline(exec.timeouts);
+                                let drained = bounds
+                                    .within(discard_body(*response, &mut conn.lease), call)
+                                    .await;
+                                if let Err(kind) = drained {
+                                    conn.lease.discard();
+                                    drop(conn);
+                                    return Ok(cut_answer(
+                                        exec.env,
+                                        exec.tracker,
+                                        &source,
+                                        (exec.service_label, exec.route, backend, upstream),
+                                        (kind, exec.protocol),
+                                        exec.began,
+                                    ));
+                                }
+                                drop(conn);
+                                if let Err(kind) = bounds
+                                    .within(pause_try(router, verdict.outcome), call)
+                                    .await
+                                {
+                                    return Ok(cut_answer(
+                                        exec.env,
+                                        exec.tracker,
+                                        &source,
+                                        (exec.service_label, exec.route, backend, upstream),
+                                        (kind, exec.protocol),
+                                        exec.began,
+                                    ));
+                                }
+                                again = Some(verdict.outcome);
+                                next = retry;
+                                continue;
+                            }
+                            _ => router.metrics.skipped(backend, "buffer"),
+                        }
+                    }
+                    other => not_retried(router, drawn, other),
+                }
+                source.release();
+                let Conn { pick, lease } = conn;
+                if let Some(modifier) = response_modifier {
+                    modifier.apply(&mut Fields(response.headers_mut()));
+                }
+                let mut answered = match (exec.tracker, refusal) {
+                    (Some(tracker), Some(_)) => tracker
+                        .answered_unrecorded(*response)
+                        .map(|b| UpBody::Tracked(Box::new(b))),
+                    (Some(tracker), None) => tracker
+                        .answered(*response)
+                        .map(|b| UpBody::Tracked(Box::new(b))),
+                    (None, _) => (*response).map(UpBody::Raw),
+                };
+                if http1 {
+                    strip_hop_by_hop(answered.headers_mut(), false);
+                }
+                let reason = refusal.map(Refusal::reason);
+                count_request(
+                    router,
+                    exec.service_label,
+                    exec.route,
+                    backend,
+                    answered.status(),
+                    reason,
+                    exec.began,
+                );
+                drop(gate.take());
+                return Ok(answered.map(|body| MeshBody {
+                    upstream: Some(body),
+                    mocked: None,
+                    hold: Some(Hold {
+                        _in_flight: pick,
+                        lease,
+                        _permit: permit.take(),
+                    }),
+                    cutoff: bounds.cutoff(deadline),
+                    done: None,
+                    on_drop: None,
+                }));
+            }
+            Tried::Timeout {
+                kind,
+                pick,
+                written,
+            } => {
+                router.metrics.attempt(backend, Outcome::Timeout);
+                if let (true, Some(pick)) = (written, &pick) {
+                    let label = &pick.endpoint().label;
+                    router.metrics.endpoint_try(backend, label, "none");
+                }
+                drop(pick);
+                return Ok(cut_answer(
+                    exec.env,
+                    exec.tracker,
+                    &source,
+                    (exec.service_label, exec.route, backend, upstream),
+                    (kind, exec.protocol),
+                    exec.began,
+                ));
+            }
+            Tried::Failed {
+                failure,
+                error,
+                pick,
+                written,
+            } => {
+                let verdict = classify(failure, exec.head.method.as_str(), source.held(), written);
+                router.metrics.attempt(backend, verdict.outcome);
+                if let Some(pick) = &pick {
+                    let counted = match failure {
+                        Failure::Connect => Counted::ConnectFailed,
+                        Failure::RefusedStream => Counted::RefusedStream,
+                        Failure::Response => Counted::InvalidResponse,
+                        Failure::Reset if source.failed() => Counted::AppLeft,
+                        Failure::Reset => Counted::Reset,
+                        Failure::Refusal(_) | Failure::AfterHead | Failure::Timeout => {
+                            Counted::AfterHead
+                        }
+                    };
+                    drawn.record(router, pick.endpoint().addr, counted);
+                }
+                if let (true, Some(pick)) = (written, &pick) {
+                    let label = &pick.endpoint().label;
+                    router.metrics.endpoint_try(backend, label, "none");
+                }
+                planner.failed(verdict.outcome);
+                match decide_try(router, drawn, exec.stale_cluster_only, verdict, &planner) {
+                    Decision::Retry => {
+                        match plan_try(
+                            router,
+                            drawn,
+                            exec.original,
+                            exec.stale_cluster_only,
+                            tries,
+                            &mut planner,
+                        ) {
+                            Plan::Stop | Plan::AllEjected => {
+                                router.metrics.skipped(backend, "exhausted");
+                            }
+                            retry if source.detach() => {
+                                drop(pick);
+                                again = Some(verdict.outcome);
+                                next = retry;
+                                continue;
+                            }
+                            _ => router.metrics.skipped(backend, "buffer"),
+                        }
+                    }
+                    other => not_retried(router, drawn, other),
+                }
+                return failed_answer(
+                    router,
+                    exec.tracker,
+                    exec.service_label,
+                    (exec.route, backend),
+                    failure,
+                    error,
+                    upstream,
+                    exec.began,
+                );
+            }
+        }
+    }
+}
+
+async fn try_once(
+    router: &super::Router,
+    (origin, protocol): (Option<&Arc<Origin>>, Protocol),
+    pick: Option<InFlight>,
+    (backend, original): (&Backend, SocketAddr),
+    (source, head): (&Source, &Parts),
+    warned: &AtomicBool,
+    bounds: Bounds<'_>,
+) -> Tried {
+    let upstream = pick.as_ref().map_or(original, |p| p.endpoint().addr);
+    let timeout = if pick.is_some() {
+        router.connect_timeout
+    } else {
+        CLUSTER_CONNECT_TIMEOUT
+    };
+    let connected = bounds
+        .within(
+            router.pools.checkout(
+                upstream,
+                protocol,
+                origin,
+                None,
+                (timeout, &backend.retry.max_connections()),
+            ),
+            timeout::call_deadline(bounds.timeouts),
+        )
+        .await;
+    let connected = match connected {
+        Ok(connected) => connected,
+        Err(kind) => {
+            return Tried::Timeout {
+                kind,
+                pick,
+                written: false,
+            };
+        }
+    };
+    let mut lease = match connected {
+        Ok(lease) => {
+            if let Some(pick) = &pick {
+                router.succeeded(pick);
+            }
+            lease
+        }
+        Err(e) => {
+            connect_failed_log(&upstream, &e, warned);
+            if let Some(pick) = &pick {
+                router.failed(pick);
+            }
+            return Tried::unwritten(pick);
+        }
+    };
+    let deadline = timeout::try_deadline(bounds.timeouts, bounds.elapsed_ms());
+    let sent = bounds
+        .within(lease.send(source.request(head)), deadline)
+        .await;
+    let mut sent = match sent {
+        Ok(sent) => sent,
+        Err(kind) => return timed_out(lease, pick, kind, true),
+    };
+    if let Sent::Unsent(req) = sent {
+        if !source.intact() {
+            return Tried::Failed {
+                failure: Failure::Reset,
+                error: None,
+                pick,
+                written: true,
+            };
+        }
+        router.metrics.reconnect(&backend.label);
+        let again = bounds
             .within(
                 router.pools.checkout(
                     upstream,
                     protocol,
-                    self.origin.as_ref(),
-                    None,
+                    origin,
+                    Some(&lease),
                     (timeout, &backend.retry.max_connections()),
                 ),
-                timeout::call_deadline(bounds.timeouts),
+                deadline,
             )
             .await;
-        let connected = match connected {
-            Ok(connected) => connected,
-            Err(kind) => {
-                return Tried::Timeout {
-                    kind,
-                    pick,
-                    written: false,
-                };
-            }
+        let again = match again {
+            Ok(again) => again,
+            Err(kind) => return timed_out(lease, pick, kind, false),
         };
-        let mut lease = match connected {
-            Ok(lease) => {
-                if let Some(pick) = &pick {
-                    router.succeeded(pick);
-                }
-                lease
-            }
+        match again {
+            Ok(new) => lease = new,
             Err(e) => {
                 connect_failed_log(&upstream, &e, warned);
                 if let Some(pick) = &pick {
@@ -546,171 +1022,467 @@ impl Serving {
                 }
                 return Tried::unwritten(pick);
             }
-        };
-        // The try starts when its request is handed to the connection (spec §7.9 "Timeouts").
-        let deadline = timeout::try_deadline(bounds.timeouts, bounds.elapsed_ms());
-        let sent = bounds
-            .within(lease.send(source.request(head)), deadline)
-            .await;
-        let mut sent = match sent {
-            Ok(sent) => sent,
-            Err(kind) => return Self::timed_out(lease, pick, kind, true),
-        };
-        if let Sent::Unsent(req) = sent {
-            if !source.intact() {
-                return Tried::Failed {
-                    failure: Failure::Reset,
-                    error: None,
-                    pick,
-                    written: true,
-                };
-            }
-            router.metrics.reconnect(&backend.label);
-            let again = bounds
-                .within(
-                    router.pools.checkout(
-                        upstream,
-                        protocol,
-                        self.origin.as_ref(),
-                        Some(&lease),
-                        (timeout, &backend.retry.max_connections()),
-                    ),
-                    deadline,
-                )
-                .await;
-            let again = match again {
-                Ok(again) => again,
-                Err(kind) => return Self::timed_out(lease, pick, kind, false),
-            };
-            match again {
-                Ok(new) => lease = new,
-                Err(e) => {
-                    connect_failed_log(&upstream, &e, warned);
-                    if let Some(pick) = &pick {
-                        router.failed(pick);
-                    }
-                    return Tried::unwritten(pick);
-                }
-            }
-            let resent = bounds.within(lease.send(*req), deadline).await;
-            sent = match resent {
-                Ok(resent) => resent,
-                Err(kind) => return Self::timed_out(lease, pick, kind, true),
-            };
         }
-        match sent {
-            Sent::Response(response) => Tried::Answer {
-                response: Box::new(response),
-                conn: Conn { pick, lease },
-                deadline,
-            },
-            Sent::Failed(e) => Tried::Failed {
-                failure: pool::failure(&e, lease.goaway()),
-                error: Some(e),
-                pick,
-                written: true,
-            },
-            Sent::Unsent(_) => {
-                tracing::debug!(%upstream, "the request could not be written twice");
-                Tried::unwritten(pick)
-            }
-        }
+        let resent = bounds.within(lease.send(*req), deadline).await;
+        sent = match resent {
+            Ok(resent) => resent,
+            Err(kind) => return timed_out(lease, pick, kind, true),
+        };
     }
-
-    /// A try cut by its deadline: its connection is never reused (an HTTP/1 one is closed, an
-    /// HTTP/2 stream is reset by dropping it and the connection stays pooled).
-    fn timed_out(mut lease: Lease, pick: Option<InFlight>, kind: Kind, written: bool) -> Tried {
-        lease.discard();
-        Tried::Timeout {
-            kind,
+    match sent {
+        Sent::Response(response) => Tried::Answer {
+            response: Box::new(response),
+            conn: Conn { pick, lease },
+            deadline,
+        },
+        Sent::Failed(e) => Tried::Failed {
+            failure: pool::failure(&e, lease.goaway()),
+            error: Some(e),
             pick,
-            written,
+            written: true,
+        },
+        Sent::Unsent(_) => {
+            tracing::debug!(%upstream, "the request could not be written twice");
+            Tried::unwritten(pick)
         }
     }
+}
 
-    /// The next try after one failed: `Stop` without one left. A stale view, or one that says
-    /// `"mesh": false`, has the original destination for its only try (spec §7.9). A headless
-    /// backend (`original` none) has no destination to fall back to.
-    fn plan(
-        &self,
-        backend: &Backend,
-        original: Option<SocketAddr>,
-        direct: bool,
-        tries: u32,
-        planner: &mut Planner,
-    ) -> Plan {
-        if direct {
-            return if tries == 0 {
-                Plan::Original
-            } else {
-                Plan::Stop
-            };
-        }
-        match backend.plan(self.mesh.router(), planner) {
-            Plan::Original if original.is_none() => Plan::Stop,
-            plan => plan,
-        }
+fn timed_out(mut lease: Lease, pick: Option<InFlight>, kind: Kind, written: bool) -> Tried {
+    lease.discard();
+    Tried::Timeout {
+        kind,
+        pick,
+        written,
     }
+}
 
-    /// What to do with a failed try: a stale view, or one that says `"mesh": false`, has no
-    /// try after the original destination and draws nothing on the budget.
-    fn decide(
-        &self,
-        backend: &Backend,
-        direct: bool,
-        verdict: Verdict,
-        planner: &Planner,
-    ) -> Decision {
-        if direct && verdict.retry {
-            return Decision::Exhausted;
-        }
-        backend
-            .retry
-            .decide(verdict, planner, self.mesh.router().now())
+fn plan_try(
+    router: &super::Router,
+    backend: &Backend,
+    original: Option<SocketAddr>,
+    direct: bool,
+    tries: u32,
+    planner: &mut Planner,
+) -> Plan {
+    if direct {
+        return if tries == 0 {
+            Plan::Original
+        } else {
+            Plan::Stop
+        };
     }
-
-    /// Counts a failure that is not retried (`Retry` is handled by the caller).
-    fn not_retried(&self, backend: &Backend, decision: Decision) {
-        let router = self.mesh.router();
-        let label = &backend.label;
-        match decision {
-            Decision::Skipped(skip) => router.metrics.skipped(label, skip.label()),
-            Decision::Exhausted => router.metrics.skipped(label, "exhausted"),
-            Decision::Budget => backend.exhausted(router),
-            Decision::Done | Decision::Retry => {}
-        }
+    match backend.plan(router, planner) {
+        Plan::Original if original.is_none() => Plan::Stop,
+        plan => plan,
     }
+}
 
-    /// Reads and drops the body of a refused try, so that its connection can be pooled again.
-    async fn discard(response: Response<hyper::body::Incoming>, lease: &mut Lease) {
-        let mut body = response.into_body();
-        let mut seen = 0;
-        let drained = tokio::time::timeout(DISCARD_TIME, async {
-            loop {
-                match body.frame().await {
-                    None => return true,
-                    Some(Err(_)) => return false,
-                    Some(Ok(frame)) => {
-                        seen += frame.data_ref().map_or(0, Bytes::len);
-                        if seen > DISCARD_LIMIT {
-                            return false;
-                        }
+fn decide_try(
+    router: &super::Router,
+    backend: &Backend,
+    direct: bool,
+    verdict: Verdict,
+    planner: &Planner,
+) -> Decision {
+    if direct && verdict.retry {
+        return Decision::Exhausted;
+    }
+    backend.retry.decide(verdict, planner, router.now())
+}
+
+fn not_retried(router: &super::Router, backend: &Backend, decision: Decision) {
+    let label = &backend.label;
+    match decision {
+        Decision::Skipped(skip) => router.metrics.skipped(label, skip.label()),
+        Decision::Exhausted => router.metrics.skipped(label, "exhausted"),
+        Decision::Budget => backend.exhausted(router),
+        Decision::Done | Decision::Retry => {}
+    }
+}
+
+async fn discard_body(response: Response<hyper::body::Incoming>, lease: &mut Lease) {
+    let mut body = response.into_body();
+    let mut seen = 0;
+    let drained = tokio::time::timeout(DISCARD_TIME, async {
+        loop {
+            match body.frame().await {
+                None => return true,
+                Some(Err(_)) => return false,
+                Some(Ok(frame)) => {
+                    seen += frame.data_ref().map_or(0, Bytes::len);
+                    if seen > DISCARD_LIMIT {
+                        return false;
                     }
                 }
             }
-        })
+        }
+    })
+    .await
+    .unwrap_or(false);
+    if !drained {
+        lease.discard();
+    }
+}
+
+fn fault_decision(
+    router: &super::Router,
+    drawn: &Backend,
+    parts: &RequestParts<'_>,
+) -> Result<Option<u64>, u16> {
+    let faults = drawn.retry.faults();
+    if faults.is_empty() {
+        return Ok(None);
+    }
+    match faults
+        .decide(parts, router.random(), router.random())
+        .map(|d| d.kind)
+    {
+        Some(fault::Kind::Abort { status }) => Err(status),
+        Some(fault::Kind::Delay { ms }) => Ok(Some(ms)),
+        None => Ok(None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_answer(
+    env: &MeshEnv,
+    mut tracker: Option<Tracker>,
+    service: &str,
+    route: &str,
+    backend: &Backend,
+    began: Instant,
+) -> Response<MeshBody> {
+    if let Some(t) = tracker.as_mut() {
+        t.backend(&backend.label);
+    }
+    own_answer(
+        env.router(),
+        tracker,
+        service,
+        (route, &backend.label),
+        (StatusCode::SERVICE_UNAVAILABLE, Reason::BreakerOpen),
+        false,
+        began,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn aborted_answer(
+    env: &MeshEnv,
+    mut tracker: Option<Tracker>,
+    service: &str,
+    route: &str,
+    backend: &Backend,
+    status: u16,
+    close: bool,
+    began: Instant,
+) -> Response<MeshBody> {
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+    env.router()
+        .metrics
+        .fault(&backend.service, &backend.label, "abort");
+    if let Some(t) = tracker.as_mut() {
+        t.backend(&backend.label);
+        t.fault(fault::Kind::Abort {
+            status: status.as_u16(),
+        });
+    }
+    own_answer(
+        env.router(),
+        tracker,
+        service,
+        (route, &backend.label),
+        (status, Reason::FaultInjected),
+        close,
+        began,
+    )
+}
+
+async fn delay_call(ms: u64, bounds: Bounds<'_>) -> Result<(), Kind> {
+    let wait = async {
+        let _armed = Armed::new(bounds.timers);
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    };
+    bounds
+        .within(wait, timeout::call_deadline(bounds.timeouts))
         .await
-        .unwrap_or(false);
-        if !drained {
-            lease.discard();
+}
+
+fn no_endpoint_answer(
+    env: &MeshEnv,
+    tracker: Option<Tracker>,
+    service: &str,
+    route: &str,
+    backend: &str,
+    began: Instant,
+) -> Response<MeshBody> {
+    own_answer(
+        env.router(),
+        tracker,
+        service,
+        (route, backend),
+        (StatusCode::SERVICE_UNAVAILABLE, Reason::NoEndpoint),
+        false,
+        began,
+    )
+}
+
+fn cut_answer(
+    _env: &MeshEnv,
+    tracker: Option<Tracker>,
+    source: &Source,
+    (service, route, backend, upstream): (&str, &str, &str, SocketAddr),
+    (kind, protocol): (Kind, Protocol),
+    began: Instant,
+) -> Response<MeshBody> {
+    let http1 = protocol == Protocol::Http1;
+    let close = http1 && !source.complete();
+    source.cancel();
+    tracing::debug!(%upstream, timeout = kind.label(), "the call timed out");
+    count_request(
+        _env.router(),
+        service,
+        route,
+        backend,
+        StatusCode::GATEWAY_TIMEOUT,
+        Some(Reason::Timeout),
+        began,
+    );
+    if let Some(t) = tracker {
+        t.timed_out(kind);
+    }
+    answer(StatusCode::GATEWAY_TIMEOUT, Reason::Timeout, close)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn failed_answer(
+    router: &super::Router,
+    tracker: Option<Tracker>,
+    service: &str,
+    (route, backend): (&str, &str),
+    failure: Failure,
+    error: Option<hyper::Error>,
+    upstream: SocketAddr,
+    began: Instant,
+) -> Result<Response<MeshBody>, BoxError> {
+    match failure {
+        Failure::Connect => {
+            tracing::debug!(%upstream, "connect failed");
+            Ok(own_answer(
+                router,
+                tracker,
+                service,
+                (route, backend),
+                (StatusCode::SERVICE_UNAVAILABLE, Reason::ConnectFailed),
+                false,
+                began,
+            ))
+        }
+        Failure::Response => {
+            tracing::debug!(%upstream, "the pod's response head was refused");
+            Ok(own_answer(
+                router,
+                tracker,
+                service,
+                (route, backend),
+                (StatusCode::BAD_GATEWAY, Reason::InvalidResponse),
+                false,
+                began,
+            ))
+        }
+        _ => {
+            tracing::debug!(%upstream, "the pod did not answer");
+            count_none(router, service, route, backend, began);
+            if let Some(t) = tracker {
+                t.failed();
+            }
+            if failure == Failure::RefusedStream {
+                return Err(h2::Error::from(h2::Reason::REFUSED_STREAM).into());
+            }
+            Err(error.map_or_else(|| "connection closed".into(), Into::into))
         }
     }
+}
 
+pub(crate) fn own_answer(
+    router: &super::Router,
+    tracker: Option<Tracker>,
+    service: &str,
+    (route, backend): (&str, &str),
+    (status, reason): (StatusCode, Reason),
+    close: bool,
+    began: Instant,
+) -> Response<MeshBody> {
+    count_request(router, service, route, backend, status, Some(reason), began);
+    if let Some(t) = tracker {
+        t.synthetic(status.as_u16(), reason);
+    }
+    answer(status, reason, close)
+}
+
+fn count_request(
+    router: &super::Router,
+    service: &str,
+    route: &str,
+    backend: &str,
+    status: StatusCode,
+    reason: Option<Reason>,
+    began: Instant,
+) {
+    router.metrics.request(
+        &Call {
+            service,
+            route,
+            backend,
+            status_class: status_class(status.as_u16()),
+            reason,
+        },
+        began.elapsed(),
+    );
+}
+
+fn count_none(router: &super::Router, service: &str, route: &str, backend: &str, began: Instant) {
+    router.metrics.request(
+        &Call {
+            service,
+            route,
+            backend,
+            status_class: "none",
+            reason: None,
+        },
+        began.elapsed(),
+    );
+}
+
+async fn pause_try(router: &super::Router, outcome: Outcome) {
+    let pause =
+        delay(outcome, router.unit()).mul_f64(router.refusal_delay.as_secs_f64() / REFUSAL_DELAY);
+    if !pause.is_zero() {
+        tokio::time::sleep(pause).await;
+    }
+}
+
+fn start_mirrors(
+    env: &MeshEnv,
+    origin: Option<&Arc<Origin>>,
+    mirrors: &[MirrorView],
+    (head, as_sent): (&Parts, Option<&HeaderMap>),
+    (body, source): (mirror::Body, &Source),
+    (timeouts, began): (Option<&TimeoutsView>, Instant),
+    (protocol, sent): (Protocol, &Arc<AtomicBool>),
+) -> Option<MirrorGate> {
+    if mirrors.is_empty() || env.stopping() {
+        return None;
+    }
+    let router = env.router();
+    let share = u64::try_from(env.replay_share()).unwrap_or(u64::MAX);
+    let timeout = u64::try_from(router.mirror_timeout.as_millis()).unwrap_or(u64::MAX);
+    let ms = mirror::deadline_ms(timeout, timeouts);
+    let deadline = began
+        .checked_add(Duration::from_millis(ms))
+        .unwrap_or_else(|| Instant::now() + router.mirror_timeout);
+    let mut open: Option<(watch::Sender<()>, watch::Receiver<()>)> = None;
+    let mut deferred = Vec::new();
+    let mut awaiting = false;
+    let mut schedule = |m: &MirrorView, decision: mirror::Decision, slot: Option<Slot>| {
+        let result = match (decision, slot) {
+            (decision @ (mirror::Decision::Send | mirror::Decision::AwaitBody), Some(slot)) => {
+                let Some(backend) = router.backend(&m.service, m.port) else {
+                    router.metrics.mirrored(&m.label, "error");
+                    sent.store(true, Ordering::SeqCst);
+                    return;
+                };
+                let copy_head = CopyHead::of(
+                    head,
+                    as_sent
+                        .filter(|_| m.before_modifier)
+                        .unwrap_or(&head.headers),
+                );
+                if decision == mirror::Decision::AwaitBody {
+                    let (_, go) = open.get_or_insert_with(|| watch::channel(()));
+                    awaiting = true;
+                    let copy = Copy {
+                        body: Some(source.defer()),
+                        go: Some(go.clone()),
+                        sent: sent.clone(),
+                        env: env.clone(),
+                        backend,
+                        protocol,
+                        origin: origin.cloned(),
+                        head: copy_head,
+                        deadline,
+                        _slot: slot,
+                    };
+                    tokio::spawn(copy.run());
+                } else {
+                    deferred.push(Copy {
+                        body: None,
+                        go: None,
+                        sent: sent.clone(),
+                        env: env.clone(),
+                        backend,
+                        protocol,
+                        origin: origin.cloned(),
+                        head: copy_head,
+                        deadline,
+                        _slot: slot,
+                    });
+                }
+                return;
+            }
+            (mirror::Decision::SkipLimit, _) => "skipped_limit",
+            _ => "skipped_body",
+        };
+        router.metrics.mirrored(&m.label, result);
+    };
+    if let [m] = mirrors {
+        if !mirror::drawn(m.numerator, m.denominator, router.random()) {
+            return None;
+        }
+        let (decision, slot) = router.mirror_decide_one(&m.label, body, share);
+        schedule(m, decision, slot);
+    } else {
+        let candidates: Vec<Candidate<'_>> = mirrors
+            .iter()
+            .map(|m| Candidate {
+                port: &m.label,
+                drawn: mirror::drawn(m.numerator, m.denominator, router.random()),
+            })
+            .collect();
+        if !candidates.iter().any(|c| c.drawn) {
+            return None;
+        }
+        let decided = router.mirror_decide(&candidates, body, share);
+        for (m, decision) in mirrors.iter().zip(decided) {
+            if let Some((decision, slot)) = decision {
+                schedule(m, decision, slot);
+            }
+        }
+    }
+    let bodiless = !deferred.is_empty();
+    if !bodiless && !awaiting {
+        return None;
+    }
+    Some(MirrorGate {
+        env: env.clone(),
+        open: open.map(|(tx, _)| tx),
+        sent: sent.clone(),
+        bodiless,
+        deferred,
+        body: awaiting.then(|| source.whole()),
+        deadline,
+    })
+}
+
+impl Serving {
     /// A head the reader refused: the access line and the count (the `400` itself is written
     /// by the caller).
     fn refused(&self, request: Option<&mimic_core::proxy::http1::RequestHead>) {
         exchange::refused(&self.ctx, request);
-        self.count(
+        count_request(
+            self.mesh.router(),
+            &self.backend.service,
             "none",
             &self.backend.label,
             StatusCode::BAD_REQUEST,
@@ -726,8 +1498,6 @@ impl Serving {
     ) -> Result<Response<MeshBody>, BoxError> {
         let http1 = protocol == Protocol::Http1;
         let label = if http1 { "http1" } else { "h2" };
-        // The mode applies per request: while it is `mock` the mock answers, as on the byte
-        // relay (spec §7.9).
         if let Some(mock) = self.mock.as_ref().filter(|m| m.active()) {
             let conn = self
                 .mocked
@@ -739,17 +1509,17 @@ impl Serving {
                 hold: None,
                 cutoff: None,
                 done: None,
+                on_drop: None,
             }));
         }
         let began = Instant::now();
-        // An HTTP/1 `Upgrade` or `CONNECT` leaves `hyper` before it gets here (the head
-        // reader); one that does is after a request the reader could not follow. HTTP/2
-        // `CONNECT` is not supported (spec §4.1 limit 8).
         if req.method() == Method::CONNECT || (http1 && req.headers().contains_key(header::UPGRADE))
         {
             let (tracker, _) = Tracker::start(&self.ctx, label, self.tap.as_ref(), req);
-            return Ok(self.own_answer(
-                tracker,
+            return Ok(own_answer(
+                self.mesh.router(),
+                Some(tracker),
+                &self.backend.service,
                 ("none", &self.backend.label),
                 (StatusCode::NOT_IMPLEMENTED, Reason::Unsupported),
                 http1,
@@ -761,34 +1531,12 @@ impl Serving {
             strip_hop_by_hop(req.headers_mut(), true);
         }
         let (mut tracker, req) = Tracker::start(&self.ctx, label, self.tap.as_ref(), req);
-        let router = self.mesh.router();
-        let (mut head, body) = req.into_parts();
-        let body_state = body_state(&head.headers, body.is_end_stream());
-        let source = Source::new(body, self.mesh.replay());
+        let (head, body) = req.into_parts();
         let direct = self.mesh.stale() || self.mesh.off();
-        // The routes of the port now (spec §7.9 "Routing"): none for a stale view.
         let routed = if direct { None } else { self.backend.routed() };
-        // The request as the app sent it, for the route match and the fault decision: made once,
-        // and dropped before the request modifier changes its fields.
         let fields = (!direct && (routed.is_some() || self.backend.retry.has_faults()))
             .then(|| field_list(&head));
         let parts = fields.as_deref().map(|fields| request_parts(&head, fields));
-        let mut route = "none";
-        let mut drawn = self.backend.clone();
-        // Where the fallback goes: the ClusterIP of the drawn backend (none when it is headless),
-        // else the destination the app dialled.
-        let mut original = Some(self.ctx.dst);
-        let mut response_modifier = None;
-        let mut timeouts = None;
-        // The copies wait for it: it opens at the primary's response head, or when the call
-        // ends without one (spec §7.9 "Mirrors", "Start").
-        let mut gate = None;
-        // The breaker's slot, held from the first try to the response's end (spec §7.9).
-        let mut permit: Option<Permit> = None;
-        // The delay drawn, waited once the slot is taken (spec §7.9 "Fault injection").
-        let mut delay_ms = None;
-        // An abort closes an HTTP/1 connection whose request body is not read whole.
-        let close = || http1 && !source.complete();
         if let (Some(routed), Some(parts)) = (&routed, &parts) {
             match self.select(routed, parts) {
                 Selected::Rule {
@@ -796,51 +1544,33 @@ impl Serving {
                     rule,
                     backend,
                 } => {
-                    route = &view.name;
+                    let route = &view.name;
                     tracker.matched(route, rule);
-                    // An abort comes before the breaker's slot (spec §7.9 "Order").
-                    match self.fault_decision(&backend, parts) {
-                        Ok(ms) => delay_ms = ms,
-                        Err(status) => {
-                            return Ok(self.aborted(
-                                tracker,
-                                route,
-                                &backend,
-                                status,
-                                close(),
-                                began,
-                            ));
-                        }
-                    }
-                    match backend.admit(router) {
-                        Ok(taken) => permit = Some(taken),
-                        Err(()) => {
-                            return Ok(self.open(tracker, route, &backend, began));
-                        }
-                    }
-                    let filters = view.rules[rule].filters.as_ref();
-                    let mirrors = filters.map_or(&[][..], |f| &f.mirrors[..]);
-                    // A mirror written before the request modifier gets the app's fields.
-                    let as_sent = mirrors
-                        .iter()
-                        .any(|m| m.before_modifier)
-                        .then(|| head.headers.clone());
-                    if let Some(modifier) = filters.and_then(|f| f.request_headers.as_ref()) {
-                        modifier.apply(&mut Fields(&mut head.headers));
-                    }
-                    gate = self.mirror(
-                        mirrors,
-                        (&head, as_sent.as_ref()),
-                        (body_state, &source),
-                        (view.rules[rule].timeouts.as_ref(), began),
-                        (protocol, &tracker.mirrored()),
-                    );
-                    response_modifier = filters.and_then(|f| f.response_headers.as_ref());
-                    timeouts = view.rules[rule].timeouts.as_ref();
-                    if !Arc::ptr_eq(&backend, &self.backend) {
-                        original = backend.original();
-                    }
-                    drawn = backend;
+                    let original = if !Arc::ptr_eq(&backend, &self.backend) {
+                        backend.original()
+                    } else {
+                        Some(self.ctx.dst)
+                    };
+                    return execute_route(RouteExec {
+                        env: self.mesh.env(),
+                        protocol,
+                        origin: self.origin.as_ref(),
+                        tracker: Some(tracker),
+                        service_label: &self.backend.service,
+                        route,
+                        backend,
+                        original,
+                        fallback_dst: self.ctx.dst,
+                        skip_faults_and_breaker: false,
+                        stale_cluster_only: false,
+                        allow_trusted_refusal: self.origin.is_none(),
+                        filters: view.rules[rule].filters.as_ref(),
+                        timeouts: view.rules[rule].timeouts.as_ref(),
+                        head,
+                        body,
+                        began,
+                    })
+                    .await;
                 }
                 Selected::Answer {
                     view,
@@ -849,12 +1579,15 @@ impl Serving {
                     reason,
                     backend,
                 } => {
+                    let mut route = "none";
                     if let Some(view) = view {
                         route = &view.name;
                         tracker.matched(route, rule);
                     }
-                    return Ok(self.own_answer(
-                        tracker,
+                    return Ok(own_answer(
+                        self.mesh.router(),
+                        Some(tracker),
+                        &self.backend.service,
                         (route, backend),
                         (status, reason),
                         false,
@@ -862,385 +1595,27 @@ impl Serving {
                     ));
                 }
             }
-        } else if !direct {
-            let decided = parts
-                .as_ref()
-                .map_or(Ok(None), |parts| self.fault_decision(&drawn, parts));
-            match decided {
-                Ok(ms) => delay_ms = ms,
-                Err(status) => {
-                    return Ok(self.aborted(tracker, route, &drawn, status, close(), began));
-                }
-            }
-            match drawn.admit(router) {
-                Ok(taken) => permit = Some(taken),
-                Err(()) => return Ok(self.open(tracker, route, &drawn, began)),
-            }
         }
-        let backend = &drawn.label;
-        let bounds = Bounds {
-            timeouts,
+        execute_route(RouteExec {
+            env: self.mesh.env(),
+            protocol,
+            origin: self.origin.as_ref(),
+            tracker: Some(tracker),
+            service_label: &self.backend.service,
+            route: "none",
+            backend: self.backend.clone(),
+            original: Some(self.ctx.dst),
+            fallback_dst: self.ctx.dst,
+            skip_faults_and_breaker: direct,
+            stale_cluster_only: direct,
+            allow_trusted_refusal: self.origin.is_none(),
+            filters: None,
+            timeouts: None,
+            head,
+            body,
             began,
-            timers: &router.timers,
-        };
-        // The delay holds the slot, before the first try is planned: once per request, whatever
-        // its tries (spec §7.9 "Fault injection").
-        if let Some(ms) = delay_ms {
-            if !drawn.has_endpoints() {
-                return Ok(self.no_endpoint(tracker, route, backend, began));
-            }
-            router.metrics.fault(&drawn.service, backend, "delay");
-            tracker.backend(backend);
-            tracker.fault(fault::Kind::Delay { ms });
-            if let Err(kind) = self.delay(ms, bounds).await {
-                let upstream = original.unwrap_or(self.ctx.dst);
-                return Ok(self.cut(
-                    tracker,
-                    &source,
-                    (route, backend, upstream),
-                    (kind, protocol),
-                    began,
-                ));
-            }
-        }
-        let mut planner = Planner::new(drawn.retry.retries());
-        drawn.retry.deposit(router.now());
-        let warned = AtomicBool::new(false);
-        let mut tries = 0;
-        let mut again: Option<Outcome> = None;
-        let mut next = self.plan(&drawn, original, direct, tries, &mut planner);
-        loop {
-            let pick = match next {
-                Plan::Pod(pick) => Some(pick),
-                Plan::Original => None,
-                Plan::AllEjected => {
-                    // Every endpoint was ejected between the check and the plan.
-                    drawn.opened(router, "all_ejected", 0);
-                    return Ok(self.open(tracker, route, &drawn, began));
-                }
-                Plan::Stop => return Ok(self.no_endpoint(tracker, route, backend, began)),
-            };
-            tries += 1;
-            if let Some(reason) = again.take() {
-                router.metrics.retry(backend, reason);
-            }
-            if pick.is_none() {
-                router.metrics.fallback(backend);
-            }
-            // `plan` gives no original destination to a headless backend.
-            let dst = original.unwrap_or(self.ctx.dst);
-            let upstream = pick.as_ref().map_or(dst, |p| p.endpoint().addr);
-            tracker.route(backend, upstream, tries);
-            match self
-                .try_once(
-                    protocol,
-                    pick,
-                    (&drawn, dst),
-                    (&source, &head),
-                    &warned,
-                    bounds,
-                )
-                .await
-            {
-                Tried::Answer {
-                    mut response,
-                    mut conn,
-                    deadline,
-                } => {
-                    let status = response.status();
-                    let refusal = refusal_of(&response, conn.pick.as_ref(), self.origin.is_some());
-                    let failure = refusal.map_or(Failure::Response, Failure::Refusal);
-                    let verdict = classify(failure, head.method.as_str(), source.held(), true);
-                    router.metrics.attempt(backend, verdict.outcome);
-                    if let Some(pick) = &conn.pick {
-                        let counted = match refusal {
-                            Some(Refusal::Overloaded) => Counted::Overloaded,
-                            Some(Refusal::QueueTimeout) => Counted::QueueTimeout,
-                            Some(Refusal::AppRefused) => Counted::AppRefused,
-                            None => Counted::Head(status.as_u16()),
-                        };
-                        drawn.record(router, pick.endpoint().addr, counted);
-                        let class = status_class(status.as_u16());
-                        router
-                            .metrics
-                            .endpoint_try(backend, &pick.endpoint().label, class);
-                    }
-                    planner.failed(verdict.outcome);
-                    match self.decide(&drawn, direct, verdict, &planner) {
-                        Decision::Retry => {
-                            match self.plan(&drawn, original, direct, tries, &mut planner) {
-                                Plan::Stop | Plan::AllEjected => {
-                                    router.metrics.skipped(backend, "exhausted")
-                                }
-                                // The try in flight stops reading the app's body now, so that
-                                // what the next try replays is what was read.
-                                retry if source.detach() => {
-                                    // The refusal is read and the pause kept under the call's
-                                    // deadline: the route's promise wins over the retry.
-                                    let call = timeout::call_deadline(timeouts);
-                                    let drained = bounds
-                                        .within(Self::discard(*response, &mut conn.lease), call)
-                                        .await;
-                                    if let Err(kind) = drained {
-                                        conn.lease.discard();
-                                        drop(conn);
-                                        return Ok(self.cut(
-                                            tracker,
-                                            &source,
-                                            (route, backend, upstream),
-                                            (kind, protocol),
-                                            began,
-                                        ));
-                                    }
-                                    drop(conn);
-                                    if let Err(kind) =
-                                        bounds.within(self.pause(verdict.outcome), call).await
-                                    {
-                                        return Ok(self.cut(
-                                            tracker,
-                                            &source,
-                                            (route, backend, upstream),
-                                            (kind, protocol),
-                                            began,
-                                        ));
-                                    }
-                                    again = Some(verdict.outcome);
-                                    next = retry;
-                                    continue;
-                                }
-                                _ => router.metrics.skipped(backend, "buffer"),
-                            }
-                        }
-                        other => self.not_retried(&drawn, other),
-                    }
-                    source.release();
-                    let Conn { pick, lease } = conn;
-                    if let Some(modifier) = response_modifier {
-                        modifier.apply(&mut Fields(response.headers_mut()));
-                    }
-                    let answered = match refusal {
-                        Some(_) => tracker.answered_unrecorded(*response),
-                        None => tracker.answered(*response),
-                    };
-                    let mut answered = answered;
-                    if http1 {
-                        strip_hop_by_hop(answered.headers_mut(), false);
-                    }
-                    let reason = refusal.map(Refusal::reason);
-                    self.count(route, backend, answered.status(), reason, began);
-                    // Open after answering and counting the primary so deferred mirror spawns do
-                    // not preempt primary completion or pollute head latency.
-                    drop(gate.take());
-                    return Ok(answered.map(|body| MeshBody {
-                        upstream: Some(body),
-                        mocked: None,
-                        hold: Some(Hold {
-                            _in_flight: pick,
-                            lease,
-                            _permit: permit.take(),
-                        }),
-                        cutoff: bounds.cutoff(deadline),
-                        done: None,
-                    }));
-                }
-                Tried::Timeout {
-                    kind,
-                    pick,
-                    written,
-                } => {
-                    // Never retried, and nothing asked of the budget (spec §7.9 "Timeouts"); the
-                    // pod is not avoided.
-                    router.metrics.attempt(backend, Outcome::Timeout);
-                    if let (true, Some(pick)) = (written, &pick) {
-                        let label = &pick.endpoint().label;
-                        router.metrics.endpoint_try(backend, label, "none");
-                    }
-                    drop(pick);
-                    return Ok(self.cut(
-                        tracker,
-                        &source,
-                        (route, backend, upstream),
-                        (kind, protocol),
-                        began,
-                    ));
-                }
-                Tried::Failed {
-                    failure,
-                    error,
-                    pick,
-                    written,
-                } => {
-                    let verdict = classify(failure, head.method.as_str(), source.held(), written);
-                    router.metrics.attempt(backend, verdict.outcome);
-                    if let Some(pick) = &pick {
-                        let counted = match failure {
-                            Failure::Connect => Counted::ConnectFailed,
-                            Failure::RefusedStream => Counted::RefusedStream,
-                            Failure::Response => Counted::InvalidResponse,
-                            // The app leaving is not the pod's doing.
-                            Failure::Reset if source.failed() => Counted::AppLeft,
-                            Failure::Reset => Counted::Reset,
-                            Failure::Refusal(_) | Failure::AfterHead | Failure::Timeout => {
-                                Counted::AfterHead
-                            }
-                        };
-                        drawn.record(router, pick.endpoint().addr, counted);
-                    }
-                    if let (true, Some(pick)) = (written, &pick) {
-                        let label = &pick.endpoint().label;
-                        router.metrics.endpoint_try(backend, label, "none");
-                    }
-                    planner.failed(verdict.outcome);
-                    match self.decide(&drawn, direct, verdict, &planner) {
-                        Decision::Retry => {
-                            match self.plan(&drawn, original, direct, tries, &mut planner) {
-                                Plan::Stop | Plan::AllEjected => {
-                                    router.metrics.skipped(backend, "exhausted")
-                                }
-                                retry if source.detach() => {
-                                    drop(pick);
-                                    again = Some(verdict.outcome);
-                                    next = retry;
-                                    continue;
-                                }
-                                _ => router.metrics.skipped(backend, "buffer"),
-                            }
-                        }
-                        other => self.not_retried(&drawn, other),
-                    }
-                    return self.failed(tracker, (route, backend), failure, error, upstream, began);
-                }
-            }
-        }
-    }
-
-    /// The breaker is open: the `503` `breaker-open` of `backend`, counted and logged, with no
-    /// try and nothing asked of the budget (spec §7.9 "Circuit breaker").
-    fn open(
-        &self,
-        mut tracker: Tracker,
-        route: &str,
-        backend: &Backend,
-        began: Instant,
-    ) -> Response<MeshBody> {
-        tracker.backend(&backend.label);
-        self.own_answer(
-            tracker,
-            (route, &backend.label),
-            (StatusCode::SERVICE_UNAVAILABLE, Reason::BreakerOpen),
-            false,
-            began,
-        )
-    }
-
-    /// The fault of the request (spec §7.9 "Fault injection"), with the faults of the drawn
-    /// backend's policy: `Ok` with the delay's milliseconds, if any, or `Err` with the abort's
-    /// status. None at once when it has none, so that no random value is drawn; the abort's value
-    /// is drawn before the delay's.
-    fn fault_decision(
-        &self,
-        drawn: &Backend,
-        parts: &RequestParts<'_>,
-    ) -> Result<Option<u64>, u16> {
-        let faults = drawn.retry.faults();
-        if faults.is_empty() {
-            return Ok(None);
-        }
-        let router = self.mesh.router();
-        match faults
-            .decide(parts, router.random(), router.random())
-            .map(|d| d.kind)
-        {
-            Some(fault::Kind::Abort { status }) => Err(status),
-            Some(fault::Kind::Delay { ms }) => Ok(Some(ms)),
-            None => Ok(None),
-        }
-    }
-
-    /// An abort (spec §7.9 "Fault injection"): the configured `status` of `backend`, counted
-    /// and logged, with no try, no slot of the breaker and nothing asked of the budget.
-    fn aborted(
-        &self,
-        mut tracker: Tracker,
-        route: &str,
-        backend: &Backend,
-        status: u16,
-        close: bool,
-        began: Instant,
-    ) -> Response<MeshBody> {
-        // The view holds statuses 200 to 599 only.
-        let status = StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
-        self.mesh
-            .router()
-            .metrics
-            .fault(&backend.service, &backend.label, "abort");
-        tracker.backend(&backend.label);
-        tracker.fault(fault::Kind::Abort {
-            status: status.as_u16(),
-        });
-        self.own_answer(
-            tracker,
-            (route, &backend.label),
-            (status, Reason::FaultInjected),
-            close,
-            began,
-        )
-    }
-
-    /// Waits an injected delay (spec §7.9 "Fault injection"): `Err` with the route timeout that
-    /// expired first. Its timer counts in the test hook while it lives; it ends with the call when
-    /// the app leaves, and `SIGTERM` does not shorten it.
-    async fn delay(&self, ms: u64, bounds: Bounds<'_>) -> Result<(), Kind> {
-        let wait = async {
-            let _armed = Armed::new(bounds.timers);
-            tokio::time::sleep(Duration::from_millis(ms)).await;
-        };
-        bounds
-            .within(wait, timeout::call_deadline(bounds.timeouts))
-            .await
-    }
-
-    /// The backend has no endpoint: the `503` `no-endpoint`, counted and logged.
-    fn no_endpoint(
-        &self,
-        tracker: Tracker,
-        route: &str,
-        backend: &str,
-        began: Instant,
-    ) -> Response<MeshBody> {
-        self.own_answer(
-            tracker,
-            (route, backend),
-            (StatusCode::SERVICE_UNAVAILABLE, Reason::NoEndpoint),
-            false,
-            began,
-        )
-    }
-
-    /// The call ends on a route timeout before the response head: the `504`, counted and
-    /// logged (spec §7.9 "Timeouts").
-    fn cut(
-        &self,
-        tracker: Tracker,
-        source: &Source,
-        (route, backend, upstream): (&str, &str, SocketAddr),
-        (kind, protocol): (Kind, Protocol),
-        began: Instant,
-    ) -> Response<MeshBody> {
-        // The request body is read to its end, or the app's connection ends with the answer.
-        let http1 = protocol == Protocol::Http1;
-        let close = http1 && !source.complete();
-        source.cancel();
-        tracing::debug!(%upstream, timeout = kind.label(), "the call timed out");
-        self.count(
-            route,
-            backend,
-            StatusCode::GATEWAY_TIMEOUT,
-            Some(Reason::Timeout),
-            began,
-        );
-        tracker.timed_out(kind);
-        answer(StatusCode::GATEWAY_TIMEOUT, Reason::Timeout, close)
+        })
+        .await
     }
 
     /// The rule of `routed` that matches the request and its drawn backend, or the answer of
@@ -1285,230 +1660,6 @@ impl Serving {
                 }
             }
         }
-    }
-
-    /// Decides the copies of the request for the `mirrors` of its rule (spec §7.9 "Mirrors").
-    /// Bodiless copies stay deferred in the returned [`MirrorGate`] and spawn only when it opens;
-    /// copies awaiting a body spawn now and wait on the gate.
-    fn mirror(
-        &self,
-        mirrors: &[MirrorView],
-        (head, as_sent): (&Parts, Option<&HeaderMap>),
-        (body, source): (mirror::Body, &Source),
-        (timeouts, began): (Option<&TimeoutsView>, Instant),
-        (protocol, sent): (Protocol, &Arc<AtomicBool>),
-    ) -> Option<MirrorGate> {
-        // No copy starts after `SIGTERM`: none is decided, so none is claimed as sent.
-        if mirrors.is_empty() || self.mesh.stopping() {
-            return None;
-        }
-        let router = self.mesh.router();
-        let share = u64::try_from(self.mesh.replay_share()).unwrap_or(u64::MAX);
-        let timeout = u64::try_from(router.mirror_timeout.as_millis()).unwrap_or(u64::MAX);
-        let ms = mirror::deadline_ms(timeout, timeouts);
-        let deadline = began
-            .checked_add(Duration::from_millis(ms))
-            .unwrap_or_else(|| Instant::now() + router.mirror_timeout);
-        let mut open: Option<(watch::Sender<()>, watch::Receiver<()>)> = None;
-        let mut deferred = Vec::new();
-        let mut awaiting = false;
-        let mut schedule = |m: &MirrorView, decision: mirror::Decision, slot: Option<Slot>| {
-            let result = match (decision, slot) {
-                (decision @ (mirror::Decision::Send | mirror::Decision::AwaitBody), Some(slot)) => {
-                    // The mirror left the view since the decision: no request is made, the
-                    // copy counts as `error` (spec: "sent or error").
-                    let Some(backend) = router.backend(&m.service, m.port) else {
-                        router.metrics.mirrored(&m.label, "error");
-                        sent.store(true, Ordering::SeqCst);
-                        return;
-                    };
-                    let copy_head = CopyHead::of(
-                        head,
-                        as_sent
-                            .filter(|_| m.before_modifier)
-                            .unwrap_or(&head.headers),
-                    );
-                    if decision == mirror::Decision::AwaitBody {
-                        // A body is waited for by the copy, in its own task, never by the request.
-                        let (_, go) = open.get_or_insert_with(|| watch::channel(()));
-                        awaiting = true;
-                        let copy = Copy {
-                            body: Some(source.defer()),
-                            go: Some(go.clone()),
-                            sent: sent.clone(),
-                            mesh: self.mesh.clone(),
-                            backend,
-                            protocol,
-                            origin: self.origin.clone(),
-                            head: copy_head,
-                            deadline,
-                            _slot: slot,
-                        };
-                        tokio::spawn(copy.run());
-                    } else {
-                        deferred.push(Copy {
-                            body: None,
-                            go: None,
-                            sent: sent.clone(),
-                            mesh: self.mesh.clone(),
-                            backend,
-                            protocol,
-                            origin: self.origin.clone(),
-                            head: copy_head,
-                            deadline,
-                            _slot: slot,
-                        });
-                    }
-                    return;
-                }
-                (mirror::Decision::SkipLimit, _) => "skipped_limit",
-                _ => "skipped_body",
-            };
-            router.metrics.mirrored(&m.label, result);
-        };
-        if let [m] = mirrors {
-            if !mirror::drawn(m.numerator, m.denominator, router.random()) {
-                return None;
-            }
-            let (decision, slot) = router.mirror_decide_one(&m.label, body, share);
-            schedule(m, decision, slot);
-        } else {
-            // Each mirror takes its own random value, drawn or not.
-            let candidates: Vec<Candidate<'_>> = mirrors
-                .iter()
-                .map(|m| Candidate {
-                    port: &m.label,
-                    drawn: mirror::drawn(m.numerator, m.denominator, router.random()),
-                })
-                .collect();
-            if !candidates.iter().any(|c| c.drawn) {
-                return None;
-            }
-            let decided = router.mirror_decide(&candidates, body, share);
-            for (m, decision) in mirrors.iter().zip(decided) {
-                if let Some((decision, slot)) = decision {
-                    schedule(m, decision, slot);
-                }
-            }
-        }
-        let bodiless = !deferred.is_empty();
-        if !bodiless && !awaiting {
-            return None;
-        }
-        Some(MirrorGate {
-            mesh: self.mesh.clone(),
-            open: open.map(|(tx, _)| tx),
-            sent: sent.clone(),
-            bodiless,
-            deferred,
-            body: awaiting.then(|| source.whole()),
-            deadline,
-        })
-    }
-
-    /// The delay before the try that follows a try that ended with `outcome`.
-    async fn pause(&self, outcome: Outcome) {
-        let router = self.mesh.router();
-        let pause = delay(outcome, router.unit())
-            .mul_f64(router.refusal_delay.as_secs_f64() / REFUSAL_DELAY);
-        if !pause.is_zero() {
-            tokio::time::sleep(pause).await;
-        }
-    }
-
-    /// The request ends without a response: the answer of the sidecar, or the error that ends
-    /// the app's connection or stream. `labels` are the `route` and `backend` it is counted under.
-    fn failed(
-        &self,
-        tracker: Tracker,
-        (route, backend): (&str, &str),
-        failure: Failure,
-        error: Option<hyper::Error>,
-        upstream: SocketAddr,
-        began: Instant,
-    ) -> Result<Response<MeshBody>, BoxError> {
-        match failure {
-            Failure::Connect => {
-                tracing::debug!(%upstream, "connect failed");
-                Ok(self.own_answer(
-                    tracker,
-                    (route, backend),
-                    (StatusCode::SERVICE_UNAVAILABLE, Reason::ConnectFailed),
-                    false,
-                    began,
-                ))
-            }
-            Failure::Response => {
-                tracing::debug!(%upstream, "the pod's response head was refused");
-                Ok(self.own_answer(
-                    tracker,
-                    (route, backend),
-                    (StatusCode::BAD_GATEWAY, Reason::InvalidResponse),
-                    false,
-                    began,
-                ))
-            }
-            _ => {
-                tracing::debug!(%upstream, "the pod did not answer");
-                self.count_none(route, backend, began);
-                tracker.failed();
-                // The app's stream is reset with the code the pod used, or `REFUSED_STREAM`
-                // when it refused the stream by a `GOAWAY`.
-                if failure == Failure::RefusedStream {
-                    return Err(h2::Error::from(h2::Reason::REFUSED_STREAM).into());
-                }
-                Err(error.map_or_else(|| "connection closed".into(), Into::into))
-            }
-        }
-    }
-
-    /// One of the sidecar's own answers (`x-mimic-error`, no body): counted, logged and
-    /// written; with `close` the connection ends.
-    fn own_answer(
-        &self,
-        tracker: Tracker,
-        (route, backend): (&str, &str),
-        (status, reason): (StatusCode, Reason),
-        close: bool,
-        began: Instant,
-    ) -> Response<MeshBody> {
-        self.count(route, backend, status, Some(reason), began);
-        tracker.synthetic(status.as_u16(), reason);
-        answer(status, reason, close)
-    }
-
-    fn count(
-        &self,
-        route: &str,
-        backend: &str,
-        status: StatusCode,
-        reason: Option<Reason>,
-        began: Instant,
-    ) {
-        self.mesh.router().metrics.request(
-            &Call {
-                service: &self.backend.service,
-                route,
-                backend,
-                status_class: status_class(status.as_u16()),
-                reason,
-            },
-            began.elapsed(),
-        );
-    }
-
-    /// A request that got no response.
-    fn count_none(&self, route: &str, backend: &str, began: Instant) {
-        self.mesh.router().metrics.request(
-            &Call {
-                service: &self.backend.service,
-                route,
-                backend,
-                status_class: "none",
-                reason: None,
-            },
-            began.elapsed(),
-        );
     }
 }
 
@@ -1559,7 +1710,7 @@ impl CopyHead {
 /// ended without one (spec §7.9 "Mirrors", "Start"): dropping it, when the call ends or its
 /// future is dropped (the client left), opens it as well.
 struct MirrorGate {
-    mesh: MeshState,
+    env: MeshEnv,
     open: Option<watch::Sender<()>>,
     /// Set when it opens before the deadline and a copy without a body, or one that already has
     /// its body, is then sent (or fails).
@@ -1576,8 +1727,8 @@ impl Drop for MirrorGate {
             || !self.deferred.is_empty()
             || self.body.as_ref().is_some_and(Whole::given);
         let now = Instant::now();
-        if claim_at(&self.sent, &self.mesh, ready, self.deadline, now) {
-            let router = self.mesh.router();
+        if claim_at(&self.sent, &self.env, ready, self.deadline, now) {
+            let router = self.env.router();
             for copy in self.deferred.drain(..) {
                 if now < copy.deadline {
                     tokio::spawn(copy.run());
@@ -1593,18 +1744,18 @@ impl Drop for MirrorGate {
 /// The one place that sets `sent`, for the gate and the copy: a copy that is `ready` and is before
 /// its deadline is claimed as sent, and none is claimed after `SIGTERM`. Returns `false` once the
 /// mesh stops: no copy starts then.
-fn claim(sent: &AtomicBool, mesh: &MeshState, ready: bool, deadline: Instant) -> bool {
-    claim_at(sent, mesh, ready, deadline, Instant::now())
+fn claim(sent: &AtomicBool, env: &MeshEnv, ready: bool, deadline: Instant) -> bool {
+    claim_at(sent, env, ready, deadline, Instant::now())
 }
 
 fn claim_at(
     sent: &AtomicBool,
-    mesh: &MeshState,
+    env: &MeshEnv,
     ready: bool,
     deadline: Instant,
     now: Instant,
 ) -> bool {
-    if mesh.stopping() {
+    if env.stopping() {
         return false;
     }
     if ready && now < deadline {
@@ -1617,7 +1768,7 @@ fn claim_at(
 /// own task and on pools of its own, never awaited by the request. It holds its slot until it
 /// ends.
 struct Copy {
-    mesh: MeshState,
+    env: MeshEnv,
     backend: Arc<Backend>,
     protocol: Protocol,
     origin: Option<Arc<Origin>>,
@@ -1637,7 +1788,7 @@ struct Copy {
 
 impl Copy {
     async fn run(mut self) {
-        let router = self.mesh.router();
+        let router = self.env.router();
         let _armed = Armed::new(&router.timers);
         let at = tokio::time::Instant::from(self.deadline);
         let held = match self.body.take() {
@@ -1646,7 +1797,7 @@ impl Copy {
                 Ok(Ok(Some(held))) => Some(held),
                 // Too large, cut, gone or not ended at the deadline.
                 _ => {
-                    if !self.mesh.stopping() {
+                    if !self.env.stopping() {
                         router.metrics.mirrored(&self.backend.label, "skipped_body");
                     }
                     return;
@@ -1657,17 +1808,17 @@ impl Copy {
         if let Some(go) = self.go.as_mut()
             && tokio::time::timeout_at(at, go.changed()).await.is_err()
         {
-            if !self.mesh.stopping() {
+            if !self.env.stopping() {
                 router.metrics.mirrored(&self.backend.label, "error");
             }
             return;
         }
         // No copy starts after `SIGTERM`; those in flight are dropped with the process.
-        if !claim(&self.sent, &self.mesh, held.is_some(), self.deadline) {
+        if !claim(&self.sent, &self.env, held.is_some(), self.deadline) {
             return;
         }
         let result = attempt_copy(
-            &self.mesh,
+            &self.env,
             &self.backend,
             self.protocol,
             self.origin.as_ref(),
@@ -1682,7 +1833,7 @@ impl Copy {
 
 /// `sent` when a response head came back, else `error`.
 async fn attempt_copy(
-    mesh: &MeshState,
+    env: &MeshEnv,
     backend: &Backend,
     protocol: Protocol,
     origin: Option<&Arc<Origin>>,
@@ -1690,7 +1841,7 @@ async fn attempt_copy(
     head: CopyHead,
     held: Option<&Held>,
 ) -> &'static str {
-    let router = mesh.router();
+    let router = env.router();
     let at = tokio::time::Instant::from(deadline);
     let Plan::Pod(pick) = backend.plan(router, &mut Planner::new(0)) else {
         return "error";
@@ -1813,7 +1964,7 @@ fn refusal_of(
 
 /// The fields of a request head, in the order received, for the route match and the fault
 /// decision.
-fn field_list(head: &Parts) -> Vec<(&str, &[u8])> {
+pub(crate) fn field_list(head: &Parts) -> Vec<(&str, &[u8])> {
     head.headers
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_bytes()))
@@ -1822,7 +1973,10 @@ fn field_list(head: &Parts) -> Vec<(&str, &[u8])> {
 
 /// What the route match and the fault decision see of a request: its method, target and
 /// `fields`.
-fn request_parts<'a>(head: &'a Parts, fields: &'a [(&'a str, &'a [u8])]) -> RequestParts<'a> {
+pub(crate) fn request_parts<'a>(
+    head: &'a Parts,
+    fields: &'a [(&'a str, &'a [u8])],
+) -> RequestParts<'a> {
     let (path, query) = split_target(head.uri.path_and_query().map_or("", |p| p.as_str()));
     RequestParts {
         method: head.method.as_str(),
@@ -1833,7 +1987,7 @@ fn request_parts<'a>(head: &'a Parts, fields: &'a [(&'a str, &'a [u8])]) -> Requ
 }
 
 /// An answer of the sidecar: `x-mimic-error` and no body. With `close` the connection ends.
-fn answer(status: StatusCode, reason: Reason, close: bool) -> Response<MeshBody> {
+pub(crate) fn answer(status: StatusCode, reason: Reason, close: bool) -> Response<MeshBody> {
     let mut response = Response::new(MeshBody::empty());
     *response.status_mut() = status;
     let headers = response.headers_mut();
@@ -1931,7 +2085,7 @@ mod tests {
 
     fn gate(mesh: &MeshState, sent: &Arc<AtomicBool>) -> MirrorGate {
         MirrorGate {
-            mesh: mesh.clone(),
+            env: mesh.env().clone(),
             open: None,
             sent: sent.clone(),
             bodiless: true,
@@ -1961,7 +2115,7 @@ mod tests {
         let ahead = Instant::now() + Duration::from_secs(10);
         let claimed = |mesh: &MeshState, ready: bool, deadline: Instant| {
             let sent = AtomicBool::new(false);
-            let go = super::claim(&sent, mesh, ready, deadline);
+            let go = super::claim(&sent, mesh.env(), ready, deadline);
             (go, sent.load(Ordering::SeqCst))
         };
         assert_eq!(claimed(&mesh, true, ahead), (true, true), "ready copy");
@@ -2021,7 +2175,7 @@ mod tests {
             0,
         );
         let copy = super::Copy {
-            mesh: mesh.clone(),
+            env: mesh.env().clone(),
             backend: backend.clone(),
             protocol: super::Protocol::Http1,
             origin: None,
@@ -2033,7 +2187,7 @@ mod tests {
             _slot: slot.unwrap(),
         };
         let gate = MirrorGate {
-            mesh: mesh.clone(),
+            env: mesh.env().clone(),
             open: None,
             sent: sent.clone(),
             bodiless: true,
@@ -2060,7 +2214,7 @@ mod tests {
         );
         let past = Instant::now() - Duration::from_millis(1);
         let copy = super::Copy {
-            mesh: mesh.clone(),
+            env: mesh.env().clone(),
             backend,
             protocol: super::Protocol::Http1,
             origin: None,
@@ -2072,7 +2226,7 @@ mod tests {
             _slot: slot.unwrap(),
         };
         let gate = MirrorGate {
-            mesh: mesh.clone(),
+            env: mesh.env().clone(),
             open: None,
             sent: sent.clone(),
             bodiless: true,
