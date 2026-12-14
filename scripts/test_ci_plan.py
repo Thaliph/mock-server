@@ -308,6 +308,20 @@ class Fnd10Classification(unittest.TestCase):
             self.assertFalse(r["gate_fuzz_http1"], path)
         self.assertFalse(run(["crates/mimic-core/src/mesh_extra.rs"])["gate_fuzz_discovery"])
 
+    def test_gw_62_gateway_core_and_fuzz_paths_open_fuzz_discovery(self):
+        for path in (
+            "crates/mimic-core/src/gateway.rs",
+            "crates/mimic-core/src/gateway/edge.rs",
+            "crates/mimic-core/src/gateway/view.rs",
+            "fuzz/fuzz_targets/gateway.rs",
+        ):
+            r = run([path])
+            self.assertTrue(r["gate_fuzz_discovery"], path)
+            self.assertFalse(r["gate_fuzz_http1"], path)
+        self.assertFalse(run(["crates/mimic-core/src/gateway_extra.rs"])["gate_fuzz_discovery"])
+        block = job_block(CI_YML.read_text(encoding="utf-8"), "fuzz-discovery")
+        self.assertIn("gateway", block)
+
     def test_adm_36_refusal_readers_run_the_held_request_fuzz_job(self):
         for path in (
             "crates/mimic-core/src/mesh/refusal.rs",
