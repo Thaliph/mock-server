@@ -16,10 +16,9 @@ use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Unit;
 
 use super::config::GatewayConfig;
-use crate::mesh::{ResultLabel, lock};
+use crate::mesh::{MeshEnv, ResultLabel, Router, lock};
 
 /// A validated view paired with its pre-built selection table.
-#[allow(dead_code)]
 pub(crate) struct Installed {
     pub(crate) view: Arc<GatewayView>,
     pub(crate) table: Arc<GatewayTable>,
@@ -38,6 +37,7 @@ struct Contact {
 struct Inner {
     controller: bool,
     stale_after: Duration,
+    env: MeshEnv,
     installed: RwLock<Option<Arc<Installed>>>,
     held: Mutex<Option<Held>>,
     contact: Mutex<Contact>,
@@ -54,9 +54,15 @@ pub struct GatewayState(Arc<Inner>);
 
 impl GatewayState {
     pub fn new(config: &GatewayConfig) -> GatewayState {
+        let env = MeshEnv::new(
+            Router::new_gateway(config),
+            config.retry_buffer_total,
+            config.retry_buffer,
+        );
         GatewayState(Arc::new(Inner {
             controller: config.controller.is_some(),
             stale_after: config.stale_after,
+            env,
             installed: RwLock::new(None),
             held: Mutex::new(None),
             contact: Mutex::new(Contact {
@@ -97,6 +103,15 @@ impl GatewayState {
             "Endpoints in the mesh view held by the sidecar",
             self.0.endpoints.clone(),
         );
+        self.0.env.register_metrics(metrics);
+    }
+
+    pub(crate) fn env(&self) -> &MeshEnv {
+        &self.0.env
+    }
+
+    pub(crate) fn stop(&self) {
+        self.0.env.stop();
     }
 
     pub(crate) fn pull(&self, result: &'static str) {
@@ -107,7 +122,6 @@ impl GatewayState {
         lock(&self.0.held).as_ref().map(|h| h.etag.clone())
     }
 
-    #[allow(dead_code)]
     pub(crate) fn current(&self) -> Option<Arc<Installed>> {
         self.0
             .installed
@@ -134,6 +148,15 @@ impl GatewayState {
             return false;
         }
         let table = Arc::new(GatewayTable::new(&view));
+        let route_names = view
+            .listeners
+            .values()
+            .flatten()
+            .flat_map(|l| l.routes.iter().map(|r| r.name.as_str()));
+        self.0
+            .env
+            .router()
+            .apply_services(&view.services, route_names);
         let services = view.services.len();
         let endpoints: usize = view
             .services
@@ -176,7 +199,6 @@ impl GatewayState {
         c.stale_warned = false;
     }
 
-    #[allow(dead_code)]
     pub(crate) fn stale(&self) -> bool {
         lock(&self.0.contact)
             .at
@@ -192,6 +214,8 @@ impl GatewayState {
     }
 
     pub(crate) fn tick(&self) {
+        self.0.env.router().metrics.evict(Instant::now());
+        self.0.env.router().sweep();
         let (age, warn) = {
             let mut c = lock(&self.0.contact);
             let Some(at) = c.at else {

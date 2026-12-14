@@ -36,14 +36,17 @@ use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Unit;
 
 use crate::discovery::Target;
-use router::Router;
 use signal::Signals;
 
 pub(crate) use admit::{Admitter, Slot};
 pub use follow::Follower;
+pub(crate) use pool::Protocol;
 pub use replay::{Replay, ReplayBudget};
-pub(crate) use router::Backend;
-pub(crate) use serve::{Ended, Head, Serving, head_kind, serve};
+pub(crate) use router::{Backend, Router};
+pub(crate) use serve::{
+    Ended, Head, MeshBody, RouteExec, Serving, answer, execute_route, field_list, head_kind,
+    request_parts, serve,
+};
 
 const MESH_VAR: &str = "MIMIC_MESH";
 pub(crate) const STALE_VAR: &str = "MIMIC_MESH_STALE_AFTER";
@@ -453,6 +456,58 @@ struct Contact {
     stale_warned: bool,
 }
 
+/// Shared mesh runtime environment (router, replay buffer, shutdown flag) used by both the
+/// sidecar mesh role and the gateway role.
+#[derive(Clone)]
+pub(crate) struct MeshEnv {
+    pub(crate) router: Arc<Router>,
+    pub(crate) replay: Arc<ReplayBudget>,
+    pub(crate) retry_buffer: usize,
+    pub(crate) stopping: Arc<AtomicBool>,
+}
+
+impl MeshEnv {
+    pub(crate) fn new(router: Router, replay_total: usize, retry_buffer: usize) -> MeshEnv {
+        MeshEnv {
+            router: Arc::new(router),
+            replay: ReplayBudget::new(replay_total, Gauge::default()),
+            retry_buffer,
+            stopping: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn register_metrics(&self, metrics: &mut Metrics) {
+        let registry = metrics.registry_mut();
+        registry.register_with_unit(
+            "mesh_retry_buffer",
+            "Request body bytes held for replay by all the requests of the sidecar",
+            Unit::Bytes,
+            self.replay.gauge().clone(),
+        );
+        self.router.metrics.register(registry);
+    }
+
+    pub(crate) fn router(&self) -> &Router {
+        &self.router
+    }
+
+    pub(crate) fn replay(&self) -> Replay {
+        self.replay.replay(self.retry_buffer)
+    }
+
+    pub(crate) fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn replay_share(&self) -> usize {
+        self.retry_buffer
+    }
+}
+
 struct Inner {
     table: RwLock<Arc<Table>>,
     held: Mutex<Option<Held>>,
@@ -464,16 +519,12 @@ struct Inner {
     startup_wait: Duration,
     limits: Limits,
     state_file: PathBuf,
-    replay: Arc<ReplayBudget>,
-    retry_buffer: usize,
-    /// `SIGTERM` came: no copy starts any more.
-    stopping: AtomicBool,
     pulls: Family<ResultLabel, Counter>,
     services: Gauge,
     endpoints: Gauge,
     age: Gauge,
     unscoped: Counter,
-    router: Router,
+    env: MeshEnv,
     opaque_ports: std::collections::BTreeSet<u16>,
     /// The pod's name when it is valid in `x-mimic-origin`.
     pod: Option<String>,
@@ -520,9 +571,6 @@ impl MeshState {
             startup_wait: config.startup_wait,
             limits: config.limits.clone(),
             state_file: config.state_file.clone(),
-            replay: ReplayBudget::new(config.retry_buffer_total, Gauge::default()),
-            retry_buffer: config.retry_buffer,
-            stopping: AtomicBool::new(false),
             pulls: Family::default(),
             services: Gauge::default(),
             endpoints: Gauge::default(),
@@ -533,7 +581,11 @@ impl MeshState {
                 mimic_core::mesh::refusal::origin(format!("inbound; pod={pod}").as_bytes())
                     .is_some()
             }),
-            router: Router::new(config),
+            env: MeshEnv::new(
+                Router::new(config),
+                config.retry_buffer_total,
+                config.retry_buffer,
+            ),
             seen: AtomicBool::new(false),
             admitter: Admitter::new(),
             signals: Signals::default(),
@@ -572,39 +624,28 @@ impl MeshState {
             "Outbound connections whose destination is not a Service port of the mesh view",
             self.0.unscoped.clone(),
         );
-        registry.register_with_unit(
-            "mesh_retry_buffer",
-            "Request body bytes held for replay by all the requests of the sidecar",
-            Unit::Bytes,
-            self.0.replay.gauge().clone(),
-        );
-        self.0.router.metrics.register(registry);
-        registry.register_collector(Box::new(self.0.signals.clone()));
+        self.0.env.register_metrics(metrics);
+        metrics
+            .registry_mut()
+            .register_collector(Box::new(self.0.signals.clone()));
     }
 
     /// The buffer of a request that may be sent again (spec §7.9 "Retries", "Bodies").
     pub fn replay(&self) -> Replay {
-        self.0.replay.replay(self.0.retry_buffer)
+        self.0.env.replay()
     }
 
     /// `SIGTERM` came: no copy starts any more (spec §7.9 "Mirrors").
     pub fn stop(&self) {
-        self.0
-            .stopping
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.0.env.stop();
     }
 
-    pub(crate) fn stopping(&self) -> bool {
-        self.0.stopping.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// The bytes one request may hold, for retries and mirrors (`MIMIC_MESH_RETRY_BUFFER`).
-    pub(crate) fn replay_share(&self) -> usize {
-        self.0.retry_buffer
+    pub(crate) fn env(&self) -> &MeshEnv {
+        &self.0.env
     }
 
     pub(crate) fn router(&self) -> &Router {
-        &self.0.router
+        self.0.env.router()
     }
 
     /// The balancing state of the Service port `dst` is the ClusterIP and port of, when it is
@@ -698,8 +739,8 @@ impl MeshState {
     }
 
     fn install(&self, view: Arc<View>, etag: &str, contact: Instant, source: &'static str) {
-        self.0.router.apply(&view);
-        let table = Arc::new(Table::build_routed(&view, &self.0.router));
+        self.router().apply(&view);
+        let table = Arc::new(Table::build_routed(&view, self.router()));
         let (services, endpoints) = (view.services.len(), view.endpoint_count());
         // Pulled or persisted alike; a view of `"mesh": false` has none (spec §4.1).
         let previous = self.0.admitter.set_contract(view.admission);
@@ -755,26 +796,25 @@ impl MeshState {
     /// closed, as a pod closing it between the readiness check and the write would.
     #[doc(hidden)]
     pub fn poison_next_checkout(&self) {
-        self.0.router.pools.poison_next();
+        self.router().pools.poison_next();
     }
 
     /// Test hook (#443): the next fresh connection to a pod (a reconnect) is refused.
     #[doc(hidden)]
     pub fn refuse_next_reconnect(&self) {
-        self.0.router.pools.refuse_next_fresh();
+        self.router().pools.refuse_next_fresh();
     }
 
     /// Test hook (#446): the retry budgets and the warning limiters held.
     #[doc(hidden)]
     pub fn retry_state_for_test(&self) -> (usize, usize) {
-        self.0.router.retry_state()
+        self.router().retry_state()
     }
 
     /// Test hook (#449): the route deadlines armed now.
     #[doc(hidden)]
     pub fn armed_timers_for_test(&self) -> usize {
-        self.0
-            .router
+        self.router()
             .timers
             .load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -782,26 +822,26 @@ impl MeshState {
     /// Test hook (#449): the retries counted in the budget window of Service `key`.
     #[doc(hidden)]
     pub fn window_retries_for_test(&self, key: &str) -> u64 {
-        self.0.router.window_retries(key)
+        self.router().window_retries(key)
     }
 
     /// Test hook (#452): the requests counted in the budget window of Service `key`.
     #[doc(hidden)]
     pub fn window_requests_for_test(&self, key: &str) -> u64 {
-        self.0.router.window_requests(key)
+        self.router().window_requests(key)
     }
 
     /// Test hook (#452): the `k`-th next value of the sidecar's random source (1: the next),
     /// without drawing it.
     #[doc(hidden)]
     pub fn peek_random_for_test(&self, k: u64) -> u64 {
-        self.0.router.peek_random(k)
+        self.router().peek_random(k)
     }
 
     /// Test hook (#452): how many values the sidecar's random source gave so far.
     #[doc(hidden)]
     pub fn draws_for_test(&self) -> u64 {
-        self.0.router.draws()
+        self.router().draws()
     }
 
     /// The view says `"mesh": false`: the workload's routing is off (spec §7.9).
@@ -818,13 +858,13 @@ impl MeshState {
 
     /// The app sent a response the codec cannot frame and its connection is closed (spec §4.1).
     pub(crate) fn unframed_close(&self) {
-        self.0.router.metrics.unframed_close();
+        self.router().metrics.unframed_close();
     }
 
     /// The inbound side answered a refused app connection (spec §4.1 "Refused app connections"):
     /// the `x-mimic-origin` value to write, and the count.
     pub(crate) fn inbound_refusal(&self) -> String {
-        self.0.router.metrics.inbound_refusal();
+        self.router().metrics.inbound_refusal();
         self.origin()
     }
 
@@ -857,7 +897,7 @@ impl MeshState {
     /// `n` `x-mimic-*` fields were removed from a response of the app.
     pub(crate) fn stripped(&self, n: usize) {
         if n > 0 {
-            self.0.router.metrics.stripped(n);
+            self.router().metrics.stripped(n);
         }
     }
 
@@ -870,13 +910,13 @@ impl MeshState {
 
     /// Removes the per-pod series of the endpoints that left the view 5 minutes before `now`.
     pub fn evict(&self, now: Instant) {
-        self.0.router.metrics.evict(now);
+        self.router().metrics.evict(now);
     }
 
     /// Updates `mimic_mesh_view_age_seconds` and writes the stale warning once per streak.
     pub fn tick(&self) {
         self.evict(Instant::now());
-        self.0.router.sweep();
+        self.router().sweep();
         let (age, warn) = {
             let mut c = lock(&self.0.contact);
             let Some(at) = c.at else {
