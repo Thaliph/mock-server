@@ -27,6 +27,7 @@ pub fn from_env(
     mesh_enabled: bool,
     image: &str,
     log: &str,
+    controller_url: &str,
 ) -> Result<Option<Settings>, ConfigError> {
     let service_type = match env.optional(SERVICE_TYPE).unwrap_or("ClusterIP") {
         "ClusterIP" => ServiceType::ClusterIP,
@@ -77,10 +78,11 @@ pub fn from_env(
         resources: serde_json::to_value(&resources)
             .map_err(|e| ConfigError::invalid(RESOURCES, resources_value, e))?,
         max_connections,
+        controller_url: controller_url.to_string(),
     }))
 }
 
-/// The memory budget of the gateway role (§7.10): `max_connections` × 384 KiB + 32 MiB fits the
+/// The memory budget of the gateway role (§7.10): `max_connections` × 384 KiB + 48 MiB fits the
 /// `limits.memory` of `resources`, which must exist.
 fn fits_memory(
     resources: &ResourceRequirements,
@@ -109,7 +111,7 @@ fn fits_memory(
         MAX_CONNECTIONS,
         &max_connections.to_string(),
         format!(
-            "{max_connections} × 384 KiB + 32 MiB is more than the memory limit {limit} of {RESOURCES}"
+            "{max_connections} × 384 KiB + 48 MiB is more than the memory limit {limit} of {RESOURCES}"
         ),
     ))
 }

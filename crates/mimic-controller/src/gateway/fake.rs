@@ -20,8 +20,12 @@ use super::cluster::{ApiError, Cluster, ClusterFuture, StatusTarget};
 use super::convert;
 use super::metrics::GatewayMetrics;
 use super::reconcile::Reconciler;
-use crate::mesh::Event;
 use crate::mesh::convert::Key;
+use crate::mesh::{Event, Hub, MeshConfig, MeshMetrics};
+use crate::tls::CertSlot;
+
+pub(super) const TEST_CA: &str =
+    "-----BEGIN CERTIFICATE-----\nTEST-CA\n-----END CERTIFICATE-----\n";
 
 /// The clock of every status the tests compute.
 pub(super) const NOW: &str = "2026-11-25T10:00:00Z";
@@ -36,6 +40,7 @@ pub(super) fn settings(namespaces: &[&str]) -> Settings {
         resources: json!({"requests": {"cpu": "100m", "memory": "128Mi"},
                           "limits": {"memory": "256Mi"}}),
         max_connections: 512,
+        controller_url: "https://mimic-controller.mimic-system.svc:8444".into(),
     }
 }
 
@@ -383,30 +388,58 @@ fn relist<T>(items: Vec<(Key, T)>, feed: impl Fn(Event<T>)) {
 pub(super) struct Rig {
     pub api: Arc<FakeApi>,
     pub replicas: Vec<Arc<Reconciler>>,
+    pub hubs: Vec<Arc<Hub>>,
+    pub certs: Vec<Arc<CertSlot>>,
     pub metrics: Vec<GatewayMetrics>,
     pub registry: Registry,
 }
 
 impl Rig {
-    /// `n` replicas with `settings`, on an empty store.
+    /// `n` replicas with `settings` and a loaded CA, on an empty store.
     pub fn new(n: usize, settings: &Settings) -> Rig {
+        Self::build(n, settings, true)
+    }
+
+    /// `n` replicas with `settings` and an empty CA slot (`GW-51`).
+    pub fn without_ca(n: usize, settings: &Settings) -> Rig {
+        Self::build(n, settings, false)
+    }
+
+    fn build(n: usize, settings: &Settings, with_ca: bool) -> Rig {
         let api = Arc::new(FakeApi::default());
         let mut registry = Registry::with_prefix("mimic");
         let mut metrics = vec![];
         let mut replicas = vec![];
+        let mut hubs = vec![];
+        let mut certs = vec![];
         for id in 0..n {
             let m = if id == 0 {
                 GatewayMetrics::register(&mut registry)
             } else {
                 GatewayMetrics::register(&mut Registry::default())
             };
+            let hub = Hub::new(MeshConfig::default(), MeshMetrics::default());
+            let cert = Arc::new(CertSlot::new());
+            if with_ca {
+                cert.set_ca_pem(TEST_CA.as_bytes());
+            }
             let cluster = Arc::new(Replica { api: api.clone() });
-            replicas.push(Reconciler::new(settings.clone(), cluster, m.clone()));
+            replicas.push(Reconciler::new(
+                settings.clone(),
+                cluster,
+                hub.clone(),
+                cert.clone(),
+                m.clone(),
+            ));
+            hubs.push(hub);
+            certs.push(cert);
             metrics.push(m);
         }
         Rig {
             api,
             replicas,
+            hubs,
+            certs,
             metrics,
             registry,
         }

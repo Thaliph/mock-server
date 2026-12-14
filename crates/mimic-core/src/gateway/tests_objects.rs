@@ -18,8 +18,10 @@ fn fixture() -> Gateway {
     g
 }
 
+const CA_PEM: &str = "-----BEGIN CERTIFICATE-----\nTEST-CA\n-----END CERTIFICATE-----\n";
+
 fn build(g: &Gateway, s: &Settings) -> Option<Objects> {
-    objects(g, &gateway(g, &class(), s), s)
+    objects(g, &gateway(g, &class(), s), s, CA_PEM)
 }
 
 fn built(g: &Gateway) -> Objects {
@@ -193,4 +195,86 @@ fn gw_07_listener_order_is_not_read() {
     let b = built(&g);
     assert_eq!(a.deployment.to_string(), b.deployment.to_string());
     assert_eq!(a.service.to_string(), b.service.to_string());
+}
+
+#[test]
+fn gw_05_controller_ca_required_and_env_volumes_present() {
+    let g = fixture();
+    let s = settings();
+    let acc = gateway(&g, &class(), &s);
+    assert_eq!(objects(&g, &acc, &s, ""), None);
+
+    let o = objects(&g, &acc, &s, CA_PEM).expect("accepted with CA");
+    assert_eq!(
+        o.deployment["spec"]["template"]["spec"]["automountServiceAccountToken"],
+        json!(false)
+    );
+    assert_eq!(
+        o.deployment["spec"]["template"]["spec"]["volumes"],
+        json!([{
+            "name": "mimic-token",
+            "projected": {
+                "sources": [{
+                    "serviceAccountToken": {
+                        "audience": "mimic.platform.io",
+                        "expirationSeconds": 3600,
+                        "path": "token"
+                    }
+                }]
+            }
+        }])
+    );
+    assert_eq!(
+        container(&o)["volumeMounts"],
+        json!([{
+            "mountPath": "/var/run/secrets/mimic.platform.io",
+            "name": "mimic-token",
+            "readOnly": true
+        }])
+    );
+    let names: Vec<&str> = container(&o)["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "MIMIC_CONTROLLER_CA",
+            "MIMIC_CONTROLLER_URL",
+            "MIMIC_GATEWAY_NAME",
+            "MIMIC_GATEWAY_PORTS",
+            "MIMIC_LOG",
+            "MIMIC_MAX_CONNECTIONS",
+            "MIMIC_ROLE",
+        ]
+    );
+    assert_eq!(env(&o, "MIMIC_CONTROLLER_CA"), json!(CA_PEM));
+    assert_eq!(env(&o, "MIMIC_CONTROLLER_URL"), json!(s.controller_url));
+    assert_eq!(env(&o, "MIMIC_GATEWAY_NAME"), json!(g.name));
+
+    let mut escaped_s = s.clone();
+    escaped_s.controller_url = "https://mimic$(X).svc:8444".into();
+    let escaped_o = objects(
+        &g,
+        &acc,
+        &escaped_s,
+        "-----BEGIN CERTIFICATE-----\n$(CA)\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    assert_eq!(
+        env(&escaped_o, "MIMIC_CONTROLLER_URL"),
+        json!("https://mimic$$(X).svc:8444")
+    );
+    assert_eq!(
+        env(&escaped_o, "MIMIC_CONTROLLER_CA"),
+        json!("-----BEGIN CERTIFICATE-----\n$$(CA)\n-----END CERTIFICATE-----\n")
+    );
+}
+
+#[test]
+fn gw_07_memory_base_is_48_mib() {
+    assert_eq!(super::MEMORY_PER_CONNECTION, 384 * 1024);
+    assert_eq!(super::MEMORY_BASE, 48 * 1024 * 1024);
 }

@@ -22,7 +22,7 @@ const WATCHES_FULL: Refusal = Refusal {
     ..refusal(StatusCode::SERVICE_UNAVAILABLE, "watch_limit")
 };
 
-enum Answered {
+pub(super) enum Answered {
     View(Arc<Entry>, bool),
     NotModified(String),
 }
@@ -63,7 +63,7 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
 }
 
 /// `format=1`, nothing else.
-fn format_ok(query: Option<&str>) -> bool {
+pub(super) fn format_ok(query: Option<&str>) -> bool {
     query
         .into_iter()
         .flat_map(|q| q.split('&'))
@@ -95,41 +95,7 @@ impl SidecarApi {
         let outcome = self
             .authorize_and_serve(hub, deployment, headers, query, peer, hold, &mut caller)
             .await;
-        let result = match &outcome {
-            Ok(Answered::View(..)) => "ok",
-            Ok(Answered::NotModified(_)) => "not_modified",
-            Err(refusal) => refusal.result,
-        };
-        let reason = outcome.as_ref().err().and_then(|r| r.reason);
-        self.record(ENDPOINT, &caller, result, reason);
-        match outcome {
-            Ok(Answered::View(entry, gzip)) => {
-                let (body, encoding) = if gzip {
-                    (Body::from(Bytes::from_owner(Zipped(entry.clone()))), true)
-                } else {
-                    (Body::from(Bytes::from_owner(Plain(entry.clone()))), false)
-                };
-                let mut response = (
-                    [
-                        (CONTENT_TYPE, HeaderValue::from_static("application/json")),
-                        (CACHE_CONTROL, HeaderValue::from_static("no-store")),
-                        (VARY, HeaderValue::from_static("Accept-Encoding")),
-                    ],
-                    body,
-                )
-                    .into_response();
-                if encoding {
-                    response
-                        .headers_mut()
-                        .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-                }
-                with_etag(response, &entry.etag)
-            }
-            Ok(Answered::NotModified(etag)) => {
-                with_etag(StatusCode::NOT_MODIFIED.into_response(), &etag)
-            }
-            Err(refusal) => refusal.into_response(),
-        }
+        finish_response(self, ENDPOINT, &caller, outcome)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -170,30 +136,83 @@ impl SidecarApi {
                 hold.start();
             }
         };
-        match hub
+        let answer = hub
             .answer(namespace, pod, deployment, &mode, &held, &start)
-            .await
-        {
-            Held::View(entry) => {
-                caller.bytes = Some(entry.json.len());
-                let gzip = accepts_gzip(headers);
-                if gzip {
-                    hub.compress(&entry);
-                }
-                Ok(Answered::View(entry, gzip))
+            .await;
+        answer_outcome(answer, headers, hub, caller)
+    }
+}
+
+pub(super) fn answer_outcome(
+    answer: Held,
+    headers: &HeaderMap,
+    hub: &Arc<Hub>,
+    caller: &mut Caller,
+) -> Result<Answered, Refusal> {
+    match answer {
+        Held::View(entry) => {
+            caller.bytes = Some(entry.json.len());
+            let gzip = accepts_gzip(headers);
+            if gzip {
+                hub.compress(&entry);
             }
-            Held::NotModified(etag) => {
-                caller.bytes = Some(0);
-                Ok(Answered::NotModified(etag))
-            }
-            Held::Busy => {
-                caller.error = Some("watch budget spent".to_string());
-                Err(WATCHES_FULL)
-            }
-            Held::NotReady => {
-                caller.error = Some("mesh watches not synced".to_string());
-                Err(UNAVAILABLE)
-            }
+            Ok(Answered::View(entry, gzip))
         }
+        Held::NotModified(etag) => {
+            caller.bytes = Some(0);
+            Ok(Answered::NotModified(etag))
+        }
+        Held::Busy => {
+            caller.error = Some("watch budget spent".to_string());
+            Err(WATCHES_FULL)
+        }
+        Held::NotReady => {
+            caller.error = Some("mesh watches not synced".to_string());
+            Err(UNAVAILABLE)
+        }
+        Held::NotFound => Err(NOT_FOUND),
+    }
+}
+
+pub(super) fn finish_response(
+    api: &SidecarApi,
+    endpoint: &str,
+    caller: &Caller,
+    outcome: Result<Answered, Refusal>,
+) -> Response {
+    let result = match &outcome {
+        Ok(Answered::View(..)) => "ok",
+        Ok(Answered::NotModified(_)) => "not_modified",
+        Err(refusal) => refusal.result,
+    };
+    let reason = outcome.as_ref().err().and_then(|r| r.reason);
+    api.record(endpoint, caller, result, reason);
+    match outcome {
+        Ok(Answered::View(entry, gzip)) => {
+            let (body, encoding) = if gzip {
+                (Body::from(Bytes::from_owner(Zipped(entry.clone()))), true)
+            } else {
+                (Body::from(Bytes::from_owner(Plain(entry.clone()))), false)
+            };
+            let mut response = (
+                [
+                    (CONTENT_TYPE, HeaderValue::from_static("application/json")),
+                    (CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                    (VARY, HeaderValue::from_static("Accept-Encoding")),
+                ],
+                body,
+            )
+                .into_response();
+            if encoding {
+                response
+                    .headers_mut()
+                    .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            }
+            with_etag(response, &entry.etag)
+        }
+        Ok(Answered::NotModified(etag)) => {
+            with_etag(StatusCode::NOT_MODIFIED.into_response(), &etag)
+        }
+        Err(refusal) => refusal.into_response(),
     }
 }

@@ -104,6 +104,7 @@ fn build(mesh: Option<MeshConfig>, rate: u32, run: bool, feed: bool) -> Setup {
         egress_logged: egress::Logged::default(),
         load: None,
         mesh: hub.clone(),
+        gateway_enabled: false,
     });
     if let Some(hub) = hub.as_ref().filter(|_| feed) {
         synced(hub);

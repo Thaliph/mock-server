@@ -25,4 +25,6 @@ mod tests_convert;
 #[cfg(test)]
 mod tests_reconcile;
 #[cfg(test)]
+mod tests_routes;
+#[cfg(test)]
 mod tests_watch;

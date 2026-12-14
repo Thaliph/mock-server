@@ -40,6 +40,9 @@ use crate::workloads::WorkloadCache;
 
 mod admission;
 mod egress;
+mod gateway;
+#[cfg(test)]
+mod gateway_tests;
 pub mod load;
 mod mesh;
 
@@ -329,6 +332,8 @@ pub struct SidecarApi {
     pub load: Option<load::LoadApi>,
     /// The mesh view (spec §7.2); absent with `MIMIC_MESH=off`: the route answers `404`.
     pub mesh: Option<Arc<crate::mesh::Hub>>,
+    /// The Gateway view (`GW-49`); true only when `gateway` is enabled and `MIMIC_MESH=on`.
+    pub gateway_enabled: bool,
 }
 
 pub fn router(api: Arc<SidecarApi>) -> Router {
@@ -388,6 +393,31 @@ pub fn router(api: Arc<SidecarApi>) -> Router {
                     let hold = request.extensions().get::<crate::tls::Hold>().cloned();
                     api.mesh(
                         &deployment,
+                        request.headers(),
+                        request.uri().query(),
+                        peer,
+                        hold,
+                    )
+                    .await
+                },
+            ),
+        )
+        .route(
+            gateway::ENDPOINT,
+            any(
+                |State(api): State<Arc<SidecarApi>>,
+                 Path(gateway_name): Path<String>,
+                 request: axum::extract::Request| async move {
+                    if api.mesh.is_none() || !api.gateway_enabled {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    if request.method() != Method::GET {
+                        return (StatusCode::METHOD_NOT_ALLOWED, [(ALLOW, "GET")]).into_response();
+                    }
+                    let peer = request.extensions().get::<Peer>().map(|peer| peer.0);
+                    let hold = request.extensions().get::<crate::tls::Hold>().cloned();
+                    api.gateway_view(
+                        &gateway_name,
                         request.headers(),
                         request.uri().query(),
                         peer,
@@ -468,6 +498,7 @@ struct Caller {
     namespace: String,
     pod: String,
     deployment: String,
+    gateway: Option<String>,
     /// A push: its session, sequence and declared size.
     session: Option<String>,
     sequence: Option<u64>,
@@ -528,7 +559,8 @@ impl SidecarApi {
                     endpoint,
                     namespace = caller.namespace,
                     pod = caller.pod,
-                    deployment = caller.deployment,
+                    deployment = (endpoint != gateway::ENDPOINT).then_some(caller.deployment.as_str()),
+                    gateway = caller.gateway,
                     session = caller.session,
                     sequence = caller.sequence,
                     version = caller.version,
@@ -543,7 +575,8 @@ impl SidecarApi {
         // A long-poll answers every 30 s per sidecar at least, and a view change makes every sidecar
         // fetch the new view: not a line each. Refusals and errors stay at info.
         if result == "rate_limited"
-            || (endpoint == mesh::ENDPOINT && matches!(result, "not_modified" | "ok"))
+            || (matches!(endpoint, mesh::ENDPOINT | gateway::ENDPOINT)
+                && matches!(result, "not_modified" | "ok"))
         {
             line!(debug);
         } else {
@@ -1071,6 +1104,7 @@ mod tests {
             egress_logged: egress::Logged::default(),
             load: None,
             mesh: None,
+            gateway_enabled: false,
         });
         Setup {
             router: router(api),

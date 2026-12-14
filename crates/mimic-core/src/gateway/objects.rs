@@ -75,8 +75,13 @@ pub struct Objects {
 
 /// The objects of `gw` (GW-05, GW-06); `None` exactly when it is not accepted (GW-07). The
 /// listener order is never read: the ports are the sorted ones of the acceptance.
-pub fn objects(gw: &Gateway, acceptance: &Acceptance, settings: &Settings) -> Option<Objects> {
-    if !acceptance.is_accepted() {
+pub fn objects(
+    gw: &Gateway,
+    acceptance: &Acceptance,
+    settings: &Settings,
+    controller_ca: &str,
+) -> Option<Objects> {
+    if !acceptance.is_accepted() || controller_ca.is_empty() {
         return None;
     }
     let ports = acceptance.ports();
@@ -141,6 +146,9 @@ pub fn objects(gw: &Gateway, acceptance: &Acceptance, settings: &Settings) -> Op
                     "containers": [{
                         "command": [COMMAND],
                         "env": [
+                            {"name": "MIMIC_CONTROLLER_CA", "value": literal(controller_ca)},
+                            {"name": "MIMIC_CONTROLLER_URL", "value": literal(&settings.controller_url)},
+                            {"name": "MIMIC_GATEWAY_NAME", "value": literal(&gw.name)},
                             {"name": "MIMIC_GATEWAY_PORTS", "value": ports_env},
                             {"name": "MIMIC_LOG", "value": literal(&settings.log)},
                             {"name": "MIMIC_MAX_CONNECTIONS", "value": settings.max_connections.to_string()},
@@ -157,6 +165,11 @@ pub fn objects(gw: &Gateway, acceptance: &Acceptance, settings: &Settings) -> Op
                             "capabilities": {"drop": ["ALL"]},
                             "readOnlyRootFilesystem": true,
                         },
+                        "volumeMounts": [{
+                            "mountPath": "/var/run/secrets/mimic.platform.io",
+                            "name": "mimic-token",
+                            "readOnly": true,
+                        }],
                     }],
                     "enableServiceLinks": false,
                     "securityContext": {
@@ -172,6 +185,18 @@ pub fn objects(gw: &Gateway, acceptance: &Acceptance, settings: &Settings) -> Op
                         "maxSkew": 1,
                         "topologyKey": "kubernetes.io/hostname",
                         "whenUnsatisfiable": "ScheduleAnyway",
+                    }],
+                    "volumes": [{
+                        "name": "mimic-token",
+                        "projected": {
+                            "sources": [{
+                                "serviceAccountToken": {
+                                    "audience": "mimic.platform.io",
+                                    "expirationSeconds": 3600,
+                                    "path": "token",
+                                }
+                            }]
+                        },
                     }],
                 },
             },

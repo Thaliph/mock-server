@@ -1317,9 +1317,10 @@ gw_holds "$tmp/gw-on.yaml" "topologySpreadConstraints must be exactly" "'maxSkew
 gw_holds "$tmp/gw-on.yaml" "objects: metadata.annotations" "!has(object.metadata.annotations)" "request.operation == 'UPDATE'" "oldObject.metadata.annotations[k] == object.metadata.annotations[k]" "k in variables.admitted"
 gw_holds "$tmp/gw-on.yaml" "spec.template.metadata.annotations" "request.operation == 'UPDATE'" "variables.oldSpec.template.metadata.annotations[k] == variables.spec.template.metadata.annotations[k]" "k in variables.admitted"
 gw_holds "$tmp/gw-on.yaml" "deployment: spec keys" "variables.spec.all(k, k in ['replicas', 'selector', 'strategy', 'template', 'revisionHistoryLimit', 'progressDeadlineSeconds'])"
-gw_holds "$tmp/gw-on.yaml" "deployment: pod spec keys" "variables.pod.all(k, k in ['containers', 'automountServiceAccountToken', 'enableServiceLinks', 'securityContext', 'topologySpreadConstraints', 'dnsPolicy', 'restartPolicy', 'terminationGracePeriodSeconds', 'schedulerName'])"
-gw_holds "$tmp/gw-on.yaml" "deployment: container keys" "variables.container.all(k, k in ['name', 'image', 'command', 'env', 'ports', 'readinessProbe', 'livenessProbe', 'resources', 'securityContext', 'imagePullPolicy', 'terminationMessagePath', 'terminationMessagePolicy'])"
-gw_holds "$tmp/gw-on.yaml" "deployment: env names" "['MIMIC_GATEWAY_PORTS', 'MIMIC_LOG', 'MIMIC_MAX_CONNECTIONS', 'MIMIC_ROLE']" "size(variables.container.env) == 4"
+gw_holds "$tmp/gw-on.yaml" "deployment: pod spec keys" "variables.pod.all(k, k in ['containers', 'volumes', 'automountServiceAccountToken', 'enableServiceLinks', 'securityContext', 'topologySpreadConstraints', 'dnsPolicy', 'restartPolicy', 'terminationGracePeriodSeconds', 'schedulerName'])"
+gw_holds "$tmp/gw-on.yaml" "deployment: container keys" "variables.container.all(k, k in ['name', 'image', 'command', 'env', 'ports', 'volumeMounts', 'readinessProbe', 'livenessProbe', 'resources', 'securityContext', 'imagePullPolicy', 'terminationMessagePath', 'terminationMessagePolicy'])"
+gw_holds "$tmp/gw-on.yaml" "deployment: env names" "['MIMIC_CONTROLLER_CA', 'MIMIC_CONTROLLER_URL', 'MIMIC_GATEWAY_NAME', 'MIMIC_GATEWAY_PORTS', 'MIMIC_LOG', 'MIMIC_MAX_CONNECTIONS', 'MIMIC_ROLE']" "size(variables.container.env) == 7" "size(bytes(e.value)) <= 16384" "startsWith('-----BEGIN CERTIFICATE-----')" "e.name == 'MIMIC_CONTROLLER_URL'" "e.name == 'MIMIC_GATEWAY_NAME' && has(e.value) && e.value == variables.v"
+gw_holds "$tmp/gw-on.yaml" "deployment: volumes" "v.name == 'mimic-token'" "audience == 'mimic.platform.io'" "expirationSeconds == 3600" "path == 'token'" "mountPath == '/var/run/secrets/mimic.platform.io'" "m.readOnly == true"
 gw_holds "$tmp/gw-on.yaml" "deployment: container port keys" "p.all(k, k in ['containerPort', 'name', 'protocol'])"
 gw_holds "$tmp/gw-on.yaml" "deployment: readinessProbe keys" "variables.container.readinessProbe.httpGet.all(k, k in ['path', 'port', 'scheme'])"
 gw_holds "$tmp/gw-on.yaml" "service: spec keys" "variables.spec.all(k, k in ['type', 'selector', 'ports', 'sessionAffinity', 'internalTrafficPolicy', 'clusterIP', 'clusterIPs', 'ipFamilies', 'ipFamilyPolicy'])"
@@ -1365,18 +1366,19 @@ gw_refuse "Gateway API CRDs" render --set gateway.enabled=true --set image.diges
 gw_refuse "gateway.serviceType" gw_on --set gateway.serviceType=ExternalName
 gw_refuse "gateway.serviceType" gw_on --set gateway.serviceType=clusterip
 gw_refuse "needs mesh.enabled" gw_on --set mesh.enabled=false --set image.digest="" --set gateway.namespaces=null
-# #574, #745: the memory budget, maxConnections x 384 KiB + 32 MiB, must fit limits.memory.
+# #574, #745: the memory budget, maxConnections x 384 KiB + 48 MiB, must fit limits.memory.
 gw_refuse "gateway.resources: unknown key" gw_on --set 'gateway.resources.claims[0].name=gpu'
 gw_refuse "gateway.resources: unknown key" gw_on --set gateway.resources.cpu=1
 gw_refuse "gateway.resources needs limits.memory" gw_on --set gateway.resources.limits=null
 gw_refuse "gateway.maxConnections 2000" gw_on --set gateway.maxConnections=2000
-gw_refuse "gateway.maxConnections 513" gw_on --set gateway.maxConnections=513 --set gateway.resources.limits.memory=224Mi
-gw_refuse "gateway.maxConnections 598" gw_on --set gateway.maxConnections=598
+gw_refuse "gateway.maxConnections 513" gw_on --set gateway.maxConnections=513 --set gateway.resources.limits.memory=240Mi
+gw_refuse "gateway.maxConnections 555" gw_on --set gateway.maxConnections=555
+gw_refuse "gateway.maxConnections 560" gw_on --set gateway.maxConnections=560
 gw_refuse "gateway.maxConnections" gw_on --set gateway.maxConnections=0
 gw_refuse "gateway.maxConnections" gw_on --set gateway.maxConnections=1000001 --set gateway.resources.limits.memory=1Ti
 gw_refuse "gateway.resources.limits.memory" gw_on --set gateway.resources.limits.memory=0.5Gi
-gw_on --set gateway.maxConnections=512 --set gateway.resources.limits.memory=224Mi > /dev/null || fail "gw_22: 512 connections in 224Mi, exactly the budget, fail"
-gw_on --set gateway.maxConnections=597 > /dev/null || fail "gw_22: 597 connections in the default 256Mi fail"
+gw_on --set gateway.maxConnections=512 --set gateway.resources.limits.memory=240Mi > /dev/null || fail "gw_22: 512 connections in 240Mi, exactly the budget, fail"
+gw_on --set gateway.maxConnections=554 > /dev/null || fail "gw_22: 554 connections in the default 256Mi fail"
 echo "gw_22: each missing prerequisite, a bad serviceType and a cap over the memory budget fail helm template, the first check in order"
 # AEX-04 (#709): the controller has MIMIC_ENVIRONMENT only when the value `environment` is set.
 env_vars() { # env_vars [helm flags...]: the names of the controller variables, one line each

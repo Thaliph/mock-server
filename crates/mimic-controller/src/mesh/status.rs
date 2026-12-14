@@ -18,7 +18,7 @@ use mimic_core::condition::bounded;
 use mimic_core::gateway::attach::plan_parents;
 use mimic_core::mesh::input::{Route, Snapshot};
 use mimic_core::mesh::policy::{Condition, ConfigStatus, statuses};
-use mimic_core::mesh::route::{Compiled, compile};
+use mimic_core::mesh::route::{Compiled, ParentStatus, compile};
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
@@ -264,12 +264,23 @@ pub fn route_condition(
 
 /// Decides what to write for `route`, given the `status.parents` the cluster holds: the entries
 /// of its Service parents (`gateway::attach::plan_parents`).
-pub fn plan_route(route: &Route, compiled: &Compiled, observed: &[Value], now: &str) -> Plan {
-    let entries: Vec<_> = compiled
+pub fn plan_route(
+    route: &Route,
+    compiled: &Compiled,
+    gateway_parents: &[ParentStatus],
+    observed: &[Value],
+    now: &str,
+) -> Plan {
+    let mut entries: Vec<_> = compiled
         .parents
         .iter()
         .map(|p| (MIMIC_CONTROLLER, p))
         .collect();
+    entries.extend(
+        gateway_parents
+            .iter()
+            .map(|p| (mimic_core::gateway::CONTROLLER_NAME, p)),
+    );
     plan_parents(route, &entries, observed, now)
 }
 
@@ -282,6 +293,9 @@ pub async fn route_pass(
     now: &str,
 ) -> Option<Instant> {
     let published = hub.published();
+    if published.gateway_crd == Some(true) && !published.gateways_synced {
+        return state.failing.values().min().copied();
+    }
     let snapshot = &published.snapshot;
     let keys: BTreeSet<Key> = snapshot
         .routes
@@ -306,7 +320,13 @@ pub async fn route_pass(
             continue;
         }
         let compiled = compile(route, &snapshot.services, snapshot.grants.as_deref());
-        let failed = match plan_route(route, &compiled, &observed.parents, now) {
+        let route_key = format!("{}/{}", route.namespace, route.name);
+        let gateway_parents = published
+            .attached
+            .parents
+            .get(&route_key)
+            .map_or(&[][..], Vec::as_slice);
+        let failed = match plan_route(route, &compiled, gateway_parents, &observed.parents, now) {
             Plan::Keep => {
                 state.failing.remove(&key);
                 continue;
@@ -363,11 +383,12 @@ pub async fn run_routes(hub: Arc<Hub>, sink: Arc<dyn RouteSink>) {
     loop {
         let current = published.borrow_and_update().clone();
         observed.borrow_and_update();
-        let due = if current.synced {
-            route_pass(&hub, &mut state, &*sink, &clock()).await
-        } else {
-            None
-        };
+        let due =
+            if current.synced && (current.gateway_crd != Some(true) || current.gateways_synced) {
+                route_pass(&hub, &mut state, &*sink, &clock()).await
+            } else {
+                None
+            };
         tokio::select! {
             changed = published.changed() => {
                 if changed.is_err() {

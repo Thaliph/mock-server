@@ -26,16 +26,27 @@ use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 
 /// The serving certificate, empty until one is loaded.
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct CertSlot {
     current: RwLock<Option<Arc<CertifiedKey>>>,
     /// The CA that signed the certificate, PEM: handed to sidecars (spec §7.1).
     ca: RwLock<Option<Arc<str>>>,
+    ca_changes: watch::Sender<u64>,
+}
+
+impl Default for CertSlot {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CertSlot {
     pub fn new() -> CertSlot {
-        CertSlot::default()
+        CertSlot {
+            current: RwLock::default(),
+            ca: RwLock::default(),
+            ca_changes: watch::channel(0).0,
+        }
     }
 
     /// Loads (or replaces) the certificate chain and private key, both PEM.
@@ -60,8 +71,20 @@ impl CertSlot {
 
     /// Records the CA certificate (PEM) of the serving certificate.
     pub fn set_ca_pem(&self, ca_pem: &[u8]) {
-        let ca = String::from_utf8_lossy(ca_pem);
-        *self.ca.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::from(&*ca));
+        let next: Arc<str> = Arc::from(&*String::from_utf8_lossy(ca_pem));
+        let changed = {
+            let mut slot = self.ca.write().unwrap_or_else(PoisonError::into_inner);
+            let changed = slot
+                .as_ref()
+                .is_none_or(|prev| prev.as_ref() != next.as_ref());
+            if changed {
+                *slot = Some(next);
+            }
+            changed
+        };
+        if changed {
+            self.ca_changes.send_modify(|n| *n += 1);
+        }
     }
 
     pub fn ca_pem(&self) -> Option<Arc<str>> {
@@ -69,6 +92,10 @@ impl CertSlot {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    pub fn ca_changes(&self) -> watch::Receiver<u64> {
+        self.ca_changes.subscribe()
     }
 
     fn get(&self) -> Option<Arc<CertifiedKey>> {

@@ -327,7 +327,8 @@ fn generated(rig: &Rig, name: &str) -> objects::Objects {
     let stored = rig.api.get("Gateway", "shop", name).unwrap();
     let (_, gw) = convert::gateway(&serde_json::from_value(stored).unwrap()).unwrap();
     let acceptance = accept::gateway(&gw, &class("mimic"), &settings(&["shop"]));
-    objects::objects(&gw, &acceptance, &settings(&["shop"])).expect("accepted")
+    objects::objects(&gw, &acceptance, &settings(&["shop"]), super::fake::TEST_CA)
+        .expect("accepted")
 }
 
 /// The `Programmed` condition of the last status apply of `gateway`.
@@ -492,10 +493,14 @@ async fn gw_10_a_port_change_applies_the_deployment_and_service() {
     let service = rig.api.get("Service", "shop", "web-mimic").unwrap();
     assert_eq!(service["spec"]["ports"][0]["port"], 8080);
     let deployment = rig.api.get("Deployment", "shop", "web-mimic").unwrap();
-    assert_eq!(
-        deployment["spec"]["template"]["spec"]["containers"][0]["env"][0]["value"],
-        "8080"
-    );
+    let ports_val = deployment["spec"]["template"]["spec"]["containers"][0]["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "MIMIC_GATEWAY_PORTS")
+        .unwrap()["value"]
+        .clone();
+    assert_eq!(ports_val, "8080");
 }
 
 #[tokio::test]
@@ -780,7 +785,7 @@ fn managed(rig: &Rig, namespace: &str, gateway: &str, owner: &str) {
     };
     let all = settings(&["shop", namespace]);
     let acceptance = accept::gateway(&gw, &class("mimic"), &all);
-    let objects = objects::objects(&gw, &acceptance, &all).unwrap();
+    let objects = objects::objects(&gw, &acceptance, &all, super::fake::TEST_CA).unwrap();
     rig.api.put("Deployment", objects.deployment);
     rig.api.put("Service", objects.service);
     rig.api

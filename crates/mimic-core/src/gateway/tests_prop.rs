@@ -66,10 +66,12 @@ proptest! {
 
     #[test]
     fn gw_07_objects_for_any_gateway((gw, class, settings) in any_gateway(), seed in any::<u64>()) {
+        const CA: &str = "-----BEGIN CERTIFICATE-----\nPROP\n-----END CERTIFICATE-----\n";
         let acceptance = gateway(&gw, &class, &settings);
-        let got = objects(&gw, &acceptance, &settings);
+        let got = objects(&gw, &acceptance, &settings, CA);
         prop_assert_eq!(got.is_some(), acceptance.is_accepted());
-        prop_assert_eq!(&got, &objects(&gw, &acceptance, &settings));
+        prop_assert_eq!(objects(&gw, &acceptance, &settings, ""), None);
+        prop_assert_eq!(&got, &objects(&gw, &acceptance, &settings, CA));
         if let Some(o) = got {
             let all = [&o.deployment, &o.service, &o.pod_disruption_budget];
             let name = &o.deployment["metadata"]["name"];
@@ -101,11 +103,23 @@ proptest! {
             prop_assert_eq!(&service_ports, &ports);
             for e in container["env"].as_array().into_iter().flatten() {
                 let n = e["name"].as_str().unwrap_or_default();
-                prop_assert!(["MIMIC_GATEWAY_PORTS", "MIMIC_LOG", "MIMIC_MAX_CONNECTIONS", "MIMIC_ROLE"].contains(&n), "env {n}");
+                prop_assert!(
+                    [
+                        "MIMIC_CONTROLLER_CA",
+                        "MIMIC_CONTROLLER_URL",
+                        "MIMIC_GATEWAY_NAME",
+                        "MIMIC_GATEWAY_PORTS",
+                        "MIMIC_LOG",
+                        "MIMIC_MAX_CONNECTIONS",
+                        "MIMIC_ROLE"
+                    ]
+                    .contains(&n),
+                    "env {n}"
+                );
             }
             let mut shuffled = gw.clone();
             shuffled.listeners = shuffle(&gw.listeners, seed);
-            let again = objects(&shuffled, &gateway(&shuffled, &class, &settings), &settings);
+            let again = objects(&shuffled, &gateway(&shuffled, &class, &settings), &settings, CA);
             prop_assert!(again.is_some());
             if let Some(again) = again {
                 prop_assert_eq!(o.deployment.to_string(), again.deployment.to_string());

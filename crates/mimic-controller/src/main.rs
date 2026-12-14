@@ -82,6 +82,7 @@ fn config(env: &Env) -> Result<Config, ConfigError> {
         mesh.enabled,
         &webhook.inject.sidecar_image,
         &webhook.inject.sidecar_log,
+        &webhook.inject.controller_url,
     )?;
     Ok(Config {
         common: CommonConfig::from_env(env, DEFAULT_ADMIN)?,
@@ -199,16 +200,16 @@ async fn run(config: Config) -> std::io::Result<()> {
         .mesh
         .enabled
         .then(|| mesh::Hub::new(config.mesh, mesh_metrics));
-    // Off: no reflector, metric or request (GW-15).
-    let gateway = config
-        .gateway
-        .zip(gateway_metrics)
-        .map(|(settings, metrics)| {
-            let cluster = Arc::new(gateway::KubeCluster::new(kube_client.clone()));
-            gateway::Reconciler::new(settings, cluster, metrics)
-        });
     // The serving certificate is loaded into this slot by the certificate manager.
     let cert = Arc::new(tls::CertSlot::new());
+    // Off: no reflector, metric or request (GW-15).
+    let gateway = mesh.as_ref().zip(config.gateway.zip(gateway_metrics)).map(
+        |(mesh, (settings, metrics))| {
+            let cluster = Arc::new(gateway::KubeCluster::new(kube_client.clone()));
+            gateway::Reconciler::new(settings, cluster, mesh.clone(), cert.clone(), metrics)
+        },
+    );
+    let gateway_enabled = gateway.is_some();
     // The TLS seed (spec §5) is loaded into this slot by `tls_ca::manage`.
     let seed = Arc::new(tls_ca::SeedSlot::new());
     // The load API (spec §7.8) exists only when load tests are enabled.
@@ -364,6 +365,7 @@ async fn run(config: Config) -> std::io::Result<()> {
         egress_logged: sidecar_api::EgressLogged::default(),
         load,
         mesh: mesh.clone(),
+        gateway_enabled,
     });
     // The held requests end with the process, within the grace period.
     if let Some(mesh) = mesh {

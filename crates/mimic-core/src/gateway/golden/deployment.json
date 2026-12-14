@@ -52,6 +52,18 @@
             ],
             "env": [
               {
+                "name": "MIMIC_CONTROLLER_CA",
+                "value": "-----BEGIN CERTIFICATE-----\nTEST-CA\n-----END CERTIFICATE-----\n"
+              },
+              {
+                "name": "MIMIC_CONTROLLER_URL",
+                "value": "https://mimic-controller.mimic-system.svc:8444"
+              },
+              {
+                "name": "MIMIC_GATEWAY_NAME",
+                "value": "web"
+              },
+              {
                 "name": "MIMIC_GATEWAY_PORTS",
                 "value": "80,8080"
               },
@@ -114,7 +126,14 @@
                 ]
               },
               "readOnlyRootFilesystem": true
-            }
+            },
+            "volumeMounts": [
+              {
+                "mountPath": "/var/run/secrets/mimic.platform.io",
+                "name": "mimic-token",
+                "readOnly": true
+              }
+            ]
           }
         ],
         "enableServiceLinks": false,
@@ -142,6 +161,22 @@
             "maxSkew": 1,
             "topologyKey": "kubernetes.io/hostname",
             "whenUnsatisfiable": "ScheduleAnyway"
+          }
+        ],
+        "volumes": [
+          {
+            "name": "mimic-token",
+            "projected": {
+              "sources": [
+                {
+                  "serviceAccountToken": {
+                    "audience": "mimic.platform.io",
+                    "expirationSeconds": 3600,
+                    "path": "token"
+                  }
+                }
+              ]
+            }
           }
         ]
       }
