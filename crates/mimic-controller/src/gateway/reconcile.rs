@@ -28,6 +28,7 @@ use super::metrics::{GatewayMetrics, GatewayState, Outcome};
 use crate::mesh::convert::Key;
 use crate::mesh::table::Table;
 use crate::mesh::{Event, Hub, Published};
+use crate::tls::CertSlot;
 
 /// The first retry after a failure; it doubles up to [`BACKOFF_MAX`] (GW-14).
 const BACKOFF_FIRST: Duration = Duration::from_secs(1);
@@ -98,6 +99,7 @@ pub struct Reconciler {
     settings: Settings,
     cluster: Arc<dyn Cluster>,
     hub: Arc<Hub>,
+    cert: Arc<CertSlot>,
     metrics: GatewayMetrics,
     tables: Mutex<Tables>,
     /// Held for a whole pass: one at a time.
@@ -168,12 +170,14 @@ impl Reconciler {
         settings: Settings,
         cluster: Arc<dyn Cluster>,
         hub: Arc<Hub>,
+        cert: Arc<CertSlot>,
         metrics: GatewayMetrics,
     ) -> Arc<Reconciler> {
         Arc::new(Reconciler {
             settings,
             cluster,
             hub,
+            cert,
             metrics,
             tables: Mutex::default(),
             state: tokio::sync::Mutex::new(State {
@@ -521,7 +525,7 @@ impl Reconciler {
         key: &Key,
         object_key: &Key,
     ) -> Result<(), Failure> {
-        let Some(bodies) = objects::objects(gw, acceptance, &self.settings) else {
+        let Some(bodies) = objects::objects(gw, acceptance, &self.settings, "") else {
             return Ok(());
         };
         let (namespace, name) = object_key;

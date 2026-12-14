@@ -116,7 +116,13 @@ async fn gw_15_nothing_is_written_while_gateways_answers_404() {
     let replica = Arc::new(Replica {
         api: cluster.clone(),
     });
-    let reconciler = Reconciler::new(settings(&["shop"]), replica, hub.clone(), metrics);
+    let reconciler = Reconciler::new(
+        settings(&["shop"]),
+        replica,
+        hub.clone(),
+        Arc::new(crate::tls::CertSlot::new()),
+        metrics,
+    );
     start(client(&present, &seen), hub.clone(), Some(reconciler));
     let gauge = || hub.metrics().gateway_api_present.get();
 
@@ -217,7 +223,13 @@ async fn gw_15_a_new_mimic_class_lists_the_gateways_again() {
         api: cluster.clone(),
     });
     let hub = hub(MeshConfig::default());
-    let reconciler = Reconciler::new(settings(&["shop"]), replica, hub.clone(), metrics);
+    let reconciler = Reconciler::new(
+        settings(&["shop"]),
+        replica,
+        hub.clone(),
+        Arc::new(crate::tls::CertSlot::new()),
+        metrics,
+    );
     start(client, hub, Some(reconciler));
     let lists = || {
         seen.lock()

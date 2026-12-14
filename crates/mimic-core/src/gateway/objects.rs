@@ -75,7 +75,12 @@ pub struct Objects {
 
 /// The objects of `gw` (GW-05, GW-06); `None` exactly when it is not accepted (GW-07). The
 /// listener order is never read: the ports are the sorted ones of the acceptance.
-pub fn objects(gw: &Gateway, acceptance: &Acceptance, settings: &Settings) -> Option<Objects> {
+pub fn objects(
+    gw: &Gateway,
+    acceptance: &Acceptance,
+    settings: &Settings,
+    _controller_ca: &str,
+) -> Option<Objects> {
     if !acceptance.is_accepted() {
         return None;
     }

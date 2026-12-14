@@ -27,6 +27,7 @@ pub fn from_env(
     mesh_enabled: bool,
     image: &str,
     log: &str,
+    controller_url: &str,
 ) -> Result<Option<Settings>, ConfigError> {
     let service_type = match env.optional(SERVICE_TYPE).unwrap_or("ClusterIP") {
         "ClusterIP" => ServiceType::ClusterIP,
@@ -77,6 +78,7 @@ pub fn from_env(
         resources: serde_json::to_value(&resources)
             .map_err(|e| ConfigError::invalid(RESOURCES, resources_value, e))?,
         max_connections,
+        controller_url: controller_url.to_string(),
     }))
 }
 
