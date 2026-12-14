@@ -69,12 +69,14 @@ impl IdleWatch {
         loop {
             let due = self.deadline();
             if Instant::now() >= due {
+                self.log_timeout();
                 return;
             }
             let notified = self.notify.notified();
             tokio::select! {
                 () = tokio::time::sleep_until(due.into()) => {
                     if Instant::now() >= self.deadline() {
+                        self.log_timeout();
                         return;
                     }
                 }
