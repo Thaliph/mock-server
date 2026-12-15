@@ -225,11 +225,12 @@ mod tests {
     use super::*;
 
     /// A stream that gives `chunks` in order, with `Pending` before the chunks marked, then end of
-    /// file. It counts its polls and the bytes it gave.
+    /// file. It counts the bytes it gave, and the polls that come after the gate's verdict.
     struct Script {
         chunks: VecDeque<(bool, Vec<u8>)>,
-        polls: Arc<AtomicUsize>,
         given: Arc<AtomicUsize>,
+        verdict: Arc<Mutex<Option<Verdict>>>,
+        late: Arc<AtomicUsize>,
     }
 
     impl AsyncRead for Script {
@@ -238,7 +239,15 @@ mod tests {
             _cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
-            self.polls.fetch_add(1, Ordering::SeqCst);
+            let stopped = self
+                .verdict
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|v| v.lock().unwrap().is_some());
+            if stopped {
+                self.late.fetch_add(1, Ordering::SeqCst);
+            }
             let Some((pending, chunk)) = self.chunks.front_mut() else {
                 return Poll::Ready(Ok(()));
             };
@@ -315,9 +324,10 @@ mod tests {
     struct Run {
         out: Vec<u8>,
         verdict: Option<(Stop, Vec<u8>)>,
-        /// Stream polls and bytes given at the time the verdict appeared.
-        at_stop: Option<(usize, usize)>,
-        polls: usize,
+        /// Bytes the stream had given when the verdict appeared.
+        at_stop: Option<usize>,
+        /// Stream polls after the verdict appeared.
+        late: usize,
         given: usize,
         eof: bool,
         in_head: bool,
@@ -333,12 +343,14 @@ mod tests {
         upgrades: bool,
         heads: usize,
     ) -> Result<Run, TestCaseError> {
-        let polls = Arc::new(AtomicUsize::new(0));
         let given = Arc::new(AtomicUsize::new(0));
+        let late = Arc::new(AtomicUsize::new(0));
+        let watch = Arc::new(Mutex::new(None));
         let stream = Script {
             chunks: script(input, cuts),
-            polls: polls.clone(),
             given: given.clone(),
+            verdict: watch.clone(),
+            late: late.clone(),
         };
         let progress = Arc::new(Progress::default());
         let (in_head_tx, in_head) = watch::channel(false);
@@ -349,13 +361,14 @@ mod tests {
             progress.clone(),
             Some(in_head_tx),
         );
+        *watch.lock().unwrap() = Some(verdict.clone());
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
         let mut run = Run {
             out: Vec::new(),
             verdict: None,
             at_stop: None,
-            polls: 0,
+            late: 0,
             given: 0,
             eof: false,
             in_head: true,
@@ -368,8 +381,7 @@ mod tests {
             if run.verdict.is_none() {
                 run.verdict = verdict.lock().unwrap().clone();
                 if run.verdict.is_some() {
-                    run.at_stop =
-                        Some((polls.load(Ordering::SeqCst), given.load(Ordering::SeqCst)));
+                    run.at_stop = Some(given.load(Ordering::SeqCst));
                 }
             }
             match poll {
@@ -387,7 +399,7 @@ mod tests {
                 Poll::Pending => {}
             }
         }
-        run.polls = polls.load(Ordering::SeqCst);
+        run.late = late.load(Ordering::SeqCst);
         run.given = given.load(Ordering::SeqCst);
         run.in_head = *in_head.borrow();
         prop_assert_eq!(finished, if run.verdict.is_some() { heads } else { 0 });
@@ -419,12 +431,12 @@ mod tests {
                 }
                 (Some((got, held)), Some(want)) => {
                     prop_assert_eq!(got, &want);
-                    let (polls, given) = run.at_stop.unwrap();
+                    let given = run.at_stop.unwrap();
                     // The gate saw `given` bytes: the held bytes are the whole feed's, cut there.
                     let unseen = input.len() - given;
                     prop_assert_eq!(held.as_slice(), &whole.held()[..whole.held().len() - unseen]);
                     // No read of the stream after the one that gave the stop.
-                    prop_assert_eq!(run.polls, polls);
+                    prop_assert_eq!(run.late, 0);
                     prop_assert_eq!(run.given, given);
                 }
                 (got, want) => prop_assert!(false, "verdict {:?}, one feed {:?}", got, want),
@@ -455,9 +467,8 @@ mod tests {
             prop_assert!(run.out.is_empty(), "the gate passed {} bytes", run.out.len());
             let want = Stop::Refused { reason: Reason::HeadTooLarge, request: None };
             prop_assert_eq!(run.verdict.as_ref().map(|(stop, _)| stop), Some(&want));
-            let (polls, given) = run.at_stop.unwrap();
-            prop_assert_eq!(run.polls, polls);
-            prop_assert_eq!(run.given, given);
+            prop_assert_eq!(run.late, 0);
+            prop_assert_eq!(run.given, run.at_stop.unwrap());
         }
     }
 }
