@@ -467,6 +467,95 @@ async fn rte_49_the_sidecar_answers_no_route_no_backend_and_invalid_backend() {
     }
 }
 
+/// The access lines with `reason` plus the `suppressed` of the WARN lines of that reason; each
+/// WARN line has `direction: outbound` and is not an access line.
+fn refusals_logged(lines: &[serde_json::Value], reason: &str) -> u64 {
+    let access = lines
+        .iter()
+        .filter(|l| l["target"] == "access" && l["reason"] == reason)
+        .count() as u64;
+    let warned: u64 = lines
+        .iter()
+        .filter(|l| l["message"] == "refusal log limit reached" && l["reason"] == reason)
+        .map(|l| {
+            assert_eq!(l["direction"], "outbound", "the direction of the warning");
+            assert_eq!(l["level"], "WARN", "the level of the warning");
+            l["suppressed"].as_u64().expect("suppressed")
+        })
+        .sum();
+    access + warned
+}
+
+/// `n` heads with `obs-fold`, each on its own connection: each gets the sidecar's `400`.
+async fn gw_73_refuse(addr: SocketAddr, n: usize) {
+    for _ in 0..n {
+        let mut client = H1Client::connect(addr).await;
+        client
+            .send(b"GET / HTTP/1.1\r\nHost: cart.shop.svc\r\nX: a\r\n  folded\r\n\r\n")
+            .await;
+        let (head, _) = client.read().await.expect("an answer");
+        assert!(head.starts_with("HTTP/1.1 400"), "{head}");
+        assert!(
+            lower(&head).contains("x-mimic-error: invalid-request"),
+            "{head}"
+        );
+        assert!(client.read().await.is_none(), "the connection closes");
+    }
+}
+
+/// `n` requests on `client` that no route matches: each gets the sidecar's `404`.
+async fn gw_73_no_route(client: &mut H1Client, n: usize) {
+    for i in 0..n {
+        let (head, _) = client.get(&format!("/other/{i}")).await;
+        assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+        assert!(lower(&head).contains("x-mimic-error: no-route"), "{head}");
+    }
+}
+
+#[tokio::test]
+async fn gw_73_the_mesh_limits_the_refusal_lines_and_counts_every_refusal() {
+    let logs = capture_logs();
+    let (own, v1, v2) = pods().await;
+    let rules = routes(&[route(
+        CANARY,
+        "",
+        &[rule(
+            r#"{"path":{"type":"Exact","value":"/nothing"}}"#,
+            &[backend("shop/cart-v1", 1)],
+            "",
+        )],
+    )]);
+    let state = state_with(canary_view(&own, &v1, &v2, &rules));
+    let f = fixture_mesh(cluster_ip(), &state, None).await;
+    let mut client = H1Client::connect(f.addr).await;
+    gw_73_refuse(f.addr, 40).await;
+    gw_73_no_route(&mut client, 40).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    gw_73_refuse(f.addr, 1).await;
+    gw_73_no_route(&mut client, 1).await;
+    assert_eq!(own.counts.requests() + v1.counts.requests(), 0);
+
+    logs.settled().await;
+    let lines = logs.json();
+    for line in lines
+        .iter()
+        .filter(|l| l["target"] == "access" && l["status"] == 400)
+    {
+        assert_eq!(line["result"], "unframed", "the result of a refused head");
+        assert_eq!(
+            line["reason"], "invalid-request",
+            "the reason of a refused head"
+        );
+    }
+    assert_eq!(refusals_logged(&lines, "invalid-request"), 41);
+    assert_eq!(refusals_logged(&lines, "no-route"), 41);
+    let scrape = f.metrics.encode();
+    for reason in ["invalid-request", "no-route"] {
+        let label = format!("reason=\"{reason}\"");
+        assert_eq!(requests(&scrape, &[&label]), 41.0, "{reason}");
+    }
+}
+
 /// A rig in `discovery` mode whose only mesh route would answer `no-route`.
 async fn mock_rig(own: &Pod, v1: &Pod, v2: &Pod, stale: Option<Duration>) -> (Rig, MeshState) {
     let rules = routes(&[route(
