@@ -108,6 +108,28 @@ fn msh_65_a_head_over_64_kib_is_refused() {
 }
 
 #[test]
+fn msh_65_a_head_over_64_kib_with_its_end_is_refused_like_one_without_it() {
+    let mut huge = b"GET / HTTP/1.1\r\nHost: a\r\nX: ".to_vec();
+    huge.extend(std::iter::repeat_n(b'a', 64 * 1024));
+    huge.extend_from_slice(b"\r\n\r\n");
+    let want = Some(Stop::Refused {
+        reason: Reason::HeadTooLarge,
+        request: None,
+    });
+    assert_eq!(read(&huge, true).0, want, "one read");
+    for size in [1usize, 16 * 1024, 64 * 1024, 64 * 1024 + 30] {
+        let mut reader = Reader::new();
+        let mut pass = Vec::new();
+        let mut stop = None;
+        for chunk in huge.chunks(size) {
+            stop = stop.or(reader.feed(chunk, true, &mut pass));
+        }
+        assert_eq!(stop, want, "cut every {size} bytes");
+        assert!(pass.is_empty(), "cut every {size} bytes");
+    }
+}
+
+#[test]
 fn msh_65_the_refusal_names_the_reason_and_the_request_line() {
     let (stop, _, _) = read(REFUSED[0].1, true);
     let Some(Stop::Refused { reason, request }) = stop else {

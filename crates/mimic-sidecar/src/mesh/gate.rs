@@ -219,6 +219,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use futures::task::noop_waker;
+    use mimic_core::proxy::http1::{HEAD_LIMIT, Reason};
     use proptest::prelude::*;
 
     use super::*;
@@ -428,6 +429,35 @@ mod tests {
                 }
                 (got, want) => prop_assert!(false, "verdict {:?}, one feed {:?}", got, want),
             }
+        }
+
+        #[test]
+        fn gw_74_a_head_over_the_limit_is_refused_for_any_reads(
+            over in prop_oneof![1usize..300, 1usize..70_000],
+            ended in any::<bool>(),
+            tail in proptest::collection::vec(segment(), 0..3),
+            cuts in proptest::collection::vec((1usize..20_000, any::<bool>()), 0..40),
+            bufs in proptest::collection::vec(1usize..=16 * 1024, 1..8),
+            upgrades in any::<bool>(),
+        ) {
+            // A first head of `HEAD_LIMIT + over` bytes before its end, with or without the end.
+            let start = head("GET / HTTP/1.1\r\nHost: x\r\nX: ");
+            let mut input = start.clone();
+            input.extend(std::iter::repeat_n(b'a', HEAD_LIMIT + over - start.len()));
+            if ended {
+                input.extend(head("\r\n\r\n"));
+                input.extend(tail.concat());
+            }
+
+            let run = drive(&input, &cuts, &bufs, upgrades, 0)?;
+
+            prop_assert!(run.eof, "the gate gave no end of file");
+            prop_assert!(run.out.is_empty(), "the gate passed {} bytes", run.out.len());
+            let want = Stop::Refused { reason: Reason::HeadTooLarge, request: None };
+            prop_assert_eq!(run.verdict.as_ref().map(|(stop, _)| stop), Some(&want));
+            let (polls, given) = run.at_stop.unwrap();
+            prop_assert_eq!(run.polls, polls);
+            prop_assert_eq!(run.given, given);
         }
     }
 }
