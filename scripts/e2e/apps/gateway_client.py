@@ -7,8 +7,12 @@ Standard library only. Prints one JSON line with sorted keys; wrong arguments ex
   half <host> <port>                  half a head, then wait -> {"closed": seconds} or {"open": 30.0}
   hold <ip> <port> <n> <seconds>      n held 63 KiB heads, then one more connection, then keep the n open
   pipeline <ip> <port> <n> <seconds>  n pipelined unread HTTP/1 connections until stalled, then one more connection, then keep open
+  req <host> <port> <authority> <path> <n> [field:value ...]
+                                      n GETs in a row (GW-63 to GW-65, gateway_backend.py) ->
+                                      {"counts": {"<status> <x-mimic-error or -> <backend name or ->": count}, "fields": [names the backend got]}
 """
 
+import http.client
 import json
 import select
 import socket
@@ -312,6 +316,33 @@ def pipeline(ip, port, n, seconds):
     }
 
 
+def req(host, port, authority, path, n, fields):
+    counts, seen = {}, set()
+    for _ in range(n):
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        try:
+            conn.putrequest("GET", path, skip_host=True)
+            conn.putheader("Host", authority)
+            for field in fields:
+                name, _, value = field.partition(":")
+                conn.putheader(name, value.strip())
+            conn.endheaders()
+            resp = conn.getresponse()
+            body = resp.read(READ_CAP)
+            name = "-"
+            if resp.status == 200:
+                doc = json.loads(body)
+                name = doc["name"]
+                seen.update(doc["fields"])
+            key = f"{resp.status} {resp.getheader('x-mimic-error') or '-'} {name}"
+        except (OSError, ValueError, KeyError, http.client.HTTPException):
+            key = "error - -"
+        finally:
+            conn.close()
+        counts[key] = counts.get(key, 0) + 1
+    return {"counts": counts, "fields": sorted(seen)}
+
+
 def main(args):
     if len(args) == 4 and args[0] == "burst":
         result = burst(args[1], bounded(args[2], 1, 65535), bounded(args[3], 1, 1100))
@@ -321,6 +352,8 @@ def main(args):
         result = hold(args[1], bounded(args[2], 1, 65535), bounded(args[3], 1, 1100), bounded(args[4], 1, 60))
     elif len(args) == 5 and args[0] == "pipeline":
         result = pipeline(args[1], bounded(args[2], 1, 65535), bounded(args[3], 1, 1100), bounded(args[4], 1, 60))
+    elif len(args) >= 6 and args[0] == "req":
+        result = req(args[1], bounded(args[2], 1, 65535), args[3], args[4], bounded(args[5], 1, 200), args[6:])
     else:
         usage()
     print(json.dumps(result, sort_keys=True))
