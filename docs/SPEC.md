@@ -4932,9 +4932,12 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
     backend keeps the pods of the stale view.
   - **Routing reserve** (memory budget of "Gateway role" above). Routing must not take the
     gateway out of its memory limit. These rules bound what a routed request holds:
-    1. The routed requests in flight in the process are at most `MIMIC_MAX_CONNECTIONS`. A
-       request over the cap waits for a free slot before its first try. It holds only its head
-       while it waits, and its route timeout and the stream idle timeout apply.
+    1. The routed requests in flight in the process are at most `MIMIC_MAX_CONNECTIONS`. From
+       #765, the routed requests in flight of one client connection are at most 8. A request
+       over one of the two caps waits for a free slot before its first try. It waits first for
+       a slot of its connection, then for a slot of the process. It holds only its head while
+       it waits, and its route timeout and the stream idle timeout apply. The gateway does not
+       read the body of a waiting request, so body bytes do not make its wait longer.
     2. On HTTP/2, the request heads of the streams in progress on one connection are at most
        64 KiB together. A new stream whose head does not fit gets `431`. So one connection
        stays inside its share of 384 KiB.
@@ -7252,6 +7255,13 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   its limit: the kubelet then restarts it. A request that waits for a slot of the in-flight cap
   adds latency for every client of that pod (as #574 says for the connection cap). Use
   replicas, and a load balancer or WAF in front for limits per client.
+- (M6, #765) **Slow requests can hold the in-flight cap.** A client connection holds at most 8
+  routed requests in flight (§7.10 "Routing reserve"). A request stays in flight while one body
+  byte moves in each stream idle timeout, in either direction. So `MIMIC_MAX_CONNECTIONS` / 8
+  slow connections hold every slot of a pod: 64 connections with the defaults. Other requests
+  of that pod then wait until their route timeout or the stream idle timeout. A client that
+  sends more than 8 long requests on one HTTP/2 connection sees the others wait. Use replicas,
+  a route `timeouts.request`, and a load balancer or WAF in front for limits per client.
 - (M6, #457) **The gateway pod has the identity of its namespace.** Its projected token is that
   of the namespace's `default` service account, as for injected pods. An attacker in the
   gateway pod can call the sidecar API as a pod of the Deployment `<gateway>-mimic`: the gateway
@@ -9393,6 +9403,26 @@ backends (each answers its own name and the request fields that it received).
 | GW-67 | **M** (benchmark, recorded on #457). `scripts/bench.sh` accepts the setup `gateway`: a fortio pod that is not injected calls the gateway Service, and the route sends to a backend of 3 injected pods in mode `discovery`. It runs HTTP/1 and `h2c` at 50, 100 and 200 rps, after the `mesh-lb` setup of the same run. The routing check of BEN-12 uses the gateway's `mimic_mesh_endpoint_requests_total` (each pod above 0). The result records `within_budget`: the gateway p99 is at most the `mesh-lb` p99 plus 1 ms at 200 rps. The JSON and the table row follow BEN-07 and BEN-16. |
 | GW-68 | **D** (documentation review). `docs/wiki/Gateway.md` has a quick start: an HTTPRoute with `hostnames` attached to a Gateway, `allowedRoutes` (`Same`, `All` and the §11.1 limit), a cross-namespace backend with its ReferenceGrant, and how to read the route and listener status. It also says: what the edge refuses (`400`, `501`) and why; the fields that the gateway strips; the forwarding fields; readiness without a view; and a NetworkPolicy example for the gateway pods (ingress on the listener ports, the admin port from the monitoring namespace only, egress to DNS, to the sidecar API port of the controller and to the backend namespaces). `Security.md`: the token of the gateway pod, the three allowances of the policy, the §11.1 limits of #457. `Monitoring.md`: `direction="gateway"` and its `authority` label. `Troubleshooting.md`: `NotAllowedByListeners`, `NoMatchingListenerHostname`, `NoMatchingParent`, `404` `no-route` at the gateway, a gateway not ready. `CHANGELOG.md` *Unreleased*: the data plane, the endpoint, the new variables and the policy change. |
 | GW-69 | **D** (security review by the reviewer agent). #457 adds no RBAC rule (GW-21 render). The gateway pod has only the audience-bound projected token, no Kubernetes API token and no capability (GW-51, GW-63). The policy admits exactly the three allowances (GW-66). Request smuggling and ambiguous requests are refused before any backend (GW-47, GW-56, GW-62). Slow clients and floods are bounded, and routing keeps the memory budget of #574 (GW-19, GW-28, GW-58, GW-59). No pod address, pod name, `x-mimic-*` signal or hostname leaks to a client or a route author (GW-41, GW-46, GW-57). Labels and logs hold no client string (GW-61). Routing reaches only consented Services and no special address (GW-41, GW-44, GW-65). The view endpoint answers only the gateway's pods (GW-49). The `h2` and `hyper` versions in `Cargo.lock` have no open RustSec advisory. The §11.1 limits of #457 are written. |
+
+#### Routing share of a connection (#765)
+
+Spec text: §7.10 "Routing reserve", §11.1 "Slow requests can hold the in-flight cap". Levels
+and harness as in §12.48. GW-76 and GW-77 are #765. GW-58 and GW-59 stay as they are.
+
+**Decisions recorded on #765** (taken with the recommended option while the maintainer is away):
+1. A client connection holds at most 8 routed requests in flight. The share is a constant. It
+   has no `MIMIC_*` variable, as the other gateway bounds (§11.1 "Fixed bounds and tuning").
+2. A request over the share waits, as a request over the cap of the process waits. It gets no
+   new answer and no new reason.
+3. The share counts the whole time in flight: the upload, the wait for the response head and
+   the download. A slow reader holds a slot as a slow sender does.
+4. #765 adds no minimum rate for bodies. The route `timeouts.request` bounds a slow request.
+5. #765 does not change the 32 HTTP/2 streams of #745, and it adds no metric and no log line.
+
+| ID | Criterion |
+|---|---|
+| GW-76 | **I** (gateway, the share of one connection). The configuration has `MIMIC_MAX_CONNECTIONS=64`. The route goes to a fake backend that reads each request head and keeps its answer until the test releases it. One HTTP/2 connection sends 12 `GET` streams. <ul><li>Within 1 s, the backend has 8 requests. 2 s later, it still has exactly 8.</li><li>A `GET` on a second HTTP/2 connection gets its answer within 1 s.</li><li>The test releases one answer. Within 1 s, the backend gets a ninth request of the first connection.</li><li>The test releases all answers. Each of the 12 streams gets `200`.</li></ul> |
+| GW-77 | **I** (gateway, slow uploads, the scenario of #765). The configuration has `MIMIC_MAX_CONNECTIONS=64` and `MIMIC_GATEWAY_STREAM_IDLE_TIMEOUT=3s`. The route goes to a fake backend that reads the request body and answers when the body ends. Two HTTP/2 connections each send 32 `POST` streams. Each stream sends one body byte every second and does not end its body. <ul><li>For 6 s, a third connection sends one `GET` every second, on HTTP/1 and on HTTP/2 in turn. Each `GET` gets its answer within 1 s.</li><li>The backend gets at most 16 of the slow requests.</li><li>Within 4 s of its start, each of the 48 streams over the share ends with a `CANCEL` reset. Its access line has `result: timeout` and `timeout: idle`.</li><li>Then the client stops the body bytes. Within 4 s, each of the other 16 streams ends with a `CANCEL` reset. Its access line has `result: timeout` and `timeout: idle`.</li></ul> |
 
 ## 13. Test strategy
 
