@@ -1096,6 +1096,7 @@ impl Conn<'_> {
             sni: self.sni.clone(),
             proxy: self.shared.proxy().clone(),
             aborted: self.shared.abort_flag(),
+            refusals: self.shared.refusals().clone(),
         }
     }
 
