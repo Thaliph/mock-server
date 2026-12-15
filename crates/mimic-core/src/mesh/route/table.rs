@@ -120,8 +120,24 @@ impl Table {
     ) -> Option<(usize, usize)> {
         self.entries
             .iter()
-            .find(|e| keep(e.route) && e.holds(req))
+            .find(|e| {
+                #[cfg(test)]
+                count_steps(1);
+                keep(e.route) && e.holds(req)
+            })
             .map(|e| (e.route, e.rule))
+    }
+
+    /// The entry that holds with the lowest (rank[route], position): (route, rule, rank).
+    /// A route with rank `u32::MAX`, or with no slot in `rank`, takes no part.
+    /// The scan stops at the first entry that holds with rank == `floor`.
+    pub fn select_ranked(
+        &self,
+        _req: &RequestParts,
+        _rank: &[u32],
+        _floor: u32,
+    ) -> Option<(usize, usize, u32)> {
+        todo!("GW-75")
     }
 
     /// No route applies to the port: the Service is balanced, not routed.
@@ -133,6 +149,23 @@ impl Table {
     pub fn select(&self, req: &RequestParts) -> Option<(usize, usize)> {
         self.select_where(req, |_| true)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test counter of the entries and route reads of a selection (GW-75).
+#[cfg(test)]
+pub(crate) fn count_steps(n: usize) {
+    STEPS.with(|s| s.set(s.get() + n as u64));
+}
+
+/// The steps counted on this thread since the last call.
+#[cfg(test)]
+pub(crate) fn take_steps() -> u64 {
+    STEPS.with(|s| s.replace(0))
 }
 
 fn entry(route: usize, rule: usize, m: &MatchView) -> Entry {
