@@ -5,12 +5,10 @@ The **mimic Gateway** brings north-south traffic into the cluster through a Gate
 `PodDisruptionBudget` in the namespace of the Gateway. The gateway pods run `mimic-sidecar` in the gateway role.
 The controller writes the standard Gateway API status of the class and of each Gateway.
 
-**What the gateway does today.** It accepts HTTP connections on the listener ports of the Gateway. It answers
-every request with `404`, `x-mimic-error: no-route` and `content-length: 0`, which is the no-match answer of the
-[mesh](Mesh). It does not route yet:
-
-- the routing of the `HTTPRoute`s attached to a Gateway comes with #457;
-- HTTPS listeners (TLS termination, certificates) come with #458.
+**What the gateway does.** It accepts HTTP connections on the listener ports of the Gateway. It sends each request
+to a backend of an `HTTPRoute` that is attached to the Gateway, with the routing of the [mesh](Mesh#routes): weights,
+retries, timeouts, mirrors, the breaker and the header modifiers. A request that matches no route gets `404`,
+`x-mimic-error: no-route` and `content-length: 0`. HTTPS listeners (TLS termination, certificates) come with #458.
 
 GRPCRoute, TLSRoute, TCPRoute, UDPRoute and ListenerSets are v2. The contract is section 7.10 of
 [the spec](https://github.com/Thaliph/mock-server/blob/main/docs/SPEC.md#710-the-mimic-gateway-m6).
@@ -77,17 +75,280 @@ kubectl -n shop wait --for=condition=Programmed gateway/web --timeout=60s
 kubectl -n shop get gateway web
 ```
 
-The Gateway is `Programmed` when its Deployment has an available replica and its Service has an address. Then send
-a request from a pod in the cluster that has `curl`:
+The Gateway is `Programmed` when its Deployment has an available replica and its Service has an address. A gateway
+pod is ready only when it holds a view of its routes ([Readiness](#readiness-without-a-view)). A Gateway with no route
+has an empty view, so it is ready. Send a request from a pod in the cluster that has `curl`:
 
 ```bash
 curl -si http://web-mimic.shop/
 ```
 
-The answer is `404` with `x-mimic-error: no-route` and `content-length: 0`.
+The answer is `404` with `x-mimic-error: no-route` and `content-length: 0`, because no route is attached yet.
 
 A port below 1024 needs no capability. The gateway pod sets the safe, namespaced sysctl
 `net.ipv4.ip_unprivileged_port_start=0`, which Pod Security `restricted` permits.
+
+## Quick start: route traffic to a Service
+
+An `HTTPRoute` attaches to a Gateway with `parentRefs`. This route sends `shop.example.com` to the Service `store`:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: store
+  namespace: shop
+spec:
+  parentRefs:
+    - name: web
+  hostnames:
+    - shop.example.com
+  rules:
+    - backendRefs:
+        - name: store
+          port: 80
+```
+
+```bash
+kubectl apply -f store-route.yaml
+kubectl -n shop get httproute store -o json | jq '.status.parents'
+curl -si -H 'Host: shop.example.com' http://web-mimic.shop/
+```
+
+The route has no `namespace` in `parentRefs`, so it names the Gateway `web` of its own namespace. Within a few
+seconds the request reaches a ready pod of `store`. The matches, weights, retries, timeouts, mirrors and header
+modifiers of a rule are those of the mesh ([Mesh](Mesh#routes)).
+
+The gateway sends the request to the pod addresses of the Service, not to its ClusterIP. It uses the protocol of the
+client: HTTP/1.1 or HTTP/2 with prior knowledge.
+
+### Which routes attach: `allowedRoutes`
+
+A listener decides which namespaces can attach routes to it with `allowedRoutes.namespaces.from`:
+
+| `from` | Routes that can attach |
+|---|---|
+| `Same` (the default) | Routes of the namespace of the Gateway only. |
+| `All` | Routes of any namespace. |
+| `Selector` | Refused: the listener gets `UnsupportedValue` ([What is refused](#what-is-refused-and-why)). |
+
+```yaml
+listeners:
+  - name: http
+    protocol: HTTP
+    port: 80
+    allowedRoutes:
+      namespaces:
+        from: All
+```
+
+> **Limit.** With `from: All`, any namespace can attach a route to the listener. Such a route can take a more
+> specific `hostname`, or a longer path, under the host of the route of another namespace. The oldest route wins only
+> on an exact tie. To keep tenants apart, use `Same`, or give each tenant a listener with its own `hostname`.
+
+A ReferenceGrant is not needed to attach a route. `allowedRoutes` is the consent of the owner of the Gateway.
+
+### A backend in another namespace
+
+A route can send to a Service of another namespace only if that namespace has a ReferenceGrant:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: allow-shop-routes
+  namespace: payments
+spec:
+  from:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      namespace: shop
+  to:
+    - group: ""
+      kind: Service
+```
+
+Without the grant, the route has `ResolvedRefs: False`, reason `RefNotPermitted`, and a request to that backend gets
+`500` with `x-mimic-error: invalid-backend`. Within seconds of the grant, requests reach the backend. The route
+stays attached while one of its backends is not valid.
+
+### Reading the status of a route and of a listener
+
+```bash
+kubectl -n shop get httproute store -o json | jq '.status.parents[] | select(.controllerName == "mimic.platform.io/gateway-controller")'
+kubectl -n shop get gateway web -o json | jq '.status.listeners[] | {name, attachedRoutes}'
+```
+
+Each route has one entry in `status.parents` for each Gateway that it names, with the `controllerName`
+`mimic.platform.io/gateway-controller` and two conditions. The first row that applies gives `Accepted`:
+
+| `Accepted` | Reason | Message | Cause |
+|---|---|---|---|
+| `False` | `NoMatchingParent` | `gateway is not accepted` | The Gateway has `Accepted: False`. |
+| `False` | `NoMatchingParent` | `no listener matches sectionName or port` | No accepted listener has the `sectionName` or the `port` of the `parentRefs` entry. |
+| `False` | `UnsupportedValue` | the message of the [mesh](Mesh#routes) | The route has a field that mimic does not support. |
+| `False` | `NotAllowedByListeners` | `no listener allows routes from namespace <ns>` | The `allowedRoutes` of the listeners refuse the namespace of the route. |
+| `False` | `NoMatchingListenerHostname` | `no listener hostname intersects the route hostnames` | The listener `hostname` and the route `hostnames` have no host in common. |
+| `True` | `Accepted` | | The route attaches to each listener that allows it and whose hostname intersects. |
+
+`ResolvedRefs` is `True` when every backend is a valid Service of a namespace that agrees (the same namespace, or a
+ReferenceGrant). Else it is `False` with `RefNotPermitted`, `InvalidKind` or `BackendNotFound`. A route that names
+a Gateway of a mimic class in a namespace that is not in `gateway.namespaces` gets no entry. A route that names a
+missing Gateway gets none either.
+
+`attachedRoutes` of a listener is the number of `Accepted` routes that attach to it. A status message holds only
+listener names, port numbers, namespace names and field paths. It never holds a hostname, so a route author of
+another namespace cannot read the hostnames of the listeners.
+
+## How the gateway chooses a route
+
+1. **Edge checks and strip.** The gateway refuses the requests of [the next section](#what-the-edge-refuses). It removes
+   the fields of [the strip](#fields-that-the-gateway-strips).
+2. **Listener.** The request host is the authority of the request with its port and one trailing dot removed, in
+   lower case. The gateway tries the listeners of the port from the most specific hostname to the least: exact
+   hostnames first (the longest first), then wildcards (the longest first), then the listener without `hostname`. The
+   first listener whose hostname matches the host is the listener. A request never uses a less specific listener when
+   a more specific one matches. A host with no listener gets `404` `no-route`.
+3. **Route.** On that listener, the route hostnames go from the most specific to the least. For equal hostnames, the
+   match precedence of Gateway API applies, then the oldest route. The first rule whose hostname and match fit the
+   request wins. No rule gives `404` `no-route`.
+
+`*.example.com` matches `a.example.com` and `a.b.example.com`, not `example.com`. An IP literal as host matches only
+a listener or a route with no hostname.
+
+## What the edge refuses
+
+The edge judges each request before any route. The gateway sends nothing of a refused request to a backend. Each
+refusal has `x-mimic-error` with the reason and an empty body. On HTTP/1 the answer has `connection: close`, and the
+connection closes after it. On HTTP/2 only the stream ends.
+
+| Request | Answer | Why |
+|---|---|---|
+| `Content-Length` and `Transfer-Encoding` together | `400` `invalid-request` | The two fields can give two lengths. This is the base of request smuggling. |
+| A `Transfer-Encoding` other than the one coding `chunked`, or any `Transfer-Encoding` in HTTP/1.0 | `400` `invalid-request` | The gateway and a backend can frame the body in two ways. |
+| No authority, more than one `Host`, or an authority that is not a host name or an IP literal | `400` `invalid-request` | The host chooses the listener and the route. It must be one value. |
+| An absolute-form target whose authority differs from `Host`, or an HTTP/2 `host` that differs from `:authority` | `400` `invalid-request` | The gateway and a backend can choose two hosts. |
+| A path with a `.` or `..` segment (plain or `%2e`), or with `\`, `%5c` or `#` | `400` `invalid-request` | A backend can read another path than the one that the route matched. |
+| A head that is not valid HTTP/1 (for example an `obs-fold`) | `400` `invalid-request` | The head reader refuses it. |
+| A head of more than 64 KiB, or HTTP/2 heads of more than 64 KiB in progress on one connection | `431` `invalid-request` | The memory of a held connection is bounded ([the memory rule](#the-memory-rule)). |
+| `Upgrade` (any value) or the method `CONNECT` | `501` `unsupported` | The gateway does not relay WebSocket or tunnels. |
+
+The gateway does not normalise other paths. `%2F`, `//` and other percent-encoded bytes reach the route match and the
+backend as received. A backend that decodes them can see another path than the one that the route matched.
+
+The refusals write at most 10 access lines per second for each reason, then one WARN
+([Access logs](Access-logs#what-the-lines-do-not-tell)). The metrics count every refusal.
+
+## Fields that the gateway strips
+
+- **Request.** Before the route match, the gateway removes every field whose name starts with `x-mimic-` (any case)
+  and every `mimic-load-run` field. A route match, a header modifier, a backend or a mirror never sees them. So a
+  client cannot send `x-mimic-error: overloaded` or `mimic-load-run` through the gateway.
+- **Response.** The gateway removes every `x-mimic-*` field of the response of a backend. It writes only its own
+  `x-mimic-error`, with the reason, on its own answers and on a refusal of the mesh that it passes on after the last
+  try. A response never has `x-mimic-endpoint` or `x-mimic-origin`, so no pod address or pod name reaches a client.
+
+## Fields that the gateway forwards
+
+The gateway adds no `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Proto` or other forwarding field. It also adds no
+`Server`, `Date` or `Via`. It passes the `Forwarded` and `X-Forwarded-*` fields of the client as received. So a
+backend must not trust them. The access line of the gateway has no client address, and behind kube-proxy the peer
+address is often a node address. Put a load balancer or a proxy that sets these fields in front of the gateway if a
+backend needs the client address.
+
+## Readiness without a view
+
+The gateway pulls its view (the routes of its Gateway and the pods of their backends) from the controller. `/readyz`
+on port 15100 answers `200` when every listener is bound **and** the pod holds a view. Before its first view, the
+pod answers each request `404` `no-route` and is not ready. So a gateway pod that starts while the controller is down
+never becomes ready, and its Gateway stays `Programmed: False`, reason `Pending`.
+
+A pod that holds a view keeps it while the controller is down. When the view is older than 60 s (the default of
+`MIMIC_MESH_STALE_AFTER`, which the admission policy does not let a gateway change), the routes still apply, but each try goes to the ClusterIP of the backend and not to a pod address. A headless Service
+has no ClusterIP, so it keeps the pods of the stale view.
+
+On `SIGTERM`, `/readyz` answers `503` at once. The listeners keep accepting for `MIMIC_GATEWAY_DRAIN_DELAY` (default
+`5s`), so that kube-proxy and load balancers remove the pod first. Then the gateway drains the open connections within
+the rest of `MIMIC_SHUTDOWN_GRACE`.
+
+## A NetworkPolicy for the gateway pods
+
+The chart renders no NetworkPolicy for the gateway pods. Without one, a gateway pod can reach any address of the
+cluster, and a Service of a namespace can point at any pod address (an `EndpointSlice` that a namespace user writes).
+The gateway then sends to that address. This policy limits both. The names below are for the Gateway `web` of the
+namespace `shop`, with one listener on port 80, a monitoring stack in the namespace `monitoring`, the release in
+`mimic-system` and backends in `shop` and `payments`. Change them to your own:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: web-mimic-gateway
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: mimic-gateway
+      mimic.platform.io/gateway: web
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # The listener ports of the Gateway: any client.
+    - ports:
+        - {port: 80, protocol: TCP}
+    # The admin port (health, /metrics): the monitoring namespace only.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - {port: 15100, protocol: TCP}
+  egress:
+    # DNS (the gateway resolves the name of the controller Service).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {port: 53, protocol: UDP}
+        - {port: 53, protocol: TCP}
+    # The sidecar API of the controller (controller.sidecarApiPort, 8444 by default).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: mimic-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: mimic
+              app.kubernetes.io/name: mimic-controller
+      ports:
+        - {port: 8444, protocol: TCP}
+    # The backends: the namespaces of the Services that the routes name. Any port, since each pod has its own.
+    - to:
+        - namespaceSelector:
+            matchExpressions:
+              - {key: kubernetes.io/metadata.name, operator: In, values: [shop, payments]}
+```
+
+- **Ports and labels.** The selector is the label set of the gateway pods (`app.kubernetes.io/name: mimic-gateway`
+  and `mimic.platform.io/gateway: <gateway>`). The listener ports are the `port` of each accepted listener, and the
+  admin port is always 15100 (`mimic-admin`). Add one `ports` entry for each listener port. The controller labels
+  and the port 8444 are those of the default release `mimic` (`helm template` renders them). If your release has
+  another name, change `app.kubernetes.io/instance`. If you set `controller.sidecarApiPort`, change the port.
+- **Source of the clients.** The first ingress rule has no `from`, so any client can reach the listener port. For a
+  `ClusterIP` Gateway, add a `from` with the namespaces of your clients. For a `LoadBalancer` or `NodePort`
+  Service, the source address that the policy sees depends on your CNI and on `externalTrafficPolicy`: test it
+  before you narrow it.
+- **Kubelet probes.** The probes of the Deployment use port 15100. Most CNIs allow the traffic of the kubelet of the
+  node to its pods. If yours does not, add the node address range to the rule of port 15100.
+- **The controller.** The controller NetworkPolicy of the chart admits port 8444 from any source unless you set
+  `networkPolicy.sidecarApiFrom`. If you set it, add the namespace of the gateway to it.
+- **Backends.** The gateway sends to pod addresses on the port that the pod listens on (`targetPort`), which is not
+  always the port of the Service. So the last rule names namespaces and no port. To narrow it, add `ports` or a
+  `podSelector`. A pod outside these namespaces is out of reach, also when a Service of a namespace points at it.
+- A CNI without NetworkPolicy support ignores the object.
 
 ## The generated objects
 
@@ -229,7 +490,8 @@ object. mimic does not serve it, so it does not write to it.
 - `Programmed`: `True` when the listener is accepted and the Gateway is programmed. `False`, `Invalid` when the
   listener is not accepted. Else `False`, `Pending`.
 
-`attachedRoutes` is 0 until #457 attaches routes.
+`attachedRoutes` is the number of routes that attach to the listener ([Reading the status of a route and of a
+listener](#reading-the-status-of-a-route-and-of-a-listener)).
 
 **What the messages hold.** A status message holds only field paths, annotation keys and identifiers that the API
 server validated and bounded (names, kinds, protocols, ports, replica counts). It never holds a hostname, an
@@ -281,22 +543,25 @@ The refusals of the gateway (`no-route`, `invalid-request` and `unsupported`) wr
 for each reason, so a flood of bad requests writes one WARN `refusal log limit reached` with the count of the lines not
 written ([Access logs](Access-logs#what-the-lines-do-not-tell)).
 
-The controller sets only `MIMIC_ROLE`, `MIMIC_GATEWAY_PORTS`, `MIMIC_LOG` and `MIMIC_MAX_CONNECTIONS`, so the gateway
-pods use the defaults of the other variables.
+The controller sets only `MIMIC_ROLE`, `MIMIC_GATEWAY_PORTS`, `MIMIC_LOG`, `MIMIC_MAX_CONNECTIONS`,
+`MIMIC_CONTROLLER_URL`, `MIMIC_CONTROLLER_CA` and `MIMIC_GATEWAY_NAME`, so the gateway pods use the defaults of the other
+variables. The admission policy admits no other value, so the gateway view has the default bounds (1024 Services,
+10 000 endpoints, 4 MiB) and the timeouts are the defaults.
 
 ### The memory rule
 
 One held connection uses at most 384 KiB of the gateway pod's cgroup memory (process memory and kernel socket buffers
 together), in the worst case: a 63 KiB request head without its end, a pipelined HTTP/1 connection whose answers the
 client does not read, or an HTTP/2 connection with 64 KiB of unread data and unread answers. The process itself uses at
-most 32 MiB. So `gateway.maxConnections` × 384 KiB + 32 MiB must fit `gateway.resources.limits.memory`:
+most 48 MiB: 32 MiB for the process, 8 MiB for the retry and mirror bodies and 8 MiB for 256 mirror copies. So
+`gateway.maxConnections` × 384 KiB + 48 MiB must fit `gateway.resources.limits.memory`:
 
 | `limits.memory` | Highest `gateway.maxConnections` |
 |---|---|
-| `128Mi` | 256 |
-| `192Mi` | 426 |
-| `256Mi` (default) | 597 |
-| `512Mi` | 1280 |
+| `128Mi` | 213 |
+| `192Mi` | 384 |
+| `256Mi` (default) | 554 |
+| `512Mi` | 1237 |
 
 The chart fails when the cap does not fit, or when `gateway.resources` has no `limits.memory`. The controller
 checks the same rule on `MIMIC_GATEWAY_MAX_CONNECTIONS` and exits 2. The cap counts every client together: a
