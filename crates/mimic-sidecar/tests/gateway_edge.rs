@@ -1,5 +1,5 @@
-//! GW-56, GW-57, GW-58 (backend response head bound): gateway edge checks, request/response
-//! field stripping, trust boundary, and backend response head cap (spec §7.10).
+//! GW-56, GW-57, GW-58 (backend response head bound), GW-79: gateway edge checks,
+//! request/response field stripping, trust boundary, and backend response head cap (spec §7.10).
 
 mod common;
 #[path = "common/mesh_api.rs"]
@@ -341,7 +341,10 @@ type RecordedHeaders = Arc<Mutex<Vec<Vec<(String, String)>>>>;
 struct RecordingPod {
     addr: SocketAddr,
     hits: Arc<AtomicUsize>,
+    /// Connections accepted: zero means the pod received no byte.
+    conns: Arc<AtomicUsize>,
     seen_headers: RecordedHeaders,
+    seen_paths: Arc<Mutex<Vec<String>>>,
 }
 
 impl RecordingPod {
@@ -349,14 +352,23 @@ impl RecordingPod {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
+        let conns = Arc::new(AtomicUsize::new(0));
         let seen_headers = Arc::new(Mutex::new(Vec::new()));
-        let (hits_in, seen_in) = (hits.clone(), seen_headers.clone());
+        let seen_paths = Arc::new(Mutex::new(Vec::new()));
+        let (hits_in, conns_in, seen_in, paths_in) = (
+            hits.clone(),
+            conns.clone(),
+            seen_headers.clone(),
+            seen_paths.clone(),
+        );
         tokio::spawn(async move {
             loop {
                 let Ok((mut tcp, _)) = listener.accept().await else {
                     return;
                 };
-                let (hits, seen_headers) = (hits_in.clone(), seen_in.clone());
+                conns_in.fetch_add(1, Ordering::SeqCst);
+                let (hits, seen_headers, seen_paths) =
+                    (hits_in.clone(), seen_in.clone(), paths_in.clone());
                 let reply_headers = reply_headers.clone();
                 tokio::spawn(async move {
                     let mut prefix = Vec::with_capacity(mimic_core::proxy::H2_PREFACE.len());
@@ -381,7 +393,8 @@ impl RecordingPod {
                     };
                     let stream = mimic_sidecar::transport::Stream::plain_with_prefix(tcp, prefix);
                     let service = service_fn(move |req: Request<hyper::body::Incoming>| {
-                        let (hits, seen_headers) = (hits.clone(), seen_headers.clone());
+                        let (hits, seen_headers, seen_paths) =
+                            (hits.clone(), seen_headers.clone(), seen_paths.clone());
                         let reply_headers = reply_headers.clone();
                         async move {
                             hits.fetch_add(1, Ordering::SeqCst);
@@ -393,6 +406,11 @@ impl RecordingPod {
                                 })
                                 .collect();
                             seen_headers.lock().await.push(collected);
+                            seen_paths.lock().await.push(
+                                req.uri()
+                                    .path_and_query()
+                                    .map_or_else(String::new, |p| p.as_str().to_string()),
+                            );
                             let _ = req.into_body().collect().await;
                             let mut resp = Response::new(Full::new(Bytes::from_static(b"ok")));
                             *resp.status_mut() = status;
@@ -422,7 +440,9 @@ impl RecordingPod {
         Self {
             addr,
             hits,
+            conns,
             seen_headers,
+            seen_paths,
         }
     }
 }
@@ -1008,5 +1028,115 @@ async fn gw_58_backend_response_head_over_16kib_gives_502_invalid_response() {
         vec!["invalid-response"]
     );
 
+    rig.shutdown().await;
+}
+
+/// Sends `raw` and reads until the gateway closes the connection: `(status, x-mimic-error)`.
+async fn send_raw_h1_until_close(addr: SocketAddr, raw: &[u8]) -> (u16, Vec<String>) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(raw).await.unwrap();
+    let mut buf = Vec::new();
+    tokio::time::timeout(TIMEOUT, stream.read_to_end(&mut buf))
+        .await
+        .expect("the gateway closes the connection after the answer")
+        .expect("h1 read");
+    let text = String::from_utf8_lossy(&buf);
+    let (head, _) = text.split_once("\r\n\r\n").expect("response head");
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .expect("status code");
+    let errors = lines
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(n, _)| n.trim().eq_ignore_ascii_case("x-mimic-error"))
+        .map(|(_, v)| v.trim().to_string())
+        .collect();
+    (status, errors)
+}
+
+#[tokio::test]
+async fn gw_79_dot_segments_with_a_parameter_are_refused_before_the_backend() {
+    let logs = capture_logs();
+    let pod = RecordingPod::start(vec![], StatusCode::OK).await;
+    let pod_vip = vip(10);
+    let mut redirect = BTreeMap::new();
+    redirect.insert(pod_vip, pod.addr);
+    let mut services = BTreeMap::new();
+    services.insert(
+        "default/app".to_string(),
+        svc_view(vec![pod_vip], vec![], 80, None),
+    );
+    let port = free_port();
+    let view = gw_view(
+        port,
+        vec![ListenerView {
+            hostname: "*".to_string(),
+            name: "http".to_string(),
+            routes: vec![GatewayRouteView {
+                hostnames: vec!["app.example".to_string()],
+                name: "default/app".to_string(),
+                rules: vec![RuleView {
+                    name: None,
+                    matches: vec![MatchView {
+                        path: Some(PathView {
+                            kind: "PathPrefix".to_string(),
+                            value: "/public".to_string(),
+                        }),
+                        ..MatchView::default()
+                    }],
+                    filters: None,
+                    timeouts: None,
+                    backends: vec![BackendView {
+                        invalid: None,
+                        service: Some("default/app".to_string()),
+                        port: Some(80),
+                        weight: 1,
+                    }],
+                }],
+            }],
+        }],
+        services,
+    );
+    let rig = GatewayRig::start(port, view, redirect).await;
+
+    let targets = ["/public/..;/internal", "/public/%2e%2e;/internal"];
+    for target in targets {
+        let raw = format!("GET {target} HTTP/1.1\r\nHost: app.example\r\n\r\n");
+        let (st, errors) = send_raw_h1_until_close(rig.addr, raw.as_bytes()).await;
+        assert_eq!(st, 400, "h1 {target:?}");
+        assert_eq!(errors, vec!["invalid-request"], "h1 {target:?}");
+
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!("http://app.example{target}"))
+            .body(())
+            .unwrap();
+        let (st, fields, _) = send_h2(rig.addr, req).await;
+        assert_eq!(st, 400, "h2 {target:?}");
+        assert_eq!(
+            header_vals(&fields, "x-mimic-error"),
+            vec!["invalid-request"],
+            "h2 {target:?}"
+        );
+    }
+    let lines = logs.access_exactly(4).await;
+    for line in &lines {
+        assert_eq!(line["status"], 400, "access line status");
+    }
+    assert_eq!(
+        pod.conns.load(Ordering::SeqCst),
+        0,
+        "a refused request may not reach the backend"
+    );
+
+    let (st, _, body) = send_raw_h1(
+        rig.addr,
+        b"GET /public/a;v=1 HTTP/1.1\r\nHost: app.example\r\n\r\n",
+    )
+    .await;
+    assert_eq!((st, body.as_slice()), (200, b"ok".as_slice()));
+    assert_eq!(*pod.seen_paths.lock().await, vec!["/public/a;v=1"]);
     rig.shutdown().await;
 }

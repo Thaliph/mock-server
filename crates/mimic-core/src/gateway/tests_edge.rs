@@ -1,4 +1,4 @@
-//! GW-47: the edge checks of the gateway (spec §7.10 "Edge checks", "Strip of request
+//! GW-47, GW-78: the edge checks of the gateway (spec §7.10 "Edge checks", "Strip of request
 //! fields"): smuggling, ambiguous authorities and paths, `Upgrade` and `CONNECT`.
 
 use std::net::IpAddr;
@@ -264,6 +264,49 @@ fn gw_47_other_paths_pass_unchanged() {
 }
 
 #[test]
+fn gw_78_dot_segments_with_a_parameter_give_400() {
+    for path in [
+        "/a/..;/b",
+        "/a/.;/b",
+        "/a/..;x/b",
+        "/a/.;x=1/b",
+        "/a/%2e%2e;x/b",
+        "/a/%2E.;/b",
+        "/a/..%3b/b",
+        "/a/.%3Bx/b",
+        "/..;",
+    ] {
+        assert_eq!(h1(path, &[HOST]), BAD, "{path:?}");
+        assert_eq!(
+            at(Version::Http2, "GET", path, Some("a.example.com"), &[]),
+            BAD,
+            "h2 {path:?}"
+        );
+    }
+}
+
+#[test]
+fn gw_78_other_parameters_pass_unchanged() {
+    for path in [
+        "/a;v=1/b",
+        "/a/b;c",
+        "/a/;x/b",
+        "/a/..b;c",
+        "/a/...;/b",
+        "/a/b?x=/..;/",
+    ] {
+        let target = path.to_string();
+        assert_eq!(h1(&target, &[HOST]), Ok(name("a.example.com")), "{path:?}");
+        assert_eq!(
+            at(Version::Http2, "GET", &target, Some("a.example.com"), &[]),
+            Ok(name("a.example.com")),
+            "h2 {path:?}"
+        );
+        assert_eq!(target, path);
+    }
+}
+
+#[test]
 fn gw_47_upgrade_and_connect_give_501() {
     let unsupported = Err(Reason::Unsupported);
     assert_eq!(h1("/", &[HOST, ("Upgrade", b"websocket")]), unsupported);
@@ -365,7 +408,8 @@ fn gw_47_strip_names() {
 fn adversarial_path() -> impl Strategy<Value = String> {
     let piece = prop::sample::select(vec![
         "", ".", "..", "%2e", "%2E", "%2e%2E", ".%2e", "%2e.", "...", "a", ".a", "a.", "..a",
-        "%2F", "%2f..", "%5c", "%5C", "%5", "%", "%2", "\\", "#", "é", "a%2eb", ";", "..;",
+        "%2F", "%2f..", "%5c", "%5C", "%5", "%", "%2", "\\", "#", "é", "a%2eb", ";", "..;", ".;x",
+        "%2e%2E;", "..%3b", ".%3Bx", "a;v", "...;",
     ]);
     (
         prop::collection::vec(piece, 0..6),
@@ -391,7 +435,13 @@ fn oracle_ambiguous(target: &str) -> bool {
         || lower.contains("%5c")
         || lower
             .split('/')
-            .map(|s| s.replace("%2e", "."))
+            .map(|s| s.split(';').next().unwrap_or_default())
+            .map(|s| {
+                s.split("%3b")
+                    .next()
+                    .unwrap_or_default()
+                    .replace("%2e", ".")
+            })
             .any(|s| s == "." || s == "..")
 }
 
