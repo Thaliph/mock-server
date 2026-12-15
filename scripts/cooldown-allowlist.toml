@@ -23,3 +23,8 @@ reason = "required by url 2.5.9 (^1.2.3), the RUSTSEC-2026-0592 fix above; same 
 name = "serde_json"
 version = "1.0.157"
 reason = "RUSTSEC-2026-0649 and RUSTSEC-2026-0650 fix (stack overflow parsing serde_json::Value from untrusted JSON bypassing depth limit); mimic parses untrusted JSON into Value"
+
+[[allow]]
+name = "ecdsa"
+version = "0.17.1"
+reason = "RUSTSEC-2026-0675 fix (P-521 prehash signing reuses the RFC 6979 nonce); cargo deny fails main without it. mimic uses ecdsa only through p256, which the advisory does not affect, but the advisory gate is a required check"
