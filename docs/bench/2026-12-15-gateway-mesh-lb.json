@@ -1,0 +1,1466 @@
+{
+  "date": "2026-12-15",
+  "setup": "mesh-lb",
+  "machine": {
+    "cpu": "Intel(R) Core(TM) i7-8750H CPU @ 2.20GHz",
+    "cores": 12,
+    "ram": "31.0 GiB",
+    "kernel": "7.3.6-17-omarchy",
+    "docker": "29.10.1",
+    "kind": "kind v0.33.0 go1.26.7 linux/amd64",
+    "kubernetes": "v1.33.12",
+    "node_image": "kindest/node:v1.33.12@sha256:3f5c8443c620245e4d355cfe09e96a91ead32ceaa569d3f1ca9edf0cb2fe2ff4"
+  },
+  "duration": "30s",
+  "connections": 8,
+  "mesh": {
+    "backend_pods": 3,
+    "routing": {
+      "before": {
+        "phase": "before",
+        "strict": true,
+        "pods": [
+          {
+            "pod": "fortio-server-647b95d764-7sn9v",
+            "endpoint": "10.244.0.13:8080",
+            "requests": 67
+          },
+          {
+            "pod": "fortio-server-647b95d764-nwsrk",
+            "endpoint": "10.244.0.11:8080",
+            "requests": 66
+          },
+          {
+            "pod": "fortio-server-647b95d764-xgszf",
+            "endpoint": "10.244.0.15:8080",
+            "requests": 19
+          }
+        ],
+        "fallbacks": 0,
+        "reconnects": 0,
+        "retries": 0,
+        "connect_failed_attempts": 0,
+        "ejections": 0
+      },
+      "after": {
+        "phase": "after",
+        "strict": true,
+        "pods": [
+          {
+            "pod": "fortio-server-647b95d764-7sn9v",
+            "endpoint": "10.244.0.13:8080",
+            "requests": 7211
+          },
+          {
+            "pod": "fortio-server-647b95d764-nwsrk",
+            "endpoint": "10.244.0.11:8080",
+            "requests": 7162
+          },
+          {
+            "pod": "fortio-server-647b95d764-xgszf",
+            "endpoint": "10.244.0.15:8080",
+            "requests": 6971
+          }
+        ],
+        "fallbacks": 0,
+        "reconnects": 0,
+        "retries": 0,
+        "connect_failed_attempts": 0,
+        "ejections": 0
+      }
+    },
+    "propagation": {
+      "samples": 20,
+      "p50_ms": 311.5,
+      "p99_ms": 985,
+      "max_ms": 985,
+      "budget_p99_ms": 2000,
+      "within_budget": true,
+      "values_ms": [
+        275,
+        980.4,
+        175.4,
+        878.2,
+        246.9,
+        951.7,
+        276.7,
+        984.7,
+        267.7,
+        985,
+        234.4,
+        929.2,
+        291.1,
+        965.6,
+        311.5,
+        962.8,
+        208.9,
+        863.1,
+        302.4,
+        976.2
+      ]
+    },
+    "synthetic_view": {
+      "services": 100,
+      "endpoints": 1000,
+      "view_services": 102,
+      "view_endpoints": 1004,
+      "rss_baseline_mib": 18.8,
+      "rss_mib": 19.4,
+      "delta_mib": 0.6,
+      "budget_mib": 34.8,
+      "within_budget": true
+    }
+  },
+  "runs": [
+    {
+      "setup": "mesh-lb",
+      "protocol": "http1",
+      "rate": 50,
+      "duration_s": 30,
+      "connections": 8,
+      "requests": 1496,
+      "actual_qps": 49.99,
+      "errors": 0,
+      "latency_ms": {
+        "p50": 6.326420198376916,
+        "p90": 6.866005410279532,
+        "p99": 6.98741208295762,
+        "p99.9": 6.999552750225429
+      },
+      "rollout_restart": false,
+      "mirror": null,
+      "admission": null,
+      "sidecar": {
+        "caller": {
+          "cpu_cores": 0.014,
+          "rss_mib": 17.2
+        },
+        "callee": {
+          "cpu_cores": 0.006,
+          "rss_mib": 16.2
+        }
+      },
+      "fortio": {
+        "RunType": "HTTP",
+        "Labels": "fortio-server:8080/ , fortio-client-75b9846bd8-mcxfl",
+        "StartTime": "2026-12-15T16:00:46.465316893Z",
+        "RequestedQPS": "50",
+        "RequestedDuration": "30s",
+        "ActualQPS": 49.9878876725142,
+        "ActualDuration": 29927249773,
+        "NumThreads": 8,
+        "GoMaxProcs": 12,
+        "NumCPU": 12,
+        "WarmupCalls": 8,
+        "Version": "1.77.0",
+        "DurationHistogram": {
+          "Count": 1496,
+          "Min": 0.005644424,
+          "Max": 0.007032393,
+          "Sum": 9.151488941999999,
+          "Avg": 0.006117305442513368,
+          "StdDev": 0.00018216439460283222,
+          "Data": [
+            {
+              "Start": 0.005644424,
+              "End": 0.006,
+              "Percent": 25.802139037433154,
+              "Count": 386
+            },
+            {
+              "Start": 0.006,
+              "End": 0.007,
+              "Percent": 99.93315508021391,
+              "Count": 1109
+            },
+            {
+              "Start": 0.007,
+              "End": 0.007032393,
+              "Percent": 100,
+              "Count": 1
+            }
+          ],
+          "Percentiles": [
+            {
+              "Percentile": 50,
+              "Value": 0.006326420198376917
+            },
+            {
+              "Percentile": 90,
+              "Value": 0.006866005410279531
+            },
+            {
+              "Percentile": 99,
+              "Value": 0.00698741208295762
+            },
+            {
+              "Percentile": 99.9,
+              "Value": 0.006999552750225429
+            }
+          ]
+        },
+        "ErrorsDurationHistogram": {
+          "Count": 0,
+          "Min": 0,
+          "Max": 0,
+          "Sum": 0,
+          "Avg": 0,
+          "StdDev": 0,
+          "Data": null
+        },
+        "Exactly": 0,
+        "Jitter": false,
+        "Uniform": false,
+        "NoCatchUp": false,
+        "RunID": 0,
+        "AccessLoggerInfo": "",
+        "ID": "2026-12-15-160046_fortio_server_8080_fortio_client_75b9846bd8_mcxfl",
+        "RetCodes": {
+          "200": 1496
+        },
+        "IPCountMap": {
+          "10.96.163.136:8080": 8
+        },
+        "Insecure": false,
+        "MTLS": false,
+        "CACert": "",
+        "Cert": "",
+        "Key": "",
+        "UnixDomainSocket": "",
+        "URL": "http://fortio-server:8080/",
+        "NumConnections": 1,
+        "Compression": false,
+        "DisableFastClient": false,
+        "HTTP10": false,
+        "H2": false,
+        "DisableKeepAlive": false,
+        "AllowHalfClose": false,
+        "FollowRedirects": false,
+        "Resolve": "",
+        "HTTPReqTimeOut": 3000000000,
+        "UserCredentials": "",
+        "ContentType": "",
+        "Payload": "",
+        "MethodOverride": "",
+        "LogErrors": true,
+        "SequentialWarmup": false,
+        "ConnReuseRange": [
+          0,
+          0
+        ],
+        "NoResolveEachConn": false,
+        "Offset": 0,
+        "Resolution": 0.001,
+        "Sizes": {
+          "Count": 1496,
+          "Min": 1142,
+          "Max": 1142,
+          "Sum": 1708432,
+          "Avg": 1142,
+          "StdDev": 0,
+          "Data": [
+            {
+              "Start": 1142,
+              "End": 1142,
+              "Percent": 100,
+              "Count": 1496
+            }
+          ]
+        },
+        "HeaderSizes": {
+          "Count": 1496,
+          "Min": 118,
+          "Max": 118,
+          "Sum": 176528,
+          "Avg": 118,
+          "StdDev": 0,
+          "Data": [
+            {
+              "Start": 118,
+              "End": 118,
+              "Percent": 100,
+              "Count": 1496
+            }
+          ]
+        },
+        "Sockets": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "SocketCount": 8,
+        "ConnectionStats": {
+          "Count": 8,
+          "Min": 0.000072818,
+          "Max": 0.000204665,
+          "Sum": 0.001054297,
+          "Avg": 0.000131787125,
+          "StdDev": 0.00004329986497218407,
+          "Data": [
+            {
+              "Start": 0.000072818,
+              "End": 0.000204665,
+              "Percent": 100,
+              "Count": 8
+            }
+          ],
+          "Percentiles": [
+            {
+              "Percentile": 50,
+              "Value": 0.00012932385714285713
+            },
+            {
+              "Percentile": 90,
+              "Value": 0.0001895967714285714
+            },
+            {
+              "Percentile": 99,
+              "Value": 0.00020315817714285713
+            },
+            {
+              "Percentile": 99.9,
+              "Value": 0.0002045143177142857
+            }
+          ]
+        },
+        "AbortOn": 0
+      }
+    },
+    {
+      "setup": "mesh-lb",
+      "protocol": "http1",
+      "rate": 100,
+      "duration_s": 30,
+      "connections": 8,
+      "requests": 3000,
+      "actual_qps": 99.98,
+      "errors": 0,
+      "latency_ms": {
+        "p50": 6.354102676612549,
+        "p90": 6.880649407634928,
+        "p99": 6.999122422114962,
+        "p99.9": 9.857142857142867
+      },
+      "rollout_restart": false,
+      "mirror": null,
+      "admission": null,
+      "sidecar": {
+        "caller": {
+          "cpu_cores": 0.029,
+          "rss_mib": 17.3
+        },
+        "callee": {
+          "cpu_cores": 0.01,
+          "rss_mib": 16.2
+        }
+      },
+      "fortio": {
+        "RunType": "HTTP",
+        "Labels": "fortio-server:8080/ , fortio-client-75b9846bd8-mcxfl",
+        "StartTime": "2026-12-15T16:01:26.975608371Z",
+        "RequestedQPS": "100",
+        "RequestedDuration": "30s",
+        "ActualQPS": 99.97867425217862,
+        "ActualDuration": 30006399089,
+        "NumThreads": 8,
+        "GoMaxProcs": 12,
+        "NumCPU": 12,
+        "WarmupCalls": 8,
+        "Version": "1.77.0",
+        "DurationHistogram": {
+          "Count": 3000,
+          "Min": 0.005607917,
+          "Max": 0.011466923,
+          "Sum": 18.419806093999995,
+          "Avg": 0.006139935364666665,
+          "StdDev": 0.00029071390003176787,
+          "Data": [
+            {
+              "Start": 0.005607917,
+              "End": 0.006,
+              "Percent": 23.1,
+              "Count": 693
+            },
+            {
+              "Start": 0.006,
+              "End": 0.007,
+              "Percent": 99.06666666666666,
+              "Count": 2279
+            },
+            {
+              "Start": 0.007,
+              "End": 0.008,
+              "Percent": 99.56666666666666,
+              "Count": 15
+            },
+            {
+              "Start": 0.008,
+              "End": 0.009000000000000001,
+              "Percent": 99.7,
+              "Count": 4
+            },
+            {
+              "Start": 0.009000000000000001,
+              "End": 0.01,
+              "Percent": 99.93333333333334,
+              "Count": 7
+            },
+            {
+              "Start": 0.011,
+              "End": 0.011466923,
+              "Percent": 100,
+              "Count": 2
+            }
+          ],
+          "Percentiles": [
+            {
+              "Percentile": 50,
+              "Value": 0.006354102676612549
+            },
+            {
+              "Percentile": 90,
+              "Value": 0.0068806494076349275
+            },
+            {
+              "Percentile": 99,
+              "Value": 0.006999122422114963
+            },
+            {
+              "Percentile": 99.9,
+              "Value": 0.009857142857142866
+            }
+          ]
+        },
+        "ErrorsDurationHistogram": {
+          "Count": 0,
+          "Min": 0,
+          "Max": 0,
+          "Sum": 0,
+          "Avg": 0,
+          "StdDev": 0,
+          "Data": null
+        },
+        "Exactly": 0,
+        "Jitter": false,
+        "Uniform": false,
+        "NoCatchUp": false,
+        "RunID": 0,
+        "AccessLoggerInfo": "",
+        "ID": "2026-12-15-160126_fortio_server_8080_fortio_client_75b9846bd8_mcxfl",
+        "RetCodes": {
+          "200": 3000
+        },
+        "IPCountMap": {
+          "10.96.163.136:8080": 8
+        },
+        "Insecure": false,
+        "MTLS": false,
+        "CACert": "",
+        "Cert": "",
+        "Key": "",
+        "UnixDomainSocket": "",
+        "URL": "http://fortio-server:8080/",
+        "NumConnections": 1,
+        "Compression": false,
+        "DisableFastClient": false,
+        "HTTP10": false,
+        "H2": false,
+        "DisableKeepAlive": false,
+        "AllowHalfClose": false,
+        "FollowRedirects": false,
+        "Resolve": "",
+        "HTTPReqTimeOut": 3000000000,
+        "UserCredentials": "",
+        "ContentType": "",
+        "Payload": "",
+        "MethodOverride": "",
+        "LogErrors": true,
+        "SequentialWarmup": false,
+        "ConnReuseRange": [
+          0,
+          0
+        ],
+        "NoResolveEachConn": false,
+        "Offset": 0,
+        "Resolution": 0.001,
+        "Sizes": {
+          "Count": 3000,
+          "Min": 1142,
+          "Max": 1142,
+          "Sum": 3426000,
+          "Avg": 1142,
+          "StdDev": 0,
+          "Data": [
+            {
+              "Start": 1142,
+              "End": 1142,
+              "Percent": 100,
+              "Count": 3000
+            }
+          ]
+        },
+        "HeaderSizes": {
+          "Count": 3000,
+          "Min": 118,
+          "Max": 118,
+          "Sum": 354000,
+          "Avg": 118,
+          "StdDev": 0,
+          "Data": [
+            {
+              "Start": 118,
+              "End": 118,
+              "Percent": 100,
+              "Count": 3000
+            }
+          ]
+        },
+        "Sockets": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "SocketCount": 8,
+        "ConnectionStats": {
+          "Count": 8,
+          "Min": 0.000095325,
+          "Max": 0.000234147,
+          "Sum": 0.001134224,
+          "Avg": 0.000141778,
+          "StdDev": 0.00004067375381618962,
+          "Data": [
+            {
+              "Start": 0.000095325,
+              "End": 0.000234147,
+              "Percent": 100,
+              "Count": 8
+            }
+          ],
+          "Percentiles": [
+            {
+              "Percentile": 50,
+              "Value": 0.00015482014285714285
+            },
+            {
+              "Percentile": 90,
+              "Value": 0.00021828162857142857
+            },
+            {
+              "Percentile": 99,
+              "Value": 0.00023256046285714287
+            },
+            {
+              "Percentile": 99.9,
+              "Value": 0.0002339883462857143
+            }
+          ]
+        },
+        "AbortOn": 0
+      }
+    },
+    {
+      "setup": "mesh-lb",
+      "protocol": "http1",
+      "rate": 200,
+      "duration_s": 30,
+      "connections": 8,
+      "requests": 6000,
+      "actual_qps": 199.95,
+      "errors": 0,
+      "latency_ms": {
+        "p50": 6.304306672976811,
+        "p90": 6.872219592995741,
+        "p99": 7,
+        "p99.9": 7.9310344827586245
+      },
+      "rollout_restart": false,
+      "mirror": null,
+      "admission": null,
+      "sidecar": {
+        "caller": {
+          "cpu_cores": 0.056,
+          "rss_mib": 17.3
+        },
+        "callee": {
+          "cpu_cores": 0.019,
+          "rss_mib": 16.3
+        }
+      },
+      "fortio": {
+        "RunType": "HTTP",
+        "Labels": "fortio-server:8080/ , fortio-client-75b9846bd8-mcxfl",
+        "StartTime": "2026-12-15T16:02:07.529843235Z",
+        "RequestedQPS": "200",
+        "RequestedDuration": "30s",
+        "ActualQPS": 199.95183201023747,
+        "ActualDuration": 30007226939,
+        "NumThreads": 8,
+        "GoMaxProcs": 12,
+        "NumCPU": 12,
+        "WarmupCalls": 8,
+        "Version": "1.77.0",
+        "DurationHistogram": {
+          "Count": 6000,
+          "Min": 0.005619498,
+          "Max": 0.00816392,
+          "Sum": 36.74544759799998,
+          "Avg": 0.006124241266333329,
+          "StdDev": 0.00022740476070342417,
+          "Data": [
+            {
+              "Start": 0.005619498,
+              "End": 0.006,
+              "Percent": 28.566666666666666,
+              "Count": 1714
+            },
+            {
+              "Start": 0.006,
+              "End": 0.007,
+              "Percent": 99,
+              "Count": 4226
+            },
+            {
+              "Start": 0.007,
+              "End": 0.008,
+              "Percent": 99.96666666666667,
+              "Count": 58
+            },
+            {
+              "Start": 0.008,
+              "End": 0.00816392,
+              "Percent": 100,
+              "Count": 2
+            }
+          ],
+          "Percentiles": [
+            {
+              "Percentile": 50,
+              "Value": 0.0063043066729768105
+            },
+            {
+              "Percentile": 90,
+              "Value": 0.006872219592995741
+            },
+            {
+              "Percentile": 99,
+              "Value": 0.007
+            },
+            {
+              "Percentile": 99.9,
+              "Value": 0.007931034482758625
+            }
+          ]
+        },
+        "ErrorsDurationHistogram": {
+          "Count": 0,
+          "Min": 0,
+          "Max": 0,
+          "Sum": 0,
+          "Avg": 0,
+          "StdDev": 0,
+          "Data": null
+        },
+        "Exactly": 0,
+        "Jitter": false,
+        "Uniform": false,
+        "NoCatchUp": false,
+        "RunID": 0,
+        "AccessLoggerInfo": "",
+        "ID": "2026-12-15-160207_fortio_server_8080_fortio_client_75b9846bd8_mcxfl",
+        "RetCodes": {
+          "200": 6000
+        },
+        "IPCountMap": {
+          "10.96.163.136:8080": 8
+        },
+        "Insecure": false,
+        "MTLS": false,
+        "CACert": "",
+        "Cert": "",
+        "Key": "",
+        "UnixDomainSocket": "",
+        "URL": "http://fortio-server:8080/",
+        "NumConnections": 1,
+        "Compression": false,
+        "DisableFastClient": false,
+        "HTTP10": false,
+        "H2": false,
+        "DisableKeepAlive": false,
+        "AllowHalfClose": false,
+        "FollowRedirects": false,
+        "Resolve": "",
+        "HTTPReqTimeOut": 3000000000,
+        "UserCredentials": "",
+        "ContentType": "",
+        "Payload": "",
+        "MethodOverride": "",
+        "LogErrors": true,
+        "SequentialWarmup": false,
+        "ConnReuseRange": [
+          0,
+          0
+        ],
+        "NoResolveEachConn": false,
+        "Offset": 0,
+        "Resolution": 0.001,
+        "Sizes": {
+          "Count": 6000,
+          "Min": 1142,
+          "Max": 1142,
+          "Sum": 6852000,
+          "Avg": 1142,
+          "StdDev": 0,
+          "Data": [
+            {
+              "Start": 1142,
+              "End": 1142,
+              "Percent": 100,
+              "Count": 6000
+            }
+          ]
+        },
+        "HeaderSizes": {
+          "Count": 6000,
+          "Min": 118,
+          "Max": 118,
+          "Sum": 708000,
+          "Avg": 118,
+          "StdDev": 0,
+          "Data": [
+            {
+              "Start": 118,
+              "End": 118,
+              "Percent": 100,
+              "Count": 6000
+            }
+          ]
+        },
+        "Sockets": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "SocketCount": 8,
+        "ConnectionStats": {
+          "Count": 8,
+          "Min": 0.00007704,
+          "Max": 0.00015562,
+          "Sum": 0.000850595,
+          "Avg": 0.000106324375,
+          "StdDev": 0.000025471597343597767,
+          "Data": [
+            {
+              "Start": 0.00007704,
+              "End": 0.00015562,
+              "Percent": 100,
+              "Count": 8
+            }
+          ],
+          "Percentiles": [
+            {
+              "Percentile": 50,
+              "Value": 0.00011071714285714285
+            },
+            {
+              "Percentile": 90,
+              "Value": 0.00014663942857142857
+            },
+            {
+              "Percentile": 99,
+              "Value": 0.00015472194285714286
+            },
+            {
+              "Percentile": 99.9,
+              "Value": 0.00015553019428571428
+            }
+          ]
+        },
+        "AbortOn": 0
+      }
+    },
+    {
+      "setup": "mesh-lb",
+      "protocol": "h2c",
+      "rate": 50,
+      "duration_s": 30,
+      "connections": 8,
+      "requests": 1496,
+      "actual_qps": 49.99,
+      "errors": 0,
+      "latency_ms": {
+        "p50": 6.56917554055944,
+        "p90": 6.946635799020979,
+        "p99": 7.600999646153847,
+        "p99.9": 7.762707464615386
+      },
+      "rollout_restart": false,
+      "mirror": null,
+      "admission": null,
+      "sidecar": {
+        "caller": {
+          "cpu_cores": 0.019,
+          "rss_mib": 18.6
+        },
+        "callee": {
+          "cpu_cores": 0.007,
+          "rss_mib": 16.8
+        }
+      },
+      "fortio": {
+        "RunType": "HTTP",
+        "Labels": "fortio-server:8080/ , fortio-client-75b9846bd8-mcxfl",
+        "StartTime": "2026-12-15T16:02:48.08229746Z",
+        "RequestedQPS": "50",
+        "RequestedDuration": "30s",
+        "ActualQPS": 49.98711753124537,
+        "ActualDuration": 29927710856,
+        "NumThreads": 8,
+        "GoMaxProcs": 12,
+        "NumCPU": 12,
+        "WarmupCalls": 8,
+        "Version": "1.77.0",
+        "DurationHistogram": {
+          "Count": 1496,
+          "Min": 0.006097981,
+          "Max": 0.007780675,
+          "Sum": 9.811130580999999,
+          "Avg": 0.006558242366978609,
+          "StdDev": 0.00023878270254431102,
+          "Data": [
+            {
+              "Start": 0.006097981,
+              "End": 0.007,
+              "Percent": 95.65508021390374,
+              "Count": 1431
+            },
+            {
+              "Start": 0.007,
+              "End": 0.007780675,
+              "Percent": 100,
+              "Count": 65
+            }
+          ],
+          "Percentiles": [
+            {
+              "Percentile": 50,
+              "Value": 0.00656917554055944
+            },
+            {
+              "Percentile": 90,
+              "Value": 0.006946635799020979
+            },
+            {
+              "Percentile": 99,
+              "Value": 0.007600999646153846
+            },
+            {
+              "Percentile": 99.9,
+              "Value": 0.007762707464615386
+            }
+          ]
+        },
+        "ErrorsDurationHistogram": {
+          "Count": 0,
+          "Min": 0,
+          "Max": 0,
+          "Sum": 0,
+          "Avg": 0,
+          "StdDev": 0,
+          "Data": null
+        },
+        "Exactly": 0,
+        "Jitter": false,
+        "Uniform": false,
+        "NoCatchUp": false,
+        "RunID": 0,
+        "AccessLoggerInfo": "",
+        "ID": "2026-12-15-160248_fortio_server_8080_fortio_client_75b9846bd8_mcxfl",
+        "RetCodes": {
+          "200": 1496
+        },
+        "IPCountMap": {
+          "10.96.163.136:8080": 8
+        },
+        "Insecure": false,
+        "MTLS": false,
+        "CACert": "",
+        "Cert": "",
+        "Key": "",
+        "UnixDomainSocket": "",
+        "URL": "http://fortio-server:8080/",
+        "NumConnections": 1,
+        "Compression": false,
+        "DisableFastClient": true,
+        "HTTP10": false,
+        "H2": true,
+        "DisableKeepAlive": false,
+        "AllowHalfClose": false,
+        "FollowRedirects": false,
+        "Resolve": "",
+        "HTTPReqTimeOut": 3000000000,
+        "UserCredentials": "",
+        "ContentType": "",
+        "Payload": "",
+        "MethodOverride": "",
+        "LogErrors": true,
+        "SequentialWarmup": false,
+        "ConnReuseRange": [
+          0,
+          0
+        ],
+        "NoResolveEachConn": false,
+        "Offset": 0,
+        "Resolution": 0.001,
+        "Sizes": {
+          "Count": 1496,
+          "Min": 1024,
+          "Max": 1024,
+          "Sum": 1531904,
+          "Avg": 1024,
+          "StdDev": 0,
+          "Data": [
+            {
+              "Start": 1024,
+              "End": 1024,
+              "Percent": 100,
+              "Count": 1496
+            }
+          ]
+        },
+        "HeaderSizes": {
+          "Count": 1496,
+          "Min": 0,
+          "Max": 0,
+          "Sum": 0,
+          "Avg": 0,
+          "StdDev": 0,
+          "Data": [
+            {
+              "Start": 0,
+              "End": 0,
+              "Percent": 100,
+              "Count": 1496
+            }
+          ]
+        },
+        "Sockets": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "SocketCount": 8,
+        "ConnectionStats": {
+          "Count": 8,
+          "Min": 0.000236678,
+          "Max": 0.000513311,
+          "Sum": 0.0026502260000000003,
+          "Avg": 0.00033127825000000004,
+          "StdDev": 0.00007776500063291628,
+          "Data": [
+            {
+              "Start": 0.000236678,
+              "End": 0.000513311,
+              "Percent": 100,
+              "Count": 8
+            }
+          ],
+          "Percentiles": [
+            {
+              "Percentile": 50,
+              "Value": 0.00035523499999999997
+            },
+            {
+              "Percentile": 90,
+              "Value": 0.00048169580000000003
+            },
+            {
+              "Percentile": 99,
+              "Value": 0.00051014948
+            },
+            {
+              "Percentile": 99.9,
+              "Value": 0.000512994848
+            }
+          ]
+        },
+        "AbortOn": 0
+      }
+    },
+    {
+      "setup": "mesh-lb",
+      "protocol": "h2c",
+      "rate": 100,
+      "duration_s": 30,
+      "connections": 8,
+      "requests": 3000,
+      "actual_qps": 99.97,
+      "errors": 0,
+      "latency_ms": {
+        "p50": 6.529099206622974,
+        "p90": 6.932728458088996,
+        "p99": 7.6679827000000005,
+        "p99.9": 7.925633170000001
+      },
+      "rollout_restart": false,
+      "mirror": null,
+      "admission": null,
+      "sidecar": {
+        "caller": {
+          "cpu_cores": 0.036,
+          "rss_mib": 18.7
+        },
+        "callee": {
+          "cpu_cores": 0.013,
+          "rss_mib": 16.8
+        }
+      },
+      "fortio": {
+        "RunType": "HTTP",
+        "Labels": "fortio-server:8080/ , fortio-client-75b9846bd8-mcxfl",
+        "StartTime": "2026-12-15T16:03:28.580130044Z",
+        "RequestedQPS": "100",
+        "RequestedDuration": "30s",
+        "ActualQPS": 99.97391001198446,
+        "ActualDuration": 30007829039,
+        "NumThreads": 8,
+        "GoMaxProcs": 12,
+        "NumCPU": 12,
+        "WarmupCalls": 8,
+        "Version": "1.77.0",
+        "DurationHistogram": {
+          "Count": 3000,
+          "Min": 0.006024899,
+          "Max": 0.007954261,
+          "Sum": 19.661479047000007,
+          "Avg": 0.006553826349000002,
+          "StdDev": 0.00022283936286315054,
+          "Data": [
+            {
+              "Start": 0.006024899,
+              "End": 0.007,
+              "Percent": 96.66666666666667,
+              "Count": 2900
+            },
+            {
+              "Start": 0.007,
+              "End": 0.007954261,
+              "Percent": 100,
+              "Count": 100
+            }
+          ],
+          "Percentiles": [
+            {
+              "Percentile": 50,
+              "Value": 0.006529099206622974
+            },
+            {
+              "Percentile": 90,
+              "Value": 0.006932728458088996
+            },
+            {
+              "Percentile": 99,
+              "Value": 0.0076679827
+            },
+            {
+              "Percentile": 99.9,
+              "Value": 0.007925633170000002
+            }
+          ]
+        },
+        "ErrorsDurationHistogram": {
+          "Count": 0,
+          "Min": 0,
+          "Max": 0,
+          "Sum": 0,
+          "Avg": 0,
+          "StdDev": 0,
+          "Data": null
+        },
+        "Exactly": 0,
+        "Jitter": false,
+        "Uniform": false,
+        "NoCatchUp": false,
+        "RunID": 0,
+        "AccessLoggerInfo": "",
+        "ID": "2026-12-15-160328_fortio_server_8080_fortio_client_75b9846bd8_mcxfl",
+        "RetCodes": {
+          "200": 3000
+        },
+        "IPCountMap": {
+          "10.96.163.136:8080": 8
+        },
+        "Insecure": false,
+        "MTLS": false,
+        "CACert": "",
+        "Cert": "",
+        "Key": "",
+        "UnixDomainSocket": "",
+        "URL": "http://fortio-server:8080/",
+        "NumConnections": 1,
+        "Compression": false,
+        "DisableFastClient": true,
+        "HTTP10": false,
+        "H2": true,
+        "DisableKeepAlive": false,
+        "AllowHalfClose": false,
+        "FollowRedirects": false,
+        "Resolve": "",
+        "HTTPReqTimeOut": 3000000000,
+        "UserCredentials": "",
+        "ContentType": "",
+        "Payload": "",
+        "MethodOverride": "",
+        "LogErrors": true,
+        "SequentialWarmup": false,
+        "ConnReuseRange": [
+          0,
+          0
+        ],
+        "NoResolveEachConn": false,
+        "Offset": 0,
+        "Resolution": 0.001,
+        "Sizes": {
+          "Count": 3000,
+          "Min": 1024,
+          "Max": 1024,
+          "Sum": 3072000,
+          "Avg": 1024,
+          "StdDev": 0,
+          "Data": [
+            {
+              "Start": 1024,
+              "End": 1024,
+              "Percent": 100,
+              "Count": 3000
+            }
+          ]
+        },
+        "HeaderSizes": {
+          "Count": 3000,
+          "Min": 0,
+          "Max": 0,
+          "Sum": 0,
+          "Avg": 0,
+          "StdDev": 0,
+          "Data": [
+            {
+              "Start": 0,
+              "End": 0,
+              "Percent": 100,
+              "Count": 3000
+            }
+          ]
+        },
+        "Sockets": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "SocketCount": 8,
+        "ConnectionStats": {
+          "Count": 8,
+          "Min": 0.000232066,
+          "Max": 0.0005656,
+          "Sum": 0.002804155,
+          "Avg": 0.000350519375,
+          "StdDev": 0.0001257706198600627,
+          "Data": [
+            {
+              "Start": 0.000232066,
+              "End": 0.0005656,
+              "Percent": 100,
+              "Count": 8
+            }
+          ],
+          "Percentiles": [
+            {
+              "Percentile": 50,
+              "Value": 0.0003750091428571428
+            },
+            {
+              "Percentile": 90,
+              "Value": 0.0005274818285714285
+            },
+            {
+              "Percentile": 99,
+              "Value": 0.0005617881828571428
+            },
+            {
+              "Percentile": 99.9,
+              "Value": 0.0005652188182857143
+            }
+          ]
+        },
+        "AbortOn": 0
+      }
+    },
+    {
+      "setup": "mesh-lb",
+      "protocol": "h2c",
+      "rate": 200,
+      "duration_s": 30,
+      "connections": 8,
+      "requests": 6000,
+      "actual_qps": 199.95,
+      "errors": 0,
+      "latency_ms": {
+        "p50": 6.6798281138246836,
+        "p90": 7.603563474387528,
+        "p99": 8.12244897959183,
+        "p99.9": 11.875000000000014
+      },
+      "rollout_restart": false,
+      "mirror": null,
+      "admission": null,
+      "sidecar": {
+        "caller": {
+          "cpu_cores": 0.078,
+          "rss_mib": 18.7
+        },
+        "callee": {
+          "cpu_cores": 0.028,
+          "rss_mib": 16.8
+        }
+      },
+      "fortio": {
+        "RunType": "HTTP",
+        "Labels": "fortio-server:8080/ , fortio-client-75b9846bd8-mcxfl",
+        "StartTime": "2026-12-15T16:04:09.21502646Z",
+        "RequestedQPS": "200",
+        "RequestedDuration": "30s",
+        "ActualQPS": 199.95155950191824,
+        "ActualDuration": 30007267835,
+        "NumThreads": 8,
+        "GoMaxProcs": 12,
+        "NumCPU": 12,
+        "WarmupCalls": 8,
+        "Version": "1.77.0",
+        "DurationHistogram": {
+          "Count": 6000,
+          "Min": 0.00607479,
+          "Max": 0.013500205,
+          "Sum": 41.11263974899998,
+          "Avg": 0.00685210662483333,
+          "StdDev": 0.0004124300258841721,
+          "Data": [
+            {
+              "Start": 0.00607479,
+              "End": 0.007,
+              "Percent": 76.45,
+              "Count": 4587
+            },
+            {
+              "Start": 0.007,
+              "End": 0.008,
+              "Percent": 98.9,
+              "Count": 1347
+            },
+            {
+              "Start": 0.008,
+              "End": 0.009000000000000001,
+              "Percent": 99.71666666666667,
+              "Count": 49
+            },
+            {
+              "Start": 0.009000000000000001,
+              "End": 0.01,
+              "Percent": 99.73333333333333,
+              "Count": 1
+            },
+            {
+              "Start": 0.01,
+              "End": 0.011,
+              "Percent": 99.78333333333333,
+              "Count": 3
+            },
+            {
+              "Start": 0.011,
+              "End": 0.012,
+              "Percent": 99.91666666666667,
+              "Count": 8
+            },
+            {
+              "Start": 0.012,
+              "End": 0.013500205,
+              "Percent": 100,
+              "Count": 5
+            }
+          ],
+          "Percentiles": [
+            {
+              "Percentile": 50,
+              "Value": 0.006679828113824684
+            },
+            {
+              "Percentile": 90,
+              "Value": 0.007603563474387528
+            },
+            {
+              "Percentile": 99,
+              "Value": 0.00812244897959183
+            },
+            {
+              "Percentile": 99.9,
+              "Value": 0.011875000000000014
+            }
+          ]
+        },
+        "ErrorsDurationHistogram": {
+          "Count": 0,
+          "Min": 0,
+          "Max": 0,
+          "Sum": 0,
+          "Avg": 0,
+          "StdDev": 0,
+          "Data": null
+        },
+        "Exactly": 0,
+        "Jitter": false,
+        "Uniform": false,
+        "NoCatchUp": false,
+        "RunID": 0,
+        "AccessLoggerInfo": "",
+        "ID": "2026-12-15-160409_fortio_server_8080_fortio_client_75b9846bd8_mcxfl",
+        "RetCodes": {
+          "200": 6000
+        },
+        "IPCountMap": {
+          "10.96.163.136:8080": 8
+        },
+        "Insecure": false,
+        "MTLS": false,
+        "CACert": "",
+        "Cert": "",
+        "Key": "",
+        "UnixDomainSocket": "",
+        "URL": "http://fortio-server:8080/",
+        "NumConnections": 1,
+        "Compression": false,
+        "DisableFastClient": true,
+        "HTTP10": false,
+        "H2": true,
+        "DisableKeepAlive": false,
+        "AllowHalfClose": false,
+        "FollowRedirects": false,
+        "Resolve": "",
+        "HTTPReqTimeOut": 3000000000,
+        "UserCredentials": "",
+        "ContentType": "",
+        "Payload": "",
+        "MethodOverride": "",
+        "LogErrors": true,
+        "SequentialWarmup": false,
+        "ConnReuseRange": [
+          0,
+          0
+        ],
+        "NoResolveEachConn": false,
+        "Offset": 0,
+        "Resolution": 0.001,
+        "Sizes": {
+          "Count": 6000,
+          "Min": 1024,
+          "Max": 1024,
+          "Sum": 6144000,
+          "Avg": 1024,
+          "StdDev": 0,
+          "Data": [
+            {
+              "Start": 1024,
+              "End": 1024,
+              "Percent": 100,
+              "Count": 6000
+            }
+          ]
+        },
+        "HeaderSizes": {
+          "Count": 6000,
+          "Min": 0,
+          "Max": 0,
+          "Sum": 0,
+          "Avg": 0,
+          "StdDev": 0,
+          "Data": [
+            {
+              "Start": 0,
+              "End": 0,
+              "Percent": 100,
+              "Count": 6000
+            }
+          ]
+        },
+        "Sockets": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "SocketCount": 8,
+        "ConnectionStats": {
+          "Count": 8,
+          "Min": 0.000412594,
+          "Max": 0.000768697,
+          "Sum": 0.004373772,
+          "Avg": 0.0005467215,
+          "StdDev": 0.00013670249763354754,
+          "Data": [
+            {
+              "Start": 0.000412594,
+              "End": 0.000768697,
+              "Percent": 100,
+              "Count": 8
+            }
+          ],
+          "Percentiles": [
+            {
+              "Percentile": 50,
+              "Value": 0.0005652095714285715
+            },
+            {
+              "Percentile": 90,
+              "Value": 0.0007279995142857143
+            },
+            {
+              "Percentile": 99,
+              "Value": 0.0007646272514285715
+            },
+            {
+              "Percentile": 99.9,
+              "Value": 0.0007682900251428572
+            }
+          ]
+        },
+        "AbortOn": 0
+      }
+    }
+  ]
+}

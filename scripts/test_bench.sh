@@ -407,8 +407,8 @@ m5_table_ok() {
     NF { last = $0 }
     END {
       if (heading != 1) bad = bad " " heading + 0 " headings"
-      if (last_hash != "### M5 runs (mesh-admission)") bad = bad " last heading " last_hash
-      if (last_h2 !~ /^## M5/) bad = bad " last ## " last_h2
+      if (last_hash != "### M5 runs (mesh-admission)" && last_hash != "### M6 runs (gateway)") bad = bad " last heading " last_hash
+      if (last_h2 !~ /^## M[56]/) bad = bad " last ## " last_h2
       for (i = at + 1; i <= NR && lines[i] !~ /^\|/; i++) ;
       if (lines[i] != header) bad = bad " table header at " i
       if (cells(lines[i + 1]) != 14 || lines[i + 1] !~ /^\|---/) bad = bad " table delimiter at " i + 1
