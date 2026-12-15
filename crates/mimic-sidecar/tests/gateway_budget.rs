@@ -233,7 +233,9 @@ impl PumpState {
 /// `WriteGated`-paused) and both kernel queues (`tx_queue > 0 && rx_queue > 0`) are non-empty.
 fn open_stalled(port: u16, held: Held) -> Vec<TcpStream> {
     let mut states: Vec<PumpState> = (0..CAP).map(|_| PumpState::new(port, held)).collect();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    // Each 404 runs PR 3's edge checks, Tracker, metrics and access line: CI stalls in ~20 s, a
+    // 2-CPU machine needs ~50 s.
+    let deadline = Instant::now() + Duration::from_secs(90);
     while Instant::now() < deadline {
         let queues = matches!(held, Held::H2Stalled).then(|| server_queues_by_peer(port));
         let mut wrote_any = false;
