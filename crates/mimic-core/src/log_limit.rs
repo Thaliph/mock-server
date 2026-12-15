@@ -4,6 +4,7 @@
 //! after a window with skipped lines first reports them. Pure: the caller passes the time.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::time::Duration;
 
 /// The access lines of a window.
@@ -46,8 +47,41 @@ struct Window {
 
 impl<K: Ord> LogLimit<K> {
     /// A refusal of `key` at `now`.
-    pub fn refusal(&mut self, _key: K, _now: Duration) -> Line {
-        Line::Write
+    pub fn refusal(&mut self, key: K, now: Duration) -> Line {
+        match self.windows.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(Window {
+                    start: now,
+                    written: 1,
+                    skipped: 0,
+                });
+                Line::Write
+            }
+            Entry::Occupied(entry) => entry.into_mut().refusal(now),
+        }
+    }
+}
+
+impl Window {
+    fn refusal(&mut self, now: Duration) -> Line {
+        // A time before the start (`saturating_sub` gives zero) counts in this window.
+        if now.saturating_sub(self.start) >= WINDOW {
+            let suppressed = std::mem::take(&mut self.skipped);
+            self.start = now;
+            self.written = 1;
+            return if suppressed == 0 {
+                Line::Write
+            } else {
+                Line::Warn { suppressed }
+            };
+        }
+        if self.written < LINES {
+            self.written += 1;
+            Line::Write
+        } else {
+            self.skipped = self.skipped.saturating_add(1);
+            Line::Skip
+        }
     }
 }
 
