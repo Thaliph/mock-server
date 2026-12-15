@@ -434,6 +434,35 @@ adm_63_m5_runs_have_their_own_table_at_the_end() {
   check "no final newline is refused" refused m5_table_ok "$tmp/r4.md"
 }
 
+# --- GW-67: the gateway setup ----------------------------------------------------------------------------------------
+gw_67_gateway_setup_planned_and_judged() {
+  local got
+  mkdir -p "$tmp/out-gw"
+  outdir="$tmp/out-gw"
+  run "SETUPS=gateway mesh-lb" "PROTOCOLS=http1" "RATES=200" -- --dry-run
+  check "gateway with mesh-lb is accepted" rc_is 0
+  check "mesh-lb runs first whatever the order of SETUPS" has "run 1/2 setup mesh-lb protocol http1"
+  check "the gateway runs second" has "run 2/2 setup gateway protocol http1 rate 200 rps: fortio load -qps 200 -t 30s -c 8 -p 50,90,99,99.9 -json - http://bench-mimic:80/"
+  check "the plan names the budget" has "mesh-lb p99 of the same run + 1 ms"
+  check "the results file of gateway is named" has "$today-gateway.json"
+  run "SETUPS=gateway" -- --dry-run
+  check "gateway without mesh-lb exits 2" rc_is 2
+  check "gateway without mesh-lb names SETUPS" has "SETUPS"
+  run "SETUPS=gateway mesh-lb" "RATES=50 100" -- --dry-run
+  check "gateway without 200 rps exits 2" rc_is 2
+  check "gateway without 200 rps names RATES" has "RATES"
+  outdir=""
+  gw_runs() { jq -n -c --argjson p99 "$1" --argjson p99g "$2" '{protocol: "http1", rate: 200, errors: 0, latency_ms: {p50: 6, p99: $p99}}, {protocol: "h2c", rate: 200, errors: 0, latency_ms: {p50: 6, p99: $p99g}}'; }
+  gw_runs 10 10.5 > "$tmp/lb.jsonl"
+  gw_runs 20 20.5 | jq -c 'if .protocol == "http1" then .latency_ms.p99 = 11 else . end' > "$tmp/gw.jsonl"
+  got=$(jq -n -c -f "$root/scripts/bench/gateway-summary.jq" --argjson budget 1 --slurpfile lb "$tmp/lb.jsonl" --slurpfile gw "$tmp/gw.jsonl" | jq -c '[.pairs[].delta_p99_ms, .within_budget]')
+  check "a p99 of 1 ms over is within the budget, one of 10 ms over is not" [ "$got" == '[1,10,false]' ]
+  jq -c '.latency_ms.p99 = 10.9' "$tmp/gw.jsonl" > "$tmp/gw2.jsonl"
+  got=$(jq -n -c -f "$root/scripts/bench/gateway-summary.jq" --argjson budget 1 --slurpfile lb "$tmp/lb.jsonl" --slurpfile gw "$tmp/gw2.jsonl" | jq -c .within_budget)
+  check "within 1 ms on both protocols" [ "$got" == true ]
+  check "bench.sh runs the program file" grep -qF -- "-f \"\$JQ_DIR/gateway-summary.jq\"" "$bench"
+}
+
 for name in ben_01_arguments_only_dry_run ben_02_invalid_configuration_refused \
   ben_03_rate_cap_and_sequential_runs ben_04_defaults_are_the_matrix \
   ben_05_images_pinned_by_digest ben_06_lock_held_refused_stale_reclaimed \
@@ -441,7 +470,7 @@ for name in ben_01_arguments_only_dry_run ben_02_invalid_configuration_refused \
   ben_09_machine_description_fields_no_host_identity ben_10_mesh_refuse_setup_planned \
   ben_11_16_mesh_setups_plan ben_12_mesh_eject_and_breaker_planned adm_32_mesh_admission_setup_planned \
   adm_63_refusal_durations_are_counts_per_millisecond adm_63_the_verdict_reads_the_counts \
-  adm_63_m5_runs_have_their_own_table_at_the_end; do
+  adm_63_m5_runs_have_their_own_table_at_the_end gw_67_gateway_setup_planned_and_judged; do
   lock="$tmp/locks-$name"
   mkdir -p "$lock"
   outdir=""
