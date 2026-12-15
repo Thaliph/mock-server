@@ -1,15 +1,16 @@
-//! GW-58 (stream idle timeout, in-flight cap, H2 64 KiB heads cap) and GW-60 (drain delay):
-//! gateway request-level bounds and graceful drain (spec §7.10).
+//! GW-58 (stream idle timeout, in-flight cap, H2 64 KiB heads cap), GW-60 (drain delay) and
+//! GW-76/GW-77 (routing share of a connection, #765): gateway request-level bounds and graceful
+//! drain (spec §7.10).
 
 mod common;
 #[path = "common/mesh_api.rs"]
 mod mesh_api;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -35,7 +36,7 @@ use mimic_sidecar::gateway::serve::Gateway;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tower::ServiceExt;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -705,4 +706,348 @@ fn gw_60_drain_delay_keeps_accepting_after_sigterm_while_readyz_503_then_drains(
 
     let status = process.wait_exit(Duration::from_secs(6).saturating_sub(signalled.elapsed()));
     assert_eq!(status.code(), Some(0));
+}
+
+/// A fake backend on `127.0.0.1` that serves HTTP/2 or HTTP/1 (by the preface) with `answer`.
+async fn backend<F, Fut>(answer: F) -> SocketAddr
+where
+    F: Fn(Request<hyper::body::Incoming>) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Response<Full<Bytes>>> + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let answer = answer.clone();
+            tokio::spawn(async move {
+                let preface = mimic_core::proxy::H2_PREFACE;
+                let mut prefix = Vec::with_capacity(preface.len());
+                let mut buf = [0u8; 24];
+                let h2 = loop {
+                    let Ok(n) = tcp.read(&mut buf[..preface.len() - prefix.len()]).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    prefix.extend_from_slice(&buf[..n]);
+                    if !preface.starts_with(&prefix) {
+                        break false;
+                    }
+                    if prefix.len() == preface.len() {
+                        break true;
+                    }
+                };
+                let stream = mimic_sidecar::transport::Stream::plain_with_prefix(tcp, prefix);
+                let service = service_fn(move |req| {
+                    let answer = answer.clone();
+                    async move { Ok::<_, hyper::Error>(answer(req).await) }
+                });
+                if h2 {
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                } else {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// A gateway with the route `app.example` `/` to the backend at `pod_addr`, no retry.
+async fn share_rig(pod_addr: SocketAddr, stream_idle: Duration) -> Rig {
+    let pod_vip = vip(30);
+    let mut redirect = BTreeMap::new();
+    redirect.insert(pod_vip, pod_addr);
+    let mut no_retry = defaults();
+    no_retry.retries = 0;
+    let mut services = BTreeMap::new();
+    services.insert(
+        "default/app".to_string(),
+        svc_view(vec![pod_vip], Some(no_retry)),
+    );
+    let port = free_port();
+    let view = gw_view(
+        port,
+        vec![ListenerView {
+            hostname: "*".to_string(),
+            name: "http".to_string(),
+            routes: vec![GatewayRouteView {
+                hostnames: vec!["app.example".to_string()],
+                name: "default/app".to_string(),
+                rules: vec![RuleView {
+                    name: None,
+                    matches: vec![MatchView {
+                        path: Some(PathView {
+                            kind: "PathPrefix".to_string(),
+                            value: "/".to_string(),
+                        }),
+                        ..MatchView::default()
+                    }],
+                    filters: None,
+                    timeouts: None,
+                    backends: vec![BackendView {
+                        invalid: None,
+                        service: Some("default/app".to_string()),
+                        port: Some(80),
+                        weight: 1,
+                    }],
+                }],
+            }],
+        }],
+        services,
+    );
+    Rig::start(port, view, redirect, |c| {
+        c.max_connections = 64;
+        c.stream_idle_timeout = stream_idle;
+    })
+    .await
+}
+
+async fn h2_client(addr: SocketAddr) -> h2::client::SendRequest<Bytes> {
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let (client, conn) = h2::client::handshake(tcp).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    client
+}
+
+async fn h2_get(client: &mut h2::client::SendRequest<Bytes>, path: &str) -> StatusCode {
+    let req = Request::get(format!("http://app.example{path}"))
+        .body(())
+        .unwrap();
+    let (fut, _) = client.send_request(req, true).unwrap();
+    fut.await.expect("h2 answer").status()
+}
+
+/// Waits up to `within` for `count` to reach `n`.
+async fn reaches(count: &AtomicUsize, n: usize, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    while count.load(Ordering::SeqCst) < n {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    true
+}
+
+#[tokio::test]
+async fn gw_76_one_h2_connection_holds_at_most_eight_routed_requests() {
+    let _logs = capture_logs();
+    let held = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let (held_in, release_in) = (held.clone(), release.clone());
+    // `/hold/*` keeps its answer until the test releases it; any other path answers at once.
+    let pod_addr = backend(move |req| {
+        let (held, release) = (held_in.clone(), release_in.clone());
+        async move {
+            if req.uri().path().starts_with("/hold/") {
+                held.fetch_add(1, Ordering::SeqCst);
+                release.acquire().await.unwrap().forget();
+            }
+            Response::new(Full::new(Bytes::from_static(b"ok")))
+        }
+    })
+    .await;
+    let rig = share_rig(pod_addr, Duration::from_secs(30)).await;
+
+    let mut first = h2_client(rig.addr).await;
+    let mut answers = Vec::new();
+    for i in 0..12 {
+        let req = Request::get(format!("http://app.example/hold/{i}"))
+            .body(())
+            .unwrap();
+        answers.push(first.send_request(req, true).unwrap().0);
+    }
+    assert!(
+        reaches(&held, 8, Duration::from_secs(1)).await,
+        "the backend did not get 8 requests within 1 s"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        held.load(Ordering::SeqCst),
+        8,
+        "one connection has more than its share in flight"
+    );
+
+    let mut second = h2_client(rig.addr).await;
+    let status = tokio::time::timeout(Duration::from_secs(1), h2_get(&mut second, "/free"))
+        .await
+        .expect("the second connection waits behind the share of the first");
+    assert_eq!(status, StatusCode::OK);
+
+    release.add_permits(1);
+    assert!(
+        reaches(&held, 9, Duration::from_secs(1)).await,
+        "a freed slot of the share does not let a waiting stream go"
+    );
+    release.add_permits(12);
+    for answer in answers {
+        let res = tokio::time::timeout(TIMEOUT, answer)
+            .await
+            .expect("each stream ends")
+            .expect("each stream gets an answer");
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    assert_eq!(held.load(Ordering::SeqCst), 12);
+    rig.shutdown().await;
+}
+
+/// The scenario of #765. The streams over the share receive one body byte every second and still
+/// time out after the 3 s stream idle timeout: the gateway does not poll the body of a waiting
+/// request, so its bytes do not reset the idle timer.
+#[tokio::test]
+async fn gw_77_slow_uploads_hold_only_the_share_and_waiting_streams_time_out() {
+    let logs = capture_logs();
+    let seen = Arc::new(Mutex::new(BTreeSet::new()));
+    let seen_in = seen.clone();
+    let pod_addr = backend(move |req| {
+        let seen = seen_in.clone();
+        async move {
+            if req.uri().path().starts_with("/slow/") {
+                seen.lock().unwrap().insert(req.uri().path().to_string());
+            }
+            let _ = req.into_body().collect().await;
+            Response::new(Full::new(Bytes::from_static(b"ok")))
+        }
+    })
+    .await;
+    let rig = share_rig(pod_addr, Duration::from_secs(3)).await;
+    let idle_lines = || {
+        logs.access()
+            .iter()
+            .filter(|l| l["result"] == "timeout" && l["timeout"] == "idle")
+            .count()
+    };
+
+    let start = Instant::now();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut streams = Vec::new();
+    let mut tickers = Vec::new();
+    for c in 0..2 {
+        let mut client = h2_client(rig.addr).await;
+        let mut sends = Vec::new();
+        for i in 0..32 {
+            let path = format!("/slow/{c}/{i}");
+            let req = Request::post(format!("http://app.example{path}"))
+                .body(())
+                .unwrap();
+            let (answer, send) = client.send_request(req, false).unwrap();
+            let begun = Instant::now();
+            let ended = tokio::spawn(async move {
+                let reason = answer.await.err().and_then(|e| e.reason());
+                (begun.elapsed(), reason)
+            });
+            streams.push((path, ended));
+            sends.push(send);
+        }
+        let stop = stop.clone();
+        tickers.push(tokio::spawn(async move {
+            let mut at = start + Duration::from_millis(500);
+            loop {
+                tokio::time::sleep_until(at.into()).await;
+                if stop.load(Ordering::SeqCst) {
+                    // Kept open, without END_STREAM: the client only stops the bytes.
+                    return (client, sends);
+                }
+                for send in &mut sends {
+                    let _ = send.send_data(Bytes::from_static(b"x"), false);
+                }
+                at += Duration::from_secs(1);
+            }
+        }));
+    }
+
+    let addr = rig.addr;
+    let prober = tokio::spawn(async move {
+        let mut took = Vec::new();
+        for k in 0..6u32 {
+            tokio::time::sleep_until((start + Duration::from_secs(k.into())).into()).await;
+            let sent = Instant::now();
+            let ok = tokio::time::timeout(Duration::from_secs(1), async {
+                if k % 2 == 0 {
+                    let mut tcp = TcpStream::connect(addr).await.unwrap();
+                    tcp.write_all(
+                        b"GET /probe HTTP/1.1\r\nHost: app.example\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                    let mut buf = Vec::new();
+                    let _ = tcp.read_to_end(&mut buf).await;
+                    buf.starts_with(b"HTTP/1.1 200")
+                } else {
+                    h2_get(&mut h2_client(addr).await, "/probe").await == StatusCode::OK
+                }
+            })
+            .await
+            .unwrap_or(false);
+            took.push((k, ok, sent.elapsed()));
+        }
+        took
+    });
+
+    tokio::time::sleep_until((start + Duration::from_secs(4)).into()).await;
+    let routed = seen.lock().unwrap().clone();
+    assert!(
+        routed.len() <= 16,
+        "the backend got {} slow requests",
+        routed.len()
+    );
+    let (waiting, mut in_flight): (Vec<_>, Vec<_>) = streams
+        .into_iter()
+        .partition(|(path, _)| !routed.contains(path));
+    assert_eq!(waiting.len(), 48, "the streams over the share");
+    for (path, ended) in waiting {
+        assert!(ended.is_finished(), "{path} still open 4 s after its start");
+        let (took, reason) = ended.await.unwrap();
+        assert_eq!(reason, Some(h2::Reason::CANCEL), "{path}");
+        assert!(
+            took <= Duration::from_secs(4),
+            "{path} ended after {took:?}"
+        );
+    }
+    logs.settled().await;
+    assert_eq!(
+        idle_lines(),
+        48,
+        "the idle access lines of the waiting streams"
+    );
+
+    for (k, ok, took) in prober.await.unwrap() {
+        assert!(ok, "GET {k} got no 200 within 1 s");
+        assert!(took < Duration::from_secs(1), "GET {k} took {took:?}");
+    }
+
+    tokio::time::sleep_until((start + Duration::from_secs(6)).into()).await;
+    for (path, ended) in &in_flight {
+        assert!(!ended.is_finished(), "{path} ended while its bytes moved");
+    }
+    stop.store(true, Ordering::SeqCst);
+    let stopped = Instant::now();
+    let mut kept = Vec::new();
+    for ticker in tickers {
+        kept.push(ticker.await.unwrap());
+    }
+    for (path, ended) in in_flight.drain(..) {
+        let left = Duration::from_secs(4).saturating_sub(stopped.elapsed());
+        let (_, reason) = tokio::time::timeout(left, ended)
+            .await
+            .unwrap_or_else(|_| panic!("{path} still open 4 s after the bytes stopped"))
+            .unwrap();
+        assert_eq!(reason, Some(h2::Reason::CANCEL), "{path}");
+    }
+    logs.settled().await;
+    assert_eq!(
+        idle_lines(),
+        64,
+        "the idle access lines of all the slow streams"
+    );
+    drop(kept);
+    rig.shutdown().await;
 }
