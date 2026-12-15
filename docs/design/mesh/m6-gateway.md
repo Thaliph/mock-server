@@ -4,7 +4,7 @@
 > prerequisites), §7.10 "The mimic Gateway", §9 (the `mimic_gateway_*` rows, `component="gateway"`), §10.2
 > (`MIMIC_GATEWAY_*`), §10.3 (`MIMIC_ROLE`, `MIMIC_GATEWAY_PORTS`, the two timeouts), §11 (gateway RBAC), §11.1
 > (M6), criteria §12.47. Design: [`../mimic-mesh.md`](../mimic-mesh.md) §5 and §15. The routing of the attached
-> `HTTPRoute`s is #457 (`GW-40` to `GW-69`); HTTPS listeners are #458 (`GW-70` and after).
+> `HTTPRoute`s is #457 (`GW-40` to `GW-69`); the refusal lines are #762 (`GW-70` to `GW-74`); HTTPS listeners are #458 (`GW-80` and after).
 
 ## Goal
 
@@ -151,7 +151,7 @@ sequenceDiagram
 | `GW` | `GW-23` to `GW-28` | kind (`scripts/e2e-gateway.sh`): programmed, lifecycle, refusals, RBAC, the policy, the data path skeleton |
 | `GW` | `GW-29`, `GW-30` | documentation review, security review |
 
-`GW-31` to `GW-39` are reserved for #456; #457 continues at `GW-40`, #458 at `GW-70`.
+`GW-31` to `GW-39` are reserved for #456; #457 continues at `GW-40`, #762 at `GW-70`, #458 at `GW-80`.
 
 ## Known limits
 
