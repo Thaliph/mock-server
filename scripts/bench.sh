@@ -9,6 +9,7 @@
 #   SETUPS=mesh-mirror scripts/bench.sh   every request mirrored to a second Service (RTE-94, #450)
 #   SETUPS="mesh-eject mesh-breaker" RATES=200 scripts/bench.sh   outlier ejection and circuit breaker (CBR-34, #451)
 #   SETUPS=mesh-admission scripts/bench.sh   the admission contract of the backend pods (ADM-32, #453)
+#   SETUPS="mesh-lb gateway" scripts/bench.sh   the Gateway hop against the sidecar hop, same run (GW-67, #457)
 #
 # Environment (defaults in brackets):
 #   CLUSTER=mimic-bench            kind cluster: created when absent, reused otherwise
@@ -28,7 +29,10 @@
 #                                  mesh-admission: the topology of mesh-breaker without its MimicConfig; each
 #                                  rate and protocol runs without an admission contract, then under one that
 #                                  never binds (64/1000 per pod), then each protocol runs once at twice the
-#                                  rps of a contract 64/30 per pod (ADM-32, #453)
+#                                  rps of a contract 64/30 per pod (ADM-32, #453); gateway: a fortio pod that is
+#                                  not injected calls the Service of a mimic Gateway (1 pod), whose HTTPRoute sends to
+#                                  the 3-pod backend; needs mesh-lb in the same run and 200 in RATES, and the p99
+#                                  must be at most the mesh-lb p99 + 1 ms at 200 rps (GW-67, #457)
 #   PROPAGATION_SAMPLES=20         mesh-lb only: EndpointSlice changes timed, 0 to 100; 0 skips them
 #   PROTOCOLS="http1 h2c"          HTTP/1.1 keep-alive; h2c (HTTP/2 over cleartext)
 #   RATES="50 100 200"             requests per second, each 1 to 200
@@ -76,6 +80,8 @@ RELEASE=mimic
 RATE_CAP=200
 MIRROR_MISMATCH=0
 FAILED_SETUPS=()
+GATEWAY_P99_BUDGET_MS=1      # gateway: its p99 over the mesh-lb p99 at 200 rps, at most (GW-67, design §14, M6)
+GW_NAME=bench               # gateway: the Gateway; its Service is <name>-mimic (GW-01)
 MIRROR_P50_BUDGET_MS=0.2    # mesh-mirror: the primary's p50 with the mirror over its p50 without (design §14, M3)
 MESH_PODS=3                 # the backend of the mesh setups (BEN-11)
 REFUSING_PODS=1             # mesh-refuse: of the MESH_PODS backend pods, this many are not injected and refuse (RTY-23);
@@ -145,8 +151,8 @@ read -ra RATE_LIST <<<"$RATES"
 ((${#PROTOCOL_LIST[@]} > 0)) || config_error PROTOCOLS "empty"
 ((${#RATE_LIST[@]} > 0)) || config_error RATES "empty"
 for setup in "${SETUP_LIST[@]}"; do
-  contains "$setup" plain none discovery mesh-lb mesh-churn mesh-mirror mesh-refuse mesh-eject mesh-breaker mesh-admission \
-    || config_error SETUPS "$setup is not plain, none, discovery, mesh-lb, mesh-churn, mesh-mirror, mesh-refuse, mesh-eject, mesh-breaker or mesh-admission"
+  contains "$setup" plain none discovery mesh-lb mesh-churn mesh-mirror mesh-refuse mesh-eject mesh-breaker mesh-admission gateway \
+    || config_error SETUPS "$setup is not plain, none, discovery, mesh-lb, gateway, mesh-churn, mesh-mirror, mesh-refuse, mesh-eject, mesh-breaker or mesh-admission"
 done
 for protocol in "${PROTOCOL_LIST[@]}"; do
   contains "$protocol" http1 h2c || config_error PROTOCOLS "$protocol is not http1 or h2c"
@@ -191,9 +197,15 @@ SKIP_BUILD=${SKIP_BUILD-0}
 # others: its refusing pod stays in the namespace, and the setups before it must not see it. mesh-eject and
 # mesh-breaker come after it and remove the refusing pod first (prepare_setup); mesh-admission runs last.
 ORDERED_SETUPS=()
-for setup in plain none discovery mesh-lb mesh-churn mesh-mirror mesh-refuse mesh-eject mesh-breaker mesh-admission; do
+for setup in plain none discovery mesh-lb gateway mesh-churn mesh-mirror mesh-refuse mesh-eject mesh-breaker mesh-admission; do
   contains "$setup" "${SETUP_LIST[@]}" && ORDERED_SETUPS+=("$setup")
 done
+
+# The gateway verdict compares with the mesh-lb run of the same run, at 200 rps (GW-67).
+if contains gateway "${SETUP_LIST[@]}"; then
+  contains mesh-lb "${SETUP_LIST[@]}" || config_error SETUPS "gateway needs mesh-lb in the same run (GW-67)"
+  contains 200 "${RATE_LIST[@]}" || config_error RATES "gateway needs 200 rps (GW-67)"
+fi
 
 # The output files of a run do not exist yet (BEN-02): a result is never overwritten.
 for setup in "${ORDERED_SETUPS[@]}"; do
@@ -254,6 +266,7 @@ fortio_args() {
     # Every request's latency on stderr: fortio's histogram has 10 ms buckets around the 50 ms of the backend, and
     # interpolates its p99 up to the largest sample, so it cannot tell 0.5 ms; the pairs read the exact p99.
     mesh-admission/*) FORTIO_ARGS+=(-access-log-file /dev/stderr "$url") ;;
+    gateway/*) FORTIO_ARGS+=("http://$GW_NAME-mimic:80/") ;;
     *) FORTIO_ARGS+=("http://fortio-server:8080/") ;;
   esac
 }
@@ -310,6 +323,7 @@ if ((DRY_RUN)); then
     case $setup in
       mesh-lb) echo "mesh-lb: backend $MESH_PODS pods, mode discovery; routing asserted before and after the runs" ;;
       mesh-churn) echo "mesh-churn: backend $MESH_PODS pods, mode discovery; rollout restart of the backend in every run; routing asserted before and after the runs" ;;
+      gateway) echo "gateway: a fortio pod that is not injected calls the Service $GW_NAME-mimic of a Gateway of class mimic (1 pod), whose HTTPRoute sends to the backend of $MESH_PODS injected pods, mode discovery; routing asserted from the gateway's mimic_mesh_endpoint_requests_total before and after the runs; at 200 rps the p99 must be at most the mesh-lb p99 of the same run + $GATEWAY_P99_BUDGET_MS ms" ;;
       mesh-mirror) echo "mesh-mirror: backend $MESH_PODS pods, mode discovery; every rate and protocol runs without any HTTPRoute, with the HTTPRoute and no mirror, then with it mirroring every request to a second fortio Service; routing asserted before and after the runs; the primary p50 budget is +$MIRROR_P50_BUDGET_MS ms and the mirror must receive as many requests as the primary" ;;
       mesh-refuse) echo "mesh-refuse: backend $MESH_PODS pods, $((MESH_PODS - REFUSING_PODS)) injected and $REFUSING_PODS not injected and refusing connections, mode discovery; routing asserted before and after the runs; retries and errors recorded" ;;
       mesh-eject) echo "mesh-eject: backend $MESH_PODS pods, $((MESH_PODS - REFUSING_PODS)) injected and $REFUSING_PODS not injected and resetting every connection, mode discovery; routing and an ejection asserted before and after the runs; the error rate must be 0 % and the resetting pod receives at most $(eject_bound) requests per ejection of the caller sidecar ($EJECT_PER_EJECTION consecutive failures + $CONNECTIONS connections - 1)" ;;
@@ -406,14 +420,24 @@ if [[ $SKIP_BUILD != 1 ]]; then
 fi
 kind load docker-image --name "$CLUSTER" "$IMAGE" "$INIT_IMAGE"
 
-# The chart under test, installed with the images above and the Pod Security restricted label, as e2e.sh.
-kubectl create namespace "$SYSTEM_NS" --dry-run=client -o yaml | kubectl apply -f -
-kubectl label --overwrite namespace "$SYSTEM_NS" \
-  pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/warn=restricted
-helm upgrade --install "$RELEASE" deploy/helm/mimic -n "$SYSTEM_NS" \
-  --set image.repository="${IMAGE%:*}" --set image.tag="${IMAGE##*:}" --set image.pullPolicy=Never \
-  --set inject.initImage.repository="${INIT_IMAGE%:*}" --set inject.initImage.tag="${INIT_IMAGE##*:}" \
-  --wait --timeout 4m
+# ensure_gateway_crds: the Gateway API standard CRDs, when the cluster has none: the manifest pinned by
+# scripts/e2e.sh (version and SHA-256 are read from there, one pin), removed on exit by this run only (RTE-94).
+ensure_gateway_crds() {
+  local version sha256
+  if kubectl get crd httproutes.gateway.networking.k8s.io -o name >/dev/null 2>&1; then return 0; fi
+  version=$(sed -n 's/^gw_version=//p' scripts/e2e.sh)
+  sha256=$(sed -n 's/^gw_sha256=//p' scripts/e2e.sh)
+  [[ -n $version && $sha256 =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL the Gateway API pin of scripts/e2e.sh is not readable" >&2; exit 1; }
+  curl -fsSL --max-time 120 -o "$WORK/gateway-standard.yaml" \
+    "https://github.com/kubernetes-sigs/gateway-api/releases/download/$version/standard-install.yaml"
+  [[ $(sha256sum "$WORK/gateway-standard.yaml" | cut -d' ' -f1) == "$sha256" ]] \
+    || { echo "FAIL the Gateway API $version standard CRDs do not match the pinned digest" >&2; exit 1; }
+  GW_CRDS=1
+  kubectl apply --server-side -f "$WORK/gateway-standard.yaml" >/dev/null
+  kubectl wait --for=condition=Established crd/httproutes.gateway.networking.k8s.io \
+    crd/referencegrants.gateway.networking.k8s.io \
+    crd/gateways.gateway.networking.k8s.io crd/gatewayclasses.gateway.networking.k8s.io --timeout=60s >/dev/null
+}
 
 # The bench namespace: privileged, as INJ-13 needs for the sidecar's NET_ADMIN init container. Labelled for
 # discovery later; labelling does not restart pods, so the workloads are restarted by prepare_setup.
@@ -427,9 +451,30 @@ metadata:
     pod-security.kubernetes.io/enforce: privileged
 EOF
 
-# workload <name> <args-json>: a fortio Deployment of the pinned image, non-root, read-only root filesystem.
+# The chart under test, installed with the images above and the Pod Security restricted label, as e2e.sh.
+# The gateway setup needs the Gateway API CRDs and gateway.enabled at install; the chart pulls its image by digest and
+# pullPolicy is Never, so the node gets the digest reference as an alias of the tag (as scripts/e2e-gateway.sh).
+GW_VALUES=()
+if contains gateway "${ORDERED_SETUPS[@]}"; then
+  ensure_gateway_crds
+  digest=$(docker exec "$CLUSTER-control-plane" crictl images --digests -o json \
+    | jq -r --arg tag "$IMAGE" '.images[] | select(.repoTags | index($tag)) | .repoDigests[]' \
+    | sed -n 's/.*@\(sha256:[0-9a-f]\{64\}\)$/\1/p' | head -n 1)
+  [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "FAIL no digest of $IMAGE on the node (got '$digest')" >&2; exit 1; }
+  docker exec "$CLUSTER-control-plane" ctr -n k8s.io images tag --force "$IMAGE" "${IMAGE%:*}@$digest" >/dev/null
+  GW_VALUES=(--set image.digest="$digest" --set gateway.enabled=true --set "gateway.namespaces={$NS}")
+fi
+kubectl create namespace "$SYSTEM_NS" --dry-run=client -o yaml | kubectl apply -f -
+kubectl label --overwrite namespace "$SYSTEM_NS" \
+  pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/warn=restricted
+helm upgrade --install "$RELEASE" deploy/helm/mimic -n "$SYSTEM_NS" \
+  --set image.repository="${IMAGE%:*}" --set image.tag="${IMAGE##*:}" --set image.pullPolicy=Never \
+  --set inject.initImage.repository="${INIT_IMAGE%:*}" --set inject.initImage.tag="${INIT_IMAGE##*:}" \
+  "${GW_VALUES[@]}" --wait --timeout 4m
+
+# workload <name> <args-json> <port> [extra pod labels, ", k: v"]: a fortio Deployment of the pinned image, non-root, read-only root filesystem.
 workload() {
-  local name=$1 args=$2 port=$3
+  local name=$1 args=$2 port=$3 pod_labels=${4:-}
   cat <<EOF
 apiVersion: apps/v1
 kind: Deployment
@@ -443,7 +488,7 @@ spec:
     matchLabels: {app: $name}
   template:
     metadata:
-      labels: {app: $name, svc: $name}
+      labels: {app: $name, svc: $name$pod_labels}
     spec:
       securityContext:
         runAsNonRoot: true
@@ -619,7 +664,7 @@ running_pods() {
 # setup_mode <setup>: the mode of the sidecars of a setup. The mesh setups run in discovery, as the B0 setup,
 # so that the mesh budgets compare with it (BEN-11).
 setup_mode() {
-  if [[ $1 == mesh-* ]]; then echo discovery; else echo "$1"; fi
+  if [[ $1 == mesh-* || $1 == gateway ]]; then echo discovery; else echo "$1"; fi
 }
 
 # injected_pods <setup>: the backend pods with a sidecar. MESH_PODS in the mesh setups, less the refusing pod of
@@ -627,27 +672,53 @@ setup_mode() {
 injected_pods() {
   case $1 in
     mesh-refuse | mesh-eject) echo $((MESH_PODS - REFUSING_PODS)) ;;
-    mesh-*) echo "$MESH_PODS" ;;
+    mesh-* | gateway) echo "$MESH_PODS" ;;
     *) echo 1 ;;
   esac
 }
 
-# ensure_gateway_crds: the Gateway API standard CRDs, when the cluster has none: the manifest pinned by
-# scripts/e2e.sh (version and SHA-256 are read from there, one pin), removed on exit by this run only (RTE-94).
-ensure_gateway_crds() {
-  local version sha256
-  if kubectl get crd httproutes.gateway.networking.k8s.io -o name >/dev/null 2>&1; then return 0; fi
-  version=$(sed -n 's/^gw_version=//p' scripts/e2e.sh)
-  sha256=$(sed -n 's/^gw_sha256=//p' scripts/e2e.sh)
-  [[ -n $version && $sha256 =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL the Gateway API pin of scripts/e2e.sh is not readable" >&2; exit 1; }
-  curl -fsSL --max-time 120 -o "$WORK/gateway-standard.yaml" \
-    "https://github.com/kubernetes-sigs/gateway-api/releases/download/$version/standard-install.yaml"
-  [[ $(sha256sum "$WORK/gateway-standard.yaml" | cut -d' ' -f1) == "$sha256" ]] \
-    || { echo "FAIL the Gateway API $version standard CRDs do not match the pinned digest" >&2; exit 1; }
-  GW_CRDS=1
-  kubectl apply --server-side -f "$WORK/gateway-standard.yaml" >/dev/null
-  kubectl wait --for=condition=Established crd/httproutes.gateway.networking.k8s.io \
-    crd/referencegrants.gateway.networking.k8s.io --timeout=60s >/dev/null
+# gw_pod: the ready pod of the Gateway (the Deployment <name>-mimic has 1 replica here).
+gw_pod() {
+  kubectl -n "$NS" get pods -l "mimic.platform.io/gateway=$GW_NAME" -o json \
+    | jq -er '[.items[] | select(.metadata.deletionTimestamp == null
+        and ([.status.conditions[]? | select(.type == "Ready" and .status == "True")] | length) == 1)][0].metadata.name'
+}
+
+# gateway_up: the load client that is not injected, the Gateway (1 pod, class mimic, one HTTP listener on 80) and an
+# HTTPRoute that sends every request to the backend Service (GW-67); waits for the Gateway to be Programmed and its pod
+# Ready, up to 180 s.
+gateway_up() {
+  local attempt
+  workload fortio-gwclient '["server", "-http-port", "8081", "-redirect-port", "disabled", "-ui-path", ""]' 8081 ', mimic.platform.io/inject: disabled' | kubectl apply -f -
+  kubectl -n "$NS" rollout status deploy/fortio-gwclient --timeout=180s
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: $GW_NAME
+  namespace: $NS
+  annotations: {mimic.platform.io/replicas: "1"}
+spec:
+  gatewayClassName: mimic
+  listeners: [{name: http, port: 80, protocol: HTTP}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: $GW_NAME, namespace: $NS}
+spec:
+  parentRefs: [{name: $GW_NAME}]
+  rules:
+    - backendRefs: [{name: fortio-server, port: 8080}]
+YAML
+  for attempt in $(seq 90); do
+    if [[ $(kubectl -n "$NS" get gateway "$GW_NAME" -o jsonpath='{.status.conditions[?(@.type=="Programmed")].status}') == True ]] \
+      && gw_pod >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2
+  done
+  echo "FAIL gateway: $GW_NAME is not Programmed with a Ready pod in 180 s (attempt $attempt)" >&2
+  exit 1
 }
 
 # prepare_setup <setup>: plain runs without the sidecar, the others with it (namespace label, a MimicWorkload
@@ -677,7 +748,7 @@ YAML
     workload fortio-mirror '["server", "-http-port", "8080", "-redirect-port", "disabled", "-ui-path", "", "-echo-server-default-params", "size=1024&delay='"$MIRROR_DELAY_MS"'ms"]' 8080 | kubectl apply -f -
     kubectl -n "$NS" rollout status deploy/fortio-mirror --timeout=180s
   fi
-  if [[ $setup == mesh-* ]]; then
+  if [[ $setup == mesh-* || $setup == gateway ]]; then
     # Nothing of an earlier setup stays: a refusing or resetting pod, a circuit breaker or an admission contract would
     # change the numbers.
     kubectl -n "$NS" delete mimicconfig fortio-breaker fortio-admission --ignore-not-found >/dev/null
@@ -689,6 +760,7 @@ YAML
       kubectl -n "$NS" delete deploy/fortio-reset --ignore-not-found --wait=true >/dev/null
     fi
   fi
+  if [[ $setup == gateway ]]; then gateway_up; fi
   if [[ $setup == mesh-refuse ]]; then
     refusing_workload | kubectl apply -f -
     kubectl -n "$NS" rollout status deploy/fortio-dead --timeout=180s
@@ -726,7 +798,7 @@ YAML
       exit 1
     fi
   done
-  if [[ $setup == mesh-* ]] && (( ${#pods[@]} - 1 != replicas )); then
+  if [[ $setup == mesh-* || $setup == gateway ]] && (( ${#pods[@]} - 1 != replicas )); then
     echo "FAIL the backend has $((${#pods[@]} - 1)) ready injected pods, $replicas expected" >&2
     exit 1
   fi
@@ -884,6 +956,11 @@ backend_addrs() {
 
 # warm_up: a short load from the client through the mesh, so that every backend pod has requests to count.
 warm_up() {
+  if [[ ${1:-} == gateway ]]; then
+    kubectl -n "$NS" exec "$(pod_of fortio-gwclient)" -c fortio -- /usr/bin/fortio load -qps 50 -t 3s \
+      -c "$CONNECTIONS" "http://$GW_NAME-mimic:80/" >/dev/null 2>>"$WORK/fortio.log" || true
+    return
+  fi
   kubectl -n "$NS" exec "$(pod_of fortio-client)" -c fortio -- /usr/bin/fortio load -qps 50 -t 3s \
     -c "$CONNECTIONS" "http://fortio-server:8080/" >/dev/null 2>>"$WORK/fortio.log" || true
 }
@@ -901,8 +978,10 @@ mesh_routing() {
   out="$WORK/$setup.routing-$phase.json"
   want=$(injected_pods "$setup")
   caller=$(pod_of fortio-client)
+  # In gateway the routing is the gateway pod's own (GW-67).
+  if [[ $setup == gateway ]]; then caller=$(gw_pod); fi
   for attempt in 1 2 3 4 5 6; do
-    warm_up
+    warm_up "$setup"
     metrics=$(kubectl get --raw "/api/v1/namespaces/$NS/pods/$caller:15100/proxy/metrics")
     ok=1
     : >"$WORK/routing.rows"
@@ -1279,17 +1358,23 @@ admission_summary() {
 run_one() {
   local setup=$1 protocol=$2 rate=$3 index=$4 total=$5 variant=$6
   local mirror_json=null admission_json=null sent_before=0 primary_before=0 started pod i
-  local caller callee raw cb ca cr callee_before callee_after callee_rss caller_json=null callee_json=null
+  local caller sidecar callee raw cb ca cr callee_before callee_after callee_rss caller_json=null callee_json=null
   local measure_callee=1 churn=0
   local -a backend requests_before ok_before
   fortio_args "$protocol" "$rate" "$setup" "$variant"
   caller=$(pod_of fortio-client)
   callee=$(pod_of fortio-server)
+  # gateway: the load comes from the pod that is not injected; the "caller" columns are the gateway pod's.
+  sidecar=$caller
+  if [[ $setup == gateway ]]; then
+    sidecar=$(gw_pod)
+    caller=$(pod_of fortio-gwclient)
+  fi
   # No callee measure in plain (no sidecar) and in mesh-churn (the callee pods change during the run, BEN-14).
   if [[ $setup == plain || $setup == mesh-churn ]]; then measure_callee=0; fi
   if [[ $setup == mesh-churn ]]; then churn=1; fi
   if [[ $setup != plain ]]; then
-    cb=$(scrape "$caller" process_cpu_seconds_total)
+    cb=$(scrape "$sidecar" process_cpu_seconds_total)
   fi
   if ((measure_callee)); then
     callee_before=$(scrape "$callee" process_cpu_seconds_total)
@@ -1342,8 +1427,8 @@ run_one() {
       '{enabled: true, route: true, copies_sent: $sent, primary_requests: $primary}')
   fi
   if [[ $setup != plain ]]; then
-    ca=$(scrape "$caller" process_cpu_seconds_total)
-    cr=$(scrape "$caller" process_resident_memory_bytes)
+    ca=$(scrape "$sidecar" process_cpu_seconds_total)
+    cr=$(scrape "$sidecar" process_resident_memory_bytes)
     caller_json=$(sidecar_json "$cb" "$ca" "$cr" "$DURATION_S")
   fi
   if ((measure_callee)); then
@@ -1391,7 +1476,7 @@ total=$(run_total)
 index=0
 for setup in "${ORDERED_SETUPS[@]}"; do
   prepare_setup "$setup"
-  if [[ $setup == mesh-* ]]; then mesh_routing "$setup" before 1; fi
+  if [[ $setup == mesh-* || $setup == gateway ]]; then mesh_routing "$setup" before 1; fi
   # Read first: a command of a run must not read the list on its stdin.
   mapfile -t runs < <(runs_of "$setup")
   for run in "${runs[@]}"; do
@@ -1406,11 +1491,11 @@ for setup in "${ORDERED_SETUPS[@]}"; do
   done
   if [[ $setup == mesh-mirror ]]; then mirror_route none; fi
   if [[ $setup == mesh-admission ]]; then admission_config adm-off; fi
-  if [[ $setup == mesh-* ]]; then
+  if [[ $setup == mesh-* || $setup == gateway ]]; then
     # Fallbacks are not asserted under mesh-churn: a refused connection to a restarting pod is measured (BEN-14).
     # mesh-refuse is strict: its refusing pod is retried to a sibling, so no try should need the ClusterIP.
     strict=0
-    if [[ $setup == mesh-lb || $setup == mesh-refuse ]]; then strict=1; fi
+    if [[ $setup == mesh-lb || $setup == mesh-refuse || $setup == gateway ]]; then strict=1; fi
     mesh_routing "$setup" after "$strict"
   fi
   if [[ $setup == mesh-lb ]]; then
@@ -1421,7 +1506,20 @@ for setup in "${ORDERED_SETUPS[@]}"; do
     fi
     synthetic_view
   fi
-  if [[ $setup == mesh-* ]]; then mesh_summary "$setup"; fi
+  if [[ $setup == mesh-* || $setup == gateway ]]; then mesh_summary "$setup"; fi
+  if [[ $setup == gateway ]]; then
+    jq -n --argjson budget "$GATEWAY_P99_BUDGET_MS" --slurpfile lb "$WORK/mesh-lb.jsonl" --slurpfile gw "$WORK/gateway.jsonl" \
+      -f "$JQ_DIR/gateway-summary.jq" >"$WORK/$setup.extra.json"
+    jq -r '.pairs[] | "gateway \(.protocol) \(.rate) rps: p50 \(.p50_gateway_ms) ms, p99 \(.p99_gateway_ms) ms; mesh-lb p50 \(.p50_mesh_lb_ms) ms, p99 \(.p99_mesh_lb_ms) ms; delta p99 \(.delta_p99_ms) ms"' "$WORK/$setup.extra.json"
+    jq -n --slurpfile m "$WORK/$setup.mesh.json" --slurpfile e "$WORK/$setup.extra.json" '$m[0] + {gateway: $e[0]}' \
+      >"$WORK/$setup.mesh.json.tmp"
+    mv "$WORK/$setup.mesh.json.tmp" "$WORK/$setup.mesh.json"
+    kubectl -n "$NS" delete httproute,gateway "$GW_NAME" --ignore-not-found >/dev/null
+    if [[ $(jq -r '.within_budget' "$WORK/$setup.extra.json") != true ]]; then
+      echo "FAIL gateway: the p99 at 200 rps is over the mesh-lb p99 + $GATEWAY_P99_BUDGET_MS ms (within_budget false in the results)" >&2
+      FAILED_SETUPS+=("$setup")
+    fi
+  fi
   if [[ $setup == mesh-eject ]]; then
     eject_summary
     jq -n --slurpfile m "$WORK/$setup.mesh.json" --slurpfile e "$WORK/$setup.extra.json" '$m[0] + {eject: $e[0]}' \

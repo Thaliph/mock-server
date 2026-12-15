@@ -216,6 +216,7 @@ pub struct Shared {
     bound: Vec<SocketAddr>,
     metrics: TunnelMetrics,
     proxy: ProxyMetrics,
+    refusals: crate::exchange::Refusals,
     tls: Interception,
     discovery: Option<crate::discovery::Tap>,
     mock: Option<Mock>,
@@ -259,6 +260,10 @@ impl Shared {
         &self.proxy
     }
 
+    pub(crate) fn refusals(&self) -> &crate::exchange::Refusals {
+        &self.refusals
+    }
+
     pub(crate) fn tls(&self) -> &Interception {
         &self.tls
     }
@@ -272,6 +277,7 @@ impl Shared {
             bound,
             metrics,
             proxy: ProxyMetrics::default(),
+            refusals: Default::default(),
             tls: Interception::default(),
             discovery: None,
             mock: None,

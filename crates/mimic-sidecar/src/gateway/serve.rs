@@ -416,6 +416,7 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
         sni: None,
         proxy: gateway.state.proxy().clone(),
         aborted: abort.clone(),
+        refusals: gateway.state.refusals().clone(),
     });
     let progress = (!h2).then(|| Arc::new(Progress::default()));
     let heads_bytes = h2.then(|| Arc::new(AtomicUsize::new(0)));

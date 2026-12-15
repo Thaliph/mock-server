@@ -148,5 +148,12 @@ class JrnTimingJson(unittest.TestCase):
         self.assertEqual(out, json.dumps(doc, indent=2, sort_keys=True) + "\n")
 
 
+class Gw457E2eSteps(unittest.TestCase):
+    def test_gw_63_to_66_each_have_a_named_step(self):
+        text = (ROOT / "scripts" / "e2e-gateway.sh").read_text(encoding="utf-8")
+        for n in (63, 64, 65, 66):
+            self.assertRegex(text, rf'(?m)^log "gw_{n}: ', f"no step gw_{n} in scripts/e2e-gateway.sh")
+
+
 if __name__ == "__main__":
     unittest.main()

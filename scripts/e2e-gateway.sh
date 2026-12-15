@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The mimic Gateway on a kind cluster of its own (spec §12.47 GW-23 to GW-28, #456; the audit fixes #574, #575, #576).
+# The mimic Gateway on a kind cluster of its own (spec §12.47 GW-23 to GW-28, #456, and GW-63 to GW-66, #457; the audit fixes #574, #575, #576).
 # Usage: CLUSTER=<name> [NODE_IMAGE=kindest/node:…] [KEEP_CLUSTER=0|1] [SKIP_BUILD=0|1] [TAG=…] [IMAGE=…] [INIT_IMAGE=…]
 #        scripts/e2e-gateway.sh
 # The script creates the cluster and deletes it on exit (KEEP_CLUSTER=1: only its namespaces). Exit 2 on a usage error.
@@ -33,7 +33,7 @@ IMAGE=${IMAGE:-ghcr.io/thaliph/mimic:$TAG}
 INIT_IMAGE=${INIT_IMAGE:-ghcr.io/thaliph/mimic-init:$TAG}
 KEEP_CLUSTER=${KEEP_CLUSTER:-0}
 SKIP_BUILD=${SKIP_BUILD:-0}
-NAMESPACES=(gw-e2e gw-e2e-other gw-e2e-bound gw-e2e-client)
+NAMESPACES=(gw-e2e gw-e2e-other gw-e2e-bound gw-e2e-client gw-e2e-psa)
 
 BUILT=0
 WORK=$(mktemp -d)
@@ -294,10 +294,10 @@ gw_case "MIMIC_MAX_CONNECTIONS other" "$mc" deployment \
   "$C.env |= map(if .name == \"MIMIC_MAX_CONNECTIONS\" then .value = \"2\" else . end)"
 gw_case "MIMIC_MAX_CONNECTIONS absent" "$mc" deployment "$C.env |= map(select(.name != \"MIMIC_MAX_CONNECTIONS\"))"
 gw_case "envFrom" "envFrom must be absent" deployment "$C.envFrom = [{configMapRef: {name: \"x\"}}]"
-vol="volumes, volumeMounts and volumeDevices must be absent"
-gw_case "a hostPath volume" "$vol" deployment "$P.volumes = [{name: \"v\", hostPath: {path: \"/\"}}]"
-gw_case "a secret volume" "$vol" deployment "$P.volumes = [{name: \"v\", secret: {secretName: \"x\"}}]"
-gw_case "an emptyDir volume" "$vol" deployment "$P.volumes = [{name: \"v\", emptyDir: {}}]"
+vol="volumes must be only mimic-token projected serviceAccountToken"
+gw_case "a hostPath volume" "$vol" deployment "$P.volumes += [{name: \"v\", hostPath: {path: \"/\"}}]"
+gw_case "a secret volume" "$vol" deployment "$P.volumes += [{name: \"v\", secret: {secretName: \"x\"}}]"
+gw_case "an emptyDir volume" "$vol" deployment "$P.volumes += [{name: \"v\", emptyDir: {}}]"
 tok="automountServiceAccountToken must be false"
 gw_case "the token absent" "$tok" deployment "del($P.automountServiceAccountToken)"
 gw_case "the token true" "$tok" deployment "$P.automountServiceAccountToken = true"
@@ -616,5 +616,197 @@ absent -n gw-e2e svc/taken-mimic || gw_fail "gw_25: taken has a Service"
 absent -n gw-e2e deploy/tcp-mimic || gw_fail "gw_25: tcp has a Deployment"
 [[ $(gw_restarts) == 0 ]] || gw_fail "gw_28: gateway pods restarted"
 echo "gw_25: tcp is ListenersNotValid, gw-e2e-other/web has no mimic status, taken is Invalid and taken-mimic unchanged"
+
+# --- #457: routing (GW-63 to GW-66) ----------------------------------------------------------------------------------
+# gw_within <seconds> <command...>: the command succeeds within <seconds> (0.2 s steps, EPOCHREALTIME).
+gw_within() {
+  local end=$(( ${EPOCHREALTIME/./} + $1 * 1000000 ))
+  shift
+  until "$@"; do
+    (( ${EPOCHREALTIME/./} < end )) || return 1
+    sleep 0.2
+  done
+}
+
+# gw_all <"status error name"> <authority> <path> <n> [field:value ...]: n requests to web-mimic with that Host all get the key.
+gw_all() {
+  local want=$1 authority=$2 path=$3 n=$4 got
+  shift 4
+  got=$(gw_py 30 req web-mimic.gw-e2e 80 "$authority" "$path" "$n" "$@") || return 1
+  jq -e --arg k "$want" --argjson n "$n" '.counts == {($k): $n}' <<<"$got" >/dev/null
+}
+
+# gw_backend <ns> <name>: a Python backend (scripts/e2e/apps/gateway_backend.py), injected by its namespace, and its Service.
+gw_backend() {
+  kubectl -n "$1" create configmap gw-backend --from-file=gateway_backend.py=scripts/e2e/apps/gateway_backend.py \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: $2, namespace: $1}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: $2}}
+  template:
+    metadata: {labels: {app: $2}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: app
+          image: "$(scripts/pinned-image.sh e2e-app)"
+          command: [python3, /code/gateway_backend.py]
+          env: [{name: APP_NAME, value: $2}]
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe: {tcpSocket: {port: http}, periodSeconds: 1}
+          volumeMounts: [{name: code, mountPath: /code, readOnly: true}]
+      volumes: [{name: code, configMap: {name: gw-backend}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: $2, namespace: $1}
+spec:
+  selector: {app: $2}
+  ports: [{name: http, port: 8080, targetPort: http}]
+YAML
+}
+
+# gw_route <ns> <name> <hostname> <path or ""> <backend> [<backend ns>]: an HTTPRoute to Gateway gw-e2e/web.
+gw_route() {
+  jq -n --arg ns "$1" --arg name "$2" --arg host "$3" --arg path "$4" --arg backend "$5" --arg bns "${6:-}" '{
+    apiVersion: "gateway.networking.k8s.io/v1", kind: "HTTPRoute", metadata: {namespace: $ns, name: $name},
+    spec: {parentRefs: [{name: "web", namespace: "gw-e2e"}], hostnames: [$host],
+      rules: [{backendRefs: [{name: $backend, port: 8080} + (if $bns == "" then {} else {namespace: $bns} end)]}
+        + (if $path == "" then {} else {matches: [{path: {type: "PathPrefix", value: $path}}]} end)]}}' \
+    | kubectl apply -f - >/dev/null
+}
+
+# gw_route_cond <ns> <route> <type>: "<status> <reason>" of the gateway-controller entry of the route; "" when absent.
+gw_route_cond() {
+  kubectl -n "$1" get httproute "$2" -o json | jq -r --arg t "$3" '
+    ([.status.parents[]? | select(.controllerName == "mimic.platform.io/gateway-controller")] | first) as $p
+    | ([$p.conditions[]? | select(.type == $t)] | first) as $c
+    | if $c == null then "" else "\($c.status) \($c.reason)" end'
+}
+gw_route_is() { [[ $(gw_route_cond "$1" "$2" "$3") == "$4" ]]; }
+gw_attached() { [[ $(kubectl -n gw-e2e get gateway web -o jsonpath='{.status.listeners[0].attachedRoutes}') == "$1" ]]; }
+
+log "gw_63: the namespaces take Pod Security privileged for the injected backends; the gateway pods are checked against restricted"
+kubectl label --overwrite namespace gw-e2e gw-e2e-other mimic.platform.io/inject=enabled \
+  pod-security.kubernetes.io/enforce=privileged pod-security.kubernetes.io/warn=restricted >/dev/null
+kubectl label --overwrite namespace gw-e2e-psa pod-security.kubernetes.io/enforce=restricted >/dev/null
+for ns in gw-e2e gw-e2e-other; do
+  wait_webhook_ready "$ns" || gw_fail "gw_63: the injection webhook does not answer in $ns"
+done
+gw_backend gw-e2e alpha
+gw_backend gw-e2e beta
+gw_backend gw-e2e-other gamma
+for backend in gw-e2e/alpha gw-e2e/beta gw-e2e-other/gamma; do
+  kubectl -n "${backend%/*}" rollout status "deploy/${backend#*/}" --timeout=120s >/dev/null || gw_fail "gw_63: $backend is not available"
+  [[ $(kubectl -n "${backend%/*}" get pod -l "app=${backend#*/}" -o jsonpath='{.items[0].metadata.annotations.mimic\.platform\.io/injected}') != "" ]] \
+    || gw_fail "gw_63: $backend is not injected"
+done
+
+log "gw_63: the Gateway web and two routes"
+gw_apply_gateway gw-e2e web '{"name": "http", "port": 80, "protocol": "HTTP"}'
+wait_for 60 web_programmed || gw_fail "gw_63: web is not Accepted and Programmed"
+wait_for 60 two_pods || gw_fail "gw_63: web-mimic has not 2 running pods"
+gw_route gw-e2e alpha alpha.gw.test "" alpha
+gw_route gw-e2e beta beta.gw.test /b beta
+gw_within 60 gw_all "200 - alpha" alpha.gw.test / 5 || gw_fail "gw_63: alpha.gw.test does not reach alpha"
+gw_within 60 gw_all "200 - beta" beta.gw.test /b 5 || gw_fail "gw_63: beta.gw.test/b does not reach beta"
+gw_all "404 no-route -" none.gw.test / 3 || gw_fail "gw_63: none.gw.test does not get 404 no-route"
+for r in alpha beta; do
+  gw_within 30 gw_route_is gw-e2e "$r" Accepted "True Accepted" || gw_fail "gw_63: route $r is not Accepted True"
+  gw_within 30 gw_route_is gw-e2e "$r" ResolvedRefs "True ResolvedRefs" || gw_fail "gw_63: route $r is not ResolvedRefs True"
+done
+gw_within 30 gw_attached 2 || gw_fail "gw_63: attachedRoutes is not 2"
+
+log "gw_63: each gateway pod has only the audience-bound token volume and is admitted by restricted"
+pods=$(kubectl -n gw-e2e get pods -l mimic.platform.io/gateway=web -o json)
+jq -e '[.items[]] | length == 2 and all(.spec.automountServiceAccountToken == false
+  and ([.spec.volumes[].name] == ["mimic-token"])
+  and (.spec.volumes[0].projected.sources == [{"serviceAccountToken": {"audience": "mimic.platform.io", "expirationSeconds": 3600, "path": "token"}}])
+  and (.spec.containers[0].volumeMounts == [{"mountPath": "/var/run/secrets/mimic.platform.io", "name": "mimic-token", "readOnly": true}]))' \
+  <<<"$pods" >/dev/null || gw_fail "gw_63: a gateway pod has a volume or a mount other than the read-only mimic-token"
+for pod in $(jq -r '.items[].metadata.name' <<<"$pods"); do
+  jq --arg n "psa-$pod" --arg pod "$pod" '.items[] | select(.metadata.name == $pod) | {apiVersion: "v1", kind: "Pod",
+    metadata: {name: $n, namespace: "gw-e2e-psa", labels: .metadata.labels}, spec: .spec}' <<<"$pods" \
+    | kubectl create --dry-run=server -f - >/dev/null 2>"$WORK/psa.err" \
+    || gw_fail "gw_63: Pod Security restricted refuses the gateway pod: $(tail -c 300 "$WORK/psa.err")"
+done
+[[ $(gw_restarts) == 0 ]] || gw_fail "gw_63: gateway pods restarted"
+echo "gw_63: alpha.gw.test, beta.gw.test/b and none.gw.test route as specified; both routes Accepted and ResolvedRefs; attachedRoutes 2; the pods hold only the read-only token volume and pass restricted"
+
+# --- GW-64: a route change -------------------------------------------------------------------------------------------
+log "gw_64: a changed route reaches beta within 5 s, a deleted route gets 404 no-route within 5 s"
+kubectl -n gw-e2e patch httproute alpha --type=json -p '[{"op": "replace", "path": "/spec/rules/0/backendRefs/0/name", "value": "beta"}]' >/dev/null
+gw_within 5 gw_all "200 - beta" alpha.gw.test / 20 || gw_fail "gw_64: 20 requests to alpha.gw.test do not all reach beta within 5 s"
+kubectl -n gw-e2e delete httproute alpha >/dev/null
+gw_deleted() { gw_all "404 no-route -" alpha.gw.test / 1 && gw_attached 1; }
+gw_within 5 gw_deleted || gw_fail "gw_64: alpha.gw.test is not 404 no-route with attachedRoutes 1 within 5 s"
+echo "gw_64: the route change and the route delete took effect within 5 s"
+
+# --- GW-65: consent and the strip ------------------------------------------------------------------------------------
+log "gw_65: a route of another namespace is refused by from: Same, accepted by from: All"
+gw_route gw-e2e-other other other.gw.test "" gamma
+gw_within 30 gw_route_is gw-e2e-other other Accepted "False NotAllowedByListeners" || gw_fail "gw_65: the route of gw-e2e-other is not NotAllowedByListeners"
+gw_all "404 no-route -" other.gw.test / 3 || gw_fail "gw_65: other.gw.test does not get 404 no-route"
+kubectl -n gw-e2e patch gateway web --type=json \
+  -p '[{"op": "add", "path": "/spec/listeners/0/allowedRoutes", "value": {"namespaces": {"from": "All"}}}]' >/dev/null
+gw_within 5 gw_all "200 - gamma" other.gw.test / 3 || gw_fail "gw_65: other.gw.test does not reach gamma within 5 s of from: All"
+
+log "gw_65: a backend of another namespace needs a ReferenceGrant"
+gw_route gw-e2e xns xns.gw.test "" gamma gw-e2e-other
+gw_within 30 gw_route_is gw-e2e xns ResolvedRefs "False RefNotPermitted" || gw_fail "gw_65: route xns is not ResolvedRefs False RefNotPermitted"
+gw_within 10 gw_all "500 invalid-backend -" xns.gw.test / 3 || gw_fail "gw_65: xns.gw.test does not get 500 invalid-backend"
+kubectl apply -f - >/dev/null <<'YAML'
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata: {name: from-gw-e2e, namespace: gw-e2e-other}
+spec:
+  from: [{group: gateway.networking.k8s.io, kind: HTTPRoute, namespace: gw-e2e}]
+  to: [{group: "", kind: Service}]
+YAML
+gw_within 5 gw_all "200 - gamma" xns.gw.test / 3 || gw_fail "gw_65: xns.gw.test does not reach gamma within 5 s of the ReferenceGrant"
+gw_within 30 gw_route_is gw-e2e xns ResolvedRefs "True ResolvedRefs" || gw_fail "gw_65: route xns is not ResolvedRefs True with the grant"
+
+log "gw_65: the gateway strips x-mimic-error and mimic-load-run"
+gw_route gw-e2e alpha alpha.gw.test "" alpha
+gw_within 30 gw_all "200 - alpha" alpha.gw.test / 3 || gw_fail "gw_65: alpha.gw.test does not reach alpha again"
+got=$(gw_py 30 req web-mimic.gw-e2e 80 alpha.gw.test / 3 "x-mimic-error: overloaded" "mimic-load-run: t") || gw_fail "gw_65: the strip request failed"
+jq -e '.counts == {"200 - alpha": 3} and (.fields | length > 0 and (index("x-mimic-error") | not) and (index("mimic-load-run") | not))' \
+  <<<"$got" >/dev/null || gw_fail "gw_65: the request with x-mimic-error and mimic-load-run got $got"
+[[ $(gw_restarts) == 0 ]] || gw_fail "gw_65: gateway pods restarted"
+echo "gw_65: NotAllowedByListeners then from: All, RefNotPermitted then the grant, and the strip of the two fields"
+
+# --- GW-66: the policy additions of #457 -----------------------------------------------------------------------------
+log "gw_66: the golden objects with the #457 additions are admitted"
+# web-mimic exists, so an UPDATE as the controller (server-side apply) carries the golden to the policy.
+out=$(kubectl --as="$CTL" apply --server-side --field-manager=mimic-gateway --force-conflicts --dry-run=server \
+  -f "$WORK/deployment.json" 2>&1) || gw_fail "gw_66: the golden deployment with the #457 additions was refused: $out"
+tok_src="$P.volumes[0].projected.sources[0].serviceAccountToken"
+vols="volumes must be only mimic-token projected serviceAccountToken"
+mnt="volumeMounts readOnly at /var/run/secrets/mimic.platform.io"
+envs="env names must be exactly"
+log "gw_66: each case is refused, naming its field"
+gw_case "a second projected source" "$vols" deployment \
+  "$P.volumes[0].projected.sources += [{downwardAPI: {items: [{path: \"n\", fieldRef: {fieldPath: \"metadata.name\"}}]}}]"
+gw_case "a secret projection" "$vols" deployment "$P.volumes[0].projected.sources = [{secret: {name: \"x\"}}]"
+gw_case "a configMap projection" "$vols" deployment "$P.volumes[0].projected.sources = [{configMap: {name: \"x\"}}]"
+gw_case "the audience api" "$vols" deployment "$tok_src.audience = \"api\""
+gw_case "expirationSeconds 7200" "$vols" deployment "$tok_src.expirationSeconds = 7200"
+gw_case "the mount without readOnly" "$mnt" deployment "del($C.volumeMounts[0].readOnly)"
+gw_case "the mount at /tmp" "$mnt" deployment "$C.volumeMounts[0].mountPath = \"/tmp\""
+gw_case "the mount with a subPath" "$mnt" deployment "$C.volumeMounts[0].subPath = \"token\""
+gw_case "MIMIC_CONTROLLER_URL of another host" "MIMIC_CONTROLLER_URL" deployment \
+  "$C.env |= map(if .name == \"MIMIC_CONTROLLER_URL\" then .value = \"https://example.com:8444\" else . end)"
+gw_case "MIMIC_CONTROLLER_CA from valueFrom" "env must hold literal values" deployment \
+  "$C.env |= map(if .name == \"MIMIC_CONTROLLER_CA\" then {name, valueFrom: {fieldRef: {fieldPath: \"metadata.name\"}}} else . end)"
+gw_case "MIMIC_CONTROLLER_CA not a certificate" "MIMIC_CONTROLLER_CA" deployment \
+  "$C.env |= map(if .name == \"MIMIC_CONTROLLER_CA\" then .value = \"not a certificate\" else . end)"
+gw_case "MIMIC_GATEWAY_NAME other than the label" "MIMIC_GATEWAY_NAME" deployment \
+  "$C.env |= map(if .name == \"MIMIC_GATEWAY_NAME\" then .value = \"other\" else . end)"
+gw_case "MIMIC_MESH_STALE_AFTER" "$envs" deployment "$C.env += [{name: \"MIMIC_MESH_STALE_AFTER\", value: \"1s\"}]"
+echo "gw_66: the golden objects are admitted and each #457 case is refused naming its field (the chart check is scripts/check-chart.sh)"
 
 echo "e2e-gateway passed"
