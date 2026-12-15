@@ -169,6 +169,16 @@ fn has_ambiguous_path(path: &str) -> bool {
 }
 
 fn is_dot_segment(seg: &[u8]) -> bool {
+    // A backend that removes path parameters (`;…`, or `%3b…` once decoded) reads `..;x` as `..`.
+    let end = (0..seg.len())
+        .find(|&i| {
+            seg[i] == b';'
+                || seg[i..]
+                    .get(..3)
+                    .is_some_and(|w| w.eq_ignore_ascii_case(b"%3b"))
+        })
+        .unwrap_or(seg.len());
+    let seg = &seg[..end];
     let mut i = 0;
     let mut dots = 0u8;
     while i < seg.len() {
