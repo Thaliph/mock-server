@@ -5,6 +5,7 @@
 //! refusal itself or takes the socket over.
 
 use std::io;
+use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -67,7 +68,6 @@ pub(crate) struct Gate<S = Stream> {
     /// Bytes `hyper` may take, and how many of them it took.
     ready: Vec<u8>,
     taken: usize,
-    scratch: Box<[u8; READ_SIZE]>,
     verdict: Verdict,
     progress: Arc<Progress>,
     stopped: bool,
@@ -103,7 +103,6 @@ impl<S> Gate<S> {
             upgrades: Box::new(upgrades),
             ready: Vec::new(),
             taken: 0,
-            scratch: Box::new([0; READ_SIZE]),
             verdict: verdict.clone(),
             progress,
             stopped: false,
@@ -130,7 +129,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for Gate<S> {
                 buf.put_slice(&this.ready[this.taken..this.taken + n]);
                 this.taken += n;
                 if this.taken == this.ready.len() {
-                    this.ready.clear();
+                    // Freed, not cleared: a held connection keeps no drained buffer.
+                    this.ready = Vec::new();
                     this.taken = 0;
                     if let Some(in_head) = &this.in_head {
                         let _ = in_head.send_if_modified(|b| {
@@ -153,7 +153,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for Gate<S> {
                     Poll::Pending
                 };
             }
-            let mut read = ReadBuf::new(&mut this.scratch[..]);
+            // On the stack, not in the gate: a connection holds no read buffer of its own
+            // between reads (the memory budget, §7.10).
+            let mut scratch = [MaybeUninit::<u8>::uninit(); READ_SIZE];
+            let mut read = ReadBuf::uninit(&mut scratch);
             match Pin::new(&mut this.stream).poll_read(cx, &mut read) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),

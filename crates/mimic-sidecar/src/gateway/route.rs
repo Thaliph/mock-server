@@ -51,7 +51,10 @@ pub(crate) async fn handle(
         res.body_mut().on_drop = Some(guard);
         return Ok(res);
     }
-    let mut res = route_inner(
+    // Boxed: the routing state (with the mesh client's) lives on the heap only while this
+    // request is being routed, so a stream task or hyper's HTTP/1 in-flight slot, which hold
+    // this future from the accept on, stay small (the memory budget, §7.10).
+    let mut res = Box::pin(route_inner(
         &gateway,
         &conn_idle,
         dst.port(),
@@ -60,7 +63,7 @@ pub(crate) async fn handle(
         dst,
         tracker,
         &mut guard,
-    )
+    ))
     .await?;
     res.body_mut().on_drop = Some(guard);
     Ok(res)
