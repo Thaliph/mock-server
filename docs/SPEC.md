@@ -647,7 +647,8 @@ Accepted limits of the proxy:
      invalid-request`, `content-length: 0` and `connection: close`, once the answers to the
      earlier requests of the connection were written, and the connection closes; nothing of it
      reaches a pod, where the byte relay would have forwarded it. The refusal writes an access
-     line (`result: unframed`, `status` 400) and is counted (`mimic_mesh_requests_total`,
+     line (`result: unframed`, `status` 400, from #762 `reason: invalid-request`, within the
+     limit of §9 "Refusal lines") and is counted (`mimic_mesh_requests_total`,
      `status_class="4xx"`, `reason="invalid-request"`). A head the reader accepts and `hyper`
      still rejects gets `hyper`'s own bare `400`. A request with `Content-Length` and
      `Transfer-Encoding: chunked` is forwarded `chunked` with its `Content-Length` dropped, and
@@ -5000,6 +5001,9 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
     and the mesh fields of §7.9, and `direction: gateway`. `dst` is the listener address that
     the client reached (`ip:port`). The line also has `listener` (the selected listener's
     name, absent when none was selected). The line has no field for the client address.
+    From #762, the answers `no-route`, `invalid-request` (`400` and `431`) and `unsupported`
+    are refusals. Their access lines have `reason` and follow the limit of §9 "Refusal lines".
+    A routed request always writes its access line (GW-61).
   - **Metrics.** `mimic_http_requests_total`, `mimic_http_request_duration_seconds`,
     `mimic_proxy_active_connections` and `mimic_accept_errors_total` count with
     `direction="gateway"`. The `authority` label of `direction="gateway"` is the hostname of
@@ -5315,6 +5319,24 @@ random numbers it hands to the draw.
 - **Logs**: JSON lines on stdout, one object per event, with at least `timestamp`, `level`,
   `target` and `message`. Access logs (one line per exchange, `target` = `access`) and
   component logs. Level from `MIMIC_LOG` (`tracing` filter syntax, default `info`).
+- **Refusal lines (#762).** A refusal is an answer of the sidecar or of the gateway with the
+  reason `no-route`, `invalid-request` (`400` or `431`) or `unsupported`. The request alone
+  causes it, so a client can send refusals at any rate. The process limits the access lines of
+  refusals for each pair of `direction` and `reason`:
+  1. The first refusal of a pair starts a window of one second. The next refusal of the pair
+     after the end of the window starts a new window.
+  2. In a window, the first 10 refusals write their access line. The other refusals of the
+     window write no access line.
+  3. If a window has refusals without an access line, the next refusal of the pair first
+     writes one WARN `refusal log limit reached`. This line has `direction`, `reason` and
+     `suppressed`, the count of refusals of the window without an access line.
+
+  The limit changes no answer and no metric: `mimic_http_requests_total` and
+  `mimic_mesh_requests_total` count every refusal. The access line of a refusal has `reason`.
+  Other access lines have no limit. The windows use the monotonic clock of the process, and
+  each sidecar or gateway instance keeps its own windows (at most 9 pairs). The limit is a
+  constant. 10 lines show the paths of a faulty client. A flood writes at most 11 lines per
+  second per pair. The WARN line holds no host, path or field value.
 - **Metrics**: OpenMetrics text format (Prometheus-compatible) on the admin port at `/metrics`. Every component exposes
   `mimic_build_info{component,version} 1` and `mimic_log_lines_dropped_total` (§4.1), and from
   #385 the `process_*` metrics below. `component` is the name of the process. From M6 (#456),
@@ -7235,6 +7257,12 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   digest is refused by the new policy (`error`) until it is replaced.
 - (M6, #456) **The gateway names itself.** Its no-match answer carries `x-mimic-error: no-route`
   to any client, as in the mesh, so an outside client learns that the edge is mimic.
+- (M6, #762) **A refusal flood hides the refusal lines of other clients.** The limit of §9
+  "Refusal lines" counts all clients of a pair of `direction` and `reason` together. During a
+  flood, the refusals of other clients of that pair in the same second can have no access line.
+  The metrics still count every refusal. The WARN line of the last window of a pair comes only
+  with the next refusal of that pair. The `rejected` lines of HTTP/2 (one per connection) and
+  the lines of admission refusals (§4.1) have no limit from #762.
 - (M6, #457) **`from: All` shares the host names.** With `allowedRoutes.namespaces.from: All`,
   any namespace can attach a route to the listener. Such a route can take a more specific
   hostname, or a longer path, under the host of another namespace's route. The oldest route
@@ -7471,7 +7499,7 @@ names contain the criterion ID (`fnd_02_…`).
 | M3 | Gateway API prerequisite and HTTPRoute (GAMMA) ingestion in the controller (#447, design `docs/design/mimic-mesh.md` §4.2, §5); route matching, header modifiers and weighted backends in the sidecar (#448); timeouts #449, mirrors #450 | (added 2026-11-14) |
 | M4 | Outlier detection and circuit breaker (#451), fault injection (#452), passthrough connections in mode `mock` through the mesh (#549) (design `docs/design/mimic-mesh.md` §3.2, §6, §9, §12) | (added 2026-11-15) |
 | M5 | Admission contract in the inbound sidecar, concurrency and rps (#453, design `docs/design/mimic-mesh.md` §9); signalling and dashboards #454, autoscaling #455 | (added 2026-11-18) |
-| M6 | North-south gateway: GatewayClass `mimic` and the Gateway reconciler (#456, design `docs/design/mimic-mesh.md` §5, §15); HTTP listeners data plane #457 (§12.48), HTTPS listeners #458 | (added 2026-11-24) |
+| M6 | North-south gateway: GatewayClass `mimic` and the Gateway reconciler (#456, design `docs/design/mimic-mesh.md` §5, §15); HTTP listeners data plane #457 (§12.48), refusal lines #762 (§12.49), HTTPS listeners #458 | (added 2026-11-24) |
 | TSM | Normative outbound traffic state table (§3.1) and its pure function (#605) | (added 2026-12-01) |
 | THM | Threat model and data inventory, `docs/security/THREAT_MODEL.md`, and its check (#613) | (added 2026-12-02) |
 | MWC | `MimicWorkload` condition `ModeApplied`: the mode that the user asks for, compared with the mode that the ready pods follow (#606) | (added 2026-12-02) |
@@ -9273,7 +9301,8 @@ Thus a mocked request gets `599`.
 
 Design: `docs/design/mimic-mesh.md` §5, §15. Spec text: §2 (components, prerequisites), §7.10,
 §9, §10.2, §10.3, §11, §11.1 (M6). Levels as in §12.2, plus **D** (review). GW-01 to GW-39 are
-#456; the HTTP data plane (#457) takes GW-40 to GW-69, HTTPS listeners (#458) GW-70 and after.
+#456; the HTTP data plane (#457) takes GW-40 to GW-69, the refusal lines (#762) GW-70 to GW-74,
+HTTPS listeners (#458) GW-80 and after.
 Out of scope: route attachment, the gateway view and request routing (#457); HTTPS, certificates
 and `ProtocolConflict` (#458); GRPCRoute, TLSRoute, ListenerSets, `spec.addresses`,
 `spec.infrastructure` propagation and HPA on gateways (§11.1). In the **I** tests of the
@@ -9423,6 +9452,32 @@ and harness as in §12.48. GW-76 and GW-77 are #765. GW-58 and GW-59 stay as the
 |---|---|
 | GW-76 | **I** (gateway, the share of one connection). The configuration has `MIMIC_MAX_CONNECTIONS=64`. The route goes to a fake backend that reads each request head and keeps its answer until the test releases it. One HTTP/2 connection sends 12 `GET` streams. <ul><li>Within 1 s, the backend has 8 requests. 2 s later, it still has exactly 8.</li><li>A `GET` on a second HTTP/2 connection gets its answer within 1 s.</li><li>The test releases one answer. Within 1 s, the backend gets a ninth request of the first connection.</li><li>The test releases all answers. Each of the 12 streams gets `200`.</li></ul> |
 | GW-77 | **I** (gateway, slow uploads, the scenario of #765). The configuration has `MIMIC_MAX_CONNECTIONS=64` and `MIMIC_GATEWAY_STREAM_IDLE_TIMEOUT=3s`. The route goes to a fake backend that reads the request body and answers when the body ends. Two HTTP/2 connections each send 32 `POST` streams. Each stream sends one body byte every second and does not end its body. <ul><li>For 6 s, a third connection sends one `GET` every second, on HTTP/1 and on HTTP/2 in turn. Each `GET` gets its answer within 1 s.</li><li>The backend gets at most 16 of the slow requests.</li><li>Within 4 s of its start, each of the 48 streams over the share ends with a `CANCEL` reset. Its access line has `result: timeout` and `timeout: idle`.</li><li>Then the client stops the body bytes. Within 4 s, each of the other 16 streams ends with a `CANCEL` reset. Its access line has `result: timeout` and `timeout: idle`.</li></ul> |
+
+### 12.49 M6 — Refusal lines of the gateway and the mesh (#762)
+
+Spec text: §4.1 (limit 1 of mesh-routed HTTP/1), §7.10 "Access lines", §9 "Refusal lines",
+§11.1 (M6, #762). Levels as in §12.2. The **I** tests of the gateway use the harness of §12.48.
+The **I** tests of the mesh use the outbound mesh rigs of MSH-66 and of the mesh route tests. A test that sends many
+refusals checks sums, never one exact line count. The time that a debug build takes must not
+change the result.
+
+**Decisions recorded on #762** (taken with the recommended option while the maintainer is away):
+1. The limit applies to the reasons that the request alone causes: `no-route`,
+   `invalid-request` and `unsupported`. Other answers of the sidecar keep one access line each.
+2. The limit applies in the mesh sidecar too, because the same code writes these lines.
+3. The key is the pair of `direction` and `reason`. An inbound flood does not hide the outbound
+   refusals of the app.
+4. The limit is 10 lines per second per pair, a constant. It has no `MIMIC_*` variable.
+5. The WARN line comes with the next refusal of the pair. No timer writes it.
+6. #762 takes GW-70 to GW-74. HTTPS listeners (#458) start at GW-80.
+
+| ID | Criterion |
+|---|---|
+| GW-70 | **U** (`mimic-core` `log_limit`, the clock passed in). For one pair, a refusal at 0 ms and 24 more before 900 ms: the first 10 give "write", the other 15 give "skip". A refusal at 1000 ms gives "warn with `suppressed` 15, then write". A refusal at 1500 ms gives "write" and no warn. After a window without a skip, a refusal at 2600 ms gives "write" and no warn. The pairs (`outbound`, `no-route`), (`inbound`, `no-route`) and (`gateway`, `invalid-request`) each have their own window. A time before the start of the window counts in that window and does not panic. Property (`proptest`): for any list of pairs and times, each window gives at most 10 "write". For each pair, the "write" results, the `suppressed` values and the skips that no warn reported yet add up to the refusals. |
+| GW-71 | **I** (gateway, a `no-route` flood on HTTP/2). The view has the route `x.example.com` to a fake backend. One HTTP/2 connection with prior knowledge sends 500 requests to the host `nothing.invalid`, at most 32 at a time. Each request has a path with a token-shaped segment and a canary field value. `E` is the time in seconds from the first request to the last answer. 1.1 s after the last answer, the client sends one more request to `nothing.invalid`. <ul><li>Each of the 501 requests gets `404` with `x-mimic-error: no-route`.</li><li>The first 10 requests each write one access line with `direction: gateway` and `reason: no-route`.</li><li>The access lines with `reason: no-route` are at most `10 × (⌈E⌉ + 1) + 1`.</li><li>At least one WARN `refusal log limit reached` has `direction: gateway`, `reason: no-route` and `suppressed` above 0. It is not an access line (`target` is not `access`).</li><li>The `no-route` access lines plus the `suppressed` values are 501. The growth of `mimic_http_requests_total{direction="gateway",status_class="4xx"}` is also 501.</li><li>10 requests to `x.example.com`, sent during the flood, each write one access line with `status` 200.</li><li>No log line holds the canary field value or the token-shaped segment (the access line redacts it).</li></ul> |
+| GW-72 | **I** (gateway, HTTP/1 refusals). Each request is raw bytes on its own connection: 30 heads with `obs-fold`, 30 complete heads of 65 KiB, 30 requests with `Transfer-Encoding: gzip, chunked` and 30 requests with `Upgrade: websocket`. 1.1 s after the last answer, the client sends one more of each kind. <ul><li>Each request gets its answer of GW-19 or GW-56 (`400`, `431`, `400`, `501`), and its connection closes.</li><li>The access line of a `400` or `431` answer has `reason: invalid-request`. The access line of a `501` answer has `reason: unsupported`.</li><li>The `invalid-request` access lines plus the `suppressed` values of the WARN lines with `reason: invalid-request` are 93. The growth of `mimic_http_requests_total{direction="gateway",status_class="4xx"}` is also 93.</li><li>The same sum for `unsupported` is 31. The growth of `status_class="5xx"` is also 31.</li><li>Each WARN line has `direction: gateway`.</li></ul> |
+| GW-73 | **I** (mesh sidecar, the same limit). The app sends 40 heads with `obs-fold`, each on its own connection, and 40 requests on one keep-alive connection to a Service whose route matches nothing. 1.1 s after the last answer, the app sends one more of each kind. <ul><li>Each head gets `400` `invalid-request` and each request gets `404` `no-route`, as before #762.</li><li>The refused heads write access lines with `result: unframed` and `reason: invalid-request`.</li><li>For each of the two reasons, the access lines plus the `suppressed` values of its WARN lines are 41. The growth of `mimic_mesh_requests_total` with that `reason` is also 41.</li><li>Each WARN line has `direction: outbound`.</li><li>The existing mesh tests that send 10 refusals of one pair or fewer keep their exact line counts.</li></ul> |
+| GW-74 | **U** (property, `proptest`, next to `mimic-sidecar` `mesh::gate`). A scripted stream gives an input in reads of random sizes, with `Pending` between some reads. A driver polls the `Gate` with read buffers of random sizes, from 1 byte to 16 KiB. When the `Gate` answers `Pending` after a stop, the driver calls `Progress::finish` once for each head that passed. The input is a mix of valid HTTP/1 heads with bodies, refused heads and random bytes. The `upgrades` flag is random. Two properties apply. <ul><li>(1) For a stream whose heads are all within `HEAD_LIMIT`: the bytes that the `Gate` gives are exactly the bytes that one `Reader::feed` call on the whole input passes. No byte is lost or given twice.</li><li>(1) The verdict (the `Stop`) and the held bytes are the verdict and the held bytes of that one call. The held bytes are cut at the bytes that the `Gate` read when it stopped.</li><li>(2) For a first head over `HEAD_LIMIT`: for each read pattern, the `Gate` gives `Refused` with `HeadTooLarge`, and it gives no byte of that head. The refusal carries no parsed request. Reason for the two properties: one `Reader::feed` call on a whole input that is too large can answer `BadStartLine`, but the sidecar reads only through the `Gate`, in reads of at most 16 KiB.</li><li>After a stop, the `Gate` gives end of file only when every head that passed is finished. Before that it answers `Pending`.</li><li>After the read that gives the stop, the `Gate` does not read the stream again.</li><li>Without a stop, the `Gate` gives end of file after the last byte of the stream.</li><li>After end of file or a stop, `in_head` is `false`.</li><li>There is no panic.</li></ul> The test runs in `cargo test` with the default number of cases. |
 
 ## 13. Test strategy
 

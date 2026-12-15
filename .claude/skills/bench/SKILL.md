@@ -31,6 +31,7 @@ description: Run, rerun or extend mimic's load benchmarks on a local kind cluste
 SETUPS="plain none discovery" scripts/bench.sh                  # the M0 baseline
 SETUPS=mesh-mirror RATES=200 scripts/bench.sh                   # RTE-94 mirror cost
 SETUPS="mesh-eject mesh-breaker" RATES=200 scripts/bench.sh      # CBR-34
+SETUPS="mesh-lb gateway" scripts/bench.sh                       # GW-67 gateway hop vs sidecar hop
 BENCH_OUT_DIR=<scratchpad>/bench SETUPS=mesh-lb scripts/bench.sh   # rerun
 ```
 

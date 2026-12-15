@@ -16,6 +16,7 @@ use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Unit;
 
 use super::config::GatewayConfig;
+use crate::exchange::Refusals;
 use crate::listener::{Direction, DirectionLabel, TunnelMetrics};
 use crate::mesh::{MeshEnv, ResultLabel, Router, lock};
 use crate::red::{DEFAULT_MAX_AUTHORITIES, ProxyMetrics};
@@ -41,6 +42,7 @@ struct Inner {
     stale_after: Duration,
     env: MeshEnv,
     proxy: ProxyMetrics,
+    refusals: Refusals,
     active_fam: Family<DirectionLabel, Gauge>,
     errors_fam: Family<DirectionLabel, Counter>,
     active_gauge: Gauge,
@@ -74,6 +76,7 @@ impl GatewayState {
             stale_after: config.stale_after,
             env,
             proxy: ProxyMetrics::new(DEFAULT_MAX_AUTHORITIES),
+            refusals: Refusals::default(),
             active_fam,
             errors_fam,
             active_gauge,
@@ -130,6 +133,10 @@ impl GatewayState {
 
     pub(crate) fn proxy(&self) -> &ProxyMetrics {
         &self.0.proxy
+    }
+
+    pub(crate) fn refusals(&self) -> &Refusals {
+        &self.0.refusals
     }
 
     pub(crate) fn active_gauge(&self) -> Gauge {
