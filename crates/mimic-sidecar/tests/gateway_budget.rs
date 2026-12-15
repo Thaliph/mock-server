@@ -8,27 +8,49 @@
 //! in the pod; elsewhere (a CI runner without a user manager) the RSS bounds alone apply.
 
 mod common;
+#[path = "common/mesh_api.rs"]
+mod mesh_api;
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::net::TcpStream;
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use common::capture_logs;
 use common::gateway_rig::{
     BIN, closed, connect, free_port, local, server_connections, server_holds, server_is_stalled,
     server_queues_by_peer, server_socket_queues, server_stalled,
 };
 use common::h2_frames::{self, DATA, END_HEADERS, END_STREAM, HEADERS};
+use http_body_util::{BodyExt, Full};
+use hyper::service::service_fn;
+use hyper::{Request, Response};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use mesh_api::mesh_api_live;
+use mimic_core::gateway::view::{GatewayRouteView, GatewayView, ListenerView};
+use mimic_core::mesh::policy::defaults;
+use mimic_core::mesh::route::{
+    BackendView, FiltersView, MatchView, MirrorView, PathView, RuleView,
+};
+use mimic_core::mesh::view::{FORMAT, ServiceView};
 use mimic_runtime::testing::{Process, wait_status};
+use serde_json::json;
 use socket2::{Domain, SockRef, Socket, Type};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 /// `gateway.maxConnections`, the cap of the generated pod.
 const CAP: usize = 512;
 /// `limits.memory` of the default `gateway.resources`.
 const LIMIT: u64 = 256 << 20;
-/// The budget of §7.10: per held connection (process + kernel socket buffers), and base.
+/// Hard ceiling from GW-59 (512 * 384 KiB + 48 MiB).
+const HARD_LIMIT: u64 = 240 << 20;
+/// The budget of §7.10: per held connection (process + kernel socket buffers), and base (#457).
 const PER_CONNECTION: u64 = 384 << 10;
-const BASE: u64 = 32 << 20;
+const BASE: u64 = 48 << 20;
 
 /// What each held connection has sent.
 #[derive(Debug, Clone, Copy)]
@@ -211,7 +233,9 @@ impl PumpState {
 /// `WriteGated`-paused) and both kernel queues (`tx_queue > 0 && rx_queue > 0`) are non-empty.
 fn open_stalled(port: u16, held: Held) -> Vec<TcpStream> {
     let mut states: Vec<PumpState> = (0..CAP).map(|_| PumpState::new(port, held)).collect();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    // Each 404 runs PR 3's edge checks, Tracker, metrics and access line: CI stalls in ~20 s, a
+    // 2-CPU machine needs ~50 s.
+    let deadline = Instant::now() + Duration::from_secs(90);
     while Instant::now() < deadline {
         let queues = matches!(held, Held::H2Stalled).then(|| server_queues_by_peer(port));
         let mut wrote_any = false;
@@ -460,4 +484,369 @@ fn gw_19_the_cap_of_held_connections_fits_the_memory_budget() {
             "{held:?}: {per} B per held connection"
         );
     }
+}
+
+fn non_special_local_ip() -> Option<IpAddr> {
+    let addrs = nix::ifaddrs::getifaddrs().ok()?;
+    let mut v6 = None;
+    for ifa in addrs {
+        let Some(sa) = ifa.address else {
+            continue;
+        };
+        let ip = if let Some(s4) = sa.as_sockaddr_in() {
+            IpAddr::V4(s4.ip())
+        } else if let Some(s6) = sa.as_sockaddr_in6() {
+            IpAddr::V6(s6.ip())
+        } else {
+            continue;
+        };
+        let special = match ip {
+            IpAddr::V4(a) => {
+                a.is_unspecified()
+                    || a.is_loopback()
+                    || a.is_link_local()
+                    || a.is_broadcast()
+                    || a.is_multicast()
+            }
+            IpAddr::V6(a) => {
+                a.is_unspecified()
+                    || a.is_loopback()
+                    || a.is_unicast_link_local()
+                    || a.is_multicast()
+            }
+        };
+        if !special {
+            if ip.is_ipv4() {
+                return Some(ip);
+            }
+            v6.get_or_insert(ip);
+        }
+    }
+    v6
+}
+
+/// Literal HPACK header block of ~14.5 KiB (`4 * 14.5 KiB = 58 KiB <= 64 KiB`, `< 16 KiB` HPACK list size).
+fn h2_head_15k(content_length: Option<&str>) -> Vec<u8> {
+    let mut block = Vec::with_capacity(16 * 1024);
+    for (n, v) in [
+        (":method", "POST"),
+        (":scheme", "http"),
+        (":authority", "app.example"),
+        (":path", "/route"),
+    ] {
+        block.push(0x00);
+        block.push(n.len() as u8);
+        block.extend_from_slice(n.as_bytes());
+        block.push(v.len() as u8);
+        block.extend_from_slice(v.as_bytes());
+    }
+    if let Some(len) = content_length {
+        block.push(0x00);
+        block.push("content-length".len() as u8);
+        block.extend_from_slice(b"content-length");
+        block.push(len.len() as u8);
+        block.extend_from_slice(len.as_bytes());
+    }
+    let val = [b'h'; 900];
+    for i in 0..15 {
+        let name = format!("x-pad-{i:02}");
+        block.push(0x00);
+        block.push(name.len() as u8);
+        block.extend_from_slice(name.as_bytes());
+        // Value length 900 encoded as HPACK integer (prefix 7): 0x7f, then 900 - 127 = 773 -> 0x85, 0x06.
+        block.push(0x7f);
+        block.push(0x85);
+        block.push(0x06);
+        block.extend_from_slice(&val);
+    }
+    block
+}
+
+#[test]
+fn gw_59_routing_reserve_stays_within_256mi_cgroup() {
+    let _logs = capture_logs();
+    let Some(host_ip) = non_special_local_ip() else {
+        eprintln!("gw_59 skipped: no non-special local IP on host");
+        return;
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let backend_seen = Arc::new(AtomicUsize::new(0));
+    let mirror_seen = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Notify::new());
+
+    let port = free_port();
+    let (api_addr, api_ca, _api_tx) = rt.block_on(async {
+        let spawn_non_answering = |counter: Arc<AtomicUsize>, release: Arc<Notify>| async move {
+            let listener = TcpListener::bind(SocketAddr::new(host_ip, 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((tcp, _)) = listener.accept().await {
+                    let (counter, release) = (counter.clone(), release.clone());
+                    tokio::spawn(async move {
+                        let service = service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let (counter, release) = (counter.clone(), release.clone());
+                            async move {
+                                let _ = req.into_body().collect().await;
+                                counter.fetch_add(1, Ordering::SeqCst);
+                                release.notified().await;
+                                Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::new())))
+                            }
+                        });
+                        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                            .max_concurrent_streams(1024)
+                            .max_header_list_size(64 * 1024)
+                            .serve_connection(TokioIo::new(tcp), service)
+                            .await;
+                    });
+                }
+            });
+            addr
+        };
+
+        let app_addr = spawn_non_answering(backend_seen.clone(), release.clone()).await;
+        let mir_addr = spawn_non_answering(mirror_seen.clone(), release.clone()).await;
+
+        let mut services: BTreeMap<String, ServiceView> = BTreeMap::new();
+        let make_svc = |ep: SocketAddr| -> ServiceView {
+            serde_json::from_value(json!({
+                "endpoints": { ep.port().to_string(): [{"ip": ep.ip(), "port": ep.port(), "ready": true}] },
+                "generations": {},
+                "ips": [],
+                "policy": defaults(),
+                "ports": { ep.port().to_string(): { "name": "http", "targetPort": ep.port() } }
+            }))
+            .unwrap()
+        };
+        services.insert("default/app".into(), make_svc(app_addr));
+        services.insert("default/mirror".into(), make_svc(mir_addr));
+
+        let mut listeners = BTreeMap::new();
+        listeners.insert(
+            port,
+            vec![ListenerView {
+                hostname: "*".into(),
+                name: "http".into(),
+                routes: vec![GatewayRouteView {
+                    hostnames: vec!["app.example".into()],
+                    name: "default/app".into(),
+                    rules: vec![RuleView {
+                        name: None,
+                        matches: vec![MatchView {
+                            path: Some(PathView {
+                                kind: "PathPrefix".into(),
+                                value: "/".into(),
+                            }),
+                            ..MatchView::default()
+                        }],
+                        filters: Some(FiltersView {
+                            mirrors: vec![MirrorView {
+                                before_modifier: false,
+                                denominator: 1,
+                                label: String::new(),
+                                numerator: 1,
+                                port: mir_addr.port(),
+                                service: "default/mirror".into(),
+                            }],
+                            request_headers: None,
+                            response_headers: None,
+                        }),
+                        timeouts: None,
+                        backends: vec![BackendView {
+                            invalid: None,
+                            service: Some("default/app".into()),
+                            port: Some(app_addr.port()),
+                            weight: 1,
+                        }],
+                    }],
+                }],
+            }],
+        );
+        let view = GatewayView::from_json(
+            &json!({
+                "format": FORMAT,
+                "gateway": "default/budget-gw",
+                "generations": {},
+                "listeners": listeners,
+                "services": services,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (api, tx) = mesh_api_live((view.to_json(), "\"1-gw59\"".into()), Duration::from_secs(30)).await;
+        (api.addr, api.ca_pem, tx)
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let token_path = dir.path().join("token");
+    std::fs::write(&token_path, "budget-token").unwrap();
+    let controller_url = format!("https://{api_addr}");
+    let port_str = port.to_string();
+    let token_str = token_path.to_str().unwrap().to_string();
+    let manager = user_manager_env();
+
+    let mut env: Vec<(&str, &str)> = vec![
+        ("MIMIC_ADMIN_ADDR", "127.0.0.1:0"),
+        ("MIMIC_ROLE", "gateway"),
+        ("MIMIC_GATEWAY_PORTS", port_str.as_str()),
+        ("MIMIC_MAX_CONNECTIONS", "512"),
+        ("MIMIC_GATEWAY_HEADER_TIMEOUT", "60s"),
+        ("MIMIC_GATEWAY_IDLE_TIMEOUT", "60s"),
+        ("MIMIC_GATEWAY_STREAM_IDLE_TIMEOUT", "60s"),
+        ("MIMIC_CONTROLLER_URL", controller_url.as_str()),
+        ("MIMIC_CONTROLLER_CA", api_ca.as_str()),
+        ("MIMIC_TLS_TOKEN_FILE", token_str.as_str()),
+        ("MIMIC_GATEWAY_NAME", "budget-gw"),
+    ];
+    let (mut gateway, scoped) = match scope_args() {
+        Some(scope) => {
+            env.extend(manager.iter().map(|(k, v)| (*k, v.as_str())));
+            let mut args: Vec<&str> = scope.iter().map(String::as_str).collect();
+            args.push(BIN);
+            (Process::spawn_args("systemd-run", &args, &env), true)
+        }
+        None => (Process::spawn(BIN, &env), false),
+    };
+    let admin = gateway.admin_addr();
+    wait_status(admin, "/readyz", 200, Duration::from_secs(10));
+
+    let (base_rss, _) = rss(gateway.pid());
+    let base_cg = scoped.then(|| cgroup_mem(gateway.pid()));
+    assert!(
+        base_rss <= BASE,
+        "gw_59 base RSS {} KiB > 48 MiB",
+        base_rss >> 10
+    );
+
+    // Open 512 H2 connections first to measure the connection share before routing streams.
+    let mut conns: Vec<TcpStream> = Vec::with_capacity(CAP);
+    for _ in 0..CAP {
+        let mut c = connect(port);
+        c.write_all(&h2_frames::client_start()).unwrap();
+        conns.push(c);
+    }
+    server_holds(port, CAP, Duration::from_secs(20));
+    let mut extra = connect(port);
+    assert!(
+        closed(&mut extra),
+        "gw_59: 513th connection was not closed at accept"
+    );
+
+    std::thread::sleep(Duration::from_millis(200));
+    let (conn_rss, _) = rss(gateway.pid());
+    let conn_cg = scoped.then(|| cgroup_mem(gateway.pid()));
+
+    // Send 4 concurrent streams (~14.5 KiB head each = 58 KiB/conn <= 64 KiB) + 64,000-byte body
+    // strictly within the 65,535-byte H2 initial stream/conn window (`H2_WINDOW`).
+    let sized_head = h2_head_15k(Some("64000"));
+    let head = h2_head_15k(None);
+    let body = vec![b'b'; 16_000];
+    let mut template = Vec::with_capacity(head.len() * 4 + 65_000 + 128);
+    template.extend(h2_frames::frame(HEADERS, END_HEADERS, 1, &sized_head));
+    for _ in 0..4 {
+        template.extend(h2_frames::frame(DATA, 0, 1, &body));
+    }
+    template.extend(h2_frames::frame(DATA, END_STREAM, 1, &[]));
+    for id in [3u32, 5, 7] {
+        template.extend(h2_frames::frame(
+            HEADERS,
+            END_HEADERS | END_STREAM,
+            id,
+            &head,
+        ));
+    }
+    for c in &mut conns {
+        c.set_nonblocking(true).unwrap();
+        let mut off = 0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut sink = [0u8; 4096];
+        while off < template.len() && Instant::now() < deadline {
+            let _ = io::Read::read(c, &mut sink);
+            match c.write(&template[off..]) {
+                Ok(0) => break,
+                Ok(n) => off += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = io::Read::read(c, &mut sink);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while backend_seen.load(Ordering::SeqCst) < CAP && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        backend_seen.load(Ordering::SeqCst),
+        CAP,
+        "gw_59 expected 512 in-flight routed requests at backend"
+    );
+    assert_eq!(server_connections(port), CAP, "gw_59 connections dropped");
+
+    let (now_rss, peak_rss) = rss(gateway.pid());
+    let now_cg = scoped.then(|| cgroup_mem(gateway.pid()));
+    if let (Some(base_c), Some(conn_c), Some(now_c)) = (base_cg, conn_cg, now_cg) {
+        let routing_delta = now_c.current.saturating_sub(conn_c.current);
+        let per_conn_total = now_c.current.saturating_sub(BASE) / CAP as u64;
+        println!(
+            "gw_59 budget (scoped: true): cg_base={} MiB, cg_conn={} MiB, cg_now={} MiB, \
+             cg_peak={} MiB, cg_anon={} MiB, rss={} MiB, peak_rss={} MiB, \
+             routing_delta={} KiB, per_conn_over_48m={} KiB, mirrors={}",
+            base_c.current >> 20,
+            conn_c.current >> 20,
+            now_c.current >> 20,
+            now_c.peak >> 20,
+            now_c.anon >> 20,
+            now_rss >> 20,
+            peak_rss >> 20,
+            routing_delta >> 10,
+            per_conn_total >> 10,
+            mirror_seen.load(Ordering::SeqCst),
+        );
+        assert!(
+            now_c.current < HARD_LIMIT && now_c.peak < HARD_LIMIT,
+            "gw_59 cgroup memory now={} MiB peak={} MiB >= 240 MiB",
+            now_c.current >> 20,
+            now_c.peak >> 20
+        );
+        assert!(
+            now_c.current < LIMIT / 4 * 3,
+            "gw_59 cgroup memory now={} MiB >= 192 MiB target",
+            now_c.current >> 20
+        );
+        assert!(
+            per_conn_total <= PER_CONNECTION,
+            "gw_59 per-connection over 48 MiB base {} KiB > 384 KiB",
+            per_conn_total >> 10
+        );
+    } else {
+        let routing_delta = now_rss.saturating_sub(conn_rss);
+        let per_conn_total = now_rss.saturating_sub(BASE) / CAP as u64;
+        println!(
+            "gw_59 budget (scoped: false): base_rss={} MiB, conn_rss={} MiB, now_rss={} MiB, \
+             peak_rss={} MiB, routing_delta={} KiB, per_conn_over_48m={} KiB, mirrors={}",
+            base_rss >> 20,
+            conn_rss >> 20,
+            now_rss >> 20,
+            peak_rss >> 20,
+            routing_delta >> 10,
+            per_conn_total >> 10,
+            mirror_seen.load(Ordering::SeqCst),
+        );
+        assert!(peak_rss < HARD_LIMIT);
+        assert!(per_conn_total <= PER_CONNECTION);
+    }
+
+    release.notify_waiters();
+    drop(conns);
+    drop(gateway);
+    drop(rt);
 }

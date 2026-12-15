@@ -40,11 +40,22 @@ pub struct Reader {
     heads: usize,
     /// The bytes of the head being read, or after a stop everything from its start on.
     held: Vec<u8>,
+    /// Refuse `ConflictingLength` (`CL` + `TE`) at the reader rather than handing it to `hyper`.
+    strict_edge: bool,
 }
 
 impl Reader {
     pub fn new() -> Reader {
         Reader::default()
+    }
+
+    /// Strict edge reader for the gateway role (`GW-56`): refuses `ConflictingLength` (`CL` +
+    /// `TE`) rather than passing it to `hyper`.
+    pub fn edge() -> Reader {
+        Reader {
+            strict_edge: true,
+            ..Reader::default()
+        }
     }
 
     /// Reads `data` from the client. The bytes `hyper` may take are appended to `pass`; once a
@@ -128,7 +139,9 @@ impl Reader {
             match event {
                 Event::Request(h) => request = Some(h),
                 Event::RequestEnd { .. } => ended = true,
-                Event::Unframed(u) if u.reason == Reason::ConflictingLength => {
+                Event::Unframed(u)
+                    if u.reason == Reason::ConflictingLength && !self.strict_edge =>
+                {
                     // Forwarded `chunked` by `hyper`: the framing cannot be followed here.
                     pass.extend_from_slice(head);
                     self.heads += 1;
@@ -149,6 +162,11 @@ impl Reader {
                 reason: Reason::BadStartLine,
                 request: None,
             });
+        }
+        if self.strict_edge
+            && let Some(reason) = strict_edge_refuse(head)
+        {
+            return Some(Stop::Refused { reason, request });
         }
         if leaves(head) {
             if upgrades {
@@ -240,4 +258,43 @@ pub fn leaves(head: &[u8]) -> bool {
             .position(|&b| b == b':')
             .is_some_and(|colon| line[..colon].trim_ascii().eq_ignore_ascii_case(b"upgrade"))
     })
+}
+
+/// Extra edge refusals before `hyper` normalises or rejects HTTP/1 heads (`GW-56`):
+/// duplicate `Content-Length` (even identical), duplicate `Host`, or `#` / `\` in target.
+fn strict_edge_refuse(head: &[u8]) -> Option<Reason> {
+    let mut lines = head.split(|&b| b == b'\n');
+    let raw_start = lines.next().unwrap_or_default();
+    let start_line = raw_start.strip_suffix(b"\r").unwrap_or(raw_start);
+    if let Some(target) = start_line.split(|&b| b == b' ').nth(1) {
+        let pre_query = target
+            .iter()
+            .position(|&b| b == b'?')
+            .map_or(target, |i| &target[..i]);
+        if pre_query.contains(&b'#') || pre_query.contains(&b'\\') {
+            return Some(Reason::BadStartLine);
+        }
+    }
+    let (mut cl, mut host) = (0usize, 0usize);
+    for line in lines {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        if let Some(colon) = line.iter().position(|&b| b == b':') {
+            let name = &line[..colon];
+            if name.eq_ignore_ascii_case(b"content-length") {
+                cl += 1;
+                if cl > 1 {
+                    return Some(Reason::BadContentLength);
+                }
+            } else if name.eq_ignore_ascii_case(b"host") {
+                host += 1;
+                if host > 1 {
+                    return Some(Reason::BadHeaderLine);
+                }
+            }
+        }
+    }
+    None
 }

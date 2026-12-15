@@ -87,6 +87,55 @@ pub fn gzip(text: &str) -> Vec<u8> {
 
 /// A fake API that follows `script`, then answers `fallback` for ever.
 pub async fn mesh_api(script: Vec<Reply>, fallback: Reply) -> MeshApi {
+    let script: Arc<Mutex<VecDeque<Reply>>> = Arc::new(Mutex::new(script.into()));
+    spawn_tls_api(move |_| {
+        let reply = script
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(fallback.clone());
+        Box::pin(async move { reply })
+    })
+    .await
+}
+
+/// A fake API holding a current `(view_json, etag)` pushed through a watch channel; a request
+/// whose `If-None-Match` already matches waits until the next view is sent or `timeout` elapses
+/// (`304`).
+pub async fn mesh_api_live(
+    initial: (String, String),
+    watch_timeout: Duration,
+) -> (MeshApi, tokio::sync::watch::Sender<(String, String)>) {
+    let (tx, rx) = tokio::sync::watch::channel(initial);
+    let api = spawn_tls_api(move |if_none_match| {
+        let mut rx = rx.clone();
+        Box::pin(async move {
+            let (body, etag) = rx.borrow_and_update().clone();
+            if if_none_match.as_deref() != Some(etag.as_str()) {
+                return Reply::View(body, Box::leak(etag.into_boxed_str()));
+            }
+            if tokio::time::timeout(watch_timeout, rx.changed())
+                .await
+                .is_ok()
+            {
+                let (body, etag) = rx.borrow().clone();
+                Reply::View(body, Box::leak(etag.into_boxed_str()))
+            } else {
+                Reply::NotModified
+            }
+        })
+    })
+    .await;
+    (api, tx)
+}
+
+async fn spawn_tls_api<F>(handler: F) -> MeshApi
+where
+    F: Fn(Option<String>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Reply> + Send>>
+        + Send
+        + Sync
+        + 'static,
+{
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
@@ -115,7 +164,7 @@ pub async fn mesh_api(script: Vec<Reply>, fallback: Reply) -> MeshApi {
     let acceptor = TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let script: Arc<Mutex<VecDeque<Reply>>> = Arc::new(Mutex::new(script.into()));
+    let handler = Arc::new(handler);
     let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
     let seen_in = seen.clone();
     tokio::spawn(async move {
@@ -123,20 +172,17 @@ pub async fn mesh_api(script: Vec<Reply>, fallback: Reply) -> MeshApi {
             let Ok((tcp, _)) = listener.accept().await else {
                 return;
             };
-            let (acceptor, script, seen, fallback) = (
-                acceptor.clone(),
-                script.clone(),
-                seen_in.clone(),
-                fallback.clone(),
-            );
+            let (acceptor, handler, seen) = (acceptor.clone(), handler.clone(), seen_in.clone());
             tokio::spawn(async move {
                 let Ok(tls) = acceptor.accept(tcp).await else {
                     return;
                 };
                 let service = service_fn(move |req: Request<Incoming>| {
-                    let (script, seen, fallback) = (script.clone(), seen.clone(), fallback.clone());
+                    let (handler, seen) = (handler.clone(), seen.clone());
                     async move {
-                        if !req.uri().path().ends_with("/mesh") {
+                        if !req.uri().path().ends_with("/mesh")
+                            && !req.uri().path().ends_with("/view")
+                        {
                             let body = Full::new(Bytes::new());
                             return Ok(Response::builder().status(404).body(body).unwrap());
                         }
@@ -146,14 +192,15 @@ pub async fn mesh_api(script: Vec<Reply>, fallback: Reply) -> MeshApi {
                                 .and_then(|v| v.to_str().ok())
                                 .map(str::to_string)
                         };
+                        let inm = header("if-none-match");
                         seen.lock().unwrap().push(Seen {
                             at: Instant::now(),
                             target: req.uri().to_string(),
                             authorization: header("authorization").unwrap_or_default(),
-                            if_none_match: header("if-none-match"),
+                            if_none_match: inm.clone(),
                             accept_encoding: header("accept-encoding"),
                         });
-                        let reply = script.lock().unwrap().pop_front().unwrap_or(fallback);
+                        let reply = handler(inm).await;
                         let response = Response::builder();
                         let (response, body) = match reply {
                             Reply::Reset => return Err("reset"),

@@ -5,6 +5,7 @@
 //! refusal itself or takes the socket over.
 
 use std::io;
+use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -12,6 +13,7 @@ use std::task::{Context, Poll, Waker};
 
 use mimic_core::mesh::head::{Reader, Stop};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::watch;
 
 use crate::transport::Stream;
 
@@ -58,39 +60,27 @@ impl Progress {
     }
 }
 
-pub(crate) struct Gate {
-    stream: Stream,
+pub(crate) struct Gate<S = Stream> {
+    stream: S,
     reader: Reader,
     /// Whether an `Upgrade` or `CONNECT` head leaves `hyper` now (not while the mock answers).
     upgrades: Box<dyn Fn() -> bool + Send>,
     /// Bytes `hyper` may take, and how many of them it took.
     ready: Vec<u8>,
     taken: usize,
-    scratch: Box<[u8; READ_SIZE]>,
     verdict: Verdict,
     progress: Arc<Progress>,
     stopped: bool,
+    in_head: Option<watch::Sender<bool>>,
 }
 
-impl Gate {
+impl Gate<Stream> {
     pub(crate) fn new(
         stream: Stream,
         upgrades: impl Fn() -> bool + Send + 'static,
         progress: Arc<Progress>,
-    ) -> (Gate, Verdict) {
-        let verdict = Verdict::default();
-        let gate = Gate {
-            stream,
-            reader: Reader::new(),
-            upgrades: Box::new(upgrades),
-            ready: Vec::new(),
-            taken: 0,
-            scratch: Box::new([0; READ_SIZE]),
-            verdict: verdict.clone(),
-            progress,
-            stopped: false,
-        };
-        (gate, verdict)
+    ) -> (Gate<Stream>, Verdict) {
+        Gate::new_with(stream, Reader::new(), upgrades, progress, None)
     }
 
     pub(crate) fn into_stream(self) -> Stream {
@@ -98,7 +88,35 @@ impl Gate {
     }
 }
 
-impl AsyncRead for Gate {
+impl<S> Gate<S> {
+    pub(crate) fn new_with(
+        stream: S,
+        reader: Reader,
+        upgrades: impl Fn() -> bool + Send + 'static,
+        progress: Arc<Progress>,
+        in_head: Option<watch::Sender<bool>>,
+    ) -> (Gate<S>, Verdict) {
+        let verdict = Verdict::default();
+        let gate = Gate {
+            stream,
+            reader,
+            upgrades: Box::new(upgrades),
+            ready: Vec::new(),
+            taken: 0,
+            verdict: verdict.clone(),
+            progress,
+            stopped: false,
+            in_head,
+        };
+        (gate, verdict)
+    }
+
+    pub(crate) fn into_inner(self) -> S {
+        self.stream
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Gate<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -111,19 +129,34 @@ impl AsyncRead for Gate {
                 buf.put_slice(&this.ready[this.taken..this.taken + n]);
                 this.taken += n;
                 if this.taken == this.ready.len() {
-                    this.ready.clear();
+                    // Freed, not cleared: a held connection keeps no drained buffer.
+                    this.ready = Vec::new();
                     this.taken = 0;
+                    if let Some(in_head) = &this.in_head {
+                        let _ = in_head.send_if_modified(|b| {
+                            let next = this.reader.pending() > 0;
+                            let changed = *b != next;
+                            *b = next;
+                            changed
+                        });
+                    }
                 }
                 return Poll::Ready(Ok(()));
             }
             if this.stopped {
+                if let Some(in_head) = &this.in_head {
+                    let _ = in_head.send_if_modified(|b| std::mem::replace(b, false));
+                }
                 return if this.progress.idle(cx.waker()) {
                     Poll::Ready(Ok(()))
                 } else {
                     Poll::Pending
                 };
             }
-            let mut read = ReadBuf::new(&mut this.scratch[..]);
+            // On the stack, not in the gate: a connection holds no read buffer of its own
+            // between reads (the memory budget, §7.10).
+            let mut scratch = [MaybeUninit::<u8>::uninit(); READ_SIZE];
+            let mut read = ReadBuf::uninit(&mut scratch);
             match Pin::new(&mut this.stream).poll_read(cx, &mut read) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -131,6 +164,9 @@ impl AsyncRead for Gate {
             }
             let data = read.filled();
             if data.is_empty() {
+                if let Some(in_head) = &this.in_head {
+                    let _ = in_head.send_if_modified(|b| std::mem::replace(b, false));
+                }
                 return Poll::Ready(Ok(()));
             }
             let upgrades = (this.upgrades)();
@@ -138,6 +174,14 @@ impl AsyncRead for Gate {
             this.progress
                 .passed
                 .store(this.reader.heads(), Ordering::Release);
+            if let Some(in_head) = &this.in_head {
+                let next = this.reader.pending() > 0 || this.taken < this.ready.len();
+                let _ = in_head.send_if_modified(|b| {
+                    let changed = *b != next;
+                    *b = next;
+                    changed
+                });
+            }
             if let Some(stop) = stop {
                 let held = this.reader.held().to_vec();
                 *this.verdict.lock().unwrap_or_else(PoisonError::into_inner) = Some((stop, held));
@@ -147,7 +191,7 @@ impl AsyncRead for Gate {
     }
 }
 
-impl AsyncWrite for Gate {
+impl<S: AsyncWrite + Unpin> AsyncWrite for Gate<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,

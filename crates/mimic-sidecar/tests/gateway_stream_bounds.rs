@@ -1,0 +1,708 @@
+//! GW-58 (stream idle timeout, in-flight cap, H2 64 KiB heads cap) and GW-60 (drain delay):
+//! gateway request-level bounds and graceful drain (spec §7.10).
+
+mod common;
+#[path = "common/mesh_api.rs"]
+mod mesh_api;
+
+use std::collections::BTreeMap;
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use common::capture_logs;
+use common::gateway_rig::free_port;
+use futures::StreamExt;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::Frame;
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use mesh_api::mesh_api_live;
+use mimic_core::gateway::view::{GatewayRouteView, GatewayView, ListenerView};
+use mimic_core::mesh::policy::{Policy, defaults};
+use mimic_core::mesh::route::{BackendView, MatchView, PathView, RuleView};
+use mimic_core::mesh::view::{FORMAT, ServiceView};
+use mimic_runtime::admin;
+use mimic_runtime::metrics::Metrics;
+use mimic_runtime::testing::{Process, wait_status};
+use mimic_sidecar::gateway::config::{GatewayConfig, GatewayController};
+use mimic_sidecar::gateway::follow::GatewayFollower;
+use mimic_sidecar::gateway::serve::Gateway;
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
+use tower::ServiceExt;
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+const BIN: &str = env!("CARGO_BIN_EXE_mimic-sidecar");
+
+fn vip(last: u8) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 244, 3, last)), 80)
+}
+
+fn svc_view(pods: Vec<SocketAddr>, policy: Option<Policy>) -> ServiceView {
+    let eps: Vec<_> = pods
+        .into_iter()
+        .map(|a| json!({"ip": a.ip(), "port": a.port(), "ready": true}))
+        .collect();
+    serde_json::from_value(json!({
+        "endpoints": { "80": eps },
+        "generations": {},
+        "ips": [],
+        "policy": policy.unwrap_or_else(defaults),
+        "ports": { "80": { "name": "http", "targetPort": 80 } }
+    }))
+    .unwrap()
+}
+
+fn gw_view(
+    port: u16,
+    listeners: Vec<ListenerView>,
+    services: BTreeMap<String, ServiceView>,
+) -> GatewayView {
+    let mut map = BTreeMap::new();
+    map.insert(port, listeners);
+    let value = json!({
+        "format": FORMAT,
+        "gateway": "default/bounds-gw",
+        "generations": {},
+        "listeners": map,
+        "services": services,
+    });
+    GatewayView::from_json(&value.to_string()).expect("gateway view")
+}
+
+struct Rig {
+    addr: SocketAddr,
+    gw: Arc<Gateway>,
+    _dir: tempfile::TempDir,
+    _api_tx: tokio::sync::watch::Sender<(String, String)>,
+}
+
+impl Rig {
+    async fn start(
+        port: u16,
+        view: GatewayView,
+        redirect: BTreeMap<SocketAddr, SocketAddr>,
+        tune: impl FnOnce(&mut GatewayConfig),
+    ) -> Rig {
+        let json_view = view.to_json();
+        let (api, api_tx) = mesh_api_live((json_view, "\"1-bounds\"".into()), TIMEOUT).await;
+        let dir = tempfile::tempdir().unwrap();
+        let auth_file = dir.path().join("auth-cred");
+        std::fs::write(&auth_file, "gw-test-cred").unwrap();
+        let mut config = GatewayConfig {
+            ports: vec![port],
+            controller: Some(GatewayController {
+                url: format!("https://{}", api.addr),
+                ca: api.ca_pem.clone(),
+                token_file: auth_file,
+                gateway_name: "bounds-gw".into(),
+            }),
+            avoid_failed_for: Duration::from_millis(20),
+            refusal_delay: Duration::from_millis(5),
+            seed: Some(7),
+            redirect,
+            ..GatewayConfig::default()
+        };
+        tune(&mut config);
+        let gw = Gateway::new(config.clone());
+        let follower = GatewayFollower::new(&config, gw.state().clone())
+            .unwrap()
+            .unwrap();
+        let listeners = gw.bind(false).expect("bind gateway");
+        let addr = listeners[0].1;
+        gw.spawn(listeners);
+        let mut metrics = Metrics::new("gateway", "test");
+        gw.state().register(&mut metrics);
+        let router = admin::router(Arc::new(metrics), gw.readiness());
+        tokio::spawn(follower.run(std::future::pending()));
+        tokio::spawn(gw.state().clone().run_age(std::future::pending()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let req = axum::http::Request::get("/readyz")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let status = router.clone().oneshot(req).await.unwrap().status().as_u16();
+            if status == 200 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "gateway never became ready");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Rig {
+            addr,
+            gw,
+            _dir: dir,
+            _api_tx: api_tx,
+        }
+    }
+
+    async fn shutdown(self) {
+        self.gw.shutdown();
+        self.gw.drain(Duration::from_secs(2)).await;
+    }
+}
+
+#[tokio::test]
+async fn gw_58_stream_idle_timeout_covers_wait_for_head_slow_post_and_stalled_download_and_allows_trickle()
+ {
+    let _logs = capture_logs();
+    let slow_post_failed = Arc::new(AtomicUsize::new(0));
+    let slow_post_failed_in = slow_post_failed.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pod_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let slow_post_failed = slow_post_failed_in.clone();
+            tokio::spawn(async move {
+                let mut prefix = Vec::with_capacity(mimic_core::proxy::H2_PREFACE.len());
+                let mut buf = [0u8; 24];
+                let h2 = loop {
+                    let Ok(n) = tcp
+                        .read(&mut buf[..mimic_core::proxy::H2_PREFACE.len() - prefix.len()])
+                        .await
+                    else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    prefix.extend_from_slice(&buf[..n]);
+                    if !mimic_core::proxy::H2_PREFACE.starts_with(&prefix) {
+                        break false;
+                    }
+                    if prefix.len() == mimic_core::proxy::H2_PREFACE.len() {
+                        break true;
+                    }
+                };
+                let stream = mimic_sidecar::transport::Stream::plain_with_prefix(tcp, prefix);
+                let service = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let slow_post_failed = slow_post_failed.clone();
+                    async move {
+                        let path = req.uri().path().to_string();
+                        if path == "/slow-head" {
+                            let _ = req.into_body().collect().await;
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            return Ok::<_, hyper::Error>(Response::new(
+                                Full::new(Bytes::from_static(b"late"))
+                                    .map_err(|never| match never {})
+                                    .boxed_unsync(),
+                            ));
+                        }
+                        if path == "/slow-post" {
+                            if req.into_body().collect().await.is_err() {
+                                slow_post_failed.fetch_add(1, Ordering::SeqCst);
+                            }
+                            return Ok(Response::new(
+                                Full::new(Bytes::from_static(b"ok"))
+                                    .map_err(|never| match never {})
+                                    .boxed_unsync(),
+                            ));
+                        }
+                        if path == "/stalled-download" {
+                            let _ = req.into_body().collect().await;
+                            let big = vec![b'z'; 256 * 1024];
+                            let s = futures::stream::repeat_with(move || {
+                                Ok::<_, hyper::Error>(Frame::data(Bytes::from(big.clone())))
+                            })
+                            .take(40);
+                            let mut resp = Response::new(StreamBody::new(s).boxed_unsync());
+                            resp.headers_mut().insert(
+                                hyper::header::CONTENT_LENGTH,
+                                (10 * 1024 * 1024).to_string().parse().unwrap(),
+                            );
+                            return Ok(resp);
+                        }
+                        if path == "/trickle" {
+                            let _ = req.into_body().collect().await;
+                            let s = futures::stream::unfold(0u8, |i| async move {
+                                if i >= 8 {
+                                    return None;
+                                }
+                                tokio::time::sleep(Duration::from_millis(60)).await;
+                                Some((
+                                    Ok::<_, hyper::Error>(Frame::data(Bytes::from_static(b"a"))),
+                                    i + 1,
+                                ))
+                            });
+                            let mut resp = Response::new(StreamBody::new(s).boxed_unsync());
+                            resp.headers_mut()
+                                .insert(hyper::header::CONTENT_LENGTH, "8".parse().unwrap());
+                            return Ok(resp);
+                        }
+                        Ok(Response::new(
+                            Full::new(Bytes::from_static(b"ok"))
+                                .map_err(|never| match never {})
+                                .boxed_unsync(),
+                        ))
+                    }
+                });
+                if h2 {
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .auto_date_header(false)
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                } else {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .auto_date_header(false)
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                }
+            });
+        }
+    });
+
+    let pod_vip = vip(10);
+    let mut redirect = BTreeMap::new();
+    redirect.insert(pod_vip, pod_addr);
+    let mut no_retry = defaults();
+    no_retry.retries = 0;
+
+    let mut services = BTreeMap::new();
+    services.insert(
+        "default/app".to_string(),
+        svc_view(vec![pod_vip], Some(no_retry)),
+    );
+    let port = free_port();
+    let view = gw_view(
+        port,
+        vec![ListenerView {
+            hostname: "*".to_string(),
+            name: "http".to_string(),
+            routes: vec![GatewayRouteView {
+                hostnames: vec!["app.example".to_string()],
+                name: "default/app".to_string(),
+                rules: vec![RuleView {
+                    name: None,
+                    matches: vec![MatchView {
+                        path: Some(PathView {
+                            kind: "PathPrefix".to_string(),
+                            value: "/".to_string(),
+                        }),
+                        ..MatchView::default()
+                    }],
+                    filters: None,
+                    timeouts: None,
+                    backends: vec![BackendView {
+                        invalid: None,
+                        service: Some("default/app".to_string()),
+                        port: Some(80),
+                        weight: 1,
+                    }],
+                }],
+            }],
+        }],
+        services,
+    );
+
+    let rig = Rig::start(port, view, redirect, |c| {
+        c.stream_idle_timeout = Duration::from_millis(200);
+        c.header_timeout = Duration::from_secs(5);
+        c.idle_timeout = Duration::from_secs(5);
+    })
+    .await;
+
+    // 1a. Slow response head on H1 -> connection closes within ~200-700ms.
+    let start = Instant::now();
+    let mut h1 = TcpStream::connect(rig.addr).await.unwrap();
+    h1.write_all(b"GET /slow-head HTTP/1.1\r\nHost: app.example\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    let n = tokio::time::timeout(Duration::from_secs(2), h1.read_to_end(&mut buf))
+        .await
+        .expect("slow-head h1 close")
+        .unwrap();
+    assert_eq!(n, 0, "slow-head H1 should close with empty read");
+    assert!(start.elapsed() < Duration::from_millis(750));
+
+    // 1b. Slow response head on H2 -> RST_STREAM(CANCEL) within ~200-700ms.
+    let start = Instant::now();
+    let tcp = TcpStream::connect(rig.addr).await.unwrap();
+    let (mut h2_client, conn) = h2::client::handshake(tcp).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method("GET")
+        .uri("http://app.example/slow-head")
+        .body(())
+        .unwrap();
+    let (resp_fut, _) = h2_client.send_request(req, true).unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(2), resp_fut)
+        .await
+        .expect("slow-head h2 timeout")
+        .expect_err("slow-head h2 expected stream reset");
+    assert_eq!(err.reason(), Some(h2::Reason::CANCEL), "expected CANCEL");
+    assert!(start.elapsed() < Duration::from_millis(750));
+
+    // 2. Slow POST upload (sends 10/100 bytes, stalls) -> client closed + backend sees body error.
+    let start = Instant::now();
+    let mut post = TcpStream::connect(rig.addr).await.unwrap();
+    post.write_all(
+        b"POST /slow-post HTTP/1.1\r\nHost: app.example\r\nContent-Length: 100\r\n\r\n0123456789",
+    )
+    .await
+    .unwrap();
+    let mut buf = Vec::new();
+    let n = tokio::time::timeout(Duration::from_secs(2), post.read_to_end(&mut buf))
+        .await
+        .expect("slow-post close timeout")
+        .unwrap();
+    assert_eq!(n, 0);
+    assert!(start.elapsed() < Duration::from_millis(750));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        slow_post_failed.load(Ordering::SeqCst) >= 1,
+        "backend did not see POST failure"
+    );
+
+    // 3. Stalled download: backend streams 10 MiB, client stops reading -> closed within ~200-750ms.
+    let start = Instant::now();
+    let mut dl = TcpStream::connect(rig.addr).await.unwrap();
+    dl.write_all(b"GET /stalled-download HTTP/1.1\r\nHost: app.example\r\n\r\n")
+        .await
+        .unwrap();
+    // Read just enough for the response head, then stop reading!
+    let mut hdr = [0u8; 256];
+    let _ = dl.read(&mut hdr).await.unwrap();
+    // Wait past idle timeout, then verify connection was closed by the gateway.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let mut sink = [0u8; 8192];
+        match tokio::time::timeout(Duration::from_millis(200), dl.read(&mut sink)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(_)) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "stalled download kept sending after timeout"
+                );
+            }
+            Ok(Err(_)) => break,
+            Err(_) => panic!("stalled download did not close within bound"),
+        }
+    }
+    assert!(start.elapsed() < Duration::from_secs(1));
+
+    // 4. Trickle response (8 bytes over 480ms, > 200ms idle timeout) -> succeeds 200!
+    let tcp = TcpStream::connect(rig.addr).await.unwrap();
+    let (mut h2_client, conn) = h2::client::handshake(tcp).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method("GET")
+        .uri("http://app.example/trickle")
+        .body(())
+        .unwrap();
+    let (resp_fut, _) = h2_client.send_request(req, true).unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(3), resp_fut)
+        .await
+        .expect("trickle head")
+        .expect("trickle resp");
+    assert_eq!(resp.status(), 200);
+    let mut body_stream = resp.into_body();
+    let mut body = Vec::new();
+    while let Some(chunk) = body_stream.data().await {
+        let c = chunk.expect("trickle chunk");
+        let _ = body_stream.flow_control().release_capacity(c.len());
+        body.extend_from_slice(&c);
+    }
+    assert_eq!(body, b"aaaaaaaa");
+
+    // Step 11 will also assert the full access line with result: timeout, timeout: idle.
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn gw_58_in_flight_cap_queues_fifth_h2_stream_and_64kib_heads_cap_returns_431() {
+    let _logs = capture_logs();
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let reached_four = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+
+    let (active_in, peak_in, reached_in, release_in) = (
+        active.clone(),
+        peak.clone(),
+        reached_four.clone(),
+        release.clone(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pod_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let (active, peak, reached_four, release) = (
+                active_in.clone(),
+                peak_in.clone(),
+                reached_in.clone(),
+                release_in.clone(),
+            );
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let (active, peak, reached_four, release) = (
+                        active.clone(),
+                        peak.clone(),
+                        reached_four.clone(),
+                        release.clone(),
+                    );
+                    async move {
+                        let _ = req.into_body().collect().await;
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        if now == 4 {
+                            reached_four.notify_waiters();
+                        }
+                        release.notified().await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+                    }
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .max_header_list_size(64 * 1024)
+                    .serve_connection(TokioIo::new(tcp), service)
+                    .await;
+            });
+        }
+    });
+
+    let pod_vip = vip(20);
+    let mut redirect = BTreeMap::new();
+    redirect.insert(pod_vip, pod_addr);
+    let mut no_retry = defaults();
+    no_retry.retries = 0;
+
+    let mut services = BTreeMap::new();
+    services.insert(
+        "default/app".to_string(),
+        svc_view(vec![pod_vip], Some(no_retry)),
+    );
+    let port = free_port();
+    let view = gw_view(
+        port,
+        vec![ListenerView {
+            hostname: "*".to_string(),
+            name: "http".to_string(),
+            routes: vec![GatewayRouteView {
+                hostnames: vec!["app.example".to_string()],
+                name: "default/app".to_string(),
+                rules: vec![RuleView {
+                    name: None,
+                    matches: vec![MatchView {
+                        path: Some(PathView {
+                            kind: "PathPrefix".to_string(),
+                            value: "/".to_string(),
+                        }),
+                        ..MatchView::default()
+                    }],
+                    filters: None,
+                    timeouts: None,
+                    backends: vec![BackendView {
+                        invalid: None,
+                        service: Some("default/app".to_string()),
+                        port: Some(80),
+                        weight: 1,
+                    }],
+                }],
+            }],
+        }],
+        services,
+    );
+
+    let rig = Rig::start(port, view, redirect, |c| {
+        c.max_connections = 4;
+        c.stream_idle_timeout = Duration::from_secs(10);
+    })
+    .await;
+
+    // Part A: 5 concurrent H2 streams (across <= max_connections TCP conns) -> at most 4 active in
+    // backend, 5th queues at the routing in-flight reserve!
+    let mut clients = Vec::new();
+    let mut responses = Vec::new();
+    for c_idx in 0..2 {
+        let tcp = TcpStream::connect(rig.addr).await.unwrap();
+        let (mut c, conn) = h2::client::handshake(tcp).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let streams = if c_idx == 0 { 3 } else { 2 };
+        for s_idx in 0..streams {
+            let req = Request::builder()
+                .method("GET")
+                .uri(format!("http://app.example/hold/{c_idx}/{s_idx}"))
+                .body(())
+                .unwrap();
+            let (fut, _) = c.send_request(req, true).unwrap();
+            responses.push(fut);
+        }
+        clients.push(c);
+    }
+    tokio::time::timeout(Duration::from_secs(2), reached_four.notified())
+        .await
+        .expect("4 streams reached backend");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        peak.load(Ordering::SeqCst),
+        4,
+        "5th stream did not queue at in_flight cap"
+    );
+    // Release one waiter, wait briefly so 5th enters, then release again.
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    release.notify_waiters();
+    for fut in responses {
+        let resp = tokio::time::timeout(Duration::from_secs(3), fut)
+            .await
+            .expect("queued stream finishes")
+            .expect("stream resp");
+        assert_eq!(resp.status(), 200);
+    }
+    drop(clients);
+
+    // Part B: On ONE H2 connection, 3 streams with 20 KiB heads in progress (60 KiB); 4th gets 431!
+    let tcp = TcpStream::connect(rig.addr).await.unwrap();
+    let (mut h2_client, conn) = h2::client::handshake(tcp).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let val_20k = "h".repeat(20 * 1024);
+    let mut held = Vec::new();
+    for i in 0..3 {
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!("http://app.example/h/{i}"))
+            .header("x-big", val_20k.as_str())
+            .body(())
+            .unwrap();
+        let (fut, _) = h2_client.send_request(req, true).unwrap();
+        held.push(fut);
+    }
+    // Wait until the 3 streams are active at backend.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while active.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(active.load(Ordering::SeqCst), 3);
+
+    // 4th stream pushes total heads-in-progress over 64 KiB -> immediate 431!
+    let req4 = Request::builder()
+        .method("GET")
+        .uri("http://app.example/h/3")
+        .header("x-big", val_20k.as_str())
+        .body(())
+        .unwrap();
+    let (fut4, _) = h2_client.send_request(req4, true).unwrap();
+    let resp4 = tokio::time::timeout(Duration::from_secs(2), fut4)
+        .await
+        .expect("431 timeout")
+        .expect("431 resp");
+    assert_eq!(resp4.status(), StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+
+    // Release the 3 held streams; once they complete, drain response bodies so streams finish cleanly,
+    // then send a new 20 KiB stream and release it too!
+    release.notify_waiters();
+    for fut in held {
+        assert_eq!(fut.await.unwrap().status(), 200);
+    }
+    let req5 = Request::builder()
+        .method("GET")
+        .uri("http://app.example/h/4")
+        .header("x-big", val_20k.as_str())
+        .body(())
+        .unwrap();
+    let (fut5, _) = h2_client.send_request(req5, true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while active.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    release.notify_waiters();
+    assert_eq!(fut5.await.unwrap().status(), 200);
+
+    rig.shutdown().await;
+}
+
+#[test]
+fn gw_60_drain_delay_keeps_accepting_after_sigterm_while_readyz_503_then_drains() {
+    let _logs = capture_logs();
+    assert_eq!(GatewayConfig::default().drain_delay, Duration::from_secs(5));
+
+    let port = free_port();
+    let port_str = port.to_string();
+    let mut process = Process::spawn(
+        BIN,
+        &[
+            ("MIMIC_ADMIN_ADDR", "127.0.0.1:0"),
+            ("MIMIC_ROLE", "gateway"),
+            ("MIMIC_GATEWAY_PORTS", port_str.as_str()),
+            ("MIMIC_GATEWAY_DRAIN_DELAY", "2s"),
+            ("MIMIC_SHUTDOWN_GRACE", "6s"),
+        ],
+    );
+    let admin = process.admin_addr();
+    wait_status(admin, "/readyz", 200, Duration::from_secs(5));
+
+    process.terminate();
+    let signalled = Instant::now();
+    wait_status(admin, "/readyz", 503, Duration::from_millis(500));
+    assert!(
+        signalled.elapsed() < Duration::from_millis(250),
+        "readyz did not switch to 503 quickly"
+    );
+
+    // 0.8s after SIGTERM (< 2s drain_delay): new connections MUST still be accepted and served!
+    std::thread::sleep(Duration::from_millis(800));
+    let mut mid = std::net::TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(500),
+    )
+    .expect("gateway closed listeners before drain_delay elapsed");
+    mid.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    std::io::Write::write_all(&mut mid, b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    common::gateway_rig::read_head(&mut mid)
+        .expect("response during drain_delay")
+        .assert_no_route(&[]);
+
+    // Keep an incomplete in-flight request open past drain_delay (2s) -> completes at 2.6s!
+    let mut inflight = std::net::TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(500),
+    )
+    .unwrap();
+    inflight
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    std::io::Write::write_all(&mut inflight, b"GET / HTTP/1.1\r\nHost: a\r\n").unwrap();
+    common::gateway_rig::server_read_all(port, &inflight);
+
+    // Wait until after 2s drain_delay (~2.3s from SIGTERM): new connections MUST now be refused.
+    let wait_close = Duration::from_millis(2300).saturating_sub(signalled.elapsed());
+    std::thread::sleep(wait_close);
+    let refused = loop {
+        match std::net::TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], port)),
+            Duration::from_millis(150),
+        ) {
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => break true,
+            _ if signalled.elapsed() > Duration::from_millis(3200) => break false,
+            _ => std::thread::sleep(Duration::from_millis(30)),
+        }
+    };
+    assert!(refused, "listeners still accepting after drain_delay");
+
+    // Finish the in-flight request while draining, then verify clean exit 0.
+    std::io::Write::write_all(&mut inflight, b"\r\n").unwrap();
+    common::gateway_rig::read_head(&mut inflight)
+        .expect("inflight request completes after drain_delay")
+        .assert_no_route(&[("connection", "close")]);
+
+    let status = process.wait_exit(Duration::from_secs(6).saturating_sub(signalled.elapsed()));
+    assert_eq!(status.code(), Some(0));
+}

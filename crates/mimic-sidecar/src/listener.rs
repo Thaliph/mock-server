@@ -46,6 +46,7 @@ pub const DETECT_STALL: Duration = Duration::from_secs(30);
 pub enum Direction {
     Inbound,
     Outbound,
+    Gateway,
 }
 
 impl Direction {
@@ -53,6 +54,15 @@ impl Direction {
         match self {
             Direction::Inbound => "inbound",
             Direction::Outbound => "outbound",
+            Direction::Gateway => "gateway",
+        }
+    }
+
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Direction::Inbound => 0,
+            Direction::Outbound => 1,
+            Direction::Gateway => 2,
         }
     }
 }
@@ -92,7 +102,7 @@ pub struct TunnelMetrics {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
-struct DirectionLabel {
+pub(crate) struct DirectionLabel {
     direction: &'static str,
 }
 
@@ -104,21 +114,77 @@ impl TunnelMetrics {
             "Connections handled by the TCP tunnel",
             tunnel.connections.clone(),
         );
+        Self::register_conn_metrics(
+            metrics,
+            &tunnel.accept_errors,
+            &tunnel.active,
+            &[Direction::Inbound, Direction::Outbound],
+        );
+        tunnel
+    }
+
+    /// Registers `accept_errors` and `proxy_active_connections` pre-initialised for
+    /// `Direction::Gateway` and returns the direct gauge/counter handles (`GW-61`).
+    pub(crate) fn register_conn_metrics_existing(
+        metrics: &mut Metrics,
+        accept_errors: &Family<DirectionLabel, Counter>,
+        active: &Family<DirectionLabel, Gauge>,
+        directions: &[Direction],
+    ) {
+        Self::register_conn_metrics(metrics, accept_errors, active, directions);
+    }
+
+    fn register_conn_metrics(
+        metrics: &mut Metrics,
+        accept_errors: &Family<DirectionLabel, Counter>,
+        active: &Family<DirectionLabel, Gauge>,
+        directions: &[Direction],
+    ) {
+        for &direction in directions {
+            let _ = active.get_or_create(&DirectionLabel {
+                direction: direction.as_str(),
+            });
+            let _ = accept_errors.get_or_create(&DirectionLabel {
+                direction: direction.as_str(),
+            });
+        }
         metrics.registry_mut().register(
             "accept_errors",
             "Failed accept calls on the sidecar listeners",
-            tunnel.accept_errors.clone(),
+            accept_errors.clone(),
         );
-        // Both series exist from the start, at 0.
-        for direction in [Direction::Inbound, Direction::Outbound] {
-            let _ = tunnel.active_gauge(direction);
-        }
         metrics.registry_mut().register(
             "proxy_active_connections",
             "Client connections open",
-            tunnel.active.clone(),
+            active.clone(),
         );
-        tunnel
+    }
+
+    pub(crate) fn gateway_families() -> (
+        Family<DirectionLabel, Gauge>,
+        Family<DirectionLabel, Counter>,
+    ) {
+        let active = Family::default();
+        let errors = Family::default();
+        let label = DirectionLabel {
+            direction: Direction::Gateway.as_str(),
+        };
+        let _ = active.get_or_create(&label);
+        let _ = errors.get_or_create(&label);
+        (active, errors)
+    }
+
+    pub(crate) fn gateway_handles(
+        active: &Family<DirectionLabel, Gauge>,
+        errors: &Family<DirectionLabel, Counter>,
+    ) -> (Gauge, Counter) {
+        let label = DirectionLabel {
+            direction: Direction::Gateway.as_str(),
+        };
+        (
+            active.get_or_create(&label).clone(),
+            errors.get_or_create(&label).clone(),
+        )
     }
 
     fn active_gauge(&self, direction: Direction) -> Gauge {

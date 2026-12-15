@@ -3,7 +3,11 @@
 //! reads the common variables, `MIMIC_MAX_CONNECTIONS` and the `MIMIC_GATEWAY_*` ones only.
 
 pub mod config;
+pub mod follow;
+pub(crate) mod idle;
+pub mod route;
 pub mod serve;
+pub mod state;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::ExitCode;
@@ -15,6 +19,7 @@ use mimic_runtime::metrics::Metrics;
 
 use crate::listener;
 use config::GatewayConfig;
+use follow::GatewayFollower;
 use serve::Gateway;
 
 const BINARY: &str = "mimic-sidecar";
@@ -30,7 +35,7 @@ pub fn main(env: &Env) -> ExitCode {
         Ok(common) => common,
         Err(e) => return mimic_runtime::config_failure(BINARY, &e),
     };
-    let config = match GatewayConfig::from_env(env) {
+    let config = match GatewayConfig::from_env(env, common.shutdown_grace) {
         Ok(config) => config,
         Err(e) => return mimic_runtime::config_failure(BINARY, &e),
     };
@@ -54,7 +59,16 @@ async fn run(common: CommonConfig, config: GatewayConfig) -> ExitCode {
         .map(u16::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    tracing::info!(version = VERSION, ports = %ports, "gateway starting");
+    if let Some(ref controller) = config.controller {
+        tracing::info!(
+            version = VERSION,
+            ports = %ports,
+            gateway = %controller.gateway_name,
+            "gateway starting"
+        );
+    } else {
+        tracing::info!(version = VERSION, ports = %ports, "gateway starting");
+    }
     // Registered before any listener is announced: an early SIGTERM is not lost.
     let shutdown = match Shutdown::install() {
         Ok(shutdown) => shutdown,
@@ -64,7 +78,14 @@ async fn run(common: CommonConfig, config: GatewayConfig) -> ExitCode {
         }
     };
     listener::raise_fd_limit();
-    let gateway = Gateway::new(config);
+    let gateway = Gateway::new(config.clone());
+    let follower = match GatewayFollower::new(&config, gateway.state().clone()) {
+        Ok(follower) => follower,
+        Err(e) => {
+            tracing::error!(error = %e, "gateway stopped");
+            return ExitCode::FAILURE;
+        }
+    };
     let listeners = match gateway.bind(listener::pod_has_ipv6()) {
         Ok(listeners) => listeners,
         Err(e) => {
@@ -73,7 +94,22 @@ async fn run(common: CommonConfig, config: GatewayConfig) -> ExitCode {
         }
     };
     gateway.spawn(listeners);
-    let metrics = Arc::new(Metrics::new("gateway", VERSION));
+    let mut metrics = Metrics::new("gateway", VERSION);
+    gateway.state().register(&mut metrics);
+    let metrics = Arc::new(metrics);
+    if let Some(follower) = follower {
+        let stop = shutdown.clone();
+        tokio::spawn(follower.run(async move {
+            stop.wait().await;
+        }));
+    }
+    {
+        let state = gateway.state().clone();
+        let stop = shutdown.clone();
+        tokio::spawn(state.run_age(async move {
+            stop.wait().await;
+        }));
+    }
     let admin_listener = match admin::bind(common.admin_addr).await {
         Ok(listener) => listener,
         Err(e) => {
@@ -82,14 +118,19 @@ async fn run(common: CommonConfig, config: GatewayConfig) -> ExitCode {
         }
     };
     let grace = common.shutdown_grace;
-    // The admin listener keeps answering (`/readyz` 503) while the connections drain, and stops
-    // when the drain ends.
+    let drain_delay = config.drain_delay.min(grace);
+    // The admin listener keeps answering (`/readyz` 503) while the drain delay and connection
+    // drain run, and stops when the drain ends.
     let drained = {
         let (gateway, shutdown) = (gateway.clone(), shutdown.clone());
         async move {
             shutdown.wait().await;
+            gateway.mark_stopping();
+            if !drain_delay.is_zero() {
+                tokio::time::sleep(drain_delay).await;
+            }
             gateway.shutdown();
-            gateway.drain(grace).await;
+            gateway.drain(grace.saturating_sub(drain_delay)).await;
         }
     };
     // Whatever the admin drain takes, the process ends with the grace.

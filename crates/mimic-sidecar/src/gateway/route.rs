@@ -1,0 +1,302 @@
+//! Request routing, edge enforcement, routing concurrency reserve, stream idle watchdog,
+//! mesh-client execution, and observability for the gateway role (spec §7.10, `GW-53..61`).
+
+use std::error::Error;
+use std::future::pending;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use hyper::body::{Body, Incoming};
+use hyper::{Request, Response, StatusCode, Version as HyperVersion};
+use mimic_core::gateway::edge::{EdgeRequest, Version, check, strip_request};
+use mimic_core::mesh::reason::Reason;
+use mimic_core::mesh::route::{Pick, draw};
+use mimic_core::mesh::timeout::Kind;
+
+use super::idle::{ConnIdle, IdleWatch};
+use super::serve::{Gateway, PhaseGuard};
+use crate::exchange::{Ctx, Tracker};
+use crate::mesh::{
+    MeshBody, Protocol, RouteExec, answer, execute_route, field_list, own_answer, request_parts,
+    strip_headers, strip_hop_by_hop,
+};
+
+pub(crate) type BoxError = Box<dyn Error + Send + Sync + 'static>;
+
+/// Routes one accepted gateway request through edge checks, listener/route selection, the
+/// `in_flight` reserve, the stream idle watchdog, the shared mesh client, and `GW-61` metrics/logs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle(
+    gateway: Arc<Gateway>,
+    ctx: Arc<Ctx>,
+    conn_idle: Arc<ConnIdle>,
+    req: Request<Incoming>,
+    protocol: Protocol,
+    dst: SocketAddr,
+    mut guard: PhaseGuard,
+    head_exceeded: bool,
+) -> Result<Response<MeshBody>, BoxError> {
+    let (tracker, req) = Tracker::start(&ctx, protocol.label(), None, req);
+    if head_exceeded {
+        tracker.synthetic(
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE.as_u16(),
+            Reason::InvalidRequest,
+        );
+        let mut res = answer(
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            Reason::InvalidRequest,
+            false,
+        );
+        res.body_mut().on_drop = Some(guard);
+        return Ok(res);
+    }
+    // Boxed: the routing state (with the mesh client's) lives on the heap only while this
+    // request is being routed, so a stream task or hyper's HTTP/1 in-flight slot, which hold
+    // this future from the accept on, stay small (the memory budget, §7.10).
+    let mut res = Box::pin(route_inner(
+        &gateway,
+        &conn_idle,
+        dst.port(),
+        req,
+        protocol,
+        dst,
+        tracker,
+        &mut guard,
+    ))
+    .await?;
+    res.body_mut().on_drop = Some(guard);
+    Ok(res)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn route_inner(
+    gateway: &Gateway,
+    conn_idle: &Arc<ConnIdle>,
+    port: u16,
+    req: Request<crate::exchange::ReqBody>,
+    protocol: Protocol,
+    dst: SocketAddr,
+    mut tracker: Tracker,
+    guard: &mut PhaseGuard,
+) -> Result<Response<MeshBody>, BoxError> {
+    let began = Instant::now();
+    let (mut head, mut body) = req.into_parts();
+    let close = protocol == Protocol::Http1 && (!body.is_end_stream() || gateway.is_closed());
+    let version = if protocol == Protocol::Http2 {
+        Version::Http2
+    } else if head.version == HyperVersion::HTTP_10 {
+        Version::Http10
+    } else {
+        Version::Http11
+    };
+
+    let host = {
+        let fields = field_list(&head);
+        let h1_abs;
+        let (target, authority) = if protocol == Protocol::Http2 {
+            (
+                head.uri.path_and_query().map_or("", |p| p.as_str()),
+                head.uri.authority().map(|a| a.as_str()),
+            )
+        } else {
+            let target = if head.uri.scheme().is_some() || head.uri.authority().is_some() {
+                h1_abs = head.uri.to_string();
+                h1_abs.as_str()
+            } else {
+                head.uri.path_and_query().map_or("", |p| p.as_str())
+            };
+            (target, None)
+        };
+        let edge_req = EdgeRequest {
+            version,
+            method: head.method.as_str(),
+            target,
+            authority,
+            fields: &fields,
+        };
+        match check(&edge_req) {
+            Ok(host) => host,
+            Err(reason) => {
+                let status = reason
+                    .status()
+                    .and_then(|s| StatusCode::from_u16(s).ok())
+                    .unwrap_or(StatusCode::BAD_REQUEST);
+                tracker.synthetic(status.as_u16(), reason);
+                return Ok(answer(status, reason, protocol == Protocol::Http1 || close));
+            }
+        }
+    };
+
+    strip_headers(&mut head.headers, strip_request);
+    if protocol == Protocol::Http1 {
+        strip_hop_by_hop(&mut head.headers, true);
+    }
+
+    let state = gateway.state();
+    let Some(installed) = state.current() else {
+        tracker.synthetic(StatusCode::NOT_FOUND.as_u16(), Reason::NoRoute);
+        return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
+    };
+
+    let (hit, choice_listener) = {
+        let fields = field_list(&head);
+        let parts = request_parts(&head, &fields);
+        let Some(choice) = installed.table.select(port, &host, &parts) else {
+            tracker.synthetic(StatusCode::NOT_FOUND.as_u16(), Reason::NoRoute);
+            return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
+        };
+        (
+            choice
+                .hit
+                .map(|h| (h.hostname.to_string(), h.route, h.rule)),
+            choice.listener,
+        )
+    };
+    let Some(listener_view) = installed
+        .view
+        .listeners
+        .get(&port)
+        .and_then(|ls| ls.get(choice_listener))
+    else {
+        tracker.synthetic(StatusCode::NOT_FOUND.as_u16(), Reason::NoRoute);
+        return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
+    };
+    tracker.set_listener(&listener_view.name);
+
+    let Some((winning_host, route_idx, rule_idx)) = hit else {
+        tracker.synthetic(StatusCode::NOT_FOUND.as_u16(), Reason::NoRoute);
+        return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
+    };
+    tracker.set_authority(&winning_host);
+
+    let Some(route_view) = listener_view.routes.get(route_idx) else {
+        tracker.synthetic(StatusCode::NOT_FOUND.as_u16(), Reason::NoRoute);
+        return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
+    };
+    let Some(rule_view) = route_view.rules.get(rule_idx) else {
+        tracker.synthetic(StatusCode::NOT_FOUND.as_u16(), Reason::NoRoute);
+        return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
+    };
+    tracker.matched(&route_view.name, rule_idx);
+
+    let env = state.env();
+    let service_label = &installed.view.gateway;
+    let backend = match draw(&rule_view.backends, env.router().random()) {
+        Pick::NoBackend => {
+            return Ok(own_answer(
+                env.router(),
+                Some(tracker),
+                service_label,
+                (&route_view.name, "no-backend"),
+                (StatusCode::INTERNAL_SERVER_ERROR, Reason::NoBackend),
+                close,
+                began,
+            ));
+        }
+        Pick::Invalid => {
+            return Ok(own_answer(
+                env.router(),
+                Some(tracker),
+                service_label,
+                (&route_view.name, "invalid-backend"),
+                (StatusCode::INTERNAL_SERVER_ERROR, Reason::InvalidBackend),
+                close,
+                began,
+            ));
+        }
+        Pick::Backend(i) => {
+            let found = rule_view
+                .backends
+                .get(i)
+                .and_then(|b| b.service.as_deref().zip(b.port))
+                .and_then(|(svc, bport)| env.router().backend(svc, bport));
+            match found {
+                Some(backend) => backend,
+                None => {
+                    return Ok(own_answer(
+                        env.router(),
+                        Some(tracker),
+                        service_label,
+                        (&route_view.name, "invalid-backend"),
+                        (StatusCode::INTERNAL_SERVER_ERROR, Reason::InvalidBackend),
+                        close,
+                        began,
+                    ));
+                }
+            }
+        }
+    };
+
+    // Arm stream idle watchdog from request entry (before queueing on `in_flight`).
+    let idle = IdleWatch::new(gateway.stream_idle_timeout(), conn_idle.notify_handle());
+    guard.set_idle(conn_idle.register(idle.clone()));
+    tracker.set_idle(idle.clone());
+    body.set_idle(idle.clone());
+
+    let req_deadline = rule_view
+        .timeouts
+        .as_ref()
+        .and_then(|t| t.request_ms)
+        .map(|ms| began + Duration::from_millis(ms));
+    let req_expired = async move {
+        match req_deadline {
+            Some(at) => tokio::time::sleep_until(at.into()).await,
+            None => pending().await,
+        }
+    };
+    let permit = tokio::select! {
+        biased;
+        permit = gateway.in_flight().clone().acquire_owned() => {
+            permit.map_err(|_| -> BoxError { "gateway in-flight semaphore closed".into() })?
+        }
+        () = idle.wait() => {
+            idle.log_timeout();
+            return Err(h2::Error::from(h2::Reason::CANCEL).into());
+        }
+        () = req_expired => {
+            tracker.timed_out(Kind::Request);
+            return Ok(answer(StatusCode::GATEWAY_TIMEOUT, Reason::Timeout, close));
+        }
+    };
+    guard.set_permit(permit);
+
+    let original = backend.original();
+    let stale_cluster_only = state.stale() && original.is_some();
+    let mut res = tokio::select! {
+        biased;
+        res = execute_route(RouteExec {
+            env,
+            protocol,
+            origin: None,
+            tracker: Some(tracker),
+            service_label,
+            route: &route_view.name,
+            backend,
+            original,
+            fallback_dst: dst,
+            skip_faults_and_breaker: false,
+            stale_cluster_only,
+            allow_trusted_refusal: true,
+            strip_response_mimic: true,
+            filters: rule_view.filters.as_ref(),
+            timeouts: rule_view.timeouts.as_ref(),
+            head,
+            body,
+            began,
+        }) => res?,
+        () = idle.wait() => {
+            idle.log_timeout();
+            return Err(h2::Error::from(h2::Reason::CANCEL).into());
+        }
+    };
+    idle.touch();
+    res.body_mut().arm_idle(idle);
+    if protocol == Protocol::Http1 && gateway.is_closed() {
+        res.headers_mut().insert(
+            hyper::header::CONNECTION,
+            hyper::header::HeaderValue::from_static("close"),
+        );
+    }
+    Ok(res)
+}

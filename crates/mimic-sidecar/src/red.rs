@@ -79,9 +79,9 @@ pub struct ProxyMetrics {
     durations: Durations,
     connections: Family<ConnectionLabels, Counter>,
     bytes: Family<BytesLabels, Counter>,
-    /// `mimic_proxy_overhead_seconds`, one histogram per direction (inbound, outbound), held
-    /// here so that an observation looks nothing up and allocates nothing.
-    overhead: [Histogram; 2],
+    /// `mimic_proxy_overhead_seconds`, one histogram per direction (inbound, outbound, gateway),
+    /// held here so that an observation looks nothing up and allocates nothing.
+    overhead: [Histogram; 3],
     overhead_family: Family<DirectionLabel, Histogram, fn() -> Histogram>,
     /// One budget per (metric, direction); the set restarts empty with the process.
     budgets: Arc<Mutex<BTreeMap<(&'static str, &'static str), AuthorityBudget>>>,
@@ -98,13 +98,14 @@ impl ProxyMetrics {
     /// Metrics that are not exposed anywhere.
     pub fn new(max_authorities: usize) -> ProxyMetrics {
         let overhead_family = Family::new_with_constructor(new_overhead as fn() -> Histogram);
-        let overhead = [Direction::Inbound, Direction::Outbound].map(|direction| {
-            overhead_family
-                .get_or_create(&DirectionLabel {
-                    direction: direction.as_str(),
-                })
-                .clone()
-        });
+        let overhead =
+            [Direction::Inbound, Direction::Outbound, Direction::Gateway].map(|direction| {
+                overhead_family
+                    .get_or_create(&DirectionLabel {
+                        direction: direction.as_str(),
+                    })
+                    .clone()
+            });
         ProxyMetrics {
             overhead,
             overhead_family,
@@ -119,35 +120,39 @@ impl ProxyMetrics {
 
     pub fn register(metrics: &mut Metrics, max_authorities: usize) -> ProxyMetrics {
         let proxy = ProxyMetrics::new(max_authorities);
+        proxy.register_existing(metrics);
+        proxy
+    }
+
+    pub fn register_existing(&self, metrics: &mut Metrics) {
         let registry = metrics.registry_mut();
         registry.register(
             "http_requests",
             "HTTP requests relayed, by status class of the response",
-            proxy.requests.clone(),
+            self.requests.clone(),
         );
         registry.register_with_unit(
             "http_request_duration",
             "Time from the request to the response head",
             Unit::Seconds,
-            proxy.durations.clone(),
+            self.durations.clone(),
         );
         registry.register(
             "proxy_connections",
             "Connections handled by the proxy, by detected protocol",
-            proxy.connections.clone(),
+            self.connections.clone(),
         );
         registry.register(
             "proxy_bytes",
             "Bytes relayed (body bytes for HTTP)",
-            proxy.bytes.clone(),
+            self.bytes.clone(),
         );
         registry.register_with_unit(
             "proxy_overhead",
             "Time spent in the sidecar per HTTP exchange, upstream wait excluded",
             Unit::Seconds,
-            proxy.overhead_family.clone(),
+            self.overhead_family.clone(),
         );
-        proxy
     }
 
     /// The label to use for `authority` in `metric`, within the budget.
@@ -191,12 +196,12 @@ impl ProxyMetrics {
 
     /// The sidecar's own time for one exchange answered with a response head (spec §9).
     pub(crate) fn overhead(&self, direction: Direction, spent: Duration) {
-        self.overhead[usize::from(direction == Direction::Outbound)].observe(spent.as_secs_f64());
+        self.overhead[direction.index()].observe(spent.as_secs_f64());
     }
 
     /// The histogram of `direction`, for a relay that observes it without the whole registry.
     pub(crate) fn overhead_histogram(&self, direction: Direction) -> Histogram {
-        self.overhead[usize::from(direction == Direction::Outbound)].clone()
+        self.overhead[direction.index()].clone()
     }
 
     /// One HTTP request that never got a response head (`status_class="none"`) and that is

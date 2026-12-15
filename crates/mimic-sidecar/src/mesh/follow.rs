@@ -3,15 +3,15 @@
 
 use std::future::Future;
 use std::io::Read;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use mimic_core::Mode;
 use mimic_core::mesh::view::{View, etag};
-use tokio::time::sleep;
 
 use super::{MeshConfig, MeshState, retry_delay};
-use crate::discovery::{Target, retry_after};
+use crate::discovery::retry_after;
 use crate::mode::{Announced, ModeState};
 use crate::tls::ca::api_client;
 
@@ -20,24 +20,28 @@ use crate::tls::ca::api_client;
 const MIN_GAP: Duration = Duration::from_millis(100);
 
 /// What a request came to.
-enum Fetched {
-    Applied(Arc<View>),
-    /// A `304`, or a `200` with the view held.
+pub(crate) enum Fetch<T> {
+    Decoded(Arc<T>, String),
+    /// A `304`.
     NotModified,
-    Failed(Failure),
+    Failed(PullFailure),
 }
 
-struct Failure {
+pub(crate) struct PullFailure {
     /// The `result` label.
-    result: &'static str,
+    pub(crate) result: &'static str,
     status: Option<u16>,
     reason: Option<String>,
     retry_after: Option<Duration>,
 }
 
-impl Failure {
-    fn error(status: Option<u16>, reason: Option<String>, retry_after: Option<Duration>) -> Self {
-        Failure {
+impl PullFailure {
+    pub(crate) fn error(
+        status: Option<u16>,
+        reason: Option<String>,
+        retry_after: Option<Duration>,
+    ) -> Self {
+        PullFailure {
             result: "error",
             status,
             reason,
@@ -45,11 +49,20 @@ impl Failure {
         }
     }
 
-    fn invalid(reason: impl Into<String>) -> Self {
-        Failure {
+    pub(crate) fn invalid(reason: impl Into<String>) -> Self {
+        PullFailure {
             result: "invalid",
             status: None,
             reason: Some(reason.into()),
+            retry_after: None,
+        }
+    }
+
+    pub(crate) fn older() -> Self {
+        PullFailure {
+            result: "older",
+            status: None,
+            reason: None,
             retry_after: None,
         }
     }
@@ -60,94 +73,37 @@ enum Body {
     Error(String),
 }
 
-/// Follows the view of one deployment.
-pub struct Follower {
+/// Shared view pull client for both the sidecar mesh view and the gateway view: re-reads the
+/// bearer token on every request, handles gzip/cap/ETag/304, streak warnings, and jittered
+/// backoff.
+pub(crate) struct PullClient {
     http: reqwest::Client,
-    target: Target,
-    state: MeshState,
-    mode: ModeState,
+    token_file: PathBuf,
+    url: String,
     max_bytes: usize,
-    /// Failures in a row.
     failures: u32,
-    /// The result of the streak whose warning is written.
     warned: Option<&'static str>,
 }
 
-impl Follower {
-    /// The client, or `None` when the mesh is off or there is no controller to ask.
-    pub fn new(
-        config: MeshConfig,
-        state: MeshState,
-        mode: ModeState,
-    ) -> Result<Option<Follower>, String> {
-        if !config.enabled {
-            tracing::info!(target: "mesh", "mesh off: no mesh view is pulled");
-            return Ok(None);
-        }
-        let Some(target) = config.target else {
-            tracing::info!(target: "mesh", "mesh view pull disabled: no controller URL");
-            return Ok(None);
-        };
-        Ok(Some(Follower {
-            http: api_client(&target.ca, config.timeout)?,
-            target,
-            state,
-            mode,
-            max_bytes: config.limits.max_view_bytes,
+impl PullClient {
+    pub(crate) fn new(
+        ca: &str,
+        token_file: PathBuf,
+        url: String,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<PullClient, String> {
+        Ok(PullClient {
+            http: api_client(ca, timeout)?,
+            token_file,
+            url,
+            max_bytes,
             failures: 0,
             warned: None,
-        }))
+        })
     }
 
-    /// Follows until `stop` completes; a request in flight is abandoned.
-    pub async fn run(mut self, stop: impl Future<Output = ()>) {
-        tokio::select! {
-            () = stop => {}
-            () = self.cycle() => {}
-        }
-    }
-
-    async fn cycle(&mut self) {
-        loop {
-            let wait = self.pull().await;
-            sleep(wait).await;
-        }
-    }
-
-    /// One request; how long to wait before the next.
-    async fn pull(&mut self) -> Duration {
-        match self.fetch().await {
-            Fetched::Applied(view) => {
-                self.state.pull("ok");
-                self.state.save(&view).await;
-                // The mode is applied like a pulled one: saved, then switched (spec §8).
-                if let Ok(mode) = view.mode.parse::<Mode>() {
-                    let before = self.mode.mode();
-                    self.mode
-                        .observe(Announced {
-                            mode: Ok(mode),
-                            factor: None,
-                            tcp: None,
-                            matching: None,
-                        })
-                        .await;
-                    // The view has no TCP policy: the egress pull brings it at once (#608).
-                    if self.mode.mode() != before {
-                        self.mode.request_pull();
-                    }
-                }
-                self.succeeded()
-            }
-            Fetched::NotModified => {
-                self.state.pull("not_modified");
-                self.state.touch();
-                self.succeeded()
-            }
-            Fetched::Failed(failure) => self.failed(failure),
-        }
-    }
-
-    fn succeeded(&mut self) -> Duration {
+    pub(crate) fn succeeded(&mut self) -> Duration {
         self.failures = 0;
         if self.warned.take().is_some() {
             tracing::info!(target: "mesh", "mesh view pull recovered");
@@ -155,8 +111,7 @@ impl Follower {
         MIN_GAP
     }
 
-    fn failed(&mut self, failure: Failure) -> Duration {
-        self.state.pull(failure.result);
+    pub(crate) fn failed(&mut self, failure: PullFailure) -> Duration {
         // One warning per streak of the same kind of failure.
         if self.warned != Some(failure.result) {
             self.warned = Some(failure.result);
@@ -181,24 +136,24 @@ impl Follower {
     }
 
     /// The token is read again for each request: the kubelet rotates it.
-    async fn fetch(&mut self) -> Fetched {
-        let token = match tokio::fs::read_to_string(&self.target.token_file).await {
+    pub(crate) async fn fetch<T: Send + Sync + 'static>(
+        &self,
+        current_etag: Option<String>,
+        parse: impl FnOnce(&str) -> Result<T, String> + Send + 'static,
+    ) -> Fetch<T> {
+        let token = match tokio::fs::read_to_string(&self.token_file).await {
             Ok(token) => token,
             Err(e) => {
                 let error = format!("token file: {}", e.kind());
-                return Fetched::Failed(Failure::error(None, Some(error), None));
+                return Fetch::Failed(PullFailure::error(None, Some(error), None));
             }
         };
-        let url = format!(
-            "{}/v1/workloads/{}/mesh?format=1",
-            self.target.url, self.target.workload
-        );
         let mut request = self
             .http
-            .get(url)
+            .get(&self.url)
             .bearer_auth(token.trim())
             .header(reqwest::header::ACCEPT_ENCODING, "gzip");
-        if let Some(etag) = self.state.etag() {
+        if let Some(ref etag) = current_etag {
             request = request.header(reqwest::header::IF_NONE_MATCH, etag);
         }
         // Without the URL: it is the configured one, and nothing else is useful here.
@@ -206,27 +161,29 @@ impl Follower {
             Ok(response) => response,
             Err(e) => {
                 let error = e.without_url().to_string();
-                return Fetched::Failed(Failure::error(None, Some(error), None));
+                return Fetch::Failed(PullFailure::error(None, Some(error), None));
             }
         };
         let status = response.status().as_u16();
         match status {
-            200 => self.read(response).await,
-            304 => Fetched::NotModified,
+            200 => self.read(response, parse).await,
+            304 => Fetch::NotModified,
             _ => {
                 let wait = response
                     .headers()
                     .get(reqwest::header::RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
                     .and_then(retry_after);
-                Fetched::Failed(Failure::error(Some(status), None, wait))
+                Fetch::Failed(PullFailure::error(Some(status), None, wait))
             }
         }
     }
 
-    /// Reads the body of a `200`, at most `max_bytes` of it before and after decompression, and
-    /// checks it. The buffers are freed before the view is returned.
-    async fn read(&self, response: reqwest::Response) -> Fetched {
+    async fn read<T: Send + Sync + 'static>(
+        &self,
+        response: reqwest::Response,
+        parse: impl FnOnce(&str) -> Result<T, String> + Send + 'static,
+    ) -> Fetch<T> {
         let header = response
             .headers()
             .get(reqwest::header::ETAG)
@@ -241,41 +198,127 @@ impl Follower {
         let cap = self.max_bytes;
         let body = match read_capped(response, cap).await {
             Ok(body) => body,
-            Err(Body::TooLarge) => return Fetched::Failed(Failure::invalid("view too large")),
+            Err(Body::TooLarge) => return Fetch::Failed(PullFailure::invalid("view too large")),
             Err(Body::Error(error)) => {
-                return Fetched::Failed(Failure::error(None, Some(error), None));
+                return Fetch::Failed(PullFailure::error(None, Some(error), None));
             }
         };
-        let limits = self.state.limits().clone();
         // On a blocking thread: parsing a large view must not stall the proxy's workers.
         let parsed = tokio::task::spawn_blocking(move || {
             let bytes = if gzip { gunzip(&body, cap)? } else { body };
             let text = String::from_utf8(bytes).map_err(|_| "not UTF-8".to_string())?;
-            let view = View::from_json(&text, &limits)?;
+            let view = parse(&text)?;
             let etag = header.unwrap_or_else(|| etag(&text));
-            Ok::<_, String>((view, etag))
+            Ok::<_, String>((Arc::new(view), etag))
         })
         .await;
         match parsed {
-            Ok(Ok((view, etag))) => self.offer(Arc::new(view), &etag),
-            Ok(Err(reason)) => Fetched::Failed(Failure::invalid(reason)),
-            Err(e) => Fetched::Failed(Failure::error(None, Some(e.to_string()), None)),
+            Ok(Ok((view, etag))) => Fetch::Decoded(view, etag),
+            Ok(Err(reason)) => Fetch::Failed(PullFailure::invalid(reason)),
+            Err(e) => Fetch::Failed(PullFailure::error(None, Some(e.to_string()), None)),
+        }
+    }
+}
+
+/// Follows the view of one deployment.
+pub struct Follower {
+    client: PullClient,
+    state: MeshState,
+    mode: ModeState,
+}
+
+impl Follower {
+    /// The client, or `None` when the mesh is off or there is no controller to ask.
+    pub fn new(
+        config: MeshConfig,
+        state: MeshState,
+        mode: ModeState,
+    ) -> Result<Option<Follower>, String> {
+        if !config.enabled {
+            tracing::info!(target: "mesh", "mesh off: no mesh view is pulled");
+            return Ok(None);
+        }
+        let Some(target) = config.target else {
+            tracing::info!(target: "mesh", "mesh view pull disabled: no controller URL");
+            return Ok(None);
+        };
+        let url = format!(
+            "{}/v1/workloads/{}/mesh?format=1",
+            target.url, target.workload
+        );
+        Ok(Some(Follower {
+            client: PullClient::new(
+                &target.ca,
+                target.token_file,
+                url,
+                config.timeout,
+                config.limits.max_view_bytes,
+            )?,
+            state,
+            mode,
+        }))
+    }
+
+    /// Follows until `stop` completes; a request in flight is abandoned.
+    pub async fn run(mut self, stop: impl Future<Output = ()>) {
+        tokio::select! {
+            () = stop => {}
+            () = async {
+                loop {
+                    let wait = self.pull().await;
+                    tokio::time::sleep(wait).await;
+                }
+            } => {}
         }
     }
 
-    fn offer(&self, view: Arc<View>, etag: &str) -> Fetched {
-        if self.state.etag().as_deref() == Some(etag) {
-            return Fetched::NotModified;
-        }
-        if self.state.offer(view.clone(), etag) {
-            Fetched::Applied(view)
-        } else {
-            Fetched::Failed(Failure {
-                result: "older",
-                status: None,
-                reason: None,
-                retry_after: None,
-            })
+    async fn pull(&mut self) -> Duration {
+        let limits = self.state.limits().clone();
+        let current = self.state.etag();
+        match self
+            .client
+            .fetch(current.clone(), move |text| View::from_json(text, &limits))
+            .await
+        {
+            Fetch::Decoded(view, etag) => {
+                if current.as_deref() == Some(etag.as_str()) {
+                    self.state.pull("not_modified");
+                    self.state.touch();
+                    self.client.succeeded()
+                } else if self.state.offer(view.clone(), &etag) {
+                    self.state.pull("ok");
+                    self.state.save(&view).await;
+                    // The mode is applied like a pulled one: saved, then switched (spec §8).
+                    if let Ok(mode_val) = view.mode.parse::<Mode>() {
+                        let before = self.mode.mode();
+                        self.mode
+                            .observe(Announced {
+                                mode: Ok(mode_val),
+                                factor: None,
+                                tcp: None,
+                                matching: None,
+                            })
+                            .await;
+                        // The view has no TCP policy: the egress pull brings it at once (#608).
+                        if self.mode.mode() != before {
+                            self.mode.request_pull();
+                        }
+                    }
+                    self.client.succeeded()
+                } else {
+                    self.state.pull("older");
+                    self.client.failed(PullFailure::older())
+                }
+            }
+            Fetch::NotModified => {
+                self.state.pull("not_modified");
+                self.state.touch();
+                self.client.succeeded()
+            }
+            Fetch::Failed(failure) => {
+                self.state.pull(failure.result);
+                self.client.failed(failure)
+            }
         }
     }
 }

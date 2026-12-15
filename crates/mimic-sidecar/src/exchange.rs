@@ -64,6 +64,8 @@ pub(crate) struct ReqBody {
     count: Arc<RequestCount>,
     /// Copies the body for discovery (spec §6).
     tee: Option<Tee>,
+    /// Resets the gateway stream idle deadline when request body bytes arrive (`GW-58`).
+    idle: Option<Arc<crate::gateway::idle::IdleWatch>>,
 }
 
 /// The exchange being captured, shared by the request side, the response side and the tracker.
@@ -157,16 +159,22 @@ impl Tee {
     }
 }
 
-#[cfg(test)]
 impl ReqBody {
-    /// A body over `inner` with no observation (tests).
+    /// A body over `inner` with no observation.
+    #[cfg(test)]
     pub(crate) fn plain(inner: Incoming) -> ReqBody {
         ReqBody {
             inner,
             sized: false,
             count: Arc::default(),
             tee: None,
+            idle: None,
         }
+    }
+
+    /// Attaches the gateway stream idle watchdog (`GW-58`).
+    pub(crate) fn set_idle(&mut self, idle: Arc<crate::gateway::idle::IdleWatch>) {
+        self.idle = Some(idle);
     }
 }
 
@@ -183,6 +191,11 @@ impl Body for ReqBody {
         match &polled {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
+                    if !data.is_empty()
+                        && let Some(idle) = &this.idle
+                    {
+                        idle.touch();
+                    }
                     this.count
                         .bytes
                         .fetch_add(data.len() as u64, Ordering::Relaxed);
@@ -251,9 +264,13 @@ pub(crate) struct Tracker {
     upstream: Option<SocketAddr>,
     /// Mesh-routed: the number of tries.
     attempts: Option<u32>,
+    /// Gateway: the listener that accepted the request (`GW-61`), if any.
+    listener: Option<Arc<str>>,
     /// Mesh-routed: the route and the rule that matched (spec §7.9 "Routing").
     route: Option<Arc<str>>,
     rule: Option<usize>,
+    /// Gateway: stream idle watchdog (`GW-58`, `GW-61`).
+    idle: Option<Arc<crate::gateway::idle::IdleWatch>>,
     /// Mesh-routed: the route timeout that expired (spec §7.9 "Timeouts").
     timeout: Option<&'static str>,
     /// Mesh-routed: a copy of the request was sent to a mirror (spec §7.9 "Mirrors").
@@ -316,10 +333,15 @@ impl Tracker {
             .headers()
             .get(header::HOST)
             .map(|host| host.to_str().unwrap_or(""));
-        let named_authority = authority_of(ctx, req.uri().authority().map(|a| a.as_str()), host);
-        let authority = named_authority
-            .clone()
-            .unwrap_or_else(|| ctx.dst.to_string());
+        // Gateway (`GW-61`): never expose the raw client Host or URI authority in metrics or
+        // logs before route matching binds it to a configured hostname.
+        let (named_authority, authority) = if ctx.direction == Direction::Gateway {
+            (None, "(other)".to_string())
+        } else {
+            let named = authority_of(ctx, req.uri().authority().map(|a| a.as_str()), host);
+            let authority = named.clone().unwrap_or_else(|| ctx.dst.to_string());
+            (named, authority)
+        };
         let request = Arc::new(RequestCount::default());
         // An extended `CONNECT` is a tunnel, not an exchange.
         let capture = tap
@@ -357,8 +379,10 @@ impl Tracker {
             backend: None,
             upstream: None,
             attempts: None,
+            listener: None,
             route: None,
             rule: None,
+            idle: None,
             timeout: None,
             mirrored: Arc::new(AtomicBool::new(false)),
             reason: None,
@@ -377,6 +401,7 @@ impl Tracker {
             sized: parts.headers.contains_key(header::CONTENT_LENGTH),
             count: request,
             tee,
+            idle: None,
         };
         (tracker, Request::from_parts(parts, body))
     }
@@ -398,6 +423,21 @@ impl Tracker {
     /// access line names the backend but no pod and no tries.
     pub(crate) fn backend(&mut self, backend: &Arc<str>) {
         self.backend = Some(backend.clone());
+    }
+
+    /// The request was accepted on gateway `listener` (`GW-61`).
+    pub(crate) fn set_listener(&mut self, listener: &str) {
+        self.listener = Some(Arc::from(listener));
+    }
+
+    /// Sets the bounded authority label (spec `GW-61`: configured hostname or `"(other)"`).
+    pub(crate) fn set_authority(&mut self, authority: &str) {
+        self.authority = authority.to_string();
+    }
+
+    /// Attaches the gateway stream idle watchdog (`GW-58`, `GW-61`).
+    pub(crate) fn set_idle(&mut self, idle: Arc<crate::gateway::idle::IdleWatch>) {
+        self.idle = Some(idle);
     }
 
     /// The request matched rule `rule` of `route` (spec §7.9 "Routing").
@@ -572,7 +612,10 @@ impl Tracker {
         self.ended = true;
         self.discover();
         let failed = self.request.failed.load(Ordering::Relaxed);
-        let outcome = if matches!(outcome, Outcome::Ok | Outcome::Timeout) {
+        let outcome = if self.idle.as_ref().is_some_and(|w| w.is_timed_out()) {
+            self.timeout = Some("idle");
+            Outcome::Timeout
+        } else if matches!(outcome, Outcome::Ok | Outcome::Timeout) {
             outcome
         } else if *self.ctx.aborted.borrow() {
             Outcome::Shutdown
@@ -608,6 +651,7 @@ impl Tracker {
             backend: self.backend.take().map(|b| b.to_string()),
             upstream: self.upstream,
             attempts: self.attempts,
+            listener: self.listener.take().map(|l| l.to_string()),
             route: self.route.take(),
             rule: self.rule,
             timeout: self.timeout,
@@ -756,6 +800,7 @@ pub(crate) fn rejected(ctx: &Ctx) {
         backend: None,
         upstream: None,
         attempts: None,
+        listener: None,
         route: None,
         rule: None,
         timeout: None,
@@ -771,12 +816,21 @@ const PROTOCOL_H1: &str = "http1";
 /// A request head the mesh refused and answered `400` itself (spec §4.1 limit 1): counted and
 /// logged like an exchange the codec could not frame, with what is known of the request line.
 pub(crate) fn refused(ctx: &Ctx, request: Option<&RequestHead>) {
-    let authority = ctx.dst.to_string();
+    refused_status(ctx, request, 400);
+}
+
+/// Like `refused`, with an explicit HTTP status (`400` or `431`).
+pub(crate) fn refused_status(ctx: &Ctx, request: Option<&RequestHead>, status: u16) {
+    let authority = if ctx.direction == Direction::Gateway {
+        "(other)".to_string()
+    } else {
+        ctx.dst.to_string()
+    };
     ctx.proxy.request(
         ctx.direction,
         PROTOCOL_H1,
         &authority,
-        Some(400),
+        Some(status),
         Duration::ZERO,
     );
     access::exchange(&access::Exchange {
@@ -786,7 +840,7 @@ pub(crate) fn refused(ctx: &Ctx, request: Option<&RequestHead>) {
         authority,
         method: request.map(|r| r.method.clone()),
         path: request.map(|r| r.path.clone()),
-        status: Some(400),
+        status: Some(status),
         grpc_status: None,
         upgrade: false,
         tls: ctx.tls,
@@ -802,6 +856,7 @@ pub(crate) fn refused(ctx: &Ctx, request: Option<&RequestHead>) {
         backend: None,
         upstream: None,
         attempts: None,
+        listener: None,
         route: None,
         rule: None,
         timeout: None,
@@ -874,6 +929,7 @@ pub(crate) fn admission_refused(
         backend: None,
         upstream: None,
         attempts: None,
+        listener: None,
         route: None,
         rule: None,
         timeout: None,
@@ -1234,6 +1290,7 @@ impl Http1Tracker {
             backend: None,
             upstream: None,
             attempts: None,
+            listener: None,
             route: None,
             rule: None,
             timeout: None,

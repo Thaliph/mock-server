@@ -91,3 +91,10 @@ path = "fuzz_targets/asset.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "gateway"
+path = "fuzz_targets/gateway.rs"
+test = false
+doc = false
+bench = false

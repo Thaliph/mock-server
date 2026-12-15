@@ -2,34 +2,37 @@
 //! single cap, the timers of each connection's phase, and the drain at `SIGTERM`. Every request
 //! is answered `404` `x-mimic-error: no-route`, its body not read.
 
-use std::convert::Infallible;
 use std::fmt;
 use std::future::{Future, pending};
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use http_body_util::Empty;
-use hyper::body::{Bytes, Incoming};
-use hyper::header::{CONTENT_LENGTH, HeaderValue};
+use hyper::Request;
+use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use mimic_core::mesh::reason::Reason;
+use mimic_core::mesh::head::{Reader, Stop};
 use mimic_core::proxy::H2_PREFACE;
+use mimic_core::proxy::http1::Reason as Http1Reason;
 use mimic_runtime::admin::Readiness;
+use prometheus_client::metrics::gauge::Gauge;
 use socket2::SockRef;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
 
 use super::config::GatewayConfig;
-use crate::listener;
+use super::idle::{ConnIdle, IdleReg};
+use super::state::GatewayState;
+use crate::exchange::{self, Ctx};
+use crate::listener::{self, Direction};
+use crate::mesh::{Gate, Progress, Protocol, REFUSAL_LINGER, REFUSED};
 use crate::transport::Stream;
 
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
@@ -38,6 +41,7 @@ const ACCEPT_LOG_INTERVAL: Duration = Duration::from_secs(1);
 const ABORT_WAIT: Duration = Duration::from_millis(200);
 /// Most bytes of a request head (and of hyper's read buffer).
 const MAX_HEAD: usize = 64 * 1024;
+const HEAD_TOO_LARGE_REFUSED: &[u8] = b"HTTP/1.1 431 Request Header Fields Too Large\r\nx-mimic-error: invalid-request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
 const H2_STREAMS: u32 = 32;
 const H2_HEADER_LIST: u32 = 64 * 1024;
 /// The connection and stream windows: the protocol's initial 64 KiB, not hyper's 1 MiB, so that a
@@ -71,15 +75,22 @@ impl std::error::Error for BindError {
     }
 }
 
+/// Grace given to `MeshBody::poll_frame` on HTTP/2 before the connection driver aborts a
+/// stalled stream whose client stopped reading (`GW-58`).
+const H2_IDLE_GRACE: Duration = Duration::from_millis(50);
+
 /// State shared by the listeners and the connections of the role.
 pub struct Gateway {
     config: GatewayConfig,
+    state: GatewayState,
     /// Set once the last socket is bound.
     bound: AtomicBool,
-    /// Set at [`Gateway::shutdown`].
+    /// Set at [`Gateway::mark_stopping`] or [`Gateway::shutdown`].
     stopping: AtomicBool,
     /// One permit per connection served at once, over all listeners.
     slots: Arc<Semaphore>,
+    /// Routing concurrency reserve across all listeners (`GW-58`, `MIMIC_MAX_CONNECTIONS`).
+    in_flight: Arc<Semaphore>,
     active: watch::Sender<usize>,
     stop: watch::Sender<bool>,
     abort: watch::Sender<bool>,
@@ -88,21 +99,27 @@ pub struct Gateway {
 }
 
 /// Counts a connection as active until dropped, and holds its slot under the cap.
-struct Active(
-    watch::Sender<usize>,
-    #[allow(dead_code)] OwnedSemaphorePermit,
-);
+struct Active {
+    active: watch::Sender<usize>,
+    gauge: Gauge,
+    #[allow(dead_code)]
+    slot: OwnedSemaphorePermit,
+}
 
 impl Drop for Active {
     fn drop(&mut self) {
-        self.0.send_modify(|n| *n -= 1);
+        self.active.send_modify(|n| *n -= 1);
+        self.gauge.dec();
     }
 }
 
 impl Gateway {
     pub fn new(config: GatewayConfig) -> Arc<Gateway> {
+        let state = GatewayState::new(&config);
         Arc::new(Gateway {
             slots: Arc::new(Semaphore::new(config.max_connections)),
+            in_flight: Arc::new(Semaphore::new(config.max_connections)),
+            state,
             config,
             bound: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
@@ -112,6 +129,28 @@ impl Gateway {
             #[cfg(test)]
             sockets: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    pub fn state(&self) -> &GatewayState {
+        &self.state
+    }
+
+    pub(crate) fn in_flight(&self) -> &Arc<Semaphore> {
+        &self.in_flight
+    }
+
+    pub(crate) fn stream_idle_timeout(&self) -> Duration {
+        self.config.stream_idle_timeout
+    }
+
+    /// Marks the process unready (`/readyz` 503) at `SIGTERM` while listeners keep accepting for
+    /// `MIMIC_GATEWAY_DRAIN_DELAY` (`GW-60`).
+    pub fn mark_stopping(&self) {
+        self.stopping.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        *self.stop.borrow()
     }
 
     /// Binds `0.0.0.0:<port>`, then `[::]:<port>` when `ipv6`, for each port in order.
@@ -133,7 +172,8 @@ impl Gateway {
         Ok(bound)
     }
 
-    /// `/readyz`: `Ok` once every socket is bound, until the shutdown.
+    /// `/readyz`: `Ok` once every socket is bound and (when following a controller) a view is
+    /// held, until the shutdown.
     pub fn readiness(self: &Arc<Self>) -> Readiness {
         let gateway = self.clone();
         Readiness::new(move || {
@@ -142,7 +182,7 @@ impl Gateway {
             } else if !gateway.bound.load(Ordering::Acquire) {
                 Err("listeners not bound".to_string())
             } else {
-                Ok(())
+                gateway.state.ready()
             };
             async move { ready }
         })
@@ -150,14 +190,15 @@ impl Gateway {
 
     /// Accepts connections on each listener until [`Gateway::shutdown`].
     pub fn spawn(self: &Arc<Self>, listeners: Vec<(TcpListener, SocketAddr)>) {
-        for (listener, _) in listeners {
-            tokio::spawn(accept_loop(self.clone(), listener));
+        for (listener, addr) in listeners {
+            tokio::spawn(accept_loop(self.clone(), listener, addr));
         }
     }
 
     /// Starts the shutdown: readiness fails, the accept loops end and drop their listeners, the
     /// connections close once their requests are answered.
     pub fn shutdown(&self) {
+        self.state.stop();
         self.stopping.store(true, Ordering::Release);
         self.stop.send_replace(true);
     }
@@ -179,13 +220,19 @@ impl Gateway {
 
     fn track(&self, slot: OwnedSemaphorePermit) -> Active {
         self.active.send_modify(|n| *n += 1);
-        Active(self.active.clone(), slot)
+        let gauge = self.state.active_gauge();
+        gauge.inc();
+        Active {
+            active: self.active.clone(),
+            gauge,
+            slot,
+        }
     }
 }
 
 /// Accepts on `listener` until the shutdown, then drops it: a new connect is refused. A
 /// connection with no slot left is closed at once.
-async fn accept_loop(gateway: Arc<Gateway>, listener: TcpListener) {
+async fn accept_loop(gateway: Arc<Gateway>, listener: TcpListener, addr: SocketAddr) {
     let mut stop = gateway.stop.subscribe();
     let mut last_logged: Option<Instant> = None;
     loop {
@@ -200,9 +247,10 @@ async fn accept_loop(gateway: Arc<Gateway>, listener: TcpListener) {
                     continue;
                 };
                 let active = gateway.track(slot);
-                tokio::spawn(connection(gateway.clone(), stream, active));
+                tokio::spawn(connection(gateway.clone(), stream, addr, active));
             }
             Err(e) => {
+                gateway.state.accept_error();
                 if last_logged.is_none_or(|t| t.elapsed() >= ACCEPT_LOG_INTERVAL) {
                     last_logged = Some(Instant::now());
                     tracing::warn!(error = %e, "accept failed");
@@ -237,8 +285,98 @@ pub(crate) fn deadline(phase: &Phase, header: Duration, idle: Duration) -> Optio
     }
 }
 
+/// Reserves HTTP/2 request head bytes against a per-connection `MAX_HEAD` cap (`64 KiB`, `GW-58`).
+pub(crate) struct HeadGuard {
+    counter: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl HeadGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>, bytes: usize) -> Option<HeadGuard> {
+        counter
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_add(bytes).filter(|&next| next <= MAX_HEAD)
+            })
+            .ok()
+            .map(|_| HeadGuard {
+                counter: counter.clone(),
+                bytes,
+            })
+    }
+}
+
+impl Drop for HeadGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+fn req_head_bytes(req: &Request<Incoming>) -> usize {
+    let mut sum = req.method().as_str().len()
+        + req.uri().authority().map_or(0, |a| a.as_str().len())
+        + req.uri().path_and_query().map_or(0, |p| p.as_str().len());
+    for (name, val) in req.headers() {
+        sum = sum.saturating_add(name.as_str().len() + val.len());
+    }
+    sum
+}
+
+/// Holds a connection in `Phase::Busy` until the request and its response body end, and releases
+/// the HTTP/1 `Gate` progress, H2 head-bytes reservation, `in_flight` permit, and idle registry.
+pub(crate) struct PhaseGuard {
+    phase: watch::Sender<Phase>,
+    progress: Option<Arc<Progress>>,
+    _head_guard: Option<HeadGuard>,
+    permit: Option<OwnedSemaphorePermit>,
+    idle_reg: Option<IdleReg>,
+}
+
+impl PhaseGuard {
+    pub(crate) fn enter(
+        phase: watch::Sender<Phase>,
+        progress: Option<Arc<Progress>>,
+        head_guard: Option<HeadGuard>,
+    ) -> PhaseGuard {
+        phase.send_modify(|p| {
+            *p = match *p {
+                Phase::Busy(n) => Phase::Busy(n + 1),
+                _ => Phase::Busy(1),
+            }
+        });
+        PhaseGuard {
+            phase,
+            progress,
+            _head_guard: head_guard,
+            permit: None,
+            idle_reg: None,
+        }
+    }
+
+    pub(crate) fn set_permit(&mut self, permit: OwnedSemaphorePermit) {
+        self.permit = Some(permit);
+    }
+
+    pub(crate) fn set_idle(&mut self, reg: IdleReg) {
+        self.idle_reg = Some(reg);
+    }
+}
+
+impl Drop for PhaseGuard {
+    fn drop(&mut self) {
+        self.phase.send_modify(|p| {
+            *p = match *p {
+                Phase::Busy(n) if n > 1 => Phase::Busy(n - 1),
+                _ => Phase::Idle(Instant::now()),
+            }
+        });
+        if let Some(progress) = &self.progress {
+            progress.finish();
+        }
+    }
+}
+
 /// Serves one accepted connection, HTTP/2 when it starts with the preface, else HTTP/1.1.
-async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, _active: Active) {
+async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr, _active: Active) {
     let _ = tcp.set_nodelay(true);
     let sock = SockRef::from(&tcp);
     let _ = sock.set_recv_buffer_size(SOCKET_RCVBUF);
@@ -266,29 +404,70 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, _active: Active) 
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(stream.socket());
+    let protocol = if h2 { Protocol::Http2 } else { Protocol::Http1 };
+    gateway
+        .state
+        .proxy()
+        .connection(Direction::Gateway, protocol.label(), "(other)");
+    let ctx = Arc::new(Ctx {
+        direction: Direction::Gateway,
+        dst: addr,
+        tls: false,
+        sni: None,
+        proxy: gateway.state.proxy().clone(),
+        aborted: abort.clone(),
+    });
+    let progress = (!h2).then(|| Arc::new(Progress::default()));
+    let heads_bytes = h2.then(|| Arc::new(AtomicUsize::new(0)));
+    let conn_idle = ConnIdle::new();
     let service = {
+        let gateway = gateway.clone();
+        let ctx = ctx.clone();
         let phase = phase.clone();
-        service_fn(move |_: Request<Incoming>| {
-            phase.send_modify(|p| {
-                *p = match *p {
-                    Phase::Busy(n) => Phase::Busy(n + 1),
-                    _ => Phase::Busy(1),
-                }
-            });
-            let answer = no_route();
-            phase.send_modify(|p| {
-                *p = match *p {
-                    Phase::Busy(n) if n > 1 => Phase::Busy(n - 1),
-                    _ => Phase::Idle(Instant::now()),
-                }
-            });
-            std::future::ready(Ok::<_, Infallible>(answer))
+        let progress = progress.clone();
+        let heads_bytes = heads_bytes.clone();
+        let conn_idle = conn_idle.clone();
+        service_fn(move |req: Request<Incoming>| {
+            let head_ok = match &heads_bytes {
+                Some(counter) => match HeadGuard::try_acquire(counter, req_head_bytes(&req)) {
+                    Some(guard) => Ok(Some(guard)),
+                    None => Err(()),
+                },
+                None => Ok(None),
+            };
+            let (guard, head_exceeded) = match head_ok {
+                Ok(hg) => (
+                    PhaseGuard::enter(phase.clone(), progress.clone(), hg),
+                    false,
+                ),
+                Err(()) => (
+                    PhaseGuard::enter(phase.clone(), progress.clone(), None),
+                    true,
+                ),
+            };
+            super::route::handle(
+                gateway.clone(),
+                ctx.clone(),
+                conn_idle.clone(),
+                req,
+                protocol,
+                addr,
+                guard,
+                head_exceeded,
+            )
         })
     };
     let timers = Timers {
         phase: phase.clone(),
         header,
         idle,
+        conn_idle,
+        idle_grace: if h2 { H2_IDLE_GRACE } else { Duration::ZERO },
+        in_head: if h2 {
+            None
+        } else {
+            Some(watch::channel(false).0)
+        },
     };
     if h2 {
         // From the accept, the first request has the header timeout: a connection that sends
@@ -307,18 +486,72 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, _active: Active) 
             .max_pending_accept_reset_streams(H2_PENDING_ACCEPT_RESETS)
             .max_local_error_reset_streams(H2_LOCAL_ERROR_RESETS)
             .serve_connection(TokioIo::new(guarded), service);
+        let served = pin!(served);
         drive(served, |c| c.graceful_shutdown(), timers, stop, abort).await;
     } else {
         let watched = Watched {
             inner: stream,
             phase,
         };
-        let served = hyper::server::conn::http1::Builder::new()
+        let in_head = timers.in_head.clone();
+        let (gate, verdict) = Gate::new_with(
+            watched,
+            Reader::edge(),
+            || false,
+            progress.expect("http1 progress"),
+            in_head,
+        );
+        let mut connection = hyper::server::conn::http1::Builder::new()
             .auto_date_header(false)
             .header_read_timeout(None)
             .max_buf_size(MAX_HEAD)
-            .serve_connection(TokioIo::new(watched), service);
-        drive(served, |c| c.graceful_shutdown(), timers, stop, abort).await;
+            .serve_connection(TokioIo::new(gate), service);
+        if drive(
+            Pin::new(&mut connection),
+            |c| c.graceful_shutdown(),
+            timers,
+            stop,
+            abort,
+        )
+        .await
+        {
+            let decided = verdict
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some((
+                Stop::Refused {
+                    reason, request, ..
+                },
+                _,
+            )) = decided
+            {
+                let status = if reason == Http1Reason::HeadTooLarge {
+                    431
+                } else {
+                    400
+                };
+                exchange::refused_status(&ctx, request.as_ref(), status);
+                let mut client = connection
+                    .into_parts()
+                    .io
+                    .into_inner()
+                    .into_inner()
+                    .into_inner();
+                let bytes = if reason == Http1Reason::HeadTooLarge {
+                    HEAD_TOO_LARGE_REFUSED
+                } else {
+                    REFUSED
+                };
+                let _ = client.write_all(bytes).await;
+                let _ = client.shutdown().await;
+                let mut sink = [0u8; 4096];
+                let _ = tokio::time::timeout(REFUSAL_LINGER, async {
+                    while client.read(&mut sink).await.is_ok_and(|n| n > 0) {}
+                })
+                .await;
+            }
+        }
     }
 }
 
@@ -344,39 +577,32 @@ async fn detect(tcp: &mut TcpStream, first: &mut Vec<u8>) -> Option<bool> {
     }
 }
 
-/// The answer to every request until routing exists (#457).
-fn no_route() -> Response<Empty<Bytes>> {
-    let reason = Reason::NoRoute;
-    let mut answer = Response::new(Empty::new());
-    *answer.status_mut() = reason
-        .status()
-        .and_then(|s| StatusCode::from_u16(s).ok())
-        .unwrap_or(StatusCode::NOT_FOUND);
-    let headers = answer.headers_mut();
-    headers.insert("x-mimic-error", HeaderValue::from_static(reason.as_str()));
-    headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
-    answer
-}
-
 /// The phase of a connection and the timeouts its deadline follows.
 struct Timers {
     phase: watch::Sender<Phase>,
     header: Duration,
     idle: Duration,
+    conn_idle: Arc<ConnIdle>,
+    idle_grace: Duration,
+    in_head: Option<watch::Sender<bool>>,
 }
 
-/// Drives `served` until it ends, the deadline of its phase passes (dropped), the abort
-/// (dropped) or the end of the grace; at the stop it is shut down gracefully, once.
+/// Drives `served` until it ends, the deadline of its phase passes (dropped), an active stream's
+/// idle timeout expires, the abort (dropped) or the end of the grace; at the stop it is shut down
+/// gracefully, once. Returns `true` when `served` ran to completion (so the caller can recover
+/// the stream).
 async fn drive<F: Future>(
-    served: F,
+    mut served: Pin<&mut F>,
     graceful: impl FnOnce(Pin<&mut F>),
     timers: Timers,
     mut stop: watch::Receiver<bool>,
     mut abort: watch::Receiver<bool>,
-) {
-    let mut served = pin!(served);
+) -> bool {
     let mut graceful = Some(graceful);
+    let mut want_graceful = false;
     let mut phase = timers.phase.subscribe();
+    let mut in_head = timers.in_head.as_ref().map(watch::Sender::subscribe);
+    let idle_notify = timers.conn_idle.notify_handle();
     loop {
         let due = deadline(&phase.borrow_and_update(), timers.header, timers.idle);
         let expired = async move {
@@ -385,22 +611,58 @@ async fn drive<F: Future>(
                 None => pending().await,
             }
         };
+        let stream_due = timers
+            .conn_idle
+            .earliest()
+            .map(|(d, _)| d + timers.idle_grace);
+        let stream_expired = async move {
+            match stream_due {
+                Some(due) => tokio::time::sleep_until(due.into()).await,
+                None => pending().await,
+            }
+        };
+        let head_finished = async {
+            match &mut in_head {
+                Some(rx) => {
+                    let _ = rx.wait_for(|busy| !*busy).await;
+                }
+                None => pending().await,
+            }
+        };
+        let idle_changed = idle_notify.notified();
         tokio::select! {
-            _ = served.as_mut() => return,
+            _ = served.as_mut() => return true,
             // The phase moved: a new deadline.
             _ = phase.changed() => {}
+            () = idle_changed => {}
             () = expired => {
                 let now = deadline(&phase.borrow(), timers.header, timers.idle);
                 if now.is_some_and(|due| due <= Instant::now()) {
-                    return;
+                    return false;
                 }
             }
-            _ = stop.wait_for(|stop| *stop), if graceful.is_some() => {
+            () = stream_expired => {
+                if let Some((due, watch)) = timers.conn_idle.earliest()
+                    && Instant::from_std(due + timers.idle_grace) <= Instant::now()
+                {
+                    watch.log_timeout();
+                    return false;
+                }
+            }
+            _ = stop.wait_for(|stop| *stop), if graceful.is_some() && !want_graceful => {
+                let busy = in_head.as_mut().is_some_and(|rx| *rx.borrow_and_update());
+                if busy {
+                    want_graceful = true;
+                } else if let Some(graceful) = graceful.take() {
+                    graceful(served.as_mut());
+                }
+            }
+            () = head_finished, if graceful.is_some() && want_graceful => {
                 if let Some(graceful) = graceful.take() {
                     graceful(served.as_mut());
                 }
             }
-            _ = abort.wait_for(|abort| *abort) => return,
+            _ = abort.wait_for(|abort| *abort) => return false,
         }
     }
 }
@@ -479,6 +741,12 @@ struct Watched {
     phase: watch::Sender<Phase>,
 }
 
+impl Watched {
+    fn into_inner(self) -> Stream {
+        self.inner
+    }
+}
+
 impl AsyncRead for Watched {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -543,6 +811,7 @@ mod tests {
             max_connections: 8,
             header_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(5),
+            ..GatewayConfig::default()
         });
         let listeners = gateway.bind(false).unwrap();
         let (listener, addr) = (&listeners[0].0, listeners[0].1);

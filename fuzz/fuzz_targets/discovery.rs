@@ -64,7 +64,10 @@ fn push(stored: &Report, text: &str) {
     pushed.stamp(20_000);
     let bounded = merge_bounded(stored.clone(), pushed, &LIMITS);
     assert!(
-        bounded.report.check(LIMITS.max_endpoints, LIMITS.max_authorities).is_ok(),
+        bounded
+            .report
+            .check(LIMITS.max_endpoints, LIMITS.max_authorities)
+            .is_ok(),
         "a merge result fails the structural check"
     );
 }
@@ -174,7 +177,11 @@ fuzz_target!(|data: &[u8]| {
                 req_body: Some(get(4)),
                 resp_headers: &resp,
                 resp_body: Some(get(6)),
-                resp_trailers: if flags & 0x20 != 0 { resp.as_slice() } else { &[] },
+                resp_trailers: if flags & 0x20 != 0 {
+                    resp.as_slice()
+                } else {
+                    &[]
+                },
                 resp_marks: if flags & 0x01 != 0 { &marks } else { &[] },
             },
         };
