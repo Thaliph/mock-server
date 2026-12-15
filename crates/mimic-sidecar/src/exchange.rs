@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::header::{self, HeaderMap};
 use hyper::{Request, Response, StatusCode};
+use mimic_core::log_limit::{Line, LogLimit};
 use mimic_core::mesh::admission::Refusal;
 use mimic_core::mesh::fault;
 use mimic_core::mesh::reason::Reason;
@@ -47,6 +48,61 @@ pub struct Ctx {
     pub proxy: ProxyMetrics,
     /// True once the connections left at the end of the shutdown grace are being closed.
     pub aborted: tokio::sync::watch::Receiver<bool>,
+    /// The limit of the refusal lines of the sidecar or gateway instance.
+    pub refusals: Refusals,
+}
+
+/// The limit of the access lines of refusals (spec §9 "Refusal lines"): one per sidecar or
+/// gateway instance, with one window per pair of `direction` and `reason` (at most 9).
+#[derive(Clone)]
+pub struct Refusals {
+    started: Instant,
+    limit: Arc<Mutex<LogLimit<(&'static str, &'static str)>>>,
+}
+
+impl Default for Refusals {
+    fn default() -> Refusals {
+        Refusals {
+            started: Instant::now(),
+            limit: Arc::default(),
+        }
+    }
+}
+
+impl Refusals {
+    /// Whether the access line of an answer with `reason` is written. A refusal asks the
+    /// limit, which first writes the WARN line of a window with skipped lines.
+    fn line(&self, direction: Direction, reason: Option<Reason>) -> bool {
+        let Some(reason) = reason.filter(|r| {
+            matches!(
+                r,
+                Reason::NoRoute | Reason::InvalidRequest | Reason::Unsupported
+            )
+        }) else {
+            return true;
+        };
+        let line = self
+            .limit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .refusal(
+                (direction.as_str(), reason.as_str()),
+                self.started.elapsed(),
+            );
+        match line {
+            Line::Write => true,
+            Line::Skip => false,
+            Line::Warn { suppressed } => {
+                tracing::warn!(
+                    direction = direction.as_str(),
+                    reason = reason.as_str(),
+                    suppressed,
+                    "refusal log limit reached"
+                );
+                true
+            }
+        }
+    }
 }
 
 /// Request body bytes seen so far, and whether the client side of the body failed.
@@ -628,6 +684,9 @@ impl Tracker {
         self.ctx
             .proxy
             .bytes(self.ctx.direction, self.protocol, bytes_in, bytes_out);
+        if !self.ctx.refusals.line(self.ctx.direction, self.reason) {
+            return;
+        }
         access::exchange(&access::Exchange {
             direction: self.ctx.direction,
             protocol: self.protocol,
@@ -833,6 +892,12 @@ pub(crate) fn refused_status(ctx: &Ctx, request: Option<&RequestHead>, status: u
         Some(status),
         Duration::ZERO,
     );
+    if !ctx
+        .refusals
+        .line(ctx.direction, Some(Reason::InvalidRequest))
+    {
+        return;
+    }
     access::exchange(&access::Exchange {
         direction: ctx.direction,
         protocol: PROTOCOL_H1,
@@ -861,7 +926,7 @@ pub(crate) fn refused_status(ctx: &Ctx, request: Option<&RequestHead>, status: u
         rule: None,
         timeout: None,
         mirrored: false,
-        reason: None,
+        reason: Some(Reason::InvalidRequest),
         fault: None,
         fault_delay_ms: None,
     });
