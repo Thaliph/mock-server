@@ -133,11 +133,24 @@ impl Table {
     /// The scan stops at the first entry that holds with rank == `floor`.
     pub fn select_ranked(
         &self,
-        _req: &RequestParts,
-        _rank: &[u32],
-        _floor: u32,
+        req: &RequestParts,
+        rank: &[u32],
+        floor: u32,
     ) -> Option<(usize, usize, u32)> {
-        todo!("GW-75")
+        let mut best: Option<(usize, usize, u32)> = None;
+        for e in &self.entries {
+            #[cfg(test)]
+            count_steps(1);
+            let r = rank.get(e.route).copied().unwrap_or(u32::MAX);
+            if r == u32::MAX || best.is_some_and(|(_, _, b)| r >= b) || !e.holds(req) {
+                continue;
+            }
+            best = Some((e.route, e.rule, r));
+            if r == floor {
+                break;
+            }
+        }
+        best
     }
 
     /// No route applies to the port: the Service is balanced, not routed.
