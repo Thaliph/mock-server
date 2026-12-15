@@ -235,6 +235,7 @@ fn ctx(dst: std::net::SocketAddr) -> Ctx {
         sni: None,
         proxy,
         aborted,
+        refusals: Default::default(),
     }
 }
 

@@ -547,6 +547,12 @@ async fn gw_73_the_mesh_limits_the_refusal_lines_and_counts_every_refusal() {
             "the reason of a refused head"
         );
     }
+    for reason in ["invalid-request", "no-route"] {
+        let warned = lines
+            .iter()
+            .any(|l| l["message"] == "refusal log limit reached" && l["reason"] == reason);
+        assert!(warned, "no warning for {reason}");
+    }
     assert_eq!(refusals_logged(&lines, "invalid-request"), 41);
     assert_eq!(refusals_logged(&lines, "no-route"), 41);
     let scrape = f.metrics.encode();

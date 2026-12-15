@@ -670,6 +670,12 @@ async fn gw_72_http1_refusals_are_limited_per_reason_and_all_counted() {
         assert_eq!(line["reason"], want, "the reason of a refusal");
         assert_eq!(line["direction"], "gateway");
     }
+    for reason in ["invalid-request", "unsupported"] {
+        let warned = lines
+            .iter()
+            .any(|l| l["message"] == "refusal log limit reached" && l["reason"] == reason);
+        assert!(warned, "no warning for {reason}");
+    }
     assert_eq!(refusals_logged(&lines, "invalid-request"), 93);
     assert_eq!(requests_total(&rig, "4xx") - before_4xx, 93.0);
     assert_eq!(refusals_logged(&lines, "unsupported"), 31);
