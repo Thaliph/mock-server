@@ -921,7 +921,7 @@ fn gw_80_the_mesh_table_reads_the_request_once() {
     }
 }
 
-// GW-82: only the first 128 query pairs are matched (#780).
+// GW-82: every query pair is read, and the first valid pair of a name wins (#780, #791).
 
 /// `PathPrefix /` with the query item `v` = `2` (`q`), the header item `x-v` = `2` (`h`), or
 /// no item (`c`).
@@ -989,40 +989,64 @@ fn pairs(pair: &str, count: usize) -> String {
 }
 
 #[test]
-fn gw_82_pair_128_holds_and_pair_129_does_not() {
+fn gw_82_a_pair_after_128_filler_pairs_holds() {
     let q_c = ["q", "c"];
-    let at_128 = format!("{}&v=2", pairs("a=1", 127));
-    assert_eq!(cap_select(&q_c, &at_128, &[]), all(Some("q")));
-    let at_129 = format!("{}&v=2", pairs("a=1", 128));
-    assert_eq!(cap_select(&q_c, &at_129, &[]), all(Some("c")));
+    let after_128 = format!("{}&v=2", pairs("a=1", 128));
+    assert_eq!(cap_select(&q_c, &after_128, &[]), all(Some("q")));
+    let after_15_000 = format!("{}&v=2", pairs("a=1", 15_000));
+    assert_eq!(cap_select(&q_c, &after_15_000, &[]), all(Some("q")));
 }
 
 #[test]
-fn gw_82_empty_and_invalid_pairs_count() {
+fn gw_82_empty_and_invalid_pairs_before_the_pair() {
     let q_c = ["q", "c"];
-    let empty = format!("{}v=2", "&".repeat(127));
-    assert_eq!(cap_select(&q_c, &empty, &[]), all(Some("q")));
-    let invalid = format!("{}&v=2", pairs("%zz=1", 127));
-    assert_eq!(cap_select(&q_c, &invalid, &[]), all(Some("q")));
-    // One more of each puts `v=2` after the cap.
     let empty = format!("{}v=2", "&".repeat(128));
-    assert_eq!(cap_select(&q_c, &empty, &[]), all(Some("c")));
+    assert_eq!(cap_select(&q_c, &empty, &[]), all(Some("q")));
     let invalid = format!("{}&v=2", pairs("%zz=1", 128));
-    assert_eq!(cap_select(&q_c, &invalid, &[]), all(Some("c")));
+    assert_eq!(cap_select(&q_c, &invalid, &[]), all(Some("q")));
 }
 
 #[test]
-fn gw_82_a_pair_after_the_cap_changes_no_earlier_match() {
-    let query = format!("v=2&{}", pairs("a=1", 500));
-    assert_eq!(cap_select(&["q", "c"], &query, &[]), all(Some("q")));
+fn gw_82_the_first_valid_pair_of_the_name_wins() {
+    let q_c = ["q", "c"];
     let query = format!("v=2&{}&v=3", pairs("a=1", 500));
-    assert_eq!(cap_select(&["q", "c"], &query, &[]), all(Some("q")));
+    assert_eq!(cap_select(&q_c, &query, &[]), all(Some("q")));
+    let query = format!("v=%zz&{}&v=2", pairs("a=1", 500));
+    assert_eq!(cap_select(&q_c, &query, &[]), all(Some("q")));
+    let query = format!("{}&v=2", pairs("v=3", 15_000));
+    assert_eq!(cap_select(&q_c, &query, &[]), all(Some("c")));
 }
 
 #[test]
-fn gw_82_over_the_cap_no_route_holds() {
-    let query = format!("{}&v=2", pairs("a=1", 128));
+fn gw_82_no_route_holds_when_the_pair_differs() {
+    let query = format!("{}&v=3", pairs("a=1", 128));
     assert_eq!(cap_select(&["q"], &query, &[]), all(None));
+}
+
+#[test]
+fn gw_82_the_kept_query_holds_one_value_per_item_name() {
+    let rules = vec![RuleView {
+        matches: vec![MatchView {
+            query_params: ["v", "w"]
+                .map(|name| crate::mesh::route::NameValue {
+                    name: name.into(),
+                    value: "1".into(),
+                })
+                .into(),
+            ..path("PathPrefix", "/")
+        }],
+        ..prefixes(&[])
+    }];
+    let table = Table::from_rules([rules.as_slice()]);
+    let query = format!("{}&w=1&{}", pairs("v=1", 15_000), pairs("a=1", 15_000));
+    let kept = table.kept_query(&query);
+    assert_eq!(
+        kept,
+        vec![
+            (b"v".to_vec(), b"1".to_vec()),
+            (b"w".to_vec(), b"1".to_vec())
+        ]
+    );
 }
 
 #[test]

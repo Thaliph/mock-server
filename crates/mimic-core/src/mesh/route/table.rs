@@ -232,6 +232,20 @@ impl Table {
             .find(|e| e.holds_before(req))
             .map(|e| (e.route, e.rule))
     }
+
+    /// The `(name, value)` query pairs that a selection keeps, sorted by name (GW-82).
+    pub(crate) fn kept_query(&self, query: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let kept = read_query(Some(query));
+        kept.keys
+            .iter()
+            .map(|k| {
+                (
+                    kept.bytes[k[0]..k[1]].to_vec(),
+                    kept.bytes[k[1]..k[2]].to_vec(),
+                )
+            })
+            .collect()
+    }
 }
 
 /// Matches tried in their order, each holding as it does in a route, made once (when a view
