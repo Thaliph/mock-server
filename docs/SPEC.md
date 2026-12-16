@@ -7236,9 +7236,9 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   `gateway.admittedAnnotations`.** The policy runs after the mutating webhooks. When a platform
   webhook adds an annotation key that is not in the list, the policy refuses the controller's
   `CREATE`, and the Gateway stays `Programmed: False` (`error`).
-- (M6, #574, #745) **One client with many addresses can hold the connection cap.** The cap
+- (M6, #574, #745, #765) **One client with many addresses can hold the connection cap.** The cap
   (`gateway.maxConnections`), the 16 KiB socket buffer bounds, the 16 KiB HTTP/2 send buffer,
-  the 32-stream limit and HTTP/2 write-stalled read backpressure keep each gateway pod inside its memory limit
+  the 8-stream limit and HTTP/2 write-stalled read backpressure keep each gateway pod inside its memory limit
   for process memory and kernel socket buffers (`cgroup` v2 `sock`) together. The cap counts all
   clients together, so a client that opens connections from many source addresses can fill it
   and delay other clients. Per-source limits belong to an upstream load balancer or WAF.
