@@ -14,9 +14,9 @@ mod apply;
 mod table;
 
 pub use apply::{FieldList, Pick, draw};
-#[cfg(test)]
-pub(crate) use table::route_holds;
 pub use table::{Matches, RequestParts, Table, split_target};
+#[cfg(test)]
+pub(crate) use table::{count_steps, route_holds, take_steps};
 
 use super::view::{
     MAX_ITEMS, MAX_MATCHES, MAX_RULES, MAX_WEIGHT, fraction, header_name, header_value, method,
