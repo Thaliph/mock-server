@@ -42,7 +42,9 @@ const ABORT_WAIT: Duration = Duration::from_millis(200);
 /// Most bytes of a request head (and of hyper's read buffer).
 const MAX_HEAD: usize = 64 * 1024;
 const HEAD_TOO_LARGE_REFUSED: &[u8] = b"HTTP/1.1 431 Request Header Fields Too Large\r\nx-mimic-error: invalid-request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
-const H2_STREAMS: u32 = 32;
+/// Streams of one HTTP/2 connection, so its share of the in-flight cap: the client keeps the
+/// others, and no waiting stream holds the connection window (§7.10 "Routing reserve", #765).
+const H2_STREAMS: u32 = 8;
 const H2_HEADER_LIST: u32 = 64 * 1024;
 /// The connection and stream windows: the protocol's initial 64 KiB, not hyper's 1 MiB, so that a
 /// stream holds at most that much unread data (the memory budget, §7.10).
