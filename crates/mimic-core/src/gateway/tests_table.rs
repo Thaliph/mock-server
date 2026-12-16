@@ -13,7 +13,7 @@ use super::testkit::{gateway_parent, parent_gateway, shuffle, table_view};
 use super::view::{GatewayRouteView, GatewayView, ListenerView};
 use crate::mesh::input::*;
 use crate::mesh::route::{
-    MatchView, PathView, RequestParts, RouteView, RuleView, Table, take_steps,
+    MatchView, Matches, PathView, RequestParts, RouteView, RuleView, Table, take_steps,
 };
 use crate::mesh::testkit::{backend, http_svc, route_at, snapshot};
 
@@ -919,4 +919,116 @@ fn gw_80_the_mesh_table_reads_the_request_once() {
             );
         }
     }
+}
+
+// GW-82: only the first 128 query pairs are matched (#780).
+
+/// `PathPrefix /` with the query item `v` = `2` (`q`), the header item `x-v` = `2` (`h`), or
+/// no item (`c`).
+fn cap_match(kind: &str) -> MatchView {
+    let item = vec![crate::mesh::route::NameValue {
+        name: if kind == "h" { "x-v" } else { "v" }.into(),
+        value: "2".into(),
+    }];
+    match kind {
+        "q" => MatchView {
+            query_params: item,
+            ..path("PathPrefix", "/")
+        },
+        "h" => MatchView {
+            headers: item,
+            ..path("PathPrefix", "/")
+        },
+        _ => path("PathPrefix", "/"),
+    }
+}
+
+/// The routes that `Table::select`, `GatewayTable::select` and `Matches::first` give for
+/// `GET /?query` with `headers`, over one route of one match for each of `kinds`, oldest first.
+fn cap_select(kinds: &[&str], query: &str, headers: &[(&str, &[u8])]) -> [Option<String>; 3] {
+    let matches: Vec<MatchView> = kinds.iter().map(|k| cap_match(k)).collect();
+    let rules: Vec<Vec<RuleView>> = matches
+        .iter()
+        .map(|m| {
+            vec![RuleView {
+                matches: vec![m.clone()],
+                ..prefixes(&[])
+            }]
+        })
+        .collect();
+    let r = RequestParts {
+        query: Some(query),
+        headers,
+        ..req("/")
+    };
+    let name = |i: usize| kinds[i].to_string();
+    let mesh = Table::from_rules(rules.iter().map(Vec::as_slice))
+        .select(&r)
+        .map(|(route, _)| name(route));
+    let routes = kinds
+        .iter()
+        .zip(&rules)
+        .map(|(k, rules)| route(&format!("ns/{k}"), &["q.example"], rules.clone()))
+        .collect();
+    let v = view(vec![(80, listener("any", "*", routes))]);
+    let table = GatewayTable::new(&v);
+    let choice = table.select(80, &host("q.example"), &r).expect("listener");
+    assert_eq!(choice.listener, 0);
+    let gateway = choice.hit.map(|hit| name(hit.route));
+    let faults = Matches::new(matches.iter().map(Some)).first(&r).map(name);
+    [mesh, gateway, faults]
+}
+
+fn all(kind: Option<&str>) -> [Option<String>; 3] {
+    let kind = kind.map(String::from);
+    [kind.clone(), kind.clone(), kind]
+}
+
+fn pairs(pair: &str, count: usize) -> String {
+    vec![pair; count].join("&")
+}
+
+#[test]
+fn gw_82_pair_128_holds_and_pair_129_does_not() {
+    let q_c = ["q", "c"];
+    let at_128 = format!("{}&v=2", pairs("a=1", 127));
+    assert_eq!(cap_select(&q_c, &at_128, &[]), all(Some("q")));
+    let at_129 = format!("{}&v=2", pairs("a=1", 128));
+    assert_eq!(cap_select(&q_c, &at_129, &[]), all(Some("c")));
+}
+
+#[test]
+fn gw_82_empty_and_invalid_pairs_count() {
+    let q_c = ["q", "c"];
+    let empty = format!("{}v=2", "&".repeat(127));
+    assert_eq!(cap_select(&q_c, &empty, &[]), all(Some("q")));
+    let invalid = format!("{}&v=2", pairs("%zz=1", 127));
+    assert_eq!(cap_select(&q_c, &invalid, &[]), all(Some("q")));
+    // One more of each puts `v=2` after the cap.
+    let empty = format!("{}v=2", "&".repeat(128));
+    assert_eq!(cap_select(&q_c, &empty, &[]), all(Some("c")));
+    let invalid = format!("{}&v=2", pairs("%zz=1", 128));
+    assert_eq!(cap_select(&q_c, &invalid, &[]), all(Some("c")));
+}
+
+#[test]
+fn gw_82_a_pair_after_the_cap_changes_no_earlier_match() {
+    let query = format!("v=2&{}", pairs("a=1", 500));
+    assert_eq!(cap_select(&["q", "c"], &query, &[]), all(Some("q")));
+    let query = format!("v=2&{}&v=3", pairs("a=1", 500));
+    assert_eq!(cap_select(&["q", "c"], &query, &[]), all(Some("q")));
+}
+
+#[test]
+fn gw_82_over_the_cap_no_route_holds() {
+    let query = format!("{}&v=2", pairs("a=1", 128));
+    assert_eq!(cap_select(&["q"], &query, &[]), all(None));
+}
+
+#[test]
+fn gw_82_headers_have_no_cap() {
+    let mut lines: Vec<(&str, &[u8])> = vec![("a", b"1"); 1_999];
+    lines.push(("x-v", b"2"));
+    let query = pairs("a=1", 500);
+    assert_eq!(cap_select(&["h"], &query, &lines), all(Some("h")));
 }
