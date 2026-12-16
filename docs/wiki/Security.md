@@ -34,7 +34,7 @@ See [Discovery and redaction](Discovery-and-redaction).
 |---|---|---|
 | controller, Valkey, `mimic-sidecar`, `mimic-trust-<n>` | non-root (65532, 999, 1337, 1337) | read-only root filesystem, all capabilities dropped, `RuntimeDefault` seccomp, no privilege escalation; `mimic-trust` has no network |
 | `mimic-init` | UID 0 | only `NET_ADMIN` and `NET_RAW`, no privilege escalation, read-only root, exits after installing the rules |
-| `gateway` (the [gateway](Gateway) pods, with `gateway.enabled`) | non-root (65532) | read-only root filesystem, all capabilities dropped, `RuntimeDefault` seccomp, no privilege escalation, no service account token, no volume; the only sysctl is `net.ipv4.ip_unprivileged_port_start` |
+| `gateway` (the [gateway](Gateway) pods, with `gateway.enabled`) | non-root (65532) | read-only root filesystem, all capabilities dropped, `RuntimeDefault` seccomp, no privilege escalation, no Kubernetes API token, one volume (the projected token of audience `mimic.platform.io`, read-only); the only sysctl is `net.ipv4.ip_unprivileged_port_start` |
 
 Every pod the chart creates is Pod Security `restricted`, and so is every gateway pod that the controller creates. Application namespaces must be `privileged`
 for `mimic-init`. No mimic container mounts an app volume or the pod's API token. mimic's images are
@@ -165,8 +165,8 @@ Deployments, Services and PodDisruptionBudgets. It admits only:
   reference to the Gateway that the label names; an `UPDATE` only of an object that had those labels before;
 - objects whose labels are exactly the five labels of the generated objects, with no finalizer;
 - a Deployment of the fixed gateway shape: one container, the image of the chart by digest, the fixed `command`
-  and no `args`, exactly the four `env` names with literal values (`MIMIC_MAX_CONNECTIONS` equal to
-  `gateway.maxConnections`), no volume, no host access, the exact security contexts, replicas from 1 to
+  and no `args`, exactly the seven `env` names with literal values (`MIMIC_MAX_CONNECTIONS` equal to
+  `gateway.maxConnections`), no volume other than the token volume below, no host access, the exact security contexts, replicas from 1 to
   `gateway.maxReplicas`, `resources` equal to `gateway.resources`, and pod labels that are exactly
   `app.kubernetes.io/name`, `mimic.platform.io/gateway` and `mimic.platform.io/inject: disabled`;
 - a Service of the type `gateway.serviceType`, with the gateway selector, no port 15100 and no `externalIPs`,
@@ -216,10 +216,64 @@ with many source addresses can fill it and delay other clients. Per-source limit
 WAF in front of the gateway.
 
 **The gateway pod.** It runs as UID and GID 65532, with `runAsNonRoot`, `RuntimeDefault` seccomp, a read-only root
-filesystem and all capabilities dropped. It has no service account token (`automountServiceAccountToken: false`), no
-volume and no host access. It passes Pod Security `restricted`. To bind a port below 1024 it uses the safe,
+filesystem and all capabilities dropped. It has no Kubernetes API token (`automountServiceAccountToken: false`) and no
+host access. Its only volume is `mimic-token`. It passes Pod Security `restricted`. To bind a port below 1024 it uses the safe,
 namespaced sysctl `net.ipv4.ip_unprivileged_port_start=0`, not a capability. The webhook never injects it
 (`mimic.platform.io/inject: disabled`).
+
+**The token of the gateway pod.** The gateway pulls its view from the sidecar API of the controller. For that, the
+pod has one projected volume `mimic-token`, mounted read-only at `/var/run/secrets/mimic.platform.io`. It has one
+source: a service account token with the audience `mimic.platform.io`, valid for 1 hour (`expirationSeconds: 3600`).
+The API server refuses that audience, so the token is useless against the Kubernetes API, and the pod has no API
+token. The sidecar API accepts it, and the gateway reads it again for each request. #457 adds no RBAC rule.
+
+**The three allowances of the policy.** The policy of #456 admitted a gateway with no volume and four variables. #457
+adds exactly three things, and no other:
+
+- the three variables `MIMIC_CONTROLLER_URL`, `MIMIC_CONTROLLER_CA` and `MIMIC_GATEWAY_NAME`, as literal values. The
+  URL must be `https://<controller Service>.<release namespace>.svc:<controller.sidecarApiPort>`. The CA must start
+  with `-----BEGIN CERTIFICATE-----` and be at most 16 KiB. The name must be the value of the label
+  `mimic.platform.io/gateway`. A `valueFrom` is refused;
+- the volume `mimic-token`, with the one projected source above. The policy refuses a second source, a `secret` or
+  `configMap` source, another audience, another `expirationSeconds`, a `subPath` and a writable mount;
+- the mount of that volume, read-only, at `/var/run/secrets/mimic.platform.io`, and at no other path.
+
+The policy does not admit `MIMIC_MESH_STALE_AFTER` or another tuning variable: a gateway uses the default bounds and
+timeouts. The policy reads no Secret, so it checks the form of the CA and not its value. A stolen controller token can
+give a gateway another CA. The gateway then trusts a sidecar API that it can reach only at the URL of the chart. A change
+of the webhook CA rolls every gateway.
+
+**What the data plane refuses.** The edge refuses ambiguous requests before any backend: both `Content-Length` and
+`Transfer-Encoding`, a duplicate or invalid host, dot segments, `\` and `#` in the path, `Upgrade` and `CONNECT`
+([Gateway](Gateway#what-the-edge-refuses)). It removes every `x-mimic-*` field from requests and from responses
+([Gateway](Gateway#fields-that-the-gateway-strips)). The gateway view leaves out unspecified, loopback, link-local and
+multicast pod addresses. A route reaches only Services of its own namespace and Services with a ReferenceGrant.
+
+**Limits of #457.** These are accepted ([the spec](https://github.com/Thaliph/mock-server/blob/main/docs/SPEC.md#111-accepted-limits)):
+
+- **`from: All` shares the host names.** Any namespace can attach a route to such a listener, and can take a more
+  specific hostname or a longer path under the host of another namespace. Use `Same`, or a listener with its own
+  `hostname` for each tenant.
+- **Forwarding fields come from the client.** The gateway adds no `Forwarded` or `X-Forwarded-*` field and passes
+  the client's as received. A backend must not trust them. The access line has no client address.
+- **A Service can point anywhere.** A namespace user who can write `EndpointSlice`s can point a Service of that
+  namespace at any pod address of the cluster, and an attached route then exposes it (as kube-proxy does). Limit the
+  RBAC on `EndpointSlice`s, and use the [NetworkPolicy example](Gateway#a-networkpolicy-for-the-gateway-pods).
+- **The gateway pod has the identity of its namespace.** Its token is that of the `default` service account. Whoever
+  gets into the pod can call the sidecar API as a pod of the Deployment `<gateway>-mimic`: the gateway view, the mesh
+  view of that name and its reports. A namespace user who can create pods can make such a token and read the gateway
+  view. The namespace is the trust domain.
+- **The gateway view crosses namespaces.** It holds the routes and the backend pod addresses of every namespace
+  whose routes attach to the Gateway.
+- **A route status tells that a Gateway exists.** A route that names a mimic Gateway of another namespace gets
+  `NoMatchingParent` or `NotAllowedByListeners`. A route that names a missing Gateway gets none.
+- **No WebSocket and no `CONNECT`.** Both get `501`.
+- **Paths are not normalised.** `%2F`, `//` and other percent-encoded bytes reach the backend as received.
+- **The routing reserve is measured, not enforced in bytes.** A later dependency can make an allocation larger than
+  measured, and the kubelet then restarts the pod. A request that waits for a slot of the in-flight cap adds latency
+  for every client of that pod. Use replicas, and a load balancer or a WAF for limits per client.
+- **A stale view keeps its routes.** While the controller is down, the gateway sends each request to the ClusterIP
+  of the backend. A gateway pod that starts while the controller is down never becomes ready.
 
 **What reaches a log, a metric or a status.** No hostname, annotation value or other `spec` value. Only field
 paths, annotation keys and identifiers that the API server validated and bounded: namespace, class, listener and
