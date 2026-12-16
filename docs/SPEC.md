@@ -4928,7 +4928,8 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
     entry whose hostname matches the host and whose match holds wins (Gateway API: rules of the
     route with the most specific matching hostname come first). If none wins, the gateway
     answers `404` `no-route`. An IP literal host matches only `*`. `mimic-core`
-    `gateway::table` builds this order once per view and per port, never per request.
+    `gateway::table` builds this order once per view and per port, never per request. A request
+    examines each entry of the selected listener at most once (GW-75).
   - **Stale view.** If the view is older than `MIMIC_MESH_STALE_AFTER`, the routes still apply.
     Each try then goes to the ClusterIP of the drawn backend, counted as a fallback. A headless
     backend keeps the pods of the stale view.
@@ -9296,7 +9297,7 @@ Thus a mocked request gets `599`.
 Design: `docs/design/mimic-mesh.md` §5, §15. Spec text: §2 (components, prerequisites), §7.10,
 §9, §10.2, §10.3, §11, §11.1 (M6). Levels as in §12.2, plus **D** (review). GW-01 to GW-39 are
 #456; the HTTP data plane (#457) takes GW-40 to GW-69, the refusal lines (#762) GW-70 to GW-74,
-HTTPS listeners (#458) GW-80 and after.
+#764 GW-75, HTTPS listeners (#458) GW-80 and after.
 Out of scope: route attachment, the gateway view and request routing (#457); HTTPS, certificates
 and `ProtocolConflict` (#458); GRPCRoute, TLSRoute, ListenerSets, `spec.addresses`,
 `spec.infrastructure` propagation and HPA on gateways (§11.1). In the **I** tests of the
@@ -9350,7 +9351,7 @@ Design: `docs/design/mimic-mesh.md` §3, §5, §15. Spec text: §2, §7 (HTTPRou
 (`/v1/gateways/<gateway>/view`), §7.9 "Routes", §7.10 ("The Deployment from #457", "Route
 attachment", "Gateway view", "Gateway data plane"), §9, §10.3, §11, §11.1 (M6, #457). Levels as
 in §12.2 (**U**, **I**, **E**, **C**), plus **M** (a run by hand, as §12.19) and **D** (review).
-**E** is `scripts/e2e-gateway.sh` (GW-23). GW-40 to GW-69 are #457. #457 also changes GW-05,
+**E** is `scripts/e2e-gateway.sh` (GW-23). GW-40 to GW-69 are #457. GW-75 is #764. #457 also changes GW-05,
 GW-07, GW-20, GW-21, GW-30 and RTE-13 (the "from #457" parts).
 
 Out of scope: HTTPS listeners, `appProtocol` and `ProtocolConflict` (#458); WebSocket and
@@ -9426,6 +9427,7 @@ backends (each answers its own name and the request fields that it received).
 | GW-67 | **M** (benchmark, recorded on #457). `scripts/bench.sh` accepts the setup `gateway`: a fortio pod that is not injected calls the gateway Service, and the route sends to a backend of 3 injected pods in mode `discovery`. It runs HTTP/1 and `h2c` at 50, 100 and 200 rps, after the `mesh-lb` setup of the same run. The routing check of BEN-12 uses the gateway's `mimic_mesh_endpoint_requests_total` (each pod above 0). The result records `within_budget`: the gateway p99 is at most the `mesh-lb` p99 plus 1 ms at 200 rps. The JSON and the table row follow BEN-07 and BEN-16. |
 | GW-68 | **D** (documentation review). `docs/wiki/Gateway.md` has a quick start: an HTTPRoute with `hostnames` attached to a Gateway, `allowedRoutes` (`Same`, `All` and the §11.1 limit), a cross-namespace backend with its ReferenceGrant, and how to read the route and listener status. It also says: what the edge refuses (`400`, `501`) and why; the fields that the gateway strips; the forwarding fields; readiness without a view; and a NetworkPolicy example for the gateway pods (ingress on the listener ports, the admin port from the monitoring namespace only, egress to DNS, to the sidecar API port of the controller and to the backend namespaces). `Security.md`: the token of the gateway pod, the three allowances of the policy, the §11.1 limits of #457. `Monitoring.md`: `direction="gateway"` and its `authority` label. `Troubleshooting.md`: `NotAllowedByListeners`, `NoMatchingListenerHostname`, `NoMatchingParent`, `404` `no-route` at the gateway, a gateway not ready. `CHANGELOG.md` *Unreleased*: the data plane, the endpoint, the new variables and the policy change. |
 | GW-69 | **D** (security review by the reviewer agent). #457 adds no RBAC rule (GW-21 render). The gateway pod has only the audience-bound projected token, no Kubernetes API token and no capability (GW-51, GW-63). The policy admits exactly the three allowances (GW-66). Request smuggling and ambiguous requests are refused before any backend (GW-47, GW-56, GW-62). Slow clients and floods are bounded, and routing keeps the memory budget of #574 (GW-19, GW-28, GW-58, GW-59). No pod address, pod name, `x-mimic-*` signal or hostname leaks to a client or a route author (GW-41, GW-46, GW-57). Labels and logs hold no client string (GW-61). Routing reaches only consented Services and no special address (GW-41, GW-44, GW-65). The view endpoint answers only the gateway's pods (GW-49). The `h2` and `hyper` versions in `Cargo.lock` have no open RustSec advisory. The §11.1 limits of #457 are written. |
+| GW-75 | **U** (`gateway::table`, selection cost, #764). One listener without hostname on port 80 holds 8 routes whose 120 hostnames are the nested wildcards `*.a`, `*.a.a`, … to 120 labels (16 per route, 8 in the last), each with the one match `PathPrefix /never`. It also holds 90 routes with the hostname `filler.example`, each with 16 rules of 64 matches `PathPrefix /f`. The listener has E = 92 168 entries and R = 98 routes, and `GatewayView::from_json` accepts the view (at most 4 MiB). A test counter counts the steps of `GatewayTable::select`: one step for each entry examined and for each route read from a matching hostname group. <ul><li>`GET /x` to the host of 126 labels `a.a.….a` gets the listener and no entry, in at most E + 16 × R steps (93 736).</li><li>`GET /f` to `filler.example` gets the route `evil/f0`, rule 0 and the hostname `filler.example`, in fewer than 1 000 steps.</li><li>`GET /x` to `other.org` and to `10.0.0.1` gets the listener and no entry, in 0 steps.</li><li>Property (`proptest`): on one listener with up to 10 routes of up to 6 hostnames among `*`, exact names and nested wildcards, `select` gives the same choice as the order of §7.10. In that order, each route hostname that matches, most specific first, takes the first entry of its routes that holds, in the precedence of §7.9.</li></ul> GW-43, GW-59 and GW-62 do not change. |
 
 ### 12.49 M6 — Refusal lines of the gateway and the mesh (#762)
 
