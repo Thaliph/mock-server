@@ -268,7 +268,8 @@ multicast pod addresses. A route reaches only Services of its own namespace and 
 - **A route status tells that a Gateway exists.** A route that names a mimic Gateway of another namespace gets
   `NoMatchingParent` or `NotAllowedByListeners`. A route that names a missing Gateway gets none.
 - **No WebSocket and no `CONNECT`.** Both get `501`.
-- **Paths are not normalised.** `%2F`, `//` and other percent-encoded bytes reach the backend as received.
+- **Paths are not normalised.** `%2F` (except next to a dot segment), `//`, other percent-encoded bytes and the `;`
+  parameters of other segments reach the backend as received.
 - **The routing reserve is measured, not enforced in bytes.** A later dependency can make an allocation larger than
   measured, and the kubelet then restarts the pod. A request that waits for a slot of the in-flight cap adds latency
   for every client of that pod. Use replicas, and a load balancer or a WAF for limits per client.

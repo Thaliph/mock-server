@@ -8,8 +8,8 @@
 //! listener and the entry that it returns have a hostname that matches the request host, and
 //! their indexes are in the view. It also exercises `gateway::edge::{check, strip_request,
 //! strip_response}` and `gateway::host::request_host` on raw bytes without panics, and checks
-//! that an accepted path has no dot segment and no `\` (the plain rule of GW-47; the `..;` forms
-//! of #766 follow with #775).
+//! that an accepted path has no dot segment and no `\` (GW-47, with the `..;`, `..%3b` and
+//! `..%2f` forms of GW-78).
 
 #![no_main]
 
@@ -147,16 +147,20 @@ fn check_edge(data: &[u8]) {
         fields: &fields,
     });
     if accepted.is_ok() {
-        // The plain rule of GW-47. The `..;`, `%2e%2e;` forms of #766 are refused only once #775
-        // is merged: add them here with it.
+        // GW-47 and GW-78: `%2f` ends a segment, and a segment is cut at its first `;` or `%3b`.
         let (path, _) = split_target(target);
         let lower = path.to_ascii_lowercase();
         assert!(
             !lower.contains('\\') && !lower.contains('#') && !lower.contains("%5c"),
             "an accepted path has no backslash, fragment or encoded backslash"
         );
-        for segment in lower.split('/') {
-            let plain = segment.replace("%2e", ".");
+        for segment in lower.split('/').flat_map(|s| s.split("%2f")) {
+            let cut = segment.split(';').next().unwrap_or_default();
+            let plain = cut
+                .split("%3b")
+                .next()
+                .unwrap_or_default()
+                .replace("%2e", ".");
             assert!(
                 plain != "." && plain != "..",
                 "an accepted path has no dot segment"

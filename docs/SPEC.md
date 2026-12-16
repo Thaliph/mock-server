@@ -4980,11 +4980,15 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
     - an HTTP/1 absolute-form target whose authority differs from `Host`, and an HTTP/2
       request whose `host` field differs from `:authority` (after the normalisation above);
     - a path with a `.` or `..` segment, written plain or percent-encoded (`%2e` in any case),
-      or with `\`, `%5c` (any case) or `#`.
+      or with `\`, `%5c` (any case) or `#`. From #766, a segment whose part before the first
+      `;` or `%3b` (any case) is a `.` or `..` segment is also a dot segment. From #778,
+      `%2f` (any case) also ends a segment for this check. So the gateway refuses `..;`, `.;x`,
+      `%2e%2e;`, `..%3b` and `..%2f`.
 
     Other paths are matched as received (§7.9 "Routing"): `%2F` and `//` reach the route match
-    and the backend unchanged. A request with `Upgrade` (any value) or the method `CONNECT`, on
-    HTTP/1 or HTTP/2, gets `501` `x-mimic-error: unsupported`. On HTTP/1 that answer has
+    and the backend unchanged. The `;` parameters of other segments also reach them unchanged.
+    A request with `Upgrade` (any value) or the method `CONNECT`, on HTTP/1 or HTTP/2, gets
+    `501` `x-mimic-error: unsupported`. On HTTP/1 that answer has
     `connection: close`. The gateway does not relay WebSocket in #457 (§11.1).
   - **Strip of request fields.** Before the route match, the gateway removes every request
     field whose name starts with `x-mimic-` (any case) and every `mimic-load-run` field. Route
@@ -7308,10 +7312,13 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   route that names a missing Gateway gets none. Gateway names are not secret.
 - (M6, #457) **No WebSocket and no `CONNECT`.** The gateway answers every `Upgrade` and
   `CONNECT` with `501` `unsupported`. A later issue can add the relay.
-- (M6, #457) **Paths are not normalised.** The gateway refuses dot segments, backslashes and
-  `#` (§7.10 "Edge checks"). It sends `%2F`, `//` and other percent-encoded bytes to the
-  backend as received. A backend that decodes them can see another path than the one that the
-  route matched.
+- (M6, #457, #766, #778) **Paths are not normalised.** The gateway refuses dot segments,
+  backslashes and `#` (§7.10 "Edge checks"). The gateway also refuses a dot segment with a `;`
+  parameter (`..;`) and a dot segment next to `%2F` (`..%2F`). The gateway sends `%2F` in other
+  places, `//`, other percent-encoded bytes and the `;` parameters of other segments to the
+  backend as received. A backend that decodes them, or that removes the
+  parameters, can see another path than the one that the route matched. Such a backend stays
+  inside its own Service: the gateway sends nothing to a Service that no route names.
 - (M6, #457) **Fixed bounds and tuning.** From #457 the policy lets the controller set only
   `MIMIC_CONTROLLER_URL`, `MIMIC_CONTROLLER_CA` and `MIMIC_GATEWAY_NAME` besides the four
   variables of #456. So the gateway view has the default bounds of §10.2, and the gateway uses
@@ -9479,6 +9486,28 @@ examined, of the bytes of the item value plus one.
 | GW-81 | **U** (property, `proptest`, at least 1 024 cases, next to `mesh::route::table`). The oracle is the matcher before #780 (`query_equals`, `header_equals` and `decoded_equals`), kept as test code. The routes are up to 8, with up to 3 rules of up to 3 matches. A match has an optional path, an optional method, up to 3 header items and up to 3 query items. The names come from a small set with names equal in any case. The values use `,`, `+`, `%41`, `%4`, `%zz` and the empty value. A request has up to 128 query pairs, with empty pairs, pairs without `=` and repeated names. It has up to 8 field lines with repeated names in any case. <ul><li>`Table::select` gives the same `(route, rule)` as the oracle in the precedence order of §7.9.</li><li>`Matches::first` gives the same index as the oracle.</li></ul> |
 | GW-82 | **U** (`mesh::route::table` and `gateway::table`, the cap of 128 pairs). Route `q` has the match `PathPrefix /` with the query item `v` = `2`. Route `c` is newer and has the match `PathPrefix /` with no item. <ul><li>127 pairs `a=1`, then `v=2`, selects `q`.</li><li>128 pairs `a=1`, then `v=2`, selects `c`.</li><li>127 empty pairs (127 `&`), then `v=2`, selects `q`. 127 pairs `%zz=1`, then `v=2`, selects `q`.</li><li>`v=2`, then 500 pairs `a=1`, selects `q`.</li><li>With route `q` only, 128 pairs `a=1`, then `v=2`, give no match. `GatewayTable::select` gives the listener and no entry (`404` `no-route` of §7.10).</li><li>A route with the header item `x-v` = `2` holds for a request with 1 999 field lines `a: 1`, then `x-v: 2`.</li><li>`Table::select`, `GatewayTable::select` and `Matches::first` give these results.</li></ul> |
 
+#### Dot segments with a path parameter (#766)
+
+Spec text: §7.10 "Edge checks", §11.1 "Paths are not normalised". Levels and harness as in
+§12.48. GW-78 and GW-79 are #766. They add to GW-47 and GW-56. #778 adds the `%2f` paths of
+GW-78.
+
+**Decisions recorded on #766** (taken with the recommended option while the maintainer is away):
+1. A segment whose part before the first `;` is a `.` or `..` segment, plain or `%2e`, is a dot
+   segment. The gateway refuses it as decision 3 of #457 says: `400` `invalid-request`.
+2. `%3b` (any case) counts as `;`. A backend that decodes the path before it removes the
+   parameters reads `..%3b` as `..;`.
+3. The gateway does not remove or change path parameters. A `;` in another segment passes
+   unchanged.
+4. Only the gateway edge changes. The mesh sidecar does not check paths: its client is the app.
+5. From #778, `%2f` (any case) ends a segment for the dot test, because a backend that decodes
+   the path first reads it as `/`. `/a%2Fb` still passes unchanged.
+
+| ID | Criterion |
+|---|---|
+| GW-78 | **U** (`gateway::edge`, dot segments with a parameter). Each of these paths gives `400` `invalid-request`: `/a/..;/b`, `/a/.;/b`, `/a/..;x/b`, `/a/.;x=1/b`, `/a/%2e%2e;x/b`, `/a/%2E.;/b`, `/a/..%3b/b`, `/a/.%3Bx/b`, `/..;`, `/a/..;x;y/b`, `/a/..%3bx;y/b`, `/a/.;%3b/b`, `/p/..%2fi`, `/p/%2e%2e%2Fi` and `/p/x%2f..%2f..%2fi`. These targets pass unchanged: `/a;v=1/b`, `/a/b;c`, `/a/;x/b`, `/a/..b;c`, `/a/...;/b`, `/a/b?x=/..;/`, `/a%2Fb` and `/a/b%2fc`. |
+| GW-79 | **I** (gateway, in the process). The view has a route with the match `PathPrefix /public` to a fake backend. The targets `/public/..;/internal` and `/public/%2e%2e;/internal` are each sent with `GET` on their own connection, as raw HTTP/1 bytes and as HTTP/2 requests. <ul><li>Each request gets `400` with `x-mimic-error: invalid-request`.</li><li>Each HTTP/1 connection closes after the answer.</li><li>Each request writes one access line with `status` 400.</li><li>The fake backend receives no byte.</li><li>After that, `GET /public/a;v=1` gets `200`, and the backend receives the path `/public/a;v=1`.</li></ul> |
+
 ### 12.49 M6 — Refusal lines of the gateway and the mesh (#762)
 
 Spec text: §4.1 (limit 1 of mesh-routed HTTP/1), §7.10 "Access lines", §9 "Refusal lines",
@@ -9503,7 +9532,7 @@ change the result.
 | GW-71 | **I** (gateway, a `no-route` flood on HTTP/2). The view has the route `x.example.com` to a fake backend. One HTTP/2 connection with prior knowledge sends 500 requests to the host `nothing.invalid`, at most 32 at a time. Each request has a path with a token-shaped segment and a canary field value. `E` is the time in seconds from the first request to the last answer. 1.1 s after the last answer, the client sends one more request to `nothing.invalid`. <ul><li>Each of the 501 requests gets `404` with `x-mimic-error: no-route`.</li><li>The first 10 requests each write one access line with `direction: gateway` and `reason: no-route`.</li><li>The access lines with `reason: no-route` are at most `10 × (⌈E⌉ + 1) + 1`.</li><li>At least one WARN `refusal log limit reached` has `direction: gateway`, `reason: no-route` and `suppressed` above 0. It is not an access line (`target` is not `access`).</li><li>The `no-route` access lines plus the `suppressed` values are 501. The growth of `mimic_http_requests_total{direction="gateway",status_class="4xx"}` is also 501.</li><li>10 requests to `x.example.com`, sent during the flood, each write one access line with `status` 200.</li><li>No log line holds the canary field value or the token-shaped segment (the access line redacts it).</li></ul> |
 | GW-72 | **I** (gateway, HTTP/1 refusals). Each request is raw bytes on its own connection: 30 heads with `obs-fold`, 30 complete heads of 65 KiB, 30 requests with `Transfer-Encoding: gzip, chunked` and 30 requests with `Upgrade: websocket`. 1.1 s after the last answer, the client sends one more of each kind. <ul><li>Each request gets its answer of GW-19 or GW-56 (`400`, `431`, `400`, `501`), and its connection closes.</li><li>The access line of a `400` or `431` answer has `reason: invalid-request`. The access line of a `501` answer has `reason: unsupported`.</li><li>The `invalid-request` access lines plus the `suppressed` values of the WARN lines with `reason: invalid-request` are 93. The growth of `mimic_http_requests_total{direction="gateway",status_class="4xx"}` is also 93.</li><li>The same sum for `unsupported` is 31. The growth of `status_class="5xx"` is also 31.</li><li>Each WARN line has `direction: gateway`.</li></ul> |
 | GW-73 | **I** (mesh sidecar, the same limit). The app sends 40 heads with `obs-fold`, each on its own connection, and 40 requests on one keep-alive connection to a Service whose route matches nothing. 1.1 s after the last answer, the app sends one more of each kind. <ul><li>Each head gets `400` `invalid-request` and each request gets `404` `no-route`, as before #762.</li><li>The refused heads write access lines with `result: unframed` and `reason: invalid-request`.</li><li>For each of the two reasons, the access lines plus the `suppressed` values of its WARN lines are 41. The growth of `mimic_mesh_requests_total` with that `reason` is also 41.</li><li>Each WARN line has `direction: outbound`.</li><li>The existing mesh tests that send 10 refusals of one pair or fewer keep their exact line counts.</li></ul> |
-| GW-74 | **U** (property, `proptest`, next to `mimic-sidecar` `mesh::gate`). A scripted stream gives an input in reads of random sizes, with `Pending` between some reads. A driver polls the `Gate` with read buffers of random sizes, from 1 byte to 16 KiB. When the `Gate` answers `Pending` after a stop, the driver calls `Progress::finish` once for each head that passed. The input is a mix of valid HTTP/1 heads with bodies, refused heads and random bytes. The `upgrades` flag is random. Two properties apply. <ul><li>(1) For a stream whose heads are all within `HEAD_LIMIT`: the bytes that the `Gate` gives are exactly the bytes that one `Reader::feed` call on the whole input passes. No byte is lost or given twice.</li><li>(1) The verdict (the `Stop`) and the held bytes are the verdict and the held bytes of that one call. The held bytes are cut at the bytes that the `Gate` read when it stopped.</li><li>(2) For a first head over `HEAD_LIMIT`: for each read pattern, the `Gate` gives `Refused` with `HeadTooLarge`, and it gives no byte of that head. The refusal carries no parsed request. Reason for the two properties: one `Reader::feed` call on a whole input that is too large can answer `BadStartLine`, but the sidecar reads only through the `Gate`, in reads of at most 16 KiB.</li><li>After a stop, the `Gate` gives end of file only when every head that passed is finished. Before that it answers `Pending`.</li><li>After the read that gives the stop, the `Gate` does not read the stream again.</li><li>Without a stop, the `Gate` gives end of file after the last byte of the stream.</li><li>After end of file or a stop, `in_head` is `false`.</li><li>There is no panic.</li></ul> The test runs in `cargo test` with the default number of cases. |
+| GW-74 | **U** (property, `proptest`, next to `mimic-sidecar` `mesh::gate`). A scripted stream gives an input in reads of random sizes, with `Pending` between some reads. A driver polls the `Gate` with read buffers of random sizes, from 1 byte to 16 KiB. When the `Gate` answers `Pending` after a stop, the driver calls `Progress::finish` once for each head that passed. The input is a mix of valid HTTP/1 heads with bodies, refused heads and random bytes. The `upgrades` flag is random. Two properties apply. <ul><li>(1) For a stream whose heads are all within `HEAD_LIMIT`: the bytes that the `Gate` gives are exactly the bytes that one `Reader::feed` call on the whole input passes. No byte is lost or given twice.</li><li>(1) The verdict (the `Stop`) and the held bytes are the verdict and the held bytes of that one call. The held bytes are cut at the bytes that the `Gate` read when it stopped.</li><li>(2) For a first head over `HEAD_LIMIT`: for each read pattern, the `Gate` gives `Refused` with `HeadTooLarge`, and it gives no byte of that head. The refusal carries no parsed request. Reason for the second property: it states the refusal itself and does not compare it with a reference call. A head over `HEAD_LIMIT` always gets `HeadTooLarge` and no parsed request, also when its end is in the read that crosses the limit.</li><li>After a stop, the `Gate` gives end of file only when every head that passed is finished. Before that it answers `Pending`.</li><li>After the read that gives the stop, the `Gate` does not read the stream again.</li><li>Without a stop, the `Gate` gives end of file after the last byte of the stream.</li><li>After end of file or a stop, `in_head` is `false`.</li><li>There is no panic.</li></ul> The test runs in `cargo test` with the default number of cases. |
 
 ## 13. Test strategy
 

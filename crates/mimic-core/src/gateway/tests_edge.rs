@@ -1,4 +1,4 @@
-//! GW-47: the edge checks of the gateway (spec §7.10 "Edge checks", "Strip of request
+//! GW-47, GW-78: the edge checks of the gateway (spec §7.10 "Edge checks", "Strip of request
 //! fields"): smuggling, ambiguous authorities and paths, `Upgrade` and `CONNECT`.
 
 use std::net::IpAddr;
@@ -264,6 +264,58 @@ fn gw_47_other_paths_pass_unchanged() {
 }
 
 #[test]
+fn gw_78_dot_segments_with_a_parameter_give_400() {
+    for path in [
+        "/a/..;/b",
+        "/a/.;/b",
+        "/a/..;x/b",
+        "/a/.;x=1/b",
+        "/a/%2e%2e;x/b",
+        "/a/%2E.;/b",
+        "/a/..%3b/b",
+        "/a/.%3Bx/b",
+        "/..;",
+        // The cut is at the first delimiter, `;` or `%3b`, whichever comes first.
+        "/a/..;x;y/b",
+        "/a/..%3bx;y/b",
+        "/a/.;%3b/b",
+        // `%2f` ends a segment for the dot test (#778).
+        "/p/..%2fi",
+        "/p/%2e%2e%2Fi",
+        "/p/x%2f..%2f..%2fi",
+    ] {
+        assert_eq!(h1(path, &[HOST]), BAD, "{path:?}");
+        assert_eq!(
+            at(Version::Http2, "GET", path, Some("a.example.com"), &[]),
+            BAD,
+            "h2 {path:?}"
+        );
+    }
+}
+
+#[test]
+fn gw_78_other_parameters_pass_unchanged() {
+    for path in [
+        "/a;v=1/b",
+        "/a/b;c",
+        "/a/;x/b",
+        "/a/..b;c",
+        "/a/...;/b",
+        "/a/b?x=/..;/",
+        "/a%2Fb",
+        "/a/b%2fc",
+    ] {
+        // `check` reads the target only; GW-79 shows that the backend gets it unchanged.
+        assert_eq!(h1(path, &[HOST]), Ok(name("a.example.com")), "{path:?}");
+        assert_eq!(
+            at(Version::Http2, "GET", path, Some("a.example.com"), &[]),
+            Ok(name("a.example.com")),
+            "h2 {path:?}"
+        );
+    }
+}
+
+#[test]
 fn gw_47_upgrade_and_connect_give_501() {
     let unsupported = Err(Reason::Unsupported);
     assert_eq!(h1("/", &[HOST, ("Upgrade", b"websocket")]), unsupported);
@@ -361,14 +413,19 @@ fn gw_47_strip_names() {
 // Properties: the edge is the internet-facing input check, so it gets any input.
 
 /// A path built from the pieces that read in two ways, judged by an oracle written here: the
-/// segments with each `%2e` read as a dot.
+/// segments (`%2f` ends one too), each cut at its first `;` or `%3b`, with each `%2e` read as
+/// a dot.
 fn adversarial_path() -> impl Strategy<Value = String> {
     let piece = prop::sample::select(vec![
         "", ".", "..", "%2e", "%2E", "%2e%2E", ".%2e", "%2e.", "...", "a", ".a", "a.", "..a",
-        "%2F", "%2f..", "%5c", "%5C", "%5", "%", "%2", "\\", "#", "é", "a%2eb", ";", "..;",
+        "%2F", "%2f..", "%5c", "%5C", "%5", "%", "%2", "\\", "#", "é", "a%2eb", ";", "..;", ".;x",
+        "%2e%2E;", "..%3b", ".%3Bx", "a;v", "...;", "..;x;y", "..%3bx;y", ".;%3b", "..%2fi",
+        "%2E.%2F", "x%2f..",
     ]);
+    // A segment of 1 or 2 pieces, so that one segment can hold two delimiters.
+    let segment = prop::collection::vec(piece, 1..3).prop_map(|p| p.concat());
     (
-        prop::collection::vec(piece, 0..6),
+        prop::collection::vec(segment, 0..6),
         prop::option::of(prop::sample::select(vec![
             "x=../b", "x=%5c", "#y", "", "a/./b",
         ])),
@@ -391,7 +448,14 @@ fn oracle_ambiguous(target: &str) -> bool {
         || lower.contains("%5c")
         || lower
             .split('/')
-            .map(|s| s.replace("%2e", "."))
+            .flat_map(|s| s.split("%2f"))
+            .map(|s| s.split(';').next().unwrap_or_default())
+            .map(|s| {
+                s.split("%3b")
+                    .next()
+                    .unwrap_or_default()
+                    .replace("%2e", ".")
+            })
             .any(|s| s == "." || s == "..")
 }
 

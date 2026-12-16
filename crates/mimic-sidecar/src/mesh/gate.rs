@@ -212,3 +212,262 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Gate<S> {
         Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
+
+    use futures::task::noop_waker;
+    use mimic_core::proxy::http1::{HEAD_LIMIT, Reason};
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// A stream that gives `chunks` in order, with `Pending` before the chunks marked, then end of
+    /// file. It counts the bytes it gave, and the polls that come after the gate's verdict.
+    struct Script {
+        chunks: VecDeque<(bool, Vec<u8>)>,
+        given: Arc<AtomicUsize>,
+        verdict: Arc<Mutex<Option<Verdict>>>,
+        late: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for Script {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let stopped = self
+                .verdict
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|v| v.lock().unwrap().is_some());
+            if stopped {
+                self.late.fetch_add(1, Ordering::SeqCst);
+            }
+            let Some((pending, chunk)) = self.chunks.front_mut() else {
+                return Poll::Ready(Ok(()));
+            };
+            if std::mem::take(pending) {
+                return Poll::Pending;
+            }
+            let n = chunk.len().min(buf.remaining());
+            buf.put_slice(&chunk[..n]);
+            chunk.drain(..n);
+            if chunk.is_empty() {
+                self.chunks.pop_front();
+            }
+            self.given.fetch_add(n, Ordering::SeqCst);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn head(text: &str) -> Vec<u8> {
+        text.as_bytes().to_vec()
+    }
+
+    /// One piece of the input: a valid request with its body, a refused head, a head that leaves
+    /// `hyper`, or random bytes. No head is longer than `HEAD_LIMIT`: the second property
+    /// covers those.
+    fn segment() -> impl Strategy<Value = Vec<u8>> {
+        prop_oneof![
+            4 => Just(head("GET /a HTTP/1.1\r\nHost: x\r\n\r\n")),
+            4 => proptest::collection::vec(any::<u8>(), 0..300).prop_map(|body| {
+                let mut out = head(&format!(
+                    "POST /b HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                ));
+                out.extend(body);
+                out
+            }),
+            3 => proptest::collection::vec(any::<u8>(), 1..200).prop_map(|body| {
+                let mut out = head("POST /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n");
+                out.extend(head(&format!("{:x}\r\n", body.len())));
+                out.extend(body);
+                out.extend(head("\r\n0\r\n\r\n"));
+                out
+            }),
+            1 => Just(head("GET / HTTP/1.1\r\nHost: x\r\n folded\r\n\r\n")),
+            1 => Just(head("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n")),
+            1 => Just(head("NOT A REQUEST\r\n\r\n")),
+            1 => Just(head("GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n")),
+            1 => Just(head("GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")),
+            1 => Just(head("CONNECT a:1 HTTP/1.1\r\nHost: a:1\r\n\r\n")),
+            2 => proptest::collection::vec(any::<u8>(), 0..64),
+        ]
+    }
+
+    /// The chunks of `input` of the given sizes (the last one takes the rest), each with a
+    /// "Pending first" flag.
+    fn script(input: &[u8], cuts: &[(usize, bool)]) -> VecDeque<(bool, Vec<u8>)> {
+        let mut rest = input;
+        let mut chunks = VecDeque::new();
+        for &(size, pending) in cuts {
+            let n = size.min(rest.len());
+            if n == 0 {
+                break;
+            }
+            chunks.push_back((pending, rest[..n].to_vec()));
+            rest = &rest[n..];
+        }
+        if !rest.is_empty() {
+            chunks.push_back((false, rest.to_vec()));
+        }
+        chunks
+    }
+
+    /// What the driver saw: the bytes read, the verdict, and the facts the properties compare.
+    struct Run {
+        out: Vec<u8>,
+        verdict: Option<(Stop, Vec<u8>)>,
+        /// Bytes the stream had given when the verdict appeared.
+        at_stop: Option<usize>,
+        /// Stream polls after the verdict appeared.
+        late: usize,
+        given: usize,
+        eof: bool,
+        in_head: bool,
+    }
+
+    /// Drives a `Gate` over `input` with read buffers of the sizes of `bufs` (cycled), and, after
+    /// a stop, finishes `heads` requests one by one, checking that it stays `Pending` until the
+    /// last.
+    fn drive(
+        input: &[u8],
+        cuts: &[(usize, bool)],
+        bufs: &[usize],
+        upgrades: bool,
+        heads: usize,
+    ) -> Result<Run, TestCaseError> {
+        let given = Arc::new(AtomicUsize::new(0));
+        let late = Arc::new(AtomicUsize::new(0));
+        let watch = Arc::new(Mutex::new(None));
+        let stream = Script {
+            chunks: script(input, cuts),
+            given: given.clone(),
+            verdict: watch.clone(),
+            late: late.clone(),
+        };
+        let progress = Arc::new(Progress::default());
+        let (in_head_tx, in_head) = watch::channel(false);
+        let (mut gate, verdict) = Gate::new_with(
+            stream,
+            Reader::new(),
+            move || upgrades,
+            progress.clone(),
+            Some(in_head_tx),
+        );
+        *watch.lock().unwrap() = Some(verdict.clone());
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut run = Run {
+            out: Vec::new(),
+            verdict: None,
+            at_stop: None,
+            late: 0,
+            given: 0,
+            eof: false,
+            in_head: true,
+        };
+        let mut finished = 0;
+        for turn in 0..(input.len() * 2 + 100_000) {
+            let mut storage = vec![0u8; bufs[turn % bufs.len()]];
+            let mut buf = ReadBuf::new(&mut storage);
+            let poll = Pin::new(&mut gate).poll_read(&mut cx, &mut buf);
+            if run.verdict.is_none() {
+                run.verdict = verdict.lock().unwrap().clone();
+                if run.verdict.is_some() {
+                    run.at_stop = Some(given.load(Ordering::SeqCst));
+                }
+            }
+            match poll {
+                Poll::Ready(Ok(())) if buf.filled().is_empty() => {
+                    run.eof = true;
+                    break;
+                }
+                Poll::Ready(Ok(())) => run.out.extend_from_slice(buf.filled()),
+                Poll::Ready(Err(e)) => return Err(TestCaseError::fail(format!("read error: {e}"))),
+                Poll::Pending if run.verdict.is_some() => {
+                    prop_assert!(finished < heads, "Pending with every head finished");
+                    progress.finish();
+                    finished += 1;
+                }
+                Poll::Pending => {}
+            }
+        }
+        run.late = late.load(Ordering::SeqCst);
+        run.given = given.load(Ordering::SeqCst);
+        run.in_head = *in_head.borrow();
+        prop_assert_eq!(finished, if run.verdict.is_some() { heads } else { 0 });
+        Ok(run)
+    }
+
+    proptest! {
+        #[test]
+        fn gw_74_any_reads_of_a_stream_give_the_bytes_and_verdict_of_one_feed(
+            segments in proptest::collection::vec(segment(), 0..6),
+            cuts in proptest::collection::vec((1usize..3000, any::<bool>()), 0..40),
+            bufs in proptest::collection::vec(1usize..=16 * 1024, 1..8),
+            upgrades in any::<bool>(),
+        ) {
+            let input = segments.concat();
+            let mut whole = Reader::new();
+            let mut passed = Vec::new();
+            let stop = whole.feed(&input, upgrades, &mut passed);
+
+            let run = drive(&input, &cuts, &bufs, upgrades, whole.heads())?;
+
+            prop_assert!(run.eof, "the gate gave no end of file");
+            prop_assert!(!run.in_head, "in_head is still true at the end");
+            prop_assert_eq!(&run.out, &passed);
+            match (&run.verdict, stop) {
+                (None, None) => {
+                    // End of file came after the last byte of the stream.
+                    prop_assert_eq!(run.given, input.len());
+                }
+                (Some((got, held)), Some(want)) => {
+                    prop_assert_eq!(got, &want);
+                    let given = run.at_stop.unwrap();
+                    // The gate saw `given` bytes: the held bytes are the whole feed's, cut there.
+                    let unseen = input.len() - given;
+                    prop_assert_eq!(held.as_slice(), &whole.held()[..whole.held().len() - unseen]);
+                    // No read of the stream after the one that gave the stop.
+                    prop_assert_eq!(run.late, 0);
+                    prop_assert_eq!(run.given, given);
+                }
+                (got, want) => prop_assert!(false, "verdict {:?}, one feed {:?}", got, want),
+            }
+        }
+
+        #[test]
+        fn gw_74_a_head_over_the_limit_is_refused_for_any_reads(
+            over in prop_oneof![1usize..300, 1usize..70_000],
+            ended in any::<bool>(),
+            tail in proptest::collection::vec(segment(), 0..3),
+            cuts in proptest::collection::vec((1usize..20_000, any::<bool>()), 0..40),
+            bufs in proptest::collection::vec(1usize..=16 * 1024, 1..8),
+            upgrades in any::<bool>(),
+        ) {
+            // A first head of `HEAD_LIMIT + over` bytes before its end, with or without the end.
+            let start = head("GET / HTTP/1.1\r\nHost: x\r\nX: ");
+            let mut input = start.clone();
+            input.extend(std::iter::repeat_n(b'a', HEAD_LIMIT + over - start.len()));
+            if ended {
+                input.extend(head("\r\n\r\n"));
+                input.extend(tail.concat());
+            }
+
+            let run = drive(&input, &cuts, &bufs, upgrades, 0)?;
+
+            prop_assert!(run.eof, "the gate gave no end of file");
+            prop_assert!(run.out.is_empty(), "the gate passed {} bytes", run.out.len());
+            let want = Stop::Refused { reason: Reason::HeadTooLarge, request: None };
+            prop_assert_eq!(run.verdict.as_ref().map(|(stop, _)| stop), Some(&want));
+            prop_assert_eq!(run.late, 0);
+            prop_assert_eq!(run.given, run.at_stop.unwrap());
+        }
+    }
+}
