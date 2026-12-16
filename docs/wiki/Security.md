@@ -335,6 +335,9 @@ The main ones (full list: [the spec](https://github.com/Thaliph/mock-server/blob
   `DELETE` dropped without an answer is sent to another pod, so an app can see one request twice; until the
   retry budget (#446) a reset that every tier propagates can cost 4 tries per tier. A response the sidecar
   cannot frame closes the inbound connection while the mesh is on. See [Mesh](Mesh#limits).
+- **Only the first 128 query pairs are matched.** The route and fault matches of the mesh and the gateway read
+  only the first 128 pairs of a query. A query item on a later pair does not hold: the request goes to another
+  match or gets `404` `no-route`. A backend still reads every pair.
 - **Capture is not a security boundary**: an app container with `NET_ADMIN`, or whose image runs as
   UID 1337 without declaring it, escapes the redirection.
 - **Mock.** Whoever may create or edit a `MimicWorkload` in a namespace decides the egress of every

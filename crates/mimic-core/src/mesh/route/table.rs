@@ -522,10 +522,15 @@ impl Fields {
     }
 }
 
-/// The pairs of `query`, decoded (`+` stays `+`). A pair with an invalid escape is left out.
+/// The pairs of a query that a match reads: 8 times the 16 query items of one match (spec §11.1
+/// "Only the first 128 query pairs are matched", GW-82).
+const MAX_QUERY_PAIRS: usize = 128;
+
+/// The first [`MAX_QUERY_PAIRS`] pairs of `query`, decoded (`+` stays `+`). A pair with an invalid
+/// escape is left out, but it counts.
 fn read_query(query: Option<&str>) -> Sorted {
     let mut kept = Sorted::default();
-    for pair in query.unwrap_or("").split('&') {
+    for pair in query.unwrap_or("").split('&').take(MAX_QUERY_PAIRS) {
         #[cfg(test)]
         count_steps(pair.len() + 1);
         let (n, v) = pair.split_once('=').unwrap_or((pair, ""));
