@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 
 use super::host::{self, Host};
 use super::view::{GatewayView, ListenerView};
+#[cfg(test)]
+use crate::mesh::route::count_steps;
 use crate::mesh::route::{RequestParts, Table};
 
 /// The selection tables of one gateway view.
@@ -22,6 +24,8 @@ struct Listener {
     table: Table,
     /// The distinct route hostnames, most specific first.
     groups: Vec<Group>,
+    /// `l.routes.len()`: the length of the per-request rank vector.
+    routes: usize,
 }
 
 struct Group {
@@ -76,22 +80,33 @@ impl GatewayTable {
             .get(&port)?
             .iter()
             .find(|l| host::matches(&l.hostname, host))?;
-        let hit = listener
+        // Rank of a route: the index of its first matching group. One scan of the entries then
+        // gives the lowest (rank, position), as one `select_where` for each group did (GW-75).
+        let mut matching = listener
             .groups
             .iter()
-            .filter(|g| host::matches(&g.hostname, host))
-            .find_map(|g| {
-                listener
-                    .table
-                    .select_where(req, |r| {
-                        u32::try_from(r).is_ok_and(|idx| g.routes.binary_search(&idx).is_ok())
-                    })
-                    .map(|(route, rule)| Hit {
-                        hostname: &g.hostname,
-                        route,
-                        rule,
-                    })
-            });
+            .enumerate()
+            .filter(|(_, g)| host::matches(&g.hostname, host));
+        let hit = matching.next().and_then(|(first_index, first)| {
+            let floor = u32::try_from(first_index).ok()?;
+            let mut rank = vec![u32::MAX; listener.routes];
+            for (g, group) in std::iter::once((first_index, first)).chain(matching) {
+                #[cfg(test)]
+                count_steps(group.routes.len());
+                let Ok(g) = u32::try_from(g) else { continue };
+                for &r in &group.routes {
+                    if let Some(slot) = rank.get_mut(r as usize).filter(|s| **s == u32::MAX) {
+                        *slot = g;
+                    }
+                }
+            }
+            let (route, rule, g) = listener.table.select_ranked(req, &rank, floor)?;
+            Some(Hit {
+                hostname: &listener.groups.get(g as usize)?.hostname,
+                route,
+                rule,
+            })
+        });
         Some(Choice {
             listener: listener.index,
             hit,
@@ -126,5 +141,6 @@ fn build_listener(index: usize, l: &ListenerView) -> Listener {
         hostname: l.hostname.clone(),
         table,
         groups,
+        routes: l.routes.len(),
     }
 }
