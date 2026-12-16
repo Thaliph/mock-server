@@ -4,7 +4,8 @@
 //! Feeds both raw inputs and mutated copies of the seed gateway view to `GatewayView::from_json`,
 //! verifying short error messages, canonical round-trip fixed points, and the lookup property of
 //! `GatewayTable::select` (GW-62): with a port, a host and a target taken from the input (its
-//! query and its lines with a `:` as the request side of the matches, #780), the
+//! query and its lines with a `:` as the request side of the matches, #780, also given to
+//! `Matches::first` over every match of the view, #791), the
 //! listener and the entry that it returns have a hostname that matches the request host, and
 //! their indexes are in the view. It also exercises `gateway::edge::{check, strip_request,
 //! strip_response}` and `gateway::host::request_host` on raw bytes without panics, and checks
@@ -18,7 +19,7 @@ use mimic_core::gateway::edge::{EdgeRequest, Version, check, strip_request, stri
 use mimic_core::gateway::host::{self, Host, request_host};
 use mimic_core::gateway::table::GatewayTable;
 use mimic_core::gateway::view::GatewayView;
-use mimic_core::mesh::route::{RequestParts, split_target};
+use mimic_core::mesh::route::{Matches, RequestParts, split_target};
 use mimic_core::mesh::view::etag;
 
 const SEED: &str = include_str!("../seeds/gateway/view");
@@ -60,6 +61,18 @@ fn check_lookup(view: &GatewayView, table: &GatewayTable, port: u16, host: &Host
         query,
         headers: &headers,
     };
+    // The fault matcher (`Matches::first`) over every match of the view, on the same request.
+    let matches: Vec<_> = view
+        .listeners
+        .values()
+        .flatten()
+        .flat_map(|l| &l.routes)
+        .flat_map(|r| &r.rules)
+        .flat_map(|r| &r.matches)
+        .collect();
+    if let Some(i) = Matches::new(matches.iter().map(|m| Some(*m))).first(&parts) {
+        assert!(i < matches.len(), "the first match is in the list");
+    }
     let Some(choice) = table.select(port, host, &parts) else {
         return;
     };
