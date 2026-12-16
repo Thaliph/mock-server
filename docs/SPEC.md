@@ -3888,6 +3888,16 @@ no insignificant whitespace):
     is ignored), the first pair of a name being the one compared; the header fields by name in
     any case, the value of a name being its field lines in the order received joined by `,`
     (no space). The `Host` or `:authority` is never compared (`hostnames` are ignored, §7.9 "Routes").
+    From #780 the match reads only the first 128 pairs of the split. A query item whose name
+    is only in a pair after the 128th does not hold. The request is not refused: the other
+    matches are tried as usual (GW-82, §11.1 "Only the first 128 query pairs are matched").
+  - **Cost of a selection** (#780). Before the matcher tries a match with a header or query
+    item, it reads the query and the header fields of the request once. It keeps the decoded
+    first pair of each name and the field lines of each name. Each item then compares its value
+    with the kept value of its name. So one selection reads each byte of the query and of the
+    header fields at most once, plus the item values of the matches that it tries (GW-80). The
+    result is the same as the rules above give (GW-81). The fault matcher of "Fault injection"
+    and the gateway (§7.10 "Route selection") use the same rule.
   - **A match holds** when all of its items hold: `path` `Exact` equal to the path; `PathPrefix`
     `/` always, else the prefix with one trailing `/` removed equal to the path or to the start
     of the path followed by `/` (so `/cart` matches `/cart`, `/cart/` and `/cart/1`, not
@@ -4927,7 +4937,9 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
     entry whose hostname matches the host and whose match holds wins (Gateway API: rules of the
     route with the most specific matching hostname come first). If none wins, the gateway
     answers `404` `no-route`. An IP literal host matches only `*`. `mimic-core`
-    `gateway::table` builds this order once per view and per port, never per request.
+    `gateway::table` builds this order once per view and per port, never per request. The
+    request side of a match follows §7.9 "Cost of a selection": a selection reads the query and
+    the header fields of the request once, whatever the number of entries (#780, GW-80).
   - **Stale view.** If the view is older than `MIMIC_MESH_STALE_AFTER`, the routes still apply.
     Each try then goes to the ClusterIP of the drawn backend, counted as a fallback. A headless
     backend keeps the pods of the stale view.
@@ -7310,6 +7322,12 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
 - (M6, #457) **A stale view keeps its routes.** While the controller is down, the gateway keeps
   the routes of its last view and sends each request to the backend's ClusterIP. A gateway pod
   that starts while the controller is down never becomes ready.
+- (M3, M6, #780) **Only the first 128 query pairs are matched.** The route matcher of the mesh,
+  of the faults and of the gateway reads only the first 128 pairs of a query (§7.9 "Routing").
+  A query item on a name that only a later pair holds does not hold. The request then goes to
+  another match, or it gets `404` `no-route`. The client controls its query, so it can only
+  reach a route that it can reach when it omits the pair. A backend still reads every pair.
+  So a backend can read a parameter that the route did not match.
 - (#613) **Valkey is trusted.** Whoever can write to Valkey (with its password, or with an
   `exec` in its pod) reads the redacted data of every namespace. That person also changes the
   recordings, and so decides the mock answers of every deployment in mock, within the egress
@@ -9291,8 +9309,9 @@ Thus a mocked request gets `599`.
 
 Design: `docs/design/mimic-mesh.md` §5, §15. Spec text: §2 (components, prerequisites), §7.10,
 §9, §10.2, §10.3, §11, §11.1 (M6). Levels as in §12.2, plus **D** (review). GW-01 to GW-39 are
-#456; the HTTP data plane (#457) takes GW-40 to GW-69, the refusal lines (#762) GW-70 to GW-74,
-HTTPS listeners (#458) GW-80 and after.
+#456; the HTTP data plane (#457) takes GW-40 to GW-69, the refusal lines (#762) GW-70 to GW-74.
+The fixes that follow #457 take the next free ID from GW-75 to GW-99 (#780: GW-80 to GW-82).
+HTTPS listeners (#458) take GW-100 and after (moved by #780, see §12.48 "Request side of a match").
 Out of scope: route attachment, the gateway view and request routing (#457); HTTPS, certificates
 and `ProtocolConflict` (#458); GRPCRoute, TLSRoute, ListenerSets, `spec.addresses`,
 `spec.infrastructure` propagation and HPA on gateways (§11.1). In the **I** tests of the
@@ -9422,6 +9441,40 @@ backends (each answers its own name and the request fields that it received).
 | GW-67 | **M** (benchmark, recorded on #457). `scripts/bench.sh` accepts the setup `gateway`: a fortio pod that is not injected calls the gateway Service, and the route sends to a backend of 3 injected pods in mode `discovery`. It runs HTTP/1 and `h2c` at 50, 100 and 200 rps, after the `mesh-lb` setup of the same run. The routing check of BEN-12 uses the gateway's `mimic_mesh_endpoint_requests_total` (each pod above 0). The result records `within_budget`: the gateway p99 is at most the `mesh-lb` p99 plus 1 ms at 200 rps. The JSON and the table row follow BEN-07 and BEN-16. |
 | GW-68 | **D** (documentation review). `docs/wiki/Gateway.md` has a quick start: an HTTPRoute with `hostnames` attached to a Gateway, `allowedRoutes` (`Same`, `All` and the §11.1 limit), a cross-namespace backend with its ReferenceGrant, and how to read the route and listener status. It also says: what the edge refuses (`400`, `501`) and why; the fields that the gateway strips; the forwarding fields; readiness without a view; and a NetworkPolicy example for the gateway pods (ingress on the listener ports, the admin port from the monitoring namespace only, egress to DNS, to the sidecar API port of the controller and to the backend namespaces). `Security.md`: the token of the gateway pod, the three allowances of the policy, the §11.1 limits of #457. `Monitoring.md`: `direction="gateway"` and its `authority` label. `Troubleshooting.md`: `NotAllowedByListeners`, `NoMatchingListenerHostname`, `NoMatchingParent`, `404` `no-route` at the gateway, a gateway not ready. `CHANGELOG.md` *Unreleased*: the data plane, the endpoint, the new variables and the policy change. |
 | GW-69 | **D** (security review by the reviewer agent). #457 adds no RBAC rule (GW-21 render). The gateway pod has only the audience-bound projected token, no Kubernetes API token and no capability (GW-51, GW-63). The policy admits exactly the three allowances (GW-66). Request smuggling and ambiguous requests are refused before any backend (GW-47, GW-56, GW-62). Slow clients and floods are bounded, and routing keeps the memory budget of #574 (GW-19, GW-28, GW-58, GW-59). No pod address, pod name, `x-mimic-*` signal or hostname leaks to a client or a route author (GW-41, GW-46, GW-57). Labels and logs hold no client string (GW-61). Routing reaches only consented Services and no special address (GW-41, GW-44, GW-65). The view endpoint answers only the gateway's pods (GW-49). The `h2` and `hyper` versions in `Cargo.lock` have no open RustSec advisory. The §11.1 limits of #457 are written. |
+
+#### Request side of a match (#780)
+
+Spec text: §7.9 "Routing" ("Request seen by the match", "Cost of a selection"), §7.10 "Route
+selection", §11.1 "Only the first 128 query pairs are matched". Levels and harness as in §12.48.
+GW-80 to GW-82 are #780. They add to GW-75, RTE-40 and FLT-07. #780 needs GW-75 (#764) first:
+the gateway then calls the matcher once per request.
+
+**Decisions recorded on #780** (taken with the recommended option while the maintainer is away):
+1. The matcher reads the query and the header fields once per selection. It keeps them in two
+   small sorted lists. The fix is in `mimic-core` `mesh::route::table` only.
+2. The matcher reads at most the first 128 query pairs. The pairs come from the split on `&`.
+   Empty pairs, repeated names and pairs with an invalid escape count. 128 is 8 times the 16
+   query items of one match. It bounds the work and the memory of the list, whatever the query.
+3. Over the cap, a query item on a later pair does not hold. The request is never refused for
+   it. The header fields have no cap: the 64 KiB head bounds them.
+4. The mesh sidecar and the faults get the same fix, because they use the same matcher.
+5. The ranges of IDs: the fixes that follow #457 take GW-75 to GW-99. #458 moves to GW-100,
+   because it has no criterion yet. So the next fix does not move #458 again.
+
+The **test counter** of GW-75 also counts, from #780:
+- one unit for each byte that the matcher reads from the query or the header fields of
+  `RequestParts`;
+- one unit for each byte of a kept request value that an item compares, plus one per item.
+
+In GW-80, `Q` is the number of bytes of the query and `H` the number of bytes of the header
+fields (names and values). `V` is the sum, over the header and query items of the entries
+examined, of the bytes of the item value plus one.
+
+| ID | Criterion |
+|---|---|
+| GW-80 | **U** (`gateway::table` and `mesh::route::table`, the cost of the request side). View Q: one listener without hostname on port 80 holds the routes with the hostname `q.example`. Each route has 16 rules of 64 matches. Each match has no path and the one query item `never` = `1`. The view has as many routes as `GatewayView::from_json` accepts (at most 4 MiB). View H is the same with the one header item `x-never` = `1`. Each view has E entries and R routes. <ul><li>In view Q, `GET` to `q.example` with the query `never=` and 59 994 bytes `x` gets the listener and no entry, in at most E + 16 × R + Q + V units.</li><li>In view Q, `GET` to `q.example` with 15 000 pairs `a=1` joined by `&` gets the listener and no entry, in at most E + 16 × R + Q + V units.</li><li>In view H, `GET` to `q.example` with 2 000 field lines `x-never: 0` gets the listener and no entry, in at most E + 16 × R + H + V units. With 1 field line, the bound is the same.</li><li>`Table::from_rules` of the routes of view Q and of view H, with `Table::select` for the same requests, gives `None` in at most E + Q + H + V units.</li></ul> The matcher of GW-75 gives about E × Q units, so the test fails with it. |
+| GW-81 | **U** (property, `proptest`, at least 1 024 cases, next to `mesh::route::table`). The oracle is the matcher before #780 (`query_equals`, `header_equals` and `decoded_equals`), kept as test code. The routes are up to 8, with up to 3 rules of up to 3 matches. A match has an optional path, an optional method, up to 3 header items and up to 3 query items. The names come from a small set with names equal in any case. The values use `,`, `+`, `%41`, `%4`, `%zz` and the empty value. A request has up to 128 query pairs, with empty pairs, pairs without `=` and repeated names. It has up to 8 field lines with repeated names in any case. <ul><li>`Table::select` gives the same `(route, rule)` as the oracle in the precedence order of §7.9.</li><li>`Matches::first` gives the same index as the oracle.</li></ul> |
+| GW-82 | **U** (`mesh::route::table` and `gateway::table`, the cap of 128 pairs). Route `q` has the match `PathPrefix /` with the query item `v` = `2`. Route `c` is newer and has the match `PathPrefix /` with no item. <ul><li>127 pairs `a=1`, then `v=2`, selects `q`.</li><li>128 pairs `a=1`, then `v=2`, selects `c`.</li><li>127 empty pairs (127 `&`), then `v=2`, selects `q`. 127 pairs `%zz=1`, then `v=2`, selects `q`.</li><li>`v=2`, then 500 pairs `a=1`, selects `q`.</li><li>With route `q` only, 128 pairs `a=1`, then `v=2`, give no match. `GatewayTable::select` gives the listener and no entry (`404` `no-route` of §7.10).</li><li>A route with the header item `x-v` = `2` holds for a request with 1 999 field lines `a: 1`, then `x-v: 2`.</li><li>`Table::select`, `GatewayTable::select` and `Matches::first` give these results.</li></ul> |
 
 ### 12.49 M6 — Refusal lines of the gateway and the mesh (#762)
 
