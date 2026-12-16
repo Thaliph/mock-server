@@ -214,8 +214,14 @@ fn head_end(buf: &[u8], from: usize) -> Option<usize> {
         .iter()
         .rposition(|&b| b == b'\n')
         .map_or(0, |p| p + 1);
-    while let Some(lf) = buf[start..].iter().position(|&b| b == b'\n') {
-        let at = start + lf;
+    #[cfg(test)]
+    count_examined(from.min(buf.len()) - start);
+    loop {
+        let rest = &buf[start..];
+        let lf = rest.iter().position(|&b| b == b'\n');
+        #[cfg(test)]
+        count_examined(lf.map_or(rest.len(), |p| p + 1));
+        let at = start + lf?;
         let next = &buf[at + 1..];
         if next.starts_with(b"\n") {
             return Some(at + 2);
@@ -225,7 +231,23 @@ fn head_end(buf: &[u8], from: usize) -> Option<usize> {
         }
         start = at + 1;
     }
-    None
+}
+
+#[cfg(test)]
+thread_local! {
+    static EXAMINED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test counter of the bytes `head_end` examines (MSH-96).
+#[cfg(test)]
+fn count_examined(n: usize) {
+    EXAMINED.with(|e| e.set(e.get() + n as u64));
+}
+
+/// The bytes examined on this thread since the last call.
+#[cfg(test)]
+pub(crate) fn take_examined() -> u64 {
+    EXAMINED.with(|e| e.replace(0))
 }
 
 /// What `httparse` (and so `hyper`) refuses and the codec lets by: a folded line, a control
