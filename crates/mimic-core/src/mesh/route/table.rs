@@ -118,12 +118,13 @@ impl Table {
         req: &RequestParts,
         keep: impl Fn(usize) -> bool,
     ) -> Option<(usize, usize)> {
+        let mut fields = Fields::default();
         self.entries
             .iter()
             .find(|e| {
                 #[cfg(test)]
                 count_steps(1);
-                keep(e.route) && e.holds(req)
+                keep(e.route) && e.holds(req, &mut fields)
             })
             .map(|e| (e.route, e.rule))
     }
@@ -138,11 +139,12 @@ impl Table {
         floor: u32,
     ) -> Option<(usize, usize, u32)> {
         let mut best: Option<(usize, usize, u32)> = None;
+        let mut fields = Fields::default();
         for e in &self.entries {
             #[cfg(test)]
             count_steps(1);
             let r = rank.get(e.route).copied().unwrap_or(u32::MAX);
-            if r == u32::MAX || best.is_some_and(|(_, _, b)| r >= b) || !e.holds(req) {
+            if r == u32::MAX || best.is_some_and(|(_, _, b)| r >= b) || !e.holds(req, &mut fields) {
                 continue;
             }
             best = Some((e.route, e.rule, r));
@@ -169,7 +171,8 @@ thread_local! {
     static STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Test counter of the entries and route reads of a selection (GW-75).
+/// Test counter of the entries and route reads of a selection (GW-75), and of the bytes of the
+/// request side that a match reads (GW-80).
 #[cfg(test)]
 pub(crate) fn count_steps(n: usize) {
     STEPS.with(|s| s.set(s.get() + n as u64));
@@ -194,7 +197,7 @@ fn entry(route: usize, rule: usize, m: &MatchView) -> Entry {
     let mut headers: Vec<(String, String)> = vec![];
     for h in &m.headers {
         if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(&h.name)) {
-            headers.push((h.name.clone(), h.value.clone()));
+            headers.push((h.name.to_ascii_lowercase(), h.value.clone()));
         }
     }
     let mut query: Vec<(String, String)> = vec![];
@@ -213,10 +216,22 @@ fn entry(route: usize, rule: usize, m: &MatchView) -> Entry {
     }
 }
 
-/// Whether `m` holds for `req` as the match of a route: the oracle of the fault tests (FLT-07).
+/// Whether `m` holds for `req` as the match of a route, with the matcher before #780: the
+/// oracle of the fault tests (FLT-07) and of GW-81.
 #[cfg(test)]
 pub(crate) fn route_holds(m: &MatchView, req: &RequestParts) -> bool {
-    entry(0, 0, m).holds(req)
+    entry(0, 0, m).holds_before(req)
+}
+
+#[cfg(test)]
+impl Table {
+    /// [`Table::select`] with the matcher before #780: the oracle of GW-81.
+    pub(crate) fn select_before(&self, req: &RequestParts) -> Option<(usize, usize)> {
+        self.entries
+            .iter()
+            .find(|e| e.holds_before(req))
+            .map(|e| (e.route, e.rule))
+    }
 }
 
 /// Matches tried in their order, each holding as it does in a route, made once (when a view
@@ -288,6 +303,7 @@ impl Matches {
     pub fn first(&self, req: &RequestParts) -> Option<usize> {
         // Made at the first header item and kept for the next ones.
         let mut seen: Option<Seen> = None;
+        let mut fields = Fields::default();
         self.entries.iter().position(|m| {
             let Some(Interned { entry, headers }) = m else {
                 return true;
@@ -313,7 +329,7 @@ impl Matches {
                         })
                     })
                 })
-                && entry.query_holds(req)
+                && fields.query_holds(req, &entry.query)
         })
     }
 
@@ -379,13 +395,24 @@ fn name_key(name: &str) -> u64 {
 }
 
 impl Entry {
-    fn holds(&self, req: &RequestParts) -> bool {
+    fn holds(&self, req: &RequestParts, fields: &mut Fields) -> bool {
+        self.path_and_method_hold(req)
+            && fields.headers_hold(req, &self.headers)
+            && fields.query_holds(req, &self.query)
+    }
+
+    /// The matcher before #780, which reads the request side for each item.
+    #[cfg(test)]
+    fn holds_before(&self, req: &RequestParts) -> bool {
         self.path_and_method_hold(req)
             && self
                 .headers
                 .iter()
                 .all(|(name, value)| header_equals(req.headers, name, value.as_bytes()))
-            && self.query_holds(req)
+            && self
+                .query
+                .iter()
+                .all(|(name, value)| query_equals(req.query, name, value))
     }
 
     fn path_and_method_hold(&self, req: &RequestParts) -> bool {
@@ -407,19 +434,170 @@ impl Entry {
         }
         self.method.as_deref().is_none_or(|m| m == req.method)
     }
+}
 
-    fn query_holds(&self, req: &RequestParts) -> bool {
-        self.query
-            .iter()
-            .all(|(name, value)| query_equals(req.query, name, value))
+/// The request side of the matches of one selection, each list read at the first item that
+/// needs it (spec §7.9 "Cost of a selection", GW-80).
+#[derive(Default)]
+struct Fields {
+    /// The valid pairs: the decoded name, then the end of the decoded value.
+    query: Option<Sorted>,
+    /// The field lines: the lower-case name, then the index of the line.
+    headers: Option<Sorted>,
+}
+
+/// Keys in one buffer, sorted by a stable sort: two allocations for a list, whatever the request.
+#[derive(Default)]
+struct Sorted {
+    bytes: Vec<u8>,
+    /// `[start, end, more]`: the key is `bytes[start..end]`.
+    keys: Vec<[usize; 3]>,
+}
+
+impl Sorted {
+    fn sorted(mut self) -> Sorted {
+        let bytes = &self.bytes;
+        self.keys
+            .sort_by(|a, b| bytes[a[0]..a[1]].cmp(&bytes[b[0]..b[1]]));
+        self
     }
+
+    /// The keys equal to `key`, in the order of the request.
+    fn equal(&self, key: &[u8]) -> &[[usize; 3]] {
+        let key_of = |k: &[usize; 3]| &self.bytes[k[0]..k[1]];
+        let from = self.keys.partition_point(|k| key_of(k) < key);
+        let len = self.keys[from..].partition_point(|k| key_of(k) == key);
+        &self.keys[from..from + len]
+    }
+}
+
+impl Fields {
+    /// Each `(name, value)` equals the decoded value of the first valid pair of its name.
+    fn query_holds(&mut self, req: &RequestParts, items: &[(String, String)]) -> bool {
+        if items.is_empty() {
+            return true;
+        }
+        let kept = self.query.get_or_insert_with(|| read_query(req.query));
+        items.iter().all(|(name, want)| {
+            #[cfg(test)]
+            count_steps(1);
+            kept.equal(name.as_bytes()).first().is_some_and(|k| {
+                let value = &kept.bytes[k[1]..k[2]];
+                #[cfg(test)]
+                if value.len() == want.len() {
+                    count_steps(want.len());
+                }
+                value == want.as_bytes()
+            })
+        })
+    }
+
+    /// The lines of each `(name, value)`, joined by `,`, equal its value; names in lower case.
+    fn headers_hold(&mut self, req: &RequestParts, items: &[(String, String)]) -> bool {
+        if items.is_empty() {
+            return true;
+        }
+        let names = self.headers.get_or_insert_with(|| {
+            let mut names = Sorted::default();
+            for (i, (name, _)) in req.headers.iter().enumerate() {
+                #[cfg(test)]
+                count_steps(name.len());
+                let start = names.bytes.len();
+                names
+                    .bytes
+                    .extend(name.bytes().map(|b| b.to_ascii_lowercase()));
+                names.keys.push([start, names.bytes.len(), i]);
+            }
+            names.sorted()
+        });
+        items.iter().all(|(name, want)| {
+            #[cfg(test)]
+            count_steps(1);
+            let lines = names
+                .equal(name.as_bytes())
+                .iter()
+                .filter_map(|k| req.headers.get(k[2]).map(|(_, v)| *v));
+            joined_equals(lines, want.as_bytes())
+        })
+    }
+}
+
+/// The pairs of a query that a match reads: 8 times the 16 query items of one match (spec §11.1
+/// "Only the first 128 query pairs are matched", GW-82).
+const MAX_QUERY_PAIRS: usize = 128;
+
+/// The first [`MAX_QUERY_PAIRS`] pairs of `query`, decoded (`+` stays `+`). A pair with an invalid
+/// escape is left out, but it counts.
+fn read_query(query: Option<&str>) -> Sorted {
+    let mut kept = Sorted::default();
+    for pair in query.unwrap_or("").split('&').take(MAX_QUERY_PAIRS) {
+        #[cfg(test)]
+        count_steps(pair.len() + 1);
+        let (n, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let start = kept.bytes.len();
+        let decoded = decode_into(n.as_bytes(), &mut kept.bytes).and_then(|end| {
+            decode_into(v.as_bytes(), &mut kept.bytes).map(|stop| [start, end, stop])
+        });
+        match decoded {
+            Some(key) => kept.keys.push(key),
+            None => kept.bytes.truncate(start),
+        }
+    }
+    kept.sorted()
+}
+
+/// Appends `raw` percent-decoded to `out` and gives the new length; `None`: an invalid escape.
+fn decode_into(raw: &[u8], out: &mut Vec<u8>) -> Option<usize> {
+    let hex = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16)).map(|d| d as u8);
+    let mut i = 0;
+    while let Some(&b) = raw.get(i) {
+        if b == b'%' {
+            out.push(hex(raw.get(i + 1))? << 4 | hex(raw.get(i + 2))?);
+            i += 3;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    Some(out.len())
+}
+
+/// The `values` in order, joined by `,`, equal `want`. Reads at most `want.len()` bytes of them.
+fn joined_equals<'v>(values: impl Iterator<Item = &'v [u8]>, want: &[u8]) -> bool {
+    let mut at = 0;
+    let mut seen = false;
+    for value in values {
+        if seen {
+            if want.get(at) != Some(&b',') {
+                return false;
+            }
+            at += 1;
+        }
+        seen = true;
+        let Some(part) = want.get(at..at + value.len()) else {
+            return false;
+        };
+        #[cfg(test)]
+        count_steps(value.len());
+        if part != value {
+            return false;
+        }
+        at += value.len();
+    }
+    seen && at == want.len()
 }
 
 /// The lines of `name` in the order received, joined by `,`, equal `want`.
 fn header_equals(headers: &[(&str, &[u8])], name: &str, want: &[u8]) -> bool {
     let mut at = 0;
     let mut seen = false;
-    for (_, value) in headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)) {
+    for (_, value) in headers.iter().filter(|(n, _)| {
+        #[cfg(test)]
+        count_steps(n.len());
+        n.eq_ignore_ascii_case(name)
+    }) {
+        #[cfg(test)]
+        count_steps(value.len());
         if seen {
             if want.get(at) != Some(&b',') {
                 return false;
@@ -436,8 +614,11 @@ fn header_equals(headers: &[(&str, &[u8])], name: &str, want: &[u8]) -> bool {
 }
 
 /// The first valid pair named `name` has the decoded value `want`.
+#[cfg(test)]
 fn query_equals(query: Option<&str>, name: &str, want: &str) -> bool {
     for pair in query.unwrap_or("").split('&') {
+        #[cfg(test)]
+        count_steps(pair.len() + 1);
         let (n, v) = pair.split_once('=').unwrap_or((pair, ""));
         if decoded_equals(n.as_bytes(), name.as_bytes()) == Some(true)
             && let Some(equal) = decoded_equals(v.as_bytes(), want.as_bytes())
@@ -450,7 +631,10 @@ fn query_equals(query: Option<&str>, name: &str, want: &str) -> bool {
 
 /// Whether `raw` percent-decoded equals `want` (`+` stays `+`); `None`: an invalid escape.
 /// The whole of `raw` is read, so an invalid escape is found after a mismatch too.
+#[cfg(test)]
 fn decoded_equals(raw: &[u8], want: &[u8]) -> Option<bool> {
+    #[cfg(test)]
+    count_steps(raw.len());
     let hex = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16)).map(|d| d as u8);
     let (mut i, mut j, mut equal) = (0, 0, true);
     while i < raw.len() {

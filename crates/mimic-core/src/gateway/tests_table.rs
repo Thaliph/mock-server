@@ -13,7 +13,7 @@ use super::testkit::{gateway_parent, parent_gateway, shuffle, table_view};
 use super::view::{GatewayRouteView, GatewayView, ListenerView};
 use crate::mesh::input::*;
 use crate::mesh::route::{
-    MatchView, PathView, RequestParts, RouteView, RuleView, Table, take_steps,
+    MatchView, Matches, PathView, RequestParts, RouteView, RuleView, Table, take_steps,
 };
 use crate::mesh::testkit::{backend, http_svc, route_at, snapshot};
 
@@ -766,4 +766,269 @@ proptest! {
         ));
         prop_assert_eq!(got, reference_select(&v, h, p, method));
     }
+}
+
+// GW-80: a selection reads the request side of a match once (#780).
+
+const MAX_VIEW: usize = 4_194_304;
+
+/// A match with no path and the one item `name` = `value`: a header item, else a query item.
+fn item_match(header: bool, name: &str, value: &str) -> MatchView {
+    let item = vec![crate::mesh::route::NameValue {
+        name: name.into(),
+        value: value.into(),
+    }];
+    if header {
+        MatchView {
+            headers: item,
+            ..MatchView::default()
+        }
+    } else {
+        MatchView {
+            query_params: item,
+            ..MatchView::default()
+        }
+    }
+}
+
+/// View H (`header`) or view Q: port 80, one listener `any` with as many routes `q.example`
+/// of 16 rules of 64 matches as a 4 MiB view holds. Each match has the one item `x-never` or
+/// `never` equal to `1`. Gives the view, E and R.
+fn cost_view(header: bool) -> (GatewayView, usize, usize) {
+    let name = if header { "x-never" } else { "never" };
+    let one = |i: usize| {
+        let rule = RuleView {
+            matches: vec![item_match(header, name, "1"); 64],
+            ..prefixes(&[])
+        };
+        route(&format!("evil/q{i:04}"), &["q.example"], vec![rule; 16])
+    };
+    let of = |n: usize| view(vec![(80, listener("any", "*", (0..n).map(one).collect()))]);
+    let base = of(1).to_json().len();
+    let per_route = of(2).to_json().len() - base;
+    let routes = 1 + (MAX_VIEW - base) / per_route;
+    let v = of(routes);
+    let text = v.to_json();
+    assert!(text.len() <= MAX_VIEW && MAX_VIEW < text.len() + per_route);
+    GatewayView::from_json(&text).expect("the view is accepted");
+    (v, routes * 16 * 64, routes)
+}
+
+/// `GET /` with `query` and `headers`; Q and H of the request.
+fn cost_request<'a>(
+    query: Option<&'a str>,
+    headers: &'a [(&'a str, &'a [u8])],
+) -> (RequestParts<'a>, u64, u64) {
+    let q = query.map_or(0, str::len) as u64;
+    let h = headers
+        .iter()
+        .map(|(n, v)| n.len() + v.len())
+        .sum::<usize>() as u64;
+    let r = RequestParts {
+        query,
+        headers,
+        ..req("/")
+    };
+    (r, q, h)
+}
+
+fn long_value() -> String {
+    format!("never={}", "x".repeat(59_994))
+}
+
+fn many_pairs() -> String {
+    vec!["a=1"; 15_000].join("&")
+}
+
+/// Units of `GatewayTable::select` to `q.example`: the listener and no entry.
+fn gateway_units(v: &GatewayView, r: &RequestParts) -> u64 {
+    let table = GatewayTable::new(v);
+    take_steps();
+    let choice = table.select(80, &host("q.example"), r);
+    let units = take_steps();
+    assert_eq!(
+        choice.map(|c| (c.listener, c.hit.is_none())),
+        Some((0, true))
+    );
+    units
+}
+
+#[test]
+fn gw_80_a_long_query_value_is_read_once() {
+    let (v, e, routes) = cost_view(false);
+    let query = long_value();
+    let (r, q, _) = cost_request(Some(&query), &[]);
+    assert_eq!(q, 60_000);
+    let units = gateway_units(&v, &r);
+    let bound = (e + 16 * routes) as u64 + q + 2 * e as u64;
+    assert!(units <= bound, "{units} units, bound {bound}");
+}
+
+#[test]
+fn gw_80_many_query_pairs_are_read_once() {
+    let (v, e, routes) = cost_view(false);
+    let query = many_pairs();
+    let (r, q, _) = cost_request(Some(&query), &[]);
+    let units = gateway_units(&v, &r);
+    let bound = (e + 16 * routes) as u64 + q + 2 * e as u64;
+    assert!(units <= bound, "{units} units, bound {bound}");
+}
+
+#[test]
+fn gw_80_many_header_lines_are_read_once() {
+    let (v, e, routes) = cost_view(true);
+    let lines: Vec<(&str, &[u8])> = vec![("x-never", b"0"); 2_000];
+    for count in [2_000, 1] {
+        let (r, _, h) = cost_request(None, &lines[..count]);
+        let units = gateway_units(&v, &r);
+        let bound = (e + 16 * routes) as u64 + h + 2 * e as u64;
+        assert!(
+            units <= bound,
+            "{count} lines: {units} units, bound {bound}"
+        );
+    }
+}
+
+#[test]
+fn gw_80_the_mesh_table_reads_the_request_once() {
+    let query_long = long_value();
+    let query_pairs = many_pairs();
+    let lines: Vec<(&str, &[u8])> = vec![("x-never", b"0"); 2_000];
+    let requests = [
+        cost_request(Some(&query_long), &[]),
+        cost_request(Some(&query_pairs), &[]),
+        cost_request(None, &lines),
+        cost_request(None, &lines[..1]),
+    ];
+    for header in [false, true] {
+        let (v, e, _) = cost_view(header);
+        let rules: Vec<&[RuleView]> = v.listeners[&80][0]
+            .routes
+            .iter()
+            .map(|r| r.rules.as_slice())
+            .collect();
+        let table = Table::from_rules(rules);
+        for (i, (r, q, h)) in requests.iter().enumerate() {
+            take_steps();
+            assert_eq!(table.select(r), None, "request {i}");
+            let units = take_steps();
+            let bound = e as u64 + q + h + 2 * e as u64;
+            assert!(
+                units <= bound,
+                "header view {header}, request {i}: {units} units, bound {bound}"
+            );
+        }
+    }
+}
+
+// GW-82: only the first 128 query pairs are matched (#780).
+
+/// `PathPrefix /` with the query item `v` = `2` (`q`), the header item `x-v` = `2` (`h`), or
+/// no item (`c`).
+fn cap_match(kind: &str) -> MatchView {
+    let item = vec![crate::mesh::route::NameValue {
+        name: if kind == "h" { "x-v" } else { "v" }.into(),
+        value: "2".into(),
+    }];
+    match kind {
+        "q" => MatchView {
+            query_params: item,
+            ..path("PathPrefix", "/")
+        },
+        "h" => MatchView {
+            headers: item,
+            ..path("PathPrefix", "/")
+        },
+        _ => path("PathPrefix", "/"),
+    }
+}
+
+/// The routes that `Table::select`, `GatewayTable::select` and `Matches::first` give for
+/// `GET /?query` with `headers`, over one route of one match for each of `kinds`, oldest first.
+fn cap_select(kinds: &[&str], query: &str, headers: &[(&str, &[u8])]) -> [Option<String>; 3] {
+    let matches: Vec<MatchView> = kinds.iter().map(|k| cap_match(k)).collect();
+    let rules: Vec<Vec<RuleView>> = matches
+        .iter()
+        .map(|m| {
+            vec![RuleView {
+                matches: vec![m.clone()],
+                ..prefixes(&[])
+            }]
+        })
+        .collect();
+    let r = RequestParts {
+        query: Some(query),
+        headers,
+        ..req("/")
+    };
+    let name = |i: usize| kinds[i].to_string();
+    let mesh = Table::from_rules(rules.iter().map(Vec::as_slice))
+        .select(&r)
+        .map(|(route, _)| name(route));
+    let routes = kinds
+        .iter()
+        .zip(&rules)
+        .map(|(k, rules)| route(&format!("ns/{k}"), &["q.example"], rules.clone()))
+        .collect();
+    let v = view(vec![(80, listener("any", "*", routes))]);
+    let table = GatewayTable::new(&v);
+    let choice = table.select(80, &host("q.example"), &r).expect("listener");
+    assert_eq!(choice.listener, 0);
+    let gateway = choice.hit.map(|hit| name(hit.route));
+    let faults = Matches::new(matches.iter().map(Some)).first(&r).map(name);
+    [mesh, gateway, faults]
+}
+
+fn all(kind: Option<&str>) -> [Option<String>; 3] {
+    let kind = kind.map(String::from);
+    [kind.clone(), kind.clone(), kind]
+}
+
+fn pairs(pair: &str, count: usize) -> String {
+    vec![pair; count].join("&")
+}
+
+#[test]
+fn gw_82_pair_128_holds_and_pair_129_does_not() {
+    let q_c = ["q", "c"];
+    let at_128 = format!("{}&v=2", pairs("a=1", 127));
+    assert_eq!(cap_select(&q_c, &at_128, &[]), all(Some("q")));
+    let at_129 = format!("{}&v=2", pairs("a=1", 128));
+    assert_eq!(cap_select(&q_c, &at_129, &[]), all(Some("c")));
+}
+
+#[test]
+fn gw_82_empty_and_invalid_pairs_count() {
+    let q_c = ["q", "c"];
+    let empty = format!("{}v=2", "&".repeat(127));
+    assert_eq!(cap_select(&q_c, &empty, &[]), all(Some("q")));
+    let invalid = format!("{}&v=2", pairs("%zz=1", 127));
+    assert_eq!(cap_select(&q_c, &invalid, &[]), all(Some("q")));
+    // One more of each puts `v=2` after the cap.
+    let empty = format!("{}v=2", "&".repeat(128));
+    assert_eq!(cap_select(&q_c, &empty, &[]), all(Some("c")));
+    let invalid = format!("{}&v=2", pairs("%zz=1", 128));
+    assert_eq!(cap_select(&q_c, &invalid, &[]), all(Some("c")));
+}
+
+#[test]
+fn gw_82_a_pair_after_the_cap_changes_no_earlier_match() {
+    let query = format!("v=2&{}", pairs("a=1", 500));
+    assert_eq!(cap_select(&["q", "c"], &query, &[]), all(Some("q")));
+    let query = format!("v=2&{}&v=3", pairs("a=1", 500));
+    assert_eq!(cap_select(&["q", "c"], &query, &[]), all(Some("q")));
+}
+
+#[test]
+fn gw_82_over_the_cap_no_route_holds() {
+    let query = format!("{}&v=2", pairs("a=1", 128));
+    assert_eq!(cap_select(&["q"], &query, &[]), all(None));
+}
+
+#[test]
+fn gw_82_headers_have_no_cap() {
+    let mut lines: Vec<(&str, &[u8])> = vec![("a", b"1"); 1_999];
+    lines.push(("x-v", b"2"));
+    let query = pairs("a=1", 500);
+    assert_eq!(cap_select(&["h"], &query, &lines), all(Some("h")));
 }

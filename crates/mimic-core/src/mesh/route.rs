@@ -12,6 +12,8 @@ use super::input::{
 use crate::condition::{Condition, bounded};
 mod apply;
 mod table;
+#[cfg(test)]
+mod tests_table;
 
 pub use apply::{FieldList, Pick, draw};
 pub use table::{Matches, RequestParts, Table, split_target};
