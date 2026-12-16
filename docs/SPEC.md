@@ -9529,7 +9529,7 @@ change the result.
    refusals of the app.
 4. The limit is 10 lines per second per pair, a constant. It has no `MIMIC_*` variable.
 5. The WARN line comes with the next refusal of the pair. No timer writes it.
-6. #762 takes GW-70 to GW-74. HTTPS listeners (#458) start at GW-80.
+6. #762 takes GW-70 to GW-74. HTTPS listeners (#458) take GW-100 and after (moved by #780, §12.48 "Request side of a match").
 
 | ID | Criterion |
 |---|---|
