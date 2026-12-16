@@ -3,7 +3,8 @@
 //!
 //! Feeds both raw inputs and mutated copies of the seed gateway view to `GatewayView::from_json`,
 //! verifying short error messages, canonical round-trip fixed points, and the lookup property of
-//! `GatewayTable::select` (GW-62): with a port, a host and a path taken from the input, the
+//! `GatewayTable::select` (GW-62): with a port, a host and a target taken from the input (its
+//! query and its lines with a `:` as the request side of the matches, #780), the
 //! listener and the entry that it returns have a hostname that matches the request host, and
 //! their indexes are in the view. It also exercises `gateway::edge::{check, strip_request,
 //! strip_response}` and `gateway::host::request_host` on raw bytes without panics, and checks
@@ -38,14 +39,26 @@ fn probe(data: &[u8]) -> (u16, String, String) {
     )
 }
 
+/// The header fields of the input: its lines with a `:`, at most 64.
+fn fields(text: &str) -> Vec<(&str, &[u8])> {
+    text.split('\n')
+        .take(64)
+        .filter_map(|line| line.split_once(':'))
+        .map(|(n, v)| (n, v.as_bytes()))
+        .collect()
+}
+
 /// GW-62: a lookup returns a listener and an entry whose hostnames match the request host, or
-/// none.
-fn check_lookup(view: &GatewayView, table: &GatewayTable, port: u16, host: &Host, path: &str) {
+/// none. The query and the header fields come from the input, for the request side of the
+/// matches (#780).
+fn check_lookup(view: &GatewayView, table: &GatewayTable, port: u16, host: &Host, target: &str) {
+    let headers = fields(target);
+    let (path, query) = split_target(target);
     let parts = RequestParts {
         method: "GET",
         path,
-        query: None,
-        headers: &[],
+        query,
+        headers: &headers,
     };
     let Some(choice) = table.select(port, host, &parts) else {
         return;
