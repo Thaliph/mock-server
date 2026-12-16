@@ -2158,9 +2158,9 @@ pub(crate) enum Head {
 }
 
 /// Looks at the first request head of a connection in `buf` (spec §7.9): a `CONNECT` or a
-/// request with an `Upgrade` field keeps the byte relay.
-pub(crate) fn head_kind(buf: &[u8]) -> Head {
-    match head_end(buf) {
+/// request with an `Upgrade` field keeps the byte relay. `from` is as for [`head_end`].
+pub(crate) fn head_kind(buf: &[u8], from: usize) -> Head {
+    match head_end(buf, from) {
         None => Head::Partial,
         Some(end) if leaves(&buf[..end]) => Head::Relay,
         Some(_) => Head::Routed,
@@ -2168,9 +2168,11 @@ pub(crate) fn head_kind(buf: &[u8]) -> Head {
 }
 
 /// The length of the head: up to and including the empty line (CRLF or bare LF).
-fn head_end(buf: &[u8]) -> Option<usize> {
+fn head_end(buf: &[u8], _from: usize) -> Option<usize> {
     let mut start = 0;
     while let Some(lf) = buf[start..].iter().position(|&b| b == b'\n') {
+        #[cfg(test)]
+        count_examined(lf + 1);
         let at = start + lf;
         let next = &buf[at + 1..];
         if next.starts_with(b"\n") {
@@ -2181,7 +2183,26 @@ fn head_end(buf: &[u8]) -> Option<usize> {
         }
         start = at + 1;
     }
+    #[cfg(test)]
+    count_examined(buf.len() - start);
     None
+}
+
+#[cfg(test)]
+thread_local! {
+    static EXAMINED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test counter of the bytes `head_end` examines (MSH-97).
+#[cfg(test)]
+fn count_examined(n: usize) {
+    EXAMINED.with(|e| e.set(e.get() + n as u64));
+}
+
+/// The bytes examined on this thread since the last call.
+#[cfg(test)]
+pub(crate) fn take_examined() -> u64 {
+    EXAMINED.with(|e| e.replace(0))
 }
 
 #[cfg(test)]

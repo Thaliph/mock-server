@@ -766,7 +766,7 @@ async fn mesh_first(
             match detect(&buf) {
                 Detection::NeedMore => {}
                 Detection::H2 => return MeshFirst::Http(true, buf),
-                Detection::Http1 => match mesh::head_kind(&buf) {
+                Detection::Http1 => match mesh::head_kind(&buf, 0) {
                     mesh::Head::Partial => {}
                     mesh::Head::Relay => return MeshFirst::Relay(buf),
                     mesh::Head::Routed => return MeshFirst::Http(false, buf),
