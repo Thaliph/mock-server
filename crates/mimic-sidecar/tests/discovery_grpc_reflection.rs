@@ -506,7 +506,7 @@ async fn grp_58_v1_lookup_loads_schema_redacts_by_name_and_runs_once() {
     .await;
 
     // Finish lookup.
-    gate.notify_waiters();
+    gate.notify_one();
     counted(
         &f1.metrics,
         "mimic_grpc_reflection_total{result=\"loaded\"} 1",
@@ -916,7 +916,7 @@ async fn grp_60_budget_too_large_timeout_invalid_port_limit_and_sigterm() {
     .await;
 
     let sig_t0 = Instant::now();
-    shutdown.notify_waiters();
+    shutdown.notify_one();
     until("stalled lookup aborted on shutdown", || {
         app_term.reflection_closed.load(Ordering::SeqCst) == 1
     })
