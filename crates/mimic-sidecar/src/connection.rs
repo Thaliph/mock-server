@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use mimic_core::mock::{Opaque, OpaqueAction, opaque as opaque_action};
 use mimic_core::proxy::authority::{http1_request_host, normalise_authority};
 use mimic_core::proxy::tls::{ClientHello, Parsed, Reason, parse_client_hello};
-use mimic_core::proxy::{DETECT_LIMIT, Detection, detect};
+use mimic_core::proxy::{DETECT_LIMIT, Detection, Detector, detect, head_ended};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::TcpStream;
@@ -763,9 +763,10 @@ async fn mesh_first(
     let mut deadline = pin!(deadline);
     // The length of `buf` when `head_kind` last looked at it (MSH-97).
     let mut scanned = 0usize;
+    let mut detector = Detector::default();
     loop {
         if !buf.is_empty() {
-            match detect(&buf) {
+            match detector.detect(&buf) {
                 Detection::NeedMore => {}
                 Detection::H2 => return MeshFirst::Http(true, buf),
                 Detection::Http1 => {
@@ -884,7 +885,7 @@ enum Pick {
     More,
 }
 
-/// With `wait_head`, an HTTP/1 connection is undecided until its request head is complete.
+/// With `wait_head`, an HTTP/1 connection is undecided (the caller still waits for its head).
 fn pick(mock: &Mock, detection: &Detection, buf: &[u8], dst: SocketAddr, wait_head: bool) -> Pick {
     let list = mock.passthrough();
     if list.is_empty() {
@@ -896,8 +897,7 @@ fn pick(mock: &Mock, detection: &Detection, buf: &[u8], dst: SocketAddr, wait_he
             if list.matches(None, dst.ip()) {
                 return Pick::Passthrough;
             }
-            let complete = buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= DETECT_LIMIT;
-            if wait_head && !complete {
+            if wait_head {
                 return Pick::More;
             }
             match http1_request_host(buf) {
@@ -942,13 +942,18 @@ async fn hold_head(
     let mut abort = pin!(abort);
     let deadline = tokio::time::sleep_until(deadline);
     let mut deadline = pin!(deadline);
-    while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < DETECT_LIMIT {
+    let mut ended = head_ended(buf, 0);
+    while !ended && buf.len() < DETECT_LIMIT {
         let mut chunk = [0u8; READ_CHUNK];
         let want = READ_CHUNK.min(DETECT_LIMIT - buf.len());
         tokio::select! {
             () = &mut deadline => return,
             read = client.read(&mut chunk[..want]) => match read {
-                Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                Ok(n) if n > 0 => {
+                    let old = buf.len();
+                    buf.extend_from_slice(&chunk[..n]);
+                    ended = head_ended(buf, old);
+                }
                 _ => return,
             },
             () = &mut abort => return,
@@ -989,6 +994,9 @@ async fn mock_first(
     // One deadline from the first byte, not one per read: a client trickling bytes is cut too.
     let deadline = tokio::time::sleep(stall);
     let mut deadline = pin!(deadline);
+    let mut detector = Detector::default();
+    // The end of the first head has arrived (PRX-34: searched in the new bytes only).
+    let mut ended = false;
     loop {
         let mut chunk = [0u8; READ_CHUNK];
         let want = READ_CHUNK.min(DETECT_LIMIT.saturating_sub(buf.len()).max(1));
@@ -1016,15 +1024,18 @@ async fn mock_first(
                         first = Some(Instant::now());
                         deadline.as_mut().reset(tokio::time::Instant::now() + stall);
                     }
+                    let old = buf.len();
                     buf.extend_from_slice(&chunk[..n]);
-                    let detection = detect(&buf);
+                    ended |= head_ended(&buf, old);
+                    let detection = detector.detect(&buf);
                     if matches!(detection, Detection::NeedMore) {
                         continue;
                     }
                     if !matches!(detection, Detection::Http1 | Detection::H2 | Detection::Tls { .. }) {
                         return MockFirst::Other(buf);
                     }
-                    match pick(mock, &detection, &buf, dst, true) {
+                    let wait_head = !ended && buf.len() < DETECT_LIMIT;
+                    match pick(mock, &detection, &buf, dst, wait_head) {
                         Pick::More => {}
                         Pick::Passthrough => {
                             return MockFirst::Passthrough(buf, first.unwrap_or_else(Instant::now));
@@ -1501,6 +1512,7 @@ async fn decrypted_first_bytes(
 ) -> Decrypted {
     let mut abort = pin!(abort);
     let mut buf = Vec::new();
+    let mut detector = Detector::default();
     loop {
         let mut chunk = [0u8; READ_CHUNK];
         let mut banner = [0u8; READ_CHUNK];
@@ -1520,7 +1532,7 @@ async fn decrypted_first_bytes(
             read = client.read(&mut chunk[..want]) => match read {
                 Ok(n) if n > 0 => {
                     buf.extend_from_slice(&chunk[..n]);
-                    match detect(&buf) {
+                    match detector.detect(&buf) {
                         Detection::NeedMore => {}
                         found => return Decrypted::Found(found, buf),
                     }
@@ -1586,9 +1598,10 @@ async fn first_bytes(
     abort: impl Future<Output = ()>,
 ) -> First {
     let mut abort = pin!(abort);
+    let mut detector = Detector::default();
     // Bytes read before the connection to the destination existed (mock mode).
     if !buf.is_empty() {
-        match detect(&buf) {
+        match detector.detect(&buf) {
             Detection::NeedMore => {}
             found => return First::Client(found, buf),
         }
@@ -1617,7 +1630,7 @@ async fn first_bytes(
             read = client.read(&mut from_client[..want]) => match read {
                 Ok(n) if n > 0 => {
                     buf.extend_from_slice(&from_client[..n]);
-                    match detect(&buf) {
+                    match detector.detect(&buf) {
                         Detection::NeedMore => {}
                         found => return First::Client(found, buf),
                     }
