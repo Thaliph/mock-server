@@ -2,15 +2,19 @@
 //! §7.10).
 //!
 //! Feeds both raw inputs and mutated copies of the seed gateway view to `GatewayView::from_json`,
-//! verifying short error messages, canonical round-trip fixed points, and safe `GatewayTable`
-//! selection, and exercises `gateway::edge::{check, strip_request, strip_response}` and
-//! `gateway::host::request_host` on raw bytes without panics.
+//! verifying short error messages, canonical round-trip fixed points, and the lookup property of
+//! `GatewayTable::select` (GW-62): with a port, a host and a path taken from the input, the
+//! listener and the entry that it returns have a hostname that matches the request host, and
+//! their indexes are in the view. It also exercises `gateway::edge::{check, strip_request,
+//! strip_response}` and `gateway::host::request_host` on raw bytes without panics, and checks
+//! that an accepted path has no dot segment and no `\` (the plain rule of GW-47; the `..;` forms
+//! of #766 follow with #775).
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use mimic_core::gateway::edge::{EdgeRequest, Version, check, strip_request, strip_response};
-use mimic_core::gateway::host::{Host, request_host};
+use mimic_core::gateway::host::{self, Host, request_host};
 use mimic_core::gateway::table::GatewayTable;
 use mimic_core::gateway::view::GatewayView;
 use mimic_core::mesh::route::{RequestParts, split_target};
@@ -18,7 +22,54 @@ use mimic_core::mesh::view::etag;
 
 const SEED: &str = include_str!("../seeds/gateway/view");
 
-fn check_view(text: &str) {
+/// The probe of a lookup: a port, a host and a path, all taken from the input.
+fn probe(data: &[u8]) -> (u16, String, String) {
+    let [a, b, rest @ ..] = data else {
+        return (0, String::new(), "/".into());
+    };
+    let (host, path) = match rest.iter().position(|&c| c == b'\n') {
+        Some(i) => (&rest[..i], &rest[i + 1..]),
+        None => rest.split_at(rest.len() / 2),
+    };
+    (
+        u16::from_be_bytes([*a, *b]),
+        String::from_utf8_lossy(host).into_owned(),
+        String::from_utf8_lossy(path).into_owned(),
+    )
+}
+
+/// GW-62: a lookup returns a listener and an entry whose hostnames match the request host, or
+/// none.
+fn check_lookup(view: &GatewayView, table: &GatewayTable, port: u16, host: &Host, path: &str) {
+    let parts = RequestParts {
+        method: "GET",
+        path,
+        query: None,
+        headers: &[],
+    };
+    let Some(choice) = table.select(port, host, &parts) else {
+        return;
+    };
+    let listener = &view.listeners[&port][choice.listener];
+    assert!(
+        host::matches(&listener.hostname, host),
+        "the listener matches the host"
+    );
+    if let Some(hit) = choice.hit {
+        assert!(
+            host::matches(hit.hostname, host),
+            "the entry matches the host"
+        );
+        let route = &listener.routes[hit.route];
+        assert!(
+            route.hostnames.iter().any(|h| h == hit.hostname),
+            "the route holds the hostname"
+        );
+        assert!(hit.rule < route.rules.len(), "the rule is in the route");
+    }
+}
+
+fn check_view(text: &str, data: &[u8]) {
     match GatewayView::from_json(text) {
         Err(e) => assert!(e.len() <= 200, "an error message is short"),
         Ok(view) => {
@@ -29,13 +80,25 @@ fn check_view(text: &str) {
             assert_eq!(etag(&json), etag(&back.to_json()));
 
             let table = GatewayTable::new(&view);
-            let parts = RequestParts {
-                method: "GET",
-                path: "/",
-                query: None,
-                headers: &[],
-            };
-            let _ = table.select(8080, &Host::Name("app.example".into()), &parts);
+            let (port, host, path) = probe(data);
+            // The hosts that the view names (a wildcard as one name under it), then the input's.
+            let mut hosts: Vec<Host> = view
+                .listeners
+                .values()
+                .flatten()
+                .flat_map(|l| {
+                    std::iter::once(&l.hostname).chain(l.routes.iter().flat_map(|r| &r.hostnames))
+                })
+                .map(|h| Host::Name(h.replace('*', "a")))
+                .collect();
+            hosts.extend(request_host(&host));
+            let ports: Vec<u16> = view.listeners.keys().copied().chain([port]).collect();
+            for &port in &ports {
+                for host in &hosts {
+                    check_lookup(&view, &table, port, host, &path);
+                    check_lookup(&view, &table, port, host, "/");
+                }
+            }
         }
     }
 }
@@ -63,17 +126,34 @@ fn check_edge(data: &[u8]) {
         .map(|(n, v)| (n.trim(), v.as_bytes()))
         .collect();
     let _ = split_target(target);
-    let _ = check(&EdgeRequest {
+    let accepted = check(&EdgeRequest {
         version: ver,
         method,
         target,
         authority,
         fields: &fields,
     });
+    if accepted.is_ok() {
+        // The plain rule of GW-47. The `..;`, `%2e%2e;` forms of #766 are refused only once #775
+        // is merged: add them here with it.
+        let (path, _) = split_target(target);
+        let lower = path.to_ascii_lowercase();
+        assert!(
+            !lower.contains('\\') && !lower.contains('#') && !lower.contains("%5c"),
+            "an accepted path has no backslash, fragment or encoded backslash"
+        );
+        for segment in lower.split('/') {
+            let plain = segment.replace("%2e", ".");
+            assert!(
+                plain != "." && plain != "..",
+                "an accepted path has no dot segment"
+            );
+        }
+    }
 }
 
 fuzz_target!(|data: &[u8]| {
-    check_view(&String::from_utf8_lossy(data));
+    check_view(&String::from_utf8_lossy(data), data);
 
     let mut bytes = SEED.as_bytes().to_vec();
     for write in data.chunks_exact(3) {
@@ -85,7 +165,7 @@ fuzz_target!(|data: &[u8]| {
             bytes[at] = write[2];
         }
     }
-    check_view(&String::from_utf8_lossy(&bytes));
-    check_view(SEED);
+    check_view(&String::from_utf8_lossy(&bytes), data);
+    check_view(SEED, data);
     check_edge(data);
 });
