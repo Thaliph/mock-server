@@ -228,13 +228,13 @@ connection closes after it. On HTTP/2 only the stream ends.
 | A `Transfer-Encoding` other than the one coding `chunked`, or any `Transfer-Encoding` in HTTP/1.0 | `400` `invalid-request` | The gateway and a backend can frame the body in two ways. |
 | No authority, more than one `Host`, or an authority that is not a host name or an IP literal | `400` `invalid-request` | The host chooses the listener and the route. It must be one value. |
 | An absolute-form target whose authority differs from `Host`, or an HTTP/2 `host` that differs from `:authority` | `400` `invalid-request` | The gateway and a backend can choose two hosts. |
-| A path with a `.` or `..` segment (plain or `%2e`), or with `\`, `%5c` or `#` | `400` `invalid-request` | A backend can read another path than the one that the route matched. |
+| A path with a `.` or `..` segment (plain or `%2e`, also with a `;` or `%3b` parameter such as `..;x`, or next to `%2F` such as `..%2F`), or with `\`, `%5c` or `#` | `400` `invalid-request` | A backend can read another path than the one that the route matched. |
 | A head that is not valid HTTP/1 (for example an `obs-fold`) | `400` `invalid-request` | The head reader refuses it. |
 | A head of more than 64 KiB, or HTTP/2 heads of more than 64 KiB in progress on one connection | `431` `invalid-request` | The memory of a held connection is bounded ([the memory rule](#the-memory-rule)). |
 | `Upgrade` (any value) or the method `CONNECT` | `501` `unsupported` | The gateway does not relay WebSocket or tunnels. |
 
-The gateway does not normalise other paths. `%2F`, `//` and other percent-encoded bytes reach the route match and the
-backend as received. A backend that decodes them can see another path than the one that the route matched.
+The gateway does not normalise other paths. `%2F` in other places, `//`, other percent-encoded bytes and the `;`
+parameters of other segments reach the route match and the backend as received. A backend that decodes them can see another path than the one that the route matched.
 
 The refusals write at most 10 access lines per second for each reason, then one WARN
 ([Access logs](Access-logs#what-the-lines-do-not-tell)). The metrics count every refusal.
