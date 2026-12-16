@@ -4968,11 +4968,15 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
     - an HTTP/1 absolute-form target whose authority differs from `Host`, and an HTTP/2
       request whose `host` field differs from `:authority` (after the normalisation above);
     - a path with a `.` or `..` segment, written plain or percent-encoded (`%2e` in any case),
-      or with `\`, `%5c` (any case) or `#`.
+      or with `\`, `%5c` (any case) or `#`. From #766, a segment whose part before the first
+      `;` or `%3b` (any case) is a `.` or `..` segment is also a dot segment. From #778,
+      `%2f` (any case) also ends a segment for this check. So the gateway refuses `..;`, `.;x`,
+      `%2e%2e;`, `..%3b` and `..%2f`.
 
     Other paths are matched as received (§7.9 "Routing"): `%2F` and `//` reach the route match
-    and the backend unchanged. A request with `Upgrade` (any value) or the method `CONNECT`, on
-    HTTP/1 or HTTP/2, gets `501` `x-mimic-error: unsupported`. On HTTP/1 that answer has
+    and the backend unchanged. The `;` parameters of other segments also reach them unchanged.
+    A request with `Upgrade` (any value) or the method `CONNECT`, on HTTP/1 or HTTP/2, gets
+    `501` `x-mimic-error: unsupported`. On HTTP/1 that answer has
     `connection: close`. The gateway does not relay WebSocket in #457 (§11.1).
   - **Strip of request fields.** Before the route match, the gateway removes every request
     field whose name starts with `x-mimic-` (any case) and every `mimic-load-run` field. Route
@@ -7296,10 +7300,13 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   route that names a missing Gateway gets none. Gateway names are not secret.
 - (M6, #457) **No WebSocket and no `CONNECT`.** The gateway answers every `Upgrade` and
   `CONNECT` with `501` `unsupported`. A later issue can add the relay.
-- (M6, #457) **Paths are not normalised.** The gateway refuses dot segments, backslashes and
-  `#` (§7.10 "Edge checks"). It sends `%2F`, `//` and other percent-encoded bytes to the
-  backend as received. A backend that decodes them can see another path than the one that the
-  route matched.
+- (M6, #457, #766, #778) **Paths are not normalised.** The gateway refuses dot segments,
+  backslashes and `#` (§7.10 "Edge checks"). The gateway also refuses a dot segment with a `;`
+  parameter (`..;`) and a dot segment next to `%2F` (`..%2F`). The gateway sends `%2F` in other
+  places, `//`, other percent-encoded bytes and the `;` parameters of other segments to the
+  backend as received. A backend that decodes them, or that removes the
+  parameters, can see another path than the one that the route matched. Such a backend stays
+  inside its own Service: the gateway sends nothing to a Service that no route names.
 - (M6, #457) **Fixed bounds and tuning.** From #457 the policy lets the controller set only
   `MIMIC_CONTROLLER_URL`, `MIMIC_CONTROLLER_CA` and `MIMIC_GATEWAY_NAME` besides the four
   variables of #456. So the gateway view has the default bounds of §10.2, and the gateway uses
@@ -9424,6 +9431,28 @@ backends (each answers its own name and the request fields that it received).
 | GW-68 | **D** (documentation review). `docs/wiki/Gateway.md` has a quick start: an HTTPRoute with `hostnames` attached to a Gateway, `allowedRoutes` (`Same`, `All` and the §11.1 limit), a cross-namespace backend with its ReferenceGrant, and how to read the route and listener status. It also says: what the edge refuses (`400`, `501`) and why; the fields that the gateway strips; the forwarding fields; readiness without a view; and a NetworkPolicy example for the gateway pods (ingress on the listener ports, the admin port from the monitoring namespace only, egress to DNS, to the sidecar API port of the controller and to the backend namespaces). `Security.md`: the token of the gateway pod, the three allowances of the policy, the §11.1 limits of #457. `Monitoring.md`: `direction="gateway"` and its `authority` label. `Troubleshooting.md`: `NotAllowedByListeners`, `NoMatchingListenerHostname`, `NoMatchingParent`, `404` `no-route` at the gateway, a gateway not ready. `CHANGELOG.md` *Unreleased*: the data plane, the endpoint, the new variables and the policy change. |
 | GW-69 | **D** (security review by the reviewer agent). #457 adds no RBAC rule (GW-21 render). The gateway pod has only the audience-bound projected token, no Kubernetes API token and no capability (GW-51, GW-63). The policy admits exactly the three allowances (GW-66). Request smuggling and ambiguous requests are refused before any backend (GW-47, GW-56, GW-62). Slow clients and floods are bounded, and routing keeps the memory budget of #574 (GW-19, GW-28, GW-58, GW-59). No pod address, pod name, `x-mimic-*` signal or hostname leaks to a client or a route author (GW-41, GW-46, GW-57). Labels and logs hold no client string (GW-61). Routing reaches only consented Services and no special address (GW-41, GW-44, GW-65). The view endpoint answers only the gateway's pods (GW-49). The `h2` and `hyper` versions in `Cargo.lock` have no open RustSec advisory. The §11.1 limits of #457 are written. |
 | GW-75 | **U** (`gateway::table`, selection cost, #764). One listener without hostname on port 80 holds 8 routes whose 120 hostnames are the nested wildcards `*.a`, `*.a.a`, … to 120 labels (16 per route, 8 in the last), each with the one match `PathPrefix /never`. It also holds 90 routes with the hostname `filler.example`, each with 16 rules of 64 matches `PathPrefix /f`. The listener has E = 92 168 entries and R = 98 routes, and `GatewayView::from_json` accepts the view (at most 4 MiB). A test counter counts the steps of `GatewayTable::select`: one step for each entry examined and for each route read from a matching hostname group. <ul><li>`GET /x` to the host of 126 labels `a.a.….a` gets the listener and no entry, in at most E + 16 × R steps (93 736).</li><li>`GET /f` to `filler.example` gets the route `evil/f0`, rule 0 and the hostname `filler.example`, in fewer than 1 000 steps.</li><li>`GET /x` to `other.org` and to `10.0.0.1` gets the listener and no entry, in 0 steps.</li><li>Property (`proptest`): on one listener with up to 10 routes of up to 6 hostnames among `*`, exact names and nested wildcards, `select` gives the same choice as the order of §7.10. In that order, each route hostname that matches, most specific first, takes the first entry of its routes that holds, in the precedence of §7.9.</li></ul> GW-43, GW-59 and GW-62 do not change. |
+
+#### Dot segments with a path parameter (#766)
+
+Spec text: §7.10 "Edge checks", §11.1 "Paths are not normalised". Levels and harness as in
+§12.48. GW-78 and GW-79 are #766. They add to GW-47 and GW-56. #778 adds the `%2f` paths of
+GW-78.
+
+**Decisions recorded on #766** (taken with the recommended option while the maintainer is away):
+1. A segment whose part before the first `;` is a `.` or `..` segment, plain or `%2e`, is a dot
+   segment. The gateway refuses it as decision 3 of #457 says: `400` `invalid-request`.
+2. `%3b` (any case) counts as `;`. A backend that decodes the path before it removes the
+   parameters reads `..%3b` as `..;`.
+3. The gateway does not remove or change path parameters. A `;` in another segment passes
+   unchanged.
+4. Only the gateway edge changes. The mesh sidecar does not check paths: its client is the app.
+5. From #778, `%2f` (any case) ends a segment for the dot test, because a backend that decodes
+   the path first reads it as `/`. `/a%2Fb` still passes unchanged.
+
+| ID | Criterion |
+|---|---|
+| GW-78 | **U** (`gateway::edge`, dot segments with a parameter). Each of these paths gives `400` `invalid-request`: `/a/..;/b`, `/a/.;/b`, `/a/..;x/b`, `/a/.;x=1/b`, `/a/%2e%2e;x/b`, `/a/%2E.;/b`, `/a/..%3b/b`, `/a/.%3Bx/b`, `/..;`, `/a/..;x;y/b`, `/a/..%3bx;y/b`, `/a/.;%3b/b`, `/p/..%2fi`, `/p/%2e%2e%2Fi` and `/p/x%2f..%2f..%2fi`. These targets pass unchanged: `/a;v=1/b`, `/a/b;c`, `/a/;x/b`, `/a/..b;c`, `/a/...;/b`, `/a/b?x=/..;/`, `/a%2Fb` and `/a/b%2fc`. |
+| GW-79 | **I** (gateway, in the process). The view has a route with the match `PathPrefix /public` to a fake backend. The targets `/public/..;/internal` and `/public/%2e%2e;/internal` are each sent with `GET` on their own connection, as raw HTTP/1 bytes and as HTTP/2 requests. <ul><li>Each request gets `400` with `x-mimic-error: invalid-request`.</li><li>Each HTTP/1 connection closes after the answer.</li><li>Each request writes one access line with `status` 400.</li><li>The fake backend receives no byte.</li><li>After that, `GET /public/a;v=1` gets `200`, and the backend receives the path `/public/a;v=1`.</li></ul> |
 
 ### 12.49 M6 — Refusal lines of the gateway and the mesh (#762)
 
