@@ -440,14 +440,39 @@ impl Entry {
 /// needs it (spec §7.9 "Cost of a selection", GW-80).
 #[derive(Default)]
 struct Fields {
-    /// The decoded first valid pair of each name, sorted by name.
-    query: Option<Vec<(Vec<u8>, Vec<u8>)>>,
-    /// The lower-case name and the index of each field line, sorted.
-    headers: Option<Vec<(String, usize)>>,
+    /// The valid pairs: the decoded name, then the end of the decoded value.
+    query: Option<Sorted>,
+    /// The field lines: the lower-case name, then the index of the line.
+    headers: Option<Sorted>,
+}
+
+/// Keys in one buffer, sorted by a stable sort: two allocations for a list, whatever the request.
+#[derive(Default)]
+struct Sorted {
+    bytes: Vec<u8>,
+    /// `[start, end, more]`: the key is `bytes[start..end]`.
+    keys: Vec<[usize; 3]>,
+}
+
+impl Sorted {
+    fn sorted(mut self) -> Sorted {
+        let bytes = &self.bytes;
+        self.keys
+            .sort_by(|a, b| bytes[a[0]..a[1]].cmp(&bytes[b[0]..b[1]]));
+        self
+    }
+
+    /// The keys equal to `key`, in the order of the request.
+    fn equal(&self, key: &[u8]) -> &[[usize; 3]] {
+        let key_of = |k: &[usize; 3]| &self.bytes[k[0]..k[1]];
+        let from = self.keys.partition_point(|k| key_of(k) < key);
+        let len = self.keys[from..].partition_point(|k| key_of(k) == key);
+        &self.keys[from..from + len]
+    }
 }
 
 impl Fields {
-    /// Each `(name, value)` equals the kept pair of its name.
+    /// Each `(name, value)` equals the decoded value of the first valid pair of its name.
     fn query_holds(&mut self, req: &RequestParts, items: &[(String, String)]) -> bool {
         if items.is_empty() {
             return true;
@@ -456,15 +481,14 @@ impl Fields {
         items.iter().all(|(name, want)| {
             #[cfg(test)]
             count_steps(1);
-            let Ok(i) = kept.binary_search_by(|(n, _)| n.as_slice().cmp(name.as_bytes())) else {
-                return false;
-            };
-            let value = &kept[i].1;
-            #[cfg(test)]
-            if value.len() == want.len() {
-                count_steps(want.len());
-            }
-            value == want.as_bytes()
+            kept.equal(name.as_bytes()).first().is_some_and(|k| {
+                let value = &kept.bytes[k[1]..k[2]];
+                #[cfg(test)]
+                if value.len() == want.len() {
+                    count_steps(want.len());
+                }
+                value == want.as_bytes()
+            })
         })
     }
 
@@ -474,55 +498,52 @@ impl Fields {
             return true;
         }
         let names = self.headers.get_or_insert_with(|| {
-            let mut names: Vec<(String, usize)> = req
-                .headers
-                .iter()
-                .enumerate()
-                .map(|(i, (name, _))| {
-                    #[cfg(test)]
-                    count_steps(name.len());
-                    (name.to_ascii_lowercase(), i)
-                })
-                .collect();
-            names.sort_unstable();
-            names
+            let mut names = Sorted::default();
+            for (i, (name, _)) in req.headers.iter().enumerate() {
+                #[cfg(test)]
+                count_steps(name.len());
+                let start = names.bytes.len();
+                names
+                    .bytes
+                    .extend(name.bytes().map(|b| b.to_ascii_lowercase()));
+                names.keys.push([start, names.bytes.len(), i]);
+            }
+            names.sorted()
         });
         items.iter().all(|(name, want)| {
             #[cfg(test)]
             count_steps(1);
-            let from = names.partition_point(|(n, _)| n < name);
-            let lines = names[from..]
+            let lines = names
+                .equal(name.as_bytes())
                 .iter()
-                .take_while(|(n, _)| n == name)
-                .filter_map(|(_, i)| req.headers.get(*i).map(|(_, v)| *v));
+                .filter_map(|k| req.headers.get(k[2]).map(|(_, v)| *v));
             joined_equals(lines, want.as_bytes())
         })
     }
 }
 
-/// The first valid pair of each name of `query`, decoded (`+` stays `+`), sorted by name. A
-/// pair with an invalid escape is ignored.
-fn read_query(query: Option<&str>) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let mut kept: Vec<(Vec<u8>, Vec<u8>)> = query
-        .unwrap_or("")
-        .split('&')
-        .filter_map(|pair| {
-            #[cfg(test)]
-            count_steps(pair.len() + 1);
-            let (n, v) = pair.split_once('=').unwrap_or((pair, ""));
-            Some((decode(n.as_bytes())?, decode(v.as_bytes())?))
-        })
-        .collect();
-    // A stable sort keeps the pairs of one name in order: the first stays.
-    kept.sort_by(|a, b| a.0.cmp(&b.0));
-    kept.dedup_by(|next, first| next.0 == first.0);
-    kept
+/// The pairs of `query`, decoded (`+` stays `+`). A pair with an invalid escape is left out.
+fn read_query(query: Option<&str>) -> Sorted {
+    let mut kept = Sorted::default();
+    for pair in query.unwrap_or("").split('&') {
+        #[cfg(test)]
+        count_steps(pair.len() + 1);
+        let (n, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let start = kept.bytes.len();
+        let decoded = decode_into(n.as_bytes(), &mut kept.bytes).and_then(|end| {
+            decode_into(v.as_bytes(), &mut kept.bytes).map(|stop| [start, end, stop])
+        });
+        match decoded {
+            Some(key) => kept.keys.push(key),
+            None => kept.bytes.truncate(start),
+        }
+    }
+    kept.sorted()
 }
 
-/// `raw` percent-decoded; `None`: an invalid escape.
-fn decode(raw: &[u8]) -> Option<Vec<u8>> {
+/// Appends `raw` percent-decoded to `out` and gives the new length; `None`: an invalid escape.
+fn decode_into(raw: &[u8], out: &mut Vec<u8>) -> Option<usize> {
     let hex = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16)).map(|d| d as u8);
-    let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
     while let Some(&b) = raw.get(i) {
         if b == b'%' {
@@ -533,7 +554,7 @@ fn decode(raw: &[u8]) -> Option<Vec<u8>> {
             i += 1;
         }
     }
-    Some(out)
+    Some(out.len())
 }
 
 /// The `values` in order, joined by `,`, equal `want`. Reads at most `want.len()` bytes of them.
