@@ -921,6 +921,48 @@ fn gw_80_the_mesh_table_reads_the_request_once() {
     }
 }
 
+/// View N: port 80, one listener `any` with one route `q.example` of 16 rules of 64 matches.
+/// Match `i` has the one query item `n<i mod 1 000>` = `1`: N = 1 000 item names (#794).
+fn names_view() -> (GatewayView, usize) {
+    let rules = (0..16)
+        .map(|r| RuleView {
+            matches: (0..64)
+                .map(|m| item_match(false, &format!("n{:03}", (r * 64 + m) % 1_000), "1"))
+                .collect(),
+            ..prefixes(&[])
+        })
+        .collect();
+    let routes = vec![route("evil/names", &["q.example"], rules)];
+    (view(vec![(80, listener("any", "*", routes))]), 16 * 64)
+}
+
+#[test]
+fn gw_80_the_query_name_lookup_does_not_grow_with_the_item_names() {
+    let (v, e) = names_view();
+    let matches: Vec<MatchView> = v.listeners[&80][0].routes[0]
+        .rules
+        .iter()
+        .flat_map(|r| r.matches.clone())
+        .collect();
+    let rules: Vec<&[RuleView]> = vec![v.listeners[&80][0].routes[0].rules.as_slice()];
+    let table = Table::from_rules(rules);
+    let faults = Matches::new(matches.iter().map(Some));
+    for query in ["&".repeat(65_536), "a&".repeat(32_768)] {
+        let (r, q, _) = cost_request(Some(&query), &[]);
+        assert_eq!(q, 65_536);
+        let bound = (e + 16) as u64 + 2 * q + 2 * e as u64;
+        let units = gateway_units(&v, &r);
+        assert!(units <= bound, "gateway: {units} units, bound {bound}");
+        take_steps();
+        assert_eq!(table.select(&r), None);
+        let units = take_steps();
+        assert!(units <= bound, "mesh: {units} units, bound {bound}");
+        assert_eq!(faults.first(&r), None);
+        let units = take_steps();
+        assert!(units <= bound, "faults: {units} units, bound {bound}");
+    }
+}
+
 // GW-82: every query pair is read, and the first valid pair of a name wins (#780, #791).
 
 /// `PathPrefix /` with the query item `v` = `2` (`q`), the header item `x-v` = `2` (`h`), or

@@ -562,7 +562,11 @@ fn read_query<'n>(query: Option<&str>, names: &'n [String]) -> BTreeMap<&'n str,
         if decode_into(n.as_bytes(), &mut name).is_none() {
             continue;
         }
-        let Ok(i) = names.binary_search_by(|item| item.as_bytes().cmp(&name)) else {
+        let Ok(i) = names.binary_search_by(|item| {
+            #[cfg(test)]
+            count_steps(1 + item.len().min(name.len()));
+            item.as_bytes().cmp(&name)
+        }) else {
             continue;
         };
         if let btree_map::Entry::Vacant(slot) = kept.entry(names[i].as_str()) {
