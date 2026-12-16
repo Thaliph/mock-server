@@ -210,7 +210,8 @@ impl Reader {
 /// The end of the head in `buf`: after the empty line (CRLF or bare LF), looking from `from`.
 /// The caller gives the old length minus 3: an end that crosses reads has its first `\n` there
 /// or later, so each read examines its new bytes and 3 more, not the whole line again (MSH-96).
-fn head_end(buf: &[u8], from: usize) -> Option<usize> {
+/// The sidecar uses it too, for the first head of a connection (MSH-97).
+pub fn head_end(buf: &[u8], from: usize) -> Option<usize> {
     let mut start = from.min(buf.len());
     loop {
         let rest = &buf[start..];

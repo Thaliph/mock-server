@@ -13,7 +13,7 @@ use mimic_core::proxy::authority::{http1_request_host, normalise_authority};
 use mimic_core::proxy::tls::{ClientHello, Parsed, Reason, parse_client_hello};
 use mimic_core::proxy::{DETECT_LIMIT, Detection, detect};
 use socket2::{SockRef, TcpKeepalive};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::TcpStream;
 
 use crate::access;
@@ -749,7 +749,7 @@ enum MeshFirst {
 /// they come first, are not read again and not dropped, and the stall runs from `first`, when
 /// the first of them arrived.
 async fn mesh_first(
-    client: &mut TcpStream,
+    client: &mut (impl AsyncRead + Unpin),
     mut buf: Vec<u8>,
     first: Option<Instant>,
     stall: Duration,
@@ -1766,6 +1766,122 @@ mod settings_tests {
             &[0x4a, 0, 0, 0, 0],
         ] {
             assert!(!could_be_h2_settings(bad), "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod mesh_first_tests {
+    use std::collections::VecDeque;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    use mimic_core::proxy::DETECT_LIMIT;
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    use super::{MeshFirst, mesh_first};
+    use crate::mesh::take_examined;
+
+    /// A client whose reads give the scripted parts, one per read, then the end of the stream.
+    struct Script(VecDeque<Vec<u8>>);
+
+    impl Script {
+        /// `input` cut into reads of the sizes in `sizes`, again and again.
+        fn new(input: &[u8], sizes: &[usize]) -> Script {
+            let mut parts = VecDeque::new();
+            let mut rest = input;
+            for &size in sizes.iter().cycle() {
+                if rest.is_empty() {
+                    break;
+                }
+                let (part, after) = rest.split_at(size.min(rest.len()));
+                parts.push_back(part.to_vec());
+                rest = after;
+            }
+            Script(parts)
+        }
+    }
+
+    impl AsyncRead for Script {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if let Some(mut part) = self.0.pop_front() {
+                let n = part.len().min(buf.remaining());
+                buf.put_slice(&part[..n]);
+                if n < part.len() {
+                    self.0.push_front(part.split_off(n));
+                }
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Runs `mesh_first` on `input` cut into reads of `sizes`, and checks that the work of the
+    /// head check over all the reads is at most 4 bytes per byte read (MSH-97).
+    async fn first_within_bound(input: &[u8], sizes: &[usize]) -> MeshFirst {
+        let mut client = Script::new(input, sizes);
+        take_examined();
+        let first = mesh_first(
+            &mut client,
+            Vec::new(),
+            None,
+            Duration::from_secs(30),
+            std::future::pending(),
+        )
+        .await;
+        let read = (input.len() - client.0.iter().map(Vec::len).sum::<usize>()) as u64;
+        let examined = take_examined();
+        assert!(
+            examined <= 4 * read,
+            "{sizes:?}: {examined} bytes examined for {read} bytes read"
+        );
+        first
+    }
+
+    /// A request line and one header line of `size` bytes in all, without its end.
+    fn one_line_of(size: usize) -> Vec<u8> {
+        let mut head = b"GET / HTTP/1.1\r\nX: ".to_vec();
+        head.resize(size, b'a');
+        head
+    }
+
+    #[tokio::test]
+    async fn msh_97_a_one_line_head_of_16_kib_keeps_the_byte_relay_in_linear_work() {
+        let input = one_line_of(DETECT_LIMIT);
+        for sizes in [&[1][..], &[1, 2, 7]] {
+            match first_within_bound(&input, sizes).await {
+                MeshFirst::Relay(buf) => assert!(buf == input, "{sizes:?}: the bytes read"),
+                _ => panic!("{sizes:?}: not on the byte relay"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn msh_97_a_one_line_head_of_16_kib_with_its_end_is_routed_in_linear_work() {
+        let next = b"GET /next HTTP/1.1\r\n";
+        for end in [&b"\r\n\r\n"[..], b"\n\n"] {
+            let mut input = one_line_of(DETECT_LIMIT - end.len() - next.len());
+            input.extend_from_slice(end);
+            let head = input.len();
+            input.extend_from_slice(next);
+            for sizes in [&[1][..], &[1, 2, 7], &[7, 2, 1]] {
+                match first_within_bound(&input, sizes).await {
+                    MeshFirst::Http(false, buf) => {
+                        assert!(buf.len() >= head, "{sizes:?} {end:?}: the head is whole");
+                        assert!(
+                            buf.len() < head + 7,
+                            "{sizes:?} {end:?}: read past the head"
+                        );
+                        assert!(input.starts_with(&buf), "{sizes:?} {end:?}: the bytes read");
+                    }
+                    _ => panic!("{sizes:?} {end:?}: not routed"),
+                }
+            }
         }
     }
 }

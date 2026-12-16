@@ -44,6 +44,8 @@ pub(crate) use gate::{Gate, Progress};
 pub(crate) use pool::Protocol;
 pub use replay::{Replay, ReplayBudget};
 pub(crate) use router::{Backend, Router};
+#[cfg(test)]
+pub(crate) use serve::take_examined;
 pub(crate) use serve::{
     Ended, Head, MeshBody, REFUSAL_LINGER, REFUSED, RouteExec, Serving, answer, execute_route,
     field_list, head_kind, own_answer, request_parts, serve, strip_headers, strip_hop_by_hop,

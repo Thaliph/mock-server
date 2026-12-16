@@ -23,7 +23,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, server};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use mimic_core::mesh::fault;
-use mimic_core::mesh::head::{Stop, leaves};
+use mimic_core::mesh::head::{Stop, head_end, leaves};
 use mimic_core::mesh::mirror::{self, Candidate};
 use mimic_core::mesh::outlier::Outcome as Counted;
 use mimic_core::mesh::reason::Reason;
@@ -2158,34 +2158,15 @@ pub(crate) enum Head {
 }
 
 /// Looks at the first request head of a connection in `buf` (spec §7.9): a `CONNECT` or a
-/// request with an `Upgrade` field keeps the byte relay. `from` is as for [`head_end`].
+/// request with an `Upgrade` field keeps the byte relay. `from` is as for [`head_end`]: the
+/// length of `buf` at the last call minus 3 (MSH-97).
 pub(crate) fn head_kind(buf: &[u8], from: usize) -> Head {
+    #[cfg(test)]
+    count_examined(buf.len().saturating_sub(from));
     match head_end(buf, from) {
         None => Head::Partial,
         Some(end) if leaves(&buf[..end]) => Head::Relay,
         Some(_) => Head::Routed,
-    }
-}
-
-/// The length of the head: up to and including the empty line (CRLF or bare LF), looking from
-/// `from`. The caller gives the length at its last call minus 3: an end that crosses reads has
-/// its first `\n` there or later, so each read examines its new bytes and 3 more (MSH-97).
-fn head_end(buf: &[u8], from: usize) -> Option<usize> {
-    let mut start = from.min(buf.len());
-    loop {
-        let rest = &buf[start..];
-        let lf = rest.iter().position(|&b| b == b'\n');
-        #[cfg(test)]
-        count_examined(lf.map_or(rest.len(), |p| p + 1));
-        let at = start + lf?;
-        let next = &buf[at + 1..];
-        if next.starts_with(b"\n") {
-            return Some(at + 2);
-        }
-        if next.starts_with(b"\r\n") {
-            return Some(at + 3);
-        }
-        start = at + 1;
     }
 }
 
@@ -2194,7 +2175,8 @@ thread_local! {
     static EXAMINED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Test counter of the bytes `head_end` examines (MSH-97).
+/// Test counter of the bytes `head_kind` gives `head_end` to examine, from `from` to the end
+/// (MSH-97): the most `head_end` can examine.
 #[cfg(test)]
 fn count_examined(n: usize) {
     EXAMINED.with(|e| e.set(e.get() + n as u64));
