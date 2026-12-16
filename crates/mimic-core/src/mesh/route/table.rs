@@ -169,7 +169,8 @@ thread_local! {
     static STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Test counter of the entries and route reads of a selection (GW-75).
+/// Test counter of the entries and route reads of a selection (GW-75), and of the bytes of the
+/// request side that a match reads (GW-80).
 #[cfg(test)]
 pub(crate) fn count_steps(n: usize) {
     STEPS.with(|s| s.set(s.get() + n as u64));
@@ -213,10 +214,22 @@ fn entry(route: usize, rule: usize, m: &MatchView) -> Entry {
     }
 }
 
-/// Whether `m` holds for `req` as the match of a route: the oracle of the fault tests (FLT-07).
+/// Whether `m` holds for `req` as the match of a route, with the matcher before #780: the
+/// oracle of the fault tests (FLT-07) and of GW-81.
 #[cfg(test)]
 pub(crate) fn route_holds(m: &MatchView, req: &RequestParts) -> bool {
-    entry(0, 0, m).holds(req)
+    entry(0, 0, m).holds_before(req)
+}
+
+#[cfg(test)]
+impl Table {
+    /// [`Table::select`] with the matcher before #780: the oracle of GW-81.
+    pub(crate) fn select_before(&self, req: &RequestParts) -> Option<(usize, usize)> {
+        self.entries
+            .iter()
+            .find(|e| e.holds_before(req))
+            .map(|e| (e.route, e.rule))
+    }
 }
 
 /// Matches tried in their order, each holding as it does in a route, made once (when a view
@@ -388,6 +401,20 @@ impl Entry {
             && self.query_holds(req)
     }
 
+    /// The matcher before #780, which reads the request side for each item.
+    #[cfg(test)]
+    fn holds_before(&self, req: &RequestParts) -> bool {
+        self.path_and_method_hold(req)
+            && self
+                .headers
+                .iter()
+                .all(|(name, value)| header_equals(req.headers, name, value.as_bytes()))
+            && self
+                .query
+                .iter()
+                .all(|(name, value)| query_equals(req.query, name, value))
+    }
+
     fn path_and_method_hold(&self, req: &RequestParts) -> bool {
         if let Some(item) = &self.path {
             // `*` and an empty path match no path item.
@@ -419,7 +446,13 @@ impl Entry {
 fn header_equals(headers: &[(&str, &[u8])], name: &str, want: &[u8]) -> bool {
     let mut at = 0;
     let mut seen = false;
-    for (_, value) in headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)) {
+    for (_, value) in headers.iter().filter(|(n, _)| {
+        #[cfg(test)]
+        count_steps(n.len());
+        n.eq_ignore_ascii_case(name)
+    }) {
+        #[cfg(test)]
+        count_steps(value.len());
         if seen {
             if want.get(at) != Some(&b',') {
                 return false;
@@ -438,6 +471,8 @@ fn header_equals(headers: &[(&str, &[u8])], name: &str, want: &[u8]) -> bool {
 /// The first valid pair named `name` has the decoded value `want`.
 fn query_equals(query: Option<&str>, name: &str, want: &str) -> bool {
     for pair in query.unwrap_or("").split('&') {
+        #[cfg(test)]
+        count_steps(pair.len() + 1);
         let (n, v) = pair.split_once('=').unwrap_or((pair, ""));
         if decoded_equals(n.as_bytes(), name.as_bytes()) == Some(true)
             && let Some(equal) = decoded_equals(v.as_bytes(), want.as_bytes())
@@ -451,6 +486,8 @@ fn query_equals(query: Option<&str>, name: &str, want: &str) -> bool {
 /// Whether `raw` percent-decoded equals `want` (`+` stays `+`); `None`: an invalid escape.
 /// The whole of `raw` is read, so an invalid escape is found after a mismatch too.
 fn decoded_equals(raw: &[u8], want: &[u8]) -> Option<bool> {
+    #[cfg(test)]
+    count_steps(raw.len());
     let hex = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16)).map(|d| d as u8);
     let (mut i, mut j, mut equal) = (0, 0, true);
     while i < raw.len() {

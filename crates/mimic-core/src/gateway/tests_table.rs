@@ -767,3 +767,156 @@ proptest! {
         prop_assert_eq!(got, reference_select(&v, h, p, method));
     }
 }
+
+// GW-80: a selection reads the request side of a match once (#780).
+
+const MAX_VIEW: usize = 4_194_304;
+
+/// A match with no path and the one item `name` = `value`: a header item, else a query item.
+fn item_match(header: bool, name: &str, value: &str) -> MatchView {
+    let item = vec![crate::mesh::route::NameValue {
+        name: name.into(),
+        value: value.into(),
+    }];
+    if header {
+        MatchView {
+            headers: item,
+            ..MatchView::default()
+        }
+    } else {
+        MatchView {
+            query_params: item,
+            ..MatchView::default()
+        }
+    }
+}
+
+/// View H (`header`) or view Q: port 80, one listener `any` with as many routes `q.example`
+/// of 16 rules of 64 matches as a 4 MiB view holds. Each match has the one item `x-never` or
+/// `never` equal to `1`. Gives the view, E and R.
+fn cost_view(header: bool) -> (GatewayView, usize, usize) {
+    let name = if header { "x-never" } else { "never" };
+    let one = |i: usize| {
+        let rule = RuleView {
+            matches: vec![item_match(header, name, "1"); 64],
+            ..prefixes(&[])
+        };
+        route(&format!("evil/q{i:04}"), &["q.example"], vec![rule; 16])
+    };
+    let of = |n: usize| view(vec![(80, listener("any", "*", (0..n).map(one).collect()))]);
+    let base = of(1).to_json().len();
+    let per_route = of(2).to_json().len() - base;
+    let routes = 1 + (MAX_VIEW - base) / per_route;
+    let v = of(routes);
+    let text = v.to_json();
+    assert!(text.len() <= MAX_VIEW && MAX_VIEW < text.len() + per_route);
+    GatewayView::from_json(&text).expect("the view is accepted");
+    (v, routes * 16 * 64, routes)
+}
+
+/// `GET /` with `query` and `headers`; Q and H of the request.
+fn cost_request<'a>(
+    query: Option<&'a str>,
+    headers: &'a [(&'a str, &'a [u8])],
+) -> (RequestParts<'a>, u64, u64) {
+    let q = query.map_or(0, str::len) as u64;
+    let h = headers
+        .iter()
+        .map(|(n, v)| n.len() + v.len())
+        .sum::<usize>() as u64;
+    let r = RequestParts {
+        query,
+        headers,
+        ..req("/")
+    };
+    (r, q, h)
+}
+
+fn long_value() -> String {
+    format!("never={}", "x".repeat(59_994))
+}
+
+fn many_pairs() -> String {
+    vec!["a=1"; 15_000].join("&")
+}
+
+/// Units of `GatewayTable::select` to `q.example`: the listener and no entry.
+fn gateway_units(v: &GatewayView, r: &RequestParts) -> u64 {
+    let table = GatewayTable::new(v);
+    take_steps();
+    let choice = table.select(80, &host("q.example"), r);
+    let units = take_steps();
+    assert_eq!(
+        choice.map(|c| (c.listener, c.hit.is_none())),
+        Some((0, true))
+    );
+    units
+}
+
+#[test]
+fn gw_80_a_long_query_value_is_read_once() {
+    let (v, e, routes) = cost_view(false);
+    let query = long_value();
+    let (r, q, _) = cost_request(Some(&query), &[]);
+    assert_eq!(q, 60_000);
+    let units = gateway_units(&v, &r);
+    let bound = (e + 16 * routes) as u64 + q + 2 * e as u64;
+    assert!(units <= bound, "{units} units, bound {bound}");
+}
+
+#[test]
+fn gw_80_many_query_pairs_are_read_once() {
+    let (v, e, routes) = cost_view(false);
+    let query = many_pairs();
+    let (r, q, _) = cost_request(Some(&query), &[]);
+    let units = gateway_units(&v, &r);
+    let bound = (e + 16 * routes) as u64 + q + 2 * e as u64;
+    assert!(units <= bound, "{units} units, bound {bound}");
+}
+
+#[test]
+fn gw_80_many_header_lines_are_read_once() {
+    let (v, e, routes) = cost_view(true);
+    let lines: Vec<(&str, &[u8])> = vec![("x-never", b"0"); 2_000];
+    for count in [2_000, 1] {
+        let (r, _, h) = cost_request(None, &lines[..count]);
+        let units = gateway_units(&v, &r);
+        let bound = (e + 16 * routes) as u64 + h + 2 * e as u64;
+        assert!(
+            units <= bound,
+            "{count} lines: {units} units, bound {bound}"
+        );
+    }
+}
+
+#[test]
+fn gw_80_the_mesh_table_reads_the_request_once() {
+    let query_long = long_value();
+    let query_pairs = many_pairs();
+    let lines: Vec<(&str, &[u8])> = vec![("x-never", b"0"); 2_000];
+    let requests = [
+        cost_request(Some(&query_long), &[]),
+        cost_request(Some(&query_pairs), &[]),
+        cost_request(None, &lines),
+        cost_request(None, &lines[..1]),
+    ];
+    for header in [false, true] {
+        let (v, e, _) = cost_view(header);
+        let rules: Vec<&[RuleView]> = v.listeners[&80][0]
+            .routes
+            .iter()
+            .map(|r| r.rules.as_slice())
+            .collect();
+        let table = Table::from_rules(rules);
+        for (i, (r, q, h)) in requests.iter().enumerate() {
+            take_steps();
+            assert_eq!(table.select(r), None, "request {i}");
+            let units = take_steps();
+            let bound = e as u64 + q + h + 2 * e as u64;
+            assert!(
+                units <= bound,
+                "header view {header}, request {i}: {units} units, bound {bound}"
+            );
+        }
+    }
+}
