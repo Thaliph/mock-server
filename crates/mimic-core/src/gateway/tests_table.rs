@@ -12,7 +12,9 @@ use super::table::GatewayTable;
 use super::testkit::{gateway_parent, parent_gateway, shuffle, table_view};
 use super::view::{GatewayRouteView, GatewayView, ListenerView};
 use crate::mesh::input::*;
-use crate::mesh::route::{MatchView, PathView, RequestParts, RouteView, RuleView, Table};
+use crate::mesh::route::{
+    MatchView, PathView, RequestParts, RouteView, RuleView, Table, take_steps,
+};
 use crate::mesh::testkit::{backend, http_svc, route_at, snapshot};
 
 fn path(kind: &str, value: &str) -> MatchView {
@@ -523,5 +525,245 @@ proptest! {
                 prop_assert!(hit.rule < route.rules.len());
             }
         }
+    }
+}
+
+// GW-75: one pass over the entries of the selected listener (#764).
+
+/// One rule of `matches` matches `PathPrefix value`.
+fn rule_of(count: usize, value: &str) -> RuleView {
+    RuleView {
+        backends: vec![],
+        filters: None,
+        matches: (0..count).map(|_| path("PathPrefix", value)).collect(),
+        name: None,
+        timeouts: None,
+    }
+}
+
+/// Port 80, one listener `any` with 8 routes of 120 nested wildcards (`*.a` to 120 labels,
+/// 16 a route) that no request holds, and 90 routes `filler.example` of 16 rules of 64 matches.
+/// E = 92 168 entries, R = 98 routes.
+fn attack_view() -> GatewayView {
+    let names: Vec<String> = (1..=120)
+        .map(|n| format!("*.{}", ["a"; 120][..n].join(".")))
+        .collect();
+    let mut routes: Vec<GatewayRouteView> = names
+        .chunks(16)
+        .enumerate()
+        .map(|(i, chunk)| {
+            let hostnames: Vec<&str> = chunk.iter().map(String::as_str).collect();
+            route(
+                &format!("evil/w{i}"),
+                &hostnames,
+                vec![rule_of(1, "/never")],
+            )
+        })
+        .collect();
+    for i in 0..90 {
+        routes.push(route(
+            &format!("evil/f{i}"),
+            &["filler.example"],
+            (0..16).map(|_| rule_of(64, "/f")).collect(),
+        ));
+    }
+    view(vec![(80, listener("any", "*", routes))])
+}
+
+/// `a.a.….a` of 126 labels (251 bytes): every nested wildcard matches it.
+fn deep_host() -> String {
+    ["a"; 126].join(".")
+}
+
+#[test]
+fn gw_75_attack_view_is_in_bounds() {
+    let text = attack_view().to_json();
+    assert!(
+        4_000_000 < text.len() && text.len() <= 4_194_304,
+        "{}",
+        text.len()
+    );
+    let read = GatewayView::from_json(&text).expect("the view is accepted");
+    let routes = &read.listeners[&80][0].routes;
+    assert_eq!(routes.len(), 98);
+    let entries: usize = routes
+        .iter()
+        .flat_map(|r| &r.rules)
+        .map(|r| r.matches.len())
+        .sum();
+    assert_eq!(entries, 92_168);
+}
+
+#[test]
+fn gw_75_nested_wildcards_select_in_one_pass() {
+    let v = attack_view();
+    let table = GatewayTable::new(&v);
+    take_steps();
+    let choice = table.select(80, &host(&deep_host()), &req("/x"));
+    let steps = take_steps();
+    assert_eq!(
+        choice.map(|c| (c.listener, c.hit.is_none())),
+        Some((0, true))
+    );
+    assert!(steps <= 92_168 + 16 * 98, "{steps} steps");
+}
+
+#[test]
+fn gw_75_a_hit_at_the_best_hostname_stops_the_scan() {
+    let v = attack_view();
+    let table = GatewayTable::new(&v);
+    take_steps();
+    let choice = table
+        .select(80, &host("filler.example"), &req("/f"))
+        .expect("listener");
+    let steps = take_steps();
+    let hit = choice.hit.expect("a hit");
+    assert_eq!(
+        (
+            hit.hostname,
+            v.listeners[&80][0].routes[hit.route].name.as_str(),
+            hit.rule
+        ),
+        ("filler.example", "evil/f0", 0)
+    );
+    assert!(steps < 1_000, "{steps} steps");
+}
+
+#[test]
+fn gw_75_no_matching_hostname_makes_no_step() {
+    let v = attack_view();
+    let table = GatewayTable::new(&v);
+    for h in ["other.org", "10.0.0.1"] {
+        take_steps();
+        let choice = table.select(80, &host(h), &req("/x")).expect("listener");
+        assert_eq!((choice.listener, choice.hit.is_none()), (0, true), "{h}");
+        assert_eq!(take_steps(), 0, "{h}");
+    }
+}
+
+#[test]
+fn gw_75_equal_rank_keeps_the_older_route() {
+    let v = view(vec![(
+        80,
+        listener(
+            "l",
+            "*",
+            vec![
+                route("A", &["x.a.a"], vec![prefixes(&["/only"])]),
+                route("B", &["*.a.a"], vec![prefixes(&["/"])]),
+                route("C", &["*.a.a"], vec![prefixes(&["/"])]),
+            ],
+        ),
+    )]);
+    let hit = |p| pick(&v, 80, "x.a.a", p).expect("listener").1;
+    assert_eq!(hit("/p"), Some(("*.a.a".into(), "B".into(), 0)));
+    assert_eq!(hit("/only/x"), Some(("x.a.a".into(), "A".into(), 0)));
+}
+
+#[test]
+fn gw_75_select_ranked_contract() {
+    let mut get = path("PathPrefix", "/a");
+    get.method = Some("GET".into());
+    let routes = vec![
+        mesh_route("prefix", vec![path("PathPrefix", "/a")]),
+        mesh_route("longer", vec![path("PathPrefix", "/a/b")]),
+        mesh_route("exact", vec![path("Exact", "/a/b")]),
+        mesh_route("get", vec![get]),
+    ];
+    let t = Table::new(&routes, 80);
+    let r = req("/a/b");
+    let m = u32::MAX;
+    assert_eq!(t.select_ranked(&r, &[m, 1, 0, m], 0), Some((2, 0, 0)));
+    assert_eq!(t.select_ranked(&r, &[0, 1, m, 0], 0), Some((3, 0, 0)));
+    assert_eq!(t.select_ranked(&r, &[m; 4], 0), None);
+    assert_eq!(t.select_ranked(&r, &[], 0), None);
+    assert_eq!(t.select_ranked(&r, &[m, 1], 0), Some((1, 0, 1)));
+}
+
+const NESTED: [&str; 10] = [
+    "*", "a.a.a", "*.a", "*.a.a", "b.a.a", "*.b.a.a", "x.org", "*.org", "a.a", "c.a.a.a",
+];
+
+/// The order of spec §7.10: each matching route hostname, most specific first, takes the first
+/// entry of its routes that holds (`select_where`, one scan for each hostname).
+fn reference_select(v: &GatewayView, h: &str, p: &str, method: &str) -> Picked {
+    let l = &v.listeners[&80][0];
+    let target = host(h);
+    let mut names: Vec<&str> = l
+        .routes
+        .iter()
+        .flat_map(|r| &r.hostnames)
+        .map(String::as_str)
+        .collect();
+    names.sort_by_key(|n| (specificity(n), *n));
+    names.dedup();
+    let rules: Vec<&[RuleView]> = l.routes.iter().map(|r| r.rules.as_slice()).collect();
+    let table = Table::from_rules(rules);
+    let request = RequestParts { method, ..req(p) };
+    let hit = names
+        .into_iter()
+        .filter(|n| matches(n, &target))
+        .find_map(|n| {
+            table
+                .select_where(&request, |r| l.routes[r].hostnames.iter().any(|x| x == n))
+                .map(|(route, rule)| (n.to_string(), l.routes[route].name.clone(), rule))
+        });
+    Some((l.name.clone(), hit))
+}
+
+fn any_nested_match() -> impl Strategy<Value = MatchView> {
+    (
+        prop::sample::select(vec!["PathPrefix", "Exact"]),
+        prop::sample::select(vec!["/", "/a", "/a/b"]),
+        prop::option::of(Just("GET".to_string())),
+    )
+        .prop_map(|(kind, value, method)| MatchView {
+            method,
+            ..path(kind, value)
+        })
+}
+
+fn any_nested_route(i: usize) -> impl Strategy<Value = GatewayRouteView> {
+    (
+        prop::sample::subsequence(NESTED.to_vec(), 1..6).prop_shuffle(),
+        prop::collection::vec(prop::collection::vec(any_nested_match(), 1..4), 1..4),
+    )
+        .prop_map(move |(hostnames, rules)| {
+            let rules = rules
+                .into_iter()
+                .map(|matches| RuleView {
+                    matches,
+                    ..prefixes(&[])
+                })
+                .collect();
+            route(&format!("r{i}"), &hostnames, rules)
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1024))]
+
+    #[test]
+    fn gw_75_same_choice_as_the_group_loop(
+        routes in (0usize..10).prop_flat_map(|n| (0..n).map(any_nested_route).collect::<Vec<_>>()),
+        h in prop::sample::select(vec!["a.a.a", "b.a.a", "c.b.a.a", "c.a.a.a", "a.a", "z.org", "10.0.0.1"]),
+        p in prop::sample::select(vec!["/", "/a", "/a/b", "/b"]),
+        method in prop::sample::select(vec!["GET", "POST"]),
+    ) {
+        let v = view(vec![(80, listener("l", "*", routes))]);
+        let table = GatewayTable::new(&v);
+        let request = RequestParts { method, ..req(p) };
+        let choice = table.select(80, &host(h), &request).expect("listener");
+        let got: Picked = Some((
+            "l".into(),
+            choice.hit.map(|hit| {
+                (
+                    hit.hostname.to_string(),
+                    v.listeners[&80][0].routes[hit.route].name.clone(),
+                    hit.rule,
+                )
+            }),
+        ));
+        prop_assert_eq!(got, reference_select(&v, h, p, method));
     }
 }
