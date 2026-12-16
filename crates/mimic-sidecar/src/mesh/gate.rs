@@ -270,9 +270,8 @@ mod tests {
     }
 
     /// One piece of the input: a valid request with its body, a refused head, a head that leaves
-    /// `hyper`, or random bytes. No head is longer than `HEAD_LIMIT`: such a head is refused as
-    /// `HeadTooLarge` by reads of at most 16 KiB but as `BadStartLine` by one feed of the whole
-    /// input.
+    /// `hyper`, or random bytes. No head is longer than `HEAD_LIMIT`: the second property
+    /// covers those.
     fn segment() -> impl Strategy<Value = Vec<u8>> {
         prop_oneof![
             4 => Just(head("GET /a HTTP/1.1\r\nHost: x\r\n\r\n")),
