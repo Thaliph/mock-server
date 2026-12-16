@@ -43,6 +43,8 @@ const ABORT_WAIT: Duration = Duration::from_millis(200);
 const MAX_HEAD: usize = 64 * 1024;
 const HEAD_TOO_LARGE_REFUSED: &[u8] = b"HTTP/1.1 431 Request Header Fields Too Large\r\nx-mimic-error: invalid-request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
 const H2_STREAMS: u32 = 32;
+/// Routed requests in flight on one client connection (§7.10 "Routing reserve", #765).
+const CONN_SHARE: usize = 8;
 const H2_HEADER_LIST: u32 = 64 * 1024;
 /// The connection and stream windows: the protocol's initial 64 KiB, not hyper's 1 MiB, so that a
 /// stream holds at most that much unread data (the memory budget, §7.10).
@@ -322,12 +324,13 @@ fn req_head_bytes(req: &Request<Incoming>) -> usize {
 }
 
 /// Holds a connection in `Phase::Busy` until the request and its response body end, and releases
-/// the HTTP/1 `Gate` progress, H2 head-bytes reservation, `in_flight` permit, and idle registry.
+/// the HTTP/1 `Gate` progress, H2 head-bytes reservation, connection share and `in_flight`
+/// permits, and idle registry.
 pub(crate) struct PhaseGuard {
     phase: watch::Sender<Phase>,
     progress: Option<Arc<Progress>>,
     _head_guard: Option<HeadGuard>,
-    permit: Option<OwnedSemaphorePermit>,
+    permits: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
     idle_reg: Option<IdleReg>,
 }
 
@@ -347,13 +350,17 @@ impl PhaseGuard {
             phase,
             progress,
             _head_guard: head_guard,
-            permit: None,
+            permits: None,
             idle_reg: None,
         }
     }
 
-    pub(crate) fn set_permit(&mut self, permit: OwnedSemaphorePermit) {
-        self.permit = Some(permit);
+    pub(crate) fn set_permits(
+        &mut self,
+        share: OwnedSemaphorePermit,
+        in_flight: OwnedSemaphorePermit,
+    ) {
+        self.permits = Some((share, in_flight));
     }
 
     pub(crate) fn set_idle(&mut self, reg: IdleReg) {
@@ -421,6 +428,7 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
     let progress = (!h2).then(|| Arc::new(Progress::default()));
     let heads_bytes = h2.then(|| Arc::new(AtomicUsize::new(0)));
     let conn_idle = ConnIdle::new();
+    let share = Arc::new(Semaphore::new(CONN_SHARE));
     let service = {
         let gateway = gateway.clone();
         let ctx = ctx.clone();
@@ -428,6 +436,7 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
         let progress = progress.clone();
         let heads_bytes = heads_bytes.clone();
         let conn_idle = conn_idle.clone();
+        let share = share.clone();
         service_fn(move |req: Request<Incoming>| {
             let head_ok = match &heads_bytes {
                 Some(counter) => match HeadGuard::try_acquire(counter, req_head_bytes(&req)) {
@@ -450,6 +459,7 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
                 gateway.clone(),
                 ctx.clone(),
                 conn_idle.clone(),
+                share.clone(),
                 req,
                 protocol,
                 addr,
