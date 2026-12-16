@@ -643,9 +643,9 @@ jobs:
   # from scripts/ci_plan.py, which lists the paths of each target (the codec, the discovery, mock and
   # load modules, and the fuzz crate).
   fuzz:
-    # PRX-28, ADM-36: one job per target (the codec, the held request head with the refusal readers):
-    # 60 s on a pull request that touches the codec, `mesh::refusal`, `mesh::reason`, `load::answer` or
-    # `load::summary`, 10 min on the weekly schedule. Skipped otherwise; `ci-ok` accepts that skip, as its gate is off, and sums the
+    # PRX-28, ADM-36, PRX-34: one job per target (the codec, the held request head with the refusal readers,
+    # the detection of a connection): 60 s on a pull request that touches the codec, `proxy.rs`, `proxy/tls.rs`,
+    # `mesh::refusal`, `mesh::reason`, `load::answer` or `load::summary`, 10 min on the weekly schedule. Skipped otherwise; `ci-ok` accepts that skip, as its gate is off, and sums the
     # matrix jobs up as one result.
     name: fuzz (${{ matrix.target }})
     needs: [changes, lint]
@@ -655,7 +655,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        target: [http1, held_request]
+        target: [http1, held_request, detect_diff]
     env:
       FUZZ_SECONDS: ${{ github.event_name == 'schedule' && 600 || 60 }}
       TARGET: ${{ matrix.target }}
