@@ -761,16 +761,22 @@ async fn mesh_first(
     let start = first.map_or_else(tokio::time::Instant::now, tokio::time::Instant::from_std);
     let deadline = tokio::time::sleep_until(start + stall);
     let mut deadline = pin!(deadline);
+    // The length of `buf` when `head_kind` last looked at it (MSH-97).
+    let mut scanned = 0usize;
     loop {
         if !buf.is_empty() {
             match detect(&buf) {
                 Detection::NeedMore => {}
                 Detection::H2 => return MeshFirst::Http(true, buf),
-                Detection::Http1 => match mesh::head_kind(&buf, 0) {
-                    mesh::Head::Partial => {}
-                    mesh::Head::Relay => return MeshFirst::Relay(buf),
-                    mesh::Head::Routed => return MeshFirst::Http(false, buf),
-                },
+                Detection::Http1 => {
+                    let head = mesh::head_kind(&buf, scanned.saturating_sub(3));
+                    scanned = buf.len();
+                    match head {
+                        mesh::Head::Partial => {}
+                        mesh::Head::Relay => return MeshFirst::Relay(buf),
+                        mesh::Head::Routed => return MeshFirst::Http(false, buf),
+                    }
+                }
                 _ => return MeshFirst::Other(buf),
             }
             if buf.len() >= DETECT_LIMIT {

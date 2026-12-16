@@ -2167,13 +2167,17 @@ pub(crate) fn head_kind(buf: &[u8], from: usize) -> Head {
     }
 }
 
-/// The length of the head: up to and including the empty line (CRLF or bare LF).
-fn head_end(buf: &[u8], _from: usize) -> Option<usize> {
-    let mut start = 0;
-    while let Some(lf) = buf[start..].iter().position(|&b| b == b'\n') {
+/// The length of the head: up to and including the empty line (CRLF or bare LF), looking from
+/// `from`. The caller gives the length at its last call minus 3: an end that crosses reads has
+/// its first `\n` there or later, so each read examines its new bytes and 3 more (MSH-97).
+fn head_end(buf: &[u8], from: usize) -> Option<usize> {
+    let mut start = from.min(buf.len());
+    loop {
+        let rest = &buf[start..];
+        let lf = rest.iter().position(|&b| b == b'\n');
         #[cfg(test)]
-        count_examined(lf + 1);
-        let at = start + lf;
+        count_examined(lf.map_or(rest.len(), |p| p + 1));
+        let at = start + lf?;
         let next = &buf[at + 1..];
         if next.starts_with(b"\n") {
             return Some(at + 2);
@@ -2183,9 +2187,6 @@ fn head_end(buf: &[u8], _from: usize) -> Option<usize> {
         }
         start = at + 1;
     }
-    #[cfg(test)]
-    count_examined(buf.len() - start);
-    None
 }
 
 #[cfg(test)]
