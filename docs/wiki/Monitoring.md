@@ -194,6 +194,18 @@ a Gateway changes to `True`.
 
 Each gateway pod serves `/metrics` on its admin port 15100, with `component="gateway"` in `mimic_build_info`.
 
+**Metrics of the gateway pods.** `mimic_http_requests_total`, `mimic_http_request_duration_seconds`,
+`mimic_proxy_active_connections` and `mimic_accept_errors_total` count the gateway with `direction="gateway"`. The
+`authority` label of `direction="gateway"` is the hostname of the route entry that won, as the view writes it
+(`api.example.com`, `*.example.com` or `*`). It is `(other)` when no entry won. It is never the `Host` of the
+request, so a client cannot create a series. The `mimic_mesh_*` metrics count as for a sidecar, and their `service`
+label is the Gateway, `<namespace>/<name>` ([Mesh](Mesh#observability)). Useful queries:
+`sum by (authority, status_class) (rate(mimic_http_requests_total{direction="gateway"}[5m]))` the traffic of each
+host, and `rate(mimic_http_requests_total{direction="gateway",status_class="4xx"}[5m])` the refusals, `no-route`
+included. Scrape port 15100 of the gateway pods: the pod labels are `app.kubernetes.io/name: mimic-gateway` and
+`mimic.platform.io/gateway: <gateway>`. If you use a NetworkPolicy for the gateway pods, admit your monitoring
+namespace on that port ([Gateway](Gateway#a-networkpolicy-for-the-gateway-pods)).
+
 ## Dashboards
 
 Five dashboards ship with the chart in `deploy/helm/mimic/dashboards/`: `mimic-controller`, `mimic-sidecar`

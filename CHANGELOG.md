@@ -122,6 +122,30 @@ All notable changes to mimic are documented in this file. The format follows
   Gateways before you disable the gateway or unlist a namespace: their objects stay unreconciled otherwise. See the
   wiki pages Gateway, Security, Monitoring and Troubleshooting.
 
+- The gateway routes HTTP (#457, M6, with `gateway.enabled`). The gateway pods now send each request to a backend
+  of the `HTTPRoute`s that attach to their Gateway, with the routing of the mesh: weights, retries, timeouts, mirrors,
+  the breaker, ejection and the header modifiers. The controller attaches the routes (`allowedRoutes` `Same` and `All`,
+  `hostnames`, `sectionName`, `port`) and writes the status of each route (`Accepted`, `ResolvedRefs`, reasons
+  `NoMatchingParent`, `NotAllowedByListeners`, `NoMatchingListenerHostname`) and `attachedRoutes` of each listener. The
+  most specific listener hostname wins first, then the most specific route hostname. A backend in another namespace
+  needs a ReferenceGrant. The edge refuses with `400` `invalid-request` (both `Content-Length` and `Transfer-Encoding`,
+  an ambiguous host, dot segments, `\` and `#` in the path) and with `501` `unsupported` (`Upgrade`, `CONNECT`) before any
+  backend. The gateway removes every `x-mimic-*` field and `mimic-load-run` from requests, and every `x-mimic-*` field
+  from responses. It adds no forwarding field. **New sidecar API endpoint** `GET /v1/gateways/<gateway>/view?format=1`
+  (the gateway view, long poll, the same token rules as the mesh view). **New variables**, set by the controller on the
+  gateway pods: `MIMIC_CONTROLLER_URL`, `MIMIC_CONTROLLER_CA` and `MIMIC_GATEWAY_NAME`. **New sidecar variables**
+  `MIMIC_GATEWAY_STREAM_IDLE_TIMEOUT` (`300s`) and `MIMIC_GATEWAY_DRAIN_DELAY` (`5s`), not set by the controller. A
+  gateway pod is ready only when every listener is bound and it holds a view. New metrics: `direction="gateway"` on
+  `mimic_http_requests_total` and its companions, with the winning hostname as `authority`. **Policy change:** the
+  admission policy `<release>-gateway` now admits exactly three more things on the gateway Deployment: the three
+  variables above (with the exact URL of the controller, a PEM CA of at most 16 KiB and the Gateway name), the
+  projected volume `mimic-token` (audience `mimic.platform.io`, 3600 s, one source) and its read-only mount at
+  `/var/run/secrets/mimic.platform.io`. The pod still has no Kubernetes API token, and #457 adds no RBAC rule. The
+  gateway Deployments roll at upgrade. **Memory check:** the check of `gateway.maxConnections` is now
+  `gateway.maxConnections` × 384 KiB + 48 MiB against `gateway.resources.limits.memory` (it was 32 MiB), so the
+  default `512` and `256Mi` use 240 MiB. A chart with a smaller limit fails at `helm template`. See the wiki pages
+  Gateway, Security, Monitoring and Troubleshooting.
+
 - Admission signalling (#454, M5). New sidecar metrics: `mimic_admission_requests_total{result}` (`admitted`,
   `queued`, `overloaded`, `queue-timeout`, `cancelled`; demand is `admitted + overloaded + queue-timeout`) and
   `mimic_admission_in_flight_seconds_total`, from the first contract applied; the gauges `mimic_admission_in_flight`,
@@ -311,6 +335,10 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Documentation
 
+- Wiki "Gateway": routing (#457): a quick start with an `HTTPRoute`, `allowedRoutes`, a ReferenceGrant, the status of
+  routes and listeners, what the edge refuses, the stripped and forwarded fields, readiness without a view and a
+  NetworkPolicy example; the gateway pod token in Security; `direction="gateway"` in Monitoring; the route reasons in
+  Troubleshooting.
 - Wiki: new page "Gateway" (enabling, creating a Gateway, the generated objects, replicas, the Service type, the
   status, what is refused) and gateway sections in Configuration, Install, Security, Monitoring and Troubleshooting
   (#456). Design page `docs/design/mesh/m6-gateway.md`.

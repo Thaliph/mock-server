@@ -388,8 +388,44 @@ kubectl -n <ns> describe deploy <gateway>-mimic
 the Gateway at the next reconcile, at least every 5 minutes. Set `mimic.platform.io/replicas` in
 `spec.infrastructure.annotations` of the Gateway ([Gateway](Gateway#replicas)).
 
-**The gateway answers every request `404` with `x-mimic-error: no-route`.** That is the expected answer until
-routing comes with #457.
+**A route has `Accepted: False`, reason `NotAllowedByListeners`.** The `allowedRoutes` of the listeners of the
+Gateway refuse the namespace of the route. The default is `Same`: only routes of the namespace of the Gateway
+attach. Move the route to that namespace, or set `allowedRoutes.namespaces.from: All` on the listener (read the limit in
+[Gateway](Gateway#which-routes-attach-allowedroutes)). Check also that the route has the listener in `sectionName`.
+
+**A route has `Accepted: False`, reason `NoMatchingListenerHostname`.** The route `hostnames` and the `hostname` of
+every allowing listener have no host in common. `*.example.com` matches `a.example.com`, not `example.com`. Change the
+`hostnames` of the route, or the `hostname` of the listener. The message never names a hostname: read the listener in
+the namespace of the Gateway.
+
+**A route has `Accepted: False`, reason `NoMatchingParent`.** The message tells which case. `gateway is not
+accepted`: read the conditions of the Gateway ([Gateway](Gateway#reading-the-status)). `no listener matches
+sectionName or port`: the `sectionName` or the `port` of the `parentRefs` entry names no accepted listener. A route with
+no entry at all names a Gateway that does not exist, a Gateway of another class, or a Gateway in a namespace that
+is not in `gateway.namespaces`.
+
+**The gateway answers a request `404` with `x-mimic-error: no-route`.** No listener or no route matched the request.
+In this order:
+
+1. The `Host` of the request must match a route: `curl -H 'Host: <host>'`. The listener `hostname` must also match.
+2. `kubectl get httproute -A` and the route status: the route must be `Accepted: True`. The `attachedRoutes` of the
+   listener must count it.
+3. The match of the rule: the path, the method, the headers. A path is matched as received.
+4. A gateway pod with no view answers `404` to every request. It is also not ready: see
+   the next entry, "A gateway is not ready".
+
+The gateway writes one access line for each refusal, up to 10 a second ([Access logs](Access-logs)).
+
+**A gateway is not ready.** The Gateway has `Programmed: False`, reason `Pending`, and `/readyz` answers `503`. A
+gateway pod is ready when every listener is bound and the pod holds a view. A pod that starts while the controller
+is down, or cannot reach the sidecar API, never holds a view:
+
+- check the controller: `kubectl -n mimic-system get pods` and its logs;
+- check the NetworkPolicy of the gateway pods: egress to DNS and to port 8444 of the controller
+  ([Gateway](Gateway#a-networkpolicy-for-the-gateway-pods));
+- check `networkPolicy.sidecarApiFrom`: it must admit the namespace of the gateway;
+- a pod that restarts with ERROR `gateway listener failed` could not bind a port (see above);
+- after a change of the webhook CA, every gateway rolls. During the roll, the old pods stay ready.
 
 ## No data
 
