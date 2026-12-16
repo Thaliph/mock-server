@@ -237,7 +237,8 @@ fn msh_47_invalid_pool_and_endpoint_label_values_are_refused() {
 
 #[test]
 fn msh_53_the_first_head_says_whether_the_connection_stays_on_the_byte_relay() {
-    use super::{Head, head_kind};
+    use super::Head;
+    let head_kind = |buf: &[u8]| super::head_kind(buf, 0);
     assert_eq!(head_kind(b""), Head::Partial);
     assert_eq!(head_kind(b"GET / HTTP/1.1\r\nHost: a\r\n"), Head::Partial);
     assert_eq!(
@@ -269,6 +270,55 @@ fn msh_53_the_first_head_says_whether_the_connection_stays_on_the_byte_relay() {
         head_kind(b"GET / HTTP/1.1\r\nHost: a\r\nX-Note: Upgrade: now\r\n\r\n"),
         Head::Routed
     );
+}
+
+/// Feeds `input` to `head_kind` one byte per read, as `mesh_first` does, and checks after each
+/// read that `head_end` has examined at most 4 bytes per byte read so far (MSH-97). Returns the
+/// verdict at each read.
+fn head_kind_bytewise_within_bound(input: &[u8]) -> Vec<super::Head> {
+    use super::serve::take_examined;
+    let mut verdicts = Vec::new();
+    let mut scanned = 0usize;
+    take_examined();
+    let mut examined = 0u64;
+    for read in 1..=input.len() {
+        verdicts.push(super::head_kind(&input[..read], scanned.saturating_sub(3)));
+        scanned = read;
+        examined += take_examined();
+        assert!(
+            examined <= 4 * read as u64,
+            "{examined} bytes examined after {read} bytes read"
+        );
+    }
+    verdicts
+}
+
+/// A request line and one header line of `size` bytes in all, without its end.
+fn one_line_of(size: usize) -> Vec<u8> {
+    let mut head = b"GET / HTTP/1.1\r\nX: ".to_vec();
+    head.resize(size, b'a');
+    head
+}
+
+#[test]
+fn msh_97_a_one_line_head_of_16_kib_in_one_byte_reads_is_examined_in_linear_work() {
+    let verdicts = head_kind_bytewise_within_bound(&one_line_of(mimic_core::proxy::DETECT_LIMIT));
+    assert!(verdicts.iter().all(|&v| v == super::Head::Partial));
+}
+
+#[test]
+fn msh_97_a_one_line_head_of_16_kib_with_its_end_is_whole_at_its_last_byte() {
+    for end in [&b"\r\n\r\n"[..], b"\n\n"] {
+        let mut input = one_line_of(mimic_core::proxy::DETECT_LIMIT - end.len());
+        input.extend_from_slice(end);
+        let verdicts = head_kind_bytewise_within_bound(&input);
+        let (last, before) = verdicts.split_last().expect("one verdict per byte");
+        assert_eq!(*last, super::Head::Routed, "end {end:?}");
+        assert!(
+            before.iter().all(|&v| v == super::Head::Partial),
+            "end {end:?}"
+        );
+    }
 }
 
 #[test]
