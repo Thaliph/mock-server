@@ -1,7 +1,7 @@
 //! MSH-65 and MSH-66: the head reader of a mesh-routed HTTP/1 connection.
 
 use super::head::{Reader, Stop, leaves};
-use crate::proxy::http1::Reason;
+use crate::proxy::http1::{HEAD_LIMIT, Reason};
 
 const GET: &[u8] = b"GET /a HTTP/1.1\r\nHost: cart.shop.svc\r\n\r\n";
 const POST: &[u8] = b"POST /b HTTP/1.1\r\nHost: cart.shop.svc\r\nContent-Length: 5\r\n\r\nhello";
@@ -105,6 +105,81 @@ fn msh_65_a_head_over_64_kib_is_refused() {
     );
     assert!(pass.is_empty());
     assert_eq!(held, huge);
+}
+
+#[test]
+fn msh_65_a_head_over_64_kib_with_its_end_is_refused_like_one_without_it() {
+    let mut huge = b"GET / HTTP/1.1\r\nHost: a\r\nX: ".to_vec();
+    huge.extend(std::iter::repeat_n(b'a', 64 * 1024));
+    huge.extend_from_slice(b"\r\n\r\n");
+    let want = Some(Stop::Refused {
+        reason: Reason::HeadTooLarge,
+        request: None,
+    });
+    assert_eq!(read(&huge, true).0, want, "one read");
+    for size in [1usize, 16 * 1024, 64 * 1024, 64 * 1024 + 30] {
+        let mut reader = Reader::new();
+        let mut pass = Vec::new();
+        let mut stop = None;
+        for chunk in huge.chunks(size) {
+            stop = stop.or(reader.feed(chunk, true, &mut pass));
+        }
+        assert_eq!(stop, want, "cut every {size} bytes");
+        assert!(pass.is_empty(), "cut every {size} bytes");
+    }
+}
+
+/// A head of `size` bytes with its end, then a pipelined request.
+fn head_of(size: usize) -> Vec<u8> {
+    let start = b"GET / HTTP/1.1\r\nHost: a\r\nX: ";
+    let mut head = start.to_vec();
+    head.extend(std::iter::repeat_n(b'a', size - start.len() - 4));
+    head.extend_from_slice(b"\r\n\r\n");
+    assert_eq!(head.len(), size);
+    cat(&[&head, GET])
+}
+
+/// The result of feeding `input` in two reads cut at `at`: stop, passed bytes, held bytes.
+fn read_cut(input: &[u8], at: usize) -> (Option<Stop>, Vec<u8>, Vec<u8>) {
+    let mut reader = Reader::new();
+    let mut pass = Vec::new();
+    let stop = reader.feed(&input[..at], true, &mut pass);
+    let stop = stop.or(reader.feed(&input[at..], true, &mut pass));
+    (stop, pass, reader.held().to_vec())
+}
+
+#[test]
+fn msh_65_a_head_of_exactly_64_kib_passes_for_any_cut() {
+    let input = head_of(HEAD_LIMIT);
+    assert_eq!(
+        read(&input, true),
+        (None, input.clone(), Vec::new()),
+        "one read"
+    );
+    for at in HEAD_LIMIT - 6..=HEAD_LIMIT + 2 {
+        assert_eq!(
+            read_cut(&input, at),
+            (None, input.clone(), Vec::new()),
+            "cut at {at}"
+        );
+    }
+}
+
+#[test]
+fn msh_65_a_head_of_64_kib_and_one_byte_is_refused_for_any_cut() {
+    let input = head_of(HEAD_LIMIT + 1);
+    let want = (
+        Some(Stop::Refused {
+            reason: Reason::HeadTooLarge,
+            request: None,
+        }),
+        Vec::new(),
+        input.clone(),
+    );
+    assert_eq!(read(&input, true), want, "one read");
+    for at in HEAD_LIMIT - 5..=HEAD_LIMIT + 3 {
+        assert_eq!(read_cut(&input, at), want, "cut at {at}");
+    }
 }
 
 #[test]

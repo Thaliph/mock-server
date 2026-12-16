@@ -95,15 +95,15 @@ impl Reader {
                 State::Head => {
                     let scanned_from = self.held.len().saturating_sub(3);
                     self.held.extend_from_slice(input);
-                    let Some(end) = head_end(&self.held, scanned_from) else {
-                        if self.held.len() > HEAD_LIMIT {
-                            return Some(self.stop(Stop::Refused {
-                                reason: Reason::HeadTooLarge,
-                                request: None,
-                            }));
-                        }
-                        return None;
-                    };
+                    let end = head_end(&self.held, scanned_from);
+                    // The same refusal whether the end of the head came in this read or not.
+                    if end.unwrap_or(self.held.len()) > HEAD_LIMIT {
+                        return Some(self.stop(Stop::Refused {
+                            reason: Reason::HeadTooLarge,
+                            request: None,
+                        }));
+                    }
+                    let end = end?;
                     tail = self.held.split_off(end);
                     let head = std::mem::take(&mut self.held);
                     if let Some(stop) = self.judge(&head, upgrades, pass) {
