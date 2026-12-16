@@ -164,20 +164,26 @@ pub fn closed_after(stream: &mut TcpStream, start: Instant) -> Duration {
 }
 
 /// The sockets of `/proc/net/tcp` (IPv4) as `(local port, remote port, state, tx_queue, rx_queue)`.
+/// The kernel lists a table in several reads, so a socket made or closed meanwhile (a parallel
+/// test) can show twice: one row for each pair of addresses.
 fn tcp_sockets() -> Vec<(u16, u16, u8, u32, u32)> {
     let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+    let mut seen = std::collections::HashSet::new();
     table
         .lines()
         .skip(1)
         .filter_map(|line| {
             let mut cols = line.split_whitespace().skip(1);
+            let (local_addr, remote_addr) = (cols.next()?, cols.next()?);
             let port = |addr: &str| u16::from_str_radix(addr.rsplit(':').next()?, 16).ok();
-            let local = port(cols.next()?)?;
-            let remote = port(cols.next()?)?;
+            let (local, remote) = (port(local_addr)?, port(remote_addr)?);
             let state = u8::from_str_radix(cols.next()?, 16).ok()?;
             let mut queues = cols.next()?.split(':');
             let tx = u32::from_str_radix(queues.next()?, 16).ok()?;
             let rx = u32::from_str_radix(queues.next()?, 16).ok()?;
+            if !seen.insert((local_addr, remote_addr)) {
+                return None;
+            }
             Some((local, remote, state, tx, rx))
         })
         .collect()
@@ -208,9 +214,19 @@ pub fn server_read_all(port: u16, client: &TcpStream) {
 
 const ESTABLISHED: u8 = 0x01;
 
+/// The local ports of `clients`: the key of the server sockets that are theirs.
+pub fn client_ports(clients: &[TcpStream]) -> Vec<u16> {
+    clients
+        .iter()
+        .map(|c| c.local_addr().unwrap().port())
+        .collect()
+}
+
 /// Waits (at most `within`) until `n` connections to the IPv4 listener on `port` are accepted
-/// and open, and the server has read every byte their clients sent.
-pub fn server_holds(port: u16, n: usize, within: Duration) {
+/// and open, and the server has read every byte their clients sent. `peers` are the client
+/// ports of the caller: a parallel test that shares the port space does not count.
+pub fn server_holds(port: u16, peers: &[u16], within: Duration) {
+    let n = peers.len();
     wait_kernel_within(&format!("{n} connections held on {port}"), within, || {
         let sockets = tcp_sockets();
         let listening = sockets
@@ -218,7 +234,7 @@ pub fn server_holds(port: u16, n: usize, within: Duration) {
             .any(|&(l, _, state, _, rx)| l == port && state == LISTEN && rx == 0);
         let held: Vec<_> = sockets
             .iter()
-            .filter(|&&(l, _, state, _, _)| l == port && state == ESTABLISHED)
+            .filter(|&&(l, r, state, _, _)| l == port && state == ESTABLISHED && peers.contains(&r))
             .collect();
         listening && held.len() == n && held.iter().all(|&&(_, _, _, _, rx)| rx == 0)
     });
@@ -279,11 +295,11 @@ pub fn server_is_stalled(port: u16, n: usize) -> bool {
     listening && held.len() == n && held.iter().all(|&&(_, _, _, tx, rx)| tx > 0 && rx > 0)
 }
 
-/// The connections to `port` that the server holds open now.
-pub fn server_connections(port: u16) -> usize {
+/// The connections from `peers` (client ports) to `port` that the server holds open now.
+pub fn server_connections(port: u16, peers: &[u16]) -> usize {
     tcp_sockets()
         .iter()
-        .filter(|&&(l, _, state, _, _)| l == port && state == ESTABLISHED)
+        .filter(|&&(l, r, state, _, _)| l == port && state == ESTABLISHED && peers.contains(&r))
         .count()
 }
 

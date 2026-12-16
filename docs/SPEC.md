@@ -4204,7 +4204,8 @@ no insignificant whitespace):
     peer outside the mesh that forges all three fields is bound to its own pod address like any
     other refusal. Over intercepted TLS the sidecar cannot answer (it does not decrypt), so a
     callee app that refuses there still looks like a reset (§11.1).
-  - **Observability**: one access line per request, with `upstream` the address of the last
+  - **Observability**: one access line per request (a refusal follows the limit of §9
+    "Refusal lines"), with `upstream` the address of the last
     try and `attempts` the number of tries; discovery records the final exchange once, and a
     trusted refusal passed to the app is not recorded (counted
     `mimic_discovery_exchanges_total{result="synthetic"}` like the answers of the sidecar).
@@ -5324,16 +5325,19 @@ random numbers it hands to the draw.
      after the end of the window starts a new window.
   2. In a window, the first 10 refusals write their access line. The other refusals of the
      window write no access line.
-  3. If a window has refusals without an access line, the next refusal of the pair first
-     writes one WARN `refusal log limit reached`. This line has `direction`, `reason` and
-     `suppressed`, the count of refusals of the window without an access line.
+  3. If a window has refusals without an access line, the first refusal of the pair after the
+     end of that window first writes one WARN `refusal log limit reached`. This line has
+     `direction`, `reason` and `suppressed`, the count of refusals of the window without an
+     access line.
 
   The limit changes no answer and no metric: `mimic_http_requests_total` and
   `mimic_mesh_requests_total` count every refusal. The access line of a refusal has `reason`.
   Other access lines have no limit. The windows use the monotonic clock of the process, and
   each sidecar or gateway instance keeps its own windows (at most 9 pairs). The limit is a
-  constant. 10 lines show the paths of a faulty client. A flood writes at most 11 lines per
-  second per pair. The WARN line holds no host, path or field value.
+  constant. 10 lines show the paths of a faulty client. A flood writes at most 11 lines in each
+  window of a pair. The limits hold for each window, not for each sliding second: a sliding
+  second across two windows can hold up to 21 lines. The WARN line holds no host, path or
+  field value.
 - **Metrics**: OpenMetrics text format (Prometheus-compatible) on the admin port at `/metrics`. Every component exposes
   `mimic_build_info{component,version} 1` and `mimic_log_lines_dropped_total` (§4.1), and from
   #385 the `process_*` metrics below. `component` is the name of the process. From M6 (#456),
