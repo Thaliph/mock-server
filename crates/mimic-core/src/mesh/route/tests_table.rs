@@ -91,7 +91,7 @@ fn any_request() -> impl Strategy<Value = Request> {
         prop::sample::select(vec!["GET", "POST"]),
         prop::sample::select(vec!["/", "/a", "/a/b", "/b"]),
         any::<bool>(),
-        prop::collection::vec(any_pair(), 0..=128),
+        prop::collection::vec(any_pair(), 0..=512),
         prop::collection::vec(
             (
                 prop::sample::select(&HEADER_NAMES[..]),

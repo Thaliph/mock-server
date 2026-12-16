@@ -2,6 +2,7 @@
 //! the Gateway API precedence, so the first that holds wins.
 
 use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 
 use super::{MatchView, RouteView, RuleView};
 
@@ -58,6 +59,8 @@ pub struct Table {
     /// Best match first.
     entries: Vec<Entry>,
     routed: bool,
+    /// The names of all query items, sorted, once each.
+    query_names: Vec<String>,
 }
 
 impl Table {
@@ -106,8 +109,10 @@ impl Table {
             }
         }
         keyed.sort_by_key(|(key, _)| *key);
+        let entries: Vec<Entry> = keyed.into_iter().map(|(_, e)| e).collect();
         Table {
-            entries: keyed.into_iter().map(|(_, e)| e).collect(),
+            query_names: query_names(&entries),
+            entries,
             routed,
         }
     }
@@ -118,7 +123,7 @@ impl Table {
         req: &RequestParts,
         keep: impl Fn(usize) -> bool,
     ) -> Option<(usize, usize)> {
-        let mut fields = Fields::default();
+        let mut fields = Fields::new(&self.query_names);
         self.entries
             .iter()
             .find(|e| {
@@ -139,7 +144,7 @@ impl Table {
         floor: u32,
     ) -> Option<(usize, usize, u32)> {
         let mut best: Option<(usize, usize, u32)> = None;
-        let mut fields = Fields::default();
+        let mut fields = Fields::new(&self.query_names);
         for e in &self.entries {
             #[cfg(test)]
             count_steps(1);
@@ -232,6 +237,14 @@ impl Table {
             .find(|e| e.holds_before(req))
             .map(|e| (e.route, e.rule))
     }
+
+    /// The `(name, value)` query pairs that a selection keeps, sorted by name (GW-82).
+    pub(crate) fn kept_query(&self, query: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
+        read_query(Some(query), &self.query_names)
+            .into_iter()
+            .map(|(name, value)| (name.as_bytes().to_vec(), value))
+            .collect()
+    }
 }
 
 /// Matches tried in their order, each holding as it does in a route, made once (when a view
@@ -247,6 +260,8 @@ pub struct Matches {
     slots: Vec<Option<(u64, usize)>>,
     /// The header items of all matches, once each: `(index in names, value)`.
     items: Vec<(usize, String)>,
+    /// The names of all query items, sorted, once each.
+    query_names: Vec<String>,
 }
 
 /// A match whose header items are their index in [`Matches::items`].
@@ -268,7 +283,7 @@ impl Matches {
     pub fn new<'m>(matches: impl IntoIterator<Item = Option<&'m MatchView>>) -> Self {
         let mut names: Vec<String> = vec![];
         let mut items: Vec<(usize, String)> = vec![];
-        let entries = matches
+        let entries: Vec<_> = matches
             .into_iter()
             .map(|m| {
                 let mut entry = entry(0, 0, m?);
@@ -292,6 +307,7 @@ impl Matches {
             slots[at] = Some((key, id));
         }
         Matches {
+            query_names: query_names(entries.iter().flatten().map(|m| &m.entry)),
             entries,
             names,
             slots,
@@ -303,7 +319,7 @@ impl Matches {
     pub fn first(&self, req: &RequestParts) -> Option<usize> {
         // Made at the first header item and kept for the next ones.
         let mut seen: Option<Seen> = None;
-        let mut fields = Fields::default();
+        let mut fields = Fields::new(&self.query_names);
         self.entries.iter().position(|m| {
             let Some(Interned { entry, headers }) = m else {
                 return true;
@@ -438,10 +454,11 @@ impl Entry {
 
 /// The request side of the matches of one selection, each list read at the first item that
 /// needs it (spec §7.9 "Cost of a selection", GW-80).
-#[derive(Default)]
-struct Fields {
-    /// The valid pairs: the decoded name, then the end of the decoded value.
-    query: Option<Sorted>,
+struct Fields<'n> {
+    /// The names of the query items of the matcher, sorted.
+    names: &'n [String],
+    /// The decoded value of the first valid pair of each of `names` that the query holds.
+    query: Option<BTreeMap<&'n str, Vec<u8>>>,
     /// The field lines: the lower-case name, then the index of the line.
     headers: Option<Sorted>,
 }
@@ -471,23 +488,32 @@ impl Sorted {
     }
 }
 
-impl Fields {
+impl<'n> Fields<'n> {
+    fn new(names: &'n [String]) -> Self {
+        Fields {
+            names,
+            query: None,
+            headers: None,
+        }
+    }
+
     /// Each `(name, value)` equals the decoded value of the first valid pair of its name.
     fn query_holds(&mut self, req: &RequestParts, items: &[(String, String)]) -> bool {
         if items.is_empty() {
             return true;
         }
-        let kept = self.query.get_or_insert_with(|| read_query(req.query));
+        let kept = self
+            .query
+            .get_or_insert_with(|| read_query(req.query, self.names));
         items.iter().all(|(name, want)| {
             #[cfg(test)]
             count_steps(1);
-            kept.equal(name.as_bytes()).first().is_some_and(|k| {
-                let value = &kept.bytes[k[1]..k[2]];
+            kept.get(name.as_str()).is_some_and(|value| {
                 #[cfg(test)]
                 if value.len() == want.len() {
                     count_steps(want.len());
                 }
-                value == want.as_bytes()
+                value.as_slice() == want.as_bytes()
             })
         })
     }
@@ -522,28 +548,40 @@ impl Fields {
     }
 }
 
-/// The pairs of a query that a match reads: 8 times the 16 query items of one match (spec §11.1
-/// "Only the first 128 query pairs are matched", GW-82).
-const MAX_QUERY_PAIRS: usize = 128;
-
-/// The first [`MAX_QUERY_PAIRS`] pairs of `query`, decoded (`+` stays `+`). A pair with an invalid
-/// escape is left out, but it counts.
-fn read_query(query: Option<&str>) -> Sorted {
-    let mut kept = Sorted::default();
-    for pair in query.unwrap_or("").split('&').take(MAX_QUERY_PAIRS) {
+/// The decoded value (`+` stays `+`) of the first valid pair of each of `names` (sorted) in
+/// `query`: every pair is read, and at most one value is kept for each name (spec §7.9 "Cost of
+/// a selection", GW-82). A pair with an invalid escape, or of another name, is left out.
+fn read_query<'n>(query: Option<&str>, names: &'n [String]) -> BTreeMap<&'n str, Vec<u8>> {
+    let mut kept = BTreeMap::new();
+    let mut name = vec![];
+    for pair in query.unwrap_or("").split('&') {
         #[cfg(test)]
         count_steps(pair.len() + 1);
         let (n, v) = pair.split_once('=').unwrap_or((pair, ""));
-        let start = kept.bytes.len();
-        let decoded = decode_into(n.as_bytes(), &mut kept.bytes).and_then(|end| {
-            decode_into(v.as_bytes(), &mut kept.bytes).map(|stop| [start, end, stop])
-        });
-        match decoded {
-            Some(key) => kept.keys.push(key),
-            None => kept.bytes.truncate(start),
+        name.clear();
+        if decode_into(n.as_bytes(), &mut name).is_none() {
+            continue;
+        }
+        let Ok(i) = names.binary_search_by(|item| item.as_bytes().cmp(&name)) else {
+            continue;
+        };
+        if let btree_map::Entry::Vacant(slot) = kept.entry(names[i].as_str()) {
+            let mut value = vec![];
+            if decode_into(v.as_bytes(), &mut value).is_some() {
+                slot.insert(value);
+            }
         }
     }
-    kept.sorted()
+    kept
+}
+
+/// The names of the query items of `entries`, sorted, once each.
+fn query_names<'e>(entries: impl IntoIterator<Item = &'e Entry>) -> Vec<String> {
+    let names: BTreeSet<&String> = entries
+        .into_iter()
+        .flat_map(|e| e.query.iter().map(|(name, _)| name))
+        .collect();
+    names.into_iter().cloned().collect()
 }
 
 /// Appends `raw` percent-decoded to `out` and gives the new length; `None`: an invalid escape.
