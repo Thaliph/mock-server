@@ -40,62 +40,86 @@ pub fn detect(buf: &[u8]) -> Detection {
 /// `buf` must start with the bytes of the last call. A final answer is kept: the next calls
 /// give it again without looking at `buf`.
 #[derive(Debug, Default)]
-pub struct Detector {}
+pub struct Detector {
+    found: Option<Detection>,
+    /// HTTP: where the scan of the method or of the request target stopped.
+    pos: usize,
+    /// HTTP: the start of the request target once the method is read, else 0.
+    target: usize,
+    /// TLS: the next byte of the records to read, the payload bytes left in its record (0 at a
+    /// record header), the handshake bytes read, and their first 4 (the handshake header).
+    record: usize,
+    left: usize,
+    handshake: usize,
+    head: [u8; 4],
+}
 
 impl Detector {
     pub fn detect(&mut self, buf: &[u8]) -> Detection {
-        whole(buf)
+        if let Some(found) = &self.found {
+            return found.clone();
+        }
+        let Some(&first) = buf.first() else {
+            return Detection::NeedMore;
+        };
+        let undecided = if first == 0x16 {
+            // Parsed once, when the records can hold the whole ClientHello or are not one.
+            match hello_ready(buf, self).then(|| detect_tls(buf)).flatten() {
+                Some(d) => return self.keep(d),
+                None => Detection::Tls { sni: None },
+            }
+        } else {
+            match detect_http(buf, self) {
+                Some(d) => return self.keep(d),
+                None => Detection::Opaque,
+            }
+        };
+        if buf.len() >= DETECT_LIMIT {
+            self.keep(undecided)
+        } else {
+            Detection::NeedMore
+        }
     }
-}
 
-fn whole(buf: &[u8]) -> Detection {
-    let Some(&first) = buf.first() else {
-        return Detection::NeedMore;
-    };
-    let undecided = if first == 0x16 {
-        match detect_tls(buf) {
-            Some(d) => return d,
-            None => Detection::Tls { sni: None },
-        }
-    } else {
-        match detect_http(buf) {
-            Some(d) => return d,
-            None => Detection::Opaque,
-        }
-    };
-    if buf.len() >= DETECT_LIMIT {
-        undecided
-    } else {
-        Detection::NeedMore
+    fn keep(&mut self, found: Detection) -> Detection {
+        self.found = Some(found.clone());
+        found
     }
 }
 
 /// HTTP/1.x request line or the HTTP/2 preface. `None` means more bytes are needed.
-fn detect_http(buf: &[u8]) -> Option<Detection> {
-    if buf.starts_with(H2_PREFACE) {
-        return Some(Detection::H2);
-    }
-    // A proper prefix of the preface may still become it.
-    if buf.len() < H2_PREFACE.len() && H2_PREFACE.starts_with(buf) {
-        return None;
-    }
-    // Method: a non-empty token, then a space.
-    let mut pos = 0;
-    loop {
-        match buf.get(pos) {
-            None => {
-                #[cfg(test)]
-                count_examined(pos);
-                return None;
-            }
-            Some(b' ') if pos > 0 => break,
-            Some(&b) if is_tchar(b) => pos += 1,
-            Some(_) => return Some(Detection::Opaque),
+fn detect_http(buf: &[u8], at: &mut Detector) -> Option<Detection> {
+    // Before the first scan only: a scan that needs more has passed a token byte.
+    if at.pos == 0 {
+        if buf.starts_with(H2_PREFACE) {
+            return Some(Detection::H2);
+        }
+        // A proper prefix of the preface may still become it.
+        if buf.len() < H2_PREFACE.len() && H2_PREFACE.starts_with(buf) {
+            return None;
         }
     }
-    pos += 1;
+    let mut pos = at.pos;
+    if at.target == 0 {
+        // Method: a non-empty token, then a space.
+        loop {
+            match buf.get(pos) {
+                None => {
+                    #[cfg(test)]
+                    count_examined(pos - at.pos);
+                    at.pos = pos;
+                    return None;
+                }
+                Some(b' ') if pos > 0 => break,
+                Some(&b) if is_tchar(b) => pos += 1,
+                Some(_) => return Some(Detection::Opaque),
+            }
+        }
+        pos += 1;
+        at.target = pos;
+    }
     // Request target: visible bytes, non-empty.
-    let start = pos;
+    let start = at.target;
     while let Some(&b) = buf.get(pos) {
         if b == b' ' {
             break;
@@ -106,7 +130,8 @@ fn detect_http(buf: &[u8]) -> Option<Detection> {
         pos += 1;
     }
     #[cfg(test)]
-    count_examined(pos);
+    count_examined(pos - at.pos);
+    at.pos = pos;
     if pos == start && pos < buf.len() {
         return Some(Detection::Opaque);
     }
@@ -136,6 +161,56 @@ fn detect_http(buf: &[u8]) -> Option<Detection> {
             Some(_) => Some(Detection::Opaque),
         },
         Some(_) => Some(Detection::Opaque),
+    }
+}
+
+/// Whether [`tls::parse_client_hello`] can give more than `NeedMore` for `buf`: a record
+/// header it refuses, or handshake bytes that are not a ClientHello or hold all of it. Each
+/// record header is read once and each payload byte is passed once.
+fn hello_ready(buf: &[u8], at: &mut Detector) -> bool {
+    loop {
+        if at.left == 0 {
+            let Some(header) = buf.get(at.record..at.record + 5) else {
+                return false;
+            };
+            #[cfg(test)]
+            count_examined(5);
+            let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+            let bad = if at.record == 0 {
+                header[0] != 0x16 || header[1] != 3 || header[2] > 4 || len == 0 || len > 1 << 14
+            } else {
+                header[0] != 0x16
+            };
+            if bad {
+                return true;
+            }
+            at.record += 5;
+            at.left = len;
+            continue;
+        }
+        let end = (at.record + at.left).min(buf.len());
+        if end == at.record {
+            return false;
+        }
+        let fill = buf[at.record..end]
+            .iter()
+            .take(4usize.saturating_sub(at.handshake));
+        for (i, &b) in fill.enumerate() {
+            #[cfg(test)]
+            count_examined(1);
+            at.head[at.handshake + i] = b;
+        }
+        at.handshake += end - at.record;
+        at.left -= end - at.record;
+        at.record = end;
+        if at.handshake >= 4 {
+            let head = at.head;
+            let want =
+                4 + (usize::from(head[1]) << 16 | usize::from(head[2]) << 8 | usize::from(head[3]));
+            if head[0] != 1 || at.handshake >= want {
+                return true;
+            }
+        }
     }
 }
 
@@ -423,8 +498,19 @@ mod tests {
         }
     }
 
+    /// The answer for a TLS record before PRX-34: the ClientHello parse of all the bytes.
+    fn tls_whole(buf: &[u8]) -> Detection {
+        match tls::parse_client_hello(buf) {
+            tls::Parsed::NeedMore if buf.len() >= DETECT_LIMIT => Detection::Tls { sni: None },
+            tls::Parsed::NeedMore => Detection::NeedMore,
+            tls::Parsed::NotTls => Detection::Opaque,
+            tls::Parsed::Hello(hello) => Detection::Tls { sni: hello.sni },
+        }
+    }
+
     /// Feeds `input` to one `Detector` in reads of the sizes of `cuts`, in turn, and checks
-    /// after each read that it answers as `detect` does for the bytes read so far.
+    /// after each read that it answers as `detect` does for the bytes read so far, and for a
+    /// TLS record as the ClientHello parse of these bytes.
     fn assert_same_after_each_read(input: &[u8], cuts: &[usize]) -> Result<(), TestCaseError> {
         let mut detector = Detector::default();
         let mut read = 0;
@@ -433,23 +519,58 @@ mod tests {
                 break;
             }
             read = (read + cut).min(input.len());
-            prop_assert_eq!(
-                detector.detect(&input[..read]),
-                detect(&input[..read]),
-                "after {} bytes",
-                read
-            );
+            let bytes = &input[..read];
+            let answer = detector.detect(bytes);
+            prop_assert_eq!(&answer, &detect(bytes), "after {} bytes", read);
+            if input[0] == 0x16 {
+                prop_assert_eq!(&answer, &tls_whole(bytes), "after {} bytes", read);
+            }
         }
         Ok(())
     }
 
-    /// Feeds `input` to one `Detector` one byte per read and checks after each read that it
-    /// has examined at most 8 bytes per byte read so far (PRX-34). Returns the first answer
-    /// that is not `NeedMore`.
-    fn detect_bytewise_within_bound(input: &[u8]) -> Detection {
+    /// Each byte of a request line, of the HTTP/2 preface and of a ClientHello in records of
+    /// 1, 2, 3 … bytes changed in turn to a few values: the answer after each read of 1 and of
+    /// 3 bytes is the answer of `detect` (PRX-34).
+    #[test]
+    fn prx_34_a_detector_answers_as_detect_for_each_one_byte_change() {
+        let hello = client_hello(&tls_sni("change.example.org"));
+        let mut records = Vec::new();
+        let mut rest = &hello[..];
+        for size in 1.. {
+            if rest.is_empty() {
+                break;
+            }
+            let (a, b) = rest.split_at(size.min(rest.len()));
+            records.extend(record(a));
+            rest = b;
+        }
+        let inputs = [
+            b"GET /a HTTP/1.1\r\nHost: a\r\n".to_vec(),
+            H2_PREFACE.to_vec(),
+            records,
+        ];
+        for input in inputs {
+            for at in 0..input.len() {
+                for byte in [0, 1, 2, b' ', b'\r', 0x16, 0x17, 0xff] {
+                    let mut changed = input.clone();
+                    changed[at] = byte;
+                    for cut in [1, 3] {
+                        assert_same_after_each_read(&changed, &[cut]).unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Feeds all of `input` to one `Detector` one byte per read and checks after each read
+    /// that it has examined at most 8 bytes per byte read so far (PRX-34), and that a final
+    /// answer does not change. Returns the first answer that is not `NeedMore` and its read.
+    fn detect_bytewise_within_bound(input: &[u8]) -> (Detection, usize) {
         let mut detector = Detector::default();
         take_examined();
         let mut examined = 0u64;
+        let mut found = (Detection::NeedMore, 0);
         for k in 1..=input.len() {
             let answer = detector.detect(&input[..k]);
             examined += take_examined();
@@ -457,27 +578,45 @@ mod tests {
                 examined <= 8 * k as u64,
                 "{examined} bytes examined after {k} bytes read"
             );
-            if answer != Detection::NeedMore {
-                return answer;
+            if found.0 == Detection::NeedMore {
+                found = (answer, k);
+            } else {
+                assert_eq!(answer, found.0, "after {k} bytes");
             }
         }
-        Detection::NeedMore
+        found
+    }
+
+    /// `input` with 200 more bytes, from `more` repeated.
+    fn with_more(input: &[u8], more: &[u8]) -> Vec<u8> {
+        let mut out = input.to_vec();
+        out.extend(more.iter().cycle().take(200));
+        out
     }
 
     #[test]
     fn prx_34_a_long_request_target_in_one_byte_reads_is_examined_in_linear_work() {
         let mut input = b"GET /".to_vec();
         input.resize(DETECT_LIMIT, b'a');
-        assert_eq!(detect_bytewise_within_bound(&input), Detection::Opaque);
+        assert_eq!(
+            detect_bytewise_within_bound(&input),
+            (Detection::Opaque, DETECT_LIMIT)
+        );
         let mut line = input[..DETECT_LIMIT - 20].to_vec();
         line.extend(b" HTTP/1.1\r\n");
-        assert_eq!(detect_bytewise_within_bound(&line), Detection::Http1);
+        assert_eq!(
+            detect_bytewise_within_bound(&with_more(&line, b"Host: a\r\n")),
+            (Detection::Http1, line.len())
+        );
     }
 
     #[test]
     fn prx_34_a_long_method_in_one_byte_reads_is_examined_in_linear_work() {
         let input = vec![b'A'; DETECT_LIMIT];
-        assert_eq!(detect_bytewise_within_bound(&input), Detection::Opaque);
+        assert_eq!(
+            detect_bytewise_within_bound(&input),
+            (Detection::Opaque, DETECT_LIMIT)
+        );
     }
 
     #[test]
@@ -493,18 +632,19 @@ mod tests {
         input.truncate(DETECT_LIMIT);
         assert_eq!(
             detect_bytewise_within_bound(&input),
-            Detection::Tls { sni: None }
+            (Detection::Tls { sni: None }, DETECT_LIMIT)
         );
-        // A whole ClientHello in 1-byte records, and in one record.
+        // A whole ClientHello in 1-byte records, and in one record, then another record.
         let hello = client_hello(&tls_sni("bytes.example.org"));
-        let input: Vec<u8> = hello.iter().flat_map(|b| record(&[*b])).collect();
-        assert_eq!(
-            detect_bytewise_within_bound(&input),
-            sni_of("bytes.example.org")
-        );
-        assert_eq!(
-            detect_bytewise_within_bound(&record(&hello)),
-            sni_of("bytes.example.org")
-        );
+        let more = record(&[0; 20]);
+        for input in [
+            hello.iter().flat_map(|b| record(&[*b])).collect(),
+            record(&hello),
+        ] {
+            assert_eq!(
+                detect_bytewise_within_bound(&with_more(&input, &more)),
+                (sni_of("bytes.example.org"), input.len())
+            );
+        }
     }
 }

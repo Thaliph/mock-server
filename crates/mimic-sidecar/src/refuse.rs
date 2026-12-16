@@ -17,7 +17,7 @@ use hyper::service::service_fn;
 use hyper::{Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use mimic_core::mesh::reason::Reason;
-use mimic_core::proxy::{DETECT_LIMIT, Detection, detect};
+use mimic_core::proxy::{DETECT_LIMIT, Detection, Detector};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
@@ -127,20 +127,27 @@ pub(crate) async fn answer(
     let deadline = tokio::time::sleep(stall);
     let mut deadline = pin!(deadline);
     let mut buf = Vec::new();
+    let mut detector = Detector::default();
+    // The end of the head has arrived (PRX-34: searched in the new bytes only).
+    let mut ended = false;
     let h2 = loop {
         let mut chunk = [0u8; READ_CHUNK];
         let want = READ_CHUNK.min(DETECT_LIMIT.saturating_sub(buf.len()).max(1));
         tokio::select! {
             read = client.read(&mut chunk[..want]) => match read {
-                Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                Ok(n) if n > 0 => {
+                    let from = buf.len().saturating_sub(3);
+                    buf.extend_from_slice(&chunk[..n]);
+                    ended |= buf[from..].windows(4).any(|w| w == b"\r\n\r\n");
+                }
                 _ => return,
             },
             () = &mut deadline => return,
             () = &mut abort => return,
         }
-        match detect(&buf) {
+        match detector.detect(&buf) {
             Detection::H2 => break true,
-            Detection::Http1 if buf.windows(4).any(|w| w == b"\r\n\r\n") => break false,
+            Detection::Http1 if ended => break false,
             Detection::NeedMore | Detection::Http1 if buf.len() < DETECT_LIMIT => {}
             _ => return,
         }
