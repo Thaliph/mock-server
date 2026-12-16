@@ -429,7 +429,8 @@ async fn gw_58_in_flight_cap_queues_fifth_h2_stream_and_64kib_heads_cap_returns_
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
     let reached_four = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
+    // A semaphore stores permits, so a release before the backend waits is never missed.
+    let release = Arc::new(Semaphore::new(0));
 
     let (active_in, peak_in, reached_in, release_in) = (
         active.clone(),
@@ -460,9 +461,9 @@ async fn gw_58_in_flight_cap_queues_fifth_h2_stream_and_64kib_heads_cap_returns_
                         let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                         peak.fetch_max(now, Ordering::SeqCst);
                         if now == 4 {
-                            reached_four.notify_waiters();
+                            reached_four.notify_one();
                         }
-                        release.notified().await;
+                        release.acquire().await.unwrap().forget();
                         active.fetch_sub(1, Ordering::SeqCst);
                         Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from_static(b"ok"))))
                     }
@@ -555,10 +556,7 @@ async fn gw_58_in_flight_cap_queues_fifth_h2_stream_and_64kib_heads_cap_returns_
         4,
         "5th stream did not queue at in_flight cap"
     );
-    // Release one waiter, wait briefly so 5th enters, then release again.
-    release.notify_one();
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    release.notify_waiters();
+    release.add_permits(5);
     for fut in responses {
         let resp = tokio::time::timeout(Duration::from_secs(3), fut)
             .await
@@ -609,7 +607,7 @@ async fn gw_58_in_flight_cap_queues_fifth_h2_stream_and_64kib_heads_cap_returns_
 
     // Release the 3 held streams; once they complete, drain response bodies so streams finish cleanly,
     // then send a new 20 KiB stream and release it too!
-    release.notify_waiters();
+    release.add_permits(3);
     for fut in held {
         assert_eq!(fut.await.unwrap().status(), 200);
     }
@@ -620,11 +618,7 @@ async fn gw_58_in_flight_cap_queues_fifth_h2_stream_and_64kib_heads_cap_returns_
         .body(())
         .unwrap();
     let (fut5, _) = h2_client.send_request(req5, true).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while active.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    release.notify_waiters();
+    release.add_permits(1);
     assert_eq!(fut5.await.unwrap().status(), 200);
 
     rig.shutdown().await;
