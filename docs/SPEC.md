@@ -4968,8 +4968,9 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
       request whose `host` field differs from `:authority` (after the normalisation above);
     - a path with a `.` or `..` segment, written plain or percent-encoded (`%2e` in any case),
       or with `\`, `%5c` (any case) or `#`. From #766, a segment whose part before the first
-      `;` or `%3b` (any case) is a `.` or `..` segment is also a dot segment. So `..;`, `.;x`,
-      `%2e%2e;` and `..%3b` are refused.
+      `;` or `%3b` (any case) is a `.` or `..` segment is also a dot segment. From #778,
+      `%2f` (any case) also ends a segment for this check. So the gateway refuses `..;`, `.;x`,
+      `%2e%2e;`, `..%3b` and `..%2f`.
 
     Other paths are matched as received (§7.9 "Routing"): `%2F` and `//` reach the route match
     and the backend unchanged. The `;` parameters of other segments also reach them unchanged.
@@ -7298,10 +7299,11 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   route that names a missing Gateway gets none. Gateway names are not secret.
 - (M6, #457) **No WebSocket and no `CONNECT`.** The gateway answers every `Upgrade` and
   `CONNECT` with `501` `unsupported`. A later issue can add the relay.
-- (M6, #457, #766) **Paths are not normalised.** The gateway refuses dot segments, backslashes
-  and `#` (§7.10 "Edge checks"). A dot segment with a `;` parameter (`..;`) is also refused.
-  The gateway sends `%2F`, `//`, other percent-encoded bytes and the `;` parameters of other
-  segments to the backend as received. A backend that decodes them, or that removes the
+- (M6, #457, #766, #778) **Paths are not normalised.** The gateway refuses dot segments,
+  backslashes and `#` (§7.10 "Edge checks"). The gateway also refuses a dot segment with a `;`
+  parameter (`..;`) and a dot segment next to `%2F` (`..%2F`). The gateway sends `%2F` in other
+  places, `//`, other percent-encoded bytes and the `;` parameters of other segments to the
+  backend as received. A backend that decodes them, or that removes the
   parameters, can see another path than the one that the route matched. Such a backend stays
   inside its own Service: the gateway sends nothing to a Service that no route names.
 - (M6, #457) **Fixed bounds and tuning.** From #457 the policy lets the controller set only
@@ -9431,7 +9433,8 @@ backends (each answers its own name and the request fields that it received).
 #### Dot segments with a path parameter (#766)
 
 Spec text: §7.10 "Edge checks", §11.1 "Paths are not normalised". Levels and harness as in
-§12.48. GW-78 and GW-79 are #766. They add to GW-47 and GW-56.
+§12.48. GW-78 and GW-79 are #766. They add to GW-47 and GW-56. #778 adds the `%2f` paths of
+GW-78.
 
 **Decisions recorded on #766** (taken with the recommended option while the maintainer is away):
 1. A segment whose part before the first `;` is a `.` or `..` segment, plain or `%2e`, is a dot
@@ -9441,10 +9444,12 @@ Spec text: §7.10 "Edge checks", §11.1 "Paths are not normalised". Levels and h
 3. The gateway does not remove or change path parameters. A `;` in another segment passes
    unchanged.
 4. Only the gateway edge changes. The mesh sidecar does not check paths: its client is the app.
+5. From #778, `%2f` (any case) ends a segment for the dot test, because a backend that decodes
+   the path first reads it as `/`. `/a%2Fb` still passes unchanged.
 
 | ID | Criterion |
 |---|---|
-| GW-78 | **U** (`gateway::edge`, dot segments with a parameter). Each of these paths gives `400` `invalid-request`: `/a/..;/b`, `/a/.;/b`, `/a/..;x/b`, `/a/.;x=1/b`, `/a/%2e%2e;x/b`, `/a/%2E.;/b`, `/a/..%3b/b`, `/a/.%3Bx/b` and `/..;`. These targets pass unchanged: `/a;v=1/b`, `/a/b;c`, `/a/;x/b`, `/a/..b;c`, `/a/...;/b` and `/a/b?x=/..;/`. |
+| GW-78 | **U** (`gateway::edge`, dot segments with a parameter). Each of these paths gives `400` `invalid-request`: `/a/..;/b`, `/a/.;/b`, `/a/..;x/b`, `/a/.;x=1/b`, `/a/%2e%2e;x/b`, `/a/%2E.;/b`, `/a/..%3b/b`, `/a/.%3Bx/b`, `/..;`, `/a/..;x;y/b`, `/a/..%3bx;y/b`, `/a/.;%3b/b`, `/p/..%2fi`, `/p/%2e%2e%2Fi` and `/p/x%2f..%2f..%2fi`. These targets pass unchanged: `/a;v=1/b`, `/a/b;c`, `/a/;x/b`, `/a/..b;c`, `/a/...;/b`, `/a/b?x=/..;/`, `/a%2Fb` and `/a/b%2fc`. |
 | GW-79 | **I** (gateway, in the process). The view has a route with the match `PathPrefix /public` to a fake backend. The targets `/public/..;/internal` and `/public/%2e%2e;/internal` are each sent with `GET` on their own connection, as raw HTTP/1 bytes and as HTTP/2 requests. <ul><li>Each request gets `400` with `x-mimic-error: invalid-request`.</li><li>Each HTTP/1 connection closes after the answer.</li><li>Each request writes one access line with `status` 400.</li><li>The fake backend receives no byte.</li><li>After that, `GET /public/a;v=1` gets `200`, and the backend receives the path `/public/a;v=1`.</li></ul> |
 
 ### 12.49 M6 — Refusal lines of the gateway and the mesh (#762)

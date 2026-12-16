@@ -165,7 +165,17 @@ fn has_ambiguous_path(path: &str) -> bool {
     {
         return true;
     }
-    bytes.split(|&b| b == b'/').any(is_dot_segment)
+    bytes.split(|&b| b == b'/').any(|seg| {
+        // A backend that decodes first reads `%2f` as `/`: it ends a segment for the dot test.
+        let mut rest = seg;
+        while let Some(i) = rest.windows(3).position(|w| w.eq_ignore_ascii_case(b"%2f")) {
+            if is_dot_segment(&rest[..i]) {
+                return true;
+            }
+            rest = &rest[i + 3..];
+        }
+        is_dot_segment(rest)
+    })
 }
 
 fn is_dot_segment(seg: &[u8]) -> bool {
