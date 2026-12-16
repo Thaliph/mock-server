@@ -279,6 +279,10 @@ fn gw_78_dot_segments_with_a_parameter_give_400() {
         "/a/..;x;y/b",
         "/a/..%3bx;y/b",
         "/a/.;%3b/b",
+        // `%2f` ends a segment for the dot test (#778).
+        "/p/..%2fi",
+        "/p/%2e%2e%2Fi",
+        "/p/x%2f..%2f..%2fi",
     ] {
         assert_eq!(h1(path, &[HOST]), BAD, "{path:?}");
         assert_eq!(
@@ -298,15 +302,16 @@ fn gw_78_other_parameters_pass_unchanged() {
         "/a/..b;c",
         "/a/...;/b",
         "/a/b?x=/..;/",
+        "/a%2Fb",
+        "/a/b%2fc",
     ] {
-        let target = path.to_string();
-        assert_eq!(h1(&target, &[HOST]), Ok(name("a.example.com")), "{path:?}");
+        // `check` reads the target only; GW-79 shows that the backend gets it unchanged.
+        assert_eq!(h1(path, &[HOST]), Ok(name("a.example.com")), "{path:?}");
         assert_eq!(
-            at(Version::Http2, "GET", &target, Some("a.example.com"), &[]),
+            at(Version::Http2, "GET", path, Some("a.example.com"), &[]),
             Ok(name("a.example.com")),
             "h2 {path:?}"
         );
-        assert_eq!(target, path);
     }
 }
 
@@ -408,12 +413,14 @@ fn gw_47_strip_names() {
 // Properties: the edge is the internet-facing input check, so it gets any input.
 
 /// A path built from the pieces that read in two ways, judged by an oracle written here: the
-/// segments, each cut at its first `;` or `%3b`, with each `%2e` read as a dot.
+/// segments (`%2f` ends one too), each cut at its first `;` or `%3b`, with each `%2e` read as
+/// a dot.
 fn adversarial_path() -> impl Strategy<Value = String> {
     let piece = prop::sample::select(vec![
         "", ".", "..", "%2e", "%2E", "%2e%2E", ".%2e", "%2e.", "...", "a", ".a", "a.", "..a",
         "%2F", "%2f..", "%5c", "%5C", "%5", "%", "%2", "\\", "#", "é", "a%2eb", ";", "..;", ".;x",
-        "%2e%2E;", "..%3b", ".%3Bx", "a;v", "...;", "..;x;y", "..%3bx;y", ".;%3b",
+        "%2e%2E;", "..%3b", ".%3Bx", "a;v", "...;", "..;x;y", "..%3bx;y", ".;%3b", "..%2fi",
+        "%2E.%2F", "x%2f..",
     ]);
     // A segment of 1 or 2 pieces, so that one segment can hold two delimiters.
     let segment = prop::collection::vec(piece, 1..3).prop_map(|p| p.concat());
@@ -441,6 +448,7 @@ fn oracle_ambiguous(target: &str) -> bool {
         || lower.contains("%5c")
         || lower
             .split('/')
+            .flat_map(|s| s.split("%2f"))
             .map(|s| s.split(';').next().unwrap_or_default())
             .map(|s| {
                 s.split("%3b")
