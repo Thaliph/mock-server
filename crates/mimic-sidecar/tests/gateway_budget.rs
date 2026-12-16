@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use common::capture_logs;
 use common::gateway_rig::{
-    BIN, closed, connect, free_port, local, server_connections, server_holds, server_is_stalled,
-    server_queues_by_peer, server_socket_queues, server_stalled,
+    BIN, client_ports, closed, connect, free_port, local, server_connections, server_holds,
+    server_is_stalled, server_queues_by_peer, server_socket_queues, server_stalled,
 };
 use common::h2_frames::{self, DATA, END_HEADERS, END_STREAM, HEADERS};
 use http_body_util::{BodyExt, Full};
@@ -391,13 +391,13 @@ fn run(held: Held) -> (u64, u64) {
                 c.write_all(&bytes).expect("the bytes are sent");
                 open.push(c);
             }
-            server_holds(port, CAP, Duration::from_secs(30));
+            server_holds(port, &client_ports(&open), Duration::from_secs(30));
             open
         }
     };
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(
-        server_connections(port),
+        server_connections(port, &client_ports(&open)),
         CAP,
         "{held:?}: a connection closed (gateway OOM-killed?)"
     );
@@ -725,7 +725,7 @@ fn gw_59_routing_reserve_stays_within_256mi_cgroup() {
         c.write_all(&h2_frames::client_start()).unwrap();
         conns.push(c);
     }
-    server_holds(port, CAP, Duration::from_secs(20));
+    server_holds(port, &client_ports(&conns), Duration::from_secs(20));
     let mut extra = connect(port);
     assert!(
         closed(&mut extra),
@@ -784,7 +784,11 @@ fn gw_59_routing_reserve_stays_within_256mi_cgroup() {
         CAP,
         "gw_59 expected 512 in-flight routed requests at backend"
     );
-    assert_eq!(server_connections(port), CAP, "gw_59 connections dropped");
+    assert_eq!(
+        server_connections(port, &client_ports(&conns)),
+        CAP,
+        "gw_59 connections dropped"
+    );
 
     let (now_rss, peak_rss) = rss(gateway.pid());
     let now_cg = scoped.then(|| cgroup_mem(gateway.pid()));

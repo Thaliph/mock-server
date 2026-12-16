@@ -4204,7 +4204,8 @@ no insignificant whitespace):
     peer outside the mesh that forges all three fields is bound to its own pod address like any
     other refusal. Over intercepted TLS the sidecar cannot answer (it does not decrypt), so a
     callee app that refuses there still looks like a reset (§11.1).
-  - **Observability**: one access line per request, with `upstream` the address of the last
+  - **Observability**: one access line per request (a refusal follows the limit of §9
+    "Refusal lines"), with `upstream` the address of the last
     try and `attempts` the number of tries; discovery records the final exchange once, and a
     trusted refusal passed to the app is not recorded (counted
     `mimic_discovery_exchanges_total{result="synthetic"}` like the answers of the sidecar).
@@ -4972,11 +4973,15 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
     - an HTTP/1 absolute-form target whose authority differs from `Host`, and an HTTP/2
       request whose `host` field differs from `:authority` (after the normalisation above);
     - a path with a `.` or `..` segment, written plain or percent-encoded (`%2e` in any case),
-      or with `\`, `%5c` (any case) or `#`.
+      or with `\`, `%5c` (any case) or `#`. From #766, a segment whose part before the first
+      `;` or `%3b` (any case) is a `.` or `..` segment is also a dot segment. From #778,
+      `%2f` (any case) also ends a segment for this check. So the gateway refuses `..;`, `.;x`,
+      `%2e%2e;`, `..%3b` and `..%2f`.
 
     Other paths are matched as received (§7.9 "Routing"): `%2F` and `//` reach the route match
-    and the backend unchanged. A request with `Upgrade` (any value) or the method `CONNECT`, on
-    HTTP/1 or HTTP/2, gets `501` `x-mimic-error: unsupported`. On HTTP/1 that answer has
+    and the backend unchanged. The `;` parameters of other segments also reach them unchanged.
+    A request with `Upgrade` (any value) or the method `CONNECT`, on HTTP/1 or HTTP/2, gets
+    `501` `x-mimic-error: unsupported`. On HTTP/1 that answer has
     `connection: close`. The gateway does not relay WebSocket in #457 (§11.1).
   - **Strip of request fields.** Before the route match, the gateway removes every request
     field whose name starts with `x-mimic-` (any case) and every `mimic-load-run` field. Route
@@ -5329,16 +5334,19 @@ random numbers it hands to the draw.
      after the end of the window starts a new window.
   2. In a window, the first 10 refusals write their access line. The other refusals of the
      window write no access line.
-  3. If a window has refusals without an access line, the next refusal of the pair first
-     writes one WARN `refusal log limit reached`. This line has `direction`, `reason` and
-     `suppressed`, the count of refusals of the window without an access line.
+  3. If a window has refusals without an access line, the first refusal of the pair after the
+     end of that window first writes one WARN `refusal log limit reached`. This line has
+     `direction`, `reason` and `suppressed`, the count of refusals of the window without an
+     access line.
 
   The limit changes no answer and no metric: `mimic_http_requests_total` and
   `mimic_mesh_requests_total` count every refusal. The access line of a refusal has `reason`.
   Other access lines have no limit. The windows use the monotonic clock of the process, and
   each sidecar or gateway instance keeps its own windows (at most 9 pairs). The limit is a
-  constant. 10 lines show the paths of a faulty client. A flood writes at most 11 lines per
-  second per pair. The WARN line holds no host, path or field value.
+  constant. 10 lines show the paths of a faulty client. A flood writes at most 11 lines in each
+  window of a pair. The limits hold for each window, not for each sliding second: a sliding
+  second across two windows can hold up to 21 lines. The WARN line holds no host, path or
+  field value.
 - **Metrics**: OpenMetrics text format (Prometheus-compatible) on the admin port at `/metrics`. Every component exposes
   `mimic_build_info{component,version} 1` and `mimic_log_lines_dropped_total` (§4.1), and from
   #385 the `process_*` metrics below. `component` is the name of the process. From M6 (#456),
@@ -7312,10 +7320,13 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   route that names a missing Gateway gets none. Gateway names are not secret.
 - (M6, #457) **No WebSocket and no `CONNECT`.** The gateway answers every `Upgrade` and
   `CONNECT` with `501` `unsupported`. A later issue can add the relay.
-- (M6, #457) **Paths are not normalised.** The gateway refuses dot segments, backslashes and
-  `#` (§7.10 "Edge checks"). It sends `%2F`, `//` and other percent-encoded bytes to the
-  backend as received. A backend that decodes them can see another path than the one that the
-  route matched.
+- (M6, #457, #766, #778) **Paths are not normalised.** The gateway refuses dot segments,
+  backslashes and `#` (§7.10 "Edge checks"). The gateway also refuses a dot segment with a `;`
+  parameter (`..;`) and a dot segment next to `%2F` (`..%2F`). The gateway sends `%2F` in other
+  places, `//`, other percent-encoded bytes and the `;` parameters of other segments to the
+  backend as received. A backend that decodes them, or that removes the
+  parameters, can see another path than the one that the route matched. Such a backend stays
+  inside its own Service: the gateway sends nothing to a Service that no route names.
 - (M6, #457) **Fixed bounds and tuning.** From #457 the policy lets the controller set only
   `MIMIC_CONTROLLER_URL`, `MIMIC_CONTROLLER_CA` and `MIMIC_GATEWAY_NAME` besides the four
   variables of #456. So the gateway view has the default bounds of §10.2, and the gateway uses
@@ -8247,7 +8258,7 @@ is M1; here `none` only stops recording, intercepting and shipping.
 
 Design: `docs/design/mimic-mesh.md` §3.4, §4.2, §4.3, §6, §16. Spec text: §7 (`MimicConfig`),
 §7.2 (the route), §7.9 (the view), §10.2. Levels as in §12.2, plus **M** (main session). MSH-01 to MSH-17 are #440,
-MSH-18 to MSH-30, MSH-80 to MSH-84 and MSH-88 are #441 (the watches, the route, the chart, the watch isolation, the view pacing), MSH-31 to MSH-42 are #442 (the sidecar follows the view, §7.9), MSH-43 and after #443 (load balancing, §7.9, §4.1). MSH-89 to MSH-95 are #549 (§12.46).
+MSH-18 to MSH-30, MSH-80 to MSH-84 and MSH-88 are #441 (the watches, the route, the chart, the watch isolation, the view pacing), MSH-31 to MSH-42 are #442 (the sidecar follows the view, §7.9), MSH-43 and after #443 (load balancing, §7.9, §4.1). MSH-89 to MSH-95 are #549 (§12.46). MSH-96 is #781 (the work of the head reader).
 
 | ID | Criterion |
 |---|---|
@@ -8317,6 +8328,7 @@ MSH-18 to MSH-30, MSH-80 to MSH-84 and MSH-88 are #441 (the watches, the route, 
 | MSH-64 | **I.** L4 failures: with one of two pods refusing, every connection is served by the other and no fallback is counted; with the only pod refusing, the original destination serves and `mimic_mesh_fallbacks_total` counts it; with the original destination refusing too the client connection is closed without a byte; a pod that accepts and then closes is not retried (the bytes already sent are not sent again). |
 | MSH-65 | **I** (head reader). On a mesh-routed HTTP/1 connection: a request head with a header name that is not a token, with a bare `CR`, with `obs-fold`, with two different `Content-Length`, with a `Transfer-Encoding` whose last coding is not `chunked`, and a head over 64 KiB (not the first request: a first head that is not whole in 16 KiB keeps the byte relay) each give `400` with `x-mimic-error: invalid-request`, `content-length: 0` and `connection: close`, the connection closes, no pod sees a byte, the access line has `status` 400 and `result` `unframed`, and `mimic_mesh_requests_total` counts it with `status_class="4xx"` and `reason="invalid-request"`; the same head cut at every byte boundary gives the same answer; a refused request pipelined behind two good ones is answered after their answers; a request with `Content-Length` and `Transfer-Encoding: chunked` is still forwarded `chunked` and the connection closes after its answer; a later request with `Upgrade` or `CONNECT` reaches the pod with its head byte for byte as received (also with the head cut across reads), after the answers to earlier pipelined requests, and the bytes then flow untouched as MSH-60 says. In `mock` an `Upgrade` request is a mock miss, and one sent after the switch back to `discovery` on that connection is answered `501` `unsupported`. |
 | MSH-66 | **F** (fuzz target `mesh_head`, in the discovery fuzz job). The head reader on arbitrary bytes, cut into arbitrary reads, never panics; the bytes it passes on are a prefix of the input, and with the bytes it holds back at a refusal or an upgrade they are the whole input read so far, whatever the cuts; the verdict (passed bytes, refusal or upgrade) is the same for every way of cutting the input; a refused head is never among the bytes passed on. `scripts/ci_plan.py` gates the job on `mimic-core` `mesh` as for `mesh`. |
+| MSH-96 | **U** (work of the head reader, #781). The test counts the bytes that `head_end` examines, as its test counter gives them. It does not measure time. The end of a head is at most 4 bytes (`\r\n\r\n`), so at each read the reader examines the new bytes and at most 3 bytes before them. It does not go back to the start of the current line. <ul><li>A request line and one header line without a line feed come one byte per read, until the `HeadTooLarge` refusal at 64 KiB. After each read of `k` bytes in total, `head_end` has examined at most 4 × `k` bytes.</li><li>The same is true for a head of exactly 64 KiB on one header line, with the end `\r\n\r\n` and again with the end `\n\n`. The reader passes each head unchanged at its last byte.</li><li>The verdicts do not change: the tests of MSH-65 (the 64 KiB boundary for any cut included), the fuzz target of MSH-66 and the GW-74 properties stay green.</li></ul> |
 | MSH-67 | **I** (differential corpus). The same requests sent through the byte relay (destination outside the view) and through the mesh (a pod of the view), a raw server recording the bytes: for each corpus entry the relay's bytes equal the request, and the mesh's equal the request except exactly the difference §4.1 lists for it (none for a plain `GET`, a `POST` with `Content-Length`, a `chunked` body without extensions, header case and repeated fields of one name; `Connection`, `Keep-Alive` and the fields `Connection` names removed; chunk extensions dropped; `Content-Length` dropped when `Transfer-Encoding: chunked` came with it; a refused head not sent at all and answered `400` `invalid-request`; an `Upgrade` head sent unchanged). |
 | MSH-68 | **I.** A pod that accepts no connection and does not refuse (accept queue full) with `MIMIC_MESH_CONNECT_TIMEOUT` 300 ms among two pods: the first request that picks it is answered by the other after about 300 ms, and 30 requests after it take less than 2 s in all (the pod is avoided: it is not picked again before 5 s, set shorter in the test, have passed); once the pod accepts again (and the avoidance has ended) it gets requests again within 20 requests; a Service with only that pod is answered by the original destination after the connect timeout (not 10 s) and `mimic_mesh_fallbacks_total` counts it; the avoidance of a pod ends at once when a connect to it succeeds. The same for an L4 connection. |
 | MSH-69 | **I.** An unwritten request whose new connection to the only pod of the Service fails (pod gone between the two connects, driven through the hook of MSH-59) goes to the original destination (with more pods, another pod first: RTY-15) and is counted as a fallback and a reconnect, HTTP/1 and `h2c`; with the original destination refusing too the answer is `503` `connect-failed`. **U** (pool): at the HTTP/2 bound of 16 connections a stream sent again never takes the connection that failed, whichever is the least busy. An HTTP/2 `CONNECT` is counted in `mimic_mesh_requests_total` (`status_class="5xx"`, `reason="unsupported"`) and writes an access line with `status` 501. |
@@ -9464,6 +9476,28 @@ GW-58 and GW-59 stay as they are.
 |---|---|
 | GW-76 | **I** (gateway, the share of one connection). The configuration has `MIMIC_MAX_CONNECTIONS=64`. The route goes to a fake backend. For the path `/hold/*`, it reads each request head and keeps its answer until the test releases it. For other paths, it reads the request body and answers `200` when the body ends. The HTTP/2 client obeys the `SETTINGS` of the gateway. <ul><li>The `SETTINGS` of the gateway have `SETTINGS_MAX_CONCURRENT_STREAMS` 8.</li><li>One HTTP/2 connection sends 12 `GET /hold/*` streams. Within 1 s, the backend has 8 requests. 2 s later, it still has exactly 8.</li><li>A `GET` on a second HTTP/2 connection gets its answer within 1 s.</li><li>The test releases one answer. Within 1 s, the backend gets a ninth request of the first connection.</li><li>The test releases all answers. Each of the 12 streams gets `200`.</li><li>(the scenario of the review of #782) A third HTTP/2 connection opens 9 `POST` streams. Stream 9 sends 65,535 body bytes and does not end its body. Then streams 1 to 8 each send 1,000 body bytes and end their body. Within 1 s, each of streams 1 to 8 gets `200`. Then stream 9 ends its body, and within 1 s it gets `200`.</li></ul> |
 | GW-77 | **I** (gateway, slow uploads, the scenario of #765). The configuration has `MIMIC_MAX_CONNECTIONS=512` (the default) and `MIMIC_GATEWAY_STREAM_IDLE_TIMEOUT=3s`. The route goes to a fake backend that reads the request body and answers when the body ends. 16 HTTP/2 connections each try to send 32 `POST` streams. The client obeys the `SETTINGS` of the gateway and keeps the streams over the limit. Each open stream sends one body byte every second and does not end its body. <ul><li>For 6 s, a 17th connection sends one `GET` every second, on HTTP/1 and on HTTP/2 in turn. Each `GET` gets its answer within 1 s.</li><li>During these 6 s, the backend gets exactly 128 of the slow requests, at most 8 of each connection.</li><li>Then the client stops the body bytes. Within 4 s, each of the 128 open streams ends with a `CANCEL` reset. Its access line has `result: timeout` and `timeout: idle`.</li></ul> |
+
+#### Dot segments with a path parameter (#766)
+
+Spec text: §7.10 "Edge checks", §11.1 "Paths are not normalised". Levels and harness as in
+§12.48. GW-78 and GW-79 are #766. They add to GW-47 and GW-56. #778 adds the `%2f` paths of
+GW-78.
+
+**Decisions recorded on #766** (taken with the recommended option while the maintainer is away):
+1. A segment whose part before the first `;` is a `.` or `..` segment, plain or `%2e`, is a dot
+   segment. The gateway refuses it as decision 3 of #457 says: `400` `invalid-request`.
+2. `%3b` (any case) counts as `;`. A backend that decodes the path before it removes the
+   parameters reads `..%3b` as `..;`.
+3. The gateway does not remove or change path parameters. A `;` in another segment passes
+   unchanged.
+4. Only the gateway edge changes. The mesh sidecar does not check paths: its client is the app.
+5. From #778, `%2f` (any case) ends a segment for the dot test, because a backend that decodes
+   the path first reads it as `/`. `/a%2Fb` still passes unchanged.
+
+| ID | Criterion |
+|---|---|
+| GW-78 | **U** (`gateway::edge`, dot segments with a parameter). Each of these paths gives `400` `invalid-request`: `/a/..;/b`, `/a/.;/b`, `/a/..;x/b`, `/a/.;x=1/b`, `/a/%2e%2e;x/b`, `/a/%2E.;/b`, `/a/..%3b/b`, `/a/.%3Bx/b`, `/..;`, `/a/..;x;y/b`, `/a/..%3bx;y/b`, `/a/.;%3b/b`, `/p/..%2fi`, `/p/%2e%2e%2Fi` and `/p/x%2f..%2f..%2fi`. These targets pass unchanged: `/a;v=1/b`, `/a/b;c`, `/a/;x/b`, `/a/..b;c`, `/a/...;/b`, `/a/b?x=/..;/`, `/a%2Fb` and `/a/b%2fc`. |
+| GW-79 | **I** (gateway, in the process). The view has a route with the match `PathPrefix /public` to a fake backend. The targets `/public/..;/internal` and `/public/%2e%2e;/internal` are each sent with `GET` on their own connection, as raw HTTP/1 bytes and as HTTP/2 requests. <ul><li>Each request gets `400` with `x-mimic-error: invalid-request`.</li><li>Each HTTP/1 connection closes after the answer.</li><li>Each request writes one access line with `status` 400.</li><li>The fake backend receives no byte.</li><li>After that, `GET /public/a;v=1` gets `200`, and the backend receives the path `/public/a;v=1`.</li></ul> |
 
 ### 12.49 M6 — Refusal lines of the gateway and the mesh (#762)
 
