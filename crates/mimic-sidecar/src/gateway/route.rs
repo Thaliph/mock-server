@@ -13,7 +13,6 @@ use mimic_core::gateway::edge::{EdgeRequest, Version, check, strip_request};
 use mimic_core::mesh::reason::Reason;
 use mimic_core::mesh::route::{Pick, draw};
 use mimic_core::mesh::timeout::Kind;
-use tokio::sync::Semaphore;
 
 use super::idle::{ConnIdle, IdleWatch};
 use super::serve::{Gateway, PhaseGuard};
@@ -26,13 +25,12 @@ use crate::mesh::{
 pub(crate) type BoxError = Box<dyn Error + Send + Sync + 'static>;
 
 /// Routes one accepted gateway request through edge checks, listener/route selection, the
-/// connection share and `in_flight` reserve, the stream idle watchdog, the shared mesh client, and `GW-61` metrics/logs.
+/// `in_flight` reserve, the stream idle watchdog, the shared mesh client, and `GW-61` metrics/logs.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     gateway: Arc<Gateway>,
     ctx: Arc<Ctx>,
     conn_idle: Arc<ConnIdle>,
-    share: Arc<Semaphore>,
     req: Request<Incoming>,
     protocol: Protocol,
     dst: SocketAddr,
@@ -59,7 +57,6 @@ pub(crate) async fn handle(
     let mut res = Box::pin(route_inner(
         &gateway,
         &conn_idle,
-        share,
         dst.port(),
         req,
         protocol,
@@ -76,7 +73,6 @@ pub(crate) async fn handle(
 async fn route_inner(
     gateway: &Gateway,
     conn_idle: &Arc<ConnIdle>,
-    share: Arc<Semaphore>,
     port: u16,
     req: Request<crate::exchange::ReqBody>,
     protocol: Protocol,
@@ -232,7 +228,7 @@ async fn route_inner(
         }
     };
 
-    // Arm stream idle watchdog from request entry (before queueing on the share and `in_flight`).
+    // Arm stream idle watchdog from request entry (before queueing on `in_flight`).
     let idle = IdleWatch::new(gateway.stream_idle_timeout(), conn_idle.notify_handle());
     guard.set_idle(conn_idle.register(idle.clone()));
     tracker.set_idle(idle.clone());
@@ -249,17 +245,10 @@ async fn route_inner(
             None => pending().await,
         }
     };
-    // A slot of the connection, then one of the process. The body is not polled while waiting,
-    // so trickled bytes do not touch `idle` (GW-77).
-    let slots = async {
-        let share = share.acquire_owned().await;
-        let in_flight = gateway.in_flight().clone().acquire_owned().await;
-        share.and_then(|share| Ok((share, in_flight?)))
-    };
-    let (share, permit) = tokio::select! {
+    let permit = tokio::select! {
         biased;
-        slots = slots => {
-            slots.map_err(|_| -> BoxError { "gateway in-flight semaphore closed".into() })?
+        permit = gateway.in_flight().clone().acquire_owned() => {
+            permit.map_err(|_| -> BoxError { "gateway in-flight semaphore closed".into() })?
         }
         () = idle.wait() => {
             idle.log_timeout();
@@ -270,7 +259,7 @@ async fn route_inner(
             return Ok(answer(StatusCode::GATEWAY_TIMEOUT, Reason::Timeout, close));
         }
     };
-    guard.set_permits(share, permit);
+    guard.set_permit(permit);
 
     let original = backend.original();
     let stale_cluster_only = state.stale() && original.is_some();
