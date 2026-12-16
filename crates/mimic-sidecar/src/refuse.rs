@@ -17,7 +17,7 @@ use hyper::service::service_fn;
 use hyper::{Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use mimic_core::mesh::reason::Reason;
-use mimic_core::proxy::{DETECT_LIMIT, Detection, Detector};
+use mimic_core::proxy::{DETECT_LIMIT, Detection, Detector, head_ended};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
@@ -136,9 +136,9 @@ pub(crate) async fn answer(
         tokio::select! {
             read = client.read(&mut chunk[..want]) => match read {
                 Ok(n) if n > 0 => {
-                    let from = buf.len().saturating_sub(3);
+                    let old = buf.len();
                     buf.extend_from_slice(&chunk[..n]);
-                    ended |= buf[from..].windows(4).any(|w| w == b"\r\n\r\n");
+                    ended |= head_ended(&buf, old);
                 }
                 _ => return,
             },

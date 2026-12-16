@@ -87,6 +87,14 @@ impl Detector {
     }
 }
 
+/// Whether the bytes of `buf` after `old`, its length before the last read, complete a
+/// `\r\n\r\n`. The search starts 3 bytes before them, so an end cut over two reads is found,
+/// and it does not go back to the start of `buf` (PRX-34).
+pub fn head_ended(buf: &[u8], old: usize) -> bool {
+    let from = old.saturating_sub(3).min(buf.len());
+    buf[from..].windows(4).any(|w| w == b"\r\n\r\n")
+}
+
 /// HTTP/1.x request line or the HTTP/2 preface. `None` means more bytes are needed.
 fn detect_http(buf: &[u8], at: &mut Detector) -> Option<Detection> {
     // Before the first scan only: a scan that needs more has passed a token byte.
@@ -561,6 +569,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A head cut at every offset, then read 1, 2 or 3 bytes at a time: `head_ended`, kept over
+    /// the reads, is first true at the read that holds the last byte. A head that ends with a
+    /// bare `\n\n` never sets it.
+    #[test]
+    fn prx_34_head_ended_finds_an_end_cut_over_reads_at_every_offset() {
+        let head = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+        for first in 1..=head.len() {
+            for size in 1..=3 {
+                let mut old = 0;
+                let mut read = first;
+                let mut ended = false;
+                loop {
+                    assert!(
+                        !ended,
+                        "ended before byte {read} (first {first}, size {size})"
+                    );
+                    ended |= head_ended(&head[..read], old);
+                    if read == head.len() {
+                        break;
+                    }
+                    old = read;
+                    read = (read + size).min(head.len());
+                }
+                assert!(ended, "not ended (first {first}, size {size})");
+            }
+        }
+        let bare = b"GET / HTTP/1.1\nHost: a\n\n";
+        assert!((1..=bare.len()).all(|n| !head_ended(&bare[..n], n - 1)));
     }
 
     /// Feeds all of `input` to one `Detector` one byte per read and checks after each read

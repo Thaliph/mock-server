@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use mimic_core::mock::{Opaque, OpaqueAction, opaque as opaque_action};
 use mimic_core::proxy::authority::{http1_request_host, normalise_authority};
 use mimic_core::proxy::tls::{ClientHello, Parsed, Reason, parse_client_hello};
-use mimic_core::proxy::{DETECT_LIMIT, Detection, Detector, detect};
+use mimic_core::proxy::{DETECT_LIMIT, Detection, Detector, detect, head_ended};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::TcpStream;
@@ -885,7 +885,7 @@ enum Pick {
     More,
 }
 
-/// With `wait_head` (its request head is not complete yet), an HTTP/1 connection is undecided.
+/// With `wait_head`, an HTTP/1 connection is undecided (the caller still waits for its head).
 fn pick(mock: &Mock, detection: &Detection, buf: &[u8], dst: SocketAddr, wait_head: bool) -> Pick {
     let list = mock.passthrough();
     if list.is_empty() {
@@ -942,13 +942,18 @@ async fn hold_head(
     let mut abort = pin!(abort);
     let deadline = tokio::time::sleep_until(deadline);
     let mut deadline = pin!(deadline);
-    while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < DETECT_LIMIT {
+    let mut ended = head_ended(buf, 0);
+    while !ended && buf.len() < DETECT_LIMIT {
         let mut chunk = [0u8; READ_CHUNK];
         let want = READ_CHUNK.min(DETECT_LIMIT - buf.len());
         tokio::select! {
             () = &mut deadline => return,
             read = client.read(&mut chunk[..want]) => match read {
-                Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                Ok(n) if n > 0 => {
+                    let old = buf.len();
+                    buf.extend_from_slice(&chunk[..n]);
+                    ended = head_ended(buf, old);
+                }
                 _ => return,
             },
             () = &mut abort => return,
@@ -1019,9 +1024,9 @@ async fn mock_first(
                         first = Some(Instant::now());
                         deadline.as_mut().reset(tokio::time::Instant::now() + stall);
                     }
-                    let from = buf.len().saturating_sub(3);
+                    let old = buf.len();
                     buf.extend_from_slice(&chunk[..n]);
-                    ended |= buf[from..].windows(4).any(|w| w == b"\r\n\r\n");
+                    ended |= head_ended(&buf, old);
                     let detection = detector.detect(&buf);
                     if matches!(detection, Detection::NeedMore) {
                         continue;
