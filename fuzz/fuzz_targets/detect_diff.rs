@@ -3,11 +3,14 @@
 //!
 //! The input is fed to one `Detector` in reads whose sizes come from the input itself: 1 to 8
 //! bytes per read (1 to 61 once the buffer is over 2 KiB). After each read, over the buffer
-//! read so far:
+//! read so far, cut at `DETECT_LIMIT`:
 //!
 //! 1. the `Detector` answers as `detect` does for the same bytes;
 //! 2. when the buffer starts with a TLS record, it answers as the ClientHello parse says;
 //! 3. a final answer (not `NeedMore`) never changes in the reads after it.
+//!
+//! The sidecar never reads past `DETECT_LIMIT` for detection: a read that would cross it ends
+//! there. The target then reads up to 64 bytes more, to check that a final answer is kept.
 
 #![no_main]
 
@@ -37,8 +40,12 @@ fuzz_target!(|input: &[u8]| {
         // The size of the read is taken from the next byte of the input.
         let modulus = if read > 2048 { 61 } else { 8 };
         read = (read + 1 + usize::from(input[read]) % modulus).min(input.len());
-        let buf = &input[..read];
-        let answer = detector.detect(buf);
+        if read > DETECT_LIMIT && found.is_none() {
+            read = DETECT_LIMIT;
+        }
+        let answer = detector.detect(&input[..read]);
+        // Past the limit the answer is final: the bytes after it are not looked at.
+        let buf = &input[..read.min(DETECT_LIMIT)];
         assert_eq!(
             answer,
             detect(buf),

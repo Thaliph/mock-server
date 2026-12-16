@@ -412,6 +412,8 @@ mod tests {
         }
         assert_eq!(detect(b"SSH-2.0-OpenSSH_9.6\r\n"), Detection::Opaque);
         assert_eq!(detect(b"GET  / HTTP/1.1\r\n"), Detection::Opaque);
+        // An empty request target is refused even when the version follows at once.
+        assert_eq!(detect(b"GET  HTTP/1.1\r\n"), Detection::Opaque);
         assert_eq!(detect(b"GET / HTTP/2.0\r\n"), Detection::Opaque);
         assert_eq!(detect(b"GET / FTP/1.1\r\n"), Detection::Opaque);
     }

@@ -341,7 +341,7 @@ class Fnd10Classification(unittest.TestCase):
         self.assertTrue(run(["crates/mimic-core/src/proxy/tls.rs"])["gate_fuzz_http1"])
         self.assertFalse(run(["crates/mimic-core/src/proxy/tls/tests.rs"])["gate_fuzz_http1"])
         block = job_block(CI_YML.read_text(encoding="utf-8"), "fuzz")
-        self.assertIn("detect_diff", block)
+        self.assertRegex(block, r"(?m)^\s+target: \[[^\]]*\bdetect_diff\b[^\]]*\]$")
 
     def test_fnd_10_discovery_path_runs_only_the_discovery_fuzz_jobs(self):
         r = run(["crates/mimic-core/src/mock/mod.rs"])
