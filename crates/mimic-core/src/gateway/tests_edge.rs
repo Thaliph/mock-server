@@ -275,6 +275,10 @@ fn gw_78_dot_segments_with_a_parameter_give_400() {
         "/a/..%3b/b",
         "/a/.%3Bx/b",
         "/..;",
+        // The cut is at the first delimiter, `;` or `%3b`, whichever comes first.
+        "/a/..;x;y/b",
+        "/a/..%3bx;y/b",
+        "/a/.;%3b/b",
     ] {
         assert_eq!(h1(path, &[HOST]), BAD, "{path:?}");
         assert_eq!(
@@ -404,15 +408,17 @@ fn gw_47_strip_names() {
 // Properties: the edge is the internet-facing input check, so it gets any input.
 
 /// A path built from the pieces that read in two ways, judged by an oracle written here: the
-/// segments with each `%2e` read as a dot.
+/// segments, each cut at its first `;` or `%3b`, with each `%2e` read as a dot.
 fn adversarial_path() -> impl Strategy<Value = String> {
     let piece = prop::sample::select(vec![
         "", ".", "..", "%2e", "%2E", "%2e%2E", ".%2e", "%2e.", "...", "a", ".a", "a.", "..a",
         "%2F", "%2f..", "%5c", "%5C", "%5", "%", "%2", "\\", "#", "é", "a%2eb", ";", "..;", ".;x",
-        "%2e%2E;", "..%3b", ".%3Bx", "a;v", "...;",
+        "%2e%2E;", "..%3b", ".%3Bx", "a;v", "...;", "..;x;y", "..%3bx;y", ".;%3b",
     ]);
+    // A segment of 1 or 2 pieces, so that one segment can hold two delimiters.
+    let segment = prop::collection::vec(piece, 1..3).prop_map(|p| p.concat());
     (
-        prop::collection::vec(piece, 0..6),
+        prop::collection::vec(segment, 0..6),
         prop::option::of(prop::sample::select(vec![
             "x=../b", "x=%5c", "#y", "", "a/./b",
         ])),
