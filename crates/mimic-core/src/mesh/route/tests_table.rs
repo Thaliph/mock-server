@@ -11,7 +11,11 @@ const HEADER_NAMES: [&str; 6] = ["x-a", "X-A", "x-B", "x-b", "y", "z"];
 const QUERY_NAMES: [&str; 4] = ["a", "A", "b", "a b"];
 /// Raw names of the request pairs: escapes, one invalid.
 const RAW_NAMES: [&str; 7] = ["a", "A", "b", "a%20b", "%61", "a+b", "%zz"];
-const VALUES: [&str; 10] = [",", "+", "%41", "%4", "%zz", "", "A", "1", "2", "1,2"];
+const VALUES: [&str; 11] = [
+    ",", "+", "%41", "%4", "%zz", "", "A", "1", "2", "1,2", "2,1",
+];
+/// Values of the field lines: few, so that the joins of repeated names often meet an item.
+const LINE_VALUES: [&str; 4] = ["", "1", "2", ","];
 
 fn items(names: &'static [&'static str]) -> impl Strategy<Value = Vec<NameValue>> {
     prop::collection::vec(
@@ -91,7 +95,7 @@ fn any_request() -> impl Strategy<Value = Request> {
         prop::collection::vec(
             (
                 prop::sample::select(&HEADER_NAMES[..]),
-                prop::sample::select(&VALUES[..]),
+                prop::sample::select(&LINE_VALUES[..]),
             )
                 .prop_map(|(n, v)| (n.to_string(), v.to_string())),
             0..=8,
