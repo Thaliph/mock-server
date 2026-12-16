@@ -2546,19 +2546,53 @@ shp_final_before=$(shp_sessions_sum final) || fail "shp_03: cannot read mimic_st
 shp_old_pods=$(kubectl -n disc-22 get pods -l app=users -o jsonpath='{.items[*].metadata.name}')
 
 # Check 1: graceful SIGTERM rollout restart increments end="final" and does not expire the restarted pods.
-# Idle sidecars push nothing, so the 30 s window of ctl_21 would expire them before the SIGTERM final report
-# (§11.1, #615): one request per old pod every 5 s, from the client to the podIP, keeps a push in every window.
+# Idle sidecars push nothing (§11.1, #615) and ctl_21 left the pods idle: the 30 s window of one pod can close
+# seconds after this point, before any traffic of this step is pushed (#683). So first one request per old pod,
+# then wait until each pod has pushed again: every window is fresh when the rollout starts.
 shp_ips=$(kubectl -n disc-22 get pods -l app=users -o jsonpath='{.items[*].status.podIP}')
-(
-  while :; do
-    kubectl -n disc-22-client exec client -- python3 -c "
+shp_traffic() {
+  kubectl -n disc-22-client exec client -- python3 -c "
 import sys, urllib.request
 for ip in sys.argv[1:]:
     try:
         urllib.request.urlopen('http://%s:8080/users/98' % ip, timeout=3).read()
     except Exception:
         pass
-" $shp_ips >/dev/null 2>&1 || true
+" $shp_ips >/dev/null 2>&1
+}
+shp_push_time() {
+  sidecar_get disc-22 "$1" /metrics 2>/dev/null | awk '$1 == "mimic_discovery_last_push_timestamp_seconds" { printf "%.0f", $2 }'
+}
+declare -A shp_push0
+for shp_p in $shp_old_pods; do
+  shp_push0[$shp_p]=$(shp_push_time "$shp_p")
+done
+shp_fresh=0
+end=$((SECONDS + 75))
+while (( SECONDS < end )); do
+  shp_traffic || true
+  shp_fresh=1
+  for shp_p in $shp_old_pods; do
+    shp_t=$(shp_push_time "$shp_p")
+    [[ $shp_t =~ ^[0-9]+$ ]] && (( shp_t > ${shp_push0[$shp_p]:-0} )) || shp_fresh=0
+  done
+  (( shp_fresh )) && break
+  sleep 2
+done
+(( shp_fresh )) || fail "shp_03: the users pods did not push within 75 s of the traffic"
+# Expiries before this point (left by ctl_21) are not a failure of the graceful termination below.
+shp_expired_lines() {
+  kubectl -n "$NS" logs -l app.kubernetes.io/name=mimic-controller --tail=-1 2>/dev/null \
+    | grep -F "session expired without final report" | grep -Fc "$1" || true
+}
+declare -A shp_expired0
+for shp_p in $shp_old_pods; do
+  shp_expired0[$shp_p]=$(shp_expired_lines "$shp_p")
+done
+# One request per old pod every 5 s keeps a push in each window if the rollout is slow.
+(
+  while :; do
+    shp_traffic || true
     sleep 5
   done
 ) &
@@ -2577,9 +2611,8 @@ while (( SECONDS < end )); do
   sleep 3
 done
 (( shp_final_ok )) || fail "shp_03: mimic_store_sessions_total{end=\"final\"} did not increase within 60 s after SIGTERM"
-shp_ctrl_logs=$(kubectl -n "$NS" logs -l app.kubernetes.io/name=mimic-controller --tail=-1 2>/dev/null)
 for shp_old in $shp_old_pods; do
-  if grep -F "session expired without final report" <<< "$shp_ctrl_logs" | grep -Fq "$shp_old"; then
+  if (( $(shp_expired_lines "$shp_old") > ${shp_expired0[$shp_old]:-0} )); then
     fail "shp_03: gracefully terminated pod $shp_old expired without final report"
   fi
 done
