@@ -250,7 +250,7 @@ fn gw_19_h2_stream_limit_and_reset_flood() {
 
     let mut c = connect(port);
     let mut streams = h2_frames::client_start();
-    for i in 0..33u32 {
+    for i in 0..9u32 {
         streams.extend(h2_frames::open_stream(2 * i + 1));
     }
     c.write_all(&streams).unwrap();
@@ -258,7 +258,7 @@ fn gw_19_h2_stream_limit_and_reset_flood() {
     assert_eq!(settings.kind, SETTINGS, "{settings:?}");
     let values = settings.settings();
     assert!(
-        values.contains(&(SETTINGS_MAX_CONCURRENT_STREAMS, 32)),
+        values.contains(&(SETTINGS_MAX_CONCURRENT_STREAMS, 8)),
         "{values:?}"
     );
     assert!(
@@ -275,7 +275,7 @@ fn gw_19_h2_stream_limit_and_reset_flood() {
     let mut refused = Vec::new();
     let mut answered = 0;
     let start = Instant::now();
-    while answered < 32 || refused.is_empty() {
+    while answered < 8 || refused.is_empty() {
         assert!(
             start.elapsed() < Duration::from_secs(5),
             "{refused:?}, {answered} answered"
@@ -288,7 +288,7 @@ fn gw_19_h2_stream_limit_and_reset_flood() {
             _ => {}
         }
     }
-    assert_eq!(refused, vec![65]);
+    assert_eq!(refused, vec![17]);
     assert_eq!(window_updates, 0, "the connection window was raised");
 
     assert_eq!(reset_flood(port), Some(ENHANCE_YOUR_CALM));

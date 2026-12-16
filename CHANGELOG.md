@@ -105,7 +105,7 @@ All notable changes to mimic are documented in this file. The format follows
   `gateway.admittedAnnotations` (`[]`) and `gateway.resources` (limit memory `256Mi`); the chart fails without
   `mesh.enabled`, `image.digest`, a namespace, the Gateway API CRDs or `limits.memory`, and when
   `gateway.maxConnections` × 384 KiB + 32 MiB does not fit `limits.memory` (covering kernel socket buffers bound
-  at 16 KiB `SO_RCVBUF`/`SO_SNDBUF`, 32 HTTP/2 streams, 16 KiB HTTP/2 send buffer, and write-stalled HTTP/2 read
+  at 16 KiB `SO_RCVBUF`/`SO_SNDBUF`, 8 HTTP/2 streams (#765), 16 KiB HTTP/2 send buffer, and write-stalled HTTP/2 read
   backpressure, #745). New controller variables
   `MIMIC_GATEWAY_NAMESPACES`, `MIMIC_GATEWAY_SERVICE_TYPE`, `MIMIC_GATEWAY_MAX_REPLICAS`,
   `MIMIC_GATEWAY_MAX_CONNECTIONS`, `MIMIC_GATEWAY_RESOURCES`;
@@ -327,6 +327,7 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Fixed
 
+- The gateway gives one client connection at most 8 routed requests in flight (GW-76, GW-77, #765): its HTTP/2 `SETTINGS_MAX_CONCURRENT_STREAMS` is 8, not 32 (HTTP/1 has one request at a time). Before, one HTTP/2 connection could hold 32 slots of the in-flight cap (`MIMIC_MAX_CONNECTIONS`) with slow bodies, so 16 slow connections stopped the routing of a pod with the defaults; now it takes 64. The client keeps its other requests until a stream closes; a stream sent before the client reads the gateway's `SETTINGS` can get `REFUSED_STREAM`, which is safe to retry. No new answer, metric or variable.
 - A client can no longer fill the log with refusals (#762): the access lines of the refusals `no-route`, `invalid-request` and `unsupported` of the sidecar and of the gateway are limited to 10 for each pair of `direction` and `reason` in each window of one second, then one WARN `refusal log limit reached` with the count `suppressed` follows. Answers and metrics do not change (spec §9 "Refusal lines").
 - The gateway refuses a dot segment with a path parameter (`..;`, `.;x`, `%2e%2e;`, `..%3b`) or next to an encoded slash (`..%2f`) with `400` `invalid-request`, before any backend: a backend that removes parameters or decodes `%2F` first reads it as `..` or `.`. A `;` or `%2F` in other places passes unchanged (GW-78, GW-79, #766, #778).
 - Gateway route selection (`GW-75`, #764) reads each entry of the selected listener at most once per request. A view of 4 MiB with 120 nested wildcard hostnames took 11.1 million steps (76 ms in a release build) for one request to a deep host; it takes 92 thousand steps (0.6 ms). The choice does not change.

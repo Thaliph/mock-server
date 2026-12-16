@@ -212,9 +212,9 @@ impl PumpState {
                 }
             }
             Held::H2Stalled => {
-                // Fewer than H2_STREAMS (32) frames per batch so even multi-round scheduling lag on
-                // 2-CPU runners stays below H2_STREAMS + H2_PENDING_ACCEPT_RESETS (32 + 20).
-                for _ in 0..12 {
+                // Fewer than H2_STREAMS (8) frames per batch so even multi-round scheduling lag on
+                // 2-CPU runners stays below H2_STREAMS + H2_PENDING_ACCEPT_RESETS (8 + 20).
+                for _ in 0..6 {
                     self.pending.extend(h2_frames::frame(
                         HEADERS,
                         END_HEADERS | END_STREAM,
@@ -285,16 +285,10 @@ fn open_stalled(port: u16, held: Held) -> Vec<TcpStream> {
         if !wrote_any {
             // Give hyper a moment to answer the latest batch so server tx_queue fills too.
             std::thread::sleep(Duration::from_millis(50));
-            if matches!(held, Held::H2Stalled) {
-                if server_is_stalled(port, CAP) {
-                    break;
-                }
-            } else {
-                let (tx, rx) = server_socket_queues(port);
-                let peers: Vec<u16> = states.iter().map(|s| s.peer_port).collect();
-                if server_connections(port, &peers) == CAP && tx > 0 && rx > 0 {
-                    break;
-                }
+            // Each socket, not the sum: on 2 CPUs some pipelined sockets fill their queues seconds
+            // after the others.
+            if server_is_stalled(port, CAP) {
+                break;
             }
         }
     }
