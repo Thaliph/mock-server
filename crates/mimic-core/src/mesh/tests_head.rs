@@ -1,6 +1,6 @@
-//! MSH-65 and MSH-66: the head reader of a mesh-routed HTTP/1 connection.
+//! MSH-65, MSH-66 and MSH-96: the head reader of a mesh-routed HTTP/1 connection.
 
-use super::head::{Reader, Stop, leaves};
+use super::head::{Reader, Stop, leaves, take_examined};
 use crate::proxy::http1::{HEAD_LIMIT, Reason};
 
 const GET: &[u8] = b"GET /a HTTP/1.1\r\nHost: cart.shop.svc\r\n\r\n";
@@ -271,4 +271,58 @@ fn msh_65_leaves_looks_for_upgrade_fields_and_connect() {
     assert!(!leaves(GET));
     assert!(!leaves(POST));
     assert!(!leaves(b"GET /upgrade HTTP/1.1\r\nHost: upgrade\r\n\r\n"));
+}
+
+/// Feeds `input` one byte per read and checks after each read that `head_end` has examined at
+/// most 4 bytes per byte read so far (MSH-96). Returns the first stop and the passed bytes.
+fn feed_bytewise_within_bound(input: &[u8]) -> (Option<Stop>, Vec<u8>) {
+    let mut reader = Reader::new();
+    let mut pass = Vec::new();
+    take_examined();
+    let mut examined = 0u64;
+    for (k, byte) in input.iter().enumerate() {
+        let stop = reader.feed(std::slice::from_ref(byte), true, &mut pass);
+        examined += take_examined();
+        let read = k as u64 + 1;
+        assert!(
+            examined <= 4 * read,
+            "{examined} bytes examined after {read} bytes read"
+        );
+        if stop.is_some() {
+            return (stop, pass);
+        }
+    }
+    (None, pass)
+}
+
+/// A request line and one header line of `size` bytes in all, without its end.
+fn one_line_of(size: usize) -> Vec<u8> {
+    let mut head = b"GET / HTTP/1.1\r\nX: ".to_vec();
+    head.resize(size, b'a');
+    head
+}
+
+#[test]
+fn msh_96_a_one_line_head_in_one_byte_reads_is_examined_in_linear_work() {
+    let input = one_line_of(HEAD_LIMIT + 1);
+    let (stop, pass) = feed_bytewise_within_bound(&input);
+    assert_eq!(
+        stop,
+        Some(Stop::Refused {
+            reason: Reason::HeadTooLarge,
+            request: None,
+        })
+    );
+    assert!(pass.is_empty());
+}
+
+#[test]
+fn msh_96_a_one_line_head_of_64_kib_with_its_end_passes_in_linear_work() {
+    for end in [&b"\r\n\r\n"[..], b"\n\n"] {
+        let mut input = one_line_of(HEAD_LIMIT - end.len());
+        input.extend_from_slice(end);
+        let (stop, pass) = feed_bytewise_within_bound(&input);
+        assert_eq!(stop, None, "end {end:?}");
+        assert_eq!(pass, input, "end {end:?}");
+    }
 }

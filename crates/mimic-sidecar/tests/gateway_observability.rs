@@ -641,6 +641,7 @@ async fn gw_72_http1_refusals_are_limited_per_reason_and_all_counted() {
             "unsupported",
         ),
     ];
+    let start = Instant::now();
     for (k, (raw, status, error)) in kinds.iter().enumerate() {
         for _ in 0..30 {
             assert_eq!(
@@ -658,9 +659,22 @@ async fn gw_72_http1_refusals_are_limited_per_reason_and_all_counted() {
             "kind {k}"
         );
     }
+    let elapsed = start.elapsed();
 
     logs.settled().await;
     let lines = logs.json();
+    // Like GW-71: 10 lines for each window of one second, and the window of the last refusal.
+    let most = 10 * (elapsed.as_secs_f64().ceil() as usize + 1) + 1;
+    for reason in ["invalid-request", "unsupported"] {
+        let written = lines
+            .iter()
+            .filter(|l| l["target"] == "access" && l["reason"] == reason)
+            .count();
+        assert!(
+            written <= most,
+            "{written} access lines for {reason} over {elapsed:?}"
+        );
+    }
     for line in lines.iter().filter(|l| l["target"] == "access") {
         let want = match line["status"].as_u64() {
             Some(400 | 431) => "invalid-request",
