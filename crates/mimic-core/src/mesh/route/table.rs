@@ -562,6 +562,9 @@ fn read_query<'n>(query: Option<&str>, names: &'n QueryNames) -> BTreeMap<&'n st
         let Some(item) = names.get(&name) else {
             continue;
         };
+        // The search of the kept values: about log2(k) + 1 names compared.
+        #[cfg(test)]
+        count_steps((1 + item.len()) * (usize::BITS - kept.len().leading_zeros()) as usize);
         if let btree_map::Entry::Vacant(slot) = kept.entry(item.as_str()) {
             let mut value = vec![];
             if decode_into(v.as_bytes(), &mut value).is_some() {

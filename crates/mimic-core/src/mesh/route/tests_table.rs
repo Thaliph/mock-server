@@ -7,10 +7,32 @@ use super::{MatchView, Matches, NameValue, PathView, RequestParts, RuleView, Tab
 
 /// Names equal in any case, and a name that no item has.
 const HEADER_NAMES: [&str; 6] = ["x-a", "X-A", "x-B", "x-b", "y", "z"];
-/// Decoded names of the query items.
-const QUERY_NAMES: [&str; 4] = ["a", "A", "b", "a b"];
-/// Raw names of the request pairs: escapes, one invalid.
-const RAW_NAMES: [&str; 7] = ["a", "A", "b", "a%20b", "%61", "a+b", "%zz"];
+/// Decoded names of the query items, with names of 62, 63 and 100 bytes: lengths of 63 bytes
+/// and more share one bit of the length set (#794).
+const QUERY_NAMES: [&str; 7] = [
+    "a",
+    "A",
+    "b",
+    "a b",
+    "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqA",
+    "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+    "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+];
+/// Raw names of the request pairs: escapes, one invalid. The 62-byte name has 64 raw bytes, and
+/// the last name of 100 bytes is not an item name.
+const RAW_NAMES: [&str; 11] = [
+    "a",
+    "A",
+    "b",
+    "a%20b",
+    "%61",
+    "a+b",
+    "%zz",
+    "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq%41",
+    "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+    "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+    "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+];
 const VALUES: [&str; 11] = [
     ",", "+", "%41", "%4", "%zz", "", "A", "1", "2", "1,2", "2,1",
 ];
