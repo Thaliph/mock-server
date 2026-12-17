@@ -97,7 +97,8 @@ journey (below).
 
 In this order, unless the maintainer changes it:
 
-1. VM integration: the sidecar on virtual machines (#586).
+1. VM integration: the sidecar on virtual machines (#586). Planned on 2026-12-17: design
+   `docs/design/vm-integration.md`, criteria §12.50 of the spec.
 2. A local mode with docker-compose for developers (#585).
 3. Many clusters and many clouds in one mesh.
 4. SaaS, serverless and black-box infrastructure between our services, as members of the mesh.
