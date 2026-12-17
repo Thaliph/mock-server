@@ -13,7 +13,39 @@ holds its first 15 items and fails on the last one, so all 256 items are evaluat
 has 20 lines: 4 common ones and `X-H0` to `X-H15`, with the names in upper case so that each
 name lookup folds the case.
 
-## 2026-12-17 (#800, random-key hash map)
+Since #802 the group also measures, with no budget, one fault of 112 header items whose names
+are each on 2 of the request's 224 lines.
+
+## 2026-12-17 (#802, chain of the lines of a name)
+
+| Date | Machine | Load during the run | Result |
+|---|---|---|---|
+| 2026-12-17 | Intel i7-8750H @ 2.20 GHz, 12 threads, rustc 1.99.1, release profile | not controlled: load average 1.6 to 2.2 (other agents may run) | see below |
+
+`main` is b459eefe (#801). The runs alternate: `main` (`--save-baseline mainA`), the PR
+(`--baseline mainA`), `main` again (`mainB`), the PR again (`--baseline mainB`). Default
+criterion times. The last case is new in this PR; its `main` time is from one run of the
+same bench source over the `main` matcher.
+
+| Case | `main` (95 % interval, 2 runs) | #802 (95 % interval, 2 runs) | Budget |
+|---|---|---|---|
+| 16 faults x 16 header items, 15 items of each fault hold and the last fails (worst case) | 1.10 to 1.13 µs | 1.18 to 1.27 µs (+8 % to +14 %) | 2 µs |
+| `faults: []` | 6.6 to 6.8 ns | 6.6 to 6.6 ns | 50 ns |
+| 16 faults x 16 header items, the request has none of the headers (the first item of each fault fails) | 228 to 238 ns | 248 to 261 ns (+9 % to +11 %) | none |
+| 16 faults x 16 header items, no item shared by two faults, so the request carries 244 lines | 9.6 to 9.9 µs | 9.8 to 10.7 µs (+2 % to +4 %) | none |
+| 1 fault of 112 header items equal to `a,b`, each name on 2 of the 224 lines (`a`, then `b`) | 179 to 181 µs | 7.7 to 7.8 µs (-95.7 %) | none |
+
+`Matches::lines` now links each line of an item name to the next line of the same name, and an
+item joins only the lines of this chain. Before, an item whose name was on more than one line
+compared its name with every later line of the request, so 112 items x 224 lines cost about
+170 000 counter units (FLT-10 counter case 2); now they cost under 5 600.
+
+The worst case moves by more than 10 % in one of the two pairs, and stays under its budget. A
+variant that makes the chain only when a name repeats (no allocation for most requests) and a
+variant that keeps the old shortcut for a name on one line did not measure faster (+17 % and
++21 % against `mainB` and `main`), so the cost is not the allocation; the simpler code stays.
+
+## 2026-12-17 (#800, random-key hash map, superseded)
 
 | Date | Machine | Load during the run | Result |
 |---|---|---|---|

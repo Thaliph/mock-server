@@ -275,8 +275,10 @@ struct Interned {
 
 /// What one request has shown of the header items, filled as they are needed.
 struct Seen {
-    /// For each name, its first line and whether another follows.
-    lines: Vec<Option<(usize, bool)>>,
+    /// For each name, its first line.
+    lines: Vec<Option<usize>>,
+    /// For each line of a name, the next line of the same name (#802).
+    next: Vec<Option<usize>>,
     /// For each item, whether it holds, once compared.
     items: Vec<Option<bool>>,
 }
@@ -320,22 +322,26 @@ impl Matches {
             };
             entry.path_and_method_hold(req)
                 && (headers.is_empty() || {
-                    let seen = seen.get_or_insert_with(|| Seen {
-                        lines: self.lines(req.headers),
-                        items: vec![None; self.items.len()],
+                    let seen = seen.get_or_insert_with(|| {
+                        let (lines, next) = self.lines(req.headers);
+                        Seen {
+                            lines,
+                            next,
+                            items: vec![None; self.items.len()],
+                        }
                     });
                     headers.iter().all(|i| {
                         *seen.items[*i].get_or_insert_with(|| {
                             let (name, want) = &self.items[*i];
-                            match seen.lines[*name] {
-                                None => false,
-                                Some((first, false)) => req.headers[first].1 == want.as_bytes(),
-                                Some((first, true)) => header_equals(
-                                    &req.headers[first..],
-                                    &self.names[*name],
-                                    want.as_bytes(),
-                                ),
-                            }
+                            let chain = std::iter::successors(seen.lines[*name], |l| seen.next[*l]);
+                            joined_equals(
+                                chain.map(|l| {
+                                    #[cfg(test)]
+                                    count_steps(1);
+                                    req.headers[l].1
+                                }),
+                                want.as_bytes(),
+                            )
                         })
                     })
                 })
@@ -343,11 +349,14 @@ impl Matches {
         })
     }
 
-    /// For each of `names`, the first of `headers` of that name and whether another follows.
-    fn lines(&self, headers: &[(&str, &[u8])]) -> Vec<Option<(usize, bool)>> {
+    /// For each of `names`, the first of `headers` of that name; for each of `headers` of one of
+    /// `names`, the next of the same name.
+    fn lines(&self, headers: &[(&str, &[u8])]) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
         let mut lines = vec![None; self.names.len()];
+        let mut next = vec![None; headers.len()];
         let mut lower = String::new();
-        for (i, (name, _)) in headers.iter().enumerate() {
+        // From the last line, so that each line links to the next one.
+        for (i, (name, _)) in headers.iter().enumerate().rev() {
             #[cfg(test)]
             count_steps(1);
             if self.lengths & 1 << name.len().min(63) == 0 {
@@ -365,13 +374,10 @@ impl Matches {
                 name
             };
             if let Some(&id) = self.ids.get(name) {
-                match &mut lines[id] {
-                    Some((_, more)) => *more = true,
-                    none => *none = Some((i, false)),
-                }
+                next[i] = lines[id].replace(i);
             }
         }
-        lines
+        (lines, next)
     }
 }
 
@@ -627,6 +633,7 @@ fn joined_equals<'v>(values: impl Iterator<Item = &'v [u8]>, want: &[u8]) -> boo
 }
 
 /// The lines of `name` in the order received, joined by `,`, equal `want`.
+#[cfg(test)]
 fn header_equals(headers: &[(&str, &[u8])], name: &str, want: &[u8]) -> bool {
     let mut at = 0;
     let mut seen = false;

@@ -908,3 +908,44 @@ fn flt_10_colliding_header_names_cost_one_hash_per_line() {
         Some(16)
     );
 }
+
+#[test]
+fn flt_10_repeated_header_names_compare_only_their_lines() {
+    // 112 items of one match, each on a name that the request carries on 2 lines (#802).
+    let names: Vec<String> = (0..112).map(|i| format!("x-dup-{i:03}")).collect();
+    let m = MatchView {
+        headers: names
+            .iter()
+            .map(|n| NameValue {
+                name: n.clone(),
+                value: "a,b".into(),
+            })
+            .collect(),
+        ..MatchView::default()
+    };
+    let compiled = super::route::Matches::new([Some(&m)]);
+    let v: u64 = 112 * 3;
+    // The 112 names with the value `a`, then the 112 names with the value `b`.
+    let mut lines: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"a"[..])).collect();
+    lines.extend(names.iter().map(|n| (n.as_str(), &b"b"[..])));
+    assert_eq!(lines.len(), 224);
+    let h: u64 = lines.iter().map(|(n, v)| (n.len() + v.len()) as u64).sum();
+    let bound = 2 * (224 + h + v);
+    let parts = RequestParts {
+        headers: &lines,
+        ..req("GET", "/")
+    };
+    super::route::take_steps();
+    assert_eq!(compiled.first(&parts), Some(0));
+    let units = super::route::take_steps();
+    assert!(units <= bound, "{units} units, bound {bound}");
+    assert!(super::route::route_holds(&m, &parts));
+    // The lines of a name are joined in the order received.
+    lines.swap(0, 112);
+    let parts = RequestParts {
+        headers: &lines,
+        ..req("GET", "/")
+    };
+    assert_eq!(compiled.first(&parts), None);
+    assert!(!super::route::route_holds(&m, &parts));
+}
