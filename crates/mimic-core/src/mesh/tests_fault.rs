@@ -849,8 +849,11 @@ fn colliding_name(i: usize) -> String {
 #[test]
 fn flt_10_colliding_header_names_cost_one_hash_per_line() {
     let names: Vec<String> = (0..256).map(colliding_name).collect();
+    // Match 16 has one name of 63 bytes: the lengths of 63 bytes and more share one bit.
+    let short = format!("x-{}", "b".repeat(61));
     let matches: Vec<MatchView> = names
         .chunks(16)
+        .chain([std::slice::from_ref(&short)])
         .map(|c| MatchView {
             headers: c
                 .iter()
@@ -863,7 +866,7 @@ fn flt_10_colliding_header_names_cost_one_hash_per_line() {
         })
         .collect();
     let compiled = super::route::Matches::new(matches.iter().map(Some));
-    let v: u64 = 256;
+    let v: u64 = 257;
     let others: Vec<String> = (256..483).map(colliding_name).collect();
     let mut lines: Vec<(&str, &[u8])> = others.iter().map(|n| (n.as_str(), &b"1"[..])).collect();
     assert_eq!(lines.len(), 227);
@@ -879,11 +882,15 @@ fn flt_10_colliding_header_names_cost_one_hash_per_line() {
     );
     let units = super::route::take_steps();
     assert!(units <= bound, "{units} units, bound {bound}");
-    // The 16 names of match 5, in upper case, among the others: match 5 holds.
-    let upper: Vec<String> = names[80..96]
-        .iter()
-        .map(|n| n.to_ascii_uppercase())
-        .collect();
+    // The 16 names of match 5, their last 8 bytes in upper case, among the others: match 5 holds.
+    let tail_upper = |n: &str| {
+        format!(
+            "{}{}",
+            &n[..n.len() - 8],
+            n[n.len() - 8..].to_ascii_uppercase()
+        )
+    };
+    let upper: Vec<String> = names[80..96].iter().map(|n| tail_upper(n)).collect();
     lines.extend(upper.iter().map(|n| (n.as_str(), &b"1"[..])));
     assert_eq!(
         compiled.first(&RequestParts {
@@ -891,5 +898,13 @@ fn flt_10_colliding_header_names_cost_one_hash_per_line() {
             ..req("GET", "/")
         }),
         Some(5)
+    );
+    let short = tail_upper(&short);
+    assert_eq!(
+        compiled.first(&RequestParts {
+            headers: &[(short.as_str(), b"1")],
+            ..req("GET", "/")
+        }),
+        Some(16)
     );
 }
