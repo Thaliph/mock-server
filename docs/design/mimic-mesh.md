@@ -381,6 +381,25 @@ explorer UI (§17.2) shows outbound authorities that look like Services of other
   Gateway's namespace (§15 for the privileges), running the sidecar binary in gateway role
   (`MIMIC_ROLE=gateway`): it listens on the Gateway's listeners and routes the HTTPRoutes whose
   `parentRefs` name that Gateway with the same client as the mesh (§3).
+- **HTTPS listeners (M6, #458)**: `protocol: HTTPS`, `tls.mode: Terminate`, `certificateRefs`
+  to Secrets of the namespace of the Gateway (spec §7.10, §12.50).
+  - The controller writes the Secret names into the gateway Deployment: one read-only `secret`
+    volume per Secret, `optional: true`, keys `tls.crt` and `tls.key` only, mode 0440 with
+    `fsGroup: 65532`. The kubelet reads the Secret. The controller has no Secret RBAC.
+  - The gateway view gives each `HTTPS` listener its Secret names. The gateway reads the files,
+    checks that the key matches the leaf, and reads them again every 10 s. It keeps the last
+    loaded pair when new files do not load. A rotation needs no restart.
+  - `rustls` (already in the sidecar, `ring` provider) terminates TLS: TLS 1.2 and 1.3, AEAD
+    with ECDHE, no early data, ALPN `http/1.1`. A certificate resolver gets the SNI from
+    `rustls` and selects the listener with the order of `gateway::table`. A request whose host
+    selects another listener gets `421`.
+  - A ref to another namespace is `RefNotPermitted`, also with a ReferenceGrant: a pod cannot
+    mount the Secret of another namespace. `Passthrough` and `tls.options` are refused.
+  - Rejected: the controller reads the Secrets and sends the keys to the gateway (a Secret read
+    for the whole cluster and keys on the wire); a file notification crate (a new dependency
+    for a 10 s poll); HTTP/2 over TLS in #458 (it needs a re-framing to HTTP/1 for most
+    backends, a later issue); a second ClientHello parser (`proxy::parse_client_hello`):
+    `rustls` already gives the SNI.
 - Why Gateway API and not our own route CRD: it is the Kubernetes standard, tools and users
   know it, and GAMMA defines exactly the caller-side semantics we want. Mimic's own CRD carries
   only what the standard does not have (owner decision).
@@ -699,6 +718,8 @@ under the rules of §7), the request and response heads re-framed by `hyper` (§
   role, with mimic's security context and no host namespace, so a stolen controller token cannot
   run arbitrary pods. Listener certificates are mounted by the kubelet from same-namespace
   Secrets named by `certificateRefs`; the controller writes their names, never reads them.
+  The mounts are read-only, with the keys `tls.crt` and `tls.key` only and the mode 0440 for
+  the group of the gateway (#458).
 - Sidecars and gateway pods gain no capability and no Kubernetes token: the view comes over the
   sidecar API with the existing projected token.
 
