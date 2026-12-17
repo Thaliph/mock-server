@@ -754,7 +754,13 @@ fn any_items(names: &'static [&'static str]) -> impl Strategy<Value = Vec<NameVa
     proptest::collection::vec(
         (
             proptest::sample::select(names),
-            prop_oneof![Just("1"), Just("2"), Just("1,2"), Just("a b")],
+            prop_oneof![
+                1 => Just("1"),
+                1 => Just("2"),
+                1 => Just("1,2"),
+                1 => Just("a b"),
+                3 => Just(""),
+            ],
         ),
         0..=4,
     )
@@ -802,10 +808,11 @@ proptest! {
             (
                 prop_oneof![Just("x-a"), Just("X-A"), Just("x-b"), Just("X-C"), Just("y")],
                 prop_oneof![
-                    Just(&b"1"[..]),
-                    Just(&b"2"[..]),
-                    Just(&b"a b"[..]),
-                    Just(&b"A B"[..]),
+                    1 => Just(&b"1"[..]),
+                    1 => Just(&b"2"[..]),
+                    1 => Just(&b"a b"[..]),
+                    1 => Just(&b"A B"[..]),
+                    3 => Just(&b""[..]),
                 ],
             ),
             0..=5,
@@ -814,6 +821,7 @@ proptest! {
             Just(None),
             Just(Some("q=1")),
             Just(Some("q=a%20b&r=1")),
+            Just(Some("q=&r=")),
             Just(Some("r=2&q=1&q=2")),
         ],
         method in prop_oneof![Just("GET"), Just("POST")],
