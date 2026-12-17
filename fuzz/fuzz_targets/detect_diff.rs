@@ -46,17 +46,22 @@ fuzz_target!(|input: &[u8]| {
         let answer = detector.detect(&input[..read]);
         // Past the limit the answer is final: the bytes after it are not looked at.
         let buf = &input[..read.min(DETECT_LIMIT)];
-        assert_eq!(
-            answer,
-            detect(buf),
-            "detector and detect differ after {read} bytes"
-        );
-        if buf[0] == 0x16 {
+        // Each one-shot call scans the whole buffer: it runs on short buffers and at the first final
+        // answer only, so that reads of 1 byte over 16 KiB do not make the input take seconds.
+        // The reads after the first final answer are held to it by property 3.
+        if buf.len() <= 1024 || (answer != Detection::NeedMore && found.is_none()) {
             assert_eq!(
                 answer,
-                tls_whole(buf),
-                "detector and ClientHello parse differ after {read} bytes"
+                detect(buf),
+                "detector and detect differ after {read} bytes"
             );
+            if buf[0] == 0x16 {
+                assert_eq!(
+                    answer,
+                    tls_whole(buf),
+                    "detector and ClientHello parse differ after {read} bytes"
+                );
+            }
         }
         match &found {
             Some(first) => assert_eq!(&answer, first, "final answer changed after {read} bytes"),
