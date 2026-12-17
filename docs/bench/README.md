@@ -672,6 +672,30 @@ A first run the same day, with the load average at 12 to 15 from other builds on
 +0.17 and +1.3 ms. Its files are not committed; the miss is reported on the PR. Whether the budget holds on a quiet machine is
 what the second run answers, and one more quiet run would confirm it.
 
+### Results 2026-12-17 (two quiet runs, #773)
+
+Two runs of `SETUPS="mesh-lb gateway" scripts/bench.sh` on a new cluster, one after the other, on an idle machine
+(no other build, e2e or bench). The 1-minute load average was 0.43 at the start of run 1 and 2.27 at its end (the run
+itself), 2.25 at the start of run 2 (the end of run 1) and 0.83 at its end. No outside load went above 3. The result
+files are not committed (the runs went to a scratch directory). **Target met in both runs**: `within_budget` is true.
+
+p99 in ms, gateway / mesh-lb (delta):
+
+| Protocol | Rate (rps) | Run 1 | Run 2 |
+|---|---|---|---|
+| http1 | 50 | 6.66 / 6.99 (-0.33) | 6.93 / 6.79 (+0.15) |
+| http1 | 100 | 6.91 / 6.99 (-0.07) | 6.76 / 6.92 (-0.16) |
+| http1 | 200 | 6.80 / 6.89 (-0.09) | 6.99 / 6.98 (0.00) |
+| h2c | 50 | 7.58 / 7.00 (+0.58) | 7.00 / 7.00 (0.00) |
+| h2c | 100 | 7.00 / 7.57 (-0.58) | 7.00 / 7.00 (0.00) |
+| h2c | 200 | 7.00 / 7.07 (-0.08) | 7.40 / 7.02 (+0.38) |
+
+The worst delta at 200 rps is +0.38 ms (h2c, run 2), under the budget of 1 ms. The p50 of the gateway is within 0.06 ms
+of the p50 of mesh-lb in every row. The low-rate tail of 2026-12-15 (gateway p99 13.0 and 26.4 ms at 50 and 100 rps
+http1) did not occur in either run: no gateway p99 is above 7.6 ms. The tail of 2026-12-15 came with a load average of 6
+to 9, so the load of the machine most likely caused it. Because it did not occur, no upstream dial count or scheduling
+delay was recorded.
+
 ### M6 runs (gateway)
 
 | Date | Setup | Protocol | Rate (rps) | Measured (rps) | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | Errors | Caller CPU (cores) | Callee CPU (cores) | Caller RSS (MiB) | Callee RSS (MiB) |
