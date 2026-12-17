@@ -837,3 +837,74 @@ proptest! {
         prop_assert_eq!(Faults::new(&faults).decide(&parts, r, s), want);
     }
 }
+
+// ---- FLT-10: the cost of the header names (#800).
+
+/// A header name of 256 bytes: `x-fault-`, then `m` and the 3 digits of `i`, then `-the-end`.
+/// All names of this shape have the same length and the same first and last 8 bytes.
+fn colliding_name(i: usize) -> String {
+    format!("x-fault-{}{i:03}-the-end", "m".repeat(237))
+}
+
+#[test]
+fn flt_10_colliding_header_names_cost_one_hash_per_line() {
+    let names: Vec<String> = (0..256).map(colliding_name).collect();
+    // Match 16 has one name of 63 bytes: the lengths of 63 bytes and more share one bit.
+    let short = format!("x-{}", "b".repeat(61));
+    let matches: Vec<MatchView> = names
+        .chunks(16)
+        .chain([std::slice::from_ref(&short)])
+        .map(|c| MatchView {
+            headers: c
+                .iter()
+                .map(|n| NameValue {
+                    name: n.clone(),
+                    value: "1".into(),
+                })
+                .collect(),
+            ..MatchView::default()
+        })
+        .collect();
+    let compiled = super::route::Matches::new(matches.iter().map(Some));
+    let v: u64 = 257;
+    let others: Vec<String> = (256..483).map(colliding_name).collect();
+    let mut lines: Vec<(&str, &[u8])> = others.iter().map(|n| (n.as_str(), &b"1"[..])).collect();
+    assert_eq!(lines.len(), 227);
+    let h: u64 = lines.iter().map(|(n, v)| (n.len() + v.len()) as u64).sum();
+    let bound = 2 * (227 + h + v);
+    super::route::take_steps();
+    assert_eq!(
+        compiled.first(&RequestParts {
+            headers: &lines,
+            ..req("GET", "/")
+        }),
+        None
+    );
+    let units = super::route::take_steps();
+    assert!(units <= bound, "{units} units, bound {bound}");
+    // The 16 names of match 5, their last 8 bytes in upper case, among the others: match 5 holds.
+    let tail_upper = |n: &str| {
+        format!(
+            "{}{}",
+            &n[..n.len() - 8],
+            n[n.len() - 8..].to_ascii_uppercase()
+        )
+    };
+    let upper: Vec<String> = names[80..96].iter().map(|n| tail_upper(n)).collect();
+    lines.extend(upper.iter().map(|n| (n.as_str(), &b"1"[..])));
+    assert_eq!(
+        compiled.first(&RequestParts {
+            headers: &lines,
+            ..req("GET", "/")
+        }),
+        Some(5)
+    );
+    let short = tail_upper(&short);
+    assert_eq!(
+        compiled.first(&RequestParts {
+            headers: &[(short.as_str(), b"1")],
+            ..req("GET", "/")
+        }),
+        Some(16)
+    );
+}
