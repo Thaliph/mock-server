@@ -393,8 +393,10 @@ explorer UI (§17.2) shows outbound authorities that look like Services of other
     new files do not load. A rotation needs no restart.
   - The view changes before the pods roll. A port whose protocol in the view differs from
     `MIMIC_GATEWAY_HTTPS_PORTS` fails closed: `404` in cleartext, no certificate in TLS.
-  - At most 4 handshakes do their cryptographic work at one time. A handshake gives its turn
-    back when it waits for the client. So a handshake flood cannot stop the probes.
+  - At most 4 handshakes do their cryptographic work at one time. A handshake holds a turn only
+    while `rustls` processes received handshake bytes (each ClientHello, the one after a
+    HelloRetryRequest included), never during a socket read or write. So a handshake flood
+    cannot stop the probes.
   - `rustls` (already in the sidecar, `ring` provider) terminates TLS: TLS 1.2 and 1.3, AEAD
     with ECDHE, no early data, ALPN `http/1.1`. A certificate resolver gets the SNI from
     `rustls` and selects the listener with the order of `gateway::table`. A request whose host
