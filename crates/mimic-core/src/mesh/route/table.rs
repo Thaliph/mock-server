@@ -369,6 +369,8 @@ impl Matches {
         let mut at = slot(key, self.slots.len());
         // The table is never full: a free slot ends the probe.
         while let Some((k, id)) = *self.slots.get(at)? {
+            #[cfg(test)]
+            count_steps(1 + if k == key { name.len() } else { 0 });
             if k == key && self.names[id].eq_ignore_ascii_case(name) {
                 return Some(id);
             }

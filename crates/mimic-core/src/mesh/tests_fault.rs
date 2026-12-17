@@ -837,3 +837,59 @@ proptest! {
         prop_assert_eq!(Faults::new(&faults).decide(&parts, r, s), want);
     }
 }
+
+// ---- FLT-10: the cost of the header names (#800).
+
+/// A header name of 256 bytes: `x-fault-`, then `m` and the 3 digits of `i`, then `-the-end`.
+/// All names of this shape have the same length and the same first and last 8 bytes.
+fn colliding_name(i: usize) -> String {
+    format!("x-fault-{}{i:03}-the-end", "m".repeat(237))
+}
+
+#[test]
+fn flt_10_colliding_header_names_cost_one_hash_per_line() {
+    let names: Vec<String> = (0..256).map(colliding_name).collect();
+    let matches: Vec<MatchView> = names
+        .chunks(16)
+        .map(|c| MatchView {
+            headers: c
+                .iter()
+                .map(|n| NameValue {
+                    name: n.clone(),
+                    value: "1".into(),
+                })
+                .collect(),
+            ..MatchView::default()
+        })
+        .collect();
+    let compiled = super::route::Matches::new(matches.iter().map(Some));
+    let v: u64 = 256;
+    let others: Vec<String> = (256..483).map(colliding_name).collect();
+    let mut lines: Vec<(&str, &[u8])> = others.iter().map(|n| (n.as_str(), &b"1"[..])).collect();
+    assert_eq!(lines.len(), 227);
+    let h: u64 = lines.iter().map(|(n, v)| (n.len() + v.len()) as u64).sum();
+    let bound = 2 * (227 + h + v);
+    super::route::take_steps();
+    assert_eq!(
+        compiled.first(&RequestParts {
+            headers: &lines,
+            ..req("GET", "/")
+        }),
+        None
+    );
+    let units = super::route::take_steps();
+    assert!(units <= bound, "{units} units, bound {bound}");
+    // The 16 names of match 5, in upper case, among the others: match 5 holds.
+    let upper: Vec<String> = names[80..96]
+        .iter()
+        .map(|n| n.to_ascii_uppercase())
+        .collect();
+    lines.extend(upper.iter().map(|n| (n.as_str(), &b"1"[..])));
+    assert_eq!(
+        compiled.first(&RequestParts {
+            headers: &lines,
+            ..req("GET", "/")
+        }),
+        Some(5)
+    );
+}
