@@ -382,7 +382,7 @@ explorer UI (§17.2) shows outbound authorities that look like Services of other
   (`MIMIC_ROLE=gateway`): it listens on the Gateway's listeners and routes the HTTPRoutes whose
   `parentRefs` name that Gateway with the same client as the mesh (§3).
 - **HTTPS listeners (M6, #458)**: `protocol: HTTPS`, `tls.mode: Terminate`, `certificateRefs`
-  to Secrets of the namespace of the Gateway (spec §7.10, §12.50).
+  to Secrets of the namespace of the Gateway (spec §7.10, §12.51).
   - The controller writes the Secret names into the gateway Deployment: one read-only `secret`
     volume per Secret, `optional: true`, keys `tls.crt` and `tls.key` only, mode 0440 with
     `fsGroup: 65532`. The kubelet reads the Secret. The controller has no Secret RBAC.
