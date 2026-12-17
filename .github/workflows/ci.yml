@@ -522,8 +522,9 @@ jobs:
           - name: kubernetes-latest
             node_image: ""
     runs-on: ubuntu-24.04
-    # Each shard runs ~13-14 minutes; 30 minutes leaves room for runner variance.
-    timeout-minutes: 30
+    # Shards run 13.5 (core), 21.5 (mesh-ha) and ~25 (discovery) minutes; discovery waits on product
+    # intervals (30 s push, 60 s pull, 5 min load start), so 40 minutes leaves room for runner variance.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
