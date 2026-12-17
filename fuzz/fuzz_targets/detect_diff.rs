@@ -7,7 +7,10 @@
 //!
 //! 1. the `Detector` answers as `detect` does for the same bytes;
 //! 2. when the buffer starts with a TLS record, it answers as the ClientHello parse says;
-//! 3. a final answer (not `NeedMore`) never changes in the reads after it.
+//! 3. a final answer (not `NeedMore`) never changes in the reads after it;
+//! 4. the first final answer comes at the read where the one-shot answer first becomes final: over
+//!    the bytes of the read before, `detect` (the parse for a TLS record) still says `NeedMore`
+//!    (checked once, for the reads over 1 KiB).
 //!
 //! The sidecar never reads past `DETECT_LIMIT` for detection: a read that would cross it ends
 //! there. The target then reads up to 64 bytes more, to check that a final answer is kept.
@@ -35,9 +38,11 @@ fuzz_target!(|input: &[u8]| {
     let input = &input[..input.len().min(DETECT_LIMIT + PAST_LIMIT)];
     let mut detector = Detector::default();
     let mut read = 0;
+    let mut previous;
     let mut found: Option<Detection> = None;
     while read < input.len() {
         // The size of the read is taken from the next byte of the input.
+        previous = read;
         let modulus = if read > 2048 { 61 } else { 8 };
         read = (read + 1 + usize::from(input[read]) % modulus).min(input.len());
         if read > DETECT_LIMIT && found.is_none() {
@@ -62,6 +67,15 @@ fuzz_target!(|input: &[u8]| {
                     "detector and ClientHello parse differ after {read} bytes"
                 );
             }
+        }
+        if previous > 1024 && answer != Detection::NeedMore && found.is_none() {
+            // A TLS record is checked against the parse, which does not share the `Detector` code.
+            let before = &input[..previous];
+            assert_eq!(
+                if before[0] == 0x16 { tls_whole(before) } else { detect(before) },
+                Detection::NeedMore,
+                "detector answered late: the one-shot answer is final after {previous} bytes"
+            );
         }
         match &found {
             Some(first) => assert_eq!(&answer, first, "final answer changed after {read} bytes"),
