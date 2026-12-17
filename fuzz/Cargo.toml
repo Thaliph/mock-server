@@ -98,3 +98,10 @@ path = "fuzz_targets/gateway.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "detect_diff"
+path = "fuzz_targets/detect_diff.rs"
+test = false
+doc = false
+bench = false

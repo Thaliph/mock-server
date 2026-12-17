@@ -152,11 +152,12 @@ AUTOSCALING_FILES = frozenset(
 )
 
 # The fuzz jobs (PRX-28, DSC-23, PUL-20, MCK-20, LDT-18, GRP-10, MSH-13, ADM-36): a directory entry matches itself and what is
-# under it. The HTTP/1 job also fuzzes the refusal readers (ADM-36).
+# under it. The HTTP/1 job also fuzzes the refusal readers (ADM-36) and the detection of a connection (PRX-34).
 CODEC_DIRS = ("crates/mimic-core/src/proxy/http1", "fuzz")
 CODEC_FILES = frozenset(
     {
         "crates/mimic-core/src/proxy.rs",
+        "crates/mimic-core/src/proxy/tls.rs",
         "crates/mimic-core/src/mesh/refusal.rs",
         "crates/mimic-core/src/mesh/reason.rs",
         "crates/mimic-core/src/load/answer.rs",
