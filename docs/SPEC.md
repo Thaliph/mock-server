@@ -3888,16 +3888,22 @@ no insignificant whitespace):
     is ignored), the first pair of a name being the one compared; the header fields by name in
     any case, the value of a name being its field lines in the order received joined by `,`
     (no space). The `Host` or `:authority` is never compared (`hostnames` are ignored, §7.9 "Routes").
-    From #780 the match reads only the first 128 pairs of the split. A query item whose name
-    is only in a pair after the 128th does not hold. The request is not refused: the other
-    matches are tried as usual (GW-82, §11.1 "Only the first 128 query pairs are matched").
+    The match reads every pair of the split. So a query item holds on the first valid pair of
+    its name, at any position in the query (#791, GW-82).
   - **Cost of a selection** (#780). Before the matcher tries a match with a header or query
-    item, it reads the query and the header fields of the request once. It keeps the decoded
-    first pair of each name and the field lines of each name. Each item then compares its value
-    with the kept value of its name. So one selection reads each byte of the query and of the
-    header fields at most once, plus the item values of the matches that it tries (GW-80). The
-    result is the same as the rules above give (GW-81). The fault matcher of "Fault injection"
-    and the gateway (§7.10 "Route selection") use the same rule.
+    item, it reads the query and the header fields of the request once. It keeps the field
+    lines of each name. For the query, it keeps the decoded value of the first valid pair of
+    each name that a query item of the matcher uses. When the matcher is built, it makes a
+    sorted list of these names. A binary search finds the decoded name of each pair in this
+    list. The matcher ignores a pair whose name is not in the list. So the kept query holds at
+    most one value for each name of the list, whatever the query (#791). Each item then
+    compares its value with the kept value of its name. So one selection reads each byte of the
+    query and of the header fields at most once, plus the item values of the matches that it
+    tries (GW-80). The binary search of one pair compares its decoded name with about
+    log2(N) + 1 names of the list, where N is the number of names. The result is the same as
+    the rules above give (GW-81). The gateway (§7.10 "Route selection") uses the same rule. The
+    fault matcher of "Fault injection" uses the same rule for the query; it reads the header
+    fields as FLT-10 says.
   - **A match holds** when all of its items hold: `path` `Exact` equal to the path; `PathPrefix`
     `/` always, else the prefix with one trailing `/` removed equal to the path or to the start
     of the path followed by `/` (so `/cart` matches `/cart`, `/cart/` and `/cart/1`, not
@@ -7350,12 +7356,6 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
 - (M6, #457) **A stale view keeps its routes.** While the controller is down, the gateway keeps
   the routes of its last view and sends each request to the backend's ClusterIP. A gateway pod
   that starts while the controller is down never becomes ready.
-- (M3, M6, #780) **Only the first 128 query pairs are matched.** The route matcher of the mesh,
-  of the faults and of the gateway reads only the first 128 pairs of a query (§7.9 "Routing").
-  A query item on a name that only a later pair holds does not hold. The request then goes to
-  another match, or it gets `404` `no-route`. The client controls its query, so it can only
-  reach a route that it can reach when it omits the pair. A backend still reads every pair.
-  So a backend can read a parameter that the route did not match.
 - (#613) **Valkey is trusted.** Whoever can write to Valkey (with its password, or with an
   `exec` in its pod) reads the redacted data of every namespace. That person also changes the
   recordings, and so decides the mock answers of every deployment in mock, within the egress
@@ -9342,7 +9342,7 @@ Design: `docs/design/mimic-mesh.md` §5, §15. Spec text: §2 (components, prere
 §9, §10.2, §10.3, §11, §11.1 (M6). Levels as in §12.2, plus **D** (review). GW-01 to GW-39 are
 #456; the HTTP data plane (#457) takes GW-40 to GW-69, the refusal lines (#762) GW-70 to GW-74,
 #764 GW-75. The fixes that follow #457 take the next free ID from GW-75 to GW-99 (#780: GW-80
-to GW-82). HTTPS listeners (#458) take GW-100 and after (moved by #780, see §12.48 "Request side
+to GW-82; #791 changes GW-81 and GW-82). HTTPS listeners (#458) take GW-100 and after (moved by #780, see §12.48 "Request side
 of a match").
 Out of scope: route attachment, the gateway view and request routing (#457); HTTPS, certificates
 and `ProtocolConflict` (#458); GRPCRoute, TLSRoute, ListenerSets, `spec.addresses`,
@@ -9524,18 +9524,21 @@ GW-78.
 #### Request side of a match (#780)
 
 Spec text: §7.9 "Routing" ("Request seen by the match", "Cost of a selection"), §7.10 "Route
-selection", §11.1 "Only the first 128 query pairs are matched". Levels and harness as in §12.48.
-GW-80 to GW-82 are #780. They add to GW-75, RTE-40 and FLT-07. #780 needs GW-75 (#764) first:
+selection". Levels and harness as in §12.48.
+GW-80 to GW-82 are #780. #791 changes GW-81 and GW-82, and decisions 2 and 3. They add to GW-75, RTE-40 and FLT-07. #780 needs GW-75 (#764) first:
 the gateway then calls the matcher once per request.
 
 **Decisions recorded on #780** (taken with the recommended option while the maintainer is away):
 1. The matcher reads the query and the header fields once per selection. It keeps them in two
    small sorted lists. The fix is in `mimic-core` `mesh::route::table` only.
-2. The matcher reads at most the first 128 query pairs. The pairs come from the split on `&`.
-   Empty pairs, repeated names and pairs with an invalid escape count. 128 is 8 times the 16
-   query items of one match. It bounds the work and the memory of the list, whatever the query.
-3. Over the cap, a query item on a later pair does not hold. The request is never refused for
-   it. The header fields have no cap: the 64 KiB head bounds them.
+2. (Changed by #791.) The matcher reads every query pair. The pairs come from the split on
+   `&`. It keeps only the first valid pair of each name that a query item of the matcher uses.
+   The number of these names bounds the memory of the kept query, whatever the query.
+3. (Changed by #791.) A query item holds on the first valid pair of its name, at any position
+   in the query. #780 read only the first 128 pairs. Then a client could put 128 filler pairs
+   before the pair, so the item did not hold and a broader route got the request. A backend
+   that reads the first pair still read the pair. The header fields have no cap: the 64 KiB
+   head bounds them.
 4. The mesh sidecar and the faults get the same fix, because they use the same matcher.
 5. The ranges of IDs: the fixes that follow #457 take GW-75 to GW-99. #458 moves to GW-100,
    because it has no criterion yet. So the next fix does not move #458 again.
@@ -9552,8 +9555,8 @@ examined, of the bytes of the item value plus one.
 | ID | Criterion |
 |---|---|
 | GW-80 | **U** (`gateway::table` and `mesh::route::table`, the cost of the request side). View Q: one listener without hostname on port 80 holds the routes with the hostname `q.example`. Each route has 16 rules of 64 matches. Each match has no path and the one query item `never` = `1`. The view has as many routes as `GatewayView::from_json` accepts (at most 4 MiB). View H is the same with the one header item `x-never` = `1`. Each view has E entries and R routes. <ul><li>In view Q, `GET` to `q.example` with the query `never=` and 59 994 bytes `x` gets the listener and no entry, in at most E + 16 × R + Q + V units.</li><li>In view Q, `GET` to `q.example` with 15 000 pairs `a=1` joined by `&` gets the listener and no entry, in at most E + 16 × R + Q + V units.</li><li>In view H, `GET` to `q.example` with 2 000 field lines `x-never: 0` gets the listener and no entry, in at most E + 16 × R + H + V units. With 1 field line, the bound is the same.</li><li>`Table::from_rules` of the routes of view Q and of view H, with `Table::select` for the same requests, gives `None` in at most E + Q + H + V units.</li></ul> The matcher of GW-75 gives about E × Q units, so the test fails with it. |
-| GW-81 | **U** (property, `proptest`, at least 1 024 cases, next to `mesh::route::table`). The oracle is the matcher before #780 (`query_equals`, `header_equals` and `decoded_equals`), kept as test code. The routes are up to 8, with up to 3 rules of up to 3 matches. A match has an optional path, an optional method, up to 3 header items and up to 3 query items. The names come from a small set with names equal in any case. The values use `,`, `+`, `%41`, `%4`, `%zz` and the empty value. A request has up to 128 query pairs, with empty pairs, pairs without `=` and repeated names. It has up to 8 field lines with repeated names in any case. <ul><li>`Table::select` gives the same `(route, rule)` as the oracle in the precedence order of §7.9.</li><li>`Matches::first` gives the same index as the oracle.</li></ul> |
-| GW-82 | **U** (`mesh::route::table` and `gateway::table`, the cap of 128 pairs). Route `q` has the match `PathPrefix /` with the query item `v` = `2`. Route `c` is newer and has the match `PathPrefix /` with no item. <ul><li>127 pairs `a=1`, then `v=2`, selects `q`.</li><li>128 pairs `a=1`, then `v=2`, selects `c`.</li><li>127 empty pairs (127 `&`), then `v=2`, selects `q`. 127 pairs `%zz=1`, then `v=2`, selects `q`.</li><li>`v=2`, then 500 pairs `a=1`, selects `q`.</li><li>With route `q` only, 128 pairs `a=1`, then `v=2`, give no match. `GatewayTable::select` gives the listener and no entry (`404` `no-route` of §7.10).</li><li>A route with the header item `x-v` = `2` holds for a request with 1 999 field lines `a: 1`, then `x-v: 2`.</li><li>`Table::select`, `GatewayTable::select` and `Matches::first` give these results.</li></ul> |
+| GW-81 | **U** (property, `proptest`, at least 1 024 cases, next to `mesh::route::table`). The oracle is the matcher before #780 (`query_equals`, `header_equals` and `decoded_equals`), kept as test code. The routes are up to 8, with up to 3 rules of up to 3 matches. A match has an optional path, an optional method, up to 3 header items and up to 3 query items. The names come from a small set with names equal in any case. The values use `,`, `+`, `%41`, `%4`, `%zz` and the empty value. A request has up to 512 query pairs (#791), with empty pairs, pairs without `=` and repeated names. It has up to 8 field lines with repeated names in any case. <ul><li>`Table::select` gives the same `(route, rule)` as the oracle in the precedence order of §7.9.</li><li>`Matches::first` gives the same index as the oracle.</li></ul> |
+| GW-82 | **U** (`mesh::route::table` and `gateway::table`, every pair is read, #791). Route `q` has the match `PathPrefix /` with the query item `v` = `2`. Route `c` is newer and has the match `PathPrefix /` with no item. <ul><li>128 pairs `a=1`, then `v=2`, selects `q`. 15 000 pairs `a=1`, then `v=2`, selects `q`.</li><li>128 empty pairs (128 `&`), then `v=2`, selects `q`. 128 pairs `%zz=1`, then `v=2`, selects `q`.</li><li>The first valid pair of the name wins: `v=2`, then 500 pairs `a=1`, then `v=3`, selects `q`. `v=%zz`, then 500 pairs `a=1`, then `v=2`, selects `q`. 15 000 pairs `v=3`, then `v=2`, selects `c`.</li><li>With route `q` only, 128 pairs `a=1`, then `v=3`, give no match. `GatewayTable::select` gives the listener and no entry (`404` `no-route` of §7.10).</li><li>The kept query of a matcher whose query item names are `v` and `w` holds at most 2 values: for 15 000 pairs `v=1`, then `w=1`, then 15 000 pairs `a=1`, it holds `v` = `1` and `w` = `1` only.</li><li>A route with the header item `x-v` = `2` holds for a request with 1 999 field lines `a: 1`, then `x-v: 2`.</li><li>`Table::select`, `GatewayTable::select` and `Matches::first` give these results.</li></ul> |
 
 ### 12.49 M6 — Refusal lines of the gateway and the mesh (#762)
 
@@ -9577,7 +9580,7 @@ change the result.
 |---|---|
 | GW-70 | **U** (`mimic-core` `log_limit`, the clock passed in). For one pair, a refusal at 0 ms and 24 more before 900 ms: the first 10 give "write", the other 15 give "skip". A refusal at 1000 ms gives "warn with `suppressed` 15, then write". A refusal at 1500 ms gives "write" and no warn. After a window without a skip, a refusal at 2600 ms gives "write" and no warn. The pairs (`outbound`, `no-route`), (`inbound`, `no-route`) and (`gateway`, `invalid-request`) each have their own window. A time before the start of the window counts in that window and does not panic. Property (`proptest`): for any list of pairs and times, each window gives at most 10 "write". For each pair, the "write" results, the `suppressed` values and the skips that no warn reported yet add up to the refusals. |
 | GW-71 | **I** (gateway, a `no-route` flood on HTTP/2). The view has the route `x.example.com` to a fake backend. One HTTP/2 connection with prior knowledge sends 500 requests to the host `nothing.invalid`, at most 32 at a time. Each request has a path with a token-shaped segment and a canary field value. `E` is the time in seconds from the first request to the last answer. 1.1 s after the last answer, the client sends one more request to `nothing.invalid`. <ul><li>Each of the 501 requests gets `404` with `x-mimic-error: no-route`.</li><li>The first 10 requests each write one access line with `direction: gateway` and `reason: no-route`.</li><li>The access lines with `reason: no-route` are at most `10 × (⌈E⌉ + 1) + 1`.</li><li>At least one WARN `refusal log limit reached` has `direction: gateway`, `reason: no-route` and `suppressed` above 0. It is not an access line (`target` is not `access`).</li><li>The `no-route` access lines plus the `suppressed` values are 501. The growth of `mimic_http_requests_total{direction="gateway",status_class="4xx"}` is also 501.</li><li>10 requests to `x.example.com`, sent during the flood, each write one access line with `status` 200.</li><li>No log line holds the canary field value or the token-shaped segment (the access line redacts it).</li></ul> |
-| GW-72 | **I** (gateway, HTTP/1 refusals). Each request is raw bytes on its own connection: 30 heads with `obs-fold`, 30 complete heads of 65 KiB, 30 requests with `Transfer-Encoding: gzip, chunked` and 30 requests with `Upgrade: websocket`. 1.1 s after the last answer, the client sends one more of each kind. <ul><li>Each request gets its answer of GW-19 or GW-56 (`400`, `431`, `400`, `501`), and its connection closes.</li><li>The access line of a `400` or `431` answer has `reason: invalid-request`. The access line of a `501` answer has `reason: unsupported`.</li><li>The `invalid-request` access lines plus the `suppressed` values of the WARN lines with `reason: invalid-request` are 93. The growth of `mimic_http_requests_total{direction="gateway",status_class="4xx"}` is also 93.</li><li>The same sum for `unsupported` is 31. The growth of `status_class="5xx"` is also 31.</li><li>Each WARN line has `direction: gateway`.</li></ul> |
+| GW-72 | **I** (gateway, HTTP/1 refusals). Each request is raw bytes on its own connection: 30 heads with `obs-fold`, 30 complete heads of 65 KiB, 30 requests with `Transfer-Encoding: gzip, chunked` and 30 requests with `Upgrade: websocket`. 1.1 s after the last answer, the client sends one more of each kind. <ul><li>Each request gets its answer of GW-19 or GW-56 (`400`, `431`, `400`, `501`), and its connection closes.</li><li>The access line of a `400` or `431` answer has `reason: invalid-request`. The access line of a `501` answer has `reason: unsupported`.</li><li>The `invalid-request` access lines plus the `suppressed` values of the WARN lines with `reason: invalid-request` are 93. The growth of `mimic_http_requests_total{direction="gateway",status_class="4xx"}` is also 93.</li><li>The same sum for `unsupported` is 31. The growth of `status_class="5xx"` is also 31.</li><li>`E` is the time in seconds from the first request to the last answer, including the answer to the request sent after 1.1 s. The access lines with `reason: invalid-request` are at most `10 × (⌈E⌉ + 1) + 1`. The same bound holds for the access lines with `reason: unsupported`.</li><li>Each WARN line has `direction: gateway`.</li></ul> |
 | GW-73 | **I** (mesh sidecar, the same limit). The app sends 40 heads with `obs-fold`, each on its own connection, and 40 requests on one keep-alive connection to a Service whose route matches nothing. 1.1 s after the last answer, the app sends one more of each kind. <ul><li>Each head gets `400` `invalid-request` and each request gets `404` `no-route`, as before #762.</li><li>The refused heads write access lines with `result: unframed` and `reason: invalid-request`.</li><li>For each of the two reasons, the access lines plus the `suppressed` values of its WARN lines are 41. The growth of `mimic_mesh_requests_total` with that `reason` is also 41.</li><li>Each WARN line has `direction: outbound`.</li><li>The existing mesh tests that send 10 refusals of one pair or fewer keep their exact line counts.</li></ul> |
 | GW-74 | **U** (property, `proptest`, next to `mimic-sidecar` `mesh::gate`). A scripted stream gives an input in reads of random sizes, with `Pending` between some reads. A driver polls the `Gate` with read buffers of random sizes, from 1 byte to 16 KiB. When the `Gate` answers `Pending` after a stop, the driver calls `Progress::finish` once for each head that passed. The input is a mix of valid HTTP/1 heads with bodies, refused heads and random bytes. The `upgrades` flag is random. Two properties apply. <ul><li>(1) For a stream whose heads are all within `HEAD_LIMIT`: the bytes that the `Gate` gives are exactly the bytes that one `Reader::feed` call on the whole input passes. No byte is lost or given twice.</li><li>(1) The verdict (the `Stop`) and the held bytes are the verdict and the held bytes of that one call. The held bytes are cut at the bytes that the `Gate` read when it stopped.</li><li>(2) For a first head over `HEAD_LIMIT`: for each read pattern, the `Gate` gives `Refused` with `HeadTooLarge`, and it gives no byte of that head. The refusal carries no parsed request. Reason for the second property: it states the refusal itself and does not compare it with a reference call. A head over `HEAD_LIMIT` always gets `HeadTooLarge` and no parsed request, also when its end is in the read that crosses the limit.</li><li>After a stop, the `Gate` gives end of file only when every head that passed is finished. Before that it answers `Pending`.</li><li>After the read that gives the stop, the `Gate` does not read the stream again.</li><li>Without a stop, the `Gate` gives end of file after the last byte of the stream.</li><li>After end of file or a stop, `in_head` is `false`.</li><li>There is no panic.</li></ul> The test runs in `cargo test` with the default number of cases. |
 
