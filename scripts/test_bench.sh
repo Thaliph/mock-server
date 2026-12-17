@@ -460,6 +460,13 @@ gw_67_gateway_setup_planned_and_judged() {
   jq -c '.latency_ms.p99 = 10.9' "$tmp/gw.jsonl" > "$tmp/gw2.jsonl"
   got=$(jq -n -c -f "$root/scripts/bench/gateway-summary.jq" --argjson budget 1 --slurpfile lb "$tmp/lb.jsonl" --slurpfile gw "$tmp/gw2.jsonl" | jq -c .within_budget)
   check "within 1 ms on both protocols" [ "$got" == true ]
+  # Boundary: a delta equal to the budget passes (kills <= to <); a gateway row without its mesh-lb pair fails closed.
+  jq -c 'if .protocol == "http1" then .latency_ms.p99 = 11 else .latency_ms.p99 = 10.5 end' "$tmp/gw.jsonl" > "$tmp/gw3.jsonl"
+  got=$(jq -n -c -f "$root/scripts/bench/gateway-summary.jq" --argjson budget 1 --slurpfile lb "$tmp/lb.jsonl" --slurpfile gw "$tmp/gw3.jsonl" | jq -c .within_budget)
+  check "a p99 of exactly the budget over is within it" [ "$got" == true ]
+  head -n 1 "$tmp/lb.jsonl" > "$tmp/lb1.jsonl"
+  got=$(jq -n -c -f "$root/scripts/bench/gateway-summary.jq" --argjson budget 1 --slurpfile lb "$tmp/lb1.jsonl" --slurpfile gw "$tmp/gw3.jsonl" | jq -c .within_budget)
+  check "a gateway row at 200 rps without a mesh-lb pair is not within the budget" [ "$got" == false ]
   check "bench.sh runs the program file" grep -qF -- "-f \"\$JQ_DIR/gateway-summary.jq\"" "$bench"
 }
 
