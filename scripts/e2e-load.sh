@@ -52,8 +52,21 @@ WORK=$(mktemp -d)
 ADM_61_CLEANUP=""
 
 log() { printf '\n== %s\n' "$*"; }
+# dump_load_pods: describe and log tail of every Failed load pod (any namespace), so a Job that fails at startup shows why
+# (#809). The load pod gets no Secret in its env (a credentials Secret is a mounted file, never printed by describe or logs).
+dump_load_pods() {
+  local ns pod
+  while read -r ns pod; do
+    [[ -n $pod ]] || continue
+    echo "-- failed load pod $ns/$pod" >&2
+    kubectl -n "$ns" describe pod "$pod" 2>&1 | tail -60 >&2 || true
+    kubectl -n "$ns" logs "$pod" --all-containers --tail=100 >&2 || true
+  done < <(kubectl get pods -A -l mimic.platform.io/load-test --field-selector=status.phase=Failed \
+    -o jsonpath='{range .items[*]}{.metadata.namespace} {.metadata.name}{"\n"}{end}' 2>/dev/null)
+}
 fail() {
   echo "FAIL $*" >&2
+  dump_load_pods
   kubectl -n "$NS" get pods -o wide >&2 || true
   kubectl -n "$NS" logs deploy/$RELEASE-controller --tail=50 >&2 || true
   kubectl get events -A --sort-by=.lastTimestamp 2>/dev/null | tail -15 >&2 || true
