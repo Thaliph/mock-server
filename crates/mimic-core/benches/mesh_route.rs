@@ -6,7 +6,8 @@
 //! items of each fault hold and the last fails, so all 256 items are evaluated, on a request of
 //! 20 lines whose names are in upper case. Measured with no budget: the cheap case, where the
 //! request carries none of the headers and the first item of each fault fails, and the case
-//! where no two faults share an item, so the request carries 244 lines.
+//! where no two faults share an item, so the request carries 244 lines, and (#802) 112 items
+//! whose names are each on 2 of the 224 lines.
 
 use std::hint::black_box;
 
@@ -137,6 +138,21 @@ fn faults(c: &mut Criterion) {
     let mut every = typical.to_vec();
     every.extend(lines.iter().map(|n| (n.as_str(), &b"1"[..])));
     let none = Faults::new(&[]);
+    // #802: 112 items equal to `a,b` on names that the request carries on 2 lines each.
+    let dup_names: Vec<String> = (0..112).map(|i| format!("x-dup-{i:03}")).collect();
+    let repeated = Faults::new(&[Fault {
+        abort: Some(FaultAbort {
+            percent: 10,
+            status: 503,
+        }),
+        delay: None,
+        r#match: Some(MatchView {
+            headers: dup_names.iter().map(|n| nv(n, "a,b")).collect(),
+            ..MatchView::default()
+        }),
+    }]);
+    let mut twice: Vec<(&str, &[u8])> = dup_names.iter().map(|n| (n.as_str(), &b"a"[..])).collect();
+    twice.extend(dup_names.iter().map(|n| (n.as_str(), &b"b"[..])));
     let request = |headers| RequestParts {
         method: "GET",
         path: "/shop/items",
@@ -146,6 +162,10 @@ fn faults(c: &mut Criterion) {
     assert_eq!(shared.decide(&request(&worst), 0, 0), None);
     assert_eq!(shared.decide(&request(&typical), 0, 0), None);
     assert_eq!(distinct.decide(&request(&every), 0, 0), None);
+    assert_eq!(
+        repeated.decide(&request(&twice), 0, 0).map(|d| d.index),
+        Some(0)
+    );
     // With `x-h15: f0` in place of `X-H15: 1`, the first fault holds: the items are evaluated.
     let mut all = worst.clone();
     all[19] = ("x-h15", b"f0");
@@ -172,6 +192,11 @@ fn faults(c: &mut Criterion) {
             &every[..],
         ),
         ("decide_no_faults", &none, &typical[..]),
+        (
+            "decide_112_items_on_224_repeated_lines",
+            &repeated,
+            &twice[..],
+        ),
     ] {
         let r = request(headers);
         group.bench_function(name, |b| {
