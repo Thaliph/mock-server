@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c580cd4645775fb9c5645880238dec0b23601cdff4cdebf16a31c2da7639d16b # shrinks to routes = [[RuleView { backends: [], filters: None, matches: [MatchView { headers: [], method: None, path: None, query_params: [NameValue { name: "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq", value: "+" }] }], name: None, timeouts: None }]], r = ("GET", "/", Some("qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq=+"), [])
+cc 4dd28a8ce9a7c0f566d6ac9df3680f1c66a5653805d05ee0b90815b8ddb5980c # shrinks to matches = [Some(MatchView { headers: [], method: None, path: None, query_params: [NameValue { name: "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq", value: "" }] })], r = ("GET", "/", Some("qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"), [])

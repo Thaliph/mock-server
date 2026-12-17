@@ -2,7 +2,7 @@
 //! the Gateway API precedence, so the first that holds wins.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, btree_map};
+use std::collections::{BTreeSet, HashMap, HashSet, hash_map};
 
 use super::{MatchView, RouteView, RuleView};
 
@@ -59,8 +59,7 @@ pub struct Table {
     /// Best match first.
     entries: Vec<Entry>,
     routed: bool,
-    /// The names of all query items, sorted, once each.
-    query_names: Vec<String>,
+    query_names: QueryNames,
 }
 
 impl Table {
@@ -240,10 +239,12 @@ impl Table {
 
     /// The `(name, value)` query pairs that a selection keeps, sorted by name (GW-82).
     pub(crate) fn kept_query(&self, query: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
-        read_query(Some(query), &self.query_names)
+        let mut kept: Vec<_> = read_query(Some(query), &self.query_names)
             .into_iter()
             .map(|(name, value)| (name.as_bytes().to_vec(), value))
-            .collect()
+            .collect();
+        kept.sort();
+        kept
     }
 }
 
@@ -260,8 +261,7 @@ pub struct Matches {
     slots: Vec<Option<(u64, usize)>>,
     /// The header items of all matches, once each: `(index in names, value)`.
     items: Vec<(usize, String)>,
-    /// The names of all query items, sorted, once each.
-    query_names: Vec<String>,
+    query_names: QueryNames,
 }
 
 /// A match whose header items are their index in [`Matches::items`].
@@ -455,10 +455,9 @@ impl Entry {
 /// The request side of the matches of one selection, each list read at the first item that
 /// needs it (spec §7.9 "Cost of a selection", GW-80).
 struct Fields<'n> {
-    /// The names of the query items of the matcher, sorted.
-    names: &'n [String],
+    names: &'n QueryNames,
     /// The decoded value of the first valid pair of each of `names` that the query holds.
-    query: Option<BTreeMap<&'n str, Vec<u8>>>,
+    query: Option<HashMap<&'n str, Vec<u8>>>,
     /// The field lines: the lower-case name, then the index of the line.
     headers: Option<Sorted>,
 }
@@ -489,7 +488,7 @@ impl Sorted {
 }
 
 impl<'n> Fields<'n> {
-    fn new(names: &'n [String]) -> Self {
+    fn new(names: &'n QueryNames) -> Self {
         Fields {
             names,
             query: None,
@@ -548,11 +547,11 @@ impl<'n> Fields<'n> {
     }
 }
 
-/// The decoded value (`+` stays `+`) of the first valid pair of each of `names` (sorted) in
-/// `query`: every pair is read, and at most one value is kept for each name (spec §7.9 "Cost of
-/// a selection", GW-82). A pair with an invalid escape, or of another name, is left out.
-fn read_query<'n>(query: Option<&str>, names: &'n [String]) -> BTreeMap<&'n str, Vec<u8>> {
-    let mut kept = BTreeMap::new();
+/// The decoded value (`+` stays `+`) of the first valid pair of each of `names` in `query`:
+/// every pair is read, and at most one value is kept for each name (spec §7.9 "Cost of a
+/// selection", GW-82). A pair with an invalid escape, or of another name, is left out.
+fn read_query<'n>(query: Option<&str>, names: &'n QueryNames) -> HashMap<&'n str, Vec<u8>> {
+    let mut kept = HashMap::new();
     let mut name = vec![];
     for pair in query.unwrap_or("").split('&') {
         #[cfg(test)]
@@ -562,10 +561,13 @@ fn read_query<'n>(query: Option<&str>, names: &'n [String]) -> BTreeMap<&'n str,
         if decode_into(n.as_bytes(), &mut name).is_none() {
             continue;
         }
-        let Ok(i) = names.binary_search_by(|item| item.as_bytes().cmp(&name)) else {
+        let Some(item) = names.get(&name) else {
             continue;
         };
-        if let btree_map::Entry::Vacant(slot) = kept.entry(names[i].as_str()) {
+        // The hash of the name for its kept value.
+        #[cfg(test)]
+        count_steps(item.len());
+        if let hash_map::Entry::Vacant(slot) = kept.entry(item.as_str()) {
             let mut value = vec![];
             if decode_into(v.as_bytes(), &mut value).is_some() {
                 slot.insert(value);
@@ -575,13 +577,39 @@ fn read_query<'n>(query: Option<&str>, names: &'n [String]) -> BTreeMap<&'n str,
     kept
 }
 
-/// The names of the query items of `entries`, sorted, once each.
-fn query_names<'e>(entries: impl IntoIterator<Item = &'e Entry>) -> Vec<String> {
+/// The names of all query items of a matcher, found for each pair in a time that does not
+/// grow with their number (spec §7.9 "Cost of a selection", #794).
+struct QueryNames {
+    /// A random hash key: a route author cannot choose names whose hashes collide.
+    names: HashSet<String>,
+    /// Bit `min(len, 63)` for the length of each name: most pairs of another length are not hashed.
+    lengths: u64,
+}
+
+impl QueryNames {
+    /// The name equal to `name`.
+    fn get(&self, name: &[u8]) -> Option<&String> {
+        #[cfg(test)]
+        count_steps(1);
+        if self.lengths & 1 << name.len().min(63) == 0 {
+            return None;
+        }
+        #[cfg(test)]
+        count_steps(name.len());
+        self.names.get(std::str::from_utf8(name).ok()?)
+    }
+}
+
+/// The names of the query items of `entries`.
+fn query_names<'e>(entries: impl IntoIterator<Item = &'e Entry>) -> QueryNames {
     let names: BTreeSet<&String> = entries
         .into_iter()
         .flat_map(|e| e.query.iter().map(|(name, _)| name))
         .collect();
-    names.into_iter().cloned().collect()
+    QueryNames {
+        lengths: names.iter().fold(0, |b, n| b | 1 << n.len().min(63)),
+        names: names.into_iter().cloned().collect(),
+    }
 }
 
 /// Appends `raw` percent-decoded to `out` and gives the new length; `None`: an invalid escape.
