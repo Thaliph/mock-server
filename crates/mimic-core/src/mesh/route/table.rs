@@ -2,7 +2,7 @@
 //! the Gateway API precedence, so the first that holds wins.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashSet, btree_map};
+use std::collections::{BTreeSet, HashMap, HashSet, hash_map};
 
 use super::{MatchView, RouteView, RuleView};
 
@@ -239,10 +239,12 @@ impl Table {
 
     /// The `(name, value)` query pairs that a selection keeps, sorted by name (GW-82).
     pub(crate) fn kept_query(&self, query: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
-        read_query(Some(query), &self.query_names)
+        let mut kept: Vec<_> = read_query(Some(query), &self.query_names)
             .into_iter()
             .map(|(name, value)| (name.as_bytes().to_vec(), value))
-            .collect()
+            .collect();
+        kept.sort();
+        kept
     }
 }
 
@@ -455,7 +457,7 @@ impl Entry {
 struct Fields<'n> {
     names: &'n QueryNames,
     /// The decoded value of the first valid pair of each of `names` that the query holds.
-    query: Option<BTreeMap<&'n str, Vec<u8>>>,
+    query: Option<HashMap<&'n str, Vec<u8>>>,
     /// The field lines: the lower-case name, then the index of the line.
     headers: Option<Sorted>,
 }
@@ -548,8 +550,8 @@ impl<'n> Fields<'n> {
 /// The decoded value (`+` stays `+`) of the first valid pair of each of `names` in `query`:
 /// every pair is read, and at most one value is kept for each name (spec §7.9 "Cost of a
 /// selection", GW-82). A pair with an invalid escape, or of another name, is left out.
-fn read_query<'n>(query: Option<&str>, names: &'n QueryNames) -> BTreeMap<&'n str, Vec<u8>> {
-    let mut kept = BTreeMap::new();
+fn read_query<'n>(query: Option<&str>, names: &'n QueryNames) -> HashMap<&'n str, Vec<u8>> {
+    let mut kept = HashMap::new();
     let mut name = vec![];
     for pair in query.unwrap_or("").split('&') {
         #[cfg(test)]
@@ -562,10 +564,10 @@ fn read_query<'n>(query: Option<&str>, names: &'n QueryNames) -> BTreeMap<&'n st
         let Some(item) = names.get(&name) else {
             continue;
         };
-        // The search of the kept values: about log2(k) + 1 names compared.
+        // The hash of the name for its kept value.
         #[cfg(test)]
-        count_steps((1 + item.len()) * (usize::BITS - kept.len().leading_zeros()) as usize);
-        if let btree_map::Entry::Vacant(slot) = kept.entry(item.as_str()) {
+        count_steps(item.len());
+        if let hash_map::Entry::Vacant(slot) = kept.entry(item.as_str()) {
             let mut value = vec![];
             if decode_into(v.as_bytes(), &mut value).is_some() {
                 slot.insert(value);
