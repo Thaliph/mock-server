@@ -385,10 +385,16 @@ explorer UI (§17.2) shows outbound authorities that look like Services of other
   to Secrets of the namespace of the Gateway (spec §7.10, §12.51).
   - The controller writes the Secret names into the gateway Deployment: one read-only `secret`
     volume per Secret, `optional: true`, keys `tls.crt` and `tls.key` only, mode 0440 with
-    `fsGroup: 65532`. The kubelet reads the Secret. The controller has no Secret RBAC.
-  - The gateway view gives each `HTTPS` listener its Secret names. The gateway reads the files,
-    checks that the key matches the leaf, and reads them again every 10 s. It keeps the last
-    loaded pair when new files do not load. A rotation needs no restart.
+    `fsGroup: 65532` (only with `HTTPS` listeners). The kubelet reads the Secret. The controller
+    has no Secret RBAC.
+  - The gateway view gives each `HTTPS` listener its Secret names. The gateway reads the files
+    of one `..data` version (resolve, read, resolve again, at most 3 tries), checks that the
+    key matches the leaf, and reads them again every 10 s. It keeps the last loaded pair when
+    new files do not load. A rotation needs no restart.
+  - The view changes before the pods roll. A port whose protocol in the view differs from
+    `MIMIC_GATEWAY_HTTPS_PORTS` fails closed: `404` in cleartext, no certificate in TLS.
+  - At most 4 handshakes do their cryptographic work at one time. A handshake gives its turn
+    back when it waits for the client. So a handshake flood cannot stop the probes.
   - `rustls` (already in the sidecar, `ring` provider) terminates TLS: TLS 1.2 and 1.3, AEAD
     with ECDHE, no early data, ALPN `http/1.1`. A certificate resolver gets the SNI from
     `rustls` and selects the listener with the order of `gateway::table`. A request whose host
