@@ -412,6 +412,34 @@ async fn mck_14_a_head_split_after_the_silence_matches_a_passthrough_host() {
     assert_eq!(decision(&rig, "mocked"), 0);
 }
 
+/// A whole head that comes in one write after the silence is answered at once, not after the
+/// stall of `hold_head` (PRX-34 review).
+#[tokio::test]
+async fn mck_14_a_whole_head_in_one_write_is_answered_without_waiting_for_the_stall() {
+    let rig = rig_with(
+        users_set(5),
+        100,
+        1024,
+        None,
+        passthrough_options(Some(Duration::from_secs(10))),
+    )
+    .await;
+    let mut tcp = TcpStream::connect(rig.addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(rig.accepted.load(Ordering::SeqCst), 1);
+    let started = Instant::now();
+    tcp.write_all(REQUEST.as_bytes()).await.unwrap();
+    let answer = read_response(&mut tcp).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(answer.ends_with("\r\n\r\nok"), "{answer}");
+    assert_eq!(*rig.received.lock().unwrap(), REQUEST.as_bytes());
+    assert_eq!(decision(&rig, "passthrough"), 1);
+}
+
 #[tokio::test]
 async fn mck_14_a_head_that_stalls_after_the_silence_falls_back_to_the_mock() {
     let rig = rig_with(
