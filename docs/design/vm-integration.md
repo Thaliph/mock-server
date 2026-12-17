@@ -2,7 +2,7 @@
 
 > Status: **design, 2026-12-17**, issue #586. The observable contract is `docs/SPEC.md` §7.11, the
 > variables of §10.2 to §10.4, the items (#586) of §11.1, the row F-13 of §11.2, and the criteria
-> §12.50 (`VM-01` to `VM-17`). The threats are T-17 to T-20, D-17 and D-18 of
+> §12.50 (`VM-01` to `VM-18`). The threats are T-17 to T-20, D-17 and D-18 of
 > `docs/security/THREAT_MODEL.md`. The spec is the source of truth. If this page and the spec do
 > not agree, the spec is correct.
 
@@ -76,7 +76,7 @@ Mesh traffic management is v2.
 |---|---|---|
 | `mimic-core` `redirect` | `host_rules`: the pure `nft` script. | 1 |
 | `mimic-init` | `MIMIC_REDIRECT_TARGET`, `MIMIC_REDIRECT_ACTION`, `MIMIC_APP_UIDS`, `MIMIC_INBOUND_PORTS`; runs `nft -f -`. | 2 |
-| `mimic-controller` `workloads`, `sidecar_api`, `tls` | `spec.vm` in the cache. The VM authorisation step, with the Secret name from the token payload. Intermediates of 1 h and `root` in the answer of the VM listener. | 3 |
+| `mimic-controller` `workloads`, `sidecar_api`, `tls` | `spec.vm` in the cache. The VM authorisation step, with the Secret name from the token payload (`{"kubernetes.io": {"secret": {"name": …}}}`). Intermediates of 1 h and `root` in the answer of the VM listener. | 3 |
 | `mimic-controller` `main`, `sidecar_api` | The VM listener with its own cap, rate limiter and `TokenReview` limiter; `mimic_vm_api_requests_total`. | 4 |
 | `mimic-core` `mock::applied`, `mimic-controller` `status` | Pulls of instances apart from pulls of pods; `instances`, `otherInstances`; rows V1 and V2. | 5 |
 | `deploy/helm/mimic` | CRD field and status fields, `vm.*` values, Service, NetworkPolicy rule, the `NodePort` check. | 6 |
@@ -158,7 +158,8 @@ Each step is one pull request of less than about 500 changed lines, with its tes
 1. `mimic-core` `redirect::host_rules` (VM-01).
 2. `mimic-init` target `host` and action `remove` (VM-02, VM-03).
 3. Controller: `spec.vm` in the cache, the VM authorisation step, short intermediates and `root`
-   in the answer (VM-04, VM-05).
+   in the answer (VM-04, VM-05). The pull request also adds the kind test of the claim path of a
+   real Secret-bound token (VM-18).
 4. Controller: the VM listener and its budgets (VM-06).
 5. Controller status: pulls of instances, `instances`, `otherInstances`, rows V1 and V2 (VM-16,
    VM-17).
