@@ -256,9 +256,11 @@ pub struct Matches {
     entries: Vec<Option<Interned>>,
     /// The header names of all items, once each, lower-cased.
     names: Vec<String>,
-    /// `(name_key, index in names)` at the slot of the key, the next free one on a collision:
-    /// a power of two of at least twice the names.
-    slots: Vec<Option<(u64, usize)>>,
+    /// The index in `names` of each name. A random hash key: a policy author cannot choose
+    /// names whose hashes collide (#800).
+    ids: HashMap<String, usize>,
+    /// Bit `min(len, 63)` for the length of each name: most lines of another length are not hashed.
+    lengths: u64,
     /// The header items of all matches, once each: `(index in names, value)`.
     items: Vec<(usize, String)>,
     query_names: QueryNames,
@@ -297,20 +299,12 @@ impl Matches {
                 Some(Interned { entry, headers })
             })
             .collect();
-        let mut slots = vec![None; (names.len() * 2).next_power_of_two()];
-        for (id, n) in names.iter().enumerate() {
-            let key = name_key(n);
-            let mut at = slot(key, slots.len());
-            while slots[at].is_some() {
-                at = (at + 1) & (slots.len() - 1);
-            }
-            slots[at] = Some((key, id));
-        }
         Matches {
             query_names: query_names(entries.iter().flatten().map(|m| &m.entry)),
             entries,
+            ids: names.iter().cloned().zip(0..).collect(),
+            lengths: names.iter().fold(0, |b, n| b | 1 << n.len().min(63)),
             names,
-            slots,
             items,
         }
     }
@@ -352,8 +346,25 @@ impl Matches {
     /// For each of `names`, the first of `headers` of that name and whether another follows.
     fn lines(&self, headers: &[(&str, &[u8])]) -> Vec<Option<(usize, bool)>> {
         let mut lines = vec![None; self.names.len()];
+        let mut lower = String::new();
         for (i, (name, _)) in headers.iter().enumerate() {
-            if let Some(id) = self.name_index(name) {
+            #[cfg(test)]
+            count_steps(1);
+            if self.lengths & 1 << name.len().min(63) == 0 {
+                continue;
+            }
+            // The hash of the name.
+            #[cfg(test)]
+            count_steps(name.len());
+            let name = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                lower.clear();
+                lower.push_str(name);
+                lower.make_ascii_lowercase();
+                lower.as_str()
+            } else {
+                name
+            };
+            if let Some(&id) = self.ids.get(name) {
                 match &mut lines[id] {
                     Some((_, more)) => *more = true,
                     none => *none = Some((i, false)),
@@ -362,27 +373,6 @@ impl Matches {
         }
         lines
     }
-
-    /// The index in `names` of `name`, in any case.
-    fn name_index(&self, name: &str) -> Option<usize> {
-        let key = name_key(name);
-        let mut at = slot(key, self.slots.len());
-        // The table is never full: a free slot ends the probe.
-        while let Some((k, id)) = *self.slots.get(at)? {
-            #[cfg(test)]
-            count_steps(1 + if k == key { name.len() } else { 0 });
-            if k == key && self.names[id].eq_ignore_ascii_case(name) {
-                return Some(id);
-            }
-            at = (at + 1) & (self.slots.len() - 1);
-        }
-        None
-    }
-}
-
-/// The slot of `key` in a table of `len` slots, a power of two.
-fn slot(key: u64, len: usize) -> usize {
-    ((key ^ key >> 32).wrapping_mul(0xFF51_AFD7_ED55_8CCD) >> 32) as usize & (len - 1)
 }
 
 /// The index of `item` in `list`, pushed when it is not there.
@@ -391,25 +381,6 @@ fn index_of<T: PartialEq>(list: &mut Vec<T>, item: T) -> usize {
         list.push(item);
         list.len() - 1
     })
-}
-
-/// A key of a header name, one for the names equal in any case: its length and its first and
-/// last 8 bytes (4 when shorter), each byte with bit 5 set (which folds the ASCII letters).
-/// Names of two keys differ; names of one key are compared.
-fn name_key(name: &str) -> u64 {
-    const FOLD: u64 = 0x2020_2020_2020_2020;
-    let name = name.as_bytes();
-    let (head, tail) = if let (Some(h), Some(t)) = (name.first_chunk(), name.last_chunk()) {
-        (u64::from_le_bytes(*h), u64::from_le_bytes(*t))
-    } else if let (Some(h), Some(t)) = (name.first_chunk(), name.last_chunk()) {
-        (
-            u64::from(u32::from_le_bytes(*h)),
-            u64::from(u32::from_le_bytes(*t)),
-        )
-    } else {
-        (name.iter().fold(0, |w, b| w << 8 | u64::from(*b)), 0)
-    };
-    (head | FOLD).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (tail | FOLD) ^ name.len() as u64
 }
 
 impl Entry {
