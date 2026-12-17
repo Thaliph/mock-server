@@ -5066,11 +5066,14 @@ Terms of this section:
 
 - An *external workload* is a workload outside Kubernetes. Its name is the `spec.deployment` of
   its `MimicWorkload`. No Deployment of that name is necessary.
-- An *instance* is one VM of an external workload. `MIMIC_POD_NAME` of its sidecar gives its name.
+- An *instance* is one VM of an external workload. Its name is the name of the Secret to which
+  its VM credential is bound.
 - An *external sidecar* is a `mimic-sidecar` process in the role `external`.
 - The *VM listener* is the second HTTPS listener of the controller. Only external sidecars use it.
-- A *VM credential* is a service account token for the audience `mimic.platform.io` that has no
-  bound-pod claim. The operator makes it with the Kubernetes `TokenRequest` API.
+- A *VM credential* is a service account token for the audience `mimic.platform.io` that is
+  bound to a Secret and has no bound-pod claim. The operator makes it with the Kubernetes
+  `TokenRequest` API: `kubectl create token <sa> --audience mimic.platform.io
+  --bound-object-kind Secret --bound-object-name <instance>`. Each instance has its own Secret.
 
 **Representation.**
 
@@ -5080,8 +5083,28 @@ Terms of this section:
 - `spec.vm` can change. When a user removes it, the next request of a VM credential for that
   workload gets `403`.
 - The store keys, the status, the read API and the UI of an external workload are those of a
-  deployment (§7.3 to §7.6). `status.discovery.pods` and `status.mode.pods` count instances.
-  `status.mode.readyReplicas` is 0, because no Deployment exists (§7.4).
+  deployment (§7.3 to §7.6). `status.discovery.pods` counts the pods and the instances that
+  pushed.
+- The controller keeps the pulls of instances apart from the pulls of pods. `status.mode.pods`
+  and `status.mode.otherPods` count pods only. Two more fields count instances, with the same
+  window and the same rules (§7.4):
+  - `status.mode.instances`: the instances whose last answer carried the effective mode;
+  - `status.mode.otherInstances`: the instances whose last answer carried another mode.
+- These two fields exist only when a `MimicWorkload` of the workload has `spec.vm`. The CRD
+  status schema holds them.
+- `status.mode.readyReplicas` is 0 when no Deployment of that name exists (§7.4).
+- **`ModeApplied` of an external workload.** If a `MimicWorkload` of the workload has `spec.vm`,
+  the rows of §7.4 "Mode applied" use the counts of pods only. Two rows come before row 4 of §7.4:
+
+  | Row | When | `status` | `reason` | `message` |
+  |---|---|---|---|---|
+  | V1 | `otherInstances` is more than 0. | `False` | `InstancesNotFollowing` | `Some instances pulled a mode that is not the effective mode.` |
+  | V2 | `instances` is 0. | `False` | `NoInstancePulls` | `No instance pulled the mode.` |
+
+  Rows 1 to 3 of §7.4 come first, so instances cannot hide pods without a sidecar. Without
+  `spec.vm`, the rows of §7.4 do not change. The pure function `mimic_core::mock::mode_applied`
+  gets `instances`, `otherInstances` and a flag for `spec.vm` as inputs.
+- `mimic_status_pods_without_sidecar` (§9) uses the counts of pods only.
 - If a Deployment has the same name in the namespace, its pods and the instances are one
   workload. They share the data, the effective mode and the mock.
 - The webhook does not read `spec.vm`. Injection does not change.
@@ -5108,22 +5131,29 @@ Terms of this section:
   1. The admission of §7.2: connection cap, then rate limit (`429`).
   2. The token must be valid for the audience `mimic.platform.io`. Else the answer is `401`.
   3. If the review has a bound-pod claim, the answer is `403`.
-  4. The header `Mimic-Instance` must hold a DNS-1123 label. Else the answer is `400`
-     `invalid` with the `reason` `instance`.
+  4. The token must be bound to a Secret. Else the answer is `403`. The controller reads the
+     name of the Secret from the claim `kubernetes.io.secret.name` of the token, after the
+     review accepted the token. This name is the instance.
   5. The `MimicWorkload` cache must hold a matching object. Else the answer is `403`. The object
      is in the namespace of the token. Its `spec.deployment` is the workload of the request.
      Its `spec.vm.serviceAccountName` is the service account of the token.
   6. Else the route answers as in §7.2. The instance takes the place of the pod name.
-- Step 5 runs for each request. The cache of successful reviews (60 s) applies to step 2 only.
+- The pod-name check of §7.2 (TLS-06) does not apply on the VM listener. Step 5 replaces it.
+- The token is a JWT. At step 4, the controller decodes only its payload, with a limit of 8 KiB.
+  A payload that it cannot decode gives `403`.
+- Step 5 runs for each request. The cache of successful reviews (60 s) applies to steps 2 to 4.
 - For `POST /v1/tls/intermediate`, the workload is in the body. So step 5 runs after the
   controller reads the body, as in §7.2. For the two other routes, it runs before.
+- **Short intermediates.** An intermediate that the VM listener issues is valid from 1 h before
+  its issuance to 1 h after it (TLS-07 gives 25 h to pods). Thus an intermediate of a revoked
+  VM credential stays valid for at most 1 h after its issuance.
 - On the VM listener, the answer of `POST /v1/tls/intermediate` also has the key `root`. Its value
   is the PEM of the root certificate of the workload. It is the `MIMIC_TLS_CA` that the webhook
   gives to a pod of a deployment of that name.
 - The in-cluster listener does not change. A VM credential gets `403` there, because it has no
   bound-pod claim. Its intermediate answer has no `root`.
 - Each request of the VM listener writes the log line of §7.2, with `listener: vm`. Its `pod`
-  field holds the instance. The metric is `mimic_vm_api_requests_total{endpoint,result}`, with
+  field holds the instance, when step 4 found it. The metric is `mimic_vm_api_requests_total{endpoint,result}`, with
   the label values of `mimic_sidecar_api_requests_total`.
 
 **Chart values.**
@@ -5139,21 +5169,26 @@ Terms of this section:
   `LoadBalancer` Service also gets `loadBalancerSourceRanges` from `vm.sourceRanges`.
 - With `vm.enabled`, the NetworkPolicy of the controller admits `vm.port` from the `ipBlock`s of
   `vm.sourceRanges` only.
+- A `NodePort` Service applies no source range. So, if `vm.enabled` is `true`,
+  `vm.service.type` is `NodePort` and `networkPolicy.enabled` is `false`, the render fails. The
+  message names `vm.service.type` and `networkPolicy.enabled`.
 - `vm.enabled` changes no RBAC rule. `values-production.yaml` sets `vm.enabled: false`.
 
 **External sidecar.**
 
-- `MIMIC_ROLE=external` needs `MIMIC_WORKLOAD`, `MIMIC_POD_NAMESPACE`, `MIMIC_POD_NAME`,
-  `MIMIC_CONTROLLER_URL` and `MIMIC_CONTROLLER_CA`. `MIMIC_POD_NAME` must be a DNS-1123 label.
-  If one is absent or not valid, the process exits `2`.
+- `MIMIC_ROLE=external` needs `MIMIC_WORKLOAD`, `MIMIC_POD_NAMESPACE`, `MIMIC_CONTROLLER_URL`
+  and `MIMIC_CONTROLLER_CA`. If one is absent or not valid, the process exits `2`.
 - In the role `external`, `MIMIC_MESH=on` exits `2`, and a set `MIMIC_LOAD_ENABLED` exits `2`.
-  The role does not read `MIMIC_POD_IP`, `MIMIC_APP_PROBES` and `MIMIC_TLS_CA`.
+  The role does not read `MIMIC_POD_NAME`, `MIMIC_POD_IP`, `MIMIC_APP_PROBES` and
+  `MIMIC_TLS_CA`. The controller gets the instance name from the VM credential.
 - If `MIMIC_CONTROLLER_SERVER_NAME` is set, the sidecar verifies this name in the certificate of
   the controller, not the host of `MIMIC_CONTROLLER_URL`. Each role reads it. The CA stays
   `MIMIC_CONTROLLER_CA`. A VM uses `<service>.<namespace>.svc` of §7.2.
-- Each request of an external sidecar to the controller has the header
-  `Mimic-Instance: <MIMIC_POD_NAME>`. The sidecar reads the token from `MIMIC_TLS_TOKEN_FILE`
-  for each request, as in §7.2. So the operator can replace the file without a restart.
+- The sidecar reads the token from `MIMIC_TLS_TOKEN_FILE` for each request, as in §7.2. So the
+  operator can replace the file without a restart.
+- In the role `external`, the sidecar renews its intermediate when less than 30 min of its
+  validity remain. If the controller cannot be reached for more than about 30 min, the
+  intermediate expires. The sidecar then intercepts no TLS (`no_ca`, §5) until it gets a new one.
 - The mode, the egress pull, the push and the mock follow §3, §6, §7.7 and §8. The state of
   §8 "Mode state" is in `MIMIC_TRUST_DIR/state`. On a VM this directory survives a reboot.
 - **Root.** The external sidecar gets its root before it is ready:
@@ -5218,6 +5253,9 @@ the VM. These rules are different from the rules of a pod (§4):
   `mimic-sidecar.service`, and the variables of §7.1 that point to `/var/lib/mimic/trust/host/`.
   It uses `Wants=`, not `Requires=`, so that the app starts also when the sidecar fails.
 - The operator writes the VM credential to `/etc/mimic/token`, owner `mimic`, mode `0600`.
+- The operator copies `MIMIC_CONTROLLER_CA` from the `caBundle` of the `MutatingWebhookConfiguration`
+  of the release. This is a certificate, not a key. If the controller makes a new webhook CA
+  (INJ-10), the operator must copy the new CA to each VM.
 - **Upgrade.** The operator replaces the binaries and restarts `mimic-sidecar.service`. The rules
   and the state stay. During the restart, new redirected connections are refused. The fallbacks
   of §7.2 cover a sidecar and a controller of different versions.
@@ -7665,16 +7703,32 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   primary ends after `mirror_timeout` (10 s) on a route without a shorter timeout, the copy frees
   its slot and counts `result="error"` then.
 
-- (#586) **The instance name is a claim of the token holder.** The holder of a VM credential
-  chooses the `Mimic-Instance` of each request. It can add instances to `status.discovery.pods`
-  and `status.mode.pods`. It gets the caps per pod of §7.2 once for each name. The caps per
-  namespace and the bounds of the store still apply. Each instance of a workload has the same
-  rights, as the pods of a deployment have.
+- (#586) **The instance name is the name of the bound Secret.** If the operator binds the
+  tokens of two VMs to one Secret, the controller counts them as one instance. Each instance of a
+  workload has the same rights, as the pods of a deployment have.
 - (#586) **The operator makes, stores and rotates the VM credential.** Its lifetime is the
   duration of its `TokenRequest`, within the maximum of the API server. mimic does not rotate it.
-  To revoke it, delete its bound Secret or its service account, or remove `spec.vm`. After the
-  deletion, the token stays valid for at most 60 s in the review cache (§7.2). The removal of
-  `spec.vm` applies at the next request.
+  The VM listener refuses a token that is not bound to a Secret. To revoke a credential, delete
+  its bound Secret or its service account, or remove `spec.vm`.
+- (#586) **A revoked VM credential keeps its last intermediate for at most 1 h.** After the
+  deletion of the Secret, the token stays valid for at most 60 s in the review cache (§7.2). The
+  removal of `spec.vm` applies at the next request. An intermediate that the holder got before
+  stays valid until its `notAfter`, at most 1 h after its issuance. With it, the holder can
+  impersonate any HTTPS host to these apps:
+  - each instance of the workload;
+  - each pod of a Deployment of the same name in the namespace, because it trusts the same root.
+
+  A root of a workload changes only with the seed (§5, F-08).
+- (#586) **On a virtual machine, a controller outage of more than about 30 min stops TLS
+  interception.** The short intermediate then expires. Outbound TLS is `live` in `none` and
+  `discovery`, and closed in `mock` (§8), until the sidecar gets a new intermediate.
+- (#586) **A new webhook CA stops each virtual machine.** The VM holds a copy of
+  `MIMIC_CONTROLLER_CA`. If the controller makes a new CA (INJ-10), the VM fails TLS to the
+  controller until the operator copies the new CA. The VM keeps its mode and snapshot (F-13).
+- (#586) **A NodePort VM listener relies on the NetworkPolicy.** A `NodePort` Service applies
+  no source range, so only the NetworkPolicy of the controller enforces `vm.sourceRanges`. The
+  render refuses it without `networkPolicy.enabled`, but a CNI that does not enforce
+  NetworkPolicy leaves the listener open to each peer that reaches a node.
 - (#586) **On a virtual machine, each local process is a loopback peer.** It can read
   `/discovery` and `/egress` on the admin port (redacted data, §6). It can connect to the
   listeners of the external sidecar. A root user of the VM can read the VM credential and the
@@ -7734,7 +7788,7 @@ label `enabled`. Commands and names assume the release `mimic` in the namespace 
 | F-10 | The API server is unavailable or slow. | The controller: its watches and its `TokenReview` calls fail. | No pod is created, with or without mimic. The traffic of running pods does not change. When a `TokenReview` is necessary, the sidecar API answers `503`. A `TokenReview` result stays in the cache for 60 s. The sidecars keep their mode, snapshot and reports. Mode changes and status updates wait. A mesh view that gets stale sends the requests to the ClusterIP (§7.9). | Automatic when the API server answers. | `mimic_sidecar_api_requests_total{result="unavailable"}`. Sidecar WARN `egress pull failed`. `mimic_mesh_view_age_seconds` increases. | none: the recovery is automatic, and the cluster has the same failure without mimic. | CTL-07, CTL-08, MSH-86 | — |
 | F-11 | A NetworkPolicy blocks the egress of injected pods to the sidecar API of the controller, for example a default-deny egress policy in an app namespace. | The sidecar: its pulls, pushes and certificate requests fail. | Discovery data does not reach the store. A sidecar does not get mode changes. A new pod starts in the mode of its admission with an empty snapshot: in `mock`, each HTTP request is a `miss`. Without an intermediate, TLS is not intercepted (`no_ca`). | Allow the egress of the injected pods to the controller Service on the port `controller.sidecarApiPort`. | Sidecar WARN `egress pull failed` and `intermediate request failed`. `mimic_egress_pulls_total{result="error"}`. `status.discovery.pods` of the `MimicWorkload` is 0. The condition `ModeApplied` is `False` with `PodsWithoutSidecar`: pushes also fail, so row 2 of §7.4 "Mode applied" does not apply. | `Troubleshooting.md` "Sidecars log `egress pull failed`". | PUL-14, TLS-05, TLS-15, MWC-02 | — |
 | F-12 | A voluntary disruption of the controller: a node drain, a rollout of the chart, or a deleted controller pod. | The PodDisruptionBudget (`maxUnavailable: 1`). | One replica serves the webhook and the sidecar API. A push to the stopped replica is sent again. Traffic and pod creation do not change. A drain of both nodes at once, or `controller.replicas: 1`, gives F-03. | Automatic. | The status of the PodDisruptionBudget (`disruptionsAllowed`). | `Operations.md` "Scaling the controller". | INJ-23, CTL-21 | — |
-| F-13 | The external sidecar on a virtual machine stops, or cannot reach the VM listener (#586). | systemd: the process exits. Or the sidecar: its pulls and pushes fail. | If the sidecar stops, the rules of the VM stay. Each new redirected connection of the app UIDs is refused, inbound and outbound (fail-closed). If the VM listener cannot be reached, the sidecar keeps its mode and snapshot, as in F-03. | systemd restarts the sidecar (`Restart=always`). The sidecar resumes the mode that it saved. For a crash loop, run `mimic-init` with `MIMIC_REDIRECT_ACTION=remove`. For a listener that cannot be reached, check `vm.sourceRanges`, the Service `<release>-vm-api` and the VM credential. | `systemctl status mimic-sidecar` and the journal. Sidecar WARN `report push failed` and `egress pull failed`. `mimic_vm_api_requests_total`. | none: the wiki page for virtual machines comes with the last step of #586. | VM-12, VM-13, VM-14 | — |
+| F-13 | The external sidecar on a virtual machine stops, or cannot reach the VM listener (#586). A cause is a new webhook CA (INJ-10) that the VM does not hold. | systemd: the process exits. Or the sidecar: its pulls and pushes fail. | If the sidecar stops, the rules of the VM stay. Each new redirected connection of the app UIDs is refused, inbound and outbound (fail-closed). If the VM listener cannot be reached, the sidecar keeps its mode and snapshot, as in F-03. After about 30 min, its short intermediate expires, and it intercepts no TLS (§7.11). | systemd restarts the sidecar (`Restart=always`). The sidecar resumes the mode that it saved. For a crash loop, run `mimic-init` with `MIMIC_REDIRECT_ACTION=remove`. For a listener that cannot be reached, check `vm.sourceRanges`, the Service `<release>-vm-api` and the VM credential. For a new webhook CA, copy the `caBundle` of the `MutatingWebhookConfiguration` to `MIMIC_CONTROLLER_CA` on each VM. | `systemctl status mimic-sidecar` and the journal. Sidecar WARN `report push failed` and `egress pull failed`. `mimic_vm_api_requests_total`. | none: the wiki page for virtual machines comes with the last step of #586. | VM-12, VM-13, VM-14 | — |
 <!-- fmm-table:end -->
 
 The failure modes of the mesh view (stale view, ejection, circuit breaker) are in §7.9 and in
@@ -9830,38 +9884,48 @@ The spec text is §2, §7, §7.11, §10.2, §10.3, §10.4, §11.1 and §11.2 (F-
 `scripts/e2e-vm.sh`. In this suite, a Docker container on the network of the kind cluster plays
 the VM. Test names start with the criterion ID (`vm_01_…`).
 
-**Decisions recorded on #586** (taken with the recommended option while the maintainer is away;
-the maintainer can change them):
+**Decisions recorded on #586.** The maintainer confirmed items 1 and 9 and the product defaults
+(`vm.sourceRanges` required, UID 0 refused, no load tests of a VM) on 2026-12-17. The review of
+#814 added items 10 to 12.
 
 1. Packaging: static binaries and systemd units in a signed release archive. A container on the
    VM is not supported.
 2. Interception: `nft` rules in a table of mimic, for the listed app UIDs and inbound ports only.
 3. Identity: a Kubernetes service account token for the audience `mimic.platform.io`. The
-   operator makes it with `TokenRequest`. A `MimicWorkload` permits its service account.
+   operator makes it with `TokenRequest`, bound to one Secret per instance. A `MimicWorkload`
+   permits its service account.
 4. Exposure: a second controller listener with its own budgets, off by default, and limited to
    `vm.sourceRanges`.
 5. Representation: a `MimicWorkload` with `spec.vm`. No new CRD.
 6. Mesh membership and load tests of a VM are v2.
 7. Upgrades: the operator replaces the binaries. systemd restarts the sidecar.
 8. CI: a container on the kind network plays the VM.
+9. The static binaries use the musl allocator. A benchmark measures it before a faster allocator
+   is added.
+10. The VM listener issues intermediates of 1 h, so a revoked credential keeps a CA for 1 h at
+    most.
+11. The instance name is the name of the bound Secret, not a header that the VM sends.
+12. `ModeApplied` counts instances apart from pods (rows V1 and V2 of §7.11).
 
 | ID | Criterion |
 |---|---|
 | VM-01 | **U** (`mimic-core` `redirect::host_rules`). The function gives the `nft` script of §7.11 "Host redirection". <ul><li>The output is the same bytes for the same input. The UIDs and the ports are in ascending order.</li><li>The script names only the table `inet mimic`. It creates the table, deletes it, and creates it again with its chains, so that one transaction replaces it.</li><li>With the inbound ports 8080 and 9090, the inbound chain redirects TCP to a local address and to these ports to 15006. With no inbound port, the script has no inbound chain.</li><li>The outbound chain returns for the loopback interface, `169.254.0.0/16` and `fe80::/10` before it redirects TCP from the app UIDs to 15001. No rule matches the proxy UID or another UID for a redirect.</li><li>A filter chain rejects UDP to port 443 from the app UIDs only.</li><li>Property (`proptest`): for each valid input, the script has one `redirect` per direction at most, and no table name other than `mimic`.</li></ul> |
 | VM-02 | **I** (`mimic-init` binary). With `MIMIC_REDIRECT_TARGET=host`, each of these exits `2` before it runs `nft`, with a message that names the variable and no value: <ul><li>`MIMIC_APP_UIDS` absent, empty, with more than 16 UIDs, with `0`, or with the value of `MIMIC_PROXY_UID`;</li><li>`MIMIC_PROXY_UID` absent or `0`;</li><li>`MIMIC_INBOUND_PORTS` with more than 256 ports, a port out of 1 to 65535, or one of 15001, 15006 and 15100;</li><li>`MIMIC_REDIRECT_ACTION` not `install` or `remove`, and `MIMIC_REDIRECT_TARGET` not `pod` or `host`.</li></ul> `MIMIC_REDIRECT_ACTION=remove` with the target `pod` exits `2`. Without `MIMIC_REDIRECT_TARGET`, `mimic-init` behaves as in INJ-06, and the tests of INJ-05 and INJ-06 pass unchanged. |
 | VM-03 | **I** (`mimic-init` binary, a fake `nft` on `PATH` that writes its arguments and its standard input to a file). <ul><li>`install` runs `nft -f -` once. Its input is the output of `redirect::host_rules` for the variables. `mimic-init` writes INFO `redirection installed` with `target: host`, `inbound_ports` and `app_uids`, and exits `0`.</li><li>`remove` runs `nft delete table inet mimic`, writes INFO `redirection removed` and exits `0`. If the fake `nft` reports that the table does not exist, the result is the same.</li><li>If `nft` is not on `PATH`, or exits with another error, `mimic-init` writes one ERROR line and exits `1`.</li><li>No line holds a value of the environment other than the ports and the UIDs.</li></ul> |
-| VM-04 | **I** (controller sidecar API router, a fake reviewer, a `MimicWorkload` cache, real Valkey). The cache holds `shop/pay` with `spec.vm.serviceAccountName: vm-pay`. The VM credential is a review of `system:serviceaccount:shop:vm-pay` with no bound-pod claim. Each request goes to the VM listener. <ul><li>With `Mimic-Instance: vm-1`, a push to `pay` answers `200` with `applied: true`. `:pods` of `shop/pay` holds `vm-1`. An egress pull answers `200`.</li><li>A push to `cart` answers `403` before the body is read. The same holds for a credential of the service account `other`.</li><li>After the test removes `spec.vm` from the cache, the next push answers `403`. The review is still in its cache.</li><li>A token whose review has a bound-pod claim answers `403`.</li><li>No `Mimic-Instance`, `VM_1` or a label of 64 characters answers `400` `invalid` with the `reason` `instance`.</li><li>`GET /v1/workloads/pay/mesh`, `GET /v1/gateways/g/view` and the load routes answer `404`. The fake reviewer gets no call for them.</li><li>Each line has `target: sidecar_api`, `listener: vm` and `pod: vm-1` (when the header is valid). `mimic_vm_api_requests_total` counts each request. No line holds the token.</li></ul> |
-| VM-05 | **I** (controller sidecar API router). For the setup of VM-04: <ul><li>On the VM listener, `POST /v1/tls/intermediate` for `pay` answers `200` with `certificate` and `root`. `root` is the PEM that the webhook gives as `MIMIC_TLS_CA` to a pod of the deployment `pay` in `shop`. `certificate` chains to `root`.</li><li>On the in-cluster listener, the VM credential gets `403` on the three routes of §7.11, as before #586.</li><li>On the in-cluster listener, the answer to a pod has no `root` key. The tests of §12.6 and §12.10 pass unchanged.</li></ul> |
+| VM-04 | **I** (controller sidecar API router, a fake reviewer, a `MimicWorkload` cache, real Valkey). The cache holds `shop/pay` with `spec.vm.serviceAccountName: vm-pay`. The VM credential is a JWT-shaped token whose review is `system:serviceaccount:shop:vm-pay` with no bound-pod claim, and whose payload has `kubernetes.io.secret.name: vm-1`. Each request goes to the VM listener. <ul><li>A push to `pay` answers `200` with `applied: true`. `:pods` of `shop/pay` holds `vm-1`. An egress pull answers `200`. The pod-name check of §7.2 does not refuse `vm-1`.</li><li>A push to `cart` answers `403` before the body is read. The same holds for a credential of the service account `other`.</li><li>After the test removes `spec.vm` from the cache, the next push answers `403`. The review is still in its cache.</li><li>A token whose review has a bound-pod claim answers `403`.</li><li>A token whose payload has no `kubernetes.io.secret.name`, a payload that is not base64url JSON, and a payload over 8 KiB each answer `403`.</li><li>`GET /v1/workloads/pay/mesh`, `GET /v1/gateways/g/view` and the load routes answer `404`. The fake reviewer gets no call for them.</li><li>Each line has `target: sidecar_api` and `listener: vm`. An accepted request also has `pod: vm-1`. `mimic_vm_api_requests_total` counts each request. No line holds the token.</li></ul> |
+| VM-05 | **I** (controller sidecar API router, time passed in). For the setup of VM-04: <ul><li>On the VM listener, `POST /v1/tls/intermediate` for `pay` answers `200` with `certificate` and `root`. `root` is the PEM that the webhook gives as `MIMIC_TLS_CA` to a pod of the deployment `pay` in `shop`. `certificate` chains to `root`.</li><li>The intermediate of the VM listener has `notBefore` 1 h before the issuance and `notAfter` 1 h after it. On the in-cluster listener, the intermediate keeps the 25 h of TLS-07.</li><li>On the in-cluster listener, the VM credential gets `403` on the three routes of §7.11, as before #586.</li><li>On the in-cluster listener, the answer to a pod has no `root` key. The tests of §12.6 and §12.10 pass unchanged.</li></ul> |
 | VM-06 | **I** (controller binary). <ul><li>Without `MIMIC_VM_API_ADDR`, the controller binds no VM listener.</li><li>`MIMIC_VM_API_ADDR=nonsense` exits `2` (FND-01).</li><li>With the VM listener, one source sends 300 requests with tokens that do not exist to the VM listener. After that, a pod token on the in-cluster listener from another source still gets a review and its `200`.</li><li>The VM listener answers `503` when its own `TokenReview` budget is spent, and `429` when its own rate limit is spent. The in-cluster counters do not change.</li></ul> |
-| VM-07 | **E** (`helm template`, `scripts/check-chart.sh`). <ul><li>The default render has no Service `<release>-vm-api`, no port `vm-api`, no `MIMIC_VM_API_ADDR`, and the NetworkPolicy of before #586.</li><li>`--set vm.enabled=true` without `vm.sourceRanges` fails, and the message names `vm.sourceRanges`.</li><li>With `vm.enabled=true` and `vm.sourceRanges={10.0.0.0/8}`: the Service `<release>-vm-api` has the type `LoadBalancer`, only the port 8445, `externalTrafficPolicy: Local` and `loadBalancerSourceRanges: [10.0.0.0/8]`. The controller has `MIMIC_VM_API_ADDR=0.0.0.0:8445` and the container port `vm-api`. The NetworkPolicy admits 8445 from the `ipBlock` `10.0.0.0/8` only.</li><li>With `vm.service.type=NodePort`, the Service has no `loadBalancerSourceRanges`.</li><li>The ClusterRole and the Roles are the same with and without `vm.enabled`.</li><li>`values-production.yaml` sets `vm.enabled: false`.</li><li>The `MimicWorkload` CRD accepts `spec.vm.serviceAccountName: vm-pay`. It refuses `spec.vm: {}`, a name with an upper-case letter, and a name of 254 characters (CRD validation, checked against the API server in E).</li></ul> |
-| VM-08 | **I** (sidecar binary, `MIMIC_ROLE=external`). Each of these exits `2` before a listener binds, and the message names the variable: <ul><li>`MIMIC_WORKLOAD`, `MIMIC_POD_NAMESPACE`, `MIMIC_POD_NAME`, `MIMIC_CONTROLLER_URL` or `MIMIC_CONTROLLER_CA` absent;</li><li>`MIMIC_POD_NAME=VM_1`;</li><li>`MIMIC_MESH=on`;</li><li>`MIMIC_LOAD_ENABLED=1`;</li><li>`MIMIC_CONTROLLER_SERVER_NAME` that is not a DNS name.</li></ul> With valid variables and `MIMIC_TLS_CA` set to text that is not PEM, the sidecar starts: the role does not read it. |
-| VM-09 | **I** (sidecar binary in the role `external`, a fake controller on `127.0.0.1` whose certificate has only the SAN `mimic.mimic-system.svc`). <ul><li>With `MIMIC_CONTROLLER_SERVER_NAME=mimic.mimic-system.svc`, the push and the pull succeed. Without it, they fail with a certificate error, and the sidecar writes the WARN of §7.2.</li><li>Each request to the fake controller has `Mimic-Instance` equal to `MIMIC_POD_NAME`, and the `Authorization` of the token file.</li><li>The test writes a new token to the file. The next request carries the new token, with no restart.</li><li>The token file holds a canary. No log line of the sidecar holds the canary.</li><li>In the role `sidecar`, no request has `Mimic-Instance`.</li></ul> |
-| VM-10 | **I** (sidecar binary in the role `external`, a fake controller, a temporary `MIMIC_TRUST_DIR`). <ul><li>Without `state/root.pem`, the fake controller answers the intermediate with a `root`. Before `/readyz` answers `200`, `state/root.pem` holds that root (mode `0644`), and `trust/host/` holds the five files of §7.11 (mode `0644`, directory `0755`). `ca-bundle.pem` ends with the root. An outbound TLS connection to a test upstream is intercepted.</li><li>With `state/root.pem` present and the fake controller down, `/readyz` answers `200` within 2 s, and interception works with the saved root.</li><li>Without `state/root.pem` and with the fake controller down, `/readyz` answers `200` after 10 s and within 12 s. The sidecar writes INFO `root not available`. `trust/host/ca-bundle.pem` holds no root. An outbound TLS connection is passed through with `interception: no_ca`.</li><li>When the fake controller comes back, the sidecar writes `state/root.pem` and INFO `root saved, restart to intercept`. TLS stays passed through until a restart.</li><li>The `state` directory has mode `0700`. The sidecar writes no `bin/` directory.</li></ul> |
+| VM-07 | **E** (`helm template`, `scripts/check-chart.sh`). <ul><li>The default render has no Service `<release>-vm-api`, no port `vm-api`, no `MIMIC_VM_API_ADDR`, and the NetworkPolicy of before #586.</li><li>`--set vm.enabled=true` without `vm.sourceRanges` fails, and the message names `vm.sourceRanges`.</li><li>With `vm.enabled=true` and `vm.sourceRanges={10.0.0.0/8}`: the Service `<release>-vm-api` has the type `LoadBalancer`, only the port 8445, `externalTrafficPolicy: Local` and `loadBalancerSourceRanges: [10.0.0.0/8]`. The controller has `MIMIC_VM_API_ADDR=0.0.0.0:8445` and the container port `vm-api`. The NetworkPolicy admits 8445 from the `ipBlock` `10.0.0.0/8` only.</li><li>With `vm.service.type=NodePort`, the Service has no `loadBalancerSourceRanges`.</li><li>`vm.enabled=true`, `vm.service.type=NodePort` and `networkPolicy.enabled=false` fail. The message names `vm.service.type` and `networkPolicy.enabled`. With `networkPolicy.enabled=true`, the same values render.</li><li>The ClusterRole and the Roles are the same with and without `vm.enabled`.</li><li>`values-production.yaml` sets `vm.enabled: false`.</li><li>The `MimicWorkload` CRD accepts `spec.vm.serviceAccountName: vm-pay`. It refuses `spec.vm: {}`, a name with an upper-case letter, and a name of 254 characters (CRD validation, checked against the API server in E).</li></ul> |
+| VM-08 | **I** (sidecar binary, `MIMIC_ROLE=external`). Each of these exits `2` before a listener binds, and the message names the variable: <ul><li>`MIMIC_WORKLOAD`, `MIMIC_POD_NAMESPACE`, `MIMIC_CONTROLLER_URL` or `MIMIC_CONTROLLER_CA` absent;</li><li>`MIMIC_MESH=on`;</li><li>`MIMIC_LOAD_ENABLED=1`;</li><li>`MIMIC_CONTROLLER_SERVER_NAME` that is not a DNS name.</li></ul> With valid variables, no `MIMIC_POD_NAME`, and `MIMIC_TLS_CA` set to text that is not PEM, the sidecar starts: the role does not read them. |
+| VM-09 | **I** (sidecar binary in the role `external`, a fake controller on `127.0.0.1` whose certificate has only the SAN `mimic.mimic-system.svc`). <ul><li>With `MIMIC_CONTROLLER_SERVER_NAME=mimic.mimic-system.svc`, the push and the pull succeed. Without it, they fail with a certificate error, and the sidecar writes the WARN of §7.2.</li><li>Each request to the fake controller has the `Authorization` of the token file.</li><li>The test writes a new token to the file. The next request carries the new token, with no restart.</li><li>The token file holds a canary. No log line of the sidecar holds the canary.</li></ul> |
+| VM-10 | **I** (sidecar binary in the role `external`, a fake controller, a temporary `MIMIC_TRUST_DIR`). <ul><li>Without `state/root.pem`, the fake controller answers the intermediate with a `root`. Before `/readyz` answers `200`, `state/root.pem` holds that root (mode `0644`), and `trust/host/` holds the five files of §7.11 (mode `0644`, directory `0755`). `ca-bundle.pem` ends with the root. An outbound TLS connection to a test upstream is intercepted.</li><li>With `state/root.pem` present and the fake controller down, `/readyz` answers `200` within 2 s, and interception works with the saved root.</li><li>Without `state/root.pem` and with the fake controller down, `/readyz` answers `200` after 10 s and within 12 s. The sidecar writes INFO `root not available`. `trust/host/ca-bundle.pem` holds no root. An outbound TLS connection is passed through with `interception: no_ca`.</li><li>When the fake controller comes back, the sidecar writes `state/root.pem` and INFO `root saved, restart to intercept`. TLS stays passed through until a restart.</li><li>The `state` directory has mode `0700`. The sidecar writes no `bin/` directory.</li><li>The fake controller issues intermediates valid for 1 h after issuance, on a paused clock. The sidecar asks for a new one when less than 30 min remain, and not before. When the fake controller is down until the intermediate expires, a new outbound TLS connection is passed through with `interception: no_ca`.</li></ul> |
 | VM-11 | **I** (sidecar binary). <ul><li>In the role `external`, with `NOTIFY_SOCKET` set to a datagram socket of the test, the socket gets `READY=1` once, when `/readyz` first answers `200`. At `SIGTERM`, it gets `STOPPING=1`.</li><li>Without `NOTIFY_SOCKET`, the sidecar starts and stops as before.</li><li>In the role `sidecar`, with `NOTIFY_SOCKET` set, the socket gets nothing.</li></ul> |
 | VM-12 | **I** (sidecar binary in the role `external`, a fake controller, a fake upstream). The fake controller answers the pull with `mock` and a snapshot. The sidecar stops with `SIGTERM`. The test stops the fake controller and starts the sidecar again with the same `MIMIC_TRUST_DIR`. <ul><li>The sidecar starts in `mock`, from its saved state (INFO `mode changed` with `source` `state`).</li><li>A request that the saved snapshot holds gets its recorded answer. Another request gets `599`.</li><li>The fake upstream gets no request.</li></ul> |
 | VM-13 | **E** (`scripts/e2e-vm.sh`, the container `vm` with `nft`, a Python app that runs as UID 2000, and the static binaries of the build). The container first has a table `inet filter` with one counter rule. <ul><li>After `install`, `nft list tables` shows `inet filter` and `inet mimic`. The rule of `inet filter` is unchanged. A second `install` gives the same `nft list table inet mimic`.</li><li>A request from UID 2000 to an upstream gets an `outbound` access line of the external sidecar. A request of UID 0 to the same upstream gets no access line.</li><li>A TCP connection of UID 2000 to `169.254.169.254:80` gets no access line.</li><li>A request from outside the container to an inbound port of `MIMIC_INBOUND_PORTS` gets an `inbound` access line. A connection to a port that is not in the list gets no access line.</li><li>After the test stops the sidecar, a connection of UID 2000 to the upstream is refused. After `remove`, it succeeds, and `inet filter` is still there.</li></ul> |
-| VM-14 | **E** (`scripts/e2e-vm.sh`, the chart with `vm.enabled=true`, `vm.service.type=NodePort` and `vm.sourceRanges` set to the subnet of the kind network). The namespace `vm` holds the service account `vm-app`, the Secret `vm-1-token` and a `MimicWorkload` `app` with `spec.mode: discovery` and `spec.vm.serviceAccountName: vm-app`. The script makes the VM credential with `kubectl create token vm-app --audience mimic.platform.io --bound-object-kind Secret --bound-object-name vm-1-token`. The external sidecar uses the node address and `MIMIC_CONTROLLER_SERVER_NAME`. An HTTPS provider in the cluster has a NodePort. <ul><li>Requests to the app, and HTTP and HTTPS calls of the app with secret canaries, give `status.discovery.pods` 1 within 90 s.</li><li>Through a loopback port-forward, the read API lists the inbound template of the app and the authority of the provider for `vm/app`.</li><li>After a switch to `mode: mock`, `status.mode.pods` is 1 within 90 s. A recorded HTTPS call gets its recorded answer. An unrecorded call gets `599`. The provider counts no new request.</li><li>After the script deletes `vm-1-token`, within 180 s the sidecar writes WARN `report push failed` with `status` 401. The app is still in `mock`.</li><li>No secret canary is in a controller log, a sidecar log, or an answer of the read API.</li><li>A pod token sent to the VM listener gets `403`.</li></ul> |
+| VM-14 | **E** (`scripts/e2e-vm.sh`, the chart with `vm.enabled=true`, `vm.service.type=NodePort` and `vm.sourceRanges` set to the subnet of the kind network). The namespace `vm` holds the service account `vm-app`, the Secret `vm-1-token` and a `MimicWorkload` `app` with `spec.mode: discovery` and `spec.vm.serviceAccountName: vm-app`. The script makes the VM credential with `kubectl create token vm-app --audience mimic.platform.io --bound-object-kind Secret --bound-object-name vm-1-token`. The external sidecar uses the node address and `MIMIC_CONTROLLER_SERVER_NAME`. An HTTPS provider in the cluster has a NodePort. <ul><li>Requests to the app, and HTTP and HTTPS calls of the app with secret canaries, give `status.discovery.pods` 1 within 90 s.</li><li>Through a loopback port-forward, the read API lists the inbound template of the app and the authority of the provider for `vm/app`.</li><li>After a switch to `mode: mock`, within 90 s `status.mode.instances` is 1, `status.mode.pods` is 0 and `ModeApplied` is `True`. A recorded HTTPS call gets its recorded answer. An unrecorded call gets `599`. The provider counts no new request.</li><li>The script stops the sidecar and sets `mode: discovery`. After `MIMIC_STATUS_POD_WINDOW` (set to 30 s) and one status interval, `ModeApplied` is `False` with `NoInstancePulls`. The script starts the sidecar again and sets `mode: mock`.</li><li>After the script deletes `vm-1-token`, within 180 s the sidecar writes WARN `report push failed` with `status` 401. The app is still in `mock`.</li><li>No secret canary is in a controller log, a sidecar log, or an answer of the read API.</li><li>A pod token sent to the VM listener gets `403`.</li><li>A token of `vm-app` made with no `--bound-object-kind` gets `403` on the VM listener.</li></ul> |
 | VM-15 | **C** (CI job of the release archive). <ul><li>For `amd64` and `arm64`, the archive holds the files of §7.11. `mimic-sidecar` and `mimic-init` have no `PT_INTERP` and no `DT_NEEDED` entry.</li><li>`systemd-analyze verify` accepts the two units and the drop-in.</li><li>A check script finds in `mimic-sidecar.service` each setting of §7.11, `User=mimic` included, and no `AmbientCapabilities`. It finds `CapabilityBoundingSet=CAP_NET_ADMIN` and no `ExecStop` in `mimic-redirect.service`.</li><li>The release workflow publishes each archive with its SHA-256 and its cosign bundle. `cosign verify-blob` with the identity of the release workflow accepts it. Pull requests build the archive and do not sign it.</li></ul> |
+| VM-16 | **U** (`mimic_core::mock::mode_applied`, time passed in). With the flag for `spec.vm`: <ul><li>`instances` 0, `otherInstances` 0, `readyReplicas` 0 give `False` `NoInstancePulls`, in each mode.</li><li>`otherInstances` 1 gives `False` `InstancesNotFollowing`.</li><li>`instances` 1 and no pod gives `True` `PodsFollowing`.</li><li>`readyReplicas` 2, `pods` 0, `status.discovery.pods` 0 and `instances` 2 give `False` `PodsWithoutSidecar`: instances do not hide pods without a sidecar.</li><li>`pods` 2, `readyReplicas` 2 and `instances` 0 give `False` `NoInstancePulls`.</li><li>Each `message` is the text of its row.</li></ul> Without the flag, each case of MWC-02 gives the same result as before #586, whatever `instances` and `otherInstances` are. |
+| VM-17 | **I** (controller status pass, test Valkey, a fake status sink, a fake reader of `deployments/status`). The workload `shop/pay` has a `MimicWorkload` with `spec.vm`, 2 ready replicas, 2 pods that pull the effective mode, and the instance `vm-1` that pulls it through the VM listener. <ul><li>The pass applies `status.mode` with `pods` 2, `otherPods` 0, `instances` 1, `otherInstances` 0 and `readyReplicas` 2, and `ModeApplied` `True`.</li><li>With 3 ready replicas, `ModeApplied` is `False` `PodsWithoutSidecar`, and `mimic_status_pods_without_sidecar` is 1.</li><li>When `vm-1` last pulled another mode, `otherInstances` is 1 and `ModeApplied` is `False` `InstancesNotFollowing`.</li><li>A `MimicWorkload` without `spec.vm` gets no `instances` and no `otherInstances` field. The tests of MWC-04 and HA-10 pass unchanged.</li></ul> |
 
 ## 13. Test strategy
 
