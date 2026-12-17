@@ -1,0 +1,5 @@
+# gitleaks false positives, approved by the maintainer on 2026-12-17. Format: commit:file:rule:line.
+# Synthetic secret-shaped strings that the Laya guard spike generates as a test dataset (#580).
+f94bb0db501d6041e5b2e8fc3170b474bd6d8926:spike/laya/dataset.py:private-key:81
+# The RFC 6455 sample WebSocket key ("the sample nonce"), sent to an echo server in the old kind e2e.
+eb511203a9ded9ac848a9d09e258822375422af5:scripts/e2e-kind.sh:generic-api-key:400
