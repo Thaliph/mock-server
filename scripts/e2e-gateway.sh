@@ -560,8 +560,9 @@ rolled_8080() {
 log "gw_24: port 8080 rolls the gateway"
 kubectl -n gw-e2e patch gateway web --type=json -p '[{"op": "replace", "path": "/spec/listeners/0/port", "value": 8080}]' >/dev/null
 wait_for 60 rolled_8080 || gw_fail "gw_24: web did not roll to port 8080"
-got=$(gw_http http://web-mimic.gw-e2e:8080/) || gw_fail "gw_24: curl to web-mimic:8080 failed"
-[[ $got == "404 no-route 0" ]] || gw_fail "gw_24: curl to web-mimic:8080 got '$got'"
+# The rollout is done before the Service endpoints drop the old pods (#812): poll the answer, not one curl.
+answers_8080() { [[ $(gw_http http://web-mimic.gw-e2e:8080/) == "404 no-route 0" ]]; }
+wait_for 60 answers_8080 || gw_fail "gw_24: curl to web-mimic:8080 got '$(gw_http http://web-mimic.gw-e2e:8080/ || echo failed)'"
 
 three() {
   kubectl -n gw-e2e get deploy web-mimic -o json | jq -e '.spec.replicas == 3 and .status.availableReplicas == 3' >/dev/null
