@@ -947,9 +947,14 @@ fn gw_80_the_query_name_lookup_does_not_grow_with_the_item_names() {
     let rules: Vec<&[RuleView]> = vec![v.listeners[&80][0].routes[0].rules.as_slice()];
     let table = Table::from_rules(rules);
     let faults = Matches::new(matches.iter().map(Some));
-    for query in ["&".repeat(65_536), "a&".repeat(32_768)] {
+    // `zzzz` has the length of the item names, so the lookup hashes it.
+    for query in [
+        "&".repeat(65_536),
+        "a&".repeat(32_768),
+        "zzzz&".repeat(13_107),
+    ] {
         let (r, q, _) = cost_request(Some(&query), &[]);
-        assert_eq!(q, 65_536);
+        assert!(q >= 65_535);
         let bound = (e + 16) as u64 + 2 * q + 2 * e as u64;
         let units = gateway_units(&v, &r);
         assert!(units <= bound, "gateway: {units} units, bound {bound}");

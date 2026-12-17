@@ -3891,19 +3891,21 @@ no insignificant whitespace):
     The match reads every pair of the split. So a query item holds on the first valid pair of
     its name, at any position in the query (#791, GW-82).
   - **Cost of a selection** (#780). Before the matcher tries a match with a header or query
-    item, it reads the query and the header fields of the request once. It keeps the field
-    lines of each name. For the query, it keeps the decoded value of the first valid pair of
-    each name that a query item of the matcher uses. When the matcher is built, it puts these
-    names in a hash set with a random hash key (#794). The matcher finds the
-    decoded name of each pair in this set. It ignores a pair whose name is not in the set. So
-    the kept query holds at most one value for each name of the set, whatever the query (#791).
-    Each item then compares its value with the kept value of its name. So one selection reads
-    each byte of the query and of the header fields at most once, plus the item values of the
-    matches that it tries. The lookup of one pair hashes its decoded name once and compares it
-    with a name of the set when the hashes agree. Its cost does not change with the number of
-    names in the set (GW-80). The result is the same as the rules above give (GW-81). The gateway (§7.10 "Route selection") uses the same rule. The
-    fault matcher of "Fault injection" uses the same rule for the query; it reads the header
-    fields as FLT-10 says.
+    item, it reads the query and the header fields of the request once. It keeps the field lines
+    of each name. For the query, it keeps the decoded value of the first valid pair of each name
+    that a query item of the matcher uses. When the matcher is built, it puts these names in a
+    hash set with a random hash key (#794). The matcher finds the decoded name of each pair in
+    this set. It ignores a pair whose name is not in the set. So the kept query holds at most
+    one value for each name of the set, whatever the query (#791). Each item then compares its
+    value with the kept value of its name. So one selection reads each byte of the query and of
+    the header fields at most once, plus the item values of the matches that it tries. The
+    lookup of one pair first looks at the length of its decoded name. When no name of the set
+    has this length (the lengths of 63 bytes and more count as one), the matcher ignores the
+    pair. Else the lookup hashes the decoded name once and compares it with a name of the set
+    when the hashes agree. Its cost does not change with the number of names in the set (GW-80).
+    The result is the same as the rules above give (GW-81). The gateway (§7.10 "Route
+    selection") uses the same rule. The fault matcher of "Fault injection" uses the same rule
+    for the query; it reads the header fields as FLT-10 says.
   - **A match holds** when all of its items hold: `path` `Exact` equal to the path; `PathPrefix`
     `/` always, else the prefix with one trailing `/` removed equal to the path or to the start
     of the path followed by `/` (so `/cart` matches `/cart`, `/cart/` and `/cart/1`, not
@@ -9547,8 +9549,8 @@ The **test counter** of GW-75 also counts, from #780:
 - one unit for each byte that the matcher reads from the query or the header fields of
   `RequestParts`;
 - one unit for each byte of a kept request value that an item compares, plus one per item;
-- (#794) for each query pair, one unit for each byte of its decoded name that the lookup in the
-  set of query item names hashes, plus one.
+- (#794) for each query pair, one unit for the length check of the lookup in the set of query
+  item names, plus one unit for each byte of its decoded name that the lookup hashes.
 
 In GW-80, `Q` is the number of bytes of the query and `H` the number of bytes of the header
 fields (names and values). `V` is the sum, over the header and query items of the entries
@@ -9556,7 +9558,7 @@ examined, of the bytes of the item value plus one.
 
 | ID | Criterion |
 |---|---|
-| GW-80 | **U** (`gateway::table` and `mesh::route::table`, the cost of the request side). View Q: one listener without hostname on port 80 holds the routes with the hostname `q.example`. Each route has 16 rules of 64 matches. Each match has no path and the one query item `never` = `1`. The view has as many routes as `GatewayView::from_json` accepts (at most 4 MiB). View H is the same with the one header item `x-never` = `1`. Each view has E entries and R routes. <ul><li>In view Q, `GET` to `q.example` with the query `never=` and 59 994 bytes `x` gets the listener and no entry, in at most E + 16 × R + Q + V units.</li><li>In view Q, `GET` to `q.example` with 15 000 pairs `a=1` joined by `&` gets the listener and no entry, in at most E + 16 × R + Q + V units.</li><li>In view H, `GET` to `q.example` with 2 000 field lines `x-never: 0` gets the listener and no entry, in at most E + 16 × R + H + V units. With 1 field line, the bound is the same.</li><li>(#794) View N: one listener without hostname on port 80 holds one route with the hostname `q.example`, with 16 rules of 64 matches. Match `i` has the one query item `n<i mod 1 000>` = `1`, so the view has N = 1 000 query item names. In view N, `GET` to `q.example` with the query of 65 536 `&` gets the listener and no entry, in at most E + 16 × R + 2 × Q + V units. With the query of 32 768 pairs `a&`, the bound is the same. `Table::from_rules` with `Table::select`, and `Matches::first` over the matches of view N, give `None` for these requests in at most the same number of units.</li><li>`Table::from_rules` of the routes of view Q and of view H, with `Table::select` for the same requests, gives `None` in at most E + Q + H + V units.</li></ul> The matcher of GW-75 gives about E × Q units, so the test fails with it. A binary search over a sorted list of the names gives about Q × log2(N) units in view N, so that test fails with it. |
+| GW-80 | **U** (`gateway::table` and `mesh::route::table`, the cost of the request side). View Q: one listener without hostname on port 80 holds the routes with the hostname `q.example`. Each route has 16 rules of 64 matches. Each match has no path and the one query item `never` = `1`. The view has as many routes as `GatewayView::from_json` accepts (at most 4 MiB). View H is the same with the one header item `x-never` = `1`. Each view has E entries and R routes. <ul><li>In view Q, `GET` to `q.example` with the query `never=` and 59 994 bytes `x` gets the listener and no entry, in at most E + 16 × R + Q + V units.</li><li>In view Q, `GET` to `q.example` with 15 000 pairs `a=1` joined by `&` gets the listener and no entry, in at most E + 16 × R + Q + V units.</li><li>In view H, `GET` to `q.example` with 2 000 field lines `x-never: 0` gets the listener and no entry, in at most E + 16 × R + H + V units. With 1 field line, the bound is the same.</li><li>(#794) View N: one listener without hostname on port 80 holds one route with the hostname `q.example`, with 16 rules of 64 matches. Match `i` has the one query item `n<i mod 1 000>` = `1`, so the view has N = 1 000 query item names. In view N, `GET` to `q.example` with the query of 65 536 `&` gets the listener and no entry, in at most E + 16 × R + 2 × Q + V units. With the query of 32 768 pairs `a&`, and with the query of 13 107 pairs `zzzz&`, the bound is the same. `Table::from_rules` with `Table::select`, and `Matches::first` over the matches of view N, give `None` for these requests in at most the same number of units.</li><li>`Table::from_rules` of the routes of view Q and of view H, with `Table::select` for the same requests, gives `None` in at most E + Q + H + V units.</li></ul> The matcher of GW-75 gives about E × Q units, so the test fails with it. A binary search over a sorted list of the names gives about Q × log2(N) units in view N, so that test fails with it. |
 | GW-81 | **U** (property, `proptest`, at least 1 024 cases, next to `mesh::route::table`). The oracle is the matcher before #780 (`query_equals`, `header_equals` and `decoded_equals`), kept as test code. The routes are up to 8, with up to 3 rules of up to 3 matches. A match has an optional path, an optional method, up to 3 header items and up to 3 query items. The names come from a small set with names equal in any case. The values use `,`, `+`, `%41`, `%4`, `%zz` and the empty value. A request has up to 512 query pairs (#791), with empty pairs, pairs without `=` and repeated names. It has up to 8 field lines with repeated names in any case. <ul><li>`Table::select` gives the same `(route, rule)` as the oracle in the precedence order of §7.9.</li><li>`Matches::first` gives the same index as the oracle.</li></ul> |
 | GW-82 | **U** (`mesh::route::table` and `gateway::table`, every pair is read, #791). Route `q` has the match `PathPrefix /` with the query item `v` = `2`. Route `c` is newer and has the match `PathPrefix /` with no item. <ul><li>128 pairs `a=1`, then `v=2`, selects `q`. 15 000 pairs `a=1`, then `v=2`, selects `q`.</li><li>128 empty pairs (128 `&`), then `v=2`, selects `q`. 128 pairs `%zz=1`, then `v=2`, selects `q`.</li><li>The first valid pair of the name wins: `v=2`, then 500 pairs `a=1`, then `v=3`, selects `q`. `v=%zz`, then 500 pairs `a=1`, then `v=2`, selects `q`. 15 000 pairs `v=3`, then `v=2`, selects `c`.</li><li>With route `q` only, 128 pairs `a=1`, then `v=3`, give no match. `GatewayTable::select` gives the listener and no entry (`404` `no-route` of §7.10).</li><li>The kept query of a matcher whose query item names are `v` and `w` holds at most 2 values: for 15 000 pairs `v=1`, then `w=1`, then 15 000 pairs `a=1`, it holds `v` = `1` and `w` = `1` only.</li><li>A route with the header item `x-v` = `2` holds for a request with 1 999 field lines `a: 1`, then `x-v: 2`.</li><li>`Table::select`, `GatewayTable::select` and `Matches::first` give these results.</li></ul> |
 
