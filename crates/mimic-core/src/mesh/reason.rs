@@ -20,11 +20,12 @@ pub enum Reason {
     InvalidResponse,
     InvalidRequest,
     Unsupported,
+    Misdirected,
 }
 
 impl Reason {
     /// The §9 table in its row order.
-    pub const ALL: [Reason; 13] = [
+    pub const ALL: [Reason; 14] = [
         Reason::Overloaded,
         Reason::QueueTimeout,
         Reason::ConnectFailed,
@@ -38,6 +39,7 @@ impl Reason {
         Reason::InvalidResponse,
         Reason::InvalidRequest,
         Reason::Unsupported,
+        Reason::Misdirected,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -55,6 +57,7 @@ impl Reason {
             Reason::InvalidResponse => "invalid-response",
             Reason::InvalidRequest => "invalid-request",
             Reason::Unsupported => "unsupported",
+            Reason::Misdirected => "misdirected",
         }
     }
 
@@ -74,6 +77,7 @@ impl Reason {
             Reason::InvalidResponse => Some(502),
             Reason::InvalidRequest => Some(400),
             Reason::Unsupported => Some(501),
+            Reason::Misdirected => Some(421),
         }
     }
 

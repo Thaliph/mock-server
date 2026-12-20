@@ -37,7 +37,7 @@ use mimic_sidecar::gateway::config::{GatewayConfig, GatewayController};
 use mimic_sidecar::gateway::follow::GatewayFollower;
 use mimic_sidecar::gateway::serve::Gateway;
 use mimic_sidecar::gateway::tls::{
-    HANDSHAKE_TURNS, TurnMode, in_handshake_turn, run_mutant_handshake_check,
+    HANDSHAKE_TURNS, TurnMode, hrr_trigger_kx_group, in_handshake_turn, run_mutant_handshake_check,
 };
 use rustls::client::Resumption;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -116,39 +116,86 @@ fn wrap_certified_key(
     Arc::new(CertifiedKey::new(ck.cert.clone(), wrapped))
 }
 
-/// Generates a self-signed RSA-2048 certificate and PKCS#8 private key at runtime via `openssl`.
+/// Generates a test CA and a CA-signed RSA-2048 end-entity leaf at runtime via `openssl`.
 fn generate_rsa_2048(dir: &Path, san: &str) -> (String, String, CertificateDer<'static>) {
-    let crt_path = dir.join("rsa.crt");
-    let prv_path = dir.join("rsa.prv");
-    let status = Command::new("openssl")
+    let ca_crt = dir.join("ca.crt");
+    let ca_prv = dir.join("ca.prv");
+    let leaf_csr = dir.join("leaf.csr");
+    let leaf_crt = dir.join("leaf.crt");
+    let leaf_prv = dir.join("leaf.prv");
+    let ext_cfg = dir.join("ext.cnf");
+    fs::write(
+        &ext_cfg,
+        format!("basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:{san}\n"),
+    )
+    .unwrap();
+
+    let s1 = Command::new("openssl")
         .args([
             "req",
             "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-subj",
+            "/CN=gw125-ca",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-days",
+            "1",
+            "-keyout",
+        ])
+        .arg(&ca_prv)
+        .arg("-out")
+        .arg(&ca_crt)
+        .status()
+        .expect("openssl ca failed");
+    assert!(s1.success(), "openssl ca exited non-zero");
+
+    let s2 = Command::new("openssl")
+        .args([
+            "req",
             "-newkey",
             "rsa:2048",
             "-nodes",
             "-subj",
             &format!("/CN={san}"),
-            "-addext",
-            &format!("subjectAltName=DNS:{san}"),
-            "-days",
-            "1",
             "-keyout",
         ])
-        .arg(&prv_path)
+        .arg(&leaf_prv)
         .arg("-out")
-        .arg(&crt_path)
+        .arg(&leaf_csr)
         .status()
-        .expect("openssl req failed");
-    assert!(status.success(), "openssl exited non-zero");
-    let crt_pem = fs::read_to_string(&crt_path).unwrap();
-    let prv_pem = fs::read_to_string(&prv_path).unwrap();
-    let parsed = x509_parser::pem::Pem::iter_from_buffer(crt_pem.as_bytes())
+        .expect("openssl csr failed");
+    assert!(s2.success(), "openssl csr exited non-zero");
+
+    let s3 = Command::new("openssl")
+        .args(["x509", "-req", "-days", "1", "-CAcreateserial", "-in"])
+        .arg(&leaf_csr)
+        .arg("-CA")
+        .arg(&ca_crt)
+        .arg("-CAkey")
+        .arg(&ca_prv)
+        .arg("-extfile")
+        .arg(&ext_cfg)
+        .arg("-out")
+        .arg(&leaf_crt)
+        .status()
+        .expect("openssl sign failed");
+    assert!(s3.success(), "openssl sign exited non-zero");
+
+    let leaf_pem = fs::read_to_string(&leaf_crt).unwrap();
+    let ca_pem = fs::read_to_string(&ca_crt).unwrap();
+    let prv_pem = fs::read_to_string(&leaf_prv).unwrap();
+    let ca_parsed = x509_parser::pem::Pem::iter_from_buffer(ca_pem.as_bytes())
         .next()
         .unwrap()
         .unwrap();
-    let der = CertificateDer::from(parsed.contents);
-    (crt_pem, prv_pem, der)
+    let ca_der = CertificateDer::from(ca_parsed.contents);
+    let chain_pem = format!("{leaf_pem}\n{ca_pem}");
+    (chain_pem, prv_pem, ca_der)
 }
 
 fn load_certified_key(crt_pem: &str, prv_pem: &str) -> Arc<CertifiedKey> {
@@ -182,10 +229,10 @@ fn client_config(ca_der: CertificateDer<'static>, force_hrr: bool) -> Arc<Client
     roots.add(ca_der).unwrap();
     let mut provider = rustls::crypto::ring::default_provider();
     if force_hrr {
-        // Put SECP256R1 before X25519 so client sends SECP256R1 key_share while advertising both;
-        // server prefers X25519 and replies with HelloRetryRequest.
+        // Put an unsupported group before X25519 so client sends no X25519 key_share while
+        // advertising X25519; server replies with HelloRetryRequest for X25519.
         provider.kx_groups = vec![
-            rustls::crypto::ring::kx_group::SECP256R1,
+            hrr_trigger_kx_group(),
             rustls::crypto::ring::kx_group::X25519,
         ];
     }
@@ -222,7 +269,7 @@ async fn gw_125_mutant_checks_catch_no_turns_and_into_connection_only() {
             0,
             "zero unsigned signatures"
         );
-        assert!(peak >= 1 && peak <= HANDSHAKE_TURNS);
+        assert!((1..=HANDSHAKE_TURNS).contains(&peak));
     }
 
     // 2. Mutant 1 (no turns): wrapper MUST catch unsigned signature (> 0).

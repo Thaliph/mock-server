@@ -59,8 +59,10 @@ pub struct Exchange {
     pub status: Option<u16>,
     pub grpc_status: Option<u64>,
     pub upgrade: bool,
-    /// Decrypted by interception.
+    /// Decrypted by interception or gateway TLS termination.
     pub tls: bool,
+    /// Normalised SNI of a gateway HTTPS connection, absent without SNI (`GW-108`).
+    pub sni: Option<String>,
     pub outcome: Outcome,
     /// `None` for an exchange rejected before any request is read.
     pub duration: Option<Duration>,
@@ -151,6 +153,7 @@ pub fn exchange(e: &Exchange) {
         grpc_status = e.grpc_status,
         upgrade = e.upgrade,
         tls = e.tls.then_some(true),
+        sni = e.sni.as_deref(),
         result = e.outcome.as_str(),
         duration_ms = e.duration.map(millis),
         head_ms = e.head.map(millis),
