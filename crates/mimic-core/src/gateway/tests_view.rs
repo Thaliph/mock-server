@@ -746,6 +746,8 @@ fn gw_106_from_json_refuses_invalid_and_mixed_certificates() {
         "../x",
         "a/b",
         "Web-tls",
+        "*.wild",
+        "*",
         "-lead",
         "trail-",
         "a..b",

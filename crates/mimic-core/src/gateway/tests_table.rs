@@ -1159,6 +1159,8 @@ fn gw_107_sni_selection_and_normalization() {
 
     assert_eq!(name_at(Some("api.example.com")), Some("api"));
     assert_eq!(name_at(Some("API.Example.COM.")), Some("api"));
+    // Only one trailing dot is stripped (spec §7.10).
+    assert_eq!(name_at(Some("api.example.com..")), Some("any"));
     assert_eq!(name_at(Some("x.example.com")), Some("wild"));
     assert_eq!(name_at(Some("other.org")), Some("any"));
     assert_eq!(name_at(None), Some("any"));
@@ -1234,6 +1236,39 @@ fn gw_107_tls_host_selection_and_misdirected() {
     // Removed pinned listener in a reloaded view fails closed as Misdirected.
     assert_eq!(
         table.select_tls(443, "removed-listener", &host("y.example.com"), &req("/")),
+        TlsChoice::Misdirected
+    );
+
+    // Cross-view reload index shift: pinned listener name survives listener insertion before it.
+    let v_shifted = view(vec![
+        (
+            443,
+            tls_listener("extra", "extra.example.com", &["extra-tls"], vec![]),
+        ),
+        (
+            443,
+            tls_listener(
+                "wild",
+                "*.example.com",
+                &["wild-tls"],
+                vec![route(
+                    "shop/wild",
+                    &["*.example.com"],
+                    vec![prefixes(&["/"])],
+                )],
+            ),
+        ),
+    ]);
+    let table_shifted = GatewayTable::with_https_ports(&v_shifted, &tls_ports);
+    match table_shifted.select_tls(443, wild_sni, &host("y.example.com"), &req("/")) {
+        TlsChoice::Matched(choice) => {
+            assert_eq!(choice.listener, 1);
+            assert_eq!(v_shifted.listeners[&443][choice.listener].name, "wild");
+        }
+        other => panic!("expected shifted wild index 1, got {other:?}"),
+    }
+    assert_eq!(
+        table_shifted.select_tls(443, wild_sni, &host("extra.example.com"), &req("/")),
         TlsChoice::Misdirected
     );
 
