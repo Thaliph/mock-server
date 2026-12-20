@@ -814,8 +814,10 @@ echo "gw_66: the golden objects are admitted and each #457 case is refused namin
 log "gw_119: the GW-104 and GW-05 deployments are admitted"
 jq --arg ref "$ref" '.metadata.namespace = "gw-e2e" | .spec.template.spec.containers[0].image = $ref' \
   "$golden/deployment_https.json" > "$WORK/deployment_https.json"
-gw_admitted "the GW-104 deployment" "$WORK/deployment_https.json"
-gw_admitted "the GW-05 deployment" "$WORK/deployment.json"
+out=$(kubectl --as="$CTL" apply --server-side --field-manager=mimic-gateway --force-conflicts --dry-run=server \
+  -f "$WORK/deployment_https.json" 2>&1) || gw_fail "gw_119: the GW-104 deployment was refused: $out"
+out=$(kubectl --as="$CTL" apply --server-side --field-manager=mimic-gateway --force-conflicts --dry-run=server \
+  -f "$WORK/deployment.json" 2>&1) || gw_fail "gw_119: the GW-05 deployment was refused: $out"
 
 log "gw_119: each HTTPS policy case is refused, naming its field"
 hvol="volumes must be mimic-token projected serviceAccountToken"
@@ -925,6 +927,7 @@ gw_tls_programmed() {
     && $(gw_listener_cond gw-e2e gateway/web api Programmed) == "True Programmed" ]]
 }
 wait_for 60 gw_tls_programmed || gw_fail "gw_116: HTTPS listeners web and api are not Programmed: True within 60 s"
+kubectl -n gw-e2e rollout status deploy/web-mimic --timeout=60s >/dev/null || gw_fail "gw_116: deploy/web-mimic rollout did not finish"
 kubectl -n gw-e2e get svc web-mimic -o json | jq -e '.spec.ports[] | select(.name == "https-443" and .port == 443)' >/dev/null \
   || gw_fail "gw_116: Service web-mimic lacks port https-443"
 
@@ -949,7 +952,7 @@ for p in $(live_pods gw-e2e mimic.platform.io/gateway=web); do
     and (.spec.containers[0].volumeMounts | any(.name == "mimic-cert-1" and .readOnly == true))
   ' >/dev/null || gw_fail "gw_116: pod $p lacks mimic-cert-0/1 read-only mode 0440 group 65532"
 done
-can_i_expect no "controller cannot get secrets in gw-e2e" get secrets -n gw-e2e
+gw_can no "controller cannot get secrets in gw-e2e" get secrets -n gw-e2e
 echo "gw_116: HTTPS listeners web and api served with SNI, 421 on mismatch, cert volumes 0440/65532, no controller secret RBAC"
 
 # --- GW-117: certificate rotation and missing Secret (#458) ------------------------------------------------------------
@@ -1001,6 +1004,7 @@ late_status_resolved() {
   [[ $(gw_listener_cond gw-e2e gateway/web late ResolvedRefs) == "True ResolvedRefs" ]]
 }
 wait_for 60 late_status_resolved || gw_fail "gw_117: listener late is not ResolvedRefs: True"
+kubectl -n gw-e2e rollout status deploy/web-mimic --timeout=60s >/dev/null || gw_fail "gw_117: deploy/web-mimic rollout did not finish"
 gw_http_ok() {
   local got
   got=$(gw_py 15 req web-mimic.gw-e2e 80 alpha.gw.test / 1) || return 1

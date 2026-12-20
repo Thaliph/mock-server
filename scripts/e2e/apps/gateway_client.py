@@ -475,18 +475,22 @@ def tls_hold_ch(ip, port, n, seconds):
     }
 
 
+def open_one_tls(ip, port, sni, ctx, rcvbuf=0, after_connect=None):
+    raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if rcvbuf:
+        raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+    raw.settimeout(15)
+    raw.connect((ip, port))
+    sock = ctx.wrap_socket(raw, server_hostname=sni)
+    if after_connect is not None:
+        sock.sendall(after_connect)
+    sock.setblocking(False)
+    return sock
+
+
 def open_tls_many(ip, port, sni, ctx, n, rcvbuf=0, after_connect=None):
     def one(_):
-        raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        if rcvbuf:
-            raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
-        raw.settimeout(15)
-        raw.connect((ip, port))
-        sock = ctx.wrap_socket(raw, server_hostname=sni)
-        if after_connect is not None:
-            sock.sendall(after_connect)
-        sock.setblocking(False)
-        return sock
+        return open_one_tls(ip, port, sni, ctx, rcvbuf=rcvbuf, after_connect=after_connect)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
         return list(pool.map(one, range(n)))
@@ -497,6 +501,15 @@ def tls_hold_head(ip, port, sni, ca_file, n, seconds):
     head = held_head()
     start = time.monotonic()
     socks = open_tls_many(ip, port, sni, ctx, n, after_connect=head)
+    reopened = 0
+    for i, sock in enumerate(socks):
+        if closed(sock):
+            sock.close()
+            try:
+                socks[i] = open_one_tls(ip, port, sni, ctx, after_connect=head)
+                reopened += 1
+            except OSError:
+                pass
     open_s = time.monotonic() - start
 
     cap_bytes, cap_closed_s = probe_capped(ip, port)
@@ -504,6 +517,14 @@ def tls_hold_head(ip, port, sni, ca_file, n, seconds):
     readyz_bad = 0
     held_start = time.monotonic()
     while time.monotonic() - held_start < seconds:
+        for i, sock in enumerate(socks):
+            if closed(sock):
+                sock.close()
+                try:
+                    socks[i] = open_one_tls(ip, port, sni, ctx, after_connect=head)
+                    reopened += 1
+                except OSError:
+                    pass
         if not readyz(ip):
             readyz_bad += 1
         time.sleep(0.5)
@@ -517,6 +538,7 @@ def tls_hold_head(ip, port, sni, ca_file, n, seconds):
         "open_s": round(open_s, 2),
         "opened": len(socks),
         "readyz_bad": readyz_bad,
+        "reopened": reopened,
     }
 
 
