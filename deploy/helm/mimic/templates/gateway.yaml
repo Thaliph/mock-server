@@ -270,9 +270,11 @@ spec:
     - expression: '{{ $dc }}!has(variables.container.envFrom) || size(variables.container.envFrom) == 0)'
       message: "gateway deployment: envFrom must be absent"
     - expression: >-
-        {{ $dc }}has(variables.pod.volumes) && size(variables.pod.volumes) == 1
+        {{ $dc }}has(variables.pod.volumes)
+        && size(variables.pod.volumes) >= 1 && size(variables.pod.volumes) <= 17
+        && size(variables.pod.volumes.filter(v, v.name == 'mimic-token')) == 1
         && variables.pod.volumes.all(v,
-        v.all(k, k in ['name', 'projected'])
+        (v.all(k, k in ['name', 'projected'])
         && v.name == 'mimic-token'
         && has(v.projected)
         && v.projected.all(k, k in ['sources', 'defaultMode'])
@@ -284,14 +286,28 @@ spec:
         && has(v.projected.sources[0].serviceAccountToken.audience) && v.projected.sources[0].serviceAccountToken.audience == 'mimic.platform.io'
         && has(v.projected.sources[0].serviceAccountToken.expirationSeconds) && v.projected.sources[0].serviceAccountToken.expirationSeconds == 3600
         && has(v.projected.sources[0].serviceAccountToken.path) && v.projected.sources[0].serviceAccountToken.path == 'token')
-        && has(variables.container.volumeMounts) && size(variables.container.volumeMounts) == 1
+        || (v.all(k, k in ['name', 'secret'])
+        && v.name.matches('^mimic-cert-(0|[1-9]|1[0-5])$')
+        && has(v.secret)
+        && v.secret.all(k, k in ['defaultMode', 'items', 'optional', 'secretName'])
+        && has(v.secret.secretName) && size(v.secret.secretName) > 0
+        && !v.secret.secretName.contains('/') && v.secret.secretName != '.' && v.secret.secretName != '..'
+        && has(v.secret.optional) && v.secret.optional == true
+        && has(v.secret.defaultMode) && v.secret.defaultMode == 288
+        && has(v.secret.items) && size(v.secret.items) == 2
+        && v.secret.items.all(i, i.all(k, k in ['key', 'path']) && i.key == i.path && i.key in ['tls.crt', 'tls.key'])
+        && v.secret.items[0].key != v.secret.items[1].key))
+        && has(variables.container.volumeMounts)
+        && size(variables.container.volumeMounts) == size(variables.pod.volumes)
         && variables.container.volumeMounts.all(m,
         m.all(k, k in ['mountPath', 'name', 'readOnly'])
-        && m.name == 'mimic-token'
-        && m.mountPath == '/var/run/secrets/mimic.platform.io'
-        && has(m.readOnly) && m.readOnly == true)
+        && has(m.readOnly) && m.readOnly == true
+        && ((m.name == 'mimic-token' && m.mountPath == '/var/run/secrets/mimic.platform.io')
+        || (m.name.matches('^mimic-cert-(0|[1-9]|1[0-5])$')
+        && variables.pod.volumes.exists(v, v.name == m.name && has(v.secret) && m.mountPath == '/var/run/mimic/certs/' + v.secret.secretName))))
+        && variables.pod.volumes.all(v, size(variables.container.volumeMounts.filter(m, m.name == v.name)) == 1)
         && (!has(variables.container.volumeDevices) || size(variables.container.volumeDevices) == 0))
-      message: "gateway deployment: volumes must be only mimic-token projected serviceAccountToken, volumeMounts readOnly at /var/run/secrets/mimic.platform.io, and volumeDevices absent"
+      message: "gateway deployment: volumes must be mimic-token projected serviceAccountToken plus 0..16 mimic-cert-* Secrets (optional true, defaultMode 288, tls.crt/tls.key items) mounted readOnly at /var/run/secrets/mimic.platform.io and /var/run/mimic/certs/<secretName>, with volumeDevices absent"
 {{- range $probe := list "readinessProbe" "livenessProbe" "startupProbe" }}
     - expression: >-
         {{ $dc }}!has(variables.container.{{ $probe }}) || (
@@ -358,9 +374,14 @@ spec:
         {{ $dc }}has(variables.psc.sysctls) && variables.psc.sysctls == {{ $sysctls }})
       message: "gateway deployment: the pod securityContext sysctls must be net.ipv4.ip_unprivileged_port_start 0 only"
     - expression: >-
-        {{ $dc }}variables.psc == {'runAsNonRoot': dyn(true), 'runAsUser': dyn(65532), 'runAsGroup': dyn(65532),
+        {{ $dc }}(((!has(variables.pod.volumes) || !variables.pod.volumes.exists(v, v.name != 'mimic-token'))
+        && variables.psc == {'runAsNonRoot': dyn(true), 'runAsUser': dyn(65532), 'runAsGroup': dyn(65532),
         'seccompProfile': dyn({'type': 'RuntimeDefault'}), 'sysctls': dyn({{ $sysctls }})})
-      message: "gateway deployment: the pod securityContext must be exactly runAsNonRoot, runAsUser 65532, runAsGroup 65532, seccompProfile RuntimeDefault and the one sysctl (spec 7.10)"
+        || ((has(variables.pod.volumes) && variables.pod.volumes.exists(v, v.name != 'mimic-token'))
+        && variables.psc == {'runAsNonRoot': dyn(true), 'runAsUser': dyn(65532), 'runAsGroup': dyn(65532),
+        'fsGroup': dyn(65532),
+        'seccompProfile': dyn({'type': 'RuntimeDefault'}), 'sysctls': dyn({{ $sysctls }})})))
+      message: "gateway deployment: the pod securityContext must be exactly runAsNonRoot, runAsUser 65532, runAsGroup 65532, fsGroup 65532 iff mimic-cert-* volumes are present, seccompProfile RuntimeDefault and the one sysctl (spec 7.10)"
     - expression: >-
         {{ $dc }}has(variables.sc.capabilities) && variables.sc.capabilities == {'drop': ['ALL']})
       message: "gateway deployment: capabilities must be exactly drop ALL"
@@ -385,13 +406,16 @@ spec:
         && (!has(variables.container.terminationMessagePolicy) || variables.container.terminationMessagePolicy == 'File'))
       message: "gateway deployment: container keys must be name gateway, image, command, env, ports, volumeMounts, readinessProbe, livenessProbe, resources, securityContext, and imagePullPolicy, terminationMessagePath and terminationMessagePolicy at their defaults"
     - expression: >-
-        {{ $dc }}has(variables.container.env) && size(variables.container.env) == 7
-        && ['MIMIC_CONTROLLER_CA', 'MIMIC_CONTROLLER_URL', 'MIMIC_GATEWAY_NAME', 'MIMIC_GATEWAY_PORTS', 'MIMIC_LOG', 'MIMIC_MAX_CONNECTIONS', 'MIMIC_ROLE'].all(n, variables.container.env.exists(e, e.name == n))
-        && variables.container.env.all(e, e.all(k, k in ['name', 'value']))
+        {{ $dc }}has(variables.container.env)
+        && ['MIMIC_CONTROLLER_CA', 'MIMIC_CONTROLLER_URL', 'MIMIC_GATEWAY_NAME', 'MIMIC_GATEWAY_PORTS', 'MIMIC_LOG', 'MIMIC_MAX_CONNECTIONS', 'MIMIC_ROLE'].all(n, size(variables.container.env.filter(e, e.name == n)) == 1)
+        && size(variables.container.env.filter(e, e.name == 'MIMIC_GATEWAY_HTTPS_PORTS')) <= 1
+        && size(variables.container.env) == 7 + size(variables.container.env.filter(e, e.name == 'MIMIC_GATEWAY_HTTPS_PORTS'))
+        && variables.container.env.all(e, e.all(k, k in ['name', 'value']) && has(e.value))
+        && (!variables.container.env.exists(e, e.name == 'MIMIC_GATEWAY_HTTPS_PORTS') || variables.container.env.exists(e, e.name == 'MIMIC_GATEWAY_HTTPS_PORTS' && size(bytes(e.value)) <= 384))
         && variables.container.env.exists(e, e.name == 'MIMIC_CONTROLLER_URL' && has(e.value) && e.value == '{{ $controllerUrl }}')
         && variables.container.env.exists(e, e.name == 'MIMIC_CONTROLLER_CA' && has(e.value) && e.value.startsWith('-----BEGIN CERTIFICATE-----') && size(bytes(e.value)) <= 16384)
         && variables.container.env.exists(e, e.name == 'MIMIC_GATEWAY_NAME' && has(e.value) && e.value == variables.v))
-      message: "gateway deployment: env names must be exactly MIMIC_CONTROLLER_CA, MIMIC_CONTROLLER_URL, MIMIC_GATEWAY_NAME, MIMIC_GATEWAY_PORTS, MIMIC_LOG, MIMIC_MAX_CONNECTIONS and MIMIC_ROLE, each with a bounded literal value"
+      message: "gateway deployment: env names must be exactly once each for MIMIC_CONTROLLER_CA, MIMIC_CONTROLLER_URL, MIMIC_GATEWAY_NAME, MIMIC_GATEWAY_PORTS, MIMIC_LOG, MIMIC_MAX_CONNECTIONS, MIMIC_ROLE and at most one bounded literal MIMIC_GATEWAY_HTTPS_PORTS"
     - expression: >-
         {{ $dc }}!has(variables.container.ports) || variables.container.ports.all(p, p.all(k, k in ['containerPort', 'name', 'protocol'])
         && (!has(p.protocol) || p.protocol == 'TCP')))
