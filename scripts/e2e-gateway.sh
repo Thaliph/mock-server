@@ -895,7 +895,7 @@ spec:
   parentRefs: [{name: web, sectionName: $listener}]
   hostnames: ["$host"]
   rules:
-    - backendRefs: [{name: alpha, port: 80}]
+    - backendRefs: [{name: alpha, port: 8080}]
 YAML
 }
 
