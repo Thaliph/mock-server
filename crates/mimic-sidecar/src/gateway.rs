@@ -11,6 +11,7 @@ pub(crate) mod idle;
 pub mod route;
 pub mod serve;
 pub mod state;
+pub mod tls;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::ExitCode;

@@ -5878,6 +5878,7 @@ random numbers it hands to the draw.
   | `invalid-response` | 502 | caller's sidecar, a response head `hyper` rejects | no |
   | `invalid-request` | 400 | caller's sidecar, a request head `hyper` rejects (§4.1) | no |
   | `unsupported` | 501 | sidecar, an `Upgrade` or `CONNECT` it cannot relay (§4.1 limit 8) | no |
+  | `misdirected` | 421 | gateway, request host selects a listener other than the SNI listener (§7.10, #458) | no |
 
   **Attempt outcomes** are another enumeration, in snake case like every `result` label: the
   `result` of `mimic_mesh_attempts_total` and the `reason` of `mimic_mesh_retries_total` (`ok`,

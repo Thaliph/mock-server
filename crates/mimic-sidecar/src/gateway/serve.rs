@@ -30,6 +30,7 @@ use tokio::time::Instant;
 use super::config::GatewayConfig;
 use super::idle::{ConnIdle, IdleReg};
 use super::state::GatewayState;
+use super::tls::{HandshakeErr, TlsState};
 use crate::exchange::{self, Ctx};
 use crate::listener::{self, Direction};
 use crate::mesh::{Gate, Progress, Protocol, REFUSAL_LINGER, REFUSED};
@@ -85,6 +86,7 @@ const H2_IDLE_GRACE: Duration = Duration::from_millis(50);
 pub struct Gateway {
     config: GatewayConfig,
     state: GatewayState,
+    tls: TlsState,
     /// Set once the last socket is bound.
     bound: AtomicBool,
     /// Set at [`Gateway::mark_stopping`] or [`Gateway::shutdown`].
@@ -122,6 +124,7 @@ impl Gateway {
             slots: Arc::new(Semaphore::new(config.max_connections)),
             in_flight: Arc::new(Semaphore::new(config.max_connections)),
             state,
+            tls: TlsState::new(),
             config,
             bound: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
@@ -135,6 +138,16 @@ impl Gateway {
 
     pub fn state(&self) -> &GatewayState {
         &self.state
+    }
+
+    #[doc(hidden)]
+    pub fn set_cert_wrapper(&self, wrapper: super::tls::CertWrapper) {
+        self.tls.set_cert_wrapper(wrapper);
+    }
+
+    #[doc(hidden)]
+    pub fn handshake_peak_turns(&self) -> usize {
+        self.tls.peak_turns()
     }
 
     pub(crate) fn in_flight(&self) -> &Arc<Semaphore> {
@@ -387,19 +400,52 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
     let accepted = Instant::now();
     let mut stop = gateway.stop.subscribe();
     let abort = gateway.abort.subscribe();
-    let mut first = Vec::with_capacity(H2_PREFACE.len());
-    let h2 = tokio::select! {
-        detected = tokio::time::timeout_at(accepted + header, detect(&mut tcp, &mut first)) => {
-            match detected {
-                Ok(Some(h2)) => h2,
-                // EOF, an error, or the header deadline.
-                _ => return,
+    let is_https = gateway.config.https_ports.contains(&addr.port());
+    let (stream, h2, tls, sni, sni_listener) = if is_https {
+        match super::tls::accept(
+            &gateway.tls,
+            &gateway.state,
+            addr.port(),
+            tcp,
+            accepted + header,
+            stop.clone(),
+        )
+        .await
+        {
+            Ok(hs) => {
+                gateway.state.tls_handshake("ok");
+                (
+                    Stream::server_tls(hs.stream),
+                    false,
+                    true,
+                    hs.sni,
+                    Some(Arc::<str>::from(hs.listener_name)),
+                )
+            }
+            Err(HandshakeErr::NoCertificate) => {
+                gateway.state.tls_handshake("no_certificate");
+                return;
+            }
+            Err(HandshakeErr::Failed) => {
+                gateway.state.tls_handshake("failed");
+                return;
             }
         }
-        _ = stop.wait_for(|stop| *stop) => return,
+    } else {
+        let mut first = Vec::with_capacity(H2_PREFACE.len());
+        let h2 = tokio::select! {
+            detected = tokio::time::timeout_at(accepted + header, detect(&mut tcp, &mut first)) => {
+                match detected {
+                    Ok(Some(h2)) => h2,
+                    // EOF, an error, or the header deadline.
+                    _ => return,
+                }
+            }
+            _ = stop.wait_for(|stop| *stop) => return,
+        };
+        (Stream::plain_with_prefix(tcp, first), h2, false, None, None)
     };
     let phase = watch::channel(Phase::Head(accepted)).0;
-    let stream = Stream::plain_with_prefix(tcp, first);
     #[cfg(test)]
     gateway
         .sockets
@@ -414,8 +460,8 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
     let ctx = Arc::new(Ctx {
         direction: Direction::Gateway,
         dst: addr,
-        tls: false,
-        sni: None,
+        tls,
+        sni,
         proxy: gateway.state.proxy().clone(),
         aborted: abort.clone(),
         refusals: gateway.state.refusals().clone(),
@@ -430,6 +476,7 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
         let progress = progress.clone();
         let heads_bytes = heads_bytes.clone();
         let conn_idle = conn_idle.clone();
+        let sni_listener = sni_listener.clone();
         service_fn(move |req: Request<Incoming>| {
             let head_ok = match &heads_bytes {
                 Some(counter) => match HeadGuard::try_acquire(counter, req_head_bytes(&req)) {
@@ -455,6 +502,7 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
                 req,
                 protocol,
                 addr,
+                sni_listener.clone(),
                 guard,
                 head_exceeded,
             )

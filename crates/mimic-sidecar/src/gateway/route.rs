@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use hyper::body::{Body, Incoming};
 use hyper::{Request, Response, StatusCode, Version as HyperVersion};
 use mimic_core::gateway::edge::{EdgeRequest, Version, check, strip_request};
+use mimic_core::gateway::table::TlsChoice;
 use mimic_core::mesh::reason::Reason;
 use mimic_core::mesh::route::{Pick, draw};
 use mimic_core::mesh::timeout::Kind;
@@ -34,6 +35,7 @@ pub(crate) async fn handle(
     req: Request<Incoming>,
     protocol: Protocol,
     dst: SocketAddr,
+    sni_listener: Option<Arc<str>>,
     mut guard: PhaseGuard,
     head_exceeded: bool,
 ) -> Result<Response<MeshBody>, BoxError> {
@@ -61,6 +63,7 @@ pub(crate) async fn handle(
         req,
         protocol,
         dst,
+        sni_listener.as_deref(),
         tracker,
         &mut guard,
     ))
@@ -77,6 +80,7 @@ async fn route_inner(
     req: Request<crate::exchange::ReqBody>,
     protocol: Protocol,
     dst: SocketAddr,
+    sni_listener: Option<&str>,
     mut tracker: Tracker,
     guard: &mut PhaseGuard,
 ) -> Result<Response<MeshBody>, BoxError> {
@@ -142,9 +146,31 @@ async fn route_inner(
     let (hit, choice_listener) = {
         let fields = field_list(&head);
         let parts = request_parts(&head, &fields);
-        let Some(choice) = installed.table.select(port, &host, &parts) else {
-            tracker.synthetic(StatusCode::NOT_FOUND.as_u16(), Reason::NoRoute);
-            return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
+        let choice = if let Some(sni_name) = sni_listener {
+            match installed.table.select_tls(port, sni_name, &host, &parts) {
+                TlsChoice::Matched(choice) => choice,
+                TlsChoice::Misdirected => {
+                    tracker.synthetic(
+                        StatusCode::MISDIRECTED_REQUEST.as_u16(),
+                        Reason::Misdirected,
+                    );
+                    return Ok(answer(
+                        StatusCode::MISDIRECTED_REQUEST,
+                        Reason::Misdirected,
+                        true,
+                    ));
+                }
+                TlsChoice::NoRoute => {
+                    tracker.synthetic(StatusCode::NOT_FOUND.as_u16(), Reason::NoRoute);
+                    return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
+                }
+            }
+        } else {
+            let Some(choice) = installed.table.select(port, &host, &parts) else {
+                tracker.synthetic(StatusCode::NOT_FOUND.as_u16(), Reason::NoRoute);
+                return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
+            };
+            choice
         };
         (
             choice

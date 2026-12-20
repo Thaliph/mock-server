@@ -76,7 +76,10 @@ impl Refusals {
         let Some(reason) = reason.filter(|r| {
             matches!(
                 r,
-                Reason::NoRoute | Reason::InvalidRequest | Reason::Unsupported
+                Reason::NoRoute
+                    | Reason::InvalidRequest
+                    | Reason::Unsupported
+                    | Reason::Misdirected
             )
         }) else {
             return true;
@@ -698,6 +701,9 @@ impl Tracker {
             grpc_status: self.grpc_status,
             upgrade: false,
             tls: self.ctx.tls,
+            sni: (self.ctx.direction == Direction::Gateway)
+                .then(|| self.ctx.sni.clone())
+                .flatten(),
             outcome,
             duration: Some(self.started.elapsed()),
             head: self.head,
@@ -847,6 +853,9 @@ pub(crate) fn rejected(ctx: &Ctx) {
         grpc_status: None,
         upgrade: false,
         tls: ctx.tls,
+        sni: (ctx.direction == Direction::Gateway)
+            .then(|| ctx.sni.clone())
+            .flatten(),
         outcome: Outcome::Rejected,
         duration: None,
         head: None,
@@ -909,6 +918,9 @@ pub(crate) fn refused_status(ctx: &Ctx, request: Option<&RequestHead>, status: u
         grpc_status: None,
         upgrade: false,
         tls: ctx.tls,
+        sni: (ctx.direction == Direction::Gateway)
+            .then(|| ctx.sni.clone())
+            .flatten(),
         outcome: Outcome::Unframed,
         duration: None,
         head: None,
@@ -982,6 +994,9 @@ pub(crate) fn admission_refused(
         grpc_status: None,
         upgrade: false,
         tls: ctx.tls,
+        sni: (ctx.direction == Direction::Gateway)
+            .then(|| ctx.sni.clone())
+            .flatten(),
         outcome: Outcome::Ok,
         duration: Some(duration),
         head: Some(duration),
@@ -1343,6 +1358,7 @@ impl Http1Tracker {
             grpc_status: None,
             upgrade: open.tunnel,
             tls: self.ctx.tls,
+            sni: None,
             outcome,
             duration: timed.then(|| open.started.elapsed()),
             head: open.head.filter(|_| timed),

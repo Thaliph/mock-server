@@ -6,12 +6,13 @@
 //! `close_notify` (a peer that just closes its socket) is read as a FIN, like a clean end; a
 //! reset is a socket error and stays one.
 
-use std::io;
+use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
+use rustls::ServerConnection;
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -124,10 +125,180 @@ impl AsyncWrite for Socket {
     }
 }
 
+/// Server-side TLS stream backed directly by [`rustls::ServerConnection`] so the gateway can
+/// finish its 4-turn handshake loop and then hand the connection to `hyper` without extra copying
+/// (`GW-108`, `GW-109`, `GW-125`).
+pub struct ServerTlsStream {
+    socket: Socket,
+    conn: ServerConnection,
+    eof: bool,
+    shutdown_sent: bool,
+}
+
+impl ServerTlsStream {
+    pub fn new(socket: Socket, conn: ServerConnection) -> Self {
+        Self {
+            socket,
+            conn,
+            eof: false,
+            shutdown_sent: false,
+        }
+    }
+
+    pub fn socket(&self) -> Socket {
+        self.socket.clone()
+    }
+
+    fn write_tls_nonblocking(&mut self, cx: &mut Context<'_>) -> io::Result<usize> {
+        self.conn.write_tls(&mut SyncWrite {
+            io: &mut self.socket,
+            cx,
+        })
+    }
+}
+
+struct SyncRead<'a, 'b> {
+    io: &'a mut Socket,
+    cx: &'a mut Context<'b>,
+}
+
+impl Read for SyncRead<'_, '_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut rb = ReadBuf::new(buf);
+        match Pin::new(&mut *self.io).poll_read(self.cx, &mut rb) {
+            Poll::Ready(Ok(())) => Ok(rb.filled().len()),
+            Poll::Ready(Err(e)) => Err(e),
+            Poll::Pending => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+        }
+    }
+}
+
+struct SyncWrite<'a, 'b> {
+    io: &'a mut Socket,
+    cx: &'a mut Context<'b>,
+}
+
+impl Write for SyncWrite<'_, '_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match Pin::new(&mut *self.io).poll_write(self.cx, buf) {
+            Poll::Ready(r) => r,
+            Poll::Pending => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match Pin::new(&mut *self.io).poll_flush(self.cx) {
+            Poll::Ready(r) => r,
+            Poll::Pending => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+        }
+    }
+}
+
+impl AsyncRead for ServerTlsStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        loop {
+            match this.conn.reader().read(buf.initialize_unfilled()) {
+                Ok(0) => return Poll::Ready(Ok(())),
+                Ok(n) => {
+                    buf.advance(n);
+                    return Poll::Ready(Ok(()));
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if this.eof {
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+                // FIN without close_notify: clean end of peer writes.
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Poll::Ready(Ok(())),
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+            if this.conn.wants_write() {
+                let _ = this.write_tls_nonblocking(cx);
+            }
+            match this.conn.read_tls(&mut SyncRead {
+                io: &mut this.socket,
+                cx,
+            }) {
+                Ok(0) => {
+                    this.eof = true;
+                }
+                Ok(_) => {
+                    if let Err(err) = this.conn.process_new_packets() {
+                        let _ = this.write_tls_nonblocking(cx);
+                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, err)));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
+}
+
+impl AsyncWrite for ServerTlsStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let this = &mut *self;
+        loop {
+            let written = this.conn.writer().write(buf)?;
+            if written > 0 {
+                if this.conn.wants_write()
+                    && let Err(e) = this.write_tls_nonblocking(cx)
+                    && e.kind() != io::ErrorKind::WouldBlock
+                {
+                    return Poll::Ready(Err(e));
+                }
+                return Poll::Ready(Ok(written));
+            }
+            // TLS send buffer is at its 16 KiB limit: flush to socket before accepting more.
+            match this.write_tls_nonblocking(cx) {
+                Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        while this.conn.wants_write() {
+            match this.write_tls_nonblocking(cx) {
+                Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+        Pin::new(&mut this.socket).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.shutdown_sent {
+            self.conn.send_close_notify();
+            self.shutdown_sent = true;
+        }
+        ready!(self.as_mut().poll_flush(cx))?;
+        Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
+}
+
 /// One side of a relayed connection.
 pub enum Stream {
     Plain(Socket),
     Tls(Box<TlsStream<Socket>>),
+    ServerTls(Box<ServerTlsStream>),
     /// A stream that reads `prefix` before anything from `inner` (the bytes protocol
     /// detection consumed from a decrypted stream).
     Replay(Prefix, Box<Stream>),
@@ -147,6 +318,10 @@ impl Stream {
         Self::Tls(Box::new(tls))
     }
 
+    pub fn server_tls(tls: ServerTlsStream) -> Self {
+        Self::ServerTls(Box::new(tls))
+    }
+
     /// `self`, reading `prefix` first.
     pub fn with_prefix(self, prefix: Vec<u8>) -> Self {
         Self::Replay(
@@ -163,6 +338,7 @@ impl Stream {
         match self {
             Self::Plain(socket) => socket.clone(),
             Self::Tls(tls) => tls.get_ref().0.clone(),
+            Self::ServerTls(tls) => tls.socket(),
             Self::Replay(_, inner) => inner.socket(),
         }
     }
@@ -181,6 +357,7 @@ impl AsyncRead for Stream {
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Poll::Ready(Ok(())),
                 r => Poll::Ready(r),
             },
+            Self::ServerTls(tls) => Pin::new(&mut **tls).poll_read(cx, buf),
             Self::Replay(prefix, inner) => {
                 if prefix.take(buf) {
                     return Poll::Ready(Ok(()));
@@ -200,6 +377,7 @@ impl AsyncWrite for Stream {
         match &mut *self {
             Self::Plain(socket) => Pin::new(socket).poll_write(cx, buf),
             Self::Tls(tls) => Pin::new(tls).poll_write(cx, buf),
+            Self::ServerTls(tls) => Pin::new(&mut **tls).poll_write(cx, buf),
             Self::Replay(_, inner) => Pin::new(&mut **inner).poll_write(cx, buf),
         }
     }
@@ -208,6 +386,7 @@ impl AsyncWrite for Stream {
         match &mut *self {
             Self::Plain(socket) => Pin::new(socket).poll_flush(cx),
             Self::Tls(tls) => Pin::new(tls).poll_flush(cx),
+            Self::ServerTls(tls) => Pin::new(&mut **tls).poll_flush(cx),
             Self::Replay(_, inner) => Pin::new(&mut **inner).poll_flush(cx),
         }
     }
@@ -217,6 +396,7 @@ impl AsyncWrite for Stream {
         match &mut *self {
             Self::Plain(socket) => Pin::new(socket).poll_shutdown(cx),
             Self::Tls(tls) => Pin::new(tls).poll_shutdown(cx),
+            Self::ServerTls(tls) => Pin::new(&mut **tls).poll_shutdown(cx),
             Self::Replay(_, inner) => Pin::new(&mut **inner).poll_shutdown(cx),
         }
     }
