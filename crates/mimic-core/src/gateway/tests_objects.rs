@@ -304,13 +304,6 @@ fn https_listener(
     l
 }
 
-fn https_settings() -> Settings {
-    Settings {
-        https_enabled: true,
-        ..settings()
-    }
-}
-
 fn https_fixture() -> Gateway {
     let mut g = gw();
     g.listeners = vec![
@@ -333,7 +326,7 @@ fn https_fixture() -> Gateway {
 
 #[test]
 fn gw_104_https_deployment_and_service_are_golden() {
-    let s = https_settings();
+    let s = settings();
     let g = https_fixture();
     let o = build(&g, &s).expect("accepted HTTPS Gateway has objects");
     assert_eq!(
@@ -368,7 +361,7 @@ fn gw_104_https_deployment_and_service_are_golden() {
 
 #[test]
 fn gw_104_http_gateway_has_no_https_additions() {
-    let o = build(&fixture(), &https_settings()).expect("HTTP Gateway accepted");
+    let o = build(&fixture(), &settings()).expect("HTTP Gateway accepted");
     assert_eq!(
         pretty(&o.deployment),
         include_str!("golden/deployment.json")
@@ -387,38 +380,6 @@ fn gw_104_http_gateway_has_no_https_additions() {
 }
 
 #[test]
-fn gw_104_switch_off_refuses_https_and_emits_http_only() {
-    let g = https_fixture();
-    let s = settings();
-    assert!(!s.https_enabled);
-    let acc = gateway(&g, &class(), &s);
-    assert_eq!(acc.listeners[1].accepted.reason, "UnsupportedProtocol");
-    assert_eq!(acc.listeners[2].accepted.reason, "UnsupportedProtocol");
-    assert!(acc.listeners[0].served);
-    assert!(!acc.listeners[1].served && !acc.listeners[2].served);
-
-    let o = objects(&g, &acc, &s, CA_PEM).expect("HTTP listener still accepted");
-    assert_eq!(env(&o, "MIMIC_GATEWAY_PORTS"), json!("80"));
-    assert_eq!(env(&o, "MIMIC_GATEWAY_HTTPS_PORTS"), Value::Null);
-    assert!(
-        o.deployment["spec"]["template"]["spec"]["securityContext"]
-            .get("fsGroup")
-            .is_none()
-    );
-    assert_eq!(
-        o.deployment["spec"]["template"]["spec"]["volumes"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
-        o.service["spec"]["ports"],
-        json!([{"name": "http-80", "port": 80, "protocol": "TCP", "targetPort": 80}])
-    );
-}
-
-#[test]
 fn gw_104_unserved_https_listener_adds_no_port_volume_or_fsgroup() {
     let mut g = gw();
     g.listeners = vec![
@@ -430,7 +391,7 @@ fn gw_104_unserved_https_listener_adds_no_port_volume_or_fsgroup() {
             vec![cert_ref("other-tls", Some("other"))],
         ),
     ];
-    let s = https_settings();
+    let s = settings();
     let acc = gateway(&g, &class(), &s);
     assert!(acc.listeners[1].accepted.ok);
     assert!(!acc.listeners[1].served);

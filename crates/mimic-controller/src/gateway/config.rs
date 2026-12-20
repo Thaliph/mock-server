@@ -79,7 +79,6 @@ pub fn from_env(
             .map_err(|e| ConfigError::invalid(RESOURCES, resources_value, e))?,
         max_connections,
         controller_url: controller_url.to_string(),
-        https_enabled: false,
     }))
 }
 

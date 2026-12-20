@@ -119,6 +119,4 @@ pub struct Settings {
     pub max_connections: u32,
     /// Controller sidecar API base URL (`MIMIC_CONTROLLER_URL`).
     pub controller_url: String,
-    /// Temporary #458 decision 17 switch (off until the gateway terminates TLS).
-    pub https_enabled: bool,
 }
