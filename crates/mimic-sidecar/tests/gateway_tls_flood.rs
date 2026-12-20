@@ -513,20 +513,24 @@ async fn http_probe(addr: SocketAddr, path: &str, host: &str) -> Duration {
     let start = Instant::now();
     let mut tcp = tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(addr))
         .await
-        .expect("probe connect timeout")
-        .expect("probe connect error");
+        .unwrap_or_else(|_| panic!("probe {path} ({addr}) connect timeout"))
+        .unwrap_or_else(|e| panic!("probe {path} ({addr}) connect error: {e}"));
     let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     tokio::time::timeout(Duration::from_secs(1), tcp.write_all(req.as_bytes()))
         .await
-        .expect("probe write timeout")
-        .expect("probe write error");
+        .unwrap_or_else(|_| panic!("probe {path} ({addr}) write timeout"))
+        .unwrap_or_else(|e| panic!("probe {path} ({addr}) write error: {e}"));
     let mut buf = Vec::new();
     tokio::time::timeout(Duration::from_secs(1), tcp.read_to_end(&mut buf))
         .await
-        .expect("probe read timeout")
-        .expect("probe read error");
+        .unwrap_or_else(|_| panic!("probe {path} ({addr}) read timeout"))
+        .unwrap_or_else(|e| panic!("probe {path} ({addr}) read error: {e}"));
     let text = String::from_utf8_lossy(&buf);
-    assert!(text.starts_with("HTTP/1.1 200"), "probe must return 200");
+    assert!(
+        text.starts_with("HTTP/1.1 200"),
+        "probe {path} ({addr}) must return 200 (got {} bytes)",
+        text.len()
+    );
     start.elapsed()
 }
 
@@ -560,14 +564,20 @@ async fn run_flood_phase(
                     continue;
                 };
                 let name = ServerName::try_from("flood.example.com".to_string()).unwrap();
+                // Timeout exceeds server header_timeout (10s) so a client never abandons a
+                // handshake and reconnects while the server still holds the prior slot.
                 if let Ok(Ok(mut tls)) =
-                    tokio::time::timeout(Duration::from_secs(3), connector.connect(name, tcp)).await
+                    tokio::time::timeout(Duration::from_secs(12), connector.connect(name, tcp))
+                        .await
                 {
                     let sec = start.elapsed().as_secs() as usize;
                     if let Some(b) = buckets.get(sec) {
                         b.fetch_add(1, Ordering::Relaxed);
                     }
                     let _ = tls.shutdown().await;
+                    let mut drain = [0u8; 1];
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), tls.read(&mut drain)).await;
                 }
             }
         }));
@@ -591,9 +601,16 @@ async fn run_flood_phase(
     tokio::time::sleep(Duration::from_secs(duration_secs)).await;
     stop.store(true, Ordering::SeqCst);
     probe.await.expect("probe task panicked");
+    // Drain all flood loops concurrently before starting the next phase so prior connections
+    // do not overlap with the next phase's 512 loops against max_connections.
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     for h in handles {
-        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+        let abort_handle = h.abort_handle();
+        if tokio::time::timeout_at(drain_deadline, h).await.is_err() {
+            abort_handle.abort();
+        }
     }
+    tokio::time::sleep(Duration::from_millis(100)).await;
 
     // At least one handshake completed in each full second of the flood.
     for sec in 0..duration_secs as usize {

@@ -251,7 +251,7 @@ pub(crate) async fn accept(
     });
     let Some((listener_name, cert)) = resolved else {
         if let Err((_, alert)) = accepted.into_connection(tls.no_cert.clone()) {
-            flush_alert(&mut io, alert, deadline).await;
+            flush_alert(&mut io, alert, deadline, &mut stop).await;
         }
         return Err(HandshakeErr::NoCertificate);
     };
@@ -278,17 +278,34 @@ pub(crate) async fn accept(
     })
 }
 
+async fn wait_peer_disconnect(tcp: &TcpStream) {
+    let mut peek = [0u8; 1];
+    match tcp.peek(&mut peek).await {
+        Ok(0) | Err(_) => {}
+        // Pipelined bytes (e.g., CCS or early data): do not false-trigger or spin.
+        Ok(_) => std::future::pending::<()>().await,
+    }
+}
+
 async fn acquire_turn(
     turns: &Arc<Semaphore>,
     deadline: Instant,
     stop: &mut watch::Receiver<bool>,
+    watch_disconnect: Option<&TcpStream>,
 ) -> Result<OwnedSemaphorePermit, HandshakeErr> {
     tokio::select! {
+        biased;
+        _ = stop.wait_for(|s| *s) => Err(HandshakeErr::Failed),
+        _ = async {
+            match watch_disconnect {
+                Some(tcp) => wait_peer_disconnect(tcp).await,
+                None => std::future::pending().await,
+            }
+        } => Err(HandshakeErr::Failed),
         res = tokio::time::timeout_at(deadline, turns.clone().acquire_owned()) => match res {
             Ok(Ok(permit)) => Ok(permit),
             _ => Err(HandshakeErr::Failed),
         },
-        _ = stop.wait_for(|s| *s) => Err(HandshakeErr::Failed),
     }
 }
 
@@ -302,9 +319,11 @@ async fn drive_handshake(
     mode: TurnMode,
 ) -> Result<ServerTlsStream, HandshakeErr> {
     // Turn 1: process 1st ClientHello via `Accepted::into_connection`.
+    // A legitimate TLS 1.2/1.3 client has not sent TCP FIN yet, so watch for peer FIN/RST
+    // while queued to avoid holding connection slots or burning signing turns on dead peers.
     let conn_res = match mode {
         TurnMode::All | TurnMode::IntoConnectionOnly => {
-            let permit = acquire_turn(&tls.turns, deadline, stop).await?;
+            let permit = acquire_turn(&tls.turns, deadline, stop, Some(io.tcp())).await?;
             let active = tls.active_turns.clone();
             let peak = tls.peak_turns.clone();
             tokio::task::spawn_blocking(move || {
@@ -327,7 +346,7 @@ async fn drive_handshake(
             conn
         }
         Err((_, alert)) => {
-            flush_alert(&mut io, alert, deadline).await;
+            flush_alert(&mut io, alert, deadline, stop).await;
             return Err(HandshakeErr::Failed);
         }
     };
@@ -343,7 +362,8 @@ async fn drive_handshake(
         }
         let (returned, processed) = match mode {
             TurnMode::All => {
-                let permit = acquire_turn(&tls.turns, deadline, stop).await?;
+                // Keep Turn 2+ free of Ok(0) disconnect abort so pipelined Finished + HTTP + FIN works.
+                let permit = acquire_turn(&tls.turns, deadline, stop, None).await?;
                 let active = tls.active_turns.clone();
                 let peak = tls.peak_turns.clone();
                 tokio::task::spawn_blocking(move || {
@@ -376,12 +396,26 @@ async fn drive_handshake(
     Ok(ServerTlsStream::new(io, conn))
 }
 
-async fn flush_alert(io: &mut Socket, mut alert: AcceptedAlert, deadline: Instant) {
+async fn flush_alert(
+    io: &mut Socket,
+    mut alert: AcceptedAlert,
+    deadline: Instant,
+    stop: &mut watch::Receiver<bool>,
+) {
     let mut buf = Vec::new();
     let _ = alert.write_all(&mut buf);
     if !buf.is_empty() {
-        let _ = tokio::time::timeout_at(deadline, io.write_all(&buf)).await;
-        let _ = tokio::time::timeout_at(deadline, io.flush()).await;
+        tokio::select! {
+            _ = async {
+                if tokio::time::timeout_at(deadline, io.write_all(&buf))
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+                {
+                    let _ = tokio::time::timeout_at(deadline, io.flush()).await;
+                }
+            } => {}
+            _ = stop.wait_for(|s| *s) => {}
+        }
     }
 }
 

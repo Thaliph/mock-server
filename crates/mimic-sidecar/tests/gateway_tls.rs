@@ -1329,3 +1329,306 @@ async fn gw_123_port_protocol_mismatch_fails_closed_and_recovers_on_next_view() 
     gw.shutdown();
     gw.drain(Duration::from_secs(2)).await;
 }
+
+#[derive(Debug)]
+struct GateSigningKey {
+    inner: Arc<dyn rustls::sign::SigningKey>,
+    gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    entered: Arc<AtomicUsize>,
+    total: Arc<AtomicUsize>,
+}
+
+impl rustls::sign::SigningKey for GateSigningKey {
+    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn rustls::sign::Signer>> {
+        let inner = self.inner.choose_scheme(offered)?;
+        Some(Box::new(GateSigner {
+            inner,
+            gate: self.gate.clone(),
+            entered: self.entered.clone(),
+            total: self.total.clone(),
+        }))
+    }
+
+    fn algorithm(&self) -> rustls::SignatureAlgorithm {
+        self.inner.algorithm()
+    }
+}
+
+#[derive(Debug)]
+struct GateSigner {
+    inner: Box<dyn rustls::sign::Signer>,
+    gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    entered: Arc<AtomicUsize>,
+    total: Arc<AtomicUsize>,
+}
+
+impl rustls::sign::Signer for GateSigner {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, TlsError> {
+        self.total.fetch_add(1, Ordering::SeqCst);
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        let (lock, cv) = &*self.gate;
+        let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*open {
+            open = cv.wait(open).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(open);
+        self.inner.sign(message)
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        self.inner.scheme()
+    }
+}
+
+#[tokio::test]
+async fn gw_125_disconnected_client_hello_releases_slot_without_burning_turn() {
+    use mimic_sidecar::gateway::tls::HANDSHAKE_TURNS;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cert_root = dir.path().join("certs");
+    let cert_a = make_bundle("ca-disc", &["a.example.com"]);
+    write_kubelet_cert(&cert_root, "a-tls", &cert_a.leaf_pem, &cert_a.priv_pem);
+
+    let (backend_a, _) = start_backend("from-a").await;
+    let (backend_http, _) = start_backend("from-http").await;
+    let vip_a = vip(41);
+    let vip_http = vip(42);
+    let http_port = free_port();
+    let https_port = free_port();
+
+    let services = BTreeMap::from([
+        ("shop/a".to_string(), svc_view(vec![vip_a], None)),
+        ("shop/http".to_string(), svc_view(vec![vip_http], None)),
+    ]);
+    let view = gw_view(
+        BTreeMap::from([
+            (
+                https_port,
+                vec![ListenerView {
+                    certificates: Some(vec!["a-tls".into()]),
+                    hostname: "a.example.com".into(),
+                    name: "a".into(),
+                    routes: vec![GatewayRouteView {
+                        hostnames: vec!["a.example.com".into()],
+                        name: "shop/ra".into(),
+                        rules: vec![prefix_rule("shop/a")],
+                    }],
+                }],
+            ),
+            (
+                http_port,
+                vec![ListenerView {
+                    certificates: None,
+                    hostname: "plain.test".into(),
+                    name: "plain".into(),
+                    routes: vec![GatewayRouteView {
+                        hostnames: vec!["plain.test".into()],
+                        name: "shop/rh".into(),
+                        rules: vec![prefix_rule("shop/http")],
+                    }],
+                }],
+            ),
+        ]),
+        services,
+    );
+
+    let (api, _api_tx) = mesh_api_live((view.to_json(), "\"1-disc\"".into()), TIMEOUT).await;
+    let auth_file = dir.path().join("auth-cred");
+    fs::write(&auth_file, "gw-test-cred").unwrap();
+
+    let config = GatewayConfig {
+        ports: vec![http_port, https_port],
+        https_ports: BTreeSet::from([https_port]),
+        max_connections: 8,
+        header_timeout: Duration::from_secs(10),
+        cert_dir: cert_root,
+        cert_poll: Duration::from_millis(100),
+        controller: Some(GatewayController {
+            url: format!("https://{}", api.addr),
+            ca: api.ca_pem.clone(),
+            token_file: auth_file,
+            gateway_name: "disconnect-gw".into(),
+        }),
+        redirect: BTreeMap::from([(vip_a, backend_a), (vip_http, backend_http)]),
+        ..GatewayConfig::default()
+    };
+
+    struct OpenGateOnDrop(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for OpenGateOnDrop {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.0;
+            let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *open = true;
+            cv.notify_all();
+        }
+    }
+
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let _gate_guard = OpenGateOnDrop(gate.clone());
+    let entered = Arc::new(AtomicUsize::new(0));
+    let total_signs = Arc::new(AtomicUsize::new(0));
+
+    let gw = Gateway::new(config.clone());
+    {
+        let gate = gate.clone();
+        let entered = entered.clone();
+        let total = total_signs.clone();
+        gw.set_cert_wrapper(Arc::new(move |ck| {
+            Arc::new(rustls::sign::CertifiedKey::new(
+                ck.cert.clone(),
+                Arc::new(GateSigningKey {
+                    inner: ck.key.clone(),
+                    gate: gate.clone(),
+                    entered: entered.clone(),
+                    total: total.clone(),
+                }),
+            ))
+        }));
+    }
+
+    let follower = GatewayFollower::new(&config, gw.state().clone())
+        .unwrap()
+        .unwrap();
+    let bound = gw.bind(false).unwrap();
+    let http_addr = bound.iter().find(|(_, a)| a.port() == http_port).unwrap().1;
+    let https_addr = bound
+        .iter()
+        .find(|(_, a)| a.port() == https_port)
+        .unwrap()
+        .1;
+    gw.spawn(bound);
+
+    let mut metrics = Metrics::new("gateway", "test");
+    gw.state().register(&mut metrics);
+    let metrics = Arc::new(metrics);
+    let router = admin::router(metrics.clone(), gw.readiness());
+
+    tokio::spawn(follower.run(std::future::pending()));
+    tokio::spawn(gw.state().clone().run_age(std::future::pending()));
+    tokio::spawn(gw.state().certs().clone().run(std::future::pending()));
+
+    wait_ready(&router).await;
+    let load_deadline = Instant::now() + TIMEOUT;
+    loop {
+        if counter_for(
+            &metrics.encode(),
+            "mimic_gateway_certificates",
+            &["state=\"loaded\""],
+        ) >= 1.0
+        {
+            break;
+        }
+        assert!(Instant::now() < load_deadline, "a-tls did not load");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let cfg_a = Arc::new(client_config_for_ca(
+        cert_a.ca_der.clone(),
+        &[&rustls::version::TLS13],
+        vec![b"http/1.1".to_vec()],
+    ));
+
+    // Occupy all HANDSHAKE_TURNS (4) inside SigningKey::sign.
+    let mut active_clients = Vec::with_capacity(HANDSHAKE_TURNS);
+    for _ in 0..HANDSHAKE_TURNS {
+        let cfg = cfg_a.clone();
+        active_clients.push(tokio::spawn(async move {
+            tls_get(https_addr, cfg, "a.example.com", "a.example.com").await
+        }));
+    }
+    let fill_deadline = Instant::now() + TIMEOUT;
+    while entered.load(Ordering::SeqCst) < HANDSHAKE_TURNS {
+        assert!(
+            Instant::now() < fill_deadline,
+            "4 turns did not enter SigningKey::sign"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Build a valid TLS 1.3 ClientHello for a.example.com.
+    let mut raw_client = rustls::ClientConnection::new(
+        cfg_a.clone(),
+        ServerName::try_from("a.example.com".to_string()).unwrap(),
+    )
+    .unwrap();
+    let mut client_hello = Vec::new();
+    raw_client.write_tls(&mut client_hello).unwrap();
+
+    // Send 16 ClientHellos followed by immediate FIN (8) or RST (8) while all 4 turns are held.
+    // Without peer-disconnect eviction in acquire_turn, 4 of these exhaust max_connections=8 for 10s.
+    let before_failed = counter_for(
+        &metrics.encode(),
+        "mimic_gateway_tls_handshakes_total",
+        &["result=\"failed\""],
+    );
+    for i in 0..16usize {
+        let mut tcp = TcpStream::connect(https_addr).await.unwrap();
+        tcp.write_all(&client_hello).await.unwrap();
+        if i % 2 == 0 {
+            let _ = tcp.shutdown().await;
+        } else {
+            let _ = socket2::SockRef::from(&tcp).set_linger(Some(Duration::ZERO));
+        }
+        drop(tcp);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Wait briefly (< 2s, far below header_timeout=10s) for all 16 disconnects to be recorded.
+    let fail_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let after = counter_for(
+            &metrics.encode(),
+            "mimic_gateway_tls_handshakes_total",
+            &["result=\"failed\""],
+        );
+        if after >= before_failed + 16.0 {
+            break;
+        }
+        assert!(
+            Instant::now() < fail_deadline,
+            "disconnected ClientHellos did not abort promptly"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Unrelated HTTP listener must still answer 200 promptly (max_connections=8 not exhausted).
+    let mut plain = tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(http_addr))
+        .await
+        .expect("HTTP connect timeout")
+        .expect("HTTP connect error");
+    plain
+        .write_all(b"GET / HTTP/1.1\r\nHost: plain.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut plain_resp = Vec::new();
+    tokio::time::timeout(Duration::from_secs(1), plain.read_to_end(&mut plain_resp))
+        .await
+        .expect("HTTP read timeout")
+        .expect("HTTP read error");
+    let plain_text = String::from_utf8_lossy(&plain_resp);
+    assert!(
+        plain_text.starts_with("HTTP/1.1 200") && plain_text.ends_with("from-http"),
+        "HTTP listener must remain reachable while turns are busy (got {} bytes)",
+        plain_text.len()
+    );
+
+    // Release the 4 held turns and verify ZERO extra signing turns were burned on dead peers.
+    {
+        let (lock, cv) = &*gate;
+        let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *open = true;
+        cv.notify_all();
+    }
+    for h in active_clients {
+        let (resp, _) = h.await.expect("active TLS client failed");
+        assert!(resp.starts_with("HTTP/1.1 200") && resp.ends_with("from-a"));
+    }
+    assert_eq!(
+        total_signs.load(Ordering::SeqCst),
+        HANDSHAKE_TURNS,
+        "disconnected peers must not burn any handshake signing turns"
+    );
+
+    gw.shutdown();
+    gw.drain(Duration::from_secs(2)).await;
+}
