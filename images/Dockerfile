@@ -44,7 +44,7 @@ FROM docker.io/fortio/fortio:1.77.0@sha256:516a4d9369652532ce85c1a7bb7893478fb8d
 
 # KEDA 2.21.1 (#455, spec §10.7 "Autoscaling on the admission contract"): the images of deploy/autoscaling/keda-values.yaml,
 # published 2026-11-15 (inside the 14-day cooldown until 2026-11-30; the PR merges on or after that date).
-FROM ghcr.io/kedacore/keda:2.21.1@sha256:d09d92c0a310e3057a3c54df387b99abf2bf31352218dbe1adcb00e807886488 AS keda
+FROM ghcr.io/kedacore/keda:2.21.2@sha256:23a924c8e5af169e337d6dd2615428b568e7512aeafb09cf292805ddd623a9f0 AS keda
 FROM ghcr.io/kedacore/keda-metrics-apiserver:2.21.1@sha256:747e376b3e80dc4f72bf4f7043f47cc4cdb56f34b1aed9531789f474996e1c84 AS keda-metrics-apiserver
 FROM ghcr.io/kedacore/keda-admission-webhooks:2.21.1@sha256:5f4b0b0f7831b9f53738be85e99449a1747a5effa970305fe602455ab0f4fcd3 AS keda-admission-webhooks
 
