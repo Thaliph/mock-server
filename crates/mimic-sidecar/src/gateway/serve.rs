@@ -137,6 +137,14 @@ impl Gateway {
         &self.state
     }
 
+    #[doc(hidden)]
+    pub fn set_cert_wrapper(&self, _wrapper: super::tls::CertWrapper) {}
+
+    #[doc(hidden)]
+    pub fn handshake_peak_turns(&self) -> usize {
+        0
+    }
+
     pub(crate) fn in_flight(&self) -> &Arc<Semaphore> {
         &self.in_flight
     }

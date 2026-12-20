@@ -135,7 +135,7 @@ impl GatewayState {
         self.0.certs.register(metrics);
     }
 
-    pub(crate) fn certs(&self) -> &CertStore {
+    pub fn certs(&self) -> &CertStore {
         &self.0.certs
     }
 
