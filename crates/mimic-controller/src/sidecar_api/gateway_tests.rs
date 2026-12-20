@@ -69,6 +69,7 @@ fn parent_gw(ns: &str, name: &str, accepted: bool, hostname: Option<&str>) -> Pa
                 hostname: hostname.map(Into::into),
                 namespaces: RouteNamespaces::Same,
                 http_route: true,
+                certificates: vec![],
             }]
         } else {
             vec![]

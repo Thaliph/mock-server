@@ -2,7 +2,7 @@
 //! selection", #457): per port, the listeners in specificity order, and per listener one mesh
 //! [`Table`] with the routes grouped by effective hostname. Built once per view.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::host::{self, Host};
 use super::view::{GatewayView, ListenerView};
@@ -43,6 +43,26 @@ pub struct Choice<'t> {
     pub hit: Option<Hit<'t>>,
 }
 
+/// The HTTPS listener selected by SNI during the TLS handshake (`GW-107`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SniListener<'t> {
+    /// Index in `view.listeners[&port]`.
+    pub listener: usize,
+    /// Stable listener name, pinned for post-handshake `select_tls` across view reloads.
+    pub name: &'t str,
+}
+
+/// Result of routing a request host on a TLS listener (`GW-107`, spec §7.10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsChoice<'t> {
+    /// Host matched the SNI listener (`Choice::hit` is `None` when no route matches).
+    Matched(Choice<'t>),
+    /// Host matched a different listener on the port (`421` `misdirected`).
+    Misdirected,
+    /// No listener on the port matched the host (`404` `no-route`).
+    NoRoute,
+}
+
 /// The winning (hostname, match) entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hit<'t> {
@@ -56,6 +76,11 @@ pub struct Hit<'t> {
 
 impl GatewayTable {
     pub fn new(view: &GatewayView) -> GatewayTable {
+        GatewayTable::with_https_ports(view, &BTreeSet::new())
+    }
+
+    /// Builds selection tables against the configured TLS listener ports (`GW-107`, decision 16).
+    pub fn with_https_ports(view: &GatewayView, _https_ports: &BTreeSet<u16>) -> GatewayTable {
         let mut ports = BTreeMap::new();
         for (&port, raw_listeners) in &view.listeners {
             let mut listeners: Vec<(Listener, &str)> = raw_listeners
@@ -70,6 +95,23 @@ impl GatewayTable {
             ports.insert(port, listeners.into_iter().map(|(l, _)| l).collect());
         }
         GatewayTable { ports }
+    }
+
+    /// Selects the HTTPS listener in `view.listeners[&port]` for `sni` (`GW-107`).
+    pub fn select_sni(&self, _port: u16, _sni: Option<&str>) -> Option<SniListener<'_>> {
+        None
+    }
+
+    /// Selects a route within `sni_listener` (by pinned listener name) for `host` on a TLS port
+    /// (`GW-107`).
+    pub fn select_tls(
+        &self,
+        _port: u16,
+        _sni_listener: &str,
+        _host: &Host,
+        _req: &RequestParts,
+    ) -> TlsChoice<'_> {
+        TlsChoice::NoRoute
     }
 
     /// The listener of `port` that `host` selects and the entry that wins in it. `None`: no

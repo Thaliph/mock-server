@@ -627,6 +627,167 @@ fn gw_45_errors_are_short() {
     assert!(err.len() <= 200, "err len {}", err.len());
 }
 
+const GOLDEN_HTTPS: &str = include_str!("golden/gateway_view_https.json");
+
+fn https_listener(name: &str, port: u16, hostname: Option<&str>, certs: &[&str]) -> ParentListener {
+    let mut l = parent_listener(name, port, hostname);
+    l.certificates = certs.iter().map(|c| (*c).to_string()).collect();
+    l
+}
+
+#[test]
+fn gw_106_https_certificates_golden_and_dedup() {
+    let mut s = snapshot();
+    s.services = vec![http_svc("shop", "store", "10.96.0.7")];
+    s.slices = vec![slice(
+        "shop",
+        "store-x7k2p",
+        "store",
+        1,
+        8080,
+        vec![ep("10.244.1.17", true)],
+    )];
+    s.gateways = vec![parent_gateway(
+        "shop",
+        "web",
+        vec![
+            parent_listener("http", 80, None),
+            https_listener(
+                "api",
+                443,
+                Some("api.example.com"),
+                &["api-tls", "api-tls", "old-tls"],
+            ),
+            https_listener("any", 443, None, &["web-tls"]),
+        ],
+    )];
+    s.routes = vec![gw_route(
+        "shop",
+        "store",
+        1,
+        3,
+        vec![gateway_parent(None, "web", None, None)],
+        &[],
+        vec![backend(None, "store", 80, None)],
+    )];
+    let got = built(&s);
+    assert_eq!(got.json, GOLDEN_HTTPS);
+    assert_eq!(
+        got.view.listeners[&443][0].certificates.as_deref(),
+        Some(&["api-tls".to_string(), "old-tls".to_string()][..])
+    );
+    assert_eq!(
+        got.view.listeners[&443][1].certificates.as_deref(),
+        Some(&["web-tls".to_string()][..])
+    );
+    assert!(got.view.listeners[&80][0].certificates.is_none());
+    let round_trip = GatewayView::from_json(&got.json).expect("valid HTTPS view");
+    assert_eq!(round_trip, got.view);
+    assert_eq!(round_trip.to_json(), got.json);
+    assert_eq!(etag(&round_trip.to_json()), got.etag);
+}
+
+#[test]
+fn gw_106_from_json_refuses_invalid_and_mixed_certificates() {
+    let base: Value = serde_json::from_str(GOLDEN_HTTPS).unwrap();
+    let assert_refused = |v: Value, label: &str| {
+        let err = GatewayView::from_json(&v.to_string()).expect_err(label);
+        assert!(
+            err.contains("certificates"),
+            "{label}: error must name certificates"
+        );
+    };
+
+    // Empty certificates list.
+    let mut v = base.clone();
+    v["listeners"]["443"][0]["certificates"] = json!([]);
+    assert_refused(v, "empty certificates");
+
+    // Boundary 64 accepted vs 65 refused (repeated within the 16-distinct view limit).
+    let mut v64 = base.clone();
+    let list64: Vec<String> = (0..64).map(|i| format!("c{}", i % 16)).collect();
+    v64["listeners"]["443"] = json!([{
+        "certificates": list64,
+        "hostname": "*",
+        "name": "any",
+        "routes": []
+    }]);
+    assert!(
+        GatewayView::from_json(&v64.to_string()).is_ok(),
+        "64 names (<=16 distinct) must be accepted"
+    );
+
+    let mut v65 = v64.clone();
+    let list65: Vec<String> = (0..65).map(|i| format!("c{}", i % 16)).collect();
+    v65["listeners"]["443"][0]["certificates"] = json!(list65);
+    assert_refused(v65, "65 certificate names");
+
+    // DNS-1123 subdomain boundary: 253 accepted vs 254 refused, plus 63 vs 64 label and bad chars.
+    let sub253 = format!("{}a", "a.".repeat(126));
+    assert_eq!(sub253.len(), 253);
+    let sub254 = format!("{}ab", "a.".repeat(126));
+    assert_eq!(sub254.len(), 254);
+    let label63 = "a".repeat(63);
+    let label64 = "a".repeat(64);
+    for ok_name in [sub253.as_str(), label63.as_str(), "a1-b2.c3"] {
+        let mut ok_v = base.clone();
+        ok_v["listeners"]["443"] = json!([{
+            "certificates": [ok_name],
+            "hostname": "*",
+            "name": "any",
+            "routes": []
+        }]);
+        assert!(
+            GatewayView::from_json(&ok_v.to_string()).is_ok(),
+            "valid certificate name boundary must succeed"
+        );
+    }
+    for bad_name in [
+        "../x",
+        "a/b",
+        "Web-tls",
+        "-lead",
+        "trail-",
+        "a..b",
+        "",
+        sub254.as_str(),
+        label64.as_str(),
+    ] {
+        let mut bad_v = base.clone();
+        bad_v["listeners"]["443"][0]["certificates"] = json!([bad_name]);
+        assert_refused(bad_v, "invalid DNS-1123 certificate name");
+    }
+
+    // Distinct view names boundary: 16 distinct accepted vs 17 distinct refused across view.
+    let mut v16 = base.clone();
+    let d15: Vec<String> = (0..15).map(|i| format!("s{i}")).collect();
+    v16["listeners"]["443"][0]["certificates"] = json!(d15);
+    v16["listeners"]["443"][1]["certificates"] = json!(["s15"]);
+    assert!(
+        GatewayView::from_json(&v16.to_string()).is_ok(),
+        "16 distinct names across view must succeed"
+    );
+
+    let mut v17 = v16.clone();
+    v17["listeners"]["443"][1]["certificates"] = json!(["s15", "s16"]);
+    assert_refused(v17, "17 distinct names across view");
+
+    // Mixed port: one listener with certificates and one without (both orders).
+    let mut mix1 = base.clone();
+    mix1["listeners"]["443"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("certificates");
+    assert_refused(mix1, "mixed port: with then without certificates");
+
+    let mut mix2 = base.clone();
+    mix2["listeners"]["443"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("certificates");
+    assert_refused(mix2, "mixed port: without then with certificates");
+}
+
 fn any_gateway_snapshot() -> impl Strategy<Value = Snapshot> {
     let hosts = prop::sample::select(vec![
         "api.example.com",
@@ -674,6 +835,7 @@ fn any_gateway_snapshot() -> impl Strategy<Value = Snapshot> {
                 hostname: hostname.map(Into::into),
                 namespaces: ns,
                 http_route: true,
+                certificates: vec![],
             })
             .collect();
         s.gateways = vec![parent_gateway("shop", "web", ls)];

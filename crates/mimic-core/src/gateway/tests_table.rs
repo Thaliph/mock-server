@@ -1,14 +1,14 @@
 //! GW-43: the listener and route selection of the gateway (spec §7.10 "Listener selection",
 //! "Route selection").
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use proptest::prelude::*;
 
 use super::attach::attach;
-use super::host::{Host, matches, specificity};
-use super::table::GatewayTable;
+use super::host::{self, Host, matches, specificity};
+use super::table::{GatewayTable, TlsChoice};
 use super::testkit::{gateway_parent, parent_gateway, shuffle, table_view};
 use super::view::{GatewayRouteView, GatewayView, ListenerView};
 use crate::mesh::input::*;
@@ -48,6 +48,21 @@ fn route(name: &str, hostnames: &[&str], rules: Vec<RuleView>) -> GatewayRouteVi
 
 fn listener(name: &str, hostname: &str, routes: Vec<GatewayRouteView>) -> ListenerView {
     ListenerView {
+        certificates: None,
+        hostname: hostname.into(),
+        name: name.into(),
+        routes,
+    }
+}
+
+fn tls_listener(
+    name: &str,
+    hostname: &str,
+    certs: &[&str],
+    routes: Vec<GatewayRouteView>,
+) -> ListenerView {
+    ListenerView {
+        certificates: Some(certs.iter().map(|c| (*c).to_string()).collect()),
         hostname: hostname.into(),
         name: name.into(),
         routes,
@@ -438,6 +453,7 @@ fn any_snapshot() -> impl Strategy<Value = Snapshot> {
                 hostname: hostname.map(Into::into),
                 namespaces: RouteNamespaces::Same,
                 http_route: true,
+                certificates: vec![],
             })
             .collect();
         s.gateways = vec![parent_gateway("shop", "web", listeners)];
@@ -1105,4 +1121,237 @@ fn gw_82_headers_have_no_cap() {
     lines.push(("x-v", b"2"));
     let query = pairs("a=1", 500);
     assert_eq!(cap_select(&["h"], &query, &lines), all(Some("h")));
+}
+
+fn https_443_view(include_any: bool) -> GatewayView {
+    let r_api = route("shop/api", &["api.example.com"], vec![prefixes(&["/"])]);
+    let r_wild = route("shop/wild", &["*.example.com"], vec![prefixes(&["/"])]);
+    let r_any = route("shop/any", &["*"], vec![prefixes(&["/"])]);
+    let mut ls = vec![
+        (
+            443,
+            tls_listener("wild", "*.example.com", &["wild-tls"], vec![r_wild]),
+        ),
+        (
+            443,
+            tls_listener("api", "api.example.com", &["api-tls"], vec![r_api]),
+        ),
+    ];
+    if include_any {
+        ls.push((443, tls_listener("any", "*", &["any-tls"], vec![r_any])));
+    }
+    view(ls)
+}
+
+#[test]
+fn gw_107_sni_selection_and_normalization() {
+    let tls_ports = BTreeSet::from([443]);
+
+    // With api, wild, and any listeners on 443.
+    let v_with_any = https_443_view(true);
+    let table = GatewayTable::with_https_ports(&v_with_any, &tls_ports);
+    let name_at = |sni: Option<&str>| {
+        table.select_sni(443, sni).map(|sel| {
+            assert_eq!(sel.name, v_with_any.listeners[&443][sel.listener].name);
+            sel.name
+        })
+    };
+
+    assert_eq!(name_at(Some("api.example.com")), Some("api"));
+    assert_eq!(name_at(Some("API.Example.COM.")), Some("api"));
+    assert_eq!(name_at(Some("x.example.com")), Some("wild"));
+    assert_eq!(name_at(Some("other.org")), Some("any"));
+    assert_eq!(name_at(None), Some("any"));
+    assert_eq!(name_at(Some("")), Some("any"));
+    assert_eq!(name_at(Some("192.0.2.1")), Some("any"));
+    assert_eq!(name_at(Some("2001:db8::1")), Some("any"));
+    assert_eq!(name_at(Some("[2001:db8::1]")), Some("any"));
+
+    // Without any listener on 443.
+    let v_no_any = https_443_view(false);
+    let table_no_any = GatewayTable::with_https_ports(&v_no_any, &tls_ports);
+    assert!(table_no_any.select_sni(443, None).is_none());
+    assert!(table_no_any.select_sni(443, Some("192.0.2.1")).is_none());
+    assert!(table_no_any.select_sni(443, Some("2001:db8::1")).is_none());
+    assert!(table_no_any.select_sni(443, Some("other.org")).is_none());
+}
+
+#[test]
+fn gw_107_tls_host_selection_and_misdirected() {
+    let tls_ports = BTreeSet::from([443]);
+
+    let v = https_443_view(true);
+    let table = GatewayTable::with_https_ports(&v, &tls_ports);
+    let api_sni = table
+        .select_sni(443, Some("api.example.com"))
+        .expect("api")
+        .name;
+    let wild_sni = table
+        .select_sni(443, Some("x.example.com"))
+        .expect("wild")
+        .name;
+    let any_sni = table.select_sni(443, None).expect("any").name;
+
+    // SNI listener wild + Host api.example.com -> misdirected (421).
+    assert_eq!(
+        table.select_tls(443, wild_sni, &host("api.example.com"), &req("/")),
+        TlsChoice::Misdirected
+    );
+    // SNI listener wild + Host y.example.com -> wild and its routes.
+    match table.select_tls(443, wild_sni, &host("y.example.com"), &req("/")) {
+        TlsChoice::Matched(choice) => {
+            assert_eq!(v.listeners[&443][choice.listener].name, "wild");
+            let hit = choice.hit.expect("wild route matches");
+            assert_eq!(
+                v.listeners[&443][choice.listener].routes[hit.route].name,
+                "shop/wild"
+            );
+        }
+        other => panic!("expected Matched for y.example.com on wild, got {other:?}"),
+    }
+    // SNI listener api + request_host("api.example.com:443") -> api and its routes.
+    let h_with_port = host::request_host("api.example.com:443").expect("valid host with port");
+    match table.select_tls(443, api_sni, &h_with_port, &req("/")) {
+        TlsChoice::Matched(choice) => {
+            assert_eq!(v.listeners[&443][choice.listener].name, "api");
+            let hit = choice.hit.expect("api route matches");
+            assert_eq!(
+                v.listeners[&443][choice.listener].routes[hit.route].name,
+                "shop/api"
+            );
+        }
+        other => panic!("expected Matched for api.example.com:443, got {other:?}"),
+    }
+    // SNI listener any + IP literal host -> Matched(any); SNI any + api.example.com -> Misdirected.
+    assert!(matches!(
+        table.select_tls(443, any_sni, &host("192.0.2.1"), &req("/")),
+        TlsChoice::Matched(_)
+    ));
+    assert_eq!(
+        table.select_tls(443, any_sni, &host("api.example.com"), &req("/")),
+        TlsChoice::Misdirected
+    );
+    // Removed pinned listener in a reloaded view fails closed as Misdirected.
+    assert_eq!(
+        table.select_tls(443, "removed-listener", &host("y.example.com"), &req("/")),
+        TlsChoice::Misdirected
+    );
+
+    // Without `any`: `other.org` gives `NoRoute` regardless of SNI listener.
+    let v_no_any = https_443_view(false);
+    let table_no_any = GatewayTable::with_https_ports(&v_no_any, &tls_ports);
+    let api_only = table_no_any
+        .select_sni(443, Some("api.example.com"))
+        .expect("api")
+        .name;
+    let wild_only = table_no_any
+        .select_sni(443, Some("x.example.com"))
+        .expect("wild")
+        .name;
+    assert_eq!(
+        table_no_any.select_tls(443, api_only, &host("other.org"), &req("/")),
+        TlsChoice::NoRoute
+    );
+    assert_eq!(
+        table_no_any.select_tls(443, wild_only, &host("other.org"), &req("/")),
+        TlsChoice::NoRoute
+    );
+}
+
+#[test]
+fn gw_107_port_protocol_fail_closed() {
+    // 1. Config does NOT list 443 as HTTPS, but view has certificates on 443 -> no-route for all HTTP hosts.
+    let mut v_tls = https_443_view(true);
+    v_tls.listeners.insert(
+        80,
+        vec![listener(
+            "http",
+            "api.example.com",
+            vec![route(
+                "shop/http",
+                &["api.example.com"],
+                vec![prefixes(&["/"])],
+            )],
+        )],
+    );
+    let http_only_table = GatewayTable::with_https_ports(&v_tls, &BTreeSet::new());
+    assert!(
+        http_only_table
+            .select(443, &host("api.example.com"), &req("/"))
+            .is_none()
+    );
+    assert!(
+        http_only_table
+            .select(443, &host("other.org"), &req("/"))
+            .is_none()
+    );
+    assert!(
+        http_only_table
+            .select_sni(443, Some("api.example.com"))
+            .is_none()
+    );
+    // Cleartext port 80 still works.
+    assert!(
+        http_only_table
+            .select(80, &host("api.example.com"), &req("/"))
+            .is_some()
+    );
+
+    // 2. Config lists 443 as HTTPS, but view has listeners on 443 WITHOUT certificates -> no SNI listener.
+    let v_http_443 = view(vec![(
+        443,
+        listener(
+            "http-on-443",
+            "api.example.com",
+            vec![route(
+                "shop/http",
+                &["api.example.com"],
+                vec![prefixes(&["/"])],
+            )],
+        ),
+    )]);
+    let tls_cfg = BTreeSet::from([443, 8443]);
+    let mismatch_table = GatewayTable::with_https_ports(&v_http_443, &tls_cfg);
+    assert!(
+        mismatch_table
+            .select_sni(443, Some("api.example.com"))
+            .is_none()
+    );
+    assert!(mismatch_table.select_sni(443, None).is_none());
+    assert!(
+        mismatch_table
+            .select(443, &host("api.example.com"), &req("/"))
+            .is_none()
+    );
+
+    // 3. Config lists 8443 as HTTPS, but view has NO listener on 8443 -> no SNI listener.
+    assert!(
+        mismatch_table
+            .select_sni(8443, Some("api.example.com"))
+            .is_none()
+    );
+    assert!(mismatch_table.select_sni(8443, None).is_none());
+
+    // 4. Unvalidated mixed port in memory (one with certs, one without) -> fails closed in both directions.
+    let v_mixed = view(vec![
+        (
+            443,
+            tls_listener("tls", "api.example.com", &["api-tls"], vec![]),
+        ),
+        (443, listener("http", "*", vec![])),
+    ]);
+    let mixed_tls = GatewayTable::with_https_ports(&v_mixed, &BTreeSet::from([443]));
+    assert!(mixed_tls.select_sni(443, Some("api.example.com")).is_none());
+    assert!(mixed_tls.select_sni(443, None).is_none());
+    assert!(
+        mixed_tls
+            .select(443, &host("api.example.com"), &req("/"))
+            .is_none()
+    );
+    let mixed_http = GatewayTable::with_https_ports(&v_mixed, &BTreeSet::new());
+    assert!(
+        mixed_http
+            .select(443, &host("api.example.com"), &req("/"))
+            .is_none()
+    );
 }

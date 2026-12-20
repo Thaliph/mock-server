@@ -38,6 +38,7 @@ fn parent_gateway(ns: &str, name: &str, accepted: bool, port: u16) -> ParentGate
                 hostname: None,
                 namespaces: RouteNamespaces::Same,
                 http_route: true,
+                certificates: vec![],
             }]
         } else {
             vec![]

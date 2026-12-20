@@ -36,6 +36,9 @@ pub struct GatewayView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListenerView {
+    /// Secret names (`HTTPS` listeners only); absent on `HTTP` listeners.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificates: Option<Vec<String>>,
     /// `*`: the listener has no `hostname`.
     pub hostname: String,
     pub name: String,
@@ -120,6 +123,7 @@ pub fn build(snapshot: &Snapshot, attached: &Attached, gateway: &str) -> Option<
         }
         kept_names.push((lr.port, lname.clone(), lr.routes.iter().collect()));
         listeners.entry(lr.port).or_default().push(ListenerView {
+            certificates: None,
             hostname,
             name: lname.clone(),
             routes: Vec::new(),

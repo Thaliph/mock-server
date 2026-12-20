@@ -625,6 +625,7 @@ fn gw_59_routing_reserve_stays_within_256mi_cgroup() {
         listeners.insert(
             port,
             vec![ListenerView {
+                certificates: None,
                 hostname: "*".into(),
                 name: "http".into(),
                 routes: vec![GatewayRouteView {
