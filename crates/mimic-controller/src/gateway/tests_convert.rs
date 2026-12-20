@@ -2,12 +2,12 @@
 //! `mimic_core::gateway::input`; GW-08: the gateway Deployments and Services as their `Seen`.
 
 use kube::api::DynamicObject;
+use mimic_core::condition::Condition;
 use mimic_core::gateway::accept::ListenerAcceptance;
 use mimic_core::gateway::input::{
     CertificateRef, Gateway, GatewayClass, Infrastructure, Listener, ListenerTls, ObservedStatus,
     RouteKind,
 };
-use mimic_core::condition::Condition;
 use mimic_core::mesh::input::GATEWAY_GROUP;
 use serde_json::{Value, json};
 
@@ -526,8 +526,8 @@ fn gw_02_listener_tls_reads_mode_certificate_refs_option_keys_and_unknown_paths(
     assert_eq!(
         gw.listeners[0].unknown_fields,
         [
-            "spec.listeners[0].tls.certificateRefs[1].extra",
             "spec.listeners[0].tls.x",
+            "spec.listeners[0].tls.certificateRefs[1].extra",
         ]
     );
     assert_eq!(gw.listeners[1].tls, None);
@@ -568,7 +568,10 @@ fn gw_101_parent_gateway_excludes_unserved_listeners() {
                 port: 443,
                 protocol: "HTTPS".into(),
                 accepted: Condition::ok("Accepted"),
-                resolved_refs: Condition::refused("RefNotPermitted", "certificateRefs[0] names another namespace".into()),
+                resolved_refs: Condition::refused(
+                    "RefNotPermitted",
+                    "certificateRefs[0] names another namespace".into(),
+                ),
                 conflicted: Condition::refused("NoConflicts", String::new()),
                 overlapping_tls: None,
                 served: false,
