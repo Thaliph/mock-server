@@ -192,8 +192,20 @@ impl GatewayConfig {
             }
             None => None,
         };
+        let ports = ports(env.required(PORTS_VAR)?)?;
+        let https_ports = https_ports(env, &ports)?;
+        let cert_dir = env
+            .optional(CERT_DIR_VAR)
+            .map_or_else(|| PathBuf::from(DEFAULT_CERT_DIR), PathBuf::from);
+        let cert_poll = duration_in(
+            env,
+            CERT_POLL_VAR,
+            defaults.cert_poll,
+            CERT_POLL_RANGE,
+            "expected a duration from 1s to 5m",
+        )?;
         Ok(GatewayConfig {
-            ports: ports(env.required(PORTS_VAR)?)?,
+            ports,
             header_timeout: duration_in(
                 env,
                 HEADER_TIMEOUT_VAR,
@@ -218,6 +230,9 @@ impl GatewayConfig {
             drain_delay,
             max_connections: listener::max_connections(env)?,
             controller,
+            https_ports,
+            cert_dir,
+            cert_poll,
             stale_after: duration(
                 env,
                 STALE_VAR,
@@ -258,11 +273,31 @@ impl GatewayConfig {
 }
 
 fn ports(value: &str) -> Result<Vec<u16>, ConfigError> {
-    let invalid = |reason: &str| ConfigError::invalid(PORTS_VAR, value, reason);
+    parse_port_list(PORTS_VAR, value)
+}
+
+fn https_ports(env: &Env, allowed: &[u16]) -> Result<BTreeSet<u16>, ConfigError> {
+    let Some(value) = env.optional(HTTPS_PORTS_VAR) else {
+        return Ok(BTreeSet::new());
+    };
+    let parsed = parse_port_list(HTTPS_PORTS_VAR, value)?;
+    let set: BTreeSet<u16> = parsed.into_iter().collect();
+    if !set.iter().all(|p| allowed.contains(p)) {
+        return Err(ConfigError::invalid(
+            HTTPS_PORTS_VAR,
+            value,
+            "every HTTPS port must be in MIMIC_GATEWAY_PORTS",
+        ));
+    }
+    Ok(set)
+}
+
+fn parse_port_list(var: &str, value: &str) -> Result<Vec<u16>, ConfigError> {
+    let invalid = |reason: &str| ConfigError::invalid(var, value, reason);
     // Bounded before the split: the work does not grow with the value.
     if value.len() > MAX_PORTS_LEN {
         return Err(ConfigError::Rejected {
-            var: PORTS_VAR.into(),
+            var: var.into(),
             reason: format!("too long: more than {MAX_PORTS_LEN} bytes"),
         });
     }

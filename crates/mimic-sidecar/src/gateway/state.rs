@@ -15,6 +15,7 @@ use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Unit;
 
+use super::certs::CertStore;
 use super::config::GatewayConfig;
 use crate::exchange::Refusals;
 use crate::listener::{Direction, DirectionLabel, TunnelMetrics};
@@ -47,6 +48,7 @@ struct Inner {
     errors_fam: Family<DirectionLabel, Counter>,
     active_gauge: Gauge,
     accept_errors: Counter,
+    certs: CertStore,
     installed: RwLock<Option<Arc<Installed>>>,
     held: Mutex<Option<Held>>,
     contact: Mutex<Contact>,
@@ -81,6 +83,7 @@ impl GatewayState {
             errors_fam,
             active_gauge,
             accept_errors,
+            certs: CertStore::new(config),
             installed: RwLock::new(None),
             held: Mutex::new(None),
             contact: Mutex::new(Contact {
@@ -129,6 +132,11 @@ impl GatewayState {
             &self.0.active_fam,
             &[Direction::Gateway],
         );
+        self.0.certs.register(metrics);
+    }
+
+    pub(crate) fn certs(&self) -> &CertStore {
+        &self.0.certs
     }
 
     pub(crate) fn proxy(&self) -> &ProxyMetrics {

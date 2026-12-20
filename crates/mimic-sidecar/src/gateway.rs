@@ -113,6 +113,13 @@ async fn run(common: CommonConfig, config: GatewayConfig) -> ExitCode {
             stop.wait().await;
         }));
     }
+    if !config.https_ports.is_empty() {
+        let certs = gateway.state().certs().clone();
+        let stop = shutdown.clone();
+        tokio::spawn(certs.run(async move {
+            stop.wait().await;
+        }));
+    }
     let admin_listener = match admin::bind(common.admin_addr).await {
         Ok(listener) => listener,
         Err(e) => {

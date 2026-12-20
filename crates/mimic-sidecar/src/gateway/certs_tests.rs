@@ -398,3 +398,59 @@ fn gw_111_rotation_stale_retention_and_removal() {
     assert!(store.get("a-tls").is_none());
     assert_eq!(store.counts()["stale"], 0);
 }
+
+#[test]
+fn gw_111_concurrent_reads_and_50_rapid_swaps() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sdir = dir.path().join("swap-tls");
+    let (crt1, prv1) = gen_ecdsa_pair("swap1.example");
+    let (crt2, prv2) = gen_ecdsa_pair("swap2.example");
+    write_kubelet_version(&sdir, "..v0", &crt1, Some(&prv1));
+    set_dot_data(&sdir, "..v0");
+
+    let (store, _) = store_at(dir.path());
+    store.set_names(BTreeSet::from(["swap-tls".to_string()]));
+    store.poll_once();
+    let initial = store.get("swap-tls").unwrap();
+    let der1 = initial.cert[0].clone();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_stop = Arc::clone(&stop);
+    let reader_store = store.clone();
+    let reader = std::thread::spawn(move || {
+        let mut reads = 0usize;
+        while !reader_stop.load(Ordering::Relaxed) {
+            let loaded = reader_store
+                .get("swap-tls")
+                .expect("loaded secret must not drop during rapid swaps");
+            assert!(loaded.keys_match().is_ok());
+            assert_eq!(loaded.cert.len(), 1);
+            reads += 1;
+        }
+        reads
+    });
+
+    for idx in 1..=50usize {
+        let ver = format!("..v{idx}");
+        let prev = format!("..v{}", idx - 1);
+        let (crt, prv) = if idx % 2 == 0 {
+            (&crt1, &prv1)
+        } else {
+            (&crt2, &prv2)
+        };
+        write_kubelet_version(&sdir, &ver, crt, Some(prv));
+        set_dot_data(&sdir, &ver);
+        let _ = fs::remove_dir_all(sdir.join(&prev));
+        store.poll_once();
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let reads = reader.join().unwrap();
+    assert!(reads > 0);
+    let final_key = store.get("swap-tls").unwrap();
+    assert_eq!(final_key.cert[0], der1);
+    assert!(final_key.keys_match().is_ok());
+}
