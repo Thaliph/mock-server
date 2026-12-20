@@ -862,8 +862,9 @@ gen_cert() {
     || gw_fail "openssl failed to generate certificate for $host"
 }
 put_ca() {
-  local src=$1 dst=$2
-  kubectl -n gw-e2e-client exec -i client -c py -- sh -c "cat > '$dst'" < "$src" \
+  local src=$1 dst=$2 b64
+  b64=$(base64 -w0 < "$src")
+  kubectl -n gw-e2e-client exec client -c py -- sh -c "printf '%s' \"\$1\" | base64 -d > \"\$2\" && grep -q 'BEGIN CERTIFICATE' \"\$2\"" _ "$b64" "$dst" \
     || gw_fail "failed to copy CA cert $src to client:$dst"
 }
 gw_listener_cond() {
