@@ -1311,7 +1311,7 @@ gw_holds "$tmp/gw-on.yaml" "spec.template.metadata.labels must be exactly" "['ap
 gw_holds "$tmp/gw-on.yaml" "spec.template.metadata keys" "variables.spec.template.metadata.all(k, k in ['labels', 'annotations']" \
   "k == 'creationTimestamp' && dyn(variables.spec.template.metadata.creationTimestamp) == null"
 # A CEL map literal holds one value type: the API server refuses a policy that mixes them without dyn().
-gw_holds "$tmp/gw-on.yaml" "the pod securityContext must be exactly" "{'runAsNonRoot': dyn(true), 'runAsUser': dyn(65532), 'runAsGroup': dyn(65532)"
+gw_holds "$tmp/gw-on.yaml" "the pod securityContext must be exactly" "{'runAsNonRoot': dyn(true), 'runAsUser': dyn(65532), 'runAsGroup': dyn(65532)" "'fsGroup': dyn(65532)" "variables.pod.volumes.exists(v, v.name != 'mimic-token')"
 gw_holds "$tmp/gw-on.yaml" "the container securityContext must be exactly" "{'allowPrivilegeEscalation': dyn(false), 'readOnlyRootFilesystem': dyn(true)"
 gw_holds "$tmp/gw-on.yaml" "topologySpreadConstraints must be exactly" "'maxSkew': dyn(1)"
 gw_holds "$tmp/gw-on.yaml" "objects: metadata.annotations" "!has(object.metadata.annotations)" "request.operation == 'UPDATE'" "oldObject.metadata.annotations[k] == object.metadata.annotations[k]" "k in variables.admitted"
@@ -1319,8 +1319,10 @@ gw_holds "$tmp/gw-on.yaml" "spec.template.metadata.annotations" "request.operati
 gw_holds "$tmp/gw-on.yaml" "deployment: spec keys" "variables.spec.all(k, k in ['replicas', 'selector', 'strategy', 'template', 'revisionHistoryLimit', 'progressDeadlineSeconds'])"
 gw_holds "$tmp/gw-on.yaml" "deployment: pod spec keys" "variables.pod.all(k, k in ['containers', 'volumes', 'automountServiceAccountToken', 'enableServiceLinks', 'securityContext', 'topologySpreadConstraints', 'dnsPolicy', 'restartPolicy', 'terminationGracePeriodSeconds', 'schedulerName'])"
 gw_holds "$tmp/gw-on.yaml" "deployment: container keys" "variables.container.all(k, k in ['name', 'image', 'command', 'env', 'ports', 'volumeMounts', 'readinessProbe', 'livenessProbe', 'resources', 'securityContext', 'imagePullPolicy', 'terminationMessagePath', 'terminationMessagePolicy'])"
-gw_holds "$tmp/gw-on.yaml" "deployment: env names" "['MIMIC_CONTROLLER_CA', 'MIMIC_CONTROLLER_URL', 'MIMIC_GATEWAY_NAME', 'MIMIC_GATEWAY_PORTS', 'MIMIC_LOG', 'MIMIC_MAX_CONNECTIONS', 'MIMIC_ROLE']" "size(variables.container.env) == 7" "size(bytes(e.value)) <= 16384" "startsWith('-----BEGIN CERTIFICATE-----')" "e.name == 'MIMIC_CONTROLLER_URL'" "e.name == 'MIMIC_GATEWAY_NAME' && has(e.value) && e.value == variables.v"
-gw_holds "$tmp/gw-on.yaml" "deployment: volumes" "v.name == 'mimic-token'" "audience == 'mimic.platform.io'" "expirationSeconds == 3600" "path == 'token'" "mountPath == '/var/run/secrets/mimic.platform.io'" "m.readOnly == true"
+gw_holds "$tmp/gw-on.yaml" "deployment: env names" "['MIMIC_CONTROLLER_CA', 'MIMIC_CONTROLLER_URL', 'MIMIC_GATEWAY_NAME', 'MIMIC_GATEWAY_PORTS', 'MIMIC_LOG', 'MIMIC_MAX_CONNECTIONS', 'MIMIC_ROLE']" "MIMIC_GATEWAY_HTTPS_PORTS" "size(variables.container.env) >= 7 && size(variables.container.env) <= 8" "size(bytes(e.value)) <= 16384" "startsWith('-----BEGIN CERTIFICATE-----')" "e.name == 'MIMIC_CONTROLLER_URL'" "e.name == 'MIMIC_GATEWAY_NAME' && has(e.value) && e.value == variables.v"
+gw_holds "$tmp/gw-on.yaml" "deployment: volumes" "v.name == 'mimic-token'" "audience == 'mimic.platform.io'" "expirationSeconds == 3600" "path == 'token'" "mountPath == '/var/run/secrets/mimic.platform.io'" "m.readOnly == true" "mimic-cert-" "defaultMode == 288" "tls.crt" "tls.key" "/var/run/mimic/certs/" "size(variables.pod.volumes) <= 17"
+[[ -z $(yq -r 'select(.kind == "ClusterRole" and .metadata.name == "mimic-gateway") | .rules[] | select(.resources[]? == "secrets") | .resources[]' "$tmp/gw-on.yaml") ]] \
+  || fail "gw_115: ClusterRole/mimic-gateway has a rule on secrets"
 gw_holds "$tmp/gw-on.yaml" "deployment: container port keys" "p.all(k, k in ['containerPort', 'name', 'protocol'])"
 gw_holds "$tmp/gw-on.yaml" "deployment: readinessProbe keys" "variables.container.readinessProbe.httpGet.all(k, k in ['path', 'port', 'scheme'])"
 gw_holds "$tmp/gw-on.yaml" "service: spec keys" "variables.spec.all(k, k in ['type', 'selector', 'ports', 'sessionAffinity', 'internalTrafficPolicy', 'clusterIP', 'clusterIPs', 'ipFamilies', 'ipFamilyPolicy'])"
