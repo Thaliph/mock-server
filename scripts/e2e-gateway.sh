@@ -838,7 +838,7 @@ gw_case "volume name cert-0" "$hvol" deployment_https "$P.volumes[1].name = \"ce
 gw_case "projected Secret volume" "$hvol" deployment_https \
   "$P.volumes[1] = {name: \"mimic-cert-0\", projected: {defaultMode: 288, sources: [{secret: {name: \"api-tls\", optional: true}}]}}"
 gw_case "mimic-cert volume without mount" "$hvol" deployment_https "del($C.volumeMounts[1])"
-gw_case "mimic-cert volume with two mounts" "$hvol" deployment_https "$C.volumeMounts += [$C.volumeMounts[1]]"
+gw_case "mimic-cert volume with two mounts" "$hvol" deployment_https "$C.volumeMounts += [($C.volumeMounts[1] | .mountPath = \"/var/run/mimic/certs/api-tls-2\")]"
 gw_case "fsGroup 0" "$hpsc" deployment_https "$P.securityContext.fsGroup = 0"
 gw_case "fsGroup absent with mimic-cert" "$hpsc" deployment_https "del($P.securityContext.fsGroup)"
 gw_case "fsGroup 65532 without mimic-cert" "$hpsc" deployment "$P.securityContext.fsGroup = 65532"
