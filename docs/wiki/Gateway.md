@@ -8,7 +8,8 @@ The controller writes the standard Gateway API status of the class and of each G
 **What the gateway does.** It accepts HTTP connections on the listener ports of the Gateway. It sends each request
 to a backend of an `HTTPRoute` that is attached to the Gateway, with the routing of the [mesh](Mesh#routes): weights,
 retries, timeouts, mirrors, the breaker and the header modifiers. A request that matches no route gets `404`,
-`x-mimic-error: no-route` and `content-length: 0`. HTTPS listeners (TLS termination, certificates) come with #458.
+`x-mimic-error: no-route` and `content-length: 0`. HTTPS listeners terminate TLS with Secrets of the same namespace
+([HTTPS listeners](#https-listeners)).
 
 GRPCRoute, TLSRoute, TCPRoute, UDPRoute and ListenerSets are v2. The contract is section 7.10 of
 [the spec](https://github.com/Thaliph/mock-server/blob/main/docs/SPEC.md#710-the-mimic-gateway-m6).
@@ -515,11 +516,91 @@ accepted has no objects.
 | A key of `spec.infrastructure.annotations` other than `mimic.platform.io/replicas` | Gateway `UnsupportedValue` (the key is named, never the value) | The controller does not copy annotations, so no cloud load balancer annotation reaches the Service. |
 | `spec.addresses` | Gateway `UnsupportedAddress` | The address comes from the Service. |
 | `spec.infrastructure.parametersRef` | Gateway `InvalidParameters` | Not supported. |
-| `protocol: HTTPS` | Listener `UnsupportedProtocol` | HTTPS comes with #458. |
+| `protocol: HTTPS` with a cross-namespace `certificateRef`, non-`Secret` ref, or `tls.mode: Passthrough` | Listener `RefNotPermitted`, `InvalidCertificateRef`, or `UnsupportedValue` | See [HTTPS listeners](#https-listeners) and [Security](Security#gateway). |
 | `protocol` `TLS`, `TCP`, `UDP` or another | Listener `UnsupportedProtocol`, message `protocol <p> is not supported` | v2. |
 | Port `15100` | Listener `PortUnavailable` | It is the admin port of the gateway pod. |
 | `filters` on a listener | Listener `UnsupportedValue` | Not supported. |
 | `allowedRoutes.namespaces.from: Selector` | Listener `UnsupportedValue` | It needs a cluster-wide Namespace read, which the controller does not have. |
+
+## HTTPS listeners
+
+An `HTTPS` listener terminates TLS with a TLS `Secret` (`tls.crt` and `tls.key`) in the same
+namespace as the Gateway. Each file can be at most 64 KiB.
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: web
+  namespace: shop
+spec:
+  gatewayClassName: mimic
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: shop.example.com
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: shop-tls
+```
+
+With **cert-manager**, issue `shop-tls` into the same namespace as the Gateway:
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: shop-tls
+  namespace: shop
+spec:
+  secretName: shop-tls
+  dnsNames:
+    - shop.example.com
+  issuerRef:
+    name: letsencrypt-prod
+    kind: ClusterIssuer
+```
+
+- **SNI and `421` misdirected response.** The gateway reads the `server_name` (SNI) of the
+  ClientHello in lower case and removes one trailing dot. An IP literal counts as no SNI. It picks
+  the first `HTTPS` listener on the port whose `hostname` matches the SNI, in specificity order.
+  After the handshake, the gateway checks the request `Host` against the listeners. If `Host` picks
+  a different listener than the SNI listener, the gateway answers `421` with
+  `x-mimic-error: misdirected`, `connection: close`, and an empty body.
+- **Rotation and delay.** The gateway polls `<MIMIC_GATEWAY_CERT_DIR>/<secret>` every
+  `MIMIC_GATEWAY_CERT_POLL` (default `10s`) and reloads changed files without a restart. The
+  kubelet syncs a changed Secret after its sync period, often 1 to 2 minutes. Open connections keep
+  their certificate until they close, and resumed TLS sessions do not show the new certificate. If a
+  new pair fails to load, the gateway keeps the last loaded pair.
+- **Missing or invalid Secret.** The controller reads no Secret, so a listener with a missing or
+  invalid Secret keeps `ResolvedRefs: True` and `Programmed: True`. Gateway pods stay ready and
+  `HTTP` listeners keep serving. Handshakes for that listener fail. Each pod writes one WARN
+  `gateway certificate not loaded` (`secret`, `reason`) per streak (`missing`, `too_large`,
+  `invalid`, `unsupported_key`, or `key_mismatch`) and reports the Secret state in
+  `mimic_gateway_certificates{state}` (`loaded`, `stale`, `missing`, `invalid`).
+- **HTTP/1.1 only.** ALPN offers `http/1.1` only. A client that requires HTTP/2 over TLS (for
+  example gRPC) fails the handshake.
+
+### Refused cases and accepted limits (#458)
+
+- **No cross-namespace certificates.** A pod can mount only a Secret of its own namespace, so a
+  `certificateRefs` entry with another `namespace` gets `ResolvedRefs: False`, `RefNotPermitted`,
+  even when a `ReferenceGrant` exists. Copy the Secret into the namespace of the Gateway.
+- **Non-Secret refs and `Passthrough`.** A ref whose kind is not `Secret` gets
+  `InvalidCertificateRef`. `tls.mode: Passthrough` is refused.
+- **No mixed protocols on one port.** An `HTTP` listener and an `HTTPS` listener cannot share a
+  port (`ProtocolConflict`).
+- **At most 16 Secrets per Gateway.** A Gateway can mount at most 16 distinct Secret names across
+  all listeners.
+- **One certificate per listener.** The gateway presents the first loaded certificate in the
+  listener's `certificateRefs`. Use one listener per hostname.
+- **Keys and namespace trust.** Any user who can write a Gateway in a listed namespace can name
+  any TLS Secret of that namespace. The gateway process holds the private keys in memory.
+- **Handshake flood CPU.** At most 4 handshakes hold a cryptographic turn at once, so probes and
+  `HTTP` listeners keep answering. During a flood, handshakes that get no turn within
+  `MIMIC_GATEWAY_HEADER_TIMEOUT` fail. Use a load balancer with per-client limits.
 
 ## The gateway pod
 
@@ -544,7 +625,8 @@ for each reason, so a flood of bad requests writes one WARN `refusal log limit r
 written ([Access logs](Access-logs#what-the-lines-do-not-tell)).
 
 The controller sets only `MIMIC_ROLE`, `MIMIC_GATEWAY_PORTS`, `MIMIC_LOG`, `MIMIC_MAX_CONNECTIONS`,
-`MIMIC_CONTROLLER_URL`, `MIMIC_CONTROLLER_CA` and `MIMIC_GATEWAY_NAME`, so the gateway pods use the defaults of the other
+`MIMIC_CONTROLLER_URL`, `MIMIC_CONTROLLER_CA`, `MIMIC_GATEWAY_NAME` and (when the Gateway has a served
+`HTTPS` listener) `MIMIC_GATEWAY_HTTPS_PORTS`, so the gateway pods use the defaults of the other
 variables. The admission policy admits no other value, so the gateway view has the default bounds (1024 Services,
 10 000 endpoints, 4 MiB) and the timeouts are the defaults.
 

@@ -33,6 +33,16 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Features
 
+- **Gateway HTTPS listeners (#458).** The mimic Gateway now supports `protocol: HTTPS` listeners
+  with `tls.mode: Terminate` and same-namespace `Secret` `certificateRefs` (up to 16 distinct
+  Secrets per Gateway, mounted read-only by the kubelet at `/var/run/mimic/certs/<secret>` with
+  mode `0440` and `fsGroup: 65532`; zero Secret RBAC on the controller). Includes SNI listener
+  selection with `421` `misdirected` enforcement, hot certificate rotation
+  (`MIMIC_GATEWAY_CERT_POLL`, atomic `..data` reads), TLS 1.2 and 1.3 (AEAD with ECDHE, ALPN
+  `http/1.1`, no early data, no client certificate), a 4-turn handshake CPU cap, VAP `mimic-cert-*`
+  rules, and metrics `mimic_gateway_tls_handshakes_total{result}` and
+  `mimic_gateway_certificates{state}`.
+
 - **gRPC field names from server reflection (#462).** When an inbound `h2c` call gets an
   `application/grpc` or `application/grpc+proto` response, the sidecar runs one bounded reflection
   lookup (`v1` then `v1alpha`, at most 4 ports, 2 s timeout, 1 MiB total responses, local original

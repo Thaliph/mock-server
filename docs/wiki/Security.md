@@ -263,6 +263,26 @@ multicast pod addresses. A route reaches only Services of its own namespace and 
   gets into the pod can call the sidecar API as a pod of the Deployment `<gateway>-mimic`: the gateway view, the mesh
   view of that name and its reports. A namespace user who can create pods can make such a token and read the gateway
   view. The namespace is the trust domain.
+
+**HTTPS and Secrets (#458).** The controller reads no Secret, and `#458` adds no RBAC rule. The
+kubelet mounts each referenced Secret of the same namespace as a read-only volume
+(`mimic-cert-0` to `mimic-cert-15`, at most 16 distinct Secrets) at
+`/var/run/mimic/certs/<secret>` with mode `0440` and `fsGroup: 65532`. The admission policy admits
+only `optional: true`, `defaultMode: 0440`, `items: [tls.crt, tls.key]`, a read-only mount with no
+`subPath`, and `MIMIC_GATEWAY_HTTPS_PORTS` as a literal value.
+
+The gateway terminates TLS with `rustls` and `ring`:
+
+- TLS 1.2 and TLS 1.3 only;
+- AEAD cipher suites with ECDHE only (no CBC, no RSA key exchange);
+- ALPN `http/1.1` only;
+- no early data (0-RTT) and no client certificate;
+- bounded server session cache (no stateless ticket).
+
+See [section 11.1 of the spec](https://github.com/Thaliph/mock-server/blob/main/docs/SPEC.md#111-accepted-limits)
+for the accepted limits of `#458` (cross-namespace Secrets, status not showing missing or invalid
+Secrets, namespace trust domain for Gateway writers, private keys in gateway memory, rotation delay,
+and the 4-turn handshake cap).
 - **The gateway view crosses namespaces.** It holds the routes and the backend pod addresses of every namespace
   whose routes attach to the Gateway.
 - **A route status tells that a Gateway exists.** A route that names a mimic Gateway of another namespace gets
