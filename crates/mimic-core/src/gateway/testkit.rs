@@ -23,6 +23,7 @@ pub fn listener(name: &str, protocol: &str, port: u16) -> Listener {
         protocol: protocol.into(),
         allowed_from: None,
         kinds: None,
+        tls: None,
         unknown_fields: vec![],
     }
 }
@@ -79,6 +80,7 @@ pub fn settings() -> Settings {
         resources: json!({"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"memory": "256Mi"}}),
         max_connections: 512,
         controller_url: "https://mimic-controller.mimic-system.svc:8444".into(),
+        https_enabled: false,
     }
 }
 
@@ -136,6 +138,7 @@ fn any_listener(i: usize) -> impl Strategy<Value = Listener> {
                 protocol: protocol.into(),
                 allowed_from: from.map(Into::into),
                 kinds,
+                tls: None,
                 unknown_fields: if clean {
                     vec![]
                 } else {

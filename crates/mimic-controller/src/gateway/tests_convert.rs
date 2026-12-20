@@ -2,8 +2,11 @@
 //! `mimic_core::gateway::input`; GW-08: the gateway Deployments and Services as their `Seen`.
 
 use kube::api::DynamicObject;
+use mimic_core::condition::Condition;
+use mimic_core::gateway::accept::ListenerAcceptance;
 use mimic_core::gateway::input::{
-    Gateway, GatewayClass, Infrastructure, Listener, ObservedStatus, RouteKind,
+    CertificateRef, Gateway, GatewayClass, Infrastructure, Listener, ListenerTls, ObservedStatus,
+    RouteKind,
 };
 use mimic_core::mesh::input::GATEWAY_GROUP;
 use serde_json::{Value, json};
@@ -65,6 +68,7 @@ fn gw_02_a_gateway_converts_to_the_input_gateway() {
                     group: GATEWAY_GROUP.into(),
                     kind: "HTTPRoute".into(),
                 }]),
+                tls: None,
                 unknown_fields: vec![],
             },
             Listener {
@@ -74,6 +78,7 @@ fn gw_02_a_gateway_converts_to_the_input_gateway() {
                 protocol: "HTTP".into(),
                 allowed_from: None,
                 kinds: None,
+                tls: None,
                 unknown_fields: vec![],
             },
         ],
@@ -468,4 +473,118 @@ fn gw_15_gateways_mimic_does_not_serve_convert_to_stubs() {
     let mut value = web();
     value["metadata"].as_object_mut().unwrap().remove("name");
     assert_eq!(convert::entry(&object(value), serves), None);
+}
+
+#[test]
+fn gw_02_listener_tls_reads_mode_certificate_refs_option_keys_and_unknown_paths() {
+    let mut value = web();
+    value["spec"]["listeners"] = json!([
+        {
+            "name": "https",
+            "port": 443,
+            "protocol": "HTTPS",
+            "hostname": "api.example.com",
+            "tls": {
+                "mode": "Terminate",
+                "certificateRefs": [
+                    {"name": "web-tls"},
+                    {"group": "example.com", "kind": "VaultCert", "namespace": "other", "name": "ext", "extra": CANARY}
+                ],
+                "options": {"z.example/opt": CANARY, "a.example/opt": "v"},
+                "x": CANARY
+            }
+        },
+        {
+            "name": "plain",
+            "port": 80,
+            "protocol": "HTTP",
+            "tls": null
+        }
+    ]);
+    let (_, gw) = convert::gateway(&object(value)).unwrap();
+    assert_eq!(
+        gw.listeners[0].tls,
+        Some(ListenerTls {
+            mode: Some("Terminate".into()),
+            certificate_refs: Some(vec![
+                CertificateRef {
+                    group: "".into(),
+                    kind: "Secret".into(),
+                    namespace: None,
+                    name: "web-tls".into(),
+                },
+                CertificateRef {
+                    group: "example.com".into(),
+                    kind: "VaultCert".into(),
+                    namespace: Some("other".into()),
+                    name: "ext".into(),
+                },
+            ]),
+            option_keys: vec!["a.example/opt".into(), "z.example/opt".into()],
+        })
+    );
+    assert_eq!(
+        gw.listeners[0].unknown_fields,
+        [
+            "spec.listeners[0].tls.x",
+            "spec.listeners[0].tls.certificateRefs[1].extra",
+        ]
+    );
+    assert_eq!(gw.listeners[1].tls, None);
+    assert!(
+        !format!("{gw:?}").contains(CANARY),
+        "tls option values and unknown tls field values must never be kept"
+    );
+}
+
+#[test]
+fn gw_101_parent_gateway_excludes_unserved_listeners() {
+    let mut value = web();
+    value["spec"]["listeners"] = json!([
+        {"name": "http", "port": 80, "protocol": "HTTP"},
+        {"name": "https-bad", "port": 443, "protocol": "HTTPS"},
+    ]);
+    let (_, gw) = convert::gateway(&object(value)).unwrap();
+    let acceptance = mimic_core::gateway::accept::Acceptance {
+        accepted: Condition::ok("Accepted"),
+        listeners: vec![
+            ListenerAcceptance {
+                name: "http".into(),
+                port: 80,
+                protocol: "HTTP".into(),
+                accepted: Condition::ok("Accepted"),
+                resolved_refs: Condition::ok("ResolvedRefs"),
+                conflicted: Condition::refused("NoConflicts", String::new()),
+                overlapping_tls: None,
+                served: true,
+                supported_kinds: vec![RouteKind {
+                    group: GATEWAY_GROUP.into(),
+                    kind: "HTTPRoute".into(),
+                }],
+                attached_routes: 0,
+            },
+            ListenerAcceptance {
+                name: "https-bad".into(),
+                port: 443,
+                protocol: "HTTPS".into(),
+                accepted: Condition::ok("Accepted"),
+                resolved_refs: Condition::refused(
+                    "RefNotPermitted",
+                    "certificateRefs[0] names another namespace".into(),
+                ),
+                conflicted: Condition::refused("NoConflicts", String::new()),
+                overlapping_tls: None,
+                served: false,
+                supported_kinds: vec![RouteKind {
+                    group: GATEWAY_GROUP.into(),
+                    kind: "HTTPRoute".into(),
+                }],
+                attached_routes: 0,
+            },
+        ],
+        replicas: 2,
+    };
+    let parent = convert::parent_gateway(&gw, &acceptance);
+    let names: Vec<&str> = parent.listeners.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names, ["http"]);
 }

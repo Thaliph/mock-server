@@ -141,20 +141,35 @@ fn listener(gw: &Gateway, l: &ListenerAcceptance, programmed: bool, now: &str) -
     let previous = |kind: &str| before.iter().find(|c| c["type"] == kind);
     let state = if !l.accepted.ok {
         Condition::refused("Invalid", "not accepted".into())
+    } else if !l.served {
+        Condition::refused("Invalid", "not served".into())
     } else if programmed {
         Condition::ok("Programmed")
     } else {
         Condition::refused("Pending", "gateway not programmed".into())
     };
     let g = gw.generation;
+    let mut conditions = vec![
+        l.accepted.to_json("Accepted", g, previous("Accepted"), now),
+        l.conflicted
+            .to_json("Conflicted", g, previous("Conflicted"), now),
+    ];
+    if let Some(overlap) = &l.overlapping_tls {
+        conditions.push(overlap.to_json(
+            "OverlappingTLSConfig",
+            g,
+            previous("OverlappingTLSConfig"),
+            now,
+        ));
+    }
+    conditions.push(state.to_json("Programmed", g, previous("Programmed"), now));
+    conditions.push(
+        l.resolved_refs
+            .to_json("ResolvedRefs", g, previous("ResolvedRefs"), now),
+    );
     json!({
         "attachedRoutes": l.attached_routes,
-        "conditions": [
-            l.accepted.to_json("Accepted", g, previous("Accepted"), now),
-            l.conflicted.to_json("Conflicted", g, previous("Conflicted"), now),
-            state.to_json("Programmed", g, previous("Programmed"), now),
-            l.resolved_refs.to_json("ResolvedRefs", g, previous("ResolvedRefs"), now),
-        ],
+        "conditions": conditions,
         "name": l.name,
         "supportedKinds": l
             .supported_kinds
