@@ -390,7 +390,7 @@ def tls_req(host, port, sni, authority, path, ca_file):
                 pass
         return {"error": error, "name": backend, "sha256": digest, "status": status}
     except (OSError, ssl.SSLError) as err:
-        return {"error": type(err).__name__, "name": "-", "sha256": "", "status": 0}
+        return {"error": f"{type(err).__name__}: {err}", "name": "-", "sha256": "", "status": 0}
     finally:
         if sock is not None:
             sock.close()

@@ -851,7 +851,13 @@ gen_cert() {
   local dir=$1 host=$2
   mkdir -p "$dir"
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
-    -subj "/CN=$host" -addext "subjectAltName=DNS:$host" \
+    -subj "/CN=$host" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,digitalSignature,keyCertSign" \
+    -addext "extendedKeyUsage=serverAuth" \
+    -addext "subjectKeyIdentifier=hash" \
+    -addext "authorityKeyIdentifier=keyid:always" \
+    -addext "subjectAltName=DNS:$host" \
     -keyout "$dir/tls.key" -out "$dir/tls.crt" >/dev/null 2>&1 \
     || gw_fail "openssl failed to generate certificate for $host"
 }
@@ -934,7 +940,7 @@ kubectl -n gw-e2e get svc web-mimic -o json | jq -e '.spec.ports[] | select(.nam
 web_tls_ok() {
   local got
   got=$(gw_py 30 tls_req web-mimic.gw-e2e 443 web.gw.test web.gw.test / /tmp/web1.crt) || return 1
-  jq -e '.status == 200 and .name == "alpha" and (.sha256 | length) == 64' <<<"$got" >/dev/null
+  jq -e '.status == 200 and .name == "alpha" and (.sha256 | length) == 64' <<<"$got" >/dev/null || { echo "$got" >&2; return 1; }
 }
 wait_for 60 web_tls_ok || gw_fail "gw_116: HTTPS request to web.gw.test did not succeed"
 web_sha1=$(gw_py 30 tls_req web-mimic.gw-e2e 443 web.gw.test web.gw.test / /tmp/web1.crt | jq -r '.sha256')
@@ -966,7 +972,7 @@ kubectl -n gw-e2e create secret tls web-tls --cert="$WORK/web2/tls.crt" --key="$
 web_rotated() {
   local got
   got=$(gw_py 15 tls_req web-mimic.gw-e2e 443 web.gw.test web.gw.test / /tmp/web2.crt) || return 1
-  jq -e --arg old "$web_sha1" '.status == 200 and .name == "alpha" and .sha256 != $old' <<<"$got" >/dev/null
+  jq -e --arg old "$web_sha1" '.status == 200 and .name == "alpha" and .sha256 != $old' <<<"$got" >/dev/null || { echo "$got" >&2; return 1; }
 }
 wait_for 150 web_rotated || gw_fail "gw_117: rotated certificate for web.gw.test not served within 150 s"
 [[ $(live_pods gw-e2e mimic.platform.io/gateway=web | sort) == "$pods_before" ]] \
@@ -1028,7 +1034,7 @@ kubectl -n gw-e2e create secret tls late-tls --cert="$WORK/late/tls.crt" --key="
 late_ready() {
   local got
   got=$(gw_py 15 tls_req web-mimic.gw-e2e 443 late.gw.test late.gw.test / /tmp/late.crt) || return 1
-  jq -e '.status == 200 and .name == "alpha"' <<<"$got" >/dev/null
+  jq -e '.status == 200 and .name == "alpha"' <<<"$got" >/dev/null || { echo "$got" >&2; return 1; }
 }
 wait_for 150 late_ready || gw_fail "gw_117: late.gw.test did not succeed within 150 s after creating late-tls"
 [[ $(gw_restarts) == 0 ]] || gw_fail "gw_117: gateway pods restarted after creating late-tls"
