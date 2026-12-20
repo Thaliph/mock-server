@@ -163,6 +163,8 @@ def open_held(ip, port, head):
 def closed(sock):
     """True once the peer closed, reset or answered: a held head gets no answer while it is open.
     poll, not select: the descriptors go above FD_SETSIZE (1024)."""
+    if sock.fileno() < 0:
+        return True
     poller = select.poll()
     poller.register(sock, select.POLLIN)
     return bool(poller.poll(0))
