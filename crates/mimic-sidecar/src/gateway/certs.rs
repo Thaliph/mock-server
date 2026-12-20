@@ -314,6 +314,7 @@ enum ReadOutcome {
 enum ReadErr {
     Missing,
     TooLarge,
+    Invalid,
 }
 
 fn read_bounded(path: &Path) -> Result<Zeroizing<Vec<u8>>, ReadErr> {
@@ -324,6 +325,9 @@ fn read_bounded(path: &Path) -> Result<Zeroizing<Vec<u8>>, ReadErr> {
         }
         Err(_) => return Err(ReadErr::Missing),
     };
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Err(ReadErr::Invalid);
+    }
     let mut buf = Zeroizing::new(Vec::new());
     let limit = (MAX_CERT_BYTES + 1) as u64;
     if file.take(limit).read_to_end(&mut buf).is_err() {
@@ -346,22 +350,19 @@ fn read_direct(dir: &Path, hook: &mut dyn FnMut(&Path)) -> ReadOutcome {
         (Err(ReadErr::Missing), _) | (_, Err(ReadErr::Missing)) => {
             ReadOutcome::Failure(LoadReason::Missing)
         }
+        (Err(ReadErr::Invalid), _) | (_, Err(ReadErr::Invalid)) => {
+            ReadOutcome::Failure(LoadReason::Invalid)
+        }
         (Ok(c), Ok(k)) => ReadOutcome::Bytes(c, k),
     }
 }
 
 fn safe_version_dir(secret_dir: &Path, target: &Path) -> Option<PathBuf> {
-    if target.is_absolute()
-        || target.components().any(|c| {
-            matches!(
-                c,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        })
-    {
-        return None;
+    let mut comps = target.components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Some(secret_dir.join(target)),
+        _ => None,
     }
-    Some(secret_dir.join(target))
 }
 
 fn read_pair(secret_dir: &Path, hook: &mut dyn FnMut(&Path)) -> ReadOutcome {
@@ -399,6 +400,9 @@ fn read_pair(secret_dir: &Path, hook: &mut dyn FnMut(&Path)) -> ReadOutcome {
             (Err(ReadErr::Missing), _) | (_, Err(ReadErr::Missing)) => {
                 ReadOutcome::Failure(LoadReason::Missing)
             }
+            (Err(ReadErr::Invalid), _) | (_, Err(ReadErr::Invalid)) => {
+                ReadOutcome::Failure(LoadReason::Invalid)
+            }
             (Ok(c), Ok(k)) => ReadOutcome::Bytes(c, k),
         };
     }
@@ -432,35 +436,36 @@ fn parse_pair(
         return Err(LoadReason::Invalid);
     }
 
-    let mut key_blocks = Vec::new();
+    if has_pem_headers(key_bytes) {
+        return Err(LoadReason::Invalid);
+    }
+    let mut key_blocks: Vec<(String, Zeroizing<Vec<u8>>)> = Vec::new();
     for item in Pem::iter_from_buffer(key_bytes) {
         let pem = item.map_err(|_| LoadReason::Invalid)?;
-        key_blocks.push(pem);
+        key_blocks.push((pem.label, Zeroizing::new(pem.contents)));
     }
     if key_blocks.len() != 1 {
         return Err(LoadReason::Invalid);
     }
-    if has_pem_headers(key_bytes) {
-        return Err(LoadReason::Invalid);
-    }
-    let key_pem = key_blocks.pop().ok_or(LoadReason::Invalid)?;
-    let raw_der = Zeroizing::new(key_pem.contents);
+    let (label, mut raw_der) = key_blocks.pop().ok_or(LoadReason::Invalid)?;
     if !valid_asn1_key_der(&raw_der) {
         return Err(LoadReason::Invalid);
     }
-    let key_der = match key_pem.label.as_str() {
-        "PRIVATE KEY" => PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(raw_der.to_vec())),
-        "RSA PRIVATE KEY" => PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(raw_der.to_vec())),
-        "EC PRIVATE KEY" => PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(raw_der.to_vec())),
+    let der_bytes = std::mem::take(&mut *raw_der);
+    let key_der = match label.as_str() {
+        "PRIVATE KEY" => PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der_bytes)),
+        "RSA PRIVATE KEY" => PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(der_bytes)),
+        "EC PRIVATE KEY" => PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(der_bytes)),
         _ => return Err(LoadReason::Invalid),
     };
 
-    provider
+    let signing_key = provider
         .key_provider
-        .load_private_key(key_der.clone_key())
+        .load_private_key(key_der)
         .map_err(|_| LoadReason::UnsupportedKey)?;
-
-    CertifiedKey::from_der(chain, key_der, provider).map_err(|_| LoadReason::KeyMismatch)
+    let ck = CertifiedKey::new(chain, signing_key);
+    ck.keys_match().map_err(|_| LoadReason::KeyMismatch)?;
+    Ok(ck)
 }
 
 fn has_pem_headers(bytes: &[u8]) -> bool {

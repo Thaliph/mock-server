@@ -231,6 +231,36 @@ fn gw_126_without_dot_data_reads_directory_directly() {
 }
 
 #[test]
+fn gw_126_dot_data_rejects_unsafe_targets_and_non_regular_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let sdir = dir.path().join("bad-target");
+    let (crt, prv) = gen_ecdsa_pair("target.example");
+    write_kubelet_version(&sdir, "a/b", &crt, Some(&prv));
+    fs::write(sdir.join("tls.crt"), &crt).unwrap();
+    fs::write(sdir.join("tls.key"), &prv).unwrap();
+
+    let (store, _) = store_at(dir.path());
+    store.set_names(BTreeSet::from(["bad-target".to_string()]));
+
+    for target in [".", "a/b", "../outside"] {
+        set_dot_data(&sdir, target);
+        store.poll_once();
+        assert!(store.get("bad-target").is_none(), "target {target}");
+        assert_eq!(store.counts()["invalid"], 1, "target {target}");
+    }
+
+    // Non-regular tls.key (a directory) is rejected as invalid without reading.
+    let _ = fs::remove_file(sdir.join("..data"));
+    let nonreg = dir.path().join("nonreg-tls");
+    fs::create_dir_all(nonreg.join("tls.key")).unwrap();
+    fs::write(nonreg.join("tls.crt"), &crt).unwrap();
+    store.set_names(BTreeSet::from(["nonreg-tls".to_string()]));
+    store.poll_once();
+    assert!(store.get("nonreg-tls").is_none());
+    assert_eq!(store.counts()["invalid"], 1);
+}
+
+#[test]
 fn gw_112_invalid_and_missing_reasons_streaks_boundaries_and_no_secret_leak() {
     let dir = tempfile::tempdir().unwrap();
     let marker = "CANARY_KEY_MARKER_7F9E2A";
