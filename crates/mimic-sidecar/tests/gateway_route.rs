@@ -338,6 +338,7 @@ async fn gw_53_hostname_routing_h1_and_h2_preserves_host_and_hot_reloads_view() 
             p,
             vec![
                 ListenerView {
+                    certificates: None,
                     hostname: "api.example.com".into(),
                     name: "api".into(),
                     routes: vec![GatewayRouteView {
@@ -350,6 +351,7 @@ async fn gw_53_hostname_routing_h1_and_h2_preserves_host_and_hot_reloads_view() 
                     }],
                 },
                 ListenerView {
+                    certificates: None,
                     hostname: "*.example.com".into(),
                     name: "wild".into(),
                     routes: vec![GatewayRouteView {
@@ -362,6 +364,7 @@ async fn gw_53_hostname_routing_h1_and_h2_preserves_host_and_hot_reloads_view() 
                     }],
                 },
                 ListenerView {
+                    certificates: None,
                     hostname: "*".into(),
                     name: "any".into(),
                     routes: vec![GatewayRouteView {
@@ -471,6 +474,7 @@ async fn gw_54_weights_p2c_distribution_and_error_answers_no_endpoint_no_backend
             listeners: BTreeMap::from([(
                 p,
                 vec![ListenerView {
+                    certificates: None,
                     hostname: "*".into(),
                     name: "http".into(),
                     routes: vec![GatewayRouteView {
@@ -728,6 +732,7 @@ async fn gw_55_mesh_client_retries_clusterip_fallback_timeout_mirror_fault_break
             listeners: BTreeMap::from([(
                 p,
                 vec![ListenerView {
+                    certificates: None,
                     hostname: "*".into(),
                     name: "http".into(),
                     routes: vec![GatewayRouteView {

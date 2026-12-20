@@ -14,10 +14,12 @@
 
 #![no_main]
 
+use std::collections::BTreeSet;
+
 use libfuzzer_sys::fuzz_target;
 use mimic_core::gateway::edge::{EdgeRequest, Version, check, strip_request, strip_response};
 use mimic_core::gateway::host::{self, Host, request_host};
-use mimic_core::gateway::table::GatewayTable;
+use mimic_core::gateway::table::{GatewayTable, TlsChoice};
 use mimic_core::gateway::view::GatewayView;
 use mimic_core::mesh::route::{Matches, RequestParts, split_target};
 use mimic_core::mesh::view::etag;
@@ -95,6 +97,48 @@ fn check_lookup(view: &GatewayView, table: &GatewayTable, port: u16, host: &Host
     }
 }
 
+/// GW-107: SNI and TLS route selection agree with view hostnames and fail closed on protocol
+/// mismatch.
+fn check_tls_lookup(
+    view: &GatewayView,
+    table: &GatewayTable,
+    port: u16,
+    raw_sni: Option<&str>,
+    host: &Host,
+    target: &str,
+) {
+    let Some(sni) = table.select_sni(port, raw_sni) else {
+        return;
+    };
+    let sni_listener = &view.listeners[&port][sni.listener];
+    assert!(
+        sni_listener.certificates.is_some(),
+        "an SNI listener must carry certificates"
+    );
+    assert_eq!(sni_listener.name, sni.name);
+    let headers = fields(target);
+    let (path, query) = split_target(target);
+    let parts = RequestParts {
+        method: "GET",
+        path,
+        query,
+        headers: &headers,
+    };
+    if let TlsChoice::Matched(choice) = table.select_tls(port, sni.name, host, &parts) {
+        assert_eq!(choice.listener, sni.listener);
+        assert!(
+            host::matches(&sni_listener.hostname, host),
+            "the matched TLS listener matches the host"
+        );
+        if let Some(hit) = choice.hit {
+            assert!(host::matches(hit.hostname, host));
+            let route = &sni_listener.routes[hit.route];
+            assert!(route.hostnames.iter().any(|h| h == hit.hostname));
+            assert!(hit.rule < route.rules.len());
+        }
+    }
+}
+
 fn check_view(text: &str, data: &[u8]) {
     match GatewayView::from_json(text) {
         Err(e) => assert!(e.len() <= 200, "an error message is short"),
@@ -105,7 +149,14 @@ fn check_view(text: &str, data: &[u8]) {
             assert_eq!(back.to_json(), json);
             assert_eq!(etag(&json), etag(&back.to_json()));
 
+            let tls_ports: BTreeSet<u16> = view
+                .listeners
+                .iter()
+                .filter(|(_, ls)| !ls.is_empty() && ls.iter().all(|l| l.certificates.is_some()))
+                .map(|(p, _)| *p)
+                .collect();
             let table = GatewayTable::new(&view);
+            let tls_table = GatewayTable::with_https_ports(&view, &tls_ports);
             let (port, host, path) = probe(data);
             // The hosts that the view names (a wildcard as one name under it), then the input's.
             let mut hosts: Vec<Host> = view
@@ -120,9 +171,11 @@ fn check_view(text: &str, data: &[u8]) {
             hosts.extend(request_host(&host));
             let ports: Vec<u16> = view.listeners.keys().copied().chain([port]).collect();
             for &port in &ports {
-                for host in &hosts {
-                    check_lookup(&view, &table, port, host, &path);
-                    check_lookup(&view, &table, port, host, "/");
+                for h in &hosts {
+                    check_lookup(&view, &table, port, h, &path);
+                    check_lookup(&view, &table, port, h, "/");
+                    check_tls_lookup(&view, &tls_table, port, Some(&host), h, &path);
+                    check_tls_lookup(&view, &tls_table, port, None, h, "/");
                 }
             }
         }

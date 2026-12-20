@@ -735,6 +735,7 @@ fn any_listener() -> impl Strategy<Value = ParentListener> {
                 RouteNamespaces::Same
             },
             http_route,
+            certificates: vec![],
         })
 }
 

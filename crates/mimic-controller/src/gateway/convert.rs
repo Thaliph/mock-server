@@ -124,6 +124,7 @@ pub fn parent_gateway(gw: &Gateway, acceptance: &Acceptance) -> ParentGateway {
                     .supported_kinds
                     .iter()
                     .any(|k| k.group == GATEWAY_GROUP && k.kind == "HTTPRoute"),
+                certificates: vec![],
             })
             .collect()
     } else {

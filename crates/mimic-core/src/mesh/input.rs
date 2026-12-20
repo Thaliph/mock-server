@@ -232,6 +232,8 @@ pub struct ParentListener {
     pub namespaces: RouteNamespaces,
     /// `supportedKinds` holds `HTTPRoute`.
     pub http_route: bool,
+    /// Secret names (`certificateRefs`) of an `HTTPS` listener, in order; empty for `HTTP`.
+    pub certificates: Vec<String>,
 }
 
 /// A Gateway of a mimic class in a namespace of `MIMIC_GATEWAY_NAMESPACES`. Never a stub.

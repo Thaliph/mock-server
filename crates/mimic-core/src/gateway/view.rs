@@ -36,6 +36,9 @@ pub struct GatewayView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListenerView {
+    /// Secret names (`HTTPS` listeners only); absent on `HTTP` listeners.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificates: Option<Vec<String>>,
     /// `*`: the listener has no `hostname`.
     pub hostname: String,
     pub name: String,
@@ -87,8 +90,22 @@ fn is_special(ip: IpAddr) -> bool {
     }
 }
 
+/// Longest allowed DNS-1123 subdomain label.
+const MAX_DNS_LABEL: usize = 63;
+/// Most certificate Secret names on one listener (`GW-106`, spec §7.10).
+pub const MAX_LISTENER_CERTIFICATES: usize = 64;
+/// Most distinct certificate Secret names across one gateway view (`GW-106`, spec §7.10).
+pub const MAX_VIEW_CERTIFICATES: usize = 16;
+
+fn valid_dns_subdomain(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with("*.")
+        && valid(name)
+        && name.split('.').all(|label| label.len() <= MAX_DNS_LABEL)
+}
+
 fn valid_listener_name(name: &str) -> bool {
-    !name.is_empty() && !name.starts_with("*.") && valid(name)
+    valid_dns_subdomain(name)
 }
 
 /// Builds the gateway view of `gateway` (`<namespace>/<name>`) using fixed `Limits::default()`.
@@ -118,8 +135,21 @@ pub fn build(snapshot: &Snapshot, attached: &Attached, gateway: &str) -> Option<
         if (hostname != ANY && !valid(&hostname)) || !valid_listener_name(lname) {
             continue;
         }
+        let certificates = if lr.certificates.is_empty() {
+            None
+        } else {
+            let mut seen = BTreeSet::new();
+            let deduped: Vec<String> = lr
+                .certificates
+                .iter()
+                .filter(|c| seen.insert((*c).clone()))
+                .cloned()
+                .collect();
+            Some(deduped)
+        };
         kept_names.push((lr.port, lname.clone(), lr.routes.iter().collect()));
         listeners.entry(lr.port).or_default().push(ListenerView {
+            certificates,
             hostname,
             name: lname.clone(),
             routes: Vec::new(),
@@ -320,6 +350,7 @@ impl GatewayView {
             return Err("gateway key is not <namespace>/<name>".into());
         }
         let mut listener_count = 0usize;
+        let mut distinct_certs: BTreeSet<&str> = BTreeSet::new();
         for (&port, list) in &view.listeners {
             if port == 0 || port == ADMIN_PORT {
                 return Err(format!("invalid listener port {port}"));
@@ -328,12 +359,39 @@ impl GatewayView {
             if listener_count > MAX_LISTENERS {
                 return Err(format!("listeners over {MAX_LISTENERS}"));
             }
+            let mut port_has_certs: Option<bool> = None;
             for listener in list {
                 if !valid_listener_name(&listener.name) {
                     return Err("a listener name is not valid".into());
                 }
                 if listener.hostname != ANY && !valid(&listener.hostname) {
                     return Err("a listener hostname is not valid".into());
+                }
+                let has_certs = listener.certificates.is_some();
+                if port_has_certs.is_some_and(|prev| prev != has_certs) {
+                    return Err(format!(
+                        "port {port} mixes listeners with and without certificates"
+                    ));
+                }
+                port_has_certs = Some(has_certs);
+                if let Some(certs) = &listener.certificates {
+                    if certs.is_empty() {
+                        return Err("listener certificates must not be empty".into());
+                    }
+                    if certs.len() > MAX_LISTENER_CERTIFICATES {
+                        return Err(format!(
+                            "listener certificates over {MAX_LISTENER_CERTIFICATES}"
+                        ));
+                    }
+                    for name in certs {
+                        if !valid_dns_subdomain(name) {
+                            return Err("invalid name in listener certificates".into());
+                        }
+                        distinct_certs.insert(name.as_str());
+                        if distinct_certs.len() > MAX_VIEW_CERTIFICATES {
+                            return Err(format!("view certificates over {MAX_VIEW_CERTIFICATES}"));
+                        }
+                    }
                 }
                 for route in &listener.routes {
                     if !valid_key(&route.name) {

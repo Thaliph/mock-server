@@ -30,6 +30,7 @@ pub struct AttachedRoute {
 pub struct ListenerRoutes {
     pub port: u16,
     pub hostname: Option<String>,
+    pub certificates: Vec<String>,
     pub routes: Vec<AttachedRoute>,
 }
 
@@ -68,6 +69,7 @@ pub fn attach(snapshot: &Snapshot) -> Attached {
                     let routes = ListenerRoutes {
                         port: l.port,
                         hostname: l.hostname.clone(),
+                        certificates: l.certificates.clone(),
                         routes: vec![],
                     };
                     (l.name.clone(), routes)

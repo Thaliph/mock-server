@@ -192,6 +192,7 @@ async fn gw_61_access_lines_and_metrics_direction_gateway_bounded_authority_and_
     let view = gw_view(
         port,
         vec![ListenerView {
+            certificates: None,
             hostname: "*.example.com".to_string(),
             name: "http".to_string(),
             routes: vec![GatewayRouteView {
@@ -395,6 +396,7 @@ fn x_example_view(port: u16, pod_vip: SocketAddr) -> GatewayView {
     gw_view(
         port,
         vec![ListenerView {
+            certificates: None,
             hostname: "*".to_string(),
             name: "http".to_string(),
             routes: vec![GatewayRouteView {

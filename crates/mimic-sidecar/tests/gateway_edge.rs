@@ -464,6 +464,7 @@ async fn gw_56_edge_checks_h1_raw_and_h2_refuse_smuggling_and_never_reach_backen
     let view = gw_view(
         port,
         vec![ListenerView {
+            certificates: None,
             hostname: "*".to_string(),
             name: "http".to_string(),
             routes: vec![GatewayRouteView {
@@ -720,6 +721,7 @@ async fn gw_57_strips_x_mimic_and_load_run_preserves_forwarded_and_no_server_dat
     let view = gw_view(
         port,
         vec![ListenerView {
+            certificates: None,
             hostname: "*".to_string(),
             name: "http".to_string(),
             routes: vec![GatewayRouteView {
@@ -959,6 +961,7 @@ async fn gw_58_backend_response_head_over_16kib_gives_502_invalid_response() {
     let view = gw_view(
         port,
         vec![ListenerView {
+            certificates: None,
             hostname: "*".to_string(),
             name: "http".to_string(),
             routes: vec![GatewayRouteView {
@@ -1072,6 +1075,7 @@ async fn gw_79_dot_segments_with_a_parameter_are_refused_before_the_backend() {
     let view = gw_view(
         port,
         vec![ListenerView {
+            certificates: None,
             hostname: "*".to_string(),
             name: "http".to_string(),
             routes: vec![GatewayRouteView {

@@ -275,6 +275,7 @@ async fn gw_58_stream_idle_timeout_covers_wait_for_head_slow_post_and_stalled_do
     let view = gw_view(
         port,
         vec![ListenerView {
+            certificates: None,
             hostname: "*".to_string(),
             name: "http".to_string(),
             routes: vec![GatewayRouteView {
@@ -491,6 +492,7 @@ async fn gw_58_in_flight_cap_queues_fifth_h2_stream_and_64kib_heads_cap_returns_
     let view = gw_view(
         port,
         vec![ListenerView {
+            certificates: None,
             hostname: "*".to_string(),
             name: "http".to_string(),
             routes: vec![GatewayRouteView {
@@ -768,6 +770,7 @@ async fn share_rig(pod_addr: SocketAddr, stream_idle: Duration, max_connections:
     let view = gw_view(
         port,
         vec![ListenerView {
+            certificates: None,
             hostname: "*".to_string(),
             name: "http".to_string(),
             routes: vec![GatewayRouteView {

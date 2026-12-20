@@ -279,6 +279,7 @@ pub fn parent_listener(name: &str, port: u16, hostname: Option<&str>) -> ParentL
         hostname: hostname.map(Into::into),
         namespaces: RouteNamespaces::Same,
         http_route: true,
+        certificates: vec![],
     }
 }
 
@@ -316,6 +317,7 @@ pub fn table_view(attached: &Attached, gateway: &str) -> GatewayView {
             })
             .collect();
         listeners.entry(l.port).or_default().push(ListenerView {
+            certificates: (!l.certificates.is_empty()).then(|| l.certificates.clone()),
             hostname,
             name: name.clone(),
             routes,
