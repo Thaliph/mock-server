@@ -526,13 +526,6 @@ fn gw_09_gateway_class_status() {
     }
 }
 
-fn https_settings() -> super::Settings {
-    super::Settings {
-        https_enabled: true,
-        ..settings()
-    }
-}
-
 fn https_listener(
     name: &str,
     port: u16,
@@ -575,7 +568,7 @@ fn gw_101_unserved_listener_is_programmed_invalid() {
             }],
         ),
     ];
-    let acc = gateway(&g, &class(), &https_settings());
+    let acc = gateway(&g, &class(), &settings());
     let body = match status::gateway(&g, &acc, &ready(), T0) {
         Plan::Write(b) => b,
         Plan::Keep => panic!("expected a write"),
@@ -602,7 +595,7 @@ fn gw_103_overlapping_tls_config_status_and_transition_time() {
         https_listener("wild", 443, Some("*.example.com"), vec![core_ref("b")]),
         https_listener("other", 443, Some("other.org"), vec![core_ref("c")]),
     ];
-    let acc = gateway(&g, &class(), &https_settings());
+    let acc = gateway(&g, &class(), &settings());
     let body = match status::gateway(&g, &acc, &ready(), T0) {
         Plan::Write(b) => b,
         Plan::Keep => panic!("expected a write"),
@@ -632,7 +625,7 @@ fn gw_103_overlapping_tls_config_status_and_transition_time() {
 
     // Resolving overlap removes OverlappingTLSConfig cleanly.
     g.listeners[1].hostname = Some("b.example.com".into());
-    let resolved_acc = gateway(&g, &class(), &https_settings());
+    let resolved_acc = gateway(&g, &class(), &settings());
     let updated = match status::gateway(&g, &resolved_acc, &ready(), T1) {
         Plan::Write(b) => b,
         Plan::Keep => panic!("expected write removing OverlappingTLSConfig"),

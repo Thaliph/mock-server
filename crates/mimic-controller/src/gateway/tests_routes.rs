@@ -375,14 +375,14 @@ async fn gw_114_controller_objects_status_and_view_for_https() {
     );
 
     let gw_state = rig.api.get("Gateway", "shop", "web").unwrap();
-    assert_eq!(gw_state["status"]["listeners"][0]["attachedRoutes"], json!(1));
+    assert_eq!(
+        gw_state["status"]["listeners"][0]["attachedRoutes"],
+        json!(1)
+    );
     let published = rig.hubs[0].published();
     let built = view::build(&published.snapshot, &published.attached, "shop/web")
         .expect("served view built");
-    assert_eq!(
-        built.view.listeners[&443][0].hostname,
-        "web.example.com"
-    );
+    assert_eq!(built.view.listeners[&443][0].hostname, "web.example.com");
     assert_eq!(
         built.view.listeners[&443][0].certificates.as_deref(),
         Some(&["web-tls".to_string()][..])
@@ -432,25 +432,25 @@ async fn gw_114_controller_objects_status_and_view_for_https() {
     );
     let published = rig.hubs[0].published();
     let built = view::build(&published.snapshot, &published.attached, "shop/web").unwrap();
-    assert_eq!(
-        built.view.listeners[&443][0].hostname,
-        "api.example.com"
-    );
+    assert_eq!(built.view.listeners[&443][0].hostname, "api.example.com");
 
     // Adding a cross-namespace listener yields RefNotPermitted (even with ReferenceGrant),
     // and adds no port, no volume, and no view entry.
     rig.api.clear();
     gw_doc["metadata"]["generation"] = json!(4);
-    gw_doc["spec"]["listeners"].as_array_mut().unwrap().push(json!({
-        "name": "cross",
-        "port": 8443,
-        "protocol": "HTTPS",
-        "hostname": "cross.example.com",
-        "tls": {
-            "mode": "Terminate",
-            "certificateRefs": [{"namespace": "other", "name": "other-tls"}],
-        },
-    }));
+    gw_doc["spec"]["listeners"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "name": "cross",
+            "port": 8443,
+            "protocol": "HTTPS",
+            "hostname": "cross.example.com",
+            "tls": {
+                "mode": "Terminate",
+                "certificateRefs": [{"namespace": "other", "name": "other-tls"}],
+            },
+        }));
     rig.api.put("Gateway", gw_doc);
     rig.round(0).await;
     rig.hubs[0].publish_now();

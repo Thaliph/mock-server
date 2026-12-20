@@ -41,7 +41,6 @@ pub(super) fn settings(namespaces: &[&str]) -> Settings {
                           "limits": {"memory": "256Mi"}}),
         max_connections: 512,
         controller_url: "https://mimic-controller.mimic-system.svc:8444".into(),
-        https_enabled: false,
     }
 }
 

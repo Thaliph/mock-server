@@ -342,10 +342,7 @@ fn any_https_gateway() -> impl Strategy<Value = (Gateway, Settings)> {
             .collect();
         let mut g = gw();
         g.listeners = listeners;
-        let s = Settings {
-            https_enabled: true,
-            ..settings()
-        };
+        let s = settings();
         (g, s)
     })
 }

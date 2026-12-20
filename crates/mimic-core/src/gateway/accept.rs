@@ -75,16 +75,13 @@ pub fn class(class: &GatewayClass) -> Condition {
 
 /// The acceptance of `gw`, of class `class`: the first case of §7.10 that applies.
 pub fn gateway(gw: &Gateway, class: &GatewayClass, settings: &Settings) -> Acceptance {
-    let https_enabled = settings.https_enabled;
     let mut listeners: Vec<ListenerAcceptance> = gw
         .listeners
         .iter()
         .enumerate()
-        .map(|(i, l)| listener(i, l, &gw.namespace, https_enabled))
+        .map(|(i, l)| listener(i, l, &gw.namespace))
         .collect();
-    if https_enabled {
-        apply_https_cross_listener_rules(gw, &mut listeners);
-    }
+    apply_https_cross_listener_rules(gw, &mut listeners);
     let replicas = replicas(&gw.infrastructure, settings.max_replicas);
     // A Gateway outside the listed namespaces is not served at all (no status, §7.10): the
     // reconciler never asks for its acceptance.
@@ -189,8 +186,8 @@ fn replicas(infrastructure: &Infrastructure, max: u32) -> Option<u32> {
     value.parse::<u32>().ok().filter(|n| *n <= max)
 }
 
-fn listener(i: usize, l: &Listener, gw_namespace: &str, https_enabled: bool) -> ListenerAcceptance {
-    let protocol_ok = l.protocol == "HTTP" || (https_enabled && l.protocol == "HTTPS");
+fn listener(i: usize, l: &Listener, gw_namespace: &str) -> ListenerAcceptance {
+    let protocol_ok = l.protocol == "HTTP" || l.protocol == "HTTPS";
     let accepted = if !protocol_ok {
         Condition::refused(
             "UnsupportedProtocol",
@@ -201,7 +198,7 @@ fn listener(i: usize, l: &Listener, gw_namespace: &str, https_enabled: bool) -> 
             "PortUnavailable",
             format!("port {ADMIN_PORT} is the gateway admin port"),
         )
-    } else if let Some(cond) = listener_acceptance_error(i, l, https_enabled) {
+    } else if let Some(cond) = listener_acceptance_error(i, l) {
         cond
     } else {
         Condition::ok("Accepted")
@@ -227,7 +224,7 @@ fn listener(i: usize, l: &Listener, gw_namespace: &str, https_enabled: bool) -> 
             (supported, refs)
         }
     };
-    let (resolved_refs, refs_ok) = if https_enabled && l.protocol == "HTTPS" {
+    let (resolved_refs, refs_ok) = if l.protocol == "HTTPS" {
         match certificate_ref_error(l.tls.as_ref(), gw_namespace) {
             Some(err) => (err, false),
             None => (kind_refs, true),
@@ -255,12 +252,12 @@ fn listener(i: usize, l: &Listener, gw_namespace: &str, https_enabled: bool) -> 
 }
 
 /// Checks listener fields in §7.10 order: base listener rules, then HTTPS rules 1–3.
-fn listener_acceptance_error(i: usize, l: &Listener, https_enabled: bool) -> Option<Condition> {
+fn listener_acceptance_error(i: usize, l: &Listener) -> Option<Condition> {
     let tls_prefix = format!("spec.listeners[{i}].tls.");
     let mut base_paths = Vec::new();
     let mut tls_paths = Vec::new();
     for path in &l.unknown_fields {
-        if https_enabled && l.protocol == "HTTPS" && path.starts_with(&tls_prefix) {
+        if l.protocol == "HTTPS" && path.starts_with(&tls_prefix) {
             tls_paths.push(path.clone());
         } else {
             base_paths.push(path.clone());
@@ -275,7 +272,7 @@ fn listener_acceptance_error(i: usize, l: &Listener, https_enabled: bool) -> Opt
     if l.port == 0 {
         base_paths.push(format!("spec.listeners[{i}].port"));
     }
-    if https_enabled && l.protocol == "HTTP" && l.tls.is_some() {
+    if l.protocol == "HTTP" && l.tls.is_some() {
         base_paths.push(format!("spec.listeners[{i}].tls"));
     }
     if let Some(path) = first_in_order(base_paths) {
@@ -284,7 +281,7 @@ fn listener_acceptance_error(i: usize, l: &Listener, https_enabled: bool) -> Opt
             bounded(&format!("unsupported: {path}")),
         ));
     }
-    if https_enabled && l.protocol == "HTTPS" {
+    if l.protocol == "HTTPS" {
         if let Some(mode) = l.tls.as_ref().and_then(|t| t.mode.as_deref())
             && mode != "Terminate"
         {

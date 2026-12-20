@@ -630,13 +630,6 @@ fn gw_07_ports_are_the_distinct_accepted_ports_ascending() {
     assert_eq!(accept(&g).ports(), Vec::<u16>::new());
 }
 
-fn https_settings() -> super::Settings {
-    super::Settings {
-        https_enabled: true,
-        ..settings()
-    }
-}
-
 fn cert_ref(
     group: &str,
     kind_name: &str,
@@ -667,7 +660,7 @@ fn https(name: &str, port: u16, hostname: Option<&str>, refs: Vec<CertificateRef
 }
 
 #[test]
-fn gw_100_https_listeners_and_decision_17_switch() {
+fn gw_100_https_listeners() {
     let mut g = gw();
     g.listeners = vec![https(
         "https",
@@ -676,20 +669,8 @@ fn gw_100_https_listeners_and_decision_17_switch() {
         vec![core_ref("web-tls")],
     )];
 
-    // Decision 17: switch OFF keeps HTTPS as UnsupportedProtocol.
-    let off = gateway(&g, &class(), &settings());
-    assert_eq!(
-        off.listeners[0].accepted,
-        cond(
-            false,
-            "UnsupportedProtocol",
-            "protocol HTTPS is not supported"
-        )
-    );
-    assert!(!off.is_accepted());
-
-    // Switch ON: absent mode and Terminate both accepted.
-    let on = gateway(&g, &class(), &https_settings());
+    // Absent mode and Terminate both accepted.
+    let on = gateway(&g, &class(), &settings());
     assert!(on.is_accepted());
     assert_eq!(on.listeners[0].accepted, cond(true, "Accepted", ""));
     assert_eq!(
@@ -700,7 +681,7 @@ fn gw_100_https_listeners_and_decision_17_switch() {
 
     let mut term = g.clone();
     term.listeners[0].tls.as_mut().unwrap().mode = Some("Terminate".into());
-    let got = gateway(&term, &class(), &https_settings());
+    let got = gateway(&term, &class(), &settings());
     assert_eq!(got.listeners[0].accepted, cond(true, "Accepted", ""));
     assert_eq!(
         got.listeners[0].resolved_refs,
@@ -710,7 +691,7 @@ fn gw_100_https_listeners_and_decision_17_switch() {
     // Passthrough refused.
     let mut pass = g.clone();
     pass.listeners[0].tls.as_mut().unwrap().mode = Some("Passthrough".into());
-    let got = gateway(&pass, &class(), &https_settings());
+    let got = gateway(&pass, &class(), &settings());
     assert_eq!(
         got.listeners[0].accepted,
         cond(
@@ -725,7 +706,7 @@ fn gw_100_https_listeners_and_decision_17_switch() {
     let mut opts = g.clone();
     opts.listeners[0].tls.as_mut().unwrap().option_keys = vec!["example.com/a".into()];
     assert_eq!(
-        gateway(&opts, &class(), &https_settings()).listeners[0].accepted,
+        gateway(&opts, &class(), &settings()).listeners[0].accepted,
         cond(
             false,
             "UnsupportedValue",
@@ -737,7 +718,7 @@ fn gw_100_https_listeners_and_decision_17_switch() {
     let mut unk = g.clone();
     unk.listeners[0].unknown_fields = vec!["spec.listeners[0].tls.x".into()];
     assert_eq!(
-        gateway(&unk, &class(), &https_settings()).listeners[0].accepted,
+        gateway(&unk, &class(), &settings()).listeners[0].accepted,
         cond(
             false,
             "UnsupportedValue",
@@ -749,7 +730,7 @@ fn gw_100_https_listeners_and_decision_17_switch() {
     let mut http_tls = gw();
     http_tls.listeners[0].tls = Some(ListenerTls::default());
     assert_eq!(
-        gateway(&http_tls, &class(), &https_settings()).listeners[0].accepted,
+        gateway(&http_tls, &class(), &settings()).listeners[0].accepted,
         cond(
             false,
             "UnsupportedValue",
@@ -767,7 +748,7 @@ fn gw_100_https_listeners_and_decision_17_switch() {
     });
     tls_proto.listeners = vec![l];
     assert_eq!(
-        gateway(&tls_proto, &class(), &https_settings()).listeners[0].accepted,
+        gateway(&tls_proto, &class(), &settings()).listeners[0].accepted,
         cond(
             false,
             "UnsupportedProtocol",
@@ -792,7 +773,7 @@ fn gw_100_https_listeners_and_decision_17_switch() {
             vec![cert_ref("", "Secret", Some("other"), MARKER)],
         ),
     ];
-    let got = gateway(&leaked_guard, &class(), &https_settings());
+    let got = gateway(&leaked_guard, &class(), &settings());
     assert!(!got.accepted.message.contains(MARKER));
     for l in &got.listeners {
         assert!(!l.accepted.message.contains(MARKER));
@@ -815,7 +796,7 @@ fn gw_101_certificate_refs_served_semantics_and_16_secret_bound() {
         None,
         vec![core_ref("ok-tls"), cert_ref("", "ConfigMap", None, "cm")],
     )];
-    let got = gateway(&g, &class(), &https_settings());
+    let got = gateway(&g, &class(), &settings());
     assert_eq!(got.listeners[0].accepted, cond(true, "Accepted", ""));
     assert_eq!(
         got.listeners[0].resolved_refs,
@@ -837,7 +818,7 @@ fn gw_101_certificate_refs_served_semantics_and_16_secret_bound() {
         cert_ref("example.com", "Secret", None, "s"),
     ]);
     assert_eq!(
-        gateway(&g, &class(), &https_settings()).listeners[0].resolved_refs,
+        gateway(&g, &class(), &settings()).listeners[0].resolved_refs,
         cond(
             false,
             "InvalidCertificateRef",
@@ -848,7 +829,7 @@ fn gw_101_certificate_refs_served_semantics_and_16_secret_bound() {
     // Cross-namespace at index 0 -> RefNotPermitted; same namespace -> ResolvedRefs.
     g.listeners[0].tls.as_mut().unwrap().certificate_refs =
         Some(vec![cert_ref("", "Secret", Some("other"), "s")]);
-    let cross = gateway(&g, &class(), &https_settings());
+    let cross = gateway(&g, &class(), &settings());
     assert_eq!(cross.listeners[0].accepted, cond(true, "Accepted", ""));
     assert_eq!(
         cross.listeners[0].resolved_refs,
@@ -862,7 +843,7 @@ fn gw_101_certificate_refs_served_semantics_and_16_secret_bound() {
 
     g.listeners[0].tls.as_mut().unwrap().certificate_refs =
         Some(vec![cert_ref("", "Secret", Some("shop"), "s")]);
-    let same = gateway(&g, &class(), &https_settings());
+    let same = gateway(&g, &class(), &settings());
     assert_eq!(
         same.listeners[0].resolved_refs,
         cond(true, "ResolvedRefs", "")
@@ -872,7 +853,7 @@ fn gw_101_certificate_refs_served_semantics_and_16_secret_bound() {
     // Empty certificateRefs -> InvalidCertificateRef, no certificateRefs.
     g.listeners[0].tls.as_mut().unwrap().certificate_refs = Some(vec![]);
     assert_eq!(
-        gateway(&g, &class(), &https_settings()).listeners[0].resolved_refs,
+        gateway(&g, &class(), &settings()).listeners[0].resolved_refs,
         cond(false, "InvalidCertificateRef", "no certificateRefs")
     );
 
@@ -887,7 +868,7 @@ fn gw_101_certificate_refs_served_semantics_and_16_secret_bound() {
         long_ref.as_str(),
     ] {
         g.listeners[0].tls.as_mut().unwrap().certificate_refs = Some(vec![core_ref(invalid_name)]);
-        let bad_name = gateway(&g, &class(), &https_settings());
+        let bad_name = gateway(&g, &class(), &settings());
         assert_eq!(bad_name.listeners[0].accepted, cond(true, "Accepted", ""));
         assert_eq!(
             bad_name.listeners[0].resolved_refs,
@@ -907,7 +888,7 @@ fn gw_101_certificate_refs_served_semantics_and_16_secret_bound() {
 
     // Bad ref + GRPCRoute -> ref reason wins; good ref + GRPCRoute -> InvalidRouteKinds and served.
     g.listeners[0].kinds = Some(vec![kind(GATEWAY_GROUP, "GRPCRoute")]);
-    let both_bad = gateway(&g, &class(), &https_settings());
+    let both_bad = gateway(&g, &class(), &settings());
     assert_eq!(
         both_bad.listeners[0].resolved_refs,
         cond(false, "InvalidCertificateRef", "no certificateRefs")
@@ -916,7 +897,7 @@ fn gw_101_certificate_refs_served_semantics_and_16_secret_bound() {
     assert!(!both_bad.listeners[0].served);
 
     g.listeners[0].tls.as_mut().unwrap().certificate_refs = Some(vec![core_ref("s")]);
-    let bad_kind = gateway(&g, &class(), &https_settings());
+    let bad_kind = gateway(&g, &class(), &settings());
     assert_eq!(
         bad_kind.listeners[0].resolved_refs,
         cond(false, "InvalidRouteKinds", "only HTTPRoute is supported")
@@ -933,7 +914,7 @@ fn gw_101_certificate_refs_served_semantics_and_16_secret_bound() {
             vec![cert_ref("", "Secret", Some("other"), "s")],
         ),
     ];
-    let mixed = gateway(&g, &class(), &https_settings());
+    let mixed = gateway(&g, &class(), &settings());
     assert_eq!(
         mixed.accepted,
         cond(true, "ListenersNotValid", "listeners not valid: https")
@@ -954,7 +935,7 @@ fn gw_101_certificate_refs_served_semantics_and_16_secret_bound() {
     sixteen.push(https("l16-new", 500, None, vec![core_ref("s16")]));
     sixteen.push(https("l17-dup", 501, None, vec![core_ref("s0")]));
     g.listeners = sixteen;
-    let bound = gateway(&g, &class(), &https_settings());
+    let bound = gateway(&g, &class(), &settings());
     assert!(bound.is_accepted());
     for (i, item) in bound.listeners.iter().enumerate().take(16) {
         assert!(item.served, "listener {i} must be served");
@@ -989,7 +970,7 @@ fn gw_101_certificate_refs_served_semantics_and_16_secret_bound() {
         )
     }));
     g.listeners = with_unserved;
-    let after_unserved = gateway(&g, &class(), &https_settings());
+    let after_unserved = gateway(&g, &class(), &settings());
     assert!(!after_unserved.listeners[0].served);
     for (i, item) in after_unserved.listeners.iter().enumerate().take(17).skip(1) {
         assert!(item.served, "listener {i} must be served");
@@ -1006,7 +987,7 @@ fn gw_102_protocol_conflict() {
         https("tls-443-a", 443, Some("a.example.com"), vec![core_ref("a")]),
         https("tls-443-b", 443, Some("b.example.com"), vec![core_ref("b")]),
     ];
-    let got = gateway(&g, &class(), &https_settings());
+    let got = gateway(&g, &class(), &settings());
     assert!(got.is_accepted());
     assert!(got.listeners[0].served);
     assert_eq!(got.listeners[0].conflicted, cond(false, "NoConflicts", ""));
@@ -1040,7 +1021,7 @@ fn gw_103_overlapping_tls_config_acceptance() {
         https("wild", 443, Some("*.example.com"), vec![core_ref("b")]),
         https("b-only", 443, Some("other.org"), vec![core_ref("c")]),
     ];
-    let got = gateway(&g, &class(), &https_settings());
+    let got = gateway(&g, &class(), &settings());
     assert_eq!(
         got.listeners[0].overlapping_tls,
         Some(cond(
@@ -1064,7 +1045,7 @@ fn gw_103_overlapping_tls_config_acceptance() {
         https("a", 443, Some("a.example.com"), vec![core_ref("a")]),
         https("b", 443, Some("b.example.com"), vec![core_ref("b")]),
     ];
-    let distinct = gateway(&g, &class(), &https_settings());
+    let distinct = gateway(&g, &class(), &settings());
     assert_eq!(distinct.listeners[0].overlapping_tls, None);
     assert_eq!(distinct.listeners[1].overlapping_tls, None);
 
@@ -1073,7 +1054,7 @@ fn gw_103_overlapping_tls_config_acceptance() {
         https("any", 443, None, vec![core_ref("a")]),
         https("specific", 443, Some("a.example.com"), vec![core_ref("b")]),
     ];
-    let catchall = gateway(&g, &class(), &https_settings());
+    let catchall = gateway(&g, &class(), &settings());
     assert_eq!(
         catchall.listeners[0].overlapping_tls,
         Some(cond(
@@ -1102,7 +1083,7 @@ fn gw_103_overlapping_tls_config_acceptance() {
         https("p443", 443, Some("a.example.com"), vec![core_ref("a")]),
         https("p8443", 8443, Some("a.example.com"), vec![core_ref("a")]),
     ];
-    let split = gateway(&g, &class(), &https_settings());
+    let split = gateway(&g, &class(), &settings());
     for l in &split.listeners {
         assert_eq!(l.overlapping_tls, None, "listener {}", l.name);
     }
@@ -1117,7 +1098,7 @@ fn gw_103_overlapping_tls_config_acceptance() {
             vec![cert_ref("", "Secret", Some("other"), "b")],
         ),
     ];
-    let unserved = gateway(&g, &class(), &https_settings());
+    let unserved = gateway(&g, &class(), &settings());
     assert_eq!(unserved.listeners[0].overlapping_tls, None);
     assert_eq!(unserved.listeners[1].overlapping_tls, None);
 }
