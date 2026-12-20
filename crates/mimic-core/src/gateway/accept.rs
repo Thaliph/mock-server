@@ -18,6 +18,10 @@ pub struct ListenerAcceptance {
     pub accepted: Condition,
     pub resolved_refs: Condition,
     pub conflicted: Condition,
+    /// `OverlappingTLSConfig: True` when this served `HTTPS` listener overlaps another on its port.
+    pub overlapping_tls: Option<Condition>,
+    /// Whether this listener is served (`Accepted: True` and `certificateRefs` valid).
+    pub served: bool,
     /// Empty or `[HTTPRoute]`.
     pub supported_kinds: Vec<RouteKind>,
     /// 0 until #457.
@@ -67,6 +71,7 @@ pub fn class(class: &GatewayClass) -> Condition {
 
 /// The acceptance of `gw`, of class `class`: the first case of §7.10 that applies.
 pub fn gateway(gw: &Gateway, class: &GatewayClass, settings: &Settings) -> Acceptance {
+    let _ = settings.https_enabled;
     let listeners: Vec<ListenerAcceptance> = gw
         .listeners
         .iter()
@@ -214,6 +219,7 @@ fn listener(i: usize, l: &Listener) -> ListenerAcceptance {
             (supported, refs)
         }
     };
+    let served = accepted.ok;
     ListenerAcceptance {
         name: l.name.clone(),
         port: l.port,
@@ -225,6 +231,8 @@ fn listener(i: usize, l: &Listener) -> ListenerAcceptance {
             reason: "NoConflicts".into(),
             message: String::new(),
         },
+        overlapping_tls: None,
+        served,
         supported_kinds,
         attached_routes: 0,
     }

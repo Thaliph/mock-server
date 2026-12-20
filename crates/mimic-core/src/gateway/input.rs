@@ -56,9 +56,32 @@ pub struct Listener {
     pub allowed_from: Option<String>,
     /// `allowedRoutes.kinds`; `None` when absent.
     pub kinds: Option<Vec<RouteKind>>,
+    /// `tls`; `None` when absent (#458).
+    pub tls: Option<ListenerTls>,
     /// Full paths (`spec.listeners[1].filters`) of the listener fields the converter does not
     /// know.
     pub unknown_fields: Vec<String>,
+}
+
+/// `spec.listeners[].tls` (§7.10 "What is read", GW-02, #458).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ListenerTls {
+    pub mode: Option<String>,
+    /// `certificateRefs`; `None` when absent.
+    pub certificate_refs: Option<Vec<CertificateRef>>,
+    /// Sorted keys of `tls.options`; option values are never kept.
+    pub option_keys: Vec<String>,
+}
+
+/// A `spec.listeners[].tls.certificateRefs[]` entry (#458).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CertificateRef {
+    /// Defaults to `""` when absent.
+    pub group: String,
+    /// Defaults to `"Secret"` when absent.
+    pub kind: String,
+    pub namespace: Option<String>,
+    pub name: String,
 }
 
 /// An `allowedRoutes.kinds[]` entry; the converter defaults `group` to the Gateway API group.

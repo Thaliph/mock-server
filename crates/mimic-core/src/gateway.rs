@@ -52,6 +52,8 @@ pub const DEFAULT_REPLICAS: u32 = 2;
 pub const MAX_NAME: usize = 63;
 /// Most listeners of a Gateway (the CRD's `maxItems`; `MIMIC_GATEWAY_PORTS` takes at most 64).
 pub const MAX_LISTENERS: usize = 64;
+/// Most distinct certificate Secrets referenced by served `HTTPS` listeners of one Gateway (#458).
+pub const MAX_CERTIFICATES: usize = 16;
 
 /// The label naming the Gateway of a generated object; the selector of its pods.
 pub const GATEWAY_LABEL: &str = "mimic.platform.io/gateway";
@@ -117,4 +119,6 @@ pub struct Settings {
     pub max_connections: u32,
     /// Controller sidecar API base URL (`MIMIC_CONTROLLER_URL`).
     pub controller_url: String,
+    /// Temporary #458 decision 17 switch (off until the gateway terminates TLS).
+    pub https_enabled: bool,
 }

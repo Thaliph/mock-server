@@ -251,6 +251,7 @@ fn listener(value: &Value, at: &str) -> Listener {
         protocol: text(value, "protocol").unwrap_or_default(),
         allowed_from,
         kinds,
+        tls: None,
         unknown_fields,
     }
 }
