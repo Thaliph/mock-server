@@ -288,7 +288,12 @@ fn cert_ref(entry_name: &str, namespace: Option<&str>) -> CertificateRef {
     }
 }
 
-fn https_listener(name: &str, port: u16, host: Option<&str>, refs: Vec<CertificateRef>) -> Listener {
+fn https_listener(
+    name: &str,
+    port: u16,
+    host: Option<&str>,
+    refs: Vec<CertificateRef>,
+) -> Listener {
     let mut l = listener(name, "HTTPS", port);
     l.hostname = host.map(Into::into);
     l.tls = Some(ListenerTls {
@@ -310,7 +315,12 @@ fn https_fixture() -> Gateway {
     let mut g = gw();
     g.listeners = vec![
         http("http", 80),
-        https_listener("web-tls", 443, Some("web.example.com"), vec![cert_ref("web-tls", None)]),
+        https_listener(
+            "web-tls",
+            443,
+            Some("web.example.com"),
+            vec![cert_ref("web-tls", None)],
+        ),
         https_listener(
             "api-tls",
             8443,
@@ -342,8 +352,11 @@ fn gw_104_https_deployment_and_service_are_golden() {
     // Hostname change and ref-order change produce byte-identical objects.
     let mut reordered = g.clone();
     reordered.listeners[1].hostname = Some("renamed.example.com".into());
-    reordered.listeners[2].tls.as_mut().unwrap().certificate_refs =
-        Some(vec![cert_ref("web-tls", None), cert_ref("api-tls", None)]);
+    reordered.listeners[2]
+        .tls
+        .as_mut()
+        .unwrap()
+        .certificate_refs = Some(vec![cert_ref("web-tls", None), cert_ref("api-tls", None)]);
     let o2 = build(&reordered, &s).expect("accepted");
     assert_eq!(o.deployment.to_string(), o2.deployment.to_string());
     assert_eq!(o.service.to_string(), o2.service.to_string());
