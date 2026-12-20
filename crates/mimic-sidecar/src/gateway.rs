@@ -2,6 +2,9 @@
 //! every request `404` `no-route` until routing exists (#457), bounded for untrusted clients. It
 //! reads the common variables, `MIMIC_MAX_CONNECTIONS` and the `MIMIC_GATEWAY_*` ones only.
 
+pub mod certs;
+#[cfg(test)]
+mod certs_tests;
 pub mod config;
 pub mod follow;
 pub(crate) mod idle;

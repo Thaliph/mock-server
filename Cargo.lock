@@ -2236,6 +2236,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "socket2",
  "tempfile",
  "time",
@@ -2244,6 +2245,7 @@ dependencies = [
  "tower",
  "tracing",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]

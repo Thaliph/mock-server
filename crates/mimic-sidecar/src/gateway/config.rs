@@ -26,6 +26,10 @@ const IDLE_TIMEOUT_VAR: &str = "MIMIC_GATEWAY_IDLE_TIMEOUT";
 const STREAM_IDLE_TIMEOUT_VAR: &str = "MIMIC_GATEWAY_STREAM_IDLE_TIMEOUT";
 const DRAIN_DELAY_VAR: &str = "MIMIC_GATEWAY_DRAIN_DELAY";
 const GATEWAY_NAME_VAR: &str = "MIMIC_GATEWAY_NAME";
+const HTTPS_PORTS_VAR: &str = "MIMIC_GATEWAY_HTTPS_PORTS";
+const CERT_DIR_VAR: &str = "MIMIC_GATEWAY_CERT_DIR";
+const CERT_POLL_VAR: &str = "MIMIC_GATEWAY_CERT_POLL";
+const DEFAULT_CERT_DIR: &str = "/var/run/mimic/certs";
 
 const HEADER_TIMEOUT_RANGE: RangeInclusive<Duration> =
     Duration::from_secs(1)..=Duration::from_secs(5 * 60);
@@ -34,6 +38,8 @@ const IDLE_TIMEOUT_RANGE: RangeInclusive<Duration> =
 const STREAM_IDLE_TIMEOUT_RANGE: RangeInclusive<Duration> =
     Duration::from_secs(1)..=Duration::from_secs(60 * 60);
 const DRAIN_DELAY_RANGE: RangeInclusive<Duration> = Duration::ZERO..=Duration::from_secs(60);
+const CERT_POLL_RANGE: RangeInclusive<Duration> =
+    Duration::from_secs(1)..=Duration::from_secs(5 * 60);
 
 /// What `mimic-sidecar` runs as (`MIMIC_ROLE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +94,12 @@ pub struct GatewayConfig {
     pub max_connections: usize,
     /// Optional controller target (`MIMIC_CONTROLLER_URL`).
     pub controller: Option<GatewayController>,
+    /// Ports of `ports` that terminate TLS (`MIMIC_GATEWAY_HTTPS_PORTS`).
+    pub https_ports: BTreeSet<u16>,
+    /// Directory holding mounted TLS Secret subdirectories (`MIMIC_GATEWAY_CERT_DIR`).
+    pub cert_dir: PathBuf,
+    /// Period of certificate file polls (`MIMIC_GATEWAY_CERT_POLL`).
+    pub cert_poll: Duration,
     /// `MIMIC_MESH_STALE_AFTER`.
     pub stale_after: Duration,
     /// `MIMIC_MESH_CONNECT_TIMEOUT`.
@@ -123,6 +135,9 @@ impl Default for GatewayConfig {
             drain_delay: Duration::from_secs(5),
             max_connections: listener::DEFAULT_MAX_CONNECTIONS,
             controller: None,
+            https_ports: BTreeSet::new(),
+            cert_dir: PathBuf::from(DEFAULT_CERT_DIR),
+            cert_poll: Duration::from_secs(10),
             stale_after: Duration::from_secs(60),
             connect_timeout: Duration::from_secs(2),
             pool_idle_timeout: Duration::from_secs(90),
@@ -458,5 +473,61 @@ mod tests {
                 .to_string()
                 .contains("MIMIC_MESH_RETRY_BUFFER_TOTAL")
         );
+    }
+
+    #[test]
+    fn gw_113_https_ports_and_cert_store_config() {
+        let grace = Duration::from_secs(30);
+        let cfg =
+            GatewayConfig::from_env(&env(&[("MIMIC_GATEWAY_PORTS", "80,443")]), grace).unwrap();
+        assert!(cfg.https_ports.is_empty());
+        assert_eq!(cfg.cert_dir, PathBuf::from("/var/run/mimic/certs"));
+        assert_eq!(cfg.cert_poll, Duration::from_secs(10));
+
+        let ok = GatewayConfig::from_env(
+            &env(&[
+                ("MIMIC_GATEWAY_PORTS", "80,443,8443"),
+                ("MIMIC_GATEWAY_HTTPS_PORTS", "8443,443"),
+                ("MIMIC_GATEWAY_CERT_DIR", "/tmp/certs"),
+                ("MIMIC_GATEWAY_CERT_POLL", "1s"),
+            ]),
+            grace,
+        )
+        .unwrap();
+        assert_eq!(ok.https_ports, BTreeSet::from([443, 8443]));
+        assert_eq!(ok.cert_dir, PathBuf::from("/tmp/certs"));
+        assert_eq!(ok.cert_poll, Duration::from_secs(1));
+
+        let max_poll = GatewayConfig::from_env(
+            &env(&[
+                ("MIMIC_GATEWAY_PORTS", "80"),
+                ("MIMIC_GATEWAY_CERT_POLL", "5m"),
+            ]),
+            grace,
+        )
+        .unwrap();
+        assert_eq!(max_poll.cert_poll, Duration::from_secs(300));
+
+        for (var, val) in [
+            ("MIMIC_GATEWAY_HTTPS_PORTS", "8443"),
+            ("MIMIC_GATEWAY_HTTPS_PORTS", "443,443"),
+            ("MIMIC_GATEWAY_HTTPS_PORTS", "x"),
+            ("MIMIC_GATEWAY_HTTPS_PORTS", "0443"),
+            ("MIMIC_GATEWAY_HTTPS_PORTS", "443,"),
+            ("MIMIC_GATEWAY_HTTPS_PORTS", "15100"),
+            ("MIMIC_GATEWAY_CERT_POLL", "0s"),
+            ("MIMIC_GATEWAY_CERT_POLL", "999ms"),
+            ("MIMIC_GATEWAY_CERT_POLL", "5m1s"),
+            ("MIMIC_GATEWAY_CERT_POLL", "6m"),
+            ("MIMIC_GATEWAY_CERT_POLL", "abc"),
+        ] {
+            let err = GatewayConfig::from_env(
+                &env(&[("MIMIC_GATEWAY_PORTS", "80,443"), (var, val)]),
+                grace,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains(var), "{var}={val}: {err}");
+        }
     }
 }
