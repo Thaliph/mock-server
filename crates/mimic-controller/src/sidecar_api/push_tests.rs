@@ -163,6 +163,7 @@ fn setup(options: Options) -> Setup {
         load: None,
         mesh: None,
         gateway_enabled: false,
+        vm: false,
     });
     Setup {
         router: router(api.clone()),

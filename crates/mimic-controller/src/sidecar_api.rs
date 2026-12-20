@@ -45,6 +45,7 @@ mod gateway;
 mod gateway_tests;
 pub mod load;
 mod mesh;
+pub mod vm;
 
 pub use admission::{BodyBudget, RateLimiter, ReviewCache};
 pub use egress::Cache as EgressCache;
@@ -103,6 +104,23 @@ impl ApiMetrics {
             metrics.egress_cache_bytes.clone(),
         );
         metrics
+    }
+
+    /// Registers `mimic_vm_api_requests_total` while sharing egress metrics with `shared` (#586).
+    #[allow(dead_code)]
+    pub fn register_vm(registry: &mut Registry, shared: &ApiMetrics) -> ApiMetrics {
+        let requests = Family::default();
+        registry.register(
+            "vm_api_requests",
+            "Requests answered by the VM sidecar API",
+            requests.clone(),
+        );
+        ApiMetrics {
+            requests,
+            egress_builds: shared.egress_builds.clone(),
+            egress_build_duration: shared.egress_build_duration.clone(),
+            egress_cache_bytes: shared.egress_cache_bytes.clone(),
+        }
     }
 }
 
@@ -334,6 +352,8 @@ pub struct SidecarApi {
     pub mesh: Option<Arc<crate::mesh::Hub>>,
     /// The Gateway view (`GW-49`); true only when `gateway` is enabled and `MIMIC_MESH=on`.
     pub gateway_enabled: bool,
+    /// True on the VM listener (`MIMIC_VM_API_ADDR`, spec §7.11, #586).
+    pub vm: bool,
 }
 
 pub fn router(api: Arc<SidecarApi>) -> Router {
@@ -934,6 +954,8 @@ mod load_tests;
 mod mesh_tests;
 #[cfg(test)]
 mod push_tests;
+#[cfg(test)]
+mod vm_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1105,6 +1127,7 @@ mod tests {
             load: None,
             mesh: None,
             gateway_enabled: false,
+            vm: false,
         });
         Setup {
             router: router(api),

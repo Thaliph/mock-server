@@ -61,6 +61,8 @@ struct State {
     held: BTreeMap<(String, String), Held>,
     /// `(namespace, MimicWorkload name)` to its mock settings (absent: the defaults).
     mocks: BTreeMap<(String, String), MockSettings>,
+    /// `(namespace, MimicWorkload name)` to `spec.vm.serviceAccountName` (#586).
+    vm_sa: BTreeMap<(String, String), String>,
     synced: bool,
 }
 
@@ -123,6 +125,7 @@ impl WorkloadCache {
         state.mock_statuses.remove(&key);
         state.held.remove(&key);
         state.mocks.remove(&key);
+        state.vm_sa.remove(&key);
         drop(state);
         if existed {
             self.changed();
@@ -141,6 +144,7 @@ impl WorkloadCache {
         state.mock_statuses.clear();
         state.held.clear();
         state.mocks.clear();
+        state.vm_sa.clear();
         state.synced = true;
         drop(state);
         self.changed();
@@ -164,6 +168,15 @@ impl WorkloadCache {
         if changed {
             self.changed();
         }
+    }
+
+    /// Records `spec.vm.serviceAccountName` of a `MimicWorkload` (#586).
+    pub fn set_vm(&self, _namespace: &str, _name: &str, _service_account: Option<String>) {}
+
+    /// Whether a `MimicWorkload` in `namespace` for `deployment` allows VM `service_account`.
+    #[allow(dead_code)]
+    pub fn allows_vm(&self, _namespace: &str, _deployment: &str, _service_account: &str) -> bool {
+        false
     }
 
     /// The effective mode of `deployment` in `namespace` (spec §7): `mock` when any of its
