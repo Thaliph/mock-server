@@ -425,7 +425,11 @@ fn gw_04_listener_protocols_and_port() {
         accept(&g).listeners[0].accepted.clone()
     };
     assert_eq!(first(http("http", 80)), cond(true, "Accepted", ""));
-    for p in ["HTTPS", "TLS", "TCP", "UDP", "example.com/proto", "http"] {
+    assert_eq!(
+        first(https("https", 443, None, vec![core_ref("web-tls")])),
+        cond(true, "Accepted", "")
+    );
+    for p in ["TLS", "TCP", "UDP", "example.com/proto", "http"] {
         assert_eq!(
             first(listener("l", p, 80)),
             cond(
