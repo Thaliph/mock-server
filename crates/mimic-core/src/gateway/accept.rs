@@ -332,6 +332,12 @@ fn certificate_ref_error(tls: Option<&ListenerTls>, gw_namespace: &str) -> Optio
                 format!("certificateRefs[{j}] names another namespace"),
             ));
         }
+        if r.name.is_empty() || r.name.starts_with("*.") || !host::valid(&r.name) {
+            return Some(Condition::refused(
+                "InvalidCertificateRef",
+                format!("certificateRefs[{j}] name is not valid"),
+            ));
+        }
     }
     None
 }

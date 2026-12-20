@@ -872,6 +872,35 @@ fn gw_101_certificate_refs_served_semantics_and_16_secret_bound() {
         cond(false, "InvalidCertificateRef", "no certificateRefs")
     );
 
+    // Invalid certificateRefs[0].name values are refused without echoing the name (#469).
+    let long_ref = "a".repeat(254);
+    for invalid_name in [
+        "",
+        "../x",
+        "a/b",
+        "Web-tls",
+        "*.example.com",
+        long_ref.as_str(),
+    ] {
+        g.listeners[0].tls.as_mut().unwrap().certificate_refs = Some(vec![core_ref(invalid_name)]);
+        let bad_name = gateway(&g, &class(), &https_settings());
+        assert_eq!(bad_name.listeners[0].accepted, cond(true, "Accepted", ""));
+        assert_eq!(
+            bad_name.listeners[0].resolved_refs,
+            cond(
+                false,
+                "InvalidCertificateRef",
+                "certificateRefs[0] name is not valid"
+            ),
+            "invalid name {invalid_name:?}"
+        );
+        assert!(
+            !bad_name.listeners[0].served,
+            "invalid name {invalid_name:?}"
+        );
+    }
+    g.listeners[0].tls.as_mut().unwrap().certificate_refs = Some(vec![]);
+
     // Bad ref + GRPCRoute -> ref reason wins; good ref + GRPCRoute -> InvalidRouteKinds and served.
     g.listeners[0].kinds = Some(vec![kind(GATEWAY_GROUP, "GRPCRoute")]);
     let both_bad = gateway(&g, &class(), &https_settings());
