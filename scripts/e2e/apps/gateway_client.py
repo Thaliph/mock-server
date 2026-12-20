@@ -498,6 +498,20 @@ def open_tls_many(ip, port, sni, ctx, n, rcvbuf=0, after_connect=None):
         return list(pool.map(one, range(n)))
 
 
+def tls_closed(sock):
+    """True once the TLS peer closed, reset, or sent plaintext (e.g. 408).
+    Post-handshake TLS 1.3 NewSessionTicket records are consumed by OpenSSL and raise SSLWantReadError."""
+    if sock.fileno() < 0:
+        return True
+    try:
+        sock.recv(1)
+        return True
+    except ssl.SSLWantReadError:
+        return False
+    except (OSError, ssl.SSLError):
+        return True
+
+
 def tls_hold_head(ip, port, sni, ca_file, n, seconds):
     ctx = tls_context(ca_file)
     head = held_head()
@@ -505,7 +519,7 @@ def tls_hold_head(ip, port, sni, ca_file, n, seconds):
     socks = open_tls_many(ip, port, sni, ctx, n, after_connect=head)
     reopened = 0
     for i, sock in enumerate(socks):
-        if closed(sock):
+        if tls_closed(sock):
             sock.close()
             try:
                 socks[i] = open_one_tls(ip, port, sni, ctx, after_connect=head)
@@ -520,7 +534,7 @@ def tls_hold_head(ip, port, sni, ca_file, n, seconds):
     held_start = time.monotonic()
     while time.monotonic() - held_start < seconds:
         for i, sock in enumerate(socks):
-            if closed(sock):
+            if tls_closed(sock):
                 sock.close()
                 try:
                     socks[i] = open_one_tls(ip, port, sni, ctx, after_connect=head)
