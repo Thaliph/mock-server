@@ -810,4 +810,366 @@ gw_case "MIMIC_GATEWAY_NAME other than the label" "MIMIC_GATEWAY_NAME" deploymen
 gw_case "MIMIC_MESH_STALE_AFTER" "$envs" deployment "$C.env += [{name: \"MIMIC_MESH_STALE_AFTER\", value: \"1s\"}]"
 echo "gw_66: the golden objects are admitted and each #457 case is refused naming its field (the chart check is scripts/check-chart.sh)"
 
+# --- GW-119: the policy for HTTPS listeners (#458) ---------------------------------------------------------------------
+log "gw_119: the GW-104 and GW-05 deployments are admitted"
+jq --arg ref "$ref" '.metadata.namespace = "gw-e2e" | .spec.template.spec.containers[0].image = $ref' \
+  "$golden/deployment_https.json" > "$WORK/deployment_https.json"
+gw_admitted "the GW-104 deployment" "$WORK/deployment_https.json"
+gw_admitted "the GW-05 deployment" "$WORK/deployment.json"
+
+log "gw_119: each HTTPS policy case is refused, naming its field"
+hvol="volumes must be mimic-token projected serviceAccountToken"
+hmnt="mounted readOnly at /var/run/secrets/mimic.platform.io and /var/run/mimic/certs/"
+hpsc="the pod securityContext must be exactly"
+gw_case "optional false" "$hvol" deployment_https "$P.volumes[1].secret.optional = false"
+gw_case "defaultMode 420" "$hvol" deployment_https "$P.volumes[1].secret.defaultMode = 420"
+gw_case "items key token" "$hvol" deployment_https "$P.volumes[1].secret.items = [{key: \"token\", path: \"token\"}, {key: \"tls.key\", path: \"tls.key\"}]"
+gw_case "items tls.key only" "$hvol" deployment_https "$P.volumes[1].secret.items = [{key: \"tls.key\", path: \"tls.key\"}]"
+gw_case "cert mount without readOnly" "$hmnt" deployment_https "del($C.volumeMounts[1].readOnly)"
+gw_case "cert mount readOnly false" "$hmnt" deployment_https "$C.volumeMounts[1].readOnly = false"
+gw_case "cert mount with subPath" "$hmnt" deployment_https "$C.volumeMounts[1].subPath = \"tls.crt\""
+gw_case "cert mount at other secret path" "$hmnt" deployment_https "$C.volumeMounts[1].mountPath = \"/var/run/mimic/certs/other\""
+gw_case "cert mount at /etc/ssl" "$hmnt" deployment_https "$C.volumeMounts[1].mountPath = \"/etc/ssl\""
+gw_case "17 mimic-cert volumes" "$hvol" deployment_https \
+  "$P.volumes = [$P.volumes[0]] + [range(0; 17) as \$i | {name: \"mimic-cert-\\(\$i)\", secret: {secretName: \"c\\(\$i)\", optional: true, defaultMode: 288, items: [{key: \"tls.crt\", path: \"tls.crt\"}, {key: \"tls.key\", path: \"tls.key\"}]}}] | $C.volumeMounts = [$C.volumeMounts[0]] + [range(0; 17) as \$i | {name: \"mimic-cert-\\(\$i)\", mountPath: \"/var/run/mimic/certs/c\\(\$i)\", readOnly: true}]"
+gw_case "volume name cert-0" "$hvol" deployment_https "$P.volumes[1].name = \"cert-0\" | $C.volumeMounts[1].name = \"cert-0\""
+gw_case "projected Secret volume" "$hvol" deployment_https \
+  "$P.volumes[1] = {name: \"mimic-cert-0\", projected: {defaultMode: 288, sources: [{secret: {name: \"api-tls\", optional: true}}]}}"
+gw_case "mimic-cert volume without mount" "$hvol" deployment_https "del($C.volumeMounts[1])"
+gw_case "mimic-cert volume with two mounts" "$hvol" deployment_https "$C.volumeMounts += [$C.volumeMounts[1]]"
+gw_case "fsGroup 0" "$hpsc" deployment_https "$P.securityContext.fsGroup = 0"
+gw_case "fsGroup absent with mimic-cert" "$hpsc" deployment_https "del($P.securityContext.fsGroup)"
+gw_case "fsGroup 65532 without mimic-cert" "$hpsc" deployment "$P.securityContext.fsGroup = 65532"
+gw_case "MIMIC_GATEWAY_HTTPS_PORTS valueFrom" "env must hold literal values" deployment_https \
+  "$C.env |= map(if .name == \"MIMIC_GATEWAY_HTTPS_PORTS\" then {name, valueFrom: {fieldRef: {fieldPath: \"metadata.name\"}}} else . end)"
+echo "gw_119: GW-104 and GW-05 admitted and all HTTPS policy cases refused naming their field"
+
+# --- GW-116: HTTPS listeners, SNI, 421, cert volumes, controller RBAC (#458) -------------------------------------------
+gen_cert() {
+  local dir=$1 host=$2
+  mkdir -p "$dir"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+    -subj "/CN=$host" -addext "subjectAltName=DNS:$host" \
+    -keyout "$dir/tls.key" -out "$dir/tls.crt" >/dev/null 2>&1 \
+    || gw_fail "openssl failed to generate certificate for $host"
+}
+put_ca() {
+  local src=$1 dst=$2
+  kubectl -n gw-e2e-client exec -i client -c py -- sh -c "cat > '$dst'" < "$src" \
+    || gw_fail "failed to copy CA cert $src to client:$dst"
+}
+gw_listener_cond() {
+  kubectl -n "$1" get "$2" -o json | jq -r --arg l "$3" --arg t "$4" \
+    '.status.listeners[]? | select(.name == $l) | .conditions[]? | select(.type == $t) | "\(.status) \(.reason)"'
+}
+apply_web_gw() {
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {name: web, namespace: gw-e2e}
+spec:
+  gatewayClassName: mimic
+  listeners:
+    - name: http
+      port: 80
+      protocol: HTTP
+      allowedRoutes: {namespaces: {from: All}}
+$1
+YAML
+}
+apply_tls_route() {
+  local name=$1 listener=$2 host=$3
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: $name, namespace: gw-e2e}
+spec:
+  parentRefs: [{name: web, sectionName: $listener}]
+  hostnames: ["$host"]
+  rules:
+    - backendRefs: [{name: alpha, port: 80}]
+YAML
+}
+
+log "gw_116: create self-signed certs for web.gw.test and api.gw.test"
+gen_cert "$WORK/web1" "web.gw.test"
+gen_cert "$WORK/api" "api.gw.test"
+kubectl -n gw-e2e create secret tls web-tls --cert="$WORK/web1/tls.crt" --key="$WORK/web1/tls.key" >/dev/null
+kubectl -n gw-e2e create secret tls api-tls --cert="$WORK/api/tls.crt" --key="$WORK/api/tls.key" >/dev/null
+put_ca "$WORK/web1/tls.crt" "/tmp/web1.crt"
+put_ca "$WORK/api/tls.crt" "/tmp/api.crt"
+
+log "gw_116: configure HTTPS listeners web and api on port 443"
+apply_web_gw "$(cat <<'YAML'
+    - name: web
+      port: 443
+      protocol: HTTPS
+      hostname: web.gw.test
+      tls:
+        mode: Terminate
+        certificateRefs: [{name: web-tls}]
+    - name: api
+      port: 443
+      protocol: HTTPS
+      hostname: api.gw.test
+      tls:
+        mode: Terminate
+        certificateRefs: [{name: api-tls}]
+YAML
+)"
+apply_tls_route tls-web web web.gw.test
+apply_tls_route tls-api api api.gw.test
+
+gw_tls_programmed() {
+  [[ $(gw_listener_cond gw-e2e gateway/web web Programmed) == "True Programmed" \
+    && $(gw_listener_cond gw-e2e gateway/web api Programmed) == "True Programmed" ]]
+}
+wait_for 60 gw_tls_programmed || gw_fail "gw_116: HTTPS listeners web and api are not Programmed: True within 60 s"
+kubectl -n gw-e2e get svc web-mimic -o json | jq -e '.spec.ports[] | select(.name == "https-443" and .port == 443)' >/dev/null \
+  || gw_fail "gw_116: Service web-mimic lacks port https-443"
+
+web_tls_ok() {
+  local got
+  got=$(gw_py 30 tls_req web-mimic.gw-e2e 443 web.gw.test web.gw.test / /tmp/web1.crt) || return 1
+  jq -e '.status == 200 and .name == "alpha" and (.sha256 | length) == 64' <<<"$got" >/dev/null
+}
+wait_for 60 web_tls_ok || gw_fail "gw_116: HTTPS request to web.gw.test did not succeed"
+web_sha1=$(gw_py 30 tls_req web-mimic.gw-e2e 443 web.gw.test web.gw.test / /tmp/web1.crt | jq -r '.sha256')
+got=$(gw_py 30 tls_req web-mimic.gw-e2e 443 api.gw.test api.gw.test / /tmp/api.crt) || gw_fail "gw_116: api.gw.test request failed"
+jq -e '.status == 200 and .name == "alpha"' <<<"$got" >/dev/null || gw_fail "gw_116: api.gw.test got $got"
+got=$(gw_py 30 tls_req web-mimic.gw-e2e 443 web.gw.test api.gw.test / /tmp/web1.crt) || gw_fail "gw_116: misdirected request failed"
+jq -e '.status == 421' <<<"$got" >/dev/null || gw_fail "gw_116: SNI web.gw.test with Host api.gw.test got $got"
+
+for p in $(live_pods gw-e2e mimic.platform.io/gateway=web); do
+  kubectl -n gw-e2e get pod "$p" -o json | jq -e '
+    .spec.securityContext.fsGroup == 65532
+    and (.spec.volumes | any(.name == "mimic-cert-0" and .secret.defaultMode == 288))
+    and (.spec.volumes | any(.name == "mimic-cert-1" and .secret.defaultMode == 288))
+    and (.spec.containers[0].volumeMounts | any(.name == "mimic-cert-0" and .readOnly == true))
+    and (.spec.containers[0].volumeMounts | any(.name == "mimic-cert-1" and .readOnly == true))
+  ' >/dev/null || gw_fail "gw_116: pod $p lacks mimic-cert-0/1 read-only mode 0440 group 65532"
+done
+can_i_expect no "controller cannot get secrets in gw-e2e" get secrets -n gw-e2e
+echo "gw_116: HTTPS listeners web and api served with SNI, 421 on mismatch, cert volumes 0440/65532, no controller secret RBAC"
+
+# --- GW-117: certificate rotation and missing Secret (#458) ------------------------------------------------------------
+log "gw_117: replace web-tls certificate without restarting gateway pods"
+pods_before=$(live_pods gw-e2e mimic.platform.io/gateway=web | sort)
+gen_cert "$WORK/web2" "web.gw.test"
+put_ca "$WORK/web2/tls.crt" "/tmp/web2.crt"
+kubectl -n gw-e2e create secret tls web-tls --cert="$WORK/web2/tls.crt" --key="$WORK/web2/tls.key" \
+  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+
+web_rotated() {
+  local got
+  got=$(gw_py 15 tls_req web-mimic.gw-e2e 443 web.gw.test web.gw.test / /tmp/web2.crt) || return 1
+  jq -e --arg old "$web_sha1" '.status == 200 and .name == "alpha" and .sha256 != $old' <<<"$got" >/dev/null
+}
+wait_for 150 web_rotated || gw_fail "gw_117: rotated certificate for web.gw.test not served within 150 s"
+[[ $(live_pods gw-e2e mimic.platform.io/gateway=web | sort) == "$pods_before" ]] \
+  || gw_fail "gw_117: gateway pod names changed during rotation"
+[[ $(gw_restarts) == 0 ]] || gw_fail "gw_117: gateway pods restarted during rotation"
+
+log "gw_117: add listener late with missing Secret late-tls"
+apply_web_gw "$(cat <<'YAML'
+    - name: web
+      port: 443
+      protocol: HTTPS
+      hostname: web.gw.test
+      tls:
+        mode: Terminate
+        certificateRefs: [{name: web-tls}]
+    - name: api
+      port: 443
+      protocol: HTTPS
+      hostname: api.gw.test
+      tls:
+        mode: Terminate
+        certificateRefs: [{name: api-tls}]
+    - name: late
+      port: 443
+      protocol: HTTPS
+      hostname: late.gw.test
+      tls:
+        mode: Terminate
+        certificateRefs: [{name: late-tls}]
+YAML
+)"
+apply_tls_route tls-late late late.gw.test
+
+late_status_resolved() {
+  [[ $(gw_listener_cond gw-e2e gateway/web late ResolvedRefs) == "True ResolvedRefs" ]]
+}
+wait_for 60 late_status_resolved || gw_fail "gw_117: listener late is not ResolvedRefs: True"
+gw_http_ok() {
+  local got
+  got=$(gw_py 15 req web-mimic.gw-e2e 80 alpha.gw.test / 1) || return 1
+  jq -e '.counts | keys | any(startswith("200 "))' <<<"$got" >/dev/null
+}
+gw_http_ok || gw_fail "gw_117: HTTP listener on 80 stopped routing with missing late-tls"
+got=$(gw_py 15 tls_req web-mimic.gw-e2e 443 late.gw.test late.gw.test / /tmp/web2.crt) || true
+jq -e '.status == 0' <<<"$got" >/dev/null || gw_fail "gw_117: handshake for missing late-tls succeeded: $got"
+
+late_warn_logged() {
+  kubectl -n gw-e2e logs -l mimic.platform.io/gateway=web --tail=200 \
+    | grep -F "gateway certificate not loaded" | grep -Fq "missing"
+}
+wait_for 60 late_warn_logged || gw_fail "gw_117: missing WARN 'gateway certificate not loaded' with reason missing"
+
+log "gw_117: create late-tls and verify recovery without restart"
+gen_cert "$WORK/late" "late.gw.test"
+put_ca "$WORK/late/tls.crt" "/tmp/late.crt"
+kubectl -n gw-e2e create secret tls late-tls --cert="$WORK/late/tls.crt" --key="$WORK/late/tls.key" >/dev/null
+
+late_ready() {
+  local got
+  got=$(gw_py 15 tls_req web-mimic.gw-e2e 443 late.gw.test late.gw.test / /tmp/late.crt) || return 1
+  jq -e '.status == 200 and .name == "alpha"' <<<"$got" >/dev/null
+}
+wait_for 150 late_ready || gw_fail "gw_117: late.gw.test did not succeed within 150 s after creating late-tls"
+[[ $(gw_restarts) == 0 ]] || gw_fail "gw_117: gateway pods restarted after creating late-tls"
+echo "gw_117: certificate rotated, missing Secret warned without blocking HTTP:80, late Secret recovered with 0 restarts"
+
+# --- GW-118: certificateRefs validation and isolation (#458) -----------------------------------------------------------
+log "gw_118: cross-namespace Secret ref refused even with ReferenceGrant"
+gen_cert "$WORK/other" "xref.gw.test"
+kubectl -n gw-e2e-other create secret tls web-tls --cert="$WORK/other/tls.crt" --key="$WORK/other/tls.key" >/dev/null
+apply_web_gw "$(cat <<'YAML'
+    - name: web
+      port: 443
+      protocol: HTTPS
+      hostname: web.gw.test
+      tls:
+        mode: Terminate
+        certificateRefs: [{name: web-tls}]
+    - name: api
+      port: 443
+      protocol: HTTPS
+      hostname: api.gw.test
+      tls:
+        mode: Terminate
+        certificateRefs: [{name: api-tls}]
+    - name: late
+      port: 443
+      protocol: HTTPS
+      hostname: late.gw.test
+      tls:
+        mode: Terminate
+        certificateRefs: [{name: late-tls}]
+    - name: xref
+      port: 443
+      protocol: HTTPS
+      hostname: xref.gw.test
+      tls:
+        mode: Terminate
+        certificateRefs: [{name: web-tls, namespace: gw-e2e-other}]
+    - name: cmref
+      port: 443
+      protocol: HTTPS
+      hostname: cmref.gw.test
+      tls:
+        mode: Terminate
+        certificateRefs: [{kind: ConfigMap, name: foo}]
+YAML
+)"
+xref_refused() {
+  [[ $(gw_listener_cond gw-e2e gateway/web xref ResolvedRefs) == "False RefNotPermitted" ]]
+}
+cmref_refused() {
+  [[ $(gw_listener_cond gw-e2e gateway/web cmref ResolvedRefs) == "False InvalidCertificateRef" ]]
+}
+wait_for 60 xref_refused || gw_fail "gw_118: cross-namespace ref was not RefNotPermitted"
+wait_for 60 cmref_refused || gw_fail "gw_118: ConfigMap ref was not InvalidCertificateRef"
+
+kubectl apply -f - >/dev/null <<'YAML'
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata: {name: allow-secret, namespace: gw-e2e-other}
+spec:
+  from:
+    - {group: gateway.networking.k8s.io, kind: Gateway, namespace: gw-e2e}
+  to:
+    - {group: "", kind: Secret}
+YAML
+sleep 3
+xref_refused || gw_fail "gw_118: ReferenceGrant must not permit cross-namespace Secret ref"
+for p in $(live_pods gw-e2e mimic.platform.io/gateway=web); do
+  count=$(kubectl -n gw-e2e get pod "$p" -o json | jq '[.spec.volumes[]? | select(.name | startswith("mimic-cert-"))] | length')
+  [[ $count == 3 ]] || gw_fail "gw_118: pod $p has $count cert volumes (expected 3, excluding refused refs)"
+done
+
+kubectl apply -f - >/dev/null <<'YAML'
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {name: bad-tls, namespace: gw-e2e}
+spec:
+  gatewayClassName: mimic
+  listeners:
+    - name: xref
+      port: 443
+      protocol: HTTPS
+      hostname: bad.gw.test
+      tls:
+        mode: Terminate
+        certificateRefs: [{name: web-tls, namespace: gw-e2e-other}]
+YAML
+bad_tls_not_valid() {
+  [[ $(gw_cond gw-e2e gateway/bad-tls Accepted) == "False ListenersNotValid" ]]
+}
+wait_for 60 bad_tls_not_valid || gw_fail "gw_118: Gateway bad-tls is not Accepted: False ListenersNotValid"
+! kubectl -n gw-e2e get deploy bad-tls-mimic >/dev/null 2>&1 || gw_fail "gw_118: bad-tls-mimic Deployment was created"
+kubectl -n gw-e2e delete gateway bad-tls >/dev/null
+kubectl -n gw-e2e-other delete referencegrant allow-secret >/dev/null
+apply_web_gw "$(cat <<'YAML'
+    - name: web
+      port: 443
+      protocol: HTTPS
+      hostname: web.gw.test
+      tls:
+        mode: Terminate
+        certificateRefs: [{name: web-tls}]
+    - name: api
+      port: 443
+      protocol: HTTPS
+      hostname: api.gw.test
+      tls:
+        mode: Terminate
+        certificateRefs: [{name: api-tls}]
+    - name: late
+      port: 443
+      protocol: HTTPS
+      hostname: late.gw.test
+      tls:
+        mode: Terminate
+        certificateRefs: [{name: late-tls}]
+YAML
+)"
+echo "gw_118: cross-namespace Secret ref refused with ReferenceGrant, ConfigMap ref refused, bad-tls got no Deployment"
+
+# --- GW-120: TLS memory-budget smoke test on a real node (#458) --------------------------------------------------------
+log "gw_120: 512 TLS connections held 30 s across fragmented ClientHello, 63 KiB head, and stalled pipeline"
+pod=$(live_pods gw-e2e mimic.platform.io/gateway=web | head -n 1)
+[[ -n $pod ]] || gw_fail "gw_120: no live gateway pod"
+state=$(pod_state)
+ip=${state%% *}
+
+got_ch=$(gw_py 180 tls_hold_ch "$ip" 443 512 30) || gw_fail "gw_120a: tls_hold_ch failed: $got_ch"
+jq -e '.opened == 512 and .cap_bytes == 0 and .cap_closed_s >= 0 and .cap_closed_s < 2
+  and .held_s >= 30 and .readyz_bad == 0' <<<"$got_ch" >/dev/null || gw_fail "gw_120a: $got_ch"
+[[ $(pod_state) == "$state" && $state == *" True@"* ]] || gw_fail "gw_120a: pod changed: $state -> $(pod_state)"
+[[ $(gw_restarts) == 0 ]] || gw_fail "gw_120a: gateway pods restarted"
+
+got_hd=$(gw_py 180 tls_hold_head "$ip" 443 web.gw.test /tmp/web2.crt 512 30) || gw_fail "gw_120b: tls_hold_head failed: $got_hd"
+jq -e '.opened == 512 and .cap_bytes == 0 and .cap_closed_s >= 0 and .cap_closed_s < 2
+  and .held_s >= 30 and .readyz_bad == 0' <<<"$got_hd" >/dev/null || gw_fail "gw_120b: $got_hd"
+[[ $(pod_state) == "$state" && $state == *" True@"* ]] || gw_fail "gw_120b: pod changed: $state -> $(pod_state)"
+[[ $(gw_restarts) == 0 ]] || gw_fail "gw_120b: gateway pods restarted"
+
+got_tp=$(gw_py 180 tls_pipeline "$ip" 443 web.gw.test /tmp/web2.crt 512 30) || gw_fail "gw_120c: tls_pipeline failed: $got_tp"
+jq -e '.opened == 512 and .cap_bytes == 0 and .cap_closed_s >= 0 and .cap_closed_s < 2
+  and .held_s >= 30 and .readyz_bad == 0' <<<"$got_tp" >/dev/null || gw_fail "gw_120c: $got_tp"
+[[ $(pod_state) == "$state" && $state == *" True@"* ]] || gw_fail "gw_120c: pod changed: $state -> $(pod_state)"
+[[ $(gw_restarts) == 0 ]] || gw_fail "gw_120c: gateway pods restarted"
+echo "gw_120: 512 TLS (a/b/c) held 30 s, 513th closed at accept, /readyz 200, 0 restarts: $got_ch / $got_hd / $got_tp"
+
 echo "e2e-gateway passed"
