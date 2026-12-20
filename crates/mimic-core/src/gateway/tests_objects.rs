@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 
 use super::accept::gateway;
-use super::input::Gateway;
+use super::input::{CertificateRef, Gateway, Listener, ListenerTls};
 use super::objects::{Objects, objects};
 use super::testkit::*;
 use super::{ServiceType, Settings};
@@ -277,4 +277,167 @@ fn gw_05_controller_ca_required_and_env_volumes_present() {
 fn gw_07_memory_base_is_48_mib() {
     assert_eq!(super::MEMORY_PER_CONNECTION, 384 * 1024);
     assert_eq!(super::MEMORY_BASE, 48 * 1024 * 1024);
+}
+
+fn cert_ref(entry_name: &str, namespace: Option<&str>) -> CertificateRef {
+    CertificateRef {
+        group: String::new(),
+        kind: "Secret".into(),
+        namespace: namespace.map(Into::into),
+        name: entry_name.into(),
+    }
+}
+
+fn https_listener(name: &str, port: u16, host: Option<&str>, refs: Vec<CertificateRef>) -> Listener {
+    let mut l = listener(name, "HTTPS", port);
+    l.hostname = host.map(Into::into);
+    l.tls = Some(ListenerTls {
+        mode: Some("Terminate".into()),
+        certificate_refs: Some(refs),
+        option_keys: vec![],
+    });
+    l
+}
+
+fn https_settings() -> Settings {
+    Settings {
+        https_enabled: true,
+        ..settings()
+    }
+}
+
+fn https_fixture() -> Gateway {
+    let mut g = gw();
+    g.listeners = vec![
+        http("http", 80),
+        https_listener("web-tls", 443, Some("web.example.com"), vec![cert_ref("web-tls", None)]),
+        https_listener(
+            "api-tls",
+            8443,
+            Some("api.example.com"),
+            vec![cert_ref("api-tls", None), cert_ref("web-tls", None)],
+        ),
+    ];
+    g
+}
+
+#[test]
+fn gw_104_https_deployment_and_service_are_golden() {
+    let s = https_settings();
+    let g = https_fixture();
+    let o = build(&g, &s).expect("accepted HTTPS Gateway has objects");
+    assert_eq!(
+        pretty(&o.deployment),
+        include_str!("golden/deployment_https.json")
+    );
+    assert_eq!(
+        o.service["spec"]["ports"],
+        json!([
+            {"name": "http-80", "port": 80, "protocol": "TCP", "targetPort": 80},
+            {"name": "https-443", "port": 443, "protocol": "TCP", "targetPort": 443},
+            {"name": "https-8443", "port": 8443, "protocol": "TCP", "targetPort": 8443},
+        ])
+    );
+
+    // Hostname change and ref-order change produce byte-identical objects.
+    let mut reordered = g.clone();
+    reordered.listeners[1].hostname = Some("renamed.example.com".into());
+    reordered.listeners[2].tls.as_mut().unwrap().certificate_refs =
+        Some(vec![cert_ref("web-tls", None), cert_ref("api-tls", None)]);
+    let o2 = build(&reordered, &s).expect("accepted");
+    assert_eq!(o.deployment.to_string(), o2.deployment.to_string());
+    assert_eq!(o.service.to_string(), o2.service.to_string());
+    assert_eq!(
+        o.pod_disruption_budget.to_string(),
+        o2.pod_disruption_budget.to_string()
+    );
+}
+
+#[test]
+fn gw_104_http_gateway_has_no_https_additions() {
+    let o = build(&fixture(), &https_settings()).expect("HTTP Gateway accepted");
+    assert_eq!(
+        pretty(&o.deployment),
+        include_str!("golden/deployment.json")
+    );
+    assert_eq!(pretty(&o.service), include_str!("golden/service.json"));
+    assert_eq!(env(&o, "MIMIC_GATEWAY_HTTPS_PORTS"), Value::Null);
+    assert!(
+        o.deployment["spec"]["template"]["spec"]["securityContext"]
+            .get("fsGroup")
+            .is_none()
+    );
+    let vols = o.deployment["spec"]["template"]["spec"]["volumes"]
+        .as_array()
+        .unwrap();
+    assert_eq!(vols.len(), 1);
+}
+
+#[test]
+fn gw_104_switch_off_refuses_https_and_emits_http_only() {
+    let g = https_fixture();
+    let s = settings();
+    assert!(!s.https_enabled);
+    let acc = gateway(&g, &class(), &s);
+    assert_eq!(acc.listeners[1].accepted.reason, "UnsupportedProtocol");
+    assert_eq!(acc.listeners[2].accepted.reason, "UnsupportedProtocol");
+    assert!(acc.listeners[0].served);
+    assert!(!acc.listeners[1].served && !acc.listeners[2].served);
+
+    let o = objects(&g, &acc, &s, CA_PEM).expect("HTTP listener still accepted");
+    assert_eq!(env(&o, "MIMIC_GATEWAY_PORTS"), json!("80"));
+    assert_eq!(env(&o, "MIMIC_GATEWAY_HTTPS_PORTS"), Value::Null);
+    assert!(
+        o.deployment["spec"]["template"]["spec"]["securityContext"]
+            .get("fsGroup")
+            .is_none()
+    );
+    assert_eq!(
+        o.deployment["spec"]["template"]["spec"]["volumes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        o.service["spec"]["ports"],
+        json!([{"name": "http-80", "port": 80, "protocol": "TCP", "targetPort": 80}])
+    );
+}
+
+#[test]
+fn gw_104_unserved_https_listener_adds_no_port_volume_or_fsgroup() {
+    let mut g = gw();
+    g.listeners = vec![
+        http("http", 80),
+        https_listener(
+            "bad-https",
+            443,
+            Some("bad.example.com"),
+            vec![cert_ref("other-tls", Some("other"))],
+        ),
+    ];
+    let s = https_settings();
+    let acc = gateway(&g, &class(), &s);
+    assert!(acc.listeners[1].accepted.ok);
+    assert!(!acc.listeners[1].served);
+    let o = objects(&g, &acc, &s, CA_PEM).expect("HTTP listener served");
+    assert_eq!(env(&o, "MIMIC_GATEWAY_PORTS"), json!("80"));
+    assert_eq!(env(&o, "MIMIC_GATEWAY_HTTPS_PORTS"), Value::Null);
+    assert!(
+        o.deployment["spec"]["template"]["spec"]["securityContext"]
+            .get("fsGroup")
+            .is_none()
+    );
+    assert_eq!(
+        o.deployment["spec"]["template"]["spec"]["volumes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        o.service["spec"]["ports"],
+        json!([{"name": "http-80", "port": 80, "protocol": "TCP", "targetPort": 80}])
+    );
 }
