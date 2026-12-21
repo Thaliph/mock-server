@@ -16,7 +16,6 @@ use super::{ENDPOINT, Peer, REPORT_ENDPOINT, SidecarApi, valid_name};
 pub(super) const MAX_JWT_PAYLOAD: usize = 8 * 1024;
 
 /// Router for the VM listener: serves only the three routes of §7.11.
-#[allow(dead_code)]
 pub fn router(api: Arc<SidecarApi>) -> Router {
     Router::new()
         .route(
