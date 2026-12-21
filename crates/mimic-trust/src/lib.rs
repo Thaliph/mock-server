@@ -63,15 +63,36 @@ pub fn build(root: &Path, env: &Env) -> Result<Report, Error> {
     let fallback = env
         .optional("MIMIC_TRUST_FALLBACK")
         .unwrap_or("/mimic/bin/fallback-ca.pem");
+    build_inner(root, out, Some(ca), Some(fallback), env)
+}
 
-    let root_ca = parse_pem(ca, is_certificate);
-    if root_ca.certs.is_empty() || root_ca.skipped > 0 {
-        return Err(Error::Config(ConfigError::invalid(
-            "MIMIC_TRUST_CA",
-            "<redacted>",
-            "expected PEM certificates",
-        )));
-    }
+/// Builds the host trust bundle for role `external` (spec §7.11): writes the five §7.1 files
+/// into `out` (directory mode `0755`, files `0644`) using the host stores and optional mimic root.
+pub fn build_host(root: &Path, out: &Path, ca: Option<&str>) -> Result<Report, Error> {
+    build_inner(root, out, ca, None, &Env::default())
+}
+
+fn build_inner(
+    root: &Path,
+    out: &Path,
+    ca: Option<&str>,
+    fallback: Option<&str>,
+    env: &Env,
+) -> Result<Report, Error> {
+    let root_certs = match ca {
+        Some(pem) => {
+            let parsed = parse_pem(pem, is_certificate);
+            if parsed.certs.is_empty() || parsed.skipped > 0 {
+                return Err(Error::Config(ConfigError::invalid(
+                    "MIMIC_TRUST_CA",
+                    "<redacted>",
+                    "expected PEM certificates",
+                )));
+            }
+            parsed.certs
+        }
+        None => Vec::new(),
+    };
 
     let mut skipped = 0;
     let mut sources = Vec::new();
@@ -91,10 +112,13 @@ pub fn build(root: &Path, env: &Env) -> Result<Report, Error> {
         }
     }
     let no_image_store = sources.is_empty();
-    if no_image_store && let Some(parsed) = read_pem(root, fallback) {
+    if no_image_store
+        && let Some(fallback_path) = fallback
+        && let Some(parsed) = read_pem(root, fallback_path)
+    {
         skipped += parsed.skipped;
         image.push(parsed.certs);
-        sources.push(fallback.to_string());
+        sources.push(fallback_path.to_string());
     }
     let image_certs = merge(&image.iter().map(Vec::as_slice).collect::<Vec<_>>());
 
@@ -107,12 +131,13 @@ pub fn build(root: &Path, env: &Env) -> Result<Report, Error> {
         node = parsed.certs;
     }
 
-    let bundle = merge(&[&image_certs, &root_ca.certs]);
-    let node_extra = merge(&[&node, &root_ca.certs]);
-    let root_ca = merge(&[&root_ca.certs]);
+    let bundle = merge(&[&image_certs, &root_certs]);
+    let node_extra = merge(&[&node, &root_certs]);
+    let root_ca = merge(&[&root_certs]);
 
     let p12 = truststore(&bundle)?;
     fs::create_dir_all(out).map_err(|e| io(out, e))?;
+    fs::set_permissions(out, fs::Permissions::from_mode(0o755)).map_err(|e| io(out, e))?;
     write(out, "image-ca.pem", encode_pem(&image_certs).as_bytes())?;
     write(out, "mimic-ca.pem", encode_pem(&root_ca).as_bytes())?;
     write(out, "ca-bundle.pem", encode_pem(&bundle).as_bytes())?;
@@ -163,6 +188,13 @@ fn io(path: &Path, e: std::io::Error) -> Error {
 
 fn write(dir: &Path, name: &str, content: &[u8]) -> Result<(), Error> {
     let path = dir.join(name);
-    fs::write(&path, content).map_err(|e| io(&path, e))?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).map_err(|e| io(&path, e))
+    let tmp = dir.join(format!("{name}.tmp"));
+    let res = fs::write(&tmp, content)
+        .and_then(|()| fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)))
+        .and_then(|()| fs::rename(&tmp, &path));
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(io(&path, e));
+    }
+    Ok(())
 }

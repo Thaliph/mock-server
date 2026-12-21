@@ -22,8 +22,8 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use mimic_runtime::testing::{Process, http_get, wait_status};
 use rcgen::{
-    BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256,
-    PublicKeyData, SanType,
+    BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+    PKCS_ECDSA_P256_SHA256, PublicKeyData, SanType, SubjectPublicKeyInfo,
 };
 use serde_json::json;
 use time::OffsetDateTime;
@@ -85,27 +85,19 @@ fn make_fake_pki() -> FakePki {
     }
 }
 
-struct PublicSpki(Vec<u8>);
-impl PublicKeyData for PublicSpki {
-    fn der_bytes(&self) -> &[u8] {
-        &self.0
-    }
-    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
-        &PKCS_ECDSA_P256_SHA256
-    }
-}
-
 fn sign_short_intermediate(
     issuer: &Issuer<'static, KeyPair>,
     spki_b64: &str,
     issued_unix: i64,
 ) -> String {
-    let spki = STANDARD.decode(spki_b64).unwrap();
+    let der = STANDARD.decode(spki_b64).unwrap();
+    let spki = SubjectPublicKeyInfo::from_der(&der).unwrap();
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
     params.not_before = OffsetDateTime::from_unix_timestamp(issued_unix - 3600).unwrap();
     params.not_after = OffsetDateTime::from_unix_timestamp(issued_unix + 3600).unwrap();
-    params.signed_by(&PublicSpki(spki), issuer).unwrap().pem()
+    params.signed_by(&spki, issuer).unwrap().pem()
 }
 
 struct ControllerState {
@@ -365,7 +357,10 @@ async fn vm_10_missing_root_waits_10s_then_saves_on_recovery() {
 
     let started = Instant::now();
     let mut proc = Process::spawn(BIN, &env);
-    let admin = proc.admin_addr();
+    let line = proc.wait_log(Duration::from_secs(15), |v| {
+        v["message"] == "admin listening"
+    });
+    let admin: SocketAddr = line["addr"].as_str().expect("addr field").parse().unwrap();
     let elapsed = started.elapsed();
     wait_status(admin, "/readyz", 200, Duration::from_secs(5));
     assert!(
@@ -416,27 +411,52 @@ async fn vm_12_restarts_into_saved_mock_mode_when_controller_is_stopped() {
         }
     });
 
-    let egress_json = json!({
-        "format": 2,
-        "authorities": {
-            format!("127.0.0.1:{}", up_addr.port()): {
-                "endpoints": [
-                    {
-                        "method": "GET",
-                        "path": "/hello",
-                        "responses": [
-                            {
-                                "status": 200,
-                                "headers": {"content-type": ["text/plain"]},
-                                "body": STANDARD.encode(b"saved-mock-body")
-                            }
-                        ]
-                    }
-                ]
-            }
-        }
-    })
-    .to_string();
+    let egress_json = {
+        use mimic_core::discovery::egress::EgressSet;
+        use mimic_core::discovery::observed::Observation;
+        use mimic_core::discovery::redact::Redactor;
+        use mimic_core::discovery::report::{Direction, Exchange, Limits, Report, Via};
+        use mimic_core::discovery::scope::ScopeKey;
+        let authority = format!("127.0.0.1:{}", up_addr.port());
+        let mut report = Report::new(None);
+        let limits = Limits {
+            max_literals: 8,
+            max_endpoints: 256,
+            max_authorities: 64,
+            sample_budget: 16 << 20,
+        };
+        report.record_at(
+            ScopeKey::Authority(authority),
+            &Via {
+                tls: false,
+                sni: None,
+                dst: Some(up_addr),
+            },
+            &limits,
+            &Redactor::default(),
+            &Exchange {
+                direction: Direction::Outbound,
+                port: up_addr.port(),
+                method: "GET",
+                path: "/hello",
+                status: 200,
+                head_ms: 2,
+                host: None,
+                grpc: false,
+                grpc_schema: None,
+                observation: Observation {
+                    query: "",
+                    req_headers: &[],
+                    req_body: None,
+                    resp_headers: &[("content-type", "text/plain")],
+                    resp_body: Some(b"saved-mock-body"),
+                    resp_trailers: &[],
+                    resp_marks: &[],
+                },
+            },
+        );
+        EgressSet::project(&report).to_json().unwrap()
+    };
 
     let state = Arc::new(ControllerState {
         down: AtomicBool::new(false),
@@ -466,6 +486,14 @@ async fn vm_12_restarts_into_saved_mock_mode_when_controller_is_stopped() {
     proc1.wait_log(Duration::from_secs(8), |v| {
         v["message"] == "mode changed" && v["mode"] == "mock"
     });
+    let saved_deadline = Instant::now() + Duration::from_secs(5);
+    while !trust_dir.join("state/egress.json").is_file() {
+        assert!(
+            Instant::now() < saved_deadline,
+            "state/egress.json was not written after pull"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert!(trust_dir.join("state/mode").is_file());
     assert!(trust_dir.join("state/egress.json").is_file());
     proc1.terminate();
@@ -491,4 +519,78 @@ async fn vm_12_restarts_into_saved_mock_mode_when_controller_is_stopped() {
 
     proc2.terminate();
     let _ = proc2.wait_exit(Duration::from_secs(5));
+}
+
+#[test]
+fn vm_10_external_renewal_at_30m_remaining_and_expiry_no_ca() {
+    use mimic_core::proxy::tls::Validity;
+    use mimic_runtime::metrics::Metrics;
+    use mimic_sidecar::tls::ca::{
+        CaMetrics, CaState, EXTERNAL_RENEW_BEFORE_SECS, external_fetch_due, external_until_renewal,
+    };
+    use std::sync::atomic::AtomicU64;
+
+    let issued: u64 = 1_700_000_000;
+    let window = Validity {
+        not_before: issued - 3600,
+        not_after: issued + 3600,
+    };
+
+    // Exact 30-minute boundary on a 1 h intermediate: not due at >= 1800 s remaining, due at 1799 s.
+    assert_eq!(EXTERNAL_RENEW_BEFORE_SECS, 1800);
+    assert!(!external_fetch_due(Some(window), issued));
+    assert!(!external_fetch_due(Some(window), issued + 1799));
+    assert!(!external_fetch_due(Some(window), issued + 1800));
+    assert!(external_fetch_due(Some(window), issued + 1801));
+    assert_eq!(
+        external_until_renewal(Some(window), issued),
+        Duration::from_secs(1801)
+    );
+    assert_eq!(
+        external_until_renewal(Some(window), issued + 1800),
+        Duration::from_secs(1)
+    );
+
+    // When the intermediate expires without renewal, CaState::usable() becomes false (no_ca).
+    let clock_val = Arc::new(AtomicU64::new(issued));
+    let clock_read = clock_val.clone();
+    let mut metrics = Metrics::new("sidecar", "test");
+    let ca_metrics = CaMetrics::register(&mut metrics);
+    let state = CaState::with_clock(
+        ca_metrics,
+        Arc::new(move || clock_read.load(Ordering::SeqCst)),
+    )
+    .unwrap();
+
+    let mut root_params = CertificateParams::default();
+    root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let root_kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let root_cert = root_params.self_signed(&root_kp).unwrap();
+    let root_issuer = Issuer::new(root_params, root_kp);
+
+    let int_kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let int_pem = sign_short_intermediate(
+        &root_issuer,
+        &STANDARD.encode(int_kp.subject_public_key_info()),
+        issued as i64,
+    );
+    state
+        .install_intermediate(root_cert.der(), int_kp, &int_pem)
+        .unwrap();
+
+    assert!(state.usable());
+    clock_val.store(issued + 1800, Ordering::SeqCst);
+    assert!(state.usable());
+    assert!(!external_fetch_due(
+        state.validity(),
+        clock_val.load(Ordering::SeqCst)
+    ));
+    clock_val.store(issued + 1801, Ordering::SeqCst);
+    assert!(state.usable());
+    assert!(external_fetch_due(
+        state.validity(),
+        clock_val.load(Ordering::SeqCst)
+    ));
+    clock_val.store(issued + 3600, Ordering::SeqCst);
+    assert!(!state.usable(), "expired intermediate must drop to no_ca");
 }

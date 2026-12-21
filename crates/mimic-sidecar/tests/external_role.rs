@@ -6,7 +6,9 @@ mod common;
 
 use std::fs;
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixDatagram;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -221,11 +223,19 @@ fn vm_08_invalid_external_variables_exit_2_naming_the_variable() {
     }
 }
 
+fn seed_saved_root(trust_dir: &Path, pem: &str) {
+    let state = trust_dir.join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(state.join("root.pem"), pem).unwrap();
+}
+
 #[test]
 fn vm_08_external_role_ignores_pod_name_and_invalid_tls_ca() {
     let _logs = capture_logs();
     let cert = controller_cert_dns_only("mimic.mimic-system.svc");
     let dir = tempfile::tempdir().unwrap();
+    seed_saved_root(dir.path(), &cert.ca_pem);
     let auth_file = dir.path().join("auth-cred");
     fs::write(&auth_file, "vm08-cred").unwrap();
     let mut env = base_external_env(
@@ -253,6 +263,7 @@ async fn vm_09_controller_server_name_verifies_san_rotates_token_and_never_logs_
     let (ctrl_addr, seen) = start_fake_controller(&cert).await;
     let url = format!("https://{ctrl_addr}");
     let dir = tempfile::tempdir().unwrap();
+    seed_saved_root(dir.path(), &cert.ca_pem);
     let auth_file = dir.path().join("auth-cred");
     let canary_a = "vm09-cred-canary-alpha-111111";
     let canary_b = "vm09-cred-canary-beta-222222";
@@ -408,6 +419,7 @@ fn vm_11_notify_socket_sends_ready_and_stopping_only_in_external_role() {
     let _logs = capture_logs();
     let cert = controller_cert_dns_only("mimic.mimic-system.svc");
     let dir = tempfile::tempdir().unwrap();
+    seed_saved_root(dir.path(), &cert.ca_pem);
     let auth_file = dir.path().join("auth-cred");
     fs::write(&auth_file, "vm11-cred").unwrap();
 

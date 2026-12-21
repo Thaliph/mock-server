@@ -2215,6 +2215,7 @@ dependencies = [
  "hyper-util",
  "mimic-core",
  "mimic-runtime",
+ "mimic-trust",
  "nix",
  "percent-encoding",
  "prometheus-client",
