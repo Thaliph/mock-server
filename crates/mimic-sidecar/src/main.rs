@@ -51,7 +51,7 @@ fn main() -> ExitCode {
         Ok(tunnel) => tunnel,
         Err(e) => return mimic_runtime::config_failure(BINARY, &e),
     };
-    let (probes, tls, discovery, ship, egress, mode, pod, load, mesh, notify_socket) = match role {
+    let (probes, tls, discovery, ship, egress, mode, pod, load, mesh, external) = match role {
         Role::External => {
             if let Err(e) = validate_external(&env) {
                 return mimic_runtime::config_failure(BINARY, &e);
@@ -91,7 +91,7 @@ fn main() -> ExitCode {
                 None,
                 None,
                 MeshConfig::default(),
-                notify_socket,
+                Some(ExternalOpts { notify_socket }),
             )
         }
         Role::Sidecar => {
@@ -151,7 +151,7 @@ fn main() -> ExitCode {
         probes,
         tls,
         (discovery, ship, egress, mode, pod),
-        (load, mesh, notify_socket),
+        (load, mesh, external),
         &limits,
     ) {
         Ok(()) => ExitCode::SUCCESS,
@@ -163,6 +163,10 @@ fn main() -> ExitCode {
     // Flush the queued lines (the shutdown ones included) before exiting.
     log.finish();
     code
+}
+
+struct ExternalOpts {
+    notify_socket: Option<OsString>,
 }
 
 #[tokio::main]
@@ -178,7 +182,7 @@ async fn run(
         ModeConfig,
         Option<String>,
     ),
-    (load, mesh, notify_socket): (Option<LoadConfig>, MeshConfig, Option<OsString>),
+    (load, mesh, external): (Option<LoadConfig>, MeshConfig, Option<ExternalOpts>),
     limits: &BTreeMap<&'static str, u64>,
 ) -> std::io::Result<()> {
     tracing::info!(version = VERSION, "sidecar starting");
@@ -229,11 +233,18 @@ async fn run(
     );
     mock.register(&mut metrics);
     mock.set_passthrough(passthrough);
+    let external_target = external.as_ref().and_then(|_| egress.target.clone());
+    let notify_socket = external.and_then(|e| e.notify_socket);
     let puller =
         Puller::new(egress, egress_metrics, snapshot.clone()).map_err(std::io::Error::other)?;
     let metrics = Arc::new(metrics);
-    // Readiness does not wait for the CA: until it holds an intermediate, TLS is passed through.
-    let ca = start_ca(&tls, ca_metrics)?;
+    // In role external, fetch/load root.pem and publish trust/host/ before readiness (spec §7.11).
+    let ca = match external_target {
+        Some(ref target) => {
+            tls::external::prepare_external_tls(&tls.trust_dir, target, ca_metrics).await?
+        }
+        None => start_ca(&tls, ca_metrics)?,
+    };
     let interception = Interception::new(
         tls.exclusions.clone(),
         ca,

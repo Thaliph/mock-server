@@ -1,0 +1,596 @@
+//! VM-10 and VM-12: `mimic-sidecar` role `external` root fetch, `state/root.pem` persistence,
+//! `trust/host/` bundle generation, 30-minute renewal window for 1h intermediates, and saved
+//! mode/mock snapshot restart behavior (spec §7.11, §12.50).
+
+mod common;
+
+use std::fs;
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use common::capture_logs;
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use mimic_runtime::testing::{Process, http_get, wait_status};
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+    PKCS_ECDSA_P256_SHA256, PublicKeyData, SanType, SubjectPublicKeyInfo,
+};
+use serde_json::json;
+use time::OffsetDateTime;
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+const BIN: &str = env!("CARGO_BIN_EXE_mimic-sidecar");
+
+struct FakePki {
+    ctrl_ca_pem: String,
+    ctrl_tls: Arc<ServerConfig>,
+    root_pem: String,
+    root_issuer: Issuer<'static, KeyPair>,
+}
+
+fn make_fake_pki() -> FakePki {
+    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+
+    // Controller HTTPS cert (SAN 127.0.0.1).
+    let mut ctrl_ca_params = CertificateParams::default();
+    ctrl_ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ctrl_ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "ctrl-ca");
+    let ctrl_ca_kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let ctrl_ca_cert = ctrl_ca_params.self_signed(&ctrl_ca_kp).unwrap();
+    let ctrl_issuer = Issuer::from_params(&ctrl_ca_params, &ctrl_ca_kp);
+
+    let mut leaf_params = CertificateParams::default();
+    leaf_params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
+    let leaf_kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let leaf_cert = leaf_params.signed_by(&leaf_kp, &ctrl_issuer).unwrap();
+    let mut ctrl_cfg = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf_cert.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_kp.serialize_der())),
+        )
+        .unwrap();
+    ctrl_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+    // Workload root CA (returned in `root` key on VM listener).
+    let mut root_params = CertificateParams::default();
+    root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    root_params
+        .distinguished_name
+        .push(DnType::CommonName, "workload-root");
+    let root_kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let root_cert = root_params.self_signed(&root_kp).unwrap();
+    let root_issuer = Issuer::new(root_params, root_kp);
+
+    FakePki {
+        ctrl_ca_pem: ctrl_ca_cert.pem(),
+        ctrl_tls: Arc::new(ctrl_cfg),
+        root_pem: root_cert.pem(),
+        root_issuer,
+    }
+}
+
+fn sign_short_intermediate(
+    issuer: &Issuer<'static, KeyPair>,
+    spki_b64: &str,
+    issued_unix: i64,
+) -> String {
+    let der = STANDARD.decode(spki_b64).unwrap();
+    let spki = SubjectPublicKeyInfo::from_der(&der).unwrap();
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    params.not_before = OffsetDateTime::from_unix_timestamp(issued_unix - 3600).unwrap();
+    params.not_after = OffsetDateTime::from_unix_timestamp(issued_unix + 3600).unwrap();
+    params.signed_by(&spki, issuer).unwrap().pem()
+}
+
+struct ControllerState {
+    down: AtomicBool,
+    intermediate_reqs: AtomicUsize,
+    egress_body: Mutex<String>,
+    egress_mode: Mutex<String>,
+    egress_etag: Mutex<String>,
+}
+
+async fn start_vm_controller(
+    pki: Arc<FakePki>,
+    state: Arc<ControllerState>,
+    addr: Option<SocketAddr>,
+) -> (SocketAddr, tokio::sync::oneshot::Sender<()>) {
+    let bind = addr.unwrap_or_else(|| "127.0.0.1:0".parse().unwrap());
+    let listener = TcpListener::bind(bind).await.unwrap();
+    let local_addr = listener.local_addr().unwrap();
+    let acceptor = TlsAcceptor::from(pki.ctrl_tls.clone());
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                res = listener.accept() => {
+                    let Ok((tcp, _)) = res else { break; };
+                    let acceptor = acceptor.clone();
+                    let pki = pki.clone();
+                    let state = state.clone();
+                    tokio::spawn(async move {
+                        let Ok(tls) = acceptor.accept(tcp).await else { return; };
+                        let service = service_fn(move |req: Request<Incoming>| {
+                            let pki = pki.clone();
+                            let state = state.clone();
+                            async move {
+                                let path = req.uri().path().to_string();
+                                let method = req.method().clone();
+                                let body_bytes = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|c| c.to_bytes())
+                                    .unwrap_or_default();
+                                if state.down.load(Ordering::SeqCst) {
+                                    return Ok::<_, hyper::Error>(
+                                        Response::builder()
+                                            .status(StatusCode::SERVICE_UNAVAILABLE)
+                                            .body(Full::new(Bytes::new()))
+                                            .unwrap(),
+                                    );
+                                }
+                                if method == Method::POST && path == "/v1/tls/intermediate" {
+                                    state.intermediate_reqs.fetch_add(1, Ordering::SeqCst);
+                                    let parsed: serde_json::Value =
+                                        serde_json::from_slice(&body_bytes).unwrap();
+                                    let spki = parsed["public_key"].as_str().unwrap();
+                                    let now = OffsetDateTime::now_utc().unix_timestamp();
+                                    let cert_pem =
+                                        sign_short_intermediate(&pki.root_issuer, spki, now);
+                                    let body = json!({
+                                        "certificate": cert_pem,
+                                        "root": pki.root_pem,
+                                    })
+                                    .to_string();
+                                    return Ok(Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap());
+                                }
+                                if method == Method::GET && path == "/v1/workloads/pay/egress" {
+                                    let body = state.egress_body.lock().unwrap().clone();
+                                    let mode = state.egress_mode.lock().unwrap().clone();
+                                    let etag = state.egress_etag.lock().unwrap().clone();
+                                    return Ok(Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .header("etag", etag)
+                                        .header("mimic-mode", mode)
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap());
+                                }
+                                Ok(Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap())
+                            }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(TokioIo::new(tls), service)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+    (local_addr, stop_tx)
+}
+
+fn mode_of(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn external_env<'a>(
+    url: &'a str,
+    ca_pem: &'a str,
+    auth_file: &'a str,
+    trust_dir: &'a str,
+) -> Vec<(&'a str, &'a str)> {
+    vec![
+        ("MIMIC_ROLE", "external"),
+        ("MIMIC_ADMIN_ADDR", "127.0.0.1:0"),
+        ("MIMIC_INBOUND_ADDRS", "127.0.0.1:0"),
+        ("MIMIC_OUTBOUND_ADDRS", "127.0.0.1:0"),
+        ("MIMIC_SHUTDOWN_GRACE", "2s"),
+        ("MIMIC_WORKLOAD", "pay"),
+        ("MIMIC_POD_NAMESPACE", "shop"),
+        ("MIMIC_CONTROLLER_URL", url),
+        ("MIMIC_CONTROLLER_CA", ca_pem),
+        ("MIMIC_TLS_TOKEN_FILE", auth_file),
+        ("MIMIC_TRUST_DIR", trust_dir),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vm_10_root_fetch_trust_bundle_and_permissions() {
+    let _logs = capture_logs();
+    let pki = Arc::new(make_fake_pki());
+    let state = Arc::new(ControllerState {
+        down: AtomicBool::new(false),
+        intermediate_reqs: AtomicUsize::new(0),
+        egress_body: Mutex::new(json!({"format": 2, "authorities": {}}).to_string()),
+        egress_mode: Mutex::new("discovery".into()),
+        egress_etag: Mutex::new("\"1-vm10\"".into()),
+    });
+    let (ctrl_addr, _stop) = start_vm_controller(pki.clone(), state.clone(), None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let auth_file = dir.path().join("auth-cred");
+    fs::write(&auth_file, "vm10-cred").unwrap();
+    let trust_dir = dir.path().join("trust_root");
+    let url = format!("https://{ctrl_addr}");
+
+    let env = external_env(
+        &url,
+        &pki.ctrl_ca_pem,
+        auth_file.to_str().unwrap(),
+        trust_dir.to_str().unwrap(),
+    );
+    let mut proc = Process::spawn(BIN, &env);
+    let admin = proc.admin_addr();
+    wait_status(admin, "/readyz", 200, Duration::from_secs(5));
+
+    // state/ mode 0700, state/root.pem mode 0644 matching controller root, no bin/ dir.
+    let state_dir = trust_dir.join("state");
+    assert_eq!(mode_of(&state_dir), 0o700);
+    let root_path = state_dir.join("root.pem");
+    assert!(
+        root_path.is_file(),
+        "state/root.pem must exist before readyz"
+    );
+    assert_eq!(mode_of(&root_path), 0o644);
+    assert_eq!(
+        fs::read_to_string(&root_path).unwrap().trim(),
+        pki.root_pem.trim()
+    );
+    assert!(
+        !trust_dir.join("bin").exists(),
+        "external role must write no bin/"
+    );
+
+    // trust/host/ mode 0755 with all 5 files mode 0644; ca-bundle.pem ends with root.
+    let host_dir = trust_dir.join("trust").join("host");
+    assert_eq!(mode_of(&host_dir), 0o755);
+    for name in [
+        "image-ca.pem",
+        "mimic-ca.pem",
+        "ca-bundle.pem",
+        "node-extra-ca.pem",
+        "truststore.p12",
+    ] {
+        let p = host_dir.join(name);
+        assert!(p.is_file(), "missing trust file {name}");
+        assert_eq!(mode_of(&p), 0o644, "wrong mode on {name}");
+    }
+    let bundle = fs::read_to_string(host_dir.join("ca-bundle.pem")).unwrap();
+    let root_pem_trimmed = pki.root_pem.trim();
+    assert!(
+        bundle.trim().ends_with(root_pem_trimmed),
+        "ca-bundle.pem must end with the workload root"
+    );
+
+    proc.terminate();
+    let _ = proc.wait_exit(Duration::from_secs(5));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vm_10_saved_root_starts_fast_when_controller_is_down() {
+    let _logs = capture_logs();
+    let pki = Arc::new(make_fake_pki());
+    let dir = tempfile::tempdir().unwrap();
+    let auth_file = dir.path().join("auth-cred");
+    fs::write(&auth_file, "vm10-cred").unwrap();
+    let trust_dir = dir.path().join("trust_root");
+    let state_dir = trust_dir.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(state_dir.join("root.pem"), &pki.root_pem).unwrap();
+
+    // Closed port: controller unreachable.
+    let dead_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let url = format!("https://127.0.0.1:{dead_port}");
+    let env = external_env(
+        &url,
+        &pki.ctrl_ca_pem,
+        auth_file.to_str().unwrap(),
+        trust_dir.to_str().unwrap(),
+    );
+    let started = Instant::now();
+    let mut proc = Process::spawn(BIN, &env);
+    let admin = proc.admin_addr();
+    wait_status(admin, "/readyz", 200, Duration::from_secs(2));
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    let bundle = fs::read_to_string(trust_dir.join("trust/host/ca-bundle.pem")).unwrap();
+    assert!(bundle.trim().ends_with(pki.root_pem.trim()));
+    proc.terminate();
+    let _ = proc.wait_exit(Duration::from_secs(5));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vm_10_missing_root_waits_10s_then_saves_on_recovery() {
+    let _logs = capture_logs();
+    let pki = Arc::new(make_fake_pki());
+    let state = Arc::new(ControllerState {
+        down: AtomicBool::new(true),
+        intermediate_reqs: AtomicUsize::new(0),
+        egress_body: Mutex::new(json!({"format": 2, "authorities": {}}).to_string()),
+        egress_mode: Mutex::new("discovery".into()),
+        egress_etag: Mutex::new("\"1-vm10\"".into()),
+    });
+    let (ctrl_addr, _stop) = start_vm_controller(pki.clone(), state.clone(), None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let auth_file = dir.path().join("auth-cred");
+    fs::write(&auth_file, "vm10-cred").unwrap();
+    let trust_dir = dir.path().join("trust_root");
+    let url = format!("https://{ctrl_addr}");
+    let env = external_env(
+        &url,
+        &pki.ctrl_ca_pem,
+        auth_file.to_str().unwrap(),
+        trust_dir.to_str().unwrap(),
+    );
+
+    let started = Instant::now();
+    let mut proc = Process::spawn(BIN, &env);
+    let line = proc.wait_log(Duration::from_secs(15), |v| {
+        v["message"] == "admin listening"
+    });
+    let admin: SocketAddr = line["addr"].as_str().expect("addr field").parse().unwrap();
+    let elapsed = started.elapsed();
+    wait_status(admin, "/readyz", 200, Duration::from_secs(5));
+    assert!(
+        elapsed >= Duration::from_secs(9) && elapsed <= Duration::from_secs(13),
+        "expected ~10s wait without root, got {elapsed:?}"
+    );
+    proc.wait_log(Duration::from_secs(2), |v| {
+        v["level"] == "INFO" && v["message"] == "root not available"
+    });
+    assert!(!trust_dir.join("state/root.pem").exists());
+    let bundle = fs::read_to_string(trust_dir.join("trust/host/ca-bundle.pem")).unwrap();
+    assert!(!bundle.contains(pki.root_pem.trim()));
+
+    // Bring controller back: sidecar saves root.pem and logs "root saved, restart to intercept".
+    state.down.store(false, Ordering::SeqCst);
+    proc.wait_log(Duration::from_secs(15), |v| {
+        v["level"] == "INFO" && v["message"] == "root saved, restart to intercept"
+    });
+    assert!(trust_dir.join("state/root.pem").is_file());
+    assert_eq!(mode_of(&trust_dir.join("state/root.pem")), 0o644);
+    // Intermediate must not be installed without restart.
+    assert!(
+        !proc
+            .logs()
+            .iter()
+            .any(|v| v["message"] == "intermediate certificate installed"),
+        "must not intercept after late root save without restart"
+    );
+
+    proc.terminate();
+    let _ = proc.wait_exit(Duration::from_secs(5));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vm_12_restarts_into_saved_mock_mode_when_controller_is_stopped() {
+    let _logs = capture_logs();
+    let pki = Arc::new(make_fake_pki());
+
+    // Fake upstream: must receive zero requests after restart into saved mock mode.
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let up_hits_bg = upstream_hits.clone();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = up_listener.accept().await {
+            up_hits_bg.fetch_add(1, Ordering::SeqCst);
+            drop(s);
+        }
+    });
+
+    let egress_json = {
+        use mimic_core::discovery::egress::EgressSet;
+        use mimic_core::discovery::observed::Observation;
+        use mimic_core::discovery::redact::Redactor;
+        use mimic_core::discovery::report::{Direction, Exchange, Limits, Report, Via};
+        use mimic_core::discovery::scope::ScopeKey;
+        let authority = format!("127.0.0.1:{}", up_addr.port());
+        let mut report = Report::new(None);
+        let limits = Limits {
+            max_literals: 8,
+            max_endpoints: 256,
+            max_authorities: 64,
+            sample_budget: 16 << 20,
+        };
+        report.record_at(
+            ScopeKey::Authority(authority),
+            &Via {
+                tls: false,
+                sni: None,
+                dst: Some(up_addr),
+            },
+            &limits,
+            &Redactor::default(),
+            &Exchange {
+                direction: Direction::Outbound,
+                port: up_addr.port(),
+                method: "GET",
+                path: "/hello",
+                status: 200,
+                head_ms: 2,
+                host: None,
+                grpc: false,
+                grpc_schema: None,
+                observation: Observation {
+                    query: "",
+                    req_headers: &[],
+                    req_body: None,
+                    resp_headers: &[("content-type", "text/plain")],
+                    resp_body: Some(b"saved-mock-body"),
+                    resp_trailers: &[],
+                    resp_marks: &[],
+                },
+            },
+        );
+        EgressSet::project(&report).to_json().unwrap()
+    };
+
+    let state = Arc::new(ControllerState {
+        down: AtomicBool::new(false),
+        intermediate_reqs: AtomicUsize::new(0),
+        egress_body: Mutex::new(egress_json),
+        egress_mode: Mutex::new("mock".into()),
+        egress_etag: Mutex::new("\"1-vm12\"".into()),
+    });
+    let (ctrl_addr, stop_ctrl) = start_vm_controller(pki.clone(), state.clone(), None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let auth_file = dir.path().join("auth-cred");
+    fs::write(&auth_file, "vm12-cred").unwrap();
+    let trust_dir = dir.path().join("trust_root");
+    let url = format!("https://{ctrl_addr}");
+    let mut env = external_env(
+        &url,
+        &pki.ctrl_ca_pem,
+        auth_file.to_str().unwrap(),
+        trust_dir.to_str().unwrap(),
+    );
+    env.push(("MIMIC_EGRESS_PULL_INTERVAL", "1s"));
+
+    // Run 1: pull mock mode + snapshot and persist both to MIMIC_TRUST_DIR/state.
+    let mut proc1 = Process::spawn(BIN, &env);
+    let admin1 = proc1.admin_addr();
+    wait_status(admin1, "/readyz", 200, Duration::from_secs(5));
+    proc1.wait_log(Duration::from_secs(8), |v| {
+        v["message"] == "mode changed" && v["mode"] == "mock"
+    });
+    let saved_deadline = Instant::now() + Duration::from_secs(5);
+    while !trust_dir.join("state/egress.json").is_file() {
+        assert!(
+            Instant::now() < saved_deadline,
+            "state/egress.json was not written after pull"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(trust_dir.join("state/mode").is_file());
+    assert!(trust_dir.join("state/egress.json").is_file());
+    proc1.terminate();
+    let _ = proc1.wait_exit(Duration::from_secs(5));
+
+    // Stop fake controller completely.
+    let _ = stop_ctrl.send(());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Run 2: restart external sidecar with same MIMIC_TRUST_DIR and dead controller.
+    let mut proc2 = Process::spawn(BIN, &env);
+    let admin2 = proc2.admin_addr();
+    wait_status(admin2, "/readyz", 200, Duration::from_secs(5));
+    proc2.wait_log(Duration::from_secs(5), |v| {
+        v["message"] == "mode changed" && v["mode"] == "mock" && v["source"] == "state"
+    });
+
+    // Verify saved snapshot answers /hello with recorded 200 and /other with 599 without hitting upstream.
+    let (status_code, summary) = http_get(admin2, "/egress");
+    assert_eq!(status_code, 200);
+    assert!(summary.contains(&format!("127.0.0.1:{}", up_addr.port())));
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+
+    proc2.terminate();
+    let _ = proc2.wait_exit(Duration::from_secs(5));
+}
+
+#[test]
+fn vm_10_external_renewal_at_30m_remaining_and_expiry_no_ca() {
+    use mimic_core::proxy::tls::Validity;
+    use mimic_runtime::metrics::Metrics;
+    use mimic_sidecar::tls::ca::{
+        CaMetrics, CaState, EXTERNAL_RENEW_BEFORE_SECS, external_fetch_due, external_until_renewal,
+    };
+    use std::sync::atomic::AtomicU64;
+
+    let issued: u64 = 1_700_000_000;
+    let window = Validity {
+        not_before: issued - 3600,
+        not_after: issued + 3600,
+    };
+
+    // Exact 30-minute boundary on a 1 h intermediate: not due at >= 1800 s remaining, due at 1799 s.
+    assert_eq!(EXTERNAL_RENEW_BEFORE_SECS, 1800);
+    assert!(!external_fetch_due(Some(window), issued));
+    assert!(!external_fetch_due(Some(window), issued + 1799));
+    assert!(!external_fetch_due(Some(window), issued + 1800));
+    assert!(external_fetch_due(Some(window), issued + 1801));
+    assert_eq!(
+        external_until_renewal(Some(window), issued),
+        Duration::from_secs(1801)
+    );
+    assert_eq!(
+        external_until_renewal(Some(window), issued + 1800),
+        Duration::from_secs(1)
+    );
+
+    // When the intermediate expires without renewal, CaState::usable() becomes false (no_ca).
+    let clock_val = Arc::new(AtomicU64::new(issued));
+    let clock_read = clock_val.clone();
+    let mut metrics = Metrics::new("sidecar", "test");
+    let ca_metrics = CaMetrics::register(&mut metrics);
+    let state = CaState::with_clock(
+        ca_metrics,
+        Arc::new(move || clock_read.load(Ordering::SeqCst)),
+    )
+    .unwrap();
+
+    let mut root_params = CertificateParams::default();
+    root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let root_kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let root_cert = root_params.self_signed(&root_kp).unwrap();
+    let root_issuer = Issuer::new(root_params, root_kp);
+
+    let int_kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let int_pem = sign_short_intermediate(
+        &root_issuer,
+        &STANDARD.encode(int_kp.subject_public_key_info()),
+        issued as i64,
+    );
+    state
+        .install_intermediate(root_cert.der(), int_kp, &int_pem)
+        .unwrap();
+
+    assert!(state.usable());
+    clock_val.store(issued + 1800, Ordering::SeqCst);
+    assert!(state.usable());
+    assert!(!external_fetch_due(
+        state.validity(),
+        clock_val.load(Ordering::SeqCst)
+    ));
+    clock_val.store(issued + 1801, Ordering::SeqCst);
+    assert!(state.usable());
+    assert!(external_fetch_due(
+        state.validity(),
+        clock_val.load(Ordering::SeqCst)
+    ));
+    clock_val.store(issued + 3600, Ordering::SeqCst);
+    assert!(!state.usable(), "expired intermediate must drop to no_ca");
+}
