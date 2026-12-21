@@ -641,6 +641,8 @@ struct KubeState {
     unknown: Vec<String>,
     /// The paths of every request, to see what the mesh does not ask (MIMIC_MESH=off).
     seen: Vec<String>,
+    /// Count of `TokenReview` POST requests received by the fake API server.
+    token_reviews: u64,
 }
 
 const SECRET_PATH: &str = "/api/v1/namespaces/mimic-system/secrets/mimic-webhook-tls";
@@ -682,6 +684,7 @@ impl FakeKube {
             config_version: 1,
             unknown: Vec::new(),
             seen: Vec::new(),
+            token_reviews: 0,
         }));
         let shared = state.clone();
         thread::spawn(move || {
@@ -816,6 +819,32 @@ fn kube_connection(stream: TcpStream, state: Arc<Mutex<KubeState>>) {
                     "metadata": {"resourceVersion": state.config_version.to_string()},
                     "items": [config_json(&state)]});
                 (200, list)
+            }
+            ("POST", "/apis/authentication.k8s.io/v1/tokenreviews") => {
+                state.token_reviews += 1;
+                let value = body["spec"]["token"].as_str().unwrap_or_default();
+                let status = if value == "pod-pay-cred" {
+                    serde_json::json!({
+                        "authenticated": true,
+                        "audiences": ["mimic.platform.io"],
+                        "user": {
+                            "username": "system:serviceaccount:shop:default",
+                            "extra": {"authentication.kubernetes.io/pod-name": ["pay-7d9f8b6c4d-x2k9p"]},
+                        }
+                    })
+                } else {
+                    serde_json::json!({"authenticated": false, "error": "invalid"})
+                };
+                (
+                    200,
+                    serde_json::json!({
+                        "apiVersion": "authentication.k8s.io/v1",
+                        "kind": "TokenReview",
+                        "metadata": {},
+                        "spec": {},
+                        "status": status,
+                    }),
+                )
             }
             ("GET", "/apis/mimic.platform.io/v1alpha1/mimicworkloads") => {
                 if query.contains("watch=true") {
@@ -1561,4 +1590,326 @@ fn aex_04_the_exported_source_has_the_environment_only_when_it_is_set() {
     assert_eq!(prod["pinned_at"], "2025-12-09T10:00:00.123Z");
     let none = exported_source(None);
     assert!(none.get("environment").is_none(), "{none}");
+}
+
+fn https_request(
+    tls: &mut Tls,
+    method: &str,
+    path: &str,
+    bearer_val: Option<&str>,
+    body: &[u8],
+) -> (u16, Vec<u8>) {
+    let auth_line = bearer_val
+        .map(|v| format!("Authorization: Bearer {v}\r\n"))
+        .unwrap_or_default();
+    write!(
+        tls,
+        "{method} {path} HTTP/1.1\r\nHost: mimic\r\nContent-Type: application/json\r\n{auth_line}Content-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .unwrap();
+    tls.write_all(body).unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        tls.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head).unwrap();
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let length = head
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .map(|v| v.trim().parse::<usize>().unwrap())
+        })
+        .unwrap_or(0);
+    let mut answer = vec![0; length];
+    tls.read_exact(&mut answer).unwrap();
+    (status, answer)
+}
+
+fn intermediate_payload(deployment: &str) -> Vec<u8> {
+    use base64::Engine;
+    use rcgen::PublicKeyData;
+    let kp = rcgen::KeyPair::generate().unwrap();
+    serde_json::to_vec(&serde_json::json!({
+        "deployment": deployment,
+        "public_key": base64::engine::general_purpose::STANDARD
+            .encode(kp.subject_public_key_info()),
+    }))
+    .unwrap()
+}
+
+#[test]
+fn vm_06_without_addr_binds_no_vm_listener_and_invalid_exits_2() {
+    let (status, _, stderr) = run(
+        BIN,
+        &[],
+        &env(&[
+            ("MIMIC_VALKEY_URL", "redis://127.0.0.1:6379"),
+            ("MIMIC_VM_API_ADDR", "nonsense"),
+        ]),
+    );
+    assert_eq!(status.code(), Some(2));
+    assert!(
+        stderr.contains("MIMIC_VM_API_ADDR") && stderr.contains("nonsense"),
+        "{stderr}"
+    );
+
+    for extra in [vec![], vec![("MIMIC_VM_API_ADDR", "")]] {
+        let valkey = FakeValkey::start("127.0.0.1:0".parse().unwrap());
+        let url = format!("redis://{}", valkey.addr);
+        let kube = FakeKube::start("vm06none");
+        let mut vars = vec![
+            ("MIMIC_VALKEY_URL", url.as_str()),
+            ("KUBECONFIG", &kube.kubeconfig),
+        ];
+        vars.extend(extra);
+        let mut controller = Process::spawn(BIN, &env(&vars));
+        let admin = controller.admin_addr();
+        controller.wait_log(Duration::from_secs(10), |v| {
+            v["message"] == "sidecar api listening"
+        });
+        wait_status(admin, "/readyz", 200, Duration::from_secs(15));
+        assert!(
+            controller
+                .logs()
+                .iter()
+                .all(|v| v["message"] != "vm api listening"),
+            "must not bind VM listener when MIMIC_VM_API_ADDR is unset/empty"
+        );
+        let (code, metrics) = http_get(admin, "/metrics");
+        assert_eq!(code, 200);
+        assert!(
+            !metrics.contains("mimic_vm_api_requests_total"),
+            "must not expose mimic_vm_api_requests_total without VM listener"
+        );
+    }
+}
+
+#[test]
+fn vm_06_vm_listener_budgets_are_isolated_from_in_cluster_listener() {
+    use base64::Engine;
+    // 1. TokenReview budget isolation: 300 bad requests with rate=300 exhaust VM's per-source
+    // TokenReview budget (401 -> 503) without affecting the in-cluster listener (200).
+    let valkey = FakeValkey::start("127.0.0.1:0".parse().unwrap());
+    let url = format!("redis://{}", valkey.addr);
+    let kube = FakeKube::start("vm06review");
+    let mut controller = Process::spawn(
+        BIN,
+        &env(&[
+            ("MIMIC_VALKEY_URL", &url),
+            ("KUBECONFIG", &kube.kubeconfig),
+            ("MIMIC_VM_API_ADDR", "127.0.0.1:0"),
+            ("MIMIC_SIDECAR_API_RATE", "300"),
+        ]),
+    );
+    let admin = controller.admin_addr();
+    let mut addr_of = |message: &str| -> SocketAddr {
+        let line = controller.wait_log(Duration::from_secs(10), |v| v["message"] == message);
+        line["addr"].as_str().expect("addr field").parse().unwrap()
+    };
+    let api = addr_of("sidecar api listening");
+    let vm_api = addr_of("vm api listening");
+    assert_ne!(api, vm_api);
+    wait_status(admin, "/readyz", 200, Duration::from_secs(15));
+    let ca = base64::engine::general_purpose::STANDARD
+        .decode(kube.secret()["ca.crt"].as_str().unwrap())
+        .unwrap();
+
+    let mut vm_conn = tls_client(vm_api, &ca);
+    let (mut unauth, mut unavail) = (0usize, 0usize);
+    for i in 0..300 {
+        let bad = format!("no-such-cred-{i}");
+        let (status, _) = https_request(
+            &mut vm_conn,
+            "POST",
+            "/v1/tls/intermediate",
+            Some(&bad),
+            &[],
+        );
+        match status {
+            401 => unauth += 1,
+            503 => unavail += 1,
+            other => panic!("unexpected VM status {other} at request {i}"),
+        }
+    }
+    // SOURCE_BURST=10 plus SOURCE_PER_SECOND=2 refills over the duration of the 300 requests.
+    assert!(unauth >= 10, "unauth={unauth}");
+    assert!(unavail >= 1, "unavail={unavail}");
+    let reviews_after_vm = kube.state.lock().unwrap().token_reviews;
+    assert_eq!(reviews_after_vm, unauth as u64);
+
+    // In-cluster listener still runs a TokenReview and answers 200 with no `root`.
+    let mut api_conn = tls_client(api, &ca);
+    let (status, body) = https_request(
+        &mut api_conn,
+        "POST",
+        "/v1/tls/intermediate",
+        Some("pod-pay-cred"),
+        &intermediate_payload("pay"),
+    );
+    assert_eq!(status, 200);
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(parsed.get("certificate").is_some());
+    assert!(parsed.get("root").is_none());
+    assert_eq!(
+        kube.state.lock().unwrap().token_reviews,
+        reviews_after_vm + 1
+    );
+
+    let (code, metrics) = http_get(admin, "/metrics");
+    assert_eq!(code, 200);
+    assert!(metrics.contains("mimic_vm_api_requests_total"));
+    assert!(metrics.contains(r#"endpoint="/v1/tls/intermediate",result="unauthenticated""#));
+    assert!(metrics.contains(r#"endpoint="/v1/tls/intermediate",result="unavailable""#));
+    assert!(
+        !metrics.lines().any(|l| {
+            l.starts_with("mimic_sidecar_api_requests_total{")
+                && (l.contains(r#"result="unauthenticated""#)
+                    || l.contains(r#"result="unavailable""#)
+                    || l.contains(r#"result="rate_limited""#))
+        }),
+        "in-cluster counters must not change:\n{metrics}"
+    );
+    drop(controller);
+
+    // 2. Rate-limit isolation: rate=2 triggers 429 on VM listener without touching in-cluster.
+    let valkey2 = FakeValkey::start("127.0.0.1:0".parse().unwrap());
+    let url2 = format!("redis://{}", valkey2.addr);
+    let kube2 = FakeKube::start("vm06rate");
+    let mut controller2 = Process::spawn(
+        BIN,
+        &env(&[
+            ("MIMIC_VALKEY_URL", &url2),
+            ("KUBECONFIG", &kube2.kubeconfig),
+            ("MIMIC_VM_API_ADDR", "127.0.0.1:0"),
+            ("MIMIC_SIDECAR_API_RATE", "2"),
+        ]),
+    );
+    let admin2 = controller2.admin_addr();
+    let mut addr_of2 = |message: &str| -> SocketAddr {
+        let line = controller2.wait_log(Duration::from_secs(10), |v| v["message"] == message);
+        line["addr"].as_str().expect("addr field").parse().unwrap()
+    };
+    let api2 = addr_of2("sidecar api listening");
+    let vm_api2 = addr_of2("vm api listening");
+    wait_status(admin2, "/readyz", 200, Duration::from_secs(15));
+    let ca2 = base64::engine::general_purpose::STANDARD
+        .decode(kube2.secret()["ca.crt"].as_str().unwrap())
+        .unwrap();
+
+    let mut vm_conn2 = tls_client(vm_api2, &ca2);
+    let mut saw_429 = false;
+    for i in 0..8 {
+        let bad = format!("no-such-cred-rate-{i}");
+        let (status, _) = https_request(
+            &mut vm_conn2,
+            "POST",
+            "/v1/tls/intermediate",
+            Some(&bad),
+            &[],
+        );
+        if status == 429 {
+            saw_429 = true;
+        }
+    }
+    assert!(saw_429, "VM listener must return 429 when rate limit spent");
+
+    let mut api_conn2 = tls_client(api2, &ca2);
+    let (status, _) = https_request(
+        &mut api_conn2,
+        "POST",
+        "/v1/tls/intermediate",
+        Some("pod-pay-cred"),
+        &intermediate_payload("pay"),
+    );
+    assert_eq!(status, 200);
+    let (code, metrics2) = http_get(admin2, "/metrics");
+    assert_eq!(code, 200);
+    assert!(
+        metrics2.lines().any(|l| {
+            l.starts_with("mimic_vm_api_requests_total{") && l.contains(r#"result="rate_limited""#)
+        }),
+        "VM metrics must record rate_limited:\n{metrics2}"
+    );
+    assert!(
+        !metrics2.lines().any(|l| {
+            l.starts_with("mimic_sidecar_api_requests_total{")
+                && l.contains(r#"result="rate_limited""#)
+        }),
+        "in-cluster metrics must not record rate_limited:\n{metrics2}"
+    );
+}
+
+#[test]
+fn vm_06_connection_cap_is_separate_from_in_cluster_listener() {
+    const TIMEOUT: Duration = Duration::from_secs(1);
+    let valkey = FakeValkey::start("127.0.0.1:0".parse().unwrap());
+    let url = format!("redis://{}", valkey.addr);
+    let kube = FakeKube::start("vm06conn");
+    let mut controller = Process::spawn(
+        BIN,
+        &env(&[
+            ("MIMIC_VALKEY_URL", &url),
+            ("KUBECONFIG", &kube.kubeconfig),
+            ("MIMIC_VM_API_ADDR", "127.0.0.1:0"),
+            ("MIMIC_WEBHOOK_MAX_CONNECTIONS", "2"),
+            ("MIMIC_WEBHOOK_REQUEST_TIMEOUT", "1s"),
+        ]),
+    );
+    let mut addr_of = |message: &str| -> SocketAddr {
+        let line = controller.wait_log(Duration::from_secs(10), |v| v["message"] == message);
+        line["addr"].as_str().expect("addr field").parse().unwrap()
+    };
+    let api = addr_of("sidecar api listening");
+    let vm_api = addr_of("vm api listening");
+    assert_ne!(api, vm_api);
+
+    // Fill VM listener's 2 connection slots; in-cluster listener must not be blocked.
+    let started = std::time::Instant::now();
+    let mut held = [
+        TcpStream::connect(vm_api).unwrap(),
+        TcpStream::connect(vm_api).unwrap(),
+    ];
+    thread::sleep(Duration::from_millis(100));
+    let mut probe = TcpStream::connect(api).unwrap();
+    assert!(closed_within(&mut probe, TIMEOUT + Duration::from_secs(1)));
+    assert!(
+        started.elapsed() < TIMEOUT * 2,
+        "in-cluster listener was blocked by VM listener"
+    );
+    for stream in &mut held {
+        assert!(closed_within(stream, TIMEOUT + Duration::from_secs(1)));
+    }
+
+    // And the other way round: full in-cluster listener must not block VM listener.
+    let mut held_api = [
+        TcpStream::connect(api).unwrap(),
+        TcpStream::connect(api).unwrap(),
+    ];
+    thread::sleep(Duration::from_millis(100));
+    let at = std::time::Instant::now();
+    let mut vm_probe = TcpStream::connect(vm_api).unwrap();
+    assert!(closed_within(
+        &mut vm_probe,
+        TIMEOUT + Duration::from_secs(1)
+    ));
+    assert!(
+        at.elapsed() < TIMEOUT * 2,
+        "VM listener was blocked by in-cluster listener"
+    );
+    for stream in &mut held_api {
+        assert!(closed_within(stream, TIMEOUT + Duration::from_secs(1)));
+    }
 }

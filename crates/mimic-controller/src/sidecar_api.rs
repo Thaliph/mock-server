@@ -107,7 +107,6 @@ impl ApiMetrics {
     }
 
     /// Registers `mimic_vm_api_requests_total` while sharing egress metrics with `shared` (#586).
-    #[allow(dead_code)]
     pub fn register_vm(registry: &mut Registry, shared: &ApiMetrics) -> ApiMetrics {
         let requests = Family::default();
         registry.register(

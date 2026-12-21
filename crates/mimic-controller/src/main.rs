@@ -47,6 +47,8 @@ struct Config {
     webhook: WebhookConfig,
     tls_ca: tls_ca::TlsCaConfig,
     sidecar_api_addr: SocketAddr,
+    /// `MIMIC_VM_API_ADDR`: optional HTTPS listener for external workloads (§7.11, #586).
+    vm_api_addr: Option<SocketAddr>,
     push: push_config::PushConfig,
     /// The `MIMIC_LOAD_*` settings; `max_runs` 0 disables load tests (spec §7.8).
     load: loadtest::Config,
@@ -64,6 +66,13 @@ fn config(env: &Env) -> Result<Config, ConfigError> {
     let webhook = WebhookConfig::from_env(env, VERSION)?;
     let sidecar_api_addr: SocketAddr =
         env.parse_or("MIMIC_SIDECAR_API_ADDR", DEFAULT_SIDECAR_API)?;
+    let vm_api_addr: Option<SocketAddr> = env
+        .optional("MIMIC_VM_API_ADDR")
+        .map(|v| {
+            v.parse()
+                .map_err(|e| ConfigError::invalid("MIMIC_VM_API_ADDR", v, e))
+        })
+        .transpose()?;
     let push = push_config::PushConfig::from_env(env)?;
     let load = loadtest::Config::from_env(
         env,
@@ -90,6 +99,7 @@ fn config(env: &Env) -> Result<Config, ConfigError> {
         webhook,
         tls_ca: tls_ca::TlsCaConfig::from_env(env)?,
         sidecar_api_addr,
+        vm_api_addr,
         push,
         load,
         mesh,
@@ -163,6 +173,9 @@ async fn run(config: Config) -> std::io::Result<()> {
     let admission_metrics = webhook::AdmissionMetrics::register(metrics.registry_mut());
     let cert_metrics = cert_manager::CertMetrics::register(metrics.registry_mut());
     let api_metrics = sidecar_api::ApiMetrics::register(metrics.registry_mut());
+    let vm_api_metrics = config
+        .vm_api_addr
+        .map(|_| sidecar_api::ApiMetrics::register_vm(metrics.registry_mut(), &api_metrics));
     let seed_metrics = tls_ca::SeedMetrics::register(metrics.registry_mut());
     let store_metrics = store::StoreMetrics::register(metrics.registry_mut());
     let ui_metrics = ui::UiMetrics::register(metrics.registry_mut());
@@ -348,25 +361,51 @@ async fn run(config: Config) -> std::io::Result<()> {
         roots: webhook::RootCache::default(),
         metrics: admission_metrics,
     });
+    let reviewer = Arc::new(sidecar_api::KubeReviewer::new(kube_client));
+    let budget = sidecar_api::BodyBudget::new(config.push.body_budget);
+    let egress = sidecar_api::EgressCache::new(config.push.egress_budget, &api_metrics);
+    let egress_logged = sidecar_api::EgressLogged::default();
     let api = Arc::new(sidecar_api::SidecarApi {
         seed: seed.clone(),
-        reviewer: Arc::new(sidecar_api::KubeReviewer::new(kube_client)),
-        metrics: api_metrics.clone(),
+        reviewer: reviewer.clone(),
+        metrics: api_metrics,
         limiter: sidecar_api::ReviewLimiter::default(),
         rate: sidecar_api::RateLimiter::new(config.push.rate),
         reviews: sidecar_api::ReviewCache::default(),
-        budget: sidecar_api::BodyBudget::new(config.push.body_budget),
-        store,
+        budget: budget.clone(),
+        store: store.clone(),
         workloads: cache.clone(),
         max_report: config.push.max_report,
         max_push_endpoints: config.push.max_push_endpoints,
         max_egress: config.push.max_egress,
-        egress: sidecar_api::EgressCache::new(config.push.egress_budget, &api_metrics),
-        egress_logged: sidecar_api::EgressLogged::default(),
+        egress: egress.clone(),
+        egress_logged: egress_logged.clone(),
         load,
         mesh: mesh.clone(),
         gateway_enabled,
         vm: false,
+    });
+    let vm_api = vm_api_metrics.map(|vm_metrics| {
+        Arc::new(sidecar_api::SidecarApi {
+            seed: seed.clone(),
+            reviewer,
+            metrics: vm_metrics,
+            limiter: sidecar_api::ReviewLimiter::default(),
+            rate: sidecar_api::RateLimiter::new(config.push.rate),
+            reviews: sidecar_api::ReviewCache::default(),
+            budget,
+            store,
+            workloads: cache.clone(),
+            max_report: config.push.max_report,
+            max_push_endpoints: config.push.max_push_endpoints,
+            max_egress: config.push.max_egress,
+            egress,
+            egress_logged,
+            load: None,
+            mesh: None,
+            gateway_enabled: false,
+            vm: true,
+        })
     });
     // The held requests end with the process, within the grace period.
     if let Some(mesh) = mesh {
@@ -403,12 +442,34 @@ async fn run(config: Config) -> std::io::Result<()> {
     tracing::info!(addr = %api_listener.local_addr()?, "sidecar api listening");
     let api_server = tls::serve(
         api_listener,
-        cert,
+        cert.clone(),
         sidecar_api::router(api),
         limits,
         grace,
         shutdown.clone().wait(),
     );
+    // Separate HTTPS listener and budgets for external workloads (§7.11, #586).
+    let vm_server = match (config.vm_api_addr, vm_api) {
+        (Some(vm_addr), Some(vm_api)) => {
+            let vm_listener = tokio::net::TcpListener::bind(vm_addr).await?;
+            tracing::info!(addr = %vm_listener.local_addr()?, "vm api listening");
+            Some(tls::serve(
+                vm_listener,
+                cert,
+                sidecar_api::vm::router(vm_api),
+                limits,
+                grace,
+                shutdown.clone().wait(),
+            ))
+        }
+        _ => None,
+    };
+    let vm_server = async {
+        match vm_server {
+            Some(server) => server.await,
+            None => Ok(()),
+        }
+    };
 
     // Plain HTTP, loopback peers only (spec §7.5).
     let ui_listener = tokio::net::TcpListener::bind(config.push.ui_addr).await?;
@@ -422,7 +483,13 @@ async fn run(config: Config) -> std::io::Result<()> {
         grace,
         shutdown.wait(),
     );
-    tokio::try_join!(webhook_server, api_server, ui_server, admin_server)?;
+    tokio::try_join!(
+        webhook_server,
+        api_server,
+        vm_server,
+        ui_server,
+        admin_server
+    )?;
     Ok(())
 }
 
