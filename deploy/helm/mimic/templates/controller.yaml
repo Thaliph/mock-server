@@ -1,3 +1,14 @@
+{{- if .Values.vm.enabled }}
+{{- if not .Values.vm.sourceRanges }}
+{{- fail "vm.enabled needs vm.sourceRanges (one or more CIDRs)" }}
+{{- end }}
+{{- if not (has .Values.vm.service.type (list "LoadBalancer" "NodePort")) }}
+{{- fail "vm.service.type must be LoadBalancer or NodePort" }}
+{{- end }}
+{{- if and (eq .Values.vm.service.type "NodePort") (not .Values.networkPolicy.enabled) }}
+{{- fail "vm.service.type NodePort requires networkPolicy.enabled=true (NodePort applies no loadBalancerSourceRanges)" }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -155,6 +166,11 @@ spec:
             - name: MIMIC_GATEWAY_RESOURCES
               value: {{ toJson .Values.gateway.resources | quote }}
             {{- end }}
+            {{- if .Values.vm.enabled }}
+            # External VM listener (spec §7.11, #586).
+            - name: MIMIC_VM_API_ADDR
+              value: {{ printf "0.0.0.0:%v" (.Values.vm.port | int64) | quote }}
+            {{- end }}
           ports:
             - name: admin
               containerPort: 8081
@@ -162,6 +178,11 @@ spec:
               containerPort: 8443
             - name: sidecar-api
               containerPort: {{ .Values.controller.sidecarApiPort }}
+            {{- if .Values.vm.enabled }}
+            - name: vm-api
+              containerPort: {{ .Values.vm.port | int64 }}
+              protocol: TCP
+            {{- end }}
             # The read API and UI (spec §7.5) listen on MIMIC_UI_ADDR, 127.0.0.1:8080 by default: loopback only, reached
             # with kubectl port-forward. Declared for information; no Service or NetworkPolicy port exposes it (UI-14).
             - name: mimic-ui
@@ -228,3 +249,33 @@ spec:
     - name: sidecar-api
       port: {{ .Values.controller.sidecarApiPort }}
       targetPort: sidecar-api
+{{- if .Values.vm.enabled }}
+---
+# VM listener Service (spec §7.11, #586): externalTrafficPolicy Local preserves client source IP.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-vm-api
+  labels:
+    {{- include "mimic.labels" . | nindent 4 }}
+    app.kubernetes.io/name: mimic-controller
+  {{- with .Values.vm.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.vm.service.type }}
+  externalTrafficPolicy: Local
+  {{- if eq .Values.vm.service.type "LoadBalancer" }}
+  loadBalancerSourceRanges:
+    {{- toYaml .Values.vm.sourceRanges | nindent 4 }}
+  {{- end }}
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/name: mimic-controller
+  ports:
+    - name: vm-api
+      port: {{ .Values.vm.port | int64 }}
+      targetPort: vm-api
+      protocol: TCP
+{{- end }}

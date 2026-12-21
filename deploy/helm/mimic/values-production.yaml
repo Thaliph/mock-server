@@ -114,3 +114,7 @@ loadTest:
 assets:
   import:
     enabled: false
+
+# External VM listener stays off by default (#586, spec §7.11).
+vm:
+  enabled: false

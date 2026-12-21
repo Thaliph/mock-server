@@ -111,6 +111,14 @@ spec:
                       type: integer
                       format: int64
                       default: 0
+                    instances:
+                      description: VM instances whose last egress answer is within MIMIC_STATUS_POD_WINDOW and carried `mode` (spec §7.11).
+                      type: integer
+                      format: int64
+                    otherInstances:
+                      description: VM instances within the window whose last answer carried another mode (spec §7.11).
+                      type: integer
+                      format: int64
                     relayed:
                       description: >-
                         Destinations `<ip>:<port>` that pods in mock relayed as opaque TCP (spec §7.4, §8), in address order,
@@ -282,3 +290,14 @@ spec:
                         minLength: 1
                         maxLength: 64
                         pattern: '^[A-Za-z0-9_-]+$'
+                vm:
+                  description: External workload on virtual machines (spec §7.11, #586).
+                  type: object
+                  required: [serviceAccountName]
+                  properties:
+                    serviceAccountName:
+                      description: ServiceAccount in the same namespace whose VM credentials act for this workload.
+                      type: string
+                      minLength: 1
+                      maxLength: 253
+                      pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'

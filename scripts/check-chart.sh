@@ -1392,6 +1392,49 @@ env_vars() { # env_vars [helm flags...]: the names of the controller variables, 
 lint environment --set environment=prod
 echo "aex_04: environment renders MIMIC_ENVIRONMENT on the controller, and only when it is set"
 
+# VM-07 (#586): external VM listener values, Service, NetworkPolicy, CRD schema, and RBAC parity.
+[[ -z $(yq 'select(.kind == "Service" and .metadata.name == "mimic-vm-api")' "$tmp/default.yaml") ]] \
+  || fail "vm_07: default render has Service mimic-vm-api"
+[[ -z $(yq -r 'select(.kind == "Deployment" and .metadata.name == "mimic-controller") | .spec.template.spec.containers[0].ports[]?.name' "$tmp/default.yaml" | grep -x vm-api) ]] \
+  || fail "vm_07: default render has container port vm-api"
+[[ -z $(env_vars | grep -x MIMIC_VM_API_ADDR) ]] \
+  || fail "vm_07: default render has MIMIC_VM_API_ADDR"
+if render --set vm.enabled=true > /dev/null 2> "$tmp/vm-err"; then
+  fail "vm_07: vm.enabled=true without vm.sourceRanges did not fail"
+fi
+grep -qF "vm.sourceRanges" "$tmp/vm-err" \
+  || fail "vm_07: failure without vm.sourceRanges does not name vm.sourceRanges: $(cat "$tmp/vm-err")"
+lint vm --set vm.enabled=true --set 'vm.sourceRanges={10.0.0.0/8}'
+render --set vm.enabled=true --set 'vm.sourceRanges={10.0.0.0/8}' > "$tmp/vm-lb.yaml"
+vm_svc=$(yq 'select(.kind == "Service" and .metadata.name == "mimic-vm-api")' "$tmp/vm-lb.yaml")
+[[ -n $vm_svc ]] || fail "vm_07: missing Service mimic-vm-api"
+[[ $(printf '%s\n' "$vm_svc" | yq -o=json -I=0 '[.spec.type, .spec.externalTrafficPolicy, .spec.loadBalancerSourceRanges, (.spec.ports | map([.name, .port, .targetPort, .protocol]))]') == '["LoadBalancer","Local",["10.0.0.0/8"],[["vm-api",8445,"vm-api","TCP"]]]' ]] \
+  || fail "vm_07: Service mimic-vm-api shape mismatch: $vm_svc"
+[[ $(mesh_env MIMIC_VM_API_ADDR --set vm.enabled=true --set 'vm.sourceRanges={10.0.0.0/8}') == "0.0.0.0:8445" ]] \
+  || fail "vm_07: MIMIC_VM_API_ADDR is not 0.0.0.0:8445"
+[[ $(yq -r 'select(.kind == "Deployment" and .metadata.name == "mimic-controller") | .spec.template.spec.containers[0].ports[] | select(.name == "vm-api") | (.containerPort | tostring) + "/" + .protocol' "$tmp/vm-lb.yaml") == "8445/TCP" ]] \
+  || fail "vm_07: controller container port vm-api is not 8445/TCP"
+vm_np_rule=$(yq -o=json -I=0 'select(.kind == "NetworkPolicy" and .metadata.name == "mimic-controller") | .spec.ingress[] | select(.ports[]?.port == 8445)' "$tmp/vm-lb.yaml")
+[[ $vm_np_rule == '{"from":[{"ipBlock":{"cidr":"10.0.0.0/8"}}],"ports":[{"port":8445,"protocol":"TCP"}]}' ]] \
+  || fail "vm_07: controller NetworkPolicy rule for 8445 mismatch: $vm_np_rule"
+render --set vm.enabled=true --set 'vm.sourceRanges={10.0.0.0/8}' --set vm.service.type=NodePort > "$tmp/vm-np.yaml"
+[[ $(yq 'select(.kind == "Service" and .metadata.name == "mimic-vm-api") | .spec | has("loadBalancerSourceRanges")' "$tmp/vm-np.yaml") == "false" ]] \
+  || fail "vm_07: NodePort Service has loadBalancerSourceRanges"
+if render --set vm.enabled=true --set 'vm.sourceRanges={10.0.0.0/8}' --set vm.service.type=NodePort --set networkPolicy.enabled=false > /dev/null 2> "$tmp/vm-err"; then
+  fail "vm_07: NodePort with networkPolicy.enabled=false did not fail"
+fi
+grep -qF "vm.service.type" "$tmp/vm-err" && grep -qF "networkPolicy.enabled" "$tmp/vm-err" \
+  || fail "vm_07: NodePort+no-netpol error does not name vm.service.type and networkPolicy.enabled: $(cat "$tmp/vm-err")"
+render --set vm.enabled=true --set 'vm.sourceRanges={10.0.0.0/8}' --set vm.service.type=NodePort --set networkPolicy.enabled=true > /dev/null \
+  || fail "vm_07: NodePort with networkPolicy.enabled=true failed"
+[[ $(yq -r '.vm.enabled' deploy/helm/mimic/values-production.yaml) == "false" ]] \
+  || fail "vm_07: values-production.yaml does not set vm.enabled: false"
+[[ $(printf '%s\n' "$crd_props" | yq -o=json -I=0 '.spec.properties.vm | [.type, .required, .properties.serviceAccountName.minLength, .properties.serviceAccountName.maxLength, .properties.serviceAccountName.pattern]') == '["object",["serviceAccountName"],1,253,"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"]' ]] \
+  || fail "vm_07: MimicWorkload CRD spec.vm schema mismatch"
+[[ $(printf '%s\n' "$crd_props" | yq -o=json -I=0 '.status.properties.mode.properties | [.instances.type, .instances.format, (.instances | has("default")), .otherInstances.type, .otherInstances.format, (.otherInstances | has("default"))]') == '["integer","int64",false,"integer","int64",false]' ]] \
+  || fail "vm_07: MimicWorkload CRD status.mode.{instances,otherInstances} schema mismatch"
+echo "vm_07: VM listener values, Service, NetworkPolicy, NodePort guard, values-production.yaml, and CRD schema"
+
 # CHT-10: the rules of every Role and ClusterRole of the chart are the rules of scripts/rbac-allowlist.txt, no more and no
 # fewer. Six renders: five of CHT-10 (see CHT-10 in the spec), plus gw-on of GW-21 (the rules of the gateway).
 rbac_rules() { # rbac_rules <rendered file>: "Kind/name|apiGroups|resources|verbs|resourceNames" per rule, each list sorted
@@ -1404,6 +1447,8 @@ render --set loadTest.enabled=true --set image.digest="$digest" --set valkey.ha.
 render --set monitoring.prometheus.enabled=true --set 'monitoring.prometheus.namespaces[0]=apps' > "$tmp/rbac-ns.yaml"
 render --set mesh.enabled=false --set loadTest.enabled=true --set image.digest="$digest" > "$tmp/rbac-nomesh.yaml"
 for f in default prod rbac-all rbac-ns rbac-nomesh gw-on; do rbac_rules "$tmp/$f.yaml"; done | sort -u > "$tmp/rbac-got.txt"
+diff -u <(rbac_rules "$tmp/default.yaml" | sort -u) <(rbac_rules "$tmp/vm-lb.yaml" | sort -u) \
+  || fail "vm_07: RBAC differs with vm.enabled=true"
 sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' scripts/rbac-allowlist.txt | sort -u > "$tmp/rbac-want.txt"
 [[ -s $tmp/rbac-got.txt ]] || fail "cht_10: the render has no Role or ClusterRole rule"
 extra=$(comm -23 "$tmp/rbac-got.txt" "$tmp/rbac-want.txt"); missing=$(comm -13 "$tmp/rbac-got.txt" "$tmp/rbac-want.txt")
