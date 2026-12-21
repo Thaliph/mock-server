@@ -25,6 +25,8 @@ use crate::certs::datetime;
 
 const ROOT_LIFETIME: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 const INTERMEDIATE_LIFETIME: Duration = Duration::from_secs(25 * 3600);
+/// Lifetime after issuance for intermediates issued on the VM listener (§7.11, #586).
+pub const VM_INTERMEDIATE_LIFETIME: Duration = Duration::from_secs(3600);
 /// Certificates are valid from slightly before issuance, against clock skew.
 const SKEW: Duration = Duration::from_secs(3600);
 /// Separates the use of the seed for roots from any other.
@@ -124,6 +126,17 @@ impl Root {
     /// Certifies the P-256 key `spki_der` (SubjectPublicKeyInfo, DER) as a path-length-0
     /// intermediate valid from `now - 1 h` for 25 h. Returns the certificate as PEM.
     pub fn sign_intermediate(&self, spki_der: &[u8], now: SystemTime) -> Result<String, String> {
+        self.sign_intermediate_for(spki_der, now, INTERMEDIATE_LIFETIME)
+    }
+
+    /// Certifies the P-256 key `spki_der` as a path-length-0 intermediate valid from
+    /// `now - 1 h` to `now + lifetime`. Returns the certificate as PEM.
+    pub fn sign_intermediate_for(
+        &self,
+        spki_der: &[u8],
+        now: SystemTime,
+        lifetime: Duration,
+    ) -> Result<String, String> {
         let subject =
             SubjectPublicKeyInfo::from_der(spki_der).map_err(|e| format!("public key: {e}"))?;
         if PublicKeyData::algorithm(&subject) != &PKCS_ECDSA_P256_SHA256 {
@@ -143,7 +156,7 @@ impl Root {
         params.use_authority_key_identifier_extension = true;
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
         params.not_before = datetime(now - SKEW);
-        params.not_after = datetime(now + INTERMEDIATE_LIFETIME);
+        params.not_after = datetime(now + lifetime);
         let certificate = params
             .signed_by(&subject, &self.issuer)
             .map_err(|e| format!("intermediate certificate: {e}"))?;

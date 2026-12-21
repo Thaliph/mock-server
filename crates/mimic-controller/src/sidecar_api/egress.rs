@@ -931,10 +931,8 @@ impl SidecarApi {
             return Err(invalid("deployment"));
         }
         caller.deployment = deployment.to_string();
-        let pod = identity.pod.as_deref().ok_or(FORBIDDEN)?;
-        if !pod_of_deployment(pod, deployment) {
-            return Err(FORBIDDEN);
-        }
+        let pod = self.authorize_caller(headers, &identity, caller)?;
+        self.authorize_workload(&identity, &pod, deployment)?;
         let Some(format) = wanted_format(query) else {
             return Err(invalid("format"));
         };

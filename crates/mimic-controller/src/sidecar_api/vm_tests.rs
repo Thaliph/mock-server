@@ -19,7 +19,7 @@ use x509_parser::pem::parse_x509_pem;
 
 use super::tests::Reviews;
 use super::{
-    AUDIENCE, ApiMetrics, BodyBudget, EgressCache, EgressLogged, ENDPOINT, KubeReviewer, Peer,
+    AUDIENCE, ApiMetrics, BodyBudget, ENDPOINT, EgressCache, EgressLogged, KubeReviewer, Peer,
     RateLimiter, ReviewCache, ReviewLimiter, SidecarApi, vm,
 };
 use crate::store::{Store, StoreConfig, StoreMetrics, keys};
@@ -176,9 +176,9 @@ fn harness(use_real_valkey: bool) -> Harness {
     let ns = unique("shop");
     let pod_cred = "pod-pay-cred".to_string();
     let (client, reviews) = fake_api(ns.clone(), "vm-pay".into(), pod_cred.clone());
-    let reviewer = Arc::new(KubeReviewer::new(Arc::new(tokio::sync::OnceCell::new_with(
-        Some(client),
-    ))));
+    let reviewer = Arc::new(KubeReviewer::new(Arc::new(
+        tokio::sync::OnceCell::new_with(Some(client)),
+    )));
     let seed = Arc::new(SeedSlot::new());
     seed.set(Seed::generate(SystemTime::now()));
 
@@ -301,13 +301,13 @@ fn push_body() -> Vec<u8> {
         &limits,
         &Redactor::default(),
         &Exchange {
-            direction: Direction::Outbound,
-            port: 443,
+            direction: Direction::Inbound,
+            port: 8080,
             method: "GET",
             path: "/v1/items",
             status: 200,
             head_ms: 3,
-            host: Some("api.example.com"),
+            host: Some("pay"),
             grpc: false,
             grpc_schema: None,
             observation: Observation::default(),
@@ -333,6 +333,8 @@ fn intermediate_body(deployment: &str) -> Vec<u8> {
 
 #[tokio::test]
 async fn vm_04_authorisation_push_egress_claims_routes_and_observability() {
+    // Ensure global subscriber init completes before scoped set_default overrides interest.
+    drop(crate::webhook::tests::capture_logs());
     let sink = LogSink::default();
     let subscriber = tracing_subscriber::fmt()
         .json()
@@ -465,7 +467,10 @@ async fn vm_04_authorisation_push_egress_claims_routes_and_observability() {
 
     // Logs & metrics: target sidecar_api, listener vm, pod vm-1, metric counts, no bearer leaked.
     let logs = sink.text();
-    assert!(!logs.contains(&cred), "bearer value must never appear in logs");
+    assert!(
+        !logs.contains(&cred),
+        "bearer value must never appear in logs"
+    );
     assert!(logs.contains(r#""target":"sidecar_api""#));
     assert!(logs.contains(r#""listener":"vm""#));
     assert!(logs.contains(r#""pod":"vm-1""#));
@@ -494,15 +499,30 @@ async fn vm_05_short_intermediate_root_and_in_cluster_isolation() {
     let cert_pem = parsed["certificate"].as_str().expect("certificate");
     let root_pem = parsed["root"].as_str().expect("root on VM listener");
     let expected_root = derive_root(&h.seed.get().unwrap(), &h.ns, "pay").unwrap();
-    assert_eq!(root_pem, expected_root.certificate_pem());
-
     let (_, parsed_cert) = parse_x509_pem(cert_pem.as_bytes()).unwrap();
     let x509 = parsed_cert.parse_x509().unwrap();
     let (_, parsed_root) = parse_x509_pem(root_pem.as_bytes()).unwrap();
     let root_x509 = parsed_root.parse_x509().unwrap();
+    let expected_pem = expected_root.certificate_pem();
+    let (_, parsed_expected) = parse_x509_pem(expected_pem.as_bytes()).unwrap();
+    let expected_x509 = parsed_expected.parse_x509().unwrap();
+    // ECDSA P-256 uses a random nonce per self-sign, so compare TBS bytes and public key SPKI
+    // and verify the returned root's signature under the derived root key.
+    assert_eq!(
+        root_x509.public_key().raw,
+        expected_root.public_key_der().as_slice()
+    );
+    assert_eq!(
+        root_x509.tbs_certificate.as_ref(),
+        expected_x509.tbs_certificate.as_ref()
+    );
+    root_x509
+        .verify_signature(Some(expected_x509.public_key()))
+        .expect("returned root is signed by derived root key");
     x509.verify_signature(Some(root_x509.public_key()))
         .expect("intermediate chains to root");
-    let validity_secs = x509.validity().not_after.timestamp() - x509.validity().not_before.timestamp();
+    let validity_secs =
+        x509.validity().not_after.timestamp() - x509.validity().not_before.timestamp();
     // 1 h skew before + 1 h lifetime after = 7200 s (TLS-07 is 26 h = 93600 s).
     assert_eq!(validity_secs, 7200);
     let now_ts = before
