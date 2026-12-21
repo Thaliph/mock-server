@@ -43,9 +43,55 @@ pub struct HostRedirectConfig {
     pub app_uids: BTreeSet<u32>,
 }
 
+/// Formats a non-empty ascending set of integers as an nftables scalar or anonymous set literal.
+fn nft_set<T: std::fmt::Display>(items: &BTreeSet<T>) -> String {
+    let mut it = items.iter();
+    let Some(first) = it.next() else {
+        return String::new();
+    };
+    if items.len() == 1 {
+        return first.to_string();
+    }
+    let mut out = format!("{{ {first}");
+    for item in it {
+        out.push_str(", ");
+        out.push_str(&item.to_string());
+    }
+    out.push_str(" }");
+    out
+}
+
 /// Atomic `nft -f -` transaction replacing only the `inet mimic` table for host redirection.
-pub fn host_rules(_config: &HostRedirectConfig) -> String {
-    String::new()
+/// Declares the table before deleting it so one transaction succeeds whether or not the table
+/// already exists.
+pub fn host_rules(config: &HostRedirectConfig) -> String {
+    let mut out = String::from("table inet mimic\ndelete table inet mimic\ntable inet mimic {\n");
+    if !config.inbound_ports.is_empty() {
+        let ports = nft_set(&config.inbound_ports);
+        out.push_str(&format!(
+            "    chain inbound {{\n        type nat hook prerouting priority dstnat; policy accept;\n        fib daddr type local tcp dport {ports} redirect to :{}\n    }}\n",
+            config.inbound_port
+        ));
+    }
+    out.push_str(
+        "    chain outbound {\n        type nat hook output priority -100; policy accept;\n        oifname \"lo\" return\n        ip daddr 169.254.0.0/16 return\n        ip6 daddr fe80::/10 return\n",
+    );
+    if !config.app_uids.is_empty() {
+        let uids = nft_set(&config.app_uids);
+        out.push_str(&format!(
+            "        meta skuid {uids} meta l4proto tcp redirect to :{}\n",
+            config.outbound_port
+        ));
+    }
+    out.push_str(
+        "    }\n    chain filter {\n        type filter hook output priority filter; policy accept;\n",
+    );
+    if !config.app_uids.is_empty() {
+        let uids = nft_set(&config.app_uids);
+        out.push_str(&format!("        meta skuid {uids} udp dport 443 reject\n"));
+    }
+    out.push_str("    }\n}\n");
+    out
 }
 
 /// `iptables-restore --noflush` input for `family`. Idempotent: the `MIMIC_*` chains are
@@ -236,7 +282,7 @@ mod tests_host {
         Some(lines[start + 1..end].iter().map(|l| l.trim()).collect())
     }
 
-    fn extract_numbers_after<'a>(line: &'a str, prefix: &str) -> Vec<u64> {
+    fn extract_numbers_after(line: &str, prefix: &str) -> Vec<u64> {
         let rest = line.split_once(prefix).expect("prefix present").1.trim();
         let set_part = if let Some(inner) = rest.strip_prefix('{') {
             inner.split_once('}').expect("closing brace").0
