@@ -165,6 +165,7 @@ async fn setup(rate: u32) -> Setup {
         }),
         mesh: None,
         gateway_enabled: false,
+        vm: false,
     });
     Setup {
         router: router(api.clone()),

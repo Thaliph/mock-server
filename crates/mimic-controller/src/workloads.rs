@@ -61,6 +61,8 @@ struct State {
     held: BTreeMap<(String, String), Held>,
     /// `(namespace, MimicWorkload name)` to its mock settings (absent: the defaults).
     mocks: BTreeMap<(String, String), MockSettings>,
+    /// `(namespace, MimicWorkload name)` to `spec.vm.serviceAccountName` (#586).
+    vm_sa: BTreeMap<(String, String), String>,
     synced: bool,
 }
 
@@ -123,6 +125,7 @@ impl WorkloadCache {
         state.mock_statuses.remove(&key);
         state.held.remove(&key);
         state.mocks.remove(&key);
+        state.vm_sa.remove(&key);
         drop(state);
         if existed {
             self.changed();
@@ -141,6 +144,7 @@ impl WorkloadCache {
         state.mock_statuses.clear();
         state.held.clear();
         state.mocks.clear();
+        state.vm_sa.clear();
         state.synced = true;
         drop(state);
         self.changed();
@@ -164,6 +168,39 @@ impl WorkloadCache {
         if changed {
             self.changed();
         }
+    }
+
+    /// Records `spec.vm.serviceAccountName` of a `MimicWorkload` (#586).
+    pub fn set_vm(&self, namespace: &str, name: &str, service_account: Option<String>) {
+        let mut state = self.write();
+        let key = (namespace.to_string(), name.to_string());
+        if !state.items.contains_key(&key) {
+            return;
+        }
+        let before = state.vm_sa.get(&key).cloned();
+        match service_account {
+            Some(sa) => {
+                state.vm_sa.insert(key.clone(), sa);
+            }
+            None => {
+                state.vm_sa.remove(&key);
+            }
+        }
+        let changed = before.as_ref() != state.vm_sa.get(&key);
+        drop(state);
+        if changed {
+            self.changed();
+        }
+    }
+
+    /// Whether a `MimicWorkload` in `namespace` for `deployment` allows VM `service_account`.
+    pub fn allows_vm(&self, namespace: &str, deployment: &str, service_account: &str) -> bool {
+        let state = self.read();
+        state.items.iter().any(|(key, (d, _, _))| {
+            key.0 == namespace
+                && d == deployment
+                && state.vm_sa.get(key).is_some_and(|sa| sa == service_account)
+        })
     }
 
     /// The effective mode of `deployment` in `namespace` (spec §7): `mock` when any of its
@@ -402,6 +439,7 @@ pub async fn watch(client: kube::Client, cache: Arc<WorkloadCache>) {
     let mut mock_statuses = Vec::new();
     let mut helds = Vec::new();
     let mut mocks = Vec::new();
+    let mut vms = Vec::new();
     while let Some(event) = events.next().await {
         match event {
             Ok(Event::Init) => {
@@ -411,6 +449,7 @@ pub async fn watch(client: kube::Client, cache: Arc<WorkloadCache>) {
                 mock_statuses.clear();
                 helds.clear();
                 mocks.clear();
+                vms.clear();
             }
             Ok(Event::InitApply(object)) => {
                 if let Some(found) = entry(&object) {
@@ -419,6 +458,7 @@ pub async fn watch(client: kube::Client, cache: Arc<WorkloadCache>) {
                     mock_statuses.push((found.0.clone(), found.1.clone(), held_mock(&object)));
                     helds.push((found.0.clone(), found.1.clone(), held_of(&object)));
                     mocks.push((found.0.clone(), found.1.clone(), mock_of(&object)));
+                    vms.push((found.0.clone(), found.1.clone(), vm_of(&object)));
                     listing.push(found);
                 }
             }
@@ -439,6 +479,9 @@ pub async fn watch(client: kube::Client, cache: Arc<WorkloadCache>) {
                 for (ns, name, mock) in std::mem::take(&mut mocks) {
                     cache.set_mock(&ns, &name, mock);
                 }
+                for (ns, name, sa) in std::mem::take(&mut vms) {
+                    cache.set_vm(&ns, &name, sa);
+                }
                 tracing::info!("MimicWorkload cache synced");
             }
             Ok(Event::Apply(object)) => match entry(&object) {
@@ -450,6 +493,7 @@ pub async fn watch(client: kube::Client, cache: Arc<WorkloadCache>) {
                     let (generation, observed, conditions) = held_of(&object);
                     cache.set_held(&ns, &name, generation, observed, conditions);
                     cache.set_mock(&ns, &name, mock_of(&object));
+                    cache.set_vm(&ns, &name, vm_of(&object));
                 }
                 None => remove(&cache, &object),
             },
@@ -549,6 +593,31 @@ fn hundredths(factor: f64) -> Option<u32> {
     let digit = |at: usize| frac.as_bytes().get(at).map_or(0, |d| u32::from(d - b'0'));
     let rounded = u32::from(digit(2) >= 5);
     Some(whole.parse::<u32>().ok()? * 100 + digit(0) * 10 + digit(1) + rounded)
+}
+
+/// `spec.vm.serviceAccountName` of a `MimicWorkload`, validated as a DNS-1123 subdomain.
+pub fn vm_of(object: &DynamicObject) -> Option<String> {
+    let sa = object
+        .data
+        .get("spec")?
+        .get("vm")?
+        .get("serviceAccountName")?
+        .as_str()?;
+    valid_subdomain(sa).then(|| sa.to_string())
+}
+
+fn valid_subdomain(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s.split('.').all(|label| {
+            let b = label.as_bytes();
+            let edge = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+            !b.is_empty()
+                && b.len() <= 63
+                && edge(b[0])
+                && edge(b[b.len() - 1])
+                && b.iter().all(|&c| edge(c) || c == b'-')
+        })
 }
 
 fn entry(object: &DynamicObject) -> Option<Entry> {

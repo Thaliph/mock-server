@@ -120,6 +120,7 @@ fn build_setup(mesh: Option<MeshConfig>, gateway_enabled: bool, rate: u32, feed:
         load: None,
         mesh: hub.clone(),
         gateway_enabled,
+        vm: false,
     });
     if let Some(hub) = hub.as_ref().filter(|_| feed) {
         synced(hub);

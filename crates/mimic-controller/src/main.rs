@@ -366,6 +366,7 @@ async fn run(config: Config) -> std::io::Result<()> {
         load,
         mesh: mesh.clone(),
         gateway_enabled,
+        vm: false,
     });
     // The held requests end with the process, within the grace period.
     if let Some(mesh) = mesh {

@@ -35,7 +35,7 @@ use serde_json::value::RawValue;
 use tokio::sync::OnceCell;
 
 use crate::store::{Outcome, Push, SeqId, Store, StoreError};
-use crate::tls_ca::{SeedSlot, derive_root};
+use crate::tls_ca::{SeedSlot, VM_INTERMEDIATE_LIFETIME, derive_root};
 use crate::workloads::WorkloadCache;
 
 mod admission;
@@ -45,6 +45,7 @@ mod gateway;
 mod gateway_tests;
 pub mod load;
 mod mesh;
+pub mod vm;
 
 pub use admission::{BodyBudget, RateLimiter, ReviewCache};
 pub use egress::Cache as EgressCache;
@@ -103,6 +104,23 @@ impl ApiMetrics {
             metrics.egress_cache_bytes.clone(),
         );
         metrics
+    }
+
+    /// Registers `mimic_vm_api_requests_total` while sharing egress metrics with `shared` (#586).
+    #[allow(dead_code)]
+    pub fn register_vm(registry: &mut Registry, shared: &ApiMetrics) -> ApiMetrics {
+        let requests = Family::default();
+        registry.register(
+            "vm_api_requests",
+            "Requests answered by the VM sidecar API",
+            requests.clone(),
+        );
+        ApiMetrics {
+            requests,
+            egress_builds: shared.egress_builds.clone(),
+            egress_build_duration: shared.egress_build_duration.clone(),
+            egress_cache_bytes: shared.egress_cache_bytes.clone(),
+        }
     }
 }
 
@@ -334,6 +352,8 @@ pub struct SidecarApi {
     pub mesh: Option<Arc<crate::mesh::Hub>>,
     /// The Gateway view (`GW-49`); true only when `gateway` is enabled and `MIMIC_MESH=on`.
     pub gateway_enabled: bool,
+    /// True on the VM listener (`MIMIC_VM_API_ADDR`, spec §7.11, #586).
+    pub vm: bool,
 }
 
 pub fn router(api: Arc<SidecarApi>) -> Router {
@@ -538,6 +558,7 @@ struct PushRequest<'a> {
 /// An authenticated caller.
 struct Identity {
     namespace: String,
+    service_account: Option<String>,
     pod: Option<String>,
 }
 
@@ -557,6 +578,7 @@ impl SidecarApi {
                 tracing::$level!(
                     target: "sidecar_api",
                     endpoint,
+                    listener = self.vm.then_some("vm"),
                     namespace = caller.namespace,
                     pod = caller.pod,
                     deployment = (endpoint != gateway::ENDPOINT).then_some(caller.deployment.as_str()),
@@ -634,19 +656,62 @@ impl SidecarApi {
                 review
             }
         };
-        let namespace = review
+        let (namespace, service_account) = review
             .username
             .strip_prefix("system:serviceaccount:")
             .and_then(|rest| rest.split_once(':'))
-            .map(|(namespace, _)| namespace)
-            .filter(|namespace| !namespace.is_empty())
+            .filter(|(namespace, sa)| !namespace.is_empty() && !sa.is_empty())
             .ok_or(FORBIDDEN)?;
         caller.namespace = namespace.to_string();
         caller.pod = review.pod.clone().unwrap_or_default();
         Ok(Identity {
             namespace: namespace.to_string(),
+            service_account: Some(service_account.to_string()),
             pod: review.pod,
         })
+    }
+
+    /// Steps 3–4 on the VM listener (refuse pod-bound tokens, read Secret-bound instance name
+    /// from the JWT payload and record it as `caller.pod`), or require the pod claim in-cluster.
+    fn authorize_caller(
+        &self,
+        headers: &HeaderMap,
+        identity: &Identity,
+        caller: &mut Caller,
+    ) -> Result<String, Refusal> {
+        if self.vm {
+            if identity.pod.is_some() {
+                return Err(FORBIDDEN);
+            }
+            let instance = bearer(headers)
+                .and_then(vm::secret_instance)
+                .ok_or(FORBIDDEN)?;
+            caller.pod = instance.clone();
+            Ok(instance)
+        } else {
+            identity.pod.clone().ok_or(FORBIDDEN)
+        }
+    }
+
+    /// Step 5 on the VM listener (`MimicWorkload` `spec.vm.serviceAccountName` match) or the
+    /// in-cluster pod-of-deployment check (§7.2, TLS-06).
+    fn authorize_workload(
+        &self,
+        identity: &Identity,
+        pod_or_instance: &str,
+        deployment: &str,
+    ) -> Result<(), Refusal> {
+        if self.vm {
+            let sa = identity.service_account.as_deref().ok_or(FORBIDDEN)?;
+            self.workloads
+                .allows_vm(&identity.namespace, deployment, sa)
+                .then_some(())
+                .ok_or(FORBIDDEN)
+        } else {
+            pod_of_deployment(pod_or_instance, deployment)
+                .then_some(())
+                .ok_or(FORBIDDEN)
+        }
     }
 
     async fn intermediate(
@@ -663,7 +728,10 @@ impl SidecarApi {
         let reason = outcome.as_ref().err().and_then(|r| r.reason);
         self.record(ENDPOINT, &caller, result, reason);
         match outcome {
-            Ok(certificate) => Json(json!({ "certificate": certificate })).into_response(),
+            Ok((certificate, Some(root))) => {
+                Json(json!({ "certificate": certificate, "root": root })).into_response()
+            }
+            Ok((certificate, None)) => Json(json!({ "certificate": certificate })).into_response(),
             Err(refusal) => refusal.into_response(),
         }
     }
@@ -674,9 +742,10 @@ impl SidecarApi {
         peer: Option<std::net::IpAddr>,
         body: Body,
         caller: &mut Caller,
-    ) -> Result<String, Refusal> {
+    ) -> Result<(String, Option<String>), Refusal> {
         self.admit(peer)?;
         let identity = self.authenticate(headers, peer, caller).await?;
+        let pod_or_instance = self.authorize_caller(headers, &identity, caller)?;
 
         let bytes = read_body(body).await?;
         // Parse errors quote the offending value: they are never logged or returned.
@@ -690,21 +759,28 @@ impl SidecarApi {
             .decode(request.public_key.as_bytes())
             .map_err(|_| invalid("public_key"))?;
 
-        let pod = identity.pod.as_deref().ok_or(FORBIDDEN)?;
-        if !pod_of_deployment(pod, &request.deployment) {
-            return Err(FORBIDDEN);
-        }
+        self.authorize_workload(&identity, &pod_or_instance, &request.deployment)?;
         let seed = self.seed.get().ok_or(UNAVAILABLE)?;
         let (namespace, deployment) = (identity.namespace, request.deployment);
+        let is_vm = self.vm;
         // HKDF and ECDSA are CPU work: not on the threads that serve the fail-closed webhook.
         let signed = tokio::task::spawn_blocking(move || {
             let root = derive_root(&seed, &namespace, &deployment).map_err(Signing::Derive)?;
-            root.sign_intermediate(&public_key, SystemTime::now())
-                .map_err(|_| Signing::Key)
+            if is_vm {
+                let cert = root
+                    .sign_intermediate_for(&public_key, SystemTime::now(), VM_INTERMEDIATE_LIFETIME)
+                    .map_err(|_| Signing::Key)?;
+                Ok((cert, Some(root.certificate_pem().to_string())))
+            } else {
+                let cert = root
+                    .sign_intermediate(&public_key, SystemTime::now())
+                    .map_err(|_| Signing::Key)?;
+                Ok((cert, None))
+            }
         })
         .await;
         match signed {
-            Ok(Ok(certificate)) => Ok(certificate),
+            Ok(Ok(pair)) => Ok(pair),
             // The posted key is not one that can be certified.
             Ok(Err(Signing::Key)) => Err(invalid("public_key")),
             Ok(Err(Signing::Derive(e))) => {
@@ -757,10 +833,8 @@ impl SidecarApi {
             return Err(invalid("deployment"));
         }
         caller.deployment = deployment.to_string();
-        let pod = identity.pod.as_deref().ok_or(FORBIDDEN)?;
-        if !pod_of_deployment(pod, deployment) {
-            return Err(FORBIDDEN);
-        }
+        let pod = self.authorize_caller(headers, &identity, caller)?;
+        self.authorize_workload(&identity, &pod, deployment)?;
 
         // Authorised: only now is the body announced, bounded and read.
         let length = content_length(headers)?;
@@ -934,6 +1008,8 @@ mod load_tests;
 mod mesh_tests;
 #[cfg(test)]
 mod push_tests;
+#[cfg(test)]
+mod vm_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1105,6 +1181,7 @@ mod tests {
             load: None,
             mesh: None,
             gateway_enabled: false,
+            vm: false,
         });
         Setup {
             router: router(api),
