@@ -1,0 +1,441 @@
+//! VM-08, VM-09, VM-11: `mimic-sidecar` role `external` configuration validation,
+//! `MIMIC_CONTROLLER_SERVER_NAME` TLS verification with per-request token reload and no token
+//! logging, and systemd `NOTIFY_SOCKET` readiness/shutdown signaling (spec §7.11, §12.50).
+
+mod common;
+
+use std::fs;
+use std::net::SocketAddr;
+use std::os::unix::net::UnixDatagram;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::capture_logs;
+use common::gateway_rig::run_bounded;
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use mimic_runtime::testing::{Process, wait_status};
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256,
+    SanType,
+};
+use serde_json::json;
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+const BIN: &str = env!("CARGO_BIN_EXE_mimic-sidecar");
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+struct ControllerCert {
+    ca_pem: String,
+    server_config: Arc<ServerConfig>,
+}
+
+/// Generates a self-signed CA and a leaf certificate whose ONLY SAN is `dns_san` (no IP SAN).
+fn controller_cert_dns_only(dns_san: &str) -> ControllerCert {
+    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "vm-test-ca");
+    let ca_kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let ca_cert = ca_params.self_signed(&ca_kp).unwrap();
+    let issuer = Issuer::from_params(&ca_params, &ca_kp);
+
+    let mut leaf_params = CertificateParams::default();
+    leaf_params.subject_alt_names = vec![SanType::DnsName(dns_san.try_into().unwrap())];
+    leaf_params
+        .distinguished_name
+        .push(DnType::CommonName, dns_san);
+    let leaf_kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let leaf_cert = leaf_params.signed_by(&leaf_kp, &issuer).unwrap();
+
+    let chain: Vec<CertificateDer<'static>> = vec![leaf_cert.der().clone()];
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_kp.serialize_der()));
+    let mut cfg = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .unwrap();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    ControllerCert {
+        ca_pem: ca_cert.pem(),
+        server_config: Arc::new(cfg),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RecordedReq {
+    method: String,
+    path: String,
+    auth: String,
+}
+
+async fn start_fake_controller(
+    cert: &ControllerCert,
+) -> (SocketAddr, Arc<Mutex<Vec<RecordedReq>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let acceptor = TlsAcceptor::from(cert.server_config.clone());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_bg = seen.clone();
+
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let seen = seen_bg.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let seen = seen.clone();
+                    async move {
+                        let method = req.method().to_string();
+                        let path = req.uri().path().to_string();
+                        let auth = req
+                            .headers()
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string();
+                        let is_report = req.method() == Method::POST && path.ends_with("/report");
+                        let is_egress = req.method() == Method::GET && path.ends_with("/egress");
+                        let _ = req.into_body().collect().await;
+                        seen.lock()
+                            .unwrap()
+                            .push(RecordedReq { method, path, auth });
+
+                        if is_report {
+                            let body = json!({ "applied": true }).to_string();
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        } else if is_egress {
+                            let body = json!({
+                                "format": 2,
+                                "authorities": {},
+                            })
+                            .to_string();
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .header("etag", "\"1-vm09\"")
+                                .header("mimic-mode", "discovery")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap())
+                        } else {
+                            Ok(Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap())
+                        }
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            });
+        }
+    });
+    (addr, seen)
+}
+
+fn base_external_env<'a>(
+    url: &'a str,
+    ca_pem: &'a str,
+    auth_file: &'a str,
+    trust_dir: &'a str,
+) -> Vec<(&'a str, &'a str)> {
+    vec![
+        ("MIMIC_ROLE", "external"),
+        ("MIMIC_ADMIN_ADDR", "127.0.0.1:0"),
+        ("MIMIC_INBOUND_ADDRS", "127.0.0.1:0"),
+        ("MIMIC_OUTBOUND_ADDRS", "127.0.0.1:0"),
+        ("MIMIC_SHUTDOWN_GRACE", "2s"),
+        ("MIMIC_WORKLOAD", "pay"),
+        ("MIMIC_POD_NAMESPACE", "shop"),
+        ("MIMIC_CONTROLLER_URL", url),
+        ("MIMIC_CONTROLLER_CA", ca_pem),
+        ("MIMIC_TLS_TOKEN_FILE", auth_file),
+        ("MIMIC_TRUST_DIR", trust_dir),
+    ]
+}
+
+#[test]
+fn vm_08_invalid_external_variables_exit_2_naming_the_variable() {
+    let cert = controller_cert_dns_only("mimic.mimic-system.svc");
+    let dir = tempfile::tempdir().unwrap();
+    let auth_file = dir.path().join("auth-cred");
+    fs::write(&auth_file, "vm08-cred").unwrap();
+    let url = "https://127.0.0.1:18445";
+    let trust = dir.path().to_str().unwrap();
+    let auth_str = auth_file.to_str().unwrap();
+
+    let cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        ("MIMIC_WORKLOAD", vec![]),
+        ("MIMIC_POD_NAMESPACE", vec![]),
+        ("MIMIC_CONTROLLER_URL", vec![]),
+        ("MIMIC_CONTROLLER_CA", vec![]),
+        ("MIMIC_MESH", vec![("MIMIC_MESH", "on")]),
+        ("MIMIC_LOAD_ENABLED", vec![("MIMIC_LOAD_ENABLED", "1")]),
+        ("MIMIC_LOAD_ENABLED", vec![("MIMIC_LOAD_ENABLED", "0")]),
+        (
+            "MIMIC_CONTROLLER_SERVER_NAME",
+            vec![("MIMIC_CONTROLLER_SERVER_NAME", "not a dns name")],
+        ),
+        (
+            "MIMIC_CONTROLLER_SERVER_NAME",
+            vec![("MIMIC_CONTROLLER_SERVER_NAME", "*.mimic.svc")],
+        ),
+        (
+            "MIMIC_CONTROLLER_SERVER_NAME",
+            vec![("MIMIC_CONTROLLER_SERVER_NAME", "127.0.0.1")],
+        ),
+    ];
+
+    for (var, overrides) in cases {
+        let mut env = base_external_env(url, &cert.ca_pem, auth_str, trust);
+        if overrides.is_empty() {
+            env.retain(|(k, _)| *k != var);
+        } else {
+            env.retain(|(k, _)| *k != var);
+            env.extend(overrides);
+        }
+        let (code, _out, err) = run_bounded(&env);
+        assert_eq!(code, Some(2), "{var}: expected exit 2, stderr={err}");
+        assert!(
+            err.contains(var),
+            "{var}: stderr must name the variable, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn vm_08_external_role_ignores_pod_name_and_invalid_tls_ca() {
+    let _logs = capture_logs();
+    let cert = controller_cert_dns_only("mimic.mimic-system.svc");
+    let dir = tempfile::tempdir().unwrap();
+    let auth_file = dir.path().join("auth-cred");
+    fs::write(&auth_file, "vm08-cred").unwrap();
+    let mut env = base_external_env(
+        "https://127.0.0.1:18445",
+        &cert.ca_pem,
+        auth_file.to_str().unwrap(),
+        dir.path().to_str().unwrap(),
+    );
+    // Explicitly omit MIMIC_POD_NAME and pass non-PEM text for MIMIC_TLS_CA.
+    env.push(("MIMIC_TLS_CA", "definitely-not-a-pem"));
+    env.push(("MIMIC_APP_PROBES", "not-json"));
+    env.push(("MIMIC_POD_IP", "not-an-ip"));
+
+    let mut sidecar = Process::spawn(BIN, &env);
+    let admin = sidecar.admin_addr();
+    wait_status(admin, "/readyz", 200, Duration::from_secs(5));
+    sidecar.terminate();
+    let _ = sidecar.wait_exit(Duration::from_secs(5));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vm_09_controller_server_name_verifies_san_rotates_token_and_never_logs_canary() {
+    let _logs = capture_logs();
+    let cert = controller_cert_dns_only("mimic.mimic-system.svc");
+    let (ctrl_addr, seen) = start_fake_controller(&cert).await;
+    let url = format!("https://{ctrl_addr}");
+    let dir = tempfile::tempdir().unwrap();
+    let auth_file = dir.path().join("auth-cred");
+    let canary_a = "vm09-cred-canary-alpha-111111";
+    let canary_b = "vm09-cred-canary-beta-222222";
+    fs::write(&auth_file, canary_a).unwrap();
+
+    // 1. With MIMIC_CONTROLLER_SERVER_NAME: pull and push succeed and rotate auth file live.
+    let mut env = base_external_env(
+        &url,
+        &cert.ca_pem,
+        auth_file.to_str().unwrap(),
+        dir.path().to_str().unwrap(),
+    );
+    env.push(("MIMIC_CONTROLLER_SERVER_NAME", "mimic.mimic-system.svc"));
+    env.push(("MIMIC_EGRESS_PULL_INTERVAL", "1s"));
+    env.push(("MIMIC_DISCOVERY_PUSH_INTERVAL", "1s"));
+
+    let mut sidecar = Process::spawn(BIN, &env);
+    let admin = sidecar.admin_addr();
+    wait_status(admin, "/readyz", 200, Duration::from_secs(5));
+
+    // Trigger one inbound HTTP request through the sidecar listener so discovery ships a report.
+    let inbound_line = sidecar.wait_log(Duration::from_secs(5), |v| {
+        v["message"] == "tunnel listening" && v["direction"] == "inbound"
+    });
+    let inbound_addr: SocketAddr = inbound_line["addr"].as_str().unwrap().parse().unwrap();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(1),
+        tokio::net::TcpStream::connect(inbound_addr),
+    )
+    .await;
+
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let reqs = seen.lock().unwrap();
+        let has_pull = reqs
+            .iter()
+            .any(|r| r.method == "GET" && r.path == "/v1/workloads/pay/egress");
+        let has_push = reqs
+            .iter()
+            .any(|r| r.method == "POST" && r.path == "/v1/workloads/pay/report");
+        if has_pull && has_push {
+            break;
+        }
+        drop(reqs);
+        assert!(
+            Instant::now() < deadline,
+            "expected both egress pull and discovery push with MIMIC_CONTROLLER_SERVER_NAME"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let expected_a = format!("Bearer {canary_a}");
+    let expected_b = format!("Bearer {canary_b}");
+    let first_count = {
+        let reqs = seen.lock().unwrap();
+        assert!(
+            reqs.iter().all(|r| r.auth == expected_a),
+            "all initial requests must carry the first credential"
+        );
+        reqs.len()
+    };
+
+    // Rotate credential file in place without restart.
+    fs::write(&auth_file, canary_b).unwrap();
+    let rot_deadline = Instant::now() + TIMEOUT;
+    loop {
+        let reqs = seen.lock().unwrap();
+        if reqs.len() > first_count && reqs[first_count..].iter().any(|r| r.auth == expected_b) {
+            break;
+        }
+        drop(reqs);
+        assert!(
+            Instant::now() < rot_deadline,
+            "next request must carry rotated credential without restart"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    sidecar.terminate();
+    let _ = sidecar.wait_exit(Duration::from_secs(5));
+    for line in sidecar.lines() {
+        assert!(!line.contains(canary_a), "log leaked initial credential");
+        assert!(!line.contains(canary_b), "log leaked rotated credential");
+    }
+
+    // 2. Without MIMIC_CONTROLLER_SERVER_NAME: fails TLS hostname verification and logs WARN.
+    let mut env_no_sni = base_external_env(
+        &url,
+        &cert.ca_pem,
+        auth_file.to_str().unwrap(),
+        dir.path().to_str().unwrap(),
+    );
+    env_no_sni.push(("MIMIC_EGRESS_PULL_INTERVAL", "1s"));
+    env_no_sni.push(("MIMIC_DISCOVERY_PUSH_INTERVAL", "1s"));
+    let mut sidecar2 = Process::spawn(BIN, &env_no_sni);
+    let admin2 = sidecar2.admin_addr();
+    wait_status(admin2, "/readyz", 200, Duration::from_secs(5));
+    let warn = sidecar2.wait_log(Duration::from_secs(8), |v| {
+        v["level"] == "WARN"
+            && (v["message"] == "egress pull failed" || v["message"] == "report push failed")
+    });
+    assert!(warn["message"].is_string());
+    sidecar2.terminate();
+    let _ = sidecar2.wait_exit(Duration::from_secs(5));
+    for line in sidecar2.lines() {
+        assert!(!line.contains(canary_b), "log leaked rotated credential");
+    }
+}
+
+#[test]
+fn vm_11_notify_socket_sends_ready_and_stopping_only_in_external_role() {
+    let _logs = capture_logs();
+    let cert = controller_cert_dns_only("mimic.mimic-system.svc");
+    let dir = tempfile::tempdir().unwrap();
+    let auth_file = dir.path().join("auth-cred");
+    fs::write(&auth_file, "vm11-cred").unwrap();
+
+    // 1. Role external with NOTIFY_SOCKET receives READY=1 once and STOPPING=1 at SIGTERM.
+    let sock_path = dir.path().join("notify-ext.sock");
+    let sock = UnixDatagram::bind(&sock_path).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    let mut env = base_external_env(
+        "https://127.0.0.1:18445",
+        &cert.ca_pem,
+        auth_file.to_str().unwrap(),
+        dir.path().to_str().unwrap(),
+    );
+    env.push(("NOTIFY_SOCKET", sock_path.to_str().unwrap()));
+    let mut ext = Process::spawn(BIN, &env);
+    let admin = ext.admin_addr();
+    wait_status(admin, "/readyz", 200, Duration::from_secs(5));
+
+    let mut buf = [0u8; 64];
+    let n = sock.recv(&mut buf).expect("expected READY=1 datagram");
+    assert_eq!(&buf[..n], b"READY=1");
+
+    ext.terminate();
+    let n2 = sock.recv(&mut buf).expect("expected STOPPING=1 datagram");
+    assert_eq!(&buf[..n2], b"STOPPING=1");
+    let _ = ext.wait_exit(Duration::from_secs(5));
+
+    sock.set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    assert!(
+        sock.recv(&mut buf).is_err(),
+        "READY=1 must be sent only once"
+    );
+
+    // 2. Role external without NOTIFY_SOCKET starts and stops cleanly.
+    let env_no_notify = base_external_env(
+        "https://127.0.0.1:18445",
+        &cert.ca_pem,
+        auth_file.to_str().unwrap(),
+        dir.path().to_str().unwrap(),
+    );
+    let mut ext2 = Process::spawn(BIN, &env_no_notify);
+    let admin2 = ext2.admin_addr();
+    wait_status(admin2, "/readyz", 200, Duration::from_secs(5));
+    ext2.terminate();
+    let _ = ext2.wait_exit(Duration::from_secs(5));
+
+    // 3. Role sidecar with NOTIFY_SOCKET sends nothing.
+    let side_sock_path = dir.path().join("notify-side.sock");
+    let side_sock = UnixDatagram::bind(&side_sock_path).unwrap();
+    side_sock
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut side = Process::spawn(
+        BIN,
+        &[
+            ("MIMIC_ADMIN_ADDR", "127.0.0.1:0"),
+            ("MIMIC_INBOUND_ADDRS", "127.0.0.1:0"),
+            ("MIMIC_OUTBOUND_ADDRS", "127.0.0.1:0"),
+            ("MIMIC_SHUTDOWN_GRACE", "2s"),
+            ("NOTIFY_SOCKET", side_sock_path.to_str().unwrap()),
+        ],
+    );
+    let side_admin = side.admin_addr();
+    wait_status(side_admin, "/readyz", 200, Duration::from_secs(5));
+    side.terminate();
+    let _ = side.wait_exit(Duration::from_secs(5));
+    assert!(
+        side_sock.recv(&mut buf).is_err(),
+        "sidecar role must send nothing to NOTIFY_SOCKET"
+    );
+}
