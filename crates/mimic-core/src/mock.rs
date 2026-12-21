@@ -28,7 +28,8 @@ use crate::discovery::histogram::Histogram;
 
 pub use applied::{Applied, Condition, ConditionStatus, ModeAppliedInput, mode_applied};
 pub use convergence::{
-    Convergence, MAX_SETS, RelayedStatus, SetsStatus, convergence, relayed_status, sets_status,
+    Convergence, MAX_SETS, RelayedStatus, SetsStatus, VM_PULL_PREFIX, convergence, relayed_status,
+    sets_status,
 };
 pub use effective::{
     DEFAULT_FACTOR, Effective, MockSettings, effective, missing_asset_etag, valid_asset_digest,

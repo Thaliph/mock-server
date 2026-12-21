@@ -7,13 +7,20 @@ use super::relayed::{MAX_RELAYED, Relayed};
 use crate::Mode;
 use crate::discovery::egress::normalize_etag;
 
-/// The pods of a deployment by what their last egress answer carried.
+/// Prefix of `:pulls` field keys written by the VM listener (spec §7.11, #586).
+pub const VM_PULL_PREFIX: &str = "vm:";
+
+/// The pods and VM instances of a deployment by what their last egress answer carried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Convergence {
     /// Pods within the window whose last answer carried the effective mode.
     pub pods: u64,
     /// Pods within the window whose last answer carried the other mode.
     pub other_pods: u64,
+    /// VM instances within the window whose last answer carried the effective mode.
+    pub instances: u64,
+    /// VM instances within the window whose last answer carried the other mode.
+    pub other_instances: u64,
     /// Fields that do not read as `<mode> <ms>` or lie too far in the future; in neither count.
     pub unreadable: u64,
 }
@@ -30,9 +37,12 @@ pub fn convergence(
     now_ms: u64,
 ) -> Convergence {
     let mut found = Convergence::default();
-    for field in pulls.values() {
+    for (name, field) in pulls {
+        let is_vm = name.starts_with(VM_PULL_PREFIX);
         match pulled(effective, field, window_ms, now_ms) {
+            Pulled::Effective if is_vm => found.instances += 1,
             Pulled::Effective => found.pods += 1,
+            Pulled::Other if is_vm => found.other_instances += 1,
             Pulled::Other => found.other_pods += 1,
             Pulled::Old => {}
             Pulled::Unreadable => found.unreadable += 1,

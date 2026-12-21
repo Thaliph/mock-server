@@ -882,10 +882,15 @@ impl SidecarApi {
         let sets_etag = (mode.mode() != mimic_core::Mode::None)
             .then_some(etag)
             .flatten();
+        let field = if self.vm {
+            format!("{}{}", mimic_core::mock::VM_PULL_PREFIX, caller.pod)
+        } else {
+            caller.pod.clone()
+        };
         self.store.record_pull(
             &caller.namespace,
             &caller.deployment,
-            &caller.pod,
+            &field,
             mode.mode().as_str(),
             self.relayed(caller, headers),
             sets_etag,

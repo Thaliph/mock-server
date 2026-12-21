@@ -25,6 +25,9 @@ fn input(
         mode: Mode::Mock,
         pods,
         other_pods,
+        instances: 0,
+        other_instances: 0,
+        vm: false,
         ready_replicas,
         discovery_pods,
         generation: 4,
@@ -282,4 +285,94 @@ fn mwc_02_a_list_without_a_readable_condition_gives_none() {
             "reason": "R", "message": "m"}])),
         None
     );
+}
+
+const INSTANCES_NOT_FOLLOWING: &str =
+    "Some instances pulled a mode that is not the effective mode.";
+const NO_INSTANCE_PULLS: &str = "No instance pulled the mode.";
+
+fn vm_input(
+    mode: Mode,
+    pods: u64,
+    other_pods: u64,
+    instances: u64,
+    other_instances: u64,
+    ready_replicas: u64,
+    discovery_pods: u64,
+) -> ModeAppliedInput<'static> {
+    ModeAppliedInput {
+        mode,
+        pods,
+        other_pods,
+        instances,
+        other_instances,
+        vm: true,
+        ready_replicas,
+        discovery_pods,
+        generation: 4,
+        cached: None,
+        now_ms: NOW_MS,
+    }
+}
+
+#[test]
+fn vm_16_external_workload_mode_applied_rows_and_messages() {
+    // No instance pulls and no ready replicas -> False NoInstancePulls in every mode.
+    for mode in [Mode::None, Mode::Discovery, Mode::Mock] {
+        assert!(
+            is(
+                &vm_input(mode, 0, 0, 0, 0, 0, 0),
+                "False",
+                "NoInstancePulls",
+                NO_INSTANCE_PULLS
+            ),
+            "mode {mode:?}"
+        );
+    }
+    // otherInstances 1 -> False InstancesNotFollowing.
+    assert!(is(
+        &vm_input(Mode::Mock, 0, 0, 1, 1, 0, 0),
+        "False",
+        "InstancesNotFollowing",
+        INSTANCES_NOT_FOLLOWING
+    ));
+    // instances 1 and no pod -> True PodsFollowing.
+    assert!(is(
+        &vm_input(Mode::Mock, 0, 0, 1, 0, 0, 0),
+        "True",
+        "PodsFollowing",
+        FOLLOWING
+    ));
+    // Instances do not hide pods without a sidecar.
+    assert!(is(
+        &vm_input(Mode::Mock, 0, 0, 2, 0, 2, 0),
+        "False",
+        "PodsWithoutSidecar",
+        WITHOUT_SIDECAR
+    ));
+    // Pods following with no instance pulls -> False NoInstancePulls.
+    assert!(is(
+        &vm_input(Mode::Mock, 2, 0, 0, 0, 2, 0),
+        "False",
+        "NoInstancePulls",
+        NO_INSTANCE_PULLS
+    ));
+    // Row 2 (NoPulls) does not apply with spec.vm: discovery_pods from an instance still gives
+    // PodsWithoutSidecar when ready_replicas > pods.
+    assert!(is(
+        &vm_input(Mode::Mock, 0, 0, 1, 0, 2, 1),
+        "False",
+        "PodsWithoutSidecar",
+        WITHOUT_SIDECAR
+    ));
+    // Without spec.vm, instances and other_instances have no effect on MWC-02 rows.
+    for (instances, other_instances) in [(0, 0), (0, 2), (3, 1)] {
+        let out = ModeAppliedInput {
+            instances,
+            other_instances,
+            vm: false,
+            ..input(2, 0, 2, 0)
+        };
+        assert!(is(&out, "True", "PodsFollowing", FOLLOWING));
+    }
 }
