@@ -85,6 +85,12 @@ pub struct ModeAppliedInput<'a> {
     pub pods: u64,
     /// `status.mode.otherPods`.
     pub other_pods: u64,
+    /// `status.mode.instances`.
+    pub instances: u64,
+    /// `status.mode.otherInstances`.
+    pub other_instances: u64,
+    /// Whether any `MimicWorkload` of the workload has `spec.vm` (§7.11, #586).
+    pub vm: bool,
     /// `status.mode.readyReplicas`.
     pub ready_replicas: u64,
     /// `status.discovery.pods`.

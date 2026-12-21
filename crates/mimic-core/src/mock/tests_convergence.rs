@@ -144,3 +144,20 @@ fn mav_03_sets_status_skips_and_counts_unreadable_sets_on_in_window_pods() {
         }
     );
 }
+
+#[test]
+fn vm_16_convergence_counts_vm_prefixed_pulls_apart_from_pods() {
+    let p = pulls(&[
+        ("pod-a", "mock 999000"),
+        ("pod-b", "discovery 999000"),
+        ("vm:vm-1", "mock 999000"),
+        ("vm:vm-2", "discovery 999000"),
+        ("vm:old", "mock 100"),
+        ("vm:bad", "garbage"),
+    ]);
+    let c = convergence(Mode::Mock, &p, WINDOW, NOW);
+    assert_eq!(
+        (c.pods, c.other_pods, c.instances, c.other_instances, c.unreadable),
+        (1, 1, 1, 1, 1)
+    );
+}

@@ -372,7 +372,7 @@ async fn vm_04_authorisation_push_egress_claims_routes_and_observability() {
         .unwrap();
     assert!(members.contains(&"vm-1".to_string()), "pods: {members:?}");
 
-    // Egress pull succeeds.
+    // Egress pull succeeds and records `vm:vm-1` (not `vm-1`) in `:pulls` (VM-17).
     let (status, _) = send(
         &h.vm_router,
         Method::GET,
@@ -382,6 +382,23 @@ async fn vm_04_authorisation_push_egress_claims_routes_and_observability() {
     )
     .await;
     assert_eq!(status, 200);
+    let pulls_key = keys(&h.ns, "pay").unwrap().pulls;
+    let mut pulled_keys = Vec::new();
+    for _ in 0..100 {
+        pulled_keys = redis::cmd("HKEYS")
+            .arg(&pulls_key)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        if !pulled_keys.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        pulled_keys.contains(&"vm:vm-1".to_string()) && !pulled_keys.contains(&"vm-1".to_string()),
+        "pulls: {pulled_keys:?}"
+    );
 
     // Push to `cart` -> 403 before reading body (oversize body still gives 403, not 413).
     let (status, _) = send(
