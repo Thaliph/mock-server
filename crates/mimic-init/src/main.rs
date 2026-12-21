@@ -1,20 +1,37 @@
-//! `mimic-init`: first init container of an injected pod. Installs the iptables redirection
-//! in the pod network namespace (spec §4), then exits.
+//! `mimic-init`: installs transparent redirection rules for a pod (`iptables-restore`,
+//! `MIMIC_REDIRECT_TARGET=pod`, spec §4) or for a virtual machine (`nft -f -`,
+//! `MIMIC_REDIRECT_TARGET=host`, spec §7.11), then exits.
 
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::process::{Command, ExitCode, Stdio};
 
-use mimic_core::redirect::{Family, RedirectConfig, rules};
+use mimic_core::redirect::{Family, HostRedirectConfig, RedirectConfig, host_rules, rules};
 use mimic_runtime::config::{ConfigError, Env};
 
 const BINARY: &str = "mimic-init";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const IF_INET6: &str = "/proc/net/if_inet6";
+const MAX_APP_UIDS: usize = 16;
+const MAX_INBOUND_PORTS: usize = 256;
+const RESERVED_PORTS: [u16; 3] = [15001, 15006, 15100];
+
+enum Mode {
+    Pod(RedirectConfig),
+    HostInstall(HostRedirectConfig),
+    HostRemove,
+}
 
 struct Config {
     log: String,
-    redirect: RedirectConfig,
+    mode: Mode,
+}
+
+fn rejected(var: &str, reason: &'static str) -> ConfigError {
+    ConfigError::Rejected {
+        var: var.into(),
+        reason: reason.into(),
+    }
 }
 
 fn parse_port(var: &str, value: &str) -> Result<u16, ConfigError> {
@@ -30,25 +47,141 @@ fn port_var(env: &Env, var: &str, default: u16) -> Result<u16, ConfigError> {
         .map_or(Ok(default), |value| parse_port(var, value))
 }
 
+fn parse_target_action(env: &Env) -> Result<(bool, bool), ConfigError> {
+    let is_host = match env.optional("MIMIC_REDIRECT_TARGET") {
+        None | Some("pod") => false,
+        Some("host") => true,
+        Some(_) => {
+            return Err(rejected("MIMIC_REDIRECT_TARGET", "expected pod or host"));
+        }
+    };
+    let is_remove = match env.optional("MIMIC_REDIRECT_ACTION") {
+        None | Some("install") => false,
+        Some("remove") => true,
+        Some(_) => {
+            return Err(rejected(
+                "MIMIC_REDIRECT_ACTION",
+                "expected install or remove",
+            ));
+        }
+    };
+    if is_remove && !is_host {
+        return Err(rejected(
+            "MIMIC_REDIRECT_ACTION",
+            "action not allowed with pod target",
+        ));
+    }
+    Ok((is_host, is_remove))
+}
+
+fn parse_host_proxy_uid(env: &Env) -> Result<u32, ConfigError> {
+    let var = "MIMIC_PROXY_UID";
+    let raw = env.required(var)?;
+    let uid = raw
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| rejected(var, "must be a numeric UID"))?;
+    if uid == 0 {
+        return Err(rejected(var, "must be positive"));
+    }
+    Ok(uid)
+}
+
+fn parse_app_uids(env: &Env, proxy_uid: u32) -> Result<BTreeSet<u32>, ConfigError> {
+    let var = "MIMIC_APP_UIDS";
+    let raw = env.required(var)?;
+    let mut uids = BTreeSet::new();
+    let mut count = 0usize;
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            return Err(rejected(var, "empty UID entry"));
+        }
+        let uid = trimmed
+            .parse::<u32>()
+            .map_err(|_| rejected(var, "must be a numeric UID"))?;
+        if uid == 0 {
+            return Err(rejected(var, "must not contain zero"));
+        }
+        if uid == proxy_uid {
+            return Err(rejected(var, "must not contain MIMIC_PROXY_UID"));
+        }
+        count += 1;
+        if count > MAX_APP_UIDS {
+            return Err(rejected(var, "at most 16 UIDs are allowed"));
+        }
+        uids.insert(uid);
+    }
+    if uids.is_empty() {
+        return Err(ConfigError::Missing { var: var.into() });
+    }
+    Ok(uids)
+}
+
+fn parse_inbound_ports(env: &Env) -> Result<BTreeSet<u16>, ConfigError> {
+    let var = "MIMIC_INBOUND_PORTS";
+    let Some(raw) = env.optional(var) else {
+        return Ok(BTreeSet::new());
+    };
+    let mut ports = BTreeSet::new();
+    let mut count = 0usize;
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            return Err(rejected(var, "empty port entry"));
+        }
+        let port = trimmed
+            .parse::<u16>()
+            .map_err(|_| rejected(var, "port must be 1-65535"))?;
+        if port == 0 {
+            return Err(rejected(var, "port must be 1-65535"));
+        }
+        if RESERVED_PORTS.contains(&port) {
+            return Err(rejected(var, "port is reserved by mimic"));
+        }
+        count += 1;
+        if count > MAX_INBOUND_PORTS {
+            return Err(rejected(var, "at most 256 ports are allowed"));
+        }
+        ports.insert(port);
+    }
+    Ok(ports)
+}
+
 fn config(env: &Env) -> Result<Config, ConfigError> {
     let log = env.optional("MIMIC_LOG").unwrap_or("info").to_string();
     mimic_runtime::logging::filter(&log).map_err(|e| ConfigError::invalid("MIMIC_LOG", &log, e))?;
-    let var = "MIMIC_EXCLUDE_INBOUND_PORTS";
-    let mut exclude_inbound_ports = BTreeSet::new();
-    for item in env.optional(var).unwrap_or_default().split(',') {
-        if !item.trim().is_empty() {
-            exclude_inbound_ports.insert(parse_port(var, item)?);
+    let (is_host, is_remove) = parse_target_action(env)?;
+    let mode = if is_host {
+        if is_remove {
+            Mode::HostRemove
+        } else {
+            let proxy_uid = parse_host_proxy_uid(env)?;
+            let app_uids = parse_app_uids(env, proxy_uid)?;
+            let inbound_ports = parse_inbound_ports(env)?;
+            Mode::HostInstall(HostRedirectConfig {
+                inbound_port: port_var(env, "MIMIC_INBOUND_PORT", 15006)?,
+                outbound_port: port_var(env, "MIMIC_OUTBOUND_PORT", 15001)?,
+                inbound_ports,
+                app_uids,
+            })
         }
-    }
-    Ok(Config {
-        log,
-        redirect: RedirectConfig {
+    } else {
+        let var = "MIMIC_EXCLUDE_INBOUND_PORTS";
+        let mut exclude_inbound_ports = BTreeSet::new();
+        for item in env.optional(var).unwrap_or_default().split(',') {
+            if !item.trim().is_empty() {
+                exclude_inbound_ports.insert(parse_port(var, item)?);
+            }
+        }
+        Mode::Pod(RedirectConfig {
             inbound_port: port_var(env, "MIMIC_INBOUND_PORT", 15006)?,
             outbound_port: port_var(env, "MIMIC_OUTBOUND_PORT", 15001)?,
             proxy_uid: env.parse_or("MIMIC_PROXY_UID", 1337)?,
             exclude_inbound_ports,
-        },
-    })
+        })
+    };
+    Ok(Config { log, mode })
 }
 
 /// The pod has IPv6 when `/proc/net/if_inet6` lists an address other than `::1`.
@@ -86,6 +219,46 @@ fn restore(family: Family, input: &str) -> Result<(), String> {
     written.map_err(|e| format!("{command}: cannot write rules: {e}"))
 }
 
+fn run_nft_install(input: &str) -> Result<(), String> {
+    let mut child = Command::new("nft")
+        .args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run nft: {}", e.kind()))?;
+    let written = child
+        .stdin
+        .take()
+        .ok_or_else(|| String::from("nft: no stdin"))?
+        .write_all(input.as_bytes());
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("nft: wait failed: {}", e.kind()))?;
+    if !output.status.success() {
+        return Err(format!("nft failed: {}", output.status));
+    }
+    written.map_err(|e| format!("nft: cannot write rules: {}", e.kind()))
+}
+
+fn run_nft_remove() -> Result<(), String> {
+    let output = Command::new("nft")
+        .args(["delete", "table", "inet", "mimic"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("cannot run nft: {}", e.kind()))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+    if stderr.contains("no such file or directory") || stderr.contains("does not exist") {
+        return Ok(());
+    }
+    Err(format!("nft failed: {}", output.status))
+}
+
 fn join<T: ToString>(items: impl IntoIterator<Item = T>) -> String {
     let items: Vec<String> = items.into_iter().map(|i| i.to_string()).collect();
     items.join(",")
@@ -101,24 +274,49 @@ fn main() -> ExitCode {
     };
     let _log = mimic_runtime::logging::init(&config.log);
 
-    let mut families = vec![Family::V4];
-    if has_ipv6(&std::fs::read_to_string(IF_INET6).unwrap_or_default()) {
-        families.push(Family::V6);
-    } else {
-        tracing::info!("no IPv6 in the pod, skipping the IPv6 rules");
-    }
-    for family in &families {
-        if let Err(e) = restore(*family, &rules(&config.redirect, *family)) {
-            tracing::error!(family = family.as_str(), error = %e, "redirection failed");
-            return ExitCode::FAILURE;
+    match config.mode {
+        Mode::HostInstall(host) => {
+            if let Err(e) = run_nft_install(&host_rules(&host)) {
+                tracing::error!(target: "host", error = %e, "redirection failed");
+                return ExitCode::FAILURE;
+            }
+            tracing::info!(
+                target: "host",
+                inbound_ports = join(&host.inbound_ports),
+                app_uids = join(&host.app_uids),
+                "redirection installed"
+            );
+            ExitCode::SUCCESS
+        }
+        Mode::HostRemove => {
+            if let Err(e) = run_nft_remove() {
+                tracing::error!(target: "host", error = %e, "redirection failed");
+                return ExitCode::FAILURE;
+            }
+            tracing::info!(target: "host", "redirection removed");
+            ExitCode::SUCCESS
+        }
+        Mode::Pod(redirect) => {
+            let mut families = vec![Family::V4];
+            if has_ipv6(&std::fs::read_to_string(IF_INET6).unwrap_or_default()) {
+                families.push(Family::V6);
+            } else {
+                tracing::info!("no IPv6 in the pod, skipping the IPv6 rules");
+            }
+            for family in &families {
+                if let Err(e) = restore(*family, &rules(&redirect, *family)) {
+                    tracing::error!(family = family.as_str(), error = %e, "redirection failed");
+                    return ExitCode::FAILURE;
+                }
+            }
+            tracing::info!(
+                families = join(families.iter().map(|f| f.as_str())),
+                excluded_ports = join(&redirect.exclude_inbound_ports),
+                "redirection installed"
+            );
+            ExitCode::SUCCESS
         }
     }
-    tracing::info!(
-        families = join(families.iter().map(|f| f.as_str())),
-        excluded_ports = join(&config.redirect.exclude_inbound_ports),
-        "redirection installed"
-    );
-    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
