@@ -104,7 +104,7 @@ impl Puller {
             return Ok(None);
         };
         Ok(Some(Puller {
-            http: api_client(&target.ca, config.timeout)?,
+            http: api_client(&target.ca, target.server_name.as_deref(), config.timeout)?,
             target,
             interval: config.interval,
             max_bytes: config.max_bytes,

@@ -346,6 +346,7 @@ fn target(api: &FakeApi, token: &std::path::Path) -> Target {
     Target {
         url: format!("https://{}", api.addr),
         ca: api.ca_pem.clone(),
+        server_name: None,
         token_file: token.to_path_buf(),
         workload: "pay".to_string(),
     }

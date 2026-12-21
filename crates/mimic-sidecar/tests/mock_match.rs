@@ -255,6 +255,7 @@ fn start_puller(
         target: Some(Target {
             url: format!("https://{}", api.addr),
             ca: api.ca_pem.clone(),
+            server_name: None,
             token_file: token,
             workload: "front".into(),
         }),
@@ -905,6 +906,7 @@ async fn msx_07_discovery_pull_gives_strict_before_mesh_view_switches_to_mock() 
     cfg.target = Some(mimic_sidecar::discovery::Target {
         url: format!("https://{}", mesh.addr),
         ca: mesh.ca_pem.clone(),
+        server_name: None,
         token_file: token,
         workload: "front".into(),
     });

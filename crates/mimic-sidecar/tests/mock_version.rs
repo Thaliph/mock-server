@@ -529,6 +529,7 @@ async fn start_puller(script: Vec<ApiReply>, held: Option<&str>) -> Running {
             target: Some(Target {
                 url: format!("https://{addr}"),
                 ca,
+                server_name: None,
                 token_file: token_path,
                 workload: "pay".to_string(),
             }),

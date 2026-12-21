@@ -462,6 +462,7 @@ async fn gw_108_tls_termination_sni_default_listener_access_line_and_http_coexis
         controller: Some(GatewayController {
             url: format!("https://{}", api.addr),
             ca: api.ca_pem.clone(),
+            server_name: None,
             token_file: auth_file,
             gateway_name: "web-gw".into(),
         }),
@@ -676,6 +677,7 @@ async fn gw_109_tls_versions_ciphers_alpn_no_early_data_plain_http_h2_preface_an
         controller: Some(GatewayController {
             url: format!("https://{}", api.addr),
             ca: api.ca_pem.clone(),
+            server_name: None,
             token_file: auth_file,
             gateway_name: "web-gw".into(),
         }),
@@ -975,6 +977,7 @@ async fn gw_110_misdirected_returns_421_closes_and_rate_limits_refusal_lines() {
         controller: Some(GatewayController {
             url: format!("https://{}", api.addr),
             ca: api.ca_pem.clone(),
+            server_name: None,
             token_file: auth_file,
             gateway_name: "web-gw".into(),
         }),
@@ -1203,6 +1206,7 @@ async fn gw_123_port_protocol_mismatch_fails_closed_and_recovers_on_next_view() 
         controller: Some(GatewayController {
             url: format!("https://{}", api.addr),
             ca: api.ca_pem.clone(),
+            server_name: None,
             token_file: auth_file,
             gateway_name: "web-gw".into(),
         }),
@@ -1446,6 +1450,7 @@ async fn gw_125_disconnected_client_hello_releases_slot_without_burning_turn() {
         controller: Some(GatewayController {
             url: format!("https://{}", api.addr),
             ca: api.ca_pem.clone(),
+            server_name: None,
             token_file: auth_file,
             gateway_name: "disconnect-gw".into(),
         }),

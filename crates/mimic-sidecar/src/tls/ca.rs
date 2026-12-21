@@ -248,23 +248,112 @@ enum Failure {
     Mismatch(String),
 }
 
+/// Verifies the controller certificate against a configured DNS name instead of the URL host
+/// (`MIMIC_CONTROLLER_SERVER_NAME`, spec §7.11).
+#[derive(Debug)]
+struct FixedServerNameVerifier {
+    inner: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+    server_name: rustls::pki_types::ServerName<'static>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for FixedServerNameVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            &self.server_name,
+            ocsp_response,
+            now,
+        )
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 /// The client for the sidecar API: it trusts `controller_ca` only, follows no redirect and
-/// uses no proxy.
+/// uses no proxy. When `server_name` is set, verifies that DNS name in the server certificate
+/// instead of the URL host.
 pub(crate) fn api_client(
     controller_ca: &str,
+    server_name: Option<&str>,
     timeout: Duration,
 ) -> Result<reqwest::Client, String> {
     // Already installed by an earlier call: the existing provider is the same one.
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let anchor =
-        reqwest::Certificate::from_pem(controller_ca.as_bytes()).map_err(|e| e.to_string())?;
-    reqwest::Client::builder()
-        .tls_certs_only([anchor])
+    let builder = reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
+        .no_proxy();
+    if let Some(name) = server_name {
+        let mut roots = rustls::RootCertStore::empty();
+        for pem in Pem::iter_from_buffer(controller_ca.as_bytes()).map_while(Result::ok) {
+            if pem.label == "CERTIFICATE" {
+                roots
+                    .add(CertificateDer::from(pem.contents))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        if roots.is_empty() {
+            return Err("controller CA has no PEM certificate".into());
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider.clone(),
+        )
         .build()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        let override_name =
+            rustls::pki_types::ServerName::try_from(name.to_string()).map_err(|e| e.to_string())?;
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(FixedServerNameVerifier {
+                inner,
+                server_name: override_name,
+            }))
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        builder
+            .tls_backend_preconfigured(tls)
+            .build()
+            .map_err(|e| e.to_string())
+    } else {
+        let anchor =
+            reqwest::Certificate::from_pem(controller_ca.as_bytes()).map_err(|e| e.to_string())?;
+        builder
+            .tls_certs_only([anchor])
+            .build()
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// The body of `response`, read chunk by chunk: an endless answer is refused at the cap, not
@@ -293,7 +382,11 @@ pub struct CaClient {
 
 impl CaClient {
     pub fn new(config: CaConfig, state: Arc<CaState>) -> Result<CaClient, String> {
-        let http = api_client(&config.controller_ca, REQUEST_TIMEOUT)?;
+        let http = api_client(
+            &config.controller_ca,
+            config.server_name.as_deref(),
+            REQUEST_TIMEOUT,
+        )?;
         Ok(CaClient {
             config,
             state,

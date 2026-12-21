@@ -42,6 +42,7 @@ fn config(api: &MeshApi, dir: &std::path::Path, vars: &[(&str, &str)]) -> MeshCo
     config.target = Some(Target {
         url: format!("https://{}", api.addr),
         ca: api.ca_pem.clone(),
+        server_name: None,
         token_file: token,
         workload: "pay".into(),
     });

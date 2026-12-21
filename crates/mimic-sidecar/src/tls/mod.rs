@@ -43,6 +43,8 @@ pub struct CaConfig {
     /// Sidecar API base URL, without trailing slash.
     pub controller_url: String,
     pub controller_ca: String,
+    /// Optional DNS name verified in the controller certificate (`MIMIC_CONTROLLER_SERVER_NAME`).
+    pub server_name: Option<String>,
     pub token_file: PathBuf,
     /// Deployment name (`MIMIC_WORKLOAD`).
     pub deployment: String,
@@ -60,6 +62,17 @@ pub struct TlsConfig {
 
 impl TlsConfig {
     pub fn from_env(env: &Env) -> Result<TlsConfig, ConfigError> {
+        let mut config = TlsConfig::from_env_without_ca(env)?;
+        config.ca = match env.optional(CA_VAR) {
+            None => None,
+            Some(pem) => Some(ca_config(env, pem)?),
+        };
+        Ok(config)
+    }
+
+    /// Reads TLS exclusions and trust paths without inspecting `MIMIC_TLS_CA` (role `external`,
+    /// spec §7.11).
+    pub fn from_env_without_ca(env: &Env) -> Result<TlsConfig, ConfigError> {
         let exclusions = match env.optional(EXCLUDE_VAR) {
             None => Exclusions::default(),
             Some(value) => Exclusions::parse(value)
@@ -67,13 +80,9 @@ impl TlsConfig {
         };
         let trust_dir = PathBuf::from(env.optional(TRUST_DIR_VAR).unwrap_or(DEFAULT_TRUST_DIR));
         let trust_binary = PathBuf::from(env.optional(TRUST_BINARY_VAR).unwrap_or(TRUST_BINARY));
-        let ca = match env.optional(CA_VAR) {
-            None => None,
-            Some(pem) => Some(ca_config(env, pem)?),
-        };
         Ok(TlsConfig {
             exclusions,
-            ca,
+            ca: None,
             trust_dir,
             trust_binary,
         })
@@ -97,6 +106,7 @@ fn ca_config(env: &Env, pem: &str) -> Result<CaConfig, ConfigError> {
             "not a PEM certificate",
         ));
     }
+    let server_name = crate::discovery::controller_server_name(env)?;
     let deployment = env.required(WORKLOAD_VAR)?;
     let root_der = ca::first_certificate(pem)
         .ok_or_else(|| ConfigError::invalid(CA_VAR, "<pem>", "not a PEM certificate"))?;
@@ -105,6 +115,7 @@ fn ca_config(env: &Env, pem: &str) -> Result<CaConfig, ConfigError> {
         root_der,
         controller_url: url.trim_end_matches('/').to_string(),
         controller_ca: controller_ca.to_string(),
+        server_name,
         token_file: PathBuf::from(env.optional(TOKEN_VAR).unwrap_or(DEFAULT_TOKEN)),
         deployment: deployment.to_string(),
     })
