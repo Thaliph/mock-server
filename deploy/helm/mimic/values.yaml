@@ -213,6 +213,18 @@ gateway:
     requests: {cpu: 100m, memory: 128Mi}
     limits: {memory: 256Mi}
 
+# External workloads on virtual machines (spec §7.11, #586). Off by default.
+vm:
+  enabled: false
+  # TCP port of the controller's VM HTTPS listener (MIMIC_VM_API_ADDR=0.0.0.0:<port>).
+  port: 8445
+  # CIDRs allowed to reach the VM listener (required when vm.enabled is true).
+  sourceRanges: []
+  service:
+    # LoadBalancer (default) or NodePort. NodePort requires networkPolicy.enabled=true.
+    type: LoadBalancer
+    annotations: {}
+
 metrics:
   # Prometheus Operator ServiceMonitor for the controller.
   serviceMonitor:
