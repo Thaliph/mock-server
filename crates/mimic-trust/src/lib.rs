@@ -63,13 +63,13 @@ pub fn build(root: &Path, env: &Env) -> Result<Report, Error> {
     let fallback = env
         .optional("MIMIC_TRUST_FALLBACK")
         .unwrap_or("/mimic/bin/fallback-ca.pem");
-    build_inner(root, out, Some(ca), Some(fallback), env)
+    build_inner(root, out, Some(ca), Some(fallback), false, env)
 }
 
 /// Builds the host trust bundle for role `external` (spec §7.11): writes the five §7.1 files
 /// into `out` (directory mode `0755`, files `0644`) using the host stores and optional mimic root.
 pub fn build_host(root: &Path, out: &Path, ca: Option<&str>) -> Result<Report, Error> {
-    build_inner(root, out, ca, None, &Env::default())
+    build_inner(root, out, ca, None, true, &Env::default())
 }
 
 fn build_inner(
@@ -77,6 +77,7 @@ fn build_inner(
     out: &Path,
     ca: Option<&str>,
     fallback: Option<&str>,
+    chmod_out: bool,
     env: &Env,
 ) -> Result<Report, Error> {
     let root_certs = match ca {
@@ -137,7 +138,9 @@ fn build_inner(
 
     let p12 = truststore(&bundle)?;
     fs::create_dir_all(out).map_err(|e| io(out, e))?;
-    fs::set_permissions(out, fs::Permissions::from_mode(0o755)).map_err(|e| io(out, e))?;
+    if chmod_out {
+        fs::set_permissions(out, fs::Permissions::from_mode(0o755)).map_err(|e| io(out, e))?;
+    }
     write(out, "image-ca.pem", encode_pem(&image_certs).as_bytes())?;
     write(out, "mimic-ca.pem", encode_pem(&root_ca).as_bytes())?;
     write(out, "ca-bundle.pem", encode_pem(&bundle).as_bytes())?;
