@@ -121,7 +121,7 @@ pub fn mode_applied(input: &ModeAppliedInput<'_>) -> Applied {
             "PodsNotFollowing",
             "Some pods pulled a mode that is not the effective mode.",
         )
-    } else if input.pods == 0 && input.ready_replicas > 0 && input.discovery_pods > 0 {
+    } else if !input.vm && input.pods == 0 && input.ready_replicas > 0 && input.discovery_pods > 0 {
         (
             ConditionStatus::False,
             "NoPulls",
@@ -132,6 +132,18 @@ pub fn mode_applied(input: &ModeAppliedInput<'_>) -> Applied {
             ConditionStatus::False,
             "PodsWithoutSidecar",
             "Some ready pods do not pull the mode. They have no sidecar, or their sidecar cannot reach the controller.",
+        )
+    } else if input.vm && input.other_instances > 0 {
+        (
+            ConditionStatus::False,
+            "InstancesNotFollowing",
+            "Some instances pulled a mode that is not the effective mode.",
+        )
+    } else if input.vm && input.instances == 0 {
+        (
+            ConditionStatus::False,
+            "NoInstancePulls",
+            "No instance pulled the mode.",
         )
     } else {
         (

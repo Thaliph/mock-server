@@ -318,6 +318,9 @@ struct Computed {
     mock: Option<Value>,
     pods: u64,
     other_pods: u64,
+    instances: u64,
+    other_instances: u64,
+    has_vm: bool,
     discovery_pods: u64,
 }
 
@@ -511,11 +514,16 @@ impl Reconciler {
                         let active_sets = sets_status(&pulls, &sets, window_ms, now_ms);
                         self.store
                             .sets_unreadable(&key.0, &key.1, active_sets.unreadable);
+                        let has_vm = self.cache.has_vm(&key.0, &key.1);
                         let mut mode = json!({
                             "mode": effective.as_str(),
                             "pods": found.pods,
                             "otherPods": found.other_pods,
                         });
+                        if has_vm {
+                            mode["instances"] = json!(found.instances);
+                            mode["otherInstances"] = json!(found.other_instances);
+                        }
                         // Both absent when the union is empty (spec §7.4, #608).
                         if !listed.relayed.is_empty() {
                             mode["relayed"] = json!(listed.relayed);
@@ -535,6 +543,9 @@ impl Reconciler {
                                 mock: mock_status,
                                 pods: found.pods,
                                 other_pods: found.other_pods,
+                                instances: found.instances,
+                                other_instances: found.other_instances,
+                                has_vm,
                                 discovery_pods,
                             },
                         );
@@ -592,9 +603,9 @@ impl Reconciler {
                 mode: self.cache.effective(&key.0, &key.1).mode(),
                 pods: found.pods,
                 other_pods: found.other_pods,
-                instances: 0,
-                other_instances: 0,
-                vm: false,
+                instances: found.instances,
+                other_instances: found.other_instances,
+                vm: found.has_vm,
                 ready_replicas,
                 discovery_pods: found.discovery_pods,
                 generation: target.generation,

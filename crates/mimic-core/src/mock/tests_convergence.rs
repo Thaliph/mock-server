@@ -157,7 +157,13 @@ fn vm_16_convergence_counts_vm_prefixed_pulls_apart_from_pods() {
     ]);
     let c = convergence(Mode::Mock, &p, WINDOW, NOW);
     assert_eq!(
-        (c.pods, c.other_pods, c.instances, c.other_instances, c.unreadable),
+        (
+            c.pods,
+            c.other_pods,
+            c.instances,
+            c.other_instances,
+            c.unreadable
+        ),
         (1, 1, 1, 1, 1)
     );
 }

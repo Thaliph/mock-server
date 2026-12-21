@@ -37,9 +37,12 @@ pub fn convergence(
     now_ms: u64,
 ) -> Convergence {
     let mut found = Convergence::default();
-    for field in pulls.values() {
+    for (name, field) in pulls {
+        let is_vm = name.starts_with(VM_PULL_PREFIX);
         match pulled(effective, field, window_ms, now_ms) {
+            Pulled::Effective if is_vm => found.instances += 1,
             Pulled::Effective => found.pods += 1,
+            Pulled::Other if is_vm => found.other_instances += 1,
             Pulled::Other => found.other_pods += 1,
             Pulled::Old => {}
             Pulled::Unreadable => found.unreadable += 1,

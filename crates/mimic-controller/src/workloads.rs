@@ -193,6 +193,14 @@ impl WorkloadCache {
         }
     }
 
+    /// Whether any `MimicWorkload` in `namespace` for `deployment` has `spec.vm`.
+    pub fn has_vm(&self, namespace: &str, deployment: &str) -> bool {
+        let state = self.read();
+        state.items.iter().any(|(key, (d, _, _))| {
+            key.0 == namespace && d == deployment && state.vm_sa.contains_key(key)
+        })
+    }
+
     /// Whether a `MimicWorkload` in `namespace` for `deployment` allows VM `service_account`.
     pub fn allows_vm(&self, namespace: &str, deployment: &str, service_account: &str) -> bool {
         let state = self.read();

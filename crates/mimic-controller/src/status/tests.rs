@@ -2489,8 +2489,13 @@ async fn aim_04_sources_keep_a_finite_ttl_once_the_workload_is_gone() {
 #[tokio::test]
 async fn vm_17_status_counts_vm_instances_separately_and_omits_fields_without_spec_vm() {
     let ns = unique("shop");
-    let s = setup(&valkey_url(), &[(&ns, "pay-w", "pay"), (&ns, "cart-w", "cart")]);
-    s.reconciler.cache.set_vm(&ns, "pay-w", Some("vm-pay".into()));
+    let s = setup(
+        &valkey_url(),
+        &[(&ns, "pay-w", "pay"), (&ns, "cart-w", "cart")],
+    );
+    s.reconciler
+        .cache
+        .set_vm(&ns, "pay-w", Some("vm-pay".into()));
     s.reconciler.cache.set_held(&ns, "pay-w", 1, None, None);
     s.reconciler.cache.set_held(&ns, "cart-w", 1, None, None);
     s.reader.answer(&ns, "pay", Answer::Ready(2));
