@@ -129,6 +129,7 @@ pub fn target(url: SocketAddr, ca: &str, dir: &Path) -> Target {
     Target {
         url: format!("https://{url}"),
         ca: ca.to_string(),
+        server_name: None,
         token_file: token,
         workload: "pay".into(),
     }

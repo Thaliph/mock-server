@@ -471,6 +471,7 @@ async fn pul_18_discovery_worst_case_with_two_pulls_and_a_refused_body_stays_und
         target: Some(Target {
             url: format!("https://{addr}"),
             ca,
+            server_name: None,
             token_file: token,
             workload: "pay".to_string(),
         }),

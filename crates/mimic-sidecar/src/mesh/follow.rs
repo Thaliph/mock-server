@@ -88,13 +88,14 @@ pub(crate) struct PullClient {
 impl PullClient {
     pub(crate) fn new(
         ca: &str,
+        server_name: Option<&str>,
         token_file: PathBuf,
         url: String,
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<PullClient, String> {
         Ok(PullClient {
-            http: api_client(ca, timeout)?,
+            http: api_client(ca, server_name, timeout)?,
             token_file,
             url,
             max_bytes,
@@ -249,6 +250,7 @@ impl Follower {
         Ok(Some(Follower {
             client: PullClient::new(
                 &target.ca,
+                target.server_name.as_deref(),
                 target.token_file,
                 url,
                 config.timeout,

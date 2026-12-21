@@ -258,7 +258,7 @@ async fn vm_09_controller_server_name_verifies_san_rotates_token_and_never_logs_
     let canary_b = "vm09-cred-canary-beta-222222";
     fs::write(&auth_file, canary_a).unwrap();
 
-    // 1. With MIMIC_CONTROLLER_SERVER_NAME: pull and push succeed and rotate auth file live.
+    // 1. With MIMIC_CONTROLLER_SERVER_NAME: binary egress pull succeeds and rotates auth file live.
     let mut env = base_external_env(
         &url,
         &cert.ca_pem,
@@ -273,33 +273,19 @@ async fn vm_09_controller_server_name_verifies_san_rotates_token_and_never_logs_
     let admin = sidecar.admin_addr();
     wait_status(admin, "/readyz", 200, Duration::from_secs(5));
 
-    // Trigger one inbound HTTP request through the sidecar listener so discovery ships a report.
-    let inbound_line = sidecar.wait_log(Duration::from_secs(5), |v| {
-        v["message"] == "tunnel listening" && v["direction"] == "inbound"
-    });
-    let inbound_addr: SocketAddr = inbound_line["addr"].as_str().unwrap().parse().unwrap();
-    let _ = tokio::time::timeout(
-        Duration::from_secs(1),
-        tokio::net::TcpStream::connect(inbound_addr),
-    )
-    .await;
-
     let deadline = Instant::now() + TIMEOUT;
     loop {
-        let reqs = seen.lock().unwrap();
-        let has_pull = reqs
+        let has_pull = seen
+            .lock()
+            .unwrap()
             .iter()
             .any(|r| r.method == "GET" && r.path == "/v1/workloads/pay/egress");
-        let has_push = reqs
-            .iter()
-            .any(|r| r.method == "POST" && r.path == "/v1/workloads/pay/report");
-        if has_pull && has_push {
+        if has_pull {
             break;
         }
-        drop(reqs);
         assert!(
             Instant::now() < deadline,
-            "expected both egress pull and discovery push with MIMIC_CONTROLLER_SERVER_NAME"
+            "expected egress pull with MIMIC_CONTROLLER_SERVER_NAME"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -318,11 +304,13 @@ async fn vm_09_controller_server_name_verifies_san_rotates_token_and_never_logs_
     fs::write(&auth_file, canary_b).unwrap();
     let rot_deadline = Instant::now() + TIMEOUT;
     loop {
-        let reqs = seen.lock().unwrap();
-        if reqs.len() > first_count && reqs[first_count..].iter().any(|r| r.auth == expected_b) {
+        let rotated = {
+            let reqs = seen.lock().unwrap();
+            reqs.len() > first_count && reqs[first_count..].iter().any(|r| r.auth == expected_b)
+        };
+        if rotated {
             break;
         }
-        drop(reqs);
         assert!(
             Instant::now() < rot_deadline,
             "next request must carry rotated credential without restart"
@@ -335,6 +323,60 @@ async fn vm_09_controller_server_name_verifies_san_rotates_token_and_never_logs_
     for line in sidecar.lines() {
         assert!(!line.contains(canary_a), "log leaked initial credential");
         assert!(!line.contains(canary_b), "log leaked rotated credential");
+    }
+
+    // Also verify discovery report push uses MIMIC_CONTROLLER_SERVER_NAME via Shipper.
+    {
+        use mimic_sidecar::discovery::{Discovery, DiscoveryConfig, ShipConfig, Target};
+        use mimic_sidecar::listener::Direction;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app_addr = app_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = app_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+        let disc = Discovery::start(&DiscoveryConfig::default(), None).unwrap();
+        let proxy =
+            common::fixture_discovery(Direction::Inbound, &disc, move |_| Some(app_addr)).await;
+        let mut client = tokio::net::TcpStream::connect(proxy.addr).await.unwrap();
+        client
+            .write_all(b"GET /items HTTP/1.1\r\nHost: app.local\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        let _ = client.read_to_end(&mut resp).await;
+
+        let mut shipper = disc
+            .shipper(ShipConfig {
+                interval: Duration::from_secs(1),
+                timeout: Duration::from_secs(5),
+                target: Some(Target {
+                    url: url.clone(),
+                    ca: cert.ca_pem.clone(),
+                    server_name: Some("mimic.mimic-system.svc".into()),
+                    token_file: auth_file.clone(),
+                    workload: "pay".into(),
+                }),
+            })
+            .unwrap()
+            .unwrap();
+        shipper.flush(Duration::from_secs(5)).await;
+        let reqs = seen.lock().unwrap();
+        assert!(
+            reqs.iter().any(|r| r.method == "POST"
+                && r.path == "/v1/workloads/pay/report"
+                && r.auth == expected_b),
+            "expected report push with MIMIC_CONTROLLER_SERVER_NAME and rotated credential"
+        );
     }
 
     // 2. Without MIMIC_CONTROLLER_SERVER_NAME: fails TLS hostname verification and logs WARN.

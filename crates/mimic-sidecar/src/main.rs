@@ -3,12 +3,14 @@
 //! the `/app-health` probe forwarder (INJ-18).
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::net::SocketAddr;
+use std::os::unix::net::UnixDatagram;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use mimic_runtime::admin::{self, Readiness, Shutdown};
-use mimic_runtime::config::{CommonConfig, Env};
+use mimic_runtime::config::{CommonConfig, ConfigError, Env};
 use mimic_runtime::metrics::Metrics;
 use mimic_sidecar::discovery::{Discovery, DiscoveryConfig, ShipConfig};
 use mimic_sidecar::egress::{EgressConfig, EgressMetrics, Puller, Snapshot};
@@ -35,12 +37,12 @@ fn main() -> ExitCode {
         return code;
     }
     let env = Env::from_os();
-    // Before any sidecar variable: the gateway role reads none of them.
-    match Role::from_env(&env) {
-        Ok(Role::Sidecar) => {}
+    // Before any sidecar variable: the gateway and external roles read their own sets.
+    let role = match Role::from_env(&env) {
         Ok(Role::Gateway) => return gateway::main(&env),
+        Ok(role) => role,
         Err(e) => return mimic_runtime::config_failure(BINARY, &e),
-    }
+    };
     let config = match CommonConfig::from_env(&env, DEFAULT_ADMIN) {
         Ok(config) => config,
         Err(e) => return mimic_runtime::config_failure(BINARY, &e),
@@ -49,38 +51,91 @@ fn main() -> ExitCode {
         Ok(tunnel) => tunnel,
         Err(e) => return mimic_runtime::config_failure(BINARY, &e),
     };
-    let probes = match Probes::from_env(&env) {
-        Ok(probes) => probes,
-        Err(e) => return mimic_runtime::config_failure(BINARY, &e),
-    };
-    let tls = match TlsConfig::from_env(&env) {
-        Ok(tls) => tls,
-        Err(e) => return mimic_runtime::config_failure(BINARY, &e),
-    };
-    let discovery = match DiscoveryConfig::from_env(&env) {
-        Ok(discovery) => discovery,
-        Err(e) => return mimic_runtime::config_failure(BINARY, &e),
-    };
-    let ship = match ShipConfig::from_env(&env) {
-        Ok(ship) => ship,
-        Err(e) => return mimic_runtime::config_failure(BINARY, &e),
-    };
-    let egress = match EgressConfig::from_env(&env, &tls.trust_dir) {
-        Ok(egress) => egress,
-        Err(e) => return mimic_runtime::config_failure(BINARY, &e),
-    };
-    let mode = match ModeConfig::from_env(&env, &tls.trust_dir) {
-        Ok(mode) => mode,
-        Err(e) => return mimic_runtime::config_failure(BINARY, &e),
-    };
-    let mesh = match MeshConfig::from_env(&env, &tls.trust_dir) {
-        Ok(mesh) => mesh,
-        Err(e) => return mimic_runtime::config_failure(BINARY, &e),
-    };
-    let pod = env.optional("MIMIC_POD_NAME").map(str::to_string);
-    let load = match LoadConfig::from_env(&env, &tls) {
-        Ok(load) => load,
-        Err(e) => return mimic_runtime::config_failure(BINARY, &e),
+    let (probes, tls, discovery, ship, egress, mode, pod, load, mesh, notify_socket) = match role {
+        Role::External => {
+            if let Err(e) = validate_external(&env) {
+                return mimic_runtime::config_failure(BINARY, &e);
+            }
+            let tls = match TlsConfig::from_env_without_ca(&env) {
+                Ok(tls) => tls,
+                Err(e) => return mimic_runtime::config_failure(BINARY, &e),
+            };
+            let discovery = match DiscoveryConfig::from_env(&env) {
+                Ok(discovery) => discovery,
+                Err(e) => return mimic_runtime::config_failure(BINARY, &e),
+            };
+            let ship = match ShipConfig::from_env(&env) {
+                Ok(ship) => ship,
+                Err(e) => return mimic_runtime::config_failure(BINARY, &e),
+            };
+            let egress = match EgressConfig::from_env(&env, &tls.trust_dir) {
+                Ok(egress) => egress,
+                Err(e) => return mimic_runtime::config_failure(BINARY, &e),
+            };
+            let mode = match ModeConfig::from_env(&env, &tls.trust_dir) {
+                Ok(mode) => mode,
+                Err(e) => return mimic_runtime::config_failure(BINARY, &e),
+            };
+            let probes = match Probes::from_env(&Env::default()) {
+                Ok(probes) => probes,
+                Err(e) => return mimic_runtime::config_failure(BINARY, &e),
+            };
+            let notify_socket = std::env::var_os("NOTIFY_SOCKET").filter(|v| !v.is_empty());
+            (
+                probes,
+                tls,
+                discovery,
+                ship,
+                egress,
+                mode,
+                None,
+                None,
+                MeshConfig::default(),
+                notify_socket,
+            )
+        }
+        Role::Sidecar => {
+            let probes = match Probes::from_env(&env) {
+                Ok(probes) => probes,
+                Err(e) => return mimic_runtime::config_failure(BINARY, &e),
+            };
+            let tls = match TlsConfig::from_env(&env) {
+                Ok(tls) => tls,
+                Err(e) => return mimic_runtime::config_failure(BINARY, &e),
+            };
+            let discovery = match DiscoveryConfig::from_env(&env) {
+                Ok(discovery) => discovery,
+                Err(e) => return mimic_runtime::config_failure(BINARY, &e),
+            };
+            let ship = match ShipConfig::from_env(&env) {
+                Ok(ship) => ship,
+                Err(e) => return mimic_runtime::config_failure(BINARY, &e),
+            };
+            let egress = match EgressConfig::from_env(&env, &tls.trust_dir) {
+                Ok(egress) => egress,
+                Err(e) => return mimic_runtime::config_failure(BINARY, &e),
+            };
+            let mode = match ModeConfig::from_env(&env, &tls.trust_dir) {
+                Ok(mode) => mode,
+                Err(e) => return mimic_runtime::config_failure(BINARY, &e),
+            };
+            let mesh = match MeshConfig::from_env(&env, &tls.trust_dir) {
+                Ok(mesh) => mesh,
+                Err(e) => return mimic_runtime::config_failure(BINARY, &e),
+            };
+            if let Err(e) = validate_controller_server_name(&env) {
+                return mimic_runtime::config_failure(BINARY, &e);
+            }
+            let pod = env.optional("MIMIC_POD_NAME").map(str::to_string);
+            let load = match LoadConfig::from_env(&env, &tls) {
+                Ok(load) => load,
+                Err(e) => return mimic_runtime::config_failure(BINARY, &e),
+            };
+            (
+                probes, tls, discovery, ship, egress, mode, pod, load, mesh, None,
+            )
+        }
+        Role::Gateway => return gateway::main(&env),
     };
     let mut log = mimic_runtime::logging::init(&config.log);
     // Before any key exists: no core dump, not readable through /proc by other processes.
@@ -96,7 +151,7 @@ fn main() -> ExitCode {
         probes,
         tls,
         (discovery, ship, egress, mode, pod),
-        (load, mesh),
+        (load, mesh, notify_socket),
         &limits,
     ) {
         Ok(()) => ExitCode::SUCCESS,
@@ -123,7 +178,7 @@ async fn run(
         ModeConfig,
         Option<String>,
     ),
-    (load, mesh): (Option<LoadConfig>, MeshConfig),
+    (load, mesh, notify_socket): (Option<LoadConfig>, MeshConfig, Option<OsString>),
     limits: &BTreeMap<&'static str, u64>,
 ) -> std::io::Result<()> {
     tracing::info!(version = VERSION, "sidecar starting");
@@ -267,6 +322,7 @@ async fn run(
     };
     let drain = async {
         shutdown.clone().wait().await;
+        send_notify(notify_socket.as_deref(), "STOPPING=1");
         let begun = std::time::Instant::now();
         shared.drain(drain_grace).await;
         let shipper = match shipping {
@@ -293,11 +349,81 @@ async fn run(
     if let Some(load) = &load {
         admin_router = admin_router.merge(load.router());
     }
+    send_notify(notify_socket.as_deref(), "READY=1");
     let (served, ()) = tokio::join!(
         admin::serve_until(listener, admin_router, grace, shutdown.clone().wait(),),
         drain
     );
     served
+}
+
+fn validate_controller_server_name(env: &Env) -> Result<(), ConfigError> {
+    const VAR: &str = "MIMIC_CONTROLLER_SERVER_NAME";
+    let Some(name) = env.optional(VAR) else {
+        return Ok(());
+    };
+    if name.starts_with("*.")
+        || name.parse::<std::net::IpAddr>().is_ok()
+        || !mimic_core::gateway::host::valid(name)
+    {
+        return Err(ConfigError::invalid(VAR, name, "expected a DNS name"));
+    }
+    Ok(())
+}
+
+/// Validates role `external` rules (spec §7.11, VM-08) before any listener binds.
+fn validate_external(env: &Env) -> Result<(), ConfigError> {
+    if env.optional("MIMIC_MESH") == Some("on") {
+        return Err(ConfigError::Rejected {
+            var: "MIMIC_MESH".into(),
+            reason: "not allowed in role external".into(),
+        });
+    }
+    if env.optional("MIMIC_LOAD_ENABLED").is_some() {
+        return Err(ConfigError::Rejected {
+            var: "MIMIC_LOAD_ENABLED".into(),
+            reason: "not allowed in role external".into(),
+        });
+    }
+    env.required("MIMIC_WORKLOAD")?;
+    env.required("MIMIC_POD_NAMESPACE")?;
+    let url = env.required("MIMIC_CONTROLLER_URL")?;
+    if !url.starts_with("https://") {
+        return Err(ConfigError::invalid(
+            "MIMIC_CONTROLLER_URL",
+            url,
+            "expected an https:// URL",
+        ));
+    }
+    let ca = env.required("MIMIC_CONTROLLER_CA")?;
+    if mimic_sidecar::tls::ca::first_certificate(ca).is_none() {
+        return Err(ConfigError::invalid(
+            "MIMIC_CONTROLLER_CA",
+            "<pem>",
+            "not a PEM certificate",
+        ));
+    }
+    validate_controller_server_name(env)?;
+    Ok(())
+}
+
+/// Best-effort systemd `sd_notify` datagram (role `external` only, spec §7.11, VM-11).
+fn send_notify(socket: Option<&std::ffi::OsStr>, message: &str) {
+    let Some(path) = socket else {
+        return;
+    };
+    let Ok(sock) = UnixDatagram::unbound() else {
+        return;
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(raw) = std::os::unix::ffi::OsStrExt::as_bytes(path).strip_prefix(b"@") {
+        use std::os::linux::net::SocketAddrExt;
+        if let Ok(addr) = std::os::unix::net::SocketAddr::from_abstract_name(raw) {
+            let _ = sock.send_to_addr(message.as_bytes(), &addr);
+        }
+        return;
+    }
+    let _ = sock.send_to(message.as_bytes(), path);
 }
 
 /// Publishes the `mimic-trust` volume and starts the renewal task. `None` without

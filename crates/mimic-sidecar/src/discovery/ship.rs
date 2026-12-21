@@ -24,6 +24,7 @@ use crate::tls::ca::{self, api_client, read_capped};
 const INTERVAL_VAR: &str = "MIMIC_DISCOVERY_PUSH_INTERVAL";
 const URL_VAR: &str = "MIMIC_CONTROLLER_URL";
 const CA_VAR: &str = "MIMIC_CONTROLLER_CA";
+const SERVER_NAME_VAR: &str = "MIMIC_CONTROLLER_SERVER_NAME";
 const TOKEN_VAR: &str = "MIMIC_TLS_TOKEN_FILE";
 const WORKLOAD_VAR: &str = "MIMIC_WORKLOAD";
 
@@ -51,9 +52,19 @@ pub struct Target {
     /// Sidecar API base URL, without trailing slash.
     pub url: String,
     pub ca: String,
+    /// Optional DNS name verified in the controller certificate (`MIMIC_CONTROLLER_SERVER_NAME`).
+    pub server_name: Option<String>,
     pub token_file: PathBuf,
     /// Deployment name (`MIMIC_WORKLOAD`).
     pub workload: String,
+}
+
+/// Validated controller connection settings shared across sidecar, gateway, and external roles.
+pub(crate) struct ControllerTarget {
+    pub(crate) url: String,
+    pub(crate) ca: String,
+    pub(crate) server_name: Option<String>,
+    pub(crate) token_file: PathBuf,
 }
 
 impl ShipConfig {
@@ -78,23 +89,42 @@ impl Target {
     /// The controller the sidecar talks to (`MIMIC_CONTROLLER_URL` and its companions), or
     /// `None` when the URL is unset.
     pub fn from_env(env: &Env) -> Result<Option<Target>, ConfigError> {
-        let Some((url, ca, token_file)) = controller_target(env)? else {
+        let Some(ctrl) = controller_target(env)? else {
             return Ok(None);
         };
         Ok(Some(Target {
-            url,
-            ca,
-            token_file,
+            url: ctrl.url,
+            ca: ctrl.ca,
+            server_name: ctrl.server_name,
+            token_file: ctrl.token_file,
             workload: env.required(WORKLOAD_VAR)?.to_string(),
         }))
     }
 }
 
-/// Validates `MIMIC_CONTROLLER_URL` (`https://`), `MIMIC_CONTROLLER_CA` (PEM), and
-/// `MIMIC_TLS_TOKEN_FILE`, returning `None` when the URL is unset.
-pub(crate) fn controller_target(
-    env: &Env,
-) -> Result<Option<(String, String, PathBuf)>, ConfigError> {
+/// Validates optional `MIMIC_CONTROLLER_SERVER_NAME` (DNS name, no wildcard, no IP literal).
+pub(crate) fn controller_server_name(env: &Env) -> Result<Option<String>, ConfigError> {
+    let Some(name) = env.optional(SERVER_NAME_VAR) else {
+        return Ok(None);
+    };
+    if name.starts_with("*.")
+        || name.parse::<std::net::IpAddr>().is_ok()
+        || !mimic_core::gateway::host::valid(name)
+    {
+        return Err(ConfigError::invalid(
+            SERVER_NAME_VAR,
+            name,
+            "expected a DNS name",
+        ));
+    }
+    Ok(Some(name.to_string()))
+}
+
+/// Validates `MIMIC_CONTROLLER_URL` (`https://`), `MIMIC_CONTROLLER_CA` (PEM),
+/// `MIMIC_CONTROLLER_SERVER_NAME` (DNS name), and `MIMIC_TLS_TOKEN_FILE`, returning `None` when
+/// the URL is unset.
+pub(crate) fn controller_target(env: &Env) -> Result<Option<ControllerTarget>, ConfigError> {
+    let server_name = controller_server_name(env)?;
     let Some(url) = env.optional(URL_VAR) else {
         return Ok(None);
     };
@@ -113,11 +143,12 @@ pub(crate) fn controller_target(
             "not a PEM certificate",
         ));
     }
-    Ok(Some((
-        url.trim_end_matches('/').to_string(),
-        ca.to_string(),
-        PathBuf::from(env.optional(TOKEN_VAR).unwrap_or(crate::tls::DEFAULT_TOKEN)),
-    )))
+    Ok(Some(ControllerTarget {
+        url: url.trim_end_matches('/').to_string(),
+        ca: ca.to_string(),
+        server_name,
+        token_file: PathBuf::from(env.optional(TOKEN_VAR).unwrap_or(crate::tls::DEFAULT_TOKEN)),
+    }))
 }
 
 /// What the shipper takes from its [`super::Discovery`].
@@ -223,7 +254,7 @@ impl Shipper {
         let mut bytes = [0u8; 16];
         rand::fill(&mut bytes[..]);
         Ok(Shipper {
-            http: api_client(&target.ca, config.timeout)?,
+            http: api_client(&target.ca, target.server_name.as_deref(), config.timeout)?,
             target,
             interval: config.interval,
             parts,

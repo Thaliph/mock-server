@@ -46,18 +46,21 @@ const CERT_POLL_RANGE: RangeInclusive<Duration> =
 pub enum Role {
     Sidecar,
     Gateway,
+    External,
 }
 
 impl Role {
-    /// Unset or `sidecar`: the sidecar; `gateway`: the gateway role; anything else is invalid.
+    /// Unset or `sidecar`: the sidecar; `gateway`: the gateway role; `external`: VM external
+    /// sidecar; anything else is invalid.
     pub fn from_env(env: &Env) -> Result<Role, ConfigError> {
         match env.optional(ROLE_VAR) {
             None | Some("sidecar") => Ok(Role::Sidecar),
             Some("gateway") => Ok(Role::Gateway),
+            Some("external") => Ok(Role::External),
             Some(value) => Err(ConfigError::invalid(
                 ROLE_VAR,
                 value,
-                "expected sidecar or gateway",
+                "expected sidecar, gateway or external",
             )),
         }
     }
@@ -73,6 +76,7 @@ const MAX_PORTS_LEN: usize = MAX_PORTS * 6;
 pub struct GatewayController {
     pub url: String,
     pub ca: String,
+    pub server_name: Option<String>,
     pub token_file: PathBuf,
     pub gateway_name: String,
 }
@@ -171,7 +175,7 @@ impl GatewayConfig {
             ));
         }
         let controller = match controller_target(env)? {
-            Some((url, ca, token_file)) => {
+            Some(ctrl) => {
                 let gateway_name = env.required(GATEWAY_NAME_VAR)?;
                 if gateway_name.is_empty()
                     || gateway_name.starts_with("*.")
@@ -184,9 +188,10 @@ impl GatewayConfig {
                     ));
                 }
                 Some(GatewayController {
-                    url,
-                    ca,
-                    token_file,
+                    url: ctrl.url,
+                    ca: ctrl.ca,
+                    server_name: ctrl.server_name,
+                    token_file: ctrl.token_file,
                     gateway_name: gateway_name.to_string(),
                 })
             }

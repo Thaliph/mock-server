@@ -32,9 +32,9 @@ pub(crate) use capture::{Capture, Meta, Reservation};
 pub use capture::{CaptureBudget, Tap};
 pub use config::DiscoveryConfig;
 pub use metrics::DiscoveryMetrics;
-pub(crate) use ship::controller_target;
 pub(crate) use ship::retry_after;
 pub use ship::{ShipConfig, Shipper, Target};
+pub(crate) use ship::{controller_server_name, controller_target};
 
 /// What the shipper and the recorder share (spec §7.2, "Shipping client").
 #[derive(Default)]

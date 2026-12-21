@@ -102,6 +102,7 @@ impl Rig {
             controller: Some(GatewayController {
                 url: format!("https://{}", api.addr),
                 ca: api.ca_pem.clone(),
+                server_name: None,
                 token_file: auth_file,
                 gateway_name: "bounds-gw".into(),
             }),

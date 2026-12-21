@@ -193,6 +193,7 @@ async fn run(mode: Mode, set: EgressSet, script: Vec<Reply>, fallback: Reply, an
         target: Some(Target {
             url: format!("https://{}", api.addr),
             ca: api.ca_pem.clone(),
+            server_name: None,
             token_file: token,
             workload: "pay".to_string(),
         }),

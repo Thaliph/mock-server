@@ -341,6 +341,7 @@ impl Rig {
             target: Some(Target {
                 url: format!("https://{}", api.addr),
                 ca: api.ca_pem.clone(),
+                server_name: None,
                 token_file: token.clone(),
                 workload: "pay".into(),
             }),

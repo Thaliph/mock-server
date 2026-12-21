@@ -699,6 +699,7 @@ async fn measure() {
             target: Some(Target {
                 url: format!("https://{addr}"),
                 ca,
+                server_name: None,
                 token_file: token,
                 workload: "pay".to_string(),
             }),

@@ -412,6 +412,7 @@ async fn gw_125_child_server() {
         controller: Some(GatewayController {
             url: format!("https://{}", api.addr),
             ca: api.ca_pem.clone(),
+            server_name: None,
             token_file: auth_file,
             gateway_name: "flood-gw".into(),
         }),
