@@ -34,7 +34,7 @@ fn path_env(dir: &Path) -> String {
     format!("{}:/usr/bin:/bin", dir.display())
 }
 
-fn host_base<'a>(path: &'a str) -> Vec<(&'a str, &'a str)> {
+fn host_base(path: &str) -> Vec<(&str, &str)> {
     vec![
         ("PATH", path),
         ("MIMIC_REDIRECT_TARGET", "host"),
@@ -220,7 +220,10 @@ fn vm_03_missing_or_failing_nft_logs_one_error_and_exits_1() {
         .collect();
     assert_eq!(errs.len(), 1);
     assert!(
-        errs[0]["error"].as_str().unwrap_or_default().contains("nft"),
+        errs[0]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("nft"),
         "expected error mentioning nft"
     );
     assert!(!stdout.contains("redirection installed"));
