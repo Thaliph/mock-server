@@ -38,7 +38,7 @@ Mesh traffic management is v2.
 | Runtimes | Docker Engine and Podman on Linux, with their command line tools. Podman runs with Docker Compose on its API socket. The spike of #585 confirmed the layout on rootless Podman 6.2.1 (section 4). | The maintainer uses the CLI of Docker or Podman, not Docker Desktop (#585). One compose implementation keeps one behaviour for `!reset`, `depends_on` and `network_mode: service:`. | Docker Desktop: not used by the maintainer, and its VM kernel is not testable on the free runners. `podman-compose`: a second implementation of the compose file to test. |
 | Interception | A network namespace that a holder container owns. The sidecar and the service join it with `network_mode: service:<svc>-mimic-pod`. | It is the model of a pod. The rules capture each outbound TCP connection of each UID, and each inbound port, with no change to the app. | `HTTP_PROXY`: many clients ignore it (Java, Node `fetch`, gRPC). It sees no inbound traffic. It needs a new `CONNECT` parser of untrusted bytes in the sidecar. |
 | Owner of the namespace | The holder is `mimic-init` with `MIMIC_REDIRECT_ACTION=hold`, in the `mimic-init` image. It installs the rules, drops its capabilities, and waits for `SIGTERM`. The maintainer chose an image of mimic (#585). | The runtime gives a new namespace to a holder that restarts. Because the holder installs the rules itself, each namespace of a holder has the rules before the holder is healthy. A separate init container does not run again when the holder restarts, so the review of #847 got a namespace with no rules. No new image to build, scan or sign. | `registry.k8s.io/pause` and a one-shot init container: a holder restart gives a namespace with no rules (fail-open). The sidecar as the owner: a crash of the sidecar cuts the service from each network. The app as the owner: the sidecar starts after the app, so the app reads its trust bundle before it exists. |
-| Rules | A new target `netns` of `mimic-init`: one `nft` table `inet mimic`. Each UID except the sidecar is captured. TCP port 53 is not captured. TCP to an own address that is not loopback goes to the inbound port. | Docker puts the jump to its embedded DNS (`127.0.0.11`) in the chains `OUTPUT` and `POSTROUTING` of `ip nat`. The pod rules flush `OUTPUT`, so they break name resolution (reproduced in the review). One table of mimic touches no other rule. The DNS of Docker sends large answers over TCP from the namespace, so port 53 stays live. | The target `pod`: it breaks DNS. The target `host`: it captures only listed UIDs and refuses UID 0, but many app images run as root. |
+| Rules | A new target `netns` of `mimic-init`: one `nft` table `inet mimic`. Each UID except the sidecar is captured. TCP port 53 is not captured. TCP to an own address goes to the inbound port, except loopback and `fe80::/10`. | Docker puts the jump to its embedded DNS (`127.0.0.11`) in the chains `OUTPUT` and `POSTROUTING` of `ip nat`. The pod rules flush `OUTPUT`, so they break name resolution (reproduced in the review). One table of mimic touches no other rule. The DNS of Docker sends large answers over TCP from the namespace, so port 53 stays live. | The target `pod`: it breaks DNS. The target `host`: it captures only listed UIDs and refuses UID 0, but many app images run as root. |
 | Networks | Each holder joins the networks of its service, with the alias `<svc>`, and one internal network `<svc>-mimic` that only the controller also joins. The controller publishes the UI through its own network `mimic-ui`. | An internal network has no gateway, so it never becomes the default route. Two holders share no network of mimic. So the override file changes neither the egress nor the separation of the services of the developer. | One shared network `mimic` (first version of this plan): the review showed that it gives internet to a service on an internal network, can take the default route, and joins services that the developer separated. |
 | Inbound ports | The holder takes the `ports`. The override file removes `ports`, `expose` and `networks` from the service with `!reset`. | A container in another namespace cannot publish or expose ports. Traffic from the laptop enters the namespace, and the rules send it to the sidecar. | The sidecar publishes the ports: same result, but the ports move twice when the developer removes mimic. |
 | Controller | A compose service with `MIMIC_PLATFORM=local`: no Kubernetes client, no webhook, no watch, no `TokenReview`. | The store, the read API, the UI, the mode and the mock work by workload name, so they work with no change. The controller already has traits for the review, the status sink and the deployment reader. Local mode gives other implementations. | A small kind cluster in compose: heavy, slow, and not a no-Kubernetes mode. A new controller binary: a second copy of the same logic. |
@@ -107,7 +107,7 @@ So the new volume gets the owner and the mode of the directory of the `mimic` im
 **Why `restart: true`.** `docker compose restart` deletes each `depends_on` item that has no
 `restart: true` (`pkg/compose/restart.go`, read in 2.24.4, 2.38.2 and 5.8.1). Without the key, the
 sidecar and the service can restart before the holder, and then join the old namespace or a
-namespace with no rules. The spike proved it on the two runtimes: the service restarted while the
+namespace with no rules. The spike observed it on the two runtimes: the service restarted while the
 holder was stopped. So each `depends_on` item that points to a holder has the key. The sidecar has
 no `restart: true` for the controller, so a restart of the controller does not restart the service. Compose 2.24.4 orders the restarts but does not wait for the health checks.
 Compose 2.38.2 and 5.8.1 wait.
@@ -133,8 +133,10 @@ what no test covers (§7.12 "Podman").
   lost: an accepted limit hides real calls from the laptop, and the `pasta` forwarder is
   experimental and needs a change of the configuration of the developer.
 - **Loop check.** `Shared::is_listener` compares the original destination with the listeners 15001 and
-  15006. The original destination here is the port of the service, so it is not a loop. This comes
-  from the code and from the relay of the spike. DCP-14 tests it with the real sidecar.
+  15006. The original destination here is the port of the service, so it is not a loop. The
+  review of #855 confirmed the order of the rules and the absence of a loop with a real sidecar
+  binary (of 2026-11-14). Without the exclusion of `fe80::/10`, a call to an own link-local address
+  timed out. DCP-14 tests the call to the own alias with the current sidecar.
 - **UI.** The peer address of the UI can be different from Docker. `MIMIC_UI_PEERS=any` accepts it.
 - **Internal networks.** `netavark` gives an internal network no default route, as Docker does.
 - **Separation (confirmed on 6.2.1).** Docker drops the traffic between two bridges. Podman 6 does
@@ -149,8 +151,9 @@ what no test covers (§7.12 "Podman").
 - **SELinux.** On a host with SELinux (Fedora, RHEL), the bind mount of the workloads directory needs
   `:z`. The wiki tells it.
 - **Exit in the e2e suite.** The suite sends `SIGTERM` to PID 1 from inside the PID namespace of the
-  container (§12.52). It needs no namespace of the host, so it is safe on a desktop. The first
-  version used `--pid host`. The spike did not test `--pid container:<name>` on Podman.
+  container (§12.52). It needs no namespace of the host, so it is safe on a desktop. The review
+  of #855 tested `--pid container:<name>` on Docker and on rootless Podman 6.2.1: the sidecar exits
+  and `RestartCount` is 1. It tested the `exec` form on Podman only.
 
 ## 5. Data flow
 
