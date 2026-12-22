@@ -1,5 +1,7 @@
 //! INJ-18: the `/app-health` probe forwarder, in process against a real local HTTP(S) app.
 
+mod common;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,6 +10,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use axum::routing::{any, get};
+use common::gateway_rig::{free_port, local};
 use mimic_runtime::config::Env;
 use mimic_sidecar::probes::{self, Probes};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -173,9 +176,7 @@ async fn inj_18_honours_the_probe_host_instead_of_the_pod_ip() {
 
 #[tokio::test]
 async fn inj_18_answers_503_when_the_app_refuses_the_connection() {
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dead = l.local_addr().unwrap();
-    drop(l);
+    let dead = local(free_port());
     let r = router_for(&format!(r#"{{"web/readyz":{}}}"#, probe(dead, "/ok"))).await;
     assert_eq!(get_status(&r, "/app-health/web/readyz").await, 503);
 }
@@ -222,9 +223,7 @@ async fn inj_18_tcp_probe_answers_200_when_it_connects_and_503_otherwise() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { while listener.accept().await.is_ok() {} });
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed_port = closed.local_addr().unwrap().port();
-    drop(closed);
+    let closed_port = free_port();
     let json = format!(
         r#"{{"web/readyz":{{"tcpSocket":{{"port":{port}}},"timeoutSeconds":1}},
             "web/livez":{{"tcpSocket":{{"port":{port},"host":"127.0.0.1"}}}},
@@ -320,9 +319,7 @@ async fn inj_18_grpc_probe_answers_200_only_for_serving() {
 
 #[tokio::test]
 async fn inj_18_grpc_probe_answers_503_for_a_refused_connection_and_a_non_grpc_server() {
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed_port = closed.local_addr().unwrap().port();
-    drop(closed);
+    let closed_port = free_port();
     let addr = app().await;
     let json = format!(
         r#"{{"a/readyz":{{"grpc":{{"port":{closed_port}}}}},"b/readyz":{{"grpc":{{"port":{}}},"timeoutSeconds":1}}}}"#,
