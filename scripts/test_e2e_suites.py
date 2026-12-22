@@ -155,5 +155,24 @@ class Gw457E2eSteps(unittest.TestCase):
             self.assertRegex(text, rf'(?m)^log "gw_{n}: ', f"no step gw_{n} in scripts/e2e-gateway.sh")
 
 
+class Vm586E2eSteps(unittest.TestCase):
+    def test_vm_13_vm_14_each_have_a_named_step(self):
+        text = (ROOT / "scripts" / "e2e-vm.sh").read_text(encoding="utf-8")
+        for n in (13, 14):
+            self.assertRegex(text, rf'(?m)^log "vm_{n}: ', f"no step vm_{n} in scripts/e2e-vm.sh")
+
+    def test_vm_14_the_ci_job_runs_the_suite_and_gates_ci_ok(self):
+        text = CI_YML.read_text(encoding="utf-8")
+        job = re.search(r"(?m)^  e2e-vm:\n(.*?)(?=\n\n|\n  [a-zA-Z0-9_-]+:\n)", text, re.S)
+        self.assertIsNotNone(job, "no job e2e-vm in ci.yml")
+        self.assertIn("run: ./scripts/e2e-vm.sh", job.group(1))
+        self.assertRegex(text, r"(?m)^  ci-ok:\n    if: always\(\)\n    needs: \[.*\be2e-vm\b")
+        self.assertIn('check e2e-vm "$E2E_VM" "$GATE_E2E"', text)
+
+    def test_vm_18_the_token_shape_section_is_in_the_core_suite(self):
+        text = E2E_SH.read_text(encoding="utf-8")
+        self.assertIn("sec_vm_18", dict(SUITE_ARRAY_RE.findall(text))["SUITE_CORE"].split())
+
+
 if __name__ == "__main__":
     unittest.main()
