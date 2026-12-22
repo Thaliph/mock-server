@@ -10,6 +10,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -153,6 +154,51 @@ class Gw457E2eSteps(unittest.TestCase):
         text = (ROOT / "scripts" / "e2e-gateway.sh").read_text(encoding="utf-8")
         for n in (63, 64, 65, 66):
             self.assertRegex(text, rf'(?m)^log "gw_{n}: ', f"no step gw_{n} in scripts/e2e-gateway.sh")
+
+
+class Vm586E2eSteps(unittest.TestCase):
+    def test_vm_13_vm_14_each_have_a_named_step(self):
+        text = (ROOT / "scripts" / "e2e-vm.sh").read_text(encoding="utf-8")
+        for n in (13, 14):
+            self.assertRegex(text, rf'(?m)^log "vm_{n}: ', f"no step vm_{n} in scripts/e2e-vm.sh")
+
+    def test_vm_14_the_ci_job_runs_the_suite_and_gates_ci_ok(self):
+        text = CI_YML.read_text(encoding="utf-8")
+        job = re.search(r"(?m)^  e2e-vm:\n(.*?)(?=\n\n|\n  [a-zA-Z0-9_-]+:\n)", text, re.S)
+        self.assertIsNotNone(job, "no job e2e-vm in ci.yml")
+        self.assertIn("run: ./scripts/e2e-vm.sh", job.group(1))
+        self.assertRegex(text, r"(?m)^  ci-ok:\n    if: always\(\)\n    needs: \[.*\be2e-vm\b")
+        self.assertIn('check e2e-vm "$E2E_VM" "$GATE_E2E"', text)
+
+    def test_vm_18_the_token_shape_section_is_in_the_core_suite(self):
+        text = E2E_SH.read_text(encoding="utf-8")
+        self.assertIn("sec_vm_18", dict(SUITE_ARRAY_RE.findall(text))["SUITE_CORE"].split())
+
+    def test_vm_13_each_documented_removal_names_the_host_target(self):
+        # Without MIMIC_REDIRECT_TARGET=host, `remove` exits 2 (VM-02) and the rules stay.
+        files = [*ROOT.glob("deploy/vm/*"), *ROOT.glob("docs/wiki/*.md")]
+        found = [(f.name, line) for f in files for line in f.read_text(encoding="utf-8").splitlines()
+                 if "MIMIC_REDIRECT_ACTION=remove" in line]
+        self.assertGreaterEqual(len(found), 2, "no removal command found")
+        for name, line in found:
+            self.assertIn("MIMIC_REDIRECT_TARGET=host MIMIC_REDIRECT_ACTION=remove", line, name)
+
+    def test_vm_13_the_suite_never_deletes_a_cluster_it_did_not_create(self):
+        # A stub `kind` that fails: nothing real can happen, also when the guard is broken.
+        with tempfile.TemporaryDirectory() as tmp:
+            stub, calls = Path(tmp, "kind"), Path(tmp, "kind.calls")
+            stub.write_text(f'#!/bin/sh\necho "$@" >> {calls}\nexit 1\n', encoding="utf-8")
+            stub.chmod(0o755)
+
+            def run(cluster):
+                env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "CLUSTER": cluster}
+                return subprocess.run(["bash", "scripts/e2e-vm.sh"], cwd=ROOT, env=env, capture_output=True, timeout=60)
+
+            for name in ("mimic-e2e", "mimic-bench", "mimic-autoscaling"):
+                self.assertEqual(run(name).returncode, 2, name)
+            self.assertFalse(calls.exists(), "a refused name reached kind")
+            self.assertNotEqual(run("mimic-vm-guard").returncode, 0)
+            self.assertEqual(calls.read_text(encoding="utf-8"), "get clusters\n")
 
 
 if __name__ == "__main__":

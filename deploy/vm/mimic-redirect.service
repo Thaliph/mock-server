@@ -1,7 +1,8 @@
 # mimic host redirection (spec §7.11, #586): installs the nft table `inet mimic` once at boot.
-# Install: copy to /etc/systemd/system/, then `systemctl enable --now mimic-redirect.service`.
-# There is no ExecStop: the rules stay when the sidecar stops, so the app fails closed. To delete
-# them, run `MIMIC_REDIRECT_ACTION=remove /usr/local/bin/mimic-init` (as root).
+# Install: copy to /etc/systemd/system/. The wiki page "VM" gives the order of the start.
+# There is no ExecStop: the rules stay when the sidecar stops, so the app fails closed. To run the
+# app without mimic, see mimic-app.conf. The command that deletes the rules (as root):
+#   MIMIC_REDIRECT_TARGET=host MIMIC_REDIRECT_ACTION=remove /usr/local/bin/mimic-init
 # A stop or a restart of this unit also stops or restarts the sidecar and the app (Requires=).
 [Unit]
 Description=mimic host redirection (nft table inet mimic)

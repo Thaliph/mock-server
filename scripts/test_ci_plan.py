@@ -297,7 +297,7 @@ class Fnd10Classification(unittest.TestCase):
                 self.assertTrue(r["gate_image"])
 
     def test_fnd_10_e2e_scripts_run_the_image_and_e2e_jobs(self):
-        for path in ("scripts/e2e/apps/provider.py", "scripts/test_e2e_suites.py", "scripts/e2e-gateway.sh"):
+        for path in ("scripts/e2e/apps/provider.py", "scripts/test_e2e_suites.py", "scripts/e2e-gateway.sh", "scripts/e2e-vm.sh"):
             with self.subTest(path=path):
                 r = run([path])
                 self.assertFalse(r["full"])
