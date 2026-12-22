@@ -5,9 +5,8 @@
 mod common;
 
 use std::net::SocketAddr;
-use std::time::Duration;
 
-use common::mesh_pods::{H1Client, Pod, view_on};
+use common::mesh_pods::{H1Client, PAST_STALE, Pod, STALE_AFTER, view_on};
 use common::{capture_logs, closed_port, fixture_mesh};
 use mimic_core::mesh::view::{Limits, View};
 use mimic_sidecar::discovery::{Discovery, DiscoveryConfig};
@@ -135,12 +134,12 @@ async fn msh_86_a_stale_view_never_reaches_a_pod_warns_once_and_recovers_with_a_
     let state = state_for(
         cluster.addr,
         view_on(cluster.addr, &[pod.addr], 0, true),
-        |c| c.stale_after = Duration::from_millis(200),
+        |c| c.stale_after = STALE_AFTER,
     );
     let f = fixture_mesh(cluster.addr, &state, None).await;
     let mut client = H1Client::connect(f.addr).await;
     assert_eq!(client.get("/").await.1, "pod");
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(PAST_STALE).await;
     for _ in 0..3 {
         state.tick();
         assert_eq!(client.get("/").await.1, "cluster");
@@ -158,7 +157,7 @@ async fn msh_86_a_stale_view_never_reaches_a_pod_warns_once_and_recovers_with_a_
     assert_eq!(client.get("/").await.1, "pod");
     assert_eq!(pod.counts.requests(), 2);
     assert!(f.metrics.encode().contains("mimic_mesh_view_age_seconds 0"));
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(PAST_STALE).await;
     state.tick();
     logs.settled().await;
     assert_eq!(logs.text().matches("mesh view stale").count(), 2);
@@ -170,13 +169,13 @@ async fn msh_86_a_stale_view_with_a_refusing_cluster_ip_is_connect_failed_never_
     let cluster = closed_port().await;
     let pod = Pod::http1("pod", 0).await;
     let state = state_for(cluster, view_on(cluster, &[pod.addr], 0, true), |c| {
-        c.stale_after = Duration::from_millis(100)
+        c.stale_after = STALE_AFTER
     });
     let f = fixture_mesh(cluster, &state, None).await;
     // A connection mesh-routed while the view was fresh (a new one would be a byte relay).
     let mut client = H1Client::connect(f.addr).await;
     assert_eq!(client.get("/").await.1, "pod");
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(PAST_STALE).await;
     let (head, _) = client.get("/").await;
     assert!(head.starts_with("HTTP/1.1 503"), "{head}");
     assert!(
