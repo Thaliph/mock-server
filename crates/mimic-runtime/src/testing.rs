@@ -1,7 +1,7 @@
 //! Helpers for integration tests that start a real mimic binary (feature `testing`).
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread;
@@ -256,6 +256,76 @@ pub fn wait_status(addr: SocketAddr, path: &str, want: u16, timeout: Duration) {
         thread::sleep(Duration::from_millis(50));
     }
     panic!("GET {path}: wanted {want}, last status {last}");
+}
+
+/// DCP-12 (spec §7.12 "Health checks"): `bin --ready` probes `/readyz` on `MIMIC_ADMIN_ADDR`.
+pub fn check_ready_flag(bin: &str) {
+    // Exit code, stdout and the request the server got, with `admin` as `MIMIC_ADMIN_ADDR`.
+    let probe = |listen: &str, admin: &str, status: Option<u16>| {
+        let listener = TcpListener::bind(listen).unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                head.push(byte[0]);
+            }
+            let _ = tx.send(String::from_utf8_lossy(&head).into_owned());
+            match status {
+                Some(status) => {
+                    let _ = write!(stream, "HTTP/1.1 {status} X\r\ncontent-length: 0\r\n\r\n");
+                }
+                // No answer: hold the connection until the client leaves.
+                None => {
+                    let _ = stream.read_to_end(&mut Vec::new());
+                }
+            }
+        });
+        // None of the other variables is read, so their invalid values change nothing.
+        let admin = admin.replace("PORT", &port);
+        let env = [
+            ("MIMIC_ADMIN_ADDR", admin.as_str()),
+            ("MIMIC_LOG", "a==b"),
+            ("MIMIC_ROLE", "bogus"),
+            ("MIMIC_SHUTDOWN_GRACE", "bogus"),
+        ];
+        let (status, out, _) = run_within(bin, &["--ready"], &env, Duration::from_secs(3));
+        let request = rx.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
+        (status.code(), out, request.replace(&port, "PORT"))
+    };
+    for (listen, admin, status, code, host) in [
+        ("127.0.0.1:0", "127.0.0.1:PORT", Some(200), 0, "127.0.0.1"),
+        ("127.0.0.1:0", "127.0.0.1:PORT", Some(503), 1, "127.0.0.1"),
+        ("127.0.0.1:0", "127.0.0.1:PORT", None, 1, "127.0.0.1"),
+        // An unspecified address becomes the loopback address of the same family. Linux would
+        // connect to it too, so the `Host` of the request tells what was used.
+        ("127.0.0.1:0", "0.0.0.0:PORT", Some(200), 0, "127.0.0.1"),
+        ("[::1]:0", "[::]:PORT", Some(200), 0, "[::1]"),
+    ] {
+        let (got, out, request) = probe(listen, admin, status);
+        assert_eq!(got, Some(code), "{admin} {status:?}");
+        assert_eq!(out, "", "{admin} {status:?}: nothing on stdout");
+        assert!(
+            request.starts_with("GET /readyz HTTP/1.1\r\n")
+                && request.contains(&format!("\r\nHost: {host}:PORT\r\n")),
+            "{admin} {status:?}: request {request:?}"
+        );
+    }
+    // Nothing listens: the port of a listener that is gone.
+    let closed = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let env = [("MIMIC_ADMIN_ADDR", closed.as_str())];
+    let (status, out, _) = run_within(bin, &["--ready"], &env, Duration::from_secs(3));
+    assert_eq!(
+        (status.code(), out.as_str()),
+        (Some(1), ""),
+        "nothing listens"
+    );
 }
 
 #[cfg(test)]

@@ -90,6 +90,11 @@ impl TlsConfig {
     }
 }
 
+/// Stub.
+pub fn with_controller_ca_file(env: &Env) -> Result<Env, ConfigError> {
+    Ok(env.clone())
+}
+
 fn ca_config(env: &Env, pem: &str) -> Result<CaConfig, ConfigError> {
     let url = env.required(URL_VAR)?;
     if !url.starts_with("https://") {
