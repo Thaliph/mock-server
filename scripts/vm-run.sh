@@ -89,9 +89,11 @@ container=$(podman run -d --name "$NAME" --device /dev/kvm -e VM_CPUS -e VM_MEM 
   || fail "the QEMU container did not start (does another VM run?)"
 
 # guest <command>: runs it in the guest. ssh joins its arguments with spaces, so the caller quotes them for the guest.
+# It waits for a background job, so that a signal runs the cleanup at once and not after the command.
 guest() {
   podman exec -i "$container" ssh -i /vm/key -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-    -o LogLevel=ERROR -o ConnectTimeout=5 -o ServerAliveInterval=10 -o ServerAliveCountMax=6 root@127.0.0.1 "$@"
+    -o LogLevel=ERROR -o ConnectTimeout=5 -o ServerAliveInterval=10 -o ServerAliveCountMax=6 root@127.0.0.1 "$@" <&0 &
+  wait $!
 }
 # booted <old boot id>: waits for a guest with another boot ID, then for the end of its boot (also with failed units).
 booted() {
@@ -102,7 +104,7 @@ booted() {
       || fail "QEMU stopped: $(podman logs --tail 5 "$container" 2>&1)"
     sleep 1
   done
-  guest 'cloud-init status --wait >/dev/null; timeout 120 systemctl is-system-running --wait >/dev/null' </dev/null || true
+  guest 'timeout 120 cloud-init status --wait >/dev/null; timeout 120 systemctl is-system-running --wait >/dev/null' </dev/null || true
   boot_id=$id
 }
 
