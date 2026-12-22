@@ -18,6 +18,8 @@ const CA_VAR: &str = "MIMIC_TLS_CA";
 const URL_VAR: &str = "MIMIC_CONTROLLER_URL";
 const CONTROLLER_CA_VAR: &str = "MIMIC_CONTROLLER_CA";
 const CONTROLLER_CA_FILE_VAR: &str = "MIMIC_CONTROLLER_CA_FILE";
+/// Ample for a CA bundle (spec §7.12).
+const MAX_CA_FILE_BYTES: u64 = 1 << 20;
 const TOKEN_VAR: &str = "MIMIC_TLS_TOKEN_FILE";
 const TRUST_DIR_VAR: &str = "MIMIC_TRUST_DIR";
 const TRUST_BINARY_VAR: &str = "MIMIC_TRUST_BINARY";
@@ -101,11 +103,12 @@ pub fn with_controller_ca_file(env: &Env) -> Result<Env, ConfigError> {
     ) {
         (Some(_), None) => Ok(env.clone()),
         (None, Some(path)) => {
-            let invalid =
-                |reason: String| ConfigError::invalid(CONTROLLER_CA_FILE_VAR, path, reason);
-            let pem = fs::read_to_string(path).map_err(|e| invalid(e.to_string()))?;
+            let invalid = |reason: &str| ConfigError::invalid(CONTROLLER_CA_FILE_VAR, path, reason);
+            let pem = crate::files::read_regular(Path::new(path), MAX_CA_FILE_BYTES)
+                .map_err(|e| invalid(&e))?
+                .ok_or_else(|| invalid("no such file"))?;
             if ca::first_certificate(&pem).is_none() {
-                return Err(invalid("holds no PEM certificate".into()));
+                return Err(invalid("holds no PEM certificate"));
             }
             Ok(env.clone().with(CONTROLLER_CA_VAR, pem))
         }

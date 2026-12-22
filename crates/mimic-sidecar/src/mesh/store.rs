@@ -1,7 +1,6 @@
 //! The persisted view, `<MIMIC_TRUST_DIR>/state/mesh.json` (spec §7.9): written through a
 //! temporary file and a rename, read back bounded and validated like a pulled view.
 
-use std::io::Read;
 use std::path::Path;
 
 use mimic_core::mesh::view::{Limits, View, etag};
@@ -20,22 +19,10 @@ struct File {
 
 /// `fetchedAt`, the view and its `ETag`; `None` without a file.
 pub(super) fn read(path: &Path, limits: &Limits) -> Result<Option<(u64, View, String)>, String> {
-    // A FIFO or a device would block the open or the read: only a regular file is read.
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.is_file() => {}
-        Ok(_) => return Err("not a regular file".to_string()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot read: {}", e.kind())),
-    }
-    let cap = limits.max_view_bytes + SLACK;
-    let file = std::fs::File::open(path).map_err(|e| format!("cannot read: {}", e.kind()))?;
-    let mut text = String::new();
-    file.take(cap as u64 + 1)
-        .read_to_string(&mut text)
-        .map_err(|e| format!("cannot read: {}", e.kind()))?;
-    if text.len() > cap {
-        return Err("too large".to_string());
-    }
+    let cap = (limits.max_view_bytes + SLACK) as u64;
+    let Some(text) = crate::files::read_regular(path, cap)? else {
+        return Ok(None);
+    };
     let file: File =
         serde_json::from_str(&text).map_err(|_| "not a mesh state file".to_string())?;
     let json = file.view.to_string();
