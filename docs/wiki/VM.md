@@ -151,10 +151,23 @@ Edit `/etc/mimic/mimic.env`. The file `mimic.env.example` describes each variabl
 | `MIMIC_ADMIN_ADDR` | `127.0.0.1:15100`. The admin port shows the recorded data. Keep it on the loopback address. |
 
 > **Warning:** the rules of mimic change the destination port of an inbound connection to 15006 before the firewall
-> of the VM filters it. A firewall rule for a port of `MIMIC_INBOUND_PORTS` does not match any more. Before you
-> start the capture, put the same source limits on the port 15006. With `nft`, a rule on
-> `ct original proto-dst <port>` keeps one limit for each port, for example
-> `ip saddr != 10.20.0.0/24 ct original proto-dst 8080 drop` in your `input` chain.
+> of the VM filters it. A firewall rule for a port of `MIMIC_INBOUND_PORTS` does not match the connection of the
+> client any more.
+
+Before you start the capture, write each source limit on the original port of the connection. For example, to let
+only `10.20.0.0/24` and `fd00:20::/64` reach the port 8080, add these rules to your `input` chain:
+
+```text
+iifname != "lo" ct direction original ip saddr != 10.20.0.0/24 ct original proto-dst 8080 drop
+iifname != "lo" ct direction original ip6 saddr != fd00:20::/64 ct original proto-dst 8080 drop
+```
+
+- Accept the loopback interface: the sidecar connects to the application from the VM itself.
+- Remove or change an old drop rule on the port of the application, because it can drop this connection.
+- `ip saddr` limits IPv4 only. Thus there is a second rule, with `ip6 saddr`, for IPv6.
+- `ct direction original` spares the answers to calls of the VM to the port 8080 of another host.
+- If your firewall drops by default, accept only the allowed sources, for example with
+  `ip saddr 10.20.0.0/24 ct original proto-dst 8080 accept`.
 
 Do not start the services now. Step 6 starts them.
 
@@ -228,8 +241,11 @@ outage, it intercepts no TLS until the controller answers. In `discovery`, TLS c
 recorded. In `mock`, the sidecar closes them.
 
 **A new TLS seed.** If the seed of the controller changes, for example because it leaked, the VM keeps the old root.
-The sidecar logs `tls ca mismatch`, and the application still trusts the old root. When the controller can be
-reached, run these commands on each VM as root:
+The sidecar logs `tls ca mismatch`, and the application still trusts the old root.
+
+Wait at least 2 minutes after the change of the seed: each controller replica reads the seed again each 60 seconds,
+and a VM can get the old root before that. Then, when the controller can be reached, run these commands on each VM
+as root:
 
 ```bash
 rm /var/lib/mimic/state/root.pem
@@ -267,6 +283,8 @@ systemctl daemon-reload
 systemctl restart mimic-redirect.service
 ```
 
+Install the drop-in for each unit that has it.
+
 **Stop the capture.**
 
 > **Warning:** if you only stop `mimic-sidecar.service`, the rules stay. The listed connections are then refused,
@@ -299,7 +317,7 @@ request of the VM listener, with `listener: vm`, and counts it in `mimic_vm_api_
 | Connection timeouts to the controller | The source address is not in `vm.sourceRanges`, or the node of the `NodePort` runs no ready controller pod. |
 | All connections of the application are refused | The sidecar does not run. Read its log, or stop the capture. |
 | The sidecar log says that the address is in use | Another process holds the port 15001 or 15006. Find it with `ss -ltnp` as root and stop it. It can get the traffic of the application ([Operate](#operate)). |
-| Clients cannot reach the application | The firewall of the VM blocks the port 15006 (step 5). |
+| Clients cannot reach the application | The firewall of the VM drops the connection of the client, or the loopback connection of the sidecar (step 5). |
 | The application stopped, or it does not start | `nftables.service` or `mimic-redirect.service` was stopped: start it, then start the application. Or `mimic-redirect.service` failed, so the rules are not installed: read its log. To start the application without mimic, stop the capture. |
 | TLS connections with `interception: no_ca` | The sidecar has no root certificate (step 6), or no current certificate from the controller. In `discovery` they pass through. In `mock` the sidecar closes them. |
 | TLS connections with `interception: client_rejected` | The application does not use the trust bundle. Correct it, then restart `mimic-sidecar.service`: the sidecar remembers the destination until it restarts. |

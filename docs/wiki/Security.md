@@ -323,7 +323,8 @@ Limits:
   plugin must apply it.
 - When the sidecar does not run, a local user can bind its ports 15001 and 15006, and get the traffic of the app,
   not redacted.
-- A firewall rule of the VM for an inbound port of the app does not match after the capture starts
+- A firewall rule of the VM for an inbound port of the app does not match the connection of the client after the
+  capture starts
   ([Virtual machines](VM#5-install-on-the-vm)).
 
 ## Network
