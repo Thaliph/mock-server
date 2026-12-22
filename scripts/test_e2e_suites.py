@@ -174,6 +174,15 @@ class Vm586E2eSteps(unittest.TestCase):
         text = E2E_SH.read_text(encoding="utf-8")
         self.assertIn("sec_vm_18", dict(SUITE_ARRAY_RE.findall(text))["SUITE_CORE"].split())
 
+    def test_vm_13_each_documented_removal_names_the_host_target(self):
+        # Without MIMIC_REDIRECT_TARGET=host, `remove` exits 2 (VM-02) and the rules stay.
+        files = [*ROOT.glob("deploy/vm/*"), *ROOT.glob("docs/wiki/*.md")]
+        found = [(f.name, line) for f in files for line in f.read_text(encoding="utf-8").splitlines()
+                 if "MIMIC_REDIRECT_ACTION=remove" in line]
+        self.assertGreaterEqual(len(found), 2, "no removal command found")
+        for name, line in found:
+            self.assertIn("MIMIC_REDIRECT_TARGET=host MIMIC_REDIRECT_ACTION=remove", line, name)
+
     def test_vm_13_the_suite_never_deletes_a_cluster_it_did_not_create(self):
         # A stub `kind` that fails: nothing real can happen, also when the guard is broken.
         with tempfile.TemporaryDirectory() as tmp:
