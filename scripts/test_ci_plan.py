@@ -41,6 +41,7 @@ GATES = [
     "gate_e2e",
     "gate_e2e_load",
     "gate_e2e_autoscaling",
+    "gate_vm_boot",
     "gate_fuzz_http1",
     "gate_fuzz_discovery",
 ]
@@ -295,6 +296,27 @@ class Fnd10Classification(unittest.TestCase):
                 r = run([path])
                 self.assertFalse(r["full"])
                 self.assertTrue(r["gate_image"])
+
+    def test_vm_15_boot_inputs_run_the_boot_job_and_its_archive(self):
+        # #860: the harness and the guest scripts open only this gate, and the image gate of the archive that it needs.
+        for path in ("scripts/vm-run.sh", "scripts/e2e-vm-boot.sh", "scripts/vm/boot-guest.sh", "scripts/vm/Dockerfile"):
+            with self.subTest(path=path):
+                self.assertTrue(on(run([path]), "image", "vm_boot"))
+        for path in (
+            "deploy/vm/mimic-redirect.service",
+            "docs/wiki/VM.md",
+            "scripts/build-external-archive.sh",
+            "crates/mimic-init/src/main.rs",
+            "crates/mimic-core/src/redirect.rs",
+            "scripts/e2e/apps/vm_server.py",
+        ):
+            with self.subTest(path=path):
+                r = run([path])
+                self.assertFalse(r["full"])
+                self.assertTrue(r["gate_vm_boot"] and r["gate_image"])
+        for path in ("docs/wiki/Home.md", "deploy/helm/mimic/values.yaml", "crates/mimic-sidecar/src/lib.rs", "scripts/e2e-vm.sh"):
+            with self.subTest(path=path):
+                self.assertFalse(run([path])["gate_vm_boot"])
 
     def test_fnd_10_e2e_scripts_run_the_image_and_e2e_jobs(self):
         for path in ("scripts/e2e/apps/provider.py", "scripts/test_e2e_suites.py", "scripts/e2e-gateway.sh", "scripts/e2e-vm.sh"):
