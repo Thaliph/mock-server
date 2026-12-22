@@ -19,7 +19,8 @@ impl Family {
     }
 }
 
-/// What the rules redirect, and where (pod network namespace, `iptables-restore`).
+/// What the rules redirect, and where (network namespace of a pod, `iptables-restore`, or of a
+/// compose service, `nft`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RedirectConfig {
     pub inbound_port: u16,
@@ -61,11 +62,13 @@ fn nft_set<T: std::fmt::Display>(items: &BTreeSet<T>) -> String {
     out
 }
 
+/// Start of a transaction that replaces only the table `inet mimic`. It declares the table before
+/// deleting it, so that it succeeds whether or not the table already exists.
+const TABLE_START: &str = "table inet mimic\ndelete table inet mimic\ntable inet mimic {\n";
+
 /// Atomic `nft -f -` transaction replacing only the `inet mimic` table for host redirection.
-/// Declares the table before deleting it so one transaction succeeds whether or not the table
-/// already exists.
 pub fn host_rules(config: &HostRedirectConfig) -> String {
-    let mut out = String::from("table inet mimic\ndelete table inet mimic\ntable inet mimic {\n");
+    let mut out = String::from(TABLE_START);
     if !config.inbound_ports.is_empty() {
         let ports = nft_set(&config.inbound_ports);
         out.push_str(&format!(
@@ -96,8 +99,44 @@ pub fn host_rules(config: &HostRedirectConfig) -> String {
 
 /// Atomic `nft -f -` transaction for the network namespace of the holder of a compose service
 /// (`MIMIC_REDIRECT_TARGET=netns`, spec §7.12). It replaces only the `inet mimic` table.
-pub fn netns_rules(_config: &RedirectConfig) -> String {
-    String::new()
+pub fn netns_rules(config: &RedirectConfig) -> String {
+    let RedirectConfig {
+        inbound_port,
+        outbound_port,
+        proxy_uid,
+        exclude_inbound_ports,
+    } = config;
+    // `nft` refuses an empty set, so no excluded port gives a match with no exception.
+    let tcp = if exclude_inbound_ports.is_empty() {
+        String::from("meta l4proto tcp")
+    } else {
+        format!("tcp dport != {}", nft_set(exclude_inbound_ports))
+    };
+    // The order of the outbound rules is a contract (§7.12): the sidecar first, or its own
+    // connections loop; then the own addresses, because `oifname "lo"` also matches them.
+    format!(
+        r#"{TABLE_START}    chain inbound {{
+        type nat hook prerouting priority dstnat; policy accept;
+        fib daddr type local {tcp} redirect to :{inbound_port}
+    }}
+    chain outbound {{
+        type nat hook output priority -100; policy accept;
+        meta skuid {proxy_uid} return
+        ip daddr != 127.0.0.0/8 fib daddr type local {tcp} redirect to :{inbound_port}
+        ip6 daddr != {{ ::1, fe80::/10 }} fib daddr type local {tcp} redirect to :{inbound_port}
+        oifname "lo" return
+        tcp dport 53 return
+        ip daddr 169.254.0.0/16 return
+        ip6 daddr fe80::/10 return
+        meta l4proto tcp redirect to :{outbound_port}
+    }}
+    chain filter {{
+        type filter hook output priority filter; policy accept;
+        meta skuid != {proxy_uid} udp dport 443 reject
+    }}
+}}
+"#
+    )
 }
 
 /// `iptables-restore --noflush` input for `family`. Idempotent: the `MIMIC_*` chains are
