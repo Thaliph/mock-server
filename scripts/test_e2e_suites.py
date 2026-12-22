@@ -10,6 +10,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -172,6 +173,23 @@ class Vm586E2eSteps(unittest.TestCase):
     def test_vm_18_the_token_shape_section_is_in_the_core_suite(self):
         text = E2E_SH.read_text(encoding="utf-8")
         self.assertIn("sec_vm_18", dict(SUITE_ARRAY_RE.findall(text))["SUITE_CORE"].split())
+
+    def test_vm_13_the_suite_never_deletes_a_cluster_it_did_not_create(self):
+        # A stub `kind` that fails: nothing real can happen, also when the guard is broken.
+        with tempfile.TemporaryDirectory() as tmp:
+            stub, calls = Path(tmp, "kind"), Path(tmp, "kind.calls")
+            stub.write_text(f'#!/bin/sh\necho "$@" >> {calls}\nexit 1\n', encoding="utf-8")
+            stub.chmod(0o755)
+
+            def run(cluster):
+                env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "CLUSTER": cluster}
+                return subprocess.run(["bash", "scripts/e2e-vm.sh"], cwd=ROOT, env=env, capture_output=True, timeout=60)
+
+            for name in ("mimic-e2e", "mimic-bench", "mimic-autoscaling"):
+                self.assertEqual(run(name).returncode, 2, name)
+            self.assertFalse(calls.exists(), "a refused name reached kind")
+            self.assertNotEqual(run("mimic-vm-guard").returncode, 0)
+            self.assertEqual(calls.read_text(encoding="utf-8"), "get clusters\n")
 
 
 if __name__ == "__main__":
