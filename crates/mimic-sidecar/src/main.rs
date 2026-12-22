@@ -36,6 +36,9 @@ fn main() -> ExitCode {
     if let Some(code) = mimic_runtime::version_flag(BINARY, VERSION) {
         return code;
     }
+    if let Some(code) = mimic_runtime::ready_flag(BINARY, DEFAULT_ADMIN) {
+        return code;
+    }
     let env = Env::from_os();
     // Before any sidecar variable: the gateway and external roles read their own sets.
     let role = match Role::from_env(&env) {
