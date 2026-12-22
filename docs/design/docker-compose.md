@@ -31,26 +31,25 @@ developer do not change.
 
 Mesh traffic management is v2.
 
-
 ## 2. Answers to the planning questions
 
 | Question | Recommended option | Reason | Alternatives that lost |
 |---|---|---|---|
-| Runtimes | Docker Engine and Podman on Linux, with their command line tools. Podman runs with Docker Compose on its API socket, rootful or rootless. | The maintainer uses the CLI of Docker or Podman, not Docker Desktop (#585). One compose implementation keeps one behaviour for `!reset`, `depends_on` and `network_mode: service:`. | Docker Desktop: not used by the maintainer, and its VM kernel is not testable on the free runners. `podman-compose`: a second implementation of the compose file to test. |
+| Runtimes | Docker Engine and Podman on Linux, with their command line tools. Podman runs with Docker Compose on its API socket. Podman is provisional until the spike of #585 reports (section 4). | The maintainer uses the CLI of Docker or Podman, not Docker Desktop (#585). One compose implementation keeps one behaviour for `!reset`, `depends_on` and `network_mode: service:`. | Docker Desktop: not used by the maintainer, and its VM kernel is not testable on the free runners. `podman-compose`: a second implementation of the compose file to test. |
 | Interception | A network namespace that a holder container owns. The sidecar and the service join it with `network_mode: service:<svc>-mimic-pod`. | It is the model of a pod. The rules capture each outbound TCP connection of each UID, and each inbound port, with no change to the app. | `HTTP_PROXY`: many clients ignore it (Java, Node `fetch`, gRPC). It sees no inbound traffic. It needs a new `CONNECT` parser of untrusted bytes in the sidecar. |
 | Owner of the namespace | The holder is `mimic-init` with `MIMIC_REDIRECT_ACTION=hold`, in the `mimic-init` image. It installs the rules, drops its capabilities, and waits for `SIGTERM`. The maintainer chose an image of mimic (#585). | The runtime gives a new namespace to a holder that restarts. Because the holder installs the rules itself, each namespace of a holder has the rules before the holder is healthy. A separate init container does not run again when the holder restarts, so the review of #847 got a namespace with no rules. No new image to build, scan or sign. | `registry.k8s.io/pause` and a one-shot init container: a holder restart gives a namespace with no rules (fail-open). The sidecar as the owner: a crash of the sidecar cuts the service from each network. The app as the owner: the sidecar starts after the app, so the app reads its trust bundle before it exists. |
 | Rules | A new target `netns` of `mimic-init`: one `nft` table `inet mimic`. Each UID except the sidecar is captured. TCP port 53 is not captured. | Docker puts the jump to its embedded DNS (`127.0.0.11`) in the chains `OUTPUT` and `POSTROUTING` of `ip nat`. The pod rules flush `OUTPUT`, so they break name resolution (reproduced in the review). One table of mimic touches no other rule. The DNS of Docker sends large answers over TCP from the namespace, so port 53 stays live. | The target `pod`: it breaks DNS. The target `host`: it captures only listed UIDs and refuses UID 0, but many app images run as root. |
 | Networks | Each holder joins the networks of its service, with the alias `<svc>`, and one internal network `<svc>-mimic` that only the controller also joins. The controller publishes the UI through its own network `mimic-ui`. | An internal network has no gateway, so it never becomes the default route. Two holders share no network of mimic. So the override file changes neither the egress nor the separation of the services of the developer. | One shared network `mimic` (first version of this plan): the review showed that it gives internet to a service on an internal network, can take the default route, and joins services that the developer separated. |
 | Inbound ports | The holder takes the `ports`. The override file removes `ports`, `expose` and `networks` from the service with `!reset`. | A container in another namespace cannot publish or expose ports. Traffic from the laptop enters the namespace, and the rules send it to the sidecar. | The sidecar publishes the ports: same result, but the ports move twice when the developer removes mimic. |
 | Controller | A compose service with `MIMIC_PLATFORM=local`: no Kubernetes client, no webhook, no watch, no `TokenReview`. | The store, the read API, the UI, the mode and the mock work by workload name, so they work with no change. The controller already has traits for the review, the status sink and the deployment reader. Local mode gives other implementations. | A small kind cluster in compose: heavy, slow, and not a no-Kubernetes mode. A new controller binary: a second copy of the same logic. |
-| Configuration | A JSON workloads file of `MimicWorkload` items, read again each 2 s. The output of `kubectl get mimicworkloads -o json` is valid. | It is the same data model as a cluster, and the same readers of `spec`. A poll needs no file events, so it works the same on each runtime and bind mount. | A YAML file: the workspace has no YAML crate, and `serde_yaml` is not maintained. Environment variables on each sidecar: the mode would need a restart. |
+| Configuration | A JSON workloads file of `MimicWorkload` items, read again each 2 s. The output of `kubectl get mimicworkloads -o json` is valid. | It is the same data model as a cluster, and the same readers of `spec`. A poll needs no file events. The example mounts the directory, because a mount of one file keeps the old file when an editor replaces it. | A YAML file: the workspace has no YAML crate, and `serde_yaml` is not maintained. Environment variables on each sidecar: the mode would need a restart. |
 | Identity and authentication | One local token for each project, made by the controller in the volume `mimic-shared`. Only the sidecars and the controller mount it. The instance is the name of the workload. One replica for each intercepted service (accepted by the maintainer). | The developer does nothing. An app container cannot read the token, so it cannot get an intermediate. | No token: each container that reaches the controller can get an intermediate of each root. One token for each service: it needs a volume subpath for each service. The developer writes the tokens: more steps for no gain on a laptop. |
 | TLS | The service trusts the bundle that the sidecar writes in `/mimic/trust/host/`. The laptop trusts no mimic CA. | Interception occurs in the namespace of the service. The UI is plain HTTP on the loopback address of the laptop. | A CA that the developer adds to the store of the laptop: it opens the laptop to that CA, for no gain. |
 | CA of the controller | The controller keeps a server CA in `state/` and copies its certificate to `shared/ca.pem`. The sidecar reads it with the new `MIMIC_CONTROLLER_CA_FILE`. | Compose cannot put the content of a file in an environment variable at run time. | A CA that the developer makes: more steps. Plain HTTP to the controller: a container with `NET_RAW` on the bridge can read the intermediate keys. |
 | Valkey | A compose service on the internal network `mimic-store`, with only the controller, and no password. | No container of the developer can reach it. A password needs a file that Valkey reads at start, so a second state service. | A password in `.env`: `docker inspect` shows it. |
 | UI | The controller listens on `0.0.0.0:8080` with `MIMIC_UI_PEERS=any`. The laptop publishes `127.0.0.1:8080` only. | A published port reaches the container from the address of the bridge gateway, not from loopback. The `Host` and CSRF checks stay. | The loopback rule: the UI is not usable. A list of allowed subnets: the subnets of Docker are not known in advance. |
 | Import of production mocks | The route `PUT /v1/workloads/local/<dep>/assets/<sha256>` of #709, with `curl`. The example sets `MIMIC_ASSET_IMPORT=true`. | No new code. The import keeps its checks of digest, redaction and size. | A directory of asset files that the controller imports at start: new code for one `curl` command. |
-| Testing | A new suite `scripts/e2e-compose.sh` in a new CI job `e2e-compose`, after the job `image`. It prints the versions of Docker and Compose, and the wiki names the tested version. | Docker Engine, Podman and Compose are on the GitHub-hosted runners, so a matrix of two runtimes is cheap. The suite tests real `nft`, the real DNS of each runtime and the real images. | A kind cluster: local mode has no Kubernetes. A Podman test only in the script, not in CI: Podman would break with no signal. A second leg with Compose 2.24.4: a pinned binary to keep for the oldest version only. |
+| Testing | A new suite `scripts/e2e-compose.sh` in a new CI job `e2e-compose`, after the job `image`. It prints the versions of Docker and Compose, and the wiki names the tested version. | Docker Engine, Podman and Compose are on the GitHub-hosted runners, so a matrix of two runtimes is cheap. The suite intercepts two services that the developer separated, because one service cannot prove the separation. The suite tests real `nft`, the real DNS of each runtime and the real images. | A kind cluster: local mode has no Kubernetes. A Podman test only in the script, not in CI: Podman would break with no signal. A second leg with Compose 2.24.4: a pinned binary to keep for the oldest version only. |
 
 ## 3. Network layout
 
@@ -98,14 +97,25 @@ So the new volume gets the owner and the mode of the directory of the `mimic` im
 |---|---|
 | The sidecar crashes. | The restart policy restarts it in the same namespace. The rules stay. Until it listens, the redirected connections are refused (F-14). |
 | `docker kill` or `docker stop` of the sidecar. | A manual stop: the runtime does not restart it. The redirected connections are refused until `docker compose up -d`. |
-| The holder restarts (crash, `docker restart`, daemon restart). | The new namespace gets the rules from the holder. The sidecar and the service stay in the old namespace until they restart. A service that restarts first joins the new namespace with no sidecar: refused (F-15). `docker compose restart` fixes it. |
-| The runtime restarts the containers (daemon restart, or `podman` restart policy). | The restart policy does not wait for the health check of the holder. A container can join a holder some milliseconds before its rules exist (§11.1). |
-| The holder cannot install the rules. | It exits `1`. The sidecar and the service do not start. To run without mimic, start the project without the override file. |
+| The holder restarts (crash, `docker restart`). | The new namespace gets the rules from the holder. The sidecar and the service stay in the old namespace, which keeps only its loopback interface. The calls of the service fail, and the published ports are refused. The sidecar stays healthy, so nothing repairs the project (F-15). |
+| Then the sidecar or the service restarts. | It joins the new namespace, which has the rules. The calls still fail until the two containers are there. |
+| `docker compose restart` | It restarts the holder, the sidecar and the service in this order. It is the recovery. |
+| `docker compose up -d` after a holder restart. | It changes nothing, because each container runs. |
+| The daemon restarts. | It starts the containers in no order. A container that starts before the holder stays stopped. A container can also join a holder some milliseconds before its rules exist (§11.1). The recovery is `docker compose restart`. |
+| The holder cannot install the rules. | It exits `1`, and the restart policy starts it again. `docker compose` does not start the sidecar and the service. To run without mimic, start the project without the override file. |
 
-### Podman
+**Why `restart: true`.** `docker compose restart` deletes each `depends_on` item that has no
+`restart: true` (`pkg/compose/restart.go`, read in 2.24.4, 2.38.2 and 5.8.1). Without the key, the sidecar and the
+service can restart before the holder, and then join the old namespace or a namespace with no
+rules. The sidecar has no `restart: true` for the controller, so a restart of the controller does
+not restart the service. Compose 2.24.4 orders the restarts but does not wait for the health checks.
+Compose 2.38.2 and 5.8.1 wait.
+
+### Podman (provisional)
 
 These items are the expected behaviour of Podman. The spike of #585 and the `podman` leg of
-DCP-19 confirm them. Until then, they are not facts.
+DCP-19 must confirm them. Until then, they are not facts. The spec lists the open items in §7.12
+"Podman is provisional".
 
 - **DNS.** Podman uses `aardvark-dns` on the gateway address of each network, not `127.0.0.11`,
   and adds no rule in the namespace. The rules redirect no UDP and exclude TCP port 53, so names
@@ -116,13 +126,28 @@ DCP-19 confirm them. Until then, they are not facts.
 - **Rootless.** The namespace of the holder belongs to the user namespace of the user. `NET_ADMIN`
   in it is enough for `nft`. `meta skuid` compares UIDs as the namespace sees them, so UID 1337 of
   the sidecar matches.
-- **Published ports.** Rootless Podman forwards them with `pasta` or `rootlessport`. The traffic
-  enters the namespace of the holder on its interface, so the inbound chain sees it. The peer
-  address of the UI can be different from Docker, and `MIMIC_UI_PEERS=any` accepts it.
-- **Internal networks.** `netavark` gives an internal network no gateway, as Docker does.
+- **Published ports (main risk).** For a bridge network, rootless Podman uses `rootlessport` by
+  default. Its child process runs in the namespace of the holder and connects to the address of
+  the holder (`cmd/rootlessport/main.go`). That connection uses `lo`, and the `prerouting` chain
+  does not redirect it. So a call from the laptop reaches the service with no capture, and
+  DCP-14 (published port) and DCP-17 fail on Podman. The calls between containers use the bridge,
+  so the rules capture them. If the spike confirms this, there are three options:
+  1. Add one rule in the `output` chain: TCP to a local address that is not loopback goes to port
+     15006. This is the recommended option, if the spike shows that it works on both runtimes.
+  2. Accept the limit in §11.1: on rootless Podman, the calls from the laptop are not captured.
+  3. Tell the developer to set `rootless_port_forwarder="pasta"`. Podman calls it experimental.
+- **UI.** The peer address of the UI can be different from Docker. `MIMIC_UI_PEERS=any` accepts it.
+- **Internal networks.** `netavark` gives an internal network no default route, as Docker does.
+- **Separation.** Docker drops the traffic between two bridges. Podman 6 does the same (`isolate`
+  is `strict` by default). An older Podman routes this traffic by default, so the override file
+  then needs `isolate` on the networks of mimic, or a minimum version. DCP-13 tests the addresses.
+- **Versions.** The spike uses the Podman of the machine of the maintainer (6.2.1). The runner image
+  can have an older version, so the result of the spike does not replace the `podman` leg.
+- **Restarts.** Podman removes the network of a holder that stops, as Docker does. The restart
+  policy of Podman uses no daemon, so a reboot needs the service `podman-restart`.
 - **Volumes.** Podman copies the owner and mode of the image directory to a new named volume. In
   rootless mode, the owner is a sub-UID of the user.
-- **SELinux.** On a host with SELinux (Fedora, RHEL), the bind mount of the workloads file needs
+- **SELinux.** On a host with SELinux (Fedora, RHEL), the bind mount of the workloads directory needs
   `:z`. The wiki tells it.
 - **Crash in the e2e suite.** `podman unshare kill -KILL <pid>` signals a process of a rootless
   container. `podman kill` is a manual stop, as `docker kill` is.
@@ -152,20 +177,31 @@ DCP-19 confirm them. Until then, they are not facts.
 | `mimic-runtime` | `--ready`: one `GET /readyz` to the admin address, standard library only. | 3 |
 | `mimic-sidecar` | `MIMIC_CONTROLLER_CA_FILE` in the role `external`. | 4 |
 | `Dockerfile`, `scripts/check-*image.sh` | `nft` and its libraries in the `mimic-init` image. The empty directories of §7.12 in the `mimic` image. | 5 |
-| `mimic-init` | The target `netns`, the actions `install` and `hold`: the capability drop (`capset`) and the wait for `SIGTERM`. | 6 |
+| `mimic-init` | The target `netns`, the actions `install` and `hold`: the capability drop and the wait for `SIGTERM`. | 6 |
 | `mimic-controller` `main`, new `local` module | `MIMIC_PLATFORM`, the local state, the serving certificate, the first read of the file into `WorkloadCache` and `ResourceCache`. | 7 |
 | `mimic-controller` `sidecar_api` | The local listener: a third kind of listener next to the pod and VM kinds, with a token check in place of the `Reviewer`. | 8 |
 | `mimic-controller` `local`, `status` | The reload of the file, the generation, a `StatusSink` that keeps the status in memory and a `DeploymentReader` that answers `NotFound`. | 9 |
 | `mimic-controller` `ui` | `MIMIC_UI_PEERS`. | 10 |
-| `examples/docker-compose/`, `scripts/e2e-compose.sh` | The example and the first half of the suite. | 11 |
-| `scripts/e2e-compose.sh`, `.github/workflows/ci.yml`, `scripts/ci_plan.py` | The second half of the suite and the CI job. | 12 |
-| `docs/wiki/Docker-Compose.md`, `CHANGELOG.md` | The developer page. | 13 |
+| `examples/docker-compose/`, `scripts/e2e-compose.sh`, `scripts/e2e/compose/`, `.github/workflows/ci.yml`, `scripts/ci_plan.py`, `scripts/check-pins.sh`, `scripts/check-release.sh` | The example, the layout part of the suite and the CI job. | 11 |
+| `scripts/e2e-compose.sh` | The discovery and the secrets. | 12 |
+| `scripts/e2e-compose.sh` | The mock, the import and the restarts. | 13 |
+| `docs/wiki/Docker-Compose.md`, `CHANGELOG.md` | The developer page. | 14 |
 
 No new crate in the lockfile. `rcgen`, `rand`, `base64`, `serde_json` and `sha2` are already in
-the workspace. For the capability drop, `mimic-init` uses `rustix` (already in `Cargo.lock`) or
-`nix` (already a dependency of the sidecar), whichever has `capset`; no `unsafe` code. The only
-new package is the Debian `nftables` package in the build stage of the `mimic-init` image. No
+the workspace. The capability drop uses `rustix::thread::set_capabilities` of `rustix` 1.1.6, which
+is in `Cargo.lock` through `procfs`. It is a safe function, and `nix` has no `capset`. The only new
+package is the Debian `nftables` package in the build stage of the `mimic-init` image. No
 third-party image.
+
+**Warning: a capability set belongs to one thread.** `capset` changes only the thread that calls it.
+`mimic_runtime::logging::init` starts a worker thread, and `tokio` starts more. A thread that starts
+after the drop gets the empty sets. So `hold` does its work in this order:
+
+1. Read the configuration.
+2. Run `nft` and keep the result.
+3. Drop the capabilities.
+4. Start the logger, then write the lines of steps 2 and 3.
+5. Install the handler of `SIGTERM` and wait. PID 1 ignores a signal that has no handler.
 
 ## 7. Configuration, logs and metrics
 
@@ -181,21 +217,22 @@ third-party image.
 
 ## 8. The override file
 
-The step 11 writes this file as `examples/docker-compose/compose.mimic.yaml`, with real digests. It
-intercepts the service `front`. For another service, copy the three blocks of `front`, its
-network and its volume.
+The step 11 writes this file as `examples/docker-compose/compose.mimic.yaml`, with the version of
+the workspace. It intercepts the service `front`. For another service, copy the three blocks of
+`front`, its network and its volume.
 
 ```yaml
 # docker compose -f compose.yaml -f compose.mimic.yaml up --wait
 # Docker Engine, or Podman with Docker Compose on its API socket (DOCKER_HOST).
 # Needs the !reset tag (Docker Compose 2.24.4 or later). CI tests the versions of the runner.
+# To pin a digest, set MIMIC_IMAGE and MIMIC_INIT_IMAGE to <image>@sha256:<digest>.
 x-mimic: &mimic
   read_only: true
   security_opt: ["no-new-privileges:true"]
   cap_drop: [ALL]
 x-mimic-holder: &mimic-holder
   <<: *mimic
-  image: ghcr.io/thaliph/mimic-init:<version>@sha256:<digest>
+  image: ${MIMIC_INIT_IMAGE:-ghcr.io/thaliph/mimic-init:<version>}
   user: "0"
   cap_add: [NET_ADMIN]          # dropped by mimic-init after it installs the rules
   restart: unless-stopped
@@ -208,7 +245,7 @@ x-mimic-holder: &mimic-holder
     retries: 30
 x-mimic-sidecar: &mimic-sidecar
   <<: *mimic
-  image: ghcr.io/thaliph/mimic:<version>@sha256:<digest>
+  image: ${MIMIC_IMAGE:-ghcr.io/thaliph/mimic:<version>}
   command: ["/usr/local/bin/mimic-sidecar"]
   user: "1337:65532"
   restart: unless-stopped
@@ -235,7 +272,7 @@ services:
 
   mimic-controller:
     <<: *mimic
-    image: ghcr.io/thaliph/mimic:<version>@sha256:<digest>
+    image: ${MIMIC_IMAGE:-ghcr.io/thaliph/mimic:<version>}
     command: ["/usr/local/bin/mimic-controller"]
     environment:
       MIMIC_PLATFORM: local
@@ -246,7 +283,7 @@ services:
     ports: ["127.0.0.1:8080:8080"]
     networks: [mimic-ui, mimic-store, front-mimic]   # one <svc>-mimic for each intercepted service
     volumes:
-      - ./mimic/workloads.json:/etc/mimic/workloads.json:ro
+      - ./mimic:/etc/mimic:ro         # the directory, not the file: an editor can replace the file
       - mimic-state:/var/lib/mimic/state
       - mimic-shared:/var/lib/mimic/shared
     healthcheck:
@@ -272,8 +309,8 @@ services:
       - mimic-shared:/var/run/mimic/shared:ro
       - front-mimic-trust:/mimic
     depends_on:
-      front-mimic-pod: {condition: service_healthy}
-      mimic-controller: {condition: service_healthy}
+      front-mimic-pod: {condition: service_healthy, restart: true}   # restart: true keeps the order
+      mimic-controller: {condition: service_healthy}                 # of "docker compose restart"
 
   front:
     network_mode: service:front-mimic-pod
@@ -286,7 +323,8 @@ services:
       REQUESTS_CA_BUNDLE: /mimic/trust/host/ca-bundle.pem
       NODE_EXTRA_CA_CERTS: /mimic/trust/host/mimic-ca.pem
     depends_on:
-      front-mimic: {condition: service_healthy}
+      front-mimic-pod: {condition: service_healthy, restart: true}
+      front-mimic: {condition: service_healthy, restart: true}
 
 networks:
   mimic-ui: {}
@@ -324,8 +362,8 @@ The rows are in `docs/security/THREAT_MODEL.md`.
   (`shared/token`, `0640`). No environment variable and no log line holds them. The intermediate
   and leaf keys stay in the memory of the sidecar, as in a pod.
 - **Privileges:** the holder starts as UID 0 with only `NET_ADMIN`, writes one `nft` table, and
-  then holds no capability. The sidecar is UID 1337 with no capability. The controller and Valkey
-  have no capability. Each mimic container has a read-only root file system and
+  then holds no capability in any thread. The sidecar is UID 1337 with no capability. The
+  controller and Valkey have no capability. Each mimic container has a read-only root file system and
   `no-new-privileges`.
 - **Network:** the override file adds no route to the internet and no path between two services.
   Each holder shares an internal network with the controller only (T-24, DCP-13).
@@ -371,21 +409,23 @@ Each step is one pull request of less than about 500 changed lines, with its tes
 8. Controller local listener and its serving certificate (DCP-07).
 9. Controller reload of the file and status in memory (DCP-08, DCP-09).
 10. Controller `MIMIC_UI_PEERS` (DCP-10).
-11. Example, and `scripts/e2e-compose.sh` for the layout, the discovery and the secrets (DCP-13,
-    DCP-14, DCP-18).
-12. `scripts/e2e-compose.sh` for the mock, the import and the restarts, and the CI job (DCP-15,
-    DCP-16, DCP-17, DCP-19).
-13. Wiki page and changelog (DCP-20).
+11. Example, `scripts/e2e-compose.sh` for the layout, and the CI job (DCP-13, DCP-19).
+12. `scripts/e2e-compose.sh` for the discovery and the secrets (DCP-14, DCP-18).
+13. `scripts/e2e-compose.sh` for the mock, the import and the restarts (DCP-15, DCP-16, DCP-17).
+14. Wiki page and changelog (DCP-20).
 
 Order:
 
-- Steps 1 to 5 can run in parallel.
+- Steps 2 to 5 can start now, in parallel. Step 1 waits for the answer of the spike on the
+  published ports, because option 1 of section 4 adds a rule to DCP-01.
 - Step 6 needs 1 and 5. Step 7 needs 2.
 - Step 8 needs 7. Step 10 needs 7 only, so it can run in parallel with 8.
 - Step 9 needs 8, because DCP-08 and DCP-09 use a fake sidecar on the local listener.
-- Step 11 needs 3 to 10. Step 12 needs 11. Step 13 needs 11, and can run in parallel with 12.
+- Step 11 needs 3 to 10, and the report of the Podman spike. The CI job is in step 11, so each
+  later step has CI evidence.
+- Step 12 needs 11. Step 13 needs 12. Step 14 needs 11, and can run in parallel with 12 and 13.
 
-Waves: {1, 2, 3, 4, 5} → {6, 7} → {8, 10} → 9 → 11 → {12, 13}.
+Waves: {2, 3, 4, 5}, and 1 after the spike → {6, 7} → {8, 10} → 9 → 11 → 12 → 13, with 14 in parallel after 11.
 
-A spike checks the items of section 4 "Podman" before step 11. If one of them fails, the spec
-changes first.
+The spike checks the items of section 4 "Podman (provisional)". If an item fails, the spec changes
+before step 11.

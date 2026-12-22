@@ -5491,8 +5491,9 @@ Terms of this section:
 their command line tools:
 
 - Docker Engine with the Docker Compose plugin (`docker compose`).
-- Podman, rootful or rootless, with Docker Compose that uses the API socket of Podman
-  (`podman system service`, `DOCKER_HOST`). `podman compose` with that provider is the same path.
+- Podman, with Docker Compose that uses the API socket of Podman (`podman system service`,
+  `DOCKER_HOST`). `podman compose` with that provider is the same path. CI tests rootless Podman.
+  It does not test rootful Podman.
 - The override file uses the `!reset` tag, which needs Docker Compose 2.24.4 or later. mimic
   supports the versions of Docker Engine, Podman and Docker Compose that CI tests (DCP-19), and
   later versions. CI does not test Docker Compose 2.24.4.
@@ -5502,6 +5503,21 @@ their command line tools:
 In this section, *the runtime* is Docker Engine or Podman. A statement on Docker only applies to
 Docker Engine.
 
+**Podman is provisional.** Each statement on Podman in this section, in §11 and in §12.52 is
+expected behaviour, not a fact. The spike of #585 and the Podman leg of DCP-19 must confirm it.
+If an item below fails, the spec must change before step 11 of the design. The open items are:
+
+1. **Published ports, rootless.** The default forwarder of Podman (`rootlessport`) runs in the
+   network namespace of the holder. It connects to an address of that namespace, so the connection
+   uses the loopback interface. The inbound rules do not redirect that interface. Thus a call from
+   the laptop can reach `<svc>` with no capture, also when the sidecar is stopped.
+2. **Separation.** Podman before version 6 routes between two networks by address. The address of
+   a holder on `<svc>-mimic` must not be reachable from another holder.
+3. **Restarts.** The restart policy, the health conditions of `depends_on`, and the state of the
+   old namespace after a restart of the holder must be the same as on Docker.
+4. **Redirection.** `nft` with `NET_ADMIN` must work in a rootless namespace, and names must
+   resolve with the rules installed.
+
 The laptop of the developer trusts no mimic CA. Interception occurs in the network namespace of
 the intercepted service. The UI is plain HTTP on the loopback address of the laptop.
 
@@ -5510,7 +5526,9 @@ the suite `scripts/e2e-compose.sh`. It must not change the egress and the separa
 services of the developer.
 
 - The project gets two services:
-  - `mimic-controller`. Its only published port is `127.0.0.1:8080` of the laptop, to the UI.
+  - `mimic-controller`. Its only published port is `127.0.0.1:8080` of the laptop, to the UI. It
+    mounts the directory of the workloads file read-only at `/etc/mimic`, not the file. An editor
+    that replaces the file makes a new file, and a mount of one file keeps the old one.
   - `mimic-valkey`. It publishes no port.
 - The project gets these networks:
   - `mimic-store`, with `internal: true`. Only `mimic-controller` and `mimic-valkey` join it.
@@ -5527,12 +5545,14 @@ services of the developer.
   2. `<svc>-mimic`. It runs `mimic-sidecar` with `MIMIC_ROLE=external` in the network namespace of
      the holder (`network_mode: service:<svc>-mimic-pod`), as UID 1337 and GID 65532, with no
      capability. It starts after the holder and `mimic-controller` are healthy. Its restart
-     policy is `unless-stopped`.
+     policy is `unless-stopped`. Its `depends_on` item for the holder has `restart: true`.
 - The override file changes `<svc>`:
   - It joins the network namespace of the holder (`network_mode: service:<svc>-mimic-pod`).
   - Its `ports`, `expose` and `networks` are removed with `!reset`. The runtime refuses them on a
     container that joins another namespace.
-  - It starts after `<svc>-mimic` is healthy.
+  - It starts after the holder and `<svc>-mimic` are healthy. Its two `depends_on` items have
+    `restart: true`. Without that key, `docker compose restart` ignores the item, and the
+    containers restart in no order.
   - It mounts the volume `<svc>-mimic-trust` read-only at `/mimic`, and gets the variables of
     §7.1 that point to `/mimic/trust/host/`.
 - If `<svc>` has `dns`, `extra_hosts`, `hostname`, `links` or `mac_address`, the developer moves
@@ -5540,23 +5560,42 @@ services of the developer.
 - Each mimic container has `read_only: true`, `security_opt: [no-new-privileges:true]` and
   `cap_drop: [ALL]`. Only the holder adds a capability, and it drops it after it installs the
   rules.
-- The project uses no image other than `mimic`, `mimic-init` and `mimic-valkey`.
+- mimic adds no image other than `mimic`, `mimic-init` and `mimic-valkey`. The override file names
+  the first two as `${MIMIC_IMAGE:-ghcr.io/thaliph/mimic:<version>}` and
+  `${MIMIC_INIT_IMAGE:-ghcr.io/thaliph/mimic-init:<version>}`. `<version>` is the version of the
+  workspace. The digest of a release does not exist before the release, so the developer sets
+  these variables to pin a digest. The file pins `mimic-valkey` by digest.
 
 **Restarts.** The rules belong to a network namespace. The runtime gives a new namespace to a
-holder that restarts.
+holder that restarts. The other containers do not move to it.
 
-- Each namespace of a holder gets the rules from the holder itself, before the holder is healthy.
-- If the sidecar restarts, it joins the same namespace. The rules stay, and `<svc>` does not
-  restart. Until the sidecar listens again, each new redirected connection is refused
+- **The holder starts.** The holder installs the rules in its namespace before it is healthy. This
+  is true for each new namespace, because the holder installs the rules itself.
+- **The sidecar restarts.** The sidecar joins the same namespace. The rules stay, and `<svc>` does
+  not restart. Until the sidecar listens again, each new redirected connection is refused
   (fail-closed, F-14).
-- If the holder restarts, the sidecar and `<svc>` stay in the old namespace, which keeps its rules.
-  A container of `<svc>` that restarts after that joins the new namespace. That namespace has the
-  rules but no sidecar, so its redirected connections are refused (F-15). `docker compose restart`
-  of the project puts each container in one namespace again.
-- A start by `docker compose` waits for the health check of the holder. A start by the restart
-  policy of the runtime does not wait (§11.1).
-- If the holder cannot install the rules, it exits `1`, and the sidecar and `<svc>` do not start.
-  To run the project without mimic, start it without the override file.
+- **The holder restarts, and the sidecar and `<svc>` continue to run** (F-15):
+  1. The sidecar and `<svc>` stay in the old namespace. The runtime removes the network interfaces
+     of that namespace, except the loopback interface.
+  2. Each call of `<svc>` to another host fails. The sidecar cannot reach the controller. No call
+     of `<svc>` leaves the old namespace.
+  3. The published ports and the alias `<svc>` go to the new namespace. It has the rules and no
+     sidecar, so each inbound call is refused.
+  4. The sidecar and `<svc>` do not restart, and the health check of the sidecar still passes. The
+     project does not repair itself.
+- **The sidecar or `<svc>` restarts after that.** The container joins the new namespace. Until the
+  two containers are in the new namespace, the calls of `<svc>` still fail.
+- **Recovery.** `docker compose restart` of the project, with the same compose files, restarts the
+  holder, then the sidecar, then `<svc>`. Each one waits until the container before it is healthy.
+  `docker compose up -d` does not repair the project, because each container runs.
+- **The daemon of the runtime restarts.** The daemon does not start the holder first. The sidecar
+  or `<svc>` can stay stopped, because it cannot join a holder that does not run. The recovery is
+  the same.
+- **A start by the restart policy** does not wait for the health check of the holder (§11.1). A
+  start by `docker compose` waits.
+- **The holder cannot install the rules.** It exits `1`, and the restart policy starts it again.
+  The holder is never healthy, so `docker compose` does not start the sidecar and `<svc>`. To run
+  the project without mimic, start it without the override file.
 
 **Controller in local mode.**
 
@@ -5703,12 +5742,14 @@ rules of an intercepted service:
 - UDP to port 443 from each UID other than `MIMIC_PROXY_UID` is rejected, as in §4.
 - With the target `netns`, `MIMIC_REDIRECT_ACTION` is `install` or `hold`:
   - `install` installs the rules and exits `0`.
-  - `hold` installs the rules. Then it removes all capabilities from its effective, permitted
-    and inheritable sets, and clears its ambient set. Then it waits for `SIGTERM`, and exits `0`
-    after it. It writes INFO `holding` after the drop.
+  - `hold` installs the rules. Then it removes all capabilities from the effective, permitted
+    and inheritable sets of each of its threads, and clears the ambient sets. It writes INFO
+    `holding` after the drop. Then it waits for `SIGTERM`, and exits `0` after it, also as PID 1
+    of its container. If the drop fails, it writes one ERROR line and exits `1`.
 - With `hold`, the bounding set keeps `NET_ADMIN`, because a change of it needs `CAP_SETPCAP`.
   The process has `no-new-privileges` and runs no program after the drop, so it cannot get the
-  capability again.
+  capability again. The health check is a new process of the runtime. It has the `NET_ADMIN` of
+  the container, which `nft list` needs.
 - Each of these exits `2` before `mimic-init` runs `nft`: `MIMIC_PROXY_UID=0`, a set
   `MIMIC_APP_UIDS`, a set `MIMIC_INBOUND_PORTS`, and `MIMIC_REDIRECT_ACTION=remove`.
   `MIMIC_REDIRECT_ACTION=hold` with another target also exits `2`.
@@ -8306,10 +8347,11 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
 - (#585) **In local mode, an app with UID 1337 or `NET_ADMIN` escapes capture.** The rules do
   not redirect the UID of the sidecar. A container with `NET_ADMIN` or `privileged: true` can
   delete the table `inet mimic`. By default, the runtime gives no `NET_ADMIN` to a container.
+  The rules also do not redirect TCP port 53, so a call to that port is live in each mode.
 - (#585) **After a restart by the runtime, a container can join a holder before its rules
   exist.** The restart policy does not wait for the health check of the holder. During the first
   milliseconds of the holder, a connection of the sidecar or of `<svc>` can be live. A start by
-  `docker compose` waits for the rules.
+  `docker compose` waits for the rules. No test covers a restart of the daemon.
 - (#585) **The local seed and the key of the server CA are files on a volume of the runtime.**
   mimic does not encrypt them. A copy of the volume `mimic-state` copies them. If the developer
   deletes that volume, the roots change: delete each volume `<svc>-mimic-trust` too.
@@ -8350,7 +8392,7 @@ label `enabled`. Commands and names assume the release `mimic` in the namespace 
 | F-12 | A voluntary disruption of the controller: a node drain, a rollout of the chart, or a deleted controller pod. | The PodDisruptionBudget (`maxUnavailable: 1`). | One replica serves the webhook and the sidecar API. A push to the stopped replica is sent again. Traffic and pod creation do not change. A drain of both nodes at once, or `controller.replicas: 1`, gives F-03. | Automatic. | The status of the PodDisruptionBudget (`disruptionsAllowed`). | `Operations.md` "Scaling the controller". | INJ-23, CTL-21 | — |
 | F-13 | The external sidecar on a virtual machine stops, or cannot reach the VM listener (#586). A cause is a new webhook CA (INJ-10) that the VM does not hold. | systemd: the process exits. Or the sidecar: its pulls and pushes fail. | If the sidecar stops, the rules of the VM stay. Each new redirected connection of the app UIDs is refused, inbound and outbound (fail-closed). If the VM listener cannot be reached, the sidecar keeps its mode and snapshot, as in F-03. After about 30 min, its short intermediate expires, and it intercepts no TLS (§7.11). | systemd restarts the sidecar (`Restart=always`). The sidecar resumes the mode that it saved. For a crash loop, run `mimic-init` with `MIMIC_REDIRECT_ACTION=remove`. For a listener that cannot be reached, check `vm.sourceRanges`, the Service `<release>-vm-api` and the VM credential. For a new webhook CA, copy the `caBundle` of the `MutatingWebhookConfiguration` to `MIMIC_CONTROLLER_CA` on each VM. | `systemctl status mimic-sidecar` and the journal. Sidecar WARN `report push failed` and `egress pull failed`. `mimic_vm_api_requests_total`. | none: the wiki page for virtual machines comes with the last step of #586. | VM-12, VM-13, VM-14 | — |
 | F-14 | The sidecar container of an intercepted compose service stops or restarts (#585). | The runtime: the process exits, or the health check `mimic-sidecar --ready` fails. | The rules stay in the network namespace of the holder. Each new redirected connection of the service is refused, inbound and outbound (fail-closed). The service does not restart. | The restart policy `unless-stopped` restarts the sidecar in the same namespace. The sidecar resumes the mode that it saved. A `docker kill` or `docker stop` is a manual stop: the runtime does not restart the sidecar, and `docker compose up -d` starts it again. To make the service live, start the project without the override file. | `docker compose ps` shows the sidecar `unhealthy`, `restarting` or `exited`. The logs of the sidecar. | none: the wiki page for Docker Compose comes with the last step of #585. | DCP-17 | — |
-| F-15 | The holder of an intercepted compose service restarts: a crash, a `docker restart`, or a restart of the runtime (#585). | The runtime: the restart count of the holder. | The holder makes a new namespace and installs the rules in it. The sidecar and the service stay in the old namespace, which keeps its rules, until they restart. A container that restarts after that joins the new namespace. There, no sidecar listens, so its redirected connections are refused (fail-closed). The published ports go to the new namespace, so the calls from the laptop are refused. After a restart of the daemon, §11.1 "After a restart by the runtime, a container can join a holder before its rules exist" applies. | `docker compose restart` of the project puts each container in one namespace again. | `docker compose ps` and the restart count of the holder. INFO `holding` of the holder. | none: the wiki page for Docker Compose comes with the last step of #585. | DCP-17; §11.1 "After a restart by the runtime, a container can join a holder before its rules exist" | — |
+| F-15 | The holder of an intercepted compose service restarts: a crash, a `docker restart`, or a restart of the daemon (#585). | The runtime: the start time of the holder is later than the start time of the sidecar. | The holder makes a new namespace and installs the rules in it. The sidecar and the service stay in the old namespace, which has only the loopback interface. The calls of the service fail, and none leaves the namespace. The published ports and the alias go to the new namespace, where no sidecar listens: the inbound calls are refused (fail-closed). A sidecar or a service that restarts joins the new namespace. After a restart of the daemon, the sidecar or the service can stay stopped, and §11.1 "After a restart by the runtime, a container can join a holder before its rules exist" applies. | None is automatic. `docker compose restart` of the project puts each container in one namespace again. | The start times in `docker compose ps`. The sidecar stays `healthy`, but its logs show that it cannot reach the controller. | none: the wiki page for Docker Compose comes with the last step of #585. | DCP-17; §11.1 "After a restart by the runtime, a container can join a holder before its rules exist" | — |
 <!-- fmm-table:end -->
 
 The failure modes of the mesh view (stale view, ejection, circuit breaker) are in §7.9 and in
@@ -10600,17 +10642,25 @@ The spec text is §2, §5, §7.12, §10, §11.1, §11.2 (F-14, F-15) and §13. T
 of `docs/security/THREAT_MODEL.md`. Levels are as in §12.2, with two changes. **E** here is the
 suite `scripts/e2e-compose.sh`, with no kind cluster. `E2E_RUNTIME=docker` runs it on Docker
 Engine. `E2E_RUNTIME=podman` runs it on rootless Podman, with Docker Compose on the user API socket
-of Podman. Each **E** criterion must pass on both runtimes. The commands below name `docker`; with
-Podman, the suite uses `podman` and the same Docker Compose. **D** is a review. Test names start with the criterion ID (`dcp_01_…`).
+of Podman. Each **E** criterion must pass on both runtimes. The Podman leg is provisional (§7.12
+"Podman is provisional"). The commands below name `docker`; with Podman, the suite uses `podman`
+and the same Docker Compose. **D** is a review. Test names start with the criterion ID
+(`dcp_01_…`).
 
 In the suite, the project is `examples/docker-compose/`. It has four services of the developer:
-`front`, `users`, `provider` and `back`. They are Python services, and `front` is the only
-intercepted service. `front`, `users` and `provider` are on the network `web`. `back` is on the
-network `private`, with `internal: true`, with no other service. `front` has the restart policy
+`front`, `users`, `provider` and `back`. They are Python services. `front`, `users` and `provider`
+are on the network `web`. `back` is on the network `private`, with `internal: true`, with no other
+service. The override file of the example intercepts `front`. The file
+`scripts/e2e/compose/back.yaml` of the suite also intercepts `back`, with the same blocks. The
+suite uses the three files and a workloads file with the items `front` and `back`. Thus the suite
+has two intercepted services that the developer separated. `front` has the restart policy
 `unless-stopped`. `front` calls `users` in HTTP and `provider` in HTTPS. `provider` has a
 certificate of a test CA. The override file mounts a store file with the public store and that
-test CA over the store of the sidecar container (§7.12). The trap of the suite runs
-`docker compose down -v`.
+test CA over the store of the sidecar container (§7.12). The suite changes the workloads file with
+a rename of a new file. The trap of the suite runs `docker compose down -v`.
+
+A *probe* is a temporary container with UID 1337 that joins the namespace of a holder. The rules do
+not capture that UID, so the probe sees the real network of the service.
 
 To simulate a crash, the suite sends `SIGKILL` to the main process of a container, with the
 `State.Pid` of `inspect`. `docker kill` and `podman kill` are manual stops, so the restart policy
@@ -10652,7 +10702,7 @@ recommended option, by the delegation of the maintainer. The maintainer can chan
 | ID | Criterion |
 |---|---|
 | DCP-01 | **U** (`mimic-core` `redirect::netns_rules`). The function gives the `nft` script of §7.12 "Network namespace redirection". <ul><li>The output is the same bytes for the same input. The excluded inbound ports are in ascending order.</li><li>The script declares and deletes the table `inet mimic`, then declares it again, in one transaction. It names no other table, and it has no `flush ruleset`.</li><li>The `prerouting` chain redirects TCP to a local address to port 15006, except the excluded ports. With no excluded port, it has no exception.</li><li>The `output` chain returns for the interface `lo`, TCP port 53, `169.254.0.0/16` and `fe80::/10` first. Then it redirects TCP with `meta skuid != <MIMIC_PROXY_UID>` to port 15001.</li><li>The filter chain rejects UDP to port 443 with `meta skuid != <MIMIC_PROXY_UID>`.</li><li>A change of the proxy UID changes only the two `skuid` rules.</li></ul> |
-| DCP-02 | **I** (`mimic-init` binary, a fake `nft` on `PATH` that writes its arguments and its standard input to a file) and **C** (job `image`, `scripts/check-init-image.sh`). With `MIMIC_REDIRECT_TARGET=netns`: <ul><li>`install` runs `nft -f -` once. Its input is the output of `redirect::netns_rules` for the variables. `mimic-init` writes INFO `redirection installed` with `target: netns` and `exclude_inbound_ports`, and exits `0`.</li><li>`hold` runs `nft -f -` once with the same input. Then `/proc/<pid>/status` of the process shows `CapEff`, `CapPrm`, `CapInh` and `CapAmb` equal to 0, and the process writes INFO `holding`. It is still running after 2 s. After `SIGTERM`, it exits `0` within 1 s.</li><li>With `hold`, a fake `nft` that exits `1` gives one ERROR line and exit `1`, and the process does not hold.</li><li>Each of these exits `2` before `mimic-init` runs `nft`, with a message that names the variable: `MIMIC_PROXY_UID=0`; a set `MIMIC_APP_UIDS`; a set `MIMIC_INBOUND_PORTS`; `MIMIC_REDIRECT_ACTION=remove`; `MIMIC_EXCLUDE_INBOUND_PORTS` with a port out of 1 to 65535. `MIMIC_REDIRECT_ACTION=hold` with the target `pod` or `host` exits `2`.</li><li>With no `nft` on `PATH`, `mimic-init` writes one ERROR line and exits `1`.</li><li>The targets `pod` and `host` do not change (INJ-05, VM-03).</li><li>**C:** in a container of the `mimic-init` image, as UID 0 with only `NET_ADMIN`, `no-new-privileges` and `hold`, `nft list table inet mimic` in that namespace shows the rules of DCP-01. The process holds with no capability in its effective and permitted sets.</li></ul> |
+| DCP-02 | **I** (`mimic-init` binary, a fake `nft` on `PATH` that writes its arguments and its standard input to a file) and **C** (job `image`, `scripts/check-init-image.sh`). With `MIMIC_REDIRECT_TARGET=netns`: <ul><li>`install` runs `nft -f -` once. Its input is the output of `redirect::netns_rules` for the variables. `mimic-init` writes INFO `redirection installed` with `target: netns` and `exclude_inbound_ports`, and exits `0`.</li><li>`hold` runs `nft -f -` once with the same input. Then the process writes INFO `holding`. It is still running after 2 s. After `SIGTERM`, it exits `0` within 1 s.</li><li>With `hold`, a fake `nft` that exits `1` gives one ERROR line and exit `1`, and the process does not hold.</li><li>Each of these exits `2` before `mimic-init` runs `nft`, with a message that names the variable: `MIMIC_PROXY_UID=0`; a set `MIMIC_APP_UIDS`; a set `MIMIC_INBOUND_PORTS`; `MIMIC_REDIRECT_ACTION=remove`; `MIMIC_EXCLUDE_INBOUND_PORTS` with a port out of 1 to 65535. `MIMIC_REDIRECT_ACTION=hold` with the target `pod` or `host` exits `2`.</li><li>With no `nft` on `PATH`, `mimic-init` writes one ERROR line and exits `1`.</li><li>The targets `pod` and `host` do not change (INJ-05, VM-03).</li><li>**C:** in a container of the `mimic-init` image, as UID 0 with only `NET_ADMIN`, `no-new-privileges` and `hold`, `nft list table inet mimic` in that namespace shows the rules of DCP-01. Each `/proc/<pid>/task/<tid>/status` of the process shows `CapEff`, `CapPrm`, `CapInh` and `CapAmb` equal to 0. After `docker stop`, the container has the exit code `0` in less than 2 s, so `SIGTERM` works for PID 1. After `docker restart`, the new namespace has the same rules.</li><li>**C:** the test starts a plain container on a user network and records `nft list ruleset` of its namespace. Then `install` runs in that namespace. The rules outside `inet mimic` do not change, so the DNS rules of Docker stay.</li></ul> |
 | DCP-03 | **C** (job `image`, `scripts/check-init-image.sh` and `scripts/check-image.sh`). <ul><li>The `mimic-init` image runs `nft --version` with exit `0`, so each library of `nft` is in the image. INJ-17 does not change: the image has no shell.</li><li>The `mimic` image holds `/mimic` (`1337:65532`, `0755`), `/var/lib/mimic/state` (`65532:65532`, `0700`) and `/var/lib/mimic/shared` (`65532:65532`, `0750`), and they are empty.</li><li>A new named volume mounted on `/var/lib/mimic/state` has the owner `65532:65532` and the mode `0700`.</li></ul> |
 | DCP-04 | **U** (`mimic-core` `local::WorkloadsFile::from_json(text, max)`) and **E** (`scripts/check-chart.sh`). <ul><li>A text longer than `max` bytes gives `too_large` before any parse.</li><li>Each of these gives `invalid` with the index of the item and the name of the field, and no value of the file: a text that is not a JSON object; no `items`, or `items` that is not an array; 257 items; an `apiVersion` or a `kind` that is not the one of §7.12; a `metadata.name` that is not a DNS-1123 subdomain, or of 254 characters; two items with one name; no `spec.deployment`; a `spec.mode` of `Mock`; a `spec.mock.latencyFactor` of 101; a `spec.mock.asset` that is not 64 lower-case hex; a key of `spec` that the CRD schema does not have; a `spec.vm`.</li><li>The output of `kubectl get mimicworkloads -o json` of two objects, with `status`, `metadata.namespace` and `metadata.resourceVersion`, gives two items. The parser ignores these three keys.</li><li>The file `crates/mimic-core/src/local/spec_keys.txt` lists the paths of the keys that the parser accepts in `spec`, one for each line, sorted. A unit test compares the list with the parser. `scripts/check-chart.sh` compares it with the paths of the properties of `spec` in the rendered `MimicWorkload` CRD, without `vm` and its children.</li></ul> |
 | DCP-05 | **I** (controller binary, with no `KUBERNETES_SERVICE_HOST` and no kubeconfig, real Valkey). <ul><li>With `MIMIC_PLATFORM=local`, `MIMIC_VALKEY_URL`, a valid workloads file and a temporary `MIMIC_LOCAL_DIR`, and with no other `MIMIC_*` variable, the controller starts. `/readyz` answers `200`. Nothing listens on `MIMIC_WEBHOOK_ADDR`. With Valkey stopped, `/readyz` still answers `200`.</li><li>`MIMIC_PLATFORM=cluster` exits `2` (FND-01).</li><li>In local mode, each of these exits `2` before a listener binds, and the message names the variable: `MIMIC_MESH=on`; `MIMIC_LOAD_MAX_RUNS=1`; `MIMIC_GATEWAY_NAMESPACES=a`; `MIMIC_VM_API_ADDR=0.0.0.0:8445`; `MIMIC_LOCAL_SERVER_NAME=Not_A_Name`.</li><li>In local mode, a workloads file that is absent, or whose item 1 has `spec.mode: Mock`, exits `2`. The message names `MIMIC_WORKLOADS_FILE`, the item `1` and `spec.mode`, and does not hold `Mock`.</li><li>Without `MIMIC_PLATFORM`, the controller needs the variables of §10.2 as before.</li></ul> |
@@ -10663,14 +10713,14 @@ recommended option, by the delegation of the maintainer. The maintainer can chan
 | DCP-10 | **I** (controller UI router, a peer of `10.0.0.5`). <ul><li>With `MIMIC_UI_PEERS=loopback` (the default), the peer gets `403` (UI-07 does not change).</li><li>With `MIMIC_UI_PEERS=any` in local mode, `GET /v1/workloads` with `Host: localhost:8080` answers `200`. `Host: evil.example` still gives `403`. A `POST …/assets` with a cross-site `Origin` still gives `403`.</li><li>`MIMIC_UI_PEERS=any` without `MIMIC_PLATFORM=local` exits `2`. `MIMIC_UI_PEERS=all` exits `2`.</li></ul> |
 | DCP-11 | **I** (sidecar binary in the role `external`, a fake controller whose CA is in a temporary file). <ul><li>With `MIMIC_CONTROLLER_CA_FILE` set to that file, and no `MIMIC_CONTROLLER_CA`, the push and the pull succeed.</li><li>Each of these exits `2` before a listener binds, and the message names the variable and holds no content of the file: both variables set; neither set; a path that does not exist; a file that holds no PEM certificate.</li><li>The test replaces the file after the start. The sidecar still uses the CA that it read at start.</li><li>In the role `sidecar`, `MIMIC_CONTROLLER_CA_FILE` changes nothing.</li></ul> |
 | DCP-12 | **I** (`mimic-sidecar` and `mimic-controller` binaries, a test server on `MIMIC_ADMIN_ADDR`). <ul><li>With `--ready`, the process exits `0` when `/readyz` answers `200`, and `1` when it answers `503`.</li><li>It exits `1` within 3 s when nothing listens, and when the server accepts the connection and does not answer.</li><li>With `MIMIC_ADMIN_ADDR=0.0.0.0:<port>`, it connects to `127.0.0.1:<port>`. With `[::]:<port>`, it connects to `[::1]:<port>`.</li><li>It binds no port and writes nothing on stdout. It does not read the other variables, so it exits the same way with an invalid `MIMIC_LOG`.</li></ul> |
-| DCP-13 | **E** (layout). The suite first runs the project without the override file, and records the default route of `front` and what `front` can reach. Then `docker compose -f compose.yaml -f compose.mimic.yaml up --wait` ends with each service healthy. <ul><li>In the namespace of `front-mimic-pod`, `nft list tables` shows `inet mimic`. The suite lists the rules of a holder namespace before the rules exist (`nft list ruleset` and `iptables-save`). After them, the rules outside `inet mimic` are the same, so the DNS of the runtime stays. With Podman, a name that needs a TCP answer from `aardvark-dns` still resolves.</li><li>From `front`, the names `users`, `provider` and `mimic-controller` resolve. From `users`, `front` resolves to an address of `front-mimic-pod`.</li><li>The default route of `front` goes through the same network as without the override file. No route of `front` goes through `front-mimic`.</li><li>`front` cannot open a connection to `back`, as without the override file. A temporary container on `private` with `internal: true` still has no route to the internet.</li><li>`docker network inspect` shows: `front-mimic` with `Internal: true` and only `front-mimic-pod` and `mimic-controller`; `mimic-store` with `Internal: true` and only `mimic-controller` and `mimic-valkey`; `mimic-ui` with only `mimic-controller`.</li><li>`docker compose ps --format json` shows only these published ports: `127.0.0.1:8080` of `mimic-controller`, and the ports of the services of the developer. `mimic-valkey` and the sidecar publish no port.</li><li>`inspect` of each mimic container shows `ReadonlyRootfs: true`, `no-new-privileges` and no added capability, except `NET_ADMIN` for `front-mimic-pod`. `/proc/<pid>/status` of the holder shows `CapEff` 0.</li><li>The images of the project are only `mimic`, `mimic-init`, `mimic-valkey` and the images of the services of the developer.</li></ul> |
+| DCP-13 | **E** (layout). The suite first runs the project without mimic. It records the network of the default route of `front`, that `back` has no default route, and the services that `front` and `back` reach. Then `docker compose up --wait` with the three files ends with each service healthy. <ul><li>In the namespaces of `front-mimic-pod` and `back-mimic-pod`, `nft list tables` shows `inet mimic`.</li><li>From `front`, the names `users`, `provider` and `mimic-controller` resolve. From `users`, `front` resolves to an address of `front-mimic-pod`.</li><li>**Egress.** The default route of `front` goes through the same network as without mimic. No default route goes through `front-mimic`.</li><li>**Internal stays internal.** The namespace of `back-mimic-pod` has no default route. A probe in it cannot connect to `192.0.2.1`: the error is "network unreachable". A probe cannot connect to an address of `users`.</li><li>**Separated stays separated.** From `front`, the names `back` and `back-mimic-pod` do not resolve. A probe in `front-mimic-pod` cannot connect to port 15006, or to the port of `back`, on each address of `back-mimic-pod`: the one on `private` and the one on `back-mimic`. The same is true from `back-mimic-pod` to each address of `front-mimic-pod`. An HTTP call from `front` to each address of `back-mimic-pod` gets no answer of `back`, and `back` counts zero requests.</li><li>The probe connects to `mimic-controller` from each of the two holders, so the probe itself works.</li><li>`docker network inspect` shows: `front-mimic` with `Internal: true` and only `front-mimic-pod` and `mimic-controller`; `back-mimic` with `Internal: true` and only `back-mimic-pod` and `mimic-controller`; `mimic-store` with `Internal: true` and only `mimic-controller` and `mimic-valkey`; `mimic-ui` with only `mimic-controller`.</li><li>`docker compose ps --format json` shows only these published ports: `127.0.0.1:8080` of `mimic-controller`, and the ports of the services of the developer. `mimic-valkey` and the sidecars publish no port.</li><li>`docker compose config --format json` shows `restart: true` on the `depends_on` items of §7.12.</li><li>`inspect` of each mimic container shows `ReadonlyRootfs: true`, `no-new-privileges` and no added capability, except `NET_ADMIN` for the two holders. Each thread of a holder has `CapEff` 0.</li><li>The images of the project are only `mimic`, `mimic-init`, `mimic-valkey` and the images of the services of the developer.</li></ul> |
 | DCP-14 | **E** (discovery). The item `front` is in `discovery`. The suite sends calls to `front`, and `front` calls `users` and `provider`. <ul><li>Within 30 s, `GET http://127.0.0.1:8080/v1/workloads/local/front/endpoints` lists the outbound templates of `users` and of `provider`.</li><li>The suite calls `front` on two paths with two different templates: from the laptop through the published port, and from `users` to `front` through its alias. The inbound endpoints list both templates, so inbound capture works on both paths.</li><li>The outbound templates of `provider` exist. Without interception, the sidecar records no template for a TLS connection, so they prove that the sidecar intercepted the TLS of `front`.</li><li>`GET /v1/workloads/local/front/openapi` lists the documents, and the UI page `/ui/` answers `200`.</li></ul> |
-| DCP-15 | **E** (mock). After DCP-14, the suite pins the outbound set of `front` (`POST …/assets`). It changes the item to `spec.mode: mock`, `spec.mock.match: strict` and `spec.mock.asset: <sha256>`. <ul><li>Within 15 s, the recorded calls through `front` answer `200` from the mock.</li><li>`users` and `provider` count zero new requests.</li><li>A call that the mock does not match answers `599` with `x-mimic-miss: 1`.</li><li>`GET /v1/resources` shows `ModeApplied` `True` for `local/front`.</li></ul> |
+| DCP-15 | **E** (mock). After DCP-14, the suite pins the outbound set of `front` (`POST …/assets`). It changes the item to `spec.mode: mock`, `spec.mock.match: strict` and `spec.mock.asset: <sha256>`, with a rename of a new file. <ul><li>Within 15 s, the recorded calls through `front` answer `200` from the mock.</li><li>`users` and `provider` count zero new requests.</li><li>A call that the mock does not match answers `599` with `x-mimic-miss: 1`.</li><li>`GET /v1/resources` shows `ModeApplied` `True` for `local/front`.</li></ul> |
 | DCP-16 | **E** (import). The suite exports the asset of DCP-15 to a file of mode `0600` with `GET …/assets/<sha256>`. It runs `docker compose down -v`, then `up --wait` again with `front` in `discovery`. <ul><li>`PUT /v1/workloads/local/front/assets/<sha256>` answers `403` `{"error": "workload"}` while the item has no `spec.mock.assetImport`.</li><li>With `spec.mock.assetImport: true`, the `PUT` answers `201`, and a second `PUT` answers `200`.</li><li>With `spec.mode: mock` and `spec.mock.asset: <sha256>`, the recorded calls answer `200`, and `users` and `provider` count zero new requests.</li></ul> |
-| DCP-17 | **E** (restart). `front` is in `mock` (DCP-15). <ul><li>**Sidecar crash.** The suite stops `mimic-controller`, then kills the main process of `front-mimic` from the PID namespace of the host. Until the sidecar is healthy again, a call from `front` to `users` fails, and a call to the published port of `front` fails. `users` counts zero new requests.</li><li>Docker restarts `front-mimic`: its `RestartCount` is 1. The container `front` keeps its start time: it did not restart.</li><li>The sidecar starts in `mock` from its saved state (INFO `mode changed` with `source` `state`), with no controller. The recorded calls through `front` answer `200`.</li><li>`nft list table inet mimic` in the namespace of the holder is the same as before the kill.</li><li>**Holder restart.** The suite starts `mimic-controller` again, runs `docker restart front-mimic-pod`, then kills the main process of `front` from the PID namespace of the host. Docker restarts `front` in the new namespace of the holder. That namespace has the table `inet mimic`. Calls from `front` to `users` fail, and `users` counts zero new requests.</li><li>After `docker compose restart`, the recorded calls through `front` answer `200` again, and `users` counts zero new requests.</li></ul> |
+| DCP-17 | **E** (restart). `front` is in `mock` (DCP-15). In each part, `users` counts zero new requests. <ul><li>**Sidecar stopped.** After `docker stop front-mimic`, a call from `front` to `users` fails, and a call to the published port of `front` fails. After `docker start front-mimic`, the recorded calls answer `200`.</li><li>**Sidecar crash.** The suite stops `mimic-controller`, then kills the main process of `front-mimic` from the PID namespace of the host. The suite calls `users` from `front` without a pause until the sidecar is healthy again. Each call fails or gets the answer of the mock.</li><li>The runtime restarts `front-mimic`: its `RestartCount` increases by 1. The container `front` keeps its start time: it did not restart. `nft list table inet mimic` in the namespace of the holder is the same as before the kill.</li><li>The sidecar starts in `mock` from its saved state (INFO `mode changed` with `source` `state`), with no controller. The recorded calls through `front` answer `200`.</li><li>**Holder restart.** The suite starts `mimic-controller` again and runs `docker restart front-mimic-pod`. `front-mimic` and `front` keep their start times. Calls from `front` to `users` fail, and a call to the published port of `front` fails.</li><li>Then the suite kills the main process of `front` from the PID namespace of the host. The runtime restarts `front` in the new namespace of the holder. That namespace has the table `inet mimic`. Calls from `front` to `users` still fail.</li><li>**Recovery.** After `docker compose restart`, the start times are in this order: `front-mimic-pod`, `front-mimic`, `front`. The recorded calls through `front` answer `200` again.</li></ul> |
 | DCP-18 | **E** (secrets). <ul><li>`docker compose exec front cat /var/run/mimic/shared/token` fails: `front` does not mount the volume `mimic-shared`.</li><li>`docker inspect` of each service shows no local token in its environment.</li><li>The logs of each service hold no local token, and no secret canary that `front` sends to `provider` in a redacted header.</li><li>`/var/lib/mimic/state` is not mounted in a sidecar.</li></ul> |
-| DCP-19 | **C** (`ci.yml`, `scripts/ci_plan.py`). <ul><li>The job `e2e-compose` waits for `image`, loads its images and runs `scripts/e2e-compose.sh` on a GitHub-hosted runner. It is a matrix of `E2E_RUNTIME` `docker` and `podman`, with `fail-fast: true`. The `podman` leg uses the rootless Podman of the runner image and its user API socket.</li><li>The new category `compose` holds `examples/docker-compose/`, `scripts/e2e-compose.sh` and `scripts/e2e/compose/`. `e2e-compose` runs on `image`, `compose` or `e2e`.</li><li>`ci-ok` checks `e2e-compose`, as for the other jobs of FND-10. `scripts/test_ci_plan.py` tests the gate.</li><li>The example pins each image by digest, and `scripts/check-pins.sh` checks the pins of `examples/docker-compose/`.</li><li>The suite prints `docker compose version` and the version of the runtime first. The job writes them in its summary. The wiki names the versions of Docker Engine, Podman and Docker Compose that CI tested.</li></ul> |
-| DCP-20 | **D** (review). `docs/wiki/Docker-Compose.md` gives, in this order: the requirements (Docker Engine or Podman on Linux, and the versions that CI tested); the setup of Docker Compose on the API socket of rootless Podman; the `:z` option of a bind mount on a host with SELinux; the warnings of the §11.1 items of #585, before the first command; the changes to the developer's compose file, with each move of `ports`, `expose`, networks, `dns`, `extra_hosts`, `hostname`, `links` and `mac_address` to the holder; the restart behaviour of F-14 and F-15, with the recovery `docker compose restart`; the workloads file; the mode change; the import of a mock asset of a cluster; a private upstream CA; the escape (start without the override file); and the limits of §7.12 "Out of scope". `CHANGELOG.md` names the feature. |
+| DCP-19 | **C** (`ci.yml`, `scripts/ci_plan.py`). <ul><li>The job `e2e-compose` waits for `image`, loads its images and runs `scripts/e2e-compose.sh` on a GitHub-hosted runner. It is a matrix of `E2E_RUNTIME` `docker` and `podman`, with `fail-fast: true`. The `podman` leg uses the rootless Podman of the runner image and its user API socket.</li><li>The new category `compose` holds `examples/docker-compose/`, `scripts/e2e-compose.sh` and `scripts/e2e/compose/`. `e2e-compose` runs on `image`, `compose` or `e2e`.</li><li>`ci-ok` checks `e2e-compose`, as for the other jobs of FND-10. `scripts/test_ci_plan.py` tests the gate.</li><li>`scripts/check-pins.sh` checks that `examples/docker-compose/` pins `mimic-valkey` by the digest of the chart, and each image that is not of mimic by digest. `scripts/check-release.sh` checks that the default tags of `MIMIC_IMAGE` and `MIMIC_INIT_IMAGE` are the version of the workspace. The job sets these two variables to the images of the job `image`.</li><li>The suite prints `docker compose version` and the version of the runtime first. The job writes them in its summary.</li></ul> |
+| DCP-20 | **D** (review). `docs/wiki/Docker-Compose.md` gives, in this order: the requirements (Docker Engine or Podman on Linux, and the versions of the runtimes and of Docker Compose that CI tested); the pin of the mimic images by digest and the check of their signature; the setup of Docker Compose on the API socket of rootless Podman; the `:z` option of a bind mount on a host with SELinux; the warnings of the §11.1 items of #585, before the first command; the changes to the developer's compose file, with each move of `ports`, `expose`, networks, `dns`, `extra_hosts`, `hostname`, `links` and `mac_address` to the holder; the restart behaviour of F-14 and F-15, with the recovery `docker compose restart`; the workloads file; the mode change; the import of a mock asset of a cluster; a private upstream CA; the escape (start without the override file); and the limits of §7.12 "Out of scope". `CHANGELOG.md` names the feature. |
 
 ## 13. Test strategy
 
@@ -10681,7 +10731,7 @@ recommended option, by the delegation of the maintainer. The maintainer can chan
 - **End-to-end** on kind with the Helm chart (`scripts/e2e.sh`), locally and in CI. From F6
   the UI is also checked in a pinned headless Chromium (§12.7), the only browser test.
 - (#585) **End-to-end with Docker Compose** (`scripts/e2e-compose.sh`), with no kind cluster: the
-  example `examples/docker-compose/` on Docker Engine (§12.52).
+  example `examples/docker-compose/` on Docker Engine and on rootless Podman (§12.52).
 - A criterion is covered when a test whose name contains its ID (lower case) passes.
 - A timing bound ("within 1 s") is measured from the event that triggers it (the close, the
   signal), not from the start of the test, and the test's own wait for that event has its own
