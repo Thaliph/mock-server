@@ -8,7 +8,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -110,6 +110,8 @@ fn sign_short_intermediate(
 struct ControllerState {
     down: AtomicBool,
     intermediate_reqs: AtomicUsize,
+    /// Age of the first intermediate that the controller issues; the later ones are new.
+    first_age_secs: AtomicU64,
     egress_body: Mutex<String>,
     egress_mode: Mutex<String>,
     egress_etag: Mutex<String>,
@@ -158,13 +160,16 @@ async fn start_vm_controller(
                                     );
                                 }
                                 if method == Method::POST && path == "/v1/tls/intermediate" {
-                                    state.intermediate_reqs.fetch_add(1, Ordering::SeqCst);
+                                    let age = match state.intermediate_reqs.fetch_add(1, Ordering::SeqCst) {
+                                        0 => state.first_age_secs.load(Ordering::SeqCst),
+                                        _ => 0,
+                                    };
                                     let parsed: serde_json::Value =
                                         serde_json::from_slice(&body_bytes).unwrap();
                                     let spki = parsed["public_key"].as_str().unwrap();
                                     let now = OffsetDateTime::now_utc().unix_timestamp();
                                     let cert_pem =
-                                        sign_short_intermediate(&pki.root_issuer, spki, now);
+                                        sign_short_intermediate(&pki.root_issuer, spki, now - age as i64);
                                     let body = json!({
                                         "certificate": cert_pem,
                                         "root": pki.root_pem,
@@ -237,6 +242,7 @@ async fn vm_10_root_fetch_trust_bundle_and_permissions() {
     let state = Arc::new(ControllerState {
         down: AtomicBool::new(false),
         intermediate_reqs: AtomicUsize::new(0),
+        first_age_secs: AtomicU64::new(0),
         egress_body: Mutex::new(json!({"format": 2, "authorities": {}}).to_string()),
         egress_mode: Mutex::new("discovery".into()),
         egress_etag: Mutex::new("\"1-vm10\"".into()),
@@ -345,6 +351,7 @@ async fn vm_10_missing_root_waits_10s_then_saves_on_recovery() {
     let state = Arc::new(ControllerState {
         down: AtomicBool::new(true),
         intermediate_reqs: AtomicUsize::new(0),
+        first_age_secs: AtomicU64::new(0),
         egress_body: Mutex::new(json!({"format": 2, "authorities": {}}).to_string()),
         egress_mode: Mutex::new("discovery".into()),
         egress_etag: Mutex::new("\"1-vm10\"".into()),
@@ -468,6 +475,7 @@ async fn vm_12_restarts_into_saved_mock_mode_when_controller_is_stopped() {
     let state = Arc::new(ControllerState {
         down: AtomicBool::new(false),
         intermediate_reqs: AtomicUsize::new(0),
+        first_age_secs: AtomicU64::new(0),
         egress_body: Mutex::new(egress_json),
         egress_mode: Mutex::new("mock".into()),
         egress_etag: Mutex::new("\"1-vm12\"".into()),
@@ -569,6 +577,52 @@ async fn get(sidecar: SocketAddr, path: &str, host: SocketAddr) -> String {
     String::from_utf8_lossy(&answer).into_owned()
 }
 
+/// The wiring of `prepare_external_tls`: its client renews below 30 min remaining, not at half of
+/// the lifetime as the client of a pod does (that one asks about once a second here).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vm_10_prepare_external_tls_renews_only_below_30m_remaining() {
+    let _logs = capture_logs();
+    let pki = Arc::new(make_fake_pki());
+    // The first intermediate has 30 min + 6 s left, so its renewal is due about 6 s from now.
+    let state = Arc::new(ControllerState {
+        down: AtomicBool::new(false),
+        intermediate_reqs: AtomicUsize::new(0),
+        first_age_secs: AtomicU64::new(3600 - 1800 - 6),
+        egress_body: Mutex::new(String::new()),
+        egress_mode: Mutex::new(String::new()),
+        egress_etag: Mutex::new(String::new()),
+    });
+    let (ctrl_addr, _stop) = start_vm_controller(pki.clone(), state.clone(), None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let auth_file = dir.path().join("auth-cred");
+    fs::write(&auth_file, "vm10-cred").unwrap();
+    let target = mimic_sidecar::discovery::Target {
+        url: format!("https://{ctrl_addr}"),
+        ca: pki.ctrl_ca_pem.clone(),
+        server_name: None,
+        token_file: auth_file,
+        workload: "pay".into(),
+    };
+    let ca =
+        mimic_sidecar::tls::external::prepare_external_tls(dir.path(), &target, Default::default())
+            .await
+            .unwrap()
+            .expect("a root at start");
+    let asked = || state.intermediate_reqs.load(Ordering::SeqCst);
+    let first = ca.validity().expect("intermediate at start");
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(asked(), 1, "asked while 30 min or more remain");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while ca.validity() == Some(first) {
+        assert!(Instant::now() < deadline, "no renewal below 30 min");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(asked(), 2, "a new 1 h intermediate is not due");
+}
+
 #[test]
 fn vm_10_external_renewal_at_30m_remaining_and_expiry_no_ca() {
     use mimic_core::proxy::tls::Validity;
@@ -576,7 +630,6 @@ fn vm_10_external_renewal_at_30m_remaining_and_expiry_no_ca() {
     use mimic_sidecar::tls::ca::{
         CaMetrics, CaState, EXTERNAL_RENEW_BEFORE_SECS, external_fetch_due, external_until_renewal,
     };
-    use std::sync::atomic::AtomicU64;
 
     let issued: u64 = 1_700_000_000;
     let window = Validity {
