@@ -4635,6 +4635,10 @@ print(ok)
 PY
 }
 non08_canary="non08-tenant-$(openssl rand -hex 12)"
+# The Service of users is new: `rollout status` can end before kube-proxy has its endpoint (the mode is none: nothing
+# is recorded).
+non08_reached() { non08_calls 1 "$non08_canary" >/dev/null 2>&1; }
+e2e_until non_08 60 "users did not answer the client" non08_reached
 non08_ok=$(non08_calls 20 "$non08_canary") || fail "non_08: the calls to users failed"
 [[ $non08_ok == 20 ]] || fail "non_08: users answered $non08_ok of 20 calls with 200 through the sidecar in none"
 sleep 3
@@ -8245,9 +8249,16 @@ fmm_emptied() {
   jq -R -s 'split("\n") | map(fromjson? | select(. != null and .message == "mock set emptied")) | length' <<<"$log"
 }
 
+# The Service of users is new: `rollout status` can end before kube-proxy has its endpoint, and the connection is refused.
+# The first 200 and its access line come before the 5 counted calls.
+fmm_reached() { [[ $(fmm_call) == "200 -" ]]; }
+fmm_wait 60 fmm_reached || fail "fmm_03: front did not get 200 from users within 60 s"
+fmm_logged() { (( $(fmm_users_lines) > 0 )); }
+fmm_wait 30 fmm_logged || fail "fmm_03: users wrote no access line for the first 200"
+fmm_03_before=$(fmm_users_lines) || fail "fmm_03: cannot read the log of users"
 for _ in $(seq 5); do [[ $(fmm_call) == "200 -" ]] || fail "fmm_03: a call of front to users in discovery did not get 200"; done
 fmm_03_users=$(fmm_users_lines) || fail "fmm_03: cannot read the log of users"
-(( fmm_03_users == 5 )) || fail "fmm_03: users wrote $fmm_03_users access lines for the 5 calls"
+(( fmm_03_users - fmm_03_before == 5 )) || fail "fmm_03: users wrote $((fmm_03_users - fmm_03_before)) access lines for the 5 calls"
 fmm_has_template() {
   sidecar_get fmm-03 "$fmm_front" /egress \
     | jq -e '.authorities["users.fmm-03-users.svc:8080"].endpoints // [] | any("\(.method) \(.template)" == "GET /users/{users_id}")' >/dev/null
