@@ -1,0 +1,39 @@
+# mimic external sidecar (spec §7.11, #586): the proxy of the VM workload.
+# Install: create the user `mimic`, write /etc/mimic/mimic.env (see mimic.env.example) and the VM
+# credential /etc/mimic/token (owner mimic, mode 0600), and copy this file to /etc/systemd/system/.
+# The wiki page "VM" gives the order of the start.
+[Unit]
+Description=mimic external sidecar
+Documentation=https://github.com/Thaliph/mock-server/wiki
+Requires=mimic-redirect.service
+After=mimic-redirect.service network-online.target
+Wants=network-online.target
+# Restart=always without a limit: with the default limit, a crash loop leaves the sidecar stopped.
+StartLimitIntervalSec=0
+
+[Service]
+# The sidecar sends READY=1 when its listeners are bound and its root step is done.
+Type=notify
+ExecStart=/usr/local/bin/mimic-sidecar
+Restart=always
+RestartSec=1s
+User=mimic
+Group=mimic
+EnvironmentFile=/etc/mimic/mimic.env
+# Mode, egress snapshot, root and trust bundle: /var/lib/mimic survives a reboot. The app reads
+# the bundle in /var/lib/mimic/trust/host/, so the directory is readable by all.
+StateDirectory=mimic
+StateDirectoryMode=0755
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target
