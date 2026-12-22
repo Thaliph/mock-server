@@ -18,6 +18,9 @@ const MAX_FIELD: usize = 128;
 /// Most entries of `spec.discovery.redact`, and most characters of one.
 const MAX_REDACT: usize = 64;
 
+/// The keys of an item. Another one is an error: a `mode` beside `spec` would have no effect.
+const ITEM_KEYS: [&str; 5] = ["apiVersion", "kind", "metadata", "spec", "status"];
+
 /// Why a workloads file is refused (spec §7.12 "Errors of the file"). It holds no value of the file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
@@ -25,7 +28,7 @@ pub enum Refusal {
     Invalid {
         /// The index in `items` of the first item that is not valid.
         item: Option<usize>,
-        /// The path of the key in the item, at most 128 characters.
+        /// The path of the key in the item, escaped, at most 128 characters.
         field: Option<String>,
     },
 }
@@ -116,7 +119,13 @@ impl WorkloadsFile {
 fn invalid(item: Option<usize>, field: Option<&str>) -> Refusal {
     Refusal::Invalid {
         item,
-        field: field.map(|path| path.chars().take(MAX_FIELD).collect()),
+        // A key comes from the file: no control or bidirectional character reaches a terminal.
+        field: field.map(|path| {
+            path.chars()
+                .flat_map(char::escape_debug)
+                .take(MAX_FIELD)
+                .collect()
+        }),
     }
 }
 
@@ -129,6 +138,9 @@ fn item(object: &Map<String, Value>) -> Result<Item, String> {
         if object.get(key).and_then(Value::as_str) != Some(want) {
             return Err(key.to_string());
         }
+    }
+    if let Some(key) = object.keys().find(|key| !ITEM_KEYS.contains(&key.as_str())) {
+        return Err(key.clone());
     }
     let name = object
         .get("metadata")

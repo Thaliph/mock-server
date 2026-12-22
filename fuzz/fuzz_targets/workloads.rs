@@ -47,9 +47,11 @@ fn read_back(text: &str) {
         Err(Refusal::TooLarge) => assert!(text.len() > MAX, "only a long text is too large"),
         Err(Refusal::Invalid { item, field }) => {
             assert!(item.is_none_or(|i| i < MAX_ITEMS), "the index is bounded");
+            let field = field.unwrap_or_default();
+            assert!(field.chars().count() <= 128, "the path is cut");
             assert!(
-                field.is_none_or(|f| f.chars().count() <= 128),
-                "the path is cut"
+                !field.chars().any(char::is_control),
+                "the path is safe to print"
             );
         }
     }
