@@ -1,0 +1,27 @@
+# mimic host redirection (spec §7.11, #586): installs the nft table `inet mimic` once at boot.
+# Install: copy to /etc/systemd/system/, then `systemctl enable --now mimic-redirect.service`.
+# There is no ExecStop: the rules stay when the sidecar stops, so the app fails closed. Only
+# `MIMIC_REDIRECT_ACTION=remove /usr/local/bin/mimic-init` (as root) deletes them.
+[Unit]
+Description=mimic host redirection (nft table inet mimic)
+Documentation=https://github.com/Thaliph/mock-server/wiki
+# After the firewall of the host: a `flush ruleset` at its start would delete the table.
+After=nftables.service
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/mimic/mimic.env
+Environment=MIMIC_REDIRECT_TARGET=host MIMIC_REDIRECT_ACTION=install
+ExecStart=/usr/local/bin/mimic-init
+# Root, but with CAP_NET_ADMIN only: enough for nft, nothing else.
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

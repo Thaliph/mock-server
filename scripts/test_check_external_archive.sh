@@ -115,7 +115,7 @@ dir=$(stage amd64); sed -i 's/^After=mimic-redirect.service /After=/' "$dir/mimi
 expect vm_15_sidecar_not_after_redirect_fails "mimic-sidecar.service: want After=" "$(pack "$dir")"
 dir=$(stage amd64); sed -i 's/^\[Service\]$/[Service]\nAmbientCapabilities=CAP_NET_ADMIN/' "$dir/mimic-sidecar.service"
 expect vm_15_sidecar_ambient_capabilities_fails "mimic-sidecar.service: AmbientCapabilities" "$(pack "$dir")"
-dir=$(stage amd64); echo 'CapabilityBoundingSet=CAP_SYS_ADMIN' >> "$dir/mimic-sidecar.service"
+dir=$(stage amd64); sed -i 's/^PrivateTmp=yes$/&\nCapabilityBoundingSet=CAP_SYS_ADMIN/' "$dir/mimic-sidecar.service"
 expect vm_15_sidecar_second_bounding_set_fails "mimic-sidecar.service: want CapabilityBoundingSet=" "$(pack "$dir")"
 
 # mimic-redirect.service: oneshot, root with CAP_NET_ADMIN only, no ExecStop.
@@ -125,11 +125,11 @@ dir=$(stage amd64); sed -i 's|^ExecStart=/usr/local/bin/mimic-init$|&\nExecStop=
 expect vm_15_redirect_exec_stop_fails "mimic-redirect.service: ExecStop" "$(pack "$dir")"
 dir=$(stage amd64); sed -i 's/^RemainAfterExit=yes$//' "$dir/mimic-redirect.service"
 expect vm_15_redirect_without_remain_after_exit_fails "mimic-redirect.service: want RemainAfterExit=" "$(pack "$dir")"
-dir=$(stage amd64); sed -i 's/^\[Service\]$/[Service]\nUser=nobody/' "$dir/mimic-redirect.service"
+dir=$(stage amd64); sed -i 's/^\[Service\]$/[Service]\nUser=app/' "$dir/mimic-redirect.service"
 expect vm_15_redirect_not_root_fails "mimic-redirect.service: User" "$(pack "$dir")"
 
 # mimic-app.conf: Wants= and After= on the sidecar, never Requires=, and the bundle variables.
-dir=$(stage amd64); sed -i 's/^Wants=mimic-sidecar.service$/Requires=mimic-sidecar.service/' "$dir/mimic-app.conf"
+dir=$(stage amd64); sed -i 's/^Wants=mimic-sidecar.service$/&\nRequires=mimic-sidecar.service/' "$dir/mimic-app.conf"
 expect vm_15_app_requires_fails "mimic-app.conf: Requires" "$(pack "$dir")"
 dir=$(stage amd64); sed -i '/^Environment=SSL_CERT_FILE=/d' "$dir/mimic-app.conf"
 expect vm_15_app_without_ssl_cert_file_fails "mimic-app.conf: want SSL_CERT_FILE" "$(pack "$dir")"
