@@ -33,7 +33,7 @@ namespace still needs `privileged` for `mimic-init`.
 ## Enable it
 
 ```bash
-helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version <version> -n mimic-system --reuse-values \
+helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version <version> -n mimic-system --reset-then-reuse-values \
   --set gateway.enabled=true --set 'gateway.namespaces={shop}'
 ```
 

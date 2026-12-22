@@ -83,7 +83,7 @@ fn fake_api(ns: String, vm_sa: String, pod_cred: String) -> (kube::Client, Revie
                     "authenticated": true,
                     "audiences": [AUDIENCE],
                     "user": {
-                        "username": format!("system:serviceaccount:{ns}:default"),
+                        "username": format!("system:serviceaccount:{ns}:{vm_sa}"),
                         "extra": {POD_NAME_CLAIM: ["pay-7d9f8b6c4d-x2k9p"]},
                     }
                 })
@@ -174,7 +174,8 @@ struct Harness {
 
 fn harness(use_real_valkey: bool) -> Harness {
     let ns = unique("shop");
-    let pod_cred = "pod-pay-cred".to_string();
+    // Passes steps 4 and 5 by itself: only step 3 (the pod claim of its review) can refuse it.
+    let pod_cred = vm_cred(&ns, "vm-pay", "vm-pod");
     let (client, reviews) = fake_api(ns.clone(), "vm-pay".into(), pod_cred.clone());
     let reviewer = Arc::new(KubeReviewer::new(Arc::new(
         tokio::sync::OnceCell::new_with(Some(client)),
@@ -204,8 +205,13 @@ fn harness(use_real_valkey: bool) -> Harness {
         },
         StoreMetrics::register(metrics.registry_mut()),
     );
-    let workloads = Arc::new(WorkloadCache::synced_with(&[(&ns, "pay-w", "pay")]));
+    // The second namespace has the same deployment and service account names (step 5).
+    let workloads = Arc::new(WorkloadCache::synced_with(&[
+        (&ns, "pay-w", "pay"),
+        ("other-ns", "pay-w", "pay"),
+    ]));
     workloads.set_vm(&ns, "pay-w", Some("vm-pay".into()));
+    workloads.set_vm("other-ns", "pay-w", Some("vm-pay".into()));
     store.set_workloads(workloads.clone());
 
     let cluster_metrics = ApiMetrics::register(metrics.registry_mut());
@@ -423,18 +429,18 @@ async fn vm_04_authorisation_push_egress_claims_routes_and_observability() {
     .await;
     assert_eq!(status, 403);
 
-    // Removing spec.vm denies next push even while review stays cached.
-    let reviews_before = h.reviews.lock().unwrap().len();
+    // Removing spec.vm denies the next request even while the review stays cached. `other-ns/pay`
+    // still names `vm-pay`, and that opens nothing in this namespace.
     h.workloads.set_vm(&h.ns, "pay-w", None);
-    let (status, _) = send(
-        &h.vm_router,
-        Method::POST,
-        "/v1/workloads/pay/report",
-        Some(&cred),
-        push_body(),
-    )
-    .await;
-    assert_eq!(status, 403);
+    let reviews_before = h.reviews.lock().unwrap().len();
+    for (method, path, body) in [
+        (Method::POST, ENDPOINT, intermediate_body("pay")),
+        (Method::POST, "/v1/workloads/pay/report", push_body()),
+        (Method::GET, "/v1/workloads/pay/egress?format=1", vec![]),
+    ] {
+        let (status, _) = send(&h.vm_router, method, path, Some(&cred), body).await;
+        assert_eq!(status, 403, "{path}");
+    }
     assert_eq!(h.reviews.lock().unwrap().len(), reviews_before);
     h.workloads.set_vm(&h.ns, "pay-w", Some("vm-pay".into()));
 

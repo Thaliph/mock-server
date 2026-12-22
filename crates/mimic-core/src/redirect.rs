@@ -2,6 +2,7 @@
 //! installs in the pod network namespace. Pure text generation.
 
 use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// IP family of a rule set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -61,6 +62,15 @@ fn nft_set<T: std::fmt::Display>(items: &BTreeSet<T>) -> String {
     out
 }
 
+/// Cloud metadata addresses outside the link-local ranges, as each provider documents them:
+/// Alibaba Cloud, AWS, Google Cloud, Oracle Cloud (spec §7.11).
+const METADATA_ADDRS: [IpAddr; 4] = [
+    IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
+    IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
+    IpAddr::V6(Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254)),
+    IpAddr::V6(Ipv6Addr::new(0xfd00, 0xc1, 0, 0, 0, 0, 0xa9fe, 0xa9fe)),
+];
+
 /// Atomic `nft -f -` transaction replacing only the `inet mimic` table for host redirection.
 /// Declares the table before deleting it so one transaction succeeds whether or not the table
 /// already exists.
@@ -76,6 +86,10 @@ pub fn host_rules(config: &HostRedirectConfig) -> String {
     out.push_str(
         "    chain outbound {\n        type nat hook output priority -100; policy accept;\n        oifname \"lo\" return\n        ip daddr 169.254.0.0/16 return\n        ip6 daddr fe80::/10 return\n",
     );
+    for addr in METADATA_ADDRS {
+        let family = if addr.is_ipv4() { "ip" } else { "ip6" };
+        out.push_str(&format!("        {family} daddr {addr} return\n"));
+    }
     if !config.app_uids.is_empty() {
         let uids = nft_set(&config.app_uids);
         out.push_str(&format!(
@@ -394,6 +408,34 @@ mod tests_host {
         assert_eq!(
             outbound.iter().filter(|l| l.contains("redirect")).count(),
             1
+        );
+    }
+
+    #[test]
+    fn vm_01_outbound_chain_excludes_the_metadata_addresses_outside_link_local() {
+        let script = host_rules(&host_config(&[8080], &[1000]));
+        let outbound = chain_body(&script, "outbound").expect("outbound chain");
+        let redir = outbound
+            .iter()
+            .position(|l| l.contains("redirect"))
+            .expect("redirect rule");
+        // Every `return` before the redirect, exactly: a wider prefix or a fifth address fails.
+        let returns: Vec<&str> = outbound[..redir]
+            .iter()
+            .copied()
+            .filter(|l| l.ends_with(" return"))
+            .collect();
+        assert_eq!(
+            returns,
+            vec![
+                "oifname \"lo\" return",
+                "ip daddr 169.254.0.0/16 return",
+                "ip6 daddr fe80::/10 return",
+                "ip daddr 100.100.100.200 return",
+                "ip6 daddr fd00:ec2::254 return",
+                "ip6 daddr fd20:ce::254 return",
+                "ip6 daddr fd00:c1::a9fe:a9fe return",
+            ]
         );
     }
 
