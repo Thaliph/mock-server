@@ -107,7 +107,9 @@ expect vm_15_systemd_analyze_drop_in_fails "systemd-analyze verify" "$(pack "$di
 # The settings of §7.11 in mimic-sidecar.service.
 for setting in Type=notify Restart=always Requires=mimic-redirect.service User=mimic NoNewPrivileges=yes \
   CapabilityBoundingSet= ProtectSystem=strict ProtectHome=yes PrivateTmp=yes StateDirectory=mimic \
-  StateDirectoryMode=0755 EnvironmentFile=/etc/mimic/mimic.env; do
+  StateDirectoryMode=0755 EnvironmentFile=/etc/mimic/mimic.env \
+  StartLimitIntervalSec=0 RestrictNamespaces=yes RestrictSUIDSGID=yes LockPersonality=yes \
+  SystemCallArchitectures=native "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK"; do
   dir=$(stage amd64); sed -i "/^${setting//\//\\/}\$/d" "$dir/mimic-sidecar.service"
   expect "vm_15_sidecar_without_${setting%%=*}_fails" "mimic-sidecar.service: want ${setting%%=*}=" "$(pack "$dir")"
 done
@@ -128,11 +130,67 @@ expect vm_15_redirect_without_remain_after_exit_fails "mimic-redirect.service: w
 dir=$(stage amd64); sed -i 's/^\[Service\]$/[Service]\nUser=app/' "$dir/mimic-redirect.service"
 expect vm_15_redirect_not_root_fails "mimic-redirect.service: User" "$(pack "$dir")"
 
-# mimic-app.conf: Wants= and After= on the sidecar, never Requires=, and the bundle variables.
+# The hardening of the redirect unit, its place in the boot, and its link to nftables.service.
+for setting in EnvironmentFile=/etc/mimic/mimic.env NoNewPrivileges=yes ProtectSystem=strict ProtectHome=yes \
+  PrivateTmp=yes RestrictNamespaces=yes RestrictSUIDSGID=yes LockPersonality=yes \
+  SystemCallArchitectures=native "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK" \
+  Conflicts=shutdown.target PartOf=nftables.service ReloadPropagatedFrom=nftables.service \
+  ExecReload=/usr/local/bin/mimic-init; do
+  dir=$(stage amd64); sed -i "/^${setting//\//\\/}\$/d" "$dir/mimic-redirect.service"
+  expect "vm_15_redirect_without_${setting%%=*}_fails" "mimic-redirect.service: want ${setting%%=*}=" "$(pack "$dir")"
+done
+dir=$(stage amd64); sed -i 's/MIMIC_REDIRECT_TARGET=host/MIMIC_REDIRECT_TARGET=pod/' "$dir/mimic-redirect.service"
+expect vm_15_redirect_target_pod_fails "mimic-redirect.service: want Environment=" "$(pack "$dir")"
+for target in nftables.service local-fs.target; do
+  dir=$(stage amd64); sed -i "/^After=/s/$target//" "$dir/mimic-redirect.service"
+  expect "vm_15_redirect_not_after_${target%.*}_fails" "mimic-redirect.service: want After=$target" "$(pack "$dir")"
+done
+dir=$(stage amd64); sed -i '/^Before=/s/ shutdown.target//' "$dir/mimic-redirect.service"
+expect vm_15_redirect_not_before_shutdown_fails "mimic-redirect.service: want Before=shutdown.target" "$(pack "$dir")"
+# cloud-init of Debian and Ubuntu runs before sysinit.target and after the network: with the default
+# dependencies, the redirect unit closes a cycle and systemd deletes a boot job.
+dir=$(stage amd64); sed -i '/^DefaultDependencies=no$/d' "$dir/mimic-redirect.service"
+expect vm_15_redirect_boot_cycle_with_cloud_init_fails "ordering cycle" "$(pack "$dir")"
+
+# systemd accepts spaces before the key and around `=`, so the check must see these lines too. A
+# command with the prefix `+` runs with full privileges.
+dir=$(stage amd64); sed -i 's|^RemainAfterExit=yes$|&\nExecStop = /usr/local/bin/mimic-init|' "$dir/mimic-redirect.service"
+expect vm_15_redirect_spaced_exec_stop_fails "mimic-redirect.service: ExecStop" "$(pack "$dir")"
+dir=$(stage amd64); sed -i 's/^PrivateTmp=yes$/&\nAmbientCapabilities = CAP_NET_ADMIN/' "$dir/mimic-sidecar.service"
+expect vm_15_sidecar_spaced_ambient_capabilities_fails "mimic-sidecar.service: AmbientCapabilities" "$(pack "$dir")"
+dir=$(stage amd64); sed -i 's/^PrivateTmp=yes$/&\n  CapabilityBoundingSet = CAP_SYS_ADMIN/' "$dir/mimic-sidecar.service"
+expect vm_15_sidecar_spaced_second_bounding_set_fails "mimic-sidecar.service: want CapabilityBoundingSet=" "$(pack "$dir")"
+dir=$(stage amd64); sed -i 's/^PrivateTmp=yes$/&\nAmbientCapabilities=CAP_SYS_ADMIN/' "$dir/mimic-redirect.service"
+expect vm_15_redirect_ambient_capabilities_fails "mimic-redirect.service: AmbientCapabilities" "$(pack "$dir")"
+for unit in mimic-redirect mimic-sidecar; do
+  for key in ExecCondition ExecStartPre ExecStartPost ExecStopPost; do
+    dir=$(stage amd64); sed -i "s|^PrivateTmp=yes\$|&\n$key=+/usr/local/bin/mimic-init|" "$dir/$unit.service"
+    expect "vm_15_${unit#mimic-}_${key}_fails" "$unit.service: $key" "$(pack "$dir")"
+  done
+done
+
+# mimic-app.conf: the app needs the rules (Requires= and After= on the redirect unit), not the sidecar
+# (Wants= and After=), and it has the bundle variables.
+dir=$(stage amd64); sed -i '/^Requires=/d' "$dir/mimic-app.conf"
+expect vm_15_app_without_requires_redirect_fails "mimic-app.conf: want Requires=mimic-redirect.service" "$(pack "$dir")"
 dir=$(stage amd64); sed -i 's/^Wants=mimic-sidecar.service$/&\nRequires=mimic-sidecar.service/' "$dir/mimic-app.conf"
-expect vm_15_app_requires_fails "mimic-app.conf: Requires" "$(pack "$dir")"
-dir=$(stage amd64); sed -i '/^Environment=SSL_CERT_FILE=/d' "$dir/mimic-app.conf"
-expect vm_15_app_without_ssl_cert_file_fails "mimic-app.conf: want SSL_CERT_FILE" "$(pack "$dir")"
+expect vm_15_app_requires_sidecar_fails "mimic-app.conf: want Requires=mimic-redirect.service" "$(pack "$dir")"
+dir=$(stage amd64); sed -i '/^Wants=/d' "$dir/mimic-app.conf"
+expect vm_15_app_without_wants_sidecar_fails "mimic-app.conf: want Wants=mimic-sidecar.service" "$(pack "$dir")"
+for unit in mimic-redirect.service mimic-sidecar.service; do
+  dir=$(stage amd64); sed -i "/^After=/s/$unit//" "$dir/mimic-app.conf"
+  expect "vm_15_app_not_after_${unit%.service}_fails" "mimic-app.conf: want After=mimic-redirect.service mimic-sidecar.service" "$(pack "$dir")"
+done
+for var in SSL_CERT_FILE REQUESTS_CA_BUNDLE CURL_CA_BUNDLE NODE_EXTRA_CA_CERTS JAVA_TOOL_OPTIONS; do
+  dir=$(stage amd64); sed -i -E "/^Environment=\"?$var=/d" "$dir/mimic-app.conf"
+  expect "vm_15_app_without_${var}_fails" "mimic-app.conf: want $var" "$(pack "$dir")"
+done
+dir=$(stage amd64); sed -i 's/ -Djavax.net.ssl.trustStoreType=PKCS12//' "$dir/mimic-app.conf"
+expect vm_15_app_java_without_store_type_fails "mimic-app.conf: want JAVA_TOOL_OPTIONS" "$(pack "$dir")"
+
+# mimic.env.example: the admin listener (/metrics) is on the loopback interface only.
+dir=$(stage amd64); sed -i 's/^MIMIC_ADMIN_ADDR=.*/MIMIC_ADMIN_ADDR=0.0.0.0:15100/' "$dir/mimic.env.example"
+expect vm_15_env_admin_on_all_interfaces_fails "mimic.env.example: want MIMIC_ADMIN_ADDR=" "$(pack "$dir")"
 
 if [[ $failures != 0 ]]; then
   echo "$failures case(s) failed" >&2
