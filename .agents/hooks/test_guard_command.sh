@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Self-test for .agents/hooks/guard-command.sh.
 # Feeds Antigravity PreToolUse JSON payloads and verifies decision == allow|deny.
+# shellcheck disable=SC2016 # the cases are literal command strings
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 fail=0

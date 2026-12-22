@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Tests of guard-bash.sh: each case feeds a Bash tool call and checks allow (0) or block (2).
+# shellcheck disable=SC2016 # the cases are literal command strings
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 fail=0
