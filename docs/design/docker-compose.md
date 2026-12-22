@@ -95,7 +95,7 @@ So the new volume gets the owner and the mode of the directory of the `mimic` im
 
 | Event | Result |
 |---|---|
-| The sidecar crashes. | The restart policy restarts it in the same namespace. The rules stay. Until it listens, the redirected connections are refused (F-14). |
+| The sidecar crashes. | The restart policy restarts it in the same namespace. The rules stay. Until it listens, the redirected connections are refused (F-14). It is then healthy and answers HTTP from its saved mock. It has no intermediate until the controller answers. Until then, in `mock`, each TLS connection is closed. |
 | `docker kill` or `docker stop` of the sidecar. | A manual stop: the runtime does not restart it. The redirected connections are refused until `docker compose up -d`. |
 | The holder restarts (crash, `docker restart`). | The new namespace gets the rules from the holder. The sidecar and the service stay in the old namespace, which keeps only its loopback interface. The calls of the service fail, and the published ports are refused. The sidecar stays healthy, so nothing repairs the project (F-15). |
 | Then the sidecar or the service restarts. | It joins the new namespace, which has the rules. The calls still fail until the two containers are there. |
@@ -173,7 +173,7 @@ DCP-19 must confirm them. Until then, they are not facts. The spec lists the ope
 | Crate or path | Change | Step |
 |---|---|---|
 | `mimic-core` `redirect` | `netns_rules`: the pure `nft` script of the target `netns`. | 1 |
-| `mimic-core` `local` | `WorkloadsFile::from_json`: the typed check of the file (`serde` with `deny_unknown_fields`), and `spec_keys.txt`. | 2 |
+| `mimic-core` `local` | `WorkloadsFile::from_json`: the typed check of the file, and `spec_keys.txt`. An error of `serde` holds the bad value and no path, so its text must not go to a message. | 2 |
 | `mimic-runtime` | `--ready`: one `GET /readyz` to the admin address, standard library only. | 3 |
 | `mimic-sidecar` | `MIMIC_CONTROLLER_CA_FILE` in the role `external`. | 4 |
 | `Dockerfile`, `scripts/check-*image.sh` | `nft` and its libraries in the `mimic-init` image. The empty directories of §7.12 in the `mimic` image. | 5 |
@@ -186,6 +186,10 @@ DCP-19 must confirm them. Until then, they are not facts. The spec lists the ope
 | `scripts/e2e-compose.sh` | The discovery and the secrets. | 12 |
 | `scripts/e2e-compose.sh` | The mock, the import and the restarts. | 13 |
 | `docs/wiki/Docker-Compose.md`, `CHANGELOG.md` | The developer page. | 14 |
+
+**Known limit of `spec_keys.txt`.** It compares only the paths of the keys with the CRD. It does not
+detect a change of a pattern, a range or an enumeration. A pull request that changes one of them
+must also change `WorkloadsFile`.
 
 No new crate in the lockfile. `rcgen`, `rand`, `base64`, `serde_json` and `sha2` are already in
 the workspace. The capability drop uses `rustix::thread::set_capabilities` of `rustix` 1.1.6, which
@@ -200,8 +204,9 @@ after the drop gets the empty sets. So `hold` does its work in this order:
 1. Read the configuration.
 2. Run `nft` and keep the result.
 3. Drop the capabilities.
-4. Start the logger, then write the lines of steps 2 and 3.
-5. Install the handler of `SIGTERM` and wait. PID 1 ignores a signal that has no handler.
+4. Start the logger and install the handler of `SIGTERM`. PID 1 ignores a signal that has no
+   handler.
+5. Write the lines of steps 2 and 3, with `holding` last. Then wait.
 
 ## 7. Configuration, logs and metrics
 
@@ -266,6 +271,7 @@ services:
   mimic-valkey:
     <<: *mimic
     image: ghcr.io/thaliph/mimic-valkey@sha256:<digest>
+    user: "999:1000"      # as the chart: with cap_drop ALL, the entrypoint cannot change the user
     command: ["valkey-server", "--protected-mode", "no", "--dir", "/data"]
     networks: [mimic-store]
     volumes: [mimic-valkey:/data]
