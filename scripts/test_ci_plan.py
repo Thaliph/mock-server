@@ -322,6 +322,17 @@ class Fnd10Classification(unittest.TestCase):
         block = job_block(CI_YML.read_text(encoding="utf-8"), "fuzz-discovery")
         self.assertIn("gateway", block)
 
+    def test_dcp_04_workloads_file_path_runs_the_discovery_fuzz_job_only(self):
+        for path in ("crates/mimic-core/src/local.rs", "crates/mimic-core/src/local/spec_keys.txt"):
+            r = run([path])
+            self.assertTrue(r["gate_fuzz_discovery"], path)
+            self.assertFalse(r["gate_fuzz_http1"], path)
+            # The chart job compares spec_keys.txt with the CRD.
+            self.assertTrue(r["gate_chart"], path)
+        self.assertFalse(run(["crates/mimic-core/src/local_extra.rs"])["gate_fuzz_discovery"])
+        block = job_block(CI_YML.read_text(encoding="utf-8"), "fuzz-discovery")
+        self.assertRegex(block, r"target: \[.*\bworkloads\b.*\]")
+
     def test_adm_36_refusal_readers_run_the_held_request_fuzz_job(self):
         for path in (
             "crates/mimic-core/src/mesh/refusal.rs",
