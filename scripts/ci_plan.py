@@ -51,6 +51,10 @@ IMAGE_FILES = frozenset(
         "scripts/check-image.sh",
         "scripts/check-init-image.sh",
         "scripts/pinned-image.sh",
+        # VM-15: the release archive of a virtual machine (the vm-archive job; deploy/vm/ is a chart path).
+        "scripts/build-external-archive.sh",
+        "scripts/check-external-archive.sh",
+        "scripts/test_check_external_archive.sh",
     }
 )
 

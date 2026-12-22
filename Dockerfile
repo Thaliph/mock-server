@@ -76,6 +76,37 @@ RUN set -eux; \
     done; \
     test -e "$root/usr/sbin/xtables-nft-multi"
 
+# The binaries of the release archive of a virtual machine (spec §7.11, #586): mimic-sidecar and
+# mimic-init for the musl target, static as mimic-trust is. No image build needs this stage:
+# scripts/build-external-archive.sh exports it with --target external and adds the units.
+# ring compiles C code: musl-gcc (musl-tools) compiles it against the musl headers.
+FROM ${RUST_IMAGE} AS external-build
+ARG TARGETARCH
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends musl-tools \
+    && rm -rf /var/lib/apt/lists/*
+ENV CC_x86_64_unknown_linux_musl=musl-gcc \
+    CC_aarch64_unknown_linux_musl=musl-gcc
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates crates
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/src/target,sharing=locked \
+    set -eux; \
+    case "$TARGETARCH" in \
+      amd64) triple=x86_64-unknown-linux-musl ;; \
+      arm64) triple=aarch64-unknown-linux-musl ;; \
+      *) echo "unsupported TARGETARCH '$TARGETARCH'" >&2; exit 1 ;; \
+    esac; \
+    rustup target add "$triple"; \
+    find crates -type f -exec touch {} +; \
+    cargo build --release --locked --target "$triple" --bin mimic-sidecar --bin mimic-init; \
+    mkdir /out; \
+    cp "target/$triple/release/mimic-sidecar" "target/$triple/release/mimic-init" /out/
+
+FROM scratch AS external
+COPY --from=external-build /out/ /
+
 FROM ${RUNTIME_IMAGE} AS init
 COPY --from=netfilter /rootfs/ /
 COPY --from=build /out-init/mimic-init /usr/local/bin/mimic-init
