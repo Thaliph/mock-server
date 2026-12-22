@@ -68,13 +68,24 @@ fn nft_set<T: std::fmt::Display>(items: &BTreeSet<T>) -> String {
 const TABLE_START: &str = "table inet mimic\ndelete table inet mimic\ntable inet mimic {\n";
 
 /// Cloud metadata addresses outside the link-local ranges, as each provider documents them:
-/// Alibaba Cloud, AWS, Google Cloud, Oracle Cloud (spec §7.11).
+/// Alibaba Cloud, AWS, Google Cloud, Oracle Cloud (spec §7.11, §7.12).
 const METADATA_ADDRS: [IpAddr; 4] = [
     IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
     IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
     IpAddr::V6(Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254)),
     IpAddr::V6(Ipv6Addr::new(0xfd00, 0xc1, 0, 0, 0, 0, 0xa9fe, 0xa9fe)),
 ];
+
+/// The outbound rules that keep [`METADATA_ADDRS`] direct, one line each.
+fn metadata_returns() -> String {
+    METADATA_ADDRS
+        .iter()
+        .map(|addr| {
+            let family = if addr.is_ipv4() { "ip" } else { "ip6" };
+            format!("        {family} daddr {addr} return\n")
+        })
+        .collect()
+}
 
 /// Atomic `nft -f -` transaction replacing only the `inet mimic` table for host redirection.
 pub fn host_rules(config: &HostRedirectConfig) -> String {
@@ -89,10 +100,7 @@ pub fn host_rules(config: &HostRedirectConfig) -> String {
     out.push_str(
         "    chain outbound {\n        type nat hook output priority -100; policy accept;\n        oifname \"lo\" return\n        ip daddr 169.254.0.0/16 return\n        ip6 daddr fe80::/10 return\n",
     );
-    for addr in METADATA_ADDRS {
-        let family = if addr.is_ipv4() { "ip" } else { "ip6" };
-        out.push_str(&format!("        {family} daddr {addr} return\n"));
-    }
+    out.push_str(&metadata_returns());
     if !config.app_uids.is_empty() {
         let uids = nft_set(&config.app_uids);
         out.push_str(&format!(
@@ -126,6 +134,7 @@ pub fn netns_rules(config: &RedirectConfig) -> String {
     } else {
         format!("tcp dport != {}", nft_set(exclude_inbound_ports))
     };
+    let metadata = metadata_returns();
     // The order of the outbound rules is a contract (§7.12): the sidecar first, or its own
     // connections loop; then the own addresses, because `oifname "lo"` also matches them.
     format!(
@@ -142,7 +151,7 @@ pub fn netns_rules(config: &RedirectConfig) -> String {
         tcp dport 53 return
         ip daddr 169.254.0.0/16 return
         ip6 daddr fe80::/10 return
-        meta l4proto tcp redirect to :{outbound_port}
+{metadata}        meta l4proto tcp redirect to :{outbound_port}
     }}
     chain filter {{
         type filter hook output priority filter; policy accept;
