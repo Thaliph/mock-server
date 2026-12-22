@@ -8128,8 +8128,8 @@ ns_fresh fmm-03 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enfo
 for fmm_ns in fmm-03-users fmm-03; do
   kubectl -n "$fmm_ns" create configmap apps-code --from-file=service.py=scripts/e2e/apps/service.py >/dev/null
 done
-kubectl -n fmm-03-users apply -f scripts/e2e/apps/users.yaml >/dev/null
-kubectl -n fmm-03-users scale deploy/users --replicas=1 >/dev/null
+# One replica from the start: after a scale down, `logs deploy/users` can read the pod that is terminating.
+sed 's/^  replicas: 2$/  replicas: 1/' scripts/e2e/apps/users.yaml | kubectl -n fmm-03-users apply -f - >/dev/null
 kubectl apply -f - >/dev/null <<YAML
 apiVersion: mimic.platform.io/v1alpha1
 kind: MimicWorkload
