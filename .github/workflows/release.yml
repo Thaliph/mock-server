@@ -435,11 +435,14 @@ jobs:
         run: |
           # The body is the reviewed CHANGELOG section and the artefacts; no generated notes.
           { python3 -I scripts/release-notes.py "$VERSION"; scripts/release-artefacts.sh "$VERSION" "$APP_DIGEST" "$INIT_DIGEST" "$CHART_DIGEST"; } > notes.md
+          # Each file by name: an artifact can also hold files that no step checked.
+          files=("dist/mimic-$VERSION.tgz")
+          for arch in amd64 arm64; do
+            for suffix in "" .sha256 .sigstore.json; do files+=("archives/mimic-external-$VERSION-linux-$arch.tar.gz$suffix"); done
+          done
           flags=()
           if [ "$PRERELEASE" = true ]; then flags=(--prerelease --latest=false); fi
-          gh release create "$TAG" --verify-tag --title "mimic $VERSION" --notes-file notes.md "${flags[@]}" "dist/mimic-$VERSION.tgz" \
-            archives/mimic-external-"$VERSION"-linux-*.tar.gz archives/mimic-external-"$VERSION"-linux-*.tar.gz.sha256 \
-            archives/mimic-external-"$VERSION"-linux-*.tar.gz.sigstore.json
+          gh release create "$TAG" --verify-tag --title "mimic $VERSION" --notes-file notes.md "${flags[@]}" "${files[@]}"
 
   # REL-10: re-reads what was published; read-only. A mismatch fails the run.
   verify:

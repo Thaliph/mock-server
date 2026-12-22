@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Two images (spec §10), both distroless, non-root by default, no shell:
 #   - `mimic` (default target): mimic-sidecar, mimic-controller, mimic-load and the static mimic-trust.
-#   - `mimic-init` (--target init): mimic-init plus iptables-restore and ip6tables-restore
+#   - `mimic-init` (--target init): mimic-init plus nft, iptables-restore and ip6tables-restore
 #     (nft backend) and the libraries they load. The pod runs it as UID 0 with NET_ADMIN/NET_RAW.
 # Base images are pinned by digest; Dependabot keeps them current.
 ARG RUST_IMAGE=rust:1.99.1-trixie@sha256:931c2c0531a8b143e044f0f3914dfe802f15bb3d1955f0b657e9359327ac2ffc
@@ -42,31 +42,52 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     cp "target/$triple/release/mimic-trust" /out/; \
     cp target/release/mimic-init /out-init/
 
-# The iptables user space with the nft backend, and every shared library it loads at run time
-# (the libraries of the binary and of the xtables extensions). Copied into the init image, not
-# into the default one.
+# The empty directories of the `mimic` image for local mode (spec §7.12, DCP-03): a new named
+# volume mounted on one of them takes its owner and mode.
+FROM ${RUST_IMAGE} AS dirs
+RUN install -d -m 0755 /dirs/var /dirs/var/lib /dirs/var/lib/mimic \
+    && install -d -o 1337 -g 65532 -m 0755 /dirs/mimic \
+    && install -d -o 65532 -g 65532 -m 0700 /dirs/var/lib/mimic/state \
+    && install -d -o 65532 -g 65532 -m 0750 /dirs/var/lib/mimic/shared
+
+# nft (netns redirection, spec §7.12) and the iptables user space with the nft backend, and every
+# shared library they load at run time (the libraries of the binaries and of the xtables
+# extensions). Copied into the init image, not into the default one. Each package of a copied file
+# gets its dpkg stanza and md5sums in status.d (the distroless form): without them the image scan
+# and the SBOM do not see it (DCP-03). The base already has /etc/protocols (netbase).
 FROM ${RUST_IMAGE} AS netfilter
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends iptables \
+    && apt-get install -y --no-install-recommends iptables nftables \
     && rm -rf /var/lib/apt/lists/*
 RUN set -eux; \
     root=/rootfs; \
     multiarch="$(gcc -print-multiarch)"; \
     xtables="/usr/lib/$multiarch/xtables"; \
-    mkdir -p "$root/usr/sbin" "$root$xtables" "$root/etc"; \
-    cp /usr/sbin/xtables-nft-multi "$root/usr/sbin/"; \
-    cp -L /etc/protocols "$root/etc/"; \
+    mkdir -p "$root/usr/sbin" "$root$xtables"; \
+    cp /usr/sbin/xtables-nft-multi /usr/sbin/nft "$root/usr/sbin/"; \
     ln -s xtables-nft-multi "$root/usr/sbin/iptables-restore"; \
     ln -s xtables-nft-multi "$root/usr/sbin/ip6tables-restore"; \
     cp "$xtables"/*.so "$root$xtables/"; \
-    for file in /usr/sbin/xtables-nft-multi "$xtables"/*.so; do \
+    for file in /usr/sbin/xtables-nft-multi /usr/sbin/nft "$xtables"/*.so; do \
       ldd "$file" | awk '/=>/ { print $3 }'; \
     done | sort -u | while read -r lib; do \
-      case "$lib" in */libc.so.6 | */libgcc_s.so.1) ;; \
+      case "$lib" in */libc.so.6 | */libm.so.6 | */libgcc_s.so.1) ;; \
         *) dir="$root$(readlink -f "$(dirname "$lib")")"; mkdir -p "$dir"; cp -L "$lib" "$dir/" ;; \
       esac; \
     done; \
-    test -e "$root/usr/sbin/xtables-nft-multi"
+    test -e "$root/usr/sbin/xtables-nft-multi"; \
+    status="$root/var/lib/dpkg/status.d"; \
+    find "$root" -type f | sed "s|^$root||" >/tmp/files; \
+    while read -r file; do \
+      real="$(readlink -f "$file")"; \
+      dpkg -S "$real" || dpkg -S "${real#/usr}"; \
+    done </tmp/files >/tmp/owners; \
+    mkdir -p "$status"; \
+    cut -d: -f1 /tmp/owners | sort -u | tee /tmp/packages; \
+    while read -r package; do \
+      dpkg-query -s "$package" >"$status/$package"; \
+      cp "$(dpkg-query --control-path "$package" md5sums)" "$status/$package.md5sums"; \
+    done </tmp/packages
 
 # The binaries of the release archive of a virtual machine (spec §7.11, #586): mimic-sidecar and
 # mimic-init for the musl target, static as mimic-trust is. No image build needs this stage:
@@ -108,5 +129,6 @@ ENTRYPOINT ["/usr/local/bin/mimic-init"]
 # Default target, last so that a plain `docker build` produces it.
 FROM ${RUNTIME_IMAGE} AS app
 COPY --from=build /out/ /usr/local/bin/
+COPY --from=dirs /dirs/ /
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/mimic-controller"]

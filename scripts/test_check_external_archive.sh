@@ -169,6 +169,16 @@ for unit in mimic-redirect mimic-sidecar; do
   done
 done
 
+# The sidecar runs as the user mimic: a command prefix (`+`, `!`) would give it root.
+for prefix in '+' '!'; do
+  dir=$(stage amd64); sed -i "s|^ExecStart=|ExecStart=$prefix|" "$dir/mimic-sidecar.service"
+  expect "vm_15_sidecar_exec_start_${prefix}_fails" "mimic-sidecar.service: want ExecStart=" "$(pack "$dir")"
+done
+dir=$(stage amd64); sed -i 's|^ExecStart=.*|&\nExecReload=+/usr/local/bin/mimic-sidecar|' "$dir/mimic-sidecar.service"
+expect vm_15_sidecar_exec_reload_fails "mimic-sidecar.service: ExecReload" "$(pack "$dir")"
+dir=$(stage amd64); sed -i 's/^Wants=mimic-sidecar.service$/&\nBindsTo=mimic-sidecar.service/' "$dir/mimic-app.conf"
+expect vm_15_app_binds_to_sidecar_fails "mimic-app.conf: BindsTo" "$(pack "$dir")"
+
 # mimic-app.conf: the app needs the rules (Requires= and After= on the redirect unit), not the sidecar
 # (Wants= and After=), and it has the bundle variables.
 dir=$(stage amd64); sed -i '/^Requires=/d' "$dir/mimic-app.conf"

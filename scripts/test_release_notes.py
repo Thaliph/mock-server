@@ -211,6 +211,33 @@ class VmArchives(unittest.TestCase):
         self.assertNotEqual(publish(swap="arm64"), 0)
         self.assertNotEqual(publish(AMD64=""), 0)
 
+    def test_rel_09_the_release_attaches_only_the_checked_files(self):
+        """A file that another job adds to an archive artifact does not reach the release page."""
+        workflow = ROOT / ".github" / "workflows" / "release.yml"
+        run = subprocess.run(
+            ["yq", "-r", '.jobs.publish.steps[] | select(.name == "GitHub release") | .run', str(workflow)],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        names = [f"mimic-external-{VERSION}-linux-{arch}.tar.gz{suffix}"
+                 for arch in ("amd64", "arm64") for suffix in ("", ".sha256", ".sigstore.json")]
+        planted = f"mimic-external-{VERSION}-linux-x.tar.gz.sigstore.json"
+        with tempfile.TemporaryDirectory() as d:
+            # Stubs for the notes, and a `gh` that records its arguments.
+            for stub, body in {"bin/gh": 'printf "%s\\n" "$@" > gh.args', "bin/python3": ":",
+                               "scripts/release-artefacts.sh": ":"}.items():
+                path = Path(d) / stub
+                path.parent.mkdir(exist_ok=True)
+                path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+                path.chmod(0o755)
+            (Path(d) / "archives").mkdir()
+            for name in [*names, planted]:
+                (Path(d) / "archives" / name).touch()
+            env = {"PATH": f"{d}/bin:/usr/bin:/bin", "TAG": f"v{VERSION}", "VERSION": VERSION, "PRERELEASE": "false"}
+            subprocess.run(["bash", "-e", "-c", run], cwd=d, env=env, check=True, capture_output=True)
+            args = (Path(d) / "gh.args").read_text(encoding="utf-8").splitlines()
+        attached = [a for a in args if a.startswith(("dist/", "archives/"))]
+        self.assertEqual(sorted(attached), sorted([f"dist/mimic-{VERSION}.tgz", *(f"archives/{n}" for n in names)]))
+
 
 if __name__ == "__main__":
     unittest.main()
