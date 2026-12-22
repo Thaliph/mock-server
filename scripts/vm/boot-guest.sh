@@ -77,8 +77,13 @@ set_mode() {
 mode_is() {
   [[ $(journalctl -u mimic-sidecar -o cat --no-pager | jq -R -s -r '[split("\n")[] | fromjson? | objects | select(.message == "mode changed") | .mode] | last') == "$1" ]]
 }
-# captured <id>: in mock, both calls get 599, and the provider gets nothing.
+has_intermediate() {
+  journalctl _PID="$(pid_of mimic-sidecar)" -o cat --no-pager | grep "intermediate certificate installed" >/dev/null
+}
+# captured <id>: in mock, both calls get 599, and the provider gets nothing. A sidecar with a saved root is ready before it
+# has its intermediate: until then, it closes the TLS calls.
 captured() {
+  wait_for 15 has_intermediate || fail "$1: the sidecar has no intermediate"
   want_call "/$1" "599 599" "$1"
   [[ $(hits "/$1") == 0 ]] || fail "$1: the provider got a real call in mock"
 }
@@ -376,8 +381,10 @@ boot_1() {
     && $(ms mimic-sidecar ActiveEnterTimestampMonotonic) <= $(ms billing InactiveExitTimestampMonotonic) )) \
     || fail "the application started before the redirection or the sidecar"
   wait_for 25 first_call || fail "the application made no first call"
-  [[ $(journalctl -b -u billing -o cat --no-pager | grep '^first call:') == "first call: 599 599" ]] \
-    || fail "$(journalctl -b -u billing -o cat --no-pager | grep '^first call:'), want 599 599"
+  local first
+  first=$(journalctl -b -u billing -o cat --no-pager | grep '^first call:')
+  echo "$first"
+  [[ $first == "first call: 599 "* && $first != *" 200" ]] || fail "$first, want 599 for HTTP, and 599 or an error for HTTPS"
   # In mock, the application started many times: no start made a real call.
   [[ $(hits /first-call) == "$(cat "$T/live-first-calls")" ]] || fail "a start of the application in mock made a real call"
   captured after-reboot

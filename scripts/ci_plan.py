@@ -155,6 +155,22 @@ AUTOSCALING_FILES = frozenset(
     }
 )
 
+# The vm-boot job (#860): the release archive in a booted VM. The units, the archive scripts, mimic-init and its rules, the
+# VM harness and the test, and the wiki page whose commands the test runs.
+VM_BOOT_DIRS = ("deploy/vm", "scripts/vm", "crates/mimic-init")
+VM_BOOT_FILES = frozenset(
+    {
+        "scripts/vm-run.sh",
+        "scripts/e2e-vm-boot.sh",
+        "scripts/build-external-archive.sh",
+        "scripts/check-external-archive.sh",
+        "scripts/test_check_external_archive.sh",
+        "scripts/e2e/apps/vm_server.py",
+        "crates/mimic-core/src/redirect.rs",
+        "docs/wiki/VM.md",
+    }
+)
+
 # The fuzz jobs (PRX-28, DSC-23, PUL-20, MCK-20, LDT-18, GRP-10, MSH-13, ADM-36): a directory entry matches itself and what is
 # under it. The HTTP/1 job also fuzzes the refusal readers (ADM-36) and the detection of a connection (PRX-34).
 CODEC_DIRS = ("crates/mimic-core/src/proxy/http1", "fuzz")
@@ -209,6 +225,7 @@ def is_special_path(path):
     """Paths that open specific gates directly without setting a category or `other`."""
     return (
         under(path, AUTOSCALING_DIRS, AUTOSCALING_FILES)
+        or under(path, VM_BOOT_DIRS, VM_BOOT_FILES)
         or path in WORKFLOW_SCAN_FILES
         or under(path, VENDORED_UI_DIRS, VENDORED_UI_FILES)
     )
@@ -240,8 +257,10 @@ def classify(event, paths):
     result["gate_security"] |= workflow_scan
     result["gate_vendored_ui"] = full or any(under(p, VENDORED_UI_DIRS, VENDORED_UI_FILES) for p in paths)
     result["gate_e2e_autoscaling"] = full or any(under(p, AUTOSCALING_DIRS, AUTOSCALING_FILES) for p in paths)
+    # The job tests the archive of the vm-archive job, which runs on the image gate.
+    result["gate_vm_boot"] = full or any(under(p, VM_BOOT_DIRS, VM_BOOT_FILES) for p in paths)
     # The job needs the image and chart stages (its `needs` in ci.yml).
-    result["gate_image"] |= result["gate_e2e_autoscaling"]
+    result["gate_image"] |= result["gate_e2e_autoscaling"] or result["gate_vm_boot"]
     result["gate_chart"] |= result["gate_e2e_autoscaling"] or any(p in CHART_DOC_FILES for p in paths)
     result["gate_fuzz_http1"] = full or any(under(p, CODEC_DIRS, CODEC_FILES) for p in paths)
     result["gate_fuzz_discovery"] = full or any(under(p, DISCOVERY_DIRS, DISCOVERY_FILES) for p in paths)

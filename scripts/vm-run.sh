@@ -53,7 +53,7 @@ shift
 [[ $(uname -m) == x86_64 ]] || fail "the image is for amd64 only"
 [[ $(podman info --format '{{.Host.Security.Rootless}}') == true ]] || fail "rootless Podman is necessary"
 if podman container exists "$NAME"; then
-  fail "another VM of this harness runs (container $NAME)"
+  fail "another VM of this harness runs (container $NAME). If its harness was killed: podman rm -f $NAME"
 fi
 
 mkdir -p "$VM_CACHE"

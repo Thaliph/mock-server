@@ -5450,10 +5450,16 @@ the VM. These rules are different from the rules of a pod (§4):
   `mimic-redirect.service`. It runs as the user `mimic` with an empty `CapabilityBoundingSet` and
   `StateDirectory=mimic` (mode `0755`). `StartLimitIntervalSec=0` removes the limit of restarts.
 - The two units have `EnvironmentFile=/etc/mimic/mimic.env` and these settings:
-  - `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes` and `PrivateTmp=yes`;
+  - `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes` and
+    `PrivateDevices=yes`;
+  - `ProtectKernelTunables=yes`, `ProtectControlGroups=yes`, `ProtectKernelModules=yes` and
+    `ProtectKernelLogs=yes`;
   - `RestrictNamespaces=yes`, `RestrictSUIDSGID=yes` and `LockPersonality=yes`;
   - `SystemCallArchitectures=native`;
   - `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK`.
+
+  `scripts/e2e-vm-boot.sh` starts both units with these settings in a virtual machine (Debian 13). It
+  checks that the `Protect*` and `Private*` settings have their effect.
 - `mimic-app.conf` is a drop-in for the unit of the app. It sets the variables of §7.1 that point
   to `/var/lib/mimic/trust/host/`, and these dependencies:
   - `Requires=` and `After=` on `mimic-redirect.service`. If the redirection fails, the app does
