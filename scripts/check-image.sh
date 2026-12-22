@@ -2,6 +2,8 @@
 # FND-07: the image runs as UID 65532, has no shell, and the binaries print their version.
 # TLS-14: the static mimic-trust binary has no loader and no needed library, and it writes a
 # trust bundle in busybox:musl and in an image that holds nothing but the binary and a store.
+# DCP-03: the empty directories of local mode have their owners and modes, and a new named volume
+# takes them.
 # Usage: scripts/check-image.sh <image>
 set -euo pipefail
 image=${1:?usage: check-image.sh <image>}
@@ -32,7 +34,29 @@ chmod 0755 "$work"
 scratch=mimic-trust-scratch:check-image-$$
 platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")
 cid=$(docker create "$image")
-trap 'docker rm -f "$cid" >/dev/null 2>&1 || true; docker image rm -f "$scratch" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+volume=mimic-state-check-image-$$
+vcid=
+trap 'docker rm -f "$cid" $vcid >/dev/null 2>&1 || true; docker volume rm -f "$volume" >/dev/null 2>&1 || true; docker image rm -f "$scratch" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+# DCP-03. The file system of the stopped container shows each directory and its content.
+docker export "$cid" >"$work/fs.tar"
+listing=$(tar --numeric-owner -tvf "$work/fs.tar")
+check_dir() { # <path> <uid/gid> <mode>
+  local got inside
+  got=$(awk -v p="$1/" '$6 == p { print $2 " " $1 }' <<<"$listing")
+  [[ $got == "$2 $3" ]] || fail "dcp_03: /$1 is '$got', want '$2 $3'"
+  inside=$(awk -v p="$1/" 'index($6, p) == 1 && $6 != p' <<<"$listing")
+  [[ -z $inside ]] || fail "dcp_03: /$1 is not empty"
+}
+check_dir mimic 1337/65532 drwxr-xr-x
+check_dir var/lib/mimic/state 65532/65532 drwx------
+check_dir var/lib/mimic/shared 65532/65532 drwxr-x---
+# The runtime copies the owner and the mode to a new volume when it creates the container.
+docker volume create "$volume" >/dev/null
+vcid=$(docker create -v "$volume:/var/lib/mimic/state" "$image")
+got=$(docker run --rm --network none -v "$volume:/v:ro" "$busybox" stat -c '%u:%g %a' /v)
+[[ $got == "65532:65532 700" ]] || fail "dcp_03: a new volume on state is '$got', want '65532:65532 700'"
+echo "ok dcp_03: empty directories and the named volume have their owners and modes"
+
 # files/ is the only directory the test containers see; the CA keys stay in keys/.
 mkdir -m 0755 "$work/files" "$work/out-busybox" "$work/out-scratch"
 mkdir -m 0700 "$work/keys"

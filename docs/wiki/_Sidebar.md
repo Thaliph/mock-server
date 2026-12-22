@@ -16,6 +16,7 @@
 - [Mesh](Mesh)
 - [Gateway](Gateway)
 - [Multi-environment](Multi-environment)
+- [Virtual machines](VM)
 
 **Run**
 - [Configuration](Configuration)

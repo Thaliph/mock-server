@@ -1,0 +1,42 @@
+# mimic host redirection (spec §7.11, #586): installs the nft table `inet mimic` once at boot.
+# Install: copy to /etc/systemd/system/. The wiki page "VM" gives the order of the start.
+# There is no ExecStop: the rules stay when the sidecar stops, so the app fails closed. To run the
+# app without mimic, see mimic-app.conf. The command that deletes the rules (as root):
+#   MIMIC_REDIRECT_TARGET=host MIMIC_REDIRECT_ACTION=remove /usr/local/bin/mimic-init
+# A stop or a restart of this unit also stops or restarts the sidecar and the app (Requires=).
+[Unit]
+Description=mimic host redirection (nft table inet mimic)
+Documentation=https://github.com/Thaliph/mock-server/wiki
+# Early in the boot, before the network. cloud-init runs before sysinit.target and after the
+# network, so the default dependencies would close an ordering cycle.
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=network-pre.target shutdown.target
+Wants=network-pre.target
+# The firewall of the host does `flush ruleset`, which deletes the table. So this unit starts after
+# it, and a stop, restart or reload of it reaches this unit.
+After=local-fs.target nftables.service
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/mimic/mimic.env
+Environment=MIMIC_REDIRECT_TARGET=host MIMIC_REDIRECT_ACTION=install
+ExecStart=/usr/local/bin/mimic-init
+ExecReload=/usr/local/bin/mimic-init
+# Root, but CAP_NET_ADMIN is its only capability: enough for nft.
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

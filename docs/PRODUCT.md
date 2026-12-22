@@ -99,7 +99,9 @@ In this order, unless the maintainer changes it:
 
 1. VM integration: the sidecar on virtual machines (#586). Planned on 2026-12-17: design
    `docs/design/vm-integration.md`, criteria §12.50 of the spec.
-2. A local mode with docker-compose for developers (#585).
+2. A local mode with docker-compose for developers (#585). Required for the next project of the
+   maintainer. Planned on 2026-12-22: design `docs/design/docker-compose.md`, criteria §12.52 of
+   the spec.
 3. Many clusters and many clouds in one mesh.
 4. SaaS, serverless and black-box infrastructure between our services, as members of the mesh.
 5. A security guard on the traffic the mesh sees. A first version with deterministic pattern rules
