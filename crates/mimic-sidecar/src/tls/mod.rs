@@ -17,6 +17,7 @@ const EXCLUDE_VAR: &str = "MIMIC_TLS_EXCLUDE";
 const CA_VAR: &str = "MIMIC_TLS_CA";
 const URL_VAR: &str = "MIMIC_CONTROLLER_URL";
 const CONTROLLER_CA_VAR: &str = "MIMIC_CONTROLLER_CA";
+const CONTROLLER_CA_FILE_VAR: &str = "MIMIC_CONTROLLER_CA_FILE";
 const TOKEN_VAR: &str = "MIMIC_TLS_TOKEN_FILE";
 const TRUST_DIR_VAR: &str = "MIMIC_TRUST_DIR";
 const TRUST_BINARY_VAR: &str = "MIMIC_TRUST_BINARY";
@@ -90,9 +91,29 @@ impl TlsConfig {
     }
 }
 
-/// Stub.
+/// Role `external` (spec §7.12): the file `MIMIC_CONTROLLER_CA_FILE` stands in for
+/// `MIMIC_CONTROLLER_CA`, and exactly one of the two is set. The file is read here, once. No
+/// message holds content of the file.
 pub fn with_controller_ca_file(env: &Env) -> Result<Env, ConfigError> {
-    Ok(env.clone())
+    match (
+        env.optional(CONTROLLER_CA_VAR),
+        env.optional(CONTROLLER_CA_FILE_VAR),
+    ) {
+        (Some(_), None) => Ok(env.clone()),
+        (None, Some(path)) => {
+            let invalid =
+                |reason: String| ConfigError::invalid(CONTROLLER_CA_FILE_VAR, path, reason);
+            let pem = fs::read_to_string(path).map_err(|e| invalid(e.to_string()))?;
+            if ca::first_certificate(&pem).is_none() {
+                return Err(invalid("holds no PEM certificate".into()));
+            }
+            Ok(env.clone().with(CONTROLLER_CA_VAR, pem))
+        }
+        _ => Err(ConfigError::Rejected {
+            var: CONTROLLER_CA_FILE_VAR.into(),
+            reason: format!("set exactly one of {CONTROLLER_CA_VAR} and {CONTROLLER_CA_FILE_VAR}"),
+        }),
+    }
 }
 
 fn ca_config(env: &Env, pem: &str) -> Result<CaConfig, ConfigError> {

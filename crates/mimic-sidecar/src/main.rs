@@ -56,6 +56,10 @@ fn main() -> ExitCode {
     };
     let (probes, tls, discovery, ship, egress, mode, pod, load, mesh, external) = match role {
         Role::External => {
+            let env = match tls::with_controller_ca_file(&env) {
+                Ok(env) => env,
+                Err(e) => return mimic_runtime::config_failure(BINARY, &e),
+            };
             if let Err(e) = validate_external(&env) {
                 return mimic_runtime::config_failure(BINARY, &e);
             }
