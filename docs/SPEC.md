@@ -5736,8 +5736,8 @@ these differences:
 - `MIMIC_CONTROLLER_CA_FILE` is the path of a PEM file that holds the CA of the controller. The
   sidecar reads it once, at start. In the role `external`, exactly one of `MIMIC_CONTROLLER_CA`
   and `MIMIC_CONTROLLER_CA_FILE` must be set. Else the process exits `2`. A file that is absent,
-  or that holds no PEM certificate, exits `2`. The message names the variable and holds no
-  content of the file.
+  that is not a regular file, that is larger than 1 MiB, or that holds no PEM certificate, exits
+  `2`. The message names the variable and holds no content of the file.
 - The example sets `MIMIC_CONTROLLER_CA_FILE=/var/run/mimic/shared/ca.pem`,
   `MIMIC_TLS_TOKEN_FILE=/var/run/mimic/shared/token` and `MIMIC_POD_NAMESPACE=local`.
 - `MIMIC_TRUST_DIR` is `/mimic`, on the volume `<svc>-mimic-trust`. The trust bundle of §7.11
@@ -5784,7 +5784,8 @@ rules of an intercepted service:
 
 - `mimic-controller --ready` and `mimic-sidecar --ready` send `GET /readyz` to `MIMIC_ADMIN_ADDR`.
   An unspecified address becomes the loopback address of the same family.
-- The process exits `0` if the answer is `200` within 2 s. Else it exits `1`.
+- The process exits `0` if the answer is `200` within 2 s. Else it exits `1`. An invalid
+  `MIMIC_ADMIN_ADDR` exits `2` (§10).
 - With `--ready`, the process binds no listener and writes nothing on stdout.
 
 **Image.** The `mimic` image holds three empty directories. A new named volume that the runtime
