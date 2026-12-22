@@ -168,12 +168,11 @@ vm_code() {
 e2e_cluster_up
 e2e_load_images
 
-log "build the VM image (static mimic-sidecar and mimic-init, nft, python)"
-rust_image=$(sed -n 's/^ARG RUST_IMAGE=//p' Dockerfile)
+log "build the VM image (mimic-sidecar and mimic-init of the release archive, nft, python)"
 base_image=$(scripts/pinned-image.sh e2e-python)
-[[ $rust_image == *@sha256:* && $base_image == *@sha256:* ]] || { echo "FAIL the base images are not pinned" >&2; exit 1; }
-docker build -q -f scripts/e2e/vm/Dockerfile --build-arg RUST_IMAGE="$rust_image" --build-arg BASE_IMAGE="$base_image" \
-  -t "$VM_IMAGE" . >/dev/null
+[[ $base_image == *@sha256:* ]] || { echo "FAIL the base image is not pinned" >&2; exit 1; }
+docker buildx build -q --target external --output "type=local,dest=$WORK/bin" . >/dev/null
+docker build -q -f scripts/e2e/vm/Dockerfile --build-arg BASE_IMAGE="$base_image" -t "$VM_IMAGE" "$WORK/bin" >/dev/null
 
 node_ip=$(docker inspect -f '{{(index .NetworkSettings.Networks "kind").IPAddress}}' "$CLUSTER-control-plane")
 subnet=$(docker network inspect kind -f '{{range .IPAM.Config}}{{println .Subnet}}{{end}}' | awk '/^[0-9]+\./ { print; exit }')
@@ -334,18 +333,18 @@ docker exec "$VM" nft 'add table inet filter; add chain inet filter input { type
 filter_before=$(docker exec "$VM" nft -s list table inet filter)
 # As the unit does: root with CAP_NET_ADMIN only.
 mimic_init() {
-  docker exec -e MIMIC_REDIRECT_TARGET=host -e MIMIC_REDIRECT_ACTION="$1" -e MIMIC_APP_UIDS=2000 \
+  docker exec -e MIMIC_REDIRECT_TARGET=host -e MIMIC_REDIRECT_ACTION=install -e MIMIC_APP_UIDS=2000 \
     -e MIMIC_PROXY_UID=1337 -e MIMIC_INBOUND_PORTS=8080 "$VM" \
     setpriv --bounding-set=-all,+net_admin --inh-caps=-all mimic-init >/dev/null
 }
-mimic_init install || vm_fail "vm_13: mimic-init install failed"
+mimic_init || vm_fail "vm_13: mimic-init install failed"
 tables=$(docker exec "$VM" nft list tables)
 for t in "table inet filter" "table inet mimic"; do
   found -Fx "$t" <<<"$tables" || vm_fail "vm_13: no $t after install: $tables"
 done
 [[ $(docker exec "$VM" nft -s list table inet filter) == "$filter_before" ]] || vm_fail "vm_13: install changed inet filter"
 mimic_before=$(docker exec "$VM" nft list table inet mimic)
-mimic_init install || vm_fail "vm_13: the second install failed"
+mimic_init || vm_fail "vm_13: the second install failed"
 [[ $(docker exec "$VM" nft list table inet mimic) == "$mimic_before" ]] || vm_fail "vm_13: the second install gives other rules"
 
 docker exec -d -u app "$VM" python3 /opt/vm_server.py 8080 9999
@@ -450,7 +449,10 @@ stop_sidecar
 status=0
 app_call "$HTTP/vm13-closed" >/dev/null 2>&1 || status=$?
 [[ $status == 7 ]] || vm_fail "vm_13: with the sidecar stopped curl of UID 2000 ended $status, want 7 (refused)"
-mimic_init remove || vm_fail "vm_13: mimic-init remove failed"
+# The command as the wiki gives it, with no other variable.
+remove=$(grep -x 'MIMIC_REDIRECT_TARGET=host MIMIC_REDIRECT_ACTION=remove /usr/local/bin/mimic-init' docs/wiki/VM.md) \
+  || vm_fail "vm_13: docs/wiki/VM.md has no removal command"
+docker exec "$VM" sh -c "$remove" >/dev/null || vm_fail "vm_13: the removal command of the wiki failed"
 expect_200 app_call "$HTTP/vm13-removed"
 tables=$(docker exec "$VM" nft list tables)
 found -Fx "table inet filter" <<<"$tables" || vm_fail "vm_13: remove took inet filter: $tables"

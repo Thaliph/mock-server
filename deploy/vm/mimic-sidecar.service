@@ -1,7 +1,7 @@
 # mimic external sidecar (spec §7.11, #586): the proxy of the VM workload.
 # Install: create the user `mimic`, write /etc/mimic/mimic.env (see mimic.env.example) and the VM
-# credential /etc/mimic/token (owner mimic, mode 0600), copy this file to /etc/systemd/system/,
-# then `systemctl enable --now mimic-sidecar.service`.
+# credential /etc/mimic/token (owner mimic, mode 0600), and copy this file to /etc/systemd/system/.
+# The wiki page "VM" gives the order of the start.
 [Unit]
 Description=mimic external sidecar
 Documentation=https://github.com/Thaliph/mock-server/wiki

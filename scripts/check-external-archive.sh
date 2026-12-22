@@ -123,9 +123,11 @@ done
 
 unit=$dir/mimic-sidecar.service
 for setting in Type=notify Restart=always Requires=mimic-redirect.service User=mimic \
-  CapabilityBoundingSet= StateDirectory=mimic StateDirectoryMode=0755 StartLimitIntervalSec=0; do
+  CapabilityBoundingSet= StateDirectory=mimic StateDirectoryMode=0755 StartLimitIntervalSec=0 \
+  ExecStart=/usr/local/bin/mimic-sidecar; do
   want "$unit" "${setting%%=*}" "${setting#*=}"
 done
+none "$unit" ExecReload
 lists "$unit" After mimic-redirect.service
 
 unit=$dir/mimic-redirect.service
@@ -144,6 +146,7 @@ unit=$dir/mimic-app.conf
 want "$unit" Wants mimic-sidecar.service
 want "$unit" Requires mimic-redirect.service
 want "$unit" After "mimic-redirect.service mimic-sidecar.service"
+none "$unit" BindsTo
 bundle=/var/lib/mimic/trust/host
 for env in "SSL_CERT_FILE=$bundle/ca-bundle.pem" "REQUESTS_CA_BUNDLE=$bundle/ca-bundle.pem" \
   "CURL_CA_BUNDLE=$bundle/ca-bundle.pem" "NODE_EXTRA_CA_CERTS=$bundle/node-extra-ca.pem"; do

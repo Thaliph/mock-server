@@ -156,7 +156,8 @@ variables that point the application to it. It also makes the unit of the applic
 
 - The application starts after the rules and the sidecar.
 - The application does not start if the rules are not installed. It does start if the sidecar fails.
-- If you stop `mimic-redirect.service`, systemd also stops the application.
+- A stop or a restart of `mimic-redirect.service` or of `nftables.service` also stops or restarts the
+  application.
 
 Install the drop-in **before** the capture starts. An application that does not trust mimic rejects the
 certificate of the sidecar. The sidecar then does not intercept this destination until the sidecar restarts.
@@ -211,6 +212,15 @@ remove `spec.vm` from the `MimicWorkload`.
 about 30 minutes it does not intercept TLS, until it gets a new certificate. In `discovery`, TLS calls then stay
 live and are not recorded. In `mock`, the sidecar closes them.
 
+**The firewall of the VM.** `nftables.service` deletes all `nft` rules when it starts. Thus the units of mimic
+follow it: a stop of `nftables.service` also stops the application, and a restart also restarts it. On a VM in
+`mock`, use `systemctl restart nftables`, not `reload`. During a reload, the application can make real calls for
+less than 1 s.
+
+> **Warning:** if a person or a tool flushes the `nft` rules, the application makes real calls, also in `mock`. The same occurs
+> if `nftables.service` starts for the first time while the application runs, or if `mimic-init` fails after a
+> reload. To recover, run `systemctl restart mimic-redirect.service`. This also restarts the application.
+
 **Upgrade.** Replace the two binaries and restart `mimic-sidecar.service`. New connections are refused during the
 restart. The rules and the state stay.
 
@@ -218,8 +228,9 @@ restart. The rules and the state stay.
 
 > **Warning:** if you only stop `mimic-sidecar.service`, the rules stay. The listed connections are then refused.
 
-Remove the drop-in of each unit first. With the drop-in, the next start of the application starts the capture again, and a
-stop of `mimic-redirect.service` also stops the application.
+To run the application without mimic, do all these steps. Remove the drop-in of each unit first. With the
+drop-in, the next start of the application starts the capture again, and a stop of `mimic-redirect.service` also
+stops the application.
 
 ```bash
 rm /etc/systemd/system/billing.service.d/mimic-app.conf
@@ -241,7 +252,7 @@ request of the VM listener, with `listener: vm`, and counts it in `mimic_vm_api_
 | A certificate error | `MIMIC_CONTROLLER_CA` or `MIMIC_CONTROLLER_SERVER_NAME` is not correct. |
 | Connection timeouts to the controller | The source address is not in `vm.sourceRanges`, or the node of the `NodePort` runs no ready controller pod. |
 | All connections of the application are refused | The sidecar does not run. Read its log, or stop the capture. |
-| The application does not start | Possibly `mimic-redirect.service` failed, so the rules are not installed. Read its log. To start the application without mimic, stop the capture. |
+| The application stopped, or it does not start | `nftables.service` or `mimic-redirect.service` was stopped: start it, then start the application. Or `mimic-redirect.service` failed, so the rules are not installed: read its log. To start the application without mimic, stop the capture. |
 | TLS connections with `interception: no_ca` | The sidecar has no root certificate (step 6), or no current certificate from the controller. In `discovery` they pass through. In `mock` the sidecar closes them. |
 | TLS connections with `interception: client_rejected` | The application does not use the trust bundle. Correct it, then restart `mimic-sidecar.service`: the sidecar remembers the destination until it restarts. |
 
