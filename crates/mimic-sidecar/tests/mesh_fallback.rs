@@ -4,9 +4,8 @@
 mod common;
 
 use std::net::SocketAddr;
-use std::time::Duration;
 
-use common::mesh_pods::{H1Client, Pod, view_on};
+use common::mesh_pods::{H1Client, PAST_STALE, Pod, STALE_AFTER, view_on};
 use common::{capture_logs, closed_port, fixture_mesh};
 use mimic_sidecar::mesh::{MeshConfig, MeshState};
 
@@ -99,13 +98,11 @@ async fn msh_61_a_stale_view_is_not_used_for_pod_addresses() {
     let _logs = capture_logs();
     let cluster = Pod::http1("cluster", 0).await;
     let pod = Pod::http1("pod", 0).await;
-    let state = state_for(cluster.addr, &[pod.addr], |c| {
-        c.stale_after = Duration::from_millis(200)
-    });
+    let state = state_for(cluster.addr, &[pod.addr], |c| c.stale_after = STALE_AFTER);
     let f = fixture_mesh(cluster.addr, &state, None).await;
     let mut open = H1Client::connect(f.addr).await;
     assert_eq!(open.get("/").await.1, "pod");
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(PAST_STALE).await;
     assert_eq!(
         open.get("/").await.1,
         "cluster",
