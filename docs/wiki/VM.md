@@ -33,9 +33,12 @@ The VM listener is a second HTTPS listener of the controller. It is **off by def
 > `vm.sourceRanges`.
 
 ```bash
-helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version <version> -n mimic-system --reuse-values \
+helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version <version> -n mimic-system --reset-then-reuse-values \
   --set vm.enabled=true --set 'vm.sourceRanges={10.20.0.0/24}'
 ```
+
+Use `--reset-then-reuse-values` (Helm 3.14 or later). It keeps your values, and it adds the defaults of the new
+chart. `--reuse-values` does not add them, so the upgrade can fail.
 
 | Value | Default | Meaning |
 |---|---|---|
@@ -83,8 +86,8 @@ pods and the instances are one workload.
 > this workload. Do not put it in a log, a ticket or an image.
 
 ```bash
-kubectl -n shop create token billing-vm --audience mimic.platform.io \
-  --bound-object-kind Secret --bound-object-name billing-vm-1 --duration 24h > token
+(umask 077; kubectl -n shop create token billing-vm --audience mimic.platform.io \
+  --bound-object-kind Secret --bound-object-name billing-vm-1 --duration 24h > token)
 ```
 
 Use a short `--duration`. The VM listener refuses a token with no bound Secret, and a token that is bound to a pod.
@@ -125,7 +128,10 @@ install -m 0644 mimic-redirect.service mimic-sidecar.service /etc/systemd/system
 install -d -m 0755 /etc/mimic
 install -m 0644 mimic.env.example /etc/mimic/mimic.env
 install -o mimic -m 0600 /path/to/token /etc/mimic/token
+rm /path/to/token
 ```
+
+Delete each other copy of the token, also the one on your computer.
 
 Edit `/etc/mimic/mimic.env`. The file `mimic.env.example` describes each variable.
 
@@ -139,31 +145,43 @@ Edit `/etc/mimic/mimic.env`. The file `mimic.env.example` describes each variabl
 | `MIMIC_PROXY_UID` | The UID of the user `mimic` (`id -u mimic`). |
 | `MIMIC_APP_UIDS` | The UIDs of the application, comma-separated. |
 | `MIMIC_INBOUND_PORTS` | The inbound ports of the application, comma-separated. |
+| `MIMIC_ADMIN_ADDR` | `127.0.0.1:15100`. The admin port shows the recorded data. Keep it on the loopback address. |
 
-> **Warning:** from the next step, new connections of the listed UIDs and ports go to the sidecar. If the sidecar
-> does not run, these connections are refused.
+Do not start the services now. Step 6 starts them.
 
-```bash
-systemctl daemon-reload
-systemctl enable --now mimic-redirect.service mimic-sidecar.service
-```
-
-The rules capture only the listed UIDs (outbound) and ports (inbound). Other traffic of the VM, SSH for example,
-does not change. Link-local addresses stay direct, so the metadata service of a cloud is never recorded.
-
-## 6. Let the application trust mimic
+## 6. Let the application trust mimic, then start the capture
 
 The sidecar writes the trust bundle to `/var/lib/mimic/trust/host/`. The drop-in file `mimic-app.conf` sets the
-variables that point the application to it. It also starts the application after the sidecar.
+variables that point the application to it. It also makes the unit of the application start the two services:
+
+- The application starts after the rules and the sidecar.
+- The application does not start if the rules are not installed. It does start if the sidecar fails.
+- If you stop `mimic-redirect.service`, systemd also stops the application.
+
+Install the drop-in **before** the capture starts. An application that does not trust mimic rejects the
+certificate of the sidecar. The sidecar then does not intercept this destination until the sidecar restarts.
+
+> **Warning:** from these commands, new connections of the listed UIDs and ports go to the sidecar. If the sidecar
+> does not run, these connections are refused. The commands restart the application.
 
 ```bash
 install -D -m 0644 mimic-app.conf /etc/systemd/system/billing.service.d/mimic-app.conf
 systemctl daemon-reload
+systemctl enable mimic-redirect.service mimic-sidecar.service
 systemctl restart billing.service
 ```
 
+Do not add `--now` to `systemctl enable`: the restart of the application starts the services in the correct order.
+Install the drop-in for each unit that runs with a UID of `MIMIC_APP_UIDS`.
+
+The rules capture only the listed UIDs (outbound) and ports (inbound). Other traffic of the VM, SSH for example,
+does not change. Link-local addresses (`169.254.0.0/16` and `fe80::/10`) stay direct, so mimic never records a
+metadata service at such an address. Some metadata endpoints are not link-local. Check the addresses of your cloud
+provider.
+
 An application reads its trust bundle when it starts. If the sidecar cannot get its root certificate in 10 s at
-its first start, it does not intercept TLS. It writes `root not available`. When it writes `root saved, restart to
+its first start, it does not intercept TLS. In `discovery`, these calls stay live and are not recorded. In `mock`,
+the sidecar closes them. The sidecar writes `root not available`. When it writes `root saved, restart to
 intercept`, restart `mimic-sidecar.service` and then the application.
 
 ## 7. Check the workload
@@ -182,15 +200,16 @@ kubectl -n shop get mimicworkload billing -o yaml
 
 ## Operate
 
-**Replace the credential** before it expires. Make a new token (step 3) and write it to `/etc/mimic/token`. The
-sidecar reads the file for each request, so a restart is not necessary.
+**Replace the credential** before it expires. Make a new token (step 3) and install it on `/etc/mimic/token` with
+the `install` command of step 5. The sidecar reads the file for each request, so a restart is not necessary.
 
 **Revoke an instance.** Delete its Secret. The controller then refuses the token, after at most about one minute.
 A certificate that the VM already holds stays valid for at most 1 hour. To revoke all instances of a workload,
 remove `spec.vm` from the `MimicWorkload`.
 
 **If the controller cannot be reached,** the sidecar keeps its mode and its mock data, also after a restart. After
-about 30 minutes it does not intercept TLS, until it gets a new certificate.
+about 30 minutes it does not intercept TLS, until it gets a new certificate. In `discovery`, TLS calls then stay
+live and are not recorded. In `mock`, the sidecar closes them.
 
 **Upgrade.** Replace the two binaries and restart `mimic-sidecar.service`. New connections are refused during the
 restart. The rules and the state stay.
@@ -199,9 +218,15 @@ restart. The rules and the state stay.
 
 > **Warning:** if you only stop `mimic-sidecar.service`, the rules stay. The listed connections are then refused.
 
+Remove the drop-in of each unit first. With the drop-in, the next start of the application starts the capture again, and a
+stop of `mimic-redirect.service` also stops the application.
+
 ```bash
+rm /etc/systemd/system/billing.service.d/mimic-app.conf
+systemctl daemon-reload
 systemctl disable --now mimic-sidecar.service mimic-redirect.service
 MIMIC_REDIRECT_TARGET=host MIMIC_REDIRECT_ACTION=remove /usr/local/bin/mimic-init
+systemctl restart billing.service
 ```
 
 ## Troubleshooting
@@ -216,7 +241,9 @@ request of the VM listener, with `listener: vm`, and counts it in `mimic_vm_api_
 | A certificate error | `MIMIC_CONTROLLER_CA` or `MIMIC_CONTROLLER_SERVER_NAME` is not correct. |
 | Connection timeouts to the controller | The source address is not in `vm.sourceRanges`, or the node of the `NodePort` runs no ready controller pod. |
 | All connections of the application are refused | The sidecar does not run. Read its log, or stop the capture. |
-| TLS passes through with `interception: no_ca` | The sidecar has no root certificate (step 6), or no current certificate from the controller. |
+| The application does not start | Possibly `mimic-redirect.service` failed, so the rules are not installed. Read its log. To start the application without mimic, stop the capture. |
+| TLS connections with `interception: no_ca` | The sidecar has no root certificate (step 6), or no current certificate from the controller. In `discovery` they pass through. In `mock` the sidecar closes them. |
+| TLS connections with `interception: client_rejected` | The application does not use the trust bundle. Correct it, then restart `mimic-sidecar.service`: the sidecar remembers the destination until it restarts. |
 
 The accepted limits of this mode are in
 [section 11.1 of the spec](https://github.com/Thaliph/mock-server/blob/main/docs/SPEC.md#111-accepted-limits).

@@ -14,13 +14,15 @@ if (( $# > 0 )); then
 fi
 
 CLUSTER=${CLUSTER:-}
-if [[ -z $CLUSTER || $CLUSTER == mimic-e2e ]]; then
-  echo "FAIL CLUSTER must be set to a non-default cluster name (never mimic-e2e)" >&2
-  exit 2
-fi
+case $CLUSTER in
+  "" | mimic-e2e | mimic-bench | mimic-autoscaling)
+    echo "FAIL CLUSTER must be set to a name of its own (never mimic-e2e, mimic-bench or mimic-autoscaling)" >&2
+    exit 2
+    ;;
+esac
 
-# The cleanup below deletes $CLUSTER, so never adopt a cluster that already exists.
-clusters=$(kind get clusters 2>/dev/null || true)
+# The cleanup below deletes $CLUSTER, so never adopt a cluster that already exists. A kind error stops the run here.
+clusters=$(kind get clusters)
 if grep -qx -- "$CLUSTER" <<<"$clusters"; then
   echo "FAIL kind cluster $CLUSTER already exists; use a new CLUSTER name (this script deletes its cluster on exit)" >&2
   exit 2
@@ -278,10 +280,13 @@ kind: MimicWorkload
 metadata: {name: app, namespace: vm}
 spec: {deployment: app, mode: discovery, vm: {serviceAccountName: vm-app}}
 YAML
-wait_for 60 kubectl get mutatingwebhookconfiguration "$RELEASE-injector" -o jsonpath='{.webhooks[0].clientConfig.caBundle}' >/dev/null
-kubectl get mutatingwebhookconfiguration "$RELEASE-injector" -o jsonpath='{.webhooks[0].clientConfig.caBundle}' \
-  | base64 -d > "$WORK/controller-ca.pem"
-[[ -s $WORK/controller-ca.pem ]] || vm_fail "the webhook has no caBundle"
+ca_bundle() {
+  kubectl get mutatingwebhookconfiguration "$RELEASE-injector" -o jsonpath='{.webhooks[0].clientConfig.caBundle}'
+}
+# kubectl exits 0 on an empty value.
+ca_bundle_set() { [[ -n $(ca_bundle) ]]; }
+wait_for 60 ca_bundle_set || vm_fail "the webhook has no caBundle"
+ca_bundle | base64 -d > "$WORK/controller-ca.pem"
 (umask 077; kubectl -n vm create token vm-app --audience mimic.platform.io \
   --bound-object-kind Secret --bound-object-name vm-1-token > "$WORK/token")
 
@@ -413,11 +418,13 @@ set_mode mock
 wait_for 90 status_is "$MOCK_APPLIED" || vm_fail "vm_14: ModeApplied is not True again after the restart"
 
 log "vm_14: a deleted Secret revokes the VM credential, and the app stays in mock"
+PUSH_401='.message == "report push failed" and .level == "WARN" and .status == 401'
+(( $(vm_lines "$PUSH_401") == 0 )) || vm_fail "vm_14: a push got 401 before the deletion of the Secret"
 kubectl -n vm delete secret vm-1-token >/dev/null
 revoked() {
   # An inbound request gives the sidecar a report to push.
   in_call 8080 /front/9 >/dev/null 2>&1 || true
-  vm_has '.message == "report push failed" and .level == "WARN" and .status == 401'
+  vm_has "$PUSH_401"
 }
 wait_for 180 revoked || vm_fail "vm_14: no WARN report push failed with status 401 within 180 s"
 mocked "vm_14 (revoked)"
@@ -433,8 +440,9 @@ for f in sidecar.log controller.log read-api.json; do
   if found -F "$CANARY" "$WORK/$f"; then vm_fail "vm_14: the secret canary is in $f"; fi
   if found -F -f "$WORK/token" "$WORK/$f"; then vm_fail "vm_14: the VM credential is in $f"; fi
 done
-jq -R -s -e '[split("\n")[] | fromjson? | objects | select(.target == "sidecar_api" and .listener == "vm" and (.result == "ok" or .result == "duplicate"))]
-  | length > 0 and all(.pod == "vm-1-token")' < "$WORK/controller.log" >/dev/null \
+# No pod is injected here, so each accepted request is one of the VM.
+jq -R -s -e '[split("\n")[] | fromjson? | objects | select(.target == "sidecar_api" and (.result == "ok" or .result == "duplicate"))]
+  | length > 0 and all(.listener == "vm" and .pod == "vm-1-token")' < "$WORK/controller.log" >/dev/null \
   || vm_fail "vm_14: an accepted request of the VM has no listener: vm line with pod: vm-1-token"
 
 log "vm_13: with the sidecar stopped a new connection is refused; remove opens it again and keeps inet filter"
