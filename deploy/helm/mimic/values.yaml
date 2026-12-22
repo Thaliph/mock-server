@@ -221,7 +221,7 @@ vm:
   # CIDRs allowed to reach the VM listener (required when vm.enabled is true).
   sourceRanges: []
   service:
-    # LoadBalancer (default) or NodePort. NodePort requires networkPolicy.enabled=true.
+    # LoadBalancer (default) or NodePort. vm.enabled requires networkPolicy.enabled=true for both.
     type: LoadBalancer
     annotations: {}
 

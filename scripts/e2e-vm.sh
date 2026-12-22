@@ -90,6 +90,9 @@ vm_fail() {
   exit 1
 }
 
+# A failed leak check prints no log: vm_fail would print the value that the check has just found.
+leak() { echo "FAIL $*" >&2; exit 1; }
+
 # vm_logs: every line of the external sidecar, all starts.
 vm_logs() { docker exec "$VM" sh -c 'cat /var/log/mimic/*.log'; }
 # vm_lines <jq boolean>: the number of sidecar log lines for which the boolean holds.
@@ -447,8 +450,8 @@ for path in "" /vm/app /vm/app/report /vm/app/endpoints /vm/app/openapi /vm/app/
   api "$path" >> "$WORK/read-api.json" || vm_fail "vm_14: the read API does not answer /v1/workloads$path"
 done
 for f in sidecar.log controller.log read-api.json; do
-  if found -F "$CANARY" "$WORK/$f"; then vm_fail "vm_14: the secret canary is in $f"; fi
-  if found -F -f "$WORK/token" "$WORK/$f"; then vm_fail "vm_14: the VM credential is in $f"; fi
+  if found -F "$CANARY" "$WORK/$f"; then leak "vm_14: the secret canary is in $f"; fi
+  if found -F -f "$WORK/token" "$WORK/$f"; then leak "vm_14: the VM credential is in $f"; fi
 done
 # No pod is injected here, so each accepted request is one of the VM.
 jq -R -s -e '[split("\n")[] | fromjson? | objects | select(.target == "sidecar_api" and (.result == "ok" or .result == "duplicate"))]
