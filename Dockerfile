@@ -52,7 +52,9 @@ RUN install -d -m 0755 /dirs/var /dirs/var/lib /dirs/var/lib/mimic \
 
 # nft (netns redirection, spec §7.12) and the iptables user space with the nft backend, and every
 # shared library they load at run time (the libraries of the binaries and of the xtables
-# extensions). Copied into the init image, not into the default one.
+# extensions). Copied into the init image, not into the default one. Each package of a copied file
+# gets its dpkg stanza and md5sums in status.d (the distroless form): without them the image scan
+# and the SBOM do not see it (DCP-03). The base already has /etc/protocols (netbase).
 FROM ${RUST_IMAGE} AS netfilter
 RUN apt-get update \
     && apt-get install -y --no-install-recommends iptables nftables \
@@ -61,9 +63,8 @@ RUN set -eux; \
     root=/rootfs; \
     multiarch="$(gcc -print-multiarch)"; \
     xtables="/usr/lib/$multiarch/xtables"; \
-    mkdir -p "$root/usr/sbin" "$root$xtables" "$root/etc"; \
+    mkdir -p "$root/usr/sbin" "$root$xtables"; \
     cp /usr/sbin/xtables-nft-multi /usr/sbin/nft "$root/usr/sbin/"; \
-    cp -L /etc/protocols "$root/etc/"; \
     ln -s xtables-nft-multi "$root/usr/sbin/iptables-restore"; \
     ln -s xtables-nft-multi "$root/usr/sbin/ip6tables-restore"; \
     cp "$xtables"/*.so "$root$xtables/"; \
@@ -74,7 +75,19 @@ RUN set -eux; \
         *) dir="$root$(readlink -f "$(dirname "$lib")")"; mkdir -p "$dir"; cp -L "$lib" "$dir/" ;; \
       esac; \
     done; \
-    test -e "$root/usr/sbin/xtables-nft-multi"
+    test -e "$root/usr/sbin/xtables-nft-multi"; \
+    status="$root/var/lib/dpkg/status.d"; \
+    find "$root" -type f | sed "s|^$root||" >/tmp/files; \
+    while read -r file; do \
+      real="$(readlink -f "$file")"; \
+      dpkg -S "$real" || dpkg -S "${real#/usr}"; \
+    done </tmp/files >/tmp/owners; \
+    mkdir -p "$status"; \
+    cut -d: -f1 /tmp/owners | sort -u | tee /tmp/packages; \
+    while read -r package; do \
+      dpkg-query -s "$package" >"$status/$package"; \
+      cp "$(dpkg-query --control-path "$package" md5sums)" "$status/$package.md5sums"; \
+    done </tmp/packages
 
 # The binaries of the release archive of a virtual machine (spec §7.11, #586): mimic-sidecar and
 # mimic-init for the musl target, static as mimic-trust is. No image build needs this stage:
