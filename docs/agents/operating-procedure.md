@@ -89,7 +89,7 @@ rereading all project documentation.
 
 Follow [`docs/agents/model-allocation.md`](model-allocation.md):
 - **Default session**: `Orchestrator (Neon)` (Gemini 4 Neon plans, Gemini 4 Hydrogen executes).
-- **Frontier (`pro` / `gemini-4-neon-high` / `claude-opus-5-5-high` / Claude `opus`)**:
+- **Frontier (`pro` / `gemini-4-neon-high` / `claude-opus-5-6-high` / Claude `opus`)**:
   `architect`, `spec-writer`, `code-critic`, `security-auditor`, high-risk PR reviews, complex
   concurrency/networking/performance debugging.
 - **Fast (`flash` / `gemini-4-hydrogen-medium|high` / Claude `sonnet`/`haiku`)**: `rust-dev`
