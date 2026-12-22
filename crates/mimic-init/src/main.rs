@@ -1,13 +1,21 @@
 //! `mimic-init`: installs transparent redirection rules for a pod (`iptables-restore`,
-//! `MIMIC_REDIRECT_TARGET=pod`, spec §4) or for a virtual machine (`nft -f -`,
-//! `MIMIC_REDIRECT_TARGET=host`, spec §7.11), then exits.
+//! `MIMIC_REDIRECT_TARGET=pod`, spec §4), for a virtual machine (`nft -f -`,
+//! `MIMIC_REDIRECT_TARGET=host`, spec §7.11) or for a compose service (`nft -f -`,
+//! `MIMIC_REDIRECT_TARGET=netns`, spec §7.12), then exits. With `MIMIC_REDIRECT_ACTION=hold`, it
+//! drops its capabilities and keeps the network namespace until `SIGTERM`.
 
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::process::{Command, ExitCode, Stdio};
 
-use mimic_core::redirect::{Family, HostRedirectConfig, RedirectConfig, host_rules, rules};
+use mimic_core::redirect::{
+    Family, HostRedirectConfig, RedirectConfig, host_rules, netns_rules, rules,
+};
 use mimic_runtime::config::{ConfigError, Env};
+use nix::sys::signal::{SigSet, Signal};
+use rustix::thread::{
+    CapabilitySet, CapabilitySets, clear_ambient_capability_set, set_capabilities,
+};
 
 const BINARY: &str = "mimic-init";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -20,6 +28,10 @@ enum Mode {
     Pod(RedirectConfig),
     HostInstall(HostRedirectConfig),
     HostRemove,
+    Netns {
+        redirect: RedirectConfig,
+        hold: bool,
+    },
 }
 
 struct Config {
@@ -47,31 +59,27 @@ fn port_var(env: &Env, var: &str, default: u16) -> Result<u16, ConfigError> {
         .map_or(Ok(default), |value| parse_port(var, value))
 }
 
-fn parse_target_action(env: &Env) -> Result<(bool, bool), ConfigError> {
-    let is_host = match env.optional("MIMIC_REDIRECT_TARGET") {
-        None | Some("pod") => false,
-        Some("host") => true,
-        Some(_) => {
-            return Err(rejected("MIMIC_REDIRECT_TARGET", "expected pod or host"));
-        }
-    };
-    let is_remove = match env.optional("MIMIC_REDIRECT_ACTION") {
-        None | Some("install") => false,
-        Some("remove") => true,
-        Some(_) => {
-            return Err(rejected(
-                "MIMIC_REDIRECT_ACTION",
-                "expected install or remove",
-            ));
-        }
-    };
-    if is_remove && !is_host {
+/// The target and the action, as an allowed pair.
+fn parse_target_action(env: &Env) -> Result<(&str, &str), ConfigError> {
+    let target = env.optional("MIMIC_REDIRECT_TARGET").unwrap_or("pod");
+    if !["pod", "host", "netns"].contains(&target) {
         return Err(rejected(
-            "MIMIC_REDIRECT_ACTION",
-            "action not allowed with pod target",
+            "MIMIC_REDIRECT_TARGET",
+            "expected pod, host or netns",
         ));
     }
-    Ok((is_host, is_remove))
+    let action = env.optional("MIMIC_REDIRECT_ACTION").unwrap_or("install");
+    match (target, action) {
+        (_, "install") | ("host", "remove") | ("netns", "hold") => Ok((target, action)),
+        (_, "remove" | "hold") => Err(rejected(
+            "MIMIC_REDIRECT_ACTION",
+            "action not allowed with this target",
+        )),
+        _ => Err(rejected(
+            "MIMIC_REDIRECT_ACTION",
+            "expected install, remove or hold",
+        )),
+    }
 }
 
 fn parse_host_proxy_uid(env: &Env) -> Result<u32, ConfigError> {
@@ -148,14 +156,42 @@ fn parse_inbound_ports(env: &Env) -> Result<BTreeSet<u16>, ConfigError> {
     Ok(ports)
 }
 
+/// The variables of the targets `pod` and `netns`.
+fn parse_redirect(env: &Env) -> Result<RedirectConfig, ConfigError> {
+    let var = "MIMIC_EXCLUDE_INBOUND_PORTS";
+    let mut exclude_inbound_ports = BTreeSet::new();
+    for item in env.optional(var).unwrap_or_default().split(',') {
+        if !item.trim().is_empty() {
+            exclude_inbound_ports.insert(parse_port(var, item)?);
+        }
+    }
+    Ok(RedirectConfig {
+        inbound_port: port_var(env, "MIMIC_INBOUND_PORT", 15006)?,
+        outbound_port: port_var(env, "MIMIC_OUTBOUND_PORT", 15001)?,
+        proxy_uid: env.parse_or("MIMIC_PROXY_UID", 1337)?,
+        exclude_inbound_ports,
+    })
+}
+
+fn parse_netns(env: &Env) -> Result<RedirectConfig, ConfigError> {
+    for var in ["MIMIC_APP_UIDS", "MIMIC_INBOUND_PORTS"] {
+        if env.optional(var).is_some() {
+            return Err(rejected(var, "not allowed with the target netns"));
+        }
+    }
+    let redirect = parse_redirect(env)?;
+    if redirect.proxy_uid == 0 {
+        return Err(rejected("MIMIC_PROXY_UID", "must be positive"));
+    }
+    Ok(redirect)
+}
+
 fn config(env: &Env) -> Result<Config, ConfigError> {
     let log = env.optional("MIMIC_LOG").unwrap_or("info").to_string();
     mimic_runtime::logging::filter(&log).map_err(|e| ConfigError::invalid("MIMIC_LOG", &log, e))?;
-    let (is_host, is_remove) = parse_target_action(env)?;
-    let mode = if is_host {
-        if is_remove {
-            Mode::HostRemove
-        } else {
+    let mode = match parse_target_action(env)? {
+        ("host", "remove") => Mode::HostRemove,
+        ("host", _) => {
             let proxy_uid = parse_host_proxy_uid(env)?;
             let app_uids = parse_app_uids(env, proxy_uid)?;
             let inbound_ports = parse_inbound_ports(env)?;
@@ -166,20 +202,11 @@ fn config(env: &Env) -> Result<Config, ConfigError> {
                 app_uids,
             })
         }
-    } else {
-        let var = "MIMIC_EXCLUDE_INBOUND_PORTS";
-        let mut exclude_inbound_ports = BTreeSet::new();
-        for item in env.optional(var).unwrap_or_default().split(',') {
-            if !item.trim().is_empty() {
-                exclude_inbound_ports.insert(parse_port(var, item)?);
-            }
-        }
-        Mode::Pod(RedirectConfig {
-            inbound_port: port_var(env, "MIMIC_INBOUND_PORT", 15006)?,
-            outbound_port: port_var(env, "MIMIC_OUTBOUND_PORT", 15001)?,
-            proxy_uid: env.parse_or("MIMIC_PROXY_UID", 1337)?,
-            exclude_inbound_ports,
-        })
+        ("netns", action) => Mode::Netns {
+            redirect: parse_netns(env)?,
+            hold: action == "hold",
+        },
+        _ => Mode::Pod(parse_redirect(env)?),
     };
     Ok(Config { log, mode })
 }
@@ -259,6 +286,64 @@ fn run_nft_remove() -> Result<(), String> {
     Err(format!("nft failed: {}", output.status))
 }
 
+/// Empties the capability sets of the calling thread, except the bounding set (spec §7.12).
+fn drop_capabilities() -> Result<(), String> {
+    let none = CapabilitySet::empty();
+    clear_ambient_capability_set()
+        .and_then(|()| {
+            set_capabilities(
+                None,
+                CapabilitySets {
+                    effective: none,
+                    permitted: none,
+                    inheritable: none,
+                },
+            )
+        })
+        .map_err(|e| format!("cannot drop the capabilities: {e}"))
+}
+
+/// The steps of the target `netns` that must run while the process has one thread. `capset` and
+/// the signal mask act on the calling thread only; the thread of the logger inherits both.
+fn prepare_netns(redirect: &RedirectConfig, hold: Option<&SigSet>) -> Result<(), String> {
+    if let Some(sigterm) = hold {
+        // First: with no handler, PID 1 ignores a SIGTERM that comes during `nft`. A blocked one
+        // stays pending until `wait`.
+        sigterm
+            .thread_block()
+            .map_err(|e| format!("cannot block SIGTERM: {e}"))?;
+    }
+    run_nft_install(&netns_rules(redirect))?;
+    if hold.is_some() {
+        drop_capabilities()?;
+    }
+    Ok(())
+}
+
+/// Installs the rules of a compose service; with `hold`, then waits for `SIGTERM`.
+fn netns(log: &str, redirect: &RedirectConfig, hold: bool) -> ExitCode {
+    let sigterm = hold.then(|| SigSet::from(Signal::SIGTERM));
+    let prepared = prepare_netns(redirect, sigterm.as_ref());
+    let _log = mimic_runtime::logging::init(log);
+    if let Err(e) = prepared {
+        tracing::error!(target: "netns", error = %e, "redirection failed");
+        return ExitCode::FAILURE;
+    }
+    tracing::info!(
+        target: "netns",
+        exclude_inbound_ports = join(&redirect.exclude_inbound_ports),
+        "redirection installed"
+    );
+    if let Some(sigterm) = sigterm {
+        tracing::info!(target: "netns", "holding");
+        if let Err(e) = sigterm.wait() {
+            tracing::error!(target: "netns", error = %e, "cannot wait for SIGTERM");
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn join<T: ToString>(items: impl IntoIterator<Item = T>) -> String {
     let items: Vec<String> = items.into_iter().map(|i| i.to_string()).collect();
     items.join(",")
@@ -272,10 +357,10 @@ fn main() -> ExitCode {
         Ok(config) => config,
         Err(e) => return mimic_runtime::config_failure(BINARY, &e),
     };
-    let _log = mimic_runtime::logging::init(&config.log);
-
     match config.mode {
+        Mode::Netns { redirect, hold } => netns(&config.log, &redirect, hold),
         Mode::HostInstall(host) => {
+            let _log = mimic_runtime::logging::init(&config.log);
             if let Err(e) = run_nft_install(&host_rules(&host)) {
                 tracing::error!(target: "host", error = %e, "redirection failed");
                 return ExitCode::FAILURE;
@@ -289,6 +374,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Mode::HostRemove => {
+            let _log = mimic_runtime::logging::init(&config.log);
             if let Err(e) = run_nft_remove() {
                 tracing::error!(target: "host", error = %e, "redirection failed");
                 return ExitCode::FAILURE;
@@ -297,6 +383,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Mode::Pod(redirect) => {
+            let _log = mimic_runtime::logging::init(&config.log);
             let mut families = vec![Family::V4];
             if has_ipv6(&std::fs::read_to_string(IF_INET6).unwrap_or_default()) {
                 families.push(Family::V6);

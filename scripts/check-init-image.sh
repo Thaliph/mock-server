@@ -87,7 +87,7 @@ trap 'docker rm -f "${cids[@]}" "$holder" "$name-servers" "$name-plain" >/dev/nu
 docker network create "$name" >/dev/null
 # The options of the holder in the override file (spec §7.12).
 opts=(--user 0:0 --cap-drop ALL --security-opt no-new-privileges --read-only
-  -e MIMIC_REDIRECT_TARGET=netns -e MIMIC_EXCLUDE_INBOUND_PORTS=9090,8081)
+  -e MIMIC_REDIRECT_TARGET=netns -e "MIMIC_EXCLUDE_INBOUND_PORTS=9090,8081")
 holder_opts=("${opts[@]}" --cap-add NET_ADMIN)
 
 wait_holding() { # <number of starts>
