@@ -115,6 +115,10 @@ oifname "lo" return
 tcp dport 53 return
 ip daddr 169.254.0.0/16 return
 ip6 daddr fe80::/10 return
+ip daddr 100.100.100.200 return
+ip6 daddr fd00:ec2::254 return
+ip6 daddr fd20:ce::254 return
+ip6 daddr fd00:c1::a9fe:a9fe return
 meta l4proto tcp redirect to :15001
 }
 chain filter {
