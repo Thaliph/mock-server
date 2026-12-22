@@ -301,6 +301,26 @@ paths, annotation keys and identifiers that the API server validated and bounded
 object names, kinds, protocols, ports and counts. An error in a log line is the status reason and code of the API
 server, never an object body.
 
+## Virtual machines
+
+With `vm.enabled` (off by default), a workload outside Kubernetes can use mimic ([Virtual machines](VM)).
+
+- **VM listener (8445):** HTTPS, **reachable from outside the cluster**, from `vm.sourceRanges` only. It serves
+  three routes: the intermediate certificate, the report push and the egress pull. It has its own connection cap,
+  rate limit and `TokenReview` limits.
+- **VM credential:** a service account token of audience `mimic.platform.io` that is bound to one Secret. If you delete
+  the Secret, the token is revoked. The `MimicWorkload` must name the service account in `spec.vm`.
+- **Short intermediates:** 1 hour. Thus a revoked credential keeps a CA for at most 1 hour.
+- **On the VM:** `mimic-init` runs as root with `CAP_NET_ADMIN` only, and writes one `nft` table. The sidecar runs
+  as the user `mimic` with no capability.
+
+Limits:
+
+- A thief of the VM credential can push reports for the workload, and can impersonate HTTPS hosts to its instances
+  and to the pods of a Deployment of the same name, until the revocation.
+- Root on the VM owns the workload. Each local process can read the redacted data on loopback.
+- A `NodePort` VM listener relies on the NetworkPolicy. The network plugin must apply it.
+
 ## Network
 
 - **Webhook (8443):** open to any source by default, because the API server's address depends on the
