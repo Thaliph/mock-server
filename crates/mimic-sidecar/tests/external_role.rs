@@ -506,6 +506,16 @@ fn dcp_11_wrong_ca_source_exits_2_before_a_listener_binds() {
     )
     .unwrap();
     let absent = dir.path().join("absent.pem");
+    // A FIFO with no writer blocks an `open`.
+    let fifo = dir.path().join("fifo.pem");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success(), "mkfifo");
+    // A good certificate, so that only the size refuses it.
+    let large = dir.path().join("large.pem");
+    fs::write(&large, cert.ca_pem.clone() + &"\n".repeat(1 << 20)).unwrap();
     let (url, auth, trust) = (
         "https://127.0.0.1:18445",
         auth_file.to_str().unwrap(),
@@ -530,6 +540,11 @@ fn dcp_11_wrong_ca_source_exits_2_before_a_listener_binds() {
         (
             "key file",
             file_env(url, key.to_str().unwrap(), auth, trust),
+        ),
+        ("fifo", file_env(url, fifo.to_str().unwrap(), auth, trust)),
+        (
+            "too large",
+            file_env(url, large.to_str().unwrap(), auth, trust),
         ),
     ];
     for (case, env) in cases {
