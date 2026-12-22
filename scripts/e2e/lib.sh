@@ -1,4 +1,4 @@
-# Helpers shared by scripts/e2e.sh, scripts/e2e-load.sh, scripts/e2e-autoscaling.sh and scripts/e2e-gateway.sh, sourced from the repository root.
+# Helpers shared by scripts/e2e.sh, scripts/e2e-load.sh, scripts/e2e-autoscaling.sh, scripts/e2e-gateway.sh and scripts/e2e-vm.sh, sourced from the repository root.
 # The cluster and image helpers read CLUSTER, NODE_IMAGE, SKIP_BUILD, IMAGE and INIT_IMAGE and set BUILT; the caller defines log().
 # shellcheck shell=bash disable=SC2329,SC2034 # the helpers are called by the scripts that source this file
 

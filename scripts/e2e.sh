@@ -48,7 +48,7 @@ while (( $# > 0 )); do
 done
 
 SUITES=(core discovery mesh-ha)
-SUITE_CORE=(sec_chart_crd sec_inj_proxy sec_ha_failopen sec_tls sec_monitoring_reinstall sec_mwc_03 sec_mtc_09)
+SUITE_CORE=(sec_chart_crd sec_inj_proxy sec_ha_failopen sec_tls sec_monitoring_reinstall sec_mwc_03 sec_mtc_09 sec_vm_18)
 SUITE_DISCOVERY=(sec_discovery_ctl sec_ui_egress sec_grpc sec_mock_load)
 SUITE_MESH_HA=(sec_mesh_lb sec_retries sec_gateway_routes sec_resilience sec_failure_modes sec_prod_valkey_ha)
 
@@ -207,6 +207,9 @@ cleanup() {
   fi
   if [[ -n ${MWC_03_CLEANUP:-} ]]; then
     kubectl delete namespace mwc-03 --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  fi
+  if [[ -n ${VM_18_CLEANUP:-} ]]; then
+    kubectl delete namespace vm-18 --ignore-not-found --wait=false >/dev/null 2>&1 || true
   fi
   if [[ -n ${MTC_09_CLEANUP:-} ]]; then
     kubectl delete namespace mtc-09 --ignore-not-found --wait=false >/dev/null 2>&1 || true
@@ -4830,6 +4833,47 @@ mwc03_status=$(kubectl -n mwc-03 get mimicworkload app -o jsonpath='{.status}')
 kubectl delete namespace mwc-03 --wait=false >/dev/null
 MWC_03_CLEANUP=
 echo "mwc_03: ModeApplied PodsWithoutSidecar -> PodsFollowing, steady resourceVersion, deployments/status RBAC, no canary leak"
+}
+
+# VM-18 (#586, spec §12.50): the claims of a real token, on which the VM listener decides (§7.11 step 4). Each token and
+# payload stays in a pipe: none is written or printed.
+sec_vm_18() {
+log "vm_18: only a Secret-bound token has kubernetes.io.secret.name; a pod-bound and an unbound token have no secret"
+VM_18_CLEANUP=1
+ns_fresh vm-18
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: vm-app, namespace: vm-18}
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: vm-1-token, namespace: vm-18}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: p, namespace: vm-18}
+spec:
+  serviceAccountName: vm-app
+  terminationGracePeriodSeconds: 1
+  containers: [{name: p, image: "$PY", command: [sleep, "3600"]}]
+YAML
+# vm_18_claims <jq boolean> [kubectl create token args]: the boolean holds on the payload of a new token.
+vm_18_claims() {
+  local filter=$1
+  shift
+  kubectl -n vm-18 create token vm-app --audience mimic.platform.io "$@" \
+    | cut -d. -f2 | tr '_-' '/+' | awk '{ while (length($0) % 4) $0 = $0 "="; print }' | base64 -d \
+    | jq -e "$filter" >/dev/null 2>&1
+}
+vm_18_claims '."kubernetes.io".secret.name == "vm-1-token" and (has("kubernetes.io.secret.name") | not)' \
+  --bound-object-kind Secret --bound-object-name vm-1-token \
+  || fail "vm_18: the Secret-bound token has not kubernetes.io.secret.name vm-1-token as a nested claim"
+vm_18_claims '."kubernetes.io" | .pod.name == "p" and (has("secret") | not)' --bound-object-kind Pod --bound-object-name p \
+  || fail "vm_18: the pod-bound token has a secret claim, or no pod claim"
+vm_18_claims '."kubernetes.io" | .serviceaccount.name == "vm-app" and (has("secret") | not)' \
+  || fail "vm_18: the unbound token has a secret claim, or no service account claim"
+kubectl delete namespace vm-18 --wait=false >/dev/null
 }
 
 sec_mtc_09() {
