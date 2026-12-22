@@ -7,6 +7,7 @@ name: ci
 #               commit, and an empty diff set every gate.
 #   lint ──▶ test                (in parallel:)
 #   lint ──▶ image ──▶ e2e        e2e waits for the image and the chart stage, not for the tests
+#   lint ──▶ vm-archive           the release archive of a VM, amd64 and arm64, unsigned (VM-15)
 #   chart ─────────────────────▲   (e2e-load and e2e-autoscaling run with e2e)
 #   lint ──▶ codeql-rust
 #   hooks, docs, security (cargo deny, zizmor); supply chain (cooldown, vendored-ui, dependency-review, gitleaks, trivy-config, codeql-actions)
@@ -507,6 +508,38 @@ jobs:
           path: image.tar
           retention-days: 1
 
+  vm-archive:
+    # VM-15 (#586): the release archive of a virtual machine, for both architectures on native runners:
+    # the static musl binaries and the units, checked by scripts/check-external-archive.sh. It is built
+    # here and never signed: only the publish job of release.yml signs it.
+    needs: [changes, lint]
+    if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_image == 'true' }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Tests of the archive check
+        run: scripts/test_check_external_archive.sh
+      - name: Build and check the archive
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          scripts/build-external-archive.sh "$ARCH" dist
+          scripts/check-external-archive.sh dist/mimic-external-*-linux-"$ARCH".tar.gz
+
   e2e:
     name: e2e (${{ matrix.suite }}, ${{ matrix.k8s.name }})
     # Runs with the image artifact and the chart stage it deploys; both must have succeeded.
@@ -834,7 +867,7 @@ jobs:
 
   ci-ok:
     if: always()
-    needs: [changes, lint, test, hooks, docs, chart, security, cooldown, vendored-ui, dependency-review, gitleaks, trivy-config, codeql-rust, codeql-actions, image, e2e, e2e-load, e2e-autoscaling, e2e-journey, e2e-gateway, e2e-vm, fuzz, fuzz-discovery]
+    needs: [changes, lint, test, hooks, docs, chart, security, cooldown, vendored-ui, dependency-review, gitleaks, trivy-config, codeql-rust, codeql-actions, image, vm-archive, e2e, e2e-load, e2e-autoscaling, e2e-journey, e2e-gateway, e2e-vm, fuzz, fuzz-discovery]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions:
@@ -855,6 +888,7 @@ jobs:
       CODEQL_RUST: ${{ needs.codeql-rust.result }}
       CODEQL_ACTIONS: ${{ needs.codeql-actions.result }}
       IMAGE: ${{ needs.image.result }}
+      VM_ARCHIVE: ${{ needs.vm-archive.result }}
       E2E: ${{ needs.e2e.result }}
       E2E_LOAD: ${{ needs.e2e-load.result }}
       E2E_AUTOSCALING: ${{ needs.e2e-autoscaling.result }}
@@ -914,6 +948,7 @@ jobs:
           check codeql-rust "$CODEQL_RUST" "$GATE_CODEQL_RUST"
           check codeql-actions "$CODEQL_ACTIONS" "$GATE_CODEQL_ACTIONS"
           check image "$IMAGE" "$GATE_IMAGE"
+          check vm-archive "$VM_ARCHIVE" "$GATE_IMAGE"
           check e2e "$E2E" "$GATE_E2E"
           check e2e-load "$E2E_LOAD" "$GATE_E2E_LOAD"
           check e2e-autoscaling "$E2E_AUTOSCALING" "$GATE_E2E_AUTOSCALING"

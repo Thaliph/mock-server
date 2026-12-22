@@ -282,6 +282,20 @@ class Fnd10Classification(unittest.TestCase):
         # "docs-extra/x.md" is a Markdown file, hence docs.
         self.assertFalse(run(["docs-extra/x.md"])["full"])
 
+    def test_vm_15_archive_inputs_run_the_image_gate(self):
+        # The vm-archive job runs on the image gate: its scripts, the units and the Dockerfile.
+        for path in (
+            "scripts/build-external-archive.sh",
+            "scripts/check-external-archive.sh",
+            "scripts/test_check_external_archive.sh",
+            "deploy/vm/mimic-sidecar.service",
+            "Dockerfile",
+        ):
+            with self.subTest(path=path):
+                r = run([path])
+                self.assertFalse(r["full"])
+                self.assertTrue(r["gate_image"])
+
     def test_fnd_10_e2e_scripts_run_the_image_and_e2e_jobs(self):
         for path in ("scripts/e2e/apps/provider.py", "scripts/test_e2e_suites.py", "scripts/e2e-gateway.sh", "scripts/e2e-vm.sh"):
             with self.subTest(path=path):
