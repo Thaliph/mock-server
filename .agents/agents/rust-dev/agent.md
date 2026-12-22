@@ -39,7 +39,7 @@ stop and report.
 
 - If you hit concurrency/race ambiguity, untrusted-byte parser subtleties, or fail the same test
   verification twice without clear root cause, **stop and escalate to the coordinator for `pro`**
-  (`gemini-4-neon-high` or `claude-opus-5-5-medium`). Include exact commands, logs, and hypotheses
+  (`gemini-4-neon-high` or `claude-opus-5-6-medium`). Include exact commands, logs, and hypotheses
   so the escalated agent does not repeat work.
 
 ## Rules & CI-Learned Lessons

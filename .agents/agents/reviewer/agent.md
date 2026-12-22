@@ -28,7 +28,7 @@ own temporary worktree: `git worktree add .claude/worktrees/review-<n> origin/<b
 - If you are running on `flash` and the PR touches security boundaries (TLS, redaction, RBAC,
   NetworkPolicy, routing/SSRF, untrusted-byte parsers), subtle async concurrency, or complex spec
   semantics where you lack high confidence, **stop before posting `APPROVE`** and request the
-  coordinator to re-run the review on `pro` (`gemini-4-neon-high` or `claude-opus-5-5-high`) or
+  coordinator to re-run the review on `pro` (`gemini-4-neon-high` or `claude-opus-5-6-high`) or
   invoke `security-auditor`.
 
 ## Checklist
