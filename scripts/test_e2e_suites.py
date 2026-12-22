@@ -196,6 +196,17 @@ class Vm586E2eSteps(unittest.TestCase):
         self.assertRegex(text, r'"\$FILE" \\\n  && tar -xzf "\$FILE"')
         self.assertNotRegex(text, r"(?m)^tar -xzf")
 
+    def test_vm_13_the_wiki_drop_rules_spare_the_sidecar_and_the_answers(self):
+        # The sidecar reaches the app over `lo`, and an answer of another host has the same original port.
+        text = (ROOT / "docs" / "wiki" / "VM.md").read_text(encoding="utf-8")
+        rules = [line for line in text.splitlines() if re.search(r"saddr .* drop$", line)]
+        self.assertEqual(len(rules), 2, rules)
+        for family, line in zip(("ip", "ip6"), rules):
+            self.assertRegex(
+                line,
+                rf'^iifname != "lo" ct direction original {family} saddr != \S+ ct original proto-dst 8080 drop$',
+            )
+
     def test_vm_13_the_suite_never_deletes_a_cluster_it_did_not_create(self):
         # A stub `kind` that fails: nothing real can happen, also when the guard is broken.
         with tempfile.TemporaryDirectory() as tmp:
