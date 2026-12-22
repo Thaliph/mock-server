@@ -5,7 +5,8 @@ A `docker run --privileged <image with /sbin/init>` took tty1 and ended the main
 session. Reads the command from stdin; exit 2 and one line on stderr when blocked.
 
 Known limits, not solved here: an image whose default CMD is an init, commands inside a script
-file, a runtime or path held in a variable, and options hidden in a compose file.
+file, a runtime or path held in a variable, options hidden in a compose file, `ssh host cmd`, and
+heredoc detection after a shift by a variable (`$((1<<n))`).
 """
 
 import posixpath
@@ -19,22 +20,26 @@ LONG_FLAGS = set(
     "--detach --rm --interactive --tty --init --privileged --read-only --publish-all --no-healthcheck "
     "--oom-kill-disable --sig-proxy --quiet --replace --disable-content-trust --help --no-hosts --rmi "
     "--read-only-tmpfs --env-host --passwd --rootfs --no-deps --build --service-ports --use-aliases "
-    "--remove-orphans --no-TTY --quiet-pull --latest".split()
+    "--remove-orphans --no-TTY --quiet-pull --latest --unsetenv-all --quiet-build".split()
 )
-SHORT_FLAGS = set("ditPqTl")
+SHORT_FLAGS = set("ditPqT")  # plus -l (--latest) for exec; for run it is --label
 # Words that run the command after them: name -> options of theirs that take a value.
 WRAPPERS = {
     "sudo": {"-u", "-g", "-h", "-p", "-C", "-D"}, "doas": {"-u", "-C"}, "nice": {"-n"},
     "timeout": {"-k", "-s", "--kill-after", "--signal"}, "env": {"-u", "-C"},
-    "xargs": {"-n", "-I", "-P", "-d"}, "stdbuf": set(), "nohup": set(), "setsid": set(),
+    "xargs": {"-n", "-I", "-P", "-d", "-L"}, "taskset": {"-c", "--cpu-list"},
+    "ionice": {"-c", "-n", "-p"}, "flock": {"-w", "--timeout", "-E"},
+    "systemd-run": {"-u", "--unit", "-p", "--property", "-E", "--setenv", "--description", "--slice"},
+    "stdbuf": set(), "nohup": set(), "setsid": set(),
     "command": set(), "exec": set(), "time": set(), "then": set(), "do": set(), "else": set(),
     "if": set(), "elif": set(), "while": set(), "until": set(), "!": set(), "{": set(),
 }
 SHELLS = {"bash", "sh", "zsh", "dash"}
-STATE_VERBS = set(
-    "start stop restart try-restart reload-or-restart try-reload-or-restart isolate reboot "
-    "soft-reboot poweroff halt kexec suspend hibernate hybrid-sleep rescue emergency exit kill "
-    "mask".split()
+# systemctl verbs that only read; every other verb changes host state.
+READ_VERBS = set(
+    "status show cat help is-active is-enabled is-failed is-system-running get-default "
+    "show-environment list-units list-unit-files list-timers list-sockets list-dependencies "
+    "list-jobs".split()
 )
 
 
@@ -89,13 +94,21 @@ def parse(text, i=0, closer=None):
                     word += text[i + 1 : i + 2]
                     i += 2
                 elif text.startswith("$(", i):
+                    word += "$"  # keeps "$(pwd)/dev" from reading as /dev
                     i = substitution(i + 2, ")")
                 elif text[i] == "`" and closer != "`":
+                    word += "$"
                     i = substitution(i + 1, "`")
                 else:
                     word += text[i]
                     i += 1
             i += 1
+        elif text.startswith(("$(", "<(", ">("), i):
+            word = (word or "") + "$"  # the substitution stays one word of this command
+            i = substitution(i + 2, ")")
+        elif c == "`" and closer != "`":
+            word = (word or "") + "$"
+            i = substitution(i + 1, "`")
         elif c == "#" and word is None:
             end = text.find("\n", i)
             i = len(text) if end < 0 else end
@@ -104,13 +117,15 @@ def parse(text, i=0, closer=None):
             i += 3
         elif text.startswith("<<", i):
             end_word()
-            m = re.compile(r"<<-?[ \t]*\\?[\"']?([\w.-]+)[\"']?").match(text, i)
+            m = re.compile(r"<<-?[ \t]*\\?[\"']?([A-Za-z_][\w.-]*)[\"']?").match(text, i)
             if m:
                 # A heredoc fed to a shell runs; any other is data.
-                runs = any(posixpath.basename(w) in SHELLS for w in words)
+                runs = is_shell(words)
                 heredocs.append((m.group(1), runs))
             i = m.end() if m else i + 2
         elif c == "\n":
+            end_word()
+            piped = is_shell(words)  # cat <<EOF | bash
             end_command()
             i += 1
             for delimiter, runs in heredocs:
@@ -122,10 +137,10 @@ def parse(text, i=0, closer=None):
                     if line.strip() == delimiter:
                         break
                     body.append(line)
-                if runs:
+                if runs or piped:
                     commands.extend(parse("\n".join(body))[0])
             heredocs = []
-        elif c in ";&|()`":
+        elif c in ";&|()":
             depth += {"(": 1, ")": -1}.get(c, 0)
             end_command()
             i += 1
@@ -139,6 +154,11 @@ def parse(text, i=0, closer=None):
     return commands, i
 
 
+def is_shell(words):
+    words = unwrap(words)
+    return bool(words) and posixpath.basename(words[0]) in SHELLS
+
+
 def unwrap(words):
     """Drop leading assignments and wrappers such as sudo, timeout or nohup."""
     i = 0
@@ -148,9 +168,12 @@ def unwrap(words):
             i += 1
         elif name in WRAPPERS:
             i += 1
-            while i < len(words) and words[i].startswith("-"):
+            options = []
+            while i < len(words) and words[i].startswith("-") and words[i] != "-c" * (name == "flock"):
+                options.append(words[i])
                 i += 2 if words[i] in WRAPPERS[name] else 1
-            if name == "timeout":
+            # timeout DURATION, flock FILE, taskset MASK (unless -c gave the CPUs).
+            if name in ("timeout", "flock") or (name == "taskset" and "-c" not in options):
                 i += 1
         else:
             break
@@ -179,7 +202,11 @@ def check_mount(source):
 
 def check_option(name, value):
     if name == "--privileged" and value not in ("false", "0"):
-        raise Blocked("--privileged container; add single capabilities with --cap-add instead")
+        raise Blocked("--privileged container; add one named capability with --cap-add=NAME instead")
+    if name == "--cap-add" and value.upper() == "ALL":
+        raise Blocked("--cap-add=ALL; add one named capability with --cap-add=NAME instead")
+    if name == "--security-opt" and value.endswith("unconfined"):
+        raise Blocked(f"--security-opt {value} removes confinement; keep the default profile")
     if name in NAMESPACES and value == "host":
         raise Blocked(f"{name}=host shares a host namespace; use the default, or -p 127.0.0.1:PORT:PORT")
     if name == "--device":
@@ -197,7 +224,9 @@ def check_option(name, value):
 
 def check_container(engine, args):
     args = skip_options(args, {"-H", "--host", "-c", "--context", "--config", "-l", "--log-level",
-                               "--connection", "--url", "--root", "--runroot"})
+                               "--connection", "--url", "--root", "--runroot", "--cgroup-manager",
+                               "--storage-driver", "--storage-opt", "--events-backend", "--tmpdir",
+                               "--runtime", "--identity"})
     compose = engine.endswith("-compose")
     if args[:1] == ["container"]:
         args = args[1:]
@@ -205,7 +234,8 @@ def check_container(engine, args):
         compose, args = True, args[1:]
     if compose:
         args = skip_options(args, {"-f", "--file", "-p", "--project-name", "--profile",
-                                   "--env-file", "--project-directory", "--ansi", "--progress"})
+                                   "--env-file", "--project-directory", "--ansi", "--progress",
+                                   "--parallel"})
     if not args or args[0] not in ("run", "create", "exec"):
         return
     sub, args = args[0], args[1:]
@@ -223,7 +253,7 @@ def check_container(engine, args):
             # A cluster such as -itv/a:/b: flags, then at most one option with its value.
             name, value = "", ""
             for n, letter in enumerate(arg[1:], 1):
-                if letter not in SHORT_FLAGS:
+                if letter not in SHORT_FLAGS and not (letter == "l" and sub == "exec"):
                     name, value = "-" + letter, arg[n + 1 :].removeprefix("=")
                     if not value:
                         value = args[i] if i < len(args) else ""
@@ -247,7 +277,15 @@ def check(words, depth=0):
     if not words or depth > 3:
         return
     name, args = posixpath.basename(words[0]), words[1:]
-    if name in SHELLS:
+    if words[0] == "-c":  # flock FILE -c 'command'
+        run(" ".join(args), depth + 1)
+    elif name == "find":
+        for n, arg in enumerate(args):
+            if arg in ("-exec", "-execdir"):
+                check(args[n + 1 :], depth + 1)
+    elif name in ("init", "telinit") and args[:1] in (["0"], ["6"]):
+        raise Blocked(f"{name} {args[0]} stops the maintainer's machine; ask the maintainer to run it")
+    elif name in SHELLS:
         for n, arg in enumerate(args):
             if re.fullmatch(r"-[a-z]*c[a-z]*", arg) and n + 1 < len(args):
                 run(args[n + 1], depth + 1)
@@ -263,7 +301,7 @@ def check(words, depth=0):
             return
         verb = skip_options(args, {"-t", "--type", "-p", "--property", "-H", "--host", "-M",
                                    "--machine", "-n", "--lines", "-o", "--output", "-s", "--signal"})
-        if "--now" in args or (verb and verb[0] in STATE_VERBS):
+        if "--now" in args or (verb and verb[0] not in READ_VERBS):
             raise Blocked("systemctl changes host state; use status/show/cat, --root=DIR, or "
                           "`podman exec <container> systemctl`")
 
