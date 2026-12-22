@@ -95,4 +95,4 @@ recurring CI failures.
 
 - **Routine Rust steps / unit tests**: Antigravity `flash` (`gemini-4-hydrogen-high`) / Claude `sonnet` (`high`).
 - **Concurrent data-plane, HTTP/2/gRPC framing, TLS, or untrusted-byte parsers**: escalate to
-  Antigravity `pro` (`gemini-4-neon-high` or `claude-opus-5-5-medium`) / Claude `opus` (`high`).
+  Antigravity `pro` (`gemini-4-neon-high` or `claude-opus-5-6-medium`) / Claude `opus` (`high`).
