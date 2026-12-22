@@ -89,8 +89,8 @@ release workflow. The architect names the risk in the issue.
 
 End each commit message with a `Co-Authored-By` trailer that names the actual model you run on, for
 example:
-- `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>`
-- `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`
+- `Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>`
+- `Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>`
 - `Co-Authored-By: Gemini 4 Neon <noreply@google.com>`
 - `Co-Authored-By: Gemini 4 Hydrogen <noreply@google.com>`
 

@@ -31,4 +31,4 @@ Follow the full cross-provider matrix in [`docs/agents/model-allocation.md`](doc
 - Before pausing or when approaching a Claude usage limit, write or update the task's handover file under `docs/agents/handovers/` using the `session-handover` skill so a Gemini/Antigravity (or next Claude) session can resume immediately without conversation history.
 - Before starting work on an existing branch/issue, check `docs/agents/handovers/` and recent GitHub issue comments first.
 - After every substantial task, run a retrospective (`retrospective` skill) and log raw observations in `docs/agents/observations/`.
-- End commits with the `Co-Authored-By` trailer of the actual Claude model used (for example `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>`).
+- End commits with the `Co-Authored-By` trailer of the actual Claude model used (for example `Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>`).

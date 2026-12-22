@@ -55,7 +55,7 @@ Both providers may work simultaneously on **separate issues/branches**:
      maintainer explicitly allows it; never touch `mimic-e2e`).
 3. **Cross-provider review advantage**:
    - A PR authored by Claude can be critiqued/reviewed/audited by Antigravity (Gemini 4 Neon), and
-     a PR authored by Gemini can be reviewed/audited by Claude Code (Claude Opus 5.5), catching
+     a PR authored by Gemini can be reviewed/audited by Claude Code (Claude Opus 5.6), catching
      single-model blind spots while sharing the exact same `<!-- mimic-critique -->` and
      `<!-- mimic-review: APPROVE|REQUEST_CHANGES -->` markers that `ship.sh` expects.
 
