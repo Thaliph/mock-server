@@ -62,6 +62,7 @@ SRE, without any change to application code:
 | `mimic-controller` | Deployment in `mimic-system` | Mutating webhook (injection), `MimicWorkload` reconciler, sidecar API (§7.2), UI. Stateless: all state is in Valkey, except the TLS seed kept in a Secret (§5). |
 | `mimic-gateway` | Deployment per `Gateway` of class `mimic`, in the Gateway's namespace (M6, #456, only with `gateway.enabled`) | `mimic-sidecar` in the gateway role: listens on the Gateway's listeners for north-south traffic (§7.10). UID 65532, no capability, no Kubernetes API token in #456. From #457 it routes the attached HTTPRoutes (§7.10) and has one projected token, which only the sidecar API accepts. |
 | `mimic-sidecar` in the role `external` | systemd service on a virtual machine, outside the cluster (#586, only with `vm.enabled`) | Proxy of one VM workload, as the sidecar of a pod, without the mesh (§7.11). User `mimic`, no capability. `mimic-init` with the target `host` installs its `nft` rules as root with only `CAP_NET_ADMIN`. The sidecar uses a VM credential on the VM listener of the controller. |
+| Local mode with Docker Compose | compose services on a laptop, no Kubernetes (#585) | `mimic-controller` with `MIMIC_PLATFORM=local` reads its workloads from a file, with Valkey as a second service. For each intercepted service, a holder container owns the network namespace, `mimic-init` with the target `netns` installs the `nft` rules, and `mimic-sidecar` in the role `external` proxies the traffic. No mesh (§7.12). |
 | Valkey | StatefulSet in `mimic-system` | Shared store: merged endpoints and egress recordings per deployment. AOF persistence on a PVC. From #635, with `valkey.ha.enabled`, 3 pods: one primary, two replicas and a Sentinel in each pod (§7.3 "High availability"). Injection does not use Valkey (§7.1). |
 
 Crates: `mimic-core` (pure logic: no tokio, no I/O, no clock), `mimic-runtime` (shared process
@@ -784,7 +785,8 @@ client or the destination sees, the connection is **passed through** untouched i
   - Without a valid intermediate (none yet, expired, mismatch) every outbound TLS connection
     is passed through (`no_ca`). The sidecar's readiness does not depend on the controller.
   - No key, seed or token is ever logged, written to disk, sent to Valkey or exposed on an
-    endpoint. The sidecar disables core dumps (`RLIMIT_CORE` 0) and makes itself non-dumpable
+    endpoint. (#585) In local mode only, the controller writes the seed, the key of its server
+    CA and the local token to files of `MIMIC_LOCAL_DIR` (§7.12). The sidecar disables core dumps (`RLIMIT_CORE` 0) and makes itself non-dumpable
     (`PR_SET_DUMPABLE` 0) before it generates a key.
 - **Upstream roots** (what the sidecar verifies destinations against): the system store of the
   mimic image, plus every `image-ca.pem` written by `mimic-trust` for the pod's app images
@@ -5462,6 +5464,241 @@ the VM. These rules are different from the rules of a pod (§4):
 - automatic rotation of the VM credential;
 - capture of containers that run on the VM.
 
+### 7.12 Local mode with Docker Compose (#585)
+
+A developer can run mimic on a laptop with Docker Compose, with no Kubernetes cluster. The
+developer sees the APIs and the external calls of a compose service, and mocks these calls. The
+developer can also use a mock asset that a cluster exported (§7.5). The design is
+`docs/design/docker-compose.md`. Mesh traffic management is v2: local mode has no mesh view, no
+route, no policy and no admission contract.
+
+Terms of this section:
+
+- *Local mode* is the controller with `MIMIC_PLATFORM=local`.
+- An *intercepted service* is a compose service of the developer whose traffic mimic captures.
+- The *holder* of an intercepted service is a container that owns its network namespace. It runs
+  the image `registry.k8s.io/pause`, pinned by digest, and does nothing else. It has the role of
+  the sandbox of a pod.
+- The *workloads file* is the file `MIMIC_WORKLOADS_FILE`. It replaces the `MimicWorkload`
+  objects of a cluster.
+- The *local token* is the bearer token that the sidecars of one compose project send to the
+  controller.
+- The *local listener* is the HTTPS listener on `MIMIC_SIDECAR_API_ADDR` in local mode.
+- The *override file* is the compose file `compose.mimic.yaml`. The developer adds it to the
+  compose file of the project: `docker compose -f compose.yaml -f compose.mimic.yaml up`.
+
+Docker Compose 2.24.4 or later is necessary, because the override file uses the `!reset` tag.
+The laptop of the developer trusts no mimic CA. Interception occurs in the network namespace of
+the intercepted service. The UI is plain HTTP on the loopback address of the laptop.
+
+**Compose layout.** This layout is normative for the example `examples/docker-compose/` and for
+the suite `scripts/e2e-compose.sh`.
+
+- The project gets two services and two networks:
+  - `mimic-controller`: the networks `mimic` and `mimic-store`. Its only published port is
+    `127.0.0.1:8080` of the laptop, to the UI.
+  - `mimic-valkey`: the network `mimic-store` only. It publishes no port.
+  - The network `mimic-store` has `internal: true`. Only these two services join it.
+  - The network `mimic` joins the controller and the holders.
+- For each intercepted service `<svc>`, the override file adds three services:
+  1. `<svc>-mimic-pod`, the holder. It takes the `ports` and the networks of `<svc>`. On each of
+     these networks, it has the alias `<svc>`, so that the other services still find `<svc>` by
+     its name. It also joins the network `mimic`.
+  2. `<svc>-mimic-init`. It runs `mimic-init` with `MIMIC_REDIRECT_TARGET=netns` in the network
+     namespace of the holder (`network_mode: service:<svc>-mimic-pod`). It runs as UID 0 with only
+     `NET_ADMIN`, and exits.
+  3. `<svc>-mimic`. It runs `mimic-sidecar` with `MIMIC_ROLE=external` in the network namespace of
+     the holder, as UID 1337 and GID 65532, with no capability. It starts after `<svc>-mimic-init`
+     completed with code 0 and `mimic-controller` is healthy. Its restart policy is
+     `unless-stopped`.
+- The override file changes `<svc>`:
+  - It joins the network namespace of the holder (`network_mode: service:<svc>-mimic-pod`).
+  - Its `ports` and `networks` are removed with `!reset`.
+  - It starts after `<svc>-mimic` is healthy.
+  - It mounts the volume `<svc>-mimic-trust` read-only at `/mimic`, and gets the variables of
+    §7.1 that point to `/mimic/trust/host/`.
+- Each mimic container has `read_only: true`, `security_opt: [no-new-privileges:true]` and
+  `cap_drop: [ALL]`. Only `<svc>-mimic-init` adds a capability.
+- The holder is the owner of the namespace, so a restart of the sidecar does not change the
+  namespace of `<svc>`. The rules stay, and `<svc>` does not restart.
+- The stack is fail-closed. If a mimic service fails, `<svc>` does not start. To run the project
+  without mimic, start it without the override file.
+
+**Controller in local mode.**
+
+- With `MIMIC_PLATFORM=local`, the controller makes no Kubernetes API client. It has no webhook
+  listener, no in-cluster sidecar API, no VM listener and no watch. It sends no `TokenReview` and
+  writes no status to an API server.
+- In local mode, the controller does not read `MIMIC_NAMESPACE`, `MIMIC_WEBHOOK_SERVICE`,
+  `MIMIC_WEBHOOK_SECRET`, `MIMIC_WEBHOOK_CONFIGURATION`, `MIMIC_INJECT_SIDECAR_IMAGE`,
+  `MIMIC_INJECT_INIT_IMAGE` and `MIMIC_TLS_CA_SECRET`.
+- In local mode, the default of `MIMIC_MESH` is `off`. Each of these exits `2` before a listener
+  binds, with a message that names the variable:
+  - `MIMIC_MESH=on`;
+  - `MIMIC_LOAD_MAX_RUNS` more than 0;
+  - `MIMIC_GATEWAY_NAMESPACES` not empty;
+  - `MIMIC_VM_API_ADDR` set.
+- Each workload of local mode is in the namespace `local`. The store keys, the read API and the
+  UI use `local/<deployment>`.
+- The controller is ready when it read the workloads file and loaded its local state. Its
+  readiness does not depend on Valkey (HA-02).
+
+**Workloads file.**
+
+- The file is a JSON object. Its key `items` is an array of 0 to 256 `MimicWorkload` objects.
+  The controller ignores the other keys of the object. Thus the output of
+  `kubectl get mimicworkloads -o json` is a valid file.
+- The file must not be larger than 1 MiB. The controller reads at most 1 MiB and one byte of it.
+- Each item must have:
+  - `apiVersion` `mimic.platform.io/v1alpha1` and `kind` `MimicWorkload`;
+  - `metadata.name`: a DNS-1123 subdomain of at most 253 characters, unique in the file;
+  - `spec`: valid for the schema of the `MimicWorkload` CRD of the chart (§7). The controller
+    checks the types, the enumerations, the patterns and the ranges of the schema. A key that
+    the schema does not have is not valid;
+  - no `spec.vm`.
+- The controller ignores `metadata.namespace`, the other keys of `metadata`, and `status`.
+- An item acts as the object of the same `spec` in a cluster. The rules of §7, §8 and §7.7 for
+  the mode, the mock and the discovery do not change.
+- The controller gives each item a `metadata.generation`. It is 1 at the first read, and it
+  increases by 1 when the `spec` of the item changes.
+- At start, if the file is absent, cannot be read or is not valid, the controller exits `2`. The
+  message names `MIMIC_WORKLOADS_FILE`, the index of the item and the field. It holds no value of
+  the file.
+- **Reload.** The controller reads the file again each 2 s. If the bytes changed:
+  - If the file is valid, the controller replaces its set of workloads. It writes INFO
+    `workloads file loaded` with `items` and `sha256`, the SHA-256 of the file in hex.
+  - If the file is not valid, cannot be read or is absent, the controller keeps its last valid
+    set. It writes one WARN `workloads file refused` with `reason` and `item` for each new
+    content. `reason` is `invalid`, `too_large` or `unreadable`. `item` is the index of the
+    first item that is not valid, or absent.
+
+**Local state.** `MIMIC_LOCAL_DIR` holds two directories. Only the controller mounts `state`.
+The controller and the sidecars mount `shared`.
+
+- At start, the controller makes each file below that does not exist. It writes a temporary file,
+  then renames it. It never replaces a file that exists.
+
+  | File | Content | Mode |
+  |---|---|---|
+  | `state/seed` | The seed of §5: `{"seed": "<base64 of 32 random bytes>", "created": <seconds since the Unix epoch>}`. | `0600` |
+  | `state/server-ca.pem` | The certificate and the key of the server CA: ECDSA P-256, valid for 10 years. | `0600` |
+  | `shared/ca.pem` | The certificate of the server CA. | `0644` |
+  | `shared/token` | The local token: 32 random bytes in base64url with no padding (43 characters). | `0640` |
+
+- The directory `state` has mode `0700`. The directory `shared` has mode `0750`.
+- If a file exists and is not valid, the controller writes ERROR `local state invalid` and exits
+  `1`. The field `file` of the line is the name of the file. The line holds no content of it.
+- The controller writes INFO `local state created` with `files`, the names of the files that it
+  made, and INFO `local state loaded`. No line holds a key, the seed or the token.
+- At each start, the controller makes its serving certificate in memory, signed by the server
+  CA. It is valid for 1 year, and its SAN is `MIMIC_LOCAL_SERVER_NAME`. The controller never
+  writes its key.
+- The roots of the workloads come from the seed, as in §5. Their namespace is `local`.
+- The controller reads the local token once, at start.
+
+**Local listener.**
+
+- The local listener serves HTTPS on `MIMIC_SIDECAR_API_ADDR` with the serving certificate.
+- It serves the three routes of the VM listener (§7.11). Each other path gets `404`.
+- The controller checks a request of the local listener in this order:
+  1. The admission of §7.2: connection cap, then rate limit (`429`).
+  2. The bearer token must be equal to the local token. The controller compares them in a
+     constant time. Else the answer is `401`.
+  3. The workloads file must hold an item whose `spec.deployment` is the workload of the
+     request. Else the answer is `403`. For `POST /v1/tls/intermediate`, this step runs after
+     the controller reads the body, as in §7.2.
+  4. Else the route answers as on the VM listener (§7.11). The instance is the name of the
+     workload. The intermediate is valid for 1 h, and the answer has `root`.
+- Each request writes the log line of §7.2, with `listener: local`. Its `pod` field holds the
+  name of the workload. The metric is `mimic_sidecar_api_requests_total`.
+- **Status.** The status pass runs as in §7.4. It acts as if each workload has `spec.vm` and no
+  Deployment (§7.11). It keeps the status in memory. `GET /v1/resources` (§7.5) and the
+  Workloads tab show each item of the file with its status.
+
+**UI.**
+
+- Warning: when `MIMIC_UI_PEERS` is `any`, each container on the network `mimic` can call the
+  UI (§11.1).
+- `MIMIC_UI_PEERS` is `loopback` (the default) or `any`. With `any`, the UI listener accepts a
+  peer that is not a loopback address. The `Host` check and the CSRF checks of §7.5 do not
+  change.
+- `MIMIC_UI_PEERS=any` without local mode exits `2`.
+- The example sets `MIMIC_UI_ADDR=0.0.0.0:8080` and `MIMIC_UI_PEERS=any`. It publishes the port
+  on `127.0.0.1:8080` of the laptop only.
+
+**Mock assets.** The routes of §7.5 do not change in local mode. The example sets
+`MIMIC_ASSET_IMPORT=true`. To use a mock asset of a cluster, the developer:
+
+1. Exports the asset from the cluster with `GET /v1/workloads/<ns>/<dep>/assets/<sha256>`.
+2. Sets `spec.mock.assetImport: true` on the item of `<dep>` in the workloads file.
+3. Sends the file with `PUT http://localhost:8080/v1/workloads/local/<dep>/assets/<sha256>`.
+4. Sets `spec.mode: mock` and `spec.mock.asset: <sha256>` on the item.
+
+**External sidecar in a compose project.** The sidecar uses the role `external` of §7.11, with
+these differences:
+
+- `MIMIC_CONTROLLER_CA_FILE` is the path of a PEM file that holds the CA of the controller. The
+  sidecar reads it once, at start. In the role `external`, exactly one of `MIMIC_CONTROLLER_CA`
+  and `MIMIC_CONTROLLER_CA_FILE` must be set. Else the process exits `2`. A file that is absent,
+  or that holds no PEM certificate, exits `2`. The message names the variable and holds no
+  content of the file.
+- The example sets `MIMIC_CONTROLLER_CA_FILE=/var/run/mimic/shared/ca.pem`,
+  `MIMIC_TLS_TOKEN_FILE=/var/run/mimic/shared/token` and `MIMIC_POD_NAMESPACE=local`.
+- `MIMIC_TRUST_DIR` is `/mimic`, on the volume `<svc>-mimic-trust`. The trust bundle of §7.11
+  holds the store of the sidecar container and the root. It does not hold the store of the image
+  of `<svc>`.
+- An upstream with a private CA: the developer mounts a store file that holds that CA over the
+  store of the sidecar container.
+
+**Network namespace redirection.** `mimic-init` with `MIMIC_REDIRECT_TARGET=netns` installs the
+rules of an intercepted service:
+
+- `mimic-init` sends one `nft -f -` transaction to the `nft` program on `PATH`. It writes only the
+  table `inet mimic`. It must not change another table, so the rules of the embedded DNS of
+  Docker stay.
+- The transaction replaces the table `inet mimic` atomically. Two runs give the same rules.
+- Inbound: TCP to a local address goes to port 15006, except the ports of
+  `MIMIC_EXCLUDE_INBOUND_PORTS`.
+- Outbound: TCP from each UID other than `MIMIC_PROXY_UID` goes to port 15001. These destinations
+  are excluded: the loopback interface, `169.254.0.0/16` and `fe80::/10`.
+- UDP to port 443 from each UID other than `MIMIC_PROXY_UID` is rejected, as in §4.
+- Each of these exits `2` before `mimic-init` runs `nft`: `MIMIC_PROXY_UID=0`, a set
+  `MIMIC_APP_UIDS`, a set `MIMIC_INBOUND_PORTS`, and `MIMIC_REDIRECT_ACTION=remove`. The rules end
+  with the namespace of the holder.
+- Logs: INFO `redirection installed` with `target: netns` and `exclude_inbound_ports`. If `nft`
+  is absent or fails, `mimic-init` writes one ERROR line and exits `1`.
+- When the sidecar stops, the rules stay. A new redirected connection is then refused
+  (fail-closed). Docker restarts the sidecar in the same namespace.
+
+**Health checks.** The images have no shell, so the binaries probe themselves:
+
+- `mimic-controller --ready` and `mimic-sidecar --ready` send `GET /readyz` to `MIMIC_ADMIN_ADDR`.
+  An unspecified address becomes the loopback address of the same family.
+- The process exits `0` if the answer is `200` within 2 s. Else it exits `1`.
+- With `--ready`, the process binds no listener and writes nothing on stdout.
+
+**Image.** The `mimic` image holds three empty directories. A new named volume that Docker mounts
+on one of them gets its owner and mode. In a pod, the volumes of §7.1 hide them.
+
+| Directory | Owner | Mode |
+|---|---|---|
+| `/mimic` | `1337:65532` | `0755` |
+| `/var/lib/mimic/state` | `65532:65532` | `0700` |
+| `/var/lib/mimic/shared` | `65532:65532` | `0750` |
+
+**Out of scope.** These items are v2 or later:
+
+- mesh view, routes, policies, admission contract and gateway in local mode;
+- load tests and the VM listener in local mode;
+- more than one replica of an intercepted service (`--scale`), and one controller for two
+  compose projects;
+- one token for each intercepted service;
+- the store of the image of `<svc>` in its trust bundle (the `mimic-trust` init of a pod);
+- a workloads file in YAML, a mode change from the UI, and a program that writes the override
+  file;
+- Podman. CI tests Docker Engine on Linux only. Docker Desktop on macOS and Windows runs the
+  containers in a Linux VM, so the same layout applies, but CI does not test it.
+
 ## 8. Mock
 
 F10. The sidecar answers the app's outbound HTTP from the egress snapshot it pulled (§7.7),
@@ -6238,7 +6475,8 @@ The restarts come from `process_start_time_seconds`, so no kube-state-metrics se
   file and the UI fetches nothing from outside the listener. From F11 it also holds
   `mimic-load` (§7.8), run by load test Jobs as UID 65532.
   `ghcr.io/thaliph/mimic-init` (distroless, no shell) holds only `mimic-init`, `iptables-restore`
-  and `ip6tables-restore` (nft backend) and their libraries.
+  and `ip6tables-restore` (nft backend) and their libraries. From #585 it also holds `nft` and its
+  libraries, for the target `netns` (§7.12).
 - `mimic-init` has no admin listener (it exits): FND-02 and FND-03 do not apply to it.
 - Installation through the Helm chart `oci://ghcr.io/thaliph/charts/mimic`.
 - Release artefacts are multi-arch (amd64, arm64), signed with cosign (keyless), with SBOM and
@@ -6328,6 +6566,11 @@ The restarts come from `process_start_time_seconds`, so no kube-state-metrics se
 | `MIMIC_LOAD_RESOURCES` | `{"requests":{"cpu":"500m","memory":"128Mi"},"limits":{"cpu":"2","memory":"256Mi"}}` | (F11) Generator pod `resources`, JSON. |
 | `MIMIC_LOAD_NETWORK_POLICY` | absent | (F11) JSON `{"controllerLabels": {…}, "dnsNamespace": "…", "dnsLabels": {…}, "metricsFrom": […]}`: when set, each run also gets the NetworkPolicy of §7.8 built from these peers (the controller pods' labels, the DNS pods' namespace and labels, the NetworkPolicy peers allowed on the admin port: the chart's effective `loadTest.metricsFrom` of §10.7, which, when empty and `metrics.podMonitor.enabled`, falls back to the namespace peer `networkPolicy.metricsNamespaceSelector`; the admission policy checks the same value); absent: no NetworkPolicy. The chart sets it when `loadTest.networkPolicy`. |
 | `MIMIC_UI_ADDR` | `127.0.0.1:8080` | Read API (§7.5) and, from F6, UI listener (pages, OpenAPI documents, embedded Swagger UI); plain HTTP, loopback peers only. |
+| `MIMIC_UI_PEERS` | `loopback` | (#585) `loopback` or `any`. `any`: the UI listener also accepts a peer that is not a loopback address; the `Host` and CSRF checks of §7.5 stay (§7.12). `any` without `MIMIC_PLATFORM=local` exits 2. Another value exits 2. |
+| `MIMIC_PLATFORM` | `kubernetes` | (#585) `kubernetes` or `local`. `local`: local mode with Docker Compose (§7.12): no Kubernetes API client, the workloads from `MIMIC_WORKLOADS_FILE`, and the local listener. Another value exits 2. |
+| `MIMIC_WORKLOADS_FILE` | `/etc/mimic/workloads.json` | (#585) Read in local mode only. The workloads file (§7.12). A file that is absent, cannot be read or is not valid at start exits 2. |
+| `MIMIC_LOCAL_DIR` | `/var/lib/mimic` | (#585) Read in local mode only. The directory of `state/` and `shared/` (§7.12). |
+| `MIMIC_LOCAL_SERVER_NAME` | `mimic-controller` | (#585) Read in local mode only. The SAN of the serving certificate of the local listener: a DNS-1123 subdomain of at most 253 characters, else exit 2. |
 
 ### 10.3 Sidecar variables
 
@@ -6346,6 +6589,7 @@ Set by the webhook; the defaults are the values it sets.
 | `MIMIC_TLS_EXCLUDE` | empty | Comma-separated exclusions (§5); an invalid entry or more than 256 exits with code 2. |
 | `MIMIC_CONTROLLER_URL` | required when `MIMIC_TLS_CA` is set | Sidecar API base URL (`https://…`). Without it, discovery reports are not shipped (§7.2). |
 | `MIMIC_CONTROLLER_CA` | required when `MIMIC_TLS_CA` is set | CA (PEM) the sidecar API certificate is verified against. |
+| `MIMIC_CONTROLLER_CA_FILE` | absent | (#585) Role `external` only: the path of a PEM file that holds the CA of the controller, read once at start (§7.12). In the role `external`, exactly one of `MIMIC_CONTROLLER_CA` and this variable must be set, else exit 2. A file that is absent or holds no PEM certificate exits 2. The webhook never sets it. |
 | `MIMIC_CONTROLLER_SERVER_NAME` | absent | (#586) Name that the sidecar verifies in the certificate of the controller, in place of the host of `MIMIC_CONTROLLER_URL` (§7.11). A value that is not a DNS name exits 2. Every role reads it. The webhook never sets it. |
 | `MIMIC_TLS_TOKEN_FILE` | `/var/run/secrets/mimic.platform.io/token` | Projected token, re-read for every sidecar API request. |
 | `MIMIC_TRUST_BINARY` | `/usr/local/bin/mimic-trust` | The `mimic-trust` binary published into the trust volume (tests point it elsewhere); the webhook never sets it. |
@@ -6393,12 +6637,12 @@ Set by the webhook; the defaults are the values it sets.
 |---|---|---|
 | `MIMIC_INBOUND_PORT` | `15006` | Redirection target for inbound TCP. |
 | `MIMIC_OUTBOUND_PORT` | `15001` | Redirection target for outbound TCP. |
-| `MIMIC_PROXY_UID` | `1337` | UID whose traffic is not redirected. (#586) With the target `host` it is required, and `0` exits 2. |
-| `MIMIC_EXCLUDE_INBOUND_PORTS` | empty | Comma-separated ports (1–65535) never redirected inbound. Read with the target `pod` only. |
-| `MIMIC_REDIRECT_TARGET` | `pod` | (#586) `pod`: the rules of §4 in the network namespace of the pod. `host`: the `nft` rules of §7.11 on a virtual machine. Another value exits 2. |
+| `MIMIC_PROXY_UID` | `1337` | UID whose traffic is not redirected. (#586) With the target `host` it is required, and `0` exits 2. (#585) With the target `netns`, `0` exits 2. |
+| `MIMIC_EXCLUDE_INBOUND_PORTS` | empty | Comma-separated ports (1–65535) never redirected inbound. Read with the targets `pod` and, from #585, `netns`. |
+| `MIMIC_REDIRECT_TARGET` | `pod` | (#586) `pod`: the rules of §4 in the network namespace of the pod. `host`: the `nft` rules of §7.11 on a virtual machine. (#585) `netns`: the `nft` rules of §7.12 in the network namespace of the holder of a compose service. Another value exits 2. |
 | `MIMIC_REDIRECT_ACTION` | `install` | (#586) `install` or `remove` (§7.11). `remove` needs the target `host`. Another value exits 2. |
-| `MIMIC_APP_UIDS` | required with `host` | (#586) UIDs whose outbound TCP is redirected: 1 to 16 numbers, comma-separated, not `0` and not `MIMIC_PROXY_UID`. |
-| `MIMIC_INBOUND_PORTS` | empty | (#586) Target `host` only: ports redirected inbound, comma-separated, at most 256, not 15001, 15006 or 15100. Empty: no inbound capture. |
+| `MIMIC_APP_UIDS` | required with `host` | (#586) UIDs whose outbound TCP is redirected: 1 to 16 numbers, comma-separated, not `0` and not `MIMIC_PROXY_UID`. (#585) Set with the target `netns`, it exits 2. |
+| `MIMIC_INBOUND_PORTS` | empty | (#586) Target `host` only: ports redirected inbound, comma-separated, at most 256, not 15001, 15006 or 15100. Empty: no inbound capture. (#585) Set with the target `netns`, it exits 2. |
 
 ### 10.5 `mimic-trust` variables
 
@@ -7998,6 +8242,26 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
 - (#586) **The static sidecar uses the musl allocator.** Its latency and memory on a virtual
   machine can be different from the sidecar of the image (glibc). The benchmarks of §12.19 do
   not measure it.
+- (#585) **In local mode, one local token serves each sidecar of the project.** A holder of the
+  token, or a sidecar that an attacker controls, can act for each workload of the workloads file.
+  It can push reports, pull the egress sets and get an intermediate of each root, valid for 1 h.
+  Use one compose project for one developer.
+- (#585) **In local mode, each container on the network `mimic` can call the UI.** With
+  `MIMIC_UI_PEERS=any`, the UI does not check the peer. Such a container can read the redacted
+  data and pin a mock asset. If import is on, it can import a mock asset for an item with
+  `spec.mock.assetImport: true`. The laptop publishes the UI on `127.0.0.1` only.
+- (#585) **In local mode, Valkey has no password.** Only the controller shares the internal
+  network `mimic-store` with it. A container that a developer adds to that network can read and
+  change each key.
+- (#585) **A user who can run Docker commands owns the local stack.** That user can read each
+  volume, the seed, the key of the server CA and the local token. That user can also change the
+  rules of each holder. Access to Docker is equal to root on the host.
+- (#585) **In local mode, an app with UID 1337 or `NET_ADMIN` escapes capture.** The rules do
+  not redirect the UID of the sidecar. A container with `NET_ADMIN` or `privileged: true` can
+  delete the table `inet mimic`. By default, Docker gives no `NET_ADMIN` to a container.
+- (#585) **The local seed and the key of the server CA are files on a Docker volume.** mimic does
+  not encrypt them. A copy of the volume `mimic-state` copies them. If the developer deletes that
+  volume, the roots change: delete each volume `<svc>-mimic-trust` too.
 
 ### 11.2 Failure modes (#614)
 
@@ -8034,6 +8298,7 @@ label `enabled`. Commands and names assume the release `mimic` in the namespace 
 | F-11 | A NetworkPolicy blocks the egress of injected pods to the sidecar API of the controller, for example a default-deny egress policy in an app namespace. | The sidecar: its pulls, pushes and certificate requests fail. | Discovery data does not reach the store. A sidecar does not get mode changes. A new pod starts in the mode of its admission with an empty snapshot: in `mock`, each HTTP request is a `miss`. Without an intermediate, TLS is not intercepted (`no_ca`). | Allow the egress of the injected pods to the controller Service on the port `controller.sidecarApiPort`. | Sidecar WARN `egress pull failed` and `intermediate request failed`. `mimic_egress_pulls_total{result="error"}`. `status.discovery.pods` of the `MimicWorkload` is 0. The condition `ModeApplied` is `False` with `PodsWithoutSidecar`: pushes also fail, so row 2 of §7.4 "Mode applied" does not apply. | `Troubleshooting.md` "Sidecars log `egress pull failed`". | PUL-14, TLS-05, TLS-15, MWC-02 | — |
 | F-12 | A voluntary disruption of the controller: a node drain, a rollout of the chart, or a deleted controller pod. | The PodDisruptionBudget (`maxUnavailable: 1`). | One replica serves the webhook and the sidecar API. A push to the stopped replica is sent again. Traffic and pod creation do not change. A drain of both nodes at once, or `controller.replicas: 1`, gives F-03. | Automatic. | The status of the PodDisruptionBudget (`disruptionsAllowed`). | `Operations.md` "Scaling the controller". | INJ-23, CTL-21 | — |
 | F-13 | The external sidecar on a virtual machine stops, or cannot reach the VM listener (#586). A cause is a new webhook CA (INJ-10) that the VM does not hold. | systemd: the process exits. Or the sidecar: its pulls and pushes fail. | If the sidecar stops, the rules of the VM stay. Each new redirected connection of the app UIDs is refused, inbound and outbound (fail-closed). If the VM listener cannot be reached, the sidecar keeps its mode and snapshot, as in F-03. After about 30 min, its short intermediate expires, and it intercepts no TLS (§7.11). | systemd restarts the sidecar (`Restart=always`). The sidecar resumes the mode that it saved. For a crash loop, run `mimic-init` with `MIMIC_REDIRECT_ACTION=remove`. For a listener that cannot be reached, check `vm.sourceRanges`, the Service `<release>-vm-api` and the VM credential. For a new webhook CA, copy the `caBundle` of the `MutatingWebhookConfiguration` to `MIMIC_CONTROLLER_CA` on each VM. | `systemctl status mimic-sidecar` and the journal. Sidecar WARN `report push failed` and `egress pull failed`. `mimic_vm_api_requests_total`. | none: the wiki page for virtual machines comes with the last step of #586. | VM-12, VM-13, VM-14 | — |
+| F-14 | The sidecar container of an intercepted compose service stops or restarts (#585). | Docker: the process exits, or the health check `mimic-sidecar --ready` fails. | The rules stay in the network namespace of the holder. Each new redirected connection of the service is refused, inbound and outbound (fail-closed). The service does not restart. | Docker restarts the sidecar (`unless-stopped`) in the same namespace. The sidecar resumes the mode that it saved. To make the service live, start the project without the override file. | `docker compose ps` shows the sidecar `unhealthy` or `restarting`. The logs of the sidecar. | none: the wiki page for Docker Compose comes with the last step of #585. | DCP-17 | — |
 <!-- fmm-table:end -->
 
 The failure modes of the mesh view (stale view, ejection, circuit breaker) are in §7.9 and in
@@ -8078,6 +8343,7 @@ names contain the criterion ID (`fnd_02_…`).
 | HA | Resilient injection: the webhook fails open, readiness without Valkey, Valkey HA with Sentinel, and pods with and without a sidecar work together (#635) | (added 2026-12-03) |
 | AEX, AIM, DEV | Multi-environment: export a pinned mock asset as a file, import it in another environment, and use it there (#709) | (added 2026-12-09) |
 | VM | External workloads on a virtual machine: the external sidecar, the host redirection, the VM listener and the release archive (#586, design `docs/design/vm-integration.md`) | (added 2026-12-17) |
+| DCP | Local mode with Docker Compose: the controller with no Kubernetes, the workloads file, the local listener, the `netns` redirection and the compose layout (#585, design `docs/design/docker-compose.md`) | (added 2026-12-22) |
 
 ### 12.1 F0 — Foundations
 
@@ -10275,6 +10541,64 @@ Out of scope:
 | GW-125 | **I** (gateway, a handshake flood; release build). The gateway runs on one CPU (`taskset`), with an `HTTPS` listener whose key is RSA-2048 and an `HTTP` listener with a route to a fake backend. The test wraps the `SigningKey` of the certificate. The wrapper counts each signature that a connection makes while it holds no turn, and the highest number of turns held at one time. Clients on the other CPUs run 512 loops of full TLS 1.3 handshakes (a new connection each time, no resumption) for 20 s. In this run and in the HelloRetryRequest run below, the count of signatures without a turn must be 0, and the highest number of turns must be at most 4. This check must catch two mutants: a gateway without turns, and a gateway that takes a turn only around `into_stream` (so the signature after a HelloRetryRequest has no turn). As a second check, during the flood: <ul><li>`/healthz` and `/readyz`, asked every 200 ms, each answer within 1 s;</li><li>a request to the `HTTP` listener every 200 ms gets the answer of the backend within 1 s;</li><li>at least one handshake completes in each second.</li></ul> A second run repeats the first with a HelloRetryRequest on each handshake: each client sends a ClientHello with an empty `key_share`, then the second ClientHello. The same bounds apply. In a third run, 100 clients send a full ClientHello and then nothing. A new client still completes its handshake within 1 s (the waiting clients do not hold the turns, decision 18). |
 | GW-126 | **U** (next to `mimic-sidecar` `gateway::certs`, the read of a pair). A read hook of the test runs between the read of `tls.crt` and the read of `tls.key`. <ul><li>The hook swaps `..data` from the pair P1 to the pair P2 and deletes the P1 directory. The read gives P1 or P2, never a mismatched pair, and writes no WARN.</li><li>The hook swaps at each of 3 reads in a row. The poll changes nothing (the last pair stays, the state does not change) and writes no line. The next poll without a swap loads the pair.</li><li>The version has `tls.crt` and no `tls.key`, and the link does not change. The read gives `missing` at the first try, without a retry.</li><li>Without `..data`, the files of the directory are read directly.</li></ul> |
 
+### 12.52 DCP — Local mode with Docker Compose (#585)
+
+The spec text is §2, §5, §7.12, §10, §11.1, §11.2 (F-14) and §13. The design is
+`docs/design/docker-compose.md`. The threats are T-24 to T-26, and the data rows D-20 to D-23,
+of `docs/security/THREAT_MODEL.md`. Levels are as in §12.2, with two changes. **E** here is the
+suite `scripts/e2e-compose.sh`: Docker Engine and Docker Compose on Linux, with no kind cluster.
+**D** is a review. Test names start with the criterion ID (`dcp_01_…`).
+
+In the suite, the project is `examples/docker-compose/`. It has three services of the developer:
+`front`, `users` and `provider`. `front` and `users` are Python services, and `front` is the only
+intercepted service. `front` calls `users` in HTTP and `provider` in HTTPS. `provider` has a
+certificate of a test CA. The override file mounts a store file with the public store and that
+test CA over the store of the sidecar container (§7.12). The trap of the suite runs
+`docker compose down -v`.
+
+**Decisions recorded on #585.** The architect decided these items on 2026-12-22, with the
+recommended option, by the delegation of the maintainer. The maintainer can change them on #585.
+
+1. Interception: a network namespace that a holder container owns, shared by `mimic-init`, the
+   sidecar and the service. Not `HTTP_PROXY`.
+2. Rules: a new target `netns` of `mimic-init`, with the `nft` table `inet mimic` only. The pod
+   rules flush the built-in `nat` chains, which removes the rules of the embedded DNS of Docker.
+3. Holder: the image `registry.k8s.io/pause`, pinned by digest. A restart of the sidecar does not
+   change the namespace of the service.
+4. Configuration: a JSON workloads file of `MimicWorkload` items, read again each 2 s. No CRD and
+   no Kubernetes API.
+5. Identity: one local token for each compose project, that the controller makes in a shared
+   volume. The instance is the name of the workload. One replica for each intercepted service.
+6. Valkey: a compose service on an internal network with only the controller, with no password.
+7. UI: published on `127.0.0.1:8080` of the laptop only. `MIMIC_UI_PEERS=any` in the container.
+8. Parity: discovery, mock, the UI and mock assets. No mesh, no load test and no gateway.
+9. Import: the route `PUT …/assets/<sha256>` of #709, on by default in the example.
+10. TLS: the service trusts the bundle of the sidecar. The laptop trusts no mimic CA.
+11. CI: a new job `e2e-compose` on a GitHub-hosted runner, after the job `image`.
+
+| ID | Criterion |
+|---|---|
+| DCP-01 | **U** (`mimic-core` `redirect::netns_rules`). The function gives the `nft` script of §7.12 "Network namespace redirection". <ul><li>The output is the same bytes for the same input. The excluded inbound ports are in ascending order.</li><li>The script declares and deletes the table `inet mimic`, then declares it again, in one transaction. It names no other table, and it has no `flush ruleset`.</li><li>The `prerouting` chain redirects TCP to a local address to port 15006, except the excluded ports. With no excluded port, it has no exception.</li><li>The `output` chain returns for the interface `lo`, `169.254.0.0/16` and `fe80::/10` first. Then it redirects TCP with `meta skuid != <MIMIC_PROXY_UID>` to port 15001.</li><li>The filter chain rejects UDP to port 443 with `meta skuid != <MIMIC_PROXY_UID>`.</li><li>A change of the proxy UID changes only the two `skuid` rules.</li></ul> |
+| DCP-02 | **I** (`mimic-init` binary, a fake `nft` on `PATH` that writes its arguments and its standard input to a file). With `MIMIC_REDIRECT_TARGET=netns`: <ul><li>`install` runs `nft -f -` once. Its input is the output of `redirect::netns_rules` for the variables. `mimic-init` writes INFO `redirection installed` with `target: netns` and `exclude_inbound_ports`, and exits `0`.</li><li>Each of these exits `2` before `mimic-init` runs `nft`, with a message that names the variable: `MIMIC_PROXY_UID=0`; a set `MIMIC_APP_UIDS`; a set `MIMIC_INBOUND_PORTS`; `MIMIC_REDIRECT_ACTION=remove`; `MIMIC_EXCLUDE_INBOUND_PORTS` with a port out of 1 to 65535.</li><li>With no `nft` on `PATH`, or a fake `nft` that exits `1`, `mimic-init` writes one ERROR line and exits `1`.</li><li>The target `pod` does not change (INJ-05).</li></ul> |
+| DCP-03 | **C** (job `image`, `scripts/check-init-image.sh` and `scripts/check-image.sh`). <ul><li>The `mimic-init` image runs `nft --version` with exit `0`, so each library of `nft` is in the image. INJ-17 does not change: the image has no shell.</li><li>In a container of the `mimic-init` image, as UID 0 with only `NET_ADMIN` and with `MIMIC_REDIRECT_TARGET=netns`, `mimic-init` exits `0`. Then `nft list table inet mimic` in that namespace shows the rules of DCP-01.</li><li>The `mimic` image holds `/mimic` (`1337:65532`, `0755`), `/var/lib/mimic/state` (`65532:65532`, `0700`) and `/var/lib/mimic/shared` (`65532:65532`, `0750`), and they are empty.</li><li>A new named volume mounted on `/var/lib/mimic/state` has the owner `65532:65532` and the mode `0700`.</li></ul> |
+| DCP-04 | **U** (`mimic-core` `local::WorkloadsFile::from_json(text, max)`) and **E** (`scripts/check-chart.sh`). <ul><li>A text longer than `max` bytes gives `too_large` before any parse.</li><li>Each of these gives `invalid` with the index of the item and the name of the field, and no value of the file: a text that is not a JSON object; no `items`, or `items` that is not an array; 257 items; an `apiVersion` or a `kind` that is not the one of §7.12; a `metadata.name` that is not a DNS-1123 subdomain, or of 254 characters; two items with one name; no `spec.deployment`; a `spec.mode` of `Mock`; a `spec.mock.latencyFactor` of 101; a `spec.mock.asset` that is not 64 lower-case hex; a key of `spec` that the CRD schema does not have; a `spec.vm`.</li><li>The output of `kubectl get mimicworkloads -o json` of two objects, with `status`, `metadata.namespace` and `metadata.resourceVersion`, gives two items. The parser ignores these three keys.</li><li>The file `crates/mimic-core/src/local/spec_keys.txt` lists the paths of the keys that the parser accepts in `spec`, one for each line, sorted. A unit test compares the list with the parser. `scripts/check-chart.sh` compares it with the paths of the properties of `spec` in the rendered `MimicWorkload` CRD, without `vm` and its children.</li></ul> |
+| DCP-05 | **I** (controller binary, with no `KUBERNETES_SERVICE_HOST` and no kubeconfig, real Valkey). <ul><li>With `MIMIC_PLATFORM=local`, `MIMIC_VALKEY_URL`, a valid workloads file and a temporary `MIMIC_LOCAL_DIR`, and with no other `MIMIC_*` variable, the controller starts. `/readyz` answers `200`. Nothing listens on `MIMIC_WEBHOOK_ADDR`. With Valkey stopped, `/readyz` still answers `200`.</li><li>`MIMIC_PLATFORM=cluster` exits `2` (FND-01).</li><li>In local mode, each of these exits `2` before a listener binds, and the message names the variable: `MIMIC_MESH=on`; `MIMIC_LOAD_MAX_RUNS=1`; `MIMIC_GATEWAY_NAMESPACES=a`; `MIMIC_VM_API_ADDR=0.0.0.0:8445`; `MIMIC_LOCAL_SERVER_NAME=Not_A_Name`.</li><li>In local mode, a workloads file that is absent, or whose item 1 has `spec.mode: Mock`, exits `2`. The message names `MIMIC_WORKLOADS_FILE`, the item `1` and `spec.mode`, and does not hold `Mock`.</li><li>Without `MIMIC_PLATFORM`, the controller needs the variables of §10.2 as before.</li></ul> |
+| DCP-06 | **I** (controller binary in local mode, a temporary `MIMIC_LOCAL_DIR`). <ul><li>At the first start, the controller makes the four files of §7.12 with their modes, and `state` (`0700`) and `shared` (`0750`). `shared/token` holds 43 base64url characters. It writes INFO `local state created` with the four names, then INFO `local state loaded`.</li><li>At the second start, the bytes of the four files do not change, and the controller writes no `local state created`. The `root` that the local listener gives for `front` is the same at the two starts.</li><li>The serving certificate of the local listener chains to `shared/ca.pem`. Its SAN is `mimic-controller`, or the value of `MIMIC_LOCAL_SERVER_NAME`.</li><li>A `state/seed` that does not parse, or a `shared/token` of 10 characters, gives ERROR `local state invalid` with the name of the file, and exit `1`. The file does not change.</li><li>No line on stdout or stderr holds the token, the seed or a key of the state. The test reads them from the files and compares without a print.</li></ul> |
+| DCP-07 | **I** (controller local listener router, real Valkey, the workloads file holds `front` and not `pay`). <ul><li>`POST /v1/tls/intermediate` for `front` with the local token answers `200` with `certificate` and `root`. `root` is the root of `local/front` (§5). The intermediate has `notBefore` 1 h before issuance and `notAfter` 1 h after it.</li><li>`POST /v1/workloads/front/report` with the local token stores the report under `local/front`, with the instance `front`. `GET /v1/workloads/front/egress` answers with the `Mimic-Mode` of the item.</li><li>No token, or another token of 43 characters, gives `401`. The workload `pay` gives `403`. `GET /v1/workloads/front/mesh` gives `404`.</li><li>The router sends no `TokenReview`: it has no reviewer.</li><li>Each request writes the line of §7.2 with `listener: local`, and `pod: front` for a request of `front`. `mimic_sidecar_api_requests_total` counts it. No line holds the token.</li><li>From one source, more requests than the rate limit give `429`.</li></ul> |
+| DCP-08 | **I** (controller binary in local mode, a fake sidecar on the local listener). <ul><li>The item `front` changes from `spec.mode: discovery` to `mock`. Within 4 s, the egress pull of `front` answers `Mimic-Mode: mock`. The controller writes INFO `workloads file loaded` with `items` and the `sha256` of the new file.</li><li>The test writes a file with an item that is not valid. The controller keeps the last valid set: the pull still answers `mock`. It writes one WARN `workloads file refused` with `reason` `invalid` and `item`, and no second WARN for the same bytes.</li><li>The test deletes the file. The controller writes one WARN with `reason` `unreadable`, and keeps the set.</li><li>A file of 2 MiB gives `reason` `too_large`.</li><li>A valid file without `front` makes the next request of `front` get `403`.</li><li>`metadata.generation` of `front` is 1, then 2 after a change of its `spec`. A change of `status` in the file does not change it.</li></ul> |
+| DCP-09 | **I** (controller binary in local mode, real Valkey, a fake sidecar on the local listener). The item `front` is in `discovery`. The fake sidecar pushes and pulls as `front`. <ul><li>After the next status pass, `GET /v1/resources` lists the `MimicWorkload` `local/front` with `status.mode.instances` 1, `status.mode.otherInstances` 0, `status.mode.readyReplicas` 0, `status.discovery.pods` 1 and the condition `ModeApplied` `True`.</li><li>With no pull for longer than the window of §7.4, `ModeApplied` is `False` with `NoInstancePulls` (row V2 of §7.11).</li><li>The controller sends no request to a Kubernetes API.</li></ul> |
+| DCP-10 | **I** (controller UI router, a peer of `10.0.0.5`). <ul><li>With `MIMIC_UI_PEERS=loopback` (the default), the peer gets `403` (UI-07 does not change).</li><li>With `MIMIC_UI_PEERS=any` in local mode, `GET /v1/workloads` with `Host: localhost:8080` answers `200`. `Host: evil.example` still gives `403`. A `POST …/assets` with a cross-site `Origin` still gives `403`.</li><li>`MIMIC_UI_PEERS=any` without `MIMIC_PLATFORM=local` exits `2`. `MIMIC_UI_PEERS=all` exits `2`.</li></ul> |
+| DCP-11 | **I** (sidecar binary in the role `external`, a fake controller whose CA is in a temporary file). <ul><li>With `MIMIC_CONTROLLER_CA_FILE` set to that file, and no `MIMIC_CONTROLLER_CA`, the push and the pull succeed.</li><li>Each of these exits `2` before a listener binds, and the message names the variable and holds no content of the file: both variables set; neither set; a path that does not exist; a file that holds no PEM certificate.</li><li>The test replaces the file after the start. The sidecar still uses the CA that it read at start.</li><li>In the role `sidecar`, `MIMIC_CONTROLLER_CA_FILE` changes nothing.</li></ul> |
+| DCP-12 | **I** (`mimic-sidecar` and `mimic-controller` binaries, a test server on `MIMIC_ADMIN_ADDR`). <ul><li>With `--ready`, the process exits `0` when `/readyz` answers `200`, and `1` when it answers `503`.</li><li>It exits `1` within 3 s when nothing listens, and when the server accepts the connection and does not answer.</li><li>With `MIMIC_ADMIN_ADDR=0.0.0.0:<port>`, it connects to `127.0.0.1:<port>`. With `[::]:<port>`, it connects to `[::1]:<port>`.</li><li>It binds no port and writes nothing on stdout. It does not read the other variables, so it exits the same way with an invalid `MIMIC_LOG`.</li></ul> |
+| DCP-13 | **E** (layout). `docker compose -f compose.yaml -f compose.mimic.yaml up --wait` ends with each service healthy, or exited `0` for `front-mimic-init`. <ul><li>In the namespace of `front-mimic-pod`, `nft list tables` shows `inet mimic`. The suite lists the rules of the namespace before `mimic-init` runs (`nft list ruleset` and `iptables-save`). After it, the rules outside `inet mimic` are the same, so the rules of the embedded DNS of Docker stay.</li><li>From `front`, the names `users`, `provider` and `mimic-controller` resolve. From `users`, `front` resolves to an address of `front-mimic-pod`.</li><li>A call from the laptop to the published port of `front` gets the answer of `front`.</li><li>`docker compose ps --format json` shows only these published ports: `127.0.0.1:8080` of `mimic-controller`, and the ports of the developer's services. `mimic-valkey` and the sidecar publish no port.</li><li>`docker network inspect` of `mimic-store` shows `Internal: true` and only `mimic-controller` and `mimic-valkey`.</li><li>`docker inspect` of each mimic container shows `ReadonlyRootfs: true`, `no-new-privileges` and no added capability, except `NET_ADMIN` for `front-mimic-init`.</li></ul> |
+| DCP-14 | **E** (discovery). The item `front` is in `discovery`. The suite sends calls to `front`, and `front` calls `users` and `provider`. <ul><li>Within 30 s, `GET http://127.0.0.1:8080/v1/workloads/local/front/endpoints` lists the inbound templates of `front`, and the outbound templates of `users` and of `provider`.</li><li>The outbound templates of `provider` exist. Without interception, the sidecar records no template for a TLS connection, so they prove that the sidecar intercepted the TLS of `front`.</li><li>`GET /v1/workloads/local/front/openapi` lists the documents, and the UI page `/ui/` answers `200`.</li></ul> |
+| DCP-15 | **E** (mock). After DCP-14, the suite pins the outbound set of `front` (`POST …/assets`). It changes the item to `spec.mode: mock`, `spec.mock.match: strict` and `spec.mock.asset: <sha256>`. <ul><li>Within 15 s, the recorded calls through `front` answer `200` from the mock.</li><li>`users` and `provider` count zero new requests.</li><li>A call that the mock does not match answers `599` with `x-mimic-miss: 1`.</li><li>`GET /v1/resources` shows `ModeApplied` `True` for `local/front`.</li></ul> |
+| DCP-16 | **E** (import). The suite exports the asset of DCP-15 to a file of mode `0600` with `GET …/assets/<sha256>`. It runs `docker compose down -v`, then `up --wait` again with `front` in `discovery`. <ul><li>`PUT /v1/workloads/local/front/assets/<sha256>` answers `403` `{"error": "workload"}` while the item has no `spec.mock.assetImport`.</li><li>With `spec.mock.assetImport: true`, the `PUT` answers `201`, and a second `PUT` answers `200`.</li><li>With `spec.mode: mock` and `spec.mock.asset: <sha256>`, the recorded calls answer `200`, and `users` and `provider` count zero new requests.</li></ul> |
+| DCP-17 | **E** (restart). `front` is in `mock` (DCP-15). The suite stops `mimic-controller`, then runs `docker kill front-mimic`. <ul><li>Until the sidecar is healthy again, a call from `front` to `users` fails, and `users` counts zero new requests. A call to the published port of `front` fails.</li><li>Docker restarts `front-mimic`. The container `front` keeps its start time: it did not restart.</li><li>The sidecar starts in `mock` from its saved state (INFO `mode changed` with `source` `state`), with no controller. The recorded calls through `front` answer `200`.</li><li>`nft list table inet mimic` in the namespace of the holder is the same as before the kill.</li></ul> |
+| DCP-18 | **E** (secrets). <ul><li>`docker compose exec front cat /var/run/mimic/shared/token` fails: `front` does not mount the volume `mimic-shared`.</li><li>`docker inspect` of each service shows no local token in its environment.</li><li>The logs of each service hold no local token, and no secret canary that `front` sends to `provider` in a redacted header.</li><li>`/var/lib/mimic/state` is not mounted in a sidecar.</li></ul> |
+| DCP-19 | **C** (`ci.yml`, `scripts/ci_plan.py`). <ul><li>The job `e2e-compose` waits for `image`, loads its images and runs `scripts/e2e-compose.sh` on a GitHub-hosted runner.</li><li>The new category `compose` holds `examples/docker-compose/`, `scripts/e2e-compose.sh` and `scripts/e2e/compose/`. `e2e-compose` runs on `image`, `compose` or `e2e`.</li><li>`ci-ok` checks `e2e-compose`, as for the other jobs of FND-10. `scripts/test_ci_plan.py` tests the gate.</li><li>The example pins each image by digest, and `scripts/check-pins.sh` checks the pins of `examples/docker-compose/`.</li></ul> |
+| DCP-20 | **D** (review). `docs/wiki/Docker-Compose.md` gives, in this order: the requirements (Docker Compose 2.24.4 or later, Docker Engine on Linux, and the note on Docker Desktop); the warnings of the §11.1 items of #585, before the first command; the changes to the developer's compose file, with each move of `ports`, networks, `dns`, `extra_hosts` and `hostname` to the holder; the workloads file; the mode change; the import of a mock asset of a cluster; a private upstream CA; the escape (start without the override file); and the limits of §7.12 "Out of scope". `CHANGELOG.md` names the feature. |
+
 ## 13. Test strategy
 
 - **Unit** tests in `mimic-core` (pure logic) and next to the code.
@@ -10283,6 +10607,8 @@ Out of scope:
   server of FND-06 stays for readiness only.
 - **End-to-end** on kind with the Helm chart (`scripts/e2e.sh`), locally and in CI. From F6
   the UI is also checked in a pinned headless Chromium (§12.7), the only browser test.
+- (#585) **End-to-end with Docker Compose** (`scripts/e2e-compose.sh`), with no kind cluster: the
+  example `examples/docker-compose/` on Docker Engine (§12.52).
 - A criterion is covered when a test whose name contains its ID (lower case) passes.
 - A timing bound ("within 1 s") is measured from the event that triggers it (the close, the
   signal), not from the start of the test, and the test's own wait for that event has its own
