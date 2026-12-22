@@ -398,6 +398,34 @@ mod tests_host {
     }
 
     #[test]
+    fn vm_01_outbound_chain_excludes_the_metadata_addresses_outside_link_local() {
+        let script = host_rules(&host_config(&[8080], &[1000]));
+        let outbound = chain_body(&script, "outbound").expect("outbound chain");
+        let redir = outbound
+            .iter()
+            .position(|l| l.contains("redirect"))
+            .expect("redirect rule");
+        // Every `return` before the redirect, exactly: a wider prefix or a fifth address fails.
+        let returns: Vec<&str> = outbound[..redir]
+            .iter()
+            .copied()
+            .filter(|l| l.ends_with(" return"))
+            .collect();
+        assert_eq!(
+            returns,
+            vec![
+                "oifname \"lo\" return",
+                "ip daddr 169.254.0.0/16 return",
+                "ip6 daddr fe80::/10 return",
+                "ip daddr 100.100.100.200 return",
+                "ip6 daddr fd00:ec2::254 return",
+                "ip6 daddr fd20:ce::254 return",
+                "ip6 daddr fd00:c1::a9fe:a9fe return",
+            ]
+        );
+    }
+
+    #[test]
     fn vm_01_filter_chain_rejects_udp_443_from_app_uids_only() {
         let script = host_rules(&host_config(&[8080], &[1000, 1001]));
         let filter = chain_body(&script, "filter").expect("filter chain");
