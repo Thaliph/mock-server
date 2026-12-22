@@ -8,6 +8,8 @@ Documentation=https://github.com/Thaliph/mock-server/wiki
 Requires=mimic-redirect.service
 After=mimic-redirect.service network-online.target
 Wants=network-online.target
+# Restart=always without a limit: with the default limit, a crash loop leaves the sidecar stopped.
+StartLimitIntervalSec=0
 
 [Service]
 # The sidecar sends READY=1 when its listeners are bound and its root step is done.
@@ -27,6 +29,11 @@ CapabilityBoundingSet=
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target

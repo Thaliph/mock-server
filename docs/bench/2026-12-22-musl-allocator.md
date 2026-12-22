@@ -80,7 +80,10 @@ The numbers do not need a faster allocator for the first version of the VM integ
   is the same as the glibc sidecar.
 - The musl sidecar uses about 3 MiB less memory.
 - The cost is at saturation: about 7 % (best of 5) to 21 % (median of 5) fewer requests per second
-  on 2 CPUs. A VM gets this limit only above about 10 000 rps through one sidecar.
+  on 2 CPUs. A VM gets this limit only near 10 000 rps through one sidecar (the lowest musl round
+  gave 8 915 rps).
+- This run measures plain HTTP/1.1 only. An external sidecar also intercepts TLS, and this page has
+  no figure for that.
 - The slow paths in the pure code are mesh paths: the view, the routes, the faults and the outlier
   detection. An external sidecar pulls no mesh view (§7.11), so these paths do not run on a VM.
 

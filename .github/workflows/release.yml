@@ -169,6 +169,11 @@ jobs:
     timeout-minutes: 40
     permissions:
       contents: read
+    # The SHA-256 of each archive: each leg of the matrix sets only its own key. Any job of the run can
+    # replace an artifact, but only this job can set its outputs.
+    outputs:
+      amd64: ${{ steps.sum.outputs.amd64 }}
+      arm64: ${{ steps.sum.outputs.arm64 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -181,6 +186,14 @@ jobs:
         run: |
           scripts/build-external-archive.sh "$ARCH" archives
           scripts/check-external-archive.sh "archives/mimic-external-$VERSION-linux-$ARCH.tar.gz"
+      - name: SHA-256 of the archive for publish
+        id: sum
+        env:
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.gates.outputs.version }}
+        run: |
+          sum=$(sha256sum "archives/mimic-external-$VERSION-linux-$ARCH.tar.gz")
+          echo "$ARCH=${sum%% *}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archive-${{ matrix.arch }}
@@ -325,6 +338,22 @@ jobs:
           path: archives
           merge-multiple: true
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: VM release archives, the bytes that the archive job checked (VM-15)
+        id: archives
+        env:
+          VERSION: ${{ needs.gates.outputs.version }}
+          AMD64: ${{ needs.archive.outputs.amd64 }}
+          ARM64: ${{ needs.archive.outputs.arm64 }}
+        run: |
+          # Before anything is tagged or signed. The artifact also holds the .sha256 files, so they prove
+          # nothing: they are written again from the outputs of the archive job.
+          [ "$(ls archives | grep -c '\.tar\.gz$')" = 2 ] || { echo "unexpected archives: $(ls archives)"; exit 1; }
+          for pair in "amd64 $AMD64" "arm64 $ARM64"; do
+            read -r arch sum <<<"$pair"
+            [[ $sum =~ ^[0-9a-f]{64}$ ]] || { echo "no SHA-256 from the archive job for $arch: '$sum'"; exit 1; }
+            file="mimic-external-$VERSION-linux-$arch.tar.gz"
+            (cd archives && echo "$sum  $file" > "$file.sha256" && sha256sum --quiet -c "$file.sha256")
+          done
       - name: Multi-arch indexes, tagged with the version only, signed
         id: index
         env:
@@ -384,10 +413,9 @@ jobs:
           TAG: ${{ github.ref_name }}
           VERSION: ${{ needs.gates.outputs.version }}
         run: |
-          # Exactly the two archives that passed the archive job, each with its SHA-256 (checked
-          # again here) and a keyless cosign bundle, verified with the identity of REL-07.
+          # The two archives of the step `archives`, each with a keyless cosign bundle, verified with
+          # the identity of REL-07.
           identity="https://github.com/Thaliph/mock-server/.github/workflows/release.yml@refs/tags/$TAG"
-          [ "$(ls archives | grep -c '\.tar\.gz$')" = 2 ] || { echo "unexpected archives: $(ls archives)"; exit 1; }
           for arch in amd64 arm64; do
             file="mimic-external-$VERSION-linux-$arch.tar.gz"
             (cd archives && sha256sum --quiet -c "$file.sha256")

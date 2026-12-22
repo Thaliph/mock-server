@@ -1,14 +1,22 @@
 # mimic host redirection (spec §7.11, #586): installs the nft table `inet mimic` once at boot.
 # Install: copy to /etc/systemd/system/, then `systemctl enable --now mimic-redirect.service`.
-# There is no ExecStop: the rules stay when the sidecar stops, so the app fails closed. Only
-# `MIMIC_REDIRECT_ACTION=remove /usr/local/bin/mimic-init` (as root) deletes them.
+# There is no ExecStop: the rules stay when the sidecar stops, so the app fails closed. To delete
+# them, run `MIMIC_REDIRECT_ACTION=remove /usr/local/bin/mimic-init` (as root).
+# A stop or a restart of this unit also stops or restarts the sidecar and the app (Requires=).
 [Unit]
 Description=mimic host redirection (nft table inet mimic)
 Documentation=https://github.com/Thaliph/mock-server/wiki
-# After the firewall of the host: a `flush ruleset` at its start would delete the table.
-After=nftables.service
-Before=network-pre.target
+# Early in the boot, before the network. cloud-init runs before sysinit.target and after the
+# network, so the default dependencies would close an ordering cycle.
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=network-pre.target shutdown.target
 Wants=network-pre.target
+# The firewall of the host does `flush ruleset`, which deletes the table. So this unit starts after
+# it, and a stop, restart or reload of it reaches this unit.
+After=local-fs.target nftables.service
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
 
 [Service]
 Type=oneshot
@@ -16,12 +24,18 @@ RemainAfterExit=yes
 EnvironmentFile=/etc/mimic/mimic.env
 Environment=MIMIC_REDIRECT_TARGET=host MIMIC_REDIRECT_ACTION=install
 ExecStart=/usr/local/bin/mimic-init
-# Root, but with CAP_NET_ADMIN only: enough for nft, nothing else.
+ExecReload=/usr/local/bin/mimic-init
+# Root, but CAP_NET_ADMIN is its only capability: enough for nft.
 CapabilityBoundingSet=CAP_NET_ADMIN
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target
