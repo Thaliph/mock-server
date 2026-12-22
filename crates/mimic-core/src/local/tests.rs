@@ -88,12 +88,10 @@ fn dcp_04_a_text_longer_than_max_is_too_large_before_any_parse() {
 
 #[test]
 fn dcp_04_a_text_that_is_not_an_object_has_no_item_and_no_field() {
-    for text in ["", "{", "[]", "null", "7", "\"items\"", "{\"items\":[]} x"] {
-        assert_eq!(
-            WorkloadsFile::from_json(text, MAX),
-            Err(invalid(None, None)),
-            "{text:.20}"
-        );
+    let texts = ["", "{", "[]", "null", "7", "\"items\"", "{\"items\":[]} x"];
+    for (case, text) in texts.into_iter().enumerate() {
+        let refused = WorkloadsFile::from_json(text, MAX);
+        assert_eq!(refused, Err(invalid(None, None)), "case {case}");
     }
 }
 
@@ -186,6 +184,7 @@ fn dcp_04_an_item_that_is_not_valid_gives_its_index_and_the_path_of_the_key() {
         // The keys that the schema does not have, and `vm`.
         ("/spec/modes", Some(json!("mock"))),
         ("/spec/mock/Asset", Some(json!("x"))),
+        ("/spec/assetImport", Some(json!(true))),
         ("/spec/tls.exclude", Some(json!(["a"]))),
         ("/spec/vm", Some(json!({"serviceAccountName": "front"}))),
     ];
