@@ -187,6 +187,9 @@ fn dcp_04_an_item_that_is_not_valid_gives_its_index_and_the_path_of_the_key() {
         ("/spec/assetImport", Some(json!(true))),
         ("/spec/tls.exclude", Some(json!(["a"]))),
         ("/spec/vm", Some(json!({"serviceAccountName": "front"}))),
+        // A key beside `spec` that is not a key of a `MimicWorkload`.
+        ("/mode", Some(json!("mock"))),
+        ("/Status", Some(json!({}))),
     ];
     for (at, new) in cases {
         assert_field(with(base.clone(), at, new), &at[1..].replace('/', "."));
@@ -233,10 +236,74 @@ fn dcp_04_the_path_of_a_long_key_is_cut_to_128_characters() {
     for letter in ["k", "é"] {
         let key = letter.repeat(200);
         let spec = with(full_spec(), &format!("/{key}"), Some(json!(1)));
-        let field = format!("spec.{}", letter.repeat(123));
-        assert_eq!(field.chars().count(), 128);
-        assert_field(item("bad", spec), &field);
+        assert_field(
+            item("bad", spec),
+            &format!("spec.{}", letter.repeat(128 - "spec.".len())),
+        );
+        let beside = with(item("bad", full_spec()), &format!("/{key}"), Some(json!(1)));
+        assert_field(beside, &letter.repeat(128));
     }
+}
+
+#[test]
+fn dcp_04_the_path_of_a_key_holds_no_character_that_is_not_safe_to_print() {
+    let cases = [
+        ("a\n\u{1b}[31m\u{202e}b", r"a\n\u{1b}[31m\u{202e}b"),
+        ("\0\u{7f}\u{85}\u{2028}", r"\0\u{7f}\u{85}\u{2028}"),
+        ("\u{61c}\u{200e}\u{200f}", r"\u{61c}\u{200e}\u{200f}"),
+        (
+            "\u{202a}\u{202d}\u{2066}\u{2069}",
+            r"\u{202a}\u{202d}\u{2066}\u{2069}",
+        ),
+        ("a\"\\é", r#"a\"\\é"#),
+    ];
+    for (key, shown) in cases {
+        let at = format!("/{key}");
+        let spec = with(full_spec(), &at, Some(json!(1)));
+        assert_field(item("bad", spec), &format!("spec.{shown}"));
+        assert_field(with(item("bad", full_spec()), &at, Some(json!(1))), shown);
+    }
+    // The escape comes before the cut: 64 line feeds fill the 128 characters.
+    let feeds = with(
+        item("bad", full_spec()),
+        &format!("/{}", "\n".repeat(200)),
+        Some(json!(1)),
+    );
+    assert_field(feeds, &r"\n".repeat(64));
+}
+
+/// A file of one item with `spec` as text, for what a `Value` cannot hold.
+fn read_spec(spec: &str) -> Result<WorkloadsFile, Refusal> {
+    let text = item("w", json!("SPEC"))
+        .to_string()
+        .replace("\"SPEC\"", spec);
+    WorkloadsFile::from_json(&format!("{{\"items\":[{text}]}}"), MAX)
+}
+
+#[test]
+fn dcp_04_the_last_value_of_a_key_that_is_there_two_times_counts() {
+    let file = read_spec(r#"{"deployment":"front","mode":"BAD","mode":"none"}"#);
+    let spec = file.map(|f| f.items[0].spec.clone());
+    assert_eq!(spec, Ok(json!({"deployment": "front", "mode": "none"})));
+    assert_eq!(
+        read_spec(r#"{"deployment":"front","mode":"none","mode":"BAD"}"#),
+        Err(invalid(Some(0), Some("spec.mode")))
+    );
+}
+
+/// `serde_json` reads an object with its private key of `RawValue` as the JSON text that the key
+/// holds. The content gets the same checks.
+#[test]
+fn dcp_04_the_content_of_a_raw_value_key_is_checked() {
+    let raw = |spec: Value| {
+        read_spec(&json!({"$serde_json::private::RawValue": spec.to_string()}).to_string())
+    };
+    let good = json!({"deployment": "front"});
+    assert_eq!(raw(good.clone()).map(|f| f.items[0].spec.clone()), Ok(good));
+    assert_eq!(
+        raw(json!({"deployment": "front", "vm": {}})),
+        Err(invalid(Some(0), Some("spec.vm")))
+    );
 }
 
 #[test]
@@ -250,6 +317,14 @@ fn dcp_04_the_output_of_kubectl_is_a_valid_file() {
                 "namespace": "shop",
                 "resourceVersion": "812",
                 "generation": 3,
+                "managedFields": [{
+                    "apiVersion": "mimic.platform.io/v1alpha1",
+                    "fieldsType": "FieldsV1",
+                    "fieldsV1": {"f:spec": {"f:deployment": {}, "f:mode": {}}},
+                    "manager": "kubectl-create",
+                    "operation": "Update",
+                    "time": "2026-12-22T10:00:00Z",
+                }],
             },
             "spec": spec,
             "status": {"mode": {"mode": "discovery", "pods": 1}, "vm": 1},
