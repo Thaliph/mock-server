@@ -369,6 +369,17 @@ expect_200 in_call 8080 /vm13-in-again
 wait_for 20 vm_has_access '.direction == "inbound" and .path == "/vm13-in-again"' || vm_fail "vm_13: no inbound access line for the port 8080"
 (( $(vm_access '.direction == "inbound" and .path == "/vm13-in"') == 1 )) || vm_fail "vm_13: no inbound access line for the request to 8080"
 (( $(vm_access '.path == "/vm13-not-listed"') == 0 )) || vm_fail "vm_13: a port that is not in MIMIC_INBOUND_PORTS has an access line"
+# The redirect comes before the input hook, so a rule of the host firewall on the app port does not match any more
+# (#868). A rule on the original port of the connection does, as the wiki says.
+docker exec "$VM" nft add rule inet filter input ip saddr "$node_ip" ct original proto-dst 8080 drop
+status=0
+in_call 8080 /vm13-dropped >/dev/null 2>&1 || status=$?
+[[ $status == 28 ]] || vm_fail "vm_13: with a drop rule on ct original proto-dst 8080 curl ended $status, want 28 (no answer)"
+handle=$(docker exec "$VM" nft -a list chain inet filter input | sed -n 's/.* drop # handle //p')
+docker exec "$VM" nft delete rule inet filter input handle "$handle"
+expect_200 in_call 8080 /vm13-accepted
+wait_for 20 vm_has_access '.direction == "inbound" and .path == "/vm13-accepted"' || vm_fail "vm_13: no inbound access line without the drop rule"
+(( $(vm_access '.path == "/vm13-dropped"') == 0 )) || vm_fail "vm_13: the dropped request has an access line"
 
 log "vm_14: discovery records the inbound template and the provider of vm/app"
 for i in 1 2 3; do

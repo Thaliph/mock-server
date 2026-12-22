@@ -183,6 +183,19 @@ class Vm586E2eSteps(unittest.TestCase):
         for name, line in found:
             self.assertIn("MIMIC_REDIRECT_TARGET=host MIMIC_REDIRECT_ACTION=remove", line, name)
 
+    def test_vm_14_a_failed_leak_check_dumps_no_log(self):
+        # vm_fail prints the logs, so it would print the value that the check has just found in them.
+        text = (ROOT / "scripts" / "e2e-vm.sh").read_text(encoding="utf-8")
+        checks = [line for line in text.splitlines() if re.search(r'if found -F .*"\$(CANARY|WORK/token)"', line)]
+        self.assertEqual(len(checks), 2)
+        for line in checks:
+            self.assertNotIn("vm_fail", line)
+
+    def test_vm_15_the_wiki_extracts_only_a_verified_archive(self):
+        text = (ROOT / "docs" / "wiki" / "VM.md").read_text(encoding="utf-8")
+        self.assertRegex(text, r'"\$FILE" \\\n  && tar -xzf "\$FILE"')
+        self.assertNotRegex(text, r"(?m)^tar -xzf")
+
     def test_vm_13_the_suite_never_deletes_a_cluster_it_did_not_create(self):
         # A stub `kind` that fails: nothing real can happen, also when the guard is broken.
         with tempfile.TemporaryDirectory() as tmp:
