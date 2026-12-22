@@ -48,7 +48,7 @@ while (( $# > 0 )); do
 done
 
 SUITES=(core discovery mesh-ha)
-SUITE_CORE=(sec_chart_crd sec_inj_proxy sec_ha_failopen sec_tls sec_monitoring_reinstall sec_mwc_03 sec_mtc_09)
+SUITE_CORE=(sec_chart_crd sec_inj_proxy sec_ha_failopen sec_tls sec_monitoring_reinstall sec_mwc_03 sec_mtc_09 sec_vm_18)
 SUITE_DISCOVERY=(sec_discovery_ctl sec_ui_egress sec_grpc sec_mock_load)
 SUITE_MESH_HA=(sec_mesh_lb sec_retries sec_gateway_routes sec_resilience sec_failure_modes sec_prod_valkey_ha)
 
@@ -207,6 +207,9 @@ cleanup() {
   fi
   if [[ -n ${MWC_03_CLEANUP:-} ]]; then
     kubectl delete namespace mwc-03 --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  fi
+  if [[ -n ${VM_18_CLEANUP:-} ]]; then
+    kubectl delete namespace vm-18 --ignore-not-found --wait=false >/dev/null 2>&1 || true
   fi
   if [[ -n ${MTC_09_CLEANUP:-} ]]; then
     kubectl delete namespace mtc-09 --ignore-not-found --wait=false >/dev/null 2>&1 || true
@@ -4632,6 +4635,10 @@ print(ok)
 PY
 }
 non08_canary="non08-tenant-$(openssl rand -hex 12)"
+# The Service of users is new: `rollout status` can end before kube-proxy has its endpoint (the mode is none: nothing
+# is recorded).
+non08_reached() { non08_calls 1 "$non08_canary" >/dev/null 2>&1; }
+e2e_until non_08 60 "users did not answer the client" non08_reached
 non08_ok=$(non08_calls 20 "$non08_canary") || fail "non_08: the calls to users failed"
 [[ $non08_ok == 20 ]] || fail "non_08: users answered $non08_ok of 20 calls with 200 through the sidecar in none"
 sleep 3
@@ -4830,6 +4837,47 @@ mwc03_status=$(kubectl -n mwc-03 get mimicworkload app -o jsonpath='{.status}')
 kubectl delete namespace mwc-03 --wait=false >/dev/null
 MWC_03_CLEANUP=
 echo "mwc_03: ModeApplied PodsWithoutSidecar -> PodsFollowing, steady resourceVersion, deployments/status RBAC, no canary leak"
+}
+
+# VM-18 (#586, spec §12.50): the claims of a real token, on which the VM listener decides (§7.11 step 4). Each token and
+# payload stays in a pipe: none is written or printed.
+sec_vm_18() {
+log "vm_18: only a Secret-bound token has kubernetes.io.secret.name; a pod-bound and an unbound token have no secret"
+VM_18_CLEANUP=1
+ns_fresh vm-18
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: vm-app, namespace: vm-18}
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: vm-1-token, namespace: vm-18}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: p, namespace: vm-18}
+spec:
+  serviceAccountName: vm-app
+  terminationGracePeriodSeconds: 1
+  containers: [{name: p, image: "$PY", command: [sleep, "3600"]}]
+YAML
+# vm_18_claims <jq boolean> [kubectl create token args]: the boolean holds on the payload of a new token.
+vm_18_claims() {
+  local filter=$1
+  shift
+  kubectl -n vm-18 create token vm-app --audience mimic.platform.io "$@" \
+    | cut -d. -f2 | tr '_-' '/+' | awk '{ while (length($0) % 4) $0 = $0 "="; print }' | base64 -d \
+    | jq -e "$filter" >/dev/null 2>&1
+}
+vm_18_claims '."kubernetes.io".secret.name == "vm-1-token" and (has("kubernetes.io.secret.name") | not)' \
+  --bound-object-kind Secret --bound-object-name vm-1-token \
+  || fail "vm_18: the Secret-bound token has not kubernetes.io.secret.name vm-1-token as a nested claim"
+vm_18_claims '."kubernetes.io" | .pod.name == "p" and (has("secret") | not)' --bound-object-kind Pod --bound-object-name p \
+  || fail "vm_18: the pod-bound token has a secret claim, or no pod claim"
+vm_18_claims '."kubernetes.io" | .serviceaccount.name == "vm-app" and (has("secret") | not)' \
+  || fail "vm_18: the unbound token has a secret claim, or no service account claim"
+kubectl delete namespace vm-18 --wait=false >/dev/null
 }
 
 sec_mtc_09() {
@@ -8201,9 +8249,16 @@ fmm_emptied() {
   jq -R -s 'split("\n") | map(fromjson? | select(. != null and .message == "mock set emptied")) | length' <<<"$log"
 }
 
+# The Service of users is new: `rollout status` can end before kube-proxy has its endpoint, and the connection is refused.
+# The first 200 and its access line come before the 5 counted calls.
+fmm_reached() { [[ $(fmm_call) == "200 -" ]]; }
+fmm_wait 60 fmm_reached || fail "fmm_03: front did not get 200 from users within 60 s"
+fmm_logged() { (( $(fmm_users_lines) > 0 )); }
+fmm_wait 30 fmm_logged || fail "fmm_03: users wrote no access line for the first 200"
+fmm_03_before=$(fmm_users_lines) || fail "fmm_03: cannot read the log of users"
 for _ in $(seq 5); do [[ $(fmm_call) == "200 -" ]] || fail "fmm_03: a call of front to users in discovery did not get 200"; done
 fmm_03_users=$(fmm_users_lines) || fail "fmm_03: cannot read the log of users"
-(( fmm_03_users == 5 )) || fail "fmm_03: users wrote $fmm_03_users access lines for the 5 calls"
+(( fmm_03_users - fmm_03_before == 5 )) || fail "fmm_03: users wrote $((fmm_03_users - fmm_03_before)) access lines for the 5 calls"
 fmm_has_template() {
   sidecar_get fmm-03 "$fmm_front" /egress \
     | jq -e '.authorities["users.fmm-03-users.svc:8080"].endpoints // [] | any("\(.method) \(.template)" == "GET /users/{users_id}")' >/dev/null

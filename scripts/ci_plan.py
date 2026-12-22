@@ -51,6 +51,10 @@ IMAGE_FILES = frozenset(
         "scripts/check-image.sh",
         "scripts/check-init-image.sh",
         "scripts/pinned-image.sh",
+        # VM-15: the release archive of a virtual machine (the vm-archive job; deploy/vm/ is a chart path).
+        "scripts/build-external-archive.sh",
+        "scripts/check-external-archive.sh",
+        "scripts/test_check_external_archive.sh",
     }
 )
 
@@ -74,7 +78,7 @@ CHART_FILES = frozenset(
 )
 
 E2E_PREFIXES = ("scripts/e2e/",)
-E2E_FILES = frozenset({"scripts/e2e.sh", "scripts/e2e-gateway.sh", "scripts/e2e-load.sh", "scripts/test_e2e_suites.py"})
+E2E_FILES = frozenset({"scripts/e2e.sh", "scripts/e2e-gateway.sh", "scripts/e2e-load.sh", "scripts/e2e-vm.sh", "scripts/test_e2e_suites.py"})
 
 # Everything under .github (except narrowed workflow/scan files) is a workflow concern: it sets `full`
 # (see below). So does the classifier itself: a pull request or push that changes it runs every job.

@@ -12,13 +12,15 @@ if (( $# > 0 )); then
 fi
 
 CLUSTER=${CLUSTER:-}
-if [[ -z $CLUSTER || $CLUSTER == mimic-e2e ]]; then
-  echo "FAIL CLUSTER must be set to a non-default cluster name (never mimic-e2e)" >&2
-  exit 2
-fi
+case $CLUSTER in
+  "" | mimic-e2e | mimic-bench | mimic-autoscaling)
+    echo "FAIL CLUSTER must be set to a name of its own (never mimic-e2e, mimic-bench or mimic-autoscaling)" >&2
+    exit 2
+    ;;
+esac
 
-# The cleanup below deletes $CLUSTER, so never adopt a cluster that already exists.
-clusters=$(kind get clusters 2>/dev/null || true)
+# The cleanup below deletes $CLUSTER, so never adopt a cluster that already exists. A kind error stops the run here.
+clusters=$(kind get clusters)
 if grep -qx -- "$CLUSTER" <<<"$clusters"; then
   echo "FAIL kind cluster $CLUSTER already exists; use a new CLUSTER name (this script deletes its cluster on exit)" >&2
   exit 2
@@ -161,6 +163,18 @@ gw_apply_gateway() {
 gw_versions() {
   kubectl -n gw-e2e get gateway/web deploy/web-mimic svc/web-mimic -o json \
     | jq -r '[.items[] | .kind + "/" + .metadata.name + "=" + .metadata.resourceVersion] | join(" ")'
+}
+
+# gw_rollout <id>: deploy/web-mimic is rolled and only its new pods are left. `rollout status` ends while an old pod
+# still drains (MIMIC_GATEWAY_DRAIN_DELAY): it does not listen on a new port, and kube-proxy can still send it a
+# connection.
+gw_no_old_pods() {
+  kubectl -n gw-e2e get pods -l mimic.platform.io/gateway=web -o json \
+    | jq -e '.items | length == 2 and all(.metadata.deletionTimestamp == null)' >/dev/null
+}
+gw_rollout() {
+  kubectl -n gw-e2e rollout status deploy/web-mimic --timeout=60s >/dev/null || gw_fail "$1: deploy/web-mimic rollout did not finish"
+  wait_for 60 gw_no_old_pods || gw_fail "$1: an old gateway pod is still there 60 s after the rollout"
 }
 
 # controllers_ready: the number of Ready controller pods that are not being deleted.
@@ -934,7 +948,7 @@ gw_tls_programmed() {
     && $(gw_listener_cond gw-e2e gateway/web api Programmed) == "True Programmed" ]]
 }
 wait_for 60 gw_tls_programmed || gw_fail "gw_116: HTTPS listeners web and api are not Programmed: True within 60 s"
-kubectl -n gw-e2e rollout status deploy/web-mimic --timeout=60s >/dev/null || gw_fail "gw_116: deploy/web-mimic rollout did not finish"
+gw_rollout gw_116
 kubectl -n gw-e2e get svc web-mimic -o json | jq -e '.spec.ports[] | select(.name == "https-443" and .port == 443)' >/dev/null \
   || gw_fail "gw_116: Service web-mimic lacks port https-443"
 
@@ -1011,7 +1025,7 @@ late_status_resolved() {
   [[ $(gw_listener_cond gw-e2e gateway/web late ResolvedRefs) == "True ResolvedRefs" ]]
 }
 wait_for 60 late_status_resolved || gw_fail "gw_117: listener late is not ResolvedRefs: True"
-kubectl -n gw-e2e rollout status deploy/web-mimic --timeout=60s >/dev/null || gw_fail "gw_117: deploy/web-mimic rollout did not finish"
+gw_rollout gw_117
 gw_http_ok() {
   local got
   got=$(gw_py 15 req web-mimic.gw-e2e 80 alpha.gw.test / 1) || return 1
