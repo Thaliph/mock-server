@@ -5456,10 +5456,16 @@ the VM. These rules are different from the rules of a pod (§4):
   `mimic-redirect.service`. It runs as the user `mimic` with an empty `CapabilityBoundingSet` and
   `StateDirectory=mimic` (mode `0755`). `StartLimitIntervalSec=0` removes the limit of restarts.
 - The two units have `EnvironmentFile=/etc/mimic/mimic.env` and these settings:
-  - `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes` and `PrivateTmp=yes`;
+  - `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes` and
+    `PrivateDevices=yes`;
+  - `ProtectKernelTunables=yes`, `ProtectControlGroups=yes`, `ProtectKernelModules=yes` and
+    `ProtectKernelLogs=yes`;
   - `RestrictNamespaces=yes`, `RestrictSUIDSGID=yes` and `LockPersonality=yes`;
   - `SystemCallArchitectures=native`;
   - `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK`.
+
+  `scripts/e2e-vm-boot.sh` starts both units with these settings in a virtual machine (Debian 13). It
+  checks that the `Protect*` and `Private*` settings have their effect.
 - `mimic-app.conf` is a drop-in for the unit of the app. It sets the variables of §7.1 that point
   to `/var/lib/mimic/trust/host/`, and these dependencies:
   - `Requires=` and `After=` on `mimic-redirect.service`. If the redirection fails, the app does
@@ -8449,6 +8455,14 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
 - (#586) **A first start without the controller gives no TLS interception.** The sidecar and
   then the app must restart after the sidecar saved the root. Until then, outbound TLS is `live`
   in `none` and `discovery`, and closed in `mock` (§8).
+- (#860) **After a restart or a boot, the external sidecar intercepts no TLS for a short time.** With a
+  saved root, it is ready before it has its intermediate. This takes usually less than 1 s when the
+  controller answers. Until then, outbound TLS is `live` in `none` and `discovery`, and closed in
+  `mock` (§8).
+- (#860) **The start limit of systemd can keep the app of a virtual machine stopped.** After more
+  than 5 starts of `mimic-redirect.service` in 10 s, systemd refuses the next start. The app then
+  stays stopped (fail-closed). The operator runs `systemctl reset-failed` on
+  `mimic-redirect.service` and on the unit of the app, and then starts the app.
 - (#586) **The static sidecar uses the musl allocator.** Its latency and memory on a virtual
   machine can be different from the sidecar of the image (glibc). The benchmark of 2026-12-22
   (`docs/bench/2026-12-22-musl-allocator.md`) measured the same latency at 200 requests per

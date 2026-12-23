@@ -108,6 +108,7 @@ expect vm_15_systemd_analyze_drop_in_fails "systemd-analyze verify" "$(pack "$di
 for setting in Type=notify Restart=always Requires=mimic-redirect.service User=mimic NoNewPrivileges=yes \
   CapabilityBoundingSet= ProtectSystem=strict ProtectHome=yes PrivateTmp=yes StateDirectory=mimic \
   StateDirectoryMode=0755 EnvironmentFile=/etc/mimic/mimic.env \
+  PrivateDevices=yes ProtectKernelTunables=yes ProtectControlGroups=yes ProtectKernelModules=yes ProtectKernelLogs=yes \
   StartLimitIntervalSec=0 RestrictNamespaces=yes RestrictSUIDSGID=yes LockPersonality=yes \
   SystemCallArchitectures=native "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK"; do
   dir=$(stage amd64); sed -i "/^${setting//\//\\/}\$/d" "$dir/mimic-sidecar.service"
@@ -132,7 +133,8 @@ expect vm_15_redirect_not_root_fails "mimic-redirect.service: User" "$(pack "$di
 
 # The hardening of the redirect unit, its place in the boot, and its link to nftables.service.
 for setting in EnvironmentFile=/etc/mimic/mimic.env NoNewPrivileges=yes ProtectSystem=strict ProtectHome=yes \
-  PrivateTmp=yes RestrictNamespaces=yes RestrictSUIDSGID=yes LockPersonality=yes \
+  PrivateTmp=yes PrivateDevices=yes ProtectKernelTunables=yes ProtectControlGroups=yes ProtectKernelModules=yes \
+  ProtectKernelLogs=yes RestrictNamespaces=yes RestrictSUIDSGID=yes LockPersonality=yes \
   SystemCallArchitectures=native "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK" \
   Conflicts=shutdown.target PartOf=nftables.service ReloadPropagatedFrom=nftables.service \
   ExecReload=/usr/local/bin/mimic-init; do

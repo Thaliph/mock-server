@@ -240,6 +240,10 @@ about 30 minutes it does not intercept TLS, until it gets a new certificate. If 
 outage, it intercepts no TLS until the controller answers. In `discovery`, TLS calls then stay live and are not
 recorded. In `mock`, the sidecar closes them.
 
+**A restart of the sidecar.** With a saved root, the sidecar is ready before it gets its certificate from the
+controller. This takes usually less than 1 s. Until then, it intercepts no TLS: in `mock` it closes these calls, and in
+`discovery` they stay live and are not recorded. The same occurs at each boot.
+
 **A new TLS seed.** If the seed of the controller changes, for example because it leaked, the VM keeps the old root.
 The sidecar logs `tls ca mismatch`, and the application still trusts the old root.
 
@@ -319,6 +323,7 @@ request of the VM listener, with `listener: vm`, and counts it in `mimic_vm_api_
 | The sidecar log says that the address is in use | Another process holds the port 15001 or 15006. Find it with `ss -ltnp` as root and stop it. It can get the traffic of the application ([Operate](#operate)). |
 | Clients cannot reach the application | The firewall of the VM drops the connection of the client, or the loopback connection of the sidecar (step 5). |
 | The application stopped, or it does not start | `nftables.service` or `mimic-redirect.service` was stopped: start it, then start the application. Or `mimic-redirect.service` failed, so the rules are not installed: read its log. To start the application without mimic, stop the capture. |
+| `start request repeated too quickly` in the log of `mimic-redirect.service` | More than 5 starts in 10 s, for example by a tool that restarts `nftables.service` many times. The application stays stopped. Run `systemctl reset-failed mimic-redirect.service billing.service`, then start the application. |
 | TLS connections with `interception: no_ca` | The sidecar has no root certificate (step 6), or no current certificate from the controller. In `discovery` they pass through. In `mock` the sidecar closes them. |
 | TLS connections with `interception: client_rejected` | The application does not use the trust bundle. Correct it, then restart `mimic-sidecar.service`: the sidecar remembers the destination until it restarts. |
 
