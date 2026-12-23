@@ -201,7 +201,7 @@ jobs:
           path: archives/*
           retention-days: 1
 
-  # VM-15 (#860): as the vm-boot job of ci.yml, on the amd64 archive that publish signs.
+  # REL-06 (#860): as the vm-boot job of ci.yml, on the amd64 archive that publish signs.
   vm-boot:
     needs: [gates, archive]
     runs-on: ubuntu-24.04
