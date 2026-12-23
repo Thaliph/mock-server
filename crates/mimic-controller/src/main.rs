@@ -448,6 +448,7 @@ async fn run(config: Config) -> std::io::Result<()> {
     // server fails open after 2 s, so a client that holds all the slots makes pods start without a sidecar.
     let webhook_limits = tls::Limits {
         idle_timeout: webhook.request_timeout,
+        drain_kept_alive: true,
         ..limits
     };
     let webhook_server = if in_cluster {

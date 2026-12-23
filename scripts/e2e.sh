@@ -262,15 +262,7 @@ install() {
   helm upgrade --install "$RELEASE" deploy/helm/mimic -n "$NS" \
     --set image.repository="$repo" --set image.tag="$tag" --set image.pullPolicy=Never \
     --set inject.initImage.repository="$init_repo" --set inject.initImage.tag="$init_tag" \
-    "$@" --wait --timeout 4m && wait_for 60 controller_settled
-}
-
-# controller_settled: no controller pod is stopping. A stopping pod lives for its preStop sleep (HA-15) after
-# `--wait` and `rollout status` return, and a port-forward or a pod list must not take it.
-controller_settled() {
-  local pods
-  pods=$(kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o json) \
-    && [[ -z $(jq -r '.items[] | select(.metadata.deletionTimestamp) | .metadata.name' <<<"$pods") ]]
+    "$@" --wait --timeout 4m && wait_for 60 controller_settled "$NS"
 }
 
 # admin_forward: (re)starts the port-forward to the controller's admin port on localhost:18081.
@@ -711,14 +703,72 @@ check_kept() {
   [[ $(kubectl get mutatingwebhookconfiguration $RELEASE-injector -o jsonpath='{.webhooks[0].clientConfig.caBundle}') == "$ca_b64" ]] \
     || fail "inj_11: $1 changed the caBundle"
 }
+# HA-15: pod creations in a loop during the restarts and the upgrade (server-side dry run: no pod is made). A bare pod
+# that the webhook saw has the annotation mimic.platform.io/skipped; one that was admitted fail-open has none.
+ns_fresh inj-11 mimic.platform.io/inject=enabled
+wait_webhook_ready inj-11 || fail "ha_15: the injection webhook is not ready for inj-11"
+kubectl proxy --port=18447 >/dev/null 2>&1 &
+ha_15_proxy=$!
+PIDS+=("$ha_15_proxy")
+wait_for 30 curl -fs -o /dev/null localhost:18447/version || fail "ha_15: no kubectl proxy"
+python3 - >"$WORK/ha15.counts" <<'PY' &
+import http.client, json, signal, threading, time
+
+body = json.dumps({"apiVersion": "v1", "kind": "Pod", "metadata": {"generateName": "p-"},
+                   "spec": {"containers": [{"name": "c", "image": "example.invalid/x:1"}]}})
+stopping = []
+signal.signal(signal.SIGTERM, lambda *_: stopping.append(True))
+kinds = []
+
+def create():
+    conn = http.client.HTTPConnection("127.0.0.1", 18447, timeout=10)
+    while not stopping:
+        try:
+            conn.request("POST", "/api/v1/namespaces/inj-11/pods?dryRun=All", body, {"content-type": "application/json"})
+            response = conn.getresponse()
+            pod = json.loads(response.read())
+            if response.status != 201:
+                kinds.append("error")
+            else:
+                seen = "mimic.platform.io/skipped" in pod["metadata"].get("annotations", {})
+                kinds.append("seen" if seen else "missed")
+        except (OSError, http.client.HTTPException, ValueError):
+            kinds.append("error")
+            conn.close()
+        time.sleep(0.02)
+
+threads = [threading.Thread(target=create) for _ in range(4)]
+for thread in threads:
+    thread.start()
+while not stopping:
+    time.sleep(0.2)
+for thread in threads:
+    thread.join()
+print(kinds.count("seen"), kinds.count("missed"), kinds.count("error"))
+PY
+ha_15_loop=$!
+PIDS+=("$ha_15_loop")
+sleep 2
 kubectl -n "$NS" rollout restart deploy/$RELEASE-controller >/dev/null
 kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m
-wait_for 60 controller_settled || fail "inj_11: a stopping controller pod did not go away"
+wait_for 60 controller_settled "$NS" || fail "inj_11: a stopping controller pod did not go away"
 check_kept "a restart"
 install || fail "inj_11: helm upgrade"
 kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m
 check_kept "a helm upgrade"
+# The upgrade changes no pod: a second restart gives the loop two rolling updates.
+kubectl -n "$NS" rollout restart deploy/$RELEASE-controller >/dev/null
+kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m
+wait_for 60 controller_settled "$NS" || fail "ha_15: a stopping controller pod did not go away"
 wait_controller_pods 2
+kill "$ha_15_loop"
+wait "$ha_15_loop" || fail "ha_15: the loop of pod creations failed"
+kill "$ha_15_proxy"
+read -r ha_15_seen ha_15_missed ha_15_errors <"$WORK/ha15.counts" || fail "ha_15: no counts from the loop"
+(( ha_15_missed == 0 && ha_15_seen >= 100 )) \
+  || fail "ha_15: of the pod creations during the restarts and the upgrade, $ha_15_missed had no webhook answer ($ha_15_seen had one, $ha_15_errors failed)"
+kubectl delete namespace inj-11 --wait=false >/dev/null
+echo "ha_15: the webhook answered each of $ha_15_seen pod creations during two restarts and an upgrade ($ha_15_errors failed)"
 for pod in $(kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o name); do
   [[ $(serving_fp "$pod") == "$tls_fp" ]] || fail "inj_11: $pod serves another certificate after the upgrade"
 done
@@ -2084,7 +2134,7 @@ grep -q '"target":"sidecar_api"' "$logs" || fail "tls_26: no sidecar_api log lin
 log "tls_24: the seed survives a controller restart; the test namespaces are removed"
 kubectl -n "$NS" rollout restart deploy/$RELEASE-controller >/dev/null
 kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m
-wait_for 60 controller_settled || fail "tls_24: a stopping controller pod did not go away"
+wait_for 60 controller_settled "$NS" || fail "tls_24: a stopping controller pod did not go away"
 [[ $(seed_of) == "$seed0" ]] || fail "tls_24: the seed changed across a controller restart"
 kubectl -n tls-clients delete pods --all --wait=false >/dev/null
 kubectl delete namespace tls-clients tls-dest --wait=false >/dev/null

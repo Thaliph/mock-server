@@ -9,6 +9,11 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Upgrade notes
 
+- **Find pods without a sidecar after this upgrade (#881).** The old controller pods have no `preStop` sleep, so
+  this upgrade can still admit pods without a sidecar. After it, list them (wiki "Operations", "Pods without a
+  sidecar"; a `MimicWorkload` shows `ModeApplied` `False`, reason `PodsWithoutSidecar`) and run
+  `kubectl rollout restart` of their deployments.
+
 - **The controller exits `2` when `MIMIC_STORE_TTL` is less than 3 times `MIMIC_STATUS_INTERVAL` (#611).**
   A pinned mock asset stays in Valkey only while a status pass moves its expiry again. The check keeps
   a margin of three passes. The defaults (`30d` and `30s`) are far inside the limit, and the chart does not
@@ -346,7 +351,7 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Fixed
 
-- A rolling update of the controller no longer admits pods without a sidecar (HA-15, #881). The controller container has a `preStop` sleep of 5 s: a stopping pod answers the webhook while the Service removes its endpoint. Before, `helm upgrade` or a restart of the controller could give new pods no sidecar (23 of 19229 pod creations over 8 restarts in a test cluster).
+- A controller pod that stops still answers the webhook (HA-15, #881): the controller container has a `preStop` sleep of 5 s, while the Service removes its endpoint, and after `SIGTERM` a kept-alive webhook connection closes with its next answer. Before, `helm upgrade` or a restart of the controller could give new pods no sidecar (23 of 19229 pod creations over 8 restarts in a test cluster). Cases that stay: the upgrade that installs this change, `controller.replicas: 1` under an eviction, an endpoint removal slower than 5 s, a node loss.
 - Protocol detection reads the first bytes of a connection once (PRX-34, #788): a `Detector` keeps the point where the last read stopped, and parses a ClientHello only when its records can hold all of it. A 16 KiB request target, method or ClientHello in 1-byte TLS records, sent one byte per read, took 100 to 370 ms of CPU for each connection (release build); it takes less than 0.3 ms. The inbound refusal answer and the passthrough choice of `mock` look for the end of the head in the new bytes only. The verdicts do not change.
 - The gateway gives one client connection at most 8 routed requests in flight (GW-76, GW-77, #765): its HTTP/2 `SETTINGS_MAX_CONCURRENT_STREAMS` is 8, not 32 (HTTP/1 has one request at a time). Before, one HTTP/2 connection could hold 32 slots of the in-flight cap (`MIMIC_MAX_CONNECTIONS`) with slow bodies, so 16 slow connections stopped the routing of a pod with the defaults; now it takes 64. The client keeps its other requests until a stream closes; a stream sent before the client reads the gateway's `SETTINGS` can get `REFUSED_STREAM`, which is safe to retry. No new answer, metric or variable.
 - The route matcher of the gateway, the mesh and the faults (`GW-80` to `GW-82`, #780) reads the query and the header fields of a request once per selection, not once per match. On a 4 MiB gateway view, a request with a 60 000-byte query took 10.6 billion units of the test counter; it takes 236 thousand. The result does not change (GW-81). The matcher reads every query pair and keeps at most one value for each query item name, so a query item holds on the first valid pair of its name at any position (GW-82, #791: a first version read only the first 128 pairs, so 128 filler pairs before `debug=1` sent the request to a broader route while the backend still read `debug=1`).

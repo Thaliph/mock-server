@@ -251,6 +251,19 @@ every `MimicWorkload` back to `discovery` before a `helm rollback`, or recreated
 Running pods keep the sidecar version they were created with; `rollout restart` them to pick up a new
 one. The Valkey password Secret is kept across upgrades. The CRD is not removed or reset.
 
+**Wait before you restart your apps.** After `helm upgrade --wait` returns, a controller pod of the
+old version can still answer the webhook for some seconds, so a new pod can get the old sidecar.
+Restart your apps when this command shows no pod in `Terminating`:
+
+```bash
+kubectl -n mimic-system get pods -l app.kubernetes.io/name=mimic-controller
+```
+
+**The upgrade that adds the `preStop` sleep** of the controller (from `0.2.0-alpha.3` or earlier) can
+give pods without a sidecar: the old controller pods stop at once. After that upgrade, find these pods
+([Pods without a sidecar](Operations#pods-without-a-sidecar)) and restart their deployments. A
+`MimicWorkload` with such a pod has the condition `ModeApplied` `False`, reason `PodsWithoutSidecar`.
+
 ### Known issue: upgrading a chart installed from an earlier `main` build (#293)
 
 (This affects only a chart installed from `main` or a checkout before the change, for example a cluster left

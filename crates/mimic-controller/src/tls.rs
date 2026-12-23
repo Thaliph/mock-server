@@ -381,6 +381,7 @@ async fn connection(
     let inner = TowerToHyperService::new(router);
     let service = service_fn({
         let cycle = cycle.clone();
+        let stopping = stop.clone();
         move |mut request: hyper::Request<hyper::body::Incoming>| {
             let hold = Hold {
                 cycle: cycle.clone(),
@@ -389,14 +390,24 @@ async fn connection(
             };
             request.extensions_mut().insert(hold.clone());
             let (permit, slots) = (permit.clone(), slots.clone());
+            let stopping = stopping.clone();
             // The sidecar API limits by source; the other routes ignore it.
             request
                 .extensions_mut()
                 .insert(crate::sidecar_api::Peer(peer));
             let (answer, cycle) = (inner.call(request), cycle.clone());
             async move {
-                let response = answer.await;
+                let mut response = answer.await;
                 cycle.set(Phase::Idle(Instant::now()));
+                if limits.drain_kept_alive
+                    && *stopping.borrow()
+                    && let Ok(r) = &mut response
+                {
+                    r.headers_mut().insert(
+                        hyper::header::CONNECTION,
+                        hyper::header::HeaderValue::from_static("close"),
+                    );
+                }
                 if hold.released.load(std::sync::atomic::Ordering::SeqCst) {
                     match slots.try_acquire_owned() {
                         Ok(slot) => {
@@ -434,8 +445,17 @@ async fn connection(
             tracing::debug!("webhook connection closed: deadline passed");
         }
         () = async { let _ = stop.wait_for(|stop| *stop).await; } => {
-            connection.as_mut().graceful_shutdown();
-            let _ = connection.await;
+            if limits.drain_kept_alive {
+                // Closing now would lose a request that is on its way: the next answer says
+                // `connection: close`, and an idle connection ends at its idle deadline (HA-15).
+                tokio::select! {
+                    _ = connection.as_mut() => {}
+                    () = cycle.expired(limits) => {}
+                }
+            } else {
+                connection.as_mut().graceful_shutdown();
+                let _ = connection.await;
+            }
         }
     }
 }
