@@ -13,18 +13,30 @@
 # Exit status: the status of SCRIPT. 125: the harness failed (no /dev/kvm, another VM runs, no boot, the SSH connection was
 # lost). 2: usage. After each other status than 0, the console log of the guest is in $VM_CACHE/console.log.
 #
+# VM_OS=fedora boots Fedora 45 in place of Debian 13, for a test that needs its packages (Podman 6: scripts/e2e-compose-vm.sh).
+#
 # Environment: VM_CPUS (2, at most 4), VM_MEM (4096 MiB, at most 6144), VM_DISK (20G, sparse), VM_TIMEOUT (1800 s, the
-# life of the VM), VM_CACHE (target/vm: the verified Debian image, and the files of the VM while it runs).
+# life of the VM), VM_CACHE (target/vm: the verified image, and the files of the VM while it runs).
 #
 # Host: Linux amd64 with rootless Podman, curl and a /dev/kvm that the user can open. No root and no QEMU package: QEMU
 # runs in a rootless container with /dev/kvm as its only device, user-mode networking and no display. The container name
 # `mimic-vm` is the lock: a second VM is refused. The harness deletes the container and the files of the VM at its exit.
 set -euo pipefail
 
-BUILD=20261130-2678
-IMAGE=debian-13-genericcloud-amd64-$BUILD.qcow2
-URL=https://cloud.debian.org/images/cloud/trixie/$BUILD/$IMAGE
-SHA512=f5bb8e84eb2b99de53f38b2cfaad68364bdcebace3007235c367678f03b628d18b09fc20ee214c25c85a6f3e6eb4cdb68fce9978337e8939ca1f35d76ecf8407
+case ${VM_OS:-debian} in
+  debian)
+    BUILD=20261130-2678
+    IMAGE=debian-13-genericcloud-amd64-$BUILD.qcow2
+    URL=https://cloud.debian.org/images/cloud/trixie/$BUILD/$IMAGE
+    SHA512=f5bb8e84eb2b99de53f38b2cfaad68364bdcebace3007235c367678f03b628d18b09fc20ee214c25c85a6f3e6eb4cdb68fce9978337e8939ca1f35d76ecf8407
+    ;;
+  fedora) # the SHA-256 of the signed CHECKSUM file of Fedora was verified when this pin was made
+    IMAGE=Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2
+    URL=https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/$IMAGE
+    SHA512=5fdd9f8fe2c4668d2abc3b7e1b5e2a5d68334bbb42c0d1807848d09aa9fdfa733641d6665695da58da2bf2c0f864e3a6313adc65072dbd906448dbe96fbe6874
+    ;;
+  *) echo "usage: VM_OS must be debian or fedora" >&2; exit 2 ;;
+esac
 NAME=mimic-vm
 
 here=$(cd "$(dirname "$0")" && pwd)
