@@ -61,7 +61,7 @@ pub fn load(dir: &Path, now: SystemTime) -> io::Result<State> {
         |bytes| server_ca(bytes, now),
     )?;
     let name = "ca.pem";
-    if !holds(&shared.join(name), 0o644, &server_ca.ca_crt) {
+    if !holds(&shared, name, 0o644, &server_ca.ca_crt) {
         write(&shared, name, 0o644, &server_ca.ca_crt).map_err(|e| failed(name, &e))?;
         created.push(name);
     }
@@ -140,18 +140,29 @@ fn set_mode(file: &File, name: &str, mode: u32) -> io::Result<()> {
     if current == mode {
         return Ok(());
     }
-    if current & 0o777 & !mode != 0 {
-        tracing::warn!(file = name, "local state mode corrected");
-    }
+    warn_if_wide(name, current, mode);
     file.set_permissions(Permissions::from_mode(mode))
 }
 
-/// Whether the file at `path` has `mode` and holds `bytes`.
-fn holds(path: &Path, mode: u32, bytes: &[u8]) -> bool {
-    let as_written =
-        |data: fs::Metadata| data.is_file() && data.permissions().mode() & 0o7777 == mode;
-    fs::symlink_metadata(path).is_ok_and(as_written)
-        && fs::read(path).is_ok_and(|content| content == bytes)
+fn warn_if_wide(name: &str, current: u32, mode: u32) {
+    if current & 0o777 & !mode != 0 {
+        tracing::warn!(file = name, "local state mode corrected");
+    }
+}
+
+/// Whether the file `name` of `dir` has `mode` and holds `bytes`. If not, the caller replaces it.
+fn holds(dir: &Path, name: &str, mode: u32, bytes: &[u8]) -> bool {
+    let path = dir.join(name);
+    // The mode of a symbolic link is always wide: only that of a regular file counts.
+    let Some(data) = fs::symlink_metadata(&path)
+        .ok()
+        .filter(fs::Metadata::is_file)
+    else {
+        return false;
+    };
+    let current = data.permissions().mode() & 0o7777;
+    warn_if_wide(name, current, mode);
+    current == mode && fs::read(path).is_ok_and(|content| content == bytes)
 }
 
 /// Writes a temporary file, then renames it: a reader sees all the bytes or no file.
