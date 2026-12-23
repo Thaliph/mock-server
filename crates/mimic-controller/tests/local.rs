@@ -184,8 +184,14 @@ fn dcp_05_local_mode_starts_with_no_cluster_and_serves_the_workloads_file() {
     let (status, body) = http_get(ui, "/v1/resources");
     assert_eq!(status, 200);
     let kind = "MimicWorkload";
+    let mut body: Value = serde_json::from_str(&body).unwrap();
+    // The first status pass can be over, or not (DCP-09).
+    for workload in body["workloads"].as_array_mut().unwrap() {
+        let resource = workload["resources"][0].as_object_mut().unwrap();
+        resource.remove("status");
+    }
     assert_eq!(
-        serde_json::from_str::<Value>(&body).unwrap(),
+        body,
         json!({"workloads": [
             {"namespace": "local", "deployment": "back", "mode": "discovery",
              "resources": [{"kind": kind, "name": "back"}]},
@@ -888,6 +894,8 @@ fn dcp_09_the_status_is_that_of_an_external_workload_with_no_kubernetes_request(
         ("MIMIC_VALKEY_URL", &valkey),
         ("MIMIC_STATUS_INTERVAL", "1s"),
         ("MIMIC_STATUS_POD_WINDOW", "4s"),
+        // Each run leaves a deployment in the namespace `local` of the test Valkey.
+        ("MIMIC_STORE_MAX_DEPLOYMENTS", "100000"),
         ("KUBECONFIG", kubeconfig.to_str().unwrap()),
     ]);
     let ui = addr_of(&mut controller, "read api listening");
