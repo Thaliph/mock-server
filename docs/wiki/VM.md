@@ -48,7 +48,8 @@ chart. `--reuse-values` does not add them, so the upgrade can fail.
 | `vm.service.type` | `LoadBalancer` | `LoadBalancer` or `NodePort`. |
 | `vm.service.annotations` | `{}` | Annotations of the Service, for example for an internal load balancer. |
 
-A `NodePort` Service applies no source range. Thus `NodePort` needs `networkPolicy.enabled=true` and a network
+A `NodePort` Service applies no source range. A `LoadBalancer` Service also has a node port, and
+`loadBalancerSourceRanges` does not filter it. Thus `vm.enabled` needs `networkPolicy.enabled=true` and a network
 plugin that applies NetworkPolicies.
 
 The Service has `externalTrafficPolicy: Local`, so the controller sees the address of the VM. With `NodePort`,
@@ -115,9 +116,11 @@ FILE=mimic-external-<version>-linux-amd64.tar.gz
 gh release download "$TAG" -R Thaliph/mock-server -p "$FILE*"
 cosign verify-blob --bundle "$FILE.sigstore.json" \
   --certificate-identity "https://github.com/Thaliph/mock-server/.github/workflows/release.yml@refs/tags/$TAG" \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com "$FILE"
-tar -xzf "$FILE"
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com "$FILE" \
+  && tar -xzf "$FILE"
 ```
+
+Use cosign v3. With cosign v2 (2.4 or later), add `--new-bundle-format`.
 
 Then, as root, in the directory of the archive:
 
@@ -147,6 +150,25 @@ Edit `/etc/mimic/mimic.env`. The file `mimic.env.example` describes each variabl
 | `MIMIC_INBOUND_PORTS` | The inbound ports of the application, comma-separated. |
 | `MIMIC_ADMIN_ADDR` | `127.0.0.1:15100`. The admin port shows the recorded data. Keep it on the loopback address. |
 
+> **Warning:** the rules of mimic change the destination port of an inbound connection to 15006 before the firewall
+> of the VM filters it. A firewall rule for a port of `MIMIC_INBOUND_PORTS` does not match the connection of the
+> client any more.
+
+Before you start the capture, write each source limit on the original port of the connection. For example, to let
+only `10.20.0.0/24` and `fd00:20::/64` reach the port 8080, add these rules to your `input` chain:
+
+```text
+iifname != "lo" ct direction original ip saddr != 10.20.0.0/24 ct original proto-dst 8080 drop
+iifname != "lo" ct direction original ip6 saddr != fd00:20::/64 ct original proto-dst 8080 drop
+```
+
+- Accept the loopback interface: the sidecar connects to the application from the VM itself.
+- Remove or change an old drop rule on the port of the application, because it can drop this connection.
+- `ip saddr` limits IPv4 only. Thus there is a second rule, with `ip6 saddr`, for IPv6.
+- `ct direction original` spares the answers to calls of the VM to the port 8080 of another host.
+- If your firewall drops by default, accept only the allowed sources, for example with
+  `ip saddr 10.20.0.0/24 ct original proto-dst 8080 accept`.
+
 Do not start the services now. Step 6 starts them.
 
 ## 6. Let the application trust mimic, then start the capture
@@ -163,7 +185,8 @@ Install the drop-in **before** the capture starts. An application that does not 
 certificate of the sidecar. The sidecar then does not intercept this destination until the sidecar restarts.
 
 > **Warning:** from these commands, new connections of the listed UIDs and ports go to the sidecar. If the sidecar
-> does not run, these connections are refused. The commands restart the application.
+> does not run, these connections are refused, unless another user holds its ports (see [Operate](#operate)). The
+> commands restart the application.
 
 ```bash
 install -D -m 0644 mimic-app.conf /etc/systemd/system/billing.service.d/mimic-app.conf
@@ -176,9 +199,13 @@ Do not add `--now` to `systemctl enable`: the restart of the application starts 
 Install the drop-in for each unit that runs with a UID of `MIMIC_APP_UIDS`.
 
 The rules capture only the listed UIDs (outbound) and ports (inbound). Other traffic of the VM, SSH for example,
-does not change. Link-local addresses (`169.254.0.0/16` and `fe80::/10`) stay direct, so mimic never records a
-metadata service at such an address. Some metadata endpoints are not link-local. Check the addresses of your cloud
-provider.
+does not change. These addresses stay direct, so mimic never records a metadata service at one of them:
+
+- the link-local ranges `169.254.0.0/16` and `fe80::/10`;
+- `100.100.100.200` (Alibaba Cloud), `fd00:ec2::254` (AWS), `fd20:ce::254` (Google Cloud) and
+  `fd00:c1::a9fe:a9fe` (Oracle Cloud).
+
+A metadata service at another address is captured.
 
 An application reads its trust bundle when it starts. If the sidecar cannot get its root certificate in 10 s at
 its first start, it does not intercept TLS. In `discovery`, these calls stay live and are not recorded. In `mock`,
@@ -209,8 +236,31 @@ A certificate that the VM already holds stays valid for at most 1 hour. To revok
 remove `spec.vm` from the `MimicWorkload`.
 
 **If the controller cannot be reached,** the sidecar keeps its mode and its mock data, also after a restart. After
-about 30 minutes it does not intercept TLS, until it gets a new certificate. In `discovery`, TLS calls then stay
-live and are not recorded. In `mock`, the sidecar closes them.
+about 30 minutes it does not intercept TLS, until it gets a new certificate. If the sidecar restarts during the
+outage, it intercepts no TLS until the controller answers. In `discovery`, TLS calls then stay live and are not
+recorded. In `mock`, the sidecar closes them.
+
+**A new TLS seed.** If the seed of the controller changes, for example because it leaked, the VM keeps the old root.
+The sidecar logs `tls ca mismatch`, and the application still trusts the old root.
+
+Wait at least 2 minutes after the change of the seed: each controller replica reads the seed again each 60 seconds,
+and a VM can get the old root before that. Then, when the controller can be reached, run these commands on each VM
+as root:
+
+```bash
+rm /var/lib/mimic/state/root.pem
+systemctl restart mimic-sidecar.service
+systemctl restart billing.service
+```
+
+**Another workload.** Before a VM gets another workload, stop `mimic-sidecar.service` and delete `/var/lib/mimic`.
+It holds the root, the mode and the mock data of the old workload.
+
+**Other users of the VM.**
+
+> **Warning:** when the sidecar does not run, a local user can bind the ports 15001 and 15006. It then gets the
+> connections of the application, not redacted. Give no account on the VM to a user whom you do not trust with the
+> traffic of the application.
 
 **The firewall of the VM.** `nftables.service` deletes all `nft` rules when it starts. Thus the units of mimic
 follow it: a stop of `nftables.service` also stops the application, and a restart also restarts it. On a VM in
@@ -221,12 +271,24 @@ less than 1 s.
 > if `nftables.service` starts for the first time while the application runs, or if `mimic-init` fails after a
 > reload. To recover, run `systemctl restart mimic-redirect.service`. This also restarts the application.
 
-**Upgrade.** Replace the two binaries and restart `mimic-sidecar.service`. New connections are refused during the
-restart. The rules and the state stay.
+**Upgrade.** Verify the new archive (step 5). Replace the binaries and the units, then restart the redirection. This
+also restarts the sidecar and the application, and it installs the rules of the new release. The state stays. In the
+directory of the new archive, as root:
+
+```bash
+install -m 0755 mimic-sidecar mimic-init /usr/local/bin/
+install -m 0644 mimic-redirect.service mimic-sidecar.service /etc/systemd/system/
+install -m 0644 mimic-app.conf /etc/systemd/system/billing.service.d/mimic-app.conf
+systemctl daemon-reload
+systemctl restart mimic-redirect.service
+```
+
+Install the drop-in for each unit that has it.
 
 **Stop the capture.**
 
-> **Warning:** if you only stop `mimic-sidecar.service`, the rules stay. The listed connections are then refused.
+> **Warning:** if you only stop `mimic-sidecar.service`, the rules stay. The listed connections are then refused,
+> unless another user holds the ports of the sidecar.
 
 To run the application without mimic, do all these steps. Remove the drop-in of each unit first. With the
 drop-in, the next start of the application starts the capture again, and a stop of `mimic-redirect.service` also
@@ -240,6 +302,8 @@ MIMIC_REDIRECT_TARGET=host MIMIC_REDIRECT_ACTION=remove /usr/local/bin/mimic-ini
 systemctl restart billing.service
 ```
 
+To remove mimic, also delete the Secret of the instance, `/etc/mimic` and `/var/lib/mimic`.
+
 ## Troubleshooting
 
 Read the logs with `journalctl -u mimic-sidecar -u mimic-redirect`. The controller writes one line for each
@@ -252,6 +316,8 @@ request of the VM listener, with `listener: vm`, and counts it in `mimic_vm_api_
 | A certificate error | `MIMIC_CONTROLLER_CA` or `MIMIC_CONTROLLER_SERVER_NAME` is not correct. |
 | Connection timeouts to the controller | The source address is not in `vm.sourceRanges`, or the node of the `NodePort` runs no ready controller pod. |
 | All connections of the application are refused | The sidecar does not run. Read its log, or stop the capture. |
+| The sidecar log says that the address is in use | Another process holds the port 15001 or 15006. Find it with `ss -ltnp` as root and stop it. It can get the traffic of the application ([Operate](#operate)). |
+| Clients cannot reach the application | The firewall of the VM drops the connection of the client, or the loopback connection of the sidecar (step 5). |
 | The application stopped, or it does not start | `nftables.service` or `mimic-redirect.service` was stopped: start it, then start the application. Or `mimic-redirect.service` failed, so the rules are not installed: read its log. To start the application without mimic, stop the capture. |
 | TLS connections with `interception: no_ca` | The sidecar has no root certificate (step 6), or no current certificate from the controller. In `discovery` they pass through. In `mock` the sidecar closes them. |
 | TLS connections with `interception: client_rejected` | The application does not use the trust bundle. Correct it, then restart `mimic-sidecar.service`: the sidecar remembers the destination until it restarts. |

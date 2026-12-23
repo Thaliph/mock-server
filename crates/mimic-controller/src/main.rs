@@ -157,6 +157,9 @@ fn main() -> ExitCode {
     if let Some(code) = mimic_runtime::version_flag(BINARY, VERSION) {
         return code;
     }
+    if let Some(code) = mimic_runtime::ready_flag(BINARY, DEFAULT_ADMIN) {
+        return code;
+    }
     let config = match config(&Env::from_os()) {
         Ok(config) => config,
         Err(e) => return mimic_runtime::config_failure(BINARY, &e),

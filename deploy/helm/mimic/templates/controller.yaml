@@ -5,8 +5,8 @@
 {{- if not (has .Values.vm.service.type (list "LoadBalancer" "NodePort")) }}
 {{- fail "vm.service.type must be LoadBalancer or NodePort" }}
 {{- end }}
-{{- if and (eq .Values.vm.service.type "NodePort") (not .Values.networkPolicy.enabled) }}
-{{- fail "vm.service.type NodePort requires networkPolicy.enabled=true (NodePort applies no loadBalancerSourceRanges)" }}
+{{- if not .Values.networkPolicy.enabled }}
+{{- fail "vm.enabled requires networkPolicy.enabled=true: a NodePort Service, and the node port of a LoadBalancer (vm.service.type), apply no loadBalancerSourceRanges" }}
 {{- end }}
 {{- end }}
 apiVersion: v1

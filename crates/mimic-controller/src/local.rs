@@ -126,12 +126,12 @@ pub fn without_cluster(env: &Env) -> Env {
         "MIMIC_INJECT_INIT_IMAGE",
         "MIMIC_TLS_CA_SECRET",
     ] {
-        env.set(var, "unused");
+        env = env.with(var, "unused".to_string());
     }
-    if env.optional("MIMIC_MESH").is_none() {
-        env.set("MIMIC_MESH", "off");
+    match env.optional("MIMIC_MESH") {
+        Some(_) => env,
+        None => env.with("MIMIC_MESH", "off".to_string()),
     }
-    env
 }
 
 /// Puts the items (name and `spec`) in the caches that the watches fill in a cluster, through the same readers.

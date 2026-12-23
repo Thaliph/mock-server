@@ -20,14 +20,21 @@ use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use mimic_core::discovery::redact::Redactor;
+use mimic_runtime::metrics::Metrics;
 use mimic_runtime::testing::{Process, http_get, wait_status};
+use mimic_sidecar::egress::{EgressMetrics, Snapshot};
+use mimic_sidecar::listener::Direction;
+use mimic_sidecar::mock::Mock;
+use mimic_sidecar::mode::{ModeConfig, ModeState};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose,
     PKCS_ECDSA_P256_SHA256, PublicKeyData, SanType, SubjectPublicKeyInfo,
 };
 use serde_json::json;
 use time::OffsetDateTime;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -455,8 +462,8 @@ async fn vm_12_restarts_into_saved_mock_mode_when_controller_is_stopped() {
                     query: "",
                     req_headers: &[],
                     req_body: None,
-                    resp_headers: &[("content-type", "text/plain")],
-                    resp_body: Some(b"saved-mock-body"),
+                    resp_headers: &[("content-type", "application/json")],
+                    resp_body: Some(br#"{"saved":true}"#),
                     resp_trailers: &[],
                     resp_marks: &[],
                 },
@@ -519,14 +526,55 @@ async fn vm_12_restarts_into_saved_mock_mode_when_controller_is_stopped() {
         v["message"] == "mode changed" && v["mode"] == "mock" && v["source"] == "state"
     });
 
-    // Verify saved snapshot answers /hello with recorded 200 and /other with 599 without hitting upstream.
     let (status_code, summary) = http_get(admin2, "/egress");
     assert_eq!(status_code, 200);
     assert!(summary.contains(&format!("127.0.0.1:{}", up_addr.port())));
-    assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
-
     proc2.terminate();
     let _ = proc2.wait_exit(Duration::from_secs(5));
+
+    // The two requests. The binary learns a destination only from a redirect of the kernel, so they go
+    // through a listener of the test, which restores what the binary saved, as main.rs does.
+    let mut metrics = Metrics::new("sidecar", "test");
+    let config = ModeConfig {
+        state_file: trust_dir.join("state/mode"),
+        ..ModeConfig::default()
+    };
+    let snapshot = Snapshot::new(ModeState::start(&config, &mut metrics).await);
+    snapshot
+        .restore(
+            &trust_dir.join("state/egress.json"),
+            16 << 20,
+            &EgressMetrics::default(),
+        )
+        .await;
+    let mock = Mock::new(snapshot, 16, Redactor::default());
+    mock.register(&mut metrics);
+    let sidecar = common::fixture_configured(
+        Direction::Outbound,
+        move |_| Some(up_addr),
+        |shared| shared.with_mock(mock),
+    )
+    .await;
+
+    let recorded = get(sidecar.addr, "/hello", up_addr).await;
+    assert!(recorded.starts_with("HTTP/1.1 200 "), "{recorded}");
+    assert!(recorded.ends_with(r#"{"saved":true}"#), "{recorded}");
+    let other = get(sidecar.addr, "/never-recorded", up_addr).await;
+    assert!(other.starts_with("HTTP/1.1 599 "), "{other}");
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+/// One `GET` on a connection of its own; returns the whole answer.
+async fn get(sidecar: SocketAddr, path: &str, host: SocketAddr) -> String {
+    let mut stream = TcpStream::connect(sidecar).await.unwrap();
+    let request = format!("GET {path} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut answer))
+        .await
+        .expect("an answer within 5 s")
+        .unwrap();
+    String::from_utf8_lossy(&answer).into_owned()
 }
 
 /// The wiring of `prepare_external_tls`: its client renews below 30 min remaining, not at half of

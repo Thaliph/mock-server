@@ -1913,3 +1913,8 @@ fn vm_06_connection_cap_is_separate_from_in_cluster_listener() {
         assert!(closed_within(stream, TIMEOUT + Duration::from_secs(1)));
     }
 }
+
+#[test]
+fn dcp_12_ready_flag_probes_the_admin_listener() {
+    mimic_runtime::testing::check_ready_flag(BIN);
+}
