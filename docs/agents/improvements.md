@@ -199,3 +199,13 @@ Statuses:
   CPU contention (`>=10` iterations) with zero coalescing flakes while preserving failure when
   pacing is removed.
 - **Revert condition**: Revert the test assertion change without affecting sidecar runtime code.
+
+### IMP-015 — Guard blocks host-reaching containers and host session commands (2026-12-22)
+- **Status**: `proposed` (requested by the maintainer; adopted when the maintainer approves the PR; commit `50f34195`)
+- **Category**: `tooling-issue`
+- **Evidence**: an agent ran `docker run -d --privileged ... <image with CMD /sbin/init>` on the desktop;
+  the container's systemd took tty1 and ended the session. Reproducible safety defect (one is enough).
+- **Change**: `scripts/lib/guard-containers.py` (run by `guard-command.sh`) and one rule in `AGENTS.md` §5.
+  Not covered: an image whose default CMD is an init, commands inside a script file.
+- **Verification**: `test_guard_bash.sh` and `test_guard_command.sh` cases.
+- **Revert condition**: it blocks routine work that has no allowed alternative; fix the rule, or revert.
