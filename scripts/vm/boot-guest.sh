@@ -534,16 +534,23 @@ boot_2() {
   systemd-run -q --unit=squat-removal --uid=mallory python3 "$T/squat.py"
   systemd-run -q --unit=calls-removal --uid=billing bash -c \
     'for i in 1 2 3 4; do while :; do curl -s -o /dev/null --max-time 1 http://api.partner.test/in-removal; done & done; wait'
+  # The other user gets a request only if it is fast enough. This record of the rules when systemd frees the ports has no race.
+  mkdir -p /run/systemd/system/mimic-sidecar.socket.d
+  printf '[Socket]\nExecStopPost=/bin/bash -c "nft list table inet mimic >/dev/null 2>&1 && echo rules > %s/freed || echo none > %s/freed"\n' "$T" "$T" \
+    > /run/systemd/system/mimic-sidecar.socket.d/freed.conf
   wiki "MIMIC_REDIRECT_ACTION=remove"
+  [[ $(cat "$T/freed") == none ]] || fail "systemd freed the ports while the rules of mimic were there"
   without_mimic removed
+  # A call that waited in the queue ends only at its timeout of 1 s.
+  wait_for 5 live_call || fail "the application made no call after the removal: the control of the check fails"
   systemctl stop calls-removal
-  (( $(hits /in-removal) > 0 )) || fail "the application made no call during the removal: the control of the check fails"
   wait_for 5 squatted "took .* 15001 " || fail "the other user does not get the free ports: the control of the check fails"
   curl -s --max-time 2 http://127.0.0.1:15001/control || true
   wait_for 5 squatted "got 15001 .*/control" || fail "the other user logs no request: the control of the check fails"
   if squatted "got .*/in-removal"; then fail "during the removal, another user got a request of the application"; fi
   systemctl stop squat-removal
 }
+live_call() { (( $(hits /in-removal) > 0 )); }
 squatted() { journalctl -b -u squat-removal -o cat --no-pager | grep "$1" >/dev/null; }
 # without_mimic <id>: no rules of mimic, no unit of mimic, and an application with live calls.
 without_mimic() {
