@@ -1438,6 +1438,17 @@ render --set vm.enabled=true --set 'vm.sourceRanges={10.0.0.0/8}' --set vm.servi
   || fail "vm_07: MimicWorkload CRD status.mode.{instances,otherInstances} schema mismatch"
 echo "vm_07: VM listener values, Service, NetworkPolicy, NodePort guard, values-production.yaml, and CRD schema"
 
+# DCP-04 (#585): the keys that the parser of the workloads file accepts in `spec` are the properties of `spec` in the
+# MimicWorkload CRD, without `vm` and its children, which local mode refuses.
+printf '%s\n' "$crd_props" | yq -o=json -I=0 '.spec' | jq -r '
+  def keys_of($path): (.properties // {} | to_entries[] | "\($path).\(.key)" as $key | $key, (.value | keys_of($key))),
+    (.items // empty | keys_of($path));
+  del(.properties.vm) | keys_of("spec")' | LC_ALL=C sort > "$tmp/spec-keys.txt"
+[[ -s $tmp/spec-keys.txt ]] || fail "dcp_04: the MimicWorkload CRD has no property of spec"
+diff -u crates/mimic-core/src/local/spec_keys.txt "$tmp/spec-keys.txt" \
+  || fail "dcp_04: local::WorkloadsFile and the MimicWorkload CRD do not have the same keys of spec"
+echo "dcp_04: the parser of the workloads file accepts the keys of spec of the MimicWorkload CRD, without vm"
+
 # CHT-10: the rules of every Role and ClusterRole of the chart are the rules of scripts/rbac-allowlist.txt, no more and no
 # fewer. Six renders: five of CHT-10 (see CHT-10 in the spec), plus gw-on of GW-21 (the rules of the gateway).
 rbac_rules() { # rbac_rules <rendered file>: "Kind/name|apiGroups|resources|verbs|resourceNames" per rule, each list sorted
