@@ -110,3 +110,13 @@ grep -qF 'pinned-image.sh kind-node-keda' scripts/e2e-autoscaling.sh || { echo "
 echo "pins: the KEDA images match images/Dockerfile; the keda chart archive SHA-256 is the same in scripts/keda-chart.sh, the values and the spec; the e2e-autoscaling node is kind-node-keda"
 
 echo "pins: the e2e gRPC requirements are hashed; the Valkey image is the published digest, the Valkey exporter image, the Prometheus and Grafana images and the kind node image match images/Dockerfile"
+
+# DCP-19 (#585): the Docker Compose example has the Valkey image of the chart, and each image that is not of mimic by digest.
+example=$(sed -n 's/^ *image: //p' examples/docker-compose/*.yaml)
+[ "$(grep -c mimic-valkey <<<"$example")" = 1 ] && grep -qxF "$valkey_chart" <<<"$example" \
+  || { echo "examples/docker-compose does not use the Valkey image of values.yaml: $valkey_chart" >&2; exit 1; }
+if grep -vE '@sha256:[0-9a-f]{64}$|^\$\{MIMIC_(INIT_)?IMAGE:-' <<<"$example" >&2; then
+  echo "examples/docker-compose: the images above are not pinned by digest" >&2
+  exit 1
+fi
+echo "dcp_19: the images of examples/docker-compose are pinned, and its Valkey image is the one of the chart"

@@ -1,0 +1,484 @@
+#!/usr/bin/env bash
+# The local mode with Docker Compose (#585, spec §12.52 DCP-13 to DCP-18): the example examples/docker-compose, and back
+# as a second intercepted service. The commands of docs/wiki/Docker-Compose.md run first, as the page has them.
+# Usage: [E2E_RUNTIME=docker|podman] [SKIP_BUILD=0|1] [TAG=…] [IMAGE=…] [INIT_IMAGE=…] scripts/e2e-compose.sh
+# podman: rootless Podman 6 or later, with Docker Compose on an API socket that this script starts and stops.
+# The ports 8000 and 8080 of the loopback address must be free. The script deletes its project at exit. It uses no
+# privileged container, no namespace, device or system directory of the host. Exit 2 on a usage error.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+R=${E2E_RUNTIME:-docker}
+if (( $# > 0 )) || [[ $R != docker && $R != podman ]]; then
+  sed -n '4,5s/^# //p' "$0" >&2
+  exit 2
+fi
+
+TAG=${TAG:-compose-$(git rev-parse --short HEAD 2>/dev/null || echo dev)}
+IMAGE=${IMAGE:-ghcr.io/thaliph/mimic:$TAG}
+INIT_IMAGE=${INIT_IMAGE:-ghcr.io/thaliph/mimic-init:$TAG}
+APP_IMAGE=$(sed -n 's/^  image: //p' examples/docker-compose/compose.yaml)
+P=mimic-e2e-compose
+UI=http://127.0.0.1:8080
+FRONT=http://127.0.0.1:8000
+CANARY=dcp18-$(openssl rand -hex 16)
+export MIMIC_IMAGE=$IMAGE MIMIC_INIT_IMAGE=$INIT_IMAGE COMPOSE_PROJECT_NAME=$P
+
+PAGE=$PWD/docs/wiki/Docker-Compose.md
+BUILT=0
+SERVICE=""
+WORK=$(mktemp -d)
+EX=$WORK/examples/docker-compose
+BASE=compose.yaml
+TWO=$BASE:compose.mimic.yaml
+THREE=$TWO:../../scripts/e2e/compose/back.yaml
+
+log() { printf '\n==> %s\n' "$*"; }
+
+# shellcheck source=scripts/e2e/lib.sh
+source scripts/e2e/lib.sh
+
+# Podman writes warnings to stderr, and some calls below keep it.
+rt() { if [[ $R == podman ]]; then podman --log-level=error "$@"; else docker "$@"; fi; }
+# dc <arguments>: Docker Compose on the project of the suite, with the three files unless COMPOSE_FILE is set.
+dc() { (cd "$EX" && COMPOSE_FILE=${COMPOSE_FILE:-$THREE} docker compose "$@"); }
+# c <service>: the name of its container.
+c() { echo "$P-$1-1"; }
+
+cleanup() {
+  trap '' INT TERM
+  COMPOSE_FILE=$THREE dc down -v --remove-orphans -t 1 >/dev/null 2>&1 || true
+  [[ $BUILT == 0 ]] || docker rmi "$IMAGE" "$INIT_IMAGE" >/dev/null 2>&1 || true
+  [[ -z $SERVICE ]] || kill "$SERVICE" 2>/dev/null || true
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+fail() {
+  echo "FAIL $*" >&2
+  {
+    dc ps -a
+    for s in mimic-controller front-mimic-pod front-mimic front; do
+      echo "--- $s"
+      rt logs --tail 25 "$(c "$s")"
+    done
+  } >&2 2>&1 || true
+  exit 1
+}
+# A failed leak check prints no log: fail would print the value that the check has just found.
+leak() { echo "FAIL $*" >&2; exit 1; }
+
+# wiki <text>: runs the bash block of the wiki page that holds the text, as it is written, in the directory of the caller.
+# The variables that it exports stay set, as in the terminal of the reader.
+wiki() {
+  awk -v text="$1" '/^```/ { if (code && index(block, text)) { printf "%s", block; exit } code = ($0 == "```bash"); block = ""; next }
+    code { block = block $0 "\n" }' "$PAGE" > "$WORK/block.sh"
+  [[ -s $WORK/block.sh ]] || fail "dcp_20: the wiki page has no bash block with: $1"
+  sed 's/^/    $ /' "$WORK/block.sh"
+  grep '^export ' "$WORK/block.sh" > "$WORK/exports.sh" || true
+  # shellcheck disable=SC1091 # written above
+  source "$WORK/exports.sh"
+  bash -e "$WORK/block.sh"
+}
+
+# --- calls and probes ------------------------------------------------------------------------------------------------
+cat > "$WORK/get.py" <<'PY'
+# get.py <url> [seconds]: one GET, or GETs without a pause for some seconds. One line for each answer: its status, then
+# "mock" or "miss" for an answer of the mock. "fail <reason>" when there is no answer.
+import os, sys, time, urllib.error, urllib.request
+
+end = time.monotonic() + float(sys.argv[2] if len(sys.argv) > 2 else 0)
+while True:
+    request = urllib.request.Request(sys.argv[1], headers={"Authorization": "Bearer " + os.environ.get("CANARY", "")})
+    try:
+        try:
+            answer = urllib.request.urlopen(request, timeout=5)
+        except urllib.error.HTTPError as error:
+            answer = error
+        kind = " miss" if answer.headers.get("x-mimic-miss") else " mock" if answer.headers.get("x-mimic-match") else ""
+        print(f"{answer.status}{kind}", flush=True)
+    except OSError as error:
+        print("fail", getattr(error, "reason", error), flush=True)
+    if time.monotonic() >= end:
+        break
+PY
+cat > "$WORK/connect.py" <<'PY'
+# connect.py <host> <port>: "open", or the reason why a TCP connection fails.
+import socket, sys
+
+try:
+    socket.create_connection((sys.argv[1], int(sys.argv[2])), 3).close()
+    print("open")
+except OSError as error:
+    print(error.strerror or error)
+PY
+cat > "$WORK/state.py" <<'PY'
+# state.py: the gateway of each default route of this namespace, one per line.
+import socket, struct
+
+for line in open("/proc/net/route").read().splitlines()[1:]:
+    field = line.split()
+    if field[1] == field[7] == "00000000":
+        print(socket.inet_ntoa(struct.pack("<L", int(field[2], 16))))
+PY
+# get <service> <url> [seconds]: get.py in the container of the service.
+get() { rt exec -i -e CANARY="$CANARY" "$(c "$1")" python3 - "${@:2}" < "$WORK/get.py"; }
+# laptop <path>: the status of a call to the published port of front, "000" with no answer.
+laptop() { curl -s -o /dev/null --max-time 10 -w '%{http_code}' -H "Authorization: Bearer $CANARY" "$FRONT$1" || true; }
+# probe <service> <host> <port>: connect.py as UID 1337 in the namespace of the holder of the service.
+probe() {
+  rt run --rm -i --network "container:$(c "$1-mimic-pod")" --user 1337 --cap-drop ALL "$APP_IMAGE" \
+    python3 - "$2" "$3" < "$WORK/connect.py"
+}
+resolves() { rt exec "$(c "$1")" python3 -c 'import socket, sys; print(socket.gethostbyname(sys.argv[1]))' "$2" 2>/dev/null; }
+# address <service> <network>
+address() { rt inspect "$(c "$1")" | jq -er --arg n "${P}_$2" '.[0].NetworkSettings.Networks[$n].IPAddress | select(. != "")'; }
+# hits: the requests that users and provider got.
+hits() {
+  { rt logs "$(c users)"; rt logs "$(c provider)"; } 2>&1 | jq -R -s '[split("\n")[] | fromjson? | objects | select(.method)] | length'
+}
+started() { rt inspect -f '{{.State.StartedAt}}' "$(c "$1")"; }
+healthy() { [[ $(rt inspect "$(c "$1")" | jq -r '.[0].State.Health.Status') == healthy ]]; }
+rules() { rt exec "$(c front-mimic-pod)" /usr/sbin/nft list table inet mimic; }
+restarts() { rt inspect -f '{{.RestartCount}}' "$(c "$1")"; }
+restarted() { (( $(restarts "$1") > $2 )); }
+endpoints() { curl -fsS "$UI/v1/workloads/local/front/endpoints"; }
+# has_endpoint <jq boolean>
+has_endpoint() { endpoints | jq -e "any(.endpoints[]; $1)" >/dev/null; }
+# set_items <jq filter>: changes the workloads file with a rename of a new file.
+set_items() {
+  jq "$1" "$EX/mimic/workloads.json" > "$EX/mimic/new" && mv "$EX/mimic/new" "$EX/mimic/workloads.json"
+}
+set_front() { set_items "(.items[] | select(.metadata.name == \"front\")).spec |= ($1)"; }
+applied() {
+  curl -fsS "$UI/v1/resources" | jq -e 'any(.. | objects | select(.kind? == "MimicWorkload" and .name? == "front");
+    any(.. | objects | select(.type? == "ModeApplied"); .status == "True"))' >/dev/null
+}
+is() { [[ $(get front "$1") == "$2" ]]; }
+USERS=http://users:8080/users/1
+RATES=https://provider:8443/rates/1
+mocked() { is "$USERS" "200 mock" && is "$RATES" "200 mock"; }
+# no_live <what> <hits before>
+no_live() { [[ $(hits) == "$2" ]] || fail "$1: users or provider got a request"; }
+# blocked <what> <url>...: each call of front fails, with no answer of a server.
+blocked() {
+  local what=$1 url got
+  shift
+  for url in "$@"; do
+    got=$(get front "$url") || fail "$what: the call to $url did not run"
+    [[ $got == fail* ]] || fail "$what: front got '$got' from $url"
+  done
+}
+# end_main <service> <restarts before>: SIGTERM to PID 1 from inside its PID namespace, then the restart by the runtime.
+# The kernel kills the sender too, so its status says nothing.
+end_front() { rt exec "$(c front)" python3 -c 'import os; os.kill(1, 15)' >/dev/null 2>&1 || true; }
+end_sidecar() {
+  rt run --rm --pid "container:$(c front-mimic)" --network none --user 1337 --cap-drop ALL "$APP_IMAGE" \
+    python3 -c 'import os; os.kill(1, 15)' >/dev/null 2>&1 || true
+}
+
+# --- set-up ----------------------------------------------------------------------------------------------------------
+if [[ $R == podman ]]; then
+  [[ $(podman info --format '{{.Host.Security.Rootless}}') == true ]] || { echo "FAIL rootless Podman is necessary" >&2; exit 1; }
+  version=$(podman version --format '{{.Client.Version}}')
+  (( ${version%%.*} >= 6 )) || { echo "FAIL Podman 6 or later is necessary, this is $version" >&2; exit 1; }
+  podman system service -t 0 "unix://$WORK/podman.sock" > "$WORK/service.log" 2>&1 &
+  SERVICE=$!
+  wait_for 20 test -S "$WORK/podman.sock"
+  export DOCKER_HOST=unix://$WORK/podman.sock
+  echo "podman $version, docker compose $(docker compose version --short)"
+else
+  echo "docker $(docker version --format '{{.Server.Version}}'), docker compose $(docker compose version --short)"
+fi
+if [[ ${SKIP_BUILD:-0} != 1 ]]; then
+  log "build $IMAGE and $INIT_IMAGE"
+  rt build -q -t "$IMAGE" .
+  rt build -q -t "$INIT_IMAGE" --target init .
+  BUILT=1
+fi
+mkdir -p "$WORK/scripts/e2e" "$WORK/examples"
+cp -R examples/docker-compose "$WORK/examples/"
+cp -R scripts/e2e/apps scripts/e2e/compose "$WORK/scripts/e2e/"
+chmod -R u=rwX,go=rX "$WORK/examples" "$WORK/scripts" # a strict umask hides the files from the containers
+
+log "dcp_20: the example, with the commands of the wiki page"
+cd "$EX"
+wiki 'export COMPOSE_FILE=compose.yaml:compose.mimic.yaml
+docker compose up' > "$WORK/up.log" 2>&1 || { cat "$WORK/up.log" >&2; fail "dcp_20: the example does not start"; }
+wiki 'front/users/1'
+listed() { [[ $(wiki 'v1/workloads/local/front/endpoints' | grep -cE '^(inbound|outbound) GET ') -ge 4 ]]; }
+wait_for 30 listed || fail "dcp_20: the endpoints are not in the list"
+wiki '"mode": "mock"/'
+wait_for 30 mocked || fail "dcp_20: the mode mock does not start"
+wiki 'docker compose stop users provider' 2>&1 | tail -n 2
+[[ $(rt inspect -f '{{.State.Running}}' "$(c users)" "$(c provider)" | sort -u) == false ]] || fail "dcp_20: a real service runs"
+mocked || fail "dcp_20: no mock with the real services stopped"
+wiki 'front/users/1' || fail "dcp_20: front does not answer with the real services stopped"
+wiki '"mode": "mock"/"mode": "discovery"/' > "$WORK/up.log" 2>&1 || { cat "$WORK/up.log" >&2; fail "dcp_20: the return to discovery"; }
+live() { is "$USERS" 200 && is "$RATES" 200; }
+wait_for 30 live || fail "dcp_20: no live call after the return to discovery"
+wiki 'docker compose -f compose.yaml up' > "$WORK/up.log" 2>&1 || { cat "$WORK/up.log" >&2; fail "dcp_20: the project without mimic"; }
+live || fail "dcp_20: no live call without mimic"
+[[ $(rt ps -a --format '{{.Names}}' | grep -c "^$P-.*mimic") == 0 ]] || fail "dcp_20: a mimic container is left"
+wiki 'docker compose down -v' >/dev/null 2>&1
+[[ -z $(rt volume ls -q | grep "^$P" || true)$(rt ps -aq --filter "name=^$P") ]] || fail "dcp_20: a volume or a container is left"
+unset COMPOSE_FILE
+cd "$OLDPWD"
+echo "ok dcp_20"
+
+log "dcp_13: the project without mimic"
+COMPOSE_FILE=$BASE dc up -d --wait >/dev/null 2>&1 || fail "dcp_13: the project does not start without mimic"
+default_gateway() { rt exec -i "$(c "$1")" python3 - < "$WORK/state.py"; }
+# reach: the answer that each service of front and back gives, or its absence. The reason of a failure can change.
+reach() {
+  local from url got
+  for from in front back; do
+    for url in http://users:8080/users/9 https://provider:8443/rates/9 http://back:8080/users/9 http://front:8000/none; do
+      got=$(get "$from" "$url") || fail "dcp_13: the call from $from to $url did not run"
+      echo "$from $url ${got%% *}"
+    done
+  done
+}
+gateway=$(default_gateway front)
+[[ $gateway =~ ^[0-9.]+$ ]] || fail "dcp_13: front has no single default route without mimic: $gateway"
+[[ -z $(default_gateway back) ]] || fail "dcp_13: back has a default route without mimic"
+reach > "$WORK/reach.before"
+[[ $(grep -c ' 200$' "$WORK/reach.before") == 3 ]] || fail "dcp_13: the control is wrong: $(cat "$WORK/reach.before")"
+
+log "dcp_13: the project with mimic, front and back intercepted"
+set_items '.items += [.items[0] | .metadata.name = "back" | .spec.deployment = "back"]'
+dc up -d --wait > "$WORK/up.log" 2>&1 || { cat "$WORK/up.log" >&2; fail "dcp_13: the project does not start with mimic"; }
+for s in $(dc config --services); do healthy "$s" || fail "dcp_13: $s is not healthy"; done
+for s in front back; do
+  tables=$(rt exec "$(c "$s-mimic-pod")" /usr/sbin/nft list tables)
+  found -x "table inet mimic" <<<"$tables" || fail "dcp_13: the namespace of $s has no table inet mimic"
+done
+for name in users provider mimic-controller; do
+  resolves front "$name" >/dev/null || fail "dcp_13: front does not resolve $name"
+done
+[[ $(resolves users front) == "$(address front-mimic-pod web)" ]] || fail "dcp_13: users does not resolve front to its holder"
+
+log "dcp_13: egress, internal and separation"
+[[ $(default_gateway front) == "$gateway" ]] || fail "dcp_13: the default route of front changed"
+[[ -z $(default_gateway back) ]] || fail "dcp_13: back got a default route"
+reach > "$WORK/reach.after"
+diff "$WORK/reach.before" "$WORK/reach.after" >&2 || fail "dcp_13: front and back do not reach the same services as before"
+[[ $(probe back 192.0.2.1 80) == "Network is unreachable" ]] || fail "dcp_13: back has a route to the outside"
+users_ip=$(address users web)
+[[ $(probe back "$users_ip" 8080) != open ]] || fail "dcp_13: back reaches users"
+[[ $(probe front "$users_ip" 8080) == open ]] || fail "dcp_13: the probe does not reach users from front: the control is wrong"
+for name in back back-mimic-pod; do
+  if resolves front "$name"; then fail "dcp_13: front resolves $name"; fi
+done
+for ip in $(address back-mimic-pod private) $(address back-mimic-pod back-mimic); do
+  for port in 15006 8080; do
+    [[ $(probe front "$ip" "$port") != open ]] || fail "dcp_13: front reaches port $port of back"
+  done
+  got=$(get front "http://$ip:8080/users/1")
+  [[ $got != 200* ]] || fail "dcp_13: front got an answer of back"
+done
+for ip in $(address front-mimic-pod web) $(address front-mimic-pod front-mimic); do
+  for port in 15006 8000; do
+    [[ $(probe back "$ip" "$port") != open ]] || fail "dcp_13: back reaches port $port of front"
+  done
+done
+# One request of reach, from back to itself, is in the log of back: the control of the count.
+back_peers=$(rt logs "$(c back)" 2>/dev/null | jq -R -s '[split("\n")[] | fromjson? | objects | select(.path != "/users/9")] | length')
+[[ $back_peers == 0 ]] || fail "dcp_13: back got a request of front"
+for s in front back; do
+  [[ $(probe "$s" mimic-controller 8444) == open ]] || fail "dcp_13: the probe of $s does not reach mimic-controller"
+done
+
+log "dcp_13: the networks, the ports, the order of a restart, the containers and the images"
+network() {
+  rt network inspect "${P}_$1" | jq -r --arg p "$P-" '.[0] | "\([.Internal, .internal] | map(values)[0]) "
+    + ([(.Containers // .containers)[] | (.Name // .name) | ltrimstr($p) | rtrimstr("-1")] | sort | join(" "))'
+}
+want_network() {
+  local got
+  got=$(network "$1")
+  [[ $got == "$2" ]] || fail "dcp_13: the network $1 is '$got', want '$2'"
+}
+want_network front-mimic "true front-mimic-pod mimic-controller"
+want_network back-mimic "true back-mimic-pod mimic-controller"
+want_network mimic-store "true mimic-controller mimic-valkey"
+want_network mimic-ui "false mimic-controller"
+ports=$(dc ps --format json | jq -rs 'flatten | [.[] | .Service as $s | .Publishers[]? | select(.PublishedPort > 0)
+  | "\($s) \(.URL):\(.PublishedPort)"] | unique | join(", ")')
+[[ $ports == "front-mimic-pod 127.0.0.1:8000, mimic-controller 127.0.0.1:8080" ]] || fail "dcp_13: the published ports are: $ports"
+dc config --format json | jq -e '.services | [.front, .back, ."front-mimic", ."back-mimic"]
+  | all(.[]; .depends_on | to_entries | map(select(.key | test("-mimic(-pod)?$"))) | length >= 1 and all(.[]; .value.restart == true))' \
+  >/dev/null || fail "dcp_13: a depends_on item has no restart: true"
+for s in mimic-valkey mimic-controller front-mimic-pod front-mimic back-mimic-pod back-mimic; do
+  want=""
+  [[ $s != *-pod ]] || want=NET_ADMIN
+  rt inspect "$(c "$s")" | jq -e --arg want "$want" '.[0].HostConfig | .ReadonlyRootfs == true and (.Privileged | not)
+    and any(.SecurityOpt[]?; startswith("no-new-privileges"))
+    and ([.CapAdd[]? | ltrimstr("CAP_")] | join(" ")) == $want' >/dev/null || fail "dcp_13: the container of $s is not confined"
+done
+[[ $(rt inspect -f '{{.Config.User}}' "$(c mimic-valkey)") == 999:1000 ]] || fail "dcp_13: the user of mimic-valkey"
+for s in front back; do
+  caps=$(rt run --rm --pid "container:$(c "$s-mimic-pod")" --network none --user 1337 --cap-drop ALL "$APP_IMAGE" python3 -c '
+import glob
+print({line.split()[1] for f in glob.glob("/proc/1/task/*/status") for line in open(f) if line.startswith("CapEff")})')
+  [[ $caps == "{'0000000000000000'}" ]] || fail "dcp_13: a thread of the holder of $s has capabilities: $caps"
+done
+valkey=$(sed -n 's/^    image: \(.*mimic-valkey.*\)/\1/p' "$EX/compose.mimic.yaml")
+images=$(for s in $(dc config --services); do rt inspect -f '{{.Config.Image}}' "$(c "$s")"; done | sort -u)
+[[ $images == "$(printf '%s\n' "$IMAGE" "$INIT_IMAGE" "$valkey" "$APP_IMAGE" | sort)" ]] || fail "dcp_13: the images are: $images"
+echo "ok dcp_13"
+
+log "dcp_14: discovery, inbound and outbound"
+front_loops() {
+  rt exec "$(c front)" python3 -c '
+import urllib.request
+text = urllib.request.urlopen("http://127.0.0.1:15100/metrics", timeout=5).read().decode()
+print(sum(float(l.split()[-1]) for l in text.splitlines() if l.startswith("mimic_tcp_connections_total") and "result=\"loop\"" in l))'
+}
+loops=$(front_loops)
+for i in 1 2 3; do
+  [[ $(laptop "/front/users/$i") == 200 ]] || fail "dcp_14: a call from the laptop"
+  [[ $(get users "http://front:8000/front/provider/rates/$i") == 200 ]] || fail "dcp_14: a call from users to front"
+  is "http://front:8000/front/provider/own/$i" 200 || fail "dcp_14: front does not answer a call to its own alias"
+done
+rt logs "$(c front)" 2>&1 | found '"path": "/front/provider/own/1"' || fail "dcp_14: front did not get the call to its own alias"
+wait_for 30 has_endpoint '.direction == "outbound" and (.authority | startswith("users")) and (.template | startswith("/users/{"))' \
+  || fail "dcp_14: no outbound template of users"
+wait_for 30 has_endpoint '.direction == "outbound" and (.authority | startswith("provider")) and (.template | startswith("/rates/{"))' \
+  || fail "dcp_14: no outbound template of provider"
+for path in /front/users/ /front/provider/rates/ /front/provider/own/; do
+  wait_for 30 has_endpoint ".direction == \"inbound\" and (.template | startswith(\"$path{\"))" || fail "dcp_14: no inbound template $path"
+done
+[[ $(front_loops) == "$loops" ]] || fail "dcp_14: a call to the own alias is a loop"
+curl -fsS "$UI/v1/workloads/local/front/openapi" | jq -e '.documents | length >= 3' >/dev/null || fail "dcp_14: the OpenAPI documents"
+[[ $(curl -s -o /dev/null -w '%{http_code}' "$UI/ui/") == 200 ]] || fail "dcp_14: the UI page"
+echo "ok dcp_14"
+
+log "dcp_15: mock with a pinned asset"
+{ is "$USERS" 200 && is "$RATES" 200; } || fail "dcp_15: a live call of front"
+sleep 12 # two pushes: the calls above are in the store
+asset=$(curl -fsS -X POST -H 'Content-Type: application/json' "$UI/v1/workloads/local/front/assets" | jq -r .asset)
+[[ $asset =~ ^[0-9a-f]{64}$ ]] || fail "dcp_15: no asset: $asset"
+set_front ".mode = \"mock\" | .mock = {\"match\": \"strict\", \"asset\": \"$asset\"}"
+mock_on() { [[ $(get front http://users:8080/never/recorded) == "599 miss" ]]; }
+wait_for 15 mock_on || fail "dcp_15: a call that the mock does not know has no 599 with x-mimic-miss"
+# The polls above were live until the mode changed.
+before=$(hits)
+mocked || fail "dcp_15: the recorded calls have no answer of the mock"
+[[ $(laptop /front/users/1) == 200 && $(laptop /front/provider/rates/1) == 200 ]] || fail "dcp_15: a call through front"
+no_live dcp_15 "$before"
+wait_for 60 applied || fail "dcp_15: ModeApplied is not True"
+echo "ok dcp_15"
+
+log "dcp_17: the sidecar is stopped"
+rt stop "$(c front-mimic)" >/dev/null
+blocked "dcp_17: sidecar stopped" "$USERS" "$RATES"
+[[ $(laptop /front/users/1) == 000 ]] || fail "dcp_17: the published port of front answers with no sidecar"
+rt start "$(c front-mimic)" >/dev/null
+wait_for 90 mocked || fail "dcp_17: no mock after the start of the sidecar"
+no_live "dcp_17: sidecar stopped" "$before"
+
+log "dcp_17: the sidecar ends, with no controller"
+rt stop "$(c mimic-controller)" >/dev/null
+front_start=$(started front)
+count=$(restarts front-mimic)
+rules > "$WORK/rules.before"
+get front "$USERS" 25 > "$WORK/calls" & calls=$!
+sleep 2
+end_sidecar
+wait_for 30 restarted front-mimic "$count" || fail "dcp_17: the runtime did not restart the sidecar"
+wait_for 30 healthy front-mimic || fail "dcp_17: the sidecar is not healthy with no controller"
+wait "$calls"
+if grep -vE '^(200 mock|fail .*)$' "$WORK/calls" >&2; then fail "dcp_17: a call during the restart got another answer"; fi
+[[ $(grep -c '^fail' "$WORK/calls") -ge 1 && $(tail -n 1 "$WORK/calls") == "200 mock" ]] || fail "dcp_17: the loop did not see the restart"
+[[ $(restarts front-mimic) == $((count + 1)) ]] || fail "dcp_17: the RestartCount of the sidecar"
+[[ $(started front) == "$front_start" ]] || fail "dcp_17: front restarted"
+rules | diff "$WORK/rules.before" - >&2 || fail "dcp_17: the rules changed"
+rt logs "$(c front-mimic)" 2>&1 | jq -R -s -e 'any(split("\n")[] | fromjson? | objects; .message == "mode changed" and .source == "state")' \
+  >/dev/null || fail "dcp_17: the sidecar did not start from its saved mode"
+is "$USERS" "200 mock" || fail "dcp_17: no mock of users with no controller"
+blocked "dcp_17: no controller" "$RATES"
+no_live "dcp_17: sidecar exit" "$before"
+
+log "dcp_17: the controller is back"
+rt start "$(c mimic-controller)" >/dev/null
+wait_for 90 mocked || fail "dcp_17: no mock of provider after the return of the controller"
+
+log "dcp_17: the holder restarts"
+sidecar_start=$(started front-mimic)
+rt restart "$(c front-mimic-pod)" >/dev/null
+[[ $(started front-mimic) == "$sidecar_start" && $(started front) == "$front_start" ]] || fail "dcp_17: the sidecar or front restarted"
+blocked "dcp_17: holder restarted" "$USERS" "$RATES"
+[[ $(laptop /front/users/1) == 000 ]] || fail "dcp_17: the published port of front answers after a restart of the holder"
+count=$(restarts front)
+end_front
+wait_for 30 restarted front "$count" || fail "dcp_17: the runtime did not restart front"
+rules >/dev/null || fail "dcp_17: the new namespace has no rules"
+blocked "dcp_17: front in the new namespace" "$USERS" "$RATES"
+
+log "dcp_17: the recovery"
+no_live "dcp_17: holder restart" "$before"
+dc restart >/dev/null 2>&1 || fail "dcp_17: docker compose restart failed"
+order=$(for s in front-mimic-pod front-mimic front; do echo "$(rt inspect "$(c "$s")" | jq -r '.[0].State.StartedAt') $s"; done)
+[[ $(sort <<<"$order") == "$order" ]] || fail "dcp_17: the order of the restarts is: $order"
+wait_for 90 mocked || fail "dcp_17: no mock after docker compose restart"
+no_live "dcp_17: recovery" "$before"
+echo "ok dcp_17"
+
+log "dcp_18: the local token and the canary"
+rt run --rm -v "${P}_mimic-shared:/shared:ro" --network none --user 65532 --cap-drop ALL "$APP_IMAGE" cat /shared/token > "$WORK/token"
+[[ $(wc -c < "$WORK/token") -ge 43 ]] || leak "dcp_18: no local token to look for"
+if dc exec -T front cat /var/run/mimic/shared/token >/dev/null 2>&1; then leak "dcp_18: front reads the local token"; fi
+found -F "$CANARY" <<<"$CANARY" || leak "dcp_18: the control of the search"
+for s in $(dc config --services); do
+  if rt inspect "$(c "$s")" | found -F -f "$WORK/token"; then leak "dcp_18: the configuration of $s holds the local token"; fi
+  rt logs "$(c "$s")" > "$WORK/log" 2>&1
+  [[ -s $WORK/log || $s != *mimic* ]] || leak "dcp_18: no log of $s"
+  if found -F -f "$WORK/token" "$WORK/log"; then leak "dcp_18: the log of $s holds the local token"; fi
+  if found -F "$CANARY" "$WORK/log"; then leak "dcp_18: the log of $s holds the canary"; fi
+done
+for s in front-mimic back-mimic; do
+  if rt inspect "$(c "$s")" | jq -r '.[0].Mounts[] | "\(.Name) \(.Destination)"' | found 'mimic-state\|/var/lib/mimic'; then
+    fail "dcp_18: $s mounts the state of the controller"
+  fi
+done
+echo "ok dcp_18"
+
+log "dcp_16: export, a new project, import"
+(umask 077; curl -fsS "$UI/v1/workloads/local/front/assets/$asset" > "$WORK/asset.json")
+if found -F "$CANARY" "$WORK/asset.json"; then leak "dcp_16: the asset file holds the canary"; fi
+dc down -v >/dev/null 2>&1
+set_front '.mode = "discovery" | del(.mock)'
+dc up -d --wait >/dev/null 2>&1 || fail "dcp_16: the new project does not start"
+import() {
+  curl -s -o "$WORK/answer" -w '%{http_code}' -X PUT -H 'Content-Type: application/json' --data-binary "@$WORK/asset.json" \
+    "$UI/v1/workloads/local/front/assets/$asset"
+}
+[[ $(import) == 403 && $(jq -r .error "$WORK/answer") == workload ]] || fail "dcp_16: the import with no assetImport: $(cat "$WORK/answer")"
+set_front '.mock = {"assetImport": true}'
+imported() { [[ $(import) == 201 ]]; }
+wait_for 15 imported || fail "dcp_16: the import: $(cat "$WORK/answer")"
+[[ $(import) == 200 ]] || fail "dcp_16: the second import: $(cat "$WORK/answer")"
+cp "$WORK/asset.json" "$EX/front.mimic-asset.json"
+(cd "$EX" && export ASSET=$asset && wiki 'curl -fsS -X PUT') || fail "dcp_16: the import with the command of the wiki page"
+set_front ".mode = \"mock\" | .mock.asset = \"$asset\""
+wait_for 15 mock_on || fail "dcp_16: the mock does not start"
+before=$(hits)
+mocked || fail "dcp_16: the recorded calls have no answer of the mock"
+no_live dcp_16 "$before"
+echo "ok dcp_16"
+
+log "dcp_17: the holder cannot install the rules"
+dc down -v >/dev/null 2>&1
+if COMPOSE_FILE=$THREE:../../scripts/e2e/compose/no-rules.yaml dc up -d --wait >/dev/null 2>&1; then
+  fail "dcp_17: the project starts with no rules"
+fi
+rt logs "$(c front-mimic-pod)" 2>&1 | found '"level":"ERROR"' || fail "dcp_17: the holder wrote no error"
+[[ $(rt inspect -f '{{.State.Running}}' "$(c front)") == false ]] || fail "dcp_17: front runs with no rules"
+[[ $(laptop /front/users/1) == 000 ]] || fail "dcp_17: front answers with no rules"
+echo "ok dcp_17: no rules"
+
+echo
+echo "ok e2e-compose: all checks passed on $R"
