@@ -1,0 +1,195 @@
+# The monitoring of the mesh comparison (#844): the same for every configuration, in a namespace without a mesh.
+# scripts/bench-mesh.sh replaces __CONFIG__ and the images (__PROMETHEUS_IMAGE__, __NODE_EXPORTER_IMAGE__, __GRAFANA_IMAGE__). No host path is mounted:
+# /proc and /sys of a pod already show the CPU, the memory and the temperature of the whole machine.
+apiVersion: v1
+kind: Namespace
+metadata: {name: monitoring}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: prometheus, namespace: monitoring}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: bench-prometheus}
+rules:
+  - {apiGroups: [""], resources: [nodes, pods], verbs: [get, list, watch]}
+  - {apiGroups: [""], resources: [nodes/metrics], verbs: [get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: bench-prometheus}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: bench-prometheus}
+subjects: [{kind: ServiceAccount, name: prometheus, namespace: monitoring}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: prometheus, namespace: monitoring}
+data:
+  prometheus.yml: |
+    global: {scrape_interval: 10s, scrape_timeout: 8s}
+    scrape_configs:
+      # CPU and memory of every container: the application, the proxies and the control planes.
+      - job_name: cadvisor
+        scheme: https
+        metrics_path: /metrics/cadvisor
+        authorization: {credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token}
+        tls_config: {insecure_skip_verify: true} # the kubelet of kind has a self-signed certificate
+        kubernetes_sd_configs: [{role: node}]
+        relabel_configs: [{target_label: config, replacement: __CONFIG__}]
+        metric_relabel_configs:
+          - {source_labels: [__name__], regex: container_cpu_usage_seconds_total|container_memory_working_set_bytes, action: keep}
+          - {source_labels: [container], regex: "|POD", action: drop}
+          - {regex: id|name|image|cpu, action: labeldrop}
+      # The gateway and the data plane (sidecars, waypoint, ztunnel), each on its own metrics port.
+      - job_name: proxy
+        kubernetes_sd_configs: [{role: pod}]
+        relabel_configs:
+          - {source_labels: [__meta_kubernetes_pod_phase], regex: Running, action: keep}
+          - {source_labels: [__meta_kubernetes_pod_container_name], regex: mimic-sidecar|gateway|istio-proxy|linkerd-proxy|traefik, action: keep}
+          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: (?:mimic-sidecar|gateway);(.+), target_label: __address__, replacement: "$1:15100"}
+          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: istio-proxy;(.+), target_label: __address__, replacement: "$1:15020"}
+          - {source_labels: [__meta_kubernetes_pod_container_name], regex: istio-proxy, target_label: __metrics_path__, replacement: /stats/prometheus}
+          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: linkerd-proxy;(.+), target_label: __address__, replacement: "$1:4191"}
+          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: traefik;(.+), target_label: __address__, replacement: "$1:9100"}
+          - {source_labels: [__meta_kubernetes_namespace], target_label: namespace}
+          - {source_labels: [__meta_kubernetes_pod_name], target_label: pod}
+          - {source_labels: [__meta_kubernetes_pod_label_app], target_label: app}
+          - {source_labels: [__meta_kubernetes_pod_container_name], target_label: container}
+          - {source_labels: [__meta_kubernetes_pod_container_name], regex: (mimic-sidecar), target_label: job} # as the chart names it
+          - {target_label: config, replacement: __CONFIG__}
+      - job_name: control
+        kubernetes_sd_configs: [{role: pod}]
+        relabel_configs:
+          - {source_labels: [__meta_kubernetes_namespace], regex: mimic-system|istio-system|linkerd, action: keep}
+          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: discovery;(.+), target_label: __address__, replacement: "$1:15014"}
+          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: controller;(.+), target_label: __address__, replacement: "$1:8081"}
+          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: identity;(.+), target_label: __address__, replacement: "$1:9990"}
+          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: destination;(.+), target_label: __address__, replacement: "$1:9996"}
+          - {source_labels: [__meta_kubernetes_pod_container_name], regex: discovery|controller|identity|destination, action: keep}
+          - {source_labels: [__meta_kubernetes_namespace], target_label: namespace}
+          - {source_labels: [__meta_kubernetes_pod_name], target_label: pod}
+          - {source_labels: [__meta_kubernetes_pod_container_name], target_label: container}
+          - {source_labels: [__meta_kubernetes_namespace], regex: mimic-system, target_label: job, replacement: mimic-controller}
+          - {target_label: config, replacement: __CONFIG__}
+      - job_name: node
+        static_configs: [{targets: ["node-exporter:9100"], labels: {config: __CONFIG__}}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: prometheus, namespace: monitoring}
+spec:
+  selector: {matchLabels: {app: prometheus}}
+  template:
+    metadata: {labels: {app: prometheus}}
+    spec:
+      serviceAccountName: prometheus
+      securityContext: {runAsNonRoot: true, runAsUser: 65534, fsGroup: 65534, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: prometheus
+          image: __PROMETHEUS_IMAGE__
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --web.enable-remote-write-receiver # k6 writes its metrics here
+            - --web.enable-admin-api # the snapshot at the end of a visit
+          ports: [{containerPort: 9090}]
+          readinessProbe: {httpGet: {path: /-/ready, port: 9090}}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: config, mountPath: /etc/prometheus}
+            - {name: data, mountPath: /prometheus}
+      volumes:
+        - {name: config, configMap: {name: prometheus}}
+        - {name: data, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: prometheus, namespace: monitoring}
+spec:
+  type: NodePort
+  selector: {app: prometheus}
+  ports: [{port: 9090, nodePort: 30090}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: node-exporter, namespace: monitoring}
+spec:
+  selector: {matchLabels: {app: node-exporter}}
+  template:
+    metadata: {labels: {app: node-exporter}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65534, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: node-exporter
+          image: __NODE_EXPORTER_IMAGE__
+          args: [--collector.disable-defaults, --collector.cpu, --collector.cpufreq, --collector.hwmon, --collector.loadavg, --collector.meminfo]
+          ports: [{containerPort: 9100}]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: node-exporter, namespace: monitoring}
+spec:
+  selector: {app: node-exporter}
+  ports: [{port: 9100}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: grafana, namespace: monitoring}
+data:
+  datasource.yml: |
+    apiVersion: 1
+    datasources: [{name: Prometheus, type: prometheus, uid: bench, url: "http://prometheus:9090", isDefault: true}]
+  dashboards.yml: |
+    apiVersion: 1
+    providers: [{name: bench, type: file, options: {path: /dashboards}}]
+---
+# Grafana without a login: only the machine itself reaches the NodePort. The ConfigMap dashboards is made of
+# grafana/mesh-comparison.json and of two dashboards of the chart.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: grafana, namespace: monitoring}
+spec:
+  selector: {matchLabels: {app: grafana}}
+  template:
+    metadata: {labels: {app: grafana}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, fsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: grafana
+          image: __GRAFANA_IMAGE__
+          env:
+            - {name: GF_AUTH_ANONYMOUS_ENABLED, value: "true"}
+            - {name: GF_AUTH_DISABLE_LOGIN_FORM, value: "true"}
+            - {name: GF_ANALYTICS_REPORTING_ENABLED, value: "false"}
+            - {name: GF_ANALYTICS_CHECK_FOR_UPDATES, value: "false"}
+            - {name: GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES, value: "false"}
+            - {name: GF_PLUGINS_PREINSTALL_DISABLED, value: "true"}
+            - {name: GF_PATHS_DATA, value: /data}
+            - {name: GF_PATHS_LOGS, value: /data/log}
+            - {name: GF_PATHS_PLUGINS, value: /data/plugins}
+          ports: [{containerPort: 3000}]
+          readinessProbe: {httpGet: {path: /api/health, port: 3000}}
+          resources: {limits: {memory: 512Mi}}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: config, mountPath: /etc/grafana/provisioning/datasources/bench.yml, subPath: datasource.yml}
+            - {name: config, mountPath: /etc/grafana/provisioning/dashboards/bench.yml, subPath: dashboards.yml}
+            - {name: dashboards, mountPath: /dashboards}
+            - {name: data, mountPath: /data}
+            - {name: data, mountPath: /tmp}
+      volumes:
+        - {name: config, configMap: {name: grafana}}
+        - {name: dashboards, configMap: {name: dashboards}}
+        - {name: data, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: grafana, namespace: monitoring}
+spec:
+  type: NodePort
+  selector: {app: grafana}
+  ports: [{port: 3000, nodePort: 30030}]

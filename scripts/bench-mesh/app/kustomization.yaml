@@ -1,0 +1,22 @@
+# Online Boutique for the mesh comparison (#844). boutique.yaml is the pinned release manifest, copied here by
+# scripts/bench-mesh.sh. The same for every configuration: no load generator, no CPU limits, a fixed NodePort.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: boutique
+resources: [boutique.yaml]
+images:
+  - {name: redis, newTag: 8.4.10-alpine}
+patches:
+  - patch: |
+      $patch: delete
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: loadgenerator}
+  # The release limits most services to 200m: the CFS throttling would hide the cost of a proxy.
+  - target: {kind: Deployment, name: "[^l].*"}
+    patch: |
+      - {op: remove, path: /spec/template/spec/containers/0/resources/limits/cpu}
+  - target: {kind: Service, name: frontend-external}
+    patch: |
+      - {op: replace, path: /spec/type, value: NodePort}
+      - {op: add, path: /spec/ports/0/nodePort, value: 30080}
