@@ -9,12 +9,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use mimic_runtime::testing::{Process, http_get, run, wait_status};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const BIN: &str = env!("CARGO_BIN_EXE_mimic-controller");
 const WAIT: Duration = Duration::from_secs(15);
@@ -54,7 +55,10 @@ impl Project {
     }
 
     fn workloads(&self, content: impl AsRef<[u8]>) {
-        fs::write(self.dir.path().join("workloads.json"), content).unwrap();
+        // A rename: the controller can read the file at each moment.
+        let new = self.dir.path().join("workloads.new");
+        fs::write(&new, content).unwrap();
+        fs::rename(new, self.dir.path().join("workloads.json")).unwrap();
     }
 
     fn path(&self, file: &str) -> PathBuf {
@@ -643,4 +647,234 @@ fn dcp_10_the_ui_of_the_binary_accepts_the_peers_of_its_setting() {
             "{answer}"
         );
     }
+}
+
+/// Waits until `condition` holds, for at most `within`.
+fn until(within: Duration, what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + within;
+    while !condition() {
+        assert!(Instant::now() < deadline, "not within {within:?}: {what}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// A deployment whose store keys no other test uses: the namespace is always `local`.
+fn unique(prefix: &str) -> String {
+    let bytes: [u8; 6] = rand::random();
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{prefix}-{hex}")
+}
+
+fn file(items: &[Value]) -> String {
+    json!({"items": items}).to_string()
+}
+
+fn logged(controller: &mut Process, message: &str) -> Vec<Value> {
+    let mut logs = controller.logs();
+    logs.retain(|line| line["message"] == message);
+    logs
+}
+
+fn get(ui: SocketAddr, path: &str) -> Value {
+    let (status, body) = http_get(ui, path);
+    assert_eq!(status, 200, "{path}");
+    serde_json::from_str(&body).unwrap()
+}
+
+#[test]
+fn dcp_08_the_file_is_followed_and_a_refused_file_keeps_the_last_set() {
+    let front = unique("front");
+    let project = Project::new();
+    project.workloads(file(&[item(&front, "discovery")]));
+    let valkey = std::env::var("MIMIC_TEST_VALKEY_URL").expect("MIMIC_TEST_VALKEY_URL is set");
+    let mut controller = project.spawn(&[("MIMIC_VALKEY_URL", &valkey)]);
+    let ui = addr_of(&mut controller, "read api listening");
+    let sidecar = Sidecar {
+        project: &project,
+        addr: addr_of(&mut controller, "sidecar api listening"),
+        server_name: "mimic-controller",
+    };
+    let egress = format!("/v1/workloads/{front}/egress?format=1");
+    // The status, and the mode of a `200`.
+    let pull = || {
+        let answer = sidecar.send("GET", &egress, b"").unwrap();
+        let mode = answer.head.split("mimic-mode: ").nth(1);
+        let mode = mode.map(|rest| rest.split("\r\n").next().unwrap().to_string());
+        (answer.status, mode.unwrap_or_default())
+    };
+    let is_mock = || pull() == (200, "mock".to_string());
+    let generation = || {
+        get(ui, &format!("/v1/workloads/local/{front}/resources"))["resources"][0]["metadata"]
+            ["generation"]
+            .clone()
+    };
+    assert_eq!(pull(), (200, "discovery".to_string()));
+    assert_eq!(generation(), 1);
+
+    let mock = file(&[item(&front, "mock")]);
+    project.workloads(&mock);
+    until(Duration::from_secs(4), "the mode is mock", is_mock);
+    assert_eq!(generation(), 2);
+    let loaded = logged(&mut controller, "workloads file loaded");
+    let digest: String = Sha256::digest(&mock)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0]["level"], "INFO");
+    assert_eq!(loaded[0]["items"], 1);
+    assert_eq!(loaded[0]["sha256"], digest);
+
+    // A change of `status` is a new file with the same `spec`.
+    let mut with_status = item(&front, "mock");
+    with_status["status"] = json!({"observedGeneration": 7});
+    project.workloads(file(&[with_status]));
+    until(Duration::from_secs(4), "the file is loaded", || {
+        logged(&mut controller, "workloads file loaded").len() == 2
+    });
+    assert_eq!(generation(), 2);
+
+    let mut refusals = 0;
+    let mut refused = |controller: &mut Process| {
+        refusals += 1;
+        let message = "workloads file refused";
+        until(Duration::from_secs(4), message, || {
+            logged(controller, message).len() == refusals
+        });
+        // Two more reads of the same file.
+        std::thread::sleep(Duration::from_millis(4500));
+        let mut lines = logged(controller, message);
+        assert_eq!(lines.len(), refusals, "a second line for the same content");
+        assert!(is_mock(), "the last valid set is lost");
+        lines.pop().unwrap()
+    };
+    project.workloads(file(&[item(&front, "discovery"), item("back", "Mock")]));
+    let line = refused(&mut controller);
+    assert_eq!(line["level"], "WARN");
+    assert_eq!(line["reason"], "invalid");
+    assert_eq!(line["item"], 1);
+    assert_eq!(line["field"], "spec.mode");
+
+    fs::remove_file(project.dir.path().join("workloads.json")).unwrap();
+    let line = refused(&mut controller);
+    assert_eq!(line["reason"], "unreadable");
+    assert!(line.get("item").is_none() && line.get("field").is_none());
+
+    project.workloads(vec![b' '; 2 << 20]);
+    assert_eq!(refused(&mut controller)["reason"], "too_large");
+
+    project.workloads(file(&[item("back", "none")]));
+    until(Duration::from_secs(4), "front is refused", || {
+        pull().0 == 403
+    });
+    let (_, body) = http_get(ui, "/v1/resources");
+    assert!(!body.contains(&front), "{front} is still shown");
+}
+
+/// The body of a push of one inbound exchange.
+fn report() -> Vec<u8> {
+    use mimic_core::discovery::observed::Observation;
+    use mimic_core::discovery::redact::Redactor;
+    use mimic_core::discovery::report::{Direction, Exchange, Limits, Report};
+
+    let limits = Limits {
+        max_literals: 32,
+        max_endpoints: 256,
+        max_authorities: 64,
+        sample_budget: 1 << 20,
+    };
+    let mut report = Report::new(Some("front".into()));
+    report.record(
+        &limits,
+        &Redactor::default(),
+        &Exchange {
+            direction: Direction::Inbound,
+            port: 8080,
+            method: "GET",
+            path: "/v1/items",
+            status: 200,
+            head_ms: 3,
+            host: Some("front"),
+            grpc: false,
+            grpc_schema: None,
+            observation: Observation::default(),
+        },
+    );
+    let report: Value = serde_json::from_str(&report.to_json().unwrap()).unwrap();
+    json!({"session": "0123456789abcdef0123456789abcdef", "sequence": 1, "report": report})
+        .to_string()
+        .into_bytes()
+}
+
+#[test]
+fn dcp_09_the_status_is_that_of_an_external_workload_with_no_kubernetes_request() {
+    let front = unique("front");
+    let project = Project::new();
+    project.workloads(file(&[item(&front, "discovery")]));
+    // A client of the controller, if it made one, would find this API server.
+    let api_server = TcpListener::bind("127.0.0.1:0").unwrap();
+    api_server.set_nonblocking(true).unwrap();
+    let kubeconfig = project.dir.path().join("kubeconfig");
+    let server = format!("http://{}", api_server.local_addr().unwrap());
+    let config = json!({
+        "apiVersion": "v1", "kind": "Config", "current-context": "c",
+        "contexts": [{"name": "c", "context": {"cluster": "c", "user": "u"}}],
+        "clusters": [{"name": "c", "cluster": {"server": server}}],
+        "users": [{"name": "u", "user": {}}],
+    });
+    fs::write(&kubeconfig, config.to_string()).unwrap();
+    let valkey = std::env::var("MIMIC_TEST_VALKEY_URL").expect("MIMIC_TEST_VALKEY_URL is set");
+    let mut controller = project.spawn(&[
+        ("MIMIC_VALKEY_URL", &valkey),
+        ("MIMIC_STATUS_INTERVAL", "1s"),
+        ("MIMIC_STATUS_POD_WINDOW", "4s"),
+        ("KUBECONFIG", kubeconfig.to_str().unwrap()),
+    ]);
+    let ui = addr_of(&mut controller, "read api listening");
+    let sidecar = Sidecar {
+        project: &project,
+        addr: addr_of(&mut controller, "sidecar api listening"),
+        server_name: "mimic-controller",
+    };
+    let send = |method: &str, route: &str, body: &[u8]| {
+        let path = format!("/v1/workloads/{front}/{route}");
+        assert_eq!(sidecar.send(method, &path, body).unwrap().status, 200);
+    };
+    let shown = || {
+        let answer = get(ui, "/v1/resources");
+        assert_eq!(answer["workloads"][0]["deployment"], front.as_str());
+        let resource = answer["workloads"][0]["resources"][0].clone();
+        assert_eq!(resource["kind"], "MimicWorkload");
+        resource["status"].clone()
+    };
+    let applied = |status: &Value| {
+        let condition = &status["conditions"][0];
+        assert_eq!(condition["type"], "ModeApplied");
+        (condition["status"].clone(), condition["reason"].clone())
+    };
+    let shows = |want: &str| {
+        let status = shown();
+        !status.is_null() && applied(&status).0 == want
+    };
+    send("POST", "report", &report());
+    until(Duration::from_secs(4), "the mode is applied", || {
+        send("GET", "egress?format=1", b"");
+        shows("True")
+    });
+    let status = shown();
+    assert_eq!(status["mode"]["instances"], 1);
+    assert_eq!(status["mode"]["otherInstances"], 0);
+    assert_eq!(status["mode"]["readyReplicas"], 0);
+    assert_eq!(status["discovery"]["pods"], 1);
+    assert_eq!(status["observedGeneration"], 1);
+
+    until(Duration::from_secs(10), "no instance pulls", || {
+        shows("False")
+    });
+    assert_eq!(applied(&shown()).1, "NoInstancePulls");
+    // The resource view reads the conditions here.
+    let view = get(ui, &format!("/v1/workloads/local/{front}/resources"));
+    let condition = &view["resources"][0]["conditions"][0];
+    assert_eq!(condition["reason"], "NoInstancePulls");
+    assert!(api_server.accept().is_err(), "a request to the API server");
 }
