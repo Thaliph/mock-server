@@ -364,13 +364,13 @@ fn dcp_06_the_second_start_changes_no_file() {
     project.start_once();
     let first = project.state();
     // A mode that somebody made wider is corrected, with no change of the bytes.
-    for file in ["state", "state/seed", "shared/token"] {
+    for file in ["state", "state/seed", "shared/ca.pem", "shared/token"] {
         fs::set_permissions(project.path(file), fs::Permissions::from_mode(0o777)).unwrap();
     }
     let logs = project.start_once();
     assert!(first == project.state(), "a file changed");
-    assert_eq!(created(&logs), Vec::<&str>::new());
-    assert_eq!(corrected(&logs), ["state", "seed", "token"]);
+    assert_eq!(created(&logs), ["ca.pem"]);
+    assert_eq!(corrected(&logs), ["state", "seed", "ca.pem", "token"]);
     project.assert_modes();
 }
 

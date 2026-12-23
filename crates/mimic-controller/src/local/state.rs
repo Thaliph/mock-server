@@ -195,3 +195,21 @@ fn server_ca(bytes: &[u8], now: SystemTime) -> Option<Stored> {
         ..Stored::default()
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn dcp_06_an_expired_server_ca_is_not_valid() {
+        let now = SystemTime::now();
+        let ca = certs::issue(&Stored::default(), Decision::NewCa, "unused", now).unwrap();
+        let file = [ca.ca_crt, ca.ca_key].concat();
+        let after = |days: u64| now + Duration::from_secs(days * 24 * 3600);
+        // Ten years, of 365 days or with the leap days.
+        assert!(server_ca(&file, after(3649)).is_some());
+        assert!(server_ca(&file, after(3654)).is_none());
+    }
+}
