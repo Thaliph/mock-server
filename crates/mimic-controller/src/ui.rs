@@ -52,6 +52,14 @@ pub fn environment(env: &Env) -> Result<Option<String>, ConfigError> {
     }
 }
 
+/// `MIMIC_UI_PEERS`: whom the UI listener answers. Without this extension, [`Peers::Loopback`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Peers {
+    Loopback,
+    /// Local mode only (spec §7.12, #585): each container that reaches the controller.
+    Any,
+}
+
 /// Renders at once per replica (spec §7.5).
 const MAX_RENDERS: usize = 2;
 /// Largest request body for `POST /v1/workloads/{ns}/{dep}/assets` (spec §7.5, #611).

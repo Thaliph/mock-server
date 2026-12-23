@@ -1,4 +1,4 @@
-//! DCP-05, DCP-06 and DCP-07 on the real `mimic-controller` binary: the local mode of Docker Compose
+//! DCP-05 to DCP-10 on the real `mimic-controller` binary: the local mode of Docker Compose
 //! (spec §7.12), with no Kubernetes API in the environment.
 
 use std::collections::BTreeMap;
@@ -589,4 +589,58 @@ fn dcp_07_the_listener_has_the_name_and_the_ca_of_the_project_and_keeps_its_root
         );
     }
     assert!(roots[0] == roots[1], "the root changed");
+}
+
+#[test]
+fn dcp_10_invalid_ui_peers_exit_2() {
+    let project = Project::new();
+    for (peers, platform) in [
+        ("any", "kubernetes"),
+        ("all", "local"),
+        ("all", "kubernetes"),
+    ] {
+        let (status, stdout, stderr) = project.run(&[
+            ("MIMIC_UI_PEERS", peers),
+            ("MIMIC_PLATFORM", platform),
+            // What a cluster needs: only the peers are not valid.
+            ("MIMIC_NAMESPACE", "mimic-system"),
+            ("MIMIC_WEBHOOK_SERVICE", "mimic"),
+            ("MIMIC_WEBHOOK_SECRET", "mimic-webhook-tls"),
+            ("MIMIC_WEBHOOK_CONFIGURATION", "mimic-injector"),
+            ("MIMIC_TLS_CA_SECRET", "mimic-tls-ca"),
+            ("MIMIC_INJECT_SIDECAR_IMAGE", "mimic-sidecar:test"),
+            ("MIMIC_INJECT_INIT_IMAGE", "mimic-init:test"),
+        ]);
+        assert_eq!(status.code(), Some(2), "{peers} {platform}");
+        assert!(stderr.contains("MIMIC_UI_PEERS"), "{stderr}");
+        assert_eq!(stdout, "", "{peers} {platform}");
+    }
+}
+
+#[test]
+fn dcp_10_the_ui_of_the_binary_accepts_the_peers_of_its_setting() {
+    // A UDP connect sends nothing: it gives the address that the host uses for a remote peer.
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    socket
+        .connect("192.0.2.1:9")
+        .expect("the host has a route to a non-loopback address");
+    let host = socket.local_addr().unwrap().ip();
+    for (extra, status) in [(vec![], 403), (vec![("MIMIC_UI_PEERS", "any")], 200)] {
+        let project = Project::new();
+        let ui = SocketAddr::new(host, 0).to_string();
+        let mut controller = project.spawn(&[&extra[..], &[("MIMIC_UI_ADDR", &ui)]].concat());
+        let ui = addr_of(&mut controller, "read api listening");
+        let mut stream = TcpStream::connect(ui).unwrap();
+        write!(
+            stream,
+            "GET /v1/resources HTTP/1.1\r\nHost: localhost:8080\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status}")),
+            "{answer}"
+        );
+    }
 }
