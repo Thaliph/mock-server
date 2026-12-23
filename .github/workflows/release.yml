@@ -202,19 +202,20 @@ jobs:
 
   # REL-06: the amd64 digests, pulled by digest, on the same Kubernetes matrix as ci.yml.
   e2e:
-    name: e2e (${{ matrix.name }})
+    name: e2e (${{ matrix.suite }}, ${{ matrix.k8s.name }})
     needs: [gates, build]
     strategy:
       fail-fast: false
       matrix:
-        include:
+        suite: [core, discovery, mesh-ha]
+        k8s:
           - name: kubernetes-1.33
             node_image: kindest/node:v1.33.12@sha256:3f5c8443c620245e4d355cfe09e96a91ead32ceaa569d3f1ca9edf0cb2fe2ff4
           - name: kubernetes-latest
             node_image: ""
     runs-on: ubuntu-24.04
-    # As the e2e job of ci.yml: the full suite takes about 38 minutes with the LDT-16 load test (#259).
-    timeout-minutes: 50
+    # As the e2e job of ci.yml: all the suites in one job take about one hour.
+    timeout-minutes: 40
     permissions:
       contents: read
       packages: read
@@ -246,11 +247,12 @@ jobs:
       - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
           version: v0.33.0
-          node_image: ${{ matrix.node_image }}
+          node_image: ${{ matrix.k8s.node_image }}
           cluster_name: mimic-e2e
       - run: ./scripts/e2e.sh
         env:
           SKIP_BUILD: "1"
+          E2E_SUITE: ${{ matrix.suite }}
           IMAGE: ghcr.io/thaliph/mimic:e2e-app
           INIT_IMAGE: ghcr.io/thaliph/mimic-init:e2e-init
 
