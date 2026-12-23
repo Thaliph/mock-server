@@ -114,7 +114,10 @@ impl Project {
     }
 
     fn assert_modes(&self) {
-        for (file, mode) in FILES.into_iter().chain([("state", 0o700), ("shared", 0o750)]) {
+        for (file, mode) in FILES
+            .into_iter()
+            .chain([("state", 0o700), ("shared", 0o750)])
+        {
             assert_eq!(self.mode(file), mode, "{file}");
         }
     }
@@ -393,10 +396,12 @@ fn dcp_06_an_invalid_state_file_exits_1_and_stays() {
         ("state/seed", seed_with("created", json!(u64::MAX))),
         ("state/server-ca.pem", certificate.clone().into_bytes()),
         ("state/server-ca.pem", key.clone().into_bytes()),
-        // In this order, a naive cut would copy the key to `shared/ca.pem`.
+        // A naive cut would copy the lines of a key before the certificate to `shared/ca.pem`.
         (
             "state/server-ca.pem",
-            [&*key, &*certificate].concat().into_bytes(),
+            [key.split_once('\n').unwrap().1, &certificate, &key]
+                .concat()
+                .into_bytes(),
         ),
         ("state/server-ca.pem", foreign),
         ("shared/token", b"0123456789".to_vec()),

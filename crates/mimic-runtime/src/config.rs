@@ -49,6 +49,11 @@ impl Env {
         }
     }
 
+    /// Replaces the value of `var`.
+    pub fn set(&mut self, var: &str, value: &str) {
+        self.vars.insert(var.into(), value.into());
+    }
+
     pub fn optional(&self, var: &str) -> Option<&str> {
         self.vars.get(var).map(String::as_str)
     }
