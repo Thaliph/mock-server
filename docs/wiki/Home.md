@@ -59,6 +59,7 @@ readable through a small API. [Concepts](Concepts) explains the parts.
 | You are | Start here |
 |---|---|
 | A **developer** who wants to see what a service exposes and calls, mock its dependencies and load-test it | The five pages of [Get started](#get-started), beginning with [Install](Install#try-it-on-kind) (a kind cluster on your laptop); then [Discovery and redaction](Discovery-and-redaction) |
+| A **developer** with a Docker Compose project and no cluster | [Docker Compose](Docker-Compose): one page, about 10 minutes |
 | An **ops / platform engineer** who installs, sizes, secures and monitors it | [Install](Install) (the whole page), [Configuration](Configuration), [Operations](Operations), [Security](Security), [Troubleshooting](Troubleshooting) |
 | A **contributor** | [Developing](Developing) |
 
@@ -77,6 +78,7 @@ readable through a small API. [Concepts](Concepts) explains the parts.
 | [Egress aggregation](Egress-aggregation) | Outbound calls per pod, merged by the controller, outbound documents, fallback to older controllers |
 | [Reading the API](Reading-the-API) | The read API endpoints (reports, OpenAPI documents, load test runs) and example output |
 | [Multi-environment](Multi-environment) | Export the mocks of production, import them into dev, and the failure answers |
+| [Docker Compose](Docker-Compose) | mimic on a laptop beside the services of a compose project, with no cluster |
 | [Load test](Load-test) | Load-testing a mocked deployment: the `MimicLoadTest`, safety guarantees, results |
 | [Gateway](Gateway) | The mimic Gateway: enabling it, creating a Gateway, the generated objects, reading the status, what is refused |
 | [Monitoring](Monitoring) | Scrape objects, Valkey exporter, bundled Prometheus and Grafana, dashboards |

@@ -114,7 +114,7 @@ Compose 2.38.2 and 5.8.1 wait.
 
 ### Podman
 
-The spike of #585 (`scripts/probe-compose.sh`, #853) ran the layout on Docker Engine 29.10.1 and
+The spike of #585 (`scripts/probe-compose.sh` of #853, which `scripts/e2e-compose.sh` replaced) ran the layout on Docker Engine 29.10.1 and
 rootless Podman 6.2.1, with Compose 5.8.1 on x86_64. A relay replaced the sidecar. The spec lists
 what no test covers (§7.12 "Podman").
 
@@ -255,7 +255,7 @@ x-mimic-holder: &mimic-holder
 x-mimic-sidecar: &mimic-sidecar
   <<: *mimic
   image: ${MIMIC_IMAGE:-ghcr.io/thaliph/mimic:<version>}
-  command: ["/usr/local/bin/mimic-sidecar"]
+  entrypoint: ["/usr/local/bin/mimic-sidecar"]
   user: "1337:65532"
   restart: unless-stopped
   healthcheck:
@@ -283,7 +283,6 @@ services:
   mimic-controller:
     <<: *mimic
     image: ${MIMIC_IMAGE:-ghcr.io/thaliph/mimic:<version>}
-    command: ["/usr/local/bin/mimic-controller"]
     environment:
       MIMIC_PLATFORM: local
       MIMIC_VALKEY_URL: redis://mimic-valkey:6379
