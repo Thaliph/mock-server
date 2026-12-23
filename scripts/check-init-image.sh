@@ -200,7 +200,7 @@ check_refused() { # <text of the error> <docker options>
   [[ $(grep -c '"level":"ERROR"' <<<"$out") == 1 && $out == *"$1"* && $out != *holding* ]] ||
     fail "$1: want one ERROR line and no 'holding': $out"
 }
-check_refused "Operation not permitted (you must be root)"
+check_refused "cache initialization failed: Operation not permitted"
 check_refused "cannot drop the capabilities" --cap-add NET_ADMIN \
   --security-opt "seccomp=$work/no-capset.json"
 echo "ok dcp_02: hold exits 1 when the rules or the drop of the capabilities fail"
