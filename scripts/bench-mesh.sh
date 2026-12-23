@@ -6,6 +6,7 @@
 #   scripts/bench-mesh.sh limits <name>                 phase 1: climb with each configuration until a limit
 #   scripts/bench-mesh.sh campaign <name>               phase 2: the tiers that all sustain, several times, order mixed
 #   scripts/bench-mesh.sh run <name> <config> <users>   one configuration and one tier, once
+#   scripts/bench-mesh.sh smoke <name> <config>         10 users for 1 minute on a busy machine: only proves the harness
 #   scripts/bench-mesh.sh tables <name>[/limits]        the tables of the results, in Markdown
 #   scripts/bench-mesh.sh view <name>[/limits]          the recorded metrics in Grafana, until Ctrl-C
 #
@@ -46,6 +47,7 @@ WARM=45        # seconds: the users arrive over the first 35 s
 COOL_C=65      # a run starts at this temperature or below, or after COOL_MAX seconds
 COOL_MIN=20
 COOL_MAX=180
+[[ $PHASE != smoke ]] || COOL_MAX=0
 NODE_GIB=10    # memory of the kind node and of all that runs in it
 K6_GIB=2
 DESKTOP_GIB=6  # stays free for the desktop
@@ -53,8 +55,9 @@ SETUP_MINUTES=8
 
 log() { echo "$(date +%T) $*"; }
 die() { echo "FAIL $2" >&2; exit "$1"; }
-usage() { sed -n '5,10s/^# //p' "$0" >&2; exit 2; }
+usage() { sed -n '5,11s/^# //p' "$0" >&2; exit 2; }
 
+if [[ ${1:-} == run || ${1:-} == smoke ]]; then CONFIGS=${3:-}; fi
 for config in $CONFIGS; do
   case $config in
     none | mimic-none | mimic-discovery | istio-sidecar | istio-ambient | istio-ambient-waypoint | linkerd) ;;
@@ -87,15 +90,19 @@ on_battery() {
   ((mains))
 }
 
-# not_ready: why the machine is not ready for a measurement, one reason per line; nothing when it is.
+# not_ready: why the machine is not ready for a measurement, one reason per line; nothing when it is. The smoke phase
+# accepts other programs, and less memory: the watchdog keeps the share of the desktop.
 not_ready() {
   local others heavy busy need=$(((NODE_GIB + K6_GIB + DESKTOP_GIB) * 1024))
+  [[ $PHASE != smoke ]] || need=$(((6 + DESKTOP_GIB) * 1024))
   others=$(docker ps --filter label=io.x-k8s.kind.cluster --format '{{.Names}}' | grep -vx "$NODE" | paste -sd' ' || true)
   [[ -z $others ]] || echo "other kind clusters run: $others"
-  heavy=$(pgrep -l '^(rustc|cargo|clang|cc1plus|ld\.lld|qemu-system|trivy|k6|fortio)' | cut -d' ' -f2 | sort | uniq -c | xargs || true)
-  [[ -z $heavy ]] || echo "heavy programs run: $heavy"
-  busy=$( (head -1 /proc/stat; sleep 3; head -1 /proc/stat) | awk '{ b = $2+$3+$4+$7+$8 } NR == 1 { a = b } END { printf "%d", (b - a) / 3 }')
-  ((busy < 100)) || echo "the CPU is busy: $busy % of one thread, 100 at most"
+  if [[ $PHASE != smoke ]]; then
+    heavy=$(pgrep -l '^(rustc|cargo|clang|cc1plus|ld\.lld|qemu-system|trivy|k6|fortio)' | cut -d' ' -f2 | sort | uniq -c | xargs || true)
+    [[ -z $heavy ]] || echo "heavy programs run: $heavy"
+    busy=$( (head -1 /proc/stat; sleep 3; head -1 /proc/stat) | awk '{ b = $2+$3+$4+$7+$8 } NR == 1 { a = b } END { printf "%d", (b - a) / 3 }')
+    ((busy < 100)) || echo "the CPU is busy: $busy % of one thread, 100 at most"
+  fi
   awk -v need=$need '/MemAvailable/ && $2 / 1024 < need { printf "%d MiB of memory are available, %d needed\n", $2 / 1024, need }' /proc/meminfo
   (($(df --output=avail -BG "$HOME" | tail -1 | tr -dc 0-9) >= 30)) || echo "less than 30 GiB of disk are free"
   if on_battery; then echo "the machine runs on battery"; fi
@@ -192,6 +199,31 @@ mimic_images() {
 
 WORK="" WATCHDOG=""
 
+# delete_cluster: deletes the cluster and checks that it is gone. On a loaded machine Docker can give up on a node that
+# takes more than 10 s to die, and leave it stopped: then once more.
+delete_cluster() {
+  local try
+  for try in 1 2 3 4 5; do
+    kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
+    if ! docker inspect "$NODE" >/dev/null 2>&1; then
+      rm -f "$CACHE/node.id"
+      return 0
+    fi
+    sleep $((try * 5))
+  done
+  echo "FAIL the container $NODE is still there: the next start deletes it" >&2
+  return 1
+}
+
+# leftover: deletes the node of a visit that did not end well. Only a node that this harness created: its id is recorded.
+leftover() {
+  local id
+  id=$(docker inspect -f '{{.Id}}' "$NODE" 2>/dev/null) || return 0
+  [[ $id == "$(cat "$CACHE/node.id" 2>/dev/null)" ]] || die 3 "the container $NODE exists and this harness did not create it"
+  log "delete the cluster that an earlier visit left"
+  delete_cluster || die 1 "it cannot be deleted"
+}
+
 # cleanup: removes what this visit created and nothing else. The watchdog does the same if this process is killed.
 cleanup() {
   local status=$?
@@ -199,7 +231,7 @@ cleanup() {
   if [[ -n $WATCHDOG ]]; then kill "$WATCHDOG" 2>/dev/null || true; fi
   docker rm -f "$K6" >/dev/null 2>&1 || true
   if [[ -n $WORK ]]; then
-    kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
+    delete_cluster || true
     rm -rf "$WORK"
   fi
   exit "$status"
@@ -220,6 +252,7 @@ create_cluster() {
       || ! kill -0 "$kind_pid" 2>/dev/null; then break; fi
     sleep 0.2
   done
+  docker inspect -f '{{.Id}}' "$NODE" >"$CACHE/node.id" 2>/dev/null || true
   wait "$kind_pid" || { cat "$WORK/kind.log" >&2; return 1; }
   [[ $(docker inspect -f '{{.HostConfig.CpusetCpus}} {{.HostConfig.Memory}}' "$NODE") == "$CLUSTER_CPUS $((NODE_GIB << 30))" ]] \
     || die 1 "the limits of the kind node are not in force"
@@ -486,15 +519,14 @@ save_metrics() {
 visit() {
   NAME=$1 CONFIG=$2 BLOCK=$3
   shift 3
-  local users status left=0 clusters
+  local users status left=0
   cpu_sets
-  clusters=$(kind get clusters 2>/dev/null)
-  if grep -qx "$CLUSTER" <<<"$clusters"; then die 3 "the kind cluster $CLUSTER exists already: delete it if nothing uses it"; fi
+  leftover
   WORK=$(mktemp -d "$CACHE/work.XXXXXX")
   export KUBECONFIG=$WORK/kubeconfig # never the one of the user
   trap cleanup EXIT
   trap 'exit 130' INT TERM HUP
-  setsid python3 -I $HERE/watchdog.py "$WORK" $$ "$NODE" "$K6" "$CLUSTER" 2>"$CACHE/$NAME/watchdog.log" &
+  setsid python3 -I $HERE/watchdog.py "$WORK" "$$,$PPID" "$NODE" "$K6" "$CLUSTER" 2>"$CACHE/$NAME/watchdog.log" &
   WATCHDOG=$!
   sleep 2
   guarded || die 3 "the watchdog refuses: $(cat "$WORK/stop.json" "$CACHE/$NAME/watchdog.log" 2>/dev/null)"
@@ -507,11 +539,11 @@ visit() {
     if run_tier "$users"; then continue; fi
     status=$(jq -r .status "$OUT/$NAME/$BLOCK-$CONFIG-$users.json")
     # A disturbed run says nothing about the configuration: once more, then it stays for the next start.
-    if [[ $status == invalid ]] && guarded; then
+    if [[ $status == invalid && $PHASE != smoke ]] && guarded; then
       if run_tier "$users"; then continue; fi
       status=$(jq -r .status "$OUT/$NAME/$BLOCK-$CONFIG-$users.json")
     fi
-    if [[ $status == invalid ]]; then left=4; fi
+    if [[ $status == invalid && $PHASE != smoke ]]; then left=4; fi
     break
   done
   cp "$WORK/host.jsonl" "$CACHE/$NAME/$BLOCK-$CONFIG.host.jsonl"
@@ -568,7 +600,7 @@ prepare() {
 
 # measure <name>: the visits that are left, one after the other.
 measure() {
-  local name=$1 block config tiers status left=0 tool
+  local name=$1 block config tiers status visit_pid left=0 tool
   for tool in kind kubectl helm docker jq yq awk openssl curl python3; do command -v $tool >/dev/null || die 1 "$tool is not on PATH"; done
   lock
   cpu_sets
@@ -586,10 +618,14 @@ measure() {
     fi
     # Another program can start in the night (an update, a backup): wait for its end, 30 minutes at least.
     wait_ready $((WAIT_MINUTES > 30 ? WAIT_MINUTES : 30)) || exit 3
-    status=0
+    # In its own process group: an interrupt ends the command that the visit waits for, and its cleanup runs at once.
     # shellcheck disable=SC2086 # the tiers are words
-    "$0" _visit "$name" "$config" "$block" $tiers || status=$?
-    ((status != 130)) || exit 130
+    setsid "$0" _visit "$name" "$config" "$block" $tiers &
+    visit_pid=$!
+    trap 'trap "" INT TERM HUP; kill -TERM -- -$visit_pid 2>/dev/null; wait $visit_pid; exit 130' INT TERM HUP
+    status=0
+    wait $visit_pid || status=$?
+    trap - INT TERM HUP
     if ((status)); then
       log "$block $config: not finished (status $status): the same command measures the rest"
       left=1
@@ -649,10 +685,16 @@ case ${1:-}/$# in
   campaign/2)
     # shellcheck disable=SC2086 # the configurations are words
     TIERS=${TIERS:-$(python3 -I $HERE/report.py tiers "$OUT/$2/limits" $CONFIGS)}
-    export MEASURE
+    export PHASE MEASURE
     measure "$2"
     ;;
-  run/4) CONFIGS=$3 TIERS=$4 BLOCKS=1 MEASURE=$MEASURE exec "$0" campaign "$2" ;;
+  run/4) CONFIGS=$3 TIERS=$4 BLOCKS=1 exec "$0" campaign "$2" ;;
+  smoke/3)
+    # Other programs may fill the CPU, so this limit alone is off; the others stay.
+    export PHASE=smoke MEASURE=60 BENCH_LIMITS='{"cpu_percent": [101, 10, 101]}'
+    CONFIGS=$3 TIERS=10 BLOCKS=1
+    measure "$2"
+    ;;
   tables/2) python3 -I $HERE/report.py tables "$OUT/$2" ;;
   view/2) view "$2" ;;
   _visit/*) shift; visit "$@" ;;

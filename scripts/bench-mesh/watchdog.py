@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """The guard of the machine during the mesh comparison (#844): a process apart from the harness and from the load.
 
-usage: watchdog.py <work-dir> <harness-pid> <node-container> <k6-container> <kind-cluster>
+usage: watchdog.py <work-dir> <harness-pid>,... <node-container> <k6-container> <kind-cluster>
 
 Every second it writes the state of the host to <work-dir>/host.jsonl. When a limit is reached it stops k6; when a
 critical limit is reached, or the first one still holds 30 s later, it also stops the node of the cluster. It writes the
-reason to <work-dir>/stop.json. When the harness is gone (even killed), it removes the two containers and ends.
+reason to <work-dir>/stop.json. When a process of the harness is gone (even killed), it removes the two containers and ends.
 Heat is recorded and stops nothing: the CPU throttles itself. It changes nothing on the host: it reads /proc and /sys, and calls docker and kind for these names only.
 
 Environment: BENCH_LIMITS, a JSON object {"<limit>": [soft, hold seconds, critical]} that replaces entries of LIMITS;
@@ -158,7 +158,7 @@ def alive(pid):
 
 
 def main(argv):
-    work, pid, node, k6, cluster = Path(argv[0]), int(argv[1]), *argv[2:]
+    work, pids, node, k6, cluster = Path(argv[0]), argv[1].split(","), *argv[2:]
     limits = LIMITS | {k: tuple(v) for k, v in json.loads(os.environ.get("BENCH_LIMITS", "{}")).items()}
     if unknown := set(limits) - set(LIMITS):
         raise SystemExit(f"watchdog: unknown limits {sorted(unknown)}")
@@ -169,9 +169,13 @@ def main(argv):
             first = first or state
             recent.append(state)
             print(json.dumps(state), file=log)
-            if not alive(pid):
+            if not all(map(alive, pids)):
                 docker("rm", "-f", k6)
-                subprocess.run(["kind", "delete", "cluster", "--name", cluster], capture_output=True, timeout=120, check=False)
+                for _ in range(5):  # on a loaded machine Docker can fail to remove a node that dies slowly
+                    done = subprocess.run(["kind", "delete", "cluster", "--name", cluster], capture_output=True, timeout=120, check=False)
+                    if done.returncode == 0:
+                        break
+                    time.sleep(10)
                 shutil.rmtree(work, ignore_errors=True)
                 return
             action, name, value = guard.check(guarded(state, first, recent[0]), state["t"])

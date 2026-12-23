@@ -38,39 +38,39 @@ data:
         kubernetes_sd_configs: [{role: node}]
         relabel_configs: [{target_label: config, replacement: __CONFIG__}]
         metric_relabel_configs:
-          - {source_labels: [__name__], regex: container_cpu_usage_seconds_total|container_memory_working_set_bytes, action: keep}
+          - {source_labels: [__name__], regex: "container_cpu_usage_seconds_total|container_memory_working_set_bytes", action: keep}
           - {source_labels: [container], regex: "|POD", action: drop}
-          - {regex: id|name|image|cpu, action: labeldrop}
+          - {regex: "id|name|image|cpu", action: labeldrop}
       # The gateway and the data plane (sidecars, waypoint, ztunnel), each on its own metrics port.
       - job_name: proxy
         kubernetes_sd_configs: [{role: pod}]
         relabel_configs:
-          - {source_labels: [__meta_kubernetes_pod_phase], regex: Running, action: keep}
-          - {source_labels: [__meta_kubernetes_pod_container_name], regex: mimic-sidecar|gateway|istio-proxy|linkerd-proxy|traefik, action: keep}
-          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: (?:mimic-sidecar|gateway);(.+), target_label: __address__, replacement: "$1:15100"}
-          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: istio-proxy;(.+), target_label: __address__, replacement: "$1:15020"}
-          - {source_labels: [__meta_kubernetes_pod_container_name], regex: istio-proxy, target_label: __metrics_path__, replacement: /stats/prometheus}
-          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: linkerd-proxy;(.+), target_label: __address__, replacement: "$1:4191"}
-          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: traefik;(.+), target_label: __address__, replacement: "$1:9100"}
+          - {source_labels: [__meta_kubernetes_pod_phase], regex: "Running", action: keep}
+          - {source_labels: [__meta_kubernetes_pod_container_name], regex: "mimic-sidecar|gateway|istio-proxy|linkerd-proxy|traefik", action: keep}
+          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: "(?:mimic-sidecar|gateway);(.+)", target_label: __address__, replacement: "$1:15100"}
+          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: "istio-proxy;(.+)", target_label: __address__, replacement: "$1:15020"}
+          - {source_labels: [__meta_kubernetes_pod_container_name], regex: "istio-proxy", target_label: __metrics_path__, replacement: /stats/prometheus}
+          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: "linkerd-proxy;(.+)", target_label: __address__, replacement: "$1:4191"}
+          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: "traefik;(.+)", target_label: __address__, replacement: "$1:9100"}
           - {source_labels: [__meta_kubernetes_namespace], target_label: namespace}
           - {source_labels: [__meta_kubernetes_pod_name], target_label: pod}
           - {source_labels: [__meta_kubernetes_pod_label_app], target_label: app}
           - {source_labels: [__meta_kubernetes_pod_container_name], target_label: container}
-          - {source_labels: [__meta_kubernetes_pod_container_name], regex: (mimic-sidecar), target_label: job} # as the chart names it
+          - {source_labels: [__meta_kubernetes_pod_container_name], regex: "(mimic-sidecar)", target_label: job} # as the chart names it
           - {target_label: config, replacement: __CONFIG__}
       - job_name: control
         kubernetes_sd_configs: [{role: pod}]
         relabel_configs:
-          - {source_labels: [__meta_kubernetes_namespace], regex: mimic-system|istio-system|linkerd, action: keep}
-          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: discovery;(.+), target_label: __address__, replacement: "$1:15014"}
-          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: controller;(.+), target_label: __address__, replacement: "$1:8081"}
-          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: identity;(.+), target_label: __address__, replacement: "$1:9990"}
-          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: destination;(.+), target_label: __address__, replacement: "$1:9996"}
-          - {source_labels: [__meta_kubernetes_pod_container_name], regex: discovery|controller|identity|destination, action: keep}
+          - {source_labels: [__meta_kubernetes_namespace], regex: "mimic-system|istio-system|linkerd", action: keep}
+          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: "discovery;(.+)", target_label: __address__, replacement: "$1:15014"}
+          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: "controller;(.+)", target_label: __address__, replacement: "$1:8081"}
+          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: "identity;(.+)", target_label: __address__, replacement: "$1:9990"}
+          - {source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_ip], regex: "destination;(.+)", target_label: __address__, replacement: "$1:9996"}
+          - {source_labels: [__meta_kubernetes_pod_container_name], regex: "discovery|controller|identity|destination", action: keep}
           - {source_labels: [__meta_kubernetes_namespace], target_label: namespace}
           - {source_labels: [__meta_kubernetes_pod_name], target_label: pod}
           - {source_labels: [__meta_kubernetes_pod_container_name], target_label: container}
-          - {source_labels: [__meta_kubernetes_namespace], regex: mimic-system, target_label: job, replacement: mimic-controller}
+          - {source_labels: [__meta_kubernetes_namespace], regex: "mimic-system", target_label: job, replacement: mimic-controller}
           - {target_label: config, replacement: __CONFIG__}
       - job_name: node
         static_configs: [{targets: ["node-exporter:9100"], labels: {config: __CONFIG__}}]

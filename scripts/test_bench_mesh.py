@@ -205,6 +205,15 @@ class Watchdog(unittest.TestCase):
         self.dog.wait(5)
         self.assertFalse(self.work.exists())
 
+    def test_the_deletion_of_the_cluster_is_tried_again(self):
+        flag = self.root / "failed-once"
+        (self.root / "bin/kind").write_text(f'#!/bin/sh\necho "kind $*" >>{self.calls}\n[ -e {flag} ] || {{ touch {flag}; exit 1; }}\n')
+        self.start()
+        time.sleep(1.5)
+        self.harness.kill()
+        self.dog.wait(20)
+        self.assertEqual(self.calls.read_text().count("kind delete cluster"), 2)
+
     def test_a_soft_limit_that_stays_stops_the_cluster_after_the_grace(self):
         guard = watchdog.Guard({"cpu_percent": (85, 10, 101)})
         actions = [guard.check({"cpu_percent": 90}, t)[0] for t in range(50)]
