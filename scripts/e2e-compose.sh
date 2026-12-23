@@ -219,11 +219,7 @@ wiki 'docker compose up -d --wait' > "$WORK/up.log" 2>&1 || { cat "$WORK/up.log"
 wiki 'front/users/1'
 listed() { [[ $(wiki 'v1/workloads/local/front/endpoints' | grep -cE '^(inbound|outbound) GET ') -ge 4 ]]; }
 wait_for 60 listed || fail "dcp_20: the endpoints are not in the list"
-[[ $(out 'select(.target == "access")' | jq -r 'select(.path == "/users/1") | .authority' | head -n 1) == users:8080 ]] \
-  || fail "dcp_20: the access lines of the page"
-wiki 'select(.level == "WARN"' > /dev/null || fail "dcp_20: the warnings of the page"
 out '15100/metrics' | found '^mimic_http_requests_total' || fail "dcp_20: the metrics of the page"
-out 'local/front/openapi' | jq -s -e 'length == 3' >/dev/null || fail "dcp_20: the APIs of the page"
 bodies() { for path in /front/users/1 /front/provider/rates/1; do curl -fsS --max-time 10 "$FRONT$path" | jq -cS .; done; }
 bodies > "$WORK/bodies" && [[ $(wc -l < "$WORK/bodies") == 2 ]] || fail "dcp_20: the live bodies"
 wiki '"mode": "mock"/'

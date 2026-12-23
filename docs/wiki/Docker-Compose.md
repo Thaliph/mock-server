@@ -360,11 +360,9 @@ connection. In `mock`:
 - **A database without TLS stays real by default,** for example PostgreSQL, MySQL or Redis, because mimic cannot invent its
   answers. You do not need a setting for it: the HTTP dependencies are mocked, and the database must run. **What the
   service writes goes to this database.** To refuse these connections, set `"tcp": "refuse"` in `spec.mock`.
-- **MySQL, and each server that speaks first,** waits 1 second for each new connection. Use a pool of connections.
-- **TLS from the first byte is closed** if it is not HTTPS, for example `rediss://`.
-- **A WebSocket gets the status `599`.**
+- **TLS from the first byte is closed** if it is not HTTPS, for example `rediss://`. A WebSocket gets the status `599`.
 
-The section "Databases and other TCP protocols" of [Mock mode](Mock-mode) has the list of the protocols.
+[Databases and other TCP protocols](Mock-mode#databases-and-other-tcp-protocols) has the list of the protocols.
 
 To keep one destination real in `mock`, add a variable to `<svc>-mimic` in the override file, then do
 `docker compose up -d --wait`:
@@ -380,36 +378,14 @@ A database connection carries no host name, so only the IP address works for it.
 
 ## Logs, metrics and APIs for a program
 
-Each command writes JSON or the Prometheus text format. The commands use the example: replace `front` with your service.
-
-The HTTP exchanges and the other connections of the service, one JSON object on each line
-([Access logs](Access-logs) explains the fields):
-
-```bash
-docker compose logs --no-log-prefix front-mimic | jq -cR 'fromjson? | select(.target == "access")'
-```
-
-The warnings and the errors of mimic:
-
-```bash
-docker compose logs --no-log-prefix front-mimic-pod front-mimic mimic-controller \
-  | jq -cR 'fromjson? | select(.level == "WARN" or .level == "ERROR")'
-```
-
-The metrics of the sidecar. No port of the machine has them, so a container in the network of the service reads them:
+[Read the telemetry](Monitoring#read-the-telemetry) has the commands for the logs, the metrics, the health and the
+discovered APIs, also for Docker Compose. If the image of your service has no `curl`, this command reads the metrics of the
+sidecar of `front`, from a container in the same network:
 
 ```bash
 docker run --rm --user 1000 --network "container:$(docker compose ps -q front-mimic-pod)" \
   docker.io/library/busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028 \
   wget -qO- http://127.0.0.1:15100/metrics
-```
-
-The APIs that mimic discovered, their OpenAPI documents, and the state of the mode:
-
-```bash
-curl -fsS http://localhost:8080/v1/workloads/local/front/endpoints | jq .
-curl -fsS http://localhost:8080/v1/workloads/local/front/openapi | jq .
-curl -fsS http://localhost:8080/v1/resources | jq .
 ```
 
 ## Use a recording of a cluster
