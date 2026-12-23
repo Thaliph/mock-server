@@ -5,8 +5,8 @@ necessary. mimic does three things for a service that you select:
 
 1. It records the APIs that the service exposes, and the calls that the service makes to other services.
 2. It shows them in a web page, the UI.
-3. In the mode `mock`, it answers the calls of the service from the recording. The real services get no call, and
-   you can stop them.
+3. In the mode `mock`, it answers the HTTP and gRPC calls of the service from the recording. The real HTTP services get
+   no call, and you can stop them. **A database is not mocked: the calls to it stay real.**
 
 You do not change your services or your compose file. You add a second compose file, the *override file*.
 
@@ -20,10 +20,13 @@ You do not change your services or your compose file. You add a second compose f
 > - **It decrypts the HTTPS calls of the selected service.** It makes a CA for that. Only the selected service trusts
 >   this CA, through environment variables. The key is in the volume `mimic-state`, not encrypted.
 > - **It records HTTP:** paths, headers, the types of the fields, and some sample messages. It replaces known credentials
->   and personal data before it stores them, but it cannot know each secret. Do not use real secrets or the data of real
->   users. For another protocol, for example a database, it records the address and the number of bytes, not the content.
+>   before it stores them, but it cannot know each secret, and it does not hide personal data. Do not use real secrets or
+>   the data of real users. For another protocol, for example a database, it records the address and the number of bytes, not the content.
 > - **It adds no encryption between your services** (no mTLS).
-> - **In `mock`, a database is still the real one:** see [Databases, brokers and WebSockets](#databases-brokers-and-websockets).
+> - **In `mock`, a database is still the real one, and the service writes to it.** `"tcp": "refuse"` stops that: see
+>   [Databases, brokers and WebSockets](#databases-brokers-and-websockets).
+> - **Without the line `COMPOSE_FILE` in the file `.env` of the project, Docker Compose does not know mimic.** Then
+>   `docker compose up` starts the service again without mimic, and its calls are real, also in `mock`.
 
 mimic adds these containers to the project. In this list, `front` is the service that you select:
 
@@ -105,8 +108,8 @@ Add it to the bind mounts of your services if they do not have it.
 Do this in the directory of your `compose.yaml`. You do not change this file. The commands below select the service
 `api`, which has the port 8001. Replace `api` and `8001` with the name and the port of your service.
 
-**1. Copy two items of the example:** the override file and the directory `mimic`. `MIMIC` is your clone of this
-repository:
+**1. Copy two items of the example:** the override file and the directory `mimic`. First clone this
+repository, and set `MIMIC` to the directory of the clone, for example `export MIMIC=$HOME/mock-server`:
 
 ```bash
 cp -R "$MIMIC/examples/docker-compose/compose.mimic.yaml" "$MIMIC/examples/docker-compose/mimic" .
@@ -141,19 +144,49 @@ These are the changes:
 +      "spec": {"deployment": "api", "mode": "discovery"}
 ```
 
-**3. Start the project with the two files.** The UI is on <http://localhost:8080/ui/>:
+**3. Name the two files in `.env`.** Docker Compose reads the file `.env` of the project in each terminal, so each command
+includes mimic. If you have a `compose.override.yaml`, put it between the two names. A variable `COMPOSE_FILE` of the
+terminal has priority over this line: do not set it.
 
 ```bash
-export COMPOSE_FILE=compose.yaml:compose.mimic.yaml
+printf '\nCOMPOSE_FILE=compose.yaml:compose.mimic.yaml\n' >> .env
+```
+
+**4. Start the project.** The UI is on <http://localhost:8080/ui/>:
+
+```bash
 docker compose up -d --wait
 ```
 
-**4. To remove mimic,** stop the project, start it without the override file, and delete the volumes of mimic. The volumes
+**5. Before you trust a mock, make sure that it is active.** After you set `mock` in `mimic/workloads.json`, wait 30
+seconds, then do this check. `up --wait` does not do it: with a wrong name in the file, all containers are healthy and the
+calls are real.
+
+```bash
+curl -fsS http://localhost:8080/v1/resources | jq -r '.workloads[].resources[]
+  | "\(.name) \(.status.mode.mode) \(.status.conditions[]? | select(.type == "ModeApplied") | .status)"'
+docker inspect -f '{{.HostConfig.NetworkMode}}' "$(docker compose ps -q api)"
+```
+
+The mock is active only if you see these two lines, with the name of your service:
+
+```text
+api mock True
+container:<id>
+```
+
+| Other output | Cause |
+|---|---|
+| No line with `api`, or `False` | No sidecar uses this item. `metadata.name` and `spec.deployment` must be equal to `MIMIC_WORKLOAD`. The log of `api-mimic` then has `egress pull failed` with the status `403`. |
+| `discovery` | The controller did not read your change: see [The workloads file](#the-workloads-file). |
+| The second line does not begin with `container:` | The service runs without mimic. Do step 3, then `docker compose up -d --wait`. |
+
+**6. To remove mimic,** stop the project, start it without the override file, and delete the volumes of mimic. The volumes
 of your services stay. Here `myapp` is the name of the project: `docker compose ls` shows it.
 
 ```bash
 docker compose down
-unset COMPOSE_FILE
+sed -i '/^COMPOSE_FILE=/d' .env
 docker compose up -d --wait
 docker volume rm myapp_mimic-valkey myapp_mimic-state myapp_mimic-shared myapp_api-mimic-trust
 rm -r compose.mimic.yaml mimic
@@ -171,11 +204,9 @@ git clone https://github.com/Thaliph/mock-server.git
 cd mock-server/examples/docker-compose
 ```
 
-The variable `COMPOSE_FILE` gives the two files to Docker Compose, so you do not repeat them. Set it in each new
-terminal:
+The file `.env` of the example gives the two compose files to Docker Compose:
 
 ```bash
-export COMPOSE_FILE=compose.yaml:compose.mimic.yaml
 docker compose up -d --wait
 ```
 
@@ -202,7 +233,19 @@ sed -i 's/"mode": "discovery"/"mode": "mock"/' mimic/workloads.json
 ```
 
 A restart is not necessary. After about 10 seconds, the sidecar answers the calls of `front`. It answers only a request
-that it recorded. For another request, `front` gets the status `599`: see [Mock mode](Mock-mode).
+that it recorded. For another request, `front` gets the status `599`: see [Mock mode](Mock-mode). Make sure that the mock
+is active, as in step 5 of the section above:
+
+```bash
+curl -fsS http://localhost:8080/v1/resources | jq -r '.workloads[].resources[]
+  | "\(.name) \(.status.mode.mode) \(.status.conditions[]? | select(.type == "ModeApplied") | .status)"'
+docker inspect -f '{{.HostConfig.NetworkMode}}' "$(docker compose ps -q front)"
+```
+
+The output is `front mock True`, then a line that begins with `container:`.
+
+The mock gives back the JSON bodies and the form bodies, up to 256 KiB. For another type, for example HTML, text, XML or
+an image, it gives the status and the headers with an **empty body**.
 
 **5. Stop the real services.** A stopped service has no name on the network, so `front` cannot find `users`. The file
 `compose.offline.yaml` gives the names `users` and `provider` an address that no host uses. The sidecar answers and
@@ -210,7 +253,7 @@ never connects to it. Use this file only in `mock`. `docker compose down` keeps 
 
 ```bash
 docker compose down
-export COMPOSE_FILE=compose.yaml:compose.mimic.yaml:compose.offline.yaml
+echo 'COMPOSE_FILE=compose.yaml:compose.mimic.yaml:compose.offline.yaml' > .env
 docker compose up -d --wait
 docker compose stop users provider
 ```
@@ -227,7 +270,7 @@ curl -fsS http://localhost:8000/front/provider/rates/1
 ```bash
 sed -i 's/"mode": "mock"/"mode": "discovery"/' mimic/workloads.json
 docker compose down
-export COMPOSE_FILE=compose.yaml:compose.mimic.yaml
+echo 'COMPOSE_FILE=compose.yaml:compose.mimic.yaml' > .env
 docker compose up -d --wait
 ```
 
@@ -237,7 +280,6 @@ To run your services without mimic, remove the containers and start the project 
 the solution if mimic does not start:
 
 ```bash
-export COMPOSE_FILE=compose.yaml:compose.mimic.yaml
 docker compose down
 docker compose -f compose.yaml up -d --wait
 ```
@@ -247,7 +289,6 @@ To remove everything, with the recordings and the keys:
 > **Warning:** `-v` also deletes the volumes of your services in this project, for example a database.
 
 ```bash
-export COMPOSE_FILE=compose.yaml:compose.mimic.yaml
 docker compose down -v --remove-orphans
 ```
 
@@ -270,7 +311,11 @@ Your services keep their networks. Two services that could not reach each other 
 **HTTPS.** The sidecar decrypts the HTTPS calls of `<svc>`. The override file gives `<svc>` a trust bundle with the
 variables `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS` and `JAVA_TOOL_OPTIONS`. Your
 laptop trusts no certificate of mimic. If your application does not read one of these variables, the sidecar cannot
-record its HTTPS calls: see [TLS interception](TLS-interception).
+record its HTTPS calls: see [TLS interception](TLS-interception). The override file replaces your value of
+`JAVA_TOOL_OPTIONS`: if you have one, add it to the value there.
+
+**Another port for the UI.** If your project uses the port 8080, change `127.0.0.1:8080:8080` of `mimic-controller`, for
+example to `127.0.0.1:18080:8080`.
 
 **A private CA.** If `<svc>` calls a server with a private CA, the sidecar must trust that CA. Make one file with the
 public CAs and your CA. Mount it on `/etc/ssl/certs/ca-certificates.crt` of `<svc>-mimic`:
@@ -384,7 +429,8 @@ To use it, set `"mode": "mock"` in `spec`, and `"asset": "<digest>"` in `mock`.
 
 ## Restarts
 
-mimic refuses the calls of the service when it cannot process them. It does not send them to the real services.
+mimic refuses the calls of the service when it cannot process them. It does not send them to the real services. In
+`mock`, the calls to a database are the exception while the sidecar runs: they are real by default.
 
 | Event | Result | What to do |
 |---|---|---|
@@ -394,7 +440,7 @@ mimic refuses the calls of the service when it cannot process them. It does not 
 | The daemon or the laptop restarts. | Some containers can stay stopped, or have no network. | `docker compose restart` |
 | The holder cannot install its rules. | The service does not start. | Read the log of the holder, or start the project without mimic. |
 
-The recovery is always this command, with the same `COMPOSE_FILE`:
+The recovery is always this command:
 
 ```bash
 docker compose restart

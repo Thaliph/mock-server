@@ -51,6 +51,7 @@ cd "$repo"
 if [[ $VM_BOOT == 1 ]]; then
   bash "$check" docker recover true
   systemctl disable --now docker docker.socket >/dev/null 2>&1
+  chown -R dev: "$repo" # the scenario with Docker ran as root
   dev "$podman_env; bash $check podman start"
   exit 194
 fi

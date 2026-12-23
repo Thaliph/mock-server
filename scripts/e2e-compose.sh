@@ -167,7 +167,7 @@ USERS=http://users:8080/users/1
 RATES=https://provider:8443/rates/1
 mocked() { is "$USERS" "200 mock" && is "$RATES" "200 mock"; }
 # no_live <what> <hits before>
-no_live() { [[ $(hits) == "$2" ]] || fail "$1: users or provider got a request"; }
+no_live() { sleep 1; [[ $(hits) == "$2" ]] || fail "$1: users or provider got a request"; }
 # blocked <what> <url>...: each call of front fails, with no answer of a server.
 blocked() {
   local what=$1 url got
@@ -214,8 +214,8 @@ out() { wiki "$1" | sed '/^    \$ /d'; }
 
 log "dcp_20: the example, with the commands of the wiki page"
 cd "$EX"
-wiki 'export COMPOSE_FILE=compose.yaml:compose.mimic.yaml
-docker compose up' > "$WORK/up.log" 2>&1 || { cat "$WORK/up.log" >&2; fail "dcp_20: the example does not start"; }
+# The page has this block two times, with the same commands.
+wiki 'docker compose up -d --wait' > "$WORK/up.log" 2>&1 || { cat "$WORK/up.log" >&2; fail "dcp_20: the example does not start"; }
 wiki 'front/users/1'
 listed() { [[ $(wiki 'v1/workloads/local/front/endpoints' | grep -cE '^(inbound|outbound) GET ') -ge 4 ]]; }
 wait_for 60 listed || fail "dcp_20: the endpoints are not in the list"
@@ -223,13 +223,30 @@ wait_for 60 listed || fail "dcp_20: the endpoints are not in the list"
   || fail "dcp_20: the access lines of the page"
 wiki 'select(.level == "WARN"' > /dev/null || fail "dcp_20: the warnings of the page"
 out '15100/metrics' | found '^mimic_http_requests_total' || fail "dcp_20: the metrics of the page"
-out '/v1/resources' | jq -s -e 'length == 3' >/dev/null || fail "dcp_20: the APIs of the page"
+out 'local/front/openapi' | jq -s -e 'length == 3' >/dev/null || fail "dcp_20: the APIs of the page"
+bodies() { for path in /front/users/1 /front/provider/rates/1; do curl -fsS --max-time 10 "$FRONT$path" | jq -cS .; done; }
+bodies > "$WORK/bodies" && [[ $(wc -l < "$WORK/bodies") == 2 ]] || fail "dcp_20: the live bodies"
 wiki '"mode": "mock"/'
 wait_for 60 mocked || fail "dcp_20: the mode mock does not start"
+# active <service>: the check of the page, before a person trusts the mock.
+active() {
+  out "compose ps -q $1)" > "$WORK/active" || return 1
+  grep -qx "$1 mock True" "$WORK/active" && [[ $(tail -n 1 "$WORK/active") == container:* ]]
+}
+wait_for 30 active front || fail "dcp_20: the check of the page: $(xargs < "$WORK/active")"
+bodies | diff "$WORK/bodies" - >&2 || fail "dcp_20: the bodies of the mock are not those of the real services"
+# A new terminal has no variable: the file .env keeps mimic in place.
+front_id=$(docker compose ps -q front)
+before=$(hits)
+env -u COMPOSE_FILE bash -c 'docker compose up -d --wait' >/dev/null 2>&1 || fail "dcp_20: up in a new terminal"
+[[ $(docker compose ps -q front) == "$front_id" ]] || fail "dcp_20: up in a new terminal replaced front"
+mocked || fail "dcp_20: no mock after up in a new terminal"
+no_live "dcp_20: up in a new terminal" "$before"
 wiki 'docker compose stop users provider' 2>&1 | tail -n 2
 [[ $(rt inspect -f '{{.State.Running}}' "$(c users)" "$(c provider)" | sort -u) == false ]] || fail "dcp_20: a real service runs"
 mocked || fail "dcp_20: no mock with the real services stopped"
 wiki 'front/users/1' || fail "dcp_20: front does not answer with the real services stopped"
+bodies | diff "$WORK/bodies" - >&2 || fail "dcp_20: the bodies with the real services stopped"
 wiki '"mode": "mock"/"mode": "discovery"/' > "$WORK/up.log" 2>&1 || { cat "$WORK/up.log" >&2; fail "dcp_20: the return to discovery"; }
 live() { is "$USERS" 200 && is "$RATES" 200; }
 wait_for 60 live || fail "dcp_20: no live call after the return to discovery"
@@ -238,7 +255,6 @@ live || fail "dcp_20: no live call without mimic"
 [[ $(rt ps -a --format '{{.Names}}' | grep -c "^$P-.*mimic") == 0 ]] || fail "dcp_20: a mimic container is left"
 wiki 'docker compose down -v' >/dev/null 2>&1
 [[ -z $(rt volume ls -q | grep "^$P" || true)$(rt ps -aq --filter "name=^$P") ]] || fail "dcp_20: a volume or a container is left"
-unset COMPOSE_FILE
 cd "$OLDPWD"
 echo "ok dcp_20"
 
@@ -433,6 +449,7 @@ blocked "dcp_17: holder restarted" "$USERS" "$RATES"
 count=$(restarts front)
 end_front
 wait_for 90 restarted front "$count" || fail "dcp_17: the runtime did not restart front"
+wait_for 30 rt exec "$(c front)" true || fail "dcp_17: front does not run again" # the count goes up before the start
 rules >/dev/null || fail "dcp_17: the new namespace has no rules"
 blocked "dcp_17: front in the new namespace" "$USERS" "$RATES"
 
@@ -585,15 +602,25 @@ sql 'create table kept (id int); insert into kept values (7)' >/dev/null
 cp "$OLDPWD/examples/docker-compose/mimic/workloads.json" "$WORK/examples/docker-compose/mimic/workloads.json"
 page 'examples/docker-compose/mimic" .'
 page "s/front/api/g"
-page 'export COMPOSE_FILE=compose.yaml:compose.mimic.yaml
-docker compose up'
+page ">> .env"
+page 'docker compose up -d --wait'
 wait_for 60 api || fail "dcp_21: the API does not answer with mimic"
 api_listed() { curl -fsS "$UI/v1/workloads/local/api/endpoints" | jq -e 'any(.endpoints[]; .template == "/users/{users_id}")' >/dev/null; }
 wait_for 60 api_listed || fail "dcp_21: the API is not recorded"
 [[ $(rt run --rm --network "container:myapp-api-mimic-pod-1" --user 70 "$PG_IMAGE" psql -X -At -h db -U postgres -c 'select id from kept') == 7 ]] \
   || fail "dcp_21: no database behind the API"
+# An item with a wrong name: the project is healthy, and only the check of the page shows that nothing is mocked.
+set_api() { sed -i -e "s/\"name\": \"[a-z]*\"/\"name\": \"$1\"/" -e "s/\"deployment\": \"[a-z]*\"/\"deployment\": \"$1\"/" -e 's/"mode": "[a-z]*"/"mode": "mock"/' mimic/workloads.json; }
+set_api wrong
+refused_name() { rt logs myapp-api-mimic-1 2>&1 | grep 'egress pull failed' | found 403; }
+wait_for 60 refused_name || fail "dcp_21: a wrong name gives no 403 in the log of the sidecar"
+docker compose up -d --wait >/dev/null 2>&1 || fail "dcp_21: up with a wrong name"
+sleep 15
+! active api || fail "dcp_21: the check of the page accepts a wrong name"
+echo "with a wrong name, the check of the page gives: $(xargs < "$WORK/active")"
+set_api api
+wait_for 60 active api || fail "dcp_21: the check of the page with the correct name: $(xargs < "$WORK/active")"
 page 'docker volume rm myapp_mimic-valkey'
-unset COMPOSE_FILE
 wait_for 30 api || fail "dcp_21: the API does not answer without mimic"
 [[ $(sql 'select id from kept') == 7 ]] || fail "dcp_21: the removal of mimic lost the data of the database"
 [[ -z $(rt volume ls -q | grep '^myapp.*mimic' || true)$(rt ps -aq --filter 'name=^myapp.*mimic') ]] || fail "dcp_21: a part of mimic is left"
