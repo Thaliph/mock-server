@@ -47,6 +47,7 @@ metadata:
   name: pay
   namespace: dev
 spec:
+  deployment: pay
   mode: discovery
   mock:
     assetImport: true

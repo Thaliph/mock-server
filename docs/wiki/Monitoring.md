@@ -5,6 +5,120 @@ metrics on its admin port, and the chart can scrape them. A **bundled Prometheus
 demo or a dev cluster. A production install brings its own monitoring and uses the ServiceMonitor and the
 PodMonitors instead.
 
+## Read the telemetry
+
+This section is the one place that lists all that a person or an agent can read from mimic. The examples use the
+[Quick start](Quick-start) services on Kubernetes: the sidecar of `front` in the namespace `demo`, and the controller
+in `mimic-system`. Open the ports first:
+
+```bash
+kubectl -n demo port-forward deploy/front 15100:15100 >/dev/null &
+kubectl -n mimic-system port-forward deploy/mimic-controller 8080:8080 8081:8081 >/dev/null &
+```
+
+On the other platforms, only the address changes:
+
+| Signal | Kubernetes, after the port-forwards | Virtual machine | Docker Compose |
+|---|---|---|---|
+| Logs of the sidecar | `kubectl -n demo logs deploy/front -c mimic-sidecar` | `journalctl -u mimic-sidecar -o cat` | `docker compose logs --no-log-prefix front-mimic` |
+| Logs of the controller | `kubectl -n mimic-system logs deploy/mimic-controller` | In the cluster | `docker compose logs --no-log-prefix mimic-controller` |
+| Metrics and health of the sidecar | `http://localhost:15100` | `http://127.0.0.1:15100` on the machine | `http://localhost:15100`, but only in the network of `front` (below) |
+| Metrics and health of the controller | `http://localhost:8081` | In the cluster | Not published. `docker compose ps` shows the health. |
+| Discovered APIs | `http://localhost:8080` | In the cluster | `http://localhost:8080`, namespace `local` |
+
+With Docker Compose, the port 15100 is not published. If the image of `front` has `curl`, use
+`docker compose exec front curl -s http://localhost:15100/metrics`.
+
+### Logs
+
+Each line is one JSON object. A line with `"target":"access"` is one HTTP exchange or one connection of the service:
+
+```bash
+kubectl -n demo logs deploy/front -c mimic-sidecar | jq -c 'select(.target == "access")' | tail -n 1
+```
+
+```json
+{"timestamp":"2026-11-11T22:30:01.874837Z","level":"INFO","message":"http exchange","direction":"inbound","protocol":"http1","dst":"10.244.0.121:8080","authority":"localhost:8081","method":"GET","path":"/api/cart","status":200,"upgrade":false,"result":"ok","duration_ms":26,"head_ms":26,"bytes_in":0,"bytes_out":24,"target":"access"}
+```
+
+To see only the problems, use `jq -c 'select(.level == "WARN" or .level == "ERROR")'`. The fields and more filters are
+in [Access logs](Access-logs). The messages of mimic itself are in [Operations](Operations#logs).
+
+### Metrics
+
+The format is the Prometheus text format:
+
+```bash
+curl -s http://localhost:15100/metrics | grep -E '^mimic_(build_info|mode|http_requests_total)'
+```
+
+```text
+mimic_build_info{component="sidecar",version="0.2.0-alpha.3"} 1
+mimic_mode{mode="none"} 0
+mimic_mode{mode="discovery"} 1
+mimic_mode{mode="mock"} 0
+mimic_http_requests_total{direction="outbound",protocol="http1",authority="users.demo.svc:8080",status_class="2xx"} 40
+```
+
+The controller has its own metrics at `http://localhost:8081/metrics`. All names are in [Operations](Operations#metrics).
+To collect them, use the [scrape objects](#scrape-objects-of-a-production-monitoring-stack) or the
+[bundled Prometheus](#the-bundled-prometheus-and-grafana).
+
+### Health
+
+```bash
+curl -s http://localhost:15100/healthz   # ok
+curl -s http://localhost:15100/readyz    # ready
+curl -s http://localhost:8081/readyz     # ready, or the status 503 and "not ready: <reason>"
+```
+
+The state of each workload is in the cluster. `APPLIED` is `True` when all the pods follow the mode:
+
+```bash
+kubectl get mimicworkload --all-namespaces
+```
+
+```text
+NAMESPACE   NAME    MODE        ENDPOINTS   PODS   LAST PUSH   MODE PODS   APPLIED
+demo        front   discovery   4           1      25s         1           True
+```
+
+### Discovered APIs
+
+```bash
+curl -s http://localhost:8080/v1/workloads/demo/front/endpoints |
+  jq -c '.endpoints[] | {direction, authority, method, template, exchanges}'
+```
+
+```json
+{"direction":"inbound","authority":null,"method":"GET","template":"/front/users/{users_id}","exchanges":40}
+{"direction":"outbound","authority":"users.demo.svc:8080","method":"GET","template":"/users/{users_id}","exchanges":40}
+```
+
+| Path on port 8080 | Content |
+|---|---|
+| `/v1/workloads` | Each service that has data |
+| `/v1/workloads/<namespace>/<name>/endpoints` | What the service exposes (`inbound`) and calls (`outbound`) |
+| `/v1/workloads/<namespace>/<name>/openapi` | The list of the OpenAPI 3.1 documents. Add `/<id>` to read one. |
+| `/v1/map` | The services and the calls between them |
+| `/ui/` | The same data in a web page |
+
+The full list is in [Reading the API](Reading-the-API#endpoints).
+
+### What is not there
+
+- **Traces.** mimic creates no OpenTelemetry span ([#876](https://github.com/Thaliph/mock-server/issues/876)). To find
+  one call, use the time, the `path` and the `status` of its access line.
+- **Trace headers: not verified.** No test proves that `traceparent`, `tracestate`, `baggage` or the `x-b3-*` headers
+  cross mimic without a change. mimic does not log the value of a header.
+- **A trace through a mock.** In `mock`, the sidecar makes no onward call. Thus the trace stops at the service.
+- **The telemetry of your application in `mock`.** Its export to an OpenTelemetry collector is an outbound HTTP or gRPC
+  call. mimic mocks it too, and the collector gets nothing. To keep it, put the collector in
+  [`spec.mock.passthrough`](Mock-mode#databases-and-other-tcp-protocols). Use its host name for OTLP over HTTP, and its
+  ClusterIP for OTLP over cleartext gRPC (port 4317).
+- **An export of the logs, and alerts.** mimic writes its logs to stdout, or to the journal of the machine. Collect
+  them with your own agent. The chart has no alert rule.
+
 ## Scrape objects of a production monitoring stack
 
 | Value | Default | What it renders |
@@ -27,7 +141,8 @@ For a demo or a dev cluster only. Both are off by default and rendered by the ch
 Helm dependency, and nothing is vendored into the chart.
 
 ```bash
-helm upgrade --install mimic deploy/helm/mimic -n mimic-system \
+helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version 0.2.0-alpha.3 -n mimic-system \
+  --reset-then-reuse-values \
   --set monitoring.prometheus.enabled=true \
   --set monitoring.grafana.enabled=true \
   --set valkey.metrics.enabled=true
@@ -43,8 +158,8 @@ helm upgrade --install mimic deploy/helm/mimic -n mimic-system \
   ([Autoscaling](#autoscaling-on-the-admission-contract)).
 - **Grafana** (`<release>-grafana`): anonymous access is off, analytics, update checks and plugins are off, and
   nothing calls the internet. The datasource `mimic-prometheus` is provisioned. Dashboards are read from the
-  ConfigMaps of the release namespace that carry the label `grafana_dashboard: "1"`. The dashboards themselves
-  come with #380 to #384.
+  ConfigMaps of the release namespace that carry the label `grafana_dashboard: "1"`. The chart
+  adds them: see [Dashboards](#dashboards).
 - **Admin password**: the Secret `<release>-grafana-admin` holds it (`admin-password`, 32 characters, kept across
   upgrades). Read it with:
 
@@ -242,7 +357,7 @@ With `networkPolicy.enabled` (the default), Prometheus admits queries from the G
 `monitoring.prometheus.queryFrom` only (empty by default, see
 [Autoscaling](#autoscaling-on-the-admission-contract)), and Grafana admits the release namespace only. Prometheus reaches the scrape ports, the controller and the Valkey exporter.
 Grafana reaches Prometheus, DNS and the API server (its dashboard sidecar watches the ConfigMaps). A port-forward
-is not blocked by a NetworkPolicy, and kind's default CNI does not enforce NetworkPolicy. Set
+is not blocked by a NetworkPolicy. Set
 `networkPolicy.apiServerCIDR` to narrow the API server egress.
 
 To use a Prometheus outside the release, set `monitoring.grafana.datasourceUrl` **and**
