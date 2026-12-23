@@ -350,7 +350,7 @@ fn parse_entry(entry: &str) -> Result<Exclude, String> {
 
 /// A DNS name: labels of 1 to 63 letters, digits, `-` or `_`, not starting or ending with
 /// `-`; at most 253 bytes; one trailing dot accepted. Returned normalised.
-fn valid_host(name: &str) -> Option<String> {
+pub(crate) fn valid_host(name: &str) -> Option<String> {
     let host = normalise_host(name);
     if host.is_empty() || host.len() > 253 {
         return None;
