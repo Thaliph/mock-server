@@ -5466,8 +5466,16 @@ the VM. These rules are different from the rules of a pod (§4):
     would reach `TriggerLimitBurst=` of systemd. systemd would then close the ports.
   - The unit has no `[Install]` section. `mimic-redirect.service` starts it at each boot.
 - **Connections that wait.** While the sidecar does not run, the kernel accepts the redirected
-  connections in the queue of the socket. `Backlog=1024` limits this queue for each socket. The
-  sidecar serves these connections after its start. If the sidecar does not start again:
+  connections in the queue of the socket. `Backlog=1024` limits this queue for each socket.
+  - At its start, the sidecar takes the connections of the queue. If the client of a connection
+    already closed it, also if it closed only its sending side, the sidecar closes the connection.
+    It sends nothing to the destination. So a request that failed in the application during the
+    outage does not reach the destination later. The sidecar serves the other connections.
+  - It writes one INFO line `connections waited for the sidecar` for each listener with such a
+    connection, with `direction`, `waited` and `left` (the number of the closed ones).
+  - This check applies only to the connections that waited at the start. For each later connection,
+    §4.1 applies, and a client can close its sending side.
+- If the sidecar does not start again:
   - the connection of the app succeeds, but no answer comes. The call ends at the timeout of the
     app. An app without a timeout waits until the sidecar runs again;
   - when the queue is full, the kernel drops the new connection requests. The connection of the app
@@ -5495,8 +5503,9 @@ the VM. These rules are different from the rules of a pod (§4):
     also stops or restarts the sidecar and the app. After a reload, `ExecReload` installs the
     rules again.
 - `mimic-sidecar.service` is a `Type=notify` unit with `Restart=always`. It needs and comes after
-  `mimic-sidecar.socket` and `mimic-redirect.service`. It runs as the user `mimic` with an empty `CapabilityBoundingSet` and
-  `StateDirectory=mimic` (mode `0755`). `StartLimitIntervalSec=0` removes the limit of restarts.
+  `mimic-sidecar.socket` and `mimic-redirect.service`. It runs as the user `mimic` with an empty
+  `CapabilityBoundingSet` and `StateDirectory=mimic` (mode `0755`). `StartLimitIntervalSec=0`
+  removes the limit of restarts.
 - The two services have `EnvironmentFile=/etc/mimic/mimic.env` and these settings:
   - `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes` and
     `PrivateDevices=yes`;
@@ -5518,8 +5527,10 @@ the VM. These rules are different from the rules of a pod (§4):
 - To run the app without mimic, the operator does these steps:
   1. Remove the drop-in and run `systemctl daemon-reload`.
   2. Run `systemctl disable --now mimic-sidecar.service mimic-redirect.service`. Without this
-     step, the next boot installs the rules again. Then run `systemctl stop mimic-sidecar.socket`.
-  3. Run `mimic-init` with `MIMIC_REDIRECT_TARGET=host MIMIC_REDIRECT_ACTION=remove`.
+     step, the next boot installs the rules again.
+  3. Run `mimic-init` with `MIMIC_REDIRECT_TARGET=host MIMIC_REDIRECT_ACTION=remove`. Only then,
+     run `systemctl stop mimic-sidecar.socket`. In the other order, the rules send the connections
+     of the app to ports that another user can bind.
   4. Restart the app.
 - `mimic.env.example` sets `MIMIC_ADMIN_ADDR=127.0.0.1:15100`, so that the network cannot reach the
   admin listener. The default of §10.1 is all the interfaces.
@@ -8485,9 +8496,11 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   redirected connections then wait in the queue of `mimic-sidecar.socket` until the sidecar runs
   (fail-closed, §7.11). If it never runs again, each call of the app ends at the timeout of the
   app. To make the app live, run it without mimic (§7.11).
-- (#867) **The sidecar can send a request whose client left.** A connection can wait in the queue
-  while the sidecar does not run. If the client closes it and sends the request again, the sidecar
-  can later send the two requests to the destination, as each server with a queue does.
+- (#867) **The sidecar can send a request whose client leaves at the start of the sidecar.** The
+  sidecar closes each connection that waited in the queue and whose client already left (§7.11). A
+  client that leaves in the short time between this check and the send is not seen. The destination
+  then gets the request, as with each proxy. If the queue was full, a connection that enters it
+  after the check is not checked.
 - (#867) **A local user can keep the sidecar of a virtual machine from a start.**
   `mimic-sidecar.socket` does not hold the port of `MIMIC_ADMIN_ADDR`, because the operator can
   change this address. A local user can bind it while the sidecar does not run. The sidecar then
@@ -10737,8 +10750,8 @@ Test names start with the criterion ID (`vm_01_…`).
 | VM-16 | **U** (`mimic_core::mock::mode_applied`, time passed in). With the flag for `spec.vm`: <ul><li>`instances` 0, `otherInstances` 0, `readyReplicas` 0 give `False` `NoInstancePulls`, in each mode.</li><li>`otherInstances` 1 gives `False` `InstancesNotFollowing`.</li><li>`instances` 1 and no pod gives `True` `PodsFollowing`.</li><li>`readyReplicas` 2, `pods` 0, `status.discovery.pods` 0 and `instances` 2 give `False` `PodsWithoutSidecar`: instances do not hide pods without a sidecar.</li><li>`pods` 2, `readyReplicas` 2 and `instances` 0 give `False` `NoInstancePulls`.</li><li>`readyReplicas` 2, `pods` 0, `status.discovery.pods` 1 (from an instance) and `instances` 1 give `False` `PodsWithoutSidecar`, not `NoPulls`: row 2 does not apply.</li><li>Each `message` is the text of its row.</li></ul> Without the flag, each case of MWC-02 gives the same result as before #586, whatever `instances` and `otherInstances` are. |
 | VM-17 | **I** (controller status pass, test Valkey, a fake status sink, a fake reader of `deployments/status`). The workload `shop/pay` has a `MimicWorkload` with `spec.vm`, 2 ready replicas, 2 pods that pull the effective mode, and the instance `vm-1` that pulls it through the VM listener. <ul><li>The pass applies `status.mode` with `pods` 2, `otherPods` 0, `instances` 1, `otherInstances` 0 and `readyReplicas` 2, and `ModeApplied` `True`.</li><li>With 3 ready replicas, `ModeApplied` is `False` `PodsWithoutSidecar`, and `mimic_status_pods_without_sidecar` is 1.</li><li>When `vm-1` last pulled another mode, `otherInstances` is 1 and `ModeApplied` is `False` `InstancesNotFollowing`.</li><li>A `MimicWorkload` without `spec.vm` gets no `instances` and no `otherInstances` field. The tests of MWC-04 and HA-10 pass unchanged.</li></ul> |
 | VM-18 | **E** (kind, `scripts/e2e.sh` section `vm_18`, in the pull request of step 3, its own namespace cleaned by a trap). The test creates the service account `vm-app`, the Secret `vm-1-token`, and a pod `p` of that service account. It makes three tokens with `kubectl create token vm-app --audience mimic.platform.io`: one with `--bound-object-kind Secret --bound-object-name vm-1-token`, one with `--bound-object-kind Pod --bound-object-name p`, and one with no bound object. It decodes the payload (the second part of the JWT, base64url) of each token, and reads it with `jq`. <ul><li>For the Secret-bound token, `."kubernetes.io".secret.name` is `vm-1-token`. The payload has no top-level key `kubernetes.io.secret.name`. This is the shape of the fake payload of VM-04.</li><li>For the pod-bound token and the unbound token, `."kubernetes.io".secret` is absent. So the rule of §7.11 step 4 gives `403` to both.</li><li>No token, and no payload, is in the output of the test.</li></ul> |
-| VM-19 | **I** (sidecar binary in the role `external`; the test opens the sockets and passes them as the descriptors 3 and up, #867). <ul><li>With correct `LISTEN_PID`, `LISTEN_FDS` and `LISTEN_FDNAMES`, the sidecar serves on these sockets. A connection that the test made before the start waits, and the sidecar handles it after its start.</li><li>After `SIGTERM`, a new connection to a socket is not refused. A second process that gets the same sockets handles it.</li><li>Each of these exits `2` before a listener serves, and the message names the variable: another or an absent `LISTEN_PID`; a `LISTEN_FDS` that is `0`, not a number, more than 16, or not the number of the names; an absent `LISTEN_FDNAMES` or another name; a descriptor that is a file, a UDP socket or a TCP socket that does not listen; a socket on an address that is not configured; one socket two times; a configured address with no socket.</li><li>Without `LISTEN_FDS`, the sidecar binds its listeners itself. In the role `sidecar`, it ignores the three variables.</li></ul> |
-| VM-20 | **E** (`scripts/e2e-vm-boot.sh`, the release archive in a booted VM, #860, #867). <ul><li>The two services start with the sandbox of §7.11, and each setting has its effect.</li><li>After a reboot, the journal has no ordering cycle. The app starts after the redirection and the sidecar.</li><li>In a boot, a system service and a user unit of another UID try to bind 15001 and 15006 until they succeed. Neither gets a port, and the first call of the app is captured.</li><li>While the sidecar is stopped, while it fails at each start, and while the redirection fails, another UID cannot bind the ports, also when a connection waits.</li><li>With the sidecar stopped, a call of the app in `mock` gets `599`: it waits, and it is not refused. With a sidecar that fails at each start, the call ends at the timeout of the client. The destination gets no request. After the correction, calls are answered again.</li><li>The command blocks of `VM.md` "Install", "Upgrade" and "Stop the capture" work as written.</li></ul> |
+| VM-19 | **I** (sidecar binary in the role `external`; the test opens the sockets and passes them as the descriptors 3 and up, #867). <ul><li>With correct `LISTEN_PID`, `LISTEN_FDS` and `LISTEN_FDNAMES`, the sidecar serves on these sockets. A connection that the test made before the start waits, and the sidecar handles it after its start.</li><li>Before the start, five clients send a `POST` and close, and one client sends a `POST` and waits. The destination gets only the request of the client that waits, and this client gets the answer. After the start, a client that sends a `POST` and closes its sending side gets its answer.</li><li>After `SIGTERM`, a new connection to a socket is not refused. A second process that gets the same sockets handles it.</li><li>Each of these exits `2` before a listener serves, and the message names the variable: another or an absent `LISTEN_PID`; a `LISTEN_FDS` that is `0`, not a number, more than 16, or not the number of the names; an absent `LISTEN_FDNAMES` or another name; a descriptor that is a file, a UDP socket or a TCP socket that does not listen; a socket on an address that is not configured; one socket two times; a configured address with no socket.</li><li>Without `LISTEN_FDS`, the sidecar binds its listeners itself. In the role `sidecar`, it ignores the three variables.</li></ul> |
+| VM-20 | **E** (`scripts/e2e-vm-boot.sh`, the release archive in a booted VM, #860, #867). <ul><li>The two services start with the sandbox of §7.11, and each setting has its effect.</li><li>After a reboot, the journal has no ordering cycle. The app starts after the redirection and the sidecar.</li><li>In a boot, a system service and a user unit of another UID try to bind 15001 and 15006 until they succeed. Neither gets a port, and the first call of the app is captured.</li><li>While the sidecar is stopped, while it fails at each start, and while the redirection fails, another UID cannot bind the ports, also when a connection waits.</li><li>With the sidecar stopped, a call of the app in `mock` gets `599`: it waits, and it is not refused. With a sidecar that fails at each start, the call ends at the timeout of the client. The destination gets no request. After the correction, calls are answered again.</li><li>The command blocks of `VM.md` "Install", "Upgrade" and "Stop the capture" work as written.</li><li>During the block "Stop the capture", the app makes calls without a pause, and another UID tries to bind the ports. It gets them after the block, and it gets no request of the app.</li></ul> |
 
 ### 12.51 M6 — Gateway HTTPS listeners (#458)
 
