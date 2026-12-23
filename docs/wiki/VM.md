@@ -235,6 +235,28 @@ the `install` command of step 5. The sidecar reads the file for each request, so
 A certificate that the VM already holds stays valid for at most 1 hour. To revoke all instances of a workload,
 remove `spec.vm` from the `MimicWorkload`.
 
+### Keys that add to a variable
+
+The sidecar gets these keys of the `MimicWorkload` from the controller, and applies a change without a restart:
+
+| Key | Variable in `/etc/mimic/mimic.env` |
+|---|---|
+| `spec.mock.passthrough` | `MIMIC_MOCK_PASSTHROUGH` |
+| `spec.tls.exclude` | `MIMIC_TLS_EXCLUDE` |
+| `spec.discovery.redact` | `MIMIC_DISCOVERY_REDACT_NAMES` |
+
+- An entry of the key **or** of the variable applies. To remove an entry of a variable, change the file and restart
+  the sidecar.
+- The sidecar does not save the keys. After a restart, only the variables apply until the sidecar reaches the
+  controller. In `mock`, a passthrough destination is then mocked or closed like the others: it is never called by
+  mistake. If a destination must stay real also when the controller is down, put it in the variable.
+- The controller redacts each report again before it stores it. Thus a value under a name of `spec.discovery.redact` is
+  not stored, also after a restart of the sidecar.
+- If all `MimicWorkload`s of the workload together have more than 256 entries (64 names for `spec.discovery.redact`), the
+  controller refuses the list. It logs WARN `workload list refused`, and the sidecar keeps the list that it has.
+
+### Outages, restarts and changes
+
 **If the controller cannot be reached,** the sidecar keeps its mode and its mock data, also after a restart. After
 about 30 minutes it does not intercept TLS, until it gets a new certificate. If the sidecar restarts during the
 outage, it intercepts no TLS until the controller answers. In `discovery`, TLS calls then stay live and are not

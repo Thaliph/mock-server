@@ -138,7 +138,8 @@ Up to 64 names of `A-Za-z0-9_-`, compared like the built-in ones (case-insensiti
 `-` and `_` ignored). The webhook gives the sidecar the sorted union over every `MimicWorkload`
 naming the deployment (`MIMIC_DISCOVERY_REDACT_NAMES`); it applies to pods created afterwards
 (`kubectl rollout restart`), but the controller re-redacts every push with the current list, so a name
-added later applies to stored data from the next push.
+added later applies to stored data from the next push. On a virtual machine or with Docker Compose, the
+sidecar follows the list [without a restart](VM#keys-that-add-to-a-variable).
 
 ### What is never stored
 

@@ -605,6 +605,28 @@ async fn vm_21_a_tls_exclusion_of_the_controller_adds_to_the_variable() {
 }
 
 #[tokio::test]
+async fn vm_21_the_recorder_redacts_with_the_names_of_the_controller() {
+    let discovery = discovery();
+    let options = Options {
+        dest: OK,
+        mode: Some(mimic_core::Mode::Discovery),
+        discovery: Some(discovery.tap()),
+        ..Options::default()
+    };
+    let rig = rig_with(users_set(5), 100, 1024, None, options).await;
+    discovery.follow(rig.mode.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let api = pulling(&rig, &dir, "discovery").await;
+    let recorded = |text: &str| outbound_scopes(&discovery).to_string().contains(text);
+    status(&rig, "users.test", "/before?badge=red").await;
+    eventually("recorded as it is", || recorded("red")).await;
+    api.answer_with(vec![(REDACT, "badge".into())]).await;
+    status(&rig, "users.test", "/after?badge=blue").await;
+    eventually("recorded", || recorded("/after")).await;
+    assert!(!recorded("blue"));
+}
+
+#[tokio::test]
 async fn vm_21_three_lists_of_the_maximum_size_arrive_complete() {
     let options = Options {
         dest: OK,

@@ -251,7 +251,7 @@ Limits (§11.1):
 | `MimicWorkload` | `spec.mode` | `none` | `none`, `discovery` or `mock`. Leave `mock` for `discovery` or `none` and mocked connections close once their answers are sent. A pod in `none` records nothing, so a deployment must be in `discovery` first to have recordings to mock. |
 | `MimicWorkload` | `spec.mock.match` | `strict` | `strict` (only `exact` matches; others get `599` `no_match`) or `lenient` (tries `exact`, `endpoint`, `fallback`). |
 | `MimicWorkload` | `spec.mock.latencyFactor` | `1` | Multiplies the recorded latency (0 to 100). |
-| `MimicWorkload` | `spec.mock.passthrough` | empty | Destinations that stay real in mock. |
+| `MimicWorkload` | `spec.mock.passthrough` | empty | Destinations that stay real in mock. Applies to new pods. On a virtual machine or with Docker Compose, it applies [without a restart](VM#keys-that-add-to-a-variable). |
 | `MimicWorkload` | `spec.mock.tcp` | `relay` | `relay` (allow opaque TCP tunnels and report them in `status.mode.relayed`) or `refuse` (close opaque TCP without connecting). |
 | Sidecar | `MIMIC_MOCK_TCP` | `relay` | Startup opaque TCP policy before the first egress pull (`relay` or `refuse`). |
 | Sidecar | `MIMIC_MOCK_MAX_PENDING` | `1024` | Pending mocked answers; more get `599` with reason `overload`. |

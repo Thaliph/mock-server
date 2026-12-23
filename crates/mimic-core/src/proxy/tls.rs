@@ -307,6 +307,11 @@ impl Exclusions {
         Ok(Self(out))
     }
 
+    /// The entries of `self`, then those of `other`.
+    pub fn and(&self, other: Self) -> Self {
+        Self(self.0.iter().cloned().chain(other.0).collect())
+    }
+
     /// With an SNI, host entries are compared with it; without, IP entries with the
     /// destination address.
     pub fn matches(&self, sni: Option<&str>, dst: IpAddr) -> bool {

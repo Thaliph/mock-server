@@ -31,6 +31,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector, client};
 use x509_parser::pem::Pem;
 
 use super::ca::CaState;
+use crate::mode::ModeState;
 use crate::transport::Socket;
 
 /// Both handshakes are bounded: a peer that stalls must not hold the connection forever.
@@ -94,6 +95,8 @@ impl ResolvesServerCert for Fixed {
 /// Everything the connections need to decide about and perform an interception.
 pub struct Interception {
     exclusions: Exclusions,
+    /// Holds the exclusions that the controller names for an external sidecar (#887).
+    mode: Option<ModeState>,
     ca: Option<Arc<CaState>>,
     remembered: Mutex<Bounded<DestKey, Reason>>,
     /// Loaded at the first interception (spec §5).
@@ -128,6 +131,7 @@ impl Interception {
     ) -> Interception {
         Interception {
             exclusions,
+            mode: None,
             ca,
             remembered: Mutex::new(Bounded::new(MEMORY_CAPACITY)),
             roots: OnceCell::new(),
@@ -135,6 +139,12 @@ impl Interception {
             trust_dir,
             metrics,
         }
+    }
+
+    /// Follows the workload lists that `mode` holds.
+    pub fn following(mut self, mode: ModeState) -> Interception {
+        self.mode = Some(mode);
+        self
     }
 
     /// Counts an outbound TLS connection under its decision.
@@ -149,6 +159,7 @@ impl Interception {
     /// answer the client with.
     pub(crate) fn decide(&self, hello: &ClientHello, dst: SocketAddr) -> Result<Plan, Reason> {
         let has_ca = self.ca.as_ref().is_some_and(|ca| ca.usable());
+        let pulled = self.mode.as_ref().and_then(|mode| mode.lists().exclusions);
         let decision = {
             let remembered = self
                 .remembered
@@ -158,7 +169,7 @@ impl Interception {
                 hello,
                 dst.ip(),
                 dst.port(),
-                &self.exclusions,
+                pulled.as_deref().unwrap_or(&self.exclusions),
                 &remembered,
                 has_ca,
             )

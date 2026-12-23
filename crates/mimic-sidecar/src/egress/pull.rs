@@ -306,6 +306,10 @@ impl Puller {
             self.format_one_pulls = None;
         }
         let status = response.status().as_u16();
+        // Before the mode of the same answer (spec §7.11, #887).
+        if matches!(status, 200 | 304) {
+            self.snapshot.mode().observe_lists(response.headers());
+        }
         // The mode of a `200` counts even when its body is refused; no other answer has one.
         let announced =
             matches!(status, 200 | 304).then(|| Announced::from_headers(response.headers()));

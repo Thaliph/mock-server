@@ -354,6 +354,26 @@ impl WorkloadCache {
             .collect()
     }
 
+    /// The lists that only the webhook gives to a pod, for an external sidecar (spec §7.7, #887):
+    /// `spec.mock.passthrough`, `spec.tls.exclude` and `spec.discovery.redact`, none of them cut.
+    pub fn lists(&self, namespace: &str, deployment: &str) -> [Vec<String>; 3] {
+        let state = self.read();
+        let passthrough: BTreeSet<&String> = state
+            .items
+            .iter()
+            .filter(|((ns, _), (d, _, _))| ns == namespace && d == deployment)
+            .filter_map(|(key, _)| state.mocks.get(key))
+            .flat_map(|mock| &mock.passthrough)
+            .collect();
+        let passthrough = passthrough.into_iter().cloned().collect();
+        drop(state);
+        [
+            passthrough,
+            self.union(namespace, deployment, |(_, exclude, _)| exclude),
+            self.redact(namespace, deployment),
+        ]
+    }
+
     fn union(
         &self,
         namespace: &str,

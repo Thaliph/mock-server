@@ -301,6 +301,7 @@ pub async fn rig_with(
         factor,
         tcp: tcp.unwrap_or_default(),
         passthrough: Exclusions::parse(passthrough).unwrap(),
+        exclusions: Exclusions::parse(tls.as_ref().map_or("", |t| t.exclude)).unwrap(),
         state_file: state_file.unwrap_or_default(),
         ..ModeConfig::default()
     };
@@ -328,13 +329,14 @@ pub async fn rig_with(
         .with_mock(mock.clone());
     if let Some(tls) = tls {
         let metrics = TlsMetrics::register(&mut metrics);
-        shared = shared.with_tls(Interception::new(
+        let tls = Interception::new(
             Exclusions::parse(tls.exclude).unwrap(),
             tls.ca,
             Vec::<PathBuf>::new(),
             trust.unwrap_or_default(),
             metrics,
-        ));
+        );
+        shared = shared.with_tls(tls.following(mode.clone()));
     }
     if let Some(stall) = stall {
         shared = shared.with_detect_stall(stall);
