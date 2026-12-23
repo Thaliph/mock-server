@@ -2,6 +2,11 @@
 # Compares no mesh, mimic, Istio (sidecars, ambient without and with a waypoint) and Linkerd on Online Boutique (#844).
 # Design, limits and how to read the numbers: docs/bench/mesh-comparison.md. Run by hand on a quiet machine, not in CI.
 #
+#   scripts/bench-mesh.sh all <name>                    everything, in the background, without a hand on it: smoke runs,
+#                                                       phase 1, the tiers, phase 2, the report. Again: it goes on
+#   scripts/bench-mesh.sh rehearsal <name>              the same with very short runs, on a busy machine: no results
+#   scripts/bench-mesh.sh status <name>                 what is done, what runs, what is left, the estimated end
+#   scripts/bench-mesh.sh stop <name>                   ends it and removes the cluster
 #   scripts/bench-mesh.sh plan                          the order of the runs, the limits, the duration; starts nothing
 #   scripts/bench-mesh.sh limits <name>                 phase 1: climb with each configuration until a limit
 #   scripts/bench-mesh.sh campaign <name>               phase 2: the tiers that all sustain, several times, order mixed
@@ -10,7 +15,7 @@
 #   scripts/bench-mesh.sh tables <name>[/limits]        the tables of the results, in Markdown
 #   scripts/bench-mesh.sh view <name>[/limits]          the recorded metrics in Grafana, until Ctrl-C
 #
-# `limits` and `campaign` save each run at once: after an interruption the same command measures the rest.
+# `all`, `limits` and `campaign` save each run at once: after an interruption the same command measures the rest.
 #
 # Environment (defaults in brackets):
 #   CONFIGS="none mimic-none mimic-discovery istio-sidecar istio-ambient istio-ambient-waypoint linkerd"
@@ -30,6 +35,7 @@ trap 'status=$?; echo "FAIL line $LINENO: \"$BASH_COMMAND\" exited with status $
 cd "$(dirname "$0")/.."
 
 HERE=scripts/bench-mesh
+readonly SELF=$PWD/scripts/bench-mesh.sh
 readonly CLUSTER=mimic-bench-mesh
 readonly NODE=$CLUSTER-control-plane K6=$CLUSTER-k6
 PHASE=${PHASE:-campaign}
@@ -42,20 +48,30 @@ WAIT_MINUTES=${WAIT_MINUTES:-0}
 OUT=${BENCH_OUT_DIR:-docs/bench/mesh-comparison}
 CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/$CLUSTER
 LOCK_DIR=${MIMIC_LOCK_DIR:-${XDG_RUNTIME_DIR:-/tmp}}
+REHEARSAL=${REHEARSAL:-} # set by the command rehearsal, for all that it starts
 CLIMB="10 $(seq -s' ' 50 50 1000)"
+if [[ -n $REHEARSAL ]]; then CLIMB="10 50 100" BLOCKS=1 MEASURE=60; fi
 WARM=45        # seconds: the users arrive over the first 35 s
-COOL_C=65      # a run starts at this temperature or below, or after COOL_MAX seconds
+COOL_C=65      # a run starts at this temperature or below, or after cool_max seconds
 COOL_MIN=20
-COOL_MAX=180
-[[ $PHASE != smoke ]] || COOL_MAX=0
+PASSES=3       # how often `all` starts a phase again for the visits that are left
 NODE_GIB=10    # memory of the kind node and of all that runs in it
 K6_GIB=2
 DESKTOP_GIB=6  # stays free for the desktop
-SETUP_MINUTES=8
+SETUP_MINUTES=6
+DISK_FLOOR_GIB=20  # the watchdog stops the load here
+DISK_VISIT_GIB=8   # a visit uses this for a time: the images and the data in the kind node
+DISK_FETCH_GIB=15  # the images in Docker and their archives, once
 
+# relaxed: these runs prove the harness, and accept other programs.
+relaxed() { [[ $PHASE == smoke || -n $REHEARSAL ]]; }
+# cool_max [<phase>]: the longest wait before a run, in seconds.
+cool_max() {
+  if [[ ${1:-$PHASE} == smoke ]]; then echo 0; elif [[ -n $REHEARSAL ]]; then echo $COOL_MIN; elif [[ ${1:-$PHASE} == limits ]]; then echo 30; else echo 180; fi
+}
 log() { echo "$(date +%T) $*"; }
 die() { echo "FAIL $2" >&2; exit "$1"; }
-usage() { sed -n '5,11s/^# //p' "$0" >&2; exit 2; }
+usage() { sed -n '5,16s/^# //p' "$SELF" >&2; exit 2; }
 
 if [[ ${1:-} == run || ${1:-} == smoke ]]; then CONFIGS=${3:-}; fi
 for config in $CONFIGS; do
@@ -90,21 +106,31 @@ on_battery() {
   ((mains))
 }
 
+free_gib() { df --output=avail -BG "$HOME" | tail -1 | tr -dc 0-9; }
+
+# no_disk [<GiB>]: says so when the disk is short for one visit and this much more.
+no_disk() {
+  local need=$((DISK_FLOOR_GIB + DISK_VISIT_GIB + ${1:-0})) free
+  free=$(free_gib)
+  ((free >= need)) || echo "$free GiB of disk are free, $need needed"
+}
+
 # not_ready: why the machine is not ready for a measurement, one reason per line; nothing when it is. The smoke phase
-# accepts other programs, and less memory: the watchdog keeps the share of the desktop.
+# and a rehearsal accept other programs, and less memory: the watchdog keeps the share of the desktop.
 not_ready() {
-  local others heavy busy need=$(((NODE_GIB + K6_GIB + DESKTOP_GIB) * 1024))
-  [[ $PHASE != smoke ]] || need=$(((6 + DESKTOP_GIB) * 1024))
+  local others heavy busy need=$(((NODE_GIB + K6_GIB + DESKTOP_GIB) * 1024)) most
+  if relaxed; then need=$(((6 + DESKTOP_GIB) * 1024)); fi
   others=$(docker ps --filter label=io.x-k8s.kind.cluster --format '{{.Names}}' | grep -vx "$NODE" | paste -sd' ' || true)
   [[ -z $others ]] || echo "other kind clusters run: $others"
-  if [[ $PHASE != smoke ]]; then
+  if ! relaxed; then
     heavy=$(pgrep -l '^(rustc|cargo|clang|cc1plus|ld\.lld|qemu-system|trivy|k6|fortio)' | cut -d' ' -f2 | sort | uniq -c | xargs || true)
     [[ -z $heavy ]] || echo "heavy programs run: $heavy"
     busy=$( (head -1 /proc/stat; sleep 3; head -1 /proc/stat) | awk '{ b = $2+$3+$4+$7+$8 } NR == 1 { a = b } END { printf "%d", (b - a) / 3 }')
-    ((busy < 100)) || echo "the CPU is busy: $busy % of one thread, 100 at most"
+    most=$(awk '/^FOREIGN_CORES = / { print $3 * 100 }' $HERE/report.py) # the bound of a run, too
+    ((busy <= most)) || echo "the CPU is busy: $busy % of one thread, $most at most"
   fi
   awk -v need=$need '/MemAvailable/ && $2 / 1024 < need { printf "%d MiB of memory are available, %d needed\n", $2 / 1024, need }' /proc/meminfo
-  (($(df --output=avail -BG "$HOME" | tail -1 | tr -dc 0-9) >= 30)) || echo "less than 30 GiB of disk are free"
+  no_disk
   if on_battery; then echo "the machine runs on battery"; fi
 }
 
@@ -120,17 +146,33 @@ wait_ready() {
   done
 }
 
-# lock: one benchmark at a time, together with scripts/bench.sh and scripts/e2e.sh (the same directories).
+# preflight: all that can spoil a night, for the person who starts it. It stops and changes nothing.
+preflight() {
+  local reasons containers idle
+  reasons=$(not_ready)
+  if on_battery; then echo "power: battery"; else echo "power: mains"; fi
+  echo "disk: $(free_gib) GiB free; $((DISK_FLOOR_GIB + DISK_VISIT_GIB)) needed for each visit, and up to $DISK_FETCH_GIB for the first download"
+  idle=$(pgrep -l '^(hypridle|swayidle|xautolock|xfce4-power|gsd-power|powerdevil)' | cut -d' ' -f2 | xargs || true)
+  idle+=$(cat /etc/systemd/logind.conf /etc/systemd/logind.conf.d/*.conf 2>/dev/null | sed -n 's/^IdleAction=\([^i].*\)/ logind IdleAction=\1/p')
+  echo "sleep: ${idle:-no program found that suspends an idle machine}${idle:+ can suspend the machine: check it}; the lid is $(awk '{ print $2; exit }' /proc/acpi/button/lid/*/state 2>/dev/null || echo unknown)"
+  containers=$(docker ps --format '{{.Names}}' | grep -v "^$CLUSTER-" | paste -sd' ' || true)
+  [[ -z $containers ]] || echo "stop these containers yourself, they use CPU and memory during the runs: docker stop $containers"
+  if [[ -n $reasons ]]; then echo "NOT READY: ${reasons//$'\n'/$'\n'NOT READY: }"; else echo "ready"; fi
+}
+
+# lock: one benchmark at a time, together with scripts/bench.sh and scripts/e2e.sh (the same directories). The phases of
+# `all` run under its lock.
 lock() {
   local name pid
+  if [[ -n ${ALL_PID:-} && $(cat "$LOCK_DIR/mimic-bench.lock/pid" 2>/dev/null) == "$ALL_PID" ]]; then return; fi
   for name in mimic-e2e mimic-bench; do
     pid=$(cat "$LOCK_DIR/$name.lock/pid" 2>/dev/null || true)
     if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then die 3 "$LOCK_DIR/$name.lock is held by pid $pid"; fi
   done
-  rm -rf "$LOCK_DIR/mimic-bench.lock"
+  rm -rf "${LOCK_DIR:?}/mimic-bench.lock"
   mkdir "$LOCK_DIR/mimic-bench.lock"
   echo $$ >"$LOCK_DIR/mimic-bench.lock/pid"
-  trap 'rm -rf "$LOCK_DIR/mimic-bench.lock"' EXIT
+  trap 'rm -rf "${LOCK_DIR:?}/mimic-bench.lock"' EXIT
 }
 
 # ---- pins ---------------------------------------------------------------------------------------------
@@ -208,8 +250,10 @@ image_archive() {
   local path
   mapfile -t tags < <(tags_of "$1")
   path=$CACHE/images/$(docker image inspect -f '{{.Id}} {{.RepoTags}}' "${tags[@]}" | sha256sum | cut -c1-16).tar
-  if [[ ! -e $path ]]; then
-    mkdir -p "$CACHE/images"
+  mkdir -p "$CACHE/images"
+  if [[ -e $path ]]; then
+    touch "$path"
+  else
     docker save --platform linux/amd64 -o "$path.part" "${tags[@]}"
     mv "$path.part" "$path"
   fi
@@ -218,15 +262,15 @@ image_archive() {
 
 # ---- one visit: a new cluster, one configuration, its tiers ---------------------------------------------
 
-WORK="" WATCHDOG=""
+WORK="" WATCHDOG="" GUARD="" INSTALLED=""
 
 # delete_cluster: deletes the cluster and checks that it is gone. On a loaded machine Docker can give up on a node that
 # takes more than 10 s to die, and leave it stopped: then once more.
 delete_cluster() {
   local try
   for try in 1 2 3 4 5; do
-    kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
-    if ! docker inspect "$NODE" >/dev/null 2>&1; then
+    timeout 180 kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
+    if ! timeout 30 docker inspect "$NODE" >/dev/null 2>&1; then
       rm -f "$CACHE/node.id"
       return 0
     fi
@@ -239,6 +283,7 @@ delete_cluster() {
 # leftover: deletes the node of a visit that did not end well. Only a node that this harness created: its id is recorded.
 leftover() {
   local id
+  rm -rf "${CACHE:?}"/work.* # after a crash of the machine; the lock is ours
   id=$(docker inspect -f '{{.Id}}' "$NODE" 2>/dev/null) || return 0
   [[ $id == "$(cat "$CACHE/node.id" 2>/dev/null)" ]] || die 3 "the container $NODE exists and this harness did not create it"
   log "delete the cluster that an earlier visit left"
@@ -249,11 +294,16 @@ leftover() {
 cleanup() {
   local status=$?
   trap '' INT TERM HUP
+  if [[ -n $GUARD ]]; then kill "$GUARD" 2>/dev/null || true; fi
   if [[ -n $WATCHDOG ]]; then kill "$WATCHDOG" 2>/dev/null || true; fi
-  docker rm -f "$K6" >/dev/null 2>&1 || true
+  timeout 60 docker rm -f "$K6" >/dev/null 2>&1 || true
   if [[ -n $WORK ]]; then
+    # For the record of the visits: how long the installation took, the disk it used, why it was stopped.
+    grep -h '}$' "$WORK/host.jsonl" | jq -sc --argjson installed "${INSTALLED:-null}" --argjson stop "$(cat "$WORK/stop.json" 2>/dev/null || echo null)" \
+      '{installed_s: $installed, disk_used_gib: ((map(.disk_free_gib) | max - min) // 0),
+        reason: (if $stop then "the watchdog: \($stop.limit) \($stop.value)" else "" end)}' >"$CACHE/$NAME/visit.json" 2>/dev/null || true
     delete_cluster || true
-    rm -rf "$WORK"
+    rm -rf "${WORK:?}"
   fi
   exit "$status"
 }
@@ -470,7 +520,7 @@ restarts() { kubectl get pods -n boutique -o json | jq '[.items[].status | ((.co
 cool_down() {
   local start=$SECONDS
   sleep $COOL_MIN
-  while ((SECONDS - start < COOL_MAX)) && guarded && hot; do sleep 5; done
+  while ((SECONDS - start < $(cool_max))) && guarded && hot; do sleep 5; done
 }
 
 # run_tier <users>: one k6 run, then its result. Returns 0 when the tier is valid.
@@ -495,7 +545,11 @@ run_tier() {
     sleep 0.1
   done
   while kill -0 "$k6_pid" 2>/dev/null; do
-    if ! guarded; then docker stop -t 2 "$K6" >/dev/null 2>&1 || true; fi
+    if ! guarded; then timeout 60 docker stop -t 2 "$K6" >/dev/null 2>&1 || true; fi
+    if (($(date +%s) > start + WARM + MEASURE + 120)); then # a Docker client that hangs must not hold the night
+      timeout 60 docker kill "$K6" >/dev/null 2>&1 || true
+      kill "$k6_pid" 2>/dev/null || true
+    fi
     sleep 1
   done
   wait "$k6_pid" || true # no threshold of the journey fails: a summary that is missing is the sign of an error
@@ -507,11 +561,11 @@ run_tier() {
   fi
   jq -n --arg campaign "$NAME" --arg phase "$PHASE" --arg config "$CONFIG" --argjson block "$BLOCK" --argjson users "$users" --arg started "$started" \
     --argjson start "$((start + WARM))" --argjson measure "$MEASURE" --argjson warm "$WARM" --argjson restarts "$((after - before))" \
-    --argjson cluster "$(count_cpus "$CLUSTER_CPUS")" --argjson generator "$(count_cpus "$GENERATOR_CPUS")" \
+    --arg cluster "$CLUSTER_CPUS" --arg rehearsal "$REHEARSAL" --argjson memory "{\"cluster\": $((NODE_GIB * 1024)), \"generator\": $((K6_GIB * 1024))}" --argjson generator "$(count_cpus "$GENERATOR_CPUS")" \
     --argjson stop "$(cat "$WORK/stop.json" 2>/dev/null || echo null)" \
     '{campaign: $campaign, phase: $phase, config: $config, block: $block, vus: $users, started: $started, warm_s: $warm, measure_s: $measure,
-      window: {start: $start, end: ($start + $measure)}, cluster_cpus: $cluster, generator_cpus: $generator,
-      restarts: $restarts, watchdog: $stop}' >"$WORK/meta.json"
+      window: {start: $start, end: ($start + $measure)}, cluster_cpus: ($cluster | split(",")), generator_cpus: $generator, memory_mib: $memory,
+      rehearsal: ($rehearsal != ""), restarts: $restarts, watchdog: $stop}' >"$WORK/meta.json"
   if [[ -s $WORK/k6.log ]]; then tail -n 200 "$WORK/k6.log" >"$CACHE/$NAME/$BLOCK-$CONFIG-$users.k6.log"; fi
   python3 -I $HERE/report.py result "$WORK/summary.json" "$WORK/host.jsonl" "$WORK/meta.json" "http://$NODE_IP:30090" >"$WORK/result.json" \
     || die 1 "$CONFIG, $users users: no result, see $CACHE/$NAME/$BLOCK-$CONFIG-$users.k6.log"
@@ -536,31 +590,43 @@ save_metrics() {
 visit() {
   NAME=$1 CONFIG=$2 BLOCK=$3
   shift 3
-  local users status left=0
+  local users status left=0 pulled deadline=$((3600 + $# * 2 * ($(cool_max) + WARM + MEASURE + 200)))
+  if relaxed; then export BENCH_LIMITS='{"cpu_percent": [101, 10, 101]}'; fi # other programs may fill the CPU
   cpu_sets
   leftover
   WORK=$(mktemp -d "$CACHE/work.XXXXXX")
   export KUBECONFIG=$WORK/kubeconfig # never the one of the user
   trap cleanup EXIT
   trap 'exit 130' INT TERM HUP
-  setsid python3 -I $HERE/watchdog.py "$WORK" "$$,$PPID" "$NODE" "$K6" "$CLUSTER" 2>"$CACHE/$NAME/watchdog.log" &
+  setsid python3 -I $HERE/watchdog.py "$WORK" "$$,$PPID${ALL_PID:+,$ALL_PID}" "$NODE" "$K6" "$CLUSTER" 2>"$CACHE/$NAME/watchdog.log" &
   WATCHDOG=$!
   sleep 2
   guarded || die 3 "the watchdog refuses: $(cat "$WORK/stop.json" "$CACHE/$NAME/watchdog.log" 2>/dev/null)"
+  # The visit ends when its watchdog does, when the watchdog stops the installation, or when it takes far too long.
+  (
+    while kill -0 "$WATCHDOG" 2>/dev/null && ((SECONDS < deadline)) && [[ -e $WORK/installed || ! -e $WORK/stop.json ]]; do sleep 2; done
+    echo "FAIL $BLOCK $CONFIG: no watchdog, or it stopped the installation, or $deadline s have passed" >&2
+    kill -TERM -- -$$
+  ) &
+  GUARD=$!
   log "$BLOCK $CONFIG: new cluster"
   create_cluster
   install_all
+  pulled=$(kubectl get events -A --field-selector reason=Pulling -o jsonpath='{range .items[*]}{.message}{"\n"}{end}')
+  [[ -z $pulled ]] || die 1 "$CONFIG: a pod used the network: $pulled"
+  INSTALLED=$SECONDS
+  touch "$WORK/installed"
   log "$BLOCK $CONFIG: installed after $SECONDS s"
   for users in "$@"; do
     guarded || die 1 "the watchdog stopped the visit: $(cat "$WORK/stop.json" 2>/dev/null)"
     if run_tier "$users"; then continue; fi
     status=$(jq -r .status "$OUT/$NAME/$BLOCK-$CONFIG-$users.json")
     # A disturbed run says nothing about the configuration: once more, then it stays for the next start.
-    if [[ $status == invalid && $PHASE != smoke ]] && guarded; then
+    if [[ $status == invalid ]] && guarded; then
       if run_tier "$users"; then continue; fi
       status=$(jq -r .status "$OUT/$NAME/$BLOCK-$CONFIG-$users.json")
     fi
-    if [[ $status == invalid && $PHASE != smoke ]]; then left=4; fi
+    if [[ $status == invalid ]]; then left=4; fi
     break
   done
   cp "$WORK/host.jsonl" "$CACHE/$NAME/$BLOCK-$CONFIG.host.jsonl"
@@ -570,11 +636,12 @@ visit() {
 
 # ---- the phases -------------------------------------------------------------------------------------------
 
-# todo <name> <config> <block>: the tiers that are still to measure, on one line; nothing when the climb has ended.
+# todo <name> <config> <block> <users>...: the tiers that are still to measure, on one line; nothing when the climb has ended.
 todo() {
-  local users status rest=""
-  for users in $TIERS; do
-    status=$(jq -r .status "$OUT/$1/$3-$2-$users.json" 2>/dev/null || true)
+  local users status rest="" result=$OUT/$1/$3-$2
+  shift 3
+  for users in "$@"; do
+    status=$(jq -r .status "$result-$users.json" 2>/dev/null || true)
     case $status in
       valid) ;;
       limit) break ;; # the end of the climb is a result
@@ -586,89 +653,253 @@ todo() {
 
 # machine <name>: what is measured on what, written once; a second night must use the same images and limits.
 machine() {
-  local file=$OUT/$1/machine.json now same='[.mimic_image, .pins_sha256, .limits, .measure_s]'
+  local file=$OUT/$1/machine.json now same='[.mimic_image, .pins_sha256, .limits, .measure_s, .blocks, .no_turbo, .rehearsal]'
   now=$(jq -n --arg cpu "$(lscpu | sed -n 's/^Model name: *//p')" --argjson threads "$(nproc --all)" \
     --arg memory "$(awk '/MemTotal/ { printf "%.1f GiB", $2 / 1048576 }' /proc/meminfo)" --arg kernel "$(uname -r)" \
     --arg governor "$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor)" \
     --arg docker "$(docker version -f '{{.Server.Version}}')" --arg kind "$(kind version)" --arg node "$(scripts/pinned-image.sh kind-node)" \
     --arg desktop "$DESKTOP_CPUS" --arg cluster "$CLUSTER_CPUS" --arg generator "$GENERATOR_CPUS" --arg nm "$NODE_GIB GiB" --arg km "$K6_GIB GiB" \
     --arg commit "$(git rev-parse HEAD)" --arg image "$(docker image inspect -f '{{.Id}}' "$IMAGE")" --argjson measure "$MEASURE" \
+    --argjson blocks "$BLOCKS" --arg rehearsal "$REHEARSAL" \
+    --arg turbo "$(cat /sys/devices/system/cpu/intel_pstate/no_turbo 2>/dev/null || echo unknown)" \
     --arg pins "$(sha256sum $HERE/pins.txt | cut -d' ' -f1)" \
-    '{cpu: $cpu, threads: $threads, memory: $memory, kernel: $kernel, governor: $governor, docker: $docker, kind: $kind, node_image: $node,
+    '{cpu: $cpu, threads: $threads, memory: $memory, kernel: $kernel, governor: $governor, no_turbo: $turbo, docker: $docker, kind: $kind, node_image: $node,
       limits: {desktop_cpus: $desktop, cluster_cpus: $cluster, cluster_memory: $nm, generator_cpus: $generator, generator_memory: $km},
-      commit: $commit, mimic_image: $image, pins_sha256: $pins, measure_s: $measure}')
+      commit: $commit, mimic_image: $image, pins_sha256: $pins, measure_s: $measure,
+      blocks: $blocks, rehearsal: ($rehearsal != "")}')
   if [[ ! -e $file ]]; then
     echo "$now" >"$file"
   elif [[ $(jq -c "$same" "$file") != "$(jq -c "$same" <<<"$now")" ]]; then
-    die 1 "$file has other images, pins, limits or another MEASURE: use another name"
+    die 1 "$file has other images, pins, limits, turbo, or another MEASURE or BLOCKS: use another name"
   fi
 }
 
-# prepare <name>: every build and every download, before the first measurement.
-prepare() {
-  local image digest config file
-  mkdir -p "$CACHE/$1" "$OUT/$1"
+# fetch: every build and every download, before the first visit: later nothing needs the network.
+fetch() {
+  local image digest config file tag
+  mkdir -p "$CACHE/images"
   mimic_images
   for config in $CONFIGS; do images_of "$config"; done | sort -u | while read -r image digest; do host_image "$image" "$digest"; done
+  for image in "$(k6_image)" "$(scripts/pinned-image.sh kind-node)"; do
+    docker image inspect "$image" >/dev/null 2>&1 || docker pull -q "$image" >/dev/null
+  done
   for config in $CONFIGS; do image_archive "$config" >/dev/null; done
-  docker image inspect "$(k6_image)" >/dev/null 2>&1 || docker pull -q "$(k6_image)" >/dev/null
   for file in gateway-api.yaml $(awk '$1 == "file" { print $2 }' $HERE/pins.txt); do pinned_file "$file" >/dev/null; done
-  machine "$1"
+  # What this harness made before and does not use now: its archives after two weeks, and its images of other sources.
+  find "${CACHE:?}/images" -type f \( -name '*.part' -o -mtime +14 \) -delete
+  docker image ls --filter reference='ghcr.io/thaliph/mimic:mesh-*' --filter reference='ghcr.io/thaliph/mimic-init:mesh-*' --format '{{.Repository}}:{{.Tag}}' \
+    | while read -r tag; do [[ $tag == "$IMAGE" || $tag == "$INIT_IMAGE" ]] || docker rmi "$tag" >/dev/null 2>&1 || true; done
+}
+
+# visit_ended <name> <config> <block> <status> <start>: one line for each visit, for the times and the failures.
+visit_ended() {
+  jq -nc --arg phase "$PHASE" --arg config "$2" --argjson block "$3" --argjson status "$4" --argjson start "$5" --argjson end "$(date +%s)" \
+    --argjson more "$(cat "$CACHE/$1/visit.json" 2>/dev/null || echo '{"installed_s": null, "disk_used_gib": 0, "reason": ""}')" \
+    '{phase: $phase, block: $block, config: $config, start: $start, end: $end, status: $status} + $more' >>"$OUT/${1%%/*}/visits.jsonl"
+}
+
+# run_visits <name>: the visits on stdin, "<block> <config> [<users>...]", one after the other. LEFT=1 when one is not finished.
+run_visits() {
+  local name=$1 block config wanted tiers status visit_pid start short failing=""
+  # shellcheck disable=SC2086 # the tiers are words
+  while read -r block config wanted <&3; do
+    [[ -n $config ]] || continue
+    tiers=$(todo "$name" "$config" "$block" ${wanted:-$TIERS})
+    [[ -n $tiers ]] || continue
+    if [[ -n $HOURS ]] && ((SECONDS >= HOURS * 3600)); then
+      log "$HOURS h have passed: the same command measures the rest"
+      LEFT=1
+      break
+    fi
+    if [[ -n ${ALL_PID:-} ]] && ! kill -0 "$ALL_PID" 2>/dev/null; then die 3 "the process that started this one is gone"; fi
+    short=$(no_disk)
+    [[ -z $short ]] || die 3 "stopped before a visit: $short"
+    # Another program can start in the night (an update, a backup): wait for its end, 30 minutes at least.
+    wait_ready $((WAIT_MINUTES > 30 ? WAIT_MINUTES : 30)) || exit 3
+    start=$(date +%s)
+    rm -f "${CACHE:?}/${name:?}/visit.json"
+    # In its own process group: an interrupt ends the command that the visit waits for, and its cleanup runs at once.
+    setsid "$SELF" _visit "$name" "$config" "$block" $tiers 3<&- &
+    visit_pid=$!
+    trap 'trap "" INT TERM HUP; kill -TERM -- -$visit_pid 2>/dev/null; wait $visit_pid; visit_ended "$name" "$config" "$block" 130 "$start"; exit 130' INT TERM HUP
+    status=0
+    wait $visit_pid || status=$?
+    trap - INT TERM HUP
+    visit_ended "$name" "$config" "$block" "$status" "$start"
+    if ((status)); then
+      log "$block $config: not finished (status $status): measured again later"
+      LEFT=1
+      [[ " $failing " == *" $config "* ]] || failing+=" $config"
+      # Three configurations in a row: the cause is the machine, and the next visits would be lost too.
+      if (($(wc -w <<<"$failing") >= 3)); then die 3 "no visit finished for$failing in a row: the machine is not fit now"; fi
+    else
+      failing=""
+    fi
+  done 3<&0
 }
 
 # measure <name>: the visits that are left, one after the other.
 measure() {
-  local name=$1 block config tiers status visit_pid left=0 tool
+  local name=$1 tool visits
   for tool in kind kubectl helm docker jq yq awk openssl curl python3; do command -v $tool >/dev/null || die 1 "$tool is not on PATH"; done
   lock
   cpu_sets
   wait_ready "$WAIT_MINUTES" || exit 3
-  prepare "$name"
+  mkdir -p "$CACHE/$name" "$OUT/$name"
+  fetch
+  machine "$name"
   log "$PHASE: users $TIERS"
+  LEFT=0
   # shellcheck disable=SC2086 # the configurations are words
-  while read -r block config <&3; do
-    tiers=$(todo "$name" "$config" "$block")
-    [[ -n $tiers ]] || continue
-    if [[ -n $HOURS ]] && ((SECONDS >= HOURS * 3600)); then
-      log "$HOURS h have passed: the same command measures the rest"
-      left=1
-      break
-    fi
-    # Another program can start in the night (an update, a backup): wait for its end, 30 minutes at least.
-    wait_ready $((WAIT_MINUTES > 30 ? WAIT_MINUTES : 30)) || exit 3
-    # In its own process group: an interrupt ends the command that the visit waits for, and its cleanup runs at once.
-    # shellcheck disable=SC2086 # the tiers are words
-    setsid "$0" _visit "$name" "$config" "$block" $tiers &
-    visit_pid=$!
-    trap 'trap "" INT TERM HUP; kill -TERM -- -$visit_pid 2>/dev/null; wait $visit_pid; exit 130' INT TERM HUP
-    status=0
-    wait $visit_pid || status=$?
-    trap - INT TERM HUP
-    if ((status)); then
-      log "$block $config: not finished (status $status): the same command measures the rest"
-      left=1
-    fi
-  done 3< <(python3 -I $HERE/report.py plan "$BLOCKS" $CONFIGS)
-  ((left == 0)) || exit 4
+  visits=$(python3 -I $HERE/report.py plan "$BLOCKS" $CONFIGS)
+  run_visits "$name" <<<"$visits"
+  if [[ $PHASE == campaign ]] && ((LEFT == 0 || ${PASS:-1} == PASSES)); then
+    visits=$(python3 -I $HERE/report.py again "$OUT/$name" "$BLOCKS")
+    [[ -z $visits ]] || log "the CPU frequency of these differed, one more visit: $(paste -sd';' <<<"$visits")"
+    run_visits "$name" <<<"$visits"
+  fi
+  ((LEFT == 0)) || exit 4
   log "done: scripts/bench-mesh.sh tables $name"
 }
 
-# visit_minutes <number of tiers> <seconds measured>: 60 s in each tier to cool, to end k6 and to write the result.
-visit_minutes() { echo $((SETUP_MINUTES + $1 * (WARM + $2 + 60) / 60)); }
+# ---- everything, without a hand on it ---------------------------------------------------------------------
+
+# all_pid <name>: the process of `all`, when it runs.
+all_pid() {
+  local pid
+  pid=$(cat "$CACHE/$1/all.pid" 2>/dev/null) || return 1
+  [[ $(tr '\0' ' ' 2>/dev/null <"/proc/$pid/cmdline") == *"_all $1 "* ]] 2>/dev/null || return 1
+  echo "$pid"
+}
+
+# start_all <name>: checks and downloads while somebody looks, then goes on apart from the terminal and its session.
+start_all() {
+  local name=$1 short log_file=$CACHE/$1/all.log fetch_gib=$DISK_FETCH_GIB i
+  if all_pid "$name" >/dev/null; then die 3 "it runs already: scripts/bench-mesh.sh status $name"; fi
+  lock
+  cpu_sets
+  preflight
+  [[ -z $(not_ready) ]] || die 3 "the machine is not ready"
+  mkdir -p "$CACHE/$name" "$CACHE/images" "$OUT/$name"
+  if (($(find "$CACHE/images" -name '*.tar' | wc -l) >= $(wc -w <<<"$CONFIGS"))); then fetch_gib=1; fi
+  short=$(no_disk "$fetch_gib")
+  [[ -z $short ]] || die 3 "$short"
+  log "downloads and builds"
+  fetch
+  rm -rf "${LOCK_DIR:?}/mimic-bench.lock"
+  setsid nohup "$SELF" _all "$name" </dev/null >>"$log_file" 2>&1 &
+  for ((i = 0; i < 50; i++)); do
+    if all_pid "$name" >/dev/null; then
+      trap - EXIT # the lock is now that of the process in the background
+      echo "it runs, and needs no network and no terminal. Log: $log_file"
+      echo "scripts/bench-mesh.sh status $name    scripts/bench-mesh.sh stop $name    report: $OUT/$name/report.md"
+      return
+    fi
+    sleep 0.2
+  done
+  trap - EXIT
+  die 1 "it did not start: $log_file"
+}
+
+# attempt <command>...: a phase, started again for what is left, PASSES times at most. Its last status.
+attempt() {
+  local pass status=0
+  for ((pass = 1; pass <= PASSES; pass++)); do
+    status=0
+    PASS=$pass WAIT_MINUTES=120 CONFIGS=$CONFIGS "$SELF" "$@" || status=$?
+    case $status in 0 | 3 | 130 | 143) break ;; esac
+    log "$1: something is left after pass $pass of $PASSES (status $status)"
+  done
+  return "$status"
+}
+
+# run_all <name>: smoke, limits, campaign, report. What does not finish is recorded and the next phase starts; it stops
+# only when the machine is not fit, when no configuration works, or by `stop`.
+run_all() {
+  local name=$1 asked=$CONFIGS phase status incomplete=0
+  lock
+  export ALL_PID=$$ REHEARSAL
+  echo $$ >"$CACHE/$name/all.pid"
+  END="stopped by an error"
+  trap 'all_ended "$name"' EXIT
+  trap 'END="stopped by hand or by a signal"; exit 130' INT TERM HUP
+  log "START $name"
+  for phase in smoke limits campaign; do
+    status=0
+    if [[ $phase == smoke ]]; then attempt smoke "$name/smoke" "$asked" || status=$?; else attempt $phase "$name" || status=$?; fi
+    case $status in
+      0) ;;
+      3) END="stopped: the machine is not fit, see the lines above. The same command goes on"; exit 3 ;;
+      130 | 143) END="stopped by hand or by a signal"; exit 130 ;;
+      *) incomplete=1 ;;
+    esac
+    if [[ $phase == smoke ]]; then
+      # shellcheck disable=SC2086 # the configurations are words
+      CONFIGS=$(python3 -I $HERE/report.py passed "$OUT/$name/smoke" $asked)
+      [[ -n $CONFIGS ]] || { END="stopped: no configuration passed its smoke run"; exit 1; }
+      [[ $CONFIGS == "$asked" ]] || log "these work, the others are left out: $CONFIGS"
+    fi
+    report_all "$name"
+  done
+  END=finished
+  if ((incomplete)); then END="finished, but something is not measured: see the visits in the report"; exit 4; fi
+}
+
+report_all() { python3 -I $HERE/report.py tables "$OUT/$1" >"$OUT/$1/report.part" && mv "$OUT/$1/report.part" "$OUT/$1/report.md"; }
+
+all_ended() {
+  local status=$?
+  trap '' INT TERM HUP
+  report_all "$1" || true
+  rm -rf "${LOCK_DIR:?}/mimic-bench.lock" "${CACHE:?}/${1:?}/all.pid"
+  log "END $1: $END. Report: $OUT/$1/report.md"
+  exit "$status"
+}
+
+show_status() {
+  local name=$1 pid
+  [[ -d $OUT/$name ]] || die 2 "$OUT/$name does not exist"
+  if pid=$(all_pid "$name"); then echo "it runs (pid $pid). Last lines of $CACHE/$name/all.log:"; else echo "it does not run. Last lines of $CACHE/$name/all.log:"; fi
+  tail -n 4 "$CACHE/$name/all.log" 2>/dev/null | cut -c1-300 | sed 's/^/  /' || true
+  if [[ -z $REHEARSAL && $(jq -r .rehearsal "$OUT/$name/smoke/machine.json" 2>/dev/null) == true ]]; then REHEARSAL=1 exec "$SELF" status "$name"; fi
+  # shellcheck disable=SC2086 # the configurations are words
+  python3 -I $HERE/report.py status "$OUT/$name" "$BLOCKS" "$(visit_minutes smoke 1 60) $(visit_minutes limits "$(climb_steps)" 60) $(visit_minutes campaign 3 "$MEASURE")" $CONFIGS
+  echo "disk: $(free_gib) GiB free"
+}
+
+stop_all() {
+  local pid i
+  pid=$(all_pid "$1") || die 2 "$1 does not run"
+  kill -TERM -- "-$pid"
+  for ((i = 0; i < 600; i++)); do
+    if ! kill -0 "$pid" 2>/dev/null; then break; fi
+    sleep 1
+  done
+  tail -n 1 "$CACHE/$1/all.log"
+  if docker inspect "$NODE" >/dev/null 2>&1; then die 1 "the cluster is still there: the next start deletes it"; fi
+  echo "stopped, the cluster is gone. The same command as before goes on with what is left"
+}
+
+# climb_steps: the steps of phase 1 for the estimate: until 300 users, as nobody knows where a climb ends.
+climb_steps() { tr ' ' '\n' <<<"$CLIMB" | awk '$1 <= 300' | wc -l; }
+# visit_minutes <phase> <number of tiers> <seconds measured>: with the longest cool-down, and 20 s to write a result.
+visit_minutes() { echo $((SETUP_MINUTES + $2 * (WARM + $3 + $(cool_max "$1") + 20) / 60)); }
 
 show_plan() {
-  local configs climb visit
+  local configs smoke climb longest visit
   cpu_sets
-  configs=$(wc -w <<<"$CONFIGS") climb=$(visit_minutes "$(wc -w <<<"$CLIMB")" 60) visit=$(visit_minutes 3 "$MEASURE")
+  configs=$(wc -w <<<"$CONFIGS") smoke=$(visit_minutes smoke 1 60) visit=$(visit_minutes campaign 3 "$MEASURE")
+  climb=$(visit_minutes limits "$(climb_steps)" 60) longest=$(visit_minutes limits "$(wc -w <<<"$CLIMB")" 60)
   echo "threads: desktop $DESKTOP_CPUS; cluster $CLUSTER_CPUS, $NODE_GIB GiB; k6 $GENERATOR_CPUS, $K6_GIB GiB"
   echo "watchdog limits (soft, seconds, critical):"
   sed -n '/^LIMITS = {/,/^}/p' $HERE/watchdog.py | sed -n 's/^    "\(.*\)": \((.*)\),.*/  \1 \2/p'
-  echo "phase 1, limits: users $CLIMB; $climb min at most for a configuration, $((climb * configs / 60 + 1)) h at most for all"
-  echo "phase 2, campaign, with 3 tiers: $visit min for a visit, $((visit * BLOCKS)) min for a configuration ($BLOCKS visits), $((visit * BLOCKS * configs / 60 + 1)) h for all"
+  echo "smoke: $smoke min for a configuration, $((smoke * configs)) min for all"
+  echo "phase 1, limits: users $CLIMB; $climb min for a climb to 300 users, $longest min for all steps; $((climb * configs)) to $((longest * configs)) min for all"
+  echo "phase 2, campaign, with 3 tiers: $visit min for a visit, $((visit * BLOCKS * configs)) min for all ($BLOCKS visits each), repeats not counted"
+  echo "all: about $((((smoke + climb + visit * BLOCKS) * configs + 59) / 60)) h when the climbs end near 300 users"
   # shellcheck disable=SC2086 # the configurations are words
   python3 -I $HERE/report.py plan "$BLOCKS" $CONFIGS | sed 's/^/visit /'
-  echo "now:"
-  not_ready | sed 's/^/  not ready: /'
+  preflight
 }
 
 view() {
@@ -692,8 +923,14 @@ view() {
   docker wait $CLUSTER-grafana >/dev/null
 }
 
-[[ ${2:-x} =~ ^[a-z0-9][a-z0-9.-]*(/limits)?$ ]] || die 2 "the name $2 does not match [a-z0-9.-]+"
+[[ ${2:-x} =~ ^[a-z0-9][a-z0-9.-]*(/limits|/smoke)?$ ]] || die 2 "the name $2 does not match [a-z0-9.-]+"
+case ${1:-} in all | rehearsal | status | stop | _all) [[ ${2:-} != */* ]] || die 2 "the name $2 has a /" ;; esac
 case ${1:-}/$# in
+  all/2) start_all "$2" ;;
+  rehearsal/2) REHEARSAL=1 exec "$SELF" all "$2" ;;
+  _all/2) run_all "$2" ;;
+  status/2) show_status "$2" ;;
+  stop/2) stop_all "$2" ;;
   plan/1) show_plan ;;
   limits/2)
     export PHASE=limits MEASURE=60
@@ -701,15 +938,21 @@ case ${1:-}/$# in
     measure "$2/limits"
     ;;
   campaign/2)
-    # shellcheck disable=SC2086 # the configurations are words
-    TIERS=${TIERS:-$(python3 -I $HERE/report.py tiers "$OUT/$2/limits" $CONFIGS)}
+    if [[ -z $TIERS ]]; then
+      # Chosen once: a climb that is completed later must not change the tiers of a campaign that has begun.
+      if [[ ! -s $OUT/$2/tiers.txt ]]; then
+        # shellcheck disable=SC2086 # the configurations are words
+        TIERS=$(python3 -I $HERE/report.py tiers "$OUT/$2/limits" "$CLIMB" $CONFIGS)
+        echo "$TIERS" >"$OUT/$2/tiers.txt"
+      fi
+      TIERS=$(<"$OUT/$2/tiers.txt")
+    fi
     export PHASE MEASURE
     measure "$2"
     ;;
-  run/4) CONFIGS=$3 TIERS=$4 BLOCKS=1 exec "$0" campaign "$2" ;;
+  run/4) CONFIGS=$3 TIERS=$4 BLOCKS=1 exec "$SELF" campaign "$2" ;;
   smoke/3)
-    # Other programs may fill the CPU, so this limit alone is off; the others stay.
-    export PHASE=smoke MEASURE=60 BENCH_LIMITS='{"cpu_percent": [101, 10, 101]}'
+    export PHASE=smoke MEASURE=60
     CONFIGS=$3 TIERS=10 BLOCKS=1
     measure "$2"
     ;;

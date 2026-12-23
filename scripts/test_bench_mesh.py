@@ -23,16 +23,16 @@ ALL = list(report.CONFIGS)
 
 
 def run(config="none", block=1, vus=10, p50=10.0, phase="campaign", **changes):
-    """A result that is valid, with changes: a key of host or load, or watchdog."""
+    """A result that is valid, with changes: a key of the result, of host or of load."""
     page = {"count": 2000, "p50": p50, "p95": p50 * 2, "p99": p50 * 3, "errors": 0}
     out = {
-        "phase": phase, "config": config, "block": block, "vus": vus, "restarts": 0, "watchdog": None,
+        "phase": phase, "config": config, "block": block, "vus": vus, "restarts": 0, "watchdog": None, "rehearsal": False,
         "started": "2026-12-23T01:00:00+01:00", "window": {"start": block, "end": block + 1},
         "load": {"total": dict(page), "steps": {s: dict(page) for s in report.STEPS}, "hop": {"gateway": page, "direct": page},
-                 "error_rate": 0.0, "pages_per_s": 1.4, "expected_pages_per_s": 1.43, "requests_per_s": 5.0},
+                 "error_rate": 0.0, "hop_errors": 0, "pages_per_s": 1.4, "expected_pages_per_s": 1.43, "requests_per_s": 5.0},
         "host": {"utilisation": 0.4, "cluster_cores": 2.0, "cluster_utilisation": 0.25, "generator_cores": 0.2,
                  "generator_utilisation": 0.1, "foreign_cores": 0.1, "irq_cores": 0.1, "load1_max": 2.0, "temp_c_mean": 70.0,
-                 "temp_c_max": 80.0, "mhz_mean": 3000, "throttled_share": 0.0, "mem_available_mib_min": 9000,
+                 "temp_c_max": 80.0, "mhz_busy": 3000, "throttled_share": 0.0, "mem_available_mib_min": 9000,
                  "psi_memory_max": 0.0, "sample_gap_s_max": 1.1},
         "cost": {}, "proxy": {"gateway_requests": 9, "unit": None, "by_app": {}, "missing": []},
     }
@@ -48,16 +48,17 @@ def run(config="none", block=1, vus=10, p50=10.0, phase="campaign", **changes):
 
 
 class Report(unittest.TestCase):
-    def test_plan_has_every_configuration_once_in_a_block_and_mixes_the_order(self):
+    def test_plan_gives_every_configuration_the_same_mean_position(self):
         order = report.plan(4, ALL)
         blocks = [[c for b, c in order if b == block] for block in range(1, 5)]
         self.assertTrue(all(sorted(b) == sorted(ALL) for b in blocks))
+        self.assertEqual({sum(b.index(c) + 1 for b in blocks) / 4 for c in ALL}, {4.0})
         self.assertEqual(len({tuple(b) for b in blocks}), 4)
-        self.assertTrue(all(a[1] != b[1] for a, b in zip(order, order[1:])))
         self.assertEqual(order, report.plan(4, ALL), "the order after an interruption is the same")
 
     def test_verdict(self):
-        stop = {"stopped": "load", "limit": "memory_short_mib", "value": -6000, "threshold": -6144}
+        stop = {"stopped": "load", "limit": "memory_short_mib", "value": -6000, "threshold": -6144, "ours": False}
+        cut = {"load": None, "proxy": None, "host": None}
         for changes, status in [
             ({}, "valid"),
             ({"utilisation": 0.81}, "limit"),
@@ -65,16 +66,52 @@ class Report(unittest.TestCase):
             ({"error_rate": 0.02}, "limit"),
             ({"error_rate": 0.005}, "valid"),
             ({"error_rate": 0.005, "phase": "limits"}, "limit"),
-            ({"throttled_share": 0.02}, "invalid"),
-            ({"foreign_cores": 0.6}, "invalid"),
-            ({"foreign_cores": 0.6, "utilisation": 0.9}, "invalid"),
+            ({"throttled_share": 0.9}, "valid"),
+            ({"foreign_cores": 0.9}, "valid"),
+            ({"foreign_cores": 1.1}, "invalid"),
+            ({"foreign_cores": 1.1, "utilisation": 0.9}, "invalid"),
+            ({"foreign_cores": 1.1, "phase": "smoke"}, "valid"),
+            ({"foreign_cores": 1.1, "utilisation": 0.9, "rehearsal": True}, "valid"),
             ({"sample_gap_s_max": 4000}, "invalid"),
-            ({"watchdog": stop, "load": None, "proxy": None, "host": None}, "limit"),
-            ({"watchdog": stop | {"limit": "on_battery"}, "load": None, "proxy": None}, "invalid"),
+            ({"watchdog": stop, **cut}, "invalid"),
+            ({"watchdog": stop | {"ours": True}, **cut}, "limit"),
             ({"load": None}, "invalid"),
         ]:
             with self.subTest(changes=changes):
                 self.assertEqual(run(**changes)["status"], status)
+
+    def test_a_stop_is_a_limit_only_when_the_cluster_or_k6_caused_it(self):
+        def samples(cores, anon):
+            return [{"t": t, "busy_s": 11 * t, "cpu_s": {"cluster": cores * t, "generator": t}, "anon_mib": {"cluster": anon, "generator": 5}}
+                    for t in range(20)]
+        memory = {"cluster": 10240, "generator": 2048}
+        for limit, cores, anon, ours in [
+            ("cpu_percent", 9.5, 0, True), ("cpu_percent", 5, 0, False), ("memory_short_mib", 1, 3000, False),
+            ("memory_short_mib", 1, 10000, True), ("swap_growth_mib", 9.5, 10000, False), ("on_battery", 9.5, 10000, False),
+        ]:
+            with self.subTest(limit=limit, cores=cores, anon=anon):
+                self.assertEqual(report.own_stop(samples(cores, anon), {"t": 15, "limit": limit}, memory), ours)
+        self.assertFalse(report.own_stop([], {"t": 15, "limit": "cpu_percent"}, memory))
+
+    def test_the_frequency_counts_the_threads_that_work(self):
+        window = [{"cpus": {"1": [0, 4000], "2": [0, 800], "3": [0, 100]}}, {"cpus": {"1": [3, 4000], "2": [1, 800], "3": [9, 100]}}]
+        self.assertEqual(report.busy_mhz(window, ["1", "2"]), 3200)
+
+    def test_failed_pages_have_no_latency_and_count_as_errors(self):
+        summary = {"metrics": {"step_ms{phase:measured}": {"values": {"count": 90, "p(50)": 7}}, "step_errors{phase:measured}": {"values": {"count": 10}}}}
+        load = report.load_numbers(summary, 10, 60)
+        self.assertEqual((load["total"]["p50"], load["error_rate"], load["pages_per_s"]), (7, 0.1, 1.5))
+
+    def test_a_visit_at_another_frequency_is_measured_once_more(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def save(result):
+                (Path(directory) / f"{result['block']}-{result['config']}-{result['vus']}.json").write_text(json.dumps(result))
+            for block, mhz in enumerate((3000, 3010, 3020, 2700), 1):
+                save(run("linkerd", block=block, vus=50, mhz_busy=mhz))
+                save(run("none", block=block, vus=50, mhz_busy=3900))
+            self.assertEqual(report.again(directory, 4), [(5, "linkerd", 50)])
+            save(run("linkerd", block=5, vus=50, mhz_busy=2000))
+            self.assertEqual(report.again(directory, 4), [(5, "linkerd", 50)], "the additional visit changes nothing")
 
     def test_a_throttled_climb_goes_on_with_a_remark(self):
         climb = run(phase="limits", throttled_share=0.3)
@@ -86,13 +123,18 @@ class Report(unittest.TestCase):
         silent["proxy"]["missing"] = ["adservice"]
         self.assertEqual(report.verdict(silent)[0], "invalid")
 
-    def test_difference_is_noise_unless_four_blocks_agree(self):
-        base = [run(block=b, p50=10 + b) for b in range(1, 5)]
-        slower = [run("linkerd", block=b, p50=12 + b) for b in range(1, 5)]
-        self.assertEqual(report.difference(slower, base), "2.0 (2.0 to 2.0)")
-        self.assertIn("within the noise", report.difference(slower[:3], base))
-        slower[0]["load"]["total"]["p50"] = 10.5
-        self.assertIn("within the noise", report.difference(slower, base))
+    def test_difference_needs_four_visits_no_overlap_and_five_percent(self):
+        def visits(config, *p50):
+            return [run(config, block=b, p50=p) for b, p in enumerate(p50, 1)]
+        base = visits("none", 10, 11, 12, 13)
+        for p50, verdict in [
+            ((14, 15, 16, 17), "different"), ((14, 15, 16), "not enough data"), ((12.9, 15, 16, 17), "no difference shown"),
+            ((13.01, 13.02, 13.03, 13.04), "different"), ((7, 7, 7, 7), "different"),
+        ]:
+            with self.subTest(p50=p50):
+                self.assertTrue(report.difference(visits("linkerd", *p50), base).endswith(": " + verdict))
+        close = report.difference(visits("linkerd", 104, 104, 104, 104), visits("none", 100, 101, 102, 103))
+        self.assertTrue(close.endswith("no difference shown"), "less than 5 %")
 
     def test_component(self):
         for place, part in {
@@ -109,11 +151,14 @@ class Report(unittest.TestCase):
             for vus in (10, 50, 100, 150, 200, 250):
                 save(run("none", vus=vus, phase="limits"))
                 save(run("linkerd", vus=vus, phase="limits", utilisation=0.9 if vus > 200 else 0.5))
-            self.assertEqual(report.tiers(directory, ["none", "linkerd"]), [40, 80, 150])
+            self.assertEqual(report.tiers(directory, [10, 250], ["none", "linkerd"]), [40, 80, 150])
+            save(run("mimic-none", vus=10, phase="limits"))
+            save(run("mimic-none", vus=50, phase="limits", foreign_cores=3))
+            self.assertEqual(report.tiers(directory, [10, 250], ["none", "linkerd", "mimic-none"]), [40, 80, 150], "an interrupted climb sets no tier")
             with self.assertRaises(SystemExit):
-                report.tiers(directory, ["none", "mimic-none"])
+                report.tiers(directory, [10, 250], ["mimic-none"])
             (Path(directory) / "machine.json").write_text(json.dumps({
-                "cpu": "c", "threads": 12, "memory": "m", "kernel": "k", "governor": "g", "docker": "d",
+                "cpu": "c", "threads": 12, "memory": "m", "kernel": "k", "governor": "g", "docker": "d", "no_turbo": "0", "blocks": 1, "rehearsal": False,
                 "limits": dict.fromkeys(("cluster_cpus", "cluster_memory", "generator_cpus", "generator_memory", "desktop_cpus"), "x")}))
             text = report.tables(directory)
             self.assertIn("| Linkerd | mTLS | 200 | 250 users: the host used more than 80 % of its CPU |", text)
@@ -121,6 +166,17 @@ class Report(unittest.TestCase):
     def test_tables_of_a_campaign(self):
         rows = report.tier_tables(10, [run(b, block=n) for b in ("none", "mimic-none") for n in range(1, 5)])
         self.assertTrue(any(line.startswith("| mimic, mode `none` | mimic | L7 | no | 4 valid |") for line in rows))
+
+    def test_status_counts_what_is_left(self):
+        with tempfile.TemporaryDirectory() as directory:
+            visit = {"phase": "smoke", "block": 1, "start": 0, "end": 600, "reason": "", "installed_s": 1, "disk_used_gib": 1}
+            lines = [visit | {"config": "none", "status": 0}, visit | {"config": "linkerd", "status": 1}]
+            (Path(directory) / "visits.jsonl").write_text("".join(json.dumps(v) + "\n" for v in lines))
+            text = report.status(directory, 4, [8, 20, 30], ["none", "linkerd"])
+            self.assertIn("smoke: 1 of 2 visits done, 10 min each, 1 not finished; left: 1/linkerd", text)
+            self.assertIn("campaign: 0 of 8", text)
+            self.assertIn("about 4.8 h", text)  # 10 + 2 x 20 + 8 x 30 minutes
+            self.assertIn("linkerd: exit 1", report.tables(directory))
 
 
 class Watchdog(unittest.TestCase):
@@ -189,7 +245,24 @@ class Watchdog(unittest.TestCase):
         self.memory(3000)
         self.start()
         self.wait_for("docker kill the-node")
-        self.assertEqual(self.calls.read_text().splitlines()[:2], ["docker stop -t 2 the-k6", "docker kill the-node"])
+        self.wait_for("docker kill the-k6")
+
+    def test_a_docker_that_hangs_does_not_hold_the_guard(self):
+        (self.root / "bin/docker").write_text(f'#!/bin/sh\necho "docker $*" >>{self.calls}\nexec sleep 20\n')
+        self.start(memory_short_mib=[-6144, 1, -4096])
+        time.sleep(1.5)
+        self.memory(5000)
+        self.wait_for("docker stop -t 2 the-k6")
+        self.memory(3000)
+        self.wait_for("docker kill the-node", 4)
+        self.assertIsNone(self.dog.poll())
+
+    def test_sensors_that_fail_stop_the_cluster(self):
+        self.start()
+        time.sleep(1.5)
+        (self.root / "proc/meminfo").write_text("nonsense\n")
+        self.wait_for("docker kill the-node", 16)
+        self.assertEqual(json.loads((self.work / "stop.json").read_text())["limit"], "sensors")
 
     def test_battery_is_a_critical_limit(self):
         (self.root / "sys/class/power_supply/AC/online").write_text("0\n")

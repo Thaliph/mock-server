@@ -4,7 +4,10 @@
 usage: report.py plan <blocks> <config>...
        report.py result <k6-summary.json> <host.jsonl> <meta.json> <prometheus-url>   the result JSON on stdout
        report.py panels <dashboard.json> <prometheus-url> <config>                   the panels that have data
-       report.py tiers <limits-dir> <config>...                                      the tiers of the campaign
+       report.py passed <smoke-dir> <config>...                                      the configurations that work
+       report.py tiers <limits-dir> <"users ..." of the climb> <config>...           the tiers of the campaign
+       report.py again <campaign-dir> <blocks>                                       "<block> <config> <users>..." to add
+       report.py status <results-dir> <blocks> <"minutes ..."> <config>...           what is done, and what is left
        report.py tables <results-dir>                                                Markdown on stdout
 
 A run is `valid`; `limit` (the configuration or the machine does not sustain the tier: a result, the end of the climb,
@@ -58,17 +61,22 @@ GATEWAY_PROOF = {
 }
 # A percentile needs ten samples above it, else one slow page decides it.
 MIN_SAMPLES = {"p50": 20, "p95": 200, "p99": 1000}
+FOREIGN_CORES = 1.0  # what other programs may use: at the start (scripts/bench-mesh.sh reads it here) and during a run
+MAX_ERROR_RATE = 0.01  # campaign: above it, the latency of the pages that worked is not compared
+STRAY = 0.05  # a visit whose CPU frequency is this far from the median of its configuration and tier is measured once more
+MIN_VISITS = 4  # for a statement about a difference
+MIN_DIFFERENCE = 0.05
 
 
 def plan(blocks, configs):
-    """(block, config) in the order of the campaign: each block has every configuration once, in its own fixed order."""
+    """(block, config) in the order of the campaign: each block has every configuration once, in a fixed order,
+    and each second block is the reverse of the one before: the mean position is the same for all."""
     order = []
     for block in range(1, blocks + 1):
         names = list(configs)
-        rng = random.Random(844_000 + block)
-        rng.shuffle(names)
-        while len(names) > 1 and order and names[0] == order[-1][1]:
-            rng.shuffle(names)
+        random.Random(844_000 + (block + 1) // 2).shuffle(names)
+        if block % 2 == 0:
+            names.reverse()
         order += [(block, name) for name in names]
     return order
 
@@ -83,6 +91,27 @@ def component(namespace, container):
     return {"boutique": "app", "monitoring": "monitoring"}.get(namespace, "kubernetes")
 
 
+def busy_mhz(window, cpus):
+    """The mean frequency of these threads, each weighted by the time that it worked."""
+    done = [(new["cpus"][c][0] - old["cpus"][c][0], new["cpus"][c][1]) for old, new in zip(window, window[1:]) for c in cpus]
+    busy = sum(seconds for seconds, _ in done)
+    return round(sum(seconds * mhz for seconds, mhz in done) / busy) if busy else 0
+
+
+def own_stop(samples, stop, memory_mib):
+    """True when the cluster or k6 caused the stop of the watchdog, and not another program of the machine."""
+    before = [s for s in samples if stop["t"] - 10 <= s["t"] <= stop["t"] + 1 and {"cluster", "generator"} <= set(s["cpu_s"])]
+    if len(before) < 2:
+        return False
+    first, last = before[0], before[-1]
+    if stop["limit"] == "cpu_percent":
+        ours = sum(last["cpu_s"][k] - first["cpu_s"][k] for k in ("cluster", "generator"))
+        return (last["busy_s"] - first["busy_s"] - ours) / (last["t"] - first["t"]) <= FOREIGN_CORES
+    if stop["limit"] in ("memory_short_mib", "memory_pressure"):
+        return any(last["anon_mib"].get(k, 0) >= 0.9 * memory_mib[k] for k in memory_mib)
+    return False
+
+
 def host_window(samples, start, end, cluster_cpus, generator_cpus):
     """The host over the measured window, from the first to the last sample in it; None when the run stopped before."""
     window = [s for s in samples if start <= s["t"] <= end and {"cluster", "generator"} <= set(s["cpu_s"])]
@@ -95,7 +124,7 @@ def host_window(samples, start, end, cluster_cpus, generator_cpus):
     return {
         "utilisation": round((busy + irq) / last["threads"], 3),
         "cluster_cores": round(cores["cluster"], 3),
-        "cluster_utilisation": round(cores["cluster"] / cluster_cpus, 3),
+        "cluster_utilisation": round(cores["cluster"] / len(cluster_cpus), 3),
         "generator_cores": round(cores["generator"], 3),
         "generator_utilisation": round(cores["generator"] / generator_cpus, 3),
         "foreign_cores": round(max(0.0, busy - sum(cores.values())), 3),
@@ -103,7 +132,7 @@ def host_window(samples, start, end, cluster_cpus, generator_cpus):
         "load1_max": max(s["load1"] for s in window),
         "temp_c_mean": round(statistics.mean(s["temp_c"] for s in window), 1),
         "temp_c_max": max(s["temp_c"] for s in window),
-        "mhz_mean": round(statistics.mean(s["mhz"] for s in window)),
+        "mhz_busy": busy_mhz(window, cluster_cpus),
         "throttled_share": round((last["throttle_ms"] - first["throttle_ms"]) / 1000 / seconds, 4),
         "mem_available_mib_min": min(s["mem_available_mib"] for s in window),
         "psi_memory_max": max(s["psi_memory"] for s in window),
@@ -113,9 +142,10 @@ def host_window(samples, start, end, cluster_cpus, generator_cpus):
 
 def verdict(result):
     """(status, reasons). A disturbed run is invalid even when it also reached a limit. The climb of phase 1 ends at the
-    first failed page, and goes on when the CPU is throttled: the reason is then a note of a valid run."""
+    first failed page. Heat never rejects a run: the reason is then a note. A smoke run and a rehearsal accept other
+    programs too: they prove the harness, and their numbers are not results."""
     host, load, proxy, stop = result["host"], result["load"], result["proxy"], result["watchdog"]
-    climb = result["phase"] == "limits"
+    climb, relaxed = result["phase"] == "limits", result["phase"] == "smoke" or result["rehearsal"]
     invalid, limit, notes = [], [], []
 
     def when(broken, reasons, text):
@@ -123,13 +153,14 @@ def verdict(result):
             reasons.append(text)
 
     if stop:
-        when(True, invalid if stop["limit"] in ("on_battery", "disk_short_gib") else limit,
-             f"the watchdog stopped the {stop['stopped']}: {stop['limit']} {stop['value']}, threshold {stop['threshold']}")
+        text = f"the watchdog stopped the {stop['stopped']}: {stop['limit']} {stop['value']}, threshold {stop['threshold']}"
+        when(True, *((limit, text) if stop["ours"] else (invalid, "interrupted by the machine, not by the configuration: " + text)))
     if host:
-        when(host["foreign_cores"] > 0.5, invalid, "other programs used more than 0.5 core")
+        foreign = host["foreign_cores"] > FOREIGN_CORES
+        when(foreign, notes if relaxed else invalid, f"other programs used more than {FOREIGN_CORES} core")
         when(host["sample_gap_s_max"] > 10, invalid, "the machine was suspended or blocked for more than 10 s")
-        when(host["throttled_share"] > 0.01, notes if climb else invalid, "the CPU was thermally throttled for more than 1 % of the time")
-        when(host["utilisation"] > 0.80, limit, "the host used more than 80 % of its CPU")
+        when(host["throttled_share"] > 0.01, notes, f"the CPU was thermally throttled for {100 * host['throttled_share']:.0f} % of the time")
+        when(host["utilisation"] > 0.80, notes if relaxed and foreign else limit, "the host used more than 80 % of its CPU")
         when(host["cluster_utilisation"] > 0.85, limit, "the cluster used more than 85 % of its CPUs")
         when(host["generator_utilisation"] > 0.85, limit, "the load generator used more than 85 % of its CPUs")
     if not stop:
@@ -138,24 +169,61 @@ def verdict(result):
         when(proxy["missing"], invalid, "the proxies saw no traffic of " + ", ".join(proxy["missing"]))
         when(proxy["gateway_requests"] <= 0, invalid, "the gateway saw no traffic")
         when(result["restarts"] > 0, limit, "a container of the application restarted")
-        when(load["error_rate"] > (0 if climb else 0.01), limit, f"{100 * load['error_rate']:.2f} % of the pages failed")
+        when(load["error_rate"] > (0 if climb else MAX_ERROR_RATE), limit, f"{100 * load['error_rate']:.2f} % of the pages failed")
         when(load["pages_per_s"] < 0.9 * load["expected_pages_per_s"], limit, "less than 90 % of the expected pages were served")
+        when(load["hop_errors"] > 0, notes, f"{load['hop_errors']} probes of the gateway hop failed")
     status = "invalid" if invalid else "limit" if limit else "valid"
     return status, invalid + limit + notes
 
 
-def tiers(directory, configs):
+def passed(directory, configs):
+    done = {r["config"] for r in load_results(directory) if r["status"] == "valid"}
+    return [c for c in configs if c in done]
+
+
+def tiers(directory, climb, configs):
     """The three tiers of the campaign: one step below the lowest limit of phase 1 (it passed only once there), a half and
-    a quarter of it. Every configuration gets the same."""
-    results = load_results(directory)
-    passed = {c: sorted(r["vus"] for r in results if r["config"] == c and r["status"] == "valid") for c in configs}
-    if missing := [c for c in configs if not passed[c]]:
-        raise SystemExit(f"no step passed for {', '.join(missing)}: finish the limits first")
-    if open_ends := [c for c in configs if any(r["config"] == c and r["status"] == "invalid" for r in results)]:
-        raise SystemExit(f"a disturbed step is left to measure for {', '.join(open_ends)}: finish the limits first")
-    steps = min(passed.values(), key=max)
+    a quarter of it. Every configuration gets the same. A climb that something else interrupted, or that failed at its
+    first step, sets no tier: the configuration still gets its visits."""
+    results, tops = load_results(directory), {}
+    for config in configs:
+        runs = [r for r in results if r["config"] == config]
+        steps = sorted(r["vus"] for r in runs if r["status"] == "valid")
+        if steps and (max(steps) == max(climb) or any(r["status"] == "limit" for r in runs)):
+            tops[config] = steps
+        else:
+            print(f"tiers: the climb of {config} is not complete, it sets no tier", file=sys.stderr)
+    if not tops:
+        raise SystemExit("tiers: no configuration has a complete climb: finish the limits first")
+    weakest = min(tops, key=lambda c: tops[c][-1])
+    steps = tops[weakest]
     top = steps[-2] if len(steps) > 1 else steps[-1]
+    print(f"tiers: {weakest} passed {steps[-1]} users, the lowest of all: the highest tier is {top}", file=sys.stderr)
     return sorted({max(10, round(top * part, -1)) for part in (1, 0.5, 0.25)})
+
+
+def strays(results, blocks):
+    """{(block, config, users): share} for the valid runs of the planned blocks whose CPU frequency is more than STRAY away
+    from the median of the same configuration and tier. Never the median of all: a mesh that heats the CPU pays for it."""
+    groups = {}
+    for r in results:
+        if r["status"] == "valid" and r["block"] <= blocks:
+            groups.setdefault((r["config"], r["vus"]), []).append(r)
+    found = {}
+    for (config, vus), runs in groups.items():
+        middle = statistics.median(r["host"]["mhz_busy"] for r in runs)
+        for r in runs:
+            if len(runs) > 2 and middle and abs(share := r["host"]["mhz_busy"] / middle - 1) > STRAY:
+                found[r["block"], config, vus] = share
+    return found
+
+
+def again(directory, blocks):
+    """One more visit, in the block after the last one, for each configuration with strays. Nothing is removed."""
+    wanted = {}
+    for _, config, vus in strays(load_results(directory), blocks):
+        wanted.setdefault(config, set()).add(vus)
+    return [(blocks + 1, config, *sorted(users)) for config, users in wanted.items()]
 
 
 def load_numbers(summary, vus, measure):
@@ -171,7 +239,7 @@ def load_numbers(summary, vus, measure):
         return latency(f"step_ms{{{tags}}}") | {"errors": value(f"step_errors{{{tags}}}")}
 
     total = page("phase:measured")
-    pages = total["count"]
+    pages = total["count"]  # that were right: a failed page has no latency, else a refused connection is a fast page
     return {
         "total": total,
         "steps": {step: page(f"phase:measured,step:{step}") for step in STEPS},
@@ -179,7 +247,7 @@ def load_numbers(summary, vus, measure):
         "hop_errors": value("hop_errors{phase:measured}"),
         "journeys": value("journeys{phase:measured}"),
         "asset_errors": value("asset_errors{phase:measured}"),
-        "error_rate": round(total["errors"] / pages, 5) if pages else 1.0,
+        "error_rate": round(total["errors"] / (pages + total["errors"]), 5) if pages else 1.0,
         "pages_per_s": round(pages / measure, 3),
         "expected_pages_per_s": round(vus / THINK_MEAN_S, 3),
         "requests_per_s": round(value("http_reqs{phase:measured}") / measure, 3),
@@ -220,6 +288,8 @@ def result(summary_path, host_path, meta_path, url):
     meta = json.loads(Path(meta_path).read_text())
     samples = [json.loads(line) for line in Path(host_path).read_text().splitlines() if line.endswith("}")]
     start, end, measure = meta["window"]["start"], meta["window"]["end"], meta["measure_s"]
+    if meta["watchdog"]:
+        meta["watchdog"]["ours"] = own_stop(samples, meta["watchdog"], meta["memory_mib"])
     out = {**meta, "load": None, "cost": {}, "proxy": None,
            "host": host_window(samples, start, end, meta["cluster_cpus"], meta["generator_cpus"])}
     if not meta["watchdog"]:  # after a stop the numbers are not a measurement, and the cluster can be gone
@@ -267,14 +337,22 @@ def total(run):
 
 
 def difference(runs, others):
-    """The p50 over that of another configuration, block by block: a slow change of the machine cancels out. It is noise
-    unless there are 4 blocks or more and every block gives the same sign."""
+    """The p50 over that of another configuration: the median and the range over the blocks, then what this supports.
+    "Different" needs 4 visits of each, no overlap of the two ranges and 5 %. Without a real difference, two groups of four
+    do not overlap in 2 of 70 cases: about one false difference in the 33 comparisons of three tiers, before the 5 %."""
     base = {r["block"]: total(r)["p50"] for r in others}
     deltas = [total(r)["p50"] - base[r["block"]] for r in runs if r["block"] in base]
     if not deltas:
         return "-"
-    clear = len(deltas) >= 4 and (min(deltas) > 0 or max(deltas) < 0)
-    return spread(deltas) + ("" if clear else ", within the noise")
+    ours, theirs = [total(r)["p50"] for r in runs], list(base.values())
+    middle = statistics.median(theirs)
+    if min(len(ours), len(theirs)) < MIN_VISITS:
+        text = "not enough data"
+    elif (min(ours) > max(theirs) or max(ours) < min(theirs)) and abs(statistics.median(ours) - middle) >= MIN_DIFFERENCE * middle:
+        text = "different"
+    else:
+        text = "no difference shown"
+    return f"{spread(deltas)}: {text}"
 
 
 def table(header, rows):
@@ -289,10 +367,13 @@ def cpu_cells(runs):
     """The CPU of the host by part, in cores: containers, then k6, the network work of the kernel and other programs."""
     cells = [spread([r["cost"].get(part, {}).get("cpu_cores", 0) for r in runs], 2) for part, _ in PARTS]
     cells += [spread([r["host"][k] for r in runs], 2) for k in ("generator_cores", "irq_cores", "foreign_cores")]
-    return cells + [spread([100 * r["host"]["utilisation"] for r in runs], 0)]
+    cells.append(spread([100 * r["host"]["utilisation"] for r in runs], 0))
+    cells.append(spread([r["host"]["mhz_busy"] / 1000 for r in runs], 2))
+    return cells + [spread([sum(r["cost"].get(p, {}).get("cpu_cores", 0) for p in MESH) * r["host"]["mhz_busy"] / 1000 for r in runs], 2)]
 
 
-CPU_HEADER = [label for _, label in PARTS] + ["k6", "Kernel network", "Other programs", "Host CPU (%)"]
+CPU_HEADER = [label for _, label in PARTS] + ["k6", "Kernel network", "Other programs", "Host CPU (%)", "Frequency (GHz)", "Mesh, cores x GHz"]
+MESH = ("gateway", "data_plane", "control_plane")
 
 
 def tier_tables(vus, runs):
@@ -302,12 +383,12 @@ def tier_tables(vus, runs):
     for config, good in valid.items():
         label, gateway, layer, encrypted = CONFIGS[config]
         other = [f"{n} {s}" for s in ("limit", "invalid") if (n := sum(r["status"] == s for r in tier[config]))]
-        pages = sum(total(r)["count"] for r in good)
+        pages, failed = (sum(total(r)[k] for r in good) for k in ("count", "errors"))
         latency.append([
             label, gateway, layer, encrypted, ", ".join([f"{len(good)} valid", *other]), percentile_cell(good, total, "p50"),
             *("-" if config == base else difference(good, valid.get(base, [])) for base in ("none", "mimic-none")),
             percentile_cell(good, total, "p95"), percentile_cell(good, total, "p99"),
-            f"{100 * sum(total(r)['errors'] for r in good) / pages:.2f} %" if pages else "-",
+            f"{100 * failed / (pages + failed):.2f} %" if pages else "-",
             spread([r["load"]["pages_per_s"] for r in good]), spread([r["load"]["requests_per_s"] for r in good]),
         ])
         cpu.append([label, encrypted, *cpu_cells(good)])
@@ -315,18 +396,19 @@ def tier_tables(vus, runs):
         hop.append([label, gateway, encrypted] + [
             percentile_cell(good, lambda r, v=via: r["load"]["hop"][v], p) for p in ("p50", "p99") for via in ("gateway", "direct")
         ] + [spread([r["load"]["hop"]["gateway"]["p50"] - r["load"]["hop"]["direct"]["p50"] for r in good], 2)])
-    lines = [f"### {vus} users", "", "Latency of a page in milliseconds: the median of the valid runs (lowest to highest)."]
+    lines = [f"### {vus} users", "", "Latency of the pages that worked, in milliseconds: the median of the valid runs (lowest to highest). Only the p50",
+             "is compared. \"Different\" needs 4 visits of each, no overlap of the ranges, and 5 %."]
     lines += table(["Configuration", "Gateway", "Layer", "Encrypted", "Runs", "p50", "p50 over no mesh", "p50 over mimic `none`",
                     "p95", "p99", "Failed pages", "Pages/s", "Requests/s"], latency)
-    lines += ["", "CPU by part, in cores (threads):"] + table(["Configuration", "Encrypted", *CPU_HEADER], cpu)
+    lines += ["", "CPU by part, in cores (threads). A core does less work at a lower frequency: compare the last column."] + table(["Configuration", "Encrypted", *CPU_HEADER], cpu)
     lines += ["", "Memory by part, in MiB:"] + table(["Configuration", "Encrypted", *(label for _, label in PARTS[:4])], memory)
     lines += ["", "The gateway hop: `/_healthz` of the frontend through the gateway and directly, in milliseconds:"]
     lines += table(["Configuration", "Gateway", "Encrypted", "p50 through", "p50 direct", "p99 through", "p99 direct",
                     "p50 of the hop"], hop)
     for percentile in ("p50", "p95", "p99"):
         lines += ["", f"{percentile} of each step, in milliseconds:"]
-        lines += table(["Configuration", *STEPS], [
-            [CONFIGS[c][0]] + [percentile_cell(good, lambda r, s=step: r["load"]["steps"][s], percentile) for step in STEPS]
+        lines += table(["Configuration", "Encrypted", *STEPS], [
+            [CONFIGS[c][0], CONFIGS[c][3]] + [percentile_cell(good, lambda r, s=step: r["load"]["steps"][s], percentile) for step in STEPS]
             for c, good in valid.items() if good])
     return lines + [""]
 
@@ -351,31 +433,108 @@ def limit_tables(results):
 
 
 def host_tables(results, machine):
-    limits, rows = machine["limits"], []
+    limits, rows, away = machine["limits"], [], strays(results, machine["blocks"])
     for r in sorted(results, key=lambda r: r["window"]["start"]):
         h = r["host"]
-        rows.append([r["started"][:16], CONFIGS[r["config"]][0], str(r["block"]), str(r["vus"]), r["status"]] + ([
-            f"{h['temp_c_mean']:.0f} / {h['temp_c_max']:.0f}", str(h["mhz_mean"]), f"{100 * h['throttled_share']:.1f}", f"{h['load1_max']:.1f}",
+        remarks = list(r["reasons"])
+        if share := away.get((r["block"], r["config"], r["vus"])):
+            remarks.append(f"frequency {100 * share:+.0f} % from the median of its visits: measured once more")
+        if r["block"] > machine["blocks"]:
+            remarks.append("the additional visit")
+        rows.append([r["started"][:16], CONFIGS[r["config"]][0], CONFIGS[r["config"]][3], str(r["block"]), str(r["vus"]), r["status"]] + ([
+            f"{h['temp_c_mean']:.0f} / {h['temp_c_max']:.0f}", str(h["mhz_busy"]), f"{100 * h['throttled_share']:.1f}", f"{h['load1_max']:.1f}",
             f"{100 * h['utilisation']:.0f}", f"{100 * h['cluster_utilisation']:.0f}", f"{100 * h['generator_utilisation']:.0f}",
-            f"{h['foreign_cores']:.2f}", f"{h['mem_available_mib_min'] / 1024:.1f}"] if h else ["-"] * 9) + ["; ".join(r["reasons"]) or "-"])
+            f"{h['foreign_cores']:.2f}", f"{h['mem_available_mib_min'] / 1024:.1f}"] if h else ["-"] * 9) + ["; ".join(remarks) or "-"])
     return [
         "### Host", "",
         f"- {machine['cpu']}, {machine['threads']} threads, {machine['memory']}, kernel {machine['kernel']}, governor "
-        f"`{machine['governor']}`, Docker {machine['docker']}.",
+        f"`{machine['governor']}`, turbo {'off' if machine['no_turbo'] == '1' else 'on'}, Docker {machine['docker']}.",
         f"- Cluster: threads {limits['cluster_cpus']}, {limits['cluster_memory']} of memory. k6: threads "
         f"{limits['generator_cpus']}, {limits['generator_memory']}. Only the desktop: threads {limits['desktop_cpus']}.",
-        *table(["Start", "Configuration", "Visit", "Users", "Status", "Temperature, mean / max (C)", "Frequency (MHz)",
+        *table(["Start", "Configuration", "Encrypted", "Visit", "Users", "Status", "Temperature, mean / max (C)", "Frequency of the busy cluster threads (MHz)",
                 "Throttled (% of the time)", "Load", "Host CPU (%)", "Cluster CPU (% of its threads)", "k6 CPU (% of its threads)",
                 "Other programs (cores)", "Memory available (GiB)", "Remarks"], rows), ""]
 
 
+def order_table(results, blocks):
+    """The mean position of each configuration in its blocks, as they ran: a position that differs can favour one."""
+    places = {}
+    for block in range(1, blocks + 1):
+        first = {}
+        for r in (r for r in results if r["block"] == block):
+            first[r["config"]] = min(first.get(r["config"], r["window"]["start"]), r["window"]["start"])
+        for place, config in enumerate(sorted(first, key=first.get), 1):
+            places.setdefault(config, []).append(place)
+    return ["### Order", "", "The mean position of each configuration in a block, as the visits ran:",
+            *table(["Configuration", "Mean position", "Blocks"],
+                   [[CONFIGS[c][0], f"{statistics.mean(places[c]):.1f}", str(len(places[c]))] for c in CONFIGS if c in places]), ""]
+
+
+def load_visits(directory):
+    """Each visit that ended, in its order: one line of JSON from scripts/bench-mesh.sh."""
+    path = Path(directory) / "visits.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+PHASES = ("smoke", "limits", "campaign")
+
+
+def visit_table(visits):
+    rows = []
+    for phase in PHASES:
+        for config in CONFIGS:
+            mine = [v for v in visits if (v["phase"], v["config"]) == (phase, config)]
+            if good := [v for v in mine if v["status"] == 0]:
+                rows.append([phase, CONFIGS[config][0], str(len(good)), str(len(mine) - len(good)), spread([(v["end"] - v["start"]) / 60 for v in good]),
+                             spread([v["installed_s"] / 60 for v in good]), spread([v["disk_used_gib"] for v in good], 0)])
+            elif mine:
+                rows.append([phase, CONFIGS[config][0], "0", str(len(mine)), "-", "-", "-"])
+    failed = [f"- {time.strftime('%F %R', time.localtime(v['end']))}, {v['phase']}, block {v['block']}, {v['config']}: exit {v['status']}, {v['reason'] or 'see the log'}"
+              for v in visits if v["status"]]
+    return ["### Visits", *table(["Phase", "Configuration", "Finished", "Not finished", "Minutes", "Installation (min)", "Disk used for a time (GiB)"], rows),
+            "", *(["Visits that did not finish (what they lack was measured again, three times at most):", "", *failed] if failed else ["Every visit finished."]), ""]
+
+
+def status(directory, blocks, minutes, configs):
+    """Done and left, by phase; the time from the visits that ended, else from the plan."""
+    visits, lines, left = load_visits(directory), [], 0.0
+    working = passed(Path(directory) / "smoke", configs) or configs
+    for phase, planned in zip(PHASES, minutes):
+        wanted = [(b, c) for b, c in plan(blocks if phase == "campaign" else 1, configs if phase == "smoke" else working)]
+        good = [v for v in visits if v["phase"] == phase and v["status"] == 0]
+        done = {(v["block"], v["config"]) for v in good} & set(wanted)
+        each = statistics.mean((v["end"] - v["start"]) / 60 for v in good) if good else planned
+        left += each * (len(wanted) - len(done))
+        lost = sum(v["phase"] == phase and v["status"] != 0 for v in visits)
+        missing = [f"{b}/{c}" for b, c in wanted if (b, c) not in done]
+        lines.append(f"{phase}: {len(done)} of {len(wanted)} visits done, {each:.0f} min each, {lost} not finished"
+                     + (f"; left: {' '.join(missing[:7])}{' ...' if len(missing) > 7 else ''}" if missing else ""))
+    end = time.strftime("%a %R", time.localtime(time.time() + left * 60))
+    return "\n".join([*lines, f"time left: about {left / 60:.1f} h, without repeats: until {end} if it runs now"])
+
+
 def tables(directory):
-    results = load_results(directory)
-    if all(r["phase"] == "limits" for r in results):
-        lines = limit_tables(results)
+    directory = Path(directory)
+    results, machine_file, lines = load_results(directory), directory / "machine.json", []
+    if (directory / "limits").is_dir():
+        lines += ["## Phase 1: limits", "", tables(directory / "limits"), "", "## Phase 2: comparison", ""]
+    if results:
+        machine = json.loads(machine_file.read_text())
+        lines += ["One laptop runs the users, the application and the mesh: these numbers compare configurations on this machine.",
+                  "mimic does not encrypt the traffic between pods. Istio and Linkerd do (mTLS): a part of their cost is this work.", ""]
+        if machine["rehearsal"]:
+            lines += ["**A rehearsal: short runs on a busy machine. These numbers are not results.**", ""]
+        if all(r["phase"] == "limits" for r in results):
+            lines += limit_tables(results)
+        else:
+            lines += [line for vus in sorted({r["vus"] for r in results}) for line in tier_tables(vus, [r for r in results if r["vus"] == vus])]
+            lines += order_table(results, machine["blocks"])
+        lines += host_tables(results, machine)
     else:
-        lines = [line for vus in sorted({r["vus"] for r in results}) for line in tier_tables(vus, [r for r in results if r["vus"] == vus])]
-    return "\n".join(lines + host_tables(results, json.loads((Path(directory) / "machine.json").read_text())))
+        lines.append("No results yet.")
+    if visits := load_visits(directory):
+        lines += visit_table(visits)
+    return "\n".join(lines)
 
 
 def main(argv):
@@ -387,8 +546,15 @@ def main(argv):
             print(json.dumps(result(summary, host, meta, url), indent=2))
         case ["panels", dashboard, url, config]:
             print(panels(dashboard, url, config))
-        case ["tiers", directory, *configs] if configs:
-            print(*tiers(directory, configs))
+        case ["passed", directory, *configs] if configs:
+            print(*passed(directory, configs))
+        case ["tiers", directory, climb, *configs] if configs:
+            print(*tiers(directory, [int(users) for users in climb.split()], configs))
+        case ["again", directory, blocks]:
+            for visit in again(directory, int(blocks)):
+                print(*visit)
+        case ["status", directory, blocks, minutes, *configs] if configs:
+            print(status(directory, int(blocks), [float(m) for m in minutes.split()], configs))
         case ["tables", directory]:
             print(tables(directory))
         case _:

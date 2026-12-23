@@ -100,35 +100,55 @@ p50 needs 20 pages, p95 needs 200, p99 needs 1000. If a run has fewer, the table
 One configuration, one tier and one run at a time. Each visit of a configuration has a new cluster: kind, Prometheus and
 Grafana, the application, the mesh, then the load. Each run has a warm-up of 45 s that is not counted.
 
+**Smoke runs.** Each configuration first gets 10 users for 60 s. The run passes when the application answers and when the
+metrics show traffic through the gateway and the proxies. A configuration that fails three times is left out, and the
+report says so.
+
 **Phase 1, `limits`: how far does each configuration go?** It climbs: 10 users, then 50, 100, 150 and so on, 60 s each. The
 climb stops at the first of these limits, and the limit is a result:
 
 - the host uses more than 80 % of its CPU (at 85 % for 10 s the watchdog stops k6);
 - the cluster uses more than 85 % of its 8 threads, or k6 more than 85 % of its 2;
 - one page fails, less than 90 % of the expected pages arrive, or a container of the application restarts;
-- a limit of the watchdog (below).
+- a limit of the watchdog (below) that the cluster or k6 caused.
 
 The users and the application share one machine. The tables show who uses the CPU: k6, the gateway, the proxies, the
 control plane, the application, the monitoring, Kubernetes, the network work of the kernel and other programs. Such a
 limit is the limit of *this laptop with this configuration*, and it is exact to about 50 users.
 
 **Phase 2, `campaign`: the comparison.** Three tiers, the same for all. The weakest configuration sets them: the highest
-tier is one step below the highest step that it passed, the others are a half and a quarter of it. Each configuration has
-four visits of 180 s for each tier.
+tier is one step below the highest step that it passed, the others are a half and a quarter of it, rounded to 10 users. A
+climb that something else interrupted, or that failed at its first step, sets no tier. The tiers are chosen once, and
+stay in `tiers.txt`. Each configuration has four visits of 180 s for each tier.
 
-- **Order:** four blocks. Each block has every configuration once, in another fixed order, so that heat and time of day
-  do not favour one of them. Each run waits until the CPU is at 65 C, three minutes at most.
+- **Order:** four blocks. Each block has every configuration once. Blocks 2 and 4 are the reverse of blocks 1 and 3, so each
+  configuration has the mean position 4: a machine that gets hotter favours none. The report shows the order that ran.
+  Each run waits until the CPU is at 65 C, three minutes at most.
 - **Report:** the median and the range of the visits, never one run alone.
-- **Noise:** a difference is computed inside a block, then over the blocks. If the four blocks do not all give the same
-  sign, the table says "within the noise".
+- **Latency:** of the pages that worked. A page that failed has no latency, because a refused connection takes 0 ms. The
+  share of failed pages is beside it. Above 1 % the run is a `limit`, and its latency is not compared.
+- **Difference:** only the p50 is compared. The table says "different" when each side has four visits, the two ranges do not
+  overlap, and the medians differ by 5 % or more. Without a real difference, the ranges of two groups of four do not
+  overlap in 2 of 70 cases. Three tiers have 33 comparisons: expect about one false difference, less with the 5 % rule.
+  Else the table says "no difference shown", or "not enough data" below four visits. The page claims no difference for the p95, the p99 or the
+  CPU.
+- **Coordinated omission:** a user waits for a page before the next one. When a page is slow, fewer requests arrive, so the high
+  percentiles are too good near the limit. The achieved pages per second show this.
 
-**A run that is not comparable** is `invalid`. The harness measures it once more, then leaves it for the next start:
+**Heat never rejects a run.** This laptop throttles its CPU at 15 % of load when it is warm. The report gives the
+temperature, the throttled time and the frequency of each run. The frequency is that of the cluster's threads, weighted by
+the time that each one worked. A visit that differs by more than 5 % from the median of the *same* configuration and tier is
+marked and measured once more at the end. Both stay in the tables. No rule compares it with the other configurations: a mesh
+that heats the CPU slows itself, and this is a part of its cost. The CPU table also gives cores x GHz. Turbo stays on.
 
-- the CPU was thermally throttled for more than 1 % of the time (in phase 1 this is a remark: the climb goes on);
-- other programs used more than 0.5 core;
-- the machine was suspended, or on battery;
+**A run that is not comparable** is `invalid`. The harness measures it once more, then again after the other visits, three
+passes at most:
+
+- other programs used more than 1 core (the same bound as for the start);
+- the watchdog stopped it, and neither the cluster nor k6 was the cause: memory, swap or CPU of the desktop, battery, disk;
+- the machine was suspended;
 - the proxies or the gateway saw no traffic. The proof is in each result: the requests that each proxy counted, by
-  service (bytes for ztunnel, which knows no request).
+  service (bytes for ztunnel, which knows no request; for Linkerd only encrypted requests, as it also counts probes).
 
 ## Host
 
@@ -158,54 +178,65 @@ the memory is short. No core has threads of two parts, so k6 does not slow a pro
 | Free disk | under 20 GiB | under 10 GiB | One visit needs about 6 GiB. |
 | Battery | - | at once | The machine would switch off. |
 
-- **Heat stops nothing.** The CPU protects itself. A throttled run is marked and repeated.
+- **Heat stops nothing.** The CPU protects itself.
 - A stop is written to the result, with the limit and the value. The visit ends there, and the next one starts only when
   the machine is quiet.
+- The watchdog never waits for Docker, which can hang when the machine is short of memory. At a critical limit it kills the
+  node and k6 at the same time, and again after 30 s if the limit still holds. If it cannot read the sensors for 10 s, it
+  stops all. If the watchdog itself dies, the visit ends, also during the installation.
 - If the harness dies, even with `kill -9`, the watchdog deletes the cluster and k6.
 - The deletion of the cluster is checked and tried again. On a loaded machine Docker can fail to delete a node that needs
   more than 10 s to die. If it is still there after five tries, the next start deletes it: it knows the node by its id,
   and it refuses to delete a node that the harness did not create.
 - The harness changes nothing on the host: no governor, no sysctl, no service, no sudo, no kubeconfig of the user. It
   deletes only `mimic-bench-mesh` and `mimic-bench-mesh-*`. The images stay in Docker, for the next start.
-- It refuses to start when another kind cluster, a compiler or a VM runs, when the CPU is busy, on battery, or with less
-  than 18 GiB of memory or 30 GiB of disk.
+- It refuses to start when another kind cluster, a compiler or a VM runs, when other programs use more than one core, on
+  battery, or with less than 18 GiB of memory. Before each visit it waits for this, two hours at most, then it stops.
+- Disk: 28 GiB must be free before each visit (8 for the visit, 20 that stay free), and 15 more for the first download.
+  Below this it stops, and says so. The cluster and its volume are deleted after each visit. The harness deletes its own old
+  mimic images and archives, and never uses `prune`.
 
 `python3 -I scripts/test_bench_mesh.py` tests the watchdog with fake sensors and low limits.
 
 ## Run it
 
-**Check first.** `scripts/bench-mesh.sh smoke <name> <config>` runs 10 users for 60 s on a new cluster. It shows that the
-application answers, that the load crosses the gateway and the proxies, and that each panel of the dashboard has data. It
-accepts a busy machine, so its numbers are not results. It still refuses to start next to another kind cluster.
-
-Plug in the power. Close the heavy programs. The screen can be locked, but the machine must not go to sleep: the harness
-does not change that setting. A run during a suspend is `invalid`.
+Plug in the power. Leave the lid open, and check that nothing suspends the machine: the harness reports what it finds, and
+does not change it. Stay logged in; the screen can be locked. Do not change this checkout while it runs.
 
 ```sh
-scripts/bench-mesh.sh plan                # the order, the limits, the duration, and if the machine is ready now
-scripts/bench-mesh.sh limits v1           # phase 1
-scripts/bench-mesh.sh campaign v1         # phase 2
-scripts/bench-mesh.sh tables v1/limits    # the tables, in Markdown
-scripts/bench-mesh.sh tables v1
-scripts/bench-mesh.sh view v1             # the recorded metrics in Grafana
+scripts/bench-mesh.sh all v1        # everything; it returns when the downloads are done, and goes on in the background
+scripts/bench-mesh.sh status v1     # what is done, what runs, what is left, the estimated end
+scripts/bench-mesh.sh stop v1       # ends it and removes the cluster
 ```
 
-Each run is saved at once. After an interruption, or the next night, the same command measures the rest. `HOURS=8` starts
-no new visit after eight hours.
+`all` checks the machine and downloads all images and charts first. After that it needs no network, no terminal and no hand:
+smoke runs, phase 1, the tiers, phase 2, and `v1/report.md`, which is written again after each phase and at each end. A visit
+that fails is recorded and tried again, three passes at most, and the others go on. It stops when three configurations in a
+row do not finish, because then the machine is the cause.
 
-| Part | Duration |
+Each run is saved at once. After a `stop`, a crash or a restart of the machine, the same command goes on. It never repeats a
+finished run.
+
+`scripts/bench-mesh.sh rehearsal <name>` is the same program with 10, 50 and 100 users, 60 s and one block. It accepts a busy
+machine, so its numbers are not results, and its report says so.
+
+The parts are also commands: `plan`, `smoke <name> <config>`, `limits <name>`, `campaign <name>`, `tables <name>` and
+`view <name>` (the recorded metrics in Grafana).
+
+| Part | Duration, repeats not counted |
 |---|---|
-| Phase 1, one configuration | 65 min at most (21 steps); about 25 min when it ends at 300 users |
-| Phase 1, all seven | 8 h at most; about 3 h when they end near 300 users |
-| Phase 2, one configuration (4 visits) | 88 min |
-| Phase 2, all seven | 11 h: two nights with phase 1 |
+| Smoke runs | 1 h |
+| Phase 1 | 3 h when the climbs end near 300 users, 7 h for all steps |
+| Phase 2 (28 visits of 27 min) | 13 h |
 
 ## Files
 
 - `<name>/machine.json`: the machine, the limits, the commit and the images.
 - `<name>/limits/1-<config>-<users>.json` and `<name>/<block>-<config>-<users>.json`: one run. Load, cost of each part,
   host, proof, status and reasons. The tables come from these files only (`scripts/bench-mesh/report.py`).
-- `~/.cache/mimic-bench-mesh/<name>/`: the blocks of Prometheus (every 10 s, the same scrapes for each configuration), the
+- `<name>/visits.jsonl`: each visit, with its duration, the disk it used, and why it did not finish.
+- `<name>/report.md`, `<name>/tiers.txt`, `<name>/smoke/`: the report, the tiers, the smoke runs.
+- `~/.cache/mimic-bench-mesh/<name>/`: the log `all.log`, the blocks of Prometheus (every 10 s, the same scrapes for each configuration), the
   samples of the host (every second) and the messages of k6.
 
 The dashboard `scripts/bench-mesh/grafana/mesh-comparison.json` shows the application, the proxies, the control plane, the

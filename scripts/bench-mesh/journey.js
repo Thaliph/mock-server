@@ -77,11 +77,12 @@ function open(step, method, path, form, wanted, cache) {
     res = http.get(absolute(res.headers.Location), { redirects: 0, timeout: TIMEOUT, tags });
     ms += res.timings.connecting + res.timings.duration;
   }
-  stepMs.add(ms, tags);
   const body = res.body || '';
   const missing = wanted.filter((text) => !body.includes(text));
   const ok = res.status === 200 && missing.length === 0;
   stepErrors.add(ok ? 0 : 1, tags);
+  // A page that failed has no latency: a refused connection takes 0 ms, and must not make a gateway look fast.
+  if (ok) stepMs.add(ms, tags);
   if (!ok) {
     console.warn(`${step}: status ${res.status} ${res.error} missing ${JSON.stringify(missing)}`);
     return false;
@@ -142,8 +143,9 @@ export function hop() {
     for (const [via, base] of i % 2 ? routes : routes.reverse()) {
       const { phase } = tagsNow('hop');
       const res = http.get(`${base}/_healthz`, { timeout: TIMEOUT, tags: { step: 'hop', phase: 'probe' } });
-      hopMs.add(res.timings.duration, { via, phase });
-      hopErrors.add(res.status === 200 && res.body === 'ok' ? 0 : 1, { via, phase });
+      const ok = res.status === 200 && res.body === 'ok';
+      if (ok) hopMs.add(res.timings.duration, { via, phase });
+      hopErrors.add(ok ? 0 : 1, { via, phase });
       sleep(0.1);
     }
   }
