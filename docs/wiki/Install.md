@@ -10,7 +10,7 @@ runs mimic on a shared cluster. Covers the chart of release 0.2.0-alpha.3. Value
 | Requirement | Why |
 |---|---|
 | Kubernetes **1.33 or later** | Native sidecars. The chart refuses older clusters (`kubeVersion`). |
-| Helm **3.8 or later** | The chart is an OCI artifact. |
+| Helm **3.8 or later** | The chart is an OCI artifact. An upgrade with `--reset-then-reuse-values` needs 3.14. |
 | A CNI that **enforces NetworkPolicy** | The chart isolates Valkey (ingress from the controller only) and restricts the controller's ports. Without enforcement the policies are inert. |
 | A default StorageClass (or `valkey.persistence.storageClass`) | Valkey keeps its AOF on a PVC. Or set `valkey.persistence.enabled=false` and accept losing the store on pod restart. |
 | `iptables-nft` on the nodes (kernel with `nf_tables`) | `mimic-init` uses the nft backend. |
@@ -97,7 +97,7 @@ Load tests are **off by default** (they add RBAC, a CRD and admission policies).
 
 ```bash
 helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version 0.2.0-alpha.3 -n mimic-system \
-  --reuse-values --set loadTest.enabled=true
+  --reset-then-reuse-values --set loadTest.enabled=true
 ```
 
 Do it before you deploy the apps you want to test: pods injected before the switch must be restarted. The

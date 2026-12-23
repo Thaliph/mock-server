@@ -14,7 +14,7 @@ release:
 
 ```bash
 helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version 0.2.0-alpha.3 -n mimic-system \
-  --reuse-values --set loadTest.enabled=true
+  --reset-then-reuse-values --set loadTest.enabled=true
 kubectl wait --for=condition=Established crd/mimicloadtests.mimic.platform.io --timeout=60s
 kubectl -n mimic-system rollout status deploy/mimic-controller
 ```

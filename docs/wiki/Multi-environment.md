@@ -29,7 +29,7 @@ Import is off by default. Production keeps it off: `values-production.yaml` sets
 In the dev cluster, enable it in the chart. Give the environment a name.
 
 ```bash
-helm upgrade mimic <chart> -n mimic-system --reuse-values \
+helm upgrade mimic <chart> -n mimic-system --reset-then-reuse-values \
   --set assets.import.enabled=true --set environment=dev
 ```
 

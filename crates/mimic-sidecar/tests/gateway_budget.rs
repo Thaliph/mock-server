@@ -13,7 +13,7 @@ mod mesh_api;
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use common::capture_logs;
 use common::gateway_rig::{
-    BIN, client_ports, closed, connect, free_port, local, server_connections, server_holds,
-    server_is_stalled, server_queues_by_peer, server_socket_queues, server_stalled,
+    BIN, client_ports, closed, connect, free_port, local, non_special_local_ip, server_connections,
+    server_holds, server_is_stalled, server_queues_by_peer, server_socket_queues, server_stalled,
 };
 use common::h2_frames::{self, DATA, END_HEADERS, END_STREAM, HEADERS};
 use http_body_util::{BodyExt, Full};
@@ -479,45 +479,6 @@ fn gw_19_the_cap_of_held_connections_fits_the_memory_budget() {
             "{held:?}: {per} B per held connection"
         );
     }
-}
-
-fn non_special_local_ip() -> Option<IpAddr> {
-    let addrs = nix::ifaddrs::getifaddrs().ok()?;
-    let mut v6 = None;
-    for ifa in addrs {
-        let Some(sa) = ifa.address else {
-            continue;
-        };
-        let ip = if let Some(s4) = sa.as_sockaddr_in() {
-            IpAddr::V4(s4.ip())
-        } else if let Some(s6) = sa.as_sockaddr_in6() {
-            IpAddr::V6(s6.ip())
-        } else {
-            continue;
-        };
-        let special = match ip {
-            IpAddr::V4(a) => {
-                a.is_unspecified()
-                    || a.is_loopback()
-                    || a.is_link_local()
-                    || a.is_broadcast()
-                    || a.is_multicast()
-            }
-            IpAddr::V6(a) => {
-                a.is_unspecified()
-                    || a.is_loopback()
-                    || a.is_unicast_link_local()
-                    || a.is_multicast()
-            }
-        };
-        if !special {
-            if ip.is_ipv4() {
-                return Some(ip);
-            }
-            v6.get_or_insert(ip);
-        }
-    }
-    v6
 }
 
 /// Literal HPACK header block of ~14.5 KiB (`4 * 14.5 KiB = 58 KiB <= 64 KiB`, `< 16 KiB` HPACK list size).

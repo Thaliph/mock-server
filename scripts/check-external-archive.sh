@@ -112,7 +112,8 @@ lists() {
 # Both units: the sandbox, and no other command than ExecStart= (a `+` prefix would escape it).
 for unit in "$dir/mimic-redirect.service" "$dir/mimic-sidecar.service"; do
   for setting in EnvironmentFile=/etc/mimic/mimic.env NoNewPrivileges=yes ProtectSystem=strict \
-    ProtectHome=yes PrivateTmp=yes RestrictNamespaces=yes RestrictSUIDSGID=yes LockPersonality=yes \
+    ProtectHome=yes PrivateTmp=yes PrivateDevices=yes ProtectKernelTunables=yes ProtectControlGroups=yes \
+    ProtectKernelModules=yes ProtectKernelLogs=yes RestrictNamespaces=yes RestrictSUIDSGID=yes LockPersonality=yes \
     SystemCallArchitectures=native "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK"; do
     want "$unit" "${setting%%=*}" "${setting#*=}"
   done
