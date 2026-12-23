@@ -71,6 +71,17 @@ ha_01() { # ha_01 <rendered file> <name>
 }
 ha_01 "$tmp/default.yaml" "the default render"
 
+# HA-15: the kubelet sends SIGTERM to a controller pod 5 s after it starts to stop it, so the pod still answers
+# the webhook while the Service removes its endpoint (a rolling update admits no pod without a sidecar).
+ha_15() { # ha_15 <rendered file> <name>
+  local sleep
+  sleep=$(yq -r 'select(.kind == "Deployment" and .metadata.name == "mimic-controller") | .spec.template.spec.containers[] | select(.name == "controller") | .lifecycle.preStop.sleep.seconds' "$1") \
+    || fail "ha_15: cannot read the controller of $2"
+  [[ $sleep == 5 ]] || fail "ha_15: the controller of $2 has no preStop sleep of 5 s (got: $sleep)"
+}
+ha_15 "$tmp/default.yaml" "the default render"
+echo "ha_15: the controller of the default render has a preStop sleep of 5 s"
+
 # HA-06 (C): the NetworkPolicy keeps the shape of the webhook port: open to any source by default, narrowed to
 # networkPolicy.webhookFrom when it is set, and no other rule opens port 8443.
 webhook_rule() { # webhook_rule <rendered file>: the ingress rules of the controller NetworkPolicy that open port 8443, as JSON lines
@@ -785,6 +796,7 @@ lint production -f "$overlay"
 helm template mimic "$chart" -n mimic-system --set valkey.existingSecret=golden -f "$overlay" > "$tmp/prod.yaml" \
   || fail "cht_02: the overlay does not render"
 ha_01 "$tmp/prod.yaml" "the production overlay"
+ha_15 "$tmp/prod.yaml" "the production overlay"
 echo "ha_01: the 3 webhooks of the production overlay have failurePolicy Ignore and timeoutSeconds 2"
 grep -q 'WITHOUT a sidecar' "$overlay" || fail "ha_01: the comment of networkPolicy.webhookFrom in the overlay does not say that the placeholder gives pods without a sidecar"
 # docs: the rendered objects as one JSON array; pods: the pod specs of the Deployments and StatefulSets.
