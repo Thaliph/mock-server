@@ -1,13 +1,17 @@
 //! MCK-14: non-HTTP traffic and passthrough in mock (spec §8), in process. The destination
 //! is a listener that counts the connections it accepts and records what it receives. Every
-//! wait has a deadline.
+//! wait has a deadline. VM-21: the workload lists that the egress pull of an external sidecar
+//! carries (spec §7.11, #887).
 
 mod common;
+#[path = "common/egress_api.rs"]
+mod egress_api;
 
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use common::mock_rig::{Dest, Options, Rig, TlsSetup, rig_with, users_set};
+use egress_api::{EgressApi, egress_api, start_puller};
 use mimic_sidecar::discovery::{Discovery, DiscoveryConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -466,4 +470,165 @@ async fn mck_14_a_head_that_stalls_after_the_silence_falls_back_to_the_mock() {
     assert!(rig.received.lock().unwrap().is_empty());
     assert_eq!(decision(&rig, "mocked"), 1);
     assert_eq!(decision(&rig, "passthrough"), 0);
+}
+
+const OK: Dest = Dest::Hold {
+    greeting: b"",
+    reply: b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\nok",
+};
+const PASSTHROUGH: &str = "mimic-mock-passthrough";
+const EXCLUDE: &str = "mimic-tls-exclude";
+const REDACT: &str = "mimic-discovery-redact";
+
+/// Pulls from a fake sidecar API that answers with `mode`, and with no list yet.
+async fn pulling(rig: &Rig, dir: &tempfile::TempDir, mode: &'static str) -> EgressApi {
+    let api = egress_api(vec![], (mode, None)).await;
+    let interval = Duration::from_millis(20);
+    start_puller(&api, dir.path(), rig.snapshot.clone(), interval);
+    api.answer_with(vec![]).await;
+    api
+}
+
+/// The status of a request for `target` on a new connection.
+async fn status(rig: &Rig, host: &str, target: &str) -> String {
+    let mut tcp = TcpStream::connect(rig.addr).await.unwrap();
+    let request = format!("GET {target} HTTP/1.1\r\nhost: {host}:8080\r\n\r\n");
+    tcp.write_all(request.as_bytes()).await.unwrap();
+    let answer = read_response(&mut tcp).await;
+    answer.split(' ').nth(1).unwrap().to_string()
+}
+
+fn logged(rig: &Rig, message: &str) -> Vec<serde_json::Value> {
+    let mut lines = rig.logs.json();
+    lines.retain(|l| l["message"] == message);
+    lines
+}
+
+/// A host of 253 bytes, the maximum.
+fn longest(i: usize) -> String {
+    let label = "a".repeat(63);
+    format!("{i:03}{}.{label}.{label}.{}", &label[3..], &label[2..])
+}
+
+#[tokio::test]
+async fn vm_21_a_passthrough_of_the_controller_applies_and_stops_without_a_restart() {
+    let options = Options {
+        dest: OK,
+        ..Options::default()
+    };
+    let rig = rig_with(users_set(5), 100, 1024, None, options).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = pulling(&rig, &dir, "mock").await;
+    // Never a real call before the list, nor after its end.
+    assert_eq!(status(&rig, "users.test", "/none").await, "599");
+    assert_eq!(rig.accepted.load(Ordering::SeqCst), 0);
+    api.answer_with(vec![(PASSTHROUGH, "users.test".into())])
+        .await;
+    assert_eq!(status(&rig, "users.test", "/none").await, "200");
+    assert_eq!(status(&rig, "other.test", "/none").await, "599");
+    api.answer_with(vec![(PASSTHROUGH, String::new())]).await;
+    assert_eq!(status(&rig, "users.test", "/none").await, "599");
+    assert_eq!(rig.accepted.load(Ordering::SeqCst), 1);
+    let entries: Vec<_> = logged(&rig, "workload list changed")
+        .iter()
+        .map(|l| (l["header"].clone(), l["entries"].clone()))
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            (PASSTHROUGH.into(), 1.into()),
+            (PASSTHROUGH.into(), 0.into())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn vm_21_the_variable_adds_up_and_a_bad_or_absent_header_keeps_the_list() {
+    let options = Options {
+        dest: OK,
+        passthrough: "variable.test",
+        ..Options::default()
+    };
+    let rig = rig_with(users_set(5), 100, 1024, None, options).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = pulling(&rig, &dir, "mock").await;
+    assert_eq!(status(&rig, "variable.test", "/none").await, "200");
+    for (headers, warnings) in [
+        (vec![(PASSTHROUGH, "users.test".to_string())], 0),
+        (vec![], 0),
+        (vec![(PASSTHROUGH, "not a host".to_string())], 1),
+    ] {
+        api.answer_with(headers).await;
+        assert_eq!(status(&rig, "variable.test", "/none").await, "200");
+        assert_eq!(status(&rig, "users.test", "/none").await, "200");
+        assert_eq!(logged(&rig, "workload list invalid").len(), warnings);
+    }
+    api.answer_with(vec![(PASSTHROUGH, String::new())]).await;
+    assert_eq!(status(&rig, "variable.test", "/none").await, "200");
+    assert_eq!(status(&rig, "users.test", "/none").await, "599");
+}
+
+#[tokio::test]
+async fn vm_21_a_tls_exclusion_of_the_controller_adds_to_the_variable() {
+    let options = Options {
+        tls: Some(TlsSetup {
+            exclude: "variable.test",
+            ca: None,
+        }),
+        mode: Some(mimic_core::Mode::Discovery),
+        dest: Dest::Hold {
+            greeting: b"",
+            reply: b"",
+        },
+        ..Options::default()
+    };
+    let rig = rig_with(users_set(5), 100, 1024, None, options).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = pulling(&rig, &dir, "discovery").await;
+    let decided = |decision: &str| {
+        rig.counter(&format!(
+            "mimic_tls_connections_total{{interception=\"{decision}\"}}"
+        ))
+    };
+    let connect = async |host: &str| {
+        let mut tcp = TcpStream::connect(rig.addr).await.unwrap();
+        tcp.write_all(&hello(host)).await.unwrap();
+        tcp
+    };
+    let _before = connect("users.test").await;
+    eventually("not excluded", || decided("no_ca") == 1).await;
+    api.answer_with(vec![(EXCLUDE, "users.test".into())]).await;
+    let _list = connect("users.test").await;
+    eventually("excluded by the list", || decided("excluded") == 1).await;
+    let _variable = connect("variable.test").await;
+    eventually("excluded by the variable", || decided("excluded") == 2).await;
+}
+
+#[tokio::test]
+async fn vm_21_three_lists_of_the_maximum_size_arrive_complete() {
+    let options = Options {
+        dest: OK,
+        ..Options::default()
+    };
+    let rig = rig_with(users_set(5), 100, 1024, None, options).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = pulling(&rig, &dir, "mock").await;
+    let hosts: Vec<_> = (0..256).map(longest).collect();
+    let names: Vec<_> = (0..64)
+        .map(|i| format!("{i:02}{}", "n".repeat(62)))
+        .collect();
+    let lists = vec![
+        (PASSTHROUGH, hosts.join(",")),
+        (EXCLUDE, hosts.join(",")),
+        (REDACT, names.join(",")),
+    ];
+    // The bound of spec §7.7.
+    assert_eq!(lists.iter().map(|(_, v)| v.len()).sum::<usize>(), 134_205);
+    api.answer_with(lists).await;
+    assert_eq!(status(&rig, &longest(255), "/none").await, "200");
+    let entries: Vec<_> = logged(&rig, "workload list changed")
+        .iter()
+        .map(|l| l["entries"].as_u64().unwrap())
+        .collect();
+    assert_eq!(entries, [256, 256, 64]);
 }

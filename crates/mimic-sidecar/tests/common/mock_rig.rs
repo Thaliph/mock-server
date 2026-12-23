@@ -300,6 +300,7 @@ pub async fn rig_with(
         mode: start.unwrap_or(Mode::Mock),
         factor,
         tcp: tcp.unwrap_or_default(),
+        passthrough: Exclusions::parse(passthrough).unwrap(),
         state_file: state_file.unwrap_or_default(),
         ..ModeConfig::default()
     };

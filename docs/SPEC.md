@@ -2992,6 +2992,23 @@ held, measured and summarised, never used to answer a request.
     match policy of §7. The answer carries it in each mode, `none` and `discovery` included. Thus
     the sidecar holds the policy before a view (§7.9) switches it to mock. The policy is not
     part of the `ETag` nor of the cached projection. No other answer carries the header.
+  - (#887) every `200` and `304` of the VM listener (§7.11) and of the local listener (§7.12) also
+    carries the *workload lists*. These are the three lists that the webhook gives to a pod in
+    variables:
+
+    | Header | Value: the sorted union over the `MimicWorkload`s of the deployment | Most entries |
+    |---|---|---|
+    | `Mimic-Mock-Passthrough` | `spec.mock.passthrough` | 256 |
+    | `Mimic-Tls-Exclude` | `spec.tls.exclude` | 256 |
+    | `Mimic-Discovery-Redact` | `spec.discovery.redact`, in lower case | 64 |
+
+    The entries are separated by `,`. An empty list is an empty value. An entry has at most 253
+    bytes (64 for a name of `spec.discovery.redact`). Thus the three values together have at most
+    134 205 bytes. If a union has more entries than the table permits, the controller refuses
+    this list. It does not cut the list. The answer does not carry the header of the list, and
+    the pull does not fail. The controller writes one WARN `workload list refused` (`namespace`,
+    `deployment`, `header`, `entries`, `max`) per streak. The lists are not part of the `ETag`
+    nor of the cached projection. The in-cluster listener never sends them.
   - (#608) the request can carry `Mimic-Relayed` (sidecar, below). The controller checks it:
     at most 512 bytes, at most 8 destinations `<ip>:<port>` separated by `,`, then an
     optional last token `more`. An IPv6 destination is written `[<ip>]:<port>`. The port is
@@ -5390,6 +5407,25 @@ Terms of this section:
   intercepts no TLS until the controller answers.
 - The mode, the egress pull, the push and the mock follow §3, §6, §7.7 and §8. The state of
   §8 "Mode state" is in `MIMIC_TRUST_DIR/state`. On a VM this directory survives a reboot.
+- **Workload lists** (#887). No webhook gives `spec.mock.passthrough`, `spec.tls.exclude` and
+  `spec.discovery.redact` to an external sidecar. It gets them from the egress pull (§7.7):
+  - *Precedence.* The sidecar adds each list to the entries of its variable
+    (`MIMIC_MOCK_PASSTHROUGH`, `MIMIC_TLS_EXCLUDE`, `MIMIC_DISCOVERY_REDACT_NAMES`). An entry of
+    the list or of the variable applies. The controller cannot remove an entry of a variable.
+  - *Time.* The sidecar applies the lists of a `200` or `304` before the mode of the same answer.
+    They apply to the next connections, requests and records, with no restart. The sidecar
+    writes INFO `workload list changed` (`header`, `entries`).
+  - *Absent or invalid.* If a header is absent, the sidecar keeps the list that it holds. If a
+    value is not valid, the sidecar keeps the list that it holds, and writes one WARN `workload
+    list invalid` (`header`) per streak.
+  - *Restart.* The sidecar does not save the lists. After a restart, only its variables apply
+    until the first answer of a pull. During this time, a passthrough destination has the
+    same treatment as each other destination in `mock` (§8): the sidecar never opens it by
+    mistake. An excluded name is intercepted in `discovery`.
+  - *Redaction.* A report that the sidecar records during this time can hold a value under a name
+    of `spec.discovery.redact`, in the memory of the sidecar and in its push. The controller
+    redacts each push again with the names of the `MimicWorkload`s before it stores it (§7.3).
+    Thus no such value is stored.
 - **Root.** The external sidecar gets its root before it is ready:
   1. If `MIMIC_TRUST_DIR/state/root.pem` holds a certificate, the sidecar uses it.
   2. Else the sidecar asks for an intermediate for at most 10 s. It writes the `root` of the
@@ -5781,6 +5817,9 @@ The controller and the sidecars mount `shared`.
 - **Status.** The status pass runs as in §7.4. It acts as if each workload has `spec.vm` and no
   Deployment (§7.11). It keeps the status in memory. `GET /v1/resources` (§7.5) and the
   Workloads tab show each item of the file with its status.
+- **Workload lists** (#887). `spec.mock.passthrough`, `spec.tls.exclude` and
+  `spec.discovery.redact` of an item go to the sidecar with the egress pull, as in §7.11. The
+  sidecar follows a change of the file with no restart.
 
 **UI.**
 
@@ -5963,7 +6002,8 @@ random numbers it hands to the draw.
     of an incomplete prefix) to read the authority; the authority of an `h2c` connection is
     not read: only the destination IP entries match it. It is how internal
     services the load test needs (an auth service, a TLS datastore excluded from interception)
-    stay real. Applied at pod creation, like `spec.tls.exclude`. (#549) "As in discovery"
+    stay real. Applied at pod creation, like `spec.tls.exclude`; an external sidecar applies
+    both without a restart (§7.11, #887). (#549) "As in discovery"
     includes the mesh. If the destination is in a fresh view with `"mesh": true`, the mesh
     routes the connection as §7.9 "Passthrough connections in `mock`" says. Else the sidecar
     connects to the original destination. `mimic_mock_connections_total{decision="passthrough"}`
@@ -6789,7 +6829,7 @@ Set by the webhook; the defaults are the values it sets.
 | `MIMIC_MAX_CONNECTIONS` | `16384` | Connections served at once in each direction, inbound and outbound separately (§4.1), 1–1000000. (M6) In the gateway role the cap counts all listeners together; the controller sets it from `gateway.maxConnections` (§7.10). |
 | `MIMIC_METRICS_MAX_AUTHORITIES` | `50` | Distinct `authority` label values kept per direction and metric (§9), 1–10000. Not set by the webhook in F2. |
 | `MIMIC_TLS_CA` | empty | Deployment root certificate (PEM). Empty: no interception, every outbound TLS connection is passed through (`no_ca`), with one INFO line at start. |
-| `MIMIC_TLS_EXCLUDE` | empty | Comma-separated exclusions (§5); an invalid entry or more than 256 exits with code 2. |
+| `MIMIC_TLS_EXCLUDE` | empty | Comma-separated exclusions (§5); an invalid entry or more than 256 exits with code 2. In the role `external`, the sidecar adds the list of the egress pull (§7.11, #887). |
 | `MIMIC_CONTROLLER_URL` | required when `MIMIC_TLS_CA` is set | Sidecar API base URL (`https://…`). Without it, discovery reports are not shipped (§7.2). |
 | `MIMIC_CONTROLLER_CA` | required when `MIMIC_TLS_CA` is set | CA (PEM) the sidecar API certificate is verified against. |
 | `MIMIC_CONTROLLER_CA_FILE` | absent | (#585) Role `external` only: the path of a PEM file that holds the CA of the controller, read once at start (§7.12). In the role `external`, exactly one of `MIMIC_CONTROLLER_CA` and this variable must be set, else exit 2. A file that is absent or holds no PEM certificate exits 2. The webhook never sets it. |
@@ -6804,13 +6844,13 @@ Set by the webhook; the defaults are the values it sets.
 | `MIMIC_DISCOVERY_CAPTURE_BUDGET` | `8Mi` | Bytes of bodies captured in flight and queued (same syntax; 1Mi–1Gi). Not set by the webhook. |
 | `MIMIC_DISCOVERY_QUEUE` | `1024` | Exchange records waiting for the recorder (1–65536). Not set by the webhook. |
 | `MIMIC_DISCOVERY_PUSH_INTERVAL` | `30s` | Period of the discovery push (§6, §7.2), 1s–1h. Not set by the webhook. |
-| `MIMIC_DISCOVERY_REDACT_NAMES` | empty | Extra names redacted by name (§6), comma-separated, at most 64, each 1–64 characters of `a-z0-9-_` (compared like the built-in names); the webhook sets the sorted, deduplicated union, lower-cased, of `spec.discovery.redact` of every `MimicWorkload` naming the deployment. |
+| `MIMIC_DISCOVERY_REDACT_NAMES` | empty | Extra names redacted by name (§6), comma-separated, at most 64, each 1–64 characters of `a-z0-9-_` (compared like the built-in names); the webhook sets the sorted, deduplicated union, lower-cased, of `spec.discovery.redact` of every `MimicWorkload` naming the deployment. In the role `external`, the sidecar adds the list of the egress pull (§7.11, #887). |
 | `MIMIC_EGRESS_PULL_INTERVAL` | `60s` | (F9) Period of the egress pull (§7.7), 1s–1h. Not set by the webhook. |
 | `MIMIC_EGRESS_MAX_BYTES` | `4Mi` | (F9) Largest egress set read from the controller (§7.7; `<n>`, `<n>Ki`, `<n>Mi`, `<n>Gi`; 64Ki–1Gi). Not set by the webhook. Sized so that the pull peak and the discovery worst case fit the 128 Mi sidecar limit (PUL-18): raising it needs a larger `MIMIC_INJECT_SIDECAR_RESOURCES` memory limit. The webhook sets the `32Mi` `sizeLimit` of the `mimic-trust` volume. A cap of `16Mi` or more can fill it, and the kubelet then evicts the pod (§11.1, #612). |
 | `MIMIC_MODE` | `discovery` | (F10) Mode until the first pull answer (§3, §8): `none` (M0), `discovery` or `mock`. The webhook always sets it to the effective mode at admission (§7), `none` for a deployment without a `MimicWorkload`; the sidecar's own default when it is unset stays `discovery`. |
 | `MIMIC_MOCK_LATENCY_FACTOR` | `1` | (F10) Latency factor until the first pull answer (§8), a decimal 0–100 with at most 2 fractional digits. Set by the webhook when the effective factor is not 1. |
 | `MIMIC_MOCK_MAX_PENDING` | `1024` | (F10) Mocked requests pending at once (§8 "Bounds"), 1–65536; more are answered `599` (`overload`). Not set by the webhook. Sized with the 128 Mi sidecar limit (MCK-18): raising it needs a larger `MIMIC_INJECT_SIDECAR_RESOURCES` memory limit. |
-| `MIMIC_MOCK_PASSTHROUGH` | empty | (F10) Destinations handled as in discovery while in mock (§8), comma-separated, the `MIMIC_TLS_EXCLUDE` grammar; an invalid entry or more than 256 exits with code 2. The webhook sets the union of `spec.mock.passthrough` (§7), absent when empty. |
+| `MIMIC_MOCK_PASSTHROUGH` | empty | (F10) Destinations handled as in discovery while in mock (§8), comma-separated, the `MIMIC_TLS_EXCLUDE` grammar; an invalid entry or more than 256 exits with code 2. The webhook sets the union of `spec.mock.passthrough` (§7), absent when empty. In the role `external`, the sidecar adds the list of the egress pull (§7.11, #887). |
 | `MIMIC_MOCK_TCP` | `relay` | (#608) TCP policy until the first pull answer in mock (§8 "Opaque TCP in mock"): `relay` or `refuse`. Another value exits with code 2. The webhook sets it to `refuse` when the effective policy is `refuse` (§7), and leaves it absent for `relay`. |
 | `MIMIC_MESH` | `off` | (M1) `on` or `off` (anything else exits 2). `off`: no mesh view is pulled, nothing is classified (§7.9), no `x-mimic-*` field is removed and no admission contract applies (§4.1). The webhook always sets it from the controller's own `MIMIC_MESH` (default `on`, §10.2); the sidecar's own default when it is unset stays `off`, as before M1 (a pod injected before M1 pulls nothing). |
 | `MIMIC_MESH_STALE_AFTER` | `60s` | (M1) Age of the view after which it is stale (§7.9), 1s–1h. Set by the webhook. |
@@ -7531,7 +7571,8 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   `MIMIC_DISCOVERY_MAX_LITERALS` literal routes at one level, e.g. static files at the root).
 - Emptying the seed Secret rotates every root: running sidecars then fail the chain check
   and pass everything through (`no_ca`) until their pod is recreated. The trust wiring and
-  `spec.tls.exclude` apply at pod creation.
+  `spec.tls.exclude` apply at pod creation. An external sidecar follows `spec.tls.exclude`
+  (§7.11, #887).
 
 - (F10) **Mock is HTTP only and does not answer DNS.** The app still resolves the names it
   calls (UDP DNS is not captured, §4): in an environment that cannot resolve a provider's name
@@ -10693,6 +10734,7 @@ Test names start with the criterion ID (`vm_01_…`).
 | VM-16 | **U** (`mimic_core::mock::mode_applied`, time passed in). With the flag for `spec.vm`: <ul><li>`instances` 0, `otherInstances` 0, `readyReplicas` 0 give `False` `NoInstancePulls`, in each mode.</li><li>`otherInstances` 1 gives `False` `InstancesNotFollowing`.</li><li>`instances` 1 and no pod gives `True` `PodsFollowing`.</li><li>`readyReplicas` 2, `pods` 0, `status.discovery.pods` 0 and `instances` 2 give `False` `PodsWithoutSidecar`: instances do not hide pods without a sidecar.</li><li>`pods` 2, `readyReplicas` 2 and `instances` 0 give `False` `NoInstancePulls`.</li><li>`readyReplicas` 2, `pods` 0, `status.discovery.pods` 1 (from an instance) and `instances` 1 give `False` `PodsWithoutSidecar`, not `NoPulls`: row 2 does not apply.</li><li>Each `message` is the text of its row.</li></ul> Without the flag, each case of MWC-02 gives the same result as before #586, whatever `instances` and `otherInstances` are. |
 | VM-17 | **I** (controller status pass, test Valkey, a fake status sink, a fake reader of `deployments/status`). The workload `shop/pay` has a `MimicWorkload` with `spec.vm`, 2 ready replicas, 2 pods that pull the effective mode, and the instance `vm-1` that pulls it through the VM listener. <ul><li>The pass applies `status.mode` with `pods` 2, `otherPods` 0, `instances` 1, `otherInstances` 0 and `readyReplicas` 2, and `ModeApplied` `True`.</li><li>With 3 ready replicas, `ModeApplied` is `False` `PodsWithoutSidecar`, and `mimic_status_pods_without_sidecar` is 1.</li><li>When `vm-1` last pulled another mode, `otherInstances` is 1 and `ModeApplied` is `False` `InstancesNotFollowing`.</li><li>A `MimicWorkload` without `spec.vm` gets no `instances` and no `otherInstances` field. The tests of MWC-04 and HA-10 pass unchanged.</li></ul> |
 | VM-18 | **E** (kind, `scripts/e2e.sh` section `vm_18`, in the pull request of step 3, its own namespace cleaned by a trap). The test creates the service account `vm-app`, the Secret `vm-1-token`, and a pod `p` of that service account. It makes three tokens with `kubectl create token vm-app --audience mimic.platform.io`: one with `--bound-object-kind Secret --bound-object-name vm-1-token`, one with `--bound-object-kind Pod --bound-object-name p`, and one with no bound object. It decodes the payload (the second part of the JWT, base64url) of each token, and reads it with `jq`. <ul><li>For the Secret-bound token, `."kubernetes.io".secret.name` is `vm-1-token`. The payload has no top-level key `kubernetes.io.secret.name`. This is the shape of the fake payload of VM-04.</li><li>For the pod-bound token and the unbound token, `."kubernetes.io".secret` is absent. So the rule of §7.11 step 4 gives `403` to both.</li><li>No token, and no payload, is in the output of the test.</li></ul> |
+| VM-21 | **I** (#887; the VM listener with real Valkey; the sidecar in process, with a fake sidecar API over TLS). <ul><li>A `MimicWorkload` has `spec.mock.passthrough`, `spec.tls.exclude` and `spec.discovery.redact`. A pull on the VM listener carries the three headers of §7.7. A pull on the in-cluster listener carries none of them.</li><li>With a union of 257 entries of `spec.mock.passthrough`, the pull answers `200` without `Mimic-Mock-Passthrough` and with the two other headers. Two pulls write one WARN `workload list refused`. When the union has 256 entries again, the header is back.</li><li>The sidecar starts in `mock` with no variable. A request for `users.test` gets `599`, and its destination accepts no connection. After an answer with `Mimic-Mock-Passthrough: users.test`, the next request reaches the destination. After an answer with an empty value, the next one gets `599`.</li><li>After an answer with `Mimic-Tls-Exclude: users.test`, a TLS connection to `users.test` in `discovery` is passed through with `interception: excluded`.</li><li>After an answer with `Mimic-Discovery-Redact: badge`, the report of the sidecar does not hold the value of the next query field `badge`.</li><li>An entry of the variable applies with each value of the header.</li><li>An absent header and an invalid value change nothing. The invalid value gives one WARN `workload list invalid` for two answers.</li><li>Three lists of the maximum size arrive complete in one answer.</li></ul> |
 
 ### 12.51 M6 — Gateway HTTPS listeners (#458)
 
@@ -10891,6 +10933,7 @@ recommended option, by the delegation of the maintainer. The maintainer can chan
 | DCP-18 | **E** (secrets). <ul><li>`docker compose exec front cat /var/run/mimic/shared/token` fails: `front` does not mount the volume `mimic-shared`.</li><li>`docker inspect` of each service shows no local token in its environment.</li><li>The logs of each service hold no local token, and no secret canary that `front` sends to `provider` in a redacted header.</li><li>`/var/lib/mimic/state` is not mounted in a sidecar.</li></ul> |
 | DCP-19 | **C** (`ci.yml`, `scripts/ci_plan.py`). <ul><li>The job `e2e-compose` waits for `image`, loads its images and runs `scripts/e2e-compose.sh` on a GitHub-hosted runner. It is a matrix of `E2E_RUNTIME` `docker` and `podman`, with `fail-fast: true`. The `podman` leg uses rootless Podman 6 or later and its user API socket. If the Podman of the runner image is older, the job installs a pinned version.</li><li>The new category `compose` holds `examples/docker-compose/`, `scripts/e2e-compose.sh` and `scripts/e2e/compose/`. `e2e-compose` runs on `image`, `compose` or `e2e`.</li><li>`ci-ok` checks `e2e-compose`, as for the other jobs of FND-10. `scripts/test_ci_plan.py` tests the gate.</li><li>`scripts/check-pins.sh` checks that `examples/docker-compose/` pins `mimic-valkey` by the digest of the chart, and each image that is not of mimic by digest. `scripts/check-release.sh` checks that the default tags of `MIMIC_IMAGE` and `MIMIC_INIT_IMAGE` are the version of the workspace. The job sets these two variables to the images of the job `image`.</li><li>The suite prints `docker compose version` and the version of the runtime first. The job writes them in its summary.</li><li>The job fails if `scripts/e2e-compose.sh`, `scripts/e2e/compose/` or `examples/docker-compose/` has `privileged`, a host namespace (`pid`, `network`, `ipc` or `userns` `host`), a device, or a mount of `/dev`, `/run`, `/sys` or `/proc` of the host or of the socket of a runtime.</li></ul> |
 | DCP-20 | **D** (review). `docs/wiki/Docker-Compose.md` gives, in this order: the requirements (Docker Engine or Podman on Linux, and the versions of the runtimes and of Docker Compose that CI tested); the pin of the mimic images by digest and the check of their signature; the setup of Docker Compose on the API socket of rootless Podman; the limits of Podman (rootless only, version 6 or later, no `podman-compose`); the `:z` option of a bind mount on a host with SELinux; the warnings of the §11.1 items of #585, before the first command; the changes to the developer's compose file, with each move of `ports`, `expose`, networks, `dns`, `extra_hosts`, `hostname`, `links` and `mac_address` to the holder; the restart behaviour of F-14 and F-15, with the recovery `docker compose restart`; the workloads file; the mode change; the import of a mock asset of a cluster; a private upstream CA; the escape (start without the override file); and the limits of §7.12 "Out of scope". `CHANGELOG.md` names the feature. |
+| DCP-21 | **I** (#887; the local listener with real Valkey). <ul><li>For an item without the three keys, a pull carries the three headers of §7.7, each with an empty value. After the item gets the keys, the next pull carries them.</li><li>A sidecar without the names pushes a report whose request header `x-badge` holds a value, and the item has `spec.discovery.redact: [X-Badge]`. The stored report holds the exchange and does not hold the value.</li></ul> |
 
 ## 13. Test strategy
 

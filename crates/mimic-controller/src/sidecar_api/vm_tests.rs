@@ -338,6 +338,10 @@ pub(super) const LISTS: [(&str, &str); 3] = [
 ];
 
 pub(super) fn push_body() -> Vec<u8> {
+    push_body_with(&[])
+}
+
+pub(super) fn push_body_with(req_headers: &[(&str, &str)]) -> Vec<u8> {
     let limits = Limits {
         max_literals: 32,
         max_endpoints: 256,
@@ -358,7 +362,10 @@ pub(super) fn push_body() -> Vec<u8> {
             host: Some("pay"),
             grpc: false,
             grpc_schema: None,
-            observation: Observation::default(),
+            observation: Observation {
+                req_headers,
+                ..Observation::default()
+            },
         },
     );
     serde_json::to_vec(&json!({
@@ -627,7 +634,7 @@ async fn vm_05_short_intermediate_root_and_in_cluster_isolation() {
 }
 
 #[tokio::test]
-async fn vm_19_a_pull_carries_the_keys_that_the_webhook_gives_to_a_pod() {
+async fn vm_21_a_pull_carries_the_keys_that_the_webhook_gives_to_a_pod() {
     let h = harness(true);
     set_lists(&h.workloads, &h.ns, "pay-w", "pay");
     let cred = vm_cred(&h.ns, "vm-pay", "vm-1");
@@ -637,4 +644,51 @@ async fn vm_19_a_pull_carries_the_keys_that_the_webhook_gives_to_a_pod() {
         let pod = pulled(&h.cluster_router, "pay", &h.pod_cred, name).await;
         assert!(pod.is_empty(), "{name} on the in-cluster listener");
     }
+}
+
+#[tokio::test]
+async fn vm_21_a_list_with_too_many_entries_is_refused_and_not_cut() {
+    drop(crate::webhook::tests::capture_logs());
+    let sink = LogSink::default();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(sink.clone())
+        .with_max_level(tracing::Level::INFO)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let h = harness(true);
+    let cred = vm_cred(&h.ns, "vm-pay", "vm-1");
+    let hosts: Vec<String> = (0..256).map(|i| format!("h{i:03}.test")).collect();
+    set_lists(&h.workloads, &h.ns, "pay-w", "pay");
+    let set = |name: &str, passthrough: &[String]| {
+        let mock = crate::workloads::MockSettings {
+            mock: true,
+            passthrough: passthrough.to_vec(),
+            ..Default::default()
+        };
+        h.workloads.set_mock(&h.ns, name, mock);
+    };
+    set("pay-w", &hosts);
+    h.workloads
+        .apply(&h.ns, "pay-x", "pay", Vec::new(), Vec::new());
+    set("pay-x", &["one.more.test".to_string()]);
+    let refused = || sink.text().matches("workload list refused").count();
+    for _ in 0..2 {
+        let lists = pulled(&h.vm_router, "pay", &cred, LISTS[0].0).await;
+        assert!(lists.is_empty(), "{} entries", lists.len());
+    }
+    for (name, value) in &LISTS[1..] {
+        assert_eq!(pulled(&h.vm_router, "pay", &cred, name).await, [*value]);
+    }
+    let log = sink.text();
+    assert_eq!(refused(), 1);
+    assert!(log.contains(r#""header":"mimic-mock-passthrough","entries":257,"max":256"#));
+
+    // At the limit the list is complete, and a new excess is a new streak.
+    set("pay-x", &[]);
+    let full = pulled(&h.vm_router, "pay", &cred, LISTS[0].0).await;
+    assert_eq!(full, [hosts.join(",")]);
+    set("pay-x", &["one.more.test".to_string()]);
+    pulled(&h.vm_router, "pay", &cred, LISTS[0].0).await;
+    assert_eq!(refused(), 2);
 }
