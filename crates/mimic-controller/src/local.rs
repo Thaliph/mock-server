@@ -1,36 +1,46 @@
 //! Local mode (spec §7.12, #585): the controller of a Docker Compose project. A file replaces the
 //! `MimicWorkload` objects of the cluster, and a directory replaces its Secrets.
 
+mod project;
 mod state;
 
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
-use kube::api::{DynamicObject, ObjectMeta};
 use mimic_core::local::{Refusal, WorkloadsFile};
 use mimic_runtime::config::{ConfigError, Env};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::certs::{self, Decision};
-use crate::resources::{Resource, ResourceCache};
+use crate::resources::ResourceCache;
 use crate::sidecar_api::LocalToken;
+use crate::store::sha256_hex;
 use crate::tls::CertSlot;
 use crate::tls_ca::SeedSlot;
 use crate::workloads::{self, WorkloadCache};
+
+pub use project::Project;
 
 /// The namespace of each workload of local mode.
 pub const NAMESPACE: &str = "local";
 /// Most bytes of the workloads file.
 const MAX_FILE: usize = 1 << 20;
+/// Between two reads of the workloads file.
+const RELOAD: Duration = Duration::from_secs(2);
 
 pub struct LocalConfig {
     /// `MIMIC_LOCAL_DIR`.
     dir: PathBuf,
     /// `MIMIC_LOCAL_SERVER_NAME`: the SAN of the serving certificate.
     server_name: String,
-    /// The name and the `spec` of each item of `MIMIC_WORKLOADS_FILE` at start.
+    /// `MIMIC_WORKLOADS_FILE`.
+    path: PathBuf,
+    /// The SHA-256 of the file at start.
+    digest: String,
+    /// The name and the `spec` of each item of the file at start.
     workloads: Vec<(String, Value)>,
 }
 
@@ -81,9 +91,12 @@ impl LocalConfig {
             ));
         }
         let var = "MIMIC_WORKLOADS_FILE";
-        let path = env.optional(var).unwrap_or("/etc/mimic/workloads.json");
-        let workloads = read(Path::new(path))
-            .and_then(|bytes| parse(&bytes))
+        let path: PathBuf = env
+            .optional(var)
+            .unwrap_or("/etc/mimic/workloads.json")
+            .into();
+        let (digest, workloads) = read(&path)
+            .and_then(|bytes| Ok((sha256_hex(&bytes), parse(&bytes)?)))
             .map_err(|refused| ConfigError::Rejected {
                 var: var.into(),
                 reason: refused.to_string(),
@@ -94,19 +107,21 @@ impl LocalConfig {
                 .unwrap_or("/var/lib/mimic")
                 .into(),
             server_name: server_name.to_string(),
+            path,
+            digest,
             workloads,
         }))
     }
 
-    /// Loads the local state and the workloads, so that the controller is ready. Gives the
-    /// token of the sidecars.
+    /// Loads the local state and the workloads, so that the controller is ready, then follows the
+    /// workloads file. Gives the token of the sidecars.
     pub fn load(
         self,
         cert: &CertSlot,
         seed: &SeedSlot,
-        cache: &WorkloadCache,
-        resources: &ResourceCache,
-    ) -> io::Result<LocalToken> {
+        cache: Arc<WorkloadCache>,
+        resources: Arc<ResourceCache>,
+    ) -> io::Result<(LocalToken, Arc<Project>)> {
         let now = SystemTime::now();
         let state = state::load(&self.dir, now)?;
         certs::issue(
@@ -122,8 +137,14 @@ impl LocalConfig {
         })
         .map_err(io::Error::other)?;
         seed.set(state.seed);
-        publish(self.workloads, cache, resources);
-        Ok(state.token)
+        let project = Arc::new(Project::new(cache, resources));
+        project.set(self.workloads);
+        let followed = project.clone();
+        // A thread: a read can block, on a network volume for example.
+        std::thread::Builder::new()
+            .name("workloads-file".to_string())
+            .spawn(move || follow(&self.path, self.digest, &followed))?;
+        Ok((state.token, project))
     }
 }
 
@@ -223,29 +244,30 @@ fn parse(bytes: &[u8]) -> Result<Vec<(String, Value)>, Refused> {
         .collect())
 }
 
-/// Puts the items (name and `spec`) in the caches that the watches fill in a cluster, through the same readers.
-fn publish(items: Vec<(String, Value)>, cache: &WorkloadCache, resources: &ResourceCache) {
-    let objects: Vec<DynamicObject> = items
-        .into_iter()
-        .map(|(name, spec)| DynamicObject {
-            types: None,
-            metadata: ObjectMeta {
-                name: Some(name),
-                namespace: Some(NAMESPACE.to_string()),
-                generation: Some(1),
-                ..ObjectMeta::default()
-            },
-            data: json!({"spec": spec}),
-        })
-        .collect();
-    cache.replace(objects.iter().filter_map(workloads::entry));
-    for object in &objects {
-        let name = object.metadata.name.as_deref().unwrap_or_default();
-        cache.set_held(NAMESPACE, name, 1, None, None);
-        cache.set_mock(NAMESPACE, name, workloads::mock_of(object));
+/// Puts each new valid content of the file at `path` in `project` (spec §7.12 "Reload"). `digest`
+/// is that of the content that `project` holds.
+fn follow(path: &Path, digest: String, project: &Project) -> ! {
+    // `None`: the file cannot be read.
+    let mut last = Some(digest);
+    loop {
+        std::thread::sleep(RELOAD);
+        let content = read(path);
+        let digest = content.as_ref().ok().map(|bytes| sha256_hex(bytes));
+        if digest == last {
+            continue;
+        }
+        match content.and_then(|bytes| parse(&bytes)) {
+            Ok(items) => {
+                let count = items.len();
+                project.set(items);
+                tracing::info!(items = count, sha256 = digest, "workloads file loaded");
+            }
+            Err(Refused {
+                reason,
+                item,
+                field,
+            }) => tracing::warn!(reason, item, field, "workloads file refused"),
+        }
+        last = digest;
     }
-    let shown = objects
-        .iter()
-        .filter_map(|object| Resource::from_object("MimicWorkload", object));
-    resources.replace("MimicWorkload", shown.collect());
 }

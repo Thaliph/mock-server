@@ -212,7 +212,7 @@ async fn run(config: Config) -> std::io::Result<()> {
     }
     let metrics = Arc::new(metrics);
     let webhook = config.webhook;
-    // Local mode (spec §7.12): no Kubernetes client, webhook, watch or status write.
+    // Local mode (spec §7.12): no Kubernetes client, webhook or watch.
     let in_cluster = config.local.is_none();
     if in_cluster {
         tracing::info!(
@@ -259,13 +259,13 @@ async fn run(config: Config) -> std::io::Result<()> {
     let load_parts = load
         .as_ref()
         .map(|load| (load.runs.clone(), load.slices.clone()));
-    let local_token = match config.local {
+    let (local_token, project) = match config.local {
         Some(local) => {
-            let token = local.load(&cert, &seed, &cache, &resources)?;
+            let (token, project) = local.load(&cert, &seed, cache.clone(), resources.clone())?;
             seed_metrics.set_loaded();
-            Some(token)
+            (Some(token), Some(project))
         }
-        None => None,
+        None => (None, None),
     };
     let cluster = {
         let (cache, cert, seed) = (cache.clone(), cert.clone(), seed.clone());
@@ -346,18 +346,27 @@ async fn run(config: Config) -> std::io::Result<()> {
         config.asset_import,
     )))
     .layer(axum::Extension(config.ui_peers));
-    let status = status::Reconciler::new(
-        store.clone(),
-        cache.clone(),
-        Arc::new(status::KubeSink::new(kube_client.clone())),
-        Arc::new(status::KubeReader::new(kube_client.clone())),
-        status_metrics,
-        config.push.pod_window,
-    )
-    .run(config.push.status_interval);
-    if in_cluster {
-        tokio::spawn(status);
-    }
+    let (sink, reader): (
+        Arc<dyn status::StatusSink>,
+        Arc<dyn status::DeploymentReader>,
+    ) = match project {
+        Some(project) => (project.clone(), project),
+        None => (
+            Arc::new(status::KubeSink::new(kube_client.clone())),
+            Arc::new(status::KubeReader::new(kube_client.clone())),
+        ),
+    };
+    tokio::spawn(
+        status::Reconciler::new(
+            store.clone(),
+            cache.clone(),
+            sink,
+            reader,
+            status_metrics,
+            config.push.pod_window,
+        )
+        .run(config.push.status_interval),
+    );
     valkey::spawn_health(config.valkey, valkey_metrics);
     let readiness = Readiness::new({
         let (cache, cert, seed) = (cache.clone(), cert.clone(), seed.clone());

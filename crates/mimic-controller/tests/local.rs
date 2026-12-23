@@ -172,16 +172,14 @@ fn addr_of(controller: &mut Process, message: &str) -> SocketAddr {
 fn dcp_05_local_mode_starts_with_no_cluster_and_serves_the_workloads_file() {
     let project = Project::new();
     let valkey = std::env::var("MIMIC_TEST_VALKEY_URL").expect("MIMIC_TEST_VALKEY_URL is set");
-    let api = free_addr().to_string();
-    let mut controller = project.spawn(&[
-        ("MIMIC_VALKEY_URL", &valkey),
-        ("MIMIC_SIDECAR_API_ADDR", &api),
-    ]);
+    let mut controller = project.spawn(&[("MIMIC_VALKEY_URL", &valkey)]);
     wait_status(controller.admin_addr(), "/readyz", 200, WAIT);
 
-    for (listener, addr) in [("webhook", &project.webhook), ("sidecar API", &api)] {
-        assert!(TcpStream::connect(addr).is_err(), "{listener} is open");
-    }
+    // `MIMIC_SIDECAR_API_ADDR` has the local listener (DCP-07).
+    assert!(
+        TcpStream::connect(&project.webhook).is_err(),
+        "a listener on MIMIC_WEBHOOK_ADDR"
+    );
     let ui = addr_of(&mut controller, "read api listening");
     let (status, body) = http_get(ui, "/v1/resources");
     assert_eq!(status, 200);

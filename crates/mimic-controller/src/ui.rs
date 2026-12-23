@@ -557,7 +557,13 @@ async fn overview(State(Ui { resources, .. }): State<Ui>) -> Json {
             let resources: Vec<Value> = o
                 .resources
                 .into_iter()
-                .map(|(kind, name)| json!({ "kind": kind, "name": name }))
+                .map(|(kind, name, status)| {
+                    let mut entry = json!({ "kind": kind, "name": name });
+                    if let Some(status) = status {
+                        entry["status"] = status;
+                    }
+                    entry
+                })
                 .collect();
             json!({
                 "namespace": o.namespace,
