@@ -1,12 +1,14 @@
-//! DCP-05 and DCP-06 on the real `mimic-controller` binary: the local mode of Docker Compose
+//! DCP-05, DCP-06 and DCP-07 on the real `mimic-controller` binary: the local mode of Docker Compose
 //! (spec §7.12), with no Kubernetes API in the environment.
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::ExitStatus;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use base64::Engine;
@@ -473,4 +475,118 @@ fn dcp_06_no_output_holds_the_token_the_seed_or_a_key() {
     for (index, secret) in secrets.iter().enumerate() {
         assert!(!output.contains(secret.as_str()), "secret {index} is out");
     }
+}
+
+/// The answer to a request of a fake sidecar: the status, the head in lower case and the body.
+struct Answer {
+    status: u16,
+    head: String,
+    body: Vec<u8>,
+}
+
+/// A fake sidecar: it trusts `shared/ca.pem` and sends `shared/token`, as the real one does.
+struct Sidecar<'a> {
+    project: &'a Project,
+    addr: SocketAddr,
+    server_name: &'static str,
+}
+
+impl Sidecar<'_> {
+    fn send(&self, method: &str, path: &str, body: &[u8]) -> std::io::Result<Answer> {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, ServerName};
+
+        let mut roots = rustls::RootCertStore::empty();
+        let ca = fs::read(self.project.path("shared/ca.pem")).unwrap();
+        roots
+            .add(CertificateDer::from_pem_slice(&ca).unwrap())
+            .unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = ServerName::try_from(self.server_name).unwrap();
+        let connection = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+        let tcp = TcpStream::connect_timeout(&self.addr, Duration::from_secs(2))?;
+        tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut tls = rustls::StreamOwned::new(connection, tcp);
+        let token = fs::read_to_string(self.project.path("shared/token")).unwrap();
+        write!(
+            tls,
+            "{method} {path} HTTP/1.1\r\nHost: mimic\r\nConnection: close\r\n\
+             Authorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )?;
+        tls.write_all(body)?;
+        let mut answer = Vec::new();
+        // The end of the stream can come with no `close_notify`.
+        if let Err(e) = tls.read_to_end(&mut answer)
+            && answer.is_empty()
+        {
+            return Err(e);
+        }
+        let end = answer
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .expect("a whole head");
+        let head = String::from_utf8(answer[..end].to_vec()).unwrap();
+        Ok(Answer {
+            status: head.split(' ').nth(1).unwrap().parse().unwrap(),
+            head: head.to_ascii_lowercase(),
+            body: answer[end + 4..].to_vec(),
+        })
+    }
+
+    /// The `root` for `front`.
+    fn root(&self) -> String {
+        use rcgen::PublicKeyData;
+
+        let key = rcgen::KeyPair::generate().unwrap();
+        let body = json!({
+            "deployment": "front",
+            "public_key": STANDARD.encode(key.subject_public_key_info()),
+        });
+        let answer = self
+            .send("POST", "/v1/tls/intermediate", body.to_string().as_bytes())
+            .unwrap();
+        assert_eq!(answer.status, 200);
+        let answer: Value = serde_json::from_slice(&answer.body).unwrap();
+        answer["root"].as_str().unwrap().to_string()
+    }
+}
+
+/// The public key (DER) of a certificate.
+fn public_key(pem: &str) -> Vec<u8> {
+    let (_, pem) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).unwrap();
+    pem.parse_x509().unwrap().public_key().raw.to_vec()
+}
+
+#[test]
+fn dcp_07_the_listener_has_the_name_and_the_ca_of_the_project_and_keeps_its_roots() {
+    let project = Project::new();
+    let mut roots = Vec::new();
+    for (extra, name, other) in [
+        (vec![], "mimic-controller", "mimic.local"),
+        (
+            vec![("MIMIC_LOCAL_SERVER_NAME", "mimic.local")],
+            "mimic.local",
+            "mimic-controller",
+        ),
+    ] {
+        let mut controller = project.spawn(&extra);
+        let addr = addr_of(&mut controller, "sidecar api listening");
+        let sidecar = |server_name| Sidecar {
+            project: &project,
+            addr,
+            server_name,
+        };
+        roots.push(public_key(&sidecar(name).root()));
+        assert!(
+            sidecar(other).send("GET", "/", b"").is_err(),
+            "the certificate is also valid for {other}"
+        );
+    }
+    assert!(roots[0] == roots[1], "the root changed");
 }
