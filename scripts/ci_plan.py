@@ -187,8 +187,8 @@ CODEC_FILES = frozenset(
         "Cargo.lock",
     }
 )
-DISCOVERY_DIRS = ("crates/mimic-core/src/discovery", "crates/mimic-core/src/asset", "crates/mimic-core/src/mock", "crates/mimic-core/src/load", "crates/mimic-core/src/grpc", "crates/mimic-core/src/mesh", "crates/mimic-core/src/gateway", "fuzz")
-DISCOVERY_FILES = frozenset({"crates/mimic-core/src/mock.rs", "crates/mimic-core/src/grpc.rs", "crates/mimic-core/src/mesh.rs", "crates/mimic-core/src/asset.rs", "crates/mimic-core/src/gateway.rs"})
+DISCOVERY_DIRS = ("crates/mimic-core/src/discovery", "crates/mimic-core/src/asset", "crates/mimic-core/src/mock", "crates/mimic-core/src/load", "crates/mimic-core/src/grpc", "crates/mimic-core/src/mesh", "crates/mimic-core/src/gateway", "crates/mimic-core/src/local", "fuzz")
+DISCOVERY_FILES = frozenset({"crates/mimic-core/src/mock.rs", "crates/mimic-core/src/grpc.rs", "crates/mimic-core/src/mesh.rs", "crates/mimic-core/src/asset.rs", "crates/mimic-core/src/gateway.rs", "crates/mimic-core/src/local.rs"})
 
 
 def categories_of(path):

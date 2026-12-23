@@ -11,6 +11,7 @@ pub mod grpc;
 pub mod identity;
 pub mod inject;
 pub mod load;
+pub mod local;
 pub mod log_limit;
 pub mod mesh;
 pub mod mock;

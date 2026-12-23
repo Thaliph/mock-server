@@ -2882,6 +2882,9 @@ users_after=$(users_log_count) || fail "ui_12: cannot count the access lines of 
 # (users, disc-22) and the controller aggregates both pods' outbound data. It runs after CTL-20 and CTL-21, whose
 # counts of users it would change.
 log "egr_19: the sidecars of an injected front with 2 replicas record its calls to users as outbound discovery, redacted; the controller holds the union"
+# ctl_21 left podWindow=30s: front's pods push once, up to 30 s apart, and pull every 60 s.
+install --set controller.status.podWindow=90s --set controller.status.interval=5s >/dev/null || fail "egr_19: helm upgrade with podWindow=90s"
+kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=3m >/dev/null || fail "egr_19: the controller did not roll out"
 ns_fresh egr-19 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
 kubectl -n egr-19 create configmap apps-code --from-file=service.py=scripts/e2e/apps/service.py >/dev/null
 kubectl apply -f - >/dev/null <<YAML
@@ -8176,8 +8179,8 @@ ns_fresh fmm-03 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enfo
 for fmm_ns in fmm-03-users fmm-03; do
   kubectl -n "$fmm_ns" create configmap apps-code --from-file=service.py=scripts/e2e/apps/service.py >/dev/null
 done
-kubectl -n fmm-03-users apply -f scripts/e2e/apps/users.yaml >/dev/null
-kubectl -n fmm-03-users scale deploy/users --replicas=1 >/dev/null
+# One replica from the start: after a scale down, `logs deploy/users` can read the pod that is terminating.
+sed 's/^  replicas: 2$/  replicas: 1/' scripts/e2e/apps/users.yaml | kubectl -n fmm-03-users apply -f - >/dev/null
 kubectl apply -f - >/dev/null <<YAML
 apiVersion: mimic.platform.io/v1alpha1
 kind: MimicWorkload

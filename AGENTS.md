@@ -86,4 +86,5 @@ Every agent, at every model tier, must follow these rules without exception:
 - **Day-to-day operating procedure**: [`docs/agents/operating-procedure.md`](docs/agents/operating-procedure.md).
 - **Persistent session handovers**: [`docs/agents/handovers/README.md`](docs/agents/handovers/README.md) — required before pausing, hitting quota limits, or handing off between Claude and Gemini.
 - **Continuous improvement feedback loop**: [`docs/agents/feedback-loop.md`](docs/agents/feedback-loop.md) — run an evidence-based retrospective after every substantial task; separate observations from approved policy changes.
+- **Support after the release**: [`docs/agents/feedback.md`](docs/agents/feedback.md) — issues from projects that use mimic; agents answer only `Thaliph`.
 - **Local codebase graph (optional)**: [`docs/agents/graphify.md`](docs/agents/graphify.md) — check commit freshness before querying `graphify-out/`.

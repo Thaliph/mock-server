@@ -3,12 +3,29 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::ExitStatus;
+use std::sync::{PoisonError, RwLock};
 
 use mimic_core::redirect::{Family, RedirectConfig, rules};
-use mimic_runtime::testing::run;
+use mimic_runtime::testing;
 use serde_json::Value;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mimic-init");
+
+/// A fork in one thread copies the write descriptor of a fake that another thread writes, and the
+/// exec of that fake then fails with `ETXTBSY`. So a write excludes the runs.
+static FAKES: RwLock<()> = RwLock::new(());
+
+fn install(path: &Path, script: &str) {
+    let _alone = FAKES.write().unwrap_or_else(PoisonError::into_inner);
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn run(bin: &str, args: &[&str], env: &[(&str, &str)]) -> (ExitStatus, String, String) {
+    let _shared = FAKES.read().unwrap_or_else(PoisonError::into_inner);
+    testing::run(bin, args, env)
+}
 
 /// A fake restore command that records its arguments and stdin, then exits with `code`.
 fn fake(dir: &Path, name: &str, code: i32) {
@@ -16,9 +33,7 @@ fn fake(dir: &Path, name: &str, code: i32) {
         "#!/bin/sh\necho \"$@\" > \"{d}/{name}.args\"\n/bin/cat > \"{d}/{name}.stdin\"\nexit {code}\n",
         d = dir.display()
     );
-    let path = dir.join(name);
-    fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    install(&dir.join(name), &script);
 }
 
 fn host_has_ipv6() -> bool {
@@ -164,9 +179,7 @@ fn recording(dir: &Path, name: &str, code: i32) {
         "#!/bin/sh\necho '=== run' >> \"{d}/{name}.runs\"\n/bin/cat >> \"{d}/{name}.runs\"\nexit {code}\n",
         d = dir.display()
     );
-    let path = dir.join(name);
-    fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    install(&dir.join(name), &script);
 }
 
 /// Jumps left in the built-in chains after replaying the recorded `--noflush` inputs in order:
@@ -233,7 +246,15 @@ fn inj_22_a_rerun_after_a_failed_ipv6_restore_keeps_one_jump() {
     let dir = tempfile::tempdir().unwrap();
     recording(dir.path(), "iptables-restore", 0);
     recording(dir.path(), "ip6tables-restore", 1);
-    assert_eq!(run_init(dir.path()).code(), Some(1));
+    let (status, stdout, _) = run(BIN, &[], &[("PATH", &path_env(dir.path()))]);
+    assert_eq!(status.code(), Some(1), "{stdout}");
+    // The first run failed at the IPv6 rules, after it installed the IPv4 rules.
+    let errors: Vec<Value> = logs(&stdout)
+        .into_iter()
+        .filter(|v| v["level"] == "ERROR")
+        .collect();
+    assert_eq!(errors.len(), 1, "{stdout}");
+    assert_eq!(errors[0]["family"], "ipv6", "{stdout}");
     recording(dir.path(), "ip6tables-restore", 0);
     assert_eq!(run_init(dir.path()).code(), Some(0));
     let v4 = fs::read_to_string(dir.path().join("iptables-restore.runs")).unwrap();

@@ -1,0 +1,81 @@
+name: Field report
+description: A problem or a need found in a project that uses mimic
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This repository is **public**. First read
+        [how to collect and redact](https://github.com/Thaliph/mock-server/blob/main/docs/agents/feedback.md)
+        and the wiki [Troubleshooting](https://github.com/Thaliph/mock-server/wiki/Troubleshooting).
+        No secret, raw log, body, header value, internal name or address, client name or personal data.
+  - type: dropdown
+    id: impact
+    attributes:
+      label: Impact
+      options:
+        - It blocks or breaks me
+        - A workaround exists
+        - Improvement
+        - Idea
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Versions
+      description: mimic (`helm -n mimic-system list`, or `mimic_build_info`) and Kubernetes or VM system
+    validations:
+      required: true
+  - type: input
+    id: mode
+    attributes:
+      label: Mode
+      description: Kubernetes, virtual machine or Docker Compose; `none`, `discovery` or `mock`; mesh or gateway if used
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Expected and observed
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Small reproduction
+      description: Neutral names. If you cannot reproduce it, say so and how often it occurs.
+    validations:
+      required: true
+  - type: textarea
+    id: values
+    attributes:
+      label: Chart values (redacted)
+      render: yaml
+  - type: textarea
+    id: metrics
+    attributes:
+      label: Metrics series (redacted)
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Access lines, warnings and errors (redacted)
+      render: text
+  - type: textarea
+    id: status
+    attributes:
+      label: Controller status (redacted)
+      render: text
+  - type: textarea
+    id: trace
+    attributes:
+      label: Trace headers
+      description: Header names only, and if they arrive unchanged
+  - type: checkboxes
+    id: redaction
+    attributes:
+      label: Redaction
+      options:
+        - label: I applied the redaction rules; this text holds nothing private
+          required: true

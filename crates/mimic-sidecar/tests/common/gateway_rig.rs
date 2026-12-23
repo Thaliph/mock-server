@@ -1,21 +1,78 @@
 //! Helpers of the gateway role tests (GW-18 to GW-20): free ports, the process, raw HTTP/1
 //! answers and the kernel's view of the sockets.
 
+use std::fs::File;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 use mimic_runtime::testing::{Process, run_within, wait_status};
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_mimic-sidecar");
 
-/// A port no socket holds now: bound on `0.0.0.0:0`, read, closed.
+/// A port that no socket holds, reserved for this test process.
+///
+/// It is below the ephemeral range (32768 and up), so no `:0` bind and no outgoing connection
+/// takes it between this call and the bind of the gateway. The lock file keeps a parallel test
+/// process off it until this one exits.
 pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("0.0.0.0:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    static NEXT: AtomicU16 = AtomicU16::new(10_000);
+    static HELD: Mutex<Vec<File>> = Mutex::new(Vec::new());
+    loop {
+        let port = NEXT.fetch_add(1, Ordering::Relaxed);
+        assert!(port < 32_768, "no free test port");
+        let path = std::env::temp_dir().join(format!("mimic-test-port-{port}"));
+        let Ok(lock) = File::create(path) else {
+            continue;
+        };
+        if lock.try_lock().is_ok() && TcpListener::bind(("0.0.0.0", port)).is_ok() {
+            HELD.lock().unwrap().push(lock);
+            return port;
+        }
+    }
+}
+
+/// An address of this host that a gateway view accepts as an endpoint (not loopback, not
+/// link-local); IPv4 first.
+pub fn non_special_local_ip() -> Option<IpAddr> {
+    let addrs = nix::ifaddrs::getifaddrs().ok()?;
+    let mut v6 = None;
+    for ifa in addrs {
+        let Some(sa) = ifa.address else {
+            continue;
+        };
+        let ip = if let Some(s4) = sa.as_sockaddr_in() {
+            IpAddr::V4(s4.ip())
+        } else if let Some(s6) = sa.as_sockaddr_in6() {
+            IpAddr::V6(s6.ip())
+        } else {
+            continue;
+        };
+        let special = match ip {
+            IpAddr::V4(a) => {
+                a.is_unspecified()
+                    || a.is_loopback()
+                    || a.is_link_local()
+                    || a.is_broadcast()
+                    || a.is_multicast()
+            }
+            IpAddr::V6(a) => {
+                a.is_unspecified()
+                    || a.is_loopback()
+                    || a.is_unicast_link_local()
+                    || a.is_multicast()
+            }
+        };
+        if !special {
+            if ip.is_ipv4() {
+                return Some(ip);
+            }
+            v6.get_or_insert(ip);
+        }
+    }
+    v6
 }
 
 /// The comma-separated value of `MIMIC_GATEWAY_PORTS` for `ports`.

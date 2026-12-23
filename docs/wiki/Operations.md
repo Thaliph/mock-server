@@ -411,6 +411,7 @@ Do these steps in this order when the controller works again.
 
 2. If you used option B, create the configuration again with the values of the release.
    `helm -n mimic-system list` shows the installed chart version.
+   Here `--reuse-values` is safe, because the chart version does not change.
 
    ```bash
    helm -n mimic-system upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version <installed version> \
@@ -492,7 +493,7 @@ delete the old `StatefulSet` once.
 2. Run `helm upgrade` with `valkey.ha.enabled=true`:
 
    ```bash
-   helm upgrade <release> <chart> -n <namespace> --reuse-values --set valkey.ha.enabled=true
+   helm upgrade <release> <chart> -n <namespace> --reset-then-reuse-values --set valkey.ha.enabled=true
    ```
 
    Helm creates the new `StatefulSet`, the headless `Service`, and the `PodDisruptionBudget`.
