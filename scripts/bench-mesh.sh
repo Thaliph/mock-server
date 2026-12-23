@@ -195,6 +195,27 @@ mimic_images() {
   export IMAGE INIT_IMAGE
 }
 
+# tags_of <config>: the images of the configuration by tag, those of mimic included.
+tags_of() {
+  images_of "$1" | cut -d' ' -f1
+  if [[ $1 == mimic-* ]]; then printf '%s\n' "$IMAGE" "$INIT_IMAGE"; fi
+}
+
+# image_archive <config>: the path of an archive of these images, written once: `docker save` is slow, and a visit must
+# not load the disk of the host more than it needs.
+image_archive() {
+  local -a tags
+  local path
+  mapfile -t tags < <(tags_of "$1")
+  path=$CACHE/images/$(docker image inspect -f '{{.Id}} {{.RepoTags}}' "${tags[@]}" | sha256sum | cut -c1-16).tar
+  if [[ ! -e $path ]]; then
+    mkdir -p "$CACHE/images"
+    docker save --platform linux/amd64 -o "$path.part" "${tags[@]}"
+    mv "$path.part" "$path"
+  fi
+  echo "$path"
+}
+
 # ---- one visit: a new cluster, one configuration, its tiers ---------------------------------------------
 
 WORK="" WATCHDOG=""
@@ -243,7 +264,6 @@ hot() { [[ $(tail -n 1 "$WORK/host.jsonl" | jq ".temp_c > $COOL_C") == true ]]; 
 
 create_cluster() {
   local kind_pid i image digest
-  local -a tags=()
   kind create cluster --name "$CLUSTER" --image "$(scripts/pinned-image.sh kind-node)" --wait 180s >"$WORK/kind.log" 2>&1 &
   kind_pid=$!
   # The limits apply as soon as the container exists. --memory-swap equal to --memory: no swap.
@@ -259,14 +279,12 @@ create_cluster() {
   docker inspect -f '{{.Id}}' "$NODE" >"$WORK/id.cluster"
   NODE_IP=$(docker inspect -f '{{.NetworkSettings.Networks.kind.IPAddress}}' "$NODE")
 
-  while read -r image digest; do tags+=("$image"); done < <(images_of "$CONFIG")
-  if [[ $CONFIG == mimic-* ]]; then tags+=("$IMAGE" "$INIT_IMAGE"); fi
-  docker save --platform linux/amd64 "${tags[@]}" | docker exec -i "$NODE" ctr -n k8s.io images import --platform linux/amd64 - >"$WORK/import.log"
+  docker exec -i "$NODE" ctr -n k8s.io images import --platform linux/amd64 - <"$(image_archive "$CONFIG")" >"$WORK/import.log"
   # A pod that names an image by its digest finds it under that name.
   while read -r image digest; do
     docker exec "$NODE" ctr -n k8s.io images tag --force "$image" "${image%:*}@$digest" >/dev/null
   done < <(images_of "$CONFIG")
-  printf '%s\n' "${tags[@]}" >"$WORK/images"
+  tags_of "$CONFIG" >"$WORK/images"
 }
 
 install_monitoring() {
@@ -593,6 +611,7 @@ prepare() {
   mkdir -p "$CACHE/$1" "$OUT/$1"
   mimic_images
   for config in $CONFIGS; do images_of "$config"; done | sort -u | while read -r image digest; do host_image "$image" "$digest"; done
+  for config in $CONFIGS; do image_archive "$config" >/dev/null; done
   docker image inspect "$(k6_image)" >/dev/null 2>&1 || docker pull -q "$(k6_image)" >/dev/null
   for file in gateway-api.yaml $(awk '$1 == "file" { print $2 }' $HERE/pins.txt); do pinned_file "$file" >/dev/null; done
   machine "$1"
