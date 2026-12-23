@@ -5456,10 +5456,16 @@ the VM. These rules are different from the rules of a pod (§4):
   `mimic-redirect.service`. It runs as the user `mimic` with an empty `CapabilityBoundingSet` and
   `StateDirectory=mimic` (mode `0755`). `StartLimitIntervalSec=0` removes the limit of restarts.
 - The two units have `EnvironmentFile=/etc/mimic/mimic.env` and these settings:
-  - `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes` and `PrivateTmp=yes`;
+  - `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes` and
+    `PrivateDevices=yes`;
+  - `ProtectKernelTunables=yes`, `ProtectControlGroups=yes`, `ProtectKernelModules=yes` and
+    `ProtectKernelLogs=yes`;
   - `RestrictNamespaces=yes`, `RestrictSUIDSGID=yes` and `LockPersonality=yes`;
   - `SystemCallArchitectures=native`;
   - `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK`.
+
+  `scripts/e2e-vm-boot.sh` starts both units with these settings in a virtual machine (Debian 13). It
+  checks that the `Protect*` and `Private*` settings have their effect.
 - `mimic-app.conf` is a drop-in for the unit of the app. It sets the variables of §7.1 that point
   to `/var/lib/mimic/trust/host/`, and these dependencies:
   - `Requires=` and `After=` on `mimic-redirect.service`. If the redirection fails, the app does
@@ -8461,6 +8467,14 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
 - (#586) **A first start without the controller gives no TLS interception.** The sidecar and
   then the app must restart after the sidecar saved the root. Until then, outbound TLS is `live`
   in `none` and `discovery`, and closed in `mock` (§8).
+- (#860) **After a restart or a boot, the external sidecar intercepts no TLS for a short time.** With a
+  saved root, it is ready before it has its intermediate. This takes usually less than 1 s when the
+  controller answers. Until then, outbound TLS is `live` in `none` and `discovery`, and closed in
+  `mock` (§8).
+- (#860) **The start limit of systemd can keep the app of a virtual machine stopped.** After more
+  than 5 starts of `mimic-redirect.service` in 10 s, systemd refuses the next start. The app then
+  stays stopped (fail-closed). The operator runs `systemctl reset-failed` on
+  `mimic-redirect.service` and on the unit of the app, and then starts the app.
 - (#586) **The static sidecar uses the musl allocator.** Its latency and memory on a virtual
   machine can be different from the sidecar of the image (glibc). The benchmark of 2026-12-22
   (`docs/bench/2026-12-22-musl-allocator.md`) measured the same latency at 200 requests per
@@ -9120,7 +9134,7 @@ Levels as in §12.2, plus **F**, a fuzz target run by CI. Criteria `GRP-xx`; the
 | GRP-39 | **U.** Recording (§6.4, the recorder's sample): a unary exchange has no `stream`; a server-streaming one (one request message, 5 response messages, delays) has 4 steps; each message is redacted as the first (a JWT, a `ghp_` token and a 32-byte random bytes field of the canary message are placeholders in the step, no canary in the serialised sample); a request of two messages (client or bidirectional streaming) gives a sample with the first response message and no `stream`; a message that cannot be read ends the list; 64 messages give 63 steps and 65 give 63; messages of 100 KiB each stop the list before the sum of their JSON passes 256 KiB; the sample's `bytes` is its serialised size and two streams that differ by one message or by one delay are two samples (two hashes) while the same stream seen twice is one. |
 | GRP-40 | **U.** Check, merge, formats (§7.3, §7.7): a sample with 64 steps, a `stream` without gRPC response body, a `delay_ms` of 51, messages over 256 KiB in all, a wrong `bytes` and an unknown field in a step are refused (`malformed`, `malformed`, `body_size`, `sample_bytes`, `unknown_field`); a step message holding a JWT string, pushed, is stored as `mimic-jwt`, one that is not a message as `mimic-secret`; the sample is `is_grpc` and its report version 3; `without_grpc` has no `stream` and its size and hash are recomputed; `project(report)` (format 2) holds the `stream` and `project_as(report, 1)` does not (its samples serialise as those of a report without gRPC parts, and a format 1 set that holds a `stream` is `malformed`); two samples that differ by their `stream` only are one sample in format 1. |
 | GRP-41 | **U.** Replay (§8, `mimic_core::mock`): a sample with a response message and 3 steps is answered with the first frame as `body`, the three step frames in order (flag 0, `Message::from_json(..).encode()`), delays `(d × f + 50) / 100` for factors 100, 250, 0 and 10 000 (the sums `stream_offsets` gives are cumulative, 0 for factor 0), a cumulative offset capped at 300 000 ms, trailers as for a unary sample, and no `content-length`; a sample without `stream` is answered byte for byte as before #464 (with `content-length`). |
-| GRP-42 | **I** (sidecar, a real `h2c` gRPC server that sends 5 messages 100 ms apart, then `grpc-status: 0`, `-bin` trailer included). Inbound, in discovery: the call is relayed unchanged (bytes, order, trailers, timing within 50 ms); the next push is version 3 and its sample holds 4 steps with `delay_ms` values that are bucket bounds from 107 up (no exact time) and the redacted messages, the `grpc-status` trailer; a client-streaming call (3 request messages, one response) and a bidirectional one (2 and 2) are relayed and recorded as before: the first response message and no `stream`; a stream whose body is over 256 KiB is relayed whole and recorded without messages (`too_large`). |
+| GRP-42 | **I** (sidecar, a real `h2c` gRPC server that sends 5 messages 100 ms apart, then `grpc-status: 0`, `-bin` trailer included). Inbound, in discovery: the call is relayed unchanged (bytes, order, trailers; each message reaches the client before the server sends the next one); the next push is version 3 and its sample holds 4 steps with `delay_ms` values that are bucket bounds from 107 up (no exact time) and the redacted messages, the `grpc-status` trailer; a client-streaming call (3 request messages, one response) and a bidirectional one (2 and 2) are relayed and recorded as before: the first response message and no `stream`; a stream whose body is over 256 KiB is relayed whole and recorded without messages (`too_large`). |
 | GRP-43 | **I** (controller, real Valkey). A version 3 push whose sample holds a `stream` is `200`; `:grpc` holds the redacted steps and no raw byte, `:report` and `:outbound` hold the sample without them (a controller of 0.2.0-alpha.3 or F13 reads both as before: version 1 or 2, the check passes, no `stream`, no trailers); a push that holds a JWT in a step is stored as `mimic-jwt`; `?format=2` of the egress route holds the steps and `?format=1` does not; `?format=2` follows a change of `:grpc` alone with a new `ETag` and `?format=1` does not; a stream over the bounds in a push is `400`. |
 | GRP-44 | **I** (sidecar in mock, real `h2c` client, `mock_rig`). A set recorded by the recorder from a server-streaming call of 5 messages 100 ms apart is answered over h2c: status 200, the 5 messages in order, then the trailers (`grpc-status: 0`, `x-neutral`, no `-bin`); the first message arrives with the head and each next one 107 ms after the one before (factor 100; from 87 ms to 257 ms), 214 ms with factor 200 (from 194 ms to 364 ms), together within 200 ms with factor 0; no `content-length`; `mimic_mock_pending` is 1 during the replay and 0 after it; the access line is written once with `mock` `exact` and `grpc_status` 0. |
 | GRP-45 | **I** (sidecar in mock, as GRP-44). A client that resets the stream (`RST_STREAM`) after the 2nd message stops the replay: no more message is written within 500 ms, `mimic_mock_pending` is 0 within 500 ms, the connection serves another call, and 100 streams reset the same way leave the task count and the pending gauge as they were; a connection closed by the client during a replay does the same. |

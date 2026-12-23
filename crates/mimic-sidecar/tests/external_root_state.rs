@@ -321,10 +321,7 @@ async fn vm_10_saved_root_starts_fast_when_controller_is_down() {
     fs::write(state_dir.join("root.pem"), &pki.root_pem).unwrap();
 
     // Closed port: controller unreachable.
-    let dead_port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let dead_port = common::gateway_rig::free_port();
     let url = format!("https://127.0.0.1:{dead_port}");
     let env = external_env(
         &url,
