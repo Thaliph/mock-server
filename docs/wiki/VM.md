@@ -20,7 +20,7 @@ of the VM credential.
 
 | Requirement | Why |
 |---|---|
-| A Linux VM with systemd and the `nft` command | `mimic-init` writes its rules with `nft`. The binaries are static, so the distribution does not matter. |
+| A Linux VM with systemd and the `nft` command | `mimic-init` writes its rules with `nft`. The binaries are static, so the distribution does not matter. Tested: systemd 257 (Debian 13, a real boot), and the units on 252 and 249 in a container. |
 | An application that does not run as UID 0 | mimic captures the traffic of the UIDs that you list. UID 0 is refused. |
 | A network path from the VM to the VM listener | The sidecar connects to the controller. The controller never connects to the VM. |
 | The source address of the VM, as the cluster sees it | It must be in `vm.sourceRanges`. With NAT between the VM and the cluster, use the address after NAT. |
@@ -248,6 +248,10 @@ application wait. The sidecar serves them after its start, for example after a r
 sidecar does not start, each call ends at the timeout of the application. An application with no timeout waits
 without end. No call is real.
 
+At its start, the sidecar closes each connection that waited and whose client already left, so a call that failed in the
+application during the outage is not sent later. If a client leaves at the moment of the start, its request can still
+be sent.
+
 **A new TLS seed.** If the seed of the controller changes, for example because it leaked, the VM keeps the old root.
 The sidecar logs `tls ca mismatch`, and the application still trusts the old root.
 
@@ -307,10 +311,13 @@ stops the application.
 rm /etc/systemd/system/billing.service.d/mimic-app.conf
 systemctl daemon-reload
 systemctl disable --now mimic-sidecar.service mimic-redirect.service
-systemctl stop mimic-sidecar.socket
 MIMIC_REDIRECT_TARGET=host MIMIC_REDIRECT_ACTION=remove /usr/local/bin/mimic-init
+systemctl stop mimic-sidecar.socket
 systemctl restart billing.service
 ```
+
+Keep this order. If the ports are free before the rules are removed, another user can take them and get the calls of
+the application.
 
 To remove mimic, also delete the Secret of the instance, `/etc/mimic` and `/var/lib/mimic`.
 

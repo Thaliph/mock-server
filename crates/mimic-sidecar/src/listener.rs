@@ -16,7 +16,8 @@ use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
-use socket2::{Domain, Socket, Type};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use socket2::{Domain, SockRef, Socket, Type};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
@@ -633,13 +634,66 @@ pub fn raise_fd_limit() {
 }
 
 /// Serves the connections that waited in the queue of `listener` before the sidecar started, when
-/// systemd held the socket (spec §7.11, #867).
+/// systemd held the socket (spec §7.11, #867). One whose client already closed gets nothing: the
+/// request failed for the application, so it must not reach the destination now.
 pub fn serve_waiting(
-    _listener: &TcpListener,
-    _direction: Direction,
-    _shared: &Arc<Shared>,
+    listener: &TcpListener,
+    direction: Direction,
+    shared: &Arc<Shared>,
 ) -> io::Result<()> {
+    let mut waiting = Vec::new();
+    // At most one full queue: new connections that keep coming must not delay the start.
+    for _ in 0..=backlog() {
+        match SockRef::from(listener).accept() {
+            Ok((socket, _)) => {
+                socket.set_nonblocking(true)?;
+                waiting.push(TcpStream::from_std(socket.into())?);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let (shared, stopped) = (shared.clone(), shared.stopped());
+    tokio::spawn(async move {
+        tokio::pin!(stopped);
+        let (waited, mut left) = (waiting.len(), 0);
+        for stream in waiting {
+            let slot = tokio::select! {
+                () = &mut stopped => return,
+                Ok(slot) = shared.permits(direction).acquire_owned() => slot,
+            };
+            // After the wait for the slot, so that the check is as late as possible.
+            if client_left(&stream) {
+                left += 1;
+                continue;
+            }
+            let active = shared.track(direction, slot);
+            tokio::spawn(connection::handle(
+                stream,
+                direction,
+                shared.clone(),
+                active,
+            ));
+        }
+        tracing::info!(
+            direction = direction.as_str(),
+            waited,
+            left,
+            "connections waited for the sidecar"
+        );
+    });
     Ok(())
+}
+
+/// True when the client closed the connection, or only its sending side. An error counts too: no
+/// answer can reach this client.
+fn client_left(stream: &TcpStream) -> bool {
+    let mut fds = [PollFd::new(stream, PollFlags::RDHUP)];
+    !matches!(poll(&mut fds, Some(&Timespec::default())), Ok(0))
 }
 
 /// Accepts connections on `listener` until [`Shared::shutdown`].

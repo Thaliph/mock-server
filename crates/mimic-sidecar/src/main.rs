@@ -274,6 +274,7 @@ async fn run(
     // The listeners are bound before the admin listener serves, so `/readyz` answers 200 only
     // once they accept connections.
     listener::raise_fd_limit();
+    let from_systemd = sockets.is_some();
     let (inbound, outbound) = match sockets {
         Some(sockets) => sockets.into_listeners()?,
         None => {
@@ -317,11 +318,13 @@ async fn run(
             shared.shutdown();
         }
     });
-    for (listener, _) in inbound {
-        listener::spawn_listener(listener, Direction::Inbound, shared.clone());
-    }
-    for (listener, _) in outbound {
-        listener::spawn_listener(listener, Direction::Outbound, shared.clone());
+    let inbound = inbound.into_iter().map(|(l, _)| (l, Direction::Inbound));
+    let outbound = outbound.into_iter().map(|(l, _)| (l, Direction::Outbound));
+    for (listener, direction) in inbound.chain(outbound) {
+        if from_systemd {
+            listener::serve_waiting(&listener, direction, &shared)?;
+        }
+        listener::spawn_listener(listener, direction, shared.clone());
     }
 
     let grace = config.shutdown_grace;
