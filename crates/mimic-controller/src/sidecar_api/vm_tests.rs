@@ -293,6 +293,50 @@ pub(super) async fn send(
     (status, bytes.to_vec())
 }
 
+/// The values of the header `name` of an egress pull, in the order of the answer.
+pub(super) async fn pulled(
+    router: &axum::Router,
+    deployment: &str,
+    cred: &str,
+    name: &str,
+) -> Vec<String> {
+    let mut req = Request::builder()
+        .uri(format!("/v1/workloads/{deployment}/egress?format=1"))
+        .header("authorization", format!("Bearer {cred}"))
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut().insert(Peer(PEER.parse().unwrap()));
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let values = resp.headers().get_all(name).iter();
+    values.map(|v| v.to_str().unwrap().to_string()).collect()
+}
+
+/// The keys that only the webhook gives to a sidecar, on the workload `name` (#887).
+pub(super) fn set_lists(workloads: &WorkloadCache, ns: &str, name: &str, deployment: &str) {
+    let list = |entries: &[&str]| entries.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+    workloads.apply(
+        ns,
+        name,
+        deployment,
+        list(&["*.pinned.test", "10.0.0.9"]),
+        list(&["X-Badge"]),
+    );
+    let mock = crate::workloads::MockSettings {
+        mock: true,
+        passthrough: list(&["db.test", "auth.test"]),
+        ..Default::default()
+    };
+    workloads.set_mock(ns, name, mock);
+}
+
+/// Each header of an external pull that carries such a key, and its value for `set_lists`.
+pub(super) const LISTS: [(&str, &str); 3] = [
+    ("mimic-mock-passthrough", "auth.test,db.test"),
+    ("mimic-tls-exclude", "*.pinned.test,10.0.0.9"),
+    ("mimic-discovery-redact", "x-badge"),
+];
+
 pub(super) fn push_body() -> Vec<u8> {
     let limits = Limits {
         max_literals: 32,
@@ -580,4 +624,17 @@ async fn vm_05_short_intermediate_root_and_in_cluster_isolation() {
     let pod_validity =
         pod_x509.validity().not_after.timestamp() - pod_x509.validity().not_before.timestamp();
     assert_eq!(pod_validity, 26 * 3600);
+}
+
+#[tokio::test]
+async fn vm_19_a_pull_carries_the_keys_that_the_webhook_gives_to_a_pod() {
+    let h = harness(true);
+    set_lists(&h.workloads, &h.ns, "pay-w", "pay");
+    let cred = vm_cred(&h.ns, "vm-pay", "vm-1");
+    for (name, value) in LISTS {
+        assert_eq!(pulled(&h.vm_router, "pay", &cred, name).await, [value]);
+        // The sidecar of a pod has them in its environment.
+        let pod = pulled(&h.cluster_router, "pay", &h.pod_cred, name).await;
+        assert!(pod.is_empty(), "{name} on the in-cluster listener");
+    }
 }

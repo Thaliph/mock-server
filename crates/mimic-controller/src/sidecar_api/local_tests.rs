@@ -11,7 +11,9 @@ use mimic_runtime::metrics::Metrics;
 use serde_json::Value;
 use x509_parser::pem::parse_x509_pem;
 
-use super::vm_tests::{LogSink, intermediate_body, push_body, send, unique, valkey_url};
+use super::vm_tests::{
+    LISTS, LogSink, intermediate_body, pulled, push_body, send, set_lists, unique, valkey_url,
+};
 use super::*;
 use crate::store::{StoreConfig, StoreMetrics, keys};
 use crate::tls_ca::Seed;
@@ -24,6 +26,7 @@ struct Setup {
     token: String,
     seed: Arc<SeedSlot>,
     metrics: Arc<Metrics>,
+    workloads: Arc<WorkloadCache>,
 }
 
 fn setup(rate: u32) -> Setup {
@@ -69,7 +72,7 @@ fn setup(rate: u32) -> Setup {
         reviews: ReviewCache::default(),
         budget: BodyBudget::new(1 << 30),
         store,
-        workloads,
+        workloads: workloads.clone(),
         max_report: 1 << 20,
         max_push_endpoints: 256,
         max_egress: 4 << 20,
@@ -84,6 +87,7 @@ fn setup(rate: u32) -> Setup {
         token,
         seed,
         metrics: Arc::new(metrics),
+        workloads,
     }
 }
 
@@ -299,5 +303,18 @@ fn dcp_07_a_token_is_32_bytes_of_base64url() {
             LocalToken::parse(refused.as_bytes()).is_none(),
             "{refused:?}"
         );
+    }
+}
+
+#[tokio::test]
+async fn dcp_21_a_pull_carries_the_keys_that_the_webhook_gives_to_a_pod() {
+    let s = setup(10_000);
+    // Without the keys, an empty value: a removed list stops at the next pull.
+    for (name, _) in LISTS {
+        assert_eq!(pulled(&s.router, &s.front, &s.token, name).await, [""]);
+    }
+    set_lists(&s.workloads, "local", "front-w", &s.front);
+    for (name, value) in LISTS {
+        assert_eq!(pulled(&s.router, &s.front, &s.token, name).await, [value]);
     }
 }
