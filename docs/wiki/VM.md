@@ -19,9 +19,10 @@ the cluster.
 >
 > The other traffic does not change. **Do not list the port of SSH, or the UID of a person.**
 >
-> **What mimic records.** In `discovery`: paths, headers, schemas and some full requests and responses. The sidecar
-> replaces the credentials that it recognises, then sends the data to the controller. It can miss personal data and a
-> secret with an unusual name.
+> **What mimic records.** In `discovery` and `mock`, the sidecar decrypts the HTTPS calls of the application with the CA
+> of mimic. In `discovery`, it records paths, headers, schemas and some full requests and responses. It replaces the
+> credentials that it recognises, then sends the data to the controller. It can miss personal data and a secret with an
+> unusual name.
 >
 > **What happens when mimic is down**
 >

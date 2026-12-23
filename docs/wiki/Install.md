@@ -16,8 +16,12 @@ runs mimic on a shared cluster. Covers the chart of release 0.2.0-alpha.3. Value
 > - A selected pod gets the init container `mimic-init`. It runs as root with the capabilities `NET_ADMIN` and
 >   `NET_RAW`, writes `iptables` rules in the network of the pod only, and stops.
 > - Then all the TCP traffic of the pod goes through the sidecar. UDP to port 443 (HTTP/3) is refused.
-> - Each Deployment gets its own CA. Environment variables make the containers of the pod trust it. No trust store of
->   a node changes.
+> - The probes of the application go through the sidecar, on the port 15100.
+> - **In the modes `discovery` and `mock`, the sidecar decrypts the outbound HTTPS calls of the pod.** It uses a CA that
+>   mimic makes for this Deployment. Environment variables make the containers of the pod trust that CA. No trust store
+>   of a node changes. In the mode `none`, it decrypts nothing.
+> - To keep a destination encrypted, put its host name in `spec.tls.exclude` before the pod starts. In `mock`, the
+>   sidecar closes the connections to that destination: see [TLS interception](TLS-interception).
 > - The [mesh](Mesh) is on by default, in each mode: the sidecar balances the HTTP calls to the Services of the same
 >   namespace, and tries some failed calls again. To set it to off, add `--set mesh.enabled=false`.
 >
@@ -321,7 +325,16 @@ is immutable, so `helm upgrade` of such an install fails with an error such as
 
 *Ops* on a shared cluster. On kind, `kind delete cluster --name mimic` removes everything.
 
-> **Warning:** after step 2, the calls of a Deployment that was in `mock` go to the real dependencies.
+> **Warning: from step 1, the calls of a Deployment in `mock` can be real.** `helm uninstall` removes the webhook, so
+> each new pod has no sidecar. Kubernetes can create one at any time, for example to scale up. Stop the load on your
+> applications before step 1.
+
+If you enabled the [gateway](Gateway), delete each `Gateway` of the class `mimic` first. Without this, its gateway pods
+continue to run after the uninstall. `kubectl get gateway --all-namespaces` shows the class of each one:
+
+```bash
+kubectl -n <namespace> delete gateway <name>
+```
 
 **1. Remove the release.**
 
@@ -346,6 +359,7 @@ If you changed the Pod Security level of the namespace for mimic, set the old le
 | The CRDs, and with them each `MimicWorkload`, `MimicConfig` and `MimicLoadTest` (`helm.sh/resource-policy: keep`) | `kubectl delete crd --ignore-not-found mimicworkloads.mimic.platform.io mimicconfigs.mimic.platform.io mimicloadtests.mimic.platform.io` |
 | The Secrets that the chart created: `mimic-valkey`, and `mimic-valkey-exporter` and `mimic-grafana-admin` if you enabled them | `kubectl -n mimic-system delete secret --ignore-not-found mimic-valkey mimic-valkey-exporter mimic-grafana-admin` |
 | The PVC of Valkey (three with `valkey.ha.enabled`) | `kubectl -n mimic-system delete pvc --ignore-not-found data-mimic-valkey-0 data-mimic-valkey-1 data-mimic-valkey-2` |
+| The namespace `mimic-system` | `kubectl delete namespace mimic-system`, if it holds nothing else |
 
 The TLS seed Secret `<release>-tls-ca` is deleted with the release. A later install with the same
 release name and namespace adopts the kept CRDs, and a kept password Secret keeps the kept PVC
