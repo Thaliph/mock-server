@@ -9,7 +9,19 @@ R=$1 step=$2
 shift 2
 cd examples/docker-compose
 export COMPOSE_PROJECT_NAME=restart COMPOSE_FILE=compose.yaml:compose.mimic.yaml MIMIC_IMAGE=$IMAGE MIMIC_INIT_IMAGE=$INIT_IMAGE
-fail() { echo "FAIL $*" >&2; docker compose ps -a >&2; exit 1; }
+fail() {
+  {
+    echo "FAIL $*"
+    docker compose ps -a
+    ls -laZ mimic
+    for p in /front/users/1 /front/provider/rates/1 /front/users/never/recorded; do echo "$p $(call "$p")"; done
+    for s in mimic-controller front-mimic; do
+      echo "--- $s"
+      "$R" logs --tail 40 "restart-$s-1"
+    done
+  } >&2 2>&1
+  exit 1
+}
 call() { curl -s -o /dev/null --max-time 5 -w '%{http_code}' "http://localhost:8000$1" || true; }
 mocked() { [[ $(call /front/users/1) == 200 && $(call /front/provider/rates/1) == 200 && $(call /front/users/never/recorded) == 599 ]]; }
 wait_mocked() {
