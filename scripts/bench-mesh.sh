@@ -304,9 +304,8 @@ install_mimic() {
   # Istio and Linkerd write no access log by default. The mode none does the same work as they do; the mode discovery is
   # mimic with its defaults, access log included.
   if [[ $CONFIG == mimic-none ]]; then log_level=info,access=off; fi
-  # The admission policy of the gateway pins the image by its digest: the digest that the node has (as scripts/bench.sh).
-  digest=$(docker exec "$NODE" crictl images --digests -o json \
-    | jq -r --arg tag "$IMAGE" '[.images[] | select(.repoTags | index($tag)) | .repoDigests[]][0] // "" | split("@")[1] // ""')
+  # The admission policy of the gateway pins the image by its digest: the digest that the node has.
+  digest=$(docker exec "$NODE" ctr -n k8s.io images ls | awk -v image="$IMAGE" '$1 == image { print $3 }')
   [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || die 1 "no digest of $IMAGE on the node (got '$digest')"
   docker exec "$NODE" ctr -n k8s.io images tag --force "$IMAGE" "${IMAGE%:*}@$digest" >/dev/null
   # One controller, as the other control planes. The gateway holds at most 512 connections by default, which less than 100
