@@ -651,11 +651,8 @@ table inet mimic {
                 "ip6 daddr != { ::1, fe80::/10 } fib daddr type local meta l4proto tcp redirect to :15006",
             ]
         );
-        assert!(!script.contains("dport !="), "{script}");
-        assert!(
-            !script.contains("{ }") && !script.contains("{}"),
-            "{script}"
-        );
+        assert!(!script.contains("dport !="));
+        assert!(!script.contains("{ }") && !script.contains("{}"),);
     }
 
     #[test]
@@ -697,9 +694,9 @@ table inet mimic {
             outbound_port: 2222,
             ..config(1337, &[])
         });
-        assert_eq!(script.matches("redirect to :1111\n").count(), 3, "{script}");
-        assert_eq!(script.matches("redirect to :2222\n").count(), 1, "{script}");
-        assert!(!script.contains("1500"), "{script}");
+        assert_eq!(script.matches("redirect to :1111\n").count(), 3);
+        assert_eq!(script.matches("redirect to :2222\n").count(), 1);
+        assert!(!script.contains("1500"));
     }
 
     proptest! {
