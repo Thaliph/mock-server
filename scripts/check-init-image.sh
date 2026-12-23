@@ -200,12 +200,13 @@ check_refused() { # <text of the error> <docker options>
   [[ $(grep -c '"level":"ERROR"' <<<"$out") == 1 && $out == *"$1"* && $out != *holding* ]] ||
     fail "$1: want one ERROR line and no 'holding': $out"
 }
-check_refused "nft failed"
+check_refused "Operation not permitted (you must be root)"
 check_refused "cannot drop the capabilities" --cap-add NET_ADMIN \
   --security-opt "seccomp=$work/no-capset.json"
 echo "ok dcp_02: hold exits 1 when the rules or the drop of the capabilities fail"
 
-# The rules of another owner of the namespace stay: the DNS of Docker is in the table ip nat.
+# The rules of another owner of the namespace stay. On Docker, its DNS is in the table ip nat. Podman
+# makes no rule in the namespace, so the test adds a table.
 docker run -d --name "$name-plain" --network "$name" --cap-drop ALL "$busybox" sleep 600 >/dev/null
 ruleset() { # Without the table inet mimic, and without the counters, which traffic changes.
   docker run --rm --network "container:$name-plain" "${holder_opts[@]}" --entrypoint /usr/sbin/nft \
@@ -213,10 +214,17 @@ ruleset() { # Without the table inet mimic, and without the counters, which traf
   sed -e '/^table inet mimic {/,/^}/d' -e 's/ counter packets [0-9]* bytes [0-9]*//' "$work/ruleset"
 }
 ruleset >"$work/before"
-grep -qF 127.0.0.11 "$work/before" || fail "found no DNS rule of Docker in the namespace"
+if [[ $(docker --version) == podman* ]]; then
+  docker run --rm --network "container:$name-plain" "${holder_opts[@]}" --entrypoint /usr/sbin/nft \
+    "$image" add table ip other
+  ruleset >"$work/before"
+else
+  grep -qF 127.0.0.11 "$work/before" || fail "found no DNS rule of Docker in the namespace"
+fi
+[[ -s $work/before ]] || fail "found no rule of another owner in the namespace"
 docker run --rm --network "container:$name-plain" "${holder_opts[@]}" "$image" >/dev/null ||
   fail "install failed"
 ruleset >"$work/after"
 grep -q '^table inet mimic {' "$work/ruleset" || fail "install made no table inet mimic"
 diff "$work/before" "$work/after" >&2 || fail "install changed the rules outside inet mimic"
-echo "ok dcp_02: install keeps the DNS rules of Docker"
+echo "ok dcp_02: install keeps the rules of another owner"

@@ -156,6 +156,29 @@ fn dcp_02_a_failing_or_missing_nft_logs_one_error_and_exits_1() {
 }
 
 #[test]
+fn dcp_02_the_error_holds_the_first_line_of_nft_cut_and_escaped() {
+    let dir = tempfile::tempdir().unwrap();
+    // 7 characters, one of them ESC, then 300 zeros: the line is cut to 200 characters.
+    fake_nft(
+        dir.path(),
+        r"printf '\n Error:\033%0300d\nsecond line\n' 0 >&2",
+        1,
+    );
+    let path = path_env(dir.path());
+    let (status, stdout, _) = run(BIN, &[], &netns(&path, "hold"));
+    assert_eq!(status.code(), Some(1));
+    let entries = logs(&stdout);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0]["error"],
+        format!(
+            r"nft failed: exit status: 1: Error:\u{{1b}}{}",
+            "0".repeat(193)
+        )
+    );
+}
+
+#[test]
 fn dcp_02_invalid_variables_exit_2_before_nft_and_name_the_variable() {
     for (target, action, var, value) in [
         ("netns", "hold", "MIMIC_PROXY_UID", "0"),
