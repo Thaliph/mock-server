@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::io::Write;
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode, Output, Stdio};
 
 use mimic_core::redirect::{
     Family, HostRedirectConfig, RedirectConfig, host_rules, netns_rules, rules,
@@ -246,6 +246,24 @@ fn restore(family: Family, input: &str) -> Result<(), String> {
     written.map_err(|e| format!("{command}: cannot write rules: {e}"))
 }
 
+/// The exit status and the first line of stderr, cut and with its control characters escaped.
+fn nft_failed(output: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let line = stderr.trim_start().lines().next().unwrap_or_default();
+    let mut error = format!("nft failed: {}", output.status);
+    if !line.is_empty() {
+        error.push_str(": ");
+    }
+    for c in line.trim_end().chars().take(200) {
+        if c.is_control() {
+            error.extend(c.escape_debug());
+        } else {
+            error.push(c);
+        }
+    }
+    error
+}
+
 fn run_nft_install(input: &str) -> Result<(), String> {
     let mut child = Command::new("nft")
         .args(["-f", "-"])
@@ -263,7 +281,7 @@ fn run_nft_install(input: &str) -> Result<(), String> {
         .wait_with_output()
         .map_err(|e| format!("nft: wait failed: {}", e.kind()))?;
     if !output.status.success() {
-        return Err(format!("nft failed: {}", output.status));
+        return Err(nft_failed(&output));
     }
     written.map_err(|e| format!("nft: cannot write rules: {}", e.kind()))
 }
@@ -283,7 +301,7 @@ fn run_nft_remove() -> Result<(), String> {
     if stderr.contains("no such file or directory") || stderr.contains("does not exist") {
         return Ok(());
     }
-    Err(format!("nft failed: {}", output.status))
+    Err(nft_failed(&output))
 }
 
 /// Empties the capability sets of the calling thread, except the bounding set (spec §7.12).
