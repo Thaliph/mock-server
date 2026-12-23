@@ -127,7 +127,7 @@ Then, as root, in the directory of the archive:
 ```bash
 useradd --system --no-create-home mimic
 install -m 0755 mimic-sidecar mimic-init /usr/local/bin/
-install -m 0644 mimic-redirect.service mimic-sidecar.service /etc/systemd/system/
+install -m 0644 mimic-{redirect,sidecar,ports}.service mimic-sidecar.socket /etc/systemd/system/
 install -d -m 0755 /etc/mimic
 install -m 0644 mimic.env.example /etc/mimic/mimic.env
 install -o mimic -m 0600 /path/to/token /etc/mimic/token
@@ -185,8 +185,7 @@ Install the drop-in **before** the capture starts. An application that does not 
 certificate of the sidecar. The sidecar then does not intercept this destination until the sidecar restarts.
 
 > **Warning:** from these commands, new connections of the listed UIDs and ports go to the sidecar. If the sidecar
-> does not run, these connections are refused, unless another user holds its ports (see [Operate](#operate)). The
-> commands restart the application.
+> does not run, these connections wait (see [Operate](#operate)). The commands restart the application.
 
 ```bash
 install -D -m 0644 mimic-app.conf /etc/systemd/system/billing.service.d/mimic-app.conf
@@ -244,6 +243,11 @@ recorded. In `mock`, the sidecar closes them.
 controller. This takes usually less than 1 s. Until then, it intercepts no TLS: in `mock` it closes these calls, and in
 `discovery` they stay live and are not recorded. The same occurs at each boot.
 
+**If the sidecar does not run,** systemd holds its ports (`mimic-sidecar.socket`), and the connections of the
+application wait. The sidecar serves them after its start, for example after a restart or an upgrade. If the
+sidecar does not start, each call ends at the timeout of the application. An application with no timeout waits
+without end. No call is real.
+
 **A new TLS seed.** If the seed of the controller changes, for example because it leaked, the VM keeps the old root.
 The sidecar logs `tls ca mismatch`, and the application still trusts the old root.
 
@@ -262,9 +266,10 @@ It holds the root, the mode and the mock data of the old workload.
 
 **Other users of the VM.**
 
-> **Warning:** when the sidecar does not run, a local user can bind the ports 15001 and 15006. It then gets the
-> connections of the application, not redacted. Give no account on the VM to a user whom you do not trust with the
-> traffic of the application.
+systemd holds the ports 15001 and 15006 from early in the boot, so no other user can bind them and get the
+connections of the application. But each local user can read the redacted data on the admin port 15100. A local user
+can also bind this port while the sidecar does not run. The sidecar then does not start, and the calls of the
+application get no answer. Give no account on the VM to a user whom you do not trust with this.
 
 **The firewall of the VM.** `nftables.service` deletes all `nft` rules when it starts. Thus the units of mimic
 follow it: a stop of `nftables.service` also stops the application, and a restart also restarts it. On a VM in
@@ -281,7 +286,7 @@ directory of the new archive, as root:
 
 ```bash
 install -m 0755 mimic-sidecar mimic-init /usr/local/bin/
-install -m 0644 mimic-redirect.service mimic-sidecar.service /etc/systemd/system/
+install -m 0644 mimic-{redirect,sidecar,ports}.service mimic-sidecar.socket /etc/systemd/system/
 install -m 0644 mimic-app.conf /etc/systemd/system/billing.service.d/mimic-app.conf
 systemctl daemon-reload
 systemctl restart mimic-redirect.service
@@ -291,8 +296,8 @@ Install the drop-in for each unit that has it.
 
 **Stop the capture.**
 
-> **Warning:** if you only stop `mimic-sidecar.service`, the rules stay. The listed connections are then refused,
-> unless another user holds the ports of the sidecar.
+> **Warning:** if you only stop `mimic-sidecar.service`, the rules stay. The listed connections then wait and get no
+> answer.
 
 To run the application without mimic, do all these steps. Remove the drop-in of each unit first. With the
 drop-in, the next start of the application starts the capture again, and a stop of `mimic-redirect.service` also
@@ -302,6 +307,7 @@ stops the application.
 rm /etc/systemd/system/billing.service.d/mimic-app.conf
 systemctl daemon-reload
 systemctl disable --now mimic-sidecar.service mimic-redirect.service
+systemctl stop mimic-sidecar.socket
 MIMIC_REDIRECT_TARGET=host MIMIC_REDIRECT_ACTION=remove /usr/local/bin/mimic-init
 systemctl restart billing.service
 ```
@@ -319,8 +325,10 @@ request of the VM listener, with `listener: vm`, and counts it in `mimic_vm_api_
 | `report push failed` with `status` 403 | No `MimicWorkload` of this namespace has this `spec.deployment` and this `spec.vm.serviceAccountName`. Or the token is not bound to a Secret. |
 | A certificate error | `MIMIC_CONTROLLER_CA` or `MIMIC_CONTROLLER_SERVER_NAME` is not correct. |
 | Connection timeouts to the controller | The source address is not in `vm.sourceRanges`, or the node of the `NodePort` runs no ready controller pod. |
-| All connections of the application are refused | The sidecar does not run. Read its log, or stop the capture. |
-| The sidecar log says that the address is in use | Another process holds the port 15001 or 15006. Find it with `ss -ltnp` as root and stop it. It can get the traffic of the application ([Operate](#operate)). |
+| All connections of the application get no answer | The sidecar does not run. Read its log, or stop the capture. |
+| The sidecar log says that the address is in use | Another process holds the admin port 15100. Find it with `ss -ltnp` as root and stop it. |
+| `mimic-sidecar.socket` fails, and the application does not start | Another process holds the port 15001 or 15006. Find it with `ss -ltnp` as root and stop it. Then start the application. |
+| The sidecar log names `LISTEN_FDS` or `LISTEN_FDNAMES` | The addresses of `mimic-sidecar.socket` are not the ones of `MIMIC_INBOUND_ADDRS` and `MIMIC_OUTBOUND_ADDRS`. Remove these variables from `mimic.env`, or change the unit too. |
 | Clients cannot reach the application | The firewall of the VM drops the connection of the client, or the loopback connection of the sidecar (step 5). |
 | The application stopped, or it does not start | `nftables.service` or `mimic-redirect.service` was stopped: start it, then start the application. Or `mimic-redirect.service` failed, so the rules are not installed: read its log. To start the application without mimic, stop the capture. |
 | `start request repeated too quickly` in the log of `mimic-redirect.service` | More than 5 starts in 10 s, for example by a tool that restarts `nftables.service` many times. The application stays stopped. Run `systemctl reset-failed mimic-redirect.service billing.service`, then start the application. |

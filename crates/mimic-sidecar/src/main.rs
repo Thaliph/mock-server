@@ -16,6 +16,7 @@ use mimic_sidecar::discovery::{Discovery, DiscoveryConfig, ShipConfig};
 use mimic_sidecar::egress::{EgressConfig, EgressMetrics, Puller, Snapshot};
 use mimic_sidecar::gateway::{self, config::Role};
 use mimic_sidecar::limits;
+use mimic_sidecar::listen_fds::{self, Passed};
 use mimic_sidecar::listener::{self, Direction, Shared, TunnelConfig, TunnelMetrics};
 use mimic_sidecar::load::{LoadConfig, Marker};
 use mimic_sidecar::mesh::{Follower, MeshConfig, MeshState};
@@ -53,6 +54,11 @@ fn main() -> ExitCode {
     };
     let (probes, tls, discovery, ship, egress, mode, pod, load, mesh, external) = match role {
         Role::External => {
+            // First: it must see the descriptors as systemd passed them.
+            let sockets = match listen_fds::take(&env, &tunnel, listener::pod_has_ipv6()) {
+                Ok(sockets) => sockets,
+                Err(e) => return mimic_runtime::config_failure(BINARY, &e),
+            };
             if let Err(e) = validate_external(&env) {
                 return mimic_runtime::config_failure(BINARY, &e);
             }
@@ -91,7 +97,10 @@ fn main() -> ExitCode {
                 None,
                 None,
                 MeshConfig::default(),
-                Some(ExternalOpts { notify_socket }),
+                Some(ExternalOpts {
+                    notify_socket,
+                    sockets,
+                }),
             )
         }
         Role::Sidecar => {
@@ -167,6 +176,8 @@ fn main() -> ExitCode {
 
 struct ExternalOpts {
     notify_socket: Option<OsString>,
+    /// The proxy listeners that systemd passed.
+    sockets: Option<Passed>,
 }
 
 #[tokio::main]
@@ -234,7 +245,7 @@ async fn run(
     mock.register(&mut metrics);
     mock.set_passthrough(passthrough);
     let external_target = external.as_ref().and_then(|_| egress.target.clone());
-    let notify_socket = external.and_then(|e| e.notify_socket);
+    let (notify_socket, sockets) = external.map_or((None, None), |e| (e.notify_socket, e.sockets));
     let puller =
         Puller::new(egress, egress_metrics, snapshot.clone()).map_err(std::io::Error::other)?;
     let metrics = Arc::new(metrics);
@@ -256,9 +267,16 @@ async fn run(
     // The listeners are bound before the admin listener serves, so `/readyz` answers 200 only
     // once they accept connections.
     listener::raise_fd_limit();
-    let ipv6 = listener::pod_has_ipv6();
-    let inbound = listener::bind_all(Direction::Inbound, &tunnel.inbound, ipv6)?;
-    let outbound = listener::bind_all(Direction::Outbound, &tunnel.outbound, ipv6)?;
+    let (inbound, outbound) = match sockets {
+        Some(sockets) => sockets.into_listeners()?,
+        None => {
+            let ipv6 = listener::pod_has_ipv6();
+            (
+                listener::bind_all(Direction::Inbound, &tunnel.inbound, ipv6)?,
+                listener::bind_all(Direction::Outbound, &tunnel.outbound, ipv6)?,
+            )
+        }
+    };
     let bound: Vec<_> = inbound.iter().chain(&outbound).map(|(_, a)| *a).collect();
     let listener = admin::bind(config.admin_addr).await?;
     let mut forbidden = bound.clone();
