@@ -5,7 +5,7 @@
     python3 -I scripts/ci_plan.py --event push --changed FILE           # FILE: NUL-separated paths, empty -> full
 
 Prints one `key=true|false` line per output, for $GITHUB_OUTPUT. A file sets one or more categories
-(rust, image, chart, e2e, workflows, tooling, docs, spec, trivy); a file outside every category and
+(rust, image, chart, e2e, workflows, tooling, docs, spec, trivy, compose); a file outside every category and
 special path set sets `other`. A job's gate is set when one of its categories or special inputs is.
 Everything is set (`full`) for `other`, `workflows`, any event other than `pull_request` or `push`,
 and an empty changed-file list: an unknown change runs every job. The rules only add categories, so
@@ -17,7 +17,7 @@ import argparse
 import sys
 from pathlib import Path
 
-CATEGORIES = ("rust", "image", "chart", "e2e", "workflows", "tooling", "docs", "spec", "trivy")
+CATEGORIES = ("rust", "image", "chart", "e2e", "workflows", "tooling", "docs", "spec", "trivy", "compose")
 
 # A path starts with one of the prefixes (a directory of the repository) or is one of the files.
 RUST_PREFIXES = ("crates/", "fuzz/")
@@ -80,6 +80,11 @@ CHART_FILES = frozenset(
 E2E_PREFIXES = ("scripts/e2e/",)
 E2E_FILES = frozenset({"scripts/e2e.sh", "scripts/e2e-gateway.sh", "scripts/e2e-load.sh", "scripts/e2e-vm.sh", "scripts/test_e2e_suites.py"})
 
+# The Docker Compose example, its suite and the wiki page whose commands the suite runs (DCP-19). scripts/e2e/compose/ is
+# no input of the kind suites.
+COMPOSE_PREFIXES = ("examples/docker-compose/", "scripts/e2e/compose/")
+COMPOSE_FILES = frozenset({"scripts/e2e-compose.sh", "scripts/e2e-compose-vm.sh", "docs/wiki/Docker-Compose.md"})
+
 # Everything under .github (except narrowed workflow/scan files) is a workflow concern: it sets `full`
 # (see below). So does the classifier itself: a pull request or push that changes it runs every job.
 WORKFLOW_PREFIXES = (".github/",)
@@ -121,13 +126,14 @@ GATES = {
     "security": ("rust", "workflows"),
     "cooldown": ("rust",),
     "hooks": ("tooling",),
-    "docs": ("docs", "spec", "chart"),
-    # The chart stage runs before e2e, so it runs whenever the images are built for e2e.
-    "chart": ("chart", "spec", "image", "e2e"),
+    "docs": ("docs", "spec", "chart", "compose"),
+    # The chart stage runs before e2e, so it runs whenever the images are built for e2e. It also checks the pins of the example.
+    "chart": ("chart", "spec", "image", "e2e", "compose"),
     "trivy_config": ("chart", "image", "trivy"),
-    "image": ("image", "chart", "e2e", "trivy"),
+    "image": ("image", "chart", "e2e", "trivy", "compose"),
     "e2e": ("image", "chart", "e2e"),
     "e2e_load": ("image", "chart", "e2e"),
+    "e2e_compose": ("image", "e2e", "compose"),
 }
 
 # The e2e-autoscaling job (ADM-70, #455): the example, its script and the shared e2e apps, the chart's Prometheus templates and
@@ -200,7 +206,9 @@ def categories_of(path):
         cats.add("image")
     if path.startswith(CHART_PREFIXES) or path in CHART_FILES:
         cats.add("chart")
-    if path.startswith(E2E_PREFIXES) or path in E2E_FILES:
+    if path.startswith(COMPOSE_PREFIXES) or path in COMPOSE_FILES:
+        cats.add("compose")
+    elif path.startswith(E2E_PREFIXES) or path in E2E_FILES:
         cats.add("e2e")
     if (path.startswith(WORKFLOW_PREFIXES) and path not in WORKFLOW_SCAN_FILES) or path in WORKFLOW_FILES:
         cats.add("workflows")
@@ -257,7 +265,9 @@ def classify(event, paths):
     result["gate_codeql_actions"] |= workflow_scan
     result["gate_security"] |= workflow_scan
     result["gate_vendored_ui"] = full or any(under(p, VENDORED_UI_DIRS, VENDORED_UI_FILES) for p in paths)
-    result["gate_e2e_autoscaling"] = full or any(under(p, AUTOSCALING_DIRS, AUTOSCALING_FILES) for p in paths)
+    result["gate_e2e_autoscaling"] = full or any(
+        under(p, AUTOSCALING_DIRS, AUTOSCALING_FILES) and not p.startswith(COMPOSE_PREFIXES) for p in paths
+    )
     # The job tests the archive of the vm-archive job, which runs on the image gate.
     result["gate_vm_boot"] = full or any(under(p, VM_BOOT_DIRS, VM_BOOT_FILES) for p in paths)
     # The job needs the image and chart stages (its `needs` in ci.yml).
