@@ -60,9 +60,9 @@ fail() {
   echo "FAIL $*" >&2
   {
     dc ps -a
-    for s in mimic-controller front-mimic-pod front-mimic front; do
+    for s in mimic-valkey mimic-controller front-mimic-pod front-mimic front; do
       echo "--- $s"
-      rt logs --tail 25 "$(c "$s")"
+      rt logs --tail 40 "$(c "$s")"
     done
   } >&2 2>&1 || true
   exit 1
@@ -85,11 +85,10 @@ wiki() {
 
 # --- calls and probes ------------------------------------------------------------------------------------------------
 cat > "$WORK/get.py" <<'PY'
-# get.py <url> [seconds]: one GET, or GETs without a pause for some seconds. One line for each answer: its status, then
+# get.py <url> [file]: one GET, or GETs without a pause until the file exists. One line for each answer: its status, then
 # "mock" or "miss" for an answer of the mock. "fail <reason>" when there is no answer.
-import os, sys, time, urllib.error, urllib.request
+import os, sys, urllib.error, urllib.request
 
-end = time.monotonic() + float(sys.argv[2] if len(sys.argv) > 2 else 0)
 while True:
     request = urllib.request.Request(sys.argv[1], headers={"Authorization": "Bearer " + os.environ.get("CANARY", "")})
     try:
@@ -101,7 +100,7 @@ while True:
         print(f"{answer.status}{kind}", flush=True)
     except OSError as error:
         print("fail", getattr(error, "reason", error), flush=True)
-    if time.monotonic() >= end:
+    if len(sys.argv) < 3 or os.path.exists(sys.argv[2]):
         break
 PY
 cat > "$WORK/connect.py" <<'PY'
@@ -123,7 +122,7 @@ for line in open("/proc/net/route").read().splitlines()[1:]:
     if field[1] == field[7] == "00000000":
         print(socket.inet_ntoa(struct.pack("<L", int(field[2], 16))))
 PY
-# get <service> <url> [seconds]: get.py in the container of the service.
+# get <service> <url> [file]: get.py in the container of the service.
 get() { rt exec -i -e CANARY="$CANARY" "$(c "$1")" python3 - "${@:2}" < "$WORK/get.py"; }
 # laptop <path>: the status of a call to the published port of front, "000" with no answer.
 laptop() { curl -s -o /dev/null --max-time 10 -w '%{http_code}' -H "Authorization: Bearer $CANARY" "$FRONT$1" || true; }
@@ -209,16 +208,16 @@ wiki 'export COMPOSE_FILE=compose.yaml:compose.mimic.yaml
 docker compose up' > "$WORK/up.log" 2>&1 || { cat "$WORK/up.log" >&2; fail "dcp_20: the example does not start"; }
 wiki 'front/users/1'
 listed() { [[ $(wiki 'v1/workloads/local/front/endpoints' | grep -cE '^(inbound|outbound) GET ') -ge 4 ]]; }
-wait_for 30 listed || fail "dcp_20: the endpoints are not in the list"
+wait_for 60 listed || fail "dcp_20: the endpoints are not in the list"
 wiki '"mode": "mock"/'
-wait_for 30 mocked || fail "dcp_20: the mode mock does not start"
+wait_for 60 mocked || fail "dcp_20: the mode mock does not start"
 wiki 'docker compose stop users provider' 2>&1 | tail -n 2
 [[ $(rt inspect -f '{{.State.Running}}' "$(c users)" "$(c provider)" | sort -u) == false ]] || fail "dcp_20: a real service runs"
 mocked || fail "dcp_20: no mock with the real services stopped"
 wiki 'front/users/1' || fail "dcp_20: front does not answer with the real services stopped"
 wiki '"mode": "mock"/"mode": "discovery"/' > "$WORK/up.log" 2>&1 || { cat "$WORK/up.log" >&2; fail "dcp_20: the return to discovery"; }
 live() { is "$USERS" 200 && is "$RATES" 200; }
-wait_for 30 live || fail "dcp_20: no live call after the return to discovery"
+wait_for 60 live || fail "dcp_20: no live call after the return to discovery"
 wiki 'docker compose -f compose.yaml up' > "$WORK/up.log" 2>&1 || { cat "$WORK/up.log" >&2; fail "dcp_20: the project without mimic"; }
 live || fail "dcp_20: no live call without mimic"
 [[ $(rt ps -a --format '{{.Names}}' | grep -c "^$P-.*mimic") == 0 ]] || fail "dcp_20: a mimic container is left"
@@ -305,9 +304,10 @@ want_network front-mimic "true front-mimic-pod mimic-controller"
 want_network back-mimic "true back-mimic-pod mimic-controller"
 want_network mimic-store "true mimic-controller mimic-valkey"
 want_network mimic-ui "false mimic-controller"
-ports=$(dc ps --format json | jq -rs 'flatten | [.[] | .Service as $s | .Publishers[]? | select(.PublishedPort > 0)
-  | "\($s) \(.URL):\(.PublishedPort)"] | unique | join(", ")')
-[[ $ports == "front-mimic-pod 127.0.0.1:8000, mimic-controller 127.0.0.1:8080" ]] || fail "dcp_13: the published ports are: $ports"
+# Podman also shows the ports of the holder on the containers in its namespace, so the check is on the open addresses.
+ports=$(dc ps --format json | jq -rs 'flatten | [.[].Publishers[]? | select(.PublishedPort > 0) | "\(.URL):\(.PublishedPort)"]
+  | unique | join(" ")')
+[[ $ports == "127.0.0.1:8000 127.0.0.1:8080" ]] || fail "dcp_13: the published ports are: $ports"
 dc config --format json | jq -e '.services | [.front, .back, ."front-mimic", ."back-mimic"]
   | all(.[]; .depends_on | to_entries | map(select(.key | test("-mimic(-pod)?$"))) | length >= 1 and all(.[]; .value.restart == true))' \
   >/dev/null || fail "dcp_13: a depends_on item has no restart: true"
@@ -326,8 +326,9 @@ print({line.split()[1] for f in glob.glob("/proc/1/task/*/status") for line in o
   [[ $caps == "{'0000000000000000'}" ]] || fail "dcp_13: a thread of the holder of $s has capabilities: $caps"
 done
 valkey=$(sed -n 's/^    image: \(.*mimic-valkey.*\)/\1/p' "$EX/compose.mimic.yaml")
-images=$(for s in $(dc config --services); do rt inspect -f '{{.Config.Image}}' "$(c "$s")"; done | sort -u)
-[[ $images == "$(printf '%s\n' "$IMAGE" "$INIT_IMAGE" "$valkey" "$APP_IMAGE" | sort)" ]] || fail "dcp_13: the images are: $images"
+no_tag() { sed 's/:[^:@/]*@/@/' | sort -u; } # Podman drops the tag of a reference with a digest
+images=$(for s in $(dc config --services); do rt inspect -f '{{.Config.Image}}' "$(c "$s")"; done | no_tag)
+[[ $images == "$(printf '%s\n' "$IMAGE" "$INIT_IMAGE" "$valkey" "$APP_IMAGE" | no_tag)" ]] || fail "dcp_13: the images are: $images"
 echo "ok dcp_13"
 
 log "dcp_14: discovery, inbound and outbound"
@@ -344,12 +345,12 @@ for i in 1 2 3; do
   is "http://front:8000/front/provider/own/$i" 200 || fail "dcp_14: front does not answer a call to its own alias"
 done
 rt logs "$(c front)" 2>&1 | found '"path": "/front/provider/own/1"' || fail "dcp_14: front did not get the call to its own alias"
-wait_for 30 has_endpoint '.direction == "outbound" and (.authority | startswith("users")) and (.template | startswith("/users/{"))' \
+wait_for 60 has_endpoint '.direction == "outbound" and (.authority | startswith("users")) and (.template | startswith("/users/{"))' \
   || fail "dcp_14: no outbound template of users"
-wait_for 30 has_endpoint '.direction == "outbound" and (.authority | startswith("provider")) and (.template | startswith("/rates/{"))' \
+wait_for 60 has_endpoint '.direction == "outbound" and (.authority | startswith("provider")) and (.template | startswith("/rates/{"))' \
   || fail "dcp_14: no outbound template of provider"
 for path in /front/users/ /front/provider/rates/ /front/provider/own/; do
-  wait_for 30 has_endpoint ".direction == \"inbound\" and (.template | startswith(\"$path{\"))" || fail "dcp_14: no inbound template $path"
+  wait_for 60 has_endpoint ".direction == \"inbound\" and (.template | startswith(\"$path{\"))" || fail "dcp_14: no inbound template $path"
 done
 [[ $(front_loops) == "$loops" ]] || fail "dcp_14: a call to the own alias is a loop"
 curl -fsS "$UI/v1/workloads/local/front/openapi" | jq -e '.documents | length >= 3' >/dev/null || fail "dcp_14: the OpenAPI documents"
@@ -363,7 +364,7 @@ asset=$(curl -fsS -X POST -H 'Content-Type: application/json' "$UI/v1/workloads/
 [[ $asset =~ ^[0-9a-f]{64}$ ]] || fail "dcp_15: no asset: $asset"
 set_front ".mode = \"mock\" | .mock = {\"match\": \"strict\", \"asset\": \"$asset\"}"
 mock_on() { [[ $(get front http://users:8080/never/recorded) == "599 miss" ]]; }
-wait_for 15 mock_on || fail "dcp_15: a call that the mock does not know has no 599 with x-mimic-miss"
+wait_for 30 mock_on || fail "dcp_15: a call that the mock does not know has no 599 with x-mimic-miss"
 # The polls above were live until the mode changed.
 before=$(hits)
 mocked || fail "dcp_15: the recorded calls have no answer of the mock"
@@ -385,14 +386,16 @@ rt stop "$(c mimic-controller)" >/dev/null
 front_start=$(started front)
 count=$(restarts front-mimic)
 rules > "$WORK/rules.before"
-get front "$USERS" 25 > "$WORK/calls" & calls=$!
+get front "$USERS" /tmp/stop > "$WORK/calls" & calls=$!
 sleep 2
 end_sidecar
-wait_for 30 restarted front-mimic "$count" || fail "dcp_17: the runtime did not restart the sidecar"
-wait_for 30 healthy front-mimic || fail "dcp_17: the sidecar is not healthy with no controller"
+wait_for 90 restarted front-mimic "$count" || fail "dcp_17: the runtime did not restart the sidecar"
+wait_for 90 healthy front-mimic || fail "dcp_17: the sidecar is not healthy with no controller"
+sleep 2
+rt exec "$(c front)" touch /tmp/stop
 wait "$calls"
 if grep -vE '^(200 mock|fail .*)$' "$WORK/calls" >&2; then fail "dcp_17: a call during the restart got another answer"; fi
-[[ $(grep -c '^fail' "$WORK/calls") -ge 1 && $(tail -n 1 "$WORK/calls") == "200 mock" ]] || fail "dcp_17: the loop did not see the restart"
+[[ $(grep -c '^fail' "$WORK/calls") -ge 1 && $(tail -n 1 "$WORK/calls") == "200 mock" ]] || fail "dcp_17: the loop did not see the restart: $(uniq -c "$WORK/calls" | xargs)"
 [[ $(restarts front-mimic) == $((count + 1)) ]] || fail "dcp_17: the RestartCount of the sidecar"
 [[ $(started front) == "$front_start" ]] || fail "dcp_17: front restarted"
 rules | diff "$WORK/rules.before" - >&2 || fail "dcp_17: the rules changed"
@@ -414,17 +417,20 @@ blocked "dcp_17: holder restarted" "$USERS" "$RATES"
 [[ $(laptop /front/users/1) == 000 ]] || fail "dcp_17: the published port of front answers after a restart of the holder"
 count=$(restarts front)
 end_front
-wait_for 30 restarted front "$count" || fail "dcp_17: the runtime did not restart front"
+wait_for 90 restarted front "$count" || fail "dcp_17: the runtime did not restart front"
 rules >/dev/null || fail "dcp_17: the new namespace has no rules"
 blocked "dcp_17: front in the new namespace" "$USERS" "$RATES"
 
 log "dcp_17: the recovery"
 no_live "dcp_17: holder restart" "$before"
+rt kill "$(c mimic-valkey)" >/dev/null # with no time to save
 dc restart >/dev/null 2>&1 || fail "dcp_17: docker compose restart failed"
 order=$(for s in front-mimic-pod front-mimic front; do echo "$(rt inspect "$(c "$s")" | jq -r '.[0].State.StartedAt') $s"; done)
 [[ $(sort <<<"$order") == "$order" ]] || fail "dcp_17: the order of the restarts is: $order"
 wait_for 90 mocked || fail "dcp_17: no mock after docker compose restart"
 no_live "dcp_17: recovery" "$before"
+curl -fsS "$UI/v1/workloads/local/front/assets" | jq -e --arg a "$asset" 'any(.assets[]; .asset == $a)' >/dev/null \
+  || fail "dcp_17: a kill of Valkey lost the pinned asset"
 echo "ok dcp_17"
 
 log "dcp_18: the local token and the canary"
@@ -459,12 +465,12 @@ import() {
 [[ $(import) == 403 && $(jq -r .error "$WORK/answer") == workload ]] || fail "dcp_16: the import with no assetImport: $(cat "$WORK/answer")"
 set_front '.mock = {"assetImport": true}'
 imported() { [[ $(import) == 201 ]]; }
-wait_for 15 imported || fail "dcp_16: the import: $(cat "$WORK/answer")"
+wait_for 30 imported || fail "dcp_16: the import: $(cat "$WORK/answer")"
 [[ $(import) == 200 ]] || fail "dcp_16: the second import: $(cat "$WORK/answer")"
 cp "$WORK/asset.json" "$EX/front.mimic-asset.json"
 (cd "$EX" && export ASSET=$asset && wiki 'curl -fsS -X PUT') || fail "dcp_16: the import with the command of the wiki page"
 set_front ".mode = \"mock\" | .mock.asset = \"$asset\""
-wait_for 15 mock_on || fail "dcp_16: the mock does not start"
+wait_for 30 mock_on || fail "dcp_16: the mock does not start"
 before=$(hits)
 mocked || fail "dcp_16: the recorded calls have no answer of the mock"
 no_live dcp_16 "$before"

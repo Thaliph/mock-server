@@ -43,7 +43,7 @@ services:
     <<: *mimic
     image: ghcr.io/thaliph/mimic-valkey:20261202-cc1b781@sha256:80be63306e1f7dbf83e0b16b95f7d0d25aa6af71d3ead62c14f512a3d048fcd9
     user: "999:1000"                     # with no capability, the entrypoint cannot change the user
-    command: [valkey-server, --protected-mode, "no", --dir, /data]
+    command: [valkey-server, --protected-mode, "no", --dir, /data, --appendonly, "yes"]
     networks: [mimic-store]
     volumes: ["mimic-valkey:/data"]
     healthcheck:

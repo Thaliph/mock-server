@@ -135,9 +135,10 @@ that it recorded. For another request, `front` gets the status `599`: see [Mock 
 
 **5. Stop the real services.** A stopped service has no name on the network, so `front` cannot find `users`. The file
 `compose.offline.yaml` gives the names `users` and `provider` an address that no host uses. The sidecar answers and
-never connects to it. Use this file only in `mock`:
+never connects to it. Use this file only in `mock`. `docker compose down` keeps the recordings: they are in volumes.
 
 ```bash
+docker compose down
 export COMPOSE_FILE=compose.yaml:compose.mimic.yaml:compose.offline.yaml
 docker compose up -d --wait
 docker compose stop users provider
@@ -154,6 +155,7 @@ curl -fsS http://localhost:8000/front/provider/rates/1
 
 ```bash
 sed -i 's/"mode": "mock"/"mode": "discovery"/' mimic/workloads.json
+docker compose down
 export COMPOSE_FILE=compose.yaml:compose.mimic.yaml
 docker compose up -d --wait
 ```
@@ -274,6 +276,10 @@ The recovery is always this command, with the same `COMPOSE_FILE`:
 ```bash
 docker compose restart
 ```
+
+**A change of the holder.** If you change the holder in the override file, for example its `ports`, or if you use a new
+version of mimic, do `docker compose down` and then `docker compose up -d --wait`. Podman cannot replace a holder while
+other containers use its network.
 
 `docker compose up -d` does not repair the project after a restart of the holder, because each container runs.
 

@@ -276,7 +276,7 @@ services:
     <<: *mimic
     image: ghcr.io/thaliph/mimic-valkey@sha256:<digest>
     user: "999:1000"      # as the chart: with cap_drop ALL, the entrypoint cannot change the user
-    command: ["valkey-server", "--protected-mode", "no", "--dir", "/data"]
+    command: ["valkey-server", "--protected-mode", "no", "--dir", "/data", "--appendonly", "yes"]
     networks: [mimic-store]
     volumes: [mimic-valkey:/data]
 

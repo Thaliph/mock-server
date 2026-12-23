@@ -8,7 +8,8 @@ repo=/home/dev/repo
 fail() { echo "FAIL $*" >&2; exit 1; }
 # dev <command>: a shell command of the user dev, in the repository, with the runtime directory of the login session.
 dev() {
-  runuser -u dev -- env HOME=/home/dev XDG_RUNTIME_DIR="/run/user/$(id -u dev)" IMAGE="$IMAGE" INIT_IMAGE="$INIT_IMAGE" \
+  runuser -u dev -- env HOME=/home/dev XDG_RUNTIME_DIR="/run/user/$(id -u dev)" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u dev)/bus" IMAGE="$IMAGE" INIT_IMAGE="$INIT_IMAGE" \
     bash -c "cd $repo && $1"
 }
 
