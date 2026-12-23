@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use hkdf::Hkdf;
 use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::Secret;
@@ -89,6 +91,28 @@ impl Seed {
                 ByteString(created.to_string().into_bytes()),
             ),
         ])
+    }
+
+    /// The seed of the file `state/seed` of local mode (§7.12), if it holds a valid one.
+    pub fn from_json(bytes: &[u8]) -> Option<Seed> {
+        let file: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let seed = STANDARD.decode(file.get("seed")?.as_str()?).ok()?;
+        // Later, the dates of the roots do not fit in a certificate.
+        let created = u32::try_from(file.get("created")?.as_u64()?).ok()?;
+        Some(Seed {
+            bytes: Zeroizing::new(seed.try_into().ok()?),
+            created: UNIX_EPOCH + Duration::from_secs(created.into()),
+        })
+    }
+
+    pub fn to_json(&self) -> Vec<u8> {
+        let created = self
+            .created
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        serde_json::json!({"seed": STANDARD.encode(&self.bytes[..]), "created": created})
+            .to_string()
+            .into_bytes()
     }
 }
 
@@ -280,6 +304,10 @@ impl SeedMetrics {
         );
         metrics
     }
+
+    pub fn set_loaded(&self) {
+        self.loaded.set(1);
+    }
 }
 
 /// How often the Secret is read again, to follow a seed replaced by someone else.
@@ -338,7 +366,7 @@ async fn reconcile(
     if slot.set(seed) {
         tracing::info!(secret = name, "tls seed loaded");
     }
-    metrics.loaded.set(1);
+    metrics.set_loaded();
     Ok(())
 }
 

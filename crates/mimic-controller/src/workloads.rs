@@ -614,7 +614,7 @@ pub fn vm_of(object: &DynamicObject) -> Option<String> {
     valid_subdomain(sa).then(|| sa.to_string())
 }
 
-fn valid_subdomain(s: &str) -> bool {
+pub fn valid_subdomain(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 253
         && s.split('.').all(|label| {
@@ -628,7 +628,7 @@ fn valid_subdomain(s: &str) -> bool {
         })
 }
 
-fn entry(object: &DynamicObject) -> Option<Entry> {
+pub fn entry(object: &DynamicObject) -> Option<Entry> {
     let spec = object.data.get("spec")?;
     let deployment = spec.get("deployment")?.as_str()?;
     let strings = |section: &str, field: &str| -> Vec<String> {
