@@ -165,7 +165,7 @@ impl KubeSink {
 }
 
 /// The body of the status apply: what the controller owns of the status.
-fn status_body(
+pub fn status_body(
     name: &str,
     discovery: &Value,
     mode: &Value,

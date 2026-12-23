@@ -1,4 +1,5 @@
-//! VM listener routes and Secret-bound JWT claim extraction (spec §7.11, VM-04, VM-05).
+//! Router of the VM listener and of the local listener, and Secret-bound JWT claim extraction (spec §7.11,
+//! §7.12, VM-04, VM-05, DCP-07).
 
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ use super::{ENDPOINT, Peer, REPORT_ENDPOINT, SidecarApi, valid_name};
 /// Maximum length of the base64url-encoded JWT payload read on step 4 (§7.11).
 pub(super) const MAX_JWT_PAYLOAD: usize = 8 * 1024;
 
-/// Router for the VM listener: serves only the three routes of §7.11.
+/// Router for external sidecars: serves only the three routes of §7.11.
 pub fn router(api: Arc<SidecarApi>) -> Router {
     Router::new()
         .route(
