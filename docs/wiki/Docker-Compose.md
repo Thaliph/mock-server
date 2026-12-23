@@ -10,6 +10,21 @@ necessary. mimic does three things for a service that you select:
 
 You do not change your services or your compose file. You add a second compose file, the *override file*.
 
+> **Warning: for development only.** This is what mimic does on your machine in this mode:
+>
+> - **It does not change the machine.** It writes no firewall rule, route, file or certificate of the machine. Its
+>   firewall rules exist only in the network namespace of the service that you select, and they go away with it.
+> - **One container for each selected service, the holder, has the capability `NET_ADMIN`,** to write these rules. It
+>   removes its capabilities after that. No container is `privileged`, and none gets the socket of Docker or Podman.
+> - **It opens one port:** `127.0.0.1:8080`, the UI, with no password. The ports of your service stay the same.
+> - **It decrypts the HTTPS calls of the selected service.** It makes a CA for that. Only the selected service trusts
+>   this CA, through environment variables. The key is in the volume `mimic-state`, not encrypted.
+> - **It records HTTP:** paths, headers, the types of the fields, and some sample messages. It replaces known credentials
+>   and personal data before it stores them, but it cannot know each secret. Do not use real secrets or the data of real
+>   users. For another protocol, for example a database, it records the address and the number of bytes, not the content.
+> - **It adds no encryption between your services** (no mTLS).
+> - **In `mock`, a database is still the real one:** see [Databases, brokers and WebSockets](#databases-brokers-and-websockets).
+
 mimic adds these containers to the project. In this list, `front` is the service that you select:
 
 | Container | Work |
@@ -26,7 +41,7 @@ mimic adds these containers to the project. In this list, `front` is the service
 | Linux on `amd64` with Docker Engine, or with rootless Podman 6 or later | Docker Engine 29.10, Podman 6.2.1 |
 | Docker Compose 2.24.4 or later (also with Podman) | 5.8.1 |
 | `git`, `curl` and `jq` for the commands of this page | |
-| The ports 8000 and 8080 of `localhost` are free | |
+| The port 8080 of `localhost` is free, and 8000 for the example | |
 
 **Not supported:** Docker Desktop, macOS, Windows, rootful Podman, Podman before version 6 and `podman-compose` (the
 Python tool). mimic images for `arm64` exist, but no test of this page runs on `arm64`.
@@ -76,8 +91,6 @@ Add it to the bind mounts of your services if they do not have it.
 
 > **Warning:** read these limits before the first command.
 >
-> - **Do not use this mode for production or with real secrets.** mimic hides credentials before it stores data. It
->   cannot know each secret of your application.
 > - **A user who can run `docker` or `podman` commands can read all data of mimic**, also its keys.
 > - **The services that you intercept can call the UI.** They can read the recordings and add one. The UI is open on
 >   `localhost` only, not on your network.
@@ -86,7 +99,65 @@ Add it to the bind mounts of your services if they do not have it.
 > - **After a restart of the daemon or of the laptop,** some first calls can be real, because no order of start exists.
 >   Do `docker compose restart` before you use a project in `mock`.
 > - All sidecars of a project use one token. Use one project for each developer.
-> - The keys of mimic are files in the volume `mimic-state`, not encrypted.
+
+## Add mimic to your project
+
+Do this in the directory of your `compose.yaml`. You do not change this file. The commands below select the service
+`api`, which has the port 8001. Replace `api` and `8001` with the name and the port of your service.
+
+**1. Copy two items of the example:** the override file and the directory `mimic`. `MIMIC` is your clone of this
+repository:
+
+```bash
+cp -R "$MIMIC/examples/docker-compose/compose.mimic.yaml" "$MIMIC/examples/docker-compose/mimic" .
+```
+
+**2. Change the copy.** The example selects the service `front`, on the network `web`, with the port 8000:
+
+```bash
+sed -i -e 's/front/api/g' -e 's/8000:8000/8001:8001/' -e 's/web: {/default: {/' -e '/only for a private CA/d' \
+  compose.mimic.yaml mimic/workloads.json
+```
+
+These are the changes:
+
+```diff
+-  front-mimic-pod:
++  api-mimic-pod:
+-    ports: ["127.0.0.1:8000:8000"]       # the ports of your service
++    ports: ["127.0.0.1:8001:8001"]
+     networks:
+-      web: {aliases: [front]}            # the networks of your service. With no "networks" key: default
++      default: {aliases: [api]}
+-  front-mimic:                           # and the same for its keys, its network and its volume
++  api-mimic:
+-      - provider-ca:/etc/ssl/certs:ro    # only for a private CA
+-      provider: {condition: service_healthy}         # only for a private CA
+-  front:
++  api:
+-      "metadata": {"name": "front"},     # in mimic/workloads.json
+-      "spec": {"deployment": "front", "mode": "discovery"}
++      "metadata": {"name": "api"},
++      "spec": {"deployment": "api", "mode": "discovery"}
+```
+
+**3. Start the project with the two files.** The UI is on <http://localhost:8080/ui/>:
+
+```bash
+export COMPOSE_FILE=compose.yaml:compose.mimic.yaml
+docker compose up -d --wait
+```
+
+**4. To remove mimic,** stop the project, start it without the override file, and delete the volumes of mimic. The volumes
+of your services stay. Here `myapp` is the name of the project: `docker compose ls` shows it.
+
+```bash
+docker compose down
+unset COMPOSE_FILE
+docker compose up -d --wait
+docker volume rm myapp_mimic-valkey myapp_mimic-state myapp_mimic-shared myapp_api-mimic-trust
+rm -r compose.mimic.yaml mimic
+```
 
 ## Try the example
 
@@ -180,23 +251,14 @@ export COMPOSE_FILE=compose.yaml:compose.mimic.yaml
 docker compose down -v --remove-orphans
 ```
 
-## Add mimic to your project
+## More about your project
 
-Copy `compose.mimic.yaml` and the directory `mimic` of the example next to your `compose.yaml`. Then change the copy.
-Here `<svc>` is the name of your service.
-
-1. Replace `front` with `<svc>` in the names of the services, the network and the volume, and in `MIMIC_WORKLOAD`.
-2. Set `ports` of `<svc>-mimic-pod` to the `ports` of `<svc>`.
-3. Set `networks` of `<svc>-mimic-pod` to the networks of `<svc>`, each with the alias `<svc>`. Keep `<svc>-mimic`. If
-   `<svc>` has no `networks`, its network is `default`.
-4. Remove the two lines with the comment `only for a private CA`.
-5. Set `metadata.name` and `spec.deployment` to `<svc>` in `mimic/workloads.json`.
-
-`<svc>` uses the network of the holder. Thus the runtime refuses some keys on `<svc>`, and they go to the holder:
+`<svc>` is the name of your service. It uses the network of the holder. Thus the runtime refuses some keys on `<svc>`,
+and they go to the holder:
 
 | Key of `<svc>` | What to do |
 |---|---|
-| `ports`, `networks` | Copy them to the holder. The override file removes them from `<svc>` with `!reset`. |
+| `ports`, `networks` | Copy them to the holder. Keep the network `<svc>-mimic` there. The override file removes them from `<svc>` with `!reset`. |
 | `expose` | The override file removes it. A copy is not necessary. |
 | `dns`, `extra_hosts`, `hostname`, `links`, `mac_address` | Move them from your compose file to the holder. |
 
@@ -229,7 +291,8 @@ output of `kubectl get mimicworkloads -o json` is a valid file, if no item has `
 |---|---|
 | `deployment` | The name of the service, as in `MIMIC_WORKLOAD`. |
 | `mode` | `discovery`: record. `mock`: answer the outbound calls. `none`: do not record. |
-| `mock.match`, `mock.passthrough`, `mock.latencyFactor` | See [Mock mode](Mock-mode). |
+| `mock.match`, `mock.latencyFactor` | See [Mock mode](Mock-mode). |
+| `mock.tcp` | `relay` (default) or `refuse`: see [Databases, brokers and WebSockets](#databases-brokers-and-websockets). |
 | `mock.asset` | The digest of a pinned recording. Without it, `mock` uses all recorded calls. |
 | `mock.assetImport` | `true`: you can import a recording for this service. |
 | `discovery.redact` | More names of fields to hide: see [Discovery and redaction](Discovery-and-redaction). |
@@ -243,6 +306,66 @@ docker compose logs mimic-controller
 ```
 
 The containers do not run as your user. If the controller writes `unreadable`, do `chmod -R go+rX mimic`.
+
+## Databases, brokers and WebSockets
+
+mimic can answer only HTTP and gRPC. In `none` and `discovery`, all other traffic works, and mimic closes no idle
+connection. In `mock`:
+
+- **A database without TLS stays real by default,** for example PostgreSQL, MySQL or Redis, because mimic cannot invent its
+  answers. You do not need a setting for it: the HTTP dependencies are mocked, and the database must run. **What the
+  service writes goes to this database.** To refuse these connections, set `"tcp": "refuse"` in `spec.mock`.
+- **MySQL, and each server that speaks first,** waits 1 second for each new connection. Use a pool of connections.
+- **TLS from the first byte is closed** if it is not HTTPS, for example `rediss://`.
+- **A WebSocket gets the status `599`.**
+
+The section "Databases and other TCP protocols" of [Mock mode](Mock-mode) has the list of the protocols.
+
+To keep one destination real in `mock`, add a variable to `<svc>-mimic` in the override file, then do
+`docker compose up -d --wait`:
+
+```yaml
+    environment:
+      MIMIC_MOCK_PASSTHROUGH: events,172.30.0.10   # a host name for HTTP, WebSocket and TLS; an IP address for a database
+```
+
+A database connection carries no host name, so only the IP address works for it. The keys `mock.passthrough` and
+`tls.exclude` of `mimic/workloads.json` have no effect in this mode. Use the variables `MIMIC_MOCK_PASSTHROUGH` and
+`MIMIC_TLS_EXCLUDE` of `<svc>-mimic`.
+
+## Logs, metrics and APIs for a program
+
+Each command writes JSON or the Prometheus text format. The commands use the example: replace `front` with your service.
+
+The HTTP exchanges and the other connections of the service, one JSON object on each line
+([Access logs](Access-logs) explains the fields):
+
+```bash
+docker compose logs --no-log-prefix front-mimic | jq -cR 'fromjson? | select(.target == "access")'
+```
+
+The warnings and the errors of mimic:
+
+```bash
+docker compose logs --no-log-prefix front-mimic-pod front-mimic mimic-controller \
+  | jq -cR 'fromjson? | select(.level == "WARN" or .level == "ERROR")'
+```
+
+The metrics of the sidecar. No port of the machine has them, so a container in the network of the service reads them:
+
+```bash
+docker run --rm --user 1000 --network "container:$(docker compose ps -q front-mimic-pod)" \
+  docker.io/library/busybox:1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028 \
+  wget -qO- http://127.0.0.1:15100/metrics
+```
+
+The APIs that mimic discovered, their OpenAPI documents, and the state of the mode:
+
+```bash
+curl -fsS http://localhost:8080/v1/workloads/local/front/endpoints | jq .
+curl -fsS http://localhost:8080/v1/workloads/local/front/openapi | jq .
+curl -fsS http://localhost:8080/v1/resources | jq .
+```
 
 ## Use a recording of a cluster
 

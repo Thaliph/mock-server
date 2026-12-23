@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# The local mode with Docker Compose (#585, spec §12.52 DCP-13 to DCP-18): the example examples/docker-compose, and back
+# The local mode with Docker Compose (#585, spec §12.52 DCP-13 to DCP-21): the example examples/docker-compose, and back
 # as a second intercepted service. The commands of docs/wiki/Docker-Compose.md run first, as the page has them.
-# Usage: [E2E_RUNTIME=docker|podman] [SKIP_BUILD=0|1] [TAG=…] [IMAGE=…] [INIT_IMAGE=…] scripts/e2e-compose.sh
+# Usage: [IDLE=60] [E2E_RUNTIME=docker|podman] [SKIP_BUILD=0|1] [TAG=…] [IMAGE=…] [INIT_IMAGE=…] scripts/e2e-compose.sh
 # podman: rootless Podman 6 or later, with Docker Compose on an API socket that this script starts and stops.
-# The ports 8000 and 8080 of the loopback address must be free. The script deletes its project at exit. It uses no
+# The ports 8000, 8001 and 8080 of the loopback address must be free. The script deletes its project at exit. It uses no
 # privileged container, no namespace, device or system directory of the host. Exit 2 on a usage error.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -21,12 +21,14 @@ APP_IMAGE=$(sed -n 's/^  image: //p' examples/docker-compose/compose.yaml)
 P=mimic-e2e-compose
 UI=http://127.0.0.1:8080
 FRONT=http://127.0.0.1:8000
+PG_IMAGE=docker.io/library/postgres:17.10-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
 CANARY=dcp18-$(openssl rand -hex 16)
 export MIMIC_IMAGE=$IMAGE MIMIC_INIT_IMAGE=$INIT_IMAGE COMPOSE_PROJECT_NAME=$P
 
 PAGE=$PWD/docs/wiki/Docker-Compose.md
 BUILT=0
 SERVICE=""
+IDLE=${IDLE:-60} # seconds without a byte on an open connection
 WORK=$(mktemp -d)
 EX=$WORK/examples/docker-compose
 BASE=compose.yaml
@@ -47,6 +49,11 @@ c() { echo "$P-$1-1"; }
 
 cleanup() {
   trap '' INT TERM
+  rt rm -f "$P-db-1" "$P-events-1" "$P-ws-1" >/dev/null 2>&1 || true
+  for files in compose.yaml:compose.mimic.yaml compose.yaml; do
+    (cd "$WORK/scripts/e2e/compose/myapp" && COMPOSE_PROJECT_NAME=myapp COMPOSE_FILE=$files \
+      docker compose down -v --remove-orphans -t 1) >/dev/null 2>&1 || true
+  done
   COMPOSE_FILE=$THREE dc down -v --remove-orphans -t 1 >/dev/null 2>&1 || true
   [[ $BUILT == 0 ]] || docker rmi "$IMAGE" "$INIT_IMAGE" >/dev/null 2>&1 || true
   [[ -z $SERVICE ]] || kill "$SERVICE" 2>/dev/null || true
@@ -202,6 +209,9 @@ cp -R examples/docker-compose "$WORK/examples/"
 cp -R scripts/e2e/apps scripts/e2e/compose "$WORK/scripts/e2e/"
 chmod -R u=rwX,go=rX "$WORK/examples" "$WORK/scripts" # a strict umask hides the files from the containers
 
+# out <text>: the output of the block only.
+out() { wiki "$1" | sed '/^    \$ /d'; }
+
 log "dcp_20: the example, with the commands of the wiki page"
 cd "$EX"
 wiki 'export COMPOSE_FILE=compose.yaml:compose.mimic.yaml
@@ -209,6 +219,11 @@ docker compose up' > "$WORK/up.log" 2>&1 || { cat "$WORK/up.log" >&2; fail "dcp_
 wiki 'front/users/1'
 listed() { [[ $(wiki 'v1/workloads/local/front/endpoints' | grep -cE '^(inbound|outbound) GET ') -ge 4 ]]; }
 wait_for 60 listed || fail "dcp_20: the endpoints are not in the list"
+[[ $(out 'select(.target == "access")' | jq -r 'select(.path == "/users/1") | .authority' | head -n 1) == users:8080 ]] \
+  || fail "dcp_20: the access lines of the page"
+wiki 'select(.level == "WARN"' > /dev/null || fail "dcp_20: the warnings of the page"
+out '15100/metrics' | found '^mimic_http_requests_total' || fail "dcp_20: the metrics of the page"
+out '/v1/resources' | jq -s -e 'length == 3' >/dev/null || fail "dcp_20: the APIs of the page"
 wiki '"mode": "mock"/'
 wait_for 60 mocked || fail "dcp_20: the mode mock does not start"
 wiki 'docker compose stop users provider' 2>&1 | tail -n 2
@@ -493,6 +508,99 @@ before=$(hits)
 mocked || fail "dcp_16: the recorded calls have no answer of the mock"
 no_live dcp_16 "$before"
 echo "ok dcp_16"
+
+log "dcp_21: a database, a server that speaks first, and a WebSocket"
+rt run -d --name "$P-db-1" --network "${P}_web" --network-alias db -e POSTGRES_HOST_AUTH_METHOD=trust "$PG_IMAGE" >/dev/null
+# cache is the same server: its certificate comes from the CA of provider, which the sidecar trusts.
+rt run -d --name "$P-events-1" --network "${P}_web" --network-alias events --network-alias cache --cap-drop ALL \
+  -v "$WORK/scripts/e2e/compose:/app:ro,z" -v "${P}_provider-certs:/certs:ro" "$APP_IMAGE" sh -ec '
+    openssl req -x509 -CA /certs/ca.crt -CAkey /certs/ca.key -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+      -subj /CN=cache -addext subjectAltName=DNS:cache -addext basicConstraints=critical,CA:FALSE \
+      -keyout /tmp/tls.key -out /tmp/tls.crt
+    exec python3 /app/tcp.py serve' >/dev/null 2>&1
+# In the network namespace of front, as a process of front: its traffic goes through the sidecar.
+rt run -d --name "$P-ws-1" --network "container:$(c front-mimic-pod)" --user 1000 --cap-drop ALL \
+  -v "$WORK/scripts/e2e/compose:/app:ro,z" "$APP_IMAGE" python3 /app/tcp.py serve >/dev/null
+psql() {
+  rt run --rm --network "container:$(c front-mimic-pod)" --user 70 --cap-drop ALL -e PGCONNECT_TIMEOUT=10 "$PG_IMAGE" \
+    psql -X -At -h db -U postgres "$@"
+}
+tcp() { rt exec -i "$(c "$1")" python3 - "${@:2}" < scripts/e2e/compose/tcp.py; }
+pool() {
+  rt run --rm --network "container:$(c front-mimic-pod)" --user 70 --cap-drop ALL "$PG_IMAGE" \
+    sh -c "echo 'select 1;' > /tmp/q && pgbench -n -h db -U postgres -c 10 -j 2 -t 200 -f /tmp/q postgres" 2>&1 \
+    | found 'actually processed: 2000/2000'
+}
+data() { [[ $(psql -c 'select 1') == 1 && $(tcp front first events) == ok ]]; }
+relayed() { rt logs "$(c front-mimic)" 2>&1 | found -F "\"dst\":\"$1\""; }
+db_ip=$(rt inspect "$P-db-1" | jq -r '.[0].NetworkSettings.Networks[].IPAddress')
+wait_for 60 data || fail "dcp_21: mock: PostgreSQL and the server that speaks first, with the default of spec.mock.tcp"
+relayed "$db_ip:5432" || fail "dcp_21: the connection to PostgreSQL did not go through the sidecar"
+pool || fail "dcp_21: mock: a pool of 10 connections"
+[[ $(tcp front tls cache) == fail* ]] || fail "dcp_21: mock: TLS from the first byte, but not HTTP, is not closed"
+[[ $(tcp front ws events) == 599 ]] || fail "dcp_21: mock: a WebSocket has no 599"
+mocked || fail "dcp_21: the HTTP calls are not mocked beside the database"
+
+set_front '.mock.tcp = "refuse"'
+refused() { ! psql -c 'select 1' >/dev/null 2>&1; }
+wait_for 30 refused || fail "dcp_21: refuse: PostgreSQL answers"
+DB_IP=$db_ip COMPOSE_FILE=$THREE:../../scripts/e2e/compose/passthrough.yaml dc up -d --wait >/dev/null 2>&1 \
+  || fail "dcp_21: MIMIC_MOCK_PASSTHROUGH: the project does not start"
+wait_for 60 mocked || fail "dcp_21: MIMIC_MOCK_PASSTHROUGH: no mock"
+[[ $(psql -c 'select 1') == 1 ]] || fail "dcp_21: MIMIC_MOCK_PASSTHROUGH: no PostgreSQL"
+[[ $(tcp front ws events) == ok ]] || fail "dcp_21: MIMIC_MOCK_PASSTHROUGH: no WebSocket"
+[[ $(tcp front tls cache) == ok ]] || fail "dcp_21: MIMIC_MOCK_PASSTHROUGH: no TLS connection"
+[[ $(tcp front first events) == fail* ]] || fail "dcp_21: refuse: the server that speaks first answers, and it is not in the list"
+dc up -d --wait >/dev/null 2>&1 || fail "dcp_21: the project does not start again"
+
+for mode in none discovery; do
+  set_front ".mode = \"$mode\" | del(.mock)"
+  wait_for 60 live || fail "dcp_21: $mode: no live call"
+  data || fail "dcp_21: $mode: PostgreSQL and the server that speaks first"
+  pool || fail "dcp_21: $mode: a pool of 10 connections"
+  [[ $(tcp front ws events) == ok ]] || fail "dcp_21: $mode: a WebSocket of front"
+  [[ $(tcp front tls cache) == ok ]] || fail "dcp_21: $mode: TLS from the first byte, but not HTTP"
+  [[ $(tcp users ws front) == ok ]] || fail "dcp_21: $mode: a WebSocket to front"
+done
+# The same connections after a pause: psql prints the process of its connection two times.
+psql -c 'select pg_backend_pid()' -c "\\! sleep $IDLE" -c 'select pg_backend_pid()' > "$WORK/idle.db" & idle_db=$!
+tcp front first events "$IDLE" > "$WORK/idle.first" & idle_first=$!
+tcp front ws events "$IDLE" > "$WORK/idle.ws" & idle_ws=$!
+wait "$idle_db" "$idle_first" "$idle_ws" || true
+[[ $(wc -l < "$WORK/idle.db") == 2 && $(sort -u "$WORK/idle.db" | wc -l) == 1 ]] || fail "dcp_21: the idle connection of PostgreSQL: $(xargs < "$WORK/idle.db")"
+[[ $(< "$WORK/idle.first") == ok ]] || fail "dcp_21: the idle connection of the server that speaks first: $(< "$WORK/idle.first")"
+[[ $(< "$WORK/idle.ws") == ok ]] || fail "dcp_21: the idle WebSocket: $(< "$WORK/idle.ws")"
+rt rm -f "$P-db-1" "$P-events-1" "$P-ws-1" >/dev/null
+echo "ok dcp_21: $IDLE s without a byte"
+
+log "dcp_21: mimic beside a service of an existing project, with the commands of the wiki page"
+dc down -v >/dev/null 2>&1
+page() { wiki "$1" > "$WORK/up.log" 2>&1 || { cat "$WORK/up.log" >&2; fail "dcp_21: the command of the page with '$1'"; }; }
+api() { [[ $(curl -s -o /dev/null --max-time 5 -w '%{http_code}' http://127.0.0.1:8001/users/1) == 200 ]]; }
+sql() { docker compose exec -T db psql -X -At -U postgres -c "$1"; }
+cd "$WORK/scripts/e2e/compose/myapp"
+export COMPOSE_PROJECT_NAME=myapp MIMIC=$WORK
+docker compose up -d --wait >/dev/null 2>&1 || fail "dcp_21: the project does not start before mimic"
+sql 'create table kept (id int); insert into kept values (7)' >/dev/null
+cp "$OLDPWD/examples/docker-compose/mimic/workloads.json" "$WORK/examples/docker-compose/mimic/workloads.json"
+page 'examples/docker-compose/mimic" .'
+page "s/front/api/g"
+page 'export COMPOSE_FILE=compose.yaml:compose.mimic.yaml
+docker compose up'
+wait_for 60 api || fail "dcp_21: the API does not answer with mimic"
+api_listed() { curl -fsS "$UI/v1/workloads/local/api/endpoints" | jq -e 'any(.endpoints[]; .template == "/users/{users_id}")' >/dev/null; }
+wait_for 60 api_listed || fail "dcp_21: the API is not recorded"
+[[ $(rt run --rm --network "container:myapp-api-mimic-pod-1" --user 70 "$PG_IMAGE" psql -X -At -h db -U postgres -c 'select id from kept') == 7 ]] \
+  || fail "dcp_21: no database behind the API"
+page 'docker volume rm myapp_mimic-valkey'
+unset COMPOSE_FILE
+wait_for 30 api || fail "dcp_21: the API does not answer without mimic"
+[[ $(sql 'select id from kept') == 7 ]] || fail "dcp_21: the removal of mimic lost the data of the database"
+[[ -z $(rt volume ls -q | grep '^myapp.*mimic' || true)$(rt ps -aq --filter 'name=^myapp.*mimic') ]] || fail "dcp_21: a part of mimic is left"
+docker compose down -v >/dev/null 2>&1
+export COMPOSE_PROJECT_NAME=$P
+cd "$OLDPWD"
+echo "ok dcp_21: an existing project"
 
 log "dcp_17: the holder cannot install the rules"
 dc down -v >/dev/null 2>&1
