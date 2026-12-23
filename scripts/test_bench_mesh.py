@@ -152,6 +152,7 @@ class Report(unittest.TestCase):
                 save(run("none", vus=vus, phase="limits"))
                 save(run("linkerd", vus=vus, phase="limits", utilisation=0.9 if vus > 200 else 0.5))
             self.assertEqual(report.tiers(directory, [10, 250], ["none", "linkerd"]), [40, 80, 150])
+            self.assertEqual(" ".join(map(str, report.tiers(directory, [10, 250], ["linkerd"]))), "40 80 150", "whole numbers: they name files")
             save(run("mimic-none", vus=10, phase="limits"))
             save(run("mimic-none", vus=50, phase="limits", foreign_cores=3))
             self.assertEqual(report.tiers(directory, [10, 250], ["none", "linkerd", "mimic-none"]), [40, 80, 150], "an interrupted climb sets no tier")

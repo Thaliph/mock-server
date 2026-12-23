@@ -214,8 +214,9 @@ smoke runs, phase 1, the tiers, phase 2, and `v1/report.md`, which is written ag
 that fails is recorded and tried again, three passes at most, and the others go on. It stops when three configurations in a
 row do not finish, because then the machine is the cause.
 
-Each run is saved at once. After a `stop`, a crash or a restart of the machine, the same command goes on. It never repeats a
-finished run.
+Each run is saved at once. **You can restart the machine in the middle.** Nothing starts again by itself: after a restart, a
+crash or a `stop`, give the same command (`all v1`). It deletes what the interrupted visit left, and goes on with what is not
+measured. It never repeats a finished run, and it loses the run that was active, at most.
 
 `scripts/bench-mesh.sh rehearsal <name>` is the same program with 10, 50 and 100 users, 60 s and one block. It accepts a busy
 machine, so its numbers are not results, and its report says so.

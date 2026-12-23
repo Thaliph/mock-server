@@ -136,8 +136,12 @@ not_ready() {
 
 # wait_ready <minutes>: 0 when the machine is ready, 3 when it is still not after this time.
 wait_ready() {
-  local reasons deadline=$((SECONDS + $1 * 60))
+  local reasons said="" deadline=$((SECONDS + $1 * 60))
   while reasons=$(not_ready); [[ -n $reasons ]]; do
+    if [[ -z $said ]] && (($1 > 0)); then
+      log "wait, $1 min at most: ${reasons//$'\n'/; }"
+      said=1
+    fi
     if ((SECONDS >= deadline)); then
       printf 'the machine is not ready:\n%s\n' "$reasons" >&2
       return 3
@@ -154,6 +158,7 @@ preflight() {
   echo "disk: $(free_gib) GiB free; $((DISK_FLOOR_GIB + DISK_VISIT_GIB)) needed for each visit, and up to $DISK_FETCH_GIB for the first download"
   idle=$(pgrep -l '^(hypridle|swayidle|xautolock|xfce4-power|gsd-power|powerdevil)' | cut -d' ' -f2 | xargs || true)
   idle+=$(cat /etc/systemd/logind.conf /etc/systemd/logind.conf.d/*.conf 2>/dev/null | sed -n 's/^IdleAction=\([^i].*\)/ logind IdleAction=\1/p')
+  echo "restart: allowed at any time, but nothing starts again by itself: give the same command again"
   echo "sleep: ${idle:-no program found that suspends an idle machine}${idle:+ can suspend the machine: check it}; the lid is $(awk '{ print $2; exit }' /proc/acpi/button/lid/*/state 2>/dev/null || echo unknown)"
   containers=$(docker ps --format '{{.Names}}' | grep -v "^$CLUSTER-" | paste -sd' ' || true)
   [[ -z $containers ]] || echo "stop these containers yourself, they use CPU and memory during the runs: docker stop $containers"
@@ -300,8 +305,8 @@ cleanup() {
   if [[ -n $WORK ]]; then
     # For the record of the visits: how long the installation took, the disk it used, why it was stopped.
     grep -h '}$' "$WORK/host.jsonl" | jq -sc --argjson installed "${INSTALLED:-null}" --argjson stop "$(cat "$WORK/stop.json" 2>/dev/null || echo null)" \
-      '{installed_s: $installed, disk_used_gib: ((map(.disk_free_gib) | max - min) // 0),
-        reason: (if $stop then "the watchdog: \($stop.limit) \($stop.value)" else "" end)}' >"$CACHE/$NAME/visit.json" 2>/dev/null || true
+      --arg why "$(cat "$WORK/why" 2>/dev/null || true)" '{installed_s: $installed, disk_used_gib: ((map(.disk_free_gib) | max - min) // 0),
+        reason: (if $stop then "the watchdog: \($stop.limit) \($stop.value)" else $why end)}' >"$CACHE/$NAME/visit.json" 2>/dev/null || true
     delete_cluster || true
     rm -rf "${WORK:?}"
   fi
@@ -605,7 +610,7 @@ visit() {
   # The visit ends when its watchdog does, when the watchdog stops the installation, or when it takes far too long.
   (
     while kill -0 "$WATCHDOG" 2>/dev/null && ((SECONDS < deadline)) && [[ -e $WORK/installed || ! -e $WORK/stop.json ]]; do sleep 2; done
-    echo "FAIL $BLOCK $CONFIG: no watchdog, or it stopped the installation, or $deadline s have passed" >&2
+    echo "no watchdog, or it stopped the installation, or $deadline s have passed" | tee "$WORK/why" | sed "s/^/FAIL $BLOCK $CONFIG: /" >&2
     kill -TERM -- -$$
   ) &
   GUARD=$!
@@ -781,6 +786,7 @@ start_all() {
   preflight
   [[ -z $(not_ready) ]] || die 3 "the machine is not ready"
   mkdir -p "$CACHE/$name" "$CACHE/images" "$OUT/$name"
+  if [[ -s $OUT/$name/visits.jsonl ]]; then echo "$name has begun: it goes on with what is left, also after a restart of the machine"; fi
   if (($(find "$CACHE/images" -name '*.tar' | wc -l) >= $(wc -w <<<"$CONFIGS"))); then fetch_gib=1; fi
   short=$(no_disk "$fetch_gib")
   [[ -z $short ]] || die 3 "$short"
@@ -821,7 +827,8 @@ run_all() {
   export ALL_PID=$$ REHEARSAL
   echo $$ >"$CACHE/$name/all.pid"
   END="stopped by an error"
-  trap 'all_ended "$name"' EXIT
+  # shellcheck disable=SC2064 # expanded now: the trap runs after this function, when its variables are gone
+  trap "all_ended '$name'" EXIT
   trap 'END="stopped by hand or by a signal"; exit 130' INT TERM HUP
   log "START $name"
   for phase in smoke limits campaign; do
@@ -859,11 +866,11 @@ all_ended() {
 show_status() {
   local name=$1 pid
   [[ -d $OUT/$name ]] || die 2 "$OUT/$name does not exist"
-  if pid=$(all_pid "$name"); then echo "it runs (pid $pid). Last lines of $CACHE/$name/all.log:"; else echo "it does not run. Last lines of $CACHE/$name/all.log:"; fi
-  tail -n 4 "$CACHE/$name/all.log" 2>/dev/null | cut -c1-300 | sed 's/^/  /' || true
   if [[ -z $REHEARSAL && $(jq -r .rehearsal "$OUT/$name/smoke/machine.json" 2>/dev/null) == true ]]; then REHEARSAL=1 exec "$SELF" status "$name"; fi
+  if pid=$(all_pid "$name"); then echo "it runs (pid $pid). Last lines of $CACHE/$name/all.log:"; else echo "it does not run (the command that started it goes on with what is left). Last lines of $CACHE/$name/all.log:"; fi
+  tail -n 4 "$CACHE/$name/all.log" 2>/dev/null | cut -c1-300 | sed 's/^/  /' || true
   # shellcheck disable=SC2086 # the configurations are words
-  python3 -I $HERE/report.py status "$OUT/$name" "$BLOCKS" "$(visit_minutes smoke 1 60) $(visit_minutes limits "$(climb_steps)" 60) $(visit_minutes campaign 3 "$MEASURE")" $CONFIGS
+  python3 -I $HERE/report.py status "$OUT/$name" "$BLOCKS" "$(visit_minutes smoke 1 60) $(visit_minutes limits "$(wc -w <<<"$CLIMB")" 60) $(visit_minutes campaign 3 "$MEASURE")" $CONFIGS
   echo "disk: $(free_gib) GiB free"
 }
 
@@ -880,23 +887,21 @@ stop_all() {
   echo "stopped, the cluster is gone. The same command as before goes on with what is left"
 }
 
-# climb_steps: the steps of phase 1 for the estimate: until 300 users, as nobody knows where a climb ends.
-climb_steps() { tr ' ' '\n' <<<"$CLIMB" | awk '$1 <= 300' | wc -l; }
 # visit_minutes <phase> <number of tiers> <seconds measured>: with the longest cool-down, and 20 s to write a result.
 visit_minutes() { echo $((SETUP_MINUTES + $2 * (WARM + $3 + $(cool_max "$1") + 20) / 60)); }
 
 show_plan() {
-  local configs smoke climb longest visit
+  local configs smoke climb visit
   cpu_sets
   configs=$(wc -w <<<"$CONFIGS") smoke=$(visit_minutes smoke 1 60) visit=$(visit_minutes campaign 3 "$MEASURE")
-  climb=$(visit_minutes limits "$(climb_steps)" 60) longest=$(visit_minutes limits "$(wc -w <<<"$CLIMB")" 60)
+  climb=$(visit_minutes limits "$(wc -w <<<"$CLIMB")" 60)
   echo "threads: desktop $DESKTOP_CPUS; cluster $CLUSTER_CPUS, $NODE_GIB GiB; k6 $GENERATOR_CPUS, $K6_GIB GiB"
   echo "watchdog limits (soft, seconds, critical):"
   sed -n '/^LIMITS = {/,/^}/p' $HERE/watchdog.py | sed -n 's/^    "\(.*\)": \((.*)\),.*/  \1 \2/p'
   echo "smoke: $smoke min for a configuration, $((smoke * configs)) min for all"
-  echo "phase 1, limits: users $CLIMB; $climb min for a climb to 300 users, $longest min for all steps; $((climb * configs)) to $((longest * configs)) min for all"
+  echo "phase 1, limits: users $CLIMB; $climb min at most for a configuration, $((climb * configs)) min for all"
   echo "phase 2, campaign, with 3 tiers: $visit min for a visit, $((visit * BLOCKS * configs)) min for all ($BLOCKS visits each), repeats not counted"
-  echo "all: about $((((smoke + climb + visit * BLOCKS) * configs + 59) / 60)) h when the climbs end near 300 users"
+  echo "all: about $((((smoke + climb + visit * BLOCKS) * configs + 59) / 60)) h at most, repeats not counted: less when the CPU cools fast or a climb ends early"
   # shellcheck disable=SC2086 # the configurations are words
   python3 -I $HERE/report.py plan "$BLOCKS" $CONFIGS | sed 's/^/visit /'
   preflight

@@ -199,7 +199,7 @@ def tiers(directory, climb, configs):
     steps = tops[weakest]
     top = steps[-2] if len(steps) > 1 else steps[-1]
     print(f"tiers: {weakest} passed {steps[-1]} users, the lowest of all: the highest tier is {top}", file=sys.stderr)
-    return sorted({max(10, round(top * part, -1)) for part in (1, 0.5, 0.25)})
+    return sorted({max(10, int(round(top * part, -1))) for part in (1, 0.5, 0.25)})
 
 
 def strays(results, blocks):
