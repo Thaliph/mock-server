@@ -116,10 +116,9 @@ ports and endpoints (ready ones, with the zone), plus the Services it declares i
 long-poll (a change reaches it within about a second), keeps it in memory and in `/mimic/state/mesh.json`, and builds
 a table from `<ClusterIP>:<port>` to Service. The view also carries the workload's mode and its `mesh` switch.
 
-In this release the table is used to **classify** only. An outbound connection whose destination is a Service port
-of the view is *in scope*; any other is *unscoped* and counted in `mimic_mesh_unscoped_connections_total`. Nothing is
-routed: every connection still goes to the destination the app addressed, so a call to a Service outside the scope
-works exactly as before. To bring a Service of another namespace into the scope, declare it in a `MimicConfig` and
+An outbound connection whose destination is a Service port of the view is *in scope*: the sidecar chooses the pod,
+and can try another pod after a failure ([Mesh](Mesh)). Any other connection is *unscoped*. It goes to the destination
+that the app addressed, as without the mesh, and `mimic_mesh_unscoped_connections_total` counts it. To bring a Service of another namespace into the scope, declare it in a `MimicConfig` and
 create the `ReferenceGrant` in its namespace. `mesh.enabled: false` (`MIMIC_MESH=off`) and
 `MimicConfig.spec.mesh.enabled: false` keep the plain relay and the classification off.
 

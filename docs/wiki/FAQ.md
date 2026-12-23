@@ -9,9 +9,10 @@ Pods owned by a Deployment. HTTP/1.x and HTTP/2 are understood; other TCP protoc
 logged and measured at connection level. gRPC client and bidirectional streaming, WebSocket and SSE are passed through (server streaming is recorded and replayed).
 
 **Does mimic slow my traffic or break it?**
-It forwards bytes unchanged and never refuses or synthesises a response; discovery (when on) is best effort
-and never waits. When the sidecar is down, redirected connections are refused (fail-closed). If the
-controller is down, new pods in scope cannot be created.
+Discovery is best effort and never makes a request wait. The [mesh](Mesh) is on by default: it balances the calls to
+the Services of the same namespace, tries some failed calls again, and can answer `503` itself. When the sidecar is
+down, the connections of its pod are refused. When the controller is down, a new pod starts without a sidecar, so its
+calls are real ([Pods without a sidecar](Operations#pods-without-a-sidecar)).
 
 **What does mode `none` do? Is it "no mesh"?**
 `none` is the default: the sidecar proxies every connection and records, intercepts and ships nothing
@@ -34,6 +35,10 @@ deployment. See [Egress aggregation](Egress-aggregation).
 **Can I mock a dependency or load-test?**
 Mock mode is available: `spec.mode: mock` answers a Deployment's outbound calls from its recorded egress,
 and the real destination is not called. See [Mock mode](Mock-mode). Load testing is available too, off by default: see [Load test](Load-test).
+
+**Can mimic mock my database?**
+No, only HTTP and gRPC. In `mock`, a cleartext connection to a database reaches the real server by default:
+see [Databases and other TCP protocols](Mock-mode#databases-and-other-tcp-protocols).
 
 **Is there a UI or an OpenAPI file?**
 Yes: an OpenAPI 3.1 document and a Swagger UI per deployment. See [Reading the API](Reading-the-API).
@@ -77,7 +82,7 @@ webhook configuration ([Security](Security#rbac)).
 1.33 or later (native sidecars).
 
 **How do I uninstall completely?**
-[Install](Install#uninstall): the CRD, the Valkey password Secret and the PVC are kept on purpose.
+[Install](Install#uninstall): the CRDs, some Secrets and the PVC are kept on purpose.
 
 **Where is the reference?**
 `docs/SPEC.md` in the repository.

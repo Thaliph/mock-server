@@ -500,6 +500,10 @@ intermediate: look for ERROR `tls ca mismatch` (the seed changed; recreate the p
 not published`, or WARN `intermediate request failed` (sidecar API unreachable or `503` while the seed
 is not loaded).
 
+**In `mock`, the connection to a database fails or is closed.** The access line has `"result":"mock_closed"`. The
+database uses TLS, or `spec.mock.tcp` is `refuse`. Add the database to `spec.mock.passthrough`, then restart the pods:
+see [Databases and other TCP protocols](Mock-mode#databases-and-other-tcp-protocols).
+
 **mTLS to a provider breaks.** Add the host to `spec.tls.exclude` (the connection is also remembered as
 `client_cert_requested` after the first).
 

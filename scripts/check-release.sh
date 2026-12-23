@@ -60,6 +60,9 @@ grep -qxF -- "$note" <<<"$before_section" || fail "$wiki/Home.md: no line '$note
 has "$wiki/Home.md" "F0 to F11" "does not describe F0 to F11"
 grep -qi 'monitoring' "$wiki/Home.md" || fail "$wiki/Home.md: does not describe the monitoring"
 
+# README: the install command names the release. Without --version, Helm finds no pre-release chart.
+has README.md "oci://ghcr.io/thaliph/charts/mimic --version $workspace " "does not install oci://ghcr.io/thaliph/charts/mimic --version $workspace"
+
 # Install and SECURITY.md: the pinned install and the verification of both images and the chart.
 has "$wiki/Install.md" "oci://ghcr.io/thaliph/charts/mimic --version $workspace" "does not install oci://ghcr.io/thaliph/charts/mimic --version $workspace"
 for doc in "$wiki/Install.md" SECURITY.md; do
