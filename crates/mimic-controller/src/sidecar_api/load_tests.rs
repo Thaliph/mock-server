@@ -138,10 +138,10 @@ async fn setup(rate: u32) -> Setup {
         (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let api = Arc::new(SidecarApi {
         seed: Arc::new(SeedSlot::new()),
-        reviewer: Arc::new(Fake {
+        listener: Listener::Pod(Arc::new(Fake {
             audience: AUDIENCE,
             calls: sidecar_calls.clone(),
-        }),
+        })),
         metrics: api_metrics.clone(),
         limiter: ReviewLimiter::default(),
         rate: RateLimiter::new(rate),
@@ -165,7 +165,6 @@ async fn setup(rate: u32) -> Setup {
         }),
         mesh: None,
         gateway_enabled: false,
-        vm: false,
     });
     Setup {
         router: router(api.clone()),

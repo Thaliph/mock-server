@@ -52,6 +52,31 @@ pub fn environment(env: &Env) -> Result<Option<String>, ConfigError> {
     }
 }
 
+/// `MIMIC_UI_PEERS`: whom the UI listener answers. Without this extension, [`Peers::Loopback`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Peers {
+    Loopback,
+    /// Local mode only (spec §7.12, #585): each container that reaches the controller.
+    Any,
+}
+
+impl Peers {
+    /// `local`: whether the controller is in local mode.
+    pub fn from_env(env: &Env, local: bool) -> Result<Peers, ConfigError> {
+        let var = "MIMIC_UI_PEERS";
+        match env.optional(var) {
+            None | Some("loopback") => Ok(Peers::Loopback),
+            Some("any") if local => Ok(Peers::Any),
+            Some("any") => Err(ConfigError::invalid(
+                var,
+                "any",
+                "needs MIMIC_PLATFORM=local",
+            )),
+            Some(other) => Err(ConfigError::invalid(var, other, "expected loopback or any")),
+        }
+    }
+}
+
 /// Renders at once per replica (spec §7.5).
 const MAX_RENDERS: usize = 2;
 /// Largest request body for `POST /v1/workloads/{ns}/{dep}/assets` (spec §7.5, #611).
@@ -389,7 +414,7 @@ async fn count(State(ui): State<Ui>, request: Request, next: Next) -> Response {
     response
 }
 
-/// `403` for a peer that is not a loopback address, whatever the bind address, and for a `Host`
+/// `403` for a peer that is not a loopback address (unless [`Peers::Any`]), whatever the bind address, and for a `Host`
 /// that is not a loopback name (DNS rebinding through an open port-forward). `HEAD` is served
 /// by the `GET` routes; a `405` says `Allow: GET, HEAD` (spec §7.5).
 async fn loopback_only(
@@ -406,7 +431,8 @@ async fn loopback_only(
         .get::<MatchedPath>()
         .map(|p| p.as_str().to_string());
     let is_file = route.as_deref() == Some(ASSET_FILE);
-    if peer.ip().to_canonical().is_loopback() && host.is_some_and(loopback_host) {
+    let any_peer = request.extensions().get() == Some(&Peers::Any);
+    if (any_peer || peer.ip().to_canonical().is_loopback()) && host.is_some_and(loopback_host) {
         let mut response = next.run(request).await;
         if response.status() == StatusCode::METHOD_NOT_ALLOWED {
             let allow = match route.as_deref() {
@@ -531,7 +557,13 @@ async fn overview(State(Ui { resources, .. }): State<Ui>) -> Json {
             let resources: Vec<Value> = o
                 .resources
                 .into_iter()
-                .map(|(kind, name)| json!({ "kind": kind, "name": name }))
+                .map(|(kind, name, status)| {
+                    let mut entry = json!({ "kind": kind, "name": name });
+                    if let Some(status) = status {
+                        entry["status"] = status;
+                    }
+                    entry
+                })
                 .collect();
             json!({
                 "namespace": o.namespace,

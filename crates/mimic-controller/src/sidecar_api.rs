@@ -44,12 +44,16 @@ mod gateway;
 #[cfg(test)]
 mod gateway_tests;
 pub mod load;
+mod local;
+#[cfg(test)]
+mod local_tests;
 mod mesh;
 pub mod vm;
 
 pub use admission::{BodyBudget, RateLimiter, ReviewCache};
 pub use egress::Cache as EgressCache;
 pub use egress::Logged as EgressLogged;
+pub use local::LocalToken;
 
 /// Audience of the projected token (spec §7.1).
 pub const AUDIENCE: &str = "mimic.platform.io";
@@ -321,10 +325,36 @@ impl Default for ReviewLimiter {
 #[derive(Debug, Clone, Copy)]
 pub struct Peer(pub std::net::IpAddr);
 
+/// Whom a listener accepts.
+pub enum Listener {
+    /// Pods, by a `TokenReview` (spec §7.2).
+    Pod(Arc<dyn Reviewer>),
+    /// Virtual machines, by a `TokenReview` (`MIMIC_VM_API_ADDR`, spec §7.11, #586).
+    Vm(Arc<dyn Reviewer>),
+    /// The sidecars of a compose project, by the local token (spec §7.12, #585).
+    Local(LocalToken),
+}
+
+impl Listener {
+    /// The `listener` of the log line; absent for pods.
+    fn name(&self) -> Option<&'static str> {
+        match self {
+            Listener::Pod(_) => None,
+            Listener::Vm(_) => Some("vm"),
+            Listener::Local(_) => Some("local"),
+        }
+    }
+
+    /// Whether the callers are sidecars in the role `external`.
+    fn is_external(&self) -> bool {
+        !matches!(self, Listener::Pod(_))
+    }
+}
+
 /// What the endpoints need.
 pub struct SidecarApi {
     pub seed: Arc<SeedSlot>,
-    pub reviewer: Arc<dyn Reviewer>,
+    pub listener: Listener,
     pub metrics: ApiMetrics,
     /// `TokenReview` calls per source and in total (spec §7.2).
     pub limiter: ReviewLimiter,
@@ -351,8 +381,6 @@ pub struct SidecarApi {
     pub mesh: Option<Arc<crate::mesh::Hub>>,
     /// The Gateway view (`GW-49`); true only when `gateway` is enabled and `MIMIC_MESH=on`.
     pub gateway_enabled: bool,
-    /// True on the VM listener (`MIMIC_VM_API_ADDR`, spec §7.11, #586).
-    pub vm: bool,
 }
 
 pub fn router(api: Arc<SidecarApi>) -> Router {
@@ -577,7 +605,7 @@ impl SidecarApi {
                 tracing::$level!(
                     target: "sidecar_api",
                     endpoint,
-                    listener = self.vm.then_some("vm"),
+                    listener = self.listener.name(),
                     namespace = caller.namespace,
                     pod = caller.pod,
                     deployment = (endpoint != gateway::ENDPOINT).then_some(caller.deployment.as_str()),
@@ -622,7 +650,11 @@ impl SidecarApi {
         peer: Option<std::net::IpAddr>,
         caller: &mut Caller,
     ) -> Result<Identity, Refusal> {
-        self.authenticate_with(&*self.reviewer, &self.reviews, headers, peer, caller)
+        let reviewer = match &self.listener {
+            Listener::Pod(reviewer) | Listener::Vm(reviewer) => reviewer,
+            Listener::Local(token) => return token.authenticate(headers, caller),
+        };
+        self.authenticate_with(&**reviewer, &self.reviews, headers, peer, caller)
             .await
     }
 
@@ -670,6 +702,14 @@ impl SidecarApi {
         })
     }
 
+    /// Notes the workload of the request, which is also the instance on the local listener.
+    fn name_workload(&self, caller: &mut Caller, deployment: &str) {
+        caller.deployment = deployment.to_string();
+        if matches!(self.listener, Listener::Local(_)) {
+            caller.pod = deployment.to_string();
+        }
+    }
+
     /// Steps 3–4 on the VM listener (refuse pod-bound tokens, read Secret-bound instance name
     /// from the JWT payload and record it as `caller.pod`), or require the pod claim in-cluster.
     fn authorize_caller(
@@ -678,39 +718,41 @@ impl SidecarApi {
         identity: &Identity,
         caller: &mut Caller,
     ) -> Result<String, Refusal> {
-        if self.vm {
-            if identity.pod.is_some() {
-                return Err(FORBIDDEN);
+        match self.listener {
+            Listener::Vm(_) => {
+                if identity.pod.is_some() {
+                    return Err(FORBIDDEN);
+                }
+                let instance = bearer(headers)
+                    .and_then(vm::secret_instance)
+                    .ok_or(FORBIDDEN)?;
+                caller.pod = instance.clone();
+                Ok(instance)
             }
-            let instance = bearer(headers)
-                .and_then(vm::secret_instance)
-                .ok_or(FORBIDDEN)?;
-            caller.pod = instance.clone();
-            Ok(instance)
-        } else {
-            identity.pod.clone().ok_or(FORBIDDEN)
+            Listener::Pod(_) => identity.pod.clone().ok_or(FORBIDDEN),
+            // Empty for an intermediate, whose workload is in the body.
+            Listener::Local(_) => Ok(caller.pod.clone()),
         }
     }
 
-    /// Step 5 on the VM listener (`MimicWorkload` `spec.vm.serviceAccountName` match) or the
-    /// in-cluster pod-of-deployment check (§7.2, TLS-06).
+    /// Step 5 on the VM listener (`MimicWorkload` `spec.vm.serviceAccountName` match), the
+    /// in-cluster pod-of-deployment check (§7.2, TLS-06), or an item of the workloads file (§7.12).
     fn authorize_workload(
         &self,
         identity: &Identity,
         pod_or_instance: &str,
         deployment: &str,
     ) -> Result<(), Refusal> {
-        if self.vm {
-            let sa = identity.service_account.as_deref().ok_or(FORBIDDEN)?;
-            self.workloads
-                .allows_vm(&identity.namespace, deployment, sa)
-                .then_some(())
-                .ok_or(FORBIDDEN)
-        } else {
-            pod_of_deployment(pod_or_instance, deployment)
-                .then_some(())
-                .ok_or(FORBIDDEN)
-        }
+        let allowed = match self.listener {
+            Listener::Vm(_) => {
+                let sa = identity.service_account.as_deref().ok_or(FORBIDDEN)?;
+                self.workloads
+                    .allows_vm(&identity.namespace, deployment, sa)
+            }
+            Listener::Pod(_) => pod_of_deployment(pod_or_instance, deployment),
+            Listener::Local(_) => self.workloads.has(&identity.namespace, deployment),
+        };
+        allowed.then_some(()).ok_or(FORBIDDEN)
     }
 
     async fn intermediate(
@@ -753,7 +795,7 @@ impl SidecarApi {
         if !valid_name(&request.deployment) {
             return Err(invalid("deployment"));
         }
-        caller.deployment = request.deployment.clone();
+        self.name_workload(caller, &request.deployment);
         let public_key = base64::engine::general_purpose::STANDARD
             .decode(request.public_key.as_bytes())
             .map_err(|_| invalid("public_key"))?;
@@ -761,11 +803,11 @@ impl SidecarApi {
         self.authorize_workload(&identity, &pod_or_instance, &request.deployment)?;
         let seed = self.seed.get().ok_or(UNAVAILABLE)?;
         let (namespace, deployment) = (identity.namespace, request.deployment);
-        let is_vm = self.vm;
+        let external = self.listener.is_external();
         // HKDF and ECDSA are CPU work: not on the threads that serve the fail-closed webhook.
         let signed = tokio::task::spawn_blocking(move || {
             let root = derive_root(&seed, &namespace, &deployment).map_err(Signing::Derive)?;
-            if is_vm {
+            if external {
                 let cert = root
                     .sign_intermediate_for(&public_key, SystemTime::now(), VM_INTERMEDIATE_LIFETIME)
                     .map_err(|_| Signing::Key)?;
@@ -831,7 +873,7 @@ impl SidecarApi {
         if !valid_name(deployment) {
             return Err(invalid("deployment"));
         }
-        caller.deployment = deployment.to_string();
+        self.name_workload(caller, deployment);
         let pod = self.authorize_caller(headers, &identity, caller)?;
         self.authorize_workload(&identity, &pod, deployment)?;
 
@@ -1147,8 +1189,8 @@ mod tests {
         let api_metrics = ApiMetrics::register(metrics.registry_mut());
         let api = Arc::new(SidecarApi {
             seed: seed.clone(),
-            reviewer: Arc::new(KubeReviewer::new(Arc::new(OnceCell::new_with(Some(
-                client,
+            listener: Listener::Pod(Arc::new(KubeReviewer::new(Arc::new(OnceCell::new_with(
+                Some(client),
             ))))),
             metrics: api_metrics.clone(),
             limiter,
@@ -1180,7 +1222,6 @@ mod tests {
             load: None,
             mesh: None,
             gateway_enabled: false,
-            vm: false,
         });
         Setup {
             router: router(api),

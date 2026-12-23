@@ -61,6 +61,7 @@ struct Config {
     gateway: Option<mimic_core::gateway::Settings>,
     /// `MIMIC_ASSET_IMPORT`: the import route of mock asset files is open (spec §7.5, #709).
     asset_import: bool,
+    ui_peers: ui::Peers,
     /// `MIMIC_ENVIRONMENT`: the environment named in an exported asset file (spec §10.2).
     environment: Option<String>,
 }
@@ -99,6 +100,7 @@ fn config(env: &Env) -> Result<Config, ConfigError> {
         &webhook.inject.sidecar_log,
         &webhook.inject.controller_url,
     )?;
+    let ui_peers = ui::Peers::from_env(env, local.is_some())?;
     Ok(Config {
         local,
         common: CommonConfig::from_env(env, DEFAULT_ADMIN)?,
@@ -112,6 +114,7 @@ fn config(env: &Env) -> Result<Config, ConfigError> {
         mesh,
         gateway,
         asset_import: env.parse_or("MIMIC_ASSET_IMPORT", false)?,
+        ui_peers,
         environment: ui::environment(env)?,
     })
 }
@@ -209,7 +212,7 @@ async fn run(config: Config) -> std::io::Result<()> {
     }
     let metrics = Arc::new(metrics);
     let webhook = config.webhook;
-    // Local mode (spec §7.12): no Kubernetes client, webhook, watch or status write.
+    // Local mode (spec §7.12): no Kubernetes client, webhook or watch.
     let in_cluster = config.local.is_none();
     if in_cluster {
         tracing::info!(
@@ -256,10 +259,14 @@ async fn run(config: Config) -> std::io::Result<()> {
     let load_parts = load
         .as_ref()
         .map(|load| (load.runs.clone(), load.slices.clone()));
-    if let Some(local) = config.local {
-        local.load(&cert, &seed, &cache, &resources)?;
-        seed_metrics.set_loaded();
-    }
+    let (local_token, project) = match config.local {
+        Some(local) => {
+            let (token, project) = local.load(&cert, &seed, cache.clone(), resources.clone())?;
+            seed_metrics.set_loaded();
+            (Some(token), Some(project))
+        }
+        None => (None, None),
+    };
     let cluster = {
         let (cache, cert, seed) = (cache.clone(), cert.clone(), seed.clone());
         let (kube_client, resources) = (kube_client.clone(), resources.clone());
@@ -337,19 +344,29 @@ async fn run(config: Config) -> std::io::Result<()> {
     )
     .layer(axum::Extension(ui::asset_import::Import::new(
         config.asset_import,
-    )));
-    let status = status::Reconciler::new(
-        store.clone(),
-        cache.clone(),
-        Arc::new(status::KubeSink::new(kube_client.clone())),
-        Arc::new(status::KubeReader::new(kube_client.clone())),
-        status_metrics,
-        config.push.pod_window,
-    )
-    .run(config.push.status_interval);
-    if in_cluster {
-        tokio::spawn(status);
-    }
+    )))
+    .layer(axum::Extension(config.ui_peers));
+    let (sink, reader): (
+        Arc<dyn status::StatusSink>,
+        Arc<dyn status::DeploymentReader>,
+    ) = match project {
+        Some(project) => (project.clone(), project),
+        None => (
+            Arc::new(status::KubeSink::new(kube_client.clone())),
+            Arc::new(status::KubeReader::new(kube_client.clone())),
+        ),
+    };
+    tokio::spawn(
+        status::Reconciler::new(
+            store.clone(),
+            cache.clone(),
+            sink,
+            reader,
+            status_metrics,
+            config.push.pod_window,
+        )
+        .run(config.push.status_interval),
+    );
     valkey::spawn_health(config.valkey, valkey_metrics);
     let readiness = Readiness::new({
         let (cache, cert, seed) = (cache.clone(), cert.clone(), seed.clone());
@@ -389,7 +406,10 @@ async fn run(config: Config) -> std::io::Result<()> {
     let egress_logged = sidecar_api::EgressLogged::default();
     let api = Arc::new(sidecar_api::SidecarApi {
         seed: seed.clone(),
-        reviewer: reviewer.clone(),
+        listener: match local_token {
+            Some(token) => sidecar_api::Listener::Local(token),
+            None => sidecar_api::Listener::Pod(reviewer.clone()),
+        },
         metrics: api_metrics,
         limiter: sidecar_api::ReviewLimiter::default(),
         rate: sidecar_api::RateLimiter::new(config.push.rate),
@@ -405,12 +425,11 @@ async fn run(config: Config) -> std::io::Result<()> {
         load,
         mesh: mesh.clone(),
         gateway_enabled,
-        vm: false,
     });
     let vm_api = vm_api_metrics.map(|vm_metrics| {
         Arc::new(sidecar_api::SidecarApi {
             seed: seed.clone(),
-            reviewer,
+            listener: sidecar_api::Listener::Vm(reviewer),
             metrics: vm_metrics,
             limiter: sidecar_api::ReviewLimiter::default(),
             rate: sidecar_api::RateLimiter::new(config.push.rate),
@@ -426,7 +445,6 @@ async fn run(config: Config) -> std::io::Result<()> {
             load: None,
             mesh: None,
             gateway_enabled: false,
-            vm: true,
         })
     });
     // The held requests end with the process, within the grace period.
@@ -464,20 +482,20 @@ async fn run(config: Config) -> std::io::Result<()> {
         None
     };
     // Same serving certificate and limits, with a connection budget of its own.
-    let api_server = if in_cluster {
-        let api_listener = tokio::net::TcpListener::bind(config.sidecar_api_addr).await?;
-        tracing::info!(addr = %api_listener.local_addr()?, "sidecar api listening");
-        Some(tls::serve(
-            api_listener,
-            cert.clone(),
-            sidecar_api::router(api),
-            limits,
-            grace,
-            shutdown.clone().wait(),
-        ))
-    } else {
-        None
-    };
+    let api_listener = tokio::net::TcpListener::bind(config.sidecar_api_addr).await?;
+    tracing::info!(addr = %api_listener.local_addr()?, "sidecar api listening");
+    let api_server = tls::serve(
+        api_listener,
+        cert.clone(),
+        if in_cluster {
+            sidecar_api::router(api)
+        } else {
+            sidecar_api::vm::router(api)
+        },
+        limits,
+        grace,
+        shutdown.clone().wait(),
+    );
     // Separate HTTPS listener and budgets for external workloads (§7.11, #586).
     let vm_server = match (config.vm_api_addr, vm_api) {
         (Some(vm_addr), Some(vm_api)) => {
@@ -495,7 +513,7 @@ async fn run(config: Config) -> std::io::Result<()> {
         _ => None,
     };
 
-    // Plain HTTP, loopback peers only (spec §7.5).
+    // Plain HTTP, loopback peers only (spec §7.5) but for `MIMIC_UI_PEERS=any`.
     let ui_listener = tokio::net::TcpListener::bind(config.push.ui_addr).await?;
     tracing::info!(addr = %ui_listener.local_addr()?, "read api listening");
     let ui_server = admin::serve_until(ui_listener, ui_router, grace, shutdown.clone().wait());
@@ -509,7 +527,7 @@ async fn run(config: Config) -> std::io::Result<()> {
     );
     tokio::try_join!(
         optional(webhook_server),
-        optional(api_server),
+        api_server,
         optional(vm_server),
         ui_server,
         admin_server

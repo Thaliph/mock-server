@@ -145,8 +145,8 @@ fn setup(options: Options) -> Setup {
     let api_metrics = ApiMetrics::register(metrics.registry_mut());
     let api = Arc::new(SidecarApi {
         seed: Arc::new(SeedSlot::new()),
-        reviewer: Arc::new(KubeReviewer::new(Arc::new(OnceCell::new_with(Some(
-            client,
+        listener: Listener::Pod(Arc::new(KubeReviewer::new(Arc::new(OnceCell::new_with(
+            Some(client),
         ))))),
         metrics: api_metrics.clone(),
         limiter: ReviewLimiter::default(),
@@ -163,7 +163,6 @@ fn setup(options: Options) -> Setup {
         load: None,
         mesh: None,
         gateway_enabled: false,
-        vm: false,
     });
     Setup {
         router: router(api.clone()),

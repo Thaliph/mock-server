@@ -13,6 +13,7 @@ use rcgen::{KeyPair, PublicKeyData};
 use x509_parser::pem::parse_x509_pem;
 
 use crate::certs::{self, Decision, Stored};
+use crate::sidecar_api::LocalToken;
 use crate::tls_ca::Seed;
 
 /// Most bytes read of a file: each valid one is shorter.
@@ -22,6 +23,7 @@ pub struct State {
     pub seed: Seed,
     /// The certificate and the key of the server CA, with no serving certificate.
     pub server_ca: Stored,
+    pub token: LocalToken,
 }
 
 /// Loads the files of `dir`, and makes those that do not exist.
@@ -59,11 +61,11 @@ pub fn load(dir: &Path, now: SystemTime) -> io::Result<State> {
         |bytes| server_ca(bytes, now),
     )?;
     let name = "ca.pem";
-    if !holds(&shared.join(name), 0o644, &server_ca.ca_crt) {
+    if !holds(&shared, name, 0o644, &server_ca.ca_crt) {
         write(&shared, name, 0o644, &server_ca.ca_crt).map_err(|e| failed(name, &e))?;
         created.push(name);
     }
-    keep(
+    let token = keep(
         &shared,
         "token",
         0o640,
@@ -73,13 +75,17 @@ pub fn load(dir: &Path, now: SystemTime) -> io::Result<State> {
             rand::fill(&mut token);
             Ok(URL_SAFE_NO_PAD.encode(token).into_bytes())
         },
-        token,
+        LocalToken::parse,
     )?;
     if !created.is_empty() {
         tracing::info!(files = created.join(","), "local state created");
     }
     tracing::info!("local state loaded");
-    Ok(State { seed, server_ca })
+    Ok(State {
+        seed,
+        server_ca,
+        token,
+    })
 }
 
 /// The value of the file `name`, which `make` gives if the file does not exist. A file that exists
@@ -134,18 +140,29 @@ fn set_mode(file: &File, name: &str, mode: u32) -> io::Result<()> {
     if current == mode {
         return Ok(());
     }
-    if current & 0o777 & !mode != 0 {
-        tracing::warn!(file = name, "local state mode corrected");
-    }
+    warn_if_wide(name, current, mode);
     file.set_permissions(Permissions::from_mode(mode))
 }
 
-/// Whether the file at `path` has `mode` and holds `bytes`.
-fn holds(path: &Path, mode: u32, bytes: &[u8]) -> bool {
-    let as_written =
-        |data: fs::Metadata| data.is_file() && data.permissions().mode() & 0o7777 == mode;
-    fs::symlink_metadata(path).is_ok_and(as_written)
-        && fs::read(path).is_ok_and(|content| content == bytes)
+fn warn_if_wide(name: &str, current: u32, mode: u32) {
+    if current & 0o777 & !mode != 0 {
+        tracing::warn!(file = name, "local state mode corrected");
+    }
+}
+
+/// Whether the file `name` of `dir` has `mode` and holds `bytes`. If not, the caller replaces it.
+fn holds(dir: &Path, name: &str, mode: u32, bytes: &[u8]) -> bool {
+    let path = dir.join(name);
+    // The mode of a symbolic link is always wide: only that of a regular file counts.
+    let Some(data) = fs::symlink_metadata(&path)
+        .ok()
+        .filter(fs::Metadata::is_file)
+    else {
+        return false;
+    };
+    let current = data.permissions().mode() & 0o7777;
+    warn_if_wide(name, current, mode);
+    current == mode && fs::read(path).is_ok_and(|content| content == bytes)
 }
 
 /// Writes a temporary file, then renames it: a reader sees all the bytes or no file.
@@ -190,7 +207,20 @@ fn server_ca(bytes: &[u8], now: SystemTime) -> Option<Stored> {
     })
 }
 
-/// The local token: 32 bytes in base64url with no padding.
-fn token(bytes: &[u8]) -> Option<()> {
-    (URL_SAFE_NO_PAD.decode(bytes).ok()?.len() == 32).then_some(())
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn dcp_06_an_expired_server_ca_is_not_valid() {
+        let now = SystemTime::now();
+        let ca = certs::issue(&Stored::default(), Decision::NewCa, "unused", now).unwrap();
+        let file = [ca.ca_crt, ca.ca_key].concat();
+        let after = |days: u64| now + Duration::from_secs(days * 24 * 3600);
+        // Ten years, of 365 days or with the leap days.
+        assert!(server_ca(&file, after(3649)).is_some());
+        assert!(server_ca(&file, after(3654)).is_none());
+    }
 }
