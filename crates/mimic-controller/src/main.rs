@@ -386,7 +386,7 @@ async fn run(config: Config) -> std::io::Result<()> {
     let egress_logged = sidecar_api::EgressLogged::default();
     let api = Arc::new(sidecar_api::SidecarApi {
         seed: seed.clone(),
-        reviewer: reviewer.clone(),
+        listener: sidecar_api::Listener::Pod(reviewer.clone()),
         metrics: api_metrics,
         limiter: sidecar_api::ReviewLimiter::default(),
         rate: sidecar_api::RateLimiter::new(config.push.rate),
@@ -402,12 +402,11 @@ async fn run(config: Config) -> std::io::Result<()> {
         load,
         mesh: mesh.clone(),
         gateway_enabled,
-        vm: false,
     });
     let vm_api = vm_api_metrics.map(|vm_metrics| {
         Arc::new(sidecar_api::SidecarApi {
             seed: seed.clone(),
-            reviewer,
+            listener: sidecar_api::Listener::Vm(reviewer),
             metrics: vm_metrics,
             limiter: sidecar_api::ReviewLimiter::default(),
             rate: sidecar_api::RateLimiter::new(config.push.rate),
@@ -423,7 +422,6 @@ async fn run(config: Config) -> std::io::Result<()> {
             load: None,
             mesh: None,
             gateway_enabled: false,
-            vm: true,
         })
     });
     // The held requests end with the process, within the grace period.

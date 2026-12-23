@@ -19,8 +19,8 @@ use x509_parser::pem::parse_x509_pem;
 
 use super::tests::Reviews;
 use super::{
-    AUDIENCE, ApiMetrics, BodyBudget, ENDPOINT, EgressCache, EgressLogged, KubeReviewer, Peer,
-    RateLimiter, ReviewCache, ReviewLimiter, SidecarApi, vm,
+    AUDIENCE, ApiMetrics, BodyBudget, ENDPOINT, EgressCache, EgressLogged, KubeReviewer, Listener,
+    Peer, RateLimiter, ReviewCache, ReviewLimiter, SidecarApi, vm,
 };
 use crate::store::{Store, StoreConfig, StoreMetrics, keys};
 use crate::tls_ca::{Seed, SeedSlot, derive_root};
@@ -30,7 +30,7 @@ const SESSION: &str = "0123456789abcdef0123456789abcdef";
 const POD_NAME_CLAIM: &str = "authentication.kubernetes.io/pod-name";
 const PEER: &str = "10.2.0.5";
 
-fn valkey_url() -> String {
+pub(super) fn valkey_url() -> String {
     std::env::var("MIMIC_TEST_VALKEY_URL").unwrap_or_else(|_| {
         panic!(
             "MIMIC_TEST_VALKEY_URL is not set: start a Valkey >= 9.0 (image of \
@@ -39,7 +39,7 @@ fn valkey_url() -> String {
     })
 }
 
-fn unique(prefix: &str) -> String {
+pub(super) fn unique(prefix: &str) -> String {
     let mut bytes = [0u8; 6];
     rand::fill(&mut bytes[..]);
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -133,15 +133,15 @@ fn fake_api(ns: String, vm_sa: String, pod_cred: String) -> (kube::Client, Revie
 }
 
 #[derive(Clone, Default)]
-struct LogSink(Arc<Mutex<Vec<u8>>>);
+pub(super) struct LogSink(Arc<Mutex<Vec<u8>>>);
 
 impl LogSink {
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
     }
 }
 
-struct SinkWriter(Arc<Mutex<Vec<u8>>>);
+pub(super) struct SinkWriter(Arc<Mutex<Vec<u8>>>);
 
 impl std::io::Write for SinkWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -222,7 +222,7 @@ fn harness(use_real_valkey: bool) -> Harness {
 
     let cluster_api = Arc::new(SidecarApi {
         seed: seed.clone(),
-        reviewer: reviewer.clone(),
+        listener: Listener::Pod(reviewer.clone()),
         metrics: cluster_metrics,
         limiter: ReviewLimiter::default(),
         rate: RateLimiter::new(10_000),
@@ -238,11 +238,10 @@ fn harness(use_real_valkey: bool) -> Harness {
         load: None,
         mesh: None,
         gateway_enabled: false,
-        vm: false,
     });
     let vm_api = Arc::new(SidecarApi {
         seed: seed.clone(),
-        reviewer,
+        listener: Listener::Vm(reviewer),
         metrics: vm_metrics,
         limiter: ReviewLimiter::default(),
         rate: RateLimiter::new(10_000),
@@ -258,7 +257,6 @@ fn harness(use_real_valkey: bool) -> Harness {
         load: None,
         mesh: None,
         gateway_enabled: false,
-        vm: true,
     });
     Harness {
         ns,
@@ -273,7 +271,7 @@ fn harness(use_real_valkey: bool) -> Harness {
     }
 }
 
-async fn send(
+pub(super) async fn send(
     router: &axum::Router,
     method: Method,
     path: &str,
@@ -295,7 +293,7 @@ async fn send(
     (status, bytes.to_vec())
 }
 
-fn push_body() -> Vec<u8> {
+pub(super) fn push_body() -> Vec<u8> {
     let limits = Limits {
         max_literals: 32,
         max_endpoints: 256,
@@ -327,7 +325,7 @@ fn push_body() -> Vec<u8> {
     .unwrap()
 }
 
-fn intermediate_body(deployment: &str) -> Vec<u8> {
+pub(super) fn intermediate_body(deployment: &str) -> Vec<u8> {
     let kp = KeyPair::generate().unwrap();
     serde_json::to_vec(&json!({
         "deployment": deployment,

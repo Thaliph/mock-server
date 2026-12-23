@@ -882,7 +882,7 @@ impl SidecarApi {
         let sets_etag = (mode.mode() != mimic_core::Mode::None)
             .then_some(etag)
             .flatten();
-        let field = if self.vm {
+        let field = if self.listener.is_external() {
             format!("{}{}", mimic_core::mock::VM_PULL_PREFIX, caller.pod)
         } else {
             caller.pod.clone()
