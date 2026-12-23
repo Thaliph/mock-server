@@ -162,6 +162,9 @@ the memory is short. No core has threads of two parts, so k6 does not slow a pro
 - A stop is written to the result, with the limit and the value. The visit ends there, and the next one starts only when
   the machine is quiet.
 - If the harness dies, even with `kill -9`, the watchdog deletes the cluster and k6.
+- The deletion of the cluster is checked and tried again. On a loaded machine Docker can fail to delete a node that needs
+  more than 10 s to die. If it is still there after five tries, the next start deletes it: it knows the node by its id,
+  and it refuses to delete a node that the harness did not create.
 - The harness changes nothing on the host: no governor, no sysctl, no service, no sudo, no kubeconfig of the user. It
   deletes only `mimic-bench-mesh` and `mimic-bench-mesh-*`. The images stay in Docker, for the next start.
 - It refuses to start when another kind cluster, a compiler or a VM runs, when the CPU is busy, on battery, or with less
@@ -170,6 +173,10 @@ the memory is short. No core has threads of two parts, so k6 does not slow a pro
 `python3 -I scripts/test_bench_mesh.py` tests the watchdog with fake sensors and low limits.
 
 ## Run it
+
+**Check first.** `scripts/bench-mesh.sh smoke <name> <config>` runs 10 users for 60 s on a new cluster. It shows that the
+application answers, that the load crosses the gateway and the proxies, and that each panel of the dashboard has data. It
+accepts a busy machine, so its numbers are not results. It still refuses to start next to another kind cluster.
 
 Plug in the power. Close the heavy programs. The screen can be locked, but the machine must not go to sleep: the harness
 does not change that setting. A run during a suspend is `invalid`.
