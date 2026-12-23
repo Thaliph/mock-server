@@ -416,7 +416,7 @@ fn dcp_06_an_invalid_state_file_exits_1_and_stays() {
         ("state/seed", seed_with("seed", json!("AAAA"))),
         ("state/seed", seed_with("created", json!("now"))),
         // The dates of the roots would overflow.
-        ("state/seed", seed_with("created", json!(u64::MAX))),
+        ("state/seed", seed_with("created", json!(1_u64 << 32))),
         ("state/server-ca.pem", certificate.clone().into_bytes()),
         ("state/server-ca.pem", key.clone().into_bytes()),
         // A naive cut would copy the lines of a key before the certificate to `shared/ca.pem`.

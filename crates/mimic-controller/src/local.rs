@@ -3,11 +3,13 @@
 
 mod state;
 
-use std::io;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use kube::api::{DynamicObject, ObjectMeta};
+use mimic_core::local::{Refusal, WorkloadsFile};
 use mimic_runtime::config::{ConfigError, Env};
 use serde_json::{Value, json};
 
@@ -19,6 +21,8 @@ use crate::workloads::{self, WorkloadCache};
 
 /// The namespace of each workload of local mode.
 const NAMESPACE: &str = "local";
+/// Most bytes of the workloads file.
+const MAX_FILE: usize = 1 << 20;
 
 pub struct LocalConfig {
     /// `MIMIC_LOCAL_DIR`.
@@ -30,7 +34,8 @@ pub struct LocalConfig {
 }
 
 impl LocalConfig {
-    /// `None` without `MIMIC_PLATFORM=local`.
+    /// `None` without `MIMIC_PLATFORM=local`. Reads the workloads file: one that is refused is an
+    /// invalid configuration.
     pub fn from_env(env: &Env) -> Result<Option<LocalConfig>, ConfigError> {
         match env.optional("MIMIC_PLATFORM") {
             None | Some("kubernetes") => return Ok(None),
@@ -74,14 +79,21 @@ impl LocalConfig {
                 "expected a DNS-1123 subdomain",
             ));
         }
+        let var = "MIMIC_WORKLOADS_FILE";
+        let path = env.optional(var).unwrap_or("/etc/mimic/workloads.json");
+        let workloads = read(Path::new(path))
+            .and_then(|bytes| parse(&bytes))
+            .map_err(|refused| ConfigError::Rejected {
+                var: var.into(),
+                reason: refused.to_string(),
+            })?;
         Ok(Some(LocalConfig {
             dir: env
                 .optional("MIMIC_LOCAL_DIR")
                 .unwrap_or("/var/lib/mimic")
                 .into(),
             server_name: server_name.to_string(),
-            // Waits for the parser of #864: `MIMIC_WORKLOADS_FILE` is not read yet.
-            workloads: Vec::new(),
+            workloads,
         }))
     }
 
@@ -132,6 +144,81 @@ pub fn without_cluster(env: &Env) -> Env {
         Some(_) => env,
         None => env.with("MIMIC_MESH", "off".to_string()),
     }
+}
+
+/// Why the workloads file is refused (spec §7.12 "Errors of the file"). It holds no value of the
+/// file.
+struct Refused {
+    reason: &'static str,
+    item: Option<usize>,
+    /// Escaped by the parser.
+    field: Option<String>,
+}
+
+impl Refused {
+    fn file(reason: &'static str) -> Refused {
+        Refused {
+            reason,
+            item: None,
+            field: None,
+        }
+    }
+}
+
+impl From<Refusal> for Refused {
+    fn from(refusal: Refusal) -> Refused {
+        let reason = refusal.reason();
+        match refusal {
+            Refusal::TooLarge => Refused::file(reason),
+            Refusal::Invalid { item, field } => Refused {
+                reason,
+                item,
+                field,
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.reason)?;
+        if let Some(item) = self.item {
+            write!(f, ", item {item}")?;
+        }
+        if let Some(field) = &self.field {
+            write!(f, ", field {field}")?;
+        }
+        Ok(())
+    }
+}
+
+/// The bytes of the workloads file, at most one more than [`MAX_FILE`].
+fn read(path: &Path) -> Result<Vec<u8>, Refused> {
+    let unreadable = || Refused::file("unreadable");
+    // Before the open: a FIFO would block it.
+    if !fs::metadata(path).is_ok_and(|data| data.is_file()) {
+        return Err(unreadable());
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(MAX_FILE as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|_| unreadable())?;
+    Ok(bytes)
+}
+
+/// The name and the `spec` of each item.
+fn parse(bytes: &[u8]) -> Result<Vec<(String, Value)>, Refused> {
+    // Before the UTF-8 check: `read` can cut a character.
+    if bytes.len() > MAX_FILE {
+        return Err(Refusal::TooLarge.into());
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| Refused::file("invalid"))?;
+    let file = WorkloadsFile::from_json(text, MAX_FILE)?;
+    Ok(file
+        .items
+        .into_iter()
+        .map(|item| (item.name, item.spec))
+        .collect())
 }
 
 /// Puts the items (name and `spec`) in the caches that the watches fill in a cluster, through the same readers.

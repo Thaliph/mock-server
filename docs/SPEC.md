@@ -5733,9 +5733,9 @@ The controller and the sidecars mount `shared`.
 
 - The directory `state` has mode `0700`. The directory `shared` has mode `0750`.
 - At each start, if a directory or a file has another mode, the controller corrects the mode. If it
-  cannot, it exits `1`. If the mode gave more access, the controller writes WARN `local state mode
-  corrected` with `file`, the name of the file or the directory. The controller does not check the
-  owner.
+  cannot, it exits `1`. If the mode gave more access, the controller writes WARN
+  `local state mode corrected` with `file`, the name of the file or the directory. The controller
+  does not check the owner.
 - The controller locks the directory `state` until it stops. A second controller with the same
   `MIMIC_LOCAL_DIR` exits `1`.
 - A file is valid if it is a regular file, not a symbolic link, and:
