@@ -73,8 +73,8 @@ fn build(mesh: Option<MeshConfig>, rate: u32, run: bool, feed: bool) -> Setup {
     seed.set(Seed::generate(SystemTime::now()));
     let api = Arc::new(SidecarApi {
         seed: Arc::new(seed),
-        reviewer: Arc::new(KubeReviewer::new(Arc::new(OnceCell::new_with(Some(
-            client,
+        listener: Listener::Pod(Arc::new(KubeReviewer::new(Arc::new(OnceCell::new_with(
+            Some(client),
         ))))),
         metrics: api_metrics.clone(),
         limiter: ReviewLimiter::default(),
@@ -105,7 +105,6 @@ fn build(mesh: Option<MeshConfig>, rate: u32, run: bool, feed: bool) -> Setup {
         load: None,
         mesh: hub.clone(),
         gateway_enabled: false,
-        vm: false,
     });
     if let Some(hub) = hub.as_ref().filter(|_| feed) {
         synced(hub);

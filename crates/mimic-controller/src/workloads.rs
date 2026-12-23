@@ -492,19 +492,7 @@ pub async fn watch(client: kube::Client, cache: Arc<WorkloadCache>) {
                 }
                 tracing::info!("MimicWorkload cache synced");
             }
-            Ok(Event::Apply(object)) => match entry(&object) {
-                Some((ns, name, deployment, exclude, redact)) => {
-                    cache.apply(&ns, &name, &deployment, exclude, redact);
-                    cache.set_status(&ns, &name, held_status(&object));
-                    cache.set_mode_status(&ns, &name, held_mode(&object));
-                    cache.set_mock_status(&ns, &name, held_mock(&object));
-                    let (generation, observed, conditions) = held_of(&object);
-                    cache.set_held(&ns, &name, generation, observed, conditions);
-                    cache.set_mock(&ns, &name, mock_of(&object));
-                    cache.set_vm(&ns, &name, vm_of(&object));
-                }
-                None => remove(&cache, &object),
-            },
+            Ok(Event::Apply(object)) => apply(&cache, &object, vm_of(&object)),
             Ok(Event::Delete(object)) => remove(&cache, &object),
             Err(e) => tracing::warn!(error = %e, "MimicWorkload watch error"),
         }
@@ -601,6 +589,21 @@ fn hundredths(factor: f64) -> Option<u32> {
     let digit = |at: usize| frac.as_bytes().get(at).map_or(0, |d| u32::from(d - b'0'));
     let rounded = u32::from(digit(2) >= 5);
     Some(whole.parse::<u32>().ok()? * 100 + digit(0) * 10 + digit(1) + rounded)
+}
+
+/// Puts one object in the cache, with the service account `vm` of its VM instances.
+pub fn apply(cache: &WorkloadCache, object: &DynamicObject, vm: Option<String>) {
+    let Some((ns, name, deployment, exclude, redact)) = entry(object) else {
+        return remove(cache, object);
+    };
+    cache.apply(&ns, &name, &deployment, exclude, redact);
+    cache.set_status(&ns, &name, held_status(object));
+    cache.set_mode_status(&ns, &name, held_mode(object));
+    cache.set_mock_status(&ns, &name, held_mock(object));
+    let (generation, observed, conditions) = held_of(object);
+    cache.set_held(&ns, &name, generation, observed, conditions);
+    cache.set_mock(&ns, &name, mock_of(object));
+    cache.set_vm(&ns, &name, vm);
 }
 
 /// `spec.vm.serviceAccountName` of a `MimicWorkload`, validated as a DNS-1123 subdomain.

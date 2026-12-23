@@ -5753,7 +5753,8 @@ The controller and the sidecars mount `shared`.
 - If a file other than `shared/ca.pem` exists and is not valid, the controller writes ERROR
   `local state invalid` and exits `1`. The field `file` of the line is the name of the file. The
   line holds no content of it. To recover, the developer restores the file, or deletes it: the
-  controller makes a new one at the next start.
+  controller makes a new one at the next start. After the developer deletes `state/server-ca.pem`,
+  the sidecars must also restart: a sidecar reads `shared/ca.pem` once, at start.
 - The controller writes INFO `local state created` with `files`, the names of the files that it
   wrote, and INFO `local state loaded`. No line holds a key, the seed or the token.
 - At each start, the controller makes its serving certificate in memory, signed by the server
