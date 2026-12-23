@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use common::mesh_pods::{H1Client, Pod, RawPod, cluster_ip, h2c_calls};
+use common::mesh_pods::{H1Client, PAST_STALE, Pod, RawPod, STALE_AFTER, cluster_ip, h2c_calls};
 use common::mock_rig::{Options, Rig, rig_with, users_set};
 use common::{capture_logs, closed_port, fixture_mesh, fixture_mesh_dst};
 use http_body_util::{BodyExt, Full};
@@ -527,8 +527,9 @@ async fn gw_73_the_mesh_limits_the_refusal_lines_and_counts_every_refusal() {
     )]);
     let state = state_with(canary_view(&own, &v1, &v2, &rules));
     let f = fixture_mesh(cluster_ip(), &state, None).await;
-    let mut client = H1Client::connect(f.addr).await;
     gw_73_refuse(f.addr, 40).await;
+    // Connected only now: a client silent for 50 ms is relayed as bytes (spec §7.9).
+    let mut client = H1Client::connect(f.addr).await;
     gw_73_no_route(&mut client, 40).await;
     tokio::time::sleep(Duration::from_millis(1100)).await;
     gw_73_refuse(f.addr, 1).await;
@@ -647,7 +648,7 @@ async fn rte_52_a_stale_view_routes_nothing_and_mesh_false_routes_nothing() {
     let state = MeshState::new(&MeshConfig {
         enabled: true,
         seed: Some(1),
-        stale_after: Duration::from_millis(200),
+        stale_after: STALE_AFTER,
         ..MeshConfig::default()
     });
     state.hold(routed, "\"1-a\"");
@@ -655,7 +656,7 @@ async fn rte_52_a_stale_view_routes_nothing_and_mesh_false_routes_nothing() {
     let mut client = H1Client::connect(f.addr).await;
     let (head, _) = client.get("/other").await;
     assert!(head.starts_with("HTTP/1.1 404"), "routed: {head}");
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(PAST_STALE).await;
     state.tick();
     for _ in 0..3 {
         let (head, body) = client.get("/other").await;
