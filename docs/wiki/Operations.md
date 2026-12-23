@@ -268,6 +268,10 @@ edge). `PodDisruptionBudget` `maxUnavailable: 1` and preferred anti-affinity spr
 to 0 or drain both at once: the webhook then fails open, and each new pod in the selected scope
 starts without a sidecar. See [Pods without a sidecar](#pods-without-a-sidecar).
 
+A rolling update or an eviction of a controller pod loses no injection: the pod waits 5 s before
+`SIGTERM` (`preStop` sleep) while the Service removes its endpoint. A node loss or a `SIGKILL` can
+still give pods without a sidecar for a short time.
+
 ## Pods without a sidecar
 
 A pod without a sidecar is outside the mesh. mimic never makes pod creation fail. The webhook

@@ -262,7 +262,15 @@ install() {
   helm upgrade --install "$RELEASE" deploy/helm/mimic -n "$NS" \
     --set image.repository="$repo" --set image.tag="$tag" --set image.pullPolicy=Never \
     --set inject.initImage.repository="$init_repo" --set inject.initImage.tag="$init_tag" \
-    "$@" --wait --timeout 4m
+    "$@" --wait --timeout 4m && wait_for 60 controller_settled
+}
+
+# controller_settled: no controller pod is stopping. A stopping pod lives for its preStop sleep (HA-15) after
+# `--wait` and `rollout status` return, and a port-forward or a pod list must not take it.
+controller_settled() {
+  local pods
+  pods=$(kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o json) \
+    && [[ -z $(jq -r '.items[] | select(.metadata.deletionTimestamp) | .metadata.name' <<<"$pods") ]]
 }
 
 # admin_forward: (re)starts the port-forward to the controller's admin port on localhost:18081.
@@ -705,6 +713,7 @@ check_kept() {
 }
 kubectl -n "$NS" rollout restart deploy/$RELEASE-controller >/dev/null
 kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m
+wait_for 60 controller_settled || fail "inj_11: a stopping controller pod did not go away"
 check_kept "a restart"
 install || fail "inj_11: helm upgrade"
 kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m
@@ -2075,6 +2084,7 @@ grep -q '"target":"sidecar_api"' "$logs" || fail "tls_26: no sidecar_api log lin
 log "tls_24: the seed survives a controller restart; the test namespaces are removed"
 kubectl -n "$NS" rollout restart deploy/$RELEASE-controller >/dev/null
 kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m
+wait_for 60 controller_settled || fail "tls_24: a stopping controller pod did not go away"
 [[ $(seed_of) == "$seed0" ]] || fail "tls_24: the seed changed across a controller restart"
 kubectl -n tls-clients delete pods --all --wait=false >/dev/null
 kubectl delete namespace tls-clients tls-dest --wait=false >/dev/null
