@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::time::{Duration, SystemTime};
 
@@ -142,6 +142,21 @@ fn created(logs: &[Value]) -> Vec<&str> {
         .collect()
 }
 
+/// Makes a FIFO: an open of it with no writer never returns.
+fn mkfifo(path: &Path) {
+    let made = std::process::Command::new("mkfifo").arg(path).status();
+    assert!(made.unwrap().success());
+}
+
+/// The `file` of each `local state mode corrected` line.
+fn corrected(logs: &[Value]) -> Vec<&str> {
+    logs.iter()
+        .filter(|line| line["message"] == "local state mode corrected")
+        .inspect(|line| assert_eq!(line["level"], "WARN"))
+        .map(|line| line["file"].as_str().unwrap())
+        .collect()
+}
+
 fn addr_of(controller: &mut Process, message: &str) -> SocketAddr {
     let line = controller.wait_log(WAIT, |line| line["message"] == message);
     line["addr"].as_str().unwrap().parse().unwrap()
@@ -151,13 +166,16 @@ fn addr_of(controller: &mut Process, message: &str) -> SocketAddr {
 fn dcp_05_local_mode_starts_with_no_cluster_and_serves_the_workloads_file() {
     let project = Project::new();
     let valkey = std::env::var("MIMIC_TEST_VALKEY_URL").expect("MIMIC_TEST_VALKEY_URL is set");
-    let mut controller = project.spawn(&[("MIMIC_VALKEY_URL", &valkey)]);
+    let api = free_addr().to_string();
+    let mut controller = project.spawn(&[
+        ("MIMIC_VALKEY_URL", &valkey),
+        ("MIMIC_SIDECAR_API_ADDR", &api),
+    ]);
     wait_status(controller.admin_addr(), "/readyz", 200, WAIT);
 
-    assert!(
-        TcpStream::connect(&project.webhook).is_err(),
-        "a listener on MIMIC_WEBHOOK_ADDR"
-    );
+    for (listener, addr) in [("webhook", &project.webhook), ("sidecar API", &api)] {
+        assert!(TcpStream::connect(addr).is_err(), "{listener} is open");
+    }
     let ui = addr_of(&mut controller, "read api listening");
     let (status, body) = http_get(ui, "/v1/resources");
     assert_eq!(status, 200);
@@ -254,6 +272,9 @@ fn dcp_05_a_workloads_file_that_is_refused_exits_2_with_its_reason() {
     refused(&["unreadable"], &["item", "field"]);
     fs::create_dir(project.dir.path().join("workloads.json")).unwrap();
     refused(&["unreadable"], &["item", "field"]);
+    fs::remove_dir(project.dir.path().join("workloads.json")).unwrap();
+    mkfifo(&project.dir.path().join("workloads.json"));
+    refused(&["unreadable"], &["item", "field"]);
 }
 
 #[test]
@@ -279,6 +300,7 @@ fn dcp_06_the_first_start_makes_the_four_files() {
         .filter(|message| message.starts_with("local state"))
         .collect();
     assert_eq!(state, ["local state created", "local state loaded"]);
+    assert_eq!(corrected(&logs), Vec::<&str>::new());
     assert_eq!(created(&logs), ["seed,server-ca.pem,ca.pem,token"]);
 
     let files = project.state();
@@ -338,6 +360,7 @@ fn dcp_06_the_second_start_changes_no_file() {
     let logs = project.start_once();
     assert!(first == project.state(), "a file changed");
     assert_eq!(created(&logs), Vec::<&str>::new());
+    assert_eq!(corrected(&logs), ["state", "seed", "token"]);
     project.assert_modes();
 }
 
@@ -428,6 +451,45 @@ fn dcp_06_an_invalid_state_file_exits_1_and_stays() {
         }
         fs::write(project.path(file), &good[file]).unwrap();
     }
+}
+
+#[test]
+fn dcp_06_a_state_file_that_is_not_a_regular_file_is_not_valid() {
+    let project = Project::new();
+    project.start_once();
+    let target = project.dir.path().join("target");
+    fs::write(&target, fs::read(project.path("shared/token")).unwrap()).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    let token = project.path("shared/token");
+    let link = || std::os::unix::fs::symlink(&target, &token).unwrap();
+    let fifo = || mkfifo(&token);
+    for make in [&link as &dyn Fn(), &fifo] {
+        fs::remove_file(&token).unwrap();
+        make();
+        let (status, stdout, _) = project.run(&[]);
+        assert_eq!(status.code(), Some(1));
+        let line = stdout
+            .lines()
+            .find(|line| line.contains("local state invalid"));
+        assert!(line.unwrap().contains(r#""file":"token""#));
+        let mode = fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the target of the link changed");
+    }
+}
+
+#[test]
+fn dcp_06_a_second_controller_on_one_directory_exits_1() {
+    let project = Project::new();
+    let mut first = project.spawn(&[]);
+    wait_status(first.admin_addr(), "/readyz", 200, WAIT);
+    let state = project.state();
+    let (status, stdout, _) = project.run(&[]);
+    assert_eq!(status.code(), Some(1));
+    assert!(stdout.contains("another controller"));
+    assert!(!stdout.contains("listening"), "a listener is open");
+    assert!(state == project.state(), "a file changed");
+    drop(first);
+    project.start_once();
 }
 
 #[test]
