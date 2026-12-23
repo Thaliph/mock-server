@@ -450,6 +450,24 @@ for s in front-mimic back-mimic; do
     fail "dcp_18: $s mounts the state of the controller"
   fi
 done
+# The local listener of the real controller serves the three routes of a sidecar and no route of a cluster.
+routes=$(rt run --rm -i -v "${P}_mimic-shared:/shared:ro" --network "${P}_front-mimic" --user 65532 --cap-drop ALL "$APP_IMAGE" python3 - <<'PY'
+import ssl, urllib.error, urllib.request
+token = open("/shared/token").read().strip()
+context = ssl.create_default_context(cafile="/shared/ca.pem")
+context.verify_flags &= ~ssl.VERIFY_X509_STRICT # the certificate has no Authority Key Identifier, and only the sidecar reads it
+def status(path, headers):
+    try:
+        request = urllib.request.Request("https://mimic-controller:8444" + path, headers=headers)
+        return urllib.request.urlopen(request, timeout=5, context=context).status
+    except urllib.error.HTTPError as error:
+        return error.code
+bearer = {"Authorization": "Bearer " + token}
+print(status("/v1/workloads/front/egress?format=2", {}), *(status(path, bearer) for path in (
+    "/v1/workloads/front/mesh", "/v1/gateways/g/view", "/v1/load/test/uid/spec")))
+PY
+)
+[[ $routes == "401 404 404 404" ]] || fail "dcp_18: egress with no token, then the mesh, gateway and load routes: $routes"
 echo "ok dcp_18"
 
 log "dcp_16: export, a new project, import"

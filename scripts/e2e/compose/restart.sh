@@ -14,7 +14,7 @@ fail() {
     echo "FAIL $*"
     docker compose ps -a
     ls -laZ mimic
-    for p in /front/users/1 /front/provider/rates/1 /front/users/never/recorded; do echo "$p $(call "$p")"; done
+    for p in /front/users/1 /front/provider/rates/1; do echo "$p $(call "$p")"; done
     for s in mimic-controller front-mimic; do
       echo "--- $s"
       "$R" logs --tail 40 "restart-$s-1"
@@ -23,7 +23,13 @@ fail() {
   exit 1
 }
 call() { curl -s -o /dev/null --max-time 5 -w '%{http_code}' "http://localhost:8000$1" || true; }
-mocked() { [[ $(call /front/users/1) == 200 && $(call /front/provider/rates/1) == 200 && $(call /front/users/never/recorded) == 599 ]]; }
+# The mock answers and the real services get no call. A call that is not recorded cannot show it: while the mode is
+# still discovery, the call and its 404 are recorded, and the mock then answers with them.
+mocked() {
+  local before
+  before=$(hits)
+  [[ $(call /front/users/1) == 200 && $(call /front/provider/rates/1) == 200 && $(hits) == "$before" ]]
+}
 wait_mocked() {
   local end=$((SECONDS + 90))
   until mocked; do
