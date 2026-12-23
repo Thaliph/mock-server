@@ -36,7 +36,8 @@ All notable changes to mimic are documented in this file. The format follows
 - **Workloads on virtual machines (#586).** A workload outside Kubernetes can use mimic for discovery and mock.
   The VM runs `mimic-init` (`nft` rules, `MIMIC_REDIRECT_TARGET=host`) and `mimic-sidecar` in the role
   `external` as systemd services. The controller gets a second HTTPS listener for the VMs, off by default
-  (chart `vm.enabled`, `vm.sourceRanges`). A VM authenticates with a service account token that is bound to a
+  (chart `vm.enabled`, `vm.sourceRanges`; `vm.enabled` needs
+  `networkPolicy.enabled=true`). A VM authenticates with a service account token that is bound to a
   Secret, and `MimicWorkload.spec.vm.serviceAccountName` permits it. The status counts instances
   (`status.mode.instances`, `otherInstances`). See the wiki page "Virtual machines".
   Mesh membership and load tests of a VM are not in this version.

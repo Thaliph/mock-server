@@ -319,7 +319,13 @@ Limits:
 - A thief of the VM credential can push reports for the workload, and can impersonate HTTPS hosts to its instances
   and to the pods of a Deployment of the same name, until the revocation.
 - Root on the VM owns the workload. Each local process can read the redacted data on loopback.
-- A `NodePort` VM listener relies on the NetworkPolicy. The network plugin must apply it.
+- The node port of the VM listener (`NodePort`, and also `LoadBalancer`) relies on the NetworkPolicy. The network
+  plugin must apply it.
+- When the sidecar does not run, a local user can bind its ports 15001 and 15006, and get the traffic of the app,
+  not redacted.
+- A firewall rule of the VM for an inbound port of the app does not match the connection of the client after the
+  capture starts
+  ([Virtual machines](VM#5-install-on-the-vm)).
 
 ## Network
 

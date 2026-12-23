@@ -90,6 +90,9 @@ vm_fail() {
   exit 1
 }
 
+# A failed leak check prints no log: vm_fail would print the value that the check has just found.
+leak() { echo "FAIL $*" >&2; exit 1; }
+
 # vm_logs: every line of the external sidecar, all starts.
 vm_logs() { docker exec "$VM" sh -c 'cat /var/log/mimic/*.log'; }
 # vm_lines <jq boolean>: the number of sidecar log lines for which the boolean holds.
@@ -369,6 +372,34 @@ expect_200 in_call 8080 /vm13-in-again
 wait_for 20 vm_has_access '.direction == "inbound" and .path == "/vm13-in-again"' || vm_fail "vm_13: no inbound access line for the port 8080"
 (( $(vm_access '.direction == "inbound" and .path == "/vm13-in"') == 1 )) || vm_fail "vm_13: no inbound access line for the request to 8080"
 (( $(vm_access '.path == "/vm13-not-listed"') == 0 )) || vm_fail "vm_13: a port that is not in MIMIC_INBOUND_PORTS has an access line"
+# The redirect comes before the input hook, so a rule of the host firewall on the app port does not match the connection
+# of the client (#868). The rules of the wiki do: they are loaded as written, with a range of this network in the IPv4
+# one. The other host listens on 8080 too, so that a rule that drops its answers is seen.
+rule4=$(grep -x 'iifname .* ip saddr .* drop' docs/wiki/VM.md) || vm_fail "vm_13: docs/wiki/VM.md has no IPv4 drop rule"
+rule6=$(grep -x 'iifname .* ip6 saddr .* drop' docs/wiki/VM.md) || vm_fail "vm_13: docs/wiki/VM.md has no IPv6 drop rule"
+[[ $rule4 == *10.20.0.0/24* ]] || vm_fail "vm_13: the IPv4 drop rule of the wiki has no range 10.20.0.0/24"
+# allow <IPv4 range>: replaces the drop rules of inet filter with the documented ones, for clients of this range.
+allow() {
+  local handle
+  for handle in $(docker exec "$VM" nft -a list chain inet filter input | sed -n 's/.* drop # handle //p'); do
+    docker exec "$VM" nft delete rule inet filter input handle "$handle"
+  done
+  docker exec "$VM" nft "add rule inet filter input ${rule4/10.20.0.0\/24/$1}"
+  docker exec "$VM" nft "add rule inet filter input $rule6"
+}
+docker exec -d "$MDS" python3 /opt/vm_server.py 8080
+mds_ip=$(docker inspect -f '{{(index .NetworkSettings.Networks "kind").IPAddress}}' "$MDS")
+wait_for 30 docker exec "$VM" curl -fs -o /dev/null --max-time 2 "http://$mds_ip:8080/ready" \
+  || vm_fail "vm_13: the other host does not answer on 8080"
+allow 192.0.2.0/24
+status=0
+in_call 8080 /vm13-dropped >/dev/null 2>&1 || status=$?
+[[ $status == 28 ]] || vm_fail "vm_13: a client out of the range of the wiki rule: curl ended $status, want 28 (no answer)"
+expect_200 docker exec "$VM" curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "http://$mds_ip:8080/vm13-out"
+allow "$node_ip"
+expect_200 in_call 8080 /vm13-accepted
+wait_for 20 vm_has_access '.direction == "inbound" and .path == "/vm13-accepted"' || vm_fail "vm_13: no inbound access line for a client in the range"
+(( $(vm_access '.path == "/vm13-dropped"') == 0 )) || vm_fail "vm_13: the dropped request has an access line"
 
 log "vm_14: discovery records the inbound template and the provider of vm/app"
 for i in 1 2 3; do
@@ -436,8 +467,8 @@ for path in "" /vm/app /vm/app/report /vm/app/endpoints /vm/app/openapi /vm/app/
   api "$path" >> "$WORK/read-api.json" || vm_fail "vm_14: the read API does not answer /v1/workloads$path"
 done
 for f in sidecar.log controller.log read-api.json; do
-  if found -F "$CANARY" "$WORK/$f"; then vm_fail "vm_14: the secret canary is in $f"; fi
-  if found -F -f "$WORK/token" "$WORK/$f"; then vm_fail "vm_14: the VM credential is in $f"; fi
+  if found -F "$CANARY" "$WORK/$f"; then leak "vm_14: the secret canary is in $f"; fi
+  if found -F -f "$WORK/token" "$WORK/$f"; then leak "vm_14: the VM credential is in $f"; fi
 done
 # No pod is injected here, so each accepted request is one of the VM.
 jq -R -s -e '[split("\n")[] | fromjson? | objects | select(.target == "sidecar_api" and (.result == "ok" or .result == "duplicate"))]

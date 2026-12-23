@@ -5,7 +5,6 @@
 //! headers of the egress pulls (§7.7). The mock (`crate::mock`) reads it when an outbound
 //! connection or request begins.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -593,21 +592,9 @@ fn changed(
 /// The saved mode, factor and policy (absent from a file written before #608), `None` without
 /// a file.
 fn read_state(path: &Path) -> Result<Option<(Mode, u32, Option<TcpPolicy>)>, String> {
-    // A FIFO or a device would block the open or the read: only a regular file is read.
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.is_file() => {}
-        Ok(_) => return Err("not a regular file".to_string()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot read: {}", e.kind())),
-    }
-    let file = std::fs::File::open(path).map_err(|e| format!("cannot read: {}", e.kind()))?;
-    let mut text = String::new();
-    file.take(MAX_STATE_BYTES + 1)
-        .read_to_string(&mut text)
-        .map_err(|e| format!("cannot read: {}", e.kind()))?;
-    if text.len() as u64 > MAX_STATE_BYTES {
-        return Err("too large".to_string());
-    }
+    let Some(text) = crate::files::read_regular(path, MAX_STATE_BYTES)? else {
+        return Ok(None);
+    };
     let value: serde_json::Value =
         serde_json::from_str(&text).map_err(|_| "not a JSON object".to_string())?;
     let mode = value
