@@ -2,6 +2,7 @@
 
 Symptom, then cause and fix. Messages are the ones mimic logs; see [Operations](Operations#logs) for how
 to read the logs, and [Access logs](Access-logs) for the sidecar's access lines.
+Not listed here? [How to report it](https://github.com/Thaliph/mock-server/blob/main/docs/agents/feedback.md).
 
 ## Injection
 
