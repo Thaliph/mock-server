@@ -13,12 +13,14 @@ use rcgen::{KeyPair, PublicKeyData};
 use x509_parser::pem::parse_x509_pem;
 
 use crate::certs::{self, Decision, Stored};
+use crate::sidecar_api::LocalToken;
 use crate::tls_ca::Seed;
 
 pub struct State {
     pub seed: Seed,
     /// The certificate and the key of the server CA, with no serving certificate.
     pub server_ca: Stored,
+    pub token: LocalToken,
 }
 
 /// Loads the files of `dir`, and makes those that do not exist.
@@ -51,7 +53,7 @@ pub fn load(dir: &Path, now: SystemTime) -> io::Result<State> {
         write(&shared, name, 0o644, &server_ca.ca_crt).map_err(|e| failed(name, &e))?;
         created.push(name);
     }
-    keep(
+    let token = keep(
         &shared,
         "token",
         0o640,
@@ -61,13 +63,17 @@ pub fn load(dir: &Path, now: SystemTime) -> io::Result<State> {
             rand::fill(&mut token);
             Ok(URL_SAFE_NO_PAD.encode(token).into_bytes())
         },
-        token,
+        LocalToken::parse,
     )?;
     if !created.is_empty() {
         tracing::info!(files = created.join(","), "local state created");
     }
     tracing::info!("local state loaded");
-    Ok(State { seed, server_ca })
+    Ok(State {
+        seed,
+        server_ca,
+        token,
+    })
 }
 
 /// The value of the file `name`, which `make` gives if the file does not exist. A file that exists
@@ -163,9 +169,4 @@ fn server_ca(bytes: &[u8], now: SystemTime) -> Option<Stored> {
         ca_key: key.into(),
         ..Stored::default()
     })
-}
-
-/// The local token: 32 bytes in base64url with no padding.
-fn token(bytes: &[u8]) -> Option<()> {
-    (URL_SAFE_NO_PAD.decode(bytes).ok()?.len() == 32).then_some(())
 }

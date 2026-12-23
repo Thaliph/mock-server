@@ -253,10 +253,14 @@ async fn run(config: Config) -> std::io::Result<()> {
     let load_parts = load
         .as_ref()
         .map(|load| (load.runs.clone(), load.slices.clone()));
-    if let Some(local) = config.local {
-        local.load(&cert, &seed, &cache, &resources)?;
-        seed_metrics.set_loaded();
-    }
+    let local_token = match config.local {
+        Some(local) => {
+            let token = local.load(&cert, &seed, &cache, &resources)?;
+            seed_metrics.set_loaded();
+            Some(token)
+        }
+        None => None,
+    };
     let cluster = {
         let (cache, cert, seed) = (cache.clone(), cert.clone(), seed.clone());
         let (kube_client, resources) = (kube_client.clone(), resources.clone());
@@ -386,7 +390,10 @@ async fn run(config: Config) -> std::io::Result<()> {
     let egress_logged = sidecar_api::EgressLogged::default();
     let api = Arc::new(sidecar_api::SidecarApi {
         seed: seed.clone(),
-        listener: sidecar_api::Listener::Pod(reviewer.clone()),
+        listener: match local_token {
+            Some(token) => sidecar_api::Listener::Local(token),
+            None => sidecar_api::Listener::Pod(reviewer.clone()),
+        },
         metrics: api_metrics,
         limiter: sidecar_api::ReviewLimiter::default(),
         rate: sidecar_api::RateLimiter::new(config.push.rate),
@@ -459,20 +466,20 @@ async fn run(config: Config) -> std::io::Result<()> {
         None
     };
     // Same serving certificate and limits, with a connection budget of its own.
-    let api_server = if in_cluster {
-        let api_listener = tokio::net::TcpListener::bind(config.sidecar_api_addr).await?;
-        tracing::info!(addr = %api_listener.local_addr()?, "sidecar api listening");
-        Some(tls::serve(
-            api_listener,
-            cert.clone(),
-            sidecar_api::router(api),
-            limits,
-            grace,
-            shutdown.clone().wait(),
-        ))
-    } else {
-        None
-    };
+    let api_listener = tokio::net::TcpListener::bind(config.sidecar_api_addr).await?;
+    tracing::info!(addr = %api_listener.local_addr()?, "sidecar api listening");
+    let api_server = tls::serve(
+        api_listener,
+        cert.clone(),
+        if in_cluster {
+            sidecar_api::router(api)
+        } else {
+            sidecar_api::vm::router(api)
+        },
+        limits,
+        grace,
+        shutdown.clone().wait(),
+    );
     // Separate HTTPS listener and budgets for external workloads (§7.11, #586).
     let vm_server = match (config.vm_api_addr, vm_api) {
         (Some(vm_addr), Some(vm_api)) => {
@@ -504,7 +511,7 @@ async fn run(config: Config) -> std::io::Result<()> {
     );
     tokio::try_join!(
         optional(webhook_server),
-        optional(api_server),
+        api_server,
         optional(vm_server),
         ui_server,
         admin_server

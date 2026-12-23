@@ -13,12 +13,13 @@ use serde_json::{Value, json};
 
 use crate::certs::{self, Decision};
 use crate::resources::{Resource, ResourceCache};
+use crate::sidecar_api::LocalToken;
 use crate::tls::CertSlot;
 use crate::tls_ca::SeedSlot;
 use crate::workloads::{self, WorkloadCache};
 
 /// The namespace of each workload of local mode.
-const NAMESPACE: &str = "local";
+pub const NAMESPACE: &str = "local";
 
 pub struct LocalConfig {
     /// `MIMIC_LOCAL_DIR`.
@@ -85,14 +86,15 @@ impl LocalConfig {
         }))
     }
 
-    /// Loads the local state and the workloads, so that the controller is ready.
+    /// Loads the local state and the workloads, so that the controller is ready. Gives the
+    /// token of the sidecars.
     pub fn load(
         self,
         cert: &CertSlot,
         seed: &SeedSlot,
         cache: &WorkloadCache,
         resources: &ResourceCache,
-    ) -> io::Result<()> {
+    ) -> io::Result<LocalToken> {
         let now = SystemTime::now();
         let state = state::load(&self.dir, now)?;
         certs::issue(
@@ -109,7 +111,7 @@ impl LocalConfig {
         .map_err(io::Error::other)?;
         seed.set(state.seed);
         publish(self.workloads, cache, resources);
-        Ok(())
+        Ok(state.token)
     }
 }
 
