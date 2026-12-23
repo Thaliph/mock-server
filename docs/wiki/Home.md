@@ -62,6 +62,8 @@ readable through a small API. [Concepts](Concepts) explains the parts.
 | A **developer** with a Docker Compose project and no cluster | [Docker Compose](Docker-Compose): one page, about 10 minutes |
 | An **ops / platform engineer** who installs, sizes, secures and monitors it | [Install](Install) (the whole page), [Configuration](Configuration), [Operations](Operations), [Security](Security), [Troubleshooting](Troubleshooting) |
 | A **contributor** | [Developing](Developing) |
+| An owner of a service on a **virtual machine** | [Virtual machines](VM) |
+| An **AI agent**, or a person who collects the telemetry | [Read the telemetry](Monitoring#read-the-telemetry): logs, metrics, health and the discovered APIs, with the commands |
 
 ## Map of the pages
 
@@ -81,7 +83,10 @@ readable through a small API. [Concepts](Concepts) explains the parts.
 | [Docker Compose](Docker-Compose) | mimic on a laptop beside the services of a compose project, with no cluster |
 | [Load test](Load-test) | Load-testing a mocked deployment: the `MimicLoadTest`, safety guarantees, results |
 | [Gateway](Gateway) | The mimic Gateway: enabling it, creating a Gateway, the generated objects, reading the status, what is refused |
-| [Monitoring](Monitoring) | Scrape objects, Valkey exporter, bundled Prometheus and Grafana, dashboards |
+| [Virtual machines](VM) | A workload on a Linux machine outside the cluster: install, operate, remove |
+| [Mesh](Mesh) | Balancing, retries, routes, circuit breaker and faults between the services of a cluster |
+| [Access logs](Access-logs) | The line of each exchange, its fields, `jq` filters |
+| [Monitoring](Monitoring) | [Read the telemetry](Monitoring#read-the-telemetry), scrape objects, Valkey exporter, bundled Prometheus and Grafana, dashboards |
 | [Operations](Operations) | Metrics, logs, probes, sizing, Valkey, retention, scaling, shutdown |
 | [Security](Security) | Threat model summary, what reaches Valkey, RBAC, network, accepted limits |
 | [Troubleshooting](Troubleshooting) | Symptom, cause, fix |
@@ -98,4 +103,4 @@ there is no upgrade from the legacy `v0.1.0`. See the
 For contributors: this release covers the features F0 to F11 of the delivery plan in the spec, and the
 monitoring work.
 
-Traces are out of scope. The [mesh](Mesh) balances mesh-routed calls over pod IPs and retries proxy-level failures; routing rules, outlier detection, the circuit breaker, fault injection and the per-pod admission contract with its metrics are in; autoscaling comes in a later milestone.
+mimic creates no traces, and it has no mTLS between the pods. The other limits of the mesh are in [Mesh](Mesh).

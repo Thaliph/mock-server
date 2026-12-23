@@ -5,6 +5,44 @@ only [Try it on kind](#try-it-on-kind) and [Install](#install); the sections mar
 runs mimic on a shared cluster. Covers the chart of release 0.2.0-alpha.3. Values are listed in
 [Configuration](Configuration).
 
+> **Warning: read this before you install.**
+>
+> **What mimic changes on the cluster**
+>
+> - The chart adds objects for the whole cluster: the mimic CRDs, a ClusterRole, the mutating webhook `mimic-injector`
+>   and an admission policy. The nodes do not change.
+> - mimic changes a pod only if you select it with a label ([Namespaces](#namespaces)), and only when Kubernetes
+>   creates the pod. The namespace must permit the Pod Security level `privileged`.
+> - A selected pod gets the init container `mimic-init`. It runs as root with the capabilities `NET_ADMIN` and
+>   `NET_RAW`, writes `iptables` rules in the network of the pod only, and stops.
+> - Then all the TCP traffic of the pod goes through the sidecar. UDP to port 443 (HTTP/3) is refused.
+> - The probes of the application go through the sidecar, on the port 15100.
+> - **In the modes `discovery` and `mock`, the sidecar decrypts the outbound HTTPS calls of the pod.** It uses a CA that
+>   mimic makes for this Deployment. Environment variables make the containers of the pod trust that CA. No trust store
+>   of a node changes. In the mode `none`, it decrypts nothing.
+> - To keep a destination encrypted, put its host name in `spec.tls.exclude` before the pod starts. In `mock`, the
+>   sidecar closes the connections to that destination: see [TLS interception](TLS-interception).
+> - The [mesh](Mesh) is on by default, in each mode: the sidecar balances the HTTP calls to the Services of the same
+>   namespace, and tries some failed calls again. To set it to off, add `--set mesh.enabled=false`.
+>
+> **What mimic records**
+>
+> - In the mode `none` (the default): no API and no body. The access logs have the method, the host and the path.
+> - In the mode `discovery`: paths, headers, schemas and some full requests and responses. They stay in Valkey for
+>   30 days.
+> - The sidecar replaces the credentials that it recognises before the data leaves the pod. It can miss personal data
+>   and a secret with an unusual name: see [Discovery and redaction](Discovery-and-redaction).
+>
+> **What happens when mimic is down**
+>
+> - **The controller:** the running pods keep their mode and their mock data. A new pod starts **without** a sidecar.
+>   Its calls are real, also if its Deployment is in `mock`.
+> - **The sidecar:** the connections of its pod are refused until it runs again.
+> - **Valkey:** nothing new is stored. A new pod in `mock` answers each HTTP call with `599`.
+>
+> **To remove mimic:** [Uninstall](#uninstall). To stop the injection at once:
+> [Emergency: stop injection](Operations#emergency-stop-injection).
+
 ## Requirements
 
 | Requirement | Why |
@@ -15,6 +53,7 @@ runs mimic on a shared cluster. Covers the chart of release 0.2.0-alpha.3. Value
 | A default StorageClass (or `valkey.persistence.storageClass`) | Valkey keeps its AOF on a PVC. Or set `valkey.persistence.enabled=false` and accept losing the store on pod restart. |
 | `iptables-nft` on the nodes (kernel with `nf_tables`) | `mimic-init` uses the nft backend. |
 | Application namespaces at Pod Security level **`privileged`** | `mimic-init` needs `NET_ADMIN` and `NET_RAW`; `baseline` and `restricted` namespaces reject injected pods (a `FailedCreate` event on the ReplicaSet). |
+| Applications that exit on `SIGTERM` | The sidecar sends its last report after the application stops ([Shutdown](Operations#shutdown)). |
 
 The release namespace itself runs at `restricted`: every pod the chart creates satisfies it.
 
@@ -146,7 +185,7 @@ What the release creates in its namespace: the controller Deployment (2 replicas
 (ports 8081 admin, 8443 webhook, 8444 sidecar API), PodDisruptionBudget (`maxUnavailable: 1`),
 Valkey StatefulSet and Service, the NetworkPolicies, the Secrets `<release>-valkey` (random
 password), `<release>-webhook-tls` and `<release>-tls-ca` (both filled by the controller), RBAC, and,
-cluster-wide, the CRD, the `MutatingWebhookConfiguration` `<release>-injector` and a
+cluster-wide, the CRDs, the `MutatingWebhookConfiguration` `<release>-injector` and a
 `ValidatingAdmissionPolicy` that lets the controller change nothing in that configuration except its
 `caBundle`.
 
@@ -205,9 +244,8 @@ What the overlay sets, and why:
 The overlay does not add privileges. `mimic-init` still needs `NET_ADMIN` and `NET_RAW` in injected pods (see the
 requirements above); the release namespace stays at Pod Security `restricted`.
 
-Two containers have no requests or limits from the chart: `mimic-init`, which the webhook adds to injected pods (the
-injection patch sets none), and the load generator `mimic-load`, whose resources come from the controller's default
-(`MIMIC_LOAD_RESOURCES`), not from a chart value. Both are known gaps of the injection and load paths, not settings of the overlay.
+The load generator `mimic-load` has no chart value for its requests and limits: they come from the default of the
+controller (`MIMIC_LOAD_RESOURCES`).
 
 ### Autoscaling (optional)
 
@@ -249,7 +287,7 @@ helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version <new-version> -n
 There is no upgrade from the legacy `v0.1.0`: uninstall it and install fresh. Roll back only out of mock: switch
 every `MimicWorkload` back to `discovery` before a `helm rollback`, or recreated pods forward for real.
 Running pods keep the sidecar version they were created with; `rollout restart` them to pick up a new
-one. The Valkey password Secret is kept across upgrades. The CRD is not removed or reset.
+one. The Valkey password Secret is kept across upgrades. The CRDs are not removed or reset.
 
 ### Known issue: upgrading a chart installed from an earlier `main` build (#293)
 
@@ -285,29 +323,48 @@ is immutable, so `helm upgrade` of such an install fails with an error such as
 
 ## Uninstall
 
-*Ops* on a shared cluster; on kind, deleting the cluster does it.
+*Ops* on a shared cluster. On kind, `kind delete cluster --name mimic` removes everything.
+
+> **Warning: from step 1, the calls of a Deployment in `mock` can be real.** `helm uninstall` removes the webhook, so
+> each new pod has no sidecar. Kubernetes can create one at any time, for example to scale up. Stop the load on your
+> applications before step 1.
+
+If you enabled the [gateway](Gateway), delete each `Gateway` of the class `mimic` first. Without this, its gateway pods
+continue to run after the uninstall. `kubectl get gateway --all-namespaces` shows the class of each one:
+
+```bash
+kubectl -n <namespace> delete gateway <name>
+```
+
+**1. Remove the release.**
 
 ```bash
 helm uninstall mimic -n mimic-system
 ```
 
-| Kept | How to remove |
-|---|---|
-| The CRD and every `MimicWorkload` (`helm.sh/resource-policy: keep`) | `kubectl delete crd mimicworkloads.mimic.platform.io` |
-| The Valkey password Secret `<release>-valkey` (when the chart created it) | `kubectl -n mimic-system delete secret mimic-valkey` |
-| The Valkey PVC (Kubernetes does not delete StatefulSet PVCs) | `kubectl -n mimic-system delete pvc data-mimic-valkey-0` |
-
-The TLS seed Secret `<release>-tls-ca` is deleted with the release. A later install with the same
-release name and namespace adopts the kept CRD, and a kept password Secret keeps the kept PVC
-readable. Emptying or recreating the seed rotates every deployment's root CA: running sidecars then
-pass TLS through until their pods are recreated.
-
-Pods that were injected keep their mimic containers after the uninstall (they cannot push reports any
-more); restart them to remove the injection:
+**2. Remove the sidecars.** An injected pod keeps its mimic containers until Kubernetes creates it again. Do this for
+each application namespace (here `demo`). The second command restarts all the Deployments of the namespace:
 
 ```bash
-kubectl -n demo rollout restart deploy/users
+kubectl label namespace demo mimic.platform.io/inject-
+kubectl -n demo rollout restart deployment
 ```
+
+If you changed the Pod Security level of the namespace for mimic, set the old level again.
+
+**3. Remove what Helm keeps.** This deletes the recordings and all the mimic objects of the cluster:
+
+| Kept | How to remove |
+|---|---|
+| The CRDs, and with them each `MimicWorkload`, `MimicConfig` and `MimicLoadTest` (`helm.sh/resource-policy: keep`) | `kubectl delete crd --ignore-not-found mimicworkloads.mimic.platform.io mimicconfigs.mimic.platform.io mimicloadtests.mimic.platform.io` |
+| The Secrets that the chart created: `mimic-valkey`, and `mimic-valkey-exporter` and `mimic-grafana-admin` if you enabled them | `kubectl -n mimic-system delete secret --ignore-not-found mimic-valkey mimic-valkey-exporter mimic-grafana-admin` |
+| The PVC of Valkey (three with `valkey.ha.enabled`) | `kubectl -n mimic-system delete pvc --ignore-not-found data-mimic-valkey-0 data-mimic-valkey-1 data-mimic-valkey-2` |
+| The namespace `mimic-system` | `kubectl delete namespace mimic-system`, if it holds nothing else |
+
+The TLS seed Secret `<release>-tls-ca` is deleted with the release. A later install with the same
+release name and namespace adopts the kept CRDs, and a kept password Secret keeps the kept PVC
+readable. Emptying or recreating the seed rotates every deployment's root CA: running sidecars then
+pass TLS through until their pods are recreated.
 
 ## Next
 
