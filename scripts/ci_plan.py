@@ -156,7 +156,8 @@ AUTOSCALING_FILES = frozenset(
 )
 
 # The vm-boot job (#860): the release archive in a booted VM. The units, the archive scripts, mimic-init and its rules, the
-# VM harness and the test, and the wiki page whose commands the test runs.
+# VM harness and the test, and the wiki page whose commands the test runs. A change of the sidecar alone does not run it:
+# the weekly full run then finds a sidecar that does not work in the sandbox of its unit.
 VM_BOOT_DIRS = ("deploy/vm", "scripts/vm", "crates/mimic-init")
 VM_BOOT_FILES = frozenset(
     {

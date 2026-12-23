@@ -10,6 +10,7 @@ import base64
 import http.server
 import json
 import pathlib
+import socket
 import ssl
 import subprocess
 import sys
@@ -98,5 +99,6 @@ if ROLE == "controller":
     server.socket = context.wrap_socket(server.socket, server_side=True)
 else:
     print("first call:", call("/first-call"), flush=True)
-    server = http.server.ThreadingHTTPServer(("0.0.0.0", int(sys.argv[2])), Handler)
+    http.server.ThreadingHTTPServer.address_family = socket.AF_INET6  # "::" also takes IPv4
+    server = http.server.ThreadingHTTPServer(("::", int(sys.argv[2])), Handler)
 server.serve_forever()

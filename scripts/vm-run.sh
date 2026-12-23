@@ -84,7 +84,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-container=$(podman run -d --name "$NAME" --device /dev/kvm -e VM_CPUS -e VM_MEM -e VM_DISK -e VM_TIMEOUT \
+container=$(podman run -d --rm --name "$NAME" --device /dev/kvm -e VM_CPUS -e VM_MEM -e VM_DISK -e VM_TIMEOUT \
   -v "$work:/vm" -v "$VM_CACHE/$IMAGE:/base.qcow2:ro" localhost/mimic-vm-runner) \
   || fail "the QEMU container did not start (does another VM run?)"
 
@@ -100,8 +100,7 @@ booted() {
   local id deadline=$((SECONDS + 180))
   until id=$(guest cat /proc/sys/kernel/random/boot_id </dev/null 2>/dev/null) && [[ -n $id && $id != "$1" ]]; do
     (( SECONDS < deadline )) || fail "the guest did not boot in 180 s"
-    [[ $(podman inspect -f '{{.State.Running}}' "$container" 2>/dev/null) == true ]] \
-      || fail "QEMU stopped: $(podman logs --tail 5 "$container" 2>&1)"
+    podman container exists "$container" || fail "QEMU stopped: $(tail -n 5 "$work/qemu.log")"
     sleep 1
   done
   guest 'timeout 120 cloud-init status --wait >/dev/null; timeout 120 systemctl is-system-running --wait >/dev/null' </dev/null || true

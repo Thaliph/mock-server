@@ -135,17 +135,13 @@ for directive in "$@"; do
     ProtectKernelTunables*) read_only /proc/sys && read_only /sys/kernel/tracing ;;
     ProtectControlGroups*) read_only /sys/fs/cgroup ;;
     ProtectKernelModules*) mountpoint -q /usr/lib/modules && [[ ! -e /usr/lib/modules/$(uname -r) ]] ;;
-    ProtectKernelLogs*) [[ ! -e /dev/kmsg ]] || mountpoint -q /dev/kmsg ;;
+    ProtectKernelLogs*) mountpoint -q /proc/kmsg ;;
     *) grep -q . <<<"no probe for $directive" ;;
   esac || { echo "probe: $directive has no effect"; exit 1; }
 done
 echo "probe: $* ok"
 SH
   touch /tmp/of-the-host
-  for directive in "${SETTINGS[@]}"; do
-    if bash "$T/probe.sh" "$directive" >/dev/null; then fail "the probe of $directive also passes with no sandbox"; fi
-  done
-
   (
     cd "$T"
     for ca in provider-ca controller-ca root; do
@@ -209,6 +205,7 @@ UNIT
   systemctl daemon-reload
   systemctl enable --now nftables fake-cluster billing 2>/dev/null
   want_call /before-mimic "200 200" "without mimic, the calls are live"
+  [[ $(hits /before-mimic) == 2 ]] || fail "the provider log does not count the calls: the control of the check fails"
 
   log "VM.md step 5: install, as root, in the directory of the archive"
   tar -xzf "$archive" -C /root --no-same-owner
@@ -275,7 +272,17 @@ PY
     done
   fi
   probed "${SETTINGS[@]}"
-  journalctl -b -o cat --no-pager -u mimic-redirect -u mimic-sidecar | grep '^probe' | sort | uniq -c
+  [[ $(journalctl -b -o cat --no-pager -u mimic-redirect -u mimic-sidecar | grep -cFx "probe: ${SETTINGS[*]} ok") == 2 ]] \
+    || fail "the probes did not run in both units"
+  # The control: with all the settings but one, the probe of that one fails. So no setting hides that another has no effect.
+  local set others
+  mapfile -t set < <(printf '%s\n' "${SETTINGS[@]}" | sed '/=/!s/$/=yes/; s/^ProtectSystem=yes$/ProtectSystem=strict/')
+  for directive in "${set[@]}"; do
+    others=()
+    for file in "${set[@]}"; do [[ $file == "$directive" ]] || others+=(-p "$file"); done
+    systemd-run -q --wait --pipe "${others[@]}" -p "$directive" bash "$T/probe.sh" "$directive" >/dev/null || fail "the probe of $directive fails with it"
+    if systemd-run -q --wait --pipe "${others[@]}" bash "$T/probe.sh" "$directive"; then fail "the probe of $directive passes without it"; fi
+  done
 
   log "in mock, no call of the application is real"
   set_mode mock
@@ -343,12 +350,21 @@ PY
   all_active "after a flush"
   captured after-flush
 
-  log "VM.md: upgrade (the same binaries)"
+  log "VM.md: upgrade (the same release)"
   old=$(pid_of billing)
-  bash -c "$(grep -h '^install -m 0755 mimic-sidecar mimic-init ' /root/vm/VM.md)"
-  systemctl restart mimic-sidecar
-  [[ $(pid_of billing) == "$old" ]] || fail "an upgrade of the sidecar restarted the application"
+  wiki "install -m 0644 mimic-app.conf /etc/systemd/system/billing.service.d/mimic-app.conf"
+  wait_for 20 new_pid billing "$old" || fail "the upgrade did not restart the application"
+  all_active "after the upgrade"
   captured after-upgrade
+
+  log "the start limit of systemd, and the recovery of the troubleshooting table"
+  for _ in {1..7}; do systemctl restart mimic-redirect 2>/dev/null || break; done
+  [[ $(systemctl show -p Result --value mimic-redirect) == start-limit-hit ]] || fail "7 restarts did not reach the start limit"
+  want_state billing inactive "after the start limit"
+  bash -ec "$(grep -o 'systemctl reset-failed mimic-redirect.service billing.service' /root/vm/VM.md)"
+  systemctl start billing
+  all_active "after the start limit"
+  captured after-start-limit
 
   log "a new token, with no restart"
   old=$(pid_of mimic-sidecar)
@@ -389,13 +405,28 @@ boot_1() {
   [[ $(hits /first-call) == "$(cat "$T/live-first-calls")" ]] || fail "a start of the application in mock made a real call"
   captured after-reboot
 
-  log "limit #868: a rule of the host on the port of the application must match the port before the redirection"
-  from() { ip netns exec ext curl -s --max-time 2 -o /dev/null --interface "$1" "http://$APP_IP:8080/firewall"; }
-  nft insert rule inet host input ip saddr "$PROVIDER_IP" tcp dport 8080 drop
-  if from "$PROVIDER_IP"; then echo "measured: 'tcp dport 8080 drop' does not stop a request"; else echo "measured: 'tcp dport 8080 drop' stops a request"; fi
-  nft insert rule inet host input ip saddr "$PROVIDER_IP" ct original proto-dst 8080 drop
-  if from "$PROVIDER_IP"; then fail "a rule with 'ct original proto-dst 8080' does not stop a request"; fi
-  from "$CONTROLLER_IP" || fail "the rule also stops the other addresses"
+  log "limit #868: the firewall rules of VM.md limit the sources of the application, IPv4 and IPv6"
+  # The allowed sources of the page are 10.20.0.0/24 and fd00:20::/64. from <source> <address of the VM>
+  ip addr add 10.20.0.1/24 dev ext0
+  ip addr add fd00:20::1/64 dev ext0 nodad
+  ip addr add fd00:21::1/64 dev ext0 nodad
+  ip -n ext addr add 10.20.0.10/24 dev eth0
+  ip -n ext addr add fd00:20::10/64 dev eth0 nodad
+  ip -n ext addr add fd00:21::10/64 dev eth0 nodad
+  from() { ip netns exec ext curl -s --max-time 3 -o /dev/null --interface "$1" "http://$2:8080/firewall"; }
+  local allowed=("10.20.0.10 10.20.0.1" "fd00:20::10 [fd00:20::1]") others=("$PROVIDER_IP $APP_IP" "fd00:21::10 [fd00:21::1]") pair rules
+  nft insert rule inet host input tcp dport 8080 iifname ext0 drop
+  # shellcheck disable=SC2086 # a pair is two arguments
+  for pair in "${allowed[@]}" "${others[@]}"; do
+    from $pair || fail "before the rules of the page, no answer for: $pair (a rule on the port 8080 does not match any more)"
+  done
+  rules=$(grep '^iifname != "lo" ct direction original ' /root/vm/VM.md)
+  [[ $(wc -l <<<"$rules") == 2 ]] || fail "VM.md has not the two firewall rules: $rules"
+  sed 's/^/add rule inet host input /' <<<"$rules" | tee /dev/stderr | nft -f -
+  # shellcheck disable=SC2086
+  for pair in "${allowed[@]}"; do from $pair || fail "the rules of the page drop an allowed source: $pair"; done
+  # shellcheck disable=SC2086
+  for pair in "${others[@]}"; do if from $pair; then fail "the rules of the page do not drop: $pair"; fi; done
   systemctl reload nftables
 
   log "limit #867 (measured, not asserted): the ports 15001 and 15006 while the sidecar does not run"
