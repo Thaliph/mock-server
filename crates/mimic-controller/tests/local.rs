@@ -1,0 +1,538 @@
+//! DCP-05 and DCP-06 on the real `mimic-controller` binary: the local mode of Docker Compose
+//! (spec §7.12), with no Kubernetes API in the environment.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
+use std::time::{Duration, SystemTime};
+
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use mimic_runtime::testing::{Process, http_get, run, wait_status};
+use serde_json::{Value, json};
+
+const BIN: &str = env!("CARGO_BIN_EXE_mimic-controller");
+const WAIT: Duration = Duration::from_secs(15);
+/// The files of `MIMIC_LOCAL_DIR` and their modes.
+const FILES: [(&str, u32); 4] = [
+    ("state/seed", 0o600),
+    ("state/server-ca.pem", 0o600),
+    ("shared/ca.pem", 0o644),
+    ("shared/token", 0o640),
+];
+
+fn item(name: &str, mode: &str) -> Value {
+    json!({
+        "apiVersion": "mimic.platform.io/v1alpha1",
+        "kind": "MimicWorkload",
+        "metadata": {"name": name},
+        "spec": {"deployment": name, "mode": mode},
+    })
+}
+
+/// A workloads file and a local directory that does not exist yet.
+struct Project {
+    dir: tempfile::TempDir,
+    webhook: String,
+}
+
+impl Project {
+    fn new() -> Project {
+        let project = Project {
+            dir: tempfile::tempdir().unwrap(),
+            webhook: free_addr().to_string(),
+        };
+        project.workloads(
+            json!({"items": [item("front", "mock"), item("back", "discovery")]}).to_string(),
+        );
+        project
+    }
+
+    fn workloads(&self, content: impl AsRef<[u8]>) {
+        fs::write(self.dir.path().join("workloads.json"), content).unwrap();
+    }
+
+    fn path(&self, file: &str) -> PathBuf {
+        self.dir.path().join("local").join(file)
+    }
+
+    fn env(&self, extra: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut env = BTreeMap::from(
+            [
+                ("MIMIC_PLATFORM", "local"),
+                ("MIMIC_VALKEY_URL", "redis://127.0.0.1:1"),
+                ("MIMIC_ADMIN_ADDR", "127.0.0.1:0"),
+                ("MIMIC_UI_ADDR", "127.0.0.1:0"),
+                ("MIMIC_SIDECAR_API_ADDR", "127.0.0.1:0"),
+                ("MIMIC_WEBHOOK_ADDR", &self.webhook),
+            ]
+            .map(|(k, v)| (k.to_string(), v.to_string())),
+        );
+        for (var, path) in [
+            ("MIMIC_WORKLOADS_FILE", "workloads.json"),
+            ("MIMIC_LOCAL_DIR", "local"),
+        ] {
+            let path = self.dir.path().join(path).to_str().unwrap().to_string();
+            env.insert(var.to_string(), path);
+        }
+        env.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        env.into_iter().collect()
+    }
+
+    fn spawn(&self, extra: &[(&str, &str)]) -> Process {
+        let env = self.env(extra);
+        Process::spawn(BIN, &pairs(&env))
+    }
+
+    fn run(&self, extra: &[(&str, &str)]) -> (ExitStatus, String, String) {
+        let env = self.env(extra);
+        run(BIN, &[], &pairs(&env))
+    }
+
+    /// Starts the controller until it is ready, stops it, and returns its log lines.
+    fn start_once(&self) -> Vec<Value> {
+        let mut controller = self.spawn(&[]);
+        wait_status(controller.admin_addr(), "/readyz", 200, WAIT);
+        controller.terminate();
+        assert_eq!(controller.wait_exit(WAIT).code(), Some(0));
+        controller.logs()
+    }
+
+    /// The bytes of the four files.
+    fn state(&self) -> BTreeMap<&'static str, Vec<u8>> {
+        FILES
+            .iter()
+            .map(|(file, _)| (*file, fs::read(self.path(file)).unwrap()))
+            .collect()
+    }
+
+    fn mode(&self, file: &str) -> u32 {
+        fs::metadata(self.path(file)).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn assert_modes(&self) {
+        for (file, mode) in FILES
+            .into_iter()
+            .chain([("state", 0o700), ("shared", 0o750)])
+        {
+            assert_eq!(self.mode(file), mode, "{file}");
+        }
+    }
+}
+
+fn pairs(env: &[(String, String)]) -> Vec<(&str, &str)> {
+    env.iter().map(|(k, v)| (&**k, &**v)).collect()
+}
+
+fn free_addr() -> SocketAddr {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+/// The `files` of each `local state created` line.
+fn created(logs: &[Value]) -> Vec<&str> {
+    logs.iter()
+        .filter(|line| line["message"] == "local state created")
+        .map(|line| line["files"].as_str().unwrap())
+        .collect()
+}
+
+/// Makes a FIFO: an open of it with no writer never returns.
+fn mkfifo(path: &Path) {
+    let made = std::process::Command::new("mkfifo").arg(path).status();
+    assert!(made.unwrap().success());
+}
+
+/// The `file` of each `local state mode corrected` line.
+fn corrected(logs: &[Value]) -> Vec<&str> {
+    logs.iter()
+        .filter(|line| line["message"] == "local state mode corrected")
+        .inspect(|line| assert_eq!(line["level"], "WARN"))
+        .map(|line| line["file"].as_str().unwrap())
+        .collect()
+}
+
+fn addr_of(controller: &mut Process, message: &str) -> SocketAddr {
+    let line = controller.wait_log(WAIT, |line| line["message"] == message);
+    line["addr"].as_str().unwrap().parse().unwrap()
+}
+
+#[test]
+fn dcp_05_local_mode_starts_with_no_cluster_and_serves_the_workloads_file() {
+    let project = Project::new();
+    let valkey = std::env::var("MIMIC_TEST_VALKEY_URL").expect("MIMIC_TEST_VALKEY_URL is set");
+    let api = free_addr().to_string();
+    let mut controller = project.spawn(&[
+        ("MIMIC_VALKEY_URL", &valkey),
+        ("MIMIC_SIDECAR_API_ADDR", &api),
+    ]);
+    wait_status(controller.admin_addr(), "/readyz", 200, WAIT);
+
+    for (listener, addr) in [("webhook", &project.webhook), ("sidecar API", &api)] {
+        assert!(TcpStream::connect(addr).is_err(), "{listener} is open");
+    }
+    let ui = addr_of(&mut controller, "read api listening");
+    let (status, body) = http_get(ui, "/v1/resources");
+    assert_eq!(status, 200);
+    let kind = "MimicWorkload";
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({"workloads": [
+            {"namespace": "local", "deployment": "back", "mode": "discovery",
+             "resources": [{"kind": kind, "name": "back"}]},
+            {"namespace": "local", "deployment": "front", "mode": "mock",
+             "resources": [{"kind": kind, "name": "front"}]},
+        ]})
+    );
+    let (status, body) = http_get(ui, "/v1/workloads/local/front/resources");
+    assert_eq!(status, 200);
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["resources"][0]["metadata"]["generation"], 1);
+    controller.wait_log(WAIT, |line| line["message"] == "valkey reachable");
+    let warned: Vec<_> = controller
+        .logs()
+        .into_iter()
+        .filter(|line| line["level"] != "INFO" || line["message"] == "webhook configured")
+        .collect();
+    assert_eq!(warned, Vec::<Value>::new());
+}
+
+#[test]
+fn dcp_05_readiness_does_not_depend_on_valkey() {
+    let project = Project::new();
+    let mut controller = project.spawn(&[]);
+    let admin = controller.admin_addr();
+    controller.wait_log(WAIT, |line| line["message"] == "valkey unreachable");
+    assert_eq!(http_get(admin, "/readyz").0, 200);
+}
+
+#[test]
+fn dcp_05_invalid_local_settings_exit_2_before_listening() {
+    let project = Project::new();
+    for (var, value) in [
+        ("MIMIC_PLATFORM", "cluster"),
+        ("MIMIC_MESH", "on"),
+        ("MIMIC_MESH", "of"),
+        ("MIMIC_LOAD_MAX_RUNS", "1"),
+        ("MIMIC_GATEWAY_NAMESPACES", "a"),
+        ("MIMIC_VM_API_ADDR", "0.0.0.0:8445"),
+        ("MIMIC_LOCAL_SERVER_NAME", "Not_A_Name"),
+        ("MIMIC_LOCAL_SERVER_NAME", &"a.".repeat(127)),
+    ] {
+        let (status, stdout, stderr) = project.run(&[(var, value)]);
+        assert_eq!(status.code(), Some(2), "{var}={value}");
+        assert!(stderr.contains(var), "{var}={value}: {stderr}");
+        assert_eq!(stdout, "", "{var}={value}");
+        assert!(!project.path("").exists(), "{var}={value}: state written");
+    }
+}
+
+#[test]
+fn dcp_05_a_workloads_file_that_is_refused_exits_2_with_its_reason() {
+    let project = Project::new();
+    let refused = |want: &[&str], never: &[&str]| {
+        let (status, stdout, stderr) = project.run(&[]);
+        assert_eq!(status.code(), Some(2), "{want:?}");
+        for part in want.iter().chain(&["MIMIC_WORKLOADS_FILE"]) {
+            assert!(stderr.contains(part), "{part}: {stderr}");
+        }
+        for part in never {
+            assert!(!stderr.contains(part), "{part:?}: {stderr}");
+        }
+        assert_eq!(stdout, "", "{want:?}");
+    };
+    let file = |second: Value| json!({"items": [item("front", "none"), second]}).to_string();
+
+    project.workloads(file(item("back", "Mock")));
+    refused(&["invalid", "item 1", "spec.mode"], &["Mock"]);
+
+    // A key is text of the file: no control character of it reaches the terminal.
+    let mut unknown = item("back", "none");
+    unknown["spec"]["a\u{1b}[31m\u{202e}\n"] = json!(1);
+    project.workloads(file(unknown));
+    refused(
+        &["invalid", "item 1", "spec.a\\u{1b}[31m\\u{202e}\\n"],
+        &["\u{1b}", "\u{202e}"],
+    );
+
+    project.workloads("[]");
+    refused(&["invalid"], &["item", "field"]);
+    project.workloads(b"\xff{}");
+    refused(&["invalid"], &["item", "field"]);
+    // A cut in the middle of a character is still `too_large`.
+    project.workloads("é".repeat(1 << 20));
+    refused(&["too_large"], &["item", "field"]);
+
+    fs::remove_file(project.dir.path().join("workloads.json")).unwrap();
+    refused(&["unreadable"], &["item", "field"]);
+    fs::create_dir(project.dir.path().join("workloads.json")).unwrap();
+    refused(&["unreadable"], &["item", "field"]);
+    fs::remove_dir(project.dir.path().join("workloads.json")).unwrap();
+    mkfifo(&project.dir.path().join("workloads.json"));
+    refused(&["unreadable"], &["item", "field"]);
+}
+
+#[test]
+fn dcp_05_without_local_mode_the_cluster_variables_are_still_required() {
+    let project = Project::new();
+    for platform in ["", "kubernetes"] {
+        let (status, _, stderr) = project.run(&[("MIMIC_PLATFORM", platform)]);
+        assert_eq!(status.code(), Some(2), "{platform:?}");
+        assert!(stderr.contains("MIMIC_NAMESPACE is required"), "{stderr}");
+    }
+}
+
+#[test]
+fn dcp_06_the_first_start_makes_the_four_files() {
+    let project = Project::new();
+    let before = SystemTime::now();
+    let logs = project.start_once();
+    project.assert_modes();
+
+    let state: Vec<&str> = logs
+        .iter()
+        .filter_map(|line| line["message"].as_str())
+        .filter(|message| message.starts_with("local state"))
+        .collect();
+    assert_eq!(state, ["local state created", "local state loaded"]);
+    assert_eq!(corrected(&logs), Vec::<&str>::new());
+    assert_eq!(created(&logs), ["seed,server-ca.pem,ca.pem,token"]);
+
+    let files = project.state();
+    let seed: Value = serde_json::from_slice(&files["state/seed"]).unwrap();
+    assert_eq!(seed.as_object().unwrap().len(), 2);
+    assert!(
+        STANDARD
+            .decode(seed["seed"].as_str().unwrap())
+            .is_ok_and(|bytes| bytes.len() == 32),
+        "the seed is not 32 bytes of base64"
+    );
+    let since = |at: SystemTime| at.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+    let made = seed["created"].as_u64().unwrap();
+    assert!((since(before)..=since(SystemTime::now())).contains(&made));
+
+    assert_eq!(files["shared/token"].len(), 43);
+    assert!(
+        URL_SAFE_NO_PAD
+            .decode(&files["shared/token"])
+            .is_ok_and(|bytes| bytes.len() == 32),
+        "the token is not 32 bytes of base64url"
+    );
+
+    let (server_ca, ca) = (&files["state/server-ca.pem"], &files["shared/ca.pem"]);
+    assert!(server_ca.starts_with(ca), "ca.pem is not the certificate");
+    let ca = String::from_utf8(ca.clone()).unwrap();
+    assert_eq!(ca.matches("-----BEGIN ").count(), 1);
+    assert!(!ca.contains("PRIVATE"), "ca.pem has a key");
+    let (_, pem) = x509_parser::pem::parse_x509_pem(ca.as_bytes()).unwrap();
+    let certificate = pem.parse_x509().unwrap();
+    assert!(certificate.is_ca());
+    let lifetime = certificate.validity().not_after.timestamp() as u64 - made;
+    assert!(lifetime.abs_diff(10 * 365 * 24 * 3600) < 60, "{lifetime}");
+}
+
+#[test]
+fn dcp_06_the_modes_do_not_depend_on_the_umask() {
+    for umask in ["000", "077"] {
+        let project = Project::new();
+        let env = project.env(&[]);
+        let script = format!("umask {umask}; exec {BIN}");
+        let mut controller = Process::spawn_args("/bin/sh", &["-c", &script], &pairs(&env));
+        wait_status(controller.admin_addr(), "/readyz", 200, WAIT);
+        project.assert_modes();
+    }
+}
+
+#[test]
+fn dcp_06_the_second_start_changes_no_file() {
+    let project = Project::new();
+    project.start_once();
+    let first = project.state();
+    // A mode that somebody made wider is corrected, with no change of the bytes.
+    for file in ["state", "state/seed", "shared/token"] {
+        fs::set_permissions(project.path(file), fs::Permissions::from_mode(0o777)).unwrap();
+    }
+    let logs = project.start_once();
+    assert!(first == project.state(), "a file changed");
+    assert_eq!(created(&logs), Vec::<&str>::new());
+    assert_eq!(corrected(&logs), ["state", "seed", "token"]);
+    project.assert_modes();
+}
+
+#[test]
+fn dcp_06_a_deleted_state_makes_a_new_ca_and_keeps_the_token() {
+    let project = Project::new();
+    project.start_once();
+    let first = project.state();
+    fs::remove_dir_all(project.path("state")).unwrap();
+    let logs = project.start_once();
+    let second = project.state();
+    assert_eq!(created(&logs), ["seed,server-ca.pem,ca.pem"]);
+    for file in ["state/seed", "state/server-ca.pem", "shared/ca.pem"] {
+        assert!(first[file] != second[file], "{file} did not change");
+    }
+    assert!(second["state/server-ca.pem"].starts_with(&second["shared/ca.pem"]));
+    assert!(first["shared/token"] == second["shared/token"]);
+
+    fs::write(project.path("shared/ca.pem"), "other").unwrap();
+    // What a controller that stopped between the write and the rename leaves.
+    fs::write(project.path("shared/.ca.pem.tmp"), "partial").unwrap();
+    let logs = project.start_once();
+    assert_eq!(created(&logs), ["ca.pem"]);
+    assert!(second == project.state(), "ca.pem is not the certificate");
+    assert_eq!(fs::read_dir(project.path("shared")).unwrap().count(), 2);
+}
+
+#[test]
+fn dcp_06_an_invalid_state_file_exits_1_and_stays() {
+    let project = Project::new();
+    project.start_once();
+    let good = project.state();
+    let other = Project::new();
+    other.start_once();
+    let other = other.state();
+    let text = |file: &str| String::from_utf8(good[file].clone()).unwrap();
+    let certificate = text("shared/ca.pem");
+    let key = text("state/server-ca.pem").replace(&certificate, "");
+    let foreign = [
+        &other["shared/ca.pem"][..],
+        key.as_bytes(), // the key of another certificate
+    ]
+    .concat();
+    let seed: Value = serde_json::from_slice(&good["state/seed"]).unwrap();
+    let seed_with = |name: &str, value: Value| {
+        let mut seed = seed.clone();
+        seed[name] = value;
+        seed.to_string().into_bytes()
+    };
+    for (file, bytes) in [
+        ("state/seed", b"not json".to_vec()),
+        ("state/seed", Vec::new()),
+        ("state/seed", seed_with("seed", json!("AAAA"))),
+        ("state/seed", seed_with("created", json!("now"))),
+        // The dates of the roots would overflow.
+        ("state/seed", seed_with("created", json!(1_u64 << 32))),
+        ("state/server-ca.pem", certificate.clone().into_bytes()),
+        ("state/server-ca.pem", key.clone().into_bytes()),
+        // A naive cut would copy the lines of a key before the certificate to `shared/ca.pem`.
+        (
+            "state/server-ca.pem",
+            [key.split_once('\n').unwrap().1, &certificate, &key]
+                .concat()
+                .into_bytes(),
+        ),
+        ("state/server-ca.pem", foreign),
+        ("shared/token", b"0123456789".to_vec()),
+        ("shared/token", [&good["shared/token"][..], b"\n"].concat()),
+        ("shared/token", vec![b'!'; 43]),
+        ("shared/token", vec![0xff; 43]),
+    ] {
+        fs::write(project.path(file), &bytes).unwrap();
+        let (status, stdout, _) = project.run(&[]);
+        assert_eq!(status.code(), Some(1), "{file}");
+        let invalid: Vec<Value> = stdout
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|line| line["message"] == "local state invalid")
+            .collect();
+        assert_eq!(invalid.len(), 1, "{file}");
+        assert_eq!(invalid[0]["level"], "ERROR");
+        let name = file.split('/').next_back().unwrap();
+        assert_eq!(invalid[0]["file"], name);
+        assert!(!stdout.contains("listening"), "{file}: a listener is open");
+        for (other, content) in &good {
+            let want = if other == &file { &bytes } else { content };
+            assert!(&fs::read(project.path(other)).unwrap() == want, "{other}");
+        }
+        fs::write(project.path(file), &good[file]).unwrap();
+    }
+}
+
+#[test]
+fn dcp_06_a_state_file_that_is_not_a_regular_file_is_not_valid() {
+    let project = Project::new();
+    project.start_once();
+    let target = project.dir.path().join("target");
+    fs::write(&target, fs::read(project.path("shared/token")).unwrap()).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    let token = project.path("shared/token");
+    let link = || std::os::unix::fs::symlink(&target, &token).unwrap();
+    let fifo = || mkfifo(&token);
+    for make in [&link as &dyn Fn(), &fifo] {
+        fs::remove_file(&token).unwrap();
+        make();
+        let (status, stdout, _) = project.run(&[]);
+        assert_eq!(status.code(), Some(1));
+        let line = stdout
+            .lines()
+            .find(|line| line.contains("local state invalid"));
+        assert!(line.unwrap().contains(r#""file":"token""#));
+        let mode = fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the target of the link changed");
+    }
+}
+
+#[test]
+fn dcp_06_a_second_controller_on_one_directory_exits_1() {
+    let project = Project::new();
+    let mut first = project.spawn(&[]);
+    wait_status(first.admin_addr(), "/readyz", 200, WAIT);
+    let state = project.state();
+    let (status, stdout, _) = project.run(&[]);
+    assert_eq!(status.code(), Some(1));
+    assert!(stdout.contains("another controller"));
+    assert!(!stdout.contains("listening"), "a listener is open");
+    assert!(state == project.state(), "a file changed");
+    drop(first);
+    project.start_once();
+}
+
+#[test]
+fn dcp_06_no_output_holds_the_token_the_seed_or_a_key() {
+    let project = Project::new();
+    // The admin address is taken: the controller exits after it loads its state, so the test
+    // reads the two streams to their end.
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let admin = taken.local_addr().unwrap().to_string();
+    let settings = [("MIMIC_ADMIN_ADDR", &*admin), ("MIMIC_LOG", "trace")];
+    let mut output = String::new();
+    let mut read = |code| {
+        let (status, stdout, stderr) = project.run(&settings);
+        assert_eq!(status.code(), Some(code));
+        output += &stdout;
+        output += &stderr;
+    };
+    read(1);
+    read(1);
+    let good = project.state();
+    let text = |file: &str| String::from_utf8(good[file].clone()).unwrap();
+    let seed = serde_json::from_str::<Value>(&text("state/seed")).unwrap();
+    let mut secrets = vec![
+        text("shared/token"),
+        seed["seed"].as_str().unwrap().to_string(),
+    ];
+    secrets.extend(
+        text("state/server-ca.pem")
+            .replace(&text("shared/ca.pem"), "")
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .map(str::to_string),
+    );
+    assert!(secrets.len() >= 4 && secrets.iter().all(|secret| secret.len() > 10));
+    // A file that is not valid holds most of the secret still.
+    for file in ["state/seed", "state/server-ca.pem", "shared/token"] {
+        fs::write(project.path(file), [&good[file][..], b"}"].concat()).unwrap();
+        read(1);
+        fs::write(project.path(file), &good[file]).unwrap();
+    }
+    assert!(output.contains("local state loaded"));
+    assert!(output.contains("local state invalid"));
+    for (index, secret) in secrets.iter().enumerate() {
+        assert!(!output.contains(secret.as_str()), "secret {index} is out");
+    }
+}
