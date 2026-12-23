@@ -5,8 +5,8 @@ Usage: scripts/release-notes.py <version> [--changelog PATH]
 
 Prints the body of the `## [<version>] - <date>` section, without its heading. Exits 1 with a
 one-line reason when the changelog does not start with `## [Unreleased]`, when the section or its
-date is missing, when it lacks one of `### Features`, `### Accepted limits`, `### Upgrade notes`
-(in that order), or when the spec link at the tag is missing. Standard library only.
+date is missing, when it does not have exactly `### Features`, `### Accepted limits` and
+`### Upgrade notes` (in that order, or with the upgrade notes first), or when the spec link at the tag is missing. Standard library only.
 """
 
 import re
@@ -62,7 +62,7 @@ def extract(text, version):
         for k, line in enumerate(body, start + 1)
         if line.startswith("### ") and not fenced[k]
     ]
-    if headings != SUBSECTIONS:
+    if headings not in (SUBSECTIONS, SUBSECTIONS[-1:] + SUBSECTIONS[:-1]):
         raise NotesError(
             f"CHANGELOG.md: section [{version}] has subsections {headings}, want {SUBSECTIONS}"
         )
