@@ -48,7 +48,8 @@ PROOF = {
     "istio-sidecar": ("requests", ISTIO.format("istio_requests_total", "destination")),
     "istio-ambient": ("bytes", ISTIO.format("istio_tcp_sent_bytes_total", "destination")),
     "istio-ambient-waypoint": ("requests", ISTIO.format("istio_requests_total", "waypoint")),
-    "linkerd": ("requests", 'sum by (app) (increase(request_total{direction="inbound",namespace="boutique"}[$W]))'),
+    # The proxy also counts the probes of the kubelet, which prove nothing: only what another proxy sent is encrypted.
+    "linkerd": ("requests", 'sum by (app) (increase(request_total{direction="inbound",tls="true",namespace="boutique"}[$W]))'),
 }
 GATEWAY_PROOF = {
     "Traefik": 'sum(increase(traefik_entrypoint_requests_total{entrypoint="web"}[$W]))',

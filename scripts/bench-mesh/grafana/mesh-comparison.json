@@ -299,7 +299,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (config, app) (rate(request_total{direction=\"inbound\"}[1m]))",
+          "expr": "sum by (config, app) (rate(request_total{direction=\"inbound\",tls=\"true\"}[1m]))",
           "legendFormat": "{{config}} {{app}}",
           "refId": "C"
         },
