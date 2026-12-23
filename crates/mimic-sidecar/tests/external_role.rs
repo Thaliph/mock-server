@@ -15,17 +15,18 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::capture_logs;
 use common::gateway_rig::run_bounded;
+use common::{capture_logs, read_all};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use mimic_runtime::config::Env;
+use mimic_runtime::metrics::Metrics;
 use mimic_runtime::testing::{Process, http_get, run_within, wait_status};
 use mimic_sidecar::discovery::{Discovery, DiscoveryConfig, ShipConfig, Target};
-use mimic_sidecar::listener::Direction;
+use mimic_sidecar::listener::{Direction, Shared, TunnelMetrics, serve_waiting, spawn_listener};
 use mimic_sidecar::tls::with_controller_ca_file;
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256,
@@ -779,6 +780,9 @@ fn vm_19_sidecar_serves_the_sockets_of_systemd_and_connections_wait_while_it_is_
         let kind = (&waiting).read(&mut [0u8; 16]).unwrap_err().kind();
         assert_eq!(kind, ErrorKind::WouldBlock, "start {start}: does not wait");
 
+        // Its client left before the start: closed, and never handled.
+        drop(client(inbound_addr));
+
         let mut sidecar = Process::spawn_args("bash", &["-c", PASS_FDS, BIN], &env);
         let admin = sidecar.admin_addr();
         wait_status(admin, "/readyz", 200, Duration::from_secs(5));
@@ -791,6 +795,77 @@ fn vm_19_sidecar_serves_the_sockets_of_systemd_and_connections_wait_while_it_is_
         sidecar.terminate();
         assert!(sidecar.wait_exit(TIMEOUT).success(), "start {start}");
     }
+}
+
+/// A destination that answers `200` to each request and records its path.
+async fn recording_destination() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let seen = paths.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let seen = seen.clone();
+            let service = service_fn(move |req: Request<Incoming>| {
+                seen.lock().unwrap().push(req.uri().path().to_string());
+                async { Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from("ok")))) }
+            });
+            tokio::spawn(
+                hyper::server::conn::http1::Builder::new()
+                    .half_close(true)
+                    .serve_connection(TokioIo::new(stream), service),
+            );
+        }
+    });
+    (addr, paths)
+}
+
+#[tokio::test]
+async fn vm_19_a_request_whose_client_left_before_the_start_is_not_sent() {
+    let logs = capture_logs();
+    let (destination, paths) = recording_destination().await;
+    let listener = mimic_sidecar::listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let post = async |path: &str| {
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!("POST {path} HTTP/1.1\r\nHost: partner.test\r\n");
+        c.write_all(format!("{head}Connection: close\r\nContent-Length: 2\r\n\r\n{{}}").as_bytes())
+            .await
+            .unwrap();
+        c
+    };
+    for i in 0..5 {
+        drop(post(&format!("/left-{i}")).await);
+    }
+    let mut waits = post("/waits").await;
+
+    let mut metrics = Metrics::new("sidecar", "test");
+    let tunnel = TunnelMetrics::register(&mut metrics);
+    let shared = Arc::new(Shared::new(
+        vec![addr],
+        tunnel,
+        Arc::new(move |_| Ok(destination)),
+    ));
+    serve_waiting(&listener, Direction::Outbound, &shared).unwrap();
+    spawn_listener(listener, Direction::Outbound, shared);
+
+    let answer = read_all(&mut waits).await.unwrap();
+    assert!(answer.starts_with(b"HTTP/1.1 200"), "the client that waits");
+    // After the start, a client that closes only its sending side is served.
+    let mut half = post("/half-closed").await;
+    half.shutdown().await.unwrap();
+    let answer = read_all(&mut half).await.unwrap();
+    assert!(answer.starts_with(b"HTTP/1.1 200"), "the half-closed one");
+
+    // The other requests had the time to arrive.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(*paths.lock().unwrap(), ["/waits", "/half-closed"]);
+    let lines = logs.messages("connections waited for the sidecar").await;
+    let counts = lines
+        .iter()
+        .find(|l| l["waited"] == 6)
+        .map(|l| (&l["direction"], &l["left"]));
+    assert_eq!(counts, Some((&json!("outbound"), &json!(5))));
 }
 
 #[test]

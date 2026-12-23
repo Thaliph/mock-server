@@ -162,7 +162,13 @@ def take(host, port):
         except OSError:
             time.sleep(0.01)
     print("took", host, port, "at", int(time.monotonic() * 1000), "ms", flush=True)
-    while True: s.accept()[0].close()
+    while True:
+        c, _ = s.accept()
+        c.settimeout(1)
+        try: line = c.recv(200).split(b"\r\n")[0]
+        except OSError: line = b""
+        print("got", port, line, flush=True)
+        c.close()
 for host, port in [("127.0.0.1", 15001), ("0.0.0.0", 15001), ("::1", 15001), ("::", 15001),
                    ("0.0.0.0", 15006), ("127.0.0.1", 15006), ("203.0.113.1", 15006), ("::", 15006), ("::1", 15006)]:
     threading.Thread(target=take, args=(host, port)).start()
@@ -524,10 +530,21 @@ boot_2() {
   loginctl disable-linger mallory
   loginctl terminate-user mallory 2>/dev/null || true
 
-  log "VM.md: stop the capture"
+  log "VM.md: stop the capture, with another user that wants the ports and an application that makes calls without a pause"
+  systemd-run -q --unit=squat-removal --uid=mallory python3 "$T/squat.py"
+  systemd-run -q --unit=calls-removal --uid=billing bash -c \
+    'for i in 1 2 3 4; do while :; do curl -s -o /dev/null --max-time 1 http://api.partner.test/in-removal; done & done; wait'
   wiki "MIMIC_REDIRECT_ACTION=remove"
   without_mimic removed
+  systemctl stop calls-removal
+  (( $(hits /in-removal) > 0 )) || fail "the application made no call during the removal: the control of the check fails"
+  wait_for 5 squatted "took .* 15001 " || fail "the other user does not get the free ports: the control of the check fails"
+  curl -s --max-time 2 http://127.0.0.1:15001/control || true
+  wait_for 5 squatted "got 15001 .*/control" || fail "the other user logs no request: the control of the check fails"
+  if squatted "got .*/in-removal"; then fail "during the removal, another user got a request of the application"; fi
+  systemctl stop squat-removal
 }
+squatted() { journalctl -b -u squat-removal -o cat --no-pager | grep "$1" >/dev/null; }
 # without_mimic <id>: no rules of mimic, no unit of mimic, and an application with live calls.
 without_mimic() {
   local unit

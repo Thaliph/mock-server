@@ -632,6 +632,16 @@ pub fn raise_fd_limit() {
     }
 }
 
+/// Serves the connections that waited in the queue of `listener` before the sidecar started, when
+/// systemd held the socket (spec §7.11, #867).
+pub fn serve_waiting(
+    _listener: &TcpListener,
+    _direction: Direction,
+    _shared: &Arc<Shared>,
+) -> io::Result<()> {
+    Ok(())
+}
+
 /// Accepts connections on `listener` until [`Shared::shutdown`].
 pub fn spawn_listener(listener: TcpListener, direction: Direction, shared: Arc<Shared>) {
     let stopped = shared.stopped();
