@@ -2157,6 +2157,8 @@ version = "0.2.0-alpha.3"
 dependencies = [
  "mimic-core",
  "mimic-runtime",
+ "nix",
+ "rustix",
  "serde_json",
  "tempfile",
  "tracing",
