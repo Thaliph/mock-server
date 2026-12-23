@@ -61,6 +61,7 @@ struct Config {
     gateway: Option<mimic_core::gateway::Settings>,
     /// `MIMIC_ASSET_IMPORT`: the import route of mock asset files is open (spec §7.5, #709).
     asset_import: bool,
+    ui_peers: ui::Peers,
     /// `MIMIC_ENVIRONMENT`: the environment named in an exported asset file (spec §10.2).
     environment: Option<String>,
 }
@@ -99,6 +100,7 @@ fn config(env: &Env) -> Result<Config, ConfigError> {
         &webhook.inject.sidecar_log,
         &webhook.inject.controller_url,
     )?;
+    let ui_peers = ui::Peers::from_env(env, local.is_some())?;
     Ok(Config {
         local,
         common: CommonConfig::from_env(env, DEFAULT_ADMIN)?,
@@ -112,6 +114,7 @@ fn config(env: &Env) -> Result<Config, ConfigError> {
         mesh,
         gateway,
         asset_import: env.parse_or("MIMIC_ASSET_IMPORT", false)?,
+        ui_peers,
         environment: ui::environment(env)?,
     })
 }
@@ -338,7 +341,8 @@ async fn run(config: Config) -> std::io::Result<()> {
     )
     .layer(axum::Extension(ui::asset_import::Import::new(
         config.asset_import,
-    )));
+    )))
+    .layer(axum::Extension(config.ui_peers));
     let status = status::Reconciler::new(
         store.clone(),
         cache.clone(),
@@ -497,7 +501,7 @@ async fn run(config: Config) -> std::io::Result<()> {
         _ => None,
     };
 
-    // Plain HTTP, loopback peers only (spec §7.5).
+    // Plain HTTP, loopback peers only (spec §7.5) but for `MIMIC_UI_PEERS=any`.
     let ui_listener = tokio::net::TcpListener::bind(config.push.ui_addr).await?;
     tracing::info!(addr = %ui_listener.local_addr()?, "read api listening");
     let ui_server = admin::serve_until(ui_listener, ui_router, grace, shutdown.clone().wait());
