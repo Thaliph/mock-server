@@ -20,6 +20,11 @@ apply to pods **created afterwards**: run `kubectl rollout restart` after a chan
 | `spec.mode` | `none` \| `discovery` \| `mock` | `none` | enum | `none` proxies and records nothing; `discovery` records; `mock` answers the outbound calls of the Deployment's pods from their recorded egress, and the switch is live. See [Mock mode](Mock-mode). |
 | `spec.mock.latencyFactor` | number | `1` | 0 to 100, rounded to the hundredth | Multiplies the recorded latency of a mocked answer; `0` answers at once. Applied live: each pod gets it with its next egress pull (`Mimic-Latency-Factor`). |
 | `spec.mock.passthrough` | list of string | empty | max 256 entries, the `spec.tls.exclude` grammar | Destinations a mocked pod still reaches for real. Applied to pods created afterwards. |
+| `spec.mock.match` | `strict` \| `lenient` | `strict` | enum | `strict` answers only a recorded request. `lenient` also answers from the nearest recorded one. Applied live. If several `MimicWorkload`s name the Deployment, `strict` wins. See [Mock mode](Mock-mode#match-policy). |
+| `spec.mock.tcp` | `relay` \| `refuse` | `relay` | enum | What `mock` does with non-HTTP connections: `relay` connects them to the real server, `refuse` closes them. Applied live. If several `MimicWorkload`s name the Deployment, `refuse` wins. See [Databases](Mock-mode#databases-and-other-tcp-protocols). |
+| `spec.mock.asset` | string | none | 64 hexadecimal characters | The digest of a pinned recording. In `mock`, the pods answer from it. See [Multi-environment](Multi-environment). |
+| `spec.mock.assetImport` | boolean | `false` | | Permits the import of a recording for the Deployment. See [Multi-environment](Multi-environment). |
+| `spec.vm.serviceAccountName` | string | none | DNS-1123 subdomain, max 253 | The ServiceAccount of the workload on [virtual machines](VM). |
 | `spec.tls.exclude` | list of string | empty | max 256 entries, each max 253 chars | Names never TLS-intercepted: exact host, `*.example.com` (below, not itself) or IP literal. See [TLS interception](TLS-interception). A union above 256 entries is cut to the first 256 in sorted order (WARN `tls exclude truncated`). |
 | `spec.discovery.redact` | list of string | empty | max 64 entries, each 1-64 chars of `A-Za-z0-9_-` | Extra names redacted by name, lower-cased by the webhook. See [Discovery and redaction](Discovery-and-redaction). |
 
@@ -46,7 +51,7 @@ counts and no `lastPushTime`.
 
 ## Helm values
 
-Chart `deploy/helm/mimic` (`oci://ghcr.io/thaliph/charts/mimic` once a v2 release is published). Defaults from `values.yaml`.
+Chart `deploy/helm/mimic` (released as `oci://ghcr.io/thaliph/charts/mimic`). Defaults from `values.yaml`.
 
 | Value | Default | Range / notes |
 |---|---|---|

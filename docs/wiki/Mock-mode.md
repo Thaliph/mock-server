@@ -28,10 +28,11 @@ print(r.status, r.headers.get("x-mimic-match"), r.read().decode())'
 ```
 
 Switch `front` to mock and wait until its pod follows (up to one pull interval; the wait loop is
-[below](#turn-it-on-and-off)):
+[below](#turn-it-on-and-off)). This page asks for an id that was never recorded, so it also sets the
+[match policy](#match-policy) `lenient`:
 
 ```bash
-kubectl -n demo patch mimicworkload front --type merge -p '{"spec":{"mode":"mock"}}'
+kubectl -n demo patch mimicworkload front --type merge -p '{"spec":{"mode":"mock","mock":{"match":"lenient"}}}'
 for i in $(seq 60); do
   kubectl -n demo get mimicworkload front -o json |
     jq -e '.status.mode | .mode == "mock" and .otherPods == 0 and .pods == 1' >/dev/null && break
@@ -58,8 +59,15 @@ The answer is a recorded one: its body is a sample of `GET /users/{users_id}`, s
 you asked for, and it is serialised again (compact, sorted keys), not byte for byte. `x-mimic-match` says it
 was mocked, and which tier matched: `exact`, `endpoint` or `fallback`, depending on how close your request is
 to a recorded one. With the Quick start traffic and an id it never sent, you get `fallback`. It is visible to the
-app that made the call, here `front`'s app. If the answer is `599` with `x-mimic-miss: 1` instead, the sidecar
-has not pulled the recording yet: wait a minute and retry. The same fact is in the access log of `front`'s
+app that made the call, here `front`'s app.
+
+If the answer is `599` with `x-mimic-miss: 1`, there are two causes:
+
+- The match policy is `strict`, the default. It answers only a request that was recorded, with the same id. The access
+  line has `"mock_miss":"no_match"`.
+- The sidecar does not have the recording yet. Wait one minute, then try again.
+
+The same fact is in the access log of `front`'s
 sidecar, the line has a `mock` field:
 
 ```bash
@@ -105,7 +113,7 @@ kubectl -n demo patch mimicworkload front --type merge -p '{"spec":{"mode":"disc
       jq -e '.status.mode | .mode == "mock" and .otherPods == 0 and .pods == 1' >/dev/null && break
     sleep 3
   done
-  kubectl -n demo get mimicworkload front -o jsonpath='{.status.mode}{"\n"}'   # {"mode":"mock","otherPods":0,"pods":1}
+  kubectl -n demo get mimicworkload front -o jsonpath='{.status.mode}{"\n"}'   # {"mode":"mock","otherPods":0,"pods":1,"readyReplicas":1}
   ```
 
   An app that makes no outbound calls, like `users`, has nothing to mock: the switch is valid, but only an
@@ -185,6 +193,58 @@ are not replayed as sequences: the sample of such a call answers as a unary one 
 An empty snapshot (nothing recorded yet) misses every call. Turn the mode on once the Deployment has traffic
 behind it: [Egress aggregation](Egress-aggregation) shows what has been recorded.
 
+## Databases and other TCP protocols
+
+mimic mocks HTTP and gRPC only. It cannot answer for a database, a cache or a message broker. In the modes `none` and
+`discovery`, all these connections go to the real server.
+
+> **Warning:** in `mock`, a cleartext connection to a database goes to the **real** database by default. A load test
+> then writes real data. Use a test database, or set `spec.mock.tcp` to `refuse`.
+
+| Protocol of the connection | In `mock`, by default | With `spec.mock.tcp: refuse` | To let it through |
+|---|---|---|---|
+| Cleartext, or TLS that starts later (`STARTTLS`): PostgreSQL, MySQL, Redis, Kafka, SMTP | Goes to the real server | Closed | The IP address in `spec.mock.passthrough` |
+| TLS from the first byte: Redis with `rediss://`, MongoDB Atlas, Kafka with TLS | **Closed** | **Closed** | The host name in `spec.mock.passthrough` |
+| HTTP: Elasticsearch, ClickHouse on its HTTP port | Mocked | Mocked | The host name in `spec.mock.passthrough` |
+| UDP, DNS included | Goes to the real server | Goes to the real server | Not necessary |
+| UDP to port 443 (HTTP/3) | Refused in each mode | Refused in each mode | Not possible: the client uses TCP |
+
+Also know these points:
+
+- mimic records no query. It writes one `connection` [access line](Access-logs) for each connection.
+- If the server speaks first (MySQL, SMTP), each new connection waits 1 s more in `mock`. With `refuse`, a client that
+  waits for the server is closed after 30 s.
+- A cleartext connection has no host name, so only an IP address matches it. For a Service, use its ClusterIP. The pod
+  addresses of a headless Service change.
+- If the client of a TLS database does not trust the CA of mimic, its first connection fails. Then put the host name in
+  `spec.tls.exclude` too.
+- mimic does not mock DNS. The name of a mocked host must have an address, or the application never connects.
+
+This example closes all the databases, except one. The name `orders-db` is the Service of that database:
+
+```bash
+DB=$(kubectl -n demo get service orders-db -o jsonpath='{.spec.clusterIP}')
+kubectl -n demo patch mimicworkload front --type merge \
+  -p '{"spec":{"mock":{"tcp":"refuse","passthrough":["'"$DB"'"]}}}'
+kubectl -n demo rollout restart deploy/front
+```
+
+`spec.mock.tcp` is live. `spec.mock.passthrough` applies only to new pods, so the restart is necessary. The patch
+replaces the old list.
+
+To see the real servers that a mocked service reached:
+
+```bash
+kubectl -n demo get mimicworkload front -o jsonpath='{.status.mode.relayed}{"\n"}'   # ["10.96.12.34:5432"]
+```
+
+**On a virtual machine and with Docker Compose,** `spec.mock.passthrough` has no effect today
+([#887](https://github.com/Thaliph/mock-server/issues/887)). Set the variable `MIMIC_MOCK_PASSTHROUGH` of the sidecar
+instead. It is a list with commas:
+
+- on a virtual machine, in `/etc/mimic/mimic.env`. Then run `systemctl restart mimic-sidecar.service`;
+- with Docker Compose, in `environment` of `front-mimic`. Then run `docker compose up -d`.
+
 ## Connections
 
 | Connection | In mock |
@@ -198,7 +258,7 @@ behind it: [Egress aggregation](Egress-aggregation) shows what has been recorded
 Nothing is connected for an HTTP or TLS connection: the sidecar waits for the first bytes to tell them apart.
 A server-first protocol that sends nothing within 1 s is connected to, as in discovery.
 
-## Opaque TCP
+## The setting `spec.mock.tcp`
 
 `spec.mock.tcp` sets how the sidecar handles non-HTTP TCP connections in `mock`. It has two values:
 
