@@ -1420,11 +1420,14 @@ vm_np_rule=$(yq -o=json -I=0 'select(.kind == "NetworkPolicy" and .metadata.name
 render --set vm.enabled=true --set 'vm.sourceRanges={10.0.0.0/8}' --set vm.service.type=NodePort > "$tmp/vm-np.yaml"
 [[ $(yq 'select(.kind == "Service" and .metadata.name == "mimic-vm-api") | .spec | has("loadBalancerSourceRanges")' "$tmp/vm-np.yaml") == "false" ]] \
   || fail "vm_07: NodePort Service has loadBalancerSourceRanges"
-if render --set vm.enabled=true --set 'vm.sourceRanges={10.0.0.0/8}' --set vm.service.type=NodePort --set networkPolicy.enabled=false > /dev/null 2> "$tmp/vm-err"; then
-  fail "vm_07: NodePort with networkPolicy.enabled=false did not fail"
-fi
-grep -qF "vm.service.type" "$tmp/vm-err" && grep -qF "networkPolicy.enabled" "$tmp/vm-err" \
-  || fail "vm_07: NodePort+no-netpol error does not name vm.service.type and networkPolicy.enabled: $(cat "$tmp/vm-err")"
+# A LoadBalancer Service has a node port too, and loadBalancerSourceRanges does not filter it.
+for vm_type in LoadBalancer NodePort; do
+  if render --set vm.enabled=true --set 'vm.sourceRanges={10.0.0.0/8}' --set "vm.service.type=$vm_type" --set networkPolicy.enabled=false > /dev/null 2> "$tmp/vm-err"; then
+    fail "vm_07: $vm_type with networkPolicy.enabled=false did not fail"
+  fi
+  grep -qF "vm.service.type" "$tmp/vm-err" && grep -qF "networkPolicy.enabled" "$tmp/vm-err" \
+    || fail "vm_07: the $vm_type error without a NetworkPolicy does not name vm.service.type and networkPolicy.enabled: $(cat "$tmp/vm-err")"
+done
 render --set vm.enabled=true --set 'vm.sourceRanges={10.0.0.0/8}' --set vm.service.type=NodePort --set networkPolicy.enabled=true > /dev/null \
   || fail "vm_07: NodePort with networkPolicy.enabled=true failed"
 [[ $(yq -r '.vm.enabled' deploy/helm/mimic/values-production.yaml) == "false" ]] \
