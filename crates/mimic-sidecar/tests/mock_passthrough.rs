@@ -1,7 +1,7 @@
 //! MCK-14: non-HTTP traffic and passthrough in mock (spec §8), in process. The destination
 //! is a listener that counts the connections it accepts and records what it receives. Every
 //! wait has a deadline. VM-21: the workload lists that the egress pull of an external sidecar
-//! carries (spec §7.11, #887).
+//! carries (spec §7.11, #887). VM-22: an external sidecar that does not know its mode (#900).
 
 mod common;
 #[path = "common/egress_api.rs"]
@@ -714,4 +714,76 @@ async fn vm_21_three_lists_of_the_maximum_size_arrive_complete() {
         .map(|l| l["entries"].as_u64().unwrap())
         .collect();
     assert_eq!(entries, [256, 256, 64]);
+}
+
+fn mode_unset(dest: Dest) -> Options {
+    Options {
+        mode_unset: true,
+        dest,
+        passthrough: "variable.test",
+        ..Options::default()
+    }
+}
+
+#[tokio::test]
+async fn vm_22_no_http_call_is_real_until_the_first_answer_gives_the_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    for (mode, recorded, other) in [("mock", "200", "599"), ("discovery", "200", "200")] {
+        // The snapshot holds `/users/1`, as a restored one can.
+        let rig = rig_with(users_set(5), 100, 1024, None, mode_unset(OK)).await;
+        assert_eq!(status(&rig, "users.test", "/users/1").await, "599");
+        assert_eq!(
+            rig.counter("mimic_mock_miss_total{reason=\"mode_unknown\"}"),
+            1,
+            "{mode}"
+        );
+        assert_eq!(rig.accepted.load(Ordering::SeqCst), 0, "{mode}");
+        // Only the operator makes a destination real.
+        assert_eq!(status(&rig, "variable.test", "/users/1").await, "200");
+        assert_eq!(rig.accepted.load(Ordering::SeqCst), 1, "{mode}");
+
+        let _api = pulling(&rig, &dir, mode).await;
+        assert_eq!(status(&rig, "users.test", "/users/1").await, recorded);
+        assert_eq!(status(&rig, "users.test", "/none").await, other);
+        let real = if mode == "mock" { 1 } else { 3 };
+        assert_eq!(rig.accepted.load(Ordering::SeqCst), real, "{mode}");
+    }
+}
+
+#[tokio::test]
+async fn vm_22_no_tls_and_no_opaque_tcp_is_relayed_until_the_first_answer() {
+    let dest = Dest::Hold {
+        greeting: b"",
+        reply: b"S",
+    };
+    let options = Options {
+        tls: Some(TlsSetup {
+            exclude: "",
+            ca: None,
+        }),
+        ..mode_unset(dest)
+    };
+    let rig = rig_with(users_set(5), 100, 1024, None, options).await;
+    for first in [SSL_REQUEST.to_vec(), hello("users.test")] {
+        let mut tcp = TcpStream::connect(rig.addr).await.unwrap();
+        tcp.write_all(&first).await.unwrap();
+        let read = tokio::time::timeout(TIMEOUT, tcp.read(&mut [0; 16])).await;
+        assert!(
+            matches!(read.expect("closed in time"), Ok(0) | Err(_)),
+            "not closed"
+        );
+    }
+    assert_eq!(rig.accepted.load(Ordering::SeqCst), 0);
+
+    // The policy of the first answer: the default `relay`, not the one of the start.
+    let dir = tempfile::tempdir().unwrap();
+    let _api = pulling(&rig, &dir, "mock").await;
+    let mut tcp = TcpStream::connect(rig.addr).await.unwrap();
+    tcp.write_all(&SSL_REQUEST).await.unwrap();
+    let mut answer = [0u8; 1];
+    tokio::time::timeout(TIMEOUT, tcp.read_exact(&mut answer))
+        .await
+        .expect("relayed in time")
+        .unwrap();
+    assert_eq!(rig.accepted.load(Ordering::SeqCst), 1);
 }
