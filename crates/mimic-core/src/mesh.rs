@@ -6,6 +6,7 @@
 pub mod admission;
 pub mod fault;
 pub mod head;
+pub mod identity;
 pub mod input;
 pub mod lb;
 pub mod mirror;
@@ -17,6 +18,7 @@ pub mod retry;
 pub mod route;
 pub mod strip;
 pub mod timeout;
+pub mod tls;
 pub mod utilization;
 pub mod view;
 
@@ -43,6 +45,8 @@ mod tests_from_json;
 #[cfg(test)]
 mod tests_head;
 #[cfg(test)]
+mod tests_identity;
+#[cfg(test)]
 mod tests_lb;
 #[cfg(test)]
 mod tests_match;
@@ -66,5 +70,7 @@ mod tests_routes_view;
 mod tests_strip;
 #[cfg(test)]
 mod tests_timeout;
+#[cfg(test)]
+mod tests_tls;
 #[cfg(test)]
 mod tests_utilization;

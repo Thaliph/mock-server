@@ -135,7 +135,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// A DNS-1123 label: 1 to 63 lower-case letters, digits or `-`, a letter or digit at each end.
-fn label(name: &str) -> bool {
+pub(crate) fn label(name: &str) -> bool {
     name.len() <= 63 && label_chars(name)
 }
 
