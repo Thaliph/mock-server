@@ -4,8 +4,8 @@ services:
   api:
     image: docker.io/library/python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
     command: [python3, /app/service.py]
-    environment: {APP_NAME: api, PORT: "8001"}
-    ports: ["127.0.0.1:8001:8001"]
+    environment: {APP_NAME: api, PORT: "80"}
+    ports: ["127.0.0.1:8001:80"]
     volumes: ["../../apps:/app:ro,z"]
     depends_on:
       db: {condition: service_healthy}

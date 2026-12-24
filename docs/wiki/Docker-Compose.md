@@ -16,7 +16,10 @@ You do not change your services or your compose file. You add a second compose f
 >   firewall rules exist only in the network namespace of the service that you select, and they go away with it.
 > - **One container for each selected service, the holder, has the capability `NET_ADMIN`,** to write these rules. It
 >   removes its capabilities after that. No container is `privileged`, and none gets the socket of Docker or Podman.
-> - **It opens one port:** `127.0.0.1:8080`, the UI, with no password. The ports of your service stay the same.
+> - **It opens one port:** `127.0.0.1:8080`, the UI, with no password. The ports of your
+>   service stay as you write them: mimic does not limit or open them.
+> - **With Docker, each local user of the machine can read, change and delete the recordings,** at the address of the
+>   Valkey container, also without the right to run `docker`. Do not use this mode on a shared machine.
 > - **It decrypts the HTTPS calls of the selected service.** It makes a CA for that. Only the selected service trusts
 >   this CA, through environment variables. The key is in the volume `mimic-state`, not encrypted.
 > - **It records HTTP:** paths, headers, the types of the fields, and some sample messages. It replaces known credentials
@@ -106,7 +109,7 @@ Add it to the bind mounts of your services if they do not have it.
 ## Add mimic to your project
 
 Do this in the directory of your `compose.yaml`. You do not change this file. The commands below select the service
-`api`, which has the port 8001. Replace `api` and `8001` with the name and the port of your service.
+`api`. Replace `api` with the name of your service.
 
 **1. Copy two items of the example:** the override file and the directory `mimic`. First clone this
 repository, and set `MIMIC` to the directory of the clone, for example `export MIMIC=$HOME/mock-server`:
@@ -115,20 +118,32 @@ repository, and set `MIMIC` to the directory of the clone, for example `export M
 cp -R "$MIMIC/examples/docker-compose/compose.mimic.yaml" "$MIMIC/examples/docker-compose/mimic" .
 ```
 
-**2. Change the copy.** The example selects the service `front`, on the network `web`, with the port 8000:
+**2. Change the copy.** The example selects the service `front`, on the network `web`:
 
 ```bash
-sed -i -e 's/front/api/g' -e 's/8000:8000/8001:8001/' -e 's/web: {/default: {/' -e '/only for a private CA/d' \
+sed -i -e 's/front/api/g' -e 's/web: {/default: {/' -e '/only for a private CA/d' \
   compose.mimic.yaml mimic/workloads.json
 ```
 
-These are the changes:
+Then write the ports by hand. In `compose.mimic.yaml`, find these two lines, and replace the value of `ports` with the
+`ports` of `api` in your `compose.yaml`, without a change. For example, if `api` has `"3000:80"`:
+
+```yaml
+  api-mimic-pod:
+    ports: ["3000:80"]
+```
+
+The left number is the port of your machine, and the right number is the port of the container. `"3000:80"` also accepts
+calls from your network, as without mimic. `"127.0.0.1:3000:80"` accepts calls from your machine only. If `api` has no
+`ports`, delete the line `ports`.
+
+These are all the changes:
 
 ```diff
 -  front-mimic-pod:
 +  api-mimic-pod:
 -    ports: ["127.0.0.1:8000:8000"]       # the ports of your service
-+    ports: ["127.0.0.1:8001:8001"]
++    ports: ["3000:80"]
      networks:
 -      web: {aliases: [front]}            # the networks of your service. With no "networks" key: default
 +      default: {aliases: [api]}
@@ -416,9 +431,10 @@ mimic refuses the calls of the service when it cannot process them. It does not 
 | Event | Result | What to do |
 |---|---|---|
 | The sidecar stops or restarts. | The calls from and to the service are refused until the sidecar runs again. HTTP mocks then work at once. HTTPS mocks wait for the controller, at most about one minute. | Nothing. After `docker stop`, do `docker compose up -d`. |
+| Valkey does not start. | After about one minute, `docker compose up` fails with `dependency failed to start: container …-mimic-valkey-1 is unhealthy`. The service does not start. | Read the log of `mimic-valkey` and repair the cause, then do `docker compose up -d`. Or start the project without mimic. |
 | The controller stops. | The sidecar keeps its mode and its recording. | Start it again. |
 | The holder restarts. | The service has no network, and its ports are refused. The project does not repair itself. | `docker compose restart` |
-| The daemon or the laptop restarts. | Some containers can stay stopped, or have no network. | `docker compose restart` |
+| The daemon or the laptop restarts. | Some containers can stay stopped, or have no network. After a reboot, rootless Podman starts none of them. | `docker compose restart` |
 | The holder cannot install its rules. | The service does not start. | Read the log of the holder, or start the project without mimic. |
 
 The recovery is always this command:

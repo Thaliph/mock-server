@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The local mode with Docker Compose (#585, spec §12.52 DCP-13 to DCP-21): the example examples/docker-compose, and back
+# The local mode with Docker Compose (#585, spec §12.52 DCP-13 to DCP-23): the example examples/docker-compose, and back
 # as a second intercepted service. The commands of docs/wiki/Docker-Compose.md run first, as the page has them.
 # Usage: [IDLE=60] [E2E_RUNTIME=docker|podman] [SKIP_BUILD=0|1] [TAG=…] [IMAGE=…] [INIT_IMAGE=…] scripts/e2e-compose.sh
 # podman: rootless Podman 6 or later, with Docker Compose on an API socket that this script starts and stops.
@@ -607,6 +607,11 @@ sql 'create table kept (id int); insert into kept values (7)' >/dev/null
 cp "$OLDPWD/examples/docker-compose/mimic/workloads.json" "$WORK/examples/docker-compose/mimic/workloads.json"
 page 'examples/docker-compose/mimic" .'
 page "s/front/api/g"
+# The step that the page asks to do by hand: the ports of api, where the two numbers are different.
+ports=$(sed -n '/^  api:/,/^  db:/s/^ *ports: //p' compose.yaml)
+sed -i "/^  api-mimic-pod:/,/networks:/s/ports: .*/ports: $ports/" compose.mimic.yaml
+[[ $(docker compose -f compose.yaml -f compose.mimic.yaml config --format json | jq -c '.services["api-mimic-pod"].ports[0] | [.published, .target]') == '["8001",80]' ]] \
+  || fail "dcp_21: the ports of the holder"
 page ">> .env"
 page 'docker compose up -d --wait'
 wait_for 60 api || fail "dcp_21: the API does not answer with mimic"
@@ -633,6 +638,23 @@ docker compose down -v >/dev/null 2>&1
 export COMPOSE_PROJECT_NAME=$P
 cd "$OLDPWD"
 echo "ok dcp_21: an existing project"
+
+log "dcp_22: the first start in mock, with a Valkey that starts late"
+dc down -v >/dev/null 2>&1
+set_front '.mode = "mock" | del(.mock)'
+COMPOSE_FILE=$THREE:../../scripts/e2e/compose/late-valkey.yaml dc up -d >/dev/null 2>&1 & up=$!
+# Nothing is recorded, so each call of front must get 599 from its first second. An exec before the start gives no line.
+: > "$WORK/late"
+end=$((SECONDS + 120))
+while (( SECONDS < end )) && [[ $(grep -cvE '^fail' "$WORK/late") -lt 15 ]]; do
+  get front "$USERS" >> "$WORK/late" 2>/dev/null || true
+  sleep 1
+done
+wait "$up" || fail "dcp_22: up with a late Valkey"
+sleep 1
+got="$(sort "$WORK/late" | uniq -c | xargs), and the real services got $(hits) requests"
+[[ $(hits) == 0 && $(sort -u "$WORK/late") == "599 miss" ]] || fail "dcp_22: front got: $got"
+echo "ok dcp_22: front got: $got"
 
 log "dcp_17: the holder cannot install the rules"
 dc down -v >/dev/null 2>&1
