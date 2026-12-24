@@ -32,8 +32,7 @@ One session for one line of this table. Start with the issue, not with this page
 |---|---|---|---|
 | 1 | Finish and check the release candidate | #874 | See the handover |
 | 2 | Problems in real use | new issues | [`feedback.md`](feedback.md) |
-| 3 | A sidecar that got no mode is healthy and stays in `discovery` | #900 (P1) | The cause behind #896. Calls of a service in `mock` can be real |
-| 4 | More than 64 redact names over several `MimicWorkload` stop new pods | #890 (P1) | Found by reading. Reproduce it first |
+| 3 | v1, one change at a time | See "v1" in section 3 | The safety bugs #900, #890 and #865 are in `main` (#909). Next: the identity of each service |
 | 5 | Two Trivy exceptions end on 2026-12-31 | #808 (P1) | CVE-2026-38754 and CVE-2026-124747 |
 | 6 | Benchmark against Istio and Linkerd | #844, PR #885 | Needs a machine with no other load for several hours. See section 5 |
 | 7 | Prove that application traces cross mimic | #876 (P1) | No test proves it today |
@@ -56,11 +55,26 @@ Do not ask these questions again. A newer decision on an issue wins.
 - An HTTP or gRPC call without a recording gets an error in `mock` (`599`). It never reaches the real service silently.
 - Pods always start (#635): the webhook fails open. A pod without a sidecar makes real calls, and a metric counts it.
 - A database without TLS stays real in `mock` by default. `tcp: refuse` closes it.
-- No mTLS and no traces in v1. Say it clearly in each comparison with another mesh.
+- No traces in v1. Until a release has mTLS, say clearly in each comparison with another mesh that mimic has none.
+- An external sidecar (VM, Docker Compose) starts without a controller, also when it does not know its mode (2026-12-24,
+  #900). On a first start, a call can leave before the first answer of the controller.
 - Retries only for a failure of the proxy or of the connection, never for a `5xx` of the application.
 - Docker Compose: one replica of an intercepted service, and one project with its own controller for each developer.
 - Virtual machine: a signed archive with systemd units. The installation fails closed.
 - No Brotli crate: `br` stays opaque.
+
+**v1** (2026-12-24; it replaces "no mTLS in v1")
+- One change at a time, each with its tests first and its own pull request, in this order:
+  1. The safety bugs #900, #890 and #865: done.
+  2. An identity for each service: a short-lived certificate for its Kubernetes service account.
+  3. mTLS between the pods of mimic, first with plain and encrypted traffic, then a strict mode.
+  4. Access rules, by identity, then by method and path, with a mode that only reports.
+  5. Calls between namespaces, in the mesh by default.
+  6. Rate limits for each client. They need the identity.
+  7. Control of the outgoing calls, with an allow list in the sidecar. The egress gateway (#877) stays after v1.
+  8. The preference for the same zone, HTTP/2 over TLS on the gateway (#816), redirects, the proof of the traces (#876),
+     the frozen configuration format, then the benchmark (#844), measured again with mTLS.
+- After v1: many clusters, virtual machines in the mesh, a mesh without sidecar, JWT checks, the trace spans of mimic.
 
 **Releases**
 - A release needs the go of the maintainer, each time. The go of 2026-12-23 was for `v1.0.0-beta.1.rc.1` only.
