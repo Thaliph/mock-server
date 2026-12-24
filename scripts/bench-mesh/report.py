@@ -5,7 +5,8 @@ usage: report.py plan <blocks> <config>...
        report.py result <k6-summary.json> <host.jsonl> <meta.json> <prometheus-url>   the result JSON on stdout
        report.py panels <dashboard.json> <prometheus-url> <config>                   the panels that have data
        report.py passed <smoke-dir> <config>...                                      the configurations that work
-       report.py tiers <limits-dir> <"users ..." of the climb> <config>...           the tiers of the campaign
+       report.py next <limits-dir> <config> <most users>                             the next step of a climb, or nothing
+       report.py tiers <limits-dir> <most users> <config>...                         the tiers of the campaign
        report.py again <campaign-dir> <blocks>                                       "<block> <config> <users>..." to add
        report.py status <results-dir> <blocks> <"minutes ..."> <config>...           what is done, and what is left
        report.py tables <results-dir>                                                Markdown on stdout
@@ -17,6 +18,7 @@ verdict(); docs/bench/mesh-comparison.md gives the reasons.
 
 import json
 import random
+import re
 import statistics
 import sys
 import time
@@ -63,6 +65,14 @@ GATEWAY_PROOF = {
 MIN_SAMPLES = {"p50": 20, "p95": 200, "p99": 1000}
 FOREIGN_CORES = 1.0  # what other programs may use: at the start (scripts/bench-mesh.sh reads it here) and during a run
 MAX_ERROR_RATE = 0.01  # campaign: above it, the latency of the pages that worked is not compared
+BOUNDS = {  # of the host, of the cluster's threads, of the threads of k6: (the limit, how a reader knows it)
+    "utilisation": (0.80, "the CPU of the host"),
+    "cluster_utilisation": (0.85, "the CPU of the cluster"),
+    "generator_utilisation": (0.85, "the CPU of k6"),
+}
+STEP = 50  # users: the first step of a climb, and its smallest step
+LOW_TIER = 50
+SETTLED = 1.05  # a latency this close to the lowest of the climb: the CPU no longer sleeps between two requests
 STRAY = 0.05  # a visit whose CPU frequency is this far from the median of its configuration and tier is measured once more
 MIN_VISITS = 4  # for a statement about a difference
 MIN_DIFFERENCE = 0.05
@@ -135,6 +145,9 @@ def host_window(samples, start, end, cluster_cpus, generator_cpus):
         "mhz_busy": busy_mhz(window, cluster_cpus),
         "throttled_share": round((last["throttle_ms"] - first["throttle_ms"]) / 1000 / seconds, 4),
         "mem_available_mib_min": min(s["mem_available_mib"] for s in window),
+        "mem_total_mib": last["mem_total_mib"],
+        "cluster_anon_mib": max(s["anon_mib"].get("cluster", 0) for s in window),
+        "generator_anon_mib": max(s["anon_mib"].get("generator", 0) for s in window),
         "psi_memory_max": max(s["psi_memory"] for s in window),
         "sample_gap_s_max": round(max(b["t"] - a["t"] for a, b in zip(window, window[1:])), 1),
     }
@@ -160,9 +173,8 @@ def verdict(result):
         when(foreign, notes if relaxed else invalid, f"other programs used more than {FOREIGN_CORES} core")
         when(host["sample_gap_s_max"] > 10, invalid, "the machine was suspended or blocked for more than 10 s")
         when(host["throttled_share"] > 0.01, notes, f"the CPU was thermally throttled for {100 * host['throttled_share']:.0f} % of the time")
-        when(host["utilisation"] > 0.80, notes if relaxed and foreign else limit, "the host used more than 80 % of its CPU")
-        when(host["cluster_utilisation"] > 0.85, limit, "the cluster used more than 85 % of its CPUs")
-        when(host["generator_utilisation"] > 0.85, limit, "the load generator used more than 85 % of its CPUs")
+        for key, (most, name) in BOUNDS.items():
+            when(host[key] > most, notes if key == "utilisation" and relaxed and foreign else limit, f"{name} was used for more than {100 * most:.0f} %")
     if not stop:
         if load is None or host is None:
             return "invalid", [*invalid, "k6 or the watchdog gave no numbers"]
@@ -181,25 +193,81 @@ def passed(directory, configs):
     return [c for c in configs if c in done]
 
 
-def tiers(directory, climb, configs):
-    """The three tiers of the campaign: one step below the lowest limit of phase 1 (it passed only once there), a half and
-    a quarter of it. Every configuration gets the same. A climb that something else interrupted, or that failed at its
-    first step, sets no tier: the configuration still gets its visits."""
+def fill(result):
+    """How full each resource is, 1 at its limit. The memory keeps 512 MiB away from the limit of the watchdog."""
+    host = result["host"]
+    full = {name: host[key] / most for key, (most, name) in BOUNDS.items()}
+    full["the memory of k6"] = host["generator_anon_mib"] / (0.9 * result["memory_mib"]["generator"])
+    full["the memory of the cluster"] = host["cluster_anon_mib"] / (0.9 * result["memory_mib"]["cluster"])
+    full["the memory of the host"] = (host["mem_total_mib"] - host["mem_available_mib_min"]) / (host["mem_total_mib"] - 6656)
+    return full
+
+
+def next_step(runs, most):
+    """(users, why) of the next step of a climb; (None, why) at its end. It at most doubles. From the last two steps it
+    predicts where the first resource is full, goes half of the way, and never plans a step beyond. After a limit that
+    nothing predicted it goes back between the last good step and the bad one."""
+    runs = sorted(runs, key=lambda r: r["vus"])
+    good, bad = ([r for r in runs if r["status"] == s] for s in ("valid", "limit"))
+    if lost := [r["vus"] for r in runs if r["status"] == "invalid"]:
+        return lost[0], "a disturbed step is measured again"
+    low = good[-1]["vus"] if good else 0
+    if bad:
+        high = bad[0]["vus"]
+        middle = (low + high) // 2 // STEP * STEP
+        if high - low <= max(STEP, 0.1 * high) or not low < middle < high:
+            return None, f"{high} users: " + "; ".join(bad[0]["reasons"])
+        return middle, f"between {low} and {high}"
+    if low >= most:
+        return None, f"no limit up to {most} users"
+    if len(good) < 2:
+        return min(most, max(STEP, 2 * low)), "the first steps double"
+    (before, last), room, first = good[-2:], float("inf"), ""
+    old, new = fill(before), fill(last)
+    for name in new:
+        slope = (new[name] - old[name]) / (last["vus"] - before["vus"])
+        if slope > 0 and (1 - new[name]) / slope < room:
+            room, first = (1 - new[name]) / slope, name
+    step = int(min(most, 2 * low, low + room, low + max(STEP, room / 2)) // STEP * STEP)
+    if step <= low:
+        return None, f"{first} would pass its limit near {low + room:.0f} users"
+    return step, f"{first} is full near {low + room:.0f} users"
+
+
+def climb_of(results, config):
+    return [r for r in results if r["config"] == config]
+
+
+def tiers(directory, most, configs):
+    """The tiers of the campaign: 25, 50 and 75 % of what the weakest configuration sustained, and one low tier. Every
+    configuration gets the same. A climb that is not complete, or that failed at its first step, sets no tier: the
+    configuration still gets its visits."""
     results, tops = load_results(directory), {}
     for config in configs:
-        runs = [r for r in results if r["config"] == config]
-        steps = sorted(r["vus"] for r in runs if r["status"] == "valid")
-        if steps and (max(steps) == max(climb) or any(r["status"] == "limit" for r in runs)):
-            tops[config] = steps
+        runs = climb_of(results, config)
+        steps = [r["vus"] for r in runs if r["status"] == "valid"]
+        if steps and next_step(runs, most)[0] is None:
+            tops[config] = max(steps)
         else:
             print(f"tiers: the climb of {config} is not complete, it sets no tier", file=sys.stderr)
     if not tops:
         raise SystemExit("tiers: no configuration has a complete climb: finish the limits first")
-    weakest = min(tops, key=lambda c: tops[c][-1])
-    steps = tops[weakest]
-    top = steps[-2] if len(steps) > 1 else steps[-1]
-    print(f"tiers: {weakest} passed {steps[-1]} users, the lowest of all: the highest tier is {top}", file=sys.stderr)
-    return sorted({max(10, int(round(top * part, -1))) for part in (1, 0.5, 0.25)})
+    weakest = min(tops, key=tops.get)
+    print(f"tiers: {weakest} sustained {tops[weakest]} users, the lowest of all", file=sys.stderr)
+    return sorted({LOW_TIER, *(max(10, int(round(tops[weakest] * part, -1))) for part in (0.25, 0.5, 0.75))})
+
+
+def settled_from(limits):
+    """The users from which a comparison of latency makes sense: at a lower load the CPU sleeps between two requests, and its
+    wake-up and its low frequency cost more than a mesh. For each configuration, the first step of its climb whose p50 is
+    within 5 % of its lowest one; then the highest of these. None without a climb."""
+    starts = []
+    for config in CONFIGS:
+        runs = sorted((r for r in climb_of(limits, config) if r["status"] == "valid" and total(r)["count"] >= MIN_SAMPLES["p50"]), key=lambda r: r["vus"])
+        if len(runs) > 1:
+            lowest = min(total(r)["p50"] for r in runs)
+            starts.append(next(r["vus"] for r in runs if total(r)["p50"] <= SETTLED * lowest))
+    return max(starts, default=None)
 
 
 def strays(results, blocks):
@@ -273,6 +341,22 @@ def cost_numbers(url, end, window):
     return cost
 
 
+def container_numbers(url, end, window):
+    """The three containers that used most CPU, and those that their own CPU limit held back (share of the periods)."""
+    def by_name(query):
+        found = {}
+        for labels, number in prometheus(url, query, end):
+            pod = re.sub(r"(-[0-9a-f]{6,10})?-[a-z0-9]{5}$", "", labels.get("pod", ""))
+            name = pod if labels.get("container") == "server" else f"{pod}/{labels.get('container')}"
+            found[name] = found.get(name, 0) + number
+        return found
+    by, where = "sum by (namespace, pod, container)", '{namespace=~"boutique|edge|istio-system|linkerd|mimic-system"}'
+    cpu = by_name(f"{by} (increase(container_cpu_usage_seconds_total{where}[{window}s]))")
+    held = by_name(f"{by} (increase(container_cpu_cfs_throttled_periods_total{where}[{window}s])) / {by} (increase(container_cpu_cfs_periods_total{where}[{window}s]))")
+    return {"busiest": {name: round(cpu[name] / window, 3) for name in sorted(cpu, key=cpu.get, reverse=True)[:3]},
+            "throttled": {name: round(share, 3) for name, share in sorted(held.items()) if share > 0.01}}
+
+
 def proxy_numbers(url, config, end, window):
     gateway = prometheus(url, GATEWAY_PROOF[CONFIGS[config][1].split(",")[0]].replace("$W", f"{window}s"), end)
     numbers = {"gateway_requests": round(gateway[0][1]) if gateway else 0, "unit": None, "by_app": {}, "missing": []}
@@ -298,6 +382,7 @@ def result(summary_path, host_path, meta_path, url):
         except (OSError, ValueError):
             pass
         out["cost"] = cost_numbers(url, end, measure)
+        out["containers"] = container_numbers(url, end, measure)
         out["proxy"] = proxy_numbers(url, meta["config"], end, measure)
     out["status"], out["reasons"] = verdict(out)
     return out
@@ -336,17 +421,19 @@ def total(run):
     return run["load"]["total"]
 
 
-def difference(runs, others):
+def difference(runs, others, sleepy=False):
     """The p50 over that of another configuration: the median and the range over the blocks, then what this supports.
     "Different" needs 4 visits of each, no overlap of the two ranges and 5 %. Without a real difference, two groups of four
-    do not overlap in 2 of 70 cases: about one false difference in the 33 comparisons of three tiers, before the 5 %."""
+    do not overlap in 2 of 70 cases: about one false difference in the 44 comparisons of four tiers, before the 5 %."""
     base = {r["block"]: total(r)["p50"] for r in others}
     deltas = [total(r)["p50"] - base[r["block"]] for r in runs if r["block"] in base]
     if not deltas:
         return "-"
     ours, theirs = [total(r)["p50"] for r in runs], list(base.values())
     middle = statistics.median(theirs)
-    if min(len(ours), len(theirs)) < MIN_VISITS:
+    if sleepy:
+        text = "the load is too low to compare"
+    elif min(len(ours), len(theirs)) < MIN_VISITS:
         text = "not enough data"
     elif (min(ours) > max(theirs) or max(ours) < min(theirs)) and abs(statistics.median(ours) - middle) >= MIN_DIFFERENCE * middle:
         text = "different"
@@ -376,7 +463,7 @@ CPU_HEADER = [label for _, label in PARTS] + ["k6", "Kernel network", "Other pro
 MESH = ("gateway", "data_plane", "control_plane")
 
 
-def tier_tables(vus, runs):
+def tier_tables(vus, runs, settled=None):
     tier = {c: [r for r in runs if r["config"] == c] for c in CONFIGS if any(r["config"] == c for r in runs)}
     valid = {c: [r for r in tier[c] if r["status"] == "valid"] for c in tier}
     latency, cpu, memory, hop = [], [], [], []
@@ -386,7 +473,7 @@ def tier_tables(vus, runs):
         pages, failed = (sum(total(r)[k] for r in good) for k in ("count", "errors"))
         latency.append([
             label, gateway, layer, encrypted, ", ".join([f"{len(good)} valid", *other]), percentile_cell(good, total, "p50"),
-            *("-" if config == base else difference(good, valid.get(base, [])) for base in ("none", "mimic-none")),
+            *("-" if config == base else difference(good, valid.get(base, []), settled is not None and vus < settled) for base in ("none", "mimic-none")),
             percentile_cell(good, total, "p95"), percentile_cell(good, total, "p99"),
             f"{100 * failed / (pages + failed):.2f} %" if pages else "-",
             spread([r["load"]["pages_per_s"] for r in good]), spread([r["load"]["requests_per_s"] for r in good]),
@@ -396,7 +483,10 @@ def tier_tables(vus, runs):
         hop.append([label, gateway, encrypted] + [
             percentile_cell(good, lambda r, v=via: r["load"]["hop"][v], p) for p in ("p50", "p99") for via in ("gateway", "direct")
         ] + [spread([r["load"]["hop"]["gateway"]["p50"] - r["load"]["hop"]["direct"]["p50"] for r in good], 2)])
-    lines = [f"### {vus} users", "", "Latency of the pages that worked, in milliseconds: the median of the valid runs (lowest to highest). Only the p50",
+    lines = [f"### {vus} users", ""]
+    if settled is not None and vus < settled:
+        lines += [f"**The load is too low to compare latency** (from {settled} users it makes sense, see phase 1). Read the CPU and the memory.", ""]
+    lines += ["Latency of the pages that worked, in milliseconds: the median of the valid runs (lowest to highest). Only the p50",
              "is compared. \"Different\" needs 4 visits of each, no overlap of the ranges, and 5 %."]
     lines += table(["Configuration", "Gateway", "Layer", "Encrypted", "Runs", "p50", "p50 over no mesh", "p50 over mimic `none`",
                     "p95", "p99", "Failed pages", "Pages/s", "Requests/s"], latency)
@@ -413,23 +503,44 @@ def tier_tables(vus, runs):
     return lines + [""]
 
 
-def limit_tables(results):
+def limit_tables(results, most):
     """Phase 1: how far each configuration climbs, what stopped it, and who used the CPU at the last step that passed."""
-    ends, shares = [], []
+    ends, shares, steps = [], [], []
     for config in CONFIGS:
-        runs = sorted((r for r in results if r["config"] == config), key=lambda r: r["vus"])
+        runs = sorted(climb_of(results, config), key=lambda r: r["vus"])
         if not runs:
             continue
         label, _, _, encrypted = CONFIGS[config]
         passed = [r for r in runs if r["status"] == "valid"]
-        ended = [f"{r['vus']} users: {'; '.join(r['reasons'])}" for r in runs if r["status"] != "valid"]
-        ends.append([label, encrypted, str(passed[-1]["vus"]) if passed else "none", " / ".join(ended) or "no limit reached"])
+        users, why = next_step(runs, most)
+        ends.append([label, encrypted, str(passed[-1]["vus"]) if passed else "none", why if users is None else f"not complete: {why}"])
         if passed:
             shares.append([label, encrypted, str(passed[-1]["vus"]), *cpu_cells(passed[-1:])])
-    return ["### Limit of each configuration", "", "One climb for each, in short steps: read it as about 50 users exact.",
+        for r in runs:
+            if not (r["load"] and r["host"] and r.get("containers")):
+                steps.append([label, encrypted, str(r["vus"]), r["status"]] + ["-"] * 8)
+                continue
+            h, page = r["host"], total(r)
+            steps.append([label, encrypted, str(r["vus"]), r["status"], f"{r['load']['pages_per_s']:.1f}", f"{100 * r['load']['error_rate']:.2f}",
+                          percentile_cell([r], total, "p50").split(" (")[0], percentile_cell([r], total, "p95").split(" (")[0],
+                          " / ".join(f"{100 * h[k]:.0f}" for k in BOUNDS), f"{page['count']}",
+                          ", ".join(f"{n} {c:.2f}" for n, c in r["containers"]["busiest"].items()),
+                          ", ".join(f"{n} {100 * s:.0f} %" for n, s in r["containers"]["throttled"].items()) or "none"])
+    settled = settled_from(results)
+    return ["### Limit of each configuration", "", "One climb for each. Near the limit the steps are 50 users or 10 %: read it as this exact.",
             *table(["Configuration", "Encrypted", "Highest step passed (users)", "What ended the climb"], ends),
             "", "CPU by part at that step, in cores (threads):",
-            *table(["Configuration", "Encrypted", "Users", *CPU_HEADER], shares), ""]
+            *table(["Configuration", "Encrypted", "Users", *CPU_HEADER], shares),
+            "", "### Each step", "",
+            "What saturates: the CPU of the host, the cluster and k6, the three busiest containers (cores), and the containers that their",
+            "own CPU limit held back (share of the time slices). The application has no CPU limit, so a container of the application near",
+            "one core that serves with one thread (currencyservice, paymentservice, emailservice, recommendationservice) is a limit of the",
+            "application, not of the mesh.",
+            *table(["Configuration", "Encrypted", "Users", "Status", "Pages/s", "Failed (%)", "p50 (ms)", "p95 (ms)", "CPU: host / cluster / k6 (%)", "Pages",
+                    "Busiest containers", "Held back"], steps),
+            "", f"**Compare latency from {settled} users.** Below, the CPU sleeps between two requests: its wake-up and its low frequency change the"
+            if settled else "**Not enough steps to say from which load a comparison of latency makes sense.**",
+            "latency more than a mesh does. This is the first step where the p50 of every configuration is within 5 % of its lowest one." if settled else "", ""]
 
 
 def host_tables(results, machine):
@@ -516,6 +627,7 @@ def status(directory, blocks, minutes, configs):
 def tables(directory):
     directory = Path(directory)
     results, machine_file, lines = load_results(directory), directory / "machine.json", []
+    settled = settled_from(load_results(directory / "limits"))
     if (directory / "limits").is_dir():
         lines += ["## Phase 1: limits", "", tables(directory / "limits"), "", "## Phase 2: comparison", ""]
     if results:
@@ -525,9 +637,9 @@ def tables(directory):
         if machine["rehearsal"]:
             lines += ["**A rehearsal: short runs on a busy machine. These numbers are not results.**", ""]
         if all(r["phase"] == "limits" for r in results):
-            lines += limit_tables(results)
+            lines += limit_tables(results, machine["most_users"])
         else:
-            lines += [line for vus in sorted({r["vus"] for r in results}) for line in tier_tables(vus, [r for r in results if r["vus"] == vus])]
+            lines += [line for vus in sorted({r["vus"] for r in results}) for line in tier_tables(vus, [r for r in results if r["vus"] == vus], settled)]
             lines += order_table(results, machine["blocks"])
         lines += host_tables(results, machine)
     else:
@@ -548,8 +660,10 @@ def main(argv):
             print(panels(dashboard, url, config))
         case ["passed", directory, *configs] if configs:
             print(*passed(directory, configs))
-        case ["tiers", directory, climb, *configs] if configs:
-            print(*tiers(directory, [int(users) for users in climb.split()], configs))
+        case ["tiers", directory, most, *configs] if configs:
+            print(*tiers(directory, int(most), configs))
+        case ["next", directory, config, most]:
+            print(next_step(climb_of(load_results(directory), config), int(most))[0] or "")
         case ["again", directory, blocks]:
             for visit in again(directory, int(blocks)):
                 print(*visit)

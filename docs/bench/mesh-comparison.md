@@ -53,11 +53,12 @@ direct request is not encrypted, so the hop of a mesh with mTLS includes the enc
 
 Each one is the same for all, or makes the work the same.
 
-- **Application:** no load generator, no CPU limits. The release limits most services to 0.2 CPU, and the throttling
-  would hide the cost of a proxy. `redis:alpine` has no fixed version, so Redis 8.4.10 replaces it.
+- **Application:** no load generator, one replica of each service, no CPU limit, and 1 GiB as the memory limit. The release
+  limits most services to 0.2 CPU and 128 MiB. These would be full long before the machine, the same for every mesh, and hide
+  the cost of the proxies. `redis:alpine` has no fixed version, so Redis 8.4.10 replaces it.
 - **Control planes:** one replica each (mimic has two by default; istiod has no autoscaler here).
-- **mimic Gateway:** 8000 connections and a memory limit of 3 GiB, not 512 and 256 MiB. A browser opens up to six
-  connections, so 512 are full with less than 100 users. The other gateways have no such limit.
+- **mimic Gateway:** 13000 connections and a memory limit of 5 GiB, not 512 and 256 MiB. A browser opens up to six
+  connections: 512 are full with less than 100 users, and 2000 users open 12000. The other gateways have no such limit.
 - **mimic, mode `none`:** the access log is off (`inject.sidecarLogLevel: info,access=off`).
 - **Istio:** distroless images everywhere, as the ambient profile. **Linkerd:** no heartbeat to the internet.
 - The proxies keep the resources and the number of threads that their charts give.
@@ -104,23 +105,33 @@ Grafana, the application, the mesh, then the load. Each run has a warm-up of 45 
 metrics show traffic through the gateway and the proxies. A configuration that fails three times is left out, and the
 report says so.
 
-**Phase 1, `limits`: how far does each configuration go?** It climbs: 10 users, then 50, 100, 150 and so on, 60 s each. The
-climb stops at the first of these limits, and the limit is a result:
+**Phase 1, `limits`: how far does each configuration go?** It climbs, 60 s for each step: 50 users, 100, 200, 400. From the
+last two steps it predicts where the first resource is full: the CPU of the host, the cluster or k6, or the memory. The next
+step goes half of the way there, at most doubles, and never passes the predicted limit. So the steps are large far from the
+limit and 50 users near it. The climb ends when no step is left below the limit, or at 2000 users. A step reaches a limit when:
 
 - the host uses more than 80 % of its CPU (at 85 % for 10 s the watchdog stops k6);
 - the cluster uses more than 85 % of its 8 threads, or k6 more than 85 % of its 2;
 - one page fails, less than 90 % of the expected pages arrive, or a container of the application restarts;
-- a limit of the watchdog (below) that the cluster or k6 caused.
+- the watchdog stops it for a reason that the cluster or k6 caused (below).
 
-The users and the application share one machine. The tables show who uses the CPU: k6, the gateway, the proxies, the
-control plane, the application, the monitoring, Kubernetes, the network work of the kernel and other programs. Such a
-limit is the limit of *this laptop with this configuration*, and it is exact to about 50 users.
+After a limit that nothing predicted, the climb goes back between the last good step and the bad one.
 
-**Phase 2, `campaign`: the comparison.** Three tiers, the same for all. The weakest configuration sets them: the highest
-tier is one step below the highest step that it passed, the others are a half and a quarter of it, rounded to 10 users. A
-climb that something else interrupted, or that failed at its first step, sets no tier. The tiers are chosen once, and
-stay in `tiers.txt`. Each configuration has four visits of 180 s for each tier.
+**What saturates.** The report has for each step the three busiest containers, the containers that their own CPU limit held
+back, and the CPU of k6, the gateway, the proxies, the control plane, the application, the monitoring, Kubernetes, the
+network work of the kernel and other programs. A limit is that of *this laptop with this configuration*. When the host has
+CPU left and a container of the application uses about one core, the application is the limit, and not the mesh.
 
+**Phase 2, `campaign`: the comparison.** Four tiers, the same for all: 25, 50 and 75 % of the users that the weakest
+configuration sustained, rounded to 10, and 50 users. A climb that something else interrupted, or that failed at its first
+step, sets no tier. The tiers are chosen once, and stay in `tiers.txt`. Each configuration has four visits of 180 s for each
+tier.
+
+- **From which load latency is compared.** At a few percent of CPU the processor sleeps between two requests. Its wake-up and
+  its low frequency then change the latency more than a mesh does: in the rehearsal the p50 *without* a mesh fell from 8.6 ms
+  at 10 users to 7.6 ms at 100. So the report finds, for each climb, the first step whose p50 is within 5 % of the lowest
+  p50. The highest of these steps is the start. A tier below it says "the load is too low to compare": read only its CPU and
+  memory.
 - **Order:** four blocks. Each block has every configuration once. Blocks 2 and 4 are the reverse of blocks 1 and 3, so each
   configuration has the mean position 4: a machine that gets hotter favours none. The report shows the order that ran.
   Each run waits until the CPU is at 65 C, three minutes at most.
@@ -129,7 +140,7 @@ stay in `tiers.txt`. Each configuration has four visits of 180 s for each tier.
   share of failed pages is beside it. Above 1 % the run is a `limit`, and its latency is not compared.
 - **Difference:** only the p50 is compared. The table says "different" when each side has four visits, the two ranges do not
   overlap, and the medians differ by 5 % or more. Without a real difference, the ranges of two groups of four do not
-  overlap in 2 of 70 cases. Three tiers have 33 comparisons: expect about one false difference, less with the 5 % rule.
+  overlap in 2 of 70 cases. Four tiers have 44 comparisons: expect about one false difference, less with the 5 % rule.
   Else the table says "no difference shown", or "not enough data" below four visits. The page claims no difference for the p95, the p99 or the
   CPU.
 - **Coordinated omission:** a user waits for a page before the next one. When a page is slow, fewer requests arrive, so the high
@@ -219,7 +230,7 @@ Each run is saved at once. **You can restart the machine in the middle.** Nothin
 crash or a `stop`, give the same command (`all v1`). It deletes what the interrupted visit left, and goes on with what is not
 measured. It never repeats a finished run, and it loses the run that was active, at most.
 
-`scripts/bench-mesh.sh rehearsal <name>` is the same program with 10, 50 and 100 users, 60 s and one block. It accepts a busy
+`scripts/bench-mesh.sh rehearsal <name>` is the same program with 100 users at most, 60 s and one block. It accepts a busy
 machine, so its numbers are not results, and its report says so.
 
 The parts are also commands: `plan`, `smoke <name> <config>`, `limits <name>`, `campaign <name>`, `tables <name>` and
@@ -227,9 +238,15 @@ The parts are also commands: `plan`, `smoke <name> <config>`, `limits <name>`, `
 
 | Part | Duration, repeats not counted |
 |---|---|
-| Smoke runs | 1 h |
-| Phase 1 | 3 h when the climbs end near 300 users, 7 h for all steps |
-| Phase 2 (28 visits of 27 min) | 13 h |
+| Smoke runs | 40 min |
+| Phase 1 | 4 h: about 13 steps for each configuration |
+| Phase 2, 28 visits of four tiers | 9.5 h, and up to 14 h when each run waits three minutes for the CPU to cool |
+
+From a rehearsal on the quiet machine: 2.2 min to install, 2.4 min for a step of 60 s, 4.4 min for a run of 180 s.
+
+**Disk.** The harness keeps 5 GB of image archives in `~/.cache/mimic-bench-mesh/images` and about 7 GB of images in Docker, of
+which 3 GB are for this comparison only. A visit uses 2 to 5 GB more and gives them back. The records of a campaign are
+about 200 MB. When the comparison is finished, delete the directory `images` by hand.
 
 ## Files
 

@@ -33,7 +33,8 @@ def run(config="none", block=1, vus=10, p50=10.0, phase="campaign", **changes):
         "host": {"utilisation": 0.4, "cluster_cores": 2.0, "cluster_utilisation": 0.25, "generator_cores": 0.2,
                  "generator_utilisation": 0.1, "foreign_cores": 0.1, "irq_cores": 0.1, "load1_max": 2.0, "temp_c_mean": 70.0,
                  "temp_c_max": 80.0, "mhz_busy": 3000, "throttled_share": 0.0, "mem_available_mib_min": 9000,
-                 "psi_memory_max": 0.0, "sample_gap_s_max": 1.1},
+                 "mem_total_mib": 31744, "cluster_anon_mib": 2000, "generator_anon_mib": 100, "psi_memory_max": 0.0, "sample_gap_s_max": 1.1},
+        "memory_mib": {"cluster": 10240, "generator": 2048}, "containers": {"busiest": {"frontend": 0.5}, "throttled": {}},
         "cost": {}, "proxy": {"gateway_requests": 9, "unit": None, "by_app": {}, "missing": []},
     }
     for key, value in changes.items():
@@ -144,25 +145,71 @@ class Report(unittest.TestCase):
         }.items():
             self.assertEqual(report.component(*place), part)
 
-    def test_tiers_come_from_the_weakest_configuration(self):
+    def climb(self, cost, base=0.02, most=2000, **at):
+        """The steps of a climb where each user costs this share of the host, and what ended it. at: {"u400": changes}."""
+        runs = []
+        while (step := report.next_step(runs, most))[0] and len(runs) < 40:
+            runs.append(run(vus=step[0], phase="limits", utilisation=base + cost * step[0], **at.get(f"u{step[0]}", {})))
+        return [r["vus"] for r in runs], step[1], runs
+
+    def test_a_climb_doubles_then_slows_down_and_never_plans_past_the_limit(self):
+        steps, why, runs = self.climb(0.0006)  # 80 % at 1300 users
+        self.assertEqual(steps[:5], [50, 100, 200, 400, 800])
+        self.assertTrue(all(b <= 2 * a for a, b in zip(steps, steps[1:])))
+        self.assertTrue(all(r["host"]["utilisation"] <= 0.8 for r in runs))
+        self.assertEqual(max(steps), 1300)
+        self.assertLess(len(steps), 14)
+        self.assertIn("the CPU of the host would pass its limit near 1300", why)
+
+    def test_a_climb_ends_at_its_highest_step(self):
+        self.assertEqual(self.climb(0.0001)[:2], ([50, 100, 200, 400, 800, 1600, 2000], "no limit up to 2000 users"))
+        self.assertEqual(self.climb(0.0001, most=100)[0], [50, 100])
+
+    def test_memory_of_k6_is_predicted_too(self):
+        runs = [run(vus=u, phase="limits", generator_anon_mib=3 * u) for u in (200, 400)]
+        self.assertEqual(report.next_step(runs, 2000)[0], 500)
+        self.assertIn("the memory of k6", report.next_step(runs, 2000)[1])
+
+    def test_a_climb_goes_back_after_a_limit_that_nothing_predicted(self):
+        broken = {f"u{u}": {"error_rate": 0.1} for u in range(550, 2050, 50)}
+        steps, why, _ = self.climb(0.0001, **broken)
+        self.assertEqual(steps, [50, 100, 200, 400, 800, 600, 500, 550])
+        self.assertIn("550 users: 10.00 % of the pages failed", why)
+
+    def test_a_disturbed_step_comes_first_again(self):
+        runs = [run(vus=50, phase="limits"), run(vus=100, phase="limits", foreign_cores=3)]
+        self.assertEqual(report.next_step(runs, 2000)[0], 100)
+
+    def test_tiers_and_tables_of_the_climbs(self):
         with tempfile.TemporaryDirectory() as directory:
             def save(result):
                 (Path(directory) / f"1-{result['config']}-{result['vus']}.json").write_text(json.dumps(result))
-            for vus in (10, 50, 100, 150, 200, 250):
-                save(run("none", vus=vus, phase="limits"))
-                save(run("linkerd", vus=vus, phase="limits", utilisation=0.9 if vus > 200 else 0.5))
-            self.assertEqual(report.tiers(directory, [10, 250], ["none", "linkerd"]), [40, 80, 150])
-            self.assertEqual(" ".join(map(str, report.tiers(directory, [10, 250], ["linkerd"]))), "40 80 150", "whole numbers: they name files")
-            save(run("mimic-none", vus=10, phase="limits"))
-            save(run("mimic-none", vus=50, phase="limits", foreign_cores=3))
-            self.assertEqual(report.tiers(directory, [10, 250], ["none", "linkerd", "mimic-none"]), [40, 80, 150], "an interrupted climb sets no tier")
+            for config, cost in (("none", 0.0002), ("linkerd", 0.0019)):  # linkerd: 80 % at 400 users
+                for r in self.climb(cost)[2]:
+                    save(r | {"config": config})
+            self.assertEqual(report.tiers(directory, 2000, ["none", "linkerd"]), [50, 100, 200, 300])
+            save(run("mimic-none", vus=50, phase="limits"))
+            save(run("mimic-none", vus=100, phase="limits", foreign_cores=3))
+            tiers = report.tiers(directory, 2000, ["none", "linkerd", "mimic-none"])
+            self.assertEqual(" ".join(map(str, tiers)), "50 100 200 300", "an interrupted climb sets no tier; whole numbers name files")
             with self.assertRaises(SystemExit):
-                report.tiers(directory, [10, 250], ["mimic-none"])
+                report.tiers(directory, 2000, ["mimic-none"])
             (Path(directory) / "machine.json").write_text(json.dumps({
-                "cpu": "c", "threads": 12, "memory": "m", "kernel": "k", "governor": "g", "docker": "d", "no_turbo": "0", "blocks": 1, "rehearsal": False,
+                "cpu": "c", "threads": 12, "memory": "m", "kernel": "k", "governor": "g", "docker": "d", "no_turbo": "0", "blocks": 1,
+                "rehearsal": False, "most_users": 2000,
                 "limits": dict.fromkeys(("cluster_cpus", "cluster_memory", "generator_cpus", "generator_memory", "desktop_cpus"), "x")}))
             text = report.tables(directory)
-            self.assertIn("| Linkerd | mTLS | 200 | 250 users: the host used more than 80 % of its CPU |", text)
+            self.assertIn("| Linkerd | mTLS | 400 | the CPU of the host would pass", text)
+            self.assertIn("frontend 0.50", text)
+
+    def test_latency_is_compared_only_when_the_cpu_no_longer_sleeps(self):
+        climbs = [run("none", vus=u, p50=p) for u, p in ((50, 8.7), (100, 7.9), (200, 7.0), (400, 6.9), (800, 9))]
+        climbs += [run("linkerd", vus=u, p50=p) for u, p in ((50, 15), (100, 14.9), (200, 16))]
+        self.assertEqual(report.settled_from(climbs), 200)
+        self.assertIsNone(report.settled_from([]))
+        rows = report.tier_tables(100, [run(c, block=b, vus=100, p50=p) for c, p in (("none", 8), ("linkerd", 16)) for b in range(1, 5)], 200)
+        self.assertTrue(any("the load is too low to compare |" in line for line in rows))
+        self.assertFalse(any(": different" in line for line in rows))
 
     def test_tables_of_a_campaign(self):
         rows = report.tier_tables(10, [run(b, block=n) for b in ("none", "mimic-none") for n in range(1, 5)])

@@ -19,8 +19,8 @@
 #
 # Environment (defaults in brackets):
 #   CONFIGS="none mimic-none mimic-discovery istio-sidecar istio-ambient istio-ambient-waypoint linkerd"
-#   TIERS=                 users, climbed one by one; limits: 10, then 50 to 1000 in steps of 50; campaign: three tiers
-#                          from the results of `limits` (report.py tiers)
+#   TIERS=                 campaign: users, one tier after the other; by default from the results of `limits`
+#   CLIMB_MAX=2000         limits: the most users of a climb; report.py next chooses each step from the steps before
 #   BLOCKS=4               campaign: visits of each configuration, each with a new cluster
 #   MEASURE=               seconds measured in each run, 60 to 600, after a warm-up of 45 s; limits: 60, campaign: 180
 #   HOURS=                 start no visit after this many hours
@@ -50,8 +50,9 @@ OUT=${BENCH_OUT_DIR:-docs/bench/mesh-comparison}
 CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/$CLUSTER
 LOCK_DIR=${MIMIC_LOCK_DIR:-${XDG_RUNTIME_DIR:-/tmp}}
 REHEARSAL=${REHEARSAL:-} # set by the command rehearsal, for all that it starts
-CLIMB="10 $(seq -s' ' 50 50 1000)"
-if [[ -n $REHEARSAL ]]; then CLIMB="10 50 100" BLOCKS=1 MEASURE=60; fi
+CLIMB_MAX=${CLIMB_MAX:-2000}
+if [[ -n $REHEARSAL ]]; then CLIMB_MAX=100 BLOCKS=1 MEASURE=60; fi
+CLIMB_STEPS=13 # for the estimate: doubling to the middle, then smaller steps
 RELAXED_BUSY=600 # % of one thread that other programs may use when such a run starts: the cluster needs some CPU to start
 WARM=45        # seconds: the users arrive over the first 35 s
 COOL_C=65      # a run starts at this temperature or below, or after cool_max seconds
@@ -61,7 +62,7 @@ PAUSE_MINUTES=30 # before it does so when three configurations in a row failed
 NODE_GIB=10    # memory of the kind node and of all that runs in it
 K6_GIB=2
 DESKTOP_GIB=6  # stays free for the desktop
-SETUP_MINUTES=6
+SETUP_MINUTES=4
 DISK_FLOOR_GIB=20  # the watchdog stops the load here
 DISK_VISIT_GIB=8   # a visit uses this for a time: the images and the data in the kind node
 DISK_FETCH_GIB=15  # the images in Docker and their archives, once
@@ -84,6 +85,7 @@ for config in $CONFIGS; do
   esac
 done
 [[ $TIERS =~ ^([1-9][0-9]{0,3}(\ [1-9][0-9]{0,3})*)?$ ]] || die 2 "TIERS: '$TIERS' is not a list of 1 to 9999 users"
+[[ $CLIMB_MAX =~ ^[1-9][0-9]{1,3}$ ]] || die 2 "CLIMB_MAX: $CLIMB_MAX is not 10 to 9999"
 [[ $BLOCKS =~ ^[1-9]$ ]] || die 2 "BLOCKS: $BLOCKS is not 1 to 9"
 if ! [[ $MEASURE =~ ^[1-9][0-9]{1,2}$ ]] || ((MEASURE < 60 || MEASURE > 600)); then die 2 "MEASURE: $MEASURE is not 60 to 600"; fi
 [[ $HOURS =~ ^([1-9][0-9]?)?$ ]] || die 2 "HOURS: $HOURS is not 1 to 99"
@@ -327,7 +329,7 @@ create_cluster() {
   kind create cluster --name "$CLUSTER" --image "$(scripts/pinned-image.sh kind-node)" --wait 180s >"$WORK/kind.log" 2>&1 &
   kind_pid=$!
   # The limits apply as soon as the container exists. --memory-swap equal to --memory: no swap.
-  for ((i = 0; i < 300; i++)); do
+  for ((i = 0; i < 4500; i++)); do # minutes, on a busy disk
     if docker update --cpuset-cpus "$CLUSTER_CPUS" --cpu-shares 128 --memory "${NODE_GIB}g" --memory-swap "${NODE_GIB}g" "$NODE" >/dev/null 2>&1 \
       || ! kill -0 "$kind_pid" 2>/dev/null; then break; fi
     sleep 0.2
@@ -369,7 +371,7 @@ install_mimic() {
   [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || die 1 "no digest of $IMAGE on the node (got '$digest')"
   docker exec "$NODE" ctr -n k8s.io images tag --force "$IMAGE" "${IMAGE%:*}@$digest" >/dev/null
   # One controller, as the other control planes. The gateway holds at most 512 connections by default, which less than 100
-  # users open: 8000 connections need 3 GiB as the limit (docs/wiki/Gateway.md, "The memory rule").
+  # users open. 2000 users open 12000, which need a limit of 5 GiB (docs/wiki/Gateway.md, "The memory rule").
   cat >"$WORK/mimic.yaml" <<YAML
 image: {repository: ${IMAGE%:*}, digest: "$digest"}
 inject:
@@ -381,8 +383,8 @@ gateway:
   enabled: true
   namespaces: [edge]
   serviceType: NodePort
-  maxConnections: 8000
-  resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {memory: 3Gi}}
+  maxConnections: 13000
+  resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {memory: 5Gi}}
 YAML
   kubectl create namespace mimic-system >/dev/null
   chart mimic deploy/helm/mimic -n mimic-system -f "$WORK/mimic.yaml"
@@ -541,9 +543,11 @@ run_tier() {
   rm -f "$WORK/id.generator" "$WORK/summary.json"
   log "$BLOCK $CONFIG: $users users"
   started=$(date -Is)
+  # --sysctl: of this container only. 2000 users with six connections, and those that wait 60 s after their end, need 32000 ports.
   # --oom-score-adj: when the memory is short, the kernel kills k6 before a program of the desktop.
   docker run -i --rm --name "$K6" --cidfile "$WORK/id.generator" --network kind --cpuset-cpus "$GENERATOR_CPUS" --cpu-shares 128 \
     --memory "${K6_GIB}g" --memory-swap "${K6_GIB}g" --oom-score-adj 800 --ulimit nofile=65536:65536 --cap-drop ALL \
+    --sysctl net.ipv4.ip_local_port_range="1024 65535" \
     -e BASE="$GATEWAY_URL" -e DIRECT="http://$NODE_IP:30080" -e VUS="$users" -e WARM="$WARM" -e MEASURE="$MEASURE" -e SEED="$BLOCK" \
     -e K6_PROMETHEUS_RW_SERVER_URL="http://$NODE_IP:30090/api/v1/write" -e K6_PROMETHEUS_RW_TREND_STATS="p(50),p(95),p(99)" \
     "$(k6_image)" run --quiet --no-usage-report -o experimental-prometheus-rw --tag config="$CONFIG" --tag users="$users" --tag block="$BLOCK" - \
@@ -596,11 +600,15 @@ save_metrics() {
   kubectl -n monitoring exec deploy/prometheus -- tar -C "/prometheus/snapshots/$snapshot" -cf - . | tar -C "$CACHE/$NAME/tsdb" -xf -
 }
 
-# visit <name> <config> <block> <users>...: 0 when the climb has ended, 4 when a disturbed tier is left to measure.
+# next_users: the next step of the climb, nothing at its end.
+next_users() { python3 -I $HERE/report.py next "$OUT/$1" "$2" "$CLIMB_MAX"; }
+
+# visit <name> <config> <block> <users>...: these tiers; phase 1: from the first one, the whole climb. 0 when it has ended,
+# 4 when something is left to measure on another cluster.
 visit() {
   NAME=$1 CONFIG=$2 BLOCK=$3
   shift 3
-  local users status left=0 pulled deadline=$((3600 + $# * 2 * ($(cool_max) + WARM + MEASURE + 200)))
+  local users status left=0 pulled tries=0 deadline=$((3600 + ($# + 2 * CLIMB_STEPS) * 2 * ($(cool_max) + WARM + MEASURE + 200)))
   if relaxed; then export BENCH_LIMITS='{"cpu_percent": [101, 10, 101]}'; fi # other programs may fill the CPU
   cpu_sets
   leftover
@@ -627,17 +635,30 @@ visit() {
   INSTALLED=$SECONDS
   touch "$WORK/installed"
   log "$BLOCK $CONFIG: installed after $SECONDS s"
-  for users in "$@"; do
-    guarded || die 1 "the watchdog stopped the visit: $(cat "$WORK/stop.json" 2>/dev/null)"
-    if run_tier "$users"; then continue; fi
-    status=$(jq -r .status "$OUT/$NAME/$BLOCK-$CONFIG-$users.json")
-    # A disturbed run says nothing about the configuration: once more, then it stays for the next start.
-    if [[ $status == invalid ]] && guarded; then
-      if run_tier "$users"; then continue; fi
-      status=$(jq -r .status "$OUT/$NAME/$BLOCK-$CONFIG-$users.json")
+  users=${1:-}
+  while [[ -n $users ]]; do
+    if ! guarded; then
+      log "$BLOCK $CONFIG: the watchdog stopped the visit: $(cat "$WORK/stop.json" 2>/dev/null)"
+      left=4
+      break
     fi
-    if [[ $status == invalid ]]; then left=4; fi
-    break
+    status=valid
+    run_tier "$users" || status=$(jq -r .status "$OUT/$NAME/$BLOCK-$CONFIG-$users.json")
+    # A disturbed run says nothing about the configuration: once more, then it stays for the next start.
+    if [[ $status == invalid ]]; then
+      tries=$((tries + 1))
+      if ((tries < 2)); then continue; fi
+      left=4
+      break
+    fi
+    tries=0
+    if [[ $PHASE == limits ]]; then
+      users=$(next_users "$NAME" "$CONFIG")
+    else
+      if [[ $status == limit ]]; then break; fi # a higher tier has the same limit
+      shift
+      users=${1:-}
+    fi
   done
   if guarded; then save_metrics; fi
   exit $left
@@ -662,24 +683,24 @@ todo() {
 
 # machine <name>: what is measured on what, written once; a second night must use the same images and limits.
 machine() {
-  local file=$OUT/$1/machine.json now same='[.mimic_image, .pins_sha256, .limits, .measure_s, .blocks, .no_turbo, .rehearsal]'
+  local file=$OUT/$1/machine.json now same='[.mimic_image, .pins_sha256, .limits, .measure_s, .blocks, .no_turbo, .rehearsal, .most_users]'
   now=$(jq -n --arg cpu "$(lscpu | sed -n 's/^Model name: *//p')" --argjson threads "$(nproc --all)" \
     --arg memory "$(awk '/MemTotal/ { printf "%.1f GiB", $2 / 1048576 }' /proc/meminfo)" --arg kernel "$(uname -r)" \
     --arg governor "$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor)" \
     --arg docker "$(docker version -f '{{.Server.Version}}')" --arg kind "$(kind version)" --arg node "$(scripts/pinned-image.sh kind-node)" \
     --arg desktop "$DESKTOP_CPUS" --arg cluster "$CLUSTER_CPUS" --arg generator "$GENERATOR_CPUS" --arg nm "$NODE_GIB GiB" --arg km "$K6_GIB GiB" \
     --arg commit "$(git rev-parse HEAD)" --arg image "$(docker image inspect -f '{{.Id}}' "$IMAGE")" --argjson measure "$MEASURE" \
-    --argjson blocks "$BLOCKS" --arg rehearsal "$REHEARSAL" \
+    --argjson blocks "$BLOCKS" --argjson most "$CLIMB_MAX" --arg rehearsal "$REHEARSAL" \
     --arg turbo "$(cat /sys/devices/system/cpu/intel_pstate/no_turbo 2>/dev/null || echo unknown)" \
     --arg pins "$(sha256sum $HERE/pins.txt | cut -d' ' -f1)" \
     '{cpu: $cpu, threads: $threads, memory: $memory, kernel: $kernel, governor: $governor, no_turbo: $turbo, docker: $docker, kind: $kind, node_image: $node,
       limits: {desktop_cpus: $desktop, cluster_cpus: $cluster, cluster_memory: $nm, generator_cpus: $generator, generator_memory: $km},
       commit: $commit, mimic_image: $image, pins_sha256: $pins, measure_s: $measure,
-      blocks: $blocks, rehearsal: ($rehearsal != "")}')
+      blocks: $blocks, most_users: $most, rehearsal: ($rehearsal != "")}')
   if [[ ! -e $file ]]; then
     echo "$now" >"$file"
   elif [[ $(jq -c "$same" "$file") != "$(jq -c "$same" <<<"$now")" ]]; then
-    die 1 "$file has other images, pins, limits, turbo, or another MEASURE or BLOCKS: use another name"
+    die 1 "$file has other images, pins, limits, turbo, or another MEASURE, BLOCKS or CLIMB_MAX: use another name"
   fi
 }
 
@@ -713,7 +734,7 @@ run_visits() {
   # shellcheck disable=SC2086 # the tiers are words
   while read -r block config wanted <&3; do
     [[ -n $config ]] || continue
-    tiers=$(todo "$name" "$config" "$block" ${wanted:-$TIERS})
+    if [[ $PHASE == limits ]]; then tiers=$(next_users "$name" "$config"); else tiers=$(todo "$name" "$config" "$block" ${wanted:-$TIERS}); fi
     [[ -n $tiers ]] || continue
     if [[ -n $HOURS ]] && ((SECONDS >= HOURS * 3600)); then
       log "$HOURS h have passed: the same command measures the rest"
@@ -878,7 +899,7 @@ show_status() {
   if pid=$(all_pid "$name"); then echo "it runs (pid $pid). Last lines of $CACHE/$name/all.log:"; else echo "it does not run (the command that started it goes on with what is left). Last lines of $CACHE/$name/all.log:"; fi
   tail -n 4 "$CACHE/$name/all.log" 2>/dev/null | cut -c1-300 | sed 's/^/  /' || true
   # shellcheck disable=SC2086 # the configurations are words
-  python3 -I $HERE/report.py status "$OUT/$name" "$BLOCKS" "$(visit_minutes smoke 1 60) $(visit_minutes limits "$(wc -w <<<"$CLIMB")" 60) $(visit_minutes campaign 3 "$MEASURE")" $CONFIGS
+  python3 -I $HERE/report.py status "$OUT/$name" "$BLOCKS" "$(visit_minutes smoke 1 60) $(visit_minutes limits "$CLIMB_STEPS" 60) $(visit_minutes campaign 4 "$MEASURE")" $CONFIGS
   echo "disk: $(free_gib) GiB free"
 }
 
@@ -901,14 +922,14 @@ visit_minutes() { echo $((SETUP_MINUTES + $2 * (WARM + $3 + $(cool_max "$1") + 2
 show_plan() {
   local configs smoke climb visit
   cpu_sets
-  configs=$(wc -w <<<"$CONFIGS") smoke=$(visit_minutes smoke 1 60) visit=$(visit_minutes campaign 3 "$MEASURE")
-  climb=$(visit_minutes limits "$(wc -w <<<"$CLIMB")" 60)
+  configs=$(wc -w <<<"$CONFIGS") smoke=$(visit_minutes smoke 1 60) visit=$(visit_minutes campaign 4 "$MEASURE")
+  climb=$(visit_minutes limits "$CLIMB_STEPS" 60)
   echo "threads: desktop $DESKTOP_CPUS; cluster $CLUSTER_CPUS, $NODE_GIB GiB; k6 $GENERATOR_CPUS, $K6_GIB GiB"
   echo "watchdog limits (soft, seconds, critical):"
   sed -n '/^LIMITS = {/,/^}/p' $HERE/watchdog.py | sed -n 's/^    "\(.*\)": \((.*)\),.*/  \1 \2/p'
   echo "smoke: $smoke min for a configuration, $((smoke * configs)) min for all"
-  echo "phase 1, limits: users $CLIMB; $climb min at most for a configuration, $((climb * configs)) min for all"
-  echo "phase 2, campaign, with 3 tiers: $visit min for a visit, $((visit * BLOCKS * configs)) min for all ($BLOCKS visits each), repeats not counted"
+  echo "phase 1, limits: up to $CLIMB_MAX users in about $CLIMB_STEPS steps; $climb min for a configuration, $((climb * configs)) min for all"
+  echo "phase 2, campaign, with 4 tiers: $visit min for a visit, $((visit * BLOCKS * configs)) min for all ($BLOCKS visits each), repeats not counted"
   echo "all: about $((((smoke + climb + visit * BLOCKS) * configs + 59) / 60)) h at most, repeats not counted: less when the CPU cools fast or a climb ends early"
   # shellcheck disable=SC2086 # the configurations are words
   python3 -I $HERE/report.py plan "$BLOCKS" $CONFIGS | sed 's/^/visit /'
@@ -947,7 +968,7 @@ case ${1:-}/$# in
   plan/1) show_plan ;;
   limits/2)
     export PHASE=limits MEASURE=60
-    BLOCKS=1 TIERS=${TIERS:-$CLIMB}
+    BLOCKS=1 TIERS="up to $CLIMB_MAX"
     measure "$2/limits"
     ;;
   campaign/2)
@@ -955,7 +976,7 @@ case ${1:-}/$# in
       # Chosen once: a climb that is completed later must not change the tiers of a campaign that has begun.
       if [[ ! -s $OUT/$2/tiers.txt ]]; then
         # shellcheck disable=SC2086 # the configurations are words
-        TIERS=$(python3 -I $HERE/report.py tiers "$OUT/$2/limits" "$CLIMB" $CONFIGS)
+        TIERS=$(python3 -I $HERE/report.py tiers "$OUT/$2/limits" "$CLIMB_MAX" $CONFIGS)
         echo "$TIERS" >"$OUT/$2/tiers.txt"
       fi
       TIERS=$(<"$OUT/$2/tiers.txt")

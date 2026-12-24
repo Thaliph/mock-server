@@ -98,6 +98,7 @@ def sample(work):
         "cpu_s": {k: v / 1e6 for k, v in containers(work, "cpu.stat", "usage_usec").items()},
         "anon_mib": {k: v // 2**20 for k, v in containers(work, "memory.stat", "anon").items()},
         "load1": float(read("proc/loadavg").split()[0]),
+        "mem_total_mib": mem["MemTotal"],
         "mem_available_mib": mem["MemAvailable"],
         "swap_used_mib": mem["SwapTotal"] - mem["SwapFree"],
         "psi_memory": pressure("memory"),
