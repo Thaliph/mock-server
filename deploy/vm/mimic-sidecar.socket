@@ -1,0 +1,26 @@
+# mimic proxy ports (spec §7.11, #867): systemd holds the listeners of the sidecar from early in the boot
+# and while the sidecar does not run. So no other local user can bind them and get the traffic of the
+# app, and the connections of the app wait for the sidecar.
+# Install: copy to /etc/systemd/system/. mimic-redirect.service starts it, so there is no [Install].
+[Unit]
+Description=mimic proxy ports
+Documentation=https://github.com/Thaliph/mock-server/wiki
+# Before the services with the default dependencies and the sessions of the users.
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=sysinit.target shutdown.target
+
+[Socket]
+# The defaults of MIMIC_OUTBOUND_ADDRS and MIMIC_INBOUND_ADDRS. The sidecar exits 2 if they differ.
+ListenStream=127.0.0.1:15001
+ListenStream=[::1]:15001
+ListenStream=0.0.0.0:15006
+ListenStream=[::]:15006
+BindIPv6Only=ipv6-only
+# Also on a VM where a sysctl disables IPv6.
+FreeBind=yes
+# The connections that can wait, for each address.
+Backlog=1024
+# Not the sidecar: a connection that waits while the redirection fails would start it again and again,
+# until systemd closes the ports (TriggerLimitBurst=). mimic-ports.service is always active.
+Service=mimic-ports.service

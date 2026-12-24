@@ -55,8 +55,8 @@ wiki() {
   sed 's/^/    $ /' "$T/block.sh"
   bash -e "$T/block.sh" || fail "a command of this block of VM.md failed"
 }
-# app_call <path>: a request from outside the VM to the application, which calls the provider. Prints both results.
-app_call() { ip netns exec ext curl -sS --max-time 25 "http://$APP_IP:8080$1"; }
+# app_call <path> [curl option]...: a request from outside the VM to the application, which calls the provider. Prints both results.
+app_call() { ip netns exec ext curl -sS --max-time 25 "${@:2}" "http://$APP_IP:8080$1"; }
 want_call() {
   local got
   got=$(app_call "$1") || fail "$3: the request to the application failed"
@@ -93,6 +93,13 @@ all_active() {
   wait_for 20 is billing active || true
   for unit in mimic-redirect mimic-sidecar billing; do want_state "$unit" active "$1"; done
   has_table mimic || fail "$1: no table inet mimic"
+}
+# no_squat <when>: for 2 s, another user tries to take the ports of the sidecar, and gets none.
+no_squat() {
+  local got
+  got=$(runuser -u mallory -- timeout 2 python3 "$T/squat.py" || true)
+  [[ $got == "started at "* && $got != *took* ]] || fail "$1: another user took a port of the sidecar: $got"
+  is mimic-sidecar.socket active || fail "$1: mimic-sidecar.socket is $(state_of mimic-sidecar.socket)"
 }
 # ms <unit> <property>: a monotonic time stamp of systemd, in ms.
 ms() { echo $(( $(systemctl show -p "$2" --value "$1") / 1000 )); }
@@ -142,6 +149,30 @@ done
 echo "probe: $* ok"
 SH
   touch /tmp/of-the-host
+  # A user that wants the ports of the sidecar (#867): on each address that conflicts with a listener of the sidecar.
+  cat > "$T/squat.py" <<'PY'
+import socket, threading, time
+print("started at", int(time.monotonic() * 1000), "ms", flush=True)
+def take(host, port):
+    s = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    while True:
+        try:
+            s.bind((host, port)); s.listen(); break
+        except OSError:
+            time.sleep(0.01)
+    print("took", host, port, "at", int(time.monotonic() * 1000), "ms", flush=True)
+    while True:
+        c, _ = s.accept()
+        c.settimeout(1)
+        try: line = c.recv(200).split(b"\r\n")[0]
+        except OSError: line = b""
+        print("got", port, line, flush=True)
+        c.close()
+for host, port in [("127.0.0.1", 15001), ("0.0.0.0", 15001), ("::1", 15001), ("::", 15001),
+                   ("0.0.0.0", 15006), ("127.0.0.1", 15006), ("203.0.113.1", 15006), ("::", 15006), ("::1", 15006)]:
+    threading.Thread(target=take, args=(host, port)).start()
+PY
   (
     cd "$T"
     for ca in provider-ca controller-ca root; do
@@ -289,14 +320,40 @@ PY
   hits /first-call > "$T/live-first-calls"
   captured mock
 
-  log "a stopped sidecar: the calls are refused. A killed sidecar: systemd starts it again"
+  log "a stopped sidecar: the connections wait, and no other user gets them"
+  local call=(runuser -u billing -- curl -s -o /dev/null -w '%{http_code}')
   systemctl stop mimic-sidecar
   want_state billing active "after a stop of the sidecar"
   status=0
-  runuser -u billing -- curl -s --max-time 5 http://api.partner.test/stopped || status=$?
-  [[ $status == 7 ]] || fail "without the sidecar, curl exits $status, want 7 (connection refused)"
-  [[ $(hits /stopped) == 0 ]] || fail "the provider got a call while the sidecar was stopped"
+  "${call[@]}" --max-time 2 http://api.partner.test/stopped >/dev/null || status=$?
+  [[ $status == 28 ]] || fail "without the sidecar, curl exits $status, want 28 (its timeout)"
+  "${call[@]}" --max-time 25 http://api.partner.test/waits-outbound > "$T/outbound" &
+  app_call /waits-inbound > "$T/inbound" &
+  no_squat "with a stopped sidecar"
+  want_state mimic-sidecar inactive "with connections that wait"
   systemctl start mimic-sidecar
+  wait
+  [[ $(cat "$T/outbound") == 599 ]] || fail "the outbound call that waited got '$(cat "$T/outbound")', want 599"
+  [[ $(cat "$T/inbound") == "599 "* ]] || fail "the request that waited got '$(cat "$T/inbound")', want 599 for the HTTP call"
+  for file in stopped waits-outbound waits-inbound; do [[ $(hits "/$file") == 0 ]] || fail "the provider got a call of a stopped sidecar"; done
+
+  log "a sidecar that fails at each start: the ports stay, with a connection that waits"
+  mkdir -p /run/systemd/system/mimic-sidecar.service.d
+  printf '[Service]\nEnvironment=MIMIC_OUTBOUND_ADDRS=127.0.0.1:15009\n' > /run/systemd/system/mimic-sidecar.service.d/fails.conf
+  systemctl daemon-reload
+  if systemctl restart mimic-sidecar 2>/dev/null; then fail "the sidecar starts with sockets that are not configured"; fi
+  status=0
+  "${call[@]}" --max-time 6 http://api.partner.test/fails >/dev/null || status=$?
+  [[ $status == 28 ]] || fail "with a sidecar that fails, curl exits $status, want 28 (its timeout)"
+  no_squat "with a sidecar that fails at each start"
+  (( $(systemctl show -p NRestarts --value mimic-sidecar) >= 3 )) || fail "systemd did not start the sidecar again and again"
+  journalctl -u mimic-sidecar -o cat --no-pager | grep "LISTEN_FDS: descriptor" | tail -n 1 | grep . || fail "the log does not name LISTEN_FDS"
+  rm /run/systemd/system/mimic-sidecar.service.d/fails.conf
+  systemctl daemon-reload
+  systemctl restart mimic-sidecar
+  captured after-failures
+
+  log "a killed sidecar: systemd starts it again"
   old=$(pid_of mimic-sidecar)
   systemctl kill -s KILL mimic-sidecar
   wait_for 10 new_pid mimic-sidecar "$old" || fail "systemd did not start the killed sidecar again"
@@ -309,6 +366,10 @@ PY
   want_state billing inactive "after a failed restart of the redirection"
   if systemctl start billing 2>/dev/null; then fail "the application starts without the redirection"; fi
   want_state billing inactive "after a start without the redirection"
+  status=0
+  app_call /no-redirection --max-time 4 >/dev/null 2>&1 || status=$?
+  [[ $status == 28 ]] || fail "without the redirection, a client gets curl status $status, want 28 (its timeout)"
+  no_squat "with a failed redirection and a client that waits"
   sed -i 's/^MIMIC_APP_UIDS=0$/MIMIC_APP_UIDS=2000/' /etc/mimic/mimic.env
   systemctl start billing
   all_active "after the correction of mimic.env"
@@ -343,6 +404,15 @@ PY
   has_table mimic || fail "a stop of the redirection removed the rules"
   systemctl start billing
   all_active "after a stop and a start of the redirection"
+
+  log "mimic-sidecar.socket: a restart, with IPv6 disabled by a sysctl"
+  old=$(pid_of billing)
+  sysctl -qw net.ipv6.conf.all.disable_ipv6=1
+  systemctl restart mimic-sidecar.socket || fail "mimic-sidecar.socket does not start without IPv6"
+  wait_for 20 new_pid billing "$old" || fail "a restart of the socket unit did not restart the application"
+  all_active "after a restart of the socket unit"
+  captured without-ipv6
+  sysctl -qw net.ipv6.conf.all.disable_ipv6=0
 
   log "a flush of the rules, then the recovery of VM.md"
   nft flush ruleset
@@ -429,40 +499,8 @@ boot_1() {
   for pair in "${others[@]}"; do if from $pair; then fail "the rules of the page do not drop: $pair"; fi; done
   systemctl reload nftables
 
-  log "limit #867 (measured, not asserted): the ports 15001 and 15006 while the sidecar does not run"
-  echo "boot: rules at $(ms mimic-redirect ActiveEnterTimestampMonotonic) ms, sidecar process at" \
-    "$(ms mimic-sidecar ExecMainStartTimestampMonotonic) ms, READY at $(ms mimic-sidecar ActiveEnterTimestampMonotonic) ms," \
-    "network-online.target at $(ms network-online.target ActiveEnterTimestampMonotonic) ms"
-  # An unprivileged user that wants the ports: a user unit with linger starts at boot with no root.
-  cat > "$T/squat.py" <<'PY'
-import socket, sys, threading, time
-print("started at", int(time.monotonic() * 1000), "ms", flush=True)
-def take(port):
-    s = socket.socket()
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    while True:
-        try:
-            s.bind(("0.0.0.0", port)); s.listen(); break
-        except OSError:
-            time.sleep(0.005)
-    print("took", port, "at", int(time.monotonic() * 1000), "ms", flush=True)
-    while True:
-        c, _ = s.accept()
-        c.settimeout(2)
-        try: line = c.recv(4096).split(b"\r\n")[0]
-        except OSError: line = b""
-        print("port", port, "got", line[:60], flush=True)
-        c.close()
-for port in (15001, 15006): threading.Thread(target=take, args=(port,)).start()
-PY
-  systemctl stop mimic-sidecar
-  runuser -u mallory -- timeout 5 python3 "$T/squat.py" > "$T/squat.log" &
-  wait_for 3 grep -q "took 15001" "$T/squat.log" || echo "sidecar stopped: another user could not take 15001"
-  runuser -u billing -- curl -sS --max-time 2 http://api.partner.test/squat >/dev/null 2>&1 || true
-  wait
-  sed 's/^/sidecar stopped, user mallory: /' "$T/squat.log"
-  systemctl start mimic-sidecar
-
+  log "#867: prepare a boot with two processes of another user that want the ports of the sidecar"
+  # A user unit with linger starts at boot with no root.
   install -d -o mallory -g mallory /home/mallory/.config{,/systemd,/systemd/user,/systemd/user/default.target.wants}
   printf '[Service]\nExecStart=/usr/bin/python3 %s/squat.py\n' "$T" > /home/mallory/.config/systemd/user/squat.service
   ln -s ../squat.service /home/mallory/.config/systemd/user/default.target.wants/squat.service
@@ -475,29 +513,51 @@ PY
 first_call() { journalctl -b -u billing -o cat --no-pager | grep '^first call:' >/dev/null; }
 
 boot_2() {
-  log "limit #867 (measured, not asserted): a boot with two processes of another user that want the ports"
-  journalctl -b --no-pager -o cat _UID="$(id -u mallory)" _SYSTEMD_UNIT=early-squat.service | sed -n '1,8s/^/system service: /p'
-  journalctl -b --no-pager -o cat _UID="$(id -u mallory)" _SYSTEMD_USER_UNIT=squat.service | sed -n '1,8s/^/user unit with linger: /p'
-  echo "boot: rules at $(ms mimic-redirect ActiveEnterTimestampMonotonic) ms, sidecar $(state_of mimic-sidecar)," \
-    "$(systemctl show -p NRestarts --value mimic-sidecar) restarts, application $(state_of billing)"
-  journalctl -b -u mimic-sidecar -o cat --no-pager | jq -R -r 'fromjson? | objects | select(.level == "ERROR") | .message' | sort | uniq -c
+  log "#867: in a boot, another user that wants the ports of the sidecar gets none"
+  local squats
+  clean_boot
+  all_active "after a boot with the other user"
+  squats=$(journalctl -b --no-pager -o cat _UID="$(id -u mallory)" | grep -E '^(started|took) ' || true)
+  echo "$squats"
+  echo "boot: ports at $(ms mimic-sidecar.socket ActiveEnterTimestampMonotonic) ms, rules at" \
+    "$(ms mimic-redirect ActiveEnterTimestampMonotonic) ms, sidecar process at $(ms mimic-sidecar ExecMainStartTimestampMonotonic) ms"
+  [[ $(grep -c ^started <<<"$squats") == 2 ]] || fail "the two processes of the other user did not run: the control of the check fails"
+  [[ $squats != *took* ]] || fail "another user took a port of the sidecar in the boot"
+  [[ $(systemctl show -p NRestarts --value mimic-sidecar) == 0 ]] || fail "the sidecar restarted in the boot"
+  wait_for 25 first_call || fail "the application made no first call"
+  captured after-squat
   systemctl disable --now early-squat 2>/dev/null
   loginctl disable-linger mallory
   loginctl terminate-user mallory 2>/dev/null || true
-  wait_for 15 is mimic-sidecar active || fail "the sidecar does not recover when the ports are free"
-  systemctl start billing
-  captured after-squat
 
-  log "VM.md: stop the capture"
+  log "VM.md: stop the capture, with another user that wants the ports and an application that makes calls without a pause"
+  systemd-run -q --unit=squat-removal --uid=mallory python3 "$T/squat.py"
+  systemd-run -q --unit=calls-removal --uid=billing bash -c \
+    'for i in 1 2 3 4; do while :; do curl -s -o /dev/null --max-time 1 http://api.partner.test/in-removal; done & done; wait'
+  # The other user gets a request only if it is fast enough. This record of the rules when systemd frees the ports has no race.
+  mkdir -p /run/systemd/system/mimic-sidecar.socket.d
+  printf '[Socket]\nExecStopPost=/bin/bash -c "nft list table inet mimic >/dev/null 2>&1 && echo rules > %s/freed || echo none > %s/freed"\n' "$T" "$T" \
+    > /run/systemd/system/mimic-sidecar.socket.d/freed.conf
   wiki "MIMIC_REDIRECT_ACTION=remove"
+  [[ $(cat "$T/freed") == none ]] || fail "systemd freed the ports while the rules of mimic were there"
   without_mimic removed
+  # A call that waited in the queue ends only at its timeout of 1 s.
+  wait_for 5 live_call || fail "the application made no call after the removal: the control of the check fails"
+  systemctl stop calls-removal
+  wait_for 5 squatted "took .* 15001 " || fail "the other user does not get the free ports: the control of the check fails"
+  curl -s --max-time 2 http://127.0.0.1:15001/control || true
+  wait_for 5 squatted "got 15001 .*/control" || fail "the other user logs no request: the control of the check fails"
+  if squatted "got .*/in-removal"; then fail "during the removal, another user got a request of the application"; fi
+  systemctl stop squat-removal
 }
+live_call() { (( $(hits /in-removal) > 0 )); }
+squatted() { journalctl -b -u squat-removal -o cat --no-pager | grep "$1" >/dev/null; }
 # without_mimic <id>: no rules of mimic, no unit of mimic, and an application with live calls.
 without_mimic() {
   local unit
   if has_table mimic; then fail "$1: the table inet mimic is still there"; fi
   has_table host || fail "$1: the table of the host is not there"
-  for unit in "${UNITS[@]}"; do want_state "$unit" inactive "$1"; done
+  for unit in "${UNITS[@]}" mimic-sidecar.socket mimic-ports; do want_state "$unit" inactive "$1"; done
   want_call "/$1" "200 200" "$1"
 }
 
@@ -505,6 +565,9 @@ boot_3() {
   log "after the removal and a reboot: no capture, and an application with live calls"
   clean_boot
   without_mimic removed-reboot
+  # The control of `no_squat`: with no mimic, the other user can take the ports.
+  runuser -u mallory -- timeout 2 python3 "$T/squat.py" > "$T/squat.log" || true
+  grep "took .* 15001 " "$T/squat.log" && grep "took .* 15006 " "$T/squat.log" || fail "the other user cannot take free ports"
 }
 
 # The settings that the units must have, then the ones to try, one by one, then together (with a value: DIRECTIVE=yes).

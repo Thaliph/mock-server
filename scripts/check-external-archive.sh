@@ -2,7 +2,7 @@
 # VM-15 (spec §7.11, #586): the release archive of a virtual machine.
 #   scripts/check-external-archive.sh <dir>/mimic-external-<version>-linux-<amd64|arm64>.tar.gz
 # Checks, in order: the SHA-256 file next to the archive; the files of the archive (exactly the two
-# binaries, the two units, the drop-in and the example environment, under one directory); the two
+# binaries, the four units, the drop-in and the example environment, under one directory); the two
 # binaries are static ELF files of the architecture (no PT_INTERP, no DT_NEEDED); systemd-analyze
 # verify accepts the units and the drop-in with no message, and finds no ordering cycle in a boot with
 # cloud-init; the settings of §7.11 in the units, the drop-in and the example environment.
@@ -30,7 +30,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 # Files: regular files only, all under the directory <name>/.
-files=(mimic-sidecar mimic-init mimic-redirect.service mimic-sidecar.service mimic-app.conf mimic.env.example)
+files=(mimic-sidecar mimic-init mimic-redirect.service mimic-sidecar.service mimic-sidecar.socket mimic-ports.service
+  mimic-app.conf mimic.env.example)
 while read -r entry; do
   entry=${entry%/}
   [[ $entry == "$name" ]] && continue
@@ -60,16 +61,17 @@ done
 # also gets the system units of the host (sysinit.target and the others that a service needs).
 root=$work/root
 units=$root/etc/systemd/system
-mkdir -p "$root/usr/local/bin" "$units/app.service.d" "$root/usr/lib/systemd"
+mkdir -p "$root/usr/local/bin" "$root/bin" "$units/app.service.d" "$root/usr/lib/systemd"
 cp -R /usr/lib/systemd/system "$root/usr/lib/systemd/"
 cp "$dir/mimic-sidecar" "$dir/mimic-init" "$root/usr/local/bin/"
 printf '#!/bin/sh\n' > "$root/usr/local/bin/app"
 chmod 0755 "$root/usr/local/bin/app"
-cp "$dir/mimic-redirect.service" "$dir/mimic-sidecar.service" "$units/"
+cp "$root/usr/local/bin/app" "$root/bin/true"
+cp "$dir"/mimic-{redirect,sidecar,ports}.service "$dir/mimic-sidecar.socket" "$units/"
 cp "$dir/mimic-app.conf" "$units/app.service.d/"
 printf '[Service]\nExecStart=/usr/local/bin/app\n' > "$units/app.service"
 analyze=$(cd "$work" && systemd-analyze verify --root="$root" \
-  mimic-redirect.service mimic-sidecar.service app.service 2>&1) \
+  mimic-redirect.service mimic-sidecar.service mimic-sidecar.socket mimic-ports.service app.service 2>&1) \
   || fail "systemd-analyze verify failed: $analyze"
 [[ -z $analyze ]] || fail "systemd-analyze verify printed: $analyze"
 
@@ -123,25 +125,42 @@ for unit in "$dir/mimic-redirect.service" "$dir/mimic-sidecar.service"; do
 done
 
 unit=$dir/mimic-sidecar.service
-for setting in Type=notify Restart=always Requires=mimic-redirect.service User=mimic \
+for setting in Type=notify Restart=always "Requires=mimic-sidecar.socket mimic-redirect.service" User=mimic \
+  Sockets=mimic-sidecar.socket \
   CapabilityBoundingSet= StateDirectory=mimic StateDirectoryMode=0755 StartLimitIntervalSec=0 \
   ExecStart=/usr/local/bin/mimic-sidecar; do
   want "$unit" "${setting%%=*}" "${setting#*=}"
 done
 none "$unit" ExecReload
 lists "$unit" After mimic-redirect.service
+lists "$unit" After mimic-sidecar.socket
 
 unit=$dir/mimic-redirect.service
 for setting in Type=oneshot RemainAfterExit=yes CapabilityBoundingSet=CAP_NET_ADMIN \
   ExecStart=/usr/local/bin/mimic-init ExecReload=/usr/local/bin/mimic-init \
   "Environment=MIMIC_REDIRECT_TARGET=host MIMIC_REDIRECT_ACTION=install" DefaultDependencies=no \
-  Conflicts=shutdown.target PartOf=nftables.service ReloadPropagatedFrom=nftables.service; do
+  Conflicts=shutdown.target PartOf=nftables.service ReloadPropagatedFrom=nftables.service \
+  Requires=mimic-sidecar.socket; do
   want "$unit" "${setting%%=*}" "${setting#*=}"
 done
 lists "$unit" After nftables.service
 lists "$unit" After local-fs.target
+lists "$unit" After mimic-sidecar.socket
 lists "$unit" Before shutdown.target
 none "$unit" User
+
+# The ports that systemd holds (#867), and the unit that their connections activate.
+unit=$dir/mimic-sidecar.socket
+[[ $(values "$unit" 'Listen[A-Za-z]*' | tr '\n' ' ') == "127.0.0.1:15001 [::1]:15001 0.0.0.0:15006 [::]:15006 " ]] \
+  || fail "mimic-sidecar.socket: want ListenStream= for the four proxy addresses only"
+for setting in DefaultDependencies=no Conflicts=shutdown.target "Before=sysinit.target shutdown.target" \
+  BindIPv6Only=ipv6-only FreeBind=yes Backlog=1024 Service=mimic-ports.service; do
+  want "$unit" "${setting%%=*}" "${setting#*=}"
+done
+unit=$dir/mimic-ports.service
+for setting in Type=oneshot RemainAfterExit=yes ExecStart=/bin/true BindsTo=mimic-sidecar.socket; do
+  want "$unit" "${setting%%=*}" "${setting#*=}"
+done
 
 unit=$dir/mimic-app.conf
 want "$unit" Wants mimic-sidecar.service
