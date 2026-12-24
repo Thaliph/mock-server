@@ -5638,12 +5638,15 @@ services of the developer.
 - The project gets two services:
   - `mimic-controller`. Its only published port is `127.0.0.1:8080` of the laptop, to the UI. It
     mounts the directory of the workloads file read-only at `/etc/mimic`, not the file. An editor
-    that replaces the file makes a new file, and a mount of one file keeps the old one.
+    that replaces the file makes a new file, and a mount of one file keeps the old one. It starts
+    after `mimic-valkey` is healthy (#896). Without Valkey, an egress pull gets `503` with no mode,
+    and a sidecar with no saved mode stays in `discovery`: a service in `mock` then makes real calls.
   - `mimic-valkey`. It publishes no port. It writes an append-only file (`--appendonly yes`), as in
     the chart. Thus a stop with no save does not lose a pinned mock asset. It runs as UID 999 and GID 1000, as in the chart. As UID 0,
     its entrypoint changes the user, which needs capabilities that the container does not have.
 - The project gets these networks:
-  - `mimic-store`, with `internal: true`. Only `mimic-controller` and `mimic-valkey` join it.
+  - `mimic-store`, with `internal: true`. Only `mimic-controller` and `mimic-valkey` join it. With
+    Docker Engine, the machine also has an address on it (§11.1).
   - `mimic-ui`, not internal. Only `mimic-controller` joins it. It carries the published port of
     the UI.
   - For each intercepted service `<svc>`, the network `<svc>-mimic`, with `internal: true`. Only
@@ -8578,9 +8581,13 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   intercepted service reach it through `<svc>-mimic`. Such a container can read the redacted
   data and pin a mock asset. If import is on, it can import a mock asset for an item with
   `spec.mock.assetImport: true`. The laptop publishes the UI on `127.0.0.1` only.
-- (#585) **In local mode, Valkey has no password.** Only the controller shares the internal
-  network `mimic-store` with it. A container that a developer adds to that network can read and
-  change each key.
+- (#585) **In local mode, Valkey has no password.** The controller is the only container that shares
+  the internal network `mimic-store` with it. A container that a developer adds to that network can
+  read and change each key. (#897) With Docker Engine, the machine has an address on each network,
+  also on an internal one. Thus each local user of the machine, also a user who cannot run `docker`,
+  can read, change and delete each key at the address of the Valkey container. The keys hold redacted
+  data only, but a changed sample changes the answer of the mock. In the same way, this user can read
+  the metrics of the controller. Do not use local mode on a shared machine.
 - (#585) **A user who can run the commands of the runtime owns the local stack.** That user can
   read each volume, the seed, the key of the server CA and the local token. That user can also change the
   rules of each holder. Access to Docker, or to rootful Podman, is equal to root on the host. With

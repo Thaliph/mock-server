@@ -18,6 +18,8 @@ You do not change your services or your compose file. You add a second compose f
 >   removes its capabilities after that. No container is `privileged`, and none gets the socket of Docker or Podman.
 > - **It opens one port:** `127.0.0.1:8080`, the UI, with no password. The ports of your
 >   service stay as you write them: mimic does not limit or open them.
+> - **With Docker, each local user of the machine can read, change and delete the recordings,** at the address of the
+>   Valkey container, also without the right to run `docker`. Do not use this mode on a shared machine.
 > - **It decrypts the HTTPS calls of the selected service.** It makes a CA for that. Only the selected service trusts
 >   this CA, through environment variables. The key is in the volume `mimic-state`, not encrypted.
 > - **It records HTTP:** paths, headers, the types of the fields, and some sample messages. It replaces known credentials
@@ -424,6 +426,7 @@ mimic refuses the calls of the service when it cannot process them. It does not 
 | Event | Result | What to do |
 |---|---|---|
 | The sidecar stops or restarts. | The calls from and to the service are refused until the sidecar runs again. HTTP mocks then work at once. HTTPS mocks wait for the controller, at most about one minute. | Nothing. After `docker stop`, do `docker compose up -d`. |
+| Valkey does not start. | The controller waits for it, `docker compose up` fails, and the service does not start. | Read the log of `mimic-valkey`, or start the project without mimic. |
 | The controller stops. | The sidecar keeps its mode and its recording. | Start it again. |
 | The holder restarts. | The service has no network, and its ports are refused. The project does not repair itself. | `docker compose restart` |
 | The daemon or the laptop restarts. | Some containers can stay stopped, or have no network. After a reboot, rootless Podman starts none of them. | `docker compose restart` |

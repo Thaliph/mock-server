@@ -295,6 +295,8 @@ services:
       - ./mimic:/etc/mimic:ro         # the directory, not the file: an editor can replace the file
       - mimic-state:/var/lib/mimic/state
       - mimic-shared:/var/lib/mimic/shared
+    depends_on:
+      mimic-valkey: {condition: service_healthy}   # without it, a sidecar gets no mode (#896)
     healthcheck:
       test: ["CMD", "/usr/local/bin/mimic-controller", "--ready"]
       interval: 2s
