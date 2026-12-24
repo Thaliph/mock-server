@@ -30,8 +30,11 @@ SRE, without any change to application code:
 ### 1.2 Out of scope (v1)
 
 - Traces (no OpenTelemetry spans).
-- Traffic management (retries, routing, fault injection beyond mock latency) and mesh security
-  (mTLS between workloads, authorization policies): candidate v2, "mesh" features.
+- Traffic management (retries, routing, fault injection beyond mock latency): not
+  in F0 to F11. The mesh of §7.9 gives it.
+- Mesh security (workload identity, mTLS between workloads, authorization policies): not in the beta.
+  The stable v1 must have it (`docs/PRODUCT.md`). §7.13 gives the contract of the identity and of mTLS. It is not
+  delivered yet. The authorization policies need a design of their own, and have no criteria yet.
 - Recording or mocking WebSocket, SSE, gRPC client streaming and bidirectional streaming or
   non-HTTP TCP: passed through, logged and measured only (a gRPC call is recorded by its first
   request message; server streaming is recorded and replayed from F14, #464, §6.4, §8).
@@ -253,6 +256,9 @@ Only a TCP handshake reaches the destination (§8, MCK-14). When the mode change
   for everything; detection and the HTTP-aware proxy come in F2 (§4.1).
 - When the sidecar is down, redirected connections are refused: capture is **fail-closed**
   (fail-open is v2, §1.2).
+- (From §7.13) The capture rules do not change: a mesh connection uses the port of the app. The probes that go
+  through the admin port work in each mode. In `strict`, the receiver refuses a direct call of the kubelet to the
+  app: a `tcpSocket` probe left unchanged above, and an `httpGet` or `tcpSocket` hook in `lifecycle`.
 
 ### 4.1 Proxy
 
@@ -269,6 +275,9 @@ would see without mimic, except for the limits listed at the end of this section
   (the stall of an incomplete prefix at most) and read first, and the connection is HTTP/2. Any
   other first bytes of the destination are tunnelled at once, with no added wait. Detection has no other timeout,
   reads at most 16 KiB, and the bytes it read are forwarded unchanged.
+  (From §7.13, inbound only) The receiver first looks for a mesh connection. In `permissive`, it holds the first bytes
+  of the app until 100 ms after the accept at the latest. In `off`, it adds no wait. In `strict`, it connects to the app
+  only after it checked the identity of the caller. Detection then runs on the decrypted stream (§7.13 "The receiver").
 - **Listeners**: the accept queue (`listen` backlog) is `/proc/sys/net/core/somaxconn` when
   readable and valid, else 1024.
 - **TLS**: outbound TLS is intercepted or passed through as §5 decides; inbound TLS and every
@@ -1585,6 +1594,10 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   Deployment carries it into the view (§7.9 "Admission"). Its pods' sidecars enforce it on their
   inbound side (§4.1 "Admission contract"). An invalid value makes the config `Invalid`, so it
   takes no part in the precedence.
+- (From §7.13) `MimicConfig.spec.targetRefs` also accepts `apps/StatefulSet`. The new field `spec.mesh.tls` (`mode`,
+  `plainPorts`) fits a Deployment or StatefulSet target. A StatefulSet target accepts `destinations`, `mesh.enabled`
+  and `mesh.tls` only. The new condition is `TlsApplied`. `mesh.enabled: false` stops the routing features of the
+  workload, not its encryption.
 - From M3 (#447), Gateway API `HTTPRoute`s (`gateway.networking.k8s.io/v1`, when the CRD exists,
   §2) whose `parentRefs` name a Service (GAMMA) are read by both replicas, validated, compiled into
   the views of the callers they apply to and reported in their `status.parents[]` (§7.9 "Routes").
@@ -1627,6 +1640,10 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   is handled once (idempotence below). Only pods of a Deployment are injected (owner
   ReplicaSet named `<deployment>-<pod-template-hash>`); the deployment name is the workload
   identity.
+  (From §7.13) A pod of a StatefulSet is injected only when the pod has the new label value `mesh`, for the mesh only
+  (§7.13 "StatefulSets"). `/inject/pod` also selects this value. With the label `enabled` on the pod or on the namespace,
+  the pod is skipped with the new reason `statefulset-needs-mesh-label`. The step that delivers it adds the reason to the
+  metric of §9.
 - **Admin port name** (#378, MON-03): the `mimic-sidecar` container declares `containerPort` 15100,
   `protocol: TCP`, named `mimic-admin`, so that a `PodMonitor` can scrape it by port name. The
   declaration is informational (no `hostPort`) and does not change the redirect rules.
@@ -1645,7 +1662,9 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   `mimic-sidecar` (`restartPolicy: Always`, startup and liveness probes on its admin port), then
   one `mimic-trust-<n>` per distinct app image (from F3), and the annotation
   `mimic.platform.io/injected: <version>`. `mimic-init` and `mimic-sidecar` get `resources` from
-  `MIMIC_INJECT_INIT_RESOURCES` and `MIMIC_INJECT_SIDECAR_RESOURCES` (§10.2, INJ-24). No mimic container mounts an app volume or the
+  `MIMIC_INJECT_INIT_RESOURCES` and `MIMIC_INJECT_SIDECAR_RESOURCES` (§10.2, INJ-24). (From §7.13) With the mesh on, the pod
+  also gets the marks of §7.13 "Marks", and `mimic-sidecar` gets `MIMIC_MESH_TLS` and the readiness probe `/readyz/mesh`.
+  The startup probe does not change. No mimic container mounts an app volume or the
   pod's API service account token. Every literal `env` value the patch writes has each `$`
   doubled, so the kubelet's `$(VAR)` expansion gives the container the value unchanged.
 - **TLS trust wiring** (F3, §5). The patch adds two volumes: `mimic-trust` (`emptyDir`,
@@ -1703,9 +1722,14 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   then falls back ("Fallback" below).
 - **Fallback** (#635, fail-open). Pods must always start. A controller or Valkey outage must
   not stop pod creation in the scope. Pods outside the scope are never sent to the webhook.
+  (From §7.13, decision of the maintainer of 2026-12-24) An injected pod starts. In `permissive` and `strict`, it is not
+  ready until it holds its first mesh certificate. A Valkey outage does not stop the certificates.
   - Injection does not use Valkey. The webhook reads only the `MimicWorkload` cache, the TLS
     seed and the webhook CA, which come from the Kubernetes API and stay in memory. The
     readiness of the controller does not depend on Valkey (FND-06, HA-02).
+    (From §7.13) The webhook writes the start value of the mode in the pod. When `spec.mesh.tls` is delivered, it also
+    reads the `MimicConfig` cache. If the list of this cache is not complete, the pod is still injected, with the start
+    value of §7.13 "Start".
   - Each of the three webhooks has `failurePolicy: Ignore` and `timeoutSeconds: 2`. If no
     controller replica answers within 2 s, the API server admits the pod without a change.
     The pod has no sidecar and no mimic annotation.
@@ -1724,6 +1748,8 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
     interception (§5) and no admission contract (§4.1). It is never a load test target (§7.8).
   - Meshed pods and pods without a sidecar work together in both directions (HA-08). A caller
     sidecar sends plain traffic to a pod without a sidecar, as to any endpoint of the view.
+    (From §7.13) Two cases are different. A caller in `permissive` or `strict` sends nothing to a pod without a sidecar
+    of a strict Service. A `strict` receiver refuses the calls of a pod without a sidecar.
   - Signals: the annotation above, `mimic_webhook_admissions_total{result="fallback"}`, the
     `ModeApplied` condition `PodsWithoutSidecar` of the `MimicWorkload` (§7.4, #606), the gauge
     `mimic_status_pods_without_sidecar` (§9), and the API server's
@@ -1893,6 +1919,13 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
 
   The log line and `mimic_sidecar_api_requests_total` use the `endpoint` value
   `/v1/gateways/{gateway}/view`. The line has `gateway` in place of `deployment`.
+- (From §7.13) **Mesh security routes.** §7.13 gives their contract:
+  - `POST /v1/mesh/certificate`: the certificate of the caller. The route names no workload;
+  - `GET /v1/statefulsets/<name>/mesh?format=2`: the view of a StatefulSet;
+  - `format=2` on the mesh view and on the gateway view. Another value than `1` or `2` still gets `400`;
+  - the request header `Mimic-Mesh-Tls` on the pulls of these views (§7.13 "Status").
+
+  They use the admission order above. The VM listener and the local listener answer `404` to the two routes.
 - **Shipping client** (sidecar, F5). Every `MIMIC_DISCOVERY_PUSH_INTERVAL` (the first one after
   a random delay within one interval, so that the pods of a rollout do not push together),
   the sidecar freezes the report recorded since its last acknowledged push into a *pending*
@@ -2008,6 +2041,7 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   | `mimic:v1:{<ns>/<dep>}:asset:<sha256>` | string | (#611) canonical format-2 `EgressSet` JSON (§7.7) whose SHA-256 is `<sha256>`, pinned by `POST /v1/workloads/<ns>/<dep>/assets` or, from #709, imported by `PUT /v1/workloads/<ns>/<dep>/assets/<sha256>` (§7.5) | `MIMIC_STORE_TTL` on pin, and again on each status pass while `spec.mock.asset` equals `<sha256>`; `MIMIC_STORE_TTL` after the last pass that saw it pinned (unpinned, or the `MimicWorkload` gone) |
   | `mimic:v1:{<ns>/<dep>}:assets` | sorted set | (#611) member `<sha256>`, score = `pinned_at` Unix ms; at most `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` live members | `MIMIC_STORE_TTL` on pin, and again on each status pass while any live member is pinned; `MIMIC_STORE_TTL` after the last pass that saw one pinned |
   | `mimic:v1:{<ns>/<dep>}:asset-sources` | hash | (#709) field `<sha256>` → the canonical JSON of the `source` object of the imported file (§7.5 "Asset file"), at most 467 bytes by the bounds of the file. The import script writes it only when it creates the asset. A field exists only for an imported asset. It holds no traffic content | the same as `:assets`; a status pass removes a field whose `<sha256>` is not a live member of `:assets` |
+  | `mimic:v1:{<ns>}:mesh-tls` | hash | (From §7.13) field `<pod>` → the time in ms and the checked `Mimic-Mesh-Tls` value. They come from the last pull of the mesh view or of the gateway view by that pod. It holds no traffic content | each field 5 min, or two times `MIMIC_MESH_WATCH_TIMEOUT` if that is longer, after its last write |
   | `mimic:v1:ns:<ns>` | sorted set | member `<dep>`, score = `updated` | `MIMIC_STORE_TTL` after the last write; members older than it removed by each write |
   | `mimic:v1:{<ns>/<dep>}:load:<uid>` | hash | (F11) a load test run (§7.8): `spec` (the `MimicLoadTest` name and spec, no Secret value), `stop` (`0`/`1`), `start` and `end` (ms), `phase`, `reason`; while active `plan`, `ticket` and per generator worker index `<i>` → its last cumulative results (at most 256 KiB each); once ended only `summary` (at most 192 KiB, enforced by the end script) and `pods` (the number of pod fields the end script found) besides the small fields; ended runs together hold at most deployments × 20 × 192 KiB at the defaults (each expires `MIMIC_STORE_TTL` after its last write) | `MIMIC_STORE_TTL` after its last write |
   | `mimic:v1:{<ns>/<dep>}:loads` | sorted set | (F11) member `<uid>`, score = start ms; at most 20, the oldest ended run (and its `:load:<uid>`) removed by each admission | `MIMIC_STORE_TTL` after the last write |
@@ -2441,6 +2475,9 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
     | 2 | `pods` is 0, `readyReplicas` is more than 0, and `status.discovery.pods` is more than 0. | `False` | `NoPulls` | `Pods push reports, but no pod pulled the mode.` |
     | 3 | `pods` is less than `readyReplicas`. | `False` | `PodsWithoutSidecar` | `Some ready pods do not pull the mode. They have no sidecar, or their sidecar cannot reach the controller.` |
     | 4 | Any other case. | `True` | `PodsFollowing` | `Each ready pod follows the effective mode.` |
+
+    (From §7.13) A row before row 1 applies when no Deployment has the name and a StatefulSet has it. It gives `False`,
+    `StatefulSetNotSupported` and `The name is a StatefulSet. A StatefulSet has the mode none only.`
 
     The rows apply in each mode, `none` included. `pods` can be more than `readyReplicas`.
     A pod that stopped less than `MIMIC_STATUS_POD_WINDOW` ago still counts (§11.1). Row 2
@@ -3460,7 +3497,8 @@ no `MimicLoadTest` and creates no Job).
   audience `mimic.platform.io/load` (a sidecar token there, and a load token on the routes of
   §7.2, are `401`), its namespace the run's, and its bound pod a name the run's Job can
   generate (`<job>-<index>-<5 chars of the §7.2 alphabet>`, else `403`); `404` for an unknown
-  or ended run.
+  or ended run. (From §7.13) `POST …/certificate` gives a pod of the run its mesh certificate.
+  The targets answer gives the account of each marked target (§7.13 "The caller").
   - `GET …/plan` → `{"plan": <the plan stored at admission>, "ticket", "worker": <index
     from the pod name>, "workers": <pods of the Job>, "params": {"concurrency", "rate",
     "durationMs", "rampUpMs", "timeoutMs", "startTimeoutMs"}}` (`application/json`); `params`
@@ -3513,6 +3551,23 @@ no `MimicLoadTest` and creates no Job).
   inbound TLS load, and load across clusters are v2. Mesh traffic management is v2.
 
 ### 7.9 The mesh view (M1)
+
+**(From §7.13)** Mesh identity and mTLS change these rules of this section. Until the steps of §7.13 are delivered,
+the text below applies as it is. In `off`, only the rule *Format* applies. In `permissive` and `strict`, all these rules
+apply:
+
+- *Format.* A format 2 adds the identities of the pods, the mode and the strict Services. The rule "The view holds no
+  Secret, label or annotation value" gets one exception: the account of a marked pod.
+- *Stale view.* For a Service port with a marked or pending endpoint, a stale view still gives the pods. A stale view is
+  never a reason to send plain traffic. For a port with unmarked endpoints only, the rule below stays.
+- *No endpoint.* A connection to a Service port with no endpoint is closed, also with a stale view. It does not go to
+  the ClusterIP. HTTP gets `503` `no-endpoint`, as today.
+- *Byte relay.* For a Service port with a marked endpoint, the byte relay to the original destination no longer
+  applies. A silent client, an opaque port, a first `Upgrade` or `CONNECT`, an incomplete prefix and a head over 16 KiB
+  use the common dial.
+- *Fallback.* The try on the ClusterIP is a mesh connection when each endpoint is marked. It does not exist when only
+  some endpoints are marked, or when one is pending.
+- *`"mesh": false`.* The routing features stop. The encryption and the mode do not change.
 
 The **view** of a deployment `d` of namespace `n` (design §4.2) is a pure function of plain input
 structs (`mimic-core` `mesh::view`; the controller turns the watched objects into them, #441): the
@@ -5074,10 +5129,12 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
 - **Gateway data plane** (`mimic-sidecar` in the gateway role with `MIMIC_CONTROLLER_URL`,
   #457). The gateway is a caller of the mesh with the Gateway in place of a Service.
   - **View.** The gateway long-polls `GET /v1/gateways/<MIMIC_GATEWAY_NAME>/view?format=1`
-    (§7.2). It follows §7.9 "The sidecar follows its view": the token is read again for each
-    request, with `If-None-Match`, gzip, the backoff, the size bound, the generation check and
+    (§7.2). (From §7.13) It asks `format=2` first (§7.13 "Negotiation").
+    It follows §7.9 "The sidecar follows its view": the token is read again for each request, with `If-None-Match`, gzip, the backoff, the size bound, the generation check and
     the replacement in one step. The view is not persisted: the pod has no writable volume.
   - **Readiness.** `/readyz` answers `200` when every listener is bound and a view is held.
+    (From §7.13) The view must be of format 2. The gateway must also hold a mesh certificate, unless the mode is `off`
+    (§7.13 "Readiness").
     The gateway does not use `MIMIC_MESH_STARTUP_WAIT`. Before the first view, the gateway
     answers each request `404` `no-route`.
   - **Request path.** The gateway handles each request in this order:
@@ -6053,6 +6110,511 @@ mounts on one of them gets its owner and mode. In a pod, the volumes of §7.1 hi
   file;
 - Docker Desktop, macOS, Windows and `podman-compose`.
 
+### 7.13 Mesh identity and mTLS
+
+This section is the contract of the identity, the certificates and the encryption of the mesh. The design is
+`docs/design/mesh-security.md`. The criteria are §12.53 to §12.56 (`MTL`, `STS`).
+
+**Status.** Nothing in this section is delivered yet. Each step of the design delivers a part of it. Until a
+step is delivered, the older text of this file gives the behaviour. The text "from §7.13" in another section
+marks a rule that this section changes.
+
+**Out of scope.** These subjects are not in this section:
+
+- authorization policies, which need a design of their own;
+- calls between namespaces by default, which need a design of their own;
+- virtual machines (§7.11) and local mode with Docker Compose (§7.12) as members of the mesh;
+- many clusters in one mesh.
+
+**Terms.** A *mesh connection* is a TLS connection of this section between two mimic processes. *Plain* means
+"not a mesh connection": TLS that the app makes is also plain. An *account* is `<namespace>/<service account>`.
+A *marked pod* is a pod with the marks of "Marks". A *receiver* is the inbound side of a sidecar. A *caller* is
+the outbound side of a sidecar, a gateway pod or a load generator.
+
+#### Identity and certificates
+
+- **Identity.** The identity of a pod is its Kubernetes service account, as a SPIFFE ID:
+  `spiffe://<trust domain>/ns/<namespace>/sa/<service account>`. The trust domain is
+  `MIMIC_MESH_TRUST_DOMAIN`. The name of the workload is not in the identity.
+- **Source of the identity.** The controller takes the namespace and the service account from the answer of the
+  `TokenReview` (§7.2). No field of the request can set or change them.
+- **Route.** `POST /v1/mesh/certificate` on the sidecar API. The body is
+  `{"public_key": "<base64 DER SubjectPublicKeyInfo, P-256>"}`, at most 4 KiB, with no other field. The answer
+  is `200` `{"certificate": "<PEM>", "roots": "<PEM>"}`. `roots` holds each trusted root of the authority. The
+  admission order, the rate limit and the `TokenReview` limits are those of §7.2.
+- **Refusals.**
+
+  | Answer | Cause |
+  |---|---|
+  | `400` | A body or a key that is not valid, or an unknown field. |
+  | `401` | A token that is missing, invalid, expired or for another audience. A load token is one of them. |
+  | `403` | A token without the bound-pod claims (name and UID). |
+  | `404` | `MIMIC_MESH=off`. The controller then sends no `TokenReview`. |
+  | `405`, `413`, `429` | As for the other routes of §7.2. |
+  | `503` | The authority is not ready, or the `TokenReview` failed or has no budget. |
+
+  The VM listener (§7.11) and the local listener (§7.12) answer `404` to this route.
+- **Leaf certificate.** Each certificate has this form:
+  - an ECDSA P-256 key and an ECDSA signature with SHA-256;
+  - an empty subject, and a critical SAN with exactly one entry, the URI of the identity;
+  - `CA:FALSE`, the key usage `digitalSignature`, and the extended key usages `serverAuth` and `clientAuth`;
+  - a random serial number of 16 bytes;
+  - `notBefore` 1 h before the issuance, against clock skew, and `notAfter` 24 h after the issuance.
+
+  No variable changes the lifetime.
+- **Private key.** The process makes the key pair in memory, a new one for each certificate. It never writes the
+  private key to a file, a log or a request.
+- **When.** The process requests its first certificate at start, and renews it, in each mode, `off` included. Thus
+  each running sidecar already holds a certificate when the mode changes.
+- **Renewal.** The process renews at a random time between 7/24 and 8/24 of the time from the receipt to
+  `notAfter`. This is 7 h to 8 h for a certificate of 24 h. Thus a sidecar that does not restart keeps a valid
+  certificate for at least 16 h without the controller.
+- **Failed request.** The process tries again after 1, 2, 4 … 60 s. A random factor of 0.5 to 1 multiplies each delay. A
+  longer `Retry-After` replaces it. It keeps the certificate that it holds.
+- **Check of the answer.** The certificate must be for the key of the process, chain to `roots`, be valid now, and have
+  the form above. Otherwise the process refuses the answer, counts `invalid`, and keeps what it holds.
+- **Use.** New mesh connections use the last certificate and the last roots. A renewal closes no open connection.
+
+#### The mesh authority
+
+- **A separate authority.** The mesh authority is not the TLS seed of §5 and not the webhook CA of §7.1. No
+  application trusts it, and mimic never writes its root in a trust bundle.
+- **Secret.** `MIMIC_MESH_CA_SECRET` names the Secret `<release>-mesh-ca`. It has three keys: `ca.crt` (the signing
+  root, PEM), `ca.key` (its private key, PEM) and `roots.pem` (the trusted roots, 1 to 4). The root is an ECDSA P-256
+  certificate of 10 years with the path length 0. The chart always renders this Secret with no data, also with
+  `mesh.enabled: false`. It has the annotation `helm.sh/resource-policy: keep`.
+- **Record.** The record proves that an authority existed. It is the annotation `mimic.platform.io/mesh-roots` on the
+  Secret of the TLS seed (`MIMIC_TLS_CA_SECRET`, §5). Its value is the sorted list of the SHA-256 of each trusted
+  root. The chart renders that Secret with each configuration. The controller already reads and writes it.
+- **Creation.** The controller reads the Secret, then the record. It creates an authority only when a successful read
+  gives a Secret with no data, and a successful read gives no record. It writes the Secret first, then the
+  record. The `resourceVersion` of the Secret makes one replica win. A replica signs only after it read the Secret back.
+- **States.** Each replica reads the Secret and the record every 60 s, and at each start:
+
+  | Secret | Record | Result |
+  |---|---|---|
+  | no data | absent | The controller creates an authority. |
+  | valid | absent | The controller writes the record and signs. |
+  | valid, and one of its roots is in the record | present | The controller signs and updates the record. |
+  | no data | present | `missing`: the controller does not sign. |
+  | absent | any | `missing`: the controller does not sign, and creates nothing. |
+  | valid, and none of its roots is in the record | present | `unknown_root`: the controller does not sign. |
+  | not valid | any | `invalid`: the controller does not sign. |
+  | one of the two reads fails, or the Secret of the seed is absent | unknown | The previous state stays. At start, the state is `unread`: the controller does not sign. |
+
+  A Secret is valid when `ca.key` is the key of `ca.crt`, `ca.crt` is in `roots.pem`, and each root is a valid CA. A
+  read fails with each answer that is not `200` or `404`, and with a timeout.
+- **A controller that does not sign** answers `503` with `Retry-After: 30` to certificate requests. It writes one
+  ERROR `mesh authority not ready` with `reason` for each streak, and sets `mimic_mesh_ca_ready` to 0. It never
+  creates a second authority, and never replaces the Secret. Its readiness does not change, so injection continues.
+- **Change of the authority.** The change is a manual procedure in v1. `GET /v1/mesh/tls` ("Status") gives, for each
+  root, the pods that do not hold it. Do these phases in this order, with no load test:
+  1. Add the new root to `roots.pem`. Wait until no pod is `missing` for the new root. The sidecars get it at their
+     next renewal, thus in at most 8 h.
+  2. Replace `ca.crt` and `ca.key` with the new root and its key. Wait 24 h and 5 min. Then no certificate of the old
+     root is valid.
+  3. Remove the old root from `roots.pem`.
+- **Loss of the authority.** The operator restores the Secret from a backup. Without a backup, the operator empties
+  the Secret and removes the record, then restarts each workload. Until each workload restarted, calls between old and
+  new sidecars fail.
+- **Uninstall.** `helm uninstall` keeps the Secret, and removes the record with the TLS seed. A later install with the
+  same release name and namespace uses the same authority. The user page gives the command that deletes the Secret.
+  Before an uninstall, set `mesh.tls.mode` to `off` (see "Modes").
+
+#### Readiness
+
+- The startup probe of `mimic-sidecar` stays `/readyz`. `/readyz` never depends on the certificate. Thus the app
+  containers start when the controller is down.
+- The webhook adds a readiness probe to `mimic-sidecar`: `httpGet` `/readyz/mesh` on the port 15100, period 2 s.
+- `/readyz/mesh` answers `503` until the first of these events. Then it answers `200` until the process stops:
+  - the sidecar holds its first certificate;
+  - the mode in force is `off`, or `MIMIC_MESH=off`.
+
+  Thus no change of the mode and no expired certificate makes a Ready pod unready.
+- **Warning.** With an encrypting mode, a new pod is not ready while the controller is down. This narrows the rule
+  "Pods must always start" of §7.1 "Fallback". The pod starts, but no Service sends traffic to it.
+- **Gateway.** A gateway pod has no new probe. Its start value is always `strict`: it does not read `MIMIC_MESH_TLS`,
+  and its Deployment gets no new variable. Thus it sends nothing plain before its first view of format 2.
+- With a controller URL, `/readyz` of a gateway pod answers `503` until these three conditions are true together:
+  1. each listener is bound;
+  2. the gateway holds a view of format 2;
+  3. the gateway holds a certificate, or the mode of this view is `off`.
+
+  A gateway that holds only views of format 1 is thus never Ready, with or without a certificate. After the first `200`,
+  only `SIGTERM` changes the answer.
+
+#### Marks
+
+- When the webhook injects the sidecar with `MIMIC_MESH=on`, it adds two marks to the pod:
+  - the label `mimic.platform.io/mesh-tls: "1"`, the version of the encryption that the sidecar accepts;
+  - the annotation `mimic.platform.io/service-account: <name>`, from `spec.serviceAccountName` of the pod.
+- The first version of mimic that writes the marks has a receiver that accepts mesh connections in each mode. Thus a
+  marked pod always has such a receiver.
+- The webhook also adds the annotation `mimic.platform.io/plain-probes` when the kubelet calls the app directly. The
+  value lists `<container>/<kind>` entries. The kinds are a `tcpSocket` probe that §4 leaves unchanged, and an
+  `httpGet` or `tcpSocket` hook in `lifecycle`.
+- If a later webhook changes the service account, the API server calls the webhook of mimic again
+  (`reinvocationPolicy: IfNeeded`). The webhook then corrects the annotation, and changes nothing else.
+- The `ValidatingAdmissionPolicy` `<release>-mesh-marks` protects the two marks:
+
+  | Request | The policy refuses |
+  |---|---|
+  | `CREATE` of `pods` | a mark on a pod without the init container `mimic-sidecar`; one mark without the other; an account that is not `spec.serviceAccountName` |
+  | `UPDATE` of `pods` and of `pods/status` | each change, addition or removal of a mark |
+  | `CREATE` of `pods/binding` and of `bindings` | a mark key in the metadata of the binding, because the API server copies this metadata to the pod |
+
+  - It does not apply in the namespaces that the webhook excludes (§7.1). The controller ignores the marks there.
+  - Its match conditions select only an object that has a mark, before or after the change.
+  - The API server evaluates these conditions for each pod, and an error of a condition refuses the request. Thus each
+    expression tests that the labels, the annotations and the key exist before it reads them. It reads the old object
+    on `UPDATE` only.
+
+#### The view, format 2
+
+- **Routes.** `GET /v1/workloads/<deployment>/mesh` and `GET /v1/gateways/<gateway>/view` accept `format=1` and
+  `format=2`. Another value gets `400`. The bytes of format 1 do not change. The `ETag` of format 2 starts with
+  `"2-`.
+- **Added fields.** Format 2 has the fields of format 1 and these fields:
+
+  ```json
+  {"format":2,
+   "identities":{"shop":{"10.244.1.17":"cart","10.244.2.9":"default"}},
+   "pending":{"shop":["10.244.3.8"]},
+   "tls":{"mode":"strict","plainPorts":[9090]},
+   "services":{"shop/cart":{"strict":true}}}
+  ```
+
+  - `identities` gives, for each namespace, the address and the service account of each marked pod that an
+    EndpointSlice of the scope names. The readiness of the pod does not matter. Headless Services are included.
+  - `pending` gives, for each namespace, the addresses of pods that the controller does not know yet.
+  - `tls.mode` is the effective mode of the caller's own workload. `tls.plainPorts` is absent when it is empty.
+    The gateway view has `mode` only.
+  - `strict` is `true` when the Service is strict, else it is absent. A Service is *strict* in two cases. In the
+    first case, one of its marked pods belongs to a workload with the effective mode `strict`. In the second case,
+    one of its pods, marked or not, belongs to a workload that a `MimicConfig` makes `strict`.
+- **Pod cache.** The controller watches the metadata of pods (§11). A field selector excludes the pods with the phase
+  `Succeeded` or `Failed`, because Kubernetes can give their address to another pod. The cache holds these fields of
+  each pod, and nothing else:
+  - the namespace, the name, the UID and the creation time;
+  - the marks and `mimic.platform.io/plain-probes`;
+  - the controlling owner, and the labels `pod-template-hash` and `mimic.platform.io/gateway`.
+- **Join.** An endpoint whose `targetRef` has the kind `Pod` and a UID gives one of these results:
+
+  | The pod of the namespace of the EndpointSlice with this name and this UID | Result |
+  |---|---|
+  | is in the cache with the two marks | An entry in `identities`. |
+  | is in the cache without the two marks | An unmarked endpoint. |
+  | is not in the cache | An entry in `pending`. |
+
+  An endpoint without such a `targetRef` is an unmarked endpoint. The namespace of the account is the namespace of
+  the pod object.
+- **Incomplete port.** A Service port is *incomplete* when the address of one of its endpoints is pending. Thus a
+  caller never reads a marked pod as an unmarked pod because one watch is late.
+- **Two pods for one address.** In one namespace, one address has one result. The first rule that applies decides:
+  1. If one of its pods is not in the cache, the address is in `pending` only.
+  2. If one of its pods has the two marks, the address is in `identities` only. The account is that of the newest
+     marked pod, then of the higher UID.
+  3. Else the address is unmarked.
+
+  An endpoint without a `targetRef` to a pod never changes the result of another endpoint. A wrong account gives a
+  failed handshake, never a plain call.
+- **Two namespaces.** The caller finds the entry of an address with the first rule that applies. "Entry" means an entry
+  in `identities` or in `pending`:
+  1. If an EndpointSlice of the caller's namespace holds the address, only the entry of that namespace counts. The
+     controller leaves this address out of the entries of the other namespaces.
+  2. If the call goes to a consented Service of another namespace, the entry of the namespace of that Service counts.
+  3. If the call goes directly to the address, the entry of another namespace counts on some ports only. These are the
+     ports that an endpoint of a consented Service of that namespace has for this address. If two namespaces have such
+     an entry, the first name in byte order wins.
+- **Scope and consent.** The scope is that of §7.9. The `ReferenceGrant` of a namespace now also shares the
+  accounts of the pods of the Service that it names.
+- **Bounds.** The bounds of §7.9 apply. `identities` and `pending` count in the bytes and in the endpoints. A Service
+  enters the view only with the entry of each of its endpoints. `mimic_mesh_view_identities_truncated_total` counts the
+  marked pods that a view left out.
+- **`"mesh": false`.** In format 2, this view keeps `identities`, `pending`, `tls` and the Services, with the default
+  policy and without routes, faults and admission. The routing features stop. The encryption and the mode do not change.
+- **Readiness of the views.** The controller answers `503` to a view until the list of pods is complete, as for
+  the other watches.
+- **Negotiation.** The sidecar asks `format=2`. If the answer is `400`, it asks `format=1` in the same pull, as
+  §7.7 "Pull client" does for the egress set. It writes one WARN `mesh view format 2 refused, using format 1`.
+  It asks `format=2` again at least every 60 s, and ends a held request of format 1 for this.
+- **A view of format 1 after a view of format 2.** The sidecar keeps the identities, the pending addresses,
+  the strict Services and the mode of the last view of format 2. Only a new view of format 2 replaces them. If the view
+  of format 1 has `"mesh": false`, it holds no Service. The sidecar then also keeps the Services, the ports and the
+  endpoints of the last view of format 2, with the default policy and without routes, faults and admission. An endpoint of the view of format 1 that the
+  last view of format 2 does not hold is pending.
+- **Only views of format 1.** If the sidecar never held a view of format 2, it knows no identity. In `strict`, row 4 of
+  "The caller" applies. In `permissive`, the behaviour of §7.9 without this section applies.
+- **Saved view.** The sidecar reads a `state/mesh.json` of format 1 and of format 2. While it holds identities of
+  format 2 and pulls format 1, it keeps them in the file.
+
+#### Modes
+
+- **Values.** The chart value `mesh.tls.mode` sets `MIMIC_MESH_TLS`. The default is `permissive`. Until MTL-51 is
+  delivered, the default is `off`.
+
+  | Mode | A receiver accepts | A caller sends |
+  |---|---|---|
+  | `off` | plain and mesh connections | plain |
+  | `permissive` | plain and mesh connections | mesh connections to marked pods, plain to the others |
+  | `strict` | mesh connections only, except on the ports of `plainPorts` | as `permissive` |
+
+  In the two modes `permissive` and `strict`, a caller sends nothing to an unmarked pod of a strict Service.
+- **Values that are not delivered.** The render of the chart fails, and the controller exits 2, for these values:
+  - `permissive`, until each path of "The caller" uses mesh connections (MTL-24 to MTL-33);
+  - `strict`, until the receiver refuses plain connections (MTL-19) and `MimicConfig` can open single ports (MTL-43).
+
+  The two values need callers that encrypt and receivers that decrypt in each sidecar that reads them.
+- **One workload.** `MimicConfig.spec.mesh.tls` applies to a Deployment or StatefulSet target:
+  - `mode`, with the only value `strict`, makes the workload stricter than the chart value;
+  - `plainPorts`, 0 to 16 distinct pod ports, gives the ports that a strict receiver opens to plain connections.
+
+  No `MimicConfig` can make a workload less strict. If the chart value is `off`, it applies to each workload, and
+  the condition `TlsApplied` of the config is `False` with the reason `MeshTlsOff`.
+- **Start.** The webhook writes a start value in `MIMIC_MESH_TLS` of the sidecar:
+  - before `spec.mesh.tls` is delivered, the chart value;
+  - then the effective mode of the workload, from the `MimicConfig` cache;
+  - while the list of this cache is not complete, `strict`, or `off` if the chart value is `off`. Thus the start value
+    is never weaker than the effective mode.
+
+  Until it accepts a view of format 2 from the controller, the sidecar uses the strictest of the start value and the
+  value in `state/mesh.json`. If the file cannot be read, it uses the start value. After that, the last accepted view
+  gives the mode.
+- **Only an explicit `off` stops the encryption.** The sidecar never reads `off` from a stale view, a view of
+  format 1, `"mesh": false`, a status such as `404`, or no answer.
+- **Change of the mode.** Each sidecar applies a new mode to new connections. It closes no open connection:
+
+  | Change | Receiver | Caller |
+  |---|---|---|
+  | `off` to `permissive` | No change of what it accepts. | Sends mesh connections at once. |
+  | `off` to `strict` | Accepts plain connections for 120 s more. | Sends mesh connections at once. |
+  | `permissive` to `strict` | Refuses plain connections at once. | No change. |
+  | `strict` to `permissive` | Accepts plain connections at once. | No change. |
+  | `permissive` or `strict` to `off` | Accepts plain connections at once. | Sends mesh connections for 120 s more, then plain. |
+
+  If a new view changes the mode again, the wait of 120 s ends, and the table applies to the new change. The first view of
+  format 2 of a gateway pod is not a change: its mode applies at once.
+- **Order for `off` to `permissive`.** Do these steps in this order:
+  1. Restart each injected workload that has unmarked pods. Without this step, their traffic stays plain.
+  2. Wait until `GET /v1/mesh/tls` says `certificates: true`. Then each marked pod holds a certificate.
+  3. Set `mesh.tls.mode` to `permissive`.
+- **Order for `strict`.** Do not go from `off` to `strict` directly. Set `permissive`, and wait for `converged: true`.
+  Read `strictWouldRefuse` for each workload. Then set `strict`.
+- **Chart value `mesh.enabled: false`.** The sidecar API then serves no view and no certificate, and the webhook
+  writes no mark. **Warning.** Set `mesh.tls.mode` to `off` first, and wait for `converged` ("Status"). Otherwise,
+  the running sidecars continue to encrypt with old data, and their calls fail when their certificates expire.
+- **Return to an older version.** Do these steps in this order:
+  1. Remove `spec.mesh.tls` from each `MimicConfig`, and set `mesh.tls.mode` to `off`.
+  2. Wait until `GET /v1/mesh/tls` says `converged: true`.
+  3. Do `helm rollback`. The Secret of the authority stays.
+  4. Restart each injected workload. The older controller serves no certificate to a sidecar that restarts.
+
+#### The receiver
+
+- **Port.** A mesh connection uses the port of the app. There is no other port and no new redirect rule.
+- **Recognition.** A mesh connection starts with a ClientHello whose ALPN list holds `mimic-mesh/1`. The receiver
+  decrypts only these connections, in each mode. Every other TLS connection passes through, as in §4.1.
+- **TLS.** Only TLS 1.3, with no resumption, no early data and a required client certificate. The deadline of a
+  handshake is 5 s from the accept.
+- **Limit of handshakes.** A connection takes a slot only when the receiver holds its whole mesh ClientHello, and frees
+  it when the handshake ends. There are 256 slots, and at most 16 for one source address. Above a limit, the receiver
+  resets the connection. Thus a peer that sends a part of a ClientHello takes no slot.
+- **A ClientHello that is not whole.** The receiver does not know yet if the connection is a mesh connection. In `off`, in
+  `permissive` and on a port of `plainPorts`, the detection of §4.1 applies with its stall of 30 s, so a slow TLS client
+  of the app is not cut. In `strict`, on the other ports, the receiver resets the connection 5 s after the accept.
+- **Check of the caller.** The certificate must chain to one of the roots, be valid now, and have the extended key
+  usage `clientAuth`. It must have exactly one SAN entry, a URI that is a SPIFFE ID of the own trust domain. A DNS
+  name is never read. Each account of the mesh is accepted: authorization is out of scope.
+- **After the handshake.** The rules of §4.1 apply to the decrypted stream, from "Detection" on: recording, load
+  marker, admission, refusals and the strip of `x-mimic-*`. The answer `503` `connect-failed` of §4.1 goes through
+  the mesh connection. A FIN becomes `close_notify`, and a FIN without `close_notify` is a reset.
+- **`off`.** The receiver connects to the app at once, as in §4.1. It sends the bytes of the app with no wait.
+- **`permissive`.** The receiver connects to the app at once, as in §4.1. If the app sends bytes first,
+  the receiver holds them until the client sends its first byte, or until 100 ms after the accept. Then it sends them as
+  plain. The 100 ms start at the accept, so later bytes of the app do not wait. If the first bytes of the client are a
+  mesh ClientHello, the held bytes go into the mesh connection.
+- **Late ClientHello.** If a mesh ClientHello comes after the bytes of the app left as plain, the receiver resets the
+  connection, in `off` and in `permissive`. The caller then tries another pod.
+- **`strict`.** The receiver does not connect to the app before the handshake is complete and the identity is
+  checked. It closes a plain connection with a reset, and a silent connection after 5 s. On a port of `plainPorts`,
+  it does as in `permissive`.
+- **Kubelet probes.** They use the admin port 15100, which is not redirected, so no mode changes them (§4). In
+  `strict`, the receiver refuses the direct kubelet calls that `mimic.platform.io/plain-probes` lists.
+
+#### The caller
+
+Every path of the outbound side uses one common dial. The paths are:
+
+- HTTP/1 and `h2c` requests, and intercepted TLS;
+- TLS of the app that passes through, and other client-first TCP;
+- a silent client, and the ports of `MIMIC_MESH_OPAQUE_PORTS`;
+- a first `Upgrade` or `CONNECT`, an incomplete prefix, and a head that is not whole in 16 KiB;
+- passthrough and relayed connections in `mock`, and mirror copies;
+- pooled connections and reconnects.
+
+**Decision.** The first row that applies decides. A view here is a view of format 2, held or saved:
+
+| Row | Destination | Result |
+|---|---|---|
+| 1 | The effective mode is `off`. | The behaviour of §7.9 without this section. |
+| 2 | An address of the caller's own pod, called directly or selected by the dial. | Plain: "Own pod" below. |
+| 3 | The port of the pod is 15100. | Plain. The receiver does not capture this port. |
+| 4 | Any destination, when the mode is `strict` and the sidecar has no view. | "No view in `strict`" below. |
+| 5 | A Service port of the view that is incomplete. | "Incomplete port" below. |
+| 6 | A Service port of the view with at least one marked endpoint. | The dial selects a pod: "Service port" below. |
+| 7 | A Service port of the view with no endpoint. | Closed. HTTP gets `503` `no-endpoint`, as in §7.9. |
+| 8 | A Service port of a strict Service, with unmarked endpoints only. | Refused. |
+| 9 | A Service port of the view with unmarked endpoints only. | The behaviour of §7.9 without this section. |
+| 10 | An address with an entry in `identities`. | One mesh connection to this address and port. No balancing and no retry. |
+| 11 | An address with an entry in `pending`. | The dial waits for a new view in its deadline. Then the connection fails. |
+| 12 | An address and a port that are an unmarked endpoint of a strict Service of the view. For a Service of another namespace, only if no endpoint of the caller's namespace has this address. | Refused. |
+| 13 | Any other destination. | The behaviour of §4.1. |
+
+- **Service port.** The dial selects a pod as §7.9 "Load balancing" does, for each request or for each connection.
+  It sends a mesh connection to a marked pod. It sends plain to an unmarked pod, unless the Service is strict. The
+  dial never selects an unmarked pod of a strict Service.
+- **Own pod.** A pod can call a Service whose selected endpoint is the pod itself. The rules of `mimic-init` return the
+  connections of the sidecar, so this connection goes to the app and not to the receiver. Thus it is plain in each mode.
+  It uses the local interface only, and no byte leaves the pod.
+- **No view in `strict`.** The dial waits for a view for at most 10 s, then closes the connection. HTTP gets `503`
+  `connect-failed`. Calls on the loopback interface never go through the sidecar, so they work.
+- **Incomplete port.** The dial selects a marked pod if the view has one. Else it waits for a new view in its deadline,
+  then the connection fails. It never sends plain on this port, and never uses the ClusterIP. The rows 7 to 9 never
+  apply to this port.
+- **Stale view.** The rule "A stale view is not used for pod addresses" of §7.9 does not apply to the rows 5 to 8
+  and 10 to 12. For a direct address, the sidecar uses the last known entries and strict Services. The sidecar continues to select among the last known pods. The WARN `mesh view stale` stays.
+- **Fallback.** The try on the original destination (§7.9 "Retries") exists only when each endpoint of the port is
+  marked. This try is a mesh connection to the ClusterIP. The accepted accounts are those of the endpoints. If
+  only some endpoints are marked, there is no such try. If the ClusterIP leads back to the own pod, the try is a mesh
+  connection to its receiver, or it fails. It never becomes plain.
+- **Mesh connection.** The ClientHello has the ALPN `mimic-mesh/1` only, no SNI, and TLS 1.3 only. The checks of
+  the certificate are those of the receiver, with `serverAuth`. The account must also be equal to the expected
+  account. TLS that the app makes stays inside the mesh connection.
+- **Deadline.** The connect and the handshake have one deadline: `MIMIC_MESH_CONNECT_TIMEOUT` for a pod, 10 s for a
+  ClusterIP. A caller runs at most 8 handshakes at the same time to one address, below the limit of the receiver. The
+  others wait in their deadline.
+- **Failed handshake.** It is a `connect_failed` of §7.9 "Retries": no byte of the app was sent, the pod is avoided,
+  and the try counts for outlier detection. The sidecar can try another pod. It never sends plain to that pod.
+- **No valid certificate.** If the sidecar never held a certificate, the dial waits for one in its deadline. If there
+  is none, or if it expired, each mesh connection fails with no connect.
+- **Failure seen by the app.** An HTTP request gets `503` `x-mimic-error: connect-failed`. Any other connection
+  closes with a reset. No failure of this section makes a call plain.
+- **Pools.** The key of a pool also holds the expected account, or "plain". When the account of an address changes,
+  the sidecar uses no connection of the old pool.
+- **`mock`.** A mocked call still never leaves the pod. Recording sees the same exchange as without encryption.
+
+**The gateway** is a caller with the account `<namespace>/default`. It uses the gateway view of format 2 and the
+route of "Identity and certificates". Its listeners do not change. The controller adds no variable and no volume
+to its Deployment.
+
+**The load generator** is a caller with the account `<namespace>/default`. It gets its certificate on
+`POST /v1/load/<name>/<uid>/certificate`, with its load token and the checks of §7.8. The body and the answer are
+those of `/v1/mesh/certificate`. Unless the mode is `off`, the targets answer of §7.8 gives the account of each marked
+target. It leaves out each pending target, and each unmarked target of a strict workload. The generator sends plain only
+to a target that the answer lists without an account. The probe `/load` on the port 15100 stays plain. The Job does not change.
+
+#### Status
+
+- **Header.** Each pull of the mesh view and of the gateway view can carry one header, as `Mimic-Relayed` does on the
+  egress pull (§7.7). A sidecar or a gateway pod of this feature always sends it:
+
+  `Mimic-Mesh-Tls: mode=permissive;certificate=valid;roots=0123456789abcdef;plain=12`
+
+  - `mode` is the mode that the caller and the receiver both follow. During the 120 s of a change, it stays the old mode.
+  - `certificate` is `valid`, `expired` or `none`.
+  - `roots` has 0 to 4 values in order, separated by `,`: the first 16 hex characters of the SHA-256 of each root.
+  - `plain` counts the plain inbound connections of the last 10 min on the ports that `strict` closes. It is 0 for a
+    gateway pod.
+- **Check.** The controller accepts one value of at most 128 bytes with exactly these four fields. Otherwise, it ignores
+  the header, and writes one WARN `mesh status header refused` for each workload and process. The header never changes
+  the answer.
+- **Store.** When the controller admits the pull, it writes the value and the time in the hash `mimic:v1:{<ns>}:mesh-tls`.
+  The pod of the token gives the field. A report counts for 5 min, or for two times `MIMIC_MESH_WATCH_TIMEOUT` if that is
+  longer. Then the field expires. A failure of Valkey never changes the answer or the encryption.
+- **Workload of a pod.** The pod cache gives it. The first rule that applies decides:
+  1. The pod has the label `mimic.platform.io/gateway: <v>`, and the Deployment of §7.10 for `<v>` can generate its name:
+     the Gateway `<v>`.
+  2. The controlling owner is a StatefulSet of the group `apps`: that StatefulSet.
+  3. The controlling owner is a ReplicaSet `<deployment>-<pod-template-hash>`: that Deployment (§7.1).
+  4. Any other marked pod is an item of its own, with the kind `Pod`.
+- **Read API.** `GET /v1/mesh/tls` on the UI listener (§7.5) answers one JSON object. *Counted pods* are the marked pods
+  and the gateway pods in the pod cache.
+  - `converged` is `true` when each counted pod reports the effective mode of its workload.
+  - `certificates` is `true` when each counted pod reports `certificate=valid`.
+  - `roots` has one item for each trusted root and for each root that a pod reports. An item has `root`, `signing`, and
+    two objects, `held` and `missing`. Each object has the `count` of the counted pods that hold the root or do not hold
+    it, and at most 100 names `<namespace>/<pod>`.
+  - `workloads` is sorted by namespace, kind and name. Each item has these fields:
+    - `namespace`, `kind`, `name`, `mode` (the effective mode), `plainPorts` and `plainProbes`;
+    - `pods`: the number of `marked`, `unmarked`, `following` and `withoutCertificate` pods;
+    - `enforced`: `true` when the mode is `strict`, each pod is marked or is a gateway pod, and each pod follows;
+    - `strictWouldRefuse`: the sum of `plain` over the pods.
+
+  A counted pod with no report that counts does not follow, holds no root and has no certificate. When Valkey does not
+  answer, the route answers `503`.
+
+  One pod that cannot start keeps `converged` and `certificates` `false`. To find it, compare `marked`, `following` and
+  `withoutCertificate` of each workload. Then list the pods of that workload that are not Ready, and correct or delete them.
+- **Condition.** The controller writes the condition `TlsApplied` on each `MimicConfig` with `spec.mesh.tls`. The
+  first reason that applies wins: `MeshTlsOff`, `PodsNotMarked` ("strict is not enforced on each pod"),
+  `PodsNotFollowing`, or `Applied` with the status `True`.
+- **Metrics and log lines.** §9 "Mesh identity and mTLS" gives them.
+
+#### StatefulSets
+
+**Warning.** A StatefulSet often runs a database or a queue. An injection adds a proxy to its traffic, and its pods
+are not ready while they have no certificate. The app also sees each TCP client with the address of its own pod. Access
+rules that use the client address then change: a rule for the address of the pod itself accepts each client.
+
+- **Scope.** A pod of a StatefulSet can have a sidecar for the mesh only: its identity, its encryption, its view and
+  its `MimicConfig`. Its mode of §3 is always `none`. It has no discovery, no mock, no load test, no TLS interception,
+  no admission contract, and no key of a workload in the store.
+- **Opt-in.** The webhook injects a pod of a StatefulSet only when the pod has the label
+  `mimic.platform.io/inject: mesh`. This value is new. The user writes it in the pod template. No label of a namespace
+  is sufficient. This rule applies with `MIMIC_MESH=on` only, and not in the namespaces that §7.1 excludes.
+
+  | Pod label | Namespace label | Pod of a StatefulSet |
+  |---|---|---|
+  | `mesh` | any | injected |
+  | `disabled` | any | unchanged |
+  | `enabled` | any | skipped, with the reason `statefulset-needs-mesh-label` |
+  | absent | `enabled` | skipped, with the reason `statefulset-needs-mesh-label` |
+  | absent | `selected` or absent | unchanged |
+
+  With `MIMIC_MESH=off`, the value `mesh` counts as an absent label, and the reason stays `unsupported-owner`. For a pod
+  with another owner, the value `mesh` always counts as an absent label, as today. The webhook `/inject/pod` selects
+  the two values `enabled` and `mesh`.
+- **Without the label.** The pod stays outside the mesh. Its traffic is plain, and a `strict` receiver refuses its calls.
+- **How to add the label.** The page that gives these steps must give the warning above first:
+  1. Change the access rules that use the client address, and set the announced address of each replica.
+  2. Write the label in the pod template. If an operator owns the StatefulSet, write the label in the resource of the
+     operator, because the operator can remove a change of the StatefulSet.
+  3. When Kubernetes created the pods again, check that each pod has the label and the container `mimic-sidecar`.
+- **Upgrade.** An upgrade adds no sidecar to any StatefulSet, because no older template has the value `mesh`. An older
+  version of mimic counts this value as an absent label.
+- **Owner.** The pod has a controlling owner of the group `apps` and the kind `StatefulSet`. Its name is
+  `<owner>-<ordinal>`. An ordinal is `0`, or 1 to 10 digits that do not start with `0`. Any other name gives
+  `unsupported-owner`.
+- **Patch.** The pod gets `mimic-init`, `mimic-sidecar`, the rewritten probes, the marks and the label
+  `mimic.platform.io/statefulset: <name>`. It gets no label `mimic.platform.io/deployment`. It gets no
+  `mimic-trust-<n>` container, no `MIMIC_TLS_CA`, and no new mount or variable in an app container. The other skip
+  reasons of §7.1 apply.
+- **Sidecar.** `MIMIC_WORKLOAD_KIND=StatefulSet` tells the sidecar to pull only its view and its certificate. It
+  sends no report, no egress pull and no request for an intermediate. It ignores another mode of §3 in its state file.
+- **Route.** `GET /v1/statefulsets/<name>/mesh?format=2` gives the view, with the rules of the route of a Deployment.
+  Another format gets `400`. The namespace comes from the token. The pod name must be `<name>-<ordinal>`, else the
+  answer is `403`. This is the rule of §7.2 for Deployments: the name decides, and the namespace is the trust domain
+  (§11.1).
+- **`MimicConfig`.** `spec.targetRefs` accepts `apps/StatefulSet`. The fields for it are `destinations`,
+  `mesh.enabled` and `mesh.tls`. CEL refuses `admission` for it. The controller has no read access to StatefulSets.
+  The target exists when the pod cache holds a pod of it. Otherwise the config is `TargetNotFound`.
+- **Monitoring.** The scrape targets of §10.7 get one more target, `<release>-sidecar-statefulset`, with the job
+  `mimic-sidecar-statefulset`. It selects the pods that have the label `mimic.platform.io/statefulset`, and adds the
+  target label `statefulset`.
+- **Refusal of the other features.** If a `MimicWorkload` or a `MimicLoadTest` names a StatefulSet and no Deployment
+  has this name, the status says it. `ModeApplied` is `False` with the reason `StatefulSetNotSupported`. The load
+  test is `Failed` with the same reason, and no Job starts.
+
 ## 8. Mock
 
 F10. The sidecar answers the app's outbound HTTP from the egress snapshot it pulled (§7.7),
@@ -6555,6 +7117,66 @@ random numbers it hands to the draw.
   | `mimic_mock_latency_factor` | sidecar (F10) | gauge, "Latency factor held": the factor of §8 as a decimal (hundredths / 100, e.g. 1.5), set at start and at each change, in both modes (it applies only in mock) | — |
   | `mimic_load_planned_rate` | `mimic-load` (F11) | gauge, "Requests per second the schedule asks for now": in the open model, the pod's rate × elapsed / `rampUp` during `rampUp`, the pod's rate after it until `duration`, 0 before the pod's schedule starts and after `duration` (`load::schedule`, computed at each scrape from the elapsed monotonic time); the sum over a run's pods is the run's planned rate. Not exposed in the closed model (no rate is planned) | — |
 
+  **Mesh identity and mTLS** (§7.13). These series and lines come with the steps of §7.13. No label and no line
+  holds a key, a token, a certificate or a byte of the traffic.
+
+  | Metric | Type and meaning | Labels |
+  |---|---|---|
+  | `mimic_mesh_tls_connections_total` | counter (sidecar, gateway, `mimic-load`), connections by the result of the decision of §7.13: a call that row 1, 2, 3 or 13 decides is not counted | `direction` (`inbound`, `outbound`), `result` (`mtls`, `plain`, `refused`, `failed`) |
+  | `mimic_mesh_tls_failures_total` | counter (same), mesh connections that failed, by reason | `direction`, `reason` (`no_certificate`, `expired`, `untrusted`, `invalid_identity`, `identity_mismatch`, `timeout`, `late`, `limit`, `protocol`) |
+  | `mimic_mesh_tls_mode` | gauge (sidecar, gateway), 1 for the mode in force, 0 for the others | `mode` (`off`, `permissive`, `strict`) |
+  | `mimic_mesh_identities` | gauge (sidecar, gateway), addresses in the `identities` that the process holds | — |
+  | `mimic_mesh_certificate_expiry_timestamp_seconds` | gauge (sidecar, gateway, `mimic-load`), `notAfter` of the certificate held, 0 without one | — |
+  | `mimic_mesh_certificate_requests_total` | counter (same), certificate requests of the process | `result` (`ok`, `error`, `invalid`) |
+  | `mimic_mesh_trust_root` | gauge (same), 1 for each trusted root held, at most 4 | `root` (the first 16 hex characters of the SHA-256 of the root) |
+  | `mimic_mesh_ca_ready` | gauge (controller), 1 while the replica can sign | — |
+  | `mimic_mesh_ca_expiry_timestamp_seconds` | gauge (controller), `notAfter` of the signing root, 0 without one | — |
+  | `mimic_mesh_certificates_total` | counter (controller), answers of the certificate routes | `result` (`ok`, `invalid`, `unauthorized`, `forbidden`, `unavailable`, `rate_limited`) |
+  | `mimic_mesh_view_identities_truncated_total` | counter (controller), marked pods that a view left out for its bounds, one count for each build | — |
+
+  A connection counts one `result`, when the result is known. A TCP connect that fails before the handshake counts in
+  none of the two metrics. The rows are those of §7.13 "Decision":
+
+  | `result` | `inbound` | `outbound` |
+  |---|---|---|
+  | `mtls` | The handshake is complete, and each check passed. | The same. |
+  | `plain` | The receiver serves a plain connection, in each mode. | The caller sends plain to an unmarked pod or to the ClusterIP (rows 6 and 9). |
+  | `refused` | In `strict`, the receiver refuses a plain connection, or a connection with no byte for 5 s. | The caller opens no connection. The row is 7, 8 or 12, or the wait of the row 4, 5 or 11 ended. |
+  | `failed` | A mesh connection failed. It also counts one `reason`. | The same. |
+
+  Each `failed` has one `reason`. If a certificate has more than one fault, the `reason` is that of one of them:
+
+  | `reason` | Cause |
+  |---|---|
+  | `no_certificate` | This process holds no certificate. The caller then opens no connection. |
+  | `expired` | The certificate of this process expired, or the certificate of the peer expired or is not valid yet. |
+  | `untrusted` | The peer gives no certificate, or its certificate fails a check that no other row names. Examples are another root, a CA as the leaf, and no `serverAuth` or `clientAuth`. |
+  | `invalid_identity` | The SAN of the peer is not exactly one SPIFFE ID of the own trust domain. |
+  | `identity_mismatch` | Caller only: the account of the peer is not an expected account. |
+  | `timeout` | The deadline ended before the handshake was complete. A ClientHello that is not whole is one of these cases. |
+  | `late` | Receiver only: the mesh ClientHello came after the bytes of the app left as plain. |
+  | `limit` | Receiver only: the connection is above a limit of handshakes. |
+  | `protocol` | Each other failure. Examples are TLS 1.2, bytes that are not TLS, and a peer that ends the handshake with an alert or a reset. |
+
+  Log lines of the controller:
+
+  - INFO `mesh authority created` and `mesh authority loaded` (`root`);
+  - ERROR `mesh authority not ready` (`reason`: `missing`, `unknown_root`, `invalid` or `unread`), once for each streak;
+  - WARN `mesh status header refused` (`namespace`, `workload`), once for each workload and process;
+  - the `sidecar_api` line of §7.2 for each new route, with `pod` and, for a certificate, `account`.
+
+  Log lines of the sidecar and of the gateway:
+
+  - INFO `mesh certificate loaded` (`identity`, `not_after`, `root`);
+  - WARN `mesh certificate request failed` (`error`), once for each streak, and ERROR `mesh certificate expired`;
+  - INFO `mesh tls mode changed` (`mode`, `previous`, `source`: `env`, `state` or `view`);
+  - WARN `mesh view format 2 refused, using format 1`;
+  - WARN `mesh handshake failed` (`direction`, `peer`, `reason`, `expected`, `suppressed`), at most one line per second
+    for each reason;
+  - WARN `mesh plain connection refused` (`peer`, `dst`, `suppressed`), at most one line per second.
+
+  Access lines (§4.1) get two fields on a mesh connection: `mesh_tls: true`, and `peer`, the account of the other end.
+
   The `process_*` names and help texts are those of the Prometheus client libraries, without the
   `mimic_` prefix and without labels. They are read from `/proc/self/stat`, `/proc/self/limits`,
   `/proc/self/fd` and the `btime` of `/proc/stat` at each scrape, never from `environ`,
@@ -6899,6 +7521,9 @@ The restarts come from `process_start_time_seconds`, so no kube-state-metrics se
 | `MIMIC_MESH_VIEW_CACHE_BYTES` | `64Mi` | (M1) Bytes of built views cached per replica (the views and their gzip copies, built when a sidecar asks for gzip), least recently used evicted first (§7.2; same syntax, at least `MIMIC_MESH_MAX_VIEW_BYTES`, at most 4Gi). |
 | `MIMIC_MESH_STALE_AFTER` | `60s` | (M1) After this long without a `200` or `304` a sidecar's view is stale (§7.9), 1s–1h. The controller does not use it: it passes it to the sidecars it injects (§7.1). |
 | `MIMIC_MESH_STARTUP_WAIT` | `2s` | (M1) How long a sidecar without a view waits for its first one before it is ready (§7.9), 0s–1m. Passed to the sidecars like the previous one. |
+| `MIMIC_MESH_TLS` | `permissive` | (From §7.13) `off`, `permissive` or `strict`; another value exits 2. The mode of the cluster (§7.13 "Modes"). The chart sets it from `mesh.tls.mode`, and sets `off` with `mesh.enabled: false`. The default is `off` until MTL-51 is delivered. A value of §7.13 "Values that are not delivered" exits 2. |
+| `MIMIC_MESH_TRUST_DOMAIN` | `cluster.local` | (From §7.13) Trust domain of the identities: 1 to 253 characters of `a-z`, `0-9`, `.`, `-`, `_`; another value exits 2. The chart sets it from `mesh.tls.trustDomain`. A change needs a restart of each injected workload: old and new identities refuse each other. |
+| `MIMIC_MESH_CA_SECRET` | required with `MIMIC_MESH=on` | (From §7.13) Secret of the controller's namespace that holds the mesh authority. Its record is an annotation on the Secret of `MIMIC_TLS_CA_SECRET` (§7.13 "The mesh authority"). |
 | `MIMIC_SIDECAR_API_MAX_WATCHES` | `10000` | (M1) Held mesh requests at once per replica (§7.2), 1–1000000; over it `503` with `Retry-After: 1`. |
 | `MIMIC_SIDECAR_API_MAX_WATCHES_PER_POD` | `2` | (M1) Held mesh requests at once per pod (§7.2), 1–100; over it `503` `watch_limit` at once. |
 | `MIMIC_SIDECAR_API_WATCH_NAMESPACE_PERCENT` | `25` | (M1) Share of `MIMIC_SIDECAR_API_MAX_WATCHES` one namespace may hold at once (§7.2), 1–100 %, at least the per-pod cap. |
@@ -6973,6 +7598,8 @@ Set by the webhook; the defaults are the values it sets.
 | `MIMIC_MESH_OPAQUE_PORTS` | `25,587,3306,4444,5432,6379,9300,11211,22,21` | (M1) Ports whose in-scope connections keep the byte relay with no detection wait (§7.9), comma-separated, at most 256 numbers from 1 to 65535, or `none` (an empty value is unset, as for every variable). Not set by the webhook. |
 | `MIMIC_MESH_RETRY_BUFFER` | `64Ki` | (M2) Request body bytes held per request so that it can be retried (§7.9 "Retries"); `<n>`, `<n>Ki`, `<n>Mi`, 0–1Mi (0: a request with a body is retried only after a connect failure). Not set by the webhook. |
 | `MIMIC_MESH_RETRY_BUFFER_TOTAL` | `8Mi` | (M2) Request body bytes held for replay by all requests together (§7.9 "Retries"); same syntax, 1Mi–64Mi. Sized for the 128 Mi sidecar limit: raising it needs a larger `MIMIC_INJECT_SIDECAR_RESOURCES` memory limit. Not set by the webhook. |
+| `MIMIC_MESH_TLS` | `off` | (From §7.13) The start value of the mode: `off`, `permissive` or `strict` (§7.13 "Start"); another value exits 2. The webhook always sets it, to the start value of §7.13 "Start". The sidecar's own default when it is unset stays `off`. The gateway role ignores this variable: its start value is `strict` (§7.13 "Readiness"). |
+| `MIMIC_WORKLOAD_KIND` | `Deployment` | (From §7.13) `Deployment` or `StatefulSet`; another value exits 2. The webhook sets it for a StatefulSet only. `MIMIC_WORKLOAD` is then the name of the StatefulSet. |
 | `MIMIC_METRICS_MAX_ENDPOINTS` | `256` | (M1) Endpoints with a label of their own in the per-pod mesh metrics (§7.9), 1–10000; the next ones are `other`. Not set by the webhook. |
 | `MIMIC_LOAD_ENABLED` | absent | (F11) `1`: the sidecar honours the load marker of inbound requests and answers `GET /load` (§4.1, §7.8). The webhook sets it when `MIMIC_LOAD_MAX_RUNS` is above 0 (chart `loadTest.enabled`); absent otherwise. A pod injected before load testing was enabled keeps its env: it is no target (its `/load` answers 404) until a rollout restarts it. |
 | `MIMIC_ROLE` | `sidecar` | (M6) `sidecar` or `gateway`, and from #586 `external` (anything else exits 2). `external`: the role of a virtual machine (§7.11), with its own required variables. `gateway`: the gateway role of §7.10, set by the gateway Deployment and never by the webhook; the variables of this table but `MIMIC_MAX_CONNECTIONS` and the `MIMIC_GATEWAY_*` ones are then ignored and none of them is required (the common variables of §10.1 apply). From #457 the gateway role also reads `MIMIC_CONTROLLER_URL`, `MIMIC_CONTROLLER_CA` and `MIMIC_TLS_TOKEN_FILE`, and the tuning variables `MIMIC_MESH_STALE_AFTER`, `MIMIC_MESH_CONNECT_TIMEOUT`, `MIMIC_MESH_POOL_IDLE_TIMEOUT`, `MIMIC_MESH_RETRY_BUFFER`, `MIMIC_MESH_RETRY_BUFFER_TOTAL` and `MIMIC_METRICS_MAX_ENDPOINTS`, with the same defaults and ranges. The controller sets only `MIMIC_CONTROLLER_URL` and `MIMIC_CONTROLLER_CA`. `MIMIC_CONTROLLER_URL` without `MIMIC_CONTROLLER_CA` or without `MIMIC_GATEWAY_NAME` exits 2. |
@@ -7039,7 +7666,7 @@ so the default render is the one of §12.13 (MON-01).
 | `valkey.metrics.image` | `docker.io/oliver006/redis_exporter:v1.99.0@sha256:2c0c…` | Pinned by digest in `images/Dockerfile` (stage `redis-exporter`, checked by `scripts/check-pins.sh`). Released 2026-11-24, outside the 14-day cooldown. |
 | `valkey.metrics.resources` | requests 10m CPU and 16Mi memory, limit 32Mi memory | Resources of the exporter container. |
 | `valkey.metrics.existingSecret` | `""` | Secret holding the exporter's password under the key `password`, for GitOps users (#399). Set: the chart renders no `<release>-valkey-exporter` Secret, and the exporter and the init container `valkey-acl` read this one. Empty: the chart's own Secret, kept by `lookup` (below). |
-| `metrics.podMonitor.enabled` | `false` | Prometheus Operator PodMonitors, the admin port by its name `mimic-admin` (15100): `<release>-sidecar` (job `mimic-sidecar`) of the injected pods, selected by `mimic.platform.io/deployment` Exists, with the target labels `namespace`, `pod` and `deployment`; `<release>-load` (job `mimic-load`) of the generator pods, selected by `mimic.platform.io/load-test` Exists, with the target label `load_test`; and, when `valkey.metrics.enabled`, `<release>-valkey` (job `mimic-valkey`, port `metrics`, 9121) of the Valkey pods in the release namespace. Needs the `monitoring.coreos.com` CRDs at install; the bundled Prometheus of #379 does not read it. No NetworkPolicy is added for the sidecar port (§11.1). |
+| `metrics.podMonitor.enabled` | `false` | Prometheus Operator PodMonitors, the admin port by its name `mimic-admin` (15100): `<release>-sidecar` (job `mimic-sidecar`) of the injected pods, selected by `mimic.platform.io/deployment` Exists, with the target labels `namespace`, `pod` and `deployment`; (From §7.13) `<release>-sidecar-statefulset` (job `mimic-sidecar-statefulset`), selected by `mimic.platform.io/statefulset` Exists, with the target labels `namespace`, `pod` and `statefulset`; `<release>-load` (job `mimic-load`) of the generator pods, selected by `mimic.platform.io/load-test` Exists, with the target label `load_test`; and, when `valkey.metrics.enabled`, `<release>-valkey` (job `mimic-valkey`, port `metrics`, 9121) of the Valkey pods in the release namespace. Needs the `monitoring.coreos.com` CRDs at install; the bundled Prometheus of #379 does not read it. No NetworkPolicy is added for the sidecar port (§11.1). |
 | `metrics.podMonitor.interval` | `30s` | Scrape interval of the PodMonitors. |
 | `metrics.podMonitor.namespaceSelector` | `{any: true}` | Namespaces the PodMonitors select pods in: `any: true`, or `matchNames` / `matchLabels`. The default is every namespace, since a pod can be injected through a `MimicWorkload` alone. The Prometheus that reads the PodMonitors needs `list` and `watch` on `pods` in each namespace with injected pods (a ClusterRole, or a Role per namespace): without it, that namespace has no target, and Prometheus logs forbidden errors (#399). Set `matchNames` to narrow the default. |
 | `loadTest.metricsFrom` | `[]` | NetworkPolicy peers that may scrape a generator on 15100. Empty while `metrics.podMonitor.enabled` or `monitoring.prometheus.enabled` (#379) is true: the namespace peer `networkPolicy.metricsNamespaceSelector` (the release namespace when that is empty). A set value wins. |
@@ -7127,6 +7754,7 @@ pods in phase `Succeeded` or `Failed`, as the Operator does:
 |---|---|---|---|---|
 | `<release>-controller` (the Service name, the Operator's job name for the ServiceMonitor) | `app.kubernetes.io/instance=<release>`, `app.kubernetes.io/name=mimic-controller` | the release namespace | `admin` (8081) | `namespace`, `pod` |
 | `mimic-sidecar` | `mimic.platform.io/deployment` Exists | `monitoring.prometheus.namespaces`, or all | `mimic-admin` (15100) | `namespace`, `pod`, `deployment` |
+| `mimic-sidecar-statefulset` (From §7.13, STS-05) | `mimic.platform.io/statefulset` Exists | as `mimic-sidecar` | `mimic-admin` | `namespace`, `pod`, `statefulset` |
 | `mimic-load` | `mimic.platform.io/load-test` Exists | as `mimic-sidecar` | `mimic-admin` | `namespace`, `pod`, `load_test` |
 | `mimic-valkey`, only with `valkey.metrics.enabled` | the Valkey pods of the release | the release namespace | `metrics` (9121) | `namespace`, `pod` |
 
@@ -7300,6 +7928,16 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   `tls.crt` and `tls.key` only. The files have the mode 0440 for the group 65532 (§7.10 "The
   Deployment from #458"). The kubelet reads these Secrets. The controller writes only their
   names. #458 adds no RBAC rule.
+- (From §7.13) Mesh security RBAC, only with `mesh.enabled`:
+  - `list` and `watch` on `pods`, cluster-wide. The controller asks for metadata only, and keeps the fields of §7.13
+    "Join". RBAC cannot limit the read to metadata (§11.1). It has no `get` and no write on pods.
+  - `get` and `update` on the Secret `<release>-mesh-ca`, by name, in its namespace. It has no `create` and no `delete` on
+    it. The record uses the existing rule for the Secret `<release>-tls-ca`.
+
+  The `ValidatingAdmissionPolicy` `<release>-mesh-marks` (§7.13 "Marks") has `failurePolicy: Fail` and the action
+  `Deny`. It applies to each user, not to the controller only, and not in the namespaces that the webhook excludes. The sentence "No access to pods or other Secrets" below
+  then has these two exceptions. The private key of the authority exists only in its Secret and in the memory of the
+  controller. A leaf key exists only in the memory of its process.
 - Every pod mimic owns runs with `runAsNonRoot`, `readOnlyRootFilesystem`, all capabilities
   dropped, `seccompProfile: RuntimeDefault`, no service account token unless needed (the
   controller needs one from F1). The only exception is `mimic-init`: UID 0 (iptables needs
@@ -8690,6 +9328,75 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
 - (#585) **The local seed and the key of the server CA are files on a volume of the runtime.**
   mimic does not encrypt them. A copy of the volume `mimic-state` copies them. If the developer
   deletes that volume, the roots change: delete each volume `<svc>-mimic-trust` too.
+- (§7.13) **The items below that start with §7.13 apply when its steps are delivered.** Until then, traffic between
+  pods is plain, and mimic has no mTLS.
+- (§7.13) **The pod permission of the controller reads whole pods.** The controller asks for metadata only, but RBAC
+  cannot enforce it. A stolen token of the controller can `list` each pod definition of the cluster, with its literal
+  `env` values. `mesh.enabled: false` removes the permission.
+- (§7.13) **The namespace decides its identities.** A user who can create pods in a namespace can use each service
+  account of that namespace, so that user gets its identity. A user who can create tokens for a service account, bound
+  to a pod, gets it too.
+- (§7.13) **Pods with the `default` service account share one identity.** An access rule cannot separate them. The
+  gateway and the load generator have the account `default` of their namespace.
+- (§7.13) **The identity proves the pod, not its right to serve the Service.** A user who can write Services or
+  EndpointSlices of a namespace can send the calls of its Services to another marked pod of this namespace. The expected
+  account is then the account of that pod. This user can also make calls fail, with a wrong address or with a
+  `targetRef` to a pod that does not exist. The effect in another namespace needs a consented Service. It is limited to
+  the calls to this Service, and to direct calls to the addresses and ports of its endpoints. It never applies to an
+  address that an EndpointSlice of the caller's namespace holds.
+- (§7.13) **A direct call to a marked pod that no EndpointSlice names is plain.** The view gives an address only when an
+  EndpointSlice holds it. A strict receiver refuses this call. A Service that selects the pod corrects it.
+- (§7.13) **Permissive mode accepts and sends plain traffic.** A call is plain when the pod has no sidecar, and when the
+  caller has no view of format 2 yet. The same is true for a call outside the view, for example to another namespace that
+  did not consent. An attacker on the network can read them.
+- (§7.13) **An unmarked address can belong to another pod.** With a stale view, the caller still sends plain traffic to
+  the last known unmarked pods of a Service. Kubernetes can give such an address to another pod. If the Service had
+  unmarked pods only, the call goes to the ClusterIP, which can select a new marked pod.
+- (§7.13) **A strict mode of the chart does not see a Service without a marked pod.** If each pod of a workload starts
+  without a sidecar, callers see its Service as outside the mesh and send plain traffic. A `MimicConfig` with
+  `mode: strict` prevents it for one workload.
+- (§7.13) **The app can bypass the encryption.** An app with UID 1337 or with `NET_ADMIN` bypasses the sidecar, as
+  today. The traffic between the sidecar and its app is plain in the pod.
+- (§7.13) **A very large scope has pods outside the view.** The view is bounded (§7.9). Calls to a Service that does not
+  fit are plain, and a strict receiver refuses them. `mimic_mesh_view_identities_truncated_total` shows it.
+- (§7.13) **There is no revocation.** A stolen leaf key is valid for at most 24 h. A compromised sidecar can renew until
+  its pod is deleted, and for at most 60 s more because of the `TokenReview` cache.
+- (§7.13) **An outage of the controller of more than 16 h stops the calls between marked pods.** The certificates
+  expire, and calls do not become plain. A new or restarted pod is not ready during each outage. With a StatefulSet and
+  the ordered start, the next pods then do not start.
+- (§7.13) **A new webhook CA stops the renewals.** The sidecars hold the webhook CA in a fixed variable
+  (`MIMIC_CONTROLLER_CA`). If the webhook Secret is lost, restart each injected workload in less than 16 h.
+- (§7.13) **Strict mode refuses the direct calls of the kubelet and of the clients outside the mesh.** The direct calls of
+  the kubelet are an unresolved `tcpSocket` probe and the `httpGet` or `tcpSocket` hooks of `lifecycle`. The clients
+  outside the mesh are, for example, a node port, a load balancer, a virtual machine and a scraper without a sidecar.
+- (§7.13) **A restart after a return to an older version can keep a pod unready.** Its start value is an encrypting
+  mode, and the older controller serves no certificate. Restart the workload, so that the older webhook injects it.
+- (§7.13) **A port where the app speaks first waits.** In `permissive`, a plain silent client gets the first bytes of the
+  app up to 100 ms later, on each new connection. If the caller is in `permissive`
+  and the receiver is still in `off`, a mesh connection to such a port fails. The bytes of the app leave first.
+- (§7.13) **A Service that lost each endpoint stays closed during an outage of the controller.** With a stale view, the
+  sidecar does not see its new pods. Before §7.13, the call went to the ClusterIP. In `off`, it still does.
+- (§7.13) **A failover of a database is not followed during an outage of the controller.** With a stale view, the sidecar
+  continues to call the last known marked pods of a Service. If an operator moves the Service to a new primary, the calls
+  go to the old one while it accepts connections. In `off`, the call goes to the ClusterIP.
+- (§7.13) **The app does not see the address of its client.** The sidecar opens the connection to the app, so the peer
+  address is that of the own pod, for a Deployment and for a StatefulSet. Do not use the client address for access rules
+  in an injected pod. Examples are `samehost` or an address range in `pg_hba.conf`, the host part of a MySQL account, and
+  a Redis replica without `replica-announce-ip`.
+- (§7.13) **A StatefulSet without the label `mesh` is outside the mesh.** Its traffic is plain, and a `strict` receiver
+  refuses its calls. The reason `statefulset-needs-mesh-label` on its pods shows it, if a label `enabled` applies to them.
+- (§7.13) **Many source addresses can fill the slots for handshakes.** Sixteen addresses can hold the 256 slots of a
+  receiver for at most 5 s for each connection. New mesh connections then get a reset, and the callers try another pod.
+  Callers behind one translated source address share 16 slots.
+- (§7.13) **A pod name can fit two workloads.** The name `pay-24-55555` fits the StatefulSet `pay-24` and the Deployment
+  `pay`. The sidecar API then permits this pod to use the routes of the two. They are in one namespace, which is the
+  trust domain, as for two Deployments (§7.2). The mesh identity does not use the name.
+- (§7.13) **The loss of the two Secrets at the same time looks like a first install.** The controller then creates a new
+  authority. The calls between old and new sidecars fail until each workload restarts. Keep a backup of the Secrets.
+- (§7.13) **`helm uninstall` leaves the key of the mesh authority in the cluster.** Thus an accidental uninstall does not
+  break the mesh. Delete the Secret `<release>-mesh-ca` by hand when no workload uses it.
+- (§7.13) **TLS of the app is encrypted two times** between two marked pods. The receiver must know the identity of the
+  caller, so the caller puts this TLS in a mesh connection.
 
 ### 11.2 Failure modes (#614)
 
@@ -8728,6 +9435,9 @@ label `enabled`. Commands and names assume the release `mimic` in the namespace 
 | F-13 | The external sidecar on a virtual machine stops, or cannot reach the VM listener (#586). Or the host redirection fails: `nft` is absent, or `mimic.env` is not valid. A cause is a new webhook CA (INJ-10) that the VM does not hold. | systemd: the process exits. Or the sidecar: its pulls and pushes fail. | If `mimic-redirect.service` fails, the app does not start (fail-closed, §7.11). If the sidecar stops, the rules of the VM stay. systemd holds the ports, so each new redirected connection waits, inbound and outbound, until the sidecar runs or the client stops at its timeout (fail-closed, §7.11). If the VM listener cannot be reached, the sidecar keeps its mode and snapshot, as in F-03. After about 30 min, its short intermediate expires, and it intercepts no TLS (§7.11). If the sidecar restarts during the outage, it intercepts no TLS until the controller answers. | systemd restarts the sidecar (`Restart=always`). The sidecar resumes the mode that it saved. For a crash loop, do the steps of §7.11 "To run the app without mimic". If the log says that the admin address is in use, stop the process that holds the port (§11.1). For a failed redirection, correct the cause in the journal, then start the app again. For a listener that cannot be reached, check `vm.sourceRanges`, the Service `<release>-vm-api` and the VM credential. For a new webhook CA, copy the `caBundle` of the `MutatingWebhookConfiguration` to `MIMIC_CONTROLLER_CA` on each VM. | `systemctl status mimic-sidecar.socket mimic-redirect mimic-sidecar` and the journal. Sidecar WARN `report push failed` and `egress pull failed`. `mimic_vm_api_requests_total`. | `VM.md` "Operate" and "Troubleshooting"; for a new webhook CA, "4. Copy the CA of the controller" | VM-12, VM-13, VM-14, VM-19, VM-20 | — |
 | F-14 | The sidecar container of an intercepted compose service stops or restarts (#585). | The runtime: the process exits, or the health check `mimic-sidecar --ready` fails. | The rules stay in the network namespace of the holder. Each new redirected connection of the service is refused, inbound and outbound (fail-closed). The service does not restart. | The restart policy `unless-stopped` restarts the sidecar in the same namespace. The sidecar resumes the mode that it saved. Until it gets a new intermediate from the controller, it intercepts no TLS: in `mock`, TLS traffic is `closed` (§3.1 row 10); in `none` and `discovery`, it is `live` and not recorded. A `docker kill` or `docker stop` is a manual stop: the runtime does not restart the sidecar, and `docker compose up -d` starts it again. To make the service live, start the project without the override file. | `docker compose ps` shows the sidecar `unhealthy`, `restarting` or `exited`. The logs of the sidecar: WARN `intermediate request failed` while it has no intermediate. | none: the wiki page for Docker Compose comes with the last step of #585. | DCP-17 | — |
 | F-15 | The holder of an intercepted compose service restarts: a crash, a `docker restart`, or a restart of the daemon (#585). | The runtime: the start time of the holder is later than the start time of the sidecar. | The holder makes a new namespace and installs the rules in it. The sidecar and the service stay in the old namespace, which has only the loopback interface. The calls of the service fail, and none leaves the namespace. The published ports and the alias go to the new namespace, where no sidecar listens: the inbound calls are refused (fail-closed). A sidecar or a service that restarts joins the new namespace. After a restart of the daemon, the sidecar or the service can stay stopped, and §11.1 "After a restart by the runtime, a container can join a holder before its rules exist" applies. | None is automatic. `docker compose restart` of the project puts each container in one namespace again. | The start times in `docker compose ps`. The sidecar stays `healthy`, but its logs show that it cannot reach the controller. | none: the wiki page for Docker Compose comes with the last step of #585. | DCP-17; §11.1 "After a restart by the runtime, a container can join a holder before its rules exist" | — |
+| F-16 | (From §7.13) The Secret of the mesh authority is emptied, lost or not valid. | The controller: the check of each 60 s. | Running sidecars keep their certificates, and encrypted calls continue for at least 16 h. A new or restarted pod is not ready. Thus a rollout of a gateway does not end, and `Programmed` can stay `False` with `rollout in progress` (#865). Later, calls between marked pods fail with `503`. No call becomes plain. The controller makes no second authority. | Restore the Secret from a backup. Without a backup, empty the Secret and remove the record, then restart each injected workload (§7.13 "The mesh authority"). With `unread`, correct the access to the two Secrets. | ERROR `mesh authority not ready` with `reason`. `mimic_mesh_ca_ready` is 0. Sidecar WARN `mesh certificate request failed`. | none: the user page comes with MTL-51. | MTL-06, MTL-09, MTL-11 | — |
+| F-17 | (From §7.13) The controller is unavailable (F-03) while the mode is `permissive` or `strict`. | The sidecars: the pulls and the certificate requests fail. | Calls to marked pods stay encrypted, with the last known identities. An injected pod that restarts its sidecar is not ready. A new gateway pod is not ready, so a rollout of a gateway does not end. `Programmed` can stay `False` with `rollout in progress` (#865). New pods have no sidecar (F-03): a strict receiver refuses them. In `strict`, a sidecar that restarts with no saved view closes each outbound connection after 10 s. A Service that had no endpoint stays closed. After 16 h or more, the certificates expire, and calls between marked pods get `503`. | Restore the controller. The sidecars renew with no restart. Restart the pods without a sidecar (F-03). | WARN `mesh certificate request failed`, then ERROR `mesh certificate expired`. `mimic_mesh_certificate_expiry_timestamp_seconds`. `mimic_mesh_view_age_seconds` increases. | none: the user page comes with MTL-51. | MTL-09, MTL-12, MTL-25, MTL-28, MTL-34 | — |
+| F-18 | (From §7.13) The webhook CA changes: its Secret is emptied or lost (INJ-10). | The sidecars: the certificate of the sidecar API does not verify. | The view, the reports and the renewals of the running sidecars stop. The traffic then does as in F-17. | Restart each injected workload in less than 16 h. | The same as F-17, on each running sidecar, while the controller is Ready. | none: the user page comes with MTL-51. | MTL-09, MTL-28; §11.1 "A new webhook CA stops the renewals" | — |
 <!-- fmm-table:end -->
 
 The failure modes of the mesh view (stale view, ejection, circuit breaker) are in §7.9 and in
@@ -8773,6 +9483,7 @@ names contain the criterion ID (`fnd_02_…`).
 | AEX, AIM, DEV | Multi-environment: export a pinned mock asset as a file, import it in another environment, and use it there (#709) | (added 2026-12-09) |
 | VM | External workloads on a virtual machine: the external sidecar, the host redirection, the VM listener and the release archive (#586, design `docs/design/vm-integration.md`) | (added 2026-12-17) |
 | DCP | Local mode with Docker Compose: the controller with no Kubernetes, the workloads file, the local listener, the `netns` redirection and the compose layout (#585, design `docs/design/docker-compose.md`) | (added 2026-12-22) |
+| MTL, STS | Mesh identity and mTLS: the certificate authority, the certificates, the encryption between pods, the modes and the status; StatefulSets in the mesh (§7.13, design `docs/design/mesh-security.md`) | (added 2026-12-24) |
 
 ### 12.1 F0 — Foundations
 
@@ -8796,9 +9507,9 @@ Levels: **U** unit in `mimic-core`, **I** integration in `crates/*/tests`, **E**
 
 | ID | Criterion |
 |---|---|
-| INJ-01 | **U.** The selection decision follows the table of §7.1 for every combination of namespace label (`enabled`, `selected`, absent), pod label (`enabled`, `disabled`, absent) and presence of a `MimicWorkload` whose `spec.deployment` is the pod's deployment; the excluded namespaces are never injected. The deployment name is derived from the controlling ReplicaSet owner and the `pod-template-hash` label; any other owner gives `unsupported-owner`. |
-| INJ-02 | **U.** A pod with `hostNetwork: true`, a container port 15001, 15006 or 15100, or `runAsUser: 1337` (pod or app container) is skipped with the matching reason; the patch only adds `mimic.platform.io/skipped: <reason>`. A pod that already has a `mimic-sidecar` init container gets an empty patch. |
-| INJ-03 | **U.** The injection patch is a JSON Patch, byte-identical for the same input, that puts `mimic-init` then `mimic-sidecar` before the pod's own init containers (also when it has none), rewrites the app containers' `httpGet`, `tcpSocket` and `grpc` probes as in §4 and changes nothing else in them, and adds `mimic.platform.io/injected: <version>`. `mimic-init`: UID 0, `allowPrivilegeEscalation: false`, drop `ALL`, add only `NET_ADMIN`/`NET_RAW`, read-only root, `RuntimeDefault`. `mimic-sidecar`: `restartPolicy: Always`, UID/GID 1337, `runAsNonRoot`, no capability, read-only root, `RuntimeDefault`, startup probe `/readyz` and liveness probe `/healthz` on 15100, the configured resources and the §10.3 variables. Neither has a volume mount (amended by TLS-11). From F11 the patch also adds the pod label of LDT-20 (`mimic.platform.io/deployment: <deployment>`, created when `metadata.labels` is absent, replacing a value the pod set), unless the deployment name is longer than 63 characters: that is not a valid label value, so such pods get no label and are no load test target (§7.8); a `mimic.platform.io/deployment` label the pod already carries is removed by a `remove` operation (only when present, since `remove` of an absent path fails the patch). |
+| INJ-01 | **U.** The selection decision follows the table of §7.1 for every combination of namespace label (`enabled`, `selected`, absent), pod label (`enabled`, `disabled`, absent) and presence of a `MimicWorkload` whose `spec.deployment` is the pod's deployment; the excluded namespaces are never injected. The deployment name is derived from the controlling ReplicaSet owner and the `pod-template-hash` label; any other owner gives `unsupported-owner`. (From §7.13, STS-01) A pod of a StatefulSet follows the table of §7.13 "Opt-in". |
+| INJ-02 | **U.** A pod with `hostNetwork: true`, a container port 15001, 15006 or 15100, or `runAsUser: 1337` (pod or app container) is skipped with the matching reason; the patch only adds `mimic.platform.io/skipped: <reason>`. A pod that already has a `mimic-sidecar` init container gets an empty patch. (From §7.13, MTL-35) If the service account of an injected pod changed, the patch corrects its annotation. |
+| INJ-03 | **U.** The injection patch is a JSON Patch, byte-identical for the same input, that puts `mimic-init` then `mimic-sidecar` before the pod's own init containers (also when it has none), rewrites the app containers' `httpGet`, `tcpSocket` and `grpc` probes as in §4 and changes nothing else in them, and adds `mimic.platform.io/injected: <version>`. `mimic-init`: UID 0, `allowPrivilegeEscalation: false`, drop `ALL`, add only `NET_ADMIN`/`NET_RAW`, read-only root, `RuntimeDefault`. `mimic-sidecar`: `restartPolicy: Always`, UID/GID 1337, `runAsNonRoot`, no capability, read-only root, `RuntimeDefault`, startup probe `/readyz` and liveness probe `/healthz` on 15100, the configured resources and the §10.3 variables. Neither has a volume mount (amended by TLS-11). From F11 the patch also adds the pod label of LDT-20 (`mimic.platform.io/deployment: <deployment>`, created when `metadata.labels` is absent, replacing a value the pod set), unless the deployment name is longer than 63 characters: that is not a valid label value, so such pods get no label and are no load test target (§7.8); a `mimic.platform.io/deployment` label the pod already carries is removed by a `remove` operation (only when present, since `remove` of an absent path fails the patch). (From §7.13, MTL-35) `mimic-sidecar` also gets the readiness probe `/readyz/mesh` and `MIMIC_MESH_TLS`, and the pod gets its marks. |
 | INJ-04 | **U.** `MIMIC_EXCLUDE_INBOUND_PORTS` given to `mimic-init` holds only 15100: probe ports are not excluded. `MIMIC_APP_PROBES` holds every original `httpGet`, `tcpSocket` and `grpc` probe under its `<container>/<kind>` key, with the named port resolved and the probe's `timeoutSeconds` (`tcpSocket`: `{"tcpSocket":{"port","host"?},…}`, `grpc`: `{"grpc":{"port","service"?},…}`, `httpGet`: the `HTTPGetAction` fields); a probe whose named port does not resolve is left unchanged and absent from `MIMIC_APP_PROBES` (it fails as it would without mimic). Each rewritten probe points to `/app-health/<container>/<kind>` on 15100 with the original timings and thresholds. |
 | INJ-05 | **U.** The `iptables-restore` input generated for IPv4 and for IPv6 is deterministic and: redirects inbound TCP to a local destination (`addrtype LOCAL`) to the inbound port except the excluded ports; returns outbound traffic of the proxy UID and on `lo`; redirects other outbound TCP to the outbound port; rejects outbound UDP to port 443 in `filter`; uses only mimic-owned chains (`MIMIC_INBOUND`, `MIMIC_OUTPUT`) plus one jump from each built-in chain it hooks, which it flushes first (§4). |
 | INJ-06 | **I.** `mimic-init` pipes the rules to `iptables-restore` and `ip6tables-restore` found on `PATH`, logs one JSON line `redirection installed` with the families and excluded ports, and exits 0; it skips IPv6 with an INFO log when the pod has no IPv6; it exits 1 with an ERROR log naming the family when a restore command fails or is missing, and 2 on an invalid variable (FND-01). It never logs other content of its environment. |
@@ -8807,7 +9518,7 @@ Levels: **U** unit in `mimic-core`, **I** integration in `crates/*/tests`, **E**
 | INJ-09 | **I.** Each admission writes one log line (`target` = `webhook`) with namespace, pod name or `generateName`, deployment, `result` (`injected`, `skipped`, `error`, from #635 `fallback` at level WARN) and `reason`, and increments `mimic_webhook_admissions_total{result,reason}`. Neither the logs nor the metrics contain any env value, annotation value or other pod spec content (checked with a canary env value). |
 | INJ-10 | **U.** The certificate decision is a pure function of the stored certificates and the current time (passed in): no or unparsable CA → new CA and serving certificate; serving certificate missing, expiring within 30 days or with the wrong SAN → new serving certificate signed by the existing CA; otherwise keep. |
 | INJ-11 | **E.** After install, the webhook Secret holds a CA and a serving certificate for `<service>.<namespace>.svc`, the `caBundle` equals the CA, and `mimic_webhook_certificate_expiry_timestamp_seconds` is exposed. With 2 controller replicas both serve the same certificate; after a restart and a `helm upgrade` the certificate and `caBundle` are unchanged. The controller is unready until its CA is in every webhook's `caBundle`, the certificate is loaded (in that order) and the `MimicWorkload` cache is synced. |
-| INJ-12 | **E.** The chart installs the `MimicWorkload` CRD (an invalid `spec.mode` or a missing or invalid `spec.deployment` is rejected, a change of `spec.deployment` is rejected, `spec.mode` defaults to `discovery` up to F15 and to `none` from M0, NON-05), a `MutatingWebhookConfiguration` with the three webhooks of §7.1 (`failurePolicy: Ignore` and `timeoutSeconds: 2` from #635, HA-01; `sideEffects: None`, `reinvocationPolicy: IfNeeded`, pod `CREATE` only, excluded namespaces), and the RBAC of §11: `kubectl auth can-i` as the controller service account is `yes` exactly for the listed verbs and `no` for creating Secrets, reading other Secrets, reading pods and patching another webhook configuration. Patching anything but `caBundle` of its own configuration as that account is denied by the `ValidatingAdmissionPolicy`. |
+| INJ-12 | **E.** The chart installs the `MimicWorkload` CRD (an invalid `spec.mode` or a missing or invalid `spec.deployment` is rejected, a change of `spec.deployment` is rejected, `spec.mode` defaults to `discovery` up to F15 and to `none` from M0, NON-05), a `MutatingWebhookConfiguration` with the three webhooks of §7.1 (`failurePolicy: Ignore` and `timeoutSeconds: 2` from #635, HA-01; `sideEffects: None`, `reinvocationPolicy: IfNeeded`, pod `CREATE` only, excluded namespaces), and the RBAC of §11: `kubectl auth can-i` as the controller service account is `yes` exactly for the listed verbs and `no` for creating Secrets, reading other Secrets, reading pods and patching another webhook configuration. Patching anything but `caBundle` of its own configuration as that account is denied by the `ValidatingAdmissionPolicy`. (From §7.13, MTL-49) The answer for `list` and `watch` on pods becomes `yes`, and stays `no` for `get`. (From §7.13, STS-01) The webhook `/inject/pod` selects the values `enabled` and `mesh`. |
 | INJ-13 | **E.** In a namespace labelled `enabled` (Pod Security `privileged`), a Deployment with an HTTP readiness and liveness probe on its API port, a `tcpSocket` probe on a second port (rewritten to `/app-health/…` and its port still intercepted: a connection to it from another pod increments the inbound counter) and an init container that opens a TCP connection to a Service rolls out Ready: `mimic-init` terminated with exit code 0, `mimic-sidecar` running, the injected annotation present, no restart. A request from another pod to the app Service succeeds and increments the sidecar's `mimic_tcp_connections_total{direction="inbound",result="ok"}`; a request from the app container to another Service succeeds and increments `{direction="outbound",result="ok"}`. The pod's readiness probe points to `/app-health/…` on 15100. When the app's readiness path starts failing, the pod becomes NotReady, and Ready again when the path recovers. |
 | INJ-18 | **I.** The sidecar serves `GET /app-health/<container>/<kind>` on its admin port only for the probes in `MIMIC_APP_PROBES`, and 404 for any other path under `/app-health/`. For a `tcpSocket` probe it answers 200 when it connects to the port and 503 when the connection is refused or exceeds `timeoutSeconds`; for a `grpc` probe it answers 200 only when `grpc.health.v1.Health/Check` (h2c, the probe's `service`) answers `SERVING`, and 503 for `NOT_SERVING`, `UNKNOWN`, a gRPC error, a non-gRPC server, a refused connection or a timeout. For an `httpGet` probe: It forwards the original method, path, port and headers and answers the app's status code (2xx, 3xx without following, 4xx and 5xx unchanged). It answers 503 when the app refuses the connection or exceeds the probe's `timeoutSeconds`, and talks HTTPS without verifying the certificate when the probe's scheme is HTTPS. An invalid `MIMIC_APP_PROBES` exits with code 2 (FND-01). |
 | INJ-14 | **E.** From an injected app container, a UDP datagram to port 443 is refused (connected socket reports `ECONNREFUSED`), while DNS resolution over UDP 53 works. |
@@ -9179,7 +9890,7 @@ Levels as in §12.2. The chart criteria are checked by `scripts/check-chart.sh` 
 
 | ID | Criterion |
 |---|---|
-| MON-01 | **E** (`helm template`, no cluster). With the defaults, the render with `valkey.existingSecret=golden` is byte-identical to `deploy/helm/golden/default.yaml`, which holds no exporter, ACL Secret or PodMonitor. With `valkey.metrics.enabled` the Valkey pod has the container `exporter`, port 9121 named `metrics`, with exactly the arguments of §10.7, an env of `REDIS_USER` (`mimic-exporter`) and `REDIS_PASSWORD` (`secretKeyRef`) and nothing else, `runAsUser` 65532, `runAsNonRoot`, a read-only root filesystem, `drop: [ALL]` and `RuntimeDefault`, and a `livenessProbe` but no `readinessProbe` (#399); the Valkey container has `--aclfile` and no `--requirepass`; its init container `valkey-acl` reads VALKEY_PASSWORD (the Valkey Secret, `valkey.existingSecret` resolved) and EXPORTER_PASSWORD (`valkey.metrics.existingSecret`, or else `<release>-valkey-exporter`), writes the two hash lines of §10.7 with `umask 0226` (mode 0440) into the in-memory volume `acl`, and refuses an empty password; no line says `nopass`, no Secret holds an ACL file, and the render works with `valkey.existingSecret` set (a render without it reads the chart's own Valkey Secret). With `valkey.metrics.existingSecret` set (#399), the render has no `<release>-valkey-exporter` Secret, the exporter's REDIS_PASSWORD and the init container's EXPORTER_PASSWORD read the key `password` of that Secret, and the StatefulSet has no pod annotation (no checksum: a render restarts nothing); without it, the Secret is rendered as before. The Valkey NetworkPolicy admits 9121 from the release namespace and `networkPolicy.metricsNamespaceSelector` only, and no rule of a new object names `secrets` or `nodes/*`. With `metrics.podMonitor.enabled`, the PodMonitors `<release>-sidecar` (selector `mimic.platform.io/deployment` Exists, port `mimic-admin`, target labels `namespace`, `pod`, `deployment`, job `mimic-sidecar`) and `<release>-load` (selector `mimic.platform.io/load-test` Exists, port `mimic-admin`, target label `load_test`, job `mimic-load`) are rendered, with the namespace selector and interval of the values; with `valkey.metrics.enabled` too, `<release>-valkey` selects the Valkey pods on port `metrics` in the release namespace. The default render has none of them. `loadTest.metricsFrom` falls back to the namespace peer of `networkPolicy.metricsNamespaceSelector` (the release namespace when empty) unless set. `helm lint --strict` passes for the default, `podMonitor`, `valkey.metrics`, both, and `loadTest.enabled` with `podMonitor`. |
+| MON-01 | **E** (`helm template`, no cluster). With the defaults, the render with `valkey.existingSecret=golden` is byte-identical to `deploy/helm/golden/default.yaml`, which holds no exporter, ACL Secret or PodMonitor. With `valkey.metrics.enabled` the Valkey pod has the container `exporter`, port 9121 named `metrics`, with exactly the arguments of §10.7, an env of `REDIS_USER` (`mimic-exporter`) and `REDIS_PASSWORD` (`secretKeyRef`) and nothing else, `runAsUser` 65532, `runAsNonRoot`, a read-only root filesystem, `drop: [ALL]` and `RuntimeDefault`, and a `livenessProbe` but no `readinessProbe` (#399); the Valkey container has `--aclfile` and no `--requirepass`; its init container `valkey-acl` reads VALKEY_PASSWORD (the Valkey Secret, `valkey.existingSecret` resolved) and EXPORTER_PASSWORD (`valkey.metrics.existingSecret`, or else `<release>-valkey-exporter`), writes the two hash lines of §10.7 with `umask 0226` (mode 0440) into the in-memory volume `acl`, and refuses an empty password; no line says `nopass`, no Secret holds an ACL file, and the render works with `valkey.existingSecret` set (a render without it reads the chart's own Valkey Secret). With `valkey.metrics.existingSecret` set (#399), the render has no `<release>-valkey-exporter` Secret, the exporter's REDIS_PASSWORD and the init container's EXPORTER_PASSWORD read the key `password` of that Secret, and the StatefulSet has no pod annotation (no checksum: a render restarts nothing); without it, the Secret is rendered as before. The Valkey NetworkPolicy admits 9121 from the release namespace and `networkPolicy.metricsNamespaceSelector` only, and no rule of a new object names `secrets` or `nodes/*`. With `metrics.podMonitor.enabled`, the PodMonitors `<release>-sidecar` (selector `mimic.platform.io/deployment` Exists, port `mimic-admin`, target labels `namespace`, `pod`, `deployment`, job `mimic-sidecar`) and `<release>-load` (selector `mimic.platform.io/load-test` Exists, port `mimic-admin`, target label `load_test`, job `mimic-load`) are rendered, with the namespace selector and interval of the values; with `valkey.metrics.enabled` too, `<release>-valkey` selects the Valkey pods on port `metrics` in the release namespace. The default render has none of them. `loadTest.metricsFrom` falls back to the namespace peer of `networkPolicy.metricsNamespaceSelector` (the release namespace when empty) unless set. `helm lint --strict` passes for the default, `podMonitor`, `valkey.metrics`, both, and `loadTest.enabled` with `podMonitor`. (From §7.13, STS-05) With `metrics.podMonitor.enabled`, the PodMonitor `<release>-sidecar-statefulset` is also rendered (§10.7). |
 | MON-02 | **E** (kind, `scripts/e2e.sh` section `mon_02`). After an upgrade with `valkey.metrics.enabled` (the Valkey pod restarts once): the exporter container is Ready; `/metrics` on 9121, read from a pod of the release namespace, answers `redis_up 1`; with a canary key and value written as the default user, that `/metrics` holds neither the canary value nor the exporter password; as `mimic-exporter`, `INFO` answers and `GET` and `SET` of the canary key fail with `NOPERM`; the controller is ready and its status passes still succeed after the restart (`mimic_status_updates_total{result="ok"}` grows); the sidecar `/metrics` of an injected pod answers to a pod of the release namespace on the port named `mimic-admin` (resolved from the pod spec, MON-03), with `mimic_build_info{component="sidecar"}`. After the same upgrade the controller Deployment rolls out Ready, and an unauthenticated `PING` in the Valkey pod answers `NOAUTH` (the password is never printed). The PodMonitor target labels are not checked here: kind has no Prometheus Operator. |
 | MON-03 | **U.** The injection patch gives the `mimic-sidecar` container exactly one port, `{"name":"mimic-admin","containerPort":15100,"protocol":"TCP"}`, and the generator Job of §7.8 gives its container the same single port; the patch stays byte-identical for the same input. |
 | MON-04 | **I** (`mimic-runtime`, Linux). The `/metrics` of an admin listener holds `process_cpu_seconds_total` (counter), `process_resident_memory_bytes` > 0, `process_open_fds`, `process_max_fds` equal to the soft `RLIMIT_NOFILE` (`+Inf` when unlimited), and `process_start_time_seconds` between the test start minus 60 s and now, each with the §9 help text, no label and no `mimic_` prefix; `process_open_fds` grows by 1 while the test holds one more open file; `process_cpu_seconds_total` increases between two scrapes around a busy loop of 300 ms; a canary set in the process environment and in its arguments is not in the output. The `mimic_*` part of the output is unchanged (FND-03 still passes). |
@@ -9195,7 +9906,7 @@ Levels as in §12.2. The chart criteria are checked by `scripts/check-chart.sh` 
 | MON-14 | **E** (`helm template`, `scripts/check-chart.sh`). Bundled monitoring off (#379): with the defaults the render is still the golden file of MON-01, and the renders with `metrics.podMonitor.enabled`, `valkey.metrics.enabled` or `loadTest.enabled` hold no object named `<release>-prometheus*` or `<release>-grafana*`. `Chart.yaml` has no `dependencies`, and there is no `Chart.lock` or `charts/` in the chart directory. `helm lint --strict` passes for Prometheus on, Grafana on, both, and both with `valkey.metrics.enabled`, `metrics.podMonitor.enabled` and `loadTest.enabled`. |
 | MON-15 | **E** (`scripts/check-pins.sh`, `scripts/check-release-chart.sh`). The Prometheus, Grafana and k8s-sidecar references of `values.yaml` (`monitoring.prometheus.image`, `monitoring.grafana.image`, `monitoring.grafana.sidecarImage`) equal the stages `prometheus`, `grafana` and `k8s-sidecar` of `images/Dockerfile`, and a mismatch (a copy with one digest changed) fails the check. With both enabled, every `image:` of the render of the chart as published has `@sha256:`. |
 | MON-16 | **E** (`helm template`, `scripts/check-chart.sh`). With `monitoring.prometheus.enabled`: the Deployment `<release>-prometheus` has 1 replica, strategy `Recreate`, the image of the values, exactly the nine arguments of §10.7 (none of the four disabled flags; the three query limits from #563, ADM-76), a checksum annotation that changes when `metrics.podMonitor.interval` changes, `runAsUser` and `runAsGroup` 65534, `runAsNonRoot`, a read-only root filesystem, `allowPrivilegeEscalation: false`, `drop: [ALL]`, `RuntimeDefault`, the resources of the values, an emptyDir with `sizeLimit` `1Gi` mounted at `/prometheus`, the ConfigMap mounted read-only at `/etc/prometheus`, and probes on `/-/ready` and `/-/healthy`; the Service `<release>-prometheus` is `ClusterIP` with the single port 9090. |
-| MON-17 | **E** (`helm template`, `scripts/check-chart.sh`). The jobs of `prometheus.yml` are exactly those of the §10.7 table: names, `role: pod`, label selectors, namespaces (the release namespace; for `mimic-sidecar` and `mimic-load` none, i.e. all, or the set of `monitoring.prometheus.namespaces` plus the release namespace), port names, path `/metrics`, intervals, the drop of `Succeeded` and `Failed` pods, and target labels; `mimic-valkey` is present only with `valkey.metrics.enabled`. Equivalence: with `metrics.serviceMonitor.enabled`, `metrics.podMonitor.enabled` and `valkey.metrics.enabled` also on, for each ServiceMonitor and PodMonitor the job of the same `job` value has the same selector labels, port name, path, interval and the same `(source labels, target label, replacement)` relabel rules as the monitor, except `namespace` and `pod`: those are the Operator's implicit target labels, so the ServiceMonitor and the PodMonitors carry no relabelings for them (the ServiceMonitor has none at all, the PodMonitors name them only where §12.13 MON-01 lists them), and the comparison leaves them out, while `prometheus.yml` sets them for every job; a monitor changed in a copy of the chart without its job fails the check. No job scrapes a node, the kubelet, cAdvisor, the API server or Prometheus, and the file has none of `authorization`, `basic_auth`, `bearer_token`, `bearer_token_file`, `oauth2`, `tls_config`. |
+| MON-17 | **E** (`helm template`, `scripts/check-chart.sh`). The jobs of `prometheus.yml` are exactly those of the §10.7 table: names, `role: pod`, label selectors, namespaces (the release namespace; for `mimic-sidecar` and `mimic-load` none, i.e. all, or the set of `monitoring.prometheus.namespaces` plus the release namespace), port names, path `/metrics`, intervals, the drop of `Succeeded` and `Failed` pods, and target labels; `mimic-valkey` is present only with `valkey.metrics.enabled`. Equivalence: with `metrics.serviceMonitor.enabled`, `metrics.podMonitor.enabled` and `valkey.metrics.enabled` also on, for each ServiceMonitor and PodMonitor the job of the same `job` value has the same selector labels, port name, path, interval and the same `(source labels, target label, replacement)` relabel rules as the monitor, except `namespace` and `pod`: those are the Operator's implicit target labels, so the ServiceMonitor and the PodMonitors carry no relabelings for them (the ServiceMonitor has none at all, the PodMonitors name them only where §12.13 MON-01 lists them), and the comparison leaves them out, while `prometheus.yml` sets them for every job; a monitor changed in a copy of the chart without its job fails the check. No job scrapes a node, the kubelet, cAdvisor, the API server or Prometheus, and the file has none of `authorization`, `basic_auth`, `bearer_token`, `bearer_token_file`, `oauth2`, `tls_config`. (From §7.13, STS-05) The jobs include `mimic-sidecar-statefulset`, with the namespaces of `mimic-sidecar`. |
 | MON-18 | **E** (`helm template`, `scripts/check-chart.sh`). RBAC: with `monitoring.prometheus.enabled` and `namespaces: []`, one ClusterRole `<release>-prometheus` with the single rule `apiGroups: [""]`, `resources: [pods]`, `verbs: [list, watch]`, bound by a ClusterRoleBinding to the ServiceAccount `<release>-prometheus`, and no Role; with `namespaces: [a, b]`, a Role and a RoleBinding with that rule in `a`, `b` and the release namespace (each once, also when the release namespace is listed) and no ClusterRole. With `monitoring.grafana.enabled`, the Role `<release>-grafana-dashboards` in the release namespace has the single rule `get`, `list`, `watch` on `configmaps`, its RoleBinding names the ServiceAccount `<release>-grafana`, and no ClusterRole or other Role names that ServiceAccount. Over every render of MON-14, no rule names `secrets`, `nodes`, `nodes/*`, `pods/exec`, `pods/log`, `pods/portforward` or `*`, or a verb other than `get`, `list`, `watch` in a monitoring object. |
 | MON-19 | **E** (`helm template`, `scripts/check-chart.sh`). With `monitoring.grafana.enabled`: the Deployment `<release>-grafana` has 1 replica, strategy `Recreate`, exactly the containers `grafana` and `dashboards` with the pinned images of the values, no init container, a checksum annotation that changes with `grafana.ini` and with the provisioning, `automountServiceAccountToken: false`, and the projected token volume mounted in `dashboards` only. The Secret `<release>-grafana-admin` has a 32-character alphanumeric `admin-password` (its template reads the existing Secret with `lookup` first, as the Valkey one does; kept across upgrades, MON-21); it is mounted read-only in `grafana` only, `grafana.ini` sets `security.admin_password` to `$__file{/etc/grafana-admin/admin-password}` (the `grafana` container has no env), no env of any container holds or references the password, and the password appears in no other rendered object. The rendered `grafana.ini` holds every setting of §10.7, and its `plugins.disable_plugins` lists every bundled datasource plugin but `prometheus`, the legacy `postgres` ID included (#407); the provisioned datasource has `uid` `mimic-prometheus`, `type` `prometheus`, URL `http://<release>-prometheus:9090` (the value of `monitoring.grafana.datasourceUrl` when set) and `editable: false`; the provider reads `/tmp/dashboards`; the `dashboards` container has `LABEL=grafana_dashboard`, `LABEL_VALUE=1`, `RESOURCE=configmap`, `NAMESPACE` the release namespace and no `REQ_URL`, `REQ_USERNAME` or `REQ_PASSWORD`. The Service `<release>-grafana` is `ClusterIP` with the single port 3000; there is no Ingress, HTTPRoute or PersistentVolumeClaim; `grafana` mounts a memory emptyDir on `/tmp`; the pod has `fsGroup` 472 and `supplementalGroups` [472] (§10.7: the sidecar writes the emptyDir of grafana's dashboards); both containers have `runAsNonRoot`, the UIDs of §10.7, a read-only root filesystem, `allowPrivilegeEscalation: false`, `drop: [ALL]`, `RuntimeDefault` and the resources of the values (Pod Security `restricted`, FND-08). |
 | MON-20 | **E** (`helm template`, `scripts/check-chart.sh`). With `networkPolicy.enabled`, Grafana on and `datasourceUrl` set, the Grafana NetworkPolicy has the rules of `datasourceEgress` after its DNS and API server rules, and with `datasourceUrl` empty it has none of them; with `datasourceUrl` empty the 9090 rule admits the bundled Prometheus only (MON-20 covers both cases). With `networkPolicy.enabled` and Prometheus on, the NetworkPolicy `<release>-prometheus` selects the Prometheus pods with `policyTypes: [Ingress, Egress]`; its ingress is TCP 9090 from the Grafana pods of the release when Grafana is on, then TCP 9090 from the peers of `monitoring.prometheus.queryFrom` when it is set (ADM-67), and empty when neither applies; its egress is exactly TCP 15100 to every namespace (or to the namespaces of `monitoring.prometheus.namespaces` and the release namespace), TCP 8081 to the controller pods, TCP 9121 to the Valkey pods only with `valkey.metrics.enabled`, and TCP 443 and 6443 to `networkPolicy.apiServerCIDR` (no peer when empty). With Grafana on, `<release>-grafana` selects the Grafana pods with both types; ingress TCP 3000 from the release namespace; egress exactly TCP 9090 to the Prometheus pods, UDP and TCP 53 to `loadTest.dnsSelector`, and TCP 443 and 6443 as above. With `networkPolicy.enabled: false` neither is rendered. With `loadTest.enabled` and Prometheus on, `loadTest.metricsFrom` empty falls back to the namespace peer as with `metrics.podMonitor.enabled` (MON-01), and a set value wins. The controller and Valkey NetworkPolicies are the same as with monitoring off. |
@@ -9441,7 +10152,7 @@ Levels as in §12.2, plus **M** (main session, recorded on the PR).
 | CHT-02 | **E** (`helm template`, `scripts/check-chart.sh`). Pod Security `restricted` for every pod template of the overlay render: no `hostNetwork`, `hostPID`, `hostIPC` or `hostPath` volume; `runAsNonRoot: true` and `seccompProfile.type: RuntimeDefault` on the pod or on each container; every container and init container has `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]` and no `capabilities.add`. The overlay adds no privilege: no rendered container adds a capability (`mimic-init`, which needs `NET_ADMIN` and `NET_RAW`, is injected, not rendered). |
 | CHT-03 | **E** (`helm template`, `scripts/check-chart.sh`). Every container and init container of the overlay render has `resources.requests` with `cpu` and `memory`, and `resources.limits` with `memory`. The controller, Valkey and exporter containers and the injected sidecar (`MIMIC_INJECT_SIDECAR_RESOURCES`) also have `limits.cpu`. The injected `mimic-init` (`MIMIC_INJECT_INIT_RESOURCES`) has requests with `cpu` and `memory` and limits with `cpu` and `memory`. One container is outside this check: `mimic-load` (resources from the controller's `MIMIC_LOAD_RESOURCES` default, not a chart value). It is not in the render. |
 | CHT-04 | **E** (`helm template`, `scripts/check-chart.sh`). Every `image` of the overlay render, and the values of `MIMIC_INJECT_SIDECAR_IMAGE` and `MIMIC_INJECT_INIT_IMAGE`, is `repository@sha256:` followed by 64 lowercase hex digits; no reference is by tag alone. `image.digest` and `inject.initImage.digest` of the overlay are set. |
-| CHT-05 | **E** (`helm template`, `scripts/check-chart.sh`). The overlay render has: the controller Deployment with 3 replicas and two `topologySpreadConstraints` (`maxSkew: 1`, `whenUnsatisfiable: ScheduleAnyway`, on `topology.kubernetes.io/zone` and on `kubernetes.io/hostname`, selecting `app.kubernetes.io/name: mimic-controller`); the PodDisruptionBudget `<release>-controller` with `maxUnavailable: 1`; `priorityClassName: mimic-critical` on the controller and Valkey pods; the ServiceMonitor `<release>-controller`, the PodMonitors `<release>-sidecar` and `<release>-valkey`, and the Valkey exporter; no object `<release>-prometheus*` or `<release>-grafana*`, no MimicLoadTest CRD and no ValidatingAdmissionPolicy `mimic-load-job` (the one of `<release>-injector` stays); `networkPolicy.webhookFrom` holds one `ipBlock`; `MIMIC_LOG` of the controller and `MIMIC_LOG` of the injected sidecars are `info`; `valkey.persistence.enabled` is true; from #635 `valkey.ha.enabled` is true (HA-13). |
+| CHT-05 | **E** (`helm template`, `scripts/check-chart.sh`). The overlay render has: the controller Deployment with 3 replicas and two `topologySpreadConstraints` (`maxSkew: 1`, `whenUnsatisfiable: ScheduleAnyway`, on `topology.kubernetes.io/zone` and on `kubernetes.io/hostname`, selecting `app.kubernetes.io/name: mimic-controller`); the PodDisruptionBudget `<release>-controller` with `maxUnavailable: 1`; `priorityClassName: mimic-critical` on the controller and Valkey pods; the ServiceMonitor `<release>-controller`, the PodMonitors `<release>-sidecar` and `<release>-valkey`, and the Valkey exporter; no object `<release>-prometheus*` or `<release>-grafana*`, no MimicLoadTest CRD and no ValidatingAdmissionPolicy `mimic-load-job` (the one of `<release>-injector` stays); `networkPolicy.webhookFrom` holds one `ipBlock`; `MIMIC_LOG` of the controller and `MIMIC_LOG` of the injected sidecars are `info`; `valkey.persistence.enabled` is true; from #635 `valkey.ha.enabled` is true (HA-13). (From §7.13, STS-05) The render also has the PodMonitor `<release>-sidecar-statefulset`. |
 | CHT-06 | **E** (`scripts/check-chart.sh`). `values-production.yaml` holds no secret: no non-empty scalar other than a boolean at a key path that names a password, passwd, token, secret, credential or private key, and no PEM block (`-----BEGIN`), known token prefix (`AKIA`, `ghp_`, `sk_live_`) or JWT (`eyJ` followed by a dot-separated token). The rules are in `scripts/lib/render-checks.sh`, shared with ADM-68. |
 | CHT-07 | **M** (main session, recorded on the PR). `trivy config` on a directory holding the overlay render (`helm template … -f values-production.yaml`) reports no HIGH or CRITICAL finding. |
 | CHT-08 | **E** (kind, `scripts/e2e.sh` section `cht_08`). One install with the overlay, with the kind adaptations listed in the script header (locally built images by tag, no Prometheus Operator CRDs, no webhook source CIDR, a PriorityClass `mimic-critical` created by the script): the controller Deployment has 3 Ready replicas, the Valkey StatefulSet is Ready, and the live PodDisruptionBudget, topology spread constraints and priority class are those of CHT-05. |
@@ -9523,16 +10234,16 @@ MSH-18 to MSH-30, MSH-80 to MSH-84 and MSH-88 are #441 (the watches, the route, 
 | MSH-07 | **U** (`mesh::policy`). `loadBalancer.slowStart` of the winning `MimicConfig` targeting a Service is in the view as `policy.loadBalancer.slowStartSeconds`, also for a consented Service of another namespace (its own namespace's config); the default is 30; `0s` is 0. |
 | MSH-08 | **U** (`mesh::policy`). Precedence: among valid configs on one target the oldest `creationTimestamp` wins, ties by name; the others are `Accepted: False`, `Conflicted`; a config can win one target and lose another; an invalid one takes no part. `Invalid`: no target, over 16 targets, over 256 destinations, a destination without namespace or name, `destinations` or `mesh` without a Deployment target, `loadBalancer` without a Service target, `slowStart` over 3600 s. `TargetNotFound` names the missing target (a Deployment not in the input, a Service not in the input). Reason order `Invalid`, `TargetNotFound`, `Conflicted`; else `Accepted: True`. A target is always in the namespace of its config. |
 | MSH-09 | **U** (`proptest`). Any permutation of the Services, EndpointSlices (and the endpoints and ports in them), `MimicConfig`s, `ReferenceGrant`s and Deployments gives byte-identical view JSON, the same ETag and the same statuses. |
-| MSH-10 | **U.** The JSON is canonical: `format` is 1, keys are sorted, there is no whitespace; the ETag is `"1-<sha256 hex>"` of the bytes; any change of content, mode or cluster changes it; the same input gives the same bytes in two calls. |
+| MSH-10 | **U.** The JSON is canonical: `format` is 1, keys are sorted, there is no whitespace; the ETag is `"1-<sha256 hex>"` of the bytes; any change of content, mode or cluster changes it; the same input gives the same bytes in two calls. (From §7.13, MTL-39) This is the text for format 1. In format 2, `format` is 2 and the `ETag` starts with `"2-`. |
 | MSH-11 | **U.** Bounds: with the limits of `Limits`, a view never has more Services, endpoints or bytes than allowed (a byte limit below the size of the view without Services leaves none); the Services of `n` come first in name order, then destinations in key order; a Service that does not fit the remaining budget is skipped and the next ones are still tried (a large Service among small ones leaves the small ones after it in), `truncated` counts the Services left out and `skipped` lists at most 16 of their keys in order; below the bounds `truncated` is 0; the result is the same for any order of the input. |
-| MSH-12 | **U.** `View::from_json` reads back what `build` wrote (equal `View`, same bytes on re-serialising); it refuses: an unknown field at the top level, in a Service, a port, an endpoint, the policy and the generations; `format` 0 or 2; an unknown mode; a bad address, port or key (a `generations` key must be `<kind>/<namespace>/<name>@<uid>` with a non-empty `<uid>`); a missing field; trailing bytes; a document over `max_view_bytes`, or with more Services or endpoints than the limits; every error message is at most 200 bytes, whatever the input. |
+| MSH-12 | **U.** `View::from_json` reads back what `build` wrote (equal `View`, same bytes on re-serialising); it refuses: an unknown field at the top level, in a Service, a port, an endpoint, the policy and the generations; `format` 0 or 2; an unknown mode; a bad address, port or key (a `generations` key must be `<kind>/<namespace>/<name>@<uid>` with a non-empty `<uid>`); a missing field; trailing bytes; a document over `max_view_bytes`, or with more Services or endpoints than the limits; every error message is at most 200 bytes, whatever the input. (From §7.13, MTL-38) It also reads `format` 2, and refuses 3. |
 | MSH-13 | **F** (fuzz target `mesh`, in the discovery fuzz job). `View::from_json` on arbitrary bytes never panics; a document it accepts holds the bounds, re-serialises, and reads back equal; its ETag is stable. The job runs 60 s on a pull request touching `mimic-core` `mesh`; `scripts/ci_plan.py` gates it on those paths. |
 | MSH-14 | **B** (criterion micro-benchmark `mesh_view`, results in `docs/bench/`). Building the view of 1000 Services with 10 000 endpoints in all is measured, with the machine's load noted; no budget is set yet. |
 | MSH-15 | **E** (chart, `scripts/check-chart.sh`). The chart renders the CRD `mimicconfigs.mimic.platform.io` with `helm.sh/resource-policy: keep`, a `status` subresource, version `v1alpha1`, `targetRefs` 1 to 16, `destinations` at most 256, `mesh.enabled` default `true`, `loadBalancer.slowStart`, and CEL rules that reject a `namespace` in a `targetRef`, `destinations` or `mesh` without a Deployment target, and `loadBalancer` without a Service target; `helm lint --strict` passes; the default render is the golden file. |
-| MSH-16 | **D** (security review). No view holds another namespace's data without its `ReferenceGrant` (MSH-03, MSH-04); the input structs have no field for a Secret, label or annotation value; CEL forbids cross-namespace `targetRefs`; `from_json` is bounded and refuses unknown fields. |
+| MSH-16 | **D** (security review). No view holds another namespace's data without its `ReferenceGrant` (MSH-03, MSH-04); the input structs have no field for a Secret, label or annotation value; CEL forbids cross-namespace `targetRefs`; `from_json` is bounded and refuses unknown fields. (From §7.13, MTL-37) One exception: format 2 of the view holds the account of each marked pod, which is an annotation value that the webhook wrote. |
 | MSH-17 | **E** (kind, `scripts/e2e.sh` section `msh_17`, objects of that section only). The API server evaluates the CEL rules and the schema of the `MimicConfig` CRD: a valid object with both target kinds, `mesh: {}` (which defaults `enabled` to `true`), 16 `targetRefs` and 256 `destinations` are accepted; refused are no, 0 and 17 `targetRefs`, a `targetRef` with a `namespace` (on a Deployment and on a Service), a kind other than `Deployment`/`Service`, a `Service` in group `apps`, a `Deployment` in the core group, a `targetRef` without a name, 257 `destinations`, `destinations` or `mesh` without a Deployment target, `loadBalancer` without a Service target, a `slowStart` that is not `<n>s` or is over 3600 s, a `targetRef` with an empty `namespace`, a destination without a name, and a non-boolean `mesh.enabled`. |
 | MSH-18 | **U** (controller configuration). Unset: `MIMIC_MESH` `on`, `MIMIC_CLUSTER_NAME` `local`, `MIMIC_MESH_WATCH_TIMEOUT` 30 s, `MIMIC_MESH_DEBOUNCE` 100 ms, `MIMIC_MESH_VIEW_CACHE_BYTES` 64Mi, `MIMIC_SIDECAR_API_MAX_WATCHES` 10000, and the `MIMIC_MESH_MAX_*` of §10.2 give the `Limits` defaults. Exit 2 (FND-01) for: `MIMIC_MESH` other than `on`/`off`; a cluster name over 63 characters, with an upper-case letter, `_` or a leading `-`; a timeout of 50ms or over 10m; a debounce of 5ms or over 1s; a cache below `MIMIC_MESH_MAX_VIEW_BYTES` or over 4Gi; `MIMIC_SIDECAR_API_MAX_WATCHES` 0 or 1000001; `MIMIC_MESH_MAX_SERVICES` 0 or 100001; `MIMIC_MESH_MAX_ENDPOINTS` 0; `MIMIC_MESH_MAX_VIEW_BYTES` 1Ki or 512Mi. |
-| MSH-19 | **I** (in-process router, fake `TokenReview`). `GET /v1/workloads/<d>/mesh?format=1` has the admission of §7.2: missing, invalid and foreign-audience tokens `401`; a pod of another deployment or without a bound-pod claim `403`; a name that is not DNS-1123 or a `format` other than `1`, or absent, `400`; `POST` `405` with `Allow: GET`; over the rate `429` with no `TokenReview`; the watches not synced `503` with `Retry-After: 1`. The `200` of a pod of deployment `d` holds the Services of the token's namespace and no object of another namespace without a grant, whatever the deployment name in the path (a deployment that exists only in another namespace gets the view of the token's namespace, never the other's); the view of a deployment with another winning `MimicConfig` is not the same bytes. |
+| MSH-19 | **I** (in-process router, fake `TokenReview`). `GET /v1/workloads/<d>/mesh?format=1` has the admission of §7.2: missing, invalid and foreign-audience tokens `401`; a pod of another deployment or without a bound-pod claim `403`; a name that is not DNS-1123 or a `format` other than `1`, or absent, `400`; `POST` `405` with `Allow: GET`; over the rate `429` with no `TokenReview`; the watches not synced `503` with `Retry-After: 1`. The `200` of a pod of deployment `d` holds the Services of the token's namespace and no object of another namespace without a grant, whatever the deployment name in the path (a deployment that exists only in another namespace gets the view of the token's namespace, never the other's); the view of a deployment with another winning `MimicConfig` is not the same bytes. (From §7.13, MTL-39) `format=2` gives `200`. `format=3` gives `400`. |
 | MSH-20 | **I.** The `200` has `ETag`, `Content-Type: application/json` and `Cache-Control: no-store`; its body is `mesh::view::build` of the fed objects, parsed by `View::from_json`; with `Accept-Encoding: gzip` the body is gzip, the `ETag` the same and the uncompressed bytes equal. Two hubs fed the same objects in different orders serve byte-identical bodies and the same `ETag`. The effective mode of the deployment (a `MimicWorkload` in `mock`) is in the view and its change changes the `ETag`. |
 | MSH-21 | **I** (held requests, real clock, `MIMIC_MESH_WATCH_TIMEOUT` 400 ms, debounce 50 ms in the test). `If-None-Match` with a stale `ETag` gets the `200` at once; with the current one the request is held and ends `304` with the `ETag` after the timeout; a change of an EndpointSlice of the namespace wakes it with a `200` within the debounce plus 500 ms, the new endpoint in the body; a change of an object of another namespace does not wake it before the timeout; `If-None-Match` is read as for the egress pull (§7.7): an entry of a list matches byte for byte, a weak validator or `*` never does. |
 | MSH-22 | **U** (paused clock). Debounce: a change on a quiet hub is published after `MIMIC_MESH_DEBOUNCE`; while changes keep arriving every 10 ms, the waits between publications double (100, 200, 400, 800 ms) up to 1 s and stay there; after a quiet period the next change waits `MIMIC_MESH_DEBOUNCE` again; a burst of 1000 changes within one wait is one publication. |
@@ -9542,11 +10253,11 @@ MSH-18 to MSH-30, MSH-80 to MSH-84 and MSH-88 are #441 (the watches, the route, 
 | MSH-26 | **U.** View cache: it holds at most `MIMIC_MESH_VIEW_CACHE_BYTES` of views (`mimic_mesh_view_cache_bytes`), the least recently used is evicted first, a view larger than the budget is served but not cached, deployments with the same inputs share one entry (one `mimic_mesh_view_builds_total` for 50 pods of a namespace), and an evicted view is rebuilt at its next request. Truncation: a view over a bound is served with what fits, `mimic_mesh_view_truncated_total` grows by the Services left out at each build and one WARN `mesh view truncated` (`namespace`, `deployment`, `left_out`, `skipped`: the first 16 keys) is written per build, not per request. |
 | MSH-27 | **U** (next to the adapters). The watched objects convert to the input structs of `mesh::input`: Service (ClusterIPs, ports with `targetPort`), EndpointSlice (Service from the label `kubernetes.io/service-name`, `conditions.ready` missing read as `true`, zone, ports), `MimicConfig` (targets, destinations, `mesh.enabled`, `slowStart`, creation time, generation), `ReferenceGrant` (`from`, `to`); a label, annotation or Secret value of the source is in no struct. A relist replaces what a watch held (an object deleted while the watch was down disappears); a `Delete` removes its key. |
 | MSH-28 | **E** (kind, `scripts/e2e.sh` section `msh_28`, objects of that section only; the pinned standard Gateway API CRDs are installed by the script). In two namespaces: the sidecar API answers a pod's token with the view of its own deployment, `403` for another; a destination of a `MimicConfig` into the other namespace is `ResolvedRefs: False` `RefNotPermitted` and absent from the view until a `ReferenceGrant` is created, present after, absent again after it is deleted; a held request returns `304` at the timeout; after a Deployment of the section is scaled, a held request answers on each change of the view (the new pod may first appear not ready), and following the ETags the view holding the new endpoint is served within the debounce plus 2 s of the endpoint becoming ready. |
-| MSH-29 | **E** (chart, `scripts/check-chart.sh`). The ClusterRole grants `get`, `list`, `watch` on `services`, `endpointslices`, `mimicconfigs`, `mimicworkloads`, `referencegrants` and `deployments` (the controller asks for their metadata only; RBAC cannot enforce it) and `patch` on `mimicconfigs/status`, nothing on `secrets` beyond the two named ones of the Role; `mesh.enabled` (default `true`) renders `MIMIC_MESH` `on`, `false` renders `off`; `mesh.clusterName`, `mesh.watchTimeout`, `mesh.debounce`, `mesh.viewCacheBytes`, `mesh.maxServices`, `mesh.maxEndpoints`, `mesh.maxViewBytes` and `mesh.maxWatches`, when set, render their variables; `helm lint --strict` passes; the default render is the golden file. |
+| MSH-29 | **E** (chart, `scripts/check-chart.sh`). The ClusterRole grants `get`, `list`, `watch` on `services`, `endpointslices`, `mimicconfigs`, `mimicworkloads`, `referencegrants` and `deployments` (the controller asks for their metadata only; RBAC cannot enforce it) and `patch` on `mimicconfigs/status`, nothing on `secrets` beyond the two named ones of the Role; `mesh.enabled` (default `true`) renders `MIMIC_MESH` `on`, `false` renders `off`; `mesh.clusterName`, `mesh.watchTimeout`, `mesh.debounce`, `mesh.viewCacheBytes`, `mesh.maxServices`, `mesh.maxEndpoints`, `mesh.maxViewBytes` and `mesh.maxWatches`, when set, render their variables; `helm lint --strict` passes; the default render is the golden file. (From §7.13, MTL-49) It also grants `list` and `watch` on `pods`. |
 | MSH-30 | **D** (security review). The route keeps the admission, authentication and authorisation of §7.2 (MSH-19); cross-namespace endpoints only through `mesh::policy::consents` (MSH-25); no Secret, label or annotation is read into the objects (MSH-27); memory is bounded by the view cache, the watch budget and the `Limits` (MSH-23, MSH-26); a held request holds no lock and is released when its connection ends. |
 | MSH-31 | **U** (sidecar configuration). Unset: `MIMIC_MESH` `off`, `MIMIC_MESH_STALE_AFTER` 60 s, `MIMIC_MESH_STARTUP_WAIT` 2 s, the `MIMIC_MESH_MAX_*` the `Limits` defaults. Exit 2 (FND-01) for: `MIMIC_MESH` other than `on`/`off`; a stale time below 1s or over 1h; a startup wait over 1m; `MIMIC_MESH_MAX_SERVICES` 0 or 100001; `MIMIC_MESH_MAX_ENDPOINTS` 0 or 1000001; `MIMIC_MESH_MAX_VIEW_BYTES` 1Ki or 512Mi. The retry delay: 1, 2, 4 … 30 s, times a factor of 0.5 to 1, never below 1 s. |
 | MSH-32 | **U** (table). The table of a view maps `<ClusterIP>:<port>` of each port of each Service (IPv4 and IPv6, an IPv4-mapped address as the IPv4 one) to its Service key and nothing else; a headless Service, a pod IP and a Service port that is not in `ports` have no entry; a view with `"mesh": false` gives an empty table and classifies nothing; before the first view every destination is `unscoped`; a table swapped while a lookup runs gives that lookup the old or the new table, never a mix. |
-| MSH-33 | **I** (sidecar against a fake sidecar API over TLS). The first request is `GET /v1/workloads/<MIMIC_WORKLOAD>/mesh?format=1` with the bearer token, `Accept-Encoding: gzip` and no `If-None-Match`; a `200` (plain or gzip) is applied (`mimic_mesh_view_services` and `_endpoints` equal the view's, INFO `mesh view applied` with `services`, `endpoints`, `etag`) and the next request carries its `ETag`, not before 100 ms; a `304` keeps the view (`not_modified`); the token file is read for each request (a changed token is the next bearer, no token in a log); an invalid view (not JSON, an unknown field, over a bound, a gzip body that expands past the bound) is `invalid`, WARN `mesh view rejected` once per streak, the previous view kept and the next request after a retry delay; a `5xx`, a `404`, a reset and an unreachable API are `error` with the retry delay (and `Retry-After` when longer), the view kept, the delay back to 1 s after a `200`. |
+| MSH-33 | **I** (sidecar against a fake sidecar API over TLS). The first request is `GET /v1/workloads/<MIMIC_WORKLOAD>/mesh?format=1` with the bearer token, `Accept-Encoding: gzip` and no `If-None-Match`; a `200` (plain or gzip) is applied (`mimic_mesh_view_services` and `_endpoints` equal the view's, INFO `mesh view applied` with `services`, `endpoints`, `etag`) and the next request carries its `ETag`, not before 100 ms; a `304` keeps the view (`not_modified`); the token file is read for each request (a changed token is the next bearer, no token in a log); an invalid view (not JSON, an unknown field, over a bound, a gzip body that expands past the bound) is `invalid`, WARN `mesh view rejected` once per streak, the previous view kept and the next request after a retry delay; a `5xx`, a `404`, a reset and an unreachable API are `error` with the retry delay (and `Retry-After` when longer), the view kept, the delay back to 1 s after a `200`. (From §7.13, MTL-40) The first request has `format=2`. |
 | MSH-34 | **I.** A view in which an object of the held view has a lower generation (top-level or of a Service) is `older`, not applied, and the next request follows after a retry delay; a view with equal or higher generations, or with objects the held one does not know or no longer has, is applied; an object deleted and created again (a `MimicConfig`, an EndpointSlice: new UID, generation 1) is another key and is applied; a stale replica serving the same older view again and again is refused every time (`older` each time, the view held kept). |
 | MSH-35 | **I.** The `mode` of an applied view is applied as a pulled mode (`mode changed`, `source: pull`, state file written); a view with `"mesh": false` applies it too; a view refused as invalid or older does not; with the controller silent a sidecar keeps its mode; with `MIMIC_MESH=off` no request to `/mesh` is made. |
 | MSH-36 | **I.** Persistence: an applied view is in `state/mesh.json` (written through a temporary file and a rename: no `mesh.tmp` is left); a restarted sidecar with a silent controller holds the view (`mimic_mesh_view_services`), applies no mode from it (a `mock` state file stays `mock`, a state file of `none` too), has `mimic_mesh_view_age_seconds` of at least the time since `fetchedAt` and writes WARN `mesh view stale` once when that is over `MIMIC_MESH_STALE_AFTER`; a file that does not parse, is over the bound, holds a view with an unknown field or is not a regular file is ignored with one WARN `mesh state ignored` and the sidecar starts without a view. |
@@ -10683,14 +11394,14 @@ backends (each answers its own name and the request fields that it received).
 | GW-42 | **U** (`gateway::attach` and `gateway::host`, hostnames). Effective hostnames for (listener, route): (none, none) gives `*`; (none, `[a.com]`) gives `a.com`; (`a.com`, none) gives `a.com`; (`*.example.com`, `[a.example.com]`) gives `a.example.com`; (`a.example.com`, `[*.example.com]`) gives `a.example.com`; (`*.example.com`, `[*.a.example.com]`) gives `*.a.example.com`; (`*.example.com`, `[a.example.com, b.org]`) gives `a.example.com` only. (`*.example.com`, `[example.com]`) and (`a.com`, `[b.com]`) give `NoMatchingListenerHostname`. `*.example.com` matches `a.example.com` and `a.b.example.com`. It does not match `example.com` or `aexample.com`. The request host of `API.Example.COM:8080` is `api.example.com`, of `api.example.com.` is `api.example.com`, and of `[::1]:80` is the IP literal `::1`. An empty authority and an authority that is `(invalid)` give no host. |
 | GW-43 | **U** (`gateway::table`, selection). On port 80 the listeners are `exact` (`api.example.com`), `wild` (`*.example.com`) and `any` (no hostname). Host `api.example.com` selects `exact`, `x.example.com` selects `wild`, `other.org` and `10.0.0.1` select `any`. If `exact` has no route for `/x`, a request to `api.example.com/x` gets no entry, also when a route of `any` matches `/x`. Inside one listener without hostname, a route with `hostnames: [shop.example.com]` and path `/` wins over a route with `[*.example.com]` and path `/cart`, for host `shop.example.com` and path `/cart`. For host `a.example.com` the second route wins. If the exact route has no match for the request, the wildcard route wins. Equal entries go to the oldest route. Property (`proptest`): the same view with routes and listeners in any order gives the same choice for any host and path. |
 | GW-44 | **U** (`gateway::view::build`). The input has a Gateway `shop/web` with two listeners on port 80 (`api.example.com` and none) and one on port 8080. It has three attached routes, one of them in `other` with `from: All`. The view is the golden JSON byte for byte. `services` holds only the backends and mirrors of the attached routes. A Service of `shop` that no route names is absent. A backend in `risk` without a ReferenceGrant is `{"invalid":true,"weight":<w>}` and `risk/*` is absent. With the grant, the Service is present. Endpoints `0.0.0.0`, `127.0.0.1`, `169.254.1.1`, `224.0.0.1`, `::`, `::1`, `fe80::1` and `ff02::1` are absent; `10.244.1.17` is present. `generations` holds the Gateway and each route. There is no `mode`, `cluster`, `mesh` or `admission`. Permuted inputs give the same bytes and `ETag`. |
-| GW-45 | **U** (`gateway::view`, bounds and `from_json`). With `Limits` of 1 Service passed to the controller's mesh views, the gateway view still holds 1024 Services. A 1025th Service is left out, and a route that names it is in `skippedRoutes` and in no listener. Routes that are larger than 4 MiB together: the youngest routes that do not fit are in `skippedRoutes`, and the view is at most 4 MiB. A route that fits only without its Services is left out and is in `skippedRoutes`. `GatewayView::from_json` reads every view of GW-44 back to the same bytes. It refuses: an unknown field at each level, `format` 2, port keys `0`, `65536` and `15100`, 65 listeners, the hostnames `API.example.com`, `a.*.com` and a 254-byte name, 17 `hostnames` in a route, a backend naming a Service that the view does not hold, a route hostname that is not valid, a Service with `routes`, an endpoint `::ffff:127.0.0.1`, and a document over 4 MiB. The builder leaves out a listener with an invalid hostname, gives no match to a route with an invalid hostname or with 17 `hostnames`, and leaves out the endpoints `::ffff:127.0.0.1` and `::ffff:169.254.1.1`. |
+| GW-45 | **U** (`gateway::view`, bounds and `from_json`). With `Limits` of 1 Service passed to the controller's mesh views, the gateway view still holds 1024 Services. A 1025th Service is left out, and a route that names it is in `skippedRoutes` and in no listener. Routes that are larger than 4 MiB together: the youngest routes that do not fit are in `skippedRoutes`, and the view is at most 4 MiB. A route that fits only without its Services is left out and is in `skippedRoutes`. `GatewayView::from_json` reads every view of GW-44 back to the same bytes. It refuses: an unknown field at each level, `format` 2, port keys `0`, `65536` and `15100`, 65 listeners, the hostnames `API.example.com`, `a.*.com` and a 254-byte name, 17 `hostnames` in a route, a backend naming a Service that the view does not hold, a route hostname that is not valid, a Service with `routes`, an endpoint `::ffff:127.0.0.1`, and a document over 4 MiB. The builder leaves out a listener with an invalid hostname, gives no match to a route with an invalid hostname or with 17 `hostnames`, and leaves out the endpoints `::ffff:127.0.0.1` and `::ffff:169.254.1.1`. (From §7.13, MTL-38) It also reads `format` 2, and refuses 3. |
 | GW-46 | **U** (`gateway::attach`, route status). A route has a Service parent and two Gateway parents. Its mimic entries are the §7.9 entry (`mimic.platform.io/mesh`) and two entries with `controllerName: mimic.platform.io/gateway-controller`, in `parentRefs` order. Each entry has its `parentRef` as written, `Accepted` and `ResolvedRefs` as GW-40 to GW-42 say, and `observedGeneration`. The entries of other controllers stay first and unchanged. `lastTransitionTime` follows RTE-14. A route with 33 parent entries in total gives no patch. |
 | GW-47 | **U** (`gateway::edge`). Each of these gives `400` `invalid-request`: `Content-Length` with `Transfer-Encoding: chunked`; `Transfer-Encoding: gzip, chunked`; `Transfer-Encoding: chunked` in HTTP/1.0; two `Host` fields; no `Host` in HTTP/1.1; `Host: exa mple`; the target `http://a.example.com/` with `Host: b.example.com`; HTTP/2 `host: b.example.com` with `:authority: a.example.com`; the paths `/a/../b`, `/a/./b`, `/..`, `/a/%2e%2E/b`, `/a/%2E/b`, `/a\b`, `/a%5cb` and `/a#b`. `Upgrade: websocket`, `Upgrade: h2c` and the method `CONNECT` give `501` `unsupported`. The paths `/a%2Fb`, `/a//b`, `/a/.b` and `/a/..b` pass unchanged. The field names `X-Mimic-Error`, `x-mimic-endpoint` and `Mimic-Load-Run` are stripped; `x-mimicry` and `mimic-load` are kept. |
 | GW-48 | **I** (controller, one watch). The controller runs with the gateway on, against the scripted API server of the gateway watch tests. Each replica opens exactly one `httproutes` list and watch during the run. A route change reaches the gateway view and `attachedRoutes` from that watch, within one publication. The reconciler gives the hub the accepted Gateways and their accepted listeners. A change of a Gateway's `status` alone publishes no snapshot. |
-| GW-49 | **I** (controller, `GET /v1/gateways/<gateway>/view`). The token of pod `web-mimic-7d4b9c8f5-x2x9z` in `shop` gets `200`, a body that `GatewayView::from_json` reads, and an `ETag`. With that `ETag` in `If-None-Match` the request is held. It gets `304` after `MIMIC_MESH_WATCH_TIMEOUT`, and `200` within the debounce after a route change. Pacing (as MSH-88) and gzip apply. The checks are in the order of §7.2: with `MIMIC_GATEWAY_NAMESPACES` empty `404` and no `TokenReview`; `format=2` gives `400`; `POST` gives `405`; no token gives `401`; the pod `cart-7d4b9c8f5-x2x9z` gives `403`, for `web` and for a Gateway that does not exist; a matching pod name for a missing, not accepted or foreign-class Gateway, or for a Gateway in a namespace that is not listed, gives `404`. A third held request of one pod gets `503` `watch_limit`, and the held gateway and mesh requests share one budget. |
+| GW-49 | **I** (controller, `GET /v1/gateways/<gateway>/view`). The token of pod `web-mimic-7d4b9c8f5-x2x9z` in `shop` gets `200`, a body that `GatewayView::from_json` reads, and an `ETag`. With that `ETag` in `If-None-Match` the request is held. It gets `304` after `MIMIC_MESH_WATCH_TIMEOUT`, and `200` within the debounce after a route change. Pacing (as MSH-88) and gzip apply. The checks are in the order of §7.2: with `MIMIC_GATEWAY_NAMESPACES` empty `404` and no `TokenReview`; `format=2` gives `400`; `POST` gives `405`; no token gives `401`; the pod `cart-7d4b9c8f5-x2x9z` gives `403`, for `web` and for a Gateway that does not exist; a matching pod name for a missing, not accepted or foreign-class Gateway, or for a Gateway in a namespace that is not listed, gives `404`. A third held request of one pod gets `503` `watch_limit`, and the held gateway and mesh requests share one budget. (From §7.13, MTL-39) `format=2` gives `200` with a view of format 2. `format=3` gives `400`. |
 | GW-50 | **I** (controller, status). The fake API holds a route with a Gateway parent `shop/web` and an entry of another controller. The controller sends one merge patch with the `resourceVersion` read. The patch keeps the other entry and adds the `mimic.platform.io/gateway-controller` entry. The Gateway gets one status apply with `attachedRoutes: 1` on the listener, and no object apply. When the route is deleted, `attachedRoutes` goes back to 0. A route whose parent names a Gateway of another class gets no patch. Two replicas converge on the same store. 10 more publications send no write. |
 | GW-51 | **I** (controller, objects). Before the webhook CA is loaded, the controller applies no gateway object. Once it is loaded, the Deployment apply has `MIMIC_CONTROLLER_URL`, `MIMIC_CONTROLLER_CA`, `MIMIC_GATEWAY_NAME` and the `mimic-token` volume and mount, equal to the GW-05 golden. A new CA gives one new Deployment apply. A change of routes gives no object apply. The controller binary exits 2 naming `MIMIC_GATEWAY_MAX_CONNECTIONS` for `560` with the default resources (560 × 384 KiB + 48 MiB is more than 256 MiB; the #456/#745 check of 560 × 384 KiB + 32 MiB admits it). |
-| GW-52 | **I** (gateway, view and configuration). With `MIMIC_CONTROLLER_URL`, `MIMIC_CONTROLLER_CA`, `MIMIC_GATEWAY_NAME=web` and a token file, the gateway requests `/v1/gateways/web/view?format=1`. Each request has `Authorization: Bearer` with the token read again (a changed file sends the new token), `If-None-Match` after the first view, and `Accept-Encoding: gzip`. `/readyz` answers `503` until a view is held, then `200`. Before the first view a request gets `404` `no-route`. A view with an unknown field is refused (`mimic_mesh_view_pulls_total{result="invalid"}`, one WARN `mesh view rejected`), and the view held stays. A view with an older generation is refused (`older`). The gateway writes no file. Each exits 2 naming the variable: `MIMIC_CONTROLLER_URL` without `MIMIC_CONTROLLER_CA`; without `MIMIC_GATEWAY_NAME`; `MIMIC_GATEWAY_NAME=Web_1`; `MIMIC_GATEWAY_STREAM_IDLE_TIMEOUT` `0s` and `2h`; `MIMIC_GATEWAY_DRAIN_DELAY` `61s` and `10s` with `MIMIC_SHUTDOWN_GRACE=10s`. Without `MIMIC_CONTROLLER_URL`, GW-18 to GW-20 pass unchanged. |
+| GW-52 | **I** (gateway, view and configuration). With `MIMIC_CONTROLLER_URL`, `MIMIC_CONTROLLER_CA`, `MIMIC_GATEWAY_NAME=web` and a token file, the gateway requests `/v1/gateways/web/view?format=1`. Each request has `Authorization: Bearer` with the token read again (a changed file sends the new token), `If-None-Match` after the first view, and `Accept-Encoding: gzip`. `/readyz` answers `503` until a view is held, then `200`. Before the first view a request gets `404` `no-route`. A view with an unknown field is refused (`mimic_mesh_view_pulls_total{result="invalid"}`, one WARN `mesh view rejected`), and the view held stays. A view with an older generation is refused (`older`). The gateway writes no file. Each exits 2 naming the variable: `MIMIC_CONTROLLER_URL` without `MIMIC_CONTROLLER_CA`; without `MIMIC_GATEWAY_NAME`; `MIMIC_GATEWAY_NAME=Web_1`; `MIMIC_GATEWAY_STREAM_IDLE_TIMEOUT` `0s` and `2h`; `MIMIC_GATEWAY_DRAIN_DELAY` `61s` and `10s` with `MIMIC_SHUTDOWN_GRACE=10s`. Without `MIMIC_CONTROLLER_URL`, GW-18 to GW-20 pass unchanged. (From §7.13, MTL-32) The gateway asks `format=2`, and `format=1` in the same pull after a `400`. `/readyz` answers `200` only with a view of format 2, and with a certificate or the mode `off`. A view of format 1 never gives `200`. The fake controllers of the other criteria with a view give format 2 with the mode `off`. |
 | GW-53 | **I** (gateway, hostname routing). The view has the three listeners of GW-43 with routes to the backends `exact`, `wild` and `any`. On HTTP/1 and on HTTP/2 with prior knowledge: `api.example.com`, `API.example.com.` and `api.example.com:80` reach `exact`; `x.example.com` and `a.b.example.com` reach `wild`; `other.org` and `10.0.0.1` reach `any`. `api.example.com/x` gets `404` `no-route` and reaches no backend. The `Host` that a backend receives is the one that the client sent. After the fake API serves a view in which the route of `exact` names `wild`, the next request to `api.example.com` reaches `wild`. |
 | GW-54 | **I** (gateway, weights and answers). A rule with the weights 90 (`a`) and 10 (`b`) sends between 7 % and 13 % of 2000 requests to `b`. The three pods of `a` each get requests (`mimic_mesh_endpoint_requests_total` above 0). A backend without endpoints gives `503` `no-endpoint`. A rule with only weight 0 gives `500` `no-backend`. An invalid backend gives `500` `invalid-backend`. Each of these answers has `content-length: 0` and an empty body. |
 | GW-55 | **I** (gateway, the mesh client applies). A pod that refuses connections is tried, then another pod answers (`attempts` 2). With every pod refusing, the last try goes to the ClusterIP (`mimic_mesh_fallbacks_total` grows), then the client gets `503` `connect-failed`. A rule with `timeouts.request: 200ms` and a backend that waits 1 s gives `504` `timeout`. A 100 % mirror sends one copy to the mirror backend, and the client gets the primary's answer only. A 100 % abort fault with status 503 gives `503` `fault-injected`. With `maxRequests: 1`, a second concurrent request gives `503` `breaker-open`. A trusted refusal `overloaded` of one pod is tried again on another pod. With the view older than `MIMIC_MESH_STALE_AFTER=1s`, requests still follow the routes and go to the ClusterIP of the drawn backend. |
@@ -11079,6 +11790,118 @@ recommended option, by the delegation of the maintainer. The maintainer can chan
 | DCP-22 | **E** (#896, first start in `mock`). The volumes are empty, the workloads file has `front` in `mock`, and Valkey answers only 20 s after its start. `docker compose up -d` exits 0. From its first call, `front` gets `599` with `x-mimic-miss`. `users` and `provider` get no request. |
 | DCP-23 | **I** (#887; the local listener with real Valkey). <ul><li>For an item without the three keys, a pull carries the three headers of §7.7, each with an empty value. After the item gets the keys, the next pull carries them.</li><li>A sidecar without the names pushes a report whose request header `x-badge` holds a value, and the item has `spec.discovery.redact: [X-Badge]`. The stored report holds the exchange and does not hold the value.</li></ul> **E** (after the part `refuse` of DCP-21, with no variable on the sidecar). The IP address of PostgreSQL and the host of the WebSocket are in `spec.mock.passthrough` of the workloads file. Within 30 s and with no restart, both work. Without the key, PostgreSQL does not answer again. |
 | DCP-24 | **I** (#891; the local listener with real Valkey). The workload of a request is valid, and no item of the workloads file has it as `spec.deployment`. <ul><li>The controller writes one WARN `sidecar workload is in no item of the workloads file` with `workload`, `items` (the first 10 `spec.deployment` of the file, in name order) and `total` (their number). The answer stays `403`.</li><li>A second request with the same name writes no WARN. After a request with this name is accepted, the next refusal writes one WARN again.</li><li>The controller holds at most 64 such names. A name over this limit writes no WARN.</li></ul> |
+
+### 12.53 MTL — Mesh identity, certificates and authority
+
+The spec text is §7.13. The design and the order of the steps are in `docs/design/mesh-security.md`. The threats are
+T-27 to T-32 and the data rows D-24 to D-27 of `docs/security/THREAT_MODEL.md`. Levels are as in §12.2, plus **F** (a
+fuzz target in the CI schedule of DSC-23), **B** (a benchmark that the main session runs) and **D** (a review). A
+*fake controller* and a *fake peer* are test servers that the test controls. Test names start with the criterion ID
+(`mtl_01_…`).
+
+**Older criteria that change.** The step that delivers the criterion in the last column changes the older text and its
+tests:
+
+| Change | Older criterion | Changed with |
+|---|---|---|
+| The marks, the readiness probe and the correction of the account. | INJ-02, INJ-03 | MTL-35 |
+| The read of the metadata of pods, and the account in the view. | INJ-12, MSH-16, MSH-29 | MTL-37, MTL-49 |
+| `format=2` gives `200`. `format=3` gives `400`. | MSH-19 | MTL-39 |
+| `format=2` gives `200` on the gateway view. `format=3` gives `400`. | GW-49 | MTL-39 |
+| The first request has `format=2`. | MSH-33 | MTL-40 |
+| The label value `mesh` for a pod of a StatefulSet, also in the selector of `/inject/pod`. | INJ-01, INJ-12 | STS-01 |
+| The canonical JSON and the `ETag` of format 2. | MSH-10 | MTL-39 |
+| `from_json` reads format 2, and refuses format 3. | MSH-12, GW-45 | MTL-38 |
+| The gateway asks `format=2`. `/readyz` needs a view of format 2, and a certificate or the mode `off`. | GW-52 | MTL-32 |
+| The PodMonitor and the job of the StatefulSets. | MON-01, MON-17, CHT-05 | STS-05 |
+
+**Decisions of the maintainer** (2026-12-24): the default mode is `permissive`; the controller can watch pods and asks
+for metadata only; a new pod is not ready without a certificate; StatefulSets are in v1 for the encryption and the
+access rules first; a StatefulSet joins the mesh only with a label in its pod template.
+
+| ID | Criterion |
+|---|---|
+| MTL-01 | **U** (`mimic-core` `mesh::identity`). The function that makes a SPIFFE ID and the one that parses it agree for each valid trust domain, namespace and service account. The parser refuses each of these: another scheme, an upper-case trust domain, a port, a user, a query, a fragment, a `%`, an empty segment, `..`, one segment more or less, another word than `ns` or `sa`, and more than 2048 bytes. |
+| MTL-02 | **I** (controller router, a fake `TokenReview`). `POST /v1/mesh/certificate` with a P-256 key answers `200`. <ul><li>The leaf has the form of §7.13 "Leaf certificate". Its only SAN is the URI of the namespace and service account of the token.</li><li>`notAfter` is 24 h after the issuance, and `notBefore` 1 h before it.</li><li>The leaf chains to `roots`. It does not chain to a root of §5 or to the webhook CA.</li><li>Two pods of one service account get the same identity and two serial numbers.</li></ul> |
+| MTL-03 | **I** (same). The request cannot choose the identity. A body with `namespace`, `service_account`, `identity` or a CSR gets `400`. The headers `Host` and `x-mimic-*` change nothing. A token of the account `a` always gets the identity of `a`, also when its pod has the name of a pod of another Deployment. |
+| MTL-04 | **I** (same, and the routers of the VM listener and of the local listener). Each row of §7.13 "Refusals" gives its answer. With `MIMIC_MESH=off`, the reviewer gets no call. A token bound to a Secret gets `403` on the pod listener. The VM listener and the local listener answer `404`. Requests over the rate get `429` with no `TokenReview`. |
+| MTL-05 | **I** (controller, fake API server). With a Secret with no data and no record, two replicas start at the same time. <ul><li>Both serve certificates of one root, and the Secret holds one valid authority.</li><li>The annotation on the Secret of the seed holds the SHA-256 of this root. It was written after the Secret. The seed did not change.</li><li>No replica signs before it read the Secret back.</li><li>With a valid Secret and no record, a replica writes the record and does not change the Secret.</li></ul> |
+| MTL-06 | **I** (same). A second authority never appears. <ul><li>The record holds a root, and the Secret is, in turn: absent, with no data, with a key of another certificate, with `ca.crt` outside `roots.pem`, and with an authority that the record does not know. Each case gives the `reason` of §7.13 "States" in at most 60 s, and also after a restart. The Secret is also absent once with no record.</li><li>In each case, the route answers `503` with `Retry-After: 30`, and `mimic_mesh_ca_ready` is 0. There is one ERROR line for each streak. `/readyz` stays `200`, and the webhook injects.</li><li>A read of the Secret or of the record gets `403`, `500` or a timeout. A controller that signed continues to sign with the same root. A controller that starts gives `unread`.</li><li>The controller sends no write to the Secret. When the first Secret is back, the route answers `200` with the first root.</li></ul> |
+| MTL-07 | **I** (sidecar binary, fake controller). The key stays in memory. <ul><li>The request holds only `public_key`, and two requests hold two different keys.</li><li>No file below `MIMIC_TRUST_DIR` holds the private key.</li><li>At start, the first request does not wait for a random delay. This is also true in `off`.</li></ul> |
+| MTL-08 | **U** (`mimic-core`, the random value and the times are inputs). The renewal time is between 7/24 and 8/24 of the time from the receipt to `notAfter`. The test uses lifetimes of 24 s and 24 h. The retry delays are those of §7.13 "Failed request". A clock that goes back gives no renewal storm: the next request comes after 1 s or more. |
+| MTL-09 | **I** (sidecar binary, fake controller with certificates of 24 s). The test runs in `off` and in `permissive`. <ul><li>The sidecar renews between 6.5 s and 8.5 s after each receipt. MTL-08 holds the exact limits. The times of a certificate have a resolution of 1 s, so its lifetime can be 23 s at the receipt.</li><li>With a controller that answers `503`, there is one WARN `mesh certificate request failed`, and `result="error"` increases. The old certificate stays in use until `notAfter`.</li><li>Then there is one ERROR `mesh certificate expired`. When the controller answers again, the sidecar holds a new certificate with no restart.</li></ul> |
+| MTL-10 | **I** (sidecar binary, fake controller). The sidecar refuses each of these answers, counts `invalid`, and keeps the certificate that it holds: a leaf for another key, a leaf that does not chain to `roots`, an expired leaf, a leaf with two URI entries, a leaf with `CA:TRUE`, no root, five roots, and a body over 64 KiB. |
+| MTL-11 | **I** (sidecar binary, fake controller). With a silent controller and the mode `permissive`: <ul><li>`/readyz` answers `200` as before this feature, and `/readyz/mesh` answers `503`.</li><li>After the first certificate, `/readyz/mesh` answers `200`. It still answers `200` after this certificate expired.</li><li>With `MIMIC_MESH_TLS=off` or `MIMIC_MESH=off`, `/readyz/mesh` answers `200` at once.</li><li>A sidecar in `off` with no certificate gets a view with `permissive`. `/readyz/mesh` still answers `200`.</li></ul> |
+| MTL-12 | **E** (kind, own namespace, `mesh.tls.mode: permissive`). The controller is scaled to 0. The test ends the sidecar container of a Ready pod, so that the kubelet restarts it. <ul><li>The app container does not restart for this cause, and the pod is not Ready.</li><li>The Service has no ready endpoint for this pod.</li><li>After the controller is back, the pod is Ready in at most 90 s.</li></ul> |
+| MTL-13 | **I** (controller, real Valkey). The token, the key of the authority and the key of the TLS seed are canaries. The test sends certificate requests that succeed and that fail. No line, metric, Valkey value or read API answer holds a canary or the body of a certificate. |
+| MTL-14 | **I** (controller router and two sidecars in one process, with a lifetime of 24 s that a field of the test configuration gives). The test does the procedure of §7.13 "Change of the authority", with a steady client in `strict`. <ul><li>No call fails in the three phases.</li><li>`missing.count` of the new root is 0 before the phase 2 starts.</li><li>The phase 3 starts one lifetime after the phase 2. `mimic_mesh_trust_root` then shows the new root only.</li><li>A `ca.crt` outside `roots.pem` gives `reason: invalid` and no new certificate.</li></ul> |
+| MTL-52 | **I** (sidecar binary, fake controller). The token and the private key are canaries. No line, metric, admin answer or file of the sidecar holds a canary or the body of a certificate. The same test runs for the gateway role and for `mimic-load` in the step that gives them a certificate. |
+
+### 12.54 MTL — Encryption between pods
+
+| ID | Criterion |
+|---|---|
+| MTL-15 | **U** (`mimic-core` `mesh::tls`). The decision of the receiver is a pure function of the mode, the port, the first bytes and the time since the accept. For each mode, the table of the test holds: a mesh ClientHello whole and in reads of 1 byte, a ClientHello of the app with another ALPN or none, HTTP/1, the HTTP/2 preface, other bytes, silence, app bytes first, and a mesh ClientHello after app bytes left. For app bytes first and a silent client, it holds the exact limits. In `permissive`, app bytes at 0 ms and at 99 ms after the accept leave at 100 ms. App bytes at 100 ms and at 500 ms leave at once. In `off`, no app bytes wait. |
+| MTL-16 | **I** (receiver, fake peer with a valid certificate, `off` and `permissive`; the step of MTL-19 adds `strict`). The decrypted stream follows §4.1. <ul><li>HTTP/1, `h2c`, gRPC, a WebSocket and TLS of the app inside the mesh connection work, byte for byte. A server-first protocol does so in `permissive` and `strict`.</li><li>Discovery records the same exchange as for a plain call. The access line has `mesh_tls: true` and the `peer`.</li><li>If the app refuses the connection, the peer gets the `503` `connect-failed` of §4.1 inside the mesh connection, with its three fields.</li></ul> |
+| MTL-17 | **I** (receiver, `off` and `permissive`). A TLS connection of the app with the ALPN `h2`, `http/1.1` or none reaches the app unchanged: the app sees the ClientHello of the client, byte for byte. A plain call gives the same results as before this feature (the PRX tests pass). |
+| MTL-18 | **I** (receiver, a server-first app that sends its bytes at the accept). MTL-15 holds the exact limits. <ul><li>In `off`, a plain silent client gets the first bytes of the app in less than 250 ms after the app sent them.</li><li>In `permissive`, it gets them 100 ms or more after the start of its connect, and in less than 300 ms. A client that sends first gets its answer.</li><li>In `permissive`, a peer with a mesh connection works, also with a delay of 300 ms in each direction. The delay also applies to the TCP handshake.</li><li>A mesh ClientHello that comes 300 ms after the accept gets a reset and `reason="late"`, in both modes. No byte of the app is sent twice.</li></ul> |
+| MTL-19 | **I** (receiver, `strict`, an app that counts its connections). Each of these gets no answer, and the app counts 0 connections: a plain HTTP request, TLS of the app, a client certificate of another root, and a client that is silent for 5 s. <ul><li>The certificate counts `failed` once, with `untrusted`. Each of the three others counts `refused` once (§9).</li><li>A valid peer is served, and the app counts 1.</li><li>On a port of `plainPorts`, the plain call is served.</li></ul> |
+| MTL-20 | **I** (the shared crate, both sides, a table of certificates). Each of these fails the handshake. The side that does the check gives this `reason` (§9): <ul><li>`untrusted`: another root, a CA as the leaf, no `serverAuth` or `clientAuth`, and no client certificate;</li><li>`expired`: an expired leaf, and a leaf that is not valid yet;</li><li>`invalid_identity`: no SAN, a DNS name only, two URI entries, and another trust domain;</li><li>`protocol`: TLS 1.2.</li></ul> Each certificate has one fault only. These rules also apply: <ul><li>A caller also refuses a valid leaf of another account, with `identity_mismatch`.</li><li>The peer gets no byte of the stream.</li><li>A second connection does a full handshake: there is no resumption and no early data.</li></ul> |
+| MTL-21 | **F.** One target feeds arbitrary bytes to the check of a certificate of the shared crate and to the parser of MTL-01. One target feeds arbitrary bytes and read sizes to the decision of MTL-15. There is no panic and no unbounded buffer. An accepted name always gives the same bytes back. |
+| MTL-22 | **I** (receiver). Two floods run, each from 10 source addresses: 1000 connections with half a ClientHello, then 1000 with a whole ClientHello and no more bytes. <ul><li>During each flood, a valid peer at another address is served in less than 1 s.</li><li>At most 256 handshakes run at once, and at most 16 for one address. A connection above a limit gets a reset. Half a ClientHello takes no slot.</li><li>A third run opens 16 connections from each of 17 addresses, each with a whole ClientHello and no more bytes. 256 handshakes run, and the 16 other connections get a reset. A valid peer at a new address also gets a reset. Before the 5 s end, the test closes one of the 256 connections. The valid peer is then served.</li><li>A reset above a limit counts `failed` with `limit`. The other connections with a whole ClientHello count `failed` with `timeout`, and end in at most 6 s.</li><li>In `permissive`, a connection with half a ClientHello stays open for more than 6 s, and gets the detection stall of §4.1. In `strict`, it gets a reset in at most 6 s.</li><li>The peak memory stays below the 128 MiB limit of the sidecar.</li></ul> |
+| MTL-23 | **U** (`mimic-core` `mesh::tls`). The decision of the caller is a pure function that gives the row of §7.13 "Decision". For a Service port, it also gives the permitted endpoints and the permitted fallback. The test holds each row, for a port with all, some and none of its endpoints marked, with a pending endpoint, and with no endpoint. Property: for a marked or pending address that is not of the own pod, no input but the mode `off` or the port 15100 gives plain. |
+| MTL-24 | **I** (sidecar binary, fake controller, marked fake pods that accept only mesh connections and record the first bytes). Each path of §7.13 "The caller" gets its answer, and no pod and no ClusterIP receives a plain byte. <ul><li>The paths are: HTTP/1, `h2c`, intercepted TLS, passed-through TLS, client-first TCP, a silent client, the port 5432, a first `Upgrade`, a first `CONNECT`, an incomplete prefix, a head over 16 KiB, a passthrough and a relayed connection in `mock`, and a mirror copy.</li><li>The same list passes with `"mesh": false` in the view, for the paths that this value permits.</li><li>The same list passes for a port with one marked and one pending endpoint: only the marked pod gets connections.</li><li>In `mock`, a mocked call opens no connection.</li></ul> |
+| MTL-25 | **I** (same). Silence never gives plain. No ClusterIP and no pod receives a plain byte in these cases: <ul><li>After a first view of format 2, the controller answers, in turn: nothing until the view is stale, `404`, `503`, a view that does not parse, and only `format=1`. Calls continue on mesh connections.</li><li>A view of format 1 adds an endpoint. It gets no connection. The next view of format 2, at most 60 s later, marks it, and it gets mesh connections.</li><li>A view of format 1 has `"mesh": false`. A call to the ClusterIP of a Service with marked pods uses a mesh connection.</li><li>With a stale view, a direct call to a marked pod of a headless Service uses a mesh connection. A direct call to an unmarked endpoint of a strict Service is refused.</li><li>Each endpoint of a port is pending. A call waits, and is answered when a new view marks one. With no new view, it fails at the end of `MIMIC_MESH_CONNECT_TIMEOUT`.</li><li>The start value is `strict`, the controller is silent, and there is no file. Each outbound connection closes after 10 s. A call of the app on the loopback interface works.</li></ul> |
+| MTL-26 | **I** (same). Failed handshakes. <ul><li>With one of three marked pods that gives the certificate of another account, each request is answered `200` by the other pods. `mimic_mesh_retries_total{reason="connect_failed"}` and `mimic_mesh_tls_failures_total{reason="identity_mismatch"}` increase. This pod gets no plain connection.</li><li>With each pod failing and all endpoints marked, the last try is a mesh connection to the ClusterIP. It succeeds if the pod behind it has one of the expected accounts. If the ClusterIP answers with plain bytes, the app gets `503`.</li><li>With one unmarked and one marked endpoint, both failing, there is no connection to the ClusterIP, and the app gets `503` `connect-failed`.</li></ul> |
+| MTL-27 | **I** (same). A Service port with no endpoint, in `permissive`: HTTP gets `503` `no-endpoint`, and TCP is closed. No connection goes to the ClusterIP. The result is the same with a stale view, and when an earlier view had a marked endpoint. In `off`, the behaviour of §7.9 does not change. |
+| MTL-28 | **I** (same). Without a valid certificate, no call becomes plain. <ul><li>With an expired certificate, an HTTP call to a marked pod gets `503` `connect-failed`, and a TCP call a reset. The pod gets no connection.</li><li>With a first certificate that comes 500 ms after the start of a call, the call is answered.</li><li>After a renewal, new mesh connections present the new certificate. An open connection continues.</li><li>Calls to unmarked pods still work.</li></ul> |
+| MTL-29 | **I** (same). A new view gives another account to the address of a pod with idle connections. The next request opens a new connection with the new expected account. The sidecar sends nothing on the old connections and closes them. With 100 calls at once to one address, at most 8 handshakes run at once, and each call is answered. |
+| MTL-30 | **I** (same). A call to the address of a marked pod is one mesh connection, with no retry on failure. A call to a pending address waits, then fails. A call to the port 15100 of a marked pod is plain, and so is a call to an address with no entry that is not an endpoint of a strict Service. A direct call to an unmarked endpoint of a strict headless Service is refused, and the pod gets no connection. An address with an entry of another namespace gets a mesh connection only on the ports of §7.13 "Two namespaces". |
+| MTL-31 | **I** (same). Routing results. With no marked, pending or strict entry in the view, the sidecar starts no handshake. The MSH, RTY, RTE, CBR and FLT tests that check the selected pod, the tries and the answers pass with no change, MSH-86 included. The one exception is a port with no endpoint (MTL-27). In `off`, these tests also pass with marked pods in the view, and the sidecar starts no handshake. A stale view, an opaque port and a failed connect are in this list. In a Service with one marked and one unmarked pod in `permissive`, each gets its kind of connection. |
+| MTL-32 | **I** (gateway role, fake controller, a fake pod that accepts only mesh connections). The gateway asks `format=2`, gets a certificate of `<namespace>/default`, and reaches the pod. `/readyz` follows §7.13 "Readiness": <ul><li>With a view of format 2 in `permissive`, it answers `503` without a certificate, and `200` with one.</li><li>With a view of format 2 in `off`, it answers `200` without a certificate. A request to a pod that accepts plain connections then gets its answer at once.</li><li>With views of format 1 only, it answers `503`, with and without a certificate. No pod receives a plain byte.</li><li>After the first `200`, a view of format 1 and an expired certificate do not change the answer.</li></ul> The generated Deployment is the same bytes as before, so the policy `<release>-gateway` does not change. |
+| MTL-33 | **I** (controller, `mimic-load`, a target that accepts only mesh connections). A load test succeeds. <ul><li>The load token gets a certificate of `<namespace>/default` on the route of its own run. It gets `403` for the pod name of another Job, and `404` for an ended run.</li><li>It gets `401` on `/v1/mesh/certificate`.</li><li>A target that is not in the pod cache is not in the targets answer, and gets no connection. It comes back when the cache holds its pod.</li><li>The Job is the same bytes as before, so the policy of LDT-17 does not change.</li></ul> |
+| MTL-34 | **E** (kind, own namespace, `mesh.tls.mode: permissive`). A container with `NET_RAW` in the pod of the receiver captures the interface of the pod. The client sends a canary in the path, the headers and the body, over HTTP/1, `h2c`, a WebSocket and the port 5432. <ul><li>The capture holds the ClientHello of `mimic-mesh/1` and no canary.</li><li>The controller is scaled to 0 for 3 min, so the views are stale. The calls still work, and the capture holds no canary.</li><li>Control: with the client sidecar in `off`, the capture holds the canary.</li></ul> |
+| MTL-53 | **E** (kind, own namespace). The one pod of a Deployment calls its own Service, over HTTP and over a client-first TCP protocol. Each call is answered in `permissive`, and in `strict` from the step of MTL-47. The capture of MTL-34 on the interface of the pod holds no canary of these calls. |
+
+### 12.55 MTL — Marks, view, modes and operation
+
+| ID | Criterion |
+|---|---|
+| MTL-35 | **U** (`mimic-core` `inject`). With the mesh on, the patch adds the two marks, `MIMIC_MESH_TLS` and the readiness probe `/readyz/mesh`. The start value is an input of the function. The startup and liveness probes do not change. <ul><li>A pod with no `serviceAccountName` gets the account `default`. A name of 253 characters is kept whole.</li><li>`mimic.platform.io/plain-probes` lists an unresolved `tcpSocket` probe and an `httpGet` hook, and is absent without them.</li><li>A second call for an injected pod gives an empty patch. If the account changed, the patch only corrects the annotation.</li><li>With the mesh off, or for a skipped pod, there is no mark.</li></ul> |
+| MTL-36 | **E** (kind, the policy `<release>-mesh-marks`). As a user with full rights on pods, each of these is refused: <ul><li>a change or a removal of a mark, through `pods` and through `pods/status`;</li><li>an addition of a mark to a running pod;</li><li>a new pod with marks and no `mimic-sidecar`, with one mark only, or with the account of another service account;</li><li>a binding with a mark key in its labels or annotations, through `pods/binding` and `bindings`.</li></ul> Each of these is admitted, for a marked pod and for a pod with no labels and no annotations: the creation, the binding by the default scheduler, a status update of the kubelet, `kubectl debug`, a resize, an eviction, the removal of a finalizer, and a change of another annotation. A pod in a namespace that the webhook excludes is created as before. |
+| MTL-37 | **U** (`mimic-core` `mesh::view`). Format 2 follows §7.13 "Join". <ul><li>`identities` holds marked pods that are ready and not ready, and the pods of a headless Service.</li><li>A pod that is not in the cache, or that has another UID, gives a pending address. An endpoint with no `targetRef`, or with a `targetRef` of another kind, is unmarked.</li><li>For two pods with one address in one namespace, the rule of §7.13 decides, for each order of the inputs. A marked and an unknown pod give a pending address only, and `from_json` accepts the view. A marked pod and a newer unmarked pod give the entry of the marked pod.</li><li>Two namespaces: an EndpointSlice of the consented namespace `pay` holds the address of a pod of `shop`. For the callers of `shop`, the entry of `shop` does not change, and `pay` has no entry for this address. If the pod of `shop` is unmarked, it stays unmarked.</li><li>A namespace that did not consent gives no entry (MSH-03, MSH-04).</li></ul> |
+| MTL-38 | **U** (same). `strict` follows the two cases of §7.13. The bounds of §7.9 hold: a Service that does not fit leaves with its entries, and the count is the number of its marked pods. The output is the same bytes for each order of the inputs. `from_json` refuses in format 2: an unknown field, an address or an account that is not valid, an address in `identities` and `pending` of one namespace, an unknown mode, a port 0, 17 `plainPorts`, and a document over the bounds. |
+| MTL-39 | **I** (controller router, fake API server). `format=1` gives the bytes of a golden file made before this feature. `format=2` has an `ETag` that starts with `"2-`. `format=3` gets `400`. The same holds for the gateway view. <ul><li>Until the list of pods is complete, the two formats get `503`.</li><li>The watch asks for metadata only, with the field selector of §7.13. The cache holds only the fields of §7.13 "Pod cache": a canary in another annotation is not in it.</li><li>A pod that becomes `Succeeded` leaves the cache.</li></ul> |
+| MTL-40 | **I** (sidecar binary, fake controller). With `400` to `format=2`, the sidecar gets `format=1` in the same pull, writes the WARN once, and asks `format=2` again in at most 60 s. This is also true when the controller holds each request for 10 min. It keeps the identities and the mode of the last format 2, also after a restart. A `state/mesh.json` of format 1 that an older sidecar wrote is read. |
+| MTL-41 | **U** (`mimic-core`). The mode in force is a pure function of the start value, the saved value, the last view and the time. Before the first view of format 2, it is the strictest value. With no readable file, it is the start value. After it, the view decides. No other input gives `off`. The function also gives, for each change of §7.13 "Change of the mode", what the receiver accepts and what the caller sends at each time. |
+| MTL-42 | **I** (a sidecar in the test process as receiver, as in MTL-14, with a clock that the test controls). When a view changes `strict` to `off` or to `permissive`, the receiver serves a plain call at once. When a view changes `off` to `strict`, it serves plain calls for 120 s, then refuses them. When a view changes `permissive` to `strict`, it refuses them at once. |
+| MTL-43 | **U** (`mimic-core` `mesh::policy`) and **E** (`scripts/check-chart.sh`). `spec.mesh.tls` follows §7.13 "One workload". <ul><li>CEL refuses the mode `off` and `permissive`, 17 ports, a port twice, and the field on a Service target.</li><li>The effective mode is never lower than the chart value. With the chart value `off`, it is `off`, and the condition has the reason `MeshTlsOff`.</li><li>The start value for the webhook is the effective mode. With an incomplete `MimicConfig` list, it is `strict`, and `off` with the chart value `off`. For no input is it weaker than the effective mode.</li></ul> |
+| MTL-44 | **I** (sidecar and gateway role with a fake controller; controller router with real Valkey). Each pull of a view carries the `Mimic-Mesh-Tls` of §7.13 "Header". The controller stores it under the namespace and the pod of the token. <ul><li>A header of 129 bytes, with an unknown field, with five roots, or sent twice is ignored, with one WARN. The answer is the same `200` or `304`.</li><li>The report is gone after its time. With Valkey stopped, the views and the certificates still work.</li><li>An older sidecar that sends no header gets the same answer as before.</li></ul> |
+| MTL-45 | **U** (`mimic-core`) and **I** (controller UI router). `GET /v1/mesh/tls` and the condition `TlsApplied` follow §7.13 "Status". <ul><li>Each rule of "Workload of a pod" gives its workload.</li><li>One marked pod or one gateway pod with an old mode or no report makes `converged` `false`, and `enforced` of its workload `false`. One pod with no valid certificate makes `certificates` `false`.</li><li>`roots` gives, for each root, the count and the names of the pods in `held` and in `missing`.</li><li>One pod without a sidecar in a strict workload makes `enforced` `false`, with the reason `PodsNotMarked`.</li><li>`strictWouldRefuse` is the sum of the plain connections. `plainPorts` and `plainProbes` are listed. The loopback, `Host` and header rules of §7.5 apply.</li></ul> |
+| MTL-46 | **I** (sidecar and controller). The metrics and the lines of §9 "Mesh identity and mTLS" about the authority and the certificates appear in the case that each one describes. They have these labels and fields only. |
+| MTL-47 | **E** (kind, own namespace, `mesh.tls.mode: permissive`). A `MimicConfig` makes the callee `strict`. <ul><li>A meshed client, a gateway and a load test are served. A pod without a sidecar gets no answer, and the app logs no connection.</li><li>The pod stays Ready: its probes pass. A plain scraper reads a port of `plainPorts`.</li><li>The controller is scaled to 0, and the sidecar container restarts. A plain call is still refused.</li><li>After the callee runs one pod with no sidecar, the meshed client sends it nothing, and `enforced` is `false`.</li></ul> |
+| MTL-48 | **E** (kind). Upgrade and return, with a steady client. <ul><li>From the last release to this version, each Deployment restarts in turn. No call fails, with old and new sidecars on both sides.</li><li>With `strict`, then the procedure of §7.13 "Return to an older version", no call fails, and `converged` was `true` before the rollback.</li></ul> |
+| MTL-49 | **E** (`helm template`, `scripts/check-chart.sh`, `kubectl auth can-i`, and kind). The chart renders the Secret with no data and the variables of §10.2. <ul><li>The controller gets `list` and `watch` on `pods`, and no `get`, `create`, `patch` or `delete` on them. It gets `get` and `update` on the one new Secret by name.</li><li>With `mesh.enabled: false`, none of these rules exists, `MIMIC_MESH_TLS` is `off`, and the Secret is still rendered with `helm.sh/resource-policy: keep`.</li><li>An unknown `mesh.tls.mode` fails the render. So does a value of §7.13 "Values that are not delivered", and the controller exits 2 for it.</li><li>The root in `mesh authority loaded` stays the same after each of these: an upgrade; `mesh.enabled` `true`, `false`, `true`; a rollback to the last release, then an upgrade; `helm uninstall`, then an install.</li></ul> |
+| MTL-50 | **B** (`scripts/bench.sh`, `scripts/bench-controller.sh`). The report compares `off` and `permissive`, with each pod marked, for HTTP/1 and gRPC. It gives p50, p99, and the CPU and the memory of the sidecar. It also gives the memory of the controller with 10 000 pods, and the certificates per second of one replica. The numbers are published before the default changes. |
+| MTL-51 | **D** and **E**. The default of `mesh.tls.mode` becomes `permissive` in the chart. The golden render changes. A default install on kind encrypts a call between two injected pods with no configuration. The user pages explain the modes, the readiness rule, the exceptions and the limits of §11.1. They give the procedures to change the mode and the authority, to return to an older version, and to delete the Secret after an uninstall. |
+| MTL-54 | **I** (two sidecars in the test process, as in MTL-14, a fake controller, a clock that the test controls). Changes of the mode, with a steady HTTP client. <ul><li>The two sidecars are in `off` with a certificate. The caller gets `permissive`, and then the controller is silent for the two. Each answer is `200`. The calls use mesh connections, and the receiver is still in `off`.</li><li>From `permissive` to `off`, the caller sends mesh connections for 120 s, then plain. The header has the old mode until then. If the view returns to `strict` after 60 s, the caller never sends plain.</li></ul> |
+| MTL-55 | **I** (sidecar, gateway role, `mimic-load`). The test covers the metrics and the lines of §9 "Mesh identity and mTLS" about the connections, the view and the mode. Each appears in the case that it describes. They have these labels and fields only. 1000 refused plain connections in 1 s give at most 2 WARN lines, and `suppressed` gives the others. |
+
+### 12.56 STS — StatefulSets in the mesh
+
+The spec text is §7.13 "StatefulSets". **Decision of the maintainer, 2026-12-24:** a StatefulSet joins the mesh only with
+the new label value `mesh` in its pod template. The reason is that behind the sidecar a database sees each client with
+the address of its own pod (§11.1). The other option was the injection by the labels of a Deployment.
+
+| ID | Criterion |
+|---|---|
+| STS-01 | **U** (`mimic-core` `inject`) and **E** (`scripts/check-chart.sh`). The selection follows the table of §7.13 "Opt-in", for each namespace label and pod label. In a namespace `selected`, a `MimicWorkload` with the name of the StatefulSet does not select its pod. <ul><li>A pod name that is not `<owner>-<ordinal>`, an owner of the group `example.com`, and an owner that is not the controller give `unsupported-owner`.</li><li>With the mesh off, each pod of a StatefulSet gives the result of INJ-01 before this feature.</li><li>The decision for a pod with another owner does not change, also with the value `mesh`.</li><li>The webhook `/inject/pod` selects the values `enabled` and `mesh`. The selectors of the two other webhooks do not change.</li></ul> |
+| STS-02 | **U** (same). The patch has the parts of §7.13 "Patch" and no other part. The app containers change in their probes only: no variable and no mount is new. There is no `mimic-trust-<n>`. If the pod template has the label `mimic.platform.io/deployment`, the patch removes it. The same pod gives the same bytes. |
+| STS-03 | **U** (`mimic-core` `identity`) and **I** (controller router). The pod names of the StatefulSet `db` are `db-0`, `db-7` and `db-4294967295`. The function refuses `db-07`, `db--1`, `db-x`, `db`, 11 digits, and the pod of another name. The route of `db` gives its view to `db-0`, and `403` to `web-0`. `format=1` gets `400`. The namespace always comes from the token. |
+| STS-04 | **I** (sidecar binary with a fake controller; controller with real Valkey). With `MIMIC_WORKLOAD_KIND=StatefulSet`, the controller gets requests only on the view route of the StatefulSet and on `/v1/mesh/certificate`. <ul><li>A state file with `mock` changes nothing: a call reaches its real destination. Another value of the variable exits `2`.</li><li>A push, an egress pull and an intermediate request with the token of `db-0` get `403`. Valkey holds only its report of §7.13 "Store".</li></ul> |
+| STS-05 | **U** (`mesh::policy`) and **E** (`helm template`, `scripts/check-chart.sh`). A target `apps/StatefulSet` accepts `destinations`, `mesh.enabled` and `mesh.tls`. CEL refuses `admission` for it. <ul><li>The target is found when the cache holds one pod of it, else `TargetNotFound`. A Deployment and a StatefulSet of one name are two targets.</li><li>The chart gives no rule on `statefulsets`. The PodMonitors and the `prometheus.yml` have the target `<release>-sidecar-statefulset` of §7.13 "Monitoring". The other targets do not change.</li></ul> |
+| STS-06 | **I** (controller). With a StatefulSet `db` and no Deployment `db`: a `MimicWorkload` for `db` with the mode `mock` has `ModeApplied` `False`, `StatefulSetNotSupported`. A `MimicLoadTest` for `db` is `Failed` with the same reason, and no Job exists. With a Deployment `db` also present, the two objects act on the Deployment as before. |
+| STS-07 | **E** (kind, own namespace with the label `enabled`, Pod Security `privileged`). A StatefulSet of 3 pods has a headless Service, a volume claim and a server-first app. <ul><li>With no pod label, and with the pod label `enabled`, its pods have no sidecar and the annotation `statefulset-needs-mesh-label`. This is also true for a pod that is deleted and created again.</li><li>With the pod label `mesh`, the pods become Ready in order. The data of the volume stays after a restart.</li><li>A meshed client reaches each pod by its DNS name on a mesh connection. The pods reach each other in the same way.</li><li>A pod reaches its own Service, in `permissive` and in `strict`. With `strict`, a pod without a sidecar gets no answer.</li><li>The app logs the peer address of a remote client. It is the address of its own pod (§11.1).</li></ul> |
 
 ## 13. Test strategy
 

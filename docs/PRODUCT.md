@@ -71,7 +71,8 @@ Last release: `v1.0.0-beta.1.rc.1` (2026-12-24), the first release candidate of 
 ## Now
 
 1. **The first beta (#874).** Publish and check the release candidate. A failure in real use comes before all other work.
-2. **The two bugs that can make a call real or stop a pod:** #900 and #890.
+2. **The bug that can make a call real:** #900. One case is still open: the first start of a pod while the controller does
+   not answer.
 3. **The benchmark** against Istio and Linkerd (#844).
 
 [`docs/agents/project-state.md`](agents/project-state.md) has the full list, with the decisions of the maintainer.
@@ -80,6 +81,25 @@ Last release: `v1.0.0-beta.1.rc.1` (2026-12-24), the first release candidate of 
 
 - The issues with the labels `P1` to `P3`, in bundles.
 - The proof that application traces cross mimic (#876).
+
+## The stable v1: a secure mesh
+
+The maintainer decided on 2026-12-24 that the stable v1 has a secure mesh. The beta stops when this work is done, in this
+order:
+
+1. Correct the safety bugs. #890 and #865 are corrected. #900 has one open case.
+2. Give each workload an identity: a short-lived certificate for its service account, with automatic rotation.
+3. Encrypt the traffic between meshed pods (mTLS). First, a mode that accepts cleartext and mTLS. Then, a strict mode.
+   Discovery and mock must continue to work.
+4. Add authorization policies by identity, then by method and path, with a mode that only reports.
+5. Include the calls between namespaces in the mesh by default. Today a workload must declare them.
+6. Complete the gateway: HTTP/2 over TLS (#816) and redirects.
+7. Prove that application traces cross mimic (#876).
+8. Make the format of the custom resources stable. They are `v1alpha1` today.
+9. Publish the benchmark (#844), measured again with mTLS.
+
+The design of the items 2 and 3 is [`design/mesh-security.md`](design/mesh-security.md), and their contract is `docs/SPEC.md`
+§7.13. None of the items 2 to 5 exists today. Until they are delivered, the documentation must say that mimic has no mTLS.
 
 ## Later (roadmap, not scheduled)
 
@@ -91,7 +111,7 @@ Last release: `v1.0.0-beta.1.rc.1` (2026-12-24), the first release candidate of 
 
 **Not goals now:** replacing Istio, Linkerd or Envoy; a general gateway for every protocol;
 perfect automatic anonymisation of personal data; a full environment simulation from stateless
-replay; mTLS or zero-trust claims before workload identity is enforced; a new database or broker
+replay; mTLS or zero-trust claims before the mesh enforces workload identity; a new database or broker
 without a measured need.
 
 ## How we work
