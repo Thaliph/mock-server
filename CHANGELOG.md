@@ -13,6 +13,8 @@ All notable changes to mimic are documented in this file. The format follows
   workloads file, with the names that the items name. Before, only the INFO line of the request said `forbidden`.
 - **Mode (#900).** A sidecar gets its mode also when the controller cannot reach Valkey. Before, a service in `mock` whose
   sidecar never got a first answer stayed in `discovery` and made real calls.
+- **Mode.** When the controller lists the `MimicWorkload`s again, a service in `mock` no longer looks like `none` for a
+  moment. Before, a sidecar that asked in that moment made real calls until its next pull.
 - **Webhook (#890).** More than 64 names in `spec.discovery.redact`, over several `MimicWorkload`s of one deployment, no longer
   stop its new pods. A pod takes up to 1024 names.
 - **Gateway (#865).** After a change of the listeners, `Programmed` is `True` only when no old pod is left. Before, it could

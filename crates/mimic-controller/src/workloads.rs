@@ -133,7 +133,19 @@ impl WorkloadCache {
         }
     }
 
-    /// Replaces the whole content after a (re)list and marks the cache synced.
+    /// Takes the whole content of `list` after a (re)list and marks the cache synced, in one step
+    /// (MCK-22): a reader never sees a `MimicWorkload` without its mode.
+    fn adopt(&self, list: WorkloadCache) {
+        let mut state = list
+            .state
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.synced = true;
+        *self.write() = state;
+        self.changed();
+    }
+
+    /// Replaces the whole content by workloads with the default mode and marks the cache synced.
     pub fn replace(&self, items: impl IntoIterator<Item = Entry>) {
         let mut state = self.write();
         state.items = items
@@ -487,7 +499,7 @@ pub async fn watch(client: kube::Client, cache: Arc<WorkloadCache>) {
     let api = Api::<DynamicObject>::all_with(client, &resource);
     let mut events =
         std::pin::pin!(watcher::watcher(api, watcher::Config::default()).default_backoff());
-    let mut listing = Listing::default();
+    let mut listing = WorkloadCache::new();
     while let Some(event) = events.next().await {
         match event {
             Ok(event) => on_event(&cache, &mut listing, event),
@@ -496,27 +508,14 @@ pub async fn watch(client: kube::Client, cache: Arc<WorkloadCache>) {
     }
 }
 
-/// What a list under way gave so far.
-#[derive(Default)]
-struct Listing {
-    items: Vec<Entry>,
-    objects: Vec<DynamicObject>,
-}
-
-fn on_event(cache: &WorkloadCache, listing: &mut Listing, event: Event<DynamicObject>) {
+/// Applies one event to `cache`. `listing` holds what a list under way gave so far: it takes the
+/// place of the content in one step at its end.
+fn on_event(cache: &WorkloadCache, listing: &mut WorkloadCache, event: Event<DynamicObject>) {
     match event {
-        Event::Init => *listing = Listing::default(),
-        Event::InitApply(object) => {
-            if let Some(found) = entry(&object) {
-                listing.items.push(found);
-                listing.objects.push(object);
-            }
-        }
+        Event::Init => *listing = WorkloadCache::new(),
+        Event::InitApply(object) => apply(listing, &object, vm_of(&object)),
         Event::InitDone => {
-            cache.replace(std::mem::take(&mut listing.items));
-            for object in std::mem::take(&mut listing.objects) {
-                apply(cache, &object, vm_of(&object));
-            }
+            cache.adopt(std::mem::take(listing));
             tracing::info!("MimicWorkload cache synced");
         }
         Event::Apply(object) => apply(cache, &object, vm_of(&object)),
