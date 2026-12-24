@@ -274,7 +274,7 @@ async fn run(
         tls.trust_dir.clone(),
         tls_metrics,
     )
-    .following(mode);
+    .following(mode.clone());
 
     // The listeners are bound before the admin listener serves, so `/readyz` answers 200 only
     // once they accept connections.
@@ -364,8 +364,19 @@ async fn run(
     } else {
         grace
     };
+    // Ready for systemd once the mode is known. In one task with the drain: `READY=1` never follows
+    // `STOPPING=1` (spec §7.11).
+    let known = mode.clone();
     let drain = async {
-        shutdown.clone().wait().await;
+        let mut stop = std::pin::pin!(shutdown.clone().wait());
+        tokio::select! {
+            biased;
+            () = &mut stop => {}
+            () = known.becomes_known() => {
+                send_notify(notify_socket.as_deref(), "READY=1");
+                stop.await;
+            }
+        }
         send_notify(notify_socket.as_deref(), "STOPPING=1");
         let begun = std::time::Instant::now();
         shared.drain(drain_grace).await;
@@ -378,13 +389,21 @@ async fn run(
         }
     };
     // Ready once the listeners accept connections and the first view is in, or has been waited
-    // for (spec §7.9).
+    // for (spec §7.9). An external sidecar, once its mode is known (spec §7.11, #900): the app then
+    // starts after it.
     let readiness = match mesh_state {
         Some(state) => Readiness::new(move || {
             let state = state.clone();
             async move { state.ready() }
         }),
-        None => Readiness::always(),
+        None => Readiness::new(move || {
+            let known = mode.known();
+            async move {
+                known
+                    .then_some(())
+                    .ok_or_else(|| "waiting for the mode".to_string())
+            }
+        }),
     };
     let mut admin_router = admin::router(metrics, readiness)
         .merge(probes::router(Arc::new(probes)))
@@ -393,7 +412,6 @@ async fn run(
     if let Some(load) = &load {
         admin_router = admin_router.merge(load.router());
     }
-    send_notify(notify_socket.as_deref(), "READY=1");
     let (served, ()) = tokio::join!(
         admin::serve_until(listener, admin_router, grace, shutdown.clone().wait(),),
         drain

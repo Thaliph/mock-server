@@ -243,6 +243,10 @@ does not change. These addresses stay direct, so mimic never records a metadata 
 
 A metadata service at another address is captured.
 
+At its first start, the sidecar does not know its mode: `spec.mode` comes from the controller. Until the controller
+answers, the sidecar is not ready, and the application waits for it. After 90 seconds, systemd starts the sidecar
+again and starts the application. Its calls are refused, never real, until the controller answers.
+
 An application reads its trust bundle when it starts. If the sidecar cannot get its root certificate in 10 s at
 its first start, it does not intercept TLS. In `discovery`, these calls stay live and are not recorded. In `mock`,
 the sidecar closes them. The sidecar writes `root not available`. When it writes `root saved, restart to
@@ -299,7 +303,12 @@ about 30 minutes it does not intercept TLS, until it gets a new certificate. If 
 outage, it intercepts no TLS and records nothing until the controller answers. In `discovery`, the calls then stay live.
 In `mock`, the sidecar closes them.
 
-**A restart of the sidecar.** With a saved root, the sidecar is ready before it gets its certificate from the
+**If the controller did not answer yet since the installation,** the sidecar has no mode. It refuses the calls of the
+application: an HTTP call gets the status `599`, and the sidecar closes the other connections. Only the destinations
+of the variable `MIMIC_MOCK_PASSTHROUGH` stay real. `/readyz` answers `503`. To run without the controller, set
+`MIMIC_MODE` in `/etc/mimic/mimic.env` to the mode that you want until its first answer.
+
+**A restart of the sidecar.** With a saved root and a saved mode, the sidecar is ready before it gets its certificate from the
 controller and the lists of the `MimicWorkload`. This takes usually less than 1 s. Until then, it intercepts no TLS and
 records nothing: in `mock` it closes the TLS calls, and in `discovery` all calls stay live and are not recorded. The same occurs at each boot.
 
@@ -406,6 +415,7 @@ request of the VM listener, with `listener: vm`, and counts it in `mimic_vm_api_
 | `workload list missing` | A list of the `MimicWorkload`s has too many entries, see [Keys that add to a variable](#keys-that-add-to-a-variable). The controller logs `workload list refused`. |
 | A certificate error | `MIMIC_CONTROLLER_CA` or `MIMIC_CONTROLLER_SERVER_NAME` is not correct. |
 | Connection timeouts to the controller | The source address is not in `vm.sourceRanges`, or the node of the `NodePort` runs no ready controller pod. |
+| `mimic-sidecar.service` stays in `activating`, and calls get `599` with `mock_miss: mode_unknown` | The sidecar got no mode from the controller. The WARN `egress pull failed` gives the cause, for example the `status` 401 or 403 of the lines above. |
 | All connections of the application get no answer | The sidecar does not run. Read its log, or stop the capture. |
 | The sidecar log says that the address is in use | Another process holds the admin port 15100. Find it with `ss -ltnp` as root and stop it. |
 | `mimic-sidecar.socket` fails, and the application does not start | Another process holds the port 15001 or 15006. Find it with `ss -ltnp` as root and stop it. Then start the application. |
