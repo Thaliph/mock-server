@@ -13,6 +13,9 @@ use crate::condition::{Condition, bounded};
 /// Longest address value (the CRD's maximum).
 const MAX_ADDRESS: usize = 253;
 
+/// The message of a Gateway that waits for its rollout (GW-127).
+const ROLLOUT: &str = "rollout in progress";
+
 /// What to send for a status.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Plan {
@@ -49,7 +52,7 @@ pub fn programmed(acceptance: &Acceptance, observed: &Observed) -> Condition {
             } else if addresses(observed).is_empty() {
                 Condition::refused("AddressNotAssigned", "no address assigned".into())
             } else if observed.awaits_rollout {
-                Condition::refused("Pending", "rollout in progress".into())
+                Condition::refused("Pending", ROLLOUT.into())
             } else {
                 Condition {
                     ok: true,
@@ -126,7 +129,8 @@ pub fn gateway(gw: &Gateway, acceptance: &Acceptance, observed: &Observed, now: 
             .map(|l| listener(gw, l, programmed.ok, now))
             .collect::<Vec<_>>(),
     });
-    if programmed.ok {
+    // During a rollout the old pods still serve the ports that did not change.
+    if programmed.ok || programmed.message == ROLLOUT {
         status["addresses"] = Value::Array(addresses(observed));
     }
     let held = json!({

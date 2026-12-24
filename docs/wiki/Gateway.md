@@ -76,7 +76,8 @@ kubectl -n shop wait --for=condition=Programmed gateway/web --timeout=60s
 kubectl -n shop get gateway web
 ```
 
-The Gateway is `Programmed` when its Deployment has an available replica and its Service has an address. A gateway
+The Gateway is `Programmed` when its Deployment has an available replica and its Service has an address. After a
+change of its listeners, it is `Programmed` again when the rollout ends and no old pod is left. A gateway
 pod is ready only when it holds a view of its routes ([Readiness](#readiness-without-a-view)). A Gateway with no route
 has an empty view, so it is ready. Send a request from a pod in the cluster that has `curl`:
 
@@ -435,7 +436,8 @@ The Gateway lists in `status.addresses`:
 - for `ClusterIP` and `NodePort`, the `clusterIPs` of the Service (type `IPAddress`);
 - for `LoadBalancer`, the ingress `ip`s (type `IPAddress`), then the ingress `hostname`s (type `Hostname`).
 
-The list holds at most 16 addresses. It is empty while the Gateway is not programmed.
+The list holds at most 16 addresses. It is empty while the Gateway is not programmed, but it stays during
+`rollout in progress`.
 
 ## Reading the status
 
@@ -480,6 +482,7 @@ object. mimic does not serve it, so it does not write to it.
 | The Deployment is missing, its `observedGeneration` is below its `generation`, or no replica is available | `False` | `Pending` | `<a> of <r> replicas available` |
 | The Deployment has a `ReplicaFailure` condition `True` | `False` | `NoResources` | `replica creation failed` |
 | No address: the Service is missing, has no `clusterIPs`, or a `LoadBalancer` has no ingress | `False` | `AddressNotAssigned` | `no address assigned` |
+| The listeners changed, and an old pod is still there | `False` | `Pending` | `rollout in progress` |
 | Else | `True` | `Programmed` | `<a> of <r> replicas available` |
 
 **Listeners.** Each entry of `status.listeners` has `name`, `supportedKinds`, `attachedRoutes` and four conditions:
