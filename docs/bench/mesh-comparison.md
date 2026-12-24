@@ -211,8 +211,9 @@ scripts/bench-mesh.sh stop v1       # ends it and removes the cluster
 
 `all` checks the machine and downloads all images and charts first. After that it needs no network, no terminal and no hand:
 smoke runs, phase 1, the tiers, phase 2, and `v1/report.md`, which is written again after each phase and at each end. A visit
-that fails is recorded and tried again, three passes at most, and the others go on. It stops when three configurations in a
-row do not finish, because then the machine is the cause.
+that fails is recorded and tried again, three passes at most, and the others go on. When three configurations in a row
+do not finish, the machine is the likely cause: it waits 30 minutes, then tries again. It stops after the third time, when
+the machine is not fit for two hours, or when the disk is short.
 
 Each run is saved at once. **You can restart the machine in the middle.** Nothing starts again by itself: after a restart, a
 crash or a `stop`, give the same command (`all v1`). It deletes what the interrupted visit left, and goes on with what is not

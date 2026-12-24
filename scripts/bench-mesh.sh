@@ -29,7 +29,8 @@
 #   BENCH_OUT_DIR=docs/bench/mesh-comparison   results: <name>/<block>-<config>-<users>.json
 #
 # It owns the kind cluster mimic-bench-mesh and the containers mimic-bench-mesh-*, and deletes them on exit. It changes
-# nothing else on the machine. Exit: 0 done; 1 a step failed; 2 usage; 3 the machine is not ready; 4 not finished.
+# nothing else on the machine. Exit: 0 done; 1 a step failed; 2 usage; 3 the machine is not ready; 4 not finished; 5 three
+# configurations in a row failed.
 set -Eeuo pipefail
 trap 'status=$?; echo "FAIL line $LINENO: \"$BASH_COMMAND\" exited with status $status" >&2' ERR
 cd "$(dirname "$0")/.."
@@ -51,10 +52,12 @@ LOCK_DIR=${MIMIC_LOCK_DIR:-${XDG_RUNTIME_DIR:-/tmp}}
 REHEARSAL=${REHEARSAL:-} # set by the command rehearsal, for all that it starts
 CLIMB="10 $(seq -s' ' 50 50 1000)"
 if [[ -n $REHEARSAL ]]; then CLIMB="10 50 100" BLOCKS=1 MEASURE=60; fi
+RELAXED_BUSY=600 # % of one thread that other programs may use when such a run starts: the cluster needs some CPU to start
 WARM=45        # seconds: the users arrive over the first 35 s
 COOL_C=65      # a run starts at this temperature or below, or after cool_max seconds
 COOL_MIN=20
 PASSES=3       # how often `all` starts a phase again for the visits that are left
+PAUSE_MINUTES=30 # before it does so when three configurations in a row failed
 NODE_GIB=10    # memory of the kind node and of all that runs in it
 K6_GIB=2
 DESKTOP_GIB=6  # stays free for the desktop
@@ -125,10 +128,11 @@ not_ready() {
   if ! relaxed; then
     heavy=$(pgrep -l '^(rustc|cargo|clang|cc1plus|ld\.lld|qemu-system|trivy|k6|fortio)' | cut -d' ' -f2 | sort | uniq -c | xargs || true)
     [[ -z $heavy ]] || echo "heavy programs run: $heavy"
-    busy=$( (head -1 /proc/stat; sleep 3; head -1 /proc/stat) | awk '{ b = $2+$3+$4+$7+$8 } NR == 1 { a = b } END { printf "%d", (b - a) / 3 }')
-    most=$(awk '/^FOREIGN_CORES = / { print $3 * 100 }' $HERE/report.py) # the bound of a run, too
-    ((busy <= most)) || echo "the CPU is busy: $busy % of one thread, $most at most"
   fi
+  busy=$( (head -1 /proc/stat; sleep 3; head -1 /proc/stat) | awk '{ b = $2+$3+$4+$7+$8 } NR == 1 { a = b } END { printf "%d", (b - a) / 3 }')
+  most=$(awk '/^FOREIGN_CORES = / { print $3 * 100 }' $HERE/report.py) # the bound of a run, too
+  if relaxed; then most=$RELAXED_BUSY; fi
+  ((busy <= most)) || echo "the CPU is busy: $busy % of one thread, $most at most"
   awk -v need=$need '/MemAvailable/ && $2 / 1024 < need { printf "%d MiB of memory are available, %d needed\n", $2 / 1024, need }' /proc/meminfo
   no_disk
   if on_battery; then echo "the machine runs on battery"; fi
@@ -303,6 +307,7 @@ cleanup() {
   if [[ -n $WATCHDOG ]]; then kill "$WATCHDOG" 2>/dev/null || true; fi
   timeout 60 docker rm -f "$K6" >/dev/null 2>&1 || true
   if [[ -n $WORK ]]; then
+    cp "$WORK/host.jsonl" "$CACHE/$NAME/$BLOCK-$CONFIG.host.jsonl" 2>/dev/null || true
     # For the record of the visits: how long the installation took, the disk it used, why it was stopped.
     grep -h '}$' "$WORK/host.jsonl" | jq -sc --argjson installed "${INSTALLED:-null}" --argjson stop "$(cat "$WORK/stop.json" 2>/dev/null || echo null)" \
       --arg why "$(cat "$WORK/why" 2>/dev/null || true)" '{installed_s: $installed, disk_used_gib: ((map(.disk_free_gib) | max - min) // 0),
@@ -328,7 +333,7 @@ create_cluster() {
     sleep 0.2
   done
   docker inspect -f '{{.Id}}' "$NODE" >"$CACHE/node.id" 2>/dev/null || true
-  wait "$kind_pid" || { cat "$WORK/kind.log" >&2; return 1; }
+  wait "$kind_pid" || { cp "$WORK/kind.log" "$CACHE/$NAME/$BLOCK-$CONFIG.kind.log"; grep -m 3 ERROR "$WORK/kind.log" | cut -c1-300 >&2; die 1 "no cluster: $CACHE/$NAME/$BLOCK-$CONFIG.kind.log"; }
   [[ $(docker inspect -f '{{.HostConfig.CpusetCpus}} {{.HostConfig.Memory}}' "$NODE") == "$CLUSTER_CPUS $((NODE_GIB << 30))" ]] \
     || die 1 "the limits of the kind node are not in force"
   docker inspect -f '{{.Id}}' "$NODE" >"$WORK/id.cluster"
@@ -352,7 +357,7 @@ install_monitoring() {
     --from-file=deploy/helm/mimic/dashboards/mimic-sidecar.json --from-file=deploy/helm/mimic/dashboards/mimic-controller.json >/dev/null
 }
 
-chart() { helm install "$@" --wait --timeout 6m >/dev/null; }
+chart() { helm install "$@" --wait --timeout 10m >/dev/null; }
 
 install_mimic() {
   local digest log_level=info
@@ -514,8 +519,8 @@ install_all() {
   esac
   kubectl apply -f "$WORK/app.yaml" >/dev/null
   if [[ $CONFIG == none || $CONFIG == linkerd ]]; then install_traefik; fi
-  kubectl -n boutique wait --for=condition=Available deployment --all --timeout=400s >/dev/null
-  kubectl -n monitoring wait --for=condition=Available deployment --all --timeout=240s >/dev/null
+  kubectl -n boutique wait --for=condition=Available deployment --all --timeout=900s >/dev/null
+  kubectl -n monitoring wait --for=condition=Available deployment --all --timeout=600s >/dev/null
   install_entry
   check_pods
 }
@@ -634,7 +639,6 @@ visit() {
     if [[ $status == invalid ]]; then left=4; fi
     break
   done
-  cp "$WORK/host.jsonl" "$CACHE/$NAME/$BLOCK-$CONFIG.host.jsonl"
   if guarded; then save_metrics; fi
   exit $left
 }
@@ -736,7 +740,7 @@ run_visits() {
       LEFT=1
       [[ " $failing " == *" $config "* ]] || failing+=" $config"
       # Three configurations in a row: the cause is the machine, and the next visits would be lost too.
-      if (($(wc -w <<<"$failing") >= 3)); then die 3 "no visit finished for$failing in a row: the machine is not fit now"; fi
+      if (($(wc -w <<<"$failing") >= 3)); then die 5 "no visit finished for$failing in a row"; fi
     else
       failing=""
     fi
@@ -815,6 +819,10 @@ attempt() {
     PASS=$pass WAIT_MINUTES=120 CONFIGS=$CONFIGS "$SELF" "$@" || status=$?
     case $status in 0 | 3 | 130 | 143) break ;; esac
     log "$1: something is left after pass $pass of $PASSES (status $status)"
+    if ((status == 5 && pass < PASSES)); then
+      log "the machine is the likely cause: the next pass starts in $PAUSE_MINUTES min"
+      sleep $((PAUSE_MINUTES * 60))
+    fi
   done
   return "$status"
 }
@@ -836,7 +844,7 @@ run_all() {
     if [[ $phase == smoke ]]; then attempt smoke "$name/smoke" "$asked" || status=$?; else attempt $phase "$name" || status=$?; fi
     case $status in
       0) ;;
-      3) END="stopped: the machine is not fit, see the lines above. The same command goes on"; exit 3 ;;
+      3 | 5) END="stopped: the machine is not fit, see the lines above. The same command goes on"; exit 3 ;;
       130 | 143) END="stopped by hand or by a signal"; exit 130 ;;
       *) incomplete=1 ;;
     esac
