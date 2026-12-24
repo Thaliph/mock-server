@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use mimic_core::mesh::identity::{Account, Identity};
+use mimic_core::mesh::identity::{Application, Identity};
 use mimic_core::mesh::tls::Reason;
 use mimic_core::proxy::tls::Validity;
 use rustls::client::Resumption;
@@ -38,7 +38,7 @@ impl Credentials {
     /// the `certificate` and of the `roots`, at `now` (Unix seconds). The error is one of a fixed
     /// list of texts, with no byte of the answer.
     ///
-    /// The process does not know its account and its trust domain before: it reads them in the
+    /// The process does not know its application and its trust domain before: it reads them in the
     /// certificate (design §11).
     pub fn accept(
         key: &MeshKey,
@@ -60,7 +60,7 @@ impl Credentials {
             return Err(Reason::Expired.label());
         }
         // The two sides use the certificate, so it must pass the check of each one.
-        let own = BTreeSet::from([identity.account.clone()]);
+        let own = BTreeSet::from([identity.application.clone()]);
         trust
             .check_caller(leaf, now)
             .and_then(|_| trust.check_receiver(leaf, &own, now))
@@ -81,7 +81,7 @@ impl Credentials {
         self.validity
     }
 
-    /// The configuration of the inbound side: it accepts each account of the mesh, and refuses a
+    /// The configuration of the inbound side: it accepts each application of the mesh, and refuses a
     /// caller with no certificate. `clock` gives the time of the check.
     ///
     /// `rustls` accepts a caller that offers no ALPN protocol. The owner of the connection must
@@ -101,13 +101,13 @@ impl Credentials {
     }
 
     /// The configuration of the outbound side: the receiver must have one of the `expected`
-    /// accounts. `clock` gives the time of the check. The name that a connection needs is not used.
+    /// applications. `clock` gives the time of the check. The name that a connection needs is not used.
     ///
     /// `rustls` accepts a receiver that selects no ALPN protocol. The owner of the connection must
     /// refuse it after the handshake, when `alpn_protocol()` is not [`ALPN`].
     pub fn caller(
         &self,
-        expected: BTreeSet<Account>,
+        expected: BTreeSet<Application>,
         clock: Arc<dyn TimeProvider>,
     ) -> Result<ClientConfig, Error> {
         let mut config =

@@ -8,7 +8,7 @@ use rcgen::{
 };
 
 use crate::pki::{
-    Authority, CART, HOUR, NOW, PAY, account, at, ca, dns, leaf, raw_san, san_value, uri,
+    Authority, CART, HOUR, NOW, PAY, application, at, ca, dns, leaf, raw_san, san_value, uri,
 };
 
 fn refusal(key: &MeshKey, certificate: &str, roots: &str) -> &'static str {
@@ -217,7 +217,7 @@ fn mtl_10_an_expired_root_is_skipped_and_refused_only_without_another_one() {
         let roots = roots.map(|a| a.pem.as_str()).concat();
         let key = MeshKey::generate().unwrap();
         let own = Credentials::accept(&key, &valid.sign(&leaf(CART), &key), &roots, NOW).unwrap();
-        assert_eq!(own.identity().account, account(CART));
+        assert_eq!(own.identity().application, application(CART));
         // It is not trusted: a leaf that it signed is refused.
         let answer = expired.sign(&leaf(CART), &key);
         assert_eq!(refusal(&key, &answer, &roots), "untrusted");

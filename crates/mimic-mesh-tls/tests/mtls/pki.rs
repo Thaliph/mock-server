@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mimic_core::mesh::identity::{Account, Identity};
+use mimic_core::mesh::identity::{Application, Identity};
 use mimic_mesh_tls::{Credentials, MeshKey};
 use rcgen::{
     BasicConstraints, CertificateParams, CustomExtension, DistinguishedName, DnType,
@@ -18,8 +18,9 @@ use time::OffsetDateTime;
 /// The time of each test.
 pub const NOW: u64 = 1_800_000_000;
 pub const HOUR: u64 = 3600;
-pub const CART: &str = "spiffe://cluster.local/ns/shop/sa/cart";
-pub const PAY: &str = "spiffe://cluster.local/ns/shop/sa/pay";
+pub const CART: &str = "spiffe://cluster.local/ns/shop/app/cart";
+pub const PAY: &str = "spiffe://cluster.local/ns/shop/app/pay";
+pub const LOAD: &str = "spiffe://cluster.local/ns/shop/app/mimic_load";
 
 #[derive(Debug)]
 struct Fixed;
@@ -46,8 +47,8 @@ pub fn dns(name: &str) -> SanType {
     SanType::DnsName(name.try_into().unwrap())
 }
 
-pub fn account(id: &str) -> Account {
-    Identity::parse(id).unwrap().account
+pub fn application(id: &str) -> Application {
+    Identity::parse(id).unwrap().application
 }
 
 /// A certificate of the form of §7.13 "Leaf certificate".
@@ -121,7 +122,7 @@ impl Authority {
         params.signed_by(&spki, &self.issuer).unwrap().pem()
     }
 
-    /// What a mimic process of the account `id` holds.
+    /// What a mimic process of the application `id` holds.
     pub fn credentials(&self, id: &str) -> Credentials {
         let key = MeshKey::generate().unwrap();
         let answer = self.sign(&leaf(id), &key);

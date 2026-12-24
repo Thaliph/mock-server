@@ -34,7 +34,7 @@ pub enum Reason {
     Untrusted,
     /// The SAN of the peer is not exactly one SPIFFE ID of the own trust domain.
     InvalidIdentity,
-    /// The account of the peer is not an expected account.
+    /// The application of the peer is not an expected application.
     IdentityMismatch,
     /// Each other failure of the handshake.
     Protocol,

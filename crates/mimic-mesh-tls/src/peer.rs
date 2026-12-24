@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mimic_core::mesh::identity::{Account, Identity, TrustDomain};
+use mimic_core::mesh::identity::{Application, Identity, TrustDomain};
 use mimic_core::mesh::tls::Reason;
 use mimic_core::proxy::tls::Validity;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -75,24 +75,24 @@ impl Trust {
         })
     }
 
-    /// The account of a caller, from its certificate `leaf` (DER), at `now` (Unix seconds).
-    pub fn check_caller(&self, leaf: &[u8], now: u64) -> Result<Account, Reason> {
+    /// The application of a caller, from its certificate `leaf` (DER), at `now` (Unix seconds).
+    pub fn check_caller(&self, leaf: &[u8], now: u64) -> Result<Application, Reason> {
         // Only a root signs a leaf (its path length is 0), and `webpki` does not read the path
         // length of a root: the other certificates of the peer are never used.
         self.callers
             .verify_client_cert(&CertificateDer::from(leaf), &[], unix(now))
             .map_err(|e| failure_reason(&e))?;
-        self.account(leaf)
+        self.application(leaf)
     }
 
-    /// The account of a receiver, from its certificate `leaf` (DER), at `now` (Unix seconds). It
+    /// The application of a receiver, from its certificate `leaf` (DER), at `now` (Unix seconds). It
     /// must be one of `expected`.
     pub fn check_receiver(
         &self,
         leaf: &[u8],
-        expected: &BTreeSet<Account>,
+        expected: &BTreeSet<Application>,
         now: u64,
-    ) -> Result<Account, Reason> {
+    ) -> Result<Application, Reason> {
         ParsedCertificate::try_from(&CertificateDer::from(leaf))
             .and_then(|cert| {
                 verify_server_cert_signed_by_trust_anchor(
@@ -105,16 +105,16 @@ impl Trust {
                 )
             })
             .map_err(|e| failure_reason(&e))?;
-        let account = self.account(leaf)?;
-        if !expected.contains(&account) {
+        let application = self.application(leaf)?;
+        if !expected.contains(&application) {
             return Err(Reason::IdentityMismatch);
         }
-        Ok(account)
+        Ok(application)
     }
 
-    /// The account in `leaf`. A root signed it, it is valid now, and `webpki` found the usage of
+    /// The application in `leaf`. A root signed it, it is valid now, and `webpki` found the usage of
     /// its side in its extended key usage, if it has this extension.
-    fn account(&self, leaf: &[u8]) -> Result<Account, Reason> {
+    fn application(&self, leaf: &[u8]) -> Result<Application, Reason> {
         let (_, cert) = X509Certificate::from_der(leaf).map_err(|_| Reason::Untrusted)?;
         // `webpki` accepts each usage for a certificate without the extension.
         if !matches!(cert.extended_key_usage(), Ok(Some(_))) {
@@ -122,7 +122,7 @@ impl Trust {
         }
         identity(&cert)
             .filter(|id| id.trust_domain == self.trust_domain)
-            .map(|id| id.account)
+            .map(|id| id.application)
             .ok_or(Reason::InvalidIdentity)
     }
 
@@ -242,11 +242,11 @@ impl ClientCertVerifier for CallerVerifier {
 #[derive(Debug)]
 pub(crate) struct ReceiverVerifier {
     pub(crate) trust: Arc<Trust>,
-    pub(crate) expected: BTreeSet<Account>,
+    pub(crate) expected: BTreeSet<Application>,
 }
 
 impl ServerCertVerifier for ReceiverVerifier {
-    /// The expected accounts replace the name of the server, which the mesh does not use.
+    /// The expected applications replace the name of the server, which the mesh does not use.
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,

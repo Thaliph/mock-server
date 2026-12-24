@@ -10,7 +10,7 @@
 //! 5. as writes over the seed certificate, its PEM and the PEM of its root (every three bytes: two
 //!    of position, one of value), which go through the same paths.
 //!
-//! Nothing panics. A certificate that passes the check of a peer has the account of the seed,
+//! Nothing panics. A certificate that passes the check of a peer has the application of the seed,
 //! because nobody can sign another one here, whatever the roots are.
 //! `crates/mimic-mesh-tls/tests/mtls/seeds.rs` shows that the seed passes each check.
 
@@ -49,23 +49,23 @@ fn certificate(der: &[u8]) {
             "the identity is in the certificate"
         );
     }
-    let expected = BTreeSet::from([SEED.account.clone()]);
-    for account in [
+    let expected = BTreeSet::from([SEED.application.clone()]);
+    for application in [
         TRUST.check_caller(der, NOW),
         TRUST.check_receiver(der, &expected, NOW),
     ]
     .into_iter()
     .flatten()
     {
-        assert!(account == SEED.account, "a signed account does not change");
+        assert!(application == SEED.application, "a signed application does not change");
     }
 }
 
 fn roots(text: &str) {
     if let Ok(trust) = Trust::new(text, SEED.trust_domain.clone(), NOW)
-        && let Ok(account) = trust.check_caller(LEAF, NOW)
+        && let Ok(application) = trust.check_caller(LEAF, NOW)
     {
-        assert!(account == SEED.account, "a signed account does not change");
+        assert!(application == SEED.application, "a signed application does not change");
     }
 }
 

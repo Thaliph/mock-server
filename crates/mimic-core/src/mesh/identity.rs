@@ -1,6 +1,6 @@
 //! The identity of a pod in the mesh (spec §7.13 "Identity and certificates"): its Kubernetes
-//! service account, written as a SPIFFE ID
-//! `spiffe://<trust domain>/ns/<namespace>/sa/<service account>`.
+//! service application, written as a SPIFFE ID
+//! `spiffe://<trust domain>/ns/<namespace>/sa/<service application>`.
 //!
 //! Each part is checked and bounded, and an ID has one form only: a name that the parser accepts
 //! is written back with the same bytes.
@@ -28,35 +28,43 @@ impl fmt::Display for TrustDomain {
     }
 }
 
-/// An account of the mesh, `<namespace>/<service account>`.
+/// The application of each load generator.
+pub const LOAD_GENERATOR: &str = "mimic_load";
+
+/// An application of the mesh, `<namespace>/<service application>`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Account {
+pub struct Application {
     namespace: String,
-    service_account: String,
+    name: String,
 }
 
-impl Account {
-    /// The account, if Kubernetes permits the two names: a DNS-1123 label and a DNS-1123
+impl Application {
+    /// The application, if Kubernetes permits the two names: a DNS-1123 label and a DNS-1123
     /// subdomain.
-    pub fn new(namespace: &str, service_account: &str) -> Option<Account> {
-        (label(namespace) && subdomain(service_account)).then(|| Account {
+    pub fn new(namespace: &str, name: &str) -> Option<Application> {
+        (label(namespace) && subdomain(name)).then(|| Application {
             namespace: namespace.to_string(),
-            service_account: service_account.to_string(),
+            name: name.to_string(),
         })
+    }
+
+    /// The application of the load generators of `namespace`.
+    pub fn load_generator(_namespace: &str) -> Option<Application> {
+        None
     }
 
     pub fn namespace(&self) -> &str {
         &self.namespace
     }
 
-    pub fn service_account(&self) -> &str {
-        &self.service_account
+    pub fn name(&self) -> &str {
+        &self.name
     }
 }
 
-impl fmt::Display for Account {
+impl fmt::Display for Application {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.namespace, self.service_account)
+        write!(f, "{}/{}", self.namespace, self.name)
     }
 }
 
@@ -64,7 +72,7 @@ impl fmt::Display for Account {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Identity {
     pub trust_domain: TrustDomain,
-    pub account: Account,
+    pub application: Application,
 }
 
 impl Identity {
@@ -74,7 +82,7 @@ impl Identity {
     pub fn parse(id: &str) -> Option<Identity> {
         let mut parts = id.strip_prefix("spiffe://")?.split('/');
         let trust_domain = TrustDomain::new(parts.next()?)?;
-        let (Some("ns"), Some(namespace), Some("sa"), Some(service_account), None) = (
+        let (Some("ns"), Some(namespace), Some("sa"), Some(name), None) = (
             parts.next(),
             parts.next(),
             parts.next(),
@@ -85,21 +93,14 @@ impl Identity {
         };
         Some(Identity {
             trust_domain,
-            account: Account::new(namespace, service_account)?,
+            application: Application::new(namespace, name)?,
         })
     }
 }
 
 impl fmt::Display for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Account {
-            namespace,
-            service_account,
-        } = &self.account;
-        write!(
-            f,
-            "spiffe://{}/ns/{namespace}/sa/{service_account}",
-            self.trust_domain
-        )
+        let Application { namespace, name } = &self.application;
+        write!(f, "spiffe://{}/ns/{namespace}/sa/{name}", self.trust_domain)
     }
 }

@@ -16,8 +16,8 @@ use rustls::{
 
 use crate::peer::{self, TLS12, TLS13};
 use crate::pki::{
-    Authority, CART, NOW, PAY, account, at, ca, certified, clock, dns, leaf, raw_san, san_value,
-    uri,
+    Authority, CART, LOAD, NOW, PAY, application, at, ca, certified, clock, dns, leaf, raw_san,
+    san_value, uri,
 };
 
 const FROM_CALLER: &[u8] = b"bytes of the caller";
@@ -114,7 +114,7 @@ fn receiver(own: &Credentials) -> Arc<ServerConfig> {
 }
 
 fn caller(own: &Credentials, expected: &[&str]) -> Arc<ClientConfig> {
-    let expected = expected.iter().map(|id| account(id)).collect();
+    let expected = expected.iter().map(|id| application(id)).collect();
     Arc::new(own.caller(expected, clock()).unwrap())
 }
 
@@ -127,7 +127,7 @@ fn receiver_refuses(own: &Credentials, peer: ClientConfig, reason: Reason, case:
     assert!(client.got.is_empty(), "{case}: the peer got bytes");
 }
 
-/// The caller of `own`, which expects the account of PAY, refuses the receiver `peer`.
+/// The caller of `own`, which expects the application of PAY, refuses the receiver `peer`.
 fn caller_refuses(own: &Credentials, peer: ServerConfig, reason: Reason, case: &str) {
     let (client, server) = connect(&caller(own, &[PAY]), &Arc::new(peer));
     assert_eq!(client.reason(), Some(reason), "{case}: {:?}", client.error);
@@ -173,6 +173,15 @@ fn mtl_20_two_processes_of_the_mesh_connect() {
         assert_eq!(side.alpn.as_deref(), Some(b"mimic-mesh/1".as_slice()));
     }
     assert_eq!(client.got, FROM_RECEIVER);
+    assert_eq!(server.got, FROM_CALLER);
+}
+
+#[test]
+fn mtl_20_a_receiver_accepts_a_load_generator() {
+    let authority = Authority::new();
+    let (load, pay) = (authority.credentials(LOAD), authority.credentials(PAY));
+    let (client, server) = connect(&caller(&load, &[PAY]), &receiver(&pay));
+    assert_eq!((client.error, server.error), (None, None));
     assert_eq!(server.got, FROM_CALLER);
 }
 
@@ -300,7 +309,15 @@ fn mtl_20_a_san_that_is_not_one_spiffe_id_of_the_trust_domain_is_an_invalid_iden
         ("the same URI twice", vec![id.clone(), id.clone()]),
         (
             "another trust domain",
-            vec![uri("spiffe://other.example/ns/shop/sa/pay")],
+            vec![uri("spiffe://other.example/ns/shop/app/pay")],
+        ),
+        (
+            "a service account",
+            vec![uri("spiffe://cluster.local/ns/shop/sa/pay")],
+        ),
+        (
+            "a name with `_`",
+            vec![uri("spiffe://cluster.local/ns/shop/app/my_pay")],
         ),
         ("another URI", vec![uri("https://pay.shop.svc/")]),
         // The entry of another type is after the URI, then before it.
@@ -397,7 +414,7 @@ fn mtl_20_a_peer_with_no_alpn_shows_in_the_connection() {
 }
 
 #[test]
-fn mtl_20_a_caller_refuses_a_valid_leaf_of_another_account() {
+fn mtl_20_a_caller_refuses_a_valid_leaf_of_another_application() {
     let authority = Authority::new();
     let (cart, pay) = (authority.credentials(CART), authority.credentials(PAY));
     let refused = |expected: &[&str]| {
@@ -406,9 +423,9 @@ fn mtl_20_a_caller_refuses_a_valid_leaf_of_another_account() {
         assert!(client.got.is_empty() && server.got.is_empty());
     };
     refused(&[CART]);
-    refused(&["spiffe://cluster.local/ns/other/sa/pay"]);
+    refused(&["spiffe://cluster.local/ns/other/app/pay"]);
     refused(&[]);
-    // One of several expected accounts is sufficient. A receiver accepts each account.
+    // One of several expected applications is sufficient. A receiver accepts each application.
     let (client, server) = connect(&caller(&cart, &[CART, PAY]), &receiver(&pay));
     assert_eq!((client.error, server.error), (None, None));
 }
