@@ -65,7 +65,8 @@ Do not ask these questions again. A newer decision on an issue wins.
   2. The controller can read the list of pods, and asks for their metadata only.
   3. When the controller is down, a new pod starts, but it is not ready until it has a certificate. This narrows #635.
   4. StatefulSets are part of v1, for the encryption and the access rules first.
-  5. StatefulSets are injected automatically, as Deployments are. The pod label `disabled` excludes one.
+  5. A StatefulSet joins the mesh only with the label `mimic.platform.io/inject: mesh` in its pod template. The reason:
+     behind the sidecar, a database sees each client with the address of its own pod.
 - mimic writes no trace spans in v1. Say it clearly in each comparison with another mesh.
 - After v1: many clusters, virtual machines in the mesh, the egress gateway, limits per client and JWT checks.
 - Retries only for a failure of the proxy or of the connection, never for a `5xx` of the application.
