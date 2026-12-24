@@ -235,6 +235,8 @@ pub struct Lists {
 struct Held {
     value: Option<String>,
     invalid: bool,
+    /// The warning that the controller never sent the list is written.
+    missing: bool,
 }
 
 /// Every mode, for the series that exist from the start.
@@ -266,7 +268,7 @@ struct Inner {
     gauge: Gauge,
     /// `mimic_mode{mode}`: 1 for the current mode, 0 for the others.
     modes: Family<ModeLabel, Gauge>,
-    /// True unless the mode is `none`: what discovery reads to decide whether to record.
+    /// What discovery reads to decide whether to record: see [`ModeState::recording`].
     recording: Arc<AtomicBool>,
     /// `mimic_mock_latency_factor`: the factor held as a decimal, in both modes.
     factor_gauge: Gauge<f64, AtomicU64>,
@@ -313,7 +315,9 @@ impl ModeState {
             state_file: config.state_file.clone(),
             gauge: Gauge::default(),
             modes: Family::default(),
-            recording: Arc::new(AtomicBool::new(config.mode != Mode::None)),
+            recording: Arc::new(AtomicBool::new(
+                config.mode != Mode::None && !config.external,
+            )),
             factor_gauge: Gauge::default(),
             switches: Family::default(),
             epoch: AtomicU64::new(0),
@@ -386,9 +390,7 @@ impl ModeState {
 
     /// Shows `mode` and `factor` in the gauges and to discovery.
     fn publish(&self, mode: Mode, factor: u32) {
-        self.0
-            .recording
-            .store(mode != Mode::None, Ordering::Release);
+        self.gate_recording();
         self.0.gauge.set(i64::from(mode == Mode::Mock));
         for known in MODES {
             self.0
@@ -401,7 +403,22 @@ impl ModeState {
         self.0.factor_gauge.set(f64::from(factor) / 100.0);
     }
 
-    /// False while the mode is `none`: nothing is recorded, nothing is kept for discovery.
+    fn gate_recording(&self) {
+        let current = self.current();
+        let names = !self.0.config.external || current.lists.redactor.is_some();
+        self.0
+            .recording
+            .store(current.mode != Mode::None && names, Ordering::Release);
+    }
+
+    /// Whether TLS can be decrypted: an external sidecar without its list does not know what the
+    /// user excluded (spec §7.11, #887).
+    pub(crate) fn exclusions_known(&self) -> bool {
+        !self.0.config.external || self.current().lists.exclusions.is_some()
+    }
+
+    /// False while the mode is `none`, and in an external sidecar without the names to redact:
+    /// nothing is recorded, nothing is kept for discovery.
     pub fn recording(&self) -> Arc<AtomicBool> {
         self.0.recording.clone()
     }
@@ -513,6 +530,11 @@ impl ModeState {
         let config = &self.0.config;
         for (at, header) in LIST_HEADERS.into_iter().enumerate() {
             let Some(value) = headers.get(header) else {
+                let held = &mut self.current().held[at];
+                if config.external && held.value.is_none() && !held.missing {
+                    held.missing = true;
+                    tracing::warn!(target: "mock", header, "workload list missing");
+                }
                 continue;
             };
             // An invalid entry, so that a value that is not text is refused below.
@@ -554,6 +576,7 @@ impl ModeState {
                 Err(_) => {}
             }
         }
+        self.gate_recording();
     }
 
     /// The latency factor in hundredths.

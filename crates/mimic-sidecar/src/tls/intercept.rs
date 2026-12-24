@@ -158,7 +158,8 @@ impl Interception {
     /// The §5 decision for `hello` addressed to `dst`, and, when intercepting, the leaf to
     /// answer the client with.
     pub(crate) fn decide(&self, hello: &ClientHello, dst: SocketAddr) -> Result<Plan, Reason> {
-        let has_ca = self.ca.as_ref().is_some_and(|ca| ca.usable());
+        let has_ca = self.ca.as_ref().is_some_and(|ca| ca.usable())
+            && self.mode.as_ref().is_none_or(ModeState::exclusions_known);
         let pulled = self.mode.as_ref().and_then(|mode| mode.lists().exclusions);
         let decision = {
             let remembered = self

@@ -222,6 +222,7 @@ async fn run(
     let max_pending = mode.max_pending;
     let passthrough = mode.passthrough.clone();
     mode.exclusions = tls.exclusions.clone();
+    mode.external = external.is_some();
     let mode = ModeState::start(&mode, &mut metrics).await;
     discovery.follow(mode.clone());
     // With the mesh off nothing of it exists: no state, no metric, no classification.

@@ -375,8 +375,8 @@ To keep some destinations real in `mock`, add them to `mimic/workloads.json`. A 
 Use a host name for HTTP, WebSocket and TLS. A database connection carries no host name, so only the IP address works
 for it.
 
-The sidecar does not save this list. After a restart, until it reaches the controller, it mocks or closes the calls to
-these destinations like the other calls. If a destination must stay real also when the controller is down, set
+The sidecar does not save this list. After a restart, until it reaches the controller, it decrypts no TLS, records
+nothing, and mocks or closes the calls to these destinations like the other calls. If a destination must stay real also when the controller is down, set
 `MIMIC_MOCK_PASSTHROUGH: events,172.30.0.10` in `environment` of `<svc>-mimic`, then do `docker compose up -d --wait`. The
 entries of the variable and of the file add up. The same is true for `tls.exclude` and `MIMIC_TLS_EXCLUDE`, and for
 `discovery.redact` and `MIMIC_DISCOVERY_REDACT_NAMES`.
