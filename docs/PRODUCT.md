@@ -71,7 +71,8 @@ Last release: `v1.0.0-beta.1.rc.1` (2026-12-24), the first release candidate of 
 ## Now
 
 1. **The first beta (#874).** Publish and check the release candidate. A failure in real use comes before all other work.
-2. **The two bugs that can make a call real or stop a pod:** #900 and #890.
+2. **The bug that can make a call real:** #900. One case is still open: the first start of a pod while the controller does
+   not answer.
 3. **The benchmark** against Istio and Linkerd (#844).
 
 [`docs/agents/project-state.md`](agents/project-state.md) has the full list, with the decisions of the maintainer.
@@ -86,7 +87,7 @@ Last release: `v1.0.0-beta.1.rc.1` (2026-12-24), the first release candidate of 
 The maintainer decided on 2026-12-24 that the stable v1 has a secure mesh. The beta stops when this work is done, in this
 order:
 
-1. Correct the safety bugs: #900, #890 and #865.
+1. Correct the safety bugs. #890 and #865 are corrected. #900 has one open case.
 2. Give each workload an identity: a short-lived certificate for its service account, with automatic rotation.
 3. Encrypt the traffic between meshed pods (mTLS). First, a mode that accepts cleartext and mTLS. Then, a strict mode.
    Discovery and mock must continue to work.
