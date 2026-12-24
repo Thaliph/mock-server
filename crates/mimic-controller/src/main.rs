@@ -460,11 +460,13 @@ async fn run(config: Config) -> std::io::Result<()> {
         max_connections: webhook.max_connections,
         request_timeout: webhook.request_timeout,
         idle_timeout: tls::IDLE_TIMEOUT,
+        drain_kept_alive: false,
     };
     // An idle connection of the webhook keeps its slot for the request timeout only (#637): the API
     // server fails open after 2 s, so a client that holds all the slots makes pods start without a sidecar.
     let webhook_limits = tls::Limits {
         idle_timeout: webhook.request_timeout,
+        drain_kept_alive: true,
         ..limits
     };
     let webhook_server = if in_cluster {

@@ -268,6 +268,11 @@ edge). `PodDisruptionBudget` `maxUnavailable: 1` and preferred anti-affinity spr
 to 0 or drain both at once: the webhook then fails open, and each new pod in the selected scope
 starts without a sidecar. See [Pods without a sidecar](#pods-without-a-sidecar).
 
+A controller pod that stops still answers the webhook. It waits 5 s before `SIGTERM` (`preStop`
+sleep) while the Service removes its endpoint. After `SIGTERM`, each kept-alive connection closes
+with its next answer. With two or more replicas, a rolling update thus gives no pod without a
+sidecar, except in the cases of [Pods without a sidecar](#pods-without-a-sidecar).
+
 ## Pods without a sidecar
 
 A pod without a sidecar is outside the mesh. mimic never makes pod creation fail. The webhook
@@ -284,6 +289,12 @@ fails open (`failurePolicy: Ignore`, `timeoutSeconds: 2`).
    TLS seed or the webhook CA is not loaded, or an internal step fails. The webhook admits the pod
    with the annotation `mimic.platform.io/skipped: unavailable`.
 4. The pod starts while injection is stopped by hand ([Emergency: stop injection](#emergency-stop-injection)).
+5. A controller pod stops and the pod is created at the same time, in one of these cases. The
+   effect is the same as cause 1:
+   - the upgrade from a release without the `preStop` sleep (see [Install](Install#upgrade));
+   - an eviction or a node drain with `controller.replicas: 1`;
+   - a cluster that removes the endpoint of a stopping pod in more than 5 s;
+   - a node loss or a `SIGKILL` of a controller pod.
 
 **What such a pod loses.** The pod has no mocks: its calls go to the real destinations (`live`),
 also when its deployment is in `mock`. mimic does not record its traffic. It gets no mesh policy

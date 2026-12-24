@@ -467,6 +467,44 @@ fn inj_19_an_idle_webhook_connection_is_closed_after_the_request_timeout_and_fre
 }
 
 #[test]
+fn ha_15_after_sigterm_a_kept_alive_webhook_connection_is_answered_and_closed() {
+    use base64::Engine;
+    let valkey = FakeValkey::start("127.0.0.1:0".parse().unwrap());
+    let url = format!("redis://{}", valkey.addr);
+    let kube = FakeKube::start("ha15");
+    let mut controller = Process::spawn(
+        BIN,
+        &env(&[("MIMIC_VALKEY_URL", &url), ("KUBECONFIG", &kube.kubeconfig)]),
+    );
+    let admin = controller.admin_addr();
+    let mut addr_of = |message: &str| -> SocketAddr {
+        let line = controller.wait_log(Duration::from_secs(10), |v| v["message"] == message);
+        line["addr"].as_str().expect("addr field").parse().unwrap()
+    };
+    let webhook = addr_of("webhook listening");
+    let api = addr_of("sidecar api listening");
+    wait_status(admin, "/readyz", 200, Duration::from_secs(15));
+    let ca = base64::engine::general_purpose::STANDARD
+        .decode(kube.secret()["ca.crt"].as_str().unwrap())
+        .unwrap();
+    let mut api_conn = tls_client(api, &ca);
+    assert!(keep_alive_request(&mut api_conn, "GET /nothing", b"").is_some());
+    let mut conn = tls_client(webhook, &ca);
+    assert!(keep_alive_request(&mut conn, "POST /inject/namespace", &review_body()).is_some());
+
+    controller.terminate();
+    // The sidecar API closes at the stop: the signal has arrived. The webhook does not.
+    assert!(tls_closed_within(&mut api_conn, Duration::from_secs(2)));
+    thread::sleep(Duration::from_millis(200));
+    let head = keep_alive_request(&mut conn, "POST /inject/namespace", &review_body())
+        .expect("the review sent after SIGTERM was not answered")
+        .to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("connection: close"), "{head}");
+    assert!(controller.wait_exit(Duration::from_secs(10)).success());
+}
+
+#[test]
 fn ha_02_the_controller_is_ready_and_injects_while_valkey_is_down() {
     use base64::Engine;
     let kube = FakeKube::start("ha02");

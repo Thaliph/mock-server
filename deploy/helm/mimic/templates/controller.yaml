@@ -188,6 +188,13 @@ spec:
             - name: mimic-ui
               containerPort: 8080
               protocol: TCP
+          # SIGTERM comes after this sleep. Meanwhile the Service removes the endpoint of the pod and the webhook
+          # still answers, so a rolling update admits no pod without a sidecar (HA-15).
+          # shortcut: fixed at 5 s; a cluster that removes endpoints more slowly needs a value.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
           livenessProbe:
             httpGet: {path: /healthz, port: admin}
             periodSeconds: 10

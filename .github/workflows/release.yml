@@ -4,12 +4,13 @@ name: release
 #
 #   gates ──▶ build (app|init × amd64|arm64, native runners: push by digest, image checks, scan)
 #         ──▶ archive (amd64|arm64, native runners: the release archive of a VM, checked, VM-15)
+#             archive ──▶ vm-boot (the amd64 archive in a booted VM, #860)
 #         ──▶ e2e (kind, amd64 digests pulled by digest)
 #         ──▶ publish (tag push only: indexes tagged <version>, cosign keyless, chart, GitHub release)
 #         ──▶ verify (tag push only: what was published is what was tested)
 #
 # A push of a v*.*.* tag runs every job. A workflow_dispatch on main is the dry run: gates, build,
-# e2e and a summary, and nothing is tagged, signed or released (`publish` and `verify` are
+# archive, vm-boot, e2e and a summary, and nothing is tagged, signed or released (`publish` and `verify` are
 # skipped, and `publish` is the only job that can write to the repository or sign). The images are
 # built here, from the tagged commit and without a cache; the per-platform digests that pass the
 # checks, the scan and the e2e are the ones the indexes then reference. Everything lands on
@@ -200,21 +201,54 @@ jobs:
           path: archives/*
           retention-days: 1
 
+  # REL-06 (#860): as the vm-boot job of ci.yml, on the amd64 archive that publish signs.
+  vm-boot:
+    needs: [gates, archive]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: archive-amd64
+          path: archives
+      - name: Let the runner user open /dev/kvm
+        run: |
+          echo 'KERNEL=="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+      - name: Boot the archive that the archive job checked
+        env:
+          VERSION: ${{ needs.gates.outputs.version }}
+          SUM: ${{ needs.archive.outputs.amd64 }}
+        run: |
+          file="archives/mimic-external-$VERSION-linux-amd64.tar.gz"
+          echo "$SUM  $file" | sha256sum -c -
+          scripts/e2e-vm-boot.sh "$file"
+      - if: failure()
+        run: cat target/vm/console.log
+
   # REL-06: the amd64 digests, pulled by digest, on the same Kubernetes matrix as ci.yml.
   e2e:
-    name: e2e (${{ matrix.name }})
+    name: e2e (${{ matrix.suite }}, ${{ matrix.k8s.name }})
     needs: [gates, build]
     strategy:
       fail-fast: false
       matrix:
-        include:
+        suite: [core, discovery, mesh-ha]
+        k8s:
           - name: kubernetes-1.33
             node_image: kindest/node:v1.33.12@sha256:3f5c8443c620245e4d355cfe09e96a91ead32ceaa569d3f1ca9edf0cb2fe2ff4
           - name: kubernetes-latest
             node_image: ""
     runs-on: ubuntu-24.04
-    # As the e2e job of ci.yml: the full suite takes about 38 minutes with the LDT-16 load test (#259).
-    timeout-minutes: 50
+    # As the e2e job of ci.yml: all the suites in one job take about one hour.
+    timeout-minutes: 40
     permissions:
       contents: read
       packages: read
@@ -246,11 +280,12 @@ jobs:
       - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
           version: v0.33.0
-          node_image: ${{ matrix.node_image }}
+          node_image: ${{ matrix.k8s.node_image }}
           cluster_name: mimic-e2e
       - run: ./scripts/e2e.sh
         env:
           SKIP_BUILD: "1"
+          E2E_SUITE: ${{ matrix.suite }}
           IMAGE: ghcr.io/thaliph/mimic:e2e-app
           INIT_IMAGE: ghcr.io/thaliph/mimic-init:e2e-init
 
@@ -258,7 +293,7 @@ jobs:
   # job summary. Nothing is pushed (imagetools --dry-run).
   dry-run-summary:
     if: github.event_name == 'workflow_dispatch'
-    needs: [gates, e2e, archive]
+    needs: [gates, e2e, archive, vm-boot]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -306,7 +341,7 @@ jobs:
   # REL-07 to REL-09: tag push only. The only job that can write to the repository or sign.
   publish:
     if: github.event_name == 'push'
-    needs: [gates, build, e2e, archive]
+    needs: [gates, build, e2e, archive, vm-boot]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
