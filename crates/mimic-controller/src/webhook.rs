@@ -306,7 +306,7 @@ impl Admission {
         Ok(TlsWiring {
             root_pem: root.to_string(),
             exclude: self.cache.exclude(namespace, deployment),
-            redact: self.cache.redact(namespace, deployment),
+            redact: self.cache.redact_of_pod(namespace, deployment),
             controller_ca: controller_ca.to_string(),
             mode: effective.mode().to_string(),
             latency_factor: effective.factor_text(),
@@ -1153,6 +1153,36 @@ pub(crate) mod tests {
         assert_eq!(
             sidecar_env(&out)["MIMIC_DISCOVERY_REDACT_NAMES"],
             "badge,pin,x-tenant-key"
+        );
+    }
+
+    #[tokio::test]
+    async fn dsc_24_a_pod_gets_the_union_of_more_than_64_names() {
+        let names: Vec<String> = (0..64).map(|i| format!("name-{i:02}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (router, _, _) = setup_tls_redact(
+            &[
+                ("shop", "w1", "shop", &[], &names),
+                ("shop", "w2", "shop", &[], &["other"]),
+            ],
+            true,
+        );
+        let out = admit(&router, "/inject/namespace", review("u", "shop", &pod())).await;
+        assert_eq!(
+            sidecar_env(&out)["MIMIC_DISCOVERY_REDACT_NAMES"],
+            format!("{},other", names.join(","))
+        );
+    }
+
+    #[tokio::test]
+    async fn dsc_24_a_pod_gets_at_most_1024_names() {
+        let names: Vec<String> = (0..1025).map(|i| format!("n{i:04}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (router, _, _) = setup_tls_redact(&[("shop", "w1", "shop", &[], &names)], true);
+        let out = admit(&router, "/inject/namespace", review("u", "shop", &pod())).await;
+        assert_eq!(
+            sidecar_env(&out)["MIMIC_DISCOVERY_REDACT_NAMES"],
+            names[..1024].join(",")
         );
     }
 

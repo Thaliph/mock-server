@@ -822,8 +822,16 @@ impl SidecarApi {
         peer: Option<std::net::IpAddr>,
     ) -> Response {
         let mut caller = Caller::default();
+        let mut authorized = false;
         let outcome = self
-            .authorize_and_answer(deployment, headers, query, peer, &mut caller)
+            .authorize_and_answer(
+                deployment,
+                headers,
+                query,
+                peer,
+                &mut caller,
+                &mut authorized,
+            )
             .await;
         let result = match &outcome {
             Ok(Answered::Set(_) | Answered::Missing { .. }) => "ok",
@@ -875,6 +883,16 @@ impl SidecarApi {
         };
         match mode {
             Some(mode) => self.with_lists(with_mode(response, &mode), &caller),
+            // The mode does not need Valkey: without it, a sidecar that never got a `200` would
+            // stay in `discovery` and make real calls (#900). It is read now, not before the
+            // store: a pull can wait for Valkey while the user sets `mock`. A cache that is not
+            // synced has no workload yet: its `none` would stop the mock of a running sidecar.
+            None if authorized && self.workloads.is_synced() => {
+                let mode = self
+                    .workloads
+                    .effective(&caller.namespace, &caller.deployment);
+                with_mode(response, &mode)
+            }
             None => response,
         }
     }
@@ -958,6 +976,8 @@ impl SidecarApi {
         checked.map(|checked| checked.canonical())
     }
 
+    /// Sets `authorized` once the caller passed the checks: the refusals after them carry the mode
+    /// (#900).
     async fn authorize_and_answer(
         &self,
         deployment: &str,
@@ -965,6 +985,7 @@ impl SidecarApi {
         query: Option<&str>,
         peer: Option<std::net::IpAddr>,
         caller: &mut Caller,
+        authorized: &mut bool,
     ) -> Result<Answered, Refusal> {
         self.admit(peer)?;
         let identity = self.authenticate(headers, peer, caller).await?;
@@ -977,6 +998,7 @@ impl SidecarApi {
         let Some(format) = wanted_format(query) else {
             return Err(invalid("format"));
         };
+        *authorized = true;
 
         let namespace = identity.namespace.as_str();
         let effective = self.workloads.effective(namespace, deployment);

@@ -82,6 +82,8 @@ struct Options {
     sample_budget: usize,
     redact: &'static [&'static str],
     ttl: Duration,
+    /// The `MimicWorkload` cache got its first list.
+    synced: bool,
 }
 
 impl Default for Options {
@@ -100,6 +102,7 @@ impl Default for Options {
             sample_budget: LIMITS.sample_budget,
             redact: &[],
             ttl: Duration::from_secs(30 * DAY),
+            synced: true,
         }
     }
 }
@@ -134,13 +137,11 @@ fn setup(options: Options) -> Setup {
         },
         StoreMetrics::register(metrics.registry_mut()),
     );
-    let workloads = Arc::new(WorkloadCache::synced_with_settings(&[(
-        &ns,
-        "pay-workload",
-        "pay",
-        &[],
-        options.redact,
-    )]));
+    let workloads = Arc::new(if options.synced {
+        WorkloadCache::synced_with_settings(&[(&ns, "pay-workload", "pay", &[], options.redact)])
+    } else {
+        WorkloadCache::new()
+    });
     store.set_workloads(workloads.clone());
     let api_metrics = ApiMetrics::register(metrics.registry_mut());
     let api = Arc::new(SidecarApi {

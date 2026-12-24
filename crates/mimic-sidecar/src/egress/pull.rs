@@ -310,9 +310,14 @@ impl Puller {
         if matches!(status, 200 | 304) {
             self.snapshot.mode().observe_lists(response.headers());
         }
-        // The mode of a `200` counts even when its body is refused; no other answer has one.
-        let announced =
-            matches!(status, 200 | 304).then(|| Announced::from_headers(response.headers()));
+        // The mode of a `200` counts even when its body is refused. A controller that cannot give
+        // the set still says the mode (#900); an older one sends no header, and the mode stays.
+        let said = match status {
+            200 | 304 => true,
+            500 | 503 | 507 => response.headers().contains_key("mimic-mode"),
+            _ => false,
+        };
+        let announced = said.then(|| Announced::from_headers(response.headers()));
         let fetched = match status {
             200 => self.read(response).await,
             304 => Fetched::NotModified,
