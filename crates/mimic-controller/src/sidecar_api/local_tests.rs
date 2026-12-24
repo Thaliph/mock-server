@@ -338,3 +338,86 @@ async fn dcp_23_a_push_of_a_sidecar_without_the_names_is_stored_redacted() {
     assert!(stored.contains("x-badge"));
     assert!(!stored.contains(VALUE));
 }
+
+/// The `(workload, items, total)` of each WARN of a name that no item names (#891).
+fn unknown_lines(sink: &LogSink) -> Vec<(String, String, u64)> {
+    sink.text()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|line| {
+            line["level"] == "WARN"
+                && line["fields"]["message"]
+                    == "sidecar workload is in no item of the workloads file"
+        })
+        .map(|line| {
+            let fields = &line["fields"];
+            (
+                fields["workload"].as_str().unwrap().to_string(),
+                fields["items"].as_str().unwrap().to_string(),
+                fields["total"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn warn_sink() -> (LogSink, tracing::subscriber::DefaultGuard) {
+    drop(crate::webhook::tests::capture_logs());
+    let sink = LogSink::default();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(sink.clone())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    (sink, guard)
+}
+
+async fn pull(s: &Setup, deployment: &str) -> u16 {
+    let path = format!("/v1/workloads/{deployment}/egress?format=1");
+    let (status, _) = send(&s.router, Method::GET, &path, Some(&s.token), vec![]).await;
+    status
+}
+
+#[tokio::test]
+async fn dcp_24_a_name_of_no_item_writes_one_warn_for_each_streak() {
+    let (sink, _guard) = warn_sink();
+    let s = setup(10_000);
+    let line = ("frnot".to_string(), s.front.clone(), 1);
+    assert_eq!(
+        [pull(&s, "frnot").await, pull(&s, "frnot").await],
+        [403, 403]
+    );
+    assert_eq!(unknown_lines(&sink), std::slice::from_ref(&line));
+    // The user corrects the file, then breaks it again.
+    s.workloads
+        .apply("local", "typo-w", "frnot", vec![], vec![]);
+    assert_eq!(pull(&s, "frnot").await, 200);
+    s.workloads.remove("local", "typo-w");
+    assert_eq!(
+        [pull(&s, "frnot").await, pull(&s, "frnot").await],
+        [403, 403]
+    );
+    assert_eq!(unknown_lines(&sink), [line.clone(), line]);
+}
+
+#[tokio::test]
+async fn dcp_24_the_names_in_memory_and_in_the_line_are_bounded() {
+    let (sink, _guard) = warn_sink();
+    let s = setup(10_000);
+    for i in 0..11 {
+        let name = format!("a-{i:02}");
+        s.workloads.apply("local", &name, &name, vec![], vec![]);
+    }
+    for i in 0..70 {
+        assert_eq!(pull(&s, &format!("typo-{i}")).await, 403);
+    }
+    let lines = unknown_lines(&sink);
+    assert_eq!(lines.len(), 64);
+    let ten = "a-00, a-01, a-02, a-03, a-04, a-05, a-06, a-07, a-08, a-09";
+    assert_eq!(lines[0], ("typo-0".to_string(), ten.to_string(), 12));
+    // A name over the limit never writes; a name that is held does not write again.
+    assert_eq!(
+        [pull(&s, "typo-69").await, pull(&s, "typo-0").await],
+        [403, 403]
+    );
+    assert_eq!(unknown_lines(&sink).len(), 64);
+}

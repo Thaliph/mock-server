@@ -750,7 +750,9 @@ impl SidecarApi {
                     .allows_vm(&identity.namespace, deployment, sa)
             }
             Listener::Pod(_) => pod_of_deployment(pod_or_instance, deployment),
-            Listener::Local(_) => self.workloads.has(&identity.namespace, deployment),
+            Listener::Local(ref token) => {
+                token.has_item(&self.workloads, &identity.namespace, deployment)
+            }
         };
         allowed.then_some(()).ok_or(FORBIDDEN)
     }

@@ -193,6 +193,13 @@ impl WorkloadCache {
         }
     }
 
+    /// The `spec.deployment` of each `MimicWorkload` of the namespace.
+    pub fn deployments(&self, namespace: &str) -> BTreeSet<String> {
+        let state = self.read();
+        let items = state.items.iter().filter(|(key, _)| key.0 == namespace);
+        items.map(|(_, (d, _, _))| d.clone()).collect()
+    }
+
     /// Whether any `MimicWorkload` in `namespace` for `deployment` has `spec.vm`.
     pub fn has_vm(&self, namespace: &str, deployment: &str) -> bool {
         let state = self.read();

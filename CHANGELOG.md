@@ -7,6 +7,11 @@ All notable changes to mimic are documented in this file. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **Docker Compose (#891).** The controller writes a WARN when the workload name of a sidecar is in no item of the
+  workloads file, with the names that the items name. Before, only the INFO line of the request said `forbidden`.
+
 ## [1.0.0-beta.1.rc.1] - 2026-12-24
 
 **What this release is.** The first release candidate of the mimic 1.0.0 beta, for first users. mimic records the
