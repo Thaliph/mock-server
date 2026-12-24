@@ -92,7 +92,7 @@ pub(super) struct Recorder {
     pub(super) limits: Limits,
     pub(super) redactor: Redactor,
     /// Holds the redaction with the names of the controller, for an external sidecar (#887).
-    mode: Arc<OnceLock<ModeState>>,
+    pub(super) mode: Arc<OnceLock<ModeState>>,
     pub(super) metrics: DiscoveryMetrics,
     /// What the shipper hands over: sample bytes of the pending report, and the freezes.
     handoff: Arc<Handoff>,
@@ -282,7 +282,6 @@ impl Recorder {
         egress: Arc<Mutex<Report>>,
         limits: Limits,
         redactor: Redactor,
-        mode: Arc<OnceLock<ModeState>>,
         metrics: DiscoveryMetrics,
         handoff: Arc<Handoff>,
         reflection: Arc<OnceLock<Arc<Reflection>>>,
@@ -292,7 +291,7 @@ impl Recorder {
             egress,
             limits,
             redactor,
-            mode,
+            mode: Arc::default(),
             metrics,
             handoff,
             epoch: 0,
@@ -807,7 +806,6 @@ mod tests {
                 sample_budget: 1 << 20,
             },
             Redactor::default(),
-            Arc::default(),
             metrics.clone(),
             Arc::default(),
             Arc::default(),

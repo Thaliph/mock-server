@@ -85,17 +85,16 @@ impl Discovery {
         let (queue, records) = sync_channel(config.queue);
         let tap = Tap::new(queue, budget.clone(), metrics.clone());
         let reflection = Arc::new(OnceLock::new());
-        let mode = Arc::new(OnceLock::new());
         let recorder = recorder::Recorder::new(
             report.clone(),
             egress.clone(),
             config.limits(),
             Redactor::new(config.redact_names.iter().map(String::as_str)),
-            mode.clone(),
             metrics.clone(),
             handoff.clone(),
             reflection.clone(),
         );
+        let mode = recorder.mode.clone();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         std::thread::Builder::new()
             .name("mimic-discovery".into())

@@ -610,6 +610,7 @@ async fn vm_21_the_recorder_redacts_with_the_names_of_the_controller() {
     let options = Options {
         dest: OK,
         mode: Some(mimic_core::Mode::Discovery),
+        redact: Some("pin"),
         discovery: Some(discovery.tap()),
         ..Options::default()
     };
@@ -621,9 +622,10 @@ async fn vm_21_the_recorder_redacts_with_the_names_of_the_controller() {
     status(&rig, "users.test", "/before?badge=red").await;
     eventually("recorded as it is", || recorded("red")).await;
     api.answer_with(vec![(REDACT, "badge".into())]).await;
-    status(&rig, "users.test", "/after?badge=blue").await;
+    status(&rig, "users.test", "/after?badge=blue&pin=green").await;
     eventually("recorded", || recorded("/after")).await;
-    assert!(!recorded("blue"));
+    assert!(!recorded("blue"), "a name of the list");
+    assert!(!recorded("green"), "a name of the variable");
 }
 
 #[tokio::test]

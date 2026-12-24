@@ -160,6 +160,8 @@ pub struct Options {
     pub tls: Option<TlsSetup>,
     /// `MIMIC_MOCK_PASSTHROUGH`.
     pub passthrough: &'static str,
+    /// `MIMIC_DISCOVERY_REDACT_NAMES`, one name.
+    pub redact: Option<&'static str>,
     /// The stall of an incomplete protocol prefix and of a mocked connection.
     pub stall: Option<Duration>,
     pub dest: Dest,
@@ -280,6 +282,7 @@ pub async fn rig_with(
     let Options {
         tls,
         passthrough,
+        redact,
         stall,
         dest,
         discovery,
@@ -301,6 +304,7 @@ pub async fn rig_with(
         factor,
         tcp: tcp.unwrap_or_default(),
         passthrough: Exclusions::parse(passthrough).unwrap(),
+        redact_names: redact.map(String::from).into_iter().collect(),
         exclusions: Exclusions::parse(tls.as_ref().map_or("", |t| t.exclude)).unwrap(),
         state_file: state_file.unwrap_or_default(),
         ..ModeConfig::default()

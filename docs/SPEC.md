@@ -5423,7 +5423,8 @@ Terms of this section:
     same treatment as each other destination in `mock` (§8): the sidecar never opens it by
     mistake. An excluded name is intercepted in `discovery`.
   - *Redaction.* A report that the sidecar records during this time can hold a value under a name
-    of `spec.discovery.redact`, in the memory of the sidecar and in its push. The controller
+    of `spec.discovery.redact`, in the memory of the sidecar, on its `/discovery` (loopback
+    peers only) and in its push. The controller
     redacts each push again with the names of the `MimicWorkload`s before it stores it (§7.3).
     Thus no such value is stored.
 - **Root.** The external sidecar gets its root before it is ready:
