@@ -30,8 +30,10 @@ SRE, without any change to application code:
 ### 1.2 Out of scope (v1)
 
 - Traces (no OpenTelemetry spans).
-- Traffic management (retries, routing, fault injection beyond mock latency) and mesh security
-  (mTLS between workloads, authorization policies): candidate v2, "mesh" features.
+- Traffic management (retries, routing, fault injection beyond mock latency): not
+  in F0 to F11. The mesh of §7.9 gives it.
+- Mesh security (workload identity, mTLS between workloads, authorization policies): not in the beta.
+  The stable v1 must have it (`docs/PRODUCT.md`). Its criteria are not written yet.
 - Recording or mocking WebSocket, SSE, gRPC client streaming and bidirectional streaming or
   non-HTTP TCP: passed through, logged and measured only (a gRPC call is recorded by its first
   request message; server streaming is recorded and replayed from F14, #464, §6.4, §8).

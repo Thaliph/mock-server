@@ -54,8 +54,11 @@ for HTTP traffic between workloads, without a second proxy and without a change 
 - kill switches: the whole mesh (chart `mesh.enabled`) and one workload
   (`MimicConfig.spec.mesh.enabled: false`) fall back to today's byte-exact relay (§3.4).
 
-**Non-goals** (v2 of the mesh or never): mTLS, workload identity and authorization policies;
-multi-cluster (only a `cluster` field is kept in mind, §16); Gateway API experimental channel;
+**Not in this design, but necessary for the stable v1** (`docs/PRODUCT.md`, 2026-12-24): mTLS, workload
+identity and authorization policies. They need a design of their own.
+
+**Non-goals** (v2 of the mesh or never): multi-cluster (only a `cluster` field is
+kept in mind, §16); Gateway API experimental channel;
 `GRPCRoute`, `TLSRoute`, `TCPRoute`, `UDPRoute`; locality/zone-aware routing; rate limiting
 across pods (the contract is per pod, §9); app-status retries (`5xx`); traces (logs and metrics
 only, as everywhere in mimic); a general-purpose service mesh feature set.
