@@ -382,13 +382,13 @@ Each step is one pull request with one behaviour, below about 500 changed lines 
 | 2 | The authority, its Secret and its record; the chart objects and their RBAC; the refused values of the mode | MTL-05, MTL-06, MTL-46 (authority), MTL-49 (Secret, values) |
 | 3 | `POST /v1/mesh/certificate`, its limits and refusals | MTL-02, MTL-03, MTL-04, MTL-13 |
 | 4 | The certificate client of the sidecar, and the path `/readyz/mesh` | MTL-07, MTL-09, MTL-10, MTL-11, MTL-46 (certificates), MTL-52 (sidecar) |
-| 5 | The receiver: recognition, handshake, checks, the decrypted stream | MTL-15, MTL-16, MTL-17, MTL-21 (first bytes) |
+| 5 | The receiver: recognition, handshake, checks, the decrypted stream. After the handshake, it refuses a connection without the ALPN `mimic-mesh/1`: `rustls` accepts a caller that offers none | MTL-15, MTL-16, MTL-17, MTL-21 (first bytes) |
 | 6 | The receiver: the 100 ms, the late ClientHello, the limits of handshakes | MTL-18, MTL-22 |
 | 7 | The receiver: the order of `strict`, and the open ports | MTL-16 (`strict`), MTL-19 |
 | 8 | The marks, the readiness probe in the patch, and the policy `<release>-mesh-marks` | MTL-35, MTL-36, and INJ-02, INJ-03 |
 | 9 | The pod watch, the join and view format 2 in the controller, with its RBAC rule | MTL-37, MTL-38, MTL-39, MTL-49 (pods), and INJ-12, MSH-10, MSH-12, MSH-16, MSH-19, MSH-29, GW-45, GW-49 |
 | 10 | The sidecar reads format 2: negotiation, saved view, the mode in force | MTL-11 (view), MTL-40, MTL-41, MTL-42, and MSH-33 |
-| 11 | The common dial, with mesh connections for HTTP requests, pools and mirrors, and the own pod | MTL-23, MTL-29, MTL-31 |
+| 11 | The common dial, with mesh connections for HTTP requests, pools and mirrors, and the own pod. After the handshake, it refuses a connection without the ALPN `mimic-mesh/1`: `rustls` accepts a receiver that selects none | MTL-23, MTL-29, MTL-31 |
 | 12 | The other paths of the common dial, and direct pod addresses | MTL-24, MTL-30 |
 | 13 | The failures of the caller: stale view, pending address, fallback, no endpoint, no view, no certificate | MTL-25, MTL-26, MTL-27, MTL-28 |
 | 14 | The gateway, then the load generator (two pull requests) | MTL-32, MTL-33, MTL-52 (gateway, load), and GW-52 |

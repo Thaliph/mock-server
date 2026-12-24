@@ -6199,7 +6199,13 @@ the outbound side of a sidecar, a gateway pod or a load generator.
   longer `Retry-After` replaces it. It keeps the certificate that it holds.
 - **Check of the answer.** The certificate must be for the key of the process, chain to `roots`, be valid now, and have
   the form above. Otherwise the process refuses the answer, counts `invalid`, and keeps what it holds. The process does
-  not examine the serial number. It accepts a shorter lifetime, and refuses one that is longer than 25 h.
+  not examine the serial number. It accepts a shorter lifetime, and refuses one that is longer than 25 h. It takes its
+  trust domain from this certificate: it has no variable for it, and the check of a peer compares with it.
+- **Roots of the answer.** `roots` must hold 1 to 4 certificates, and each one must have `CA:TRUE`. Otherwise the process
+  refuses the answer. It skips a root that expired, because an old root can stay beside the new one after a change of the
+  authority. If no root is left, or if the certificate chains only to a skipped root, it refuses the answer. A root that
+  is not valid yet is accepted: the clock of the process can be late, and the dates of each leaf are checked. The process
+  examines the roots only when it receives them.
 - **Use.** New mesh connections use the last certificate and the last roots. A renewal closes no open connection.
 
 #### The mesh authority
@@ -9390,7 +9396,8 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
 - (§7.13) **A very large scope has pods outside the view.** The view is bounded (§7.9). Calls to a Service that does not
   fit are plain, and a strict receiver refuses them. `mimic_mesh_view_identities_truncated_total` shows it.
 - (§7.13) **There is no revocation.** A stolen leaf key is valid for at most 24 h. A compromised sidecar can renew until
-  its pod is deleted, and for at most 60 s more because of the `TokenReview` cache.
+  its pod is deleted, and for at most 60 s more because of the `TokenReview` cache. The certificate is checked in the
+  handshake only: an open connection continues after the end of the certificate that authenticated it.
 - (§7.13) **An outage of the controller of more than 16 h stops the calls between marked pods.** The certificates
   expire, and calls do not become plain. A new or restarted pod is not ready during each outage. With a StatefulSet and
   the ordered start, the next pods then do not start.
@@ -11863,7 +11870,7 @@ access rules first; a StatefulSet joins the mesh only with a label in its pod te
 | MTL-07 | **I** (sidecar binary, fake controller). The key stays in memory. <ul><li>The request holds only `public_key`, and two requests hold two different keys.</li><li>No file below `MIMIC_TRUST_DIR` holds the private key.</li><li>At start, the first request does not wait for a random delay. This is also true in `off`.</li></ul> |
 | MTL-08 | **U** (`mimic-core`, the random value and the times are inputs). The renewal time is between 7/24 and 8/24 of the time from the receipt to `notAfter`. The test uses lifetimes of 24 s and 24 h. The retry delays are those of §7.13 "Failed request". A clock that goes back gives no renewal storm: the next request comes after 1 s or more. |
 | MTL-09 | **I** (sidecar binary, fake controller with certificates of 24 s). The test runs in `off` and in `permissive`. <ul><li>The sidecar renews between 6.5 s and 8.5 s after each receipt. MTL-08 holds the exact limits. The times of a certificate have a resolution of 1 s, so its lifetime can be 23 s at the receipt.</li><li>With a controller that answers `503`, there is one WARN `mesh certificate request failed`, and `result="error"` increases. The old certificate stays in use until `notAfter`.</li><li>Then there is one ERROR `mesh certificate expired`. When the controller answers again, the sidecar holds a new certificate with no restart.</li></ul> |
-| MTL-10 | **I** (sidecar binary, fake controller). The sidecar refuses each of these answers, counts `invalid`, and keeps the certificate that it holds: a leaf for another key, a leaf that does not chain to `roots`, an expired leaf, a leaf with two URI entries, a leaf with `CA:TRUE`, no root, five roots, and a body over 64 KiB. |
+| MTL-10 | **I** (sidecar binary, fake controller). The sidecar refuses each of these answers, counts `invalid`, and keeps the certificate that it holds: a leaf for another key, a leaf that does not chain to `roots`, an expired leaf, a leaf with two URI entries, a leaf with `CA:TRUE`, a leaf with a lifetime over 25 h, no root, five roots, a root without `CA:TRUE`, only expired roots, and a body over 64 KiB. It accepts an answer with an expired root beside the valid root of the leaf, and does not hold the expired root. |
 | MTL-11 | **I** (sidecar binary, fake controller). With a silent controller and the mode `permissive`: <ul><li>`/readyz` answers `200` as before this feature, and `/readyz/mesh` answers `503`.</li><li>After the first certificate, `/readyz/mesh` answers `200`. It still answers `200` after this certificate expired.</li><li>With `MIMIC_MESH_TLS=off` or `MIMIC_MESH=off`, `/readyz/mesh` answers `200` at once.</li><li>A sidecar in `off` with no certificate gets a view with `permissive`. `/readyz/mesh` still answers `200`.</li></ul> |
 | MTL-12 | **E** (kind, own namespace, `mesh.tls.mode: permissive`). The controller is scaled to 0. The test ends the sidecar container of a Ready pod, so that the kubelet restarts it. <ul><li>The app container does not restart for this cause, and the pod is not Ready.</li><li>The Service has no ready endpoint for this pod.</li><li>After the controller is back, the pod is Ready in at most 90 s.</li></ul> |
 | MTL-13 | **I** (controller, real Valkey). The token, the key of the authority and the key of the TLS seed are canaries. The test sends certificate requests that succeed and that fail. No line, metric, Valkey value or read API answer holds a canary or the body of a certificate. |
