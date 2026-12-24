@@ -38,6 +38,7 @@ mimic shows the HTTP and gRPC APIs of a service and the external calls that it m
 | `crates/mimic-core` | Pure logic: parsers, matching, routing, redaction. No I/O |
 | `crates/mimic-sidecar` | The proxy beside the application |
 | `crates/mimic-controller` | Webhook, API for the sidecars, storage in Valkey, UI |
+| `crates/mimic-mesh-tls` | The TLS of the mesh connections that the processes share (spec §7.13). No I/O. No process uses it yet |
 | `crates/mimic-init`, `mimic-trust`, `mimic-load`, `mimic-runtime` | Redirect rules, trust store, load tests, shared process code |
 | `deploy/helm/mimic`, `examples/docker-compose` | The two ways to install it with containers |
 | `scripts/` | Checks, e2e suites, release. CI runs the same scripts |

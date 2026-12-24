@@ -1,10 +1,10 @@
 # Mesh security: workload identity and mTLS
 
-> Status: **design, 2026-12-24**. Nothing is built or measured yet. The observable contract is `docs/SPEC.md` §7.13, with
-> the variables of §10.2 and §10.3, the items (§7.13) of §11.1, the rows F-16 to F-18 of §11.2, and the criteria §12.53 to
-> §12.56 (`MTL-01` to `MTL-55`, `STS-01` to `STS-07`). The threats are T-27 to T-32 and D-24 to D-27 of
-> `docs/security/THREAT_MODEL.md`. The spec is the source of truth. If this page and the spec do not agree, the spec
-> is correct.
+> Status: **design, 2026-12-24**. Step 1 of §14 is built. No process uses it yet, and nothing is measured. The
+> observable contract is `docs/SPEC.md` §7.13, with the variables of §10.2 and §10.3, the items (§7.13) of §11.1, the
+> rows F-16 to F-18 of §11.2, and the criteria §12.53 to §12.56 (`MTL-01` to `MTL-55`, `STS-01` to `STS-07`).
+> The threats are T-27 to T-32 and D-24 to D-27 of `docs/security/THREAT_MODEL.md`. The spec is the source of truth. If
+> this page and the spec do not agree, the spec is correct.
 
 ## Contents
 
@@ -60,8 +60,12 @@ The maintainer approved the first four and the decision 14 on 2026-12-24.
 | 18 | The record of the authority is an annotation on the Secret of the TLS seed | That Secret exists with each configuration, and the controller already writes it by name | A ConfigMap: one more object and one more RBAC rule |
 
 Libraries: `rustls`, `ring` and `rcgen`, which the workspace already uses. No new external crate is necessary. `rustls-webpki`
-0.103.16, pinned in `Cargo.lock`, gives the URI names of a certificate (`valid_uri_names`). It does not compare them
-with an expected name. That check is new code, on the two sides.
+0.103.16, pinned in `Cargo.lock`, checks the chain and the validity. The rest is new code, on the two sides, for three reasons:
+
+- `valid_uri_names` gives the URI entries only. It does not show a DNS name or an address beside the URI. The check thus
+  reads the whole SAN with `x509-parser`, which the workspace already uses.
+- A certificate with no extended key usage passes the check of `serverAuth` and of `clientAuth`. The new code refuses it.
+- The path length of a root is not read. The check thus gives no intermediate certificate to `webpki`.
 
 ## 3. What the code does today
 

@@ -70,8 +70,9 @@ SRE, without any change to application code:
 
 Crates: `mimic-core` (pure logic: no tokio, no I/O, no clock), `mimic-runtime` (shared process
 plumbing: configuration, logs, metrics, health, shutdown), `mimic-sidecar`, `mimic-controller`,
-from F1 `mimic-init`, from F3 `mimic-trust` and from F11 `mimic-load`. `mimic-core` may depend on pure data crates
-(`serde`, `serde_json`, `k8s-openapi`, `rustls-pki-types`).
+from F1 `mimic-init`, from F3 `mimic-trust` and from F11 `mimic-load`. From §7.13, `mimic-mesh-tls` holds the TLS of the
+mesh connections that the processes share: no I/O, no HTTP client, and the time is an input. `mimic-core` may
+depend on pure data crates (`serde`, `serde_json`, `k8s-openapi`, `rustls-pki-types`).
 
 **Prerequisites.** Kubernetes ≥ 1.33 (native sidecars, §7.1). Optional, for mesh routes and
 cross-namespace consent (M3, #447): the Gateway API CRDs, **standard channel**, version ≥ v1.2
@@ -6115,9 +6116,10 @@ mounts on one of them gets its owner and mode. In a pod, the volumes of §7.1 hi
 This section is the contract of the identity, the certificates and the encryption of the mesh. The design is
 `docs/design/mesh-security.md`. The criteria are §12.53 to §12.56 (`MTL`, `STS`).
 
-**Status.** Nothing in this section is delivered yet. Each step of the design delivers a part of it. Until a
-step is delivered, the older text of this file gives the behaviour. The text "from §7.13" in another section
-marks a rule that this section changes.
+**Status.** Each step of the design delivers a part of this section. Step 1 is delivered: the shared code that
+makes and checks the identities and the certificates (MTL-01, MTL-08, MTL-20, and the part of MTL-21 for the
+certificate). No process uses this code yet. Until a step is delivered, the older text of this file gives the
+behaviour. The text "from §7.13" in another section marks a rule that this section changes.
 
 **Out of scope.** These subjects are not in this section:
 
@@ -6172,7 +6174,8 @@ the outbound side of a sidecar, a gateway pod or a load generator.
 - **Failed request.** The process tries again after 1, 2, 4 … 60 s. A random factor of 0.5 to 1 multiplies each delay. A
   longer `Retry-After` replaces it. It keeps the certificate that it holds.
 - **Check of the answer.** The certificate must be for the key of the process, chain to `roots`, be valid now, and have
-  the form above. Otherwise the process refuses the answer, counts `invalid`, and keeps what it holds.
+  the form above. Otherwise the process refuses the answer, counts `invalid`, and keeps what it holds. The process does
+  not examine the serial number. It accepts a shorter lifetime, and refuses one that is longer than 25 h.
 - **Use.** New mesh connections use the last certificate and the last roots. A renewal closes no open connection.
 
 #### The mesh authority
@@ -6424,7 +6427,8 @@ the outbound side of a sidecar, a gateway pod or a load generator.
   of the app is not cut. In `strict`, on the other ports, the receiver resets the connection 5 s after the accept.
 - **Check of the caller.** The certificate must chain to one of the roots, be valid now, and have the extended key
   usage `clientAuth`. It must have exactly one SAN entry, a URI that is a SPIFFE ID of the own trust domain. A DNS
-  name is never read. Each account of the mesh is accepted: authorization is out of scope.
+  name is never read. Each account of the mesh is accepted: authorization is out of scope. A root signs each leaf
+  directly, so the receiver does not use the other certificates that the caller sends.
 - **After the handshake.** The rules of §4.1 apply to the decrypted stream, from "Detection" on: recording, load
   marker, admission, refusals and the strip of `x-mimic-*`. The answer `503` `connect-failed` of §4.1 goes through
   the mesh connection. A FIN becomes `close_notify`, and a FIN without `close_notify` is a reset.
