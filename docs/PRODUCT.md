@@ -64,8 +64,7 @@ scope.
 | gRPC framing, redaction, recording and mock | F14 | §6.2–§6.4 |
 | Mesh: mode `none`, view, load balancing, retries, routes, timeouts, mirrors, outlier detection, breaker, faults, admission contract and signals | M0–M5 (except #455) | §7.9 |
 
-Last release: `v0.2.0-alpha.3` (2026-11-12). The next release comes after the review of the SRE
-journey (below).
+Last release: `v1.0.0-beta.1.rc.1` (2026-12-24), the first release candidate of the beta (#874).
 
 ## Now
 

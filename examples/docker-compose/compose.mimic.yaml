@@ -10,7 +10,7 @@ x-mimic: &mimic
   restart: unless-stopped
 x-mimic-holder: &mimic-holder
   <<: *mimic
-  image: ${MIMIC_INIT_IMAGE:-ghcr.io/thaliph/mimic-init:0.2.0-alpha.3}
+  image: ${MIMIC_INIT_IMAGE:-ghcr.io/thaliph/mimic-init:1.0.0-beta.1.rc.1}
   user: "0"
   cap_add: [NET_ADMIN]                   # mimic-init drops it after it installs the rules
   environment:
@@ -22,7 +22,7 @@ x-mimic-holder: &mimic-holder
     retries: 30
 x-mimic-sidecar: &mimic-sidecar
   <<: *mimic
-  image: ${MIMIC_IMAGE:-ghcr.io/thaliph/mimic:0.2.0-alpha.3}
+  image: ${MIMIC_IMAGE:-ghcr.io/thaliph/mimic:1.0.0-beta.1.rc.1}
   entrypoint: [/usr/local/bin/mimic-sidecar]
   user: "1337:65532"
   healthcheck:
@@ -53,7 +53,7 @@ services:
 
   mimic-controller:
     <<: *mimic
-    image: ${MIMIC_IMAGE:-ghcr.io/thaliph/mimic:0.2.0-alpha.3}
+    image: ${MIMIC_IMAGE:-ghcr.io/thaliph/mimic:1.0.0-beta.1.rc.1}
     environment:
       MIMIC_PLATFORM: local
       MIMIC_VALKEY_URL: redis://mimic-valkey:6379

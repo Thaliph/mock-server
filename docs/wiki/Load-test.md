@@ -13,7 +13,7 @@ at install time with `--set loadTest.enabled=true` ([Install](Install#enable-loa
 release:
 
 ```bash
-helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version 0.2.0-alpha.3 -n mimic-system \
+helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version 1.0.0-beta.1.rc.1 -n mimic-system \
   --reset-then-reuse-values --set loadTest.enabled=true
 kubectl wait --for=condition=Established crd/mimicloadtests.mimic.platform.io --timeout=60s
 kubectl -n mimic-system rollout status deploy/mimic-controller

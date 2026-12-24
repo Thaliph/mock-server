@@ -7,7 +7,31 @@ All notable changes to mimic are documented in this file. The format follows
 
 ## [Unreleased]
 
+## [1.0.0-beta.1.rc.1] - 2026-12-24
+
+**What this release is.** The first release candidate of the mimic 1.0.0 beta, for first users. mimic records the
+HTTP and gRPC APIs of a service and the calls that it makes, then mocks these calls. It runs in three places:
+
+- **Kubernetes**, with the Helm chart. Only here: the mesh between the services, the gateway and the load tests.
+- **A Linux virtual machine**, with systemd units. The controller stays in a cluster.
+- **Docker Compose** on a laptop, with no cluster.
+
+It is a **beta**: do not use it for a critical production service. It has **no mTLS** between the services, and it
+creates **no traces** (OpenTelemetry). Read the upgrade notes before you upgrade from 0.2.0-alpha.3.
+
 ### Upgrade notes
+
+- **Upgrade from 0.2.0-alpha.3.** Use `helm upgrade --version 1.0.0-beta.1.rc.1 --reset-then-reuse-values` (Helm 3.14 or
+  later). Running pods keep the old sidecar until you restart them. Upgrade the controller first, then restart the
+  pods. There is no upgrade from the legacy `v0.1.0`.
+
+- **The mesh is on by default (#443).** After the restart of a pod, its sidecar balances the HTTP calls to the
+  Services of the same namespace over the pods, and tries some failed calls again, in each mode. It also removes the
+  `x-mimic-*` fields from the responses of the application. To keep the old behaviour, set `mesh.enabled=false`.
+
+- **The webhook fails open (#635).** In 0.2.0-alpha.3, Kubernetes refused a new pod while the controller was down. Now
+  the pod starts **without a sidecar**, and its calls are real, also if its Deployment is in `mock`. The metric
+  `mimic_status_pods_without_sidecar` counts these pods. See "Pods without a sidecar" in the wiki page Operations.
 
 - **Find pods without a sidecar after this upgrade (#881).** The old controller pods have no `preStop` sleep, so
   this upgrade can still admit pods without a sidecar. After it, list them (wiki "Operations", "Pods without a
@@ -31,12 +55,28 @@ All notable changes to mimic are documented in this file. The format follows
   record it, create a `MimicWorkload` with `spec.mode: discovery`; pods follow within one egress pull interval,
   with no restart. `MimicWorkload`s created before this release keep the `spec.mode: discovery` the API server
   stored at their creation (defaults are persisted on write), so they keep recording. `none` means "proxy only,
-  nothing recorded"; it does not mean "no mesh" (the mesh, when it arrives, has its own switches).
+  nothing recorded"; it does not mean "no mesh" (the mesh has its own switches, see below).
   The persisted `discovery` is not a manifest default: recreating a `MimicWorkload` from a manifest without
   `spec.mode` (a GitOps prune and resync, delete and apply, a PUT) gives `none`. Set `spec.mode: discovery`
   explicitly in your manifests.
 
+- The gRPC messages and trailers are stored in a key of their own (`mimic:v1:{<ns>/<dep>}:grpc`); `:report` and `:outbound` keep the formats that 0.2.0-alpha.3 reads, so a rolling controller upgrade or a rollback keeps every workload served and only loses the gRPC data (the keys expire after `MIMIC_STORE_TTL`).
+
+- **Roll back only out of `mock`.** Set each `MimicWorkload` to `discovery` before a `helm rollback`.
+
+- **The CRDs are `v1alpha1`.** They can change incompatibly before `1.0.0`. Helm keeps them after an uninstall.
+
 ### Features
+
+Some entries describe one step of a feature. An entry above completes them, for example the routing of the gateway.
+
+- **Pinned recordings, with export and import (#611, #709).** You can pin the recorded egress of a Deployment as an
+  immutable set with a SHA-256 digest, and select it with `spec.mock.asset`. You can export it as a file and import it
+  in another cluster (`assets.import.enabled` and `spec.mock.assetImport`, off by default). See the wiki page
+  Multi-environment.
+
+- **High availability of Valkey (#635).** With `valkey.ha.enabled`, the chart runs three Valkey pods, each with a
+  Sentinel. It is off by default, and the production overlay sets it on.
 
 - **Local mode with Docker Compose (#585).** A developer can use mimic on a laptop, with no cluster: discovery, the
   UI, mock and the import of a mock asset. One override file adds the controller, Valkey, and a sidecar beside each
@@ -358,10 +398,31 @@ All notable changes to mimic are documented in this file. The format follows
 - The Endpoints tab lists the inbound and outbound endpoints of a picked deployment (`/ui/endpoints?deployment=<ns>/<dep>`), filtered in the browser by method, template, authority and status class, each row linking to the Swagger UI page of its document (#466).
 - The Load tests tab lists the stored runs of every deployment (phase, reason, requests, RPS, p99) and opens a run page with the error kinds and one row per endpoint; it says that load testing is disabled when `loadTest.enabled` is false, read from the new `GET /v1/features` (#467).
 
-### Fixed
+#### Security and safety fixes
 
-- `spec.mock.passthrough`, `spec.tls.exclude` and `spec.discovery.redact` have an effect on a virtual machine and with Docker Compose (VM-21, DCP-23, #887). Before, only the webhook gave them to a sidecar, so there they had no effect and gave no error. The controller now sends them with the egress pull, and the sidecar adds them to its variables without a restart. Pods in the cluster do not change.
-- A controller pod that stops still answers the webhook (HA-15, #881): the controller container has a `preStop` sleep of 5 s, while the Service removes its endpoint, and after `SIGTERM` a kept-alive webhook connection closes with its next answer. Before, `helm upgrade` or a restart of the controller could give new pods no sidecar (23 of 19229 pod creations over 8 restarts in a test cluster). Cases that stay: the upgrade that installs this change, `controller.replicas: 1` under an eviction, an endpoint removal slower than 5 s, a node loss.
+The tests before this release found these problems. Each of them could send a call to a real service, or show data to
+the wrong person. No earlier release has them: in 0.2.0-alpha.3, Kubernetes refused the new pod, and there was no
+virtual machine and no Docker Compose. If you ran a build of `main`, read them.
+
+- **Kubernetes: an upgrade or a restart of the controller could create pods without a sidecar (#881).** These pods make
+  real calls, also when their Deployment is in `mock`. A controller pod that stops now continues to answer for 5 s, while
+  Kubernetes sends the new requests to another pod. Some cases stay, for example the loss of a node, or a controller
+  with one replica on a node that you drain: see "Pods without a sidecar" in the wiki page Operations.
+
+- **Virtual machine: another user of the machine could read the traffic of the application (#867, #883).** While the
+  sidecar did not run, this user could take its ports, and get the calls with their passwords and tokens. Now systemd
+  holds the ports from the boot. During a restart of the sidecar, the calls wait and are not refused.
+
+- **Docker Compose: a service in `mock` could call the real services at its first start (#896).** This occurred when
+  Valkey started late. The controller now starts after Valkey is ready. If you copied `compose.mimic.yaml` before this
+  release, copy it again.
+
+- **Virtual machine and Docker Compose: three settings had no effect, and mimic gave no error (#887).** These are
+  `mock.passthrough` (destinations that stay real), `tls.exclude` (destinations that mimic must not decrypt) and
+  `discovery.redact` (more names of fields to hide). They now apply, without a restart of the sidecar.
+
+#### Fixed
+
 - Protocol detection reads the first bytes of a connection once (PRX-34, #788): a `Detector` keeps the point where the last read stopped, and parses a ClientHello only when its records can hold all of it. A 16 KiB request target, method or ClientHello in 1-byte TLS records, sent one byte per read, took 100 to 370 ms of CPU for each connection (release build); it takes less than 0.3 ms. The inbound refusal answer and the passthrough choice of `mock` look for the end of the head in the new bytes only. The verdicts do not change.
 - The gateway gives one client connection at most 8 routed requests in flight (GW-76, GW-77, #765): its HTTP/2 `SETTINGS_MAX_CONCURRENT_STREAMS` is 8, not 32 (HTTP/1 has one request at a time). Before, one HTTP/2 connection could hold 32 slots of the in-flight cap (`MIMIC_MAX_CONNECTIONS`) with slow bodies, so 16 slow connections stopped the routing of a pod with the defaults; now it takes 64. The client keeps its other requests until a stream closes; a stream sent before the client reads the gateway's `SETTINGS` can get `REFUSED_STREAM`, which is safe to retry. No new answer, metric or variable.
 - The route matcher of the gateway, the mesh and the faults (`GW-80` to `GW-82`, #780) reads the query and the header fields of a request once per selection, not once per match. On a 4 MiB gateway view, a request with a 60 000-byte query took 10.6 billion units of the test counter; it takes 236 thousand. The result does not change (GW-81). The matcher reads every query pair and keeps at most one value for each query item name, so a query item holds on the first valid pair of its name at any position (GW-82, #791: a first version read only the first 128 pairs, so 128 filler pairs before `debug=1` sent the request to a broader route while the backend still read `debug=1`).
@@ -373,7 +434,7 @@ All notable changes to mimic are documented in this file. The format follows
 - The read-only YAML of the resource view escapes U+0085, U+2028 and U+2029 in strings and keys (YAML 1.1 line breaks); the UI router serves the resource view only under `/ui/workloads/<ns>/<dep>/resources/` and the document page only under `/openapi/` (#474).
 - gRPC mock replay edges (#489): a replayed answer no longer holds the recorded `grpc-encoding` and `grpc-accept-encoding` (its frame is never compressed); `application/grpc` and `application/grpc+proto` match as one media type; a recorded trailer that no transport can send is dropped, `grpc-status` stays a valid number (else the status of the response header, else `0`), and the sidecar writes one WARN `mock trailer invalid` (names only) when it installs the snapshot; the sidecar records a gRPC response whose `content-type` is not lower case (`Application/GRPC`) as a stream. The 300 s cap of a replayed stream counts from its head, not from the request (documented, no change of behaviour).
 
-### Documentation
+#### Documentation
 
 - Wiki "Gateway": routing (#457): a quick start with an `HTTPRoute`, `allowedRoutes`, a ReferenceGrant, the status of
   routes and listeners, what the edge refuses, the stripped and forwarded fields, readiness without a view and a
@@ -386,9 +447,25 @@ All notable changes to mimic are documented in this file. The format follows
 - Wiki "Reading the API": the Endpoints tab and its filters; annotation values of the resource view are shown as set by their authors (#466, #474).
 - Wiki "Access logs": every field of the sidecar's access lines, and `jq` recipes for status classes, authorities, slow calls, mock results and load-marked requests (#437).
 
-### Upgrade notes
+### Accepted limits
 
-- The gRPC messages and trailers are stored in a key of their own (`mimic:v1:{<ns>/<dep>}:grpc`); `:report` and `:outbound` keep the formats that 0.2.0-alpha.3 reads, so a rolling controller upgrade or a rollback keeps every workload served and only loses the gRPC data (the keys expire after `MIMIC_STORE_TTL`).
+The full list is in
+[`docs/SPEC.md`](https://github.com/Thaliph/mock-server/blob/v1.0.0-beta.1.rc.1/docs/SPEC.md#111-accepted-limits) and in the wiki page
+[Security](https://github.com/Thaliph/mock-server/wiki/Security). Know these first:
+
+- **mimic is a test tool, not a security boundary.** An application with enough rights in its pod can avoid the sidecar.
+- **No mTLS.** The traffic between the services is not encrypted by mimic.
+- **No traces.** No test proves yet that the trace headers of an application cross mimic without a change (#876).
+- **`mock` answers HTTP and gRPC only.** A cleartext connection to a database reaches the real server, unless
+  `spec.mock.tcp` is `refuse`. mimic does not mock DNS.
+- **A mock replays recorded samples.** It has no state between two calls.
+- **The redaction can miss a value.** It is a list of names and forms. Personal data stays in the recordings.
+- **Who can edit a `MimicWorkload` decides the outbound calls** of that Deployment.
+- **On a virtual machine and with Docker Compose, the first start in `mock` needs the controller.** Until the sidecar gets
+  its mode, it is in `discovery` and the calls are real. A wrong workload name has the same effect. Do the check of the
+  wiki page before your first test (#891, #900).
+- **With Docker Compose on Docker Engine, each user of the machine can read and change the recordings** in Valkey (#897).
+- **On a virtual machine and with Docker Compose,** the mesh, the gateway and the load tests are not available.
 
 ## [0.2.0-alpha.3] - 2026-11-11
 

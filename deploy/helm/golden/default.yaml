@@ -13,8 +13,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 spec:
   podSelector:
     matchLabels:
@@ -46,8 +46,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 spec:
   podSelector:
     matchLabels:
@@ -77,8 +77,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 spec:
   maxUnavailable: 1
   selector:
@@ -96,8 +96,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 # The controller talks to the API server (MimicWorkload cache, webhook Secret and caBundle).
 automountServiceAccountToken: true
 
@@ -115,8 +115,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 # Empty: the controller generates the CA and the serving certificate on first start.
 type: Opaque
 
@@ -132,8 +132,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 type: Opaque
 
 ---
@@ -147,8 +147,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
   annotations:
     # `helm uninstall` leaves the CRD and every MimicWorkload (spec §7.1); removing them is explicit.
     helm.sh/resource-policy: keep
@@ -459,8 +459,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
   annotations:
     # Kept on uninstall with the other CRDs: removing the objects is explicit (spec §7.1).
     helm.sh/resource-policy: keep
@@ -817,8 +817,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 rules:
   - apiGroups: [mimic.platform.io]
     resources: [mimicworkloads]
@@ -885,8 +885,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
@@ -907,8 +907,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 rules:
   # Read and replace the webhook Secret; the chart creates it, the controller fills it.
   - apiGroups: [""]
@@ -932,8 +932,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -953,8 +953,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
     app.kubernetes.io/name: mimic-controller
 spec:
   selector:
@@ -983,8 +983,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
     app.kubernetes.io/name: mimic-valkey
 spec:
   selector:
@@ -1005,8 +1005,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
     app.kubernetes.io/name: mimic-controller
 spec:
   replicas: 2
@@ -1020,8 +1020,8 @@ spec:
         app.kubernetes.io/part-of: mimic
         app.kubernetes.io/managed-by: Helm
         app.kubernetes.io/instance: mimic
-        app.kubernetes.io/version: "0.2.0-alpha.3"
-        helm.sh/chart: mimic-0.2.0-alpha.3
+        app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+        helm.sh/chart: mimic-1.0.0-beta.1.rc.1
         app.kubernetes.io/name: mimic-controller
     spec:
       serviceAccountName: mimic-controller
@@ -1035,7 +1035,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: controller
-          image: ghcr.io/thaliph/mimic:0.2.0-alpha.3
+          image: ghcr.io/thaliph/mimic:1.0.0-beta.1.rc.1
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/mimic-controller"]
           env:
@@ -1109,9 +1109,9 @@ spec:
             - name: MIMIC_ASSET_IMPORT
               value: "false"
             - name: MIMIC_INJECT_SIDECAR_IMAGE
-              value: "ghcr.io/thaliph/mimic:0.2.0-alpha.3"
+              value: "ghcr.io/thaliph/mimic:1.0.0-beta.1.rc.1"
             - name: MIMIC_INJECT_INIT_IMAGE
-              value: "ghcr.io/thaliph/mimic-init:0.2.0-alpha.3"
+              value: "ghcr.io/thaliph/mimic-init:1.0.0-beta.1.rc.1"
             - name: MIMIC_INJECT_SIDECAR_RESOURCES
               value: "{\"limits\":{\"memory\":\"128Mi\"},\"requests\":{\"cpu\":\"50m\",\"memory\":\"64Mi\"}}"
             - name: MIMIC_INJECT_INIT_RESOURCES
@@ -1179,8 +1179,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
     app.kubernetes.io/name: mimic-valkey
 spec:
   serviceName: mimic-valkey
@@ -1195,8 +1195,8 @@ spec:
         app.kubernetes.io/part-of: mimic
         app.kubernetes.io/managed-by: Helm
         app.kubernetes.io/instance: mimic
-        app.kubernetes.io/version: "0.2.0-alpha.3"
-        helm.sh/chart: mimic-0.2.0-alpha.3
+        app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+        helm.sh/chart: mimic-1.0.0-beta.1.rc.1
         app.kubernetes.io/name: mimic-valkey
     spec:
       automountServiceAccountToken: false
@@ -1284,8 +1284,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 # caBundle is owned by the controller: it is not set here, so `helm upgrade` leaves it alone.
 webhooks:
   # Namespace labelled enabled: every pod is injected unless it is labelled disabled.
@@ -1382,8 +1382,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -1448,8 +1448,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 spec:
   policyName: mimic-injector-cabundle-only
   validationActions: [Deny]
