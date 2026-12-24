@@ -2,7 +2,7 @@
 
 > Status: **design, 2026-12-22, revised after the review of #847**, issue #585. The observable
 > contract is `docs/SPEC.md` §7.12, the variables of §10.2 to §10.4, the items (#585) of §11.1,
-> the rows F-14 and F-15 of §11.2, and the criteria §12.52 (`DCP-01` to `DCP-21`). The threats are
+> the rows F-14 and F-15 of §11.2, and the criteria §12.52 (`DCP-01` to `DCP-22`). The threats are
 > T-24 to T-26 and the data rows D-20 to D-23 of `docs/security/THREAT_MODEL.md`. The spec is the
 > source of truth. If this page and the spec do not agree, the spec is correct.
 

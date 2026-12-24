@@ -1,0 +1,4 @@
+# DCP-22: Valkey answers only after 20 s.
+services:
+  mimic-valkey:
+    command: [sh, -c, "sleep 20; exec valkey-server --protected-mode no --dir /data --appendonly yes"]
