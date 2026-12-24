@@ -55,7 +55,8 @@ for HTTP traffic between workloads, without a second proxy and without a change 
   (`MimicConfig.spec.mesh.enabled: false`) fall back to today's byte-exact relay (§3.4).
 
 **Not in this design, but necessary for the stable v1** (`docs/PRODUCT.md`, 2026-12-24): mTLS, workload
-identity and authorization policies. They need a design of their own.
+identity and authorization policies. [`mesh-security.md`](mesh-security.md) is the design of the identity and of mTLS. The
+authorization policies need a design of their own.
 
 **Non-goals** (v2 of the mesh or never): multi-cluster (only a `cluster` field is
 kept in mind, §16); Gateway API experimental channel;
