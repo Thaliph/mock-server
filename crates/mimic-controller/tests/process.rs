@@ -3,6 +3,7 @@
 //! Valkey is replaced by a minimal RESP server that answers `PING` with `PONG` and anything
 //! else with `OK`, and records the commands it receives.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +18,7 @@ const ADMIN: (&str, &str) = ("MIMIC_ADMIN_ADDR", "127.0.0.1:0");
 /// The read API listens on a free loopback port, not on 8080 (several controllers run at once).
 const UI: (&str, &str) = ("MIMIC_UI_ADDR", "127.0.0.1:0");
 /// Required by the webhook (spec §10.2); the listener takes any free port.
-const WEBHOOK: [(&str, &str); 9] = [
+const WEBHOOK: [(&str, &str); 10] = [
     ("MIMIC_SIDECAR_API_ADDR", "127.0.0.1:0"),
     ("MIMIC_WEBHOOK_ADDR", "127.0.0.1:0"),
     ("MIMIC_NAMESPACE", "mimic-system"),
@@ -25,6 +26,7 @@ const WEBHOOK: [(&str, &str); 9] = [
     ("MIMIC_WEBHOOK_SECRET", "mimic-webhook-tls"),
     ("MIMIC_WEBHOOK_CONFIGURATION", "mimic-injector"),
     ("MIMIC_TLS_CA_SECRET", "mimic-tls-ca"),
+    ("MIMIC_MESH_CA_SECRET", "mimic-mesh-ca"),
     ("MIMIC_INJECT_SIDECAR_IMAGE", "mimic-sidecar:test"),
     ("MIMIC_INJECT_INIT_IMAGE", "mimic-init:test"),
 ];
@@ -669,11 +671,8 @@ struct FakeKube {
 }
 
 struct KubeState {
-    secret_data: serde_json::Value,
-    secret_version: u64,
-    /// The TLS seed Secret (empty at first) and its version.
-    seed_data: serde_json::Value,
-    seed_version: u64,
+    /// The three Secrets of the chart by path, with no data at first.
+    secrets: BTreeMap<&'static str, KubeSecret>,
     ca_bundles: Vec<String>,
     config_version: u64,
     unknown: Vec<String>,
@@ -681,6 +680,13 @@ struct KubeState {
     seen: Vec<String>,
     /// Count of `TokenReview` POST requests received by the fake API server.
     token_reviews: u64,
+}
+
+#[derive(Clone)]
+struct KubeSecret {
+    data: serde_json::Value,
+    annotations: serde_json::Value,
+    version: u64,
 }
 
 const SECRET_PATH: &str = "/api/v1/namespaces/mimic-system/secrets/mimic-webhook-tls";
@@ -692,6 +698,7 @@ const MESH_PATHS: [&str; 4] = [
     "/apis/mimic.platform.io/v1alpha1/mimicconfigs",
 ];
 const SEED_PATH: &str = "/api/v1/namespaces/mimic-system/secrets/mimic-tls-ca";
+const MESH_CA_PATH: &str = "/api/v1/namespaces/mimic-system/secrets/mimic-mesh-ca";
 const CONFIGS_PATH: &str = "/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations";
 const CONFIG_PATH: &str =
     "/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations/mimic-injector";
@@ -714,10 +721,16 @@ impl FakeKube {
         )
         .unwrap();
         let state = Arc::new(Mutex::new(KubeState {
-            secret_data: serde_json::json!({}),
-            secret_version: 1,
-            seed_data: serde_json::json!({}),
-            seed_version: 1,
+            secrets: [SECRET_PATH, SEED_PATH, MESH_CA_PATH]
+                .map(|path| {
+                    let empty = KubeSecret {
+                        data: serde_json::json!({}),
+                        annotations: serde_json::json!({}),
+                        version: 1,
+                    };
+                    (path, empty)
+                })
+                .into(),
             ca_bundles: vec![String::new(); 3],
             config_version: 1,
             unknown: Vec::new(),
@@ -737,12 +750,16 @@ impl FakeKube {
         }
     }
 
+    fn stored(&self, path: &str) -> KubeSecret {
+        self.state.lock().unwrap().secrets[path].clone()
+    }
+
     fn secret(&self) -> serde_json::Value {
-        self.state.lock().unwrap().secret_data.clone()
+        self.stored(SECRET_PATH).data
     }
 
     fn seed(&self) -> serde_json::Value {
-        self.state.lock().unwrap().seed_data.clone()
+        self.stored(SEED_PATH).data
     }
 
     fn ca_bundles(&self) -> Vec<String> {
@@ -787,27 +804,17 @@ fn kube_connection(stream: TcpStream, state: Arc<Mutex<KubeState>>) {
         let mut state = state.lock().unwrap();
         state.seen.push(path.to_string());
         let (status, reply) = match (method.as_str(), path) {
-            ("GET", SECRET_PATH) => (200, secret_json(&state)),
-            ("PUT", SECRET_PATH) => {
-                let version = body["metadata"]["resourceVersion"].as_str().unwrap_or("");
-                if version == state.secret_version.to_string() {
-                    state.secret_data = body["data"].clone();
-                    state.secret_version += 1;
-                    (200, secret_json(&state))
-                } else {
-                    let conflict = serde_json::json!({"apiVersion": "v1", "kind": "Status",
-                        "status": "Failure", "reason": "Conflict", "code": 409,
-                        "message": "the object has been modified"});
-                    (409, conflict)
-                }
+            ("GET", path) if state.secrets.contains_key(path) => {
+                (200, secret_json(path, &state.secrets[path]))
             }
-            ("GET", SEED_PATH) => (200, seed_json(&state)),
-            ("PUT", SEED_PATH) => {
+            ("PUT", path) if state.secrets.contains_key(path) => {
+                let secret = state.secrets.get_mut(path).unwrap();
                 let version = body["metadata"]["resourceVersion"].as_str().unwrap_or("");
-                if version == state.seed_version.to_string() {
-                    state.seed_data = body["data"].clone();
-                    state.seed_version += 1;
-                    (200, seed_json(&state))
+                if version == secret.version.to_string() {
+                    secret.data = body["data"].clone();
+                    secret.annotations = body["metadata"]["annotations"].clone();
+                    secret.version += 1;
+                    (200, secret_json(path, secret))
                 } else {
                     let conflict = serde_json::json!({"apiVersion": "v1", "kind": "Status",
                         "status": "Failure", "reason": "Conflict", "code": 409,
@@ -963,18 +970,13 @@ fn watch_configuration(writer: &mut TcpStream, state: &Mutex<KubeState>) {
     }
 }
 
-fn secret_json(state: &KubeState) -> serde_json::Value {
+fn secret_json(path: &str, secret: &KubeSecret) -> serde_json::Value {
+    let name = path.rsplit('/').next();
     serde_json::json!({"apiVersion": "v1", "kind": "Secret",
-        "metadata": {"name": "mimic-webhook-tls", "namespace": "mimic-system",
-            "resourceVersion": state.secret_version.to_string()},
-        "data": state.secret_data})
-}
-
-fn seed_json(state: &KubeState) -> serde_json::Value {
-    serde_json::json!({"apiVersion": "v1", "kind": "Secret",
-        "metadata": {"name": "mimic-tls-ca", "namespace": "mimic-system",
-            "resourceVersion": state.seed_version.to_string()},
-        "data": state.seed_data})
+        "metadata": {"name": name, "namespace": "mimic-system",
+            "annotations": secret.annotations,
+            "resourceVersion": secret.version.to_string()},
+        "data": secret.data})
 }
 
 fn config_json(state: &KubeState) -> serde_json::Value {
@@ -1139,6 +1141,191 @@ fn tls_08_missing_seed_secret_name_exits_2() {
     let (status, _, stderr) = run(BIN, &[], &vars);
     assert_eq!(status.code(), Some(2));
     assert!(stderr.contains("MIMIC_TLS_CA_SECRET"), "{stderr}");
+}
+
+/// The value `key` of the Secret at `path`, decoded.
+fn secret_text(kube: &FakeKube, path: &str, key: &str) -> String {
+    use base64::Engine;
+    let data = kube.stored(path).data;
+    let value = data[key]
+        .as_str()
+        .unwrap_or_else(|| panic!("no {key} in {path}"));
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn mtl_05_two_controllers_share_the_authority_and_a_restart_keeps_it() {
+    let valkey = FakeValkey::start("127.0.0.1:0".parse().unwrap());
+    let url = format!("redis://{}", valkey.addr);
+    let kube = FakeKube::start("mtl05");
+    let vars = env(&[
+        ("MIMIC_VALKEY_URL", &url),
+        ("KUBECONFIG", &kube.kubeconfig),
+        ("MIMIC_MESH_TLS", "off"),
+    ]);
+    let loaded = |process: &mut Process| {
+        let line = process.wait_log(Duration::from_secs(10), |v| {
+            v["message"] == "mesh authority loaded"
+        });
+        line["root"].as_str().unwrap().to_string()
+    };
+    let mut first = Process::spawn(BIN, &vars);
+    let mut second = Process::spawn(BIN, &vars);
+    let root = loaded(&mut first);
+    assert_eq!(loaded(&mut second), root);
+    let (ca, record) = (
+        kube.stored(MESH_CA_PATH).data,
+        kube.stored(SEED_PATH).annotations,
+    );
+    assert_eq!(
+        record["mimic.platform.io/mesh-roots"].as_str().unwrap()[..16],
+        root
+    );
+    let admin = second.admin_addr();
+    assert_eq!(gauge(admin, "mimic_mesh_ca_ready"), Some(1));
+    let expiry = gauge(admin, "mimic_mesh_ca_expiry_timestamp_seconds").unwrap();
+    let ten_years = 10 * 365 * 24 * 3600;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    assert!((now + ten_years - 60..=now + ten_years).contains(&expiry));
+
+    first.terminate();
+    first.wait_exit(Duration::from_secs(10));
+    let mut restarted = Process::spawn(BIN, &vars);
+    assert_eq!(loaded(&mut restarted), root);
+    assert_eq!(kube.stored(MESH_CA_PATH).data, ca);
+    // The seed is there too: the two writers use one Secret.
+    wait_status(
+        restarted.admin_addr(),
+        "/readyz",
+        200,
+        Duration::from_secs(15),
+    );
+    assert!(kube.seed()["seed"].is_string());
+    assert_eq!(kube.stored(SEED_PATH).annotations, record);
+
+    // The key is in no line and in no metric.
+    let key = secret_text(&kube, MESH_CA_PATH, "ca.key");
+    let secret = key.lines().nth(1).unwrap();
+    let encoded = ca["ca.key"].as_str().unwrap();
+    let (_, metrics) = http_get(admin, "/metrics");
+    let texts = [&mut second, &mut restarted]
+        .into_iter()
+        .flat_map(|process| process.lines().to_vec())
+        .chain([metrics]);
+    for text in texts {
+        assert!(!text.contains(secret) && !text.contains(encoded), "{text}");
+    }
+    assert!(kube.state.lock().unwrap().unknown.is_empty());
+}
+
+#[test]
+fn mtl_06_without_an_authority_the_controller_is_ready_and_injects() {
+    use base64::Engine;
+    let valkey = FakeValkey::start("127.0.0.1:0".parse().unwrap());
+    let url = format!("redis://{}", valkey.addr);
+    let kube = FakeKube::start("mtl06");
+    // The record of an authority that the Secret lost.
+    let record = serde_json::json!({"mimic.platform.io/mesh-roots": "0a".repeat(32)});
+    let set = |path: &str, change: &dyn Fn(&mut KubeSecret)| {
+        let mut state = kube.state.lock().unwrap();
+        let secret = state.secrets.get_mut(path).unwrap();
+        change(secret);
+        secret.version += 1;
+    };
+    set(SEED_PATH, &|secret| secret.annotations = record.clone());
+    let mut controller = Process::spawn(
+        BIN,
+        &env(&[("MIMIC_VALKEY_URL", &url), ("KUBECONFIG", &kube.kubeconfig)]),
+    );
+    let line = controller.wait_log(Duration::from_secs(10), |v| {
+        v["message"] == "mesh authority not ready"
+    });
+    assert_eq!(
+        (&line["level"], &line["reason"]),
+        (&"ERROR".into(), &"missing".into())
+    );
+    let admin = controller.admin_addr();
+    let webhook = controller.wait_log(Duration::from_secs(10), |v| {
+        v["message"] == "webhook listening"
+    });
+    wait_status(admin, "/readyz", 200, Duration::from_secs(15));
+    assert_eq!(gauge(admin, "mimic_mesh_ca_ready"), Some(0));
+    assert_eq!(
+        gauge(admin, "mimic_mesh_ca_expiry_timestamp_seconds"),
+        Some(0)
+    );
+    let ca = base64::engine::general_purpose::STANDARD
+        .decode(kube.secret()["ca.crt"].as_str().unwrap())
+        .unwrap();
+    let addr = webhook["addr"].as_str().unwrap().parse().unwrap();
+    let review = admit_over_https(addr, &ca);
+    assert_eq!(review["response"]["patchType"], "JSONPatch");
+    assert_eq!(kube.stored(MESH_CA_PATH).data, serde_json::json!({}));
+    assert_eq!(kube.stored(SEED_PATH).annotations, record);
+}
+
+#[test]
+fn mtl_06_with_the_mesh_off_the_controller_does_not_touch_the_authority() {
+    let valkey = FakeValkey::start("127.0.0.1:0".parse().unwrap());
+    let url = format!("redis://{}", valkey.addr);
+    let kube = FakeKube::start("mtl06-off");
+    // `MIMIC_MESH_CA_SECRET` is not required.
+    let mut vars = env(&[
+        ("MIMIC_VALKEY_URL", &url),
+        ("KUBECONFIG", &kube.kubeconfig),
+        ("MIMIC_MESH", "off"),
+    ]);
+    vars.retain(|(k, _)| *k != "MIMIC_MESH_CA_SECRET");
+    let mut controller = Process::spawn(BIN, &vars);
+    let admin = controller.admin_addr();
+    wait_status(admin, "/readyz", 200, Duration::from_secs(15));
+    thread::sleep(Duration::from_secs(1));
+    assert!(
+        !kube
+            .state
+            .lock()
+            .unwrap()
+            .seen
+            .contains(&MESH_CA_PATH.into())
+    );
+    // The seed was written, with no record.
+    assert_eq!(kube.stored(SEED_PATH).version, 2);
+    let annotations = kube.stored(SEED_PATH).annotations;
+    assert!(annotations["mimic.platform.io/mesh-roots"].is_null());
+    let (_, metrics) = http_get(admin, "/metrics");
+    assert!(!metrics.contains("mimic_mesh_ca"), "{metrics}");
+}
+
+#[test]
+fn mtl_49_a_mesh_without_its_secret_name_or_with_a_refused_mode_exits_2() {
+    let url = ("MIMIC_VALKEY_URL", "redis://127.0.0.1:1");
+    let mut vars = env(&[url]);
+    vars.retain(|(k, _)| *k != "MIMIC_MESH_CA_SECRET");
+    let (status, _, stderr) = run(BIN, &[], &vars);
+    assert_eq!(status.code(), Some(2));
+    assert!(
+        stderr.contains("MIMIC_MESH_CA_SECRET is required"),
+        "{stderr}"
+    );
+    for (value, message) in [
+        ("permissive", "not delivered yet, expected off"),
+        ("strict", "not delivered yet, expected off"),
+        ("on", "expected off"),
+    ] {
+        for mesh in ["on", "off"] {
+            let vars = env(&[url, ("MIMIC_MESH", mesh), ("MIMIC_MESH_TLS", value)]);
+            let (status, _, stderr) = run(BIN, &[], &vars);
+            assert_eq!(status.code(), Some(2), "{value}");
+            let expected = format!("MIMIC_MESH_TLS={value:?}: {message}");
+            assert!(stderr.contains(&expected), "{value}: {stderr}");
+        }
+    }
 }
 
 #[test]

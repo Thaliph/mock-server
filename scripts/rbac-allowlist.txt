@@ -43,7 +43,8 @@ ClusterRole/mimic-gateway|policy|poddisruptionbudgets|create,delete,get,patch|
 ClusterRole/mimic-controller|batch|jobs|create,delete,get,list,watch|
 ClusterRole/mimic-controller|networking.k8s.io|networkpolicies|create,delete|
 
-# Controller: its two TLS Secrets, by name, in the release namespace.
+# Controller: its TLS Secrets, by name, in the release namespace. The mesh authority only with mesh.enabled (spec §7.13).
+Role/mimic-controller||secrets|get,update|mimic-mesh-ca
 Role/mimic-controller||secrets|get,update|mimic-tls-ca
 Role/mimic-controller||secrets|get,update|mimic-webhook-tls
 

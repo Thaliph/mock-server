@@ -25,12 +25,12 @@ use zeroize::Zeroizing;
 
 use crate::certs::datetime;
 
-const ROOT_LIFETIME: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
+pub(crate) const ROOT_LIFETIME: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 const INTERMEDIATE_LIFETIME: Duration = Duration::from_secs(25 * 3600);
 /// Lifetime after issuance for intermediates issued on the VM listener (§7.11, #586).
 pub const VM_INTERMEDIATE_LIFETIME: Duration = Duration::from_secs(3600);
 /// Certificates are valid from slightly before issuance, against clock skew.
-const SKEW: Duration = Duration::from_secs(3600);
+pub(crate) const SKEW: Duration = Duration::from_secs(3600);
 /// Separates the use of the seed for roots from any other.
 const INFO: &str = "mimic tls root v1 ";
 
@@ -161,14 +161,7 @@ impl Root {
         now: SystemTime,
         lifetime: Duration,
     ) -> Result<String, String> {
-        let subject =
-            SubjectPublicKeyInfo::from_der(spki_der).map_err(|e| format!("public key: {e}"))?;
-        if PublicKeyData::algorithm(&subject) != &PKCS_ECDSA_P256_SHA256 {
-            return Err("public key: expected ECDSA P-256".to_string());
-        }
-        // A point off the curve (or a coordinate that is not one) is not a key to certify.
-        p256::PublicKey::from_public_key_der(spki_der)
-            .map_err(|_| "public key: not a P-256 point")?;
+        let subject = p256_key(spki_der)?;
         let mut params = CertificateParams::default();
         params
             .distinguished_name
@@ -186,6 +179,25 @@ impl Root {
             .map_err(|e| format!("intermediate certificate: {e}"))?;
         Ok(certificate.pem())
     }
+}
+
+/// The P-256 key `spki_der` (SubjectPublicKeyInfo, DER) of a request, if it is one to certify.
+pub(crate) fn p256_key(spki_der: &[u8]) -> Result<SubjectPublicKeyInfo, String> {
+    let subject =
+        SubjectPublicKeyInfo::from_der(spki_der).map_err(|e| format!("public key: {e}"))?;
+    if PublicKeyData::algorithm(&subject) != &PKCS_ECDSA_P256_SHA256 {
+        return Err("public key: expected ECDSA P-256".to_string());
+    }
+    // A point off the curve (or a coordinate that is not one) is not a key to certify.
+    p256::PublicKey::from_public_key_der(spki_der).map_err(|_| "public key: not a P-256 point")?;
+    Ok(subject)
+}
+
+/// The serial number of a certificate, from 16 random or derived `bytes`.
+pub(crate) fn serial(mut bytes: [u8; 16]) -> SerialNumber {
+    // A positive integer, never zero.
+    bytes[0] = (bytes[0] & 0x7f) | 0x01;
+    SerialNumber::from_slice(&bytes)
 }
 
 /// The root of `<namespace>/<deployment>` under `seed`.
@@ -211,10 +223,8 @@ pub fn derive_root(seed: &Seed, namespace: &str, deployment: &str) -> Result<Roo
         .map_err(|e| format!("root key: {e}"))?;
     let key = KeyPair::try_from(der.as_bytes()).map_err(|e| format!("root key: {e}"))?;
 
-    let mut serial = [0_u8; 16];
-    expand("serial", 0, &mut serial)?;
-    // A positive integer, never zero.
-    serial[0] = (serial[0] & 0x7f) | 0x01;
+    let mut bytes = [0_u8; 16];
+    expand("serial", 0, &mut bytes)?;
     let mut params = CertificateParams::default();
     params
         .distinguished_name
@@ -222,7 +232,7 @@ pub fn derive_root(seed: &Seed, namespace: &str, deployment: &str) -> Result<Roo
     params
         .distinguished_name
         .push(DnType::OrganizationName, "mimic");
-    params.serial_number = Some(SerialNumber::from_slice(&serial));
+    params.serial_number = Some(serial(bytes));
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
     params.not_before = datetime(seed.created - SKEW);
@@ -311,8 +321,8 @@ impl SeedMetrics {
 }
 
 /// How often the Secret is read again, to follow a seed replaced by someone else.
-const RECHECK: Duration = Duration::from_secs(60);
-const RETRY: Duration = Duration::from_secs(2);
+pub(crate) const RECHECK: Duration = Duration::from_secs(60);
+pub(crate) const RETRY: Duration = Duration::from_secs(2);
 
 /// Runs for ever: loads the seed of the Secret into `slot`, generating it when the Secret has
 /// none. Replicas converge through the `resourceVersion` of the Secret.

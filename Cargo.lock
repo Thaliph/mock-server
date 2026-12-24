@@ -2105,6 +2105,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "mimic-core",
+ "mimic-mesh-tls",
  "mimic-runtime",
  "p256",
  "prometheus-client",
