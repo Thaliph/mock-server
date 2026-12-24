@@ -364,6 +364,29 @@ PY
   want_state billing active "after a killed sidecar"
   captured after-kill
 
+  log "a sidecar that gets no mode (#900): systemd holds the application until the start timeout, and no call is real"
+  systemctl stop billing mimic-sidecar
+  rm "$state/mode"
+  mv /etc/mimic/token /etc/mimic/token.away
+  # Shorter than the default (90 s), only so that the test waits less.
+  printf '[Service]\nTimeoutStartSec=15s\n' > /run/systemd/system/mimic-sidecar.service.d/timeout.conf
+  systemctl daemon-reload
+  systemctl start --no-block billing
+  wait_for 10 is mimic-sidecar activating || fail "a sidecar without a mode is $(state_of mimic-sidecar), want activating"
+  sleep 5
+  if is billing active; then fail "the application starts before the sidecar has its mode"; fi
+  wait_for 40 is billing active || fail "the application does not start after the start timeout of the sidecar"
+  if is mimic-sidecar active; then fail "the sidecar is ready without a mode"; fi
+  status=$("${call[@]}" --max-time 25 http://api.partner.test/no-mode) || fail "without a mode, curl got no answer"
+  [[ $status == 599 ]] || fail "without a mode, a call got $status, want 599"
+  app_call /no-mode >/dev/null || fail "without a mode, the request to the application failed"
+  [[ $(hits /no-mode) == 0 ]] || fail "the provider got a call of a sidecar without a mode"
+  mv /etc/mimic/token.away /etc/mimic/token
+  wait_for 60 is mimic-sidecar active || fail "the sidecar does not get ready when it gets its mode"
+  rm /run/systemd/system/mimic-sidecar.service.d/timeout.conf
+  systemctl daemon-reload
+  captured after-no-mode
+
   log "the redirect unit fails: the application does not start"
   sed -i 's/^MIMIC_APP_UIDS=2000$/MIMIC_APP_UIDS=0/' /etc/mimic/mimic.env
   if systemctl restart mimic-redirect 2>/dev/null; then fail "mimic-redirect starts with MIMIC_APP_UIDS=0"; fi

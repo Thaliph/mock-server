@@ -61,11 +61,13 @@ was mocked, and which tier matched: `exact`, `endpoint` or `fallback`, depending
 to a recorded one. With the Quick start traffic and an id it never sent, you get `fallback`. It is visible to the
 app that made the call, here `front`'s app.
 
-If the answer is `599` with `x-mimic-miss: 1`, there are two causes:
+If the answer is `599` with `x-mimic-miss: 1`, there are three causes:
 
 - The match policy is `strict`, the default. It answers only a request that was recorded, with the same id. The access
   line has `"mock_miss":"no_match"`.
 - The sidecar does not have the recording yet. Wait one minute, then try again.
+- On a virtual machine or with Docker Compose, the sidecar did not get its mode from the controller yet. The access line has
+  `"mock_miss":"mode_unknown"`. See [Virtual machines](VM#outages-restarts-and-changes).
 
 The same fact is in the access log of `front`'s
 sidecar, the line has a `mock` field:

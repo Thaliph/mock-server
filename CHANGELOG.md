@@ -13,6 +13,12 @@ All notable changes to mimic are documented in this file. The format follows
   workloads file, with the names that the items name. Before, only the INFO line of the request said `forbidden`.
 - **Mode (#900).** A sidecar gets its mode also when the controller cannot reach Valkey. Before, a service in `mock` whose
   sidecar never got a first answer stayed in `discovery` and made real calls.
+- **Docker Compose and VMs (#900).** At its first start, a sidecar makes no real call before the controller gives it its
+  mode. `/readyz` answers `503` until then, so Docker Compose does not start the service, and systemd waits before it starts
+  the application. Before, the sidecar was ready at once in `discovery`, and the calls of a service in `mock` were real.
+  With a wrong workload name, `docker compose up` now fails. In Kubernetes nothing changes: the webhook gives the mode to
+  each pod. **Upgrade:** a sidecar that was always in `discovery` has no saved mode, so it must reach the controller
+  once after the upgrade. Or set `MIMIC_MODE` for the sidecar.
 - **Webhook (#890).** More than 64 names in `spec.discovery.redact`, over several `MimicWorkload`s of one deployment, no longer
   stop its new pods. A pod takes up to 1024 names.
 - **Gateway (#865).** After a change of the listeners, `Programmed` is `True` only when no old pod is left. Before, it could

@@ -1,12 +1,13 @@
-//! VM-10 and VM-12: `mimic-sidecar` role `external` root fetch, `state/root.pem` persistence,
+//! VM-10, VM-12 and VM-22: `mimic-sidecar` role `external` root fetch, `state/root.pem` persistence,
 //! `trust/host/` bundle generation, 30-minute renewal window for 1h intermediates, and saved
-//! mode/mock snapshot restart behavior (spec §7.11, §12.50).
+//! mode/mock snapshot restart behavior, and the start without a known mode (spec §7.11, §12.50).
 
 mod common;
 
 use std::fs;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixDatagram;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -115,6 +116,8 @@ struct ControllerState {
     egress_body: Mutex<String>,
     egress_mode: Mutex<String>,
     egress_etag: Mutex<String>,
+    /// The `Mimic-Mode` of the refusals while the controller is down.
+    refusal_mode: Mutex<Option<String>>,
 }
 
 async fn start_vm_controller(
@@ -152,8 +155,12 @@ async fn start_vm_controller(
                                     .map(|c| c.to_bytes())
                                     .unwrap_or_default();
                                 if state.down.load(Ordering::SeqCst) {
+                                    let mut refusal = Response::builder();
+                                    if let Some(mode) = &*state.refusal_mode.lock().unwrap() {
+                                        refusal = refusal.header("mimic-mode", mode);
+                                    }
                                     return Ok::<_, hyper::Error>(
-                                        Response::builder()
+                                        refusal
                                             .status(StatusCode::SERVICE_UNAVAILABLE)
                                             .body(Full::new(Bytes::new()))
                                             .unwrap(),
@@ -235,6 +242,14 @@ fn external_env<'a>(
     ]
 }
 
+fn save_mode(trust_dir: &Path, mode: &str) {
+    let state = trust_dir.join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let saved = json!({"latency_factor": 1, "mode": mode}).to_string();
+    fs::write(state.join("mode"), saved).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vm_10_root_fetch_trust_bundle_and_permissions() {
     let _logs = capture_logs();
@@ -246,6 +261,7 @@ async fn vm_10_root_fetch_trust_bundle_and_permissions() {
         egress_body: Mutex::new(json!({"format": 2, "authorities": {}}).to_string()),
         egress_mode: Mutex::new("discovery".into()),
         egress_etag: Mutex::new("\"1-vm10\"".into()),
+        refusal_mode: Mutex::new(None),
     });
     let (ctrl_addr, _stop) = start_vm_controller(pki.clone(), state.clone(), None).await;
     let dir = tempfile::tempdir().unwrap();
@@ -319,6 +335,7 @@ async fn vm_10_saved_root_starts_fast_when_controller_is_down() {
     fs::create_dir_all(&state_dir).unwrap();
     fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(state_dir.join("root.pem"), &pki.root_pem).unwrap();
+    save_mode(&trust_dir, "discovery");
 
     // Closed port: controller unreachable.
     let dead_port = common::gateway_rig::free_port();
@@ -352,12 +369,14 @@ async fn vm_10_missing_root_waits_10s_then_saves_on_recovery() {
         egress_body: Mutex::new(json!({"format": 2, "authorities": {}}).to_string()),
         egress_mode: Mutex::new("discovery".into()),
         egress_etag: Mutex::new("\"1-vm10\"".into()),
+        refusal_mode: Mutex::new(None),
     });
     let (ctrl_addr, _stop) = start_vm_controller(pki.clone(), state.clone(), None).await;
     let dir = tempfile::tempdir().unwrap();
     let auth_file = dir.path().join("auth-cred");
     fs::write(&auth_file, "vm10-cred").unwrap();
     let trust_dir = dir.path().join("trust_root");
+    save_mode(&trust_dir, "discovery");
     let url = format!("https://{ctrl_addr}");
     let env = external_env(
         &url,
@@ -476,6 +495,7 @@ async fn vm_12_restarts_into_saved_mock_mode_when_controller_is_stopped() {
         egress_body: Mutex::new(egress_json),
         egress_mode: Mutex::new("mock".into()),
         egress_etag: Mutex::new("\"1-vm12\"".into()),
+        refusal_mode: Mutex::new(None),
     });
     let (ctrl_addr, stop_ctrl) = start_vm_controller(pki.clone(), state.clone(), None).await;
     let dir = tempfile::tempdir().unwrap();
@@ -588,6 +608,7 @@ async fn vm_10_prepare_external_tls_renews_only_below_30m_remaining() {
         egress_body: Mutex::new(String::new()),
         egress_mode: Mutex::new(String::new()),
         egress_etag: Mutex::new(String::new()),
+        refusal_mode: Mutex::new(None),
     });
     let (ctrl_addr, _stop) = start_vm_controller(pki.clone(), state.clone(), None).await;
     let dir = tempfile::tempdir().unwrap();
@@ -691,4 +712,175 @@ fn vm_10_external_renewal_at_30m_remaining_and_expiry_no_ca() {
     ));
     clock_val.store(issued + 3600, Ordering::SeqCst);
     assert!(!state.usable(), "expired intermediate must drop to no_ca");
+}
+
+/// A controller that is down, and a VM whose root is saved and whose mode is not.
+struct FirstStart {
+    pki: Arc<FakePki>,
+    state: Arc<ControllerState>,
+    url: String,
+    dir: tempfile::TempDir,
+    notify: UnixDatagram,
+    _stop: tokio::sync::oneshot::Sender<()>,
+}
+
+impl FirstStart {
+    async fn new() -> FirstStart {
+        let pki = Arc::new(make_fake_pki());
+        let state = Arc::new(ControllerState {
+            down: AtomicBool::new(true),
+            intermediate_reqs: AtomicUsize::new(0),
+            first_age_secs: AtomicU64::new(0),
+            egress_body: Mutex::new(json!({"format": 2, "authorities": {}}).to_string()),
+            egress_mode: Mutex::new("discovery".into()),
+            egress_etag: Mutex::new("\"1-vm22\"".into()),
+            refusal_mode: Mutex::new(None),
+        });
+        let (addr, stop) = start_vm_controller(pki.clone(), state.clone(), None).await;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("auth-cred"), "vm22-cred").unwrap();
+        fs::create_dir_all(dir.path().join("trust_root/state")).unwrap();
+        fs::write(dir.path().join("trust_root/state/root.pem"), &pki.root_pem).unwrap();
+        let notify = UnixDatagram::bind(dir.path().join("notify.sock")).unwrap();
+        notify.set_nonblocking(true).unwrap();
+        FirstStart {
+            pki,
+            state,
+            url: format!("https://{addr}"),
+            dir,
+            notify,
+            _stop: stop,
+        }
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.dir.path().join(name).to_str().unwrap().to_string()
+    }
+
+    fn start(&self, extra: &[(&str, &str)]) -> (Process, SocketAddr) {
+        let (auth, trust) = (self.path("auth-cred"), self.path("trust_root"));
+        let notify = self.path("notify.sock");
+        let mut env = external_env(&self.url, &self.pki.ctrl_ca_pem, &auth, &trust);
+        env.push(("MIMIC_EGRESS_PULL_INTERVAL", "1s"));
+        env.push(("NOTIFY_SOCKET", &notify));
+        env.extend_from_slice(extra);
+        let mut process = Process::spawn(BIN, &env);
+        let admin = process.admin_addr();
+        (process, admin)
+    }
+
+    /// Waits until the sidecar got a refusal.
+    fn refused(&self, process: &mut Process) {
+        process.wait_log(Duration::from_secs(10), |v| {
+            v["message"] == "egress pull failed"
+        });
+    }
+
+    fn saved_mode(&self) -> Option<serde_json::Value> {
+        let text = fs::read_to_string(self.dir.path().join("trust_root/state/mode")).ok()?;
+        Some(serde_json::from_str(&text).unwrap())
+    }
+
+    /// The messages that the notify socket holds now.
+    fn notified(&self) -> Vec<String> {
+        let mut buf = [0u8; 64];
+        std::iter::from_fn(|| {
+            let n = self.notify.recv(&mut buf).ok()?;
+            Some(String::from_utf8_lossy(&buf[..n]).into_owned())
+        })
+        .collect()
+    }
+}
+
+fn stop(mut process: Process) {
+    process.terminate();
+    assert!(process.wait_exit(Duration::from_secs(5)).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vm_22_not_ready_until_an_answer_gives_the_mode_then_ready_at_each_start() {
+    let _logs = capture_logs();
+    let vm = FirstStart::new().await;
+    let (mut first, admin) = vm.start(&[]);
+    vm.refused(&mut first);
+    assert_eq!(http_get(admin, "/readyz").0, 503);
+    assert_eq!(http_get(admin, "/healthz").0, 200);
+    assert_eq!(vm.notified(), [""; 0]);
+    assert_eq!(vm.saved_mode(), None);
+    first.wait_log(Duration::from_secs(1), |v| {
+        v["message"] == "mode changed"
+            && v["mode"] == "mock"
+            && v["tcp"] == "refuse"
+            && v["source"] == "start"
+    });
+
+    vm.state.down.store(false, Ordering::SeqCst);
+    wait_status(admin, "/readyz", 200, Duration::from_secs(10));
+    first.wait_log(Duration::from_secs(1), |v| {
+        v["message"] == "mode changed" && v["mode"] == "discovery" && v["source"] == "pull"
+    });
+    assert_eq!(vm.saved_mode().unwrap()["mode"], "discovery");
+    stop(first);
+    assert_eq!(vm.notified(), ["READY=1", "STOPPING=1"]);
+
+    vm.state.down.store(true, Ordering::SeqCst);
+    let (second, admin) = vm.start(&[]);
+    wait_status(admin, "/readyz", 200, Duration::from_secs(5));
+    stop(second);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vm_22_a_refusal_with_the_mode_makes_the_sidecar_ready() {
+    let _logs = capture_logs();
+    let vm = FirstStart::new().await;
+    *vm.state.refusal_mode.lock().unwrap() = Some("mock".into());
+    let (mut process, admin) = vm.start(&[]);
+    wait_status(admin, "/readyz", 200, Duration::from_secs(10));
+    process.wait_log(Duration::from_secs(1), |v| {
+        v["message"] == "mode changed"
+            && v["mode"] == "mock"
+            && v["tcp"] == "relay"
+            && v["source"] == "pull"
+    });
+    assert_eq!(
+        vm.saved_mode(),
+        Some(json!({"latency_factor": 1, "mode": "mock"}))
+    );
+    stop(process);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vm_22_the_first_answer_is_saved_also_when_it_changes_no_value() {
+    let _logs = capture_logs();
+    let vm = FirstStart::new().await;
+    *vm.state.refusal_mode.lock().unwrap() = Some("mock".into());
+    let (process, admin) = vm.start(&[("MIMIC_MOCK_TCP", "refuse")]);
+    wait_status(admin, "/readyz", 200, Duration::from_secs(10));
+    assert_eq!(
+        vm.saved_mode(),
+        Some(json!({"latency_factor": 1, "mode": "mock", "tcp": "refuse"}))
+    );
+    stop(process);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vm_22_the_variable_gives_the_mode_without_the_controller() {
+    let _logs = capture_logs();
+    let vm = FirstStart::new().await;
+    let (mut process, admin) = vm.start(&[("MIMIC_MODE", "discovery")]);
+    wait_status(admin, "/readyz", 200, Duration::from_secs(5));
+    process.wait_log(Duration::from_secs(1), |v| {
+        v["message"] == "mode changed" && v["mode"] == "discovery" && v["source"] == "env"
+    });
+    stop(process);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vm_22_a_stop_before_the_first_answer_never_sends_ready() {
+    let _logs = capture_logs();
+    let vm = FirstStart::new().await;
+    let (mut process, _) = vm.start(&[]);
+    vm.refused(&mut process);
+    stop(process);
+    assert_eq!(vm.notified(), ["STOPPING=1"]);
 }

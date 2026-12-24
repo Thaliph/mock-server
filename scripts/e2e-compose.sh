@@ -157,6 +157,7 @@ has_endpoint() { endpoints | jq -e "any(.endpoints[]; $1)" >/dev/null; }
 set_items() {
   jq "$1" "$EX/mimic/workloads.json" > "$EX/mimic/new" && mv "$EX/mimic/new" "$EX/mimic/workloads.json"
 }
+add_back() { set_items '.items += [.items[0] | .metadata.name = "back" | .spec.deployment = "back"]'; }
 set_front() { set_items "(.items[] | select(.metadata.name == \"front\")).spec |= ($1)"; }
 applied() {
   curl -fsS "$UI/v1/resources" | jq -e 'any(.. | objects | select(.kind? == "MimicWorkload" and .name? == "front");
@@ -274,7 +275,7 @@ reach > "$WORK/reach.before"
 [[ $(grep -c ' 200$' "$WORK/reach.before") == 3 ]] || fail "dcp_13: the control is wrong: $(cat "$WORK/reach.before")"
 
 log "dcp_13: the project with mimic, front and back intercepted"
-set_items '.items += [.items[0] | .metadata.name = "back" | .spec.deployment = "back"]'
+add_back
 dc up -d --wait > "$WORK/up.log" 2>&1 || { cat "$WORK/up.log" >&2; fail "dcp_13: the project does not start with mimic"; }
 for s in $(dc config --services); do healthy "$s" || fail "dcp_13: $s is not healthy"; done
 for s in front back; do
@@ -641,6 +642,8 @@ echo "ok dcp_21: an existing project"
 
 log "dcp_22: the first start in mock, with a Valkey that starts late"
 dc down -v >/dev/null 2>&1
+# The part before wrote the file of the example again. A sidecar with no item is never ready (#900).
+add_back
 set_front '.mode = "mock" | del(.mock)'
 COMPOSE_FILE=$THREE:../../scripts/e2e/compose/late-valkey.yaml dc up -d >/dev/null 2>&1 & up=$!
 # Nothing is recorded, so each call of front must get 599 from its first second. An exec before the start gives no line.
@@ -655,6 +658,18 @@ sleep 1
 got="$(sort "$WORK/late" | uniq -c | xargs), and the real services got $(hits) requests"
 [[ $(hits) == 0 && $(sort -u "$WORK/late") == "599 miss" ]] || fail "dcp_22: front got: $got"
 echo "ok dcp_22: front got: $got"
+
+log "dcp_22: a wrong name at the first start: front does not start, and the recovery of the page works"
+dc down -v >/dev/null 2>&1
+rename_front() { set_items "(.items[] | select(.metadata.name == \"$1\")) |= (.metadata.name = \"$2\" | .spec.deployment = \"$2\")"; }
+rename_front front wrong
+if dc up -d --wait >/dev/null 2>&1; then fail "dcp_22: the project starts with a wrong name"; fi
+[[ $(rt inspect -f '{{.State.Running}}' "$(c front)") == false ]] || fail "dcp_22: front runs with a wrong name"
+[[ $(hits) == 0 ]] || fail "dcp_22: with a wrong name, the real services got $(hits) requests"
+rename_front wrong front
+dc down >/dev/null 2>&1
+dc up -d --wait >/dev/null 2>&1 || fail "dcp_22: the project does not start with the correct name"
+echo "ok dcp_22: a wrong name"
 
 log "dcp_17: the holder cannot install the rules"
 dc down -v >/dev/null 2>&1

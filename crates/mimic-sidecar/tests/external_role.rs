@@ -233,11 +233,14 @@ fn vm_08_invalid_external_variables_exit_2_naming_the_variable() {
     }
 }
 
-fn seed_saved_root(trust_dir: &Path, pem: &str) {
+/// The root and the mode of an earlier start: the sidecar is ready without the controller.
+fn seed_saved_state(trust_dir: &Path, pem: &str) {
     let state = trust_dir.join("state");
     fs::create_dir_all(&state).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(state.join("root.pem"), pem).unwrap();
+    let mode = r#"{"latency_factor":1,"mode":"discovery"}"#;
+    fs::write(state.join("mode"), mode).unwrap();
 }
 
 #[test]
@@ -245,7 +248,7 @@ fn vm_08_external_role_ignores_pod_name_and_invalid_tls_ca() {
     let _logs = capture_logs();
     let cert = controller_cert_dns_only("mimic.mimic-system.svc");
     let dir = tempfile::tempdir().unwrap();
-    seed_saved_root(dir.path(), &cert.ca_pem);
+    seed_saved_state(dir.path(), &cert.ca_pem);
     let auth_file = dir.path().join("auth-cred");
     fs::write(&auth_file, "vm08-cred").unwrap();
     let mut env = base_external_env(
@@ -273,7 +276,7 @@ async fn vm_09_controller_server_name_verifies_san_rotates_token_and_never_logs_
     let (ctrl_addr, seen) = start_fake_controller(&cert).await;
     let url = format!("https://{ctrl_addr}");
     let dir = tempfile::tempdir().unwrap();
-    seed_saved_root(dir.path(), &cert.ca_pem);
+    seed_saved_state(dir.path(), &cert.ca_pem);
     let auth_file = dir.path().join("auth-cred");
     let canary_a = "vm09-cred-canary-alpha-111111";
     let canary_b = "vm09-cred-canary-beta-222222";
@@ -439,7 +442,7 @@ async fn dcp_11_ca_file_alone_serves_push_and_pull_and_is_read_once() {
     let (ctrl_addr, seen) = start_fake_controller(&cert).await;
     let url = format!("https://localhost:{}", ctrl_addr.port());
     let dir = tempfile::tempdir().unwrap();
-    seed_saved_root(dir.path(), &cert.ca_pem);
+    seed_saved_state(dir.path(), &cert.ca_pem);
     let auth_file = dir.path().join("auth-cred");
     fs::write(&auth_file, "dcp11-cred").unwrap();
     let ca_file = dir.path().join("ca.pem");
@@ -610,7 +613,7 @@ fn vm_11_notify_socket_sends_ready_and_stopping_only_in_external_role() {
     let _logs = capture_logs();
     let cert = controller_cert_dns_only("mimic.mimic-system.svc");
     let dir = tempfile::tempdir().unwrap();
-    seed_saved_root(dir.path(), &cert.ca_pem);
+    seed_saved_state(dir.path(), &cert.ca_pem);
     let auth_file = dir.path().join("auth-cred");
     fs::write(&auth_file, "vm11-cred").unwrap();
 
@@ -744,7 +747,7 @@ fn vm_19_sidecar_serves_the_sockets_of_systemd_and_connections_wait_while_it_is_
     let _logs = capture_logs();
     let cert = controller_cert_dns_only("mimic.mimic-system.svc");
     let dir = tempfile::tempdir().unwrap();
-    seed_saved_root(dir.path(), &cert.ca_pem);
+    seed_saved_state(dir.path(), &cert.ca_pem);
     let auth_file = dir.path().join("auth-cred");
     fs::write(&auth_file, "vm19-cred").unwrap();
     let (inbound, inbound_addr) = listening_socket();
