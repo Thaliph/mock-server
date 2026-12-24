@@ -1179,3 +1179,32 @@ async fn gw_15_gateways_mimic_does_not_serve_do_not_delay_a_listed_one() {
         .collect();
     assert_eq!(named, Vec::<String>::new());
 }
+
+#[tokio::test]
+async fn gw_127_a_new_port_waits_when_a_restarted_controller_has_no_ca_yet() {
+    let rig = Rig::without_ca(2, &settings(&["shop"]));
+    let ca = b"-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n";
+    rig.certs[0].set_ca_pem(ca);
+    rig.api.put(
+        "GatewayClass",
+        class_object("mimic", mimic_core::gateway::CONTROLLER_NAME),
+    );
+    rig.api
+        .put("Gateway", gateway_object("shop", "web", http(80)));
+    converged(&rig).await;
+    rig.api.edit("Gateway", "shop", "web", |g| {
+        g["spec"]["listeners"] = http(8080);
+    });
+    // Replica 1 has just started. Without its CA it applies nothing, and the watched Deployment
+    // is the old one, all available.
+    rig.round(1).await;
+    assert_eq!(programmed_of(&rig, "shop/web")["status"], "False");
+    rig.certs[1].set_ca_pem(ca);
+    rig.round(1).await;
+    rolling(&rig, 3, 2);
+    rig.round(1).await;
+    assert_eq!(programmed_of(&rig, "shop/web")["status"], "False");
+    rolling(&rig, 2, 2);
+    rig.round(1).await;
+    assert_eq!(programmed_of(&rig, "shop/web")["status"], "True");
+}

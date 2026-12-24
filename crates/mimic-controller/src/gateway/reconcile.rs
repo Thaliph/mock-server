@@ -457,7 +457,7 @@ impl Reconciler {
         let stale = state
             .applied
             .get(&(ObjectKind::Deployment, object_key.clone()))
-            .is_some_and(|(_, digest)| *digest != watched.map(|s| s.digest));
+            .is_none_or(|(_, digest)| *digest != watched.map(|s| s.digest));
         let observed = Observed {
             awaits_rollout: status::awaits_rollout(gw, watched.map(|s| &s.state), stale),
             deployment: watched.map(|s| s.state.clone()),
