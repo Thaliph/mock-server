@@ -649,3 +649,14 @@ async fn mck_21_a_503_with_a_mode_switches_a_sidecar_that_never_got_a_200() {
     assert_eq!(count(&mut process, "egress pull failed"), 1);
     assert_eq!(count(&mut process, "egress pull recovered"), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mck_21_a_500_and_a_507_with_a_mode_switch_the_sidecar() {
+    for status in [500, 507] {
+        let dir = tempfile::tempdir().unwrap();
+        let api = fake_api(vec![], Reply::Refused(status, Some("mock"), Some("0.5"))).await;
+        let (_process, admin) = sidecar(&api, dir.path(), "1s", &[]);
+        wait_for("mock", || mode_gauge(admin).as_deref() == Some("1"));
+        assert_eq!(egress(admin)["latency_factor"], 0.5, "{status}");
+    }
+}

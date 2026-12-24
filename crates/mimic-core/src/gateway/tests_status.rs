@@ -227,6 +227,23 @@ fn gw_08_programmed_cases() {
 }
 
 #[test]
+fn gw_127_the_addresses_stay_during_a_rollout() {
+    let rolling = Observed {
+        awaits_rollout: true,
+        ..ready()
+    };
+    let body = write(&gw(), &rolling, T0);
+    assert_eq!(
+        find(&body["status"]["conditions"], "Programmed")["status"],
+        "False"
+    );
+    assert_eq!(
+        body["status"]["addresses"],
+        json!([{"type": "IPAddress", "value": "10.96.0.10"}])
+    );
+}
+
+#[test]
 fn gw_127_only_a_generation_that_is_not_programmed_waits_for_the_rollout() {
     let rolling = DeploymentState {
         replicas: 3,

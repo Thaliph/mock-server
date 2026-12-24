@@ -249,6 +249,30 @@ async fn mck_21_503_and_507_carry_the_mode_of_the_deployment() {
     );
 }
 
+/// The mode of a refusal is the one of the time it is written, as for a `200`: Valkey can hold a
+/// pull for seconds, and the user can set `mock` in that time.
+#[tokio::test]
+async fn mck_21_a_mode_changed_during_a_pull_is_the_one_of_the_refusal() {
+    let valkey = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s = setup(Options {
+        valkey: format!("redis://{}", valkey.local_addr().unwrap()),
+        ..Options::default()
+    });
+    workload(&s, &s.ns, "pay-workload", false, 100);
+    // Valkey accepts and never answers. The mode changes, then the connection is lost.
+    let changed = async {
+        let (held, _) = valkey.accept().await.unwrap();
+        workload(&s, &s.ns, "pay-workload", true, 50);
+        drop(held);
+        drop(valkey);
+    };
+    let (answer, ()) = tokio::join!(pull(&s, "pay", None), changed);
+    assert_eq!(
+        (answer.status, modes(&answer)),
+        (503, (Some("mock"), Some("0.5")))
+    );
+}
+
 /// Before its first list the cache has no workload, so its mode would be `none`: a sidecar in
 /// `mock` that applied it would make real calls.
 #[tokio::test]
