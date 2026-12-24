@@ -6,7 +6,7 @@
 use serde_json::{Value, json};
 
 use super::accept::{self, Acceptance, ListenerAcceptance};
-use super::input::{Gateway, GatewayClass, Observed, ObservedStatus};
+use super::input::{DeploymentState, Gateway, GatewayClass, Observed, ObservedStatus};
 use super::{GATEWAY_API_VERSION, MAX_ADDRESSES};
 use crate::condition::{Condition, bounded};
 
@@ -48,6 +48,8 @@ pub fn programmed(acceptance: &Acceptance, observed: &Observed) -> Condition {
                 Condition::refused("NoResources", "replica creation failed".into())
             } else if addresses(observed).is_empty() {
                 Condition::refused("AddressNotAssigned", "no address assigned".into())
+            } else if observed.awaits_rollout {
+                Condition::refused("Pending", "rollout in progress".into())
             } else {
                 Condition {
                     ok: true,
@@ -58,6 +60,19 @@ pub fn programmed(acceptance: &Acceptance, observed: &Observed) -> Condition {
         }
         _ => Condition::refused("Pending", replicas),
     }
+}
+
+/// Whether `gw` waits for the rollout of its Deployment (GW-127): an old pod does not listen on a
+/// new port. `stale`: the watched Deployment is not yet the one applied last. A Gateway that is
+/// programmed at its current generation does not wait: the rollout is for another change.
+pub fn awaits_rollout(gw: &Gateway, deployment: Option<&DeploymentState>, stale: bool) -> bool {
+    let rolling = stale || deployment.is_some_and(|d| d.updated_replicas < d.replicas);
+    let programmed = gw.observed.conditions.iter().any(|c| {
+        c["type"] == "Programmed"
+            && c["status"] == "True"
+            && c["observedGeneration"].as_i64() == Some(gw.generation)
+    });
+    rolling && !programmed
 }
 
 /// The cluster's status has `Programmed: True` (for the log line of a transition, §7.10).

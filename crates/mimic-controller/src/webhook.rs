@@ -306,7 +306,7 @@ impl Admission {
         Ok(TlsWiring {
             root_pem: root.to_string(),
             exclude: self.cache.exclude(namespace, deployment),
-            redact: self.cache.redact(namespace, deployment),
+            redact: self.cache.redact_of_pod(namespace, deployment),
             controller_ca: controller_ca.to_string(),
             mode: effective.mode().to_string(),
             latency_factor: effective.factor_text(),

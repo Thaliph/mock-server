@@ -133,7 +133,8 @@ impl Default for ModeConfig {
     }
 }
 
-/// What a `200` or `304` of the controller says about the mode.
+/// What an answer of the controller says about the mode: a `200`, a `304`, or a refusal that
+/// carries it (#900).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Announced {
     /// `Err` holds the value as received (cut), empty when the header is absent.
@@ -584,7 +585,7 @@ impl ModeState {
         self.get().1
     }
 
-    /// Applies the mode of a `200` or `304`. An answer without a valid `Mimic-Mode` keeps
+    /// Applies the mode of an answer. An answer without a valid `Mimic-Mode` keeps
     /// the current one (one warning per streak of them). In mock, a valid `Mimic-Mock-Tcp`
     /// gives the policy; an absent or invalid one keeps it (one warning per streak, #608).
     /// In every mode, a valid `Mimic-Mock-Match` gives the match policy; an absent or invalid

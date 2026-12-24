@@ -822,8 +822,9 @@ impl SidecarApi {
         peer: Option<std::net::IpAddr>,
     ) -> Response {
         let mut caller = Caller::default();
+        let mut known = None;
         let outcome = self
-            .authorize_and_answer(deployment, headers, query, peer, &mut caller)
+            .authorize_and_answer(deployment, headers, query, peer, &mut caller, &mut known)
             .await;
         let result = match &outcome {
             Ok(Answered::Set(_) | Answered::Missing { .. }) => "ok",
@@ -873,9 +874,12 @@ impl SidecarApi {
             }
             Err(refusal) => refusal.into_response(),
         };
-        match mode {
-            Some(mode) => self.with_lists(with_mode(response, &mode), &caller),
-            None => response,
+        match (mode, known) {
+            (Some(mode), _) => self.with_lists(with_mode(response, &mode), &caller),
+            // The mode does not need Valkey: without it, a sidecar that never got a `200` would
+            // stay in `discovery` and make real calls (#900).
+            (None, Some(mode)) => with_mode(response, &mode),
+            (None, None) => response,
         }
     }
 
@@ -958,6 +962,8 @@ impl SidecarApi {
         checked.map(|checked| checked.canonical())
     }
 
+    /// Sets `known` to the mode once the caller passed the checks, for the refusals after them
+    /// (#900).
     async fn authorize_and_answer(
         &self,
         deployment: &str,
@@ -965,6 +971,7 @@ impl SidecarApi {
         query: Option<&str>,
         peer: Option<std::net::IpAddr>,
         caller: &mut Caller,
+        known: &mut Option<Effective>,
     ) -> Result<Answered, Refusal> {
         self.admit(peer)?;
         let identity = self.authenticate(headers, peer, caller).await?;
@@ -980,6 +987,11 @@ impl SidecarApi {
 
         let namespace = identity.namespace.as_str();
         let effective = self.workloads.effective(namespace, deployment);
+        // From here a refusal carries the mode. A cache that is not synced has no workload yet:
+        // its `none` would stop the mock of a running sidecar.
+        if self.workloads.is_synced() {
+            *known = Some(effective.clone());
+        }
         if let Some(digest) = effective.asset.as_deref() {
             // `:outbound` is not read while pinned: its streak ends here, not when the set fills.
             self.egress_logged
