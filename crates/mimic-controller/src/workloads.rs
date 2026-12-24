@@ -1205,7 +1205,11 @@ mod tests {
                 relist(&names);
             }
             done.store(true, Ordering::Relaxed);
-            assert_eq!(reader.join().unwrap(), 0, "reads of a state that no list held");
+            assert_eq!(
+                reader.join().unwrap(),
+                0,
+                "reads of a state that no list held"
+            );
         });
 
         // A workload that the new list does not have is gone.
