@@ -1,0 +1,21 @@
+# DCP-21: a project that a developer has before mimic: an API, and its database. The suite adds mimic to it with the
+# commands of the section "Add mimic to your project" of the wiki page.
+services:
+  api:
+    image: docker.io/library/python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+    command: [python3, /app/service.py]
+    environment: {APP_NAME: api, PORT: "8001"}
+    ports: ["127.0.0.1:8001:8001"]
+    volumes: ["../../apps:/app:ro,z"]
+    depends_on:
+      db: {condition: service_healthy}
+  db:
+    image: docker.io/library/postgres:17.10-alpine@sha256:742f40ea20b9ff2ff31db5458d127452988a2164df9e17441e191f3b72252193
+    environment: {POSTGRES_HOST_AUTH_METHOD: trust}
+    volumes: ["db:/var/lib/postgresql/data"]
+    healthcheck:
+      test: [CMD, pg_isready, -U, postgres, -h, 127.0.0.1]
+      interval: 2s
+      retries: 30
+volumes:
+  db: {}

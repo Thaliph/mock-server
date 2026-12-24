@@ -2,7 +2,7 @@
 
 > Status: **design, 2026-12-22, revised after the review of #847**, issue #585. The observable
 > contract is `docs/SPEC.md` §7.12, the variables of §10.2 to §10.4, the items (#585) of §11.1,
-> the rows F-14 and F-15 of §11.2, and the criteria §12.52 (`DCP-01` to `DCP-20`). The threats are
+> the rows F-14 and F-15 of §11.2, and the criteria §12.52 (`DCP-01` to `DCP-21`). The threats are
 > T-24 to T-26 and the data rows D-20 to D-23 of `docs/security/THREAT_MODEL.md`. The spec is the
 > source of truth. If this page and the spec do not agree, the spec is correct.
 
@@ -114,7 +114,7 @@ Compose 2.38.2 and 5.8.1 wait.
 
 ### Podman
 
-The spike of #585 (`scripts/probe-compose.sh`, #853) ran the layout on Docker Engine 29.10.1 and
+The spike of #585 (`scripts/probe-compose.sh` of #853, which `scripts/e2e-compose.sh` replaced) ran the layout on Docker Engine 29.10.1 and
 rootless Podman 6.2.1, with Compose 5.8.1 on x86_64. A relay replaced the sidecar. The spec lists
 what no test covers (§7.12 "Podman").
 
@@ -255,7 +255,7 @@ x-mimic-holder: &mimic-holder
 x-mimic-sidecar: &mimic-sidecar
   <<: *mimic
   image: ${MIMIC_IMAGE:-ghcr.io/thaliph/mimic:<version>}
-  command: ["/usr/local/bin/mimic-sidecar"]
+  entrypoint: ["/usr/local/bin/mimic-sidecar"]
   user: "1337:65532"
   restart: unless-stopped
   healthcheck:
@@ -276,14 +276,13 @@ services:
     <<: *mimic
     image: ghcr.io/thaliph/mimic-valkey@sha256:<digest>
     user: "999:1000"      # as the chart: with cap_drop ALL, the entrypoint cannot change the user
-    command: ["valkey-server", "--protected-mode", "no", "--dir", "/data"]
+    command: ["valkey-server", "--protected-mode", "no", "--dir", "/data", "--appendonly", "yes"]
     networks: [mimic-store]
     volumes: [mimic-valkey:/data]
 
   mimic-controller:
     <<: *mimic
     image: ${MIMIC_IMAGE:-ghcr.io/thaliph/mimic:<version>}
-    command: ["/usr/local/bin/mimic-controller"]
     environment:
       MIMIC_PLATFORM: local
       MIMIC_VALKEY_URL: redis://mimic-valkey:6379

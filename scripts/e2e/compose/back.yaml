@@ -1,0 +1,70 @@
+# The suite scripts/e2e-compose.sh also intercepts back, with the blocks of examples/docker-compose/compose.mimic.yaml.
+x-mimic: &mimic
+  read_only: true
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  restart: unless-stopped
+
+services:
+  mimic-controller:
+    networks: [back-mimic]
+
+  back-mimic-pod:
+    <<: *mimic
+    image: ${MIMIC_INIT_IMAGE}
+    user: "0"
+    cap_add: [NET_ADMIN]
+    environment:
+      MIMIC_REDIRECT_TARGET: netns
+      MIMIC_REDIRECT_ACTION: hold
+    healthcheck:
+      test: [CMD, /usr/sbin/nft, list, table, inet, mimic]
+      interval: 2s
+      retries: 30
+    networks:
+      private: {aliases: [back]}
+      back-mimic: {}
+
+  back-mimic:
+    <<: *mimic
+    image: ${MIMIC_IMAGE}
+    entrypoint: [/usr/local/bin/mimic-sidecar]
+    user: "1337:65532"
+    network_mode: service:back-mimic-pod
+    environment:
+      MIMIC_ROLE: external
+      MIMIC_WORKLOAD: back
+      MIMIC_POD_NAMESPACE: local
+      MIMIC_CONTROLLER_URL: https://mimic-controller:8444
+      MIMIC_CONTROLLER_CA_FILE: /var/run/mimic/shared/ca.pem
+      MIMIC_TLS_TOKEN_FILE: /var/run/mimic/shared/token
+      MIMIC_DISCOVERY_PUSH_INTERVAL: 5s
+      MIMIC_EGRESS_PULL_INTERVAL: 5s
+    healthcheck:
+      test: [CMD, /usr/local/bin/mimic-sidecar, --ready]
+      interval: 2s
+      retries: 30
+    volumes:
+      - mimic-shared:/var/run/mimic/shared:ro
+      - back-mimic-trust:/mimic
+    depends_on:
+      back-mimic-pod: {condition: service_healthy, restart: true}
+      mimic-controller: {condition: service_healthy}
+
+  back:
+    network_mode: service:back-mimic-pod
+    ports: !reset []
+    expose: !reset []
+    networks: !reset {}
+    volumes: ["back-mimic-trust:/mimic:ro"]
+    environment:
+      SSL_CERT_FILE: /mimic/trust/host/ca-bundle.pem
+    depends_on:
+      back-mimic-pod: {condition: service_healthy, restart: true}
+      back-mimic: {condition: service_healthy, restart: true}
+
+networks:
+  back-mimic: {internal: true}
+
+volumes:
+  back-mimic-trust: {}

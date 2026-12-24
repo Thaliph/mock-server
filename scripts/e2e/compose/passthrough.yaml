@@ -1,0 +1,5 @@
+# DCP-21: with spec.mock.tcp "refuse", these destinations stay real in mock. DB_IP is the address of the database.
+services:
+  front-mimic:
+    environment:
+      MIMIC_MOCK_PASSTHROUGH: ${DB_IP:-},events,cache

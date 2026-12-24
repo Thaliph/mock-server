@@ -1,0 +1,125 @@
+# mimic beside the service "front" of compose.yaml:
+#   docker compose -f compose.yaml -f compose.mimic.yaml up --wait
+# The mimic UI is then on http://localhost:8080. The page docs/wiki/Docker-Compose.md explains each part.
+# To intercept another service, copy the blocks between the two "front" lines, the network and the volume.
+# To pin a digest, set MIMIC_IMAGE and MIMIC_INIT_IMAGE to <image>@sha256:<digest>.
+x-mimic: &mimic
+  read_only: true
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  restart: unless-stopped
+x-mimic-holder: &mimic-holder
+  <<: *mimic
+  image: ${MIMIC_INIT_IMAGE:-ghcr.io/thaliph/mimic-init:0.2.0-alpha.3}
+  user: "0"
+  cap_add: [NET_ADMIN]                   # mimic-init drops it after it installs the rules
+  environment:
+    MIMIC_REDIRECT_TARGET: netns
+    MIMIC_REDIRECT_ACTION: hold
+  healthcheck:
+    test: [CMD, /usr/sbin/nft, list, table, inet, mimic]
+    interval: 2s
+    retries: 30
+x-mimic-sidecar: &mimic-sidecar
+  <<: *mimic
+  image: ${MIMIC_IMAGE:-ghcr.io/thaliph/mimic:0.2.0-alpha.3}
+  entrypoint: [/usr/local/bin/mimic-sidecar]
+  user: "1337:65532"
+  healthcheck:
+    test: [CMD, /usr/local/bin/mimic-sidecar, --ready]
+    interval: 2s
+    retries: 30
+x-mimic-sidecar-env: &mimic-sidecar-env
+  MIMIC_ROLE: external
+  MIMIC_POD_NAMESPACE: local
+  MIMIC_CONTROLLER_URL: https://mimic-controller:8444
+  MIMIC_CONTROLLER_CA_FILE: /var/run/mimic/shared/ca.pem
+  MIMIC_TLS_TOKEN_FILE: /var/run/mimic/shared/token
+  MIMIC_DISCOVERY_PUSH_INTERVAL: 5s
+  MIMIC_EGRESS_PULL_INTERVAL: 5s
+
+services:
+  mimic-valkey:
+    <<: *mimic
+    image: ghcr.io/thaliph/mimic-valkey:20261202-cc1b781@sha256:80be63306e1f7dbf83e0b16b95f7d0d25aa6af71d3ead62c14f512a3d048fcd9
+    user: "999:1000"                     # with no capability, the entrypoint cannot change the user
+    command: [valkey-server, --protected-mode, "no", --dir, /data, --appendonly, "yes"]
+    networks: [mimic-store]
+    volumes: ["mimic-valkey:/data"]
+    healthcheck:
+      test: [CMD, valkey-cli, ping]
+      interval: 2s
+      retries: 30
+
+  mimic-controller:
+    <<: *mimic
+    image: ${MIMIC_IMAGE:-ghcr.io/thaliph/mimic:0.2.0-alpha.3}
+    environment:
+      MIMIC_PLATFORM: local
+      MIMIC_VALKEY_URL: redis://mimic-valkey:6379
+      MIMIC_UI_ADDR: 0.0.0.0:8080
+      MIMIC_UI_PEERS: any                # the port below is open on the loopback address only
+      MIMIC_ASSET_IMPORT: "true"
+    ports: ["127.0.0.1:8080:8080"]
+    networks: [mimic-ui, mimic-store, front-mimic]   # one <service>-mimic for each intercepted service
+    volumes:
+      - ./mimic:/etc/mimic:ro,z          # the directory, not the file: an editor can replace the file
+      - mimic-state:/var/lib/mimic/state
+      - mimic-shared:/var/lib/mimic/shared
+    healthcheck:
+      test: [CMD, /usr/local/bin/mimic-controller, --ready]
+      interval: 2s
+      retries: 30
+
+  # ---- front: start ----
+  front-mimic-pod:
+    <<: *mimic-holder
+    ports: ["127.0.0.1:8000:8000"]       # the ports of front
+    networks:
+      web: {aliases: [front]}            # the networks of front; front keeps its name
+      front-mimic: {}
+
+  front-mimic:
+    <<: *mimic-sidecar
+    network_mode: service:front-mimic-pod
+    environment:
+      <<: *mimic-sidecar-env
+      MIMIC_WORKLOAD: front              # the name of the item in mimic/workloads.json
+    volumes:
+      - mimic-shared:/var/run/mimic/shared:ro
+      - front-mimic-trust:/mimic
+      - provider-ca:/etc/ssl/certs:ro    # only for a private CA: the store that the sidecar trusts
+    depends_on:
+      front-mimic-pod: {condition: service_healthy, restart: true}
+      mimic-controller: {condition: service_healthy}
+      provider: {condition: service_healthy}         # only for a private CA: provider writes the store
+
+  front:
+    network_mode: service:front-mimic-pod
+    ports: !reset []
+    expose: !reset []
+    networks: !reset {}
+    volumes: ["front-mimic-trust:/mimic:ro"]
+    environment:
+      SSL_CERT_FILE: /mimic/trust/host/ca-bundle.pem
+      REQUESTS_CA_BUNDLE: /mimic/trust/host/ca-bundle.pem
+      CURL_CA_BUNDLE: /mimic/trust/host/ca-bundle.pem
+      NODE_EXTRA_CA_CERTS: /mimic/trust/host/node-extra-ca.pem
+      JAVA_TOOL_OPTIONS: >-
+        -Djavax.net.ssl.trustStore=/mimic/trust/host/truststore.p12
+        -Djavax.net.ssl.trustStoreType=PKCS12 -Djavax.net.ssl.trustStorePassword=mimic
+    depends_on:
+      front-mimic-pod: {condition: service_healthy, restart: true}
+      front-mimic: {condition: service_healthy, restart: true}
+  # ---- front: end ----
+
+networks:
+  mimic-ui: {}
+  mimic-store: {internal: true}
+  front-mimic: {internal: true}
+
+volumes:
+  mimic-valkey: {}
+  mimic-state: {}
+  mimic-shared: {}
+  front-mimic-trust: {}

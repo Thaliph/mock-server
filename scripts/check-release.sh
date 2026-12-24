@@ -80,6 +80,12 @@ for doc in "$wiki/Install.md" SECURITY.md; do
 done
 has SECURITY.md "$workspace" "does not name the supported release $workspace"
 
+# DCP-19 (#585): the Docker Compose example runs the images of this release.
+override=examples/docker-compose/compose.mimic.yaml
+defaults=$(grep -o '\${MIMIC_[A-Z_]*IMAGE:-[^}]*}' "$override" | sort -u)
+[[ $defaults == "\${MIMIC_IMAGE:-ghcr.io/thaliph/mimic:$workspace}"$'\n'"\${MIMIC_INIT_IMAGE:-ghcr.io/thaliph/mimic-init:$workspace}" ]] \
+  || fail "$override: the default images are not mimic and mimic-init $workspace"
+
 # No page claims there is no v2 release, and the Load-test page exists.
 stale=$(grep -rlF 'No v2 release' "$wiki" | head -1 || true)
 [[ -z $stale ]] || fail "$stale: says 'No v2 release'"
