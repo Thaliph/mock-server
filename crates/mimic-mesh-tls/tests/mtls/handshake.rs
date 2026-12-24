@@ -4,18 +4,21 @@ use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::sync::Arc;
 
-use mimic_mesh_tls::{ALPN, Credentials, MeshKey, Reason};
+use mimic_mesh_tls::{ALPN, Credentials, MeshKey, Reason, leaf_identity};
 use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
 use rustls::pki_types::ServerName;
 use rustls::server::Acceptor;
 use rustls::sign::CertifiedKey;
 use rustls::{
-    ClientConfig, ClientConnection, CommonState, Error, HandshakeKind, ServerConfig,
-    ServerConnection,
+    ClientConfig, ClientConnection, CommonState, Error, HandshakeKind, PeerIncompatible,
+    ServerConfig, ServerConnection,
 };
 
 use crate::peer::{self, TLS12, TLS13};
-use crate::pki::{Authority, CART, NOW, PAY, account, at, ca, certified, clock, dns, leaf, uri};
+use crate::pki::{
+    Authority, CART, NOW, PAY, account, at, ca, certified, clock, dns, leaf, raw_san, san_value,
+    uri,
+};
 
 const FROM_CALLER: &[u8] = b"bytes of the caller";
 const FROM_RECEIVER: &[u8] = b"bytes of the receiver";
@@ -215,7 +218,7 @@ fn mtl_20_a_leaf_below_another_leaf_or_ca_is_untrusted() {
     for is_ca in [ca().is_ca, IsCa::ExplicitNoCa] {
         both_refuse("a chain", Reason::Untrusted, |authority, id| {
             let mut middle = ca();
-            middle.is_ca = is_ca.clone();
+            middle.is_ca = is_ca;
             let middle_key = KeyPair::generate().unwrap();
             let middle_cert = middle.signed_by(&middle_key, &authority.issuer).unwrap();
             let key = KeyPair::generate().unwrap();
@@ -323,6 +326,33 @@ fn mtl_20_a_san_that_is_not_one_spiffe_id_of_the_trust_domain_is_an_invalid_iden
 }
 
 #[test]
+fn mtl_20_a_san_with_other_bytes_is_refused() {
+    // `webpki` refuses the encoding first. The reader of the identity refuses it alone too.
+    let mut cut = san_value(PAY);
+    cut.pop();
+    for value in [
+        // A second SAN after the first one.
+        [san_value(PAY), san_value(CART)].concat(),
+        cut,
+    ] {
+        both_refuse("a raw SAN", Reason::Untrusted, |authority, id| {
+            let peer = authority.certify(&raw_san(id, value.clone(), true));
+            assert_eq!(leaf_identity(&peer.cert[0]), None);
+            peer
+        });
+    }
+    // The control: the same extension with no other byte.
+    let authority = Authority::new();
+    let peer = authority.certify(&raw_san(PAY, san_value(PAY), true));
+    assert_eq!(leaf_identity(&peer.cert[0]).unwrap().to_string(), PAY);
+    let (_, server) = connect(
+        &Arc::new(peer::caller(Some(peer), TLS13)),
+        &receiver(&authority.credentials(CART)),
+    );
+    assert_eq!(server.error, None);
+}
+
+#[test]
 fn mtl_20_tls_1_2_and_another_alpn_are_a_protocol_failure() {
     let authority = Authority::new();
     let own = authority.credentials(CART);
@@ -338,6 +368,13 @@ fn mtl_20_tls_1_2_and_another_alpn_are_a_protocol_failure() {
         peer::receiver(valid(), TLS12),
         Reason::Protocol,
         "TLS 1.2",
+    );
+    // The receiver refuses the ClientHello, before a certificate of the caller.
+    let old = Arc::new(peer::caller(Some(valid()), TLS12));
+    let (_, server) = connect(&old, &receiver(&own));
+    assert_eq!(
+        server.error,
+        Some(PeerIncompatible::Tls12NotOfferedOrEnabled.into())
     );
     let mut h2 = peer::caller(Some(valid()), TLS13);
     h2.alpn_protocols = vec![b"h2".to_vec()];

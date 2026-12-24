@@ -178,7 +178,7 @@ VM_BOOT_FILES = frozenset(
     }
 )
 
-# The fuzz jobs (PRX-28, DSC-23, PUL-20, MCK-20, LDT-18, GRP-10, MSH-13, ADM-36): a directory entry matches itself and what is
+# The fuzz jobs (PRX-28, DSC-23, PUL-20, MCK-20, LDT-18, GRP-10, MSH-13, ADM-36, MTL-21): a directory entry matches itself and what is
 # under it. The HTTP/1 job also fuzzes the refusal readers (ADM-36) and the detection of a connection (PRX-34).
 CODEC_DIRS = ("crates/mimic-core/src/proxy/http1", "fuzz")
 CODEC_FILES = frozenset(
@@ -193,7 +193,7 @@ CODEC_FILES = frozenset(
         "Cargo.lock",
     }
 )
-DISCOVERY_DIRS = ("crates/mimic-core/src/discovery", "crates/mimic-core/src/asset", "crates/mimic-core/src/mock", "crates/mimic-core/src/load", "crates/mimic-core/src/grpc", "crates/mimic-core/src/mesh", "crates/mimic-core/src/gateway", "crates/mimic-core/src/local", "fuzz")
+DISCOVERY_DIRS = ("crates/mimic-core/src/discovery", "crates/mimic-core/src/asset", "crates/mimic-core/src/mock", "crates/mimic-core/src/load", "crates/mimic-core/src/grpc", "crates/mimic-core/src/mesh", "crates/mimic-core/src/gateway", "crates/mimic-core/src/local", "crates/mimic-mesh-tls", "fuzz")
 DISCOVERY_FILES = frozenset({"crates/mimic-core/src/mock.rs", "crates/mimic-core/src/grpc.rs", "crates/mimic-core/src/mesh.rs", "crates/mimic-core/src/asset.rs", "crates/mimic-core/src/gateway.rs", "crates/mimic-core/src/local.rs"})
 
 

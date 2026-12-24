@@ -6,9 +6,9 @@ use std::time::Duration;
 use mimic_core::mesh::identity::{Account, Identity};
 use mimic_mesh_tls::{Credentials, MeshKey};
 use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType, SignatureAlgorithm,
-    SubjectPublicKeyInfo,
+    BasicConstraints, CertificateParams, CustomExtension, DistinguishedName, DnType,
+    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
+    SanType, SignatureAlgorithm, SubjectPublicKeyInfo,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
 use rustls::sign::CertifiedKey;
@@ -64,6 +64,22 @@ pub fn leaf(id: &str) -> CertificateParams {
     params.not_before = at(NOW - HOUR);
     params.not_after = at(NOW + 24 * HOUR);
     params
+}
+
+/// A leaf of `id` whose SAN extension holds the bytes `value`.
+pub fn raw_san(id: &str, value: Vec<u8>, critical: bool) -> CertificateParams {
+    let mut san = CustomExtension::from_oid_content(&[2, 5, 29, 17], value);
+    san.set_criticality(critical);
+    let mut params = leaf(id);
+    params.subject_alt_names.clear();
+    params.custom_extensions = vec![san];
+    params
+}
+
+/// The DER of a SAN with the one URI `id`.
+pub fn san_value(id: &str) -> Vec<u8> {
+    let length = u8::try_from(id.len()).unwrap();
+    [&[0x30, length + 2, 0x86, length], id.as_bytes()].concat()
 }
 
 pub fn ca() -> CertificateParams {

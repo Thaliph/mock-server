@@ -14,6 +14,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 mimic-core = { path = "../crates/mimic-core" }
+mimic-mesh-tls = { path = "../crates/mimic-mesh-tls" }
 
 [[bin]]
 name = "http1"
@@ -74,6 +75,13 @@ bench = false
 [[bin]]
 name = "mesh_strip"
 path = "fuzz_targets/mesh_strip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mesh_certificate"
+path = "fuzz_targets/mesh_certificate.rs"
 test = false
 doc = false
 bench = false

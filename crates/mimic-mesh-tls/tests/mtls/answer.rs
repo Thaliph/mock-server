@@ -6,7 +6,7 @@ use rcgen::{
     CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyUsagePurpose, PKCS_ECDSA_P384_SHA384,
 };
 
-use crate::pki::{Authority, CART, HOUR, NOW, PAY, at, ca, dns, leaf, uri};
+use crate::pki::{Authority, CART, HOUR, NOW, PAY, at, ca, dns, leaf, raw_san, san_value, uri};
 
 fn refusal(key: &MeshKey, certificate: &str, roots: &str) -> &'static str {
     match Credentials::accept(key, certificate, roots, NOW) {
@@ -90,7 +90,12 @@ fn mtl_10_a_leaf_of_another_form_is_refused() {
         san
     );
     assert_eq!(changed(&authority, |p| p.subject_alt_names.clear()), san);
-    // `rcgen` writes a SAN that is not critical when the subject is not empty.
+    let raw = |critical| {
+        changed(&authority, |p| {
+            *p = raw_san(CART, san_value(CART), critical)
+        })
+    };
+    assert_eq!((raw(true), raw(false)), ("accepted", san));
     let subject = changed(&authority, |p| {
         p.distinguished_name.push(DnType::CommonName, "cart");
     });
