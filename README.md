@@ -15,7 +15,7 @@ code of the service. mimic does three things:
 |---|---|---|
 | Kubernetes 1.33 or later | [Install](docs/wiki/Install.md) | One `helm install`, then one label on the namespace of your service. |
 | Docker Compose, on a laptop | [Docker Compose](docs/wiki/Docker-Compose.md) | Add a second compose file beside yours. No cluster is necessary. |
-| A Linux virtual machine | [Virtual machines](docs/wiki/VM.md) | Install two systemd services on the machine. The controller runs in a Kubernetes cluster. |
+| A Linux virtual machine | [Virtual machines](docs/wiki/VM.md) | Install the systemd units of mimic on the machine. The controller runs in a Kubernetes cluster. |
 
 > **Warning:** mimic changes the network rules of the pod, the container or the machine of your service. It also reads
 > the traffic of the service, outbound HTTPS included. Try it on a test environment first. Read the warning of the page
@@ -24,7 +24,7 @@ code of the service. mimic does three things:
 On Kubernetes, with Helm 3.8 or later:
 
 ```bash
-helm install mimic oci://ghcr.io/thaliph/charts/mimic --version 0.2.0-alpha.3 -n mimic-system --create-namespace
+helm install mimic oci://ghcr.io/thaliph/charts/mimic --version 1.0.0-beta.1.rc.1 -n mimic-system --create-namespace
 kubectl -n mimic-system rollout status deploy/mimic-controller --timeout=5m
 ```
 

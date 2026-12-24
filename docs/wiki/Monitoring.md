@@ -53,7 +53,7 @@ curl -s http://localhost:15100/metrics | grep -E '^mimic_(build_info|mode|http_r
 ```
 
 ```text
-mimic_build_info{component="sidecar",version="0.2.0-alpha.3"} 1
+mimic_build_info{component="sidecar",version="1.0.0-beta.1.rc.1"} 1
 mimic_mode{mode="none"} 0
 mimic_mode{mode="discovery"} 1
 mimic_mode{mode="mock"} 0
@@ -141,7 +141,7 @@ For a demo or a dev cluster only. Both are off by default and rendered by the ch
 Helm dependency, and nothing is vendored into the chart.
 
 ```bash
-helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version 0.2.0-alpha.3 -n mimic-system \
+helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version 1.0.0-beta.1.rc.1 -n mimic-system \
   --reset-then-reuse-values \
   --set monitoring.prometheus.enabled=true \
   --set monitoring.grafana.enabled=true \
