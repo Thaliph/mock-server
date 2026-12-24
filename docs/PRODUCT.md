@@ -88,7 +88,8 @@ The maintainer decided on 2026-12-24 that the stable v1 has a secure mesh. The b
 order:
 
 1. Correct the safety bugs. #890 and #865 are corrected. #900 has one open case.
-2. Give each workload an identity: a short-lived certificate for its service account, with automatic rotation.
+2. Give each application an identity: a short-lived certificate with the name of the application, and automatic rotation.
+   The name comes from its Deployment or Rollout, or from a label. mimic does not manage Kubernetes service accounts.
 3. Encrypt the traffic between meshed pods (mTLS). First, a mode that accepts cleartext and mTLS. Then, a strict mode.
    Discovery and mock must continue to work.
 4. Add authorization policies by identity, then by method and path, with a mode that only reports.

@@ -417,6 +417,14 @@ class Fnd10Classification(unittest.TestCase):
         block = job_block(CI_YML.read_text(encoding="utf-8"), "fuzz-discovery")
         self.assertRegex(block, r"target: \[.*\bworkloads\b.*\]")
 
+    def test_mtl_21_the_mesh_tls_crate_runs_the_discovery_fuzz_job_only(self):
+        for path in ("crates/mimic-mesh-tls/src/peer.rs", "crates/mimic-mesh-tls/Cargo.toml"):
+            r = run([path])
+            self.assertTrue(r["gate_fuzz_discovery"], path)
+            self.assertFalse(r["gate_fuzz_http1"], path)
+        block = job_block(CI_YML.read_text(encoding="utf-8"), "fuzz-discovery")
+        self.assertRegex(block, r"target: \[.*\bmesh_certificate\b.*\]")
+
     def test_adm_36_refusal_readers_run_the_held_request_fuzz_job(self):
         for path in (
             "crates/mimic-core/src/mesh/refusal.rs",

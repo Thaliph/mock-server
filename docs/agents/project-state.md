@@ -56,7 +56,7 @@ Do not ask these questions again. A newer decision on an issue wins.
 - The stable v1 has a secure mesh: workload identity, mTLS and authorization policies (2026-12-24). This replaces the
   decision "no mTLS in v1". The order of the work is in [`PRODUCT.md`](../PRODUCT.md). The beta has no mTLS: say it clearly
   in each comparison with another mesh, until it is delivered.
-- Five answers for the secure mesh (2026-12-24). The contract is `docs/SPEC.md` §7.13, and the order of the work is in
+- Six answers for the secure mesh (2026-12-24). The contract is `docs/SPEC.md` §7.13, and the order of the work is in
   [`mesh-security.md`](../design/mesh-security.md):
   1. After a normal install, the encryption is on in the mode `permissive`, which also accepts plain traffic.
   2. The controller can read the list of pods, and asks for their metadata only.
@@ -64,6 +64,9 @@ Do not ask these questions again. A newer decision on an issue wins.
   4. StatefulSets are part of v1, for the encryption and the access rules first.
   5. A StatefulSet joins the mesh only with the label `mimic.platform.io/inject: mesh` in its pod template. The reason:
      behind the sidecar, a database sees each client with the address of its own pod.
+  6. Each application has its own identity, a SPIFFE ID that the controller of mimic signs. The name comes from the
+     Deployment or the Argo Rollout, or from a label. Kubernetes service accounts are not the scope of mimic. Thus two
+     applications with the account `default` have two identities.
 - mimic writes no trace spans in v1. Say it clearly in each comparison with another mesh.
 - After v1: many clusters, virtual machines in the mesh, the egress gateway, limits per client and JWT checks.
 - Retries only for a failure of the proxy or of the connection, never for a `5xx` of the application.
