@@ -702,7 +702,8 @@ impl ModeState {
             let mut current = self.current();
             (current.mode, current.factor, current.tcp, current.matching) =
                 (mode, factor, tcp, matching);
-            if mode != previous {
+            // The first known mode also starts a period: the misses before it do not use its log limit.
+            if !known || mode != previous {
                 self.0.epoch.fetch_add(1, Ordering::AcqRel);
             }
         }

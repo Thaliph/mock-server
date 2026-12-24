@@ -742,7 +742,9 @@ async fn vm_22_no_http_call_is_real_until_the_first_answer_gives_the_mode() {
         assert_eq!(status(&rig, "variable.test", "/users/1").await, "200");
         assert_eq!(rig.accepted.load(Ordering::SeqCst), 1, "{mode}");
 
+        let period = rig.mode.epoch();
         let _api = pulling(&rig, &dir, mode).await;
+        assert_eq!(rig.mode.epoch(), period + 1, "{mode}: one new period");
         assert_eq!(status(&rig, "users.test", "/users/1").await, recorded);
         assert_eq!(status(&rig, "users.test", "/none").await, other);
         let real = if mode == "mock" { 1 } else { 3 };
