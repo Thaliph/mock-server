@@ -78,7 +78,7 @@ Then:
 - Stop the port-forwards.
 - On a VM, use `mimic-sidecar --version`, `curl -s http://127.0.0.1:15100/metrics`, and
   `journalctl -u mimic-sidecar -u mimic-redirect -o cat` with the same filters.
-- With Docker Compose, use these commands. The logs of mimic are in `<service>-mimic`, not in `<service>`: with the
+- With Docker Compose, use these commands. Redact the names of your services and registries (section 2). The logs of mimic are in `<service>-mimic`, not in `<service>`: with the
   wrong name, the filters print nothing, and this looks like "no errors".
 
   ```bash

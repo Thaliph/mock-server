@@ -174,7 +174,7 @@ docker compose up -d --wait
 ```
 
 If the pull of an image fails with `not found`, the version in `compose.mimic.yaml` is not published. Use the file of a
-[release](https://github.com/Thaliph/mock-server/releases): do `git checkout v<version>` in the clone, then step 1 again.
+[release](https://github.com/Thaliph/mock-server/releases): do `git checkout v<version>` in the clone, then steps 1 and 2 again.
 
 **5. Before you trust a mock, make sure that it is active.** After you set `mock` in `mimic/workloads.json`, wait 30
 seconds, then do this check. `up --wait` does not do it: with a wrong name in the file, all containers are healthy and the

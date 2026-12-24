@@ -41,7 +41,8 @@ are bound and it published the trust volume. `kubectl logs <pod> -c mimic-init` 
 
 **The calls are real, but the item is in `mock`.** Do the check of step 5 in
 [Docker Compose](Docker-Compose#add-mimic-to-your-project). Its table gives the causes. The most frequent one is a name in
-`workloads.json` that is not equal to `MIMIC_WORKLOAD`.
+`workloads.json` that is not equal to `MIMIC_WORKLOAD`. The calls to a database without TLS are real by default, also in
+`mock`: see [Databases, brokers and WebSockets](Docker-Compose#databases-brokers-and-websockets).
 
 **The first calls can be real after a restart of the daemon or of the laptop.** No order of start exists there. Do
 `docker compose restart` before you use a project in `mock`.
