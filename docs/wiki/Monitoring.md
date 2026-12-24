@@ -27,7 +27,8 @@ On the other platforms, only the address changes:
 | Discovered APIs | `http://localhost:8080` | In the cluster | `http://localhost:8080`, namespace `local` |
 
 With Docker Compose, the port 15100 is not published. If the image of `front` has `curl`, use
-`docker compose exec front curl -s http://localhost:15100/metrics`.
+`docker compose exec front curl -s http://localhost:15100/metrics`. Many small images do not have it: then use the command
+in [Docker Compose](Docker-Compose#logs-metrics-and-apis-for-a-program).
 
 ### Logs
 
