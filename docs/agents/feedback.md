@@ -78,7 +78,24 @@ Then:
 - Stop the port-forwards.
 - On a VM, use `mimic-sidecar --version`, `curl -s http://127.0.0.1:15100/metrics`, and
   `journalctl -u mimic-sidecar -u mimic-redirect -o cat` with the same filters.
-- With Docker Compose, use `docker compose logs --no-log-prefix --since=15m <service>` with the same filters.
+- With Docker Compose, use these commands. Redact the names of your services and registries (section 2). The logs of mimic are in `<service>-mimic`, not in `<service>`: with the
+  wrong name, the filters print nothing, and this looks like "no errors".
+
+  ```bash
+  docker version; docker compose version   # or podman version
+  docker compose images                    # the version of mimic is the tag
+  docker compose ps --all                  # state and health
+  # Mode and conditions of each item. Redact the names (section 2).
+  curl -fsS http://localhost:8080/v1/resources |
+    jq -c '.workloads[].resources[] | {name, mode: .status.mode.mode, conditions: .status.conditions}'
+  # Logs, with the two jq filters above (also for mimic-controller)
+  docker compose logs --no-log-prefix --since=15m <service>-mimic
+  ```
+
+  For the metrics, see
+  [Docker Compose](https://github.com/Thaliph/mock-server/wiki/Docker-Compose#logs-metrics-and-apis-for-a-program).
+- The filter of the access lines drops the destination. If a line has a `result` such as `mock_closed`, write by hand which
+  type of dependency it is (for example "PostgreSQL"), without its address.
 - For a trace problem, give the names of the headers (`traceparent`, `tracestate`, `x-b3-*`,
   `x-request-id`). For each, tell if the receiving application gets it unchanged, with mimic and, in a
   safe copy (see Reduce), without mimic. mimic does not log header values.

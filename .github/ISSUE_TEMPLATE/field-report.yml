@@ -24,7 +24,7 @@ body:
     id: version
     attributes:
       label: Versions
-      description: mimic (`helm -n mimic-system list`, or `mimic_build_info`) and Kubernetes or VM system
+      description: mimic (`helm -n mimic-system list`, `docker compose images`, or `mimic_build_info`) and Kubernetes, VM system, or Docker or Podman
     validations:
       required: true
   - type: input

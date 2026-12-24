@@ -173,6 +173,9 @@ printf '\nCOMPOSE_FILE=compose.yaml:compose.mimic.yaml\n' >> .env
 docker compose up -d --wait
 ```
 
+If the pull of an image fails with `not found`, the version in `compose.mimic.yaml` is not published. Use the file of a
+[release](https://github.com/Thaliph/mock-server/releases): do `git checkout v<version>` in the clone, then steps 1 and 2 again.
+
 **5. Before you trust a mock, make sure that it is active.** After you set `mock` in `mimic/workloads.json`, wait 30
 seconds, then do this check. `up --wait` does not do it: with a wrong name in the file, all containers are healthy and the
 calls are real.
@@ -192,7 +195,7 @@ container:<id>
 
 | Other output | Cause |
 |---|---|
-| No line with `api`, or `False` | No sidecar uses this item. `metadata.name` and `spec.deployment` must be equal to `MIMIC_WORKLOAD`. The log of `api-mimic` then has `egress pull failed` with the status `403`. |
+| No line with `api`, or `False` | The sidecar did not apply the change yet: wait 30 seconds and do the check again, also after a restart. If the output stays the same, no sidecar uses this item: `metadata.name` and `spec.deployment` must be equal to `MIMIC_WORKLOAD`. The log of `api-mimic` then has `egress pull failed` with the status `403`. |
 | `discovery` | The controller did not read your change: see [The workloads file](#the-workloads-file). |
 | The second line does not begin with `container:` | The service runs without mimic. Do step 3, then `docker compose up -d --wait`. |
 
@@ -247,7 +250,7 @@ curl -fsS http://localhost:8080/v1/workloads/local/front/endpoints \
 sed -i 's/"mode": "discovery"/"mode": "mock"/' mimic/workloads.json
 ```
 
-A restart is not necessary. After about 10 seconds, the sidecar answers the calls of `front`. It answers only a request
+A restart is not necessary. Wait 30 seconds. Then the sidecar answers the calls of `front`. It answers only a request
 that it recorded. For another request, `front` gets the status `599`: see [Mock mode](Mock-mode). Make sure that the mock
 is active, as in step 5 of the section above:
 
@@ -388,7 +391,14 @@ To keep some destinations real in `mock`, add them to `mimic/workloads.json`. A 
 ```
 
 Use a host name for HTTP, WebSocket and TLS. A database connection carries no host name, so only the IP address works
-for it.
+for it. This command shows the address of the service `db`:
+
+```bash
+docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$(docker compose ps -q db)"
+```
+
+The address can change when the container is created again. To keep it, set `ipv4_address` for the service in your
+`compose.yaml`, in a network with a fixed `subnet`.
 
 The sidecar does not save this list. After a restart, until it reaches the controller, it decrypts no TLS, records
 nothing, and mocks or closes the calls to these destinations like the other calls. If a destination must stay real also when the controller is down, set

@@ -21,7 +21,7 @@ creates **no traces** (OpenTelemetry). Read the upgrade notes before you upgrade
 
 ### Upgrade notes
 
-- **Upgrade from 0.2.0-alpha.3.** Use `helm upgrade --version 1.0.0-beta.1.rc.1 --reset-then-reuse-values` (Helm 3.14 or
+- **Upgrade from 0.2.0-alpha.3.** Use the command of the wiki page Install, with `--reset-then-reuse-values` (Helm 3.14 or
   later). Running pods keep the old sidecar until you restart them. Upgrade the controller first, then restart the
   pods. There is no upgrade from the legacy `v0.1.0`.
 

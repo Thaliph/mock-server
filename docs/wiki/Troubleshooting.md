@@ -37,6 +37,25 @@ are bound and it published the trust volume. `kubectl logs <pod> -c mimic-init` 
 `redirection failed` means the iptables rules were not installed; the nodes need the nft backend) and
 `-c mimic-sidecar`.
 
+## Docker Compose
+
+**The calls are real, but the item is in `mock`.** Do the check of step 5 in
+[Docker Compose](Docker-Compose#add-mimic-to-your-project). Its table gives the causes. The most frequent one is a name in
+`workloads.json` that is not equal to `MIMIC_WORKLOAD`. The calls to a database without TLS are real by default, also in
+`mock`: see [Databases, brokers and WebSockets](Docker-Compose#databases-brokers-and-websockets).
+
+**The first calls can be real after a restart of the daemon or of the laptop.** No order of start exists there. Do
+`docker compose restart` before you use a project in `mock`.
+
+**`docker compose up` fails, or a service has no network.** See the table in
+[Restarts](Docker-Compose#restarts).
+
+**The service gets the status `599`.** It is in `mock`, and mimic has no recording of this request. The log of
+`<service>-mimic` has a `mock miss` line with the path. See [Mock mode](Mock-mode).
+
+**A database or a socket is closed in `mock`.** See
+[Databases, brokers and WebSockets](Docker-Compose#databases-brokers-and-websockets).
+
 ## Controller
 
 **Controller not Ready.** Readiness needs the webhook certificate, the `MimicWorkload` cache and the
