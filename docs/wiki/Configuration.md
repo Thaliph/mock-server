@@ -19,14 +19,14 @@ apply to pods **created afterwards**: run `kubectl rollout restart` after a chan
 | `spec.deployment` | string | required | DNS-1123 subdomain, max 253, **immutable** | Deployment of the same namespace this resource selects. |
 | `spec.mode` | `none` \| `discovery` \| `mock` | `none` | enum | `none` proxies and records nothing; `discovery` records; `mock` answers the outbound calls of the Deployment's pods from their recorded egress, and the switch is live. See [Mock mode](Mock-mode). |
 | `spec.mock.latencyFactor` | number | `1` | 0 to 100, rounded to the hundredth | Multiplies the recorded latency of a mocked answer; `0` answers at once. Applied live: each pod gets it with its next egress pull (`Mimic-Latency-Factor`). |
-| `spec.mock.passthrough` | list of string | empty | max 256 entries, the `spec.tls.exclude` grammar | Destinations a mocked pod still reaches for real. Applied to pods created afterwards. |
+| `spec.mock.passthrough` | list of string | empty | max 256 entries, the `spec.tls.exclude` grammar | Destinations a mocked pod still reaches for real. Applied to pods created afterwards. On a [virtual machine](VM#keys-that-add-to-a-variable) or with Docker Compose, the sidecar follows the key without a restart. |
 | `spec.mock.match` | `strict` \| `lenient` | `strict` | enum | `strict` answers only a recorded request. `lenient` also answers from the nearest recorded one. Applied live. If several `MimicWorkload`s name the Deployment, `strict` wins. See [Mock mode](Mock-mode#match-policy). |
 | `spec.mock.tcp` | `relay` \| `refuse` | `relay` | enum | What `mock` does with non-HTTP connections: `relay` connects them to the real server, `refuse` closes them. Applied live. If several `MimicWorkload`s name the Deployment, `refuse` wins. See [Databases](Mock-mode#databases-and-other-tcp-protocols). |
 | `spec.mock.asset` | string | none | 64 hexadecimal characters | The digest of a pinned recording. In `mock`, the pods answer from it. See [Multi-environment](Multi-environment). |
 | `spec.mock.assetImport` | boolean | `false` | | Permits the import of a recording for the Deployment. See [Multi-environment](Multi-environment). |
 | `spec.vm.serviceAccountName` | string | none | DNS-1123 subdomain, max 253 | The ServiceAccount of the workload on [virtual machines](VM). |
-| `spec.tls.exclude` | list of string | empty | max 256 entries, each max 253 chars | Names never TLS-intercepted: exact host, `*.example.com` (below, not itself) or IP literal. See [TLS interception](TLS-interception). A union above 256 entries is cut to the first 256 in sorted order (WARN `tls exclude truncated`). |
-| `spec.discovery.redact` | list of string | empty | max 64 entries, each 1-64 chars of `A-Za-z0-9_-` | Extra names redacted by name, lower-cased by the webhook. See [Discovery and redaction](Discovery-and-redaction). |
+| `spec.tls.exclude` | list of string | empty | max 256 entries, each max 253 chars | Names never TLS-intercepted: exact host, `*.example.com` (below, not itself) or IP literal. See [TLS interception](TLS-interception). A union above 256 entries is cut to the first 256 in sorted order (WARN `tls exclude truncated`). On a [virtual machine](VM#keys-that-add-to-a-variable) or with Docker Compose, the sidecar follows the key without a restart. |
+| `spec.discovery.redact` | list of string | empty | max 64 entries, each 1-64 chars of `A-Za-z0-9_-` | Extra names redacted by name, lower-cased by the webhook. See [Discovery and redaction](Discovery-and-redaction). On a [virtual machine](VM#keys-that-add-to-a-variable) or with Docker Compose, the sidecar follows the key without a restart. |
 
 Status (written by the controller only, through the status subresource):
 
@@ -194,7 +194,7 @@ Set by the webhook; the defaults are what it sets unless noted.
 | `MIMIC_MAX_CONNECTIONS` | `16384` | Per direction. 1-1000000. |
 | `MIMIC_METRICS_MAX_AUTHORITIES` | `50` | Distinct `authority` label values per direction and metric; the rest become `(other)`. 1-10000. Not set by the webhook. |
 | `MIMIC_TLS_CA` | empty | Deployment root certificate (PEM). Empty: no interception. |
-| `MIMIC_TLS_EXCLUDE` | empty | Exclusions, comma-separated; an invalid entry or more than 256 exits 2. |
+| `MIMIC_TLS_EXCLUDE` | empty | Exclusions, comma-separated; an invalid entry or more than 256 exits 2. In the role `external`, the entries of the `MimicWorkload` add to it. |
 | `MIMIC_CONTROLLER_URL` | set by the webhook | Sidecar API URL. Without it, reports are not shipped. |
 | `MIMIC_CONTROLLER_CA` | set by the webhook | CA the sidecar API certificate is verified against. |
 | `MIMIC_TLS_TOKEN_FILE` | `/var/run/secrets/mimic.platform.io/token` | Projected token, re-read per request. |
@@ -220,9 +220,9 @@ Set by the webhook; the defaults are what it sets unless noted.
 | `MIMIC_MESH_RETRY_BUFFER_TOTAL` | `8Mi` | Request body bytes held for replay by all requests together; same syntax, 1Mi-64Mi. Sized for the 128 Mi sidecar limit: raising it needs a larger `MIMIC_INJECT_SIDECAR_RESOURCES` memory limit. Not set by the webhook. |
 | `MIMIC_METRICS_MAX_ENDPOINTS` | `256` | Endpoints with a label of their own in the per-pod mesh metrics, 1-10000; the next ones are `other`. Not set by the webhook. |
 | `MIMIC_MOCK_LATENCY_FACTOR` | `1` | Latency factor until the first pull answer, 0 to 100 with at most 2 fractional digits. Set by the webhook when it is not 1. |
-| `MIMIC_MOCK_PASSTHROUGH` | empty | Destinations a mocked pod still reaches for real, the `spec.tls.exclude` grammar. Set by the webhook from `spec.mock.passthrough`. |
+| `MIMIC_MOCK_PASSTHROUGH` | empty | Destinations a mocked pod still reaches for real, the `spec.tls.exclude` grammar. Set by the webhook from `spec.mock.passthrough`. In the role `external`, the entries of the `MimicWorkload` add to it. |
 | `MIMIC_MOCK_MAX_PENDING` | `1024` | Mocked requests pending at once; more get `599` (`overload`). 1-65536. Sized with the 128 Mi sidecar limit. |
-| `MIMIC_DISCOVERY_REDACT_NAMES` | empty | Set by the webhook from `spec.discovery.redact`. At most 64 names. |
+| `MIMIC_DISCOVERY_REDACT_NAMES` | empty | Set by the webhook from `spec.discovery.redact`. At most 64 names. In the role `external`, the entries of the `MimicWorkload` add to it. |
 
 ### Gateway role
 

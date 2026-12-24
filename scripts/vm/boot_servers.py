@@ -79,6 +79,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path.endswith("/egress"):
             status, answer = 200, {"format": 2, "authorities": {}}
             headers += [("ETag", f'"1-{mode}"'), ("Mimic-Mode", mode)]
+            # Without the workload lists, the sidecar records nothing and decrypts nothing (spec §7.11, #887).
+            headers += [(name, "") for name in ("Mimic-Mock-Passthrough", "Mimic-Tls-Exclude", "Mimic-Discovery-Redact")]
         print(json.dumps({"method": self.command, "path": path, "status": status}), flush=True)
         self.reply(status, json.dumps(answer).encode(), headers)
 

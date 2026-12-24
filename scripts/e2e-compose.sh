@@ -566,6 +566,15 @@ wait_for 60 mocked || fail "dcp_21: MIMIC_MOCK_PASSTHROUGH: no mock"
 [[ $(tcp front first events) == fail* ]] || fail "dcp_21: refuse: the server that speaks first answers, and it is not in the list"
 dc up -d --wait >/dev/null 2>&1 || fail "dcp_21: the project does not start again"
 
+# The same list in the workloads file: the sidecar has no variable, and does not restart.
+wait_for 30 refused || fail "dcp_23: PostgreSQL answers with no list"
+set_front ".mock.passthrough = [\"$db_ip\", \"events\"]"
+kept() { [[ $(psql -c 'select 1') == 1 && $(tcp front ws events) == ok ]]; }
+wait_for 30 kept || fail "dcp_23: passthrough of the workloads file: no PostgreSQL or no WebSocket"
+set_front 'del(.mock.passthrough)'
+wait_for 30 refused || fail "dcp_23: PostgreSQL answers without the key"
+echo "ok dcp_23"
+
 for mode in none discovery; do
   set_front ".mode = \"$mode\" | del(.mock)"
   wait_for 60 live || fail "dcp_21: $mode: no live call"

@@ -70,7 +70,8 @@ spec:
 
 At most 256 entries; compared case-insensitively without trailing dot. The webhook gives the sidecar
 the union of all `MimicWorkload`s naming the deployment in `MIMIC_TLS_EXCLUDE`. It applies to pods
-created afterwards: `kubectl -n demo rollout restart deploy/front`.
+created afterwards: `kubectl -n demo rollout restart deploy/front`. On a virtual machine or with Docker Compose, the
+sidecar follows the list [without a restart](VM#keys-that-add-to-a-variable).
 
 ## Pass-through cases
 

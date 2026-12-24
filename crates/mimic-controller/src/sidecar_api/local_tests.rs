@@ -11,7 +11,10 @@ use mimic_runtime::metrics::Metrics;
 use serde_json::Value;
 use x509_parser::pem::parse_x509_pem;
 
-use super::vm_tests::{LogSink, intermediate_body, push_body, send, unique, valkey_url};
+use super::vm_tests::{
+    LISTS, LogSink, intermediate_body, pulled, push_body, push_body_with, send, set_lists, unique,
+    valkey_url,
+};
 use super::*;
 use crate::store::{StoreConfig, StoreMetrics, keys};
 use crate::tls_ca::Seed;
@@ -24,6 +27,8 @@ struct Setup {
     token: String,
     seed: Arc<SeedSlot>,
     metrics: Arc<Metrics>,
+    workloads: Arc<WorkloadCache>,
+    store: Arc<Store>,
 }
 
 fn setup(rate: u32) -> Setup {
@@ -68,8 +73,8 @@ fn setup(rate: u32) -> Setup {
         rate: RateLimiter::new(rate),
         reviews: ReviewCache::default(),
         budget: BodyBudget::new(1 << 30),
-        store,
-        workloads,
+        store: store.clone(),
+        workloads: workloads.clone(),
         max_report: 1 << 20,
         max_push_endpoints: 256,
         max_egress: 4 << 20,
@@ -84,6 +89,8 @@ fn setup(rate: u32) -> Setup {
         token,
         seed,
         metrics: Arc::new(metrics),
+        workloads,
+        store,
     }
 }
 
@@ -300,4 +307,34 @@ fn dcp_07_a_token_is_32_bytes_of_base64url() {
             "{refused:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn dcp_23_a_pull_carries_the_keys_that_the_webhook_gives_to_a_pod() {
+    let s = setup(10_000);
+    // Without the keys, an empty value: a removed list stops at the next pull.
+    for (name, _) in LISTS {
+        assert_eq!(pulled(&s.router, &s.front, &s.token, name).await, [""]);
+    }
+    set_lists(&s.workloads, "local", "front-w", &s.front);
+    for (name, value) in LISTS {
+        assert_eq!(pulled(&s.router, &s.front, &s.token, name).await, [value]);
+    }
+}
+
+/// Before its first pull, a sidecar does not know the names of `spec.discovery.redact`.
+#[tokio::test]
+async fn dcp_23_a_push_of_a_sidecar_without_the_names_is_stored_redacted() {
+    const VALUE: &str = "blue";
+    let s = setup(10_000);
+    let path = format!("/v1/workloads/{}/report", s.front);
+    let body = push_body_with(&[("x-badge", VALUE)]);
+    assert!(String::from_utf8_lossy(&body).contains(VALUE));
+    set_lists(&s.workloads, "local", "front-w", &s.front);
+    let (status, _) = send(&s.router, Method::POST, &path, Some(&s.token), body).await;
+    assert_eq!(status, 200);
+    let stored = s.store.report("local", &s.front).await.unwrap();
+    let stored = String::from_utf8(stored).unwrap();
+    assert!(stored.contains("x-badge"));
+    assert!(!stored.contains(VALUE));
 }

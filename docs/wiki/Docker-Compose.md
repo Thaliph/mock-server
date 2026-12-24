@@ -339,6 +339,8 @@ output of `kubectl get mimicworkloads -o json` is a valid file, if no item has `
 | `mock.match`, `mock.latencyFactor` | See [Mock mode](Mock-mode). |
 | `mock.tcp` | `relay` (default) or `refuse`: see [Databases, brokers and WebSockets](#databases-brokers-and-websockets). |
 | `mock.asset` | The digest of a pinned recording. Without it, `mock` uses all recorded calls. |
+| `mock.passthrough` | Destinations that stay real in `mock`: see [Databases, brokers and WebSockets](#databases-brokers-and-websockets). |
+| `tls.exclude` | Names that mimic does not decrypt: see [TLS interception](TLS-interception). |
 | `mock.assetImport` | `true`: you can import a recording for this service. |
 | `discovery.redact` | More names of fields to hide: see [Discovery and redaction](Discovery-and-redaction). |
 
@@ -364,17 +366,20 @@ connection. In `mock`:
 
 [Databases and other TCP protocols](Mock-mode#databases-and-other-tcp-protocols) has the list of the protocols.
 
-To keep one destination real in `mock`, add a variable to `<svc>-mimic` in the override file, then do
-`docker compose up -d --wait`:
+To keep some destinations real in `mock`, add them to `mimic/workloads.json`. A restart is not necessary:
 
-```yaml
-    environment:
-      MIMIC_MOCK_PASSTHROUGH: events,172.30.0.10   # a host name for HTTP, WebSocket and TLS; an IP address for a database
+```json
+"mock": { "tcp": "refuse", "passthrough": ["events", "172.30.0.10"] }
 ```
 
-A database connection carries no host name, so only the IP address works for it. The keys `mock.passthrough` and
-`tls.exclude` of `mimic/workloads.json` have no effect in this mode. Use the variables `MIMIC_MOCK_PASSTHROUGH` and
-`MIMIC_TLS_EXCLUDE` of `<svc>-mimic`.
+Use a host name for HTTP, WebSocket and TLS. A database connection carries no host name, so only the IP address works
+for it.
+
+The sidecar does not save this list. After a restart, until it reaches the controller, it decrypts no TLS, records
+nothing, and mocks or closes the calls to these destinations like the other calls. If a destination must stay real also when the controller is down, set
+`MIMIC_MOCK_PASSTHROUGH: events,172.30.0.10` in `environment` of `<svc>-mimic`, then do `docker compose up -d --wait`. The
+entries of the variable and of the file add up. The same is true for `tls.exclude` and `MIMIC_TLS_EXCLUDE`, and for
+`discovery.redact` and `MIMIC_DISCOVERY_REDACT_NAMES`.
 
 ## Logs, metrics and APIs for a program
 

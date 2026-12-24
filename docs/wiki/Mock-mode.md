@@ -238,9 +238,11 @@ To see the real servers that a mocked service reached:
 kubectl -n demo get mimicworkload front -o jsonpath='{.status.mode.relayed}{"\n"}'   # ["10.96.12.34:5432"]
 ```
 
-**On a virtual machine and with Docker Compose,** `spec.mock.passthrough` has no effect today
-([#887](https://github.com/Thaliph/mock-server/issues/887)). Set the variable `MIMIC_MOCK_PASSTHROUGH` of the sidecar
-instead. It is a list with commas:
+**On a virtual machine and with Docker Compose,** `spec.mock.passthrough` is live too: the sidecar applies it with its
+next pull, without a restart. The sidecar does not save the list. After a restart, until it reaches the controller, it
+answers or closes the calls to these destinations like the other calls. If a destination must stay real also when the
+controller is down, put it in the variable `MIMIC_MOCK_PASSTHROUGH` of the sidecar. It is a list with commas, and it adds
+to the list of the `MimicWorkload`:
 
 - on a virtual machine, in `/etc/mimic/mimic.env`. Then run `systemctl restart mimic-sidecar.service`;
 - with Docker Compose, in `environment` of `front-mimic`. Then run `docker compose up -d`.
@@ -311,7 +313,7 @@ Limits (§11.1):
 | `MimicWorkload` | `spec.mode` | `none` | `none`, `discovery` or `mock`. Leave `mock` for `discovery` or `none` and mocked connections close once their answers are sent. A pod in `none` records nothing, so a deployment must be in `discovery` first to have recordings to mock. |
 | `MimicWorkload` | `spec.mock.match` | `strict` | `strict` (only `exact` matches; others get `599` `no_match`) or `lenient` (tries `exact`, `endpoint`, `fallback`). |
 | `MimicWorkload` | `spec.mock.latencyFactor` | `1` | Multiplies the recorded latency (0 to 100). |
-| `MimicWorkload` | `spec.mock.passthrough` | empty | Destinations that stay real in mock. |
+| `MimicWorkload` | `spec.mock.passthrough` | empty | Destinations that stay real in mock. Applies to new pods. On a virtual machine or with Docker Compose, it applies [without a restart](VM#keys-that-add-to-a-variable). |
 | `MimicWorkload` | `spec.mock.tcp` | `relay` | `relay` (allow opaque TCP tunnels and report them in `status.mode.relayed`) or `refuse` (close opaque TCP without connecting). |
 | Sidecar | `MIMIC_MOCK_TCP` | `relay` | Startup opaque TCP policy before the first egress pull (`relay` or `refuse`). |
 | Sidecar | `MIMIC_MOCK_MAX_PENDING` | `1024` | Pending mocked answers; more get `599` with reason `overload`. |
