@@ -310,7 +310,7 @@ fn dcp_07_a_token_is_32_bytes_of_base64url() {
 }
 
 #[tokio::test]
-async fn dcp_22_a_pull_carries_the_keys_that_the_webhook_gives_to_a_pod() {
+async fn dcp_23_a_pull_carries_the_keys_that_the_webhook_gives_to_a_pod() {
     let s = setup(10_000);
     // Without the keys, an empty value: a removed list stops at the next pull.
     for (name, _) in LISTS {
@@ -324,7 +324,7 @@ async fn dcp_22_a_pull_carries_the_keys_that_the_webhook_gives_to_a_pod() {
 
 /// Before its first pull, a sidecar does not know the names of `spec.discovery.redact`.
 #[tokio::test]
-async fn dcp_22_a_push_of_a_sidecar_without_the_names_is_stored_redacted() {
+async fn dcp_23_a_push_of_a_sidecar_without_the_names_is_stored_redacted() {
     const VALUE: &str = "blue";
     let s = setup(10_000);
     let path = format!("/v1/workloads/{}/report", s.front);
