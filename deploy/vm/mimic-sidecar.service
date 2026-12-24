@@ -5,8 +5,8 @@
 [Unit]
 Description=mimic external sidecar
 Documentation=https://github.com/Thaliph/mock-server/wiki
-Requires=mimic-redirect.service
-After=mimic-redirect.service network-online.target
+Requires=mimic-sidecar.socket mimic-redirect.service
+After=mimic-sidecar.socket mimic-redirect.service network-online.target
 Wants=network-online.target
 # Restart=always without a limit: with the default limit, a crash loop leaves the sidecar stopped.
 StartLimitIntervalSec=0
@@ -15,6 +15,8 @@ StartLimitIntervalSec=0
 # The sidecar sends READY=1 when its listeners are bound and its root step is done.
 Type=notify
 ExecStart=/usr/local/bin/mimic-sidecar
+# The proxy listeners: systemd holds them, also while the sidecar does not run.
+Sockets=mimic-sidecar.socket
 Restart=always
 RestartSec=1s
 User=mimic

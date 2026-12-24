@@ -1,0 +1,13 @@
+# The unit that mimic-sidecar.socket activates (spec §7.11, #867). It does nothing and stays active, so a
+# connection never makes systemd start a unit again. The sidecar takes the sockets with Sockets=.
+# Install: copy to /etc/systemd/system/.
+[Unit]
+Description=mimic proxy ports (always active)
+Documentation=https://github.com/Thaliph/mock-server/wiki
+# systemd starts a socket unit only when the unit that it activates is not active: stop with it.
+BindsTo=mimic-sidecar.socket
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true

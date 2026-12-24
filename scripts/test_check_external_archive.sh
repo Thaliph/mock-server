@@ -47,7 +47,7 @@ stage() {
   dir=$work/case/mimic-external-$version-linux-$arch
   rm -rf "$work/case"
   mkdir -p "$dir"
-  cp deploy/vm/mimic-redirect.service deploy/vm/mimic-sidecar.service deploy/vm/mimic-app.conf \
+  cp deploy/vm/mimic-{redirect,sidecar,ports}.service deploy/vm/mimic-sidecar.socket deploy/vm/mimic-app.conf \
     deploy/vm/mimic.env.example "$dir/"
   elf "$dir/mimic-sidecar" "$machine"
   elf "$dir/mimic-init" "$machine"
@@ -105,7 +105,8 @@ dir=$(stage amd64); sed -i 's/^Wants=mimic-sidecar.service$/Wantz=mimic-sidecar.
 expect vm_15_systemd_analyze_drop_in_fails "systemd-analyze verify" "$(pack "$dir")"
 
 # The settings of §7.11 in mimic-sidecar.service.
-for setting in Type=notify Restart=always Requires=mimic-redirect.service User=mimic NoNewPrivileges=yes \
+for setting in Type=notify Restart=always "Requires=mimic-sidecar.socket mimic-redirect.service" \
+  Sockets=mimic-sidecar.socket User=mimic NoNewPrivileges=yes \
   CapabilityBoundingSet= ProtectSystem=strict ProtectHome=yes PrivateTmp=yes StateDirectory=mimic \
   StateDirectoryMode=0755 EnvironmentFile=/etc/mimic/mimic.env \
   PrivateDevices=yes ProtectKernelTunables=yes ProtectControlGroups=yes ProtectKernelModules=yes ProtectKernelLogs=yes \
@@ -114,8 +115,10 @@ for setting in Type=notify Restart=always Requires=mimic-redirect.service User=m
   dir=$(stage amd64); sed -i "/^${setting//\//\\/}\$/d" "$dir/mimic-sidecar.service"
   expect "vm_15_sidecar_without_${setting%%=*}_fails" "mimic-sidecar.service: want ${setting%%=*}=" "$(pack "$dir")"
 done
-dir=$(stage amd64); sed -i 's/^After=mimic-redirect.service /After=/' "$dir/mimic-sidecar.service"
-expect vm_15_sidecar_not_after_redirect_fails "mimic-sidecar.service: want After=" "$(pack "$dir")"
+for unit in mimic-redirect.service mimic-sidecar.socket; do
+  dir=$(stage amd64); sed -i "/^After=/s/$unit//" "$dir/mimic-sidecar.service"
+  expect "vm_15_sidecar_not_after_${unit}_fails" "mimic-sidecar.service: want After=$unit" "$(pack "$dir")"
+done
 dir=$(stage amd64); sed -i 's/^\[Service\]$/[Service]\nAmbientCapabilities=CAP_NET_ADMIN/' "$dir/mimic-sidecar.service"
 expect vm_15_sidecar_ambient_capabilities_fails "mimic-sidecar.service: AmbientCapabilities" "$(pack "$dir")"
 dir=$(stage amd64); sed -i 's/^PrivateTmp=yes$/&\nCapabilityBoundingSet=CAP_SYS_ADMIN/' "$dir/mimic-sidecar.service"
@@ -137,13 +140,13 @@ for setting in EnvironmentFile=/etc/mimic/mimic.env NoNewPrivileges=yes ProtectS
   ProtectKernelLogs=yes RestrictNamespaces=yes RestrictSUIDSGID=yes LockPersonality=yes \
   SystemCallArchitectures=native "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK" \
   Conflicts=shutdown.target PartOf=nftables.service ReloadPropagatedFrom=nftables.service \
-  ExecReload=/usr/local/bin/mimic-init; do
+  Requires=mimic-sidecar.socket ExecReload=/usr/local/bin/mimic-init; do
   dir=$(stage amd64); sed -i "/^${setting//\//\\/}\$/d" "$dir/mimic-redirect.service"
   expect "vm_15_redirect_without_${setting%%=*}_fails" "mimic-redirect.service: want ${setting%%=*}=" "$(pack "$dir")"
 done
 dir=$(stage amd64); sed -i 's/MIMIC_REDIRECT_TARGET=host/MIMIC_REDIRECT_TARGET=pod/' "$dir/mimic-redirect.service"
 expect vm_15_redirect_target_pod_fails "mimic-redirect.service: want Environment=" "$(pack "$dir")"
-for target in nftables.service local-fs.target; do
+for target in nftables.service local-fs.target mimic-sidecar.socket; do
   dir=$(stage amd64); sed -i "/^After=/s/$target//" "$dir/mimic-redirect.service"
   expect "vm_15_redirect_not_after_${target%.*}_fails" "mimic-redirect.service: want After=$target" "$(pack "$dir")"
 done
@@ -180,6 +183,27 @@ dir=$(stage amd64); sed -i 's|^ExecStart=.*|&\nExecReload=+/usr/local/bin/mimic-
 expect vm_15_sidecar_exec_reload_fails "mimic-sidecar.service: ExecReload" "$(pack "$dir")"
 dir=$(stage amd64); sed -i 's/^Wants=mimic-sidecar.service$/&\nBindsTo=mimic-sidecar.service/' "$dir/mimic-app.conf"
 expect vm_15_app_binds_to_sidecar_fails "mimic-app.conf: BindsTo" "$(pack "$dir")"
+
+# mimic-sidecar.socket: the four proxy addresses only, early in the boot, and no start of the sidecar.
+for address in 127.0.0.1:15001 '[::1]:15001' 0.0.0.0:15006 '[::]:15006'; do
+  dir=$(stage amd64); grep -vxF "ListenStream=$address" deploy/vm/mimic-sidecar.socket > "$dir/mimic-sidecar.socket"
+  expect "vm_15_socket_without_${address}_fails" "mimic-sidecar.socket: want ListenStream=" "$(pack "$dir")"
+done
+dir=$(stage amd64); sed -i 's/^FreeBind=yes$/&\nListenDatagram=0.0.0.0:15006/' "$dir/mimic-sidecar.socket"
+expect vm_15_socket_other_listener_fails "mimic-sidecar.socket: want ListenStream=" "$(pack "$dir")"
+for setting in Conflicts=shutdown.target "Before=sysinit.target shutdown.target" \
+  BindIPv6Only=ipv6-only FreeBind=yes Backlog=1024; do
+  dir=$(stage amd64); sed -i "/^$setting\$/d" "$dir/mimic-sidecar.socket"
+  expect "vm_15_socket_without_${setting%%=*}_fails" "mimic-sidecar.socket: want ${setting%%=*}=" "$(pack "$dir")"
+done
+dir=$(stage amd64); sed -i '/^DefaultDependencies=no$/d' "$dir/mimic-sidecar.socket"
+expect vm_15_socket_default_dependencies_fails "ordering cycle" "$(pack "$dir")"
+dir=$(stage amd64); sed -i 's/^Service=.*/Service=mimic-sidecar.service/' "$dir/mimic-sidecar.socket"
+expect vm_15_socket_activates_the_sidecar_fails "mimic-sidecar.socket: want Service=mimic-ports.service" "$(pack "$dir")"
+for setting in RemainAfterExit=yes BindsTo=mimic-sidecar.socket; do
+  dir=$(stage amd64); sed -i "/^$setting\$/d" "$dir/mimic-ports.service"
+  expect "vm_15_ports_without_${setting%%=*}_fails" "mimic-ports.service: want ${setting%%=*}=" "$(pack "$dir")"
+done
 
 # mimic-app.conf: the app needs the rules (Requires= and After= on the redirect unit), not the sidecar
 # (Wants= and After=), and it has the bundle variables.

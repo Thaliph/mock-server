@@ -321,8 +321,8 @@ Limits:
 - Root on the VM owns the workload. Each local process can read the redacted data on loopback.
 - The node port of the VM listener (`NodePort`, and also `LoadBalancer`) relies on the NetworkPolicy. The network
   plugin must apply it.
-- When the sidecar does not run, a local user can bind its ports 15001 and 15006, and get the traffic of the app,
-  not redacted.
+- systemd holds the ports 15001 and 15006, so another local user cannot get the traffic of the app. But a local user
+  can take the admin port 15100 while the sidecar does not run. The sidecar then does not start.
 - A firewall rule of the VM for an inbound port of the app does not match the connection of the client after the
   capture starts
   ([Virtual machines](VM#5-install-on-the-vm)).
