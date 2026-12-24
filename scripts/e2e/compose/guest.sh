@@ -32,7 +32,7 @@ podman_env="source <(grep -E '^(systemctl --user enable --now podman.socket|expo
 
 if [[ $mode == suite ]]; then
   echo "SELinux: $(getenforce)"
-  dev "$podman_env; E2E_RUNTIME=podman SKIP_BUILD=1 scripts/e2e-compose.sh"
+  dev "$podman_env; IDLE=20 E2E_RUNTIME=podman SKIP_BUILD=1 scripts/e2e-compose.sh"
   exit
 fi
 

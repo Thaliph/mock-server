@@ -598,6 +598,11 @@ sql 'create table kept (id int); insert into kept values (7)' >/dev/null
 cp "$OLDPWD/examples/docker-compose/mimic/workloads.json" "$WORK/examples/docker-compose/mimic/workloads.json"
 page 'examples/docker-compose/mimic" .'
 page "s/front/api/g"
+# The step that the page asks to do by hand: the ports of api, where the two numbers are different.
+ports=$(sed -n '/^  api:/,/^  db:/s/^ *ports: //p' compose.yaml)
+sed -i "/^  api-mimic-pod:/,/networks:/s/ports: .*/ports: $ports/" compose.mimic.yaml
+[[ $(docker compose -f compose.yaml -f compose.mimic.yaml config --format json | jq -c '.services["api-mimic-pod"].ports[0] | [.published, .target]') == '["8001",80]' ]] \
+  || fail "dcp_21: the ports of the holder"
 page ">> .env"
 page 'docker compose up -d --wait'
 wait_for 60 api || fail "dcp_21: the API does not answer with mimic"
