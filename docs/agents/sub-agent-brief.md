@@ -9,10 +9,11 @@ of the task.
 The machine can be a desktop in use.
 
 - Never start a container with `--privileged`, `--pid=host`, `--network=host`, `--device`, or a mount of `/`, `/dev`, `/run`,
-  `/sys`, `/proc` or the Docker socket. The kind clusters of the scripts of this repository are the only exception.
+  `/sys`, `/proc` or the Docker socket. The only exceptions are the kind clusters of the scripts
+  of this repository, and `scripts/vm-run.sh` (below).
 - Never boot systemd or another init in Docker. Use rootless Podman (`podman run --systemd=always`) with single capabilities, or a VM.
 - **For a test that needs root, systemd, a firewall or a reboot, use a VM:** `scripts/vm-run.sh`. It runs QEMU in a rootless
-  Podman container with only `--device /dev/kvm`, user-mode network and no display. The maintainer approved this one exception.
+  Podman container with only `--device /dev/kvm`, user-mode network and no display. The maintainer approved it.
   One VM at a time, at most 4 CPUs and 6 GB.
 - Never use `sudo`. Never use `systemctl`, `loginctl`, `chvt`, `sysctl`, `modprobe`, `nft` or `iptables` on the host.
 - Never shut down, restart or suspend the host. Never stop a process or a container that you did not start.

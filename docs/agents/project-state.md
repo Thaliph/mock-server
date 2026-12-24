@@ -65,7 +65,8 @@ Do not ask these questions again. A newer decision on an issue wins.
 **Releases**
 - A release needs the go of the maintainer, each time. The go of 2026-12-23 was for `v1.0.0-beta.1.rc.1` only.
 - The maintainer pushes the tag. The guard hook refuses it to an agent: do not go around it.
-- No open P0 at a release. The other improvements come in bundles.
+- No open P0 at the final beta. The open ones (#874, #844, #470) do not block a release candidate. The other improvements come in
+  bundles.
 
 **Way of working** (since 2026-12-24)
 - Short sessions, one for each task, that read the documentation. Not one long session.
