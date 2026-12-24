@@ -193,7 +193,8 @@ service account. mimic uses the name for the identity, so two rules are stricter
 
 - The generic labels `app` and `app.kubernetes.io/name` do not count. Istio uses them only to describe
   the traffic (its "canonical service").
-- A wrong value of the label never gives another name. The webhook skips the pod with `invalid-application`.
+- A wrong value of the label never gives another name. The webhook injects the pod without an identity, so a wrong label
+  never turns off a mock.
 
 **The policy.** The policy `<release>-mesh-marks` makes the marks immutable. A removal of a mark would cause plain traffic, so it is an
 attack. At the creation, the policy compares the application mark with the label, or with the owner reference and the hash label. CEL
@@ -205,7 +206,8 @@ refusal would block these controllers. The identity does not follow, because the
 
 **What a user of the namespace can fake.** A creator of pods can set the label or a false owner reference. This user gets each
 identity of the namespace, and no other. The previous design had the same limit: this user could select each service account. The
-namespace is the trust domain. An app that is compromised cannot change its own identity, unless its service account can create pods.
+namespace is the trust domain. An app that is compromised cannot get another identity, unless its service account has one of
+the rights of §11.1 of the spec (create or change pods or pod templates, tokens, exec).
 
 **Rejected: a check of the real objects.** The controller could watch the ReplicaSets, the Deployments and the Rollouts, and compare
 the UID of the owner. It would refuse an owner that does not exist. It would not stop a creator of pods, who can copy the UID of a
@@ -395,11 +397,11 @@ owner references of pods; the EndpointSlices. **Secrets:** the key of the author
 |---|---|---|---|
 | On the network | Reads and changes the traffic between pods | TLS 1.3, a certificate on both sides (MTL-20, MTL-34) | Plain traffic to and from pods without a sidecar |
 | On the network, blocks the encryption or the controller | — | A marked pod never gets plain traffic (MTL-23, MTL-25, MTL-26) | Calls fail. In `permissive`, a caller with no view yet sends plain traffic |
-| In a pod, claims to be another application | Calls any pod | The checked token gives the pod, and the immutable mark gives the application (MTL-03, MTL-04, MTL-36, MTL-57) | An app with UID 1337 or `NET_ADMIN` bypasses its sidecar. An app that can create pods or tokens gets each identity of its namespace |
+| In a pod, claims to be another application | Calls any pod | The checked token gives the pod, and the immutable mark gives the application (MTL-03, MTL-04, MTL-36, MTL-57) | An app with UID 1337 or `NET_ADMIN` bypasses its sidecar. An app that can create or change pods or pod templates, or create tokens, gets each identity of its namespace |
 | In a compromised sidecar | — | The leaf cannot sign, and is short (MTL-02, MTL-10) | It acts as its application until the pod is deleted, then at most 24 h |
 | In a consented namespace, writes an EndpointSlice with an address of another namespace | — | The own namespace wins, and other entries apply to their own Services and ports (MTL-30, MTL-37) | It can make direct calls to other addresses fail |
 | In the namespace, can create pods | Takes the traffic of a Service | The marks must match the pod (MTL-36, MTL-37) | It can set the label or the owner reference, so it gets each identity of the namespace. Before, it could select each service account |
-| In the namespace, can create Deployments only | The same | The same | It can set the label in the pod template, with the same result |
+| In the namespace, can create or change Deployments only | The same | The same | It can set the label in the pod template, with the same result |
 | In the namespace, changes the marks, also through a status or a binding | — | The policy refuses it (MTL-36) | An administrator can remove the policy |
 | Takes the address of a stopped pod | Gets its calls | The application must match (MTL-20, MTL-29) | Another pod of the same application is accepted |
 | Reads the Secret of the authority, or controls the controller | — | A separate Secret, and no write on pods (MTL-49) | It can make each identity of the mesh |
@@ -432,14 +434,14 @@ Each step is one pull request with one behaviour, below about 500 changed lines 
 |---|---|---|
 | 1 | SPIFFE IDs and the renewal time in `mimic-core`. The crate `mimic-mesh-tls` with its verifier and its fuzz target | MTL-01, MTL-08, MTL-20, MTL-21 (certificate) |
 | 2 | The authority, its Secret and its record; the chart objects and their RBAC; the refused values of the mode | MTL-05, MTL-06, MTL-46 (authority), MTL-49 (Secret, values) |
-| 3 | The application: its name, the application mark in the patch, the reason `invalid-application`, and the policy `<release>-mesh-marks`, which refuses each receiver mark | MTL-36 (application), MTL-56, and INJ-02, INJ-03 |
+| 3 | The application: its name, the application mark in the patch, the annotation `mesh-skipped` for a wrong name, and the policy `<release>-mesh-marks`, which refuses each receiver mark | MTL-36 (application), MTL-56, and INJ-02, INJ-03 |
 | 4 | The pod watch and its cache, with its RBAC rule | MTL-49 (pods), MTL-58, and INJ-12, MSH-29 |
 | 5 | `POST /v1/mesh/certificate`: the UID of the token, the search of the pod, the rule of the gateway pods, the limits and refusals | MTL-02, MTL-03, MTL-04, MTL-13, MTL-57 |
 | 6 | The certificate client of the sidecar, and the path `/readyz/mesh` | MTL-07, MTL-09, MTL-10, MTL-11, MTL-46 (certificates), MTL-52 (sidecar), MTL-59 |
 | 7 | The receiver: recognition, handshake, checks, the decrypted stream. After the handshake, it refuses a connection without the ALPN `mimic-mesh/1`: `rustls` accepts a caller that offers none | MTL-15, MTL-16, MTL-17, MTL-21 (first bytes) |
 | 8 | The receiver: the 100 ms, the late ClientHello, the limits of handshakes | MTL-18, MTL-22 |
 | 9 | The receiver: the order of `strict`, and the open ports | MTL-16 (`strict`), MTL-19 |
-| 10 | The receiver mark and the readiness probe in the patch, and the rule of the policy for this mark | MTL-35, MTL-36 (receiver), and INJ-03 |
+| 10 | The receiver mark and the readiness probe in the patch, and the rule of the policy for this mark. One release delivers the steps 3 to 10 together. Otherwise, a return to a release with the step 3 only refuses new pods while a controller of this version runs | MTL-35, MTL-36 (receiver), and INJ-03 |
 | 11 | The join and view format 2 in the controller | MTL-37, MTL-38, MTL-39, and MSH-10, MSH-12, MSH-16, MSH-19, GW-45, GW-49 |
 | 12 | The sidecar reads format 2: negotiation, saved view, the mode in force | MTL-11 (view), MTL-40, MTL-41, MTL-42, and MSH-33 |
 | 13 | The common dial, with mesh connections for HTTP requests, pools and mirrors, and the own pod. After the handshake, it refuses a connection without the ALPN `mimic-mesh/1`: `rustls` accepts a receiver that selects none | MTL-23, MTL-29, MTL-31 |
