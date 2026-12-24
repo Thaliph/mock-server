@@ -26,8 +26,8 @@ fn text(name: &str) -> String {
     String::from_utf8(seed(name)).unwrap()
 }
 
-/// Makes the four seeds again, with new keys that nobody keeps. Necessary when the form of a leaf or
-/// of an identity changes:
+/// Makes the four seeds again, with new keys that nobody keeps. Necessary when the form of a leaf
+/// or of an identity changes:
 /// `cargo test -p mimic-mesh-tls --test mtls write_the_seeds -- --ignored`.
 #[test]
 #[ignore = "writes the seeds of the fuzz target"]

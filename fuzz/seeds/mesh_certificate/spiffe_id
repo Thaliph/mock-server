@@ -1,1 +1,1 @@
-spiffe://cluster.local/ns/shop/sa/cart
+spiffe://cluster.local/ns/shop/app/cart

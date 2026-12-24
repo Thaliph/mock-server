@@ -1,6 +1,5 @@
-//! The identity of a pod in the mesh (spec §7.13 "Identity and certificates"): its Kubernetes
-//! service application, written as a SPIFFE ID
-//! `spiffe://<trust domain>/ns/<namespace>/sa/<service application>`.
+//! The identity of a pod in the mesh (spec §7.13 "Identity and certificates"): its application,
+//! written as a SPIFFE ID `spiffe://<trust domain>/ns/<namespace>/app/<application>`.
 //!
 //! Each part is checked and bounded, and an ID has one form only: a name that the parser accepts
 //! is written back with the same bytes.
@@ -28,10 +27,11 @@ impl fmt::Display for TrustDomain {
     }
 }
 
-/// The application of each load generator.
+/// The reserved name: the application of each load generator. Its `_` is not permitted in a
+/// DNS-1123 name, so no workload can have it.
 pub const LOAD_GENERATOR: &str = "mimic_load";
 
-/// An application of the mesh, `<namespace>/<service application>`.
+/// An application of the mesh, `<namespace>/<application>`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Application {
     namespace: String,
@@ -39,8 +39,8 @@ pub struct Application {
 }
 
 impl Application {
-    /// The application, if Kubernetes permits the two names: a DNS-1123 label and a DNS-1123
-    /// subdomain.
+    /// The application of a workload, if the two names are a DNS-1123 label and a DNS-1123
+    /// subdomain. Thus [`LOAD_GENERATOR`] is refused.
     pub fn new(namespace: &str, name: &str) -> Option<Application> {
         (label(namespace) && subdomain(name)).then(|| Application {
             namespace: namespace.to_string(),
@@ -48,9 +48,12 @@ impl Application {
         })
     }
 
-    /// The application of the load generators of `namespace`.
-    pub fn load_generator(_namespace: &str) -> Option<Application> {
-        None
+    /// The application of the load generators of `namespace`, if this is a DNS-1123 label.
+    pub fn load_generator(namespace: &str) -> Option<Application> {
+        label(namespace).then(|| Application {
+            namespace: namespace.to_string(),
+            name: LOAD_GENERATOR.to_string(),
+        })
     }
 
     pub fn namespace(&self) -> &str {
@@ -78,11 +81,11 @@ pub struct Identity {
 impl Identity {
     /// The identity that the SPIFFE ID `id` names. `None` for each other text.
     ///
-    /// The bounds of the parts make an ID of at most 586 bytes, below the 2048 bytes of SPIFFE.
+    /// The bounds of the parts make an ID of at most 587 bytes, below the 2048 bytes of SPIFFE.
     pub fn parse(id: &str) -> Option<Identity> {
         let mut parts = id.strip_prefix("spiffe://")?.split('/');
         let trust_domain = TrustDomain::new(parts.next()?)?;
-        let (Some("ns"), Some(namespace), Some("sa"), Some(name), None) = (
+        let (Some("ns"), Some(namespace), Some("app"), Some(name), None) = (
             parts.next(),
             parts.next(),
             parts.next(),
@@ -91,9 +94,13 @@ impl Identity {
         ) else {
             return None;
         };
+        let application = match name {
+            LOAD_GENERATOR => Application::load_generator(namespace),
+            _ => Application::new(namespace, name),
+        }?;
         Some(Identity {
             trust_domain,
-            application: Application::new(namespace, name)?,
+            application,
         })
     }
 }
@@ -101,6 +108,10 @@ impl Identity {
 impl fmt::Display for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Application { namespace, name } = &self.application;
-        write!(f, "spiffe://{}/ns/{namespace}/sa/{name}", self.trust_domain)
+        write!(
+            f,
+            "spiffe://{}/ns/{namespace}/app/{name}",
+            self.trust_domain
+        )
     }
 }

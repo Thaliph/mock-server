@@ -81,8 +81,8 @@ impl Credentials {
         self.validity
     }
 
-    /// The configuration of the inbound side: it accepts each application of the mesh, and refuses a
-    /// caller with no certificate. `clock` gives the time of the check.
+    /// The configuration of the inbound side: it accepts each application of the mesh, and
+    /// refuses a caller with no certificate. `clock` gives the time of the check.
     ///
     /// `rustls` accepts a caller that offers no ALPN protocol. The owner of the connection must
     /// refuse it after the handshake, when `alpn_protocol()` is not [`ALPN`].
@@ -101,7 +101,8 @@ impl Credentials {
     }
 
     /// The configuration of the outbound side: the receiver must have one of the `expected`
-    /// applications. `clock` gives the time of the check. The name that a connection needs is not used.
+    /// applications. `clock` gives the time of the check. The name that a connection needs is not
+    /// used.
     ///
     /// `rustls` accepts a receiver that selects no ALPN protocol. The owner of the connection must
     /// refuse it after the handshake, when `alpn_protocol()` is not [`ALPN`].

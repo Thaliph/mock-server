@@ -85,8 +85,8 @@ impl Trust {
         self.application(leaf)
     }
 
-    /// The application of a receiver, from its certificate `leaf` (DER), at `now` (Unix seconds). It
-    /// must be one of `expected`.
+    /// The application of a receiver, from its certificate `leaf` (DER), at `now` (Unix seconds).
+    /// It must be one of `expected`.
     pub fn check_receiver(
         &self,
         leaf: &[u8],
@@ -112,8 +112,8 @@ impl Trust {
         Ok(application)
     }
 
-    /// The application in `leaf`. A root signed it, it is valid now, and `webpki` found the usage of
-    /// its side in its extended key usage, if it has this extension.
+    /// The application in `leaf`. A root signed it, it is valid now, and `webpki` found the usage
+    /// of its side in its extended key usage, if it has this extension.
     fn application(&self, leaf: &[u8]) -> Result<Application, Reason> {
         let (_, cert) = X509Certificate::from_der(leaf).map_err(|_| Reason::Untrusted)?;
         // `webpki` accepts each usage for a certificate without the extension.

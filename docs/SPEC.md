@@ -6143,10 +6143,9 @@ This section is the contract of the identity, the certificates and the encryptio
 `docs/design/mesh-security.md`. The criteria are §12.53 to §12.57 (`MTL`, `STS`, `ROL`).
 
 **Status.** Each step of the design delivers a part of this section. Step 1 is delivered: the shared code that makes and
-checks the identities and the certificates (MTL-01, MTL-08, MTL-20, and the part of MTL-21 for the certificate). The
-code of step 1 changes from the service account to the application in the same pull request. No process uses this code
-yet. Until a step is delivered, the older text of this file gives the behaviour. The text "from §7.13" in another
-section marks a rule that this section changes.
+checks the identities and the certificates (MTL-01, MTL-08, MTL-20, and the part of MTL-21 for the certificate). No
+process uses this code yet. Until a step is delivered, the older text of this file gives the behaviour. The text "from
+§7.13" in another section marks a rule that this section changes.
 
 **Out of scope.** These subjects are not in this section:
 
