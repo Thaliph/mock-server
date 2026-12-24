@@ -12,6 +12,11 @@ All notable changes to mimic are documented in this file. The format follows
 - **Docker Compose (#891).** The controller writes a WARN when the workload name of a sidecar is in no item of the
   workloads file, with the names that the items name. Before, only the INFO line of the request said `forbidden`.
 
+### Security
+
+- **Valkey image (#808).** The chart and the Docker Compose example use a new build of the Valkey image, with the fixes of
+  busybox (CVE-2026-38754 and CVE-2026-124747) for amd64 and arm64. The two exceptions of the image scan are removed.
+
 ## [1.0.0-beta.1.rc.1] - 2026-12-24
 
 **What this release is.** The first release candidate of the mimic 1.0.0 beta, for first users. mimic records the
