@@ -1,5 +1,5 @@
 # HTTPS fake provider of the MCK-19 e2e check (scripts/e2e.sh, mock mode). Stdlib only, from the ConfigMap
-# provider-code into the pinned python image. 200 with the body "ok" for any GET, over the certificate in /certs.
+# provider-code into the pinned python image. 200 with a JSON body for any GET, over the certificate in /certs.
 # One JSON access line per request: method, path, status, peer. Never headers or bodies, so the logs of a
 # test can be checked for canaries.
 import http.server
@@ -18,11 +18,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         super().setup()
 
     def do_GET(self):
-        body = b"ok\n"
+        body = json.dumps({"base": "EUR", "rate": 1.25}).encode()
         print(json.dumps({"app": "provider", "method": self.command, "path": self.path, "status": 200,
                           "peer": self.client_address[0]}), flush=True)
         self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)

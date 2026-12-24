@@ -16,8 +16,9 @@ users:
 YAML
 genisoimage -quiet -volid cidata -joliet -rock -output /vm/seed.iso /vm/seed/user-data /vm/seed/meta-data
 qemu-img create -q -f qcow2 -F qcow2 -b /base.qcow2 /vm/disk.qcow2 "$VM_DISK"
+# cache=unsafe: no flush to the disk of the host. The disk is thrown away, and a reboot of the guest keeps its data.
 # The time limit ends the VM also when scripts/vm-run.sh was killed and could not clean up.
 exec timeout "$VM_TIMEOUT" nice -n 10 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp "$VM_CPUS" -m "$VM_MEM" \
   -display none -monitor none -serial file:/vm/console.log \
-  -drive file=/vm/disk.qcow2,if=virtio,discard=unmap -drive file=/vm/seed.iso,if=virtio,format=raw,readonly=on \
+  -drive file=/vm/disk.qcow2,if=virtio,discard=unmap,cache=unsafe -drive file=/vm/seed.iso,if=virtio,format=raw,readonly=on \
   -netdev user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22 -device virtio-net-pci,netdev=net0 -device virtio-rng-pci

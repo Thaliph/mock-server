@@ -1,0 +1,10 @@
+{
+  "items": [
+    {
+      "apiVersion": "mimic.platform.io/v1alpha1",
+      "kind": "MimicWorkload",
+      "metadata": {"name": "front"},
+      "spec": {"deployment": "front", "mode": "discovery"}
+    }
+  ]
+}

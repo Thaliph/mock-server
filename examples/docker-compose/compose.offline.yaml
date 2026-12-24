@@ -1,0 +1,5 @@
+# For a mocked front whose real services are stopped. The runtime does not resolve the name of a stopped service, so
+# this file gives each name an address that no host has (RFC 5737). In mock, the sidecar answers and never connects to it.
+services:
+  front-mimic-pod:
+    extra_hosts: ["users:192.0.2.1", "provider:192.0.2.1"]

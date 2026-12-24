@@ -38,6 +38,15 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Features
 
+- **Local mode with Docker Compose (#585).** A developer can use mimic on a laptop, with no cluster: discovery, the
+  UI, mock and the import of a mock asset. One override file adds the controller, Valkey, and a sidecar beside each
+  selected service. The services do not change. The example is `examples/docker-compose/`. It runs on Docker Engine
+  and on rootless Podman 6 or later, on Linux. The parts are: `mimic-init hold`, which installs the redirection in the
+  network namespace of one service and stops when it cannot; the controller with `MIMIC_PLATFORM=local`, which reads its
+  workloads from a file, follows its changes, and needs no Kubernetes API; `MIMIC_UI_PEERS`; `MIMIC_CONTROLLER_CA_FILE`
+  for the sidecar; and the health check `--ready` of the controller and the sidecar. Docker Desktop and `--scale` are not supported. See the wiki page
+  "Docker Compose".
+
 - **Workloads on virtual machines (#586).** A workload outside Kubernetes can use mimic for discovery and mock.
   The VM runs `mimic-init` (`nft` rules, `MIMIC_REDIRECT_TARGET=host`) and `mimic-sidecar` in the role
   `external` as systemd services. The controller gets a second HTTPS listener for the VMs, off by default
