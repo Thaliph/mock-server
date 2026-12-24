@@ -39,6 +39,8 @@ enum Reply {
     /// `304`.
     NotModified(Header, Header),
     Status(u16),
+    /// A refusal that carries the headers.
+    Refused(u16, Header, Header),
     Reset,
     /// No answer for an hour.
     Silent,
@@ -118,6 +120,7 @@ async fn fake_api(script: Vec<Reply>, fallback: Reply) -> FakeApi {
                             Reply::Invalid(m, f) => (200, "{not a set", m, f),
                             Reply::NotModified(m, f) => (304, "", m, f),
                             Reply::Status(s) => (s, "", None, None),
+                            Reply::Refused(s, m, f) => (s, "", m, f),
                         };
                         let mut response = Response::builder().status(status);
                         if status == 200 || status == 304 {
@@ -613,4 +616,36 @@ async fn non_05_pulled_switches_between_none_discovery_and_mock_are_applied_and_
         .rfind(|v| v["message"] == "mode changed")
         .unwrap();
     assert_eq!(last["previous"], "mock");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mck_21_a_503_with_a_mode_switches_a_sidecar_that_never_got_a_200() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = fake_api(
+        vec![
+            Reply::Refused(503, Some("mock"), Some("0.5")),
+            Reply::Status(503),
+            Reply::Refused(403, Some("discovery"), None),
+        ],
+        Reply::Status(503),
+    )
+    .await;
+    let (mut process, admin) = sidecar(&api, dir.path(), "1s", &[]);
+    wait_for("mock", || mode_gauge(admin).as_deref() == Some("1"));
+    assert_eq!(egress(admin)["latency_factor"], 0.5);
+    assert_eq!(
+        std::fs::read_to_string(state_file(dir.path())).unwrap(),
+        r#"{"latency_factor":0.5,"mode":"mock"}"#
+    );
+    // The fourth pull starts after the answers of the script are applied.
+    wait_for("the end of the script", || api.count() >= 4);
+    assert_eq!(egress(admin)["mode"], "mock");
+    assert_eq!(
+        changes(&mut process),
+        [row("discovery", "1", "env"), row("mock", "0.5", "pull")]
+    );
+    assert_eq!(count(&mut process, "mode unknown"), 0);
+    // Still one streak of failed pulls.
+    assert_eq!(count(&mut process, "egress pull failed"), 1);
+    assert_eq!(count(&mut process, "egress pull recovered"), 0);
 }

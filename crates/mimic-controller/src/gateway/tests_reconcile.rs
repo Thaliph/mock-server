@@ -296,7 +296,7 @@ fn ready(rig: &Rig, name: &str, available: u32) {
     rig.api.edit("Deployment", "shop", name, |d| {
         let generation = d["metadata"]["generation"].clone();
         d["status"] = json!({"observedGeneration": generation, "replicas": 2,
-                             "availableReplicas": available});
+                             "updatedReplicas": 2, "availableReplicas": available});
     });
 }
 
@@ -501,6 +501,50 @@ async fn gw_10_a_port_change_applies_the_deployment_and_service() {
         .unwrap()["value"]
         .clone();
     assert_eq!(ports_val, "8080");
+}
+
+/// The Deployment `web-mimic` of `shop` in a rollout: `updated` of its `replicas` are new, and
+/// two are available.
+fn rolling(rig: &Rig, replicas: u32, updated: u32) {
+    rig.api.edit("Deployment", "shop", "web-mimic", |d| {
+        let generation = d["metadata"]["generation"].clone();
+        d["status"] = json!({"observedGeneration": generation, "replicas": replicas,
+                             "updatedReplicas": updated, "availableReplicas": 2});
+    });
+}
+
+#[tokio::test]
+async fn gw_127_a_new_port_is_programmed_only_after_the_rollout() {
+    let rig = fixture(1);
+    converged(&rig).await;
+    rig.api.edit("Gateway", "shop", "web", |g| {
+        g["spec"]["listeners"] = http(8080);
+    });
+    let pending = |rig: &Rig, step: &str| {
+        let programmed = programmed_of(rig, "shop/web");
+        assert_eq!(programmed["status"], "False", "{step}");
+        assert_eq!(programmed["reason"], "Pending", "{step}");
+        assert_eq!(programmed["message"], "rollout in progress", "{step}");
+    };
+    // This pass applies the Deployment. The watched one is still the old one, all available.
+    rig.round(0).await;
+    pending(&rig, "applied");
+    // One old pod is still behind the Service.
+    rolling(&rig, 3, 2);
+    rig.round(0).await;
+    pending(&rig, "rolling");
+    rolling(&rig, 2, 2);
+    rig.round(0).await;
+    assert_eq!(programmed_of(&rig, "shop/web")["status"], "True");
+}
+
+#[tokio::test]
+async fn gw_127_a_rollout_without_a_change_of_the_gateway_keeps_programmed() {
+    let rig = fixture(1);
+    converged(&rig).await;
+    rolling(&rig, 3, 1);
+    rig.round(0).await;
+    assert_eq!(whats(&rig), Vec::<String>::new());
 }
 
 #[tokio::test]

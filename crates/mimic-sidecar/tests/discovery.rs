@@ -335,7 +335,7 @@ fn dsc_14_binary_answers_from_127_0_0_1_and_ipv6_loopback_and_refuses_the_pod_ad
 
 #[test]
 fn dsc_19_invalid_discovery_values_exit_2_before_listening() {
-    let names_65 = (0..65)
+    let names_1025 = (0..1025)
         .map(|i| format!("n{i}"))
         .collect::<Vec<_>>()
         .join(",");
@@ -354,7 +354,7 @@ fn dsc_19_invalid_discovery_values_exit_2_before_listening() {
         ("MIMIC_DISCOVERY_CAPTURE_BUDGET", "8 Mi".into()),
         ("MIMIC_DISCOVERY_QUEUE", "0".into()),
         ("MIMIC_DISCOVERY_QUEUE", "65537".into()),
-        ("MIMIC_DISCOVERY_REDACT_NAMES", names_65),
+        ("MIMIC_DISCOVERY_REDACT_NAMES", names_1025),
         ("MIMIC_DISCOVERY_REDACT_NAMES", "ok,Bad Name".into()),
         ("MIMIC_DISCOVERY_REDACT_NAMES", "ok,,again".into()),
         ("MIMIC_DISCOVERY_REDACT_NAMES", long_name),
@@ -385,6 +385,26 @@ fn dsc_19_valid_discovery_values_are_accepted() {
     );
     let addr = sidecar.admin_addr();
     wait_status(addr, "/readyz", 200, TIMEOUT);
+}
+
+#[test]
+fn dsc_24_the_union_of_several_workloads_starts_the_sidecar() {
+    let few: Vec<String> = (0..65).map(|i| format!("n{i}")).collect();
+    let most: Vec<String> = (0..1024).map(|i| format!("{i:064}")).collect();
+    for names in [few, most] {
+        let value = names.join(",");
+        let mut sidecar = Process::spawn(
+            BIN,
+            &[
+                ("MIMIC_ADMIN_ADDR", "127.0.0.1:0"),
+                ("MIMIC_INBOUND_ADDRS", "127.0.0.1:0"),
+                ("MIMIC_OUTBOUND_ADDRS", "127.0.0.1:0"),
+                ("MIMIC_DISCOVERY_REDACT_NAMES", &value),
+            ],
+        );
+        let addr = sidecar.admin_addr();
+        wait_status(addr, "/readyz", 200, TIMEOUT);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

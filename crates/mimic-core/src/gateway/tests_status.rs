@@ -28,6 +28,8 @@ fn deployment(generation: i64, observed_generation: i64, available: u32) -> Depl
         generation,
         observed_generation,
         available_replicas: available,
+        replicas: 2,
+        updated_replicas: 2,
         replica_failure: false,
     }
 }
@@ -60,6 +62,7 @@ fn ready() -> Observed {
         deployment: Some(deployment(1, 1, 1)),
         service: Some(service("ClusterIP", &["10.96.0.10"], vec![])),
         unmanaged: None,
+        awaits_rollout: false,
     }
 }
 
@@ -203,6 +206,15 @@ fn gw_08_programmed_cases() {
             cond(false, "AddressNotAssigned", "no address assigned"),
         ),
         (
+            "a new port waits for the rollout",
+            &ok,
+            Observed {
+                awaits_rollout: true,
+                ..ready()
+            },
+            cond(false, "Pending", "rollout in progress"),
+        ),
+        (
             "programmed",
             &ok,
             ready(),
@@ -211,6 +223,44 @@ fn gw_08_programmed_cases() {
     ];
     for (case, acceptance, observed, want) in cases {
         assert_eq!(programmed(acceptance, &observed), want, "case {case}");
+    }
+}
+
+#[test]
+fn gw_127_only_a_generation_that_is_not_programmed_waits_for_the_rollout() {
+    let rolling = DeploymentState {
+        replicas: 3,
+        updated_replicas: 1,
+        ..deployment(2, 2, 2)
+    };
+    let done = deployment(2, 2, 2);
+    let held = |status: &str, generation: i64| ObservedStatus {
+        conditions: vec![json!({"type": "Programmed", "status": status,
+                                "observedGeneration": generation})],
+        listeners: vec![],
+        addresses: vec![],
+    };
+    // The Gateway is at generation 2. Columns: the held status, the Deployment, whether the
+    // watched Deployment is older than the applied one, and whether the Gateway waits.
+    let cases = [
+        ("new port, rolling", held("True", 1), &rolling, false, true),
+        ("new port, not seen yet", held("True", 1), &done, true, true),
+        ("new port, done", held("True", 1), &done, false, false),
+        ("still pending", held("False", 2), &rolling, false, true),
+        ("new image", held("True", 2), &rolling, false, false),
+        ("new image, not seen yet", held("True", 2), &done, true, false),
+    ];
+    for (case, observed, deployment, stale, want) in cases {
+        let g = Gateway {
+            generation: 2,
+            observed,
+            ..gw()
+        };
+        assert_eq!(
+            status::awaits_rollout(&g, Some(deployment), stale),
+            want,
+            "case {case}"
+        );
     }
 }
 

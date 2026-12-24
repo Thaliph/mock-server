@@ -1157,6 +1157,36 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn dsc_24_a_pod_gets_the_union_of_more_than_64_names() {
+        let names: Vec<String> = (0..64).map(|i| format!("name-{i:02}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (router, _, _) = setup_tls_redact(
+            &[
+                ("shop", "w1", "shop", &[], &names),
+                ("shop", "w2", "shop", &[], &["other"]),
+            ],
+            true,
+        );
+        let out = admit(&router, "/inject/namespace", review("u", "shop", &pod())).await;
+        assert_eq!(
+            sidecar_env(&out)["MIMIC_DISCOVERY_REDACT_NAMES"],
+            format!("{},other", names.join(","))
+        );
+    }
+
+    #[tokio::test]
+    async fn dsc_24_a_pod_gets_at_most_1024_names() {
+        let names: Vec<String> = (0..1025).map(|i| format!("n{i:04}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (router, _, _) = setup_tls_redact(&[("shop", "w1", "shop", &[], &names)], true);
+        let out = admit(&router, "/inject/namespace", review("u", "shop", &pod())).await;
+        assert_eq!(
+            sidecar_env(&out)["MIMIC_DISCOVERY_REDACT_NAMES"],
+            names[..1024].join(",")
+        );
+    }
+
+    #[tokio::test]
     async fn mck_01_sidecar_gets_the_effective_mode_of_its_own_deployment() {
         use crate::workloads::MockSettings;
         let cache = WorkloadCache::synced_with_settings(&[

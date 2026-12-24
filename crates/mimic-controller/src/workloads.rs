@@ -783,6 +783,14 @@ mod tests {
     }
 
     #[test]
+    fn dsc_24_the_names_that_redact_a_push_again_are_never_cut() {
+        let cache = WorkloadCache::new();
+        let names = (0..1025).map(|i| format!("n{i:04}")).collect();
+        cache.apply("shop", "w1", "api", vec![], names);
+        assert_eq!(cache.redact("shop", "api").len(), 1025);
+    }
+
+    #[test]
     fn dsc_20_entry_reads_spec_discovery_redact() {
         let object: DynamicObject = serde_json::from_value(serde_json::json!({
             "apiVersion": "mimic.platform.io/v1alpha1", "kind": "MimicWorkload",

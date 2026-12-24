@@ -201,7 +201,7 @@ async fn mck_08_refusals_carry_no_mode_header() {
 }
 
 #[tokio::test]
-async fn mck_08_429_503_and_507_carry_no_mode_header() {
+async fn mck_08_429_carries_no_mode_header() {
     let limited = setup(Options {
         rate: 1,
         ..Options::default()
@@ -211,14 +211,30 @@ async fn mck_08_429_503_and_507_carry_no_mode_header() {
     let _ = pull(&limited, "pay", None).await;
     let answer = pull(&limited, "pay", None).await;
     assert_eq!((answer.status, modes(&answer)), (429, (None, None)));
+}
 
+#[tokio::test]
+async fn mck_21_503_and_507_carry_the_mode_of_the_deployment() {
     let down = setup(Options {
         valkey: "redis://127.0.0.1:1".to_string(),
         ..Options::default()
     });
-    workload(&down, &down.ns, "pay-workload", true, 100);
+    workload(&down, &down.ns, "pay-workload", true, 50);
     let answer = pull(&down, "pay", None).await;
-    assert_eq!((answer.status, modes(&answer)), (503, (None, None)));
+    assert_eq!(
+        (answer.status, modes(&answer)),
+        (503, (Some("mock"), Some("0.5")))
+    );
+    assert_eq!(answer.header("mimic-mock-tcp"), Some("relay"));
+    assert_eq!(answer.header("mimic-mock-match"), Some("strict"));
+    assert_eq!(answer.header("retry-after"), Some("1"));
+    assert_eq!(answer.header("etag"), None);
+    workload(&down, &down.ns, "pay-workload", false, 100);
+    let answer = pull(&down, "pay", None).await;
+    assert_eq!(
+        (answer.status, modes(&answer)),
+        (503, (Some("discovery"), None))
+    );
 
     let large = setup(Options {
         max_egress: 64 << 10,
@@ -227,7 +243,24 @@ async fn mck_08_429_503_and_507_carry_no_mode_header() {
     workload(&large, &large.ns, "pay-workload", true, 100);
     push_report(&large, "pay", SESSION, 1, &super::egress::fat_report("k")).await;
     let answer = pull(&large, "pay", None).await;
-    assert_eq!((answer.status, modes(&answer)), (507, (None, None)));
+    assert_eq!(
+        (answer.status, modes(&answer)),
+        (507, (Some("mock"), Some("1")))
+    );
+}
+
+/// Before its first list the cache has no workload, so its mode would be `none`: a sidecar in
+/// `mock` that applied it would make real calls.
+#[tokio::test]
+async fn mck_21_a_503_carries_no_mode_before_the_cache_is_synced() {
+    let s = setup(Options {
+        valkey: "redis://127.0.0.1:1".to_string(),
+        synced: false,
+        ..Options::default()
+    });
+    let answer = pull(&s, "pay", None).await;
+    assert_eq!((answer.status, modes(&answer)), (503, (None, None)));
+    assert_eq!(answer.header("mimic-mock-match"), None);
 }
 
 #[tokio::test]
