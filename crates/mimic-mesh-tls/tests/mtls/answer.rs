@@ -3,10 +3,13 @@
 
 use mimic_mesh_tls::{Credentials, MeshKey};
 use rcgen::{
-    CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyUsagePurpose, PKCS_ECDSA_P384_SHA384,
+    CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyUsagePurpose,
+    PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384,
 };
 
-use crate::pki::{Authority, CART, HOUR, NOW, PAY, at, ca, dns, leaf, raw_san, san_value, uri};
+use crate::pki::{
+    Authority, CART, HOUR, NOW, PAY, account, at, ca, dns, leaf, raw_san, san_value, uri,
+};
 
 fn refusal(key: &MeshKey, certificate: &str, roots: &str) -> &'static str {
     match Credentials::accept(key, certificate, roots, NOW) {
@@ -138,7 +141,7 @@ fn mtl_10_a_leaf_of_another_form_is_refused() {
 
 #[test]
 fn mtl_10_a_signature_that_is_not_ecdsa_p256_with_sha_256_is_refused() {
-    let authority = Authority::with_key(&PKCS_ECDSA_P384_SHA384);
+    let authority = Authority::with(&ca(), &PKCS_ECDSA_P384_SHA384);
     assert_eq!(
         changed(&authority, |_| {}),
         "the signature is not ECDSA with SHA-256"
@@ -172,4 +175,65 @@ fn mtl_10_the_answer_has_one_certificate_and_1_to_4_roots() {
         "the certificate does not parse"
     );
     assert_eq!(refusal(&key, &answer, empty), "a root does not parse");
+}
+
+/// An authority whose root has one change.
+fn authority(change: impl FnOnce(&mut CertificateParams)) -> Authority {
+    let mut params = ca();
+    change(&mut params);
+    Authority::with(&params, &PKCS_ECDSA_P256_SHA256)
+}
+
+#[test]
+fn mtl_10_a_root_that_is_not_a_ca_is_refused() {
+    let valid = Authority::new();
+    for is_ca in [IsCa::NoCa, IsCa::ExplicitNoCa] {
+        let other = authority(|p| p.is_ca = is_ca.clone());
+        assert_eq!(changed(&other, |_| {}), "a root is not a CA", "{is_ca:?}");
+        // Also beside the valid root of the leaf, and also after its end.
+        let expired = authority(|p| {
+            p.is_ca = is_ca.clone();
+            p.not_after = at(NOW);
+        });
+        for other in [other, expired] {
+            let key = MeshKey::generate().unwrap();
+            let answer = valid.sign(&leaf(CART), &key);
+            let roots = format!("{}{}", valid.pem, other.pem);
+            assert_eq!(refusal(&key, &answer, &roots), "a root is not a CA");
+        }
+    }
+}
+
+#[test]
+fn mtl_10_an_expired_root_is_skipped_and_refused_only_without_another_one() {
+    let valid = Authority::new();
+    let ends = |secs| authority(|p| p.not_after = at(secs));
+    let (expired, last_second) = (ends(NOW), ends(NOW + 1));
+    assert_eq!(changed(&expired, |_| {}), "each root expired");
+    assert_eq!(changed(&last_second, |_| {}), "accepted");
+
+    // The old root can stay in the answer after a change of the authority, in each order.
+    for roots in [[&expired, &valid], [&valid, &expired]] {
+        let roots = roots.map(|a| a.pem.as_str()).concat();
+        let key = MeshKey::generate().unwrap();
+        let own = Credentials::accept(&key, &valid.sign(&leaf(CART), &key), &roots, NOW).unwrap();
+        assert_eq!(own.identity().account, account(CART));
+        // It is not trusted: a leaf that it signed is refused.
+        let answer = expired.sign(&leaf(CART), &key);
+        assert_eq!(refusal(&key, &answer, &roots), "untrusted");
+    }
+    // A skipped root counts for the limit of 4.
+    let key = MeshKey::generate().unwrap();
+    let roots = expired.pem.repeat(4) + &valid.pem;
+    assert_eq!(
+        refusal(&key, &valid.sign(&leaf(CART), &key), &roots),
+        "the answer does not hold 1 to 4 roots"
+    );
+}
+
+#[test]
+fn mtl_10_a_root_that_is_not_valid_yet_is_accepted() {
+    // The clock of the process is behind the one of the controller.
+    let new = authority(|p| p.not_before = at(NOW + HOUR));
+    assert_eq!(changed(&new, |_| {}), "accepted");
 }

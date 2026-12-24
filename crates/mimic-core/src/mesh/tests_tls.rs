@@ -66,8 +66,8 @@ fn mtl_08_the_retry_delays_double_to_60_s_with_a_factor_of_a_half_to_1() {
     for base in [1, 2, 4, 8, 16, 32, 60, 60, 60] {
         let delay = backoff.failure();
         assert_eq!(retry_delay(delay, 1.0, None), secs(base));
-        assert_eq!(retry_delay(delay, 0.5, None), secs(base) * 3 / 4);
-        assert_eq!(retry_delay(delay, 0.0, None), secs(base) / 2);
+        assert_eq!(retry_delay(delay, 0.75, None), secs(base) * 3 / 4);
+        assert_eq!(retry_delay(delay, 0.5, None), secs(base) / 2);
         assert_eq!(retry_delay(delay, -5.0, None), secs(base) / 2);
         assert_eq!(retry_delay(delay, 5.0, None), secs(base));
     }
@@ -77,7 +77,7 @@ fn mtl_08_the_retry_delays_double_to_60_s_with_a_factor_of_a_half_to_1() {
 
 #[test]
 fn mtl_08_only_a_longer_retry_after_replaces_the_delay() {
-    assert_eq!(retry_delay(secs(4), 0.0, Some(secs(30))), secs(30));
-    assert_eq!(retry_delay(secs(4), 0.0, Some(secs(1))), secs(2));
-    assert_eq!(retry_delay(secs(4), 0.0, Some(Duration::ZERO)), secs(2));
+    assert_eq!(retry_delay(secs(4), 0.5, Some(secs(30))), secs(30));
+    assert_eq!(retry_delay(secs(4), 0.5, Some(secs(1))), secs(2));
+    assert_eq!(retry_delay(secs(4), 0.5, Some(Duration::ZERO)), secs(2));
 }

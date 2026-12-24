@@ -103,15 +103,15 @@ pub struct Authority {
 
 impl Authority {
     pub fn new() -> Authority {
-        Authority::with_key(&PKCS_ECDSA_P256_SHA256)
+        Authority::with(&ca(), &PKCS_ECDSA_P256_SHA256)
     }
 
-    pub fn with_key(algorithm: &'static SignatureAlgorithm) -> Authority {
+    pub fn with(params: &CertificateParams, algorithm: &'static SignatureAlgorithm) -> Authority {
         let key = KeyPair::generate_for(algorithm).unwrap();
-        let cert = ca().self_signed(&key).unwrap();
+        let cert = params.self_signed(&key).unwrap();
         Authority {
             pem: cert.pem(),
-            issuer: Issuer::new(ca(), key),
+            issuer: Issuer::new(params.clone(), key),
         }
     }
 
