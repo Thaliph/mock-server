@@ -116,7 +116,7 @@ When the user explicitly invokes `/swarm`:
    - `@verifier` on security/concurrency/architecture diffs: `gemini-4-neon-medium` or
      `claude-opus-5-6-medium`.
    - `@monitor`: `gemini-4-hydrogen-low`.
-3. Do not spawn multiple frontier-model workers simply to increase parallelism. Keep at most two
+3. Do not spawn multiple frontier-model workers simply to increase parallelism. Keep at most three
    concurrent implementation writers unless files are strictly disjoint and justified.
 4. **Keep Gemini primary; use Claude strictly as a 0% fallback**: Keep Swarm workers on Gemini
    (`gemini-4-neon-*` / `gemini-4-hydrogen-*`) by default. Only switch an individual blocked

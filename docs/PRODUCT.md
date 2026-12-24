@@ -62,48 +62,31 @@ scope.
 | Mock mode and load tests | F10, F11 | §7.8, §8 |
 | Typed placeholders for redacted values | F13 | §6 |
 | gRPC framing, redaction, recording and mock | F14 | §6.2–§6.4 |
-| Mesh: mode `none`, view, load balancing, retries, routes, timeouts, mirrors, outlier detection, breaker, faults, admission contract and signals | M0–M5 (except #455) | §7.9 |
+| Mesh: mode `none`, view, load balancing, retries, routes, timeouts, mirrors, outlier detection, breaker, faults, admission contract and signals | M0–M5 | §7.9 |
+| Gateway, pinned recordings and several environments | #456–#458, #611, #709 | wiki: Gateway, Multi-environment |
+| Virtual machines and Docker Compose | #586, #585 | §7.11, §7.12 |
 
 Last release: `v1.0.0-beta.1.rc.1` (2026-12-24), the first release candidate of the beta (#874).
 
 ## Now
 
-1. **Trust the mock and mesh contract (gap analysis first).** Compare what is built with the
-   maintainer's backlog of 2026-11-28 (#598): the traffic state model, the mock asset lifecycle, the
-   behaviour on a mock miss, the failure modes, the threat model and the data inventory. Each real
-   gap becomes a small issue.
-2. **The SRE journey.** Run the full journey on a demo application:
-   1. install mimic;
-   2. discover the application in production (mode `none`, then `discovery`);
-   3. read its APIs and its external services in the UI;
-   4. export the OpenAPI description;
-   5. mock the external services, and prove that the real dependency is not called.
+1. **The first beta (#874).** Publish and check the release candidate. A failure in real use comes before all other work.
+2. **The two bugs that can make a call real or stop a pod:** #900 and #890.
+3. **The benchmark** against Istio and Linkerd (#844).
 
-   Each gap becomes an issue.
-3. **gRPC field names** from server reflection (#462).
-4. **Autoscaling on the admission contract** with KEDA (#455), to merge after its pinned KEDA
-   release leaves the cooldown.
-5. **The GatewayClass and Gateway reconciler** (#456), to finish. The gateway data plane (#457, #458)
-   is parked.
+[`docs/agents/project-state.md`](agents/project-state.md) has the full list, with the decisions of the maintainer.
 
 ## Next
 
-- **Multiple environments.** A dev environment reuses the discovery and the mocks of production.
-  A team can then test against the real behaviour of production dependencies, with no access to
-  them.
+- The issues with the labels `P1` to `P3`, in bundles.
+- The proof that application traces cross mimic (#876).
 
 ## Later (roadmap, not scheduled)
 
-In this order, unless the maintainer changes it:
-
-1. VM integration: the sidecar on virtual machines (#586). Planned on 2026-12-17: design
-   `docs/design/vm-integration.md`, criteria §12.50 of the spec.
-2. A local mode with docker-compose for developers (#585). Required for the next project of the
-   maintainer. Planned on 2026-12-22: design `docs/design/docker-compose.md`, criteria §12.52 of
-   the spec.
-3. Many clusters and many clouds in one mesh.
-4. SaaS, serverless and black-box infrastructure between our services, as members of the mesh.
-5. A security guard on the traffic the mesh sees. A first version with deterministic pattern rules
+1. Many clusters and many clouds in one mesh.
+2. SaaS, serverless and black-box infrastructure between our services, as members of the mesh.
+3. An egress gateway: one controlled exit for the calls that leave the cluster (#877).
+4. A security guard on the traffic the mesh sees. A first version with deterministic pattern rules
    is in #581. The Laya model was measured and is not usable on CPU (#580).
 
 **Not goals now:** replacing Istio, Linkerd or Envoy; a general gateway for every protocol;
@@ -113,7 +96,7 @@ without a measured need.
 
 ## How we work
 
-- The spec comes first, then the tests, then the code (`CLAUDE.md`).
+- The spec comes first, then the tests, then the code (`AGENTS.md`).
 - Small pull requests to `main`. No stacked branches.
 - A weekly status issue gives the goal, what is done, what is next, what is blocked, and the
   decisions that the maintainer must make.

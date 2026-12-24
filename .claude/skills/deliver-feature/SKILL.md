@@ -15,7 +15,7 @@ Agent models, Antigravity tiers, Orchestrator, Swarm, and escalation rules live 
 
 Why (2026-11-28, maintainer review): the full chain on every step stalled delivery on the usage
 limits. Keep Opus/`pro` for design, review and security; use Sonnet/`flash` for the mechanical
-work. At most two agents run at the same time.
+work. At most three agents that write code run at the same time.
 
 Every feature must serve the goal in `docs/PRODUCT.md`: see the APIs of a workload, see its
 external services, mock them, safely in production. Check this before step 1.

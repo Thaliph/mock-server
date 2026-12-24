@@ -58,7 +58,7 @@ Antigravity):
   .venv/bin/graphify path "MeshState" "Redactor"
   .venv/bin/graphify section "docs/SPEC.md#7.9 The mesh view (M1)"
   ```
-- **Zero-cost refresh** (once `/home/master/mock-server` is updated to latest `origin/main`):
+- **Zero-cost refresh** (once the root checkout is updated to latest `origin/main`):
   ```bash
   .venv/bin/graphify update .
   ```
@@ -78,8 +78,8 @@ machine-local entry to `~/.gemini/config/mcp_config.json` (do NOT commit worksta
 {
   "mcpServers": {
     "graphify": {
-      "command": "/home/master/mock-server/.venv/bin/graphify-mcp",
-      "args": ["/home/master/mock-server/graphify-out/graph.json"]
+      "command": "<root-checkout>/.venv/bin/graphify-mcp",
+      "args": ["<root-checkout>/graphify-out/graph.json"]
     }
   }
 }
@@ -87,7 +87,7 @@ machine-local entry to `~/.gemini/config/mcp_config.json` (do NOT commit worksta
 
 ## 5. What Remains Optional / Unfinished for Graphify
 
-1. Keep `/home/master/mock-server` on the target commit (e.g. `origin/main`) and run
+1. Keep the root checkout on the target commit (e.g. `origin/main`) and run
    `.venv/bin/graphify update .` whenever `graphify-out/` falls behind.
 2. Exclude `crates/mimic-controller/ui/vendor/` from Graphify scans (`IMP-004`) to eliminate
    minified Swagger UI hub noise.
