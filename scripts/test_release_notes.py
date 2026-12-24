@@ -105,6 +105,13 @@ class ReleaseNotes(unittest.TestCase):
         r = fails(GOOD.replace("### Features", "### Zzz").replace("### Upgrade notes", "### Features").replace("### Zzz", "### Upgrade notes"))
         self.assertEqual(r.returncode, 1)
 
+    def test_rel_02_upgrade_notes_can_come_first(self):
+        upgrade = "### Upgrade notes\n\n- Fresh install.\n"
+        first = GOOD.replace(upgrade, "").replace("### Features\n\n- One", f"What it is.\n\n{upgrade}\n### Features\n\n- One")
+        r = fails(first)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.startswith("What it is.\n\n### Upgrade notes"))
+
     def test_rel_02_missing_spec_link(self):
         r = fails(GOOD.replace(LINK, "the spec"))
         self.assertEqual(r.returncode, 1)
