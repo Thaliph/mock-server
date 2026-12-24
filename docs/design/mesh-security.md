@@ -53,7 +53,7 @@ The maintainer approved the first four on 2026-12-24.
 | 11 | The change to `off` is ordered by a delay of 120 s in the caller | Each sidecar can do it alone, with no state in the controller | An order from the controller: it needs the state of each pod, thus Valkey |
 | 12 | `off` is a cluster value only. It wins over each `MimicConfig` | The return to an older version needs one switch. A strict receiver with callers in `off` would refuse each call | `off` for one workload: a namespace user could make it weaker |
 | 13 | The change of the authority is manual, and no second authority appears by itself | A second authority splits the mesh into two parts that refuse each other | An automatic change: more code and more state before the first real use |
-| 14 | The injection of a StatefulSet is opt-in, with the new label value `mesh` in its pod template | See §10 | See §10 |
+| 14 | StatefulSets are injected automatically, as Deployments are, with the opt-out `disabled` | One rule for the two kinds, and no traffic stays plain by omission | A label on each StatefulSet (§10) |
 | 15 | The receivers ship before the marks. Chart and controller refuse a mode that is not complete | A mark says "this pod accepts mesh connections". It must be true for each version that writes it | A mark with a version for each part: one more state to test |
 | 16 | An address that the controller cannot join yet is `pending`, and gets no plain traffic | A late watch must not make a marked pod look unmarked | Leave the endpoint out: the port then looks empty or unmarked, and the ClusterIP gets plain traffic |
 | 17 | The status is one header on the pull of the view | One more header, with no new route, no new budget and no body to parse. `Mimic-Relayed` is the precedent | A route `POST /v1/mesh/status`: one more request for each pod and minute |
@@ -83,7 +83,6 @@ These facts were read in the code on 2026-12-24. Each one forces a part of the d
 | `OUTPUT` returns the connections of UID 1337. A connection of the sidecar to its own pod thus goes to the app, not to the receiver | `mimic-core/src/redirect.rs` `rules` | The own pod gets plain traffic, on the local interface |
 | The chart renders `<release>-tls-ca` with each configuration. The controller reads it, then replaces the whole object that it read, so an annotation stays | `webhook.yaml`, `mimic-controller/src/tls_ca.rs` `reconcile` | The record can be an annotation on it |
 | The webhook does not read `MimicConfig` | `mimic-controller/src/webhook.rs` | The start value is the chart value first |
-| An unknown value of the label `mimic.platform.io/inject` counts as no label | `mimic-core/src/inject.rs` `decide` | The new value `mesh` is safe with an older version |
 
 Two facts come from Kubernetes. An update of `pods/status` can change labels and annotations. The API server copies the
 metadata of a binding to the pod. The admission policy of the marks thus covers these two paths too.
@@ -271,18 +270,18 @@ interception use the Deployment name as the key of the data, of the roots and of
 piece of work, and it is not necessary for the encryption. Thus the pod gets no trust bundle, no new variable and no new mount
 in its app containers.
 
-**Opt-in.** Today, the webhook skips the pods of a StatefulSet. If the namespace label were sufficient, an upgrade would add a proxy
-to each database of the namespace, at the next restart of each pod. This restart can be a node failure at night.
+**Selection.** Today, the webhook skips the pods of a StatefulSet. From this feature, it selects them as it selects the pods of a
+Deployment. The maintainer decided this on 2026-12-24.
 
 | Option | Result |
 |---|---|
-| New label value `mimic.platform.io/inject: mesh` in the pod template (**selected**) | The owner of the database decides. No template has this value today, so an upgrade adds no proxy. The name also says that only the mesh applies |
-| The value `enabled` in the pod template | A template that already has this value is skipped today. It would get a proxy at its next restart |
-| Injection by the namespace label, with an opt-out | Full coverage with no work, but a surprise for databases |
-| A new namespace label for StatefulSets | One more label and one more webhook rule. Possible later |
+| Injection by the namespace label or the pod label, with the opt-out `disabled` (**selected**) | Full coverage with no work, and one rule for the two kinds. A database gets a proxy at its next restart after the upgrade |
+| A label on each StatefulSet | No surprise, but its traffic stays plain until its owner acts |
+| A new namespace label for StatefulSets | One more label and one more webhook rule |
 
-A StatefulSet with the value `enabled` stays skipped. The reason `statefulset-needs-mesh-label` in the annotation tells the user what
-to do. The maintainer can change this decision.
+**Risk.** The next restart can be a node failure at night. The release notes must say this first. A user can write `disabled` in the
+template before the upgrade, because older versions obey this label too. In a namespace `selected`, a StatefulSet needs the pod label
+`enabled`, because a `MimicWorkload` names a Deployment only.
 
 **Authorisation.** The rule is that of Deployments: the pod name must be `<name>-<ordinal>`, and the namespace comes from the token. A
 name such as `pay-24-55555` fits the StatefulSet `pay-24` and the Deployment `pay`. This pod can then use the routes of the two. The
@@ -300,7 +299,7 @@ A check of the owner by the UID was rejected: it needs the pod cache in each req
 | Secret `<release>-tls-ca` | The annotation `mimic.platform.io/mesh-roots`, written by the controller. No new rule |
 | ClusterRole of the controller | `list` and `watch` on `pods`. No `get` and no write |
 | `ValidatingAdmissionPolicy` `<release>-mesh-marks` and its binding | New. `pods`, `pods/status`, `pods/binding` and `bindings`, `failurePolicy: Fail`, objects with a mark only, not in the excluded namespaces |
-| `MutatingWebhookConfiguration` | `/inject/pod` also selects the value `mesh` (StatefulSets) |
+| `MutatingWebhookConfiguration` | No change |
 | CRD `MimicConfig` | The target `apps/StatefulSet`, `spec.mesh.tls`, the condition `TlsApplied` |
 | Gateway Deployment, load Job, their policies | No change |
 
@@ -387,9 +386,9 @@ Each step is one pull request with one behaviour, below about 500 changed lines 
 | 16 | `permissive` is permitted: the changes of the mode in the caller, the metrics, the first e2e | MTL-12, MTL-34, MTL-49 (values), MTL-53 (`permissive`), MTL-54, MTL-55 |
 | 17 | `strict` is permitted: `MimicConfig.spec.mesh.tls`, the start value for one workload, the condition | MTL-38 (`MimicConfig`), MTL-43, MTL-45 (condition), MTL-47, MTL-49 (values), MTL-53 (`strict`) |
 | 18 | The procedure to change the authority, and its test | MTL-14 |
-| 19 | StatefulSets: selection, patch, monitoring | STS-01, STS-02, STS-05 (monitoring), and INJ-01, INJ-12 |
-| 20 | StatefulSets: names, the view route, the sidecar | STS-03, STS-04 |
-| 21 | StatefulSets: `MimicConfig` targets, refusals, the e2e | STS-05 (targets), STS-06, STS-07 |
+| 19 | StatefulSets: names, the view route, the sidecar | STS-03, STS-04 |
+| 20 | StatefulSets: `MimicConfig` targets, refusals, monitoring | STS-05, STS-06 |
+| 21 | StatefulSets: selection and patch, the e2e, the upgrade warning. This step starts the automatic injection, so it is the last of the three | STS-01, STS-02, STS-07, and INJ-01 |
 | 22 | The upgrade and return test, and the benchmark | MTL-48, MTL-50 |
 | 23 | The default `permissive`, the user pages and the release notes | MTL-51 |
 

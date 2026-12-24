@@ -1635,9 +1635,8 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   is handled once (idempotence below). Only pods of a Deployment are injected (owner
   ReplicaSet named `<deployment>-<pod-template-hash>`); the deployment name is the workload
   identity.
-  (From §7.13) A pod of a StatefulSet is injected only when the pod has the new label value `mesh`, for the mesh only
-  (§7.13 "StatefulSets"). With the label `enabled` on the pod or on the namespace, it is skipped with the new reason
-  `statefulset-needs-mesh-label`. The step that delivers it adds the reason to the metric of §9.
+  (From §7.13) With the mesh on, a pod of a StatefulSet is also injected, for the mesh only. The table above applies to
+  it, except that no `MimicWorkload` can select it (§7.13 "StatefulSets").
 - **Admin port name** (#378, MON-03): the `mimic-sidecar` container declares `containerPort` 15100,
   `protocol: TCP`, named `mimic-admin`, so that a `PodMonitor` can scrape it by port name. The
   declaration is informational (no `hostPort`) and does not change the redirect rules.
@@ -6519,22 +6518,22 @@ are not ready while they have no certificate.
 - **Scope.** A pod of a StatefulSet can have a sidecar for the mesh only: its identity, its encryption, its view and
   its `MimicConfig`. Its mode of §3 is always `none`. It has no discovery, no mock, no load test, no TLS interception,
   no admission contract, and no key of a workload in the store.
-- **Opt-in.** The webhook injects a pod of a StatefulSet only when the pod has the label
-  `mimic.platform.io/inject: mesh`. This value is new. The user writes it in the pod template. No label of a namespace
-  is sufficient. This rule applies with `MIMIC_MESH=on` only.
+- **Selection.** With `MIMIC_MESH=on`, the webhook selects a pod of a StatefulSet with the labels of §7.1, as a pod of a
+  Deployment. There is one difference: a `MimicWorkload` cannot name a StatefulSet.
 
   | Pod label | Namespace label | Pod of a StatefulSet |
   |---|---|---|
-  | `mesh` | any | injected |
   | `disabled` | any | unchanged |
-  | `enabled` | any | skipped, with the reason `statefulset-needs-mesh-label` |
-  | absent | `enabled` | skipped, with the reason `statefulset-needs-mesh-label` |
+  | `enabled` | any | injected |
+  | absent | `enabled` | injected |
   | absent | `selected` or absent | unchanged |
 
-  With `MIMIC_MESH=off`, the reason stays `unsupported-owner`. For a pod with another owner, the value `mesh` counts as
-  an absent label, as today. The webhook `/inject/pod` selects the two values `enabled` and `mesh`.
-- **Upgrade.** An upgrade never adds a sidecar to a StatefulSet, because no older template has the value `mesh`. An older
-  version of mimic ignores this value.
+  With `MIMIC_MESH=off`, a selected pod is skipped with the reason `unsupported-owner`, as before this feature.
+- **Upgrade.** The first version with this rule changes no running pod. Each selected pod of a StatefulSet gets a sidecar
+  when it is created again, for example after a node failure. The release notes and the upgrade page must give this
+  warning first, and the command that lists the StatefulSets of the selected namespaces.
+- **Opt-out.** Before the upgrade, the user writes `mimic.platform.io/inject: disabled` in the pod template. Older
+  versions obey this label too. The pod then stays outside the mesh, and its traffic is plain.
 - **Owner.** The pod has a controlling owner of the group `apps` and the kind `StatefulSet`. Its name is
   `<owner>-<ordinal>`. An ordinal is `0`, or 1 to 10 digits that do not start with `0`. Any other name gives
   `unsupported-owner`.
@@ -9411,7 +9410,7 @@ Levels: **U** unit in `mimic-core`, **I** integration in `crates/*/tests`, **E**
 
 | ID | Criterion |
 |---|---|
-| INJ-01 | **U.** The selection decision follows the table of §7.1 for every combination of namespace label (`enabled`, `selected`, absent), pod label (`enabled`, `disabled`, absent) and presence of a `MimicWorkload` whose `spec.deployment` is the pod's deployment; the excluded namespaces are never injected. The deployment name is derived from the controlling ReplicaSet owner and the `pod-template-hash` label; any other owner gives `unsupported-owner`. (From §7.13, STS-01) A pod of a StatefulSet follows the table of §7.13 "Opt-in". |
+| INJ-01 | **U.** The selection decision follows the table of §7.1 for every combination of namespace label (`enabled`, `selected`, absent), pod label (`enabled`, `disabled`, absent) and presence of a `MimicWorkload` whose `spec.deployment` is the pod's deployment; the excluded namespaces are never injected. The deployment name is derived from the controlling ReplicaSet owner and the `pod-template-hash` label; any other owner gives `unsupported-owner`. (From §7.13, STS-01) A pod of a StatefulSet follows the table of §7.13 "StatefulSets". |
 | INJ-02 | **U.** A pod with `hostNetwork: true`, a container port 15001, 15006 or 15100, or `runAsUser: 1337` (pod or app container) is skipped with the matching reason; the patch only adds `mimic.platform.io/skipped: <reason>`. A pod that already has a `mimic-sidecar` init container gets an empty patch. (From §7.13, MTL-35) If the service account of an injected pod changed, the patch corrects its annotation. |
 | INJ-03 | **U.** The injection patch is a JSON Patch, byte-identical for the same input, that puts `mimic-init` then `mimic-sidecar` before the pod's own init containers (also when it has none), rewrites the app containers' `httpGet`, `tcpSocket` and `grpc` probes as in §4 and changes nothing else in them, and adds `mimic.platform.io/injected: <version>`. `mimic-init`: UID 0, `allowPrivilegeEscalation: false`, drop `ALL`, add only `NET_ADMIN`/`NET_RAW`, read-only root, `RuntimeDefault`. `mimic-sidecar`: `restartPolicy: Always`, UID/GID 1337, `runAsNonRoot`, no capability, read-only root, `RuntimeDefault`, startup probe `/readyz` and liveness probe `/healthz` on 15100, the configured resources and the §10.3 variables. Neither has a volume mount (amended by TLS-11). From F11 the patch also adds the pod label of LDT-20 (`mimic.platform.io/deployment: <deployment>`, created when `metadata.labels` is absent, replacing a value the pod set), unless the deployment name is longer than 63 characters: that is not a valid label value, so such pods get no label and are no load test target (§7.8); a `mimic.platform.io/deployment` label the pod already carries is removed by a `remove` operation (only when present, since `remove` of an absent path fails the patch). (From §7.13, MTL-35) `mimic-sidecar` also gets the readiness probe `/readyz/mesh` and `MIMIC_MESH_TLS`, and the pod gets its marks. |
 | INJ-04 | **U.** `MIMIC_EXCLUDE_INBOUND_PORTS` given to `mimic-init` holds only 15100: probe ports are not excluded. `MIMIC_APP_PROBES` holds every original `httpGet`, `tcpSocket` and `grpc` probe under its `<container>/<kind>` key, with the named port resolved and the probe's `timeoutSeconds` (`tcpSocket`: `{"tcpSocket":{"port","host"?},…}`, `grpc`: `{"grpc":{"port","service"?},…}`, `httpGet`: the `HTTPGetAction` fields); a probe whose named port does not resolve is left unchanged and absent from `MIMIC_APP_PROBES` (it fails as it would without mimic). Each rewritten probe points to `/app-health/<container>/<kind>` on 15100 with the original timings and thresholds. |
@@ -11710,11 +11709,11 @@ tests:
 | `format=2` gives `200`. `format=3` gives `400`. | MSH-19 | MTL-39 |
 | `format=2` gives `200` on the gateway view. `format=3` gives `400`. | GW-49 | MTL-39 |
 | The first request has `format=2`. | MSH-33 | MTL-40 |
-| The label value `mesh` for a pod of a StatefulSet, also in the selector of `/inject/pod`. | INJ-01, INJ-12 | STS-01 |
+| The injection of a pod of a StatefulSet. | INJ-01 | STS-01 |
 
 **Decisions of the maintainer** (2026-12-24): the default mode is `permissive`; the controller can watch pods and asks
 for metadata only; a new pod is not ready without a certificate; StatefulSets are in v1 for the encryption and the
-access rules first.
+access rules first, and they are injected automatically, as Deployments are.
 
 | ID | Criterion |
 |---|---|
@@ -11786,19 +11785,18 @@ access rules first.
 
 ### 12.56 STS — StatefulSets in the mesh
 
-The spec text is §7.13 "StatefulSets". **Decision of the design, 2026-12-24:** the injection of a StatefulSet is opt-in,
-with the new label value `mesh` in its pod template. The reason is that neither a namespace label nor an older template
-must add a proxy to a database at its next restart. The maintainer can change this decision.
+The spec text is §7.13 "StatefulSets". **Decision of the maintainer, 2026-12-24:** StatefulSets are injected automatically,
+as Deployments are. The label `disabled` excludes one. The other option was a label on each StatefulSet.
 
 | ID | Criterion |
 |---|---|
-| STS-01 | **U** (`mimic-core` `inject`) and **E** (`scripts/check-chart.sh`). The selection follows the table of §7.13 "Opt-in", for each namespace label and pod label. <ul><li>A pod name that is not `<owner>-<ordinal>`, an owner of the group `example.com`, and an owner that is not the controller give `unsupported-owner`.</li><li>With the mesh off, each pod of a StatefulSet gives the result of INJ-01 before this feature.</li><li>The decision for a pod with another owner does not change, also with the value `mesh`.</li><li>The webhook `/inject/pod` selects the values `enabled` and `mesh`.</li></ul> |
+| STS-01 | **U** (`mimic-core` `inject`) and **E** (`scripts/check-chart.sh`). The selection follows the table of §7.13 "StatefulSets", for each namespace label and pod label. In a namespace `selected`, a `MimicWorkload` with the name of the StatefulSet does not select its pod. <ul><li>A pod name that is not `<owner>-<ordinal>`, an owner of the group `example.com`, and an owner that is not the controller give `unsupported-owner`.</li><li>With the mesh off, each pod of a StatefulSet gives the result of INJ-01 before this feature.</li><li>The decision for a pod with another owner does not change.</li><li>The selectors of the three webhooks do not change.</li></ul> |
 | STS-02 | **U** (same). The patch has the parts of §7.13 "Patch" and no other part. The app containers change in their probes only: no variable and no mount is new. There is no `mimic-trust-<n>`. If the pod template has the label `mimic.platform.io/deployment`, the patch removes it. The same pod gives the same bytes. |
 | STS-03 | **U** (`mimic-core` `identity`) and **I** (controller router). The pod names of the StatefulSet `db` are `db-0`, `db-7` and `db-4294967295`. The function refuses `db-07`, `db--1`, `db-x`, `db`, 11 digits, and the pod of another name. The route of `db` gives its view to `db-0`, and `403` to `web-0`. `format=1` gets `400`. The namespace always comes from the token. |
 | STS-04 | **I** (sidecar binary with a fake controller; controller with real Valkey). With `MIMIC_WORKLOAD_KIND=StatefulSet`, the controller gets requests only on the view route of the StatefulSet and on `/v1/mesh/certificate`. <ul><li>A state file with `mock` changes nothing: a call reaches its real destination. Another value of the variable exits `2`.</li><li>A push, an egress pull and an intermediate request with the token of `db-0` get `403`. Valkey holds only its report of §7.13 "Store".</li></ul> |
 | STS-05 | **U** (`mesh::policy`) and **E** (`helm template`, `scripts/check-chart.sh`). A target `apps/StatefulSet` accepts `destinations`, `mesh.enabled` and `mesh.tls`. CEL refuses `admission` for it. <ul><li>The target is found when the cache holds one pod of it, else `TargetNotFound`. A Deployment and a StatefulSet of one name are two targets.</li><li>The chart gives no rule on `statefulsets`. The PodMonitors and the `prometheus.yml` have the target `<release>-sidecar-statefulset` of §7.13 "Monitoring". The other targets do not change.</li></ul> |
 | STS-06 | **I** (controller). With a StatefulSet `db` and no Deployment `db`: a `MimicWorkload` for `db` with the mode `mock` has `ModeApplied` `False`, `StatefulSetNotSupported`. A `MimicLoadTest` for `db` is `Failed` with the same reason, and no Job exists. With a Deployment `db` also present, the two objects act on the Deployment as before. |
-| STS-07 | **E** (kind, own namespace with the label `enabled`, Pod Security `privileged`). A StatefulSet of 3 pods has a headless Service, a volume claim and a server-first app. <ul><li>With no pod label, and with the pod label `enabled`, its pods have no sidecar and the annotation `statefulset-needs-mesh-label`.</li><li>With the pod label `mesh`, the pods become Ready in order. The data of the volume stays after a restart.</li><li>A meshed client reaches each pod by its DNS name on a mesh connection. The pods reach each other in the same way.</li><li>A pod reaches its own Service, in `permissive` and in `strict`. With `strict`, a pod without a sidecar gets no answer.</li></ul> |
+| STS-07 | **E** (kind, own namespace with the label `enabled`, Pod Security `privileged`). A StatefulSet of 3 pods has a headless Service, a volume claim and a server-first app. <ul><li>With the pod label `disabled`, its pods have no sidecar.</li><li>The StatefulSet runs with the mesh off, then the mesh goes on. Its running pods do not change. A pod that is deleted comes back with a sidecar and with the data of its volume.</li><li>With no pod label, the pods become Ready in order.</li><li>A meshed client reaches each pod by its DNS name on a mesh connection. The pods reach each other in the same way.</li><li>A pod reaches its own Service, in `permissive` and in `strict`. With `strict`, a pod without a sidecar gets no answer.</li></ul> |
 
 ## 13. Test strategy
 
