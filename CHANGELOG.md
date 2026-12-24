@@ -11,6 +11,17 @@ All notable changes to mimic are documented in this file. The format follows
 
 - **Docker Compose (#891).** The controller writes a WARN when the workload name of a sidecar is in no item of the
   workloads file, with the names that the items name. Before, only the INFO line of the request said `forbidden`.
+- **Mode (#900).** A sidecar gets its mode also when the controller cannot reach Valkey. Before, a service in `mock` whose
+  sidecar never got a first answer stayed in `discovery` and made real calls.
+- **Webhook (#890).** More than 64 names in `spec.discovery.redact`, over several `MimicWorkload`s of one deployment, no longer
+  stop its new pods. A pod takes up to 1024 names.
+- **Gateway (#865).** After a change of the listeners, `Programmed` is `True` only when no old pod is left. Before, it could
+  be `True` while the Service still sent connections to pods that did not listen on a new port.
+
+### Security
+
+- **Valkey image (#808).** The chart and the Docker Compose example use a new build of the Valkey image, with the fixes of
+  busybox (CVE-2026-38754 and CVE-2026-124747) for amd64 and arm64. The two exceptions of the image scan are removed.
 
 ## [1.0.0-beta.1.rc.1] - 2026-12-24
 

@@ -377,13 +377,13 @@ fn seen<S>(meta: &ObjectMeta, digest: u64, state: S) -> Option<(Key, Seen<S>)> {
 /// A gateway Deployment: its replicas and generations.
 pub fn deployment(object: &Deployment) -> Option<(Key, Seen<DeploymentState>)> {
     let status = object.status.as_ref();
+    let count = |n: Option<i32>| n.and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
     let state = DeploymentState {
         generation: object.metadata.generation.unwrap_or(0),
         observed_generation: status.and_then(|s| s.observed_generation).unwrap_or(0),
-        available_replicas: status
-            .and_then(|s| s.available_replicas)
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(0),
+        available_replicas: count(status.and_then(|s| s.available_replicas)),
+        replicas: count(status.and_then(|s| s.replicas)),
+        updated_replicas: count(status.and_then(|s| s.updated_replicas)),
         replica_failure: status
             .and_then(|s| s.conditions.as_ref())
             .into_iter()

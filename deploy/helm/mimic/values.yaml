@@ -99,8 +99,8 @@ valkey:
   image:
     # The image of the project (images/valkey/Dockerfile, workflow publish-valkey, #570): the index digest.
     repository: ghcr.io/thaliph/mimic-valkey
-    tag: 20261202-cc1b781
-    digest: sha256:80be63306e1f7dbf83e0b16b95f7d0d25aa6af71d3ead62c14f512a3d048fcd9
+    tag: 20261221-5bacb38
+    digest: sha256:a5c33f94a3db3b9317f42e4b226a0859d969fe9130b2af219b30e0064b28f0f8
   # Secret holding the key `password`. Empty: the chart creates one with a random password,
   # kept across upgrades and on uninstall.
   existingSecret: ""

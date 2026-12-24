@@ -453,10 +453,14 @@ impl Reconciler {
             self.objects(state, picture, gw, acceptance, &key, &object_key)
                 .await
         };
+        let watched = picture.deployment(&object_key, &gw.name);
+        let stale = state
+            .applied
+            .get(&(ObjectKind::Deployment, object_key.clone()))
+            .is_none_or(|(_, digest)| *digest != watched.map(|s| s.digest));
         let observed = Observed {
-            deployment: picture
-                .deployment(&object_key, &gw.name)
-                .map(|s| s.state.clone()),
+            awaits_rollout: status::awaits_rollout(gw, watched.map(|s| &s.state), stale),
+            deployment: watched.map(|s| s.state.clone()),
             service: picture
                 .service(&object_key, &gw.name)
                 .map(|s| s.state.clone()),

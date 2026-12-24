@@ -29,7 +29,7 @@ fn match_header(answer: &Pulled) -> Option<&str> {
 }
 
 #[tokio::test]
-async fn msx_06_200_and_304_carry_mimic_mock_match_in_every_mode_and_refusals_do_not() {
+async fn msx_06_200_and_304_carry_mimic_mock_match_in_every_mode_and_4xx_do_not() {
     let s = setup(Options::default());
     push_report(&s, "pay", SESSION, 1, &outbound_report(&[AUTHORITY])).await;
 
@@ -170,7 +170,7 @@ async fn msx_06_200_and_304_carry_mimic_mock_match_in_every_mode_and_refusals_do
         Some("lenient")
     );
 
-    // Refusals (`400`, `401`, `403`, `405`, `429`, `503` and `507`) carry no `Mimic-Mock-Match`.
+    // Refusals before the caller is authorized, and of a bad request, carry no `Mimic-Mock-Match`.
     let tok = token(&s.ns, "pay", "t");
     for (method, credential, query, status) in [
         (Method::GET, None, "?format=1", 401),
@@ -197,6 +197,7 @@ async fn msx_06_200_and_304_carry_mimic_mock_match_in_every_mode_and_refusals_do
     let answer_429 = pull(&limited, "pay", None).await;
     assert_eq!((answer_429.status, match_header(&answer_429)), (429, None));
 
+    // A controller that cannot give the set still gives the policy (#900).
     let down = setup(Options {
         valkey: "redis://127.0.0.1:1".to_string(),
         ..Options::default()
@@ -208,7 +209,10 @@ async fn msx_06_200_and_304_carry_mimic_mock_match_in_every_mode_and_refusals_do
         serde_json::json!({"deployment": "pay", "mode": "mock", "mock": {"match": "lenient"}}),
     );
     let answer_503 = pull(&down, "pay", None).await;
-    assert_eq!((answer_503.status, match_header(&answer_503)), (503, None));
+    assert_eq!(
+        (answer_503.status, match_header(&answer_503)),
+        (503, Some("lenient"))
+    );
 
     let large = setup(Options {
         max_egress: 64 << 10,
@@ -222,5 +226,8 @@ async fn msx_06_200_and_304_carry_mimic_mock_match_in_every_mode_and_refusals_do
     );
     push_report(&large, "pay", SESSION, 1, &super::egress::fat_report("k")).await;
     let answer_507 = pull(&large, "pay", None).await;
-    assert_eq!((answer_507.status, match_header(&answer_507)), (507, None));
+    assert_eq!(
+        (answer_507.status, match_header(&answer_507)),
+        (507, Some("lenient"))
+    );
 }

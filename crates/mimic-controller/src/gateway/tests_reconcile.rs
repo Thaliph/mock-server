@@ -296,7 +296,7 @@ fn ready(rig: &Rig, name: &str, available: u32) {
     rig.api.edit("Deployment", "shop", name, |d| {
         let generation = d["metadata"]["generation"].clone();
         d["status"] = json!({"observedGeneration": generation, "replicas": 2,
-                             "availableReplicas": available});
+                             "updatedReplicas": 2, "availableReplicas": available});
     });
 }
 
@@ -501,6 +501,50 @@ async fn gw_10_a_port_change_applies_the_deployment_and_service() {
         .unwrap()["value"]
         .clone();
     assert_eq!(ports_val, "8080");
+}
+
+/// The Deployment `web-mimic` of `shop` in a rollout: `updated` of its `replicas` are new, and
+/// two are available.
+fn rolling(rig: &Rig, replicas: u32, updated: u32) {
+    rig.api.edit("Deployment", "shop", "web-mimic", |d| {
+        let generation = d["metadata"]["generation"].clone();
+        d["status"] = json!({"observedGeneration": generation, "replicas": replicas,
+                             "updatedReplicas": updated, "availableReplicas": 2});
+    });
+}
+
+#[tokio::test]
+async fn gw_127_a_new_port_is_programmed_only_after_the_rollout() {
+    let rig = fixture(1);
+    converged(&rig).await;
+    rig.api.edit("Gateway", "shop", "web", |g| {
+        g["spec"]["listeners"] = http(8080);
+    });
+    let pending = |rig: &Rig, step: &str| {
+        let programmed = programmed_of(rig, "shop/web");
+        assert_eq!(programmed["status"], "False", "{step}");
+        assert_eq!(programmed["reason"], "Pending", "{step}");
+        assert_eq!(programmed["message"], "rollout in progress", "{step}");
+    };
+    // This pass applies the Deployment. The watched one is still the old one, all available.
+    rig.round(0).await;
+    pending(&rig, "applied");
+    // One old pod is still behind the Service.
+    rolling(&rig, 3, 2);
+    rig.round(0).await;
+    pending(&rig, "rolling");
+    rolling(&rig, 2, 2);
+    rig.round(0).await;
+    assert_eq!(programmed_of(&rig, "shop/web")["status"], "True");
+}
+
+#[tokio::test]
+async fn gw_127_a_rollout_without_a_change_of_the_gateway_keeps_programmed() {
+    let rig = fixture(1);
+    converged(&rig).await;
+    rolling(&rig, 3, 1);
+    rig.round(0).await;
+    assert_eq!(whats(&rig), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -1134,4 +1178,33 @@ async fn gw_15_gateways_mimic_does_not_serve_do_not_delay_a_listed_one() {
         .filter(|w| w.contains("istio-") || w.contains("mimic-") || w.contains("other/"))
         .collect();
     assert_eq!(named, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn gw_127_a_new_port_waits_when_a_restarted_controller_has_no_ca_yet() {
+    let rig = Rig::without_ca(2, &settings(&["shop"]));
+    let ca = b"-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n";
+    rig.certs[0].set_ca_pem(ca);
+    rig.api.put(
+        "GatewayClass",
+        class_object("mimic", mimic_core::gateway::CONTROLLER_NAME),
+    );
+    rig.api
+        .put("Gateway", gateway_object("shop", "web", http(80)));
+    converged(&rig).await;
+    rig.api.edit("Gateway", "shop", "web", |g| {
+        g["spec"]["listeners"] = http(8080);
+    });
+    // Replica 1 has just started. Without its CA it applies nothing, and the watched Deployment
+    // is the old one, all available.
+    rig.round(1).await;
+    assert_eq!(programmed_of(&rig, "shop/web")["status"], "False");
+    rig.certs[1].set_ca_pem(ca);
+    rig.round(1).await;
+    rolling(&rig, 3, 2);
+    rig.round(1).await;
+    assert_eq!(programmed_of(&rig, "shop/web")["status"], "False");
+    rolling(&rig, 2, 2);
+    rig.round(1).await;
+    assert_eq!(programmed_of(&rig, "shop/web")["status"], "True");
 }

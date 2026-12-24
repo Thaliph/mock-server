@@ -413,6 +413,8 @@ async fn pul_08_a_corrupted_outbound_is_a_500_that_is_logged_and_never_overwritt
     hdel_meta(&s, "pay", "outbound_digest").await;
     let answer = pull(&s, "pay", None).await;
     assert_eq!(answer.status, 500);
+    // MCK-21: the deployment has no mode set.
+    assert_eq!(answer.header("mimic-mode"), Some("none"));
     assert_eq!(
         stored_outbound(&s, "pay").await.as_deref(),
         Some("{\"version\":2,\"bogus\":1}")

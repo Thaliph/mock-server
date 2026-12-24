@@ -41,7 +41,7 @@ x-mimic-sidecar-env: &mimic-sidecar-env
 services:
   mimic-valkey:
     <<: *mimic
-    image: ghcr.io/thaliph/mimic-valkey:20261202-cc1b781@sha256:80be63306e1f7dbf83e0b16b95f7d0d25aa6af71d3ead62c14f512a3d048fcd9
+    image: ghcr.io/thaliph/mimic-valkey:20261221-5bacb38@sha256:a5c33f94a3db3b9317f42e4b226a0859d969fe9130b2af219b30e0064b28f0f8
     user: "999:1000"                     # with no capability, the entrypoint cannot change the user
     command: [valkey-server, --protected-mode, "no", --dir, /data, --appendonly, "yes"]
     networks: [mimic-store]
@@ -66,7 +66,7 @@ services:
       - ./mimic:/etc/mimic:ro,z          # the directory, not the file: an editor can replace the file
       - mimic-state:/var/lib/mimic/state
       - mimic-shared:/var/lib/mimic/shared
-    depends_on:                          # without Valkey, a sidecar gets no mode, and its first calls are real
+    depends_on:                          # without Valkey, a sidecar gets its mode but no recording: in mock, each call gets 599
       mimic-valkey: {condition: service_healthy}
     healthcheck:
       test: [CMD, /usr/local/bin/mimic-controller, --ready]

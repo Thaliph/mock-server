@@ -222,7 +222,7 @@ Set by the webhook; the defaults are what it sets unless noted.
 | `MIMIC_MOCK_LATENCY_FACTOR` | `1` | Latency factor until the first pull answer, 0 to 100 with at most 2 fractional digits. Set by the webhook when it is not 1. |
 | `MIMIC_MOCK_PASSTHROUGH` | empty | Destinations a mocked pod still reaches for real, the `spec.tls.exclude` grammar. Set by the webhook from `spec.mock.passthrough`. In the role `external`, the entries of the `MimicWorkload` add to it. |
 | `MIMIC_MOCK_MAX_PENDING` | `1024` | Mocked requests pending at once; more get `599` (`overload`). 1-65536. Sized with the 128 Mi sidecar limit. |
-| `MIMIC_DISCOVERY_REDACT_NAMES` | empty | Set by the webhook from `spec.discovery.redact`. At most 64 names. In the role `external`, the entries of the `MimicWorkload` add to it. |
+| `MIMIC_DISCOVERY_REDACT_NAMES` | empty | Set by the webhook from `spec.discovery.redact` of all the `MimicWorkload`s of the deployment. At most 1024 names. In the role `external`, the entries of the `MimicWorkload` add to it. |
 
 ### Gateway role
 

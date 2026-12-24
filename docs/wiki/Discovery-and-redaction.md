@@ -134,7 +134,7 @@ spec:
     redact: [x-tenant-key, badge, pin]
 ```
 
-Up to 64 names of `A-Za-z0-9_-`, compared like the built-in ones (case-insensitive, whole tokens,
+Up to 64 names of `A-Za-z0-9_-` in one `MimicWorkload`, compared like the built-in ones (case-insensitive, whole tokens,
 `-` and `_` ignored). The webhook gives the sidecar the sorted union over every `MimicWorkload`
 naming the deployment (`MIMIC_DISCOVERY_REDACT_NAMES`); it applies to pods created afterwards
 (`kubectl rollout restart`), but the controller re-redacts every push with the current list, so a name

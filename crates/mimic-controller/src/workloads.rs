@@ -8,6 +8,7 @@ use futures::StreamExt;
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind};
 use kube::runtime::WatchStreamExt;
 use kube::runtime::watcher::{self, Event};
+use mimic_core::discovery::redact::MAX_EXTRA_NAMES;
 use mimic_core::mock;
 pub use mimic_core::mock::{Effective, MockSettings, TcpPolicy};
 use mimic_core::proxy::tls::MAX_EXCLUDES;
@@ -359,6 +360,24 @@ impl WorkloadCache {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
+    }
+
+    /// [`WorkloadCache::redact`] for the variable of a pod (#890): cut to the sidecar's limit of
+    /// [`MAX_EXTRA_NAMES`], because a longer list would make it exit. A push is redacted again with
+    /// the whole union before it is stored.
+    pub fn redact_of_pod(&self, namespace: &str, deployment: &str) -> Vec<String> {
+        let mut union = self.redact(namespace, deployment);
+        if union.len() > MAX_EXTRA_NAMES {
+            tracing::warn!(
+                namespace,
+                deployment,
+                entries = union.len(),
+                kept = MAX_EXTRA_NAMES,
+                "discovery redact truncated"
+            );
+            union.truncate(MAX_EXTRA_NAMES);
+        }
+        union
     }
 
     /// The lists that only the webhook gives to a pod, for an external sidecar (spec §7.7, #887):
@@ -780,6 +799,14 @@ mod tests {
             cache.redact("shop", "api"),
             ["badge", "pin", "x-tenant-key"]
         );
+    }
+
+    #[test]
+    fn dsc_24_the_names_that_redact_a_push_again_are_never_cut() {
+        let cache = WorkloadCache::new();
+        let names = (0..1025).map(|i| format!("n{i:04}")).collect();
+        cache.apply("shop", "w1", "api", vec![], names);
+        assert_eq!(cache.redact("shop", "api").len(), 1025);
     }
 
     #[test]
