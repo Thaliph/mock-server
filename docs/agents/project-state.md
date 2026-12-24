@@ -32,13 +32,11 @@ One session for one line of this table. Start with the issue, not with this page
 |---|---|---|---|
 | 1 | Finish and check the release candidate | #874 | See the handover |
 | 2 | Problems in real use | new issues | [`feedback.md`](feedback.md) |
-| 3 | A sidecar that got no mode is healthy and stays in `discovery` | #900 (P1) | The cause behind #896. Calls of a service in `mock` can be real |
-| 4 | More than 64 redact names over several `MimicWorkload` stop new pods | #890 (P1) | Found by reading. Reproduce it first |
-| 5 | Benchmark against Istio and Linkerd | #844, PR #885 | Needs a machine with no other load for several hours. See section 5 |
-| 6 | Prove that application traces cross mimic | #876 (P1) | No test proves it today |
-| 7 | Final guided test of the mesh by the maintainer | #470 | All its items are closed |
-| 8 | Shorter and more independent e2e suites | #875 (P1) | |
-| 9 | The other P1 to P3 issues, in one bundle | labels `P1`, `P2`, `P3` | Not one release for each |
+| 3 | Benchmark against Istio and Linkerd | #844, PR #885 | Needs a machine with no other load for several hours. See section 5 |
+| 4 | Prove that application traces cross mimic | #876 (P1) | No test proves it today |
+| 5 | Final guided test of the mesh by the maintainer | #470 | All its items are closed |
+| 6 | Shorter and more independent e2e suites | #875 (P1) | |
+| 7 | The other P1 to P3 issues, in one bundle | labels `P1`, `P2`, `P3` | Not one release for each |
 
 Not scheduled: the security guard (#581), the egress gateway (#877), many clusters, SaaS and serverless members of the mesh.
 

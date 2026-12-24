@@ -208,7 +208,7 @@ Set by the webhook; the defaults are what it sets unless noted.
 | `MIMIC_DISCOVERY_PUSH_INTERVAL` | `30s` | 1s-1h. Not set by the webhook. |
 | `MIMIC_EGRESS_PULL_INTERVAL` | `60s` | Period of the egress pull. 1s-1h. Not set by the webhook. |
 | `MIMIC_EGRESS_MAX_BYTES` | `4Mi` | Largest egress set read. 64Ki-1Gi. Raising it needs a larger sidecar memory limit. Not set by the webhook. |
-| `MIMIC_MODE` | `discovery` | `none`, `discovery` or `mock` at start, set by the webhook from the effective mode. Then the controller's answers switch it live. See [Mock mode](Mock-mode). |
+| `MIMIC_MODE` | `discovery` | `none`, `discovery` or `mock` at start, set by the webhook from the effective mode. Then the controller's answers switch it live. In the role `external` it has no default: without it and without a saved mode, the sidecar is not ready and makes no real call until the first answer. See [Mock mode](Mock-mode). |
 | `MIMIC_MESH` | `off` | `on` or `off` (anything else exits 2). `off`: no view is pulled, nothing is classified. The webhook always sets it from the controller's own `MIMIC_MESH`; a pod injected before M1 keeps the default and pulls nothing. See [Mesh](Mesh). |
 | `MIMIC_MESH_STALE_AFTER` | `60s` | 1s-1h. Set by the webhook. |
 | `MIMIC_MESH_STARTUP_WAIT` | `2s` | 0s-1m. Set by the webhook. |
