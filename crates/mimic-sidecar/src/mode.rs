@@ -53,6 +53,9 @@ pub struct ModeConfig {
     /// added. `main` sets them from the configuration of their own modules.
     pub exclusions: Exclusions,
     pub redact_names: Vec<String>,
+    /// The role `external`, set by `main`: before its lists, the sidecar records nothing and
+    /// decrypts nothing (spec §7.11, #887).
+    pub external: bool,
     /// Mocked requests pending at once (spec §8 "Bounds").
     pub max_pending: usize,
     /// The TCP policy until a pull says otherwise (spec §8 "Opaque TCP in mock", #608).
@@ -106,6 +109,7 @@ impl ModeConfig {
             passthrough,
             exclusions: Exclusions::default(),
             redact_names: Vec::new(),
+            external: false,
             max_pending,
             tcp,
             state_file: trust_dir.join("state").join("mode"),
@@ -121,6 +125,7 @@ impl Default for ModeConfig {
             passthrough: Exclusions::default(),
             exclusions: Exclusions::default(),
             redact_names: Vec::new(),
+            external: false,
             max_pending: DEFAULT_MAX_PENDING,
             tcp: TcpPolicy::Relay,
             state_file: PathBuf::new(),

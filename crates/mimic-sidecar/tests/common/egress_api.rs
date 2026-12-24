@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,8 @@ pub struct EgressApi {
     pub seen: Pulls,
     /// More headers of each answer.
     extra: Arc<Mutex<Vec<Header>>>,
+    /// The status of each next answer.
+    pub status: Arc<AtomicU16>,
 }
 
 /// One header of an answer.
@@ -83,20 +86,22 @@ pub async fn egress_api(script: Vec<Headers>, fallback: Headers) -> EgressApi {
     let seen_in = seen.clone();
     let extra: Arc<Mutex<Vec<Header>>> = Arc::default();
     let extra_in = extra.clone();
+    let status = Arc::new(AtomicU16::new(304));
+    let status_in = status.clone();
     tokio::spawn(async move {
         loop {
             let Ok((tcp, _)) = listener.accept().await else {
                 return;
             };
             let (acceptor, script, seen) = (acceptor.clone(), script.clone(), seen_in.clone());
-            let extra = extra_in.clone();
+            let (extra, status) = (extra_in.clone(), status_in.clone());
             tokio::spawn(async move {
                 let Ok(tls) = acceptor.accept(tcp).await else {
                     return;
                 };
                 let service = service_fn(move |request: Request<Incoming>| {
                     let (script, seen) = (script.clone(), seen.clone());
-                    let extra = extra.clone();
+                    let (extra, status) = (extra.clone(), status.clone());
                     async move {
                         let relayed = request
                             .headers()
@@ -107,7 +112,7 @@ pub async fn egress_api(script: Vec<Headers>, fallback: Headers) -> EgressApi {
                         seen.lock().unwrap().push((Instant::now(), relayed));
                         let (mode, tcp) = script.lock().unwrap().pop_front().unwrap_or(fallback);
                         let mut response = Response::builder()
-                            .status(304)
+                            .status(status.load(Ordering::SeqCst))
                             .header("etag", "\"1-aa\"")
                             .header("mimic-mode", mode);
                         if let Some(tcp) = tcp {
@@ -131,6 +136,7 @@ pub async fn egress_api(script: Vec<Headers>, fallback: Headers) -> EgressApi {
         ca_pem,
         seen,
         extra,
+        status,
     }
 }
 

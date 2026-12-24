@@ -628,6 +628,65 @@ async fn vm_21_the_recorder_redacts_with_the_names_of_the_controller() {
     assert!(!recorded("green"), "a name of the variable");
 }
 
+/// Audit of #585: a refusal of the controller never makes a list longer.
+#[tokio::test]
+async fn vm_21_an_answer_that_is_not_200_or_304_gives_no_list() {
+    let options = Options {
+        dest: OK,
+        ..Options::default()
+    };
+    let rig = rig_with(users_set(5), 100, 1024, None, options).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = pulling(&rig, &dir, "mock").await;
+    for refusal in [403, 404, 503] {
+        api.status.store(refusal, Ordering::SeqCst);
+        api.answer_with(vec![(PASSTHROUGH, "users.test".into())])
+            .await;
+        assert_eq!(status(&rig, "users.test", "/none").await, "599");
+    }
+    assert_eq!(rig.accepted.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn vm_21_an_external_sidecar_records_and_decrypts_nothing_before_its_lists() {
+    let discovery = discovery();
+    let options = Options {
+        external: true,
+        tls: Some(TlsSetup {
+            exclude: "",
+            ca: Some(common::tls_rig::ca_state().0),
+        }),
+        mode: Some(mimic_core::Mode::Discovery),
+        dest: OK,
+        discovery: Some(discovery.tap()),
+        ..Options::default()
+    };
+    let rig = rig_with(users_set(5), 100, 1024, None, options).await;
+    discovery.follow(rig.mode.clone());
+    let dir = tempfile::tempdir().unwrap();
+    // The mode comes without the lists.
+    let api = pulling(&rig, &dir, "discovery").await;
+    assert_eq!(logged(&rig, "workload list missing").len(), 3);
+    let no_ca = || rig.counter("mimic_tls_connections_total{interception=\"no_ca\"}");
+    let mut first = TcpStream::connect(rig.addr).await.unwrap();
+    first.write_all(&hello("users.test")).await.unwrap();
+    eventually("not intercepted", || no_ca() == 1).await;
+    status(&rig, "users.test", "/before").await;
+
+    api.answer_with(vec![(EXCLUDE, "users.test".into()), (REDACT, "".into())])
+        .await;
+    status(&rig, "users.test", "/after").await;
+    let recorded = |text: &str| outbound_scopes(&discovery).to_string().contains(text);
+    eventually("recorded with the names", || recorded("/after")).await;
+    assert!(!recorded("/before"));
+    let mut other = TcpStream::connect(rig.addr).await.unwrap();
+    other.write_all(&hello("other.test")).await.unwrap();
+    // The destination speaks no TLS: the sidecar tried the handshake of an interception.
+    let _ = tokio::time::timeout(TIMEOUT, other.read(&mut [0; 64])).await;
+    assert_eq!(no_ca(), 1);
+    assert_eq!(logged(&rig, "workload list missing").len(), 3);
+}
+
 #[tokio::test]
 async fn vm_21_three_lists_of_the_maximum_size_arrive_complete() {
     let options = Options {
