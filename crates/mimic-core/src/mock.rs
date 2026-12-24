@@ -95,6 +95,8 @@ pub enum Miss {
     Overload,
     /// The request is not `exact` and the policy is `strict` (#607).
     NoMatch,
+    /// An external sidecar that does not know its mode yet (spec §7.11, #900).
+    ModeUnknown,
 }
 
 impl Miss {
@@ -106,6 +108,7 @@ impl Miss {
             Miss::Upgrade => "upgrade",
             Miss::Overload => "overload",
             Miss::NoMatch => "no_match",
+            Miss::ModeUnknown => "mode_unknown",
         }
     }
 
