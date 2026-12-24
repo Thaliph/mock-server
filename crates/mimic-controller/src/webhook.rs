@@ -742,6 +742,7 @@ pub(crate) mod tests {
                 max_connections: 256,
                 request_timeout: std::time::Duration::from_secs(5),
                 idle_timeout: crate::tls::IDLE_TIMEOUT,
+                drain_kept_alive: false,
             },
             std::time::Duration::from_secs(2),
             async move {

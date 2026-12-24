@@ -1,28 +1,32 @@
-//! DCP-11, DCP-12, VM-08, VM-09, VM-11: `mimic-sidecar` role `external` configuration validation,
+//! DCP-11, DCP-12, VM-08, VM-09, VM-11, VM-19: `mimic-sidecar` role `external` configuration validation,
 //! `MIMIC_CONTROLLER_SERVER_NAME` TLS verification with per-request token reload and no token
-//! logging, and systemd `NOTIFY_SOCKET` readiness/shutdown signaling (spec §7.11, §12.50).
+//! logging, systemd `NOTIFY_SOCKET` readiness/shutdown signaling, and the sockets that systemd passes
+//! (spec §7.11, §12.50).
 
 mod common;
 
 use std::fs;
+use std::io::{ErrorKind, Read};
 use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixDatagram;
+use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::capture_logs;
 use common::gateway_rig::run_bounded;
+use common::{capture_logs, read_all};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use mimic_runtime::config::Env;
-use mimic_runtime::testing::{Process, wait_status};
+use mimic_runtime::metrics::Metrics;
+use mimic_runtime::testing::{Process, http_get, run_within, wait_status};
 use mimic_sidecar::discovery::{Discovery, DiscoveryConfig, ShipConfig, Target};
-use mimic_sidecar::listener::Direction;
+use mimic_sidecar::listener::{Direction, Shared, TunnelMetrics, serve_waiting, spawn_listener};
 use mimic_sidecar::tls::with_controller_ca_file;
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256,
@@ -679,6 +683,353 @@ fn vm_11_notify_socket_sends_ready_and_stopping_only_in_external_role() {
         side_sock.recv(&mut buf).is_err(),
         "sidecar role must send nothing to NOTIFY_SOCKET"
     );
+}
+
+/// Starts the sidecar as systemd does: `fds` become the descriptors 3 and up, and `LISTEN_PID=self`
+/// becomes the process ID.
+const PASS_FDS: &str = r#"
+high=()
+for fd in $FDS; do exec {n}<&"$fd"; high+=("$n"); done
+i=3
+for n in "${high[@]}"; do eval "exec $i<&$n $n<&-"; i=$((i + 1)); done
+[ "$LISTEN_PID" != self ] || export LISTEN_PID=$$
+exec "$0"
+"#;
+
+fn listen_env(fds: &[&OwnedFd]) -> String {
+    fds.iter()
+        .map(|fd| {
+            // Inherited by the child: Rust opens each descriptor with O_CLOEXEC.
+            socket2::SockRef::from(*fd).set_cloexec(false).unwrap();
+            fd.as_raw_fd().to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn listening_socket() -> (OwnedFd, SocketAddr) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    (listener.into(), addr)
+}
+
+/// The value of `mimic_tcp_connections_total` for `direction`, all results together.
+fn handled(admin: SocketAddr, direction: &str) -> u64 {
+    let text = http_get(admin, "/metrics").1;
+    text.lines()
+        .filter(|l| {
+            l.starts_with("mimic_tcp_connections_total")
+                && l.contains(&format!("direction=\"{direction}\""))
+        })
+        .filter_map(|l| l.rsplit(' ').next()?.parse::<u64>().ok())
+        .sum()
+}
+
+fn client(addr: SocketAddr) -> std::net::TcpStream {
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("not refused")
+}
+
+/// Waits until the sidecar closes `client`: a test has no original destination to send it to.
+fn wait_closed(mut client: std::net::TcpStream) {
+    client.set_read_timeout(Some(TIMEOUT)).unwrap();
+    match client.read(&mut [0u8; 16]) {
+        Ok(0) => {}
+        Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
+        other => panic!("the sidecar did not handle the connection: {other:?}"),
+    }
+}
+
+#[test]
+fn vm_19_sidecar_serves_the_sockets_of_systemd_and_connections_wait_while_it_is_stopped() {
+    let _logs = capture_logs();
+    let cert = controller_cert_dns_only("mimic.mimic-system.svc");
+    let dir = tempfile::tempdir().unwrap();
+    seed_saved_root(dir.path(), &cert.ca_pem);
+    let auth_file = dir.path().join("auth-cred");
+    fs::write(&auth_file, "vm19-cred").unwrap();
+    let (inbound, inbound_addr) = listening_socket();
+    let (outbound, outbound_addr) = listening_socket();
+    let (inbound_env, outbound_env) = (inbound_addr.to_string(), outbound_addr.to_string());
+    // The order of the sockets is not the order of the variables.
+    let fds = listen_env(&[&outbound, &inbound]);
+    let mut env = base_external_env(
+        "https://127.0.0.1:18445",
+        &cert.ca_pem,
+        auth_file.to_str().unwrap(),
+        dir.path().to_str().unwrap(),
+    );
+    env.retain(|(k, _)| !matches!(*k, "MIMIC_INBOUND_ADDRS" | "MIMIC_OUTBOUND_ADDRS"));
+    env.extend([
+        ("MIMIC_INBOUND_ADDRS", inbound_env.as_str()),
+        ("MIMIC_OUTBOUND_ADDRS", outbound_env.as_str()),
+        ("FDS", fds.as_str()),
+        ("LISTEN_PID", "self"),
+        ("LISTEN_FDS", "2"),
+        (
+            "LISTEN_FDNAMES",
+            "mimic-sidecar.socket:mimic-sidecar.socket",
+        ),
+    ]);
+
+    // Two starts with the same sockets: the first exit must not close them.
+    for start in 1..=2 {
+        let waiting = client(inbound_addr);
+        waiting
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let kind = (&waiting).read(&mut [0u8; 16]).unwrap_err().kind();
+        assert_eq!(kind, ErrorKind::WouldBlock, "start {start}: does not wait");
+
+        // Its client left before the start: closed, and never handled.
+        drop(client(inbound_addr));
+
+        let mut sidecar = Process::spawn_args("bash", &["-c", PASS_FDS, BIN], &env);
+        let admin = sidecar.admin_addr();
+        wait_status(admin, "/readyz", 200, Duration::from_secs(5));
+        wait_closed(waiting);
+        assert_eq!(handled(admin, "inbound"), 1, "start {start}");
+        assert_eq!(handled(admin, "outbound"), 0, "start {start}");
+        wait_closed(client(outbound_addr));
+        assert_eq!(handled(admin, "outbound"), 1, "start {start}");
+
+        sidecar.terminate();
+        assert!(sidecar.wait_exit(TIMEOUT).success(), "start {start}");
+    }
+}
+
+/// A destination that answers `200` to each request and records its path.
+async fn recording_destination() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let seen = paths.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let seen = seen.clone();
+            let service = service_fn(move |req: Request<Incoming>| {
+                seen.lock().unwrap().push(req.uri().path().to_string());
+                async { Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from("ok")))) }
+            });
+            tokio::spawn(
+                hyper::server::conn::http1::Builder::new()
+                    .half_close(true)
+                    .serve_connection(TokioIo::new(stream), service),
+            );
+        }
+    });
+    (addr, paths)
+}
+
+#[tokio::test]
+async fn vm_19_a_request_whose_client_left_before_the_start_is_not_sent() {
+    let logs = capture_logs();
+    let (destination, paths) = recording_destination().await;
+    let listener = mimic_sidecar::listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let post = async |path: &str| {
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!("POST {path} HTTP/1.1\r\nHost: partner.test\r\n");
+        c.write_all(format!("{head}Connection: close\r\nContent-Length: 2\r\n\r\n{{}}").as_bytes())
+            .await
+            .unwrap();
+        c
+    };
+    for i in 0..5 {
+        drop(post(&format!("/left-{i}")).await);
+    }
+    let mut waits = post("/waits").await;
+
+    let mut metrics = Metrics::new("sidecar", "test");
+    let tunnel = TunnelMetrics::register(&mut metrics);
+    let shared = Arc::new(Shared::new(
+        vec![addr],
+        tunnel,
+        Arc::new(move |_| Ok(destination)),
+    ));
+    serve_waiting(&listener, Direction::Outbound, &shared).unwrap();
+    spawn_listener(listener, Direction::Outbound, shared);
+
+    let answer = read_all(&mut waits).await.unwrap();
+    assert!(answer.starts_with(b"HTTP/1.1 200"), "the client that waits");
+    // After the start, a client that closes only its sending side is served.
+    let mut half = post("/half-closed").await;
+    half.shutdown().await.unwrap();
+    let answer = read_all(&mut half).await.unwrap();
+    assert!(answer.starts_with(b"HTTP/1.1 200"), "the half-closed one");
+
+    // The other requests had the time to arrive.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(*paths.lock().unwrap(), ["/waits", "/half-closed"]);
+    let lines = logs.messages("connections waited for the sidecar").await;
+    let counts = lines
+        .iter()
+        .find(|l| l["waited"] == 6)
+        .map(|l| (&l["direction"], &l["left"]));
+    assert_eq!(counts, Some((&json!("outbound"), &json!(5))));
+}
+
+#[test]
+fn vm_19_wrong_sockets_exit_2_before_a_listener_serves() {
+    let cert = controller_cert_dns_only("mimic.mimic-system.svc");
+    let dir = tempfile::tempdir().unwrap();
+    let auth_file = dir.path().join("auth-cred");
+    fs::write(&auth_file, "vm19-cred").unwrap();
+    let (inbound, inbound_addr) = listening_socket();
+    let (outbound, outbound_addr) = listening_socket();
+    let (other, _) = listening_socket();
+    let file: OwnedFd = fs::File::open(&auth_file).unwrap().into();
+    let udp: OwnedFd = std::net::UdpSocket::bind(outbound_addr).unwrap().into();
+    let unix: OwnedFd = UnixListener::bind(dir.path().join("listen.sock"))
+        .unwrap()
+        .into();
+    let silent: OwnedFd = {
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None);
+        let socket = socket.unwrap();
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        socket.bind(&any.into()).unwrap();
+        socket.into()
+    };
+    let (inbound_env, outbound_env) = (inbound_addr.to_string(), outbound_addr.to_string());
+    let good = [&inbound, &outbound];
+    let name = "mimic-sidecar.socket";
+    let two = format!("{name}:{name}");
+    let three = format!("{two}:{name}");
+    let seventeen = vec![name; 17].join(":");
+    let absent = ["LISTEN_FDS", "no socket for", &outbound_env];
+
+    // (LISTEN_PID, LISTEN_FDS, LISTEN_FDNAMES, descriptors, the words of the message)
+    type Case<'a> = (&'a str, &'a str, &'a str, Vec<&'a OwnedFd>, &'a [&'a str]);
+    let cases: Vec<Case> = vec![
+        ("1", "2", &two, good.to_vec(), &["LISTEN_PID"]),
+        ("", "2", &two, good.to_vec(), &["LISTEN_PID"]),
+        ("self", "0", &two, good.to_vec(), &["LISTEN_FDS"]),
+        ("self", "two", &two, good.to_vec(), &["LISTEN_FDS"]),
+        (
+            "self",
+            "17",
+            &seventeen,
+            good.to_vec(),
+            &["LISTEN_FDS=\"17\""],
+        ),
+        ("self", "1", &two, good.to_vec(), &["LISTEN_FDNAMES"]),
+        ("self", "2", "", good.to_vec(), &["LISTEN_FDNAMES"]),
+        (
+            "self",
+            "2",
+            "mimic-sidecar.socket:other",
+            good.to_vec(),
+            &["LISTEN_FDNAMES"],
+        ),
+        (
+            "self",
+            "3",
+            &three,
+            good.to_vec(),
+            &["LISTEN_FDS", "descriptor 5"],
+        ),
+        (
+            "self",
+            "2",
+            &two,
+            vec![&inbound, &file],
+            &[
+                "LISTEN_FDS",
+                "descriptor 4",
+                "not a TCP socket that listens",
+            ],
+        ),
+        (
+            "self",
+            "2",
+            &two,
+            vec![&inbound, &udp],
+            &[
+                "LISTEN_FDS",
+                "descriptor 4",
+                "not a TCP socket that listens",
+            ],
+        ),
+        (
+            "self",
+            "2",
+            &two,
+            vec![&unix, &outbound],
+            &[
+                "LISTEN_FDS",
+                "descriptor 3",
+                "not a TCP socket that listens",
+            ],
+        ),
+        (
+            "self",
+            "2",
+            &two,
+            vec![&inbound, &silent],
+            &[
+                "LISTEN_FDS",
+                "descriptor 4",
+                "not a TCP socket that listens",
+            ],
+        ),
+        (
+            "self",
+            "3",
+            &three,
+            vec![&inbound, &outbound, &other],
+            &["LISTEN_FDS", "descriptor 5", "not in"],
+        ),
+        (
+            "self",
+            "3",
+            &three,
+            vec![&inbound, &outbound, &inbound],
+            &["LISTEN_FDS", "descriptor 5", "two times"],
+        ),
+        ("self", "1", name, vec![&inbound], &absent),
+    ];
+    for (pid, count, names, sockets, words) in cases {
+        let fds = listen_env(&sockets);
+        let mut env = base_external_env(
+            "https://127.0.0.1:18445",
+            &cert.ca_pem,
+            auth_file.to_str().unwrap(),
+            dir.path().to_str().unwrap(),
+        );
+        env.retain(|(k, _)| !matches!(*k, "MIMIC_INBOUND_ADDRS" | "MIMIC_OUTBOUND_ADDRS"));
+        env.extend([
+            ("MIMIC_INBOUND_ADDRS", inbound_env.as_str()),
+            ("MIMIC_OUTBOUND_ADDRS", outbound_env.as_str()),
+            ("FDS", fds.as_str()),
+            ("LISTEN_PID", pid),
+            ("LISTEN_FDS", count),
+            ("LISTEN_FDNAMES", names),
+        ]);
+        let case = format!("pid {pid:?}, count {count:?}, names {names:?}, want {words:?}");
+        let (status, out, err) = run_within("bash", &["-c", PASS_FDS, BIN], &env, TIMEOUT);
+        assert_eq!(status.code(), Some(2), "{case}: {err}");
+        for word in words {
+            assert!(err.contains(word), "{case}: {err}");
+        }
+        assert!(!out.contains("listening"), "{case}: {out}");
+    }
+}
+
+#[test]
+fn vm_19_role_sidecar_ignores_the_variables_of_systemd() {
+    let _logs = capture_logs();
+    let mut side = Process::spawn(
+        BIN,
+        &[
+            ("MIMIC_ADMIN_ADDR", "127.0.0.1:0"),
+            ("MIMIC_INBOUND_ADDRS", "127.0.0.1:0"),
+            ("MIMIC_OUTBOUND_ADDRS", "127.0.0.1:0"),
+            ("MIMIC_SHUTDOWN_GRACE", "2s"),
+            ("LISTEN_PID", "1"),
+            ("LISTEN_FDS", "two"),
+        ],
+    );
+    let admin = side.admin_addr();
+    wait_status(admin, "/readyz", 200, Duration::from_secs(5));
 }
 
 #[test]
