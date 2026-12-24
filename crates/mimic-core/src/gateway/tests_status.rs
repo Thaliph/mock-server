@@ -248,7 +248,13 @@ fn gw_127_only_a_generation_that_is_not_programmed_waits_for_the_rollout() {
         ("new port, done", held("True", 1), &done, false, false),
         ("still pending", held("False", 2), &rolling, false, true),
         ("new image", held("True", 2), &rolling, false, false),
-        ("new image, not seen yet", held("True", 2), &done, true, false),
+        (
+            "new image, not seen yet",
+            held("True", 2),
+            &done,
+            true,
+            false,
+        ),
     ];
     for (case, observed, deployment, stale, want) in cases {
         let g = Gateway {
