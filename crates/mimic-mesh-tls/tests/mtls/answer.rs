@@ -188,11 +188,11 @@ fn authority(change: impl FnOnce(&mut CertificateParams)) -> Authority {
 fn mtl_10_a_root_that_is_not_a_ca_is_refused() {
     let valid = Authority::new();
     for is_ca in [IsCa::NoCa, IsCa::ExplicitNoCa] {
-        let other = authority(|p| p.is_ca = is_ca.clone());
+        let other = authority(|p| p.is_ca = is_ca);
         assert_eq!(changed(&other, |_| {}), "a root is not a CA", "{is_ca:?}");
         // Also beside the valid root of the leaf, and also after its end.
         let expired = authority(|p| {
-            p.is_ca = is_ca.clone();
+            p.is_ca = is_ca;
             p.not_after = at(NOW);
         });
         for other in [other, expired] {

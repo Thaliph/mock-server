@@ -13,8 +13,11 @@ mod reason;
 
 pub use credentials::Credentials;
 pub use key::MeshKey;
-pub use peer::{Trust, leaf_identity};
-pub use reason::Reason;
+pub use peer::leaf_identity;
+// For the fuzz target.
+#[doc(hidden)]
+pub use peer::Trust;
+pub use reason::failure_reason;
 
 /// The ALPN protocol name of a mesh connection.
 pub const ALPN: &[u8] = b"mimic-mesh/1";

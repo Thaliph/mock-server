@@ -79,7 +79,7 @@ on a machine, never two. Agents do not run them; the main session runs them one 
 | `crates/mimic-runtime` | Configuration, logs, metrics, health, shutdown |
 | `crates/mimic-sidecar` | The proxy and the discovery recorder / shipper |
 | `crates/mimic-controller` | Webhook, `MimicWorkload` cache, sidecar API, Valkey store, read API, status |
-| `crates/mimic-mesh-tls` | TLS of the mesh connections, shared by the processes: identity and certificate checks. No process uses it yet |
+| `crates/mimic-mesh-tls` | TLS of the mesh connections, shared by the processes: identity and certificate checks |
 | `crates/mimic-init`, `crates/mimic-trust` | Init containers |
 | `deploy/helm/mimic` | The Helm chart |
 | `images/`, `Dockerfile` | Pinned images (controller/sidecar, init, e2e app) |

@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mimic_core::mesh::identity::{Account, Identity, TrustDomain};
+use mimic_core::mesh::tls::Reason;
+use mimic_core::proxy::tls::Validity;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::verify_server_cert_signed_by_trust_anchor;
 use rustls::crypto::{WebPkiSupportedAlgorithms, ring, verify_tls13_signature};
@@ -21,8 +23,9 @@ use x509_parser::certificate::X509Certificate;
 use x509_parser::extensions::{GeneralName, SubjectAlternativeName};
 use x509_parser::oid_registry::OID_X509_EXT_SUBJECT_ALT_NAME;
 use x509_parser::prelude::FromDer;
+use x509_parser::time::ASN1Time;
 
-use crate::reason::Reason;
+use crate::reason::{failure_reason, refusal};
 
 /// The most roots of an answer (spec §7.13 "The mesh authority").
 const MAX_ROOTS: usize = 4;
@@ -37,14 +40,26 @@ pub struct Trust {
 }
 
 impl Trust {
-    /// Trusts the 1 to 4 certificates of `roots` (PEM).
-    pub fn new(roots: &str, trust_domain: TrustDomain) -> Result<Trust, &'static str> {
-        let certificates = certificates(roots, MAX_ROOTS)
-            .filter(|roots| !roots.is_empty())
-            .ok_or("the answer does not hold 1 to 4 roots")?;
+    /// Trusts those of the 1 to 4 certificates of `roots` (PEM) that did not expire at `now` (Unix
+    /// seconds). Each one must be a CA. `webpki` examines neither of the two for a root.
+    pub fn new(roots: &str, trust_domain: TrustDomain, now: u64) -> Result<Trust, &'static str> {
+        let certificates =
+            certificates(roots, MAX_ROOTS).ok_or("the answer does not hold 1 to 4 roots")?;
         let mut store = RootCertStore::empty();
         for root in certificates {
-            store.add(root).map_err(|_| "a root does not parse")?;
+            let (_, cert) =
+                X509Certificate::from_der(&root).map_err(|_| "a root does not parse")?;
+            if !matches!(cert.basic_constraints(), Ok(Some(ext)) if ext.value.ca) {
+                return Err("a root is not a CA");
+            }
+            // An old root can stay beside the new one: alone, it must not stop the renewals. A root
+            // that is not valid yet shows a late clock, and the dates of each leaf are checked.
+            if now < validity(&cert).not_after {
+                store.add(root).map_err(|_| "a root does not parse")?;
+            }
+        }
+        if store.is_empty() {
+            return Err("each root expired");
         }
         let roots = Arc::new(store);
         let provider = Arc::new(ring::default_provider());
@@ -66,7 +81,7 @@ impl Trust {
         // length of a root: the other certificates of the peer are never used.
         self.callers
             .verify_client_cert(&CertificateDer::from(leaf), &[], unix(now))
-            .map_err(|e| Reason::of(&e))?;
+            .map_err(|e| failure_reason(&e))?;
         self.account(leaf)
     }
 
@@ -89,7 +104,7 @@ impl Trust {
                     self.algorithms.all,
                 )
             })
-            .map_err(|e| Reason::of(&e))?;
+            .map_err(|e| failure_reason(&e))?;
         let account = self.account(leaf)?;
         if !expected.contains(&account) {
             return Err(Reason::IdentityMismatch);
@@ -134,13 +149,23 @@ fn unix(now: u64) -> UnixTime {
     UnixTime::since_unix_epoch(Duration::from_secs(now))
 }
 
-/// The certificates of `pem`. `None` if there are more than `max`, or if the PEM is not valid.
+/// The 1 to `max` certificates of `pem`. `None` for another number, or if the PEM is not valid.
 pub(crate) fn certificates(pem: &str, max: usize) -> Option<Vec<CertificateDer<'static>>> {
     let certificates: Vec<_> = CertificateDer::pem_slice_iter(pem.as_bytes())
         .take(max + 1)
         .collect::<Result<_, _>>()
         .ok()?;
-    (certificates.len() <= max).then_some(certificates)
+    (1..=max)
+        .contains(&certificates.len())
+        .then_some(certificates)
+}
+
+pub(crate) fn validity(cert: &X509Certificate) -> Validity {
+    let unix = |time: ASN1Time| u64::try_from(time.timestamp()).unwrap_or(0);
+    Validity {
+        not_before: unix(cert.validity().not_before),
+        not_after: unix(cert.validity().not_after),
+    }
 }
 
 /// The identity in the certificate `leaf` (DER), if its SAN is exactly one entry, a SPIFFE ID.
@@ -184,7 +209,9 @@ impl ClientCertVerifier for CallerVerifier {
         _intermediates: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
-        self.0.check_caller(end_entity, now.as_secs())?;
+        self.0
+            .check_caller(end_entity, now.as_secs())
+            .map_err(refusal)?;
         Ok(ClientCertVerified::assertion())
     }
 
@@ -229,7 +256,8 @@ impl ServerCertVerifier for ReceiverVerifier {
         now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
         self.trust
-            .check_receiver(end_entity, &self.expected, now.as_secs())?;
+            .check_receiver(end_entity, &self.expected, now.as_secs())
+            .map_err(refusal)?;
         Ok(ServerCertVerified::assertion())
     }
 

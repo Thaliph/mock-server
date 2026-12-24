@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use mimic_core::mesh::identity::{Account, Identity};
+use mimic_core::mesh::tls::Reason;
 use mimic_core::proxy::tls::Validity;
 use rustls::client::Resumption;
 use rustls::crypto::ring;
@@ -19,8 +20,7 @@ use x509_parser::prelude::FromDer;
 
 use crate::ALPN;
 use crate::key::MeshKey;
-use crate::peer::{CallerVerifier, ReceiverVerifier, Trust, certificates, identity};
-use crate::reason::Reason;
+use crate::peer::{CallerVerifier, ReceiverVerifier, Trust, certificates, identity, validity};
 
 /// The longest time from `notBefore` to `notAfter`: 1 h before the issuance and 24 h after it.
 const MAX_LIFETIME: u64 = 25 * 3600;
@@ -46,9 +46,8 @@ impl Credentials {
         roots: &str,
         now: u64,
     ) -> Result<Credentials, &'static str> {
-        let chain = certificates(certificate, 1)
-            .filter(|chain| !chain.is_empty())
-            .ok_or("the answer does not hold one certificate")?;
+        let chain =
+            certificates(certificate, 1).ok_or("the answer does not hold one certificate")?;
         let leaf = &chain[0];
         let (_, cert) =
             X509Certificate::from_der(leaf).map_err(|_| "the certificate does not parse")?;
@@ -56,8 +55,8 @@ impl Credentials {
         if cert.public_key().raw != key.public_key() {
             return Err("the certificate is for another key");
         }
-        let trust = Trust::new(roots, identity.trust_domain.clone())?;
-        if now >= validity.not_after {
+        let trust = Trust::new(roots, identity.trust_domain.clone(), now)?;
+        if !validity.usable(now) {
             return Err(Reason::Expired.label());
         }
         // The two sides use the certificate, so it must pass the check of each one.
@@ -84,6 +83,9 @@ impl Credentials {
 
     /// The configuration of the inbound side: it accepts each account of the mesh, and refuses a
     /// caller with no certificate. `clock` gives the time of the check.
+    ///
+    /// `rustls` accepts a caller that offers no ALPN protocol. The owner of the connection must
+    /// refuse it after the handshake, when `alpn_protocol()` is not [`ALPN`].
     pub fn receiver(&self, clock: Arc<dyn TimeProvider>) -> Result<ServerConfig, Error> {
         let mut config =
             ServerConfig::builder_with_details(Arc::new(ring::default_provider()), clock)
@@ -101,8 +103,8 @@ impl Credentials {
     /// The configuration of the outbound side: the receiver must have one of the `expected`
     /// accounts. `clock` gives the time of the check. The name that a connection needs is not used.
     ///
-    /// `rustls` accepts a receiver that selects no ALPN protocol. The owner of the connection sees
-    /// it in `alpn_protocol()`.
+    /// `rustls` accepts a receiver that selects no ALPN protocol. The owner of the connection must
+    /// refuse it after the handshake, when `alpn_protocol()` is not [`ALPN`].
     pub fn caller(
         &self,
         expected: BTreeSet<Account>,
@@ -163,11 +165,7 @@ fn check_form(cert: &X509Certificate) -> Result<(Identity, Validity), &'static s
     if !matches!(cert.extended_key_usage(), Ok(Some(ext)) if *ext.value == both) {
         return Err("the extended key usage is not serverAuth and clientAuth");
     }
-    let unix = |time: x509_parser::time::ASN1Time| u64::try_from(time.timestamp()).unwrap_or(0);
-    let validity = Validity {
-        not_before: unix(cert.validity().not_before),
-        not_after: unix(cert.validity().not_after),
-    };
+    let validity = validity(cert);
     if validity.not_after.saturating_sub(validity.not_before) > MAX_LIFETIME {
         return Err("the lifetime is longer than 25 h");
     }

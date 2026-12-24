@@ -38,7 +38,7 @@ mimic shows the HTTP and gRPC APIs of a service and the external calls that it m
 | `crates/mimic-core` | Pure logic: parsers, matching, routing, redaction. No I/O |
 | `crates/mimic-sidecar` | The proxy beside the application |
 | `crates/mimic-controller` | Webhook, API for the sidecars, storage in Valkey, UI |
-| `crates/mimic-mesh-tls` | The TLS of the mesh connections that the processes share (spec §7.13). No I/O. No process uses it yet |
+| `crates/mimic-mesh-tls` | The TLS of the mesh connections that the processes share (spec §7.13). No I/O |
 | `crates/mimic-init`, `mimic-trust`, `mimic-load`, `mimic-runtime` | Redirect rules, trust store, load tests, shared process code |
 | `deploy/helm/mimic`, `examples/docker-compose` | The two ways to install it with containers |
 | `scripts/` | Checks, e2e suites, release. CI runs the same scripts |
@@ -69,6 +69,7 @@ This repository is collaboratively developed by **Claude Code** and **Google Ant
 - **Crate layering**:
   - `crates/mimic-core` stays pure: no `tokio`, no I/O, no wall clock.
   - `crates/mimic-runtime` owns shared process plumbing (config, JSON logs, Prometheus metrics, admin/health, graceful shutdown).
+  - `crates/mimic-mesh-tls` owns the TLS of the mesh connections: keys, checks of certificates, `rustls` configurations. No I/O; the time is an input.
   - Binaries (`mimic-sidecar`, `mimic-controller`, `mimic-init`, `mimic-trust`, `mimic-load`) are thin adapters.
 - **Determinism**: Use `BTreeMap` / `BTreeSet`, never `HashMap` / `HashSet`, in any serialised output.
 - **12-factor runtime**: Configuration from `MIMIC_*` environment variables only (invalid value exits with code `2`), structured JSON logs on stdout, stateless processes (hot state in Valkey), graceful `SIGTERM`.

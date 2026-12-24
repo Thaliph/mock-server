@@ -27,7 +27,7 @@ fn mtl_21_the_seed_certificate_passes_each_check() {
     assert_eq!(text("spiffe_id"), CART);
     let leaf = seed("leaf");
     assert_eq!(leaf_identity(&leaf), Some(id.clone()));
-    let trust = Trust::new(&text("root_pem"), id.trust_domain.clone()).unwrap();
+    let trust = Trust::new(&text("root_pem"), id.trust_domain.clone(), NOW).unwrap();
     assert_eq!(trust.check_caller(&leaf, NOW), Ok(id.account.clone()));
     let expected = BTreeSet::from([account(CART), account(PAY)]);
     assert_eq!(
@@ -43,7 +43,7 @@ fn mtl_21_the_seed_certificate_passes_each_check() {
 #[test]
 fn mtl_21_no_changed_byte_gives_another_identity() {
     let id = Identity::parse(CART).unwrap();
-    let trust = Trust::new(&text("root_pem"), id.trust_domain.clone()).unwrap();
+    let trust = Trust::new(&text("root_pem"), id.trust_domain.clone(), NOW).unwrap();
     let leaf = seed("leaf");
     let mut names = 0;
     for at in 0..leaf.len() {
@@ -65,4 +65,31 @@ fn mtl_21_no_changed_byte_gives_another_identity() {
         assert_eq!(leaf_identity(&leaf[..end]), None, "{end} bytes");
         assert!(trust.check_caller(&leaf[..end], NOW).is_err());
     }
+}
+
+#[test]
+fn mtl_21_no_changed_root_gives_another_identity() {
+    let id = Identity::parse(CART).unwrap();
+    let (root, leaf) = (text("root_pem"), seed("leaf"));
+    let check = |roots: &str| {
+        Trust::new(roots, id.trust_domain.clone(), NOW)
+            .map(|trust| trust.check_caller(&leaf, NOW).ok())
+    };
+    let (mut refused, mut trusted, mut others) = (0, 0, 0);
+    for at in 0..root.len() {
+        for value in [b'A', b'/', b'-', b'\n', 0x80] {
+            let mut changed = root.clone().into_bytes();
+            changed[at] = value;
+            match check(&String::from_utf8_lossy(&changed)) {
+                Err(_) => refused += 1,
+                Ok(None) => others += 1,
+                Ok(Some(account)) => {
+                    assert_eq!(account, id.account, "byte {at}");
+                    trusted += 1;
+                }
+            }
+        }
+    }
+    // The changes reach each result: no root, another root, and the root of the seed.
+    assert!(refused > 0 && others > 0 && trusted > 0);
 }

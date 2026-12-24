@@ -1,10 +1,10 @@
 //! MTL-20: the two sides of a mesh connection, against a table of certificates.
 
-use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::sync::Arc;
 
-use mimic_mesh_tls::{ALPN, Credentials, MeshKey, Reason, leaf_identity};
+use mimic_core::mesh::tls::Reason;
+use mimic_mesh_tls::{ALPN, Credentials, MeshKey, failure_reason, leaf_identity};
 use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
 use rustls::pki_types::ServerName;
 use rustls::server::Acceptor;
@@ -43,7 +43,7 @@ impl Side {
     }
 
     fn reason(&self) -> Option<Reason> {
-        self.error.as_ref().map(Reason::of)
+        self.error.as_ref().map(failure_reason)
     }
 }
 
@@ -382,6 +382,21 @@ fn mtl_20_tls_1_2_and_another_alpn_are_a_protocol_failure() {
 }
 
 #[test]
+fn mtl_20_a_peer_with_no_alpn_shows_in_the_connection() {
+    // `rustls` does not refuse it: the owner of the connection must.
+    let authority = Authority::new();
+    let own = authority.credentials(CART);
+    let mut silent = peer::caller(Some(authority.certify(&leaf(PAY))), TLS13);
+    silent.alpn_protocols.clear();
+    let (_, server) = connect(&Arc::new(silent), &receiver(&own));
+    assert_eq!((server.error, server.alpn), (None, None));
+    let mut silent = peer::receiver(authority.certify(&leaf(PAY)), TLS13);
+    silent.alpn_protocols.clear();
+    let (client, _) = connect(&caller(&own, &[PAY]), &Arc::new(silent));
+    assert_eq!((client.error, client.alpn), (None, None));
+}
+
+#[test]
 fn mtl_20_a_caller_refuses_a_valid_leaf_of_another_account() {
     let authority = Authority::new();
     let (cart, pay) = (authority.credentials(CART), authority.credentials(PAY));
@@ -465,21 +480,4 @@ fn mtl_20_the_roots_of_a_change_of_the_authority_are_trusted_together() {
         let (client, server) = connect(&caller(from, &[expected]), &receiver(to));
         assert_eq!((client.error, server.error), (None, None));
     }
-}
-
-#[test]
-fn mtl_20_the_reasons_have_the_names_of_the_metric() {
-    let names = [
-        (Reason::Expired, "expired"),
-        (Reason::Untrusted, "untrusted"),
-        (Reason::InvalidIdentity, "invalid_identity"),
-        (Reason::IdentityMismatch, "identity_mismatch"),
-        (Reason::Protocol, "protocol"),
-    ];
-    for (reason, name) in names {
-        assert_eq!(reason.label(), name);
-        assert_eq!(reason.to_string(), name);
-    }
-    let labels: BTreeSet<_> = names.iter().map(|(r, _)| r.label()).collect();
-    assert_eq!(labels.len(), names.len());
 }

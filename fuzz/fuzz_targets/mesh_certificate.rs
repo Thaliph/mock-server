@@ -1,17 +1,18 @@
 //! Fuzz target for the check of a mesh certificate and the parser of SPIFFE IDs (spec MTL-21,
 //! §7.13).
 //!
-//! The input is read four ways:
+//! The input is read five ways:
 //!
 //! 1. as a SPIFFE ID: a name that the parser accepts is written back with the same bytes;
 //! 2. as the certificate (DER) of a peer, on the two sides;
 //! 3. as the answer of the controller (PEM), for the certificate and for the roots;
-//! 4. as writes over the seed certificate, its PEM and the PEM of its root (every three bytes: two
+//! 4. as the roots (PEM) of a process that checks the seed certificate;
+//! 5. as writes over the seed certificate, its PEM and the PEM of its root (every three bytes: two
 //!    of position, one of value), which go through the same paths.
 //!
 //! Nothing panics. A certificate that passes the check of a peer has the account of the seed,
-//! because nobody can sign another one here. `crates/mimic-mesh-tls/tests/mtls/seeds.rs` shows
-//! that the seed passes each check.
+//! because nobody can sign another one here, whatever the roots are.
+//! `crates/mimic-mesh-tls/tests/mtls/seeds.rs` shows that the seed passes each check.
 
 #![no_main]
 
@@ -31,7 +32,7 @@ const NOW: u64 = 1_800_000_000;
 
 static SEED: LazyLock<Identity> = LazyLock::new(|| Identity::parse(ID).expect("a SPIFFE ID"));
 static TRUST: LazyLock<Trust> =
-    LazyLock::new(|| Trust::new(ROOT_PEM, SEED.trust_domain.clone()).expect("a root"));
+    LazyLock::new(|| Trust::new(ROOT_PEM, SEED.trust_domain.clone(), NOW).expect("a root"));
 static KEY: LazyLock<MeshKey> = LazyLock::new(|| MeshKey::generate().expect("a key pair"));
 
 fn name(text: &str) {
@@ -55,6 +56,14 @@ fn certificate(der: &[u8]) {
     ]
     .into_iter()
     .flatten()
+    {
+        assert!(account == SEED.account, "a signed account does not change");
+    }
+}
+
+fn roots(text: &str) {
+    if let Ok(trust) = Trust::new(text, SEED.trust_domain.clone(), NOW)
+        && let Ok(account) = trust.check_caller(LEAF, NOW)
     {
         assert!(account == SEED.account, "a signed account does not change");
     }
@@ -85,8 +94,12 @@ fuzz_target!(|data: &[u8]| {
     certificate(&written(LEAF, data));
     answer(&text, ROOT_PEM);
     answer(LEAF_PEM, &text);
+    roots(&text);
+    let root = written(ROOT_PEM.as_bytes(), data);
+    let root = String::from_utf8_lossy(&root);
+    roots(&root);
     answer(
         &String::from_utf8_lossy(&written(LEAF_PEM.as_bytes(), data)),
-        &String::from_utf8_lossy(&written(ROOT_PEM.as_bytes(), data)),
+        &root,
     );
 });

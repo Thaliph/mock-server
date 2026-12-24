@@ -1,8 +1,9 @@
-//! MTL-08: the renewal time and the retry delays of the mesh certificate.
+//! MTL-08: the renewal time and the retry delays of the mesh certificate. MTL-20: the names of the
+//! reasons.
 
 use std::time::Duration;
 
-use super::tls::{renewal_delay, retry_delay};
+use super::tls::{Reason, renewal_delay, retry_delay};
 use crate::proxy::tls::Backoff;
 
 const NOW: u64 = 1_800_000_000;
@@ -80,4 +81,18 @@ fn mtl_08_only_a_longer_retry_after_replaces_the_delay() {
     assert_eq!(retry_delay(secs(4), 0.5, Some(secs(30))), secs(30));
     assert_eq!(retry_delay(secs(4), 0.5, Some(secs(1))), secs(2));
     assert_eq!(retry_delay(secs(4), 0.5, Some(Duration::ZERO)), secs(2));
+}
+
+#[test]
+fn mtl_20_the_reasons_have_the_names_of_the_metric() {
+    for (reason, name) in [
+        (Reason::Expired, "expired"),
+        (Reason::Untrusted, "untrusted"),
+        (Reason::InvalidIdentity, "invalid_identity"),
+        (Reason::IdentityMismatch, "identity_mismatch"),
+        (Reason::Protocol, "protocol"),
+    ] {
+        assert_eq!(reason.label(), name);
+        assert_eq!(reason.to_string(), name);
+    }
 }
