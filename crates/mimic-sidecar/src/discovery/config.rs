@@ -126,13 +126,14 @@ fn redact_names(env: &Env) -> Result<Vec<String>, ConfigError> {
     let Some(value) = env.optional(REDACT_NAMES_VAR) else {
         return Ok(Vec::new());
     };
+    parse_names(value).map_err(|reason| ConfigError::invalid(REDACT_NAMES_VAR, value, reason))
+}
+
+/// The names of a comma-separated list.
+pub(crate) fn parse_names(value: &str) -> Result<Vec<String>, String> {
     let names: Vec<String> = value.split(',').map(|n| n.trim().to_string()).collect();
     if names.len() > MAX_REDACT_NAMES {
-        return Err(ConfigError::invalid(
-            REDACT_NAMES_VAR,
-            value,
-            format!("at most {MAX_REDACT_NAMES} names"),
-        ));
+        return Err(format!("at most {MAX_REDACT_NAMES} names"));
     }
     let valid = |n: &String| {
         (1..=MAX_REDACT_NAME_LEN).contains(&n.len())
@@ -140,12 +141,8 @@ fn redact_names(env: &Env) -> Result<Vec<String>, ConfigError> {
                 .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
     };
     if let Some(bad) = names.iter().find(|n| !valid(n)) {
-        return Err(ConfigError::invalid(
-            REDACT_NAMES_VAR,
-            value,
-            format!(
-                "{bad:?}: a name is 1 to {MAX_REDACT_NAME_LEN} characters of a-z, 0-9, - and _"
-            ),
+        return Err(format!(
+            "{bad:?}: a name is 1 to {MAX_REDACT_NAME_LEN} characters of a-z, 0-9, - and _"
         ));
     }
     Ok(names)

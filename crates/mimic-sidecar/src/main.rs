@@ -193,7 +193,7 @@ async fn run(
     tunnel: TunnelConfig,
     probes: Probes,
     tls: TlsConfig,
-    (discovery, ship, egress, mode, pod): (
+    (discovery, ship, egress, mut mode, pod): (
         DiscoveryConfig,
         ShipConfig,
         EgressConfig,
@@ -213,6 +213,7 @@ async fn run(
     let ca_metrics = CaMetrics::register(&mut metrics);
     let tls_metrics = TlsMetrics::register(&mut metrics);
     let redactor = discovery.redactor();
+    mode.redact_names = discovery.redact_names.clone();
     let discovery = Discovery::start(&discovery, pod)?;
     discovery.register(&mut metrics);
     let shipper = discovery.shipper(ship).map_err(std::io::Error::other)?;
@@ -220,7 +221,10 @@ async fn run(
     egress_metrics.register(&mut metrics);
     let max_pending = mode.max_pending;
     let passthrough = mode.passthrough.clone();
+    mode.exclusions = tls.exclusions.clone();
+    mode.external = external.is_some();
     let mode = ModeState::start(&mode, &mut metrics).await;
+    discovery.follow(mode.clone());
     // With the mesh off nothing of it exists: no state, no metric, no classification.
     let mesh_state = if mesh.enabled {
         let state = MeshState::new(&mesh);
@@ -239,7 +243,7 @@ async fn run(
     // In mode `none` nothing is recorded (spec §3).
     let recording = mode.recording();
     let load = load.map(|config| Marker::new(config, mode.clone(), &mut metrics));
-    let snapshot = Snapshot::new(mode);
+    let snapshot = Snapshot::new(mode.clone());
     snapshot
         .restore(&egress.state_file, egress.max_bytes, &egress_metrics)
         .await;
@@ -269,7 +273,8 @@ async fn run(
         tls::SYSTEM_STORES.iter().map(Into::into).collect(),
         tls.trust_dir.clone(),
         tls_metrics,
-    );
+    )
+    .following(mode);
 
     // The listeners are bound before the admin listener serves, so `/readyz` answers 200 only
     // once they accept connections.

@@ -354,6 +354,8 @@ output of `kubectl get mimicworkloads -o json` is a valid file, if no item has `
 | `mock.match`, `mock.latencyFactor` | See [Mock mode](Mock-mode). |
 | `mock.tcp` | `relay` (default) or `refuse`: see [Databases, brokers and WebSockets](#databases-brokers-and-websockets). |
 | `mock.asset` | The digest of a pinned recording. Without it, `mock` uses all recorded calls. |
+| `mock.passthrough` | Destinations that stay real in `mock`: see [Databases, brokers and WebSockets](#databases-brokers-and-websockets). |
+| `tls.exclude` | Names that mimic does not decrypt: see [TLS interception](TLS-interception). |
 | `mock.assetImport` | `true`: you can import a recording for this service. |
 | `discovery.redact` | More names of fields to hide: see [Discovery and redaction](Discovery-and-redaction). |
 
@@ -379,17 +381,20 @@ connection. In `mock`:
 
 [Databases and other TCP protocols](Mock-mode#databases-and-other-tcp-protocols) has the list of the protocols.
 
-To keep one destination real in `mock`, add a variable to `<svc>-mimic` in the override file, then do
-`docker compose up -d --wait`:
+To keep some destinations real in `mock`, add them to `mimic/workloads.json`. A restart is not necessary:
 
-```yaml
-    environment:
-      MIMIC_MOCK_PASSTHROUGH: events,172.30.0.10   # a host name for HTTP, WebSocket and TLS; an IP address for a database
+```json
+"mock": { "tcp": "refuse", "passthrough": ["events", "172.30.0.10"] }
 ```
 
-A database connection carries no host name, so only the IP address works for it. The keys `mock.passthrough` and
-`tls.exclude` of `mimic/workloads.json` have no effect in this mode. Use the variables `MIMIC_MOCK_PASSTHROUGH` and
-`MIMIC_TLS_EXCLUDE` of `<svc>-mimic`.
+Use a host name for HTTP, WebSocket and TLS. A database connection carries no host name, so only the IP address works
+for it.
+
+The sidecar does not save this list. After a restart, until it reaches the controller, it decrypts no TLS, records
+nothing, and mocks or closes the calls to these destinations like the other calls. If a destination must stay real also when the controller is down, set
+`MIMIC_MOCK_PASSTHROUGH: events,172.30.0.10` in `environment` of `<svc>-mimic`, then do `docker compose up -d --wait`. The
+entries of the variable and of the file add up. The same is true for `tls.exclude` and `MIMIC_TLS_EXCLUDE`, and for
+`discovery.redact` and `MIMIC_DISCOVERY_REDACT_NAMES`.
 
 ## Logs, metrics and APIs for a program
 
@@ -426,7 +431,7 @@ mimic refuses the calls of the service when it cannot process them. It does not 
 | Event | Result | What to do |
 |---|---|---|
 | The sidecar stops or restarts. | The calls from and to the service are refused until the sidecar runs again. HTTP mocks then work at once. HTTPS mocks wait for the controller, at most about one minute. | Nothing. After `docker stop`, do `docker compose up -d`. |
-| Valkey does not start. | The controller waits for it, `docker compose up` fails, and the service does not start. | Read the log of `mimic-valkey`, or start the project without mimic. |
+| Valkey does not start. | After about one minute, `docker compose up` fails with `dependency failed to start: container …-mimic-valkey-1 is unhealthy`. The service does not start. | Read the log of `mimic-valkey` and repair the cause, then do `docker compose up -d`. Or start the project without mimic. |
 | The controller stops. | The sidecar keeps its mode and its recording. | Start it again. |
 | The holder restarts. | The service has no network, and its ports are refused. The project does not repair itself. | `docker compose restart` |
 | The daemon or the laptop restarts. | Some containers can stay stopped, or have no network. After a reboot, rootless Podman starts none of them. | `docker compose restart` |

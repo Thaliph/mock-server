@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The local mode with Docker Compose (#585, spec §12.52 DCP-13 to DCP-22): the example examples/docker-compose, and back
+# The local mode with Docker Compose (#585, spec §12.52 DCP-13 to DCP-23): the example examples/docker-compose, and back
 # as a second intercepted service. The commands of docs/wiki/Docker-Compose.md run first, as the page has them.
 # Usage: [IDLE=60] [E2E_RUNTIME=docker|podman] [SKIP_BUILD=0|1] [TAG=…] [IMAGE=…] [INIT_IMAGE=…] scripts/e2e-compose.sh
 # podman: rootless Podman 6 or later, with Docker Compose on an API socket that this script starts and stops.
@@ -565,6 +565,15 @@ wait_for 60 mocked || fail "dcp_21: MIMIC_MOCK_PASSTHROUGH: no mock"
 [[ $(tcp front tls cache) == ok ]] || fail "dcp_21: MIMIC_MOCK_PASSTHROUGH: no TLS connection"
 [[ $(tcp front first events) == fail* ]] || fail "dcp_21: refuse: the server that speaks first answers, and it is not in the list"
 dc up -d --wait >/dev/null 2>&1 || fail "dcp_21: the project does not start again"
+
+# The same list in the workloads file: the sidecar has no variable, and does not restart.
+wait_for 30 refused || fail "dcp_23: PostgreSQL answers with no list"
+set_front ".mock.passthrough = [\"$db_ip\", \"events\"]"
+kept() { [[ $(psql -c 'select 1') == 1 && $(tcp front ws events) == ok ]]; }
+wait_for 30 kept || fail "dcp_23: passthrough of the workloads file: no PostgreSQL or no WebSocket"
+set_front 'del(.mock.passthrough)'
+wait_for 30 refused || fail "dcp_23: PostgreSQL answers without the key"
+echo "ok dcp_23"
 
 for mode in none discovery; do
   set_front ".mode = \"$mode\" | del(.mock)"

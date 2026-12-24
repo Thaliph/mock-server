@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,7 +37,14 @@ pub struct EgressApi {
     pub addr: SocketAddr,
     pub ca_pem: String,
     pub seen: Pulls,
+    /// More headers of each answer.
+    extra: Arc<Mutex<Vec<Header>>>,
+    /// The status of each next answer.
+    pub status: Arc<AtomicU16>,
 }
+
+/// One header of an answer.
+pub type Header = (&'static str, String);
 
 fn tls_config() -> (ServerConfig, String) {
     let mut params = CertificateParams::default();
@@ -76,18 +84,24 @@ pub async fn egress_api(script: Vec<Headers>, fallback: Headers) -> EgressApi {
     let script: Arc<Mutex<VecDeque<Headers>>> = Arc::new(Mutex::new(script.into()));
     let seen: Pulls = Arc::default();
     let seen_in = seen.clone();
+    let extra: Arc<Mutex<Vec<Header>>> = Arc::default();
+    let extra_in = extra.clone();
+    let status = Arc::new(AtomicU16::new(304));
+    let status_in = status.clone();
     tokio::spawn(async move {
         loop {
             let Ok((tcp, _)) = listener.accept().await else {
                 return;
             };
             let (acceptor, script, seen) = (acceptor.clone(), script.clone(), seen_in.clone());
+            let (extra, status) = (extra_in.clone(), status_in.clone());
             tokio::spawn(async move {
                 let Ok(tls) = acceptor.accept(tcp).await else {
                     return;
                 };
                 let service = service_fn(move |request: Request<Incoming>| {
                     let (script, seen) = (script.clone(), seen.clone());
+                    let (extra, status) = (extra.clone(), status.clone());
                     async move {
                         let relayed = request
                             .headers()
@@ -98,11 +112,14 @@ pub async fn egress_api(script: Vec<Headers>, fallback: Headers) -> EgressApi {
                         seen.lock().unwrap().push((Instant::now(), relayed));
                         let (mode, tcp) = script.lock().unwrap().pop_front().unwrap_or(fallback);
                         let mut response = Response::builder()
-                            .status(304)
+                            .status(status.load(Ordering::SeqCst))
                             .header("etag", "\"1-aa\"")
                             .header("mimic-mode", mode);
                         if let Some(tcp) = tcp {
                             response = response.header("mimic-mock-tcp", tcp);
+                        }
+                        for (name, value) in extra.lock().unwrap().iter() {
+                            response = response.header(*name, value);
                         }
                         let body = Full::new(Bytes::new()).map_err(|e| match e {}).boxed();
                         Ok::<_, std::convert::Infallible>(response.body(body).unwrap())
@@ -114,12 +131,32 @@ pub async fn egress_api(script: Vec<Headers>, fallback: Headers) -> EgressApi {
             });
         }
     });
-    EgressApi { addr, ca_pem, seen }
+    EgressApi {
+        addr,
+        ca_pem,
+        seen,
+        extra,
+        status,
+    }
 }
 
 impl EgressApi {
     pub fn count(&self) -> usize {
         self.seen.lock().unwrap().len()
+    }
+
+    /// Adds `headers` to each next answer, and returns when the sidecar applied one of them.
+    pub async fn answer_with(&self, headers: Vec<Header>) {
+        *self.extra.lock().unwrap() = headers;
+        // Pulls are serial: at the second one, the answer of the first one is applied.
+        let applied = self.count() + 2;
+        for _ in 0..500 {
+            if self.count() >= applied {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no pull in 5 s");
     }
 }
 

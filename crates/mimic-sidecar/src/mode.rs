@@ -2,7 +2,8 @@
 //! latency factor, the TCP policy (#608) and the match policy (#607). It starts from the state
 //! file of the pod, else from `MIMIC_MODE` and `MIMIC_MOCK_TCP` (match always starts `strict`),
 //! and follows the `Mimic-Mode`, `Mimic-Latency-Factor`, `Mimic-Mock-Tcp` and `Mimic-Mock-Match`
-//! headers of the egress pulls (§7.7). The mock (`crate::mock`) reads it when an outbound
+//! headers of the egress pulls (§7.7). An external sidecar also holds its workload lists here
+//! (§7.11, #887). The mock (`crate::mock`) reads it when an outbound
 //! connection or request begins.
 
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use mimic_core::Mode;
+use mimic_core::discovery::redact::Redactor;
 use mimic_core::mock::{
     DEFAULT_FACTOR, MatchPolicy, TcpPolicy, factor_number, parse_factor, parse_factor_header,
     parse_match_header, parse_mode_header, parse_tcp_header,
@@ -47,6 +49,13 @@ pub struct ModeConfig {
     pub factor: u32,
     /// Hosts, suffixes and addresses that mock mode passes through (spec §8).
     pub passthrough: Exclusions,
+    /// `MIMIC_TLS_EXCLUDE` and `MIMIC_DISCOVERY_REDACT_NAMES`, to which the workload lists are
+    /// added. `main` sets them from the configuration of their own modules.
+    pub exclusions: Exclusions,
+    pub redact_names: Vec<String>,
+    /// The role `external`, set by `main`: before its lists, the sidecar records nothing and
+    /// decrypts nothing (spec §7.11, #887).
+    pub external: bool,
     /// Mocked requests pending at once (spec §8 "Bounds").
     pub max_pending: usize,
     /// The TCP policy until a pull says otherwise (spec §8 "Opaque TCP in mock", #608).
@@ -98,6 +107,9 @@ impl ModeConfig {
             mode,
             factor,
             passthrough,
+            exclusions: Exclusions::default(),
+            redact_names: Vec::new(),
+            external: false,
             max_pending,
             tcp,
             state_file: trust_dir.join("state").join("mode"),
@@ -111,6 +123,9 @@ impl Default for ModeConfig {
             mode: Mode::Discovery,
             factor: DEFAULT_FACTOR,
             passthrough: Exclusions::default(),
+            exclusions: Exclusions::default(),
+            redact_names: Vec::new(),
+            external: false,
             max_pending: DEFAULT_MAX_PENDING,
             tcp: TcpPolicy::Relay,
             state_file: PathBuf::new(),
@@ -156,6 +171,13 @@ impl Announced {
     }
 }
 
+fn redact_names(value: &str) -> Result<Vec<String>, String> {
+    if value.is_empty() {
+        return Ok(Vec::new());
+    }
+    crate::discovery::parse_names(value)
+}
+
 fn cut(value: &str) -> String {
     let mut end = value.len().min(MAX_VALUE_BYTES);
     while !value.is_char_boundary(end) {
@@ -192,6 +214,31 @@ struct ModeLabel {
     mode: &'static str,
 }
 
+/// The headers of the workload lists (spec §7.7, #887).
+const LIST_HEADERS: [&str; 3] = [
+    "mimic-mock-passthrough",
+    "mimic-tls-exclude",
+    "mimic-discovery-redact",
+];
+
+/// The workload lists of an external sidecar, each added to the entries of its variable (spec
+/// §7.11, #887). `None`: the controller sent none, and the variable alone applies.
+#[derive(Clone, Default)]
+pub struct Lists {
+    pub passthrough: Option<Arc<Exclusions>>,
+    pub exclusions: Option<Arc<Exclusions>>,
+    pub redactor: Option<Redactor>,
+}
+
+/// The value held of a list header, and whether the warning of an invalid one is written.
+#[derive(Default)]
+struct Held {
+    value: Option<String>,
+    invalid: bool,
+    /// The warning that the controller never sent the list is written.
+    missing: bool,
+}
+
 /// Every mode, for the series that exist from the start.
 const MODES: [Mode; 3] = [Mode::None, Mode::Discovery, Mode::Mock];
 
@@ -208,15 +255,20 @@ struct Current {
     match_unknown: bool,
     /// The last write of the state file failed: its warning is written.
     unsaved: bool,
+    lists: Lists,
+    /// By [`LIST_HEADERS`].
+    held: [Held; 3],
 }
 
 struct Inner {
+    /// The variables, to which the workload lists are added.
+    config: ModeConfig,
     current: Mutex<Current>,
     state_file: PathBuf,
     gauge: Gauge,
     /// `mimic_mode{mode}`: 1 for the current mode, 0 for the others.
     modes: Family<ModeLabel, Gauge>,
-    /// True unless the mode is `none`: what discovery reads to decide whether to record.
+    /// What discovery reads to decide whether to record: see [`ModeState::recording`].
     recording: Arc<AtomicBool>,
     /// `mimic_mock_latency_factor`: the factor held as a decimal, in both modes.
     factor_gauge: Gauge<f64, AtomicU64>,
@@ -256,11 +308,16 @@ impl ModeState {
                 tcp_unknown: false,
                 match_unknown: false,
                 unsaved: false,
+                lists: Lists::default(),
+                held: Default::default(),
             }),
+            config: config.clone(),
             state_file: config.state_file.clone(),
             gauge: Gauge::default(),
             modes: Family::default(),
-            recording: Arc::new(AtomicBool::new(config.mode != Mode::None)),
+            recording: Arc::new(AtomicBool::new(
+                config.mode != Mode::None && !config.external,
+            )),
             factor_gauge: Gauge::default(),
             switches: Family::default(),
             epoch: AtomicU64::new(0),
@@ -333,9 +390,7 @@ impl ModeState {
 
     /// Shows `mode` and `factor` in the gauges and to discovery.
     fn publish(&self, mode: Mode, factor: u32) {
-        self.0
-            .recording
-            .store(mode != Mode::None, Ordering::Release);
+        self.gate_recording();
         self.0.gauge.set(i64::from(mode == Mode::Mock));
         for known in MODES {
             self.0
@@ -348,7 +403,22 @@ impl ModeState {
         self.0.factor_gauge.set(f64::from(factor) / 100.0);
     }
 
-    /// False while the mode is `none`: nothing is recorded, nothing is kept for discovery.
+    fn gate_recording(&self) {
+        let current = self.current();
+        let names = !self.0.config.external || current.lists.redactor.is_some();
+        self.0
+            .recording
+            .store(current.mode != Mode::None && names, Ordering::Release);
+    }
+
+    /// Whether TLS can be decrypted: an external sidecar without its list does not know what the
+    /// user excluded (spec §7.11, #887).
+    pub(crate) fn exclusions_known(&self) -> bool {
+        !self.0.config.external || self.current().lists.exclusions.is_some()
+    }
+
+    /// False while the mode is `none`, and in an external sidecar without the names to redact:
+    /// nothing is recorded, nothing is kept for discovery.
     pub fn recording(&self) -> Arc<AtomicBool> {
         self.0.recording.clone()
     }
@@ -447,6 +517,66 @@ impl ModeState {
     /// The match policy held (spec §8 "Match policy", #607).
     pub fn matching(&self) -> MatchPolicy {
         self.current().matching
+    }
+
+    /// The workload lists held (spec §7.11, #887).
+    pub fn lists(&self) -> Lists {
+        self.current().lists.clone()
+    }
+
+    /// Applies the workload lists of a `200` or `304`. An absent header or an invalid value keeps
+    /// the list held (one warning per streak of invalid values).
+    pub fn observe_lists(&self, headers: &reqwest::header::HeaderMap) {
+        let config = &self.0.config;
+        for (at, header) in LIST_HEADERS.into_iter().enumerate() {
+            let Some(value) = headers.get(header) else {
+                let held = &mut self.current().held[at];
+                if config.external && held.value.is_none() && !held.missing {
+                    held.missing = true;
+                    tracing::warn!(target: "mock", header, "workload list missing");
+                }
+                continue;
+            };
+            // An invalid entry, so that a value that is not text is refused below.
+            let value = value.to_str().unwrap_or("\u{fffd}");
+            let mut current = self.current();
+            let Current { lists, held, .. } = &mut *current;
+            let held = &mut held[at];
+            if held.value.as_deref() == Some(value) {
+                held.invalid = false;
+                continue;
+            }
+            let entries = if at == 2 {
+                redact_names(value).map(|names| {
+                    let all = config.redact_names.iter().chain(&names);
+                    lists.redactor = Some(Redactor::new(all.map(String::as_str)));
+                    names.len()
+                })
+            } else {
+                Exclusions::parse(value).map(|list| {
+                    let entries = list.len();
+                    if at == 0 {
+                        lists.passthrough = Some(Arc::new(config.passthrough.and(list)));
+                    } else {
+                        lists.exclusions = Some(Arc::new(config.exclusions.and(list)));
+                    }
+                    entries
+                })
+            };
+            let first = !std::mem::replace(&mut held.invalid, entries.is_err());
+            if entries.is_ok() {
+                held.value = Some(value.to_string());
+            }
+            drop(current);
+            match entries {
+                Ok(entries) => {
+                    tracing::info!(target: "mock", header, entries, "workload list changed");
+                }
+                Err(_) if first => tracing::warn!(target: "mock", header, "workload list invalid"),
+                Err(_) => {}
+            }
+        }
+        self.gate_recording();
     }
 
     /// The latency factor in hundredths.

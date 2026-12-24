@@ -271,14 +271,37 @@ the `install` command of step 5. The sidecar reads the file for each request, so
 A certificate that the VM already holds stays valid for at most 1 hour. To revoke all instances of a workload,
 remove `spec.vm` from the `MimicWorkload`.
 
+### Keys that add to a variable
+
+The sidecar gets these keys of the `MimicWorkload` from the controller, and applies a change without a restart:
+
+| Key | Variable in `/etc/mimic/mimic.env` |
+|---|---|
+| `spec.mock.passthrough` | `MIMIC_MOCK_PASSTHROUGH` |
+| `spec.tls.exclude` | `MIMIC_TLS_EXCLUDE` |
+| `spec.discovery.redact` | `MIMIC_DISCOVERY_REDACT_NAMES` |
+
+- An entry of the key **or** of the variable applies. To remove an entry of a variable, change the file and restart
+  the sidecar.
+- The sidecar does not save the keys. After a restart, until it reaches the controller, it decrypts no TLS and records
+  nothing. Thus it never decrypts a name of `spec.tls.exclude`, and never records a value that you want to hide.
+- During this time, only the variable gives passthrough destinations in `mock`. The others are mocked or closed. If a
+  destination must stay real also when the controller is down, put it in the variable.
+- If all `MimicWorkload`s of the workload together have more than 256 entries (64 names for `spec.discovery.redact`), the
+  controller refuses the list. It logs WARN `workload list refused`, and the sidecar keeps the list that it has. After a
+  restart it has none, and logs WARN `workload list missing`: it decrypts no TLS, or records nothing, until the list is
+  correct.
+
+### Outages, restarts and changes
+
 **If the controller cannot be reached,** the sidecar keeps its mode and its mock data, also after a restart. After
 about 30 minutes it does not intercept TLS, until it gets a new certificate. If the sidecar restarts during the
-outage, it intercepts no TLS until the controller answers. In `discovery`, TLS calls then stay live and are not
-recorded. In `mock`, the sidecar closes them.
+outage, it intercepts no TLS and records nothing until the controller answers. In `discovery`, the calls then stay live.
+In `mock`, the sidecar closes them.
 
 **A restart of the sidecar.** With a saved root, the sidecar is ready before it gets its certificate from the
-controller. This takes usually less than 1 s. Until then, it intercepts no TLS: in `mock` it closes these calls, and in
-`discovery` they stay live and are not recorded. The same occurs at each boot.
+controller and the lists of the `MimicWorkload`. This takes usually less than 1 s. Until then, it intercepts no TLS and
+records nothing: in `mock` it closes the TLS calls, and in `discovery` all calls stay live and are not recorded. The same occurs at each boot.
 
 **If the sidecar does not run,** systemd holds its ports (`mimic-sidecar.socket`), and the connections of the
 application wait. The sidecar serves them after its start, for example after a restart or an upgrade. If the
@@ -380,6 +403,7 @@ request of the VM listener, with `listener: vm`, and counts it in `mimic_vm_api_
 |---|---|
 | `report push failed` with `status` 401 | The token expired, its Secret was deleted, or its audience is not `mimic.platform.io`. |
 | `report push failed` with `status` 403 | No `MimicWorkload` of this namespace has this `spec.deployment` and this `spec.vm.serviceAccountName`. Or the token is not bound to a Secret. |
+| `workload list missing` | A list of the `MimicWorkload`s has too many entries, see [Keys that add to a variable](#keys-that-add-to-a-variable). The controller logs `workload list refused`. |
 | A certificate error | `MIMIC_CONTROLLER_CA` or `MIMIC_CONTROLLER_SERVER_NAME` is not correct. |
 | Connection timeouts to the controller | The source address is not in `vm.sourceRanges`, or the node of the `NodePort` runs no ready controller pod. |
 | All connections of the application get no answer | The sidecar does not run. Read its log, or stop the capture. |

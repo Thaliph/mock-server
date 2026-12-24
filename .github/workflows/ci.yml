@@ -780,7 +780,7 @@ jobs:
   # from scripts/ci_plan.py, which lists the paths of each target (the codec, the discovery, mock and
   # load modules, and the fuzz crate).
   e2e-compose:
-    # DCP-13 to DCP-22 (#585): the local mode with Docker Compose, with no cluster. The Podman of the runner image is older
+    # DCP-13 to DCP-23 (#585): the local mode with Docker Compose, with no cluster. The Podman of the runner image is older
     # than 6, so that leg runs in a Fedora VM (scripts/vm-run.sh: QEMU in a rootless container with /dev/kvm).
     name: e2e-compose (${{ matrix.runtime }})
     needs: [changes, image]

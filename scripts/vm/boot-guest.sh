@@ -77,13 +77,16 @@ set_mode() {
 mode_is() {
   [[ $(journalctl -u mimic-sidecar -o cat --no-pager | jq -R -s -r '[split("\n")[] | fromjson? | objects | select(.message == "mode changed") | .mode] | last') == "$1" ]]
 }
-has_intermediate() {
-  journalctl _PID="$(pid_of mimic-sidecar)" -o cat --no-pager | grep "intermediate certificate installed" >/dev/null
+# The sidecar intercepts TLS: it has its intermediate and the list of the names that it must not decrypt.
+intercepts() {
+  local log
+  log=$(journalctl _PID="$(pid_of mimic-sidecar)" -o cat --no-pager)
+  [[ $log == *"intermediate certificate installed"* && $log == *mimic-tls-exclude* ]]
 }
 # captured <id>: in mock, both calls get 599, and the provider gets nothing. A sidecar with a saved root is ready before it
-# has its intermediate: until then, it closes the TLS calls.
+# has its intermediate and its lists: until then, it closes the TLS calls.
 captured() {
-  wait_for 15 has_intermediate || fail "$1: the sidecar has no intermediate"
+  wait_for 15 intercepts || fail "$1: the sidecar has no intermediate or no list"
   want_call "/$1" "599 599" "$1"
   [[ $(hits "/$1") == 0 ]] || fail "$1: the provider got a real call in mock"
 }
@@ -291,6 +294,7 @@ PY
         printf '[Service]\n%s\n' "$directive" > "/etc/systemd/system/$unit.service.d/try.conf"
       done
       probed "$directive"
+      wait_for 15 intercepts || fail "no intermediate or no list with $directive"
       want_call "/with-$directive" "200 200" "with $directive"
       wait_for 10 has_access outbound "/with-$directive" 2 || fail "no capture with $directive"
       echo "ok $directive alone"
