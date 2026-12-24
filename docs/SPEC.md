@@ -6434,7 +6434,8 @@ Every path of the outbound side uses one common dial. The paths are:
 - **Incomplete port.** The dial selects a marked pod if the view has one. Else it waits for a new view in its deadline,
   then the connection fails. It never sends plain on this port, and never uses the ClusterIP. The rows 7 to 9 never
   apply to this port.
-- **Stale view.** The rule "A stale view is not used for pod addresses" of §7.9 does not apply to the rows 5 to 8. The
+- **Stale view.** The rule "A stale view is not used for pod addresses" of §7.9 does not apply to the rows 5 to 8 and 10 to 12. For a
+  direct address, the sidecar uses the last known entries and strict Services. The
   sidecar continues to select among the last known pods. The WARN `mesh view stale` stays.
 - **Fallback.** The try on the original destination (§7.9 "Retries") exists only when each endpoint of the port is
   marked. This try is a mesh connection to the ClusterIP. The accepted accounts are those of the endpoints. If
@@ -6513,7 +6514,9 @@ to a target that the answer lists without an account. The probe `/load` on the p
 #### StatefulSets
 
 **Warning.** A StatefulSet often runs a database or a queue. An injection adds a proxy to its traffic, and its pods
-are not ready while they have no certificate.
+are not ready while they have no certificate. The app also sees each TCP client with the address of its own pod. Access
+rules that use the client address then change: a rule for the address of the pod itself accepts each client. Before the
+injection, change these rules and set the announced address of each replica, or use the label `disabled`.
 
 - **Scope.** A pod of a StatefulSet can have a sidecar for the mesh only: its identity, its encryption, its view and
   its `MimicConfig`. Its mode of §3 is always `none`. It has no discovery, no mock, no load test, no TLS interception,
@@ -6529,11 +6532,15 @@ are not ready while they have no certificate.
   | absent | `selected` or absent | unchanged |
 
   With `MIMIC_MESH=off`, a selected pod is skipped with the reason `unsupported-owner`, as before this feature.
-- **Upgrade.** The first version with this rule changes no running pod. Each selected pod of a StatefulSet gets a sidecar
-  when it is created again, for example after a node failure. The release notes and the upgrade page must give this
-  warning first, and the command that lists the StatefulSets of the selected namespaces.
-- **Opt-out.** Before the upgrade, the user writes `mimic.platform.io/inject: disabled` in the pod template. Older
-  versions obey this label too. The pod then stays outside the mesh, and its traffic is plain.
+- **Upgrade.** The first version with this rule changes no running pod. Each pod of a StatefulSet that the table selects
+  gets a sidecar when it is created again, for example after a node failure. The release notes and the upgrade page must
+  give the warning above first. They must also give the command that lists these StatefulSets. The list has each one in a
+  namespace with the label `enabled`, and each one whose pod template has the label `enabled`, in all namespaces. It
+  leaves out the templates with the label `disabled`.
+- **Opt-out.** Before the upgrade, the user writes `mimic.platform.io/inject: disabled` in the pod template. If an operator
+  owns the StatefulSet, the user writes the label in the resource of the operator, because the operator can remove a
+  change of the StatefulSet. Then the user checks the label on the pods. Older versions obey this label too. The pod
+  then stays outside the mesh, and its traffic is plain.
 - **Owner.** The pod has a controlling owner of the group `apps` and the kind `StatefulSet`. Its name is
   `<owner>-<ordinal>`. An ordinal is `0`, or 1 to 10 digits that do not start with `0`. Any other name gives
   `unsupported-owner`.
@@ -9288,6 +9295,13 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   and the receiver is still in `off`, a mesh connection to such a port fails. The bytes of the app leave first.
 - (§7.13) **A Service that lost each endpoint stays closed during an outage of the controller.** With a stale view, the
   sidecar does not see its new pods. Before §7.13, the call went to the ClusterIP. In `off`, it still does.
+- (§7.13) **A failover of a database is not followed during an outage of the controller.** With a stale view, the sidecar
+  continues to call the last known marked pods of a Service. If an operator moves the Service to a new primary, the calls
+  go to the old one while it accepts connections. In `off`, the call goes to the ClusterIP.
+- (§7.13) **The app does not see the address of its client.** The sidecar opens the connection to the app, so the peer
+  address is that of the own pod, for a Deployment and for a StatefulSet. Do not use the client address for access rules
+  in an injected pod. Examples are `samehost` or an address range in `pg_hba.conf`, the host part of a MySQL account, and
+  a Redis replica without `replica-announce-ip`.
 - (§7.13) **Many source addresses can fill the slots for handshakes.** Sixteen addresses can hold the 256 slots of a
   receiver for at most 5 s for each connection. New mesh connections then get a reset, and the callers try another pod.
   Callers behind one translated source address share 16 slots.
@@ -11747,7 +11761,7 @@ access rules first, and they are injected automatically, as Deployments are.
 | MTL-22 | **I** (receiver). Two floods run, each from 10 source addresses: 1000 connections with half a ClientHello, then 1000 with a whole ClientHello and no more bytes. <ul><li>During each flood, a valid peer at another address is served in less than 1 s.</li><li>At most 256 handshakes run at once, and at most 16 for one address. A connection above a limit gets a reset. Half a ClientHello takes no slot.</li><li>Each connection of the floods ends in at most 6 s. The peak memory stays below the 128 MiB limit of the sidecar.</li></ul> |
 | MTL-23 | **U** (`mimic-core` `mesh::tls`). The decision of the caller is a pure function that gives the row of §7.13 "Decision". For a Service port, it also gives the permitted endpoints and the permitted fallback. The test holds each row, for a port with all, some and none of its endpoints marked, with a pending endpoint, and with no endpoint. Property: for a marked or pending address that is not of the own pod, no input but the mode `off` or the port 15100 gives plain. |
 | MTL-24 | **I** (sidecar binary, fake controller, marked fake pods that accept only mesh connections and record the first bytes). Each path of §7.13 "The caller" gets its answer, and no pod and no ClusterIP receives a plain byte. <ul><li>The paths are: HTTP/1, `h2c`, intercepted TLS, passed-through TLS, client-first TCP, a silent client, the port 5432, a first `Upgrade`, a first `CONNECT`, an incomplete prefix, a head over 16 KiB, a passthrough and a relayed connection in `mock`, and a mirror copy.</li><li>The same list passes with `"mesh": false` in the view, for the paths that this value permits.</li><li>The same list passes for a port with one marked and one pending endpoint: only the marked pod gets connections.</li><li>In `mock`, a mocked call opens no connection.</li></ul> |
-| MTL-25 | **I** (same). Silence never gives plain. No ClusterIP and no pod receives a plain byte in these cases: <ul><li>After a first view of format 2, the controller answers, in turn: nothing until the view is stale, `404`, `503`, a view that does not parse, and only `format=1`. Calls continue on mesh connections.</li><li>A view of format 1 adds an endpoint. It gets no connection. The next view of format 2, at most 60 s later, marks it, and it gets mesh connections.</li><li>A view of format 1 has `"mesh": false`. A call to the ClusterIP of a Service with marked pods uses a mesh connection.</li><li>Each endpoint of a port is pending. A call waits, and is answered when a new view marks one. With no new view, it fails at the end of `MIMIC_MESH_CONNECT_TIMEOUT`.</li><li>The start value is `strict`, the controller is silent, and there is no file. Each outbound connection closes after 10 s. A call of the app on the loopback interface works.</li></ul> |
+| MTL-25 | **I** (same). Silence never gives plain. No ClusterIP and no pod receives a plain byte in these cases: <ul><li>After a first view of format 2, the controller answers, in turn: nothing until the view is stale, `404`, `503`, a view that does not parse, and only `format=1`. Calls continue on mesh connections.</li><li>A view of format 1 adds an endpoint. It gets no connection. The next view of format 2, at most 60 s later, marks it, and it gets mesh connections.</li><li>A view of format 1 has `"mesh": false`. A call to the ClusterIP of a Service with marked pods uses a mesh connection.</li><li>With a stale view, a direct call to a marked pod of a headless Service uses a mesh connection. A direct call to an unmarked endpoint of a strict Service is refused.</li><li>Each endpoint of a port is pending. A call waits, and is answered when a new view marks one. With no new view, it fails at the end of `MIMIC_MESH_CONNECT_TIMEOUT`.</li><li>The start value is `strict`, the controller is silent, and there is no file. Each outbound connection closes after 10 s. A call of the app on the loopback interface works.</li></ul> |
 | MTL-26 | **I** (same). Failed handshakes. <ul><li>With one of three marked pods that gives the certificate of another account, each request is answered `200` by the other pods, with `reason="connect_failed"`. This pod gets no plain connection.</li><li>With each pod failing and all endpoints marked, the last try is a mesh connection to the ClusterIP. It succeeds if the pod behind it has one of the expected accounts. If the ClusterIP answers with plain bytes, the app gets `503`.</li><li>With one unmarked and one marked endpoint, both failing, there is no connection to the ClusterIP, and the app gets `503` `connect-failed`.</li></ul> |
 | MTL-27 | **I** (same). A Service port with no endpoint, in `permissive`: HTTP gets `503` `no-endpoint`, and TCP is closed. No connection goes to the ClusterIP. The result is the same with a stale view, and when an earlier view had a marked endpoint. In `off`, the behaviour of §7.9 does not change. |
 | MTL-28 | **I** (same). Without a valid certificate, no call becomes plain. <ul><li>With an expired certificate, an HTTP call to a marked pod gets `503` `connect-failed`, and a TCP call a reset. The pod gets no connection.</li><li>With a first certificate that comes 500 ms after the start of a call, the call is answered.</li><li>After a renewal, new mesh connections present the new certificate. An open connection continues.</li><li>Calls to unmarked pods still work.</li></ul> |
@@ -11796,7 +11810,7 @@ as Deployments are. The label `disabled` excludes one. The other option was a la
 | STS-04 | **I** (sidecar binary with a fake controller; controller with real Valkey). With `MIMIC_WORKLOAD_KIND=StatefulSet`, the controller gets requests only on the view route of the StatefulSet and on `/v1/mesh/certificate`. <ul><li>A state file with `mock` changes nothing: a call reaches its real destination. Another value of the variable exits `2`.</li><li>A push, an egress pull and an intermediate request with the token of `db-0` get `403`. Valkey holds only its report of §7.13 "Store".</li></ul> |
 | STS-05 | **U** (`mesh::policy`) and **E** (`helm template`, `scripts/check-chart.sh`). A target `apps/StatefulSet` accepts `destinations`, `mesh.enabled` and `mesh.tls`. CEL refuses `admission` for it. <ul><li>The target is found when the cache holds one pod of it, else `TargetNotFound`. A Deployment and a StatefulSet of one name are two targets.</li><li>The chart gives no rule on `statefulsets`. The PodMonitors and the `prometheus.yml` have the target `<release>-sidecar-statefulset` of §7.13 "Monitoring". The other targets do not change.</li></ul> |
 | STS-06 | **I** (controller). With a StatefulSet `db` and no Deployment `db`: a `MimicWorkload` for `db` with the mode `mock` has `ModeApplied` `False`, `StatefulSetNotSupported`. A `MimicLoadTest` for `db` is `Failed` with the same reason, and no Job exists. With a Deployment `db` also present, the two objects act on the Deployment as before. |
-| STS-07 | **E** (kind, own namespace with the label `enabled`, Pod Security `privileged`). A StatefulSet of 3 pods has a headless Service, a volume claim and a server-first app. <ul><li>With the pod label `disabled`, its pods have no sidecar.</li><li>The StatefulSet runs with the mesh off, then the mesh goes on. Its running pods do not change. A pod that is deleted comes back with a sidecar and with the data of its volume.</li><li>With no pod label, the pods become Ready in order.</li><li>A meshed client reaches each pod by its DNS name on a mesh connection. The pods reach each other in the same way.</li><li>A pod reaches its own Service, in `permissive` and in `strict`. With `strict`, a pod without a sidecar gets no answer.</li></ul> |
+| STS-07 | **E** (kind, own namespace with the label `enabled`, Pod Security `privileged`). A StatefulSet of 3 pods has a headless Service, a volume claim and a server-first app. <ul><li>With the pod label `disabled`, its pods have no sidecar.</li><li>The StatefulSet runs with the mesh off, then the mesh goes on. Its running pods do not change. A pod that is deleted comes back with a sidecar and with the data of its volume.</li><li>With no pod label, the pods become Ready in order.</li><li>A meshed client reaches each pod by its DNS name on a mesh connection. The pods reach each other in the same way.</li><li>A pod reaches its own Service, in `permissive` and in `strict`. With `strict`, a pod without a sidecar gets no answer.</li><li>The app logs the peer address of a remote client. It is the address of its own pod (§11.1).</li></ul> |
 
 ## 13. Test strategy
 

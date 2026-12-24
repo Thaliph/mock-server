@@ -279,7 +279,8 @@ Deployment. The maintainer decided this on 2026-12-24.
 | A label on each StatefulSet | No surprise, but its traffic stays plain until its owner acts |
 | A new namespace label for StatefulSets | One more label and one more webhook rule |
 
-**Risk.** The next restart can be a node failure at night. The release notes must say this first. A user can write `disabled` in the
+**Risk.** The next restart can be a node failure at night. The database also sees each client with the address of its own pod, so its
+access rules by address change (§11.1 of the spec). The release notes must say this first. A user can write `disabled` in the
 template before the upgrade, because older versions obey this label too. In a namespace `selected`, a StatefulSet needs the pod label
 `enabled`, because a `MimicWorkload` names a Deployment only.
 
@@ -347,10 +348,10 @@ owner references of pods; the EndpointSlices. **Secrets:** the key of the author
 
 **Security review triggers** of `policy.md` that this feature hits:
 
-- authentication, RBAC and namespace isolation: steps 2, 3, 8, 9, 14, 15, 17, 20 and 21;
-- injection: steps 8, 17 and 19;
+- authentication, RBAC and namespace isolation: steps 2, 3, 8, 9, 14, 15, 17, 19 and 20;
+- injection: steps 8, 17 and 21;
 - a parser of untrusted bytes and resource limits: steps 1, 3, 5, 6, 10 and 15;
-- the selection of the destination: steps 10 to 14, 16, 17 and 20;
+- the selection of the destination: steps 10 to 14, 16, 17 and 19;
 - TLS and trust: steps 1 to 5, 7 and 18.
 
 Each of these steps needs a `security-auditor` pass before its merge.
