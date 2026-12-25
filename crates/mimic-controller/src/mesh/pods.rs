@@ -16,8 +16,10 @@ pub(super) const RUNNING: &str = "status.phase!=Succeeded,status.phase!=Failed";
 
 /// The pods of one page of the list. Kubernetes permits 256 KiB of annotations for each pod, and
 /// `kube` holds a whole page several times at once: its bytes, its text and its objects. Thus the
-/// page has a bound of 13 MiB here, and not the 128 MiB of the default page of 500 pods: the memory
-/// limit of the controller is 768 MiB.
+/// annotations of a page have a bound of 13 MiB here, and not the 128 MiB of the default page of
+/// 500 pods: the memory limit of the controller is 768 MiB. This bound is for the annotations only.
+/// The labels, the owner references and the `managedFields` of the pods add to it, and only the
+/// limit of etcd for one object bounds them.
 pub(super) const PAGE: u32 = 50;
 
 /// The part of `mimic.platform.io/plain-probes` that is kept, in bytes.

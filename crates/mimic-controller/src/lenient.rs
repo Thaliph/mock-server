@@ -15,10 +15,8 @@ use kube::runtime::watcher::{self, Event};
 use kube::{Client, Resource, ResourceExt};
 use serde::de::{DeserializeOwned, Error, IgnoredAny};
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
-
-/// What is kept of an object that `K` refuses.
-const IDENTITY: [&str; 4] = ["namespace", "name", "uid", "resourceVersion"];
 
 /// An object of the API server, without its `managedFields`: no code reads them, and serde skips
 /// them without a parse.
@@ -26,13 +24,13 @@ const IDENTITY: [&str; 4] = ["namespace", "name", "uid", "resourceVersion"];
 #[serde(transparent)]
 pub struct Lenient<K> {
     object: K,
-    /// `false`: `K` refuses the object, and `object` has only its [`IDENTITY`].
+    /// `false`: the object cannot be read, and `object` has only its [`Identity`].
     #[serde(skip)]
     readable: bool,
 }
 
 impl<K> Lenient<K> {
-    /// The object. `None` if `K` refuses it.
+    /// The object. `None` if it cannot be read.
     pub fn read(self) -> Option<K> {
         self.readable.then_some(self.object)
     }
@@ -54,29 +52,51 @@ struct RawMeta {
     rest: Map<String, Value>,
 }
 
+/// What is kept of an object that cannot be read: serde skips each other value without a parse.
+#[derive(Deserialize)]
+struct Named {
+    metadata: Identity,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Identity {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    namespace: Option<String>,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resource_version: Option<String>,
+}
+
+/// The object in `text`. `None` if `serde_json` or `K` refuses a value of it.
+fn whole<K: DeserializeOwned>(text: &str) -> Option<K> {
+    let raw: Raw = serde_json::from_str(text).ok()?;
+    let mut object = raw.rest;
+    object.insert("metadata".to_string(), Value::Object(raw.metadata.rest));
+    K::deserialize(Value::Object(object)).ok()
+}
+
+/// An object with the identity in `text` only.
+fn named<K: DeserializeOwned>(text: &str) -> Option<K> {
+    let Named { metadata } = serde_json::from_str(text).ok()?;
+    K::deserialize(json!({ "metadata": metadata })).ok()
+}
+
 impl<'de, K: DeserializeOwned> Deserialize<'de> for Lenient<K> {
+    /// The text of the object comes first: its end is known, also if a value of it cannot be
+    /// parsed. Thus an error stays in one object. The text exists only while serde reads JSON, so
+    /// `type` must come before `object` in an event of a watch. The API server writes this order.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Lenient<K>, D::Error> {
-        let raw = Raw::deserialize(deserializer)?;
-        let meta = raw.metadata.rest;
-        let identity: Map<String, Value> = IDENTITY
-            .iter()
-            .filter_map(|name| Some((name.to_string(), meta.get(*name)?.clone())))
-            .collect();
-        let mut object = raw.rest;
-        object.insert("metadata".to_string(), Value::Object(meta));
-        if let Ok(object) = K::deserialize(Value::Object(object)) {
-            return Ok(Lenient {
-                object,
-                readable: true,
-            });
-        }
-        // The error can quote a value of the object: no error and no log line holds it.
-        K::deserialize(json!({ "metadata": identity }))
-            .map(|object| Lenient {
-                object,
-                readable: false,
-            })
-            .map_err(|_| D::Error::custom("an object without a valid name"))
+        let text = Box::<RawValue>::deserialize(deserializer)?;
+        let (object, readable) = match whole(text.get()) {
+            Some(object) => (Some(object), true),
+            None => (named(text.get()), false),
+        };
+        // An error of serde can quote a value of the object: no error and no log line holds it.
+        let object = object.ok_or_else(|| D::Error::custom("an object without a valid name"))?;
+        Ok(Lenient { object, readable })
     }
 }
 
@@ -114,7 +134,7 @@ impl<K: Resource> Resource for Lenient<K> {
     }
 }
 
-/// Watches the objects `K` of the cluster, with the backoff of `kube`. An object that `K` refuses
+/// Watches the objects `K` of the cluster, with the backoff of `kube`. An object that cannot be read
 /// writes one WARN and counts as absent: a list goes on without it, and a change to it is a
 /// deletion.
 pub fn watch<K>(
