@@ -29,6 +29,7 @@ use tokio::time::Instant;
 
 use super::config::GatewayConfig;
 use super::idle::{ConnIdle, IdleReg};
+use super::resets::ResetBudget;
 use super::state::GatewayState;
 use super::tls::{HandshakeErr, TlsState};
 use crate::exchange::{self, Ctx};
@@ -344,6 +345,8 @@ pub(crate) struct PhaseGuard {
     _head_guard: Option<HeadGuard>,
     permit: Option<OwnedSemaphorePermit>,
     idle_reg: Option<IdleReg>,
+    /// Set while a drop of the request is a reset by its HTTP/2 client.
+    resets: Option<Arc<ResetBudget>>,
 }
 
 impl PhaseGuard {
@@ -364,7 +367,20 @@ impl PhaseGuard {
             _head_guard: head_guard,
             permit: None,
             idle_reg: None,
+            resets: None,
         }
+    }
+
+    /// Counts the request in the reset budget of its connection if it ends before
+    /// [`Self::settled`].
+    fn counted_in(mut self, resets: Option<Arc<ResetBudget>>) -> PhaseGuard {
+        self.resets = resets;
+        self
+    }
+
+    /// The request is over for another reason than a reset of the client.
+    pub(crate) fn settled(&mut self) {
+        self.resets = None;
     }
 
     pub(crate) fn set_permit(&mut self, permit: OwnedSemaphorePermit) {
@@ -386,6 +402,9 @@ impl Drop for PhaseGuard {
         });
         if let Some(progress) = &self.progress {
             progress.finish();
+        }
+        if let Some(resets) = &self.resets {
+            resets.reset(std::time::Instant::now());
         }
     }
 }
@@ -469,6 +488,7 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
     });
     let progress = (!h2).then(|| Arc::new(Progress::default()));
     let heads_bytes = h2.then(|| Arc::new(AtomicUsize::new(0)));
+    let resets = h2.then(|| Arc::new(ResetBudget::new(std::time::Instant::now())));
     let conn_idle = ConnIdle::new();
     let service = {
         let gateway = gateway.clone();
@@ -476,6 +496,7 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
         let phase = phase.clone();
         let progress = progress.clone();
         let heads_bytes = heads_bytes.clone();
+        let resets = resets.clone();
         let conn_idle = conn_idle.clone();
         let sni_listener = sni_listener.clone();
         service_fn(move |req: Request<Incoming>| {
@@ -504,12 +525,13 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
                 protocol,
                 addr,
                 sni_listener.clone(),
-                guard,
+                guard.counted_in(resets.clone()),
                 head_exceeded,
             )
         })
     };
     let timers = Timers {
+        resets,
         phase: phase.clone(),
         header,
         idle,
@@ -631,6 +653,7 @@ async fn detect(tcp: &mut TcpStream, first: &mut Vec<u8>) -> Option<bool> {
 
 /// The phase of a connection and the timeouts its deadline follows.
 struct Timers {
+    resets: Option<Arc<ResetBudget>>,
     phase: watch::Sender<Phase>,
     header: Duration,
     idle: Duration,
@@ -640,7 +663,7 @@ struct Timers {
 }
 
 /// Drives `served` until it ends, the deadline of its phase passes (dropped), an active stream's
-/// idle timeout expires, the abort (dropped) or the end of the grace; at the stop it is shut down
+/// idle timeout expires, its reset budget is spent, the abort (dropped) or the end of the grace; at the stop it is shut down
 /// gracefully, once. Returns `true` when `served` ran to completion (so the caller can recover
 /// the stream).
 async fn drive<F: Future>(
@@ -682,11 +705,21 @@ async fn drive<F: Future>(
             }
         };
         let idle_changed = idle_notify.notified();
+        let resets_spent = async {
+            match &timers.resets {
+                Some(resets) => resets.spent().await,
+                None => pending().await,
+            }
+        };
         tokio::select! {
             _ = served.as_mut() => return true,
             // The phase moved: a new deadline.
             _ = phase.changed() => {}
             () = idle_changed => {}
+            () = resets_spent => {
+                tracing::debug!("the client reset too many requests: its connection is closed");
+                return false;
+            }
             () = expired => {
                 let now = deadline(&phase.borrow(), timers.header, timers.idle);
                 if now.is_some_and(|due| due <= Instant::now()) {

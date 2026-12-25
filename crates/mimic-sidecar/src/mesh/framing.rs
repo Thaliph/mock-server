@@ -6,7 +6,7 @@ use hyper::http::uri::{PathAndQuery, Scheme};
 use hyper::{HeaderMap, Response, Uri, Version, header, header::HeaderValue};
 
 use super::pool::Protocol;
-use super::serve::strip_hop_by_hop;
+use super::serve::{strip_headers, strip_hop_by_hop};
 
 /// Writes `head` for `upstream`, when the client spoke the other protocol. `ended`: the request
 /// has no body. `None`: its host is not one of the other protocol, and it must go nowhere.
@@ -75,6 +75,15 @@ fn strip_connection(headers: &mut HeaderMap) {
     strip_hop_by_hop(headers, false);
     headers.remove(header::TRANSFER_ENCODING);
     headers.remove(header::UPGRADE);
+}
+
+/// Removes from the trailers of a gateway message the fields of one connection (HTTP/2 refuses
+/// them), the ones that frame or address a message, and the signals of mimic (`signal`).
+pub(crate) fn trailers(fields: &mut HeaderMap, signal: fn(&str) -> bool) {
+    strip_connection(fields);
+    fields.remove(header::CONTENT_LENGTH);
+    fields.remove(header::HOST);
+    strip_headers(fields, signal);
 }
 
 /// Writes the head of a response for a client that speaks `client`, not the protocol of the

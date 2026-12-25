@@ -150,6 +150,10 @@ spec:
       appProtocol: kubernetes.io/h2c
 ```
 
+Set it on each gRPC port. Without it, a gRPC request on HTTP/2 still reaches the backend on HTTP/2. But if the pod does
+not answer in HTTP/2, the client gets `502` `invalid-response`: the gateway does not try another pod and does not eject
+this one.
+
 The gateway ignores every other value of `appProtocol`. The sidecars ignore the field: they keep the protocol of the
 application.
 
@@ -652,7 +656,7 @@ The listeners face clients that mimic does not trust, so they have bounds:
 | Time for a request head | `MIMIC_GATEWAY_HEADER_TIMEOUT` (default `10s`), from the accept and again after each answer, for HTTP/1 and HTTP/2. An HTTP/2 connection that sends no `HEADERS` is closed at this timeout. |
 | Size of a request head | 64 KiB, else `431` or the connection is closed |
 | Idle keep-alive connection | closed after `MIMIC_GATEWAY_IDLE_TIMEOUT` (default `60s`), once the connection has had its first answer |
-| HTTP/2 | 8 concurrent streams (one connection holds at most 8 routed requests, #765), a 64 KiB header list, connection and stream windows of 64 KiB, adaptive windows off, a 16 KiB send buffer, read backpressure while kernel writes stall, and the reset-flood limits of `hyper` |
+| HTTP/2 | 8 concurrent streams (one connection holds at most 8 routed requests, #765), a 64 KiB header list, connection and stream windows of 64 KiB, adaptive windows off, a 16 KiB send buffer, read backpressure while kernel writes stall, the reset-flood limits of `hyper`, and a budget of 100 client resets for each connection, plus 10 each second (over it, the connection closes) |
 
 The refusals of the gateway (`no-route`, `invalid-request` and `unsupported`) write at most 10 access lines per second
 for each reason, so a flood of bad requests writes one WARN `refusal log limit reached` with the count of the lines not

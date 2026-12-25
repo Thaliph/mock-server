@@ -69,7 +69,8 @@ pub(crate) async fn handle(
         tracker,
         &mut guard,
     ))
-    .await?;
+    .await
+    .inspect_err(|_| guard.settled())?;
     res.body_mut().on_drop = Some(guard);
     Ok(res)
 }

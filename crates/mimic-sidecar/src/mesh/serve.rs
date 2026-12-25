@@ -223,6 +223,13 @@ impl MeshBody {
             self.idle = Some(idle);
         }
     }
+
+    /// Gateway: the response is over, and not because the client reset its request.
+    fn settle(&mut self) {
+        if let Some(guard) = self.on_drop.as_mut() {
+            guard.settled();
+        }
+    }
 }
 
 impl Drop for MeshBody {
@@ -231,6 +238,9 @@ impl Drop for MeshBody {
             && let Some(hold) = self.hold.as_mut()
         {
             hold.lease.discard();
+        }
+        if self.completed {
+            self.settle();
         }
     }
 }
@@ -262,6 +272,7 @@ impl Body for MeshBody {
             }
             this.hold = None;
             this.idle_sleep = None;
+            this.settle();
             return Poll::Ready(Some(Err(Box::new(Expired(kind)))));
         }
         if let (Some(body), Some(idle), Some(sleep)) = (
@@ -283,18 +294,26 @@ impl Body for MeshBody {
                     }
                     this.hold = None;
                     idle.log_timeout();
+                    this.settle();
                     return Poll::Ready(Some(Err(Box::new(h2::Error::from(h2::Reason::CANCEL)))));
                 }
                 sleep.as_mut().reset(due.into());
             }
         }
-        let polled = match (this.upstream.as_mut(), this.mocked.as_mut()) {
+        let mut polled = match (this.upstream.as_mut(), this.mocked.as_mut()) {
             (Some(body), _) => Pin::new(body).poll_frame(cx).map_err(BoxError::from),
             (None, Some(body)) => Pin::new(body).poll_frame(cx).map_err(BoxError::from),
             (None, None) => Poll::Ready(None),
         };
-        match &polled {
+        match &mut polled {
             Poll::Ready(Some(Ok(frame))) => {
+                if let Some(trailers) = frame.trailers_mut()
+                    && this.idle.is_some()
+                {
+                    framing::trailers(trailers, mimic_core::gateway::edge::strip_response);
+                    // The server does not poll again after them.
+                    this.settle();
+                }
                 if let Some(data) = frame.data_ref()
                     && !data.is_empty()
                     && let Some(idle) = &this.idle
@@ -316,6 +335,7 @@ impl Body for MeshBody {
             Poll::Ready(Some(Err(_))) => {
                 this.cutoff = None;
                 this.idle_sleep = None;
+                this.settle();
             }
             _ => {}
         }
@@ -984,6 +1004,8 @@ pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<Me
                     let counted = match failure {
                         Failure::Connect => Counted::ConnectFailed,
                         Failure::RefusedStream => Counted::RefusedStream,
+                        // The pod does not speak the protocol that the client chose.
+                        Failure::Response if !written => Counted::AppLeft,
                         Failure::Response => Counted::InvalidResponse,
                         Failure::Reset if source.failed() => Counted::AppLeft,
                         Failure::Reset => Counted::Reset,
@@ -1083,10 +1105,7 @@ async fn try_once(
         }
         Err(e) => {
             connect_failed_log(&upstream, &e, warned);
-            if let Some(pick) = &pick {
-                router.failed(pick);
-            }
-            return Tried::unwritten(pick);
+            return not_connected(router, backend, &e, pick);
         }
     };
     let deadline = timeout::try_deadline(bounds.timeouts, bounds.elapsed_ms());
@@ -1127,10 +1146,7 @@ async fn try_once(
             Ok(new) => lease = new,
             Err(e) => {
                 connect_failed_log(&upstream, &e, warned);
-                if let Some(pick) = &pick {
-                    router.failed(pick);
-                }
-                return Tried::unwritten(pick);
+                return not_connected(router, backend, &e, pick);
             }
         }
         let resent = bounds.within(lease.send(*req), deadline).await;
@@ -1152,13 +1168,26 @@ async fn try_once(
                 written: true,
             }
         }
-        Sent::Response(response) => Tried::Answer {
-            response: Box::new(response),
-            conn: Conn { pick, lease },
-            deadline,
-        },
+        Sent::Response(response) => {
+            // `hyper` writes the next request of this connection in HTTP/1.0, which has no
+            // `chunked`: its body would be lost.
+            if response.version() == hyper::Version::HTTP_10 {
+                lease.discard();
+            }
+            Tried::Answer {
+                response: Box::new(response),
+                conn: Conn { pick, lease },
+                deadline,
+            }
+        }
         Sent::Failed(e) => Tried::Failed {
-            failure: pool::failure(&e, lease.goaway()),
+            // The error of a body that the client broke says nothing of the pod, whatever its
+            // form: towards HTTP/2, `hyper` resets the stream itself.
+            failure: if source.failed() {
+                Failure::Reset
+            } else {
+                pool::failure(&e, lease.goaway())
+            },
             error: Some(e),
             pick,
             written: true,
@@ -1168,6 +1197,28 @@ async fn try_once(
             Tried::unwritten(pick)
         }
     }
+}
+
+/// A try whose connection could not be had. A pod that knows only HTTP/1.1 is not a pod that
+/// refuses connections, and it got nothing of the request.
+fn not_connected(
+    router: &super::Router,
+    backend: &Backend,
+    e: &io::Error,
+    pick: Option<InFlight>,
+) -> Tried {
+    if backend.guessed_http2(e) {
+        return Tried::Failed {
+            failure: Failure::Response,
+            error: None,
+            pick,
+            written: false,
+        };
+    }
+    if let Some(pick) = &pick {
+        router.failed(pick);
+    }
+    Tried::unwritten(pick)
 }
 
 fn timed_out(mut lease: Lease, pick: Option<InFlight>, kind: Kind, written: bool) -> Tried {
@@ -2005,8 +2056,10 @@ async fn attempt_copy(
             }
             Ok(Err(e)) => {
                 tracing::debug!(%upstream, error = %e, "connect to the mirror's pod failed");
-                router.failed(&pick);
-                backend.record(router, upstream, Counted::ConnectFailed);
+                if !backend.guessed_http2(&e) {
+                    router.failed(&pick);
+                    backend.record(router, upstream, Counted::ConnectFailed);
+                }
                 return "error";
             }
             Err(_) => return "error",

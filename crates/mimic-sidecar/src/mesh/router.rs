@@ -309,6 +309,12 @@ impl Backend {
         }
     }
 
+    /// The pod did not answer in HTTP/2, on a port that does not declare it: the content type of
+    /// the client chose HTTP/2, so this is no fault of the pod (§7.10).
+    pub(crate) fn guessed_http2(&self, e: &std::io::Error) -> bool {
+        pool::is_not_http2(e) && !self.h2c.load(Ordering::Acquire)
+    }
+
     /// The ClusterIP and port of the Service, none when it is headless.
     pub(crate) fn original(&self) -> Option<SocketAddr> {
         *lock(&self.original)

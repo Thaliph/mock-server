@@ -5198,6 +5198,14 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
     gRPC. A browser negotiates HTTP/2 with ALPN and does not know the backend. Thus the gateway
     must not suppose that the backend knows HTTP/2.
 
+    A client chooses its `content-type`, so it can select HTTP/2 to a pod that knows HTTP/1.1
+    only. Thus, on a new HTTP/2 connection, the gateway sends the HTTP/2 preface and waits for the
+    `SETTINGS` frame of the pod, at most the connect timeout. Before that frame, no byte of a
+    request goes to the pod. If the pod closes the connection or sends other bytes, the request
+    gets `502` `invalid-response` without a retry, and the outlier detection does not count it. On
+    a port with `kubernetes.io/h2c` the same failure is a failed connect, because the port
+    declares HTTP/2.
+
     Each mirror copy uses the protocol of its own backend, by the same table. The fallback to the
     ClusterIP uses the protocol of the drawn backend. When the two protocols differ, the gateway
     writes the request again (**re-framing**), after the route match, the fault decision and the
@@ -5215,8 +5223,14 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
     The gateway must not write a request to an HTTP/1.1 backend whose `content-length` and body
     can differ. On HTTP/2, `END_STREAM` on the request head with a `content-length` other than
     `0` ends the stream with a reset or a `400` `invalid-request`, before the route selection. If the
-    `DATA` bytes and `content-length` differ, the stream ends with a reset. The backend connection then closes and is not used again. Trailers pass
-    where the two protocols permit them.
+    `DATA` bytes and `content-length` differ, the stream ends with a reset. The backend connection
+    then closes and is not used again. The extra bytes never go to the backend. If the length was
+    already complete, the backend got a complete request, and its answer can reach the client.
+
+    Trailers pass where the two protocols permit them. The gateway removes from the trailers the
+    hop-by-hop fields, `transfer-encoding`, `upgrade`, `content-length`, `host` and the
+    `x-mimic-*` fields. A pod that answers in HTTP/1.0 gets one request for each connection. A
+    body that the client breaks never counts against a pod, for each pair of protocols.
   - **Stale view.** If the view is older than `MIMIC_MESH_STALE_AFTER`, the routes still apply.
     Each try then goes to the ClusterIP of the drawn backend, counted as a fallback. A headless
     backend keeps the pods of the stale view.
@@ -5239,6 +5253,10 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
     6. Outbound backend pools in the gateway role set `SO_RCVBUF` and `SO_SNDBUF` to 16 KiB and
        use 64 KiB HTTP/2 flow-control windows so slow clients cannot queue unbounded backend
        bytes in kernel buffers.
+    7. (#816) Each HTTP/2 client connection has a reset budget: 100 resets, and 10 more each
+       second up to 100. A reset of a request before the end of its answer uses one, because it
+       closes the backend connection of an HTTP/1.1 pod. Over the budget, the gateway closes the
+       client connection with all its streams.
 
     One routed request in flight uses at most 32 KiB of user-space state beyond the share of its
     client connection (inside the 384 KiB connection budget), and the base reserve is 48 MiB
@@ -9452,8 +9470,13 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
 - (M6, #816) **gRPC over TLS supposes an HTTP/2 backend.** A gRPC request on HTTP/2 goes to the
   backend on HTTP/2, also without `appProtocol`, because gRPC needs HTTP/2. A client chooses its
   `content-type`, so it can make the gateway open HTTP/2 to a backend that knows HTTP/1.1 only.
-  That request gets an error, and no other request shares its connection. The outlier detection
-  can count this error, as it does for a client of an `HTTP` listener with HTTP/2.
+  That pod gets only the HTTP/2 preface and the first frames of the gateway, with nothing that
+  the client chose. The request gets `502` `invalid-response`. The outlier detection does not
+  count it, so a gRPC pod that stops before its `SETTINGS` is not ejected for this. Set
+  `appProtocol: kubernetes.io/h2c` on a gRPC port to have these errors counted and tried again.
+- (M6, #816) **Resets still open backend connections.** Inside its reset budget, one client
+  connection can make the gateway open 10 backend connections each second. A client with many
+  connections multiplies this rate. Use a load balancer with limits per client.
 - (M6, #816) **A view with `appProtocol` and an old gateway pod.** A gateway pod from before #816
   refuses a view that has `appProtocol`, and keeps the view that it holds. The controller rolls
   the gateway pods to its own version, so this lasts for the rollout only. An old pod that
@@ -12406,9 +12429,9 @@ Out of scope:
 | GW-133 | **I** (gateway, ALPN and limits). A client with ALPN `h2` gets `h2`, its request gets `200`, and the access line has `tls: true` and `protocol: h2`. The `SETTINGS` of the gateway have 8 concurrent streams and a window of 64 KiB, as on an `HTTP` listener. A client that offers `http/1.1` only, and a client without ALPN, get HTTP/1.1. A client that negotiated `h2` and sends an HTTP/1.1 request gets no answer `200`, and nothing reaches a backend. On `SIGTERM` the client gets `GOAWAY`, and its open request ends. |
 | GW-134 | **I** (gateway, HTTP/2 to HTTP/1.1). On HTTP/2 over TLS, an HTTP/1.1 backend records the raw bytes of each request. <ul><li>`GET /a?b=c` arrives as `GET /a?b=c HTTP/1.1` with exactly one `Host`, equal to `:authority`, and without a `:` pseudo field.</li><li>`cookie: a=1` and `cookie: b=2` arrive as one field `a=1; b=2`.</li><li>`te: trailers` does not arrive.</li><li>A `POST` with `content-length` arrives with that length. A `POST` without it, and a `GET` with a body without it, arrive with `transfer-encoding: chunked` and the whole body.</li><li>A chunked response arrives at the client whole, without `transfer-encoding`, `connection` or `keep-alive`.</li><li>`HEAD`, `204` and `304` end without a body, and the next request on the same connection gets its own answer.</li><li>8 concurrent requests each get their own answer.</li></ul> |
 | GW-135 | **I** (gateway, `h2c` and gRPC). The backend `grpc` has `h2c`, and `plain` has no `appProtocol`. A gRPC call over TLS to each of them arrives on HTTP/2, and the client gets the `grpc-status` trailer. An HTTP/1.1 client, on an `HTTP` and on an `HTTPS` listener, reaches `grpc` on HTTP/2 with `:authority` equal to its `Host`, and gets HTTP/1.1. A chunked request body arrives whole, without `transfer-encoding`. A rule to `plain` with a mirror to the `h2c` backend sends HTTP/1.1 to `plain` and HTTP/2 to the mirror. A view that adds `h2c` to a port changes the protocol of the next request. |
-| GW-136 | **I** (gateway, desync). On HTTP/2 over TLS to an HTTP/1.1 backend that records raw bytes: `content-length: 10` with `END_STREAM` on the head ends in a reset or a `400`, and no byte reaches a backend. `content-length: 10` with 20 bytes of `DATA`, or with 5 bytes and `END_STREAM`, ends in a reset or an error, and the backend connection closes without a complete request. A body that holds a whole HTTP/1.1 request arrives as body bytes: the backend counts one request. After each case, a valid request gets its own answer. The checks of GW-47 for HTTP/2 give the same answers over TLS. |
+| GW-136 | **I** (gateway, desync). On HTTP/2 over TLS to an HTTP/1.1 backend that records raw bytes: `content-length: 10` with `END_STREAM` on the head ends in a reset or a `400`, and no byte reaches a backend. `content-length: 10` with 20 bytes of `DATA`, or with 5 bytes and `END_STREAM`, ends in a reset or an error, and the backend connection closes without a complete request. A body that holds a whole HTTP/1.1 request arrives as body bytes: the backend counts one request. After each case, a valid request gets its own answer. A trailer `connection` or `te` of an HTTP/1.1 client does not stop its request to an `h2c` backend. A trailer `x-mimic-error` does not reach a backend, and another trailer does. After an answer in HTTP/1.0 with `keep-alive`, the body of the next request arrives whole. The checks of GW-47 for HTTP/2 give the same answers over TLS. |
 | GW-137 | **I** (gateway, `421` and `101` on HTTP/2). A connection whose SNI selects one listener sends the host of another: it gets `421` `misdirected` without a `connection` field. The next request on the same connection, to the host of its own listener, gets `200`. An HTTP/1.1 backend that answers `101` gives `502` `invalid-response`, and the next request uses a new backend connection. |
-| GW-138 | **I** (gateway, the mesh client applies). On HTTP/2 over TLS to HTTP/1.1 backends: a pod that refuses connections is tried, then another pod answers. A request with a buffered body is sent whole again after a `503` that the policy retries. The header modifiers of the route apply before the re-framing. When the client resets its stream, the backend connection closes and is not used again. |
+| GW-138 | **I** (gateway, the mesh client applies). On HTTP/2 over TLS to HTTP/1.1 backends: a pod that refuses connections is tried, then another pod answers. A request with a buffered body is sent whole again after a `503` that the policy retries. The header modifiers of the route apply before the re-framing. When the client resets its stream, the backend connection closes and is not used again. 20 requests of an HTTP/1.1 client with a broken chunk to two `h2c` pods eject no pod. 20 gRPC requests to two HTTP/1.1 pods get `502` `invalid-response`, the pods read no byte of them, and no pod is ejected. One connection that resets each request gets closed after at least 100 resets and before 400. 150 whole answers, also with trailers, use no reset budget. |
 | GW-139 | **E** (`scripts/e2e-gateway.sh`). On the `HTTPS` listener, `curl --http2` gets `200` with HTTP version 2 from an HTTP/1.1 backend. `curl --http1.1` gets `200` with version 1.1. |
 | GW-140 | **D** (security review by `security-auditor`, before the merge). The re-framing gives no request smuggling (GW-134, GW-136). The HTTP/2 limits and the memory budget hold over TLS (GW-124, GW-133). SNI and host cannot select different listeners on one connection (GW-137). An unknown `appProtocol` cannot change a view or a destination (GW-131). |
 

@@ -12,9 +12,14 @@ All notable changes to mimic are documented in this file. The format follows
 - **Gateway (#816).** The `HTTPS` listeners serve HTTP/2, so browsers and gRPC clients can use them. A backend that knows
   only HTTP/1.1 needs no change: the gateway sends it HTTP/1.1. A Service port with
   `appProtocol: kubernetes.io/h2c` gets HTTP/2 from the gateway, for each client.
+- **Gateway (#816).** The gateway closes an HTTP/2 client connection that resets more than 100 requests, plus 10 each
+  second. Before, one connection could make the gateway open backend connections without a limit.
 
 ### Fixed
 
+- **Gateway (#816).** A gRPC request to a backend that knows only HTTP/1.1 no longer sends client bytes to it, and no
+  longer ejects its pods. The gateway waits for the `SETTINGS` of the pod.
+- **Gateway and mesh (#816).** A body is no longer lost when the pod answered in HTTP/1.0 with `keep-alive`.
 - **Docker Compose (#891).** The controller writes a WARN when the workload name of a sidecar is in no item of the
   workloads file, with the names that the items name. Before, only the INFO line of the request said `forbidden`.
 - **Mode (#900).** A sidecar gets its mode also when the controller cannot reach Valkey. Before, a service in `mock` whose

@@ -246,9 +246,17 @@ impl Body for ReqBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
         let this = &mut *self;
-        let polled = Pin::new(&mut this.inner).poll_frame(cx);
-        match &polled {
+        let mut polled = Pin::new(&mut this.inner).poll_frame(cx);
+        match &mut polled {
             Poll::Ready(Some(Ok(frame))) => {
+                if this.idle.is_some()
+                    && let Some(trailers) = frame.trailers_mut()
+                {
+                    crate::mesh::framing::trailers(
+                        trailers,
+                        mimic_core::gateway::edge::strip_request,
+                    );
+                }
                 if let Some(data) = frame.data_ref() {
                     if !data.is_empty()
                         && let Some(idle) = &this.idle
