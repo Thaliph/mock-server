@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end checks on kind (FMM-02, FMM-03, MSH-28, CHT-08, NON-08, MON-02, MON-21, FND-08, FND-09, INJ-11..INJ-17, INJ-23, PRX-14, TLS-24..TLS-26, DSC-20, DSC-22, CTL-19..CTL-21, UI-11, UI-12, UI-14, EGR-19, SHR-19, SHR-20, PUL-19, GRP-28, GRP-35, GRP-46, GRP-63, MCK-19, LDT-16, LDT-19 E, ADM-61 via scripts/e2e-load.sh --suite).
+# End-to-end checks on kind (FMM-02, FMM-03, MSH-28, CHT-08, NON-08, MON-02, MON-21, FND-08, FND-09, INJ-11..INJ-17, INJ-23, PRX-14, TLS-24..TLS-26, DSC-20, DSC-22, CTL-19..CTL-21, UI-11, UI-12, UI-14, EGR-19, SHR-19, SHR-20, PUL-19, GRP-28, GRP-35, GRP-46, GRP-63, TRC-06, MCK-19, LDT-16, LDT-19 E, ADM-61 via scripts/e2e-load.sh --suite).
 # Idempotent:
 # reuses the cluster if it exists; the scenario namespaces are recreated on each run.
 #
@@ -48,7 +48,7 @@ while (( $# > 0 )); do
 done
 
 SUITES=(core discovery mesh-ha)
-SUITE_CORE=(sec_chart_crd sec_inj_proxy sec_ha_failopen sec_tls sec_monitoring_reinstall sec_mwc_03 sec_mtc_09 sec_vm_18)
+SUITE_CORE=(sec_chart_crd sec_inj_proxy sec_ha_failopen sec_tls sec_monitoring_reinstall sec_mwc_03 sec_mtc_09 sec_vm_18 sec_trc_06)
 SUITE_DISCOVERY=(sec_discovery_ctl sec_ui_egress sec_grpc sec_mock_load)
 SUITE_MESH_HA=(sec_mesh_lb sec_retries sec_gateway_routes sec_resilience sec_failure_modes sec_prod_valkey_ha)
 
@@ -213,6 +213,9 @@ cleanup() {
   fi
   if [[ -n ${MTC_09_CLEANUP:-} ]]; then
     kubectl delete namespace mtc-09 --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  fi
+  if [[ -n ${TRC_06_CLEANUP:-} ]]; then
+    kubectl delete namespace trc-06 --ignore-not-found --wait=false >/dev/null 2>&1 || true
   fi
   if [[ -n ${HA_07_CLEANUP:-} ]]; then
     if e2e_on_cluster; then
@@ -5085,6 +5088,112 @@ MTC_09_CLEANUP=
 install >/dev/null || fail "mtc_09: restore default install failed"
 kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m >/dev/null
 echo "mtc_09: relay, refuse (0 server connections), passthrough, and CRD drop refusal"
+}
+
+# --- Traces of an application (#876, spec §4.2, §12.62 TRC-06) ------------------------------------------------------------
+# Three Python apps with the OpenTelemetry SDK (scripts/e2e/apps/otel_app.py): client calls shop over HTTP, and shop calls
+# stock over gRPC. Each app writes its spans to its log. All three have a sidecar.
+sec_trc_06() {
+log "trc_06: an OpenTelemetry application shows one complete trace through mimic, and a trace that ends in a correct client span in mock"
+TRC_06_CLEANUP=1
+ensure_e2e_cas
+derive otel "$PY_SLIM" 'pip install --no-cache-dir --require-hashes -r /tmp/requirements.txt' "" scripts/e2e/apps/otel-requirements.txt
+ns_fresh trc-06 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
+kubectl -n trc-06 create configmap otel-code --from-file=otel_app.py=scripts/e2e/apps/otel_app.py >/dev/null
+trc_deploy() { # trc_deploy <role> <port, 0 for none> [target]
+  local listen=""
+  if (( $2 > 0 )); then
+    listen="          ports: [{name: api, containerPort: $2}]
+          readinessProbe: {tcpSocket: {port: api}, periodSeconds: 1}"
+    kubectl -n trc-06 create service clusterip "$1" --tcp="$2:$2" >/dev/null
+  fi
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: mimic.platform.io/v1alpha1
+kind: MimicWorkload
+metadata: {name: $1, namespace: trc-06}
+spec: {deployment: $1, mode: discovery}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: $1, namespace: trc-06}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: $1}}
+  template:
+    metadata: {labels: {app: $1}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: app
+          image: mimic-e2e-otel:$TAG
+          command: [python3, -u, /code/otel_app.py]
+          env: [{name: ROLE, value: $1}, {name: TARGET, value: "${3:-}"}]
+          volumeMounts: [{name: code, mountPath: /code, readOnly: true}]
+$listen
+      volumes: [{name: code, configMap: {name: otel-code}}]
+YAML
+}
+trc_deploy stock 50051
+trc_deploy shop 8080 stock.trc-06.svc:50051
+kubectl -n trc-06 rollout status deploy/stock --timeout=3m >/dev/null || fail "trc_06: stock did not roll out"
+kubectl -n trc-06 rollout status deploy/shop --timeout=3m >/dev/null || fail "trc_06: shop did not roll out"
+trc_deploy client 0 shop.trc-06.svc:8080
+kubectl -n trc-06 rollout status deploy/client --timeout=3m >/dev/null || fail "trc_06: client did not roll out"
+local trc_app
+for trc_app in client shop stock; do has_mimic trc-06 "app=$trc_app" || fail "trc_06: $trc_app was not injected"; done
+
+# trc_chain <seconds> <jq condition>: a trace of the last <seconds> meets the condition. Its input is the list of the spans
+# of one trace from the root on, each one the only child of the one before. A trace with another shape is null.
+trc_chain() {
+  local app
+  for app in client shop stock; do
+    kubectl -n trc-06 logs "deploy/$app" -c app --since="$1s" 2>/dev/null || true
+  done > "$WORK/trc06-spans"
+  jq -R -s -e '
+    def chain($all): . as $s | [$all[] | select(.parent == $s.span)]
+      | if length == 0 then [$s] elif length == 1 then (.[0] | chain($all)) | if . then [$s] + . else null end else null end;
+    def names: map("\(.app) \(.kind)");
+    [split("\n")[] | fromjson? | select(type == "object" and has("trace"))] | group_by(.trace)
+    | map(. as $all | (map(select(.parent == null)) | if length == 1 then .[0] | chain($all) else null end)
+        | if . and length == ($all | length) then . else null end)
+    | any(. != null and ('"$2"'))' "$WORK/trc06-spans" >/dev/null
+}
+trc_wait() { # trc_wait <seconds> <description> <jq condition>
+  e2e_until trc_06 "$1" "$2: $(tail -n 3 "$WORK/trc06-spans" 2>/dev/null || true)" trc_chain 5 "$3"
+}
+: > "$WORK/trc06-spans"
+trc_wait 60 "no complete trace of 5 spans through the three sidecars" \
+  'names == ["client INTERNAL", "client CLIENT", "shop SERVER", "shop CLIENT", "stock SERVER"] and all(.status != "ERROR")'
+
+# Both callers hold their recorded calls before a switch: else a miss of shop gives a 502, which the sidecar of client records.
+trc_recorded() {
+  local app
+  for app in client shop; do
+    sidecar_scrape trc-06 "deploy/$app" > "$WORK/trc06-metrics" 2>/dev/null || return 1
+    [[ $(series "$WORK/trc06-metrics" mimic_egress_endpoints) == 1 ]] || return 1
+  done
+}
+e2e_until trc_06 150 "the sidecars of client and shop do not hold their recorded call" trc_recorded
+
+# shop in mock: its gRPC client span is the last one of the trace, and has no error. stock is not there.
+kubectl -n trc-06 patch mimicworkload shop --type merge -p '{"spec":{"mode":"mock"}}' >/dev/null
+trc_wait 180 "with shop in mock, no trace ends in a correct gRPC client span of shop" \
+  'names == ["client INTERNAL", "client CLIENT", "shop SERVER", "shop CLIENT"] and all(.status != "ERROR")'
+kubectl -n trc-06 scale deploy/stock --replicas=0 >/dev/null
+kubectl -n trc-06 wait --for=delete pod -l app=stock --timeout=1m >/dev/null || fail "trc_06: the pod of stock did not go away"
+sleep 5
+trc_chain 3 'names == ["client INTERNAL", "client CLIENT", "shop SERVER", "shop CLIENT"] and all(.status != "ERROR")' \
+  || fail "trc_06: with stock at 0, no trace ends in a correct gRPC client span of shop: $(tail -n 3 "$WORK/trc06-spans")"
+
+# client in mock too: its HTTP client span is the last one, with the status 200.
+kubectl -n trc-06 patch mimicworkload client --type merge -p '{"spec":{"mode":"mock"}}' >/dev/null
+trc_wait 180 "with client in mock, no trace ends in a correct HTTP client span of client" \
+  'names == ["client INTERNAL", "client CLIENT"] and all(.status != "ERROR")
+    and (.[1].attributes | (.["http.status_code"] // .["http.response.status_code"]) == 200)'
+
+kubectl delete namespace trc-06 --wait=false >/dev/null
+TRC_06_CLEANUP=
+echo "trc_06: one trace of 5 spans over HTTP and gRPC; in mock the trace ends in a client span with no error"
 }
 
 # --- Mesh view (#441, spec §12.21 MSH-28) ---------------------------------------------------------------------------------

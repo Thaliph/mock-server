@@ -7,6 +7,13 @@ All notable changes to mimic are documented in this file. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Traces of the application (#876).** Tests now prove that the trace headers of OpenTelemetry, Zipkin (B3) and Dynatrace
+  cross the sidecar and the gateway without a change, and that an application with OpenTelemetry shows one complete trace.
+  mimic itself did not change. The page [Monitoring](docs/wiki/Monitoring.md#traces-of-your-application) says what you see,
+  also in `mock`. Not tested: a real Dynatrace.
+
 ### Fixed
 
 - **Docker Compose (#891).** The controller writes a WARN when the workload name of a sidecar is in no item of the

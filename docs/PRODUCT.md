@@ -95,7 +95,7 @@ order:
 4. Add authorization policies by identity, then by method and path, with a mode that only reports.
 5. Include the calls between namespaces in the mesh by default. Today a workload must declare them.
 6. Complete the gateway: HTTP/2 over TLS (#816) and redirects.
-7. Prove that application traces cross mimic (#876).
+7. Prove that application traces cross mimic (#876). Done, but not with a real Dynatrace: it needs a tenant.
 8. Make the format of the custom resources stable. They are `v1alpha1` today.
 9. Publish the benchmark (#844), measured again with mTLS.
 
