@@ -34,7 +34,8 @@ certificate on both sides. No application changes.
 **Not in this design:**
 
 - access rules between applications. They use this identity, and have their own design: [`access-rules.md`](access-rules.md);
-- calls between namespaces by default. They need a design of their own, before strict mode is recommended for a cluster;
+- calls between namespaces by default. [`mesh-namespaces.md`](mesh-namespaces.md) gives them. They must be delivered before
+  strict mode is recommended for a cluster;
 - virtual machines, Docker Compose and many clusters. They stay outside the mesh in v1;
 - Kubernetes service accounts. mimic does not create, change or compare them.
 
