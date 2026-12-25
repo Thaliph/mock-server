@@ -978,10 +978,10 @@ fn watch_configuration(writer: &mut TcpStream, state: &Mutex<KubeState>) {
                 format!("{{\"type\":\"MODIFIED\",\"object\":{object}}}\n")
             })
         };
-        if let Some(line) = event {
-            if write!(writer, "{:x}\r\n{line}\r\n", line.len()).is_err() {
-                return;
-            }
+        if let Some(line) = event
+            && write!(writer, "{:x}\r\n{line}\r\n", line.len()).is_err()
+        {
+            return;
         }
     }
 }
