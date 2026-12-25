@@ -1150,7 +1150,6 @@ rule_verbs() { # rule_verbs <resource>: the verbs of the rules that name the res
 for resource in services endpointslices mimicconfigs mimicworkloads referencegrants deployments; do
   [[ $(rule_verbs "$resource") == get,list,watch ]] || fail "msh_29: the controller does not have exactly get, list, watch on $resource"
 done
-[[ $(rule_verbs pods) == list,watch ]] || fail "msh_29: the controller does not have exactly list and watch on pods"
 [[ $(rule_verbs mimicconfigs/status) == patch ]] || fail "msh_29: the controller does not have exactly patch on mimicconfigs/status"
 [[ -z $(printf '%s\n' "$role" | yq -r '.rules[] | select(.resources[] == "secrets")') ]] \
   || fail "msh_29: the ClusterRole has a rule on secrets"

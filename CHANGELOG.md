@@ -74,6 +74,11 @@ All notable changes to mimic are documented in this file. The format follows
   stop its new pods. A pod takes up to 1024 names.
 - **Gateway (#865).** After a change of the listeners, `Programmed` is `True` only when no old pod is left. Before, it could
   be `True` while the Service still sent connections to pods that did not listen on a new port.
+- **Watches of the controller.** The controller does not read the field `managedFields` of the objects that it watches. One
+  object that it cannot read does not stop the list of the others: the controller leaves it out, and writes the WARN
+  `object not readable, skipped` with its kind, its namespace and its name.
+- **Logs.** The lines of the Kubernetes client under `ERROR` do not reach the log, with each value of `MIMIC_LOG`. They
+  can hold whole objects of the cluster. The controller writes its own line for a watch that fails.
 
 ### Security
 

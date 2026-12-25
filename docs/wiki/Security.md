@@ -76,8 +76,7 @@ The [mesh](Mesh) is on by default (`mesh.enabled`); with `false` the controller 
 nothing and the rules below are not rendered.
 
 **What the controller reads:** the mesh rows of the [RBAC](#rbac) table above, cluster-wide and only with
-`mesh.enabled`. RBAC cannot limit a read to metadata: the grant covers whole Deployments and whole pods, and the
-controller asks for their metadata only.
+`mesh.enabled`.
 
 Nothing watched is writable. The ClusterRole has **no Secret rule**: Secrets stay in the namespaced Role,
 limited by name to the two chart Secrets. The Gateway API CRD may be absent; the rule is then harmless,
@@ -88,8 +87,8 @@ to metadata, so the grant covers whole Deployment objects in every namespace. Th
 applies to Services, EndpointSlices and MimicConfigs. A compromised controller could therefore read
 every Deployment spec.
 
-Pods: the controller also asks for their **metadata only**, and the grant also covers whole pods. Of each pod, it keeps in
-memory the namespace, the name, the UID, the creation time, the keys of mimic, the name of the ReplicaSet or the StatefulSet,
+Pods: the request and the grant are the same as for Deployments. Of each pod, the controller keeps in memory
+the namespace, the name, the UID, the creation time, the keys of mimic, the name of the ReplicaSet or the StatefulSet,
 and the hash of the pod template. It keeps no other label or annotation. This version uses the pods to prepare the
 [encryption between pods](Mesh#what-is-coming), and no answer holds them yet. A compromised controller could read every pod
 spec, with its literal `env` values. `mesh.enabled: false` removes the rule.
