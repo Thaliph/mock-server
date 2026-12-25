@@ -1449,6 +1449,9 @@ spec:
         || (has(object.metadata.labels) && ['mimic.platform.io/mesh-tls', 'mimic.platform.io/gateway'].exists(k, k in object.metadata.labels))
         || (request.operation == 'UPDATE' && ((has(oldObject.metadata.annotations) && 'mimic.platform.io/mesh-application' in oldObject.metadata.annotations)
         || (has(oldObject.metadata.labels) && ['mimic.platform.io/mesh-tls', 'mimic.platform.io/gateway'].exists(k, k in oldObject.metadata.labels)))))
+    # mesh.trustedSchedulers: a scheduler that copies the annotations of a pod to its binding. Bindings only.
+    - name: not-a-binding-of-a-trusted-scheduler
+      expression: "request.kind.kind != 'Binding' || !(request.userInfo.username in [])"
   variables:
     - name: isPod
       expression: "request.kind.kind == 'Pod'"
@@ -1470,7 +1473,7 @@ spec:
       expression: 'dyn(oldObject)'
     # "Name of the application" (spec §7.13) for the application of the mark, as `mesh::application` of mimic-core gives it.
     # Of the two hash labels, the first one that ends the name of the ReplicaSet counts.
-    - name: application
+    - name: claimed
       expression: "variables.mark.orValue('')"
     - name: owners
       expression: >-
@@ -1483,10 +1486,10 @@ spec:
     - name: isTheName
       expression: >-
         variables.label.hasValue()
-        ? variables.label.value() == variables.application
+        ? variables.label.value() == variables.claimed
         : variables.owners.exists(o, o.kind == 'StatefulSet'
-        ? o.name == variables.application
-        : o.kind == 'ReplicaSet' && size(variables.hashes) > 0 && variables.application + '-' + variables.hashes[0] == o.name)
+        ? o.name == variables.claimed
+        : o.kind == 'ReplicaSet' && size(variables.hashes) > 0 && variables.claimed + '-' + variables.hashes[0] == o.name)
   validations:
     - expression: '!variables.isCreate || !variables.receiver.hasValue()'
       message: "mesh marks: no pod can have the label mimic.platform.io/mesh-tls yet: this version of mimic does not encrypt (spec 7.13)"
@@ -1496,8 +1499,8 @@ spec:
       message: "mesh marks: only mimic writes the annotation mimic.platform.io/mesh-application, on a pod with the init container mimic-sidecar"
     - expression: >-
         !variables.isCreate || !variables.mark.hasValue()
-        || (size(variables.application) <= 253
-        && variables.application.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
+        || (size(variables.claimed) <= 253
+        && variables.claimed.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
         && variables.isTheName)
       message: "mesh marks: the annotation mimic.platform.io/mesh-application must be the application of the pod: the label mimic.platform.io/application, else the name of its Deployment, Rollout or StatefulSet"
     - expression: >-

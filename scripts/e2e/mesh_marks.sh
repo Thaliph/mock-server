@@ -1,5 +1,5 @@
 # MTL-36 (spec §7.13 "Marks", §12.55): the checks of the policy <release>-mesh-marks that need only an API server, sourced by
-# scripts/e2e.sh from the repository root. The caller defines fail() and RELEASE. The kubectl calls do not depend on a kubelet,
+# scripts/e2e.sh from the repository root. The caller defines fail(), wait_for() and RELEASE. The kubectl calls do not depend on a kubelet,
 # so the same functions run against a bare kube-apiserver.
 # shellcheck shell=bash
 
@@ -71,9 +71,9 @@ mtl_36_webhook() {
     | any($pod.spec.initContainers[]?; .name == "mimic-sidecar") as $sidecar
     | {name, row, sidecar: $sidecar, want: (if $sidecar then .application else null end),
        got: $annotations[$key + "/mesh-application"], receiver: $pod.metadata.labels[$key + "/mesh-tls"],
-       # The pods without a sidecar before the call: the ones that this call injects tell why they have no mark.
+       # A pod with a sidecar and no mark tells why.
        reason: $annotations[$key + "/mesh-skipped"],
-       wantReason: (if $try.invalid and $sidecar and $annotations[$key + "/injected"] != null then "invalid-application" else null end)}
+       wantReason: (if $try.invalid and $sidecar then "invalid-application" else null end)}
     | select(.want != .got or .receiver != null or .reason != .wantReason)') || fail "mtl_36: cannot read the pods of $1"
   [[ -z $bad ]] || fail "mtl_36: with the webhook up, these pods of $1 do not have the right marks: $bad"
   # At least one row of each kind: else the checks above prove nothing.
@@ -137,22 +137,80 @@ mtl_36_changes() {
   done
 }
 
-# mtl_36_bindings <namespace> <pod with no node>: a binding with each of the four keys in its labels and in its annotations, through
-# pods/binding and bindings, and a binding with none of them. The node does not have to exist.
+# mtl_36_bindings <namespace> <pod with no node> <refused|admitted> [user]: a binding with each of the four keys in its labels and in
+# its annotations, through pods/binding and bindings, and a binding with none of them. The node does not have to exist.
 mtl_36_bindings() {
-  local ns=$1 pod=$2 path map key
+  local ns=$1 pod=$2 keys=$3 user=${4:-} path map key
   mtl_36_bind() { # mtl_36_bind <refused|admitted> <description> <path> <metadata as JSON, without the name>
-    mtl_36_call "$1" "a binding with $2, through $3" create --raw "/api/v1/namespaces/$ns/$3?dryRun=All" \
+    mtl_36_call "$1" "a binding with $2, through $3, from ${user:-the administrator}" create ${user:+--as="$user"} --raw "/api/v1/namespaces/$ns/$3?dryRun=All" \
       -f <(jq -nc --arg name "$pod" --argjson meta "$4" \
         '{apiVersion: "v1", kind: "Binding", metadata: ({name: $name} + $meta), target: {apiVersion: "v1", kind: "Node", name: "none"}}')
   }
   for path in "pods/$pod/binding" bindings; do
     for key in mesh-application mesh-tls application gateway; do
       for map in labels annotations; do
-        mtl_36_bind refused "$key in its $map" "$path" "{\"$map\":{\"$MTL_36_KEY/$key\":\"cart\"}}"
+        mtl_36_bind "$keys" "$key in its $map" "$path" "{\"$map\":{\"$MTL_36_KEY/$key\":\"cart\"}}"
       done
     done
     mtl_36_bind admitted "no metadata" "$path" '{}'
     mtl_36_bind admitted "another label and another annotation" "$path" '{"labels":{"a":"b"},"annotations":{"a":"b"}}'
   done
+}
+
+# mtl_36_trust <users as a JSON list>: the match conditions that the chart renders for mesh.trustedSchedulers, on the policy that exists.
+mtl_36_trust() {
+  local conditions
+  conditions=$(helm template "$RELEASE" deploy/helm/mimic --show-only templates/mesh-marks.yaml --set-json "mesh.trustedSchedulers=$1" \
+    | kubectl create --dry-run=client -o json -f - | jq -c 'select(.kind == "ValidatingAdmissionPolicy") | .spec.matchConditions') \
+    && [[ -n $conditions ]] || fail "mtl_36: cannot render the policy with mesh.trustedSchedulers=$1"
+  kubectl patch validatingadmissionpolicy "$RELEASE-mesh-marks" --type=json \
+    -p "[{\"op\":\"replace\",\"path\":\"/spec/matchConditions\",\"value\":$conditions}]" >/dev/null || fail "mtl_36: the API server refuses the policy for $1"
+}
+
+# mtl_36_typed: the API server checked the types of the last version of the policy, and gives no warning.
+mtl_36_typed() {
+  [[ $(kubectl get validatingadmissionpolicy "$RELEASE-mesh-marks" -o json \
+    | jq -c '[.status.observedGeneration == .metadata.generation, (.status.typeChecking.expressionWarnings // [])]') == '[true,[]]' ]]
+}
+
+# mtl_36_trusted <namespace> <pod with no node> <marked pod>: the policy checks no binding of a user of mesh.trustedSchedulers, and each
+# other request of this user. The two users have full rights in the namespace.
+mtl_36_trusted() {
+  local ns=$1 pod=$2 marked=$3 trusted="system:serviceaccount:$1:scheduler" other="system:serviceaccount:$1:other"
+  local mark="$MTL_36_KEY/mesh-application" app="$MTL_36_KEY/application"
+  kubectl -n "$ns" create rolebinding mtl-36-admin --clusterrole=cluster-admin --user="$trusted" --user="$other" >/dev/null
+  mtl_36_binds() { # mtl_36_binds <user>: whether this user can bind with a mark, as a server dry-run
+    jq -nc --arg name "$pod" --arg mark "$mark" '{apiVersion: "v1", kind: "Binding", metadata: {name: $name, annotations: {($mark): "cart"}},
+      target: {apiVersion: "v1", kind: "Node", name: "none"}}' \
+      | kubectl create --as="$1" --raw "/api/v1/namespaces/$ns/pods/$pod/binding?dryRun=All" -f - >/dev/null 2>&1
+  }
+  mtl_36_binds_not() { ! mtl_36_binds "$1"; }
+  # The default is the empty list: it trusts no user.
+  mtl_36_bindings "$ns" "$pod" refused "$trusted"
+  # The second name has the characters that could end a string of CEL: it stays a name.
+  mtl_36_trust "[\"$trusted\",\"x\\\"] || true || request.userInfo.username in [\\\"' <&> \\\\\"]"
+  wait_for 30 mtl_36_typed || fail "mtl_36: type warnings with a trusted scheduler: $(kubectl get validatingadmissionpolicy "$RELEASE-mesh-marks" -o jsonpath='{.status}')"
+  wait_for 30 mtl_36_binds "$trusted" || fail "mtl_36: a user of mesh.trustedSchedulers cannot bind a pod with a mark"
+  mtl_36_bindings "$ns" "$pod" admitted "$trusted"
+  mtl_36_bindings "$ns" "$pod" refused "$other"
+  mtl_36_bindings "$ns" "$pod" refused
+  # Bindings only: the same user writes no mark on a pod.
+  mtl_36_call refused "a new pod with a false mark, from the trusted user" -n "$ns" create --as="$trusted" --dry-run=server -f <(jq -nc --arg mark "$mark" \
+    '{apiVersion: "v1", kind: "Pod", metadata: {name: "false-mark", annotations: {($mark): "cart"}}, spec: {containers: [{name: "app", image: "app:1"}]}}')
+  mtl_36_call refused "a change of a mark, from the trusted user" -n "$ns" patch pod "$marked" --as="$trusted" --dry-run=server --type=merge \
+    -p "{\"metadata\":{\"annotations\":{\"$mark\":\"other\"}}}"
+  mtl_36_call refused "a change of a mark through pods/status, from the trusted user" -n "$ns" patch pod "$marked" --subresource=status --as="$trusted" \
+    --dry-run=server --type=merge -p "{\"metadata\":{\"annotations\":{\"$mark\":\"other\"}}}"
+  # A real binding with all the annotations of a marked pod, as Volcano makes it.
+  jq -nc --arg mark "$mark" --arg app "$app" '{apiVersion: "v1", kind: "Pod", metadata: {name: "copied", labels: {($app): "cart"}, annotations: {($mark): "cart", a: "b"}},
+    spec: {schedulerName: "none", initContainers: [{name: "mimic-sidecar", image: "app:1", restartPolicy: "Always"}], containers: [{name: "app", image: "app:1"}]}}' \
+    | kubectl -n "$ns" create -f - >/dev/null || fail "mtl_36: cannot create the pod copied"
+  mtl_36_call admitted "a real binding with the annotations of its pod" create --as="$trusted" --raw "/api/v1/namespaces/$ns/pods/copied/binding" \
+    -f <(kubectl -n "$ns" get pod copied -o json \
+      | jq -c '{apiVersion: "v1", kind: "Binding", metadata: (.metadata | {name, uid, annotations}), target: {apiVersion: "v1", kind: "Node", name: "none"}}')
+  kubectl -n "$ns" delete pod copied --force --grace-period=0 >/dev/null 2>&1 || true
+  # The default again.
+  mtl_36_trust '[]'
+  wait_for 30 mtl_36_binds_not "$trusted" || fail "mtl_36: the empty list still trusts $trusted"
+  wait_for 30 mtl_36_typed || fail "mtl_36: type warnings with no trusted scheduler: $(kubectl get validatingadmissionpolicy "$RELEASE-mesh-marks" -o jsonpath='{.status}')"
 }

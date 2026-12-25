@@ -1795,10 +1795,6 @@ sec_mesh_marks() {
 log "mtl_36: the policy $RELEASE-mesh-marks keeps the application of each pod, and stops no usual operation on a pod"
 local mtl_36_start=$SECONDS p answer mark="$MTL_36_KEY/mesh-application"
 MTL_36_CLEANUP=1
-mtl_36_typed() {
-  [[ $(kubectl get validatingadmissionpolicy $RELEASE-mesh-marks -o json \
-    | jq -c '[.status.observedGeneration == .metadata.generation, (.status.typeChecking.expressionWarnings // [])]') == '[true,[]]' ]]
-}
 wait_for 30 mtl_36_typed || fail "mtl_36: the API server gives type warnings for the policy: $(kubectl get validatingadmissionpolicy $RELEASE-mesh-marks -o jsonpath='{.status}')"
 ns_fresh mtl-36 pod-security.kubernetes.io/enforce=privileged
 ns_fresh mtl-36-on mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
@@ -1854,7 +1850,8 @@ kubectl -n mtl-36 wait --for=condition=Ready pod/marked pod/plain pod/gateway --
 [[ $(kubectl -n mtl-36 get pod plain -o json | jq -c '[.metadata.labels, .metadata.annotations]') == '[null,null]' ]] \
   || fail "mtl_36: the pod plain has a label or an annotation, so it does not test the match conditions"
 mtl_36_changes mtl-36 marked plain gateway
-mtl_36_bindings mtl-36 unbound
+mtl_36_bindings mtl-36 unbound refused
+mtl_36_trusted mtl-36 unbound marked
 for p in marked plain; do
   kubectl -n mtl-36 debug "$p" --image="$PY" --container=debug -- true >/dev/null 2>&1 || fail "mtl_36: kubectl debug of $p failed"
   mtl_36_call admitted "a resize of $p" -n mtl-36 patch pod "$p" --subresource=resize \
