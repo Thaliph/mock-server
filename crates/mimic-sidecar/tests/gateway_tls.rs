@@ -726,31 +726,42 @@ async fn gw_109_tls_versions_ciphers_alpn_no_early_data_plain_http_h2_preface_an
     assert!(r12.starts_with("HTTP/1.1 200"));
     assert_eq!(alpn12.as_deref(), Some(&b"http/1.1"[..]));
 
-    // 2. TLS 1.3 succeeds, and ALPN [h2, http/1.1] selects http/1.1.
-    let cfg_13 = Arc::new(client_config_for_ca(
-        cert_a.ca_der.clone(),
-        &[&rustls::version::TLS13],
-        vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-    ));
-    let (r13, alpn13) = tls_get(https_addr, cfg_13, "a.example.com", "a.example.com").await;
-    assert!(r13.starts_with("HTTP/1.1 200"));
-    assert_eq!(alpn13.as_deref(), Some(&b"http/1.1"[..]));
+    // 2. TLS 1.3 succeeds, and ALPN selects h2 whatever the order, or the only name offered.
+    let connect_alpn = |alpn: &[&str]| {
+        let cfg = client_config_for_ca(
+            cert_a.ca_der.clone(),
+            &[&rustls::version::TLS13],
+            alpn.iter().map(|p| p.as_bytes().to_vec()).collect(),
+        );
+        async move {
+            let tcp = TcpStream::connect(https_addr).await.unwrap();
+            TlsConnector::from(Arc::new(cfg))
+                .connect(
+                    ServerName::try_from("a.example.com".to_string()).unwrap(),
+                    tcp,
+                )
+                .await
+        }
+    };
+    for (offered, selected) in [
+        (&["http/1.1", "h2"][..], "h2"),
+        (&["h2", "http/1.1"], "h2"),
+        (&["h2"], "h2"),
+        (&["http/1.1"], "http/1.1"),
+    ] {
+        let tls = connect_alpn(offered).await.expect("a TLS 1.3 handshake");
+        assert_eq!(
+            tls.get_ref().1.alpn_protocol(),
+            Some(selected.as_bytes()),
+            "{offered:?}"
+        );
+    }
 
-    // 3. ALPN [h2] only -> alert no_application_protocol.
-    let cfg_h2 = Arc::new(client_config_for_ca(
-        cert_a.ca_der.clone(),
-        &[&rustls::version::TLS13],
-        vec![b"h2".to_vec()],
-    ));
-    let tcp_h2 = TcpStream::connect(https_addr).await.unwrap();
-    let err_h2 = TlsConnector::from(cfg_h2)
-        .connect(
-            ServerName::try_from("a.example.com".to_string()).unwrap(),
-            tcp_h2,
-        )
+    // 3. ALPN without a protocol of the gateway -> alert no_application_protocol.
+    let err_h3 = connect_alpn(&["h3"])
         .await
-        .expect_err("h2-only ALPN must be rejected");
-    let inner_tls = err_h2.get_ref().and_then(|e| e.downcast_ref::<TlsError>());
+        .expect_err("h3-only ALPN must be rejected");
+    let inner_tls = err_h3.get_ref().and_then(|e| e.downcast_ref::<TlsError>());
     assert!(
         matches!(
             inner_tls,
@@ -843,38 +854,26 @@ async fn gw_109_tls_versions_ciphers_alpn_no_early_data_plain_http_h2_preface_an
         "plain HTTP on HTTPS port must never get an HTTP answer"
     );
 
-    // 8. Post-TLS HTTP/2 preface + SETTINGS gets no HTTP/2 frame and reaches no backend.
+    // 8. Without `h2` from ALPN, the HTTP/2 preface + SETTINGS gets no HTTP/2 frame and reaches
+    // no backend.
     let hits_before_h2 = hits_a.load(Ordering::SeqCst);
-    let cfg_post_h2 = Arc::new(client_config_for_ca(
-        cert_a.ca_der.clone(),
-        &[&rustls::version::TLS13],
-        vec![b"http/1.1".to_vec()],
-    ));
-    let tcp_post_h2 = TcpStream::connect(https_addr).await.unwrap();
-    let mut tls_post_h2 = TlsConnector::from(cfg_post_h2)
-        .connect(
-            ServerName::try_from("a.example.com".to_string()).unwrap(),
-            tcp_post_h2,
-        )
-        .await
-        .unwrap();
-    tls_post_h2
-        .write_all(&h2_frames::client_start())
-        .await
-        .unwrap();
-    let mut h2_out = Vec::new();
-    let _ = tokio::time::timeout(TIMEOUT, tls_post_h2.read_to_end(&mut h2_out))
-        .await
-        .expect("H2 preface over TLS must close");
-    // Must not start with an HTTP/2 SETTINGS frame header (type 0x04 at byte 3).
-    assert!(
-        !(h2_out.len() >= 9 && h2_out[3] == 0x04),
-        "must not answer with HTTP/2 frame on HTTPS listener"
-    );
+    for alpn in [&["http/1.1"][..], &[]] {
+        let mut tls = connect_alpn(alpn).await.unwrap();
+        tls.write_all(&h2_frames::client_start()).await.unwrap();
+        let mut h2_out = Vec::new();
+        let _ = tokio::time::timeout(TIMEOUT, tls.read_to_end(&mut h2_out))
+            .await
+            .expect("the preface without h2 must close");
+        // Must not start with an HTTP/2 SETTINGS frame header (type 0x04 at byte 3).
+        assert!(
+            !(h2_out.len() >= 9 && h2_out[3] == 0x04),
+            "must not answer with an HTTP/2 frame without h2 from ALPN"
+        );
+    }
     assert_eq!(
         hits_a.load(Ordering::SeqCst),
         hits_before_h2,
-        "H2 preface over TLS must reach no backend"
+        "the preface without h2 must reach no backend"
     );
 
     // 9. Half ClientHello stops -> closed within header_timeout (1s) + 1s, result="failed" grows.
