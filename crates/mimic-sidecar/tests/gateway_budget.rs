@@ -496,8 +496,44 @@ fn h2_head_15k(content_length: Option<&str>) -> Vec<u8> {
     block
 }
 
+/// Literal HPACK header block of 254 field lines with short names and empty values: few bytes, and
+/// the largest map of fields that four streams of one connection can hold together (GW-152).
+fn h2_head_many_fields(content_length: Option<&str>) -> Vec<u8> {
+    let mut block = Vec::with_capacity(4 * 1024);
+    let mut line = |n: &str, v: &str| {
+        block.push(0x00);
+        block.push(n.len() as u8);
+        block.extend_from_slice(n.as_bytes());
+        block.push(v.len() as u8);
+        block.extend_from_slice(v.as_bytes());
+    };
+    line(":method", "POST");
+    line(":scheme", "http");
+    line(":authority", "app.example");
+    line(":path", "/route");
+    line("content-length", content_length.unwrap_or("0"));
+    for i in 0..253 {
+        line(&format!("x{i}"), "");
+    }
+    block
+}
+
 #[test]
 fn gw_59_routing_reserve_stays_within_256mi_cgroup() {
+    routing_reserve(&h2_head_15k(Some("64000")), &h2_head_15k(None));
+}
+
+#[test]
+fn gw_152_the_routing_reserve_holds_with_the_most_field_lines() {
+    routing_reserve(
+        &h2_head_many_fields(Some("64000")),
+        &h2_head_many_fields(None),
+    );
+}
+
+/// GW-59 with these heads: `sized_head` starts the request with a body of 64,000 bytes, `head` the
+/// three others of each connection.
+fn routing_reserve(sized_head: &[u8], head: &[u8]) {
     let _logs = capture_logs();
     let Some(host_ip) = non_special_local_ip() else {
         eprintln!("gw_59 skipped: no non-special local IP on host");
@@ -679,11 +715,9 @@ fn gw_59_routing_reserve_stays_within_256mi_cgroup() {
 
     // Send 4 concurrent streams (~14.5 KiB head each = 58 KiB/conn <= 64 KiB) + 64,000-byte body
     // strictly within the 65,535-byte H2 initial stream/conn window (`H2_WINDOW`).
-    let sized_head = h2_head_15k(Some("64000"));
-    let head = h2_head_15k(None);
     let body = vec![b'b'; 16_000];
     let mut template = Vec::with_capacity(head.len() * 4 + 65_000 + 128);
-    template.extend(h2_frames::frame(HEADERS, END_HEADERS, 1, &sized_head));
+    template.extend(h2_frames::frame(HEADERS, END_HEADERS, 1, sized_head));
     for _ in 0..4 {
         template.extend(h2_frames::frame(DATA, 0, 1, &body));
     }
@@ -693,7 +727,7 @@ fn gw_59_routing_reserve_stays_within_256mi_cgroup() {
             HEADERS,
             END_HEADERS | END_STREAM,
             id,
-            &head,
+            head,
         ));
     }
     for c in &mut conns {

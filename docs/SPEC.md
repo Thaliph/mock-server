@@ -4979,6 +4979,13 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
   - HTTP/2 allows 8 concurrent streams per connection (#745, #765), a 64 KiB header list, connection and
     stream windows of 64 KiB, adaptive windows off, a 16 KiB send buffer, and `hyper`'s reset-flood limits.
     While the kernel write side of an HTTP/2 connection is blocked, the role pauses socket reads until writes can make progress again.
+  - **Header memory.** One HTTP/2 head has at most 256 field lines, the pseudo-header fields not
+    counted. The gateway answers `431` to a head with more, without the field `x-mimic-error`, as
+    for a header list over 64 KiB. The connection stays open. Decoded values are copies: an entry
+    of the HPACK dynamic table does not keep the buffer in which its frame arrived. The two rules
+    are in the patched `h2` crate in `vendor/h2`, so they apply to each HTTP/2 connection of each
+    mimic process, in the two directions. `scripts/vendor-h2.py` checks that this directory is the
+    published release with the patch of the repository, and CI runs it.
   - Each gateway listening socket sets `SO_RCVBUF` and `SO_SNDBUF` to 16 KiB before `listen` (and on each accepted socket). This disables TCP receive and send buffer autotuning and keeps the kernel buffers at about 32 KiB each on Linux.
   - **Memory budget.** One held connection uses at most 384 KiB of pod cgroup memory (process memory and kernel socket buffers together), in the worst case: a 63 KiB head without its end, a pipelined HTTP/1 connection whose answers the client does not read, or an HTTP/2 connection with 64 KiB of unread data and unread answers.
     The process itself uses at most 32 MiB. The chart and the controller check that
@@ -5334,8 +5341,8 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
        apply. The gateway does not read the body of a waiting request, so body bytes do not make
        its wait longer. On HTTP/2, the unread body stays in the 64 KiB stream window.
     2. On HTTP/2, the request heads of the streams in progress on one connection are at most
-       64 KiB together. A new stream whose head does not fit gets `431`. So one connection
-       stays inside its share of 384 KiB.
+       64 KiB together, and they have at most 1024 field lines together. A new stream whose head
+       does not fit gets `431`. So one connection stays inside its share of 384 KiB.
     3. A backend response head over 16 KiB gets `502` `invalid-response` (§4.1 limit 7).
     4. In the gateway role at most 256 mirror copies are in flight in total (the
        `mirror_max_in_flight_total` field of §7.9 "Mirrors").
@@ -13151,7 +13158,8 @@ The spec text is §7.13 "Argo Rollouts". The maintainer must confirm the selecti
 Design: `docs/design/mimic-mesh.md` §5, §15. Spec text: §7.10 ("Gateway view", "Backend protocol
 and re-framing", "HTTPS listeners in the gateway"), §11.1 (M6, #816). Levels and harness as in
 §12.48 and §12.51. GW-130 to GW-140 are #816 (HTTP/2 over TLS). GW-141 to GW-149 are the
-redirects (§7.10 "Redirects"). #816 also changes GW-109 and GW-124.
+redirects (§7.10 "Redirects"). GW-150 to GW-153 are the header memory (§7.10 "Gateway role").
+#816 also changes GW-109 and GW-124.
 
 Out of scope:
 - TLS to backends, client certificates, WebSocket, `CONNECT`, HTTP/3;
@@ -13202,6 +13210,10 @@ Out of scope:
 | GW-147 | **I** (gateway, access line and metrics). A redirect writes one access line with `direction: gateway`, `listener`, `route`, `rule` and `status: 301`, without `backend`, `upstream`, `attempts` and `reason`. `mimic_mesh_requests_total` counts it with `backend="redirect"`, `status_class="3xx"` and `reason="none"`. 200 redirects write at most 10 access lines each second, and the metric counts each one. No line and no label holds the `Location`, the query or a value of the request but the `authority` and `path` fields of §4.1. |
 | GW-148 | **E** (`scripts/e2e-gateway.sh`). A route on the `HTTP` listener with `scheme: https` and `statusCode: 301` gets `Accepted: True`. `curl` gets `301` and the `Location` `https://<host><path>`. |
 | GW-149 | **D** (security review by `security-auditor`, before the merge). A request cannot choose another host than its own in `Location`, cannot put a line break or a second field in the answer, and cannot make the gateway read a body as a request (GW-141, GW-145, GW-146). |
+| GW-150 | **I** (gateway, header memory; release build, the configuration of the generated pod). Each of 32 HTTP/2 connections sends 120 requests, one at a time. Each request has a new `:authority` that the client adds to the HPACK dynamic table, and a field of 15,000 bytes that it does not add. While the connections stay open, the RSS of the process grows by at most 384 KiB for each connection. |
+| GW-151 | **I** (gateway, field lines of one head). A head with 256 field lines gets its normal answer. A head with 257 gets `431`, and the next request on the same connection gets its normal answer. Each of 32 connections sends 8 heads of 1700 short field lines at once: the RSS grows by at most 384 KiB for each connection. |
+| GW-152 | **I** (gateway, field lines in progress). Four streams of one connection, each with 256 field lines, wait for a backend. A fifth stream with one field line gets `431` `invalid-request`, and nothing reaches the backend. Another connection is not affected. After the answers, the first connection can send 256 field lines again. The check of GW-59 also holds when the heads have 254 short field lines each. |
+| GW-153 | **U** (`scripts/test_vendor_h2.py`) and CI. `scripts/vendor-h2.py --check` fails for a changed, a missing or an added file in `vendor/h2`, for a crate with another sha256, for a patch that does not apply, and when `vendor/h2-advisories/Cargo.lock` names another release. `cargo deny` checks the advisories of that lockfile. |
 
 ### 12.59 AZP — Access rules between applications
 

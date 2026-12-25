@@ -1108,3 +1108,60 @@ async fn gw_77_sixteen_slow_connections_hold_only_their_share_of_the_cap() {
     drop(kept);
     rig.shutdown().await;
 }
+
+#[tokio::test]
+async fn gw_152_the_heads_in_progress_of_one_connection_have_at_most_1024_field_lines() {
+    let _logs = capture_logs();
+    let held = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let (held_in, release_in) = (held.clone(), release.clone());
+    let pod_addr = backend(move |_| {
+        let (held, release) = (held_in.clone(), release_in.clone());
+        async move {
+            held.fetch_add(1, Ordering::SeqCst);
+            release.acquire().await.unwrap().forget();
+            Response::new(Full::new(Bytes::from_static(b"ok")))
+        }
+    })
+    .await;
+    let rig = share_rig(pod_addr, Duration::from_secs(30), 64).await;
+    let with_fields = |n: usize| {
+        let mut req = Request::get("http://app.example/hold");
+        for i in 0..n {
+            req = req.header(format!("x{i}"), "");
+        }
+        req.body(()).unwrap()
+    };
+
+    let mut client = h2_client(rig.addr).await;
+    let mut answers = Vec::new();
+    for _ in 0..4 {
+        answers.push(open(&mut client, with_fields(256), true).await.0);
+    }
+    assert!(reaches(&held, 4, TIMEOUT).await, "4 heads of 256 fields");
+    let (refused, _) = open(&mut client, with_fields(1), true).await;
+    let refused = tokio::time::timeout(Duration::from_secs(2), refused)
+        .await
+        .expect("the field 1025 is held")
+        .expect("an answer");
+    assert_eq!(
+        refused.status(),
+        StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
+    );
+    assert_eq!(refused.headers()["x-mimic-error"], "invalid-request");
+    assert_eq!(held.load(Ordering::SeqCst), 4);
+
+    // Another connection has its own share, and the share comes back with the answers.
+    let mut other = h2_client(rig.addr).await;
+    answers.push(open(&mut other, with_fields(256), true).await.0);
+    assert!(reaches(&held, 5, TIMEOUT).await, "another connection");
+    release.add_permits(6);
+    for answer in answers {
+        let res = tokio::time::timeout(TIMEOUT, answer).await.expect("ends");
+        assert_eq!(res.expect("an answer").status(), StatusCode::OK);
+    }
+    let (again, _) = open(&mut client, with_fields(256), true).await;
+    let res = tokio::time::timeout(TIMEOUT, again).await.expect("ends");
+    assert_eq!(res.expect("an answer").status(), StatusCode::OK);
+    rig.shutdown().await;
+}
