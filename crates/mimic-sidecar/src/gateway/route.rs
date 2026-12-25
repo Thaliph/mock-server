@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use hyper::body::{Body, Incoming};
 use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Request, Response, StatusCode, Version as HyperVersion};
-use mimic_core::gateway::backend::{Client, is_grpc};
+use mimic_core::gateway::backend::{Client, is_grpc, speaks_h2};
 use mimic_core::gateway::edge::{EdgeRequest, Version, check, strip_request};
 use mimic_core::gateway::table::TlsChoice;
 use mimic_core::mesh::reason::Reason;
@@ -21,8 +21,8 @@ use super::idle::{ConnIdle, IdleWatch};
 use super::serve::{Gateway, PhaseGuard};
 use crate::exchange::{Ctx, Tracker};
 use crate::mesh::{
-    MeshBody, Protocol, RouteExec, Upstream, answer, execute_route, field_list, own_answer,
-    request_parts, strip_headers, strip_hop_by_hop,
+    MeshBody, Protocol, RouteExec, answer, execute_route, field_list, own_answer, request_parts,
+    strip_headers, strip_hop_by_hop,
 };
 
 pub(crate) type BoxError = Box<dyn Error + Send + Sync + 'static>;
@@ -120,6 +120,7 @@ async fn route_inner(
             target,
             authority,
             fields: &fields,
+            ended: body.is_end_stream(),
         };
         match check(&edge_req) {
             Ok(host) => host,
@@ -296,6 +297,11 @@ async fn route_inner(
     };
     let content_types = head.headers.get_all(CONTENT_TYPE).iter();
     let grpc = is_grpc(content_types.map(HeaderValue::as_bytes));
+    let upstream = if speaks_h2(client, grpc) {
+        Protocol::Http2
+    } else {
+        Protocol::Http1
+    };
     let original = backend.original();
     let stale_cluster_only = state.stale() && original.is_some();
     let mut res = tokio::select! {
@@ -303,7 +309,7 @@ async fn route_inner(
         res = execute_route(RouteExec {
             env,
             protocol,
-            upstream: Upstream::PerBackend { client, grpc },
+            upstream,
             origin: None,
             tracker: Some(tracker),
             service_label,

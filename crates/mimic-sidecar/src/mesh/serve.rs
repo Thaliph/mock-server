@@ -41,7 +41,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::time::Sleep;
 
 use super::dial::CLUSTER_CONNECT_TIMEOUT;
-use super::framing::{self, Upstream};
+use super::framing;
 use super::gate::{Gate, Progress};
 use super::metrics::{Call, INVALID_BACKEND, NO_BACKEND};
 use super::pool::{self, Lease, Protocol, Sent};
@@ -604,8 +604,8 @@ pub(crate) struct RouteExec<'a> {
     pub env: &'a MeshEnv,
     /// The protocol of the client.
     pub protocol: Protocol,
-    /// The protocol of each try.
-    pub upstream: Upstream,
+    /// The protocol of a try to a port without `appProtocol`.
+    pub upstream: Protocol,
     pub origin: Option<&'a Arc<Origin>>,
     pub tracker: Option<Tracker>,
     /// `service` label for `mimic_mesh_*` metrics (`<namespace>/<name>` of Service or Gateway).
@@ -630,7 +630,7 @@ pub(crate) struct RouteExec<'a> {
 pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<MeshBody>, BoxError> {
     let router = exec.env.router();
     let http1 = exec.protocol == Protocol::Http1;
-    let upstream_protocol = exec.upstream.to(&exec.backend);
+    let upstream_protocol = exec.backend.protocol(exec.upstream);
     let reframed = upstream_protocol != exec.protocol;
     let ended = exec.body.is_end_stream();
     let body_state = body_state(&exec.head.headers, ended);
@@ -1140,7 +1140,10 @@ async fn try_once(
         };
     }
     match sent {
-        Sent::Response(response) if reframed && framing::untranslatable(response.status()) => {
+        // `101` has no meaning in the other protocol (RFC 9113 §8.6).
+        Sent::Response(response)
+            if reframed && response.status() == StatusCode::SWITCHING_PROTOCOLS =>
+        {
             lease.discard();
             Tried::Failed {
                 failure: Failure::Response,
@@ -1489,7 +1492,7 @@ fn start_mirrors(
     (head, as_sent): (&Parts, Option<&HeaderMap>),
     (body, source): (mirror::Body, &Source),
     (timeouts, began): (Option<&TimeoutsView>, Instant),
-    (upstream, sent): (Upstream, &Arc<AtomicBool>),
+    (upstream, sent): (Protocol, &Arc<AtomicBool>),
 ) -> Option<MirrorGate> {
     if mirrors.is_empty() || env.stopping() {
         return None;
@@ -1512,7 +1515,7 @@ fn start_mirrors(
                     sent.store(true, Ordering::SeqCst);
                     return;
                 };
-                let protocol = upstream.to(&backend);
+                let protocol = backend.protocol(upstream);
                 let copy_head = CopyHead::of(
                     head,
                     as_sent
@@ -1677,7 +1680,7 @@ impl Serving {
                     return execute_route(RouteExec {
                         env: self.mesh.env(),
                         protocol,
-                        upstream: Upstream::AsClient(protocol),
+                        upstream: protocol,
                         origin: self.origin.as_ref(),
                         tracker: Some(tracker),
                         service_label: &self.backend.service,
@@ -1724,7 +1727,7 @@ impl Serving {
         execute_route(RouteExec {
             env: self.mesh.env(),
             protocol,
-            upstream: Upstream::AsClient(protocol),
+            upstream: protocol,
             origin: self.origin.as_ref(),
             tracker: Some(tracker),
             service_label: &self.backend.service,

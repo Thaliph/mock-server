@@ -402,7 +402,7 @@ explorer UI (§17.2) shows outbound authorities that look like Services of other
     HelloRetryRequest included), never during a socket read or write. So a handshake flood
     cannot stop the probes.
   - `rustls` (already in the sidecar, `ring` provider) terminates TLS: TLS 1.2 and 1.3, AEAD
-    with ECDHE, no early data, ALPN `http/1.1`. A certificate resolver gets the SNI from
+    with ECDHE, no early data, ALPN `http/1.1` (from #816: `h2`, then `http/1.1`). A certificate resolver gets the SNI from
     `rustls` and selects the listener with the order of `gateway::table`. A request whose host
     selects another listener gets `421`.
   - A ref to another namespace is `RefNotPermitted`, also with a ReferenceGrant: a pod cannot

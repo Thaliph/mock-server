@@ -4,27 +4,16 @@ use super::backend::{Client, is_grpc, speaks_h2};
 
 #[test]
 fn gw_130_each_row_of_the_table_gives_its_protocol() {
-    // (client, grpc, h2c, HTTP/2 to the backend)
-    let table = [
-        (Client::Http1, false, false, false),
-        (Client::Http1, true, false, false),
-        (Client::Http1, false, true, true),
-        (Client::Http1, true, true, true),
-        (Client::Http2Cleartext, false, false, true),
-        (Client::Http2Cleartext, true, false, true),
-        (Client::Http2Cleartext, false, true, true),
-        (Client::Http2Cleartext, true, true, true),
-        (Client::Http2Tls, false, false, false),
-        (Client::Http2Tls, true, false, true),
-        (Client::Http2Tls, false, true, true),
-        (Client::Http2Tls, true, true, true),
-    ];
-    for (client, grpc, h2c, h2) in table {
-        assert_eq!(
-            speaks_h2(client, grpc, h2c),
-            h2,
-            "{client:?} grpc={grpc} h2c={h2c}"
-        );
+    // (client, grpc, HTTP/2 to a backend without `appProtocol`)
+    for (client, grpc, h2) in [
+        (Client::Http1, false, false),
+        (Client::Http1, true, false),
+        (Client::Http2Cleartext, false, true),
+        (Client::Http2Cleartext, true, true),
+        (Client::Http2Tls, false, false),
+        (Client::Http2Tls, true, true),
+    ] {
+        assert_eq!(speaks_h2(client, grpc), h2, "{client:?} grpc={grpc}");
     }
 }
 

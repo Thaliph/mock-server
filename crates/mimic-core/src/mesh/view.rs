@@ -41,12 +41,26 @@ impl Default for Limits {
     }
 }
 
+/// An `appProtocol` of a Service port with an effect (§7.10): the other values are not in a view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppProtocol {
+    /// HTTP/2 with prior knowledge.
+    #[serde(rename = "kubernetes.io/h2c")]
+    H2c,
+}
+
+impl AppProtocol {
+    pub fn of(value: &str) -> Option<AppProtocol> {
+        (value == "kubernetes.io/h2c").then_some(AppProtocol::H2c)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PortView {
-    /// `gateway::backend::H2C`, and only in a gateway view (§7.10, #816).
+    /// Only in a gateway view (§7.10, #816).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub app_protocol: Option<String>,
+    pub app_protocol: Option<AppProtocol>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub target_port: TargetPort,

@@ -21,11 +21,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::net::TcpStream;
-use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use common::gateway_certs::{bundle, client_config, write_kubelet_cert};
 use common::gateway_rig::{
     BIN, client_ports, closed, connect, free_port, local, server_connections, server_holds,
     server_is_stalled, server_queues_by_peer, server_socket_queues, server_stalled,
@@ -35,11 +35,8 @@ use mesh_api::mesh_api_live;
 use mimic_core::gateway::view::{GatewayView, ListenerView};
 use mimic_core::mesh::view::FORMAT;
 use mimic_runtime::testing::{Process, wait_status};
-use rcgen::{
-    BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256,
-};
 use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, ClientConnection, RootCertStore};
+use rustls::{ClientConfig, ClientConnection};
 use serde_json::json;
 use socket2::{Domain, SockRef, Socket, Type};
 
@@ -163,58 +160,6 @@ fn scope_args() -> Option<Vec<String>> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     probe.status().ok().filter(|s| s.success()).map(|_| args)
-}
-
-struct CertMaterial {
-    ca_der: CertificateDer<'static>,
-    leaf_pem: String,
-    key_pem: String,
-}
-
-fn make_ecdsa_p256_bundle(host: &str) -> CertMaterial {
-    let mut ca_params = CertificateParams::default();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params
-        .distinguished_name
-        .push(DnType::CommonName, "gw124-ca");
-    let ca_kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let ca_cert = ca_params.self_signed(&ca_kp).unwrap();
-    let issuer = Issuer::from_params(&ca_params, &ca_kp);
-
-    let leaf_params = CertificateParams::new(vec![host.to_string()]).unwrap();
-    let leaf_kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let leaf_cert = leaf_params.signed_by(&leaf_kp, &issuer).unwrap();
-
-    CertMaterial {
-        ca_der: ca_cert.der().clone(),
-        leaf_pem: leaf_cert.pem(),
-        key_pem: leaf_kp.serialize_pem(),
-    }
-}
-
-fn write_kubelet_cert(cert_root: &Path, dir_name: &str, crt_pem: &str, key_pem: &str) {
-    let slot_dir = cert_root.join(dir_name);
-    let ver_dir = slot_dir.join("..v1");
-    fs::create_dir_all(&ver_dir).unwrap();
-    fs::write(ver_dir.join("tls.crt"), crt_pem).unwrap();
-    fs::write(ver_dir.join("tls.key"), key_pem).unwrap();
-    symlink("..v1", slot_dir.join("..data")).unwrap();
-    symlink("..data/tls.crt", slot_dir.join("tls.crt")).unwrap();
-    symlink("..data/tls.key", slot_dir.join("tls.key")).unwrap();
-}
-
-fn client_tls_config(ca_der: CertificateDer<'static>, alpn: &[u8]) -> Arc<ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    roots.add(ca_der).unwrap();
-    let mut cfg =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-    cfg.alpn_protocols = vec![alpn.to_vec()];
-    cfg.enable_sni = true;
-    Arc::new(cfg)
 }
 
 /// Builds TLS handshake records carrying a ClientHello whose 24-bit handshake length is
@@ -479,7 +424,8 @@ fn run_shape(
         HeldTls::H2 => b"h2",
         _ => b"http/1.1",
     };
-    let tls_cfg = client_tls_config(ca_der.clone(), alpn);
+    let versions = &[&rustls::version::TLS13];
+    let tls_cfg = Arc::new(client_config(ca_der.clone(), versions, vec![alpn.to_vec()]));
 
     let (streams, _pumps): (Vec<TcpStream>, Vec<TlsPump>) = match held {
         HeldTls::ClientHelloMax => {
@@ -599,8 +545,8 @@ fn gw_124_tls_connections_fit_the_memory_budget() {
     let _logs = capture_logs();
     let dir = tempfile::tempdir().unwrap();
     let cert_dir = dir.path().join("certs");
-    let cert = make_ecdsa_p256_bundle(LISTENER_HOST);
-    write_kubelet_cert(&cert_dir, "web-tls", &cert.leaf_pem, &cert.key_pem);
+    let cert = bundle("gw124-ca", &[LISTENER_HOST]);
+    write_kubelet_cert(&cert_dir, "web-tls", &cert);
     let auth_file = dir.path().join("auth-cred");
     fs::write(&auth_file, "gw124-test-cred").unwrap();
 

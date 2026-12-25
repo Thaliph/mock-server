@@ -7,7 +7,6 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 
 use super::attach::attach;
-use super::backend::H2C;
 use super::host::ANY;
 use super::testkit::{gateway_parent, parent_gateway, parent_listener, shuffle};
 use super::view::{Built, GatewayView, build};
@@ -18,6 +17,7 @@ use crate::mesh::testkit::{
 };
 use crate::mesh::view::{Limits, View, build as mesh_build, etag};
 
+const H2C: &str = "kubernetes.io/h2c";
 const GOLDEN: &str = include_str!("golden/gateway_view.json");
 
 fn prefix_match(value: &str) -> RouteMatch {

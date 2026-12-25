@@ -1,41 +1,15 @@
-//! The protocol of each try, and the re-framing of a request and its response when the client and
+//! The re-framing of a request and its response when the client and
 //! the backend speak different protocols (spec §7.10 "Backend protocol and re-framing", #816).
 
 use hyper::http::request::Parts;
 use hyper::http::uri::{PathAndQuery, Scheme};
-use hyper::{HeaderMap, Response, StatusCode, Uri, Version, header, header::HeaderValue};
-use mimic_core::gateway::backend::{Client, speaks_h2};
+use hyper::{HeaderMap, Response, Uri, Version, header, header::HeaderValue};
 
 use super::pool::Protocol;
-use super::router::Backend;
 use super::serve::strip_hop_by_hop;
 
-/// Which protocol a try speaks to its backend.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Upstream {
-    /// The one of the app (the sidecars, spec §7.9).
-    AsClient(Protocol),
-    /// The one of the backend (the gateway).
-    PerBackend { client: Client, grpc: bool },
-}
-
-impl Upstream {
-    pub(crate) fn to(self, backend: &Backend) -> Protocol {
-        match self {
-            Upstream::AsClient(protocol) => protocol,
-            Upstream::PerBackend { client, grpc } => {
-                if speaks_h2(client, grpc, backend.h2c()) {
-                    Protocol::Http2
-                } else {
-                    Protocol::Http1
-                }
-            }
-        }
-    }
-}
-
 /// Writes `head` for `upstream`, when the client spoke the other protocol. `ended`: the request
-/// has no body. `None`: no valid request comes out of it, and it must go nowhere.
+/// has no body. `None`: its host is not one of the other protocol, and it must go nowhere.
 pub(crate) fn request(head: &mut Parts, upstream: Protocol, ended: bool) -> Option<()> {
     match (head.version, upstream) {
         (Version::HTTP_2, Protocol::Http1) => to_http1(head, ended),
@@ -46,15 +20,6 @@ pub(crate) fn request(head: &mut Parts, upstream: Protocol, ended: bool) -> Opti
 
 fn to_http1(head: &mut Parts, ended: bool) -> Option<()> {
     let headers = &mut head.headers;
-    // hyper writes the field and no body: the backend would read the next request as the body.
-    if ended
-        && headers
-            .get_all(header::CONTENT_LENGTH)
-            .iter()
-            .any(|v| v != "0")
-    {
-        return None;
-    }
     let host = match head.uri.authority() {
         Some(authority) => HeaderValue::from_str(authority.as_str()).ok()?,
         None => headers.get(header::HOST)?.clone(),
@@ -120,12 +85,6 @@ pub(crate) fn response<B>(response: &mut Response<B>, client: Protocol) {
         Protocol::Http1 => Version::HTTP_11,
         Protocol::Http2 => Version::HTTP_2,
     };
-}
-
-/// Whether a response of the backend has no meaning in the other protocol: `101` (RFC 9113
-/// §8.6).
-pub(crate) fn untranslatable(status: StatusCode) -> bool {
-    status == StatusCode::SWITCHING_PROTOCOLS
 }
 
 #[cfg(test)]
@@ -202,19 +161,6 @@ mod tests {
         assert_eq!(parts.version, Version::HTTP_2);
         assert_eq!(parts.headers.len(), 1);
         assert_eq!(parts.headers["te"], "trailers");
-    }
-
-    #[test]
-    fn gw_136_a_length_without_a_body_goes_nowhere() {
-        for (length, goes) in [("0", true), ("10", false)] {
-            let post = h2("POST", "https://a.example.com/").header("content-length", length);
-            let mut parts = head(post);
-            assert_eq!(
-                request(&mut parts, Protocol::Http1, true).is_some(),
-                goes,
-                "{length}"
-            );
-        }
     }
 
     #[test]

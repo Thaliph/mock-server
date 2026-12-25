@@ -8,15 +8,15 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 
 use super::attach::Attached;
-use super::backend::H2C;
 use super::host::{ANY, MAX_ROUTE_HOSTNAMES, specificity, valid};
 use super::{ADMIN_PORT, MAX_LISTENERS};
 use crate::mesh::input::{Snapshot, TargetKind};
 use crate::mesh::policy::{Winners, effective};
 use crate::mesh::route::RuleView;
 use crate::mesh::view::{
-    FORMAT, Fit, Limits, Lookup, MAX_RULES, MAX_SKIPPED_NAMES, ServiceView, check_rule,
-    check_service, etag, generation_key, populate_mirror_labels, service_view, short, valid_key,
+    AppProtocol, FORMAT, Fit, Limits, Lookup, MAX_RULES, MAX_SKIPPED_NAMES, ServiceView,
+    check_rule, check_service, etag, generation_key, populate_mirror_labels, service_view, short,
+    valid_key,
 };
 
 /// Field order is alphabetical in every struct below: the JSON is canonical (sorted keys).
@@ -295,8 +295,8 @@ pub fn build(snapshot: &Snapshot, attached: &Attached, gateway: &str) -> Option<
                     .ports
                     .iter()
                     .find(|p| p.port == *port)
-                    .and_then(|p| p.app_protocol.clone())
-                    .filter(|value| value == H2C);
+                    .and_then(|p| p.app_protocol.as_deref())
+                    .and_then(AppProtocol::of);
             }
             sv.ips.retain(|ip| !is_special(*ip));
             for eps in sv.endpoints.values_mut() {
@@ -444,13 +444,6 @@ impl GatewayView {
             check_service(key, service)?;
             if !service.routes.is_empty() {
                 return Err("a gateway service holds routes".into());
-            }
-            if service
-                .ports
-                .values()
-                .any(|p| p.app_protocol.as_deref().is_some_and(|value| value != H2C))
-            {
-                return Err(format!("an appProtocol is not {H2C}"));
             }
             if service.ips.iter().any(|&ip| is_special(ip))
                 || service

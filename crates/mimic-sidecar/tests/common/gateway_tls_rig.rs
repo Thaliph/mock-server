@@ -6,7 +6,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::SocketAddr;
-use std::os::unix::fs::symlink;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,11 +21,7 @@ use mimic_runtime::metrics::Metrics;
 use mimic_sidecar::gateway::config::{GatewayConfig, GatewayController};
 use mimic_sidecar::gateway::follow::GatewayFollower;
 use mimic_sidecar::gateway::serve::Gateway;
-use rcgen::{
-    BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256,
-};
 use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -35,6 +30,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tower::ServiceExt;
 
+use crate::common::gateway_certs::{bundle, client_config, write_kubelet_cert};
 use crate::common::gateway_rig::free_port;
 use crate::common::{metric, until};
 use crate::mesh_api::{MeshApi, mesh_api_live};
@@ -113,7 +109,8 @@ impl Rig {
         redirect: BTreeMap<SocketAddr, SocketAddr>,
     ) -> Rig {
         let dir = tempfile::tempdir().unwrap();
-        let ca = write_certificate(&dir.path().join("certs/web-tls"), names);
+        let certificate = bundle("gw ca", names);
+        write_kubelet_cert(&dir.path().join("certs"), "web-tls", &certificate);
         let auth_file = dir.path().join("auth-cred");
         fs::write(&auth_file, "gw-test-cred").unwrap();
         let (https, http) = (free_port(), free_port());
@@ -171,7 +168,7 @@ impl Rig {
             https,
             http,
             metrics,
-            ca,
+            ca: certificate.ca_der,
             view,
             revision: AtomicUsize::new(1),
             _api: api,
@@ -188,15 +185,8 @@ impl Rig {
 
     /// A TLS connection for `sni` with the ALPN names of `alpn`.
     pub async fn connect(&self, sni: &str, alpn: &[&str]) -> TlsStream<TcpStream> {
-        let mut roots = RootCertStore::empty();
-        roots.add(self.ca.clone()).unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut config = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        config.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
+        let alpn = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
+        let config = client_config(self.ca.clone(), rustls::ALL_VERSIONS, alpn);
         let tcp = TcpStream::connect(self.https).await.unwrap();
         let name = ServerName::try_from(sni.to_string()).unwrap();
         TlsConnector::from(Arc::new(config))
@@ -211,30 +201,6 @@ impl Rig {
         assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
         H2::over(tls).await
     }
-}
-
-/// Writes a new CA's certificate for `names` in the layout of the kubelet; returns the CA.
-fn write_certificate(slot: &std::path::Path, names: &[&str]) -> CertificateDer<'static> {
-    let mut params = CertificateParams::default();
-    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    params.distinguished_name.push(DnType::CommonName, "gw ca");
-    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let ca = params.self_signed(&ca_key).unwrap();
-    let issuer = Issuer::from_params(&params, &ca_key);
-    let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
-    let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let leaf = CertificateParams::new(names)
-        .unwrap()
-        .signed_by(&leaf_key, &issuer)
-        .unwrap();
-    let version = slot.join("..v1");
-    fs::create_dir_all(&version).unwrap();
-    fs::write(version.join("tls.crt"), leaf.pem()).unwrap();
-    fs::write(version.join("tls.key"), leaf_key.serialize_pem()).unwrap();
-    symlink("..v1", slot.join("..data")).unwrap();
-    symlink("..data/tls.crt", slot.join("tls.crt")).unwrap();
-    symlink("..data/tls.key", slot.join("tls.key")).unwrap();
-    ca.der().clone()
 }
 
 /// A whole answer on HTTP/2.

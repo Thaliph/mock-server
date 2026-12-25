@@ -211,6 +211,7 @@ fn check_edge(data: &[u8]) {
         target,
         authority,
         fields: &fields,
+        ended: data.len() % 2 == 0,
     });
     if accepted.is_ok() {
         // GW-47 and GW-78: `%2f` ends a segment, and a segment is cut at its first `;` or `%3b`.

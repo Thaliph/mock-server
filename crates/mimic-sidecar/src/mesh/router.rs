@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-use mimic_core::gateway::backend::H2C;
 use mimic_core::mesh::fault::Faults;
 use mimic_core::mesh::lb::Endpoints;
 use mimic_core::mesh::mirror::{self, Body, Candidate, Decision as Mirrored};
@@ -17,12 +16,12 @@ use mimic_core::mesh::outlier::{self, Outlier, Restoration};
 use mimic_core::mesh::policy::{OutlierDetection, Policy};
 use mimic_core::mesh::retry::{Budget, Decision, Next, Planner, Verdict, decide};
 use mimic_core::mesh::route::{RouteView, Table};
-use mimic_core::mesh::view::{ServiceView, View};
+use mimic_core::mesh::view::{AppProtocol, ServiceView, View};
 use prometheus_client::metrics::gauge::Gauge;
 
 use super::MeshConfig;
 use super::metrics::MeshMetrics;
-use super::pool::{self, PoolTuning, Pools, Redirect};
+use super::pool::{self, PoolTuning, Pools, Protocol, Redirect};
 use crate::gateway::config::GatewayConfig;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -300,9 +299,14 @@ impl Backend {
         }
     }
 
-    /// Whether the port has the `appProtocol` `kubernetes.io/h2c` in the view held.
-    pub(crate) fn h2c(&self) -> bool {
-        self.h2c.load(Ordering::Acquire)
+    /// The protocol of a try: HTTP/2 when the port has the `appProtocol` `kubernetes.io/h2c` in
+    /// the view held (a gateway's only, §7.10), else `otherwise`.
+    pub(crate) fn protocol(&self, otherwise: Protocol) -> Protocol {
+        if self.h2c.load(Ordering::Acquire) {
+            Protocol::Http2
+        } else {
+            otherwise
+        }
     }
 
     /// The ClusterIP and port of the Service, none when it is headless.
@@ -911,7 +915,7 @@ impl Router {
                 });
                 backend.set_routes(&service.routes, *port);
                 backend.h2c.store(
-                    port_view.app_protocol.as_deref() == Some(H2C),
+                    port_view.app_protocol == Some(AppProtocol::H2c),
                     Ordering::Release,
                 );
                 *lock(&backend.original) = service
@@ -995,6 +999,22 @@ mod tests {
         assert_eq!(retry.faults().decide(&req, 0, 0), None);
         retry.configure(&policy);
         assert!(!retry.faults().is_empty());
+    }
+
+    #[test]
+    fn gw_130_a_port_with_h2c_gets_http2_for_every_client() {
+        let policy = mimic_core::mesh::policy::defaults();
+        let backend = Backend::new(
+            "shop/cart",
+            "shop/cart:80".to_string(),
+            Arc::new(ServiceRetry::new(&policy)),
+            &policy.outlier_detection,
+        );
+        assert_eq!(backend.protocol(Protocol::Http1), Protocol::Http1);
+        assert_eq!(backend.protocol(Protocol::Http2), Protocol::Http2);
+        backend.h2c.store(true, Ordering::Release);
+        assert_eq!(backend.protocol(Protocol::Http1), Protocol::Http2);
+        assert_eq!(backend.protocol(Protocol::Http2), Protocol::Http2);
     }
 
     #[test]

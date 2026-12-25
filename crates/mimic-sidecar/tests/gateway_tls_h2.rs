@@ -221,6 +221,17 @@ async fn gw_134_an_http2_request_arrives_as_one_valid_http1_request() {
         assert_eq!(seen.body, b"onetwo", "{method}");
     }
 
+    // The trailers of the client end the chunked body: the next request stays aligned.
+    let mut trailers = HeaderMap::new();
+    trailers.insert("x-sum", "1".parse().unwrap());
+    let request = Request::post(url("/trailers")).body(()).unwrap();
+    client
+        .call(request, Some(&[b"one", b"two"]), Some(trailers))
+        .await
+        .unwrap();
+    assert_eq!(raw.last().line(), "POST /trailers HTTP/1.1");
+    assert_eq!(raw.last().body, b"onetwo");
+
     let options = Request::options(url("/o")).body(()).unwrap();
     client.call(options, None, None).await.unwrap();
     assert_eq!(raw.last().line(), "OPTIONS /o HTTP/1.1");
@@ -575,8 +586,6 @@ async fn gw_138_a_reset_of_the_client_closes_the_backend_connection() {
     let (rig, raw) = start_raw().await;
     let client = rig.h2(HOST).await;
     let mut send = client.send.clone().ready().await.unwrap();
-    let mut trailers = HeaderMap::new();
-    trailers.insert("x-unused", "1".parse().unwrap());
     let request = Request::post(url("/hold")).body(()).unwrap();
     let (response, mut body) = send.send_request(request, false).unwrap();
     body.send_data(Bytes::from_static(b"part"), false).unwrap();
