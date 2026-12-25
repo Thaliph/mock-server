@@ -1560,11 +1560,22 @@ pub(crate) mod tests {
 
     const MARK: &str = "mimic.platform.io/mesh-application";
     const RECEIVER: &str = "mimic.platform.io/mesh-tls";
+    const SKIPPED: &str = "mimic.platform.io/mesh-skipped";
 
     /// The answer for `object`, with the mesh on or off and the seed loaded or not: the patch
     /// (empty when there is none) and the pod after it.
     async fn marks_of(path: &str, object: &Value, mesh: bool, seeded: bool) -> (Value, Value) {
         let cache = WorkloadCache::synced_with_settings(&[]);
+        marks_with(cache, path, object, mesh, seeded).await
+    }
+
+    async fn marks_with(
+        cache: WorkloadCache,
+        path: &str,
+        object: &Value,
+        mesh: bool,
+        seeded: bool,
+    ) -> (Value, Value) {
         let (admission, _, _) = admission_with(cache, seeded, true, mesh);
         let out = admit(&router(admission), path, review("marks", "shop", object)).await;
         assert_eq!(out["response"]["allowed"], true);
@@ -1619,19 +1630,79 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn mtl_56_the_webhook_leaves_the_marks_of_a_pod_that_it_does_not_handle() {
+    async fn mtl_56_ha_03_the_fallback_keeps_its_reason_and_the_mark_of_a_pod_without_annotations()
+    {
+        // Two operations that each add the whole map would lose the reason.
+        let mut object = pod();
+        object["spec"]["initContainers"] = json!([{"name": "mimic-sidecar"}]);
+        let cache = WorkloadCache::new();
+        let (ops, _) = marks_with(cache, "/inject/workload", &object, true, true).await;
+        assert_eq!(
+            ops,
+            json!([{
+                "op": "add",
+                "path": "/metadata/annotations",
+                "value": {
+                    "mimic.platform.io/mesh-application": "shop",
+                    "mimic.platform.io/skipped": "unavailable",
+                },
+            }])
+        );
+    }
+
+    #[tokio::test]
+    async fn mtl_56_a_second_call_keeps_mesh_skipped_and_the_mark_in_agreement() {
+        let path = "/inject/namespace";
+        let (_, valid) = marks_of(path, &pod(), true, true).await;
+        // Another webhook writes a wrong label, then a right one.
+        let mut changed = valid.clone();
+        changed["metadata"]["labels"]["mimic.platform.io/application"] = json!("Pay");
+        let (_, wrong) = marks_of(path, &changed, true, true).await;
+        assert_eq!(
+            wrong["metadata"]["annotations"][SKIPPED],
+            "invalid-application"
+        );
+        assert_eq!(wrong["metadata"]["annotations"].get(MARK), None);
+        assert_eq!(marks_of(path, &wrong, true, true).await.0, json!([]));
+        let mut changed = wrong.clone();
+        changed["metadata"]["labels"]["mimic.platform.io/application"] = json!("pay");
+        let (_, right) = marks_of(path, &changed, true, true).await;
+        assert_eq!(right["metadata"]["annotations"][MARK], "pay");
+        assert_eq!(right["metadata"]["annotations"].get(SKIPPED), None);
+    }
+
+    #[tokio::test]
+    async fn mtl_56_a_pod_that_is_not_selected_keeps_no_false_mark() {
+        // No MimicWorkload names the Deployment. The policy would refuse the pod with its marks.
+        let path = "/inject/workload";
+        assert_eq!(marks_of(path, &pod(), true, true).await.0, json!([]));
+        let mut want = pod();
+        want["metadata"]["annotations"] = json!({});
+        assert_eq!(marks_of(path, &with_marks(pod()), true, true).await.1, want);
+        for (map, key) in [("annotations", MARK), ("labels", RECEIVER)] {
+            let mut one = pod();
+            one["metadata"][map][key] = json!("1");
+            let (_, patched) = marks_of(path, &one, true, true).await;
+            assert_eq!(patched["metadata"][map].get(key), None, "{key}");
+        }
+        // A copy that kept its sidecar gets the mark of its own application.
+        let mut copy = with_marks(pod());
+        copy["spec"]["initContainers"] = json!([{"name": "mimic-sidecar"}]);
+        let (_, patched) = marks_of(path, &copy, true, true).await;
+        assert_eq!(patched["metadata"]["annotations"][MARK], "shop");
+        // Without a mark, the webhook does not write one: the pod is out of scope.
+        let mut unmarked = pod();
+        unmarked["spec"]["initContainers"] = json!([{"name": "mimic-sidecar"}]);
+        assert_eq!(marks_of(path, &unmarked, true, true).await.0, json!([]));
+    }
+
+    #[tokio::test]
+    async fn mtl_56_the_webhook_leaves_the_marks_of_a_disabled_pod() {
         let mut disabled = with_marks(pod());
         disabled["metadata"]["labels"]["mimic.platform.io/inject"] = json!("disabled");
-        let selected = with_marks(pod());
-        for (path, object) in [
-            ("/inject/namespace", disabled),
-            ("/inject/workload", selected),
-        ] {
-            assert_eq!(
-                marks_of(path, &object, true, true).await.0,
-                json!([]),
-                "{path}"
-            );
+        for path in ["/inject/namespace", "/inject/workload"] {
+            let (ops, _) = marks_of(path, &disabled, true, true).await;
+            assert_eq!(ops, json!([]), "{path}");
         }
     }
 
@@ -1646,8 +1717,13 @@ pub(crate) mod tests {
             ("skipped", host, true),
             ("already injected", injected, true),
             ("fallback", with_marks(pod()), false),
+            ("not selected", with_marks(pod()), true),
         ] {
-            let (_, patched) = marks_of("/inject/namespace", &object, false, seeded).await;
+            let path = match case {
+                "not selected" => "/inject/workload",
+                _ => "/inject/namespace",
+            };
+            let (_, patched) = marks_of(path, &object, false, seeded).await;
             assert_eq!(patched["metadata"]["annotations"][MARK], "pay", "{case}");
             assert_eq!(patched["metadata"]["labels"][RECEIVER], "1", "{case}");
         }

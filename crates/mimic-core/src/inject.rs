@@ -2388,6 +2388,20 @@ mod tests {
     }
 
     #[test]
+    fn mtl_56_the_patch_removes_a_mesh_skipped_that_does_not_agree() {
+        let mut p = pod();
+        annotate(&mut p, MESH_SKIPPED_ANNOTATION, INVALID_APPLICATION);
+        let doc = applied(&p, &patch(&p, "shop-api", &mesh_cfg(), &wiring()).unwrap()).1;
+        assert_eq!(
+            doc["metadata"]["annotations"],
+            json!({
+                "mimic.platform.io/injected": "0.1.0",
+                "mimic.platform.io/mesh-application": "shop-api",
+            })
+        );
+    }
+
+    #[test]
     fn mtl_56_with_the_mesh_off_the_patch_does_not_read_the_label_or_the_marks() {
         let ops = |p: &Pod| {
             let ops = patch(p, "shop-api", &cfg(), &wiring()).unwrap();
