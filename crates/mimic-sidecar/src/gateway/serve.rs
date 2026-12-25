@@ -51,6 +51,9 @@ const H2_HEADER_LIST: u32 = 64 * 1024;
 /// The connection and stream windows: the protocol's initial 64 KiB, not hyper's 1 MiB, so that a
 /// stream holds at most that much unread data (the memory budget, §7.10).
 const H2_WINDOW: u32 = 65_535;
+/// Most field lines of the heads in progress on one HTTP/2 connection (`GW-152`). A field line of a
+/// few bytes uses more than 100 bytes in the map of the request.
+const H2_FIELDS: usize = 1024;
 const H2_SEND_BUF: usize = 16 * 1024;
 const H2_PENDING_ACCEPT_RESETS: usize = 20;
 const H2_LOCAL_ERROR_RESETS: usize = 1024;
@@ -301,29 +304,49 @@ pub(crate) fn deadline(phase: &Phase, header: Duration, idle: Duration) -> Optio
     }
 }
 
-/// Reserves HTTP/2 request head bytes against a per-connection `MAX_HEAD` cap (`64 KiB`, `GW-58`).
+/// What the HTTP/2 request heads in progress on one connection use.
+#[derive(Default)]
+struct HeadShare {
+    bytes: AtomicUsize,
+    fields: AtomicUsize,
+}
+
+/// Reserves an HTTP/2 request head against the caps of its connection: `MAX_HEAD` bytes (`GW-58`)
+/// and `H2_FIELDS` field lines (`GW-152`).
 pub(crate) struct HeadGuard {
-    counter: Arc<AtomicUsize>,
+    share: Arc<HeadShare>,
     bytes: usize,
+    fields: usize,
 }
 
 impl HeadGuard {
-    fn try_acquire(counter: &Arc<AtomicUsize>, bytes: usize) -> Option<HeadGuard> {
-        counter
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                cur.checked_add(bytes).filter(|&next| next <= MAX_HEAD)
-            })
-            .ok()
-            .map(|_| HeadGuard {
-                counter: counter.clone(),
-                bytes,
-            })
+    fn try_acquire(share: &Arc<HeadShare>, bytes: usize, fields: usize) -> Option<HeadGuard> {
+        reserve(&share.bytes, bytes, MAX_HEAD)?;
+        if reserve(&share.fields, fields, H2_FIELDS).is_none() {
+            share.bytes.fetch_sub(bytes, Ordering::AcqRel);
+            return None;
+        }
+        Some(HeadGuard {
+            share: share.clone(),
+            bytes,
+            fields,
+        })
     }
+}
+
+/// Adds `n` to `used` if the sum is at most `max`.
+fn reserve(used: &AtomicUsize, n: usize, max: usize) -> Option<()> {
+    used.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        cur.checked_add(n).filter(|&next| next <= max)
+    })
+    .ok()
+    .map(|_| ())
 }
 
 impl Drop for HeadGuard {
     fn drop(&mut self) {
-        self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.share.bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.share.fields.fetch_sub(self.fields, Ordering::AcqRel);
     }
 }
 
@@ -498,7 +521,7 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
         refusals: gateway.state.refusals().clone(),
     });
     let progress = (!h2).then(|| Arc::new(Progress::default()));
-    let heads_bytes = h2.then(|| Arc::new(AtomicUsize::new(0)));
+    let heads = h2.then(|| Arc::new(HeadShare::default()));
     let resets = h2.then(|| Arc::new(ResetBudget::new(std::time::Instant::now())));
     let conn_idle = ConnIdle::new();
     let service = {
@@ -506,38 +529,35 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
         let ctx = ctx.clone();
         let phase = phase.clone();
         let progress = progress.clone();
-        let heads_bytes = heads_bytes.clone();
+        let heads = heads.clone();
         let resets = resets.clone();
         let conn_idle = conn_idle.clone();
         let sni_listener = sni_listener.clone();
         service_fn(move |req: Request<Incoming>| {
-            let head_ok = match &heads_bytes {
-                Some(counter) => match HeadGuard::try_acquire(counter, req_head_bytes(&req)) {
-                    Some(guard) => Ok(Some(guard)),
-                    None => Err(()),
-                },
-                None => Ok(None),
+            let (head_guard, fits) = match &heads {
+                Some(share) => {
+                    let guard =
+                        HeadGuard::try_acquire(share, req_head_bytes(&req), req.headers().len());
+                    let fits = guard.is_some();
+                    (guard, fits)
+                }
+                None => (None, true),
             };
-            let (guard, head_exceeded) = match head_ok {
-                Ok(hg) => (
-                    PhaseGuard::enter(phase.clone(), progress.clone(), hg),
-                    false,
-                ),
-                Err(()) => (
-                    PhaseGuard::enter(phase.clone(), progress.clone(), None),
-                    true,
-                ),
+            let guard = PhaseGuard::enter(phase.clone(), progress.clone(), head_guard)
+                .counted_in(resets.clone());
+            let admitted = if fits {
+                Ok((req, guard))
+            } else {
+                Err(super::route::refuse_head(&ctx, req, protocol, guard))
             };
             super::route::handle(
                 gateway.clone(),
                 ctx.clone(),
                 conn_idle.clone(),
-                req,
+                admitted,
                 protocol,
                 addr,
                 sni_listener.clone(),
-                guard.counted_in(resets.clone()),
-                head_exceeded,
             )
         })
     };

@@ -28,35 +28,41 @@ use crate::mesh::{
 
 pub(crate) type BoxError = Box<dyn Error + Send + Sync + 'static>;
 
+/// The `431` of an HTTP/2 request whose head does not fit in the share of its connection. It is not
+/// a future: the head is dropped before the connection reads the next one (`GW-154`).
+pub(crate) fn refuse_head(
+    ctx: &Arc<Ctx>,
+    req: Request<Incoming>,
+    protocol: Protocol,
+    mut guard: PhaseGuard,
+) -> Response<MeshBody> {
+    let (tracker, _req) = Tracker::start(ctx, protocol.label(), None, req);
+    guard.set_request(tracker.request_count());
+    let status = StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE;
+    tracker.synthetic(status.as_u16(), Reason::InvalidRequest);
+    let mut res = answer(status, Reason::InvalidRequest, false);
+    res.body_mut().on_drop = Some(guard);
+    res
+}
+
 /// Routes one accepted gateway request through edge checks, listener/route selection, the
 /// `in_flight` reserve, the stream idle watchdog, the shared mesh client, and `GW-61` metrics/logs.
-#[allow(clippy::too_many_arguments)]
+/// `admitted` is the answer of [`refuse_head`] for a request that the connection refused.
 pub(crate) async fn handle(
     gateway: Arc<Gateway>,
     ctx: Arc<Ctx>,
     conn_idle: Arc<ConnIdle>,
-    req: Request<Incoming>,
+    admitted: Result<(Request<Incoming>, PhaseGuard), Response<MeshBody>>,
     protocol: Protocol,
     dst: SocketAddr,
     sni_listener: Option<Arc<str>>,
-    mut guard: PhaseGuard,
-    head_exceeded: bool,
 ) -> Result<Response<MeshBody>, BoxError> {
+    let (req, mut guard) = match admitted {
+        Ok(admitted) => admitted,
+        Err(refused) => return Ok(refused),
+    };
     let (tracker, req) = Tracker::start(&ctx, protocol.label(), None, req);
     guard.set_request(tracker.request_count());
-    if head_exceeded {
-        tracker.synthetic(
-            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE.as_u16(),
-            Reason::InvalidRequest,
-        );
-        let mut res = answer(
-            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
-            Reason::InvalidRequest,
-            false,
-        );
-        res.body_mut().on_drop = Some(guard);
-        return Ok(res);
-    }
     // Boxed: the routing state (with the mesh client's) lives on the heap only while this
     // request is being routed, so a stream task or hyper's HTTP/1 in-flight slot, which hold
     // this future from the accept on, stay small (the memory budget, §7.10).

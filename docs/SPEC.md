@@ -4985,7 +4985,8 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
     of the HPACK dynamic table does not keep the buffer in which its frame arrived. The two rules
     are in the patched `h2` crate in `vendor/h2`, so they apply to each HTTP/2 connection of each
     mimic process, in the two directions. `scripts/vendor-h2.py` checks that this directory is the
-    published release with the patch of the repository, and CI runs it.
+    published release with the patch of the repository, and CI runs it. The gateway drops the head
+    of a request that does not fit in the share of its connection before it takes the next request.
   - Each gateway listening socket sets `SO_RCVBUF` and `SO_SNDBUF` to 16 KiB before `listen` (and on each accepted socket). This disables TCP receive and send buffer autotuning and keeps the kernel buffers at about 32 KiB each on Linux.
   - **Memory budget.** One held connection uses at most 384 KiB of pod cgroup memory (process memory and kernel socket buffers together), in the worst case: a 63 KiB head without its end, a pipelined HTTP/1 connection whose answers the client does not read, or an HTTP/2 connection with 64 KiB of unread data and unread answers.
     The process itself uses at most 32 MiB. The chart and the controller check that
@@ -13158,7 +13159,7 @@ The spec text is §7.13 "Argo Rollouts". The maintainer must confirm the selecti
 Design: `docs/design/mimic-mesh.md` §5, §15. Spec text: §7.10 ("Gateway view", "Backend protocol
 and re-framing", "HTTPS listeners in the gateway"), §11.1 (M6, #816). Levels and harness as in
 §12.48 and §12.51. GW-130 to GW-140 are #816 (HTTP/2 over TLS). GW-141 to GW-149 are the
-redirects (§7.10 "Redirects"). GW-150 to GW-153 are the header memory (§7.10 "Gateway role").
+redirects (§7.10 "Redirects"). GW-150 to GW-154 are the header memory (§7.10 "Gateway role").
 #816 also changes GW-109 and GW-124.
 
 Out of scope:
@@ -13214,6 +13215,7 @@ Out of scope:
 | GW-151 | **I** (gateway, field lines of one head). A head with 256 field lines gets its normal answer. A head with 257 gets `431`, and the next request on the same connection gets its normal answer. Each of 32 connections sends 8 heads of 1700 short field lines at once: the RSS grows by at most 384 KiB for each connection. |
 | GW-152 | **I** (gateway, field lines in progress). Four streams of one connection, each with 256 field lines, wait for a backend. A fifth stream with one field line gets `431` `invalid-request`, and nothing reaches the backend. Another connection is not affected. After the answers, the first connection can send 256 field lines again. The check of GW-59 also holds when the heads have 254 short field lines each. |
 | GW-153 | **U** (`scripts/test_vendor_h2.py`) and CI. `scripts/vendor-h2.py --check` fails for a changed, a missing or an added file in `vendor/h2`, for a crate with another sha256, for a patch that does not apply, and when `vendor/h2-advisories/Cargo.lock` names another release. `cargo deny` checks the advisories of that lockfile. |
+| GW-154 | **I** (gateway, heads that arrive together; release build, the configuration of the generated pod). Each of 128 HTTP/2 connections sends heads of 63 KiB without a pause for at most 6 seconds, and the gateway refuses them. The peak RSS of the process grows by at most 384 KiB for each connection. |
 
 ### 12.59 AZP — Access rules between applications
 

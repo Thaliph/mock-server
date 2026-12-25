@@ -1,0 +1,42 @@
+diff --git a/src/frame/headers.rs b/src/frame/headers.rs
+index c5d9eeb..73c2ee6 100644
+--- a/src/frame/headers.rs
++++ b/src/frame/headers.rs
+@@ -16,6 +16,10 @@ type EncodeBuf<'a> = bytes::buf::Limit<&'a mut BytesMut>;
+ 
+ const MAX_HEADER_LIST_ABUSE_MULTIPLIER: usize = 4;
+ 
++/// mimic: the most field lines of one header block. The size limit counts 32 octets for each line,
++/// but a `HeaderMap` uses several times more, so short lines pass it with a much larger map.
++const MAX_HEADER_FIELDS: usize = 256;
++
+ /// Header frame
+ ///
+ /// This could be either a request or a response.
+@@ -946,6 +950,9 @@ impl HeaderBlock {
+                         if check_size!().is_break() {
+                             return ControlFlow::Break(());
+                         }
++                        if self.fields.len() >= MAX_HEADER_FIELDS {
++                            self.is_over_size = true;
++                        }
+                         if !self.is_over_size {
+                             self.field_size += header_size;
+                             if self.fields.try_append(name, value).is_err() {
+diff --git a/src/hpack/header.rs b/src/hpack/header.rs
+index fa467ac..7aa54f5 100644
+--- a/src/hpack/header.rs
++++ b/src/hpack/header.rs
+@@ -274,8 +274,10 @@ impl BytesStr {
+ 
+     #[doc(hidden)]
+     pub fn try_from(bytes: Bytes) -> Result<Self, std::str::Utf8Error> {
+-        std::str::from_utf8(bytes.as_ref())?;
+-        Ok(BytesStr(bytes))
++        // mimic: a copy. `bytes` is a slice of the buffer that the frame was read in, and an entry
++        // of the HPACK dynamic table would keep all of that buffer until its eviction.
++        let value = std::str::from_utf8(bytes.as_ref())?;
++        Ok(BytesStr::from(value))
+     }
+ 
+     pub(crate) fn as_str(&self) -> &str {
