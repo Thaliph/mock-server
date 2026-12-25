@@ -8017,7 +8017,7 @@ random numbers it hands to the draw.
   | `breaker-open` | 503 | caller's sidecar, `maxRequests` or every endpoint ejected (#451) | no |
   | `fault-injected` | `faults[].abort.status` | caller's sidecar, injected abort (#452) | no |
   | `invalid-response` | 502 | caller's sidecar, a response head `hyper` rejects | no |
-  | `invalid-request` | 400, 414 | caller's sidecar, a request head `hyper` rejects (§4.1); `414`: gateway, a redirect whose `Location` is too long (§7.10) | no |
+  | `invalid-request` | 400 | caller's sidecar, a request head `hyper` rejects (§4.1); with `414`, gateway, a redirect whose `Location` is too long (§7.10) | no |
   | `unsupported` | 501 | sidecar, an `Upgrade` or `CONNECT` it cannot relay (§4.1 limit 8) | no |
   | `misdirected` | 421 | gateway, request host selects a listener other than the SNI listener (§7.10, #458) | no |
 
