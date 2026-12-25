@@ -19,6 +19,7 @@ use x509_parser::prelude::FromDer;
 use super::tests::{Reviews, api};
 use super::vm_tests::{unique, valkey_url};
 use super::*;
+use crate::certs;
 use crate::mesh::authority::{Authority, AuthorityMetrics, AuthoritySlot};
 use crate::mesh::tests_authority_form::{Pki, at, data};
 use crate::mesh::{Event, Hub, MeshConfig, MeshMetrics, Pod};
@@ -182,7 +183,7 @@ impl Rig {
     async fn certificate(&self, token: &str) -> Issued {
         let key = MeshKey::generate().unwrap();
         let answer = self.post(token, body(&key)).await;
-        assert_eq!(answer.status, 200, "{token}");
+        assert_eq!(answer.status, 200);
         Issued::of(&key, &answer.text)
     }
 
@@ -252,15 +253,25 @@ async fn mtl_02_a_pod_gets_a_certificate_of_its_application() {
     let pay = rig.identity(&token("shop", "pay-1-c", "c")).await;
     assert_eq!(pay, "spiffe://mesh.example/ns/shop/app/pay");
 
-    // No other authority made it: not a root of §5, and not another mesh authority.
+    // No other authority made it: not a root of §5, not the one of the webhook, and not another mesh
+    // authority.
     let seed = Seed::generate(SystemTime::now());
     let of_seed = derive_root(&seed, "shop", "cart").unwrap();
+    let webhook = certs::issue(
+        &certs::Stored::default(),
+        certs::Decision::NewCa,
+        "mimic.example",
+        SystemTime::now(),
+    )
+    .unwrap();
+    let webhook = String::from_utf8(webhook.ca_crt).unwrap();
     let other = root(now() + 100 * HOUR);
     let der = certificates(&a.leaf, 1).unwrap();
     let (_, leaf) = X509Certificate::from_der(&der[0]).unwrap();
     for (pem, signed) in [
         (own.pem.as_str(), true),
         (of_seed.certificate_pem(), false),
+        (webhook.as_str(), false),
         (other.pem.as_str(), false),
     ] {
         let der = certificates(pem, 1).unwrap();
@@ -645,11 +656,11 @@ async fn mtl_46_each_answer_has_one_line_and_one_count() {
         ("rate_limited", 1),
     ] {
         let line = format!("mimic_mesh_certificates_total{{result=\"{result}\"}} {n}");
-        assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        assert!(text.lines().any(|l| l == line), "{result}");
     }
     let requests =
         format!("mimic_sidecar_api_requests_total{{endpoint=\"{URI}\",result=\"ok\"}} 1");
-    assert!(text.lines().any(|l| l == requests), "{text}");
+    assert!(text.lines().any(|l| l == requests));
 }
 
 /// Each value in Valkey, with its key. Other tests write there at the same time.

@@ -55,13 +55,13 @@ impl Pod {
         convert(&meta).expect("a pod").1
     }
 
-    /// The application of a pod of the Gateways (spec §7.13 "The gateway"). `None` for each other
-    /// pod: a pod with an application mark is not one of them.
+    /// The application of a pod of the Gateways (spec §7.13 "The gateway"), which has no application
+    /// mark. `None` for each other pod without a mark.
     pub fn gateway_application(&self) -> Option<&str> {
         let owner = self
             .owner
             .as_ref()
-            .filter(|owner| self.application.is_none() && owner.kind == OwnerKind::ReplicaSet)?;
+            .filter(|owner| owner.kind == OwnerKind::ReplicaSet)?;
         gateway_application(
             self.gateway.as_deref()?,
             &owner.name,

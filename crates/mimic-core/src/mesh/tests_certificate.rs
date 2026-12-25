@@ -50,7 +50,12 @@ fn mtl_03_a_body_with_anything_else_is_malformed() {
         format!(r#"{{"public_key":"{key}"}}{{}}"#),
         format!(r#"{{"public_key":"{key}"}}"#) + "\0",
     ] {
-        assert_eq!(requested_key(body.as_bytes()), Err("malformed"), "{body}");
+        assert_eq!(
+            requested_key(body.as_bytes()),
+            Err("malformed"),
+            "{} bytes",
+            body.len()
+        );
     }
     assert_eq!(requested_key(&[0xff, 0x00]), Err("malformed"));
 }
@@ -89,6 +94,6 @@ fn mtl_04_only_the_der_of_a_p256_key_is_a_key() {
         text.replacen('M', "-", 1),
     ] {
         let body = json!({"public_key": text}).to_string();
-        assert_eq!(requested_key(body.as_bytes()), Err("public_key"), "{text}");
+        assert_eq!(requested_key(body.as_bytes()), Err("public_key"));
     }
 }
