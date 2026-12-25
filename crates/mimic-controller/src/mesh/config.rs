@@ -174,12 +174,12 @@ impl MeshConfig {
 /// Checks `MIMIC_MESH_TLS`. The one value of today changes nothing, so there is nothing to keep
 /// (spec §7.13 "Values that are not delivered").
 fn tls_mode(env: &Env) -> Result<(), ConfigError> {
-    let reason = match env.optional("MIMIC_MESH_TLS") {
-        None | Some("off") => return Ok(()),
-        Some("permissive" | "strict") => "not delivered yet, expected off",
-        Some(_) => "expected off",
+    let value = env.optional("MIMIC_MESH_TLS").unwrap_or("off");
+    let reason = match value {
+        "off" => return Ok(()),
+        "permissive" | "strict" => "not delivered yet, expected off",
+        _ => "expected off",
     };
-    let value = env.optional("MIMIC_MESH_TLS").unwrap_or_default();
     Err(ConfigError::invalid("MIMIC_MESH_TLS", value, reason))
 }
 
