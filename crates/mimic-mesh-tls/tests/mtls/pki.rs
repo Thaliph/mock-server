@@ -10,6 +10,7 @@ use rcgen::{
     ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
     SanType, SignatureAlgorithm, SubjectPublicKeyInfo,
 };
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
 use rustls::sign::CertifiedKey;
 use rustls::time_provider::TimeProvider;
@@ -114,6 +115,14 @@ impl Authority {
             pem: cert.pem(),
             issuer: Issuer::new(params.clone(), key),
         }
+    }
+
+    /// The first 16 hex characters of the SHA-256 of the root.
+    pub fn name(&self) -> String {
+        let root = CertificateDer::from_pem_slice(self.pem.as_bytes()).unwrap();
+        let digest = ring::digest::digest(&ring::digest::SHA256, &root);
+        let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        hex[..16].to_string()
     }
 
     /// The answer of the controller for `key`: the PEM of a certificate.

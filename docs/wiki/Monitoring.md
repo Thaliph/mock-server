@@ -261,6 +261,9 @@ minutes later.
 | `mimic_mesh_unscoped_connections_total` | counter, outbound connections whose destination is not a Service port of the view | none |
 | `mimic_mesh_view_pulls_total` | counter | `result` (`ok`, `not_modified`, `older`, `invalid`, `error`) |
 | `mimic_mesh_view_age_seconds`, `mimic_mesh_view_services`, `mimic_mesh_view_endpoints` | gauges | none |
+| `mimic_mesh_certificate_requests_total` | counter, requests of the sidecar for its [certificate](Mesh#what-is-coming) | `result` (`ok`; `error`: no certificate from the controller; `invalid`: the sidecar refused the answer) |
+| `mimic_mesh_certificate_expiry_timestamp_seconds` | gauge, the end of the certificate in Unix seconds, 0 without one | none |
+| `mimic_mesh_trust_root` | gauge, 1 for each root that the sidecar trusts, at most 4 | `root` (the first 16 characters of the SHA-256 of the root) |
 
 | Metric (controller) | Labels |
 |---|---|
@@ -272,7 +275,7 @@ minutes later.
 | `mimic_mesh_view_build_duration_seconds`, `mimic_mesh_watches`, `mimic_mesh_view_truncated_total`, `mimic_mesh_view_cache_bytes` | none |
 | `mimic_mesh_ca_ready` (gauge, 1 while the authority of the mesh can sign certificates; absent with `MIMIC_MESH=off`) | none |
 | `mimic_mesh_ca_expiry_timestamp_seconds` (gauge, the end of the signing root in Unix seconds, 0 while `mimic_mesh_ca_ready` is 0; absent with `MIMIC_MESH=off`) | none |
-| `mimic_mesh_certificates_total` (counter, answers of `POST /v1/mesh/certificate`; absent with `MIMIC_MESH=off`). It stays at 0 in this version: no sidecar [asks for a certificate yet](Mesh#what-is-coming) | `result` (`ok`, `invalid`, `unauthorized`, `forbidden`, `unavailable`, `rate_limited`) |
+| `mimic_mesh_certificates_total` (counter, answers of `POST /v1/mesh/certificate`; absent with `MIMIC_MESH=off`) | `result` (`ok`, `invalid`, `unauthorized`, `forbidden`, `unavailable`, `rate_limited`) |
 
 Mirrors: `rate(mimic_mesh_mirrored_total{result!="sent"}[5m])` by `result` shows copies that were lost; `skipped_body`
 and `skipped_limit` rising are the bounds of [Mesh](Mesh#mirroring) at work, `error` is the mirror Service failing.
