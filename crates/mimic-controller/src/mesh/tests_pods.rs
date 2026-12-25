@@ -111,8 +111,10 @@ fn mtl_58_a_value_that_a_user_writes_has_a_bound_in_the_cache() {
     for wrong in ["", "Cart", "mimic_load", "-cart", "cart/pay"] {
         assert_eq!(marked(wrong), None, "{wrong:?}");
     }
-    let longest = [&"a".repeat(63)[..]; 4].join(".")[..253].to_string();
+    // One label can have more than 63 characters: Kubernetes checks the whole length only.
+    let longest = "a".repeat(253);
     assert_eq!(marked(&longest), Some(longest.clone()));
+    assert_eq!(marked(&"a".repeat(254)), None);
 
     let owned = |kind: &str, api: &str, name: &str, controller: bool| {
         let mut meta = metadata("p", "u");
@@ -125,6 +127,11 @@ fn mtl_58_a_value_that_a_user_writes_has_a_bound_in_the_cache() {
     assert_eq!(owned("StatefulSet", "apps/v1", "db", false), None);
     assert_eq!(owned("StatefulSet", "example.com/v1", "db", true), None);
     assert_eq!(owned("ReplicaSet", "apps/v1", &long, true), None);
+    let replica_set = format!("{}-7d9f8c6b54", "d".repeat(53));
+    assert_eq!(
+        owned("ReplicaSet", "apps/v1", &replica_set, true),
+        Some((OwnerKind::ReplicaSet, replica_set.clone()))
+    );
     assert_eq!(owned("DaemonSet", "apps/v1", "agent", true), None);
     assert_eq!(owned(&long, "apps/v1", "db", true), None);
 
@@ -140,6 +147,44 @@ fn mtl_58_a_value_that_a_user_writes_has_a_bound_in_the_cache() {
     // A character of 2 bytes over the bound is left out whole.
     let wide = format!("{}é", "p".repeat(PLAIN_PROBES_MAX - 1));
     assert_eq!(probes(&wide), "p".repeat(PLAIN_PROBES_MAX - 1));
+}
+
+/// The rows of MTL-56, which give the mark that the webhook writes.
+const ROWS: &str = include_str!("../../../mimic-core/tests/fixtures/mesh-application.json");
+
+#[test]
+fn mtl_58_the_cache_keeps_each_application_that_the_webhook_gives() {
+    let rows: Vec<Value> = serde_json::from_str(ROWS).unwrap();
+    let mut names = 0;
+    for row in &rows {
+        let Some(application) = row["application"].as_str() else {
+            continue;
+        };
+        let mut meta = metadata("p", "u");
+        meta["labels"] = row["labels"].clone();
+        meta["ownerReferences"] = row["ownerReferences"].clone();
+        meta["annotations"]["mimic.platform.io/mesh-application"] = json!(application);
+        let pod = converted(meta);
+        assert_eq!(
+            pod.application.as_deref(),
+            Some(application),
+            "{}",
+            row["name"]
+        );
+        let owners = row["ownerReferences"].as_array().unwrap();
+        let owner = owners.iter().find(|o| o["controller"] == true);
+        let owner = owner.and_then(|o| o["name"].as_str());
+        // The API server refuses a longer name of a ReplicaSet.
+        let owner = owner.filter(|name| name.len() <= 253);
+        assert_eq!(
+            pod.owner.map(|o| o.name).as_deref(),
+            owner,
+            "{}",
+            row["name"]
+        );
+        names += 1;
+    }
+    assert!(names > 10, "{names} rows with an application");
 }
 
 fn pod(uid: &str) -> Pod {
@@ -275,6 +320,13 @@ async fn mtl_58_the_watch_asks_for_metadata_and_a_pod_that_ends_leaves_the_cache
         // The API server gives the first type of the list that it knows.
         assert!(!accept.contains(','), "{accept}");
     }
+
+    // 50 pods of 256 KiB of annotations are one page.
+    let parameters = seen[0].1.split_once('?').unwrap().1;
+    assert!(
+        parameters.split('&').any(|p| p == "limit=50"),
+        "{parameters}"
+    );
 
     // A pod that does not match the selector any more is a DELETED event, as a deletion.
     send(&cluster, "DELETED", object(&metadata("a", "a1"))).await;

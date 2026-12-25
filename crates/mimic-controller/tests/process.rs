@@ -680,6 +680,8 @@ struct KubeState {
     seen: Vec<String>,
     /// The ClusterRole has no rule on pods.
     pods_refused: bool,
+    /// The answer to a list, by path. The others are empty lists.
+    lists: BTreeMap<&'static str, serde_json::Value>,
     /// Count of `TokenReview` POST requests received by the fake API server.
     token_reviews: u64,
 }
@@ -693,10 +695,12 @@ struct KubeSecret {
 
 const SECRET_PATH: &str = "/api/v1/namespaces/mimic-system/secrets/mimic-webhook-tls";
 const PODS_PATH: &str = "/api/v1/pods";
+const SERVICES_PATH: &str = "/api/v1/services";
+const WORKLOADS_PATH: &str = "/apis/mimic.platform.io/v1alpha1/mimicworkloads";
 /// What the mesh reflectors list and watch (MIMIC_MESH defaults to on).
 const MESH_PATHS: [&str; 5] = [
     PODS_PATH,
-    "/api/v1/services",
+    SERVICES_PATH,
     "/apis/discovery.k8s.io/v1/endpointslices",
     "/apis/apps/v1/deployments",
     "/apis/mimic.platform.io/v1alpha1/mimicconfigs",
@@ -740,6 +744,7 @@ impl FakeKube {
             unknown: Vec::new(),
             seen: Vec::new(),
             pods_refused: false,
+            lists: BTreeMap::new(),
             token_reviews: 0,
         }));
         let shared = state.clone();
@@ -896,7 +901,7 @@ fn kube_connection(stream: TcpStream, state: Arc<Mutex<KubeState>>) {
                     }),
                 )
             }
-            ("GET", "/apis/mimic.platform.io/v1alpha1/mimicworkloads") => {
+            ("GET", WORKLOADS_PATH) => {
                 if query.contains("watch=true") {
                     drop(state);
                     let _ =
@@ -904,9 +909,9 @@ fn kube_connection(stream: TcpStream, state: Arc<Mutex<KubeState>>) {
                     thread::sleep(Duration::from_secs(120));
                     return;
                 }
-                let list = serde_json::json!({"apiVersion": "mimic.platform.io/v1alpha1",
+                let empty = serde_json::json!({"apiVersion": "mimic.platform.io/v1alpha1",
                     "kind": "MimicWorkloadList", "metadata": {"resourceVersion": "1"}, "items": []});
-                (200, list)
+                (200, state.lists.get(path).cloned().unwrap_or(empty))
             }
             // The mesh watches (#441): nothing in the cluster, and no `ReferenceGrant` CRD.
             ("GET", "/apis/gateway.networking.k8s.io/v1beta1/referencegrants")
@@ -928,9 +933,9 @@ fn kube_connection(stream: TcpStream, state: Arc<Mutex<KubeState>>) {
                     thread::sleep(Duration::from_secs(120));
                     return;
                 }
-                let list = serde_json::json!({"apiVersion": "v1", "kind": "List",
+                let empty = serde_json::json!({"apiVersion": "v1", "kind": "List",
                     "metadata": {"resourceVersion": "1"}, "items": []});
-                (200, list)
+                (200, state.lists.get(path).cloned().unwrap_or(empty))
             }
             _ => {
                 state.unknown.push(format!("{method} {target}"));
@@ -1373,33 +1378,81 @@ fn mtl_58_without_the_permission_on_pods_the_controller_injects_and_serves_the_v
     assert_eq!(answers[0], answers[1]);
 }
 
+/// A list of two objects `odd` and `plain`. `ObjectMeta` refuses the `managedFields` of `odd`.
+fn list_with_an_odd_object(api_version: &str, kind: &str) -> serde_json::Value {
+    let item = |name: &str, managed_fields: serde_json::Value| {
+        serde_json::json!({
+            "apiVersion": api_version, "kind": kind,
+            "metadata": {"namespace": "shop", "name": name, "uid": name, "resourceVersion": "1",
+                "managedFields": managed_fields},
+            "spec": {"deployment": name},
+        })
+    };
+    let items = [
+        item("odd", serde_json::json!("refused-value")),
+        item("plain", serde_json::json!([])),
+    ];
+    serde_json::json!({"apiVersion": api_version, "kind": format!("{kind}List"),
+                       "metadata": {"resourceVersion": "1"}, "items": items})
+}
+
 #[test]
-fn mtl_58_with_the_mesh_off_there_is_no_request_for_pods() {
+fn ha_16_the_watches_do_not_read_managed_fields() {
     let valkey = FakeValkey::start("127.0.0.1:0".parse().unwrap());
     let url = format!("redis://{}", valkey.addr);
-    for mesh in ["on", "off"] {
-        let kube = FakeKube::start(&format!("mtl58-mesh-{mesh}"));
+    let kube = FakeKube::start("ha16");
+    kube.state.lock().unwrap().lists = BTreeMap::from([
+        (
+            PODS_PATH,
+            list_with_an_odd_object("meta.k8s.io/v1", "PartialObjectMetadata"),
+        ),
+        (SERVICES_PATH, list_with_an_odd_object("v1", "Service")),
+        (
+            WORKLOADS_PATH,
+            list_with_an_odd_object("mimic.platform.io/v1alpha1", "MimicWorkload"),
+        ),
+    ]);
+    let mut controller = Process::spawn(
+        BIN,
+        &env(&[("MIMIC_VALKEY_URL", &url), ("KUBECONFIG", &kube.kubeconfig)]),
+    );
+    let admin = controller.admin_addr();
+    // It waits for the list of the `MimicWorkload`s.
+    wait_status(admin, "/readyz", 200, Duration::from_secs(15));
+    for kind in ["pod", "service"] {
+        let objects = format!("mimic_mesh_objects{{kind=\"{kind}\"}}");
+        wait_gauge(admin, &objects, 2, Duration::from_secs(10));
+    }
+    let mut messages = controller.logs().into_iter().map(|v| v["message"].clone());
+    assert!(!messages.any(|m| m.as_str().unwrap().ends_with("watch error")));
+}
+
+#[test]
+fn fnd_04_a_list_that_does_not_parse_never_reaches_the_log() {
+    const CANARY: &str = "canary-9b41c7d2";
+    let valkey = FakeValkey::start("127.0.0.1:0".parse().unwrap());
+    let url = format!("redis://{}", valkey.addr);
+    let kube = FakeKube::start("fnd04-list");
+    let mut list = list_with_an_odd_object("v1", "Service");
+    list["items"][0]["metadata"]["annotations"] = serde_json::json!({"note": CANARY});
+    list["metadata"]["resourceVersion"] = serde_json::json!(1);
+    kube.state.lock().unwrap().lists = BTreeMap::from([(SERVICES_PATH, list)]);
+    for filter in ["info", "trace", "info,kube_client::client=trace"] {
         let mut controller = Process::spawn(
             BIN,
             &env(&[
                 ("MIMIC_VALKEY_URL", &url),
                 ("KUBECONFIG", &kube.kubeconfig),
-                ("MIMIC_MESH", mesh),
+                ("MIMIC_LOG", filter),
             ]),
         );
-        let admin = controller.admin_addr();
-        wait_status(admin, "/readyz", 200, Duration::from_secs(15));
-        let asked = || {
-            let state = kube.state.lock().unwrap();
-            state.seen.iter().any(|p| p.starts_with(PODS_PATH))
-        };
-        if mesh == "on" {
-            wait_until(asked);
-        } else {
-            thread::sleep(Duration::from_secs(2));
-            assert!(!asked());
-        }
-        assert!(kube.state.lock().unwrap().unknown.is_empty());
+        let failed = |v: &serde_json::Value| v["message"] == "mesh watch error";
+        let line = controller.wait_log(Duration::from_secs(10), failed);
+        assert_eq!(line["level"], "WARN");
+        let error = line["error"].as_str().unwrap();
+        assert!(error.contains("initial object list"), "{error}");
+        let held = controller.lines().iter().any(|l| l.contains(CANARY));
+        assert!(!held, "MIMIC_LOG={filter} shows the content of the list");
     }
 }
 
@@ -1726,16 +1779,14 @@ fn inj_20_a_changed_or_emptied_ca_bundle_is_restored_within_10s() {
 }
 
 #[test]
-fn rte_19_with_the_mesh_off_no_request_reaches_httproutes_and_with_it_on_one_does() {
+fn rte_19_mtl_58_with_the_mesh_off_no_request_reaches_httproutes_and_pods() {
     let valkey = FakeValkey::start("127.0.0.1:0".parse().unwrap());
     let url = format!("redis://{}", valkey.addr);
     let asked = |kube: &FakeKube| {
         let state = kube.state.lock().unwrap();
-        (
-            state.seen.iter().any(|p| p.ends_with("/httproutes")),
-            state.seen.iter().any(|p| p.ends_with("/services")),
-            state.unknown.clone(),
-        )
+        let seen = |end: &str| state.seen.iter().any(|p| p.ends_with(end));
+        let watched = ["/httproutes", "/services", "/pods"].map(seen);
+        (watched, state.unknown.clone())
     };
 
     let off = FakeKube::start("rte19-off");
@@ -1754,7 +1805,7 @@ fn rte_19_with_the_mesh_off_no_request_reaches_httproutes_and_with_it_on_one_doe
         Duration::from_secs(15),
     );
     thread::sleep(Duration::from_secs(2));
-    assert_eq!(asked(&off), (false, false, vec![]));
+    assert_eq!(asked(&off), ([false; 3], vec![]));
     drop(controller);
 
     let on = FakeKube::start("rte19-on");
@@ -1768,8 +1819,8 @@ fn rte_19_with_the_mesh_off_no_request_reaches_httproutes_and_with_it_on_one_doe
         200,
         Duration::from_secs(15),
     );
-    wait_until(|| asked(&on).0);
-    assert_eq!(asked(&on), (true, true, vec![]));
+    wait_until(|| asked(&on).0 == [true; 3]);
+    assert_eq!(asked(&on).1, Vec::<String>::new());
 }
 
 /// A non-loopback address of the host: the one it would use to reach a remote peer.
