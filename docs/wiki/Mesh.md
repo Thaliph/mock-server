@@ -1152,8 +1152,9 @@ INFO line `admission contract changed` are in [Monitoring](Monitoring#admission-
 
 - **Encryption between pods (mTLS)**: not delivered. The traffic between pods is plain. This version only prepares the
   identities: the controller keeps an authority and watches the metadata of the pods, and the webhook writes the
-  [application](Configuration#labels-and-annotations-of-a-pod) of each injected pod. The sidecar API of the controller can
-  give a pod a certificate, but the sidecars do not ask for one yet. Today, they change no traffic and close no access.
+  [application](Configuration#labels-and-annotations-of-a-pod) of each injected pod. Each new sidecar asks the controller for
+  a certificate of this application, and renews it after 7 to 8 hours. Nothing uses the certificate yet. Without one, a pod
+  starts, becomes Ready and serves its traffic as before.
 - **M2**: retries of proxy-level failures on another pod, the retry budget and `MimicConfig.retries` are in
   ([Retries](#retries)).
 - **M3**: Gateway API `HTTPRoute` (routing, canary, timeouts, mirror): the controller reads, validates and reports routes ([Routes](#routes)); the sidecar applies matches, weights and header modifiers ([Routes](#routes)); timeouts ([Timeouts](#timeouts)) and mirrors ([Mirroring](#mirroring)) are in.
