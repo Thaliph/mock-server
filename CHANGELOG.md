@@ -40,6 +40,13 @@ All notable changes to mimic are documented in this file. The format follows
     pod to its binding. The policy refuses this binding, and the new injected pods stay `Pending`. Add the user of the
     scheduler to the new chart value `mesh.trustedSchedulers` in the same upgrade. The section Upgrade of the wiki page
     Install gives the check.
+- **The controller watches the pods of the cluster.** The third part of the encryption between pods. **The traffic between pods
+  stays plain,** and nothing uses the pods yet. The controller asks for their metadata only, and keeps the names, the keys of
+  mimic and the owner of each pod that runs. `mimic_mesh_objects` has the new `kind` `pod`.
+  - **Upgrade:** with `mesh.enabled` (the default), the ClusterRole of the controller gets `list` and `watch` on `pods` in each
+    namespace. RBAC cannot limit this to the metadata, so a stolen token of the controller can read whole pods. With
+    `mesh.enabled: false`, there is no rule and no request. If the rule is absent, the controller works as before, and
+    writes a WARN `mesh watch error` each 10 s.
 
 ### Fixed
 

@@ -247,7 +247,8 @@ asserts exactly the stated difference, and the head reader has a fuzz target):
 Both controller replicas run `kube-runtime` reflectors (no leader, every step idempotent, as
 today) on: `Service`, `EndpointSlice` (`discovery.k8s.io/v1`), `HTTPRoute` and
 `ReferenceGrant` (`gateway.networking.k8s.io`, when the CRDs exist), `MimicConfig`,
-`MimicWorkload`, and from M6 `GatewayClass` and `Gateway`. Only metadata and the fields used are
+`MimicWorkload`, and from M6 `GatewayClass` and `Gateway`. The mesh identity adds the metadata of `Pod`
+([`mesh-security.md`](mesh-security.md) §6). Only metadata and the fields used are
 kept in memory (selectors and annotations dropped).
 
 ### 4.2 The scope of one sidecar

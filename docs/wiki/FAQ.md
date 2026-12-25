@@ -75,8 +75,9 @@ them; it exits afterwards.
 No: `mimic-init` owns the built-in chains it hooks in the pod's network namespace.
 
 **Does the controller need access to my pods or Secrets?**
-No. It reads `MimicWorkload`s and writes their status, and touches only its own two Secrets and its own
-webhook configuration ([Security](Security#rbac)).
+Not to your Secrets: it reads and writes only its own three. With the mesh (the default), it lists and watches the pods
+of the cluster and asks for their metadata only. RBAC cannot limit this read to metadata. It never writes a pod, and
+`mesh.enabled: false` removes the rule ([Security](Security#rbac)).
 
 **Which Kubernetes versions?**
 1.33 or later (native sidecars).
