@@ -22,9 +22,12 @@ use super::idle::{ConnIdle, IdleWatch};
 use super::serve::{Gateway, PhaseGuard};
 use crate::exchange::{Ctx, Tracker};
 use crate::mesh::{
-    MeshBody, Protocol, RouteExec, answer, execute_route, field_list, own_answer, redirect_answer,
-    request_parts, strip_headers, strip_hop_by_hop,
+    INVALID_BACKEND, MeshBody, NO_BACKEND, Protocol, REDIRECT_BACKEND, RouteExec, answer,
+    execute_route, field_list, own_answer, redirect_answer, request_parts, strip_headers,
+    strip_hop_by_hop,
 };
+
+const NO_ROUTE: (StatusCode, Reason) = (StatusCode::NOT_FOUND, Reason::NoRoute);
 
 pub(crate) type BoxError = Box<dyn Error + Send + Sync + 'static>;
 
@@ -45,14 +48,15 @@ pub(crate) async fn handle(
     let (tracker, req) = Tracker::start(&ctx, protocol.label(), None, req);
     guard.set_request(tracker.request_count());
     if head_exceeded {
-        tracker.synthetic(
-            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE.as_u16(),
-            Reason::InvalidRequest,
-        );
-        let mut res = answer(
-            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
-            Reason::InvalidRequest,
+        let mut res = refuse(
+            &gateway,
+            tracker,
+            (
+                StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                Reason::InvalidRequest,
+            ),
             false,
+            Instant::now(),
         );
         res.body_mut().on_drop = Some(guard);
         return Ok(res);
@@ -75,6 +79,27 @@ pub(crate) async fn handle(
     .inspect_err(|_| guard.settled())?;
     res.body_mut().on_drop = Some(guard);
     Ok(res)
+}
+
+/// The answer of a request that got no route: it counts in the two request metrics (`GW-156`).
+fn refuse(
+    gateway: &Gateway,
+    tracker: Tracker,
+    why: (StatusCode, Reason),
+    close: bool,
+    began: Instant,
+) -> Response<MeshBody> {
+    let state = gateway.state();
+    let installed = state.current();
+    own_answer(
+        state.env().router(),
+        Some(tracker),
+        installed.as_ref().map_or("none", |i| &i.view.gateway),
+        ("none", NO_BACKEND),
+        why,
+        close,
+        began,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -132,8 +157,13 @@ async fn route_inner(
                     .status()
                     .and_then(|s| StatusCode::from_u16(s).ok())
                     .unwrap_or(StatusCode::BAD_REQUEST);
-                tracker.synthetic(status.as_u16(), reason);
-                return Ok(answer(status, reason, protocol == Protocol::Http1 || close));
+                return Ok(refuse(
+                    gateway,
+                    tracker,
+                    (status, reason),
+                    protocol == Protocol::Http1 || close,
+                    began,
+                ));
             }
         }
     };
@@ -145,8 +175,7 @@ async fn route_inner(
 
     let state = gateway.state();
     let Some(installed) = state.current() else {
-        tracker.synthetic(StatusCode::NOT_FOUND.as_u16(), Reason::NoRoute);
-        return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
+        return Ok(refuse(gateway, tracker, NO_ROUTE, close, began));
     };
 
     let (hit, choice_listener) = {
@@ -156,25 +185,21 @@ async fn route_inner(
             match installed.table.select_tls(port, sni_name, &host, &parts) {
                 TlsChoice::Matched(choice) => choice,
                 TlsChoice::Misdirected => {
-                    tracker.synthetic(
-                        StatusCode::MISDIRECTED_REQUEST.as_u16(),
-                        Reason::Misdirected,
-                    );
-                    return Ok(answer(
-                        StatusCode::MISDIRECTED_REQUEST,
-                        Reason::Misdirected,
+                    return Ok(refuse(
+                        gateway,
+                        tracker,
+                        (StatusCode::MISDIRECTED_REQUEST, Reason::Misdirected),
                         protocol == Protocol::Http1,
+                        began,
                     ));
                 }
                 TlsChoice::NoRoute => {
-                    tracker.synthetic(StatusCode::NOT_FOUND.as_u16(), Reason::NoRoute);
-                    return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
+                    return Ok(refuse(gateway, tracker, NO_ROUTE, close, began));
                 }
             }
         } else {
             let Some(choice) = installed.table.select(port, &host, &parts) else {
-                tracker.synthetic(StatusCode::NOT_FOUND.as_u16(), Reason::NoRoute);
-                return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
+                return Ok(refuse(gateway, tracker, NO_ROUTE, close, began));
             };
             choice
         };
@@ -191,24 +216,20 @@ async fn route_inner(
         .get(&port)
         .and_then(|ls| ls.get(choice_listener))
     else {
-        tracker.synthetic(StatusCode::NOT_FOUND.as_u16(), Reason::NoRoute);
-        return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
+        return Ok(refuse(gateway, tracker, NO_ROUTE, close, began));
     };
     tracker.set_listener(&listener_view.name);
 
     let Some((winning_host, route_idx, rule_idx)) = hit else {
-        tracker.synthetic(StatusCode::NOT_FOUND.as_u16(), Reason::NoRoute);
-        return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
+        return Ok(refuse(gateway, tracker, NO_ROUTE, close, began));
     };
     tracker.set_authority(&winning_host);
 
     let Some(route_view) = listener_view.routes.get(route_idx) else {
-        tracker.synthetic(StatusCode::NOT_FOUND.as_u16(), Reason::NoRoute);
-        return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
+        return Ok(refuse(gateway, tracker, NO_ROUTE, close, began));
     };
     let Some(rule_view) = route_view.rules.get(rule_idx) else {
-        tracker.synthetic(StatusCode::NOT_FOUND.as_u16(), Reason::NoRoute);
-        return Ok(answer(StatusCode::NOT_FOUND, Reason::NoRoute, close));
+        return Ok(refuse(gateway, tracker, NO_ROUTE, close, began));
     };
     tracker.matched(&route_view.name, rule_idx);
 
@@ -228,8 +249,15 @@ async fn route_inner(
             },
         ) else {
             let status = StatusCode::URI_TOO_LONG;
-            tracker.synthetic(status.as_u16(), Reason::InvalidRequest);
-            return Ok(answer(status, Reason::InvalidRequest, close));
+            return Ok(own_answer(
+                env.router(),
+                Some(tracker),
+                service_label,
+                (&route_view.name, REDIRECT_BACKEND),
+                (status, Reason::InvalidRequest),
+                close,
+                began,
+            ));
         };
         // The view and `location` permit neither a bad status nor a byte that is no field value.
         let status = StatusCode::from_u16(redirect.status)?;
@@ -249,7 +277,7 @@ async fn route_inner(
                 env.router(),
                 Some(tracker),
                 service_label,
-                (&route_view.name, "no-backend"),
+                (&route_view.name, NO_BACKEND),
                 (StatusCode::INTERNAL_SERVER_ERROR, Reason::NoBackend),
                 close,
                 began,
@@ -260,7 +288,7 @@ async fn route_inner(
                 env.router(),
                 Some(tracker),
                 service_label,
-                (&route_view.name, "invalid-backend"),
+                (&route_view.name, INVALID_BACKEND),
                 (StatusCode::INTERNAL_SERVER_ERROR, Reason::InvalidBackend),
                 close,
                 began,
@@ -279,7 +307,7 @@ async fn route_inner(
                         env.router(),
                         Some(tracker),
                         service_label,
-                        (&route_view.name, "invalid-backend"),
+                        (&route_view.name, INVALID_BACKEND),
                         (StatusCode::INTERNAL_SERVER_ERROR, Reason::InvalidBackend),
                         close,
                         began,
