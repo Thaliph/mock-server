@@ -11,25 +11,22 @@ use base64::engine::general_purpose::STANDARD;
 use hkdf::Hkdf;
 use k8s_openapi::ByteString;
 use mimic_runtime::config::{ConfigError, Env};
-use p256::pkcs8::{DecodePublicKey, EncodePrivateKey};
+use p256::pkcs8::EncodePrivateKey;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose,
-    PKCS_ECDSA_P256_SHA256, PublicKeyData, SerialNumber, SubjectPublicKeyInfo,
+    PublicKeyData,
 };
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-use crate::certs::datetime;
+use crate::certs::{CA_LIFETIME, p256_key, serial, validity};
 use crate::secrets::Secrets;
 
-pub(crate) const ROOT_LIFETIME: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 const INTERMEDIATE_LIFETIME: Duration = Duration::from_secs(25 * 3600);
 /// Lifetime after issuance for intermediates issued on the VM listener (§7.11, #586).
 pub const VM_INTERMEDIATE_LIFETIME: Duration = Duration::from_secs(3600);
-/// Certificates are valid from slightly before issuance, against clock skew.
-pub(crate) const SKEW: Duration = Duration::from_secs(3600);
 /// Separates the use of the seed for roots from any other.
 const INFO: &str = "mimic tls root v1 ";
 
@@ -171,32 +168,12 @@ impl Root {
         params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         params.use_authority_key_identifier_extension = true;
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-        params.not_before = datetime(now - SKEW);
-        params.not_after = datetime(now + lifetime);
+        validity(&mut params, now, lifetime);
         let certificate = params
             .signed_by(&subject, &self.issuer)
             .map_err(|e| format!("intermediate certificate: {e}"))?;
         Ok(certificate.pem())
     }
-}
-
-/// The P-256 key `spki_der` (SubjectPublicKeyInfo, DER) of a request, if it is one to certify.
-pub(crate) fn p256_key(spki_der: &[u8]) -> Result<SubjectPublicKeyInfo, String> {
-    let subject =
-        SubjectPublicKeyInfo::from_der(spki_der).map_err(|e| format!("public key: {e}"))?;
-    if PublicKeyData::algorithm(&subject) != &PKCS_ECDSA_P256_SHA256 {
-        return Err("public key: expected ECDSA P-256".to_string());
-    }
-    // A point off the curve (or a coordinate that is not one) is not a key to certify.
-    p256::PublicKey::from_public_key_der(spki_der).map_err(|_| "public key: not a P-256 point")?;
-    Ok(subject)
-}
-
-/// The serial number of a certificate, from 16 random or derived `bytes`.
-pub(crate) fn serial(mut bytes: [u8; 16]) -> SerialNumber {
-    // A positive integer, never zero.
-    bytes[0] = (bytes[0] & 0x7f) | 0x01;
-    SerialNumber::from_slice(&bytes)
 }
 
 /// The root of `<namespace>/<deployment>` under `seed`.
@@ -234,8 +211,7 @@ pub fn derive_root(seed: &Seed, namespace: &str, deployment: &str) -> Result<Roo
     params.serial_number = Some(serial(bytes));
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-    params.not_before = datetime(seed.created - SKEW);
-    params.not_after = datetime(seed.created + ROOT_LIFETIME);
+    validity(&mut params, seed.created, CA_LIFETIME);
     let certificate = params
         .self_signed(&key)
         .map_err(|e| format!("root certificate: {e}"))?

@@ -15,9 +15,8 @@ use rcgen::{
 use x509_parser::certificate::X509Certificate;
 use x509_parser::prelude::FromDer;
 
-use crate::certs::datetime;
+use crate::certs::{CA_LIFETIME, p256_key, serial, validity};
 use crate::store::sha256_hex;
-use crate::tls_ca::{ROOT_LIFETIME, SKEW, p256_key, serial};
 
 /// Lifetime of a leaf after its issuance.
 const LEAF_LIFETIME: Duration = Duration::from_secs(24 * 3600);
@@ -50,8 +49,7 @@ impl Authority {
             .push(DnType::OrganizationName, "mimic");
         params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-        params.not_before = datetime(now - SKEW);
-        params.not_after = datetime(now + ROOT_LIFETIME);
+        validity(&mut params, now, CA_LIFETIME);
         let new = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
             .and_then(|key| Ok((params.self_signed(&key)?.pem(), key.serialize_pem())));
         let (root, key) = new.map_err(|_| "cannot make a new authority")?;
@@ -149,8 +147,7 @@ impl Authority {
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
-        params.not_before = datetime(now - SKEW);
-        params.not_after = datetime(now + LEAF_LIFETIME);
+        validity(&mut params, now, LEAF_LIFETIME);
         params.signed_by(&subject, &self.issuer).map_err(failed)
     }
 
