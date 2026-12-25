@@ -177,6 +177,12 @@ async fn gw_145_the_view_decides_the_location() {
         }
         assert_eq!(fields(&last, "location"), [expected.as_str()]);
         assert!(last[0].starts_with(&format!("HTTP/1.1 {status}")));
+        if status == "302" {
+            // Without a scheme, the redirect keeps the one of the listener, and its port.
+            let mut tls = rig.connect(HOST, &["http/1.1"]).await;
+            let secure = format!("https://{HOST}:{}{target}", rig.https.port());
+            assert_eq!(fields(&ask(&mut tls, &request).await, "location"), [secure]);
+        }
     }
 }
 

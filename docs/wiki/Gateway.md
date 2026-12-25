@@ -181,7 +181,7 @@ spec:
 | `hostname` | a DNS name, without a wildcard | the host of the request |
 | `port` | 1 to 65535 | the well-known port of `scheme`, else the port of the listener |
 | `statusCode` | 301, 302, 303, 307, 308 | 302 |
-| `path` | `ReplaceFullPath` or `ReplacePrefixMatch`: empty, or a path that starts with `/` | the path of the request |
+| `path` | `ReplaceFullPath` or `ReplacePrefixMatch`: empty, or a path that starts with `/`. At most 1024 bytes of printable ASCII, without a space, `?`, `#` and `\` | the path of the request |
 
 - The query of the request stays in the `Location`.
 - The rule must have no `backendRefs`, no `RequestMirror` and no second redirect.
