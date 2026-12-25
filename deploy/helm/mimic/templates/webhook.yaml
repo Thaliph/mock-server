@@ -2,7 +2,7 @@
 # serving certificate in, the MutatingWebhookConfiguration (its caBundle is written by the
 # controller, not by Helm), and a ValidatingAdmissionPolicy that lets only the controller's
 # service account change that caBundle.
-{{- $excluded := list "kube-system" "kube-public" "kube-node-lease" .Release.Namespace }}
+{{- $excluded := include "mimic.excludedNamespaces" . }}
 apiVersion: v1
 kind: Secret
 metadata:
@@ -51,7 +51,7 @@ webhooks:
           values: [enabled]
         - key: kubernetes.io/metadata.name
           operator: NotIn
-          values: {{ toJson $excluded }}
+          values: {{ $excluded }}
     failurePolicy: Ignore
     sideEffects: None
     reinvocationPolicy: IfNeeded
@@ -78,7 +78,7 @@ webhooks:
           values: [selected]
         - key: kubernetes.io/metadata.name
           operator: NotIn
-          values: {{ toJson $excluded }}
+          values: {{ $excluded }}
     failurePolicy: Ignore
     sideEffects: None
     reinvocationPolicy: IfNeeded
@@ -102,7 +102,7 @@ webhooks:
       matchExpressions:
         - key: kubernetes.io/metadata.name
           operator: NotIn
-          values: {{ toJson $excluded }}
+          values: {{ $excluded }}
     objectSelector:
       matchLabels:
         mimic.platform.io/inject: enabled

@@ -28,6 +28,13 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{ .Release.Name }}-webhook-tls
 {{- end -}}
 
+{{/*
+The namespaces that mimic never injects (spec §7.1), as a JSON list. The mesh policy excludes the same ones (§7.13).
+*/}}
+{{- define "mimic.excludedNamespaces" -}}
+{{ list "kube-system" "kube-public" "kube-node-lease" .Release.Namespace | toJson }}
+{{- end -}}
+
 {{/* The Secret holding the TLS seed the per-deployment root CAs derive from (spec §5). */}}
 {{- define "mimic.tlsCaSecret" -}}
 {{ .Release.Name }}-tls-ca
