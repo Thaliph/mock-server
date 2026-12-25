@@ -9,6 +9,11 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **Gateway (#816).** The `HTTPS` listeners serve HTTP/2, so browsers and gRPC clients can use them. A backend that knows
+  only HTTP/1.1 needs no change: the gateway sends it HTTP/1.1. A Service port with
+  `appProtocol: kubernetes.io/h2c` gets HTTP/2 from the gateway, for each client.
+- **Gateway (#816).** The gateway closes an HTTP/2 client connection that resets or breaks more than 100 requests,
+  plus 10 each second. An upload that an HTTP/1.1 backend answers before its end counts too. Before, one connection could make the gateway open backend connections without a limit.
 - **Authority of the mesh.** The first part of the encryption between pods. The controller creates an authority and keeps
   it in the new Secret `<release>-mesh-ca`. **The traffic between pods stays plain:** no pod gets a certificate yet. The
   new chart value `mesh.tls.mode` accepts only `off`. New metrics: `mimic_mesh_ca_ready` and
@@ -18,6 +23,10 @@ All notable changes to mimic are documented in this file. The format follows
     controller exits `2` with the mesh on.
   - **Some options of Helm, such as `--force`, empty or delete the Secrets of the controller.** The section Upgrade of
     the wiki page Install names them, and the page Operations gives the backup of these Secrets.
+- **Traces of the application (#876).** Tests now prove that the trace headers of OpenTelemetry, Zipkin (B3) and Dynatrace
+  cross the sidecar and the gateway without a change, and that an application with OpenTelemetry shows one complete trace.
+  mimic itself did not change. The page [Monitoring](docs/wiki/Monitoring.md#traces-of-your-application) says what you see,
+  also in `mock`. Not tested: a real Dynatrace.
 
 - **Name of the application of a pod.** The second part of the encryption between pods. **The traffic between pods stays
   plain.** With the mesh on, the webhook writes the annotation `mimic.platform.io/mesh-application` on each new injected pod. The
@@ -30,6 +39,9 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Fixed
 
+- **Gateway (#816).** A gRPC request to a backend that knows only HTTP/1.1 no longer sends client bytes to it, and no
+  longer ejects its pods. The gateway waits for the `SETTINGS` of the pod.
+- **Gateway and mesh (#816).** A body is no longer lost when the pod answered in HTTP/1.0 with `keep-alive`.
 - **Private keys in the log of the controller.** When the API server gave an answer that was not a valid Secret, the
   controller wrote the whole answer in a WARN line, with the TLS seed or the key of the webhook certificate. No line
   holds an answer now. A request for one of these Secrets ends after 10 s.

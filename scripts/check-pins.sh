@@ -52,7 +52,8 @@ if ! grep -qF "node_image: $kind_pin" .github/workflows/ci.yml; then
 fi
 
 # GRP-28: the Python packages of the e2e gRPC image are pinned by version and sha256 (pip --require-hashes).
-req=scripts/e2e/apps/grpc-requirements.txt
+# TRC-06: the same for the OpenTelemetry image.
+for req in scripts/e2e/apps/grpc-requirements.txt scripts/e2e/apps/otel-requirements.txt; do
 if ! grep -qx 'grpcio==.*' <(sed -n 's/ *\\$//p' "$req" | grep -v '^#' | grep -v '^ *--hash'); then
   echo "$req does not pin grpcio by version" >&2
   exit 1
@@ -61,6 +62,7 @@ if [ "$(grep -c '^[a-z].*==' "$req")" != "$(grep -c '^[a-z].*==.*\\$' "$req")" ]
   echo "$req: every requirement must be pinned with its --hash=sha256" >&2
   exit 1
 fi
+done
 
 # RTE-25 (#447): the Gateway API standard manifest of the e2e script is pinned once (version, URL and SHA-256),
 # and the version, URL and digest agree with the spec (§2 and the RTE-25 row) and, once it names them, the wiki.

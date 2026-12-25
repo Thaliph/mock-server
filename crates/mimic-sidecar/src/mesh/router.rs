@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -16,12 +16,12 @@ use mimic_core::mesh::outlier::{self, Outlier, Restoration};
 use mimic_core::mesh::policy::{OutlierDetection, Policy};
 use mimic_core::mesh::retry::{Budget, Decision, Next, Planner, Verdict, decide};
 use mimic_core::mesh::route::{RouteView, Table};
-use mimic_core::mesh::view::{ServiceView, View};
+use mimic_core::mesh::view::{AppProtocol, ServiceView, View};
 use prometheus_client::metrics::gauge::Gauge;
 
 use super::MeshConfig;
 use super::metrics::MeshMetrics;
-use super::pool::{self, PoolTuning, Pools, Redirect};
+use super::pool::{self, PoolTuning, Pools, Protocol, Redirect};
 use crate::gateway::config::GatewayConfig;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -271,6 +271,8 @@ pub(crate) struct Backend {
     /// The ClusterIP and port of the Service in the view held, where the fallback goes; none
     /// for a headless Service.
     original: Mutex<Option<SocketAddr>>,
+    /// The port speaks HTTP/2 with prior knowledge to every client (a gateway view only, #816).
+    h2c: AtomicBool,
 }
 
 impl Backend {
@@ -293,7 +295,24 @@ impl Backend {
             }),
             routed: RwLock::new(None),
             original: Mutex::new(None),
+            h2c: AtomicBool::new(false),
         }
+    }
+
+    /// The protocol of a try: HTTP/2 when the port has the `appProtocol` `kubernetes.io/h2c` in
+    /// the view held (a gateway's only, §7.10), else `otherwise`.
+    pub(crate) fn protocol(&self, otherwise: Protocol) -> Protocol {
+        if self.h2c.load(Ordering::Acquire) {
+            Protocol::Http2
+        } else {
+            otherwise
+        }
+    }
+
+    /// The pod did not answer in HTTP/2, on a port that does not declare it: the content type of
+    /// the client chose HTTP/2, so this is no fault of the pod (§7.10).
+    pub(crate) fn guessed_http2(&self, e: &std::io::Error) -> bool {
+        pool::is_not_http2(e) && !self.h2c.load(Ordering::Acquire)
     }
 
     /// The ClusterIP and port of the Service, none when it is headless.
@@ -881,7 +900,7 @@ impl Router {
             lock(&self.services).insert(key.clone(), retry.clone());
             let window =
                 Duration::from_secs(u64::from(service.policy.load_balancer.slow_start_seconds));
-            for port in service.ports.keys() {
+            for (port, port_view) in &service.ports {
                 let label = format!("{key}:{port}");
                 let addrs: Vec<SocketAddr> = service
                     .endpoints
@@ -901,6 +920,10 @@ impl Router {
                     ))
                 });
                 backend.set_routes(&service.routes, *port);
+                backend.h2c.store(
+                    port_view.app_protocol == Some(AppProtocol::H2c),
+                    Ordering::Release,
+                );
                 *lock(&backend.original) = service
                     .ips
                     .first()
@@ -982,6 +1005,22 @@ mod tests {
         assert_eq!(retry.faults().decide(&req, 0, 0), None);
         retry.configure(&policy);
         assert!(!retry.faults().is_empty());
+    }
+
+    #[test]
+    fn gw_130_a_port_with_h2c_gets_http2_for_every_client() {
+        let policy = mimic_core::mesh::policy::defaults();
+        let backend = Backend::new(
+            "shop/cart",
+            "shop/cart:80".to_string(),
+            Arc::new(ServiceRetry::new(&policy)),
+            &policy.outlier_detection,
+        );
+        assert_eq!(backend.protocol(Protocol::Http1), Protocol::Http1);
+        assert_eq!(backend.protocol(Protocol::Http2), Protocol::Http2);
+        backend.h2c.store(true, Ordering::Release);
+        assert_eq!(backend.protocol(Protocol::Http1), Protocol::Http2);
+        assert_eq!(backend.protocol(Protocol::Http2), Protocol::Http2);
     }
 
     #[test]

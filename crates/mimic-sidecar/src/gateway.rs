@@ -8,6 +8,7 @@ mod certs_tests;
 pub mod config;
 pub mod follow;
 pub(crate) mod idle;
+pub(crate) mod resets;
 pub mod route;
 pub mod serve;
 pub mod state;

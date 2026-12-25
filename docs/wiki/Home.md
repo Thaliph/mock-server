@@ -103,4 +103,4 @@ there is no upgrade from the legacy `v0.1.0`. See the
 For contributors: this release covers the features F0 to F11 of the delivery plan in the spec, and the
 monitoring work.
 
-mimic creates no traces, and it has no mTLS between the pods. The other limits of the mesh are in [Mesh](Mesh).
+mimic creates no trace spans of its own, and it has no mTLS between the pods. The other limits of the mesh are in [Mesh](Mesh).

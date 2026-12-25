@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hyper::body::{Body, Incoming};
+use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Request, Response, StatusCode, Version as HyperVersion};
+use mimic_core::gateway::backend::{Client, is_grpc, speaks_h2};
 use mimic_core::gateway::edge::{EdgeRequest, Version, check, strip_request};
 use mimic_core::gateway::table::TlsChoice;
 use mimic_core::mesh::reason::Reason;
@@ -40,6 +42,7 @@ pub(crate) async fn handle(
     head_exceeded: bool,
 ) -> Result<Response<MeshBody>, BoxError> {
     let (tracker, req) = Tracker::start(&ctx, protocol.label(), None, req);
+    guard.set_request(tracker.request_count());
     if head_exceeded {
         tracker.synthetic(
             StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE.as_u16(),
@@ -67,7 +70,8 @@ pub(crate) async fn handle(
         tracker,
         &mut guard,
     ))
-    .await?;
+    .await
+    .inspect_err(|_| guard.settled())?;
     res.body_mut().on_drop = Some(guard);
     Ok(res)
 }
@@ -118,6 +122,7 @@ async fn route_inner(
             target,
             authority,
             fields: &fields,
+            ended: body.is_end_stream(),
         };
         match check(&edge_req) {
             Ok(host) => host,
@@ -157,7 +162,7 @@ async fn route_inner(
                     return Ok(answer(
                         StatusCode::MISDIRECTED_REQUEST,
                         Reason::Misdirected,
-                        true,
+                        protocol == Protocol::Http1,
                     ));
                 }
                 TlsChoice::NoRoute => {
@@ -287,6 +292,18 @@ async fn route_inner(
     };
     guard.set_permit(permit);
 
+    let client = match (protocol, sni_listener) {
+        (Protocol::Http1, _) => Client::Http1,
+        (Protocol::Http2, None) => Client::Http2Cleartext,
+        (Protocol::Http2, Some(_)) => Client::Http2Tls,
+    };
+    let content_types = head.headers.get_all(CONTENT_TYPE).iter();
+    let grpc = is_grpc(content_types.map(HeaderValue::as_bytes));
+    let upstream = if speaks_h2(client, grpc) {
+        Protocol::Http2
+    } else {
+        Protocol::Http1
+    };
     let original = backend.original();
     let stale_cluster_only = state.stale() && original.is_some();
     let mut res = tokio::select! {
@@ -294,6 +311,7 @@ async fn route_inner(
         res = execute_route(RouteExec {
             env,
             protocol,
+            upstream,
             origin: None,
             tracker: Some(tracker),
             service_label,
@@ -319,10 +337,8 @@ async fn route_inner(
     idle.touch();
     res.body_mut().arm_idle(idle);
     if protocol == Protocol::Http1 && gateway.is_closed() {
-        res.headers_mut().insert(
-            hyper::header::CONNECTION,
-            hyper::header::HeaderValue::from_static("close"),
-        );
+        res.headers_mut()
+            .insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
     }
     Ok(res)
 }

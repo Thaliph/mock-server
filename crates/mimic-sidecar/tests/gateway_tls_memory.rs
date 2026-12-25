@@ -1,12 +1,14 @@
 //! GW-124, the TLS memory budget of the gateway role (spec §7.10, §12.51, #458): with the
 //! configuration of the generated pod (`MIMIC_MAX_CONNECTIONS=512`, cgroup memory limit of
 //! 256 MiB) and one `HTTPS` listener with an ECDSA P-256 certificate, a client holds 512
-//! connections in the three costliest TLS shapes:
+//! connections in the costliest TLS shapes:
 //! - (a) a ClientHello whose handshake header gives 65 535 bytes, sent in TLS records up to its
 //!   last 1 KiB (worst case of the `rustls` deframer);
 //! - (b) a full TLS handshake, then a 63 KiB HTTP/1 head without its end;
 //! - (c) a full TLS handshake, then pipelined HTTP/1 requests with no answer read until both
-//!   kernel queues stall.
+//!   kernel queues stall;
+//! - (d) a full TLS handshake with ALPN `h2`, then one stream with 64 KiB of unread data and
+//!   HTTP/2 requests with no answer read until both kernel queues stall (#816).
 //!
 //! Run in release mode with:
 //! `cargo test --release -p mimic-sidecar --test gateway_tls_memory -- --nocapture`
@@ -19,25 +21,22 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::net::TcpStream;
-use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::capture_logs;
+use common::gateway_certs::{bundle, client_config, write_kubelet_cert};
 use common::gateway_rig::{
     BIN, client_ports, closed, connect, free_port, local, server_connections, server_holds,
-    server_is_stalled, server_socket_queues, server_stalled,
+    server_is_stalled, server_queues_by_peer, server_socket_queues, server_stalled,
 };
+use common::{capture_logs, h2_frames};
 use mesh_api::mesh_api_live;
 use mimic_core::gateway::view::{GatewayView, ListenerView};
 use mimic_core::mesh::view::FORMAT;
 use mimic_runtime::testing::{Process, wait_status};
-use rcgen::{
-    BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256,
-};
 use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, ClientConnection, RootCertStore};
+use rustls::{ClientConfig, ClientConnection};
 use serde_json::json;
 use socket2::{Domain, SockRef, Socket, Type};
 
@@ -68,6 +67,9 @@ enum HeldTls {
     Head,
     /// (c) Full TLS 1.3 handshake, then pipelined HTTP/1 requests until both queues stall.
     Pipelined,
+    /// (d) Full TLS 1.3 handshake with ALPN `h2`, 64 KiB of unread data, then HTTP/2 requests
+    /// until both queues stall (#816).
+    H2,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -158,58 +160,6 @@ fn scope_args() -> Option<Vec<String>> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     probe.status().ok().filter(|s| s.success()).map(|_| args)
-}
-
-struct CertMaterial {
-    ca_der: CertificateDer<'static>,
-    leaf_pem: String,
-    key_pem: String,
-}
-
-fn make_ecdsa_p256_bundle(host: &str) -> CertMaterial {
-    let mut ca_params = CertificateParams::default();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params
-        .distinguished_name
-        .push(DnType::CommonName, "gw124-ca");
-    let ca_kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let ca_cert = ca_params.self_signed(&ca_kp).unwrap();
-    let issuer = Issuer::from_params(&ca_params, &ca_kp);
-
-    let leaf_params = CertificateParams::new(vec![host.to_string()]).unwrap();
-    let leaf_kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let leaf_cert = leaf_params.signed_by(&leaf_kp, &issuer).unwrap();
-
-    CertMaterial {
-        ca_der: ca_cert.der().clone(),
-        leaf_pem: leaf_cert.pem(),
-        key_pem: leaf_kp.serialize_pem(),
-    }
-}
-
-fn write_kubelet_cert(cert_root: &Path, dir_name: &str, crt_pem: &str, key_pem: &str) {
-    let slot_dir = cert_root.join(dir_name);
-    let ver_dir = slot_dir.join("..v1");
-    fs::create_dir_all(&ver_dir).unwrap();
-    fs::write(ver_dir.join("tls.crt"), crt_pem).unwrap();
-    fs::write(ver_dir.join("tls.key"), key_pem).unwrap();
-    symlink("..v1", slot_dir.join("..data")).unwrap();
-    symlink("..data/tls.crt", slot_dir.join("tls.crt")).unwrap();
-    symlink("..data/tls.key", slot_dir.join("tls.key")).unwrap();
-}
-
-fn client_tls_config(ca_der: CertificateDer<'static>) -> Arc<ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    roots.add(ca_der).unwrap();
-    let mut cfg =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    cfg.enable_sni = true;
-    Arc::new(cfg)
 }
 
 /// Builds TLS handshake records carrying a ClientHello whose 24-bit handshake length is
@@ -367,6 +317,48 @@ fn open_stalled_tls(port: u16, cfg: &Arc<ClientConfig>) -> Vec<TlsPump> {
     pumps
 }
 
+/// As [`open_stalled_tls`], on HTTP/2: a batch goes only once the server has read the one before,
+/// so the streams stay under its limits.
+fn open_stalled_h2(port: u16, cfg: &Arc<ClientConfig>) -> Vec<TlsPump> {
+    let mut pumps: Vec<(TlsPump, u32)> = (0..CAP)
+        .map(|_| {
+            let mut pump = TlsPump::handshake(port, cfg);
+            pump.stream.set_nonblocking(false).unwrap();
+            write_all_tls(
+                &mut pump.stream,
+                &mut pump.conn,
+                &h2_frames::unread_stream(),
+            );
+            pump.stream.set_nonblocking(true).unwrap();
+            (pump, 3)
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while Instant::now() < deadline && !server_is_stalled(port, CAP) {
+        let queues = server_queues_by_peer(port);
+        for (pump, next) in &mut pumps {
+            let peer = pump.stream.local_addr().unwrap().port();
+            if queues.get(&peer).is_some_and(|&(_, rx)| rx > 0) {
+                continue;
+            }
+            if !pump.conn.wants_write() {
+                let batch = h2_frames::requests(6, next);
+                pump.conn.writer().write_all(&batch).unwrap();
+            }
+            while pump.conn.wants_write() {
+                match pump.conn.write_tls(&mut pump.stream) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => panic!("the gateway closed an HTTP/2 connection"),
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    server_stalled(port, CAP, Duration::from_secs(10));
+    pumps.into_iter().map(|(pump, _)| pump).collect()
+}
+
 /// Starts the release `mimic-sidecar` gateway configured like the generated pod with one HTTPS
 /// listener serving the ECDSA P-256 certificate `web-tls`.
 fn pod_tls_gateway(
@@ -428,7 +420,12 @@ fn run_shape(
     std::thread::sleep(Duration::from_millis(300));
     let (base, _) = rss(gateway.pid());
     let base_cg = scoped.then(|| cgroup_mem(gateway.pid()));
-    let tls_cfg = client_tls_config(ca_der.clone());
+    let alpn: &[u8] = match held {
+        HeldTls::H2 => b"h2",
+        _ => b"http/1.1",
+    };
+    let versions = &[&rustls::version::TLS13];
+    let tls_cfg = Arc::new(client_config(ca_der.clone(), versions, vec![alpn.to_vec()]));
 
     let (streams, _pumps): (Vec<TcpStream>, Vec<TlsPump>) = match held {
         HeldTls::ClientHelloMax => {
@@ -461,6 +458,7 @@ fn run_shape(
             let pumps = open_stalled_tls(port, &tls_cfg);
             (Vec::new(), pumps)
         }
+        HeldTls::H2 => (Vec::new(), open_stalled_h2(port, &tls_cfg)),
     };
 
     std::thread::sleep(Duration::from_millis(300));
@@ -547,8 +545,8 @@ fn gw_124_tls_connections_fit_the_memory_budget() {
     let _logs = capture_logs();
     let dir = tempfile::tempdir().unwrap();
     let cert_dir = dir.path().join("certs");
-    let cert = make_ecdsa_p256_bundle(LISTENER_HOST);
-    write_kubelet_cert(&cert_dir, "web-tls", &cert.leaf_pem, &cert.key_pem);
+    let cert = bundle("gw124-ca", &[LISTENER_HOST]);
+    write_kubelet_cert(&cert_dir, "web-tls", &cert);
     let auth_file = dir.path().join("auth-cred");
     fs::write(&auth_file, "gw124-test-cred").unwrap();
 
@@ -558,7 +556,12 @@ fn gw_124_tls_connections_fit_the_memory_budget() {
         .build()
         .unwrap();
 
-    for held in [HeldTls::ClientHelloMax, HeldTls::Head, HeldTls::Pipelined] {
+    for held in [
+        HeldTls::ClientHelloMax,
+        HeldTls::Head,
+        HeldTls::Pipelined,
+        HeldTls::H2,
+    ] {
         let port = free_port();
         let (api_addr, api_ca, _api_tx) = rt.block_on(async {
             let listeners = BTreeMap::from([(

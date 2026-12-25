@@ -501,6 +501,7 @@ fn rte_05_ports_of_a_parent() {
         port: 81,
         name: Some("b".into()),
         target_port: TargetPort::Number(81),
+        app_protocol: None,
     });
     let r = route(
         "shop",

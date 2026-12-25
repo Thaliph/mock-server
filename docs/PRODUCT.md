@@ -80,7 +80,6 @@ Last release: `v1.0.0-beta.1.rc.1` (2026-12-24), the first release candidate of 
 ## Next
 
 - The issues with the labels `P1` to `P3`, in bundles.
-- The proof that application traces cross mimic (#876).
 
 ## The stable v1: a secure mesh
 
@@ -95,7 +94,7 @@ order:
 4. Add authorization policies by identity, then by method and path, with a mode that only reports.
 5. Include the calls between namespaces in the mesh by default. Today a workload must declare them.
 6. Complete the gateway: HTTP/2 over TLS (#816) and redirects.
-7. Prove that application traces cross mimic (#876).
+7. Prove that application traces cross mimic (#876). Done, but not with a real Dynatrace: it needs a tenant.
 8. Make the format of the custom resources stable. They are `v1alpha1` today. The contract is `docs/SPEC.md` §7.16. The freeze
    waits for the fields of the items 3 to 5.
 9. Publish the benchmark (#844), measured again with mTLS.

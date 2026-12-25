@@ -28,6 +28,7 @@ pub(crate) fn svc(ns: &str, name: &str, ip: &str) -> Service {
             port: 80,
             name: Some("http".into()),
             target_port: TargetPort::Name("http".into()),
+            app_protocol: None,
         }],
     }
 }

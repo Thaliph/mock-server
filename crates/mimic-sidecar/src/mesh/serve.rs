@@ -41,6 +41,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::time::Sleep;
 
 use super::dial::CLUSTER_CONNECT_TIMEOUT;
+use super::framing;
 use super::gate::{Gate, Progress};
 use super::metrics::{Call, INVALID_BACKEND, NO_BACKEND};
 use super::pool::{self, Lease, Protocol, Sent};
@@ -222,6 +223,13 @@ impl MeshBody {
             self.idle = Some(idle);
         }
     }
+
+    /// Gateway: the response is over, and not because the client reset its request.
+    fn settle(&mut self) {
+        if let Some(guard) = self.on_drop.as_mut() {
+            guard.settled();
+        }
+    }
 }
 
 impl Drop for MeshBody {
@@ -230,6 +238,9 @@ impl Drop for MeshBody {
             && let Some(hold) = self.hold.as_mut()
         {
             hold.lease.discard();
+        }
+        if self.completed {
+            self.settle();
         }
     }
 }
@@ -261,6 +272,7 @@ impl Body for MeshBody {
             }
             this.hold = None;
             this.idle_sleep = None;
+            this.settle();
             return Poll::Ready(Some(Err(Box::new(Expired(kind)))));
         }
         if let (Some(body), Some(idle), Some(sleep)) = (
@@ -282,18 +294,26 @@ impl Body for MeshBody {
                     }
                     this.hold = None;
                     idle.log_timeout();
+                    this.settle();
                     return Poll::Ready(Some(Err(Box::new(h2::Error::from(h2::Reason::CANCEL)))));
                 }
                 sleep.as_mut().reset(due.into());
             }
         }
-        let polled = match (this.upstream.as_mut(), this.mocked.as_mut()) {
+        let mut polled = match (this.upstream.as_mut(), this.mocked.as_mut()) {
             (Some(body), _) => Pin::new(body).poll_frame(cx).map_err(BoxError::from),
             (None, Some(body)) => Pin::new(body).poll_frame(cx).map_err(BoxError::from),
             (None, None) => Poll::Ready(None),
         };
-        match &polled {
+        match &mut polled {
             Poll::Ready(Some(Ok(frame))) => {
+                if let Some(trailers) = frame.trailers_mut()
+                    && this.idle.is_some()
+                {
+                    framing::trailers(trailers, mimic_core::gateway::edge::strip_response);
+                    // The server does not poll again after them.
+                    this.settle();
+                }
                 if let Some(data) = frame.data_ref()
                     && !data.is_empty()
                     && let Some(idle) = &this.idle
@@ -315,6 +335,7 @@ impl Body for MeshBody {
             Poll::Ready(Some(Err(_))) => {
                 this.cutoff = None;
                 this.idle_sleep = None;
+                this.settle();
             }
             _ => {}
         }
@@ -586,6 +607,14 @@ impl Bounds<'_> {
 }
 
 impl Tried {
+    /// The pod got bytes of the request on a connection.
+    fn written(&self) -> bool {
+        match self {
+            Tried::Answer { .. } => true,
+            Tried::Failed { written, .. } | Tried::Timeout { written, .. } => *written,
+        }
+    }
+
     /// The connect failed, or the request could not be written: nothing is on the wire.
     fn unwritten(pick: Option<InFlight>) -> Tried {
         Tried::Failed {
@@ -601,7 +630,10 @@ impl Tried {
 /// mirrors, P2C + retries, and response streaming. Shared by the sidecar mesh and the gateway role.
 pub(crate) struct RouteExec<'a> {
     pub env: &'a MeshEnv,
+    /// The protocol of the client.
     pub protocol: Protocol,
+    /// The protocol of a try to a port without `appProtocol`.
+    pub upstream: Protocol,
     pub origin: Option<&'a Arc<Origin>>,
     pub tracker: Option<Tracker>,
     /// `service` label for `mimic_mesh_*` metrics (`<namespace>/<name>` of Service or Gateway).
@@ -626,7 +658,10 @@ pub(crate) struct RouteExec<'a> {
 pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<MeshBody>, BoxError> {
     let router = exec.env.router();
     let http1 = exec.protocol == Protocol::Http1;
-    let body_state = body_state(&exec.head.headers, exec.body.is_end_stream());
+    let upstream_protocol = exec.backend.protocol(exec.upstream);
+    let reframed = upstream_protocol != exec.protocol;
+    let ended = exec.body.is_end_stream();
+    let body_state = body_state(&exec.head.headers, ended);
     let source = Source::new(exec.body, exec.env.replay());
     let close = || http1 && !source.complete();
 
@@ -692,13 +727,24 @@ pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<Me
             (&exec.head, as_sent.as_ref()),
             (body_state, &source),
             (exec.timeouts, exec.began),
-            (exec.protocol, &mirrored),
+            (exec.upstream, &mirrored),
         );
         response_modifier = filters.response_headers.as_ref();
     }
 
     let drawn = &exec.backend;
     let backend = &drawn.label;
+    if framing::request(&mut exec.head, upstream_protocol, ended).is_none() {
+        return Ok(own_answer(
+            router,
+            exec.tracker,
+            exec.service_label,
+            (exec.route, backend),
+            (StatusCode::BAD_REQUEST, Reason::InvalidRequest),
+            close(),
+            exec.began,
+        ));
+    }
     let bounds = Bounds {
         timeouts: exec.timeouts,
         began: exec.began,
@@ -783,18 +829,25 @@ pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<Me
         let upstream = pick.as_ref().map_or(dst, |p| p.endpoint().addr);
         if let Some(t) = exec.tracker.as_mut() {
             t.route(backend, upstream, tries);
+            t.tried();
         }
-        match try_once(
+        let tried = try_once(
             router,
-            (exec.origin, exec.protocol),
+            (exec.origin, upstream_protocol, reframed),
             pick,
             (drawn, dst),
             (&source, &exec.head),
             &warned,
             bounds,
         )
-        .await
+        .await;
+        if upstream_protocol == Protocol::Http1
+            && tried.written()
+            && let Some(t) = &exec.tracker
         {
+            t.written_http1();
+        }
+        match tried {
             Tried::Answer {
                 mut response,
                 mut conn,
@@ -899,7 +952,9 @@ pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<Me
                         .map(|b| UpBody::Tracked(Box::new(b))),
                     (None, _) => (*response).map(UpBody::Raw),
                 };
-                if http1 {
+                if reframed {
+                    framing::response(&mut answered, exec.protocol);
+                } else if http1 {
                     strip_hop_by_hop(answered.headers_mut(), false);
                 }
                 let reason = refusal.map(Refusal::reason);
@@ -964,6 +1019,8 @@ pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<Me
                     let counted = match failure {
                         Failure::Connect => Counted::ConnectFailed,
                         Failure::RefusedStream => Counted::RefusedStream,
+                        // The pod does not speak the protocol that the client chose.
+                        Failure::Response if !written => Counted::AppLeft,
                         Failure::Response => Counted::InvalidResponse,
                         Failure::Reset if source.failed() => Counted::AppLeft,
                         Failure::Reset => Counted::Reset,
@@ -1019,7 +1076,7 @@ pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<Me
 
 async fn try_once(
     router: &super::Router,
-    (origin, protocol): (Option<&Arc<Origin>>, Protocol),
+    (origin, protocol, reframed): (Option<&Arc<Origin>>, Protocol, bool),
     pick: Option<InFlight>,
     (backend, original): (&Backend, SocketAddr),
     (source, head): (&Source, &Parts),
@@ -1063,10 +1120,7 @@ async fn try_once(
         }
         Err(e) => {
             connect_failed_log(&upstream, &e, warned);
-            if let Some(pick) = &pick {
-                router.failed(pick);
-            }
-            return Tried::unwritten(pick);
+            return not_connected(router, backend, &e, pick);
         }
     };
     let deadline = timeout::try_deadline(bounds.timeouts, bounds.elapsed_ms());
@@ -1107,10 +1161,7 @@ async fn try_once(
             Ok(new) => lease = new,
             Err(e) => {
                 connect_failed_log(&upstream, &e, warned);
-                if let Some(pick) = &pick {
-                    router.failed(pick);
-                }
-                return Tried::unwritten(pick);
+                return not_connected(router, backend, &e, pick);
             }
         }
         let resent = bounds.within(lease.send(*req), deadline).await;
@@ -1120,13 +1171,31 @@ async fn try_once(
         };
     }
     match sent {
+        // `101` has no meaning in the other protocol (RFC 9113 §8.6).
+        Sent::Response(response)
+            if reframed && response.status() == StatusCode::SWITCHING_PROTOCOLS =>
+        {
+            lease.discard();
+            Tried::Failed {
+                failure: Failure::Response,
+                error: None,
+                pick,
+                written: true,
+            }
+        }
         Sent::Response(response) => Tried::Answer {
             response: Box::new(response),
             conn: Conn { pick, lease },
             deadline,
         },
         Sent::Failed(e) => Tried::Failed {
-            failure: pool::failure(&e, lease.goaway()),
+            // The error of a body that the client broke says nothing of the pod, whatever its
+            // form: towards HTTP/2, `hyper` resets the stream itself.
+            failure: if source.failed() {
+                Failure::Reset
+            } else {
+                pool::failure(&e, lease.goaway())
+            },
             error: Some(e),
             pick,
             written: true,
@@ -1136,6 +1205,28 @@ async fn try_once(
             Tried::unwritten(pick)
         }
     }
+}
+
+/// A try whose connection could not be had. A pod that knows only HTTP/1.1 is not a pod that
+/// refuses connections, and it got nothing of the request.
+fn not_connected(
+    router: &super::Router,
+    backend: &Backend,
+    e: &io::Error,
+    pick: Option<InFlight>,
+) -> Tried {
+    if backend.guessed_http2(e) {
+        return Tried::Failed {
+            failure: Failure::Response,
+            error: None,
+            pick,
+            written: false,
+        };
+    }
+    if let Some(pick) = &pick {
+        router.failed(pick);
+    }
+    Tried::unwritten(pick)
 }
 
 fn timed_out(mut lease: Lease, pick: Option<InFlight>, kind: Kind, written: bool) -> Tried {
@@ -1460,7 +1551,7 @@ fn start_mirrors(
     (head, as_sent): (&Parts, Option<&HeaderMap>),
     (body, source): (mirror::Body, &Source),
     (timeouts, began): (Option<&TimeoutsView>, Instant),
-    (protocol, sent): (Protocol, &Arc<AtomicBool>),
+    (upstream, sent): (Protocol, &Arc<AtomicBool>),
 ) -> Option<MirrorGate> {
     if mirrors.is_empty() || env.stopping() {
         return None;
@@ -1483,6 +1574,7 @@ fn start_mirrors(
                     sent.store(true, Ordering::SeqCst);
                     return;
                 };
+                let protocol = backend.protocol(upstream);
                 let copy_head = CopyHead::of(
                     head,
                     as_sent
@@ -1647,6 +1739,7 @@ impl Serving {
                     return execute_route(RouteExec {
                         env: self.mesh.env(),
                         protocol,
+                        upstream: protocol,
                         origin: self.origin.as_ref(),
                         tracker: Some(tracker),
                         service_label: &self.backend.service,
@@ -1693,6 +1786,7 @@ impl Serving {
         execute_route(RouteExec {
             env: self.mesh.env(),
             protocol,
+            upstream: protocol,
             origin: self.origin.as_ref(),
             tracker: Some(tracker),
             service_label: &self.backend.service,
@@ -1865,6 +1959,7 @@ fn claim_at(
 struct Copy {
     env: MeshEnv,
     backend: Arc<Backend>,
+    /// The protocol of `backend`.
     protocol: Protocol,
     origin: Option<Arc<Origin>>,
     head: CopyHead,
@@ -1943,7 +2038,11 @@ async fn attempt_copy(
     };
     let upstream = pick.endpoint().addr;
     let mut lease: Option<Lease> = None;
-    let mut req = head.into_request(held);
+    let (mut parts, body) = head.into_request(held).into_parts();
+    if framing::request(&mut parts, protocol, held.is_none()).is_none() {
+        return "error";
+    }
+    let mut req = Request::from_parts(parts, body);
     // An unwritten request, because the pod had closed the connection, goes once more on a
     // new one: the same try.
     let response = loop {
@@ -1965,8 +2064,10 @@ async fn attempt_copy(
             }
             Ok(Err(e)) => {
                 tracing::debug!(%upstream, error = %e, "connect to the mirror's pod failed");
-                router.failed(&pick);
-                backend.record(router, upstream, Counted::ConnectFailed);
+                if !backend.guessed_http2(&e) {
+                    router.failed(&pick);
+                    backend.record(router, upstream, Counted::ConnectFailed);
+                }
                 return "error";
             }
             Err(_) => return "error",

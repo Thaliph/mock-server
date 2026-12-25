@@ -33,7 +33,7 @@ One session for one line of this table. Start with the issue, not with this page
 | 1 | Finish and check the release candidate | #874 | See the handover |
 | 2 | Problems in real use | new issues | [`feedback.md`](feedback.md) |
 | 3 | Benchmark against Istio and Linkerd | #844, PR #885 | Needs a machine with no other load for several hours. See section 5 |
-| 4 | Prove that application traces cross mimic | #876 (P1) | No test proves it today |
+| 4 | Try mimic with a real Dynatrace | #876 | The tests TRC-01 to TRC-06 prove that the traces cross mimic. A Dynatrace test needs a tenant |
 | 5 | Final guided test of the mesh by the maintainer | #470 | All its items are closed |
 | 6 | Shorter and more independent e2e suites | #875 (P1) | |
 | 7 | The other P1 to P3 issues, in one bundle | labels `P1`, `P2`, `P3` | Not one release for each |

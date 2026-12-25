@@ -45,6 +45,16 @@ fn msh_27_a_service_has_its_cluster_ips_and_ports_and_no_label_or_annotation() {
 }
 
 #[test]
+fn gw_132_a_port_has_its_app_protocol() {
+    let mut with = service();
+    with.spec.as_mut().unwrap().ports.as_mut().unwrap()[1].app_protocol =
+        Some("kubernetes.io/h2c".into());
+    let (_, s) = convert::service(&with).unwrap();
+    let protocols: Vec<_> = s.ports.iter().map(|p| p.app_protocol.as_deref()).collect();
+    assert_eq!(protocols, [None, Some("kubernetes.io/h2c"), None]);
+}
+
+#[test]
 fn msh_27_a_headless_service_has_none_and_one_without_a_name_is_skipped() {
     let mut headless = service();
     headless.spec.as_mut().unwrap().cluster_ips = Some(vec!["None".into()]);
