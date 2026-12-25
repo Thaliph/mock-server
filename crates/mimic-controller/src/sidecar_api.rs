@@ -33,12 +33,16 @@ use serde::Deserialize;
 use serde_json::json;
 use serde_json::value::RawValue;
 use tokio::sync::OnceCell;
+use tokio::task::JoinError;
 
 use crate::store::{Outcome, Push, SeqId, Store, StoreError};
 use crate::tls_ca::{SeedSlot, VM_INTERMEDIATE_LIFETIME, derive_root};
 use crate::workloads::WorkloadCache;
 
 mod admission;
+mod certificate;
+#[cfg(test)]
+mod certificate_tests;
 mod egress;
 mod gateway;
 #[cfg(test)]
@@ -51,6 +55,7 @@ mod mesh;
 pub mod vm;
 
 pub use admission::{BodyBudget, RateLimiter, ReviewCache};
+pub use certificate::{CertificateMetrics, Certificates};
 pub use egress::Cache as EgressCache;
 pub use egress::Logged as EgressLogged;
 pub use local::LocalToken;
@@ -61,8 +66,9 @@ pub const AUDIENCE: &str = "mimic.platform.io";
 pub const MAX_BODY: usize = 64 * 1024;
 const ENDPOINT: &str = "/v1/tls/intermediate";
 const REPORT_ENDPOINT: &str = "/v1/workloads/{deployment}/report";
-/// Claim holding the pod a service-account token is bound to.
+/// Claims holding the pod a service-account token is bound to.
 const POD_NAME_CLAIM: &str = "authentication.kubernetes.io/pod-name";
+const POD_UID_CLAIM: &str = "authentication.kubernetes.io/pod-uid";
 
 type Labels = Vec<(String, String)>;
 
@@ -135,6 +141,7 @@ pub struct Review {
     pub username: String,
     /// The pod the token is bound to.
     pub pod: Option<String>,
+    pub pod_uid: Option<String>,
 }
 
 pub type ReviewFuture<'a> = Pin<Box<dyn Future<Output = Result<Review, String>> + Send + 'a>>;
@@ -187,16 +194,12 @@ impl Reviewer for KubeReviewer {
                 .as_ref()
                 .is_some_and(|audiences| audiences.iter().any(|a| a == self.audience));
             let user = status.user.unwrap_or_default();
-            let pod = user
-                .extra
-                .as_ref()
-                .and_then(|extra| extra.get(POD_NAME_CLAIM))
-                .and_then(|values| values.first())
-                .cloned();
+            let claim = |name: &str| user.extra.as_ref()?.get(name)?.first().cloned();
             Ok(Review {
                 authenticated: status.authenticated.unwrap_or(false) && audience,
+                pod: claim(POD_NAME_CLAIM),
+                pod_uid: claim(POD_UID_CLAIM),
                 username: user.username.unwrap_or_default(),
-                pod,
             })
         })
     }
@@ -381,6 +384,8 @@ pub struct SidecarApi {
     pub mesh: Option<Arc<crate::mesh::Hub>>,
     /// The Gateway view (`GW-49`); true only when `gateway` is enabled and `MIMIC_MESH=on`.
     pub gateway_enabled: bool,
+    /// The certificate route (spec §7.13); absent with `MIMIC_MESH=off`: the route answers `404`.
+    pub certificates: Option<Certificates>,
 }
 
 pub fn router(api: Arc<SidecarApi>) -> Router {
@@ -450,6 +455,22 @@ pub fn router(api: Arc<SidecarApi>) -> Router {
             ),
         )
         .route(
+            certificate::ENDPOINT,
+            any(
+                |State(api): State<Arc<SidecarApi>>, request: axum::extract::Request| async move {
+                    if api.certificates.is_none() {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    if request.method() != Method::POST {
+                        return (StatusCode::METHOD_NOT_ALLOWED, [(ALLOW, "POST")]).into_response();
+                    }
+                    let peer = request.extensions().get::<Peer>().map(|peer| peer.0);
+                    let headers = request.headers().clone();
+                    api.certificate(&headers, peer, request.into_body()).await
+                },
+            ),
+        )
+        .route(
             gateway::ENDPOINT,
             any(
                 |State(api): State<Arc<SidecarApi>>,
@@ -487,55 +508,92 @@ pub fn router(api: Arc<SidecarApi>) -> Router {
         .with_state(api)
 }
 
+/// The `result` label of the log line and metric of a refusal.
+#[derive(Clone, Copy)]
+enum Refused {
+    Unauthenticated,
+    Forbidden,
+    NotFound,
+    Invalid,
+    TooLarge,
+    PushLimit,
+    DeploymentLimit,
+    EgressLimit,
+    WatchLimit,
+    RateLimited,
+    Unavailable,
+    /// A stored object that is not readable.
+    Error,
+}
+
+impl Refused {
+    fn label(self) -> &'static str {
+        match self {
+            Refused::Unauthenticated => "unauthenticated",
+            Refused::Forbidden => "forbidden",
+            Refused::NotFound => "not_found",
+            Refused::Invalid => "invalid",
+            Refused::TooLarge => "too_large",
+            Refused::PushLimit => "push_limit",
+            Refused::DeploymentLimit => "deployment_limit",
+            Refused::EgressLimit => "egress_limit",
+            Refused::WatchLimit => "watch_limit",
+            Refused::RateLimited => "rate_limited",
+            Refused::Unavailable => "unavailable",
+            Refused::Error => "error",
+        }
+    }
+}
+
 /// Why a request was refused: the status and the `result` label of the log line and metric.
 #[derive(Clone, Copy)]
 struct Refusal {
     status: StatusCode,
-    result: &'static str,
-    /// Answered with `Retry-After: 1`.
-    retry: bool,
+    result: Refused,
+    /// The value of `Retry-After`, in seconds.
+    retry: Option<&'static str>,
     /// For `invalid`, why: a fixed string, never part of the request.
     reason: Option<&'static str>,
 }
 
 impl Refusal {
     fn into_response(self) -> Response {
-        if self.retry {
-            (self.status, [(RETRY_AFTER, "1")]).into_response()
-        } else {
-            self.status.into_response()
+        match self.retry {
+            Some(seconds) => (self.status, [(RETRY_AFTER, seconds)]).into_response(),
+            None => self.status.into_response(),
         }
     }
 }
 
-const fn refusal(status: StatusCode, result: &'static str) -> Refusal {
+const fn refusal(status: StatusCode, result: Refused) -> Refusal {
     Refusal {
         status,
         result,
-        retry: false,
+        retry: None,
         reason: None,
     }
 }
 
-const UNAUTHENTICATED: Refusal = refusal(StatusCode::UNAUTHORIZED, "unauthenticated");
-const FORBIDDEN: Refusal = refusal(StatusCode::FORBIDDEN, "forbidden");
-const NOT_FOUND: Refusal = refusal(StatusCode::NOT_FOUND, "not_found");
-const TOO_LARGE: Refusal = refusal(StatusCode::PAYLOAD_TOO_LARGE, "too_large");
-const PUSH_LIMIT: Refusal = refusal(StatusCode::INSUFFICIENT_STORAGE, "push_limit");
-const DEPLOYMENT_LIMIT: Refusal = refusal(StatusCode::INSUFFICIENT_STORAGE, "deployment_limit");
+const UNAUTHENTICATED: Refusal = refusal(StatusCode::UNAUTHORIZED, Refused::Unauthenticated);
+const FORBIDDEN: Refusal = refusal(StatusCode::FORBIDDEN, Refused::Forbidden);
+const NOT_FOUND: Refusal = refusal(StatusCode::NOT_FOUND, Refused::NotFound);
+const TOO_LARGE: Refusal = refusal(StatusCode::PAYLOAD_TOO_LARGE, Refused::TooLarge);
+const PUSH_LIMIT: Refusal = refusal(StatusCode::INSUFFICIENT_STORAGE, Refused::PushLimit);
+const DEPLOYMENT_LIMIT: Refusal =
+    refusal(StatusCode::INSUFFICIENT_STORAGE, Refused::DeploymentLimit);
 const RATE_LIMITED: Refusal = Refusal {
-    retry: true,
-    ..refusal(StatusCode::TOO_MANY_REQUESTS, "rate_limited")
+    retry: Some("1"),
+    ..refusal(StatusCode::TOO_MANY_REQUESTS, Refused::RateLimited)
 };
 const UNAVAILABLE: Refusal = Refusal {
-    retry: true,
-    ..refusal(StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    retry: Some("1"),
+    ..refusal(StatusCode::SERVICE_UNAVAILABLE, Refused::Unavailable)
 };
 
 const fn invalid(reason: &'static str) -> Refusal {
     Refusal {
         reason: Some(reason),
-        ..refusal(StatusCode::BAD_REQUEST, "invalid")
+        ..refusal(StatusCode::BAD_REQUEST, Refused::Invalid)
     }
 }
 
@@ -546,6 +604,8 @@ struct Caller {
     pod: String,
     deployment: String,
     gateway: Option<String>,
+    /// The application in the certificate.
+    application: Option<String>,
     /// A push: its session, sequence and declared size.
     session: Option<String>,
     sequence: Option<u64>,
@@ -554,6 +614,18 @@ struct Caller {
     bytes: Option<usize>,
     /// Why the controller could not answer (never the token or the key).
     error: Option<String>,
+}
+
+/// The refusal when the blocking task `task` stopped before its answer. The line never has the text
+/// of the panic, which can hold a part of the request or of a key.
+fn stopped(caller: &mut Caller, task: &str, error: &JoinError) -> Refusal {
+    let end = if error.is_panic() {
+        "panicked"
+    } else {
+        "cancelled"
+    };
+    caller.error = Some(format!("{task} task {end}"));
+    UNAVAILABLE
 }
 
 /// Why the signing task gave no certificate.
@@ -587,6 +659,7 @@ struct Identity {
     namespace: String,
     service_account: Option<String>,
     pod: Option<String>,
+    pod_uid: Option<String>,
 }
 
 impl SidecarApi {
@@ -608,8 +681,10 @@ impl SidecarApi {
                     listener = self.listener.name(),
                     namespace = caller.namespace,
                     pod = caller.pod,
-                    deployment = (endpoint != gateway::ENDPOINT).then_some(caller.deployment.as_str()),
+                    deployment = (!matches!(endpoint, gateway::ENDPOINT | certificate::ENDPOINT))
+                        .then_some(caller.deployment.as_str()),
                     gateway = caller.gateway,
+                    application = caller.application,
                     session = caller.session,
                     sequence = caller.sequence,
                     version = caller.version,
@@ -699,6 +774,7 @@ impl SidecarApi {
             namespace: namespace.to_string(),
             service_account: Some(service_account.to_string()),
             pod: review.pod,
+            pod_uid: review.pod_uid,
         })
     }
 
@@ -767,7 +843,7 @@ impl SidecarApi {
         let outcome = self
             .authorize_and_sign(headers, peer, body, &mut caller)
             .await;
-        let result = outcome.as_ref().map_or_else(|r| r.result, |_| "ok");
+        let result = outcome.as_ref().map_or_else(|r| r.result.label(), |_| "ok");
         let reason = outcome.as_ref().err().and_then(|r| r.reason);
         self.record(ENDPOINT, &caller, result, reason);
         match outcome {
@@ -790,7 +866,7 @@ impl SidecarApi {
         let identity = self.authenticate(headers, peer, caller).await?;
         let pod_or_instance = self.authorize_caller(headers, &identity, caller)?;
 
-        let bytes = read_body(body).await?;
+        let bytes = read_body(body, MAX_BODY).await?;
         // Parse errors quote the offending value: they are never logged or returned.
         let request: IntermediateRequest =
             serde_json::from_slice(&bytes).map_err(|_| invalid("malformed"))?;
@@ -830,10 +906,7 @@ impl SidecarApi {
                 caller.error = Some(e);
                 Err(UNAVAILABLE)
             }
-            Err(e) => {
-                caller.error = Some(format!("signing task: {e}"));
-                Err(UNAVAILABLE)
-            }
+            Err(error) => Err(stopped(caller, "signing", &error)),
         }
     }
 
@@ -852,7 +925,7 @@ impl SidecarApi {
         let result = match &outcome {
             Ok(Outcome::Applied) => "ok",
             Ok(Outcome::Duplicate) => "duplicate",
-            Err(refusal) => refusal.result,
+            Err(refusal) => refusal.result.label(),
         };
         let reason = outcome.as_ref().err().and_then(|r| r.reason);
         self.record(REPORT_ENDPOINT, &caller, result, reason);
@@ -897,18 +970,7 @@ impl SidecarApi {
         let (seq, version, is_final, report) =
             tokio::task::spawn_blocking(move || prepare(&bytes, max_push, max_authorities, &extra))
                 .await
-                .map_err(|e| {
-                    // Never the panic payload: it could hold push content from before re-redaction.
-                    caller.error = Some(
-                        if e.is_panic() {
-                            "push task panicked"
-                        } else {
-                            "push task cancelled"
-                        }
-                        .into(),
-                    );
-                    UNAVAILABLE
-                })?;
+                .map_err(|error| stopped(caller, "push", &error))?;
         caller.version = version;
         if let Some(seq) = &seq {
             caller.session = Some(seq.session.clone());
@@ -1013,13 +1075,13 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
 }
 
-/// Reads the body, refusing more than [`MAX_BODY`] bytes.
-async fn read_body(body: Body) -> Result<Vec<u8>, Refusal> {
+/// Reads the body, refusing more than `max` bytes.
+async fn read_body(body: Body, max: usize) -> Result<Vec<u8>, Refusal> {
     let mut stream = body.into_data_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|_| invalid("body"))?;
-        if bytes.len() + chunk.len() > MAX_BODY {
+        if bytes.len() + chunk.len() > max {
             return Err(TOO_LARGE);
         }
         bytes.extend_from_slice(&chunk);
@@ -1102,13 +1164,17 @@ mod tests {
                     user
                 };
                 let (code, status) = match token.as_str() {
-                    // `ns|<namespace>|<pod>|<anything>`: a pod of any namespace.
+                    // `ns|<namespace>|<pod>|<anything>`: a pod of any namespace. With
+                    // `|<uid>` after it, the token also has the claim of the UID.
                     t if t.starts_with("ns|") => {
                         let parts: Vec<&str> = t.split('|').collect();
-                        let user = json!({
+                        let mut user = json!({
                             "username": format!("system:serviceaccount:{}:default", parts[1]),
                             "extra": {POD_NAME_CLAIM: [parts[2]]},
                         });
+                        if let Some(uid) = parts.get(4) {
+                            user["extra"][POD_UID_CLAIM] = json!([uid]);
+                        }
                         (
                             200,
                             json!({"authenticated": true, "user": user,
@@ -1186,11 +1252,25 @@ mod tests {
     }
 
     fn setup_limited(seed: Arc<SeedSlot>, limiter: ReviewLimiter) -> Setup {
+        let (api, metrics, reviews) = api(seed.clone(), limiter);
+        Setup {
+            router: router(Arc::new(api)),
+            metrics: Arc::new(metrics),
+            reviews,
+            seed,
+        }
+    }
+
+    /// The API of the pod listener, with no load route and no mesh.
+    pub(super) fn api(
+        seed: Arc<SeedSlot>,
+        limiter: ReviewLimiter,
+    ) -> (SidecarApi, Metrics, Reviews) {
         let (client, reviews) = api_server();
         let mut metrics = Metrics::new("controller", "test");
         let api_metrics = ApiMetrics::register(metrics.registry_mut());
-        let api = Arc::new(SidecarApi {
-            seed: seed.clone(),
+        let api = SidecarApi {
+            seed,
             listener: Listener::Pod(Arc::new(KubeReviewer::new(Arc::new(OnceCell::new_with(
                 Some(client),
             ))))),
@@ -1224,13 +1304,9 @@ mod tests {
             load: None,
             mesh: None,
             gateway_enabled: false,
-        });
-        Setup {
-            router: router(api),
-            metrics: Arc::new(metrics),
-            reviews,
-            seed,
-        }
+            certificates: None,
+        };
+        (api, metrics, reviews)
     }
 
     fn body(deployment: &str, key: &KeyPair) -> Vec<u8> {
@@ -1478,6 +1554,23 @@ mod tests {
         assert_eq!(lines[0]["target"], "sidecar_api");
         assert_eq!(lines[0]["result"], "unavailable");
         assert!(lines[0]["error"].as_str().is_some_and(|e| !e.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn tls_10_a_task_that_stops_does_not_log_the_text_of_its_panic() {
+        let panicked: tokio::task::JoinHandle<()> =
+            tokio::task::spawn_blocking(|| panic!("{CANARY}"));
+        let cancelled = tokio::spawn(std::future::pending::<()>());
+        cancelled.abort();
+        for (error, end) in [
+            (panicked.await.unwrap_err(), "panicked"),
+            (cancelled.await.unwrap_err(), "cancelled"),
+        ] {
+            let mut caller = Caller::default();
+            let refusal = stopped(&mut caller, "signing", &error);
+            assert_eq!(caller.error, Some(format!("signing task {end}")));
+            assert_eq!((refusal.status.as_u16(), refusal.retry), (503, Some("1")));
+        }
     }
 
     #[tokio::test]

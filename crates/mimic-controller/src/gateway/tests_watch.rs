@@ -21,7 +21,7 @@ use super::reconcile::Reconciler;
 use super::watch::start;
 use crate::mesh::MeshConfig;
 use crate::mesh::tests::hub;
-use crate::mesh::tests_watch::{Body, json as reply, not_found, scripted, watch_until_gone};
+use crate::mesh::tests_watch::{Body, event, json as reply, not_found, scripted, watch_until_gone};
 
 const GATEWAYS: &str = "/apis/gateway.networking.k8s.io/v1/gateways";
 const CLASSES: &str = "/apis/gateway.networking.k8s.io/v1/gatewayclasses";
@@ -38,45 +38,47 @@ fn list(api_version: &str, kind: &str, items: Vec<Value>) -> Value {
 /// ends the open watch, as a deleted CRD does. The URIs asked are recorded.
 fn client(present: &watch::Sender<bool>, seen: &Arc<Mutex<Vec<String>>>) -> kube::Client {
     let present = present.clone();
-    scripted(seen, move |uri| {
-        let path = uri.path();
-        let watching = uri.query().unwrap_or("").contains("watch=true");
-        match path {
-            GATEWAYS if !*present.borrow() => not_found(),
-            GATEWAYS if watching => watch_until_gone(&present, false),
-            CLASSES | DEPLOYMENTS | SERVICES if watching => watch_until_gone(&present, true),
-            GATEWAYS => reply(
-                200,
-                &list(
-                    "gateway.networking.k8s.io/v1",
-                    "Gateway",
-                    vec![
-                        json!({"apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
+    scripted(seen, move |uri| answers(&present, uri))
+}
+
+fn answers(present: &watch::Sender<bool>, uri: &http::Uri) -> http::Response<Body> {
+    let path = uri.path();
+    let watching = uri.query().unwrap_or("").contains("watch=true");
+    match path {
+        GATEWAYS if !*present.borrow() => not_found(),
+        GATEWAYS if watching => watch_until_gone(present, false),
+        CLASSES | DEPLOYMENTS | SERVICES if watching => watch_until_gone(present, true),
+        GATEWAYS => reply(
+            200,
+            &list(
+                "gateway.networking.k8s.io/v1",
+                "Gateway",
+                vec![
+                    json!({"apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
                            "metadata": {"namespace": "other", "name": "web", "uid": "u",
                                         "generation": 1, "resourceVersion": "5"},
                            "spec": {"gatewayClassName": "mimic",
                                     "listeners": [{"name": "http", "port": 80,
                                                    "protocol": "HTTP"}]}}),
-                    ],
-                ),
+                ],
             ),
-            CLASSES => reply(
-                200,
-                &list(
-                    "gateway.networking.k8s.io/v1",
-                    "GatewayClass",
-                    vec![
-                        json!({"apiVersion": "gateway.networking.k8s.io/v1", "kind": "GatewayClass",
+        ),
+        CLASSES => reply(
+            200,
+            &list(
+                "gateway.networking.k8s.io/v1",
+                "GatewayClass",
+                vec![
+                    json!({"apiVersion": "gateway.networking.k8s.io/v1", "kind": "GatewayClass",
                            "metadata": {"name": "mimic", "generation": 1, "resourceVersion": "5"},
                            "spec": {"controllerName": "mimic.platform.io/gateway-controller"}}),
-                    ],
-                ),
+                ],
             ),
-            DEPLOYMENTS => reply(200, &list("apps/v1", "Deployment", vec![])),
-            SERVICES => reply(200, &list("v1", "Service", vec![])),
-            _ => not_found(),
-        }
-    })
+        ),
+        DEPLOYMENTS => reply(200, &list("apps/v1", "Deployment", vec![])),
+        SERVICES => reply(200, &list("v1", "Service", vec![])),
+        _ => not_found(),
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -154,10 +156,10 @@ async fn gw_15_nothing_is_written_while_gateways_answers_404() {
     assert_eq!(cluster.whats().len(), 1);
 }
 
-/// A watch answer that sends `event` once `fire` is true, then stays open.
-fn watch_then(fire: &watch::Sender<bool>, event: Value) -> http::Response<Body> {
+/// A watch answer that sends `line` once `fire` is true, then stays open.
+fn watch_then(fire: &watch::Sender<bool>, line: String) -> http::Response<Body> {
     let mut fire = fire.subscribe();
-    let line = Bytes::from(format!("{event}\n"));
+    let line = Bytes::from(line);
     let stream = futures::stream::once(async move {
         let _ = fire.wait_for(|f| *f).await;
         Ok::<_, Infallible>(Frame::data(line))
@@ -185,9 +187,7 @@ async fn gw_15_a_new_mimic_class_lists_the_gateways_again() {
         scripted(&seen, move |uri| {
             let watching = uri.query().unwrap_or("").contains("watch=true");
             match uri.path() {
-                CLASSES if watching => {
-                    watch_then(&fire, json!({"type": "ADDED", "object": mimic_class()}))
-                }
+                CLASSES if watching => watch_then(&fire, event("ADDED", &mimic_class())),
                 GATEWAYS | DEPLOYMENTS | SERVICES if watching => watch_until_gone(&present, true),
                 CLASSES => reply(
                     200,
@@ -247,4 +247,40 @@ async fn gw_15_a_new_mimic_class_lists_the_gateways_again() {
         whats.iter().any(|w| w == "apply Deployment shop/web-mimic"),
         "{whats:?}"
     );
+}
+
+/// A `GatewayClass` has no namespace, and its end reaches the reconciler as that of a Gateway.
+#[tokio::test(start_paused = true)]
+async fn gw_15_a_class_that_ends_is_not_served_any_more() {
+    let mut other = mimic_class();
+    other["spec"]["controllerName"] = json!("example.com/other");
+    for (kind, class) in [("DELETED", mimic_class()), ("MODIFIED", other)] {
+        let present = watch::channel(true).0;
+        let fire = watch::channel(false).0;
+        let end = fire.clone();
+        let line = event(kind, &class);
+        // The answers of `client`, but the watch of the classes sends one event.
+        let cluster = scripted(&Arc::default(), {
+            let present = present.clone();
+            move |uri| match uri.path() {
+                CLASSES if uri.query().unwrap_or("").contains("watch=true") => {
+                    watch_then(&end, line.clone())
+                }
+                _ => answers(&present, uri),
+            }
+        });
+        let hub = hub(MeshConfig::default());
+        let replica = Arc::new(Replica {
+            api: Arc::default(),
+        });
+        let metrics = GatewayMetrics::register(&mut Registry::default());
+        let cert = Arc::new(crate::tls::CertSlot::new());
+        let reconciler = Reconciler::new(settings(&["shop"]), replica, hub.clone(), cert, metrics);
+        start(cluster, hub, Some(reconciler.clone()));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(reconciler.serves("shop", "mimic"), "{kind}");
+        fire.send_replace(true);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!reconciler.serves("shop", "mimic"), "{kind}");
+    }
 }

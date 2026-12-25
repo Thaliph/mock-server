@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use mimic_core::mesh::certificate::requested_key;
 use mimic_core::mesh::identity::Identity;
 use mimic_mesh_tls::{Credentials, MeshKey, Trust, leaf_identity};
 use rcgen::KeyPair;
@@ -26,7 +27,7 @@ fn text(name: &str) -> String {
     String::from_utf8(seed(name)).unwrap()
 }
 
-/// Makes the four seeds again, with new keys that nobody keeps. Necessary when the form of a leaf
+/// Makes the five seeds again, with new keys that nobody keeps. Necessary when the form of a leaf
 /// or of an identity changes:
 /// `cargo test -p mimic-mesh-tls --test mtls write_the_seeds -- --ignored`.
 #[test]
@@ -39,6 +40,36 @@ fn mtl_21_write_the_seeds() {
     fs::write(path("leaf"), cert.der()).unwrap();
     fs::write(path("leaf_pem"), cert.pem()).unwrap();
     fs::write(path("root_pem"), &authority.pem).unwrap();
+    // The lines between the two marks of the PEM are the base64 of the DER.
+    let pem = key.public_key_pem();
+    let key: String = pem.lines().filter(|line| !line.starts_with('-')).collect();
+    fs::write(path("request"), format!(r#"{{"public_key":"{key}"}}"#)).unwrap();
+}
+
+#[test]
+fn mtl_21_no_changed_byte_of_a_request_gives_another_type_of_key() {
+    let request = seed("request");
+    let key = requested_key(&request).unwrap();
+    assert_eq!(key.len(), 91);
+    let (mut refused, mut points) = (0, 0);
+    for at in 0..request.len() {
+        for value in [0, b'"', b'\\', b'=', b'A', 0x80, 0xff, request[at] ^ 1] {
+            let mut changed = request.clone();
+            changed[at] = value;
+            match requested_key(&changed) {
+                Err(_) => refused += 1,
+                // The 64 bytes of the point.
+                Ok(other) => {
+                    assert_eq!((other.len(), &other[..27]), (91, &key[..27]), "byte {at}");
+                    points += usize::from(other != key);
+                }
+            }
+        }
+    }
+    assert!(refused > 0 && points > 0);
+    for end in 0..request.len() {
+        assert!(requested_key(&request[..end]).is_err(), "{end} bytes");
+    }
 }
 
 #[test]

@@ -7,7 +7,8 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference}
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::application::{APPLICATION_LABEL, InvalidName, application_of};
+use super::application::{APPLICATION_LABEL, InvalidName, application_of, gateway_application};
+use crate::gateway::objects;
 
 const ROWS: &str = include_str!("../../tests/fixtures/mesh-application.json");
 
@@ -105,4 +106,24 @@ fn mtl_56_a_label_longer_than_a_label_value_is_not_valid() {
         ..Pod::default()
     };
     assert_eq!(application_of(&pod), Err(InvalidName));
+}
+
+#[test]
+fn mtl_57_the_application_of_a_gateway_pod_is_the_deployment_of_its_gateway() {
+    let long = "g".repeat(63);
+    let of = |gateway: &str, owner: &str, hash: &str| {
+        gateway_application(gateway, owner, hash).map(str::to_string)
+    };
+    for gateway in ["web", "web.example", long.as_str()] {
+        let name = objects::name(gateway);
+        let owner = format!("{name}-7d9f");
+        assert_eq!(of(gateway, &owner, "7d9f"), Some(name.clone()));
+        // The Deployment of another Gateway, and a Deployment with the name of the Gateway.
+        assert_eq!(of("other", &owner, "7d9f"), None);
+        assert_eq!(of(gateway, &format!("{gateway}-7d9f"), "7d9f"), None);
+        for hash in ["", "9f", "-7d9f", "5c4b"] {
+            assert_eq!(of(gateway, &owner, hash), None, "{hash:?}");
+        }
+        assert_eq!(of(gateway, &name, "mimic"), None);
+    }
 }

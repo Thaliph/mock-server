@@ -8,6 +8,7 @@
 mod root;
 
 use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
 use futures::FutureExt;
@@ -17,7 +18,7 @@ use mimic_runtime::config::{ConfigError, Env};
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
 
-pub(crate) use root::Authority;
+pub(crate) use root::{Authority, SignError};
 
 use crate::secrets::Secrets;
 use crate::tls_ca::{RECHECK, RETRY};
@@ -26,6 +27,7 @@ use crate::tls_ca::{RECHECK, RETRY};
 pub(crate) const RECORD: &str = "mimic.platform.io/mesh-roots";
 /// How often a pass reads the two Secrets again after a write that another client won.
 const MAX_CONFLICTS: u32 = 5;
+const EXPIRED: &str = "ca.crt expired";
 
 pub struct AuthorityConfig {
     pub namespace: String,
@@ -45,9 +47,28 @@ impl AuthorityConfig {
     }
 }
 
+#[derive(Clone)]
 pub struct AuthorityMetrics {
     pub(crate) ready: Gauge,
     pub(crate) expiry: Gauge,
+}
+
+/// The authority that signs now, for the certificate route. Empty while the controller does not
+/// sign.
+#[derive(Default)]
+pub struct AuthoritySlot(RwLock<Option<Arc<Authority>>>);
+
+impl AuthoritySlot {
+    pub(crate) fn get(&self) -> Option<Arc<Authority>> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn set(&self, authority: Option<Arc<Authority>>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = authority;
+    }
 }
 
 impl AuthorityMetrics {
@@ -94,14 +115,14 @@ impl Reason {
 pub(crate) enum State {
     /// No pass gave a result.
     Starting,
-    Signs(Box<Authority>),
+    Signs(Arc<Authority>),
     /// The ERROR line of this reason is written.
     Stopped(Reason),
 }
 
 /// The result of a pass: a row of the table of §7.13 "States".
 enum Outcome {
-    Signs(Box<Authority>),
+    Signs(Arc<Authority>),
     Stopped(Reason, &'static str),
 }
 
@@ -128,15 +149,20 @@ fn decide(secret: Option<&Secret>, record: Option<&str>, now: SystemTime) -> Ste
         (Some(Ok(authority)), Some(record)) if !authority.is_in(record) => {
             stopped(Reason::UnknownRoot, "no trusted root is in the record")
         }
-        (Some(Ok(authority)), _) => Step::Take(Outcome::Signs(Box::new(authority))),
+        (Some(Ok(authority)), _) => Step::Take(Outcome::Signs(Arc::new(authority))),
     }
 }
 
 /// Runs for ever: keeps the authority of the Secret in memory. It creates it only at the first
 /// install. Replicas converge through the `resourceVersion` of the two Secrets. A pass that panics
 /// stops the signature, and the next pass starts again.
-pub async fn manage(client: Client, config: AuthorityConfig, metrics: AuthorityMetrics) {
-    let mut keeper = Keeper::new(client, config, metrics);
+pub async fn manage(
+    client: Client,
+    config: AuthorityConfig,
+    slot: Arc<AuthoritySlot>,
+    metrics: AuthorityMetrics,
+) {
+    let mut keeper = Keeper::new(client, config, slot, metrics);
     loop {
         let pass = AssertUnwindSafe(keeper.pass(SystemTime::now())).catch_unwind();
         let wait = pass.await.unwrap_or_else(|_| {
@@ -154,17 +180,24 @@ pub(crate) struct Keeper {
     config: AuthorityConfig,
     pub(crate) metrics: AuthorityMetrics,
     pub(crate) state: State,
+    pub(crate) slot: Arc<AuthoritySlot>,
     /// Whether the last pass failed.
     failing: bool,
 }
 
 impl Keeper {
-    pub fn new(client: Client, config: AuthorityConfig, metrics: AuthorityMetrics) -> Keeper {
+    pub fn new(
+        client: Client,
+        config: AuthorityConfig,
+        slot: Arc<AuthoritySlot>,
+        metrics: AuthorityMetrics,
+    ) -> Keeper {
         Keeper {
             secrets: Secrets::new(client, &config.namespace),
             config,
             metrics,
             state: State::Starting,
+            slot,
             failing: false,
         }
     }
@@ -187,7 +220,7 @@ impl Keeper {
         }
     }
 
-    fn sign_with(&mut self, authority: Box<Authority>) {
+    fn sign_with(&mut self, authority: Arc<Authority>) {
         self.metrics.ready.set(1);
         self.metrics
             .expiry
@@ -195,10 +228,12 @@ impl Keeper {
         if !matches!(&self.state, State::Signs(current) if current.same(&authority)) {
             tracing::info!(root = authority.short_root(), "mesh authority loaded");
         }
+        self.slot.set(Some(authority.clone()));
         self.state = State::Signs(authority);
     }
 
     fn stop(&mut self, reason: Reason, error: &str) {
+        self.slot.set(None);
         self.metrics.ready.set(0);
         self.metrics.expiry.set(0);
         if !matches!(self.state, State::Stopped(last) if last == reason) {
@@ -211,7 +246,7 @@ impl Keeper {
     fn fail(&mut self, error: &str, now: SystemTime) {
         match &self.state {
             State::Signs(current) if current.expired(now) => {
-                self.stop(Reason::Invalid, "ca.crt expired");
+                self.stop(Reason::Invalid, EXPIRED);
             }
             State::Starting => self.stop(Reason::Unread, error),
             _ if !self.failing => tracing::warn!(error, "mesh authority not read"),

@@ -111,6 +111,7 @@ Chart `deploy/helm/mimic` (released as `oci://ghcr.io/thaliph/charts/mimic`). De
 | `mesh.clusterName`, `mesh.watchTimeout`, `mesh.debounce`, `mesh.viewCacheBytes`, `mesh.maxServices`, `mesh.maxEndpoints`, `mesh.maxViewBytes`, `mesh.maxWatches` | `local`, `30s`, `100ms`, `64Mi`, `1024`, `10000`, `4Mi`, `10000` | The variables of the same names below (`MIMIC_CLUSTER_NAME`, `MIMIC_MESH_WATCH_TIMEOUT`, ...). |
 | `mesh.trustedSchedulers` | `[]` | User names of the schedulers that copy the annotations of a pod to its binding, for example `system:serviceaccount:<namespace>:<service account>`. The policy `<release>-mesh-marks` does not check their bindings, and refuses the marks in the bindings of each other user. The name must be equal: no group and no pattern. The chart fails if the value is not a list of names. Read the [limit](Security#the-marks-of-the-pods) first. |
 | `mesh.tls.mode` | `off` | `MIMIC_MESH_TLS`. `off` is the only value: the chart fails with another one. See [Mesh](Mesh#what-is-coming). |
+| `mesh.tls.trustDomain` | `cluster.local` | `MIMIC_MESH_TRUST_DOMAIN`. The trust domain of the identities of the mesh: 1 to 253 characters of `a-z`, `0-9`, `.`, `-` and `_`. The chart fails with another value. See [Mesh](Mesh#configuration). |
 | `gateway.enabled` | `false` | The [gateway](Gateway): renders the GatewayClass `mimic`, its RBAC, its admission policy and the `MIMIC_GATEWAY_*` variables. Needs `mesh.enabled`, `image.digest`, a non-empty `gateway.namespaces` and the Gateway API CRDs at install; else the chart fails with a message that names the missing one. |
 | `gateway.namespaces` | `[]` | Namespaces whose Gateways get objects. Each must exist at install (the chart renders a RoleBinding in it). `MIMIC_GATEWAY_NAMESPACES`, sorted. |
 | `gateway.serviceType` | `ClusterIP` | `ClusterIP`, `NodePort` or `LoadBalancer`. `MIMIC_GATEWAY_SERVICE_TYPE`. |
@@ -199,9 +200,10 @@ sidecar's `MIMIC_DISCOVERY_*` tunables: their defaults apply.
 | `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` | `8` | Pinned mock assets that a deployment keeps at once. A pin over this number gets `507`. 1-64. |
 | `MIMIC_STATUS_INTERVAL` | `30s` | 1s-1h (chart: `controller.status.interval`). |
 | `MIMIC_STATUS_POD_WINDOW` | `5m` | 1s-24h (chart: `controller.status.podWindow`). |
-| `MIMIC_MESH` | `on` | `on` or `off` (chart: `mesh.enabled`). `off`: `GET /v1/workloads/<deployment>/mesh` answers `404` and nothing is watched. |
+| `MIMIC_MESH` | `on` | `on` or `off` (chart: `mesh.enabled`). `off`: `GET /v1/workloads/<deployment>/mesh` and `POST /v1/mesh/certificate` answer `404`, and nothing is watched. |
 | `MIMIC_MESH_CA_SECRET` | required with `MIMIC_MESH=on` (chart) | Secret holding the authority of the mesh. See [Operations](Operations#back-up-the-authorities). |
 | `MIMIC_MESH_TLS` | `off` | Chart: `mesh.tls.mode`. The controller exits `2` with a value other than `off`. See [Mesh](Mesh#what-is-coming). |
+| `MIMIC_MESH_TRUST_DOMAIN` | `cluster.local` | Trust domain of the identities of the mesh (chart: `mesh.tls.trustDomain`). 1 to 253 characters of `a-z`, `0-9`, `.`, `-`, `_`. |
 | `MIMIC_CLUSTER_NAME` | `local` | Name of the cluster in the view. 1-63 characters of `a-z`, `0-9`, `-`. |
 | `MIMIC_MESH_WATCH_TIMEOUT` | `30s` | A held view request ends `304` after this long without a change. 100ms-10m. |
 | `MIMIC_MESH_DEBOUNCE` | `100ms` | Changes are coalesced for this long, doubled up to 1s while they keep arriving. 10ms-1s. |

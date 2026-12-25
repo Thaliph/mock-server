@@ -315,7 +315,7 @@ impl SidecarApi {
                 &mut caller,
             )
             .await;
-        let result = outcome.as_ref().map_or_else(|r| r.result, |_| "ok");
+        let result = outcome.as_ref().map_or_else(|r| r.result.label(), |_| "ok");
         let reason = outcome.as_ref().err().and_then(|r| r.reason);
         self.record(route.endpoint(), &caller, result, reason);
         match outcome {

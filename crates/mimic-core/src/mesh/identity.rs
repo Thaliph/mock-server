@@ -21,6 +21,12 @@ impl TrustDomain {
     }
 }
 
+impl Default for TrustDomain {
+    fn default() -> TrustDomain {
+        TrustDomain("cluster.local".to_string())
+    }
+}
+
 impl fmt::Display for TrustDomain {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)

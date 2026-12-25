@@ -38,6 +38,11 @@ pub(crate) fn json(status: u16, body: &serde_json::Value) -> http::Response<Body
         .unwrap()
 }
 
+/// One line of a watch. The API server writes `type` before `object`.
+pub(crate) fn event(kind: &str, object: &serde_json::Value) -> String {
+    format!("{{\"type\":\"{kind}\",\"object\":{object}}}\n")
+}
+
 /// A watch answer with no event: it ends when `present` turns false, as a deleted CRD ends it,
 /// or never when `hold`.
 pub(crate) fn watch_until_gone(present: &watch::Sender<bool>, hold: bool) -> http::Response<Body> {

@@ -18,8 +18,8 @@ pub(super) const ENDPOINT: &str = "/v1/workloads/{deployment}/mesh";
 
 /// The held-request budget is spent.
 const WATCHES_FULL: Refusal = Refusal {
-    retry: true,
-    ..refusal(StatusCode::SERVICE_UNAVAILABLE, "watch_limit")
+    retry: Some("1"),
+    ..refusal(StatusCode::SERVICE_UNAVAILABLE, Refused::WatchLimit)
 };
 
 pub(super) enum Answered {
@@ -183,7 +183,7 @@ pub(super) fn finish_response(
     let result = match &outcome {
         Ok(Answered::View(..)) => "ok",
         Ok(Answered::NotModified(_)) => "not_modified",
-        Err(refusal) => refusal.result,
+        Err(refusal) => refusal.result.label(),
     };
     let reason = outcome.as_ref().err().and_then(|r| r.reason);
     api.record(endpoint, caller, result, reason);

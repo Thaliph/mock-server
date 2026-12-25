@@ -5,6 +5,7 @@
 
 pub mod admission;
 pub mod application;
+pub mod certificate;
 pub mod fault;
 pub mod head;
 pub mod identity;
@@ -35,6 +36,8 @@ mod tests_application;
 mod tests_apply;
 #[cfg(test)]
 mod tests_budget;
+#[cfg(test)]
+mod tests_certificate;
 #[cfg(test)]
 mod tests_consent;
 #[cfg(test)]

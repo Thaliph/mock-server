@@ -80,9 +80,12 @@ impl Process {
 
     /// Waits for the "admin listening" line and returns the bound address.
     pub fn admin_addr(&mut self) -> SocketAddr {
-        let line = self.wait_log(Duration::from_secs(10), |v| {
-            v["message"] == "admin listening"
-        });
+        self.addr_of("admin listening")
+    }
+
+    /// Waits for the line `message` of a listener and returns the bound address.
+    pub fn addr_of(&mut self, message: &str) -> SocketAddr {
+        let line = self.wait_log(Duration::from_secs(10), |v| v["message"] == message);
         line["addr"].as_str().expect("addr field").parse().unwrap()
     }
 

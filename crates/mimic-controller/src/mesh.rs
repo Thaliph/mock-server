@@ -18,6 +18,7 @@ pub use config::MeshConfig;
 pub(crate) use config::cluster_name;
 pub use hub::{Answer, Entry, Event, Hub, Published};
 pub use metrics::MeshMetrics;
+pub(crate) use pods::Pod;
 pub use watch::spawn;
 
 #[cfg(test)]
@@ -25,7 +26,7 @@ pub(crate) mod tests;
 #[cfg(test)]
 mod tests_authority;
 #[cfg(test)]
-mod tests_authority_form;
+pub(crate) mod tests_authority_form;
 #[cfg(test)]
 mod tests_config;
 #[cfg(test)]

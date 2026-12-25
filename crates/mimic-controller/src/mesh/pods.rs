@@ -6,8 +6,10 @@
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 use mimic_core::asset::subdomain;
 use mimic_core::gateway::GATEWAY_LABEL;
-use mimic_core::inject::{APPLICATION_MARK, PLAIN_PROBES_ANNOTATION, RECEIVER_MARK};
-use mimic_core::mesh::application::{DEPLOYMENT_HASH_LABEL, ROLLOUT_HASH_LABEL, controller_of};
+use mimic_core::inject::{APPLICATION_MARK, PLAIN_PROBES_ANNOTATION, RECEIVER_MARK, excluded};
+use mimic_core::mesh::application::{
+    DEPLOYMENT_HASH_LABEL, ROLLOUT_HASH_LABEL, controller_of, gateway_application,
+};
 
 use super::convert::{Key, key};
 
@@ -16,8 +18,10 @@ pub(super) const RUNNING: &str = "status.phase!=Succeeded,status.phase!=Failed";
 
 /// The pods of one page of the list. Kubernetes permits 256 KiB of annotations for each pod, and
 /// `kube` holds a whole page several times at once: its bytes, its text and its objects. Thus the
-/// page has a bound of 13 MiB here, and not the 128 MiB of the default page of 500 pods: the memory
-/// limit of the controller is 768 MiB.
+/// annotations of a page have a bound of 13 MiB here, and not the 128 MiB of the default page of
+/// 500 pods: the memory limit of the controller is 768 MiB. This bound is for the annotations only.
+/// The labels, the owner references and the `managedFields` of the pods add to it, and only the
+/// limit of etcd for one object bounds them.
 pub(super) const PAGE: u32 = 50;
 
 /// The part of `mimic.platform.io/plain-probes` that is kept, in bytes.
@@ -29,9 +33,10 @@ pub struct Pod {
     pub uid: String,
     /// The creation time, in Unix seconds.
     pub created: i64,
-    /// The application mark, if it is a DNS-1123 subdomain. Any other mark counts as no mark.
+    /// The application mark, if it is a DNS-1123 subdomain and if the webhook does not exclude the
+    /// namespace. Any other mark counts as no mark.
     pub application: Option<String>,
-    /// The value of the receiver mark.
+    /// The value of the receiver mark, under the same condition on the namespace.
     pub receiver: Option<String>,
     pub plain_probes: Option<String>,
     pub owner: Option<Owner>,
@@ -41,6 +46,29 @@ pub struct Pod {
     pub rollout_hash: Option<String>,
     /// The label `mimic.platform.io/gateway`.
     pub gateway: Option<String>,
+}
+
+impl Pod {
+    /// The pod of a test, from its metadata.
+    #[cfg(test)]
+    pub fn of(meta: serde_json::Value) -> Pod {
+        let meta = serde_json::from_value(meta).expect("metadata");
+        convert(&meta, "mimic-system").expect("a pod").1
+    }
+
+    /// The application of a pod of the Gateways (spec §7.13 "The gateway"), which has no application
+    /// mark. `None` for each other pod without a mark.
+    pub fn gateway_application(&self) -> Option<&str> {
+        let owner = self
+            .owner
+            .as_ref()
+            .filter(|owner| owner.kind == OwnerKind::ReplicaSet)?;
+        gateway_application(
+            self.gateway.as_deref()?,
+            &owner.name,
+            self.template_hash.as_deref()?,
+        )
+    }
 }
 
 /// The controlling owner of a pod, of the group `apps`. No rule reads another owner.
@@ -56,9 +84,12 @@ pub enum OwnerKind {
     StatefulSet,
 }
 
-/// The fields of `meta` that the cache holds. `None` for an object without a name or a UID.
-pub(super) fn convert(meta: &ObjectMeta) -> Option<(Key, Pod)> {
+/// The fields of `meta` that the cache holds. `None` for an object without a name or a UID. The
+/// policy of the marks does not apply in the namespaces that the webhook excludes, so a mark there
+/// counts as absent.
+pub(super) fn convert(meta: &ObjectMeta, controller_namespace: &str) -> Option<(Key, Pod)> {
     let key = key(meta)?;
+    let checked = !excluded(&key.0, controller_namespace);
     let label = |name: &str| meta.labels.as_ref()?.get(name).cloned();
     let annotation = |name: &str| meta.annotations.as_ref()?.get(name);
     let pod = Pod {
@@ -68,9 +99,9 @@ pub(super) fn convert(meta: &ObjectMeta) -> Option<(Key, Pod)> {
             .as_ref()
             .map_or(0, |t| t.0.as_second()),
         application: annotation(APPLICATION_MARK)
-            .filter(|name| subdomain(name))
+            .filter(|name| checked && subdomain(name))
             .cloned(),
-        receiver: label(RECEIVER_MARK),
+        receiver: label(RECEIVER_MARK).filter(|_| checked),
         plain_probes: annotation(PLAIN_PROBES_ANNOTATION)
             .map(|list| list[..list.floor_char_boundary(PLAIN_PROBES_MAX)].to_string()),
         owner: controller_of(meta).and_then(owner),

@@ -273,6 +273,7 @@ async fn mtl_06_no_line_holds_an_answer_with_one_of_the_three_secrets() {
                         secret: name.into(),
                         record: SEED.into(),
                     },
+                    Arc::default(),
                     AuthorityMetrics::register(&mut registry),
                 )),
             };

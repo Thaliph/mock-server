@@ -37,8 +37,8 @@ const MAX_BUILDS: usize = 2;
 const MISSING_ASSET: &str = "missing-asset";
 const UNREADABLE_ASSET: &str = "unreadable-asset";
 const UNREADABLE_OUTBOUND: &str = "unreadable-outbound";
-const UNREADABLE: Refusal = refusal(StatusCode::INTERNAL_SERVER_ERROR, "error");
-const EGRESS_LIMIT: Refusal = refusal(StatusCode::INSUFFICIENT_STORAGE, "egress_limit");
+const UNREADABLE: Refusal = refusal(StatusCode::INTERNAL_SERVER_ERROR, Refused::Error);
+const EGRESS_LIMIT: Refusal = refusal(StatusCode::INSUFFICIENT_STORAGE, Refused::EgressLimit);
 
 /// The warnings and errors already written: one per namespace, deployment and reason for the
 /// life of the process. The errors of a pinned asset and of an unreadable `:outbound` end their
@@ -836,7 +836,7 @@ impl SidecarApi {
         let result = match &outcome {
             Ok(Answered::Set(_) | Answered::Missing { .. }) => "ok",
             Ok(Answered::NotModified(_)) => "not_modified",
-            Err(refusal) => refusal.result,
+            Err(refusal) => refusal.result.label(),
         };
         let reason = outcome.as_ref().err().and_then(|r| r.reason);
         self.record(ENDPOINT, &caller, result, reason);

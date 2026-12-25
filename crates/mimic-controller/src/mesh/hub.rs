@@ -377,13 +377,6 @@ impl Hub {
     }
 
     /// The pod of the cache with these three values. `None` also before the first complete list.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the certificate route is the first caller (MTL-57)"
-        )
-    )]
     pub fn pod(&self, namespace: &str, name: &str, uid: &str) -> Option<Pod> {
         let tables = lock(&self.tables);
         let pod = tables

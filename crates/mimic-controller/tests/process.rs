@@ -712,6 +712,25 @@ const CONFIG_PATH: &str =
     "/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations/mimic-injector";
 
 impl FakeKube {
+    /// The list of pods gives the injected pod of the token `pod-pay-cred`.
+    fn add_the_pod(&self) {
+        self.add_pods(&[serde_json::json!({
+            "namespace": "shop", "name": "pay-7d9f8b6c4d-x2k9p", "uid": "uid-1",
+            "annotations": {"mimic.platform.io/mesh-application": "pay"},
+        })]);
+    }
+
+    fn add_pods(&self, pods: &[serde_json::Value]) {
+        let item = |meta| {
+            serde_json::json!({"apiVersion": "meta.k8s.io/v1", "kind": "PartialObjectMetadata",
+                               "metadata": meta})
+        };
+        let list = serde_json::json!({"apiVersion": "meta.k8s.io/v1",
+            "kind": "PartialObjectMetadataList", "metadata": {"resourceVersion": "1"},
+            "items": pods.iter().map(item).collect::<Vec<_>>()});
+        self.state.lock().unwrap().lists.insert(PODS_PATH, list);
+    }
+
     fn start(name: &str) -> FakeKube {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -878,17 +897,22 @@ fn kube_connection(stream: TcpStream, state: Arc<Mutex<KubeState>>) {
             ("POST", "/apis/authentication.k8s.io/v1/tokenreviews") => {
                 state.token_reviews += 1;
                 let value = body["spec"]["token"].as_str().unwrap_or_default();
-                let status = if value == "pod-pay-cred" {
-                    serde_json::json!({
+                let pod = match value {
+                    "pod-pay-cred" => Some(("shop", "pay-7d9f8b6c4d-x2k9p", "uid-1")),
+                    "pod-own-cred" => Some(("mimic-system", "own", "uid-2")),
+                    _ => None,
+                };
+                let status = match pod {
+                    Some((namespace, name, uid)) => serde_json::json!({
                         "authenticated": true,
                         "audiences": ["mimic.platform.io"],
                         "user": {
-                            "username": "system:serviceaccount:shop:default",
-                            "extra": {"authentication.kubernetes.io/pod-name": ["pay-7d9f8b6c4d-x2k9p"]},
+                            "username": format!("system:serviceaccount:{namespace}:default"),
+                            "extra": {"authentication.kubernetes.io/pod-name": [name],
+                                      "authentication.kubernetes.io/pod-uid": [uid]},
                         }
-                    })
-                } else {
-                    serde_json::json!({"authenticated": false, "error": "invalid"})
+                    }),
+                    None => serde_json::json!({"authenticated": false, "error": "invalid"}),
                 };
                 (
                     200,
@@ -973,14 +997,15 @@ fn watch_configuration(writer: &mut TcpStream, state: &Mutex<KubeState>) {
             let state = state.lock().unwrap();
             (state.config_version > sent).then(|| {
                 sent = state.config_version;
-                serde_json::json!({"type": "MODIFIED", "object": config_json(&state)})
+                // The API server writes `type` before `object`.
+                let object = config_json(&state);
+                format!("{{\"type\":\"MODIFIED\",\"object\":{object}}}\n")
             })
         };
-        if let Some(event) = event {
-            let line = format!("{event}\n");
-            if write!(writer, "{:x}\r\n{line}\r\n", line.len()).is_err() {
-                return;
-            }
+        if let Some(line) = event
+            && write!(writer, "{:x}\r\n{line}\r\n", line.len()).is_err()
+        {
+            return;
         }
     }
 }
@@ -1176,6 +1201,7 @@ fn mtl_05_two_controllers_share_the_authority_and_a_restart_keeps_it() {
     let valkey = FakeValkey::start("127.0.0.1:0".parse().unwrap());
     let url = format!("redis://{}", valkey.addr);
     let kube = FakeKube::start("mtl05");
+    kube.add_the_pod();
     let vars = env(&[
         ("MIMIC_VALKEY_URL", &url),
         ("KUBECONFIG", &kube.kubeconfig),
@@ -1189,6 +1215,7 @@ fn mtl_05_two_controllers_share_the_authority_and_a_restart_keeps_it() {
     };
     let mut first = Process::spawn(BIN, &vars);
     let mut second = Process::spawn(BIN, &vars);
+    let apis = [&mut first, &mut second].map(|process| process.addr_of("sidecar api listening"));
     let root = loaded(&mut first);
     assert_eq!(loaded(&mut second), root);
     let (ca, record) = (
@@ -1201,6 +1228,16 @@ fn mtl_05_two_controllers_share_the_authority_and_a_restart_keeps_it() {
     );
     let admin = second.admin_addr();
     assert_eq!(gauge(admin, "mimic_mesh_ca_ready"), Some(1));
+    // The certificates of the two replicas have one root.
+    for (process, api) in [&mut first, &mut second].into_iter().zip(apis) {
+        let pods = r#"mimic_mesh_objects{kind="pod"}"#;
+        wait_gauge(process.admin_addr(), pods, 1, Duration::from_secs(10));
+        let key = mimic_mesh_tls::MeshKey::generate().unwrap();
+        let (status, answer) = certificate(&kube, api, &key);
+        assert_eq!(status, 200);
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        assert_eq!(answer["roots"], secret_text(&kube, MESH_CA_PATH, "ca.crt"));
+    }
     let expiry = gauge(admin, "mimic_mesh_ca_expiry_timestamp_seconds").unwrap();
     let ten_years = 10 * 365 * 24 * 3600;
     let now = std::time::SystemTime::now()
@@ -1248,6 +1285,7 @@ fn mtl_06_without_an_authority_the_controller_is_ready_and_injects() {
     let valkey = FakeValkey::start("127.0.0.1:0".parse().unwrap());
     let url = format!("redis://{}", valkey.addr);
     let kube = FakeKube::start("mtl06");
+    kube.add_the_pod();
     // The record of an authority that the Secret lost.
     let record = serde_json::json!({"mimic.platform.io/mesh-roots": "0a".repeat(32)});
     let set = |path: &str, change: &dyn Fn(&mut KubeSecret)| {
@@ -1274,6 +1312,11 @@ fn mtl_06_without_an_authority_the_controller_is_ready_and_injects() {
     });
     wait_status(admin, "/readyz", 200, Duration::from_secs(15));
     assert_eq!(gauge(admin, "mimic_mesh_ca_ready"), Some(0));
+    let pods = r#"mimic_mesh_objects{kind="pod"}"#;
+    wait_gauge(admin, pods, 1, Duration::from_secs(10));
+    let key = mimic_mesh_tls::MeshKey::generate().unwrap();
+    let api = controller.addr_of("sidecar api listening");
+    assert_eq!(certificate(&kube, api, &key).0, 503);
     assert_eq!(
         gauge(admin, "mimic_mesh_ca_expiry_timestamp_seconds"),
         Some(0)
@@ -1301,8 +1344,13 @@ fn mtl_06_with_the_mesh_off_the_controller_does_not_touch_the_authority() {
     ]);
     vars.retain(|(k, _)| *k != "MIMIC_MESH_CA_SECRET");
     let mut controller = Process::spawn(BIN, &vars);
+    let api = controller.addr_of("sidecar api listening");
     let admin = controller.admin_addr();
     wait_status(admin, "/readyz", 200, Duration::from_secs(15));
+    // No certificate route, and no `TokenReview` for it.
+    let (status, _) = certificate(&kube, api, &mimic_mesh_tls::MeshKey::generate().unwrap());
+    assert_eq!(status, 404);
+    assert_eq!(kube.state.lock().unwrap().token_reviews, 0);
     thread::sleep(Duration::from_secs(1));
     assert!(
         !kube
@@ -1317,7 +1365,128 @@ fn mtl_06_with_the_mesh_off_the_controller_does_not_touch_the_authority() {
     let annotations = kube.stored(SEED_PATH).annotations;
     assert!(annotations["mimic.platform.io/mesh-roots"].is_null());
     let (_, metrics) = http_get(admin, "/metrics");
-    assert!(!metrics.contains("mimic_mesh_ca"), "{metrics}");
+    for name in ["mimic_mesh_ca", "mimic_mesh_certificates"] {
+        assert!(!metrics.contains(name), "{metrics}");
+    }
+}
+
+/// The answer of `POST /v1/mesh/certificate` at `api` to the token of the pod
+/// `shop/pay-7d9f8b6c4d-x2k9p` with the UID `uid-1`.
+fn certificate(kube: &FakeKube, api: SocketAddr, key: &mimic_mesh_tls::MeshKey) -> (u16, Vec<u8>) {
+    certificate_for("pod-pay-cred", kube, api, key)
+}
+
+fn certificate_for(
+    cred: &str,
+    kube: &FakeKube,
+    api: SocketAddr,
+    key: &mimic_mesh_tls::MeshKey,
+) -> (u16, Vec<u8>) {
+    use base64::Engine;
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let ca = base64
+        .decode(kube.secret()["ca.crt"].as_str().unwrap())
+        .unwrap();
+    let body = serde_json::json!({"public_key": base64.encode(key.public_key())}).to_string();
+    https_request(
+        &mut tls_client(api, &ca),
+        "POST",
+        "/v1/mesh/certificate",
+        Some(cred),
+        body.as_bytes(),
+    )
+}
+
+#[test]
+fn mtl_57_the_controller_knows_its_namespace_and_those_of_the_gateways() {
+    let valkey = FakeValkey::start("127.0.0.1:0".parse().unwrap());
+    let url = format!("redis://{}", valkey.addr);
+    // The pod of a Gateway, and a pod with a mark in the namespace of the controller.
+    let pods = [
+        serde_json::json!({
+            "namespace": "shop", "name": "pay-7d9f8b6c4d-x2k9p", "uid": "uid-1",
+            "labels": {"mimic.platform.io/gateway": "web", "pod-template-hash": "7d9f"},
+            "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "uid": "r",
+                                 "name": "web-mimic-7d9f", "controller": true}],
+        }),
+        serde_json::json!({
+            "namespace": "mimic-system", "name": "own", "uid": "uid-2",
+            "annotations": {"mimic.platform.io/mesh-application": "pay"},
+        }),
+    ];
+    for (namespaces, status) in [("shop", 200), ("risk", 403)] {
+        let kube = FakeKube::start(&format!("mtl57-{namespaces}"));
+        kube.add_pods(&pods);
+        let mut controller = Process::spawn(
+            BIN,
+            &env(&[
+                ("MIMIC_VALKEY_URL", &url),
+                ("KUBECONFIG", &kube.kubeconfig),
+                ("MIMIC_GATEWAY_NAMESPACES", namespaces),
+            ]),
+        );
+        let api = controller.addr_of("sidecar api listening");
+        let admin = controller.admin_addr();
+        wait_status(admin, "/readyz", 200, Duration::from_secs(15));
+        wait_gauge(admin, "mimic_mesh_ca_ready", 1, Duration::from_secs(10));
+        let count = r#"mimic_mesh_objects{kind="pod"}"#;
+        wait_gauge(admin, count, 2, Duration::from_secs(10));
+        let key = mimic_mesh_tls::MeshKey::generate().unwrap();
+        let (gateway, answer) = certificate(&kube, api, &key);
+        assert_eq!(gateway, status, "{namespaces}");
+        if status == 200 {
+            let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+            let der =
+                mimic_mesh_tls::certificates(answer["certificate"].as_str().unwrap(), 1).unwrap();
+            let identity = mimic_mesh_tls::leaf_identity(&der[0]).unwrap().to_string();
+            assert_eq!(identity, "spiffe://cluster.local/ns/shop/app/web-mimic");
+        }
+        let (own, _) = certificate_for("pod-own-cred", &kube, api, &key);
+        assert_eq!(own, 403, "a pod of the namespace of the controller");
+    }
+}
+
+#[test]
+fn mtl_02_the_controller_signs_for_a_pod_that_it_watches() {
+    let valkey = FakeValkey::start("127.0.0.1:0".parse().unwrap());
+    let url = format!("redis://{}", valkey.addr);
+    let kube = FakeKube::start("mtl02");
+    kube.add_the_pod();
+    let mut controller = Process::spawn(
+        BIN,
+        &env(&[
+            ("MIMIC_VALKEY_URL", &url),
+            ("KUBECONFIG", &kube.kubeconfig),
+            ("MIMIC_MESH_TRUST_DOMAIN", "mesh.example"),
+        ]),
+    );
+    let api = controller.addr_of("sidecar api listening");
+    let admin = controller.admin_addr();
+    wait_status(admin, "/readyz", 200, Duration::from_secs(15));
+    wait_gauge(admin, "mimic_mesh_ca_ready", 1, Duration::from_secs(10));
+    let pods = r#"mimic_mesh_objects{kind="pod"}"#;
+    wait_gauge(admin, pods, 1, Duration::from_secs(10));
+
+    let key = mimic_mesh_tls::MeshKey::generate().unwrap();
+    let (status, answer) = certificate(&kube, api, &key);
+    assert_eq!(status, 200);
+    let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+    let text = |name: &str| answer[name].as_str().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let own = mimic_mesh_tls::Credentials::accept(
+        &key,
+        text("certificate"),
+        text("roots"),
+        now.as_secs(),
+    )
+    .unwrap_or_else(|refusal| panic!("{refusal}"));
+    let identity = own.identity().to_string();
+    assert_eq!(identity, "spiffe://mesh.example/ns/shop/app/pay");
+    assert_eq!(text("roots"), secret_text(&kube, MESH_CA_PATH, "roots.pem"));
+    let answers = r#"mimic_mesh_certificates_total{result="ok"}"#;
+    assert_eq!(gauge(admin, answers), Some(1));
 }
 
 #[test]
@@ -1560,6 +1729,7 @@ fn msh_18_an_invalid_mesh_setting_exits_2_before_listening() {
         ("MIMIC_MESH_VIEW_CACHE_BYTES", "1Mi"),
         ("MIMIC_SIDECAR_API_MAX_WATCHES", "0"),
         ("MIMIC_MESH_MAX_SERVICES", "0"),
+        ("MIMIC_MESH_TRUST_DOMAIN", "Mesh.example"),
     ] {
         let (status, _, stderr) = run(
             BIN,

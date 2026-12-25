@@ -49,6 +49,12 @@ All notable changes to mimic are documented in this file. The format follows
     namespace. RBAC cannot limit this to the metadata, so a stolen token of the controller can read whole pods. With
     `mesh.enabled: false`, there is no rule and no request. If the rule is absent, the controller works as before, and
     writes a WARN `mesh watch error` each 10 s.
+- **Certificates of the mesh.** The fourth part of the encryption between pods. **The traffic between pods stays plain,** and
+  no sidecar asks for a certificate yet. The sidecar API has the new route `POST /v1/mesh/certificate`: a pod gets a certificate of
+  24 h for its own application, and no field of the request can change the name. New metric: `mimic_mesh_certificates_total`.
+  The new chart value `mesh.tls.trustDomain` (`MIMIC_MESH_TRUST_DOMAIN`, default `cluster.local`) is the first part of each
+  identity.
+  - **Upgrade:** nothing to do. With `mesh.enabled: false`, the route answers `404`.
 
 ### Fixed
 
@@ -80,6 +86,9 @@ All notable changes to mimic are documented in this file. The format follows
 - **Watches of the controller.** The controller does not read the field `managedFields` of the objects that it watches. One
   object that it cannot read does not stop the list of the others: the controller leaves it out, and writes the WARN
   `object not readable, skipped` with its kind, its namespace and its name.
+  An object that is left out has no effect: the application of a `MimicWorkload` that is left out is no longer mocked.
+- **Gateway.** The end of a `GatewayClass` reaches the controller at once. Before, the controller continued to serve the
+  Gateways of a deleted class until its next full list.
 - **Logs.** The lines of the Kubernetes client under `ERROR` do not reach the log, with each value of `MIMIC_LOG`. They
   can hold whole objects of the cluster. The controller writes its own line for a watch that fails.
 

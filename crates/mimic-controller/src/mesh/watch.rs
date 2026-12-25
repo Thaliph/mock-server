@@ -25,8 +25,10 @@ use crate::lenient::{self, Lenient};
 /// `ReferenceGrant` CRD.
 pub(crate) const RETRY: Duration = Duration::from_secs(10);
 
-fn key_of<K: kube::Resource>(object: &K) -> Option<Key> {
-    Some((object.namespace()?, object.name_any()))
+/// The key of an object that ends. An object of the cluster, as a `GatewayClass`, has the empty
+/// namespace.
+fn key_of<K: kube::Resource>(object: &K) -> Key {
+    (object.namespace().unwrap_or_default(), object.name_any())
 }
 
 /// Feeds the hub from a watch until it ends or the resource is gone (404). `convert` is `None`
@@ -61,17 +63,9 @@ pub(crate) async fn forward<K, T, S>(
             Ok(Watched::InitDone) => feed(Event::InitDone),
             Ok(Watched::Apply(object)) => match convert(&object) {
                 Some((key, value)) => feed(Event::Apply(key, value)),
-                None => {
-                    if let Some(key) = key_of(&object) {
-                        feed(Event::Delete(key));
-                    }
-                }
+                None => feed(Event::Delete(key_of(&object))),
             },
-            Ok(Watched::Delete(object)) => {
-                if let Some(key) = key_of(&object) {
-                    feed(Event::Delete(key));
-                }
-            }
+            Ok(Watched::Delete(object)) => feed(Event::Delete(key_of(&object))),
             Err(error) => {
                 if gone(&error) {
                     return;
@@ -184,17 +178,17 @@ async fn slices(client: kube::Client, hub: Arc<Hub>) {
 
 async fn deployments(client: kube::Client, hub: Arc<Hub>) {
     // Metadata only: the view needs to know that a Deployment exists, nothing of its spec.
-    let convert = |o: &PartialObjectMeta<Deployment>| key_of(o).map(|key| (key, ()));
+    let convert = |o: &PartialObjectMeta<Deployment>| Some((key_of(o), ()));
     let feed = |e| hub.feed_deployments(e);
     keep(client, (), Config::default(), convert, feed, mesh_error).await;
 }
 
 /// The pods that did not end, metadata only (spec §7.13 "Pod cache").
-pub(super) async fn pods(client: kube::Client, hub: Arc<Hub>) {
+pub(super) async fn pods(client: kube::Client, hub: Arc<Hub>, controller_namespace: String) {
     let config = Config::default()
         .fields(pods::RUNNING)
         .page_size(pods::PAGE);
-    let convert = |o: &PartialObjectMeta<Pod>| pods::convert(&o.metadata);
+    let convert = |o: &PartialObjectMeta<Pod>| pods::convert(&o.metadata, &controller_namespace);
     let feed = |e| hub.feed_pods(e);
     keep(client, (), config, convert, feed, mesh_error).await;
 }
@@ -292,6 +286,7 @@ async fn modes(mut changes: tokio::sync::watch::Receiver<u64>, hub: Arc<Hub>) {
 pub fn spawn(
     client: kube::Client,
     hub: Arc<Hub>,
+    controller_namespace: String,
     mode_changes: tokio::sync::watch::Receiver<u64>,
     sink: Arc<dyn super::status::StatusSink>,
     route_sink: Arc<dyn super::status::RouteSink>,
@@ -299,7 +294,7 @@ pub fn spawn(
     tokio::spawn(services(client.clone(), hub.clone()));
     tokio::spawn(slices(client.clone(), hub.clone()));
     tokio::spawn(deployments(client.clone(), hub.clone()));
-    tokio::spawn(pods(client.clone(), hub.clone()));
+    tokio::spawn(pods(client.clone(), hub.clone(), controller_namespace));
     tokio::spawn(configs(client.clone(), hub.clone()));
     tokio::spawn(grants(client.clone(), hub.clone()));
     tokio::spawn(routes(client, hub.clone()));
