@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::{capture_logs, metric, until};
-use gateway_tls_rig::{H2Backend, RawBackend, Rig, TIMEOUT, listener, rule, service};
+use gateway_tls_rig::{H2, H2Backend, RawBackend, Rig, TIMEOUT, listener, rule, service};
 use hyper::{HeaderMap, Request};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -32,6 +32,10 @@ fn url(path: &str) -> String {
 
 /// A gateway with one backend, whose pods are `backends`.
 async fn start(app_protocol: Option<&str>, backends: &[SocketAddr]) -> Rig {
+    start_with(app_protocol, 0, backends).await
+}
+
+async fn start_with(app_protocol: Option<&str>, retries: u32, backends: &[SocketAddr]) -> Rig {
     let rules = [rule("/", "shop/a")];
     let pods: Vec<_> = (1..).map(pod).take(backends.len()).collect();
     let redirect = BTreeMap::from_iter(pods.iter().copied().zip(backends.iter().copied()));
@@ -41,7 +45,7 @@ async fn start(app_protocol: Option<&str>, backends: &[SocketAddr]) -> Rig {
             &[listener("tls", HOST, Some("web-tls"), &rules)],
             &[listener("plain", HOST, None, &rules)],
         ),
-        json!({"shop/a": service(&pods, app_protocol, 0)}),
+        json!({"shop/a": service(&pods, app_protocol, retries)}),
         redirect,
     )
     .await
@@ -106,22 +110,36 @@ async fn gw_138_an_http1_pod_gets_nothing_of_a_grpc_request_and_is_not_ejected()
     }
 }
 
-#[tokio::test]
+/// Repeats `abuse` on one client connection, at most 400 times: the number of requests until the
+/// gateway closes the connection.
+async fn until_closed(client: &H2, abuse: impl AsyncFn(&H2) -> Result<(), h2::Error>) -> usize {
+    let mut requests = 0;
+    while requests < 400 && !client.connection.is_finished() {
+        let done = tokio::time::timeout(TIMEOUT, abuse(client)).await;
+        if done.expect("an end in time").is_err() && client.send.clone().ready().await.is_err() {
+            break;
+        }
+        requests += 1;
+    }
+    requests
+}
+
+/// The budget is 100, and 10 more each second.
+fn assert_budget(requests: usize) {
+    assert!((100..400).contains(&requests), "{requests} requests");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gw_138_a_flood_of_resets_closes_the_client_connection() {
     let _logs = capture_logs();
     let raw = RawBackend::start(pod(1)).await;
     let rig = start(None, &[raw.addr]).await;
     let client = rig.h2(HOST).await;
-    let mut resets = 0;
-    while resets < 400 && !client.connection.is_finished() {
-        let Ok(mut send) = client.send.clone().ready().await else {
-            break;
-        };
+    let resets = until_closed(&client, async |client: &H2| {
+        let mut send = client.send.clone().ready().await?;
         let before = raw.connections.load(Ordering::SeqCst);
         let request = Request::post(url("/hold")).body(()).unwrap();
-        let Ok((response, mut body)) = send.send_request(request, false) else {
-            break;
-        };
+        let (response, mut body) = send.send_request(request, false)?;
         let dispatched = async {
             while raw.connections.load(Ordering::SeqCst) == before {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -131,24 +149,113 @@ async fn gw_138_a_flood_of_resets_closes_the_client_connection() {
         let _ = tokio::time::timeout(Duration::from_millis(500), dispatched).await;
         body.send_reset(h2::Reason::CANCEL);
         drop(response);
-        resets += 1;
-    }
-    // The budget is 100, and 10 more each second.
-    assert!((100..400).contains(&resets), "{resets} resets");
+        Ok(())
+    })
+    .await;
+    assert_budget(resets);
     until("the client connection closes", || {
         client.connection.is_finished()
     })
     .await;
-    // Another connection has its own budget, and whole answers use none of it.
+    // Another connection has its own budget.
     let client = rig.h2(HOST).await;
-    for _ in 0..150 {
-        assert_eq!(client.get(&url("/next")).await.status, 200);
+    assert_eq!(client.get(&url("/next")).await.status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gw_138_answers_before_the_end_of_the_body_use_the_budget() {
+    let _logs = capture_logs();
+    let (addr, _) = recording("HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n").await;
+    let rig = start(None, &[addr]).await;
+    let client = rig.h2(HOST).await;
+    let answers = until_closed(&client, async |client: &H2| {
+        let mut send = client.send.clone().ready().await?;
+        let request = Request::post(url("/x")).body(()).unwrap();
+        let (response, mut body) = send.send_request(request, false)?;
+        assert_eq!(response.await?.status(), 401);
+        body.send_reset(h2::Reason::CANCEL);
+        Ok(())
+    })
+    .await;
+    assert_budget(answers);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn gw_138_bodies_that_break_their_length_use_the_budget() {
+    let _logs = capture_logs();
+    let raw = RawBackend::start(pod(1)).await;
+    let rig = start(None, &[raw.addr]).await;
+    let client = rig.h2(HOST).await;
+    let broken = until_closed(&client, async |client: &H2| {
+        let request = Request::post(url("/x"))
+            .header("content-length", "10")
+            .body(())
+            .unwrap();
+        client.call(request, Some(&[b"12345"]), None).await?;
+        Ok(())
+    })
+    .await;
+    assert_budget(broken);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gw_138_a_pod_without_http2_is_not_dialled_for_each_grpc_request() {
+    let _logs = capture_logs();
+    let raw = RawBackend::start(pod(1)).await;
+    let rig = start(None, &[raw.addr]).await;
+    let client = rig.h2(HOST).await;
+    let started = std::time::Instant::now();
+    for _ in 0..200 {
+        let request = Request::post(url("/x"))
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        let answer = client.call(request, Some(&[b"x"]), None).await.unwrap();
+        assert_eq!(answer.status, 502);
+    }
+    // One connection each second.
+    let most = started.elapsed().as_secs() as usize + 1;
+    assert!(raw.connections.load(Ordering::SeqCst) <= most);
+}
+
+#[tokio::test]
+async fn gw_138_an_h2c_pod_without_http2_is_a_failed_connect() {
+    let _logs = capture_logs();
+    let raw = RawBackend::start(pod(1)).await;
+    let grpc = H2Backend::start().await;
+    let rig = start_with(H2C, 1, &[raw.addr, grpc.addr]).await;
+    let client = rig.h2(HOST).await;
+    for _ in 0..10 {
+        assert_eq!(client.get(&url("/x")).await.status, 200);
     }
 }
 
 #[tokio::test]
-async fn gw_138_grpc_answers_use_no_reset_budget() {
+async fn gw_138_whole_answers_use_no_reset_budget() {
     let _logs = capture_logs();
+    let raw = RawBackend::start(pod(1)).await;
+    let rig = start(None, &[raw.addr]).await;
+    let client = rig.h2(HOST).await;
+    for path in ["/next", "/trailers", "/204"] {
+        for _ in 0..150 {
+            assert!(client.get(&url(path)).await.status < 300);
+        }
+    }
+    for length in [None, Some("4")] {
+        for _ in 0..150 {
+            let mut request = Request::post(url("/post"));
+            if let Some(length) = length {
+                request = request.header("content-length", length);
+            }
+            let request = request.body(()).unwrap();
+            let answer = client.call(request, Some(&[b"body"]), None).await;
+            assert_eq!(answer.unwrap().status, 200);
+        }
+    }
+    let trailers = client.get(&url("/trailers")).await.trailers.unwrap();
+    assert_eq!(trailers.len(), 1);
+    assert_eq!(trailers["x-sum"], "1");
+
     let grpc = H2Backend::start().await;
     let rig = start(H2C, &[grpc.addr]).await;
     let client = rig.h2(HOST).await;
@@ -207,6 +314,39 @@ async fn gw_136_a_body_reaches_a_pod_that_answers_http10() {
         String::from_utf8_lossy(&seen.lock().unwrap()).contains("payload")
     })
     .await;
+}
+
+#[tokio::test]
+async fn gw_136_a_mirror_that_answers_http10_gets_each_body() {
+    let _logs = capture_logs();
+    let raw = RawBackend::start(pod(1)).await;
+    let (copies, seen) =
+        recording("HTTP/1.0 200 OK\r\nconnection: keep-alive\r\ncontent-length: 0\r\n\r\n").await;
+    let mut mirrored = rule("/", "shop/a");
+    mirrored["filters"] = json!({"mirrors": [
+        {"denominator": 1, "numerator": 1, "port": 80, "service": "shop/copy"}
+    ]});
+    let rig = Rig::start(
+        &[HOST],
+        (&[listener("tls", HOST, Some("web-tls"), &[mirrored])], &[]),
+        json!({
+            "shop/a": service(&[pod(1)], None, 0),
+            "shop/copy": service(&[pod(2)], None, 0),
+        }),
+        BTreeMap::from([(pod(1), raw.addr), (pod(2), copies)]),
+    )
+    .await;
+    let client = rig.h2(HOST).await;
+    for n in 1..=4 {
+        let body = format!("copy-{n}");
+        let request = Request::post(url("/x")).body(()).unwrap();
+        let answer = client.call(request, Some(&[body.as_bytes()]), None).await;
+        assert_eq!(answer.unwrap().status, 200);
+        until("the body of the copy arrives", || {
+            String::from_utf8_lossy(&seen.lock().unwrap()).contains(&body)
+        })
+        .await;
+    }
 }
 
 /// A backend that answers each head with `answer` and keeps every byte it reads.

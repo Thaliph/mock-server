@@ -316,7 +316,7 @@ impl Raw {
 }
 
 /// An HTTP/1.1 backend that keeps the bytes it reads. Its answer depends on the path:
-/// `/chunked`, `/204`, `/304`, `/switch` (a `101`), `/refuse-once` (a trusted refusal, then a
+/// `/chunked`, `/trailers`, `/204`, `/304`, `/switch` (a `101`), `/refuse-once` (a trusted refusal, then a
 /// `200`), `/hold` (none); otherwise `200` with the path as the body.
 #[derive(Clone)]
 pub struct RawBackend {
@@ -381,6 +381,11 @@ impl RawBackend {
                      keep-alive: timeout=5\r\ntransfer-encoding: chunked\r\n\r\n\
                      3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n"
                     .to_string(),
+                "/trailers" => {
+                    "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\none\r\n0\r\n\
+                     x-sum: 1\r\nconnection: x\r\nx-mimic-error: overloaded\r\n\r\n"
+                        .to_string()
+                }
                 "/204" => "HTTP/1.1 204 No Content\r\n\r\n".to_string(),
                 "/304" => "HTTP/1.1 304 Not Modified\r\netag: \"1\"\r\n\r\n".to_string(),
                 "/switch" => "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\n\
