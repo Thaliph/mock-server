@@ -25,7 +25,9 @@ object, when the user wants. No step of the move turns a mock into a real call.
 | 8 | The controller keeps `v1alpha1` until the step Store | A controller that finds no `v1` in the cluster would see no workload. This can occur when somebody manages the CRDs separately | The controller uses `v1` at once |
 | 9 | `v1alpha1` is served in each release `1.x` | It costs one more entry in the CRD. A removal breaks manifests, thus it needs a major version | A removal after two minor releases |
 | 10 | No automatic rewrite of the stored objects | It is necessary only before a version leaves the CRD, and Stop keeps the version in the list. The controller has no right to write the objects | A right `update` on the resources: more power for the controller, with no need |
-| 11 | A script checks the freeze | A reviewer can miss a default or a limit in 1000 lines of schema | Review only |
+| 11 | #911 and the three corrections of §4 come in the release of the step Prepare | An upgrade runs the old controller while the CRD changes, so the correction must be in the release before. A return to Prepare must read the durations of Serve | Only before Serve: the upgrade and the return are then not safe |
+| 12 | A new value is not permitted when an older controller reads it as something less safe | The rule needs no code. The API server refuses unknown values, so only a return can show one | The older controller reads an unknown `mode` as `mock`: safe too, but it changes the code for a case that the rule prevents |
+| 13 | A script checks the freeze | A reviewer can miss a default or a limit in 1000 lines of schema | Review only |
 
 ## 3. Tests on a real API server
 
@@ -84,12 +86,12 @@ Each step is one pull request. The steps 1 to 5 can start now. They do not touch
 
 | Step | Work | Criteria | Waits for |
 |---|---|---|---|
-| 1 | Prepare: one template for the schema of the two versions, `v1` listed and not served | CRV-01 | — |
+| 1 | Prepare: one template for the schema of the two versions, `v1` listed and not served | CRV-01 | — for the code. Its release waits for #911 and the steps 2 to 4 |
 | 2 | The durations of `MimicConfig` | CRV-02 | — |
 | 3 | The conditions of `MimicConfig` | CRV-03 | — |
 | 4 | The schema of the results of a load test | CRV-04 | — |
 | 5 | The script of the freeze and its unit tests | CRV-05 | — |
-| 6 | Serve: the CRDs, the policies, the workloads file, the frozen schemas, the e2e and the user pages | CRV-06 to CRV-11 | Each row of §7.16 "Conditions of the freeze", and a release with the step 1 |
+| 6 | Serve: the CRDs, the policies, the workloads file, the frozen schemas, the e2e and the user pages | CRV-06 to CRV-11 | Each row of §7.16 "Conditions of the freeze", and a release with the steps 1 to 4 and #911 |
 | 7 | Store | CRV-12 | `1.0.0`, then a decision for a minor release |
 
 The step 3 is better before the step 19 of `mesh-security.md`, which adds the condition `TlsApplied`. If the step 19 is first, it adds the type to the

@@ -1905,7 +1905,7 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   (WARN `mesh view truncated`, with the first 16 Services left out by name). The controller writes
   `status.conditions` of every `MimicConfig` (§7, `Accepted`, `ResolvedRefs` with
   `RefNotPermitted` for a destination without a `ReferenceGrant`) by server-side apply on the
-  status subresource, field manager `mimic-mesh`, when they differ from what it last applied (both replicas apply the same body, which changes nothing in the cluster: accepted). From M3 it also writes the `status.parents[]` entries of HTTPRoutes with a Service parent, by a merge patch with a `resourceVersion` precondition, not by server-side apply (§7.9 "Routes": the list is atomic and shared with other controllers). The ClusterRole reads Deployments whole, as RBAC cannot restrict a read to metadata; the controller asks for metadata only (accepted).
+  status subresource, field manager `mimic-mesh`, when they differ from what it last applied (both replicas apply the same body, which changes nothing in the cluster: accepted; from §7.16, the times follow §7.4 "Mode applied"). From M3 it also writes the `status.parents[]` entries of HTTPRoutes with a Service parent, by a merge patch with a `resourceVersion` precondition, not by server-side apply (§7.9 "Routes": the list is atomic and shared with other controllers). The ClusterRole reads Deployments whole, as RBAC cannot restrict a read to metadata; the controller asks for metadata only (accepted).
 - `GET /v1/gateways/<gateway>/view?format=1` (M6, #457): the gateway view of §7.10 for the
   Gateway `<gateway>` of the caller's namespace. It has no body. It uses the admission,
   authentication, long-poll, pacing, gzip and watch budgets of the mesh endpoint above. The
@@ -6760,6 +6760,7 @@ object in `v1alpha1` continues to work in each release `1.x`.
 #### Release steps
 
 Four steps change the CRDs. All the resources change in the same release. A step needs the step before it, in a published release.
+The release of the step Prepare also holds #911 and the three changes of "Changes before the freeze".
 
 | Step | Release | `v1alpha1` | `v1` | Storage version | Version that the controller uses |
 |---|---|---|---|---|---|
@@ -6786,13 +6787,13 @@ Four steps change the CRDs. All the resources change in the same release. A step
 
 The review of the fields found no field to rename or to remove. Three changes come before the step Serve, in `v1alpha1`:
 
-1. **Durations of `MimicConfig`.** `loadBalancer.slowStart`, `retryBudget.window` and `outlierDetection.baseEjectionTime` accept
-   one to three parts of 1 to 5 digits and a unit `h`, `m` or `s`, for example `90s` or `1m30s`. Their limits do not change. Each
-   value that is valid today stays valid, with the same meaning.
+1. **Durations of `MimicConfig`.** This change applies to `loadBalancer.slowStart`, `retryBudget.window` and
+   `outlierDetection.baseEjectionTime`. A value has one to three parts. A part has 1 to 5 digits and a unit `h`, `m` or `s`,
+   for example `90s` or `1m30s`. The limits do not change. Each value that is valid today stays valid, with the same meaning.
 2. **Conditions of `MimicConfig`.** `status.conditions` gets the schema of the conditions of `MimicWorkload` (§7.4): a list
    map by `type`, with `type`, `status`, `reason`, `message` and `lastTransitionTime` required, and no enumeration of the types.
-   The controller writes each of these fields and `observedGeneration`. `message` can be empty. `lastTransitionTime` changes only when `status` changes,
-   also after a restart of the controller.
+   The controller writes each of these fields and `observedGeneration`. `message` can be empty. `lastTransitionTime` follows the
+   rules of §7.4 "Mode applied", also for two replicas and after a restart of the controller.
 3. **Results of `MimicLoadTest`.** `status.results` gets a schema with the fields of §7.8 "Results". It replaces
    `x-kubernetes-preserve-unknown-fields`. No value that the controller writes changes.
 
@@ -6807,13 +6808,12 @@ The step Serve freezes the format. It must wait until each row of this table is 
 |---|---|---|
 | Encryption (§7.13) | `MimicConfig.spec.mesh.tls` (`mode`, `plainPorts`) and the condition `TlsApplied` | The step 19 of `docs/design/mesh-security.md` |
 | StatefulSets (§7.13) | The kind `StatefulSet` in `MimicConfig.spec.targetRefs`, and the fields that it permits | The step 22 of the same page |
-| Access rules (item 4 of `docs/PRODUCT.md`) | A new resource, and each of its fields | The last step that adds a field to it |
+| Access rules (item 4 of `docs/PRODUCT.md`) | The new resource `MimicAccessPolicy`, and each of its fields | The last step of `docs/design/access-rules.md` that changes the resource |
 | Calls between namespaces (item 5 of `docs/PRODUCT.md`) | No field. The meaning of an absent `MimicConfig.spec.destinations` | The step that changes this meaning |
-| List after an interruption (#911) | No field. An upgrade of a CRD ends the open watches, and the controller then lists the objects again. In this time, a deployment in `mock` must not look like `none` | #911 |
-| Changes before the freeze | The three changes above | CRV-02 to CRV-04 |
+| Changes before the freeze | The three changes above | CRV-02 to CRV-04, in the release of the step Prepare |
 
 - *Delivered* means: the code is on `main`, and its criteria pass.
-- The step Prepare and the three changes do not wait for the other rows.
+- The step Prepare waits for #911 and for the three changes only.
 - Argo Rollouts, the gateway, the traces and the benchmark add no field. The freeze does not wait for them.
 - A new resource starts in `v1alpha1`. Before the freeze, it joins the steps of the others. After the freeze, it can stay in
   `v1alpha1` alone, and the documentation says so.
@@ -6824,8 +6824,8 @@ The rules apply to the two versions, from the first published release that serve
 
 | Part of a resource | Permitted | Not permitted |
 |---|---|---|
-| Field of `spec` | A new optional field. Its absence keeps the earlier behaviour | A removal, a rename, another type, a new required field in an existing object |
-| Value of `spec` | A wider limit. A new value of an enumeration | A narrower limit, pattern or rule. The removal of a value |
+| Field of `spec` | A new optional field, with the limit below. Its absence keeps the earlier behaviour | A removal, a rename, another type, a new required field in an existing object |
+| Value of `spec` | A wider limit or a new value of an enumeration, with the limit below | A narrower limit, pattern or rule. The removal of a value |
 | Default | — | Another default. This is also true for a default that the controller applies, and that the schema does not show |
 | Meaning | A correction of an error that breaks this specification | Another meaning of a value |
 | Field of `status` | A new field | A removal, a rename, another type |
@@ -6834,36 +6834,62 @@ The rules apply to the two versions, from the first published release that serve
 
 - **Not in the contract.** The text of `message`, the descriptions and the printer columns can change. A script must read the
   fields. A client must accept a field, a `phase` and a `reason` that it does not know.
-- **An older schema deletes a new field.** After a return to an older release, the API server does not give the new field to the
-  controller. Thus a new field must not make its absence less safe than its value. An absence is less safe when one of these
-  things happens:
+- **What an older release reads.** After a return, an older controller reads the stored objects in this way:
+
+  | Stored in the object | What the older controller reads |
+  |---|---|
+  | A field that its schema does not have | No field: the API server does not give it |
+  | An unknown `spec.mode` of a `MimicWorkload` | `none` |
+  | An unknown `spec.mock.tcp`, `spec.mock.match` or `spec.mock.latencyFactor` | The default: `relay`, `strict` or 1 |
+  | A `spec.mock.asset` that is not valid | No pinned asset |
+  | A value of a `MimicConfig` that is not valid | A config that is `Invalid`, thus without effect |
+
+- **Limit for a new field, a new value and a wider limit.** The result of this table must not be less safe than what the user asked for. It is less safe
+  when one of these things happens:
   - a mocked call becomes a real call;
   - an access rule permits more calls;
   - encrypted traffic becomes plain.
 
-  If a feature cannot obey this rule, its release notes put the removal of the field before the return.
-- **An unknown value is not valid.** The controller reads a value that it does not know as not valid. It never replaces it with
-  the default. The specification of each field gives the behaviour for a value that is not valid.
-- **Check.** `scripts/check-crd-compat.py` compares the rendered CRDs with the frozen schemas in `deploy/helm/golden/crd-v1/`. It
-  refuses each change of a schema that the table does not permit. The reviewer checks the meaning and the defaults of the controller,
+  For example, a new `spec.mode` that also answers from recordings is not permitted, because an older controller reads `none`.
+  A new optional field beside `mode: mock` is permitted. The specification of a new resource gives its rows of this table.
+- **Check.** `deploy/helm/golden/crd-v1/` holds the frozen schemas. `scripts/check-crd-compat.py` refuses a render that is
+  different from them. With `--update`, it writes a permitted addition into them, and refuses each other change. Thus an addition is
+  frozen in the pull request that makes it. The reviewer checks the meaning, the defaults of the controller and the limit above,
   which the script cannot see.
 
 #### Move from `v1alpha1`
 
-- **Upgrade.** `helm upgrade` changes the CRDs. A user does nothing to the objects. No pod restarts, and no mode changes.
+- **Upgrade.** `helm upgrade` changes the CRDs. A user does nothing to the objects. No pod of an application restarts. A user can
+  go from an older beta to the step Serve directly.
+- **Warning for an upgrade from a release without #911.** A change of a CRD ends the watches of the old controller pods. These pods
+  list the objects again, and a deployment in `mock` can look like `none` for a moment. A sidecar that pulls in this moment makes real calls
+  until its next pull. The new release cannot prevent this, because the old pods run. If a mocked workload must make no real call, the
+  user does these steps:
+  1. Stop each rollout and each scaling of the applications. Without a controller, a new pod has no sidecar.
+  2. Scale the controller Deployment to 0. The running sidecars keep their mode.
+  3. Do `helm upgrade`. It starts the new controller pods.
+  4. When the controller is Ready, start the rollouts again.
+- **Warning for Helm 4.0.0 to 4.1.0.** These versions of Helm delete an object when a chart changes its `apiVersion`, in the two
+  directions and in `helm rollback`. If the object is a `MimicWorkload` in `mock`, the calls of the deployment can become real (§11.2,
+  F-25). A user who has a resource of mimic in a chart must use Helm 3, or Helm 4.1.1 or later, before the next step.
 - **Change of a manifest.** From the step Serve, the user changes `mimic.platform.io/v1alpha1` to `mimic.platform.io/v1`, then
   applies the manifest. The object keeps its `uid`, its `generation` and its status. The user can change one manifest at a
   time, in any order.
-- **Warning for Helm 4.0.0 to 4.1.0.** These versions of Helm delete an object when a chart changes its `apiVersion`. If the object is
-  a `MimicWorkload` in `mock`, the calls of the deployment can become real (§11.2, F-25). A user who has a resource of mimic in a chart must
-  use Helm 3, or Helm 4.1.1 or later, for this change.
 - **Reads.** From the step Serve, `kubectl get` shows `v1` for each object, because `kubectl` selects the stable version. A script
   that compares `apiVersion` must accept the two versions, or name one: `kubectl get mimicworkloads.v1alpha1.mimic.platform.io`.
-- **Return to an older release.** The rule "Roll back only out of `mock`" does not change. From Serve, the user returns to Prepare or to a later
-  release. Before the return, the user puts `v1alpha1` again in each manifest, because Prepare does not serve `v1`. The stored
-  objects need no change.
+- **Return.** A return goes one step back at most: from Store to Serve, or from Serve to Prepare. Do these steps in this order:
+  1. Go out of `mock`, as for each return.
+  2. If the older release has no encryption, follow §7.13 "Return to an older version". If it has no access rules, it permits
+     each call.
+  3. Remove each field and each value that the older release does not have. The release notes list them.
+  4. From Serve to Prepare, put `v1alpha1` again in each manifest and in the workloads file of §7.12. The warning for Helm above applies.
+     Prepare does not serve `v1`, and its controller refuses a workloads file with `v1`.
+  5. Do `helm rollback`.
+
+  The version of the stored objects needs no change.
 - **Return to a release before Prepare.** The controller cannot write the status of an object that was written in `v1`. The mode of the object
-  continues to apply. To repair the object, apply it in `v1alpha1` with `kubectl apply`.
+  continues to apply. To repair the object, apply it in `v1alpha1` with `kubectl apply`. After the step Store, the API server refuses
+  this return.
 - **Workloads file (§7.12).** From the step Serve, each item can have one of the two versions. One file can hold both. The file has no
   CRD, so this rule is in the parser.
 
@@ -9721,7 +9747,7 @@ label `enabled`. Commands and names assume the release `mimic` in the namespace 
 | F-16 | (From §7.13) The Secret of the mesh authority is emptied, lost or not valid. | The controller: the check of each 60 s. | Running sidecars keep their certificates, and encrypted calls continue for at least 16 h. A new or restarted pod is not ready. Thus a rollout of a gateway does not end, and `Programmed` can stay `False` with `rollout in progress` (#865). Later, calls between marked pods fail with `503`. No call becomes plain. The controller makes no second authority. | Restore the Secret from a backup. Without a backup, empty the Secret and remove the record, then restart each injected workload (§7.13 "The mesh authority"). With `unread`, correct the access to the two Secrets. | ERROR `mesh authority not ready` with `reason`. `mimic_mesh_ca_ready` is 0. Sidecar WARN `mesh certificate request failed`. | none: the user page comes with MTL-51. | MTL-06, MTL-09, MTL-11 | — |
 | F-17 | (From §7.13) The controller is unavailable (F-03) while the mode is `permissive` or `strict`. | The sidecars: the pulls and the certificate requests fail. | Calls to marked pods stay encrypted, with the last known identities. An injected pod that restarts its sidecar is not ready. A new gateway pod is not ready, so a rollout of a gateway does not end. `Programmed` can stay `False` with `rollout in progress` (#865). New pods have no sidecar (F-03): a strict receiver refuses them. In `strict`, a sidecar that restarts with no saved view closes each outbound connection after 10 s. A Service that had no endpoint stays closed. After 16 h or more, the certificates expire, and calls between marked pods get `503`. | Restore the controller. The sidecars renew with no restart. Restart the pods without a sidecar (F-03). | WARN `mesh certificate request failed`, then ERROR `mesh certificate expired`. `mimic_mesh_certificate_expiry_timestamp_seconds`. `mimic_mesh_view_age_seconds` increases. | none: the user page comes with MTL-51. | MTL-09, MTL-12, MTL-25, MTL-28, MTL-34 | — |
 | F-18 | (From §7.13) The webhook CA changes: its Secret is emptied or lost (INJ-10). | The sidecars: the certificate of the sidecar API does not verify. | The view, the reports and the renewals of the running sidecars stop. The traffic then does as in F-17. | Restart each injected workload in less than 16 h. | The same as F-17, on each running sidecar, while the controller is Ready. | none: the user page comes with MTL-51. | MTL-09, MTL-28; §11.1 "A new webhook CA stops the renewals" | — |
-| F-25 | (From §7.16) The Helm of a user, version 4.0.0 to 4.1.0, deletes a `MimicWorkload` when the chart of the user changes its `apiVersion`. | The controller: the delete event of the watch. | If no other `MimicWorkload` names the deployment, its effective mode becomes `none`. In `mock`, the mocked calls become `live` at the next pull. If the namespace is `selected`, new pods have no sidecar. | Apply the manifest again. Then use Helm 3, or Helm 4.1.1 or later. | `kubectl get mimicworkloads` does not show the object, and Helm says `deployed`. The Kubernetes audit log has the deletion. mimic has no signal: a deletion by a user is the same event. | none: the user page comes with CRV-11. | CRV-08, CRV-11 | — |
+| F-25 | (From §7.16) The Helm of a user, version 4.0.0 to 4.1.0, deletes a resource of mimic when the chart of the user changes its `apiVersion`. | The controller: the delete event of the watch. | For a `MimicWorkload`: if no other one names the deployment, its effective mode becomes `none`. In `mock`, the mocked calls become `live` at the next pull. If the namespace is `selected`, new pods have no sidecar. Without its `MimicConfig`, a target gets the defaults, thus the encryption mode of the chart. | Apply the manifest again. Then use Helm 3, or Helm 4.1.1 or later. | `kubectl get` does not show the object, and Helm says `deployed`. The Kubernetes audit log has the deletion. mimic has no signal: a deletion by a user is the same event. | none: the user page comes with CRV-11. | CRV-08, CRV-11 | — |
 <!-- fmm-table:end -->
 
 The failure modes of the mesh view (stale view, ejection, circuit breaker) are in §7.9 and in
@@ -12220,22 +12246,23 @@ in a render with `loadTest.enabled: true`. Test names start with the criterion I
 | Change | Older criterion | Changed with |
 |---|---|---|
 | The CRD `MimicConfig` has two versions. | MSH-15 | CRV-01 |
-| The durations of `MimicConfig`. | MSH-15 | CRV-02 |
+| The durations of `MimicConfig`: the form `<n>s` becomes the form of §7.16. | RTY-47, CBR-04 | CRV-02 |
+| A `baseEjectionTime` of `1m` is 60 s. It is no longer `Invalid`. | CBR-03 | CRV-02 |
 | An item with `mimic.platform.io/v1` is valid. | DCP-04 | CRV-09 |
 
 | ID | Criterion |
 |---|---|
 | CRV-01 | **E** (chart, `scripts/check-chart.sh`). Step Prepare. Each CRD lists exactly `v1alpha1` and `v1`. <ul><li>`v1alpha1` has `served: true` and `storage: true`. `v1` has `served: false` and `storage: false`.</li><li>The schema, the subresources and the printer columns of the two versions are equal as JSON.</li><li>No version has `deprecated`. `spec.conversion` is absent, or its strategy is `None`.</li><li>The script fails on a render in which one description of one version is different.</li></ul> |
 | CRV-02 | **E** (kind, `scripts/e2e.sh`) and **U** (`mimic-controller` `mesh::convert`). `slowStart`, `window` and `baseEjectionTime` of a `MimicConfig`. <ul><li>The API server accepts `30s`, `1m` and `1m30s` for `slowStart`, `1m` for `window`, and `5m` for `baseEjectionTime`. The view has 30, 60 and 90, 60, and 300 seconds.</li><li>It accepts `0s` and `1h` for `slowStart`. It refuses `1h1s`.</li><li>It refuses `0s` and `61s` for `window`, and `0s` and `5m1s` for `baseEjectionTime`.</li><li>It refuses `500ms`, `1.5s`, `-1s`, `30`, an empty text and four parts, for each field.</li><li>**U**: a value that the schema refuses makes the config `Invalid`. It never gives the default.</li></ul> |
-| CRV-03 | **I** (controller, fake API server) and **E** (chart, `scripts/check-chart.sh`). <ul><li>The schema of `status.conditions` of `MimicConfig` and of `MimicWorkload` is equal, without the descriptions.</li><li>The applied status of a `MimicConfig` has the six fields of a condition for `Accepted` and `ResolvedRefs`. An empty `message` is present.</li><li>When `Accepted` goes from `True` to `False`, only its `lastTransitionTime` changes. When only `reason` or `message` changes, no `lastTransitionTime` changes.</li><li>A new controller process that lists an object with these conditions keeps each `lastTransitionTime`.</li></ul> |
+| CRV-03 | **I** (controller, fake API server) and **E** (chart, `scripts/check-chart.sh`). <ul><li>The schema of `status.conditions` of `MimicConfig` and of `MimicWorkload` is equal, without the descriptions.</li><li>The applied status of a `MimicConfig` has the six fields of a condition for `Accepted` and `ResolvedRefs`. An empty `message` is present.</li><li>When `Accepted` goes from `True` to `False`, only its `lastTransitionTime` changes. When only `reason` or `message` changes, no `lastTransitionTime` changes.</li><li>When two controller processes apply the same conditions, a pass without a change sends no request.</li><li>A new controller process that lists an object with these conditions keeps each `lastTransitionTime`.</li></ul> |
 | CRV-04 | **E** (chart) and **U** (`mimic-core` `load::summary`). `status.results` of `MimicLoadTest` has a schema and no `x-kubernetes-preserve-unknown-fields`. <ul><li>A test makes a summary with each class of status, each kind of error, each inbound refusal and 64 endpoints. Each path of its JSON is in the rendered schema, with the correct type.</li><li>Each path of the schema is in the JSON of this summary.</li></ul> |
-| CRV-05 | **C** (`scripts/check-crd-compat.py` and its unit tests, run in the job `chart`). The script compares a render with `deploy/helm/golden/crd-v1/`, one file for each CRD. <ul><li>It exits 0 for no change, and for each of these: a new optional field, a new value of an enumeration, a wider limit, a new field of `status`, another description, another printer column.</li><li>It exits 1, with one line that names the CRD and the path, for each of these in `spec` or `status`: a removed field, another type, a new required field in an existing object, a removed value, a narrower limit, another or a new `default` on an existing field, another `pattern` or CEL rule, a new CEL rule on an existing object, another list type.</li><li>It exits 1 for a removed CRD, another scope or plural name, and two versions with different schemas.</li><li>A wider `pattern` or CEL rule also exits 1. The author then changes the frozen file in the same pull request, and the reviewer checks it.</li><li>Before the step Serve, `deploy/helm/golden/crd-v1/` does not exist, and the job runs the unit tests only.</li></ul> |
-| CRV-06 | **D** (review of the pull request of the step Serve). Each row of §7.16 "Conditions of the freeze" is delivered. The pull request names the commit for each row. A release with the step Prepare is published. The directory `deploy/helm/golden/crd-v1/` holds the rendered schemas. |
+| CRV-05 | **C** (`scripts/check-crd-compat.py` and its unit tests, run in the job `chart`). The script compares the schemas of a render with `deploy/helm/golden/crd-v1/`, one file for each CRD. It ignores the descriptions and the printer columns. <ul><li>Without an option, it exits 0 only when there is no difference. Each difference gives one line with the CRD and the path.</li><li>With `--update`, it exits 0 and changes the file for each of these: a new optional field in `spec` or `status`, a new value of an enumeration, a wider number limit, a wider length or number of items, a new CRD.</li><li>With `--update`, it exits 1 and changes no file for each of these: a removed field, another type, a new required field in an existing object, a removed value, a narrower limit, another or a new `default` on an existing field, another `pattern` or CEL rule on an existing field or object, another list type, a removed CRD, another scope or plural name.</li><li>A field that one `--update` added is then a frozen field: its removal exits 1.</li><li>It exits 1 when two versions have different schemas.</li><li>For a wider `pattern` or CEL rule, the author changes the file by hand, and the reviewer checks it.</li><li>Before the step Serve, `deploy/helm/golden/crd-v1/` does not exist, and the job runs the unit tests only.</li></ul> |
+| CRV-06 | **D** (review of the pull request of the step Serve). Each row of §7.16 "Conditions of the freeze" is delivered. The pull request names the commit for each row. A release with the step Prepare is published. This release holds #911 and CRV-02 to CRV-04. The directory `deploy/helm/golden/crd-v1/` holds the rendered schemas. |
 | CRV-07 | **E** (chart, `scripts/check-chart.sh`). Step Serve. Each CRD serves `v1alpha1` and `v1`, with the storage version `v1alpha1` and no `deprecated`. The other rules of CRV-01 apply. Each rule of a `ValidatingAdmissionPolicy` on the group `mimic.platform.io` has `apiVersions` with exactly the served versions, and no `matchPolicy: Exact`. |
-| CRV-08 | **E** (kind, own namespace). Step Serve. <ul><li>A `MimicWorkload` in `v1` with `mode: mock` puts a running deployment in `mock`. A recorded call gets its answer, and the real service gets no request.</li><li>The same object, applied in `v1alpha1` and then in `v1`, keeps its `uid`, its `generation` and its `status`. No pod restarts.</li><li>A `MimicConfig` in `v1` gets `Accepted: True`. A `MimicLoadTest` in `v1` ends with `Succeeded`.</li><li>A user chart with a `MimicWorkload` changes its `apiVersion` with `helm upgrade`, with the pinned Helm of the CI. The object keeps its `uid`.</li><li>A user who cannot read a Secret creates a `MimicLoadTest` that names it, in `v1` and in `v1alpha1`. The API server refuses the two.</li></ul> |
-| CRV-09 | **U** (`mimic-core` `local::WorkloadsFile::from_json`). A file with one item in `v1alpha1` and one item in `v1` gives two items. The two items with the same `spec` give the same result. `mimic.platform.io/v1beta1`, `mimic.platform.io/v2` and `v1` give `invalid` with the `field` `apiVersion`. |
-| CRV-10 | **E** (kind, own cluster). Upgrade and return. The test installs the last published release of the step Prepare, with one `MimicWorkload` in `mock`, one `MimicConfig` and one ended `MimicLoadTest`, all in `v1alpha1`. A client in the mocked pods makes one recorded call each 200 ms during the whole test. The mocked pods do not restart. <ul><li>`helm upgrade` to the step Serve succeeds. Each object keeps its `uid`, its `spec` and its `generation`. The controller continues to update the status.</li><li>The test writes the `MimicWorkload` and the `MimicConfig` in `v1`. It then does `helm rollback`. The rollback succeeds, `status.storedVersions` is `["v1alpha1"]`, and the controller applies a new status to the two objects.</li><li>During the whole test, the real service gets no request.</li></ul> |
-| CRV-11 | **D** (review) and **C** (job `docs`). The user pages of the step Serve. <ul><li>Each manifest in `README.md`, `docs/wiki/` and `examples/` uses `mimic.platform.io/v1`. The check permits `mimic.platform.io/v1alpha1` in the page about the move only.</li><li>The page about the move has the steps of §7.16 "Move from `v1alpha1`". The warning about Helm 4.0.0 to 4.1.0 comes before the step that changes a manifest.</li><li>The page tells an administrator to name the two versions in each own admission policy that compares the version, before the upgrade.</li><li>The release notes, `README.md` and `docs/wiki/Home.md` no longer say that the custom resources can change incompatibly. They give the rules of §7.16.</li></ul> |
+| CRV-08 | **E** (kind, own namespace). Step Serve. <ul><li>A `MimicWorkload` in `v1` with `mode: mock` puts a running deployment in `mock`. A recorded call gets its answer, and the real service gets no request.</li><li>The same object, applied in `v1alpha1` and then in `v1`, keeps its `uid`, its `generation` and its `status`. No pod restarts.</li><li>A `MimicConfig` in `v1` gets `Accepted: True`. A `MimicLoadTest` in `v1` ends with `Succeeded`.</li><li>A user chart with a `MimicWorkload` changes its `apiVersion` with `helm upgrade`. The object keeps its `uid`. The test prints the version of Helm, and fails before this step for Helm 4.0.0 to 4.1.0.</li><li>A user who cannot read a Secret creates a `MimicLoadTest` that names it, in `v1` and in `v1alpha1`. The API server refuses the two.</li></ul> |
+| CRV-09 | **U** (`mimic-core` `local::WorkloadsFile::from_json`). A file with one item in `v1alpha1` and one item in `v1` gives two items. For the same `spec`, the two versions give the same result. `mimic.platform.io/v1beta1`, `mimic.platform.io/v2` and `v1` give `invalid` with the `field` `apiVersion`. |
+| CRV-10 | **E** (kind, own cluster). Upgrade and return. The test installs the last published release of the step Prepare, with one `MimicWorkload` in `mock`, one `MimicConfig` and one ended `MimicLoadTest`, all in `v1alpha1`. A client in the mocked pods makes one recorded call each 200 ms during the whole test. The mocked pods do not restart. <ul><li>`helm upgrade` to the step Serve succeeds. Each object keeps its `uid`, its `spec` and its `generation`. The controller continues to update the status.</li><li>The test writes the `MimicWorkload` and the `MimicConfig` in `v1`. It then does `helm rollback`. The rollback succeeds, `status.storedVersions` is `["v1alpha1"]`, and the controller applies a new status to the two objects.</li><li>The test repeats the upgrade from `1.0.0-beta.1.rc.1`, with the four steps of the warning of §7.16. The controller gets its number of replicas again.</li><li>During the whole test, the real service gets no request.</li></ul> |
+| CRV-11 | **D** (review) and **C** (job `docs`). The user pages of the step Serve. <ul><li>Each manifest in `README.md`, `docs/wiki/` and `examples/` uses `mimic.platform.io/v1`. The check permits `mimic.platform.io/v1alpha1` in the page about the move only.</li><li>The page about the move has the steps of §7.16 "Move from `v1alpha1`". The two warnings come before the steps that they apply to. The return repeats the warning about Helm.</li><li>The page tells an administrator to name the two versions in each own admission policy that compares the version, before the upgrade.</li><li>The release notes, `README.md` and `docs/wiki/Home.md` no longer say that the custom resources can change incompatibly. They give the rules of §7.16.</li></ul> |
 | CRV-12 | **E** (chart, and kind with an own cluster). Step Store. The storage version is `v1`. `v1alpha1` is served, with `deprecated: true` and a `deprecationWarning` that names `mimic.platform.io/v1`. <ul><li>Each request of the controller for a resource of mimic, and the owner reference of a load Job, use `v1`.</li><li>`kubectl apply` of a manifest in `v1alpha1` succeeds and shows the warning.</li><li>CRV-10 passes with the last release of the step Serve in place of Prepare, and with `["v1alpha1","v1"]` after the rollback.</li></ul> |
 
 ## 13. Test strategy
