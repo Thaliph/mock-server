@@ -31,14 +31,6 @@ const URI: &str = "/v1/mesh/certificate";
 const HOUR: u64 = 3600;
 const NO_REVIEW: usize = 0;
 
-struct Setup {
-    api: SidecarApi,
-    hub: Arc<Hub>,
-    slot: Arc<AuthoritySlot>,
-    metrics: Metrics,
-    reviews: Reviews,
-}
-
 fn now() -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     now.unwrap().as_secs()
@@ -62,8 +54,9 @@ fn authority(roots: &[&Pki], read: u64) -> Arc<Authority> {
     Arc::new(read.unwrap_or_else(|error| panic!("{error}")))
 }
 
-/// The gateways are in `shop` and `mimic-system`. The controller signs, and its list of pods is complete.
-fn setup() -> Setup {
+/// The gateways are in `shop` and `mimic-system`. The controller signs, and its list of pods is
+/// complete. `change` is what the test needs of another API.
+fn rig(change: impl FnOnce(&mut SidecarApi)) -> Rig {
     let (mut api, mut metrics, reviews) = api(Arc::default(), ReviewLimiter::default());
     let hub = Hub::new(MeshConfig::default(), MeshMetrics::default());
     hub.feed_pods(Event::Init);
@@ -77,7 +70,10 @@ fn setup() -> Setup {
         gateway_namespaces: ["shop", "mimic-system"].map(str::to_string).into(),
         metrics: CertificateMetrics::register(metrics.registry_mut()),
     });
-    Setup {
+    change(&mut api);
+    let api = Arc::new(api);
+    Rig {
+        router: router(api.clone()),
         api,
         hub,
         slot,
@@ -99,11 +95,6 @@ fn pod(uid: &str, application: Option<&str>, owner: &str) -> Pod {
         meta["annotations"] = json!({"mimic.platform.io/mesh-application": name});
     }
     Pod::of(meta)
-}
-
-fn put(s: &Setup, namespace: &str, name: &str, pod: Pod) {
-    let key = (namespace.to_string(), name.to_string());
-    s.hub.feed_pods(Event::Apply(key, pod));
 }
 
 /// The token of a pod. Each one has its own `TokenReview`.
@@ -150,6 +141,7 @@ async fn request_to(router: &Router, mut request: Request<Body>) -> Answer {
 }
 
 struct Rig {
+    api: Arc<SidecarApi>,
     router: Router,
     hub: Arc<Hub>,
     slot: Arc<AuthoritySlot>,
@@ -158,14 +150,9 @@ struct Rig {
 }
 
 impl Rig {
-    fn of(s: Setup) -> Rig {
-        Rig {
-            router: router(Arc::new(s.api)),
-            hub: s.hub,
-            slot: s.slot,
-            metrics: s.metrics,
-            reviews: s.reviews,
-        }
+    fn put(&self, namespace: &str, name: &str, pod: Pod) {
+        let key = (namespace.to_string(), name.to_string());
+        self.hub.feed_pods(Event::Apply(key, pod));
     }
 
     async fn post(&self, token: &str, body: String) -> Answer {
@@ -228,18 +215,17 @@ impl Issued {
 
 #[tokio::test]
 async fn mtl_02_a_pod_gets_a_certificate_of_its_application() {
-    let s = setup();
+    let rig = rig(|_| {});
     let own = Pki::with(|params| {
         params.not_after = at(unix(now() + 100 * HOUR));
         params.key_identifier_method = rcgen::KeyIdMethod::PreSpecified(vec![7; 20]);
     });
     let old = root(now() - HOUR);
     // The first root signs. The answer has each trusted root, also an expired one.
-    s.slot.set(Some(authority(&[&own, &old], now())));
-    put(&s, "shop", "cart-1-a", pod("a", Some("cart"), "cart-1"));
-    put(&s, "shop", "cart-1-b", pod("b", Some("cart"), "cart-1"));
-    put(&s, "shop", "pay-1-c", pod("c", Some("pay"), "pay-1"));
-    let rig = Rig::of(s);
+    rig.slot.set(Some(authority(&[&own, &old], now())));
+    rig.put("shop", "cart-1-a", pod("a", Some("cart"), "cart-1"));
+    rig.put("shop", "cart-1-b", pod("b", Some("cart"), "cart-1"));
+    rig.put("shop", "pay-1-c", pod("c", Some("pay"), "pay-1"));
     let before = now();
     let a = rig.certificate(&token("shop", "cart-1-a", "a")).await;
     let after = now();
@@ -293,9 +279,8 @@ async fn mtl_02_a_pod_gets_a_certificate_of_its_application() {
 
 #[tokio::test]
 async fn mtl_02_a_certificate_never_ends_after_the_signing_root() {
-    let s = setup();
-    put(&s, "shop", "p", pod("a", Some("cart"), "cart-1"));
-    let rig = Rig::of(s);
+    let rig = rig(|_| {});
+    rig.put("shop", "p", pod("a", Some("cart"), "cart-1"));
     for (left, lifetime) in [(HOUR, HOUR), (23 * HOUR, 23 * HOUR), (25 * HOUR, 24 * HOUR)] {
         let end = now() + left;
         rig.slot.set(Some(authority(&[&root(end)], now())));
@@ -311,13 +296,12 @@ async fn mtl_02_a_certificate_never_ends_after_the_signing_root() {
 
 #[tokio::test]
 async fn mtl_03_the_request_cannot_choose_the_identity() {
-    let s = setup();
+    let rig = rig(|_| {});
     // The mark decides. The name of the pod, its owner and its label say another application.
     let mut marked = pod("a", Some("cart"), "pay-1");
     marked.gateway = Some("web".to_string());
-    put(&s, "shop", "pay-1-x", marked);
-    put(&s, "risk", "pay-1-x", pod("b", Some("scoring"), "pay-1"));
-    let rig = Rig::of(s);
+    rig.put("shop", "pay-1-x", marked);
+    rig.put("risk", "pay-1-x", pod("b", Some("scoring"), "pay-1"));
     let (shop, risk) = (token("shop", "pay-1-x", "a"), token("risk", "pay-1-x", "b"));
     let cart = "spiffe://mesh.example/ns/shop/app/cart";
     assert_eq!(rig.identity(&shop).await, cart);
@@ -356,9 +340,8 @@ async fn mtl_03_the_request_cannot_choose_the_identity() {
 
 #[tokio::test]
 async fn mtl_04_each_refusal_has_its_answer() {
-    let s = setup();
-    put(&s, "shop", "p", pod("a", Some("cart"), "cart-1"));
-    let rig = Rig::of(s);
+    let rig = rig(|_| {});
+    rig.put("shop", "p", pod("a", Some("cart"), "cart-1"));
     let good = token("shop", "p", "a");
     let one = Some("1".to_string());
     assert_eq!(rig.refusal(&good).await, (200, None));
@@ -408,9 +391,8 @@ async fn mtl_04_each_refusal_has_its_answer() {
 
 #[tokio::test]
 async fn mtl_04_a_root_that_expired_after_the_last_read_does_not_sign() {
-    let s = setup();
-    put(&s, "shop", "p", pod("a", Some("cart"), "cart-1"));
-    let rig = Rig::of(s);
+    let rig = rig(|_| {});
+    rig.put("shop", "p", pod("a", Some("cart"), "cart-1"));
     let good = token("shop", "p", "a");
     let ended = root(now() - 1);
     rig.slot.set(Some(authority(&[&ended], now() - 60)));
@@ -419,9 +401,8 @@ async fn mtl_04_a_root_that_expired_after_the_last_read_does_not_sign() {
 
 #[tokio::test]
 async fn mtl_06_a_controller_that_does_not_sign_answers_503_with_30_s() {
-    let s = setup();
-    put(&s, "shop", "p", pod("a", Some("cart"), "cart-1"));
-    let rig = Rig::of(s);
+    let rig = rig(|_| {});
+    rig.put("shop", "p", pod("a", Some("cart"), "cart-1"));
     let good = token("shop", "p", "a");
     let signs = rig.slot.get();
     rig.slot.set(None);
@@ -433,23 +414,19 @@ async fn mtl_06_a_controller_that_does_not_sign_answers_503_with_30_s() {
 #[tokio::test]
 async fn mtl_04_over_a_limit_there_is_no_token_review() {
     // The rate of the source: a burst of 2, also for a token that is in the cache.
-    let mut s = setup();
-    s.api.rate = RateLimiter::new(1);
-    put(&s, "shop", "p", pod("a", Some("cart"), "cart-1"));
-    let rig = Rig::of(s);
+    let limited = rig(|api| api.rate = RateLimiter::new(1));
+    limited.put("shop", "p", pod("a", Some("cart"), "cart-1"));
     let good = token("shop", "p", "a");
     let mut answers = Vec::new();
     for bad in [good.as_str(), "bad", "bad-2", good.as_str()] {
-        answers.push(rig.refusal(bad).await);
+        answers.push(limited.refusal(bad).await);
     }
     let over = (429, Some("1".to_string()));
     assert_eq!(answers, [(200, None), (401, None), over.clone(), over]);
-    assert_eq!(rig.reviews.lock().unwrap().len(), 2);
+    assert_eq!(limited.reviews.lock().unwrap().len(), 2);
 
     // The budget of the reviews.
-    let mut s = setup();
-    s.api.limiter = ReviewLimiter::new((1, 1), (100, 100), 16);
-    let rig = Rig::of(s);
+    let rig = rig(|api| api.limiter = ReviewLimiter::new((1, 1), (100, 100), 16));
     assert_eq!(rig.refusal("bad").await, (401, None));
     assert_eq!(rig.refusal("bad-2").await, (503, Some("1".to_string())));
     assert_eq!(rig.reviews.lock().unwrap().len(), 1);
@@ -459,28 +436,25 @@ async fn mtl_04_over_a_limit_there_is_no_token_review() {
 async fn mtl_04_the_route_exists_on_the_pod_listener_with_the_mesh_on_only() {
     let good = token("shop", "p", "a");
     let key = body(&MeshKey::generate().unwrap());
-    let mut off = setup();
-    off.api.certificates = None;
-    let reviews = off.reviews.clone();
-    let mut routers = vec![("off", router(Arc::new(off.api)), reviews, good.clone())];
-
+    let off = rig(|api| api.certificates = None);
     // The other two listeners do not have the route, also if the API has what it needs.
-    let vm = setup();
-    put(&vm, "shop", "p", pod("a", Some("cart"), "cart-1"));
-    let mut api = vm.api;
-    let Listener::Pod(reviewer) = api.listener else {
-        panic!("a pod listener");
-    };
-    api.listener = Listener::Vm(reviewer);
-    routers.push(("vm", vm::router(Arc::new(api)), vm.reviews, good));
-    let mut local = setup();
+    let vm = rig(|api| {
+        let Listener::Pod(reviewer) = &api.listener else {
+            panic!("a pod listener");
+        };
+        api.listener = Listener::Vm(reviewer.clone());
+    });
+    vm.put("shop", "p", pod("a", Some("cart"), "cart-1"));
     let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7_u8; 32]);
-    local.api.listener = Listener::Local(LocalToken::parse(secret.as_bytes()).unwrap());
-    let router = vm::router(Arc::new(local.api));
-    routers.push(("local", router, local.reviews, secret));
-    for (name, router, reviews, token) in routers {
+    let own = LocalToken::parse(secret.as_bytes()).unwrap();
+    let local = rig(|api| api.listener = Listener::Local(own));
+    for (name, router, reviews, token) in [
+        ("off", off.router, off.reviews, &good),
+        ("vm", vm::router(vm.api), vm.reviews, &good),
+        ("local", vm::router(local.api), local.reviews, &secret),
+    ] {
         for method in [Method::POST, Method::GET] {
-            let answer = send(&router, method, Some(&token), key.clone()).await;
+            let answer = send(&router, method, Some(token), key.clone()).await;
             assert_eq!(answer.status, 404, "{name}");
         }
         assert_eq!(reviews.lock().unwrap().len(), NO_REVIEW, "{name}");
@@ -489,28 +463,26 @@ async fn mtl_04_the_route_exists_on_the_pod_listener_with_the_mesh_on_only() {
 
 #[tokio::test]
 async fn mtl_57_the_pod_is_found_by_namespace_name_and_uid() {
-    let mut s = setup();
     // A new controller: its first list of pods is not complete.
-    s.hub = Hub::new(MeshConfig::default(), MeshMetrics::default());
-    s.api.certificates.as_mut().unwrap().hub = s.hub.clone();
-    let rig = Rig::of(s);
+    let hub = Hub::new(MeshConfig::default(), MeshMetrics::default());
+    let rig = rig(|api| api.certificates.as_mut().unwrap().hub = hub.clone());
     let first = token("shop", "db-0", "first");
     let late = (503, Some("1".to_string()));
     let key = ("shop".to_string(), "db-0".to_string());
-    rig.hub.feed_pods(Event::Init);
+    hub.feed_pods(Event::Init);
     let cached = pod("first", Some("db"), "cart-1");
-    rig.hub.feed_pods(Event::InitApply(key.clone(), cached));
+    hub.feed_pods(Event::InitApply(key.clone(), cached));
     assert_eq!(rig.refusal(&first).await, late, "the list is not complete");
-    rig.hub.feed_pods(Event::InitDone);
+    hub.feed_pods(Event::InitDone);
     assert_eq!(rig.refusal(&first).await, (200, None));
 
     // A new pod with the name of the deleted pod is another pod, for each of the two tokens.
     let second = token("shop", "db-0", "second");
     assert_eq!(rig.refusal(&second).await, late, "another UID");
-    rig.hub.feed_pods(Event::Delete(key.clone()));
+    hub.feed_pods(Event::Delete(key.clone()));
     assert_eq!(rig.refusal(&first).await, late, "deleted");
     let new = pod("second", Some("db"), "cart-1");
-    rig.hub.feed_pods(Event::Apply(key, new));
+    hub.feed_pods(Event::Apply(key, new));
     assert_eq!(rig.refusal(&second).await, (200, None));
     assert_eq!(rig.refusal(&first).await, late, "its name is in use again");
     // Another namespace, and another name.
@@ -520,7 +492,7 @@ async fn mtl_57_the_pod_is_found_by_namespace_name_and_uid() {
 
 #[tokio::test]
 async fn mtl_57_a_pod_with_no_application_is_forbidden() {
-    let s = setup();
+    let rig = rig(|_| {});
     let no = (403, None);
     for (at, mark) in [
         ("none", None),
@@ -528,9 +500,8 @@ async fn mtl_57_a_pod_with_no_application_is_forbidden() {
         // The reserved name of the load generators.
         ("load", Some("mimic_load")),
     ] {
-        put(&s, "shop", at, pod(at, mark, "cart-1"));
+        rig.put("shop", at, pod(at, mark, "cart-1"));
     }
-    let rig = Rig::of(s);
     for name in ["none", "invalid", "load"] {
         assert_eq!(rig.refusal(&token("shop", name, name)).await, no, "{name}");
     }
@@ -538,9 +509,8 @@ async fn mtl_57_a_pod_with_no_application_is_forbidden() {
 
 #[tokio::test]
 async fn mtl_57_a_gateway_pod_gets_the_name_of_its_deployment() {
-    let mut s = setup();
     // One review for each pod is more than the burst of a source.
-    s.api.limiter = ReviewLimiter::new((100, 100), (100, 100), 16);
+    let rig = rig(|api| api.limiter = ReviewLimiter::new((100, 100), (100, 100), 16));
     let gateway = |gateway: &str, owner: &str, change: &dyn Fn(&mut Pod)| {
         let mut pod = pod("g", None, owner);
         pod.gateway = Some(gateway.to_string());
@@ -550,25 +520,25 @@ async fn mtl_57_a_gateway_pod_gets_the_name_of_its_deployment() {
     let long = "g".repeat(63);
     let of_long = format!("{}-7d9f", objects::name(&long));
     let same = |_: &mut Pod| {};
-    put(&s, "shop", "web", gateway("web", "web-mimic-7d9f", &same));
-    put(&s, "shop", "long", gateway(&long, &of_long, &same));
+    rig.put("shop", "web", gateway("web", "web-mimic-7d9f", &same));
+    rig.put("shop", "long", gateway(&long, &of_long, &same));
     // The owner is a Deployment that is not the one of the Gateway.
-    put(&s, "shop", "other", gateway("web", "web-7d9f", &same));
-    put(&s, "shop", "api", gateway("web", "api-mimic-7d9f", &same));
-    put(&s, "shop", "lost", {
+    rig.put("shop", "other", gateway("web", "web-7d9f", &same));
+    rig.put("shop", "api", gateway("web", "api-mimic-7d9f", &same));
+    rig.put("shop", "lost", {
         gateway("web", "web-mimic-7d9f", &|pod| pod.owner = None)
     });
-    put(&s, "shop", "set", {
+    rig.put("shop", "set", {
         let set = json!({"namespace": "shop", "name": "set", "uid": "g",
             "labels": {"pod-template-hash": "7d9f", "mimic.platform.io/gateway": "web"},
             "ownerReferences": [{"apiVersion": "apps/v1", "kind": "StatefulSet", "uid": "r",
                                  "name": "web-mimic-7d9f", "controller": true}]});
         Pod::of(set)
     });
-    put(&s, "shop", "hash", {
+    rig.put("shop", "hash", {
         gateway("web", "web-mimic-7d9f", &|pod| pod.template_hash = None)
     });
-    put(&s, "shop", "plain", {
+    rig.put("shop", "plain", {
         gateway("web", "web-mimic-7d9f", &|pod| pod.gateway = None)
     });
     // An invalid mark is no mark, and so is each mark in a namespace that the webhook excludes.
@@ -578,10 +548,9 @@ async fn mtl_57_a_gateway_pod_gets_the_name_of_its_deployment() {
             "annotations": {"mimic.platform.io/mesh-application": mark},
             "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "uid": "r",
                                  "name": "web-mimic-7d9f", "controller": true}]});
-        put(&s, namespace, "marked", Pod::of(marked));
+        rig.put(namespace, "marked", Pod::of(marked));
     }
-    put(&s, "risk", "web", gateway("web", "web-mimic-7d9f", &same));
-    let rig = Rig::of(s);
+    rig.put("risk", "web", gateway("web", "web-mimic-7d9f", &same));
     for (namespace, name, application) in [
         ("shop", "web", "web-mimic".to_string()),
         ("shop", "marked", "web-mimic".to_string()),
@@ -603,11 +572,9 @@ async fn mtl_57_a_gateway_pod_gets_the_name_of_its_deployment() {
 #[tokio::test]
 async fn mtl_46_each_answer_has_one_line_and_one_count() {
     let (capture, _guard) = crate::webhook::tests::capture_logs();
-    let mut s = setup();
-    s.api.rate = RateLimiter::new(4);
-    put(&s, "shop", "p", pod("a", Some("cart"), "cart-1"));
-    put(&s, "shop", "none", pod("a", None, "cart-1"));
-    let rig = Rig::of(s);
+    let rig = rig(|api| api.rate = RateLimiter::new(4));
+    rig.put("shop", "p", pod("a", Some("cart"), "cart-1"));
+    rig.put("shop", "none", pod("a", None, "cart-1"));
     // Each series exists before the first answer, and no answer makes another one.
     let counts = || {
         let text = rig.metrics.encode();
@@ -741,9 +708,8 @@ fn flatten(value: redis::Value, into: &mut Vec<Vec<u8>>) {
 async fn mtl_13_no_secret_and_no_certificate_leaves_the_answer() {
     const CANARY: &str = "canary-token-c41b77e0";
     let (capture, _guard) = crate::webhook::tests::capture_logs();
-    let mut s = setup();
     let ns = unique("shop");
-    s.api.store = Store::new(
+    let store = Store::new(
         redis::Client::open(valkey_url().as_str()).unwrap(),
         StoreConfig {
             ttl: Duration::from_secs(600),
@@ -758,17 +724,16 @@ async fn mtl_13_no_secret_and_no_certificate_leaves_the_answer() {
         },
         StoreMetrics::register(&mut Registry::default()),
     );
+    let rig = rig(|api| api.store = store.clone());
     let seed = Seed::generate(SystemTime::now());
-    s.api
+    rig.api
         .seed
         .set(Seed::from_data(Some(&seed.to_data())).unwrap());
     let own = root(now() + 100 * HOUR);
     let secret = data(&own, &[&own]);
-    s.slot.set(Some(authority(&[&own], now())));
-    put(&s, &ns, "cart-1-a", pod("a", Some("cart"), "cart-1"));
-    put(&s, &ns, "none", pod("a", None, "cart-1"));
-    let (store, hub) = (s.api.store.clone(), s.hub.clone());
-    let rig = Rig::of(s);
+    rig.slot.set(Some(authority(&[&own], now())));
+    rig.put(&ns, "cart-1-a", pod("a", Some("cart"), "cart-1"));
+    rig.put(&ns, "none", pod("a", None, "cart-1"));
 
     // A report with the same token: the store works, and holds something of this namespace.
     let good = token(&ns, "cart-1-a", "a") + "|" + CANARY;
@@ -821,7 +786,7 @@ async fn mtl_13_no_secret_and_no_certificate_leaves_the_answer() {
         store,
         crate::ui::UiMetrics::register(&mut Registry::default()),
         crate::resources::ResourceCache::new(),
-        Some(hub),
+        Some(rig.hub.clone()),
         4 << 20,
         None,
     );

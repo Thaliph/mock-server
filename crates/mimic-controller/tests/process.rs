@@ -1215,12 +1215,7 @@ fn mtl_05_two_controllers_share_the_authority_and_a_restart_keeps_it() {
     };
     let mut first = Process::spawn(BIN, &vars);
     let mut second = Process::spawn(BIN, &vars);
-    let apis = [&mut first, &mut second].map(|process| {
-        let line = process.wait_log(Duration::from_secs(10), |v| {
-            v["message"] == "sidecar api listening"
-        });
-        line["addr"].as_str().unwrap().parse().unwrap()
-    });
+    let apis = [&mut first, &mut second].map(|process| process.addr_of("sidecar api listening"));
     let root = loaded(&mut first);
     assert_eq!(loaded(&mut second), root);
     let (ca, record) = (
@@ -1320,10 +1315,7 @@ fn mtl_06_without_an_authority_the_controller_is_ready_and_injects() {
     let pods = r#"mimic_mesh_objects{kind="pod"}"#;
     wait_gauge(admin, pods, 1, Duration::from_secs(10));
     let key = mimic_mesh_tls::MeshKey::generate().unwrap();
-    let line = controller.wait_log(Duration::from_secs(10), |v| {
-        v["message"] == "sidecar api listening"
-    });
-    let api = line["addr"].as_str().unwrap().parse().unwrap();
+    let api = controller.addr_of("sidecar api listening");
     assert_eq!(certificate(&kube, api, &key).0, 503);
     assert_eq!(
         gauge(admin, "mimic_mesh_ca_expiry_timestamp_seconds"),
@@ -1352,10 +1344,7 @@ fn mtl_06_with_the_mesh_off_the_controller_does_not_touch_the_authority() {
     ]);
     vars.retain(|(k, _)| *k != "MIMIC_MESH_CA_SECRET");
     let mut controller = Process::spawn(BIN, &vars);
-    let line = controller.wait_log(Duration::from_secs(10), |v| {
-        v["message"] == "sidecar api listening"
-    });
-    let api = line["addr"].as_str().unwrap().parse().unwrap();
+    let api = controller.addr_of("sidecar api listening");
     let admin = controller.admin_addr();
     wait_status(admin, "/readyz", 200, Duration::from_secs(15));
     // No certificate route, and no `TokenReview` for it.
@@ -1436,10 +1425,7 @@ fn mtl_57_the_controller_knows_its_namespace_and_those_of_the_gateways() {
                 ("MIMIC_GATEWAY_NAMESPACES", namespaces),
             ]),
         );
-        let line = controller.wait_log(Duration::from_secs(10), |v| {
-            v["message"] == "sidecar api listening"
-        });
-        let api = line["addr"].as_str().unwrap().parse().unwrap();
+        let api = controller.addr_of("sidecar api listening");
         let admin = controller.admin_addr();
         wait_status(admin, "/readyz", 200, Duration::from_secs(15));
         wait_gauge(admin, "mimic_mesh_ca_ready", 1, Duration::from_secs(10));
@@ -1474,10 +1460,7 @@ fn mtl_02_the_controller_signs_for_a_pod_that_it_watches() {
             ("MIMIC_MESH_TRUST_DOMAIN", "mesh.example"),
         ]),
     );
-    let line = controller.wait_log(Duration::from_secs(10), |v| {
-        v["message"] == "sidecar api listening"
-    });
-    let api = line["addr"].as_str().unwrap().parse().unwrap();
+    let api = controller.addr_of("sidecar api listening");
     let admin = controller.admin_addr();
     wait_status(admin, "/readyz", 200, Duration::from_secs(15));
     wait_gauge(admin, "mimic_mesh_ca_ready", 1, Duration::from_secs(10));
