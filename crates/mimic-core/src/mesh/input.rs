@@ -323,6 +323,23 @@ pub struct Mirror {
     pub fraction: Option<(u32, Option<u32>)>,
 }
 
+/// `RequestRedirect`, as written: `port` and `status` out of range are `u32::MAX`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Redirect {
+    pub scheme: Option<String>,
+    pub hostname: Option<String>,
+    pub path: Option<RedirectPath>,
+    pub port: Option<u32>,
+    pub status: Option<u32>,
+}
+
+/// `requestRedirect.path`: the `type` and the value of the member of that type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedirectPath {
+    pub kind: String,
+    pub value: Option<String>,
+}
+
 /// A rule filter. `kind` is the `type`; only the member of that type is read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteFilter {
@@ -330,6 +347,7 @@ pub struct RouteFilter {
     pub request_header_modifier: Option<HeaderModifier>,
     pub response_header_modifier: Option<HeaderModifier>,
     pub request_mirror: Option<Mirror>,
+    pub request_redirect: Option<Redirect>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

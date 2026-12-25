@@ -13,7 +13,7 @@ use super::policy::{
     MAX_FAULTS, MAX_RETRIES, MAX_SLOW_START_SECS, Policy, Winners, consents, contract, effective,
 };
 use super::route::{
-    Compiled, MatchView, ModifierView, RouteView, RuleView, compile, refused_header,
+    Compiled, MatchView, ModifierView, RouteView, RuleView, check_redirect, compile, refused_header,
 };
 use crate::Mode;
 
@@ -261,6 +261,9 @@ fn check_routes(view: &View) -> Result<(), String> {
                 return Err(format!("route over {MAX_RULES} rules"));
             }
             for rule in &route.rules {
+                if rule.filters.as_ref().is_some_and(|f| f.redirect.is_some()) {
+                    return Err("a mesh route holds a redirect".into());
+                }
                 check_rule(rule, &held)?;
             }
         }
@@ -387,6 +390,9 @@ pub(crate) fn check_rule(rule: &RuleView, held: &dyn Fn(&str, u16) -> bool) -> R
             .flatten()
         {
             check_modifier(modifier)?;
+        }
+        if let Some(redirect) = &filters.redirect {
+            check_redirect(rule, redirect)?;
         }
     }
     Ok(())

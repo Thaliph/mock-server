@@ -31,8 +31,8 @@ use mimic_core::mesh::retry::{
     Decision, Failure, Outcome, Planner, Refusal, Verdict, classify, delay, trusted,
 };
 use mimic_core::mesh::route::{
-    FieldList, FiltersView, MirrorView, Pick, RequestParts, RouteView, TimeoutsView, draw,
-    split_target,
+    FieldList, FiltersView, MirrorView, ModifierView, Pick, RequestParts, RouteView, TimeoutsView,
+    draw, split_target,
 };
 use mimic_core::mesh::timeout::{self, Deadline, Kind};
 use mimic_core::proxy::authority::status_class;
@@ -43,7 +43,7 @@ use tokio::time::Sleep;
 use super::dial::CLUSTER_CONNECT_TIMEOUT;
 use super::framing;
 use super::gate::{Gate, Progress};
-use super::metrics::{Call, INVALID_BACKEND, NO_BACKEND};
+use super::metrics::{Call, INVALID_BACKEND, NO_BACKEND, REDIRECT_BACKEND};
 use super::pool::{self, Lease, Protocol, Sent};
 use super::replay::{Attempt, Held, Source, Whole};
 use super::router::{Backend, InFlight, Permit, Plan, Routed, Slot};
@@ -1500,6 +1500,41 @@ pub(crate) fn own_answer(
         t.synthetic(status.as_u16(), reason);
     }
     answer(status, reason, close)
+}
+
+/// The answer of a rule with a redirect (spec §7.10 "Redirects"): the modifier of the rule does
+/// not change `Location`.
+pub(crate) fn redirect_answer(
+    router: &super::Router,
+    tracker: Tracker,
+    (service, route): (&str, &str),
+    (status, location): (StatusCode, HeaderValue),
+    modifier: Option<&ModifierView>,
+    close: bool,
+    began: Instant,
+) -> Response<MeshBody> {
+    count_request(
+        router,
+        service,
+        route,
+        REDIRECT_BACKEND,
+        status,
+        None,
+        began,
+    );
+    tracker.redirected(status.as_u16());
+    let mut response = Response::new(MeshBody::empty());
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    if let Some(modifier) = modifier {
+        modifier.apply(&mut Fields(headers));
+    }
+    headers.insert(header::LOCATION, location);
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+    if close {
+        headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    response
 }
 
 fn count_request(

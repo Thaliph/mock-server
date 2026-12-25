@@ -157,6 +157,43 @@ this one.
 The gateway ignores every other value of `appProtocol`. The sidecars ignore the field: they keep the protocol of the
 application.
 
+### Redirects
+
+A rule with the filter `RequestRedirect` answers the client with a redirect. No request goes to a backend. This route
+sends each request of the `http` listener to HTTPS:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: to-https, namespace: shop}
+spec:
+  parentRefs: [{name: web, sectionName: http}]
+  hostnames: [shop.example.com]
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect: {scheme: https, statusCode: 301}
+```
+
+| Field of `requestRedirect` | Values | Without the field |
+|---|---|---|
+| `scheme` | `http`, `https` | the scheme of the listener |
+| `hostname` | a DNS name, without a wildcard | the host of the request |
+| `port` | 1 to 65535 | the well-known port of `scheme`, else the port of the listener |
+| `statusCode` | 301, 302, 303, 307, 308 | 302 |
+| `path` | `ReplaceFullPath` or `ReplacePrefixMatch`: empty, or a path that starts with `/` | the path of the request |
+
+- The query of the request stays in the `Location`.
+- The rule must have no `backendRefs`, no `RequestMirror` and no second redirect.
+- `ReplacePrefixMatch` needs exactly one match, of type `PathPrefix`.
+- A `ResponseHeaderModifier` applies to the answer, but it cannot change `Location`.
+- The controller refuses another value with `Accepted: False`, `UnsupportedValue`, and the path of the field.
+- The sidecars do not support this filter. A route with a Service parent and a redirect is not programmed for that parent.
+- `mimic_mesh_requests_total` counts the redirects with `backend="redirect"`.
+
+> **Port of the `Location`.** A Service or a load balancer can map port 443 to another listener port. With `scheme: https`
+> and no `port`, the `Location` has no port, so the client uses 443. Set `port` if the clients use another port.
+
 ### Which routes attach: `allowedRoutes`
 
 A listener decides which namespaces can attach routes to it with `allowedRoutes.namespaces.from`:

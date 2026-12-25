@@ -581,6 +581,12 @@ impl Tracker {
         self.answered_by_sidecar(status, Outcome::Ok);
     }
 
+    /// The gateway answered with a redirect of the rule (spec §7.10 "Redirects"): like
+    /// [`Tracker::synthetic`], but the answer has no `x-mimic-error`.
+    pub(crate) fn redirected(self, status: u16) {
+        self.answered_by_sidecar(status, Outcome::Ok);
+    }
+
     /// A route timeout expired before the response head (spec §7.9 "Timeouts"): the sidecar's
     /// `504`, logged with `result: timeout` and the timeout that expired.
     pub(crate) fn timed_out(mut self, kind: Kind) {
