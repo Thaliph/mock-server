@@ -218,3 +218,57 @@ fn to_data(stored: &Stored) -> BTreeMap<String, ByteString> {
     .map(|(key, value)| (key.to_string(), ByteString(value.clone())))
     .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::tests::{Cluster, WEBHOOK};
+
+    #[tokio::test]
+    async fn inj_11_the_certificate_of_another_replica_wins() {
+        let config = CertConfig {
+            namespace: "mimic-system".into(),
+            service: "mimic-controller".into(),
+            secret: WEBHOOK.into(),
+            configuration: "mimic-injector".into(),
+        };
+        let now = SystemTime::now();
+        let dns_name = config.dns_name();
+        let other = certs::issue(&Stored::default(), Decision::NewCa, &dns_name, now).unwrap();
+        let cluster = Cluster::new();
+        // Between the read and the write of this replica.
+        let written = Secret {
+            data: Some(to_data(&other)),
+            ..Secret::default()
+        };
+        cluster.before("PUT mimic-webhook-tls", move |server| {
+            server.put(WEBHOOK, written);
+        });
+        let client = cluster.client();
+        let secrets = Secrets::new(client.clone(), &config.namespace);
+        let configurations = Api::all(client);
+        let slot = CertSlot::new();
+        let metrics = CertMetrics::register(&mut Registry::default());
+        let pass = || reconcile(&secrets, &configurations, &config, &slot, &metrics);
+
+        // The pass ends at the conflict: it publishes no CA and serves no certificate of its own.
+        let error = pass().await.unwrap_err();
+        assert_eq!(error, "another client changed the secret mimic-webhook-tls");
+        assert_eq!(cluster.lock().conflicts, 1);
+        assert_eq!(
+            cluster.seen(),
+            ["GET mimic-webhook-tls", "PUT mimic-webhook-tls"]
+        );
+        assert_eq!(slot.ca_pem(), None);
+        // The next pass takes the certificate of the other replica, and publishes its CA.
+        pass().await.unwrap_err();
+        assert_eq!(
+            cluster.seen(),
+            [
+                "GET mimic-webhook-tls",
+                "GET mutatingwebhookconfigurations/mimic-injector"
+            ]
+        );
+        assert_eq!(from_secret(&cluster.lock().secrets[WEBHOOK]), other);
+    }
+}

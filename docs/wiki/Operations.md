@@ -533,9 +533,10 @@ Restore it when the controller writes `mesh authority not ready` with the `reaso
    kubectl -n mimic-system patch secret mimic-mesh-ca --type merge --patch-file mimic-mesh-ca.json
    ```
 
-3. Wait 1 minute. Then read the last line about the authority of each controller pod:
+3. Wait 2 minutes. Then read the last line about the authority of each controller pod, and the root of your backup:
 
    ```bash
+   jq -r '.data["ca.crt"]' mimic-mesh-ca.json | base64 -d | openssl x509 -outform DER | sha256sum | cut -c 1-16
    for pod in $(kubectl -n mimic-system get pods -l app.kubernetes.io/name=mimic-controller -o name); do
      kubectl -n mimic-system logs "$pod" | grep '"mesh authority' | tail -n 1
    done
@@ -543,7 +544,9 @@ Restore it when the controller writes `mesh authority not ready` with the `reaso
 
    | The last line | What to do |
    |---|---|
-   | `mesh authority loaded` | Nothing: the restore is complete. |
+   | `mesh authority loaded`, `root` equal to the root of the backup | Nothing: the restore is complete. |
+   | `mesh authority loaded`, another `root` | The controller did not read your data yet, or step 2 was not correct. Wait 1 minute, and read again. Then do step 2 again. |
+   | `mesh authority not read` | The controller cannot read or write a Secret now: see `error`. Correct the cause, restart the controller pods, and read again. Do not remove the record. |
    | `mesh authority not ready`, `reason` `unknown_root` | The record is the one of another authority. Do step 4. |
    | `mesh authority not ready`, another `reason` | The backup is not valid, or the controller cannot read it: see `error`. Do not remove the record. |
 
@@ -553,7 +556,8 @@ Restore it when the controller writes `mesh authority not ready` with the `reaso
    kubectl -n mimic-system annotate secret mimic-tls-ca mimic.platform.io/mesh-roots-
    ```
 
-   After at most 1 minute, each controller pod writes `mesh authority loaded`. The controller writes the record again.
+   After at most 2 minutes, each controller pod writes `mesh authority loaded` with the root of the backup. The controller
+   writes the record again.
 
 To restore the seed, do steps 1 and 2 with `mimic-tls-ca` and `mimic-tls-ca.json`.
 

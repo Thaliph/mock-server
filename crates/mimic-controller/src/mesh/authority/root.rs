@@ -147,6 +147,8 @@ impl Authority {
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
+        // Not done here yet: §7.13 limits `notAfter` to the end of the root (MTL-02). No route
+        // signs a certificate for a pod before that step.
         validity(&mut params, now, LEAF_LIFETIME);
         params.signed_by(&subject, &self.issuer).map_err(failed)
     }

@@ -24,7 +24,7 @@ pub(crate) const CA: &str = "mimic-mesh-ca";
 pub(crate) const SEED: &str = "mimic-tls-ca";
 
 /// The Secret of the webhook certificates.
-const WEBHOOK: &str = "mimic-webhook-tls";
+pub(crate) const WEBHOOK: &str = "mimic-webhook-tls";
 
 pub(crate) type Data = BTreeMap<String, ByteString>;
 

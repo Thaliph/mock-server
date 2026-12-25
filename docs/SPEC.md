@@ -6341,7 +6341,9 @@ one name in one namespace, `<namespace>/<application>`. A *marked pod* is a pod 
      creates the Secret again, with no data. If the record exists, the state stays `missing`. If the record was lost too,
      the controller creates a new authority, and the next steps replace it.
   2. Write the data of the backup in the Secret. A backup without data must never be written.
-  3. Wait 60 s. If the controller signs, the restore is complete. The controller updates the record itself.
+  3. Wait 2 minutes, because a pass starts 60 s after the end of the last one. If the controller signs with the root of the
+     backup, the restore is complete. The field `root` of the line `mesh authority loaded` gives this root. The controller
+     updates the record itself.
   4. If step 2 was correct and the `reason` is `unknown_root`, remove the record. With another `reason`, keep it.
 
   Without a backup, a new authority is the only solution. The operator does step 1, empties the Secret, removes the

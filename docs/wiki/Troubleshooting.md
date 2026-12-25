@@ -78,6 +78,11 @@ never creates a second authority while the record of the first one exists. Do no
 | `unknown_root` | The Secret holds an authority that is not the recorded one. | [Restore it](Operations#restore-the-authority-of-the-mesh) |
 | `unread` | The controller cannot read or write one of the Secrets, or its check failed. | Check the RBAC of the controller and the API server. If `error` is `the check of the Secrets panicked`, report it as an issue, without the Secret |
 
+**The log shows `mesh authority not read`.** One read or write of a Secret of the authority failed: `error` gives the cause.
+The controller keeps its last state, and tries again every 2 s. After a success, it writes no line if nothing changed. If
+`mimic_mesh_ca_ready` is `1`, the authority is loaded: do nothing. If the line comes back, check the RBAC of the controller and
+the API server.
+
 **Sidecars log `egress pull failed`, and the status shows no pod.** The sidecars cannot reach the
 sidecar API of the controller. If the controller is Ready, look for a NetworkPolicy of the app
 namespace that blocks egress. Allow the egress of the injected pods to the Service `mimic-controller`
