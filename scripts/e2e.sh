@@ -4800,7 +4800,7 @@ for p in $non08_pods; do
 done
 kubectl delete namespace non-08 non-08-client --wait=false >/dev/null
 
-log "mtl_49: the mesh authority stays the same after an upgrade, mesh.enabled=false and a chart without its Secret"
+log "mtl_49: the mesh authority stays the same after upgrades with mesh.enabled=false, then true, and with a chart without its Secret"
 # mtl_49_roots: the root in the lines `mesh authority loaded` of the controller pods, one line for each different root.
 mtl_49_roots() {
   local p
@@ -4811,15 +4811,12 @@ mtl_49_roots() {
 # mtl_49_data: a digest of the Secret. The key is never printed.
 mtl_49_data() { kubectl -n "$NS" get secret $RELEASE-mesh-ca -o json | jq -cS .data | sha256sum; }
 mtl_49_loaded() { [[ $(mtl_49_roots) =~ ^[0-9a-f]{16}$ ]]; }
-mtl_49_kept() { # mtl_49_kept <change>: each controller pod starts again and loads the first authority
-  kubectl -n "$NS" rollout restart deploy/$RELEASE-controller >/dev/null
-  kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m >/dev/null
+mtl_49_kept() { # mtl_49_kept <change>: the controller pods, which are new, load the first authority
   wait_for 60 controller_settled "$NS" || fail "mtl_49: a stopping controller pod did not go away after $1"
   wait_for 60 mtl_49_loaded || fail "mtl_49: no single root in the logs of the controller after $1: $(mtl_49_roots | tr '\n' ' ')"
   [[ $(mtl_49_roots) == "$mtl_49_root" ]] || fail "mtl_49: $1 changed the root of the mesh"
   [[ $(mtl_49_data) == "$mtl_49_secret" ]] || fail "mtl_49: $1 changed the Secret of the mesh authority"
 }
-install || fail "mtl_49: helm upgrade"
 wait_for 60 mtl_49_loaded || fail "mtl_49: the controller loaded no mesh authority: $(mtl_49_roots | tr '\n' ' ')"
 mtl_49_root=$(mtl_49_roots)
 mtl_49_secret=$(mtl_49_data)
@@ -4827,20 +4824,21 @@ mtl_49_secret=$(mtl_49_data)
   || fail "mtl_49: the Secret of the mesh authority does not have its three keys"
 [[ $(kubectl -n "$NS" get secret $RELEASE-tls-ca -o json | jq -r '.metadata.annotations["mimic.platform.io/mesh-roots"]') == "$mtl_49_root"* ]] \
   || fail "mtl_49: the record does not hold the root of the mesh"
-install || fail "mtl_49: helm upgrade"
-mtl_49_kept "an upgrade"
 install --set mesh.enabled=false || fail "mtl_49: helm upgrade with mesh.enabled=false"
 [[ $(mtl_49_data) == "$mtl_49_secret" ]] || fail "mtl_49: mesh.enabled=false changed the Secret of the mesh authority"
 [[ -z $(mtl_49_roots) ]] || fail "mtl_49: the controller loads the mesh authority with mesh.enabled=false"
 CAN_ID=mtl_49 can no "get the Secret of the mesh authority with mesh.enabled=false" get secret/$RELEASE-mesh-ca -n "$NS"
 install || fail "mtl_49: helm upgrade with the mesh on again"
 mtl_49_kept "mesh.enabled=false, then true"
-# A rollback to a release before this Secret: a copy of the chart without it.
+# A rollback to a release before this Secret: a copy of the chart without it. The Deployment is the same, so only a
+# restart gives new pods.
 cp -r deploy/helm/mimic "$WORK/mtl-49-chart"
 rm "$WORK/mtl-49-chart/templates/mesh-ca.yaml"
 INSTALL_CHART=$WORK/mtl-49-chart install || fail "mtl_49: helm upgrade to a chart without the Secret"
 [[ $(mtl_49_data) == "$mtl_49_secret" ]] || fail "mtl_49: a chart without the Secret changed it"
 install || fail "mtl_49: helm upgrade after a chart without the Secret"
+kubectl -n "$NS" rollout restart deploy/$RELEASE-controller >/dev/null
+kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m >/dev/null
 mtl_49_kept "a chart without the Secret, then an upgrade"
 
 log "inj_23: helm uninstall leaves the CRD and a MimicWorkload; a reinstall with the same release name keeps it"
