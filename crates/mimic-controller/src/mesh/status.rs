@@ -25,6 +25,7 @@ use tokio::time::Instant;
 
 use super::convert::Key;
 use super::hub::Hub;
+use crate::lenient::Lenient;
 
 pub const FIELD_MANAGER: &str = "mimic-mesh";
 
@@ -65,7 +66,11 @@ impl StatusSink for KubeSink {
                 "v1alpha1",
                 "MimicConfig",
             ));
-            let api = Api::<DynamicObject>::namespaced_with(client.clone(), namespace, &resource);
+            let api = Api::<Lenient<DynamicObject>>::namespaced_with(
+                client.clone(),
+                namespace,
+                &resource,
+            );
             api.patch_status(name, &apply_params(), &Patch::Apply(body))
                 .await
                 .map(|_| ())
@@ -200,7 +205,11 @@ impl RouteSink for KubeRouteSink {
                 .get()
                 .ok_or_else(|| PatchError::Other("no Kubernetes client yet".into()))?;
             let resource = super::watch::gateway_api("v1", "HTTPRoute");
-            let api = Api::<DynamicObject>::namespaced_with(client.clone(), namespace, &resource);
+            let api = Api::<Lenient<DynamicObject>>::namespaced_with(
+                client.clone(),
+                namespace,
+                &resource,
+            );
             match api
                 .patch_status(name, &route_patch_params(), &Patch::Merge(body))
                 .await

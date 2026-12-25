@@ -9,10 +9,11 @@ use kube::api::{
     Api, ApiResource, DeleteParams, DynamicObject, GroupVersionKind, Patch, PatchParams,
     PostParams, PropagationPolicy,
 };
-use kube::runtime::WatchStreamExt;
-use kube::runtime::watcher::{self, Event};
+use kube::runtime::watcher::{Config, Event};
 use serde_json::Value;
 use tokio::sync::OnceCell;
+
+use crate::lenient::{self, Lenient};
 
 use super::{Cluster, ClusterFuture, JobState, Kind, Reconciler, Tests, parse};
 
@@ -49,7 +50,7 @@ impl KubeCluster {
         KubeCluster { client }
     }
 
-    fn api(&self, namespace: &str, resource: &ApiResource) -> Result<Api<DynamicObject>, String> {
+    fn api(&self, namespace: &str, resource: &ApiResource) -> Result<Api<Lenient<Object>>, String> {
         let client = self
             .client
             .get()
@@ -72,7 +73,7 @@ impl Cluster for KubeCluster {
     ) -> ClusterFuture<'a, bool> {
         Box::pin(async move {
             let api = self.api(namespace, &resource(kind))?;
-            let object: DynamicObject =
+            let object: Lenient<Object> =
                 serde_json::from_value(object.clone()).map_err(|e| e.to_string())?;
             match api.create(&PostParams::default(), &object).await {
                 Ok(_) => Ok(true),
@@ -109,8 +110,9 @@ impl Cluster for KubeCluster {
                 .get()
                 .cloned()
                 .ok_or_else(|| "no Kubernetes client yet".to_string())?;
-            let job = match Api::<Job>::namespaced(client, namespace).get(name).await {
-                Ok(job) => job,
+            let jobs = Api::<Lenient<Job>>::namespaced(client, namespace);
+            let job = match jobs.get(name).await {
+                Ok(job) => job.read().ok_or("the Job is not readable")?,
                 Err(e) if not_found(&e) => return Ok(JobState::Gone),
                 Err(e) => return Err(e.to_string()),
             };
@@ -157,9 +159,8 @@ impl Cluster for KubeCluster {
 /// Keeps `tests` in line with the `MimicLoadTest`s of the cluster, for ever; an object that
 /// disappears ends its run.
 pub async fn watch(client: kube::Client, reconciler: Arc<Reconciler>) {
-    let api = Api::<DynamicObject>::all_with(client, &load_test_resource());
-    let mut events =
-        std::pin::pin!(watcher::watcher(api, watcher::Config::default()).default_backoff());
+    let events = lenient::watch::<Object>(client, &load_test_resource(), Config::default());
+    let mut events = std::pin::pin!(events);
     let tests: &Tests = &reconciler.tests;
     let mut listing = Vec::new();
     while let Some(event) = events.next().await {

@@ -12,14 +12,14 @@ use k8s_openapi::ByteString;
 use k8s_openapi::api::admissionregistration::v1::MutatingWebhookConfiguration;
 use k8s_openapi::api::core::v1::Secret;
 use kube::api::{Api, Patch, PatchParams};
-use kube::runtime::WatchStreamExt;
-use kube::runtime::watcher::{self, Event};
+use kube::runtime::watcher::{Config, Event};
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
 use serde_json::json;
 use tokio::sync::Notify;
 
 use crate::certs::{self, Decision, Stored};
+use crate::lenient::{self, Lenient};
 use crate::secrets::Secrets;
 use crate::tls::CertSlot;
 
@@ -66,11 +66,11 @@ pub async fn manage(
     metrics: CertMetrics,
 ) {
     let secrets = Secrets::new(client.clone(), &config.namespace);
-    let configurations = Api::<MutatingWebhookConfiguration>::all(client);
+    let configurations = Api::<Lenient<MutatingWebhookConfiguration>>::all(client.clone());
     // Any change of the configuration, made by anyone, triggers a pass at once (INJ-20).
     let changed = Arc::new(Notify::new());
     tokio::spawn(watch_configuration(
-        configurations.clone(),
+        client,
         config.configuration.clone(),
         changed.clone(),
     ));
@@ -90,13 +90,13 @@ pub async fn manage(
 }
 
 /// Wakes `changed` each time the configuration `name` is seen, created or modified.
-async fn watch_configuration(
-    configurations: Api<MutatingWebhookConfiguration>,
-    name: String,
-    changed: Arc<Notify>,
-) {
-    let config = watcher::Config::default().fields(&format!("metadata.name={name}"));
-    let mut events = std::pin::pin!(watcher::watcher(configurations, config).default_backoff());
+async fn watch_configuration(client: kube::Client, name: String, changed: Arc<Notify>) {
+    let config = Config::default().fields(&format!("metadata.name={name}"));
+    let mut events = std::pin::pin!(lenient::watch::<MutatingWebhookConfiguration>(
+        client,
+        &(),
+        config
+    ));
     while let Some(event) = events.next().await {
         match event {
             Ok(Event::Apply(_) | Event::InitApply(_)) => changed.notify_one(),
@@ -108,7 +108,7 @@ async fn watch_configuration(
 
 async fn reconcile(
     secrets: &Secrets,
-    configurations: &Api<MutatingWebhookConfiguration>,
+    configurations: &Api<Lenient<MutatingWebhookConfiguration>>,
     config: &CertConfig,
     slot: &CertSlot,
     metrics: &CertMetrics,
@@ -148,14 +148,16 @@ async fn reconcile(
 
 /// Sets the `caBundle` of every webhook of the configuration to `ca`, when it differs.
 async fn publish_ca(
-    configurations: &Api<MutatingWebhookConfiguration>,
+    configurations: &Api<Lenient<MutatingWebhookConfiguration>>,
     name: &str,
     ca: &[u8],
 ) -> Result<(), String> {
     let current = configurations
         .get(name)
         .await
-        .map_err(|e| format!("read webhook configuration: {e}"))?;
+        .map_err(|e| format!("read webhook configuration: {e}"))?
+        .read()
+        .ok_or("the webhook configuration is not readable")?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(ca);
     let operations: Vec<_> = current
         .webhooks

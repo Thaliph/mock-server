@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 
 use tokio::sync::OnceCell;
 
+use crate::lenient::Lenient;
 use crate::store::{ReadError, Store, valid_name};
 use crate::workloads::WorkloadCache;
 
@@ -206,7 +207,11 @@ impl StatusSink for KubeSink {
                 "v1alpha1",
                 "MimicWorkload",
             ));
-            let api = Api::<DynamicObject>::namespaced_with(client.clone(), namespace, &resource);
+            let api = Api::<Lenient<DynamicObject>>::namespaced_with(
+                client.clone(),
+                namespace,
+                &resource,
+            );
             let body = status_body(name, discovery, mode, mock, applied);
             api.patch_status(name, &apply_params(), &Patch::Apply(&body))
                 .await

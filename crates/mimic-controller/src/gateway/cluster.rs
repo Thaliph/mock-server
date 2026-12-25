@@ -13,6 +13,7 @@ use mimic_core::gateway::input::ObjectKind;
 use serde_json::Value;
 use tokio::sync::OnceCell;
 
+use crate::lenient::Lenient;
 use crate::mesh::watch::gateway_api;
 
 /// The field manager of every apply of the gateway reconciler.
@@ -128,7 +129,8 @@ fn object_api(kind: ObjectKind) -> ApiResource {
     ApiResource::from_gvk(&GroupVersionKind::gvk(group, version, kind.as_str()))
 }
 
-fn json(object: DynamicObject) -> Result<Value, ApiError> {
+fn json(object: Lenient<DynamicObject>) -> Result<Value, ApiError> {
+    let object = object.read().ok_or_else(ApiError::unavailable)?;
     serde_json::to_value(object).map_err(|_| ApiError::unavailable())
 }
 
@@ -147,7 +149,11 @@ impl KubeCluster {
         self.client.get().cloned().ok_or_else(ApiError::unavailable)
     }
 
-    fn objects(&self, kind: ObjectKind, namespace: &str) -> Result<Api<DynamicObject>, ApiError> {
+    fn objects(
+        &self,
+        kind: ObjectKind,
+        namespace: &str,
+    ) -> Result<Api<Lenient<DynamicObject>>, ApiError> {
         Ok(Api::namespaced_with(
             self.client()?,
             namespace,
@@ -224,7 +230,7 @@ impl Cluster for KubeCluster {
             let client = self.client()?;
             let (api, name) = match target {
                 StatusTarget::Gateway { namespace, name } => (
-                    Api::<DynamicObject>::namespaced_with(
+                    Api::<Lenient<DynamicObject>>::namespaced_with(
                         client,
                         namespace,
                         &gateway_api("v1", "Gateway"),
@@ -232,7 +238,10 @@ impl Cluster for KubeCluster {
                     name,
                 ),
                 StatusTarget::Class { name } => (
-                    Api::<DynamicObject>::all_with(client, &gateway_api("v1", "GatewayClass")),
+                    Api::<Lenient<DynamicObject>>::all_with(
+                        client,
+                        &gateway_api("v1", "GatewayClass"),
+                    ),
                     name,
                 ),
             };

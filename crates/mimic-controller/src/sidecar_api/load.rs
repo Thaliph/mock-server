@@ -12,9 +12,7 @@ use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use k8s_openapi::api::discovery::v1::EndpointSlice;
-use kube::api::Api;
-use kube::runtime::WatchStreamExt;
-use kube::runtime::watcher::{self, Event};
+use kube::runtime::watcher::{Config, Event};
 use mimic_core::identity::generated_suffix;
 use mimic_core::load::gate::{Target, targets};
 use mimic_core::load::job::job_name;
@@ -27,6 +25,7 @@ use super::{
     Caller, FORBIDDEN, NOT_FOUND, Peer, Refusal, ReviewCache, Reviewer, SidecarApi, TOO_LARGE,
     UNAVAILABLE, content_length, invalid, read_exact, valid_name,
 };
+use crate::lenient;
 use crate::store::StoreError;
 use crate::store::load::{MAX_POST, StoredPost};
 
@@ -162,9 +161,11 @@ const REASONS: [&str; 4] = ["Completed", "ModeLeft", "Unverified", "NoTargets"];
 
 /// Keeps `cache` in line with the `EndpointSlice`s of the cluster, for ever.
 pub async fn watch_slices(client: kube::Client, cache: Arc<SliceCache>) {
-    let api = Api::<EndpointSlice>::all(client);
-    let mut events =
-        std::pin::pin!(watcher::watcher(api, watcher::Config::default()).default_backoff());
+    let mut events = std::pin::pin!(lenient::watch::<EndpointSlice>(
+        client,
+        &(),
+        Config::default()
+    ));
     // A relist replaces the whole content: slices deleted meanwhile must not stay.
     let mut listing: Vec<EndpointSlice> = Vec::new();
     while let Some(event) = events.next().await {

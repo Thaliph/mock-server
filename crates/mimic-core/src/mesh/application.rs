@@ -5,6 +5,7 @@
 //! `tests/fixtures/mesh-application.json` has the rows that test the two.
 
 use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 
 use crate::asset::subdomain;
 
@@ -32,7 +33,7 @@ pub fn application_of(pod: &Pod) -> Result<Option<String>, InvalidName> {
     }
     let name = deployment_of(pod)
         .or_else(|| replica_set_without(pod, ROLLOUT_HASH_LABEL))
-        .or_else(|| controller_of(pod, "StatefulSet"));
+        .or_else(|| owner_of(pod, "StatefulSet"));
     match name {
         Some(name) if !subdomain(name) => Err(InvalidName),
         name => Ok(name.map(str::to_string)),
@@ -48,21 +49,23 @@ pub(crate) fn deployment_of(pod: &Pod) -> Option<&str> {
 /// `<name>`, if the controlling ReplicaSet of `pod` is `<name>-<h>` and `<h>` is its label
 /// `hash_label`.
 fn replica_set_without<'a>(pod: &'a Pod, hash_label: &str) -> Option<&'a str> {
-    let owner = controller_of(pod, "ReplicaSet")?;
+    let owner = owner_of(pod, "ReplicaSet")?;
     let hash = label_of(pod, hash_label)?;
     let name = owner.strip_suffix(hash)?.strip_suffix('-')?;
     (!hash.is_empty() && !name.is_empty()).then_some(name)
 }
 
-/// The name of the controlling owner of `pod`, if it has this `kind` and the group `apps`.
-fn controller_of<'a>(pod: &'a Pod, kind: &str) -> Option<&'a str> {
-    let owner = pod
-        .metadata
-        .owner_references
-        .as_ref()?
-        .iter()
-        .find(|o| o.controller == Some(true))?;
-    (owner.kind == kind && owner.api_version.starts_with("apps/")).then_some(owner.name.as_str())
+/// The controlling owner of an object, if it has the group `apps`. No rule reads another owner.
+pub fn controller_of(meta: &ObjectMeta) -> Option<&OwnerReference> {
+    let mut owners = meta.owner_references.iter().flatten();
+    let owner = owners.find(|o| o.controller == Some(true))?;
+    owner.api_version.starts_with("apps/").then_some(owner)
+}
+
+/// The name of the controlling owner of `pod`, if it has this `kind`.
+fn owner_of<'a>(pod: &'a Pod, kind: &str) -> Option<&'a str> {
+    let owner = controller_of(&pod.metadata)?;
+    (owner.kind == kind).then_some(owner.name.as_str())
 }
 
 fn label_of<'a>(pod: &'a Pod, key: &str) -> Option<&'a str> {

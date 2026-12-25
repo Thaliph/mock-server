@@ -4,15 +4,21 @@
 //! nothing that a user can make large stays in memory.
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
+use mimic_core::asset::subdomain;
 use mimic_core::gateway::GATEWAY_LABEL;
 use mimic_core::inject::{APPLICATION_MARK, PLAIN_PROBES_ANNOTATION, RECEIVER_MARK};
-use mimic_core::mesh::application::{DEPLOYMENT_HASH_LABEL, ROLLOUT_HASH_LABEL};
+use mimic_core::mesh::application::{DEPLOYMENT_HASH_LABEL, ROLLOUT_HASH_LABEL, controller_of};
 
 use super::convert::{Key, key};
-use crate::workloads::valid_subdomain;
 
 /// The pods that did not end. Kubernetes can give the address of an ended pod to another pod.
 pub(super) const RUNNING: &str = "status.phase!=Succeeded,status.phase!=Failed";
+
+/// The pods of one page of the list. Kubernetes permits 256 KiB of annotations for each pod, and
+/// `kube` holds a whole page several times at once: its bytes, its text and its objects. Thus the
+/// page has a bound of 13 MiB here, and not the 128 MiB of the default page of 500 pods: the memory
+/// limit of the controller is 768 MiB.
+pub(super) const PAGE: u32 = 50;
 
 /// The part of `mimic.platform.io/plain-probes` that is kept, in bytes.
 pub(super) const PLAIN_PROBES_MAX: usize = 1024;
@@ -62,17 +68,12 @@ pub(super) fn convert(meta: &ObjectMeta) -> Option<(Key, Pod)> {
             .as_ref()
             .map_or(0, |t| t.0.as_second()),
         application: annotation(APPLICATION_MARK)
-            .filter(|name| valid_subdomain(name))
+            .filter(|name| subdomain(name))
             .cloned(),
         receiver: label(RECEIVER_MARK),
         plain_probes: annotation(PLAIN_PROBES_ANNOTATION)
             .map(|list| list[..list.floor_char_boundary(PLAIN_PROBES_MAX)].to_string()),
-        owner: meta
-            .owner_references
-            .iter()
-            .flatten()
-            .find(|o| o.controller == Some(true))
-            .and_then(owner),
+        owner: controller_of(meta).and_then(owner),
         template_hash: label(DEPLOYMENT_HASH_LABEL),
         rollout_hash: label(ROLLOUT_HASH_LABEL),
         gateway: label(GATEWAY_LABEL),
@@ -86,8 +87,7 @@ fn owner(reference: &OwnerReference) -> Option<Owner> {
         "StatefulSet" => OwnerKind::StatefulSet,
         _ => return None,
     };
-    let apps = reference.api_version.starts_with("apps/");
-    (apps && valid_subdomain(&reference.name)).then(|| Owner {
+    subdomain(&reference.name).then(|| Owner {
         kind,
         name: reference.name.clone(),
     })
