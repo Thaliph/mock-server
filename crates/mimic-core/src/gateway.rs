@@ -14,6 +14,7 @@ pub mod edge;
 pub mod host;
 pub mod input;
 pub mod objects;
+pub mod redirect;
 pub mod status;
 pub mod table;
 pub mod view;
@@ -36,6 +37,8 @@ mod tests_names;
 mod tests_objects;
 #[cfg(test)]
 mod tests_prop;
+#[cfg(test)]
+mod tests_redirect;
 #[cfg(test)]
 mod tests_status;
 #[cfg(test)]

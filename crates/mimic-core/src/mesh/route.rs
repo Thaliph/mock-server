@@ -11,11 +11,16 @@ use super::input::{
 };
 use crate::condition::{Condition, bounded};
 mod apply;
+mod redirect;
 mod table;
+#[cfg(test)]
+mod tests_redirect;
 #[cfg(test)]
 mod tests_table;
 
 pub use apply::{FieldList, Pick, draw};
+pub use redirect::RedirectView;
+pub(crate) use redirect::{PREFIX, check as check_redirect, prefix as redirect_prefix};
 pub use table::{Matches, RequestParts, Table, split_target};
 #[cfg(test)]
 pub(crate) use table::{count_steps, route_holds, take_steps};
@@ -99,6 +104,9 @@ pub struct MirrorView {
 pub struct FiltersView {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mirrors: Vec<MirrorView>,
+    /// Only in a gateway view (§7.10 "Redirects").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect: Option<RedirectView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_headers: Option<ModifierView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -321,10 +329,36 @@ impl Resolver<'_> {
     }
 }
 
-/// Compiles `route` against the Services of the cluster and its `ReferenceGrant`s (`None`: the
-/// CRD is not installed).
+/// The kind of parent a route is compiled for: a Gateway answers redirects, a Service does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Parent {
+    Service,
+    Gateway,
+}
+
+/// Compiles `route` for its Service parents, against the Services of the cluster and its
+/// `ReferenceGrant`s (`None`: the CRD is not installed).
 pub fn compile(route: &Route, services: &[Service], grants: Option<&[ReferenceGrant]>) -> Compiled {
-    let unsupported = first_unsupported(route);
+    compile_as(Parent::Service, route, services, grants)
+}
+
+/// Like [`compile`], for the Gateway parents of `route` (§7.10 "Redirects"): the result attaches to
+/// no Service and has no Service parent. `gateway::attach` finds the listeners.
+pub fn compile_for_gateway(
+    route: &Route,
+    services: &[Service],
+    grants: Option<&[ReferenceGrant]>,
+) -> Compiled {
+    compile_as(Parent::Gateway, route, services, grants)
+}
+
+fn compile_as(
+    parent: Parent,
+    route: &Route,
+    services: &[Service],
+    grants: Option<&[ReferenceGrant]>,
+) -> Compiled {
+    let unsupported = first_unsupported(parent, route);
     let mut resolver = Resolver {
         route,
         services,
@@ -356,7 +390,7 @@ pub fn compile(route: &Route, services: &[Service], grants: Option<&[ReferenceGr
     let mut parents = vec![];
     let mut attachments: BTreeMap<String, Option<BTreeSet<u16>>> = BTreeMap::new();
     for (index, p) in route.parents.iter().enumerate() {
-        if !p.group.is_empty() || p.kind != "Service" {
+        if parent == Parent::Gateway || !p.group.is_empty() || p.kind != "Service" {
             continue;
         }
         let ns = p.namespace.as_deref().unwrap_or(&route.namespace);
@@ -416,8 +450,9 @@ pub fn compile(route: &Route, services: &[Service], grants: Option<&[ReferenceGr
     }
 }
 
-fn compile_rule(rule: &RouteRule, resolver: &mut Resolver) -> RuleView {
-    let matches = if rule.matches.is_empty() {
+/// The matches of a rule as the view carries them; a rule without one matches every path.
+fn rule_matches(rule: &RouteRule) -> Vec<MatchView> {
+    if rule.matches.is_empty() {
         vec![MatchView {
             path: Some(PathView {
                 kind: "PathPrefix".into(),
@@ -427,7 +462,11 @@ fn compile_rule(rule: &RouteRule, resolver: &mut Resolver) -> RuleView {
         }]
     } else {
         rule.matches.iter().map(match_view).collect()
-    };
+    }
+}
+
+fn compile_rule(rule: &RouteRule, resolver: &mut Resolver) -> RuleView {
+    let matches = rule_matches(rule);
     let backends = rule
         .backend_refs
         .iter()
@@ -464,6 +503,9 @@ fn compile_rule(rule: &RouteRule, resolver: &mut Resolver) -> RuleView {
                     &mut filters.response_headers,
                     f.response_header_modifier.as_ref(),
                 );
+            }
+            "RequestRedirect" => {
+                filters.redirect = f.request_redirect.as_ref().map(RedirectView::new);
             }
             "RequestMirror" => {
                 let Some(m) = &f.request_mirror else { continue };
@@ -607,7 +649,7 @@ pub(super) fn refused_header(name: &str) -> bool {
 }
 
 /// The path of the first field the controller cannot program, `None` when it can program all.
-fn first_unsupported(route: &Route) -> Option<String> {
+fn first_unsupported(parent: Parent, route: &Route) -> Option<String> {
     if route.oversize {
         return Some("route larger than 64 KiB".into());
     }
@@ -630,19 +672,22 @@ fn first_unsupported(route: &Route) -> Option<String> {
         {
             return Some(path.clone());
         }
-        if let Some(path) = rule_unsupported(i, rule) {
+        if let Some(path) = rule_unsupported(parent, i, rule) {
             return Some(path);
         }
     }
     unknown.map(|(_, path)| path.clone())
 }
 
-fn rule_unsupported(i: usize, rule: &RouteRule) -> Option<String> {
+fn rule_unsupported(parent: Parent, i: usize, rule: &RouteRule) -> Option<String> {
     let at = format!("rules[{i}]");
     if let Some(j) = rule.backend_refs.iter().position(|b| b.has_filters) {
         return Some(format!("{at}.backendRefs[{j}].filters"));
     }
     for (j, f) in rule.filters.iter().enumerate() {
+        if f.kind == "RequestRedirect" && parent == Parent::Gateway {
+            continue;
+        }
         if let Some(path) = filter_unsupported(&format!("{at}.filters[{j}]"), f) {
             return Some(path);
         }
@@ -653,6 +698,9 @@ fn rule_unsupported(i: usize, rule: &RouteRule) -> Option<String> {
         }
     }
     if let Some(path) = value_unsupported(&at, rule) {
+        return Some(path);
+    }
+    if let Some(path) = redirect::unsupported(&at, rule, &rule_matches(rule)) {
         return Some(path);
     }
     for (field, value) in [

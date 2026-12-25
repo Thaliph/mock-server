@@ -13,8 +13,9 @@ use kube::api::DynamicObject;
 use mimic_core::mesh::input::{
     AbortSpec, AdmissionSpec, BackendRef, BreakerSpec, Config, DelaySpec, Destination, Endpoint,
     EndpointSlice, FaultSpec, GATEWAY_GROUP, GrantFrom, GrantTo, HeaderModifier, Mirror, NameMatch,
-    OutlierSpec, ParentRef, PathMatch, ReferenceGrant, RetryBudgetSpec, Route, RouteFilter,
-    RouteMatch, RouteRule, Service, ServicePort, SlicePort, Target, TargetKind, TargetPort,
+    OutlierSpec, ParentRef, PathMatch, Redirect, RedirectPath, ReferenceGrant, RetryBudgetSpec,
+    Route, RouteFilter, RouteMatch, RouteRule, Service, ServicePort, SlicePort, Target, TargetKind,
+    TargetPort,
 };
 use mimic_core::mesh::route::duration_ms;
 use serde_json::Value;
@@ -324,6 +325,9 @@ const FILTER_FIELDS: [&str; 7] = [
     "extensionRef",
 ];
 
+const REDIRECT_FIELDS: [&str; 5] = ["scheme", "hostname", "path", "port", "statusCode"];
+const REDIRECT_PATH_FIELDS: [&str; 3] = ["type", "replaceFullPath", "replacePrefixMatch"];
+
 /// The paths of the fields an object has besides `known`, under `at`.
 pub(crate) fn unknown(value: &Value, at: &str, known: &[&str], out: &mut Vec<String>) {
     let Some(object) = value.as_object() else {
@@ -401,6 +405,24 @@ fn mirror(value: &Value) -> Mirror {
     }
 }
 
+fn redirect(value: &Value) -> Redirect {
+    Redirect {
+        scheme: text(value, "scheme"),
+        hostname: text(value, "hostname"),
+        path: value.get("path").map(|p| {
+            let kind = text(p, "type").unwrap_or_default();
+            let value = match kind.as_str() {
+                "ReplaceFullPath" => text(p, "replaceFullPath"),
+                "ReplacePrefixMatch" => text(p, "replacePrefixMatch"),
+                _ => None,
+            };
+            RedirectPath { kind, value }
+        }),
+        port: value.get("port").map(bounded),
+        status: value.get("statusCode").map(bounded),
+    }
+}
+
 fn filter(value: &Value, at: &str, out: &mut Vec<String>) -> RouteFilter {
     unknown(value, at, &FILTER_FIELDS, out);
     let member = |field: &str| value.get(field);
@@ -412,6 +434,13 @@ fn filter(value: &Value, at: &str, out: &mut Vec<String>) -> RouteFilter {
             out,
         );
     }
+    if let Some(r) = member("requestRedirect") {
+        let at = format!("{at}.requestRedirect");
+        unknown(r, &at, &REDIRECT_FIELDS, out);
+        if let Some(p) = r.get("path") {
+            unknown(p, &format!("{at}.path"), &REDIRECT_PATH_FIELDS, out);
+        }
+    }
     for field in ["requestHeaderModifier", "responseHeaderModifier"] {
         if let Some(m) = member(field) {
             unknown(m, &format!("{at}.{field}"), &["set", "add", "remove"], out);
@@ -422,6 +451,7 @@ fn filter(value: &Value, at: &str, out: &mut Vec<String>) -> RouteFilter {
         request_header_modifier: member("requestHeaderModifier").map(modifier),
         response_header_modifier: member("responseHeaderModifier").map(modifier),
         request_mirror: member("requestMirror").map(mirror),
+        request_redirect: member("requestRedirect").map(redirect),
     }
 }
 

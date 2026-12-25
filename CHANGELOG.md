@@ -9,6 +9,8 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **Gateway.** An `HTTPRoute` rule can have the filter `RequestRedirect`, for example to send HTTP to HTTPS. The gateway
+  answers the client itself. The sidecars still refuse a route with this filter.
 - **Gateway (#816).** The `HTTPS` listeners serve HTTP/2, so browsers and gRPC clients can use them. A backend that knows
   only HTTP/1.1 needs no change: the gateway sends it HTTP/1.1. A Service port with
   `appProtocol: kubernetes.io/h2c` gets HTTP/2 from the gateway, for each client.

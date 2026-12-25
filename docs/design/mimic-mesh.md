@@ -362,7 +362,8 @@ explorer UI (§17.2) shows outbound authorities that look like Services of other
   `backendRefs` (Service-level canary: `cart-v1` 90, `cart-v2` 10); filters
   `RequestHeaderModifier` and `ResponseHeaderModifier` (Core), `RequestMirror`; `timeouts.request`
   and `timeouts.backendRequest`. A route using anything else (`RegularExpression` matches,
-  `URLRewrite`, `RequestRedirect`, `CORS`, `ExtensionRef`) is **not programmed**: its parent
+  `URLRewrite`, `RequestRedirect` (a Gateway parent supports it, `docs/SPEC.md` §7.10),
+  `CORS`, `ExtensionRef`) is **not programmed**: its parent
   status gets `Accepted: False`, reason `UnsupportedValue`, a message naming the field, and the
   Service keeps its default behaviour. `retry` (promoted to Standard in v1.7.0, released
   2026-10-29: `codes`, `attempts`, `backoff`) is ignored with condition message `retry is

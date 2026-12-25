@@ -218,6 +218,7 @@ fn route_of() -> impl Strategy<Value = Route> {
                     kind: "RequestMirror".into(),
                     request_header_modifier: None,
                     response_header_modifier: None,
+                    request_redirect: None,
                     request_mirror: Some(Mirror {
                         group: String::new(),
                         kind: "Service".into(),

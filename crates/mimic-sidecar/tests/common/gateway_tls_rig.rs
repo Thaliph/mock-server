@@ -396,7 +396,7 @@ impl RawBackend {
                     &format!("x-mimic-error: overloaded\r\nx-mimic-endpoint: {pod}\r\n"),
                     "",
                 ),
-                "/hold" => {
+                "/hold" | "/app/hold" => {
                     let _ = tcp.read(&mut [0u8; 1]).await;
                     return;
                 }

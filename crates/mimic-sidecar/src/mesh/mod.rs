@@ -49,7 +49,8 @@ pub(crate) use router::{Backend, Router};
 pub(crate) use serve::take_examined;
 pub(crate) use serve::{
     Ended, Head, MeshBody, REFUSAL_LINGER, REFUSED, RouteExec, Serving, answer, execute_route,
-    field_list, head_kind, own_answer, request_parts, serve, strip_headers, strip_hop_by_hop,
+    field_list, head_kind, own_answer, redirect_answer, request_parts, serve, strip_headers,
+    strip_hop_by_hop,
 };
 
 const MESH_VAR: &str = "MIMIC_MESH";

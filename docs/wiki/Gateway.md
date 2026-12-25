@@ -157,6 +157,45 @@ this one.
 The gateway ignores every other value of `appProtocol`. The sidecars ignore the field: they keep the protocol of the
 application.
 
+### Redirects
+
+A rule with the filter `RequestRedirect` answers the client with a redirect. No request goes to a backend. This route
+sends each request of the `http` listener to HTTPS:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: to-https, namespace: shop}
+spec:
+  parentRefs: [{name: web, sectionName: http}]
+  hostnames: [shop.example.com]
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect: {scheme: https, statusCode: 301}
+```
+
+| Field of `requestRedirect` | Values | Without the field |
+|---|---|---|
+| `scheme` | `http`, `https` | the scheme of the listener |
+| `hostname` | a DNS name, without a wildcard | the host of the request |
+| `port` | 1 to 65535 | the well-known port of `scheme`, else the port of the listener |
+| `statusCode` | 301, 302, 303, 307, 308 | 302 |
+| `path` | `ReplaceFullPath` or `ReplacePrefixMatch`: empty, or a path that starts with `/`. At most 1024 bytes of printable ASCII, without a space, `?`, `#` and `\` | the path of the request |
+
+- The query of the request stays in the `Location`.
+- The rule must have no `backendRefs`, no `RequestMirror` and no second redirect.
+- `ReplacePrefixMatch` needs exactly one match, of type `PathPrefix`.
+- A `ResponseHeaderModifier` applies to the answer, but it cannot change `Location`.
+- The controller refuses another value with `Accepted: False`, `UnsupportedValue`, and the path of the field.
+- The sidecars do not support this filter. A route with a Service parent and a redirect is not programmed for that parent.
+- `mimic_mesh_requests_total` counts the redirects with `backend="redirect"`. The gateway writes at most 10 access lines
+  for them each second.
+- A request whose `Location` would be longer than 16 KiB gets `414`.
+
+> **Port of the `Location`.** A Service or a load balancer can map port 443 to another listener port. With `scheme: https`
+> and no `port`, the `Location` has no port, so the client uses 443. Set `port` if the clients use another port.
+
 ### Which routes attach: `allowedRoutes`
 
 A listener decides which namespaces can attach routes to it with `allowedRoutes.namespaces.from`:
@@ -658,8 +697,8 @@ The listeners face clients that mimic does not trust, so they have bounds:
 | Idle keep-alive connection | closed after `MIMIC_GATEWAY_IDLE_TIMEOUT` (default `60s`), once the connection has had its first answer |
 | HTTP/2 | 8 concurrent streams (one connection holds at most 8 routed requests, #765), a 64 KiB header list, connection and stream windows of 64 KiB, adaptive windows off, a 16 KiB send buffer, read backpressure while kernel writes stall, the reset-flood limits of `hyper`, and a budget of 100 requests that the client resets or breaks, or that an HTTP/1.1 backend answers before the end of the body, for each connection, plus 10 each second (over it, the connection closes with the INFO line `the client reset or did not end too many requests`) |
 
-The refusals of the gateway (`no-route`, `invalid-request` and `unsupported`) write at most 10 access lines per second
-for each reason, so a flood of bad requests writes one WARN `refusal log limit reached` with the count of the lines not
+The refusals of the gateway (`no-route`, `invalid-request`, `unsupported` and `misdirected`) and its redirects write at
+most 10 access lines per second for each reason (`redirect` for the redirects), so a flood of bad requests writes one WARN `refusal log limit reached` with the count of the lines not
 written ([Access logs](Access-logs#what-the-lines-do-not-tell)).
 
 The controller sets only `MIMIC_ROLE`, `MIMIC_GATEWAY_PORTS`, `MIMIC_LOG`, `MIMIC_MAX_CONNECTIONS`,

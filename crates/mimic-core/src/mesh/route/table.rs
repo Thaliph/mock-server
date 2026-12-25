@@ -188,13 +188,17 @@ pub(crate) fn take_steps() -> u64 {
     STEPS.with(|s| s.replace(0))
 }
 
+/// What a `PathPrefix` match compares: its value without its one trailing `/`.
+pub(super) fn match_prefix(value: &str) -> &str {
+    value.strip_suffix('/').unwrap_or(value)
+}
+
 fn entry(route: usize, rule: usize, m: &MatchView) -> Entry {
     let path = m.path.as_ref().map(|p| {
         if p.kind == "Exact" {
             PathItem::Exact(p.value.clone())
         } else {
-            let value = p.value.strip_suffix('/').unwrap_or(&p.value);
-            PathItem::Prefix(value.to_string())
+            PathItem::Prefix(match_prefix(&p.value).to_string())
         }
     });
     // Only the first item of a name counts (the Gateway API ignores the next ones).

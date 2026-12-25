@@ -31,8 +31,8 @@ use mimic_core::mesh::retry::{
     Decision, Failure, Outcome, Planner, Refusal, Verdict, classify, delay, trusted,
 };
 use mimic_core::mesh::route::{
-    FieldList, FiltersView, MirrorView, Pick, RequestParts, RouteView, TimeoutsView, draw,
-    split_target,
+    FieldList, FiltersView, MirrorView, ModifierView, Pick, RequestParts, RouteView, TimeoutsView,
+    draw, split_target,
 };
 use mimic_core::mesh::timeout::{self, Deadline, Kind};
 use mimic_core::proxy::authority::status_class;
@@ -43,7 +43,7 @@ use tokio::time::Sleep;
 use super::dial::CLUSTER_CONNECT_TIMEOUT;
 use super::framing;
 use super::gate::{Gate, Progress};
-use super::metrics::{Call, INVALID_BACKEND, NO_BACKEND};
+use super::metrics::{Call, INVALID_BACKEND, NO_BACKEND, REDIRECT_BACKEND};
 use super::pool::{self, Lease, Protocol, Sent};
 use super::replay::{Attempt, Held, Source, Whole};
 use super::router::{Backend, InFlight, Permit, Plan, Routed, Slot};
@@ -1502,6 +1502,36 @@ pub(crate) fn own_answer(
     answer(status, reason, close)
 }
 
+/// The answer of a rule with a redirect (spec §7.10 "Redirects"): the modifier of the rule does
+/// not change `Location`.
+pub(crate) fn redirect_answer(
+    router: &super::Router,
+    tracker: Tracker,
+    (service, route): (&str, &str),
+    (status, location): (StatusCode, HeaderValue),
+    modifier: Option<&ModifierView>,
+    close: bool,
+    began: Instant,
+) -> Response<MeshBody> {
+    count_request(
+        router,
+        service,
+        route,
+        REDIRECT_BACKEND,
+        status,
+        None,
+        began,
+    );
+    tracker.redirected(status.as_u16());
+    let mut response = empty(status, close);
+    let headers = response.headers_mut();
+    if let Some(modifier) = modifier {
+        modifier.apply(&mut Fields(headers));
+    }
+    headers.insert(header::LOCATION, location);
+    response
+}
+
 fn count_request(
     router: &super::Router,
     service: &str,
@@ -2184,10 +2214,17 @@ pub(crate) fn request_parts<'a>(
 
 /// An answer of the sidecar: `x-mimic-error` and no body. With `close` the connection ends.
 pub(crate) fn answer(status: StatusCode, reason: Reason, close: bool) -> Response<MeshBody> {
+    let mut response = empty(status, close);
+    let reason = HeaderValue::from_static(reason.as_str());
+    response.headers_mut().insert("x-mimic-error", reason);
+    response
+}
+
+/// An answer of mimic without a body.
+fn empty(status: StatusCode, close: bool) -> Response<MeshBody> {
     let mut response = Response::new(MeshBody::empty());
     *response.status_mut() = status;
     let headers = response.headers_mut();
-    headers.insert("x-mimic-error", HeaderValue::from_static(reason.as_str()));
     // A `204` or a `304` has no content and no `content-length` (RFC 9110 §8.6).
     if status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));

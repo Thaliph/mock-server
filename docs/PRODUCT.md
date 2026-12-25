@@ -93,7 +93,7 @@ order:
    Discovery and mock must continue to work.
 4. Add authorization policies by identity, then by method and path, with a mode that only reports.
 5. Include the calls between namespaces in the mesh by default. Today a workload must declare them.
-6. Complete the gateway: HTTP/2 over TLS (#816) and redirects.
+6. Complete the gateway: HTTP/2 over TLS (#816) and redirects. Both are delivered.
 7. Prove that application traces cross mimic (#876). Done, but not with a real Dynatrace: it needs a tenant.
 8. Make the format of the custom resources stable. They are `v1alpha1` today. The contract is `docs/SPEC.md` §7.16. The freeze
    waits for the fields of the items 3 to 5.
