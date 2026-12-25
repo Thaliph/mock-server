@@ -1402,7 +1402,7 @@ webhooks:
 ---
 # Source: mimic/templates/mesh-marks.yaml
 # The marks of the mesh on the pods (spec §7.13 "Marks"): a mark must be the one that mimic writes, and it never
-# changes. The policy applies to each user. The controller reads the identity of a pod from these marks.
+# changes. The policy applies to each user, except the bindings of mesh.trustedSchedulers. The controller reads the identity of a pod from these marks.
 #
 # No encryption is delivered yet: no pod has the receiver mark mimic.platform.io/mesh-tls, and the policy refuses it.
 apiVersion: admissionregistration.k8s.io/v1

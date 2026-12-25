@@ -8866,7 +8866,8 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
     `create` and no `delete` on it. The record uses the existing rule for the Secret `<release>-tls-ca`.
 
   (Delivered with step 3) The `ValidatingAdmissionPolicy` `<release>-mesh-marks` (§7.13 "Marks") has `failurePolicy: Fail` and the action
-  `Deny`. It applies to each user, not to the controller only, and not in the namespaces that the webhook excludes. The sentence "No access to pods or other Secrets" below
+  `Deny`. It applies to each user, not to the controller only, and not in the namespaces that the webhook excludes. It does
+  not check the bindings of the users in `mesh.trustedSchedulers`, which is empty by default. The sentence "No access to pods or other Secrets" below
   then has these two exceptions. The private key of the authority exists only in its Secret and in the memory of the
   controller. A leaf key exists only in the memory of its process.
 - Every pod mimic owns runs with `runAsNonRoot`, `readOnlyRootFilesystem`, all capabilities

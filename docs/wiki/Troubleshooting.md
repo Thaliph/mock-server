@@ -17,18 +17,32 @@ Check the annotation: `kubectl -n demo get pod <pod> -o jsonpath='{.metadata.ann
 
 **A pod has the annotation `mimic.platform.io/mesh-skipped: invalid-application`.** The label
 `mimic.platform.io/application` of its pod template is not a valid name. The pod has its sidecar, and its mode does not
-change. Today this has no other effect. Write a DNS-1123 name, for example `cart`, or remove the label. Then restart the
-Deployment.
+change. Write a DNS-1123 name, for example `cart`, or remove the label. Then restart the Deployment.
 
 **The API server refuses a pod or a change with `mesh marks: ...`.** The policy `mimic-mesh-marks` protects the keys that
 [mimic writes](Configuration#labels-and-annotations-of-a-pod).
 
 | The message names | What to do |
 |---|---|
-| `only mimic writes the annotation mimic.platform.io/mesh-application`, or `must be the application of the pod` | Remove the annotation from the manifest or the pod template. A copy of a running pod often has it. |
+| `only mimic writes the annotation mimic.platform.io/mesh-application`, or `must be the application of the pod` | Remove the annotation from the manifest or the pod template. A copy of a running pod often has it. If you use `kubectl debug --copy-to`, see below. |
 | `no pod can have the label mimic.platform.io/mesh-tls yet` | Remove the label from the manifest or the pod template. |
 | `of a pod cannot change`, or `of a pod with a mark cannot change` | Change the pod template, and restart the workload. Do not change the running pod. |
-| `a binding cannot hold a mark` | Your scheduler copies labels or annotations into its bindings. Configure it to leave out these keys. |
+| `a binding cannot hold a mark` | Your scheduler copies the annotations of the pod to its binding, and the pod stays `Pending`. Volcano does this. Add the user of the scheduler to [`mesh.trustedSchedulers`](Configuration#helm-values). |
+
+When the webhook sees a new pod, it corrects these keys before the policy reads them. Thus the policy refuses a new pod in
+three cases:
+
+- the controller does not answer;
+- the namespace and the pod do not have the label `mimic.platform.io/inject`;
+- the pod has this label with the value `disabled`.
+
+**`kubectl debug --copy-to` is refused with `mesh marks: ...`.** With the profile `legacy`, `kubectl` copies the annotations of the
+pod, but not its labels and its owner. In a namespace without the label `mimic.platform.io/inject`, the webhook is not called for this
+copy. Use the profile `general`, which does not copy the annotations:
+
+```bash
+kubectl -n <namespace> debug <pod> --copy-to=<new name> --image=<image> --profile=general -it
+```
 
 **ReplicaSet shows `FailedCreate` ... `violates PodSecurity "baseline"` (or `restricted`).**
 `mimic-init` needs `NET_ADMIN`/`NET_RAW`. Set `pod-security.kubernetes.io/enforce=privileged` on the
@@ -81,9 +95,9 @@ TLS seed. It does not need Valkey. Logs: `webhook certificate not in place yet`,
 injects pods. Pushes get `503`. Check Valkey: `kubectl -n mimic-system get pods,pvc`; a Valkey stuck
 Pending usually has no StorageClass.
 
-**The log shows `mesh authority not ready`.** The controller cannot use the Secret `mimic-mesh-ca`. Today this has no
-effect on the traffic: the encryption of the mesh is not delivered. The controller stays Ready and injects pods. It
-never creates a second authority while the record of the first one exists. Do not remove the record before the steps of
+**The log shows `mesh authority not ready`.** The controller cannot use the Secret `mimic-mesh-ca`. It stays Ready and
+injects pods. [Mesh](Mesh#what-is-coming) tells what uses this Secret today. The controller never creates a second
+authority while the record of the first one exists. Do not remove the record before the steps of
 [the restore](Operations#restore-the-authority-of-the-mesh) tell you to. `reason` gives the cause, and `error` gives the detail:
 
 | `reason` | Cause | What to do |

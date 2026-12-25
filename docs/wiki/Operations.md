@@ -485,8 +485,8 @@ that dies without `SIGTERM` loses its unshipped report: at most one push interva
 The controller creates two authorities, and keeps them in two Secrets:
 
 - `mimic-tls-ca`: the seed of the root of each deployment ([TLS interception](TLS-interception));
-- `mimic-mesh-ca`: the authority of the [mesh](Mesh). No traffic uses it yet: the encryption of the mesh is not
-  delivered. Make the backup now, so that you have it when you need it.
+- `mimic-mesh-ca`: the authority of the [mesh](Mesh#what-is-coming). Make the backup now, so that you have it when you
+  need it.
 
 > **Warning: the backup holds private keys.** A person who has the file can impersonate each host to your injected
 > pods. Encrypt the file, and do not put it in a Git repository.
