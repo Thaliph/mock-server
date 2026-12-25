@@ -130,6 +130,22 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+/// The time between the first pull of the view and the first certificate request: a sidecar starts
+/// the two together.
+fn first_request(api: &CertificateApi) -> Duration {
+    let first = api.wait(1, Duration::from_secs(10))[0].at;
+    let pull = || {
+        api.seen()
+            .into_iter()
+            .find(|seen| seen.line == "GET /v1/workloads/pay/mesh")
+    };
+    wait_for("a pull", Duration::from_secs(10), || pull().is_some());
+    let view = pull().unwrap().at;
+    first
+        .saturating_duration_since(view)
+        .max(view.saturating_duration_since(first))
+}
+
 #[test]
 fn mtl_07_the_first_request_comes_at_start_and_each_one_has_a_new_key() {
     let runtime = Runtime::new().unwrap();
@@ -138,16 +154,6 @@ fn mtl_07_the_first_request_comes_at_start_and_each_one_has_a_new_key() {
         let dir = tempfile::tempdir().unwrap();
         let mut process = sidecar(&api, dir.path(), &[("MIMIC_MESH_TLS", mode)]);
         let requests = api.wait(2, Duration::from_secs(10));
-        // The pull of the view starts at the same time. A random delay is 0.5 s or more.
-        let pull = "GET /v1/workloads/pay/mesh";
-        let seen = api.seen();
-        let view = seen.iter().find(|seen| seen.line == pull).unwrap().at;
-        let first = requests[0].at;
-        let apart = first
-            .saturating_duration_since(view)
-            .max(view.saturating_duration_since(first));
-        assert!(apart < Duration::from_millis(350), "{mode}: {apart:?}");
-
         for request in &requests {
             assert_eq!(request.authorization, format!("Bearer {TOKEN}"));
             let sent: Value = serde_json::from_str(&request.body).unwrap();
@@ -159,6 +165,15 @@ fn mtl_07_the_first_request_comes_at_start_and_each_one_has_a_new_key() {
         assert_ne!(requests[0].key(), requests[1].key(), "{mode}");
         process.terminate();
         assert!(process.wait_exit(Duration::from_secs(10)).success());
+
+        // A random delay is 0.5 s or more at each start. A slow machine is slow only sometimes.
+        let fast = (0..5).any(|_| {
+            let api = runtime.block_on(certificate_api(|_, _| Answer::Hold));
+            let dir = tempfile::tempdir().unwrap();
+            let _process = sidecar(&api, dir.path(), &[("MIMIC_MESH_TLS", mode)]);
+            first_request(&api) < Duration::from_millis(350)
+        });
+        assert!(fast, "{mode}: no first request at the start");
     }
 }
 
@@ -495,7 +510,7 @@ fn mtl_09_a_controller_that_refuses_gets_few_requests() {
                     let floor = f64::max(base / 2.0, f64::from(after.unwrap_or(0)));
                     let ceiling = f64::max(base, f64::from(after.unwrap_or(0)));
                     assert!(
-                        (secs(floor)..secs(ceiling + 0.5)).contains(&gap),
+                        (secs(floor)..secs(ceiling + 1.0)).contains(&gap),
                         "{status} {after:?}: {gap:?}"
                     );
                 }

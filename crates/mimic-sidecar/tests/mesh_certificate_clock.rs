@@ -16,19 +16,32 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use certificate_api::{Answer, Authority, CertificateApi, at, certificate_api, leaf, unix_now};
 use common::{Logs, capture_logs};
 use mimic_core::mesh::tls::TlsMode;
+use mimic_runtime::metrics::Metrics;
 use mimic_sidecar::discovery::Target;
 use mimic_sidecar::mesh::MeshConfig;
 use mimic_sidecar::mesh::certificate::{CertificateClient, CertificateState};
+use rcgen::CertificateParams;
 use tokio::time::{Instant, sleep};
 
 const HOUR: u64 = 3600;
 const EXPIRED: &str = "mesh certificate expired";
+const FAILED: &str = "mesh certificate request failed";
+const JUMP: u64 = 48 * HOUR;
+
+/// A certificate of 24 h from a clock that is `ahead` seconds ahead.
+fn leaf_ahead(ahead: u64) -> CertificateParams {
+    let mut params = leaf(0);
+    params.not_before = at(unix_now() + ahead - HOUR);
+    params.not_after = at(unix_now() + ahead + 24 * HOUR);
+    params
+}
 
 struct Rig {
     api: CertificateApi,
     state: CertificateState,
     /// Seconds between the clock of the client and the clock of the controller.
     offset: Arc<AtomicI64>,
+    metrics: Metrics,
     logs: Logs,
     _token: tempfile::TempDir,
 }
@@ -52,6 +65,8 @@ impl Rig {
             ..MeshConfig::default()
         };
         let state = CertificateState::new(TlsMode::Permissive);
+        let mut metrics = Metrics::new("sidecar", "test");
+        state.register(&mut metrics);
         let offset = Arc::new(AtomicI64::new(0));
         let ahead = offset.clone();
         let clock = move || {
@@ -69,6 +84,7 @@ impl Rig {
             api,
             state,
             offset,
+            metrics,
             logs,
             _token: token,
         }
@@ -95,16 +111,11 @@ impl Rig {
 
 #[tokio::test]
 async fn mtl_09_a_clock_that_jumps_past_the_end_gives_one_line_and_a_renewal() {
-    const JUMP: u64 = 48 * HOUR;
     let authority = Authority::new();
     let rig = Rig::start(move |n, spki| {
-        let mut params = leaf(24 * HOUR);
-        if n > 0 {
-            // The clock of the controller had the later time before.
-            params.not_before = at(unix_now() + JUMP - HOUR);
-            params.not_after = at(unix_now() + JUMP + 24 * HOUR);
-        }
-        authority.answer(&params, spki)
+        // The clock of the controller had the later time before.
+        let ahead = if n > 0 { JUMP } else { 0 };
+        authority.answer(&leaf_ahead(ahead), spki)
     })
     .await;
     let first = rig.not_after().await;
@@ -134,7 +145,7 @@ async fn mtl_09_a_clock_that_is_wrong_for_good_gives_no_request_storm() {
     assert_eq!(rig.not_after().await, first, "the certificate stays");
     assert!(rig.state.ready());
     assert_eq!(rig.logs.messages(EXPIRED).await.len(), 1);
-    let failed = rig.logs.messages("mesh certificate request failed").await;
+    let failed = rig.logs.messages(FAILED).await;
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0]["error"], "answer refused: expired");
 }
@@ -149,4 +160,38 @@ async fn mtl_09_a_clock_that_goes_back_changes_nothing() {
     assert_eq!(rig.api.requests().len(), 1);
     assert_eq!(rig.not_after().await, first);
     assert_eq!(rig.logs.messages(EXPIRED).await.len(), 0);
+}
+
+#[tokio::test]
+async fn mtl_46_each_streak_has_its_lines_and_an_old_root_leaves_the_metric() {
+    let (old, new) = (Authority::new(), Authority::new());
+    let (first, second) = (old.root.clone(), new.root.clone());
+    let rig = Rig::start(move |n, spki| match n {
+        0 => old.answer(&leaf_ahead(0), spki),
+        // Each jump gives a failure, then a certificate.
+        2 => new.answer(&leaf_ahead(JUMP), spki),
+        4 => new.answer(&leaf_ahead(2 * JUMP), spki),
+        _ => Answer::Status(503, None),
+    })
+    .await;
+    let mut held = rig.not_after().await;
+    let roots = |rig: &Rig| {
+        let metrics = rig.metrics.encode();
+        let roots = [&first, &second];
+        roots.map(|root| metrics.contains(&format!("mimic_mesh_trust_root{{root=\"{root}\"}} 1")))
+    };
+    assert_eq!(roots(&rig), [true, false]);
+    for jump in 1..=2 {
+        rig.offset.store((jump * JUMP) as i64, Ordering::Relaxed);
+        let end = Instant::now() + Duration::from_secs(5);
+        while rig.not_after().await == held {
+            assert!(Instant::now() < end, "no certificate after jump {jump}");
+            sleep(Duration::from_millis(20)).await;
+        }
+        held = rig.not_after().await;
+        assert_eq!(rig.api.requests().len() as u64, 1 + 2 * jump);
+        assert_eq!(rig.logs.messages(EXPIRED).await.len() as u64, jump);
+        assert_eq!(rig.logs.messages(FAILED).await.len() as u64, jump);
+        assert_eq!(roots(&rig), [false, true]);
+    }
 }
