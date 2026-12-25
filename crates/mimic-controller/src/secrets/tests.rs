@@ -121,6 +121,13 @@ impl Cluster {
         self.lock().secrets[SEED].data.clone()
     }
 
+    pub fn set_seed(&self, data: Data) {
+        let mut server = self.lock();
+        let mut secret = server.secrets[SEED].clone();
+        secret.data = Some(data);
+        server.put(SEED, secret);
+    }
+
     pub fn set_record(&self, record: Option<&str>) {
         let mut server = self.lock();
         let mut secret = server.secrets[SEED].clone();

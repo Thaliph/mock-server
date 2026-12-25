@@ -10,8 +10,6 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use hkdf::Hkdf;
 use k8s_openapi::ByteString;
-use k8s_openapi::api::core::v1::Secret;
-use kube::api::{Api, PostParams};
 use mimic_runtime::config::{ConfigError, Env};
 use p256::pkcs8::{DecodePublicKey, EncodePrivateKey};
 use prometheus_client::metrics::gauge::Gauge;
@@ -24,6 +22,7 @@ use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use crate::certs::datetime;
+use crate::secrets::Secrets;
 
 pub(crate) const ROOT_LIFETIME: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 const INTERMEDIATE_LIFETIME: Duration = Duration::from_secs(25 * 3600);
@@ -332,7 +331,7 @@ pub async fn manage(
     slot: Arc<SeedSlot>,
     metrics: SeedMetrics,
 ) {
-    let secrets = Api::<Secret>::namespaced(client, &config.namespace);
+    let secrets = Secrets::new(client, &config.namespace);
     loop {
         let wait = match reconcile(&secrets, &config.secret, &slot, &metrics).await {
             Ok(()) => RECHECK,
@@ -346,15 +345,14 @@ pub async fn manage(
 }
 
 async fn reconcile(
-    secrets: &Api<Secret>,
+    secrets: &Secrets,
     name: &str,
     slot: &SeedSlot,
     metrics: &SeedMetrics,
 ) -> Result<(), String> {
     let mut secret = secrets
-        .get_opt(name)
-        .await
-        .map_err(|e| format!("read secret: {e}"))?
+        .read(name)
+        .await?
         .ok_or_else(|| format!("secret {name} does not exist"))?;
     let seed = match Seed::from_data(secret.data.as_ref()) {
         Some(seed) => seed,
@@ -365,10 +363,9 @@ async fn reconcile(
             let seed = Seed::generate(SystemTime::now());
             secret.data = Some(seed.to_data());
             // The resourceVersion read above makes a concurrent writer win: we then start over.
-            secrets
-                .replace(name, &PostParams::default(), &secret)
-                .await
-                .map_err(|e| format!("write secret: {e}"))?;
+            if !secrets.replace(name, &secret).await? {
+                return Err(format!("another client changed the secret {name}"));
+            }
             tracing::info!(secret = name, "tls seed generated");
             seed
         }
@@ -383,6 +380,7 @@ async fn reconcile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::secrets::tests::{Cluster, SEED};
     use rcgen::{KeyPair, PublicKeyData};
     use std::time::{Duration, UNIX_EPOCH};
     use x509_parser::pem::parse_x509_pem;
@@ -548,49 +546,16 @@ mod tests {
         assert!(!shown.contains("bytes"));
     }
 
-    /// An API server holding one Secret: `GET` answers it, `PUT` replaces it.
-    fn secret_server(secret: Arc<std::sync::Mutex<Secret>>) -> kube::Client {
-        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
-            let secret = secret.clone();
-            async move {
-                assert_eq!(
-                    request.uri().path(),
-                    "/api/v1/namespaces/mimic-system/secrets/tls-ca"
-                );
-                if request.method() == http::Method::PUT {
-                    let bytes = request.into_body().collect_bytes().await.unwrap();
-                    *secret.lock().unwrap() = serde_json::from_slice(&bytes).unwrap();
-                }
-                let body = serde_json::to_vec(&*secret.lock().unwrap()).unwrap();
-                Ok::<_, std::convert::Infallible>(
-                    http::Response::builder()
-                        .header("content-type", "application/json")
-                        .body(kube::client::Body::from(body))
-                        .unwrap(),
-                )
-            }
-        });
-        kube::Client::new(service, "default")
-    }
-
-    fn secret_with(data: Option<BTreeMap<String, ByteString>>) -> Secret {
-        let mut secret = Secret::default();
-        secret.metadata.name = Some("tls-ca".into());
-        secret.metadata.namespace = Some("mimic-system".into());
-        secret.data = data;
-        secret
-    }
-
     #[tokio::test(start_paused = true)]
     async fn tls_08_a_replaced_seed_signs_intermediates_within_60_seconds() {
-        let secret = Arc::new(std::sync::Mutex::new(secret_with(None)));
+        let cluster = Cluster::new();
         let slot = Arc::new(SeedSlot::new());
         let mut registry = Registry::default();
         tokio::spawn(manage(
-            secret_server(secret.clone()),
+            cluster.client(),
             TlsCaConfig {
                 namespace: "mimic-system".into(),
-                secret: "tls-ca".into(),
+                secret: SEED.into(),
             },
             slot.clone(),
             SeedMetrics::register(&mut registry),
@@ -599,15 +564,13 @@ mod tests {
         // An empty Secret is filled and loaded.
         let first = slot.get().expect("seed loaded");
         assert_eq!(
-            Seed::from_data(secret.lock().unwrap().data.as_ref())
-                .unwrap()
-                .bytes[..],
+            Seed::from_data(cluster.seed().as_ref()).unwrap().bytes[..],
             first.bytes[..]
         );
 
         // Someone else replaces the seed: within 60 s (+ 5 s) the new root signs.
         let replaced = Seed::generate(at(7));
-        secret.lock().unwrap().data = Some(replaced.to_data());
+        cluster.set_seed(replaced.to_data());
         tokio::time::sleep(Duration::from_secs(65)).await;
         let current = slot.get().unwrap();
         assert_eq!(current.bytes[..], replaced.bytes[..]);
