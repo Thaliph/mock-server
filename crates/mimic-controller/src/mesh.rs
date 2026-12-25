@@ -9,6 +9,7 @@ pub(crate) mod config;
 pub(crate) mod convert;
 mod hub;
 pub(crate) mod metrics;
+mod pods;
 pub mod status;
 pub(crate) mod table;
 pub(crate) mod watch;
@@ -31,6 +32,8 @@ mod tests_config;
 mod tests_convert;
 #[cfg(test)]
 mod tests_gateway;
+#[cfg(test)]
+mod tests_pods;
 #[cfg(test)]
 mod tests_route;
 #[cfg(test)]

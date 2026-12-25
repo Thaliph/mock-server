@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use k8s_openapi::api::apps::v1::Deployment;
-use k8s_openapi::api::core::v1::Service;
+use k8s_openapi::api::core::v1::{Pod, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::ResourceExt;
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, ListParams};
@@ -19,6 +19,7 @@ use mimic_core::mesh::input::GATEWAY_GROUP;
 
 use super::convert::{self, Key};
 use super::hub::{Event, Hub};
+use super::pods;
 
 /// How long to wait before a watch that ended is started again, and between two looks for the
 /// `ReferenceGrant` CRD.
@@ -32,7 +33,9 @@ fn key_of<K: kube::Resource>(object: &K) -> Option<Key> {
 /// for an object that is not (or no longer) one of ours: it is removed. `crd` is the API of a
 /// kind served by a CRD: a watch on a deleted CRD fails with an error that is not a 404 (the
 /// API server's 404 body is plain text, read as a broken event stream), so after any watch
-/// error the resource is looked up and a 404 ends the watch. `failed` logs the other errors.
+/// error the resource is looked up and a 404 ends the watch. `failed` logs the other errors. A
+/// refused list of a built-in kind ends the watch too: `kube` starts its backoff again at each new
+/// list, so it would ask, and log, each second for as long as the ClusterRole has no rule.
 pub(crate) async fn forward<K, T, S>(
     events: S,
     convert: impl Fn(&K) -> Option<(Key, T)>,
@@ -126,6 +129,14 @@ pub(crate) fn gone(error: &watcher::Error) -> bool {
     )
 }
 
+/// RBAC refuses the list.
+fn refused(error: &watcher::Error) -> bool {
+    matches!(
+        error,
+        watcher::Error::InitialListFailed(kube::Error::Api(status)) if status.code == 403
+    )
+}
+
 /// The CRD of `api` is not installed: a list of it answers 404.
 pub(crate) async fn crd_missing(api: &Api<DynamicObject>) -> bool {
     matches!(
@@ -175,6 +186,24 @@ async fn deployments(client: kube::Client, hub: Arc<Hub>) {
             events,
             |o| key_of(o).map(|key| (key, ())),
             |e| hub.feed_deployments(e),
+            None,
+            mesh_error,
+        )
+        .await;
+        tokio::time::sleep(RETRY).await;
+    }
+}
+
+/// The pods that did not end, metadata only (spec §7.13 "Pod cache").
+pub(super) async fn pods(client: kube::Client, hub: Arc<Hub>) {
+    loop {
+        let api = Api::<PartialObjectMeta<Pod>>::all(client.clone());
+        let config = watcher::Config::default();
+        let events = watcher::watcher(api, config).default_backoff();
+        forward(
+            events,
+            |o| pods::convert(&o.metadata),
+            |e| hub.feed_pods(e),
             None,
             mesh_error,
         )

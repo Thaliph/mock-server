@@ -11,9 +11,9 @@ use crate::asset::subdomain;
 /// Label that gives the application. The user writes it in the pod template.
 pub const APPLICATION_LABEL: &str = "mimic.platform.io/application";
 /// Label with the hash of the pod template of a Deployment.
-const DEPLOYMENT_HASH_LABEL: &str = "pod-template-hash";
+pub const DEPLOYMENT_HASH_LABEL: &str = "pod-template-hash";
 /// Label with the hash of the pod template of a Rollout of Argo Rollouts.
-const ROLLOUT_HASH_LABEL: &str = "rollouts-pod-template-hash";
+pub const ROLLOUT_HASH_LABEL: &str = "rollouts-pod-template-hash";
 /// Longest label value (Kubernetes).
 pub(crate) const LABEL_VALUE_MAX: usize = 63;
 

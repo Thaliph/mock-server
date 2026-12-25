@@ -678,6 +678,8 @@ struct KubeState {
     unknown: Vec<String>,
     /// The paths of every request, to see what the mesh does not ask (MIMIC_MESH=off).
     seen: Vec<String>,
+    /// The ClusterRole has no rule on pods.
+    pods_refused: bool,
     /// Count of `TokenReview` POST requests received by the fake API server.
     token_reviews: u64,
 }
@@ -690,8 +692,10 @@ struct KubeSecret {
 }
 
 const SECRET_PATH: &str = "/api/v1/namespaces/mimic-system/secrets/mimic-webhook-tls";
+const PODS_PATH: &str = "/api/v1/pods";
 /// What the mesh reflectors list and watch (MIMIC_MESH defaults to on).
-const MESH_PATHS: [&str; 4] = [
+const MESH_PATHS: [&str; 5] = [
+    PODS_PATH,
     "/api/v1/services",
     "/apis/discovery.k8s.io/v1/endpointslices",
     "/apis/apps/v1/deployments",
@@ -735,6 +739,7 @@ impl FakeKube {
             config_version: 1,
             unknown: Vec::new(),
             seen: Vec::new(),
+            pods_refused: false,
             token_reviews: 0,
         }));
         let shared = state.clone();
@@ -909,6 +914,11 @@ fn kube_connection(stream: TcpStream, state: Arc<Mutex<KubeState>>) {
                 404,
                 serde_json::json!({"apiVersion": "v1", "kind": "Status",
                 "status": "Failure", "reason": "NotFound", "code": 404, "message": "no"}),
+            ),
+            ("GET", PODS_PATH) if state.pods_refused => (
+                403,
+                serde_json::json!({"apiVersion": "v1", "kind": "Status", "status": "Failure",
+                    "reason": "Forbidden", "code": 403, "message": "pods is forbidden"}),
             ),
             ("GET", path) if MESH_PATHS.contains(&path) => {
                 if query.contains("watch=true") {
@@ -1303,6 +1313,94 @@ fn mtl_06_with_the_mesh_off_the_controller_does_not_touch_the_authority() {
     assert!(annotations["mimic.platform.io/mesh-roots"].is_null());
     let (_, metrics) = http_get(admin, "/metrics");
     assert!(!metrics.contains("mimic_mesh_ca"), "{metrics}");
+}
+
+#[test]
+fn mtl_58_without_the_permission_on_pods_the_controller_injects_and_serves_the_views() {
+    use base64::Engine;
+    let valkey = FakeValkey::start("127.0.0.1:0".parse().unwrap());
+    let url = format!("redis://{}", valkey.addr);
+    let mut answers = Vec::new();
+    for refused in [false, true] {
+        let kube = FakeKube::start(&format!("mtl58-{refused}"));
+        kube.state.lock().unwrap().pods_refused = refused;
+        let mut controller = Process::spawn(
+            BIN,
+            &env(&[("MIMIC_VALKEY_URL", &url), ("KUBECONFIG", &kube.kubeconfig)]),
+        );
+        let mut addr_of = |message: &str| -> SocketAddr {
+            let line = controller.wait_log(Duration::from_secs(10), |v| v["message"] == message);
+            line["addr"].as_str().unwrap().parse().unwrap()
+        };
+        let api = addr_of("sidecar api listening");
+        let webhook = addr_of("webhook listening");
+        let admin = controller.admin_addr();
+        wait_status(admin, "/readyz", 200, Duration::from_secs(15));
+        let pods = r#"mimic_mesh_objects{kind="pod"}"#;
+        if refused {
+            let line = controller.wait_log(Duration::from_secs(10), |v| {
+                v["message"] == "mesh watch error"
+            });
+            assert_eq!(line["level"], "WARN");
+            let error = line["error"].as_str().unwrap();
+            assert!(error.contains("pods is forbidden"), "{error}");
+            assert_eq!(gauge(admin, pods), None);
+        } else {
+            wait_gauge(admin, pods, 0, Duration::from_secs(10));
+        }
+        let ca = base64::engine::general_purpose::STANDARD
+            .decode(kube.secret()["ca.crt"].as_str().unwrap())
+            .unwrap();
+        let review = admit_over_https(webhook, &ca);
+        let encoded = review["response"]["patch"].as_str().unwrap();
+        let patch = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        let patch = String::from_utf8(patch).unwrap();
+        assert!(patch.contains("mimic-sidecar"), "{patch}");
+        // The view, and the mode and the mocks of the egress pull.
+        let answer = |path: &str| {
+            let mut tls = tls_client(api, &ca);
+            let (status, body) = https_request(&mut tls, "GET", path, Some("pod-pay-cred"), &[]);
+            (path.to_string(), status, String::from_utf8(body).unwrap())
+        };
+        let view = "/v1/workloads/pay/mesh?format=1";
+        wait_until(|| answer(view).1 == 200);
+        answers.push([answer(view), answer("/v1/workloads/pay/egress")]);
+        assert_eq!(http_get(admin, "/readyz").0, 200);
+        assert!(kube.state.lock().unwrap().unknown.is_empty());
+    }
+    assert_eq!(answers[0], answers[1]);
+}
+
+#[test]
+fn mtl_58_with_the_mesh_off_there_is_no_request_for_pods() {
+    let valkey = FakeValkey::start("127.0.0.1:0".parse().unwrap());
+    let url = format!("redis://{}", valkey.addr);
+    for mesh in ["on", "off"] {
+        let kube = FakeKube::start(&format!("mtl58-mesh-{mesh}"));
+        let mut controller = Process::spawn(
+            BIN,
+            &env(&[
+                ("MIMIC_VALKEY_URL", &url),
+                ("KUBECONFIG", &kube.kubeconfig),
+                ("MIMIC_MESH", mesh),
+            ]),
+        );
+        let admin = controller.admin_addr();
+        wait_status(admin, "/readyz", 200, Duration::from_secs(15));
+        let asked = || {
+            let state = kube.state.lock().unwrap();
+            state.seen.iter().any(|p| p.starts_with(PODS_PATH))
+        };
+        if mesh == "on" {
+            wait_until(asked);
+        } else {
+            thread::sleep(Duration::from_secs(2));
+            assert!(!asked());
+        }
+        assert!(kube.state.lock().unwrap().unknown.is_empty());
+    }
 }
 
 #[test]
