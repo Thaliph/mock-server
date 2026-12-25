@@ -12,7 +12,9 @@ use mimic_mesh_tls::{Credentials, MeshKey};
 use prometheus_client::registry::Registry;
 use serde_json::{Value, json};
 
-use super::authority::{Authority, AuthorityConfig, AuthorityMetrics, Keeper, RECORD, manage};
+use super::authority::{
+    Authority, AuthorityConfig, AuthorityMetrics, Keeper, RECORD, State, manage,
+};
 use super::tests_authority_form::{Pki, data};
 use crate::secrets::tests::{CA, Cluster, Data, Fault, SEED, assert_no_key, raw};
 use crate::tls_ca::{self, Seed, SeedMetrics, SeedSlot, TlsCaConfig};
@@ -56,16 +58,24 @@ fn config() -> AuthorityConfig {
 /// The signing root, or the reason why the controller does not sign. The two gauges agree.
 fn state(keeper: &Keeper) -> Result<String, &'static str> {
     let gauges = (keeper.metrics.ready.get(), keeper.metrics.expiry.get());
-    match (&keeper.current, keeper.reported) {
-        (Some(authority), None) => {
+    match &keeper.state {
+        State::Signs(authority) => {
             assert_eq!(gauges, (1, authority.not_after() as i64));
             Ok(authority.short_root().to_string())
         }
-        (None, reason) => {
+        State::Stopped(reason) => {
             assert_eq!(gauges, (0, 0));
-            Err(reason.map_or("no pass", |reason| reason.label()))
+            Err(reason.label())
         }
-        (Some(_), Some(reason)) => panic!("signs with the reason {}", reason.label()),
+        State::Starting => Err("no pass"),
+    }
+}
+
+/// The authority that signs.
+fn signer(keeper: &Keeper) -> &Authority {
+    match &keeper.state {
+        State::Signs(authority) => authority,
+        _ => panic!("the controller does not sign"),
     }
 }
 
@@ -152,7 +162,7 @@ async fn mtl_05_two_replicas_that_start_together_share_one_authority() {
     );
     assert_eq!(ca["ca.crt"], ca["roots.pem"]);
     for keeper in [&a, &b] {
-        assert_signs(keeper.current.as_ref().unwrap(), &text(&ca, "roots.pem"));
+        assert_signs(signer(keeper), &text(&ca, "roots.pem"));
     }
     let record = cluster.record().unwrap();
     assert_eq!((record.len(), &record[..16]), (64, root.as_str()));
@@ -408,7 +418,7 @@ async fn mtl_06_a_lost_or_wrong_secret_stops_the_signature_and_is_never_replaced
         cluster.set_ca(data(&own, &[&own]));
         assert_eq!(running.pass(now()).await, MINUTE, "{name}");
         assert_eq!(state(&running), Ok(root.clone()), "{name}");
-        assert_signs(running.current.as_ref().unwrap(), &own.pem);
+        assert_signs(signer(&running), &own.pem);
         assert_eq!(lines(&capture)[2..], [line("INFO", "loaded", &root)]);
     }
 }
@@ -570,7 +580,7 @@ async fn mtl_06_a_change_of_the_authority_updates_the_record_at_each_phase() {
         assert_eq!(keeper.pass(now()).await, MINUTE);
         assert_eq!(cluster.record().as_ref(), Some(record));
         assert_eq!(state(&keeper), Ok(root.sha256()[..16].to_string()));
-        assert_signs(keeper.current.as_ref().unwrap(), &text(&ca, "roots.pem"));
+        assert_signs(signer(&keeper), &text(&ca, "roots.pem"));
         assert_eq!(cluster.ca(), ca);
         assert!(!cluster.seen().contains(&"PUT mimic-mesh-ca".to_string()));
     }

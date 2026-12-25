@@ -88,30 +88,45 @@ impl Reason {
     }
 }
 
-/// What the two Secrets ask for: a row of the table of §7.13 "States".
+/// Whether the controller signs.
+pub(crate) enum State {
+    /// No pass gave a result.
+    Starting,
+    Signs(Box<Authority>),
+    /// The ERROR line of this reason is written.
+    Stopped(Reason),
+}
+
+/// The result of a pass: a row of the table of §7.13 "States".
+enum Outcome {
+    Signs(Box<Authority>),
+    Stopped(Reason, &'static str),
+}
+
+/// What the two Secrets ask for.
 enum Step {
     Create,
-    Sign(Box<Authority>),
-    Stop(Reason, &'static str),
+    Take(Outcome),
 }
 
 /// The step for the Secret of the authority (`None`: it does not exist) and the record.
 fn decide(secret: Option<&Secret>, record: Option<&str>, now: SystemTime) -> Step {
+    let stopped = |reason, error| Step::Take(Outcome::Stopped(reason, error));
     let Some(secret) = secret else {
-        return Step::Stop(Reason::Missing, "the Secret does not exist");
+        return stopped(Reason::Missing, "the Secret does not exist");
     };
     let data = secret.data.as_ref().filter(|data| !data.is_empty());
     match (data.map(|data| Authority::from_data(data, now)), record) {
         (None, None) => Step::Create,
-        (None, Some(_)) => Step::Stop(
+        (None, Some(_)) => stopped(
             Reason::Missing,
             "the Secret has no data, but the record shows an authority",
         ),
-        (Some(Err(error)), _) => Step::Stop(Reason::Invalid, error),
+        (Some(Err(error)), _) => stopped(Reason::Invalid, error),
         (Some(Ok(authority)), Some(record)) if !authority.is_in(record) => {
-            Step::Stop(Reason::UnknownRoot, "no trusted root is in the record")
+            stopped(Reason::UnknownRoot, "no trusted root is in the record")
         }
-        (Some(Ok(authority)), _) => Step::Sign(Box::new(authority)),
+        (Some(Ok(authority)), _) => Step::Take(Outcome::Signs(Box::new(authority))),
     }
 }
 
@@ -129,10 +144,7 @@ pub(crate) struct Keeper {
     secrets: Secrets,
     config: AuthorityConfig,
     pub(crate) metrics: AuthorityMetrics,
-    /// The authority that signs. `None`: the controller does not sign.
-    pub(crate) current: Option<Authority>,
-    /// The reason of the last ERROR line, until the controller signs.
-    pub(crate) reported: Option<Reason>,
+    pub(crate) state: State,
     /// Whether the last pass failed.
     failing: bool,
 }
@@ -143,8 +155,7 @@ impl Keeper {
             secrets: Secrets::new(client, &config.namespace),
             config,
             metrics,
-            current: None,
-            reported: None,
+            state: State::Starting,
             failing: false,
         }
     }
@@ -152,14 +163,12 @@ impl Keeper {
     /// Reads the two Secrets and does their step. Gives the time to the next pass.
     pub async fn pass(&mut self, now: SystemTime) -> Duration {
         match self.converge(now).await {
-            Ok(Ok(authority)) => {
+            Ok(outcome) => {
                 self.failing = false;
-                self.sign_with(authority);
-                RECHECK
-            }
-            Ok(Err((reason, error))) => {
-                self.failing = false;
-                self.stop(reason, error);
+                match outcome {
+                    Outcome::Signs(authority) => self.sign_with(authority),
+                    Outcome::Stopped(reason, error) => self.stop(reason, error),
+                }
                 RECHECK
             }
             Err(error) => {
@@ -169,45 +178,41 @@ impl Keeper {
         }
     }
 
-    fn sign_with(&mut self, authority: Authority) {
-        self.reported = None;
+    fn sign_with(&mut self, authority: Box<Authority>) {
         self.metrics.ready.set(1);
         self.metrics
             .expiry
             .set(i64::try_from(authority.not_after()).unwrap_or(i64::MAX));
-        if !self.current.as_ref().is_some_and(|c| c.same(&authority)) {
+        if !matches!(&self.state, State::Signs(current) if current.same(&authority)) {
             tracing::info!(root = authority.short_root(), "mesh authority loaded");
         }
-        self.current = Some(authority);
+        self.state = State::Signs(authority);
     }
 
     fn stop(&mut self, reason: Reason, error: &str) {
-        self.current = None;
         self.metrics.ready.set(0);
         self.metrics.expiry.set(0);
-        if self.reported != Some(reason) {
+        if !matches!(self.state, State::Stopped(last) if last == reason) {
             tracing::error!(reason = reason.label(), error, "mesh authority not ready");
-            self.reported = Some(reason);
         }
+        self.state = State::Stopped(reason);
     }
 
     /// A read or a write failed: the state stays, but an expired root does not sign.
     fn fail(&mut self, error: &str, now: SystemTime) {
-        if self.current.as_ref().is_some_and(|c| c.expired(now)) {
-            self.stop(Reason::Invalid, "ca.crt expired");
-        } else if self.current.is_none() && self.reported.is_none() {
-            self.stop(Reason::Unread, error);
-        } else if !self.failing {
-            tracing::warn!(error, "mesh authority not read");
+        match &self.state {
+            State::Signs(current) if current.expired(now) => {
+                self.stop(Reason::Invalid, "ca.crt expired");
+            }
+            State::Starting => self.stop(Reason::Unread, error),
+            _ if !self.failing => tracing::warn!(error, "mesh authority not read"),
+            _ => {}
         }
         self.failing = true;
     }
 
     /// Reads and writes the two Secrets until one step stays. The error is a failed request.
-    async fn converge(
-        &self,
-        now: SystemTime,
-    ) -> Result<Result<Authority, (Reason, &'static str)>, String> {
+    async fn converge(&self, now: SystemTime) -> Result<Outcome, String> {
         let (mut conflicts, mut created, mut confirmed) = (0, false, false);
         loop {
             // In this order: a record that is absent after the Secret was read empty proves that
@@ -234,20 +239,20 @@ impl Keeper {
                     }
                     written
                 }
-                Step::Sign(authority) => {
+                Step::Take(Outcome::Signs(authority)) => {
                     let new = authority.record();
                     if record == Some(new.as_str()) {
-                        return Ok(Ok(*authority));
+                        return Ok(Outcome::Signs(authority));
                     }
                     annotations.insert(RECORD.to_string(), new);
                     if self.secrets.replace(&self.config.record, &seed).await? {
-                        return Ok(Ok(*authority));
+                        return Ok(Outcome::Signs(authority));
                     }
                     false
                 }
-                Step::Stop(reason, error) if confirmed => return Ok(Err((reason, error))),
+                Step::Take(stopped) if confirmed => return Ok(stopped),
                 // Another replica can write the two Secrets between the two reads.
-                Step::Stop(..) => {
+                Step::Take(_) => {
                     confirmed = true;
                     true
                 }
