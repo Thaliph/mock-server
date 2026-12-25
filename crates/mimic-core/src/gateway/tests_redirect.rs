@@ -156,6 +156,11 @@ fn gw_141_a_location_over_16_kib_is_none() {
         Some(MAX_LOCATION)
     );
     assert_eq!(length(format!("/?{}", "a".repeat(room + 1))), None);
+    // One byte becomes three: the last one can pass the bound by one or two.
+    for over in [1, 2] {
+        let target = format!("/?{}\u{7f}", "a".repeat(room - 3 + over));
+        assert_eq!(length(target), None);
+    }
     // Two bytes of UTF-8 become six.
     assert_eq!(length(format!("/?{}", "\u{e9}".repeat(room / 6 + 1))), None);
 }

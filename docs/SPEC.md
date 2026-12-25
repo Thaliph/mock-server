@@ -5395,7 +5395,7 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
     and the mesh fields of §7.9, and `direction: gateway`. `dst` is the listener address that
     the client reached (`ip:port`). The line also has `listener` (the selected listener's
     name, absent when none was selected). The line has no field for the client address.
-    From #762, the answers `no-route`, `invalid-request` (`400` and `431`) and `unsupported`
+    From #762, the answers `no-route`, `invalid-request` (`400`, `414` and `431`) and `unsupported`
     are refusals. Their access lines have `reason` and follow the limit of §9 "Refusal lines".
     A routed request always writes its access line (GW-61).
   - **Metrics.** `mimic_http_requests_total`, `mimic_http_request_duration_seconds`,
@@ -8017,7 +8017,7 @@ random numbers it hands to the draw.
   | `breaker-open` | 503 | caller's sidecar, `maxRequests` or every endpoint ejected (#451) | no |
   | `fault-injected` | `faults[].abort.status` | caller's sidecar, injected abort (#452) | no |
   | `invalid-response` | 502 | caller's sidecar, a response head `hyper` rejects | no |
-  | `invalid-request` | 400 | caller's sidecar, a request head `hyper` rejects (§4.1) | no |
+  | `invalid-request` | 400, 414 | caller's sidecar, a request head `hyper` rejects (§4.1); `414`: gateway, a redirect whose `Location` is too long (§7.10) | no |
   | `unsupported` | 501 | sidecar, an `Upgrade` or `CONNECT` it cannot relay (§4.1 limit 8) | no |
   | `misdirected` | 421 | gateway, request host selects a listener other than the SNI listener (§7.10, #458) | no |
 

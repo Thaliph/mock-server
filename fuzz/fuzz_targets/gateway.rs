@@ -128,7 +128,11 @@ fn check_location(redirect: &RedirectView, location: Option<String>, host: &Host
     };
     let port = authority.strip_prefix(expected.as_str());
     assert!(
-        port.is_some_and(|p| p.is_empty() || p.starts_with(':')),
+        port.is_some_and(|p| {
+            p.is_empty()
+                || p.strip_prefix(':')
+                    .is_some_and(|p| p.parse::<u16>().is_ok())
+        }),
         "a location keeps its host"
     );
 }

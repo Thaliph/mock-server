@@ -10,6 +10,7 @@ mod mesh_api;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use common::{capture_logs, metric, until};
 use gateway_tls_rig::{H2, RawBackend, Rig, TIMEOUT, listener, rule, service};
@@ -291,13 +292,24 @@ async fn gw_147_a_flood_of_redirects_writes_ten_lines_each_second() {
         assert_redirect(&ask(&mut client, &get).await);
     }
     let windows = started.elapsed().as_secs() as usize + 1;
+    // The redirects have their own window: the first refusal still writes its line.
+    let none = "GET /a HTTP/1.1\r\nHost: other.test\r\n\r\n";
+    let answer = ask(&mut client, none).await;
+    assert_eq!(fields(&answer, "x-mimic-error"), ["no-route"]);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_redirect(&ask(&mut TcpStream::connect(rig.http).await.unwrap(), &get).await);
+    let limited = logs.messages("refusal log limit reached").await;
+    assert!(limited.iter().any(|l| l["reason"] == "redirect"));
     logs.settled().await;
     let lines = logs.access();
-    let lines = lines.iter().filter(|l| l["direction"] == "gateway").count();
-    assert!((10..=10 * windows).contains(&lines), "{lines} lines");
+    let of = |status: u16| lines.iter().filter(|l| l["status"] == status).count();
+    assert_eq!(of(404), 1);
+    let lines = of(301);
+    // The last redirect is in a window of its own.
+    assert!((11..=10 * windows + 1).contains(&lines), "{lines} lines");
     let scrape = rig.metrics.encode();
     let labels = ["backend=\"redirect\""];
-    assert_eq!(metric(&scrape, "mimic_mesh_requests_total", &labels), 200.0);
+    assert_eq!(metric(&scrape, "mimic_mesh_requests_total", &labels), 201.0);
 }
 
 #[tokio::test]
@@ -311,6 +323,11 @@ async fn gw_145_a_location_over_16_kib_gets_414() {
     assert!(answer[0].starts_with("HTTP/1.1 414"));
     assert_eq!(fields(&answer, "x-mimic-error"), ["invalid-request"]);
     assert!(fields(&answer, "location").is_empty());
+    // The body is not read, so its connection ends.
+    let post = format!("POST /a?{long} HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: 4\r\n\r\n");
+    let answer = ask(&mut TcpStream::connect(rig.http).await.unwrap(), &post).await;
+    assert!(answer[0].starts_with("HTTP/1.1 414"));
+    assert_eq!(fields(&answer, "connection"), ["close"]);
     let get = format!("GET /a?b=c HTTP/1.1\r\nHost: {HOST}\r\n\r\n");
     assert_redirect(&ask(&mut client, &get).await);
 }
