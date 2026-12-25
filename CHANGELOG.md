@@ -77,6 +77,9 @@ All notable changes to mimic are documented in this file. The format follows
 - **Watches of the controller.** The controller does not read the field `managedFields` of the objects that it watches. One
   object that it cannot read does not stop the list of the others: the controller leaves it out, and writes the WARN
   `object not readable, skipped` with its kind, its namespace and its name.
+  An object that is left out has no effect: the application of a `MimicWorkload` that is left out is no longer mocked.
+- **Gateway.** The end of a `GatewayClass` reaches the controller at once. Before, the controller continued to serve the
+  Gateways of a deleted class until its next full list.
 - **Logs.** The lines of the Kubernetes client under `ERROR` do not reach the log, with each value of `MIMIC_LOG`. They
   can hold whole objects of the cluster. The controller writes its own line for a watch that fails.
 
