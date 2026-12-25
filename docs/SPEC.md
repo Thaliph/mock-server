@@ -6307,7 +6307,7 @@ one name in one namespace, `<namespace>/<application>`. A *marked pod* is a pod 
   streak ends when the controller signs or when the `reason` changes. The controller never creates a second authority,
   and never replaces the Secret. Its readiness does not change, so injection continues.
 - **The private key** is only in the Secret and in the memory of the controller. No log line, error, metric or debug
-  output holds it. `error` is one of a fixed list of texts, with a status code at most.
+  output holds it. `error` is one of a fixed list of texts. It gives at most the name of a Secret and a status code.
 - **Change of the authority.** The change is a manual procedure in v1. `GET /v1/mesh/tls` ("Status") gives, for each
   root, the pods that do not hold it. Do these phases in this order, with no load test:
   1. Add the new root to `roots.pem`. Wait until no pod is `missing` for the new root. The sidecars get it at their

@@ -66,6 +66,17 @@ TLS seed. It does not need Valkey. Logs: `webhook certificate not in place yet`,
 injects pods. Pushes get `503`. Check Valkey: `kubectl -n mimic-system get pods,pvc`; a Valkey stuck
 Pending usually has no StorageClass.
 
+**The log shows `mesh authority not ready`.** The controller cannot use the Secret `mimic-mesh-ca`. Today this has no
+effect on the traffic: the encryption of the mesh is not delivered. The controller stays Ready and injects pods. It
+never creates a second authority. `reason` gives the cause, and `error` gives the detail:
+
+| `reason` | Cause | What to do |
+|---|---|---|
+| `missing` | The Secret is absent or empty, but an authority existed. | [Restore it](Operations#back-up-the-authorities) |
+| `invalid` | The Secret does not hold a root and its key, or the root expired. | [Restore it](Operations#back-up-the-authorities) |
+| `unknown_root` | The Secret holds an authority that is not the recorded one. | [Restore it](Operations#back-up-the-authorities) |
+| `unread` | The controller cannot read or write one of the Secrets. | Check the RBAC of the controller and the API server |
+
 **Sidecars log `egress pull failed`, and the status shows no pod.** The sidecars cannot reach the
 sidecar API of the controller. If the controller is Ready, look for a NetworkPolicy of the app
 namespace that blocks egress. Allow the egress of the injected pods to the Service `mimic-controller`

@@ -382,7 +382,7 @@ kubectl delete mutatingwebhookconfiguration mimic-injector
 
 The controller cannot create the configuration again, because it has no `create` right. Only
 `helm upgrade` creates it again ([Restore injection](#restore-injection)). Do not delete the Secrets
-`mimic-webhook-tls` and `mimic-tls-ca`. A new `mimic-tls-ca` changes the root of every deployment, and
+`mimic-webhook-tls`, `mimic-tls-ca` and `mimic-mesh-ca`. A new `mimic-tls-ca` changes the root of every deployment, and
 running sidecars stop the interception of TLS ([TLS interception](TLS-interception)).
 
 ### Option C: stop injection for one deployment
@@ -479,6 +479,47 @@ app that ignores `SIGTERM` is killed at `terminationGracePeriodSeconds`, and the
 time to ship its last report (WARN `report not shipped`). Keep
 `terminationGracePeriodSeconds` larger than the app's own stop time plus `MIMIC_SHUTDOWN_GRACE`. A pod
 that dies without `SIGTERM` loses its unshipped report: at most one push interval.
+
+## Back up the authorities
+
+The controller creates two authorities, and keeps them in two Secrets:
+
+- `mimic-tls-ca`: the seed of the root of each deployment ([TLS interception](TLS-interception));
+- `mimic-mesh-ca`: the authority of the [mesh](Mesh). No traffic uses it yet: the encryption of the mesh is not
+  delivered. Make the backup now, so that you have it when you need it.
+
+> **Warning: the backup holds private keys.** A person who has the file can impersonate each host to your injected
+> pods. Encrypt the file, and do not put it in a Git repository.
+
+**Make the backup** after the first install. The commands need `jq`:
+
+```bash
+for secret in mimic-tls-ca mimic-mesh-ca; do
+  kubectl -n mimic-system get secret "$secret" -o json | jq '{data: .data}' > "$secret.json"
+done
+```
+
+> **Warning: do not use `helm upgrade --force` (Helm 3) or `--force-replace` (Helm 4).** These options replace the
+> Secrets with empty ones. The controller then creates new authorities without an error.
+
+**Restore the authority of the mesh** when the controller writes `mesh authority not ready`, or after a loss of the
+Secrets:
+
+1. Put the data back:
+
+   ```bash
+   kubectl -n mimic-system patch secret mimic-mesh-ca --type merge --patch-file mimic-mesh-ca.json
+   ```
+
+2. Remove the record of the authority that is no longer there:
+
+   ```bash
+   kubectl -n mimic-system annotate secret mimic-tls-ca mimic.platform.io/mesh-roots-
+   ```
+
+3. After at most 1 minute, each controller pod writes `mesh authority loaded`. The controller writes the record again.
+
+To restore the seed, use the command of step 1 with `mimic-tls-ca` and `mimic-tls-ca.json`.
 
 ## Upgrades and rollouts
 
