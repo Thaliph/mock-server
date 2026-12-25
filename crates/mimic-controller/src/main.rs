@@ -10,6 +10,7 @@ mod mesh;
 mod push_config;
 mod quantity;
 mod resources;
+mod secrets;
 mod sidecar_api;
 mod status;
 mod store;
@@ -57,6 +58,8 @@ struct Config {
     load: loadtest::Config,
     /// The `MIMIC_MESH*` and `MIMIC_CLUSTER_NAME` settings (spec §10.2).
     mesh: mesh::MeshConfig,
+    /// The Secrets of the mesh authority; `None` with the mesh off (spec §7.13).
+    authority: Option<mesh::authority::AuthorityConfig>,
     /// The `MIMIC_GATEWAY_*` settings; `None` when no namespace is listed (spec §7.10).
     gateway: Option<mimic_core::gateway::Settings>,
     /// `MIMIC_ASSET_IMPORT`: the import route of mock asset files is open (spec §7.5, #709).
@@ -93,6 +96,10 @@ fn config(env: &Env) -> Result<Config, ConfigError> {
         },
     )?;
     let mesh = mesh::MeshConfig::from_env(env)?;
+    let authority = mesh
+        .enabled
+        .then(|| mesh::authority::AuthorityConfig::from_env(env))
+        .transpose()?;
     let gateway = gateway::from_env(
         env,
         mesh.enabled,
@@ -112,6 +119,7 @@ fn config(env: &Env) -> Result<Config, ConfigError> {
         push,
         load,
         mesh,
+        authority,
         gateway,
         asset_import: env.parse_or("MIMIC_ASSET_IMPORT", false)?,
         ui_peers,
@@ -196,6 +204,10 @@ async fn run(config: Config) -> std::io::Result<()> {
     let valkey_metrics = valkey::ValkeyMetrics::register(metrics.registry_mut());
     let load_metrics = loadtest::LoadMetrics::register(metrics.registry_mut());
     let mesh_metrics = mesh::MeshMetrics::register(metrics.registry_mut());
+    let authority_metrics = config
+        .authority
+        .as_ref()
+        .map(|_| mesh::authority::AuthorityMetrics::register(metrics.registry_mut()));
     let gateway_metrics = config
         .gateway
         .as_ref()
@@ -272,6 +284,7 @@ async fn run(config: Config) -> std::io::Result<()> {
         let (kube_client, resources) = (kube_client.clone(), resources.clone());
         let mesh = mesh.clone();
         let tls_ca = config.tls_ca;
+        let authority = config.authority.zip(authority_metrics);
         let certificates = cert_manager::CertConfig {
             namespace: webhook.namespace.clone(),
             service: webhook.service,
@@ -300,6 +313,9 @@ async fn run(config: Config) -> std::io::Result<()> {
                 mesh::spawn(client.clone(), mesh, cache.changes(), sink, routes);
             }
             tokio::spawn(tls_ca::manage(client.clone(), tls_ca, seed, seed_metrics));
+            if let Some((config, metrics)) = authority {
+                tokio::spawn(mesh::authority::manage(client.clone(), config, metrics));
+            }
             cert_manager::manage(client, certificates, cert, cert_metrics).await;
         }
     };
@@ -560,6 +576,7 @@ mod tests {
             ("MIMIC_INJECT_SIDECAR_IMAGE", "sidecar:1"),
             ("MIMIC_INJECT_INIT_IMAGE", "init:1"),
             ("MIMIC_TLS_CA_SECRET", "mimic-tls-ca"),
+            ("MIMIC_MESH_CA_SECRET", "mimic-mesh-ca"),
             ("MIMIC_VALKEY_URL", "redis://127.0.0.1:6379"),
         ];
         let env = Env::from_pairs(

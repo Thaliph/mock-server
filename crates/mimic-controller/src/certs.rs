@@ -1,11 +1,13 @@
 //! Certificates of the webhook (spec §7.1): the decision is a pure function of what the Secret
-//! holds and the current time; issuing needs nothing but randomness.
+//! holds and the current time; issuing needs nothing but randomness. The other authorities of the
+//! controller use the same lifetimes, keys and serial numbers.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use p256::pkcs8::DecodePublicKey;
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose,
+    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PublicKeyData, SerialNumber, SubjectPublicKeyInfo,
 };
 use time::OffsetDateTime;
 use x509_parser::extensions::GeneralName;
@@ -13,7 +15,8 @@ use x509_parser::pem::parse_x509_pem;
 
 #[cfg(test)]
 const DAY: Duration = Duration::from_secs(24 * 3600);
-const CA_LIFETIME: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
+/// Lifetime of each CA that the controller creates.
+pub(crate) const CA_LIFETIME: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 const SERVING_LIFETIME: Duration = Duration::from_secs(365 * 24 * 3600);
 /// A serving certificate with less than this left is renewed.
 const RENEW_BEFORE: Duration = Duration::from_secs(30 * 24 * 3600);
@@ -99,7 +102,8 @@ pub fn issue(
     Ok(next)
 }
 
-fn validity(params: &mut CertificateParams, now: SystemTime, lifetime: Duration) {
+/// Makes a certificate valid from [`SKEW`] before `now` to `lifetime` after it.
+pub(crate) fn validity(params: &mut CertificateParams, now: SystemTime, lifetime: Duration) {
     params.not_before = datetime(now - SKEW);
     params.not_after = datetime(now + lifetime);
 }
@@ -108,6 +112,25 @@ pub(crate) fn datetime(at: SystemTime) -> OffsetDateTime {
     let seconds = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     OffsetDateTime::from_unix_timestamp(i64::try_from(seconds).unwrap_or(i64::MAX))
         .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
+/// The P-256 key `spki_der` (SubjectPublicKeyInfo, DER) of a request, if it is one to certify.
+pub(crate) fn p256_key(spki_der: &[u8]) -> Result<SubjectPublicKeyInfo, String> {
+    let subject =
+        SubjectPublicKeyInfo::from_der(spki_der).map_err(|e| format!("public key: {e}"))?;
+    if PublicKeyData::algorithm(&subject) != &PKCS_ECDSA_P256_SHA256 {
+        return Err("public key: expected ECDSA P-256".to_string());
+    }
+    // A point off the curve (or a coordinate that is not one) is not a key to certify.
+    p256::PublicKey::from_public_key_der(spki_der).map_err(|_| "public key: not a P-256 point")?;
+    Ok(subject)
+}
+
+/// The serial number of a certificate, from 16 random or derived `bytes`.
+pub(crate) fn serial(mut bytes: [u8; 16]) -> SerialNumber {
+    // A positive integer, never zero.
+    bytes[0] = (bytes[0] & 0x7f) | 0x01;
+    SerialNumber::from_slice(&bytes)
 }
 
 fn text(pem: &[u8]) -> String {

@@ -678,6 +678,7 @@ fn dcp_10_invalid_ui_peers_exit_2() {
             ("MIMIC_WEBHOOK_SECRET", "mimic-webhook-tls"),
             ("MIMIC_WEBHOOK_CONFIGURATION", "mimic-injector"),
             ("MIMIC_TLS_CA_SECRET", "mimic-tls-ca"),
+            ("MIMIC_MESH_CA_SECRET", "mimic-mesh-ca"),
             ("MIMIC_INJECT_SIDECAR_IMAGE", "mimic-sidecar:test"),
             ("MIMIC_INJECT_INIT_IMAGE", "mimic-init:test"),
         ]);

@@ -103,7 +103,11 @@ fn mtl_10_a_leaf_of_another_form_is_refused() {
         p.distinguished_name.push(DnType::CommonName, "cart");
     });
     assert_eq!(subject, "the subject is not empty");
-    assert_eq!(changed(&authority, |p| p.is_ca = ca().is_ca), "untrusted");
+    // `webpki` accepts a leaf without the basic constraints: it reads them as `CA:FALSE`.
+    let constraints = "the basic constraints are not CA:FALSE";
+    for is_ca in [IsCa::NoCa, ca().is_ca] {
+        assert_eq!(changed(&authority, |p| p.is_ca = is_ca), constraints);
+    }
     for usages in [
         vec![],
         vec![KeyUsagePurpose::KeyCertSign],

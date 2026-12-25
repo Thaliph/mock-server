@@ -80,7 +80,6 @@ Last release: `v1.0.0-beta.1.rc.1` (2026-12-24), the first release candidate of 
 ## Next
 
 - The issues with the labels `P1` to `P3`, in bundles.
-- The proof that application traces cross mimic (#876).
 
 ## The stable v1: a secure mesh
 

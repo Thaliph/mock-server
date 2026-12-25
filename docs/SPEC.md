@@ -6181,10 +6181,16 @@ mounts on one of them gets its owner and mode. In a pod, the volumes of §7.1 hi
 This section is the contract of the identity, the certificates and the encryption of the mesh. The design is
 `docs/design/mesh-security.md`. The criteria are §12.53 to §12.57 (`MTL`, `STS`, `ROL`).
 
-**Status.** Each step of the design delivers a part of this section. Step 1 is delivered: the shared code that makes and
-checks the identities and the certificates (MTL-01, MTL-08, MTL-20, and the part of MTL-21 for the certificate). No
-process uses this code yet. Until a step is delivered, the older text of this file gives the behaviour. The text "from
-§7.13" in another section marks a rule that this section changes.
+**Status.** Each step of the design delivers a part of this section. Until a step is delivered, the older text of this
+file gives the behaviour. The text "from §7.13" in another section marks a rule that this section changes. These steps
+are delivered:
+
+- Step 1: the shared code that makes and checks the identities and the certificates. The criteria are MTL-01, MTL-08,
+  MTL-20, the part of MTL-21 for the certificate, and the part of MTL-10 for the check of an answer. The process, its
+  counter and the limit of 64 KiB of MTL-10 come with step 6.
+- Step 2: "The mesh authority", its Secret, its record and its RBAC, and "Values that are not delivered". The criteria
+  are MTL-05, MTL-06, and parts of MTL-46 and MTL-49. Each criterion says which part comes later. The controller holds
+  the authority, but no route gives a certificate yet.
 
 **Out of scope.** These subjects are not in this section:
 
@@ -6245,15 +6251,17 @@ one name in one namespace, `<namespace>/<application>`. A *marked pod* is a pod 
   | `403` | A token without the bound-pod claims (name and UID). A pod of the cache with no valid application. |
   | `404` | `MIMIC_MESH=off`. The controller then sends no `TokenReview`. |
   | `405`, `413`, `429` | As for the other routes of §7.2. |
-  | `503` | The authority is not ready, or the `TokenReview` failed or has no budget. The pod is not in the pod cache, or the list of pods is not complete: then `Retry-After` is 1. |
+  | `503` | The authority is not ready, or the signing root expired since the last read of the Secret. The `TokenReview` failed or has no budget. The pod is not in the pod cache, or the list of pods is not complete: then `Retry-After` is 1. |
 
   The VM listener (§7.11) and the local listener (§7.12) answer `404` to this route.
 - **Leaf certificate.** Each certificate has this form:
   - an ECDSA P-256 key and an ECDSA signature with SHA-256;
   - an empty subject, and a critical SAN with exactly one entry, the URI of the identity;
-  - `CA:FALSE`, the key usage `digitalSignature`, and the extended key usages `serverAuth` and `clientAuth`;
+  - the basic constraints with `CA:FALSE`, the key usage `digitalSignature`, and the extended key usages `serverAuth`
+    and `clientAuth`. Each of these three extensions is present;
   - a random serial number of 16 bytes;
-  - `notBefore` 1 h before the issuance, against clock skew, and `notAfter` 24 h after the issuance.
+  - `notBefore` 1 h before the issuance, against clock skew, and `notAfter` 24 h after the issuance. If the signing root
+    ends before that, `notAfter` is the end of the root.
 
   No variable changes the lifetime.
 - **Private key.** The process makes the key pair in memory, a new one for each certificate. It never writes the
@@ -6281,33 +6289,67 @@ one name in one namespace, `<namespace>/<application>`. A *marked pod* is a pod 
 - **A separate authority.** The mesh authority is not the TLS seed of §5 and not the webhook CA of §7.1. No
   application trusts it, and mimic never writes its root in a trust bundle.
 - **Secret.** `MIMIC_MESH_CA_SECRET` names the Secret `<release>-mesh-ca`. It has three keys: `ca.crt` (the signing
-  root, PEM), `ca.key` (its private key, PEM) and `roots.pem` (the trusted roots, 1 to 4). The root is an ECDSA P-256
-  certificate of 10 years with the path length 0. The chart always renders this Secret with no data, also with
-  `mesh.enabled: false`. It has the annotation `helm.sh/resource-policy: keep`.
+  root, PEM), `ca.key` (its private key, PEM of a PKCS#8 key) and `roots.pem` (the trusted roots, 1 to 4). The root is
+  an ECDSA P-256 certificate of 10 years with the path length 0. The chart always renders this Secret with no data, also
+  with `mesh.enabled: false`. It has the annotation `helm.sh/resource-policy: keep`.
 - **Record.** The record proves that an authority existed. It is the annotation `mimic.platform.io/mesh-roots` on the
-  Secret of the TLS seed (`MIMIC_TLS_CA_SECRET`, §5). Its value is the sorted list of the SHA-256 of each trusted
-  root. The chart renders that Secret with each configuration. The controller already reads and writes it.
+  Secret of the TLS seed (`MIMIC_TLS_CA_SECRET`, §5). Its value is the SHA-256 of each trusted root (of the DER, 64
+  lower-case hex characters), sorted, without repetition, and separated by `,`. A record is present when the annotation
+  exists, also with another value. The chart renders that Secret with each configuration. The controller already reads
+  and writes it. A write of the seed keeps the record, and a write of the record keeps the seed.
+- **Mesh off.** With `MIMIC_MESH=off`, the controller does not read the Secret or the record, and writes none of them.
 - **Creation.** The controller reads the Secret, then the record. It creates an authority only when a successful read
-  gives a Secret with no data, and a successful read gives no record. It writes the Secret first, then the
-  record. The `resourceVersion` of the Secret makes one replica win. A replica signs only after it read the Secret back.
-- **States.** Each replica reads the Secret and the record every 60 s, and at each start:
+  gives a Secret with no data, and a successful read gives no record. "No data" means no key: a Secret with an empty
+  `ca.crt` is not valid. The order is:
+  1. The controller writes the Secret. The `resourceVersion` of the Secret makes one replica win.
+  2. It reads the Secret and the record again.
+  3. It writes the record.
+  4. It signs.
+
+  If the controller stops after the first write, the next read gives a valid Secret and no record. The controller then
+  continues with the write of the record, and creates no other authority. A replica that loses a write (`409`) reads the
+  two Secrets again, at most 5 times, before this counts as a failure. The creation is the only write of the Secret.
+- **States.** Each replica reads the Secret and the record every 60 s, and at each start. The last row of this table
+  applies before the other rows:
 
   | Secret | Record | Result |
   |---|---|---|
   | no data | absent | The controller creates an authority. |
   | valid | absent | The controller writes the record and signs. |
-  | valid, and one of its roots is in the record | present | The controller signs and updates the record. |
+  | valid, and one of its roots is in the record | present | The controller updates the record if it differs, and signs. |
   | no data | present | `missing`: the controller does not sign. |
   | absent | any | `missing`: the controller does not sign, and creates nothing. |
   | valid, and none of its roots is in the record | present | `unknown_root`: the controller does not sign. |
   | not valid | any | `invalid`: the controller does not sign. |
-  | one of the two reads fails, or the Secret of the seed is absent | unknown | The previous state stays. At start, the state is `unread`: the controller does not sign. |
+  | a read or a write fails, or the Secret of the seed is absent | unknown | The previous state stays. At start, the state is `unread`: the controller does not sign. |
 
-  A Secret is valid when `ca.key` is the key of `ca.crt`, `ca.crt` is in `roots.pem`, and each root is a valid CA. A
-  read fails with each answer that is not `200` or `404`, and with a timeout.
+  - Before a result that is not "signs", the controller reads the two Secrets a second time. Another replica can write
+    them between the two reads.
+  - A read fails with each answer that is not `200` or `404`, and with no complete answer in 10 s. A write fails with
+    each answer that is not `200`, and after the same time. After a failure, the controller tries again after 2 s.
+  - With a failure, a controller that signs continues with the same root. The one exception is a signing root that expired
+    since the last read: the state becomes `invalid`.
+  - If the check of the Secrets panics, the state becomes `unread`, also when the controller signed before. The controller
+    does the check again after 2 s.
+- **Valid Secret.** A Secret is valid when each of these conditions is true:
+  - `roots.pem` holds 1 to 4 certificates, and each one has `CA:TRUE`. This is the check that a sidecar does ("Roots of
+    the answer").
+  - `ca.crt` holds one certificate, which is one of the certificates of `roots.pem`.
+  - `ca.crt` did not expire.
+  - `ca.key` is an ECDSA P-256 key, and is the key of `ca.crt`.
+  - The controller can sign with this key, and the certificate then gives the name of `ca.crt` as its issuer, byte for
+    byte.
+
+  A trusted root that expired, and that is not the signing root, does not make the Secret `invalid`: the sidecars skip
+  it. A root that is not valid yet is accepted, as in "Roots of the answer". `roots.pem` can hold other text, for example
+  a private key that an operator added by mistake. The certificate route never copies the text: it gives only the
+  certificates, which it encodes again.
 - **A controller that does not sign** answers `503` with `Retry-After: 30` to certificate requests. It writes one
-  ERROR `mesh authority not ready` with `reason` for each streak, and sets `mimic_mesh_ca_ready` to 0. It never
-  creates a second authority, and never replaces the Secret. Its readiness does not change, so injection continues.
+  ERROR `mesh authority not ready` with `reason` and `error` for each streak, and sets `mimic_mesh_ca_ready` to 0. A
+  streak ends when the controller signs or when the `reason` changes. The controller never creates a second authority,
+  and never replaces the Secret. Its readiness does not change, so injection continues.
+- **The private key** is only in the Secret and in the memory of the controller. No log line, error, metric or debug
+  output holds it. `error` is one of a fixed list of texts. It gives at most the name of a Secret and a status code.
 - **Change of the authority.** The change is a manual procedure in v1. `GET /v1/mesh/tls` ("Status") gives, for each
   root, the pods that do not hold it. Do these phases in this order, with no load test:
   1. Add the new root to `roots.pem`. Wait until no pod is `missing` for the new root. The sidecars get it at their
@@ -6315,12 +6357,34 @@ one name in one namespace, `<namespace>/<application>`. A *marked pod* is a pod 
   2. Replace `ca.crt` and `ca.key` with the new root and its key. Wait 24 h and 5 min. Then no certificate of the old
      root is valid.
   3. Remove the old root from `roots.pem`.
-- **Loss of the authority.** The operator restores the Secret from a backup. Without a backup, the operator empties
-  the Secret and removes the record, then restarts each workload. Until each workload restarted, calls between old and
-  new sidecars fail.
+- **Loss of the authority.** The record prevents a second authority while the Secret has no data. The operator thus never
+  removes the record before the Secret holds the data of the backup. The restore has these steps, in this order. The
+  operator stops at a step that fails:
+  1. If one of the two Secrets is absent, run `helm upgrade` with the same chart and values, without `--force`. Helm
+     creates the Secret again, with no data. If the record exists, the state stays `missing`. If the record was lost too,
+     the controller creates a new authority, and the next steps replace it.
+  2. Write the data of the backup in the Secret. A backup without data must never be written.
+  3. Wait 60 s. If the controller signs, the restore is complete. The controller updates the record itself.
+  4. If step 2 was correct and the `reason` is `unknown_root`, remove the record. With another `reason`, keep it.
+
+  Without a backup, a new authority is the only solution. The operator does step 1, empties the Secret, removes the
+  record, then restarts each workload. Until each workload restarted, calls between old and new sidecars fail.
+- **Upgrade and rollback.** The manifest of the chart holds no `data`, so `helm upgrade` and `helm rollback` do not change
+  the data of the two Secrets. They also keep the record, because Helm does not know this annotation. A rollback to a
+  chart without the Secret leaves it in the cluster, and the next upgrade uses it again.
+- **Warning.** Do not use these options, or make a backup of the two Secrets first:
+  - `helm upgrade --force` and `helm rollback --force` (`--force-replace` in Helm 4) replace each object. They remove the
+    authority, the record and the TLS seed together. The controller then sees a first install, and creates a new
+    authority (§11.1).
+  - `helm upgrade --cleanup-on-fail` deletes the objects that a failed upgrade created, also with the annotation
+    `keep`. If the first upgrade to a chart with the Secret fails, Helm can delete the Secret after the controller filled
+    it. The record stays, so the state is `missing` until the operator does the steps of "Loss of the authority".
 - **Uninstall.** `helm uninstall` keeps the Secret, and removes the record with the TLS seed. A later install with the
-  same release name and namespace uses the same authority. The user page gives the command that deletes the Secret.
-  Before an uninstall, set `mesh.tls.mode` to `off` (see "Modes").
+  same release name and namespace uses the same authority: Helm accepts the Secret, because it still has the label
+  `app.kubernetes.io/managed-by: Helm` and the two annotations `meta.helm.sh/release-name` and
+  `meta.helm.sh/release-namespace` of this release. If a user removed one of them, the install fails, and Helm names the
+  Secret and the value. The user page gives the command that deletes the Secret. Before an uninstall, set `mesh.tls.mode`
+  to `off` (see "Modes").
 
 #### Readiness
 
@@ -6414,8 +6478,9 @@ one name in one namespace, `<namespace>/<application>`. A *marked pod* is a pod 
   - `strict` is `true` when the Service is strict, else it is absent. A Service is *strict* in two cases. In the
     first case, one of its marked pods belongs to a workload with the effective mode `strict`. In the second case,
     one of its pods, marked or not, belongs to a workload that a `MimicConfig` makes `strict`. For this rule, a pod belongs
-    to a workload when its owner or its name (§7.2) gives this workload. Thus a change of the owner never makes a Service
-    less strict.
+    to a workload when its owner or its name gives this workload. The name gives a Deployment by the rule of §7.2, and a
+    StatefulSet by the form `<name>-<ordinal>` ("StatefulSets"). Thus a change of the owner never makes a Service less
+    strict.
 - **Pod cache.** The controller watches the metadata of pods (§11). A field selector excludes the pods with the phase
   `Succeeded` or `Failed`, because Kubernetes can give their address to another pod. The cache holds these fields of
   each pod, and nothing else:
@@ -6490,7 +6555,10 @@ one name in one namespace, `<namespace>/<application>`. A *marked pod* is a pod 
   - `permissive`, until each path of "The caller" uses mesh connections (MTL-24 to MTL-33);
   - `strict`, until the receiver refuses plain connections (MTL-19) and `MimicConfig` can open single ports (MTL-43).
 
-  The two values need callers that encrypt and receivers that decrypt in each sidecar that reads them.
+  The two values need callers that encrypt and receivers that decrypt in each sidecar that reads them. The two messages
+  say that the value is not delivered yet. Another value also fails the render and exits 2, and the message gives the
+  value that is accepted. The render fails also with `mesh.enabled: false`. YAML reads `off` without quotes as `false`:
+  the chart accepts `false` as `off`.
 - **One workload.** `MimicConfig.spec.mesh.tls` applies to a Deployment or StatefulSet target:
   - `mode`, with the only value `strict`, makes the workload stricter than the chart value;
   - `plainPorts`, 0 to 16 distinct pod ports, gives the ports that a strict receiver opens to plain connections.
@@ -7957,8 +8025,8 @@ random numbers it hands to the draw.
   | `mimic_mesh_certificate_expiry_timestamp_seconds` | gauge (sidecar, gateway, `mimic-load`), `notAfter` of the certificate held, 0 without one | — |
   | `mimic_mesh_certificate_requests_total` | counter (same), certificate requests of the process | `result` (`ok`, `error`, `invalid`) |
   | `mimic_mesh_trust_root` | gauge (same), 1 for each trusted root held, at most 4 | `root` (the first 16 hex characters of the SHA-256 of the root) |
-  | `mimic_mesh_ca_ready` | gauge (controller), 1 while the replica can sign | — |
-  | `mimic_mesh_ca_expiry_timestamp_seconds` | gauge (controller), `notAfter` of the signing root, 0 without one | — |
+  | `mimic_mesh_ca_ready` | gauge (controller), 1 while the replica can sign. Absent with `MIMIC_MESH=off` | — |
+  | `mimic_mesh_ca_expiry_timestamp_seconds` | gauge (controller), `notAfter` of the signing root, 0 while the replica cannot sign. Absent with `MIMIC_MESH=off` | — |
   | `mimic_mesh_certificates_total` | counter (controller), answers of the certificate routes | `result` (`ok`, `invalid`, `unauthorized`, `forbidden`, `unavailable`, `rate_limited`) |
   | `mimic_mesh_view_identities_truncated_total` | counter (controller), marked pods that a view left out for its bounds, one count for each build | — |
 
@@ -7988,8 +8056,12 @@ random numbers it hands to the draw.
 
   Log lines of the controller:
 
-  - INFO `mesh authority created` and `mesh authority loaded` (`root`);
-  - ERROR `mesh authority not ready` (`reason`: `missing`, `unknown_root`, `invalid` or `unread`), once for each streak;
+  - INFO `mesh authority created` (`root`), when this replica wrote the Secret;
+  - INFO `mesh authority loaded` (`root`), when the replica starts to sign, and when the signing root or the trusted roots
+    change. `root` is the first 16 hex characters of the SHA-256 of the signing root;
+  - ERROR `mesh authority not ready` (`reason`: `missing`, `unknown_root`, `invalid` or `unread`; `error`), once for each
+    streak (§7.13 "The mesh authority");
+  - WARN `mesh authority not read` (`error`), once for each streak of failures that keep the previous state;
   - WARN `mesh status header refused` (`namespace`, `workload`), once for each workload and process;
   - the `sidecar_api` line of §7.2 for each new route, with `pod` and, for a certificate, `application`.
 
@@ -8371,7 +8443,7 @@ The restarts come from `process_start_time_seconds`, so no kube-state-metrics se
 | `MIMIC_MESH_SCOPE` | `cluster` | (From §7.15) `cluster` or `namespace`; another value exits 2. The chart sets it from `mesh.scope`. The default is `namespace` until XNS-22 is delivered. `cluster` exits 2 until XNS-19 is delivered. |
 | `MIMIC_MESH_CLOSED_NAMESPACES` | empty | (From §7.15) The closed namespaces, comma-separated DNS-1123 labels, at most 256, distinct; another value exits 2. The chart sets it, sorted, to the union of `mesh.closedNamespaces` and of the namespaces that the webhook excludes. |
 | `MIMIC_MESH_TLS` | `permissive` | (From §7.13) `off`, `permissive` or `strict`; another value exits 2. The mode of the cluster (§7.13 "Modes"). The chart sets it from `mesh.tls.mode`, and sets `off` with `mesh.enabled: false`. The default is `off` until MTL-51 is delivered. A value of §7.13 "Values that are not delivered" exits 2. |
-| `MIMIC_MESH_TRUST_DOMAIN` | `cluster.local` | (From §7.13) Trust domain of the identities: 1 to 253 characters of `a-z`, `0-9`, `.`, `-`, `_`; another value exits 2. The chart sets it from `mesh.tls.trustDomain`. A change needs a restart of each injected workload: old and new identities refuse each other. |
+| `MIMIC_MESH_TRUST_DOMAIN` | `cluster.local` | (From §7.13, with the step of MTL-02) Trust domain of the identities: 1 to 253 characters of `a-z`, `0-9`, `.`, `-`, `_`; another value exits 2. The chart sets it from `mesh.tls.trustDomain`. A change needs a restart of each injected workload: old and new identities refuse each other. |
 | `MIMIC_MESH_CA_SECRET` | required with `MIMIC_MESH=on` | (From §7.13) Secret of the controller's namespace that holds the mesh authority. Its record is an annotation on the Secret of `MIMIC_TLS_CA_SECRET` (§7.13 "The mesh authority"). |
 | `MIMIC_SIDECAR_API_MAX_WATCHES` | `10000` | (M1) Held mesh requests at once per replica (§7.2), 1–1000000; over it `503` with `Retry-After: 1`. |
 | `MIMIC_SIDECAR_API_MAX_WATCHES_PER_POD` | `2` | (M1) Held mesh requests at once per pod (§7.2), 1–100; over it `503` `watch_limit` at once. |
@@ -8783,8 +8855,8 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   - `list` and `watch` on `pods`, cluster-wide. The controller asks for metadata only, and keeps the fields of §7.13
     "Pod cache". RBAC cannot limit the read to metadata (§11.1). It has no `get` and no write on pods.
   - No rule on ReplicaSets, StatefulSets, Rollouts and service accounts. The pod metadata gives the application.
-  - `get` and `update` on the Secret `<release>-mesh-ca`, by name, in its namespace. It has no `create` and no `delete` on
-    it. The record uses the existing rule for the Secret `<release>-tls-ca`.
+  - (Delivered with step 2) `get` and `update` on the Secret `<release>-mesh-ca`, by name, in its namespace. It has no
+    `create` and no `delete` on it. The record uses the existing rule for the Secret `<release>-tls-ca`.
 
   The `ValidatingAdmissionPolicy` `<release>-mesh-marks` (§7.13 "Marks") has `failurePolicy: Fail` and the action
   `Deny`. It applies to each user, not to the controller only, and not in the namespaces that the webhook excludes. The sentence "No access to pods or other Secrets" below
@@ -8799,7 +8871,8 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
 - The controller's RBAC is minimal: `get`/`list`/`watch` on `mimicworkloads` and, from F5,
   `patch` on `mimicworkloads/status` (§7.4); `get`/`list`/`watch`/`patch`
   on its own `MutatingWebhookConfiguration` only (by name, and restricted to `caBundle` by a
-  `ValidatingAdmissionPolicy`); `get`/`update` on its webhook Secret and its TLS seed Secret only (by name, in its
+  `ValidatingAdmissionPolicy`); `get`/`update` on its webhook Secret, its TLS seed Secret and, with `mesh.enabled`, its
+  mesh authority Secret only (by name, in its
   namespace); `create` on `tokenreviews` (sidecar API authentication, §7.2). No access to
   pods or other Secrets. With `mesh.enabled` (the default), the Mesh RBAC above also reads
   Deployments in every namespace (§11.1). With any `mesh.enabled` setting, the rule of #606 gives `get` on
@@ -10182,7 +10255,7 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   mimic does not encrypt them. A copy of the volume `mimic-state` copies them. If the developer
   deletes that volume, the roots change: delete each volume `<svc>-mimic-trust` too.
 - (§7.13) **The items below that start with §7.13 apply when its steps are delivered.** Until then, traffic between
-  pods is plain, and mimic has no mTLS.
+  pods is plain, and mimic has no mTLS. The two items about the Secrets of the authority apply from step 2.
 - (§7.13) **The pod permission of the controller reads whole pods.** The controller asks for metadata only, but RBAC
   cannot enforce it. A stolen token of the controller can `list` each pod definition of the cluster, with its literal
   `env` values. `mesh.enabled: false` removes the permission.
@@ -10203,8 +10276,9 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   name, and two Deployments with one value of the label. An access rule cannot separate them. All load generators of a
   namespace also share one identity.
 - (§7.13) **A mark is only as old as its policy.** While the policy `<release>-mesh-marks` does not exist, a user who can
-  change pods can write a mark, or the label `mimic.platform.io/gateway` with a false owner reference. Examples are the time before the first install and the time after a return to an older
-  version. The policy does not remove such a mark later. Restart the workloads to replace it. In the namespaces that the
+  change pods can write a mark. This user can also write the label `mimic.platform.io/gateway` with a false owner
+  reference. The policy does not exist before the first install, and after a return to an older version. The policy does
+  not remove such a mark later. Restart the workloads to replace it. In the namespaces that the
   webhook excludes, the policy never applies. A user who can change pods there can add the label
   `mimic.platform.io/gateway`.
 - (§7.13) **A pod with an invalid application label has no identity.** It has its sidecar, and its mode does not change. In
@@ -10269,8 +10343,10 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   trust domain, as for two Deployments (§7.2). The mesh identity does not use the name of the pod.
 - (§7.13) **The loss of the two Secrets at the same time looks like a first install.** The controller then creates a new
   authority. The calls between old and new sidecars fail until each workload restarts. Keep a backup of the Secrets.
+  §7.13 "The mesh authority" names the options of Helm that cause this loss.
 - (§7.13) **`helm uninstall` leaves the key of the mesh authority in the cluster.** Thus an accidental uninstall does not
-  break the mesh. Delete the Secret `<release>-mesh-ca` by hand when no workload uses it.
+  break the mesh. Delete the Secret `<release>-mesh-ca` by hand when no workload uses it. The Secret also exists when
+  `mesh.tls.mode` is `off`: the controller creates the authority with the mesh on, before the first use.
 - (§7.13) **TLS of the app is encrypted two times** between two marked pods. The receiver must know the identity of the
   caller, so the caller puts this TLS in a mesh connection.
 - (§7.14) **The items below that start with §7.14 apply when its steps are delivered.** Until then, mimic has no access rules
@@ -10387,7 +10463,7 @@ label `enabled`. Commands and names assume the release `mimic` in the namespace 
 | F-13 | The external sidecar on a virtual machine stops, or cannot reach the VM listener (#586). Or the host redirection fails: `nft` is absent, or `mimic.env` is not valid. A cause is a new webhook CA (INJ-10) that the VM does not hold. | systemd: the process exits. Or the sidecar: its pulls and pushes fail. | If `mimic-redirect.service` fails, the app does not start (fail-closed, §7.11). If the sidecar stops, the rules of the VM stay. systemd holds the ports, so each new redirected connection waits, inbound and outbound, until the sidecar runs or the client stops at its timeout (fail-closed, §7.11). If the VM listener cannot be reached, the sidecar keeps its mode and snapshot, as in F-03. After about 30 min, its short intermediate expires, and it intercepts no TLS (§7.11). If the sidecar restarts during the outage, it intercepts no TLS until the controller answers. | systemd restarts the sidecar (`Restart=always`). The sidecar resumes the mode that it saved. For a crash loop, do the steps of §7.11 "To run the app without mimic". If the log says that the admin address is in use, stop the process that holds the port (§11.1). For a failed redirection, correct the cause in the journal, then start the app again. For a listener that cannot be reached, check `vm.sourceRanges`, the Service `<release>-vm-api` and the VM credential. For a new webhook CA, copy the `caBundle` of the `MutatingWebhookConfiguration` to `MIMIC_CONTROLLER_CA` on each VM. | `systemctl status mimic-sidecar.socket mimic-redirect mimic-sidecar` and the journal. Sidecar WARN `report push failed` and `egress pull failed`. `mimic_vm_api_requests_total`. | `VM.md` "Operate" and "Troubleshooting"; for a new webhook CA, "4. Copy the CA of the controller" | VM-12, VM-13, VM-14, VM-19, VM-20 | — |
 | F-14 | The sidecar container of an intercepted compose service stops or restarts (#585). | The runtime: the process exits, or the health check `mimic-sidecar --ready` fails. | The rules stay in the network namespace of the holder. Each new redirected connection of the service is refused, inbound and outbound (fail-closed). The service does not restart. | The restart policy `unless-stopped` restarts the sidecar in the same namespace. The sidecar resumes the mode that it saved. Until it gets a new intermediate from the controller, it intercepts no TLS: in `mock`, TLS traffic is `closed` (§3.1 row 10); in `none` and `discovery`, it is `live` and not recorded. A `docker kill` or `docker stop` is a manual stop: the runtime does not restart the sidecar, and `docker compose up -d` starts it again. To make the service live, start the project without the override file. | `docker compose ps` shows the sidecar `unhealthy`, `restarting` or `exited`. The logs of the sidecar: WARN `intermediate request failed` while it has no intermediate. | none: the wiki page for Docker Compose comes with the last step of #585. | DCP-17 | — |
 | F-15 | The holder of an intercepted compose service restarts: a crash, a `docker restart`, or a restart of the daemon (#585). | The runtime: the start time of the holder is later than the start time of the sidecar. | The holder makes a new namespace and installs the rules in it. The sidecar and the service stay in the old namespace, which has only the loopback interface. The calls of the service fail, and none leaves the namespace. The published ports and the alias go to the new namespace, where no sidecar listens: the inbound calls are refused (fail-closed). A sidecar or a service that restarts joins the new namespace. After a restart of the daemon, the sidecar or the service can stay stopped, and §11.1 "After a restart by the runtime, a container can join a holder before its rules exist" applies. | None is automatic. `docker compose restart` of the project puts each container in one namespace again. | The start times in `docker compose ps`. The sidecar stays `healthy`, but its logs show that it cannot reach the controller. | none: the wiki page for Docker Compose comes with the last step of #585. | DCP-17; §11.1 "After a restart by the runtime, a container can join a holder before its rules exist" | — |
-| F-16 | (From §7.13) The Secret of the mesh authority is emptied, lost or not valid. | The controller: the check of each 60 s. | Running sidecars keep their certificates, and encrypted calls continue for at least 16 h. A new or restarted pod is not ready. Thus a rollout of a gateway does not end, and `Programmed` can stay `False` with `rollout in progress` (#865). Later, calls between marked pods fail with `503`. No call becomes plain. The controller makes no second authority. | Restore the Secret from a backup. Without a backup, empty the Secret and remove the record, then restart each injected workload (§7.13 "The mesh authority"). With `unread`, correct the access to the two Secrets. | ERROR `mesh authority not ready` with `reason`. `mimic_mesh_ca_ready` is 0. Sidecar WARN `mesh certificate request failed`. | none: the user page comes with MTL-51. | MTL-06, MTL-09, MTL-11 | — |
+| F-16 | (From §7.13) The Secret of the mesh authority is emptied, lost or not valid. | The controller: the check of each 60 s. | Until the certificate route is delivered, there is no effect on the traffic. Then: running sidecars keep their certificates, and encrypted calls continue for at least 16 h. A new or restarted pod is not ready. Thus a rollout of a gateway does not end, and `Programmed` can stay `False` with `rollout in progress` (#865). Later, calls between marked pods fail with `503`. No call becomes plain. The controller makes no second authority. | Do the steps of "Loss of the authority" (§7.13 "The mesh authority"), in their order: if the Secret is absent, `helm upgrade` with the same chart and values; then the data of the backup; then, only with `unknown_root`, the removal of the record. With `unread`, correct the access to the two Secrets: `error` gives the cause. | ERROR `mesh authority not ready` with `reason` and `error`. WARN `mesh authority not read`. `mimic_mesh_ca_ready` is 0. Sidecar WARN `mesh certificate request failed`. | `Operations.md` "Back up the authorities" and "Restore the authority of the mesh"; `Troubleshooting.md` "Controller". The page of the encryption comes with MTL-51. | MTL-06, MTL-09, MTL-11 | — |
 | F-17 | (From §7.13) The controller is unavailable (F-03) while the mode is `permissive` or `strict`. | The sidecars: the pulls and the certificate requests fail. | Calls to marked pods stay encrypted, with the last known identities. An injected pod that restarts its sidecar is not ready. A new gateway pod is not ready, so a rollout of a gateway does not end. `Programmed` can stay `False` with `rollout in progress` (#865). New pods have no sidecar (F-03): a strict receiver refuses them. In `strict`, a sidecar that restarts with no saved view closes each outbound connection after 10 s. A Service that had no endpoint stays closed. After 16 h or more, the certificates expire, and calls between marked pods get `503`. | Restore the controller. The sidecars renew with no restart. Restart the pods without a sidecar (F-03). | WARN `mesh certificate request failed`, then ERROR `mesh certificate expired`. `mimic_mesh_certificate_expiry_timestamp_seconds`. `mimic_mesh_view_age_seconds` increases. | none: the user page comes with MTL-51. | MTL-09, MTL-12, MTL-25, MTL-28, MTL-34 | — |
 | F-18 | (From §7.13) The webhook CA changes: its Secret is emptied or lost (INJ-10). | The sidecars: the certificate of the sidecar API does not verify. | The view, the reports and the renewals of the running sidecars stop. The traffic then does as in F-17. | Restart each injected workload in less than 16 h. | The same as F-17, on each running sidecar, while the controller is Ready. | none: the user page comes with MTL-51. | MTL-09, MTL-28; §11.1 "A new webhook CA stops the renewals" | — |
 | F-19 | (From §7.14) An enforced set refuses a call that the application needs: a rule is missing or wrong, or a policy was left out (`TooLarge`, `Invalid`). | The client: it gets `403` or a reset. | Each refused HTTP call gets `403` `access-denied`, and each other connection gets a reset. The pod stays Ready, because its probes do not use the rules. The other callers do not change. | Change `mode` to `report` in each policy that selects the application, or add the rule. The sidecars apply it with their next view. | `denied` in `GET /v1/mesh/access`. `mimic_mesh_access_decisions_total{set="enforce",result="denied"}` with the caller. Access lines with `access: denied`. The condition `Accepted` of the policy. | none: the user page comes with AZP-34. | AZP-06, AZP-19, AZP-20, AZP-28, AZP-30 | — |
@@ -11217,7 +11293,7 @@ MSH-18 to MSH-30, MSH-80 to MSH-84 and MSH-88 are #441 (the watches, the route, 
 | MSH-26 | **U.** View cache: it holds at most `MIMIC_MESH_VIEW_CACHE_BYTES` of views (`mimic_mesh_view_cache_bytes`), the least recently used is evicted first, a view larger than the budget is served but not cached, deployments with the same inputs share one entry (one `mimic_mesh_view_builds_total` for 50 pods of a namespace), and an evicted view is rebuilt at its next request. Truncation: a view over a bound is served with what fits, `mimic_mesh_view_truncated_total` grows by the Services left out at each build and one WARN `mesh view truncated` (`namespace`, `deployment`, `left_out`, `skipped`: the first 16 keys) is written per build, not per request. |
 | MSH-27 | **U** (next to the adapters). The watched objects convert to the input structs of `mesh::input`: Service (ClusterIPs, ports with `targetPort`), EndpointSlice (Service from the label `kubernetes.io/service-name`, `conditions.ready` missing read as `true`, zone, ports), `MimicConfig` (targets, destinations, `mesh.enabled`, `slowStart`, creation time, generation), `ReferenceGrant` (`from`, `to`); a label, annotation or Secret value of the source is in no struct. A relist replaces what a watch held (an object deleted while the watch was down disappears); a `Delete` removes its key. |
 | MSH-28 | **E** (kind, `scripts/e2e.sh` section `msh_28`, objects of that section only; the pinned standard Gateway API CRDs are installed by the script). In two namespaces: the sidecar API answers a pod's token with the view of its own deployment, `403` for another; a destination of a `MimicConfig` into the other namespace is `ResolvedRefs: False` `RefNotPermitted` and absent from the view until a `ReferenceGrant` is created, present after, absent again after it is deleted; a held request returns `304` at the timeout; after a Deployment of the section is scaled, a held request answers on each change of the view (the new pod may first appear not ready), and following the ETags the view holding the new endpoint is served within the debounce plus 2 s of the endpoint becoming ready. |
-| MSH-29 | **E** (chart, `scripts/check-chart.sh`). The ClusterRole grants `get`, `list`, `watch` on `services`, `endpointslices`, `mimicconfigs`, `mimicworkloads`, `referencegrants` and `deployments` (the controller asks for their metadata only; RBAC cannot enforce it) and `patch` on `mimicconfigs/status`, nothing on `secrets` beyond the two named ones of the Role; `mesh.enabled` (default `true`) renders `MIMIC_MESH` `on`, `false` renders `off`; `mesh.clusterName`, `mesh.watchTimeout`, `mesh.debounce`, `mesh.viewCacheBytes`, `mesh.maxServices`, `mesh.maxEndpoints`, `mesh.maxViewBytes` and `mesh.maxWatches`, when set, render their variables; `helm lint --strict` passes; the default render is the golden file. (From §7.13, MTL-49) It also grants `list` and `watch` on `pods`. |
+| MSH-29 | **E** (chart, `scripts/check-chart.sh`). The ClusterRole grants `get`, `list`, `watch` on `services`, `endpointslices`, `mimicconfigs`, `mimicworkloads`, `referencegrants` and `deployments` (the controller asks for their metadata only; RBAC cannot enforce it) and `patch` on `mimicconfigs/status`, nothing on `secrets` beyond the three named ones of the Role (`<release>-webhook-tls`, `<release>-tls-ca` and, with `mesh.enabled`, `<release>-mesh-ca`); `mesh.enabled` (default `true`) renders `MIMIC_MESH` `on`, `false` renders `off`; `mesh.clusterName`, `mesh.watchTimeout`, `mesh.debounce`, `mesh.viewCacheBytes`, `mesh.maxServices`, `mesh.maxEndpoints`, `mesh.maxViewBytes` and `mesh.maxWatches`, when set, render their variables; `helm lint --strict` passes; the default render is the golden file. (From §7.13, MTL-49) It also grants `list` and `watch` on `pods`. |
 | MSH-30 | **D** (security review). The route keeps the admission, authentication and authorisation of §7.2 (MSH-19); cross-namespace endpoints only through `mesh::policy::consents` (MSH-25); no Secret, label or annotation is read into the objects (MSH-27); memory is bounded by the view cache, the watch budget and the `Limits` (MSH-23, MSH-26); a held request holds no lock and is released when its connection ends. |
 | MSH-31 | **U** (sidecar configuration). Unset: `MIMIC_MESH` `off`, `MIMIC_MESH_STALE_AFTER` 60 s, `MIMIC_MESH_STARTUP_WAIT` 2 s, the `MIMIC_MESH_MAX_*` the `Limits` defaults. Exit 2 (FND-01) for: `MIMIC_MESH` other than `on`/`off`; a stale time below 1s or over 1h; a startup wait over 1m; `MIMIC_MESH_MAX_SERVICES` 0 or 100001; `MIMIC_MESH_MAX_ENDPOINTS` 0 or 1000001; `MIMIC_MESH_MAX_VIEW_BYTES` 1Ki or 512Mi. The retry delay: 1, 2, 4 … 30 s, times a factor of 0.5 to 1, never below 1 s. |
 | MSH-32 | **U** (table). The table of a view maps `<ClusterIP>:<port>` of each port of each Service (IPv4 and IPv6, an IPv4-mapped address as the IPv4 one) to its Service key and nothing else; a headless Service, a pod IP and a Service port that is not in `ports` have no entry; a view with `"mesh": false` gives an empty table and classifies nothing; before the first view every destination is `unscoped`; a table swapped while a lookup runs gives that lookup the old or the new table, never a mix. |
@@ -12791,11 +12867,11 @@ identity, from the name of its Deployment or Rollout or from a label, and mimic 
 | ID | Criterion |
 |---|---|
 | MTL-01 | **U** (`mimic-core` `mesh::identity`). The function that makes a SPIFFE ID and the one that parses it agree for each valid trust domain, namespace and application. The reserved name `mimic_load` is valid, and each other name that is not a DNS-1123 subdomain is refused. The parser refuses each of these: another scheme, an upper-case trust domain, a port, a user, a query, a fragment, a `%`, an empty segment, `..`, one segment more or less, another word than `ns` or `app` (`sa` is one of them), and more than 2048 bytes. |
-| MTL-02 | **I** (controller router, a fake `TokenReview`, a pod cache that the test fills). `POST /v1/mesh/certificate` with a P-256 key answers `200`. <ul><li>The leaf has the form of §7.13 "Leaf certificate". Its only SAN is the URI of the namespace of the token and of the application mark of the pod.</li><li>`notAfter` is 24 h after the issuance, and `notBefore` 1 h before it.</li><li>The leaf chains to `roots`. It does not chain to a root of §5 or to the webhook CA.</li><li>Two pods of one application get the same identity and two serial numbers.</li><li>Two pods of two applications that both use the service account `default` get two identities.</li></ul> |
+| MTL-02 | **I** (controller router, a fake `TokenReview`, a pod cache that the test fills). `POST /v1/mesh/certificate` with a P-256 key answers `200`. <ul><li>The leaf has the form of §7.13 "Leaf certificate". Its only SAN is the URI of the namespace of the token and of the application mark of the pod.</li><li>`notAfter` is 24 h after the issuance, and `notBefore` 1 h before it. With a signing root that ends in 1 h, `notAfter` is the end of the root: it is never later.</li><li>The leaf chains to `roots`. It does not chain to a root of §5 or to the webhook CA.</li><li>Two pods of one application get the same identity and two serial numbers.</li><li>Two pods of two applications that both use the service account `default` get two identities.</li></ul> |
 | MTL-03 | **I** (same). The request cannot choose the identity. <ul><li>A body with `namespace`, `application`, `identity` or a CSR gets `400`. The headers `Host` and `x-mimic-*` change nothing.</li><li>The mark decides, also when the name of the pod is that of a pod of another Deployment. The owner, the hash labels and the label `mimic.platform.io/application` of the cached pod change nothing for a pod with a mark.</li><li>Two namespaces have a pod with one name. Each token gets the identity of its own namespace.</li></ul> |
-| MTL-04 | **I** (same, and the routers of the VM listener and of the local listener). Each row of §7.13 "Refusals" gives its answer. With `MIMIC_MESH=off`, the reviewer gets no call. A token bound to a Secret gets `403` on the pod listener. The VM listener and the local listener answer `404`. Requests over the rate get `429` with no `TokenReview`. |
-| MTL-05 | **I** (controller, fake API server). With a Secret with no data and no record, two replicas start at the same time. <ul><li>Both serve certificates of one root, and the Secret holds one valid authority.</li><li>The annotation on the Secret of the seed holds the SHA-256 of this root. It was written after the Secret. The seed did not change.</li><li>No replica signs before it read the Secret back.</li><li>With a valid Secret and no record, a replica writes the record and does not change the Secret.</li></ul> |
-| MTL-06 | **I** (same). A second authority never appears. <ul><li>The record holds a root, and the Secret is, in turn: absent, with no data, with a key of another certificate, with `ca.crt` outside `roots.pem`, and with an authority that the record does not know. Each case gives the `reason` of §7.13 "States" in at most 60 s, and also after a restart. The Secret is also absent once with no record.</li><li>In each case, the route answers `503` with `Retry-After: 30`, and `mimic_mesh_ca_ready` is 0. There is one ERROR line for each streak. `/readyz` stays `200`, and the webhook injects.</li><li>A read of the Secret or of the record gets `403`, `500` or a timeout. A controller that signed continues to sign with the same root. A controller that starts gives `unread`.</li><li>The controller sends no write to the Secret. When the first Secret is back, the route answers `200` with the first root.</li></ul> |
+| MTL-04 | **I** (same, and the routers of the VM listener and of the local listener). Each row of §7.13 "Refusals" gives its answer. A signing root that expires after the last read of the Secret gives `503` at the next request: the check of the end is at the time of the signature. With `MIMIC_MESH=off`, the reviewer gets no call. A token bound to a Secret gets `403` on the pod listener. The VM listener and the local listener answer `404`. Requests over the rate get `429` with no `TokenReview`. |
+| MTL-05 | **I** (controller, fake API server). With a Secret with no data and no record, two replicas start at the same time. <ul><li>Both serve certificates of one root, and the Secret holds one valid authority. Until the step of MTL-02, the test signs with the key that each replica holds, and checks the certificate against the trusted roots.</li><li>The annotation on the Secret of the seed holds the SHA-256 of this root. It was written after the Secret. The seed did not change.</li><li>No replica signs before it read the Secret back and wrote the record.</li><li>With a valid Secret and no record, a replica writes the record and does not change the Secret. This is also the state after a stop between the two writes.</li><li>The seed and the record are written at the same time: the Secret then holds the two. A new seed keeps the record.</li></ul> |
+| MTL-06 | **I** (same). A second authority never appears. <ul><li>The record holds a root, and the Secret is, in turn: absent, with no data, with a key of another certificate, with `ca.crt` outside `roots.pem`, with an expired signing root, and with an authority that the record does not know. Each case gives the `reason` of §7.13 "States" in at most 60 s, and also after a restart. The Secret is also absent once with no record. An expired root beside a valid signing root does not stop the signature.</li><li>In each case, the route answers `503` with `Retry-After: 30`, and `mimic_mesh_ca_ready` is 0. There is one ERROR line for each streak. `/readyz` stays `200`, and the webhook injects. Until the step of MTL-02, the test reads the state of the authority instead of the answer of the route. The step of MTL-02 adds the answer.</li><li>A read of the Secret or of the record gets `403`, `500` or a timeout, or the Secret of the seed is absent. A controller that signed continues to sign with the same root. A controller that starts gives `unread`.</li><li>The check panics while the controller signs: the state is `unread`, with one ERROR line. When the cause is gone, the controller signs with the same root.</li><li>The subject of `ca.crt` has an attribute type that the controller cannot write: the reason is `invalid`, with no panic.</li><li>The controller sends no write to the Secret. When the first Secret is back, the controller signs with the first root.</li><li>The private key is a canary: no log line and no metric holds it.</li><li>An answer `200` with the Secret of the authority, of the seed (§5) or of the webhook certificate (§7.1) does not parse: no log line holds a part of it. A request for one of these Secrets ends after at most 10 s.</li></ul> |
 | MTL-07 | **I** (sidecar binary, fake controller). The key stays in memory. <ul><li>The request holds only `public_key`, and two requests hold two different keys.</li><li>No file below `MIMIC_TRUST_DIR` holds the private key.</li><li>At start, the first request does not wait for a random delay. This is also true in `off`.</li></ul> |
 | MTL-08 | **U** (`mimic-core`, the random value and the times are inputs). The renewal time is between 7/24 and 8/24 of the time from the receipt to `notAfter`. The test uses lifetimes of 24 s and 24 h. The retry delays are those of §7.13 "Failed request". A clock that goes back gives no renewal storm: the next request comes after 1 s or more. |
 | MTL-09 | **I** (sidecar binary, fake controller with certificates of 24 s). The test runs in `off` and in `permissive`. <ul><li>The sidecar renews between 6.5 s and 8.5 s after each receipt. MTL-08 holds the exact limits. The times of a certificate have a resolution of 1 s, so its lifetime can be 23 s at the receipt.</li><li>With a controller that answers `503`, there is one WARN `mesh certificate request failed`, and `result="error"` increases. The old certificate stays in use until `notAfter`.</li><li>Then there is one ERROR `mesh certificate expired`. When the controller answers again, the sidecar holds a new certificate with no restart.</li></ul> |
@@ -12836,7 +12912,7 @@ identity, from the name of its Deployment or Rollout or from a label, and mimic 
 
 | ID | Criterion |
 |---|---|
-| MTL-35 | **U** (`mimic-core` `inject`). With the mesh on, the patch adds the receiver mark, `MIMIC_MESH_TLS` and the readiness probe `/readyz/mesh`. The start value is an input of the function. The startup and liveness probes do not change. <ul><li>Each patch with the receiver mark also has the application mark and the sidecar.</li><li>`mimic.platform.io/plain-probes` lists an unresolved `tcpSocket` probe and an `httpGet` hook, and is absent without them.</li><li>A second call for an injected pod gives an empty patch.</li><li>With the mesh off, or for a skipped pod, the patch adds no mark.</li></ul> |
+| MTL-35 | **U** (`mimic-core` `inject`). With the mesh on, the patch adds the receiver mark, `MIMIC_MESH_TLS` and the readiness probe `/readyz/mesh`. The start value is an input of the function. The startup and liveness probes do not change. <ul><li>Each patch with the receiver mark also has the application mark and the sidecar.</li><li>`mimic.platform.io/plain-probes` lists an unresolved `tcpSocket` probe and an `httpGet` hook, and is absent without them.</li><li>A second call for an injected pod gives an empty patch.</li><li>In three cases, the patch adds no mark: with the mesh off, for a skipped pod, and for a pod whose application name is not valid.</li></ul> |
 | MTL-36 | **E** (kind, the policy `<release>-mesh-marks`). As a user with full rights on pods, each of these is refused: <ul><li>a change or a removal of a mark, through `pods` and through `pods/status`;</li><li>an addition of a mark or of the label `mimic.platform.io/gateway` to a running pod, and a change of the label `mimic.platform.io/application` of a marked pod;</li><li>a new pod with marks and no `mimic-sidecar`, with the receiver mark only, or with an application mark that differs from its label, or from its owner without the label. The owners are a ReplicaSet with each hash label, and a StatefulSet;</li><li>a new pod with the mark and the label `mimic_load`;</li><li>a binding with one of the four keys in its labels or annotations, through `pods/binding` and `bindings`.</li></ul> The rows for a new pod run two times: in a namespace without the label `mimic.platform.io/inject`, and in a namespace `enabled` while the controller is scaled to 0. In a namespace `enabled` with the controller up, the same pods are admitted, and no pod keeps a mark that differs from the table of "Name of the application". A patch through `pods/ephemeralcontainers` or `pods/resize` that also changes a mark does not change the mark. Each of these is admitted, for a marked pod and for a pod with no labels and no annotations: the creation, the binding by the default scheduler, a status update of the kubelet, `kubectl debug`, a resize, an eviction, the removal of a finalizer, and a change of another annotation. After `kubectl delete replicaset --cascade=orphan`, and after a change of a label that the ReplicaSet selects, the owner reference changes and the marks stay. A pod in a namespace that the webhook excludes is created as before. Until the step of MTL-35, the policy refuses the receiver mark on each new pod. |
 | MTL-37 | **U** (`mimic-core` `mesh::view`). Format 2 follows §7.13 "Join". <ul><li>`identities` holds marked pods that are ready and not ready, and the pods of a headless Service. A Service with the pods of two applications gives the application of each address.</li><li>A pod that is not in the cache, or that has another UID, gives a pending address. An endpoint with no `targetRef`, or with a `targetRef` of another kind, is unmarked.</li><li>For two pods with one address in one namespace, the rule of §7.13 decides, for each order of the inputs. A marked and an unknown pod give a pending address only, and `from_json` accepts the view. A marked pod and a newer unmarked pod give the entry of the marked pod. A pod with the application mark only is unmarked.</li><li>Two namespaces: an EndpointSlice of the consented namespace `pay` holds the address of a pod of `shop`. For the callers of `shop`, the entry of `shop` does not change, and `pay` has no entry for this address. If the pod of `shop` is unmarked, it stays unmarked.</li><li>A namespace that did not consent gives no entry (MSH-03, MSH-04).</li></ul> |
 | MTL-38 | **U** (same). `strict` follows the two cases of §7.13. The bounds of §7.9 hold: a Service that does not fit leaves with its entries, and the count is the number of its marked pods. The output is the same bytes for each order of the inputs. `from_json` refuses in format 2: an unknown field, an address or an application that is not valid (`mimic_load` is one of them), an address in `identities` and `pending` of one namespace, an unknown mode, a port 0, 17 `plainPorts`, and a document over the bounds. A pod of a strict workload that lost its owner reference keeps the Service strict. |
@@ -12847,10 +12923,10 @@ identity, from the name of its Deployment or Rollout or from a label, and mimic 
 | MTL-43 | **U** (`mimic-core` `mesh::policy`) and **E** (`scripts/check-chart.sh`). `spec.mesh.tls` follows §7.13 "One workload". <ul><li>CEL refuses the mode `off` and `permissive`, 17 ports, a port twice, and the field on a Service target.</li><li>The effective mode is never lower than the chart value. With the chart value `off`, it is `off`, and the condition has the reason `MeshTlsOff`.</li><li>The start value for the webhook is the effective mode. With an incomplete `MimicConfig` list, it is `strict`, and `off` with the chart value `off`. For no input is it weaker than the effective mode.</li></ul> |
 | MTL-44 | **I** (sidecar and gateway role with a fake controller; controller router with real Valkey). Each pull of a view carries the `Mimic-Mesh-Tls` of §7.13 "Header". The controller stores it under the namespace and the pod of the token. <ul><li>A header of 129 bytes, with an unknown field, with five roots, or sent twice is ignored, with one WARN. The answer is the same `200` or `304`.</li><li>The report is gone after its time. With Valkey stopped, the views and the certificates still work.</li><li>An older sidecar that sends no header gets the same answer as before.</li></ul> |
 | MTL-45 | **U** (`mimic-core`) and **I** (controller UI router). `GET /v1/mesh/tls` and the condition `TlsApplied` follow §7.13 "Status". <ul><li>Each rule of "Workload of a pod" gives its workload.</li><li>One marked pod or one gateway pod with an old mode or no report makes `converged` `false`, and `enforced` of its workload `false`. One pod with no valid certificate makes `certificates` `false`.</li><li>`roots` gives, for each root, the count and the names of the pods in `held` and in `missing`.</li><li>One pod without a sidecar in a strict workload makes `enforced` `false`, with the reason `PodsNotMarked`.</li><li>`strictWouldRefuse` is the sum of the plain connections. `plainPorts` and `plainProbes` are listed. The loopback, `Host` and header rules of §7.5 apply.</li></ul> |
-| MTL-46 | **I** (sidecar and controller). The metrics and the lines of §9 "Mesh identity and mTLS" about the authority and the certificates appear in the case that each one describes. They have these labels and fields only. |
+| MTL-46 | **I** (sidecar and controller). The metrics and the lines of §9 "Mesh identity and mTLS" about the authority and the certificates appear in the case that each one describes. They have these labels and fields only. Step 2 delivers `mimic_mesh_ca_ready`, `mimic_mesh_ca_expiry_timestamp_seconds` and the lines `mesh authority …` of the controller. The other metrics and lines come with the steps of MTL-02 and MTL-09. |
 | MTL-47 | **E** (kind, own namespace, `mesh.tls.mode: permissive`). A `MimicConfig` makes the callee `strict`. <ul><li>A meshed client, a gateway and a load test are served. A pod without a sidecar gets no answer, and the app logs no connection.</li><li>The pod stays Ready: its probes pass. A plain scraper reads a port of `plainPorts`.</li><li>The controller is scaled to 0, and the sidecar container restarts. A plain call is still refused.</li><li>After the callee runs one pod with no sidecar, the meshed client sends it nothing, and `enforced` is `false`.</li></ul> |
 | MTL-48 | **E** (kind). Upgrade and return, with a steady client. <ul><li>From the last release to this version, each Deployment restarts in turn. No call fails, with old and new sidecars on both sides.</li><li>With `strict`, then the procedure of §7.13 "Return to an older version", no call fails, and `converged` was `true` before the rollback.</li><li>Pods are created during the upgrade and during the return, and none is refused.</li></ul> |
-| MTL-49 | **E** (`helm template`, `scripts/check-chart.sh`, `kubectl auth can-i`, and kind). The chart renders the Secret with no data and the variables of §10.2. <ul><li>The controller gets `list` and `watch` on `pods`, and no `get`, `create`, `patch` or `delete` on them. It gets `get` and `update` on the one new Secret by name. It gets no verb on `serviceaccounts`, `replicasets`, `statefulsets` and `rollouts.argoproj.io`.</li><li>With `mesh.enabled: false`, none of these rules exists, `MIMIC_MESH_TLS` is `off`, and the Secret is still rendered with `helm.sh/resource-policy: keep`.</li><li>An unknown `mesh.tls.mode` fails the render. So does a value of §7.13 "Values that are not delivered", and the controller exits 2 for it.</li><li>The root in `mesh authority loaded` stays the same after each of these: an upgrade; `mesh.enabled` `true`, `false`, `true`; a rollback to the last release, then an upgrade; `helm uninstall`, then an install.</li></ul> |
+| MTL-49 | **E** (`helm template`, `scripts/check-chart.sh`, `kubectl auth can-i`, and kind). The chart renders the Secret with no data and the variables of §10.2. Step 2 delivers the Secret, `MIMIC_MESH_TLS`, `MIMIC_MESH_CA_SECRET` and the refused values. The rule on `pods` comes with the step of MTL-58. `MIMIC_MESH_TRUST_DOMAIN` and `mesh.tls.trustDomain` come with the step of MTL-02, which first reads them. <ul><li>The controller gets `list` and `watch` on `pods`, and no `get`, `create`, `patch` or `delete` on them. It gets `get` and `update` on the one new Secret by name. It gets no verb on `serviceaccounts`, `replicasets`, `statefulsets` and `rollouts.argoproj.io`.</li><li>With `mesh.enabled: false`, none of these rules exists, `MIMIC_MESH_TLS` is `off`, and the Secret is still rendered with `helm.sh/resource-policy: keep`.</li><li>An unknown `mesh.tls.mode` fails the render. So does a value of §7.13 "Values that are not delivered", and the controller exits 2 for it.</li><li>The root in `mesh authority loaded` stays the same after each of these: an upgrade; `mesh.enabled` `true`, `false`, `true`; a rollback to the last release, then an upgrade; `helm uninstall`, then an install. For the rollback, the test installs a copy of this chart without the Secret. MTL-48 does it with the last release.</li></ul> |
 | MTL-50 | **B** (`scripts/bench.sh`, `scripts/bench-controller.sh`). The report compares `off` and `permissive`, with each pod marked, for HTTP/1 and gRPC. It gives p50, p99, and the CPU and the memory of the sidecar. It also gives the memory of the controller with 10 000 pods, and the certificates per second of one replica. The numbers are published before the default changes. |
 | MTL-51 | **D** and **E**. The default of `mesh.tls.mode` becomes `permissive` in the chart. The golden render changes. A default install on kind encrypts a call between two injected pods with no configuration. The user pages explain the modes, the readiness rule, the exceptions and the limits of §11.1. They give the procedures to change the mode and the authority, to return to an older version, and to delete the Secret after an uninstall. |
 | MTL-54 | **I** (two sidecars in the test process, as in MTL-14, a fake controller, a clock that the test controls). Changes of the mode, with a steady HTTP client. <ul><li>The two sidecars are in `off` with a certificate. The caller gets `permissive`, and then the controller is silent for the two. Each answer is `200`. The calls use mesh connections, and the receiver is still in `off`.</li><li>From `permissive` to `off`, the caller sends mesh connections for 120 s, then plain. The header has the old mode until then. If the view returns to `strict` after 60 s, the caller never sends plain.</li></ul> |

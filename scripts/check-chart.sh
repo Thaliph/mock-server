@@ -1167,8 +1167,44 @@ for pair in MIMIC_CLUSTER_NAME:mesh.clusterName:eu1 MIMIC_MESH_WATCH_TIMEOUT:mes
   IFS=: read -r var value want <<<"$pair"
   [[ $(mesh_env "$var" --set "$value=$want") == "$want" ]] || fail "msh_29: $value does not render $var"
 done
+secret_rules() { # secret_rules [helm flags...]: every rule on Secrets of the controller Role, one JSON line each
+  render "$@" | yq -o=json -I=0 'select(.kind == "Role" and .metadata.name == "mimic-controller") | .rules[] | select(.resources[] == "secrets")'
+}
+secret_rule() { printf '{"apiGroups":[""],"resources":["secrets"],"resourceNames":["%s"],"verbs":["get","update"]}\n' "$@"; }
+[[ $(secret_rules) == "$(secret_rule mimic-webhook-tls mimic-tls-ca mimic-mesh-ca)" ]] \
+  || fail "msh_29: the controller does not have exactly get and update on its three Secrets: $(secret_rules)"
+[[ $(secret_rules --set mesh.enabled=false) == "$(secret_rule mimic-webhook-tls mimic-tls-ca)" ]] \
+  || fail "msh_29: with mesh.enabled=false the controller does not have exactly get and update on its two Secrets"
 lint mesh.off --set mesh.enabled=false
 echo "msh_29: the mesh RBAC is read-only on what it watches, patch on mimicconfigs/status; the mesh values render their variables"
+
+# MTL-49 (spec §7.13): the Secret of the mesh authority is always rendered with no data, and Helm keeps it. The mode
+# `off` is the only one that the chart renders.
+for variant in true false; do
+  mtl_49_secret=$(render --set mesh.enabled=$variant | yq -o=json -I=0 'select(.kind == "Secret" and .metadata.name == "mimic-mesh-ca")')
+  [[ $(jq -c '[.type, .data, .stringData, .metadata.annotations]' <<<"$mtl_49_secret") == '["Opaque",null,null,{"helm.sh/resource-policy":"keep"}]' ]] \
+    || fail "mtl_49: with mesh.enabled=$variant the Secret mimic-mesh-ca is not one kept Secret with no data: $mtl_49_secret"
+  [[ $(mesh_env MIMIC_MESH_TLS --set mesh.enabled=$variant) == off ]] || fail "mtl_49: MIMIC_MESH_TLS is not off with mesh.enabled=$variant"
+done
+[[ $(mesh_env MIMIC_MESH_CA_SECRET) == mimic-mesh-ca ]] || fail "mtl_49: MIMIC_MESH_CA_SECRET is not mimic-mesh-ca"
+# YAML reads off without quotes as false.
+for value in --set-string=mesh.tls.mode=off --set=mesh.tls.mode=false --set-json=mesh.tls.mode=false; do
+  [[ $(mesh_env MIMIC_MESH_TLS "$value") == off ]] || fail "mtl_49: $value does not render MIMIC_MESH_TLS=off"
+done
+mtl_49_refuse() { # mtl_49_refuse <message> <mode> [helm flags...]
+  local want=$1 mode=$2; shift 2
+  if render --set-json "mesh.tls.mode=$mode" "$@" > /dev/null 2> "$tmp/mtl-49-err"; then fail "mtl_49: mesh.tls.mode=$mode is rendered ($*)"; fi
+  grep -qF -- "$want" "$tmp/mtl-49-err" || fail "mtl_49: the failure for mesh.tls.mode=$mode does not say \"$want\": $(cat "$tmp/mtl-49-err")"
+}
+for variant in true false; do
+  for mode in permissive strict; do
+    mtl_49_refuse "mesh.tls.mode $mode is not delivered yet: the value must be off" "\"$mode\"" --set mesh.enabled=$variant
+  done
+  for mode in '"on"' true '""' '"OFF"' null; do
+    mtl_49_refuse "mesh.tls.mode must be off" "$mode" --set mesh.enabled=$variant
+  done
+done
+echo "mtl_49: the Secret of the mesh authority is kept and has no data; only the mode off is rendered"
 
 # MWC-03 (#606): the controller reads the ready replicas with `get` on deployments/status and nothing else of
 # it; the CRD holds observedGeneration, readyReplicas and the conditions list map, and prints Applied.
