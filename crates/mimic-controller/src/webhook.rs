@@ -19,8 +19,8 @@ use base64::Engine;
 use futures::StreamExt;
 use k8s_openapi::api::core::v1::Pod;
 use mimic_core::inject::{
-    Decision, InjectConfig, JsonPatchOp, NamespaceMode, SkipReason, TlsWiring, decide,
-    deployment_of, patch,
+    Decision, InjectConfig, JsonPatchOp, NamespaceMode, SkipReason, TlsWiring, Untouched,
+    correct_marks, decide, deployment_of, patch,
 };
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -244,7 +244,7 @@ impl Admission {
             }
             Err(failure) => {
                 self.record(namespace, name, "", "fallback", failure.reason);
-                allowed(uid, &[skip_patch(pod, SkipReason::Unavailable)])
+                allowed(uid, &self.skipped(pod, SkipReason::Unavailable))
             }
         }
     }
@@ -275,18 +275,31 @@ impl Admission {
                 }
             }
             Decision::Skip { reason, deployment } => Outcome {
-                patch: vec![skip_patch(pod, reason)],
+                patch: self.skipped(pod, reason),
                 deployment: deployment.unwrap_or_default(),
                 result: "skipped",
                 reason: reason.as_str(),
             },
             Decision::Untouched(reason) => Outcome {
-                patch: Vec::new(),
+                patch: match reason {
+                    Untouched::AlreadyInjected if self.inject.mesh => correct_marks(pod),
+                    _ => Vec::new(),
+                },
                 deployment: deployment_of(pod).unwrap_or_default(),
                 result: "skipped",
                 reason: reason.as_str(),
             },
         })
+    }
+
+    /// The patch of a pod that gets no sidecar: the `skipped` annotation, and with the mesh on no
+    /// mark that a user wrote (spec §7.13 "Marks").
+    fn skipped(&self, pod: &Pod, reason: SkipReason) -> Vec<JsonPatchOp> {
+        let mut patch = vec![skip_patch(pod, reason)];
+        if self.inject.mesh {
+            patch.extend(correct_marks(pod));
+        }
+        patch
     }
 
     /// What the sidecar of `deployment` needs for TLS interception; fails while the seed or the
@@ -381,7 +394,7 @@ fn review_of(response: Value) -> Value {
     json!({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "response": response})
 }
 
-/// The `skipped` annotation, the only change made to a skipped pod.
+/// The `skipped` annotation.
 fn skip_patch(pod: &Pod, reason: SkipReason) -> JsonPatchOp {
     if pod.metadata.annotations.is_some() {
         JsonPatchOp {

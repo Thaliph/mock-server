@@ -64,7 +64,7 @@ impl WebhookConfig {
                 controller_url,
                 load_enabled: env.parse_or("MIMIC_LOAD_MAX_RUNS", 0_u32)? > 0,
                 mesh_env: mesh_env(&mesh),
-                mesh: false,
+                mesh: mesh.enabled,
             },
         })
     }

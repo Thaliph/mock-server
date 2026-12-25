@@ -1,5 +1,6 @@
 //! Injection decision (spec §7.1): which pods get the sidecar, which are skipped and why.
 
+use crate::mesh::application::{self, InvalidName, LABEL_VALUE_MAX, application_of};
 use crate::mock::TcpPolicy;
 use k8s_openapi::api::core::v1::{Container, HTTPGetAction, Pod, Probe, ResourceRequirements};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
@@ -19,8 +20,6 @@ pub const INJECTED_ANNOTATION: &str = "mimic.platform.io/injected";
 /// Label holding the deployment of an injected pod: the load test generator selects its targets
 /// by it (spec §7.8, LDT-20).
 pub const DEPLOYMENT_LABEL: &str = "mimic.platform.io/deployment";
-/// Longest label value (Kubernetes): a longer deployment name gets no label (INJ-03).
-const LABEL_VALUE_MAX: usize = 63;
 /// The application mark: the annotation that says which application an injected pod is (§7.13
 /// "Marks").
 pub const APPLICATION_MARK: &str = "mimic.platform.io/mesh-application";
@@ -28,6 +27,8 @@ pub const APPLICATION_MARK: &str = "mimic.platform.io/mesh-application";
 pub const RECEIVER_MARK: &str = "mimic.platform.io/mesh-tls";
 /// Annotation of an injected pod without an identity: why.
 pub const MESH_SKIPPED_ANNOTATION: &str = "mimic.platform.io/mesh-skipped";
+/// Value of [`MESH_SKIPPED_ANNOTATION`]: the name of the application is not valid.
+const INVALID_APPLICATION: &str = "invalid-application";
 /// Sidecar admin port (probes, `/app-health`).
 const ADMIN_PORT: i32 = 15100;
 /// Name of the admin port, so that a `PodMonitor` can scrape it (spec §7.1, MON-03).
@@ -126,18 +127,17 @@ impl Untouched {
 /// Deployment owning the pod: its controlling ReplicaSet is named
 /// `<deployment>-<pod-template-hash>`.
 pub fn deployment_of(pod: &Pod) -> Option<String> {
-    let owner = pod
-        .metadata
-        .owner_references
-        .as_ref()?
-        .iter()
-        .find(|o| o.controller == Some(true))?;
-    if owner.kind != "ReplicaSet" || !owner.api_version.starts_with("apps/") {
-        return None;
-    }
-    let hash = pod.metadata.labels.as_ref()?.get("pod-template-hash")?;
-    let deployment = owner.name.strip_suffix(hash.as_str())?.strip_suffix('-')?;
-    (!hash.is_empty() && !deployment.is_empty()).then(|| deployment.to_string())
+    application::deployment_of(pod).map(str::to_string)
+}
+
+/// Whether `pod` already has the sidecar.
+fn has_sidecar(pod: &Pod) -> bool {
+    pod.spec.as_ref().is_some_and(|s| {
+        s.init_containers
+            .iter()
+            .flatten()
+            .any(|c| c.name == SIDECAR_NAME)
+    })
 }
 
 /// Decides what to do with `pod` created in `namespace`. `workload_exists` tells whether a
@@ -169,12 +169,7 @@ pub fn decide(
         return Decision::Untouched(Untouched::NotSelected);
     }
     let spec = pod.spec.as_ref();
-    if spec.is_some_and(|s| {
-        s.init_containers
-            .iter()
-            .flatten()
-            .any(|c| c.name == SIDECAR_NAME)
-    }) {
+    if has_sidecar(pod) {
         return Decision::Untouched(Untouched::AlreadyInjected);
     }
     let skip = |reason| Decision::Skip {
@@ -447,17 +442,21 @@ pub fn patch(
     for (i, c) in apps.iter().enumerate() {
         wire_app_container(&mut ops, &format!("/spec/containers/{i}"), c, bundle_of(c));
     }
-    if pod.metadata.annotations.is_some() {
-        let key = INJECTED_ANNOTATION.replace('/', "~1");
-        ops.push(add(
-            format!("/metadata/annotations/{key}"),
-            json!(cfg.version),
-        ));
+    // With the mesh off, the label of the application is not read.
+    let application = if cfg.mesh {
+        application_of(pod)
     } else {
-        ops.push(add(
-            "/metadata/annotations".into(),
-            json!({ INJECTED_ANNOTATION: cfg.version }),
-        ));
+        Ok(None)
+    };
+    let mut annotations = vec![(INJECTED_ANNOTATION, cfg.version.as_str())];
+    match &application {
+        Ok(Some(name)) => annotations.push((APPLICATION_MARK, name)),
+        Ok(None) => {}
+        Err(InvalidName) => annotations.push((MESH_SKIPPED_ANNOTATION, INVALID_APPLICATION)),
+    }
+    ops.extend(annotate(pod, &annotations));
+    if cfg.mesh {
+        ops.extend(remove_marks(pod, matches!(application, Ok(Some(_)))));
     }
     if deployment.len() <= LABEL_VALUE_MAX {
         if pod.metadata.labels.is_some() {
@@ -524,8 +523,65 @@ pub fn patch(
 
 /// The operations that correct the marks of a pod that this call does not inject (spec §7.13
 /// "Marks"): with a sidecar the pod keeps the mark of its application, without one it has none.
-pub fn correct_marks(_pod: &Pod) -> Vec<JsonPatchOp> {
-    Vec::new()
+/// They change nothing else.
+pub fn correct_marks(pod: &Pod) -> Vec<JsonPatchOp> {
+    let application = match application_of(pod) {
+        Ok(name) if has_sidecar(pod) => name,
+        _ => None,
+    };
+    let mark = pod
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(APPLICATION_MARK));
+    let mut ops = match &application {
+        Some(name) if mark != Some(name) => annotate(pod, &[(APPLICATION_MARK, name)]),
+        _ => Vec::new(),
+    };
+    ops.extend(remove_marks(pod, application.is_some()));
+    ops
+}
+
+/// Adds `annotations` to `pod`, which can have none: then one operation adds the map.
+fn annotate(pod: &Pod, annotations: &[(&str, &str)]) -> Vec<JsonPatchOp> {
+    let add = |path: String, value: Value| JsonPatchOp {
+        op: "add",
+        path,
+        value,
+    };
+    if pod.metadata.annotations.is_none() {
+        let map: BTreeMap<&str, &str> = annotations.iter().copied().collect();
+        return vec![add("/metadata/annotations".into(), json!(map))];
+    }
+    annotations
+        .iter()
+        .map(|(key, value)| {
+            let key = key.replace('/', "~1");
+            add(format!("/metadata/annotations/{key}"), json!(value))
+        })
+        .collect()
+}
+
+/// Removes the receiver mark, which no pod has before its sidecar accepts mesh connections, and
+/// the application mark of a pod that is not `marked`. Only when present, since `remove` of an
+/// absent path fails the whole patch.
+fn remove_marks(pod: &Pod, marked: bool) -> Vec<JsonPatchOp> {
+    let present = |map: &Option<BTreeMap<String, String>>, key: &str| {
+        map.as_ref().is_some_and(|map| map.contains_key(key))
+    };
+    let remove = |map: &str, key: &str| JsonPatchOp {
+        op: "remove",
+        path: format!("/metadata/{map}/{}", key.replace('/', "~1")),
+        value: Value::Null,
+    };
+    let mut ops = Vec::new();
+    if !marked && present(&pod.metadata.annotations, APPLICATION_MARK) {
+        ops.push(remove("annotations", APPLICATION_MARK));
+    }
+    if present(&pod.metadata.labels, RECEIVER_MARK) {
+        ops.push(remove("labels", RECEIVER_MARK));
+    }
+    ops
 }
 
 /// Images of `containers` with the pull policy of the first container running each, in order
