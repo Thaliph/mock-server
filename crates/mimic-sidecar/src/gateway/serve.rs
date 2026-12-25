@@ -363,11 +363,17 @@ fn req_head_bytes(req: &Request<Incoming>) -> usize {
 }
 
 /// About what a head of `bytes` uses on the heap. A `HeaderMap` has 112 bytes for each place, and
-/// doubles its places when it is full. A name and a value have their own allocations.
+/// doubles its places when it is full. The second and later values of a name are in a vector of
+/// 72 bytes for each, which doubles too. A name and a value have their own allocations.
 fn head_memory(fields: &hyper::HeaderMap, bytes: usize) -> usize {
     const PLACE: usize = 112;
+    const REPEATED: usize = 72;
     const LINE: usize = 64;
-    fields.capacity() * PLACE + fields.len() * LINE + bytes
+    let repeated = match fields.len() - fields.keys_len() {
+        0 => 0,
+        n => n.next_power_of_two(),
+    };
+    fields.capacity() * PLACE + repeated * REPEATED + fields.len() * LINE + bytes
 }
 
 /// Holds a connection in `Phase::Busy` until the request and its response body end, and releases

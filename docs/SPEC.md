@@ -4989,6 +4989,7 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
     arrived. These rules are in the patched `h2` crate in `vendor/h2`, so they apply to each
     HTTP/2 connection of each mimic process. When mimic is the client, a response head or
     response trailers with more than 256 field lines reset the stream with `PROTOCOL_ERROR`.
+    The size of a header map depends only on its own fields, not on the heads before it.
     `scripts/vendor-h2.py` checks that this directory is the published release with the patch of
     the repository, and CI runs it. The gateway drops the head of a request that does not fit in
     the share of its connection before it takes the next request.
@@ -5348,8 +5349,9 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
        its wait longer. On HTTP/2, the unread body stays in the 64 KiB stream window.
     2. On HTTP/2, the request heads of the streams in progress on one connection are at most
        64 KiB together. They also use at most 136 KiB of memory together: for each head, its
-       bytes, 64 bytes for each field line, and 112 bytes for each place of its header map (96
-       places for 49 to 96 field lines, twice as many for the next step). A new stream whose head
+       bytes, 64 bytes for each field line, 112 bytes for each place of its header map (96 places
+       for 49 to 96 names, twice as many for the next step), and 72 bytes for each repeated
+       value of a name (their number rounded up to a power of two). A new stream whose head
        does not fit gets `431` `invalid-request`. So one connection stays inside its share of
        384 KiB.
     3. A backend response head over 16 KiB gets `502` `invalid-response` (§4.1 limit 7).
@@ -13221,10 +13223,10 @@ Out of scope:
 | GW-149 | **D** (security review by `security-auditor`, before the merge). A request cannot choose another host than its own in `Location`, cannot put a line break or a second field in the answer, and cannot make the gateway read a body as a request (GW-141, GW-145, GW-146). |
 | GW-150 | **I** (gateway, header memory; release build, the configuration of the generated pod). Each of 32 HTTP/2 connections sends 120 requests, one at a time. Each request has a new `:authority` that the client adds to the HPACK dynamic table, and a field of 15,000 bytes that it does not add. While the connections stay open, the RSS of the process grows by at most 384 KiB for each connection. |
 | GW-151 | **I** (gateway, field lines of one head). A head with 256 field lines gets its normal answer. A head with 257 gets `431`, and the next request on the same connection gets its normal answer. Each of 32 connections sends 8 heads of 1700 short field lines at once: the RSS grows by at most 384 KiB for each connection. |
-| GW-152 | **I** (gateway, memory of the heads in progress). Two streams of one connection, each with 256 field lines, wait for a backend. A third stream with 128 field lines gets `431` `invalid-request`, and nothing reaches the backend. Another connection is not affected. After the answers, eight streams with 96 short field lines each get their answers. The check of GW-59 also holds with heads that fill the 136 KiB: 8 heads of 88 field lines, 8 heads of 49, and 2 heads of 256. |
+| GW-152 | **I** (gateway, memory of the heads in progress). Two streams of one connection, each with 256 field lines, wait for a backend. A third stream with 128 field lines gets `431` `invalid-request`, and nothing reaches the backend. Another connection is not affected. After the answers, eight streams with 96 short field lines each get their answers. The check of GW-59 also holds with heads that fill the 136 KiB: 8 heads of 88 field lines, 8 heads of 49, 8 heads of 66 lines of one name, and 2 heads of 256. |
 | GW-153 | **U** (`scripts/test_vendor_h2.py`) and CI. `scripts/vendor-h2.py --check` fails for a changed, a missing or an added file in `vendor/h2`, for a crate with another sha256 than `vendor/h2-advisories/Cargo.lock`, and for a patch that does not apply. `cargo deny` checks the advisories of that lockfile. |
 | GW-154 | **I** (gateway, heads that arrive together; release build, the configuration of the generated pod). Each of 128 HTTP/2 connections sends heads of 63 KiB without a pause for at most 6 seconds, and the gateway refuses them. At least 10 heads for each connection are refused. The peak RSS of the process grows by at most 384 KiB for each connection. |
-| GW-155 | **I** (gateway, trailers). A request with 8 trailers, together under 1 KiB, reaches the backend with them. With 9 trailers, or with one of 1024 bytes, the stream is reset with `PROTOCOL_ERROR`, and the next request on the connection gets its answer. A response with 256 trailers reaches the client with them. With 257, the client gets an error, never a shorter list. The check of GW-59 also holds when each connection has 8 requests that end with the largest trailers, with the heads of GW-59 and of GW-152. |
+| GW-155 | **I** (gateway, trailers). A request with 8 trailers, together under 1 KiB, reaches the backend with them. With 9 trailers, or with one of 1024 bytes, the stream is reset with `PROTOCOL_ERROR`, and the next request on the connection gets its answer. A response with 256 trailers reaches the client with them. With 257, the client gets an error, never a shorter list. The check of GW-59 also holds when each connection has 8 requests that end with the largest trailers, with the heads of GW-59 and of GW-152, and when a refused head of 200 field lines comes before each trailers. |
 
 ### 12.59 AZP — Access rules between applications
 

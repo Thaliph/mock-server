@@ -344,7 +344,8 @@ async fn route_inner(
     let stale_cluster_only = state.stale() && original.is_some();
     let mut res = tokio::select! {
         biased;
-        res = execute_route(RouteExec {
+        // Boxed: a request that waits for its permit does not hold the state of the mesh client.
+        res = Box::pin(execute_route(RouteExec {
             env,
             protocol,
             upstream,
@@ -364,7 +365,7 @@ async fn route_inner(
             head,
             body,
             began,
-        }) => res?,
+        })) => res?,
         () = idle.wait() => {
             idle.log_timeout();
             return Err(h2::Error::from(h2::Reason::CANCEL).into());

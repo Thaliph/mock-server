@@ -21,7 +21,9 @@ use tokio_util::codec::{LengthDelimitedCodec, LengthDelimitedCodecError};
 // 16 MB "sane default" taken from golang http2
 const DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE: usize = 16 << 20;
 
-const MAX_FIELDS_HINT: usize = 64;
+// mimic: 0, so a header map has only the places that its own fields need. Upstream has 64: large
+// blocks make the next small ones, such as trailers, reserve places that they do not use.
+const MAX_FIELDS_HINT: usize = 0;
 
 #[derive(Debug)]
 pub struct FramedRead<T> {

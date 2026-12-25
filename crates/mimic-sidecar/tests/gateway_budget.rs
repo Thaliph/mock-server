@@ -507,11 +507,26 @@ fn many_fields_heads(heads: usize, lines: usize, value: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Eight heads with an almost full map, with a map that is half full, and two with the most field lines.
+/// Eight heads with 66 lines of one name: 65 repeated values, just over a power of two.
+fn repeated_name_heads() -> Vec<Vec<u8>> {
+    (0..8)
+        .map(|i| {
+            let mut block = h2_post((i == 0).then_some("64000"));
+            for _ in 0..66 {
+                hpack_line(&mut block, "x", &[b'a'; 30]);
+            }
+            block
+        })
+        .collect()
+}
+
+/// Eight heads with an almost full map, with a map that is half full, and with a repeated name, then
+/// two with the most field lines.
 fn many_fields() -> Vec<Vec<Vec<u8>>> {
     vec![
         many_fields_heads(8, 88, 7),
         many_fields_heads(8, 49, 65),
+        repeated_name_heads(),
         many_fields_heads(2, 256, 34),
     ]
 }
@@ -738,10 +753,17 @@ fn routing_reserve(heads: &[Vec<u8>], trailers: Option<&[u8]>) {
                 template.extend(h2_frames::frame(DATA, 0, id, &body));
             }
         }
-        if let Some(trailers) = trailers {
-            template.extend(h2_frames::frame(HEADERS, LAST, id, trailers));
-        } else if i == 0 {
-            template.extend(h2_frames::frame(DATA, END_STREAM, id, &[]));
+    }
+    match trailers {
+        None => template.extend(h2_frames::frame(DATA, END_STREAM, 1, &[])),
+        // A large head that is refused before each trailers does not make them larger.
+        Some(trailers) => {
+            let mut refused = h2_post(None);
+            refused.extend(hpack_lines(200, 0));
+            for i in 0..heads.len() as u32 {
+                template.extend(h2_frames::frame(HEADERS, LAST, 2 * i + 101, &refused));
+                template.extend(h2_frames::frame(HEADERS, LAST, 2 * i + 1, trailers));
+            }
         }
     }
     for c in &mut conns {
