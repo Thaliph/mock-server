@@ -30,6 +30,15 @@ All notable changes to mimic are documented in this file. The format follows
   mimic itself did not change. The page [Monitoring](docs/wiki/Monitoring.md#traces-of-your-application) says what you see,
   also in `mock`. Not tested: a real Dynatrace.
 
+- **Name of the application of a pod.** The second part of the encryption between pods. **The traffic between pods stays
+  plain.** With the mesh on, the webhook writes the annotation `mimic.platform.io/mesh-application` on each new injected pod. The
+  name is that of the Deployment, or the value of the new label `mimic.platform.io/application` in the pod template. A wrong
+  value does not stop the injection or the mocks: the pod gets the annotation `mimic.platform.io/mesh-skipped`.
+  - **Upgrade:** a new `ValidatingAdmissionPolicy`, `<release>-mesh-marks`, applies to each user. It refuses a false name on a new
+    pod, and a change of the name or of the label `mimic.platform.io/gateway` on a pod that exists. It refuses the label
+    `mimic.platform.io/mesh-tls`, which a later version uses. It does not apply in the release namespace and in the `kube-*`
+    namespaces that mimic excludes. With `mesh.enabled: false`, there is no policy and no annotation.
+
 ### Fixed
 
 - **Gateway (#816).** A gRPC request to a backend that knows only HTTP/1.1 no longer sends client bytes to it, and no

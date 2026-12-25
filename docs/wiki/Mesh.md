@@ -161,7 +161,7 @@ request to the ClusterIP.
 | `mesh.maxWatches` | `10000` | `MIMIC_SIDECAR_API_MAX_WATCHES` | Held view requests per replica; over it `503` with `Retry-After`. |
 | `mesh.staleAfter` | `60s` | `MIMIC_MESH_STALE_AFTER` | 1s to 1h. Handed to the injected sidecars. |
 | `mesh.startupWait` | `2s` | `MIMIC_MESH_STARTUP_WAIT` | A sidecar without a view is ready after this long anyway; 0s to 1m. Handed to the sidecars. |
-| `mesh.tls.mode` | `off` | `MIMIC_MESH_TLS` | The encryption between injected pods. It is not delivered yet: the traffic between pods is plain, and `off` is the only value. |
+| `mesh.tls.mode` | `off` | `MIMIC_MESH_TLS` | The encryption between injected pods. `off` is the only value: see [What is coming](#what-is-coming). |
 
 Sidecar-only variables (the webhook does not set them):
 
@@ -1149,6 +1149,10 @@ INFO line `admission contract changed` are in [Monitoring](Monitoring#admission-
 
 ## What is coming
 
+- **Encryption between pods (mTLS)**: not delivered. The traffic between pods is plain. This version only prepares the
+  identities: the controller keeps an authority, and the webhook writes the
+  [application](Configuration#labels-and-annotations-of-a-pod) of each injected pod. Today, this name and this authority
+  change no traffic and close no access.
 - **M2**: retries of proxy-level failures on another pod, the retry budget and `MimicConfig.retries` are in
   ([Retries](#retries)).
 - **M3**: Gateway API `HTTPRoute` (routing, canary, timeouts, mirror): the controller reads, validates and reports routes ([Routes](#routes)); the sidecar applies matches, weights and header modifiers ([Routes](#routes)); timeouts ([Timeouts](#timeouts)) and mirrors ([Mirroring](#mirroring)) are in.

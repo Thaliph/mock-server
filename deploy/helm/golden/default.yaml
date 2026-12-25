@@ -1400,6 +1400,126 @@ webhooks:
     admissionReviewVersions: [v1]
 
 ---
+# Source: mimic/templates/mesh-marks.yaml
+# The marks of the mesh on the pods (spec §7.13 "Marks"): a mark must be the one that mimic writes, and it never
+# changes. The policy applies to each user, except the bindings of mesh.trustedSchedulers. The controller reads the identity of a pod from these marks.
+#
+# No encryption is delivered yet: no pod has the receiver mark mimic.platform.io/mesh-tls, and the policy refuses it.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mimic-mesh-marks
+  labels:
+    app.kubernetes.io/part-of: mimic
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/instance: mimic
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    # The namespaces that the webhook excludes: the policy must never stop them.
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: ["kube-system","kube-public","kube-node-lease","mimic-system"]
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [UPDATE]
+        resources: [pods/status]
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [pods/binding, bindings]
+  # The API server evaluates this for each pod of the cluster, and an error refuses the request. Thus has() comes
+  # before each read of a map, and oldObject is read on UPDATE only.
+  matchConditions:
+    - name: marks-or-gateway-label
+      expression: >-
+        request.kind.kind == 'Binding'
+        ? ((has(object.metadata.labels) && ['mimic.platform.io/mesh-application', 'mimic.platform.io/mesh-tls', 'mimic.platform.io/application', 'mimic.platform.io/gateway'].exists(k, k in object.metadata.labels))
+        || (has(object.metadata.annotations) && ['mimic.platform.io/mesh-application', 'mimic.platform.io/mesh-tls', 'mimic.platform.io/application', 'mimic.platform.io/gateway'].exists(k, k in object.metadata.annotations)))
+        : ((has(object.metadata.annotations) && 'mimic.platform.io/mesh-application' in object.metadata.annotations)
+        || (has(object.metadata.labels) && ['mimic.platform.io/mesh-tls', 'mimic.platform.io/gateway'].exists(k, k in object.metadata.labels))
+        || (request.operation == 'UPDATE' && ((has(oldObject.metadata.annotations) && 'mimic.platform.io/mesh-application' in oldObject.metadata.annotations)
+        || (has(oldObject.metadata.labels) && ['mimic.platform.io/mesh-tls', 'mimic.platform.io/gateway'].exists(k, k in oldObject.metadata.labels)))))
+    # mesh.trustedSchedulers: a scheduler that copies the annotations of a pod to its binding. Bindings only.
+    - name: not-a-binding-of-a-trusted-scheduler
+      expression: "request.kind.kind != 'Binding' || !(request.userInfo.username in [])"
+  variables:
+    - name: isPod
+      expression: "request.kind.kind == 'Pod'"
+    - name: isCreate
+      expression: "variables.isPod && request.operation == 'CREATE'"
+    - name: isUpdate
+      expression: "variables.isPod && request.operation == 'UPDATE'"
+    # dyn(): the API server checks the types of each expression against a Pod and against a Binding.
+    - name: pod
+      expression: 'dyn(object)'
+    - name: mark
+      expression: "variables.pod.metadata.?annotations[?'mimic.platform.io/mesh-application']"
+    - name: receiver
+      expression: "variables.pod.metadata.?labels[?'mimic.platform.io/mesh-tls']"
+    - name: label
+      expression: "variables.pod.metadata.?labels[?'mimic.platform.io/application']"
+    # UPDATE only: read behind `!variables.isUpdate ||`.
+    - name: old
+      expression: 'dyn(oldObject)'
+    # "Name of the application" (spec §7.13) for the application of the mark, as `mesh::application` of mimic-core gives it.
+    # Of the two hash labels, the first one that ends the name of the ReplicaSet counts.
+    - name: claimed
+      expression: "variables.mark.orValue('')"
+    - name: owners
+      expression: >-
+        variables.pod.metadata.?ownerReferences.orValue([]).filter(o,
+        o.?controller.orValue(false) && o.apiVersion.startsWith('apps/'))
+    - name: hashes
+      expression: >-
+        ['pod-template-hash', 'rollouts-pod-template-hash'].map(k, variables.pod.metadata.?labels[?k].orValue(''))
+        .filter(h, h != '' && variables.owners.exists(o, o.name.endsWith('-' + h)))
+    - name: isTheName
+      expression: >-
+        variables.label.hasValue()
+        ? variables.label.value() == variables.claimed
+        : variables.owners.exists(o, o.kind == 'StatefulSet'
+        ? o.name == variables.claimed
+        : o.kind == 'ReplicaSet' && size(variables.hashes) > 0 && variables.claimed + '-' + variables.hashes[0] == o.name)
+  validations:
+    - expression: '!variables.isCreate || !variables.receiver.hasValue()'
+      message: "mesh marks: no pod can have the label mimic.platform.io/mesh-tls yet: this version of mimic does not encrypt (spec 7.13)"
+    - expression: >-
+        !variables.isCreate || !variables.mark.hasValue()
+        || variables.pod.spec.?initContainers.orValue([]).exists(c, c.name == 'mimic-sidecar')
+      message: "mesh marks: only mimic writes the annotation mimic.platform.io/mesh-application, on a pod with the init container mimic-sidecar"
+    - expression: >-
+        !variables.isCreate || !variables.mark.hasValue()
+        || (size(variables.claimed) <= 253
+        && variables.claimed.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
+        && variables.isTheName)
+      message: "mesh marks: the annotation mimic.platform.io/mesh-application must be the application of the pod: the label mimic.platform.io/application, else the name of its Deployment, Rollout or StatefulSet"
+    - expression: >-
+        !variables.isUpdate || (
+        variables.mark == variables.old.metadata.?annotations[?'mimic.platform.io/mesh-application']
+        && variables.receiver == variables.old.metadata.?labels[?'mimic.platform.io/mesh-tls'])
+      message: "mesh marks: the annotation mimic.platform.io/mesh-application and the label mimic.platform.io/mesh-tls of a pod cannot change"
+    - expression: >-
+        !variables.isUpdate
+        || variables.pod.metadata.?labels[?'mimic.platform.io/gateway'] == variables.old.metadata.?labels[?'mimic.platform.io/gateway']
+      message: "mesh marks: the label mimic.platform.io/gateway of a pod cannot change"
+    - expression: >-
+        !variables.isUpdate || (!variables.mark.hasValue() && !variables.receiver.hasValue())
+        || variables.label == variables.old.metadata.?labels[?'mimic.platform.io/application']
+      message: "mesh marks: the label mimic.platform.io/application of a pod with a mark cannot change: change the pod template"
+    # The match conditions select only a binding with one of the keys. The API server copies its metadata to the pod.
+    - expression: 'variables.isPod'
+      message: "mesh marks: a binding cannot hold a mark, mimic.platform.io/application or mimic.platform.io/gateway"
+---
 # Source: mimic/templates/webhook.yaml
 # Only the controller's service account is restricted, and only in its own configuration.
 # Everything but clientConfig.caBundle (and the labels and annotations) must stay as it is.
@@ -1467,6 +1587,21 @@ spec:
     - expression: "(has(object.metadata.annotations) ? object.metadata.annotations : {}) == (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {})"
       message: "the controller may not change the annotations of its webhook configuration"
 
+---
+# Source: mimic/templates/mesh-marks.yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mimic-mesh-marks
+  labels:
+    app.kubernetes.io/part-of: mimic
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/instance: mimic
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
+spec:
+  policyName: mimic-mesh-marks
+  validationActions: [Deny]
 ---
 # Source: mimic/templates/webhook.yaml
 apiVersion: admissionregistration.k8s.io/v1

@@ -49,6 +49,40 @@ objects created without `spec.mode` afterwards, and Deployments injected by labe
 (`status.mode.pods`: pods whose last egress answer carried the effective mode). A deployment without data has zero
 counts and no `lastPushTime`.
 
+## Labels and annotations of a pod
+
+You write these labels in the pod template, not on a running pod:
+
+| Label | Values | Effect |
+|---|---|---|
+| `mimic.platform.io/inject` | `enabled`, `disabled` | Selects the pod, or leaves it out: see [Concepts](Concepts#injection-which-pods). |
+| `mimic.platform.io/application` | A DNS-1123 subdomain of 1 to 63 characters, for example `cart` | The name of the application of the pod in the mesh. Without the label, it is the name of the Deployment. |
+
+[Mesh](Mesh#what-is-coming) tells what uses the name of the application today.
+
+Use the label `mimic.platform.io/application` for two cases only:
+
+- two Deployments are one application, for example `pay` and `pay-canary`. Give the two the value `pay`;
+- two workloads have one name, but are different applications. Give one of them another value.
+
+**A wrong value does not stop the injection.** The pod has its sidecar, its mode and its mocks, but no application. The
+annotation `mimic.platform.io/mesh-skipped: invalid-application` shows it. A value with an upper-case letter or a `_` is wrong.
+
+mimic writes these labels and annotations. Do not write them yourself:
+
+| Key | Kind | Meaning |
+|---|---|---|
+| `mimic.platform.io/injected` | annotation | The version that injected the pod. |
+| `mimic.platform.io/skipped` | annotation | Why the pod has no sidecar: see [Troubleshooting](Troubleshooting#injection). |
+| `mimic.platform.io/mesh-application` | annotation | The name of the application (with `mesh.enabled`). |
+| `mimic.platform.io/mesh-skipped` | annotation | Why an injected pod has no application (with `mesh.enabled`). |
+| `mimic.platform.io/deployment` | label | The Deployment of the pod. |
+| `mimic.platform.io/gateway` | label | The Gateway of a [gateway](Gateway) pod. |
+| `mimic.platform.io/mesh-tls` | label | Reserved for a later version. No pod can have it today. |
+
+With `mesh.enabled`, the admission policy `<release>-mesh-marks` refuses a wrong value or a change of some of these keys: see
+[Security](Security#the-marks-of-the-pods).
+
 ## Helm values
 
 Chart `deploy/helm/mimic` (released as `oci://ghcr.io/thaliph/charts/mimic`). Defaults from `values.yaml`.
@@ -75,7 +109,8 @@ Chart `deploy/helm/mimic` (released as `oci://ghcr.io/thaliph/charts/mimic`). De
 | `mesh.enabled` | `true` | Kill switch of the mesh view: `false` sets `MIMIC_MESH=off` on the controller; it serves no view (`404`), watches nothing and its ClusterRole drops the mesh rules. |
 | `mesh.staleAfter`, `mesh.startupWait` | `60s`, `2s` | `MIMIC_MESH_STALE_AFTER` and `MIMIC_MESH_STARTUP_WAIT`: the controller hands them to the sidecars it injects, with `MIMIC_MESH` (from `mesh.enabled`). A sidecar's view is stale after `staleAfter` without contact; a sidecar without a view waits `startupWait` for its first one before `/readyz` answers `200`. |
 | `mesh.clusterName`, `mesh.watchTimeout`, `mesh.debounce`, `mesh.viewCacheBytes`, `mesh.maxServices`, `mesh.maxEndpoints`, `mesh.maxViewBytes`, `mesh.maxWatches` | `local`, `30s`, `100ms`, `64Mi`, `1024`, `10000`, `4Mi`, `10000` | The variables of the same names below (`MIMIC_CLUSTER_NAME`, `MIMIC_MESH_WATCH_TIMEOUT`, ...). |
-| `mesh.tls.mode` | `off` | The encryption between injected pods, `MIMIC_MESH_TLS`. It is not delivered yet: `off` is the only value. The chart fails with another one. |
+| `mesh.trustedSchedulers` | `[]` | User names of the schedulers that copy the annotations of a pod to its binding, for example `system:serviceaccount:<namespace>:<service account>`. The policy `<release>-mesh-marks` does not check their bindings, and refuses the marks in the bindings of each other user. The name must be equal: no group and no pattern. The chart fails if the value is not a list of names. Read the [limit](Security#the-marks-of-the-pods) first. |
+| `mesh.tls.mode` | `off` | `MIMIC_MESH_TLS`. `off` is the only value: the chart fails with another one. See [Mesh](Mesh#what-is-coming). |
 | `gateway.enabled` | `false` | The [gateway](Gateway): renders the GatewayClass `mimic`, its RBAC, its admission policy and the `MIMIC_GATEWAY_*` variables. Needs `mesh.enabled`, `image.digest`, a non-empty `gateway.namespaces` and the Gateway API CRDs at install; else the chart fails with a message that names the missing one. |
 | `gateway.namespaces` | `[]` | Namespaces whose Gateways get objects. Each must exist at install (the chart renders a RoleBinding in it). `MIMIC_GATEWAY_NAMESPACES`, sorted. |
 | `gateway.serviceType` | `ClusterIP` | `ClusterIP`, `NodePort` or `LoadBalancer`. `MIMIC_GATEWAY_SERVICE_TYPE`. |
@@ -166,7 +201,7 @@ sidecar's `MIMIC_DISCOVERY_*` tunables: their defaults apply.
 | `MIMIC_STATUS_POD_WINDOW` | `5m` | 1s-24h (chart: `controller.status.podWindow`). |
 | `MIMIC_MESH` | `on` | `on` or `off` (chart: `mesh.enabled`). `off`: `GET /v1/workloads/<deployment>/mesh` answers `404` and nothing is watched. |
 | `MIMIC_MESH_CA_SECRET` | required with `MIMIC_MESH=on` (chart) | Secret holding the authority of the mesh. See [Operations](Operations#back-up-the-authorities). |
-| `MIMIC_MESH_TLS` | `off` | The encryption between injected pods (chart: `mesh.tls.mode`). It is not delivered yet: the controller exits `2` with a value other than `off`. |
+| `MIMIC_MESH_TLS` | `off` | Chart: `mesh.tls.mode`. The controller exits `2` with a value other than `off`. See [Mesh](Mesh#what-is-coming). |
 | `MIMIC_CLUSTER_NAME` | `local` | Name of the cluster in the view. 1-63 characters of `a-z`, `0-9`, `-`. |
 | `MIMIC_MESH_WATCH_TIMEOUT` | `30s` | A held view request ends `304` after this long without a change. 100ms-10m. |
 | `MIMIC_MESH_DEBOUNCE` | `100ms` | Changes are coalesced for this long, doubled up to 1s while they keep arriving. 10ms-1s. |

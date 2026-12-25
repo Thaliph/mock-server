@@ -4,6 +4,7 @@
 //! of one pod.
 
 pub mod admission;
+pub mod application;
 pub mod fault;
 pub mod head;
 pub mod identity;
@@ -28,6 +29,8 @@ pub(crate) mod testkit;
 mod tests;
 #[cfg(test)]
 mod tests_admission;
+#[cfg(test)]
+mod tests_application;
 #[cfg(test)]
 mod tests_apply;
 #[cfg(test)]

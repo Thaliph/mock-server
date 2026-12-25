@@ -140,7 +140,8 @@ pub async fn manage(client: Client, config: AuthorityConfig, metrics: AuthorityM
     loop {
         let pass = AssertUnwindSafe(keeper.pass(SystemTime::now())).catch_unwind();
         let wait = pass.await.unwrap_or_else(|_| {
-            // Never the panic payload: it could hold a part of the Secret.
+            // The panic hook already wrote the panic message to stderr, as text. The JSON line does
+            // not repeat it.
             keeper.stop(Reason::Unread, "the check of the Secrets panicked");
             RETRY
         });

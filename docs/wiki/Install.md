@@ -284,6 +284,28 @@ A pod label `mimic.platform.io/inject: disabled` always opts a pod out. The full
 helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version <new-version> -n mimic-system
 ```
 
+> **Warning: the first upgrade to a version with the policy `mimic-mesh-marks` can stop new pods.** With `mesh.enabled`
+> (the default), the webhook writes the annotation `mimic.platform.io/mesh-application` on each new injected pod, and this
+> policy protects it. Do these two checks before the upgrade:
+>
+> 1. **Do you use another scheduler than the one of Kubernetes?** Some schedulers copy the annotations of a pod to its
+>    binding, for example Volcano. The policy refuses this binding, and the injected pods stay `Pending`. Add the user of
+>    this scheduler to [`mesh.trustedSchedulers`](Configuration#helm-values) in the same upgrade. The user is
+>    `system:serviceaccount:<namespace>:<service account>`. This command shows the schedulers of your pods:
+>
+>    ```bash
+>    kubectl get pods -A -o jsonpath='{range .items[*]}{.spec.schedulerName}{"\n"}{end}' | sort | uniq -c
+>    ```
+>
+> 2. **Do your pod templates have a key that starts with `mimic.platform.io/mesh-`?** Look for the annotation
+>    `mimic.platform.io/mesh-application` and the label `mimic.platform.io/mesh-tls`. A template that is a copy of a running
+>    pod can have them. Remove them. If the webhook does not see a new pod with these keys, the policy refuses it. An
+>    example is a pod that Kubernetes creates while the controller is down. Look also in your Rollouts and your files:
+>
+>    ```bash
+>    kubectl get deployments,statefulsets,daemonsets,replicasets,jobs,cronjobs -A -o yaml | grep -n 'mimic.platform.io/mesh-'
+>    ```
+
 > **Warning: do not use these options of Helm.** Before each upgrade, make a
 > [backup](Operations#back-up-the-authorities) of the Secrets of the controller.
 >
@@ -293,6 +315,9 @@ helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version <new-version> -n
 > - **`helm upgrade --cleanup-on-fail`.** If the first upgrade to a version with the Secret `mimic-mesh-ca` fails, Helm
 >   can delete this new Secret. The controller then writes `mesh authority not ready` with the `reason` `missing`, until
 >   you [restore the authority](Operations#restore-the-authority-of-the-mesh).
+
+The upgrade restarts no pod of yours. A running pod gets the annotation `mimic.platform.io/mesh-application` when Kubernetes
+creates it again. [Security](Security#the-marks-of-the-pods) tells what the policy refuses.
 
 There is no upgrade from the legacy `v0.1.0`: uninstall it and install fresh. Roll back only out of mock: switch
 every `MimicWorkload` back to `discovery` before a `helm rollback`, or recreated pods forward for real.

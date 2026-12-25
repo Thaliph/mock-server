@@ -48,6 +48,10 @@ Only pods owned by a **Deployment** are injected. The Deployment name is the *wo
 reports are keyed by `<namespace>/<deployment>`, and all pods of a Deployment, including pods
 created later and pods deleted since, contribute to one report.
 
+With the mesh on, each injected pod also has an *application*: the name of its Deployment, or the value of the label
+`mimic.platform.io/application`. See [Labels and annotations](Configuration#labels-and-annotations-of-a-pod), and
+[Mesh](Mesh#what-is-coming) for what uses this name today.
+
 ## Injection: which pods
 
 Label key `mimic.platform.io/inject`:

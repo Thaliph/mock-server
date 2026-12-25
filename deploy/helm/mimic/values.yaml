@@ -73,6 +73,10 @@ mesh:
   # A sidecar without a view waits this long for its first one before it is ready (0s to 1m); handed to the
   # injected sidecars (MIMIC_MESH_STARTUP_WAIT).
   startupWait: 2s
+  # User names of the schedulers that copy the annotations of a pod to its binding, as Volcano does. For example
+  # system:serviceaccount:<namespace>:<service account>. The policy <release>-mesh-marks refuses such a binding from each
+  # other user. A user of this list can choose the application of each pod that has no node yet (spec §7.13, §11.1).
+  trustedSchedulers: []
   # The encryption between injected pods (spec §7.13, MIMIC_MESH_TLS). It is not delivered yet, so `off` is the only
   # value that the chart accepts. The controller already keeps its authority in the Secret <release>-mesh-ca, which
   # Helm keeps on uninstall.

@@ -1206,6 +1206,46 @@ for variant in true false; do
 done
 echo "mtl_49: the Secret of the mesh authority is kept and has no data; only the mode off is rendered"
 
+# MTL-36 (spec §7.13 "Marks"): the policy mimic-mesh-marks exists only with the mesh on, denies, fails closed, and leaves out the
+# namespaces that the webhook leaves out. scripts/e2e.sh tests its expressions.
+render --set mesh.enabled=false > "$tmp/mtl-36-off.yaml"
+[[ -z $(yq 'select(.kind == "ValidatingAdmissionPolicy*") | .metadata.name' "$tmp/mtl-36-off.yaml" | grep -x 'mimic-mesh-marks') ]] \
+  || fail "mtl_36: mesh.enabled=false renders the policy mimic-mesh-marks"
+mtl_36_policy=$(yq -o=json -I=0 'select(.kind == "ValidatingAdmissionPolicy" and .metadata.name == "mimic-mesh-marks") | .spec' "$tmp/default.yaml")
+[[ $(jq -c '[.failurePolicy, (.matchConstraints.resourceRules | map([.apiGroups, .apiVersions, .operations, .resources]))]' <<<"$mtl_36_policy") \
+  == '["Fail",[[[""],["v1"],["CREATE","UPDATE"],["pods"]],[[""],["v1"],["UPDATE"],["pods/status"]],[[""],["v1"],["CREATE"],["pods/binding","bindings"]]]]' ]] \
+  || fail "mtl_36: the policy mimic-mesh-marks does not match exactly the pods, their status and their bindings, with failurePolicy Fail"
+[[ $(yq -o=json -I=0 'select(.kind == "ValidatingAdmissionPolicyBinding" and .metadata.name == "mimic-mesh-marks") | .spec' "$tmp/default.yaml") \
+  == '{"policyName":"mimic-mesh-marks","validationActions":["Deny"]}' ]] || fail "mtl_36: the binding of mimic-mesh-marks is not Deny for each namespace"
+mtl_36_excluded=$(yq -o=json -I=0 'select(.kind == "MutatingWebhookConfiguration") | .webhooks[].namespaceSelector.matchExpressions[] | select(.operator == "NotIn")' "$tmp/default.yaml" \
+  | sed -n '/^{/p' | sort -u)
+[[ $(jq -c '.matchConstraints.namespaceSelector' <<<"$mtl_36_policy") == "{\"matchExpressions\":[$mtl_36_excluded]}" ]] \
+  || fail "mtl_36: the policy mimic-mesh-marks does not leave out exactly the namespaces of the webhook: $mtl_36_excluded"
+echo "mtl_36: the policy mimic-mesh-marks fails closed, denies, and applies where the webhook applies"
+
+# mesh.trustedSchedulers: it changes one match condition, it trusts nobody by default, and a name cannot leave its string.
+mtl_36_trusted() { jq -r '.matchConditions[] | select(.name == "not-a-binding-of-a-trusted-scheduler") | .expression' <<<"$1"; }
+[[ $(mtl_36_trusted "$mtl_36_policy") == "request.kind.kind != 'Binding' || !(request.userInfo.username in [])" ]] \
+  || fail "mtl_36: by default the policy trusts a scheduler: $(mtl_36_trusted "$mtl_36_policy")"
+mtl_36_names='["system:serviceaccount:batch:scheduler","x\"] || true || request.userInfo.username in [\"y"]'
+mtl_36_listed=$(render --set-json "mesh.trustedSchedulers=$mtl_36_names" \
+  | yq -o=json -I=0 'select(.kind == "ValidatingAdmissionPolicy" and .metadata.name == "mimic-mesh-marks") | .spec')
+[[ $(mtl_36_trusted "$mtl_36_listed") == "request.kind.kind != 'Binding' || !(request.userInfo.username in $mtl_36_names)" ]] \
+  || fail "mtl_36: the names of mesh.trustedSchedulers are not a list of strings: $(mtl_36_trusted "$mtl_36_listed")"
+mtl_36_rest='.matchConditions |= map(select(.name != "not-a-binding-of-a-trusted-scheduler"))'
+[[ $(jq -c "$mtl_36_rest" <<<"$mtl_36_listed") == "$(jq -c "$mtl_36_rest" <<<"$mtl_36_policy")" ]] \
+  || fail "mtl_36: mesh.trustedSchedulers changes more than its match condition"
+mtl_36_refuse() { # mtl_36_refuse <message> <value as JSON>...
+  local want=$1 value; shift
+  for value in "$@"; do
+    if render --set-json "mesh.trustedSchedulers=$value" > /dev/null 2> "$tmp/mtl-36-err"; then fail "mtl_36: mesh.trustedSchedulers=$value is rendered"; fi
+    grep -qF -- "$want" "$tmp/mtl-36-err" || fail "mtl_36: the failure for mesh.trustedSchedulers=$value does not say \"$want\": $(cat "$tmp/mtl-36-err")"
+  done
+}
+mtl_36_refuse "mesh.trustedSchedulers must be a list of user names" '"a"' null true '{"a":"b"}'
+mtl_36_refuse "is not a user name" '[""]' '["a",""]' '[" "]' '[1]' '[null]' '[["a"]]'
+echo "mtl_36: mesh.trustedSchedulers is empty by default, and accepts only a list of user names"
+
 # MWC-03 (#606): the controller reads the ready replicas with `get` on deployments/status and nothing else of
 # it; the CRD holds observedGeneration, readyReplicas and the conditions list map, and prints Applied.
 for variant in "" "--set mesh.enabled=false"; do

@@ -19,8 +19,8 @@ use base64::Engine;
 use futures::StreamExt;
 use k8s_openapi::api::core::v1::Pod;
 use mimic_core::inject::{
-    Decision, InjectConfig, JsonPatchOp, NamespaceMode, SkipReason, TlsWiring, decide,
-    deployment_of, patch,
+    Decision, InjectConfig, JsonPatchOp, NamespaceMode, SkipReason, TlsWiring, Untouched, decide,
+    deployment_of, has_mark, patch, uninjected_patch,
 };
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -35,9 +35,6 @@ use crate::workloads::WorkloadCache;
 
 /// Largest `AdmissionReview` accepted (the API server's own limit is 3 MiB).
 pub const MAX_BODY: usize = 4 * 1024 * 1024;
-
-/// Annotation recording why a pod was not injected.
-const SKIPPED_ANNOTATION: &str = "mimic.platform.io/skipped";
 
 type Labels = Vec<(String, String)>;
 
@@ -244,7 +241,8 @@ impl Admission {
             }
             Err(failure) => {
                 self.record(namespace, name, "", "fallback", failure.reason);
-                allowed(uid, &[skip_patch(pod, SkipReason::Unavailable)])
+                let skipped = Some(SkipReason::Unavailable);
+                allowed(uid, &uninjected_patch(pod, skipped, self.inject.mesh))
             }
         }
     }
@@ -275,13 +273,19 @@ impl Admission {
                 }
             }
             Decision::Skip { reason, deployment } => Outcome {
-                patch: vec![skip_patch(pod, reason)],
+                patch: uninjected_patch(pod, Some(reason), self.inject.mesh),
                 deployment: deployment.unwrap_or_default(),
                 result: "skipped",
                 reason: reason.as_str(),
             },
             Decision::Untouched(reason) => Outcome {
-                patch: Vec::new(),
+                patch: match reason {
+                    Untouched::ExcludedNamespace | Untouched::PodDisabled => Vec::new(),
+                    Untouched::NotSelected if !has_mark(pod) => Vec::new(),
+                    Untouched::NotSelected | Untouched::AlreadyInjected => {
+                        uninjected_patch(pod, None, self.inject.mesh)
+                    }
+                },
                 deployment: deployment_of(pod).unwrap_or_default(),
                 result: "skipped",
                 reason: reason.as_str(),
@@ -381,26 +385,6 @@ fn review_of(response: Value) -> Value {
     json!({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "response": response})
 }
 
-/// The `skipped` annotation, the only change made to a skipped pod.
-fn skip_patch(pod: &Pod, reason: SkipReason) -> JsonPatchOp {
-    if pod.metadata.annotations.is_some() {
-        JsonPatchOp {
-            op: "add",
-            path: format!(
-                "/metadata/annotations/{}",
-                SKIPPED_ANNOTATION.replace('/', "~1")
-            ),
-            value: json!(reason.as_str()),
-        }
-    } else {
-        JsonPatchOp {
-            op: "add",
-            path: "/metadata/annotations".into(),
-            value: json!({ SKIPPED_ANNOTATION: reason.as_str() }),
-        }
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -479,6 +463,16 @@ pub(crate) mod tests {
         seeded: bool,
         with_ca: bool,
     ) -> (Arc<Admission>, Arc<Metrics>, Arc<SeedSlot>) {
+        admission_with(cache, seeded, with_ca, false)
+    }
+
+    /// Like [`admission_of`], with the mesh on or off.
+    fn admission_with(
+        cache: WorkloadCache,
+        seeded: bool,
+        with_ca: bool,
+        mesh: bool,
+    ) -> (Arc<Admission>, Arc<Metrics>, Arc<SeedSlot>) {
         let mut metrics = Metrics::new("controller", "test");
         let seed = Arc::new(SeedSlot::new());
         if seeded {
@@ -502,6 +496,7 @@ pub(crate) mod tests {
                 controller_url: "https://mimic.mimic-system.svc:8444".into(),
                 load_enabled: false,
                 mesh_env: Vec::new(),
+                mesh,
             },
             cache: Arc::new(cache),
             seed: seed.clone(),
@@ -1529,6 +1524,179 @@ pub(crate) mod tests {
                     .contains(CANARY)
             );
             assert!(!text.contains(CANARY));
+        }
+    }
+
+    // ---- marks (spec §7.13 "Marks", MTL-56) ----
+
+    const MARK: &str = "mimic.platform.io/mesh-application";
+    const RECEIVER: &str = "mimic.platform.io/mesh-tls";
+    const SKIPPED: &str = "mimic.platform.io/mesh-skipped";
+
+    /// The answer for `object`, with the mesh on or off and the seed loaded or not: the patch
+    /// (empty when there is none) and the pod after it.
+    async fn marks_of(path: &str, object: &Value, mesh: bool, seeded: bool) -> (Value, Value) {
+        let cache = WorkloadCache::synced_with_settings(&[]);
+        marks_with(cache, path, object, mesh, seeded).await
+    }
+
+    async fn marks_with(
+        cache: WorkloadCache,
+        path: &str,
+        object: &Value,
+        mesh: bool,
+        seeded: bool,
+    ) -> (Value, Value) {
+        let (admission, _, _) = admission_with(cache, seeded, true, mesh);
+        let out = admit(&router(admission), path, review("marks", "shop", object)).await;
+        assert_eq!(out["response"]["allowed"], true);
+        let ops = match out["response"].get("patch") {
+            Some(_) => json!(patch_of(&out)),
+            None => json!([]),
+        };
+        let mut patched = object.clone();
+        let patch: json_patch::Patch = serde_json::from_value(ops.clone()).unwrap();
+        json_patch::patch(&mut patched, &patch).unwrap();
+        (ops, patched)
+    }
+
+    /// `object` with the two marks, as a user can write them.
+    fn with_marks(mut object: Value) -> Value {
+        object["metadata"]["labels"][RECEIVER] = json!("1");
+        object["metadata"]["annotations"][MARK] = json!("pay");
+        object
+    }
+
+    #[tokio::test]
+    async fn mtl_56_the_webhook_writes_the_mark_and_a_second_call_changes_nothing() {
+        let path = "/inject/namespace";
+        let (_, first) = marks_of(path, &with_marks(pod()), true, true).await;
+        assert_eq!(first["metadata"]["annotations"][MARK], "shop");
+        assert_eq!(first["metadata"]["labels"].get(RECEIVER), None);
+        assert_eq!(marks_of(path, &first, true, true).await.0, json!([]));
+        // Another webhook changes the label after the first call.
+        let mut changed = first.clone();
+        changed["metadata"]["labels"]["mimic.platform.io/application"] = json!("pay");
+        let (ops, second) = marks_of(path, &changed, true, true).await;
+        assert_eq!(ops.as_array().unwrap().len(), 1);
+        assert_eq!(second["metadata"]["annotations"][MARK], "pay");
+        changed["metadata"]["annotations"][MARK] = json!("pay");
+        assert_eq!(second, changed);
+    }
+
+    #[tokio::test]
+    async fn mtl_56_a_pod_that_gets_no_sidecar_loses_the_marks_of_the_user() {
+        // Skipped, and the fallback while the seed is not loaded.
+        for (seeded, reason) in [(true, "host-network"), (false, "unavailable")] {
+            let mut object = pod();
+            if seeded {
+                object["spec"]["hostNetwork"] = json!(true);
+            }
+            let mut want = object.clone();
+            want["metadata"]["annotations"] = json!({"mimic.platform.io/skipped": reason});
+            let (_, patched) =
+                marks_of("/inject/namespace", &with_marks(object), true, seeded).await;
+            assert_eq!(patched, want, "{reason}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mtl_56_ha_03_the_fallback_keeps_its_reason_and_the_mark_of_a_pod_without_annotations()
+    {
+        // Two operations that each add the whole map would lose the reason.
+        let mut object = pod();
+        object["spec"]["initContainers"] = json!([{"name": "mimic-sidecar"}]);
+        let cache = WorkloadCache::new();
+        let (ops, _) = marks_with(cache, "/inject/workload", &object, true, true).await;
+        assert_eq!(
+            ops,
+            json!([{
+                "op": "add",
+                "path": "/metadata/annotations",
+                "value": {
+                    "mimic.platform.io/mesh-application": "shop",
+                    "mimic.platform.io/skipped": "unavailable",
+                },
+            }])
+        );
+    }
+
+    #[tokio::test]
+    async fn mtl_56_a_second_call_keeps_mesh_skipped_and_the_mark_in_agreement() {
+        let path = "/inject/namespace";
+        let (_, valid) = marks_of(path, &pod(), true, true).await;
+        // Another webhook writes a wrong label, then a right one.
+        let mut changed = valid.clone();
+        changed["metadata"]["labels"]["mimic.platform.io/application"] = json!("Pay");
+        let (_, wrong) = marks_of(path, &changed, true, true).await;
+        assert_eq!(
+            wrong["metadata"]["annotations"][SKIPPED],
+            "invalid-application"
+        );
+        assert_eq!(wrong["metadata"]["annotations"].get(MARK), None);
+        assert_eq!(marks_of(path, &wrong, true, true).await.0, json!([]));
+        let mut changed = wrong.clone();
+        changed["metadata"]["labels"]["mimic.platform.io/application"] = json!("pay");
+        let (_, right) = marks_of(path, &changed, true, true).await;
+        assert_eq!(right["metadata"]["annotations"][MARK], "pay");
+        assert_eq!(right["metadata"]["annotations"].get(SKIPPED), None);
+    }
+
+    #[tokio::test]
+    async fn mtl_56_a_pod_that_is_not_selected_keeps_no_false_mark() {
+        // No MimicWorkload names the Deployment. The policy would refuse the pod with its marks.
+        let path = "/inject/workload";
+        assert_eq!(marks_of(path, &pod(), true, true).await.0, json!([]));
+        let mut want = pod();
+        want["metadata"]["annotations"] = json!({});
+        assert_eq!(marks_of(path, &with_marks(pod()), true, true).await.1, want);
+        for (map, key) in [("annotations", MARK), ("labels", RECEIVER)] {
+            let mut one = pod();
+            one["metadata"][map][key] = json!("1");
+            let (_, patched) = marks_of(path, &one, true, true).await;
+            assert_eq!(patched["metadata"][map].get(key), None, "{key}");
+        }
+        // A copy that kept its sidecar gets the mark of its own application.
+        let mut copy = with_marks(pod());
+        copy["spec"]["initContainers"] = json!([{"name": "mimic-sidecar"}]);
+        let (_, patched) = marks_of(path, &copy, true, true).await;
+        assert_eq!(patched["metadata"]["annotations"][MARK], "shop");
+        // Without a mark, the webhook does not write one: the pod is out of scope.
+        let mut unmarked = pod();
+        unmarked["spec"]["initContainers"] = json!([{"name": "mimic-sidecar"}]);
+        assert_eq!(marks_of(path, &unmarked, true, true).await.0, json!([]));
+    }
+
+    #[tokio::test]
+    async fn mtl_56_the_webhook_leaves_the_marks_of_a_disabled_pod() {
+        let mut disabled = with_marks(pod());
+        disabled["metadata"]["labels"]["mimic.platform.io/inject"] = json!("disabled");
+        for path in ["/inject/namespace", "/inject/workload"] {
+            let (ops, _) = marks_of(path, &disabled, true, true).await;
+            assert_eq!(ops, json!([]), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mtl_56_with_the_mesh_off_the_webhook_changes_no_mark() {
+        let mut host = with_marks(pod());
+        host["spec"]["hostNetwork"] = json!(true);
+        let mut injected = with_marks(pod());
+        injected["spec"]["initContainers"] = json!([{"name": "mimic-sidecar"}]);
+        for (case, object, seeded) in [
+            ("injected now", with_marks(pod()), true),
+            ("skipped", host, true),
+            ("already injected", injected, true),
+            ("fallback", with_marks(pod()), false),
+            ("not selected", with_marks(pod()), true),
+        ] {
+            let path = match case {
+                "not selected" => "/inject/workload",
+                _ => "/inject/namespace",
+            };
+            let (_, patched) = marks_of(path, &object, false, seeded).await;
+            assert_eq!(patched["metadata"]["annotations"][MARK], "pay", "{case}");
+            assert_eq!(patched["metadata"]["labels"][RECEIVER], "1", "{case}");
         }
     }
 }
