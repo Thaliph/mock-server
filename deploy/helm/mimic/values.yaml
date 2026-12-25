@@ -82,6 +82,9 @@ mesh:
   # Helm keeps on uninstall.
   tls:
     mode: "off"
+    # The trust domain of the identities in the mesh certificates (MIMIC_MESH_TRUST_DOMAIN): 1 to 253 characters of
+    # a-z, 0-9, `.`, `-` and `_`. Set it before the first install: a change later changes the identity of each pod.
+    trustDomain: cluster.local
 
 # Pod injection (spec §7.1). The sidecar image is `image` above.
 inject:

@@ -1187,6 +1187,17 @@ for variant in true false; do
   [[ $(mesh_env MIMIC_MESH_TLS --set mesh.enabled=$variant) == off ]] || fail "mtl_49: MIMIC_MESH_TLS is not off with mesh.enabled=$variant"
 done
 [[ $(mesh_env MIMIC_MESH_CA_SECRET) == mimic-mesh-ca ]] || fail "mtl_49: MIMIC_MESH_CA_SECRET is not mimic-mesh-ca"
+# The trust domain of the identities: the names that the controller accepts, and no other.
+[[ $(mesh_env MIMIC_MESH_TRUST_DOMAIN) == cluster.local ]] || fail "mtl_49: MIMIC_MESH_TRUST_DOMAIN is not cluster.local"
+mtl_49_longest=$(printf 'a%.0s' {1..253})
+for name in prod-eu.mesh_1.example a "$mtl_49_longest"; do
+  [[ $(mesh_env MIMIC_MESH_TRUST_DOMAIN --set-string "mesh.tls.trustDomain=$name") == "$name" ]] || fail "mtl_49: the trust domain $name is not rendered"
+done
+for name in '""' null '"Mesh"' '"a/b"' '"a b"' '"a:1"' '"a\n"' "\"${mtl_49_longest}a\""; do
+  if render --set-json "mesh.tls.trustDomain=$name" > /dev/null 2> "$tmp/mtl-49-err"; then fail "mtl_49: the trust domain $name is rendered"; fi
+  grep -qF 'mesh.tls.trustDomain must be 1 to 253 characters of a-z, 0-9, ., - and _' "$tmp/mtl-49-err" \
+    || fail "mtl_49: the failure for the trust domain $name: $(cat "$tmp/mtl-49-err")"
+done
 # YAML reads off without quotes as false.
 for value in --set-string=mesh.tls.mode=off --set=mesh.tls.mode=false --set-json=mesh.tls.mode=false; do
   [[ $(mesh_env MIMIC_MESH_TLS "$value") == off ]] || fail "mtl_49: $value does not render MIMIC_MESH_TLS=off"
@@ -1214,7 +1225,7 @@ for variant in true false; do
     mtl_49_refuse "mesh.tls.mode must be off" "$mode" --set mesh.enabled=$variant
   done
 done
-echo "mtl_49: the Secret of the mesh authority is kept and has no data; only the mode off is rendered; list and watch on pods only with the mesh"
+echo "mtl_49: the Secret of the mesh authority is kept and has no data; only the mode off is rendered; a trust domain is checked; list and watch on pods only with the mesh"
 
 # MTL-36 (spec §7.13 "Marks"): the policy mimic-mesh-marks exists only with the mesh on, denies, fails closed, and leaves out the
 # namespaces that the webhook leaves out. scripts/e2e.sh tests its expressions.

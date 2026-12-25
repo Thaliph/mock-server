@@ -1114,6 +1114,8 @@ spec:
               value: "mimic-mesh-ca"
             - name: MIMIC_MESH_TLS
               value: "off"
+            - name: MIMIC_MESH_TRUST_DOMAIN
+              value: "cluster.local"
             - name: MIMIC_CLUSTER_NAME
               value: "local"
             - name: MIMIC_MESH_WATCH_TIMEOUT
