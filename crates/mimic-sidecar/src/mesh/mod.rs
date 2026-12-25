@@ -25,8 +25,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mimic_core::mesh::mirror;
 use mimic_core::mesh::view::{Limits, View};
+use mimic_core::mesh::{mirror, tls};
 use mimic_runtime::config::{ConfigError, Env};
 use mimic_runtime::metrics::Metrics;
 use prometheus_client::encoding::EncodeLabelSet;
@@ -359,9 +359,7 @@ pub(crate) fn size(
 /// times `factor` (0.5 to 1, a random number in the client), never below 1 s.
 pub fn retry_delay(failures: u32, factor: f64) -> Duration {
     let base = 1u64 << failures.min(5);
-    Duration::from_secs(base.min(30))
-        .mul_f64(factor.clamp(0.5, 1.0))
-        .max(Duration::from_secs(1))
+    tls::retry_delay(Duration::from_secs(base.min(30)), factor, None).max(Duration::from_secs(1))
 }
 
 /// What a lookup of an original destination says.

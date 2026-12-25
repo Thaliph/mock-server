@@ -2,9 +2,9 @@
 //! latency factor, the TCP policy (#608) and the match policy (#607). It starts from the state
 //! file of the pod, else from `MIMIC_MODE` and `MIMIC_MOCK_TCP` (match always starts `strict`),
 //! and follows the `Mimic-Mode`, `Mimic-Latency-Factor`, `Mimic-Mock-Tcp` and `Mimic-Mock-Match`
-//! headers of the egress pulls (§7.7). An external sidecar also holds its workload lists here
-//! (§7.11, #887). The mock (`crate::mock`) reads it when an outbound
-//! connection or request begins.
+//! headers of the egress pulls (§7.7). An external sidecar with neither makes no real call until
+//! the first answer (§7.11, #900). It also holds its workload lists here (§7.11, #887). The mock
+//! (`crate::mock`) reads it when an outbound connection or request begins.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -45,6 +45,9 @@ const MAX_VALUE_BYTES: usize = 32;
 #[derive(Debug, Clone)]
 pub struct ModeConfig {
     pub mode: Mode,
+    /// `MIMIC_MODE` is not set: `mode` is only a default, and an external sidecar does not follow
+    /// it (spec §7.11, #900).
+    pub mode_unset: bool,
     /// Latency factor in hundredths.
     pub factor: u32,
     /// Hosts, suffixes and addresses that mock mode passes through (spec §8).
@@ -66,7 +69,8 @@ pub struct ModeConfig {
 
 impl ModeConfig {
     pub fn from_env(env: &Env, trust_dir: &Path) -> Result<ModeConfig, ConfigError> {
-        let mode = match env.optional(MODE_VAR) {
+        let given = env.optional(MODE_VAR);
+        let mode = match given {
             None => Mode::Discovery,
             Some(value) => value
                 .parse()
@@ -105,6 +109,7 @@ impl ModeConfig {
         };
         Ok(ModeConfig {
             mode,
+            mode_unset: given.is_none(),
             factor,
             passthrough,
             exclusions: Exclusions::default(),
@@ -121,6 +126,7 @@ impl Default for ModeConfig {
     fn default() -> ModeConfig {
         ModeConfig {
             mode: Mode::Discovery,
+            mode_unset: false,
             factor: DEFAULT_FACTOR,
             passthrough: Exclusions::default(),
             exclusions: Exclusions::default(),
@@ -190,6 +196,8 @@ fn cut(value: &str) -> String {
 /// Where the current mode comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Source {
+    /// An external sidecar that does not know its mode.
+    Start,
     Env,
     State,
     Pull,
@@ -198,6 +206,7 @@ enum Source {
 impl Source {
     fn as_str(self) -> &'static str {
         match self {
+            Source::Start => "start",
             Source::Env => "env",
             Source::State => "state",
             Source::Pull => "pull",
@@ -280,6 +289,9 @@ struct Inner {
     /// The mode and the TCP policy, for the connections that wait for a change of them (spec §8
     /// "Switching").
     watch: tokio::sync::watch::Sender<(Mode, TcpPolicy)>,
+    /// False in an external sidecar until something gives its mode: the mode and the policy then
+    /// refuse each call (spec §7.11, #900).
+    known: tokio::sync::watch::Sender<bool>,
     /// Set when a view changed the mode: the pull client pulls at once (spec §7.9, #608).
     pull_now: tokio::sync::Notify,
     /// What is logged of opaque TCP in mock (#608).
@@ -299,11 +311,17 @@ impl Default for ModeState {
 
 impl ModeState {
     fn new(config: &ModeConfig) -> ModeState {
+        let known = !(config.external && config.mode_unset);
+        let (mode, tcp) = if known {
+            (config.mode, config.tcp)
+        } else {
+            (Mode::Mock, TcpPolicy::Refuse)
+        };
         ModeState(Arc::new(Inner {
             current: Mutex::new(Current {
-                mode: config.mode,
+                mode,
                 factor: config.factor,
-                tcp: config.tcp,
+                tcp,
                 matching: MatchPolicy::Strict,
                 unknown: false,
                 tcp_unknown: false,
@@ -316,19 +334,19 @@ impl ModeState {
             state_file: config.state_file.clone(),
             gauge: Gauge::default(),
             modes: Family::default(),
-            recording: Arc::new(AtomicBool::new(
-                config.mode != Mode::None && !config.external,
-            )),
+            recording: Arc::new(AtomicBool::new(mode != Mode::None && !config.external)),
             factor_gauge: Gauge::default(),
             switches: Family::default(),
             epoch: AtomicU64::new(0),
-            watch: tokio::sync::watch::Sender::new((config.mode, config.tcp)),
+            watch: tokio::sync::watch::Sender::new((mode, tcp)),
+            known: tokio::sync::watch::Sender::new(known),
             pull_now: tokio::sync::Notify::new(),
             tcp_log: TcpLog::default(),
         }))
     }
 
-    /// The state at start: the state file when it holds a valid one, else the configuration.
+    /// The state at start: the state file when it holds a valid one, else the configuration,
+    /// else unknown (an external sidecar, spec §7.11).
     /// Registers `mimic_mock_mode`.
     pub async fn start(config: &ModeConfig, metrics: &mut Metrics) -> ModeState {
         let state = ModeState::new(config);
@@ -360,7 +378,11 @@ impl ModeState {
             "Latency factor held (it applies in mock mode only)",
             state.0.factor_gauge.clone(),
         );
-        let mut source = Source::Env;
+        let mut source = if state.known() {
+            Source::Env
+        } else {
+            Source::Start
+        };
         if !config.state_file.as_os_str().is_empty() {
             let path = config.state_file.clone();
             let read = tokio::task::spawn_blocking(move || read_state(&path))
@@ -372,6 +394,7 @@ impl ModeState {
                     (current.mode, current.factor) = (mode, factor);
                     // A file written before #608 has no policy: `MIMIC_MOCK_TCP` gives it.
                     current.tcp = tcp.unwrap_or(config.tcp);
+                    state.0.known.send_replace(true);
                     source = Source::State;
                 }
                 Ok(None) => {}
@@ -438,6 +461,17 @@ impl ModeState {
 
     pub fn mode(&self) -> Mode {
         self.get().0
+    }
+
+    /// False in an external sidecar until something gives its mode (spec §7.11, #900).
+    pub fn known(&self) -> bool {
+        *self.0.known.borrow()
+    }
+
+    /// Resolves once the mode is known (at once when it is).
+    pub async fn becomes_known(&self) {
+        // The sender lives as long as `self`.
+        let _ = self.0.known.subscribe().wait_for(|known| *known).await;
     }
 
     /// Changes with each change of mode.
@@ -607,6 +641,13 @@ impl ModeState {
             current.unknown = false;
             (current.mode, current.factor, current.tcp, current.matching)
         };
+        let known = self.known();
+        // The policy of a sidecar that did not know its mode is not one to keep.
+        let kept_tcp = if known {
+            previous_tcp
+        } else {
+            self.0.config.tcp
+        };
         let factor = announced.factor.unwrap_or(previous_factor);
         let tcp = match announced.tcp {
             Some(Ok(tcp)) if mode == Mode::Mock => {
@@ -619,13 +660,13 @@ impl ModeState {
                     drop(current);
                     tracing::warn!(target: "mock", value, "mock tcp unknown");
                 }
-                previous_tcp
+                kept_tcp
             }
             None if mode == Mode::Mock => {
                 self.current().tcp_unknown = false;
-                previous_tcp
+                kept_tcp
             }
-            _ => previous_tcp,
+            _ => kept_tcp,
         };
         let matching = match announced.matching {
             Some(Ok(matching)) => {
@@ -645,21 +686,24 @@ impl ModeState {
                 previous_matching
             }
         };
-        if (mode, factor, tcp, matching)
-            == (previous, previous_factor, previous_tcp, previous_matching)
+        // The first answer is saved also when it changes no value: the next start then knows the mode.
+        if known
+            && (mode, factor, tcp, matching)
+                == (previous, previous_factor, previous_tcp, previous_matching)
         {
             return;
         }
         // Saved before it is applied, so that a restart never resumes an older mode. The state
         // file does not hold the match policy (#607).
-        if (mode, factor, tcp) != (previous, previous_factor, previous_tcp) {
+        if !known || (mode, factor, tcp) != (previous, previous_factor, previous_tcp) {
             self.save(mode, factor, tcp).await;
         }
         {
             let mut current = self.current();
             (current.mode, current.factor, current.tcp, current.matching) =
                 (mode, factor, tcp, matching);
-            if mode != previous {
+            // The first known mode also starts a period: the misses before it do not use its log limit.
+            if !known || mode != previous {
                 self.0.epoch.fetch_add(1, Ordering::AcqRel);
             }
         }
@@ -668,6 +712,9 @@ impl ModeState {
         }
         if (mode, factor) != (previous, previous_factor) {
             self.publish(mode, factor);
+        }
+        if !known {
+            self.0.known.send_replace(true);
         }
         // Counted when applied, whether or not the state file was written (spec §9).
         if mode != previous {

@@ -1211,7 +1211,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: valkey
-          image: ghcr.io/thaliph/mimic-valkey:20261202-cc1b781@sha256:80be63306e1f7dbf83e0b16b95f7d0d25aa6af71d3ead62c14f512a3d048fcd9
+          image: ghcr.io/thaliph/mimic-valkey:20261221-5bacb38@sha256:a5c33f94a3db3b9317f42e4b226a0859d969fe9130b2af219b30e0064b28f0f8
           imagePullPolicy: IfNotPresent
           command: ["valkey-server"]
           # $(VALKEY_PASSWORD) is expanded by the kubelet; it never appears in the pod spec.

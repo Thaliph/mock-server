@@ -132,6 +132,7 @@ fn raw(request: Result<Tier, Miss>) -> String {
         Err(Miss::Overload) => panic!("overload is not driven here"),
         // The sidecar looks up with `lenient` until #607 step 3.
         Err(Miss::NoMatch) => panic!("no_match is not driven here"),
+        Err(Miss::ModeUnknown) => panic!("mode_unknown is not driven here"),
     }
 }
 

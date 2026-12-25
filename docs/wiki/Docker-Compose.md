@@ -177,8 +177,8 @@ If the pull of an image fails with `not found`, the version in `compose.mimic.ya
 [release](https://github.com/Thaliph/mock-server/releases): do `git checkout v<version>` in the clone, then steps 1 and 2 again.
 
 **5. Before you trust a mock, make sure that it is active.** After you set `mock` in `mimic/workloads.json`, wait 30
-seconds, then do this check. `up --wait` does not do it: with a wrong name in the file, all containers are healthy and the
-calls are real.
+seconds, then do this check. `up --wait` does not do it: if you change a name in the file after the first start, all containers
+are healthy, and the sidecar keeps the mode that it had.
 
 ```bash
 curl -fsS http://localhost:8080/v1/resources | jq -r '.workloads[].resources[]
@@ -442,6 +442,7 @@ mimic refuses the calls of the service when it cannot process them. It does not 
 |---|---|---|
 | The sidecar stops or restarts. | The calls from and to the service are refused until the sidecar runs again. HTTP mocks then work at once. HTTPS mocks wait for the controller, at most about one minute. | Nothing. After `docker stop`, do `docker compose up -d`. |
 | Valkey does not start. | After about one minute, `docker compose up` fails with `dependency failed to start: container …-mimic-valkey-1 is unhealthy`. The service does not start. | Read the log of `mimic-valkey` and repair the cause, then do `docker compose up -d`. Or start the project without mimic. |
+| The sidecar gets no mode at its first start, for example because of a wrong name in `mimic/workloads.json`. | It makes no real call and is not healthy. After about one minute, `docker compose up` fails with `dependency failed to start`, and the service does not start. | Read the log of the sidecar: `egress pull failed` with the status `403` is a wrong name. Repair the cause, then do `docker compose down` and `docker compose up -d --wait`. The volumes stay. |
 | The controller stops. | The sidecar keeps its mode and its recording. | Start it again. |
 | The holder restarts. | The service has no network, and its ports are refused. The project does not repair itself. | `docker compose restart` |
 | The daemon or the laptop restarts. | Some containers can stay stopped, or have no network. After a reboot, rootless Podman starts none of them. | `docker compose restart` |

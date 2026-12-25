@@ -15,10 +15,21 @@ All notable changes to mimic are documented in this file. The format follows
   sidecar never got a first answer stayed in `discovery` and made real calls.
 - **Mode.** When the controller lists the `MimicWorkload`s again, a service in `mock` no longer looks like `none` for a
   moment. Before, a sidecar that asked in that moment made real calls until its next pull.
+- **Docker Compose and VMs (#900).** At its first start, a sidecar makes no real call before the controller gives it its
+  mode. `/readyz` answers `503` until then, so Docker Compose does not start the service, and systemd waits before it starts
+  the application. Before, the sidecar was ready at once in `discovery`, and the calls of a service in `mock` were real.
+  With a wrong workload name, `docker compose up` now fails. In Kubernetes nothing changes: the webhook gives the mode to
+  each pod. **Upgrade:** a sidecar that was always in `discovery` has no saved mode, so it must reach the controller
+  once after the upgrade. Or set `MIMIC_MODE` for the sidecar.
 - **Webhook (#890).** More than 64 names in `spec.discovery.redact`, over several `MimicWorkload`s of one deployment, no longer
   stop its new pods. A pod takes up to 1024 names.
 - **Gateway (#865).** After a change of the listeners, `Programmed` is `True` only when no old pod is left. Before, it could
   be `True` while the Service still sent connections to pods that did not listen on a new port.
+
+### Security
+
+- **Valkey image (#808).** The chart and the Docker Compose example use a new build of the Valkey image, with the fixes of
+  busybox (CVE-2026-38754 and CVE-2026-124747) for amd64 and arm64. The two exceptions of the image scan are removed.
 
 ## [1.0.0-beta.1.rc.1] - 2026-12-24
 

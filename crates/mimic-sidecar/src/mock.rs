@@ -1146,15 +1146,19 @@ impl Conn {
             body: decoded.as_deref(),
         };
         let inner = &self.mock.0;
+        let without_a_set = |reason: Miss| Decision {
+            response: reason.response(),
+            label: "miss",
+            miss: Some(reason),
+            delay: 0,
+            offsets: Vec::new(),
+            mock_set: None,
+        };
+        if !inner.snapshot.mode().known() {
+            return without_a_set(Miss::ModeUnknown);
+        }
         let Some((index, mock_set)) = inner.snapshot.current() else {
-            return Decision {
-                response: Miss::Authority.response(),
-                label: "miss",
-                miss: Some(Miss::Authority),
-                delay: 0,
-                offsets: Vec::new(),
-                mock_set: None,
-            };
+            return without_a_set(Miss::Authority);
         };
         let policy = inner.snapshot.mode().matching();
         match index.lookup(&inner.redactor, &request, policy) {

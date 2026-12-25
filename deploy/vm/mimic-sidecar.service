@@ -12,7 +12,9 @@ Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
-# The sidecar sends READY=1 when its listeners are bound and its root step is done.
+# The sidecar sends READY=1 when its listeners are bound, its root step is done and its mode is
+# known. Without an answer of the controller at the first start, the start timeout (90 s) ends it and
+# systemd starts it again (#900).
 Type=notify
 ExecStart=/usr/local/bin/mimic-sidecar
 # The proxy listeners: systemd holds them, also while the sidecar does not run.
