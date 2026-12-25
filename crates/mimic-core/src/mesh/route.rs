@@ -700,9 +700,6 @@ fn rule_unsupported(parent: Parent, i: usize, rule: &RouteRule) -> Option<String
     if let Some(path) = value_unsupported(&at, rule) {
         return Some(path);
     }
-    if let Some(path) = redirect::unsupported(&at, rule, &rule_matches(rule)) {
-        return Some(path);
-    }
     for (field, value) in [
         ("request", &rule.request_timeout),
         ("backendRequest", &rule.backend_request_timeout),
@@ -711,7 +708,7 @@ fn rule_unsupported(parent: Parent, i: usize, rule: &RouteRule) -> Option<String
             return Some(format!("{at}.timeouts.{field}"));
         }
     }
-    None
+    redirect::unsupported(&at, rule, &rule_matches(rule))
 }
 
 /// The path of the first item of the match `m` at `at` that is not supported or that the view

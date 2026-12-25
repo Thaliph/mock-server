@@ -264,7 +264,7 @@ minutes later.
 
 | Metric (controller) | Labels |
 |---|---|
-| `mimic_mesh_objects` | `kind` (`service`, `endpointslice`, `mimicconfig`, `referencegrant`, `deployment`, `httproute`) |
+| `mimic_mesh_objects` | `kind` (`service`, `endpointslice`, `mimicconfig`, `referencegrant`, `deployment`, `httproute`, `pod`). `pod` does not exist while the controller cannot list the pods |
 | `mimic_mesh_gateway_api_present` (gauge, 1 while the `HTTPRoute` CRD is served, else 0) | none |
 | `mimic_mesh_routes` (gauge, HTTPRoutes with a Service parent at the last publication) | `state` (`programmed`, `unsupported`) |
 | `mimic_mesh_route_status_total` (counter, `status.parents[]` patches of HTTPRoutes) | `result` (`ok`, `conflict`, `error`) |

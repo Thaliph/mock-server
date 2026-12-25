@@ -1,0 +1,94 @@
+//! What the controller keeps of a pod (spec §7.13 "Pod cache").
+//!
+//! The watch asks for the metadata only. A user writes most of it, so each value has a bound here:
+//! nothing that a user can make large stays in memory.
+
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
+use mimic_core::asset::subdomain;
+use mimic_core::gateway::GATEWAY_LABEL;
+use mimic_core::inject::{APPLICATION_MARK, PLAIN_PROBES_ANNOTATION, RECEIVER_MARK};
+use mimic_core::mesh::application::{DEPLOYMENT_HASH_LABEL, ROLLOUT_HASH_LABEL, controller_of};
+
+use super::convert::{Key, key};
+
+/// The pods that did not end. Kubernetes can give the address of an ended pod to another pod.
+pub(super) const RUNNING: &str = "status.phase!=Succeeded,status.phase!=Failed";
+
+/// The pods of one page of the list. Kubernetes permits 256 KiB of annotations for each pod, and
+/// `kube` holds a whole page several times at once: its bytes, its text and its objects. Thus the
+/// page has a bound of 13 MiB here, and not the 128 MiB of the default page of 500 pods: the memory
+/// limit of the controller is 768 MiB.
+pub(super) const PAGE: u32 = 50;
+
+/// The part of `mimic.platform.io/plain-probes` that is kept, in bytes.
+pub(super) const PLAIN_PROBES_MAX: usize = 1024;
+
+/// A pod of the cache. Its key gives the namespace and the name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pod {
+    pub uid: String,
+    /// The creation time, in Unix seconds.
+    pub created: i64,
+    /// The application mark, if it is a DNS-1123 subdomain. Any other mark counts as no mark.
+    pub application: Option<String>,
+    /// The value of the receiver mark.
+    pub receiver: Option<String>,
+    pub plain_probes: Option<String>,
+    pub owner: Option<Owner>,
+    /// The label `pod-template-hash`.
+    pub template_hash: Option<String>,
+    /// The label `rollouts-pod-template-hash`.
+    pub rollout_hash: Option<String>,
+    /// The label `mimic.platform.io/gateway`.
+    pub gateway: Option<String>,
+}
+
+/// The controlling owner of a pod, of the group `apps`. No rule reads another owner.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Owner {
+    pub kind: OwnerKind,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OwnerKind {
+    ReplicaSet,
+    StatefulSet,
+}
+
+/// The fields of `meta` that the cache holds. `None` for an object without a name or a UID.
+pub(super) fn convert(meta: &ObjectMeta) -> Option<(Key, Pod)> {
+    let key = key(meta)?;
+    let label = |name: &str| meta.labels.as_ref()?.get(name).cloned();
+    let annotation = |name: &str| meta.annotations.as_ref()?.get(name);
+    let pod = Pod {
+        uid: meta.uid.clone().filter(|uid| !uid.is_empty())?,
+        created: meta
+            .creation_timestamp
+            .as_ref()
+            .map_or(0, |t| t.0.as_second()),
+        application: annotation(APPLICATION_MARK)
+            .filter(|name| subdomain(name))
+            .cloned(),
+        receiver: label(RECEIVER_MARK),
+        plain_probes: annotation(PLAIN_PROBES_ANNOTATION)
+            .map(|list| list[..list.floor_char_boundary(PLAIN_PROBES_MAX)].to_string()),
+        owner: controller_of(meta).and_then(owner),
+        template_hash: label(DEPLOYMENT_HASH_LABEL),
+        rollout_hash: label(ROLLOUT_HASH_LABEL),
+        gateway: label(GATEWAY_LABEL),
+    };
+    Some((key, pod))
+}
+
+fn owner(reference: &OwnerReference) -> Option<Owner> {
+    let kind = match reference.kind.as_str() {
+        "ReplicaSet" => OwnerKind::ReplicaSet,
+        "StatefulSet" => OwnerKind::StatefulSet,
+        _ => return None,
+    };
+    subdomain(&reference.name).then(|| Owner {
+        kind,
+        name: reference.name.clone(),
+    })
+}

@@ -15,10 +15,11 @@ ClusterRole/mimic-controller|mimic.platform.io|mimicloadtests/status|patch|
 ClusterRole/mimic-controller|admissionregistration.k8s.io|mutatingwebhookconfigurations|get,list,patch,watch|mimic-injector
 ClusterRole/mimic-controller|authentication.k8s.io|tokenreviews|create|
 
-# Controller: workloads, Services and EndpointSlices it reads (mesh, status).
+# Controller: workloads, Services, EndpointSlices and pods it reads (mesh, status).
 ClusterRole/mimic-controller|apps|deployments|get,list,watch|
 ClusterRole/mimic-controller|apps|deployments/status|get|
 ClusterRole/mimic-controller||services|get,list,watch|
+ClusterRole/mimic-controller||pods|list,watch|
 ClusterRole/mimic-controller|discovery.k8s.io|endpointslices|get,list,watch|
 
 # Controller: with the mesh off and the load tests on, the endpoints of a Service are read by this rule only.

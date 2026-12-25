@@ -140,7 +140,7 @@ pub(crate) fn label(name: &str) -> bool {
 }
 
 /// A DNS-1123 subdomain: at most 253 bytes of labels joined by `.`.
-pub(crate) fn subdomain(name: &str) -> bool {
+pub fn subdomain(name: &str) -> bool {
     name.len() <= 253 && name.split('.').all(label_chars)
 }
 

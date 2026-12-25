@@ -1532,7 +1532,7 @@ pub(crate) fn redirect_answer(
     response
 }
 
-fn count_request(
+pub(crate) fn count_request(
     router: &super::Router,
     service: &str,
     route: &str,

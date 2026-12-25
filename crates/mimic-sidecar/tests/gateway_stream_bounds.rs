@@ -81,6 +81,7 @@ fn gw_view(
 struct Rig {
     addr: SocketAddr,
     gw: Arc<Gateway>,
+    metrics: Arc<Metrics>,
     _dir: tempfile::TempDir,
     _api_tx: tokio::sync::watch::Sender<(String, String)>,
 }
@@ -122,7 +123,8 @@ impl Rig {
         gw.spawn(listeners);
         let mut metrics = Metrics::new("gateway", "test");
         gw.state().register(&mut metrics);
-        let router = admin::router(Arc::new(metrics), gw.readiness());
+        let metrics = Arc::new(metrics);
+        let router = admin::router(metrics.clone(), gw.readiness());
         tokio::spawn(follower.run(std::future::pending()));
         tokio::spawn(gw.state().clone().run_age(std::future::pending()));
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -140,6 +142,7 @@ impl Rig {
         Rig {
             addr,
             gw,
+            metrics,
             _dir: dir,
             _api_tx: api_tx,
         }
@@ -1150,6 +1153,14 @@ async fn gw_152_the_heads_in_progress_of_one_connection_have_a_memory_limit() {
     );
     assert_eq!(refused.headers()["x-mimic-error"], "invalid-request");
     assert_eq!(held.load(Ordering::SeqCst), 2);
+    // The refusal counts as the other refusals do (GW-156).
+    let scrape = rig.metrics.encode();
+    let counted: Vec<&str> = scrape
+        .lines()
+        .filter(|l| l.starts_with("mimic_mesh_requests_total{"))
+        .collect();
+    assert_eq!(counted.len(), 1);
+    assert!(counted[0].contains("reason=\"invalid-request\"") && counted[0].ends_with(" 1"));
 
     // Another connection has its own share, and the share comes back with the answers.
     let mut other = h2_client(rig.addr).await;

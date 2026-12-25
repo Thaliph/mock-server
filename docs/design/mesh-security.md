@@ -245,6 +245,11 @@ Four rules make the join safe:
 The watch excludes the pods that ended (`Succeeded`, `Failed`). They keep their object, but Kubernetes can give their address to
 another pod.
 
+The cache of the pods is one more table of the hub (`mesh/pods.rs`, `mesh/table.rs`), with the watch loop of the other kinds. It keeps no
+value that a user can make large: a pod uses about 0.8 KiB, and 3 KiB at the most. The step 4 fills the cache. A missing permission on pods then
+stops nothing. The step 11 adds the pods to the list of the watches that a view waits for. From then on, the same missing
+permission stops the views. The release notes of that step must say that the ClusterRole comes first.
+
 Format 2 also carries the mode of the caller's workload and the strict Services. The bytes of format 1 do not change, so an
 older sidecar works with a newer controller. A newer sidecar with an older controller gets `400`, asks format 1, and keeps the
 identities that it knows.

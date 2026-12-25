@@ -150,7 +150,7 @@ request to the ClusterIP.
 
 | Value | Default | Env variable | Notes |
 |---|---|---|---|
-| `mesh.enabled` | `true` | `MIMIC_MESH` (`on`/`off`) | `false`: the controller serves no view (`404`), watches nothing and asks for no Service, EndpointSlice, Deployment, `MimicConfig` or `ReferenceGrant`; sidecars keep the plain relay. |
+| `mesh.enabled` | `true` | `MIMIC_MESH` (`on`/`off`) | `false`: the controller serves no view (`404`), watches nothing and asks for no Service, EndpointSlice, Deployment, pod, `MimicConfig` or `ReferenceGrant`; sidecars keep the plain relay. |
 | `mesh.clusterName` | `local` | `MIMIC_CLUSTER_NAME` | Name of the cluster in the view. |
 | `mesh.watchTimeout` | `30s` | `MIMIC_MESH_WATCH_TIMEOUT` | A held view request ends `304` after this; 100ms to 10m. |
 | `mesh.debounce` | `100ms` | `MIMIC_MESH_DEBOUNCE` | Changes coalesced, doubled up to 1s while they keep arriving; 10ms to 1s. |
@@ -1150,9 +1150,9 @@ INFO line `admission contract changed` are in [Monitoring](Monitoring#admission-
 ## What is coming
 
 - **Encryption between pods (mTLS)**: not delivered. The traffic between pods is plain. This version only prepares the
-  identities: the controller keeps an authority, and the webhook writes the
-  [application](Configuration#labels-and-annotations-of-a-pod) of each injected pod. Today, this name and this authority
-  change no traffic and close no access.
+  identities: the controller keeps an authority and watches the metadata of the pods, and the webhook writes the
+  [application](Configuration#labels-and-annotations-of-a-pod) of each injected pod. Today, they change no traffic and
+  close no access.
 - **M2**: retries of proxy-level failures on another pod, the retry budget and `MimicConfig.retries` are in
   ([Retries](#retries)).
 - **M3**: Gateway API `HTTPRoute` (routing, canary, timeouts, mirror): the controller reads, validates and reports routes ([Routes](#routes)); the sidecar applies matches, weights and header modifiers ([Routes](#routes)); timeouts ([Timeouts](#timeouts)) and mirrors ([Mirroring](#mirroring)) are in.

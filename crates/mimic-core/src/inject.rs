@@ -28,6 +28,9 @@ pub const DEPLOYMENT_LABEL: &str = "mimic.platform.io/deployment";
 pub const APPLICATION_MARK: &str = "mimic.platform.io/mesh-application";
 /// The receiver mark: the label with the version of the encryption that the sidecar accepts.
 pub const RECEIVER_MARK: &str = "mimic.platform.io/mesh-tls";
+/// Annotation of an injected pod: the probes and the hooks with which the kubelet calls the app
+/// directly.
+pub const PLAIN_PROBES_ANNOTATION: &str = "mimic.platform.io/plain-probes";
 /// Annotation of an injected pod without an identity: why.
 pub const MESH_SKIPPED_ANNOTATION: &str = "mimic.platform.io/mesh-skipped";
 /// Value of [`MESH_SKIPPED_ANNOTATION`]: the name of the application is not valid.

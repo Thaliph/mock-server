@@ -10,7 +10,9 @@ runs mimic on a shared cluster. Covers the chart of release 1.0.0-beta.1.rc.1. V
 > **What mimic changes on the cluster**
 >
 > - The chart adds objects for the whole cluster: the mimic CRDs, a ClusterRole, the mutating webhook `mimic-injector`
->   and an admission policy. The nodes do not change.
+>   and two admission policies. The nodes do not change.
+> - The controller can read the Deployments, the Services and the pods of each namespace. [Security](Security#rbac) lists its
+>   permissions, and tells how to remove these.
 > - mimic changes a pod only if you select it with a label ([Namespaces](#namespaces)), and only when Kubernetes
 >   creates the pod. The namespace must permit the Pod Security level `privileged`.
 > - A selected pod gets the init container `mimic-init`. It runs as root with the capabilities `NET_ADMIN` and
@@ -318,6 +320,11 @@ helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version <new-version> -n
 
 The upgrade restarts no pod of yours. A running pod gets the annotation `mimic.platform.io/mesh-application` when Kubernetes
 creates it again. [Security](Security#the-marks-of-the-pods) tells what the policy refuses.
+
+**The ClusterRole of the controller gets a new rule: `list` and `watch` on the pods of the cluster** (with `mesh.enabled`). The
+controller asks for their metadata only, but RBAC cannot limit it: see [Security](Security#mesh). If you manage the RBAC
+without the chart, add the rule before you update the controller. Without it, the controller works as before, and
+writes `mesh watch error` each 10 s.
 
 There is no upgrade from the legacy `v0.1.0`: uninstall it and install fresh. Roll back only out of mock: switch
 every `MimicWorkload` back to `discovery` before a `helm rollback`, or recreated pods forward for real.

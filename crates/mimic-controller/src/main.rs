@@ -4,6 +4,7 @@
 mod cert_manager;
 mod certs;
 mod gateway;
+mod lenient;
 mod loadtest;
 mod local;
 mod mesh;

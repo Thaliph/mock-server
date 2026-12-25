@@ -114,7 +114,10 @@ means a stored value that does not parse or Valkey unavailable (see [Troubleshoo
 
 JSON, one object per line on stdout, fields flattened at the top level: `timestamp`, `level`, `target`,
 `message`, plus event fields. Level from `MIMIC_LOG` (`controller.logLevel`,
-`inject.sidecarLogLevel`). Lines go through a bounded queue (8192) and are dropped, not blocked,
+`inject.sidecarLogLevel`). No level shows the lines of the target `kube_client::client` under `ERROR`, because they can
+hold whole objects of the cluster. The controller writes `object not readable, skipped` with the kind, the namespace and
+the name when it cannot read an object. It then works as if the object did not exist.
+Lines go through a bounded queue (8192) and are dropped, not blocked,
 when stdout cannot keep up.
 
 | `target` | Lines |
