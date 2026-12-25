@@ -973,11 +973,12 @@ fn watch_configuration(writer: &mut TcpStream, state: &Mutex<KubeState>) {
             let state = state.lock().unwrap();
             (state.config_version > sent).then(|| {
                 sent = state.config_version;
-                serde_json::json!({"type": "MODIFIED", "object": config_json(&state)})
+                // The API server writes `type` before `object`.
+                let object = config_json(&state);
+                format!("{{\"type\":\"MODIFIED\",\"object\":{object}}}\n")
             })
         };
-        if let Some(event) = event {
-            let line = format!("{event}\n");
+        if let Some(line) = event {
             if write!(writer, "{:x}\r\n{line}\r\n", line.len()).is_err() {
                 return;
             }

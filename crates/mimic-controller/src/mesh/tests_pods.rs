@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::pods::{Owner, OwnerKind, PLAIN_PROBES_MAX, Pod, convert};
 use super::tests::{Lines, hub, key, put_service, svc, synced};
-use super::tests_watch::{Body, json as answer};
+use super::tests_watch::{Body, event, json as answer};
 use super::{Answer, Event, Hub, MeshConfig, watch as reflectors};
 
 const CANARY: &str = "canary-51f0be7a";
@@ -288,7 +288,7 @@ fn client(cluster: &Shared) -> kube::Client {
 
 /// Sends one event on the open watch, and gives the hub the time to read it.
 async fn send(cluster: &Shared, kind: &str, object: Value) {
-    let line = format!("{}\n", json!({"type": kind, "object": object}));
+    let line = event(kind, &object);
     let sender = cluster.lock().unwrap().events.clone().expect("a watch");
     sender.unbounded_send(line.into()).unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;

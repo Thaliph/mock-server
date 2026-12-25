@@ -171,7 +171,7 @@ mod tests {
 
     use super::*;
     use crate::mesh::tests::Lines;
-    use crate::mesh::tests_watch::{json as answer, scripted};
+    use crate::mesh::tests_watch::{event, json as answer, scripted};
 
     const CANARY: &str = "canary-6e02f9d1";
     const REFUSED: &str = "refused-value";
@@ -186,11 +186,15 @@ mod tests {
         })
     }
 
+    /// A value of 200 levels: `serde_json` skips it, and does not parse it.
+    fn nested() -> Value {
+        (0..200).fold(json!(1), |inner, _| json!([inner]))
+    }
+
     #[test]
     fn ha_16_managed_fields_are_skipped_without_a_parse() {
-        // serde_json skips this value, and refuses to parse it.
-        let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
-        for skipped in [r#"[{"manager": 1}]"#, "null", r#""text""#, &deep] {
+        let nested = nested().to_string();
+        for skipped in [r#"[{"manager": 1}]"#, "null", r#""text""#, &nested] {
             let text = format!(
                 r#"{{"apiVersion": "v1", "kind": "K", "metadata": {{"name": "a", "labels":
                 {{"managedFields": "kept"}}, "managedFields": {skipped}}}, "spec": {{"n": 1.5}}}}"#
@@ -205,12 +209,21 @@ mod tests {
 
     #[test]
     fn ha_16_an_object_that_is_not_readable_has_its_identity_only() {
-        let found: Lenient<Deployment> =
-            serde_json::from_value(deployment("odd", REFUSED)).unwrap();
-        let want = json!({"namespace": "shop", "name": "odd", "uid": "odd",
-                          "resourceVersion": "7"});
-        assert_eq!(serde_json::to_value(found.meta()).unwrap(), want);
-        assert_eq!(found.read(), None);
+        // The type refuses the first value. The parser refuses the second one, in each part.
+        let mut label = deployment("odd", 1);
+        label["metadata"]["labels"] = nested();
+        for refused in [
+            deployment("odd", REFUSED),
+            deployment("odd", nested()),
+            label,
+        ] {
+            let text = refused.to_string();
+            let found: Lenient<Deployment> = serde_json::from_str(&text).unwrap();
+            let want = json!({"namespace": "shop", "name": "odd", "uid": "odd",
+                              "resourceVersion": "7"});
+            assert_eq!(serde_json::to_value(found.meta()).unwrap(), want);
+            assert_eq!(found.read(), None);
+        }
         let error =
             serde_json::from_value::<Lenient<Deployment>>(json!({"metadata": {"name": [CANARY]}}));
         let error = error.unwrap_err().to_string();
@@ -239,6 +252,7 @@ mod tests {
                 let items = [
                     deployment("a", 1),
                     deployment("odd", REFUSED),
+                    deployment("nested", nested()),
                     deployment("b", 2),
                 ];
                 return answer(
@@ -250,28 +264,32 @@ mod tests {
             let events = [
                 ("MODIFIED", deployment("a", REFUSED)),
                 ("MODIFIED", deployment("a", 1)),
+                ("MODIFIED", deployment("a", nested())),
+                ("MODIFIED", deployment("a", 1)),
                 ("DELETED", deployment("a", REFUSED)),
                 ("ADDED", deployment("c", 1)),
             ]
-            .map(|(kind, object)| format!("{}\n", json!({"type": kind, "object": object})));
+            .map(|(kind, object)| event(kind, &object));
             let frames = futures::stream::iter(events.map(|e| Ok(Frame::data(Bytes::from(e)))));
             let open = frames.chain(futures::stream::pending());
             http::Response::new(StreamBody::new(open).boxed_unsync())
         });
         let events = watch::<Deployment>(client, &(), Config::default());
-        let got = events.take(8).map(word).collect::<Vec<_>>();
+        let got = events.take(10).map(word).collect::<Vec<_>>();
         let got = tokio::time::timeout(Duration::from_secs(60), got).await;
         let want = [
-            "init", "list a", "list b", "done", "delete a", "apply a", "delete a", "apply c",
+            "init", "list a", "list b", "done", "delete a", "apply a", "delete a", "apply a",
+            "delete a", "apply c",
         ];
-        assert_eq!(got.expect("8 events"), want);
+        assert_eq!(got.expect("10 events"), want);
         assert_eq!(seen.lock().unwrap().len(), 2, "one list and one watch");
 
         // One line for each time that the object is read, with its name only.
         let line = "\"message\":\"object not readable, skipped\",\"kind\":\"Deployment\",\"namespace\":\"shop\"";
-        assert_eq!(lines.count(line), 2);
+        assert_eq!(lines.count(line), 4);
         assert_eq!(lines.count("\"name\":\"odd\"}"), 1);
-        assert_eq!(lines.count("\"name\":\"a\"}"), 1);
+        assert_eq!(lines.count("\"name\":\"nested\"}"), 1);
+        assert_eq!(lines.count("\"name\":\"a\"}"), 2);
         assert_eq!((lines.count(CANARY), lines.count(REFUSED)), (0, 0));
     }
 
