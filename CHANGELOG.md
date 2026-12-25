@@ -16,8 +16,8 @@ All notable changes to mimic are documented in this file. The format follows
   - **Upgrade:** `helm uninstall` keeps this Secret, which holds a private key. The wiki page Install gives the command
     that deletes it. If you do not use the chart, set `MIMIC_MESH_CA_SECRET` on the controller: without it, the
     controller exits `2` with the mesh on.
-  - **Do not use `helm upgrade --force`** (`--force-replace` in Helm 4): it replaces the Secrets of the controller with
-    empty ones. The wiki page Operations gives the backup of these Secrets.
+  - **Some options of Helm, such as `--force`, empty or delete the Secrets of the controller.** The section Upgrade of
+    the wiki page Install names them, and the page Operations gives the backup of these Secrets.
 
 ### Fixed
 

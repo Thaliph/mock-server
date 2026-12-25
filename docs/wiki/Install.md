@@ -284,9 +284,15 @@ A pod label `mimic.platform.io/inject: disabled` always opts a pod out. The full
 helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version <new-version> -n mimic-system
 ```
 
-> **Warning: do not use `helm upgrade --force` (Helm 3) or `--force-replace` (Helm 4).** These options replace the Secrets
-> of the controller with empty ones. The controller then creates new keys, and running sidecars pass TLS through until
-> you restart their pods. Keep a [backup](Operations#back-up-the-authorities) of these Secrets.
+> **Warning: do not use these options of Helm.** Before each upgrade, make a
+> [backup](Operations#back-up-the-authorities) of the Secrets of the controller.
+>
+> - **`helm upgrade --force` and `helm rollback --force`** (`--force-replace` in Helm 4). They replace the Secrets of
+>   the controller with empty ones. The controller then creates new keys without an error. Running sidecars pass TLS
+>   through until you restart their pods.
+> - **`helm upgrade --cleanup-on-fail`.** If the first upgrade to a version with the Secret `mimic-mesh-ca` fails, Helm
+>   can delete this new Secret. The controller then writes `mesh authority not ready` with the `reason` `missing`, until
+>   you [restore the authority](Operations#restore-the-authority-of-the-mesh).
 
 There is no upgrade from the legacy `v0.1.0`: uninstall it and install fresh. Roll back only out of mock: switch
 every `MimicWorkload` back to `discovery` before a `helm rollback`, or recreated pods forward for real.
