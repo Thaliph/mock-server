@@ -25,6 +25,8 @@ All notable changes to mimic are documented in this file. The format follows
   workloads file, with the names that the items name. Before, only the INFO line of the request said `forbidden`.
 - **Mode (#900).** A sidecar gets its mode also when the controller cannot reach Valkey. Before, a service in `mock` whose
   sidecar never got a first answer stayed in `discovery` and made real calls.
+- **Mode.** When the controller lists the `MimicWorkload`s again, a service in `mock` no longer looks like `none` for a
+  moment. Before, a sidecar that asked in that moment made real calls until its next pull.
 - **Docker Compose and VMs (#900).** At its first start, a sidecar makes no real call before the controller gives it its
   mode. `/readyz` answers `503` until then, so Docker Compose does not start the service, and systemd waits before it starts
   the application. Before, the sidecar was ready at once in `discovery`, and the calls of a service in `mock` were real.
