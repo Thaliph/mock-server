@@ -33,6 +33,25 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{ .Release.Name }}-tls-ca
 {{- end -}}
 
+{{/* The Secret holding the authority that signs the mesh certificates (spec §7.13). */}}
+{{- define "mimic.meshCaSecret" -}}
+{{ .Release.Name }}-mesh-ca
+{{- end -}}
+
+{{/*
+MIMIC_MESH_TLS (spec §7.13 "Values that are not delivered"): only off today. YAML reads off without quotes as
+false. The check does not depend on mesh.enabled.
+*/}}
+{{- define "mimic.meshTlsMode" -}}
+{{- $mode := toString .Values.mesh.tls.mode -}}
+{{- if has $mode (list "permissive" "strict") -}}
+{{- fail (printf "mesh.tls.mode %s is not delivered yet: the value must be off" $mode) -}}
+{{- else if not (has $mode (list "off" "false")) -}}
+{{- fail (printf "mesh.tls.mode must be off, not %q" $mode) -}}
+{{- end -}}
+off
+{{- end -}}
+
 {{/*
 CEL projection of the webhooks of the injector configuration without clientConfig.caBundle
 (spec §11). The argument is the root variable, "object" or "oldObject". Optional fields are

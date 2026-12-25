@@ -7,8 +7,23 @@ All notable changes to mimic are documented in this file. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Authority of the mesh.** The first part of the encryption between pods. The controller creates an authority and keeps
+  it in the new Secret `<release>-mesh-ca`. **The traffic between pods stays plain:** no pod gets a certificate yet. The
+  new chart value `mesh.tls.mode` accepts only `off`. New metrics: `mimic_mesh_ca_ready` and
+  `mimic_mesh_ca_expiry_timestamp_seconds`.
+  - **Upgrade:** `helm uninstall` keeps this Secret, which holds a private key. The wiki page Install gives the command
+    that deletes it. If you do not use the chart, set `MIMIC_MESH_CA_SECRET` on the controller: without it, the
+    controller exits `2` with the mesh on.
+  - **Some options of Helm, such as `--force`, empty or delete the Secrets of the controller.** The section Upgrade of
+    the wiki page Install names them, and the page Operations gives the backup of these Secrets.
+
 ### Fixed
 
+- **Private keys in the log of the controller.** When the API server gave an answer that was not a valid Secret, the
+  controller wrote the whole answer in a WARN line, with the TLS seed or the key of the webhook certificate. No line
+  holds an answer now. A request for one of these Secrets ends after 10 s.
 - **Docker Compose (#891).** The controller writes a WARN when the workload name of a sidecar is in no item of the
   workloads file, with the names that the items name. Before, only the INFO line of the request said `forbidden`.
 - **Mode (#900).** A sidecar gets its mode also when the controller cannot reach Valkey. Before, a service in `mock` whose

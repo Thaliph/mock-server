@@ -136,3 +136,24 @@ fn msh_83_the_watch_isolation_variables_have_defaults_and_bounds() {
         assert!(error.contains(var), "{var}={value}: {error}");
     }
 }
+
+#[test]
+fn mtl_49_a_mode_that_is_not_delivered_is_refused() {
+    let mode = |value| parse(&[("MIMIC_MESH_TLS", value)]).map(|c| c.enabled);
+    assert_eq!(mode("off"), Ok(true));
+    for value in ["permissive", "strict"] {
+        assert_eq!(
+            mode(value).unwrap_err(),
+            format!("MIMIC_MESH_TLS={value:?}: not delivered yet, expected off")
+        );
+    }
+    for value in ["on", "OFF", "false", " off"] {
+        assert_eq!(
+            mode(value).unwrap_err(),
+            format!("MIMIC_MESH_TLS={value:?}: expected off")
+        );
+    }
+    // Also with the mesh off.
+    let off = parse(&[("MIMIC_MESH", "off"), ("MIMIC_MESH_TLS", "strict")]);
+    assert!(off.unwrap_err().contains("not delivered yet"));
+}

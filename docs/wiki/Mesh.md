@@ -161,6 +161,7 @@ request to the ClusterIP.
 | `mesh.maxWatches` | `10000` | `MIMIC_SIDECAR_API_MAX_WATCHES` | Held view requests per replica; over it `503` with `Retry-After`. |
 | `mesh.staleAfter` | `60s` | `MIMIC_MESH_STALE_AFTER` | 1s to 1h. Handed to the injected sidecars. |
 | `mesh.startupWait` | `2s` | `MIMIC_MESH_STARTUP_WAIT` | A sidecar without a view is ready after this long anyway; 0s to 1m. Handed to the sidecars. |
+| `mesh.tls.mode` | `off` | `MIMIC_MESH_TLS` | The encryption between injected pods. It is not delivered yet: the traffic between pods is plain, and `off` is the only value. |
 
 Sidecar-only variables (the webhook does not set them):
 

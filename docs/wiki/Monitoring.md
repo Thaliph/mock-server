@@ -216,6 +216,8 @@ minutes later.
 | `mimic_mesh_route_status_total` (counter, `status.parents[]` patches of HTTPRoutes) | `result` (`ok`, `conflict`, `error`) |
 | `mimic_mesh_view_builds_total` | `result` |
 | `mimic_mesh_view_build_duration_seconds`, `mimic_mesh_watches`, `mimic_mesh_view_truncated_total`, `mimic_mesh_view_cache_bytes` | none |
+| `mimic_mesh_ca_ready` (gauge, 1 while the authority of the mesh can sign certificates; absent with `MIMIC_MESH=off`) | none |
+| `mimic_mesh_ca_expiry_timestamp_seconds` (gauge, the end of the signing root in Unix seconds, 0 while `mimic_mesh_ca_ready` is 0; absent with `MIMIC_MESH=off`) | none |
 
 Mirrors: `rate(mimic_mesh_mirrored_total{result!="sent"}[5m])` by `result` shows copies that were lost; `skipped_body`
 and `skipped_limit` rising are the bounds of [Mesh](Mesh#mirroring) at work, `error` is the mirror Service failing.

@@ -1,8 +1,10 @@
 //! The mesh view of the controller (spec §7.2, §7.9; design `docs/design/mimic-mesh.md` §4):
 //! reflectors on the objects a view is built from, the hub that coalesces their changes and
-//! serves the views, and the status of the `MimicConfig`s. What a view holds is decided by
+//! serves the views, the status of the `MimicConfig`s, and the authority of the mesh (spec
+//! §7.13). What a view holds is decided by
 //! `mimic_core::mesh`, a pure function; this module is the process plumbing around it.
 
+pub mod authority;
 pub(crate) mod config;
 pub(crate) mod convert;
 mod hub;
@@ -19,6 +21,10 @@ pub use watch::spawn;
 
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod tests_authority;
+#[cfg(test)]
+mod tests_authority_form;
 #[cfg(test)]
 mod tests_config;
 #[cfg(test)]

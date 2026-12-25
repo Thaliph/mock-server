@@ -1,0 +1,12 @@
+# The authority of the mesh certificates (spec §7.13): empty here, filled one time by the controller with the mesh on.
+# It is always rendered, and Helm keeps it: mesh.enabled=false, a rollback and an uninstall do not remove the
+# authority. The controller never creates a second one while the record on the TLS seed Secret exists.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "mimic.meshCaSecret" . }}
+  labels:
+    {{- include "mimic.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+type: Opaque

@@ -11,7 +11,7 @@ use futures::StreamExt;
 use k8s_openapi::ByteString;
 use k8s_openapi::api::admissionregistration::v1::MutatingWebhookConfiguration;
 use k8s_openapi::api::core::v1::Secret;
-use kube::api::{Api, Patch, PatchParams, PostParams};
+use kube::api::{Api, Patch, PatchParams};
 use kube::runtime::WatchStreamExt;
 use kube::runtime::watcher::{self, Event};
 use prometheus_client::metrics::gauge::Gauge;
@@ -20,6 +20,7 @@ use serde_json::json;
 use tokio::sync::Notify;
 
 use crate::certs::{self, Decision, Stored};
+use crate::secrets::Secrets;
 use crate::tls::CertSlot;
 
 /// How often the Secret is looked at again once everything is in place.
@@ -64,7 +65,7 @@ pub async fn manage(
     slot: Arc<CertSlot>,
     metrics: CertMetrics,
 ) {
-    let secrets = Api::<Secret>::namespaced(client.clone(), &config.namespace);
+    let secrets = Secrets::new(client.clone(), &config.namespace);
     let configurations = Api::<MutatingWebhookConfiguration>::all(client);
     // Any change of the configuration, made by anyone, triggers a pass at once (INJ-20).
     let changed = Arc::new(Notify::new());
@@ -106,16 +107,15 @@ async fn watch_configuration(
 }
 
 async fn reconcile(
-    secrets: &Api<Secret>,
+    secrets: &Secrets,
     configurations: &Api<MutatingWebhookConfiguration>,
     config: &CertConfig,
     slot: &CertSlot,
     metrics: &CertMetrics,
 ) -> Result<(), String> {
     let mut secret = secrets
-        .get_opt(&config.secret)
-        .await
-        .map_err(|e| format!("read secret: {e}"))?
+        .read(&config.secret)
+        .await?
         .ok_or_else(|| format!("secret {} does not exist", config.secret))?;
     let mut stored = from_secret(&secret);
     let now = SystemTime::now();
@@ -124,10 +124,12 @@ async fn reconcile(
         stored = certs::issue(&stored, decision, &config.dns_name(), now)?;
         secret.data = Some(to_data(&stored));
         // The resourceVersion read above makes a concurrent writer win: we then start over.
-        secrets
-            .replace(&config.secret, &PostParams::default(), &secret)
-            .await
-            .map_err(|e| format!("write secret: {e}"))?;
+        if !secrets.replace(&config.secret, &secret).await? {
+            return Err(format!(
+                "another client changed the secret {}",
+                config.secret
+            ));
+        }
         tracing::info!(?decision, "webhook certificate issued");
     }
     // The CA goes out first: loading the certificate makes the controller ready, and the API
