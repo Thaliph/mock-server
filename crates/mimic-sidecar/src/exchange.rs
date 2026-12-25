@@ -117,9 +117,10 @@ pub(crate) struct RequestCount {
     ended: AtomicBool,
     /// The length of the body, when the head tells it.
     length: Option<u64>,
-    /// The request went to a pod, and to one on HTTP/1.1.
+    /// The request went to a pod.
     tried: AtomicBool,
-    tried_http1: AtomicBool,
+    /// An HTTP/1.1 pod got bytes of the request.
+    written_http1: AtomicBool,
 }
 
 impl RequestCount {
@@ -137,7 +138,7 @@ impl RequestCount {
         self.tried.load(Ordering::Relaxed)
             && (!answered
                 || self.failed.load(Ordering::Relaxed)
-                || self.tried_http1.load(Ordering::Relaxed) && !self.whole())
+                || self.written_http1.load(Ordering::Relaxed) && !self.whole())
     }
 }
 
@@ -517,12 +518,14 @@ impl Tracker {
         self.attempts = Some(attempts);
     }
 
-    /// The request goes to a pod now, on HTTP/1.1 or HTTP/2.
-    pub(crate) fn tried(&self, http1: bool) {
+    /// The request goes to a pod now.
+    pub(crate) fn tried(&self) {
         self.request.tried.store(true, Ordering::Relaxed);
-        if http1 {
-            self.request.tried_http1.store(true, Ordering::Relaxed);
-        }
+    }
+
+    /// An HTTP/1.1 pod got bytes of the request: it loses its connection if the body has no end.
+    pub(crate) fn written_http1(&self) {
+        self.request.written_http1.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn request_count(&self) -> Arc<RequestCount> {

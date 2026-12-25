@@ -13,7 +13,7 @@ All notable changes to mimic are documented in this file. The format follows
   only HTTP/1.1 needs no change: the gateway sends it HTTP/1.1. A Service port with
   `appProtocol: kubernetes.io/h2c` gets HTTP/2 from the gateway, for each client.
 - **Gateway (#816).** The gateway closes an HTTP/2 client connection that resets or breaks more than 100 requests,
-  plus 10 each second. Before, one connection could make the gateway open backend connections without a limit.
+  plus 10 each second. An upload that an HTTP/1.1 backend answers before its end counts too. Before, one connection could make the gateway open backend connections without a limit.
 - **Authority of the mesh.** The first part of the encryption between pods. The controller creates an authority and keeps
   it in the new Secret `<release>-mesh-ca`. **The traffic between pods stays plain:** no pod gets a certificate yet. The
   new chart value `mesh.tls.mode` accepts only `off`. New metrics: `mimic_mesh_ca_ready` and

@@ -671,6 +671,11 @@ impl H2Pool {
         }
     }
 
+    /// The pod did not answer in HTTP/2 a short time ago.
+    fn known_not_http2(&self) -> bool {
+        lock(&self.not_http2).is_some_and(|at| at.elapsed() < NOT_HTTP2_FOR)
+    }
+
     /// A lease on a connection whose driver is gone (test hook).
     async fn closed_lease(&self) -> io::Result<Lease> {
         let stream = dial_wire(
@@ -728,7 +733,7 @@ impl H2Pool {
         if let Some(lease) = self.free().filter(|_| !fresh) {
             return Ok(lease);
         }
-        if lock(&self.not_http2).is_some_and(|at| at.elapsed() < NOT_HTTP2_FOR) {
+        if self.known_not_http2() {
             return Err(io::Error::other(NotHttp2));
         }
         if lock(&self.conns).len() < MAX_H2_CONNECTIONS {
@@ -987,7 +992,9 @@ impl Pool {
             Pool::Http2(pool) => {
                 // Read `pending` (`Acquire`) before locking `conns` so a finished checkout that
                 // pushed its connection before dropping `H2Pending` (`AcqRel`) is never missed.
-                pool.pending.load(Ordering::Acquire) == 0 && lock(&pool.conns).is_empty()
+                pool.pending.load(Ordering::Acquire) == 0
+                    && lock(&pool.conns).is_empty()
+                    && !pool.known_not_http2()
             }
         }
     }

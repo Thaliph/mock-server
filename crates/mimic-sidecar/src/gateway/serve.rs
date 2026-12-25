@@ -728,7 +728,7 @@ async fn drive<F: Future>(
             _ = phase.changed() => {}
             () = idle_changed => {}
             () = resets_spent => {
-                tracing::info!("the client reset too many requests: its connection is closed");
+                tracing::info!("the client reset or did not end too many requests: its connection is closed");
                 return false;
             }
             () = expired => {

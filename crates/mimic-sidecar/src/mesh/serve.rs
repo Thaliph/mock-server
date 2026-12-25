@@ -607,6 +607,14 @@ impl Bounds<'_> {
 }
 
 impl Tried {
+    /// The pod got bytes of the request on a connection.
+    fn written(&self) -> bool {
+        match self {
+            Tried::Answer { .. } => true,
+            Tried::Failed { written, .. } | Tried::Timeout { written, .. } => *written,
+        }
+    }
+
     /// The connect failed, or the request could not be written: nothing is on the wire.
     fn unwritten(pick: Option<InFlight>) -> Tried {
         Tried::Failed {
@@ -821,9 +829,9 @@ pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<Me
         let upstream = pick.as_ref().map_or(dst, |p| p.endpoint().addr);
         if let Some(t) = exec.tracker.as_mut() {
             t.route(backend, upstream, tries);
-            t.tried(upstream_protocol == Protocol::Http1);
+            t.tried();
         }
-        match try_once(
+        let tried = try_once(
             router,
             (exec.origin, upstream_protocol, reframed),
             pick,
@@ -832,8 +840,14 @@ pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<Me
             &warned,
             bounds,
         )
-        .await
+        .await;
+        if upstream_protocol == Protocol::Http1
+            && tried.written()
+            && let Some(t) = &exec.tracker
         {
+            t.written_http1();
+        }
+        match tried {
             Tried::Answer {
                 mut response,
                 mut conn,
