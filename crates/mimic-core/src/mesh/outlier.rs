@@ -32,7 +32,7 @@ pub enum Outcome {
     RefusedStream,
     /// A route timeout: the author's bound.
     Timeout,
-    /// The app left before the response head.
+    /// The client left, or sent what the pod cannot answer, before the response head.
     AppLeft,
     /// A mirror copy's deadline.
     CopyDeadline,

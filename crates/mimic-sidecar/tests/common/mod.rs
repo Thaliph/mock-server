@@ -8,6 +8,7 @@ use std::time::Duration;
 
 pub mod admission;
 pub mod faults;
+pub mod gateway_certs;
 pub mod gateway_rig;
 pub mod h2_frames;
 pub mod mesh_pods;

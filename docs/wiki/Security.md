@@ -275,7 +275,7 @@ The gateway terminates TLS with `rustls` and `ring`:
 
 - TLS 1.2 and TLS 1.3 only;
 - AEAD cipher suites with ECDHE only (no CBC, no RSA key exchange);
-- ALPN `http/1.1` only;
+- ALPN `h2` and `http/1.1`;
 - no early data (0-RTT) and no client certificate;
 - bounded server session cache (no stateless ticket).
 

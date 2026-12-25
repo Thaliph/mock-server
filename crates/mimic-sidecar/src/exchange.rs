@@ -113,6 +113,33 @@ impl Refusals {
 pub(crate) struct RequestCount {
     bytes: AtomicU64,
     failed: AtomicBool,
+    /// The body ended.
+    ended: AtomicBool,
+    /// The length of the body, when the head tells it.
+    length: Option<u64>,
+    /// The request went to a pod.
+    tried: AtomicBool,
+    /// An HTTP/1.1 pod got bytes of the request.
+    written_http1: AtomicBool,
+}
+
+impl RequestCount {
+    /// The whole body was read. `hyper` does not read the end of one whose length is complete.
+    fn whole(&self) -> bool {
+        self.ended.load(Ordering::Relaxed)
+            || self
+                .length
+                .is_some_and(|length| self.bytes.load(Ordering::Relaxed) >= length)
+    }
+
+    /// Gateway: the client ended the request in a way that costs a pod its connection (spec §7.10
+    /// "Routing reserve"). `answered`: the request ended, and not by a reset of the client.
+    pub(crate) fn wasted(&self, answered: bool) -> bool {
+        self.tried.load(Ordering::Relaxed)
+            && (!answered
+                || self.failed.load(Ordering::Relaxed)
+                || self.written_http1.load(Ordering::Relaxed) && !self.whole())
+    }
 }
 
 /// The request body, counted.
@@ -246,9 +273,17 @@ impl Body for ReqBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
         let this = &mut *self;
-        let polled = Pin::new(&mut this.inner).poll_frame(cx);
-        match &polled {
+        let mut polled = Pin::new(&mut this.inner).poll_frame(cx);
+        match &mut polled {
             Poll::Ready(Some(Ok(frame))) => {
+                if this.idle.is_some()
+                    && let Some(trailers) = frame.trailers_mut()
+                {
+                    crate::mesh::framing::trailers(
+                        trailers,
+                        mimic_core::gateway::edge::strip_request,
+                    );
+                }
                 if let Some(data) = frame.data_ref() {
                     if !data.is_empty()
                         && let Some(idle) = &this.idle
@@ -263,13 +298,15 @@ impl Body for ReqBody {
                     }
                 }
                 // The server may not poll again once it knows the body is complete.
-                if this.inner.is_end_stream()
-                    && let Some(tee) = this.tee.as_mut()
-                {
-                    tee.end(this.count.bytes.load(Ordering::Relaxed));
+                if this.inner.is_end_stream() {
+                    this.count.ended.store(true, Ordering::Relaxed);
+                    if let Some(tee) = this.tee.as_mut() {
+                        tee.end(this.count.bytes.load(Ordering::Relaxed));
+                    }
                 }
             }
             Poll::Ready(None) => {
+                this.count.ended.store(true, Ordering::Relaxed);
                 if let Some(tee) = this.tee.as_mut() {
                     tee.end(this.count.bytes.load(Ordering::Relaxed));
                 }
@@ -401,7 +438,10 @@ impl Tracker {
             let authority = named.clone().unwrap_or_else(|| ctx.dst.to_string());
             (named, authority)
         };
-        let request = Arc::new(RequestCount::default());
+        let request = Arc::new(RequestCount {
+            length: req.body().size_hint().exact(),
+            ..RequestCount::default()
+        });
         // An extended `CONNECT` is a tunnel, not an exchange.
         let capture = tap
             .filter(|tap| tap.active() && req.method() != hyper::Method::CONNECT)
@@ -476,6 +516,20 @@ impl Tracker {
         self.backend = Some(backend.clone());
         self.upstream = Some(upstream);
         self.attempts = Some(attempts);
+    }
+
+    /// The request goes to a pod now.
+    pub(crate) fn tried(&self) {
+        self.request.tried.store(true, Ordering::Relaxed);
+    }
+
+    /// An HTTP/1.1 pod got bytes of the request: it loses its connection if the body has no end.
+    pub(crate) fn written_http1(&self) {
+        self.request.written_http1.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn request_count(&self) -> Arc<RequestCount> {
+        self.request.clone()
     }
 
     /// The request was answered before any try, for `backend` (spec §7.9 "Circuit breaker"): the

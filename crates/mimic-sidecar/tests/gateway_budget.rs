@@ -77,22 +77,7 @@ impl Held {
                 head
             }
             Held::Preface => h2_frames::client_start(),
-            Held::Stream => {
-                let mut out = h2_frames::client_start();
-                out.extend(h2_frames::frame(
-                    HEADERS,
-                    END_HEADERS,
-                    1,
-                    h2_frames::GET_ROOT,
-                ));
-                let mut left = 65_535usize;
-                while left > 0 {
-                    let n = left.min(16_384);
-                    out.extend(h2_frames::frame(DATA, 0, 1, &vec![b'x'; n]));
-                    left -= n;
-                }
-                out
-            }
+            Held::Stream => h2_frames::unread_stream(),
             Held::Pipelined | Held::H2Stalled => unreachable!("stalled shapes pump iteratively"),
         }
     }
@@ -214,15 +199,8 @@ impl PumpState {
             Held::H2Stalled => {
                 // Fewer than H2_STREAMS (8) frames per batch so even multi-round scheduling lag on
                 // 2-CPU runners stays below H2_STREAMS + H2_PENDING_ACCEPT_RESETS (8 + 20).
-                for _ in 0..6 {
-                    self.pending.extend(h2_frames::frame(
-                        HEADERS,
-                        END_HEADERS | END_STREAM,
-                        self.next_stream,
-                        h2_frames::GET_ROOT,
-                    ));
-                    self.next_stream += 2;
-                }
+                self.pending
+                    .extend(h2_frames::requests(6, &mut self.next_stream));
             }
             _ => unreachable!(),
         }

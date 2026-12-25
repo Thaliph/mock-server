@@ -14,8 +14,9 @@ use crate::mesh::input::{Snapshot, TargetKind};
 use crate::mesh::policy::{Winners, effective};
 use crate::mesh::route::RuleView;
 use crate::mesh::view::{
-    FORMAT, Fit, Limits, Lookup, MAX_RULES, MAX_SKIPPED_NAMES, ServiceView, check_rule,
-    check_service, etag, generation_key, populate_mirror_labels, service_view, short, valid_key,
+    AppProtocol, FORMAT, Fit, Limits, Lookup, MAX_RULES, MAX_SKIPPED_NAMES, ServiceView,
+    check_rule, check_service, etag, generation_key, populate_mirror_labels, service_view, short,
+    valid_key,
 };
 
 /// Field order is alphabetical in every struct below: the JSON is canonical (sorted keys).
@@ -288,6 +289,14 @@ pub fn build(snapshot: &Snapshot, attached: &Attached, gateway: &str) -> Option<
                     format!("mimicconfig/{}/{}@{}", c.namespace, c.name, c.uid),
                     c.generation,
                 );
+            }
+            for (port, view) in &mut sv.ports {
+                view.app_protocol = service
+                    .ports
+                    .iter()
+                    .find(|p| p.port == *port)
+                    .and_then(|p| p.app_protocol.as_deref())
+                    .and_then(AppProtocol::of);
             }
             sv.ips.retain(|ip| !is_special(*ip));
             for eps in sv.endpoints.values_mut() {

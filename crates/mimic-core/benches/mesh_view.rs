@@ -24,6 +24,7 @@ fn cluster(services: usize, endpoints_each: usize) -> Snapshot {
                 port: 80,
                 name: Some("http".into()),
                 target_port: TargetPort::Name("http".into()),
+                app_protocol: None,
             }],
         });
         s.slices.push(EndpointSlice {

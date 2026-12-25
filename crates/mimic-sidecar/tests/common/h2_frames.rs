@@ -98,6 +98,29 @@ pub fn open_stream(stream: u32) -> Vec<u8> {
     frame(HEADERS, END_HEADERS, stream, GET_ROOT)
 }
 
+/// The client start, then stream 1 open with 64 KiB of data: the client's whole initial window.
+pub fn unread_stream() -> Vec<u8> {
+    let mut out = client_start();
+    out.extend(open_stream(1));
+    let mut left = 65_535usize;
+    while left > 0 {
+        let n = left.min(16_384);
+        out.extend(frame(DATA, 0, 1, &vec![b'x'; n]));
+        left -= n;
+    }
+    out
+}
+
+/// `n` whole `GET /`, on the streams from `next` on.
+pub fn requests(n: usize, next: &mut u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    for _ in 0..n {
+        out.extend(frame(HEADERS, END_HEADERS | END_STREAM, *next, GET_ROOT));
+        *next += 2;
+    }
+    out
+}
+
 pub fn rst_stream(stream: u32, code: u32) -> Vec<u8> {
     frame(RST_STREAM, 0, stream, &code.to_be_bytes())
 }

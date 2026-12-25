@@ -19,7 +19,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 use super::replay::Attempt;
 use crate::tls::intercept::Origin;
@@ -54,6 +54,9 @@ pub(crate) struct PoolTuning {
     pub h2_max_header_list_size: Option<u32>,
     pub h1_max_buf_size: Option<usize>,
     pub sock_buf: Option<usize>,
+    /// A new HTTP/2 connection takes a request only after the `SETTINGS` of the pod: a client of
+    /// the gateway can select HTTP/2 towards a pod that knows HTTP/1.1 only (spec §7.10, #816).
+    pub h2_settings_first: bool,
 }
 
 impl PoolTuning {
@@ -66,6 +69,7 @@ impl PoolTuning {
             h2_max_header_list_size: None,
             h1_max_buf_size: None,
             sock_buf: None,
+            h2_settings_first: false,
         }
     }
 
@@ -78,8 +82,30 @@ impl PoolTuning {
             h2_max_header_list_size: Some(GATEWAY_BUF as u32),
             h1_max_buf_size: Some(GATEWAY_BUF),
             sock_buf: Some(GATEWAY_BUF),
+            h2_settings_first: true,
         }
     }
+}
+
+/// How long a pod that did not answer in HTTP/2 is not dialled again: the requests of one client
+/// must not open a connection each (spec §7.10).
+const NOT_HTTP2_FOR: Duration = Duration::from_secs(1);
+
+/// The first bytes of a pod are not the `SETTINGS` of HTTP/2.
+#[derive(Debug)]
+struct NotHttp2;
+
+impl std::fmt::Display for NotHttp2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the pod does not speak HTTP/2")
+    }
+}
+
+impl std::error::Error for NotHttp2 {}
+
+/// The connection was opened, and the pod does not speak HTTP/2.
+pub(crate) fn is_not_http2(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|e| e.is::<NotHttp2>())
 }
 
 fn h2_builder(tuning: &PoolTuning) -> http2::Builder<TokioExecutor> {
@@ -110,7 +136,8 @@ fn h1_builder(tuning: &PoolTuning) -> http1::Builder {
     builder
 }
 
-/// The protocol the app spoke: the pool never upgrades one to the other.
+/// The protocol of a client or of a connection to a pod: the pool never upgrades one to the
+/// other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Protocol {
     Http1,
@@ -271,7 +298,11 @@ impl Lease {
                     unreachable!("a lease sends once");
                 };
                 let res = live.try_send_request(req).await;
-                if res.is_ok() {
+                // `hyper` writes the next request of a connection that answered in HTTP/1.0 in that
+                // version, which has no `chunked`: its body would be lost.
+                if let Ok(response) = &res
+                    && response.version() != hyper::Version::HTTP_10
+                {
                     *sender = Some(live);
                 }
                 res
@@ -592,6 +623,8 @@ pub(crate) struct H2Pool {
     tuning: PoolTuning,
     started: Instant,
     conns: Mutex<Vec<Conn>>,
+    /// When the pod last did not answer in HTTP/2.
+    not_http2: Mutex<Option<Instant>>,
     /// One connection is opened at a time, so that streams opened together share it.
     connecting: tokio::sync::Mutex<()>,
     /// Checkouts waiting for or performing a connect; keeps `sweep()` from dropping the pool.
@@ -631,10 +664,16 @@ impl H2Pool {
             tuning,
             started: Instant::now(),
             conns: Mutex::new(Vec::new()),
+            not_http2: Mutex::new(None),
             connecting: tokio::sync::Mutex::new(()),
             pending: AtomicUsize::new(0),
             draining: AtomicBool::new(false),
         }
+    }
+
+    /// The pod did not answer in HTTP/2 a short time ago.
+    fn known_not_http2(&self) -> bool {
+        lock(&self.not_http2).is_some_and(|at| at.elapsed() < NOT_HTTP2_FOR)
     }
 
     /// A lease on a connection whose driver is gone (test hook).
@@ -694,6 +733,9 @@ impl H2Pool {
         if let Some(lease) = self.free().filter(|_| !fresh) {
             return Ok(lease);
         }
+        if self.known_not_http2() {
+            return Err(io::Error::other(NotHttp2));
+        }
         if lock(&self.conns).len() < MAX_H2_CONNECTIONS {
             let stream = dial_wire(
                 self.dial,
@@ -704,7 +746,10 @@ impl H2Pool {
             .await?;
             let max_streams = Arc::new(AtomicU32::new(u32::MAX));
             let goaway = Arc::new(AtomicU32::new(u32::MAX));
-            let snoop = Snoop::new(stream, max_streams.clone()).with_goaway(goaway.clone());
+            let (first, settings) = oneshot::channel();
+            let snoop = Snoop::new(stream, max_streams.clone())
+                .with_goaway(goaway.clone())
+                .with_first(first);
             let (sender, connection) = h2_builder(&self.tuning)
                 .handshake(TokioIo::new(snoop))
                 .await
@@ -712,6 +757,16 @@ impl H2Pool {
             tokio::spawn(async move {
                 let _ = connection.await;
             });
+            // Dropped without a value: the connection ended, or began with something else.
+            if self.tuning.h2_settings_first
+                && !matches!(
+                    tokio::time::timeout(self.connect_timeout, settings).await,
+                    Ok(Ok(()))
+                )
+            {
+                *lock(&self.not_http2) = Some(Instant::now());
+                return Err(io::Error::other(NotHttp2));
+            }
             let conn = Conn {
                 sender,
                 active: Arc::new(AtomicUsize::new(0)),
@@ -787,6 +842,8 @@ struct Snoop {
     goaway_frame: bool,
     /// Where the last-stream-id of a GOAWAY goes.
     goaway: Arc<AtomicU32>,
+    /// Told when the first frame is a SETTINGS frame, dropped when it is not.
+    first: Option<oneshot::Sender<()>>,
     payload: Vec<u8>,
 }
 
@@ -794,6 +851,12 @@ impl Snoop {
     /// Also reads the last-stream-id of the GOAWAY frames into `goaway`.
     fn with_goaway(mut self, goaway: Arc<AtomicU32>) -> Snoop {
         self.goaway = goaway;
+        self
+    }
+
+    /// Also tells `first` that the server began with its SETTINGS frame.
+    fn with_first(mut self, first: oneshot::Sender<()>) -> Snoop {
+        self.first = Some(first);
         self
     }
 
@@ -807,6 +870,7 @@ impl Snoop {
             settings: false,
             goaway_frame: false,
             goaway: Arc::new(AtomicU32::new(u32::MAX)),
+            first: None,
             payload: Vec::new(),
         }
     }
@@ -824,6 +888,12 @@ impl Snoop {
                 self.remaining = usize::from(self.head[0]) << 16
                     | usize::from(self.head[1]) << 8
                     | usize::from(self.head[2]);
+                if let Some(first) = self.first.take()
+                    && self.head[3] == 0x4
+                    && self.head[4] & 0x1 == 0
+                {
+                    let _ = first.send(());
+                }
                 self.settings = self.head[3] == 0x4
                     && self.head[4] & 0x1 == 0
                     && self.remaining <= MAX_SETTINGS_PAYLOAD;
@@ -922,7 +992,9 @@ impl Pool {
             Pool::Http2(pool) => {
                 // Read `pending` (`Acquire`) before locking `conns` so a finished checkout that
                 // pushed its connection before dropping `H2Pending` (`AcqRel`) is never missed.
-                pool.pending.load(Ordering::Acquire) == 0 && lock(&pool.conns).is_empty()
+                pool.pending.load(Ordering::Acquire) == 0
+                    && lock(&pool.conns).is_empty()
+                    && !pool.known_not_http2()
             }
         }
     }

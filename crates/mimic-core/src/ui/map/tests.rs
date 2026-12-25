@@ -34,6 +34,7 @@ pub(super) fn service(ns: &str, name: &str, ip: &str) -> Service {
             port: 80,
             name: None,
             target_port: TargetPort::Number(8080),
+            app_protocol: None,
         }],
     }
 }

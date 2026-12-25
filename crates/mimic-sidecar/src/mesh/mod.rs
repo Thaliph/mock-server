@@ -6,6 +6,7 @@
 mod admit;
 mod dial;
 pub(crate) mod follow;
+pub(crate) mod framing;
 mod gate;
 mod metrics;
 mod pool;

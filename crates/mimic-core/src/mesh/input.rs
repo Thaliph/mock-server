@@ -21,6 +21,8 @@ pub struct ServicePort {
     /// `None` for the unnamed port of a single-port Service.
     pub name: Option<String>,
     pub target_port: TargetPort,
+    /// `appProtocol` as written. Only the gateway views use it (§7.10, #816).
+    pub app_protocol: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
