@@ -24,7 +24,7 @@ use common::gateway_rig::{
     BIN, client_ports, closed, connect, free_port, local, non_special_local_ip, server_connections,
     server_holds, server_is_stalled, server_queues_by_peer, server_socket_queues, server_stalled,
 };
-use common::h2_frames::{self, DATA, END_HEADERS, END_STREAM, HEADERS};
+use common::h2_frames::{self, DATA, END_HEADERS, END_STREAM, HEADERS, hpack_line, hpack_lines};
 use http_body_util::{BodyExt, Full};
 use hyper::service::service_fn;
 use hyper::{Request, Response};
@@ -459,81 +459,90 @@ fn gw_19_the_cap_of_held_connections_fits_the_memory_budget() {
     }
 }
 
-/// Literal HPACK header block of ~14.5 KiB (`4 * 14.5 KiB = 58 KiB <= 64 KiB`, `< 16 KiB` HPACK list size).
-fn h2_head_15k(content_length: Option<&str>) -> Vec<u8> {
+/// `POST /route` with literal field lines, then `content-length` if it is given.
+fn h2_post(content_length: Option<&str>) -> Vec<u8> {
     let mut block = Vec::with_capacity(16 * 1024);
-    for (n, v) in [
+    for (name, value) in [
         (":method", "POST"),
         (":scheme", "http"),
         (":authority", "app.example"),
         (":path", "/route"),
     ] {
-        block.push(0x00);
-        block.push(n.len() as u8);
-        block.extend_from_slice(n.as_bytes());
-        block.push(v.len() as u8);
-        block.extend_from_slice(v.as_bytes());
+        hpack_line(&mut block, name, value.as_bytes());
     }
     if let Some(len) = content_length {
-        block.push(0x00);
-        block.push("content-length".len() as u8);
-        block.extend_from_slice(b"content-length");
-        block.push(len.len() as u8);
-        block.extend_from_slice(len.as_bytes());
-    }
-    let val = [b'h'; 900];
-    for i in 0..15 {
-        let name = format!("x-pad-{i:02}");
-        block.push(0x00);
-        block.push(name.len() as u8);
-        block.extend_from_slice(name.as_bytes());
-        // Value length 900 encoded as HPACK integer (prefix 7): 0x7f, then 900 - 127 = 773 -> 0x85, 0x06.
-        block.push(0x7f);
-        block.push(0x85);
-        block.push(0x06);
-        block.extend_from_slice(&val);
+        hpack_line(&mut block, "content-length", len.as_bytes());
     }
     block
 }
 
-/// Literal HPACK header block of 254 field lines with short names and empty values: few bytes, and
-/// the largest map of fields that four streams of one connection can hold together (GW-152).
-fn h2_head_many_fields(content_length: Option<&str>) -> Vec<u8> {
-    let mut block = Vec::with_capacity(4 * 1024);
-    let mut line = |n: &str, v: &str| {
-        block.push(0x00);
-        block.push(n.len() as u8);
-        block.extend_from_slice(n.as_bytes());
-        block.push(v.len() as u8);
-        block.extend_from_slice(v.as_bytes());
-    };
-    line(":method", "POST");
-    line(":scheme", "http");
-    line(":authority", "app.example");
-    line(":path", "/route");
-    line("content-length", content_length.unwrap_or("0"));
-    for i in 0..253 {
-        line(&format!("x{i}"), "");
+/// Literal HPACK header block of ~14.5 KiB (`4 * 14.5 KiB = 58 KiB <= 64 KiB`, `< 16 KiB` HPACK list size).
+fn h2_head_15k(content_length: Option<&str>) -> Vec<u8> {
+    let mut block = h2_post(content_length);
+    for i in 0..15 {
+        hpack_line(&mut block, &format!("x-pad-{i:02}"), &[b'h'; 900]);
     }
     block
+}
+
+/// The heads of GW-59: four of ~14.5 KiB, the first for a body of 64,000 bytes.
+fn large_heads() -> Vec<Vec<u8>> {
+    vec![
+        h2_head_15k(Some("64000")),
+        h2_head_15k(None),
+        h2_head_15k(None),
+        h2_head_15k(None),
+    ]
+}
+
+/// `heads` heads of `lines` field lines with values of `value` bytes, the first for a body of
+/// 64,000 bytes. Each use below is just under the memory of the heads of one connection (GW-152).
+fn many_fields_heads(heads: usize, lines: usize, value: usize) -> Vec<Vec<u8>> {
+    (0..heads)
+        .map(|i| {
+            let mut block = h2_post((i == 0).then_some("64000"));
+            block.extend(hpack_lines(lines - 1, value));
+            block
+        })
+        .collect()
+}
+
+/// Eight heads with an almost full map, with a map that is half full, and two with the most field lines.
+fn many_fields() -> Vec<Vec<Vec<u8>>> {
+    vec![
+        many_fields_heads(8, 88, 7),
+        many_fields_heads(8, 49, 65),
+        many_fields_heads(2, 256, 34),
+    ]
 }
 
 #[test]
 fn gw_59_routing_reserve_stays_within_256mi_cgroup() {
-    routing_reserve(&h2_head_15k(Some("64000")), &h2_head_15k(None));
+    routing_reserve(&large_heads(), None);
 }
 
 #[test]
 fn gw_152_the_routing_reserve_holds_with_the_most_field_lines() {
-    routing_reserve(
-        &h2_head_many_fields(Some("64000")),
-        &h2_head_many_fields(None),
-    );
+    for heads in many_fields() {
+        routing_reserve(&heads, None);
+    }
 }
 
-/// GW-59 with these heads: `sized_head` starts the request with a body of 64,000 bytes, `head` the
-/// three others of each connection.
-fn routing_reserve(sized_head: &[u8], head: &[u8]) {
+/// The 8 requests of each connection end with the largest trailers that the gateway takes.
+#[test]
+fn gw_155_the_routing_reserve_holds_with_the_largest_trailers() {
+    let trailers = hpack_lines(8, 90);
+    let mut large = large_heads();
+    large.extend((0..4).map(|_| h2_post(None)));
+    for heads in [vec![large], many_fields()].concat() {
+        routing_reserve(&heads, Some(&trailers));
+    }
+}
+
+/// GW-59 with these heads on each connection. The first one starts the request with a body of
+/// 64,000 bytes. With `trailers`, each request ends with them.
+fn routing_reserve(heads: &[Vec<u8>], trailers: Option<&[u8]>) {
+    const LAST: u8 = END_HEADERS | END_STREAM;
     let _logs = capture_logs();
     let Some(host_ip) = non_special_local_ip() else {
         eprintln!("gw_59 skipped: no non-special local IP on host");
@@ -713,22 +722,27 @@ fn routing_reserve(sized_head: &[u8], head: &[u8]) {
     let (conn_rss, _) = rss(gateway.pid());
     let conn_cg = scoped.then(|| cgroup_mem(gateway.pid()));
 
-    // Send 4 concurrent streams (~14.5 KiB head each = 58 KiB/conn <= 64 KiB) + 64,000-byte body
-    // strictly within the 65,535-byte H2 initial stream/conn window (`H2_WINDOW`).
+    // The body is strictly within the 65,535-byte H2 initial stream/conn window (`H2_WINDOW`).
     let body = vec![b'b'; 16_000];
-    let mut template = Vec::with_capacity(head.len() * 4 + 65_000 + 128);
-    template.extend(h2_frames::frame(HEADERS, END_HEADERS, 1, sized_head));
-    for _ in 0..4 {
-        template.extend(h2_frames::frame(DATA, 0, 1, &body));
-    }
-    template.extend(h2_frames::frame(DATA, END_STREAM, 1, &[]));
-    for id in [3u32, 5, 7] {
-        template.extend(h2_frames::frame(
-            HEADERS,
-            END_HEADERS | END_STREAM,
-            id,
-            head,
-        ));
+    let mut template = Vec::with_capacity(256 * 1024);
+    for (i, head) in heads.iter().enumerate() {
+        let id = 2 * i as u32 + 1;
+        let end = if trailers.is_none() && i > 0 {
+            LAST
+        } else {
+            END_HEADERS
+        };
+        template.extend(h2_frames::frame(HEADERS, end, id, head));
+        if i == 0 {
+            for _ in 0..4 {
+                template.extend(h2_frames::frame(DATA, 0, id, &body));
+            }
+        }
+        if let Some(trailers) = trailers {
+            template.extend(h2_frames::frame(HEADERS, LAST, id, trailers));
+        } else if i == 0 {
+            template.extend(h2_frames::frame(DATA, END_STREAM, id, &[]));
+        }
     }
     for c in &mut conns {
         c.set_nonblocking(true).unwrap();

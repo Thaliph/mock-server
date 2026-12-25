@@ -1,8 +1,8 @@
 diff --git a/src/frame/headers.rs b/src/frame/headers.rs
-index c5d9eeb..73c2ee6 100644
+index c5d9eeb..216d7ec 100644
 --- a/src/frame/headers.rs
 +++ b/src/frame/headers.rs
-@@ -16,6 +16,10 @@ type EncodeBuf<'a> = bytes::buf::Limit<&'a mut BytesMut>;
+@@ -16,6 +16,14 @@ type EncodeBuf<'a> = bytes::buf::Limit<&'a mut BytesMut>;
  
  const MAX_HEADER_LIST_ABUSE_MULTIPLIER: usize = 4;
  
@@ -10,10 +10,26 @@ index c5d9eeb..73c2ee6 100644
 +/// but a `HeaderMap` uses several times more, so short lines pass it with a much larger map.
 +const MAX_HEADER_FIELDS: usize = 256;
 +
++/// mimic: the most field lines and the largest size (as a header list) of the trailers of a request.
++const MAX_REQUEST_TRAILERS: usize = 8;
++const MAX_REQUEST_TRAILERS_SIZE: usize = 1024;
++
  /// Header frame
  ///
  /// This could be either a request or a response.
-@@ -946,6 +950,9 @@ impl HeaderBlock {
+@@ -248,6 +256,11 @@ impl Headers {
+         self.header_block.is_over_size
+     }
+ 
++    pub fn are_large_trailers(&self) -> bool {
++        self.header_block.fields.len() > MAX_REQUEST_TRAILERS
++            || self.header_block.field_size > MAX_REQUEST_TRAILERS_SIZE
++    }
++
+     pub fn into_parts(self) -> (Pseudo, HeaderMap) {
+         (self.header_block.pseudo, self.header_block.fields)
+     }
+@@ -946,6 +959,9 @@ impl HeaderBlock {
                          if check_size!().is_break() {
                              return ControlFlow::Break(());
                          }
@@ -40,3 +56,40 @@ index fa467ac..7aa54f5 100644
      }
  
      pub(crate) fn as_str(&self) -> &str {
+diff --git a/src/proto/streams/recv.rs b/src/proto/streams/recv.rs
+index e289dd6..37adfbf 100644
+--- a/src/proto/streams/recv.rs
++++ b/src/proto/streams/recv.rs
+@@ -423,10 +423,19 @@ impl Recv {
+         &mut self,
+         frame: frame::Headers,
+         stream: &mut store::Ptr,
++        peer: peer::Dyn,
+     ) -> Result<(), Error> {
+         // Transition the state
+         stream.state.recv_close()?;
+ 
++        // mimic: trailers over the size limit are cut, so they must not look whole. The trailers
++        // of a request wait in memory until the application reads the body, and no flow control
++        // counts them, so they have their own limit.
++        if frame.is_over_size() || (peer.is_server() && frame.are_large_trailers()) {
++            proto_err!(stream: "recv_trailers: trailers are over size; stream={:?};", stream.id);
++            return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR));
++        }
++
+         if stream.ensure_content_length_zero().is_err() {
+             proto_err!(stream: "recv_trailers: content-length is not zero; stream={:?};",  stream.id);
+             return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR));
+diff --git a/src/proto/streams/streams.rs b/src/proto/streams/streams.rs
+index 5b94e6c..7d80977 100644
+--- a/src/proto/streams/streams.rs
++++ b/src/proto/streams/streams.rs
+@@ -590,7 +590,7 @@ impl Inner {
+                     return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR));
+                 }
+ 
+-                actions.recv.recv_trailers(frame, stream)
++                actions.recv.recv_trailers(frame, stream, counts.peer())
+             };
+ 
+             actions.reset_on_recv_stream_err_deferred(send_buffer, stream, counts, res)

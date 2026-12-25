@@ -65,17 +65,13 @@ class Gw153Vendoring(unittest.TestCase):
 
     def use_crate(self, data):
         self.crate.write_bytes(data)
-        checksum = hashlib.sha256(data).hexdigest()
-        self.write_lock(VERSION, checksum)
-        self.write_advisories(VERSION, checksum)
+        self.write_lock(VERSION, hashlib.sha256(data).hexdigest())
 
-    def write_lock(self, version, checksum):
-        (self.vendor / "h2.lock").write_text(f'version = "{version}"\nchecksum = "{checksum}"\n')
-
-    def write_advisories(self, version, checksum):
-        (self.vendor / "h2-advisories" / "Cargo.lock").write_text(
-            f'version = 4\n\n[[package]]\nname = "h2"\nversion = "{version}"\nchecksum = "{checksum}"\n'
+    def write_lock(self, version, checksum, source=vendor.REGISTRY, copies=1):
+        package = (
+            f'[[package]]\nname = "h2"\nversion = "{version}"\nsource = "{source}"\nchecksum = "{checksum}"\n'
         )
+        (self.root / vendor.LOCK).write_text("version = 4\n" + package * copies)
 
     def run_vendor(self, *args):
         """The exit status and the error output of the script on the fixture repository."""
@@ -137,21 +133,33 @@ class Gw153Vendoring(unittest.TestCase):
                 self.use_crate(crate_bytes(extra=[(name, b"x")]))
                 self.assert_fails(1, "unexpected entry")
 
-    def test_gw_153_the_advisories_lockfile_names_the_same_release(self):
+    def test_gw_153_the_vendored_directory_is_not_a_symlink(self):
         self.run_vendor()
-        checksum = hashlib.sha256(self.crate.read_bytes()).hexdigest()
-        for version, digest in (("9.9.8", checksum), (VERSION, "0" * 64)):
-            with self.subTest(version=version):
-                self.write_advisories(version, digest)
-                self.assert_fails(1, "h2-advisories/Cargo.lock", "--check")
-        (self.vendor / "h2-advisories/Cargo.lock").unlink()
-        self.assert_fails(1, "h2-advisories/Cargo.lock", "--check")
+        (self.vendor / "h2").rename(self.root / "elsewhere")
+        (self.vendor / "h2").symlink_to(self.root / "elsewhere")
+        self.assert_fails(1, "symlink", "--check")
 
-    def test_gw_153_the_lock_must_pin_one_release(self):
-        self.write_lock("^9.9.9", "0" * 64)
-        self.assert_fails(2, "exact release")
+    def test_gw_153_another_release_in_the_lockfile_is_refused(self):
+        self.run_vendor()
+        self.write_lock("9.9.8", hashlib.sha256(self.crate.read_bytes()).hexdigest())
+        self.assert_fails(1, "unexpected entry", "--check")
+        self.write_lock(VERSION, "0" * 64)
+        self.assert_fails(1, "sha256", "--check")
+
+    def test_gw_153_the_lockfile_must_pin_one_release(self):
+        good = "0" * 64
+        self.write_lock("^9.9.9", good)
+        self.assert_fails(2, "not a release")
         self.write_lock(VERSION, "0")
-        self.assert_fails(2, "sha256")
+        self.assert_fails(2, "not a sha256")
+        self.write_lock(VERSION, good, source="git+https://example.com/h2")
+        self.assert_fails(2, "not one h2 package")
+        self.write_lock(VERSION, good, copies=2)
+        self.assert_fails(2, "not one h2 package")
+        (self.root / vendor.LOCK).write_bytes(b"\xff")
+        self.assert_fails(2, "Cargo.lock")
+        (self.root / vendor.LOCK).unlink()
+        self.assert_fails(2, "Cargo.lock")
 
 
 if __name__ == "__main__":

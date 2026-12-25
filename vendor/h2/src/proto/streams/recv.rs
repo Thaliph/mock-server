@@ -423,9 +423,18 @@ impl Recv {
         &mut self,
         frame: frame::Headers,
         stream: &mut store::Ptr,
+        peer: peer::Dyn,
     ) -> Result<(), Error> {
         // Transition the state
         stream.state.recv_close()?;
+
+        // mimic: trailers over the size limit are cut, so they must not look whole. The trailers
+        // of a request wait in memory until the application reads the body, and no flow control
+        // counts them, so they have their own limit.
+        if frame.is_over_size() || (peer.is_server() && frame.are_large_trailers()) {
+            proto_err!(stream: "recv_trailers: trailers are over size; stream={:?};", stream.id);
+            return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR));
+        }
 
         if stream.ensure_content_length_zero().is_err() {
             proto_err!(stream: "recv_trailers: content-length is not zero; stream={:?};",  stream.id);

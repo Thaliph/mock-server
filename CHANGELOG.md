@@ -42,8 +42,9 @@ All notable changes to mimic are documented in this file. The format follows
 ### Fixed
 
 - **Gateway.** The memory of a gateway pod stays in its documented limit when many HTTP/2 clients send large request
-  heads. An HTTP/2 message with more than 256 header fields is now refused. A request to the gateway or a sidecar gets
-  `431`.
+  heads. **New limits for HTTP/2, in the gateway, the sidecars and the controller:** a head or trailers have at most
+  256 field lines, and the trailers of a request at most 8 field lines and 1 KiB. A request head over the limit gets
+  `431`. For the other cases, the stream is reset, so a response of a pod over the limit is an error.
 - **Gateway (#816).** A gRPC request to a backend that knows only HTTP/1.1 no longer sends client bytes to it, and no
   longer ejects its pods. The gateway waits for the `SETTINGS` of the pod.
 - **Gateway and mesh (#816).** A body is no longer lost when the pod answered in HTTP/1.0 with `keep-alive`.

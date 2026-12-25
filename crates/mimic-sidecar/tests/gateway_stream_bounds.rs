@@ -1110,7 +1110,7 @@ async fn gw_77_sixteen_slow_connections_hold_only_their_share_of_the_cap() {
 }
 
 #[tokio::test]
-async fn gw_152_the_heads_in_progress_of_one_connection_have_at_most_1024_field_lines() {
+async fn gw_152_the_heads_in_progress_of_one_connection_have_a_memory_limit() {
     let _logs = capture_logs();
     let held = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(Semaphore::new(0));
@@ -1135,33 +1135,137 @@ async fn gw_152_the_heads_in_progress_of_one_connection_have_at_most_1024_field_
 
     let mut client = h2_client(rig.addr).await;
     let mut answers = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..2 {
         answers.push(open(&mut client, with_fields(256), true).await.0);
     }
-    assert!(reaches(&held, 4, TIMEOUT).await, "4 heads of 256 fields");
-    let (refused, _) = open(&mut client, with_fields(1), true).await;
+    assert!(reaches(&held, 2, TIMEOUT).await, "2 heads of 256 fields");
+    let (refused, _) = open(&mut client, with_fields(128), true).await;
     let refused = tokio::time::timeout(Duration::from_secs(2), refused)
         .await
-        .expect("the field 1025 is held")
+        .expect("the head over the limit is held")
         .expect("an answer");
     assert_eq!(
         refused.status(),
         StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
     );
     assert_eq!(refused.headers()["x-mimic-error"], "invalid-request");
-    assert_eq!(held.load(Ordering::SeqCst), 4);
+    assert_eq!(held.load(Ordering::SeqCst), 2);
 
     // Another connection has its own share, and the share comes back with the answers.
     let mut other = h2_client(rig.addr).await;
     answers.push(open(&mut other, with_fields(256), true).await.0);
-    assert!(reaches(&held, 5, TIMEOUT).await, "another connection");
-    release.add_permits(6);
+    assert!(reaches(&held, 3, TIMEOUT).await, "another connection");
+    release.add_permits(12);
     for answer in answers {
         let res = tokio::time::timeout(TIMEOUT, answer).await.expect("ends");
         assert_eq!(res.expect("an answer").status(), StatusCode::OK);
     }
-    let (again, _) = open(&mut client, with_fields(256), true).await;
-    let res = tokio::time::timeout(TIMEOUT, again).await.expect("ends");
-    assert_eq!(res.expect("an answer").status(), StatusCode::OK);
+    // Eight heads of 96 short field lines fit together.
+    let mut answers = Vec::new();
+    for _ in 0..8 {
+        answers.push(open(&mut client, with_fields(96), true).await.0);
+    }
+    for answer in answers {
+        let res = tokio::time::timeout(TIMEOUT, answer).await.expect("ends");
+        assert_eq!(res.expect("an answer").status(), StatusCode::OK);
+    }
     rig.shutdown().await;
+}
+
+fn trailers(lines: usize, value: usize) -> hyper::HeaderMap {
+    (0..lines)
+        .map(|i| {
+            let name = hyper::header::HeaderName::try_from(format!("x{i}")).unwrap();
+            (name, "a".repeat(value).try_into().unwrap())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn gw_155_request_trailers_over_the_limit_reset_the_stream() {
+    let _logs = capture_logs();
+    let pod_addr = backend(|req: Request<hyper::body::Incoming>| async move {
+        let sent = req.into_body().collect().await.ok();
+        let lines = sent.and_then(|b| b.trailers().map(|t| t.len()));
+        Response::new(Full::new(Bytes::from(format!("{lines:?}"))))
+    })
+    .await;
+    let rig = share_rig(pod_addr, Duration::from_secs(30), 64).await;
+    let mut client = h2_client(rig.addr).await;
+    for (lines, value, fits) in [(8, 90, true), (9, 0, false), (1, 1024, false)] {
+        let req = Request::post("http://app.example/t").body(()).unwrap();
+        let (answer, mut body) = open(&mut client, req, false).await;
+        body.send_trailers(trailers(lines, value)).unwrap();
+        let answer = tokio::time::timeout(TIMEOUT, answer).await.expect("ends");
+        if fits {
+            let mut answer = answer.expect("an answer").into_body();
+            let seen = answer.data().await.expect("a body").expect("a body");
+            assert_eq!(seen, format!("Some({lines})"));
+        } else {
+            let error = answer.expect_err("the trailers pass the limit");
+            assert_eq!(error.reason(), Some(h2::Reason::PROTOCOL_ERROR));
+        }
+    }
+    // The connection stays open.
+    assert_eq!(h2_get(&mut client, "/t").await, StatusCode::OK);
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn gw_155_response_trailers_over_the_limit_are_never_cut() {
+    let _logs = capture_logs();
+    let pod_addr = trailers_backend().await;
+    let rig = share_rig(pod_addr, Duration::from_secs(30), 64).await;
+    let mut client = h2_client(rig.addr).await;
+    for (lines, fits) in [(256, true), (257, false)] {
+        let req = Request::get(format!("http://app.example/{lines}"))
+            .body(())
+            .unwrap();
+        let (answer, _) = open(&mut client, req, true).await;
+        let answer = tokio::time::timeout(TIMEOUT, answer).await.expect("ends");
+        let seen = async {
+            let mut body = answer?.into_body();
+            while let Some(part) = body.data().await {
+                let _ = body.flow_control().release_capacity(part?.len());
+            }
+            body.trailers().await
+        };
+        let seen = tokio::time::timeout(TIMEOUT, seen).await.expect("ends");
+        if fits {
+            assert_eq!(
+                seen.expect("a whole response").expect("trailers").len(),
+                lines
+            );
+        } else {
+            assert!(seen.is_err(), "a cut response looks whole");
+        }
+    }
+    rig.shutdown().await;
+}
+
+/// An HTTP/2 pod that answers `GET /<n>` with `n` trailers.
+async fn trailers_backend() -> SocketAddr {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let service = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                    let lines = req.uri().path()[1..].parse().unwrap();
+                    let frames = [
+                        Frame::data(Bytes::from_static(b"ok")),
+                        Frame::trailers(trailers(lines, 0)),
+                    ];
+                    let frames = frames.map(Ok::<_, std::io::Error>);
+                    Ok::<_, std::io::Error>(Response::new(StreamBody::new(futures::stream::iter(
+                        frames,
+                    ))))
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tcp), service)
+                    .await;
+            });
+        }
+    });
+    addr
 }

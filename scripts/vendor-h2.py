@@ -3,25 +3,25 @@
 
 usage: vendor-h2.py [--check] [--crate PATH] [--root PATH]
 
-vendor/h2/ is the sources, the manifest and the licence of the crates.io release that vendor/h2.lock
-names, with vendor/h2.patch applied. The workspace uses it through `[patch.crates-io]`. The crate
-file is downloaded from crates.io (or read from --crate, a fixture for tests), and its bytes must
-have the sha256 of vendor/h2.lock.
+vendor/h2/ is the sources, the manifest and the licence of the crates.io release that
+vendor/h2-advisories/Cargo.lock pins, with vendor/h2.patch applied. The workspace uses it through
+`[patch.crates-io]`. The crate file is downloaded from crates.io (or read from --crate, a fixture
+for tests), and its bytes must have the sha256 of the lockfile. A path crate has no registry
+source, so `cargo deny` and Dependabot read that lockfile too.
 
 --check writes nothing: it builds the same tree in a temporary directory, and fails unless
-vendor/h2/ holds exactly those files with the same bytes, and unless
-vendor/h2-advisories/Cargo.lock names the same release. A path crate has no registry source, so
-`cargo deny` cannot check it: it checks that second lockfile.
+vendor/h2/ holds exactly those files with the same bytes.
 
-To take a new release: change vendor/h2.lock and vendor/h2-advisories, run this script, and review
-the diff. When a release holds the fix, remove the directory and the `[patch.crates-io]` entry.
+To take a new release: change vendor/h2-advisories, run this script, and review the diff. When a
+release holds the fix, remove vendor/ and the `[patch.crates-io]` entry.
 
 Exit 0 when done or when --check matches; 1 on a mismatch, a failed download, a crate that does not
-match its sha256, or a patch that does not apply; 2 on an invalid vendor/h2.lock.
+match its sha256, or a patch that does not apply; 2 when the lockfile does not pin one release.
 """
 
 import argparse
 import hashlib
+import http.client
 import io
 import re
 import shutil
@@ -30,12 +30,13 @@ import sys
 import tarfile
 import tempfile
 import tomllib
-import urllib.error
 import urllib.request
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
 VENDOR = Path("vendor")
+LOCK = VENDOR / "h2-advisories" / "Cargo.lock"
+REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 # The rest of the crate (examples, benches, its own lockfile and .gitignore) is not needed to build it.
 KEEP = ("Cargo.toml", "LICENSE", "src")
 MAX_CRATE = 4 * 1024 * 1024
@@ -44,7 +45,7 @@ USER_AGENT = "mimic-vendor-h2 (https://github.com/Thaliph/mock-server)"
 
 
 class LockError(Exception):
-    """vendor/h2.lock does not pin a release."""
+    """The lockfile does not pin one release."""
 
 
 class VerifyError(Exception):
@@ -52,16 +53,19 @@ class VerifyError(Exception):
 
 
 def pinned(root):
-    """The (version, sha256) of vendor/h2.lock."""
+    """The (version, sha256) of the one `h2` package of the lockfile."""
     try:
-        lock = tomllib.loads((root / VENDOR / "h2.lock").read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as error:
-        raise LockError(f"vendor/h2.lock: {error}") from error
-    version, checksum = lock.get("version"), lock.get("checksum")
+        lock = tomllib.loads((root / LOCK).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise LockError(f"{LOCK}: {error}") from error
+    found = [p for p in lock.get("package", []) if p.get("name") == "h2"]
+    if len(found) != 1 or found[0].get("source") != REGISTRY:
+        raise LockError(f"{LOCK}: not one h2 package of crates.io")
+    version, checksum = found[0].get("version"), found[0].get("checksum")
     if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-        raise LockError("vendor/h2.lock: version is not an exact release")
+        raise LockError(f"{LOCK}: the version of h2 is not a release")
     if not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{64}", checksum):
-        raise LockError("vendor/h2.lock: checksum is not a sha256")
+        raise LockError(f"{LOCK}: the checksum of h2 is not a sha256")
     return version, checksum
 
 
@@ -71,7 +75,7 @@ def download(version):
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
             data = response.read(MAX_CRATE + 1)
-    except (urllib.error.URLError, OSError) as error:
+    except (http.client.HTTPException, OSError) as error:
         raise VerifyError(f"{url}: {error}") from error
     if len(data) > MAX_CRATE:
         raise VerifyError(f"{url}: more than {MAX_CRATE} bytes")
@@ -103,7 +107,7 @@ def build(root, crate, into):
     version, checksum = pinned(root)
     data = crate.read_bytes() if crate else download(version)
     if hashlib.sha256(data).hexdigest() != checksum:
-        raise VerifyError("the crate does not have the sha256 of vendor/h2.lock")
+        raise VerifyError("the crate does not have the sha256 of the lockfile")
     unpack(data, version, into)
     patch = (root / VENDOR / "h2.patch").read_bytes()
     applied = subprocess.run(
@@ -138,18 +142,6 @@ def compare(built, committed):
     )
 
 
-def check_advisories_lock(root):
-    version, checksum = pinned(root)
-    path = root / VENDOR / "h2-advisories" / "Cargo.lock"
-    try:
-        packages = tomllib.loads(path.read_text(encoding="utf-8")).get("package", [])
-    except (OSError, tomllib.TOMLDecodeError) as error:
-        raise VerifyError(f"{path.relative_to(root)}: {error}") from error
-    found = [(p.get("version"), p.get("checksum")) for p in packages if p.get("name") == "h2"]
-    if found != [(version, checksum)]:
-        raise VerifyError("vendor/h2-advisories/Cargo.lock does not name the release of vendor/h2.lock")
-
-
 def main(argv):
     parser = argparse.ArgumentParser(description="Vendor the patched h2 crate.")
     parser.add_argument("--check", action="store_true")
@@ -161,11 +153,12 @@ def main(argv):
         with tempfile.TemporaryDirectory() as temporary:
             built = Path(temporary)
             build(args.root, args.crate, built)
+            if committed.is_symlink():
+                raise VerifyError("vendor/h2 is a symlink")
             if args.check:
                 different = compare(built, committed)
                 if different:
                     raise VerifyError("vendor/h2 differs: " + ", ".join(different[:20]))
-                check_advisories_lock(args.root)
             else:
                 if committed.exists():
                     shutil.rmtree(committed)

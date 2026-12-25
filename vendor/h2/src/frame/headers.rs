@@ -20,6 +20,10 @@ const MAX_HEADER_LIST_ABUSE_MULTIPLIER: usize = 4;
 /// but a `HeaderMap` uses several times more, so short lines pass it with a much larger map.
 const MAX_HEADER_FIELDS: usize = 256;
 
+/// mimic: the most field lines and the largest size (as a header list) of the trailers of a request.
+const MAX_REQUEST_TRAILERS: usize = 8;
+const MAX_REQUEST_TRAILERS_SIZE: usize = 1024;
+
 /// Header frame
 ///
 /// This could be either a request or a response.
@@ -250,6 +254,11 @@ impl Headers {
 
     pub fn is_over_size(&self) -> bool {
         self.header_block.is_over_size
+    }
+
+    pub fn are_large_trailers(&self) -> bool {
+        self.header_block.fields.len() > MAX_REQUEST_TRAILERS
+            || self.header_block.field_size > MAX_REQUEST_TRAILERS_SIZE
     }
 
     pub fn into_parts(self) -> (Pseudo, HeaderMap) {

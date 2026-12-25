@@ -51,9 +51,9 @@ const H2_HEADER_LIST: u32 = 64 * 1024;
 /// The connection and stream windows: the protocol's initial 64 KiB, not hyper's 1 MiB, so that a
 /// stream holds at most that much unread data (the memory budget, §7.10).
 const H2_WINDOW: u32 = 65_535;
-/// Most field lines of the heads in progress on one HTTP/2 connection (`GW-152`). A field line of a
-/// few bytes uses more than 100 bytes in the map of the request.
-const H2_FIELDS: usize = 1024;
+/// Most memory of the heads in progress on one HTTP/2 connection, as [`head_memory`] estimates it
+/// (`GW-152`). [`MAX_HEAD`] is not enough: short field lines use several times their bytes.
+const H2_HEADS_MEMORY: usize = 136 * 1024;
 const H2_SEND_BUF: usize = 16 * 1024;
 const H2_PENDING_ACCEPT_RESETS: usize = 20;
 const H2_LOCAL_ERROR_RESETS: usize = 1024;
@@ -308,28 +308,30 @@ pub(crate) fn deadline(phase: &Phase, header: Duration, idle: Duration) -> Optio
 #[derive(Default)]
 struct HeadShare {
     bytes: AtomicUsize,
-    fields: AtomicUsize,
+    memory: AtomicUsize,
 }
 
 /// Reserves an HTTP/2 request head against the caps of its connection: `MAX_HEAD` bytes (`GW-58`)
-/// and `H2_FIELDS` field lines (`GW-152`).
+/// and `H2_HEADS_MEMORY` (`GW-152`).
 pub(crate) struct HeadGuard {
     share: Arc<HeadShare>,
     bytes: usize,
-    fields: usize,
+    memory: usize,
 }
 
 impl HeadGuard {
-    fn try_acquire(share: &Arc<HeadShare>, bytes: usize, fields: usize) -> Option<HeadGuard> {
+    fn try_acquire(share: &Arc<HeadShare>, req: &Request<Incoming>) -> Option<HeadGuard> {
+        let bytes = req_head_bytes(req);
+        let memory = head_memory(req.headers(), bytes);
         reserve(&share.bytes, bytes, MAX_HEAD)?;
-        if reserve(&share.fields, fields, H2_FIELDS).is_none() {
+        if reserve(&share.memory, memory, H2_HEADS_MEMORY).is_none() {
             share.bytes.fetch_sub(bytes, Ordering::AcqRel);
             return None;
         }
         Some(HeadGuard {
             share: share.clone(),
             bytes,
-            fields,
+            memory,
         })
     }
 }
@@ -346,7 +348,7 @@ fn reserve(used: &AtomicUsize, n: usize, max: usize) -> Option<()> {
 impl Drop for HeadGuard {
     fn drop(&mut self) {
         self.share.bytes.fetch_sub(self.bytes, Ordering::AcqRel);
-        self.share.fields.fetch_sub(self.fields, Ordering::AcqRel);
+        self.share.memory.fetch_sub(self.memory, Ordering::AcqRel);
     }
 }
 
@@ -358,6 +360,14 @@ fn req_head_bytes(req: &Request<Incoming>) -> usize {
         sum = sum.saturating_add(name.as_str().len() + val.len());
     }
     sum
+}
+
+/// About what a head of `bytes` uses on the heap. A `HeaderMap` has 112 bytes for each place, and
+/// doubles its places when it is full. A name and a value have their own allocations.
+fn head_memory(fields: &hyper::HeaderMap, bytes: usize) -> usize {
+    const PLACE: usize = 112;
+    const LINE: usize = 64;
+    fields.capacity() * PLACE + fields.len() * LINE + bytes
 }
 
 /// Holds a connection in `Phase::Busy` until the request and its response body end, and releases
@@ -536,8 +546,7 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
         service_fn(move |req: Request<Incoming>| {
             let (head_guard, fits) = match &heads {
                 Some(share) => {
-                    let guard =
-                        HeadGuard::try_acquire(share, req_head_bytes(&req), req.headers().len());
+                    let guard = HeadGuard::try_acquire(share, &req);
                     let fits = guard.is_some();
                     (guard, fits)
                 }

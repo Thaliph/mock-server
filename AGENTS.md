@@ -41,6 +41,7 @@ mimic shows the HTTP and gRPC APIs of a service and the external calls that it m
 | `crates/mimic-mesh-tls` | The TLS of the mesh connections that the processes share (spec §7.13). No I/O |
 | `crates/mimic-init`, `mimic-trust`, `mimic-load`, `mimic-runtime` | Redirect rules, trust store, load tests, shared process code |
 | `deploy/helm/mimic`, `examples/docker-compose` | The two ways to install it with containers |
+| `vendor/` | The patched `h2` crate. Never edit `vendor/h2` by hand: change `vendor/h2.patch` and run `scripts/vendor-h2.py` |
 | `scripts/` | Checks, e2e suites, release. CI runs the same scripts |
 | `docs/wiki/` | The pages for users. A release publishes them to the GitHub wiki |
 
