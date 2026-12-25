@@ -51,7 +51,8 @@ the traffic ([Istio dry run](https://istio.io/latest/docs/tasks/security/authori
 
 **A rule for the format.** The API server removes a field that the schema does not know. For an access rule, a condition that is
 removed makes the rule wider, and the user sees nothing. The cause can be a typing error, or a new field with an older version. Thus the
-schema keeps unknown fields, and the controller refuses the object. An enforced policy that is refused still closes.
+schema keeps unknown fields, and the controller refuses the object. An enforced policy that is refused still closes: it permits
+nothing. The controller does not use the last valid version. That version is only in the memory of one replica, and it can be a `report` one.
 
 ## 3. Data flow
 
@@ -124,11 +125,11 @@ pure code, so they can start before. Four rules give the order:
 |---|---|---|
 | 1 | `mesh::access` in `mimic-core`: the sets, the two decisions, the selection | AZP-01 to AZP-06 |
 | 2 | View format 3 in `mimic-core`, with its fuzz target | AZP-11 |
-| 3 | The sidecar reads format 3 and decides for the reported set: the access line, the metrics | AZP-14, AZP-16, AZP-29 (report) |
+| 3 | The sidecar reads format 3 and decides for the reported set: the access line, the metrics | AZP-14 (all but the refused call), AZP-16, AZP-29 (report) |
 | 4 | The CRD with `report` only, its RBAC, the watch, format 3 in the controller, the condition `Accepted` | AZP-07, AZP-08, AZP-09, AZP-10, AZP-12, AZP-13, AZP-28 (`Accepted`) |
 | 5 | The header, its store, `GET /v1/mesh/access`, the condition `Applied` | AZP-27, AZP-28 |
-| 6 | The unknown rules and the readiness. The waits after `off` | AZP-15, AZP-18 |
-| 7 | The enforced set for a connection | AZP-17, AZP-19 |
+| 6 | The unknown rules and the readiness. The waits after `off` | AZP-15, AZP-18 (the clock and the counts) |
+| 7 | The enforced set for a connection, with the reason `access-denied` | AZP-14 and AZP-18 (refusals), AZP-17, AZP-19, AZP-20 (the row of `Reason`) |
 | 8 | The enforced set for a request: the `403`, the strict heads, the upgrades, the order with the load marker and the admission | AZP-20, AZP-21, AZP-22, AZP-24, AZP-29 (refusals), AZP-35 |
 | 9 | The change of a set on open connections | AZP-23 |
 | 10 | The caller and the load generator. `enforces=1` | AZP-25, AZP-26, AZP-27 (`enforces`) |
