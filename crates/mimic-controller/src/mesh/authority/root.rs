@@ -23,6 +23,7 @@ use crate::tls_ca::{ROOT_LIFETIME, SKEW, p256_key, serial};
 const LEAF_LIFETIME: Duration = Duration::from_secs(24 * 3600);
 /// The identity of the certificate that checks an authority. No process gets this certificate.
 const CHECK_ID: &str = "spiffe://cluster.local/ns/mimic/app/check";
+const SUBJECT: &str = "ca.crt has a subject that the controller cannot write as an issuer";
 
 pub(crate) type Data = BTreeMap<String, ByteString>;
 
@@ -85,6 +86,9 @@ impl Authority {
         if key.subject_public_key_info() != cert.public_key().raw {
             return Err("ca.key is not the key of ca.crt");
         }
+        if !writable(&cert) {
+            return Err(SUBJECT);
+        }
         let authority = Authority {
             issuer: Issuer::from_ca_cert_der(&ca, key).map_err(|_| "ca.crt cannot sign")?,
             root: sha256_hex(&ca),
@@ -115,7 +119,7 @@ impl Authority {
         // `rcgen` writes the name again: it does not keep each form of a name.
         let (_, cert) = X509Certificate::from_der(leaf.der()).map_err(|_| CANNOT)?;
         if cert.issuer().as_raw() != ca.subject().as_raw() {
-            return Err("ca.crt has a subject that the controller cannot write as an issuer");
+            return Err(SUBJECT);
         }
         Credentials::accept(&key, &leaf.pem(), roots, unix(now)).map(|_| ())
     }
@@ -178,6 +182,17 @@ impl Authority {
     pub fn is_in(&self, record: &str) -> bool {
         record.split(',').any(|root| self.trusted.contains(root))
     }
+}
+
+/// Whether `rcgen` can write the types of the attributes of the subject. It panics for an OID with
+/// less than two arcs, or with a first arc above 2. `x509-parser` gives such a first arc also for
+/// a legal `2.x` with `x` of 40 or more.
+fn writable(cert: &X509Certificate) -> bool {
+    cert.subject().iter_attributes().all(|attribute| {
+        attribute.attr_type().iter().is_some_and(|mut arcs| {
+            arcs.next().is_some_and(|first| first <= 2) && arcs.next().is_some()
+        })
+    })
 }
 
 fn unix(at: SystemTime) -> u64 {
