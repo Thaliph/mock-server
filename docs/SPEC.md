@@ -5131,6 +5131,11 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
       upper case are refused);
     - more than 16 distinct names in the view;
     - a port with listeners with `certificates` and listeners without them.
+  - **Backend protocol** (#816). A Service port whose `appProtocol` is `kubernetes.io/h2c` has
+    `"appProtocol":"kubernetes.io/h2c"` in the gateway view, beside `name` and `targetPort`. The
+    builder leaves out every other value: it has no effect (§11.1). Thus a view without such a
+    port keeps its bytes and its `ETag`. `GatewayView::from_json` refuses another value. The mesh
+    view of §7.9 never has the field, and `View::from_json` refuses it.
 - **Gateway data plane** (`mimic-sidecar` in the gateway role with `MIMIC_CONTROLLER_URL`,
   #457). The gateway is a caller of the mesh with the Gateway in place of a Service.
   - **View.** The gateway long-polls `GET /v1/gateways/<MIMIC_GATEWAY_NAME>/view?format=1`
@@ -5151,7 +5156,7 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
        faults, the breaker, P2C with slow start, avoidance and ejection, the retries and the
        budget, the timeouts, the header modifiers and the mirrors.
 
-    The pools use the protocol that the client spoke (HTTP/1 or HTTP/2), as §7.9 says. The
+    "Backend protocol and re-framing" below gives the protocol of each try (#816). The
     gateway has no original destination: the fallback of §7.9 "Retries" is the ClusterIP and
     port of the drawn backend. A headless backend has no fallback.
   - **Listener selection.** The **request host** is the target authority of §4.1 with its port
@@ -5169,6 +5174,42 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
     examines each entry of the selected listener at most once (GW-75). The request side of a
     match follows §7.9 "Cost of a selection": a selection reads the query and the header fields
     of the request once, whatever the number of entries (#780, GW-80).
+  - **Backend protocol and re-framing** (#816). The gateway sends to each backend in cleartext.
+    The protocol of a try depends on the backend, not only on the client. The first row that
+    applies decides:
+
+    | Backend and request | Protocol to the backend |
+    |---|---|
+    | The Service port has `appProtocol: kubernetes.io/h2c` | HTTP/2 with prior knowledge |
+    | The client spoke HTTP/1 | HTTP/1.1 |
+    | The client spoke HTTP/2 with prior knowledge on an `HTTP` listener | HTTP/2 with prior knowledge |
+    | The client spoke HTTP/2 on an `HTTPS` listener, and the request is gRPC | HTTP/2 with prior knowledge |
+    | The client spoke HTTP/2 on an `HTTPS` listener, any other request | HTTP/1.1 |
+
+    A request is **gRPC** here when it has exactly one `content-type` field, whose value is
+    `application/grpc`, alone or followed by `+` or `;` (any case). `application/grpc-web` is not
+    gRPC. A browser negotiates HTTP/2 with ALPN and does not know the backend. Thus the gateway
+    must not suppose that the backend knows HTTP/2.
+
+    Each mirror copy uses the protocol of its own backend, by the same table. The fallback to the
+    ClusterIP uses the protocol of the drawn backend. When the two protocols differ, the gateway
+    writes the request again (**re-framing**), after the route match, the fault decision and the
+    header modifiers:
+    - *HTTP/2 to HTTP/1.1.* The target has the origin form (`*` for `OPTIONS *`). There is exactly
+      one `Host` field, the `:authority` of the client, or its `host` field without `:authority`.
+      The `cookie` fields become one field, joined with `; ` (RFC 9113 §8.2.3). The hop-by-hop fields
+      go (§4.1). A body without `content-length` gets `transfer-encoding: chunked`.
+    - *HTTP/1 to HTTP/2.* `Host` becomes `:authority`, and `:scheme` is `http`. `Host`,
+      `transfer-encoding` and the hop-by-hop fields go.
+    - *Responses.* The hop-by-hop fields and `transfer-encoding` go. The client gets the version
+      that it spoke. A `101` from a backend to an HTTP/2 client gets `502` `invalid-response`,
+      and that backend connection is not used again.
+
+    The gateway must not write a request to an HTTP/1.1 backend whose `content-length` and body
+    can differ. On HTTP/2, `END_STREAM` on the request head with a `content-length` other than
+    `0` ends the stream with a reset or a `400` `invalid-request`. If the `DATA` bytes and `content-length` differ, the stream
+    ends with a reset. The backend connection then closes and is not used again. Trailers pass
+    where the two protocols permit them.
   - **Stale view.** If the view is older than `MIMIC_MESH_STALE_AFTER`, the routes still apply.
     Each try then goes to the ClusterIP of the drawn backend, counted as a fallback. A headless
     backend keeps the pods of the stale view.
@@ -5271,8 +5312,11 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
     - the session resumption defaults of `rustls` (a bounded server cache, no stateless
       ticket).
 
-    ALPN offers `http/1.1` only. On an `HTTPS` listener the gateway serves HTTP/1.1 only. The
-    bytes of the HTTP/2 preface get no HTTP/2 frame and reach no backend. The handshake counts
+    ALPN offers `h2`, then `http/1.1` (#816). The gateway selects `h2` when the client offers it,
+    whatever the order of the client. ALPN alone decides the protocol of the connection. A client
+    without ALPN gets HTTP/1.1. If a connection without `h2` starts with the HTTP/2 preface, it
+    gets no HTTP/2 frame, and nothing reaches a backend. HTTP/2 has the same limits as on an
+    `HTTP` listener ("Routing reserve", GW-19). The handshake counts
     in `MIMIC_GATEWAY_HEADER_TIMEOUT`, whose time starts at the accept. A TLS connection keeps
     at most 16 KiB of TLS data to send (the buffer limit of `rustls`). The connection stays in
     the memory budget of "Gateway role" (384 KiB per connection, GW-124).
@@ -5304,11 +5348,12 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
     the client verifies them.
   - **Misdirected request.** After the handshake, the listener selection of "Gateway data
     plane" runs on the request host. If it selects a listener other than the SNI listener, the
-    gateway answers `421`, `x-mimic-error: misdirected`, `connection: close`, with an empty
-    body. Nothing goes to a backend. If no listener matches the host, the answer is `404`
+    gateway answers `421`, `x-mimic-error: misdirected`, with an empty body. On HTTP/1 the answer
+    has `connection: close`. On HTTP/2 only the stream ends, and the connection stays open for the
+    hosts of its own listener (#816). Nothing goes to a backend. If no listener matches the host, the answer is `404`
     `no-route`, as for HTTP. `misdirected` is a refusal (§9 "Refusal lines").
-  - **Backends.** The gateway sends to the backends in cleartext HTTP/1.1, as for an HTTP/1
-    client of an `HTTP` listener. TLS to a backend is out of scope.
+  - **Backends.** The gateway sends to the backends in cleartext, with the protocol of "Backend
+    protocol and re-framing" above. TLS to a backend is out of scope.
   - **Certificate files.** For each Secret name of the view, the gateway reads
     `<MIMIC_GATEWAY_CERT_DIR>/<name>/tls.crt` (a PEM chain, the leaf first) and `tls.key` (one
     PEM private key: PKCS#8, PKCS#1 RSA or SEC1 EC). A Secret is **loaded** when both files
@@ -9197,16 +9242,26 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   handshake that gets no turn within `MIMIC_GATEWAY_HEADER_TIMEOUT` fails, so the `HTTPS`
   listeners of the pod can refuse most new clients. Use a load balancer with limits per
   client.
-- (M6, #458) **HTTPS listeners speak HTTP/1.1 only.** ALPN offers `http/1.1` only. A client
-  that needs HTTP/2 over TLS (gRPC, for example) fails the handshake. HTTP/2 over TLS and the
-  `appProtocol` of a backend are a later issue.
+- (M6, #816) **Only one `appProtocol` value has an effect.** The gateway reads
+  `kubernetes.io/h2c`. It ignores every other value (`https`, `kubernetes.io/ws`, …) and sends
+  cleartext, as without the field. WebSocket and TLS to a backend stay out of scope. The sidecars
+  ignore `appProtocol`: they keep the protocol of the application.
+- (M6, #816) **gRPC over TLS supposes an HTTP/2 backend.** A gRPC request on HTTP/2 goes to the
+  backend on HTTP/2, also without `appProtocol`, because gRPC needs HTTP/2. A client chooses its
+  `content-type`, so it can make the gateway open HTTP/2 to a backend that knows HTTP/1.1 only.
+  That request gets an error, and no other request shares its connection. The outlier detection
+  can count this error, as it does for a client of an `HTTP` listener with HTTP/2.
+- (M6, #816) **A view with `appProtocol` and an old gateway pod.** A gateway pod from before #816
+  refuses a view that has `appProtocol`, and keeps the view that it holds. The controller rolls
+  the gateway pods to its own version, so this lasts for the rollout only. An old pod that
+  restarts in that time holds no view and is not ready.
 - (M6, #458) **One certificate per listener at a time.** The gateway presents the first loaded
   certificate of the `certificateRefs` of the listener. It does not choose among the refs of
   one listener by the SNI. Use one listener for each hostname. A new ref reaches the view
   before the pods roll, and an old pod has no volume for its Secret. To replace a Secret, add
   the new ref after the old one, wait for the rollout, then remove the old ref.
 - (M6, #458) **No client certificate and no TLS to backends.** The gateway asks for no client
-  certificate (mTLS). It sends cleartext HTTP/1.1 to the backends. `spec.tls` of the Gateway
+  certificate (mTLS). It sends cleartext to the backends. `spec.tls` of the Gateway
   and BackendTLSPolicy are not supported.
 - (#613) **Valkey is trusted.** Whoever can write to Valkey (with its password, or with an
   `exec` in its pod) reads the redacted data of every namespace. That person also changes the
@@ -9624,7 +9679,7 @@ names contain the criterion ID (`fnd_02_…`).
 | M3 | Gateway API prerequisite and HTTPRoute (GAMMA) ingestion in the controller (#447, design `docs/design/mimic-mesh.md` §4.2, §5); route matching, header modifiers and weighted backends in the sidecar (#448); timeouts #449, mirrors #450 | (added 2026-11-14) |
 | M4 | Outlier detection and circuit breaker (#451), fault injection (#452), passthrough connections in mode `mock` through the mesh (#549) (design `docs/design/mimic-mesh.md` §3.2, §6, §9, §12) | (added 2026-11-15) |
 | M5 | Admission contract in the inbound sidecar, concurrency and rps (#453, design `docs/design/mimic-mesh.md` §9); signalling and dashboards #454, autoscaling #455 | (added 2026-11-18) |
-| M6 | North-south gateway: GatewayClass `mimic` and the Gateway reconciler (#456, design `docs/design/mimic-mesh.md` §5, §15); HTTP listeners data plane #457 (§12.48), refusal lines #762 (§12.49), HTTPS listeners #458 | (added 2026-11-24) |
+| M6 | North-south gateway: GatewayClass `mimic` and the Gateway reconciler (#456, design `docs/design/mimic-mesh.md` §5, §15); HTTP listeners data plane #457 (§12.48), refusal lines #762 (§12.49), HTTPS listeners #458 (§12.51), HTTP/2 over TLS #816 (§12.58) | (added 2026-11-24) |
 | TSM | Normative outbound traffic state table (§3.1) and its pure function (#605) | (added 2026-12-01) |
 | THM | Threat model and data inventory, `docs/security/THREAT_MODEL.md`, and its check (#613) | (added 2026-12-02) |
 | MWC | `MimicWorkload` condition `ModeApplied`: the mode that the user asks for, compared with the mode that the ready pods follow (#606) | (added 2026-12-02) |
@@ -11526,8 +11581,8 @@ backends (each answers its own name and the request fields that it received).
 10. The gateway view has the default bounds of §10.2. The policy grows only by the three
     allowances of §7.10.
 11. The gateway speaks to a backend in the protocol of the client. `appProtocol` comes with
-    #458. (Changed by #458: `HTTPS` listeners speak HTTP/1.1. HTTP/2 over TLS and `appProtocol`
-    move to a later issue.)
+    #458. (Changed by #458: `HTTPS` listeners speak HTTP/1.1. Changed by #816: §12.58 decisions
+    2 and 3.)
 12. Without `MIMIC_CONTROLLER_URL` the gateway role stays the #456 skeleton.
 13. A route that names a mimic Gateway in a namespace that is not listed gets no status entry,
     as the Gateway itself gets none (#576).
@@ -11759,7 +11814,7 @@ of a key or a canary in an assert message (CodeQL). It compares them without a p
 Out of scope:
 - client certificates (mTLS), `spec.tls` of the Gateway, BackendTLSPolicy and TLS to backends;
 - `TLSRoute` and `tls.mode: Passthrough`;
-- HTTP/2 over TLS and `appProtocol` (a later issue);
+- HTTP/2 over TLS and `appProtocol` (#816, §12.58);
 - the choice among the refs of one listener by the SNI;
 - a redirect from HTTP to HTTPS (`RequestRedirect` stays not programmed);
 - mesh traffic management (v2).
@@ -11777,7 +11832,7 @@ Out of scope:
    fallbacks. The gateway does not choose among them by the SNI.
 5. `HTTPS` listeners serve HTTP/1.1 only (ALPN `http/1.1`) and send HTTP/1.1 to the backends.
    HTTP/2 over TLS and `appProtocol` need a re-framing from HTTP/2 to HTTP/1 and get their own
-   issue.
+   issue. (Replaced by #816, §12.58 decision 1.)
 6. The gateway reads the certificate files again every 10 s (`MIMIC_GATEWAY_CERT_POLL`). It
    keeps the last loaded pair when the new files do not load. No file notification dependency.
 7. An `HTTP` and an `HTTPS` listener on one port: each listener of the port is `Conflicted`
@@ -11821,7 +11876,7 @@ Out of scope:
 | GW-106 | **U** (`gateway::view`, certificates). The input has an `HTTPS` listener `api` (`api.example.com`, refs `api-tls`, `api-tls`, `old-tls`) and an `HTTPS` listener without hostname (ref `web-tls`) on 443, and an `HTTP` listener on 80. The view is the golden JSON byte for byte: `api` has `certificates` `["api-tls","old-tls"]`, the other `HTTPS` listener `["web-tls"]`, and the `HTTP` listener has no `certificates`. `GatewayView::from_json` refuses, each with an error that names the field: an empty `certificates`; 65 names; the names `../x`, `a/b`, `Web-tls` and a name of 254 characters; 17 distinct names in the view; a port with one listener with `certificates` and one without. |
 | GW-107 | **U** (`gateway::table`, the SNI listener). On port 443 the `HTTPS` listeners are `api` (`api.example.com`), `wild` (`*.example.com`) and `any` (no hostname). <ul><li>The SNI `api.example.com` selects `api`. `API.Example.COM.` selects `api`. `x.example.com` selects `wild`. `other.org` selects `any`.</li><li>No SNI and an IP literal select `any`. Without `any`, they select no listener, and `other.org` selects none.</li><li>SNI listener `wild` with the host `api.example.com` gives `misdirected`. SNI listener `wild` with the host `y.example.com` gives `wild` and its routes. SNI listener `api` with the host `api.example.com:443` gives `api`.</li><li>Without `any`, the host `other.org` gives `no-route`, whatever the SNI listener.</li><li>Protocol of a port (decision 16): the table of a port that the configuration does not give as TLS, built from view listeners with `certificates`, gives `no-route` for every host, `api.example.com` included. The table of a TLS port, built from view listeners without `certificates` or from no listener, gives no SNI listener for every SNI, and no SNI.</li></ul> |
 | GW-108 | **I** (gateway, termination and SNI). The view has, on one port of `MIMIC_GATEWAY_HTTPS_PORTS`, the listeners `a` (`a.example.com`, Secret `a-tls`) and `wild` (`*.example.com`, Secret `w-tls`), each with a route to a fake backend. A `rustls` client that trusts the test CA: <ul><li>with the SNI `a.example.com` verifies the certificate of `a-tls`, and `GET /` gets `200` from the backend over HTTP/1.1;</li><li>with the SNI `b.example.com` verifies the certificate of `w-tls` and gets `200`;</li><li>with the SNI `none.org` gets a TLS alert, and `mimic_gateway_tls_handshakes_total{result="no_certificate"}` grows by 1.</li></ul> A listener without hostname is added with the Secret `d-tls`: a client without SNI gets `d-tls`. The access line of each request has `tls: true`, `sni` and `listener`. A plain HTTP request to an `HTTP` port of the same process still gets its route. |
-| GW-109 | **I** (gateway, TLS parameters). <ul><li>A TLS 1.2 client and a TLS 1.3 client each succeed.</li><li>A client that offers ALPN `h2` and `http/1.1` gets `http/1.1`. A client that offers only `h2` gets the alert `no_application_protocol`.</li><li>A raw ClientHello with the highest version TLS 1.1 gets an alert and no ServerHello.</li><li>A raw TLS 1.2 ClientHello that offers only `TLS_RSA_WITH_AES_128_CBC_SHA` and `TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA` gets the alert `handshake_failure`.</li><li>A client with early data enabled, on a resumed session, has its early data refused.</li><li>A plain HTTP request on the `HTTPS` port gets no HTTP answer, and the connection closes.</li><li>After the handshake, the HTTP/2 preface and a `SETTINGS` frame get no HTTP/2 frame, and no request reaches a backend.</li><li>With `MIMIC_GATEWAY_HEADER_TIMEOUT=1s`, a client that stops after half a ClientHello is closed within 1 s after the bound, and `result="failed"` grows.</li></ul> |
+| GW-109 | **I** (gateway, TLS parameters). <ul><li>A TLS 1.2 client and a TLS 1.3 client each succeed.</li><li>(Changed by #816.) A client that offers ALPN `http/1.1` and `h2`, in any order, gets `h2`. A client that offers only one of them gets it. A client that offers only `h3` gets the alert `no_application_protocol`.</li><li>A raw ClientHello with the highest version TLS 1.1 gets an alert and no ServerHello.</li><li>A raw TLS 1.2 ClientHello that offers only `TLS_RSA_WITH_AES_128_CBC_SHA` and `TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA` gets the alert `handshake_failure`.</li><li>A client with early data enabled, on a resumed session, has its early data refused.</li><li>A plain HTTP request on the `HTTPS` port gets no HTTP answer, and the connection closes.</li><li>After a handshake that gives `http/1.1` or no ALPN, the HTTP/2 preface and a `SETTINGS` frame get no HTTP/2 frame, and no request reaches a backend.</li><li>With `MIMIC_GATEWAY_HEADER_TIMEOUT=1s`, a client that stops after half a ClientHello is closed within 1 s after the bound, and `result="failed"` grows.</li></ul> |
 | GW-110 | **I** (gateway, misdirected requests). With the view of GW-108, a connection with the SNI `x.example.com` (listener `wild`) sends `Host: a.example.com`. It gets `421`, `x-mimic-error: misdirected`, `connection: close` and an empty body, and the connection closes. No request reaches a backend. `Host: y.example.com` on such a connection gets `200`. `Host: other.org` gets `404` `no-route`. 30 misdirected requests within one second write at most 10 access lines with `reason: misdirected`, then the WARN of §9 "Refusal lines". |
 | GW-111 | **I** (gateway, rotation; `MIMIC_GATEWAY_CERT_POLL=1s`). The Secret `a-tls` holds the pair A1. Each swap deletes the old version directory (harness above). <ul><li>The test swaps `..data` to the pair A2. Within 3 s, each new handshake verifies A2. A connection opened before the swap gets a second response on A1. The process ID does not change. One INFO `gateway certificate loaded` (`secret: a-tls`) is written.</li><li>The test swaps to a pair whose key does not match. New handshakes still get A2. One WARN `gateway certificate not loaded` with `reason: key_mismatch` is written for the streak, and `mimic_gateway_certificates{state="stale"}` is 1. A valid pair A3 then loads, and the state is `loaded`.</li><li>During 50 swaps between two valid pairs, 10 ms apart, a client does handshakes in a loop. Each handshake verifies one of the two pairs. No WARN is written, and the gauge never shows `missing` or `invalid`. GW-126 checks the race itself.</li><li>The test removes the directory of `a-tls`. New handshakes get A3 (`stale`). A name that the next view no longer holds leaves the gauge.</li></ul> |
 | GW-112 | **I** (gateway, files that do not load, and secrecy). Each of these gives the WARN `gateway certificate not loaded` with its `reason`, and the gauge state `invalid`: a `tls.crt` of 65 KiB (`too_large`); a `tls.crt` without a certificate, a key file with two keys, and an encrypted PKCS#8 key (`invalid`); a key of a type that the provider does not support (`unsupported_key`). Each of these gives `reason: missing` and the state `missing`: a Secret directory that does not exist; an empty Secret directory (the shape that the kubelet makes for an `optional` Secret that does not exist); a version with `tls.crt` and no `tls.key` (an Opaque Secret without the key). A change of the files from `invalid` to `missing` in one streak writes a second WARN with `reason: missing`. The same `reason` at the next polls writes no line. In each case a handshake for that listener gets `no_certificate`. An `HTTP` listener of the same process still routes, and `/readyz` answers `200`. Each key file holds a canary, also in a damaged PEM line. No log line of the run and no `/metrics` answer holds the canary, a base64 line of a key or a certificate, or the text of a parse error. |
@@ -11836,7 +11891,7 @@ Out of scope:
 | GW-121 | **D** (documentation review). `docs/wiki/Gateway.md` has an HTTPS section: an `HTTPS` listener with a Secret of the same namespace (with a cert-manager example), SNI and the `421` answer, rotation and its delay, what a missing Secret does and how to see it (WARN, `mimic_gateway_certificates`), HTTP/1.1 only, and the refused cases with the §11.1 items of #458. `Security.md` says that the controller reads no Secret, that the kubelet mounts the certificate files read-only with the mode 0440, and gives the TLS parameters. |
 | GW-122 | **D** (security review by `security-auditor`, before the merge of each step that handles TLS, keys, refs or the policy). The private keys are only in the mounted files and in the memory of the gateway: never in an env, the view, a status, a log line, a metric or Valkey (GW-104, GW-112, GW-114). The controller has no Secret RBAC and sends no request on `secrets` (GW-114, GW-115, GW-116). The TLS parameters are TLS 1.2 and 1.3, AEAD with ECDHE, no early data and no client certificate (GW-109). The SNI selects the listener, and the host cannot reach another listener (GW-107, GW-110). A port fails closed when the view and the configuration give different protocols (GW-107, GW-123). Rotation keeps a matched pair (GW-111, GW-126). The policy admits only the shape of #458 (GW-119). The memory budget holds (GW-120, GW-124). A handshake flood does not stop the probes or the `HTTP` listeners (GW-125). No `HTTPS` listener is served before the gateway terminates TLS (decision 17). |
 | GW-123 | **I** (gateway, protocol of a port, decision 16). The process has `MIMIC_GATEWAY_PORTS=18080,18443` and `MIMIC_GATEWAY_HTTPS_PORTS=18443`. <ul><li>The view gives 18080 an `HTTPS` listener `a.example.com` with the Secret `a-tls` (loaded) and a route to a fake backend. A cleartext request with `Host: a.example.com` on 18080 gets `404` `no-route`, and the backend receives nothing.</li><li>The view gives 18443 an `HTTP` listener `b.example.com` with a route. A handshake with the SNI `b.example.com` on 18443 fails, and `result="no_certificate"` grows. A cleartext request on 18443 gets no HTTP answer.</li><li>The next view gives each port its configured protocol. Within 1 s after the fake controller answers with that view, 18443 terminates TLS for its listener and 18080 routes in cleartext, without a restart.</li></ul> |
-| GW-124 | **I** (gateway, the memory budget of TLS; release build, as GW-19). The configuration is that of the generated pod (`MIMIC_MAX_CONNECTIONS=512`, the cgroup memory limit of 256 MiB), with one `HTTPS` listener and an ECDSA P-256 certificate. A client holds 512 connections in three runs: (a) a ClientHello whose handshake header gives 65 535 bytes, sent in records up to its last 1 KiB (the worst case of the deframer of `rustls`); (b) a TLS handshake, then a 63 KiB HTTP/1 head without its end; (c) a TLS handshake, then pipelined HTTP/1 requests with no answer read until both kernel queues stall. In each run, the 513th connection is closed at accept, the process is not killed, and the cgroup `memory.current` and `memory.peak` stay below 75% of the limit (192 MiB), as GW-19 measures them. The per-connection memory that the test writes is at most 384 KiB. |
+| GW-124 | **I** (gateway, the memory budget of TLS; release build, as GW-19). The configuration is that of the generated pod (`MIMIC_MAX_CONNECTIONS=512`, the cgroup memory limit of 256 MiB), with one `HTTPS` listener and an ECDSA P-256 certificate. A client holds 512 connections in four runs: (a) a ClientHello whose handshake header gives 65 535 bytes, sent in records up to its last 1 KiB (the worst case of the deframer of `rustls`); (b) a TLS handshake, then a 63 KiB HTTP/1 head without its end; (c) a TLS handshake, then pipelined HTTP/1 requests with no answer read until both kernel queues stall; (d) (from #816) a TLS handshake with ALPN `h2`, then HTTP/2 requests with no answer read until both kernel queues stall. In each run, the 513th connection is closed at accept, the process is not killed, and the cgroup `memory.current` and `memory.peak` stay below 75% of the limit (192 MiB), as GW-19 measures them. The per-connection memory that the test writes is at most 384 KiB. |
 | GW-125 | **I** (gateway, a handshake flood; release build). The gateway runs on one CPU (`taskset`), with an `HTTPS` listener whose key is RSA-2048 and an `HTTP` listener with a route to a fake backend. The test wraps the `SigningKey` of the certificate. The wrapper counts each signature that a connection makes while it holds no turn, and the highest number of turns held at one time. Clients on the other CPUs run 512 loops of full TLS 1.3 handshakes (a new connection each time, no resumption) for 20 s. In this run and in the HelloRetryRequest run below, the count of signatures without a turn must be 0, and the highest number of turns must be at most 4. This check must catch two mutants: a gateway without turns, and a gateway that takes a turn only around `into_stream` (so the signature after a HelloRetryRequest has no turn). As a second check, during the flood: <ul><li>`/healthz` and `/readyz`, asked every 200 ms, each answer within 1 s;</li><li>a request to the `HTTP` listener every 200 ms gets the answer of the backend within 1 s;</li><li>at least one handshake completes in each second.</li></ul> A second run repeats the first with a HelloRetryRequest on each handshake: each client sends a ClientHello with an empty `key_share`, then the second ClientHello. The same bounds apply. In a third run, 100 clients send a full ClientHello and then nothing. A new client still completes its handshake within 1 s (the waiting clients do not hold the turns, decision 18). |
 | GW-126 | **U** (next to `mimic-sidecar` `gateway::certs`, the read of a pair). A read hook of the test runs between the read of `tls.crt` and the read of `tls.key`. <ul><li>The hook swaps `..data` from the pair P1 to the pair P2 and deletes the P1 directory. The read gives P1 or P2, never a mismatched pair, and writes no WARN.</li><li>The hook swaps at each of 3 reads in a row. The poll changes nothing (the last pair stays, the state does not change) and writes no line. The next poll without a swap loads the pair.</li><li>The version has `tls.crt` and no `tls.key`, and the link does not change. The read gives `missing` at the first try, without a retry.</li><li>Without `..data`, the files of the directory are read directly.</li></ul> |
 | GW-127 | **U** and **I** (controller, fake API; #865). <ul><li>A Gateway is `Programmed: True`. Its listener gets a new port. In the pass that applies the Deployment, and while `updatedReplicas` is below `replicas`, `Programmed` is `False`, `Pending`, `rollout in progress`, and `addresses` keeps the addresses. When all replicas are updated, it is `True`.</li><li>With no change of the Gateway, a Deployment with replicas that are not updated keeps `Programmed: True` and causes no status write.</li><li>The listener gets a new port, and the controller has just started without its CA. `Programmed` is `False` in that pass, and until the rollout ends.</li></ul> |
@@ -12074,6 +12129,45 @@ The spec text is §7.13 "Argo Rollouts". The maintainer must confirm the selecti
 | ROL-02 | **I** (controller router and UI router, real Valkey). A pod `pay-<hash>-<5 characters>` of the Rollout `pay`, with no Deployment `pay`, uses the report, egress, intermediate, view and certificate routes of `pay`. <ul><li>Its certificate has the application `pay`. A pod of a Deployment `pay` gets the same identity, and the reports of the two are merged.</li><li>`GET /v1/mesh/tls` counts the pods of the two in one item.</li></ul> |
 | ROL-03 | **U** (`mesh::policy`) and **I** (controller). With a Rollout `pay` and no Deployment `pay`: a `MimicConfig` with the target `apps/Deployment` `pay` is accepted while the pod cache holds a pod of the Rollout, else it is `TargetNotFound`. `status.mode.readyReplicas` of a `MimicWorkload` is 0, and the controller sends no request for Rollouts. |
 | ROL-04 | **E** (kind, own cluster section with Argo Rollouts at a pinned version, own namespace with the label `enabled`). A Rollout `pay` of 2 replicas becomes Ready with sidecars. <ul><li>Discovery shows its endpoints, and `mock` answers its external call.</li><li>An update through a canary ends, and the new pods keep the identity `…/app/pay`. With `stableMetadata`, the change of the labels on the running pods succeeds.</li><li>A load test on `pay` in `mock` succeeds.</li></ul> |
+
+### 12.58 M6 — Gateway: HTTP/2 over TLS and redirects
+
+Design: `docs/design/mimic-mesh.md` §5, §15. Spec text: §7.10 ("Gateway view", "Backend protocol
+and re-framing", "HTTPS listeners in the gateway"), §11.1 (M6, #816). Levels and harness as in
+§12.48 and §12.51. GW-130 to GW-140 are #816 (HTTP/2 over TLS). GW-141 to GW-149 are kept for
+the redirects. #816 also changes GW-109 and GW-124.
+
+Out of scope:
+- TLS to backends, client certificates, WebSocket, `CONNECT`, HTTP/3;
+- the values of `appProtocol` other than `kubernetes.io/h2c`;
+- `appProtocol` in the sidecars.
+
+**Decisions recorded on #816** (taken with the recommended option while the maintainer is away):
+1. ALPN offers `h2`, then `http/1.1`. The order of the gateway wins.
+2. A request on HTTP/2 over TLS goes to the backend in HTTP/1.1, unless it is gRPC or the port has
+   `appProtocol: kubernetes.io/h2c`. A client on HTTP/2 with prior knowledge on an `HTTP`
+   listener keeps HTTP/2 to the backend, as from #457.
+3. A port with `appProtocol: kubernetes.io/h2c` gets HTTP/2 for each client, also HTTP/1.
+4. The gateway ignores the other values of `appProtocol`. A route to such a port stays accepted.
+5. The gateway refuses a request whose `content-length` its body cannot have. It does not correct
+   the field.
+6. `appProtocol` is in the gateway view only, and only for `kubernetes.io/h2c`. The format number
+   does not change.
+7. A `421` on HTTP/2 keeps the connection open: the client can use it for the other hosts.
+
+| ID | Criterion |
+|---|---|
+| GW-130 | **U** (`gateway::backend`, the protocol table). Each row of "Backend protocol and re-framing" gives its protocol, for each combination of client protocol, listener, gRPC and `h2c`. These values are gRPC: `application/grpc`, `application/grpc+proto`, `application/grpc;charset=utf-8`, `Application/GRPC`. These are not: `application/grpc-web`, `application/grpc-web+proto`, `application/grpcx`, `application/json`, an empty value, no field, two fields. |
+| GW-131 | **U** (`gateway::view`, `appProtocol`). A Service port with `kubernetes.io/h2c` has the field in the gateway view. A port with `https`, `kubernetes.io/ws` or no value has no field, and the view is byte for byte the view without the value. `GatewayView::from_json` reads the view back to the same bytes, and refuses `"appProtocol":"https"` and `"appProtocol":""`. The mesh view of the same input has no `appProtocol`, and `View::from_json` refuses the field. |
+| GW-132 | **U** (controller, converter). A Service with `appProtocol: kubernetes.io/h2c` on one of two ports gives it on that port of `mesh::input::ServicePort` only. A change of `appProtocol` alone changes the gateway view and its `ETag`. |
+| GW-133 | **I** (gateway, ALPN and limits). A client with ALPN `h2` gets `h2`, its request gets `200`, and the access line has `tls: true` and `protocol: h2`. The `SETTINGS` of the gateway have 8 concurrent streams and a window of 64 KiB, as on an `HTTP` listener. A client that offers `http/1.1` only, and a client without ALPN, get HTTP/1.1. A client that negotiated `h2` and sends an HTTP/1.1 request gets no answer `200`, and nothing reaches a backend. On `SIGTERM` the client gets `GOAWAY`, and its open request ends. |
+| GW-134 | **I** (gateway, HTTP/2 to HTTP/1.1). On HTTP/2 over TLS, an HTTP/1.1 backend records the raw bytes of each request. <ul><li>`GET /a?b=c` arrives as `GET /a?b=c HTTP/1.1` with exactly one `Host`, equal to `:authority`, and without a `:` pseudo field.</li><li>`cookie: a=1` and `cookie: b=2` arrive as one field `a=1; b=2`.</li><li>`te: trailers` does not arrive.</li><li>A `POST` with `content-length` arrives with that length. A `POST` without it, and a `GET` with a body without it, arrive with `transfer-encoding: chunked` and the whole body.</li><li>A chunked response arrives at the client whole, without `transfer-encoding`, `connection` or `keep-alive`.</li><li>`HEAD`, `204` and `304` end without a body, and the next request on the same connection gets its own answer.</li><li>8 concurrent requests each get their own answer.</li></ul> |
+| GW-135 | **I** (gateway, `h2c` and gRPC). The backend `grpc` has `h2c`, and `plain` has no `appProtocol`. A gRPC call over TLS to each of them arrives on HTTP/2, and the client gets the `grpc-status` trailer. An HTTP/1.1 client, on an `HTTP` and on an `HTTPS` listener, reaches `grpc` on HTTP/2 with `:authority` equal to its `Host`, and gets HTTP/1.1. A chunked request body arrives whole, without `transfer-encoding`. A rule to `plain` with a mirror to the `h2c` backend sends HTTP/1.1 to `plain` and HTTP/2 to the mirror. A view that adds `h2c` to a port changes the protocol of the next request. |
+| GW-136 | **I** (gateway, desync). On HTTP/2 over TLS to an HTTP/1.1 backend that records raw bytes: `content-length: 10` with `END_STREAM` on the head ends in a reset or a `400`, and no byte reaches a backend. `content-length: 10` with 20 bytes of `DATA`, or with 5 bytes and `END_STREAM`, ends in a reset or an error, and the backend connection closes without a complete request. A body that holds a whole HTTP/1.1 request arrives as body bytes: the backend counts one request. After each case, a valid request gets its own answer. The checks of GW-47 for HTTP/2 give the same answers over TLS. |
+| GW-137 | **I** (gateway, `421` and `101` on HTTP/2). A connection whose SNI selects one listener sends the host of another: it gets `421` `misdirected` without a `connection` field. The next request on the same connection, to the host of its own listener, gets `200`. An HTTP/1.1 backend that answers `101` gives `502` `invalid-response`, and the next request uses a new backend connection. |
+| GW-138 | **I** (gateway, the mesh client applies). On HTTP/2 over TLS to HTTP/1.1 backends: a pod that refuses connections is tried, then another pod answers. A request with a buffered body is sent whole again after a `503` that the policy retries. The header modifiers of the route apply before the re-framing. When the client resets its stream, the backend connection closes and is not used again. |
+| GW-139 | **E** (`scripts/e2e-gateway.sh`). On the `HTTPS` listener, `curl --http2` gets `200` with HTTP version 2 from an HTTP/1.1 backend. `curl --http1.1` gets `200` with version 1.1. |
+| GW-140 | **D** (security review by `security-auditor`, before the merge). The re-framing gives no request smuggling (GW-134, GW-136). The HTTP/2 limits and the memory budget hold over TLS (GW-124, GW-133). SNI and host cannot select different listeners on one connection (GW-137). An unknown `appProtocol` cannot change a view or a destination (GW-131). |
 
 ## 13. Test strategy
 
