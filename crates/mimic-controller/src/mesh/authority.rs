@@ -7,8 +7,10 @@
 
 mod root;
 
+use std::panic::AssertUnwindSafe;
 use std::time::{Duration, SystemTime};
 
+use futures::FutureExt;
 use k8s_openapi::api::core::v1::Secret;
 use kube::Client;
 use mimic_runtime::config::{ConfigError, Env};
@@ -131,11 +133,17 @@ fn decide(secret: Option<&Secret>, record: Option<&str>, now: SystemTime) -> Ste
 }
 
 /// Runs for ever: keeps the authority of the Secret in memory. It creates it only at the first
-/// install. Replicas converge through the `resourceVersion` of the two Secrets.
+/// install. Replicas converge through the `resourceVersion` of the two Secrets. A pass that panics
+/// stops the signature, and the next pass starts again.
 pub async fn manage(client: Client, config: AuthorityConfig, metrics: AuthorityMetrics) {
     let mut keeper = Keeper::new(client, config, metrics);
     loop {
-        let wait = keeper.pass(SystemTime::now()).await;
+        let pass = AssertUnwindSafe(keeper.pass(SystemTime::now())).catch_unwind();
+        let wait = pass.await.unwrap_or_else(|_| {
+            // Never the panic payload: it could hold a part of the Secret.
+            keeper.stop(Reason::Unread, "the check of the Secrets panicked");
+            RETRY
+        });
         tokio::time::sleep(wait).await;
     }
 }
