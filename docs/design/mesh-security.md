@@ -33,7 +33,7 @@ certificate on both sides. No application changes.
 
 **Not in this design:**
 
-- authorization policies. They use this identity, and need a design of their own;
+- access rules between applications. They use this identity, and have their own design: [`access-rules.md`](access-rules.md);
 - calls between namespaces by default. [`mesh-namespaces.md`](mesh-namespaces.md) gives them. They must be delivered before
   strict mode is recommended for a cluster;
 - virtual machines, Docker Compose and many clusters. They stay outside the mesh in v1;
@@ -461,7 +461,7 @@ Each step is one pull request with one behaviour, below about 500 changed lines 
 | 26 | Argo Rollouts, after the maintainer confirms the decision 21: the target of `MimicConfig` and the routes | ROL-02, ROL-03 |
 | 27 | Argo Rollouts: the selection, the e2e and the release note. This step starts the injection, so it is the last | ROL-01, ROL-04, and INJ-01 |
 
-The steps 21 to 23 can run in parallel with step 20. The authorization policies can start after step 19, with their own design. The
+The steps 21 to 23 can run in parallel with step 20. The access rules can start after step 19 ([`access-rules.md`](access-rules.md) §7). The
 steps 26 and 27 need the steps 5, 11 and 17.
 
 ## 15. Argo Rollouts
