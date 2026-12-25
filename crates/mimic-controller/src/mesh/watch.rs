@@ -79,6 +79,9 @@ pub(crate) async fn forward<K, T, S>(
                     return;
                 }
                 failed(&error);
+                if crd.is_none() && refused(&error) {
+                    return;
+                }
             }
         }
     }
@@ -198,7 +201,7 @@ async fn deployments(client: kube::Client, hub: Arc<Hub>) {
 pub(super) async fn pods(client: kube::Client, hub: Arc<Hub>) {
     loop {
         let api = Api::<PartialObjectMeta<Pod>>::all(client.clone());
-        let config = watcher::Config::default();
+        let config = watcher::Config::default().fields(pods::RUNNING);
         let events = watcher::watcher(api, config).default_backoff();
         forward(
             events,
@@ -321,6 +324,7 @@ pub fn spawn(
     tokio::spawn(services(client.clone(), hub.clone()));
     tokio::spawn(slices(client.clone(), hub.clone()));
     tokio::spawn(deployments(client.clone(), hub.clone()));
+    tokio::spawn(pods(client.clone(), hub.clone()));
     tokio::spawn(configs(client.clone(), hub.clone()));
     tokio::spawn(grants(client.clone(), hub.clone()));
     tokio::spawn(routes(client, hub.clone()));

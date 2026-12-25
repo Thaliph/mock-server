@@ -803,7 +803,13 @@ can no "create secrets" create secrets -n "$NS"
 can no "list secrets" list secrets -n "$NS"
 can no "get the valkey secret" get secret/$RELEASE-valkey -n "$NS"
 can no "get pods" get pods -n "$NS"
-can no "list pods" list pods -A
+# MTL-49 (spec §7.13 "Pod cache"): the metadata of the pods, with no other verb, and nothing on their owners.
+CAN_ID=mtl_49 can yes "list pods" list pods -A
+CAN_ID=mtl_49 can yes "watch pods" watch pods -A
+for verb in get create update patch delete; do CAN_ID=mtl_49 can no "$verb pods" "$verb" pods -A; done
+for resource in serviceaccounts replicasets.apps statefulsets.apps rollouts.argoproj.io; do
+  for verb in get list watch; do CAN_ID=mtl_49 can no "$verb $resource" "$verb" "$resource" -A; done
+done
 can no "patch another webhook configuration" patch mutatingwebhookconfigurations.admissionregistration.k8s.io/some-other
 can no "get another webhook configuration" get mutatingwebhookconfigurations.admissionregistration.k8s.io/some-other
 can no "create deployments" create deployments.apps -n "$NS"

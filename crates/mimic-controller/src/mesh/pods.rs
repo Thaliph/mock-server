@@ -3,9 +3,13 @@
 //! The watch asks for the metadata only. A user writes most of it, so each value has a bound here:
 //! nothing that a user can make large stays in memory.
 
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
+use mimic_core::gateway::GATEWAY_LABEL;
+use mimic_core::inject::{APPLICATION_MARK, PLAIN_PROBES_ANNOTATION, RECEIVER_MARK};
+use mimic_core::mesh::application::{DEPLOYMENT_HASH_LABEL, ROLLOUT_HASH_LABEL};
 
-use super::convert::Key;
+use super::convert::{Key, key};
+use crate::workloads::valid_subdomain;
 
 /// The pods that did not end. Kubernetes can give the address of an ended pod to another pod.
 pub(super) const RUNNING: &str = "status.phase!=Succeeded,status.phase!=Failed";
@@ -47,6 +51,44 @@ pub enum OwnerKind {
 }
 
 /// The fields of `meta` that the cache holds. `None` for an object without a name or a UID.
-pub(super) fn convert(_meta: &ObjectMeta) -> Option<(Key, Pod)> {
-    None // MTL-58, not implemented yet
+pub(super) fn convert(meta: &ObjectMeta) -> Option<(Key, Pod)> {
+    let key = key(meta)?;
+    let label = |name: &str| meta.labels.as_ref()?.get(name).cloned();
+    let annotation = |name: &str| meta.annotations.as_ref()?.get(name);
+    let pod = Pod {
+        uid: meta.uid.clone().filter(|uid| !uid.is_empty())?,
+        created: meta
+            .creation_timestamp
+            .as_ref()
+            .map_or(0, |t| t.0.as_second()),
+        application: annotation(APPLICATION_MARK)
+            .filter(|name| valid_subdomain(name))
+            .cloned(),
+        receiver: label(RECEIVER_MARK),
+        plain_probes: annotation(PLAIN_PROBES_ANNOTATION)
+            .map(|list| list[..list.floor_char_boundary(PLAIN_PROBES_MAX)].to_string()),
+        owner: meta
+            .owner_references
+            .iter()
+            .flatten()
+            .find(|o| o.controller == Some(true))
+            .and_then(owner),
+        template_hash: label(DEPLOYMENT_HASH_LABEL),
+        rollout_hash: label(ROLLOUT_HASH_LABEL),
+        gateway: label(GATEWAY_LABEL),
+    };
+    Some((key, pod))
+}
+
+fn owner(reference: &OwnerReference) -> Option<Owner> {
+    let kind = match reference.kind.as_str() {
+        "ReplicaSet" => OwnerKind::ReplicaSet,
+        "StatefulSet" => OwnerKind::StatefulSet,
+        _ => return None,
+    };
+    let apps = reference.api_version.starts_with("apps/");
+    (apps && valid_subdomain(&reference.name)).then(|| Owner {
+        kind,
+        name: reference.name.clone(),
+    })
 }

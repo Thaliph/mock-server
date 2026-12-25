@@ -1150,6 +1150,7 @@ rule_verbs() { # rule_verbs <resource>: the verbs of the rules that name the res
 for resource in services endpointslices mimicconfigs mimicworkloads referencegrants deployments; do
   [[ $(rule_verbs "$resource") == get,list,watch ]] || fail "msh_29: the controller does not have exactly get, list, watch on $resource"
 done
+[[ $(rule_verbs pods) == list,watch ]] || fail "msh_29: the controller does not have exactly list and watch on pods"
 [[ $(rule_verbs mimicconfigs/status) == patch ]] || fail "msh_29: the controller does not have exactly patch on mimicconfigs/status"
 [[ -z $(printf '%s\n' "$role" | yq -r '.rules[] | select(.resources[] == "secrets")') ]] \
   || fail "msh_29: the ClusterRole has a rule on secrets"
@@ -1191,6 +1192,16 @@ done
 for value in --set-string=mesh.tls.mode=off --set=mesh.tls.mode=false --set-json=mesh.tls.mode=false; do
   [[ $(mesh_env MIMIC_MESH_TLS "$value") == off ]] || fail "mtl_49: $value does not render MIMIC_MESH_TLS=off"
 done
+# The metadata of a pod gives its application: one rule on pods, only with the mesh, and none on the owners of a pod or on its
+# service account. A rule with `*` would pass by name.
+mtl_49_rules() { # mtl_49_rules <render file>: the rules of the controller that can touch a pod, an owner or a service account
+  yq -o=json -I=0 'select((.kind == "ClusterRole" or .kind == "Role") and .metadata.name == "mimic-controller") | .rules[]' "$1" \
+    | jq -c 'select(any(.resources[]; test("^(pods|serviceaccounts|replicasets|statefulsets|rollouts)(/|$)|[*]")) or any(.apiGroups[], .verbs[]; . == "*"))'
+}
+[[ $(mtl_49_rules "$tmp/default.yaml") == '{"apiGroups":[""],"resources":["pods"],"verbs":["list","watch"]}' ]] \
+  || fail "mtl_49: the controller does not have exactly list and watch on pods: $(mtl_49_rules "$tmp/default.yaml")"
+render --set mesh.enabled=false > "$tmp/mtl-49-off.yaml"
+[[ -z $(mtl_49_rules "$tmp/mtl-49-off.yaml") ]] || fail "mtl_49: with mesh.enabled=false the controller has a rule: $(mtl_49_rules "$tmp/mtl-49-off.yaml")"
 mtl_49_refuse() { # mtl_49_refuse <message> <mode> [helm flags...]
   local want=$1 mode=$2; shift 2
   if render --set-json "mesh.tls.mode=$mode" "$@" > /dev/null 2> "$tmp/mtl-49-err"; then fail "mtl_49: mesh.tls.mode=$mode is rendered ($*)"; fi
@@ -1204,7 +1215,7 @@ for variant in true false; do
     mtl_49_refuse "mesh.tls.mode must be off" "$mode" --set mesh.enabled=$variant
   done
 done
-echo "mtl_49: the Secret of the mesh authority is kept and has no data; only the mode off is rendered"
+echo "mtl_49: the Secret of the mesh authority is kept and has no data; only the mode off is rendered; list and watch on pods only with the mesh"
 
 # MTL-36 (spec §7.13 "Marks"): the policy mimic-mesh-marks exists only with the mesh on, denies, fails closed, and leaves out the
 # namespaces that the webhook leaves out. scripts/e2e.sh tests its expressions.
