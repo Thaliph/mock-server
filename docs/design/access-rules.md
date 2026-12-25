@@ -1,7 +1,7 @@
 # Access rules between applications
 
 > Status: **design, 2026-12-25**. Nothing is built or measured. The observable contract is `docs/SPEC.md` §7.14, with the
-> criteria §12.59 (`AZP-01` to `AZP-34`), the items (§7.14) of §11.1 and the rows F-19 to F-21 of §11.2. The threats are T-33 to
+> criteria §12.59 (`AZP-01` to `AZP-35`), the items (§7.14) of §11.1 and the rows F-19 to F-21 of §11.2. The threats are T-33 to
 > T-37 and D-28 and D-29 of `docs/security/THREAT_MODEL.md`. The spec is the source of truth. If this page and the spec do not
 > agree, the spec is correct.
 
@@ -49,9 +49,9 @@ The words of the rules follow Istio and Linkerd where the meaning is equal: perm
 the traffic ([Istio dry run](https://istio.io/latest/docs/tasks/security/authorization/authz-dry-run/),
 [Linkerd policy](https://linkerd.io/2/reference/authorization-policy)). Gateway API has no stable resource for this need.
 
-**A rule for the format.** An older schema of the CRD removes a field that it does not know. For an access rule, a condition that is
-removed makes the rule wider. Thus a later version must not add a condition as an optional field of an existing item. It adds a new value of
-`from[].type`, or a field that an older controller refuses.
+**A rule for the format.** The API server removes a field that the schema does not know. For an access rule, a condition that is
+removed makes the rule wider, and the user sees nothing. The cause can be a typing error, or a new field with an older version. Thus the
+schema keeps unknown fields, and the controller refuses the object. An enforced policy that is refused still closes.
 
 ## 3. Data flow
 
@@ -83,7 +83,7 @@ only. Thus the cost of a request does not depend on the other callers.
 
 | Object | Change |
 |---|---|
-| CRD `mimicaccesspolicies.mimic.platform.io` | New, `v1alpha1`, a template of the chart, kept on uninstall |
+| CRD `mimicaccesspolicies.mimic.platform.io` | New, `v1alpha1`, a template of the chart, only with `mesh.enabled`, kept on uninstall |
 | ClusterRole of the controller | `get`, `list`, `watch` on `mimicaccesspolicies`, `patch` on `mimicaccesspolicies/status`. Only with `mesh.enabled` |
 | Valkey | One hash for each namespace, `mimic:v1:{<ns>}:mesh-access` |
 
@@ -99,35 +99,39 @@ writes; the header `Mimic-Mesh-Access`. **Secrets:** none is new.
 |---|---|---|---|
 | In a pod, calls an application that it does not need | Each call is accepted | The receiver refuses it (AZP-01, AZP-19, AZP-20) | It can do what its own application is permitted to do |
 | In a pod, bypasses its sidecar | — | It is a plain client (AZP-19) | A rule with `Plain` also permits it |
-| In a permitted application, hides a path or a second request | — | Ambiguous paths hold for no path rule, and strict heads (AZP-03, AZP-21, AZP-22) | An app that decodes a path two times, or reads the path in a header |
+| In a permitted application, hides a path or a second request | — | Ambiguous paths hold for no path rule, and strict heads (AZP-03, AZP-21, AZP-22, AZP-35) | An app that decodes a path two times, or reads the path in a header |
 | In the namespace, writes policies | — | RBAC. A policy never leaves its namespace (AZP-05) | It opens or closes each application of its namespace |
 | Stops the controller, or restarts a pod | — | The last sets stay, and an unknown set serves nothing (AZP-14, AZP-15) | A removed permission does not arrive during an outage |
 | Sends many refused calls, or writes large policies | — | A refusal reaches no app and takes no slot. Bounds, and limited log lines (AZP-06, AZP-24, AZP-29) | The CPU of the sidecar |
 
-**Security review triggers** of `policy.md`: authentication and namespace isolation (steps 1, 2, 3, 7, 8, 9); a parser of untrusted bytes and
-resource limits (steps 3, 4, 8). Each of these steps needs a `security-auditor` pass before its merge.
+**Security review triggers** of `policy.md`: authentication and namespace isolation (steps 1, 4, 6, 7, 8, 9); a parser of untrusted bytes and
+resource limits (steps 2, 3, 8). Each of these steps needs a `security-auditor` pass before its merge.
 
 ## 7. Delivery steps
 
-Each step is one pull request. They start after the step 19 of [`mesh-security.md`](mesh-security.md) §14. The steps 1 and 2 need
-only the names of the identities (its step 1), so they can start before. Three rules give the order:
+Each step is one pull request. They start after the step 19 of [`mesh-security.md`](mesh-security.md) §14. The steps 1 and 2 are
+pure code, so they can start before. Four rules give the order:
 
 1. The report is complete before the first refusal exists.
-2. The CRD refuses `enforce` until each refusal of §7.14 is delivered. Thus no user has a policy that says `enforce` and does nothing.
-3. A sidecar asks format 3 only when it applies the sets.
+2. The chart renders the CRD in the step 4. No release has the step 4 without the step 5. Thus each accepted policy has a report and a true
+   condition `Applied`. If the step "Prepare" of the stable custom resources (§7.16 of the specification) is on `main` before the step 4,
+   the CRD also lists `v1` with `served: false`.
+3. The CRD refuses `enforce` until the step 11, when each refusal of §7.14 is delivered.
+4. A sidecar of the steps 5 to 9 sends `enforces=0`. The step 10 changes it to `1`. Thus a pod that did not restart after the step 11 does not
+   count as protected.
 
 | Step | Work | Criteria |
 |---|---|---|
-| 1 | `mesh::access` in `mimic-core`: the sets and the two decisions | AZP-01 to AZP-04 |
-| 2 | The CRD with `report` only, its RBAC, the selection, the watch, the condition `Accepted` | AZP-05 to AZP-10, AZP-28 (`Accepted`) |
-| 3 | View format 3 in `mimic-core` and in the controller, with its fuzz target | AZP-11, AZP-12, AZP-13 |
-| 4 | The sidecar reads format 3 and decides for the reported set: the access line, the metrics | AZP-14, AZP-16, AZP-29 (report) |
+| 1 | `mesh::access` in `mimic-core`: the sets, the two decisions, the selection | AZP-01 to AZP-06 |
+| 2 | View format 3 in `mimic-core`, with its fuzz target | AZP-11 |
+| 3 | The sidecar reads format 3 and decides for the reported set: the access line, the metrics | AZP-14, AZP-16, AZP-29 (report) |
+| 4 | The CRD with `report` only, its RBAC, the watch, format 3 in the controller, the condition `Accepted` | AZP-07, AZP-08, AZP-09, AZP-10, AZP-12, AZP-13, AZP-28 (`Accepted`) |
 | 5 | The header, its store, `GET /v1/mesh/access`, the condition `Applied` | AZP-27, AZP-28 |
 | 6 | The unknown rules and the readiness. The waits after `off` | AZP-15, AZP-18 |
 | 7 | The enforced set for a connection | AZP-17, AZP-19 |
-| 8 | The enforced set for a request: the `403`, the strict heads, the upgrades, the order with the load marker and the admission | AZP-20, AZP-21, AZP-22, AZP-24, AZP-29 (refusals) |
+| 8 | The enforced set for a request: the `403`, the strict heads, the upgrades, the order with the load marker and the admission | AZP-20, AZP-21, AZP-22, AZP-24, AZP-29 (refusals), AZP-35 |
 | 9 | The change of a set on open connections | AZP-23 |
-| 10 | The caller and the load generator | AZP-25, AZP-26 |
+| 10 | The caller and the load generator. `enforces=1` | AZP-25, AZP-26, AZP-27 (`enforces`) |
 | 11 | The CRD accepts `enforce`. The e2e tests | AZP-07 (`enforce`), AZP-09 (removed), AZP-30, AZP-31 |
 | 12 | The upgrade and return test, the benchmark, the user page | AZP-32, AZP-33, AZP-34 |
 
