@@ -1861,6 +1861,8 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
 - `GET /v1/workloads/<deployment>/egress?format=1` (F9), `format=2` (F14): the deployment's
   egress set, with `ETag` and `304`, under the memory bounds of §7.7. It shares the admission, authentication
   and `TokenReview` limits above; it has no body.
+- (From §7.15) The two mesh view routes of a workload also read the header `Mimic-Mesh-Destinations` with format 2. The list of its
+  addresses is a part of the key of the view cache.
 - `GET /v1/workloads/<deployment>/mesh?format=1` (M1, #441): the mesh view of §7.9 for the
   caller's own deployment, with `ETag` and `Content-Type: application/json`. Same admission,
   authentication and authorisation as the egress pull (the namespace comes from the token, a pod
@@ -6754,6 +6756,9 @@ This section makes the calls between namespaces part of the mesh by default. The
 the behaviour. The text "from §7.15" in another section marks a rule that this section changes. This section needs view
 format 2 and the common dial of §7.13.
 
+**To confirm.** The maintainer must confirm that each namespace is open by default, before the step that changes the default
+(XNS-22).
+
 **Out of scope.** A refusal of a caller is an authorization policy, not a rule of this section. This section does not change the
 backends of an `HTTPRoute`: a backend or a mirror in another namespace still needs a `ReferenceGrant` (§7.9 "Routes").
 The gateway and the load generator do not use this section.
@@ -6768,7 +6773,7 @@ with a `ReferenceGrant`. An *asked address* is an IP address that a sidecar send
   | Value | Result |
   |---|---|
   | `cluster` (default) | The rules of this section apply. |
-  | `namespace` | The scope of §7.9 applies, with no change. Each namespace is closed. The views have no `ranges` and no `asked`. |
+  | `namespace` | The scope of §7.9 applies, with no change. Each namespace is closed. An answer to the header has an empty `ranges` and an empty `asked`. |
 
   Until XNS-22 is delivered, the default is `namespace`. Until XNS-19 is delivered, the render of the chart fails and the
   controller exits 2 for `cluster`.
@@ -6795,9 +6800,11 @@ The view does not hold each Service of the cluster. A sidecar asks for an addres
   `Mimic-Mesh-Destinations`. Its value is the list of the asked addresses, separated by `,`, in address order. The value
   is empty when the sidecar asks for none.
   - An IPv6 address has the form of RFC 5952. An IPv4-mapped address has its IPv4 form.
-  - The list has at most 256 different addresses, and the header at most 12 KiB. The controller answers `400` to another value.
+  - The list has at most 256 different addresses, and the header at most 12 KiB. The controller
+    ignores another value, answers as to a request with no header, and writes one WARN `mesh destinations header refused` for
+    each workload and process.
   - The controller parses the header only after the authentication and the authorisation of §7.2.
-  - The controller ignores the header with the scope `namespace`, with format 1 and on the gateway route.
+  - The controller ignores the header with format 1 and on the gateway route.
 - **Added fields.** Only an answer to a request with the header can have these two fields. Thus an older sidecar, which refuses
   an unknown field, never receives them:
 
@@ -6809,10 +6816,13 @@ The view does not hold each Service of the cluster. A sidecar asks for an addres
   ```
 
 - **`ranges`.** It tells the sidecar which addresses can be in the cluster. The sidecar asks for no other address, so a call to
-  the internet never waits.
+  another address never waits.
   - It holds the `/16` of each IPv4 address and the `/48` of each IPv6 address of these objects: the ClusterIPs of each
     Service, and the endpoints of each EndpointSlice of the cluster. Loopback and link-local addresses are left out.
-  - The list is sorted, with no duplicate. With more than 64 prefixes, it is `["0.0.0.0/0","::/0"]`.
+  - The endpoints of one namespace give at most 16 prefixes, the first ones in address order. Thus one namespace cannot make
+    each address a possible address of the cluster.
+  - The list has at most 256 prefixes. Above this number, the prefixes of ClusterIPs come first, then those that the most
+    namespaces give, then the address order. The list is sorted, with no duplicate.
   - It includes the closed namespaces. It names no namespace and no Service.
 - **`asked`.** It holds one item for each address of the header, and no other item. The first row that applies decides:
 
@@ -6824,10 +6834,14 @@ The view does not hold each Service of the cluster. A sidecar asks for an addres
   | 4 | an endpoint of a shared Service of another namespace, headless or not | `pod` |
   | 5 | anything else | `none` |
 
+  A `pod` with more than 64 ports, or with more than 8 applications on one port, has the result `conflict` and no `ports`.
+
   A closed namespace gives the same answer as an address that does not exist.
 - **Services.** The Service of row 2 or 3 joins the scope of the view as a declared destination does. Its ports, endpoints,
   policy, routes, identities and pending addresses follow §7.9 and §7.13. In the order of the bounds, these Services come after the
   declared destinations and before the route closure, in key order.
+- **Bounds.** The bytes of `ranges` and `asked` count in `MIMIC_MESH_MAX_VIEW_BYTES`. The controller reserves 32 KiB for them before
+  the first Service. An item with `ports` that does not fit in the bytes that stay after the asked Services gets `left-out`.
 - **Pods.** `ports` gives one item for each port of these endpoints. The item is the first of these that applies:
   1. `applications`: the applications of the marked pods, from "Join" of §7.13, sorted, 1 to 8;
   2. `pending: true`: one of the pods is not in the pod cache;
@@ -6835,33 +6849,38 @@ The view does not hold each Service of the cluster. A sidecar asks for an addres
 
   A port with only unmarked endpoints of Services that are not strict has no item. When two namespaces hold the address, their
   applications are together in one item.
-- **`View::from_json`** refuses `asked` without `ranges`, more than 256 items or 64 prefixes, an unknown `result`, `ports` on a
+- **`View::from_json`** refuses `asked` without `ranges`, more than 256 items or 256 prefixes, more than 64 ports in one item, an unknown `result`, `ports` on a
   result other than `pod`, an item with none or two of its three fields, and an application that is not valid.
 - **Long-poll.** The request has a new list, so the `ETag` changes, and the controller answers at once (§7.2). `asked` is a part
-  of the view: when an address changes its owner, a held request gets a new view.
+  of the view: when an address changes its owner, a held request gets a new view. A change of `ranges` also gives each sidecar a new view.
 
 #### The sidecar
 
 - **When it asks.** The sidecar asks for the address of an outbound connection when all these conditions are true:
   1. the view has `ranges`, and one prefix holds the address;
-  2. the view gives no fact on the address: it is no ClusterIP, no endpoint, no entry of `identities` or `pending`, and no
-     asked address;
-  3. the port is not 15100;
-  4. §8 permits a real connection. In `mock`, a mocked call asks for nothing.
+  2. the address is no asked address, and no ClusterIP of the view;
+  3. no entry or endpoint of the view counts for this address and this port. An entry or an endpoint of the caller's namespace
+     counts for each port. For another namespace, the rule 3 of "Two namespaces" of §7.13 gives the ports;
+  4. the address is not that of the own pod, and the port is not 15100;
+  5. §8 permits a real connection. In `mock`, a mocked call asks for nothing.
 
   With the mode `off` and `"mesh": false`, the sidecar asks for nothing.
 - **How it asks.** The sidecar adds the address to its list, ends its held request, and sends a new one. New addresses less than
-  100 ms after the last request go together in the next request. After a failed pull, the delays of §7.9 apply.
+  250 ms after the last request go together in the next request. After a failed pull, a new address does not wait for the end of
+  the delay of §7.9: the sidecar sends the request 1 s after the failure, or after the `Retry-After`.
 - **The first connection.** The mode of §7.13 decides:
 
   | Mode | The connection |
   |---|---|
   | `off` | It does not wait. It goes to the original destination, as an `unscoped` connection of §7.9. The next connections use the answer. |
-  | `permissive` | It waits for the answer, for at most `MIMIC_MESH_CONNECT_TIMEOUT`. With no answer, it goes to the original destination as plain. If the last pull failed, it does not wait. |
-  | `strict` | It waits in the same way. With no answer, it fails as a "Failure seen by the app" of §7.13. |
+  | `permissive` | It waits for the answer, for at most `MIMIC_MESH_CONNECT_TIMEOUT`. With no answer, it goes to the original destination as plain. |
+  | `strict` | It waits for at most the same time. With no answer, it fails as a "Failure seen by the app" of §7.13. |
 
-  Each connection to an address with no answer does this. One request asks for the address, for all of them.
-- **After the answer.** These rows come before the row 13 of the table "Decision" of §7.13:
+  Each connection to an address with no answer does this. One request asks for the address, for all of them. After such a wait
+  ended with no answer, the next connections to this address do not wait, until the sidecar accepts a view: in `permissive` they
+  are plain, and in `strict` they fail. The sidecar continues to ask.
+- **After the answer.** In `off`, row 1 of the table "Decision" of §7.13 applies: an asked Service is in scope, and each other
+  address does as an `unscoped` connection. In `permissive` and `strict`, these rows come before row 13 of this table:
 
   | `result` | The connection |
   |---|---|
@@ -6871,14 +6890,21 @@ The view does not hold each Service of the cluster. A sidecar asks for an addres
   | `pod`, the port has `strict` | Refused. |
   | `pod`, the port has no item | Row 13 applies. |
   | `none` | Row 13 applies. |
-  | `left-out` | In `off` and `permissive`, row 13 applies. In `strict`, the connection fails. |
+  | `conflict` | It fails. It never becomes plain. |
+  | `left-out` | In `permissive`, row 13 applies. In `strict`, the connection fails. |
 
 - **Bound of the list.** The list has at most 256 addresses. When it is full, a new address can replace an address that
   has no open connection and had no new connection for 10 min. The sidecar replaces the one with the oldest last connection. If
   there is none, the sidecar does not ask, and treats the new address as `left-out`. It writes one WARN `mesh destinations over limit` for each streak.
 - **Saved view.** `state/mesh.json` holds `ranges` and `asked`. At start, the list is the addresses of the saved `asked`.
 - **Stale view.** The last answers stay in use, as the entries of §7.13 "Stale view".
-- **Versions.** An older controller ignores the header and sends no `ranges`. Then the sidecar asks for nothing, and §7.9 applies.
+- **Versions.** An older controller ignores the header and sends no `ranges`. If the sidecar never held `ranges`, it asks for
+  nothing, and §7.9 applies.
+- **A view without `ranges` after a view with `ranges`.** An older replica, or a view of format 1, can cause it. In `off`, the sidecar
+  uses the new view alone. In `permissive` and `strict`, it keeps the last `ranges` and `asked`, and the asked Services with
+  their identities and pending addresses. A new address then has no answer. Only a view with `ranges`, also an empty one,
+  replaces them. An empty `ranges` is thus the explicit answer of the scope `namespace`.
+- **Return to an older version.** The procedure of §7.13 applies: the mode becomes `off` first.
 
 #### What changes for a user
 
@@ -7466,9 +7492,11 @@ random numbers it hands to the draw.
   |---|---|---|
   | `mesh destination not answered` | WARN (sidecar), once for each streak of `timeout` | `address`, `mode` |
   | `mesh destinations over limit` | WARN (sidecar), once for each streak | `limit` |
+  | `mesh destinations header refused` | WARN (controller), once for each workload and process | `namespace`, `workload` |
 
   In `mimic_mesh_tls_connections_total`, a connection to an asked address counts as follows. A mesh connection counts `mtls` or
-  `failed`. A connection that §7.15 refuses, or that fails in `strict` with no answer or with `left-out`, counts `refused`. A
+  `failed`. A connection that §7.15 refuses, that has the result `conflict`, or that fails in `strict` with no answer or with `left-out`, counts
+  `refused`. A
   connection that row 13 decides is not counted.
 
   The `process_*` names and help texts are those of the Prometheus client libraries, without the
@@ -9726,12 +9754,19 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
 - (§7.15) **The routing objects of a Service reach the callers of each namespace.** A user who can write a `MimicConfig` or a
   producer route in a namespace changes the calls of the other namespaces to its own Services only. This user already controls
   the pods of these Services.
-- (§7.15) **A user who can write EndpointSlices can stop direct calls between other namespaces.** An EndpointSlice of an open
-  namespace can hold a false address. A direct call to this address and port then fails: it never becomes plain because of the
-  false entry. An address of the caller's namespace and a call to a ClusterIP are not concerned. Kubernetes does not give the
+- (§7.15) **A user who can write EndpointSlices can stop direct calls of other namespaces.** An EndpointSlice of an open
+  namespace can hold a false address, also one of the internet. A direct call to this address then fails: it never
+  becomes plain because of the false entry. With 16 false prefixes at most, the first calls to these prefixes also wait. An address of the caller's namespace and a call to a ClusterIP are not concerned. Kubernetes does not give the
   write on EndpointSlices to the roles `edit` and `admin` of a new cluster.
 - (§7.15) **In `permissive`, a silent controller gives plain traffic to a new address.** The sidecar does not know that the pod
   accepts mesh connections. This concerns only an address that this pod did not call before. `strict` refuses the call.
+- (§7.15) **An old answer can be wrong while the controller is silent.** The answer `none`, or a `pod` with no item for the port,
+  stays in use with a stale view and after a restart of the container. If a marked pod gets this address later, the call is
+  plain, also in `strict`. The same is true for a short time when the watch of the EndpointSlices is late. A refusal would stop the
+  calls to each machine outside the mesh in the same prefix. A call to a ClusterIP with the answer `service` is not concerned.
+- (§7.15) **A direct call to a port that no EndpointSlice names is plain.** This is true for a marked pod of another
+  namespace, also in `strict`. A strict receiver refuses this call, but the first bytes were sent. A Service with this port
+  corrects it.
 - (§7.15) **A new address range is unknown until the next view.** When the cluster gives its first address in a new `/16` or `/48`,
   a sidecar with an older `ranges` takes this address as external. A call to it is plain, and a strict receiver refuses it. This
   ends when the sidecar gets the next view.
@@ -9782,7 +9817,7 @@ label `enabled`. Commands and names assume the release `mimic` in the namespace 
 | F-16 | (From §7.13) The Secret of the mesh authority is emptied, lost or not valid. | The controller: the check of each 60 s. | Running sidecars keep their certificates, and encrypted calls continue for at least 16 h. A new or restarted pod is not ready. Thus a rollout of a gateway does not end, and `Programmed` can stay `False` with `rollout in progress` (#865). Later, calls between marked pods fail with `503`. No call becomes plain. The controller makes no second authority. | Restore the Secret from a backup. Without a backup, empty the Secret and remove the record, then restart each injected workload (§7.13 "The mesh authority"). With `unread`, correct the access to the two Secrets. | ERROR `mesh authority not ready` with `reason`. `mimic_mesh_ca_ready` is 0. Sidecar WARN `mesh certificate request failed`. | none: the user page comes with MTL-51. | MTL-06, MTL-09, MTL-11 | — |
 | F-17 | (From §7.13) The controller is unavailable (F-03) while the mode is `permissive` or `strict`. | The sidecars: the pulls and the certificate requests fail. | Calls to marked pods stay encrypted, with the last known identities. An injected pod that restarts its sidecar is not ready. A new gateway pod is not ready, so a rollout of a gateway does not end. `Programmed` can stay `False` with `rollout in progress` (#865). New pods have no sidecar (F-03): a strict receiver refuses them. In `strict`, a sidecar that restarts with no saved view closes each outbound connection after 10 s. A Service that had no endpoint stays closed. After 16 h or more, the certificates expire, and calls between marked pods get `503`. | Restore the controller. The sidecars renew with no restart. Restart the pods without a sidecar (F-03). | WARN `mesh certificate request failed`, then ERROR `mesh certificate expired`. `mimic_mesh_certificate_expiry_timestamp_seconds`. `mimic_mesh_view_age_seconds` increases. | none: the user page comes with MTL-51. | MTL-09, MTL-12, MTL-25, MTL-28, MTL-34 | — |
 | F-18 | (From §7.13) The webhook CA changes: its Secret is emptied or lost (INJ-10). | The sidecars: the certificate of the sidecar API does not verify. | The view, the reports and the renewals of the running sidecars stop. The traffic then does as in F-17. | Restart each injected workload in less than 16 h. | The same as F-17, on each running sidecar, while the controller is Ready. | none: the user page comes with MTL-51. | MTL-09, MTL-28; §11.1 "A new webhook CA stops the renewals" | — |
-| F-22 | (From §7.15) The controller does not answer when an app calls an address of another namespace for the first time. | The sidecar: the pull fails, or no answer comes in `MIMIC_MESH_CONNECT_TIMEOUT`. | Addresses that the sidecar asked for before do not change. In `off` and `permissive`, the call goes to its original destination as plain. In `strict`, the call fails: HTTP gets `503` `connect-failed`. | Restore the controller. The next connection gets the answer, with no restart. | WARN `mesh destination not answered`. `mimic_mesh_unknown_connections_total{result="timeout"}`, or `not_waited` when the last pull failed. | none: the user page comes with XNS-22. | XNS-11, XNS-12 | — |
+| F-22 | (From §7.15) The controller does not answer when an app calls an address of another namespace for the first time. | The sidecar: the pull fails, or no answer comes in `MIMIC_MESH_CONNECT_TIMEOUT`. | Addresses that the sidecar asked for before do not change. In `off` and `permissive`, the call goes to its original destination as plain. In `strict`, the call fails: HTTP gets `503` `connect-failed`. | Restore the controller. The sidecar gets the answer with its next accepted view, with no restart. | WARN `mesh destination not answered`. `mimic_mesh_unknown_connections_total{result="timeout"}`, then `not_waited`. | none: the user page comes with XNS-22. | XNS-11, XNS-12 | — |
 | F-23 | (From §7.15) An app calls more than 256 addresses of other namespaces in 10 min. | The sidecar: its list is full. | The other addresses are outside the mesh. In `off` and `permissive`, their calls are plain. In `strict`, they fail. | Call Services and not pod addresses, or take the sidecar off this client. | WARN `mesh destinations over limit`. `mimic_mesh_unknown_connections_total{result="over_limit"}`. | none: the user page comes with XNS-22. | XNS-14 | — |
 | F-24 | (From §7.15) An operator closes a namespace that has `strict` workloads. | The receivers: they refuse plain connections. | Calls from the other namespaces fail with a reset. In `mock`, mocked calls do not change. | Open the namespace, or add a `ReferenceGrant` for each caller namespace. | On the receiver, WARN `mesh plain connection refused` and `mimic_mesh_tls_connections_total{direction="inbound",result="refused"}`. On the caller, `mimic_mesh_unscoped_connections_total` increases. | none: the user page comes with XNS-22. | XNS-02, XNS-20 | — |
 <!-- fmm-table:end -->
@@ -12285,33 +12320,38 @@ scope `cluster` to their tests:
 |---|---|---|
 | An open namespace consents with no `ReferenceGrant`. | MSH-02, MSH-03, MSH-04, MSH-16 | XNS-01 |
 | The view also holds the Services of the asked addresses. | MSH-01 | XNS-04 |
-| The flag `declared` of the map. | EXP-23 | XNS-03 |
+| The flag `declared` of the map. | EXP-19, EXP-23 | XNS-03 |
+| The header on the mesh route. | MSH-19 | XNS-08 |
+| A change in another namespace can wake a held request, and pods with different lists have different views. | MSH-21, MSH-26 | XNS-09, XNS-18 |
+| A call to an undeclared Service of another namespace is in scope. | MSH-41 | XNS-19 |
 | A connection to an address of `ranges` can wait. | MSH-38, MTL-30 | XNS-10 |
 
 | ID | Criterion |
 |---|---|
 | XNS-01 | **U** (`mimic-core` `mesh::policy`). The consent of §7.15 is one pure function. The test holds each combination of: the scope, the caller's namespace or another one, open or closed, with and without a grant, and the CRD `ReferenceGrant` absent. <ul><li>`default/kubernetes` is not shared without a grant.</li><li>With the scope `namespace`, the result is that of §7.9 for each input.</li><li>A declared destination in an open namespace is in the view with no grant, and `ResolvedRefs` is `True`. In a closed namespace, it is `RefNotPermitted`, also when the Service does not exist.</li><li>A backend and a mirror of an `HTTPRoute` in an open namespace are still `RefNotPermitted` without their grant.</li></ul> |
 | XNS-02 | **U** (`mesh::view`). A closed namespace gives nothing. For an address of a Service, of a headless Service and of a pod of a closed namespace, the bytes of the view are those for an address that does not exist, but for the address itself. Its addresses count in `ranges`. |
-| XNS-03 | **U** (`mimic-core` `ui::map`). With the scope `cluster`, an edge to a Service of an open namespace is not flagged. An edge to a closed namespace is `"declared": false`. With the scope `namespace`, the output is the same bytes as before. |
+| XNS-03 | **U** (`mimic-core` `ui::map`). With the scope `cluster`, an edge to a Service of an open namespace is not flagged. An edge to a closed namespace is `"declared": false` with no grant, and is not flagged with a grant. With the scope `namespace`, the output is the same bytes as before. |
 | XNS-04 | **U** (`mesh::view`). Each row of the table `asked` gives its result. <ul><li>A ClusterIP brings its Service, with the ports, the endpoints, the policy, the routes and the identities that a declared destination has. Two ClusterIPs of one Service (IPv4 and IPv6) bring it once.</li><li>Consumer routes of the caller's namespace win over producer routes, as in RTE-07.</li><li>`asked` has each address of the list and no other.</li><li>The output is the same bytes for each order of the inputs.</li></ul> |
-| XNS-05 | **U** (same). The item of a port of a `pod` is, in this order, `applications`, `pending`, `strict`, or absent. <ul><li>Two open namespaces hold one address and port, with two marked pods: the item has the two applications. With one marked and one unmarked or unknown pod, it has the application of the marked one.</li><li>With nine applications, the item has the first eight in byte order.</li><li>An address that an EndpointSlice of the caller's namespace holds gives `none`, and the entries of the caller's namespace do not change.</li></ul> |
-| XNS-06 | **U** (same). `ranges` holds the prefixes of §7.15, sorted and with no duplicate, for IPv4, IPv6 and IPv4-mapped addresses. Loopback and link-local addresses give none. 64 prefixes give 64 items. 65 prefixes give `0.0.0.0/0` and `::/0`. A new pod or Service in a known prefix does not change the bytes. |
-| XNS-07 | **U** (same). In the bounds of §7.9, the order is: own Services, declared destinations, asked Services, route closure. An asked Service that does not fit is `left-out`, and it counts in `truncated`. `from_json` refuses each case of §7.15. It accepts each view that `build` gives (property). |
-| XNS-08 | **I** (controller router, fake `TokenReview`). The header `Mimic-Mesh-Destinations` with format 2 gives `ranges` and `asked`. <ul><li>An empty header gives `ranges` and an empty `asked`. No header, format 1, the scope `namespace` and the gateway route give neither field, and the bytes of before.</li><li>256 IPv6 addresses of the longest form are accepted. Each of these gets `400`: 257 addresses, a duplicate, a wrong order, a name, a port, a header over 12 KiB, two headers.</li><li>A caller with no valid token gets `401` for each of these values.</li></ul> |
-| XNS-09 | **I** (same, held requests). A request with one more address and the current `ETag` is answered at once. A held request with an address that has the result `none` gets a new view when a new Service of an open namespace takes this address. It gets one when the Service is deleted. |
-| XNS-10 | **I** (sidecar binary, fake controller, marked fake pods that record the first bytes). In `permissive` and in `strict`, the app calls a ClusterIP and a pod address of another namespace for the first time. The controller answers after 300 ms. <ul><li>No plain byte leaves, and the call succeeds on a mesh connection.</li><li>20 connections at once to one address cause one request. A second call causes none.</li><li>The same is true for each path of MTL-24 that opens a real connection.</li><li>A call to an address outside `ranges`, and to the port 15100, does not wait and causes no request.</li></ul> |
-| XNS-11 | **I** (same). The controller holds the request with the new address and gives no answer. <ul><li>In `permissive`, the call reaches its original destination as plain after `MIMIC_MESH_CONNECT_TIMEOUT`. When the last pull failed, it does so with no wait.</li><li>In `strict`, HTTP gets `503` `connect-failed`, another protocol gets a reset, and the destination gets no connection.</li><li>An address with an older answer continues to work in the two modes, also with a stale view.</li><li>The WARN `mesh destination not answered` is written once for each streak.</li></ul> |
+| XNS-05 | **U** (same). The item of a port of a `pod` is, in this order, `applications`, `pending`, `strict`, or absent. <ul><li>Two open namespaces hold one address and port, with two marked pods: the item has the two applications. With one marked and one unmarked or unknown pod, it has the application of the marked one.</li><li>Eight applications and 64 ports give a `pod`. Nine applications on one port, or 65 ports, give `conflict`.</li><li>An address that an EndpointSlice of the caller's namespace holds gives `none`, and the entries of the caller's namespace do not change.</li></ul> |
+| XNS-06 | **U** (same). `ranges` holds the prefixes of §7.15, sorted and with no duplicate, for IPv4, IPv6 and IPv4-mapped addresses. Loopback and link-local addresses give none. One namespace with endpoints in 17 prefixes gives 16 of them. With 257 prefixes, the list has 256, and it holds each prefix of a ClusterIP. A new pod or Service in a known prefix does not change the bytes. |
+| XNS-07 | **U** (same). In the bounds of §7.9, the order is: own Services, declared destinations, asked Services, route closure. An asked Service that does not fit is `left-out`, and it counts in `truncated`. A `pod` item that does not fit is `left-out`. With 256 items of the largest form, the view is not over its bytes. `from_json` refuses each case of §7.15. It accepts each view that `build` gives (property). |
+| XNS-08 | **I** (controller router, fake `TokenReview`). The header `Mimic-Mesh-Destinations` with format 2 gives `ranges` and `asked`. <ul><li>An empty header gives `ranges` and an empty `asked`. No header, format 1 and the gateway route give neither field, and the bytes of before. The scope `namespace` gives the two fields, empty.</li><li>256 IPv6 addresses of the longest form are accepted. Each of these gets the answer to a request with no header, and one WARN: 257 addresses, a duplicate, a wrong order, a name, a port, a header over 12 KiB, two headers.</li><li>A caller with no valid token gets `401` for each of these values.</li></ul> |
+| XNS-09 | **I** (same, held requests). A request with one more address and the current `ETag` is answered at once. A held request with an address that has the result `none` gets a new view when a new Service of an open namespace takes this address. It gets one when the Service is deleted. A held request with an empty list gets a new view when `ranges` changes. |
+| XNS-10 | **I** (sidecar binary, fake controller, marked fake pods that record the first bytes). In `permissive` and in `strict`, the app calls a ClusterIP and a pod address of another namespace for the first time. The controller answers after 300 ms. <ul><li>No plain byte leaves, and the call succeeds on a mesh connection.</li><li>20 connections at once to one address cause one request. A second call causes none.</li><li>The app calls the ClusterIP of a Service first, then the address of its pod on the port of another Service. The second call asks, and uses a mesh connection.</li><li>The same is true for each path of MTL-24 that opens a real connection.</li><li>A call to an address outside `ranges`, and to the port 15100, does not wait and causes no request.</li></ul> |
+| XNS-11 | **I** (same). The controller holds the request with the new address and gives no answer. <ul><li>In `permissive`, the call reaches its original destination as plain after `MIMIC_MESH_CONNECT_TIMEOUT`. The next call to this address does not wait. After the next accepted view, it uses the answer.</li><li>The last pull failed, and the controller works again. A new address causes a request 1 s after the failure, and its call succeeds.</li><li>In `strict`, HTTP gets `503` `connect-failed`, another protocol gets a reset, and the destination gets no connection.</li><li>An address with an older answer `service` or `pod` continues to use mesh connections in the two modes, also with a stale view.</li><li>The WARN `mesh destination not answered` is written once for each streak.</li></ul> |
 | XNS-12 | **I** (same). In `off`, the first call does not wait, and goes to the ClusterIP. The next connection is balanced on the pods of the Service. With `off` and `"mesh": false`, the header stays empty. |
 | XNS-13 | **I** (same). Each result of the table "After the answer" gives its connection, in `permissive` and in `strict`. For a `pod` with two applications, a certificate of each one is accepted, and one of a third application is refused. A refused handshake never gives plain. |
 | XNS-14 | **I** (same, controlled clock). With 256 addresses that had a connection in the last 10 min, the address 257 causes no request, and gives the result of `left-out`. The WARN is written once. After 10 min with no connection, the oldest address is replaced. An address with an open connection is never replaced. |
 | XNS-15 | **I** (same). After a restart of the container, the first request has the addresses of the saved view, and a call to one of them does not wait. A saved view of an older sidecar, with no `asked`, is read. |
-| XNS-16 | **I** (same). With a view without `ranges`, the sidecar asks for nothing, and each call does as in §7.9 and §7.13. |
+| XNS-16 | **I** (same). A sidecar that never held `ranges` gets views without this field: it asks for nothing, and each call does as in §7.9 and §7.13. A sidecar that held `ranges` then gets a view of format 1, and a view of format 2 without the field. In `permissive` and `strict`, an asked Service and an asked pod still get mesh connections, and no plain byte. After a view with an empty `ranges`, the sidecar drops the old answers. |
 | XNS-17 | **I** (sidecar binary in `mock`). A mocked call to another namespace causes no request. A passthrough call does as in XNS-10. In `discovery`, the recorded authority is that of the app. |
-| XNS-18 | **I** (hub, counted builds). 100 pods of 10 namespaces hold a view with asked addresses. <ul><li>A change of an EndpointSlice builds again only the views that read an object of its namespace, or that asked for one of its addresses.</li><li>Pods of one Deployment with one list share one build.</li><li>The cache stays in `MIMIC_MESH_VIEW_CACHE_BYTES` while one pod sends a new list in each request.</li></ul> |
-| XNS-19 | **E** (kind, two own namespaces, no `MimicConfig` and no `ReferenceGrant`, `mesh.scope: cluster`). A client of the first namespace calls a Service and a headless StatefulSet pod of the second one. <ul><li>In `permissive`, a capture on the pod interfaces holds no canary of these calls, also for the first call.</li><li>In `strict`, the calls succeed.</li><li>300 requests reach each of 3 replicas 100 ± 30 times.</li><li>A call to the API server and a call to a name outside the cluster succeed.</li></ul> |
+| XNS-18 | **I** (hub, counted builds). 100 pods of 10 namespaces hold a view with asked addresses. <ul><li>A change of an EndpointSlice builds again only the views that read an object of its namespace, or that asked for one of its addresses. A change of `ranges` builds each view again.</li><li>Pods of one Deployment with one list share one build.</li><li>The cache stays in `MIMIC_MESH_VIEW_CACHE_BYTES` while one pod sends a new list in each request.</li></ul> |
+| XNS-19 | **E** (kind, two own namespaces, no `MimicConfig` and no `ReferenceGrant`, `mesh.scope: cluster`). A client of the first namespace calls a Service of the second one, and a pod of a headless Service of a Deployment by its address. <ul><li>In `permissive`, a capture on the pod interfaces holds no canary of these calls, also for the first call.</li><li>In `strict`, the calls succeed.</li><li>300 requests reach each of 3 replicas 100 ± 30 times.</li><li>A call to the API server and a call to a name outside the cluster succeed.</li></ul> |
 | XNS-20 | **E** (`helm template`, `scripts/check-chart.sh`, and kind). The chart renders the two variables of §10.2 and no new RBAC rule. <ul><li>`MIMIC_MESH_CLOSED_NAMESPACES` holds `kube-system`, `kube-public`, `kube-node-lease` and the namespace of the release, with no duplicate. An unknown `mesh.scope` fails the render.</li><li>On kind, `mesh.closedNamespaces` holds the second namespace. A call to it is plain, and a `strict` receiver refuses it. After a `ReferenceGrant`, the call is a mesh connection.</li></ul> |
-| XNS-21 | **B** (`scripts/bench-controller.sh`). 1000 Services and 5000 pods in 50 namespaces, 2000 held requests with 20 asked addresses each, and a rolling restart of one Deployment of 50 pods. The report gives the CPU and the memory of the controller, the bytes sent, and p50 and p99 of the wait of a first call. It compares the scopes `namespace` and `cluster`. The numbers are published before the default changes. |
+| XNS-21 | **B** (`scripts/bench-controller.sh`). 1000 Services and 5000 pods in 50 namespaces, 2000 held requests with 20 asked addresses each, one time with one list for each Deployment and one time with one list for each pod, and a rolling restart of one Deployment of 50 pods. The report gives the CPU and the memory of the controller, the builds and the evictions of views, the bytes sent, and p50 and p99 of the wait of a first call. It compares the scopes `namespace` and `cluster`. The numbers are published before the default changes. |
 | XNS-22 | **D** and **E**. The default of `mesh.scope` becomes `cluster`. The golden render changes. The user pages and the release notes give the warning of §7.15 "What changes for a user", the closed namespaces, the return to `namespace`, and the limits of §11.1. |
+| XNS-23 | **E** (kind, own namespaces). A StatefulSet with the label `mesh` runs in the second namespace. A client of the first namespace calls one of its pods by the DNS name of the headless Service. The first call is a mesh connection, in `permissive` and in `strict`. |
+| XNS-24 | **I** (sidecar binary). Each `result` of `mimic_mesh_unknown_connections_total` counts its case, and `mimic_mesh_asked_addresses` is the length of the list. `mimic_mesh_tls_connections_total` counts the connections to asked addresses as §9 says. No label holds an address. |
 
 ## 13. Test strategy
 
