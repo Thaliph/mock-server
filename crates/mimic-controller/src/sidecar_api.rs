@@ -457,6 +457,12 @@ pub fn router(api: Arc<SidecarApi>) -> Router {
             certificate::ENDPOINT,
             any(
                 |State(api): State<Arc<SidecarApi>>, request: axum::extract::Request| async move {
+                    if api.certificates.is_none() {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    if request.method() != Method::POST {
+                        return (StatusCode::METHOD_NOT_ALLOWED, [(ALLOW, "POST")]).into_response();
+                    }
                     let peer = request.extensions().get::<Peer>().map(|peer| peer.0);
                     let headers = request.headers().clone();
                     api.certificate(&headers, peer, request.into_body()).await

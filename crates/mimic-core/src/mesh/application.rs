@@ -63,7 +63,7 @@ fn without_hash<'a>(owner: &'a str, hash: &str) -> Option<&'a str> {
 /// `owner` and the label `pod-template-hash` give. `None` if this is not the Deployment that mimic
 /// generates for this Gateway (spec §7.13 "The gateway").
 pub fn gateway_application<'a>(gateway: &str, owner: &'a str, hash: &str) -> Option<&'a str> {
-    without_hash(owner, hash).filter(|name| name.is_empty() && *name == objects::name(gateway))
+    without_hash(owner, hash).filter(|name| *name == objects::name(gateway))
 }
 
 /// The controlling owner of an object, if it has the group `apps`. No rule reads another owner.

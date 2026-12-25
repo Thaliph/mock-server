@@ -78,7 +78,7 @@ impl MeshConfig {
         tls_mode(env)?;
         let trust_domain = match env.optional("MIMIC_MESH_TRUST_DOMAIN") {
             None => defaults.trust_domain,
-            Some(name) => Some(TrustDomain::new(name).unwrap_or_default()).ok_or_else(|| {
+            Some(name) => TrustDomain::new(name).ok_or_else(|| {
                 ConfigError::invalid(
                     "MIMIC_MESH_TRUST_DOMAIN",
                     name,
@@ -106,7 +106,7 @@ impl MeshConfig {
         )?;
         Ok(MeshConfig {
             enabled,
-            trust_domain: TrustDomain::default(),
+            trust_domain,
             cluster,
             watch_timeout: millis(
                 env,

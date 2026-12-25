@@ -57,7 +57,7 @@ fn root(end: u64) -> Pki {
 /// The authority with the signing root `roots[0]`, as the controller read it at `read`.
 fn authority(roots: &[&Pki], read: u64) -> Arc<Authority> {
     let read = Authority::from_data(&data(roots[0], roots), unix(read));
-    Arc::new(read.ok().expect("a valid authority"))
+    Arc::new(read.unwrap_or_else(|error| panic!("{error}")))
 }
 
 /// The gateways are in `shop`. The controller signs, and its list of pods is complete.
@@ -777,11 +777,9 @@ async fn mtl_13_no_secret_and_no_certificate_leaves_the_answer() {
     rig.slot.set(None);
     assert_eq!(rig.refusal(&good).await.0, 503);
 
-    let mut texts = vec![
-        String::from_utf8(capture.0.lock().unwrap().clone()).unwrap(),
-        rig.metrics.encode(),
-        stored().await,
-    ];
+    let logs = capture.0.lock().unwrap().clone();
+    let logs = String::from_utf8(logs).unwrap();
+    let mut texts = vec![logs, rig.metrics.encode(), stored().await];
     assert!(texts[2].contains(&ns), "the report is in Valkey");
     let ui = crate::ui::router_full(
         store,

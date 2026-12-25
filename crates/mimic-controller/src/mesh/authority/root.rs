@@ -145,6 +145,9 @@ impl Authority {
         identity: &Identity,
         now: SystemTime,
     ) -> Result<Certificate, SignError> {
+        if self.expired(now) {
+            return Err(SignError::Authority(EXPIRED));
+        }
         let subject = p256_key(public_key).map_err(|_| SignError::Key)?;
         let failed = |_| SignError::Authority(CANNOT);
         let mut bytes = [0_u8; 16];
@@ -163,6 +166,7 @@ impl Authority {
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
         validity(&mut params, now, LEAF_LIFETIME);
+        params.not_after = params.not_after.min(self.end());
         params.signed_by(&subject, &self.issuer).map_err(failed)
     }
 

@@ -30,9 +30,6 @@ pub fn requested_key(body: &[u8]) -> Result<Vec<u8>, &'static str> {
         return Err("malformed");
     }
     let request: Request = serde_json::from_slice(body).map_err(|_| "malformed")?;
-    if P256.len() + COORDINATES > 0 {
-        return Err("not done");
-    }
     STANDARD
         .decode(request.public_key)
         .ok()

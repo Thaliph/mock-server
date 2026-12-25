@@ -102,10 +102,6 @@ impl SidecarApi {
         body: Body,
         caller: &mut Caller,
     ) -> Result<Certificate, Refusal> {
-        // The stub: the route does nothing.
-        if peer.is_some() {
-            return Err(FORBIDDEN);
-        }
         self.admit(peer)?;
         let Identity {
             namespace,

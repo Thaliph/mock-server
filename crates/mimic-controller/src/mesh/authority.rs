@@ -253,10 +253,12 @@ impl Keeper {
         if !matches!(&self.state, State::Signs(current) if current.same(&authority)) {
             tracing::info!(root = authority.short_root(), "mesh authority loaded");
         }
+        self.slot.set(Some(authority.clone()));
         self.state = State::Signs(authority);
     }
 
     fn stop(&mut self, reason: Reason, error: &str) {
+        self.slot.set(None);
         self.metrics.ready.set(0);
         self.metrics.expiry.set(0);
         if !matches!(self.state, State::Stopped(last) if last == reason) {
