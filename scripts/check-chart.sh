@@ -1206,6 +1206,23 @@ for variant in true false; do
 done
 echo "mtl_49: the Secret of the mesh authority is kept and has no data; only the mode off is rendered"
 
+# MTL-36 (spec §7.13 "Marks"): the policy mimic-mesh-marks exists only with the mesh on, denies, fails closed, and leaves out the
+# namespaces that the webhook leaves out. scripts/e2e.sh tests its expressions.
+render --set mesh.enabled=false > "$tmp/mtl-36-off.yaml"
+[[ -z $(yq 'select(.kind == "ValidatingAdmissionPolicy*") | .metadata.name' "$tmp/mtl-36-off.yaml" | grep -x 'mimic-mesh-marks') ]] \
+  || fail "mtl_36: mesh.enabled=false renders the policy mimic-mesh-marks"
+mtl_36_policy=$(yq -o=json -I=0 'select(.kind == "ValidatingAdmissionPolicy" and .metadata.name == "mimic-mesh-marks") | .spec' "$tmp/default.yaml")
+[[ $(jq -c '[.failurePolicy, (.matchConstraints.resourceRules | map([.apiGroups, .apiVersions, .operations, .resources]))]' <<<"$mtl_36_policy") \
+  == '["Fail",[[[""],["v1"],["CREATE","UPDATE"],["pods"]],[[""],["v1"],["UPDATE"],["pods/status"]],[[""],["v1"],["CREATE"],["pods/binding","bindings"]]]]' ]] \
+  || fail "mtl_36: the policy mimic-mesh-marks does not match exactly the pods, their status and their bindings, with failurePolicy Fail"
+[[ $(yq -o=json -I=0 'select(.kind == "ValidatingAdmissionPolicyBinding" and .metadata.name == "mimic-mesh-marks") | .spec' "$tmp/default.yaml") \
+  == '{"policyName":"mimic-mesh-marks","validationActions":["Deny"]}' ]] || fail "mtl_36: the binding of mimic-mesh-marks is not Deny for each namespace"
+mtl_36_excluded=$(yq -o=json -I=0 'select(.kind == "MutatingWebhookConfiguration") | .webhooks[].namespaceSelector.matchExpressions[] | select(.operator == "NotIn")' "$tmp/default.yaml" \
+  | sed -n '/^{/p' | sort -u)
+[[ $(jq -c '.matchConstraints.namespaceSelector' <<<"$mtl_36_policy") == "{\"matchExpressions\":[$mtl_36_excluded]}" ]] \
+  || fail "mtl_36: the policy mimic-mesh-marks does not leave out exactly the namespaces of the webhook: $mtl_36_excluded"
+echo "mtl_36: the policy mimic-mesh-marks fails closed, denies, and applies where the webhook applies"
+
 # MWC-03 (#606): the controller reads the ready replicas with `get` on deployments/status and nothing else of
 # it; the CRD holds observedGeneration, readyReplicas and the conditions list map, and prints Applied.
 for variant in "" "--set mesh.enabled=false"; do

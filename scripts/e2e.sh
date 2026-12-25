@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end checks on kind (FMM-02, FMM-03, MSH-28, CHT-08, NON-08, MON-02, MON-21, FND-08, FND-09, INJ-11..INJ-17, INJ-23, PRX-14, TLS-24..TLS-26, DSC-20, DSC-22, CTL-19..CTL-21, UI-11, UI-12, UI-14, EGR-19, SHR-19, SHR-20, PUL-19, GRP-28, GRP-35, GRP-46, GRP-63, MCK-19, MTL-49, LDT-16, LDT-19 E, ADM-61 via scripts/e2e-load.sh --suite).
+# End-to-end checks on kind (FMM-02, FMM-03, MSH-28, CHT-08, NON-08, MON-02, MON-21, FND-08, FND-09, INJ-11..INJ-17, INJ-23, PRX-14, TLS-24..TLS-26, DSC-20, DSC-22, CTL-19..CTL-21, UI-11, UI-12, UI-14, EGR-19, SHR-19, SHR-20, PUL-19, GRP-28, GRP-35, GRP-46, GRP-63, MCK-19, MTL-36, MTL-49, MTL-59, LDT-16, LDT-19 E, ADM-61 via scripts/e2e-load.sh --suite).
 # Idempotent:
 # reuses the cluster if it exists; the scenario namespaces are recreated on each run.
 #
@@ -18,6 +18,8 @@ trap 'e2e_status=$?; echo "FAIL line $LINENO: \"$BASH_COMMAND\" exited with stat
 cd "$(dirname "$0")/.."
 # shellcheck source=scripts/e2e/lib.sh
 source scripts/e2e/lib.sh
+# shellcheck source=scripts/e2e/mesh_marks.sh
+source scripts/e2e/mesh_marks.sh
 
 E2E_SUITE=${E2E_SUITE:-all}
 LIST_SUITES=0
@@ -48,7 +50,7 @@ while (( $# > 0 )); do
 done
 
 SUITES=(core discovery mesh-ha)
-SUITE_CORE=(sec_chart_crd sec_inj_proxy sec_ha_failopen sec_tls sec_monitoring_reinstall sec_mwc_03 sec_mtc_09 sec_vm_18)
+SUITE_CORE=(sec_chart_crd sec_inj_proxy sec_ha_failopen sec_mesh_marks sec_tls sec_monitoring_reinstall sec_mwc_03 sec_mtc_09 sec_vm_18)
 SUITE_DISCOVERY=(sec_discovery_ctl sec_ui_egress sec_grpc sec_mock_load)
 SUITE_MESH_HA=(sec_mesh_lb sec_retries sec_gateway_routes sec_resilience sec_failure_modes sec_prod_valkey_ha)
 
@@ -197,6 +199,9 @@ cleanup() {
     else
       echo "FAIL the current context is not kind-$CLUSTER: the restore of ha_06 is skipped" >&2
     fi
+  fi
+  if [[ -n ${MTL_36_CLEANUP:-} ]]; then
+    kubectl delete namespace mtl-36 mtl-36-on --ignore-not-found --wait=false >/dev/null 2>&1 || true
   fi
   if [[ -n ${HA_08_CLEANUP:-} ]]; then
     kubectl delete namespace ha-08 --ignore-not-found --wait=false >/dev/null 2>&1 || true
@@ -1519,6 +1524,8 @@ ha_05_events=$(kubectl -n ha-05 get events --field-selector reason=FailedCreate 
 [[ $ha_05_events != *inject.mimic.platform.io* ]] || fail "ha_05: a FailedCreate event names the webhook: $ha_05_events"
 ha_bare ha-05-p bare 5 || fail "ha_05: kubectl create of a bare pod with the label enabled did not exit 0 within 5 s with the controller down"
 ha_plain ha-05-p bare || fail "ha_05: the bare pod has a sidecar or an annotation of mimic with the controller down"
+# MTL-36: in a namespace `enabled` while the webhook does not answer, the policy alone decides.
+mtl_36_new_pods ha-05
 kubectl -n "$NS" scale deploy/$RELEASE-controller --replicas="$ha_replicas" >/dev/null
 ha_wait 180 ha_controller_ready || fail "ha_05: the controller is not Ready again within 3 min"
 # The Ready controller may not be in the Endpoints of the webhook Service yet: a pod created now would be admitted without a
@@ -1779,6 +1786,144 @@ echo "ha_08: meshed and plain pods called each other in both directions; $((SECO
 # to its trust store. The clients' code talks only to the destinations; mimic is not visible to it.
 # Helpers defined here take the namespace as an argument where the other sections use `$NS`.
 
+}
+
+sec_mesh_marks() {
+# --- Marks of the mesh (spec §7.13 "Marks", §12.55 MTL-36, MTL-59) -------------------------------------------------------
+# No encryption is delivered: the policy refuses the receiver mark on each pod. The functions of scripts/e2e/mesh_marks.sh send
+# server dry-runs; this section adds the operations of the scheduler, the kubelet and the controllers of Kubernetes.
+log "mtl_36: the policy $RELEASE-mesh-marks keeps the application of each pod, and stops no usual operation on a pod"
+local mtl_36_start=$SECONDS p before mark="$MTL_36_KEY/mesh-application"
+MTL_36_CLEANUP=1
+mtl_36_typed() {
+  [[ $(kubectl get validatingadmissionpolicy $RELEASE-mesh-marks -o json \
+    | jq -c '[.status.observedGeneration == .metadata.generation, (.status.typeChecking.expressionWarnings // [])]') == '[true,[]]' ]]
+}
+wait_for 30 mtl_36_typed || fail "mtl_36: the API server gives type warnings for the policy: $(kubectl get validatingadmissionpolicy $RELEASE-mesh-marks -o jsonpath='{.status}')"
+ns_fresh mtl-36 pod-security.kubernetes.io/enforce=privileged
+ns_fresh mtl-36-on mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
+mtl_36_new_pods mtl-36
+wait_for 60 controller_settled "$NS" || fail "mtl_36: a controller pod is stopping"
+mtl_36_webhook mtl-36-on
+kubectl -n kube-public create --dry-run=server -f - >/dev/null <<YAML || fail "mtl_36: the policy applies in a namespace that the webhook excludes"
+apiVersion: v1
+kind: Pod
+metadata: {name: excluded, labels: {$MTL_36_KEY/mesh-tls: "1"}}
+spec: {containers: [{name: app, image: "$PY"}]}
+YAML
+
+# A marked pod, a pod with no label and no annotation, and a pod with the label of a gateway: the default scheduler binds them and
+# the kubelet writes their status. The pod `unbound` stays without a node, for the bindings.
+kubectl -n mtl-36 apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  name: marked
+  labels: {$MTL_36_KEY/application: cart}
+  annotations: {$mark: cart}
+spec:
+  terminationGracePeriodSeconds: 1
+  initContainers: [{name: mimic-sidecar, image: "$PY", command: [sleep, "3600"], restartPolicy: Always}]
+  containers: [{name: app, image: "$PY", command: [sleep, "3600"], resources: {requests: {cpu: 1m}}}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: gateway, labels: {$MTL_36_KEY/gateway: web, mimic.platform.io/inject: disabled}}
+spec:
+  terminationGracePeriodSeconds: 1
+  containers: [{name: app, image: "$PY", command: [sleep, "3600"]}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: unbound}
+spec:
+  schedulerName: none
+  containers: [{name: app, image: "$PY", command: [sleep, "3600"]}]
+YAML
+# `create`: `apply` would write an annotation.
+kubectl -n mtl-36 create -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata: {name: plain}
+spec:
+  terminationGracePeriodSeconds: 1
+  containers: [{name: app, image: "$PY", command: [sleep, "3600"], resources: {requests: {cpu: 1m}}}]
+YAML
+kubectl -n mtl-36 wait --for=condition=Ready pod/marked pod/plain pod/gateway --timeout=3m >/dev/null \
+  || fail "mtl_36: a marked pod, a pod with no metadata or a gateway pod does not become Ready"
+[[ $(kubectl -n mtl-36 get pod plain -o json | jq -c '[.metadata.labels, .metadata.annotations]') == '[null,null]' ]] \
+  || fail "mtl_36: the pod plain has a label or an annotation, so it does not test the match conditions"
+mtl_36_changes mtl-36 marked plain gateway
+mtl_36_bindings mtl-36 unbound
+for p in marked plain; do
+  kubectl -n mtl-36 debug "$p" --image="$PY" --container=debug -- true >/dev/null 2>&1 || fail "mtl_36: kubectl debug of $p failed"
+  mtl_36_call admitted "a resize of $p" -n mtl-36 patch pod "$p" --subresource=resize \
+    -p '{"spec":{"containers":[{"name":"app","resources":{"requests":{"cpu":"2m"}}}]}}'
+  mtl_36_call admitted "an addition of a finalizer of $p" -n mtl-36 patch pod "$p" --type=merge -p '{"metadata":{"finalizers":["mimic.test/keep"]}}'
+  mtl_36_call admitted "a removal of the finalizer of $p" -n mtl-36 patch pod "$p" --type=merge -p '{"metadata":{"finalizers":null}}'
+  mtl_36_call admitted "an eviction of $p" create --raw "/api/v1/namespaces/mtl-36/pods/$p/eviction" \
+    -f <(printf '{"apiVersion":"policy/v1","kind":"Eviction","metadata":{"name":"%s","namespace":"mtl-36"}}' "$p")
+  kubectl -n mtl-36 wait --for=delete "pod/$p" --timeout=60s >/dev/null || fail "mtl_36: the evicted pod $p does not go away"
+done
+
+# The ReplicaSet of a Deployment `cart`, and one of a Deployment `wrong` with a label that is not valid and the mode mock (MTL-59:
+# a wrong label never makes a call real). The certificates of MTL-59 come with a later step.
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: mimic.platform.io/v1alpha1
+kind: MimicWorkload
+metadata: {name: wrong, namespace: mtl-36-on}
+spec: {deployment: wrong, mode: mock}
+YAML
+# The MimicWorkload cache of the controller follows the API server within seconds.
+sleep 5
+for p in cart wrong; do
+  kubectl -n mtl-36-on apply -f - >/dev/null <<YAML
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata: {name: $p-5d9c}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: $p, pod-template-hash: 5d9c}}
+  template:
+    metadata: {labels: {app: $p, pod-template-hash: 5d9c$([[ $p == cart ]] || printf ', %s' "$MTL_36_KEY/application: Pay")}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers: [{name: app, image: "$PY", command: [sleep, "3600"]}]
+YAML
+done
+mtl_36_ready() { [[ $(kubectl -n mtl-36-on get rs "$1-5d9c" -o jsonpath='{.status.readyReplicas}') == 1 ]]; }
+for p in cart wrong; do
+  wait_for 180 mtl_36_ready "$p" || fail "mtl_36: the pod of $p is not Ready"
+done
+mtl_36_of() { # mtl_36_of <pod>: its marks and its owner, as one line of JSON
+  kubectl -n mtl-36-on get pod "$1" -o json | jq -c --arg key "$MTL_36_KEY" '[.metadata.annotations[$key + "/mesh-application", $key + "/mesh-skipped"],
+    .metadata.labels[$key + "/mesh-tls"], .metadata.ownerReferences[0].name]'
+}
+p=$(live_pods mtl-36-on app=wrong)
+[[ $(mtl_36_of "$p") == '[null,"invalid-application",null,"wrong-5d9c"]' ]] || fail "mtl_59: the pod with a wrong label has other marks: $(mtl_36_of "$p")"
+ha_injected mtl-36-on "$p" || fail "mtl_59: the pod with a wrong label has no sidecar"
+before=$(kubectl -n mtl-36-on exec "$p" -c app -- python3 -c '
+import urllib.error, urllib.request
+try:
+    print(urllib.request.urlopen("http://192.0.2.1/", timeout=20).status)
+except urllib.error.HTTPError as error:
+    print(error.code)') || fail "mtl_59: the call of the pod with a wrong label got no answer"
+[[ $before == 599 ]] || fail "mtl_59: a call of the pod with a wrong label is not mocked: $before"
+
+# The ReplicaSet controller releases a pod whose labels do not match, and the garbage collector removes the owner of an orphan.
+p=$(live_pods mtl-36-on app=cart)
+[[ $(mtl_36_of "$p") == '["cart",null,null,"cart-5d9c"]' ]] || fail "mtl_36: the pod of cart has other marks: $(mtl_36_of "$p")"
+mtl_36_orphan() { [[ $(mtl_36_of "$1") == '["cart",null,null,null]' ]]; }
+mtl_36_call admitted "a change of a label that the ReplicaSet selects" -n mtl-36-on label pod "$p" app=released --overwrite
+wait_for 60 mtl_36_orphan "$p" || fail "mtl_36: the released pod keeps its owner or lost its mark: $(mtl_36_of "$p")"
+mtl_36_second() { [[ -n $(live_pods mtl-36-on app=cart) ]]; }
+wait_for 60 mtl_36_second || fail "mtl_36: the ReplicaSet made no second pod"
+p=$(live_pods mtl-36-on app=cart)
+mtl_36_call admitted "kubectl delete replicaset --cascade=orphan" -n mtl-36-on delete replicaset cart-5d9c --cascade=orphan
+wait_for 60 mtl_36_orphan "$p" || fail "mtl_36: the orphan pod keeps its owner or lost its mark: $(mtl_36_of "$p")"
+kubectl delete namespace mtl-36 mtl-36-on --wait=false >/dev/null
+MTL_36_CLEANUP=
+echo "mtl_36: $MTL_36_CALLS single requests answered as they must; $((SECONDS - mtl_36_start)) s"
 }
 
 sec_tls() {
