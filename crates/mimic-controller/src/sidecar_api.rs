@@ -33,6 +33,7 @@ use serde::Deserialize;
 use serde_json::json;
 use serde_json::value::RawValue;
 use tokio::sync::OnceCell;
+use tokio::task::JoinError;
 
 use crate::store::{Outcome, Push, SeqId, Store, StoreError};
 use crate::tls_ca::{SeedSlot, VM_INTERMEDIATE_LIFETIME, derive_root};
@@ -615,6 +616,18 @@ struct Caller {
     error: Option<String>,
 }
 
+/// The refusal when the blocking task `task` stopped before its answer. The line never has the text
+/// of the panic, which can hold a part of the request or of a key.
+fn stopped(caller: &mut Caller, task: &str, error: &JoinError) -> Refusal {
+    let end = if error.is_panic() {
+        "panicked"
+    } else {
+        "cancelled"
+    };
+    caller.error = Some(format!("{task} task {end}"));
+    UNAVAILABLE
+}
+
 /// Why the signing task gave no certificate.
 enum Signing {
     /// The posted key cannot be certified.
@@ -893,10 +906,7 @@ impl SidecarApi {
                 caller.error = Some(e);
                 Err(UNAVAILABLE)
             }
-            Err(e) => {
-                caller.error = Some(format!("signing task: {e}"));
-                Err(UNAVAILABLE)
-            }
+            Err(error) => Err(stopped(caller, "signing", &error)),
         }
     }
 
@@ -960,18 +970,7 @@ impl SidecarApi {
         let (seq, version, is_final, report) =
             tokio::task::spawn_blocking(move || prepare(&bytes, max_push, max_authorities, &extra))
                 .await
-                .map_err(|e| {
-                    // Never the panic payload: it could hold push content from before re-redaction.
-                    caller.error = Some(
-                        if e.is_panic() {
-                            "push task panicked"
-                        } else {
-                            "push task cancelled"
-                        }
-                        .into(),
-                    );
-                    UNAVAILABLE
-                })?;
+                .map_err(|error| stopped(caller, "push", &error))?;
         caller.version = version;
         if let Some(seq) = &seq {
             caller.session = Some(seq.session.clone());
@@ -1555,6 +1554,23 @@ mod tests {
         assert_eq!(lines[0]["target"], "sidecar_api");
         assert_eq!(lines[0]["result"], "unavailable");
         assert!(lines[0]["error"].as_str().is_some_and(|e| !e.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn tls_10_a_task_that_stops_does_not_log_the_text_of_its_panic() {
+        let panicked: tokio::task::JoinHandle<()> =
+            tokio::task::spawn_blocking(|| panic!("{CANARY}"));
+        let cancelled = tokio::spawn(std::future::pending::<()>());
+        cancelled.abort();
+        for (error, end) in [
+            (panicked.await.unwrap_err(), "panicked"),
+            (cancelled.await.unwrap_err(), "cancelled"),
+        ] {
+            let mut caller = Caller::default();
+            let refusal = stopped(&mut caller, "signing", &error);
+            assert_eq!(caller.error, Some(format!("signing task {end}")));
+            assert_eq!((refusal.status.as_u16(), refusal.retry), (503, Some("1")));
+        }
     }
 
     #[tokio::test]

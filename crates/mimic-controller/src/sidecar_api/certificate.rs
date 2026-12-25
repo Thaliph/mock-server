@@ -181,11 +181,7 @@ impl SidecarApi {
                 caller.error = Some(error.to_string());
                 Err(NOT_READY)
             }
-            // Never the panic payload.
-            Err(_) => {
-                caller.error = Some("the signing task stopped".to_string());
-                Err(UNAVAILABLE)
-            }
+            Err(error) => Err(stopped(caller, "signing", &error)),
         }
     }
 }
