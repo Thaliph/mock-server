@@ -248,11 +248,8 @@ impl Admission {
     }
 
     fn admit(&self, mode: NamespaceMode, namespace: &str, pod: &Pod) -> Result<Outcome, Failure> {
-        if mode == NamespaceMode::Selected && !self.cache.is_synced() {
-            return Err(Failure {
-                reason: "cache-not-synced",
-            });
-        }
+        // Read before the decision, which can else use a cache that is not synced yet.
+        let synced = self.cache.is_synced();
         let decision = decide(
             pod,
             namespace,
@@ -260,6 +257,12 @@ impl Admission {
             mode,
             |deployment| self.cache.has(namespace, deployment),
         );
+        let disabled = decision == Decision::Untouched(Untouched::PodDisabled);
+        if mode == NamespaceMode::Selected && !synced && !disabled {
+            return Err(Failure {
+                reason: "cache-not-synced",
+            });
+        }
         Ok(match decision {
             Decision::Inject { deployment } => {
                 let tls = self.wiring(namespace, &deployment)?;
@@ -1379,6 +1382,11 @@ pub(crate) mod tests {
                 "value": "unavailable",
             })]
         );
+        // The pod has the annotation: there is nothing to change.
+        annotated["metadata"]["annotations"]["mimic.platform.io/skipped"] = json!("unavailable");
+        let body = review("d", "shop", &annotated);
+        let out = admit(&router, "/inject/namespace", body).await;
+        assert_eq!(out["response"], json!({"uid": "d", "allowed": true}));
     }
 
     /// One admission that cannot be answered with a decision: the answer, the line and the

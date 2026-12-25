@@ -36,6 +36,10 @@ All notable changes to mimic are documented in this file. The format follows
     pod, and a change of the name or of the label `mimic.platform.io/gateway` on a pod that exists. It refuses the label
     `mimic.platform.io/mesh-tls`, which a later version uses. It does not apply in the release namespace and in the `kube-*`
     namespaces that mimic excludes. With `mesh.enabled: false`, there is no policy and no annotation.
+  - **Upgrade, with another scheduler than the one of Kubernetes:** some schedulers, for example Volcano, copy the annotations of a
+    pod to its binding. The policy refuses this binding, and the new injected pods stay `Pending`. Add the user of the
+    scheduler to the new chart value `mesh.trustedSchedulers` in the same upgrade. The section Upgrade of the wiki page
+    Install gives the check.
 
 ### Fixed
 
