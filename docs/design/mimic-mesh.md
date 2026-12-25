@@ -56,7 +56,7 @@ for HTTP traffic between workloads, without a second proxy and without a change 
 
 **Not in this design, but necessary for the stable v1** (`docs/PRODUCT.md`, 2026-12-24): mTLS, workload
 identity and authorization policies. [`mesh-security.md`](mesh-security.md) is the design of the identity and of mTLS. The
-authorization policies need a design of their own.
+design of the authorization policies is [`access-rules.md`](access-rules.md).
 
 **Non-goals** (v2 of the mesh or never): multi-cluster (only a `cluster` field is
 kept in mind, §16); Gateway API experimental channel;
