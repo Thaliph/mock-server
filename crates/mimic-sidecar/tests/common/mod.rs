@@ -14,6 +14,7 @@ pub mod mesh_pods;
 pub mod mock_rig;
 pub mod prx_corpus;
 pub mod tls_rig;
+pub mod trace;
 
 use http_body_util::Full;
 use hyper::body::Bytes;

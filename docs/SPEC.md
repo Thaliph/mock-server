@@ -29,7 +29,7 @@ SRE, without any change to application code:
 
 ### 1.2 Out of scope (v1)
 
-- Traces (no OpenTelemetry spans).
+- Traces: mimic writes no OpenTelemetry span. The trace fields of the application cross mimic without a change (§4.2).
 - Traffic management (retries, routing, fault injection beyond mock latency): not
   in F0 to F11. The mesh of §7.9 gives it.
 - Mesh security (workload identity, mTLS between workloads, authorization policies): not in the beta.
@@ -717,6 +717,26 @@ Accepted limits of the proxy:
   again on another pod (§7.9 "Retries"): an app sees no difference, a pod can see a request
   another pod refused, and an idempotent request that a pod read and then dropped without an
   answer can reach a second pod.
+
+### 4.2 Trace fields of the application (#876)
+
+The application can have its own tracing, for example OpenTelemetry or Dynatrace. Then its requests and its responses carry
+trace fields. mimic writes no span (§1.2), and it must not break the traces of the application.
+
+- **Request fields:** `traceparent`, `tracestate`, `baggage`, `b3`, the `x-b3-*` fields, `x-dynatrace`, `uber-trace-id`
+  and `x-request-id`. **Response fields:** `traceresponse` and `server-timing`.
+- The sidecar and the gateway forward these fields without a change. The values, the number of field lines of a name and
+  the order of these lines stay the same. The case of a name and the order between two names can change.
+- This is true for HTTP/1, HTTP/2 and gRPC, also after TLS interception (§5). Each try of a request (§7.9 "Retries") and
+  each mirrored copy (§7.9 "Mirrors") carry the fields of the request.
+- mimic adds none of these fields. Thus a retry and a mirrored copy have the same parent span as the first try.
+- Two things can change a trace field, and the user asks for both: a route with a header modifier that names it (§7.9),
+  and an HTTP/1 `Connection` field that names it (RFC 9110 §7.6.1).
+- In `mock`, the sidecar makes no onward call. Thus the trace ends in the client span of the application. The trace fields of
+  a request do not change the answer (§8: header values are never compared). mimic adds no trace field to the answer.
+- **Limit:** a mock answer replays the recorded response fields. If the real service wrote `traceresponse` or
+  `server-timing`, the answer holds the recorded value, which names an old trace.
+- The logs of mimic do not hold the value of a trace field.
 
 ## 5. TLS interception
 
@@ -9635,6 +9655,7 @@ names contain the criterion ID (`fnd_02_…`).
 | VM | External workloads on a virtual machine: the external sidecar, the host redirection, the VM listener and the release archive (#586, design `docs/design/vm-integration.md`) | (added 2026-12-17) |
 | DCP | Local mode with Docker Compose: the controller with no Kubernetes, the workloads file, the local listener, the `netns` redirection and the compose layout (#585, design `docs/design/docker-compose.md`) | (added 2026-12-22) |
 | MTL, STS, ROL | Mesh identity and mTLS: the certificate authority, the certificates, the encryption between pods, the modes and the status; StatefulSets in the mesh; the pods of Argo Rollouts (§7.13, design `docs/design/mesh-security.md`) | (added 2026-12-24) |
+| TRC | The trace fields of the application cross mimic without a change (§4.2, #876) | (added 2026-12-25) |
 
 ### 12.1 F0 — Foundations
 
@@ -12074,6 +12095,23 @@ The spec text is §7.13 "Argo Rollouts". The maintainer must confirm the selecti
 | ROL-02 | **I** (controller router and UI router, real Valkey). A pod `pay-<hash>-<5 characters>` of the Rollout `pay`, with no Deployment `pay`, uses the report, egress, intermediate, view and certificate routes of `pay`. <ul><li>Its certificate has the application `pay`. A pod of a Deployment `pay` gets the same identity, and the reports of the two are merged.</li><li>`GET /v1/mesh/tls` counts the pods of the two in one item.</li></ul> |
 | ROL-03 | **U** (`mesh::policy`) and **I** (controller). With a Rollout `pay` and no Deployment `pay`: a `MimicConfig` with the target `apps/Deployment` `pay` is accepted while the pod cache holds a pod of the Rollout, else it is `TargetNotFound`. `status.mode.readyReplicas` of a `MimicWorkload` is 0, and the controller sends no request for Rollouts. |
 | ROL-04 | **E** (kind, own cluster section with Argo Rollouts at a pinned version, own namespace with the label `enabled`). A Rollout `pay` of 2 replicas becomes Ready with sidecars. <ul><li>Discovery shows its endpoints, and `mock` answers its external call.</li><li>An update through a canary ends, and the new pods keep the identity `…/app/pay`. With `stableMetadata`, the change of the labels on the running pods succeeds.</li><li>A load test on `pay` in `mock` succeeds.</li></ul> |
+
+### 12.62 TRC — Trace fields of the application (#876)
+
+The spec text is §4.2. Levels are as in §12.2. "The trace fields" are the request fields of §4.2. The tests send `tracestate`
+and `baggage` as two field lines each. "Unchanged" means: for each name, the same values in the same order.
+"Each protocol" is HTTP/1, HTTP/2 with prior knowledge, and gRPC.
+
+| ID | Criterion |
+|---|---|
+| TRC-01 | **I.** For each protocol, for the inbound and the outbound side, in `none` and in `discovery`: a client sends one request with the trace fields and one without them. <ul><li>The destination gets the trace fields of the first request unchanged, and no trace field in the second one.</li><li>The client gets the `traceresponse` field and the two `server-timing` lines of the destination unchanged.</li><li>No log line holds the trace id.</li></ul> |
+| TRC-02 | **I.** For each protocol over an intercepted TLS connection: the destination gets the trace fields unchanged, and the client gets the response fields unchanged. |
+| TRC-03 | **I** (mesh). For each protocol, a route has a header modifier and a mirror of 100 %. The first pod refuses the request with a trusted refusal. <ul><li>The two pods each get one try, with the change of the header modifier and the trace fields unchanged.</li><li>The mirror gets one copy with the trace fields unchanged.</li><li>On the inbound side of the mesh, the app gets the fields as in TRC-01.</li></ul> |
+| TRC-04 | **I** (gateway). The outbound setup and the results of TRC-03, through an HTTP listener of the gateway. |
+| TRC-05 | **I** (mock). For each protocol, the same request is sent with two different traces and without a trace. <ul><li>The three answers have the same status, tier, body and trailers. This is also true for a miss (`599`).</li><li>No answer has a trace field, and there is no onward call.</li><li>No log line holds the trace id.</li></ul> |
+| TRC-06 | **E** (`scripts/e2e.sh`). Three applications with the OpenTelemetry SDK have a sidecar: `client` calls `shop` over HTTP, and `shop` calls `stock` over gRPC. Each application writes its spans to its log. <ul><li>In `discovery`, one trace has the 5 spans of a visit. Each span is the parent of the next one, and none has an error.</li><li>With `shop` in `mock`, also with no pod of `stock`, a trace ends in the gRPC client span of `shop`, with no error.</li><li>With `client` in `mock`, a trace ends in the HTTP client span of `client`, with the status 200 and no error.</li></ul> |
+
+Not tested: Dynatrace OneAgent. It needs a tenant.
 
 ## 13. Test strategy
 
