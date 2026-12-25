@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hyper::body::{Body, Incoming};
+use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Request, Response, StatusCode, Version as HyperVersion};
+use mimic_core::gateway::backend::{Client, is_grpc};
 use mimic_core::gateway::edge::{EdgeRequest, Version, check, strip_request};
 use mimic_core::gateway::table::TlsChoice;
 use mimic_core::mesh::reason::Reason;
@@ -19,8 +21,8 @@ use super::idle::{ConnIdle, IdleWatch};
 use super::serve::{Gateway, PhaseGuard};
 use crate::exchange::{Ctx, Tracker};
 use crate::mesh::{
-    MeshBody, Protocol, RouteExec, answer, execute_route, field_list, own_answer, request_parts,
-    strip_headers, strip_hop_by_hop,
+    MeshBody, Protocol, RouteExec, Upstream, answer, execute_route, field_list, own_answer,
+    request_parts, strip_headers, strip_hop_by_hop,
 };
 
 pub(crate) type BoxError = Box<dyn Error + Send + Sync + 'static>;
@@ -157,7 +159,7 @@ async fn route_inner(
                     return Ok(answer(
                         StatusCode::MISDIRECTED_REQUEST,
                         Reason::Misdirected,
-                        true,
+                        protocol == Protocol::Http1,
                     ));
                 }
                 TlsChoice::NoRoute => {
@@ -287,6 +289,13 @@ async fn route_inner(
     };
     guard.set_permit(permit);
 
+    let client = match (protocol, sni_listener) {
+        (Protocol::Http1, _) => Client::Http1,
+        (Protocol::Http2, None) => Client::Http2Cleartext,
+        (Protocol::Http2, Some(_)) => Client::Http2Tls,
+    };
+    let content_types = head.headers.get_all(CONTENT_TYPE).iter();
+    let grpc = is_grpc(content_types.map(HeaderValue::as_bytes));
     let original = backend.original();
     let stale_cluster_only = state.stale() && original.is_some();
     let mut res = tokio::select! {
@@ -294,6 +303,7 @@ async fn route_inner(
         res = execute_route(RouteExec {
             env,
             protocol,
+            upstream: Upstream::PerBackend { client, grpc },
             origin: None,
             tracker: Some(tracker),
             service_label,
@@ -319,10 +329,8 @@ async fn route_inner(
     idle.touch();
     res.body_mut().arm_idle(idle);
     if protocol == Protocol::Http1 && gateway.is_closed() {
-        res.headers_mut().insert(
-            hyper::header::CONNECTION,
-            hyper::header::HeaderValue::from_static("close"),
-        );
+        res.headers_mut()
+            .insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
     }
     Ok(res)
 }

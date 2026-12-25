@@ -6,6 +6,7 @@
 mod admit;
 mod dial;
 pub(crate) mod follow;
+mod framing;
 mod gate;
 mod metrics;
 mod pool;
@@ -40,6 +41,7 @@ use signal::Signals;
 
 pub(crate) use admit::{Admitter, Slot};
 pub use follow::Follower;
+pub(crate) use framing::Upstream;
 pub(crate) use gate::{Gate, Progress};
 pub(crate) use pool::Protocol;
 pub use replay::{Replay, ReplayBudget};

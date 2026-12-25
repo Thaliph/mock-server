@@ -56,6 +56,7 @@ pub fn service(object: &KubeService) -> Option<(Key, Service)> {
                 port,
                 name: p.name.clone().filter(|n| !n.is_empty()),
                 target_port,
+                app_protocol: p.app_protocol.clone(),
             })
         })
         .collect();

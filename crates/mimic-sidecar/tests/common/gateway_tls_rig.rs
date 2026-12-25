@@ -498,12 +498,15 @@ async fn read_request(tcp: &mut TcpStream, buf: &mut Vec<u8>, conn: usize) -> Op
     Some(raw)
 }
 
+/// A request that a backend read: its head and its body.
+pub type Seen = (Arc<Parts>, Bytes);
+
 /// An HTTP/2 backend with prior knowledge: `200` with the body it read, then the trailer
 /// `grpc-status: 0`.
 #[derive(Clone)]
 pub struct H2Backend {
     pub addr: SocketAddr,
-    pub seen: Arc<Mutex<Vec<(Arc<Parts>, Bytes)>>>,
+    pub seen: Arc<Mutex<Vec<Seen>>>,
 }
 
 impl H2Backend {
@@ -530,7 +533,7 @@ impl H2Backend {
         backend
     }
 
-    pub fn requests(&self) -> Vec<(Arc<Parts>, Bytes)> {
+    pub fn requests(&self) -> Vec<Seen> {
         self.seen.lock().unwrap().clone()
     }
 }
@@ -538,7 +541,7 @@ impl H2Backend {
 async fn answer_h2(
     request: Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<Bytes>,
-    seen: Arc<Mutex<Vec<(Arc<Parts>, Bytes)>>>,
+    seen: Arc<Mutex<Vec<Seen>>>,
 ) -> Result<(), h2::Error> {
     let (head, mut stream) = request.into_parts();
     let mut body = Vec::new();

@@ -110,7 +110,8 @@ fn h1_builder(tuning: &PoolTuning) -> http1::Builder {
     builder
 }
 
-/// The protocol the app spoke: the pool never upgrades one to the other.
+/// The protocol of a client or of a connection to a pod: the pool never upgrades one to the
+/// other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Protocol {
     Http1,

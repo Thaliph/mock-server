@@ -976,6 +976,16 @@ done
 gw_can no "controller cannot get secrets in gw-e2e" get secrets -n gw-e2e
 echo "gw_116: HTTPS listeners web and api served with SNI, 421 on mismatch, cert volumes 0440/65532, no controller secret RBAC"
 
+# --- GW-139: HTTP/2 over TLS (#816) -----------------------------------------------------------------------------------
+log "gw_139: curl gets HTTP/2 and HTTP/1.1 from the HTTPS listener, over an HTTP/1.1 backend"
+for want in "--http2 2 200" "--http1.1 1.1 200"; do
+  got=$(timeout 60 kubectl -n gw-e2e-client exec -i client -c curl -- curl -sS -o /dev/null --max-time 10 "${want%% *}" \
+    --cacert /dev/stdin --connect-to web.gw.test:443:web-mimic.gw-e2e:443 -w '%{http_version} %{http_code}' \
+    https://web.gw.test/ < "$WORK/web1/tls.crt") || gw_fail "gw_139: curl ${want%% *} failed: $got"
+  [[ $got == "${want#* }" ]] || gw_fail "gw_139: curl ${want%% *}: got '$got', want '${want#* }'"
+done
+echo "gw_139: ALPN gives HTTP/2 to a client that offers it, else HTTP/1.1"
+
 # --- GW-117: certificate rotation and missing Secret (#458) ------------------------------------------------------------
 log "gw_117: replace web-tls certificate without restarting gateway pods"
 pods_before=$(live_pods gw-e2e mimic.platform.io/gateway=web | sort)

@@ -5,10 +5,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
+use mimic_core::gateway::backend::H2C;
 use mimic_core::mesh::fault::Faults;
 use mimic_core::mesh::lb::Endpoints;
 use mimic_core::mesh::mirror::{self, Body, Candidate, Decision as Mirrored};
@@ -271,6 +272,8 @@ pub(crate) struct Backend {
     /// The ClusterIP and port of the Service in the view held, where the fallback goes; none
     /// for a headless Service.
     original: Mutex<Option<SocketAddr>>,
+    /// The port speaks HTTP/2 with prior knowledge to every client (a gateway view only, #816).
+    h2c: AtomicBool,
 }
 
 impl Backend {
@@ -293,7 +296,13 @@ impl Backend {
             }),
             routed: RwLock::new(None),
             original: Mutex::new(None),
+            h2c: AtomicBool::new(false),
         }
+    }
+
+    /// Whether the port has the `appProtocol` `kubernetes.io/h2c` in the view held.
+    pub(crate) fn h2c(&self) -> bool {
+        self.h2c.load(Ordering::Acquire)
     }
 
     /// The ClusterIP and port of the Service, none when it is headless.
@@ -881,7 +890,7 @@ impl Router {
             lock(&self.services).insert(key.clone(), retry.clone());
             let window =
                 Duration::from_secs(u64::from(service.policy.load_balancer.slow_start_seconds));
-            for port in service.ports.keys() {
+            for (port, port_view) in &service.ports {
                 let label = format!("{key}:{port}");
                 let addrs: Vec<SocketAddr> = service
                     .endpoints
@@ -901,6 +910,10 @@ impl Router {
                     ))
                 });
                 backend.set_routes(&service.routes, *port);
+                backend.h2c.store(
+                    port_view.app_protocol.as_deref() == Some(H2C),
+                    Ordering::Release,
+                );
                 *lock(&backend.original) = service
                     .ips
                     .first()

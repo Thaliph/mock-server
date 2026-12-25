@@ -26,11 +26,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{capture_logs, h2_frames};
 use common::gateway_rig::{
     BIN, client_ports, closed, connect, free_port, local, server_connections, server_holds,
     server_is_stalled, server_queues_by_peer, server_socket_queues, server_stalled,
 };
+use common::{capture_logs, h2_frames};
 use mesh_api::mesh_api_live;
 use mimic_core::gateway::view::{GatewayView, ListenerView};
 use mimic_core::mesh::view::FORMAT;

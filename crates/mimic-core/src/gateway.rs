@@ -9,6 +9,7 @@ use serde_json::Value;
 
 pub mod accept;
 pub mod attach;
+pub mod backend;
 pub mod edge;
 pub mod host;
 pub mod input;
@@ -23,6 +24,8 @@ mod testkit;
 mod tests_accept;
 #[cfg(test)]
 mod tests_attach;
+#[cfg(test)]
+mod tests_backend;
 #[cfg(test)]
 mod tests_edge;
 #[cfg(test)]

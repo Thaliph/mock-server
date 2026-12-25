@@ -44,6 +44,9 @@ impl Default for Limits {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PortView {
+    /// `gateway::backend::H2C`, and only in a gateway view (§7.10, #816).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_protocol: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub target_port: TargetPort,
@@ -133,6 +136,9 @@ impl View {
         }
         for (key, service) in &view.services {
             check_service(key, service)?;
+            if service.ports.values().any(|p| p.app_protocol.is_some()) {
+                return Err("a mesh service port holds appProtocol".into());
+            }
         }
         check_routes(&view)?;
         for service in view.services.values_mut() {
@@ -495,6 +501,7 @@ pub(crate) fn service_view(lookup: &Lookup<'_>, service: &Service, policy: Polic
     let mut endpoints = BTreeMap::new();
     for port in &service.ports {
         ports.entry(port.port).or_insert_with(|| PortView {
+            app_protocol: None,
             name: port.name.clone().filter(|n| !n.is_empty()),
             target_port: port.target_port.clone(),
         });

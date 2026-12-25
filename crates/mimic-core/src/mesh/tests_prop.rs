@@ -316,11 +316,13 @@ fn snapshot_strategy() -> impl Strategy<Value = Snapshot> {
                                     port: 80,
                                     name: Some("http".into()),
                                     target_port: TargetPort::Number(8000),
+                                    app_protocol: None,
                                 },
                                 ServicePort {
                                     port: 81,
                                     name: None,
                                     target_port: TargetPort::Name("grpc".into()),
+                                    app_protocol: None,
                                 },
                             ],
                         })

@@ -7,6 +7,12 @@ All notable changes to mimic are documented in this file. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Gateway (#816).** The `HTTPS` listeners serve HTTP/2, so browsers and gRPC clients can use them. A backend that knows
+  only HTTP/1.1 needs no change: the gateway sends it HTTP/1.1. A Service port with
+  `appProtocol: kubernetes.io/h2c` gets HTTP/2 from the gateway, for each client.
+
 ### Fixed
 
 - **Docker Compose (#891).** The controller writes a WARN when the workload name of a sidecar is in no item of the

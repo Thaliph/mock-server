@@ -7,6 +7,7 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 
 use super::attach::attach;
+use super::backend::H2C;
 use super::host::ANY;
 use super::testkit::{gateway_parent, parent_gateway, parent_listener, shuffle};
 use super::view::{Built, GatewayView, build};
@@ -15,7 +16,7 @@ use crate::mesh::input::*;
 use crate::mesh::testkit::{
     backend, ep, http_svc, route_at, route_grant, slice, snapshot, to_backends,
 };
-use crate::mesh::view::{Limits, build as mesh_build, etag};
+use crate::mesh::view::{Limits, View, build as mesh_build, etag};
 
 const GOLDEN: &str = include_str!("golden/gateway_view.json");
 
@@ -900,4 +901,44 @@ proptest! {
         prop_assert!(parsed.is_ok());
         prop_assert_eq!(parsed.unwrap().to_json(), b.json);
     }
+}
+
+#[test]
+fn gw_131_only_h2c_is_in_the_gateway_view() {
+    let plain = built(&fixture());
+    let with = |value: &str| {
+        let mut s = fixture();
+        s.services[0].ports[0].app_protocol = Some(value.into());
+        s
+    };
+    for value in ["https", "kubernetes.io/ws", ""] {
+        assert_eq!(built(&with(value)).json, plain.json, "{value}");
+    }
+
+    let s = with(H2C);
+    let b = built(&s);
+    let json: Value = serde_json::from_str(&b.json).unwrap();
+    assert_eq!(
+        json["services"]["shop/store"]["ports"]["80"],
+        json!({"appProtocol": H2C, "name": "http", "targetPort": "http"})
+    );
+    assert_eq!(
+        json["services"]["shop/cart"]["ports"]["80"]["appProtocol"],
+        Value::Null
+    );
+    assert_ne!(b.etag, plain.etag);
+    let read = GatewayView::from_json(&b.json).expect("the view reads back");
+    assert_eq!(read.to_json(), b.json);
+    for value in ["https", ""] {
+        let mut other = json.clone();
+        other["services"]["shop/store"]["ports"]["80"]["appProtocol"] = value.into();
+        assert!(GatewayView::from_json(&other.to_string()).is_err());
+    }
+
+    let mesh = mesh_build(&s, "shop", "web", Mode::Discovery, &Limits::default());
+    assert!(!mesh.json.contains("appProtocol"));
+    let mut mesh: Value = serde_json::from_str(&mesh.json).unwrap();
+    assert!(View::from_json(&mesh.to_string(), &Limits::default()).is_ok());
+    mesh["services"]["shop/store"]["ports"]["80"]["appProtocol"] = H2C.into();
+    assert!(View::from_json(&mesh.to_string(), &Limits::default()).is_err());
 }

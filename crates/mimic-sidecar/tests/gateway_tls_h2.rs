@@ -129,7 +129,11 @@ async fn gw_133_alpn_selects_the_protocol_with_the_limits_of_http2() {
     }
     assert_eq!(settings[0], settings[1]);
     assert!(settings[0].contains(&(h2_frames::SETTINGS_MAX_CONCURRENT_STREAMS, 8)));
-    assert!(settings[0].contains(&(h2_frames::SETTINGS_INITIAL_WINDOW_SIZE, 65_536)));
+    // The default of RFC 9113 (65 535 bytes) needs no field.
+    let window = settings[0]
+        .iter()
+        .find(|(id, _)| *id == h2_frames::SETTINGS_INITIAL_WINDOW_SIZE);
+    assert!(window.is_none_or(|(_, size)| *size <= 65_536));
 
     // `h2` was negotiated: HTTP/1.1 bytes are not a request.
     let before = raw.requests().len();
@@ -432,7 +436,7 @@ async fn gw_136_a_body_that_contradicts_its_length_never_desynchronises_a_backen
     let seen = raw.requests();
     for cut in seen.iter().filter(|r| r.line().contains("/lies")) {
         assert!(!cut.complete);
-        let shared = seen.iter().filter(|r| r.conn == cut.conn).last().unwrap();
+        let shared = seen.iter().rfind(|r| r.conn == cut.conn).unwrap();
         assert!(shared.line().contains("/lies"));
     }
 

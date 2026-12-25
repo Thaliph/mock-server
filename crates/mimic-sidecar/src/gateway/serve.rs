@@ -390,7 +390,8 @@ impl Drop for PhaseGuard {
     }
 }
 
-/// Serves one accepted connection, HTTP/2 when it starts with the preface, else HTTP/1.1.
+/// Serves one accepted connection: HTTP/2 when it starts with the preface, or on an `HTTPS`
+/// listener when ALPN selected it, else HTTP/1.1.
 async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr, _active: Active) {
     let _ = tcp.set_nodelay(true);
     let sock = SockRef::from(&tcp);
@@ -416,7 +417,7 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
                 gateway.state.tls_handshake("ok");
                 (
                     Stream::server_tls(hs.stream),
-                    false,
+                    hs.h2,
                     true,
                     hs.sni,
                     Some(Arc::<str>::from(hs.listener_name)),

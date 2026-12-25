@@ -41,6 +41,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::time::Sleep;
 
 use super::dial::CLUSTER_CONNECT_TIMEOUT;
+use super::framing::{self, Upstream};
 use super::gate::{Gate, Progress};
 use super::metrics::{Call, INVALID_BACKEND, NO_BACKEND};
 use super::pool::{self, Lease, Protocol, Sent};
@@ -601,7 +602,10 @@ impl Tried {
 /// mirrors, P2C + retries, and response streaming. Shared by the sidecar mesh and the gateway role.
 pub(crate) struct RouteExec<'a> {
     pub env: &'a MeshEnv,
+    /// The protocol of the client.
     pub protocol: Protocol,
+    /// The protocol of each try.
+    pub upstream: Upstream,
     pub origin: Option<&'a Arc<Origin>>,
     pub tracker: Option<Tracker>,
     /// `service` label for `mimic_mesh_*` metrics (`<namespace>/<name>` of Service or Gateway).
@@ -626,7 +630,10 @@ pub(crate) struct RouteExec<'a> {
 pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<MeshBody>, BoxError> {
     let router = exec.env.router();
     let http1 = exec.protocol == Protocol::Http1;
-    let body_state = body_state(&exec.head.headers, exec.body.is_end_stream());
+    let upstream_protocol = exec.upstream.to(&exec.backend);
+    let reframed = upstream_protocol != exec.protocol;
+    let ended = exec.body.is_end_stream();
+    let body_state = body_state(&exec.head.headers, ended);
     let source = Source::new(exec.body, exec.env.replay());
     let close = || http1 && !source.complete();
 
@@ -692,13 +699,24 @@ pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<Me
             (&exec.head, as_sent.as_ref()),
             (body_state, &source),
             (exec.timeouts, exec.began),
-            (exec.protocol, &mirrored),
+            (exec.upstream, &mirrored),
         );
         response_modifier = filters.response_headers.as_ref();
     }
 
     let drawn = &exec.backend;
     let backend = &drawn.label;
+    if framing::request(&mut exec.head, upstream_protocol, ended).is_none() {
+        return Ok(own_answer(
+            router,
+            exec.tracker,
+            exec.service_label,
+            (exec.route, backend),
+            (StatusCode::BAD_REQUEST, Reason::InvalidRequest),
+            close(),
+            exec.began,
+        ));
+    }
     let bounds = Bounds {
         timeouts: exec.timeouts,
         began: exec.began,
@@ -786,7 +804,7 @@ pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<Me
         }
         match try_once(
             router,
-            (exec.origin, exec.protocol),
+            (exec.origin, upstream_protocol, reframed),
             pick,
             (drawn, dst),
             (&source, &exec.head),
@@ -899,7 +917,9 @@ pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<Me
                         .map(|b| UpBody::Tracked(Box::new(b))),
                     (None, _) => (*response).map(UpBody::Raw),
                 };
-                if http1 {
+                if reframed {
+                    framing::response(&mut answered, exec.protocol);
+                } else if http1 {
                     strip_hop_by_hop(answered.headers_mut(), false);
                 }
                 let reason = refusal.map(Refusal::reason);
@@ -1019,7 +1039,7 @@ pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<Me
 
 async fn try_once(
     router: &super::Router,
-    (origin, protocol): (Option<&Arc<Origin>>, Protocol),
+    (origin, protocol, reframed): (Option<&Arc<Origin>>, Protocol, bool),
     pick: Option<InFlight>,
     (backend, original): (&Backend, SocketAddr),
     (source, head): (&Source, &Parts),
@@ -1120,6 +1140,15 @@ async fn try_once(
         };
     }
     match sent {
+        Sent::Response(response) if reframed && framing::untranslatable(response.status()) => {
+            lease.discard();
+            Tried::Failed {
+                failure: Failure::Response,
+                error: None,
+                pick,
+                written: true,
+            }
+        }
         Sent::Response(response) => Tried::Answer {
             response: Box::new(response),
             conn: Conn { pick, lease },
@@ -1460,7 +1489,7 @@ fn start_mirrors(
     (head, as_sent): (&Parts, Option<&HeaderMap>),
     (body, source): (mirror::Body, &Source),
     (timeouts, began): (Option<&TimeoutsView>, Instant),
-    (protocol, sent): (Protocol, &Arc<AtomicBool>),
+    (upstream, sent): (Upstream, &Arc<AtomicBool>),
 ) -> Option<MirrorGate> {
     if mirrors.is_empty() || env.stopping() {
         return None;
@@ -1483,6 +1512,7 @@ fn start_mirrors(
                     sent.store(true, Ordering::SeqCst);
                     return;
                 };
+                let protocol = upstream.to(&backend);
                 let copy_head = CopyHead::of(
                     head,
                     as_sent
@@ -1647,6 +1677,7 @@ impl Serving {
                     return execute_route(RouteExec {
                         env: self.mesh.env(),
                         protocol,
+                        upstream: Upstream::AsClient(protocol),
                         origin: self.origin.as_ref(),
                         tracker: Some(tracker),
                         service_label: &self.backend.service,
@@ -1693,6 +1724,7 @@ impl Serving {
         execute_route(RouteExec {
             env: self.mesh.env(),
             protocol,
+            upstream: Upstream::AsClient(protocol),
             origin: self.origin.as_ref(),
             tracker: Some(tracker),
             service_label: &self.backend.service,
@@ -1865,6 +1897,7 @@ fn claim_at(
 struct Copy {
     env: MeshEnv,
     backend: Arc<Backend>,
+    /// The protocol of `backend`.
     protocol: Protocol,
     origin: Option<Arc<Origin>>,
     head: CopyHead,
@@ -1943,7 +1976,11 @@ async fn attempt_copy(
     };
     let upstream = pick.endpoint().addr;
     let mut lease: Option<Lease> = None;
-    let mut req = head.into_request(held);
+    let (mut parts, body) = head.into_request(held).into_parts();
+    if framing::request(&mut parts, protocol, held.is_none()).is_none() {
+        return "error";
+    }
+    let mut req = Request::from_parts(parts, body);
     // An unwritten request, because the pod had closed the connection, goes once more on a
     // new one: the same try.
     let response = loop {

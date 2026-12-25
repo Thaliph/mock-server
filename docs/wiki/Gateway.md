@@ -121,8 +121,37 @@ The route has no `namespace` in `parentRefs`, so it names the Gateway `web` of i
 seconds the request reaches a ready pod of `store`. The matches, weights, retries, timeouts, mirrors and header
 modifiers of a rule are those of the mesh ([Mesh](Mesh#routes)).
 
-The gateway sends the request to the pod addresses of the Service, not to its ClusterIP. It uses the protocol of the
-client: HTTP/1.1 or HTTP/2 with prior knowledge.
+The gateway sends the request to the pod addresses of the Service, not to its ClusterIP.
+
+### The protocol of the backend: `appProtocol`
+
+The gateway always sends cleartext to a backend. The first row that applies gives the protocol:
+
+| Backend and request | Protocol to the backend |
+|---|---|
+| The Service port has `appProtocol: kubernetes.io/h2c` | HTTP/2 with prior knowledge, for each client |
+| The client uses HTTP/1.1 | HTTP/1.1 |
+| The client uses HTTP/2 with prior knowledge on an `HTTP` listener | HTTP/2 with prior knowledge |
+| The client uses HTTP/2 on an `HTTPS` listener, for gRPC | HTTP/2 with prior knowledge |
+| The client uses HTTP/2 on an `HTTPS` listener, for another request | HTTP/1.1 |
+
+So a browser on HTTP/2 can use a backend that knows only HTTP/1.1. If your backend needs HTTP/2, set the field on its
+Service port:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata: {name: ledger, namespace: shop}
+spec:
+  selector: {app: ledger}
+  ports:
+    - name: grpc
+      port: 9090
+      appProtocol: kubernetes.io/h2c
+```
+
+The gateway ignores every other value of `appProtocol`. The sidecars ignore the field: they keep the protocol of the
+application.
 
 ### Which routes attach: `allowedRoutes`
 
@@ -571,7 +600,8 @@ spec:
   the first `HTTPS` listener on the port whose `hostname` matches the SNI, in specificity order.
   After the handshake, the gateway checks the request `Host` against the listeners. If `Host` picks
   a different listener than the SNI listener, the gateway answers `421` with
-  `x-mimic-error: misdirected`, `connection: close`, and an empty body.
+  `x-mimic-error: misdirected` and an empty body. On HTTP/1.1 the connection closes. On HTTP/2 it
+  stays open, and the client sends the request again on a new connection.
 - **Rotation and delay.** The gateway polls `<MIMIC_GATEWAY_CERT_DIR>/<secret>` every
   `MIMIC_GATEWAY_CERT_POLL` (default `10s`) and reloads changed files without a restart. The
   kubelet syncs a changed Secret after its sync period, often 1 to 2 minutes. Open connections keep
@@ -583,8 +613,9 @@ spec:
   `gateway certificate not loaded` (`secret`, `reason`) per streak (`missing`, `too_large`,
   `invalid`, `unsupported_key`, or `key_mismatch`) and reports the Secret state in
   `mimic_gateway_certificates{state}` (`loaded`, `stale`, `missing`, `invalid`).
-- **HTTP/1.1 only.** ALPN offers `http/1.1` only. A client that requires HTTP/2 over TLS (for
-  example gRPC) fails the handshake.
+- **HTTP/2 and HTTP/1.1.** ALPN offers `h2`, then `http/1.1`. Browsers and gRPC clients get HTTP/2.
+  A client without ALPN gets HTTP/1.1. See
+  [The protocol of the backend](#the-protocol-of-the-backend-appprotocol).
 
 ### Refused cases and accepted limits (#458)
 
@@ -609,7 +640,7 @@ spec:
 
 `mimic-sidecar` with `MIMIC_ROLE=gateway` installs nothing: no iptables rules, no trust, no state file. It records
 nothing and mocks nothing. It binds `0.0.0.0:<port>` and `[::]:<port>` for each port of `MIMIC_GATEWAY_PORTS`. It
-serves HTTP/1.1 and HTTP/2 with prior knowledge. If a bind fails, the process exits 1 with one ERROR
+serves HTTP/1.1 and HTTP/2 (with prior knowledge on an `HTTP` listener, with ALPN on an `HTTPS` listener). If a bind fails, the process exits 1 with one ERROR
 `gateway listener failed` that names the port.
 
 The listeners face clients that mimic does not trust, so they have bounds:
