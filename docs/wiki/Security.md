@@ -90,7 +90,8 @@ every Deployment spec.
 Pods: the request and the grant are the same as for Deployments. Of each pod, the controller keeps in memory
 the namespace, the name, the UID, the creation time, the keys of mimic, the name of the ReplicaSet or the StatefulSet,
 and the hash of the pod template. It keeps no other label or annotation. This version uses the pods to prepare the
-[encryption between pods](Mesh#what-is-coming), and no answer holds them yet. A compromised controller could read every pod
+[encryption between pods](Mesh#what-is-coming), and no view holds them yet. A pod can ask for a certificate of its own application only: the controller
+takes the pod from the checked token, and the application from this list of pods. A compromised controller could read every pod
 spec, with its literal `env` values. `mesh.enabled: false` removes the rule.
 
 **View isolation.** `GET /v1/workloads/<deployment>/mesh` serves a pod only the view of its own

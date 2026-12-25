@@ -1,7 +1,7 @@
 # Mesh security: workload identity and mTLS
 
-> Status: **design, 2026-12-24**. Steps 1 to 3 of §14 are built. The controller keeps the authority, and the webhook
-> writes the application mark. No route gives a certificate yet, no traffic is encrypted, and nothing is measured. The observable contract is `docs/SPEC.md` §7.13, with the variables of §10.2
+> Status: **design, 2026-12-24**. Steps 1 to 5 of §14 are built. The controller keeps the authority, the webhook
+> writes the application mark, and the controller gives a certificate to each marked pod that asks. No mimic process asks yet, and no traffic is encrypted. The observable contract is `docs/SPEC.md` §7.13, with the variables of §10.2
 > and §10.3, the items (§7.13) of §11.1, the rows F-16 to F-18 of §11.2, and the criteria §12.53 to §12.57 (`MTL-01` to `MTL-59`, `STS-01` to `STS-07`,
 > `ROL-01` to `ROL-04`).
 > The threats are T-27 to T-32 and D-24 to D-27 of `docs/security/THREAT_MODEL.md`. The spec is the source of truth. If

@@ -162,6 +162,7 @@ request to the ClusterIP.
 | `mesh.staleAfter` | `60s` | `MIMIC_MESH_STALE_AFTER` | 1s to 1h. Handed to the injected sidecars. |
 | `mesh.startupWait` | `2s` | `MIMIC_MESH_STARTUP_WAIT` | A sidecar without a view is ready after this long anyway; 0s to 1m. Handed to the sidecars. |
 | `mesh.tls.mode` | `off` | `MIMIC_MESH_TLS` | The encryption between injected pods. `off` is the only value: see [What is coming](#what-is-coming). |
+| `mesh.tls.trustDomain` | `cluster.local` | `MIMIC_MESH_TRUST_DOMAIN` | The first part of the identity of each application, `spiffe://<trust domain>/ns/<namespace>/app/<application>`. 1 to 253 characters of `a-z`, `0-9`, `.`, `-` and `_`. Select it before you use the encryption: a change later needs a restart of each injected workload. |
 
 Sidecar-only variables (the webhook does not set them):
 
@@ -1151,8 +1152,8 @@ INFO line `admission contract changed` are in [Monitoring](Monitoring#admission-
 
 - **Encryption between pods (mTLS)**: not delivered. The traffic between pods is plain. This version only prepares the
   identities: the controller keeps an authority and watches the metadata of the pods, and the webhook writes the
-  [application](Configuration#labels-and-annotations-of-a-pod) of each injected pod. Today, they change no traffic and
-  close no access.
+  [application](Configuration#labels-and-annotations-of-a-pod) of each injected pod. The sidecar API of the controller can
+  give a pod a certificate, but the sidecars do not ask for one yet. Today, they change no traffic and close no access.
 - **M2**: retries of proxy-level failures on another pod, the retry budget and `MimicConfig.retries` are in
   ([Retries](#retries)).
 - **M3**: Gateway API `HTTPRoute` (routing, canary, timeouts, mirror): the controller reads, validates and reports routes ([Routes](#routes)); the sidecar applies matches, weights and header modifiers ([Routes](#routes)); timeouts ([Timeouts](#timeouts)) and mirrors ([Mirroring](#mirroring)) are in.

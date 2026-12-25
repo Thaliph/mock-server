@@ -49,6 +49,12 @@ All notable changes to mimic are documented in this file. The format follows
     namespace. RBAC cannot limit this to the metadata, so a stolen token of the controller can read whole pods. With
     `mesh.enabled: false`, there is no rule and no request. If the rule is absent, the controller works as before, and
     writes a WARN `mesh watch error` each 10 s.
+- **Certificates of the mesh.** The fourth part of the encryption between pods. **The traffic between pods stays plain,** and
+  no sidecar asks for a certificate yet. The sidecar API has the new route `POST /v1/mesh/certificate`: a pod gets a certificate of
+  24 h for its own application, and no field of the request can change the name. New metric: `mimic_mesh_certificates_total`.
+  The new chart value `mesh.tls.trustDomain` (`MIMIC_MESH_TRUST_DOMAIN`, default `cluster.local`) is the first part of each
+  identity.
+  - **Upgrade:** nothing to do. With `mesh.enabled: false`, the route answers `404`.
 
 ### Fixed
 

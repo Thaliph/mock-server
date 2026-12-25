@@ -125,7 +125,7 @@ when stdout cannot keep up.
 |---|---|
 | `access` | One per HTTP exchange (`message` `http exchange`) and per opaque/TLS connection (`connection`): `direction`, `protocol`, `dst`, `authority`, `method`, `path` (no query), `status`, `result`, `duration_ms`, `head_ms`, `bytes_in`, `bytes_out`, `tls`, `interception` |
 | `discovery` | `endpoint discovered`, `template absorbed`, push events |
-| `sidecar_api` | One per request: `endpoint`, `namespace`, `pod`, `deployment`, `result` (`ok`, `duplicate`, `unauthenticated`, `forbidden`, `invalid`, `too_large`, `rate_limited`, `push_limit`, `deployment_limit`, `unavailable`) |
+| `sidecar_api` | One per request: `endpoint`, `namespace`, `pod`, `deployment` (for `/v1/mesh/certificate`, `application`), `result` (`ok`, `duplicate`, `unauthenticated`, `forbidden`, `invalid`, `too_large`, `rate_limited`, `push_limit`, `deployment_limit`, `unavailable`) |
 | `tls` | `tls passthrough` |
 
 Header values, cookies, query strings and bodies are never logged. Try:
