@@ -34,7 +34,7 @@ SRE, without any change to application code:
   in F0 to F11. The mesh of §7.9 gives it.
 - Mesh security (workload identity, mTLS between workloads, authorization policies): not in the beta.
   The stable v1 must have it (`docs/PRODUCT.md`). §7.13 gives the contract of the identity and of mTLS. It is not
-  delivered yet. The authorization policies need a design of their own, and have no criteria yet.
+  delivered yet. §7.14 gives the contract of the access rules between applications. They are not delivered yet.
 - Recording or mocking WebSocket, SSE, gRPC client streaming and bidirectional streaming or
   non-HTTP TCP: passed through, logged and measured only (a gRPC call is recorded by its first
   request message; server streaming is recorded and replayed from F14, #464, §6.4, §8).
@@ -281,6 +281,8 @@ would see without mimic, except for the limits listed at the end of this section
   (From §7.13, inbound only) The receiver first looks for a mesh connection. In `permissive`, it holds the first bytes
   of the app until 100 ms after the accept at the latest. In `off`, it adds no wait. In `strict`, it connects to the app
   only after it checked the identity of the caller. Detection then runs on the decrypted stream (§7.13 "The receiver").
+  (From §7.14, inbound only) With an enforced set of access rules, the receiver connects to the app only after the decision for
+  the connection. A refused call gets `403` `access-denied` or a reset (§7.14 "The enforced set").
 - **Listeners**: the accept queue (`listen` backlog) is `/proc/sys/net/core/somaxconn` when
   readable and valid, else 1024.
 - **TLS**: outbound TLS is intercepted or passed through as §5 decides; inbound TLS and every
@@ -1601,6 +1603,8 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   `plainPorts`) fits a Deployment or StatefulSet target. A StatefulSet target accepts `destinations`, `mesh.enabled`
   and `mesh.tls` only. The new condition is `TlsApplied`. `mesh.enabled: false` stops the routing features of the
   workload, not its encryption.
+- (From §7.14) `MimicAccessPolicy` (namespaced CRD, same group and version, status subresource, a chart template kept on uninstall)
+  gives the access rules of the applications of its namespace. Each policy counts: there is no precedence.
 - (From §7.16) Each resource of mimic gets the stable version `mimic.platform.io/v1`, with the same fields as `v1alpha1`. The
   three durations of `MimicConfig` in `<n>s` also accept `h` and `m`.
 - From M3 (#447), Gateway API `HTTPRoute`s (`gateway.networking.k8s.io/v1`, when the CRD exists,
@@ -1863,6 +1867,8 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
 - `GET /v1/workloads/<deployment>/egress?format=1` (F9), `format=2` (F14): the deployment's
   egress set, with `ETag` and `304`, under the memory bounds of §7.7. It shares the admission, authentication
   and `TokenReview` limits above; it has no body.
+- (From §7.15) The two mesh view routes of a workload also read the header `Mimic-Mesh-Destinations` with format 2 or 3. The list of its
+  addresses is a part of the key of the view cache.
 - `GET /v1/workloads/<deployment>/mesh?format=1` (M1, #441): the mesh view of §7.9 for the
   caller's own deployment, with `ETag` and `Content-Type: application/json`. Same admission,
   authentication and authorisation as the egress pull (the namespace comes from the token, a pod
@@ -1933,6 +1939,9 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   - the request header `Mimic-Mesh-Tls` on the pulls of these views (§7.13 "Status").
 
   They use the admission order above. The VM listener and the local listener answer `404` to the two routes.
+
+  (From §7.14) The mesh view of a Deployment and of a StatefulSet also accepts `format=3`, with the request header
+  `Mimic-Mesh-Access`.
 - **Shipping client** (sidecar, F5). Every `MIMIC_DISCOVERY_PUSH_INTERVAL` (the first one after
   a random delay within one interval, so that the pods of a rollout do not push together),
   the sidecar freezes the report recorded since its last acknowledged push into a *pending*
@@ -2049,6 +2058,7 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   | `mimic:v1:{<ns>/<dep>}:assets` | sorted set | (#611) member `<sha256>`, score = `pinned_at` Unix ms; at most `MIMIC_STORE_MAX_ASSETS_PER_DEPLOYMENT` live members | `MIMIC_STORE_TTL` on pin, and again on each status pass while any live member is pinned; `MIMIC_STORE_TTL` after the last pass that saw one pinned |
   | `mimic:v1:{<ns>/<dep>}:asset-sources` | hash | (#709) field `<sha256>` → the canonical JSON of the `source` object of the imported file (§7.5 "Asset file"), at most 467 bytes by the bounds of the file. The import script writes it only when it creates the asset. A field exists only for an imported asset. It holds no traffic content | the same as `:assets`; a status pass removes a field whose `<sha256>` is not a live member of `:assets` |
   | `mimic:v1:{<ns>}:mesh-tls` | hash | (From §7.13) field `<pod>` → the time in ms and the checked `Mimic-Mesh-Tls` value. They come from the last pull of the mesh view or of the gateway view by that pod. It holds no traffic content | each field 5 min, or two times `MIMIC_MESH_WATCH_TIMEOUT` if that is longer, after its last write |
+  | `mimic:v1:{<ns>}:mesh-access` | hash | (From §7.14) field `<pod>` → the time in ms and the checked `Mimic-Mesh-Access` value of the last pull of the mesh view by that pod. It holds two counts and a digest, and no traffic content | as `:mesh-tls` |
   | `mimic:v1:ns:<ns>` | sorted set | member `<dep>`, score = `updated` | `MIMIC_STORE_TTL` after the last write; members older than it removed by each write |
   | `mimic:v1:{<ns>/<dep>}:load:<uid>` | hash | (F11) a load test run (§7.8): `spec` (the `MimicLoadTest` name and spec, no Secret value), `stop` (`0`/`1`), `start` and `end` (ms), `phase`, `reason`; while active `plan`, `ticket` and per generator worker index `<i>` → its last cumulative results (at most 256 KiB each); once ended only `summary` (at most 192 KiB, enforced by the end script) and `pods` (the number of pod fields the end script found) besides the small fields; ended runs together hold at most deployments × 20 × 192 KiB at the defaults (each expires `MIMIC_STORE_TTL` after its last write) | `MIMIC_STORE_TTL` after its last write |
   | `mimic:v1:{<ns>/<dep>}:loads` | sorted set | (F11) member `<uid>`, score = start ms; at most 20, the oldest ended run (and its `:load:<uid>`) removed by each admission | `MIMIC_STORE_TTL` after the last write |
@@ -2798,6 +2808,7 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
     that wins the caller (§7.9, MSH-08) lists the Service in `spec.destinations` and its namespace
     consents (`ReferenceGrant`, as the view). Same-namespace and external edges are never flagged;
     with the mesh off or the lists incomplete nothing is flagged.
+    (From §7.15) With the scope `cluster`, an edge to a shared Service is not flagged.
   - *Layout* (pure, no clock, no randomness): layers by repeated removal of the nodes whose
     callers are all placed (a cycle is broken at the node with the lowest id), order inside a
     layer by four barycentre sweeps with ties by id, integer coordinates. The same data in any
@@ -3046,11 +3057,13 @@ held, measured and summarised, never used to answer a request.
     `Mimic-Mode`, `Mimic-Mock-Match` and, in mock, `Mimic-Latency-Factor` and `Mimic-Mock-Tcp`.
     Thus a sidecar gets its mode when Valkey is down. Two conditions apply. The controller
     authorized the caller for the deployment, and its `MimicWorkload` cache is synced. The controller
-    reads the two when it writes the answer, as for a `200`: Valkey can hold a pull for 10 s, and the
-    mode can change in that time. Before the
+    reads the state of the cache and the mode when it writes the answer, as for a `200`: Valkey can hold
+    a pull for 10 s, and the mode can change in that time. Before the
     cache is synced, the controller does not know the mode, so the answer carries no mode header.
     A `503` for a failed `TokenReview` carries none. A refusal carries no `ETag` and no workload
     list, and the controller does not write `:pulls`, `:relayed` or `:sets` for it.
+  - The watch of the `MimicWorkload`s can list all the objects again. The controller then replaces its
+    cache in one step (MCK-22). No answer, admission or mesh view gets a mode from an incomplete list.
   - (#608) in mock, every `200` and `304` also carries `Mimic-Mock-Tcp: relay|refuse`, the
     effective TCP policy of §7. In `none` and `discovery` the answer does not carry it.
   - (#607) every `200` and `304` also carries `Mimic-Mock-Match: strict|lenient`, the effective
@@ -3535,6 +3548,7 @@ no `MimicLoadTest` and creates no Job).
   results of a run without refusal keep their bytes). A refusal counts in `requests` and in
   `rps`, and not in `statuses` nor in `latencyMicros`: the statuses and the latency stay those
   of the app's answers, and `requests` is the sum of `statuses`, `errors` and `mimicErrors`.
+  (From §7.14) `access-denied`, with the status 403, is the fourth key, after `queue-timeout`.
   They hold method,
   port, template and numbers only: no header, query, body, address or error text.
   Stored under `:load:<uid>` (§7.3); every `MIMIC_STATUS_INTERVAL` and at each phase change the
@@ -3606,6 +3620,8 @@ no insignificant whitespace):
   backend of another namespace than its route's is valid only with that namespace's consent to
   the route (`from: {group: gateway.networking.k8s.io, kind: HTTPRoute, namespace: <route
   namespace>}`), so no path puts a namespace's data in a view without its consent.
+  (From §7.15) With `MIMIC_MESH_SCOPE=cluster`, an open namespace consents with no `ReferenceGrant`. The view then also holds
+  the Services that the sidecar asked for.
 - **Content**: per Service the ClusterIPs (none for a headless one), the ports (`name`,
   `targetPort`), per Service port the endpoints of its EndpointSlices with the same port name:
   the ready ones, else the serving and terminating ones with `ready: false`, sorted by address and
@@ -6152,8 +6168,8 @@ process uses this code yet. Until a step is delivered, the older text of this fi
 
 **Out of scope.** These subjects are not in this section:
 
-- authorization policies, which need a design of their own;
-- calls between namespaces by default, which need a design of their own;
+  - access rules between applications (authorization). §7.14 gives them;
+  - calls between namespaces by default, which §7.15 gives;
 - virtual machines (§7.11) and local mode with Docker Compose (§7.12) as members of the mesh;
 - many clusters in one mesh.
 
@@ -6514,7 +6530,7 @@ one name in one namespace, `<namespace>/<application>`. A *marked pod* is a pod 
   of the app is not cut. In `strict`, on the other ports, the receiver resets the connection 5 s after the accept.
 - **Check of the caller.** The certificate must chain to one of the roots, be valid now, and have the extended key
   usage `clientAuth`. It must have exactly one SAN entry, a URI that is a SPIFFE ID of the own trust domain. A DNS
-  name is never read. Each application of the mesh is accepted: authorization is out of scope. A root signs each leaf
+  name is never read. Each application of the mesh is accepted here. The access rules of §7.14 then decide. A root signs each leaf
   directly, so the receiver does not use the other certificates that the caller sends.
 - **After the handshake.** The rules of §4.1 apply to the decrypted stream, from "Detection" on: recording, load
   marker, admission, refusals and the strip of `x-mimic-*`. The answer `503` `connect-failed` of §4.1 goes through
@@ -6560,6 +6576,9 @@ Every path of the outbound side uses one common dial. The paths are:
 | 11 | An address with an entry in `pending`. | The dial waits for a new view in its deadline. Then the connection fails. |
 | 12 | An address and a port that are an unmarked endpoint of a strict Service of the view. For a Service of another namespace, only if no endpoint of the caller's namespace has this address. | Refused. |
 | 13 | Any other destination. | The behaviour of §4.1. |
+
+(From §7.15) With the scope `cluster`, a destination that reaches row 13 can first need an answer of the controller. §7.15 "The
+sidecar" gives the rule.
 
 - **Service port.** The dial selects a pod as §7.9 "Load balancing" does, for each request or for each connection.
   It sends a mesh connection to a marked pod. It sends plain to an unmarked pod, unless the Service is strict. The
@@ -6742,6 +6761,486 @@ This part comes after the other parts of this section. Its steps start when the 
 - **Metadata that changes.** Argo Rollouts can change labels and annotations of running pods (`canaryMetadata` and
   `stableMetadata`). Do not write `mimic.platform.io/application` there: the policy refuses the change.
 
+### 7.14 Access rules between applications
+
+This section is the contract of the access rules: which application can call which application. The design is
+`docs/design/access-rules.md`. The criteria are §12.59 (`AZP`).
+
+**Status.** Specified on 2026-12-25. Nothing is delivered. The rules need the identity and the encryption of §7.13, up to the
+step 19 of `docs/design/mesh-security.md`. The text "from §7.14" in another section marks a rule that this section changes.
+
+**Out of scope.** These subjects are not in this section:
+
+- rules that refuse a named caller. A rule can only permit;
+- conditions on a header, a query, a body, a JWT or the address of the client;
+- rules for the calls that leave the cluster, and rules on the listeners of the gateway (§7.10);
+- a policy for the whole cluster;
+- virtual machines (§7.11) and Docker Compose (§7.12), which have no mesh identity.
+
+**Terms.** *Application*, *caller*, *receiver*, *marked pod*, *mesh connection* and *plain* have the meaning of §7.13. An
+*enforced policy* has `mode: enforce`. A *reported policy* has `mode: report`. A policy *selects* an application when one of its
+targets names it. A *plain client* is a client with no mesh identity: it has no sidecar, or its connection is plain.
+
+#### The resource
+
+`MimicAccessPolicy` is a namespaced custom resource of `mimic.platform.io/v1alpha1`, with a status subresource. Its schema is a
+chart template that `helm uninstall` keeps, as the others (§7). The chart renders it only with `mesh.enabled`: with no mesh, the
+API server refuses a policy, because nothing would apply it.
+
+```yaml
+apiVersion: mimic.platform.io/v1alpha1
+kind: MimicAccessPolicy
+metadata: {name: cart, namespace: shop}
+spec:
+  mode: report                       # report or enforce
+  targets:
+    - application: cart              # shop/cart
+  rules:
+    - from:
+        - application: checkout      # shop/checkout
+        - namespace: edge
+          application: web-mimic     # the gateway "web" of the namespace edge
+      to:
+        - ports: [8080]
+          methods: [GET, POST]
+          paths:
+            - {type: PathPrefix, value: /cart}
+    - from:
+        - type: Plain                # for example a Prometheus with no sidecar
+      to:
+        - ports: [9090]
+```
+
+| Field | Value |
+|---|---|
+| `spec.mode` | Required, with no default: `report` or `enforce`. |
+| `spec.targets` | Required, 1 to 16 items. `application` is the name of an application of the namespace of the object, or `*` for each pod of this namespace. No field gives another namespace. |
+| `spec.rules` | 0 to 64 rules. An absent or empty list permits nothing. |
+| `rules[].from` | Required, 1 to 64 items. An item permits one group of clients. |
+| `from[].type` | `Application` (the default) or `Plain`. |
+| `from[].application` | Required for `Application`, refused for `Plain`. A name, `*` for each application of the namespace, or `mimic_load` for the load generators (§7.13 "Reserved name"). `*` includes `mimic_load`. |
+| `from[].namespace` | For `Application` only. A name, or `*` for each namespace. When it is absent, it is the namespace of the object. `*` is permitted only with `application: "*"`. |
+| `rules[].to` | 0 to 16 items. An absent or empty list permits each call. |
+| `to[].ports` | 0 to 16 ports of the pod, 1 to 65535, not 15100. Absent or empty: each port. |
+| `to[].methods` | 0 to 9 values of the nine methods of the HTTPRoute CRD. Absent or empty: each method. |
+| `to[].paths` | 0 to 16 items with `type` (`Exact` or `PathPrefix`, default `PathPrefix`) and `value`. A value has 1 to 1024 characters of printable ASCII with no space, starts with `/`, and holds no `?`, `#` and `\`. It must not be an ambiguous path (below). Absent or empty: each path. |
+
+- The schema and its CEL rules refuse each other value. The controller refuses an ambiguous path in `value` as `Invalid`.
+- **Unknown field.** A field with a wrong name must not make a rule wider. An example is `method` in place of `methods`. Thus each object
+  of `spec` has `x-kubernetes-preserve-unknown-fields: true`, and the API server does not remove the field. The controller reads `spec`
+  strictly: an object with an unknown field is `Invalid`. **Warning.** `kubectl apply` shows no error for such a field, also with strict
+  validation. Only the condition `Accepted` shows it. An enforced policy with such a field permits nothing ("Invalid policy" below).
+- A port is the port of the pod, not the port of the Service. A path of a gRPC method is `/<package>.<service>/<method>`, with the
+  method `POST`.
+- A namespace of `from` needs no `ReferenceGrant` for the policy. The rule gives no data to that namespace and reads nothing in it.
+- **Warning.** A rule for a caller of another namespace holds only when that caller encrypts its call. Otherwise the receiver sees a plain
+  client, and refuses it.
+  - With the scope `cluster` of §7.15, the caller encrypts its calls to an open namespace, with no declaration.
+  - With the scope `namespace`, or for a closed namespace, the namespace of the receiver first consents with a `ReferenceGrant` (§7.9
+    "Scope"). With the scope `namespace`, the caller also lists the Service in `destinations`, or a route names it.
+- mimic does not check that an application of `from` exists.
+
+#### Selection and decision
+
+- **Two sets.** For each application, the controller makes two sets of rules. The *enforced set* holds the rules of each
+  enforced policy that selects the application. The *reported set* holds the rules of each reported policy that selects it. The two sets are
+  independent: the reported set never changes an answer, and never adds a permission to the enforced set.
+- **Absent set.** If no enforced policy selects the application, it has no enforced set, and each call is accepted, as in §7.13.
+  A set with no rule is not an absent set: it permits nothing.
+- **Union.** A set permits a call when at least one of its rules permits it. Thus the order of the policies never changes a decision.
+- **Item.** A rule permits a call when one item of `from` holds for the client and one item of `to` holds for the call. An item of
+  `to` holds when each of its fields holds. An absent `to` always holds.
+- **No implicit permission.** An application does not get a permission to call itself. A gateway and a load generator do not get
+  one either. **Warning.** The replicas of a database or of a cache often call each other. Write a rule for them.
+- **A pod with no application** (§7.13 "No valid name") gets the policies with the target `*` only.
+- **Decision for a connection.** The receiver knows the client and the port. In each set, it takes the rules with an item of `from`
+  that holds for the client. The *open items* are the items of `to` of these rules whose `ports` hold for the port. For a rule with no
+  `to`, the open item is one item with no field.
+
+  | Open items | Decision |
+  |---|---|
+  | None | `refuse` |
+  | At least one item has neither `methods` nor `paths` | `permit`: each byte of the connection |
+  | Each item has `methods` or `paths` | `per-request`: each HTTP request gets its own decision |
+
+- **Decision for a request.** In `per-request`, a set permits a request when one open item holds for its method and its path.
+  - The method is compared byte for byte.
+  - The path is compared as §7.9 "Routing" does: without the query, byte for byte as received, with the prefix on segment
+    boundaries.
+  - The decision reads the whole target as received. The limit of 1024 bytes and the cut at `#` of the access line (§4.1) do not
+    apply to it.
+  - An *ambiguous path* holds for no item with `paths`. It is a path that §7.10 "Edge checks" refuses: a `.` or `..` segment in each
+    of its forms, `\`, `%5c` or `#`. Otherwise, `/public/../admin` would hold for the prefix `/public`.
+  - A target with no path (`*`, and the target of `CONNECT`) holds for no item with `paths`.
+- **Traffic that is not HTTP.** In `per-request`, no rule permits a connection that is not HTTP/1 or `h2c`. TLS that the app makes
+  is one of these connections, because the receiver does not decrypt it.
+
+#### Where the rules apply
+
+- **The receiver decides.** The rules apply in the sidecar of the called pod, after the checks of §7.13 "The receiver". The
+  caller cannot avoid them: if it bypasses its own sidecar, it is a plain client.
+- **The client.** For a mesh connection, the client is the application of its checked certificate. No header, address or DNS name
+  changes it. Each other connection comes from a plain client.
+- **Modes of the encryption.**
+
+  | Mode of §7.13 | Effect of the rules |
+  |---|---|
+  | `off` | No rule applies, and nothing is reported. Each caller sends plain traffic, so no client has an identity. |
+  | `permissive` | The rules apply. An application with an enforced set refuses each plain client that no rule with `Plain` permits. |
+  | `strict` | The receiver first refuses plain connections, as in §7.13. On a port of `plainPorts`, the rules then apply, so this port also needs a rule with `Plain`. |
+
+- **After `off`.** When a view changes the mode from `off` to another mode, the receiver uses the enforced set as a reported set
+  for 120 s. In this time, each caller starts to encrypt. The end of the 120 s is a change of the enforced set ("Changes" below). When a
+  view changes the mode to `off`, the rules stop at once.
+- **`"mesh": false`.** This setting of a `MimicConfig` does not stop the rules.
+- **Calls that never reach the receiver.** The rules do not apply to these calls:
+  - a call of a pod to itself (§7.13 "Own pod");
+  - a call to the port 15100, thus the rewritten probes, `/metrics` and `/load`;
+  - a call that the mock of the caller answers (§8).
+- **Direct calls of the kubelet.** The kubelet is a plain client. An enforced set refuses the calls that the annotation
+  `mimic.platform.io/plain-probes` lists (§7.13 "Marks"), unless a rule with `Plain` permits them.
+
+#### The enforced set
+
+- **Before the app.** With an enforced set, the receiver opens the connection to the app only after the decision for the
+  connection, and never after `refuse`. If no rule permits a plain client on the port, the receiver waits for the first bytes as in
+  `strict`: for at most 5 s. If a rule permits it and the client is silent for 100 ms after the accept, the receiver decides
+  for a plain client and opens the connection to the app. If a mesh ClientHello comes later, §7.13 "Late ClientHello" applies. If no byte of
+  the app left, the handshake runs, and the receiver decides again for the application of the caller.
+- **Refused HTTP.** The answer of a refused request is `403 Forbidden` with exactly these fields:
+  - `x-mimic-error: access-denied`;
+  - `x-mimic-endpoint` and `x-mimic-origin`, as in §4.1 "Admission contract";
+  - `content-length: 0`;
+  - on HTTP/1, `connection: close` when the connection is not kept.
+
+  The answer says nothing about the rules. The app sees no byte of the request.
+- **`refuse` for a connection.** The receiver reads the first bytes as detection does (§4.1). It answers HTTP/1 and `h2c` with the
+  `403`, as in §4.1 "Refused app connections", and closes. It closes each other connection with a reset.
+- **`per-request`.** The receiver judges each HTTP/1 head and each `h2c` stream before the app gets a byte of it. It holds a head as
+  in §4.1 "HTTP/1 hold". For a refused request, the rules of §4.1 "Refusal" say if the connection is kept. The other
+  requests of the connection continue.
+- **Heads that two parsers can read in two ways.** In `per-request`, the receiver refuses such a head with `400` `x-mimic-error:
+  invalid-request`, `content-length: 0` and `connection: close`, then closes the two connections. The app gets no byte of it. These
+  are the cases:
+  - each head that the head reader of §4.1, limit 1, refuses;
+  - a head that the HTTP/1 codec cannot frame, or that is not whole after 64 KiB or 30 s;
+  - a line of a head that ends with a bare LF.
+
+  After a permitted head, the receiver closes the two connections, and forwards nothing more, in these two cases: the body becomes
+  unframed, or a bare LF ends a chunk size, the data of a chunk or a line of the trailer.
+- **Upgrade.** In `per-request`, a permitted `Upgrade` or `CONNECT` request also permits its tunnel. The receiver always refuses an
+  `Upgrade` whose value names `h2c`, with the `403`: the requests in this tunnel would have no decision.
+- **Order.** The decision comes before the load marker (§7.8) and before the admission contract (§4.1). A refused request takes no
+  slot, no token and no place in the queue.
+- **In the caller.** The sidecar of the caller gives the `403` to its app as received. It never tries again on another pod. For outlier
+  detection, this answer is not a failure.
+- **Recording.** Discovery never records an answer with the status 403 and the three `x-mimic-*` fields of a valid refusal, in the
+  caller and in the receiver. Thus no mock replays a refusal. It counts in
+  `mimic_discovery_exchanges_total{result="synthetic"}`.
+- **Load test.** A generator counts a refusal with the reason `access-denied` (§7.8), the fourth key of `mimicErrors`. A load test on an
+  application with an enforced set needs a rule for the application `mimic_load`.
+
+#### The reported set
+
+- The receiver decides for the reported set as for the enforced set, for each call that it serves. It then writes the result in the
+  access line and in the metrics. It does not decide for a call that the enforced set refused.
+- A reported set never changes a byte, an answer, a wait or the order of the connection to the app.
+- A call that an enforced set would refuse in "Heads that two parsers can read in two ways" or in "Upgrade" is also a call that the
+  reported set refuses.
+- The reported set gives one answer: "which calls stop, if I change the reported policies to `enforce` and remove the enforced
+  policies?" To try a smaller permission, write the new set of rules in `report` beside the enforced policies.
+- **First use.** Do these steps in this order:
+  1. Write the policies of the application with `mode: report`.
+  2. Wait until the condition `Applied` is `True`. Then let the usual traffic run, with the jobs that run at night.
+  3. Read `wouldDeny` in `GET /v1/mesh/access`, and the callers in the metric or in the access lines. Add the missing rules.
+  4. Change each policy that selects the application to `enforce`.
+
+  **Warning.** The first enforced policy refuses each caller that only a reported policy permits. If several policies select
+  the application, first add their rules to one policy, or change them together.
+
+#### Changes and failures
+
+- **Changes.** A new enforced set applies to the next connection and to the next request. The receiver also decides again for each open
+  connection, with the same client and port:
+
+  | Open connection that the new set refuses | Result |
+  |---|---|
+  | A request in flight | It can continue for 60 s. Then the receiver resets the stream (`h2c`) or the connection (HTTP/1). This limit also ends long streams of gRPC and SSE. |
+  | A tunnel after an `Upgrade` whose value names `h2c` | It needs `permit`. For `refuse` and for `per-request`, a reset at once: the requests in the tunnel would have no decision. |
+  | Another tunnel after `Upgrade` or `CONNECT` | The decision uses the method and the path of the request that opened the tunnel. A reset at once. |
+  | A connection that is not HTTP, TLS of the app, or HTTP/1 that became unframed | It needs `permit`. For `refuse` and for `per-request`, a reset at once. |
+  | An idle HTTP connection | It stays open. Its next request gets the new decision. |
+- **Unknown rules.** A sidecar knows its rules when it holds a view of format 3, from the controller or from `state/mesh.json`. It also
+  knows them when two conditions are true: the controller refused format 3, and neither the process nor the file ever held `access`. Then it
+  has no set. *Refused* means `400` for format 3, then `200` for an older format in the same pull. Until the sidecar knows its rules, and
+  while its mode is not `off`, the receiver first does the handshake of §7.13. Then it holds the connection for at most 10 s, and closes it
+  with a reset.
+- **Saved sets.** `state/mesh.json` keeps the last `access`, also while the sidecar pulls format 1 or 2. Thus a restart after a
+  fallback to an older format does not open the application.
+- **Readiness.** While the mode is not `off`, `/readyz/mesh` (§7.13) also waits until the sidecar knows its rules. After the first
+  `200`, it stays `200`.
+- **Silence is not a permission.** The sidecar keeps its last sets with a stale view, with a view of format 1 or 2, with `404`, and
+  with no answer. Only a new view of format 3 changes them.
+- **The list of the controller.** The controller answers `503` to a view of format 3 until its first list of policies is complete. If a
+  later list or watch fails, also with `404`, it keeps the objects that it holds. After 60 s with no working watch, it answers `503` to
+  format 3, until a new list is complete. Thus a replica with old objects does not give an older set, and the sidecars keep their sets.
+  A `503` does not start format 2. While no replica can list the policies, the sidecars also keep their other view fields (F-20).
+- **Invalid policy.** The controller checks each object again. The result comes from the present object only, never from an older
+  version. Thus all replicas give the same sets. An object that is not valid has one of these results:
+  - With `mode: report`, the controller ignores it.
+  - With each other value of `mode`, it selects its targets and permits nothing. The other enforced policies still permit their calls. If
+    a target cannot be read, the object selects each application of its namespace. A target can be read when its `application` is
+    valid, also with an unknown field beside it.
+- **A policy of a newer release.** An older release that reads a field or a value that it does not know finds the policy `Invalid`. If the
+  policy is enforced, it then permits nothing. Thus a new field never permits more calls in an older release.
+- **Too large.** One set of one application has at most 128 KiB in the view. The controller adds the policies in the order of their
+  creation time, then of their name. It leaves out each policy that does not fit, as a whole. This policy still selects the application. Thus a
+  limit can refuse a call, and never permits one.
+- **Return to an older version.** An older controller does not serve format 3, and an older sidecar enforces nothing. A running sidecar of
+  this version keeps its last sets, also after a restart of its container. A new pod has none.
+
+#### The view, format 3
+
+- **Routes.** `GET /v1/workloads/<deployment>/mesh` and `GET /v1/statefulsets/<name>/mesh` also accept `format=3`. The gateway view
+  does not. Format 3 has the fields of format 2, with `ranges` and `asked` (§7.15) in the same conditions, `"format":3`, an `ETag` that starts with `"3-`, and one more field that is always
+  present:
+
+  ```json
+  {"access":{
+    "enforce":[{"from":[{"application":"checkout","namespace":"shop"}],
+                "to":[{"methods":["GET","POST"],"paths":[{"type":"PathPrefix","value":"/cart"}],"ports":[8080]}]},
+               {"from":[{"plain":true}],"to":[{"ports":[9090]}]}]}}
+  ```
+
+  - `enforce` and `report` are the two sets. An absent key is an absent set. `[]` is a set with no rule.
+  - The namespace of each item is written. A list that permits everything is absent. Lists are sorted and have no duplicate, so two equal
+    sets have the same bytes.
+  - Names of policies are not in `access`. The top-level `generations` holds
+    `mimicaccesspolicy/<namespace>/<name>@<uid>` for each policy that selects the application.
+- **The application of the view.** The controller finds the pod of the token in the pod cache, with its UID, as for a certificate (§7.13).
+  The application mark of this pod selects the sets. If the pod is not in the cache, the answer is `503` with `Retry-After: 1`.
+  The key of the view cache (§7.2) also has the application.
+- **Privacy.** A view holds the rules of its own application only. A caller never gets the rules of the application that it calls.
+- **Bounds.** `access` does not count in `MIMIC_MESH_MAX_VIEW_BYTES`. The sidecar reads up to 256 KiB more for it. The limits of the
+  resource also apply to each rule that the sidecar reads.
+- **Negotiation.** The sidecar asks `format=3`, then `format=2`, then `format=1`, with the rules of §7.13 "Negotiation". A view of
+  an older format leaves the sets unchanged.
+- **`"mesh": false`.** This view keeps `access`.
+
+#### Status of the rules
+
+- **Header.** Each pull of format 3 carries `Mimic-Mesh-Access: rules=0123456789abcdef;enforces=1;denied=3;reported=12`.
+  - `rules` is the first 16 hex characters of the SHA-256 of the canonical `access` that the sidecar applies, or `none` when it
+    holds no view of format 3.
+  - `enforces` is `1` when this version of the sidecar does each part of "The enforced set" and "Changes". Else it is `0`.
+  - `denied` and `reported` count the calls of the last 10 min that the enforced set refused, and that the reported set would refuse.
+  - The controller checks and stores this header as `Mimic-Mesh-Tls` (§7.13 "Status"), in the hash `mimic:v1:{<ns>}:mesh-access`.
+- **Follows.** A marked pod *follows* when each of these conditions is true:
+  - its report counts, and its `rules` is the digest of the present sets of its application;
+  - its `Mimic-Mesh-Tls` report has a mode that is not `off`. In the 120 s after `off`, this mode is still `off`;
+  - `enforces` is `1`, or its application has no enforced set.
+
+  A pod with an older sidecar sends no `Mimic-Mesh-Access`, so it never follows.
+- **Read API.** `GET /v1/mesh/access` on the UI listener (§7.5) answers `{"applications": […]}`, sorted by namespace and name. It has one
+  item for each application of a marked pod, and for each application that a target names. It has one more item, with the
+  application `*`, for each namespace with a policy whose target is `*`. An item has these fields:
+  - `namespace` and `application`;
+  - `enforce` and `report`: the names of the policies that select the application, sorted. An absent key is an absent set;
+  - `pods`: the number of `marked`, `unmarked` and `following` pods. An `unmarked` pod has no mark, and its owner gives the name of the
+    application (rules 2 to 4 of §7.13). For the item `*`, the counts are those of each pod of the namespace, without the pods of a gateway. The pods of a
+    DaemonSet or of a Job with no sidecar are `unmarked`;
+  - `denied` and `wouldDeny`: the sums of the two counts over the pods;
+  - `enforced`: `true` when the application has an enforced set, the mode is not `off`, at least one pod is marked, no pod is
+    unmarked, and each marked pod follows.
+
+  When Valkey does not answer, the route answers `503`.
+- **Conditions.** The controller writes two conditions on each policy, with `observedGeneration`:
+
+  | Condition | Status and reason, the first that applies |
+  |---|---|
+  | `Accepted` | `False` `Invalid`; `False` `TooLarge`, with the first application in the message; `True` `Accepted` |
+  | `Applied` | `False` `NotAccepted`; `False` `MeshTlsOff`; `False` `NoPods`: no pod has a target application; `False` `PodsNotMarked`; `False` `PodsNotFollowing`; `True` `Applied` |
+
+  `Applied` has the same meaning in the two modes: each pod of the targets uses the present rules. For the target `*`, these are all
+  the pods of the namespace. The pods of a gateway never count, because they have no receiver. These are the pods of rule 1 of
+  "Workload of a pod" (§7.13), not each pod with the label. A pod of a DaemonSet or of a Job
+  counts. Thus, in a namespace with such pods, `Applied` stays `False` for the target `*`. Then read `pods` of each application in
+  `GET /v1/mesh/access`, or name the applications in the targets. `kubectl get` shows the mode, the two conditions
+  and the age. The writes use the field manager `mimic-mesh`, as for `MimicConfig` (§7.2).
+- **Metrics and log lines.** §9 "Access rules" gives them.
+
+### 7.15 Calls between namespaces
+
+This section makes the calls between namespaces part of the mesh by default. The design is
+`docs/design/mesh-namespaces.md`. The criteria are §12.60 (`XNS`).
+
+**Status.** Nothing of this section is delivered. Until a step of the design is delivered, the older text of this file gives
+the behaviour. The text "from §7.15" in another section marks a rule that this section changes. This section needs view
+format 2 and the common dial of §7.13.
+
+**To confirm.** The maintainer must confirm that each namespace is open by default, before the step that changes the default
+(XNS-22).
+
+**Out of scope.** A refusal of a caller is an access rule (§7.14), not a rule of this section. This section does not change the
+backends of an `HTTPRoute`: a backend or a mirror in another namespace still needs a `ReferenceGrant` (§7.9 "Routes").
+The gateway and the load generator do not use this section.
+
+**Terms.** An *open* namespace shares its Services with each caller of the cluster. A *closed* namespace shares a Service only
+with a `ReferenceGrant`. An *asked address* is an IP address that a sidecar sends to the controller.
+
+#### Scope and consent
+
+- **Scope of the cluster.** The chart value `mesh.scope` sets `MIMIC_MESH_SCOPE`:
+
+  | Value | Result |
+  |---|---|
+  | `cluster` (default) | The rules of this section apply. |
+  | `namespace` | The scope of §7.9 applies, with no change. Each namespace is closed. An answer to the header has an empty `ranges` and an empty `asked`. |
+
+  Until XNS-22 is delivered, the default is `namespace`. Until XNS-19 is delivered, the render of the chart fails and the
+  controller exits 2 for `cluster`.
+- **Closed namespaces.** `MIMIC_MESH_CLOSED_NAMESPACES` gives them. The chart writes the union of the value
+  `mesh.closedNamespaces` and of the namespaces that the webhook excludes (§7.1). Each other namespace is open.
+- **Consent.** A Service `m/s` is *shared* with the callers of `n` when one of these conditions is true:
+  1. `n` is `m`;
+  2. `m` is open, and `m/s` is not `default/kubernetes`;
+  3. a `ReferenceGrant` of `m` permits it, with the rule of §7.9.
+
+  With the scope `cluster`, this rule replaces the consent of §7.9 for `spec.destinations`. Thus `ResolvedRefs` of a
+  `MimicConfig` is `True` for a destination in an open namespace, with no grant, also when the CRD `ReferenceGrant` is absent.
+- **`spec.destinations`.** It stays valid, and its schema does not change. With the scope `cluster`, it is not necessary for a
+  shared Service. A declared Service is in the view before the first call, so this call does not wait.
+- **Closed is not a refusal.** A closed namespace hides its Services from the views. Its callers from other namespaces send
+  plain traffic to the ClusterIP. A `strict` receiver refuses this traffic. To refuse a caller by its identity, use an
+  access rule (§7.14).
+
+#### Asked addresses
+
+The view does not hold each Service of the cluster. A sidecar asks for an address when its app calls it for the first time.
+
+- **Header.** Each pull of the mesh view of format 2 or 3 by a sidecar of this feature carries the header
+  `Mimic-Mesh-Destinations`. Its value is the list of the asked addresses, separated by `,`, in address order. The value
+  is empty when the sidecar asks for none.
+  - An IPv6 address has the form of RFC 5952. An IPv4-mapped address has its IPv4 form.
+  - The list has at most 256 different addresses, and the header at most 12 KiB. The controller
+    ignores another value, answers as to a request with no header, and writes one WARN `mesh destinations header refused` for
+    each workload and process.
+  - The controller parses the header only after the authentication and the authorisation of §7.2.
+  - The controller ignores the header with format 1 and on the gateway route.
+- **Added fields.** Only an answer to a request with the header can have these two fields. Thus an older sidecar, which refuses
+  an unknown field, never receives them:
+
+  ```json
+  {"ranges":["10.96.0.0/16","10.244.0.0/16"],
+   "asked":{"10.96.4.4":{"result":"service"},
+            "10.244.9.3":{"result":"pod","ports":{"5432":{"applications":["risk/db"]},"9090":{"strict":true}}},
+            "10.96.0.1":{"result":"none"}}}
+  ```
+
+- **`ranges`.** It tells the sidecar which addresses can be in the cluster. The sidecar asks for no other address, so a call to
+  another address never waits.
+  - It holds the `/16` of each IPv4 address and the `/48` of each IPv6 address of these objects: the ClusterIPs of each
+    Service, and the endpoints of each EndpointSlice of the cluster. Loopback and link-local addresses are left out.
+  - The endpoints of one namespace give at most 16 prefixes. The endpoints whose `targetRef` gives a pod of the pod cache
+    ("Join" of §7.13) come first, then the address order applies. Thus one namespace cannot make
+    each address a possible address of the cluster.
+  - The list has at most 256 prefixes. Above this number, the prefixes of ClusterIPs come first, then those that the most
+    namespaces give, then the address order. The list is sorted, with no duplicate.
+  - It includes the closed namespaces. It names no namespace and no Service.
+- **`asked`.** With the scope `cluster`, it holds one item for each address of the header, and no other item. The first row that applies decides:
+
+  | Row | The address is | `result` |
+  |---|---|---|
+  | 1 | an endpoint of an EndpointSlice of the caller's namespace | `none`: the entries of the caller's namespace count |
+  | 2 | a ClusterIP of a shared Service that the view holds | `service` |
+  | 3 | a ClusterIP of a shared Service that does not fit in the bounds of the view | `left-out` |
+  | 4 | an endpoint of a shared Service of another namespace, headless or not | `pod` |
+  | 5 | anything else | `none` |
+
+  A `pod` with more than 64 ports that need an item in `ports`, or with more than 8 applications on one port, has the result `conflict` and no `ports`.
+
+  A closed namespace gives the same answer as an address that does not exist.
+- **Services.** The Service of row 2 or 3 joins the scope of the view as a declared destination does. Its ports, endpoints,
+  policy, routes, identities and pending addresses follow §7.9 and §7.13. In the order of the bounds, these Services come after the
+  declared destinations and before the route closure, in key order.
+- **Bounds.** The bytes of `ranges` and `asked` count in `MIMIC_MESH_MAX_VIEW_BYTES`. The controller reserves 32 KiB for them before
+  the first Service. An item with `ports` that does not fit in the bytes that stay after the asked Services gets `left-out`. The
+  items take these bytes in address order.
+- **Pods.** `ports` gives one item for each port of these endpoints. The item is the first of these that applies:
+  1. `applications`: the applications of the marked pods, from "Join" of §7.13, sorted, 1 to 8;
+  2. `pending: true`: one of the pods is not in the pod cache;
+  3. `strict: true`: the endpoint is unmarked, and one of its Services is strict.
+
+  A port with only unmarked endpoints of Services that are not strict has no item. When two namespaces hold the address, their
+  applications are together in one item.
+- **`View::from_json`** refuses `asked` without `ranges`, more than 256 items or 256 prefixes, more than 64 ports in one item, an unknown `result`, `ports` on a
+  result other than `pod`, an item with none or two of its three fields, and an application that is not valid.
+- **Long-poll.** The request has a new list, so the `ETag` changes, and the controller answers at once (§7.2). `asked` is a part
+  of the view: when an address changes its owner, a held request gets a new view. A change of `ranges` also gives each sidecar a new view.
+
+#### The sidecar
+
+- **When it asks.** The sidecar asks for the address of an outbound connection when all these conditions are true:
+  1. the view has `ranges`, and one prefix holds the address;
+  2. the address is no asked address, and no ClusterIP of the view;
+  3. no entry or endpoint of the view counts for this address and this port. An entry or an endpoint of the caller's namespace
+     counts for each port. For another namespace, the rule 3 of "Two namespaces" of §7.13 gives the ports;
+  4. the address is not that of the own pod, and the port is not 15100;
+  5. §8 permits a real connection. In `mock`, a mocked call asks for nothing.
+
+  With the mode `off` and `"mesh": false`, the sidecar asks for nothing.
+- **How it asks.** The sidecar adds the address to its list, ends its held request, and sends a new one. New addresses less than
+  250 ms after the last request go together in the next request. After a failed pull, a new address does not wait for the end of
+  the delay of §7.9: the sidecar sends the request 1 s after the failure, or after the `Retry-After`.
+- **The first connection.** The mode of §7.13 decides:
+
+  | Mode | The connection |
+  |---|---|
+  | `off` | It does not wait. It goes to the original destination, as an `unscoped` connection of §7.9. The next connections use the answer. |
+  | `permissive` | It waits for the answer, for at most `MIMIC_MESH_CONNECT_TIMEOUT`. With no answer, it goes to the original destination as plain. |
+  | `strict` | It waits for at most the same time. With no answer, it fails as a "Failure seen by the app" of §7.13. |
+
+  Each connection to an address with no answer does this. One request asks for the address, for all of them. After such a wait
+  ended with no answer, the next connections to this address do not wait, until the sidecar accepts a view: in `permissive` they
+  are plain, and in `strict` they fail. The sidecar continues to ask.
+- **After the answer.** In `off`, row 1 of the table "Decision" of §7.13 applies: an asked Service is in scope, and each other
+  address does as an `unscoped` connection. In `permissive` and `strict`, these rows come before row 13 of this table:
+
+  | `result` | The connection |
+  |---|---|
+  | `service` | The rows 5 to 9 apply to a port of the Service. For another port, row 13 applies. |
+  | `pod`, the port has `applications` | One mesh connection to this address. Each application of the item is an expected application. No retry. |
+  | `pod`, the port has `pending` | Row 11 applies. |
+  | `pod`, the port has `strict` | Refused. |
+  | `pod`, the port has no item | Row 13 applies. |
+  | `none` | Row 13 applies. |
+  | `conflict` | It fails. It never becomes plain. |
+  | `left-out` | In `permissive`, row 13 applies. In `strict`, the connection fails. |
+
+- **Bound of the list.** The list has at most 256 addresses. When it is full, a new address can replace an address that
+  has no open connection and had no new connection for 10 min. The sidecar replaces the one with the oldest last connection. If
+  there is none, the sidecar does not ask, and treats the new address as `left-out`. It writes one WARN `mesh destinations over limit` for each streak.
+- **Saved view.** `state/mesh.json` holds `ranges` and `asked`. At start, the list is the addresses of the saved `asked`.
+- **Stale view.** The last answers stay in use, as the entries of §7.13 "Stale view".
+- **Versions.** An older controller ignores the header and sends no `ranges`. If the sidecar never held `ranges`, it asks for
+  nothing, and §7.9 applies.
+- **A view without `ranges` after a view with `ranges`.** An older replica, or a view of format 1, can cause it. In `off`, the sidecar
+  uses the new view alone. In `permissive` and `strict`, it keeps the last `ranges` and `asked`, and the asked Services with
+  their identities and pending addresses. A new address then has no answer. Only a view with `ranges`, also an empty one,
+  replaces them. An empty `ranges` is thus the explicit answer of the scope `namespace`.
+- **Return to an older version.** The procedure of §7.13 applies: the mode becomes `off` first.
+
+#### What changes for a user
+
+**Warning.** With the scope `cluster`, the objects of a Service apply to its callers of each namespace, with no declaration. These
+objects are its `MimicConfig` (retries, breaker, outlier detection and faults) and its producer routes. A fault for a test in one
+namespace thus also reaches the callers of the other namespaces. The release notes must say it.
+
+- Consumer routes of the caller's namespace also apply to a shared Service with no declaration.
+- Recording does not change: the authority is the one that the app used.
+- The map of §7.5 flags an edge `"declared": false` only when the Service is not shared, or when the scope is `namespace` and
+  the rule of §7.5 gives it.
+
 ### 7.16 Stable custom resources
 
 This section is the contract of the version `v1` of the custom resources, and of the move from `v1alpha1`. The design, the
@@ -6880,8 +7379,8 @@ The rules apply to the two versions, from the first published release that serve
 - **Reads.** From the step Serve, `kubectl get` shows `v1` for each object, because `kubectl` selects the stable version. A script
   that compares `apiVersion` must accept the two versions, or name one: `kubectl get mimicworkloads.v1alpha1.mimic.platform.io`.
 - **Return.** A return goes one step back at most: from Store to Serve, or from Serve to Prepare. After a direct upgrade from an
-  older beta, `helm rollback` goes to that beta. Use `helm upgrade --version` with a release of the step Prepare in its place. Do these
-  steps in this order:
+  older beta, `helm rollback` goes to that beta. Instead of `helm rollback`, use `helm upgrade --version` with a release of the
+  step Prepare. Do these steps in this order:
   1. Go out of `mock`, as for each return.
   2. If the older release has no encryption, follow §7.13 "Return to an older version". If it has no access rules, it permits
      each call.
@@ -7317,6 +7816,10 @@ random numbers it hands to the draw.
   | `unsupported` | 501 | sidecar, an `Upgrade` or `CONNECT` it cannot relay (§4.1 limit 8) | no |
   | `misdirected` | 421 | gateway, request host selects a listener other than the SNI listener (§7.10, #458) | no |
 
+  (From §7.14) The first step that writes this reason adds one row to this table and to `Reason`: `access-denied`, status 403, answered by
+  the callee's inbound sidecar (access rules), never retried. The test ADM-50 reads the table, so the row comes with the code. `Reason::trusted_inbound()` keeps its three
+  values: with `access-denied` in it, a caller would try again. The callee's inbound sidecar then also answers `invalid-request`.
+
   **Attempt outcomes** are another enumeration, in snake case like every `result` label: the
   `result` of `mimic_mesh_attempts_total` and the `reason` of `mimic_mesh_retries_total` (`ok`,
   `connect_failed`, `refused_stream`, `reset`, `app_refused`, `overloaded`, `queue_timeout`,
@@ -7377,6 +7880,7 @@ random numbers it hands to the draw.
   `mimic_http_request_duration_seconds`), `mimic_load_in_flight`, `mimic_load_missed_total`
   and `mimic_load_targets` (verified targets). `endpoint` is `<METHOD> <template>` of the plan,
   at most `MIMIC_LOAD_MAX_ENDPOINTS` values; one process serves one run.
+  (From §7.14) `result` also has the refusal reason `access-denied`.
 
   **Dashboard metrics** (#385). They add no `MIMIC_*` variable, and no label value comes from
   traffic, a Kubernetes object or a secret: every label below is a fixed enumeration.
@@ -7399,6 +7903,26 @@ random numbers it hands to the draw.
   | `mimic_mock_mode_switches_total` | sidecar (F10) | counter, "Mode changes applied": +1 each time the sidecar applies a mode other than the one it had (§8 "Mode state"); the mode taken at start, a change of factor only are not counted; a switch counts when applied, whether or not the state file could be written (§8, MCK-10) | `to` (`none`, `discovery`, `mock`) |
   | `mimic_mock_latency_factor` | sidecar (F10) | gauge, "Latency factor held": the factor of §8 as a decimal (hundredths / 100, e.g. 1.5), set at start and at each change, in both modes (it applies only in mock) | — |
   | `mimic_load_planned_rate` | `mimic-load` (F11) | gauge, "Requests per second the schedule asks for now": in the open model, the pod's rate × elapsed / `rampUp` during `rampUp`, the pod's rate after it until `duration`, 0 before the pod's schedule starts and after `duration` (`load::schedule`, computed at each scrape from the elapsed monotonic time); the sum over a run's pods is the run's planned rate. Not exposed in the closed model (no rate is planned) | — |
+
+  **Access rules** (§7.14). These series and lines come with the steps of §7.14. The unit is a *call*: one HTTP exchange, or one
+  connection that has no HTTP exchange.
+
+  | Metric | Type and meaning | Labels |
+  |---|---|---|
+  | `mimic_mesh_access_decisions_total` | counter (sidecar), inbound calls that a set decided. An application with no set has no series | `set` (`enforce`, `report`), `result` (`allowed`, `denied`), `caller` (`<namespace>/<application>`, `plain` or `other`) |
+  | `mimic_mesh_access_rules` | gauge (sidecar), rules of each set that the sidecar holds. An absent set has no series | `set` |
+
+  - At most 256 callers have a label of their own, in the order in which the sidecar counts them. The next ones are `other`. An
+    application name comes from a checked certificate only.
+  - `mimic_mesh_objects` gets the `kind` `mimicaccesspolicy`.
+  - An inbound access line gets two fields. `caller` is the client: `<namespace>/<application>` or `plain`. It is absent in the mode
+    `off`. `access` is `denied` or `would_deny`, and is absent for a permitted call.
+  - A refused HTTP request has `status` 403 and `reason: access-denied`. A refused connection has `reason: access-denied` and no
+    `status`. The limit of "Refusal lines" applies to this reason. It does not apply to `would_deny`, because these calls are served.
+  - INFO `mesh access rules changed` (sidecar; `enforce` and `report`: the number of rules, or `none`; `closed`: the connections that
+    the change closed).
+  - WARN `mesh access policy left out` (controller; `namespace`, `policy`, `reason`: `Invalid` or `TooLarge`), once for each generation.
+  - WARN `mesh access header refused` (controller; `namespace`, `workload`), once for each workload and process.
 
   **Mesh identity and mTLS** (§7.13). These series and lines come with the steps of §7.13. No label and no line
   holds a key, a token, a certificate or a byte of the traffic.
@@ -7460,6 +7984,24 @@ random numbers it hands to the draw.
 
   Access lines (§4.1) get two fields on a mesh connection: `mesh_tls: true`, and `peer`, the application of the other end
   (`<namespace>/<application>`).
+
+  **Calls between namespaces** (§7.15). These series and lines come with the steps of §7.15. No label holds an address.
+
+  | Metric | Type, process and meaning | Labels |
+  |---|---|---|
+  | `mimic_mesh_asked_addresses` | gauge (sidecar), addresses in the list of the sidecar | — |
+  | `mimic_mesh_unknown_connections_total` | counter (sidecar), outbound connections to an address of `ranges` with no answer at the accept, by outcome | `result` (`answered`, `not_waited`, `timeout`, `over_limit`) |
+
+  | Line | Level and process | Fields |
+  |---|---|---|
+  | `mesh destination not answered` | WARN (sidecar), once for each streak of `timeout` | `address`, `mode` |
+  | `mesh destinations over limit` | WARN (sidecar), once for each streak | `limit` |
+  | `mesh destinations header refused` | WARN (controller), once for each workload and process | `namespace`, `workload` |
+
+  In `mimic_mesh_tls_connections_total`, a connection to an asked address counts as follows. A mesh connection counts `mtls` or
+  `failed`. A connection that §7.15 refuses, that has the result `conflict`, or that fails in `strict` with no answer or with `left-out`, counts
+  `refused`. A
+  connection that row 13 decides is not counted.
 
   The `process_*` names and help texts are those of the Prometheus client libraries, without the
   `mimic_` prefix and without labels. They are read from `/proc/self/stat`, `/proc/self/limits`,
@@ -7805,6 +8347,8 @@ The restarts come from `process_start_time_seconds`, so no kube-state-metrics se
 | `MIMIC_MESH_VIEW_CACHE_BYTES` | `64Mi` | (M1) Bytes of built views cached per replica (the views and their gzip copies, built when a sidecar asks for gzip), least recently used evicted first (§7.2; same syntax, at least `MIMIC_MESH_MAX_VIEW_BYTES`, at most 4Gi). |
 | `MIMIC_MESH_STALE_AFTER` | `60s` | (M1) After this long without a `200` or `304` a sidecar's view is stale (§7.9), 1s–1h. The controller does not use it: it passes it to the sidecars it injects (§7.1). |
 | `MIMIC_MESH_STARTUP_WAIT` | `2s` | (M1) How long a sidecar without a view waits for its first one before it is ready (§7.9), 0s–1m. Passed to the sidecars like the previous one. |
+| `MIMIC_MESH_SCOPE` | `cluster` | (From §7.15) `cluster` or `namespace`; another value exits 2. The chart sets it from `mesh.scope`. The default is `namespace` until XNS-22 is delivered. `cluster` exits 2 until XNS-19 is delivered. |
+| `MIMIC_MESH_CLOSED_NAMESPACES` | empty | (From §7.15) The closed namespaces, comma-separated DNS-1123 labels, at most 256, distinct; another value exits 2. The chart sets it, sorted, to the union of `mesh.closedNamespaces` and of the namespaces that the webhook excludes. |
 | `MIMIC_MESH_TLS` | `permissive` | (From §7.13) `off`, `permissive` or `strict`; another value exits 2. The mode of the cluster (§7.13 "Modes"). The chart sets it from `mesh.tls.mode`, and sets `off` with `mesh.enabled: false`. The default is `off` until MTL-51 is delivered. A value of §7.13 "Values that are not delivered" exits 2. |
 | `MIMIC_MESH_TRUST_DOMAIN` | `cluster.local` | (From §7.13) Trust domain of the identities: 1 to 253 characters of `a-z`, `0-9`, `.`, `-`, `_`; another value exits 2. The chart sets it from `mesh.tls.trustDomain`. A change needs a restart of each injected workload: old and new identities refuse each other. |
 | `MIMIC_MESH_CA_SECRET` | required with `MIMIC_MESH=on` | (From §7.13) Secret of the controller's namespace that holds the mesh authority. Its record is an annotation on the Secret of `MIMIC_TLS_CA_SECRET` (§7.13 "The mesh authority"). |
@@ -8212,6 +8756,8 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   `tls.crt` and `tls.key` only. The files have the mode 0440 for the group 65532 (§7.10 "The
   Deployment from #458"). The kubelet reads these Secrets. The controller writes only their
   names. #458 adds no RBAC rule.
+- (From §7.14) Access rules RBAC, only with `mesh.enabled`: `get`, `list` and `watch` on `mimicaccesspolicies`, and `patch` on
+  `mimicaccesspolicies/status`. The chart gives no user the right to write a policy.
 - (From §7.13) Mesh security RBAC, only with `mesh.enabled`:
   - `list` and `watch` on `pods`, cluster-wide. The controller asks for metadata only, and keeps the fields of §7.13
     "Pod cache". RBAC cannot limit the read to metadata (§11.1). It has no `get` and no write on pods.
@@ -9706,6 +10252,78 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   break the mesh. Delete the Secret `<release>-mesh-ca` by hand when no workload uses it.
 - (§7.13) **TLS of the app is encrypted two times** between two marked pods. The receiver must know the identity of the
   caller, so the caller puts this TLS in a mesh connection.
+- (§7.14) **The items below that start with §7.14 apply when its steps are delivered.** Until then, mimic has no access rules
+  between applications.
+- (§7.14) **An application that no policy selects is open.** Each client can call it. A policy with the target `*` closes each
+  application of one namespace. No setting closes the cluster.
+- (§7.14) **A user who can write policies of a namespace decides for each application of it.** This user can open an application, or
+  stop its traffic. No policy of the cluster limits this user. Give the RBAC right on `mimicaccesspolicies` to few users.
+- (§7.14) **A rule permits an application, not a pod or a user.** The limits of the identity of §7.13 apply: workloads with one
+  name are one caller. For a call through a gateway, the caller is the gateway, not its client. `Plain` permits each client with
+  no identity, also an app that bypasses its sidecar.
+- (§7.14) **A pod without a sidecar enforces nothing.** The webhook fails open (§7.1), so a pod of a protected application can start
+  with no rules. A sidecar of an older version also enforces nothing. The condition `Applied` shows the two cases. For a pod with no sidecar
+  whose name comes from the label `mimic.platform.io/application`, the status uses the name of its owner.
+- (§7.14) **The app of a pod can accept calls that the rules do not see.** Examples are a pod that removes the redirect rules with
+  `NET_ADMIN`, and the port 15100 with the rewritten probes.
+- (§7.14) **A path rule uses the path that the receiver reads.** An app that decodes the path two times, ignores the case, or reads
+  the path or the method in a header (`X-Original-URL`, `X-HTTP-Method-Override`) can run another action. Do not use such headers
+  in an app with path rules.
+- (§7.14) **The metrics show the callers.** The port 15100 is outside the rules. Each client that reaches `/metrics` of a sidecar can
+  read which applications call it, and which ones are refused. A NetworkPolicy can close this port to other clients than Prometheus.
+- (§7.14) **An app must read the body of each request.** If an app answers without reading a body and keeps the connection, it can read
+  the body as a second request. The receiver did not decide on this request. A rule with no method and no path is not concerned.
+- (§7.14) **UDP has no rule.** mimic redirects TCP only (§4). An app that listens on UDP, for example for HTTP/3 or DNS, accepts each
+  client on this port.
+- (§7.14) **A policy can stay after the mesh.** After a change to `mesh.enabled: false`, the CRD and its objects stay in the cluster, and
+  nothing applies them. Their conditions keep the last values. Delete the policies, or read the chart value first.
+- (§7.14) **A rule for a caller of another namespace needs an encrypted call.** With the scope `namespace` of §7.15, or for a closed
+  namespace, a caller without the consent of §7.9 sends plain traffic. With the scope `cluster`, a call can also be plain in the cases
+  of the (§7.15) items of this list, for example when the controller does not answer in `permissive`. A rule with the name of the caller
+  does not hold for such a call. No condition shows it. The access line of the refused call has `caller: plain`.
+- (§7.14) **A permitted tunnel is not inspected.** After a permitted WebSocket upgrade or `CONNECT`, each byte passes.
+- (§7.14) **The change of several policies is not one step.** Between two writes, a sidecar can hold one of the two. Calls can be
+  refused in this time. After the creation of a policy, a pull that another replica answers can also give the older state, for at most 60 s.
+- (§7.14) **A caller with no view yet can be refused.** In `permissive`, a caller sends plain traffic before its first view. An enforced
+  set refuses it. The same is true for a call outside the view of the caller, for example to a namespace that did not consent (§7.9).
+- (§7.14) **A mock does not show a refusal.** In `mock`, the caller answers itself, so a missing rule shows only with live traffic.
+- (§7.14) **The report shows only the calls that came.** A job that runs once a month is not in a report of one week. The two counts of the
+  status hold the last 10 min. Use the metric for a longer time.
+
+- (§7.15) **Each pod can read the Services of each open namespace.** A pod that knows or guesses an address gets the
+  name of its Service, the pod addresses, the zones, the applications, the policy and the routes, with their header values. With
+  the scope `namespace`, a `ReferenceGrant` was necessary. Close a namespace, or use the scope `namespace`, when this is not
+  acceptable. Never put a credential in a route.
+- (§7.15) **The routing objects of a Service reach the callers of each namespace.** A user who can write a `MimicConfig` or a
+  producer route in a namespace changes the calls of the other namespaces to its own Services only. This user already controls
+  the pods of these Services.
+- (§7.15) **A user who can write EndpointSlices can stop direct calls of other namespaces.** An EndpointSlice of an open
+  namespace can hold a false address, also one of the internet. A direct call to this address then fails: it never
+  becomes plain because of the false entry. With 16 false prefixes at most, the first calls to these prefixes also wait. An address of the caller's namespace and a call to a ClusterIP are not concerned. Kubernetes does not give the
+  write on EndpointSlices to the roles `edit` and `admin` of a new cluster.
+- (§7.15) **In `permissive`, a silent controller gives plain traffic to a new address.** The sidecar does not know that the pod
+  accepts mesh connections. This concerns only an address that this pod did not call before. `strict` refuses the call.
+- (§7.15) **An old answer can be wrong while the controller is silent.** The answer `none`, or a `pod` with no item for the port,
+  stays in use with a stale view and after a restart of the container. If a marked pod gets this address later, the call is
+  plain, also in `strict`. The same is true for a short time when the watch of the EndpointSlices is late. A refusal would stop the
+  calls to each machine outside the mesh in the same prefix. A call to a ClusterIP with the answer `service` is not concerned.
+- (§7.15) **A direct call to a port that no EndpointSlice names is plain.** This is true for a marked pod of another
+  namespace, also in `strict`. A strict receiver refuses this call, but the first bytes were sent. A Service with this port
+  corrects it.
+- (§7.15) **A new address range is unknown until the next view.** When the cluster gives its first address in a new `/16` or `/48`,
+  a sidecar with an older `ranges` takes this address as external. A call to it is plain, and a strict receiver refuses it. This
+  ends when the sidecar gets the next view.
+- (§7.15) **A very large set of address ranges has addresses that no sidecar asks for.** The bounds of 16 prefixes for one namespace
+  and of 256 for the cluster can leave a prefix out. A call to a marked pod in this prefix is plain, also in `strict`, unless the
+  view gives the pod in another way. This stays while the objects exist. A user who can write EndpointSlices and pods can cause it
+  only for the prefixes of the own namespace, or when the cluster has more than 256. ClusterIPs always come first. A declared
+  destination does not need `ranges`.
+- (§7.15) **The first call to an address waits for the controller.** The wait is one request. It applies to each address of
+  `ranges`, also to a machine outside the cluster in the same `/16`. A declared destination does not wait.
+- (§7.15) **A sidecar knows at most 256 asked addresses.** A client that calls the pods of many namespaces by address can
+  reach the bound. An example is a scraper with a sidecar. Its other calls are plain in `permissive`, and fail in `strict`.
+- (§7.15) **A closed namespace gets plain traffic from the other namespaces.** This includes `kube-system` and the namespace of the
+  release, which have no sidecar. A `strict` receiver refuses this traffic. A `ReferenceGrant` corrects it.
 - (From §7.16) **A policy that compares the version of a custom resource must name each version.** From the step Serve, a user can write each
   resource of mimic in `v1` and in `v1alpha1`. A policy of the administrator with `matchPolicy: Exact`, or of a tool that compares
   the version, does not see the version that it does not name. mimic cannot find these policies. The administrator adds
@@ -9751,6 +10369,12 @@ label `enabled`. Commands and names assume the release `mimic` in the namespace 
 | F-16 | (From §7.13) The Secret of the mesh authority is emptied, lost or not valid. | The controller: the check of each 60 s. | Running sidecars keep their certificates, and encrypted calls continue for at least 16 h. A new or restarted pod is not ready. Thus a rollout of a gateway does not end, and `Programmed` can stay `False` with `rollout in progress` (#865). Later, calls between marked pods fail with `503`. No call becomes plain. The controller makes no second authority. | Restore the Secret from a backup. Without a backup, empty the Secret and remove the record, then restart each injected workload (§7.13 "The mesh authority"). With `unread`, correct the access to the two Secrets. | ERROR `mesh authority not ready` with `reason`. `mimic_mesh_ca_ready` is 0. Sidecar WARN `mesh certificate request failed`. | none: the user page comes with MTL-51. | MTL-06, MTL-09, MTL-11 | — |
 | F-17 | (From §7.13) The controller is unavailable (F-03) while the mode is `permissive` or `strict`. | The sidecars: the pulls and the certificate requests fail. | Calls to marked pods stay encrypted, with the last known identities. An injected pod that restarts its sidecar is not ready. A new gateway pod is not ready, so a rollout of a gateway does not end. `Programmed` can stay `False` with `rollout in progress` (#865). New pods have no sidecar (F-03): a strict receiver refuses them. In `strict`, a sidecar that restarts with no saved view closes each outbound connection after 10 s. A Service that had no endpoint stays closed. After 16 h or more, the certificates expire, and calls between marked pods get `503`. | Restore the controller. The sidecars renew with no restart. Restart the pods without a sidecar (F-03). | WARN `mesh certificate request failed`, then ERROR `mesh certificate expired`. `mimic_mesh_certificate_expiry_timestamp_seconds`. `mimic_mesh_view_age_seconds` increases. | none: the user page comes with MTL-51. | MTL-09, MTL-12, MTL-25, MTL-28, MTL-34 | — |
 | F-18 | (From §7.13) The webhook CA changes: its Secret is emptied or lost (INJ-10). | The sidecars: the certificate of the sidecar API does not verify. | The view, the reports and the renewals of the running sidecars stop. The traffic then does as in F-17. | Restart each injected workload in less than 16 h. | The same as F-17, on each running sidecar, while the controller is Ready. | none: the user page comes with MTL-51. | MTL-09, MTL-28; §11.1 "A new webhook CA stops the renewals" | — |
+| F-19 | (From §7.14) An enforced set refuses a call that the application needs: a rule is missing or wrong, or a policy was left out (`TooLarge`, `Invalid`). | The client: it gets `403` or a reset. | Each refused HTTP call gets `403` `access-denied`, and each other connection gets a reset. The pod stays Ready, because its probes do not use the rules. The other callers do not change. | Change `mode` to `report` in each policy that selects the application, or add the rule. The sidecars apply it with their next view. | `denied` in `GET /v1/mesh/access`. `mimic_mesh_access_decisions_total{set="enforce",result="denied"}` with the caller. Access lines with `access: denied`. The condition `Accepted` of the policy. | none: the user page comes with AZP-34. | AZP-06, AZP-19, AZP-20, AZP-28, AZP-30 | — |
+| F-20 | (From §7.14) The controller is unavailable (F-03) while an application has an enforced set. | The sidecars: the pulls fail. | Running sidecars, and those that restart with a saved view, enforce their last sets. A change of a policy does not reach them. A new pod is not ready, and holds then closes its inbound connections (F-17). The same is true for each new pod of the mesh when the controller runs but cannot list the policies, for example after a deletion of the CRD: it answers `503` to format 3. In this case, each running sidecar of the mesh also keeps its last endpoints, also for applications with no policy, and gets no answer for a new address of another namespace (F-22). Calls to pods that are gone fail or go to another pod. | Restore the controller, its RBAC or the CRD. | As F-17. `mimic_mesh_view_age_seconds` increases. | none: the user page comes with AZP-34. | AZP-14, AZP-15, AZP-30 | — |
+| F-21 | (From §7.14) A pod of an application with an enforced set does not enforce: it has no sidecar (F-03, F-04), or a sidecar of an older version. | The controller: the pod cache, and a header that is missing or has `enforces=0`. | This pod accepts each call. The other pods of the application enforce. | Restart the workload when the controller is Ready. | The condition `Applied` is `False` with `PodsNotMarked` or `PodsNotFollowing`. `enforced` is `false` in `GET /v1/mesh/access`. | none: the user page comes with AZP-34. | AZP-28, AZP-32 | — |
+| F-22 | (From §7.15) The controller does not answer when an app calls an address of another namespace for the first time. | The sidecar: the pull fails, or no answer comes in `MIMIC_MESH_CONNECT_TIMEOUT`. | Addresses that the sidecar asked for before do not change. In `off` and `permissive`, the call goes to its original destination as plain. In `strict`, the call fails: HTTP gets `503` `connect-failed`. | Restore the controller. The sidecar gets the answer with its next accepted view, with no restart. | WARN `mesh destination not answered`. `mimic_mesh_unknown_connections_total{result="timeout"}`, then `not_waited`. | none: the user page comes with XNS-22. | XNS-11, XNS-12 | — |
+| F-23 | (From §7.15) An app calls more than 256 addresses of other namespaces in 10 min. | The sidecar: its list is full. | The other addresses are outside the mesh. In `off` and `permissive`, their calls are plain. In `strict`, they fail. | Call Services and not pod addresses, or take the sidecar off this client. | WARN `mesh destinations over limit`. `mimic_mesh_unknown_connections_total{result="over_limit"}`. | none: the user page comes with XNS-22. | XNS-14 | — |
+| F-24 | (From §7.15) An operator closes a namespace that has `strict` workloads. | The receivers: they refuse plain connections. | Calls from the other namespaces fail with a reset. In `mock`, mocked calls do not change. | Open the namespace, or add a `ReferenceGrant` for each caller namespace. | On the receiver, WARN `mesh plain connection refused` and `mimic_mesh_tls_connections_total{direction="inbound",result="refused"}`. On the caller, `mimic_mesh_unscoped_connections_total` increases. | none: the user page comes with XNS-22. | XNS-02, XNS-20 | — |
 | F-25 | (From §7.16) The Helm of a user, version 4.0.0 to 4.1.0, deletes a resource of mimic when the chart of the user changes its `apiVersion`. | The controller: the delete event of the watch. | For a `MimicWorkload`: if no other one names the deployment, its effective mode becomes `none`. In `mock`, the mocked calls become `live` at the next pull. If the namespace is `selected`, new pods have no sidecar. Without its `MimicConfig`, a target gets the defaults, thus the encryption mode of the chart. | Apply the manifest again. Then use Helm 3, or Helm 4.1.1 or later. | `kubectl get` does not show the object, and Helm says `deployed`. The Kubernetes audit log has the deletion. mimic has no signal: a deletion by a user is the same event. | none: the user page comes with CRV-11. | CRV-08, CRV-11 | — |
 <!-- fmm-table:end -->
 
@@ -9797,7 +10421,9 @@ names contain the criterion ID (`fnd_02_…`).
 | AEX, AIM, DEV | Multi-environment: export a pinned mock asset as a file, import it in another environment, and use it there (#709) | (added 2026-12-09) |
 | VM | External workloads on a virtual machine: the external sidecar, the host redirection, the VM listener and the release archive (#586, design `docs/design/vm-integration.md`) | (added 2026-12-17) |
 | DCP | Local mode with Docker Compose: the controller with no Kubernetes, the workloads file, the local listener, the `netns` redirection and the compose layout (#585, design `docs/design/docker-compose.md`) | (added 2026-12-22) |
+| AZP | Access rules between applications: the resource `MimicAccessPolicy`, the report and the refusal in the called pod (§7.14, design `docs/design/access-rules.md`) | (added 2026-12-25) |
 | MTL, STS, ROL | Mesh identity and mTLS: the certificate authority, the certificates, the encryption between pods, the modes and the status; StatefulSets in the mesh; the pods of Argo Rollouts (§7.13, design `docs/design/mesh-security.md`) | (added 2026-12-24) |
+| XNS | Calls between namespaces in the mesh by default: open and closed namespaces, and the addresses that a sidecar asks for (§7.15, design `docs/design/mesh-namespaces.md`) | (added 2026-12-25) |
 | CRV | Stable custom resources: the version `v1`, the rules of the freeze, and the move from `v1alpha1` (§7.16, design `docs/design/stable-resources.md`) | (added 2026-12-25) |
 
 ### 12.1 F0 — Foundations
@@ -10162,6 +10788,7 @@ Controller integration tests run against a real Valkey and the fake API server a
 | MCK-19 | **E.** On kind (after the PUL-19 setup): `front` calls `users` and an HTTPS fake provider in discovery until the egress is pulled; `spec.mode: mock` on the `front` `MimicWorkload` makes, within 2 pull intervals, `status.mode` `{mode: mock, pods: 2, otherPods: 0}`; then `front`'s calls are answered with `x-mimic-match`, the `users` and provider pods log no request, a call to an unrecorded path gets `599`, and a `front` pod created by a scale-up has `MIMIC_MODE=mock` and answers mocked from its first request; `spec.mode: discovery` makes, within 2 pull intervals, `otherPods` 0 again, `users` and the provider receive `front`'s calls and the answers carry no `x-mimic-match`. No canary that `front` sends is in any log line of the cluster. |
 | MCK-20 | **C.** A fuzz target feeds arbitrary request parts (method, authority, path, query, headers, body bytes) and egress sets accepted by `EgressSet::from_json` to the signature, lookup, tiers and answer: no panic, and every answer is a miss or satisfies the MCK-04 property. Same CI schedule as DSC-23. |
 | MCK-21 | **I** (controller, then sidecar; #900). Mode on a refusal (§7.7). <ul><li>Controller: with a `MimicWorkload` in `mock` (factor 0.5) and Valkey down, the pull answers `503` with `Mimic-Mode: mock`, `Mimic-Latency-Factor: 0.5`, `Mimic-Mock-Tcp`, `Mimic-Mock-Match` and `Retry-After: 1`, and with no `ETag`. A `507` and a `500` carry the mode headers too. When the mode changes from `discovery` to `mock` while Valkey holds the pull, the `503` carries `mock`. With a cache that is not synced, the `503` carries no mode header.</li><li>Sidecar: with no saved state and no `MIMIC_MODE`, and a controller that answers only `503` with `Mimic-Mode: mock`, the mode becomes `mock` and the state file holds it. The pull still counts as failed. A later `503` without the header, and a `403` with `Mimic-Mode: discovery`, keep `mock` and write no `mode unknown`. A `500` and a `507` with `Mimic-Mode: mock` also change the mode.</li></ul> |
+| MCK-22 | **U** (controller, the watch of the `MimicWorkload`s). The watch can list all the objects again, for example after a restart of the API server. While 200 new lists of the same objects replace the cache, a reader always gets the mode `mock`, the TCP policy `refuse` and the service account of the VM of a deployment. After a list without one of the objects, its deployment is in no `MimicWorkload`. |
 
 ### 12.12 F11 — Load test of a mocked deployment
 
@@ -11627,7 +12254,7 @@ the gateway needs the mesh; replicas come from the annotation only (no HPA in M6
 | GW-05 | **U** (`gateway::objects`, Deployment). For a Gateway `shop/web` with HTTP listeners on 80 and 8080 and the replicas annotation `3`, the Deployment is the golden JSON byte for byte: name, namespace, the five labels, the owner reference (`controller: true`, no `blockOwnerDeletion`), `replicas` 3 (without the annotation 2, and 1 with `MIMIC_GATEWAY_MAX_REPLICAS=1`), selector, strategy, pod labels with `mimic.platform.io/inject: disabled`, the spread constraint, `automountServiceAccountToken: false`, `enableServiceLinks: false`, no volume, the pod security context with the one sysctl, one container `gateway` with the image, the command, exactly the env `MIMIC_GATEWAY_PORTS=80,8080`, `MIMIC_LOG`, `MIMIC_MAX_CONNECTIONS=512`, `MIMIC_ROLE=gateway` (from #457 also `MIMIC_CONTROLLER_CA`, `MIMIC_CONTROLLER_URL` and `MIMIC_GATEWAY_NAME=web`, and the `mimic-token` volume and its read-only mount of §7.10 "The Deployment from #457", in place of "no volume"), the ports 80, 8080 and `mimic-admin` 15100, the two probes, the resources and the container security context of §7.10. A listener that is not accepted adds no port. |
 | GW-06 | **U** (`gateway::objects`, Service and PodDisruptionBudget). The same Gateway gives the golden Service (`type` from the configuration for each of the three types, the selector, ports `http-80` and `http-8080` with `targetPort` equal, nothing else in `spec`) and the golden PodDisruptionBudget (`maxUnavailable: 1`). Two listeners on port 80 with different hostnames give one Service port and one container port. |
 | GW-07 | **U** (`proptest`). For any converted Gateway: an accepted one gives three objects with the same valid name, label values of at most 63 characters, distinct ports from 1 to 65535 other than 15100 and env names among the four of §7.10 only (from #457 the seven of §7.10); a permutation of its listeners gives byte-identical objects; a Gateway that is not accepted gives no object; the same input twice gives the same bytes. |
-| GW-08 | **U** (`gateway::status`, `Programmed`). Each case of §7.10 "Status" gives its reason and message: not accepted (`Invalid`), an object not managed (`Invalid`, naming kind and name), no Deployment, `observedGeneration` behind and 0 of 2 available (`Pending`), `ReplicaFailure` (`NoResources`), no Service, a `ClusterIP` and a `NodePort` Service without `clusterIPs` and a `LoadBalancer` Service without ingress (each `AddressNotAssigned`, `no address assigned`), 1 of 2 available (`True`, `1 of 2 replicas available`). `addresses`: both `clusterIPs` of a dual-stack `ClusterIP` Service, the same for `NodePort`, ingress `ip`s then `hostname`s for `LoadBalancer`, at most 16, none while not programmed. Listener `Programmed` is `True`, `Invalid` or `Pending` as specified. |
+| GW-08 | **U** (`gateway::status`, `Programmed`). Each case of §7.10 "Status" gives its reason and message: not accepted (`Invalid`), an object not managed (`Invalid`, naming kind and name), no Deployment, `observedGeneration` behind and 0 of 2 available (`Pending`), `ReplicaFailure` (`NoResources`), no Service, a `ClusterIP` and a `NodePort` Service without `clusterIPs` and a `LoadBalancer` Service without ingress (each `AddressNotAssigned`, `no address assigned`), 1 of 2 available (`True`, `1 of 2 replicas available`). `addresses`: both `clusterIPs` of a dual-stack `ClusterIP` Service, the same for `NodePort`, ingress `ip`s then `hostname`s for `LoadBalancer`, at most 16, none while not programmed (`rollout in progress`: GW-127). Listener `Programmed` is `True`, `Invalid` or `Pending` as specified. |
 | GW-09 | **U** (`gateway::status`, writing). As RTE-14: `lastTransitionTime` kept from the cluster's condition while its `status` is unchanged (a new reason or message keeps it), the time passed in when it changes; `observedGeneration` on every condition; messages cut to 1024 bytes on a character boundary; "write needed" false when only `lastTransitionTime` of unchanged conditions differ. GatewayClass: `Accepted: True`; `False`, `Unsupported`, `name longer than 63 characters` for a 64-character name (checked before `parametersRef`, and its Gateways then get case 2 of §7.10); `False`, `InvalidParameters` with a `parametersRef`. |
 | GW-10 | **I** (apply). A Gateway of class `mimic` in a listed namespace makes the controller send three server-side applies (field manager `mimic-gateway`, `force: true`) whose bodies equal the GW-05 and GW-06 objects, and one status apply; with the fake API reporting the Deployment available and the Service with a ClusterIP, the next status apply has `Programmed: True` and the address. 10 more publications of the same objects change nothing in the store (no resource version moves) and send no status apply. A listener port change gives new Deployment and Service applies with the new port; a status change of the Gateway alone sends no object apply. |
 | GW-11 | **I** (two replicas). Two reconcilers fed the same objects converge on the same store content; per transition at most one status write per replica changes the store; once converged, 10 more publications to each leave every resource version unchanged. |
@@ -12238,6 +12865,111 @@ The spec text is §7.13 "Argo Rollouts". The maintainer must confirm the selecti
 | ROL-02 | **I** (controller router and UI router, real Valkey). A pod `pay-<hash>-<5 characters>` of the Rollout `pay`, with no Deployment `pay`, uses the report, egress, intermediate, view and certificate routes of `pay`. <ul><li>Its certificate has the application `pay`. A pod of a Deployment `pay` gets the same identity, and the reports of the two are merged.</li><li>`GET /v1/mesh/tls` counts the pods of the two in one item.</li></ul> |
 | ROL-03 | **U** (`mesh::policy`) and **I** (controller). With a Rollout `pay` and no Deployment `pay`: a `MimicConfig` with the target `apps/Deployment` `pay` is accepted while the pod cache holds a pod of the Rollout, else it is `TargetNotFound`. `status.mode.readyReplicas` of a `MimicWorkload` is 0, and the controller sends no request for Rollouts. |
 | ROL-04 | **E** (kind, own cluster section with Argo Rollouts at a pinned version, own namespace with the label `enabled`). A Rollout `pay` of 2 replicas becomes Ready with sidecars. <ul><li>Discovery shows its endpoints, and `mock` answers its external call.</li><li>An update through a canary ends, and the new pods keep the identity `…/app/pay`. With `stableMetadata`, the change of the labels on the running pods succeeds.</li><li>A load test on `pay` in `mock` succeeds.</li></ul> |
+
+### 12.59 AZP — Access rules between applications
+
+The spec text is §7.14. The design and the order of the steps are in `docs/design/access-rules.md`. The threats are T-33 to T-37
+and the data rows D-28 and D-29 of `docs/security/THREAT_MODEL.md`. Levels and terms are as in §12.53. Test names start with the
+criterion ID (`azp_01_…`). The number §12.58 is reserved for other work.
+
+**Older criteria that change.** The step that delivers the criterion in the last column changes the older text and its tests:
+
+| Change | Older criterion | Changed with |
+|---|---|---|
+| `format=3` gives `200` on the two routes of the mesh view, and `format=4` gives `400`. The gateway view does not change. | MSH-19, MTL-39 | AZP-12 |
+| `from_json` reads format 3, and refuses format 4. | MSH-12, MTL-38 | AZP-11 |
+| The first request has `format=3`. | MSH-33, MTL-40 | AZP-14 |
+| `/readyz/mesh` also waits for the rules. | MTL-11 | AZP-15 |
+| The reason `access-denied`. `trusted_inbound()` does not change. | ADM-50 | AZP-20 |
+| The fourth key of `mimicErrors`, `access-denied` with the status 403, and the order of the keys of §7.8. | LDT-04, ADM-57, ADM-58, ADM-60 | AZP-26 |
+
+**Decisions of this section** (2026-12-25, taken with the recommended option; the maintainer can change each one before its step):
+a rule can only permit; an application that no policy selects accepts each call; `mode` has no default; an enforced set also
+refuses the clients with no identity; an application gets no permission to call itself.
+
+| ID | Criterion |
+|---|---|
+| AZP-01 | **U** (`mimic-core` `mesh::access`). The decision for a connection is a pure function of a set, a client and a port. The test holds each row of §7.14 "Decision for a connection", for an application, for `mimic_load`, for a pod of another namespace with the same application name, and for a plain client. <ul><li>An absent set permits. A set with no rule refuses.</li><li>`application: "*"` holds for `mimic_load` and for each name of its namespace, and never for a plain client. `namespace: "*"` holds for each namespace.</li><li>A rule for the port 8080 does not hold for the port 8081.</li><li>One rule with `methods` and one rule without, for one client and one port, give `permit`.</li><li>One rule has the items `{ports: [8080], methods: [GET]}` and `{ports: [9090]}`. The port 8080 gives `per-request`, 9090 gives `permit`, and 7070 gives `refuse`.</li></ul> |
+| AZP-02 | **U** (same). The decision for a request follows §7.14 "Decision for a request". <ul><li>With `GET` and `PathPrefix /cart`: `GET /cart`, `GET /cart/1` and `GET /cart?x=/../y` are permitted. `POST /cart`, `get /cart`, `GET /carts`, `GET /Cart`, `GET //cart` and `GET /%63art` are refused.</li><li>The method of one item and the path of another item together permit nothing.</li><li>`OPTIONS *` and `CONNECT h:1` are permitted by an item with the method only, and refused by each item with `paths`.</li><li>An absolute-form target is judged by its path.</li></ul> |
+| AZP-03 | **U** (same). Each path that GW-47 and GW-78 refuse as a dot segment, a backslash or a `#` holds for no item with `paths`, also `PathPrefix /` and an `Exact` item of the same bytes. The paths that GW-78 lets pass are judged normally. An item without `paths` permits an ambiguous path. The test uses the function of `gateway::edge`, not a copy. |
+| AZP-04 | **U** (property test, same). The decision does not depend on the order of the policies, rules and items. An additional rule never changes a permission into a refusal. The removal of a rule never changes a refusal into a permission, if the set still exists. |
+| AZP-05 | **U** (`mimic-core` `mesh::access`, the selection). From the policies of a cluster, the function gives the two sets of an application. <ul><li>A policy of another namespace never selects it. The target `*` selects each application, and a pod with no application.</li><li>An enforced and a reported policy stay in their own set.</li><li>An absent namespace of `from` becomes that of the policy.</li><li>Two orders of the input give the same bytes.</li></ul> |
+| AZP-06 | **U** (same). An invalid object follows §7.14 "Invalid policy": `enforce` gives a set with no rule from it, and `report` gives nothing. A valid `report` object that becomes an invalid `enforce` object closes its targets. A valid `enforce` object that becomes invalid permits nothing. A target with a valid `application` and an unknown field selects that application. An invalid object with a target that cannot be read selects each application of its namespace. Two caches that saw different older versions give the same sets. A set over 128 KiB follows "Too large": the policy that does not fit is left out as a whole, a smaller and younger one is still added, and the application stays selected. If the only enforced policy does not fit, the set is `[]`. An object with an unknown field at any level of `spec`, or with an ambiguous path in `value`, is invalid. |
+| AZP-07 | **E** (kind, `kubectl apply --dry-run=server`). The API server accepts the CRD and the example of §7.14. It refuses each of these: no `mode`; `mode: Enforce`; no target; 17 targets; an upper-case name; `from` empty or absent; `Plain` with an application or a namespace; `Application` without an application; `namespace: "*"` with a name; the port 0, 65536 and 15100; the method `get`; a path without `/`, with `?`, `#`, `\` or `é`, and of 1025 characters. With a real `kubectl apply`, two policies are stored with their unknown field, also with strict validation, and get `Accepted: False` with the reason `Invalid`: one with `method: [GET]` in an item of `to`, and one with `namespace` in a target. |
+| AZP-08 | **E** (`helm template`, `scripts/check-chart.sh`, `kubectl auth can-i`). With `mesh.enabled`, the chart renders the CRD with `helm.sh/resource-policy: keep`, and the controller gets `get`, `list` and `watch` on `mimicaccesspolicies` and `patch` on `mimicaccesspolicies/status`, and no other verb on them. With `mesh.enabled: false`, the chart renders no CRD and no such rule. |
+| AZP-09 | **E** (`helm template`, and `kubectl apply --dry-run=server`). Until AZP-15, AZP-17 to AZP-26 and AZP-35 are delivered, the CRD refuses `mode: enforce` with the message `enforce is not delivered in this version`. The chart renders the CRD only from the version that also has AZP-16, AZP-27 and AZP-28. |
+| AZP-10 | **I** (controller, fake API server). The controller answers `503` to `format=3` until the first list of policies is complete. A later watch or list that fails with `404`, `403` or `500` changes no view. A deleted policy leaves the views. Other formats do not wait for this list. <ul><li>When the watch fails for more than 60 s, `format=3` gets `503`, also for a held request, and the formats 1 and 2 still get `200`. After a new complete list, `format=3` gets `200`.</li><li>Two replicas serve one sidecar. One lost its watch before the first enforced policy. After 60 s, the sidecar never loses its enforced set.</li></ul> |
+| AZP-11 | **U** (`mimic-core` `mesh::view`). `from_json` reads back what the builder wrote for format 3. It refuses: no `access`; an unknown field at each level; an application or a namespace that is not valid; an item with `plain` and an application; an empty list; a path or a method that the CRD refuses; more items than the CRD accepts; a set over 128 KiB; and the format 4. With `ranges` and `asked`, the rules of §7.15 apply as for format 2 (XNS-04 to XNS-07). A fuzz target (**F**) reads each input without a panic. |
+| AZP-12 | **I** (controller router, fake `TokenReview`, a pod cache that the test fills). `format=3` gives the sets of the application mark of the pod. <ul><li>Two Deployments with one application get the same `access`. Two applications never get the sets of each other from the view cache.</li><li>A pod that is not in the cache, or has another UID, gets `503` with `Retry-After: 1`.</li><li>The bytes and the `ETag` of the formats 1 and 2 do not change when a policy changes. A held request of format 3 gets the new view.</li><li>The gateway view answers `400` to `format=3`.</li><li>With the header `Mimic-Mesh-Destinations`, `format=3` gives the same `ranges`, `asked` and asked Services as `format=2`. Without the header, it gives neither field. From two steps, this one and that of XNS-08, the step that comes second adds this case and the fields of AZP-11.</li></ul> |
+| AZP-13 | **D** (security review). No view holds a rule of another application. The names of the policies are in `generations` only. No answer on a port of the app gives a rule to a caller. |
+| AZP-14 | **I** (sidecar binary, fake controller). The sidecar asks `format=3`. With `400`, it asks `format=2` in the same pull, then `format=1`. <ul><li>It keeps its sets with each of these: a view of format 1 or 2, a `404`, a refused body, and no answer for longer than the time of a stale view.</li><li>After a restart with the controller stopped, it uses the sets of `state/mesh.json`.</li><li>The controller changes to format 2 only, the sidecar saves a view of format 2, and its container restarts. The enforced set still refuses the same call.</li><li>A `503`, or a `400` for each format, is not a refusal of format 3: a sidecar with no saved view does not know its rules.</li><li>With a controller that never served format 3 and no saved view, it accepts each call.</li></ul> |
+| AZP-15 | **I** (sidecar binary, fake controller, no saved view). While no view arrives, `/readyz/mesh` is `503` with a valid certificate. An inbound connection waits, and the app gets no connection. <ul><li>If a view of format 3 arrives before 10 s, the call gets its decision. Else the connection ends with a reset. A mesh caller finishes its handshake in the first 5 s, and then waits.</li><li>With the start value `off`, a call is served at once.</li><li>After the first `200`, `/readyz/mesh` stays `200` when the controller stops.</li></ul> |
+| AZP-16 | **I** (receiver in the test process, peers with certificates of a test authority). With a reported set, and in turn an allowed and a refused caller: <ul><li>the bytes that the app and the client get are the same as with no policy, for HTTP/1, `h2c`, a head that cannot be framed, an `Upgrade: h2c`, a server-first app and TLS of the app;</li><li>each call has the access line and the count of §9: `access: would_deny` for the refused caller only;</li><li>discovery records each call.</li></ul> |
+| AZP-17 | **I** (same). An enforced and a reported set work together. A call that only the reported set refuses is served and has `would_deny`. A call that the enforced set refuses has `denied`, and counts nothing for the reported set. A call that only the reported set permits is refused. |
+| AZP-18 | **I** (same, a clock that the test controls). With the mode `off`, the two sets do nothing: no refusal, no count. After a view changes `off` to `permissive`, a refused call is served and has `would_deny` for 120 s, then it gets `403`. A plain TCP connection that opened in the 120 s gets a reset at their end, if no rule permits it. After a view changes to `off`, a plain call is served at once. A sidecar that starts in `permissive` enforces at once. |
+| AZP-19 | **I** (same, a fake app that records its connections). The decision `refuse` with an enforced set. <ul><li>A refused application and a plain client each get the `403` of §7.14 on HTTP/1 and on `h2c`, then the connection closes. A client that is not HTTP gets a reset.</li><li>The app gets 0 connections, also in `permissive` and for a server-first app.</li><li>A permitted plain client of a server-first app gets the first bytes of the app. A mesh caller whose ClientHello comes 1 s after the accept is served when no rule permits a plain client.</li><li>With a rule with `Plain` on the port, a mesh ClientHello that comes after 1 s gets the decision for its application, if the app sent no byte. If the app sent a byte, the connection gets a reset.</li><li>In `strict`, a plain client gets a reset. On a port of `plainPorts`, it is served only with a rule with `Plain`.</li></ul> |
+| AZP-20 | **U** (`mesh::reason`) and **I** (same). A refused request in `per-request` gets the `403` with exactly the fields of §7.14. <ul><li>On one HTTP/1 connection: a permitted request, a refused one with a body of 10 bytes, and a permitted one get `200`, `403` and `200`, in this order, also when the client sends them together.</li><li>On one `h2c` connection, a refused stream does not stop the others.</li><li>The app gets no byte of the refused requests.</li><li>A connection that is not HTTP, and TLS of the app, get a reset.</li></ul> |
+| AZP-21 | **I** (same, raw bytes). In `per-request`, each of these gets `400` `invalid-request`, the connection closes, and the app gets no byte of the second request that the bytes hide: `Content-Length` with `Transfer-Encoding`; two different `Content-Length`; `Transfer-Encoding: xchunked`; `obs-fold`; a space before the colon; a bare LF in the head. A bare LF after a chunk size, after the data of a chunk or in a trailer closes the two connections, and the app gets nothing after it. With `permit`, the same bytes pass unchanged. |
+| AZP-22 | **I** (same). In `per-request`: a permitted WebSocket upgrade gives a tunnel that works. `Upgrade: h2c`, `Upgrade: H2C`, `Upgrade: websocket, h2c`, and two `Upgrade` fields with `h2c` in the second one, get `403`, and the app gets no byte. After a declined upgrade, the next request gets its own decision, also when the client sent it in the same write. |
+| AZP-23 | **I** (same, with a view that changes). A new enforced set refuses the caller of open connections. The clock of the 60 s is an input of the test. <ul><li>A request in flight that ends before 60 s gets its whole response. The next request of the connection gets `403`.</li><li>A gRPC stream and an SSE response that are still open after 60 s get a reset.</li><li>A TCP tunnel, a TLS connection, an unframed HTTP/1 connection and a WebSocket get a reset in less than 1 s. Those that the set still permits stay open.</li><li>One connection sent `GET /public`, then opened a WebSocket on `/ws`. A new set permits `/public` only. The connection gets a reset.</li><li>With no enforced set, `GET /public` with `Upgrade: h2c` opened a tunnel. A new set permits `GET` on `/public` only. The tunnel gets a reset in less than 1 s.</li><li>A change of the reported set closes nothing.</li></ul> |
+| AZP-24 | **I** (same, with an admission contract and with `MIMIC_LOAD_ENABLED=1`). A refused request takes no slot, no token and no place in the queue: with `concurrency: 1`, 100 refused requests do not delay a permitted one. A refused request with a load marker gets `403`, not `599`. |
+| AZP-25 | **I** (two sidecars in the test process, one caller and one receiver). The app of the caller gets the `403` with its three `x-mimic-*` fields. <ul><li>The other pod of the Service gets no try. No endpoint is ejected after 100 refusals.</li><li>Discovery records no `403` in the caller and in the receiver, and counts `synthetic`. A `403` of the app, also with a forged `x-mimic-error`, loses the field and is recorded.</li></ul> |
+| AZP-26 | **I** (`mimic-load`, a fake target). Refusals count in `mimic_load_requests_total{result="access-denied"}` and in `mimicErrors` of the status, as the fourth key. A refusal is valid with the status 403 and this reason only. A summary with the four keys at `u64::MAX` on each row stays within the limit of §7.8. |
+| AZP-27 | **I** (sidecar; controller router with real Valkey). Each pull of format 3 carries the header of §7.14. The digest is that of the applied sets, and it changes after a new view. `enforces` is `1` only from the version that has AZP-15, AZP-17 to AZP-25 and AZP-35. The counts are those of the last 10 min. A header with an unknown field, over 128 bytes or sent twice is ignored, with one WARN, and the answer does not change. |
+| AZP-28 | **U** (`mimic-core`) and **I** (controller UI router). `GET /v1/mesh/access` and the two conditions follow §7.14 "Status of the rules". <ul><li>Each reason appears in its case, and the first one wins.</li><li>One pod with an old digest, with no report, or with an older sidecar makes `enforced` `false`. So does one pod with no sidecar whose owner gives the application, one pod with `enforces=0`, and one pod whose reported mode is `off`.</li><li>With the target `*`, one pod of a DaemonSet with no sidecar gives `PodsNotMarked`, and the item `*` counts it. A pod of a gateway changes nothing. A pod with the label of a gateway that rule 1 of "Workload of a pod" does not accept counts as each other pod.</li><li>An application with no pod has `enforced: false`.</li><li>An application that a target names and that has no pod is in the list, with 0 pods and the reason `NoPods`.</li></ul> |
+| AZP-29 | **I** (sidecar and controller). The metrics and the lines of §9 "Access rules" appear in the case that each one describes, with these labels and fields only. <ul><li>The caller 257 has the label `other`.</li><li>1000 refusals in 1 s write at most 11 lines.</li><li>No label and no component line holds a path. No label is a name that the client wrote.</li></ul> |
+| AZP-30 | **E** (kind, own namespaces, `mesh.tls.mode: permissive`). Three Deployments `front`, `cart` and `other` with one service account, and one client with no sidecar. <ul><li>A policy in `report` permits `front` on `cart`. Each call gets `200`. `wouldDeny` counts the calls of `other` and of the client with no sidecar.</li><li>With `enforce`, `front` gets `200`, and `other` and the client with no sidecar get `403`. The pods of `cart` stay Ready.</li><li>With `GET` and `/cart` in the rule, `front` gets `403` for `POST` and for `/admin`. A gRPC client with no permission gets the status `PERMISSION_DENIED`.</li><li>A pod `front` of another namespace gets `403`. When its namespace is in a rule, and the namespace of `cart` consented, it gets `200`.</li><li>The controller is scaled to 0, and the sidecar container of `cart` restarts. `other` still gets `403`.</li></ul> |
+| AZP-31 | **E** (same cluster). A gateway calls `cart`: it gets `403`, then `200` with a rule for the application of its Deployment. A StatefulSet with the label `mesh` and a TCP protocol accepts the application of the rule, and resets each other client. Its replicas reach each other only with a rule for their own application. |
+| AZP-32 | **E** (kind). Upgrade and return, with a steady permitted client. During the upgrade, no permitted call fails, and `enforced` stays `false` until each pod of the application restarted. A pod that keeps a sidecar with `enforces=0` also keeps it `false`. After the return to the last release and a restart, each call is served, and the policies still exist in the cluster. |
+| AZP-33 | **B** (`scripts/bench.sh`). The report compares `permissive` with no policy, with one connection rule, and with 64 rules with paths, for HTTP/1 and gRPC. It gives p50, p99, and the CPU of the sidecar. The numbers are published before the user pages recommend the rules. |
+| AZP-34 | **D**. A user page gives the four steps of §7.14 "First use", an example for a gateway, for Prometheus, for a database and for a load test, and the limits of §11.1. `docs/wiki/Security.md` no longer says that mimic has no access rules. |
+| AZP-35 | **I** (receiver in the test process, raw bytes, a fake app that records its bytes). In `per-request` with `GET` and `PathPrefix /public`, each of these targets gets `403`, on HTTP/1 and, where `h2c` can carry it, on `h2c`: `/public/../admin`, `/public/%2e%2e/admin`, `/public/..;/admin`, `/public/<1100 bytes>/../../admin`, `/public#/../admin`, and `http://h#/public`. The app gets no byte. `/public/<1100 bytes>` gets `200`. |
+
+### 12.60 XNS — Calls between namespaces
+
+The spec text is §7.15. The design and the order of the steps are in `docs/design/mesh-namespaces.md`. The threats are T-41 to
+T-45 and the data rows D-30 and D-31 of `docs/security/THREAT_MODEL.md`. Levels are as in §12.53. Test names start with the
+criterion ID (`xns_01_…`).
+
+**Older criteria that change.** They stay true with the scope `namespace`. The step of the last column adds the case of the
+scope `cluster` to their tests:
+
+| Change | Older criterion | Changed with |
+|---|---|---|
+| An open namespace consents with no `ReferenceGrant`. | MSH-02, MSH-03, MSH-04, MSH-16 | XNS-01 |
+| The view also holds the Services of the asked addresses. | MSH-01 | XNS-04 |
+| The flag `declared` of the map. | EXP-19, EXP-23 | XNS-03 |
+| The header on the mesh route. | MSH-19 | XNS-08 |
+| A change in another namespace can wake a held request, and pods with different lists have different views. | MSH-21, MSH-26 | XNS-09, XNS-18 |
+| A call to an undeclared Service of another namespace is in scope. | MSH-41 | XNS-19 |
+| A connection to an address of `ranges` can wait. | MSH-38, MTL-30 | XNS-10 |
+
+| ID | Criterion |
+|---|---|
+| XNS-01 | **U** (`mimic-core` `mesh::policy`). The consent of §7.15 is one pure function. The test holds each combination of: the scope, the caller's namespace or another one, open or closed, with and without a grant, and the CRD `ReferenceGrant` absent. <ul><li>`default/kubernetes` is not shared without a grant.</li><li>With the scope `namespace`, the result is that of §7.9 for each input.</li><li>A declared destination in an open namespace is in the view with no grant, and `ResolvedRefs` is `True`. In a closed namespace, it is `RefNotPermitted`, also when the Service does not exist.</li><li>A backend and a mirror of an `HTTPRoute` in an open namespace are still `RefNotPermitted` without their grant.</li></ul> |
+| XNS-02 | **U** (`mesh::view`). A closed namespace gives nothing. For an address of a Service, of a headless Service and of a pod of a closed namespace, the bytes of the view are those for an address that does not exist, but for the address itself. Its addresses count in `ranges`. |
+| XNS-03 | **U** (`mimic-core` `ui::map`). With the scope `cluster`, an edge to a Service of an open namespace is not flagged. An edge to a closed namespace is `"declared": false` with no grant, and is not flagged with a grant. With the scope `namespace`, the output is the same bytes as before. |
+| XNS-04 | **U** (`mesh::view`). Each row of the table `asked` gives its result. <ul><li>A ClusterIP brings its Service, with the ports, the endpoints, the policy, the routes and the identities that a declared destination has. Two ClusterIPs of one Service (IPv4 and IPv6) bring it once.</li><li>Consumer routes of the caller's namespace win over producer routes, as in RTE-07.</li><li>`asked` has each address of the list and no other.</li><li>The output is the same bytes for each order of the inputs.</li></ul> |
+| XNS-05 | **U** (same). The item of a port of a `pod` is, in this order, `applications`, `pending`, `strict`, or absent. <ul><li>Two open namespaces hold one address and port, with two marked pods: the item has the two applications. With one marked and one unmarked or unknown pod, it has the application of the marked one.</li><li>Eight applications and 64 ports give a `pod`. Nine applications on one port, or 65 ports of marked pods, give `conflict`. 65 unmarked ports of Services that are not strict give a `pod` with no `ports`.</li><li>An address that an EndpointSlice of the caller's namespace holds gives `none`, and the entries of the caller's namespace do not change.</li></ul> |
+| XNS-06 | **U** (same). `ranges` holds the prefixes of §7.15, sorted and with no duplicate, for IPv4, IPv6 and IPv4-mapped addresses. Loopback and link-local addresses give none. One namespace with endpoints in 17 prefixes gives 16 of them. With 16 lower prefixes of endpoints with no `targetRef`, the prefix of a pod of the cache is in the list. With 257 prefixes, the list has 256, and it holds each prefix of a ClusterIP. A new pod or Service in a known prefix does not change the bytes. |
+| XNS-07 | **U** (same). In the bounds of §7.9, the order is: own Services, declared destinations, asked Services, route closure. An asked Service that does not fit is `left-out`, and it counts in `truncated`. A `pod` item that does not fit is `left-out`. With 256 items of the largest form, the view is not over its bytes. `from_json` refuses each case of §7.15. It accepts each view that `build` gives (property). |
+| XNS-08 | **I** (controller router, fake `TokenReview`). The header `Mimic-Mesh-Destinations` with format 2 gives `ranges` and `asked`. <ul><li>An empty header gives `ranges` and an empty `asked`. No header, format 1 and the gateway route give neither field, and the bytes of before. The scope `namespace` gives the two fields, empty.</li><li>256 IPv6 addresses of the longest form are accepted. Each of these gets the answer to a request with no header, and all of them from one workload cause one WARN: 257 addresses, a duplicate, a wrong order, a name, a port, a header over 12 KiB, two headers.</li><li>A caller with no valid token gets `401` for each of these values.</li></ul> |
+| XNS-09 | **I** (same, held requests). A request with one more address and the current `ETag` is answered at once. A held request with an address that has the result `none` gets a new view when a new Service of an open namespace takes this address. It gets one when the Service is deleted. A held request with an empty list gets a new view when `ranges` changes. |
+| XNS-10 | **I** (sidecar binary, fake controller, marked fake pods that record the first bytes). In `permissive` and in `strict`, the app calls a ClusterIP and a pod address of another namespace for the first time. The controller answers after 300 ms. <ul><li>No plain byte leaves, and the call succeeds on a mesh connection.</li><li>20 connections at once to one address cause one request. A second call causes none.</li><li>The app calls the ClusterIP of a Service first, then the address of its pod on the port of another Service. The second call asks, and uses a mesh connection.</li><li>The same is true for each path of MTL-24 that opens a real connection.</li><li>A call to an address outside `ranges`, and to the port 15100, does not wait and causes no request.</li></ul> |
+| XNS-11 | **I** (same). The controller holds the request with the new address and gives no answer. <ul><li>In `permissive`, the call reaches its original destination as plain after `MIMIC_MESH_CONNECT_TIMEOUT`. The next call to this address does not wait. After the next accepted view, it uses the answer.</li><li>The last pull failed, and the controller works again. A new address causes a request 1 s after the failure, and its call succeeds.</li><li>In `strict`, HTTP gets `503` `connect-failed`, another protocol gets a reset, and the destination gets no connection.</li><li>An address with an older answer `service` or `pod` continues to use mesh connections in the two modes, also with a stale view.</li><li>The WARN `mesh destination not answered` is written once for each streak.</li></ul> |
+| XNS-12 | **I** (same). In `off`, the first call does not wait, and goes to the ClusterIP. The next connection is balanced on the pods of the Service. With `off` and `"mesh": false`, the header stays empty. |
+| XNS-13 | **I** (same). Each result of the table "After the answer" gives its connection, in `permissive` and in `strict`. For a `pod` with two applications, a certificate of each one is accepted, and one of a third application is refused. A refused handshake never gives plain. |
+| XNS-14 | **I** (same, controlled clock). With 256 addresses that had a connection in the last 10 min, the address 257 causes no request, and gives the result of `left-out`. The WARN is written once. After 10 min with no connection, the oldest address is replaced. An address with an open connection is never replaced. |
+| XNS-15 | **I** (same). After a restart of the container, the first request has the addresses of the saved view, and a call to one of them does not wait. A saved view of an older sidecar, with no `asked`, is read. |
+| XNS-16 | **I** (same). A sidecar that never held `ranges` gets views without this field: it asks for nothing, and each call does as in §7.9 and §7.13. A sidecar that held `ranges` then gets a view of format 1, and a view of format 2 without the field. In `permissive` and `strict`, an asked Service and an asked pod still get mesh connections, and no plain byte. After a view with an empty `ranges`, the sidecar drops the old answers. |
+| XNS-17 | **I** (sidecar binary in `mock`). A mocked call to another namespace causes no request. A passthrough call does as in XNS-10. In `discovery`, the recorded authority is that of the app. |
+| XNS-18 | **I** (hub, counted builds). 100 pods of 10 namespaces hold a view with asked addresses. <ul><li>A change of an EndpointSlice builds again only the views that read an object of its namespace, or that asked for one of its addresses. A change of `ranges` builds each view again.</li><li>Pods of one Deployment with one list share one build.</li><li>The cache stays in `MIMIC_MESH_VIEW_CACHE_BYTES` while one pod sends a new list in each request.</li></ul> |
+| XNS-19 | **E** (kind, two own namespaces, no `MimicConfig` and no `ReferenceGrant`, `mesh.scope: cluster`). A client of the first namespace calls a Service of the second one, and a pod of a headless Service of a Deployment by its address. <ul><li>In `permissive`, a capture on the pod interfaces holds no canary of these calls, also for the first call.</li><li>In `strict`, the calls succeed.</li><li>300 requests reach each of 3 replicas 100 ± 30 times.</li><li>A call to the API server and a call to a name outside the cluster succeed.</li></ul> |
+| XNS-20 | **E** (`helm template`, `scripts/check-chart.sh`, and kind). The chart renders the two variables of §10.2 and no new RBAC rule. <ul><li>`MIMIC_MESH_CLOSED_NAMESPACES` holds `kube-system`, `kube-public`, `kube-node-lease` and the namespace of the release, with no duplicate. An unknown `mesh.scope` fails the render.</li><li>On kind, `mesh.closedNamespaces` holds the second namespace. A call to it is plain, and a `strict` receiver refuses it. After a `ReferenceGrant`, the call is a mesh connection.</li></ul> |
+| XNS-21 | **B** (`scripts/bench-controller.sh`). 1000 Services and 5000 pods in 50 namespaces, 2000 held requests with 20 asked addresses each, one time with one list for each Deployment and one time with one list for each pod, and a rolling restart of one Deployment of 50 pods. The report gives the CPU and the memory of the controller, the builds and the evictions of views, the bytes sent, and p50 and p99 of the wait of a first call. It compares the scopes `namespace` and `cluster`. The numbers are published before the default changes. |
+| XNS-22 | **D** and **E**. The default of `mesh.scope` becomes `cluster`. The golden render changes. The user pages and the release notes give the warning of §7.15 "What changes for a user", the closed namespaces, the return to `namespace`, and the limits of §11.1. |
+| XNS-23 | **E** (kind, own namespaces). A StatefulSet with the label `mesh` runs in the second namespace. A client of the first namespace calls one of its pods by the DNS name of the headless Service. The first call is a mesh connection, in `permissive` and in `strict`. |
+| XNS-24 | **I** (sidecar binary). Each `result` of `mimic_mesh_unknown_connections_total` counts its case, and `mimic_mesh_asked_addresses` is the length of the list. `mimic_mesh_tls_connections_total` counts the connections to asked addresses as §9 says. No label holds an address. |
 
 ### 12.61 CRV — Stable custom resources
 

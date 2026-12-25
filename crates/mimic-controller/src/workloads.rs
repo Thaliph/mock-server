@@ -133,7 +133,19 @@ impl WorkloadCache {
         }
     }
 
-    /// Replaces the whole content after a (re)list and marks the cache synced.
+    /// Takes the whole content of `list` after a (re)list and marks the cache synced, in one step
+    /// (MCK-22): a reader never sees a `MimicWorkload` without its mode.
+    fn adopt(&self, list: WorkloadCache) {
+        let mut state = list
+            .state
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.synced = true;
+        *self.write() = state;
+        self.changed();
+    }
+
+    /// Replaces the whole content by workloads with the default mode and marks the cache synced.
     pub fn replace(&self, items: impl IntoIterator<Item = Entry>) {
         let mut state = self.write();
         state.items = items
@@ -487,61 +499,27 @@ pub async fn watch(client: kube::Client, cache: Arc<WorkloadCache>) {
     let api = Api::<DynamicObject>::all_with(client, &resource);
     let mut events =
         std::pin::pin!(watcher::watcher(api, watcher::Config::default()).default_backoff());
-    let mut listing = Vec::new();
-    let mut statuses = Vec::new();
-    let mut mode_statuses = Vec::new();
-    let mut mock_statuses = Vec::new();
-    let mut helds = Vec::new();
-    let mut mocks = Vec::new();
-    let mut vms = Vec::new();
+    let mut listing = WorkloadCache::new();
     while let Some(event) = events.next().await {
         match event {
-            Ok(Event::Init) => {
-                listing.clear();
-                statuses.clear();
-                mode_statuses.clear();
-                mock_statuses.clear();
-                helds.clear();
-                mocks.clear();
-                vms.clear();
-            }
-            Ok(Event::InitApply(object)) => {
-                if let Some(found) = entry(&object) {
-                    statuses.push((found.0.clone(), found.1.clone(), held_status(&object)));
-                    mode_statuses.push((found.0.clone(), found.1.clone(), held_mode(&object)));
-                    mock_statuses.push((found.0.clone(), found.1.clone(), held_mock(&object)));
-                    helds.push((found.0.clone(), found.1.clone(), held_of(&object)));
-                    mocks.push((found.0.clone(), found.1.clone(), mock_of(&object)));
-                    vms.push((found.0.clone(), found.1.clone(), vm_of(&object)));
-                    listing.push(found);
-                }
-            }
-            Ok(Event::InitDone) => {
-                cache.replace(std::mem::take(&mut listing));
-                for (ns, name, status) in std::mem::take(&mut statuses) {
-                    cache.set_status(&ns, &name, status);
-                }
-                for (ns, name, status) in std::mem::take(&mut mode_statuses) {
-                    cache.set_mode_status(&ns, &name, status);
-                }
-                for (ns, name, status) in std::mem::take(&mut mock_statuses) {
-                    cache.set_mock_status(&ns, &name, status);
-                }
-                for (ns, name, (generation, observed, conditions)) in std::mem::take(&mut helds) {
-                    cache.set_held(&ns, &name, generation, observed, conditions);
-                }
-                for (ns, name, mock) in std::mem::take(&mut mocks) {
-                    cache.set_mock(&ns, &name, mock);
-                }
-                for (ns, name, sa) in std::mem::take(&mut vms) {
-                    cache.set_vm(&ns, &name, sa);
-                }
-                tracing::info!("MimicWorkload cache synced");
-            }
-            Ok(Event::Apply(object)) => apply(&cache, &object, vm_of(&object)),
-            Ok(Event::Delete(object)) => remove(&cache, &object),
+            Ok(event) => on_event(&cache, &mut listing, event),
             Err(e) => tracing::warn!(error = %e, "MimicWorkload watch error"),
         }
+    }
+}
+
+/// Applies one event to `cache`. `listing` holds what a list under way gave so far: it takes the
+/// place of the content in one step at its end.
+fn on_event(cache: &WorkloadCache, listing: &mut WorkloadCache, event: Event<DynamicObject>) {
+    match event {
+        Event::Init => *listing = WorkloadCache::new(),
+        Event::InitApply(object) => apply(listing, &object, vm_of(&object)),
+        Event::InitDone => {
+            cache.adopt(std::mem::take(listing));
+            tracing::info!("MimicWorkload cache synced");
+        }
+        Event::Apply(object) => apply(cache, &object, vm_of(&object)),
+        Event::Delete(object) => remove(cache, &object),
     }
 }
 
@@ -1180,6 +1158,65 @@ mod tests {
             cache.effective("shop", "api").matching,
             mock::MatchPolicy::Strict
         );
+    }
+
+    /// A list that starts again must not show a deployment in `mock` as `none`: its pods would make
+    /// real calls.
+    #[test]
+    fn mck_22_a_new_list_never_shows_a_mode_that_no_list_held() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let object = |name: &str| -> DynamicObject {
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "mimic.platform.io/v1alpha1",
+                "kind": "MimicWorkload",
+                "metadata": {"name": name, "namespace": "shop"},
+                "spec": {"deployment": name, "mode": "mock", "mock": {"tcp": "refuse"},
+                         "vm": {"serviceAccountName": "vm"}},
+            }))
+            .unwrap()
+        };
+        let cache = WorkloadCache::new();
+        let relist = |names: &[String]| {
+            let mut listing = Default::default();
+            on_event(&cache, &mut listing, Event::Init);
+            for name in names {
+                on_event(&cache, &mut listing, Event::InitApply(object(name)));
+            }
+            on_event(&cache, &mut listing, Event::InitDone);
+        };
+        let names: Vec<String> = (0..200).map(|i| format!("w{i:03}")).collect();
+        assert!(!cache.is_synced());
+        relist(&names);
+        assert!(cache.is_synced());
+
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut wrong = 0;
+                while !done.load(Ordering::Relaxed) {
+                    let mode = cache.effective("shop", "w199");
+                    let refuses = mode.mock && mode.tcp == TcpPolicy::Refuse;
+                    wrong += usize::from(!refuses || !cache.allows_vm("shop", "w199", "vm"));
+                }
+                wrong
+            });
+            for _ in 0..200 {
+                relist(&names);
+            }
+            done.store(true, Ordering::Relaxed);
+            assert_eq!(
+                reader.join().unwrap(),
+                0,
+                "reads of a state that no list held"
+            );
+        });
+
+        // A workload that the new list does not have is gone.
+        relist(&names[..199]);
+        assert!(!cache.effective("shop", "w199").mock);
+        assert!(!cache.has("shop", "w199"));
+        assert!(cache.effective("shop", "w198").mock);
     }
 
     #[test]
