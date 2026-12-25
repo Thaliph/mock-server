@@ -164,11 +164,13 @@ The Dynatrace Operator also changes your pods when they start. This is how the t
 - **Init containers.** Dynatrace adds one, `dynatrace-operator`. If it starts after the sidecar of mimic, its network
   calls go through mimic. In `mock`, a download of the agent can then fail. Put the host of the download in
   `spec.mock.passthrough`, or use the CSI driver of Dynatrace.
+- **Certificates.** If Kubernetes calls the webhook of Dynatrace after the one of mimic, `dynatrace-operator` does not get
+  the [trust bundle](TLS-interception) of mimic. Its HTTPS calls through mimic can then fail, also in `discovery`.
 - **User IDs.** The sidecar of mimic has the UID 1337. The init container of Dynatrace has the UID of your application, or
   1001. Do not give 1337 to it: mimic does not capture the traffic of this UID.
 - **The sidecar of mimic is not an application.** Dynatrace says that it does not support native sidecar containers, and
   the sidecar of mimic is one. Exclude it with this annotation on the pod template:
-  `container.inject.dynatrace.com/mimic-sidecar: "false"`.
+  `container.inject.dynatrace.com/mimic-sidecar: "false"`. We did not check that it also applies to an init container.
 - **The data of the agent in `mock`.** The agent in your application sends its data with outbound calls. Put the host of
   your ActiveGate, or of your tenant, in `spec.mock.passthrough`.
 

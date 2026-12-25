@@ -5142,13 +5142,16 @@ kubectl -n trc-06 rollout status deploy/client --timeout=3m >/dev/null || fail "
 local trc_app
 for trc_app in client shop stock; do has_mimic trc-06 "app=$trc_app" || fail "trc_06: $trc_app was not injected"; done
 
-# trc_chain <seconds> <jq condition>: a trace of the last <seconds> meets the condition. Its input is the list of the spans
-# of one trace from the root on, each one the only child of the one before. A trace with another shape is null.
+# trc_chain <jq condition>: two traces of the last 5 seconds meet the condition. Its input is the list of the spans of one
+# trace from the root on, each one the only child of the one before. A trace with another shape is null.
+# client, which writes the root span last, is read first, and the two others over a longer time. Else a complete trace could
+# lose the spans of shop and stock at the edge of the time, and look like a trace that ends in a client span.
 trc_chain() {
-  local app
-  for app in client shop stock; do
-    kubectl -n trc-06 logs "deploy/$app" -c app --since="$1s" 2>/dev/null || true
-  done > "$WORK/trc06-spans"
+  {
+    kubectl -n trc-06 logs deploy/client -c app --since=5s 2>/dev/null || true
+    kubectl -n trc-06 logs deploy/shop -c app --since=60s --pod-running-timeout=1s 2>/dev/null || true
+    kubectl -n trc-06 logs deploy/stock -c app --since=60s --pod-running-timeout=1s 2>/dev/null || true
+  } > "$WORK/trc06-spans"
   jq -R -s -e '
     def chain($all): . as $s | [$all[] | select(.parent == $s.span)]
       | if length == 0 then [$s] elif length == 1 then (.[0] | chain($all)) | if . then [$s] + . else null end else null end;
@@ -5156,10 +5159,10 @@ trc_chain() {
     [split("\n")[] | fromjson? | select(type == "object" and has("trace"))] | group_by(.trace)
     | map(. as $all | (map(select(.parent == null)) | if length == 1 then .[0] | chain($all) else null end)
         | if . and length == ($all | length) then . else null end)
-    | any(. != null and ('"$2"'))' "$WORK/trc06-spans" >/dev/null
+    | map(select(. != null and ('"$1"'))) | length >= 2' "$WORK/trc06-spans" >/dev/null
 }
 trc_wait() { # trc_wait <seconds> <description> <jq condition>
-  e2e_until trc_06 "$1" "$2: $(tail -n 3 "$WORK/trc06-spans" 2>/dev/null || true)" trc_chain 5 "$3"
+  e2e_until trc_06 "$1" "$2: $(tail -n 3 "$WORK/trc06-spans" 2>/dev/null || true)" trc_chain "$3"
 }
 : > "$WORK/trc06-spans"
 trc_wait 60 "no complete trace of 5 spans through the three sidecars" \
@@ -5175,21 +5178,27 @@ trc_recorded() {
 }
 e2e_until trc_06 150 "the sidecars of client and shop do not hold their recorded call" trc_recorded
 
-# shop in mock: its gRPC client span is the last one of the trace, and has no error. stock is not there.
-kubectl -n trc-06 patch mimicworkload shop --type merge -p '{"spec":{"mode":"mock"}}' >/dev/null
-trc_wait 180 "with shop in mock, no trace ends in a correct gRPC client span of shop" \
-  'names == ["client INTERNAL", "client CLIENT", "shop SERVER", "shop CLIENT"] and all(.status != "ERROR")'
-kubectl -n trc-06 scale deploy/stock --replicas=0 >/dev/null
-kubectl -n trc-06 wait --for=delete pod -l app=stock --timeout=1m >/dev/null || fail "trc_06: the pod of stock did not go away"
-sleep 5
-trc_chain 3 'names == ["client INTERNAL", "client CLIENT", "shop SERVER", "shop CLIENT"] and all(.status != "ERROR")' \
-  || fail "trc_06: with stock at 0, no trace ends in a correct gRPC client span of shop: $(tail -n 3 "$WORK/trc06-spans")"
+# trc_stop <deployment>: no pod of it is left, and each trace that trc_chain reads started after that.
+trc_stop() {
+  kubectl -n trc-06 scale "deploy/$1" --replicas=0 >/dev/null
+  kubectl -n trc-06 wait --for=delete pod -l "app=$1" --timeout=1m >/dev/null || fail "trc_06: the pod of $1 did not go away"
+  sleep 7
+}
 
-# client in mock too: its HTTP client span is the last one, with the status 200.
-kubectl -n trc-06 patch mimicworkload client --type merge -p '{"spec":{"mode":"mock"}}' >/dev/null
-trc_wait 180 "with client in mock, no trace ends in a correct HTTP client span of client" \
-  'names == ["client INTERNAL", "client CLIENT"] and all(.status != "ERROR")
+# shop in mock: its gRPC client span is the last one of the trace, and has no error. This is also true without stock.
+local trc_shop='names == ["client INTERNAL", "client CLIENT", "shop SERVER", "shop CLIENT"] and all(.status != "ERROR")'
+kubectl -n trc-06 patch mimicworkload shop --type merge -p '{"spec":{"mode":"mock"}}' >/dev/null
+trc_wait 180 "with shop in mock, no trace ends in a correct gRPC client span of shop" "$trc_shop"
+trc_stop stock
+trc_wait 30 "with stock at 0, no trace ends in a correct gRPC client span of shop" "$trc_shop"
+
+# client in mock too: its HTTP client span is the last one, with the status 200. This is also true without shop.
+local trc_client='names == ["client INTERNAL", "client CLIENT"] and all(.status != "ERROR")
     and (.[1].attributes | (.["http.status_code"] // .["http.response.status_code"]) == 200)'
+kubectl -n trc-06 patch mimicworkload client --type merge -p '{"spec":{"mode":"mock"}}' >/dev/null
+trc_wait 180 "with client in mock, no trace ends in a correct HTTP client span of client" "$trc_client"
+trc_stop shop
+trc_wait 30 "with shop at 0, no trace ends in a correct HTTP client span of client" "$trc_client"
 
 kubectl delete namespace trc-06 --wait=false >/dev/null
 TRC_06_CLEANUP=

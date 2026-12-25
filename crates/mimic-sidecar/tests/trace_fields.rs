@@ -251,6 +251,7 @@ async fn trc_05_a_mock_does_not_depend_on_the_trace_and_adds_no_trace_field() {
         (Proto::Grpc, "/pkg.Greeter/Hello", 200),
         (Proto::Http1, "/unknown", 599),
         (Proto::Http2, "/unknown", 599),
+        (Proto::Grpc, "/pkg.Greeter/Unknown", 599),
     ] {
         let mut answers = BTreeMap::new();
         for (n, trace) in [&REQUEST[..], &other[..], &[]].into_iter().enumerate() {
@@ -267,7 +268,7 @@ async fn trc_05_a_mock_does_not_depend_on_the_trace_and_adds_no_trace_field() {
         );
     }
     assert_eq!(rig.accepted.load(Ordering::SeqCst), 0, "no onward call");
-    rig.logs.access_exactly(15).await;
+    rig.logs.access_exactly(18).await;
     assert!(
         !rig.logs.text().contains(TRACE_ID),
         "a log line has a trace id"
