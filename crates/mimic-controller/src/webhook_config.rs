@@ -64,6 +64,7 @@ impl WebhookConfig {
                 controller_url,
                 load_enabled: env.parse_or("MIMIC_LOAD_MAX_RUNS", 0_u32)? > 0,
                 mesh_env: mesh_env(&mesh),
+                mesh: false,
             },
         })
     }
@@ -351,6 +352,8 @@ mod tests {
                 ("MIMIC_MESH_STARTUP_WAIT", "2s"),
             ]
         );
+        // MTL-56: the marks follow the same switch.
+        assert!(cfg.inject.mesh);
         let extra = [
             ("MIMIC_MESH", "off"),
             ("MIMIC_MESH_STALE_AFTER", "90s"),
@@ -369,6 +372,7 @@ mod tests {
                 ("MIMIC_MESH_MAX_VIEW_BYTES", "65536"),
             ]
         );
+        assert!(!cfg.inject.mesh);
         // An invalid value exits 2 (the controller's own parsing).
         for (var, value) in [
             ("MIMIC_MESH_STALE_AFTER", "0s"),
