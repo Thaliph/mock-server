@@ -2232,6 +2232,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "mimic-core",
+ "mimic-mesh-tls",
  "mimic-runtime",
  "mimic-trust",
  "nix",

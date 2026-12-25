@@ -129,13 +129,8 @@ pub async fn mesh_api_live(
     (api, tx)
 }
 
-async fn spawn_tls_api<F>(handler: F) -> MeshApi
-where
-    F: Fn(Option<String>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Reply> + Send>>
-        + Send
-        + Sync
-        + 'static,
-{
+/// The TLS side of a fake sidecar API at 127.0.0.1, and the PEM of its CA.
+pub fn acceptor() -> (TlsAcceptor, String) {
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
@@ -161,7 +156,17 @@ where
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
     )
     .unwrap();
-    let acceptor = TlsAcceptor::from(Arc::new(config));
+    (TlsAcceptor::from(Arc::new(config)), ca_pem)
+}
+
+async fn spawn_tls_api<F>(handler: F) -> MeshApi
+where
+    F: Fn(Option<String>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Reply> + Send>>
+        + Send
+        + Sync
+        + 'static,
+{
+    let (acceptor, ca_pem) = acceptor();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handler = Arc::new(handler);
