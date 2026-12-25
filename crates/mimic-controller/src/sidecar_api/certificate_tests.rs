@@ -21,7 +21,7 @@ use super::vm_tests::{unique, valkey_url};
 use super::*;
 use crate::certs;
 use crate::mesh::authority::{Authority, AuthorityMetrics, AuthoritySlot};
-use crate::mesh::tests_authority_form::{Pki, at, data};
+use crate::mesh::tests_authority_form::{Pki, at, data, key_ids};
 use crate::mesh::{Event, Hub, MeshConfig, MeshMetrics, Pod};
 use crate::store::{StoreConfig, StoreMetrics};
 use crate::tls_ca::Seed;
@@ -229,7 +229,11 @@ impl Issued {
 #[tokio::test]
 async fn mtl_02_a_pod_gets_a_certificate_of_its_application() {
     let s = setup();
-    let (own, old) = (root(now() + 100 * HOUR), root(now() - HOUR));
+    let own = Pki::with(|params| {
+        params.not_after = at(unix(now() + 100 * HOUR));
+        params.key_identifier_method = rcgen::KeyIdMethod::PreSpecified(vec![7; 20]);
+    });
+    let old = root(now() - HOUR);
     // The first root signs. The answer has each trusted root, also an expired one.
     s.slot.set(Some(authority(&[&own, &old], now())));
     put(&s, "shop", "cart-1-a", pod("a", Some("cart"), "cart-1"));
@@ -244,6 +248,12 @@ async fn mtl_02_a_pod_gets_a_certificate_of_its_application() {
     assert_eq!(a.not_after - a.not_before, 25 * HOUR);
     assert_eq!(a.roots, format!("{}{}", own.pem, old.pem));
     assert_eq!(a.serial.len(), 16);
+    // The root of an operator can have a Subject Key Identifier of any form: the leaf names it.
+    let (of_root, _) = key_ids(&own.pem);
+    let (of_leaf, authority) = key_ids(&a.leaf);
+    assert_eq!(of_root, vec![7; 20]);
+    assert_eq!(authority, Some(of_root));
+    assert_eq!(of_leaf.len(), 20);
 
     // Another pod of the application, then one of another application. Each one has the service
     // account `default`.
@@ -567,10 +577,19 @@ async fn mtl_57_a_gateway_pod_gets_the_name_of_its_deployment() {
     put(&s, "shop", "plain", {
         gateway("web", "web-mimic-7d9f", &|pod| pod.gateway = None)
     });
+    // An invalid mark is no mark.
+    put(&s, "shop", "marked", {
+        Pod::of(json!({"namespace": "shop", "name": "marked", "uid": "g",
+            "labels": {"pod-template-hash": "7d9f", "mimic.platform.io/gateway": "web"},
+            "annotations": {"mimic.platform.io/mesh-application": "Not_A_Name"},
+            "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "uid": "r",
+                                 "name": "web-mimic-7d9f", "controller": true}]}))
+    });
     put(&s, "risk", "web", gateway("web", "web-mimic-7d9f", &same));
     let rig = Rig::of(s);
     for (name, application) in [
         ("web", "web-mimic".to_string()),
+        ("marked", "web-mimic".to_string()),
         ("long", objects::name(&long)),
     ] {
         let want = format!("spiffe://mesh.example/ns/shop/app/{application}");
