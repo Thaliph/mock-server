@@ -1793,7 +1793,7 @@ sec_mesh_marks() {
 # No encryption is delivered: the policy refuses the receiver mark on each pod. The functions of scripts/e2e/mesh_marks.sh send
 # server dry-runs; this section adds the operations of the scheduler, the kubelet and the controllers of Kubernetes.
 log "mtl_36: the policy $RELEASE-mesh-marks keeps the application of each pod, and stops no usual operation on a pod"
-local mtl_36_start=$SECONDS p before mark="$MTL_36_KEY/mesh-application"
+local mtl_36_start=$SECONDS p answer mark="$MTL_36_KEY/mesh-application"
 MTL_36_CLEANUP=1
 mtl_36_typed() {
   [[ $(kubectl get validatingadmissionpolicy $RELEASE-mesh-marks -o json \
@@ -1902,13 +1902,13 @@ mtl_36_of() { # mtl_36_of <pod>: its marks and its owner, as one line of JSON
 p=$(live_pods mtl-36-on app=wrong)
 [[ $(mtl_36_of "$p") == '[null,"invalid-application",null,"wrong-5d9c"]' ]] || fail "mtl_59: the pod with a wrong label has other marks: $(mtl_36_of "$p")"
 ha_injected mtl-36-on "$p" || fail "mtl_59: the pod with a wrong label has no sidecar"
-before=$(kubectl -n mtl-36-on exec "$p" -c app -- python3 -c '
+answer=$(kubectl -n mtl-36-on exec "$p" -c app -- python3 -c '
 import urllib.error, urllib.request
 try:
     print(urllib.request.urlopen("http://192.0.2.1/", timeout=20).status)
 except urllib.error.HTTPError as error:
     print(error.code)') || fail "mtl_59: the call of the pod with a wrong label got no answer"
-[[ $before == 599 ]] || fail "mtl_59: a call of the pod with a wrong label is not mocked: $before"
+[[ $answer == 599 ]] || fail "mtl_59: a call of the pod with a wrong label is not mocked: $answer"
 
 # The ReplicaSet controller releases a pod whose labels do not match, and the garbage collector removes the owner of an orphan.
 p=$(live_pods mtl-36-on app=cart)
