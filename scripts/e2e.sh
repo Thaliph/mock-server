@@ -201,7 +201,7 @@ cleanup() {
     fi
   fi
   if [[ -n ${MTL_36_CLEANUP:-} ]]; then
-    kubectl delete namespace mtl-36 mtl-36-on --ignore-not-found --wait=false >/dev/null 2>&1 || true
+    kubectl delete namespace mtl-36 mtl-36-on mtl-59 --ignore-not-found --wait=false >/dev/null 2>&1 || true
   fi
   if [[ -n ${HA_08_CLEANUP:-} ]]; then
     kubectl delete namespace ha-08 --ignore-not-found --wait=false >/dev/null 2>&1 || true
@@ -1797,6 +1797,37 @@ echo "ha_08: meshed and plain pods called each other in both directions; $((SECO
 
 }
 
+# mtl_59_identities: each application has its own identity, also when all the pods use the service account `default`.
+mtl_59_identities() {
+  local d p want mode
+  ns_fresh mtl-59 mimic.platform.io/inject=enabled
+  for d in cart pay pay-canary; do
+    kubectl -n mtl-59 apply -f - >/dev/null <<YAML
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: $d}
+spec:
+  selector: {matchLabels: {app: $d}}
+  template:
+    metadata: {labels: {app: $d$([[ $d != pay-canary ]] || printf ', %s' "$MTL_36_KEY/application: pay")}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers: [{name: app, image: "$PY", command: [sleep, "3600"]}]
+YAML
+  done
+  for d in cart pay pay-canary; do
+    kubectl -n mtl-59 rollout status "deployment/$d" --timeout=3m >/dev/null || fail "mtl_59: $d is not ready"
+    p=$(live_pods mtl-59 app=$d)
+    want="spiffe://cluster.local/ns/mtl-59/app/${d%-canary}"
+    tls_line mtl-59 "$p" ".message == \"mesh certificate loaded\" and .identity == \"$want\"" || fail "mtl_59: the pod of $d has no certificate of $want"
+    # The mode is off: no pod waits for its certificate.
+    mode=$(sidecar_get mtl-59 "$p" /readyz/mesh) && [[ $mode == ready ]] || fail "mtl_59: /readyz/mesh of $d answers: $mode"
+  done
+  [[ $(kubectl -n mtl-59 get serviceaccounts -o jsonpath='{.items[*].metadata.name}') == default ]] || fail "mtl_59: mimic changed the service accounts"
+  kubectl delete namespace mtl-59 --wait=false >/dev/null
+  echo "mtl_59: three Deployments with one service account have the identities of two applications"
+}
+
 sec_mesh_marks() {
 # --- Marks of the mesh (spec §7.13 "Marks", §12.55 MTL-36, MTL-59) -------------------------------------------------------
 # No encryption is delivered: the policy refuses the receiver mark on each pod. The functions of scripts/e2e/mesh_marks.sh send
@@ -1873,7 +1904,7 @@ for p in marked plain; do
 done
 
 # The ReplicaSet of a Deployment `cart`, and one of a Deployment `wrong` with a label that is not valid and the mode mock (MTL-59:
-# a wrong label never makes a call real). The certificates of MTL-59 come with a later step.
+# a wrong label never makes a call real).
 kubectl apply -f - >/dev/null <<YAML
 apiVersion: mimic.platform.io/v1alpha1
 kind: MimicWorkload
@@ -1915,6 +1946,10 @@ try:
 except urllib.error.HTTPError as error:
     print(error.code)') || fail "mtl_59: the call of the pod with a wrong label got no answer"
 [[ $answer == 599 ]] || fail "mtl_59: a call of the pod with a wrong label is not mocked: $answer"
+tls_line mtl-36-on "$p" '.message == "mesh certificate request failed" and .error == "status 403 Forbidden"' \
+  || fail "mtl_59: the pod with a wrong label was not refused a certificate"
+[[ $(tls_count mtl-36-on "$p" '.message == "mesh certificate loaded"') == 0 ]] || fail "mtl_59: the pod with a wrong label has a certificate"
+mtl_59_identities
 
 # The ReplicaSet controller releases a pod whose labels do not match, and the garbage collector removes the owner of an orphan.
 p=$(live_pods mtl-36-on app=cart)
