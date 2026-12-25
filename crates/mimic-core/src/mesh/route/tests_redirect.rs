@@ -85,6 +85,22 @@ fn gw_142_a_redirect_is_programmed_for_a_gateway_and_not_for_a_service() {
 }
 
 #[test]
+fn gw_142_the_items_of_a_redirect_are_checked_last() {
+    let bad = Redirect {
+        port: Some(0),
+        ..Redirect::default()
+    };
+    let rule = RouteRule {
+        filters: vec![filter(bad)],
+        request_timeout: Some("1x".into()),
+        ..RouteRule::default()
+    };
+    let c = compile_for_gateway(&route(rule), &services(), None);
+    let message = &c.route_accepted().message;
+    assert_eq!(message, "unsupported: rules[0].timeouts.request");
+}
+
+#[test]
 fn gw_142_each_value_out_of_the_table_names_its_field() {
     let refused = |rule: RouteRule| {
         let c = compile_for_gateway(&route(rule), &services(), None);

@@ -276,6 +276,29 @@ Cookie: sid=canary-cookie-val\r\n\r\n",
         let _ = c.read_to_end(&mut sink).await;
     }
 
+    // GW-156: the refusals without a route count in both metrics.
+    let mut c = TcpStream::connect(addr).await.unwrap();
+    c.write_all(b"GET / HTTP/1.1\r\nHost: x.example.com\r\nHost: y.example.com\r\n\r\n")
+        .await
+        .unwrap();
+    let _ = c.read_to_end(&mut Vec::new()).await;
+    let encoded = metrics.encode();
+    for (reason, count) in [("no-route", 200.0), ("invalid-request", 1.0)] {
+        let reason = format!("reason=\"{reason}\"");
+        let labels = [
+            "service=\"shop/web-gw\"",
+            "route=\"none\"",
+            "backend=\"none\"",
+            "status_class=\"4xx\"",
+            reason.as_str(),
+        ];
+        assert_eq!(
+            counter_for(&encoded, "mimic_mesh_requests_total", &labels),
+            count,
+            "{reason}"
+        );
+    }
+
     // 3. Stream idle timeout writes access line with result: timeout, timeout: idle.
     let mut slow = TcpStream::connect(addr).await.unwrap();
     slow.write_all(b"GET /slow-idle HTTP/1.1\r\nHost: x.example.com\r\n\r\n")
