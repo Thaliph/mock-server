@@ -6842,13 +6842,13 @@ The rules apply to the two versions, from the first published release that serve
   | An unknown `spec.mode` of a `MimicWorkload` | `none` |
   | An unknown `spec.mock.tcp`, `spec.mock.match` or `spec.mock.latencyFactor` | The default: `relay`, `strict` or 1 |
   | A `spec.mock.asset` that is not valid | No pinned asset |
-  | A value of a `MimicConfig` that is not valid | A config that is `Invalid`, thus without effect |
+  | A value of a `MimicConfig` that is not valid | A config that is `Invalid`, thus without effect. A target of an unknown kind is ignored, and the other targets stay |
 
-- **Limit for a new field, a new value and a wider limit.** The result of this table must not be less safe than what the user asked for. It is less safe
-  when one of these things happens:
+- **Limit for a new field, a new value and a wider limit.** The result of this table must not be less safe than what the user
+  asked for. It is less safe when one of these things happens:
   - a mocked call becomes a real call;
   - an access rule permits more calls;
-  - encrypted traffic becomes plain.
+  - encrypted traffic becomes plain, or a `strict` workload accepts plain connections.
 
   For example, a new `spec.mode` that also answers from recordings is not permitted, because an older controller reads `none`.
   A new optional field beside `mode: mock` is permitted. The specification of a new resource gives its rows of this table.
@@ -6865,10 +6865,12 @@ The rules apply to the two versions, from the first published release that serve
   list the objects again, and a deployment in `mock` can look like `none` for a moment. A sidecar that pulls in this moment makes real calls
   until its next pull. The new release cannot prevent this, because the old pods run. If a mocked workload must make no real call, the
   user does these steps:
-  1. Stop each rollout and each scaling of the applications. Without a controller, a new pod has no sidecar.
+  1. Stop each rollout, each scaling and each drain of a node. Without a controller, a new pod has no sidecar, and its calls
+     are real (§11.2, F-03). An eviction or a node failure also makes a new pod.
   2. Scale the controller Deployment to 0. The running sidecars keep their mode.
   3. Do `helm upgrade`. It starts the new controller pods.
-  4. When the controller is Ready, start the rollouts again.
+  4. When the controller is Ready, restart each pod of these applications that has no annotation `mimic.platform.io/injected`. Then
+     start the rollouts again.
 - **Warning for Helm 4.0.0 to 4.1.0.** These versions of Helm delete an object when a chart changes its `apiVersion`, in the two
   directions and in `helm rollback`. If the object is a `MimicWorkload` in `mock`, the calls of the deployment can become real (§11.2,
   F-25). A user who has a resource of mimic in a chart must use Helm 3, or Helm 4.1.1 or later, before the next step.
@@ -6877,14 +6879,16 @@ The rules apply to the two versions, from the first published release that serve
   time, in any order.
 - **Reads.** From the step Serve, `kubectl get` shows `v1` for each object, because `kubectl` selects the stable version. A script
   that compares `apiVersion` must accept the two versions, or name one: `kubectl get mimicworkloads.v1alpha1.mimic.platform.io`.
-- **Return.** A return goes one step back at most: from Store to Serve, or from Serve to Prepare. Do these steps in this order:
+- **Return.** A return goes one step back at most: from Store to Serve, or from Serve to Prepare. After a direct upgrade from an
+  older beta, `helm rollback` goes to that beta. Use `helm upgrade --version` with a release of the step Prepare in its place. Do these
+  steps in this order:
   1. Go out of `mock`, as for each return.
   2. If the older release has no encryption, follow §7.13 "Return to an older version". If it has no access rules, it permits
      each call.
   3. Remove each field and each value that the older release does not have. The release notes list them.
   4. From Serve to Prepare, put `v1alpha1` again in each manifest and in the workloads file of §7.12. The warning for Helm above applies.
      Prepare does not serve `v1`, and its controller refuses a workloads file with `v1`.
-  5. Do `helm rollback`.
+  5. Do `helm rollback`, or the `helm upgrade` above.
 
   The version of the stored objects needs no change.
 - **Return to a release before Prepare.** The controller cannot write the status of an object that was written in `v1`. The mode of the object
