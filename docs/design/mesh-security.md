@@ -201,6 +201,12 @@ service account. mimic uses the name for the identity, so two rules are stricter
 attack. At the creation, the policy compares the application mark with the label, or with the owner reference and the hash label. CEL
 can do this comparison with no parser: `<application>-<hash>` must be the name of the owner.
 
+**Trusted schedulers.** Volcano copies all the annotations of a pod to its binding, so the policy refuses its binding of each
+marked pod. CEL sees the binding only, and cannot compare its keys with the pod. A rule that accepts a copy of the same mark
+is thus not possible.
+The chart value `mesh.trustedSchedulers` names the users whose bindings the policy does not check. It is empty by default,
+because such a user can choose the application of each pod that has no node yet.
+
 **What can change.** The owner reference and the hash labels of a marked pod can change. The garbage collector removes the owner
 reference when a user deletes a ReplicaSet and keeps its pods. A ReplicaSet releases a pod whose labels do not match any more. A
 refusal would block these controllers. The identity does not follow, because the controller reads the mark only.
@@ -361,7 +367,7 @@ A check of the owner by the UID was rejected: it needs the pod cache in each req
 | Secret `<release>-mesh-ca` | New, with no data in the chart, always rendered, and kept. The controller has `get` and `update` by name |
 | Secret `<release>-tls-ca` | The annotation `mimic.platform.io/mesh-roots`, written by the controller. No new rule |
 | ClusterRole of the controller | `list` and `watch` on `pods`. No `get` and no write. No rule on ReplicaSets, Rollouts and service accounts |
-| `ValidatingAdmissionPolicy` `<release>-mesh-marks` and its binding | New. `pods`, `pods/status`, `pods/binding` and `bindings`, `failurePolicy: Fail`, objects with a mark or with the gateway label only, not in the excluded namespaces |
+| `ValidatingAdmissionPolicy` `<release>-mesh-marks` and its binding | New. `pods`, `pods/status`, `pods/binding` and `bindings`, `failurePolicy: Fail`, objects with a mark or with the gateway label only, not in the excluded namespaces, not the bindings of the users in `mesh.trustedSchedulers` |
 | `MutatingWebhookConfiguration` | `/inject/pod` also selects the value `mesh` (StatefulSets) |
 | CRD `MimicConfig` | The target `apps/StatefulSet`, `spec.mesh.tls`, the condition `TlsApplied` |
 | Gateway Deployment, load Job, their policies | No change. The application of a gateway pod is the name of its Deployment. The metadata of the pod already gives it |
