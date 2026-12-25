@@ -248,11 +248,8 @@ impl Admission {
     }
 
     fn admit(&self, mode: NamespaceMode, namespace: &str, pod: &Pod) -> Result<Outcome, Failure> {
-        if mode == NamespaceMode::Selected && !self.cache.is_synced() {
-            return Err(Failure {
-                reason: "cache-not-synced",
-            });
-        }
+        // Read before the decision, which can else use a cache that is not synced yet.
+        let synced = self.cache.is_synced();
         let decision = decide(
             pod,
             namespace,
@@ -260,6 +257,12 @@ impl Admission {
             mode,
             |deployment| self.cache.has(namespace, deployment),
         );
+        let disabled = decision == Decision::Untouched(Untouched::PodDisabled);
+        if mode == NamespaceMode::Selected && !synced && !disabled {
+            return Err(Failure {
+                reason: "cache-not-synced",
+            });
+        }
         Ok(match decision {
             Decision::Inject { deployment } => {
                 let tls = self.wiring(namespace, &deployment)?;
@@ -1379,6 +1382,11 @@ pub(crate) mod tests {
                 "value": "unavailable",
             })]
         );
+        // The pod has the annotation: there is nothing to change.
+        annotated["metadata"]["annotations"]["mimic.platform.io/skipped"] = json!("unavailable");
+        let body = review("d", "shop", &annotated);
+        let out = admit(&router, "/inject/namespace", body).await;
+        assert_eq!(out["response"], json!({"uid": "d", "allowed": true}));
     }
 
     /// One admission that cannot be answered with a decision: the answer, the line and the
@@ -1675,6 +1683,24 @@ pub(crate) mod tests {
             let (ops, _) = marks_of(path, &disabled, true, true).await;
             assert_eq!(ops, json!([]), "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn mtl_56_ha_04_a_disabled_pod_gets_no_patch_before_the_sync_of_the_cache() {
+        let mut disabled = with_marks(pod());
+        disabled["metadata"]["labels"]["mimic.platform.io/inject"] = json!("disabled");
+        let (router, metrics) = setup(false, &[]);
+        let body = review("d", "shop", &disabled);
+        let out = admit(&router, "/inject/workload", body).await;
+        assert_eq!(
+            out["response"],
+            json!({"uid": "d", "allowed": true}),
+            "the label decides, the cache is not necessary"
+        );
+        let text = metrics.encode();
+        let skipped = r#"{result="skipped",reason="pod-disabled"} 1"#;
+        assert!(text.contains(skipped));
+        assert!(!text.contains(r#"result="fallback""#));
     }
 
     #[tokio::test]

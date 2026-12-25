@@ -8,17 +8,18 @@ use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use k8s_openapi::api::apps::v1::Deployment;
-use k8s_openapi::api::core::v1::Service;
-use k8s_openapi::api::discovery::v1::EndpointSlice;
+use k8s_openapi::api::core::v1::Pod;
 use kube::ResourceExt;
 use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, ListParams};
 use kube::core::PartialObjectMeta;
-use kube::runtime::WatchStreamExt;
-use kube::runtime::watcher::{self, Event as Watched};
+use kube::runtime::watcher::{self, Config, Event as Watched};
 use mimic_core::mesh::input::GATEWAY_GROUP;
+use serde::de::DeserializeOwned;
 
 use super::convert::{self, Key};
 use super::hub::{Event, Hub};
+use super::pods;
+use crate::lenient::{self, Lenient};
 
 /// How long to wait before a watch that ended is started again, and between two looks for the
 /// `ReferenceGrant` CRD.
@@ -33,11 +34,16 @@ fn key_of<K: kube::Resource>(object: &K) -> Option<Key> {
 /// kind served by a CRD: a watch on a deleted CRD fails with an error that is not a 404 (the
 /// API server's 404 body is plain text, read as a broken event stream), so after any watch
 /// error the resource is looked up and a 404 ends the watch. `failed` logs the other errors.
+///
+/// A watch with no CRD look ends also when RBAC refuses the list: [`keep`] then waits. `kube`
+/// starts its backoff again at each new list, so it would ask, and log, each second for as long
+/// as the ClusterRole has no rule. Only a 403 waits, because it is not transient. A watch with a
+/// CRD look keeps the backoff of `kube`: its end says that the CRD is absent.
 pub(crate) async fn forward<K, T, S>(
     events: S,
     convert: impl Fn(&K) -> Option<(Key, T)>,
     feed: impl Fn(Event<T>),
-    crd: Option<&Api<DynamicObject>>,
+    crd: Option<&Api<Lenient<DynamicObject>>>,
     failed: fn(&watcher::Error),
 ) where
     K: kube::Resource,
@@ -76,8 +82,30 @@ pub(crate) async fn forward<K, T, S>(
                     return;
                 }
                 failed(&error);
+                if crd.is_none() && refused(&error) {
+                    return;
+                }
             }
         }
+    }
+}
+
+/// Keeps a watch of a kind that needs no CRD look, for ever: it starts again [`RETRY`] after its
+/// end.
+pub(crate) async fn keep<K, T>(
+    client: kube::Client,
+    kind: K::DynamicType,
+    config: Config,
+    convert: impl Fn(&K) -> Option<(Key, T)>,
+    feed: impl Fn(Event<T>),
+    failed: fn(&watcher::Error),
+) where
+    K: kube::Resource + Clone + DeserializeOwned + std::fmt::Debug + Send + 'static,
+{
+    loop {
+        let events = lenient::watch::<K>(client.clone(), &kind, config.clone());
+        forward(events, &convert, &feed, None, failed).await;
+        tokio::time::sleep(RETRY).await;
     }
 }
 
@@ -95,10 +123,10 @@ pub(crate) fn gateway_api(version: &str, kind: &str) -> ApiResource {
 /// every `look`; served, `present(true)`, the `watch`, then `present(false)` once it ends (a
 /// deleted CRD); a 404, `present(false)`; any other error goes to `failed`.
 pub(crate) async fn while_crd<F: Future<Output = ()>>(
-    api: Api<DynamicObject>,
+    api: Api<Lenient<DynamicObject>>,
     look: Duration,
     present: impl Fn(bool),
-    watch: impl Fn(Api<DynamicObject>) -> F,
+    watch: impl Fn(Api<Lenient<DynamicObject>>) -> F,
     failed: impl Fn(&kube::Error),
 ) {
     loop {
@@ -126,8 +154,16 @@ pub(crate) fn gone(error: &watcher::Error) -> bool {
     )
 }
 
+/// RBAC refuses the list.
+fn refused(error: &watcher::Error) -> bool {
+    matches!(
+        error,
+        watcher::Error::InitialListFailed(kube::Error::Api(status)) if status.code == 403
+    )
+}
+
 /// The CRD of `api` is not installed: a list of it answers 404.
-pub(crate) async fn crd_missing(api: &Api<DynamicObject>) -> bool {
+pub(crate) async fn crd_missing(api: &Api<Lenient<DynamicObject>>) -> bool {
     matches!(
         api.list(&ListParams::default().limit(1)).await,
         Err(kube::Error::Api(status)) if status.code == 404
@@ -135,79 +171,47 @@ pub(crate) async fn crd_missing(api: &Api<DynamicObject>) -> bool {
 }
 
 async fn services(client: kube::Client, hub: Arc<Hub>) {
-    loop {
-        let api = Api::<Service>::all(client.clone());
-        let events = watcher::watcher(api, watcher::Config::default()).default_backoff();
-        forward(
-            events,
-            convert::service,
-            |e| hub.feed_services(e),
-            None,
-            mesh_error,
-        )
-        .await;
-        tokio::time::sleep(RETRY).await;
-    }
+    let feed = |e| hub.feed_services(e);
+    let config = Config::default();
+    keep(client, (), config, convert::service, feed, mesh_error).await;
 }
 
 async fn slices(client: kube::Client, hub: Arc<Hub>) {
-    loop {
-        let api = Api::<EndpointSlice>::all(client.clone());
-        let events = watcher::watcher(api, watcher::Config::default()).default_backoff();
-        forward(
-            events,
-            convert::slice,
-            |e| hub.feed_slices(e),
-            None,
-            mesh_error,
-        )
-        .await;
-        tokio::time::sleep(RETRY).await;
-    }
+    let feed = |e| hub.feed_slices(e);
+    let config = Config::default();
+    keep(client, (), config, convert::slice, feed, mesh_error).await;
 }
 
 async fn deployments(client: kube::Client, hub: Arc<Hub>) {
-    loop {
-        // Metadata only: the view needs to know that a Deployment exists, nothing of its spec.
-        let api = Api::<PartialObjectMeta<Deployment>>::all(client.clone());
-        let events = watcher::watcher(api, watcher::Config::default()).default_backoff();
-        forward(
-            events,
-            |o| key_of(o).map(|key| (key, ())),
-            |e| hub.feed_deployments(e),
-            None,
-            mesh_error,
-        )
-        .await;
-        tokio::time::sleep(RETRY).await;
-    }
+    // Metadata only: the view needs to know that a Deployment exists, nothing of its spec.
+    let convert = |o: &PartialObjectMeta<Deployment>| key_of(o).map(|key| (key, ()));
+    let feed = |e| hub.feed_deployments(e);
+    keep(client, (), Config::default(), convert, feed, mesh_error).await;
+}
+
+/// The pods that did not end, metadata only (spec §7.13 "Pod cache").
+pub(super) async fn pods(client: kube::Client, hub: Arc<Hub>) {
+    let config = Config::default()
+        .fields(pods::RUNNING)
+        .page_size(pods::PAGE);
+    let convert = |o: &PartialObjectMeta<Pod>| pods::convert(&o.metadata);
+    let feed = |e| hub.feed_pods(e);
+    keep(client, (), config, convert, feed, mesh_error).await;
 }
 
 async fn configs(client: kube::Client, hub: Arc<Hub>) {
-    let resource = ApiResource::from_gvk(&GroupVersionKind::gvk(
-        "mimic.platform.io",
-        "v1alpha1",
-        "MimicConfig",
-    ));
-    loop {
-        let api = Api::<DynamicObject>::all_with(client.clone(), &resource);
-        let events = watcher::watcher(api, watcher::Config::default()).default_backoff();
-        forward(
-            events,
-            convert::config,
-            |e| hub.feed_configs(e),
-            None,
-            mesh_error,
-        )
-        .await;
-        tokio::time::sleep(RETRY).await;
-    }
+    let kind = GroupVersionKind::gvk("mimic.platform.io", "v1alpha1", "MimicConfig");
+    let kind = ApiResource::from_gvk(&kind);
+    let feed = |e| hub.feed_configs(e);
+    let config = Config::default();
+    keep(client, kind, config, convert::config, feed, mesh_error).await;
 }
 
 /// `ReferenceGrant`s, when the Gateway API CRD exists: it may be installed after the controller
 /// started (and removed), so it is looked for again every [`RETRY`].
 async fn grants(client: kube::Client, hub: Arc<Hub>) {
-    let api = Api::<DynamicObject>::all_with(client, &gateway_api("v1beta1", "ReferenceGrant"));
+    let kind = &gateway_api("v1beta1", "ReferenceGrant");
+    let api = Api::all_with(client.clone(), kind);
     let hub = &*hub;
     while_crd(
         api,
@@ -218,17 +222,18 @@ async fn grants(client: kube::Client, hub: Arc<Hub>) {
                 hub.grants_absent();
             }
         },
-        |api| async move {
-            let events =
-                watcher::watcher(api.clone(), watcher::Config::default()).default_backoff();
-            forward(
-                events,
-                convert::grant,
-                |e| hub.feed_grants(e),
-                Some(&api),
-                mesh_error,
-            )
-            .await;
+        |api| {
+            let events = lenient::watch(client.clone(), kind, Config::default());
+            async move {
+                forward(
+                    events,
+                    convert::grant,
+                    |e| hub.feed_grants(e),
+                    Some(&api),
+                    mesh_error,
+                )
+                .await;
+            }
         },
         |error| tracing::warn!(error = %error, "ReferenceGrant CRD lookup failed"),
     )
@@ -242,7 +247,8 @@ pub(crate) const CRD_LOOK: Duration = Duration::from_secs(30);
 /// started (and removed), so it is looked for again every [`CRD_LOOK`] (RTE-18). The hub logs
 /// the changes of presence.
 pub(super) async fn routes(client: kube::Client, hub: Arc<Hub>) {
-    let api = Api::<DynamicObject>::all_with(client, &gateway_api("v1", "HTTPRoute"));
+    let kind = &gateway_api("v1", "HTTPRoute");
+    let api = Api::all_with(client.clone(), kind);
     let hub = &*hub;
     while_crd(
         api,
@@ -253,21 +259,22 @@ pub(super) async fn routes(client: kube::Client, hub: Arc<Hub>) {
                 hub.routes_absent();
             }
         },
-        |api| async move {
-            let events =
-                watcher::watcher(api.clone(), watcher::Config::default()).default_backoff();
-            forward(
-                events,
-                convert::route_and_status,
-                |e| {
-                    let (route, status) = e.split();
-                    hub.feed_routes(route);
-                    hub.feed_route_status(status);
-                },
-                Some(&api),
-                mesh_error,
-            )
-            .await;
+        |api| {
+            let events = lenient::watch(client.clone(), kind, Config::default());
+            async move {
+                forward(
+                    events,
+                    convert::route_and_status,
+                    |e| {
+                        let (route, status) = e.split();
+                        hub.feed_routes(route);
+                        hub.feed_route_status(status);
+                    },
+                    Some(&api),
+                    mesh_error,
+                )
+                .await;
+            }
         },
         |error| tracing::warn!(error = %error, "HTTPRoute CRD lookup failed"),
     )
@@ -292,6 +299,7 @@ pub fn spawn(
     tokio::spawn(services(client.clone(), hub.clone()));
     tokio::spawn(slices(client.clone(), hub.clone()));
     tokio::spawn(deployments(client.clone(), hub.clone()));
+    tokio::spawn(pods(client.clone(), hub.clone()));
     tokio::spawn(configs(client.clone(), hub.clone()));
     tokio::spawn(grants(client.clone(), hub.clone()));
     tokio::spawn(routes(client, hub.clone()));

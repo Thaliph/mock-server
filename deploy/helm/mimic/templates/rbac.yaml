@@ -1,7 +1,7 @@
 # Least privilege for the controller (spec §11): every grant is limited to the names this
 # release creates. The only create is TokenReview (sidecar API authentication, spec §7.2).
-# No pods, no other Secrets; Deployments are read for the mesh view (below): RBAC cannot limit a read to
-# metadata, so the grant covers whole Deployments cluster-wide, the controller only asks for their metadata.
+# No other Secrets. Deployments and pods are read for the mesh (below): RBAC cannot limit a read to metadata, so
+# the grant covers whole Deployments and pods cluster-wide, the controller only asks for their metadata.
 # The status pass reads the ready replicas of a Deployment (deployments/status, #606), with the mesh on or off.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -48,6 +48,10 @@ rules:
   - apiGroups: [apps]
     resources: [deployments]
     verbs: [get, list, watch]
+  # The metadata of the pods (spec §7.13 "Pod cache"): which application each pod is. No get and no write.
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list, watch]
   - apiGroups: [mimic.platform.io]
     resources: [mimicconfigs]
     verbs: [get, list, watch]

@@ -26,6 +26,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use super::config::MeshConfig;
 use super::convert::{Key, RouteObserved};
 use super::metrics::{MeshMetrics, label};
+use super::pods::Pod;
 use super::table::Table;
 
 /// The longest wait between two publications while changes keep arriving.
@@ -62,6 +63,9 @@ struct Tables {
     slices: Table<EndpointSlice>,
     configs: Table<Config>,
     deployments: Table<()>,
+    /// Not part of a view, so [`Tables::synced`] does not wait for it: without the permission on
+    /// pods, the views stay.
+    pods: Table<Pod>,
     grants: Table<ReferenceGrant>,
     /// The `ReferenceGrant` CRD is not installed: nobody consents.
     grants_absent: bool,
@@ -364,6 +368,39 @@ impl Hub {
     feeder!(feed_configs, configs, Config);
     feeder!(feed_deployments, deployments, ());
 
+    /// No view reads a pod, so a change builds none.
+    pub fn feed_pods(&self, event: Event<Pod>) {
+        let mut tables = lock(&self.tables);
+        if tables.pods.feed(event) {
+            self.count("pod", tables.pods.items.len());
+        }
+    }
+
+    /// The pod of the cache with these three values. `None` also before the first complete list.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the certificate route is the first caller (MTL-57)"
+        )
+    )]
+    pub fn pod(&self, namespace: &str, name: &str, uid: &str) -> Option<Pod> {
+        let tables = lock(&self.tables);
+        let pod = tables
+            .pods
+            .items
+            .get(&(namespace.to_string(), name.to_string()))?;
+        (pod.uid == uid).then(|| pod.clone())
+    }
+
+    /// `mimic_mesh_objects`.
+    fn count(&self, kind: &str, n: usize) {
+        self.metrics
+            .objects
+            .get_or_create(&label("kind", kind))
+            .set(i64::try_from(n).unwrap_or(i64::MAX));
+    }
+
     pub fn feed_grants(&self, event: Event<ReferenceGrant>) {
         let changed = {
             let mut tables = lock(&self.tables);
@@ -503,18 +540,12 @@ impl Hub {
         let (snapshot, synced, gateways_synced, gateway_crd) = {
             let t = lock(&self.tables);
             let grants = (!t.grants_absent).then(|| t.grants.items.values().cloned().collect());
-            let objects = &self.metrics.objects;
-            let count = |kind: &str, n: usize| {
-                objects
-                    .get_or_create(&label("kind", kind))
-                    .set(i64::try_from(n).unwrap_or(i64::MAX));
-            };
-            count("service", t.services.items.len());
-            count("endpointslice", t.slices.items.len());
-            count("mimicconfig", t.configs.items.len());
-            count("referencegrant", t.grants.items.len());
-            count("httproute", t.routes.items.len());
-            count("deployment", t.deployments.items.len());
+            self.count("service", t.services.items.len());
+            self.count("endpointslice", t.slices.items.len());
+            self.count("mimicconfig", t.configs.items.len());
+            self.count("referencegrant", t.grants.items.len());
+            self.count("httproute", t.routes.items.len());
+            self.count("deployment", t.deployments.items.len());
             let snapshot = Snapshot {
                 cluster: self.config.cluster.clone(),
                 services: t.services.items.values().cloned().collect(),

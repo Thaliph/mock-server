@@ -4,18 +4,16 @@
 
 use std::sync::Arc;
 
-use k8s_openapi::api::apps::v1::Deployment;
-use k8s_openapi::api::core::v1::Service;
-use kube::api::{Api, DynamicObject};
-use kube::runtime::WatchStreamExt;
-use kube::runtime::watcher;
+use kube::api::Api;
+use kube::runtime::watcher::{self, Config};
 use mimic_core::gateway::GATEWAY_LABEL;
 
 use super::cluster::ApiError;
 use super::convert;
 use super::reconcile::Reconciler;
+use crate::lenient;
 use crate::mesh::Hub;
-use crate::mesh::watch::{CRD_LOOK, RETRY, forward, gateway_api, while_crd};
+use crate::mesh::watch::{CRD_LOOK, RETRY, forward, gateway_api, keep, while_crd};
 
 /// The log line of a failed gateway watch: the API status reason and code only.
 fn failed(error: &watcher::Error) {
@@ -25,8 +23,8 @@ fn failed(error: &watcher::Error) {
 async fn classes(client: kube::Client, reconciler: Arc<Reconciler>) {
     let resource = gateway_api("v1", "GatewayClass");
     loop {
-        let api = Api::<DynamicObject>::all_with(client.clone(), &resource);
-        let events = watcher::watcher(api.clone(), watcher::Config::default()).default_backoff();
+        let api = Api::all_with(client.clone(), &resource);
+        let events = lenient::watch(client.clone(), &resource, Config::default());
         forward(
             events,
             convert::class,
@@ -42,37 +40,15 @@ async fn classes(client: kube::Client, reconciler: Arc<Reconciler>) {
 /// The objects with the gateway label: the full objects, for the Deployment status and the
 /// Service addresses; only their [`convert::Seen`] is kept.
 async fn deployments(client: kube::Client, reconciler: Arc<Reconciler>) {
-    loop {
-        let api = Api::<Deployment>::all(client.clone());
-        let config = watcher::Config::default().labels(GATEWAY_LABEL);
-        let events = watcher::watcher(api, config).default_backoff();
-        forward(
-            events,
-            convert::deployment,
-            |e| reconciler.feed_deployments(e),
-            None,
-            failed,
-        )
-        .await;
-        tokio::time::sleep(RETRY).await;
-    }
+    let config = Config::default().labels(GATEWAY_LABEL);
+    let feed = |e| reconciler.feed_deployments(e);
+    keep(client, (), config, convert::deployment, feed, failed).await;
 }
 
 async fn services(client: kube::Client, reconciler: Arc<Reconciler>) {
-    loop {
-        let api = Api::<Service>::all(client.clone());
-        let config = watcher::Config::default().labels(GATEWAY_LABEL);
-        let events = watcher::watcher(api, config).default_backoff();
-        forward(
-            events,
-            convert::service,
-            |e| reconciler.feed_services(e),
-            None,
-            failed,
-        )
-        .await;
-        tokio::time::sleep(RETRY).await;
-    }
+    let config = Config::default().labels(GATEWAY_LABEL);
+    let feed = |e| reconciler.feed_services(e);
+    keep(client, (), config, convert::service, feed, failed).await;
 }
 
 /// `Gateway`s, when the CRD exists: it may be installed after the controller started (and
@@ -80,8 +56,9 @@ async fn services(client: kube::Client, reconciler: Arc<Reconciler>) {
 /// presence. A Gateway mimic does not serve is kept as a stub; when a mimic class appears, the
 /// watch lists again, so that the stubs of that class are converted in full (#576).
 pub(crate) async fn gateways(client: kube::Client, hub: Arc<Hub>, reconciler: Arc<Reconciler>) {
-    let api = Api::<DynamicObject>::all_with(client, &gateway_api("v1", "Gateway"));
-    let reconciler = &*reconciler;
+    let resource = &gateway_api("v1", "Gateway");
+    let api = Api::all_with(client.clone(), resource);
+    let (client, reconciler) = (&client, &*reconciler);
     while_crd(
         api,
         CRD_LOOK,
@@ -94,8 +71,7 @@ pub(crate) async fn gateways(client: kube::Client, hub: Arc<Hub>, reconciler: Ar
             let mut relists = reconciler.relists();
             loop {
                 relists.borrow_and_update();
-                let events =
-                    watcher::watcher(api.clone(), watcher::Config::default()).default_backoff();
+                let events = lenient::watch(client.clone(), resource, Config::default());
                 let watched = forward(
                     events,
                     |object| convert::entry(object, |ns, class| reconciler.serves(ns, class)),

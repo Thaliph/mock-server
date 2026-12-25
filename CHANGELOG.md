@@ -38,6 +38,17 @@ All notable changes to mimic are documented in this file. The format follows
     pod, and a change of the name or of the label `mimic.platform.io/gateway` on a pod that exists. It refuses the label
     `mimic.platform.io/mesh-tls`, which a later version uses. It does not apply in the release namespace and in the `kube-*`
     namespaces that mimic excludes. With `mesh.enabled: false`, there is no policy and no annotation.
+  - **Upgrade, with another scheduler than the one of Kubernetes:** some schedulers, for example Volcano, copy the annotations of a
+    pod to its binding. The policy refuses this binding, and the new injected pods stay `Pending`. Add the user of the
+    scheduler to the new chart value `mesh.trustedSchedulers` in the same upgrade. The section Upgrade of the wiki page
+    Install gives the check.
+- **The controller watches the pods of the cluster.** The third part of the encryption between pods. **The traffic between pods
+  stays plain,** and nothing uses the pods yet. The controller asks for their metadata only, and keeps the names, the keys of
+  mimic and the owner of each pod that runs. `mimic_mesh_objects` has the new `kind` `pod`.
+  - **Upgrade:** with `mesh.enabled` (the default), the ClusterRole of the controller gets `list` and `watch` on `pods` in each
+    namespace. RBAC cannot limit this to the metadata, so a stolen token of the controller can read whole pods. With
+    `mesh.enabled: false`, there is no rule and no request. If the rule is absent, the controller works as before, and
+    writes a WARN `mesh watch error` each 10 s.
 
 ### Fixed
 
@@ -63,6 +74,11 @@ All notable changes to mimic are documented in this file. The format follows
   stop its new pods. A pod takes up to 1024 names.
 - **Gateway (#865).** After a change of the listeners, `Programmed` is `True` only when no old pod is left. Before, it could
   be `True` while the Service still sent connections to pods that did not listen on a new port.
+- **Watches of the controller.** The controller does not read the field `managedFields` of the objects that it watches. One
+  object that it cannot read does not stop the list of the others: the controller leaves it out, and writes the WARN
+  `object not readable, skipped` with its kind, its namespace and its name.
+- **Logs.** The lines of the Kubernetes client under `ERROR` do not reach the log, with each value of `MIMIC_LOG`. They
+  can hold whole objects of the cluster. The controller writes its own line for a watch that fails.
 
 ### Security
 

@@ -7,13 +7,18 @@
 use std::io::Write;
 use std::sync::OnceLock;
 
-use tracing::Dispatch;
+use tracing::{Dispatch, Level};
 use tracing_appender::non_blocking::{ErrorCounter, NonBlockingBuilder, WorkerGuard};
 use tracing_subscriber::EnvFilter;
-use tracing_subscriber::filter::ParseError;
+use tracing_subscriber::filter::{ParseError, filter_fn};
+use tracing_subscriber::layer::SubscriberExt;
 
 /// Queue capacity in lines.
 const QUEUE_LINES: usize = 8192;
+
+/// The lines of the Kubernetes client can hold whole objects of the cluster. No value of
+/// `MIMIC_LOG` shows a line of this module or of its submodules under ERROR.
+const KUBE_CLIENT: &str = "kube_client::client";
 
 /// Drop counter of the process logger, read by `Metrics` at scrape time.
 static DROPPED: OnceLock<ErrorCounter> = OnceLock::new();
@@ -60,7 +65,12 @@ pub fn build<W: Write + Send + 'static>(spec: &str, writer: W) -> (Dispatch, Log
         .with_span_list(false)
         .with_env_filter(filter(spec).unwrap_or_else(|_| EnvFilter::new("info")))
         .with_writer(non_blocking)
-        .finish();
+        .finish()
+        .with(filter_fn(|meta| {
+            let rest = meta.target().strip_prefix(KUBE_CLIENT);
+            let client = rest.is_some_and(|rest| rest.is_empty() || rest.starts_with("::"));
+            !client || *meta.level() == Level::ERROR
+        }));
     (
         Dispatch::new(subscriber),
         LogHandle {

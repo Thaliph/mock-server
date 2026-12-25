@@ -112,6 +112,11 @@ The controller keeps its last state, and tries again every 2 s. After a success,
 `mimic_mesh_ca_ready` is `1`, the authority is loaded: do nothing. If the line comes back, check the RBAC of the controller and
 the API server.
 
+**The log of the controller shows `mesh watch error` with `pods is forbidden`.** The ClusterRole of the controller does not have
+the rule on pods of this version, for example after an upgrade of the image only. The injection, the mocks and the mesh work
+without it. Upgrade the chart, or add `list` and `watch` on `pods` to the ClusterRole. The controller asks again each 10 s, so it
+needs no restart.
+
 **Sidecars log `egress pull failed`, and the status shows no pod.** The sidecars cannot reach the
 sidecar API of the controller. If the controller is Ready, look for a NetworkPolicy of the app
 namespace that blocks egress. Allow the egress of the injected pods to the Service `mimic-controller`

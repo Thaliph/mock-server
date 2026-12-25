@@ -5,13 +5,14 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use futures::StreamExt;
-use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind};
-use kube::runtime::WatchStreamExt;
-use kube::runtime::watcher::{self, Event};
+use kube::api::{ApiResource, DynamicObject, GroupVersionKind};
+use kube::runtime::watcher::{Config, Event};
 use mimic_core::discovery::redact::MAX_EXTRA_NAMES;
 use mimic_core::mock;
 pub use mimic_core::mock::{Effective, MockSettings, TcpPolicy};
 use mimic_core::proxy::tls::MAX_EXCLUDES;
+
+use crate::lenient;
 
 /// `(namespace, name, spec.deployment, spec.tls.exclude, spec.discovery.redact)` of a
 /// `MimicWorkload`.
@@ -496,9 +497,7 @@ pub async fn watch(client: kube::Client, cache: Arc<WorkloadCache>) {
         "v1alpha1",
         "MimicWorkload",
     ));
-    let api = Api::<DynamicObject>::all_with(client, &resource);
-    let mut events =
-        std::pin::pin!(watcher::watcher(api, watcher::Config::default()).default_backoff());
+    let mut events = std::pin::pin!(lenient::watch(client, &resource, Config::default()));
     let mut listing = WorkloadCache::new();
     while let Some(event) = events.next().await {
         match event {

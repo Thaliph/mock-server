@@ -159,7 +159,7 @@ sidecar's `MIMIC_DISCOVERY_*` tunables: their defaults apply.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `MIMIC_LOG` | `info` | Log filter (`tracing` syntax). |
+| `MIMIC_LOG` | `info` | Log filter (`tracing` syntax). No value shows the lines of `kube_client::client` under `ERROR`: they can hold whole objects of the cluster. |
 | `MIMIC_ADMIN_ADDR` | sidecar `0.0.0.0:15100`, controller `0.0.0.0:8081` | `/healthz`, `/readyz`, `/metrics`. |
 | `MIMIC_SHUTDOWN_GRACE` | `10s` | Maximum drain time after `SIGTERM` (`<n>s` or `<n>ms`). |
 

@@ -51,7 +51,7 @@ controller:
 # the same name in spec §10.2; invalid values exit the controller with 2.
 mesh:
   # false (the kill switch of the cluster): the controller serves no mesh view (404), watches nothing and asks
-  # for no Service, EndpointSlice, Deployment, MimicConfig or ReferenceGrant; sidecars keep today's relay.
+  # for no Service, EndpointSlice, Deployment, pod, MimicConfig or ReferenceGrant; sidecars keep today's relay.
   enabled: true
   # Name of the cluster in the view (MIMIC_CLUSTER_NAME).
   clusterName: local
