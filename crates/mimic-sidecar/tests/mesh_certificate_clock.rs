@@ -1,0 +1,152 @@
+//! The certificate client of the sidecar (spec §7.13 "Renewal") when the clock jumps. The client
+//! runs in the process of the test, with a clock that the test changes.
+
+#[path = "common/certificate_api.rs"]
+mod certificate_api;
+#[path = "common/mod.rs"]
+mod common;
+#[path = "common/mesh_api.rs"]
+mod mesh_api;
+
+use std::future::pending;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use certificate_api::{Answer, Authority, CertificateApi, at, certificate_api, leaf, unix_now};
+use common::{Logs, capture_logs};
+use mimic_core::mesh::tls::TlsMode;
+use mimic_sidecar::discovery::Target;
+use mimic_sidecar::mesh::MeshConfig;
+use mimic_sidecar::mesh::certificate::{CertificateClient, CertificateState};
+use tokio::time::{Instant, sleep};
+
+const HOUR: u64 = 3600;
+const EXPIRED: &str = "mesh certificate expired";
+
+struct Rig {
+    api: CertificateApi,
+    state: CertificateState,
+    /// Seconds between the clock of the client and the clock of the controller.
+    offset: Arc<AtomicI64>,
+    logs: Logs,
+    _token: tempfile::TempDir,
+}
+
+impl Rig {
+    async fn start(answer: impl Fn(usize, &[u8]) -> Answer + Send + Sync + 'static) -> Rig {
+        let logs = capture_logs();
+        let api = certificate_api(answer).await;
+        let token = tempfile::tempdir().unwrap();
+        let token_file = token.path().join("token");
+        std::fs::write(&token_file, "token").unwrap();
+        let config = MeshConfig {
+            enabled: true,
+            target: Some(Target {
+                url: format!("https://{}", api.addr),
+                ca: api.ca_pem.clone(),
+                server_name: None,
+                token_file,
+                workload: "pay".to_string(),
+            }),
+            ..MeshConfig::default()
+        };
+        let state = CertificateState::new(TlsMode::Permissive);
+        let offset = Arc::new(AtomicI64::new(0));
+        let ahead = offset.clone();
+        let clock = move || {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let ahead = ahead.load(Ordering::Relaxed);
+            let by = Duration::from_secs(ahead.unsigned_abs());
+            if ahead < 0 { now - by } else { now + by }
+        };
+        let client = CertificateClient::new(&config, state.clone())
+            .unwrap()
+            .unwrap()
+            .with_clock(Arc::new(clock), Duration::from_millis(50));
+        tokio::spawn(client.run(pending()));
+        Rig {
+            api,
+            state,
+            offset,
+            logs,
+            _token: token,
+        }
+    }
+
+    async fn requests(&self, count: usize, within: Duration) {
+        let end = Instant::now() + within;
+        while self.api.requests().len() < count {
+            assert!(Instant::now() < end, "no request {count} in {within:?}");
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn not_after(&self) -> u64 {
+        for _ in 0..250 {
+            if let Some(held) = self.state.current() {
+                return held.validity().not_after;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no certificate");
+    }
+}
+
+#[tokio::test]
+async fn mtl_09_a_clock_that_jumps_past_the_end_gives_one_line_and_a_renewal() {
+    const JUMP: u64 = 48 * HOUR;
+    let authority = Authority::new();
+    let rig = Rig::start(move |n, spki| {
+        let mut params = leaf(24 * HOUR);
+        if n > 0 {
+            // The clock of the controller had the later time before.
+            params.not_before = at(unix_now() + JUMP - HOUR);
+            params.not_after = at(unix_now() + JUMP + 24 * HOUR);
+        }
+        authority.answer(&params, spki)
+    })
+    .await;
+    let first = rig.not_after().await;
+    sleep(Duration::from_millis(1200)).await;
+    assert_eq!(rig.api.requests().len(), 1, "the renewal is hours away");
+    rig.offset.store(JUMP as i64, Ordering::Relaxed);
+    rig.requests(2, Duration::from_secs(2)).await;
+    sleep(Duration::from_millis(500)).await;
+    assert!(rig.not_after().await > first + 24 * HOUR);
+    assert_eq!(rig.logs.messages(EXPIRED).await.len(), 1);
+    // The new certificate has its own renewal time.
+    sleep(Duration::from_millis(1200)).await;
+    assert_eq!(rig.api.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn mtl_09_a_clock_that_is_wrong_for_good_gives_no_request_storm() {
+    let authority = Authority::new();
+    let rig = Rig::start(move |_, spki| authority.answer(&leaf(24 * HOUR), spki)).await;
+    let first = rig.not_after().await;
+    rig.offset.store(48 * HOUR as i64, Ordering::Relaxed);
+    rig.requests(2, Duration::from_secs(3)).await;
+    // The answers are refused: the retries come after 0.5 s, 1 s and 2 s at the least.
+    sleep(Duration::from_millis(3300)).await;
+    let count = rig.api.requests().len();
+    assert!((3..=4).contains(&count), "{count} requests");
+    assert_eq!(rig.not_after().await, first, "the certificate stays");
+    assert!(rig.state.ready());
+    assert_eq!(rig.logs.messages(EXPIRED).await.len(), 1);
+    let failed = rig.logs.messages("mesh certificate request failed").await;
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["error"], "answer refused: expired");
+}
+
+#[tokio::test]
+async fn mtl_09_a_clock_that_goes_back_changes_nothing() {
+    let authority = Authority::new();
+    let rig = Rig::start(move |_, spki| authority.answer(&leaf(24 * HOUR), spki)).await;
+    let first = rig.not_after().await;
+    rig.offset.store(-48 * HOUR as i64, Ordering::Relaxed);
+    sleep(Duration::from_millis(1500)).await;
+    assert_eq!(rig.api.requests().len(), 1);
+    assert_eq!(rig.not_after().await, first);
+    assert_eq!(rig.logs.messages(EXPIRED).await.len(), 0);
+}

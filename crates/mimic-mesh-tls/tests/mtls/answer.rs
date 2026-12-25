@@ -241,3 +241,22 @@ fn mtl_10_a_root_that_is_not_valid_yet_is_accepted() {
     let new = authority(|p| p.not_before = at(NOW + HOUR));
     assert_eq!(changed(&new, |_| {}), "accepted");
 }
+
+#[test]
+fn mtl_46_the_credentials_name_their_roots_and_the_one_that_signed() {
+    let valid = Authority::new();
+    let (other, expired) = (Authority::new(), authority(|p| p.not_after = at(NOW)));
+    let (own, second) = (valid.name(), other.name());
+    assert_eq!(own.len(), 16);
+    // The roots have one subject, so their order must not decide.
+    for (roots, names) in [
+        ([&expired, &other, &valid], [&second, &own]),
+        ([&valid, &expired, &other], [&own, &second]),
+    ] {
+        let key = MeshKey::generate().unwrap();
+        let roots = roots.map(|a| a.pem.as_str()).concat();
+        let held = Credentials::accept(&key, &valid.sign(&leaf(CART), &key), &roots, NOW).unwrap();
+        assert_eq!(held.root(), own);
+        assert_eq!(held.roots().iter().collect::<Vec<_>>(), names);
+    }
+}

@@ -30,6 +30,8 @@ pub struct Credentials {
     identity: Identity,
     validity: Validity,
     trust: Arc<Trust>,
+    /// The name of the root that signed the certificate.
+    root: String,
     certified: Arc<CertifiedKey>,
 }
 
@@ -65,10 +67,15 @@ impl Credentials {
             .check_caller(leaf, now)
             .and_then(|_| trust.check_receiver(leaf, &own, now))
             .map_err(|reason| reason.label())?;
+        let root = trust
+            .signer(leaf, now)
+            .ok_or(Reason::Untrusted.label())?
+            .to_string();
         Ok(Credentials {
             identity,
             validity,
             trust: Arc::new(trust),
+            root,
             certified: Arc::new(CertifiedKey::new(chain, key.signer.clone())),
         })
     }
@@ -79,6 +86,16 @@ impl Credentials {
 
     pub fn validity(&self) -> Validity {
         self.validity
+    }
+
+    /// The name of the root that signed the certificate: the first 16 hex characters of its SHA-256.
+    pub fn root(&self) -> &str {
+        &self.root
+    }
+
+    /// The names of the trusted roots, in the order of the answer. An expired root is not one.
+    pub fn roots(&self) -> &[String] {
+        self.trust.names()
     }
 
     /// The configuration of the inbound side: it accepts each application of the mesh, and

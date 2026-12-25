@@ -1,9 +1,9 @@
-//! MTL-08: the renewal time and the retry delays of the mesh certificate. MTL-20: the names of the
+//! MTL-08: the renewal time and the retry delays of the mesh certificate. MTL-11: the modes. MTL-20: the names of the
 //! reasons.
 
 use std::time::Duration;
 
-use super::tls::{Reason, renewal_delay, retry_delay};
+use super::tls::{Reason, TlsMode, renewal_delay, retry_delay};
 use crate::proxy::tls::Backoff;
 
 const NOW: u64 = 1_800_000_000;
@@ -94,5 +94,16 @@ fn mtl_20_the_reasons_have_the_names_of_the_metric() {
     ] {
         assert_eq!(reason.label(), name);
         assert_eq!(reason.to_string(), name);
+    }
+}
+
+#[test]
+fn mtl_11_the_modes_have_three_names() {
+    assert_eq!("off".parse(), Ok(TlsMode::Off));
+    assert_eq!("permissive".parse(), Ok(TlsMode::Permissive));
+    assert_eq!("strict".parse(), Ok(TlsMode::Strict));
+    for value in ["", "Off", "on", " off"] {
+        let refused = Err("expected off, permissive or strict");
+        assert_eq!(value.parse::<TlsMode>(), refused, "{value:?}");
     }
 }

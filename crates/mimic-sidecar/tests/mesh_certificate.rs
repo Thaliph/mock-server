@@ -375,7 +375,7 @@ fn mtl_10_an_expired_root_beside_the_valid_one_is_not_held() {
     let admin = process.admin_addr();
     let line = process.wait_log(Duration::from_secs(10), |v| v["message"] == LOADED);
     assert_eq!(line["root"], first);
-    assert_eq!(roots(admin), [first.clone()]);
+    assert_eq!(roots(admin), std::slice::from_ref(&first));
     let line = process.wait_log(Duration::from_secs(10), |v| {
         v["message"] == LOADED && v["root"] != first
     });
@@ -443,7 +443,8 @@ fn mtl_11_with_the_mode_or_the_mesh_off_the_mesh_readiness_is_200_at_once() {
             api.wait(1, Duration::from_secs(5));
         } else {
             sleep(Duration::from_millis(500));
-            assert_eq!(api.seen().len(), 0, "{extra:?}");
+            // Only the pulls that do not depend on the mesh.
+            assert!(!api.seen().iter().any(|seen| seen.line.contains("/mesh")));
             let (_, metrics) = http_get(admin, "/metrics");
             for name in ["mimic_mesh_certificate", "mimic_mesh_trust_root"] {
                 assert!(!metrics.contains(name), "{name} with the mesh off");

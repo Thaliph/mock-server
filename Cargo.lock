@@ -2108,6 +2108,7 @@ dependencies = [
  "mimic-core",
  "mimic-mesh-tls",
  "mimic-runtime",
+ "mimic-sidecar",
  "p256",
  "prometheus-client",
  "rand",
