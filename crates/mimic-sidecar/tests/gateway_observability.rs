@@ -276,29 +276,6 @@ Cookie: sid=canary-cookie-val\r\n\r\n",
         let _ = c.read_to_end(&mut sink).await;
     }
 
-    // GW-156: the refusals without a route count in both metrics.
-    let mut c = TcpStream::connect(addr).await.unwrap();
-    c.write_all(b"GET / HTTP/1.1\r\nHost: x.example.com\r\nHost: y.example.com\r\n\r\n")
-        .await
-        .unwrap();
-    let _ = c.read_to_end(&mut Vec::new()).await;
-    let encoded = metrics.encode();
-    for (reason, count) in [("no-route", 200.0), ("invalid-request", 1.0)] {
-        let reason = format!("reason=\"{reason}\"");
-        let labels = [
-            "service=\"shop/web-gw\"",
-            "route=\"none\"",
-            "backend=\"none\"",
-            "status_class=\"4xx\"",
-            reason.as_str(),
-        ];
-        assert_eq!(
-            counter_for(&encoded, "mimic_mesh_requests_total", &labels),
-            count,
-            "{reason}"
-        );
-    }
-
     // 3. Stream idle timeout writes access line with result: timeout, timeout: idle.
     let mut slow = TcpStream::connect(addr).await.unwrap();
     slow.write_all(b"GET /slow-idle HTTP/1.1\r\nHost: x.example.com\r\n\r\n")
@@ -721,6 +698,53 @@ async fn gw_72_http1_refusals_are_limited_per_reason_and_all_counted() {
     assert_eq!(refusals_logged(&lines, "unsupported"), 31);
     assert_eq!(requests_total(&rig, "5xx") - before_5xx, 31.0);
 
+    rig.gw.shutdown();
+    rig.gw.drain(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn gw_156_the_refusals_count_in_the_mesh_metrics() {
+    let _logs = capture_logs();
+    let port = free_port();
+    let view = x_example_view(port, vip(10));
+    let rig = Rig::start(port, view, BTreeMap::new(), TIMEOUT).await;
+    // The head reader refuses the first request, the edge check the second one.
+    for (head, count) in [
+        (
+            "GET / HTTP/1.1\r\nHost: a.example.com\r\nHost: b.example.com\r\n",
+            1,
+        ),
+        ("GET /a/../b HTTP/1.1\r\nHost: x.example.com\r\n", 1),
+        ("GET / HTTP/1.1\r\nHost: other.test\r\n", 20),
+    ] {
+        for _ in 0..count {
+            let mut client = TcpStream::connect(rig.addr).await.unwrap();
+            let head = format!("{head}Connection: close\r\n\r\n");
+            client.write_all(head.as_bytes()).await.unwrap();
+            let mut answer = Vec::new();
+            tokio::time::timeout(TIMEOUT, client.read_to_end(&mut answer))
+                .await
+                .expect("the connection closes")
+                .unwrap();
+            assert!(answer.starts_with(b"HTTP/1.1 40"));
+        }
+    }
+    let encoded = rig.metrics.encode();
+    for (reason, count) in [("invalid-request", 2.0), ("no-route", 20.0)] {
+        let reason = format!("reason=\"{reason}\"");
+        let labels = [
+            "service=\"shop/web-gw\"",
+            "route=\"none\"",
+            "backend=\"none\"",
+            "status_class=\"4xx\"",
+            reason.as_str(),
+        ];
+        assert_eq!(
+            counter_for(&encoded, "mimic_mesh_requests_total", &labels),
+            count,
+            "{reason}"
+        );
+    }
     rig.gw.shutdown();
     rig.gw.drain(Duration::from_secs(2)).await;
 }

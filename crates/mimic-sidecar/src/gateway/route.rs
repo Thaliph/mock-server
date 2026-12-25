@@ -23,8 +23,8 @@ use super::serve::{Gateway, PhaseGuard};
 use crate::exchange::{Ctx, Tracker};
 use crate::mesh::{
     INVALID_BACKEND, MeshBody, NO_BACKEND, Protocol, REDIRECT_BACKEND, RouteExec, answer,
-    execute_route, field_list, own_answer, redirect_answer, request_parts, strip_headers,
-    strip_hop_by_hop,
+    count_request, execute_route, field_list, own_answer, redirect_answer, request_parts,
+    strip_headers, strip_hop_by_hop,
 };
 
 const NO_ROUTE: (StatusCode, Reason) = (StatusCode::NOT_FOUND, Reason::NoRoute);
@@ -81,25 +81,32 @@ pub(crate) async fn handle(
     Ok(res)
 }
 
-/// The answer of a request that got no route: it counts in the two request metrics (`GW-156`).
+/// Counts a request that got no route in the mesh metrics (`GW-156`).
+pub(super) fn count_refusal(gateway: &Gateway, status: StatusCode, reason: Reason, began: Instant) {
+    let state = gateway.state();
+    let installed = state.current();
+    count_request(
+        state.env().router(),
+        installed.as_ref().map_or("none", |i| &i.view.gateway),
+        "none",
+        NO_BACKEND,
+        status,
+        Some(reason),
+        began,
+    );
+}
+
+/// The answer of a request that got no route.
 fn refuse(
     gateway: &Gateway,
     tracker: Tracker,
-    why: (StatusCode, Reason),
+    (status, reason): (StatusCode, Reason),
     close: bool,
     began: Instant,
 ) -> Response<MeshBody> {
-    let state = gateway.state();
-    let installed = state.current();
-    own_answer(
-        state.env().router(),
-        Some(tracker),
-        installed.as_ref().map_or("none", |i| &i.view.gateway),
-        ("none", NO_BACKEND),
-        why,
-        close,
-        began,
-    )
+    count_refusal(gateway, status, reason, began);
+    tracker.synthetic(status.as_u16(), reason);
+    answer(status, reason, close)
 }
 
 #[allow(clippy::too_many_arguments)]
