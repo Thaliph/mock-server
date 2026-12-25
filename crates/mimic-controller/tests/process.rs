@@ -1219,7 +1219,10 @@ fn mtl_05_two_controllers_share_the_authority_and_a_restart_keeps_it() {
         .flat_map(|process| process.lines().to_vec())
         .chain([metrics]);
     for text in texts {
-        assert!(!text.contains(secret) && !text.contains(encoded), "{text}");
+        assert!(
+            !text.contains(secret) && !text.contains(encoded),
+            "the key of the authority is in a line or a metric"
+        );
     }
     assert!(kube.state.lock().unwrap().unknown.is_empty());
 }

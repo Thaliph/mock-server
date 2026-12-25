@@ -73,6 +73,11 @@ mesh:
   # A sidecar without a view waits this long for its first one before it is ready (0s to 1m); handed to the
   # injected sidecars (MIMIC_MESH_STARTUP_WAIT).
   startupWait: 2s
+  # The encryption between injected pods (spec §7.13, MIMIC_MESH_TLS). It is not delivered yet, so `off` is the only
+  # value that the chart accepts. The controller already keeps its authority in the Secret <release>-mesh-ca, which
+  # Helm keeps on uninstall.
+  tls:
+    mode: "off"
 
 # Pod injection (spec §7.1). The sidecar image is `image` above.
 inject:

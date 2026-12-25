@@ -71,6 +71,7 @@ impl MeshConfig {
                 ));
             }
         };
+        tls_mode(env)?;
         let cluster = match env.optional("MIMIC_CLUSTER_NAME") {
             None => defaults.cluster,
             Some(name) if cluster_name(name) => name.to_string(),
@@ -168,6 +169,18 @@ impl MeshConfig {
             )?,
         })
     }
+}
+
+/// Checks `MIMIC_MESH_TLS`. The one value of today changes nothing, so there is nothing to keep
+/// (spec §7.13 "Values that are not delivered").
+fn tls_mode(env: &Env) -> Result<(), ConfigError> {
+    let reason = match env.optional("MIMIC_MESH_TLS") {
+        None | Some("off") => return Ok(()),
+        Some("permissive" | "strict") => "not delivered yet, expected off",
+        Some(_) => "expected off",
+    };
+    let value = env.optional("MIMIC_MESH_TLS").unwrap_or_default();
+    Err(ConfigError::invalid("MIMIC_MESH_TLS", value, reason))
 }
 
 /// A DNS-1123 label: also the form of `MIMIC_ENVIRONMENT` (#709).

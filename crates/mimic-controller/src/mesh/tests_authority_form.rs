@@ -209,7 +209,7 @@ fn mtl_06_only_the_signing_root_must_be_in_its_dates() {
 fn mtl_06_an_authority_that_a_sidecar_refuses_is_not_valid() {
     let own = Pki::new();
     for is_ca in [IsCa::NoCa, IsCa::ExplicitNoCa] {
-        let leaf = Pki::with(|p| p.is_ca = is_ca.clone());
+        let leaf = Pki::with(|p| p.is_ca = is_ca);
         assert_eq!(refusal(&data(&leaf, &[&leaf])), "a root is not a CA");
         assert_eq!(refusal(&data(&own, &[&own, &leaf])), "a root is not a CA");
     }

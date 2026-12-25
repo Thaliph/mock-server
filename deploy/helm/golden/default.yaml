@@ -102,6 +102,25 @@ metadata:
 automountServiceAccountToken: true
 
 ---
+# Source: mimic/templates/mesh-ca.yaml
+# The authority of the mesh certificates (spec §7.13): empty here, filled one time by the controller with the mesh on.
+# It is always rendered, and Helm keeps it: mesh.enabled=false, a rollback and an uninstall do not remove the
+# authority. The controller never creates a second one while the record on the TLS seed Secret exists.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mimic-mesh-ca
+  labels:
+    app.kubernetes.io/part-of: mimic
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/instance: mimic
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
+  annotations:
+    helm.sh/resource-policy: keep
+type: Opaque
+
+---
 # Source: mimic/templates/webhook.yaml
 # Admission webhook for pod injection (spec §7.1): the Secret the controller keeps its CA and
 # serving certificate in, the MutatingWebhookConfiguration (its caBundle is written by the
@@ -920,6 +939,11 @@ rules:
     resources: [secrets]
     resourceNames: [mimic-tls-ca]
     verbs: [get, update]
+  # Same for the Secret of the mesh authority (spec §7.13). Its record is an annotation on the TLS seed Secret.
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [mimic-mesh-ca]
+    verbs: [get, update]
 
 ---
 # Source: mimic/templates/rbac.yaml
@@ -1081,6 +1105,11 @@ spec:
             # The mesh view (spec §7.2, §10.2); off: no view is served (404) and nothing is watched.
             - name: MIMIC_MESH
               value: "on"
+            # The authority and the mode of the mesh certificates (spec §7.13).
+            - name: MIMIC_MESH_CA_SECRET
+              value: "mimic-mesh-ca"
+            - name: MIMIC_MESH_TLS
+              value: "off"
             - name: MIMIC_CLUSTER_NAME
               value: "local"
             - name: MIMIC_MESH_WATCH_TIMEOUT

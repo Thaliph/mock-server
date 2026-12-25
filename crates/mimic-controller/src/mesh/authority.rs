@@ -93,7 +93,7 @@ impl Reason {
 /// What the two Secrets ask for: a row of the table of §7.13 "States".
 enum Step {
     Create,
-    Sign(Authority),
+    Sign(Box<Authority>),
     Stop(Reason, &'static str),
 }
 
@@ -113,7 +113,7 @@ fn decide(secret: Option<&Secret>, record: Option<&str>, now: SystemTime) -> Ste
         (Some(Ok(authority)), Some(record)) if !authority.is_in(record) => {
             Step::Stop(Reason::UnknownRoot, "no trusted root is in the record")
         }
-        (Some(Ok(authority)), _) => Step::Sign(authority),
+        (Some(Ok(authority)), _) => Step::Sign(Box::new(authority)),
     }
 }
 
@@ -210,9 +210,6 @@ impl Keeper {
         &self,
         now: SystemTime,
     ) -> Result<Result<Authority, (Reason, &'static str)>, String> {
-        if SystemTime::UNIX_EPOCH < now {
-            return Err("not implemented".to_string());
-        }
         let (mut conflicts, mut created, mut confirmed) = (0, false, false);
         loop {
             // In this order: a record that is absent after the Secret was read empty proves that
@@ -242,11 +239,11 @@ impl Keeper {
                 Step::Sign(authority) => {
                     let new = authority.record();
                     if record == Some(new.as_str()) {
-                        return Ok(Ok(authority));
+                        return Ok(Ok(*authority));
                     }
                     annotations.insert(RECORD.to_string(), new);
                     if self.write(&self.config.record, &seed).await? {
-                        return Ok(Ok(authority));
+                        return Ok(Ok(*authority));
                     }
                     false
                 }

@@ -39,24 +39,115 @@ pub(crate) struct Authority {
 
 impl Authority {
     /// The data of the Secret of a new authority.
-    pub fn generate(_now: SystemTime) -> Result<Data, String> {
-        Err("not implemented".to_string())
+    pub fn generate(now: SystemTime) -> Result<Data, String> {
+        let mut params = CertificateParams::default();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "mimic mesh");
+        params
+            .distinguished_name
+            .push(DnType::OrganizationName, "mimic");
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        params.not_before = datetime(now - SKEW);
+        params.not_after = datetime(now + ROOT_LIFETIME);
+        let new = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+            .and_then(|key| Ok((params.self_signed(&key)?.pem(), key.serialize_pem())));
+        let (root, key) = new.map_err(|_| "cannot make a new authority")?;
+        Ok([
+            ("ca.crt", root.clone()),
+            ("ca.key", key),
+            ("roots.pem", root),
+        ]
+        .into_iter()
+        .map(|(name, pem)| (name.to_string(), ByteString(pem.into_bytes())))
+        .collect())
     }
 
     /// The authority in the `data` of the Secret, if it is valid at `now`.
-    pub fn from_data(_data: &Data, _now: SystemTime) -> Result<Authority, &'static str> {
-        Err("not implemented")
+    pub fn from_data(data: &Data, now: SystemTime) -> Result<Authority, &'static str> {
+        let text = |name: &str| {
+            data.get(name)
+                .and_then(|value| std::str::from_utf8(&value.0).ok())
+                .unwrap_or_default()
+        };
+        let roots = certificates(text("roots.pem"), MAX_ROOTS)
+            .ok_or("roots.pem does not hold 1 to 4 certificates")?;
+        let ca = certificates(text("ca.crt"), 1)
+            .ok_or("ca.crt does not hold one certificate")?
+            .remove(0);
+        if !roots.contains(&ca) {
+            return Err("ca.crt is not in roots.pem");
+        }
+        let (_, cert) = X509Certificate::from_der(&ca).map_err(|_| "ca.crt does not parse")?;
+        let key = KeyPair::from_pkcs8_pem_and_sign_algo(text("ca.key"), &PKCS_ECDSA_P256_SHA256)
+            .map_err(|_| "ca.key is not a PKCS#8 key of ECDSA P-256")?;
+        if key.subject_public_key_info() != cert.public_key().raw {
+            return Err("ca.key is not the key of ca.crt");
+        }
+        let authority = Authority {
+            issuer: Issuer::from_ca_cert_der(&ca, key).map_err(|_| "ca.crt cannot sign")?,
+            root: sha256_hex(&ca),
+            not_after: u64::try_from(cert.validity().not_after.timestamp()).unwrap_or(0),
+            trusted: roots.iter().map(|root| sha256_hex(root)).collect(),
+        };
+        if authority.expired(now) {
+            return Err("ca.crt expired");
+        }
+        authority.check(&cert, text("roots.pem"), now)?;
+        Ok(authority)
+    }
+
+    /// Signs a certificate and does the check of a sidecar on it, with the trusted `roots`. Thus an
+    /// authority that the sidecars refuse is never in use.
+    fn check(
+        &self,
+        ca: &X509Certificate,
+        roots: &str,
+        now: SystemTime,
+    ) -> Result<(), &'static str> {
+        const CANNOT: &str = "the authority cannot sign a certificate";
+        let key = MeshKey::generate().map_err(|_| CANNOT)?;
+        let identity = Identity::parse(CHECK_ID).ok_or(CANNOT)?;
+        let leaf = self
+            .sign(key.public_key(), &identity, now)
+            .map_err(|_| CANNOT)?;
+        // `rcgen` writes the name again: it does not keep each form of a name.
+        let (_, cert) = X509Certificate::from_der(leaf.der()).map_err(|_| CANNOT)?;
+        if cert.issuer().as_raw() != ca.subject().as_raw() {
+            return Err("ca.crt has a subject that the controller cannot write as an issuer");
+        }
+        Credentials::accept(&key, &leaf.pem(), roots, unix(now)).map(|_| ())
     }
 
     /// Certifies the key `public_key` (SubjectPublicKeyInfo, DER) for `identity`, in the form of
     /// §7.13 "Leaf certificate".
     pub fn sign(
         &self,
-        _public_key: &[u8],
-        _identity: &Identity,
-        _now: SystemTime,
+        public_key: &[u8],
+        identity: &Identity,
+        now: SystemTime,
     ) -> Result<Certificate, String> {
-        Err("not implemented".to_string())
+        let subject = p256_key(public_key)?;
+        let failed = |e: rcgen::Error| format!("certificate: {e}");
+        let mut bytes = [0_u8; 16];
+        rand::fill(&mut bytes);
+        let mut params = CertificateParams::default();
+        params.serial_number = Some(serial(bytes));
+        // The SAN is critical, because the subject is empty.
+        params.distinguished_name = DistinguishedName::new();
+        params.subject_alt_names = vec![SanType::URI(
+            identity.to_string().try_into().map_err(failed)?,
+        )];
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        params.not_before = datetime(now - SKEW);
+        params.not_after = datetime(now + LEAF_LIFETIME);
+        params.signed_by(&subject, &self.issuer).map_err(failed)
     }
 
     pub fn expired(&self, now: SystemTime) -> bool {
