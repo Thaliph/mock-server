@@ -27,8 +27,8 @@ use x509_parser::time::ASN1Time;
 
 use crate::reason::{failure_reason, refusal};
 
-/// The most roots of an answer (spec §7.13 "The mesh authority").
-const MAX_ROOTS: usize = 4;
+/// The most trusted roots of the authority, and thus of an answer (spec §7.13 "The mesh authority").
+pub const MAX_ROOTS: usize = 4;
 
 /// What a process trusts: the roots of the authority, and its own trust domain.
 pub struct Trust {
@@ -150,7 +150,7 @@ fn unix(now: u64) -> UnixTime {
 }
 
 /// The 1 to `max` certificates of `pem`. `None` for another number, or if the PEM is not valid.
-pub(crate) fn certificates(pem: &str, max: usize) -> Option<Vec<CertificateDer<'static>>> {
+pub fn certificates(pem: &str, max: usize) -> Option<Vec<CertificateDer<'static>>> {
     let certificates: Vec<_> = CertificateDer::pem_slice_iter(pem.as_bytes())
         .take(max + 1)
         .collect::<Result<_, _>>()

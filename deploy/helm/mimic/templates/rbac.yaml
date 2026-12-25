@@ -137,6 +137,13 @@ rules:
     resources: [secrets]
     resourceNames: [{{ include "mimic.tlsCaSecret" . }}]
     verbs: [get, update]
+  {{- if .Values.mesh.enabled }}
+  # Same for the Secret of the mesh authority (spec §7.13). Its record is an annotation on the TLS seed Secret.
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [{{ include "mimic.meshCaSecret" . }}]
+    verbs: [get, update]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

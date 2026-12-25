@@ -149,6 +149,9 @@ fn check_form(cert: &X509Certificate) -> Result<(Identity, Validity), &'static s
     let identity = identity(cert)
         .filter(|_| critical)
         .ok_or("the SAN is not one critical SPIFFE ID")?;
+    if !matches!(cert.basic_constraints(), Ok(Some(ext)) if !ext.value.ca) {
+        return Err("the basic constraints are not CA:FALSE");
+    }
     let digital_signature = KeyUsage { flags: 1 };
     if !matches!(cert.key_usage(), Ok(Some(ext)) if *ext.value == digital_signature) {
         return Err("the key usage is not digitalSignature");

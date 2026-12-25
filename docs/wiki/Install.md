@@ -184,7 +184,7 @@ helm install mimic oci://ghcr.io/thaliph/charts/mimic --version 1.0.0-beta.1.rc.
 What the release creates in its namespace: the controller Deployment (2 replicas), Service
 (ports 8081 admin, 8443 webhook, 8444 sidecar API), PodDisruptionBudget (`maxUnavailable: 1`),
 Valkey StatefulSet and Service, the NetworkPolicies, the Secrets `<release>-valkey` (random
-password), `<release>-webhook-tls` and `<release>-tls-ca` (both filled by the controller), RBAC, and,
+password), `<release>-webhook-tls`, `<release>-tls-ca` and `<release>-mesh-ca` (filled by the controller), RBAC, and,
 cluster-wide, the CRDs, the `MutatingWebhookConfiguration` `<release>-injector` and a
 `ValidatingAdmissionPolicy` that lets the controller change nothing in that configuration except its
 `caBundle`.
@@ -284,6 +284,16 @@ A pod label `mimic.platform.io/inject: disabled` always opts a pod out. The full
 helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version <new-version> -n mimic-system
 ```
 
+> **Warning: do not use these options of Helm.** Before each upgrade, make a
+> [backup](Operations#back-up-the-authorities) of the Secrets of the controller.
+>
+> - **`helm upgrade --force` and `helm rollback --force`** (`--force-replace` in Helm 4). They replace the Secrets of
+>   the controller with empty ones. The controller then creates new keys without an error. Running sidecars pass TLS
+>   through until you restart their pods.
+> - **`helm upgrade --cleanup-on-fail`.** If the first upgrade to a version with the Secret `mimic-mesh-ca` fails, Helm
+>   can delete this new Secret. The controller then writes `mesh authority not ready` with the `reason` `missing`, until
+>   you [restore the authority](Operations#restore-the-authority-of-the-mesh).
+
 There is no upgrade from the legacy `v0.1.0`: uninstall it and install fresh. Roll back only out of mock: switch
 every `MimicWorkload` back to `discovery` before a `helm rollback`, or recreated pods forward for real.
 Running pods keep the sidecar version they were created with; `rollout restart` them to pick up a new
@@ -371,6 +381,7 @@ If you changed the Pod Security level of the namespace for mimic, set the old le
 |---|---|
 | The CRDs, and with them each `MimicWorkload`, `MimicConfig` and `MimicLoadTest` (`helm.sh/resource-policy: keep`) | `kubectl delete crd --ignore-not-found mimicworkloads.mimic.platform.io mimicconfigs.mimic.platform.io mimicloadtests.mimic.platform.io` |
 | The Secrets that the chart created: `mimic-valkey`, and `mimic-valkey-exporter` and `mimic-grafana-admin` if you enabled them | `kubectl -n mimic-system delete secret --ignore-not-found mimic-valkey mimic-valkey-exporter mimic-grafana-admin` |
+| The Secret `mimic-mesh-ca`: the authority of the [mesh](Mesh), with its private key | `kubectl -n mimic-system delete secret --ignore-not-found mimic-mesh-ca` |
 | The PVC of Valkey (three with `valkey.ha.enabled`) | `kubectl -n mimic-system delete pvc --ignore-not-found data-mimic-valkey-0 data-mimic-valkey-1 data-mimic-valkey-2` |
 | The namespace `mimic-system` | `kubectl delete namespace mimic-system`, if it holds nothing else |
 
@@ -378,6 +389,10 @@ The TLS seed Secret `<release>-tls-ca` is deleted with the release. A later inst
 release name and namespace adopts the kept CRDs, and a kept password Secret keeps the kept PVC
 readable. Emptying or recreating the seed rotates every deployment's root CA: running sidecars then
 pass TLS through until their pods are recreated.
+
+**Why Helm keeps `mimic-mesh-ca`.** An uninstall by mistake must not replace the authority of the mesh. A later install
+with the same release name and namespace uses this Secret again. If you do not install mimic again, delete it: it holds
+a private key. If you delete the namespace, you also delete the Secret.
 
 ## Next
 

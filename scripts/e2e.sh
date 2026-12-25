@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end checks on kind (FMM-02, FMM-03, MSH-28, CHT-08, NON-08, MON-02, MON-21, FND-08, FND-09, INJ-11..INJ-17, INJ-23, PRX-14, TLS-24..TLS-26, DSC-20, DSC-22, CTL-19..CTL-21, UI-11, UI-12, UI-14, EGR-19, SHR-19, SHR-20, PUL-19, GRP-28, GRP-35, GRP-46, GRP-63, MCK-19, LDT-16, LDT-19 E, ADM-61 via scripts/e2e-load.sh --suite).
+# End-to-end checks on kind (FMM-02, FMM-03, MSH-28, CHT-08, NON-08, MON-02, MON-21, FND-08, FND-09, INJ-11..INJ-17, INJ-23, PRX-14, TLS-24..TLS-26, DSC-20, DSC-22, CTL-19..CTL-21, UI-11, UI-12, UI-14, EGR-19, SHR-19, SHR-20, PUL-19, GRP-28, GRP-35, GRP-46, GRP-63, MCK-19, MTL-49, LDT-16, LDT-19 E, ADM-61 via scripts/e2e-load.sh --suite).
 # Idempotent:
 # reuses the cluster if it exists; the scenario namespaces are recreated on each run.
 #
@@ -258,8 +258,8 @@ trap cleanup EXIT
 
 install() {
   # The injector must use the images under test too: otherwise injected pods pull the chart's default
-  # mimic-init tag from the registry. Extra arguments are further helm flags.
-  helm upgrade --install "$RELEASE" deploy/helm/mimic -n "$NS" \
+  # mimic-init tag from the registry. Extra arguments are further helm flags. INSTALL_CHART: another chart directory.
+  helm upgrade --install "$RELEASE" "${INSTALL_CHART:-deploy/helm/mimic}" -n "$NS" \
     --set image.repository="$repo" --set image.tag="$tag" --set image.pullPolicy=Never \
     --set inject.initImage.repository="$init_repo" --set inject.initImage.tag="$init_tag" \
     "$@" --wait --timeout 4m && wait_for 60 controller_settled "$NS"
@@ -1869,6 +1869,15 @@ seed0=$(seed_of)
 CAN_ID=tls_24 can yes "get the TLS seed Secret" get secret/$RELEASE-tls-ca -n "$NS"
 CAN_ID=tls_24 can yes "update the TLS seed Secret" update secret/$RELEASE-tls-ca -n "$NS"
 CAN_ID=tls_24 can no "get another Secret" get secret/some-other -n "$NS"
+CAN_ID=mtl_49 can yes "get the Secret of the mesh authority" get secret/$RELEASE-mesh-ca -n "$NS"
+CAN_ID=mtl_49 can yes "update the Secret of the mesh authority" update secret/$RELEASE-mesh-ca -n "$NS"
+CAN_ID=mtl_49 can no "patch the Secret of the mesh authority" patch secret/$RELEASE-mesh-ca -n "$NS"
+CAN_ID=mtl_49 can no "delete the Secret of the mesh authority" delete secret/$RELEASE-mesh-ca -n "$NS"
+for mtl_49_resource in serviceaccounts replicasets.apps statefulsets.apps rollouts.argoproj.io; do
+  for mtl_49_verb in get list watch create update patch delete; do
+    CAN_ID=mtl_49 can no "$mtl_49_verb $mtl_49_resource" "$mtl_49_verb" "$mtl_49_resource" -A
+  done
+done
 admin_forward
 curl -fs localhost:18081/metrics | grep '^mimic_tls_seed_loaded 1' >/dev/null || fail "tls_24: mimic_tls_seed_loaded is not 1"
 exclude_max=$(seq -s, -f 'h%g.example.test' 0 256)
@@ -4791,6 +4800,47 @@ for p in $non08_pods; do
 done
 kubectl delete namespace non-08 non-08-client --wait=false >/dev/null
 
+log "mtl_49: the mesh authority stays the same after upgrades with mesh.enabled=false, then true, and with a chart without its Secret"
+# mtl_49_roots: the root in the lines `mesh authority loaded` of the controller pods, one line for each different root.
+mtl_49_roots() {
+  local p
+  for p in $(kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o name); do
+    kubectl -n "$NS" logs "$p" | jq -Rr 'fromjson? | select(.message == "mesh authority loaded") | .root'
+  done | sort -u
+}
+# mtl_49_data: a digest of the Secret. The key is never printed.
+mtl_49_data() { kubectl -n "$NS" get secret $RELEASE-mesh-ca -o json | jq -cS .data | sha256sum; }
+mtl_49_loaded() { [[ $(mtl_49_roots) =~ ^[0-9a-f]{16}$ ]]; }
+mtl_49_kept() { # mtl_49_kept <change>: the controller pods, which are new, load the first authority
+  wait_for 60 controller_settled "$NS" || fail "mtl_49: a stopping controller pod did not go away after $1"
+  wait_for 60 mtl_49_loaded || fail "mtl_49: no single root in the logs of the controller after $1: $(mtl_49_roots | tr '\n' ' ')"
+  [[ $(mtl_49_roots) == "$mtl_49_root" ]] || fail "mtl_49: $1 changed the root of the mesh"
+  [[ $(mtl_49_data) == "$mtl_49_secret" ]] || fail "mtl_49: $1 changed the Secret of the mesh authority"
+}
+wait_for 60 mtl_49_loaded || fail "mtl_49: the controller loaded no mesh authority: $(mtl_49_roots | tr '\n' ' ')"
+mtl_49_root=$(mtl_49_roots)
+mtl_49_secret=$(mtl_49_data)
+[[ $(kubectl -n "$NS" get secret $RELEASE-mesh-ca -o json | jq -c '.data | keys') == '["ca.crt","ca.key","roots.pem"]' ]] \
+  || fail "mtl_49: the Secret of the mesh authority does not have its three keys"
+[[ $(kubectl -n "$NS" get secret $RELEASE-tls-ca -o json | jq -r '.metadata.annotations["mimic.platform.io/mesh-roots"]') == "$mtl_49_root"* ]] \
+  || fail "mtl_49: the record does not hold the root of the mesh"
+install --set mesh.enabled=false || fail "mtl_49: helm upgrade with mesh.enabled=false"
+[[ $(mtl_49_data) == "$mtl_49_secret" ]] || fail "mtl_49: mesh.enabled=false changed the Secret of the mesh authority"
+[[ -z $(mtl_49_roots) ]] || fail "mtl_49: the controller loads the mesh authority with mesh.enabled=false"
+CAN_ID=mtl_49 can no "get the Secret of the mesh authority with mesh.enabled=false" get secret/$RELEASE-mesh-ca -n "$NS"
+install || fail "mtl_49: helm upgrade with the mesh on again"
+mtl_49_kept "mesh.enabled=false, then true"
+# A rollback to a release before this Secret: a copy of the chart without it. The Deployment is the same, so only a
+# restart gives new pods.
+cp -r deploy/helm/mimic "$WORK/mtl-49-chart"
+rm "$WORK/mtl-49-chart/templates/mesh-ca.yaml"
+INSTALL_CHART=$WORK/mtl-49-chart install || fail "mtl_49: helm upgrade to a chart without the Secret"
+[[ $(mtl_49_data) == "$mtl_49_secret" ]] || fail "mtl_49: a chart without the Secret changed it"
+install || fail "mtl_49: helm upgrade after a chart without the Secret"
+kubectl -n "$NS" rollout restart deploy/$RELEASE-controller >/dev/null
+kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m >/dev/null
+mtl_49_kept "a chart without the Secret, then an upgrade"
+
 log "inj_23: helm uninstall leaves the CRD and a MimicWorkload; a reinstall with the same release name keeps it"
 kubectl apply -f - >/dev/null <<YAML
 apiVersion: mimic.platform.io/v1alpha1
@@ -4800,6 +4850,7 @@ spec: {deployment: api}
 YAML
 helm uninstall "$RELEASE" -n "$NS" --wait --timeout 4m >/dev/null || fail "inj_23: helm uninstall failed"
 kubectl -n "$NS" get secret $RELEASE-tls-ca >/dev/null 2>&1 && fail "tls_24: helm uninstall left the TLS seed Secret"
+[[ $(mtl_49_data) == "$mtl_49_secret" ]] || fail "mtl_49: helm uninstall did not keep the Secret of the mesh authority"
 kubectl get crd mimicworkloads.mimic.platform.io >/dev/null 2>&1 || fail "inj_23: the CRD was removed by helm uninstall"
 [[ $(kubectl -n default get mimicworkload kept -o jsonpath='{.spec.deployment}' 2>/dev/null) == api ]] \
   || fail "inj_23: the MimicWorkload was removed by helm uninstall"
@@ -4807,6 +4858,7 @@ install || fail "inj_23: reinstall with the same release name failed"
 kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m
 [[ $(kubectl -n default get mimicworkload kept -o jsonpath='{.spec.deployment}' 2>/dev/null) == api ]] \
   || fail "inj_23: the MimicWorkload was not kept by the reinstall"
+mtl_49_kept "helm uninstall, then an install"
 kubectl -n default delete mimicworkload kept --ignore-not-found >/dev/null
 }
 

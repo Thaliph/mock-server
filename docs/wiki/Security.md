@@ -63,10 +63,10 @@ Controller (ClusterRole / Role):
 | `gateways`, `gatewayclasses`, `gateway.networking.k8s.io`, cluster-wide (when `gateway.enabled`) | `get`, `list`, `watch` |
 | `gatewayclasses/status`, cluster-wide (when `gateway.enabled`) | `patch` |
 | `gateways/status`, `deployments`, `services`, `poddisruptionbudgets`, only in the namespaces of `gateway.namespaces` (when `gateway.enabled`) | `patch` on `gateways/status` (server-side apply, field manager `mimic-gateway`); `get`, `create`, `patch`, `delete` on the objects (see [Gateway](#gateway)) |
-| Secrets, only `<release>-webhook-tls` and `<release>-tls-ca` in its namespace | `get`, `update` |
+| Secrets, only `<release>-webhook-tls`, `<release>-tls-ca` and, when `mesh.enabled`, `<release>-mesh-ca` in its namespace | `get`, `update` |
 
-No access to pods, ReplicaSets or other Secrets, no `create`, `update` or `delete` on any Gateway API object and nothing on `customresourcedefinitions`. Without `gateway.enabled` there is no write on Deployments and nothing on `gateways` or `gatewayclasses`. RBAC cannot narrow the `httproutes/status` patch to mimic's entries: the controller changes only `status.parents[]` entries of `controllerName: mimic.platform.io/mesh`, but a compromised controller could rewrite the status (never the `spec`) of any route. The mesh view a sidecar fetches holds the Services of its own namespace and the destinations its `MimicConfig` declares in a namespace that consents with a `ReferenceGrant`; a pod reads its own deployment's view only, and no Secret, label or annotation reaches a view. Whoever can `exec`/`get` the two Secrets
-or the controller pods can obtain the TLS seed: restrict that access. Whoever can use `pods/portforward`
+No access to pods, ReplicaSets or other Secrets, no `create`, `update` or `delete` on any Gateway API object and nothing on `customresourcedefinitions`. Without `gateway.enabled` there is no write on Deployments and nothing on `gateways` or `gatewayclasses`. RBAC cannot narrow the `httproutes/status` patch to mimic's entries: the controller changes only `status.parents[]` entries of `controllerName: mimic.platform.io/mesh`, but a compromised controller could rewrite the status (never the `spec`) of any route. The mesh view a sidecar fetches holds the Services of its own namespace and the destinations its `MimicConfig` declares in a namespace that consents with a `ReferenceGrant`; a pod reads its own deployment's view only, and no Secret, label or annotation reaches a view. Whoever can `exec`/`get` these Secrets
+or the controller pods can obtain the TLS seed and the key of the mesh authority: restrict that access. Whoever can use `pods/portforward`
 in the release namespace can read every discovered report.
 
 ## Mesh
