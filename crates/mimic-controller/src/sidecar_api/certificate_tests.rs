@@ -1,6 +1,7 @@
 //! MTL-02 to MTL-04, MTL-06, MTL-13, MTL-46 and MTL-57: `POST /v1/mesh/certificate` (spec §7.13),
 //! in-process, with a fake `TokenReview` and a pod cache that the test fills.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use axum::http::Request;
@@ -20,7 +21,7 @@ use super::tests::{Reviews, api};
 use super::vm_tests::{unique, valkey_url};
 use super::*;
 use crate::certs;
-use crate::mesh::authority::{Authority, AuthorityMetrics, AuthoritySlot};
+use crate::mesh::authority::{Authority, AuthoritySlot};
 use crate::mesh::tests_authority_form::{Pki, at, data, key_ids};
 use crate::mesh::{Event, Hub, MeshConfig, MeshMetrics, Pod};
 use crate::store::{StoreConfig, StoreMetrics};
@@ -74,7 +75,7 @@ fn setup() -> Setup {
         authority: slot.clone(),
         trust_domain: TrustDomain::new("mesh.example").unwrap(),
         gateway_namespaces: ["shop", "mimic-system"].map(str::to_string).into(),
-        answers: AuthorityMetrics::register(metrics.registry_mut()).certificates,
+        metrics: CertificateMetrics::register(metrics.registry_mut()),
     });
     Setup {
         api,
@@ -607,6 +608,26 @@ async fn mtl_46_each_answer_has_one_line_and_one_count() {
     put(&s, "shop", "p", pod("a", Some("cart"), "cart-1"));
     put(&s, "shop", "none", pod("a", None, "cart-1"));
     let rig = Rig::of(s);
+    // Each series exists before the first answer, and no answer makes another one.
+    let counts = || {
+        let text = rig.metrics.encode();
+        let series = text.lines().filter_map(|line| {
+            let line = line.strip_prefix("mimic_mesh_certificates_total{result=\"")?;
+            let (result, count) = line.split_once("\"} ")?;
+            Some((result.to_string(), count.parse::<u64>().unwrap()))
+        });
+        series.collect::<BTreeMap<_, _>>()
+    };
+    let results = [
+        ("ok", 1),
+        ("invalid", 2),
+        ("unauthorized", 1),
+        ("forbidden", 1),
+        ("unavailable", 3),
+        ("rate_limited", 1),
+    ];
+    let expected = results.map(|(result, n)| (result.to_string(), n));
+    assert_eq!(counts(), expected.clone().map(|(name, _)| (name, 0)).into());
     let good = token("shop", "p", "a");
     assert_eq!(rig.refusal(&good).await.0, 200);
     let empty = String::new();
@@ -660,18 +681,8 @@ async fn mtl_46_each_answer_has_one_line_and_one_count() {
     assert_eq!(got[..got.len().min(8)], want[..8]);
     assert!(got.len() == 8 || got[8..] == want[8..], "{got:?}");
 
+    assert_eq!(counts(), expected.into());
     let text = rig.metrics.encode();
-    for (result, n) in [
-        ("ok", 1),
-        ("invalid", 2),
-        ("unauthorized", 1),
-        ("forbidden", 1),
-        ("unavailable", 3),
-        ("rate_limited", 1),
-    ] {
-        let line = format!("mimic_mesh_certificates_total{{result=\"{result}\"}} {n}");
-        assert!(text.lines().any(|l| l == line), "{result}");
-    }
     let requests =
         format!("mimic_sidecar_api_requests_total{{endpoint=\"{URI}\",result=\"ok\"}} 1");
     assert!(text.lines().any(|l| l == requests));

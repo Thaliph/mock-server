@@ -674,22 +674,9 @@ async fn mtl_06_each_60_s_the_controller_reads_the_secret_again() {
         .filter(|l| !l.starts_with('#'))
         .map(|l| l.split(' ').next().unwrap())
         .collect();
-    let answers = [
-        "forbidden",
-        "invalid",
-        "ok",
-        "rate_limited",
-        "unauthorized",
-        "unavailable",
-    ]
-    .map(|result| format!("mesh_certificates_total{{result=\"{result}\"}}"));
-    let mut samples = samples;
-    samples.sort_unstable();
-    let gauges = ["mesh_ca_expiry_timestamp_seconds", "mesh_ca_ready"];
-    let answers = answers.iter().map(String::as_str);
     assert_eq!(
         samples,
-        gauges.into_iter().chain(answers).collect::<Vec<_>>()
+        ["mesh_ca_ready", "mesh_ca_expiry_timestamp_seconds"]
     );
     assert_no_key(&text, &ca);
 }

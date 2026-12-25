@@ -54,7 +54,7 @@ mod mesh;
 pub mod vm;
 
 pub use admission::{BodyBudget, RateLimiter, ReviewCache};
-pub use certificate::Certificates;
+pub use certificate::{CertificateMetrics, Certificates};
 pub use egress::Cache as EgressCache;
 pub use egress::Logged as EgressLogged;
 pub use local::LocalToken;
@@ -507,11 +507,48 @@ pub fn router(api: Arc<SidecarApi>) -> Router {
         .with_state(api)
 }
 
+/// The `result` label of the log line and metric of a refusal.
+#[derive(Clone, Copy)]
+enum Refused {
+    Unauthenticated,
+    Forbidden,
+    NotFound,
+    Invalid,
+    TooLarge,
+    PushLimit,
+    DeploymentLimit,
+    EgressLimit,
+    WatchLimit,
+    RateLimited,
+    Unavailable,
+    /// A stored object that is not readable.
+    Error,
+}
+
+impl Refused {
+    fn label(self) -> &'static str {
+        match self {
+            Refused::Unauthenticated => "unauthenticated",
+            Refused::Forbidden => "forbidden",
+            Refused::NotFound => "not_found",
+            Refused::Invalid => "invalid",
+            Refused::TooLarge => "too_large",
+            Refused::PushLimit => "push_limit",
+            Refused::DeploymentLimit => "deployment_limit",
+            Refused::EgressLimit => "egress_limit",
+            Refused::WatchLimit => "watch_limit",
+            Refused::RateLimited => "rate_limited",
+            Refused::Unavailable => "unavailable",
+            Refused::Error => "error",
+        }
+    }
+}
+
 /// Why a request was refused: the status and the `result` label of the log line and metric.
 #[derive(Clone, Copy)]
 struct Refusal {
     status: StatusCode,
-    result: &'static str,
+    result: Refused,
     /// The value of `Retry-After`, in seconds.
     retry: Option<&'static str>,
     /// For `invalid`, why: a fixed string, never part of the request.
@@ -527,7 +564,7 @@ impl Refusal {
     }
 }
 
-const fn refusal(status: StatusCode, result: &'static str) -> Refusal {
+const fn refusal(status: StatusCode, result: Refused) -> Refusal {
     Refusal {
         status,
         result,
@@ -536,25 +573,26 @@ const fn refusal(status: StatusCode, result: &'static str) -> Refusal {
     }
 }
 
-const UNAUTHENTICATED: Refusal = refusal(StatusCode::UNAUTHORIZED, "unauthenticated");
-const FORBIDDEN: Refusal = refusal(StatusCode::FORBIDDEN, "forbidden");
-const NOT_FOUND: Refusal = refusal(StatusCode::NOT_FOUND, "not_found");
-const TOO_LARGE: Refusal = refusal(StatusCode::PAYLOAD_TOO_LARGE, "too_large");
-const PUSH_LIMIT: Refusal = refusal(StatusCode::INSUFFICIENT_STORAGE, "push_limit");
-const DEPLOYMENT_LIMIT: Refusal = refusal(StatusCode::INSUFFICIENT_STORAGE, "deployment_limit");
+const UNAUTHENTICATED: Refusal = refusal(StatusCode::UNAUTHORIZED, Refused::Unauthenticated);
+const FORBIDDEN: Refusal = refusal(StatusCode::FORBIDDEN, Refused::Forbidden);
+const NOT_FOUND: Refusal = refusal(StatusCode::NOT_FOUND, Refused::NotFound);
+const TOO_LARGE: Refusal = refusal(StatusCode::PAYLOAD_TOO_LARGE, Refused::TooLarge);
+const PUSH_LIMIT: Refusal = refusal(StatusCode::INSUFFICIENT_STORAGE, Refused::PushLimit);
+const DEPLOYMENT_LIMIT: Refusal =
+    refusal(StatusCode::INSUFFICIENT_STORAGE, Refused::DeploymentLimit);
 const RATE_LIMITED: Refusal = Refusal {
     retry: Some("1"),
-    ..refusal(StatusCode::TOO_MANY_REQUESTS, "rate_limited")
+    ..refusal(StatusCode::TOO_MANY_REQUESTS, Refused::RateLimited)
 };
 const UNAVAILABLE: Refusal = Refusal {
     retry: Some("1"),
-    ..refusal(StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    ..refusal(StatusCode::SERVICE_UNAVAILABLE, Refused::Unavailable)
 };
 
 const fn invalid(reason: &'static str) -> Refusal {
     Refusal {
         reason: Some(reason),
-        ..refusal(StatusCode::BAD_REQUEST, "invalid")
+        ..refusal(StatusCode::BAD_REQUEST, Refused::Invalid)
     }
 }
 
@@ -792,7 +830,7 @@ impl SidecarApi {
         let outcome = self
             .authorize_and_sign(headers, peer, body, &mut caller)
             .await;
-        let result = outcome.as_ref().map_or_else(|r| r.result, |_| "ok");
+        let result = outcome.as_ref().map_or_else(|r| r.result.label(), |_| "ok");
         let reason = outcome.as_ref().err().and_then(|r| r.reason);
         self.record(ENDPOINT, &caller, result, reason);
         match outcome {
@@ -877,7 +915,7 @@ impl SidecarApi {
         let result = match &outcome {
             Ok(Outcome::Applied) => "ok",
             Ok(Outcome::Duplicate) => "duplicate",
-            Err(refusal) => refusal.result,
+            Err(refusal) => refusal.result.label(),
         };
         let reason = outcome.as_ref().err().and_then(|r| r.reason);
         self.record(REPORT_ENDPOINT, &caller, result, reason);

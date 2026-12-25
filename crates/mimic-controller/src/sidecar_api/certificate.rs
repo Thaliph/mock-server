@@ -27,8 +27,59 @@ pub struct Certificates {
     pub trust_domain: TrustDomain,
     /// `MIMIC_GATEWAY_NAMESPACES`.
     pub gateway_namespaces: BTreeSet<String>,
-    /// `mimic_mesh_certificates_total`.
-    pub answers: Family<Labels, Counter>,
+    pub metrics: CertificateMetrics,
+}
+
+/// `mimic_mesh_certificates_total{result}`: the answers of the certificate routes.
+#[derive(Clone)]
+pub struct CertificateMetrics(Family<Labels, Counter>);
+
+impl CertificateMetrics {
+    /// The values of `result`.
+    const RESULTS: [&str; 6] = [
+        "ok",
+        "invalid",
+        "unauthorized",
+        "forbidden",
+        "unavailable",
+        "rate_limited",
+    ];
+
+    pub fn register(registry: &mut Registry) -> CertificateMetrics {
+        let answers = Family::default();
+        // Each series exists from the start, so a rate has a first value.
+        for result in CertificateMetrics::RESULTS {
+            let _ = answers.get_or_create(&label("result", result));
+        }
+        registry.register(
+            "mesh_certificates",
+            "Answers of the certificate routes of the mesh, by result",
+            answers.clone(),
+        );
+        CertificateMetrics(answers)
+    }
+
+    /// Counts a certificate (`None`) or a refusal.
+    fn count(&self, refused: Option<Refused>) {
+        let result = match refused {
+            None => "ok",
+            Some(Refused::Invalid | Refused::TooLarge) => "invalid",
+            Some(Refused::Unauthenticated) => "unauthorized",
+            Some(Refused::Forbidden) => "forbidden",
+            Some(Refused::RateLimited) => "rate_limited",
+            Some(Refused::Unavailable) => "unavailable",
+            // No certificate route gives these results. A new one must have its place here.
+            Some(
+                Refused::NotFound
+                | Refused::PushLimit
+                | Refused::DeploymentLimit
+                | Refused::EgressLimit
+                | Refused::WatchLimit
+                | Refused::Error,
+            ) => "unavailable",
+        };
+        self.0.get_or_create(&label("result", result)).inc();
+    }
 }
 
 struct Certificate {
@@ -49,17 +100,6 @@ impl Certificates {
             application: Application::new(namespace, name)?,
         })
     }
-
-    /// Counts an answer by the result of its log line.
-    fn count(&self, result: &str) {
-        let result = match result {
-            "ok" | "forbidden" | "rate_limited" => result,
-            "unauthenticated" => "unauthorized",
-            "invalid" | "too_large" => "invalid",
-            _ => "unavailable",
-        };
-        self.answers.get_or_create(&label("result", result)).inc();
-    }
 }
 
 impl SidecarApi {
@@ -77,10 +117,15 @@ impl SidecarApi {
         let outcome = self
             .authorize_and_certify(certificates, headers, peer, body, &mut caller)
             .await;
-        let result = outcome.as_ref().map_or_else(|r| r.result, |_| "ok");
+        let refused = outcome.as_ref().err().map(|r| r.result);
         let reason = outcome.as_ref().err().and_then(|r| r.reason);
-        certificates.count(result);
-        self.record(ENDPOINT, &caller, result, reason);
+        certificates.metrics.count(refused);
+        self.record(
+            ENDPOINT,
+            &caller,
+            refused.map_or("ok", Refused::label),
+            reason,
+        );
         match outcome {
             Ok(Certificate { leaf, roots }) => {
                 Json(json!({ "certificate": leaf, "roots": roots })).into_response()

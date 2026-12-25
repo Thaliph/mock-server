@@ -15,14 +15,11 @@ use futures::FutureExt;
 use k8s_openapi::api::core::v1::Secret;
 use kube::Client;
 use mimic_runtime::config::{ConfigError, Env};
-use prometheus_client::metrics::counter::Counter;
-use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
 
 pub(crate) use root::{Authority, SignError};
 
-use super::metrics::{Labels, label};
 use crate::secrets::Secrets;
 use crate::tls_ca::{RECHECK, RETRY};
 
@@ -31,16 +28,6 @@ pub(crate) const RECORD: &str = "mimic.platform.io/mesh-roots";
 /// How often a pass reads the two Secrets again after a write that another client won.
 const MAX_CONFLICTS: u32 = 5;
 const EXPIRED: &str = "ca.crt expired";
-
-/// The values of `result` of `mimic_mesh_certificates_total`.
-const CERTIFICATE_RESULTS: [&str; 6] = [
-    "ok",
-    "invalid",
-    "unauthorized",
-    "forbidden",
-    "unavailable",
-    "rate_limited",
-];
 
 pub struct AuthorityConfig {
     pub namespace: String,
@@ -64,8 +51,6 @@ impl AuthorityConfig {
 pub struct AuthorityMetrics {
     pub(crate) ready: Gauge,
     pub(crate) expiry: Gauge,
-    /// The answers of the certificate routes, by `result`.
-    pub(crate) certificates: Family<Labels, Counter>,
 }
 
 /// The authority that signs now, for the certificate route. Empty while the controller does not
@@ -91,12 +76,7 @@ impl AuthorityMetrics {
         let metrics = AuthorityMetrics {
             ready: Gauge::default(),
             expiry: Gauge::default(),
-            certificates: Family::default(),
         };
-        // Each series exists from the start, so a rate has a first value.
-        for result in CERTIFICATE_RESULTS {
-            let _ = metrics.certificates.get_or_create(&label("result", result));
-        }
         registry.register(
             "mesh_ca_ready",
             "1 while the mesh authority can sign certificates",
@@ -106,11 +86,6 @@ impl AuthorityMetrics {
             "mesh_ca_expiry_timestamp_seconds",
             "Expiry of the signing root of the mesh, in seconds since the Unix epoch",
             metrics.expiry.clone(),
-        );
-        registry.register(
-            "mesh_certificates",
-            "Answers of the certificate routes of the mesh, by result",
-            metrics.certificates.clone(),
         );
         metrics
     }

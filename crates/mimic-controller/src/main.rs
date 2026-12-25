@@ -209,6 +209,10 @@ async fn run(config: Config) -> std::io::Result<()> {
         .authority
         .as_ref()
         .map(|_| mesh::authority::AuthorityMetrics::register(metrics.registry_mut()));
+    let certificate_metrics = config
+        .authority
+        .as_ref()
+        .map(|_| sidecar_api::CertificateMetrics::register(metrics.registry_mut()));
     let gateway_metrics = config
         .gateway
         .as_ref()
@@ -262,13 +266,13 @@ async fn run(config: Config) -> std::io::Result<()> {
     let gateway_enabled = gateway.is_some();
     let certificates = mesh
         .as_ref()
-        .zip(authority_metrics.as_ref())
+        .zip(certificate_metrics)
         .map(|(hub, metrics)| sidecar_api::Certificates {
             hub: hub.clone(),
             authority: authority_slot.clone(),
             trust_domain,
             gateway_namespaces: gateway_namespaces.unwrap_or_default(),
-            answers: metrics.certificates.clone(),
+            metrics,
         });
     // The TLS seed (spec §5) is loaded into this slot by `tls_ca::manage`.
     let seed = Arc::new(tls_ca::SeedSlot::new());
