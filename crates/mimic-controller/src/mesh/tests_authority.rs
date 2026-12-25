@@ -13,7 +13,7 @@ use prometheus_client::registry::Registry;
 use serde_json::{Value, json};
 
 use super::authority::{
-    Authority, AuthorityConfig, AuthorityMetrics, Keeper, RECORD, State, manage,
+    Authority, AuthorityConfig, AuthorityMetrics, AuthoritySlot, Keeper, RECORD, State, manage,
 };
 use super::tests_authority_form::{Pki, data};
 use crate::secrets::tests::{CA, Cluster, Data, Fault, SEED, assert_no_key, raw};
@@ -32,6 +32,7 @@ impl Cluster {
         Keeper::new(
             self.client(),
             config(),
+            Arc::default(),
             AuthorityMetrics::register(&mut Registry::default()),
         )
     }
@@ -55,28 +56,31 @@ fn config() -> AuthorityConfig {
     }
 }
 
-/// The signing root, or the reason why the controller does not sign. The two gauges agree.
+/// The signing root, or the reason why the controller does not sign. The two gauges agree, and
+/// the certificate route has the authority only while the controller signs.
 fn state(keeper: &Keeper) -> Result<String, &'static str> {
+    let served = keeper.slot.get().map(|a| a.short_root().to_string());
     let gauges = (keeper.metrics.ready.get(), keeper.metrics.expiry.get());
     match &keeper.state {
         State::Signs(authority) => {
             assert_eq!(gauges, (1, authority.not_after() as i64));
+            assert_eq!(served.as_deref(), Some(authority.short_root()));
             Ok(authority.short_root().to_string())
         }
         State::Stopped(reason) => {
-            assert_eq!(gauges, (0, 0));
+            assert_eq!((gauges, served), ((0, 0), None));
             Err(reason.label())
         }
-        State::Starting => Err("no pass"),
+        State::Starting => {
+            assert_eq!(served, None);
+            Err("no pass")
+        }
     }
 }
 
-/// The authority that signs.
-fn signer(keeper: &Keeper) -> &Authority {
-    match &keeper.state {
-        State::Signs(authority) => authority,
-        _ => panic!("the controller does not sign"),
-    }
+/// The authority that the certificate route uses.
+fn signer(keeper: &Keeper) -> Arc<Authority> {
+    keeper.slot.get().expect("the controller signs")
 }
 
 /// A sidecar accepts a certificate of `authority` with the trusted `roots`.
@@ -162,7 +166,7 @@ async fn mtl_05_two_replicas_that_start_together_share_one_authority() {
     );
     assert_eq!(ca["ca.crt"], ca["roots.pem"]);
     for keeper in [&a, &b] {
-        assert_signs(signer(keeper), &text(&ca, "roots.pem"));
+        assert_signs(&signer(keeper), &text(&ca, "roots.pem"));
     }
     let record = cluster.record().unwrap();
     assert_eq!((record.len(), &record[..16]), (64, root.as_str()));
@@ -332,8 +336,9 @@ async fn mtl_06_a_panic_stops_the_signature_and_the_controller_tries_again() {
     let (capture, _guard) = capture_logs();
     let metrics = AuthorityMetrics::register(&mut Registry::default());
     let (ready, expiry) = (metrics.ready.clone(), metrics.expiry.clone());
+    let slot = Arc::new(AuthoritySlot::default());
     let cluster = Cluster::new();
-    tokio::spawn(manage(cluster.client(), config(), metrics));
+    tokio::spawn(manage(cluster.client(), config(), slot.clone(), metrics));
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(ready.get(), 1);
     let (ca, record) = (cluster.ca(), cluster.record());
@@ -454,7 +459,7 @@ async fn mtl_06_a_lost_or_wrong_secret_stops_the_signature_and_is_never_replaced
         cluster.set_ca(data(&own, &[&own]));
         assert_eq!(running.pass(now()).await, MINUTE, "{name}");
         assert_eq!(state(&running), Ok(root.clone()), "{name}");
-        assert_signs(signer(&running), &own.pem);
+        assert_signs(&signer(&running), &own.pem);
         assert_eq!(lines(&capture)[2..], [line("INFO", "loaded", &root)]);
     }
 }
@@ -616,7 +621,7 @@ async fn mtl_06_a_change_of_the_authority_updates_the_record_at_each_phase() {
         assert_eq!(keeper.pass(now()).await, MINUTE);
         assert_eq!(cluster.record().as_ref(), Some(record));
         assert_eq!(state(&keeper), Ok(root.sha256()[..16].to_string()));
-        assert_signs(signer(&keeper), &text(&ca, "roots.pem"));
+        assert_signs(&signer(&keeper), &text(&ca, "roots.pem"));
         assert_eq!(cluster.ca(), ca);
         assert!(!cluster.seen().contains(&"PUT mimic-mesh-ca".to_string()));
     }
@@ -648,8 +653,9 @@ async fn mtl_06_each_60_s_the_controller_reads_the_secret_again() {
     let mut registry = Registry::default();
     let metrics = AuthorityMetrics::register(&mut registry);
     let ready = metrics.ready.clone();
+    let slot = Arc::new(AuthoritySlot::default());
     let cluster = Cluster::new();
-    tokio::spawn(manage(cluster.client(), config(), metrics));
+    tokio::spawn(manage(cluster.client(), config(), slot.clone(), metrics));
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(ready.get(), 1);
     let ca = cluster.ca();
@@ -668,9 +674,22 @@ async fn mtl_06_each_60_s_the_controller_reads_the_secret_again() {
         .filter(|l| !l.starts_with('#'))
         .map(|l| l.split(' ').next().unwrap())
         .collect();
+    let answers = [
+        "forbidden",
+        "invalid",
+        "ok",
+        "rate_limited",
+        "unauthorized",
+        "unavailable",
+    ]
+    .map(|result| format!("mesh_certificates_total{{result=\"{result}\"}}"));
+    let mut samples = samples;
+    samples.sort_unstable();
+    let gauges = ["mesh_ca_expiry_timestamp_seconds", "mesh_ca_ready"];
+    let answers = answers.iter().map(String::as_str);
     assert_eq!(
         samples,
-        ["mesh_ca_ready", "mesh_ca_expiry_timestamp_seconds"]
+        gauges.into_iter().chain(answers).collect::<Vec<_>>()
     );
     assert_no_key(&text, &ca);
 }

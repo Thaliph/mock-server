@@ -8,6 +8,7 @@ use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 
 use crate::asset::subdomain;
+use crate::gateway::objects;
 
 /// Label that gives the application. The user writes it in the pod template.
 pub const APPLICATION_LABEL: &str = "mimic.platform.io/application";
@@ -49,10 +50,20 @@ pub(crate) fn deployment_of(pod: &Pod) -> Option<&str> {
 /// `<name>`, if the controlling ReplicaSet of `pod` is `<name>-<h>` and `<h>` is its label
 /// `hash_label`.
 fn replica_set_without<'a>(pod: &'a Pod, hash_label: &str) -> Option<&'a str> {
-    let owner = owner_of(pod, "ReplicaSet")?;
-    let hash = label_of(pod, hash_label)?;
+    without_hash(owner_of(pod, "ReplicaSet")?, label_of(pod, hash_label)?)
+}
+
+/// `<name>`, if the ReplicaSet `owner` is `<name>-<hash>`.
+fn without_hash<'a>(owner: &'a str, hash: &str) -> Option<&'a str> {
     let name = owner.strip_suffix(hash)?.strip_suffix('-')?;
     (!hash.is_empty() && !name.is_empty()).then_some(name)
+}
+
+/// The application of a pod of the Gateway `gateway`: its Deployment, which the ReplicaSet
+/// `owner` and the label `pod-template-hash` give. `None` if this is not the Deployment that mimic
+/// generates for this Gateway (spec §7.13 "The gateway").
+pub fn gateway_application<'a>(gateway: &str, owner: &'a str, hash: &str) -> Option<&'a str> {
+    without_hash(owner, hash).filter(|name| name.is_empty() && *name == objects::name(gateway))
 }
 
 /// The controlling owner of an object, if it has the group `apps`. No rule reads another owner.

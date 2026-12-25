@@ -39,6 +39,9 @@ use crate::tls_ca::{SeedSlot, VM_INTERMEDIATE_LIFETIME, derive_root};
 use crate::workloads::WorkloadCache;
 
 mod admission;
+mod certificate;
+#[cfg(test)]
+mod certificate_tests;
 mod egress;
 mod gateway;
 #[cfg(test)]
@@ -51,6 +54,7 @@ mod mesh;
 pub mod vm;
 
 pub use admission::{BodyBudget, RateLimiter, ReviewCache};
+pub use certificate::Certificates;
 pub use egress::Cache as EgressCache;
 pub use egress::Logged as EgressLogged;
 pub use local::LocalToken;
@@ -61,8 +65,9 @@ pub const AUDIENCE: &str = "mimic.platform.io";
 pub const MAX_BODY: usize = 64 * 1024;
 const ENDPOINT: &str = "/v1/tls/intermediate";
 const REPORT_ENDPOINT: &str = "/v1/workloads/{deployment}/report";
-/// Claim holding the pod a service-account token is bound to.
+/// Claims holding the pod a service-account token is bound to.
 const POD_NAME_CLAIM: &str = "authentication.kubernetes.io/pod-name";
+const POD_UID_CLAIM: &str = "authentication.kubernetes.io/pod-uid";
 
 type Labels = Vec<(String, String)>;
 
@@ -135,6 +140,7 @@ pub struct Review {
     pub username: String,
     /// The pod the token is bound to.
     pub pod: Option<String>,
+    pub pod_uid: Option<String>,
 }
 
 pub type ReviewFuture<'a> = Pin<Box<dyn Future<Output = Result<Review, String>> + Send + 'a>>;
@@ -187,16 +193,12 @@ impl Reviewer for KubeReviewer {
                 .as_ref()
                 .is_some_and(|audiences| audiences.iter().any(|a| a == self.audience));
             let user = status.user.unwrap_or_default();
-            let pod = user
-                .extra
-                .as_ref()
-                .and_then(|extra| extra.get(POD_NAME_CLAIM))
-                .and_then(|values| values.first())
-                .cloned();
+            let claim = |name: &str| user.extra.as_ref()?.get(name)?.first().cloned();
             Ok(Review {
                 authenticated: status.authenticated.unwrap_or(false) && audience,
+                pod: claim(POD_NAME_CLAIM),
+                pod_uid: claim(POD_UID_CLAIM),
                 username: user.username.unwrap_or_default(),
-                pod,
             })
         })
     }
@@ -381,6 +383,8 @@ pub struct SidecarApi {
     pub mesh: Option<Arc<crate::mesh::Hub>>,
     /// The Gateway view (`GW-49`); true only when `gateway` is enabled and `MIMIC_MESH=on`.
     pub gateway_enabled: bool,
+    /// The certificate route (spec §7.13); absent with `MIMIC_MESH=off`: the route answers `404`.
+    pub certificates: Option<Certificates>,
 }
 
 pub fn router(api: Arc<SidecarApi>) -> Router {
@@ -450,6 +454,16 @@ pub fn router(api: Arc<SidecarApi>) -> Router {
             ),
         )
         .route(
+            certificate::ENDPOINT,
+            any(
+                |State(api): State<Arc<SidecarApi>>, request: axum::extract::Request| async move {
+                    let peer = request.extensions().get::<Peer>().map(|peer| peer.0);
+                    let headers = request.headers().clone();
+                    api.certificate(&headers, peer, request.into_body()).await
+                },
+            ),
+        )
+        .route(
             gateway::ENDPOINT,
             any(
                 |State(api): State<Arc<SidecarApi>>,
@@ -492,18 +506,17 @@ pub fn router(api: Arc<SidecarApi>) -> Router {
 struct Refusal {
     status: StatusCode,
     result: &'static str,
-    /// Answered with `Retry-After: 1`.
-    retry: bool,
+    /// The value of `Retry-After`, in seconds.
+    retry: Option<&'static str>,
     /// For `invalid`, why: a fixed string, never part of the request.
     reason: Option<&'static str>,
 }
 
 impl Refusal {
     fn into_response(self) -> Response {
-        if self.retry {
-            (self.status, [(RETRY_AFTER, "1")]).into_response()
-        } else {
-            self.status.into_response()
+        match self.retry {
+            Some(seconds) => (self.status, [(RETRY_AFTER, seconds)]).into_response(),
+            None => self.status.into_response(),
         }
     }
 }
@@ -512,7 +525,7 @@ const fn refusal(status: StatusCode, result: &'static str) -> Refusal {
     Refusal {
         status,
         result,
-        retry: false,
+        retry: None,
         reason: None,
     }
 }
@@ -524,11 +537,11 @@ const TOO_LARGE: Refusal = refusal(StatusCode::PAYLOAD_TOO_LARGE, "too_large");
 const PUSH_LIMIT: Refusal = refusal(StatusCode::INSUFFICIENT_STORAGE, "push_limit");
 const DEPLOYMENT_LIMIT: Refusal = refusal(StatusCode::INSUFFICIENT_STORAGE, "deployment_limit");
 const RATE_LIMITED: Refusal = Refusal {
-    retry: true,
+    retry: Some("1"),
     ..refusal(StatusCode::TOO_MANY_REQUESTS, "rate_limited")
 };
 const UNAVAILABLE: Refusal = Refusal {
-    retry: true,
+    retry: Some("1"),
     ..refusal(StatusCode::SERVICE_UNAVAILABLE, "unavailable")
 };
 
@@ -546,6 +559,8 @@ struct Caller {
     pod: String,
     deployment: String,
     gateway: Option<String>,
+    /// The application in the certificate.
+    application: Option<String>,
     /// A push: its session, sequence and declared size.
     session: Option<String>,
     sequence: Option<u64>,
@@ -587,6 +602,7 @@ struct Identity {
     namespace: String,
     service_account: Option<String>,
     pod: Option<String>,
+    pod_uid: Option<String>,
 }
 
 impl SidecarApi {
@@ -608,8 +624,10 @@ impl SidecarApi {
                     listener = self.listener.name(),
                     namespace = caller.namespace,
                     pod = caller.pod,
-                    deployment = (endpoint != gateway::ENDPOINT).then_some(caller.deployment.as_str()),
+                    deployment = (!matches!(endpoint, gateway::ENDPOINT | certificate::ENDPOINT))
+                        .then_some(caller.deployment.as_str()),
                     gateway = caller.gateway,
+                    application = caller.application,
                     session = caller.session,
                     sequence = caller.sequence,
                     version = caller.version,
@@ -699,6 +717,7 @@ impl SidecarApi {
             namespace: namespace.to_string(),
             service_account: Some(service_account.to_string()),
             pod: review.pod,
+            pod_uid: review.pod_uid,
         })
     }
 
@@ -790,7 +809,7 @@ impl SidecarApi {
         let identity = self.authenticate(headers, peer, caller).await?;
         let pod_or_instance = self.authorize_caller(headers, &identity, caller)?;
 
-        let bytes = read_body(body).await?;
+        let bytes = read_body(body, MAX_BODY).await?;
         // Parse errors quote the offending value: they are never logged or returned.
         let request: IntermediateRequest =
             serde_json::from_slice(&bytes).map_err(|_| invalid("malformed"))?;
@@ -1013,13 +1032,13 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
 }
 
-/// Reads the body, refusing more than [`MAX_BODY`] bytes.
-async fn read_body(body: Body) -> Result<Vec<u8>, Refusal> {
+/// Reads the body, refusing more than `max` bytes.
+async fn read_body(body: Body, max: usize) -> Result<Vec<u8>, Refusal> {
     let mut stream = body.into_data_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|_| invalid("body"))?;
-        if bytes.len() + chunk.len() > MAX_BODY {
+        if bytes.len() + chunk.len() > max {
             return Err(TOO_LARGE);
         }
         bytes.extend_from_slice(&chunk);
@@ -1102,13 +1121,17 @@ mod tests {
                     user
                 };
                 let (code, status) = match token.as_str() {
-                    // `ns|<namespace>|<pod>|<anything>`: a pod of any namespace.
+                    // `ns|<namespace>|<pod>|<anything>`: a pod of any namespace. With
+                    // `|<uid>` after it, the token also has the claim of the UID.
                     t if t.starts_with("ns|") => {
                         let parts: Vec<&str> = t.split('|').collect();
-                        let user = json!({
+                        let mut user = json!({
                             "username": format!("system:serviceaccount:{}:default", parts[1]),
                             "extra": {POD_NAME_CLAIM: [parts[2]]},
                         });
+                        if let Some(uid) = parts.get(4) {
+                            user["extra"][POD_UID_CLAIM] = json!([uid]);
+                        }
                         (
                             200,
                             json!({"authenticated": true, "user": user,
@@ -1186,11 +1209,25 @@ mod tests {
     }
 
     fn setup_limited(seed: Arc<SeedSlot>, limiter: ReviewLimiter) -> Setup {
+        let (api, metrics, reviews) = api(seed.clone(), limiter);
+        Setup {
+            router: router(Arc::new(api)),
+            metrics: Arc::new(metrics),
+            reviews,
+            seed,
+        }
+    }
+
+    /// The API of the pod listener, with no load route and no mesh.
+    pub(super) fn api(
+        seed: Arc<SeedSlot>,
+        limiter: ReviewLimiter,
+    ) -> (SidecarApi, Metrics, Reviews) {
         let (client, reviews) = api_server();
         let mut metrics = Metrics::new("controller", "test");
         let api_metrics = ApiMetrics::register(metrics.registry_mut());
-        let api = Arc::new(SidecarApi {
-            seed: seed.clone(),
+        let api = SidecarApi {
+            seed,
             listener: Listener::Pod(Arc::new(KubeReviewer::new(Arc::new(OnceCell::new_with(
                 Some(client),
             ))))),
@@ -1224,13 +1261,9 @@ mod tests {
             load: None,
             mesh: None,
             gateway_enabled: false,
-        });
-        Setup {
-            router: router(api),
-            metrics: Arc::new(metrics),
-            reviews,
-            seed,
-        }
+            certificates: None,
+        };
+        (api, metrics, reviews)
     }
 
     fn body(deployment: &str, key: &KeyPair) -> Vec<u8> {

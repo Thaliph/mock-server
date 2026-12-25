@@ -105,6 +105,7 @@ fn build(mesh: Option<MeshConfig>, rate: u32, run: bool, feed: bool) -> Setup {
         load: None,
         mesh: hub.clone(),
         gateway_enabled: false,
+        certificates: None,
     });
     if let Some(hub) = hub.as_ref().filter(|_| feed) {
         synced(hub);

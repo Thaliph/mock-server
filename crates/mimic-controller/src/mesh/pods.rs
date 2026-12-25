@@ -7,7 +7,9 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference}
 use mimic_core::asset::subdomain;
 use mimic_core::gateway::GATEWAY_LABEL;
 use mimic_core::inject::{APPLICATION_MARK, PLAIN_PROBES_ANNOTATION, RECEIVER_MARK};
-use mimic_core::mesh::application::{DEPLOYMENT_HASH_LABEL, ROLLOUT_HASH_LABEL, controller_of};
+use mimic_core::mesh::application::{
+    DEPLOYMENT_HASH_LABEL, ROLLOUT_HASH_LABEL, controller_of, gateway_application,
+};
 
 use super::convert::{Key, key};
 
@@ -43,6 +45,29 @@ pub struct Pod {
     pub rollout_hash: Option<String>,
     /// The label `mimic.platform.io/gateway`.
     pub gateway: Option<String>,
+}
+
+impl Pod {
+    /// The pod of a test, from its metadata.
+    #[cfg(test)]
+    pub fn of(meta: serde_json::Value) -> Pod {
+        let meta = serde_json::from_value(meta).expect("metadata");
+        convert(&meta).expect("a pod").1
+    }
+
+    /// The application of a pod of the Gateways (spec §7.13 "The gateway"). `None` for each other
+    /// pod: a pod with an application mark is not one of them.
+    pub fn gateway_application(&self) -> Option<&str> {
+        let owner = self
+            .owner
+            .as_ref()
+            .filter(|owner| self.application.is_none() && owner.kind == OwnerKind::ReplicaSet)?;
+        gateway_application(
+            self.gateway.as_deref()?,
+            &owner.name,
+            self.template_hash.as_deref()?,
+        )
+    }
 }
 
 /// The controlling owner of a pod, of the group `apps`. No rule reads another owner.

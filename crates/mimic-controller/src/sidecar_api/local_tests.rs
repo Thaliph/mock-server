@@ -82,6 +82,7 @@ fn setup(rate: u32) -> Setup {
         load: None,
         mesh: None,
         gateway_enabled: false,
+        certificates: None,
     });
     Setup {
         router: vm::router(api),

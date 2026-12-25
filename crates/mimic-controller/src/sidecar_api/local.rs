@@ -73,6 +73,7 @@ impl LocalToken {
             namespace: caller.namespace.clone(),
             service_account: None,
             pod: None,
+            pod_uid: None,
         })
     }
 }

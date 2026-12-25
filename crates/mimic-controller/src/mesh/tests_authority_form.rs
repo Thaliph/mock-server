@@ -21,12 +21,12 @@ use crate::store::sha256_hex;
 
 const YEAR: Duration = Duration::from_secs(365 * 24 * 3600);
 
-pub(super) fn at(time: SystemTime) -> OffsetDateTime {
+pub(crate) fn at(time: SystemTime) -> OffsetDateTime {
     crate::certs::datetime(time)
 }
 
 /// An authority that an operator made.
-pub(super) struct Pki {
+pub(crate) struct Pki {
     pub pem: String,
     der: Vec<u8>,
     key: String,
@@ -69,7 +69,7 @@ impl Pki {
 }
 
 /// The data of a Secret with the signing root `ca` and the trusted `roots`.
-pub(super) fn data(ca: &Pki, roots: &[&Pki]) -> BTreeMap<String, ByteString> {
+pub(crate) fn data(ca: &Pki, roots: &[&Pki]) -> BTreeMap<String, ByteString> {
     let roots: String = roots.iter().map(|root| root.pem.as_str()).collect();
     secret(&ca.pem, &ca.key, &roots)
 }
@@ -322,6 +322,8 @@ fn mtl_06_other_text_in_the_secret_is_not_an_error() {
     let mixed = secret(&own.pem, &own.key, &roots);
     let authority = Authority::from_data(&mixed, now()).ok().unwrap();
     assert_eq!(authority.record(), own.sha256());
+    // The answer of the certificate route has the certificate only.
+    assert_eq!(authority.roots(), own.pem);
     // A root that is there twice is in the record once.
     let twice = Authority::from_data(&data(&own, &[&own, &own]), now())
         .ok()

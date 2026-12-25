@@ -87,6 +87,27 @@ fn msh_18_an_invalid_value_is_refused_naming_the_variable() {
 }
 
 #[test]
+fn mtl_49_the_trust_domain_has_a_default_and_bounds() {
+    let read = |name: &str| parse(&[("MIMIC_MESH_TRUST_DOMAIN", name)]);
+    assert_eq!(
+        parse(&[]).unwrap().trust_domain.to_string(),
+        "cluster.local"
+    );
+    let longest = "a".repeat(253);
+    for name in ["prod-eu.mesh_1.example", "a", &longest] {
+        assert_eq!(read(name).unwrap().trust_domain.to_string(), name);
+    }
+    // Also with the mesh off: a wrong value is found before the mesh is on.
+    let off = [("MIMIC_MESH", "off"), ("MIMIC_MESH_TRUST_DOMAIN", "A")];
+    assert!(parse(&off).is_err());
+    let long = "a".repeat(254);
+    for name in [&long, "Mesh", "a/b", "a:1", "a b", "spiffe://a", "a\n"] {
+        let error = read(name).expect_err(name);
+        assert!(error.contains("MIMIC_MESH_TRUST_DOMAIN"), "{error}");
+    }
+}
+
+#[test]
 fn msh_39_stale_after_and_startup_wait_for_the_sidecars() {
     let c = parse(&[]).expect("defaults");
     assert_eq!(c.stale_after, Duration::from_secs(60));

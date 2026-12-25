@@ -238,6 +238,13 @@ async fn run(config: Config) -> std::io::Result<()> {
     let cache = Arc::new(workloads::WorkloadCache::new());
     // The cluster client, for the sidecar API's `TokenReview`s, once it is available.
     let kube_client = Arc::new(tokio::sync::OnceCell::new());
+    // The authority that `mesh::authority::manage` keeps, for the certificate route (spec §7.13).
+    let authority_slot = Arc::new(mesh::authority::AuthoritySlot::default());
+    let trust_domain = config.mesh.trust_domain.clone();
+    let gateway_namespaces = config
+        .gateway
+        .as_ref()
+        .map(|settings| settings.namespaces.clone());
     // Off: no hub, no watch, and the route answers 404 (design §3.4).
     let mesh = config
         .mesh
@@ -253,6 +260,17 @@ async fn run(config: Config) -> std::io::Result<()> {
         },
     );
     let gateway_enabled = gateway.is_some();
+    let certificates = mesh
+        .as_ref()
+        .zip(authority_metrics.as_ref())
+        .map(|(hub, metrics)| sidecar_api::Certificates {
+            hub: hub.clone(),
+            authority: authority_slot.clone(),
+            trust_domain,
+            controller_namespace: webhook.namespace.clone(),
+            gateway_namespaces: gateway_namespaces.unwrap_or_default(),
+            answers: metrics.certificates.clone(),
+        });
     // The TLS seed (spec §5) is loaded into this slot by `tls_ca::manage`.
     let seed = Arc::new(tls_ca::SeedSlot::new());
     // The load API (spec §7.8) exists only when load tests are enabled.
@@ -315,7 +333,12 @@ async fn run(config: Config) -> std::io::Result<()> {
             }
             tokio::spawn(tls_ca::manage(client.clone(), tls_ca, seed, seed_metrics));
             if let Some((config, metrics)) = authority {
-                tokio::spawn(mesh::authority::manage(client.clone(), config, metrics));
+                tokio::spawn(mesh::authority::manage(
+                    client.clone(),
+                    config,
+                    authority_slot,
+                    metrics,
+                ));
             }
             cert_manager::manage(client, certificates, cert, cert_metrics).await;
         }
@@ -442,6 +465,7 @@ async fn run(config: Config) -> std::io::Result<()> {
         load,
         mesh: mesh.clone(),
         gateway_enabled,
+        certificates,
     });
     let vm_api = vm_api_metrics.map(|vm_metrics| {
         Arc::new(sidecar_api::SidecarApi {
@@ -462,6 +486,7 @@ async fn run(config: Config) -> std::io::Result<()> {
             load: None,
             mesh: None,
             gateway_enabled: false,
+            certificates: None,
         })
     });
     // The held requests end with the process, within the grace period.

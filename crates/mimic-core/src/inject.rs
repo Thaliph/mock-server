@@ -63,6 +63,11 @@ const JAVA_TRUST_OPTIONS: &str = "-Djavax.net.ssl.trustStore=/etc/mimic/tls/trus
 /// Namespaces that are never injected, besides the controller's own.
 pub const EXCLUDED_NAMESPACES: [&str; 3] = ["kube-system", "kube-public", "kube-node-lease"];
 
+/// Whether mimic never injects a pod of `namespace`. The mesh ignores its marks (spec §7.13).
+pub fn excluded(namespace: &str, controller_namespace: &str) -> bool {
+    namespace == controller_namespace || EXCLUDED_NAMESPACES.contains(&namespace)
+}
+
 /// Value of the injection label on the pod's namespace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NamespaceMode {
@@ -155,7 +160,7 @@ pub fn decide(
     namespace_mode: NamespaceMode,
     workload_exists: impl Fn(&str) -> bool,
 ) -> Decision {
-    if namespace == controller_namespace || EXCLUDED_NAMESPACES.contains(&namespace) {
+    if excluded(namespace, controller_namespace) {
         return Decision::Untouched(Untouched::ExcludedNamespace);
     }
     let pod_label = pod

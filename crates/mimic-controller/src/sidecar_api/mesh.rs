@@ -18,7 +18,7 @@ pub(super) const ENDPOINT: &str = "/v1/workloads/{deployment}/mesh";
 
 /// The held-request budget is spent.
 const WATCHES_FULL: Refusal = Refusal {
-    retry: true,
+    retry: Some("1"),
     ..refusal(StatusCode::SERVICE_UNAVAILABLE, "watch_limit")
 };
 
