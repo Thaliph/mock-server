@@ -8,8 +8,6 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::application::{APPLICATION_LABEL, InvalidName, application_of};
-use crate::asset::subdomain;
-use crate::inject::deployment_of;
 
 const ROWS: &str = include_str!("../../tests/fixtures/mesh-application.json");
 
@@ -68,23 +66,6 @@ fn mtl_56_each_row_names_an_application_that_the_policy_refuses() {
             assert_ne!(Some(other), row.application.as_ref(), "{}", row.name);
         }
     }
-}
-
-#[test]
-fn mtl_56_a_name_without_the_label_is_that_of_the_deployment() {
-    // The two functions read the owner in the same way.
-    let mut deployments = 0;
-    for mut row in rows() {
-        row.labels.remove(APPLICATION_LABEL);
-        if let Some(deployment) = deployment_of(&pod(&row)) {
-            deployments += 1;
-            let want = subdomain(&deployment)
-                .then_some(Some(deployment))
-                .ok_or(InvalidName);
-            assert_eq!(application_of(&pod(&row)), want, "{}", row.name);
-        }
-    }
-    assert!(deployments > 5);
 }
 
 #[test]

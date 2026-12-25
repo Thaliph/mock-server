@@ -19,8 +19,8 @@ use base64::Engine;
 use futures::StreamExt;
 use k8s_openapi::api::core::v1::Pod;
 use mimic_core::inject::{
-    Decision, InjectConfig, JsonPatchOp, NamespaceMode, SkipReason, TlsWiring, Untouched,
-    correct_marks, decide, deployment_of, patch,
+    Decision, InjectConfig, JsonPatchOp, NamespaceMode, SkipReason, TlsWiring, Untouched, decide,
+    deployment_of, has_mark, patch, uninjected_patch,
 };
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -35,9 +35,6 @@ use crate::workloads::WorkloadCache;
 
 /// Largest `AdmissionReview` accepted (the API server's own limit is 3 MiB).
 pub const MAX_BODY: usize = 4 * 1024 * 1024;
-
-/// Annotation recording why a pod was not injected.
-const SKIPPED_ANNOTATION: &str = "mimic.platform.io/skipped";
 
 type Labels = Vec<(String, String)>;
 
@@ -244,7 +241,8 @@ impl Admission {
             }
             Err(failure) => {
                 self.record(namespace, name, "", "fallback", failure.reason);
-                allowed(uid, &self.skipped(pod, SkipReason::Unavailable))
+                let skipped = Some(SkipReason::Unavailable);
+                allowed(uid, &uninjected_patch(pod, skipped, self.inject.mesh))
             }
         }
     }
@@ -275,31 +273,24 @@ impl Admission {
                 }
             }
             Decision::Skip { reason, deployment } => Outcome {
-                patch: self.skipped(pod, reason),
+                patch: uninjected_patch(pod, Some(reason), self.inject.mesh),
                 deployment: deployment.unwrap_or_default(),
                 result: "skipped",
                 reason: reason.as_str(),
             },
             Decision::Untouched(reason) => Outcome {
                 patch: match reason {
-                    Untouched::AlreadyInjected if self.inject.mesh => correct_marks(pod),
-                    _ => Vec::new(),
+                    Untouched::ExcludedNamespace | Untouched::PodDisabled => Vec::new(),
+                    Untouched::NotSelected if !has_mark(pod) => Vec::new(),
+                    Untouched::NotSelected | Untouched::AlreadyInjected => {
+                        uninjected_patch(pod, None, self.inject.mesh)
+                    }
                 },
                 deployment: deployment_of(pod).unwrap_or_default(),
                 result: "skipped",
                 reason: reason.as_str(),
             },
         })
-    }
-
-    /// The patch of a pod that gets no sidecar: the `skipped` annotation, and with the mesh on no
-    /// mark that a user wrote (spec §7.13 "Marks").
-    fn skipped(&self, pod: &Pod, reason: SkipReason) -> Vec<JsonPatchOp> {
-        let mut patch = vec![skip_patch(pod, reason)];
-        if self.inject.mesh {
-            patch.extend(correct_marks(pod));
-        }
-        patch
     }
 
     /// What the sidecar of `deployment` needs for TLS interception; fails while the seed or the
@@ -392,26 +383,6 @@ fn allowed(uid: &str, patch: &[JsonPatchOp]) -> Option<Value> {
 
 fn review_of(response: Value) -> Value {
     json!({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "response": response})
-}
-
-/// The `skipped` annotation.
-fn skip_patch(pod: &Pod, reason: SkipReason) -> JsonPatchOp {
-    if pod.metadata.annotations.is_some() {
-        JsonPatchOp {
-            op: "add",
-            path: format!(
-                "/metadata/annotations/{}",
-                SKIPPED_ANNOTATION.replace('/', "~1")
-            ),
-            value: json!(reason.as_str()),
-        }
-    } else {
-        JsonPatchOp {
-            op: "add",
-            path: "/metadata/annotations".into(),
-            value: json!({ SKIPPED_ANNOTATION: reason.as_str() }),
-        }
-    }
 }
 
 #[cfg(test)]

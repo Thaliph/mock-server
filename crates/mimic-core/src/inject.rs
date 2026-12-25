@@ -1,5 +1,6 @@
 //! Injection decision (spec §7.1): which pods get the sidecar, which are skipped and why.
 
+use crate::discovery::observed::pointer_token;
 use crate::mesh::application::{self, InvalidName, LABEL_VALUE_MAX, application_of};
 use crate::mock::TcpPolicy;
 use k8s_openapi::api::core::v1::{Container, HTTPGetAction, Pod, Probe, ResourceRequirements};
@@ -17,6 +18,8 @@ pub const SIDECAR_NAME: &str = "mimic-sidecar";
 pub const INIT_NAME: &str = "mimic-init";
 /// Annotation holding the injected version.
 pub const INJECTED_ANNOTATION: &str = "mimic.platform.io/injected";
+/// Annotation of a pod that the webhook did not inject: why ([`SkipReason`]).
+const SKIPPED_ANNOTATION: &str = "mimic.platform.io/skipped";
 /// Label holding the deployment of an injected pod: the load test generator selects its targets
 /// by it (spec §7.8, LDT-20).
 pub const DEPLOYMENT_LABEL: &str = "mimic.platform.io/deployment";
@@ -77,7 +80,7 @@ pub enum SkipReason {
     Unavailable,
 }
 
-/// Why a pod is left alone without any patch.
+/// Why a pod is left alone, without the `skipped` annotation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Untouched {
     ExcludedNamespace,
@@ -96,7 +99,7 @@ pub enum Decision {
         reason: SkipReason,
         deployment: Option<String>,
     },
-    /// Admit unchanged.
+    /// Admit unchanged, except for the marks of the mesh ([`uninjected_patch`]).
     Untouched(Untouched),
 }
 
@@ -442,48 +445,16 @@ pub fn patch(
     for (i, c) in apps.iter().enumerate() {
         wire_app_container(&mut ops, &format!("/spec/containers/{i}"), c, bundle_of(c));
     }
-    // With the mesh off, the label of the application is not read.
-    let application = if cfg.mesh {
-        application_of(pod)
-    } else {
-        Ok(None)
-    };
-    let mut annotations = vec![(INJECTED_ANNOTATION, cfg.version.as_str())];
-    match &application {
-        Ok(Some(name)) => annotations.push((APPLICATION_MARK, name)),
-        Ok(None) => {}
-        Err(InvalidName) => annotations.push((MESH_SKIPPED_ANNOTATION, INVALID_APPLICATION)),
-    }
-    ops.extend(annotate(pod, &annotations));
+    // No label for a name too long for one, and the pod's own label under the key would make it a
+    // target of another deployment: it goes (INJ-03).
+    let label = (deployment.len() <= LABEL_VALUE_MAX).then(|| deployment.to_string());
+    let mut annotations = vec![(INJECTED_ANNOTATION, Some(cfg.version.clone()))];
+    let mut labels = vec![(DEPLOYMENT_LABEL, label)];
     if cfg.mesh {
-        ops.extend(remove_marks(pod, matches!(application, Ok(Some(_)))));
+        annotations.extend(mesh_annotations(pod, true));
+        labels.push((RECEIVER_MARK, None));
     }
-    if deployment.len() <= LABEL_VALUE_MAX {
-        if pod.metadata.labels.is_some() {
-            let key = DEPLOYMENT_LABEL.replace('/', "~1");
-            ops.push(add(format!("/metadata/labels/{key}"), json!(deployment)));
-        } else {
-            ops.push(add(
-                "/metadata/labels".into(),
-                json!({ DEPLOYMENT_LABEL: deployment }),
-            ));
-        }
-    } else if pod
-        .metadata
-        .labels
-        .as_ref()
-        .is_some_and(|labels| labels.contains_key(DEPLOYMENT_LABEL))
-    {
-        // No label for a name too long for one, and the pod's own label under the key would
-        // make it a target of another deployment: it goes (INJ-03). Only when present, since
-        // `remove` of an absent path fails the whole patch.
-        let key = DEPLOYMENT_LABEL.replace('/', "~1");
-        ops.push(JsonPatchOp {
-            op: "remove",
-            path: format!("/metadata/labels/{key}"),
-            value: serde_json::Value::Null,
-        });
-    }
+    ops.extend(metadata_patch(pod, &annotations, &labels));
     for (i, c) in spec.iter().flat_map(|s| &s.containers).enumerate() {
         for (field, kind, probe) in probes_of(c) {
             let Some(probe) =
@@ -521,67 +492,84 @@ pub fn patch(
     Ok(ops)
 }
 
-/// The operations that correct the marks of a pod that this call does not inject (spec §7.13
-/// "Marks"): with a sidecar the pod keeps the mark of its application, without one it has none.
-/// They change nothing else.
-pub fn correct_marks(pod: &Pod) -> Vec<JsonPatchOp> {
-    let application = match application_of(pod) {
-        Ok(name) if has_sidecar(pod) => name,
-        _ => None,
-    };
-    let mark = pod
-        .metadata
-        .annotations
-        .as_ref()
-        .and_then(|a| a.get(APPLICATION_MARK));
-    let mut ops = match &application {
-        Some(name) if mark != Some(name) => annotate(pod, &[(APPLICATION_MARK, name)]),
-        _ => Vec::new(),
-    };
-    ops.extend(remove_marks(pod, application.is_some()));
-    ops
-}
-
-/// Adds `annotations` to `pod`, which can have none: then one operation adds the map.
-fn annotate(pod: &Pod, annotations: &[(&str, &str)]) -> Vec<JsonPatchOp> {
-    let add = |path: String, value: Value| JsonPatchOp {
-        op: "add",
-        path,
-        value,
-    };
-    if pod.metadata.annotations.is_none() {
-        let map: BTreeMap<&str, &str> = annotations.iter().copied().collect();
-        return vec![add("/metadata/annotations".into(), json!(map))];
+/// The patch of a pod that this call does not inject: the annotation of `skipped` if there is a
+/// reason, and with the mesh on the right marks (spec §7.13 "Marks"). It changes nothing else.
+pub fn uninjected_patch(pod: &Pod, skipped: Option<SkipReason>, mesh: bool) -> Vec<JsonPatchOp> {
+    let mut annotations = Vec::new();
+    let mut labels = Vec::new();
+    if let Some(reason) = skipped {
+        annotations.push((SKIPPED_ANNOTATION, Some(reason.as_str().to_string())));
     }
-    annotations
-        .iter()
-        .map(|(key, value)| {
-            let key = key.replace('/', "~1");
-            add(format!("/metadata/annotations/{key}"), json!(value))
-        })
-        .collect()
+    if mesh {
+        annotations.extend(mesh_annotations(pod, has_sidecar(pod)));
+        labels.push((RECEIVER_MARK, None));
+    }
+    metadata_patch(pod, &annotations, &labels)
 }
 
-/// Removes the receiver mark, which no pod has before its sidecar accepts mesh connections, and
-/// the application mark of a pod that is not `marked`. Only when present, since `remove` of an
-/// absent path fails the whole patch.
-fn remove_marks(pod: &Pod, marked: bool) -> Vec<JsonPatchOp> {
-    let present = |map: &Option<BTreeMap<String, String>>, key: &str| {
+/// Whether `pod` has one of the two marks.
+pub fn has_mark(pod: &Pod) -> bool {
+    let has = |map: &Option<BTreeMap<String, String>>, key: &str| {
         map.as_ref().is_some_and(|map| map.contains_key(key))
     };
-    let remove = |map: &str, key: &str| JsonPatchOp {
-        op: "remove",
-        path: format!("/metadata/{map}/{}", key.replace('/', "~1")),
-        value: Value::Null,
+    has(&pod.metadata.annotations, APPLICATION_MARK) || has(&pod.metadata.labels, RECEIVER_MARK)
+}
+
+/// A key of the metadata, and the value that it must have. `None`: the pod must not have the key.
+type Wanted = (&'static str, Option<String>);
+
+/// The application mark and the annotation that says why there is none. They always agree. A pod
+/// without a sidecar has neither.
+fn mesh_annotations(pod: &Pod, sidecar: bool) -> [Wanted; 2] {
+    let (mark, skipped) = match application_of(pod) {
+        _ if !sidecar => (None, None),
+        Ok(name) => (name, None),
+        Err(InvalidName) => (None, Some(INVALID_APPLICATION.to_string())),
     };
-    let mut ops = Vec::new();
-    if !marked && present(&pod.metadata.annotations, APPLICATION_MARK) {
-        ops.push(remove("annotations", APPLICATION_MARK));
-    }
-    if present(&pod.metadata.labels, RECEIVER_MARK) {
-        ops.push(remove("labels", RECEIVER_MARK));
-    }
+    [(APPLICATION_MARK, mark), (MESH_SKIPPED_ANNOTATION, skipped)]
+}
+
+/// The operations that give `pod` these annotations and labels. All the keys of one map are in one
+/// call: a pod can have no map, and two operations that add it would lose the keys of the first.
+fn metadata_patch(pod: &Pod, annotations: &[Wanted], labels: &[Wanted]) -> Vec<JsonPatchOp> {
+    let mut ops = map_patch(
+        "annotations",
+        pod.metadata.annotations.as_ref(),
+        annotations,
+    );
+    ops.extend(map_patch("labels", pod.metadata.labels.as_ref(), labels));
     ops
+}
+
+/// The operations for the map `/metadata/<field>`: one that adds it if the pod has none, else one
+/// for each key that differs. `remove` of an absent key would fail the whole patch.
+fn map_patch(
+    field: &str,
+    map: Option<&BTreeMap<String, String>>,
+    wanted: &[Wanted],
+) -> Vec<JsonPatchOp> {
+    let op = |op, path, value| JsonPatchOp { op, path, value };
+    let Some(map) = map else {
+        let new: BTreeMap<_, _> = wanted
+            .iter()
+            .filter_map(|(key, value)| Some((*key, value.as_ref()?)))
+            .collect();
+        return match new.is_empty() {
+            true => Vec::new(),
+            false => vec![op("add", format!("/metadata/{field}"), json!(new))],
+        };
+    };
+    wanted
+        .iter()
+        .filter(|(key, value)| map.get(*key) != value.as_ref())
+        .map(|(key, value)| {
+            let path = format!("/metadata/{field}/{}", pointer_token(key));
+            match value {
+                Some(value) => op("add", path, json!(value)),
+                None => op("remove", path, Value::Null),
+            }
+        })
+        .collect()
 }
 
 /// Images of `containers` with the pull policy of the first container running each, in order
@@ -2420,7 +2408,7 @@ mod tests {
 
     #[test]
     fn mtl_56_inj_02_only_the_marks_of_an_injected_pod_are_corrected() {
-        let corrected = |p: &Pod| applied(p, &correct_marks(p));
+        let corrected = |p: &Pod| applied(p, &uninjected_patch(p, None, true));
         // The mark is right: no operation.
         let mut p = with_sidecar(pod());
         annotate(&mut p, APPLICATION_MARK, "shop-api");
@@ -2464,16 +2452,81 @@ mod tests {
     fn mtl_56_a_pod_without_an_application_or_without_a_sidecar_loses_its_marks() {
         let mut copy = with_sidecar(pod());
         copy.metadata.owner_references = None;
-        let mut wrong = with_sidecar(pod());
-        label(&mut wrong, "mimic.platform.io/application", "Pay");
-        for (case, clean) in [("copy", copy), ("wrong", wrong), ("no sidecar", pod())] {
-            assert_eq!(correct_marks(&clean), [], "{case}");
+        for (case, clean) in [("copy", copy), ("no sidecar", pod())] {
+            assert_eq!(uninjected_patch(&clean, None, true), [], "{case}");
             let mut p = clean.clone();
             annotate(&mut p, "a", "b");
             let want = serde_json::to_value(&p).unwrap();
             annotate(&mut p, APPLICATION_MARK, "shop-api");
+            annotate(&mut p, MESH_SKIPPED_ANNOTATION, INVALID_APPLICATION);
             label(&mut p, RECEIVER_MARK, "1");
-            assert_eq!(applied(&p, &correct_marks(&p)).1, want, "{case}");
+            assert_eq!(
+                applied(&p, &uninjected_patch(&p, None, true)).1,
+                want,
+                "{case}"
+            );
         }
+    }
+
+    #[test]
+    fn mtl_56_mesh_skipped_agrees_with_the_mark_of_an_injected_pod() {
+        let patched = |p: &Pod| applied(p, &uninjected_patch(p, None, true));
+        let mut p = with_sidecar(pod());
+        label(&mut p, "mimic.platform.io/application", "Pay");
+        annotate(&mut p, APPLICATION_MARK, "shop-api");
+        let (ops, doc) = patched(&p);
+        assert_eq!(
+            doc["metadata"]["annotations"],
+            json!({"mimic.platform.io/mesh-skipped": "invalid-application"})
+        );
+        assert_eq!(ops.as_array().unwrap().len(), 2);
+        // The label becomes valid.
+        let mut p: Pod = serde_json::from_value(doc).unwrap();
+        assert_eq!(patched(&p).0, json!([]));
+        label(&mut p, "mimic.platform.io/application", "pay");
+        assert_eq!(
+            patched(&p).1["metadata"]["annotations"],
+            json!({"mimic.platform.io/mesh-application": "pay"})
+        );
+    }
+
+    #[test]
+    fn mtl_56_inj_02_a_skipped_pod_gets_its_reason_and_its_marks_in_one_operation_for_each_map() {
+        let reason = Some(SkipReason::Unavailable);
+        let skipped = "mimic.platform.io/skipped";
+        // No map: one operation holds the two keys.
+        let bare = with_sidecar(pod());
+        assert_eq!(
+            applied(&bare, &uninjected_patch(&bare, reason, true)).0,
+            json!([{
+                "op": "add",
+                "path": "/metadata/annotations",
+                "value": {(APPLICATION_MARK): "shop-api", (skipped): "unavailable"},
+            }])
+        );
+        // With the maps, each key has its operation, and the other keys stay.
+        let mut p = pod();
+        annotate(&mut p, "a", "b");
+        annotate(&mut p, APPLICATION_MARK, "pay");
+        label(&mut p, RECEIVER_MARK, "1");
+        let (ops, doc) = applied(&p, &uninjected_patch(&p, reason, true));
+        assert_eq!(
+            ops,
+            json!([
+                {"op": "add", "path": "/metadata/annotations/mimic.platform.io~1skipped", "value": "unavailable"},
+                {"op": "remove", "path": "/metadata/annotations/mimic.platform.io~1mesh-application"},
+                {"op": "remove", "path": "/metadata/labels/mimic.platform.io~1mesh-tls"},
+            ])
+        );
+        assert_eq!(
+            doc["metadata"]["annotations"],
+            json!({"a": "b", (skipped): "unavailable"})
+        );
+        // With the mesh off, the marks are not read, and no reason gives no operation.
+        assert_eq!(
+            applied(&p, &uninjected_patch(&p, reason, false)).0,
+            json!([ops[0]])
+        );
+        assert_eq!(uninjected_patch(&p, None, false), []);
     }
 }
