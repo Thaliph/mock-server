@@ -578,6 +578,10 @@ async fn gw_54_weights_p2c_distribution_and_error_answers_no_endpoint_no_backend
         );
         assert!(metrics.contains(&needle), "missing {needle}");
     }
+    for (backend, reason) in [("none", "no-backend"), ("invalid", "invalid-backend")] {
+        let labels = format!("backend=\"{backend}\",status_class=\"5xx\",reason=\"{reason}\"");
+        assert!(metrics.contains(&labels), "missing {labels}");
+    }
 }
 
 #[tokio::test]

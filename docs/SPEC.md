@@ -4607,7 +4607,10 @@ no insignificant whitespace):
   `<namespace>/<name>` and `<namespace>/<name>:<port>`; `service` is the Service the app called
   and `backend` the Service port the request went to: from #448 the drawn backend of a routed
   request, `none` for a `no-route` or `no-backend` answer, `invalid` for an
-  `invalid-backend` one and `redirect` for a redirect of the gateway (§7.10); `route` (from #448) is the matched route's `<namespace>/<name>`, `none`
+  `invalid-backend` one and `redirect` for a redirect of the gateway, also when it is refused
+  with `414` (§7.10). A request that the gateway refuses before it has a route (`no-route`,
+  `invalid-request`, `unsupported`, `misdirected`) has the Gateway as `service` (`none` before
+  the first view), and `none` as `route` and `backend`; `route` (from #448) is the matched route's `<namespace>/<name>`, `none`
   when the Service port has no route or none matched; `reason` is `none`, the `x-mimic-error` of
   an answer of the sidecar (from #448 also `no-route`, `no-backend`, `invalid-backend`, from
   #449 `timeout` for the `504` of a route timeout, from #451 `breaker-open`, with `backend` the
@@ -13183,7 +13186,7 @@ The spec text is §7.13 "Argo Rollouts". The maintainer must confirm the selecti
 Design: `docs/design/mimic-mesh.md` §5, §15. Spec text: §7.10 ("Gateway view", "Backend protocol
 and re-framing", "HTTPS listeners in the gateway"), §11.1 (M6, #816). Levels and harness as in
 §12.48 and §12.51. GW-130 to GW-140 are #816 (HTTP/2 over TLS). GW-141 to GW-149 are the
-redirects (§7.10 "Redirects"). #816 also changes GW-109 and GW-124.
+redirects (§7.10 "Redirects"). GW-156 is the count of the refusals (§7.9 "Metrics"). #816 also changes GW-109 and GW-124.
 
 Out of scope:
 - TLS to backends, client certificates, WebSocket, `CONNECT`, HTTP/3;
@@ -13234,6 +13237,7 @@ Out of scope:
 | GW-147 | **I** (gateway, access line and metrics). A redirect writes one access line with `direction: gateway`, `listener`, `route`, `rule` and `status: 301`, without `backend`, `upstream`, `attempts` and `reason`. `mimic_mesh_requests_total` counts it with `backend="redirect"`, `status_class="3xx"` and `reason="none"`. 200 redirects write at most 10 access lines each second, and the metric counts each one. No line and no label holds the `Location`, the query or a value of the request but the `authority` and `path` fields of §4.1. |
 | GW-148 | **E** (`scripts/e2e-gateway.sh`). A route on the `HTTP` listener with `scheme: https` and `statusCode: 301` gets `Accepted: True`. `curl` gets `301` and the `Location` `https://<host><path>`. |
 | GW-149 | **D** (security review by `security-auditor`, before the merge). A request cannot choose another host than its own in `Location`, cannot put a line break or a second field in the answer, and cannot make the gateway read a body as a request (GW-141, GW-145, GW-146). |
+| GW-156 | **I** (gateway, count of the refusals). 20 requests that no route matches, one request with two `Host` fields (refused by the head reader) and one with a `..` segment (refused by the edge check) count in `mimic_mesh_requests_total` with the Gateway as `service`, `route="none"`, `backend="none"`, `status_class="4xx"` and their `reason`. A `414` of a redirect counts with its route, `backend="redirect"` and `reason="invalid-request"`. A `no-backend` answer has `backend="none"`, and an `invalid-backend` answer has `backend="invalid"`. |
 
 ### 12.59 AZP — Access rules between applications
 

@@ -12,11 +12,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use hyper::Request;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
+use hyper::{Request, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use mimic_core::mesh::head::{Reader, Stop};
+use mimic_core::mesh::reason::Reason;
 use mimic_core::proxy::H2_PREFACE;
 use mimic_core::proxy::http1::Reason as Http1Reason;
 use mimic_runtime::admin::Readiness;
@@ -612,11 +613,17 @@ async fn connection(gateway: Arc<Gateway>, mut tcp: TcpStream, addr: SocketAddr,
             )) = decided
             {
                 let status = if reason == Http1Reason::HeadTooLarge {
-                    431
+                    StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
                 } else {
-                    400
+                    StatusCode::BAD_REQUEST
                 };
-                exchange::refused_status(&ctx, request.as_ref(), status);
+                exchange::refused_status(&ctx, request.as_ref(), status.as_u16());
+                super::route::count_refusal(
+                    &gateway,
+                    status,
+                    Reason::InvalidRequest,
+                    std::time::Instant::now(),
+                );
                 let mut client = connection
                     .into_parts()
                     .io
