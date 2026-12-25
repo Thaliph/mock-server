@@ -32,7 +32,7 @@ use super::idle::{ConnIdle, IdleReg};
 use super::resets::ResetBudget;
 use super::state::GatewayState;
 use super::tls::{HandshakeErr, TlsState};
-use crate::exchange::{self, Ctx};
+use crate::exchange::{self, Ctx, RequestCount};
 use crate::listener::{self, Direction};
 use crate::mesh::{Gate, Progress, Protocol, REFUSAL_LINGER, REFUSED};
 use crate::transport::Stream;
@@ -345,8 +345,11 @@ pub(crate) struct PhaseGuard {
     _head_guard: Option<HeadGuard>,
     permit: Option<OwnedSemaphorePermit>,
     idle_reg: Option<IdleReg>,
-    /// Set while a drop of the request is a reset by its HTTP/2 client.
+    /// HTTP/2: the budget of the connection.
     resets: Option<Arc<ResetBudget>>,
+    request: Option<Arc<RequestCount>>,
+    /// The request ended, and not by a reset of its client.
+    answered: bool,
 }
 
 impl PhaseGuard {
@@ -368,11 +371,13 @@ impl PhaseGuard {
             permit: None,
             idle_reg: None,
             resets: None,
+            request: None,
+            answered: false,
         }
     }
 
-    /// Counts the request in the reset budget of its connection if it ends before
-    /// [`Self::settled`].
+    /// Counts the request in the reset budget of its connection if its client wasted a backend
+    /// connection.
     fn counted_in(mut self, resets: Option<Arc<ResetBudget>>) -> PhaseGuard {
         self.resets = resets;
         self
@@ -380,7 +385,11 @@ impl PhaseGuard {
 
     /// The request is over for another reason than a reset of the client.
     pub(crate) fn settled(&mut self) {
-        self.resets = None;
+        self.answered = true;
+    }
+
+    pub(crate) fn set_request(&mut self, request: Arc<RequestCount>) {
+        self.request = Some(request);
     }
 
     pub(crate) fn set_permit(&mut self, permit: OwnedSemaphorePermit) {
@@ -403,7 +412,9 @@ impl Drop for PhaseGuard {
         if let Some(progress) = &self.progress {
             progress.finish();
         }
-        if let Some(resets) = &self.resets {
+        if let (Some(resets), Some(request)) = (&self.resets, &self.request)
+            && request.wasted(self.answered)
+        {
             resets.reset(std::time::Instant::now());
         }
     }
@@ -717,7 +728,7 @@ async fn drive<F: Future>(
             _ = phase.changed() => {}
             () = idle_changed => {}
             () = resets_spent => {
-                tracing::debug!("the client reset too many requests: its connection is closed");
+                tracing::info!("the client reset too many requests: its connection is closed");
                 return false;
             }
             () = expired => {

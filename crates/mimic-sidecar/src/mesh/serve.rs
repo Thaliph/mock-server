@@ -821,6 +821,7 @@ pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<Me
         let upstream = pick.as_ref().map_or(dst, |p| p.endpoint().addr);
         if let Some(t) = exec.tracker.as_mut() {
             t.route(backend, upstream, tries);
+            t.tried(upstream_protocol == Protocol::Http1);
         }
         match try_once(
             router,
@@ -1168,18 +1169,11 @@ async fn try_once(
                 written: true,
             }
         }
-        Sent::Response(response) => {
-            // `hyper` writes the next request of this connection in HTTP/1.0, which has no
-            // `chunked`: its body would be lost.
-            if response.version() == hyper::Version::HTTP_10 {
-                lease.discard();
-            }
-            Tried::Answer {
-                response: Box::new(response),
-                conn: Conn { pick, lease },
-                deadline,
-            }
-        }
+        Sent::Response(response) => Tried::Answer {
+            response: Box::new(response),
+            conn: Conn { pick, lease },
+            deadline,
+        },
         Sent::Failed(e) => Tried::Failed {
             // The error of a body that the client broke says nothing of the pod, whatever its
             // form: towards HTTP/2, `hyper` resets the stream itself.

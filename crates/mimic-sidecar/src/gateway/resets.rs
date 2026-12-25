@@ -1,17 +1,18 @@
 //! The reset budget of an HTTP/2 client connection (spec §7.10 "Routing reserve", #816).
 //!
-//! A request that the client resets before the end of its answer closes the HTTP/1.1 connection
-//! of its backend. `hyper` counts only the streams reset before it accepts them, so without this
-//! budget one client connection makes the gateway open backend connections at any rate.
+//! A request that its client resets or breaks, or that an HTTP/1.1 pod answers before the end of
+//! its body, costs the pod its connection. `hyper` counts only the streams reset before it accepts
+//! them, so without this budget one client connection makes the gateway open backend connections
+//! at any rate.
 
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
-/// The resets that a connection can use at once.
+/// The requests that a connection can use at once.
 const BURST: u32 = 100;
-/// The time that gives one reset back.
+/// The time that gives one back.
 const REFILL: Duration = Duration::from_millis(100);
 
 pub(crate) struct ResetBudget {
@@ -35,7 +36,7 @@ impl ResetBudget {
         }
     }
 
-    /// The client reset one request.
+    /// The client wasted one request.
     pub(crate) fn reset(&self, now: Instant) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let steps = now.duration_since(state.refilled).as_millis() / REFILL.as_millis();

@@ -87,6 +87,10 @@ impl PoolTuning {
     }
 }
 
+/// How long a pod that did not answer in HTTP/2 is not dialled again: the requests of one client
+/// must not open a connection each (spec §7.10).
+const NOT_HTTP2_FOR: Duration = Duration::from_secs(1);
+
 /// The first bytes of a pod are not the `SETTINGS` of HTTP/2.
 #[derive(Debug)]
 struct NotHttp2;
@@ -294,7 +298,11 @@ impl Lease {
                     unreachable!("a lease sends once");
                 };
                 let res = live.try_send_request(req).await;
-                if res.is_ok() {
+                // `hyper` writes the next request of a connection that answered in HTTP/1.0 in that
+                // version, which has no `chunked`: its body would be lost.
+                if let Ok(response) = &res
+                    && response.version() != hyper::Version::HTTP_10
+                {
                     *sender = Some(live);
                 }
                 res
@@ -615,6 +623,8 @@ pub(crate) struct H2Pool {
     tuning: PoolTuning,
     started: Instant,
     conns: Mutex<Vec<Conn>>,
+    /// When the pod last did not answer in HTTP/2.
+    not_http2: Mutex<Option<Instant>>,
     /// One connection is opened at a time, so that streams opened together share it.
     connecting: tokio::sync::Mutex<()>,
     /// Checkouts waiting for or performing a connect; keeps `sweep()` from dropping the pool.
@@ -654,6 +664,7 @@ impl H2Pool {
             tuning,
             started: Instant::now(),
             conns: Mutex::new(Vec::new()),
+            not_http2: Mutex::new(None),
             connecting: tokio::sync::Mutex::new(()),
             pending: AtomicUsize::new(0),
             draining: AtomicBool::new(false),
@@ -717,6 +728,9 @@ impl H2Pool {
         if let Some(lease) = self.free().filter(|_| !fresh) {
             return Ok(lease);
         }
+        if lock(&self.not_http2).is_some_and(|at| at.elapsed() < NOT_HTTP2_FOR) {
+            return Err(io::Error::other(NotHttp2));
+        }
         if lock(&self.conns).len() < MAX_H2_CONNECTIONS {
             let stream = dial_wire(
                 self.dial,
@@ -745,6 +759,7 @@ impl H2Pool {
                     Ok(Ok(()))
                 )
             {
+                *lock(&self.not_http2) = Some(Instant::now());
                 return Err(io::Error::other(NotHttp2));
             }
             let conn = Conn {

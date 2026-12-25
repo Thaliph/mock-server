@@ -42,6 +42,7 @@ pub(crate) async fn handle(
     head_exceeded: bool,
 ) -> Result<Response<MeshBody>, BoxError> {
     let (tracker, req) = Tracker::start(&ctx, protocol.label(), None, req);
+    guard.set_request(tracker.request_count());
     if head_exceeded {
         tracker.synthetic(
             StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE.as_u16(),

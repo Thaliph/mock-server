@@ -210,7 +210,7 @@ async fn gw_138_a_pod_without_http2_is_not_dialled_for_each_grpc_request() {
             .header("content-type", "application/grpc")
             .body(())
             .unwrap();
-        let answer = client.call(request, Some(&[b"x"]), None).await.unwrap();
+        let answer = client.call(request, None, None).await.unwrap();
         assert_eq!(answer.status, 502);
     }
     // One connection each second.
@@ -223,7 +223,7 @@ async fn gw_138_an_h2c_pod_without_http2_is_a_failed_connect() {
     let _logs = capture_logs();
     let raw = RawBackend::start(pod(1)).await;
     let grpc = H2Backend::start().await;
-    let rig = start_with(H2C, 1, &[raw.addr, grpc.addr]).await;
+    let rig = start_with(H2C, 2, &[raw.addr, grpc.addr]).await;
     let client = rig.h2(HOST).await;
     for _ in 0..10 {
         assert_eq!(client.get(&url("/x")).await.status, 200);
