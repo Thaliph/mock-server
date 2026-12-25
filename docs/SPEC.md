@@ -6975,6 +6975,8 @@ spec:
   - With `mode: report`, the controller ignores it.
   - With each other value of `mode`, it selects its targets and permits nothing. The other enforced policies still permit their calls. If
     a target cannot be read, the object selects each application of its namespace.
+- **A policy of a newer release.** An older release that reads a field or a value that it does not know finds the policy `Invalid`. If the
+  policy is enforced, it then permits nothing. Thus a new field never permits more calls in an older release.
 - **Too large.** One set of one application has at most 128 KiB in the view. The controller adds the policies in the order of their
   creation time, then of their name. It leaves out each policy that does not fit, as a whole. This policy still selects the application. Thus a
   limit can refuse a call, and never permits one.
