@@ -537,7 +537,9 @@ async fn mtl_57_a_pod_with_no_application_is_forbidden() {
 
 #[tokio::test]
 async fn mtl_57_a_gateway_pod_gets_the_name_of_its_deployment() {
-    let s = setup();
+    let mut s = setup();
+    // One review for each pod is more than the burst of a source.
+    s.api.limiter = ReviewLimiter::new((100, 100), (100, 100), 16);
     let gateway = |gateway: &str, owner: &str, change: &dyn Fn(&mut Pod)| {
         let mut pod = pod("g", None, owner);
         pod.gateway = Some(gateway.to_string());
