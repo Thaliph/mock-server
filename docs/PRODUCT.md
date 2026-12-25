@@ -100,7 +100,8 @@ order:
 9. Publish the benchmark (#844), measured again with mTLS.
 
 The design of the items 2 and 3 is [`design/mesh-security.md`](design/mesh-security.md), and their contract is `docs/SPEC.md`
-§7.13. None of the items 2 to 5 exists today. Until they are delivered, the documentation must say that mimic has no mTLS.
+§7.13. The design of the item 4 is [`design/access-rules.md`](design/access-rules.md), and its contract is `docs/SPEC.md` §7.14.
+None of the items 2 to 5 exists today. Until they are delivered, the documentation must say that mimic has no mTLS.
 
 ## Later (roadmap, not scheduled)
 
