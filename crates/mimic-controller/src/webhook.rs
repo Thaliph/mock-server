@@ -1699,8 +1699,8 @@ pub(crate) mod tests {
         );
         let text = metrics.encode();
         let skipped = r#"{result="skipped",reason="pod-disabled"} 1"#;
-        assert!(text.contains(skipped), "{text}");
-        assert!(!text.contains(r#"result="fallback""#), "{text}");
+        assert!(text.contains(skipped));
+        assert!(!text.contains(r#"result="fallback""#));
     }
 
     #[tokio::test]

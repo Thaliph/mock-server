@@ -1357,7 +1357,7 @@ fn mtl_58_without_the_permission_on_pods_the_controller_injects_and_serves_the_v
             .decode(encoded)
             .unwrap();
         let patch = String::from_utf8(patch).unwrap();
-        assert!(patch.contains("mimic-sidecar"), "{patch}");
+        assert!(patch.contains("mimic-sidecar"), "no sidecar in the patch");
         // The view, and the mode and the mocks of the egress pull.
         let answer = |path: &str| {
             let mut tls = tls_client(api, &ca);
