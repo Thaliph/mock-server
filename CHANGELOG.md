@@ -21,6 +21,9 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Fixed
 
+- **Private keys in the log of the controller.** When the API server gave an answer that was not a valid Secret, the
+  controller wrote the whole answer in a WARN line, with the TLS seed or the key of the webhook certificate. No line
+  holds an answer now. A request for one of these Secrets ends after 10 s.
 - **Docker Compose (#891).** The controller writes a WARN when the workload name of a sidecar is in no item of the
   workloads file, with the names that the items name. Before, only the INFO line of the request said `forbidden`.
 - **Mode (#900).** A sidecar gets its mode also when the controller cannot reach Valkey. Before, a service in `mock` whose
