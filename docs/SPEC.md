@@ -5298,13 +5298,16 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
         double `/` at the join. An empty path becomes `/`. The target `*` also gives `/`.
       - *Query:* that of the request, unchanged.
       - A byte of the request path or query that is not printable ASCII is percent-encoded.
+      - *Size:* at most 16 KiB. A request whose `Location` would be longer gets `414`
+        `invalid-request`, because a client that reads no answer makes the gateway hold them.
     - *The answer* has the configured status, `Location` and `content-length: 0`, and no
       `x-mimic-error`. The `ResponseHeaderModifier` of the rule applies, but it does not change
       `Location`. The `RequestHeaderModifier` and the `timeouts` of the rule have no effect. The
       gateway answers after the route selection, without a slot of the routing reserve, and it
       does not read the body. On HTTP/1, an unread body closes the connection after the answer.
     - *Access line and metrics.* The access line has `listener`, `route`, `rule` and `status`, and
-      no `backend`, `upstream`, `attempts` and `reason`. It is always written. The request counts in
+      no `backend`, `upstream`, `attempts` and `reason`. The limit of §9 "Refusal lines" applies,
+      with its own window. The request counts in
       `mimic_mesh_requests_total` with `backend="redirect"`, `status_class="3xx"` and
       `reason="none"`. The `Location` is in no log line and in no label.
   - **Stale view.** If the view is older than `MIMIC_MESH_STALE_AFTER`, the routes still apply.
@@ -7903,9 +7906,11 @@ random numbers it hands to the draw.
   `target` and `message`. Access logs (one line per exchange, `target` = `access`) and
   component logs. Level from `MIMIC_LOG` (`tracing` filter syntax, default `info`).
 - **Refusal lines (#762).** A refusal is an answer of the sidecar or of the gateway with the
-  reason `no-route`, `invalid-request` (`400` or `431`), `unsupported` or, from #458,
+  reason `no-route`, `invalid-request` (`400`, `414` or `431`), `unsupported` or, from #458,
   `misdirected` (`421`). The request alone
-  causes it, so a client can send refusals at any rate. The process limits the access lines of
+  causes it, so a client can send refusals at any rate. A redirect of the gateway (§7.10
+  "Redirects") follows the same rules, and the WARN line of its window has the `reason`
+  `redirect`. The process limits the access lines of
   refusals for each pair of `direction` and `reason`:
   1. The first refusal of a pair starts a window of one second. The next refusal of the pair
      after the end of the window starts a new window.
@@ -7919,7 +7924,7 @@ random numbers it hands to the draw.
   The limit changes no answer and no metric: `mimic_http_requests_total` and
   `mimic_mesh_requests_total` count every refusal. The access line of a refusal has `reason`.
   Other access lines have no limit. The windows use the monotonic clock of the process, and
-  each sidecar or gateway instance keeps its own windows (at most 9 pairs). The limit is a
+  each sidecar or gateway instance keeps its own windows (at most 10 pairs). The limit is a
   constant. 10 lines show the paths of a faulty client. A flood writes at most 11 lines in each
   window of a pair. The limits hold for each window, not for each sliding second: a sliding
   second across two windows can hold up to 21 lines. The WARN line holds no host, path or
@@ -10008,7 +10013,7 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   "Refusal lines" counts all clients of a pair of `direction` and `reason` together. During a
   flood, the refusals of other clients of that pair in the same second can have no access line.
   The metrics still count every refusal. The WARN line of the last window of a pair comes only
-  with the next refusal of that pair. The `rejected` lines of HTTP/2 (one per connection) and
+  with the next refusal of that pair. The same is true for the redirects of the gateway. The `rejected` lines of HTTP/2 (one per connection) and
   the lines of admission refusals (§4.1) have no limit from #762.
 - (M6, #457) **`from: All` shares the host names.** With `allowedRoutes.namespaces.from: All`,
   any namespace can attach a route to the listener. Such a route can take a more specific
@@ -13145,13 +13150,13 @@ Out of scope:
 | GW-138 | **I** (gateway, the mesh client applies). On HTTP/2 over TLS to HTTP/1.1 backends: a pod that refuses connections is tried, then another pod answers. A request with a buffered body is sent whole again after a `503` that the policy retries. The header modifiers of the route apply before the re-framing. When the client resets its stream, the backend connection closes and is not used again. 20 requests of an HTTP/1.1 client with a broken chunk to two `h2c` pods eject no pod. 20 gRPC requests to two HTTP/1.1 pods get `502` `invalid-response`, the pods read no byte of them, and no pod is ejected. 200 gRPC requests open at most one connection each second to such a pod. With `h2c` on the port, another pod gets the request. One connection gets closed after at least 100 requests and before 400, when each request is reset, has a body that breaks its length, or is answered before the end of its body. 150 `POST` requests to a pod that refuses connections get `503` and keep the client connection. Whole answers, also with trailers, use no reset budget. |
 | GW-139 | **E** (`scripts/e2e-gateway.sh`). On the `HTTPS` listener, `curl --http2` gets `200` with HTTP version 2 from an HTTP/1.1 backend. `curl --http1.1` gets `200` with version 1.1. |
 | GW-140 | **D** (security review by `security-auditor`, before the merge). The re-framing gives no request smuggling (GW-134, GW-136). The HTTP/2 limits and the memory budget hold over TLS (GW-124, GW-133). SNI and host cannot select different listeners on one connection (GW-137). An unknown `appProtocol` cannot change a view or a destination (GW-131). |
-| GW-141 | **U** (`gateway::redirect`, the `Location`). <ul><li>Scheme and port: each of the combinations of listener scheme (`http`, `https`), listener port (80, 443, 8080, 8443), configured scheme (absent, `http`, `https`) and configured port (absent, 80, 443, 8443) gives the URL of §7.10.</li><li>Prefix: with the match `/foo` and `/foo/`, the replacements `/xyz`, `/xyz/`, `/` and an empty value give for `/foo/bar`, `/foo/`, `/foo` the paths `/xyz/bar`, `/xyz/`, `/xyz` (`/xyz/` for the replacement `/xyz/`), and `/bar`, `/`, `/`. The match `/` with `/xyz` gives `/xyz/bar` for `/bar`.</li><li>The query stays, also when it is empty (`?`) or holds `?` and `//`. A host `::1` gives `[::1]`. The target `*` gives `/`. A path that starts with `//` stays after the host.</li><li>Property: for each path and query that the parser accepts, the result is printable ASCII without space, and its authority is the expected host and port.</li></ul> |
+| GW-141 | **U** (`gateway::redirect`, the `Location`). <ul><li>Scheme and port: each of the combinations of listener scheme (`http`, `https`), listener port (80, 443, 8080, 8443), configured scheme (absent, `http`, `https`) and configured port (absent, 80, 443, 8443) gives the URL of §7.10.</li><li>Prefix: with the match `/foo` and `/foo/`, the replacements `/xyz`, `/xyz/`, `/` and an empty value give for `/foo/bar`, `/foo/`, `/foo` the paths `/xyz/bar`, `/xyz/`, `/xyz` (`/xyz/` for the replacement `/xyz/`), and `/bar`, `/`, `/`. The match `/` with `/xyz` gives `/xyz/bar` for `/bar`.</li><li>The query stays, also when it is empty (`?`) or holds `?` and `//`. A host `::1` gives `[::1]`. The target `*` gives `/`. A path that starts with `//` stays after the host.</li><li>Property: for each path and query that the parser accepts, the result is printable ASCII without space, and its authority is the expected host and port.</li><li>A `Location` of 16 KiB is given, and a longer one is refused.</li></ul> |
 | GW-142 | **U** (`mesh::route`, `gateway::attach`). A route with a redirect is programmed for its Gateway parent, and its rule has the redirect in the gateway view and `backends: []`. The same route has `UnsupportedValue`, `unsupported: rules[0].filters[0].type: RequestRedirect` for its Service parent, and it is in no mesh view. Each value that §7.10 refuses gives `UnsupportedValue` with the path of its field: a `scheme` `ftp`, a `hostname` with `*`, an IP address, a port `0`, a status `300`, a path type `Other`, a path without a value, a path without `/` or with `?`, `#`, `\` or a space, a path over 1024 bytes, `backendRefs`, a mirror, a second redirect, and `ReplacePrefixMatch` with an `Exact` match or with two matches. |
 | GW-143 | **U** (`gateway::view`). A view with redirects reads back to the same bytes. `GatewayView::from_json` refuses each value that GW-142 refuses, and a redirect with a backend or a mirror. `View::from_json` refuses `redirect`. A view without redirects has the same bytes as before. |
 | GW-144 | **U** (controller, converter). `requestRedirect` converts with each of its fields. An unknown field in it or in its `path` is in `unknown_fields` with its path. A port out of range is not cut to a valid port: the route is not programmed. |
-| GW-145 | **I** (gateway, answers). An `HTTP` listener on a port with a redirect to `https`, and an `HTTPS` listener. <ul><li>`GET /a?b=c` gets the status, exactly one `Location`, `content-length: 0` and no `x-mimic-error`, on HTTP/1.1, on HTTP/2 with prior knowledge and on HTTP/2 over TLS. `HEAD` gets the same head.</li><li>No connection reaches a backend.</li><li>A `ResponseHeaderModifier` adds its field, and its `location` does not replace the `Location`.</li><li>A `Host` with a port and with upper case letters gives the host in lower case without that port. Two `Host` fields still get `400`.</li><li>A more specific route with a backend wins over the redirect, and answers `200`.</li></ul> |
+| GW-145 | **I** (gateway, answers). An `HTTP` listener on a port with a redirect to `https`, and an `HTTPS` listener. <ul><li>`GET /a?b=c` gets the status, exactly one `Location`, `content-length: 0` and no `x-mimic-error`, on HTTP/1.1, on HTTP/2 with prior knowledge and on HTTP/2 over TLS. `HEAD` gets the same head.</li><li>No connection reaches a backend.</li><li>A `ResponseHeaderModifier` adds its field, and its `location` does not replace the `Location`.</li><li>A `Host` with a port and with upper case letters gives the host in lower case without that port. Two `Host` fields still get `400`.</li><li>A more specific route with a backend wins over the redirect, and answers `200`.</li><li>A target that gives a `Location` over 16 KiB gets `414` `invalid-request`, and the next request on the connection gets its redirect.</li></ul> |
 | GW-146 | **I** (gateway, connection). On one HTTP/1.1 connection, 20 requests without a body get 20 redirects. A `POST` with an unread body gets the redirect with `connection: close`, and the bytes of the body are never read as a request. On HTTP/2, a `POST` with a body gets the redirect, and the next stream works. With each slot of the routing reserve taken by held requests, a redirect is still answered. |
-| GW-147 | **I** (gateway, access line and metrics). A redirect writes one access line with `direction: gateway`, `listener`, `route`, `rule` and `status: 301`, without `backend`, `upstream`, `attempts` and `reason`. `mimic_mesh_requests_total` counts it with `backend="redirect"`, `status_class="3xx"` and `reason="none"`. No line and no label holds the `Location`, the query or a value of the request but the `authority` and `path` fields of §4.1. |
+| GW-147 | **I** (gateway, access line and metrics). A redirect writes one access line with `direction: gateway`, `listener`, `route`, `rule` and `status: 301`, without `backend`, `upstream`, `attempts` and `reason`. `mimic_mesh_requests_total` counts it with `backend="redirect"`, `status_class="3xx"` and `reason="none"`. 200 redirects write at most 10 access lines each second, and the metric counts each one. No line and no label holds the `Location`, the query or a value of the request but the `authority` and `path` fields of §4.1. |
 | GW-148 | **E** (`scripts/e2e-gateway.sh`). A route on the `HTTP` listener with `scheme: https` and `statusCode: 301` gets `Accepted: True`. `curl` gets `301` and the `Location` `https://<host><path>`. |
 | GW-149 | **D** (security review by `security-auditor`, before the merge). A request cannot choose another host than its own in `Location`, cannot put a line break or a second field in the answer, and cannot make the gateway read a body as a request (GW-141, GW-145, GW-146). |
 

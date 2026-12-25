@@ -3,7 +3,7 @@
 use proptest::prelude::*;
 
 use super::host::{Host, request_host};
-use super::redirect::{Received, location};
+use super::redirect::{MAX_LOCATION, Received, location};
 use crate::mesh::route::{MatchView, PathView, RedirectView};
 
 fn view(json: serde_json::Value) -> RedirectView {
@@ -27,7 +27,7 @@ fn at(redirect: &RedirectView, matched: &str, host: &str, target: &str) -> Strin
         host: &request_host(host).unwrap(),
         target,
     };
-    location(redirect, &prefix(matched), received)
+    location(redirect, &prefix(matched), received).unwrap()
 }
 
 #[test]
@@ -60,7 +60,7 @@ fn gw_141_scheme_and_port() {
                     let name = if https { "https" } else { "http" };
                     assert_eq!(
                         location(&redirect, &prefix("/"), received),
-                        format!("{name}://a.test{shown}/x"),
+                        Some(format!("{name}://a.test{shown}/x")),
                         "{tls} {listener} {scheme:?} {port:?}"
                     );
                 }
@@ -135,6 +135,29 @@ fn gw_141_host_query_and_odd_targets() {
     }
     let named = view(serde_json::json!({"hostname": "b.test", "status": 302}));
     assert_eq!(at(&named, "/", "a.test", "/x"), "http://b.test/x");
+}
+
+#[test]
+fn gw_141_a_location_over_16_kib_is_none() {
+    let same = view(serde_json::json!({"status": 302}));
+    let host = Host::Name("a.test".into());
+    let length = |target: String| {
+        let received = Received {
+            tls: false,
+            port: 80,
+            host: &host,
+            target: &target,
+        };
+        location(&same, &prefix("/"), received).map(|l| l.len())
+    };
+    let room = MAX_LOCATION - "http://a.test/?".len();
+    assert_eq!(
+        length(format!("/?{}", "a".repeat(room))),
+        Some(MAX_LOCATION)
+    );
+    assert_eq!(length(format!("/?{}", "a".repeat(room + 1))), None);
+    // Two bytes of UTF-8 become six.
+    assert_eq!(length(format!("/?{}", "\u{e9}".repeat(room / 6 + 1))), None);
 }
 
 proptest! {

@@ -279,3 +279,38 @@ async fn gw_147_one_access_line_and_one_count_without_the_location() {
     assert!(!scrape.contains("canary-query"));
     assert!(!lines[0].to_string().contains("canary-query"));
 }
+
+#[tokio::test]
+async fn gw_147_a_flood_of_redirects_writes_ten_lines_each_second() {
+    let logs = capture_logs();
+    let (rig, _raw) = start().await;
+    let get = format!("GET /a?b=c HTTP/1.1\r\nHost: {HOST}\r\n\r\n");
+    let mut client = TcpStream::connect(rig.http).await.unwrap();
+    let started = std::time::Instant::now();
+    for _ in 0..200 {
+        assert_redirect(&ask(&mut client, &get).await);
+    }
+    let windows = started.elapsed().as_secs() as usize + 1;
+    logs.settled().await;
+    let lines = logs.access();
+    let lines = lines.iter().filter(|l| l["direction"] == "gateway").count();
+    assert!((10..=10 * windows).contains(&lines), "{lines} lines");
+    let scrape = rig.metrics.encode();
+    let labels = ["backend=\"redirect\""];
+    assert_eq!(metric(&scrape, "mimic_mesh_requests_total", &labels), 200.0);
+}
+
+#[tokio::test]
+async fn gw_145_a_location_over_16_kib_gets_414() {
+    let _logs = capture_logs();
+    let (rig, _raw) = start().await;
+    let long = "a".repeat(17_000);
+    let mut client = TcpStream::connect(rig.http).await.unwrap();
+    let get = format!("GET /a?{long} HTTP/1.1\r\nHost: {HOST}\r\n\r\n");
+    let answer = ask(&mut client, &get).await;
+    assert!(answer[0].starts_with("HTTP/1.1 414"));
+    assert_eq!(fields(&answer, "x-mimic-error"), ["invalid-request"]);
+    assert!(fields(&answer, "location").is_empty());
+    let get = format!("GET /a?b=c HTTP/1.1\r\nHost: {HOST}\r\n\r\n");
+    assert_redirect(&ask(&mut client, &get).await);
+}

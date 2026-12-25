@@ -217,7 +217,7 @@ async fn route_inner(
     if let Some(filters) = &rule_view.filters
         && let Some(redirect) = &filters.redirect
     {
-        let location = location(
+        let Some(location) = location(
             redirect,
             &rule_view.matches,
             Received {
@@ -226,7 +226,11 @@ async fn route_inner(
                 host: &host,
                 target: head.uri.path_and_query().map_or("/", |p| p.as_str()),
             },
-        );
+        ) else {
+            let status = StatusCode::URI_TOO_LONG;
+            tracker.synthetic(status.as_u16(), Reason::InvalidRequest);
+            return Ok(answer(status, Reason::InvalidRequest, close));
+        };
         // The view and `location` permit neither a bad status nor a byte that is no field value.
         let status = StatusCode::from_u16(redirect.status)?;
         return Ok(redirect_answer(

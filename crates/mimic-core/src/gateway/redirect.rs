@@ -7,6 +7,10 @@ use crate::mesh::route::{
     MatchView, PREFIX, RedirectView, redirect_prefix as prefix, split_target,
 };
 
+/// Longest `Location`: a client that does not read its answers makes the gateway hold them, up to
+/// three times the bytes of the target (the memory budget, §7.10).
+pub const MAX_LOCATION: usize = 16 * 1024;
+
 /// What the `Location` takes from the request and its listener.
 #[derive(Debug, Clone, Copy)]
 pub struct Received<'a> {
@@ -21,8 +25,8 @@ pub struct Received<'a> {
 }
 
 /// The `Location` of the answer to `req`, which matched a rule with `matches`: an absolute
-/// URL of printable ASCII.
-pub fn location(redirect: &RedirectView, matches: &[MatchView], req: Received) -> String {
+/// URL of printable ASCII. `None`: it is longer than [`MAX_LOCATION`].
+pub fn location(redirect: &RedirectView, matches: &[MatchView], req: Received) -> Option<String> {
     let scheme = match redirect.scheme.as_deref() {
         Some(s) => s,
         None if req.tls => "https",
@@ -46,39 +50,45 @@ pub fn location(redirect: &RedirectView, matches: &[MatchView], req: Received) -
     if port != known {
         out.push_str(&format!(":{port}"));
     }
-    match &redirect.path {
-        None => push(&mut out, path),
+    let (start, kept) = match &redirect.path {
+        None => ("", path),
         Some(p) if p.kind == PREFIX => {
             let kept = prefix(matches)
                 .and_then(|m| path.strip_prefix(m))
                 .unwrap_or(path);
             if kept.is_empty() {
-                push(&mut out, or_root(&p.value));
+                (or_root(&p.value), "")
             } else {
-                push(&mut out, p.value.trim_end_matches('/'));
-                push(&mut out, kept);
+                (p.value.trim_end_matches('/'), kept)
             }
         }
-        Some(p) => push(&mut out, or_root(&p.value)),
+        Some(p) => (or_root(&p.value), ""),
+    };
+    let mark = if query.is_some() { "?" } else { "" };
+    for text in [start, kept, mark, query.unwrap_or_default()] {
+        push(&mut out, text)?;
     }
-    if let Some(query) = query {
-        out.push('?');
-        push(&mut out, query);
-    }
-    out
+    Some(out)
 }
 
 fn or_root(path: &str) -> &str {
     if path.is_empty() { "/" } else { path }
 }
 
-/// Adds `text`; a byte that is not printable ASCII is percent-encoded.
-fn push(out: &mut String, text: &str) {
+/// Adds `text`, a byte that is not printable ASCII percent-encoded; `None` over [`MAX_LOCATION`].
+fn push(out: &mut String, text: &str) -> Option<()> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for b in text.bytes() {
+        if out.len() >= MAX_LOCATION {
+            return None;
+        }
         if b.is_ascii_graphic() {
             out.push(char::from(b));
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0xf)]));
         }
     }
+    (out.len() <= MAX_LOCATION).then_some(())
 }

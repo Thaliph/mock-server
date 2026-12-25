@@ -172,7 +172,7 @@ $LOGS | jq -c 'select(.message == "connection") | {direction, dst, sni, intercep
 - Requests that the codec or the HTTP/2 stack refused before a stream existed: no line (see the accepted limits in
   the spec, §4.1).
 - HTTPS passed through without interception: only a `connection` line (SNI, bytes, duration).
-- Refusals (`reason` `no-route`, `invalid-request` or `unsupported`) write at most 10 lines per second for each pair
+- Refusals (`reason` `no-route`, `invalid-request`, `unsupported` or `misdirected`) and the redirects of a gateway write at most 10 lines per second for each pair
   of `direction` and `reason`: the next refusal of the pair after a full second writes one WARN
   `refusal log limit reached` with the count `suppressed` of the lines not written, and the metrics count every refusal.
 

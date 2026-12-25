@@ -189,7 +189,9 @@ spec:
 - A `ResponseHeaderModifier` applies to the answer, but it cannot change `Location`.
 - The controller refuses another value with `Accepted: False`, `UnsupportedValue`, and the path of the field.
 - The sidecars do not support this filter. A route with a Service parent and a redirect is not programmed for that parent.
-- `mimic_mesh_requests_total` counts the redirects with `backend="redirect"`.
+- `mimic_mesh_requests_total` counts the redirects with `backend="redirect"`. The gateway writes at most 10 access lines
+  for them each second.
+- A request whose `Location` would be longer than 16 KiB gets `414`.
 
 > **Port of the `Location`.** A Service or a load balancer can map port 443 to another listener port. With `scheme: https`
 > and no `port`, the `Location` has no port, so the client uses 443. Set `port` if the clients use another port.
