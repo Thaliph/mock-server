@@ -3708,8 +3708,8 @@ no insignificant whitespace):
   - **Not programmed** (the route is in no view, `Accepted: False`, reason `UnsupportedValue`,
     message `unsupported: <field path>` naming the first such field in document order, e.g.
     `rules[0].filters[1].type: URLRewrite`; no value of the route is copied but the type): a
-    `RegularExpression` path, header or query match; a filter `URLRewrite`, `RequestRedirect`,
-    `CORS`, `ExtensionRef` or of a type the controller does not know; `backendRefs[].filters`;
+    `RegularExpression` path, header or query match; a filter `URLRewrite`, `RequestRedirect`
+    (programmed for a Gateway parent, §7.10 "Redirects"), `CORS`, `ExtensionRef` or of a type the controller does not know; `backendRefs[].filters`;
     a field the controller does not know at any level of `spec` (experimental channel); a
     `RequestHeaderModifier` or `ResponseHeaderModifier` naming (any case) `host`,
     `content-length`, `transfer-encoding`, `connection`, `keep-alive`, `proxy-connection`, `te`,
@@ -5069,8 +5069,8 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
        accepted`;
     2. no candidate listener: `False`, `NoMatchingParent`, message `no listener matches
        sectionName or port`;
-    3. the route is not programmed (§7.9 "Routes"): `False`, `UnsupportedValue`, with the
-       message of §7.9;
+    3. the route is not programmed (§7.9 "Routes", with the exception of "Redirects" below):
+       `False`, `UnsupportedValue`, with the message of §7.9;
     4. no candidate listener allows the route: `False`, `NotAllowedByListeners`, message `no
        listener allows routes from namespace <route namespace>`;
     5. no allowing candidate listener has a hostname that intersects the route's `hostnames`
@@ -5189,7 +5189,7 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
     1. the edge checks below;
     2. the strip of request fields below;
     3. the listener selection;
-    4. the route selection;
+    4. the route selection. A rule with a redirect answers here ("Redirects" below);
     5. §7.9 "Routing" from "Backend draw" on, with the drawn backend's policy: the draw, the
        faults, the breaker, P2C with slow start, avoidance and ejection, the retries and the
        budget, the timeouts, the header modifiers and the mirrors.
@@ -5263,6 +5263,50 @@ UDPRoute, ListenerSets and mesh traffic management beyond the milestones of the 
     hop-by-hop fields, `transfer-encoding`, `upgrade`, `content-length`, `host` and the
     `x-mimic-*` fields. A pod that answers in HTTP/1.0 gets one request for each connection. A
     body that the client breaks never counts against a pod, for each pair of protocols.
+  - **Redirects.** A rule with the filter `RequestRedirect` answers the client itself. No request
+    goes to a backend. The filter is programmed for a Gateway parent only. For a Service parent it
+    stays `UnsupportedValue` (§7.9 "Routes"). Thus one route with the two kinds of parent can have
+    `Accepted: True` for its Gateway and `Accepted: False` for its Service.
+    - *Accepted values.* A value out of this list makes the route not programmed. The message
+      names the field, as in §7.9.
+
+      | Field of `requestRedirect` | Values | Absent |
+      |---|---|---|
+      | `scheme` | `http`, `https` | the scheme of the listener |
+      | `hostname` | a DNS name of at most 253 characters, without a wildcard. It is not an IP address. | the request host |
+      | `port` | 1 to 65535 | see "Port" below |
+      | `statusCode` | 301, 302, 303, 307, 308 | 302 |
+      | `path.type` | `ReplaceFullPath`, `ReplacePrefixMatch` | the path of the request |
+      | `path.replaceFullPath`, `path.replacePrefixMatch` | Empty, or `/` and then at most 1023 characters of printable ASCII without space, `?`, `#` and `\\` | not programmed |
+
+      A rule with `RequestRedirect` is also not programmed when it has `backendRefs`, a
+      `RequestMirror`, or a second `RequestRedirect`. `ReplacePrefixMatch` needs exactly one match,
+      of type `PathPrefix`. A rule without `matches` has the match `PathPrefix` `/`.
+    - *In the view*, the `filters` of the rule have `"redirect":{"hostname":"www.example.com",
+      "path":{"type":"ReplaceFullPath","value":"/new"},"port":8443,"scheme":"https","status":301}`.
+      `status` is always present. The other members are absent when the route does not set them.
+      `backends` is `[]`. The gateway refuses a view whose redirect breaks a rule above. The mesh
+      view never has `redirect`, and a sidecar refuses it.
+    - *`Location`* is always an absolute URL: `<scheme>://<host>[:<port>]<path>[?<query>]`.
+      - *Host:* the configured `hostname`, else the request host of "Listener selection". An IPv6
+        address is in brackets.
+      - *Port:* the configured `port`. Without it, and with a configured `scheme`, the well-known
+        port of that scheme. Without the two, the port of the listener. The URL has no port when
+        it is 80 with `http`, or 443 with `https` (Gateway API).
+      - *Path:* `ReplaceFullPath` gives its value. `ReplacePrefixMatch` replaces the matched
+        prefix, and keeps the rest of the path. The rest starts at a `/`, and the result has no
+        double `/` at the join. An empty path becomes `/`. The target `*` also gives `/`.
+      - *Query:* that of the request, unchanged.
+      - A byte of the request path or query that is not printable ASCII is percent-encoded.
+    - *The answer* has the configured status, `Location` and `content-length: 0`, and no
+      `x-mimic-error`. The `ResponseHeaderModifier` of the rule applies, but it does not change
+      `Location`. The `RequestHeaderModifier` and the `timeouts` of the rule have no effect. The
+      gateway answers after the route selection, without a slot of the routing reserve, and it
+      does not read the body. On HTTP/1, an unread body closes the connection after the answer.
+    - *Access line and metrics.* The access line has `listener`, `route`, `rule` and `status`, and
+      no `backend`, `upstream`, `attempts` and `reason`. It is always written. The request counts in
+      `mimic_mesh_requests_total` with `backend="redirect"`, `status_class="3xx"` and
+      `reason="none"`. The `Location` is in no log line and in no label.
   - **Stale view.** If the view is older than `MIMIC_MESH_STALE_AFTER`, the routes still apply.
     Each try then goes to the ClusterIP of the drawn backend, counted as a fallback. A headless
     backend keeps the pods of the stale view.
@@ -10084,6 +10128,10 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   refuses a view that has `appProtocol`, and keeps the view that it holds. The controller rolls
   the gateway pods to its own version, so this lasts for the rollout only. An old pod that
   restarts in that time holds no view and is not ready.
+- (M6) **A redirect can name the host of the request.** Without `hostname`, `Location` holds the
+  request host, as the Gateway API says. A route for the hostname `*` thus sends the client back
+  to the host that the client itself named. Set `hostname` where a shared cache can keep the
+  answer. A view with `redirect` and an old gateway pod: the same limit as for `appProtocol`.
 - (M6, #458) **One certificate per listener at a time.** The gateway presents the first loaded
   certificate of the `certificateRefs` of the listener. It does not choose among the refs of
   one listener by the SNI. Use one listener for each hostname. A new ref reaches the view
@@ -12736,7 +12784,7 @@ Out of scope:
 - `TLSRoute` and `tls.mode: Passthrough`;
 - HTTP/2 over TLS and `appProtocol` (#816, §12.58);
 - the choice among the refs of one listener by the SNI;
-- a redirect from HTTP to HTTPS (`RequestRedirect` stays not programmed);
+- a redirect from HTTP to HTTPS (`RequestRedirect` stays not programmed until §12.58);
 - mesh traffic management (v2).
 
 **Decisions recorded on #458** (taken with the recommended option while the maintainer is away):
@@ -13054,8 +13102,8 @@ The spec text is §7.13 "Argo Rollouts". The maintainer must confirm the selecti
 
 Design: `docs/design/mimic-mesh.md` §5, §15. Spec text: §7.10 ("Gateway view", "Backend protocol
 and re-framing", "HTTPS listeners in the gateway"), §11.1 (M6, #816). Levels and harness as in
-§12.48 and §12.51. GW-130 to GW-140 are #816 (HTTP/2 over TLS). GW-141 to GW-149 are kept for
-the redirects. #816 also changes GW-109 and GW-124.
+§12.48 and §12.51. GW-130 to GW-140 are #816 (HTTP/2 over TLS). GW-141 to GW-149 are the
+redirects (§7.10 "Redirects"). #816 also changes GW-109 and GW-124.
 
 Out of scope:
 - TLS to backends, client certificates, WebSocket, `CONNECT`, HTTP/3;
@@ -13075,6 +13123,15 @@ Out of scope:
    does not change.
 7. A `421` on HTTP/2 keeps the connection open: the client can use it for the other hosts.
 
+**Decisions for the redirects** (taken with the recommended option while the maintainer is away):
+1. A redirect is for Gateway parents only. In the mesh, the application calls a Service, and a
+   redirect to another host would take the call out of the mesh.
+2. The status codes 303, 307 and 308 are accepted when the installed CRD permits them. 307 and 308
+   keep the method and the body.
+3. The port of the `Location` follows the Gateway API, also behind a load balancer that maps
+   another port: a route that needs another port sets `scheme` or `port`.
+4. `redirect` is a new member of the gateway view. The format number does not change (§11.1).
+
 | ID | Criterion |
 |---|---|
 | GW-130 | **U** (`gateway::backend`, and `mesh::router` for `h2c`; the protocol table). Each row of "Backend protocol and re-framing" gives its protocol, for each combination of client protocol, listener, gRPC and `h2c`. These values are gRPC: `application/grpc`, `application/grpc+proto`, `application/grpc;charset=utf-8`, `Application/GRPC`. These are not: `application/grpc-web`, `application/grpc-web+proto`, `application/grpcx`, `application/json`, an empty value, no field, two fields. |
@@ -13088,6 +13145,15 @@ Out of scope:
 | GW-138 | **I** (gateway, the mesh client applies). On HTTP/2 over TLS to HTTP/1.1 backends: a pod that refuses connections is tried, then another pod answers. A request with a buffered body is sent whole again after a `503` that the policy retries. The header modifiers of the route apply before the re-framing. When the client resets its stream, the backend connection closes and is not used again. 20 requests of an HTTP/1.1 client with a broken chunk to two `h2c` pods eject no pod. 20 gRPC requests to two HTTP/1.1 pods get `502` `invalid-response`, the pods read no byte of them, and no pod is ejected. 200 gRPC requests open at most one connection each second to such a pod. With `h2c` on the port, another pod gets the request. One connection gets closed after at least 100 requests and before 400, when each request is reset, has a body that breaks its length, or is answered before the end of its body. 150 `POST` requests to a pod that refuses connections get `503` and keep the client connection. Whole answers, also with trailers, use no reset budget. |
 | GW-139 | **E** (`scripts/e2e-gateway.sh`). On the `HTTPS` listener, `curl --http2` gets `200` with HTTP version 2 from an HTTP/1.1 backend. `curl --http1.1` gets `200` with version 1.1. |
 | GW-140 | **D** (security review by `security-auditor`, before the merge). The re-framing gives no request smuggling (GW-134, GW-136). The HTTP/2 limits and the memory budget hold over TLS (GW-124, GW-133). SNI and host cannot select different listeners on one connection (GW-137). An unknown `appProtocol` cannot change a view or a destination (GW-131). |
+| GW-141 | **U** (`gateway::redirect`, the `Location`). <ul><li>Scheme and port: each of the combinations of listener scheme (`http`, `https`), listener port (80, 443, 8080, 8443), configured scheme (absent, `http`, `https`) and configured port (absent, 80, 443, 8443) gives the URL of §7.10.</li><li>Prefix: with the match `/foo` and `/foo/`, the replacements `/xyz`, `/xyz/`, `/` and an empty value give for `/foo/bar`, `/foo/`, `/foo` the paths `/xyz/bar`, `/xyz/`, `/xyz` (`/xyz/` for the replacement `/xyz/`), and `/bar`, `/`, `/`. The match `/` with `/xyz` gives `/xyz/bar` for `/bar`.</li><li>The query stays, also when it is empty (`?`) or holds `?` and `//`. A host `::1` gives `[::1]`. The target `*` gives `/`. A path that starts with `//` stays after the host.</li><li>Property: for each path and query that the parser accepts, the result is printable ASCII without space, and its authority is the expected host and port.</li></ul> |
+| GW-142 | **U** (`mesh::route`, `gateway::attach`). A route with a redirect is programmed for its Gateway parent, and its rule has the redirect in the gateway view and `backends: []`. The same route has `UnsupportedValue`, `unsupported: rules[0].filters[0].type: RequestRedirect` for its Service parent, and it is in no mesh view. Each value that §7.10 refuses gives `UnsupportedValue` with the path of its field: a `scheme` `ftp`, a `hostname` with `*`, an IP address, a port `0`, a status `300`, a path type `Other`, a path without a value, a path without `/` or with `?`, `#`, `\` or a space, a path over 1024 bytes, `backendRefs`, a mirror, a second redirect, and `ReplacePrefixMatch` with an `Exact` match or with two matches. |
+| GW-143 | **U** (`gateway::view`). A view with redirects reads back to the same bytes. `GatewayView::from_json` refuses each value that GW-142 refuses, and a redirect with a backend or a mirror. `View::from_json` refuses `redirect`. A view without redirects has the same bytes as before. |
+| GW-144 | **U** (controller, converter). `requestRedirect` converts with each of its fields. An unknown field in it or in its `path` is in `unknown_fields` with its path. A port out of range is not cut to a valid port: the route is not programmed. |
+| GW-145 | **I** (gateway, answers). An `HTTP` listener on a port with a redirect to `https`, and an `HTTPS` listener. <ul><li>`GET /a?b=c` gets the status, exactly one `Location`, `content-length: 0` and no `x-mimic-error`, on HTTP/1.1, on HTTP/2 with prior knowledge and on HTTP/2 over TLS. `HEAD` gets the same head.</li><li>No connection reaches a backend.</li><li>A `ResponseHeaderModifier` adds its field, and its `location` does not replace the `Location`.</li><li>A `Host` with a port and with upper case letters gives the host in lower case without that port. Two `Host` fields still get `400`.</li><li>A more specific route with a backend wins over the redirect, and answers `200`.</li></ul> |
+| GW-146 | **I** (gateway, connection). On one HTTP/1.1 connection, 20 requests without a body get 20 redirects. A `POST` with an unread body gets the redirect with `connection: close`, and the bytes of the body are never read as a request. On HTTP/2, a `POST` with a body gets the redirect, and the next stream works. With each slot of the routing reserve taken by held requests, a redirect is still answered. |
+| GW-147 | **I** (gateway, access line and metrics). A redirect writes one access line with `direction: gateway`, `listener`, `route`, `rule` and `status: 301`, without `backend`, `upstream`, `attempts` and `reason`. `mimic_mesh_requests_total` counts it with `backend="redirect"`, `status_class="3xx"` and `reason="none"`. No line and no label holds the `Location`, the query or a value of the request but the `authority` and `path` fields of §4.1. |
+| GW-148 | **E** (`scripts/e2e-gateway.sh`). A route on the `HTTP` listener with `scheme: https` and `statusCode: 301` gets `Accepted: True`. `curl` gets `301` and the `Location` `https://<host><path>`. |
+| GW-149 | **D** (security review by `security-auditor`, before the merge). A request cannot choose another host than its own in `Location`, cannot put a line break or a second field in the answer, and cannot make the gateway read a body as a request (GW-141, GW-145, GW-146). |
 
 ### 12.59 AZP — Access rules between applications
 
