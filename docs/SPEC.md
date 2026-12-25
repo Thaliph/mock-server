@@ -9676,6 +9676,10 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   break the mesh. Delete the Secret `<release>-mesh-ca` by hand when no workload uses it.
 - (§7.13) **TLS of the app is encrypted two times** between two marked pods. The receiver must know the identity of the
   caller, so the caller puts this TLS in a mesh connection.
+- (From §7.16) **A policy that compares the version of a custom resource must name each version.** From the step Serve, a user can write each
+  resource of mimic in `v1` and in `v1alpha1`. A policy of the administrator with `matchPolicy: Exact`, or of a tool that compares
+  the version, does not see the version that it does not name. mimic cannot find these policies. The administrator adds
+  `v1` to them before the upgrade.
 
 ### 11.2 Failure modes (#614)
 
