@@ -12,9 +12,10 @@ use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Request, Response, StatusCode, Version as HyperVersion};
 use mimic_core::gateway::backend::{Client, is_grpc, speaks_h2};
 use mimic_core::gateway::edge::{EdgeRequest, Version, check, strip_request};
+use mimic_core::gateway::redirect::{Received, location};
 use mimic_core::gateway::table::TlsChoice;
 use mimic_core::mesh::reason::Reason;
-use mimic_core::mesh::route::{Pick, Received, draw};
+use mimic_core::mesh::route::{Pick, draw};
 use mimic_core::mesh::timeout::Kind;
 
 use super::idle::{ConnIdle, IdleWatch};
@@ -216,7 +217,8 @@ async fn route_inner(
     if let Some(filters) = &rule_view.filters
         && let Some(redirect) = &filters.redirect
     {
-        let location = redirect.location(
+        let location = location(
+            redirect,
             &rule_view.matches,
             Received {
                 tls: sni_listener.is_some(),

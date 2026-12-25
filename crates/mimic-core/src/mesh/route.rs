@@ -19,8 +19,8 @@ mod tests_redirect;
 mod tests_table;
 
 pub use apply::{FieldList, Pick, draw};
-pub(crate) use redirect::check as check_redirect;
-pub use redirect::{Received, RedirectView};
+pub use redirect::RedirectView;
+pub(crate) use redirect::{PREFIX, check as check_redirect, prefix as redirect_prefix};
 pub use table::{Matches, RequestParts, Table, split_target};
 #[cfg(test)]
 pub(crate) use table::{count_steps, route_holds, take_steps};
@@ -342,7 +342,8 @@ pub fn compile(route: &Route, services: &[Service], grants: Option<&[ReferenceGr
     compile_as(Parent::Service, route, services, grants)
 }
 
-/// Like [`compile`], for the Gateway parents of `route` (§7.10 "Redirects").
+/// Like [`compile`], for the Gateway parents of `route` (§7.10 "Redirects"): the result attaches to
+/// no Service and has no Service parent. `gateway::attach` finds the listeners.
 pub fn compile_for_gateway(
     route: &Route,
     services: &[Service],
@@ -389,7 +390,7 @@ fn compile_as(
     let mut parents = vec![];
     let mut attachments: BTreeMap<String, Option<BTreeSet<u16>>> = BTreeMap::new();
     for (index, p) in route.parents.iter().enumerate() {
-        if !p.group.is_empty() || p.kind != "Service" {
+        if parent == Parent::Gateway || !p.group.is_empty() || p.kind != "Service" {
             continue;
         }
         let ns = p.namespace.as_deref().unwrap_or(&route.namespace);

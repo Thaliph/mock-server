@@ -1,18 +1,19 @@
 //! The `RequestRedirect` filter (spec §7.10 "Redirects"): its form in a gateway view, the values
-//! it accepts and the `Location` of an answer. Pure.
+//! it accepts. `gateway::redirect` answers with it. Pure.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
 
+use super::table::match_prefix;
 use super::{MatchView, PathView, RuleView};
-use crate::gateway::host::{Host, valid};
+use crate::gateway::host::valid;
 use crate::mesh::input::Redirect;
+use crate::mesh::view::MAX_PATH_BYTES;
 
 const FULL_PATH: &str = "ReplaceFullPath";
-const PREFIX: &str = "ReplacePrefixMatch";
-/// Longest replacement path (the CRD's `maxLength`).
-const MAX_PATH: usize = 1024;
+pub(crate) const PREFIX: &str = "ReplacePrefixMatch";
+const TYPE: &str = "path.type";
 const DEFAULT_STATUS: u16 = 302;
 
 /// Field order is alphabetical: the JSON is canonical (sorted keys).
@@ -28,19 +29,6 @@ pub struct RedirectView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheme: Option<String>,
     pub status: u16,
-}
-
-/// What the `Location` takes from the request and its listener.
-#[derive(Debug, Clone, Copy)]
-pub struct Received<'a> {
-    /// The listener is an `HTTPS` listener.
-    pub tls: bool,
-    /// The port of the listener.
-    pub port: u16,
-    /// The request host (§7.10 "Listener selection").
-    pub host: &'a Host,
-    /// The path and the query of the target, as received.
-    pub target: &'a str,
 }
 
 impl RedirectView {
@@ -62,32 +50,32 @@ impl RedirectView {
     }
 
     /// The first field, under `requestRedirect`, with a value that is not accepted.
-    pub(super) fn refused(&self) -> Option<String> {
+    pub(super) fn refused(&self) -> Option<&'static str> {
         if self
             .scheme
             .as_deref()
             .is_some_and(|s| !matches!(s, "http" | "https"))
         {
-            return Some("scheme".into());
+            return Some("scheme");
         }
         if self.hostname.as_deref().is_some_and(|h| !precise(h)) {
-            return Some("hostname".into());
+            return Some("hostname");
         }
         if let Some(p) = &self.path {
             let field = match p.kind.as_str() {
-                FULL_PATH => "replaceFullPath",
-                PREFIX => "replacePrefixMatch",
-                other => return Some(format!("path.type: {other}")),
+                FULL_PATH => "path.replaceFullPath",
+                PREFIX => "path.replacePrefixMatch",
+                _ => return Some(TYPE),
             };
             if !replacement(&p.value) {
-                return Some(format!("path.{field}"));
+                return Some(field);
             }
         }
         if self.port == Some(0) {
-            return Some("port".into());
+            return Some("port");
         }
         if !matches!(self.status, 301 | 302 | 303 | 307 | 308) {
-            return Some("statusCode".into());
+            return Some("statusCode");
         }
         None
     }
@@ -96,63 +84,11 @@ impl RedirectView {
     fn fits(&self, matches: &[MatchView]) -> bool {
         self.path.as_ref().is_none_or(|p| p.kind != PREFIX) || prefix(matches).is_some()
     }
-
-    /// The `Location` of the answer to `req`, which matched a rule with `matches`: an absolute
-    /// URL of printable ASCII.
-    pub fn location(&self, matches: &[MatchView], req: Received) -> String {
-        let scheme = match self.scheme.as_deref() {
-            Some(s) => s,
-            None if req.tls => "https",
-            None => "http",
-        };
-        let known = if scheme == "https" { 443 } else { 80 };
-        let port = match (self.port, &self.scheme) {
-            (Some(port), _) => port,
-            (None, Some(_)) => known,
-            (None, None) => req.port,
-        };
-        let (path, query) = match req.target.split_once('?') {
-            Some((path, query)) => (path, Some(query)),
-            None => (req.target, None),
-        };
-        let path = if path.starts_with('/') { path } else { "/" };
-
-        let mut out = format!("{scheme}://");
-        match (&self.hostname, req.host) {
-            (Some(name), _) | (None, Host::Name(name)) => out.push_str(name),
-            (None, Host::Ip(IpAddr::V4(ip))) => out.push_str(&ip.to_string()),
-            (None, Host::Ip(IpAddr::V6(ip))) => out.push_str(&format!("[{ip}]")),
-        }
-        if port != known {
-            out.push_str(&format!(":{port}"));
-        }
-        match &self.path {
-            None => push(&mut out, path),
-            Some(p) if p.kind == PREFIX => {
-                let kept = prefix(matches)
-                    .and_then(|m| path.strip_prefix(m))
-                    .unwrap_or(path);
-                if kept.is_empty() {
-                    push(&mut out, or_root(&p.value));
-                } else {
-                    push(&mut out, p.value.trim_end_matches('/'));
-                    push(&mut out, kept);
-                }
-            }
-            Some(p) => push(&mut out, or_root(&p.value)),
-        }
-        if let Some(query) = query {
-            out.push('?');
-            push(&mut out, query);
-        }
-        out
-    }
 }
 
 /// The checks of a rule with a redirect in a view (GW-143).
 pub(crate) fn check(rule: &RuleView, redirect: &RedirectView) -> Result<(), String> {
     if let Some(field) = redirect.refused() {
-        let field = field.split(':').next().unwrap_or_default();
         return Err(format!("a redirect {field} is not valid"));
     }
     if !redirect.fits(&rule.matches) {
@@ -185,10 +121,15 @@ pub(super) fn unsupported(
             return Some(format!("{at}.requestRedirect"));
         };
         if let Some(field) = redirect.refused() {
-            return Some(format!("{at}.requestRedirect.{field}"));
+            let at = format!("{at}.requestRedirect.{field}");
+            // As for the other types that are not supported, the message has the value.
+            return Some(match &redirect.path {
+                Some(p) if field == TYPE => format!("{at}: {}", p.kind),
+                _ => at,
+            });
         }
         if !redirect.fits(matches) {
-            return Some(format!("{at}.requestRedirect.path.type: {PREFIX}"));
+            return Some(format!("{at}.requestRedirect.{TYPE}: {PREFIX}"));
         }
         found = Some(redirect);
     }
@@ -199,12 +140,10 @@ pub(super) fn unsupported(
     (!rule.backend_refs.is_empty()).then(|| format!("{at}.backendRefs"))
 }
 
-/// The value of the only match, a `PathPrefix`, without its last `/`.
-fn prefix(matches: &[MatchView]) -> Option<&str> {
+/// The prefix that the only match removes, a `PathPrefix`.
+pub(crate) fn prefix(matches: &[MatchView]) -> Option<&str> {
     match matches {
-        [MatchView { path: Some(p), .. }] if p.kind == "PathPrefix" => {
-            Some(p.value.trim_end_matches('/'))
-        }
+        [MatchView { path: Some(p), .. }] if p.kind == "PathPrefix" => Some(match_prefix(&p.value)),
         _ => None,
     }
 }
@@ -216,23 +155,8 @@ fn precise(name: &str) -> bool {
 
 fn replacement(path: &str) -> bool {
     (path.is_empty() || path.starts_with('/'))
-        && path.len() <= MAX_PATH
+        && path.len() <= MAX_PATH_BYTES
         && path
             .bytes()
             .all(|b| b.is_ascii_graphic() && !matches!(b, b'?' | b'#' | b'\\'))
-}
-
-fn or_root(path: &str) -> &str {
-    if path.is_empty() { "/" } else { path }
-}
-
-/// Adds `text`; a byte that is not printable ASCII is percent-encoded.
-fn push(out: &mut String, text: &str) {
-    for b in text.bytes() {
-        if b.is_ascii_graphic() {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
 }

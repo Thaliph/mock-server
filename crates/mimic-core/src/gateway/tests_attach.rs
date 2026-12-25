@@ -207,10 +207,13 @@ fn gw_40_the_service_parent_entry_is_unchanged() {
         parents: vec![parent(None, "store", None)],
         ..both.clone()
     };
-    let a = with(vec![both]);
+    // The mesh writes the entry of the Service, the gateway its own only.
+    let mesh = compile(&both, &s.services, s.grants.as_deref());
     let alone = compile(&only_service, &s.services, s.grants.as_deref());
-    assert_eq!(a.compiled["shop/r"].parents, alone.parents);
-    assert_eq!(a.compiled["shop/r"].parents.len(), 1);
+    assert_eq!(mesh.parents, alone.parents);
+    assert_eq!(mesh.parents.len(), 1);
+    let a = with(vec![both]);
+    assert!(a.compiled["shop/r"].parents.is_empty());
     let got = entries(&a, "shop/r");
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].index, 1);

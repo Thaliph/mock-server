@@ -204,7 +204,8 @@ pub(super) const MAX_MATCHES: usize = 64;
 pub(super) const MAX_ITEMS: usize = 16;
 pub(super) const MAX_WEIGHT: u32 = 1_000_000;
 const MAX_VALUE_BYTES: usize = 4096;
-const MAX_PATH_BYTES: usize = 1024;
+/// A path of a match or of a redirect.
+pub(super) const MAX_PATH_BYTES: usize = 1024;
 /// A header name (RTE-45); `Table` and the modifiers never hold more.
 const MAX_NAME_BYTES: usize = 256;
 const METHODS: [&str; 9] = [

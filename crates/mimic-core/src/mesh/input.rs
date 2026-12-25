@@ -341,7 +341,7 @@ pub struct RedirectPath {
 }
 
 /// A rule filter. `kind` is the `type`; only the member of that type is read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RouteFilter {
     pub kind: String,
     pub request_header_modifier: Option<HeaderModifier>,

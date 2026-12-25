@@ -1523,17 +1523,12 @@ pub(crate) fn redirect_answer(
         began,
     );
     tracker.redirected(status.as_u16());
-    let mut response = Response::new(MeshBody::empty());
-    *response.status_mut() = status;
+    let mut response = empty(status, close);
     let headers = response.headers_mut();
     if let Some(modifier) = modifier {
         modifier.apply(&mut Fields(headers));
     }
     headers.insert(header::LOCATION, location);
-    headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
-    if close {
-        headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
-    }
     response
 }
 
@@ -2219,10 +2214,17 @@ pub(crate) fn request_parts<'a>(
 
 /// An answer of the sidecar: `x-mimic-error` and no body. With `close` the connection ends.
 pub(crate) fn answer(status: StatusCode, reason: Reason, close: bool) -> Response<MeshBody> {
+    let mut response = empty(status, close);
+    let reason = HeaderValue::from_static(reason.as_str());
+    response.headers_mut().insert("x-mimic-error", reason);
+    response
+}
+
+/// An answer of mimic without a body.
+fn empty(status: StatusCode, close: bool) -> Response<MeshBody> {
     let mut response = Response::new(MeshBody::empty());
     *response.status_mut() = status;
     let headers = response.headers_mut();
-    headers.insert("x-mimic-error", HeaderValue::from_static(reason.as_str()));
     // A `204` or a `304` has no content and no `content-length` (RFC 9110 §8.6).
     if status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
