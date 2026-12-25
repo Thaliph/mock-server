@@ -294,6 +294,11 @@ helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version <new-version> -n
 >   can delete this new Secret. The controller then writes `mesh authority not ready` with the `reason` `missing`, until
 >   you [restore the authority](Operations#restore-the-authority-of-the-mesh).
 
+**The marks of the pods.** From this version, the webhook writes the annotation `mimic.platform.io/mesh-application` on each new
+injected pod, and the policy `mimic-mesh-marks` protects it. The upgrade restarts no pod of yours. Before you upgrade, look for
+labels that you wrote yourself: the policy refuses each new pod with the label `mimic.platform.io/mesh-tls`. A running pod gets
+the annotation when Kubernetes creates it again. No traffic uses it yet, because the encryption of the mesh is not delivered.
+
 There is no upgrade from the legacy `v0.1.0`: uninstall it and install fresh. Roll back only out of mock: switch
 every `MimicWorkload` back to `discovery` before a `helm rollback`, or recreated pods forward for real.
 Running pods keep the sidecar version they were created with; `rollout restart` them to pick up a new

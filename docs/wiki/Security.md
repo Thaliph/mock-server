@@ -139,6 +139,26 @@ connections. No metric label or access field of faults carries a path, a header 
 decision (`mimic-core` `mesh::fault`) has no clock, no I/O and no random source of its own: the two draws are
 passed in. See [Mesh](Mesh#fault-injection).
 
+### The marks of the pods
+
+**The mesh does not encrypt the traffic between pods yet, and does not check who calls.** This version prepares it: the webhook
+writes the name of the application on each injected pod, in the annotation `mimic.platform.io/mesh-application`. The
+`ValidatingAdmissionPolicy` `<release>-mesh-marks` keeps this name correct. It exists with `mesh.enabled`, applies to each user,
+and refuses these requests:
+
+- a new pod with the annotation, but without the sidecar, or with another name than the one of the
+  [label or the owner](Configuration#labels-and-annotations-of-a-pod);
+- a change, an addition or a removal of this annotation on a pod that exists, also through its status or its binding;
+- the same for the label `mimic.platform.io/gateway`, which selects the pods of a [gateway](Gateway);
+- a change of the label `mimic.platform.io/application` on a pod with the annotation;
+- the label `mimic.platform.io/mesh-tls` on each new pod.
+
+The policy does not apply in `kube-system`, `kube-public`, `kube-node-lease` and the release namespace. It selects only the
+pods with one of these keys, and it never needs the controller. An administrator can remove it.
+
+A person who can create pods or change Deployments in a namespace can choose the name of an application of this namespace. A
+name that a person wrote before the policy existed stays until the pod is created again.
+
 ## Gateway
 
 The [gateway](Gateway) is off by default (`gateway.enabled`). With `false` the chart renders none of the rules below.

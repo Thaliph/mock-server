@@ -15,6 +15,21 @@ Check the annotation: `kubectl -n demo get pod <pod> -o jsonpath='{.metadata.ann
   use `selected` plus a `MimicWorkload` for the Deployment; the pod label `disabled` opts out.
   Injection only happens at pod creation: `kubectl rollout restart deploy/<name>`.
 
+**A pod has the annotation `mimic.platform.io/mesh-skipped: invalid-application`.** The label
+`mimic.platform.io/application` of its pod template is not a valid name. The pod has its sidecar, and its mode does not
+change. Today this has no other effect. Write a DNS-1123 name, for example `cart`, or remove the label. Then restart the
+Deployment.
+
+**The API server refuses a pod or a change with `mesh marks: ...`.** The policy `mimic-mesh-marks` protects the keys that
+[mimic writes](Configuration#labels-and-annotations-of-a-pod).
+
+| The message names | What to do |
+|---|---|
+| `only mimic writes the annotation mimic.platform.io/mesh-application`, or `must be the application of the pod` | Remove the annotation from the manifest or the pod template. A copy of a running pod often has it. |
+| `no pod can have the label mimic.platform.io/mesh-tls yet` | Remove the label from the manifest or the pod template. |
+| `of a pod cannot change`, or `of a pod with a mark cannot change` | Change the pod template, and restart the workload. Do not change the running pod. |
+| `a binding cannot hold a mark` | Your scheduler copies labels or annotations into its bindings. Configure it to leave out these keys. |
+
 **ReplicaSet shows `FailedCreate` ... `violates PodSecurity "baseline"` (or `restricted`).**
 `mimic-init` needs `NET_ADMIN`/`NET_RAW`. Set `pod-security.kubernetes.io/enforce=privileged` on the
 application namespace.

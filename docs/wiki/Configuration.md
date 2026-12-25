@@ -49,6 +49,41 @@ objects created without `spec.mode` afterwards, and Deployments injected by labe
 (`status.mode.pods`: pods whose last egress answer carried the effective mode). A deployment without data has zero
 counts and no `lastPushTime`.
 
+## Labels and annotations of a pod
+
+You write these labels in the pod template, not on a running pod:
+
+| Label | Values | Effect |
+|---|---|---|
+| `mimic.platform.io/inject` | `enabled`, `disabled` | Selects the pod, or leaves it out: see [Concepts](Concepts#injection-which-pods). |
+| `mimic.platform.io/application` | A DNS-1123 subdomain of 1 to 63 characters, for example `cart` | The name of the application of the pod in the mesh. Without the label, it is the name of the Deployment. |
+
+> **The mesh does not encrypt the traffic between pods yet.** Today, the name of the application changes no traffic and closes
+> no access. A later version uses it for the certificate of the pod.
+
+Use the label `mimic.platform.io/application` for two cases only:
+
+- two Deployments are one application, for example `pay` and `pay-canary`. Give the two the value `pay`;
+- two workloads have one name, but are different applications. Give one of them another value.
+
+**A wrong value does not stop the injection.** The pod has its sidecar, its mode and its mocks, but no application. The
+annotation `mimic.platform.io/mesh-skipped: invalid-application` shows it. A value with an upper-case letter or a `_` is wrong.
+
+mimic writes these labels and annotations. Do not write them yourself:
+
+| Key | Kind | Meaning |
+|---|---|---|
+| `mimic.platform.io/injected` | annotation | The version that injected the pod. |
+| `mimic.platform.io/skipped` | annotation | Why the pod has no sidecar: see [Troubleshooting](Troubleshooting#injection). |
+| `mimic.platform.io/mesh-application` | annotation | The name of the application (with `mesh.enabled`). |
+| `mimic.platform.io/mesh-skipped` | annotation | Why an injected pod has no application (with `mesh.enabled`). |
+| `mimic.platform.io/deployment` | label | The Deployment of the pod. |
+| `mimic.platform.io/gateway` | label | The Gateway of a [gateway](Gateway) pod. |
+| `mimic.platform.io/mesh-tls` | label | Reserved for a later version. No pod can have it today. |
+
+With `mesh.enabled`, the admission policy `<release>-mesh-marks` refuses a wrong value or a change of some of these keys: see
+[Security](Security#the-marks-of-the-pods).
+
 ## Helm values
 
 Chart `deploy/helm/mimic` (released as `oci://ghcr.io/thaliph/charts/mimic`). Defaults from `values.yaml`.
