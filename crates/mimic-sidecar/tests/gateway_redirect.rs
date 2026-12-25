@@ -333,6 +333,15 @@ async fn gw_145_a_location_over_16_kib_gets_414() {
     let post = format!("POST /a?{long} HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: 4\r\n\r\n");
     let answer = ask(&mut TcpStream::connect(rig.http).await.unwrap(), &post).await;
     assert!(answer[0].starts_with("HTTP/1.1 414"));
+    let labels = [
+        "service=\"shop/web-gw\"",
+        "route=\"shop/plain\"",
+        "backend=\"redirect\"",
+        "status_class=\"4xx\"",
+        "reason=\"invalid-request\"",
+    ];
+    let scrape = rig.metrics.encode();
+    assert_eq!(metric(&scrape, "mimic_mesh_requests_total", &labels), 2.0);
     assert_eq!(fields(&answer, "connection"), ["close"]);
     let get = format!("GET /a?b=c HTTP/1.1\r\nHost: {HOST}\r\n\r\n");
     assert_redirect(&ask(&mut client, &get).await);
