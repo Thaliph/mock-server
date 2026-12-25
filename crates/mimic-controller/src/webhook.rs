@@ -1678,6 +1678,24 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn mtl_56_ha_04_a_disabled_pod_gets_no_patch_before_the_sync_of_the_cache() {
+        let mut disabled = with_marks(pod());
+        disabled["metadata"]["labels"]["mimic.platform.io/inject"] = json!("disabled");
+        let (router, metrics) = setup(false, &[]);
+        let body = review("d", "shop", &disabled);
+        let out = admit(&router, "/inject/workload", body).await;
+        assert_eq!(
+            out["response"],
+            json!({"uid": "d", "allowed": true}),
+            "the label decides, the cache is not necessary"
+        );
+        let text = metrics.encode();
+        let skipped = r#"{result="skipped",reason="pod-disabled"} 1"#;
+        assert!(text.contains(skipped), "{text}");
+        assert!(!text.contains(r#"result="fallback""#), "{text}");
+    }
+
+    #[tokio::test]
     async fn mtl_56_with_the_mesh_off_the_webhook_changes_no_mark() {
         let mut host = with_marks(pod());
         host["spec"]["hostNetwork"] = json!(true);
