@@ -10,6 +10,7 @@ mod mesh;
 mod push_config;
 mod quantity;
 mod resources;
+mod secrets;
 mod sidecar_api;
 mod status;
 mod store;

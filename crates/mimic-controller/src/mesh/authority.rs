@@ -10,20 +10,18 @@ mod root;
 use std::time::{Duration, SystemTime};
 
 use k8s_openapi::api::core::v1::Secret;
-use kube::api::{GetParams, PostParams, Request};
-use kube::{Client, Resource};
+use kube::Client;
 use mimic_runtime::config::{ConfigError, Env};
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
 
 pub(crate) use root::Authority;
 
+use crate::secrets::Secrets;
 use crate::tls_ca::{RECHECK, RETRY};
 
 /// The annotation on the Secret of the TLS seed that holds the record.
 pub(crate) const RECORD: &str = "mimic.platform.io/mesh-roots";
-/// The longest time of one request to the API server.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often a pass reads the two Secrets again after a write that another client won.
 const MAX_CONFLICTS: u32 = 5;
 
@@ -128,7 +126,7 @@ pub async fn manage(client: Client, config: AuthorityConfig, metrics: AuthorityM
 }
 
 pub(crate) struct Keeper {
-    client: Client,
+    secrets: Secrets,
     config: AuthorityConfig,
     pub(crate) metrics: AuthorityMetrics,
     /// The authority that signs. `None`: the controller does not sign.
@@ -142,7 +140,7 @@ pub(crate) struct Keeper {
 impl Keeper {
     pub fn new(client: Client, config: AuthorityConfig, metrics: AuthorityMetrics) -> Keeper {
         Keeper {
-            client,
+            secrets: Secrets::new(client, &config.namespace),
             config,
             metrics,
             current: None,
@@ -214,8 +212,8 @@ impl Keeper {
         loop {
             // In this order: a record that is absent after the Secret was read empty proves that
             // no authority existed at the first read.
-            let secret = self.read(&self.config.secret).await?;
-            let Some(mut seed) = self.read(&self.config.record).await? else {
+            let secret = self.secrets.read(&self.config.secret).await?;
+            let Some(mut seed) = self.secrets.read(&self.config.record).await? else {
                 return Err(format!("the Secret {} does not exist", self.config.record));
             };
             let annotations = seed.metadata.annotations.get_or_insert_default();
@@ -229,7 +227,7 @@ impl Keeper {
                     let root = Authority::from_data(&data, now)?;
                     let mut secret = secret.unwrap_or_default();
                     secret.data = Some(data);
-                    let written = self.write(&self.config.secret, &secret).await?;
+                    let written = self.secrets.replace(&self.config.secret, &secret).await?;
                     if written {
                         created = true;
                         tracing::info!(root = root.short_root(), "mesh authority created");
@@ -242,7 +240,7 @@ impl Keeper {
                         return Ok(Ok(*authority));
                     }
                     annotations.insert(RECORD.to_string(), new);
-                    if self.write(&self.config.record, &seed).await? {
+                    if self.secrets.replace(&self.config.record, &seed).await? {
                         return Ok(Ok(*authority));
                     }
                     false
@@ -260,52 +258,6 @@ impl Keeper {
                     return Err("another client changed the Secrets at each write".to_string());
                 }
             }
-        }
-    }
-
-    /// The Secret `name`, or `None` if it does not exist.
-    async fn read(&self, name: &str) -> Result<Option<Secret>, String> {
-        let request = self.request().get(name, &GetParams::default());
-        match self.send("read", name, request).await? {
-            // Not `Api::get`: when an answer does not parse, `kube` logs the answer.
-            Ok(text) => serde_json::from_str(&text)
-                .map(Some)
-                .map_err(|_| format!("read of the Secret {name}: the answer does not parse")),
-            Err(404) => Ok(None),
-            Err(code) => Err(format!("read of the Secret {name}: status {code}")),
-        }
-    }
-
-    /// Replaces the Secret `name` with `secret`. `false`: its `resourceVersion` is not the last one.
-    async fn write(&self, name: &str, secret: &Secret) -> Result<bool, String> {
-        let body = serde_json::to_vec(secret)
-            .map_err(|_| format!("write of the Secret {name}: it has no JSON form"))?;
-        let request = self.request().replace(name, &PostParams::default(), body);
-        match self.send("write", name, request).await? {
-            Ok(_) => Ok(true),
-            Err(409) => Ok(false),
-            Err(code) => Err(format!("write of the Secret {name}: status {code}")),
-        }
-    }
-
-    fn request(&self) -> Request {
-        Request::new(Secret::url_path(&(), Some(&self.config.namespace)))
-    }
-
-    /// The body of a successful answer, or the status of another answer.
-    async fn send(
-        &self,
-        action: &str,
-        name: &str,
-        request: Result<hyper::Request<Vec<u8>>, kube::core::request::Error>,
-    ) -> Result<Result<String, u16>, String> {
-        let request =
-            request.map_err(|_| format!("{action} of the Secret {name}: not a valid name"))?;
-        match tokio::time::timeout(REQUEST_TIMEOUT, self.client.request_text(request)).await {
-            Ok(Ok(text)) => Ok(Ok(text)),
-            Ok(Err(kube::Error::Api(status))) => Ok(Err(status.code)),
-            Ok(Err(_)) => Err(format!("{action} of the Secret {name}: no valid answer")),
-            Err(_) => Err(format!("{action} of the Secret {name}: no answer in 10 s")),
         }
     }
 }

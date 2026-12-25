@@ -1,11 +1,10 @@
 //! MTL-05, MTL-06 and the part of MTL-46 for the authority: the two Secrets of the mesh authority
-//! on a fake API server that checks the `resourceVersion` as the real one.
+//! on the fake API server of `crate::secrets::tests`.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use http::Method;
 use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::Secret;
 use mimic_core::mesh::identity::Identity;
@@ -15,184 +14,18 @@ use serde_json::{Value, json};
 
 use super::authority::{Authority, AuthorityConfig, AuthorityMetrics, Keeper, RECORD, manage};
 use super::tests_authority_form::{Pki, data};
+use crate::secrets::tests::{CA, Cluster, Data, Fault, SEED, assert_no_key, raw};
 use crate::tls_ca::{self, Seed, SeedMetrics, SeedSlot, TlsCaConfig};
 use crate::webhook::tests::{Capture, capture_logs};
 
-const CA: &str = "mimic-mesh-ca";
-const SEED: &str = "mimic-tls-ca";
 const MINUTE: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_secs(2);
-
-type Data = BTreeMap<String, ByteString>;
 
 pub(super) fn now() -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(1_800_000_000)
 }
 
-#[derive(Clone)]
-enum Fault {
-    Status(u16),
-    Hang,
-    /// `200` with this body.
-    Body(String),
-}
-
-type Hook = Box<dyn FnOnce(&mut Server) + Send>;
-
-/// The Secrets of the namespace, and the requests in their order.
-#[derive(Default)]
-struct Server {
-    secrets: BTreeMap<String, Secret>,
-    version: u64,
-    seen: Vec<String>,
-    conflicts: usize,
-    faults: BTreeMap<String, Fault>,
-    /// Another client: each entry runs before the server answers the request that it names.
-    before: VecDeque<(String, Hook)>,
-}
-
-impl Server {
-    fn put(&mut self, name: &str, mut secret: Secret) {
-        self.version += 1;
-        secret.metadata.name = Some(name.to_string());
-        secret.metadata.resource_version = Some(self.version.to_string());
-        self.secrets.insert(name.to_string(), secret);
-    }
-
-    fn answer(&mut self, method: &Method, name: &str, body: &[u8]) -> (u16, Value) {
-        let failure = |code: u16| {
-            let status = json!({"kind": "Status", "apiVersion": "v1", "status": "Failure",
-                "message": "no", "reason": "no", "code": code});
-            (code, status)
-        };
-        if let Some(Fault::Status(code)) = self.faults.get(&format!("{method} {name}")) {
-            return failure(*code);
-        }
-        let Some(stored) = self.secrets.get(name) else {
-            return failure(404);
-        };
-        if method == Method::PUT {
-            let secret: Secret = serde_json::from_slice(body).unwrap();
-            if secret.metadata.resource_version != stored.metadata.resource_version {
-                self.conflicts += 1;
-                return failure(409);
-            }
-            self.put(name, secret);
-        }
-        (200, serde_json::to_value(&self.secrets[name]).unwrap())
-    }
-}
-
-#[derive(Clone)]
-struct Cluster(Arc<Mutex<Server>>);
-
 impl Cluster {
-    /// The two Secrets as the chart renders them: with no data.
-    fn new() -> Cluster {
-        let mut server = Server::default();
-        server.put(CA, Secret::default());
-        server.put(SEED, Secret::default());
-        Cluster(Arc::new(Mutex::new(server)))
-    }
-
-    fn with(ca: Data, record: Option<&str>) -> Cluster {
-        let cluster = Cluster::new();
-        cluster.set_ca(ca);
-        cluster.set_record(record);
-        cluster
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Server> {
-        self.0.lock().unwrap()
-    }
-
-    fn set_ca(&self, data: Data) {
-        let mut server = self.lock();
-        let mut secret = server.secrets.get(CA).cloned().unwrap_or_default();
-        secret.data = Some(data);
-        server.put(CA, secret);
-    }
-
-    fn ca(&self) -> Data {
-        self.lock().secrets[CA].data.clone().unwrap_or_default()
-    }
-
-    fn seed(&self) -> Option<Data> {
-        self.lock().secrets[SEED].data.clone()
-    }
-
-    fn set_record(&self, record: Option<&str>) {
-        let mut server = self.lock();
-        let mut secret = server.secrets[SEED].clone();
-        secret.metadata.annotations =
-            record.map(|record| BTreeMap::from([(RECORD.to_string(), record.to_string())]));
-        server.put(SEED, secret);
-    }
-
-    fn record(&self) -> Option<String> {
-        let server = self.lock();
-        let annotations = server.secrets[SEED].metadata.annotations.as_ref()?;
-        annotations.get(RECORD).cloned()
-    }
-
-    fn fault(&self, request: &str, fault: Fault) {
-        self.lock().faults.insert(request.to_string(), fault);
-    }
-
-    fn before(&self, request: &str, hook: impl FnOnce(&mut Server) + Send + 'static) {
-        let entry: (String, Hook) = (request.to_string(), Box::new(hook));
-        self.lock().before.push_back(entry);
-    }
-
-    /// The requests since the last call.
-    fn seen(&self) -> Vec<String> {
-        std::mem::take(&mut self.lock().seen)
-    }
-
-    fn client(&self) -> kube::Client {
-        let cluster = self.clone();
-        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
-            let cluster = cluster.clone();
-            async move {
-                let method = request.method().clone();
-                let path = request.uri().path().to_string();
-                let name = path
-                    .strip_prefix("/api/v1/namespaces/mimic-system/secrets/")
-                    .unwrap_or_else(|| panic!("a request to {path}"))
-                    .to_string();
-                let bytes = request.into_body().collect_bytes().await.unwrap();
-                // The requests of two replicas alternate.
-                tokio::task::yield_now().await;
-                let line = format!("{method} {name}");
-                let fault = {
-                    let mut server = cluster.lock();
-                    server.seen.push(line.clone());
-                    if server.before.front().is_some_and(|(on, _)| *on == line) {
-                        let (_, hook) = server.before.pop_front().unwrap();
-                        hook(&mut server);
-                    }
-                    server.faults.get(&line).cloned()
-                };
-                let (status, body) = match fault {
-                    Some(Fault::Hang) => std::future::pending().await,
-                    Some(Fault::Body(body)) => (200, body),
-                    _ => {
-                        let (status, body) = cluster.lock().answer(&method, &name, &bytes);
-                        (status, body.to_string())
-                    }
-                };
-                Ok::<_, std::convert::Infallible>(
-                    http::Response::builder()
-                        .status(status)
-                        .header("content-type", "application/json")
-                        .body(kube::client::Body::from(body.into_bytes()))
-                        .unwrap(),
-                )
-            }
-        });
-        kube::Client::new(service, "default")
-    }
-
     fn keeper(&self) -> Keeper {
         Keeper::new(
             self.client(),
@@ -292,26 +125,8 @@ fn lines(capture: &Capture) -> Vec<(String, String, String)> {
         .collect()
 }
 
-fn raw(capture: &Capture) -> String {
-    String::from_utf8(capture.0.lock().unwrap().clone()).unwrap()
-}
-
 fn line(level: &str, message: &str, detail: &str) -> (String, String, String) {
     (level.into(), message.into(), detail.into())
-}
-
-/// No form of a key of `data` is in `text`: PEM, base64 of the Secret, or a list of bytes.
-fn assert_no_key(text: &str, data: &Data) {
-    use base64::Engine;
-    let pem = String::from_utf8(data["ca.key"].0.clone()).unwrap();
-    for part in pem.lines().filter(|l| !l.starts_with("-----")) {
-        assert!(!text.contains(part), "a line of the PEM of the key");
-    }
-    let encoded = base64::engine::general_purpose::STANDARD.encode(&data["ca.key"].0);
-    assert!(!text.contains(&encoded[..40]), "the key of the Secret");
-    // `-----` as a list of bytes, as the debug output of a Secret gives it.
-    assert!(!text.contains("45, 45, 45, 45, 45"), "the bytes of a PEM");
-    assert!(!text.contains("PRIVATE KEY"), "the header of a key");
 }
 
 #[tokio::test]
