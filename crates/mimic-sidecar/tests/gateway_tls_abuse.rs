@@ -129,17 +129,19 @@ fn assert_budget(requests: usize) {
     assert!((100..400).contains(&requests), "{requests} requests");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gw_138_a_flood_of_resets_closes_the_client_connection() {
-    let _logs = capture_logs();
+/// Resets each request once its pod has it. `whole`: the request has no body to wait for.
+async fn flood_of_resets(whole: bool) {
     let raw = RawBackend::start(pod(1)).await;
     let rig = start(None, &[raw.addr]).await;
     let client = rig.h2(HOST).await;
     let resets = until_closed(&client, async |client: &H2| {
         let mut send = client.send.clone().ready().await?;
         let before = raw.connections.load(Ordering::SeqCst);
-        let request = Request::post(url("/hold")).body(()).unwrap();
-        let (response, mut body) = send.send_request(request, false)?;
+        let request = match whole {
+            true => Request::get(url("/hold")),
+            false => Request::post(url("/hold")),
+        };
+        let (response, mut body) = send.send_request(request.body(()).unwrap(), whole)?;
         let dispatched = async {
             while raw.connections.load(Ordering::SeqCst) == before {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -160,6 +162,34 @@ async fn gw_138_a_flood_of_resets_closes_the_client_connection() {
     // Another connection has its own budget.
     let client = rig.h2(HOST).await;
     assert_eq!(client.get(&url("/next")).await.status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gw_138_a_flood_of_resets_closes_the_client_connection() {
+    let _logs = capture_logs();
+    flood_of_resets(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gw_138_a_flood_of_resets_of_whole_requests_closes_the_client_connection() {
+    let _logs = capture_logs();
+    flood_of_resets(true).await;
+}
+
+#[tokio::test]
+async fn gw_138_a_pod_that_refuses_connections_uses_no_reset_budget() {
+    let _logs = capture_logs();
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = closed.local_addr().unwrap();
+    drop(closed);
+    let rig = start(None, &[addr]).await;
+    let client = rig.h2(HOST).await;
+    for _ in 0..150 {
+        let request = Request::post(url("/x")).body(()).unwrap();
+        let answer = client.call(request, Some(&[b"body"]), None).await;
+        assert_eq!(answer.unwrap().status, 503);
+    }
+    assert!(!client.connection.is_finished());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
