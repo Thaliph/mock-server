@@ -38,8 +38,8 @@ their APIs.
 - **No mTLS.** mimic does not encrypt the traffic between your services.
 - **Databases and other non-HTTP protocols are not mocked.** By default, a cleartext connection reaches the real
   server, also in `mock`: see [Databases](docs/wiki/Mock-mode.md#databases-and-other-tcp-protocols).
-- **No OpenTelemetry traces.** mimic gives logs, metrics, health and the discovered APIs:
-  see [Read the telemetry](docs/wiki/Monitoring.md#read-the-telemetry).
+- **mimic writes no OpenTelemetry spans.** The traces of your application cross mimic without a change:
+  see [Traces of your application](docs/wiki/Monitoring.md#traces-of-your-application).
 - Inbound HTTPS is not decrypted, so it is not recorded.
 - mimic does not work in a pod that has the sidecar of another service mesh.
 

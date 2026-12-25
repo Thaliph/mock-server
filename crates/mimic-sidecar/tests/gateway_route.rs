@@ -1,6 +1,6 @@
 //! GW-53, GW-54, GW-55: gateway hostname/path routing, weighted P2C backends, error answers,
 //! mesh retries, ClusterIP fallback, timeouts, mirrors, faults, circuit breaker, trusted refusals,
-//! and stale view fallback (spec §7.10).
+//! and stale view fallback (spec §7.10). TRC-04: the trace fields of the application (§4.2).
 
 mod common;
 #[path = "common/mesh_api.rs"]
@@ -14,7 +14,10 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use common::gateway_rig::free_port;
-use common::{capture_logs, closed_port, h2_client};
+use common::trace::{
+    Proto, REQUEST, Refusals, TracePod, assert_answered, call, fields, trace_fields,
+};
+use common::{capture_logs, closed_port, h2_client, until};
 use http_body_util::{BodyExt, Full};
 use hyper::service::service_fn;
 use hyper::{Request, Response};
@@ -840,4 +843,80 @@ async fn gw_55_mesh_client_retries_clusterip_fallback_timeout_mirror_fault_break
         ),
         "{metrics}"
     );
+}
+
+#[tokio::test]
+async fn trc_04_trace_fields_cross_the_gateway_with_a_retry_a_header_change_and_a_mirror() {
+    let _logs = capture_logs();
+    for proto in Proto::ALL {
+        let refusals = Refusals::default();
+        let pods = [
+            TracePod::start_with(proto, refusals.clone(), None).await,
+            TracePod::start_with(proto, refusals.clone(), None).await,
+        ];
+        let copy = TracePod::start(proto).await;
+        let (a, b, c) = (vip(1, 8080), vip(2, 8080), vip(3, 8080));
+        let redirect = BTreeMap::from([(a, pods[0].addr), (b, pods[1].addr), (c, copy.addr)]);
+        let mut traced = rule(
+            vec![prefix_match("/")],
+            vec![backend_ref("shop/cart", 80, 1)],
+        );
+        traced.filters = Some(
+            serde_json::from_value(json!({
+                "mirrors": [{"denominator": 1, "numerator": 1, "port": 80, "service": "shop/copy"}],
+                "requestHeaders": {"remove": ["x-debug"], "set": [{"name": "x-env", "value": "prod"}]}
+            }))
+            .unwrap(),
+        );
+        let port = free_port();
+        let view = GatewayView {
+            format: FORMAT,
+            gateway: "shop/web".into(),
+            generations: BTreeMap::from([("gateway/shop/web@u1".into(), 1)]),
+            listeners: BTreeMap::from([(
+                port,
+                vec![ListenerView {
+                    certificates: None,
+                    hostname: "*".into(),
+                    name: "http".into(),
+                    routes: vec![GatewayRouteView {
+                        hostnames: vec!["*".into()],
+                        name: "shop/trace".into(),
+                        rules: vec![traced],
+                    }],
+                }],
+            )]),
+            services: BTreeMap::from([
+                (
+                    "shop/cart".into(),
+                    svc_with_port(80, vec![], vec![a, b], defaults()),
+                ),
+                (
+                    "shop/copy".into(),
+                    svc_with_port(80, vec![], vec![c], defaults()),
+                ),
+            ]),
+        }
+        .to_json();
+        let (api, _tx) = mesh_api_live((view, "\"v1\"".into()), Duration::from_secs(30)).await;
+        let rig = Rig::start_on(port, &api, redirect, |_| {}).await;
+
+        refusals.refuse_next(&BTreeMap::from([(pods[0].addr, a), (pods[1].addr, b)]));
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", rig.port))
+            .await
+            .unwrap();
+        let got = call(tcp, proto, ("api.example.com", "/pkg.Cart/Get"), &REQUEST).await;
+        assert_answered(&got, proto, &format!("gateway, {proto:?}"));
+
+        for (n, pod) in pods.iter().enumerate() {
+            let seen = pod.seen();
+            assert_eq!(seen.len(), 1, "{proto:?}: the tries on pod {n}");
+            assert_eq!(trace_fields(&seen[0]), fields(&REQUEST), "{proto:?}: {n}");
+            assert_eq!(seen[0]["x-env"], "prod", "{proto:?}: the route changed it");
+            assert!(!seen[0].contains_key("x-debug"), "{proto:?}: removed");
+        }
+        until("the copy", || copy.seen().len() == 1).await;
+        let copied = trace_fields(&copy.seen()[0]);
+        assert_eq!(copied, fields(&REQUEST), "{proto:?}: the copy");
+    }
 }

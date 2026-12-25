@@ -108,17 +108,71 @@ The full list is in [Reading the API](Reading-the-API#endpoints).
 
 ### What is not there
 
-- **Traces.** mimic creates no OpenTelemetry span ([#876](https://github.com/Thaliph/mock-server/issues/876)). To find
-  one call, use the time, the `path` and the `status` of its access line.
-- **Trace headers: not verified.** No test proves that `traceparent`, `tracestate`, `baggage` or the `x-b3-*` headers
-  cross mimic without a change. mimic does not log the value of a header.
-- **A trace through a mock.** In `mock`, the sidecar makes no onward call. Thus the trace stops at the service.
+- **Spans of mimic.** mimic creates no OpenTelemetry span. The traces of your application work: see
+  [Traces of your application](#traces-of-your-application). To find one call in the logs of mimic, use the time, the
+  `path` and the `status` of its access line. mimic does not log the value of a trace header.
 - **The telemetry of your application in `mock`.** Its export to an OpenTelemetry collector is an outbound HTTP or gRPC
   call. mimic mocks it too, and the collector gets nothing. To keep it, put the collector in
   [`spec.mock.passthrough`](Mock-mode#databases-and-other-tcp-protocols). Use its host name for OTLP over HTTP, and its
   ClusterIP for OTLP over cleartext gRPC (port 4317).
 - **An export of the logs, and alerts.** mimic writes its logs to stdout, or to the journal of the machine. Collect
   them with your own agent. The chart has no alert rule.
+
+## Traces of your application
+
+If your application already has tracing, its traces continue through mimic. You change nothing. mimic forwards these
+headers without a change, over HTTP/1, HTTP/2 and gRPC, through the sidecar and through the [gateway](Gateway):
+
+| Tracing | Headers |
+|---|---|
+| OpenTelemetry (W3C) | `traceparent`, `tracestate`, `baggage`, and `traceresponse` in the response |
+| Zipkin (B3) | `b3`, `x-b3-traceid`, `x-b3-spanid`, `x-b3-parentspanid`, `x-b3-sampled`, `x-b3-flags` |
+| Dynatrace | `x-dynatrace`, `traceparent`, `tracestate`, and `server-timing` in the response |
+| Others | `uber-trace-id`, `x-request-id` |
+
+**What you see in your tracing tool:**
+
+| Situation | What the trace shows |
+|---|---|
+| `none` or `discovery` | The complete trace. mimic is not in it: the time that mimic takes is part of the client span. |
+| A [retry](Mesh) by mimic | Two server spans under one client span, if the first pod also wrote a span. |
+| A mirrored copy | The spans of the mirror are in the same trace, under the same client span. |
+| `mock`, the call has a recording | The trace ends in the client span, with the recorded status. There is no server span: mimic did not call the service. |
+| `mock`, no recording | The client span has the status `599`. Most tools show it as an error. |
+
+> **Warning: in `mock`, your traces can disappear from your tool.** The export of the traces is also an outbound call, so mimic mocks
+> it. Put your collector in `spec.mock.passthrough`: see [What is not there](#what-is-not-there).
+
+A mock answer replays the recorded response headers. If the real service wrote `traceresponse` or `server-timing`, the
+answer names the old trace.
+
+**What is tested.** Automatic tests check each header above through the sidecar and the gateway, also after a retry, a
+header change of a route and a mirrored copy. Another test runs three applications with the OpenTelemetry SDK for Python
+on Kubernetes, and checks one complete trace.
+
+### With Dynatrace
+
+> **Not tested with a real Dynatrace.** This needs a Dynatrace tenant, and we have none. The `x-dynatrace` header is
+> tested. The rest of this section comes from the design of mimic and from the
+> [documentation of Dynatrace](https://docs.dynatrace.com/latest/ingest/k8s-reference/workload-mutation). Try it first in a test
+> namespace. If you see a problem, [open an issue](https://github.com/Thaliph/mock-server/issues).
+
+The Dynatrace Operator also changes your pods when they start. This is how the two live in one pod:
+
+- **Order of the webhooks.** Kubernetes can call the two webhooks in any order. mimic puts its containers before the other
+  init containers of the pod. If Kubernetes calls mimic a second time, mimic changes nothing.
+- **Init containers.** Dynatrace adds one, `dynatrace-operator`. If it starts after the sidecar of mimic, its network
+  calls go through mimic. In `mock`, a download of the agent can then fail. Put the host of the download in
+  `spec.mock.passthrough`, or use the CSI driver of Dynatrace.
+- **Certificates.** If Kubernetes calls the webhook of Dynatrace after the one of mimic, `dynatrace-operator` does not get
+  the [trust bundle](TLS-interception) of mimic. Its HTTPS calls through mimic can then fail, also in `discovery`.
+- **User IDs.** The sidecar of mimic has the UID 1337. The init container of Dynatrace has the UID of your application, or
+  1001. Do not give 1337 to it: mimic does not capture the traffic of this UID.
+- **The sidecar of mimic is not an application.** Dynatrace says that it does not support native sidecar containers, and
+  the sidecar of mimic is one. Exclude it with this annotation on the pod template:
+  `container.inject.dynatrace.com/mimic-sidecar: "false"`. We did not check that it also applies to an init container.
+- **The data of the agent in `mock`.** The agent in your application sends its data with outbound calls. Put the host of
+  your ActiveGate, or of your tenant, in `spec.mock.passthrough`.
 
 ## Scrape objects of a production monitoring stack
 

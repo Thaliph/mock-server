@@ -18,6 +18,10 @@ All notable changes to mimic are documented in this file. The format follows
     controller exits `2` with the mesh on.
   - **Some options of Helm, such as `--force`, empty or delete the Secrets of the controller.** The section Upgrade of
     the wiki page Install names them, and the page Operations gives the backup of these Secrets.
+- **Traces of the application (#876).** Tests now prove that the trace headers of OpenTelemetry, Zipkin (B3) and Dynatrace
+  cross the sidecar and the gateway without a change, and that an application with OpenTelemetry shows one complete trace.
+  mimic itself did not change. The page [Monitoring](docs/wiki/Monitoring.md#traces-of-your-application) says what you see,
+  also in `mock`. Not tested: a real Dynatrace.
 
 ### Fixed
 

@@ -29,7 +29,7 @@ SRE, without any change to application code:
 
 ### 1.2 Out of scope (v1)
 
-- Traces (no OpenTelemetry spans).
+- Traces: mimic writes no OpenTelemetry span. The trace fields of the application cross mimic without a change (§4.2).
 - Traffic management (retries, routing, fault injection beyond mock latency): not
   in F0 to F11. The mesh of §7.9 gives it.
 - Mesh security (workload identity, mTLS between workloads, authorization policies): not in the beta.
@@ -719,6 +719,26 @@ Accepted limits of the proxy:
   again on another pod (§7.9 "Retries"): an app sees no difference, a pod can see a request
   another pod refused, and an idempotent request that a pod read and then dropped without an
   answer can reach a second pod.
+
+### 4.2 Trace fields of the application (#876)
+
+The application can have its own tracing, for example OpenTelemetry or Dynatrace. Then its requests and its responses carry
+trace fields. mimic writes no span (§1.2), and it must not break the traces of the application.
+
+- **Request fields:** `traceparent`, `tracestate`, `baggage`, `b3`, the `x-b3-*` fields, `x-dynatrace`, `uber-trace-id`
+  and `x-request-id`. **Response fields:** `traceresponse` and `server-timing`.
+- The sidecar and the gateway forward these fields without a change. The values, the number of field lines of a name and
+  the order of these lines stay the same. The case of a name and the order between two names can change.
+- This is true for HTTP/1, HTTP/2 and gRPC, also after TLS interception (§5). Each try of a request (§7.9 "Retries") and
+  each mirrored copy (§7.9 "Mirrors") carry the fields of the request.
+- mimic adds none of these fields. Thus a retry and a mirrored copy have the same parent span as the first try.
+- Two things can change a trace field, and the user asks for both: a route with a header modifier that names it (§7.9),
+  and an HTTP/1 `Connection` field that names it (RFC 9110 §7.6.1).
+- In `mock`, the sidecar makes no onward call. Thus the trace ends in the client span of the application. The trace fields of
+  a request do not change the answer (§8: header values are never compared). mimic adds no trace field to the answer.
+- **Limit:** a mock answer replays the recorded response fields. If the real service wrote `traceresponse` or
+  `server-timing`, the answer holds the recorded value, which names an old trace.
+- The logs of mimic do not hold the value of a trace field.
 
 ## 5. TLS interception
 
@@ -10500,6 +10520,7 @@ names contain the criterion ID (`fnd_02_…`).
 | DCP | Local mode with Docker Compose: the controller with no Kubernetes, the workloads file, the local listener, the `netns` redirection and the compose layout (#585, design `docs/design/docker-compose.md`) | (added 2026-12-22) |
 | AZP | Access rules between applications: the resource `MimicAccessPolicy`, the report and the refusal in the called pod (§7.14, design `docs/design/access-rules.md`) | (added 2026-12-25) |
 | MTL, STS, ROL | Mesh identity and mTLS: the certificate authority, the certificates, the encryption between pods, the modes and the status; StatefulSets in the mesh; the pods of Argo Rollouts (§7.13, design `docs/design/mesh-security.md`) | (added 2026-12-24) |
+| TRC | The trace fields of the application cross mimic without a change (§4.2, #876) | (added 2026-12-25) |
 | XNS | Calls between namespaces in the mesh by default: open and closed namespaces, and the addresses that a sidecar asks for (§7.15, design `docs/design/mesh-namespaces.md`) | (added 2026-12-25) |
 | CRV | Stable custom resources: the version `v1`, the rules of the freeze, and the move from `v1alpha1` (§7.16, design `docs/design/stable-resources.md`) | (added 2026-12-25) |
 
@@ -13077,6 +13098,23 @@ in a render with `loadTest.enabled: true`. Test names start with the criterion I
 | CRV-10 | **E** (kind, own cluster). Upgrade and return. The test installs the last published release of the step Prepare, with one `MimicWorkload` in `mock`, one `MimicConfig` and one ended `MimicLoadTest`, all in `v1alpha1`. A client in the mocked pods makes one recorded call each 200 ms during the whole test. The mocked pods do not restart. <ul><li>`helm upgrade` to the step Serve succeeds. Each object keeps its `uid`, its `spec` and its `generation`. The controller continues to update the status.</li><li>The test writes the `MimicWorkload` and the `MimicConfig` in `v1`. It then does `helm rollback`. The rollback succeeds, `status.storedVersions` is `["v1alpha1"]`, and the controller applies a new status to the two objects.</li><li>The test repeats the upgrade from `1.0.0-beta.1.rc.1`, with the four steps of the warning of §7.16. The controller gets its number of replicas again.</li><li>During the whole test, the real service gets no request.</li></ul> |
 | CRV-11 | **D** (review) and **C** (job `docs`). The user pages of the step Serve. <ul><li>Each manifest in `README.md`, `docs/wiki/` and `examples/` uses `mimic.platform.io/v1`. The check permits `mimic.platform.io/v1alpha1` in the page about the move only.</li><li>The page about the move has the steps of §7.16 "Move from `v1alpha1`". The two warnings come before the steps that they apply to. The return repeats the warning about Helm.</li><li>The page tells an administrator to name the two versions in each own admission policy that compares the version, before the upgrade.</li><li>The release notes, `README.md` and `docs/wiki/Home.md` no longer say that the custom resources can change incompatibly. They give the rules of §7.16.</li></ul> |
 | CRV-12 | **E** (chart, and kind with an own cluster). Step Store. The storage version is `v1`. `v1alpha1` is served, with `deprecated: true` and a `deprecationWarning` that names `mimic.platform.io/v1`. <ul><li>Each request of the controller for a resource of mimic, and the owner reference of a load Job, use `v1`.</li><li>`kubectl apply` of a manifest in `v1alpha1` succeeds and shows the warning.</li><li>CRV-10 passes with the last release of the step Serve in place of Prepare, and with `["v1alpha1","v1"]` after the rollback.</li></ul> |
+
+### 12.62 TRC — Trace fields of the application (#876)
+
+The spec text is §4.2. Levels are as in §12.2. "The trace fields" are the request fields of §4.2. The tests send `tracestate`
+and `baggage` as two field lines each. "Unchanged" means: for each name, the same values in the same order.
+"Each protocol" is HTTP/1, HTTP/2 with prior knowledge, and gRPC.
+
+| ID | Criterion |
+|---|---|
+| TRC-01 | **I.** For each protocol, for the inbound and the outbound side, in `none` and in `discovery`: a client sends one request with the trace fields and one without them. <ul><li>The destination gets the trace fields of the first request unchanged, and no trace field in the second one.</li><li>The client gets the `traceresponse` field and the two `server-timing` lines of the destination unchanged.</li><li>No log line holds the trace id.</li></ul> |
+| TRC-02 | **I.** For each protocol over an intercepted TLS connection: the destination gets the trace fields unchanged, and the client gets the response fields unchanged. |
+| TRC-03 | **I** (mesh). For each protocol, a route has a header modifier and a mirror of 100 %. The first pod refuses the request with a trusted refusal. <ul><li>The two pods each get one try, with the change of the header modifier and the trace fields unchanged.</li><li>The mirror gets one copy with the trace fields unchanged.</li><li>On the inbound side of the mesh, the app gets the fields as in TRC-01.</li></ul> |
+| TRC-04 | **I** (gateway). The outbound setup and the results of TRC-03, through an HTTP listener of the gateway. |
+| TRC-05 | **I** (mock). For each protocol, the same request is sent with two different traces and without a trace. <ul><li>The three answers have the same status, tier, body and trailers. This is also true for a miss (`599`).</li><li>No answer has a trace field, and there is no onward call.</li><li>No log line holds the trace id.</li></ul> |
+| TRC-06 | **E** (`scripts/e2e.sh`). Three applications with the OpenTelemetry SDK have a sidecar: `client` calls `shop` over HTTP, and `shop` calls `stock` over gRPC. Each application writes its spans to its log. <ul><li>In `discovery`, one trace has the 5 spans of a visit. Each span is the parent of the next one, and none has an error.</li><li>With `shop` in `mock`, also with no pod of `stock`, a trace ends in the gRPC client span of `shop`, with no error.</li><li>With `client` in `mock`, also with no pod of `shop`, a trace ends in the HTTP client span of `client`, with the status 200 and no error.</li></ul> |
+
+Not tested: Dynatrace OneAgent. It needs a tenant.
 
 ## 13. Test strategy
 
