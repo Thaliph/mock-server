@@ -580,6 +580,7 @@ fn gw_59_routing_reserve_stays_within_256mi_cgroup() {
                             ..MatchView::default()
                         }],
                         filters: Some(FiltersView {
+                            redirect: None,
                             mirrors: vec![MirrorView {
                                 before_modifier: false,
                                 denominator: 1,

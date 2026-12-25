@@ -986,6 +986,29 @@ for want in "--http2 2 200" "--http1.1 1.1 200"; do
 done
 echo "gw_139: ALPN gives HTTP/2 to a client that offers it, else HTTP/1.1"
 
+# --- GW-148: a redirect from HTTP to HTTPS (§12.58) --------------------------------------------------------------------
+log "gw_148: a route with RequestRedirect answers 301 on the HTTP listener"
+kubectl apply -f - >/dev/null <<'YAML'
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: to-https, namespace: gw-e2e}
+spec:
+  parentRefs: [{name: web, sectionName: http}]
+  hostnames: [web.gw.test]
+  rules:
+    - filters: [{type: RequestRedirect, requestRedirect: {scheme: https, statusCode: 301}}]
+YAML
+gw_redirected() {
+  local got
+  got=$(timeout 60 kubectl -n gw-e2e-client exec client -c curl -- curl -sS -o /dev/null --max-time 10 \
+    --connect-to web.gw.test:80:web-mimic.gw-e2e:80 -w '%{http_code} %{redirect_url}' 'http://web.gw.test/a?b=c') || return 1
+  [[ $got == '301 https://web.gw.test/a?b=c' ]] || { echo "$got" >&2; return 1; }
+}
+wait_for 60 gw_redirected || gw_fail "gw_148: no redirect to https within 60 s"
+accepted=$(kubectl -n gw-e2e get httproute to-https -o json | jq -r '.status.parents[0].conditions[] | select(.type == "Accepted") | .status')
+[[ $accepted == True ]] || gw_fail "gw_148: the route is not Accepted: True ($accepted)"
+echo "gw_148: HTTP redirects to HTTPS with 301"
+
 # --- GW-117: certificate rotation and missing Secret (#458) ------------------------------------------------------------
 log "gw_117: replace web-tls certificate without restarting gateway pods"
 pods_before=$(live_pods gw-e2e mimic.platform.io/gateway=web | sort)
