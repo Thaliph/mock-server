@@ -171,7 +171,7 @@ exists before its containers start, so its watch event normally comes first. If 
 and the UID tells the pods apart.
 
 **Load.** The route uses the rate limits and the `TokenReview` budget that exist. The signature runs outside the threads of
-the webhook. The renewals have a random time, so a rollout does not come back as a peak.
+the webhook. On the 4-core machine of the step 5, one certificate takes 26 µs of one CPU in a release build. The renewals have a random time, so a rollout does not come back as a peak.
 
 ## 6. Marks and view format 2
 
