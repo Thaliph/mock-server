@@ -327,6 +327,42 @@ async fn mtl_05_a_new_seed_keeps_the_record() {
     assert_eq!(cluster.record(), Some(record));
 }
 
+#[tokio::test(start_paused = true)]
+async fn mtl_06_a_panic_stops_the_signature_and_the_controller_tries_again() {
+    let (capture, _guard) = capture_logs();
+    let metrics = AuthorityMetrics::register(&mut Registry::default());
+    let (ready, expiry) = (metrics.ready.clone(), metrics.expiry.clone());
+    let cluster = Cluster::new();
+    tokio::spawn(manage(cluster.client(), config(), metrics));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(ready.get(), 1);
+    let (ca, record) = (cluster.ca(), cluster.record());
+    let root = record.clone().unwrap()[..16].to_string();
+
+    cluster.fault("GET mimic-mesh-ca", Fault::Panic);
+    cluster.seen();
+    tokio::time::sleep(MINUTE + Duration::from_secs(4)).await;
+    assert_eq!((ready.get(), expiry.get()), (0, 0));
+    // One pass at 60 s, then one each 2 s.
+    assert_eq!(cluster.seen(), ["GET mimic-mesh-ca"; 3]);
+
+    cluster.lock().faults.clear();
+    tokio::time::sleep(RETRY).await;
+    assert_eq!(ready.get(), 1);
+    assert_eq!((cluster.ca(), cluster.record()), (ca.clone(), record));
+    // One ERROR line for the streak.
+    assert_eq!(
+        lines(&capture),
+        [
+            line("INFO", "created", &root),
+            line("INFO", "loaded", &root),
+            line("ERROR", "not ready", "unread"),
+            line("INFO", "loaded", &root),
+        ]
+    );
+    assert_no_key(&raw(&capture), &ca);
+}
+
 /// The Secrets that stop the signature, with their reason: the data of the Secret (`None`: the
 /// Secret does not exist), and whether the record is present.
 fn stops(own: &Pki) -> Vec<(&'static str, Option<Data>, bool, &'static str)> {

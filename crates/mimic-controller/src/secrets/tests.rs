@@ -32,6 +32,8 @@ pub(crate) type Data = BTreeMap<String, ByteString>;
 pub(crate) enum Fault {
     Status(u16),
     Hang,
+    /// The task that sends the request panics.
+    Panic,
     /// `200` with this body.
     Body(String),
 }
@@ -184,6 +186,7 @@ impl Cluster {
                 };
                 let (status, body) = match fault {
                     Some(Fault::Hang) => std::future::pending().await,
+                    Some(Fault::Panic) => panic!("a panic of the test"),
                     Some(Fault::Body(body)) => (200, body),
                     _ => {
                         let (status, body) = cluster.lock().answer(&method, &name, &bytes);
