@@ -18,6 +18,8 @@ use super::tests_watch::{Body, event, json as answer};
 use super::{Answer, Event, Hub, MeshConfig, watch as reflectors};
 
 const CANARY: &str = "canary-51f0be7a";
+/// The namespace of the controller.
+const OWN: &str = "mimic-system";
 
 /// The metadata of a marked pod of the Deployment `cart`, as the API server gives it.
 fn metadata(name: &str, uid: &str) -> Value {
@@ -51,13 +53,13 @@ fn metadata(name: &str, uid: &str) -> Value {
 
 fn converted(metadata: Value) -> Pod {
     let meta: ObjectMeta = serde_json::from_value(metadata).unwrap();
-    convert(&meta).expect("a pod").1
+    convert(&meta, OWN).expect("a pod").1
 }
 
 #[test]
 fn mtl_58_the_cache_holds_only_the_fields_of_the_spec() {
     let meta: ObjectMeta = serde_json::from_value(metadata("cart-7d9f-x", "u1")).unwrap();
-    let (found, pod) = convert(&meta).unwrap();
+    let (found, pod) = convert(&meta, OWN).unwrap();
     assert_eq!(found, key("shop", "cart-7d9f-x"));
     let want = Pod {
         uid: "u1".into(),
@@ -94,7 +96,7 @@ fn mtl_58_the_cache_holds_only_the_fields_of_the_spec() {
         let mut meta = metadata("p", "u3");
         meta[absent] = json!("");
         let meta: ObjectMeta = serde_json::from_value(meta).unwrap();
-        assert_eq!(convert(&meta), None, "{absent}");
+        assert_eq!(convert(&meta, OWN), None, "{absent}");
     }
 }
 
@@ -147,6 +149,28 @@ fn mtl_58_a_value_that_a_user_writes_has_a_bound_in_the_cache() {
     // A character of 2 bytes over the bound is left out whole.
     let wide = format!("{}é", "p".repeat(PLAIN_PROBES_MAX - 1));
     assert_eq!(probes(&wide), "p".repeat(PLAIN_PROBES_MAX - 1));
+}
+
+#[test]
+fn mtl_57_the_cache_holds_no_mark_of_an_excluded_namespace() {
+    let marks = |namespace: &str| {
+        let mut meta = metadata("p", "u");
+        meta["namespace"] = json!(namespace);
+        let pod = converted(meta);
+        // Only the marks are absent. The rule of a gateway pod does not read them.
+        let mut rest = pod.clone();
+        (rest.application, rest.receiver) = (Some("cart".into()), Some("1".into()));
+        assert_eq!(rest, converted(metadata("p", "u")), "{namespace}");
+        (pod.application, pod.receiver)
+    };
+    // The policy does not check the marks of these namespaces.
+    for namespace in [OWN, "kube-system", "kube-public", "kube-node-lease"] {
+        assert_eq!(marks(namespace), (None, None), "{namespace}");
+    }
+    for namespace in ["shop", "mimic", "mimic-system-2"] {
+        let both = (Some("cart".to_string()), Some("1".to_string()));
+        assert_eq!(marks(namespace), both, "{namespace}");
+    }
 }
 
 /// The rows of MTL-56, which give the mark that the webhook writes.
@@ -299,7 +323,11 @@ async fn mtl_58_the_watch_asks_for_metadata_and_a_pod_that_ends_leaves_the_cache
     let cluster = Shared::default();
     cluster.lock().unwrap().pods = vec![metadata("a", "a1"), metadata("b", "b1")];
     let hub = hub(MeshConfig::default());
-    let watching = tokio::spawn(reflectors::pods(client(&cluster), hub.clone()));
+    let watching = tokio::spawn(reflectors::pods(
+        client(&cluster),
+        hub.clone(),
+        OWN.to_string(),
+    ));
     tokio::time::sleep(Duration::from_secs(1)).await;
     let get = |name: &str, uid: &str| hub.pod("shop", name, uid).is_some();
     assert!(get("a", "a1") && get("b", "b1"));
@@ -367,7 +395,11 @@ async fn mtl_58_a_refused_watch_stops_no_view_and_starts_again_with_the_permissi
     let hub = hub(MeshConfig::default());
     synced(&hub);
     put_service(&hub, svc("shop", "cart", "10.0.0.1"));
-    tokio::spawn(reflectors::pods(client(&cluster), hub.clone()));
+    tokio::spawn(reflectors::pods(
+        client(&cluster),
+        hub.clone(),
+        OWN.to_string(),
+    ));
     tokio::time::sleep(Duration::from_secs(300)).await;
     hub.publish_now();
     let mode = || Mode::Mock;

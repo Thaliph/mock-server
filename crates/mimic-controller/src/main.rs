@@ -267,7 +267,6 @@ async fn run(config: Config) -> std::io::Result<()> {
             hub: hub.clone(),
             authority: authority_slot.clone(),
             trust_domain,
-            controller_namespace: webhook.namespace.clone(),
             gateway_namespaces: gateway_namespaces.unwrap_or_default(),
             answers: metrics.certificates.clone(),
         });
@@ -302,6 +301,7 @@ async fn run(config: Config) -> std::io::Result<()> {
         let (cache, cert, seed) = (cache.clone(), cert.clone(), seed.clone());
         let (kube_client, resources) = (kube_client.clone(), resources.clone());
         let mesh = mesh.clone();
+        let namespace = webhook.namespace.clone();
         let tls_ca = config.tls_ca;
         let authority = config.authority.zip(authority_metrics);
         let certificates = cert_manager::CertConfig {
@@ -329,7 +329,14 @@ async fn run(config: Config) -> std::io::Result<()> {
                 let sink = Arc::new(mesh::status::KubeSink::new(kube_client.clone()));
                 let routes = Arc::new(mesh::status::KubeRouteSink::new(kube_client.clone()));
                 gateway::start(client.clone(), mesh.clone(), gateway);
-                mesh::spawn(client.clone(), mesh, cache.changes(), sink, routes);
+                mesh::spawn(
+                    client.clone(),
+                    mesh,
+                    namespace,
+                    cache.changes(),
+                    sink,
+                    routes,
+                );
             }
             tokio::spawn(tls_ca::manage(client.clone(), tls_ca, seed, seed_metrics));
             if let Some((config, metrics)) = authority {

@@ -52,7 +52,7 @@ impl Pod {
     #[cfg(test)]
     pub fn of(meta: serde_json::Value) -> Pod {
         let meta = serde_json::from_value(meta).expect("metadata");
-        convert(&meta).expect("a pod").1
+        convert(&meta, "mimic-system").expect("a pod").1
     }
 
     /// The application of a pod of the Gateways (spec §7.13 "The gateway"), which has no application
@@ -84,7 +84,7 @@ pub enum OwnerKind {
 }
 
 /// The fields of `meta` that the cache holds. `None` for an object without a name or a UID.
-pub(super) fn convert(meta: &ObjectMeta) -> Option<(Key, Pod)> {
+pub(super) fn convert(meta: &ObjectMeta, _controller_namespace: &str) -> Option<(Key, Pod)> {
     let key = key(meta)?;
     let label = |name: &str| meta.labels.as_ref()?.get(name).cloned();
     let annotation = |name: &str| meta.annotations.as_ref()?.get(name);

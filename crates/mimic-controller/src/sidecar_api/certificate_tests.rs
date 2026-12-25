@@ -61,7 +61,7 @@ fn authority(roots: &[&Pki], read: u64) -> Arc<Authority> {
     Arc::new(read.unwrap_or_else(|error| panic!("{error}")))
 }
 
-/// The gateways are in `shop`. The controller signs, and its list of pods is complete.
+/// The gateways are in `shop` and `mimic-system`. The controller signs, and its list of pods is complete.
 fn setup() -> Setup {
     let (mut api, mut metrics, reviews) = api(Arc::default(), ReviewLimiter::default());
     let hub = Hub::new(MeshConfig::default(), MeshMetrics::default());
@@ -73,8 +73,7 @@ fn setup() -> Setup {
         hub: hub.clone(),
         authority: slot.clone(),
         trust_domain: TrustDomain::new("mesh.example").unwrap(),
-        controller_namespace: "mimic-system".to_string(),
-        gateway_namespaces: ["shop".to_string()].into(),
+        gateway_namespaces: ["shop", "mimic-system"].map(str::to_string).into(),
         answers: AuthorityMetrics::register(metrics.registry_mut()).certificates,
     });
     Setup {
@@ -530,17 +529,9 @@ async fn mtl_57_a_pod_with_no_application_is_forbidden() {
     ] {
         put(&s, "shop", at, pod(at, mark, "cart-1"));
     }
-    // The policy does not check the marks of the namespaces that the webhook excludes.
-    for namespace in ["mimic-system", "kube-system", "kube-public"] {
-        put(&s, namespace, "p", pod("p", Some("cart"), "cart-1"));
-    }
     let rig = Rig::of(s);
     for name in ["none", "invalid", "load"] {
         assert_eq!(rig.refusal(&token("shop", name, name)).await, no, "{name}");
-    }
-    for namespace in ["mimic-system", "kube-system", "kube-public"] {
-        let token = token(namespace, "p", "p");
-        assert_eq!(rig.refusal(&token).await, no, "{namespace}");
     }
 }
 
@@ -577,23 +568,25 @@ async fn mtl_57_a_gateway_pod_gets_the_name_of_its_deployment() {
     put(&s, "shop", "plain", {
         gateway("web", "web-mimic-7d9f", &|pod| pod.gateway = None)
     });
-    // An invalid mark is no mark.
-    put(&s, "shop", "marked", {
-        Pod::of(json!({"namespace": "shop", "name": "marked", "uid": "g",
+    // An invalid mark is no mark, and so is each mark in a namespace that the webhook excludes.
+    for (namespace, mark) in [("shop", "Not_A_Name"), ("mimic-system", "pay")] {
+        let marked = json!({"namespace": namespace, "name": "marked", "uid": "g",
             "labels": {"pod-template-hash": "7d9f", "mimic.platform.io/gateway": "web"},
-            "annotations": {"mimic.platform.io/mesh-application": "Not_A_Name"},
+            "annotations": {"mimic.platform.io/mesh-application": mark},
             "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "uid": "r",
-                                 "name": "web-mimic-7d9f", "controller": true}]}))
-    });
+                                 "name": "web-mimic-7d9f", "controller": true}]});
+        put(&s, namespace, "marked", Pod::of(marked));
+    }
     put(&s, "risk", "web", gateway("web", "web-mimic-7d9f", &same));
     let rig = Rig::of(s);
-    for (name, application) in [
-        ("web", "web-mimic".to_string()),
-        ("marked", "web-mimic".to_string()),
-        ("long", objects::name(&long)),
+    for (namespace, name, application) in [
+        ("shop", "web", "web-mimic".to_string()),
+        ("shop", "marked", "web-mimic".to_string()),
+        ("mimic-system", "marked", "web-mimic".to_string()),
+        ("shop", "long", objects::name(&long)),
     ] {
-        let want = format!("spiffe://mesh.example/ns/shop/app/{application}");
-        assert_eq!(rig.identity(&token("shop", name, "g")).await, want);
+        let want = format!("spiffe://mesh.example/ns/{namespace}/app/{application}");
+        assert_eq!(rig.identity(&token(namespace, name, "g")).await, want);
     }
     for name in ["other", "api", "lost", "set", "hash", "plain"] {
         let token = token("shop", name, "g");

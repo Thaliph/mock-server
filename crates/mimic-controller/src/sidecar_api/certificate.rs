@@ -4,7 +4,6 @@
 
 use std::collections::BTreeSet;
 
-use mimic_core::inject::excluded;
 use mimic_core::mesh::certificate::{MAX_REQUEST, requested_key};
 use mimic_core::mesh::identity::{Application, Identity as MeshIdentity, TrustDomain};
 
@@ -26,8 +25,6 @@ pub struct Certificates {
     pub hub: Arc<Hub>,
     pub authority: Arc<AuthoritySlot>,
     pub trust_domain: TrustDomain,
-    /// The namespace of the controller, which the webhook excludes.
-    pub controller_namespace: String,
     /// `MIMIC_GATEWAY_NAMESPACES`.
     pub gateway_namespaces: BTreeSet<String>,
     /// `mimic_mesh_certificates_total`.
@@ -43,8 +40,6 @@ impl Certificates {
     /// The identity of `pod`, a pod of the cache in `namespace`. `None`: it has no application.
     fn identity(&self, namespace: &str, pod: &Pod) -> Option<MeshIdentity> {
         let name = match &pod.application {
-            // No policy checks the marks of these namespaces.
-            Some(_) if excluded(namespace, &self.controller_namespace) => None,
             Some(name) => Some(name.as_str()),
             None if self.gateway_namespaces.contains(namespace) => pod.gateway_application(),
             None => None,

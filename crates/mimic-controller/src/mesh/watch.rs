@@ -184,11 +184,11 @@ async fn deployments(client: kube::Client, hub: Arc<Hub>) {
 }
 
 /// The pods that did not end, metadata only (spec §7.13 "Pod cache").
-pub(super) async fn pods(client: kube::Client, hub: Arc<Hub>) {
+pub(super) async fn pods(client: kube::Client, hub: Arc<Hub>, controller_namespace: String) {
     let config = Config::default()
         .fields(pods::RUNNING)
         .page_size(pods::PAGE);
-    let convert = |o: &PartialObjectMeta<Pod>| pods::convert(&o.metadata);
+    let convert = |o: &PartialObjectMeta<Pod>| pods::convert(&o.metadata, &controller_namespace);
     let feed = |e| hub.feed_pods(e);
     keep(client, (), config, convert, feed, mesh_error).await;
 }
@@ -286,6 +286,7 @@ async fn modes(mut changes: tokio::sync::watch::Receiver<u64>, hub: Arc<Hub>) {
 pub fn spawn(
     client: kube::Client,
     hub: Arc<Hub>,
+    controller_namespace: String,
     mode_changes: tokio::sync::watch::Receiver<u64>,
     sink: Arc<dyn super::status::StatusSink>,
     route_sink: Arc<dyn super::status::RouteSink>,
@@ -293,7 +294,7 @@ pub fn spawn(
     tokio::spawn(services(client.clone(), hub.clone()));
     tokio::spawn(slices(client.clone(), hub.clone()));
     tokio::spawn(deployments(client.clone(), hub.clone()));
-    tokio::spawn(pods(client.clone(), hub.clone()));
+    tokio::spawn(pods(client.clone(), hub.clone(), controller_namespace));
     tokio::spawn(configs(client.clone(), hub.clone()));
     tokio::spawn(grants(client.clone(), hub.clone()));
     tokio::spawn(routes(client, hub.clone()));
