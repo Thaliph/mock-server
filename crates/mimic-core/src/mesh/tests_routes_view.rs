@@ -184,6 +184,7 @@ fn rte_09_backends_and_mirrors_are_added_once_with_endpoints_and_without_their_r
         kind: "RequestMirror".into(),
         request_header_modifier: None,
         response_header_modifier: None,
+        request_redirect: None,
         request_mirror: Some(Mirror {
             group: String::new(),
             kind: "Service".into(),

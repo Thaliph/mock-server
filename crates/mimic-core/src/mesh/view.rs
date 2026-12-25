@@ -13,7 +13,7 @@ use super::policy::{
     MAX_FAULTS, MAX_RETRIES, MAX_SLOW_START_SECS, Policy, Winners, consents, contract, effective,
 };
 use super::route::{
-    Compiled, MatchView, ModifierView, RouteView, RuleView, compile, refused_header,
+    Compiled, MatchView, ModifierView, RouteView, RuleView, check_redirect, compile, refused_header,
 };
 use crate::Mode;
 
@@ -204,7 +204,8 @@ pub(super) const MAX_MATCHES: usize = 64;
 pub(super) const MAX_ITEMS: usize = 16;
 pub(super) const MAX_WEIGHT: u32 = 1_000_000;
 const MAX_VALUE_BYTES: usize = 4096;
-const MAX_PATH_BYTES: usize = 1024;
+/// A path of a match or of a redirect.
+pub(super) const MAX_PATH_BYTES: usize = 1024;
 /// A header name (RTE-45); `Table` and the modifiers never hold more.
 const MAX_NAME_BYTES: usize = 256;
 const METHODS: [&str; 9] = [
@@ -261,6 +262,9 @@ fn check_routes(view: &View) -> Result<(), String> {
                 return Err(format!("route over {MAX_RULES} rules"));
             }
             for rule in &route.rules {
+                if rule.filters.as_ref().is_some_and(|f| f.redirect.is_some()) {
+                    return Err("a mesh route holds a redirect".into());
+                }
                 check_rule(rule, &held)?;
             }
         }
@@ -387,6 +391,9 @@ pub(crate) fn check_rule(rule: &RuleView, held: &dyn Fn(&str, u16) -> bool) -> R
             .flatten()
         {
             check_modifier(modifier)?;
+        }
+        if let Some(redirect) = &filters.redirect {
+            check_redirect(rule, redirect)?;
         }
     }
     Ok(())

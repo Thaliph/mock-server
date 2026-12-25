@@ -53,7 +53,7 @@ pub struct Ctx {
 }
 
 /// The limit of the access lines of refusals (spec §9 "Refusal lines"): one per sidecar or
-/// gateway instance, with one window per pair of `direction` and `reason` (at most 9).
+/// gateway instance, with one window per pair of `direction` and `reason` (at most 10).
 #[derive(Clone)]
 pub struct Refusals {
     started: Instant,
@@ -70,35 +70,34 @@ impl Default for Refusals {
 }
 
 impl Refusals {
-    /// Whether the access line of an answer with `reason` is written. A refusal asks the
-    /// limit, which first writes the WARN line of a window with skipped lines.
+    /// Whether the access line of an answer with `reason` is written.
     fn line(&self, direction: Direction, reason: Option<Reason>) -> bool {
-        let Some(reason) = reason.filter(|r| {
-            matches!(
-                r,
-                Reason::NoRoute
-                    | Reason::InvalidRequest
-                    | Reason::Unsupported
-                    | Reason::Misdirected
-            )
-        }) else {
-            return true;
-        };
+        match reason {
+            Some(
+                reason @ (Reason::NoRoute
+                | Reason::InvalidRequest
+                | Reason::Unsupported
+                | Reason::Misdirected),
+            ) => self.limited(direction, reason.as_str()),
+            _ => true,
+        }
+    }
+
+    /// Asks the limit of `reason`, which first writes the WARN line of a window with skipped
+    /// lines. The client alone causes such an answer.
+    fn limited(&self, direction: Direction, reason: &'static str) -> bool {
         let line = self
             .limit
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .refusal(
-                (direction.as_str(), reason.as_str()),
-                self.started.elapsed(),
-            );
+            .refusal((direction.as_str(), reason), self.started.elapsed());
         match line {
             Line::Write => true,
             Line::Skip => false,
             Line::Warn { suppressed } => {
                 tracing::warn!(
                     direction = direction.as_str(),
-                    reason = reason.as_str(),
+                    reason,
                     suppressed,
                     "refusal log limit reached"
                 );
@@ -374,6 +373,8 @@ pub(crate) struct Tracker {
     mirrored: Arc<AtomicBool>,
     /// Mesh-routed: the `x-mimic-error` of an answer of the sidecar (spec §4.1 `reason`).
     reason: Option<Reason>,
+    /// Gateway: the answer is a redirect of the rule (spec §7.10 "Redirects").
+    redirected: bool,
     /// Mesh-routed: the fault injected (spec §4.1 `fault`) and the delay of a `delay`.
     fault: Option<&'static str>,
     fault_delay_ms: Option<u64>,
@@ -485,6 +486,7 @@ impl Tracker {
             timeout: None,
             mirrored: Arc::new(AtomicBool::new(false)),
             reason: None,
+            redirected: false,
             fault: None,
             fault_delay_ms: None,
         };
@@ -578,6 +580,13 @@ impl Tracker {
     /// it carries.
     pub(crate) fn synthetic(mut self, status: u16, reason: Reason) {
         self.reason = Some(reason);
+        self.answered_by_sidecar(status, Outcome::Ok);
+    }
+
+    /// The gateway answered with a redirect of the rule (spec §7.10 "Redirects"): like
+    /// [`Tracker::synthetic`], but the answer has no `x-mimic-error`.
+    pub(crate) fn redirected(mut self, status: u16) {
+        self.redirected = true;
         self.answered_by_sidecar(status, Outcome::Ok);
     }
 
@@ -741,7 +750,13 @@ impl Tracker {
         self.ctx
             .proxy
             .bytes(self.ctx.direction, self.protocol, bytes_in, bytes_out);
-        if !self.ctx.refusals.line(self.ctx.direction, self.reason) {
+        let refusals = &self.ctx.refusals;
+        let written = if self.redirected {
+            refusals.limited(self.ctx.direction, "redirect")
+        } else {
+            refusals.line(self.ctx.direction, self.reason)
+        };
+        if !written {
             return;
         }
         access::exchange(&access::Exchange {

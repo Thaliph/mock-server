@@ -12,6 +12,7 @@ use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{Request, Response, StatusCode, Version as HyperVersion};
 use mimic_core::gateway::backend::{Client, is_grpc, speaks_h2};
 use mimic_core::gateway::edge::{EdgeRequest, Version, check, strip_request};
+use mimic_core::gateway::redirect::{Received, location};
 use mimic_core::gateway::table::TlsChoice;
 use mimic_core::mesh::reason::Reason;
 use mimic_core::mesh::route::{Pick, draw};
@@ -21,8 +22,8 @@ use super::idle::{ConnIdle, IdleWatch};
 use super::serve::{Gateway, PhaseGuard};
 use crate::exchange::{Ctx, Tracker};
 use crate::mesh::{
-    MeshBody, Protocol, RouteExec, answer, execute_route, field_list, own_answer, request_parts,
-    strip_headers, strip_hop_by_hop,
+    MeshBody, Protocol, RouteExec, answer, execute_route, field_list, own_answer, redirect_answer,
+    request_parts, strip_headers, strip_hop_by_hop,
 };
 
 pub(crate) type BoxError = Box<dyn Error + Send + Sync + 'static>;
@@ -213,6 +214,35 @@ async fn route_inner(
 
     let env = state.env();
     let service_label = &installed.view.gateway;
+    if let Some(filters) = &rule_view.filters
+        && let Some(redirect) = &filters.redirect
+    {
+        let Some(location) = location(
+            redirect,
+            &rule_view.matches,
+            Received {
+                tls: sni_listener.is_some(),
+                port,
+                host: &host,
+                target: head.uri.path_and_query().map_or("/", |p| p.as_str()),
+            },
+        ) else {
+            let status = StatusCode::URI_TOO_LONG;
+            tracker.synthetic(status.as_u16(), Reason::InvalidRequest);
+            return Ok(answer(status, Reason::InvalidRequest, close));
+        };
+        // The view and `location` permit neither a bad status nor a byte that is no field value.
+        let status = StatusCode::from_u16(redirect.status)?;
+        return Ok(redirect_answer(
+            env.router(),
+            tracker,
+            (service_label, &route_view.name),
+            (status, HeaderValue::from_str(&location)?),
+            filters.response_headers.as_ref(),
+            close,
+            began,
+        ));
+    }
     let backend = match draw(&rule_view.backends, env.router().random()) {
         Pick::NoBackend => {
             return Ok(own_answer(

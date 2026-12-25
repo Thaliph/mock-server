@@ -242,6 +242,7 @@ pub(super) fn routed() -> Built {
         request_header_modifier: (kind == "RequestHeaderModifier").then(|| modifier.clone()),
         response_header_modifier: (kind == "ResponseHeaderModifier").then(|| modifier.clone()),
         request_mirror: None,
+        request_redirect: None,
     };
     let rule = RouteRule {
         name: Some("canary".into()),
@@ -273,6 +274,7 @@ pub(super) fn routed() -> Built {
                 kind: "RequestMirror".into(),
                 request_header_modifier: None,
                 response_header_modifier: None,
+                request_redirect: None,
                 request_mirror: Some(Mirror {
                     group: String::new(),
                     kind: "Service".into(),

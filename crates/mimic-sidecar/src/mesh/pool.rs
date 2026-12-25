@@ -1294,6 +1294,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gw_138_a_sweep_does_not_forget_a_pod_without_http2() {
+        let (addr, accepted) = pod(true).await;
+        let pools = Pools::new_with(
+            Duration::from_secs(60),
+            super::Redirect::default(),
+            PoolTuning::gateway(),
+        );
+        let limit = Arc::new(AtomicU32::new(1024));
+        for _ in 0..2 {
+            let lease = pools
+                .checkout(addr, Protocol::Http2, None, None, (TIMEOUT, &limit))
+                .await;
+            assert!(lease.err().is_some_and(|e| super::is_not_http2(&e)));
+            pools.sweep();
+        }
+        assert_eq!(accepted.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
     async fn msh_77_a_pod_has_at_most_8_pools_and_empty_ones_are_swept() {
         let (addr, _) = pod(true).await;
         let pools = Pools::new(Duration::from_secs(60), super::Redirect::default());

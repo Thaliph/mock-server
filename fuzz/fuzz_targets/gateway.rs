@@ -10,18 +10,20 @@
 //! their indexes are in the view. It also exercises `gateway::edge::{check, strip_request,
 //! strip_response}` and `gateway::host::request_host` on raw bytes without panics, and checks
 //! that an accepted path has no dot segment and no `\` (GW-47, with the `..;`, `..%3b` and
-//! `..%2f` forms of GW-78).
+//! `..%2f` forms of GW-78). The `Location` of a redirect keeps its host (GW-141).
 
 #![no_main]
 
 use std::collections::BTreeSet;
+use std::net::IpAddr;
 
 use libfuzzer_sys::fuzz_target;
 use mimic_core::gateway::edge::{EdgeRequest, Version, check, strip_request, strip_response};
 use mimic_core::gateway::host::{self, Host, request_host};
+use mimic_core::gateway::redirect::{MAX_LOCATION, Received, location};
 use mimic_core::gateway::table::{GatewayTable, TlsChoice};
 use mimic_core::gateway::view::GatewayView;
-use mimic_core::mesh::route::{Matches, RequestParts, split_target};
+use mimic_core::mesh::route::{Matches, RedirectView, RequestParts, split_target};
 use mimic_core::mesh::view::etag;
 
 const SEED: &str = include_str!("../seeds/gateway/view");
@@ -94,7 +96,45 @@ fn check_lookup(view: &GatewayView, table: &GatewayTable, port: u16, host: &Host
             "the route holds the hostname"
         );
         assert!(hit.rule < route.rules.len(), "the rule is in the route");
+        let rule = &route.rules[hit.rule];
+        if let Some(redirect) = rule.filters.as_ref().and_then(|f| f.redirect.as_ref()) {
+            let received = Received {
+                tls: listener.certificates.is_some(),
+                port,
+                host,
+                target,
+            };
+            check_location(redirect, location(redirect, &rule.matches, received), host);
+        }
     }
+}
+
+/// GW-141: a `Location` is short printable ASCII, on the host of the redirect or of the request.
+fn check_location(redirect: &RedirectView, location: Option<String>, host: &Host) {
+    let Some(location) = location else {
+        return;
+    };
+    assert!(location.len() <= MAX_LOCATION, "a location is short");
+    assert!(
+        location.bytes().all(|b| b.is_ascii_graphic()),
+        "a location is printable"
+    );
+    let rest = location.split_once("://").expect("a scheme").1;
+    let authority = rest.split('/').next().unwrap_or_default();
+    let expected = match (&redirect.hostname, host) {
+        (Some(name), _) | (None, Host::Name(name)) => name.clone(),
+        (None, Host::Ip(IpAddr::V4(ip))) => ip.to_string(),
+        (None, Host::Ip(IpAddr::V6(ip))) => format!("[{ip}]"),
+    };
+    let port = authority.strip_prefix(expected.as_str());
+    assert!(
+        port.is_some_and(|p| {
+            p.is_empty()
+                || p.strip_prefix(':')
+                    .is_some_and(|p| p.parse::<u16>().is_ok())
+        }),
+        "a location keeps its host"
+    );
 }
 
 /// GW-107: SNI and TLS route selection agree with view hostnames and fail closed on protocol

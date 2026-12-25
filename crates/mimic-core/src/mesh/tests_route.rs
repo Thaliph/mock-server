@@ -85,6 +85,7 @@ fn modifier_filter(kind: &str, m: HeaderModifier) -> RouteFilter {
         request_header_modifier: (kind == "RequestHeaderModifier").then(|| m.clone()),
         response_header_modifier: (kind == "ResponseHeaderModifier").then_some(m),
         request_mirror: None,
+        request_redirect: None,
     }
 }
 
@@ -94,6 +95,7 @@ fn other_filter(kind: &str) -> RouteFilter {
         request_header_modifier: None,
         response_header_modifier: None,
         request_mirror: None,
+        request_redirect: None,
     }
 }
 
@@ -102,6 +104,7 @@ fn mirror(name: &str, percent: Option<u32>, fraction: Option<(u32, Option<u32>)>
         kind: "RequestMirror".into(),
         request_header_modifier: None,
         response_header_modifier: None,
+        request_redirect: None,
         request_mirror: Some(Mirror {
             group: String::new(),
             kind: "Service".into(),

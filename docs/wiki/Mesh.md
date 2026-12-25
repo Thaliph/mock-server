@@ -428,7 +428,7 @@ route**, timeouts included ([Timeouts](#timeouts)) and mirrors ([Mirroring](#mir
 is ignored (retries are set by `MimicConfig`, [Retries](#retries)); `hostnames` is ignored.
 
 **Refused**: a route is not programmed, and is in no view, when it has a `RegularExpression` match, a filter
-`URLRewrite`, `RequestRedirect`, `CORS` or `ExtensionRef`, `backendRefs[].filters`, a field the controller does
+`URLRewrite`, `RequestRedirect` (a [gateway](Gateway#redirects) supports it), `CORS` or `ExtensionRef`, `backendRefs[].filters`, a field the controller does
 not know (experimental channel), a modifier naming `host`, `Content-Length`, `Transfer-Encoding`,
 `Connection`, `Keep-Alive`, `Proxy-Connection`, `TE`, `Trailer`, `Upgrade` or any `x-mimic-*` field, or a
 `spec` over 64 KiB. Its status says which.
