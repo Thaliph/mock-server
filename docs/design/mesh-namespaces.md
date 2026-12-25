@@ -102,7 +102,7 @@ XNS-18 tests the number of builds.
 
 ### What each state gives
 
-The table is for a call to another namespace, to an address inside the last `ranges`. The own namespace follows §7.13 only.
+The table is for a call to another namespace, to an address that is not in the view. The own namespace follows §7.13 only.
 
 | The sidecar has | `off` | `permissive` | `strict` |
 |---|---|---|---|
@@ -113,6 +113,7 @@ The table is for a call to another namespace, to an address inside the last `ran
 | `pod` with no item for the port, or `none`, fresh or stale | plain | plain | plain (limit of §11.1) |
 | `conflict` | plain | fail | fail |
 | `left-out`, or a full list | plain | plain | fail |
+| An address outside `ranges`: a new range, or left out by a bound | plain | plain | plain (limits of §11.1) |
 | A view without `ranges`, after one with it | §7.9 | the last answers stay | the last answers stay |
 
 ## 7. Threat model

@@ -6819,12 +6819,13 @@ The view does not hold each Service of the cluster. A sidecar asks for an addres
   another address never waits.
   - It holds the `/16` of each IPv4 address and the `/48` of each IPv6 address of these objects: the ClusterIPs of each
     Service, and the endpoints of each EndpointSlice of the cluster. Loopback and link-local addresses are left out.
-  - The endpoints of one namespace give at most 16 prefixes, the first ones in address order. Thus one namespace cannot make
+  - The endpoints of one namespace give at most 16 prefixes. The endpoints whose `targetRef` gives a pod of the pod cache
+    ("Join" of §7.13) come first, then the address order applies. Thus one namespace cannot make
     each address a possible address of the cluster.
   - The list has at most 256 prefixes. Above this number, the prefixes of ClusterIPs come first, then those that the most
     namespaces give, then the address order. The list is sorted, with no duplicate.
   - It includes the closed namespaces. It names no namespace and no Service.
-- **`asked`.** It holds one item for each address of the header, and no other item. The first row that applies decides:
+- **`asked`.** With the scope `cluster`, it holds one item for each address of the header, and no other item. The first row that applies decides:
 
   | Row | The address is | `result` |
   |---|---|---|
@@ -6834,14 +6835,15 @@ The view does not hold each Service of the cluster. A sidecar asks for an addres
   | 4 | an endpoint of a shared Service of another namespace, headless or not | `pod` |
   | 5 | anything else | `none` |
 
-  A `pod` with more than 64 ports, or with more than 8 applications on one port, has the result `conflict` and no `ports`.
+  A `pod` with more than 64 ports that need an item in `ports`, or with more than 8 applications on one port, has the result `conflict` and no `ports`.
 
   A closed namespace gives the same answer as an address that does not exist.
 - **Services.** The Service of row 2 or 3 joins the scope of the view as a declared destination does. Its ports, endpoints,
   policy, routes, identities and pending addresses follow §7.9 and §7.13. In the order of the bounds, these Services come after the
   declared destinations and before the route closure, in key order.
 - **Bounds.** The bytes of `ranges` and `asked` count in `MIMIC_MESH_MAX_VIEW_BYTES`. The controller reserves 32 KiB for them before
-  the first Service. An item with `ports` that does not fit in the bytes that stay after the asked Services gets `left-out`.
+  the first Service. An item with `ports` that does not fit in the bytes that stay after the asked Services gets `left-out`. The
+  items take these bytes in address order.
 - **Pods.** `ports` gives one item for each port of these endpoints. The item is the first of these that applies:
   1. `applications`: the applications of the marked pods, from "Join" of §7.13, sorted, 1 to 8;
   2. `pending: true`: one of the pods is not in the pod cache;
@@ -9770,6 +9772,11 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
 - (§7.15) **A new address range is unknown until the next view.** When the cluster gives its first address in a new `/16` or `/48`,
   a sidecar with an older `ranges` takes this address as external. A call to it is plain, and a strict receiver refuses it. This
   ends when the sidecar gets the next view.
+- (§7.15) **A very large set of address ranges has addresses that no sidecar asks for.** The bounds of 16 prefixes for one namespace
+  and of 256 for the cluster can leave a prefix out. A call to a marked pod in this prefix is plain, also in `strict`, unless the
+  view gives the pod in another way. This stays while the objects exist. A user who can write EndpointSlices and pods can cause it
+  only for the prefixes of the own namespace, or when the cluster has more than 256. ClusterIPs always come first. A declared
+  destination does not need `ranges`.
 - (§7.15) **The first call to an address waits for the controller.** The wait is one request. It applies to each address of
   `ranges`, also to a machine outside the cluster in the same `/16`. A declared destination does not wait.
 - (§7.15) **A sidecar knows at most 256 asked addresses.** A client that calls the pods of many namespaces by address can
@@ -12332,10 +12339,10 @@ scope `cluster` to their tests:
 | XNS-02 | **U** (`mesh::view`). A closed namespace gives nothing. For an address of a Service, of a headless Service and of a pod of a closed namespace, the bytes of the view are those for an address that does not exist, but for the address itself. Its addresses count in `ranges`. |
 | XNS-03 | **U** (`mimic-core` `ui::map`). With the scope `cluster`, an edge to a Service of an open namespace is not flagged. An edge to a closed namespace is `"declared": false` with no grant, and is not flagged with a grant. With the scope `namespace`, the output is the same bytes as before. |
 | XNS-04 | **U** (`mesh::view`). Each row of the table `asked` gives its result. <ul><li>A ClusterIP brings its Service, with the ports, the endpoints, the policy, the routes and the identities that a declared destination has. Two ClusterIPs of one Service (IPv4 and IPv6) bring it once.</li><li>Consumer routes of the caller's namespace win over producer routes, as in RTE-07.</li><li>`asked` has each address of the list and no other.</li><li>The output is the same bytes for each order of the inputs.</li></ul> |
-| XNS-05 | **U** (same). The item of a port of a `pod` is, in this order, `applications`, `pending`, `strict`, or absent. <ul><li>Two open namespaces hold one address and port, with two marked pods: the item has the two applications. With one marked and one unmarked or unknown pod, it has the application of the marked one.</li><li>Eight applications and 64 ports give a `pod`. Nine applications on one port, or 65 ports, give `conflict`.</li><li>An address that an EndpointSlice of the caller's namespace holds gives `none`, and the entries of the caller's namespace do not change.</li></ul> |
-| XNS-06 | **U** (same). `ranges` holds the prefixes of §7.15, sorted and with no duplicate, for IPv4, IPv6 and IPv4-mapped addresses. Loopback and link-local addresses give none. One namespace with endpoints in 17 prefixes gives 16 of them. With 257 prefixes, the list has 256, and it holds each prefix of a ClusterIP. A new pod or Service in a known prefix does not change the bytes. |
+| XNS-05 | **U** (same). The item of a port of a `pod` is, in this order, `applications`, `pending`, `strict`, or absent. <ul><li>Two open namespaces hold one address and port, with two marked pods: the item has the two applications. With one marked and one unmarked or unknown pod, it has the application of the marked one.</li><li>Eight applications and 64 ports give a `pod`. Nine applications on one port, or 65 ports of marked pods, give `conflict`. 65 unmarked ports of Services that are not strict give a `pod` with no `ports`.</li><li>An address that an EndpointSlice of the caller's namespace holds gives `none`, and the entries of the caller's namespace do not change.</li></ul> |
+| XNS-06 | **U** (same). `ranges` holds the prefixes of §7.15, sorted and with no duplicate, for IPv4, IPv6 and IPv4-mapped addresses. Loopback and link-local addresses give none. One namespace with endpoints in 17 prefixes gives 16 of them. With 16 lower prefixes of endpoints with no `targetRef`, the prefix of a pod of the cache is in the list. With 257 prefixes, the list has 256, and it holds each prefix of a ClusterIP. A new pod or Service in a known prefix does not change the bytes. |
 | XNS-07 | **U** (same). In the bounds of §7.9, the order is: own Services, declared destinations, asked Services, route closure. An asked Service that does not fit is `left-out`, and it counts in `truncated`. A `pod` item that does not fit is `left-out`. With 256 items of the largest form, the view is not over its bytes. `from_json` refuses each case of §7.15. It accepts each view that `build` gives (property). |
-| XNS-08 | **I** (controller router, fake `TokenReview`). The header `Mimic-Mesh-Destinations` with format 2 gives `ranges` and `asked`. <ul><li>An empty header gives `ranges` and an empty `asked`. No header, format 1 and the gateway route give neither field, and the bytes of before. The scope `namespace` gives the two fields, empty.</li><li>256 IPv6 addresses of the longest form are accepted. Each of these gets the answer to a request with no header, and one WARN: 257 addresses, a duplicate, a wrong order, a name, a port, a header over 12 KiB, two headers.</li><li>A caller with no valid token gets `401` for each of these values.</li></ul> |
+| XNS-08 | **I** (controller router, fake `TokenReview`). The header `Mimic-Mesh-Destinations` with format 2 gives `ranges` and `asked`. <ul><li>An empty header gives `ranges` and an empty `asked`. No header, format 1 and the gateway route give neither field, and the bytes of before. The scope `namespace` gives the two fields, empty.</li><li>256 IPv6 addresses of the longest form are accepted. Each of these gets the answer to a request with no header, and all of them from one workload cause one WARN: 257 addresses, a duplicate, a wrong order, a name, a port, a header over 12 KiB, two headers.</li><li>A caller with no valid token gets `401` for each of these values.</li></ul> |
 | XNS-09 | **I** (same, held requests). A request with one more address and the current `ETag` is answered at once. A held request with an address that has the result `none` gets a new view when a new Service of an open namespace takes this address. It gets one when the Service is deleted. A held request with an empty list gets a new view when `ranges` changes. |
 | XNS-10 | **I** (sidecar binary, fake controller, marked fake pods that record the first bytes). In `permissive` and in `strict`, the app calls a ClusterIP and a pod address of another namespace for the first time. The controller answers after 300 ms. <ul><li>No plain byte leaves, and the call succeeds on a mesh connection.</li><li>20 connections at once to one address cause one request. A second call causes none.</li><li>The app calls the ClusterIP of a Service first, then the address of its pod on the port of another Service. The second call asks, and uses a mesh connection.</li><li>The same is true for each path of MTL-24 that opens a real connection.</li><li>A call to an address outside `ranges`, and to the port 15100, does not wait and causes no request.</li></ul> |
 | XNS-11 | **I** (same). The controller holds the request with the new address and gives no answer. <ul><li>In `permissive`, the call reaches its original destination as plain after `MIMIC_MESH_CONNECT_TIMEOUT`. The next call to this address does not wait. After the next accepted view, it uses the answer.</li><li>The last pull failed, and the controller works again. A new address causes a request 1 s after the failure, and its call succeeds.</li><li>In `strict`, HTTP gets `503` `connect-failed`, another protocol gets a reset, and the destination gets no connection.</li><li>An address with an older answer `service` or `pod` continues to use mesh connections in the two modes, also with a stale view.</li><li>The WARN `mesh destination not answered` is written once for each streak.</li></ul> |
