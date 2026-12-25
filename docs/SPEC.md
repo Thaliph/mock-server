@@ -7307,8 +7307,8 @@ The step Serve freezes the format. It must wait until each row of this table is 
 |---|---|---|
 | Encryption (§7.13) | `MimicConfig.spec.mesh.tls` (`mode`, `plainPorts`) and the condition `TlsApplied` | The step 19 of `docs/design/mesh-security.md` |
 | StatefulSets (§7.13) | The kind `StatefulSet` in `MimicConfig.spec.targetRefs`, and the fields that it permits | The step 22 of the same page |
-| Access rules (item 4 of `docs/PRODUCT.md`) | The new resource `MimicAccessPolicy`, and each of its fields | The last step of `docs/design/access-rules.md` that changes the resource |
-| Calls between namespaces (item 5 of `docs/PRODUCT.md`) | No field. The meaning of an absent `MimicConfig.spec.destinations` | The step that changes this meaning |
+| Access rules (§7.14) | The new resource `MimicAccessPolicy`, and each of its fields | The step 11 of `docs/design/access-rules.md` |
+| Calls between namespaces (§7.15) | No field. The meaning of an absent `MimicConfig.spec.destinations` | The step that delivers XNS-22 |
 | Changes before the freeze | The three changes above | CRV-02 to CRV-04, in the release of the step Prepare |
 
 - *Delivered* means: the code is on `main`, and its criteria pass.
@@ -7337,11 +7337,12 @@ The rules apply to the two versions, from the first published release that serve
 
   | Stored in the object | What the older controller reads |
   |---|---|
-  | A field that its schema does not have | No field: the API server does not give it |
+  | A field that its schema does not have | No field: the API server does not give it. `MimicAccessPolicy` is different: see the last row |
   | An unknown `spec.mode` of a `MimicWorkload` | `none` |
   | An unknown `spec.mock.tcp`, `spec.mock.match` or `spec.mock.latencyFactor` | The default: `relay`, `strict` or 1 |
   | A `spec.mock.asset` that is not valid | No pinned asset |
   | A value of a `MimicConfig` that is not valid | A config that is `Invalid`, thus without effect. A target of an unknown kind is ignored, and the other targets stay |
+  | An unknown field or value of a `MimicAccessPolicy` | A policy that is `Invalid`. If it is enforced, it permits nothing (§7.14 "A policy of a newer release") |
 
 - **Limit for a new field, a new value and a wider limit.** The result of this table must not be less safe than what the user
   asked for. It is less safe when one of these things happens:
@@ -7372,7 +7373,7 @@ The rules apply to the two versions, from the first published release that serve
      start the rollouts again.
 - **Warning for Helm 4.0.0 to 4.1.0.** These versions of Helm delete an object when a chart changes its `apiVersion`, in the two
   directions and in `helm rollback`. If the object is a `MimicWorkload` in `mock`, the calls of the deployment can become real (§11.2,
-  F-25). A user who has a resource of mimic in a chart must use Helm 3, or Helm 4.1.1 or later, before the next step.
+  F-25). If it is the only enforced `MimicAccessPolicy` of an application, the application accepts each call. A user who has a resource of mimic in a chart must use Helm 3, or Helm 4.1.1 or later, before the next step.
 - **Change of a manifest.** From the step Serve, the user changes `mimic.platform.io/v1alpha1` to `mimic.platform.io/v1`, then
   applies the manifest. The object keeps its `uid`, its `generation` and its status. The user can change one manifest at a
   time, in any order.
@@ -7382,8 +7383,8 @@ The rules apply to the two versions, from the first published release that serve
   older beta, `helm rollback` goes to that beta. Instead of `helm rollback`, use `helm upgrade --version` with a release of the
   step Prepare. Do these steps in this order:
   1. Go out of `mock`, as for each return.
-  2. If the older release has no encryption, follow §7.13 "Return to an older version". If it has no access rules, it permits
-     each call.
+  2. If the older release has no encryption, follow §7.13 "Return to an older version". If it has no access rules, follow §7.14
+     "Return to an older version": an application accepts each call when its pods have the older sidecar.
   3. Remove each field and each value that the older release does not have. The release notes list them.
   4. From Serve to Prepare, put `v1alpha1` again in each manifest and in the workloads file of §7.12. The warning for Helm above applies.
      Prepare does not serve `v1`, and its controller refuses a workloads file with `v1`.
@@ -10375,7 +10376,7 @@ label `enabled`. Commands and names assume the release `mimic` in the namespace 
 | F-22 | (From §7.15) The controller does not answer when an app calls an address of another namespace for the first time. | The sidecar: the pull fails, or no answer comes in `MIMIC_MESH_CONNECT_TIMEOUT`. | Addresses that the sidecar asked for before do not change. In `off` and `permissive`, the call goes to its original destination as plain. In `strict`, the call fails: HTTP gets `503` `connect-failed`. | Restore the controller. The sidecar gets the answer with its next accepted view, with no restart. | WARN `mesh destination not answered`. `mimic_mesh_unknown_connections_total{result="timeout"}`, then `not_waited`. | none: the user page comes with XNS-22. | XNS-11, XNS-12 | — |
 | F-23 | (From §7.15) An app calls more than 256 addresses of other namespaces in 10 min. | The sidecar: its list is full. | The other addresses are outside the mesh. In `off` and `permissive`, their calls are plain. In `strict`, they fail. | Call Services and not pod addresses, or take the sidecar off this client. | WARN `mesh destinations over limit`. `mimic_mesh_unknown_connections_total{result="over_limit"}`. | none: the user page comes with XNS-22. | XNS-14 | — |
 | F-24 | (From §7.15) An operator closes a namespace that has `strict` workloads. | The receivers: they refuse plain connections. | Calls from the other namespaces fail with a reset. In `mock`, mocked calls do not change. | Open the namespace, or add a `ReferenceGrant` for each caller namespace. | On the receiver, WARN `mesh plain connection refused` and `mimic_mesh_tls_connections_total{direction="inbound",result="refused"}`. On the caller, `mimic_mesh_unscoped_connections_total` increases. | none: the user page comes with XNS-22. | XNS-02, XNS-20 | — |
-| F-25 | (From §7.16) The Helm of a user, version 4.0.0 to 4.1.0, deletes a resource of mimic when the chart of the user changes its `apiVersion`. | The controller: the delete event of the watch. | For a `MimicWorkload`: if no other one names the deployment, its effective mode becomes `none`. In `mock`, the mocked calls become `live` at the next pull. If the namespace is `selected`, new pods have no sidecar. Without its `MimicConfig`, a target gets the defaults, thus the encryption mode of the chart. | Apply the manifest again. Then use Helm 3, or Helm 4.1.1 or later. | `kubectl get` does not show the object, and Helm says `deployed`. The Kubernetes audit log has the deletion. mimic has no signal: a deletion by a user is the same event. | none: the user page comes with CRV-11. | CRV-08, CRV-11 | — |
+| F-25 | (From §7.16) The Helm of a user, version 4.0.0 to 4.1.0, deletes a resource of mimic when the chart of the user changes its `apiVersion`. | The controller: the delete event of the watch. | For a `MimicWorkload`: if no other one names the deployment, its effective mode becomes `none`. In `mock`, the mocked calls become `live` at the next pull. If the namespace is `selected`, new pods have no sidecar. Without its `MimicConfig`, a target gets the defaults, thus the encryption mode of the chart. Without its only enforced `MimicAccessPolicy`, an application accepts each call. | Apply the manifest again. Then use Helm 3, or Helm 4.1.1 or later. | `kubectl get` does not show the object, and Helm says `deployed`. The Kubernetes audit log has the deletion. mimic has no signal: a deletion by a user is the same event. | none: the user page comes with CRV-11. | CRV-08, CRV-11 | — |
 <!-- fmm-table:end -->
 
 The failure modes of the mesh view (stale view, ejection, circuit breaker) are in §7.9 and in
