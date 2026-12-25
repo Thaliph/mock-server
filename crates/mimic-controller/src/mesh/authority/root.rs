@@ -165,6 +165,9 @@ impl Authority {
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
+        // The leaf always has a Subject Key Identifier. For a root without one, `rcgen` derives the
+        // identifier from the key of the root.
+        params.use_authority_key_identifier_extension = true;
         validity(&mut params, now, LEAF_LIFETIME);
         params.not_after = params.not_after.min(self.end());
         params.signed_by(&subject, &self.issuer).map_err(failed)
