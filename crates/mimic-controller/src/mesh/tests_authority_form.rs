@@ -218,25 +218,113 @@ fn mtl_06_an_authority_that_a_sidecar_refuses_is_not_valid() {
     let two = Pki::with(|p| {
         p.distinguished_name.push(DnType::OrganizationName, "team");
     });
-    let mut der = two.der.clone();
     let organization = [0x06, 0x03, 0x55, 0x04, 0x0a];
-    let mut found = 0;
-    for start in 0..der.len() - organization.len() {
-        if der[start..].starts_with(&organization) {
-            der[start + 4] = 0x03;
-            found += 1;
-        }
-    }
-    assert_eq!(found, 2, "the issuer and the subject");
-    use base64::Engine;
-    let pem = format!(
-        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
-        base64::engine::general_purpose::STANDARD.encode(&der)
-    );
+    let pem = pem(&with_oid(
+        &two.der,
+        &organization,
+        &[0x06, 0x03, 0x55, 0x04, 0x03],
+    ));
     assert_eq!(
         refusal(&secret(&pem, &two.key, &pem)),
         "ca.crt has a subject that the controller cannot write as an issuer"
     );
+}
+
+/// The DER `der` with each `from` replaced with `to`. Both have the same length.
+fn with_oid(der: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    let mut der = der.to_vec();
+    let mut found = 0;
+    for start in 0..der.len() - from.len() {
+        if der[start..].starts_with(from) {
+            der[start..start + from.len()].copy_from_slice(to);
+            found += 1;
+        }
+    }
+    assert_eq!(found, 2, "the issuer and the subject");
+    der
+}
+
+fn pem(der: &[u8]) -> String {
+    use base64::Engine;
+    format!(
+        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+        base64::engine::general_purpose::STANDARD.encode(der)
+    )
+}
+
+#[test]
+fn mtl_06_a_subject_that_the_controller_cannot_write_is_refused() {
+    let own = Pki::new();
+    let name = [0x06, 0x03, 0x55, 0x04, 0x03];
+    for (oid, case) in [
+        (
+            [0x06, 0x03, 0x88, 0x04, 0x03],
+            "2.5xx: two bytes for the second arc",
+        ),
+        (
+            [0x06, 0x03, 0x78, 0x04, 0x03],
+            "2.40: a first byte above 119",
+        ),
+        ([0x06, 0x03, 0xff, 0xff, 0x7f], "a large second arc"),
+    ] {
+        let pem = pem(&with_oid(&own.der, &name, &oid));
+        assert_eq!(
+            refusal(&secret(&pem, &own.key, &pem)),
+            "ca.crt has a subject that the controller cannot write as an issuer",
+            "{case}"
+        );
+    }
+    // An OID with one arc: the value of the attribute takes the two bytes that are left.
+    for (oid, value) in [(vec![0x06, 0x01, 0x00], "0"), (vec![0x06, 0x00], "none")] {
+        let subject = [&oid[..], &[0x0c, 0x08 - oid.len() as u8 - 2], b"operators"].concat();
+        let start = [&name[..], &[0x0c, 0x03], b"ops"].concat();
+        let pem = pem(&with_oid(&own.der, &start, &subject[..start.len()]));
+        assert_eq!(
+            refusal(&secret(&pem, &own.key, &pem)),
+            "ca.crt has a subject that the controller cannot write as an issuer",
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn mtl_06_no_content_of_the_root_is_a_panic() {
+    let own = Pki::with(|p| {
+        p.distinguished_name.push(DnType::OrganizationName, "team");
+    });
+    // Each value of each byte of the root, and random changes of some bytes.
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % below as u64) as usize
+    };
+    let refuse = |der: &[u8]| {
+        let pem = pem(der);
+        refusal(&secret(&pem, &own.key, &pem))
+    };
+    let mut accepted = 0;
+    for at in 0..own.der.len() {
+        for value in 0..=u8::MAX {
+            let mut der = own.der.clone();
+            der[at] = value;
+            accepted += usize::from(refuse(&der) == "accepted");
+        }
+    }
+    assert!(accepted > 0);
+    for _ in 0..200_000 {
+        let mut der = own.der.clone();
+        for _ in 0..=random(4) {
+            let at = random(der.len());
+            match random(3) {
+                0 => der[at] = random(256) as u8,
+                1 => drop(der.remove(at)),
+                _ => der.insert(at, random(256) as u8),
+            }
+        }
+        refuse(&der);
+    }
 }
 
 #[test]
