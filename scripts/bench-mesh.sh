@@ -163,7 +163,7 @@ preflight() {
   if on_battery; then echo "power: battery"; else echo "power: mains"; fi
   echo "disk: $(free_gib) GiB free; $((DISK_FLOOR_GIB + DISK_VISIT_GIB)) needed for each visit, and up to $DISK_FETCH_GIB for the first download"
   idle=$(pgrep -l '^(hypridle|swayidle|xautolock|xfce4-power|gsd-power|powerdevil)' | cut -d' ' -f2 | xargs || true)
-  idle+=$(cat /etc/systemd/logind.conf /etc/systemd/logind.conf.d/*.conf 2>/dev/null | sed -n 's/^IdleAction=\([^i].*\)/ logind IdleAction=\1/p')
+  idle+=$(cat /etc/systemd/logind.conf /etc/systemd/logind.conf.d/*.conf 2>/dev/null | sed -n 's/^IdleAction=\([^i].*\)/ logind IdleAction=\1/p' || true)
   echo "restart: allowed at any time, but nothing starts again by itself: give the same command again"
   echo "sleep: ${idle:-no program found that suspends an idle machine}${idle:+ can suspend the machine: check it}; the lid is $(awk '{ print $2; exit }' /proc/acpi/button/lid/*/state 2>/dev/null || echo unknown)"
   containers=$(docker ps --format '{{.Names}}' | grep -v "^$CLUSTER-" | paste -sd' ' || true)
@@ -686,7 +686,7 @@ machine() {
   local file=$OUT/$1/machine.json now same='[.mimic_image, .pins_sha256, .limits, .measure_s, .blocks, .no_turbo, .rehearsal, .most_users]'
   now=$(jq -n --arg cpu "$(lscpu | sed -n 's/^Model name: *//p')" --argjson threads "$(nproc --all)" \
     --arg memory "$(awk '/MemTotal/ { printf "%.1f GiB", $2 / 1048576 }' /proc/meminfo)" --arg kernel "$(uname -r)" \
-    --arg governor "$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor)" \
+    --arg governor "$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || echo unknown)" \
     --arg docker "$(docker version -f '{{.Server.Version}}')" --arg kind "$(kind version)" --arg node "$(scripts/pinned-image.sh kind-node)" \
     --arg desktop "$DESKTOP_CPUS" --arg cluster "$CLUSTER_CPUS" --arg generator "$GENERATOR_CPUS" --arg nm "$NODE_GIB GiB" --arg km "$K6_GIB GiB" \
     --arg commit "$(git rev-parse HEAD)" --arg image "$(docker image inspect -f '{{.Id}}' "$IMAGE")" --argjson measure "$MEASURE" \
