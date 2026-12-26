@@ -272,7 +272,15 @@ fn mtl_15_receiver_decision_table_all_modes() {
         );
     }
     assert_eq!(
-        receiver_decision(TlsMode::Permissive, 8080, &[], &mesh_ch, ms(40), true, false),
+        receiver_decision(
+            TlsMode::Permissive,
+            8080,
+            &[],
+            &mesh_ch,
+            ms(40),
+            true,
+            false
+        ),
         ReceiverDecision::MeshTls
     );
 

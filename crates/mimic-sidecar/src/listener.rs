@@ -223,6 +223,8 @@ pub struct Shared {
     mock: Option<Mock>,
     load: Option<crate::load::Marker>,
     mesh: Option<crate::mesh::MeshState>,
+    mesh_certificate: Option<crate::mesh::certificate::CertificateState>,
+    mesh_tls: mimic_core::mesh::tls::TlsMode,
     original_dst: OriginalDst,
     stop: watch::Sender<bool>,
     abort: watch::Sender<bool>,
@@ -284,6 +286,8 @@ impl Shared {
             mock: None,
             load: None,
             mesh: None,
+            mesh_certificate: None,
+            mesh_tls: mimic_core::mesh::tls::TlsMode::Off,
             original_dst,
             stop: watch::channel(false).0,
             abort: watch::channel(false).0,
@@ -432,6 +436,29 @@ impl Shared {
 
     pub(crate) fn mesh(&self) -> Option<&crate::mesh::MeshState> {
         self.mesh.as_ref()
+    }
+
+    /// Provides the mesh certificate state for inbound mTLS (§7.13 "The receiver").
+    pub fn with_mesh_certificate(
+        mut self,
+        certificate: crate::mesh::certificate::CertificateState,
+    ) -> Shared {
+        self.mesh_certificate = Some(certificate);
+        self
+    }
+
+    pub(crate) fn mesh_certificate(&self) -> Option<&crate::mesh::certificate::CertificateState> {
+        self.mesh_certificate.as_ref()
+    }
+
+    /// Sets the mesh TLS mode for inbound mTLS (§7.13 "Modes").
+    pub fn with_mesh_tls(mut self, mode: mimic_core::mesh::tls::TlsMode) -> Shared {
+        self.mesh_tls = mode;
+        self
+    }
+
+    pub(crate) fn mesh_tls(&self) -> mimic_core::mesh::tls::TlsMode {
+        self.mesh_tls
     }
 
     /// Intercepts outbound TLS as `tls` says instead of passing it all through.

@@ -6332,6 +6332,12 @@ are delivered:
   injected sidecar with `MIMIC_MESH=on` now asks for a certificate, and nothing uses it yet: **no traffic is encrypted.** The
   webhook does not write `MIMIC_MESH_TLS` and the probe `/readyz/mesh` before step 10. Thus the mode of each sidecar is `off`,
   and no pod waits for a certificate. The gateway pods ask from step 16.
+- Step 7: the receiver recognition, the pure decision function, the TLS 1.3 mTLS handshake, the ALPN check after the
+  handshake, the `close_notify` reset rule, and the decrypted stream for `off` and `permissive` (with `mesh_tls` and `peer`
+  on access lines, and `503` `connect-failed` inside the mesh connection). The criteria are MTL-15, MTL-16 (`off` and
+  `permissive`), MTL-17, and the first-bytes target of MTL-21 (`mesh_receiver`). The 100 ms timing checks, the late
+  ClientHello reset, and the handshake slot limits come with step 8. `strict` and `plainPorts` come with step 9. No pod
+  carries the receiver mark yet, so callers still send plain traffic until step 10 and step 13.
 
 **Out of scope.** These subjects are not in this section:
 

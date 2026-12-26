@@ -14,11 +14,11 @@ caller must declare the Service in `MimicConfig.spec.destinations`, and the othe
 
 ## 2. Decisions
 
-**To confirm by the maintainer:** the decision 1, before the step 7 of §6. It changes the rule that a namespace shares nothing without its consent.
+**Maintainer decision (2026-12-26):** Decision 1 is confirmed.
 
 | # | Decision | Reason | Rejected alternatives |
 |---|---|---|---|
-| 1 | **To confirm.** Each namespace is open. An administrator closes some with `mesh.closedNamespaces`, or all with `mesh.scope: namespace` | It is the only choice that needs no work from the user | A label on each namespace that opens it: the call stays plain until somebody adds it. A label that closes it: the controller needs a new watch and a new right on namespaces |
+| 1 | **Confirmed (2026-12-26).** Each namespace is open. An administrator closes some with `mesh.closedNamespaces`, or all with `mesh.scope: namespace` | It is the only choice that needs no work from the user | A label on each namespace that opens it: the call stays plain until somebody adds it. A label that closes it: the controller needs a new watch and a new right on namespaces |
 | 2 | The sidecar asks for the addresses that its app calls | The cost follows the real calls. A pod gets only the Services that it uses | Each Service of the cluster in each view: see §3. A list for each Deployment in the controller: it needs shared state, and two replicas would disagree |
 | 3 | The question is a header on the pull of the view, and the answer is a part of the view | One channel, one parser, one saved file. A change of the answer reaches the sidecar as each change of the view does | A new route for each address: a second cache, with its own expiry and its own failure rules |
 | 4 | The view gives the prefixes of the cluster (`ranges`) | A call outside these prefixes never waits and never asks. The list is small and almost never changes | A question for each address: the controller would see and delay each external call. The object `ServiceCIDR`: it does not give the addresses of pods |
