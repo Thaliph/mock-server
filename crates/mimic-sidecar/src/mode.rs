@@ -563,6 +563,9 @@ impl ModeState {
     /// the list held (one warning per streak of invalid values).
     pub fn observe_lists(&self, headers: &reqwest::header::HeaderMap) {
         let config = &self.0.config;
+        if !config.external {
+            return;
+        }
         for (at, header) in LIST_HEADERS.into_iter().enumerate() {
             let Some(value) = headers.get(header) else {
                 let held = &mut self.current().held[at];

@@ -576,6 +576,32 @@ set_front 'del(.mock.passthrough)'
 wait_for 30 refused || fail "dcp_23: PostgreSQL answers without the key"
 echo "ok dcp_23"
 
+log "dcp_23: tls.exclude and discovery.redact of the workloads file (#902)"
+front_excluded() {
+  rt exec "$(c front)" python3 -c '
+import urllib.request
+text = urllib.request.urlopen("http://127.0.0.1:15100/metrics", timeout=5).read().decode()
+print(int(sum(float(l.split()[-1]) for l in text.splitlines() if l.startswith("mimic_tls_connections_total") and "interception=\"excluded\"" in l)))'
+}
+set_front '.mode = "discovery" | del(.mock) | .tls = {"exclude": ["cache"]} | .discovery = {"redact": ["badge"]}'
+wait_for 60 live || fail "dcp_23: discovery with tls.exclude and discovery.redact: no live call"
+excluded_before=$(front_excluded)
+[[ $(tcp front tls cache) == ok ]] || fail "dcp_23: tls.exclude: TLS to cache failed"
+excluded_ok() { [[ $(front_excluded) -gt $excluded_before ]]; }
+wait_for 30 excluded_ok || fail "dcp_23: tls.exclude: cache was not counted as excluded"
+[[ $(get front "http://users:8080/users/1?badge=secret-value&note=visible-value") == 200 ]] || fail "dcp_23: discovery.redact: call failed"
+front_discovery() {
+  rt exec "$(c front)" python3 -c '
+import urllib.request
+print(urllib.request.urlopen("http://127.0.0.1:15100/discovery", timeout=5).read().decode())'
+}
+redact_seen() { front_discovery | grep -qF "visible-value"; }
+wait_for 30 redact_seen || fail "dcp_23: discovery.redact: call was not recorded in /discovery"
+! front_discovery | grep -qF "secret-value" \
+  || fail "dcp_23: discovery.redact: redacted query value leaked into /discovery"
+set_front 'del(.tls) | del(.discovery)'
+echo "ok dcp_23: tls.exclude and discovery.redact"
+
 for mode in none discovery; do
   set_front ".mode = \"$mode\" | del(.mock)"
   wait_for 60 live || fail "dcp_21: $mode: no live call"
