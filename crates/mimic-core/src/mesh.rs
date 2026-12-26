@@ -4,8 +4,11 @@
 //! of one pod.
 
 pub mod admission;
+pub mod application;
+pub mod certificate;
 pub mod fault;
 pub mod head;
+pub mod identity;
 pub mod input;
 pub mod lb;
 pub mod mirror;
@@ -17,6 +20,7 @@ pub mod retry;
 pub mod route;
 pub mod strip;
 pub mod timeout;
+pub mod tls;
 pub mod utilization;
 pub mod view;
 
@@ -27,9 +31,13 @@ mod tests;
 #[cfg(test)]
 mod tests_admission;
 #[cfg(test)]
+mod tests_application;
+#[cfg(test)]
 mod tests_apply;
 #[cfg(test)]
 mod tests_budget;
+#[cfg(test)]
+mod tests_certificate;
 #[cfg(test)]
 mod tests_consent;
 #[cfg(test)]
@@ -42,6 +50,8 @@ mod tests_fault;
 mod tests_from_json;
 #[cfg(test)]
 mod tests_head;
+#[cfg(test)]
+mod tests_identity;
 #[cfg(test)]
 mod tests_lb;
 #[cfg(test)]
@@ -66,5 +76,7 @@ mod tests_routes_view;
 mod tests_strip;
 #[cfg(test)]
 mod tests_timeout;
+#[cfg(test)]
+mod tests_tls;
 #[cfg(test)]
 mod tests_utilization;

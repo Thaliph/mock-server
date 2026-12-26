@@ -107,6 +107,7 @@ fn url_rewrite() -> RouteFilter {
         request_header_modifier: None,
         response_header_modifier: None,
         request_mirror: None,
+        request_redirect: None,
     }
 }
 
@@ -206,10 +207,13 @@ fn gw_40_the_service_parent_entry_is_unchanged() {
         parents: vec![parent(None, "store", None)],
         ..both.clone()
     };
-    let a = with(vec![both]);
+    // The mesh writes the entry of the Service, the gateway its own only.
+    let mesh = compile(&both, &s.services, s.grants.as_deref());
     let alone = compile(&only_service, &s.services, s.grants.as_deref());
-    assert_eq!(a.compiled["shop/r"].parents, alone.parents);
-    assert_eq!(a.compiled["shop/r"].parents.len(), 1);
+    assert_eq!(mesh.parents, alone.parents);
+    assert_eq!(mesh.parents.len(), 1);
+    let a = with(vec![both]);
+    assert!(a.compiled["shop/r"].parents.is_empty());
     let got = entries(&a, "shop/r");
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].index, 1);
@@ -376,6 +380,32 @@ fn gw_41_an_unsupported_route_attaches_nowhere() {
         assert_eq!(listener.attached_routes(), 0);
     }
     assert!(!a.compiled.contains_key("shop/r"));
+}
+
+#[test]
+fn gw_142_a_redirect_attaches_to_the_gateway_and_not_to_the_service() {
+    let mut r = route(
+        "shop",
+        "r",
+        1,
+        vec![web(Some("http"), None), parent(None, "store", None)],
+    );
+    r.rules[0].backend_refs.clear();
+    r.rules[0].filters = vec![RouteFilter {
+        kind: "RequestRedirect".into(),
+        request_redirect: Some(Redirect::default()),
+        ..url_rewrite()
+    }];
+    let s = Snapshot {
+        routes: vec![r.clone()],
+        ..fixture()
+    };
+    let a = attach(&s);
+    assert_eq!(first(&a, "shop/r"), accepted_ok());
+    assert_eq!(on(&a, "http"), ["shop/r"]);
+    let mesh = compile(&r, &s.services, None);
+    assert_eq!(mesh.parents.len(), 1);
+    assert_eq!(mesh.parents[0].accepted.reason, "UnsupportedValue");
 }
 
 #[test]

@@ -6,7 +6,7 @@ use std::time::Duration;
 use kube::api::DynamicObject;
 use mimic_core::Mode;
 use mimic_core::mesh::input::{ParentRef, Route, RouteRule};
-use mimic_core::mesh::route::compile;
+use mimic_core::mesh::route::{compile, compile_for_gateway};
 use serde_json::json;
 
 use super::convert;
@@ -439,4 +439,52 @@ async fn rte_19_the_metrics_are_registered_with_their_names() {
         text.contains(r#"mesh_route_status_total{result="conflict"} 1"#),
         "route status conflict counter"
     );
+}
+
+#[test]
+fn gw_144_a_redirect_converts_with_each_field() {
+    let with = |redirect: serde_json::Value| {
+        let mut o = object();
+        o["spec"]["rules"] = json!([{"filters": [
+            {"type": "RequestRedirect", "requestRedirect": redirect}
+        ]}]);
+        convert::route(&dynamic(o)).unwrap().1
+    };
+    let r = with(json!({
+        "scheme": "https", "hostname": "www.example.com", "port": 8443, "statusCode": 301,
+        "path": {"type": "ReplacePrefixMatch", "replacePrefixMatch": "/new"},
+    }));
+    let redirect = r.rules[0].filters[0].request_redirect.as_ref().unwrap();
+    assert_eq!(redirect.scheme.as_deref(), Some("https"));
+    assert_eq!(redirect.hostname.as_deref(), Some("www.example.com"));
+    assert_eq!((redirect.port, redirect.status), (Some(8443), Some(301)));
+    let path = redirect.path.as_ref().unwrap();
+    assert_eq!(
+        (path.kind.as_str(), path.value.as_deref()),
+        ("ReplacePrefixMatch", Some("/new"))
+    );
+    assert!(r.unknown_fields.is_empty());
+
+    let r = with(json!({"path": {"type": "ReplaceFullPath", "replaceFullPath": "/all"}}));
+    let redirect = r.rules[0].filters[0].request_redirect.as_ref().unwrap();
+    assert_eq!(
+        redirect.path.as_ref().unwrap().value.as_deref(),
+        Some("/all")
+    );
+
+    let r = with(json!({"made": CANARY, "path": {"type": "ReplaceFullPath", "up": CANARY}}));
+    assert_eq!(
+        r.unknown_fields,
+        [
+            "rules[0].filters[0].requestRedirect.made",
+            "rules[0].filters[0].requestRedirect.path.up"
+        ]
+    );
+    assert!(!format!("{r:?}").contains(CANARY));
+
+    // 65 616 is 80 when it is cut to 16 bits.
+    for bad in [json!({"port": 65_616}), json!({"statusCode": 65_837})] {
+        assert!(!compile_for_gateway(&with(bad), &[], None).programmed);
+    }
+    assert!(compile_for_gateway(&with(json!({})), &[], None).programmed);
 }

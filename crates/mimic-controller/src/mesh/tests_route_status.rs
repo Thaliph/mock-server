@@ -510,6 +510,7 @@ async fn rte_16_two_replicas_converge_on_the_entries_with_at_most_one_success_ea
             request_header_modifier: None,
             response_header_modifier: None,
             request_mirror: None,
+            request_redirect: None,
         }],
         ..RouteRule::default()
     }];

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end checks on kind (FMM-02, FMM-03, MSH-28, CHT-08, NON-08, MON-02, MON-21, FND-08, FND-09, INJ-11..INJ-17, INJ-23, PRX-14, TLS-24..TLS-26, DSC-20, DSC-22, CTL-19..CTL-21, UI-11, UI-12, UI-14, EGR-19, SHR-19, SHR-20, PUL-19, GRP-28, GRP-35, GRP-46, GRP-63, MCK-19, LDT-16, LDT-19 E, ADM-61 via scripts/e2e-load.sh --suite).
+# End-to-end checks on kind (FMM-02, FMM-03, MSH-28, CHT-08, NON-08, MON-02, MON-21, FND-08, FND-09, INJ-11..INJ-17, INJ-23, PRX-14, TLS-24..TLS-26, DSC-20, DSC-22, CTL-19..CTL-21, UI-11, UI-12, UI-14, EGR-19, SHR-19, SHR-20, PUL-19, GRP-28, GRP-35, GRP-46, GRP-63, TRC-06, MCK-19, MTL-36, MTL-49, MTL-59, LDT-16, LDT-19 E, ADM-61 via scripts/e2e-load.sh --suite).
 # Idempotent:
 # reuses the cluster if it exists; the scenario namespaces are recreated on each run.
 #
@@ -18,6 +18,8 @@ trap 'e2e_status=$?; echo "FAIL line $LINENO: \"$BASH_COMMAND\" exited with stat
 cd "$(dirname "$0")/.."
 # shellcheck source=scripts/e2e/lib.sh
 source scripts/e2e/lib.sh
+# shellcheck source=scripts/e2e/mesh_marks.sh
+source scripts/e2e/mesh_marks.sh
 
 E2E_SUITE=${E2E_SUITE:-all}
 LIST_SUITES=0
@@ -48,7 +50,7 @@ while (( $# > 0 )); do
 done
 
 SUITES=(core discovery mesh-ha)
-SUITE_CORE=(sec_chart_crd sec_inj_proxy sec_ha_failopen sec_tls sec_monitoring_reinstall sec_mwc_03 sec_mtc_09 sec_vm_18)
+SUITE_CORE=(sec_chart_crd sec_inj_proxy sec_ha_failopen sec_mesh_marks sec_tls sec_monitoring_reinstall sec_mwc_03 sec_mtc_09 sec_vm_18 sec_trc_06)
 SUITE_DISCOVERY=(sec_discovery_ctl sec_ui_egress sec_grpc sec_mock_load)
 SUITE_MESH_HA=(sec_mesh_lb sec_retries sec_gateway_routes sec_resilience sec_failure_modes sec_prod_valkey_ha)
 
@@ -198,6 +200,9 @@ cleanup() {
       echo "FAIL the current context is not kind-$CLUSTER: the restore of ha_06 is skipped" >&2
     fi
   fi
+  if [[ -n ${MTL_36_CLEANUP:-} ]]; then
+    kubectl delete namespace mtl-36 mtl-36-on mtl-59 --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  fi
   if [[ -n ${HA_08_CLEANUP:-} ]]; then
     kubectl delete namespace ha-08 --ignore-not-found --wait=false >/dev/null 2>&1 || true
   fi
@@ -213,6 +218,9 @@ cleanup() {
   fi
   if [[ -n ${MTC_09_CLEANUP:-} ]]; then
     kubectl delete namespace mtc-09 --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  fi
+  if [[ -n ${TRC_06_CLEANUP:-} ]]; then
+    kubectl delete namespace trc-06 --ignore-not-found --wait=false >/dev/null 2>&1 || true
   fi
   if [[ -n ${HA_07_CLEANUP:-} ]]; then
     if e2e_on_cluster; then
@@ -258,11 +266,11 @@ trap cleanup EXIT
 
 install() {
   # The injector must use the images under test too: otherwise injected pods pull the chart's default
-  # mimic-init tag from the registry. Extra arguments are further helm flags.
-  helm upgrade --install "$RELEASE" deploy/helm/mimic -n "$NS" \
+  # mimic-init tag from the registry. Extra arguments are further helm flags. INSTALL_CHART: another chart directory.
+  helm upgrade --install "$RELEASE" "${INSTALL_CHART:-deploy/helm/mimic}" -n "$NS" \
     --set image.repository="$repo" --set image.tag="$tag" --set image.pullPolicy=Never \
     --set inject.initImage.repository="$init_repo" --set inject.initImage.tag="$init_tag" \
-    "$@" --wait --timeout 4m
+    "$@" --wait --timeout 4m && wait_for 60 controller_settled "$NS"
 }
 
 # admin_forward: (re)starts the port-forward to the controller's admin port on localhost:18081.
@@ -703,13 +711,72 @@ check_kept() {
   [[ $(kubectl get mutatingwebhookconfiguration $RELEASE-injector -o jsonpath='{.webhooks[0].clientConfig.caBundle}') == "$ca_b64" ]] \
     || fail "inj_11: $1 changed the caBundle"
 }
+# HA-15: pod creations in a loop during the restarts and the upgrade (server-side dry run: no pod is made). A bare pod
+# that the webhook saw has the annotation mimic.platform.io/skipped; one that was admitted fail-open has none.
+ns_fresh inj-11 mimic.platform.io/inject=enabled
+wait_webhook_ready inj-11 || fail "ha_15: the injection webhook is not ready for inj-11"
+kubectl proxy --port=18447 >/dev/null 2>&1 &
+ha_15_proxy=$!
+PIDS+=("$ha_15_proxy")
+wait_for 30 curl -fs -o /dev/null localhost:18447/version || fail "ha_15: no kubectl proxy"
+python3 - >"$WORK/ha15.counts" <<'PY' &
+import http.client, json, signal, threading, time
+
+body = json.dumps({"apiVersion": "v1", "kind": "Pod", "metadata": {"generateName": "p-"},
+                   "spec": {"containers": [{"name": "c", "image": "example.invalid/x:1"}]}})
+stopping = []
+signal.signal(signal.SIGTERM, lambda *_: stopping.append(True))
+kinds = []
+
+def create():
+    conn = http.client.HTTPConnection("127.0.0.1", 18447, timeout=10)
+    while not stopping:
+        try:
+            conn.request("POST", "/api/v1/namespaces/inj-11/pods?dryRun=All", body, {"content-type": "application/json"})
+            response = conn.getresponse()
+            pod = json.loads(response.read())
+            if response.status != 201:
+                kinds.append("error")
+            else:
+                seen = "mimic.platform.io/skipped" in pod["metadata"].get("annotations", {})
+                kinds.append("seen" if seen else "missed")
+        except (OSError, http.client.HTTPException, ValueError):
+            kinds.append("error")
+            conn.close()
+        time.sleep(0.02)
+
+threads = [threading.Thread(target=create) for _ in range(4)]
+for thread in threads:
+    thread.start()
+while not stopping:
+    time.sleep(0.2)
+for thread in threads:
+    thread.join()
+print(kinds.count("seen"), kinds.count("missed"), kinds.count("error"))
+PY
+ha_15_loop=$!
+PIDS+=("$ha_15_loop")
+sleep 2
 kubectl -n "$NS" rollout restart deploy/$RELEASE-controller >/dev/null
 kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m
+wait_for 60 controller_settled "$NS" || fail "inj_11: a stopping controller pod did not go away"
 check_kept "a restart"
 install || fail "inj_11: helm upgrade"
 kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m
 check_kept "a helm upgrade"
+# The upgrade changes no pod: a second restart gives the loop two rolling updates.
+kubectl -n "$NS" rollout restart deploy/$RELEASE-controller >/dev/null
+kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m
+wait_for 60 controller_settled "$NS" || fail "ha_15: a stopping controller pod did not go away"
 wait_controller_pods 2
+kill "$ha_15_loop"
+wait "$ha_15_loop" || fail "ha_15: the loop of pod creations failed"
+kill "$ha_15_proxy"
+read -r ha_15_seen ha_15_missed ha_15_errors <"$WORK/ha15.counts" || fail "ha_15: no counts from the loop"
+(( ha_15_missed == 0 && ha_15_seen >= 100 )) \
+  || fail "ha_15: of the pod creations during the restarts and the upgrade, $ha_15_missed had no webhook answer ($ha_15_seen had one, $ha_15_errors failed)"
+kubectl delete namespace inj-11 --wait=false >/dev/null
+echo "ha_15: the webhook answered each of $ha_15_seen pod creations during two restarts and an upgrade ($ha_15_errors failed)"
 for pod in $(kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o name); do
   [[ $(serving_fp "$pod") == "$tls_fp" ]] || fail "inj_11: $pod serves another certificate after the upgrade"
 done
@@ -736,7 +803,13 @@ can no "create secrets" create secrets -n "$NS"
 can no "list secrets" list secrets -n "$NS"
 can no "get the valkey secret" get secret/$RELEASE-valkey -n "$NS"
 can no "get pods" get pods -n "$NS"
-can no "list pods" list pods -A
+# MTL-49 (spec §7.13 "Pod cache"): the metadata of the pods, with no other verb, and nothing on their owners.
+CAN_ID=mtl_49 can yes "list pods" list pods -A
+CAN_ID=mtl_49 can yes "watch pods" watch pods -A
+for verb in get create update patch delete; do CAN_ID=mtl_49 can no "$verb pods" "$verb" pods -A; done
+for resource in serviceaccounts replicasets.apps statefulsets.apps rollouts.argoproj.io; do
+  for verb in get list watch; do CAN_ID=mtl_49 can no "$verb $resource" "$verb" "$resource" -A; done
+done
 can no "patch another webhook configuration" patch mutatingwebhookconfigurations.admissionregistration.k8s.io/some-other
 can no "get another webhook configuration" get mutatingwebhookconfigurations.admissionregistration.k8s.io/some-other
 can no "create deployments" create deployments.apps -n "$NS"
@@ -1460,6 +1533,8 @@ ha_05_events=$(kubectl -n ha-05 get events --field-selector reason=FailedCreate 
 [[ $ha_05_events != *inject.mimic.platform.io* ]] || fail "ha_05: a FailedCreate event names the webhook: $ha_05_events"
 ha_bare ha-05-p bare 5 || fail "ha_05: kubectl create of a bare pod with the label enabled did not exit 0 within 5 s with the controller down"
 ha_plain ha-05-p bare || fail "ha_05: the bare pod has a sidecar or an annotation of mimic with the controller down"
+# MTL-36: in a namespace `enabled` while the webhook does not answer, the policy alone decides.
+mtl_36_new_pods ha-05
 kubectl -n "$NS" scale deploy/$RELEASE-controller --replicas="$ha_replicas" >/dev/null
 ha_wait 180 ha_controller_ready || fail "ha_05: the controller is not Ready again within 3 min"
 # The Ready controller may not be in the Endpoints of the webhook Service yet: a pod created now would be admitted without a
@@ -1722,6 +1797,176 @@ echo "ha_08: meshed and plain pods called each other in both directions; $((SECO
 
 }
 
+# mtl_59_identities: each application has its own identity, also when all the pods use the service account `default`.
+mtl_59_identities() {
+  local d p want mode
+  ns_fresh mtl-59 mimic.platform.io/inject=enabled
+  for d in cart pay pay-canary; do
+    kubectl -n mtl-59 apply -f - >/dev/null <<YAML
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: $d}
+spec:
+  selector: {matchLabels: {app: $d}}
+  template:
+    metadata: {labels: {app: $d$([[ $d != pay-canary ]] || printf ', %s' "$MTL_36_KEY/application: pay")}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers: [{name: app, image: "$PY", command: [sleep, "3600"]}]
+YAML
+  done
+  for d in cart pay pay-canary; do
+    kubectl -n mtl-59 rollout status "deployment/$d" --timeout=3m >/dev/null || fail "mtl_59: $d is not ready"
+    p=$(live_pods mtl-59 app=$d)
+    want="spiffe://cluster.local/ns/mtl-59/app/${d%-canary}"
+    tls_line mtl-59 "$p" ".message == \"mesh certificate loaded\" and .identity == \"$want\"" || fail "mtl_59: the pod of $d has no certificate of $want"
+    # The mode is off: no pod waits for its certificate.
+    mode=$(sidecar_get mtl-59 "$p" /readyz/mesh) && [[ $mode == ready ]] || fail "mtl_59: /readyz/mesh of $d answers: $mode"
+  done
+  [[ $(kubectl -n mtl-59 get serviceaccounts -o jsonpath='{.items[*].metadata.name}') == default ]] || fail "mtl_59: mimic changed the service accounts"
+  kubectl delete namespace mtl-59 --wait=false >/dev/null
+  echo "mtl_59: three Deployments with one service account have the identities of two applications"
+}
+
+sec_mesh_marks() {
+# --- Marks of the mesh (spec §7.13 "Marks", §12.55 MTL-36, MTL-59) -------------------------------------------------------
+# No encryption is delivered: the policy refuses the receiver mark on each pod. The functions of scripts/e2e/mesh_marks.sh send
+# server dry-runs; this section adds the operations of the scheduler, the kubelet and the controllers of Kubernetes.
+log "mtl_36: the policy $RELEASE-mesh-marks keeps the application of each pod, and stops no usual operation on a pod"
+local mtl_36_start=$SECONDS p answer mark="$MTL_36_KEY/mesh-application"
+MTL_36_CLEANUP=1
+wait_for 30 mtl_36_typed || fail "mtl_36: the API server gives type warnings for the policy: $(kubectl get validatingadmissionpolicy $RELEASE-mesh-marks -o jsonpath='{.status}')"
+ns_fresh mtl-36 pod-security.kubernetes.io/enforce=privileged
+ns_fresh mtl-36-on mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
+mtl_36_new_pods mtl-36
+wait_for 60 controller_settled "$NS" || fail "mtl_36: a controller pod is stopping"
+mtl_36_webhook mtl-36-on
+kubectl -n kube-public create --dry-run=server -f - >/dev/null <<YAML || fail "mtl_36: the policy applies in a namespace that the webhook excludes"
+apiVersion: v1
+kind: Pod
+metadata: {name: excluded, labels: {$MTL_36_KEY/mesh-tls: "1"}}
+spec: {containers: [{name: app, image: "$PY"}]}
+YAML
+
+# A marked pod, a pod with no label and no annotation, and a pod with the label of a gateway: the default scheduler binds them and
+# the kubelet writes their status. The pod `unbound` stays without a node, for the bindings.
+kubectl -n mtl-36 apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  name: marked
+  labels: {$MTL_36_KEY/application: cart}
+  annotations: {$mark: cart}
+spec:
+  terminationGracePeriodSeconds: 1
+  initContainers: [{name: mimic-sidecar, image: "$PY", command: [sleep, "3600"], restartPolicy: Always}]
+  containers: [{name: app, image: "$PY", command: [sleep, "3600"], resources: {requests: {cpu: 1m}}}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: gateway, labels: {$MTL_36_KEY/gateway: web, mimic.platform.io/inject: disabled}}
+spec:
+  terminationGracePeriodSeconds: 1
+  containers: [{name: app, image: "$PY", command: [sleep, "3600"]}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: unbound}
+spec:
+  schedulerName: none
+  containers: [{name: app, image: "$PY", command: [sleep, "3600"]}]
+YAML
+# `create`: `apply` would write an annotation.
+kubectl -n mtl-36 create -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata: {name: plain}
+spec:
+  terminationGracePeriodSeconds: 1
+  containers: [{name: app, image: "$PY", command: [sleep, "3600"], resources: {requests: {cpu: 1m}}}]
+YAML
+kubectl -n mtl-36 wait --for=condition=Ready pod/marked pod/plain pod/gateway --timeout=3m >/dev/null \
+  || fail "mtl_36: a marked pod, a pod with no metadata or a gateway pod does not become Ready"
+[[ $(kubectl -n mtl-36 get pod plain -o json | jq -c '[.metadata.labels, .metadata.annotations]') == '[null,null]' ]] \
+  || fail "mtl_36: the pod plain has a label or an annotation, so it does not test the match conditions"
+mtl_36_changes mtl-36 marked plain gateway
+mtl_36_bindings mtl-36 unbound refused
+mtl_36_trusted mtl-36 unbound marked
+for p in marked plain; do
+  kubectl -n mtl-36 debug "$p" --image="$PY" --container=debug -- true >/dev/null 2>&1 || fail "mtl_36: kubectl debug of $p failed"
+  mtl_36_call admitted "a resize of $p" -n mtl-36 patch pod "$p" --subresource=resize \
+    -p '{"spec":{"containers":[{"name":"app","resources":{"requests":{"cpu":"2m"}}}]}}'
+  mtl_36_call admitted "an addition of a finalizer of $p" -n mtl-36 patch pod "$p" --type=merge -p '{"metadata":{"finalizers":["mimic.test/keep"]}}'
+  mtl_36_call admitted "a removal of the finalizer of $p" -n mtl-36 patch pod "$p" --type=merge -p '{"metadata":{"finalizers":null}}'
+  mtl_36_call admitted "an eviction of $p" create --raw "/api/v1/namespaces/mtl-36/pods/$p/eviction" \
+    -f <(printf '{"apiVersion":"policy/v1","kind":"Eviction","metadata":{"name":"%s","namespace":"mtl-36"}}' "$p")
+  kubectl -n mtl-36 wait --for=delete "pod/$p" --timeout=60s >/dev/null || fail "mtl_36: the evicted pod $p does not go away"
+done
+
+# The ReplicaSet of a Deployment `cart`, and one of a Deployment `wrong` with a label that is not valid and the mode mock (MTL-59:
+# a wrong label never makes a call real).
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: mimic.platform.io/v1alpha1
+kind: MimicWorkload
+metadata: {name: wrong, namespace: mtl-36-on}
+spec: {deployment: wrong, mode: mock}
+YAML
+# The MimicWorkload cache of the controller follows the API server within seconds.
+sleep 5
+for p in cart wrong; do
+  kubectl -n mtl-36-on apply -f - >/dev/null <<YAML
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata: {name: $p-5d9c}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: $p, pod-template-hash: 5d9c}}
+  template:
+    metadata: {labels: {app: $p, pod-template-hash: 5d9c$([[ $p == cart ]] || printf ', %s' "$MTL_36_KEY/application: Pay")}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers: [{name: app, image: "$PY", command: [sleep, "3600"]}]
+YAML
+done
+mtl_36_ready() { [[ $(kubectl -n mtl-36-on get rs "$1-5d9c" -o jsonpath='{.status.readyReplicas}') == 1 ]]; }
+for p in cart wrong; do
+  wait_for 180 mtl_36_ready "$p" || fail "mtl_36: the pod of $p is not Ready"
+done
+mtl_36_of() { # mtl_36_of <pod>: its marks and its owner, as one line of JSON
+  kubectl -n mtl-36-on get pod "$1" -o json | jq -c --arg key "$MTL_36_KEY" '[.metadata.annotations[$key + "/mesh-application", $key + "/mesh-skipped"],
+    .metadata.labels[$key + "/mesh-tls"], .metadata.ownerReferences[0].name]'
+}
+p=$(live_pods mtl-36-on app=wrong)
+[[ $(mtl_36_of "$p") == '[null,"invalid-application",null,"wrong-5d9c"]' ]] || fail "mtl_59: the pod with a wrong label has other marks: $(mtl_36_of "$p")"
+ha_injected mtl-36-on "$p" || fail "mtl_59: the pod with a wrong label has no sidecar"
+answer=$(kubectl -n mtl-36-on exec "$p" -c app -- python3 -c '
+import urllib.error, urllib.request
+try:
+    print(urllib.request.urlopen("http://192.0.2.1/", timeout=20).status)
+except urllib.error.HTTPError as error:
+    print(error.code)') || fail "mtl_59: the call of the pod with a wrong label got no answer"
+[[ $answer == 599 ]] || fail "mtl_59: a call of the pod with a wrong label is not mocked: $answer"
+tls_line mtl-36-on "$p" '.message == "mesh certificate request failed" and .error == "status 403 Forbidden"' \
+  || fail "mtl_59: the pod with a wrong label was not refused a certificate"
+[[ $(tls_count mtl-36-on "$p" '.message == "mesh certificate loaded"') == 0 ]] || fail "mtl_59: the pod with a wrong label has a certificate"
+mtl_59_identities
+
+# The ReplicaSet controller releases a pod whose labels do not match, and the garbage collector removes the owner of an orphan.
+p=$(live_pods mtl-36-on app=cart)
+[[ $(mtl_36_of "$p") == '["cart",null,null,"cart-5d9c"]' ]] || fail "mtl_36: the pod of cart has other marks: $(mtl_36_of "$p")"
+mtl_36_orphan() { [[ $(mtl_36_of "$1") == '["cart",null,null,null]' ]]; }
+mtl_36_call admitted "a change of a label that the ReplicaSet selects" -n mtl-36-on label pod "$p" app=released --overwrite
+wait_for 60 mtl_36_orphan "$p" || fail "mtl_36: the released pod keeps its owner or lost its mark: $(mtl_36_of "$p")"
+mtl_36_second() { [[ -n $(live_pods mtl-36-on app=cart) ]]; }
+wait_for 60 mtl_36_second || fail "mtl_36: the ReplicaSet made no second pod"
+p=$(live_pods mtl-36-on app=cart)
+mtl_36_call admitted "kubectl delete replicaset --cascade=orphan" -n mtl-36-on delete replicaset cart-5d9c --cascade=orphan
+wait_for 60 mtl_36_orphan "$p" || fail "mtl_36: the orphan pod keeps its owner or lost its mark: $(mtl_36_of "$p")"
+kubectl delete namespace mtl-36 mtl-36-on --wait=false >/dev/null
+MTL_36_CLEANUP=
+echo "mtl_36: $MTL_36_CALLS single requests answered as they must; $((SECONDS - mtl_36_start)) s"
+}
+
 sec_tls() {
 # tls_pod <client>: the pod of a client Deployment (label app=<client>).
 tls_pod() { kubectl -n tls-clients get pods -l "app=$1" -o jsonpath='{.items[0].metadata.name}'; }
@@ -1810,6 +2055,15 @@ seed0=$(seed_of)
 CAN_ID=tls_24 can yes "get the TLS seed Secret" get secret/$RELEASE-tls-ca -n "$NS"
 CAN_ID=tls_24 can yes "update the TLS seed Secret" update secret/$RELEASE-tls-ca -n "$NS"
 CAN_ID=tls_24 can no "get another Secret" get secret/some-other -n "$NS"
+CAN_ID=mtl_49 can yes "get the Secret of the mesh authority" get secret/$RELEASE-mesh-ca -n "$NS"
+CAN_ID=mtl_49 can yes "update the Secret of the mesh authority" update secret/$RELEASE-mesh-ca -n "$NS"
+CAN_ID=mtl_49 can no "patch the Secret of the mesh authority" patch secret/$RELEASE-mesh-ca -n "$NS"
+CAN_ID=mtl_49 can no "delete the Secret of the mesh authority" delete secret/$RELEASE-mesh-ca -n "$NS"
+for mtl_49_resource in serviceaccounts replicasets.apps statefulsets.apps rollouts.argoproj.io; do
+  for mtl_49_verb in get list watch create update patch delete; do
+    CAN_ID=mtl_49 can no "$mtl_49_verb $mtl_49_resource" "$mtl_49_verb" "$mtl_49_resource" -A
+  done
+done
 admin_forward
 curl -fs localhost:18081/metrics | grep '^mimic_tls_seed_loaded 1' >/dev/null || fail "tls_24: mimic_tls_seed_loaded is not 1"
 exclude_max=$(seq -s, -f 'h%g.example.test' 0 256)
@@ -2075,6 +2329,7 @@ grep -q '"target":"sidecar_api"' "$logs" || fail "tls_26: no sidecar_api log lin
 log "tls_24: the seed survives a controller restart; the test namespaces are removed"
 kubectl -n "$NS" rollout restart deploy/$RELEASE-controller >/dev/null
 kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m
+wait_for 60 controller_settled "$NS" || fail "tls_24: a stopping controller pod did not go away"
 [[ $(seed_of) == "$seed0" ]] || fail "tls_24: the seed changed across a controller restart"
 kubectl -n tls-clients delete pods --all --wait=false >/dev/null
 kubectl delete namespace tls-clients tls-dest --wait=false >/dev/null
@@ -2882,6 +3137,9 @@ users_after=$(users_log_count) || fail "ui_12: cannot count the access lines of 
 # (users, disc-22) and the controller aggregates both pods' outbound data. It runs after CTL-20 and CTL-21, whose
 # counts of users it would change.
 log "egr_19: the sidecars of an injected front with 2 replicas record its calls to users as outbound discovery, redacted; the controller holds the union"
+# ctl_21 left podWindow=30s: front's pods push once, up to 30 s apart, and pull every 60 s.
+install --set controller.status.podWindow=90s --set controller.status.interval=5s >/dev/null || fail "egr_19: helm upgrade with podWindow=90s"
+kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=3m >/dev/null || fail "egr_19: the controller did not roll out"
 ns_fresh egr-19 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
 kubectl -n egr-19 create configmap apps-code --from-file=service.py=scripts/e2e/apps/service.py >/dev/null
 kubectl apply -f - >/dev/null <<YAML
@@ -4728,6 +4986,47 @@ for p in $non08_pods; do
 done
 kubectl delete namespace non-08 non-08-client --wait=false >/dev/null
 
+log "mtl_49: the mesh authority stays the same after upgrades with mesh.enabled=false, then true, and with a chart without its Secret"
+# mtl_49_roots: the root in the lines `mesh authority loaded` of the controller pods, one line for each different root.
+mtl_49_roots() {
+  local p
+  for p in $(kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o name); do
+    kubectl -n "$NS" logs "$p" | jq -Rr 'fromjson? | select(.message == "mesh authority loaded") | .root'
+  done | sort -u
+}
+# mtl_49_data: a digest of the Secret. The key is never printed.
+mtl_49_data() { kubectl -n "$NS" get secret $RELEASE-mesh-ca -o json | jq -cS .data | sha256sum; }
+mtl_49_loaded() { [[ $(mtl_49_roots) =~ ^[0-9a-f]{16}$ ]]; }
+mtl_49_kept() { # mtl_49_kept <change>: the controller pods, which are new, load the first authority
+  wait_for 60 controller_settled "$NS" || fail "mtl_49: a stopping controller pod did not go away after $1"
+  wait_for 60 mtl_49_loaded || fail "mtl_49: no single root in the logs of the controller after $1: $(mtl_49_roots | tr '\n' ' ')"
+  [[ $(mtl_49_roots) == "$mtl_49_root" ]] || fail "mtl_49: $1 changed the root of the mesh"
+  [[ $(mtl_49_data) == "$mtl_49_secret" ]] || fail "mtl_49: $1 changed the Secret of the mesh authority"
+}
+wait_for 60 mtl_49_loaded || fail "mtl_49: the controller loaded no mesh authority: $(mtl_49_roots | tr '\n' ' ')"
+mtl_49_root=$(mtl_49_roots)
+mtl_49_secret=$(mtl_49_data)
+[[ $(kubectl -n "$NS" get secret $RELEASE-mesh-ca -o json | jq -c '.data | keys') == '["ca.crt","ca.key","roots.pem"]' ]] \
+  || fail "mtl_49: the Secret of the mesh authority does not have its three keys"
+[[ $(kubectl -n "$NS" get secret $RELEASE-tls-ca -o json | jq -r '.metadata.annotations["mimic.platform.io/mesh-roots"]') == "$mtl_49_root"* ]] \
+  || fail "mtl_49: the record does not hold the root of the mesh"
+install --set mesh.enabled=false || fail "mtl_49: helm upgrade with mesh.enabled=false"
+[[ $(mtl_49_data) == "$mtl_49_secret" ]] || fail "mtl_49: mesh.enabled=false changed the Secret of the mesh authority"
+[[ -z $(mtl_49_roots) ]] || fail "mtl_49: the controller loads the mesh authority with mesh.enabled=false"
+CAN_ID=mtl_49 can no "get the Secret of the mesh authority with mesh.enabled=false" get secret/$RELEASE-mesh-ca -n "$NS"
+install || fail "mtl_49: helm upgrade with the mesh on again"
+mtl_49_kept "mesh.enabled=false, then true"
+# A rollback to a release before this Secret: a copy of the chart without it. The Deployment is the same, so only a
+# restart gives new pods.
+cp -r deploy/helm/mimic "$WORK/mtl-49-chart"
+rm "$WORK/mtl-49-chart/templates/mesh-ca.yaml"
+INSTALL_CHART=$WORK/mtl-49-chart install || fail "mtl_49: helm upgrade to a chart without the Secret"
+[[ $(mtl_49_data) == "$mtl_49_secret" ]] || fail "mtl_49: a chart without the Secret changed it"
+install || fail "mtl_49: helm upgrade after a chart without the Secret"
+kubectl -n "$NS" rollout restart deploy/$RELEASE-controller >/dev/null
+kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m >/dev/null
+mtl_49_kept "a chart without the Secret, then an upgrade"
+
 log "inj_23: helm uninstall leaves the CRD and a MimicWorkload; a reinstall with the same release name keeps it"
 kubectl apply -f - >/dev/null <<YAML
 apiVersion: mimic.platform.io/v1alpha1
@@ -4737,6 +5036,7 @@ spec: {deployment: api}
 YAML
 helm uninstall "$RELEASE" -n "$NS" --wait --timeout 4m >/dev/null || fail "inj_23: helm uninstall failed"
 kubectl -n "$NS" get secret $RELEASE-tls-ca >/dev/null 2>&1 && fail "tls_24: helm uninstall left the TLS seed Secret"
+[[ $(mtl_49_data) == "$mtl_49_secret" ]] || fail "mtl_49: helm uninstall did not keep the Secret of the mesh authority"
 kubectl get crd mimicworkloads.mimic.platform.io >/dev/null 2>&1 || fail "inj_23: the CRD was removed by helm uninstall"
 [[ $(kubectl -n default get mimicworkload kept -o jsonpath='{.spec.deployment}' 2>/dev/null) == api ]] \
   || fail "inj_23: the MimicWorkload was removed by helm uninstall"
@@ -4744,6 +5044,7 @@ install || fail "inj_23: reinstall with the same release name failed"
 kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m
 [[ $(kubectl -n default get mimicworkload kept -o jsonpath='{.spec.deployment}' 2>/dev/null) == api ]] \
   || fail "inj_23: the MimicWorkload was not kept by the reinstall"
+mtl_49_kept "helm uninstall, then an install"
 kubectl -n default delete mimicworkload kept --ignore-not-found >/dev/null
 }
 
@@ -5022,6 +5323,121 @@ MTC_09_CLEANUP=
 install >/dev/null || fail "mtc_09: restore default install failed"
 kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m >/dev/null
 echo "mtc_09: relay, refuse (0 server connections), passthrough, and CRD drop refusal"
+}
+
+# --- Traces of an application (#876, spec §4.2, §12.62 TRC-06) ------------------------------------------------------------
+# Three Python apps with the OpenTelemetry SDK (scripts/e2e/apps/otel_app.py): client calls shop over HTTP, and shop calls
+# stock over gRPC. Each app writes its spans to its log. All three have a sidecar.
+sec_trc_06() {
+log "trc_06: an OpenTelemetry application shows one complete trace through mimic, and a trace that ends in a correct client span in mock"
+TRC_06_CLEANUP=1
+ensure_e2e_cas
+derive otel "$PY_SLIM" 'pip install --no-cache-dir --require-hashes -r /tmp/requirements.txt' "" scripts/e2e/apps/otel-requirements.txt
+ns_fresh trc-06 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enforce=privileged
+kubectl -n trc-06 create configmap otel-code --from-file=otel_app.py=scripts/e2e/apps/otel_app.py >/dev/null
+trc_deploy() { # trc_deploy <role> <port, 0 for none> [target]
+  local listen=""
+  if (( $2 > 0 )); then
+    listen="          ports: [{name: api, containerPort: $2}]
+          readinessProbe: {tcpSocket: {port: api}, periodSeconds: 1}"
+    kubectl -n trc-06 create service clusterip "$1" --tcp="$2:$2" >/dev/null
+  fi
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: mimic.platform.io/v1alpha1
+kind: MimicWorkload
+metadata: {name: $1, namespace: trc-06}
+spec: {deployment: $1, mode: discovery}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: $1, namespace: trc-06}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: $1}}
+  template:
+    metadata: {labels: {app: $1}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: app
+          image: mimic-e2e-otel:$TAG
+          command: [python3, -u, /code/otel_app.py]
+          env: [{name: ROLE, value: $1}, {name: TARGET, value: "${3:-}"}]
+          volumeMounts: [{name: code, mountPath: /code, readOnly: true}]
+$listen
+      volumes: [{name: code, configMap: {name: otel-code}}]
+YAML
+}
+trc_deploy stock 50051
+trc_deploy shop 8080 stock.trc-06.svc:50051
+kubectl -n trc-06 rollout status deploy/stock --timeout=3m >/dev/null || fail "trc_06: stock did not roll out"
+kubectl -n trc-06 rollout status deploy/shop --timeout=3m >/dev/null || fail "trc_06: shop did not roll out"
+trc_deploy client 0 shop.trc-06.svc:8080
+kubectl -n trc-06 rollout status deploy/client --timeout=3m >/dev/null || fail "trc_06: client did not roll out"
+local trc_app
+for trc_app in client shop stock; do has_mimic trc-06 "app=$trc_app" || fail "trc_06: $trc_app was not injected"; done
+
+# trc_chain <jq condition>: two traces of the last 5 seconds meet the condition. Its input is the list of the spans of one
+# trace from the root on, each one the only child of the one before. A trace with another shape is null.
+# client, which writes the root span last, is read first, and the two others over a longer time. Else a complete trace could
+# lose the spans of shop and stock at the edge of the time, and look like a trace that ends in a client span.
+trc_chain() {
+  {
+    kubectl -n trc-06 logs deploy/client -c app --since=5s 2>/dev/null || true
+    kubectl -n trc-06 logs deploy/shop -c app --since=60s --pod-running-timeout=1s 2>/dev/null || true
+    kubectl -n trc-06 logs deploy/stock -c app --since=60s --pod-running-timeout=1s 2>/dev/null || true
+  } > "$WORK/trc06-spans"
+  jq -R -s -e '
+    def chain($all): . as $s | [$all[] | select(.parent == $s.span)]
+      | if length == 0 then [$s] elif length == 1 then (.[0] | chain($all)) | if . then [$s] + . else null end else null end;
+    def names: map("\(.app) \(.kind)");
+    [split("\n")[] | fromjson? | select(type == "object" and has("trace"))] | group_by(.trace)
+    | map(. as $all | (map(select(.parent == null)) | if length == 1 then .[0] | chain($all) else null end)
+        | if . and length == ($all | length) then . else null end)
+    | map(select(. != null and ('"$1"'))) | length >= 2' "$WORK/trc06-spans" >/dev/null
+}
+trc_wait() { # trc_wait <seconds> <description> <jq condition>
+  e2e_until trc_06 "$1" "$2: $(tail -n 3 "$WORK/trc06-spans" 2>/dev/null || true)" trc_chain "$3"
+}
+: > "$WORK/trc06-spans"
+trc_wait 60 "no complete trace of 5 spans through the three sidecars" \
+  'names == ["client INTERNAL", "client CLIENT", "shop SERVER", "shop CLIENT", "stock SERVER"] and all(.status != "ERROR")'
+
+# Both callers hold their recorded calls before a switch: else a miss of shop gives a 502, which the sidecar of client records.
+trc_recorded() {
+  local app
+  for app in client shop; do
+    sidecar_scrape trc-06 "deploy/$app" > "$WORK/trc06-metrics" 2>/dev/null || return 1
+    [[ $(series "$WORK/trc06-metrics" mimic_egress_endpoints) == 1 ]] || return 1
+  done
+}
+e2e_until trc_06 150 "the sidecars of client and shop do not hold their recorded call" trc_recorded
+
+# trc_stop <deployment>: no pod of it is left, and each trace that trc_chain reads started after that.
+trc_stop() {
+  kubectl -n trc-06 scale "deploy/$1" --replicas=0 >/dev/null
+  kubectl -n trc-06 wait --for=delete pod -l "app=$1" --timeout=1m >/dev/null || fail "trc_06: the pod of $1 did not go away"
+  sleep 7
+}
+
+# shop in mock: its gRPC client span is the last one of the trace, and has no error. This is also true without stock.
+local trc_shop='names == ["client INTERNAL", "client CLIENT", "shop SERVER", "shop CLIENT"] and all(.status != "ERROR")'
+kubectl -n trc-06 patch mimicworkload shop --type merge -p '{"spec":{"mode":"mock"}}' >/dev/null
+trc_wait 180 "with shop in mock, no trace ends in a correct gRPC client span of shop" "$trc_shop"
+trc_stop stock
+trc_wait 30 "with stock at 0, no trace ends in a correct gRPC client span of shop" "$trc_shop"
+
+# client in mock too: its HTTP client span is the last one, with the status 200. This is also true without shop.
+local trc_client='names == ["client INTERNAL", "client CLIENT"] and all(.status != "ERROR")
+    and (.[1].attributes | (.["http.status_code"] // .["http.response.status_code"]) == 200)'
+kubectl -n trc-06 patch mimicworkload client --type merge -p '{"spec":{"mode":"mock"}}' >/dev/null
+trc_wait 180 "with client in mock, no trace ends in a correct HTTP client span of client" "$trc_client"
+trc_stop shop
+trc_wait 30 "with shop at 0, no trace ends in a correct HTTP client span of client" "$trc_client"
+
+kubectl delete namespace trc-06 --wait=false >/dev/null
+TRC_06_CLEANUP=
+echo "trc_06: one trace of 5 spans over HTTP and gRPC; in mock the trace ends in a client span with no error"
 }
 
 # --- Mesh view (#441, spec §12.21 MSH-28) ---------------------------------------------------------------------------------
@@ -8176,8 +8592,8 @@ ns_fresh fmm-03 mimic.platform.io/inject=enabled pod-security.kubernetes.io/enfo
 for fmm_ns in fmm-03-users fmm-03; do
   kubectl -n "$fmm_ns" create configmap apps-code --from-file=service.py=scripts/e2e/apps/service.py >/dev/null
 done
-kubectl -n fmm-03-users apply -f scripts/e2e/apps/users.yaml >/dev/null
-kubectl -n fmm-03-users scale deploy/users --replicas=1 >/dev/null
+# One replica from the start: after a scale down, `logs deploy/users` can read the pod that is terminating.
+sed 's/^  replicas: 2$/  replicas: 1/' scripts/e2e/apps/users.yaml | kubectl -n fmm-03-users apply -f - >/dev/null
 kubectl apply -f - >/dev/null <<YAML
 apiVersion: mimic.platform.io/v1alpha1
 kind: MimicWorkload

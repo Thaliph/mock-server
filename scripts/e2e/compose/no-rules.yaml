@@ -1,0 +1,4 @@
+# DCP-17: a holder that cannot install its rules.
+services:
+  front-mimic-pod:
+    cap_add: !reset []

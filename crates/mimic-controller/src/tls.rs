@@ -128,6 +128,9 @@ pub struct Limits {
     pub request_timeout: Duration,
     /// Keep-alive connection waiting for a next request.
     pub idle_timeout: Duration,
+    /// At the stop, a kept-alive connection is not closed at once: it closes with its next answer
+    /// (`connection: close`) or at its idle deadline (the webhook, HA-15).
+    pub drain_kept_alive: bool,
 }
 
 /// Serves `router` over TLS on `listener` until `stop` resolves, then lets in-flight requests
@@ -378,6 +381,7 @@ async fn connection(
     let inner = TowerToHyperService::new(router);
     let service = service_fn({
         let cycle = cycle.clone();
+        let stopping = stop.clone();
         move |mut request: hyper::Request<hyper::body::Incoming>| {
             let hold = Hold {
                 cycle: cycle.clone(),
@@ -386,14 +390,24 @@ async fn connection(
             };
             request.extensions_mut().insert(hold.clone());
             let (permit, slots) = (permit.clone(), slots.clone());
+            let stopping = stopping.clone();
             // The sidecar API limits by source; the other routes ignore it.
             request
                 .extensions_mut()
                 .insert(crate::sidecar_api::Peer(peer));
             let (answer, cycle) = (inner.call(request), cycle.clone());
             async move {
-                let response = answer.await;
+                let mut response = answer.await;
                 cycle.set(Phase::Idle(Instant::now()));
+                if limits.drain_kept_alive
+                    && *stopping.borrow()
+                    && let Ok(r) = &mut response
+                {
+                    r.headers_mut().insert(
+                        hyper::header::CONNECTION,
+                        hyper::header::HeaderValue::from_static("close"),
+                    );
+                }
                 if hold.released.load(std::sync::atomic::Ordering::SeqCst) {
                     match slots.try_acquire_owned() {
                         Ok(slot) => {
@@ -431,8 +445,17 @@ async fn connection(
             tracing::debug!("webhook connection closed: deadline passed");
         }
         () = async { let _ = stop.wait_for(|stop| *stop).await; } => {
-            connection.as_mut().graceful_shutdown();
-            let _ = connection.await;
+            if limits.drain_kept_alive {
+                // Closing now would lose a request that is on its way: the next answer says
+                // `connection: close`, and an idle connection ends at its idle deadline (HA-15).
+                tokio::select! {
+                    _ = connection.as_mut() => {}
+                    () = cycle.expired(limits) => {}
+                }
+            } else {
+                connection.as_mut().graceful_shutdown();
+                let _ = connection.await;
+            }
         }
     }
 }
@@ -484,6 +507,7 @@ mod tests {
             max_connections,
             request_timeout: TIMEOUT,
             idle_timeout,
+            drain_kept_alive: false,
         };
         tokio::spawn(serve(
             listener,
@@ -497,6 +521,117 @@ mod tests {
             addr,
             connector: TlsConnector::from(Arc::new(client)),
         }
+    }
+
+    type Server = tokio::task::JoinHandle<std::io::Result<()>>;
+
+    /// A listener that stops when the sender is used, with a grace of 5 s.
+    async fn start_stoppable(
+        idle_timeout: Duration,
+        drain_kept_alive: bool,
+    ) -> (Listener, tokio::sync::oneshot::Sender<()>, Server) {
+        let stored =
+            certs::issue(&Stored::default(), Decision::NewCa, NAME, SystemTime::now()).unwrap();
+        let slot = Arc::new(CertSlot::new());
+        slot.set_pem(&stored.tls_crt, &stored.tls_key).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        for ca in CertificateDer::pem_slice_iter(&stored.ca_crt) {
+            roots.add(ca.unwrap()).unwrap();
+        }
+        let client = rustls::ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let limits = Limits {
+            max_connections: 16,
+            request_timeout: Duration::from_secs(5),
+            idle_timeout,
+            drain_kept_alive,
+        };
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(serve(
+            listener,
+            slot,
+            Router::new().route("/ok", get(|| async { "ok" })),
+            limits,
+            Duration::from_secs(5),
+            async move {
+                let _ = stopped.await;
+            },
+        ));
+        let listener = Listener {
+            addr,
+            connector: TlsConnector::from(Arc::new(client)),
+        };
+        (listener, stop, server)
+    }
+
+    /// One request on a kept-alive connection; `None` when the connection gives no answer.
+    async fn exchange(stream: &mut TlsStream<TcpStream>) -> Option<String> {
+        stream
+            .write_all(b"GET /ok HTTP/1.1\r\nhost: x\r\n\r\n")
+            .await
+            .ok()?;
+        let mut buffer = [0; 512];
+        let n = stream.read(&mut buffer).await.ok().filter(|n| *n > 0)?;
+        Some(String::from_utf8_lossy(&buffer[..n]).to_ascii_lowercase())
+    }
+
+    #[tokio::test]
+    async fn ha_15_no_request_of_a_kept_alive_connection_is_lost_at_the_stop() {
+        let (server, stop, serving) = start_stoppable(Duration::from_secs(3), true).await;
+        let mut clients = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let mut tls = server.tls().await;
+            assert!(exchange(&mut tls).await.is_some());
+            // Requests with short pauses, until an answer closes the connection. True: none lost.
+            clients.spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    match exchange(&mut tls).await {
+                        Some(a) if a.contains("connection: close") => return true,
+                        Some(a) if a.starts_with("http/1.1 200") => {}
+                        _ => return false,
+                    }
+                }
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop.send(()).unwrap();
+        let answered = tokio::time::timeout(Duration::from_secs(10), clients.join_all())
+            .await
+            .expect("every connection ends with its answer");
+        let lost = answered.iter().filter(|ok| !**ok).count();
+        assert_eq!(lost, 0, "requests lost at the stop");
+        serving.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn ha_15_an_idle_connection_is_closed_at_its_idle_deadline_not_at_the_stop() {
+        let idle = Duration::from_millis(1500);
+        let (server, stop, serving) = start_stoppable(idle, true).await;
+        let mut tls = server.tls().await;
+        assert!(exchange(&mut tls).await.is_some());
+        stop.send(()).unwrap();
+        assert!(!closed_within(&mut tls, Duration::from_millis(600)).await);
+        // No new connection is accepted (FND-05).
+        assert!(TcpStream::connect(server.addr).await.is_err());
+        assert!(closed_within(&mut tls, idle).await);
+        // The listener ends with its last connection, well inside its grace of 5 s.
+        let ended = tokio::time::timeout(Duration::from_secs(1), serving).await;
+        assert!(ended.is_ok(), "the listener waited for the grace");
+    }
+
+    #[tokio::test]
+    async fn ha_15_a_listener_without_the_drain_closes_an_idle_connection_at_the_stop() {
+        let (server, stop, _serving) = start_stoppable(Duration::from_secs(60), false).await;
+        let mut tls = server.tls().await;
+        assert!(exchange(&mut tls).await.is_some());
+        stop.send(()).unwrap();
+        assert!(closed_within(&mut tls, MARGIN).await);
     }
 
     impl Listener {

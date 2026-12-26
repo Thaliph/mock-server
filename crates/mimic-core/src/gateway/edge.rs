@@ -26,6 +26,8 @@ pub struct EdgeRequest<'a> {
     pub authority: Option<&'a str>,
     /// Field lines in the order received, names in any case (as `RequestParts::headers`).
     pub fields: &'a [(&'a str, &'a [u8])],
+    /// The request ends with its head: it has no body.
+    pub ended: bool,
 }
 
 /// The field of a load test run that only the controller's load jobs send (§7.8).
@@ -37,6 +39,7 @@ pub const LOAD_RUN_FIELD: &str = "mimic-load-run";
 pub fn check(req: &EdgeRequest) -> Result<Host, Reason> {
     let mut cl_count = 0usize;
     let mut cl_valid = true;
+    let mut cl_zero = true;
     let mut te_count = 0usize;
     let mut te_chunked = true;
     let mut has_upgrade = false;
@@ -49,6 +52,7 @@ pub fn check(req: &EdgeRequest) -> Result<Host, Reason> {
             if !is_valid_content_length(value) {
                 cl_valid = false;
             }
+            cl_zero &= trim_ows(value).iter().all(|&b| b == b'0');
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             te_count += 1;
             if !is_chunked(value) {
@@ -66,6 +70,8 @@ pub fn check(req: &EdgeRequest) -> Result<Host, Reason> {
         && (cl_count > 0 || req.version != Version::Http11 || te_count != 1 || !te_chunked))
         || cl_count > 1
         || (cl_count == 1 && !cl_valid)
+        // END_STREAM with a length: an HTTP/1.1 backend would read the next request as the body.
+        || (req.version == Version::Http2 && req.ended && !cl_zero)
     {
         return Err(Reason::InvalidRequest);
     }

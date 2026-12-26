@@ -117,6 +117,10 @@ pub struct DeploymentState {
     pub observed_generation: i64,
     /// `status.availableReplicas`.
     pub available_replicas: u32,
+    /// `status.replicas`: the pods of every revision.
+    pub replicas: u32,
+    /// `status.updatedReplicas`: the pods of the current revision.
+    pub updated_replicas: u32,
     /// A `ReplicaFailure` condition is `True`.
     pub replica_failure: bool,
 }
@@ -163,4 +167,7 @@ pub struct Observed {
     pub service: Option<ServiceState>,
     /// The first object of a generated name that is not managed by mimic.
     pub unmanaged: Option<(ObjectKind, String)>,
+    /// A pod without the current listeners can still be behind the Service
+    /// ([`super::status::awaits_rollout`], #865).
+    pub awaits_rollout: bool,
 }

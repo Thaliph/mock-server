@@ -8,12 +8,14 @@ use std::time::Duration;
 
 pub mod admission;
 pub mod faults;
+pub mod gateway_certs;
 pub mod gateway_rig;
 pub mod h2_frames;
 pub mod mesh_pods;
 pub mod mock_rig;
 pub mod prx_corpus;
 pub mod tls_rig;
+pub mod trace;
 
 use http_body_util::Full;
 use hyper::body::Bytes;

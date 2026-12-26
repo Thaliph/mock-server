@@ -309,7 +309,7 @@ fn deployment(labels: Value) -> k8s_openapi::api::apps::v1::Deployment {
         "spec": {"replicas": 2, "selector": {"matchLabels": {"mimic.platform.io/gateway": "web"}},
                  "template": {"metadata": {"labels": {"mimic.platform.io/gateway": "web"}},
                               "spec": {"containers": [{"name": "gateway", "image": "i"}]}}},
-        "status": {"observedGeneration": 2, "availableReplicas": 1, "replicas": 2,
+        "status": {"observedGeneration": 2, "availableReplicas": 1, "replicas": 2, "updatedReplicas": 1,
                    "conditions": [{"type": "ReplicaFailure", "status": "True"},
                                   {"type": "Available", "status": "False"}]},
     }))
@@ -336,6 +336,8 @@ fn gw_08_deployment_and_service_convert_to_their_seen_state() {
             generation: 3,
             observed_generation: 2,
             available_replicas: 1,
+            replicas: 2,
+            updated_replicas: 1,
             replica_failure: true,
         },
     };

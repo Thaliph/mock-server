@@ -25,6 +25,8 @@ pub(crate) const EVICT_AFTER: Duration = Duration::from_secs(5 * 60);
 /// The `backend` of a `no-route` or `no-backend` answer, and of an `invalid-backend` one.
 pub(crate) const NO_BACKEND: &str = "none";
 pub(crate) const INVALID_BACKEND: &str = "invalid";
+/// The rule answered with a redirect (§7.10 "Redirects").
+pub(crate) const REDIRECT_BACKEND: &str = "redirect";
 
 /// The label of the endpoints past `MIMIC_METRICS_MAX_ENDPOINTS`, and of the routes past
 /// [`MAX_ROUTES`].
@@ -732,7 +734,10 @@ impl MeshMetrics {
                 })
                 .observe(elapsed.as_secs_f64());
         };
-        if matches!(call.backend, NO_BACKEND | INVALID_BACKEND) {
+        if matches!(
+            call.backend,
+            NO_BACKEND | INVALID_BACKEND | REDIRECT_BACKEND
+        ) {
             record(route);
         } else {
             let entry = (

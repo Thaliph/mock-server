@@ -127,7 +127,7 @@ impl TlsState {
             .expect("ring supports TLS 1.3 and TLS 1.2")
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(NoCert));
-        no_cert.alpn_protocols = vec![b"http/1.1".to_vec()];
+        no_cert.alpn_protocols = alpn();
         no_cert.max_early_data_size = 0;
         no_cert.send_half_rtt_data = false;
         no_cert.session_storage = sessions.clone();
@@ -171,7 +171,7 @@ impl TlsState {
             .expect("ring supports TLS 1.3 and TLS 1.2")
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(FixedCert(cert)));
-        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        cfg.alpn_protocols = alpn();
         cfg.max_early_data_size = 0;
         cfg.send_half_rtt_data = false;
         cfg.session_storage = self.sessions.clone();
@@ -179,9 +179,19 @@ impl TlsState {
     }
 }
 
+/// The ALPN name of HTTP/2 (RFC 9113 §3.2).
+const ALPN_H2: &[u8] = b"h2";
+
+/// The ALPN protocols of the gateway, the preferred one first (spec §7.10, #816).
+fn alpn() -> Vec<Vec<u8>> {
+    vec![ALPN_H2.to_vec(), b"http/1.1".to_vec()]
+}
+
 /// Completed gateway TLS handshake metadata.
 pub(crate) struct HandshakeOk {
     pub(crate) stream: ServerTlsStream,
+    /// ALPN selected HTTP/2; without ALPN the connection is HTTP/1.1.
+    pub(crate) h2: bool,
     /// Normalised SNI (lowercase, one trailing `.` stripped; `None` without SNI or for IP literal).
     pub(crate) sni: Option<String>,
     /// Pinned name of the listener chosen by SNI for `421` misdirected checks (`GW-107`, `GW-110`).
@@ -271,8 +281,10 @@ pub(crate) async fn accept(
     )
     .await?;
 
+    let h2 = stream.alpn_protocol() == Some(ALPN_H2);
     Ok(HandshakeOk {
         stream,
+        h2,
         sni,
         listener_name,
     })

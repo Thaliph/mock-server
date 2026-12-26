@@ -13,8 +13,8 @@ at install time with `--set loadTest.enabled=true` ([Install](Install#enable-loa
 release:
 
 ```bash
-helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version 0.2.0-alpha.3 -n mimic-system \
-  --reuse-values --set loadTest.enabled=true
+helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version 1.0.0-beta.1.rc.1 -n mimic-system \
+  --reset-then-reuse-values --set loadTest.enabled=true
 kubectl wait --for=condition=Established crd/mimicloadtests.mimic.platform.io --timeout=60s
 kubectl -n mimic-system rollout status deploy/mimic-controller
 ```
@@ -38,8 +38,11 @@ wait loop; the load test would also wait, in `WaitingForMock`). Skip this if `fr
 previous page:
 
 ```bash
-kubectl -n demo patch mimicworkload front --type merge -p '{"spec":{"mode":"mock"}}'
+kubectl -n demo patch mimicworkload front --type merge -p '{"spec":{"mode":"mock","mock":{"match":"lenient"}}}'
 ```
+
+`lenient` is necessary here: the load test sends new ids, and the default match policy `strict` answers `599` to an id
+that was never recorded ([Match policy](Mock-mode#match-policy)).
 
 To show that `users` is not called, count its access lines now and after the run (each request to `users`
 writes one line; `--tail=-1` because a selector prints 10 lines by default):

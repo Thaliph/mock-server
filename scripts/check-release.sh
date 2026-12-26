@@ -60,6 +60,14 @@ grep -qxF -- "$note" <<<"$before_section" || fail "$wiki/Home.md: no line '$note
 has "$wiki/Home.md" "F0 to F11" "does not describe F0 to F11"
 grep -qi 'monitoring' "$wiki/Home.md" || fail "$wiki/Home.md: does not describe the monitoring"
 
+# README: the install command names the release. Without --version, Helm finds no pre-release chart.
+has README.md "oci://ghcr.io/thaliph/charts/mimic --version $workspace " "does not install oci://ghcr.io/thaliph/charts/mimic --version $workspace"
+
+# Each command of the README and the wiki that pins a version pins this release.
+while IFS=: read -r doc line pin; do
+  [[ $pin == "--version $workspace" ]] || fail "$doc:$line: '$pin' is not the version $workspace"
+done < <(grep -noE -e '--version v?[0-9][0-9A-Za-z.+-]*' README.md "$wiki"/*.md)
+
 # Install and SECURITY.md: the pinned install and the verification of both images and the chart.
 has "$wiki/Install.md" "oci://ghcr.io/thaliph/charts/mimic --version $workspace" "does not install oci://ghcr.io/thaliph/charts/mimic --version $workspace"
 for doc in "$wiki/Install.md" SECURITY.md; do
@@ -71,6 +79,12 @@ for doc in "$wiki/Install.md" SECURITY.md; do
   done
 done
 has SECURITY.md "$workspace" "does not name the supported release $workspace"
+
+# DCP-19 (#585): the Docker Compose example runs the images of this release.
+override=examples/docker-compose/compose.mimic.yaml
+defaults=$(grep -o '\${MIMIC_[A-Z_]*IMAGE:-[^}]*}' "$override" | sort -u)
+[[ $defaults == "\${MIMIC_IMAGE:-ghcr.io/thaliph/mimic:$workspace}"$'\n'"\${MIMIC_INIT_IMAGE:-ghcr.io/thaliph/mimic-init:$workspace}" ]] \
+  || fail "$override: the default images are not mimic and mimic-init $workspace"
 
 # No page claims there is no v2 release, and the Load-test page exists.
 stale=$(grep -rlF 'No v2 release' "$wiki" | head -1 || true)

@@ -53,7 +53,7 @@ pub struct Ctx {
 }
 
 /// The limit of the access lines of refusals (spec §9 "Refusal lines"): one per sidecar or
-/// gateway instance, with one window per pair of `direction` and `reason` (at most 9).
+/// gateway instance, with one window per pair of `direction` and `reason` (at most 10).
 #[derive(Clone)]
 pub struct Refusals {
     started: Instant,
@@ -70,35 +70,34 @@ impl Default for Refusals {
 }
 
 impl Refusals {
-    /// Whether the access line of an answer with `reason` is written. A refusal asks the
-    /// limit, which first writes the WARN line of a window with skipped lines.
+    /// Whether the access line of an answer with `reason` is written.
     fn line(&self, direction: Direction, reason: Option<Reason>) -> bool {
-        let Some(reason) = reason.filter(|r| {
-            matches!(
-                r,
-                Reason::NoRoute
-                    | Reason::InvalidRequest
-                    | Reason::Unsupported
-                    | Reason::Misdirected
-            )
-        }) else {
-            return true;
-        };
+        match reason {
+            Some(
+                reason @ (Reason::NoRoute
+                | Reason::InvalidRequest
+                | Reason::Unsupported
+                | Reason::Misdirected),
+            ) => self.limited(direction, reason.as_str()),
+            _ => true,
+        }
+    }
+
+    /// Asks the limit of `reason`, which first writes the WARN line of a window with skipped
+    /// lines. The client alone causes such an answer.
+    fn limited(&self, direction: Direction, reason: &'static str) -> bool {
         let line = self
             .limit
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .refusal(
-                (direction.as_str(), reason.as_str()),
-                self.started.elapsed(),
-            );
+            .refusal((direction.as_str(), reason), self.started.elapsed());
         match line {
             Line::Write => true,
             Line::Skip => false,
             Line::Warn { suppressed } => {
                 tracing::warn!(
                     direction = direction.as_str(),
-                    reason = reason.as_str(),
+                    reason,
                     suppressed,
                     "refusal log limit reached"
                 );
@@ -113,6 +112,33 @@ impl Refusals {
 pub(crate) struct RequestCount {
     bytes: AtomicU64,
     failed: AtomicBool,
+    /// The body ended.
+    ended: AtomicBool,
+    /// The length of the body, when the head tells it.
+    length: Option<u64>,
+    /// The request went to a pod.
+    tried: AtomicBool,
+    /// An HTTP/1.1 pod got bytes of the request.
+    written_http1: AtomicBool,
+}
+
+impl RequestCount {
+    /// The whole body was read. `hyper` does not read the end of one whose length is complete.
+    fn whole(&self) -> bool {
+        self.ended.load(Ordering::Relaxed)
+            || self
+                .length
+                .is_some_and(|length| self.bytes.load(Ordering::Relaxed) >= length)
+    }
+
+    /// Gateway: the client ended the request in a way that costs a pod its connection (spec §7.10
+    /// "Routing reserve"). `answered`: the request ended, and not by a reset of the client.
+    pub(crate) fn wasted(&self, answered: bool) -> bool {
+        self.tried.load(Ordering::Relaxed)
+            && (!answered
+                || self.failed.load(Ordering::Relaxed)
+                || self.written_http1.load(Ordering::Relaxed) && !self.whole())
+    }
 }
 
 /// The request body, counted.
@@ -246,9 +272,17 @@ impl Body for ReqBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
         let this = &mut *self;
-        let polled = Pin::new(&mut this.inner).poll_frame(cx);
-        match &polled {
+        let mut polled = Pin::new(&mut this.inner).poll_frame(cx);
+        match &mut polled {
             Poll::Ready(Some(Ok(frame))) => {
+                if this.idle.is_some()
+                    && let Some(trailers) = frame.trailers_mut()
+                {
+                    crate::mesh::framing::trailers(
+                        trailers,
+                        mimic_core::gateway::edge::strip_request,
+                    );
+                }
                 if let Some(data) = frame.data_ref() {
                     if !data.is_empty()
                         && let Some(idle) = &this.idle
@@ -263,13 +297,15 @@ impl Body for ReqBody {
                     }
                 }
                 // The server may not poll again once it knows the body is complete.
-                if this.inner.is_end_stream()
-                    && let Some(tee) = this.tee.as_mut()
-                {
-                    tee.end(this.count.bytes.load(Ordering::Relaxed));
+                if this.inner.is_end_stream() {
+                    this.count.ended.store(true, Ordering::Relaxed);
+                    if let Some(tee) = this.tee.as_mut() {
+                        tee.end(this.count.bytes.load(Ordering::Relaxed));
+                    }
                 }
             }
             Poll::Ready(None) => {
+                this.count.ended.store(true, Ordering::Relaxed);
                 if let Some(tee) = this.tee.as_mut() {
                     tee.end(this.count.bytes.load(Ordering::Relaxed));
                 }
@@ -337,6 +373,8 @@ pub(crate) struct Tracker {
     mirrored: Arc<AtomicBool>,
     /// Mesh-routed: the `x-mimic-error` of an answer of the sidecar (spec §4.1 `reason`).
     reason: Option<Reason>,
+    /// Gateway: the answer is a redirect of the rule (spec §7.10 "Redirects").
+    redirected: bool,
     /// Mesh-routed: the fault injected (spec §4.1 `fault`) and the delay of a `delay`.
     fault: Option<&'static str>,
     fault_delay_ms: Option<u64>,
@@ -401,7 +439,10 @@ impl Tracker {
             let authority = named.clone().unwrap_or_else(|| ctx.dst.to_string());
             (named, authority)
         };
-        let request = Arc::new(RequestCount::default());
+        let request = Arc::new(RequestCount {
+            length: req.body().size_hint().exact(),
+            ..RequestCount::default()
+        });
         // An extended `CONNECT` is a tunnel, not an exchange.
         let capture = tap
             .filter(|tap| tap.active() && req.method() != hyper::Method::CONNECT)
@@ -445,6 +486,7 @@ impl Tracker {
             timeout: None,
             mirrored: Arc::new(AtomicBool::new(false)),
             reason: None,
+            redirected: false,
             fault: None,
             fault_delay_ms: None,
         };
@@ -476,6 +518,20 @@ impl Tracker {
         self.backend = Some(backend.clone());
         self.upstream = Some(upstream);
         self.attempts = Some(attempts);
+    }
+
+    /// The request goes to a pod now.
+    pub(crate) fn tried(&self) {
+        self.request.tried.store(true, Ordering::Relaxed);
+    }
+
+    /// An HTTP/1.1 pod got bytes of the request: it loses its connection if the body has no end.
+    pub(crate) fn written_http1(&self) {
+        self.request.written_http1.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn request_count(&self) -> Arc<RequestCount> {
+        self.request.clone()
     }
 
     /// The request was answered before any try, for `backend` (spec §7.9 "Circuit breaker"): the
@@ -524,6 +580,13 @@ impl Tracker {
     /// it carries.
     pub(crate) fn synthetic(mut self, status: u16, reason: Reason) {
         self.reason = Some(reason);
+        self.answered_by_sidecar(status, Outcome::Ok);
+    }
+
+    /// The gateway answered with a redirect of the rule (spec §7.10 "Redirects"): like
+    /// [`Tracker::synthetic`], but the answer has no `x-mimic-error`.
+    pub(crate) fn redirected(mut self, status: u16) {
+        self.redirected = true;
         self.answered_by_sidecar(status, Outcome::Ok);
     }
 
@@ -687,7 +750,13 @@ impl Tracker {
         self.ctx
             .proxy
             .bytes(self.ctx.direction, self.protocol, bytes_in, bytes_out);
-        if !self.ctx.refusals.line(self.ctx.direction, self.reason) {
+        let refusals = &self.ctx.refusals;
+        let written = if self.redirected {
+            refusals.limited(self.ctx.direction, "redirect")
+        } else {
+            refusals.line(self.ctx.direction, self.reason)
+        };
+        if !written {
             return;
         }
         access::exchange(&access::Exchange {

@@ -111,6 +111,13 @@ spec:
             # The mesh view (spec §7.2, §10.2); off: no view is served (404) and nothing is watched.
             - name: MIMIC_MESH
               value: {{ ternary "on" "off" .Values.mesh.enabled | quote }}
+            # The authority and the mode of the mesh certificates (spec §7.13).
+            - name: MIMIC_MESH_CA_SECRET
+              value: {{ include "mimic.meshCaSecret" . | quote }}
+            - name: MIMIC_MESH_TLS
+              value: {{ include "mimic.meshTlsMode" . | quote }}
+            - name: MIMIC_MESH_TRUST_DOMAIN
+              value: {{ include "mimic.meshTrustDomain" . | quote }}
             - name: MIMIC_CLUSTER_NAME
               value: {{ .Values.mesh.clusterName | quote }}
             - name: MIMIC_MESH_WATCH_TIMEOUT
@@ -188,6 +195,13 @@ spec:
             - name: mimic-ui
               containerPort: 8080
               protocol: TCP
+          # SIGTERM comes after this sleep. Meanwhile the Service removes the endpoint of the pod and the webhook
+          # still answers, so a rolling update admits no pod without a sidecar (HA-15).
+          # shortcut: fixed at 5 s; a cluster that removes endpoints more slowly needs a value.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
           livenessProbe:
             httpGet: {path: /healthz, port: admin}
             periodSeconds: 10

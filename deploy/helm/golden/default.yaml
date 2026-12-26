@@ -13,8 +13,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 spec:
   podSelector:
     matchLabels:
@@ -46,8 +46,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 spec:
   podSelector:
     matchLabels:
@@ -77,8 +77,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 spec:
   maxUnavailable: 1
   selector:
@@ -96,10 +96,29 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 # The controller talks to the API server (MimicWorkload cache, webhook Secret and caBundle).
 automountServiceAccountToken: true
+
+---
+# Source: mimic/templates/mesh-ca.yaml
+# The authority of the mesh certificates (spec §7.13): empty here, filled one time by the controller with the mesh on.
+# It is always rendered, and Helm keeps it: mesh.enabled=false, a rollback and an uninstall do not remove the
+# authority. The controller never creates a second one while the record on the TLS seed Secret exists.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mimic-mesh-ca
+  labels:
+    app.kubernetes.io/part-of: mimic
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/instance: mimic
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
+  annotations:
+    helm.sh/resource-policy: keep
+type: Opaque
 
 ---
 # Source: mimic/templates/webhook.yaml
@@ -115,8 +134,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 # Empty: the controller generates the CA and the serving certificate on first start.
 type: Opaque
 
@@ -132,8 +151,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 type: Opaque
 
 ---
@@ -147,8 +166,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
   annotations:
     # `helm uninstall` leaves the CRD and every MimicWorkload (spec §7.1); removing them is explicit.
     helm.sh/resource-policy: keep
@@ -459,8 +478,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
   annotations:
     # Kept on uninstall with the other CRDs: removing the objects is explicit (spec §7.1).
     helm.sh/resource-policy: keep
@@ -806,8 +825,8 @@ spec:
 # Source: mimic/templates/rbac.yaml
 # Least privilege for the controller (spec §11): every grant is limited to the names this
 # release creates. The only create is TokenReview (sidecar API authentication, spec §7.2).
-# No pods, no other Secrets; Deployments are read for the mesh view (below): RBAC cannot limit a read to
-# metadata, so the grant covers whole Deployments cluster-wide, the controller only asks for their metadata.
+# No other Secrets. Deployments and pods are read for the mesh (below): RBAC cannot limit a read to metadata, so
+# the grant covers whole Deployments and pods cluster-wide, the controller only asks for their metadata.
 # The status pass reads the ready replicas of a Deployment (deployments/status, #606), with the mesh on or off.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -817,8 +836,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 rules:
   - apiGroups: [mimic.platform.io]
     resources: [mimicworkloads]
@@ -857,6 +876,10 @@ rules:
   - apiGroups: [apps]
     resources: [deployments]
     verbs: [get, list, watch]
+  # The metadata of the pods (spec §7.13 "Pod cache"): which application each pod is. No get and no write.
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list, watch]
   - apiGroups: [mimic.platform.io]
     resources: [mimicconfigs]
     verbs: [get, list, watch]
@@ -885,8 +908,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
@@ -907,8 +930,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 rules:
   # Read and replace the webhook Secret; the chart creates it, the controller fills it.
   - apiGroups: [""]
@@ -919,6 +942,11 @@ rules:
   - apiGroups: [""]
     resources: [secrets]
     resourceNames: [mimic-tls-ca]
+    verbs: [get, update]
+  # Same for the Secret of the mesh authority (spec §7.13). Its record is an annotation on the TLS seed Secret.
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [mimic-mesh-ca]
     verbs: [get, update]
 
 ---
@@ -932,8 +960,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -953,8 +981,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
     app.kubernetes.io/name: mimic-controller
 spec:
   selector:
@@ -983,8 +1011,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
     app.kubernetes.io/name: mimic-valkey
 spec:
   selector:
@@ -1005,8 +1033,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
     app.kubernetes.io/name: mimic-controller
 spec:
   replicas: 2
@@ -1020,8 +1048,8 @@ spec:
         app.kubernetes.io/part-of: mimic
         app.kubernetes.io/managed-by: Helm
         app.kubernetes.io/instance: mimic
-        app.kubernetes.io/version: "0.2.0-alpha.3"
-        helm.sh/chart: mimic-0.2.0-alpha.3
+        app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+        helm.sh/chart: mimic-1.0.0-beta.1.rc.1
         app.kubernetes.io/name: mimic-controller
     spec:
       serviceAccountName: mimic-controller
@@ -1035,7 +1063,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: controller
-          image: ghcr.io/thaliph/mimic:0.2.0-alpha.3
+          image: ghcr.io/thaliph/mimic:1.0.0-beta.1.rc.1
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/mimic-controller"]
           env:
@@ -1081,6 +1109,13 @@ spec:
             # The mesh view (spec §7.2, §10.2); off: no view is served (404) and nothing is watched.
             - name: MIMIC_MESH
               value: "on"
+            # The authority and the mode of the mesh certificates (spec §7.13).
+            - name: MIMIC_MESH_CA_SECRET
+              value: "mimic-mesh-ca"
+            - name: MIMIC_MESH_TLS
+              value: "off"
+            - name: MIMIC_MESH_TRUST_DOMAIN
+              value: "cluster.local"
             - name: MIMIC_CLUSTER_NAME
               value: "local"
             - name: MIMIC_MESH_WATCH_TIMEOUT
@@ -1109,9 +1144,9 @@ spec:
             - name: MIMIC_ASSET_IMPORT
               value: "false"
             - name: MIMIC_INJECT_SIDECAR_IMAGE
-              value: "ghcr.io/thaliph/mimic:0.2.0-alpha.3"
+              value: "ghcr.io/thaliph/mimic:1.0.0-beta.1.rc.1"
             - name: MIMIC_INJECT_INIT_IMAGE
-              value: "ghcr.io/thaliph/mimic-init:0.2.0-alpha.3"
+              value: "ghcr.io/thaliph/mimic-init:1.0.0-beta.1.rc.1"
             - name: MIMIC_INJECT_SIDECAR_RESOURCES
               value: "{\"limits\":{\"memory\":\"128Mi\"},\"requests\":{\"cpu\":\"50m\",\"memory\":\"64Mi\"}}"
             - name: MIMIC_INJECT_INIT_RESOURCES
@@ -1130,6 +1165,13 @@ spec:
             - name: mimic-ui
               containerPort: 8080
               protocol: TCP
+          # SIGTERM comes after this sleep. Meanwhile the Service removes the endpoint of the pod and the webhook
+          # still answers, so a rolling update admits no pod without a sidecar (HA-15).
+          # shortcut: fixed at 5 s; a cluster that removes endpoints more slowly needs a value.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
           livenessProbe:
             httpGet: {path: /healthz, port: admin}
             periodSeconds: 10
@@ -1172,8 +1214,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
     app.kubernetes.io/name: mimic-valkey
 spec:
   serviceName: mimic-valkey
@@ -1188,8 +1230,8 @@ spec:
         app.kubernetes.io/part-of: mimic
         app.kubernetes.io/managed-by: Helm
         app.kubernetes.io/instance: mimic
-        app.kubernetes.io/version: "0.2.0-alpha.3"
-        helm.sh/chart: mimic-0.2.0-alpha.3
+        app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+        helm.sh/chart: mimic-1.0.0-beta.1.rc.1
         app.kubernetes.io/name: mimic-valkey
     spec:
       automountServiceAccountToken: false
@@ -1204,7 +1246,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: valkey
-          image: ghcr.io/thaliph/mimic-valkey:20261202-cc1b781@sha256:80be63306e1f7dbf83e0b16b95f7d0d25aa6af71d3ead62c14f512a3d048fcd9
+          image: ghcr.io/thaliph/mimic-valkey:20261221-5bacb38@sha256:a5c33f94a3db3b9317f42e4b226a0859d969fe9130b2af219b30e0064b28f0f8
           imagePullPolicy: IfNotPresent
           command: ["valkey-server"]
           # $(VALKEY_PASSWORD) is expanded by the kubelet; it never appears in the pod spec.
@@ -1277,8 +1319,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 # caBundle is owned by the controller: it is not set here, so `helm upgrade` leaves it alone.
 webhooks:
   # Namespace labelled enabled: every pod is injected unless it is labelled disabled.
@@ -1364,6 +1406,126 @@ webhooks:
     admissionReviewVersions: [v1]
 
 ---
+# Source: mimic/templates/mesh-marks.yaml
+# The marks of the mesh on the pods (spec §7.13 "Marks"): a mark must be the one that mimic writes, and it never
+# changes. The policy applies to each user, except the bindings of mesh.trustedSchedulers. The controller reads the identity of a pod from these marks.
+#
+# No encryption is delivered yet: no pod has the receiver mark mimic.platform.io/mesh-tls, and the policy refuses it.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: mimic-mesh-marks
+  labels:
+    app.kubernetes.io/part-of: mimic
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/instance: mimic
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    # The namespaces that the webhook excludes: the policy must never stop them.
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: ["kube-system","kube-public","kube-node-lease","mimic-system"]
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [UPDATE]
+        resources: [pods/status]
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [pods/binding, bindings]
+  # The API server evaluates this for each pod of the cluster, and an error refuses the request. Thus has() comes
+  # before each read of a map, and oldObject is read on UPDATE only.
+  matchConditions:
+    - name: marks-or-gateway-label
+      expression: >-
+        request.kind.kind == 'Binding'
+        ? ((has(object.metadata.labels) && ['mimic.platform.io/mesh-application', 'mimic.platform.io/mesh-tls', 'mimic.platform.io/application', 'mimic.platform.io/gateway'].exists(k, k in object.metadata.labels))
+        || (has(object.metadata.annotations) && ['mimic.platform.io/mesh-application', 'mimic.platform.io/mesh-tls', 'mimic.platform.io/application', 'mimic.platform.io/gateway'].exists(k, k in object.metadata.annotations)))
+        : ((has(object.metadata.annotations) && 'mimic.platform.io/mesh-application' in object.metadata.annotations)
+        || (has(object.metadata.labels) && ['mimic.platform.io/mesh-tls', 'mimic.platform.io/gateway'].exists(k, k in object.metadata.labels))
+        || (request.operation == 'UPDATE' && ((has(oldObject.metadata.annotations) && 'mimic.platform.io/mesh-application' in oldObject.metadata.annotations)
+        || (has(oldObject.metadata.labels) && ['mimic.platform.io/mesh-tls', 'mimic.platform.io/gateway'].exists(k, k in oldObject.metadata.labels)))))
+    # mesh.trustedSchedulers: a scheduler that copies the annotations of a pod to its binding. Bindings only.
+    - name: not-a-binding-of-a-trusted-scheduler
+      expression: "request.kind.kind != 'Binding' || !(request.userInfo.username in [])"
+  variables:
+    - name: isPod
+      expression: "request.kind.kind == 'Pod'"
+    - name: isCreate
+      expression: "variables.isPod && request.operation == 'CREATE'"
+    - name: isUpdate
+      expression: "variables.isPod && request.operation == 'UPDATE'"
+    # dyn(): the API server checks the types of each expression against a Pod and against a Binding.
+    - name: pod
+      expression: 'dyn(object)'
+    - name: mark
+      expression: "variables.pod.metadata.?annotations[?'mimic.platform.io/mesh-application']"
+    - name: receiver
+      expression: "variables.pod.metadata.?labels[?'mimic.platform.io/mesh-tls']"
+    - name: label
+      expression: "variables.pod.metadata.?labels[?'mimic.platform.io/application']"
+    # UPDATE only: read behind `!variables.isUpdate ||`.
+    - name: old
+      expression: 'dyn(oldObject)'
+    # "Name of the application" (spec §7.13) for the application of the mark, as `mesh::application` of mimic-core gives it.
+    # Of the two hash labels, the first one that ends the name of the ReplicaSet counts.
+    - name: claimed
+      expression: "variables.mark.orValue('')"
+    - name: owners
+      expression: >-
+        variables.pod.metadata.?ownerReferences.orValue([]).filter(o,
+        o.?controller.orValue(false) && o.apiVersion.startsWith('apps/'))
+    - name: hashes
+      expression: >-
+        ['pod-template-hash', 'rollouts-pod-template-hash'].map(k, variables.pod.metadata.?labels[?k].orValue(''))
+        .filter(h, h != '' && variables.owners.exists(o, o.name.endsWith('-' + h)))
+    - name: isTheName
+      expression: >-
+        variables.label.hasValue()
+        ? variables.label.value() == variables.claimed
+        : variables.owners.exists(o, o.kind == 'StatefulSet'
+        ? o.name == variables.claimed
+        : o.kind == 'ReplicaSet' && size(variables.hashes) > 0 && variables.claimed + '-' + variables.hashes[0] == o.name)
+  validations:
+    - expression: '!variables.isCreate || !variables.receiver.hasValue()'
+      message: "mesh marks: no pod can have the label mimic.platform.io/mesh-tls yet: this version of mimic does not encrypt (spec 7.13)"
+    - expression: >-
+        !variables.isCreate || !variables.mark.hasValue()
+        || variables.pod.spec.?initContainers.orValue([]).exists(c, c.name == 'mimic-sidecar')
+      message: "mesh marks: only mimic writes the annotation mimic.platform.io/mesh-application, on a pod with the init container mimic-sidecar"
+    - expression: >-
+        !variables.isCreate || !variables.mark.hasValue()
+        || (size(variables.claimed) <= 253
+        && variables.claimed.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
+        && variables.isTheName)
+      message: "mesh marks: the annotation mimic.platform.io/mesh-application must be the application of the pod: the label mimic.platform.io/application, else the name of its Deployment, Rollout or StatefulSet"
+    - expression: >-
+        !variables.isUpdate || (
+        variables.mark == variables.old.metadata.?annotations[?'mimic.platform.io/mesh-application']
+        && variables.receiver == variables.old.metadata.?labels[?'mimic.platform.io/mesh-tls'])
+      message: "mesh marks: the annotation mimic.platform.io/mesh-application and the label mimic.platform.io/mesh-tls of a pod cannot change"
+    - expression: >-
+        !variables.isUpdate
+        || variables.pod.metadata.?labels[?'mimic.platform.io/gateway'] == variables.old.metadata.?labels[?'mimic.platform.io/gateway']
+      message: "mesh marks: the label mimic.platform.io/gateway of a pod cannot change"
+    - expression: >-
+        !variables.isUpdate || (!variables.mark.hasValue() && !variables.receiver.hasValue())
+        || variables.label == variables.old.metadata.?labels[?'mimic.platform.io/application']
+      message: "mesh marks: the label mimic.platform.io/application of a pod with a mark cannot change: change the pod template"
+    # The match conditions select only a binding with one of the keys. The API server copies its metadata to the pod.
+    - expression: 'variables.isPod'
+      message: "mesh marks: a binding cannot hold a mark, mimic.platform.io/application or mimic.platform.io/gateway"
+---
 # Source: mimic/templates/webhook.yaml
 # Only the controller's service account is restricted, and only in its own configuration.
 # Everything but clientConfig.caBundle (and the labels and annotations) must stay as it is.
@@ -1375,8 +1537,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -1432,6 +1594,21 @@ spec:
       message: "the controller may not change the annotations of its webhook configuration"
 
 ---
+# Source: mimic/templates/mesh-marks.yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: mimic-mesh-marks
+  labels:
+    app.kubernetes.io/part-of: mimic
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/instance: mimic
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
+spec:
+  policyName: mimic-mesh-marks
+  validationActions: [Deny]
+---
 # Source: mimic/templates/webhook.yaml
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -1441,8 +1618,8 @@ metadata:
     app.kubernetes.io/part-of: mimic
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/instance: mimic
-    app.kubernetes.io/version: "0.2.0-alpha.3"
-    helm.sh/chart: mimic-0.2.0-alpha.3
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
 spec:
   policyName: mimic-injector-cabundle-only
   validationActions: [Deny]

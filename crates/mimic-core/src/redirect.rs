@@ -20,7 +20,8 @@ impl Family {
     }
 }
 
-/// What the rules redirect, and where (pod network namespace, `iptables-restore`).
+/// What the rules redirect, and where (network namespace of a pod, `iptables-restore`, or of a
+/// compose service, `nft`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RedirectConfig {
     pub inbound_port: u16,
@@ -62,8 +63,12 @@ fn nft_set<T: std::fmt::Display>(items: &BTreeSet<T>) -> String {
     out
 }
 
+/// Start of a transaction that replaces only the table `inet mimic`. It declares the table before
+/// deleting it, so that it succeeds whether or not the table already exists.
+const TABLE_START: &str = "table inet mimic\ndelete table inet mimic\ntable inet mimic {\n";
+
 /// Cloud metadata addresses outside the link-local ranges, as each provider documents them:
-/// Alibaba Cloud, AWS, Google Cloud, Oracle Cloud (spec §7.11).
+/// Alibaba Cloud, AWS, Google Cloud, Oracle Cloud (spec §7.11, §7.12).
 const METADATA_ADDRS: [IpAddr; 4] = [
     IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
     IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
@@ -71,11 +76,20 @@ const METADATA_ADDRS: [IpAddr; 4] = [
     IpAddr::V6(Ipv6Addr::new(0xfd00, 0xc1, 0, 0, 0, 0, 0xa9fe, 0xa9fe)),
 ];
 
+/// The outbound rules that keep [`METADATA_ADDRS`] direct, one line each.
+fn metadata_returns() -> String {
+    METADATA_ADDRS
+        .iter()
+        .map(|addr| {
+            let family = if addr.is_ipv4() { "ip" } else { "ip6" };
+            format!("        {family} daddr {addr} return\n")
+        })
+        .collect()
+}
+
 /// Atomic `nft -f -` transaction replacing only the `inet mimic` table for host redirection.
-/// Declares the table before deleting it so one transaction succeeds whether or not the table
-/// already exists.
 pub fn host_rules(config: &HostRedirectConfig) -> String {
-    let mut out = String::from("table inet mimic\ndelete table inet mimic\ntable inet mimic {\n");
+    let mut out = String::from(TABLE_START);
     if !config.inbound_ports.is_empty() {
         let ports = nft_set(&config.inbound_ports);
         out.push_str(&format!(
@@ -86,10 +100,7 @@ pub fn host_rules(config: &HostRedirectConfig) -> String {
     out.push_str(
         "    chain outbound {\n        type nat hook output priority -100; policy accept;\n        oifname \"lo\" return\n        ip daddr 169.254.0.0/16 return\n        ip6 daddr fe80::/10 return\n",
     );
-    for addr in METADATA_ADDRS {
-        let family = if addr.is_ipv4() { "ip" } else { "ip6" };
-        out.push_str(&format!("        {family} daddr {addr} return\n"));
-    }
+    out.push_str(&metadata_returns());
     if !config.app_uids.is_empty() {
         let uids = nft_set(&config.app_uids);
         out.push_str(&format!(
@@ -106,6 +117,49 @@ pub fn host_rules(config: &HostRedirectConfig) -> String {
     }
     out.push_str("    }\n}\n");
     out
+}
+
+/// Atomic `nft -f -` transaction for the network namespace of the holder of a compose service
+/// (`MIMIC_REDIRECT_TARGET=netns`, spec §7.12). It replaces only the `inet mimic` table.
+pub fn netns_rules(config: &RedirectConfig) -> String {
+    let RedirectConfig {
+        inbound_port,
+        outbound_port,
+        proxy_uid,
+        exclude_inbound_ports,
+    } = config;
+    // `nft` refuses an empty set, so no excluded port gives a match with no exception.
+    let tcp = if exclude_inbound_ports.is_empty() {
+        String::from("meta l4proto tcp")
+    } else {
+        format!("tcp dport != {}", nft_set(exclude_inbound_ports))
+    };
+    let metadata = metadata_returns();
+    // The order of the outbound rules is a contract (§7.12): the sidecar first, or its own
+    // connections loop; then the own addresses, because `oifname "lo"` also matches them.
+    format!(
+        r#"{TABLE_START}    chain inbound {{
+        type nat hook prerouting priority dstnat; policy accept;
+        fib daddr type local {tcp} redirect to :{inbound_port}
+    }}
+    chain outbound {{
+        type nat hook output priority -100; policy accept;
+        meta skuid {proxy_uid} return
+        ip daddr != 127.0.0.0/8 fib daddr type local {tcp} redirect to :{inbound_port}
+        ip6 daddr != {{ ::1, fe80::/10 }} fib daddr type local {tcp} redirect to :{inbound_port}
+        oifname "lo" return
+        tcp dport 53 return
+        ip daddr 169.254.0.0/16 return
+        ip6 daddr fe80::/10 return
+{metadata}        meta l4proto tcp redirect to :{outbound_port}
+    }}
+    chain filter {{
+        type filter hook output priority filter; policy accept;
+        meta skuid != {proxy_uid} udp dport 443 reject
+    }}
+}}
+"#
+    )
 }
 
 /// `iptables-restore --noflush` input for `family`. Idempotent: the `MIMIC_*` chains are
@@ -514,6 +568,166 @@ mod tests_host {
             prop_assert_eq!(rejects.len(), 1);
             let filter_uids = extract_numbers_after(rejects[0], "meta skuid ");
             prop_assert_eq!(filter_uids, want_uids.as_slice());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests_netns {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn config(proxy_uid: u32, exclude: &[u16]) -> RedirectConfig {
+        RedirectConfig {
+            inbound_port: 15006,
+            outbound_port: 15001,
+            proxy_uid,
+            exclude_inbound_ports: exclude.iter().copied().collect(),
+        }
+    }
+
+    /// The lines of `a` and `b` that differ, as pairs. Both scripts have the same number of lines.
+    fn changes<'a>(a: &'a str, b: &'a str) -> Vec<(&'a str, &'a str)> {
+        assert_eq!(a.lines().count(), b.lines().count());
+        a.lines()
+            .zip(b.lines())
+            .filter(|(x, y)| x != y)
+            .map(|(x, y)| (x.trim(), y.trim()))
+            .collect()
+    }
+
+    // The whole script, because each rule and its place is a security decision (T-24): the UID
+    // return first (no loop), then the own addresses (published ports of rootless Podman), then
+    // the exclusions, then the redirect of the rest.
+    #[test]
+    fn dcp_01_the_script_with_excluded_ports_is_exact() {
+        assert_eq!(
+            netns_rules(&config(1337, &[9090, 8081])),
+            r#"table inet mimic
+delete table inet mimic
+table inet mimic {
+    chain inbound {
+        type nat hook prerouting priority dstnat; policy accept;
+        fib daddr type local tcp dport != { 8081, 9090 } redirect to :15006
+    }
+    chain outbound {
+        type nat hook output priority -100; policy accept;
+        meta skuid 1337 return
+        ip daddr != 127.0.0.0/8 fib daddr type local tcp dport != { 8081, 9090 } redirect to :15006
+        ip6 daddr != { ::1, fe80::/10 } fib daddr type local tcp dport != { 8081, 9090 } redirect to :15006
+        oifname "lo" return
+        tcp dport 53 return
+        ip daddr 169.254.0.0/16 return
+        ip6 daddr fe80::/10 return
+        ip daddr 100.100.100.200 return
+        ip6 daddr fd00:ec2::254 return
+        ip6 daddr fd20:ce::254 return
+        ip6 daddr fd00:c1::a9fe:a9fe return
+        meta l4proto tcp redirect to :15001
+    }
+    chain filter {
+        type filter hook output priority filter; policy accept;
+        meta skuid != 1337 udp dport 443 reject
+    }
+}
+"#
+        );
+    }
+
+    #[test]
+    fn dcp_01_with_no_excluded_port_no_rule_has_an_exception_or_an_empty_set() {
+        let script = netns_rules(&config(1337, &[]));
+        let inbound: Vec<&str> = script
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.ends_with("redirect to :15006"))
+            .collect();
+        assert_eq!(
+            inbound,
+            [
+                "fib daddr type local meta l4proto tcp redirect to :15006",
+                "ip daddr != 127.0.0.0/8 fib daddr type local meta l4proto tcp redirect to :15006",
+                "ip6 daddr != { ::1, fe80::/10 } fib daddr type local meta l4proto tcp redirect to :15006",
+            ]
+        );
+        assert!(!script.contains("dport !="));
+        assert!(!script.contains("{ }") && !script.contains("{}"),);
+    }
+
+    #[test]
+    fn dcp_01_the_excluded_ports_change_only_the_three_inbound_redirects() {
+        let none = netns_rules(&config(1337, &[]));
+        let one = netns_rules(&config(1337, &[8081]));
+        let changed = changes(&none, &one);
+        assert_eq!(changed.len(), 3, "{changed:?}");
+        for (without, with) in changed {
+            assert!(without.ends_with("redirect to :15006"), "{without}");
+            assert_eq!(
+                without.replace("meta l4proto tcp", "tcp dport != 8081"),
+                with
+            );
+        }
+    }
+
+    #[test]
+    fn dcp_01_the_proxy_uid_changes_only_the_two_skuid_rules() {
+        assert_eq!(
+            changes(
+                &netns_rules(&config(1337, &[8081])),
+                &netns_rules(&config(4242, &[8081]))
+            ),
+            [
+                ("meta skuid 1337 return", "meta skuid 4242 return"),
+                (
+                    "meta skuid != 1337 udp dport 443 reject",
+                    "meta skuid != 4242 udp dport 443 reject"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn dcp_01_the_redirect_ports_come_from_the_config() {
+        let script = netns_rules(&RedirectConfig {
+            inbound_port: 1111,
+            outbound_port: 2222,
+            ..config(1337, &[])
+        });
+        assert_eq!(script.matches("redirect to :1111\n").count(), 3);
+        assert_eq!(script.matches("redirect to :2222\n").count(), 1);
+        assert!(!script.contains("1500"));
+    }
+
+    proptest! {
+        #[test]
+        fn dcp_01_property_only_table_inet_mimic_and_ascending_ports(
+            ports in proptest::collection::vec(1u16..=65535, 0..=64),
+        ) {
+            let script = netns_rules(&config(1337, &ports));
+            let mut reversed = ports.clone();
+            reversed.reverse();
+            prop_assert_eq!(&script, &netns_rules(&config(1337, &reversed)));
+
+            let tables: Vec<&str> = script.lines().filter(|l| l.contains("table")).collect();
+            prop_assert_eq!(
+                tables,
+                ["table inet mimic", "delete table inet mimic", "table inet mimic {"]
+            );
+            prop_assert!(!script.contains("flush"));
+
+            let want: Vec<u16> = BTreeSet::from_iter(ports).into_iter().collect();
+            let exceptions: Vec<Vec<u16>> = script
+                .lines()
+                .filter_map(|l| l.split_once("tcp dport != ")?.1.split_once(" redirect"))
+                .map(|(set, _)| {
+                    set.trim_matches(['{', '}', ' '])
+                        .split(", ")
+                        .map(|p| p.parse().expect("port"))
+                        .collect()
+                })
+                .collect();
+            prop_assert_eq!(exceptions, vec![want.clone(); if want.is_empty() { 0 } else { 3 }]);
         }
     }
 }

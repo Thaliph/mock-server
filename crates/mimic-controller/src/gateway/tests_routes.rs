@@ -74,6 +74,7 @@ fn sync_mesh(rig: &Rig) {
                 name: Some("http".into()),
                 port: 80,
                 target_port: TargetPort::Name("http".into()),
+                app_protocol: None,
             }],
         },
     ));

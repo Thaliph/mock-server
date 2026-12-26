@@ -23,6 +23,7 @@ use super::decode;
 use super::metrics::DiscoveryMetrics;
 use super::redactions::{self, Counts};
 use super::reflection::{PortLookup, Reflection};
+use crate::mode::ModeState;
 
 /// Longest authority kept, as in the codec.
 const MAX_AUTHORITY: usize = 1024;
@@ -90,6 +91,8 @@ pub(super) struct Recorder {
     egress: Arc<Mutex<Report>>,
     pub(super) limits: Limits,
     pub(super) redactor: Redactor,
+    /// Holds the redaction with the names of the controller, for an external sidecar (#887).
+    pub(super) mode: Arc<OnceLock<ModeState>>,
     pub(super) metrics: DiscoveryMetrics,
     /// What the shipper hands over: sample bytes of the pending report, and the freezes.
     handoff: Arc<Handoff>,
@@ -288,6 +291,7 @@ impl Recorder {
             egress,
             limits,
             redactor,
+            mode: Arc::default(),
             metrics,
             handoff,
             epoch: 0,
@@ -304,6 +308,9 @@ impl Recorder {
 
     pub(super) fn run(mut self, queue: Receiver<Item>) {
         for item in queue {
+            if let Some(pulled) = self.mode.get().and_then(|mode| mode.lists().redactor) {
+                self.redactor = pulled;
+            }
             match item {
                 Item::Exchange(record) => {
                     let direction = label(record.direction);

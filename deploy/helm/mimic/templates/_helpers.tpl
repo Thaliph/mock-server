@@ -28,9 +28,71 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{ .Release.Name }}-webhook-tls
 {{- end -}}
 
+{{/*
+The namespaces that mimic never injects (spec §7.1), as a JSON list. The mesh policy excludes the same ones (§7.13).
+*/}}
+{{- define "mimic.excludedNamespaces" -}}
+{{ list "kube-system" "kube-public" "kube-node-lease" .Release.Namespace | toJson }}
+{{- end -}}
+
+{{/*
+Whether a pod has a mark or the label of a gateway, and whether a map of a binding has a key that the API server copies to the
+pod, in CEL (spec §7.13 "Marks"). The argument is the expression of the object or of the map. The match conditions of the policy
+run before its variables exist, so these templates give the repeated parts.
+*/}}
+{{- define "mimic.meshMarked" -}}
+(has({{ . }}.metadata.annotations) && 'mimic.platform.io/mesh-application' in {{ . }}.metadata.annotations)
+|| (has({{ . }}.metadata.labels) && ['mimic.platform.io/mesh-tls', 'mimic.platform.io/gateway'].exists(k, k in {{ . }}.metadata.labels))
+{{- end -}}
+{{- define "mimic.meshBindingKeys" -}}
+(has({{ . }}) && ['mimic.platform.io/mesh-application', 'mimic.platform.io/mesh-tls', 'mimic.platform.io/application', 'mimic.platform.io/gateway'].exists(k, k in {{ . }}))
+{{- end -}}
+
+{{/* mesh.trustedSchedulers as a list of CEL strings: a JSON string is a CEL string (spec §7.13 "Marks"). */}}
+{{- define "mimic.meshTrustedSchedulers" -}}
+{{- $names := .Values.mesh.trustedSchedulers -}}
+{{- if not (kindIs "slice" $names) -}}
+{{- fail "mesh.trustedSchedulers must be a list of user names" -}}
+{{- end -}}
+{{- range $names -}}
+{{- if not (and (kindIs "string" .) (trim (. | toString))) -}}
+{{- fail (printf "mesh.trustedSchedulers: %s is not a user name" (toJson .)) -}}
+{{- end -}}
+{{- end -}}
+{{ toJson $names }}
+{{- end -}}
+
 {{/* The Secret holding the TLS seed the per-deployment root CAs derive from (spec §5). */}}
 {{- define "mimic.tlsCaSecret" -}}
 {{ .Release.Name }}-tls-ca
+{{- end -}}
+
+{{/* The Secret holding the authority that signs the mesh certificates (spec §7.13). */}}
+{{- define "mimic.meshCaSecret" -}}
+{{ .Release.Name }}-mesh-ca
+{{- end -}}
+
+{{/*
+MIMIC_MESH_TLS (spec §7.13 "Values that are not delivered"): only off today. YAML reads off without quotes as
+false. The check does not depend on mesh.enabled.
+*/}}
+{{- define "mimic.meshTlsMode" -}}
+{{- $mode := toString .Values.mesh.tls.mode -}}
+{{- if has $mode (list "permissive" "strict") -}}
+{{- fail (printf "mesh.tls.mode %s is not delivered yet: the value must be off" $mode) -}}
+{{- else if not (has $mode (list "off" "false")) -}}
+{{- fail (printf "mesh.tls.mode must be off, not %q" $mode) -}}
+{{- end -}}
+off
+{{- end -}}
+
+{{/* MIMIC_MESH_TRUST_DOMAIN (spec §10.2): the names that the controller accepts. */}}
+{{- define "mimic.meshTrustDomain" -}}
+{{- $name := toString .Values.mesh.tls.trustDomain -}}
+{{- if not (regexMatch "^[a-z0-9._-]{1,253}$" $name) -}}
+{{- fail (printf "mesh.tls.trustDomain must be 1 to 253 characters of a-z, 0-9, ., - and _, not %q" $name) -}}
+{{- end -}}
+{{ $name }}
 {{- end -}}
 
 {{/*

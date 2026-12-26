@@ -14,7 +14,7 @@ coordinate across concurrent sessions and alternating quota handoffs on `mimic`.
   file-ownership boundaries, and explicit model tiers (`docs/agents/model-allocation.md`).
 - **One writer per branch and per Git worktree at a time.** Never let two sessions or sub-agents
   silently edit the same file or share a mutable working directory.
-- **At most two concurrent implementation writers** at once (existing mimic rule from 2026-11-28),
+- **At most three concurrent implementation writers** at once (maintainer decision of 2026-12-10),
   each in its own worktree under `.claude/worktrees/<id>` (shared worktree root ignored by
   `.gitignore` and `.git/info/exclude`) or an Antigravity `Workspace: "share"` / `"branch"`
   workspace.
@@ -105,9 +105,9 @@ Expected normal lifecycle:
 - **Uncommitted changes found in a worktree**: treat them as active work from another session.
   Never `git reset --hard`, `git checkout -- .`, or `git clean -fd`. Inspect `git diff` and
   consult the handover file or ask the maintainer before modifying.
-- **Root checkout rule**: Keep `/home/master/mock-server` clean (historically kept on detached
+- **Root checkout rule**: Keep the root checkout clean (historically kept on detached
   `origin/main` as a read reference while feature work runs in `.claude/worktrees/<id>`). Never
-  switch branches in `/home/master/mock-server` while sub-agents or parallel sessions reference it.
+  switch branches in the root checkout while sub-agents or parallel sessions reference it.
 - **Ownership transfer**: Explicit ownership changes happen by updating `Active owner` and
   `Status` in the task's handover file (and pushing the branch tip when changing machines).
 

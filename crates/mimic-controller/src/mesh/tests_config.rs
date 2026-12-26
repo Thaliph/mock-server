@@ -87,6 +87,27 @@ fn msh_18_an_invalid_value_is_refused_naming_the_variable() {
 }
 
 #[test]
+fn mtl_49_the_trust_domain_has_a_default_and_bounds() {
+    let read = |name: &str| parse(&[("MIMIC_MESH_TRUST_DOMAIN", name)]);
+    assert_eq!(
+        parse(&[]).unwrap().trust_domain.to_string(),
+        "cluster.local"
+    );
+    let longest = "a".repeat(253);
+    for name in ["prod-eu.mesh_1.example", "a", &longest] {
+        assert_eq!(read(name).unwrap().trust_domain.to_string(), name);
+    }
+    // Also with the mesh off: a wrong value is found before the mesh is on.
+    let off = [("MIMIC_MESH", "off"), ("MIMIC_MESH_TRUST_DOMAIN", "A")];
+    assert!(parse(&off).is_err());
+    let long = "a".repeat(254);
+    for name in [&long, "Mesh", "a/b", "a:1", "a b", "spiffe://a", "a\n"] {
+        let error = read(name).expect_err(name);
+        assert!(error.contains("MIMIC_MESH_TRUST_DOMAIN"), "{error}");
+    }
+}
+
+#[test]
 fn msh_39_stale_after_and_startup_wait_for_the_sidecars() {
     let c = parse(&[]).expect("defaults");
     assert_eq!(c.stale_after, Duration::from_secs(60));
@@ -135,4 +156,25 @@ fn msh_83_the_watch_isolation_variables_have_defaults_and_bounds() {
         let error = parse(&[(var, value)]).expect_err(&format!("{var}={value} was accepted"));
         assert!(error.contains(var), "{var}={value}: {error}");
     }
+}
+
+#[test]
+fn mtl_49_a_mode_that_is_not_delivered_is_refused() {
+    let mode = |value| parse(&[("MIMIC_MESH_TLS", value)]).map(|c| c.enabled);
+    assert_eq!(mode("off"), Ok(true));
+    for value in ["permissive", "strict"] {
+        assert_eq!(
+            mode(value).unwrap_err(),
+            format!("MIMIC_MESH_TLS={value:?}: not delivered yet, expected off")
+        );
+    }
+    for value in ["on", "OFF", "false", " off"] {
+        assert_eq!(
+            mode(value).unwrap_err(),
+            format!("MIMIC_MESH_TLS={value:?}: expected off")
+        );
+    }
+    // Also with the mesh off.
+    let off = parse(&[("MIMIC_MESH", "off"), ("MIMIC_MESH_TLS", "strict")]);
+    assert!(off.unwrap_err().contains("not delivered yet"));
 }

@@ -25,7 +25,7 @@ docker buildx build --platform "linux/$arch" --target external --output "type=lo
 dir=$work/$name
 mkdir -p "$dir" "$out"
 install -m 0755 "$work/bin/mimic-sidecar" "$work/bin/mimic-init" "$dir/"
-install -m 0644 deploy/vm/mimic-redirect.service deploy/vm/mimic-sidecar.service \
+install -m 0644 deploy/vm/mimic-redirect.service deploy/vm/mimic-sidecar.{service,socket} deploy/vm/mimic-ports.service \
   deploy/vm/mimic-app.conf deploy/vm/mimic.env.example "$dir/"
 
 host=$(uname -m)

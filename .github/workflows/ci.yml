@@ -7,14 +7,16 @@ name: ci
 #               commit, and an empty diff set every gate.
 #   lint ──▶ test                (in parallel:)
 #   lint ──▶ image ──▶ e2e        e2e waits for the image and the chart stage, not for the tests
+#   image ──▶ e2e-compose         Docker Compose with no cluster, on Docker Engine and on rootless Podman (DCP-19)
 #   lint ──▶ vm-archive           the release archive of a VM, amd64 and arm64, unsigned (VM-15)
+#            vm-archive ──▶ vm-boot   the amd64 archive in a booted VM, on its own path gate (#860)
 #   chart ─────────────────────▲   (e2e-load and e2e-autoscaling run with e2e)
 #   lint ──▶ codeql-rust
 #   hooks, docs, security (cargo deny, zizmor); supply chain (cooldown, vendored-ui, dependency-review, gitleaks, trivy-config, codeql-actions)
 #   lint ──▶ fuzz (a matrix: HTTP/1 codec, held request head and connection detection `detect_diff`, spec
 #                 PRX-28, ADM-36, PRX-34; its gate is the codec, proxy.rs, proxy/tls.rs, mesh::refusal,
 #                 mesh::reason, load::answer and load::summary paths)
-#        └─▶ fuzz-discovery (a matrix: recorder, egress set, asset file, mock, load plan and gRPC codec, spec DSC-23, PUL-20, MCK-20, LDT-18, GRP-10, MSH-13, MSH-66, RTY-07; same rule for their own paths)
+#        └─▶ fuzz-discovery (a matrix: recorder, egress set, asset file, mock, load plan, gRPC codec and mesh certificate, spec DSC-23, PUL-20, MCK-20, LDT-18, GRP-10, MSH-13, MSH-66, RTY-07, MTL-21; same rule for their own paths)
 # `ci-ok` sums them up; it is the only required check on main. It accepts a skipped job only when that
 # job's gate is off, and never a skipped job of the ungated ones (gitleaks, dependency-review).
 #
@@ -75,6 +77,8 @@ jobs:
       gate_e2e: ${{ steps.plan.outputs.gate_e2e }}
       gate_e2e_load: ${{ steps.plan.outputs.gate_e2e_load }}
       gate_e2e_autoscaling: ${{ steps.plan.outputs.gate_e2e_autoscaling }}
+      gate_vm_boot: ${{ steps.plan.outputs.gate_vm_boot }}
+      gate_e2e_compose: ${{ steps.plan.outputs.gate_e2e_compose }}
       gate_fuzz_http1: ${{ steps.plan.outputs.gate_fuzz_http1 }}
       gate_fuzz_discovery: ${{ steps.plan.outputs.gate_fuzz_discovery }}
     steps:
@@ -157,7 +161,7 @@ jobs:
     # Valkey: the image of the chart (values.yaml valkey.image), published by publish-valkey (#570).
     services:
       valkey:
-        image: ghcr.io/thaliph/mimic-valkey:20261202-cc1b781@sha256:80be63306e1f7dbf83e0b16b95f7d0d25aa6af71d3ead62c14f512a3d048fcd9
+        image: ghcr.io/thaliph/mimic-valkey:20261221-5bacb38@sha256:a5c33f94a3db3b9317f42e4b226a0859d969fe9130b2af219b30e0064b28f0f8
         ports:
           - 6379:6379
         options: >-
@@ -539,6 +543,39 @@ jobs:
         run: |
           scripts/build-external-archive.sh "$ARCH" dist
           scripts/check-external-archive.sh dist/mimic-external-*-linux-"$ARCH".tar.gz
+      - if: matrix.arch == 'amd64' && needs.changes.outputs.gate_vm_boot == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vm-archive
+          path: dist/
+          retention-days: 1
+
+  vm-boot:
+    # #860: the units and the binaries of the archive in a booted Debian 13 VM, installed as docs/wiki/VM.md says.
+    # QEMU runs in a rootless Podman container with /dev/kvm (scripts/vm-run.sh).
+    needs: [changes, vm-archive]
+    if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_vm_boot == 'true' && needs.vm-archive.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vm-archive
+          path: dist
+      - name: Let the runner user open /dev/kvm
+        run: |
+          echo 'KERNEL=="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+      - run: scripts/e2e-vm-boot.sh dist/mimic-external-*-linux-amd64.tar.gz
+      - if: failure()
+        run: cat target/vm/console.log
 
   e2e:
     name: e2e (${{ matrix.suite }}, ${{ matrix.k8s.name }})
@@ -739,9 +776,55 @@ jobs:
           CLUSTER: mimic-vm
           SKIP_BUILD: "1"
 
-  # Path filters for the fuzz jobs (spec PRX-28, DSC-23, PUL-20, MCK-20, LDT-18, ADM-36): the gates come
+  # Path filters for the fuzz jobs (spec PRX-28, DSC-23, PUL-20, MCK-20, LDT-18, ADM-36, MTL-21): the gates come
   # from scripts/ci_plan.py, which lists the paths of each target (the codec, the discovery, mock and
-  # load modules, and the fuzz crate).
+  # load modules, the crate mimic-mesh-tls, and the fuzz crate).
+  e2e-compose:
+    # DCP-13 to DCP-23 (#585): the local mode with Docker Compose, with no cluster. The Podman of the runner image is older
+    # than 6, so that leg runs in a Fedora VM (scripts/vm-run.sh: QEMU in a rootless container with /dev/kvm).
+    name: e2e-compose (${{ matrix.runtime }})
+    needs: [changes, image]
+    if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_e2e_compose == 'true' && needs.image.result == 'success' }}
+    strategy:
+      fail-fast: true
+      matrix:
+        runtime: [docker, podman]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+      # IMAGE and INIT_IMAGE (workflow env) name the images of the artifact.
+      - name: The suite on Docker Engine
+        if: matrix.runtime == 'docker'
+        env:
+          SKIP_BUILD: "1"
+        shell: bash # with pipefail
+        run: |
+          docker load -i image.tar
+          scripts/e2e-compose.sh | tee suite.log
+      - name: Let the runner user open /dev/kvm
+        if: matrix.runtime == 'podman'
+        run: |
+          echo 'KERNEL=="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+      - name: The suite on rootless Podman, in a VM
+        if: matrix.runtime == 'podman'
+        shell: bash # with pipefail
+        run: scripts/e2e-compose-vm.sh suite image.tar | tee suite.log
+      - name: The tested versions
+        run: grep -m1 -E '^(docker|podman) [0-9]' suite.log >> "$GITHUB_STEP_SUMMARY"
+      - if: failure() && matrix.runtime == 'podman'
+        run: cat target/vm/console.log
+
   fuzz:
     # PRX-28, ADM-36, PRX-34: one job per target (the codec, the held request head with the refusal
     # readers, the detection of a connection): 60 s on a pull request that touches the codec, `proxy.rs`,
@@ -807,7 +890,8 @@ jobs:
   fuzz-discovery:
     # DSC-23, PUL-20, AEX-01, MCK-20, LDT-18: one job per target (the recorder, the egress set, the asset file, the mock, the load plan), so that
     # each has its own time limit and corpus: 60 s on a pull request that touches the discovery
-    # or mock modules, 10 min on the weekly schedule. Skipped otherwise; `ci-ok` accepts that skip,
+    # or mock modules or the crate mimic-mesh-tls (MTL-21), 10 min on the weekly schedule. Skipped
+    # otherwise; `ci-ok` accepts that skip,
     # as its gate is off, and sums the matrix jobs up as one result.
     name: fuzz (${{ matrix.target }})
     needs: [changes, lint]
@@ -817,7 +901,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        target: [discovery, egress, asset, mock, load, grpc, mesh, mesh_head, mesh_strip, gateway]
+        target: [discovery, egress, asset, mock, load, grpc, mesh, mesh_head, mesh_strip, mesh_certificate, gateway, workloads]
     env:
       FUZZ_SECONDS: ${{ github.event_name == 'schedule' && 600 || 60 }}
       TARGET: ${{ matrix.target }}
@@ -867,7 +951,7 @@ jobs:
 
   ci-ok:
     if: always()
-    needs: [changes, lint, test, hooks, docs, chart, security, cooldown, vendored-ui, dependency-review, gitleaks, trivy-config, codeql-rust, codeql-actions, image, vm-archive, e2e, e2e-load, e2e-autoscaling, e2e-journey, e2e-gateway, e2e-vm, fuzz, fuzz-discovery]
+    needs: [changes, lint, test, hooks, docs, chart, security, cooldown, vendored-ui, dependency-review, gitleaks, trivy-config, codeql-rust, codeql-actions, image, vm-archive, vm-boot, e2e, e2e-load, e2e-autoscaling, e2e-journey, e2e-gateway, e2e-vm, e2e-compose, fuzz, fuzz-discovery]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions:
@@ -889,12 +973,14 @@ jobs:
       CODEQL_ACTIONS: ${{ needs.codeql-actions.result }}
       IMAGE: ${{ needs.image.result }}
       VM_ARCHIVE: ${{ needs.vm-archive.result }}
+      VM_BOOT: ${{ needs.vm-boot.result }}
       E2E: ${{ needs.e2e.result }}
       E2E_LOAD: ${{ needs.e2e-load.result }}
       E2E_AUTOSCALING: ${{ needs.e2e-autoscaling.result }}
       E2E_JOURNEY: ${{ needs.e2e-journey.result }}
       E2E_GATEWAY: ${{ needs.e2e-gateway.result }}
       E2E_VM: ${{ needs.e2e-vm.result }}
+      E2E_COMPOSE: ${{ needs.e2e-compose.result }}
       FUZZ: ${{ needs.fuzz.result }}
       FUZZ_DISCOVERY: ${{ needs.fuzz-discovery.result }}
       # The gates, as the change set them ("true" or "false"); a gate is "" when `changes` failed.
@@ -912,7 +998,9 @@ jobs:
       GATE_IMAGE: ${{ needs.changes.outputs.gate_image }}
       GATE_E2E: ${{ needs.changes.outputs.gate_e2e }}
       GATE_E2E_LOAD: ${{ needs.changes.outputs.gate_e2e_load }}
+      GATE_E2E_COMPOSE: ${{ needs.changes.outputs.gate_e2e_compose }}
       GATE_E2E_AUTOSCALING: ${{ needs.changes.outputs.gate_e2e_autoscaling }}
+      GATE_VM_BOOT: ${{ needs.changes.outputs.gate_vm_boot }}
       GATE_FUZZ_HTTP1: ${{ needs.changes.outputs.gate_fuzz_http1 }}
       GATE_FUZZ_DISCOVERY: ${{ needs.changes.outputs.gate_fuzz_discovery }}
     steps:
@@ -949,13 +1037,15 @@ jobs:
           check codeql-actions "$CODEQL_ACTIONS" "$GATE_CODEQL_ACTIONS"
           check image "$IMAGE" "$GATE_IMAGE"
           check vm-archive "$VM_ARCHIVE" "$GATE_IMAGE"
+          check vm-boot "$VM_BOOT" "$GATE_VM_BOOT"
           check e2e "$E2E" "$GATE_E2E"
           check e2e-load "$E2E_LOAD" "$GATE_E2E_LOAD"
           check e2e-autoscaling "$E2E_AUTOSCALING" "$GATE_E2E_AUTOSCALING"
           check e2e-journey "$E2E_JOURNEY" "$GATE_E2E"
           check e2e-gateway "$E2E_GATEWAY" "$GATE_E2E"
           check e2e-vm "$E2E_VM" "$GATE_E2E"
+          check e2e-compose "$E2E_COMPOSE" "$GATE_E2E_COMPOSE"
           check fuzz "$FUZZ" "$GATE_FUZZ_HTTP1"
           check fuzz-discovery "$FUZZ_DISCOVERY" "$GATE_FUZZ_DISCOVERY"
-          echo "gates: lint=$GATE_LINT test=$GATE_TEST hooks=$GATE_HOOKS docs=$GATE_DOCS chart=$GATE_CHART security=$GATE_SECURITY cooldown=$GATE_COOLDOWN vendored-ui=$GATE_VENDORED_UI trivy-config=$GATE_TRIVY_CONFIG codeql-rust=$GATE_CODEQL_RUST codeql-actions=$GATE_CODEQL_ACTIONS image=$GATE_IMAGE e2e=$GATE_E2E e2e-load=$GATE_E2E_LOAD e2e-autoscaling=$GATE_E2E_AUTOSCALING fuzz=$GATE_FUZZ_HTTP1 fuzz-discovery=$GATE_FUZZ_DISCOVERY"
+          echo "gates: lint=$GATE_LINT test=$GATE_TEST hooks=$GATE_HOOKS docs=$GATE_DOCS chart=$GATE_CHART security=$GATE_SECURITY cooldown=$GATE_COOLDOWN vendored-ui=$GATE_VENDORED_UI trivy-config=$GATE_TRIVY_CONFIG codeql-rust=$GATE_CODEQL_RUST codeql-actions=$GATE_CODEQL_ACTIONS image=$GATE_IMAGE e2e=$GATE_E2E e2e-load=$GATE_E2E_LOAD e2e-autoscaling=$GATE_E2E_AUTOSCALING e2e-compose=$GATE_E2E_COMPOSE vm-boot=$GATE_VM_BOOT fuzz=$GATE_FUZZ_HTTP1 fuzz-discovery=$GATE_FUZZ_DISCOVERY"
           exit "$fail"

@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,6 +15,7 @@ use mimic_core::discovery::redact::Redactor;
 use mimic_core::discovery::report::{Direction as CoreDirection, Exchange, Limits, Report, Via};
 use mimic_core::discovery::scope::ScopeKey;
 use mimic_core::proxy::tls::Exclusions;
+use mimic_runtime::config::Env;
 use mimic_runtime::metrics::Metrics;
 use mimic_sidecar::discovery::{CaptureBudget, Tap};
 use mimic_sidecar::egress::Snapshot;
@@ -160,6 +161,10 @@ pub struct Options {
     pub tls: Option<TlsSetup>,
     /// `MIMIC_MOCK_PASSTHROUGH`.
     pub passthrough: &'static str,
+    /// `MIMIC_DISCOVERY_REDACT_NAMES`, one name.
+    pub redact: Option<&'static str>,
+    /// The role `external`.
+    pub external: bool,
     /// The stall of an incomplete protocol prefix and of a mocked connection.
     pub stall: Option<Duration>,
     pub dest: Dest,
@@ -182,6 +187,8 @@ pub struct Options {
     /// The original destination of each connection, instead of `dst` (default the rig's
     /// destination).
     pub original: Option<OriginalDst>,
+    /// An external sidecar with no saved mode and no `MIMIC_MODE` (`mode` is not used).
+    pub mode_unset: bool,
 }
 
 /// A destination that counts the connections it accepts.
@@ -280,6 +287,8 @@ pub async fn rig_with(
     let Options {
         tls,
         passthrough,
+        redact,
+        external,
         stall,
         dest,
         discovery,
@@ -291,6 +300,7 @@ pub async fn rig_with(
         tcp,
         state_file,
         original: mapped,
+        mode_unset,
     } = options;
     let (dst, accepted, received, closed) = destination(dest).await;
     let dst = fixed.unwrap_or(dst);
@@ -300,8 +310,23 @@ pub async fn rig_with(
         mode: start.unwrap_or(Mode::Mock),
         factor,
         tcp: tcp.unwrap_or_default(),
+        passthrough: Exclusions::parse(passthrough).unwrap(),
+        external,
+        redact_names: redact.map(String::from).into_iter().collect(),
+        exclusions: Exclusions::parse(tls.as_ref().map_or("", |t| t.exclude)).unwrap(),
         state_file: state_file.unwrap_or_default(),
         ..ModeConfig::default()
+    };
+    let config = if mode_unset {
+        ModeConfig {
+            external: true,
+            factor,
+            passthrough: config.passthrough,
+            state_file: config.state_file,
+            ..ModeConfig::from_env(&Env::default(), Path::new("")).unwrap()
+        }
+    } else {
+        config
     };
     let mode = ModeState::start(&config, &mut metrics).await;
     let snapshot = Snapshot::new(mode.clone());
@@ -327,13 +352,14 @@ pub async fn rig_with(
         .with_mock(mock.clone());
     if let Some(tls) = tls {
         let metrics = TlsMetrics::register(&mut metrics);
-        shared = shared.with_tls(Interception::new(
+        let tls = Interception::new(
             Exclusions::parse(tls.exclude).unwrap(),
             tls.ca,
             Vec::<PathBuf>::new(),
             trust.unwrap_or_default(),
             metrics,
-        ));
+        );
+        shared = shared.with_tls(tls.following(mode.clone()));
     }
     if let Some(stall) = stall {
         shared = shared.with_detect_stall(stall);

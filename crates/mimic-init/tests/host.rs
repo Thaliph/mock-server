@@ -248,6 +248,10 @@ fn vm_03_missing_or_failing_nft_logs_one_error_and_exits_1() {
         .filter(|v| v["level"] == "ERROR")
         .collect();
     assert_eq!(errs2.len(), 1);
+    assert_eq!(
+        errs2[0]["error"],
+        "nft failed: exit status: 1: Error: Operation not permitted"
+    );
     assert!(!stdout2.contains("redirection removed"));
 
     // 3. nft exits 1 on install
@@ -262,5 +266,9 @@ fn vm_03_missing_or_failing_nft_logs_one_error_and_exits_1() {
         .filter(|v| v["level"] == "ERROR")
         .collect();
     assert_eq!(errs3.len(), 1);
+    assert_eq!(
+        errs3[0]["error"],
+        "nft failed: exit status: 1: Error: syntax error"
+    );
     assert!(!stdout3.contains("redirection installed"));
 }

@@ -9,6 +9,8 @@ publish.workspace = true
 [dependencies]
 mimic-core = { path = "../mimic-core" }
 mimic-runtime = { path = "../mimic-runtime" }
+nix = { version = "0.32.0", default-features = false, features = ["signal"] }
+rustix = { version = "1.1.6", features = ["thread"] }
 tracing = "0.1.44"
 
 [lints]

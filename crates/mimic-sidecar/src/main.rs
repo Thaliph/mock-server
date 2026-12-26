@@ -16,8 +16,10 @@ use mimic_sidecar::discovery::{Discovery, DiscoveryConfig, ShipConfig};
 use mimic_sidecar::egress::{EgressConfig, EgressMetrics, Puller, Snapshot};
 use mimic_sidecar::gateway::{self, config::Role};
 use mimic_sidecar::limits;
+use mimic_sidecar::listen_fds::{self, Passed};
 use mimic_sidecar::listener::{self, Direction, Shared, TunnelConfig, TunnelMetrics};
 use mimic_sidecar::load::{LoadConfig, Marker};
+use mimic_sidecar::mesh::certificate::{self, CertificateClient, CertificateState};
 use mimic_sidecar::mesh::{Follower, MeshConfig, MeshState};
 use mimic_sidecar::mock::Mock;
 use mimic_sidecar::mode::{ModeConfig, ModeState};
@@ -34,6 +36,9 @@ const DEFAULT_ADMIN: SocketAddr =
 
 fn main() -> ExitCode {
     if let Some(code) = mimic_runtime::version_flag(BINARY, VERSION) {
+        return code;
+    }
+    if let Some(code) = mimic_runtime::ready_flag(BINARY, DEFAULT_ADMIN) {
         return code;
     }
     let env = Env::from_os();
@@ -53,6 +58,15 @@ fn main() -> ExitCode {
     };
     let (probes, tls, discovery, ship, egress, mode, pod, load, mesh, external) = match role {
         Role::External => {
+            // First: it must see the descriptors as systemd passed them.
+            let sockets = match listen_fds::take(&env, &tunnel, listener::pod_has_ipv6()) {
+                Ok(sockets) => sockets,
+                Err(e) => return mimic_runtime::config_failure(BINARY, &e),
+            };
+            let env = match tls::with_controller_ca_file(&env) {
+                Ok(env) => env,
+                Err(e) => return mimic_runtime::config_failure(BINARY, &e),
+            };
             if let Err(e) = validate_external(&env) {
                 return mimic_runtime::config_failure(BINARY, &e);
             }
@@ -91,7 +105,10 @@ fn main() -> ExitCode {
                 None,
                 None,
                 MeshConfig::default(),
-                Some(ExternalOpts { notify_socket }),
+                Some(ExternalOpts {
+                    notify_socket,
+                    sockets,
+                }),
             )
         }
         Role::Sidecar => {
@@ -167,6 +184,8 @@ fn main() -> ExitCode {
 
 struct ExternalOpts {
     notify_socket: Option<OsString>,
+    /// The proxy listeners that systemd passed.
+    sockets: Option<Passed>,
 }
 
 #[tokio::main]
@@ -175,7 +194,7 @@ async fn run(
     tunnel: TunnelConfig,
     probes: Probes,
     tls: TlsConfig,
-    (discovery, ship, egress, mode, pod): (
+    (discovery, ship, egress, mut mode, pod): (
         DiscoveryConfig,
         ShipConfig,
         EgressConfig,
@@ -195,6 +214,7 @@ async fn run(
     let ca_metrics = CaMetrics::register(&mut metrics);
     let tls_metrics = TlsMetrics::register(&mut metrics);
     let redactor = discovery.redactor();
+    mode.redact_names = discovery.redact_names.clone();
     let discovery = Discovery::start(&discovery, pod)?;
     discovery.register(&mut metrics);
     let shipper = discovery.shipper(ship).map_err(std::io::Error::other)?;
@@ -202,7 +222,10 @@ async fn run(
     egress_metrics.register(&mut metrics);
     let max_pending = mode.max_pending;
     let passthrough = mode.passthrough.clone();
+    mode.exclusions = tls.exclusions.clone();
+    mode.external = external.is_some();
     let mode = ModeState::start(&mode, &mut metrics).await;
+    discovery.follow(mode.clone());
     // With the mesh off nothing of it exists: no state, no metric, no classification.
     let mesh_state = if mesh.enabled {
         let state = MeshState::new(&mesh);
@@ -211,6 +234,17 @@ async fn run(
         Some(state)
     } else {
         None
+    };
+    let certificate = mesh.enabled.then(|| {
+        let state = CertificateState::new(mesh.tls);
+        state.register(&mut metrics);
+        state
+    });
+    let certificates = match &certificate {
+        Some(state) => {
+            CertificateClient::new(&mesh, state.clone()).map_err(std::io::Error::other)?
+        }
+        None => None,
     };
     let follower = match &mesh_state {
         Some(state) => {
@@ -221,7 +255,7 @@ async fn run(
     // In mode `none` nothing is recorded (spec §3).
     let recording = mode.recording();
     let load = load.map(|config| Marker::new(config, mode.clone(), &mut metrics));
-    let snapshot = Snapshot::new(mode);
+    let snapshot = Snapshot::new(mode.clone());
     snapshot
         .restore(&egress.state_file, egress.max_bytes, &egress_metrics)
         .await;
@@ -234,7 +268,7 @@ async fn run(
     mock.register(&mut metrics);
     mock.set_passthrough(passthrough);
     let external_target = external.as_ref().and_then(|_| egress.target.clone());
-    let notify_socket = external.and_then(|e| e.notify_socket);
+    let (notify_socket, sockets) = external.map_or((None, None), |e| (e.notify_socket, e.sockets));
     let puller =
         Puller::new(egress, egress_metrics, snapshot.clone()).map_err(std::io::Error::other)?;
     let metrics = Arc::new(metrics);
@@ -251,14 +285,23 @@ async fn run(
         tls::SYSTEM_STORES.iter().map(Into::into).collect(),
         tls.trust_dir.clone(),
         tls_metrics,
-    );
+    )
+    .following(mode.clone());
 
     // The listeners are bound before the admin listener serves, so `/readyz` answers 200 only
     // once they accept connections.
     listener::raise_fd_limit();
-    let ipv6 = listener::pod_has_ipv6();
-    let inbound = listener::bind_all(Direction::Inbound, &tunnel.inbound, ipv6)?;
-    let outbound = listener::bind_all(Direction::Outbound, &tunnel.outbound, ipv6)?;
+    let from_systemd = sockets.is_some();
+    let (inbound, outbound) = match sockets {
+        Some(sockets) => sockets.into_listeners()?,
+        None => {
+            let ipv6 = listener::pod_has_ipv6();
+            (
+                listener::bind_all(Direction::Inbound, &tunnel.inbound, ipv6)?,
+                listener::bind_all(Direction::Outbound, &tunnel.outbound, ipv6)?,
+            )
+        }
+    };
     let bound: Vec<_> = inbound.iter().chain(&outbound).map(|(_, a)| *a).collect();
     let listener = admin::bind(config.admin_addr).await?;
     let mut forbidden = bound.clone();
@@ -292,11 +335,13 @@ async fn run(
             shared.shutdown();
         }
     });
-    for (listener, _) in inbound {
-        listener::spawn_listener(listener, Direction::Inbound, shared.clone());
-    }
-    for (listener, _) in outbound {
-        listener::spawn_listener(listener, Direction::Outbound, shared.clone());
+    let inbound = inbound.into_iter().map(|(l, _)| (l, Direction::Inbound));
+    let outbound = outbound.into_iter().map(|(l, _)| (l, Direction::Outbound));
+    for (listener, direction) in inbound.chain(outbound) {
+        if from_systemd {
+            listener::serve_waiting(&listener, direction, &shared)?;
+        }
+        listener::spawn_listener(listener, direction, shared.clone());
     }
 
     let grace = config.shutdown_grace;
@@ -308,6 +353,10 @@ async fn run(
     if let Some(follower) = follower {
         let stop = shutdown.clone();
         tokio::spawn(follower.run(async move { stop.wait().await }));
+    }
+    if let Some(certificates) = certificates {
+        let stop = shutdown.clone();
+        tokio::spawn(certificates.run(async move { stop.wait().await }));
     }
     if let Some(state) = mesh_state.clone() {
         let stop = shutdown.clone();
@@ -331,8 +380,19 @@ async fn run(
     } else {
         grace
     };
+    // Ready for systemd once the mode is known. In one task with the drain: `READY=1` never follows
+    // `STOPPING=1` (spec §7.11).
+    let known = mode.clone();
     let drain = async {
-        shutdown.clone().wait().await;
+        let mut stop = std::pin::pin!(shutdown.clone().wait());
+        tokio::select! {
+            biased;
+            () = &mut stop => {}
+            () = known.becomes_known() => {
+                send_notify(notify_socket.as_deref(), "READY=1");
+                stop.await;
+            }
+        }
         send_notify(notify_socket.as_deref(), "STOPPING=1");
         let begun = std::time::Instant::now();
         shared.drain(drain_grace).await;
@@ -345,22 +405,30 @@ async fn run(
         }
     };
     // Ready once the listeners accept connections and the first view is in, or has been waited
-    // for (spec §7.9).
+    // for (spec §7.9). An external sidecar, once its mode is known (spec §7.11, #900): the app then
+    // starts after it.
     let readiness = match mesh_state {
         Some(state) => Readiness::new(move || {
             let state = state.clone();
             async move { state.ready() }
         }),
-        None => Readiness::always(),
+        None => Readiness::new(move || {
+            let known = mode.known();
+            async move {
+                known
+                    .then_some(())
+                    .ok_or_else(|| "waiting for the mode".to_string())
+            }
+        }),
     };
     let mut admin_router = admin::router(metrics, readiness)
         .merge(probes::router(Arc::new(probes)))
         .merge(discovery.router())
-        .merge(snapshot.router());
+        .merge(snapshot.router())
+        .merge(certificate::router(certificate));
     if let Some(load) = &load {
         admin_router = admin_router.merge(load.router());
     }
-    send_notify(notify_socket.as_deref(), "READY=1");
     let (served, ()) = tokio::join!(
         admin::serve_until(listener, admin_router, grace, shutdown.clone().wait(),),
         drain

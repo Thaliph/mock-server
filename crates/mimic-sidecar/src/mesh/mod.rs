@@ -4,8 +4,10 @@
 //! balancing of the in-scope cleartext HTTP ones over the pods of the view (spec §7.9).
 
 mod admit;
+pub mod certificate;
 mod dial;
 pub(crate) mod follow;
+pub(crate) mod framing;
 mod gate;
 mod metrics;
 mod pool;
@@ -25,8 +27,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mimic_core::mesh::mirror;
+use mimic_core::mesh::tls::TlsMode;
 use mimic_core::mesh::view::{Limits, View};
+use mimic_core::mesh::{mirror, tls};
 use mimic_runtime::config::{ConfigError, Env};
 use mimic_runtime::metrics::Metrics;
 use prometheus_client::encoding::EncodeLabelSet;
@@ -41,17 +44,20 @@ use signal::Signals;
 pub(crate) use admit::{Admitter, Slot};
 pub use follow::Follower;
 pub(crate) use gate::{Gate, Progress};
+pub(crate) use metrics::{INVALID_BACKEND, NO_BACKEND, REDIRECT_BACKEND};
 pub(crate) use pool::Protocol;
 pub use replay::{Replay, ReplayBudget};
 pub(crate) use router::{Backend, Router};
 #[cfg(test)]
 pub(crate) use serve::take_examined;
 pub(crate) use serve::{
-    Ended, Head, MeshBody, REFUSAL_LINGER, REFUSED, RouteExec, Serving, answer, execute_route,
-    field_list, head_kind, own_answer, request_parts, serve, strip_headers, strip_hop_by_hop,
+    Ended, Head, MeshBody, REFUSAL_LINGER, REFUSED, RouteExec, Serving, answer, count_request,
+    execute_route, field_list, head_kind, own_answer, redirect_answer, request_parts, serve,
+    strip_headers, strip_hop_by_hop,
 };
 
 const MESH_VAR: &str = "MIMIC_MESH";
+const TLS_VAR: &str = "MIMIC_MESH_TLS";
 pub(crate) const STALE_VAR: &str = "MIMIC_MESH_STALE_AFTER";
 const STARTUP_VAR: &str = "MIMIC_MESH_STARTUP_WAIT";
 const SERVICES_VAR: &str = "MIMIC_MESH_MAX_SERVICES";
@@ -80,6 +86,8 @@ pub const DEFAULT_OPAQUE_PORTS: [u16; 10] = [25, 587, 3306, 4444, 5432, 6379, 93
 pub struct MeshConfig {
     /// `MIMIC_MESH`: `off` (also unset) pulls no view and classifies nothing.
     pub enabled: bool,
+    /// `MIMIC_MESH_TLS`: the mode of the mesh connections at the start (spec §7.13 "Start").
+    pub tls: TlsMode,
     /// `MIMIC_MESH_STALE_AFTER`.
     pub stale_after: Duration,
     /// `MIMIC_MESH_STARTUP_WAIT`.
@@ -136,6 +144,7 @@ impl Default for MeshConfig {
     fn default() -> MeshConfig {
         MeshConfig {
             enabled: false,
+            tls: TlsMode::Off,
             stale_after: Duration::from_secs(60),
             startup_wait: Duration::from_secs(2),
             limits: Limits::default(),
@@ -171,6 +180,12 @@ impl MeshConfig {
                 return Err(ConfigError::invalid(MESH_VAR, other, "expected on or off"));
             }
         };
+        let tls = match env.optional(TLS_VAR) {
+            None => TlsMode::Off,
+            Some(value) => value
+                .parse()
+                .map_err(|expected: &str| ConfigError::invalid(TLS_VAR, value, expected))?,
+        };
         let limits = Limits {
             max_services: number(env, SERVICES_VAR, defaults.limits.max_services, 100_000)?,
             max_endpoints: number(env, ENDPOINTS_VAR, defaults.limits.max_endpoints, 1_000_000)?,
@@ -183,6 +198,7 @@ impl MeshConfig {
         };
         Ok(MeshConfig {
             enabled,
+            tls,
             stale_after: duration(
                 env,
                 STALE_VAR,
@@ -359,9 +375,7 @@ pub(crate) fn size(
 /// times `factor` (0.5 to 1, a random number in the client), never below 1 s.
 pub fn retry_delay(failures: u32, factor: f64) -> Duration {
     let base = 1u64 << failures.min(5);
-    Duration::from_secs(base.min(30))
-        .mul_f64(factor.clamp(0.5, 1.0))
-        .max(Duration::from_secs(1))
+    tls::retry_delay(Duration::from_secs(base.min(30)), factor, None).max(Duration::from_secs(1))
 }
 
 /// What a lookup of an original destination says.

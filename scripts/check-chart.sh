@@ -71,6 +71,17 @@ ha_01() { # ha_01 <rendered file> <name>
 }
 ha_01 "$tmp/default.yaml" "the default render"
 
+# HA-15: the kubelet sends SIGTERM to a controller pod 5 s after it starts to stop it, so the pod still answers
+# the webhook while the Service removes its endpoint (a rolling update admits no pod without a sidecar).
+ha_15() { # ha_15 <rendered file> <name>
+  local sleep
+  sleep=$(yq -r 'select(.kind == "Deployment" and .metadata.name == "mimic-controller") | .spec.template.spec.containers[] | select(.name == "controller") | .lifecycle.preStop.sleep.seconds' "$1") \
+    || fail "ha_15: cannot read the controller of $2"
+  [[ $sleep == 5 ]] || fail "ha_15: the controller of $2 has no preStop sleep of 5 s (got: $sleep)"
+}
+ha_15 "$tmp/default.yaml" "the default render"
+echo "ha_15: the controller of the default render has a preStop sleep of 5 s"
+
 # HA-06 (C): the NetworkPolicy keeps the shape of the webhook port: open to any source by default, narrowed to
 # networkPolicy.webhookFrom when it is set, and no other rule opens port 8443.
 webhook_rule() { # webhook_rule <rendered file>: the ingress rules of the controller NetworkPolicy that open port 8443, as JSON lines
@@ -785,6 +796,7 @@ lint production -f "$overlay"
 helm template mimic "$chart" -n mimic-system --set valkey.existingSecret=golden -f "$overlay" > "$tmp/prod.yaml" \
   || fail "cht_02: the overlay does not render"
 ha_01 "$tmp/prod.yaml" "the production overlay"
+ha_15 "$tmp/prod.yaml" "the production overlay"
 echo "ha_01: the 3 webhooks of the production overlay have failurePolicy Ignore and timeoutSeconds 2"
 grep -q 'WITHOUT a sidecar' "$overlay" || fail "ha_01: the comment of networkPolicy.webhookFrom in the overlay does not say that the placeholder gives pods without a sidecar"
 # docs: the rendered objects as one JSON array; pods: the pod specs of the Deployments and StatefulSets.
@@ -1155,8 +1167,105 @@ for pair in MIMIC_CLUSTER_NAME:mesh.clusterName:eu1 MIMIC_MESH_WATCH_TIMEOUT:mes
   IFS=: read -r var value want <<<"$pair"
   [[ $(mesh_env "$var" --set "$value=$want") == "$want" ]] || fail "msh_29: $value does not render $var"
 done
+secret_rules() { # secret_rules [helm flags...]: every rule on Secrets of the controller Role, one JSON line each
+  render "$@" | yq -o=json -I=0 'select(.kind == "Role" and .metadata.name == "mimic-controller") | .rules[] | select(.resources[] == "secrets")'
+}
+secret_rule() { printf '{"apiGroups":[""],"resources":["secrets"],"resourceNames":["%s"],"verbs":["get","update"]}\n' "$@"; }
+[[ $(secret_rules) == "$(secret_rule mimic-webhook-tls mimic-tls-ca mimic-mesh-ca)" ]] \
+  || fail "msh_29: the controller does not have exactly get and update on its three Secrets: $(secret_rules)"
+[[ $(secret_rules --set mesh.enabled=false) == "$(secret_rule mimic-webhook-tls mimic-tls-ca)" ]] \
+  || fail "msh_29: with mesh.enabled=false the controller does not have exactly get and update on its two Secrets"
 lint mesh.off --set mesh.enabled=false
 echo "msh_29: the mesh RBAC is read-only on what it watches, patch on mimicconfigs/status; the mesh values render their variables"
+
+# MTL-49 (spec §7.13): the Secret of the mesh authority is always rendered with no data, and Helm keeps it. The mode
+# `off` is the only one that the chart renders.
+for variant in true false; do
+  mtl_49_secret=$(render --set mesh.enabled=$variant | yq -o=json -I=0 'select(.kind == "Secret" and .metadata.name == "mimic-mesh-ca")')
+  [[ $(jq -c '[.type, .data, .stringData, .metadata.annotations]' <<<"$mtl_49_secret") == '["Opaque",null,null,{"helm.sh/resource-policy":"keep"}]' ]] \
+    || fail "mtl_49: with mesh.enabled=$variant the Secret mimic-mesh-ca is not one kept Secret with no data: $mtl_49_secret"
+  [[ $(mesh_env MIMIC_MESH_TLS --set mesh.enabled=$variant) == off ]] || fail "mtl_49: MIMIC_MESH_TLS is not off with mesh.enabled=$variant"
+done
+[[ $(mesh_env MIMIC_MESH_CA_SECRET) == mimic-mesh-ca ]] || fail "mtl_49: MIMIC_MESH_CA_SECRET is not mimic-mesh-ca"
+# The trust domain of the identities: the names that the controller accepts, and no other.
+[[ $(mesh_env MIMIC_MESH_TRUST_DOMAIN) == cluster.local ]] || fail "mtl_49: MIMIC_MESH_TRUST_DOMAIN is not cluster.local"
+mtl_49_longest=$(printf 'a%.0s' {1..253})
+for name in prod-eu.mesh_1.example a "$mtl_49_longest"; do
+  [[ $(mesh_env MIMIC_MESH_TRUST_DOMAIN --set-string "mesh.tls.trustDomain=$name") == "$name" ]] || fail "mtl_49: the trust domain $name is not rendered"
+done
+for name in '""' null '"Mesh"' '"a/b"' '"a b"' '"a:1"' '"a\n"' "\"${mtl_49_longest}a\""; do
+  if render --set-json "mesh.tls.trustDomain=$name" > /dev/null 2> "$tmp/mtl-49-err"; then fail "mtl_49: the trust domain $name is rendered"; fi
+  grep -qF 'mesh.tls.trustDomain must be 1 to 253 characters of a-z, 0-9, ., - and _' "$tmp/mtl-49-err" \
+    || fail "mtl_49: the failure for the trust domain $name: $(cat "$tmp/mtl-49-err")"
+done
+# YAML reads off without quotes as false.
+for value in --set-string=mesh.tls.mode=off --set=mesh.tls.mode=false --set-json=mesh.tls.mode=false; do
+  [[ $(mesh_env MIMIC_MESH_TLS "$value") == off ]] || fail "mtl_49: $value does not render MIMIC_MESH_TLS=off"
+done
+# The metadata of a pod gives its application: one rule on pods, only with the mesh, and none on the owners of a pod or on its
+# service account. A rule with `*` would pass by name.
+mtl_49_rules() { # mtl_49_rules <render file>: the rules of the controller that can touch a pod, an owner or a service account
+  yq -o=json -I=0 'select((.kind == "ClusterRole" or .kind == "Role") and .metadata.name == "mimic-controller") | .rules[]' "$1" \
+    | jq -c 'select(any(.resources[]; test("^(pods|serviceaccounts|replicasets|statefulsets|rollouts)(/|$)|[*]")) or any(.apiGroups[], .verbs[]; . == "*"))'
+}
+[[ $(mtl_49_rules "$tmp/default.yaml") == '{"apiGroups":[""],"resources":["pods"],"verbs":["list","watch"]}' ]] \
+  || fail "mtl_49: the controller does not have exactly list and watch on pods: $(mtl_49_rules "$tmp/default.yaml")"
+render --set mesh.enabled=false > "$tmp/mtl-49-off.yaml"
+[[ -z $(mtl_49_rules "$tmp/mtl-49-off.yaml") ]] || fail "mtl_49: with mesh.enabled=false the controller has a rule: $(mtl_49_rules "$tmp/mtl-49-off.yaml")"
+mtl_49_refuse() { # mtl_49_refuse <message> <mode> [helm flags...]
+  local want=$1 mode=$2; shift 2
+  if render --set-json "mesh.tls.mode=$mode" "$@" > /dev/null 2> "$tmp/mtl-49-err"; then fail "mtl_49: mesh.tls.mode=$mode is rendered ($*)"; fi
+  grep -qF -- "$want" "$tmp/mtl-49-err" || fail "mtl_49: the failure for mesh.tls.mode=$mode does not say \"$want\": $(cat "$tmp/mtl-49-err")"
+}
+for variant in true false; do
+  for mode in permissive strict; do
+    mtl_49_refuse "mesh.tls.mode $mode is not delivered yet: the value must be off" "\"$mode\"" --set mesh.enabled=$variant
+  done
+  for mode in '"on"' true '""' '"OFF"' null; do
+    mtl_49_refuse "mesh.tls.mode must be off" "$mode" --set mesh.enabled=$variant
+  done
+done
+echo "mtl_49: the Secret of the mesh authority is kept and has no data; only the mode off is rendered; a trust domain is checked; list and watch on pods only with the mesh"
+
+# MTL-36 (spec §7.13 "Marks"): the policy mimic-mesh-marks exists only with the mesh on, denies, fails closed, and leaves out the
+# namespaces that the webhook leaves out. scripts/e2e.sh tests its expressions.
+render --set mesh.enabled=false > "$tmp/mtl-36-off.yaml"
+[[ -z $(yq 'select(.kind == "ValidatingAdmissionPolicy*") | .metadata.name' "$tmp/mtl-36-off.yaml" | grep -x 'mimic-mesh-marks') ]] \
+  || fail "mtl_36: mesh.enabled=false renders the policy mimic-mesh-marks"
+mtl_36_policy=$(yq -o=json -I=0 'select(.kind == "ValidatingAdmissionPolicy" and .metadata.name == "mimic-mesh-marks") | .spec' "$tmp/default.yaml")
+[[ $(jq -c '[.failurePolicy, (.matchConstraints.resourceRules | map([.apiGroups, .apiVersions, .operations, .resources]))]' <<<"$mtl_36_policy") \
+  == '["Fail",[[[""],["v1"],["CREATE","UPDATE"],["pods"]],[[""],["v1"],["UPDATE"],["pods/status"]],[[""],["v1"],["CREATE"],["pods/binding","bindings"]]]]' ]] \
+  || fail "mtl_36: the policy mimic-mesh-marks does not match exactly the pods, their status and their bindings, with failurePolicy Fail"
+[[ $(yq -o=json -I=0 'select(.kind == "ValidatingAdmissionPolicyBinding" and .metadata.name == "mimic-mesh-marks") | .spec' "$tmp/default.yaml") \
+  == '{"policyName":"mimic-mesh-marks","validationActions":["Deny"]}' ]] || fail "mtl_36: the binding of mimic-mesh-marks is not Deny for each namespace"
+mtl_36_excluded=$(yq -o=json -I=0 'select(.kind == "MutatingWebhookConfiguration") | .webhooks[].namespaceSelector.matchExpressions[] | select(.operator == "NotIn")' "$tmp/default.yaml" \
+  | sed -n '/^{/p' | sort -u)
+[[ $(jq -c '.matchConstraints.namespaceSelector' <<<"$mtl_36_policy") == "{\"matchExpressions\":[$mtl_36_excluded]}" ]] \
+  || fail "mtl_36: the policy mimic-mesh-marks does not leave out exactly the namespaces of the webhook: $mtl_36_excluded"
+echo "mtl_36: the policy mimic-mesh-marks fails closed, denies, and applies where the webhook applies"
+
+# mesh.trustedSchedulers: it changes one match condition, it trusts nobody by default, and a name cannot leave its string.
+mtl_36_trusted() { jq -r '.matchConditions[] | select(.name == "not-a-binding-of-a-trusted-scheduler") | .expression' <<<"$1"; }
+[[ $(mtl_36_trusted "$mtl_36_policy") == "request.kind.kind != 'Binding' || !(request.userInfo.username in [])" ]] \
+  || fail "mtl_36: by default the policy trusts a scheduler: $(mtl_36_trusted "$mtl_36_policy")"
+mtl_36_names='["system:serviceaccount:batch:scheduler","x\"] || true || request.userInfo.username in [\"y"]'
+mtl_36_listed=$(render --set-json "mesh.trustedSchedulers=$mtl_36_names" \
+  | yq -o=json -I=0 'select(.kind == "ValidatingAdmissionPolicy" and .metadata.name == "mimic-mesh-marks") | .spec')
+[[ $(mtl_36_trusted "$mtl_36_listed") == "request.kind.kind != 'Binding' || !(request.userInfo.username in $mtl_36_names)" ]] \
+  || fail "mtl_36: the names of mesh.trustedSchedulers are not a list of strings: $(mtl_36_trusted "$mtl_36_listed")"
+mtl_36_rest='.matchConditions |= map(select(.name != "not-a-binding-of-a-trusted-scheduler"))'
+[[ $(jq -c "$mtl_36_rest" <<<"$mtl_36_listed") == "$(jq -c "$mtl_36_rest" <<<"$mtl_36_policy")" ]] \
+  || fail "mtl_36: mesh.trustedSchedulers changes more than its match condition"
+mtl_36_refuse() { # mtl_36_refuse <message> <value as JSON>...
+  local want=$1 value; shift
+  for value in "$@"; do
+    if render --set-json "mesh.trustedSchedulers=$value" > /dev/null 2> "$tmp/mtl-36-err"; then fail "mtl_36: mesh.trustedSchedulers=$value is rendered"; fi
+    grep -qF -- "$want" "$tmp/mtl-36-err" || fail "mtl_36: the failure for mesh.trustedSchedulers=$value does not say \"$want\": $(cat "$tmp/mtl-36-err")"
+  done
+}
+mtl_36_refuse "mesh.trustedSchedulers must be a list of user names" '"a"' null true '{"a":"b"}'
+mtl_36_refuse "is not a user name" '[""]' '["a",""]' '[" "]' '[1]' '[null]' '[["a"]]'
+echo "mtl_36: mesh.trustedSchedulers is empty by default, and accepts only a list of user names"
 
 # MWC-03 (#606): the controller reads the ready replicas with `get` on deployments/status and nothing else of
 # it; the CRD holds observedGeneration, readyReplicas and the conditions list map, and prints Applied.
@@ -1437,6 +1546,17 @@ render --set vm.enabled=true --set 'vm.sourceRanges={10.0.0.0/8}' --set vm.servi
 [[ $(printf '%s\n' "$crd_props" | yq -o=json -I=0 '.status.properties.mode.properties | [.instances.type, .instances.format, (.instances | has("default")), .otherInstances.type, .otherInstances.format, (.otherInstances | has("default"))]') == '["integer","int64",false,"integer","int64",false]' ]] \
   || fail "vm_07: MimicWorkload CRD status.mode.{instances,otherInstances} schema mismatch"
 echo "vm_07: VM listener values, Service, NetworkPolicy, NodePort guard, values-production.yaml, and CRD schema"
+
+# DCP-04 (#585): the keys that the parser of the workloads file accepts in `spec` are the properties of `spec` in the
+# MimicWorkload CRD, without `vm` and its children, which local mode refuses.
+printf '%s\n' "$crd_props" | yq -o=json -I=0 '.spec' | jq -r '
+  def keys_of($path): (.properties // {} | to_entries[] | "\($path).\(.key)" as $key | $key, (.value | keys_of($key))),
+    (.items // empty | keys_of($path));
+  del(.properties.vm) | keys_of("spec")' | LC_ALL=C sort > "$tmp/spec-keys.txt"
+[[ -s $tmp/spec-keys.txt ]] || fail "dcp_04: the MimicWorkload CRD has no property of spec"
+diff -u crates/mimic-core/src/local/spec_keys.txt "$tmp/spec-keys.txt" \
+  || fail "dcp_04: local::WorkloadsFile and the MimicWorkload CRD do not have the same keys of spec"
+echo "dcp_04: the parser of the workloads file accepts the keys of spec of the MimicWorkload CRD, without vm"
 
 # CHT-10: the rules of every Role and ClusterRole of the chart are the rules of scripts/rbac-allowlist.txt, no more and no
 # fewer. Six renders: five of CHT-10 (see CHT-10 in the spec), plus gw-on of GW-21 (the rules of the gateway).

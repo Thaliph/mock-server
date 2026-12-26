@@ -9,24 +9,3 @@ misconfigurations:
     paths:
       - "chart.yaml"
     statement: "patch is limited to the controller's own MutatingWebhookConfiguration, by name (spec §11, INJ-20)"
-
-
-# Vulnerabilities accepted for a limited time. Each entry expires; Trivy reports it again after that date.
-vulnerabilities:
-  # CVE-2026-38754 (HIGH), busybox in the Valkey image (images/valkey): Alpine v3.24 publishes the fix for
-  # x86_64 (1.37.0-r34) but not yet for aarch64 (still 1.37.0-r32), so publish-valkey cannot build a clean
-  # arm64 image. The bug is in the shell's word splitting (ifsbreakup); Valkey runs no shell input from
-  # clients. Approved by the maintainer on 2026-12-17; remove this entry when the image with the aarch64
-  # fix is pinned in values.yaml.
-  - id: CVE-2026-38754
-    expired_at: 2026-12-31
-    statement: "busybox shell word splitting; no client-controlled shell input in the Valkey image; aarch64 fix not yet published by Alpine"
-
-  # CVE-2026-124747 (HIGH), busybox in the Valkey image (images/valkey): Alpine v3.24 publishes the fix for
-  # x86_64 (1.37.0-r35) but not yet for aarch64 (still 1.37.0-r32), so publish-valkey cannot build a clean
-  # arm64 image. The bug is in wget FTP resume; the Valkey image runs no wget or FTP. Approved by the
-  # maintainer on 2026-12-20 (#808); remove this entry together with CVE-2026-38754 once the aarch64 fix is
-  # pinned in values.yaml.
-  - id: CVE-2026-124747
-    expired_at: 2026-12-31
-    statement: "busybox wget FTP resume heap buffer overflow; no wget or FTP in the Valkey image; aarch64 fix not yet published by Alpine"

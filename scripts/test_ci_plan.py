@@ -41,6 +41,8 @@ GATES = [
     "gate_e2e",
     "gate_e2e_load",
     "gate_e2e_autoscaling",
+    "gate_vm_boot",
+    "gate_e2e_compose",
     "gate_fuzz_http1",
     "gate_fuzz_discovery",
 ]
@@ -194,7 +196,7 @@ class Fnd10Classification(unittest.TestCase):
                 "trivy_config",
                 "image",
                 "e2e",
-                "e2e_load",
+                "e2e_load", "e2e_compose",
             )
         )
 
@@ -246,7 +248,7 @@ class Fnd10Classification(unittest.TestCase):
                 "trivy_config",
                 "image",
                 "e2e",
-                "e2e_load",
+                "e2e_load", "e2e_compose",
             )
         )
         self.assertFalse(r["gate_codeql_actions"])
@@ -297,6 +299,27 @@ class Fnd10Classification(unittest.TestCase):
                 self.assertFalse(r["full"])
                 self.assertTrue(r["gate_image"])
 
+    def test_vm_15_boot_inputs_run_the_boot_job_and_its_archive(self):
+        # #860: the harness and the guest scripts open only this gate, and the image gate of the archive that it needs.
+        for path in ("scripts/vm-run.sh", "scripts/e2e-vm-boot.sh", "scripts/vm/boot-guest.sh", "scripts/vm/Dockerfile"):
+            with self.subTest(path=path):
+                self.assertTrue(on(run([path]), "image", "vm_boot"))
+        for path in (
+            "deploy/vm/mimic-redirect.service",
+            "docs/wiki/VM.md",
+            "scripts/build-external-archive.sh",
+            "crates/mimic-init/src/main.rs",
+            "crates/mimic-core/src/redirect.rs",
+            "scripts/e2e/apps/vm_server.py",
+        ):
+            with self.subTest(path=path):
+                r = run([path])
+                self.assertFalse(r["full"])
+                self.assertTrue(r["gate_vm_boot"] and r["gate_image"])
+        for path in ("docs/wiki/Home.md", "deploy/helm/mimic/values.yaml", "crates/mimic-sidecar/src/lib.rs", "scripts/e2e-vm.sh"):
+            with self.subTest(path=path):
+                self.assertFalse(run([path])["gate_vm_boot"])
+
     def test_fnd_10_e2e_scripts_run_the_image_and_e2e_jobs(self):
         for path in ("scripts/e2e/apps/provider.py", "scripts/test_e2e_suites.py", "scripts/e2e-gateway.sh", "scripts/e2e-vm.sh"):
             with self.subTest(path=path):
@@ -304,6 +327,52 @@ class Fnd10Classification(unittest.TestCase):
                 self.assertFalse(r["full"])
                 self.assertTrue(r["gate_e2e"] and r["gate_image"] and r["gate_e2e_load"])
                 self.assertFalse(r["gate_lint"])
+
+    def test_dcp_19_the_compose_inputs_run_the_compose_job_and_the_checks_of_the_example(self):
+        for path in (
+            "examples/docker-compose/compose.mimic.yaml",
+            "examples/docker-compose/mimic/workloads.json",
+            "scripts/e2e-compose.sh",
+            "scripts/e2e-compose-vm.sh",
+            "scripts/e2e/compose/back.yaml",
+            "docs/wiki/Docker-Compose.md",
+        ):
+            with self.subTest(path=path):
+                # docs has scripts/check-release.sh, chart has scripts/check-pins.sh, image has the images of the suite.
+                self.assertTrue(on(run([path]), "docs", "chart", "image", "e2e_compose"))
+        for path in ("crates/mimic-init/src/main.rs", "Dockerfile", "scripts/e2e/apps/service.py"):
+            with self.subTest(path=path):
+                self.assertTrue(run([path])["gate_e2e_compose"])
+        for path in ("docs/wiki/Home.md", "deploy/helm/mimic/values.yaml"):
+            with self.subTest(path=path):
+                self.assertFalse(run([path])["gate_e2e_compose"])
+
+    def test_dcp_19_the_ci_job_runs_the_two_runtimes_and_gates_ci_ok(self):
+        text = CI_YML.read_text(encoding="utf-8")
+        job = re.search(r"(?m)^  e2e-compose:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n)", text, re.S | re.M)
+        self.assertIsNotNone(job, "no job e2e-compose in ci.yml")
+        for want in ("needs: [changes, image]", "fail-fast: true", "runtime: [docker, podman]",
+                     "scripts/e2e-compose.sh | tee", "scripts/e2e-compose-vm.sh suite image.tar | tee"):
+            self.assertIn(want, job.group(1))
+        self.assertRegex(text, r"(?m)^  ci-ok:\n    if: always\(\)\n    needs: \[.*\be2e-compose\b")
+        self.assertIn('check e2e-compose "$E2E_COMPOSE" "$GATE_E2E_COMPOSE"', text)
+
+    def test_dcp_19_the_suite_and_the_example_cannot_reach_the_host(self):
+        # The suite also runs on the desktop of a developer (spec §12.52, Warning).
+        host = re.compile(
+            r"privileged:|--privileged|--device|devices:|(pid|network|network_mode|net|ipc|userns|userns_mode)[=: ]+\"?host\b"
+            r"|(-v|--volume|source:|src=|-)[ =]*\"?/(dev|run|sys|proc|var/run)\b|(docker|podman)\.sock:"
+        )
+        files = [ROOT / "scripts/e2e-compose.sh"]
+        for top in ("scripts/e2e/compose", "examples/docker-compose"):
+            files += [f for f in (ROOT / top).rglob("*") if f.is_file()]
+        self.assertGreaterEqual(len(files), 6)
+        for file in files:
+            for line in file.read_text(encoding="utf-8").splitlines():
+                self.assertIsNone(host.search(line), f"{file.name}: {line}")
+        for bad in ("    privileged: true", "docker run --pid host x", "    network_mode: host", "      - /dev/kvm:/dev/kvm",
+                    "docker run -v /sys:/sys x", "      - /var/run/docker.sock:/s", 'pid: "host"'):
+            self.assertIsNotNone(host.search(bad), bad)
 
     def test_fnd_10_codec_path_runs_only_the_codec_fuzz_job(self):
         r = run(["crates/mimic-core/src/proxy/http1/codec.rs"])
@@ -336,6 +405,25 @@ class Fnd10Classification(unittest.TestCase):
         self.assertFalse(run(["crates/mimic-core/src/gateway_extra.rs"])["gate_fuzz_discovery"])
         block = job_block(CI_YML.read_text(encoding="utf-8"), "fuzz-discovery")
         self.assertIn("gateway", block)
+
+    def test_dcp_04_workloads_file_path_runs_the_discovery_fuzz_job_only(self):
+        for path in ("crates/mimic-core/src/local.rs", "crates/mimic-core/src/local/spec_keys.txt"):
+            r = run([path])
+            self.assertTrue(r["gate_fuzz_discovery"], path)
+            self.assertFalse(r["gate_fuzz_http1"], path)
+            # The chart job compares spec_keys.txt with the CRD.
+            self.assertTrue(r["gate_chart"], path)
+        self.assertFalse(run(["crates/mimic-core/src/local_extra.rs"])["gate_fuzz_discovery"])
+        block = job_block(CI_YML.read_text(encoding="utf-8"), "fuzz-discovery")
+        self.assertRegex(block, r"target: \[.*\bworkloads\b.*\]")
+
+    def test_mtl_21_the_mesh_tls_crate_runs_the_discovery_fuzz_job_only(self):
+        for path in ("crates/mimic-mesh-tls/src/peer.rs", "crates/mimic-mesh-tls/Cargo.toml"):
+            r = run([path])
+            self.assertTrue(r["gate_fuzz_discovery"], path)
+            self.assertFalse(r["gate_fuzz_http1"], path)
+        block = job_block(CI_YML.read_text(encoding="utf-8"), "fuzz-discovery")
+        self.assertRegex(block, r"target: \[.*\bmesh_certificate\b.*\]")
 
     def test_adm_36_refusal_readers_run_the_held_request_fuzz_job(self):
         for path in (

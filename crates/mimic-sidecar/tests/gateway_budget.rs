@@ -13,7 +13,7 @@ mod mesh_api;
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use common::capture_logs;
 use common::gateway_rig::{
-    BIN, client_ports, closed, connect, free_port, local, server_connections, server_holds,
-    server_is_stalled, server_queues_by_peer, server_socket_queues, server_stalled,
+    BIN, client_ports, closed, connect, free_port, local, non_special_local_ip, server_connections,
+    server_holds, server_is_stalled, server_queues_by_peer, server_socket_queues, server_stalled,
 };
 use common::h2_frames::{self, DATA, END_HEADERS, END_STREAM, HEADERS};
 use http_body_util::{BodyExt, Full};
@@ -77,22 +77,7 @@ impl Held {
                 head
             }
             Held::Preface => h2_frames::client_start(),
-            Held::Stream => {
-                let mut out = h2_frames::client_start();
-                out.extend(h2_frames::frame(
-                    HEADERS,
-                    END_HEADERS,
-                    1,
-                    h2_frames::GET_ROOT,
-                ));
-                let mut left = 65_535usize;
-                while left > 0 {
-                    let n = left.min(16_384);
-                    out.extend(h2_frames::frame(DATA, 0, 1, &vec![b'x'; n]));
-                    left -= n;
-                }
-                out
-            }
+            Held::Stream => h2_frames::unread_stream(),
             Held::Pipelined | Held::H2Stalled => unreachable!("stalled shapes pump iteratively"),
         }
     }
@@ -214,15 +199,8 @@ impl PumpState {
             Held::H2Stalled => {
                 // Fewer than H2_STREAMS (8) frames per batch so even multi-round scheduling lag on
                 // 2-CPU runners stays below H2_STREAMS + H2_PENDING_ACCEPT_RESETS (8 + 20).
-                for _ in 0..6 {
-                    self.pending.extend(h2_frames::frame(
-                        HEADERS,
-                        END_HEADERS | END_STREAM,
-                        self.next_stream,
-                        h2_frames::GET_ROOT,
-                    ));
-                    self.next_stream += 2;
-                }
+                self.pending
+                    .extend(h2_frames::requests(6, &mut self.next_stream));
             }
             _ => unreachable!(),
         }
@@ -481,45 +459,6 @@ fn gw_19_the_cap_of_held_connections_fits_the_memory_budget() {
     }
 }
 
-fn non_special_local_ip() -> Option<IpAddr> {
-    let addrs = nix::ifaddrs::getifaddrs().ok()?;
-    let mut v6 = None;
-    for ifa in addrs {
-        let Some(sa) = ifa.address else {
-            continue;
-        };
-        let ip = if let Some(s4) = sa.as_sockaddr_in() {
-            IpAddr::V4(s4.ip())
-        } else if let Some(s6) = sa.as_sockaddr_in6() {
-            IpAddr::V6(s6.ip())
-        } else {
-            continue;
-        };
-        let special = match ip {
-            IpAddr::V4(a) => {
-                a.is_unspecified()
-                    || a.is_loopback()
-                    || a.is_link_local()
-                    || a.is_broadcast()
-                    || a.is_multicast()
-            }
-            IpAddr::V6(a) => {
-                a.is_unspecified()
-                    || a.is_loopback()
-                    || a.is_unicast_link_local()
-                    || a.is_multicast()
-            }
-        };
-        if !special {
-            if ip.is_ipv4() {
-                return Some(ip);
-            }
-            v6.get_or_insert(ip);
-        }
-    }
-    v6
-}
-
 /// Literal HPACK header block of ~14.5 KiB (`4 * 14.5 KiB = 58 KiB <= 64 KiB`, `< 16 KiB` HPACK list size).
 fn h2_head_15k(content_length: Option<&str>) -> Vec<u8> {
     let mut block = Vec::with_capacity(16 * 1024);
@@ -641,6 +580,7 @@ fn gw_59_routing_reserve_stays_within_256mi_cgroup() {
                             ..MatchView::default()
                         }],
                         filters: Some(FiltersView {
+                            redirect: None,
                             mirrors: vec![MirrorView {
                                 before_modifier: false,
                                 denominator: 1,

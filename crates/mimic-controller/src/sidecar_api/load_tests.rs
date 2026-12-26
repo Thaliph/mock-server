@@ -54,12 +54,14 @@ impl Reviewer for Fake {
                     authenticated: false,
                     username: String::new(),
                     pod: None,
+                    pod_uid: None,
                 });
             }
             Ok(Review {
                 authenticated: true,
                 username: format!("system:serviceaccount:{}:default", parts[0]),
                 pod: Some(parts[1].to_string()),
+                pod_uid: None,
             })
         })
     }
@@ -138,10 +140,10 @@ async fn setup(rate: u32) -> Setup {
         (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let api = Arc::new(SidecarApi {
         seed: Arc::new(SeedSlot::new()),
-        reviewer: Arc::new(Fake {
+        listener: Listener::Pod(Arc::new(Fake {
             audience: AUDIENCE,
             calls: sidecar_calls.clone(),
-        }),
+        })),
         metrics: api_metrics.clone(),
         limiter: ReviewLimiter::default(),
         rate: RateLimiter::new(rate),
@@ -165,7 +167,7 @@ async fn setup(rate: u32) -> Setup {
         }),
         mesh: None,
         gateway_enabled: false,
-        vm: false,
+        certificates: None,
     });
     Setup {
         router: router(api.clone()),

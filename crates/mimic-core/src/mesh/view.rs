@@ -13,7 +13,7 @@ use super::policy::{
     MAX_FAULTS, MAX_RETRIES, MAX_SLOW_START_SECS, Policy, Winners, consents, contract, effective,
 };
 use super::route::{
-    Compiled, MatchView, ModifierView, RouteView, RuleView, compile, refused_header,
+    Compiled, MatchView, ModifierView, RouteView, RuleView, check_redirect, compile, refused_header,
 };
 use crate::Mode;
 
@@ -41,9 +41,26 @@ impl Default for Limits {
     }
 }
 
+/// An `appProtocol` of a Service port with an effect (§7.10): the other values are not in a view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppProtocol {
+    /// HTTP/2 with prior knowledge.
+    #[serde(rename = "kubernetes.io/h2c")]
+    H2c,
+}
+
+impl AppProtocol {
+    pub fn of(value: &str) -> Option<AppProtocol> {
+        (value == "kubernetes.io/h2c").then_some(AppProtocol::H2c)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PortView {
+    /// Only in a gateway view (§7.10, #816).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_protocol: Option<AppProtocol>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub target_port: TargetPort,
@@ -133,6 +150,9 @@ impl View {
         }
         for (key, service) in &view.services {
             check_service(key, service)?;
+            if service.ports.values().any(|p| p.app_protocol.is_some()) {
+                return Err("a mesh service port holds appProtocol".into());
+            }
         }
         check_routes(&view)?;
         for service in view.services.values_mut() {
@@ -184,7 +204,8 @@ pub(super) const MAX_MATCHES: usize = 64;
 pub(super) const MAX_ITEMS: usize = 16;
 pub(super) const MAX_WEIGHT: u32 = 1_000_000;
 const MAX_VALUE_BYTES: usize = 4096;
-const MAX_PATH_BYTES: usize = 1024;
+/// A path of a match or of a redirect.
+pub(super) const MAX_PATH_BYTES: usize = 1024;
 /// A header name (RTE-45); `Table` and the modifiers never hold more.
 const MAX_NAME_BYTES: usize = 256;
 const METHODS: [&str; 9] = [
@@ -241,6 +262,9 @@ fn check_routes(view: &View) -> Result<(), String> {
                 return Err(format!("route over {MAX_RULES} rules"));
             }
             for rule in &route.rules {
+                if rule.filters.as_ref().is_some_and(|f| f.redirect.is_some()) {
+                    return Err("a mesh route holds a redirect".into());
+                }
                 check_rule(rule, &held)?;
             }
         }
@@ -367,6 +391,9 @@ pub(crate) fn check_rule(rule: &RuleView, held: &dyn Fn(&str, u16) -> bool) -> R
             .flatten()
         {
             check_modifier(modifier)?;
+        }
+        if let Some(redirect) = &filters.redirect {
+            check_redirect(rule, redirect)?;
         }
     }
     Ok(())
@@ -495,6 +522,7 @@ pub(crate) fn service_view(lookup: &Lookup<'_>, service: &Service, policy: Polic
     let mut endpoints = BTreeMap::new();
     for port in &service.ports {
         ports.entry(port.port).or_insert_with(|| PortView {
+            app_protocol: None,
             name: port.name.clone().filter(|n| !n.is_empty()),
             target_port: port.target_port.clone(),
         });

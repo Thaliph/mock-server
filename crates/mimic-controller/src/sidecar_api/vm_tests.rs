@@ -19,8 +19,8 @@ use x509_parser::pem::parse_x509_pem;
 
 use super::tests::Reviews;
 use super::{
-    AUDIENCE, ApiMetrics, BodyBudget, ENDPOINT, EgressCache, EgressLogged, KubeReviewer, Peer,
-    RateLimiter, ReviewCache, ReviewLimiter, SidecarApi, vm,
+    AUDIENCE, ApiMetrics, BodyBudget, ENDPOINT, EgressCache, EgressLogged, KubeReviewer, Listener,
+    Peer, RateLimiter, ReviewCache, ReviewLimiter, SidecarApi, vm,
 };
 use crate::store::{Store, StoreConfig, StoreMetrics, keys};
 use crate::tls_ca::{Seed, SeedSlot, derive_root};
@@ -30,7 +30,7 @@ const SESSION: &str = "0123456789abcdef0123456789abcdef";
 const POD_NAME_CLAIM: &str = "authentication.kubernetes.io/pod-name";
 const PEER: &str = "10.2.0.5";
 
-fn valkey_url() -> String {
+pub(super) fn valkey_url() -> String {
     std::env::var("MIMIC_TEST_VALKEY_URL").unwrap_or_else(|_| {
         panic!(
             "MIMIC_TEST_VALKEY_URL is not set: start a Valkey >= 9.0 (image of \
@@ -39,7 +39,7 @@ fn valkey_url() -> String {
     })
 }
 
-fn unique(prefix: &str) -> String {
+pub(super) fn unique(prefix: &str) -> String {
     let mut bytes = [0u8; 6];
     rand::fill(&mut bytes[..]);
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -133,15 +133,15 @@ fn fake_api(ns: String, vm_sa: String, pod_cred: String) -> (kube::Client, Revie
 }
 
 #[derive(Clone, Default)]
-struct LogSink(Arc<Mutex<Vec<u8>>>);
+pub(super) struct LogSink(Arc<Mutex<Vec<u8>>>);
 
 impl LogSink {
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
     }
 }
 
-struct SinkWriter(Arc<Mutex<Vec<u8>>>);
+pub(super) struct SinkWriter(Arc<Mutex<Vec<u8>>>);
 
 impl std::io::Write for SinkWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -222,7 +222,7 @@ fn harness(use_real_valkey: bool) -> Harness {
 
     let cluster_api = Arc::new(SidecarApi {
         seed: seed.clone(),
-        reviewer: reviewer.clone(),
+        listener: Listener::Pod(reviewer.clone()),
         metrics: cluster_metrics,
         limiter: ReviewLimiter::default(),
         rate: RateLimiter::new(10_000),
@@ -238,11 +238,11 @@ fn harness(use_real_valkey: bool) -> Harness {
         load: None,
         mesh: None,
         gateway_enabled: false,
-        vm: false,
+        certificates: None,
     });
     let vm_api = Arc::new(SidecarApi {
         seed: seed.clone(),
-        reviewer,
+        listener: Listener::Vm(reviewer),
         metrics: vm_metrics,
         limiter: ReviewLimiter::default(),
         rate: RateLimiter::new(10_000),
@@ -258,7 +258,7 @@ fn harness(use_real_valkey: bool) -> Harness {
         load: None,
         mesh: None,
         gateway_enabled: false,
-        vm: true,
+        certificates: None,
     });
     Harness {
         ns,
@@ -273,7 +273,7 @@ fn harness(use_real_valkey: bool) -> Harness {
     }
 }
 
-async fn send(
+pub(super) async fn send(
     router: &axum::Router,
     method: Method,
     path: &str,
@@ -295,7 +295,55 @@ async fn send(
     (status, bytes.to_vec())
 }
 
-fn push_body() -> Vec<u8> {
+/// The values of the header `name` of an egress pull, in the order of the answer.
+pub(super) async fn pulled(
+    router: &axum::Router,
+    deployment: &str,
+    cred: &str,
+    name: &str,
+) -> Vec<String> {
+    let mut req = Request::builder()
+        .uri(format!("/v1/workloads/{deployment}/egress?format=1"))
+        .header("authorization", format!("Bearer {cred}"))
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut().insert(Peer(PEER.parse().unwrap()));
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let values = resp.headers().get_all(name).iter();
+    values.map(|v| v.to_str().unwrap().to_string()).collect()
+}
+
+/// The keys that only the webhook gives to a sidecar, on the workload `name` (#887).
+pub(super) fn set_lists(workloads: &WorkloadCache, ns: &str, name: &str, deployment: &str) {
+    let list = |entries: &[&str]| entries.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+    workloads.apply(
+        ns,
+        name,
+        deployment,
+        list(&["*.pinned.test", "10.0.0.9"]),
+        list(&["X-Badge"]),
+    );
+    let mock = crate::workloads::MockSettings {
+        mock: true,
+        passthrough: list(&["db.test", "auth.test"]),
+        ..Default::default()
+    };
+    workloads.set_mock(ns, name, mock);
+}
+
+/// Each header of an external pull that carries such a key, and its value for `set_lists`.
+pub(super) const LISTS: [(&str, &str); 3] = [
+    ("mimic-mock-passthrough", "auth.test,db.test"),
+    ("mimic-tls-exclude", "*.pinned.test,10.0.0.9"),
+    ("mimic-discovery-redact", "x-badge"),
+];
+
+pub(super) fn push_body() -> Vec<u8> {
+    push_body_with(&[])
+}
+
+pub(super) fn push_body_with(req_headers: &[(&str, &str)]) -> Vec<u8> {
     let limits = Limits {
         max_literals: 32,
         max_endpoints: 256,
@@ -316,7 +364,10 @@ fn push_body() -> Vec<u8> {
             host: Some("pay"),
             grpc: false,
             grpc_schema: None,
-            observation: Observation::default(),
+            observation: Observation {
+                req_headers,
+                ..Observation::default()
+            },
         },
     );
     serde_json::to_vec(&json!({
@@ -327,7 +378,7 @@ fn push_body() -> Vec<u8> {
     .unwrap()
 }
 
-fn intermediate_body(deployment: &str) -> Vec<u8> {
+pub(super) fn intermediate_body(deployment: &str) -> Vec<u8> {
     let kp = KeyPair::generate().unwrap();
     serde_json::to_vec(&json!({
         "deployment": deployment,
@@ -582,4 +633,64 @@ async fn vm_05_short_intermediate_root_and_in_cluster_isolation() {
     let pod_validity =
         pod_x509.validity().not_after.timestamp() - pod_x509.validity().not_before.timestamp();
     assert_eq!(pod_validity, 26 * 3600);
+}
+
+#[tokio::test]
+async fn vm_21_a_pull_carries_the_keys_that_the_webhook_gives_to_a_pod() {
+    let h = harness(true);
+    set_lists(&h.workloads, &h.ns, "pay-w", "pay");
+    let cred = vm_cred(&h.ns, "vm-pay", "vm-1");
+    for (name, value) in LISTS {
+        assert_eq!(pulled(&h.vm_router, "pay", &cred, name).await, [value]);
+        // The sidecar of a pod has them in its environment.
+        let pod = pulled(&h.cluster_router, "pay", &h.pod_cred, name).await;
+        assert!(pod.is_empty(), "{name} on the in-cluster listener");
+    }
+}
+
+#[tokio::test]
+async fn vm_21_a_list_with_too_many_entries_is_refused_and_not_cut() {
+    drop(crate::webhook::tests::capture_logs());
+    let sink = LogSink::default();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(sink.clone())
+        .with_max_level(tracing::Level::INFO)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let h = harness(true);
+    let cred = vm_cred(&h.ns, "vm-pay", "vm-1");
+    let hosts: Vec<String> = (0..256).map(|i| format!("h{i:03}.test")).collect();
+    set_lists(&h.workloads, &h.ns, "pay-w", "pay");
+    let set = |name: &str, passthrough: &[String]| {
+        let mock = crate::workloads::MockSettings {
+            mock: true,
+            passthrough: passthrough.to_vec(),
+            ..Default::default()
+        };
+        h.workloads.set_mock(&h.ns, name, mock);
+    };
+    set("pay-w", &hosts);
+    h.workloads
+        .apply(&h.ns, "pay-x", "pay", Vec::new(), Vec::new());
+    set("pay-x", &["one.more.test".to_string()]);
+    let refused = || sink.text().matches("workload list refused").count();
+    for _ in 0..2 {
+        let lists = pulled(&h.vm_router, "pay", &cred, LISTS[0].0).await;
+        assert!(lists.is_empty(), "{} entries", lists.len());
+    }
+    for (name, value) in &LISTS[1..] {
+        assert_eq!(pulled(&h.vm_router, "pay", &cred, name).await, [*value]);
+    }
+    let log = sink.text();
+    assert_eq!(refused(), 1);
+    assert!(log.contains(r#""header":"mimic-mock-passthrough","entries":257,"max":256"#));
+
+    // At the limit the list is complete, and a new excess is a new streak.
+    set("pay-x", &[]);
+    let full = pulled(&h.vm_router, "pay", &cred, LISTS[0].0).await;
+    assert_eq!(full, [hosts.join(",")]);
+    set("pay-x", &["one.more.test".to_string()]);
+    pulled(&h.vm_router, "pay", &cred, LISTS[0].0).await;
+    assert_eq!(refused(), 2);
 }

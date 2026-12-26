@@ -149,6 +149,11 @@ impl ServerTlsStream {
         self.socket.clone()
     }
 
+    /// The protocol that ALPN selected.
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        self.conn.alpn_protocol()
+    }
+
     fn write_tls_nonblocking(&mut self, cx: &mut Context<'_>) -> io::Result<usize> {
         self.conn.write_tls(&mut SyncWrite {
             io: &mut self.socket,

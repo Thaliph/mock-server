@@ -1131,3 +1131,38 @@ async fn ctl_13_a_list_entry_skipped_for_an_unreadable_meta_is_counted_by_reason
         "a series carries a name"
     );
 }
+
+/// Sends `request` from the peer `10.0.0.5` to the UI with `peers`.
+async fn from_a_container(peers: Peers, request: axum::http::request::Builder) -> u16 {
+    let mut request = request.body(Body::empty()).unwrap();
+    let peer: SocketAddr = "10.0.0.5:40000".parse().unwrap();
+    request.extensions_mut().insert(ConnectInfo(peer));
+    router(store(&valkey_url()), UiMetrics::default())
+        .layer(axum::Extension(peers))
+        .oneshot(request)
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+#[tokio::test]
+async fn dcp_10_any_peer_is_accepted_only_when_it_is_set_and_the_other_checks_stay() {
+    let list = |host: &str| Request::get("/v1/workloads").header("host", host);
+    for (peers, host, status) in [
+        (Peers::Loopback, "localhost:8080", 403),
+        (Peers::Any, "localhost:8080", 200),
+        (Peers::Any, "evil.example", 403),
+    ] {
+        assert_eq!(
+            from_a_container(peers, list(host)).await,
+            status,
+            "{peers:?} {host}"
+        );
+    }
+    let pin = Request::post("/v1/workloads/shop/front/assets")
+        .header("host", "localhost:8080")
+        .header("content-type", "application/json")
+        .header("origin", "https://evil.example");
+    assert_eq!(from_a_container(Peers::Any, pin).await, 403);
+}

@@ -37,8 +37,8 @@ const MAX_BUILDS: usize = 2;
 const MISSING_ASSET: &str = "missing-asset";
 const UNREADABLE_ASSET: &str = "unreadable-asset";
 const UNREADABLE_OUTBOUND: &str = "unreadable-outbound";
-const UNREADABLE: Refusal = refusal(StatusCode::INTERNAL_SERVER_ERROR, "error");
-const EGRESS_LIMIT: Refusal = refusal(StatusCode::INSUFFICIENT_STORAGE, "egress_limit");
+const UNREADABLE: Refusal = refusal(StatusCode::INTERNAL_SERVER_ERROR, Refused::Error);
+const EGRESS_LIMIT: Refusal = refusal(StatusCode::INSUFFICIENT_STORAGE, Refused::EgressLimit);
 
 /// The warnings and errors already written: one per namespace, deployment and reason for the
 /// life of the process. The errors of a pinned asset and of an unreadable `:outbound` end their
@@ -528,6 +528,13 @@ const LATENCY_FACTOR: HeaderName = HeaderName::from_static("mimic-latency-factor
 const MOCK_TCP: HeaderName = HeaderName::from_static("mimic-mock-tcp");
 const MOCK_MATCH: HeaderName = HeaderName::from_static("mimic-mock-match");
 const RELAYED: HeaderName = HeaderName::from_static("mimic-relayed");
+/// The workload lists of an external sidecar and the most entries of each (spec §7.7, #887), in the
+/// order of [`crate::workloads::WorkloadCache::lists`].
+const LISTS: [(&str, usize); 3] = [
+    ("mimic-mock-passthrough", 256),
+    ("mimic-tls-exclude", 256),
+    ("mimic-discovery-redact", 64),
+];
 
 /// Adds the deployment's effective mode and match policy (spec §7.7, #607): outside the `ETag`
 /// and the projection. In mock, also the latency factor and the TCP policy (#608).
@@ -815,13 +822,21 @@ impl SidecarApi {
         peer: Option<std::net::IpAddr>,
     ) -> Response {
         let mut caller = Caller::default();
+        let mut authorized = false;
         let outcome = self
-            .authorize_and_answer(deployment, headers, query, peer, &mut caller)
+            .authorize_and_answer(
+                deployment,
+                headers,
+                query,
+                peer,
+                &mut caller,
+                &mut authorized,
+            )
             .await;
         let result = match &outcome {
             Ok(Answered::Set(_) | Answered::Missing { .. }) => "ok",
             Ok(Answered::NotModified(_)) => "not_modified",
-            Err(refusal) => refusal.result,
+            Err(refusal) => refusal.result.label(),
         };
         let reason = outcome.as_ref().err().and_then(|r| r.reason);
         self.record(ENDPOINT, &caller, result, reason);
@@ -867,9 +882,48 @@ impl SidecarApi {
             Err(refusal) => refusal.into_response(),
         };
         match mode {
-            Some(mode) => with_mode(response, &mode),
+            Some(mode) => self.with_lists(with_mode(response, &mode), &caller),
+            // The mode does not need Valkey: without it, a sidecar that never got a `200` would
+            // stay in `discovery` and make real calls (#900). It is read now, not before the
+            // store: a pull can wait for Valkey while the user sets `mock`. A cache that is not
+            // synced has no workload yet: its `none` would stop the mock of a running sidecar.
+            None if authorized && self.workloads.is_synced() => {
+                let mode = self
+                    .workloads
+                    .effective(&caller.namespace, &caller.deployment);
+                with_mode(response, &mode)
+            }
             None => response,
         }
+    }
+
+    /// Adds the workload lists for an external sidecar, which has no webhook (spec §7.7, #887). A
+    /// list with too many entries is refused, not cut: the sidecar keeps the one that it holds.
+    fn with_lists(&self, mut response: Response, caller: &Caller) -> Response {
+        if !self.listener.is_external() {
+            return response;
+        }
+        let (namespace, deployment) = (caller.namespace.as_str(), caller.deployment.as_str());
+        let lists = self.workloads.lists(namespace, deployment);
+        for ((header, max), list) in LISTS.into_iter().zip(lists) {
+            if list.len() <= max
+                && let Ok(value) = HeaderValue::from_str(&list.join(","))
+            {
+                self.egress_logged
+                    .answered(namespace, deployment, &[header]);
+                response.headers_mut().insert(header, value);
+            } else if self.egress_logged.first(namespace, deployment, header) {
+                tracing::warn!(
+                    namespace,
+                    deployment,
+                    header,
+                    entries = list.len(),
+                    max,
+                    "workload list refused"
+                );
+            }
+        }
+        response
     }
 
     /// The mode a `200` or `304` carries, read when the answer is written, and noted in
@@ -882,7 +936,7 @@ impl SidecarApi {
         let sets_etag = (mode.mode() != mimic_core::Mode::None)
             .then_some(etag)
             .flatten();
-        let field = if self.vm {
+        let field = if self.listener.is_external() {
             format!("{}{}", mimic_core::mock::VM_PULL_PREFIX, caller.pod)
         } else {
             caller.pod.clone()
@@ -922,6 +976,8 @@ impl SidecarApi {
         checked.map(|checked| checked.canonical())
     }
 
+    /// Sets `authorized` once the caller passed the checks: the refusals after them carry the mode
+    /// (#900).
     async fn authorize_and_answer(
         &self,
         deployment: &str,
@@ -929,18 +985,20 @@ impl SidecarApi {
         query: Option<&str>,
         peer: Option<std::net::IpAddr>,
         caller: &mut Caller,
+        authorized: &mut bool,
     ) -> Result<Answered, Refusal> {
         self.admit(peer)?;
         let identity = self.authenticate(headers, peer, caller).await?;
         if !valid_name(deployment) {
             return Err(invalid("deployment"));
         }
-        caller.deployment = deployment.to_string();
+        self.name_workload(caller, deployment);
         let pod = self.authorize_caller(headers, &identity, caller)?;
         self.authorize_workload(&identity, &pod, deployment)?;
         let Some(format) = wanted_format(query) else {
             return Err(invalid("format"));
         };
+        *authorized = true;
 
         let namespace = identity.namespace.as_str();
         let effective = self.workloads.effective(namespace, deployment);

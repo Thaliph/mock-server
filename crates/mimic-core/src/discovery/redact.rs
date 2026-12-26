@@ -17,6 +17,10 @@ use super::placeholder::{PLACEHOLDERS, Placeholder, upgrade_text};
 /// outbound authority. A redacted value is a [`Placeholder`].
 pub const MARKER: &str = "<redacted>";
 
+/// The most names of `MIMIC_DISCOVERY_REDACT_NAMES` (spec §10.3, #890): the webhook gives a pod no
+/// more, and the sidecar refuses more. At 64 bytes each they fit in one environment variable.
+pub const MAX_EXTRA_NAMES: usize = 1024;
+
 /// HTTP authentication schemes kept by `Authorization` and `Proxy-Authorization`, in their
 /// registered spelling: the IANA registry, plus `NTLM` and `AWS4-HMAC-SHA256`.
 pub const AUTH_SCHEMES: &[&str] = &[

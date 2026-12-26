@@ -1,0 +1,78 @@
+# The example application, without mimic: docker compose up --wait
+#   front (http://localhost:8000) calls users in HTTP and provider in HTTPS. provider plays an external API with a
+#   private CA. back is a users API on a private network: front cannot reach it.
+# The page docs/wiki/Docker-Compose.md explains the example.
+x-app: &app
+  image: docker.io/library/python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+  command: [python3, /app/service.py]
+  volumes: ["../../scripts/e2e/apps:/app:ro,z"]
+  restart: unless-stopped
+  healthcheck:
+    test: [CMD, python3, -c, "import os, socket; socket.create_connection(('127.0.0.1', int(os.environ['PORT'])), 2)"]
+    interval: 2s
+    retries: 30
+
+services:
+  front:
+    <<: *app
+    ports: ["127.0.0.1:8000:8000"]
+    networks: [web]
+    environment:
+      APP_NAME: front
+      PORT: "8000"
+      UPSTREAM: http://users:8080        # GET /front/users/1 calls GET /users/1
+      PROVIDER: https://provider:8443    # GET /front/provider/rates/1 calls GET /rates/1
+      SSL_CERT_FILE: /ca/ca-certificates.crt
+    volumes:
+      - ../../scripts/e2e/apps:/app:ro,z
+      - provider-ca:/ca:ro
+    depends_on:
+      users: {condition: service_healthy}
+      provider: {condition: service_healthy}
+
+  users:
+    <<: *app
+    networks: [web]
+    environment: {APP_NAME: users, PORT: "8080"}
+
+  provider:
+    <<: *app
+    networks: [web]
+    stop_signal: SIGKILL                 # it has no handler of SIGTERM
+    # The first start makes the private CA, the certificate, and a store with the public CAs and the private one.
+    command:
+      - sh
+      - -ec
+      - |
+        if [ ! -s /certs/tls.crt ]; then
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+            -subj "/CN=example CA" -addext "keyUsage=critical,keyCertSign" -keyout /certs/ca.key -out /certs/ca.crt
+          cat /etc/ssl/certs/ca-certificates.crt /certs/ca.crt > /ca/new
+          mv /ca/new /ca/ca-certificates.crt
+          openssl req -x509 -CA /certs/ca.crt -CAkey /certs/ca.key \
+            -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 -subj "/CN=provider" \
+            -addext "subjectAltName=DNS:provider" -addext "basicConstraints=critical,CA:FALSE" \
+            -keyout /certs/tls.key -out /certs/tls.crt
+        fi
+        exec python3 /app/provider.py
+    volumes:
+      - ../../scripts/e2e/apps:/app:ro,z
+      - provider-certs:/certs
+      - provider-ca:/ca
+    healthcheck:
+      test: [CMD, test, -s, /certs/tls.crt]
+      interval: 2s
+      retries: 30
+
+  back:
+    <<: *app
+    networks: [private]
+    environment: {APP_NAME: back, PORT: "8080"}
+
+networks:
+  web: {}
+  private: {internal: true}
+
+volumes:
+  provider-certs: {}
+  provider-ca: {}

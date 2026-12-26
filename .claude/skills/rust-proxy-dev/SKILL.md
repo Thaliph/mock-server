@@ -16,7 +16,7 @@ recurring CI failures.
 ## Activation Conditions
 
 - Editing or debugging any crate under `crates/` (`mimic-core`, `mimic-runtime`, `mimic-sidecar`,
-  `mimic-controller`, `mimic-init`, `mimic-load`, `mimic-trust`) or `fuzz/`.
+  `mimic-controller`, `mimic-init`, `mimic-load`, `mimic-trust`, `mimic-mesh-tls`) or `fuzz/`.
 - Writing spec-driven Rust unit, property, or integration tests.
 - Investigating a Rust test flake, panic, memory issue, or HTTP/gRPC/TLS proxy bug.
 

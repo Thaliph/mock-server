@@ -5,6 +5,175 @@ metrics on its admin port, and the chart can scrape them. A **bundled Prometheus
 demo or a dev cluster. A production install brings its own monitoring and uses the ServiceMonitor and the
 PodMonitors instead.
 
+## Read the telemetry
+
+This section is the one place that lists all that a person or an agent can read from mimic. The examples use the
+[Quick start](Quick-start) services on Kubernetes: the sidecar of `front` in the namespace `demo`, and the controller
+in `mimic-system`. Open the ports first:
+
+```bash
+kubectl -n demo port-forward deploy/front 15100:15100 >/dev/null &
+kubectl -n mimic-system port-forward deploy/mimic-controller 8080:8080 8081:8081 >/dev/null &
+```
+
+On the other platforms, only the address changes:
+
+| Signal | Kubernetes, after the port-forwards | Virtual machine | Docker Compose |
+|---|---|---|---|
+| Logs of the sidecar | `kubectl -n demo logs deploy/front -c mimic-sidecar` | `journalctl -u mimic-sidecar -o cat` | `docker compose logs --no-log-prefix front-mimic` |
+| Logs of the controller | `kubectl -n mimic-system logs deploy/mimic-controller` | In the cluster | `docker compose logs --no-log-prefix mimic-controller` |
+| Metrics and health of the sidecar | `http://localhost:15100` | `http://127.0.0.1:15100` on the machine | `http://localhost:15100`, but only in the network of `front` (below) |
+| Metrics and health of the controller | `http://localhost:8081` | In the cluster | Not published. `docker compose ps` shows the health. |
+| Discovered APIs | `http://localhost:8080` | In the cluster | `http://localhost:8080`, namespace `local` |
+
+With Docker Compose, the port 15100 is not published. If the image of `front` has `curl`, use
+`docker compose exec front curl -s http://localhost:15100/metrics`. Many small images do not have it: then use the command
+in [Docker Compose](Docker-Compose#logs-metrics-and-apis-for-a-program).
+
+### Logs
+
+Each line is one JSON object. A line with `"target":"access"` is one HTTP exchange or one connection of the service:
+
+```bash
+kubectl -n demo logs deploy/front -c mimic-sidecar | jq -c 'select(.target == "access")' | tail -n 1
+```
+
+```json
+{"timestamp":"2026-11-11T22:30:01.874837Z","level":"INFO","message":"http exchange","direction":"inbound","protocol":"http1","dst":"10.244.0.121:8080","authority":"localhost:8081","method":"GET","path":"/api/cart","status":200,"upgrade":false,"result":"ok","duration_ms":26,"head_ms":26,"bytes_in":0,"bytes_out":24,"target":"access"}
+```
+
+To see only the problems, use `jq -c 'select(.level == "WARN" or .level == "ERROR")'`. The fields and more filters are
+in [Access logs](Access-logs). The messages of mimic itself are in [Operations](Operations#logs).
+
+### Metrics
+
+The format is the Prometheus text format:
+
+```bash
+curl -s http://localhost:15100/metrics | grep -E '^mimic_(build_info|mode|http_requests_total)'
+```
+
+```text
+mimic_build_info{component="sidecar",version="1.0.0-beta.1.rc.1"} 1
+mimic_mode{mode="none"} 0
+mimic_mode{mode="discovery"} 1
+mimic_mode{mode="mock"} 0
+mimic_http_requests_total{direction="outbound",protocol="http1",authority="users.demo.svc:8080",status_class="2xx"} 40
+```
+
+The controller has its own metrics at `http://localhost:8081/metrics`. All names are in [Operations](Operations#metrics).
+To collect them, use the [scrape objects](#scrape-objects-of-a-production-monitoring-stack) or the
+[bundled Prometheus](#the-bundled-prometheus-and-grafana).
+
+### Health
+
+```bash
+curl -s http://localhost:15100/healthz   # ok
+curl -s http://localhost:15100/readyz    # ready
+curl -s http://localhost:8081/readyz     # ready, or the status 503 and "not ready: <reason>"
+```
+
+The state of each workload is in the cluster. `APPLIED` is `True` when all the pods follow the mode:
+
+```bash
+kubectl get mimicworkload --all-namespaces
+```
+
+```text
+NAMESPACE   NAME    MODE        ENDPOINTS   PODS   LAST PUSH   MODE PODS   APPLIED
+demo        front   discovery   4           1      25s         1           True
+```
+
+### Discovered APIs
+
+```bash
+curl -s http://localhost:8080/v1/workloads/demo/front/endpoints |
+  jq -c '.endpoints[] | {direction, authority, method, template, exchanges}'
+```
+
+```json
+{"direction":"inbound","authority":null,"method":"GET","template":"/front/users/{users_id}","exchanges":40}
+{"direction":"outbound","authority":"users.demo.svc:8080","method":"GET","template":"/users/{users_id}","exchanges":40}
+```
+
+| Path on port 8080 | Content |
+|---|---|
+| `/v1/workloads` | Each service that has data |
+| `/v1/workloads/<namespace>/<name>/endpoints` | What the service exposes (`inbound`) and calls (`outbound`) |
+| `/v1/workloads/<namespace>/<name>/openapi` | The list of the OpenAPI 3.1 documents. Add `/<id>` to read one. |
+| `/v1/map` | The services and the calls between them |
+| `/ui/` | The same data in a web page |
+
+The full list is in [Reading the API](Reading-the-API#endpoints).
+
+### What is not there
+
+- **Spans of mimic.** mimic creates no OpenTelemetry span. The traces of your application work: see
+  [Traces of your application](#traces-of-your-application). To find one call in the logs of mimic, use the time, the
+  `path` and the `status` of its access line. mimic does not log the value of a trace header.
+- **The telemetry of your application in `mock`.** Its export to an OpenTelemetry collector is an outbound HTTP or gRPC
+  call. mimic mocks it too, and the collector gets nothing. To keep it, put the collector in
+  [`spec.mock.passthrough`](Mock-mode#databases-and-other-tcp-protocols). Use its host name for OTLP over HTTP, and its
+  ClusterIP for OTLP over cleartext gRPC (port 4317).
+- **An export of the logs, and alerts.** mimic writes its logs to stdout, or to the journal of the machine. Collect
+  them with your own agent. The chart has no alert rule.
+
+## Traces of your application
+
+If your application already has tracing, its traces continue through mimic. You change nothing. mimic forwards these
+headers without a change, over HTTP/1, HTTP/2 and gRPC, through the sidecar and through the [gateway](Gateway):
+
+| Tracing | Headers |
+|---|---|
+| OpenTelemetry (W3C) | `traceparent`, `tracestate`, `baggage`, and `traceresponse` in the response |
+| Zipkin (B3) | `b3`, `x-b3-traceid`, `x-b3-spanid`, `x-b3-parentspanid`, `x-b3-sampled`, `x-b3-flags` |
+| Dynatrace | `x-dynatrace`, `traceparent`, `tracestate`, and `server-timing` in the response |
+| Others | `uber-trace-id`, `x-request-id` |
+
+**What you see in your tracing tool:**
+
+| Situation | What the trace shows |
+|---|---|
+| `none` or `discovery` | The complete trace. mimic is not in it: the time that mimic takes is part of the client span. |
+| A [retry](Mesh) by mimic | Two server spans under one client span, if the first pod also wrote a span. |
+| A mirrored copy | The spans of the mirror are in the same trace, under the same client span. |
+| `mock`, the call has a recording | The trace ends in the client span, with the recorded status. There is no server span: mimic did not call the service. |
+| `mock`, no recording | The client span has the status `599`. Most tools show it as an error. |
+
+> **Warning: in `mock`, your traces can disappear from your tool.** The export of the traces is also an outbound call, so mimic mocks
+> it. Put your collector in `spec.mock.passthrough`: see [What is not there](#what-is-not-there).
+
+A mock answer replays the recorded response headers. If the real service wrote `traceresponse` or `server-timing`, the
+answer names the old trace.
+
+**What is tested.** Automatic tests check each header above through the sidecar and the gateway, also after a retry, a
+header change of a route and a mirrored copy. Another test runs three applications with the OpenTelemetry SDK for Python
+on Kubernetes, and checks one complete trace.
+
+### With Dynatrace
+
+> **Not tested with a real Dynatrace.** This needs a Dynatrace tenant, and we have none. The `x-dynatrace` header is
+> tested. The rest of this section comes from the design of mimic and from the
+> [documentation of Dynatrace](https://docs.dynatrace.com/latest/ingest/k8s-reference/workload-mutation). Try it first in a test
+> namespace. If you see a problem, [open an issue](https://github.com/Thaliph/mock-server/issues).
+
+The Dynatrace Operator also changes your pods when they start. This is how the two live in one pod:
+
+- **Order of the webhooks.** Kubernetes can call the two webhooks in any order. mimic puts its containers before the other
+  init containers of the pod. If Kubernetes calls mimic a second time, mimic changes nothing.
+- **Init containers.** Dynatrace adds one, `dynatrace-operator`. If it starts after the sidecar of mimic, its network
+  calls go through mimic. In `mock`, a download of the agent can then fail. Put the host of the download in
+  `spec.mock.passthrough`, or use the CSI driver of Dynatrace.
+- **Certificates.** If Kubernetes calls the webhook of Dynatrace after the one of mimic, `dynatrace-operator` does not get
+  the [trust bundle](TLS-interception) of mimic. Its HTTPS calls through mimic can then fail, also in `discovery`.
+- **User IDs.** The sidecar of mimic has the UID 1337. The init container of Dynatrace has the UID of your application, or
+  1001. Do not give 1337 to it: mimic does not capture the traffic of this UID.
+- **The sidecar of mimic is not an application.** Dynatrace says that it does not support native sidecar containers, and
+  the sidecar of mimic is one. Exclude it with this annotation on the pod template:
+  `container.inject.dynatrace.com/mimic-sidecar: "false"`. We did not check that it also applies to an init container.
+- **The data of the agent in `mock`.** The agent in your application sends its data with outbound calls. Put the host of
+  your ActiveGate, or of your tenant, in `spec.mock.passthrough`.
+
 ## Scrape objects of a production monitoring stack
 
 | Value | Default | What it renders |
@@ -27,7 +196,8 @@ For a demo or a dev cluster only. Both are off by default and rendered by the ch
 Helm dependency, and nothing is vendored into the chart.
 
 ```bash
-helm upgrade --install mimic deploy/helm/mimic -n mimic-system \
+helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version 1.0.0-beta.1.rc.1 -n mimic-system \
+  --reset-then-reuse-values \
   --set monitoring.prometheus.enabled=true \
   --set monitoring.grafana.enabled=true \
   --set valkey.metrics.enabled=true
@@ -43,8 +213,8 @@ helm upgrade --install mimic deploy/helm/mimic -n mimic-system \
   ([Autoscaling](#autoscaling-on-the-admission-contract)).
 - **Grafana** (`<release>-grafana`): anonymous access is off, analytics, update checks and plugins are off, and
   nothing calls the internet. The datasource `mimic-prometheus` is provisioned. Dashboards are read from the
-  ConfigMaps of the release namespace that carry the label `grafana_dashboard: "1"`. The dashboards themselves
-  come with #380 to #384.
+  ConfigMaps of the release namespace that carry the label `grafana_dashboard: "1"`. The chart
+  adds them: see [Dashboards](#dashboards).
 - **Admin password**: the Secret `<release>-grafana-admin` holds it (`admin-password`, 32 characters, kept across
   upgrades). Read it with:
 
@@ -70,7 +240,7 @@ minutes later.
 
 | Metric (sidecar) | Type | Labels |
 |---|---|---|
-| `mimic_mesh_requests_total` | counter, one per mesh-routed request | `service`, `route` (the matched route `<namespace>/<name>`, `none` without a match; at most 256 distinct values, the next ones are `other`, and the series of a route that left the view go 5 minutes later), `backend`, `status_class` (`1xx` to `5xx`, `none`), `reason` (`none`, the `x-mimic-error` of an answer of the sidecar, among them `timeout` (a route timeout expired before the response head, [Mesh](Mesh#timeouts)), `no-route` (no rule of the port's routes matched), `no-backend` (every weight of the rule is 0) and `invalid-backend` (the drawn backend is not valid), `breaker-open` (the circuit breaker answered, [Mesh](Mesh#circuit-breaker)), `fault-injected` (an injected abort, [Mesh](Mesh#fault-injection), with the `status_class` of the configured status), or that of a trusted refusal passed to the app) |
+| `mimic_mesh_requests_total` | counter, one per mesh-routed request | `service`, `route` (the matched route `<namespace>/<name>`, `none` without a match; at most 256 distinct values, the next ones are `other`, and the series of a route that left the view go 5 minutes later), `backend` (`none` without one, `invalid`, `redirect` for a redirect of a gateway), `status_class` (`1xx` to `5xx`, `none`), `reason` (`none`, the `x-mimic-error` of an answer of the sidecar, among them `timeout` (a route timeout expired before the response head, [Mesh](Mesh#timeouts)), `no-route` (no rule of the port's routes matched), `no-backend` (every weight of the rule is 0) and `invalid-backend` (the drawn backend is not valid), `breaker-open` (the circuit breaker answered, [Mesh](Mesh#circuit-breaker)), `fault-injected` (an injected abort, [Mesh](Mesh#fault-injection), with the `status_class` of the configured status), or that of a trusted refusal passed to the app) |
 | `mimic_mesh_request_duration_seconds` | histogram, until the response head, spanning every try | `service`, `backend`, `status_class` |
 | `mimic_mesh_endpoint_requests_total` | counter, each try written to a pod | `backend`, `endpoint` (`ip:port` or `other`), `status_class` |
 | `mimic_mesh_endpoint_in_flight` | gauge, per pod | `backend`, `endpoint` |
@@ -91,15 +261,21 @@ minutes later.
 | `mimic_mesh_unscoped_connections_total` | counter, outbound connections whose destination is not a Service port of the view | none |
 | `mimic_mesh_view_pulls_total` | counter | `result` (`ok`, `not_modified`, `older`, `invalid`, `error`) |
 | `mimic_mesh_view_age_seconds`, `mimic_mesh_view_services`, `mimic_mesh_view_endpoints` | gauges | none |
+| `mimic_mesh_certificate_requests_total` | counter, requests of the sidecar for its [certificate](Mesh#what-is-coming) | `result` (`ok`; `error`: no certificate from the controller; `invalid`: the sidecar refused the answer) |
+| `mimic_mesh_certificate_expiry_timestamp_seconds` | gauge, the end of the certificate in Unix seconds, 0 without one | none |
+| `mimic_mesh_trust_root` | gauge, 1 for each root that the sidecar trusts, at most 4 | `root` (the first 16 characters of the SHA-256 of the root) |
 
 | Metric (controller) | Labels |
 |---|---|
-| `mimic_mesh_objects` | `kind` (`service`, `endpointslice`, `mimicconfig`, `referencegrant`, `deployment`, `httproute`) |
+| `mimic_mesh_objects` | `kind` (`service`, `endpointslice`, `mimicconfig`, `referencegrant`, `deployment`, `httproute`, `pod`). `pod` does not exist while the controller cannot list the pods |
 | `mimic_mesh_gateway_api_present` (gauge, 1 while the `HTTPRoute` CRD is served, else 0) | none |
 | `mimic_mesh_routes` (gauge, HTTPRoutes with a Service parent at the last publication) | `state` (`programmed`, `unsupported`) |
 | `mimic_mesh_route_status_total` (counter, `status.parents[]` patches of HTTPRoutes) | `result` (`ok`, `conflict`, `error`) |
 | `mimic_mesh_view_builds_total` | `result` |
 | `mimic_mesh_view_build_duration_seconds`, `mimic_mesh_watches`, `mimic_mesh_view_truncated_total`, `mimic_mesh_view_cache_bytes` | none |
+| `mimic_mesh_ca_ready` (gauge, 1 while the authority of the mesh can sign certificates; absent with `MIMIC_MESH=off`) | none |
+| `mimic_mesh_ca_expiry_timestamp_seconds` (gauge, the end of the signing root in Unix seconds, 0 while `mimic_mesh_ca_ready` is 0; absent with `MIMIC_MESH=off`) | none |
+| `mimic_mesh_certificates_total` (counter, answers of `POST /v1/mesh/certificate`; absent with `MIMIC_MESH=off`) | `result` (`ok`, `invalid`, `unauthorized`, `forbidden`, `unavailable`, `rate_limited`) |
 
 Mirrors: `rate(mimic_mesh_mirrored_total{result!="sent"}[5m])` by `result` shows copies that were lost; `skipped_body`
 and `skipped_limit` rising are the bounds of [Mesh](Mesh#mirroring) at work, `error` is the mirror Service failing.
@@ -242,7 +418,7 @@ With `networkPolicy.enabled` (the default), Prometheus admits queries from the G
 `monitoring.prometheus.queryFrom` only (empty by default, see
 [Autoscaling](#autoscaling-on-the-admission-contract)), and Grafana admits the release namespace only. Prometheus reaches the scrape ports, the controller and the Valkey exporter.
 Grafana reaches Prometheus, DNS and the API server (its dashboard sidecar watches the ConfigMaps). A port-forward
-is not blocked by a NetworkPolicy, and kind's default CNI does not enforce NetworkPolicy. Set
+is not blocked by a NetworkPolicy. Set
 `networkPolicy.apiServerCIDR` to narrow the API server egress.
 
 To use a Prometheus outside the release, set `monitoring.grafana.datasourceUrl` **and**

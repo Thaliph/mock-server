@@ -218,6 +218,7 @@ fn route_of() -> impl Strategy<Value = Route> {
                     kind: "RequestMirror".into(),
                     request_header_modifier: None,
                     response_header_modifier: None,
+                    request_redirect: None,
                     request_mirror: Some(Mirror {
                         group: String::new(),
                         kind: "Service".into(),
@@ -316,11 +317,13 @@ fn snapshot_strategy() -> impl Strategy<Value = Snapshot> {
                                     port: 80,
                                     name: Some("http".into()),
                                     target_port: TargetPort::Number(8000),
+                                    app_protocol: None,
                                 },
                                 ServicePort {
                                     port: 81,
                                     name: None,
                                     target_port: TargetPort::Name("grpc".into()),
+                                    app_protocol: None,
                                 },
                             ],
                         })

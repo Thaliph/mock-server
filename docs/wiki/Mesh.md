@@ -150,7 +150,7 @@ request to the ClusterIP.
 
 | Value | Default | Env variable | Notes |
 |---|---|---|---|
-| `mesh.enabled` | `true` | `MIMIC_MESH` (`on`/`off`) | `false`: the controller serves no view (`404`), watches nothing and asks for no Service, EndpointSlice, Deployment, `MimicConfig` or `ReferenceGrant`; sidecars keep the plain relay. |
+| `mesh.enabled` | `true` | `MIMIC_MESH` (`on`/`off`) | `false`: the controller serves no view (`404`), watches nothing and asks for no Service, EndpointSlice, Deployment, pod, `MimicConfig` or `ReferenceGrant`; sidecars keep the plain relay. |
 | `mesh.clusterName` | `local` | `MIMIC_CLUSTER_NAME` | Name of the cluster in the view. |
 | `mesh.watchTimeout` | `30s` | `MIMIC_MESH_WATCH_TIMEOUT` | A held view request ends `304` after this; 100ms to 10m. |
 | `mesh.debounce` | `100ms` | `MIMIC_MESH_DEBOUNCE` | Changes coalesced, doubled up to 1s while they keep arriving; 10ms to 1s. |
@@ -161,6 +161,8 @@ request to the ClusterIP.
 | `mesh.maxWatches` | `10000` | `MIMIC_SIDECAR_API_MAX_WATCHES` | Held view requests per replica; over it `503` with `Retry-After`. |
 | `mesh.staleAfter` | `60s` | `MIMIC_MESH_STALE_AFTER` | 1s to 1h. Handed to the injected sidecars. |
 | `mesh.startupWait` | `2s` | `MIMIC_MESH_STARTUP_WAIT` | A sidecar without a view is ready after this long anyway; 0s to 1m. Handed to the sidecars. |
+| `mesh.tls.mode` | `off` | `MIMIC_MESH_TLS` | The encryption between injected pods. `off` is the only value: see [What is coming](#what-is-coming). |
+| `mesh.tls.trustDomain` | `cluster.local` | `MIMIC_MESH_TRUST_DOMAIN` | The first part of the identity of each application, `spiffe://<trust domain>/ns/<namespace>/app/<application>`. 1 to 253 characters of `a-z`, `0-9`, `.`, `-` and `_`. Select it before you use the encryption: a change later needs a restart of each injected workload. |
 
 Sidecar-only variables (the webhook does not set them):
 
@@ -427,7 +429,7 @@ route**, timeouts included ([Timeouts](#timeouts)) and mirrors ([Mirroring](#mir
 is ignored (retries are set by `MimicConfig`, [Retries](#retries)); `hostnames` is ignored.
 
 **Refused**: a route is not programmed, and is in no view, when it has a `RegularExpression` match, a filter
-`URLRewrite`, `RequestRedirect`, `CORS` or `ExtensionRef`, `backendRefs[].filters`, a field the controller does
+`URLRewrite`, `RequestRedirect` (a [gateway](Gateway#redirects) supports it), `CORS` or `ExtensionRef`, `backendRefs[].filters`, a field the controller does
 not know (experimental channel), a modifier naming `host`, `Content-Length`, `Transfer-Encoding`,
 `Connection`, `Keep-Alive`, `Proxy-Connection`, `TE`, `Trailer`, `Upgrade` or any `x-mimic-*` field, or a
 `spec` over 64 KiB. Its status says which.
@@ -1148,6 +1150,11 @@ INFO line `admission contract changed` are in [Monitoring](Monitoring#admission-
 
 ## What is coming
 
+- **Encryption between pods (mTLS)**: not delivered. The traffic between pods is plain. This version only prepares the
+  identities: the controller keeps an authority and watches the metadata of the pods, and the webhook writes the
+  [application](Configuration#labels-and-annotations-of-a-pod) of each injected pod. Each new sidecar asks the controller for
+  a certificate of this application, and renews it after 7 to 8 hours. Nothing uses the certificate yet. Without one, a pod
+  starts, becomes Ready and serves its traffic as before.
 - **M2**: retries of proxy-level failures on another pod, the retry budget and `MimicConfig.retries` are in
   ([Retries](#retries)).
 - **M3**: Gateway API `HTTPRoute` (routing, canary, timeouts, mirror): the controller reads, validates and reports routes ([Routes](#routes)); the sidecar applies matches, weights and header modifiers ([Routes](#routes)); timeouts ([Timeouts](#timeouts)) and mirrors ([Mirroring](#mirroring)) are in.
@@ -1158,4 +1165,4 @@ INFO line `admission contract changed` are in [Monitoring](Monitoring#admission-
   [Monitoring](Monitoring#admission-metrics)), and so are the KEDA examples to scale on it (#455,
   [Autoscaling](Monitoring#autoscaling-on-the-admission-contract)).
 - **M6**: north-south gateway. The GatewayClass `mimic` and the Gateway reconciler are in ([Gateway](Gateway)):
-  each Gateway gets its own gateway pods, which answer `404` `no-route`. Routing comes with #457, HTTPS with #458.
+  each Gateway gets its own gateway pods, which route HTTP and HTTPS.

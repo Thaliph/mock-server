@@ -19,6 +19,7 @@ pub fn svc(ns: &str, name: &str, ip: &str, ports: &[(u16, Option<&str>, TargetPo
                 port: *port,
                 name: name.map(Into::into),
                 target_port: target_port.clone(),
+                app_protocol: None,
             })
             .collect(),
     }

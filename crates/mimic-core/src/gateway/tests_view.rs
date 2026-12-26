@@ -15,8 +15,9 @@ use crate::mesh::input::*;
 use crate::mesh::testkit::{
     backend, ep, http_svc, route_at, route_grant, slice, snapshot, to_backends,
 };
-use crate::mesh::view::{Limits, build as mesh_build, etag};
+use crate::mesh::view::{Limits, View, build as mesh_build, etag};
 
+const H2C: &str = "kubernetes.io/h2c";
 const GOLDEN: &str = include_str!("golden/gateway_view.json");
 
 fn prefix_match(value: &str) -> RouteMatch {
@@ -900,4 +901,130 @@ proptest! {
         prop_assert!(parsed.is_ok());
         prop_assert_eq!(parsed.unwrap().to_json(), b.json);
     }
+}
+
+#[test]
+fn gw_131_only_h2c_is_in_the_gateway_view() {
+    let plain = built(&fixture());
+    let with = |value: &str| {
+        let mut s = fixture();
+        s.services[0].ports[0].app_protocol = Some(value.into());
+        s
+    };
+    for value in ["https", "kubernetes.io/ws", ""] {
+        assert_eq!(built(&with(value)).json, plain.json, "{value}");
+    }
+
+    let s = with(H2C);
+    let b = built(&s);
+    let json: Value = serde_json::from_str(&b.json).unwrap();
+    assert_eq!(
+        json["services"]["shop/store"]["ports"]["80"],
+        json!({"appProtocol": H2C, "name": "http", "targetPort": "http"})
+    );
+    assert_eq!(
+        json["services"]["shop/cart"]["ports"]["80"]["appProtocol"],
+        Value::Null
+    );
+    assert_ne!(b.etag, plain.etag);
+    let read = GatewayView::from_json(&b.json).expect("the view reads back");
+    assert_eq!(read.to_json(), b.json);
+    for value in ["https", ""] {
+        let mut other = json.clone();
+        other["services"]["shop/store"]["ports"]["80"]["appProtocol"] = value.into();
+        assert!(GatewayView::from_json(&other.to_string()).is_err());
+    }
+
+    let mesh = mesh_build(&s, "shop", "web", Mode::Discovery, &Limits::default());
+    assert!(!mesh.json.contains("appProtocol"));
+    let mut mesh: Value = serde_json::from_str(&mesh.json).unwrap();
+    assert!(View::from_json(&mesh.to_string(), &Limits::default()).is_ok());
+    mesh["services"]["shop/store"]["ports"]["80"]["appProtocol"] = H2C.into();
+    assert!(View::from_json(&mesh.to_string(), &Limits::default()).is_err());
+}
+
+#[test]
+fn gw_143_a_view_with_a_redirect_reads_back_and_nothing_else_does() {
+    let mut s = fixture();
+    let rule = &mut s.routes[0].rules[0];
+    rule.backend_refs.clear();
+    rule.filters = vec![RouteFilter {
+        kind: "RequestRedirect".into(),
+        request_header_modifier: None,
+        response_header_modifier: None,
+        request_mirror: None,
+        request_redirect: Some(Redirect {
+            scheme: Some("https".into()),
+            status: Some(301),
+            ..Redirect::default()
+        }),
+    }];
+    let b = built(&s);
+    let read = GatewayView::from_json(&b.json).expect("the view reads back");
+    assert_eq!(read.to_json(), b.json);
+    let json: Value = serde_json::from_str(&b.json).unwrap();
+    // The routes of the listener without a hostname are oldest first.
+    let at = "/listeners/80/1/routes/0/rules/0";
+    let rule = json.pointer(at).unwrap();
+    assert_eq!(rule["backends"], json!([]));
+    assert_eq!(
+        rule["filters"],
+        json!({"redirect": {"scheme": "https", "status": 301}})
+    );
+
+    let with = |field: &str, value: Value| {
+        let mut json = json.clone();
+        json.pointer_mut(at).unwrap()[field] = value;
+        GatewayView::from_json(&json.to_string())
+    };
+    let redirect = |value: Value| with("filters", json!({"redirect": value}));
+    assert!(redirect(json!({"status": 308})).is_ok());
+    for bad in [
+        json!({}),
+        json!({"status": 300}),
+        json!({"status": 301, "scheme": "ftp"}),
+        json!({"status": 301, "hostname": "*.a.test"}),
+        json!({"status": 301, "hostname": "10.0.0.1"}),
+        json!({"status": 301, "hostname": "a.test\r\nx: y"}),
+        json!({"status": 301, "port": 0}),
+        json!({"status": 301, "path": {"type": "Other", "value": "/"}}),
+        json!({"status": 301, "path": {"type": "ReplaceFullPath", "value": "x"}}),
+        json!({"status": 301, "path": {"type": "ReplaceFullPath", "value": "/\r\n"}}),
+        json!({"status": 301, "other": 1}),
+    ] {
+        assert!(redirect(bad.clone()).is_err(), "{bad}");
+    }
+    let backend = json!([{"port": 80, "service": "shop/cart", "weight": 1}]);
+    assert!(with("backends", backend).is_err());
+    let mirrored = json!({
+        "mirrors": [{"denominator": 1, "numerator": 1, "port": 80, "service": "shop/cart"}],
+        "redirect": {"status": 301},
+    });
+    assert!(with("filters", mirrored).is_err());
+    let prefix = json!({"redirect": {
+        "path": {"type": "ReplacePrefixMatch", "value": "/x"}, "status": 301,
+    }});
+    assert!(with("filters", prefix.clone()).is_ok());
+    let mut two = json.clone();
+    let rule = two.pointer_mut(at).unwrap();
+    rule["filters"] = prefix;
+    let first = rule["matches"][0].clone();
+    rule["matches"].as_array_mut().unwrap().push(first);
+    assert!(GatewayView::from_json(&two.to_string()).is_err());
+
+    // A mesh view never holds a redirect.
+    let mut s = fixture();
+    s.routes = vec![route_at(
+        "shop",
+        "mesh",
+        1,
+        vec![crate::mesh::testkit::parent(None, "store", None)],
+        vec![to_backends(vec![])],
+    )];
+    let mesh = mesh_build(&s, "shop", "web", Mode::Discovery, &Limits::default());
+    let mut mesh: Value = serde_json::from_str(&mesh.json).unwrap();
+    assert!(View::from_json(&mesh.to_string(), &Limits::default()).is_ok());
+    mesh["services"]["shop/store"]["routes"][0]["rules"][0]["filters"] =
+        json!({"redirect": {"status": 301}});
+    assert!(View::from_json(&mesh.to_string(), &Limits::default()).is_err());
 }

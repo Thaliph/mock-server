@@ -758,6 +758,7 @@ async fn gw_57_strips_x_mimic_and_load_run_preserves_forwarded_and_no_server_dat
                             ..MatchView::default()
                         }],
                         filters: Some(FiltersView {
+                            redirect: None,
                             mirrors: vec![MirrorView {
                                 before_modifier: false,
                                 denominator: 1,

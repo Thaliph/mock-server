@@ -730,6 +730,11 @@ if (( SUITE == 1 )); then
 fi
 
 # --- the chart without a cluster (LDT-06) -----------------------------------------------------
+# policies: the names of the ValidatingAdmissionPolicies of the render on stdin, sorted, on one line.
+policies() {
+  awk '/^---/ { policy = 0 } /^kind: / { policy = ($2 == "ValidatingAdmissionPolicy") } policy && /^  name: / { print $2; policy = 0 }' \
+    | sort | paste -sd ' ' -
+}
 log "ldt_06: the default chart installs no load test object and no load test RBAC or policy"
 off=$(helm template "$RELEASE" deploy/helm/mimic -n "$NS")
 for word in MimicLoadTest mimicloadtests networkpolicies "kind: Job" "-load-job" "-load-secret"; do
@@ -739,8 +744,11 @@ done
 # RBAC must not add them, so the check is made on the default chart without the mesh.
 mesh_off=$(helm template "$RELEASE" deploy/helm/mimic -n "$NS" --set mesh.enabled=false)
 if found -F -e endpointslices <<<"$mesh_off"; then fail "ldt_06: the default chart without the mesh renders endpointslices"; fi
-[[ $(grep -c '^kind: ValidatingAdmissionPolicy$' <<<"$off" || true) == 1 ]] \
-  || fail "ldt_06: the default chart renders a ValidatingAdmissionPolicy besides the injector's"
+# The injector's policy, and the one of the marks of the mesh (MTL-36), which goes with the mesh.
+[[ $(policies <<<"$off") == "$RELEASE-injector-cabundle-only $RELEASE-mesh-marks" ]] \
+  || fail "ldt_06: the default chart renders other ValidatingAdmissionPolicies: $(policies <<<"$off")"
+[[ $(policies <<<"$mesh_off") == "$RELEASE-injector-cabundle-only" ]] \
+  || fail "ldt_06: the default chart without the mesh renders other ValidatingAdmissionPolicies: $(policies <<<"$mesh_off")"
 [[ $(awk '/name: MIMIC_LOAD_MAX_RUNS/ { getline; print }' <<<"$off") == *'"0"'* ]] \
   || fail "ldt_06: MIMIC_LOAD_MAX_RUNS is not 0 by default"
 
@@ -754,8 +762,8 @@ found -F -e "image.digest" <<<"$tag_only" || fail "ldt_06: the message does not 
 log "ldt_06: with loadTest.enabled and a digest the chart adds the CRD and the two policies"
 on=$(helm template "$RELEASE" deploy/helm/mimic -n "$NS" --set loadTest.enabled=true \
   --set image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000)
-[[ $(grep -c '^kind: ValidatingAdmissionPolicy$' <<<"$on" || true) == 3 ]] \
-  || fail "ldt_06: loadTest.enabled does not render the two load test policies"
+[[ $(policies <<<"$on") == "$RELEASE-injector-cabundle-only $RELEASE-load-job $RELEASE-load-secret $RELEASE-mesh-marks" ]] \
+  || fail "ldt_06: loadTest.enabled does not add exactly the two load test policies: $(policies <<<"$on")"
 [[ $(awk '/name: MIMIC_LOAD_MAX_RUNS/ { getline; print }' <<<"$on") == *'"4"'* ]] \
   || fail "ldt_06: loadTest.enabled does not set MIMIC_LOAD_MAX_RUNS to 4"
 

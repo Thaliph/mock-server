@@ -57,16 +57,17 @@ Controller (ClusterRole / Role):
 | `mutatingwebhookconfigurations`, only its own by name | `get`, `list`, `watch`, `patch` (a `ValidatingAdmissionPolicy` limits changes to `caBundle`) |
 | `tokenreviews` | `create` |
 | `services`, `endpointslices`, `deployments` (the controller reads metadata only; RBAC grants whole objects), `mimicconfigs`, `referencegrants` (when `mesh.enabled`, the default) | `get`, `list`, `watch` |
+| `pods` (when `mesh.enabled`; the controller reads metadata only; RBAC grants whole objects) | `list`, `watch` |
 | `mimicconfigs/status` (when `mesh.enabled`) | `patch` (server-side apply, field manager `mimic-mesh`) |
 | `httproutes`, `gateway.networking.k8s.io` (when `mesh.enabled`) | `get`, `list`, `watch` |
 | `httproutes/status`, `gateway.networking.k8s.io` (when `mesh.enabled`) | `patch` (JSON merge patch, field manager `mimic-mesh`) |
 | `gateways`, `gatewayclasses`, `gateway.networking.k8s.io`, cluster-wide (when `gateway.enabled`) | `get`, `list`, `watch` |
 | `gatewayclasses/status`, cluster-wide (when `gateway.enabled`) | `patch` |
 | `gateways/status`, `deployments`, `services`, `poddisruptionbudgets`, only in the namespaces of `gateway.namespaces` (when `gateway.enabled`) | `patch` on `gateways/status` (server-side apply, field manager `mimic-gateway`); `get`, `create`, `patch`, `delete` on the objects (see [Gateway](#gateway)) |
-| Secrets, only `<release>-webhook-tls` and `<release>-tls-ca` in its namespace | `get`, `update` |
+| Secrets, only `<release>-webhook-tls`, `<release>-tls-ca` and, when `mesh.enabled`, `<release>-mesh-ca` in its namespace | `get`, `update` |
 
-No access to pods, ReplicaSets or other Secrets, no `create`, `update` or `delete` on any Gateway API object and nothing on `customresourcedefinitions`. Without `gateway.enabled` there is no write on Deployments and nothing on `gateways` or `gatewayclasses`. RBAC cannot narrow the `httproutes/status` patch to mimic's entries: the controller changes only `status.parents[]` entries of `controllerName: mimic.platform.io/mesh`, but a compromised controller could rewrite the status (never the `spec`) of any route. The mesh view a sidecar fetches holds the Services of its own namespace and the destinations its `MimicConfig` declares in a namespace that consents with a `ReferenceGrant`; a pod reads its own deployment's view only, and no Secret, label or annotation reaches a view. Whoever can `exec`/`get` the two Secrets
-or the controller pods can obtain the TLS seed: restrict that access. Whoever can use `pods/portforward`
+No `get` and no write on pods, no access to ReplicaSets, StatefulSets, service accounts or other Secrets, no `create`, `update` or `delete` on any Gateway API object and nothing on `customresourcedefinitions`. Without `gateway.enabled` there is no write on Deployments and nothing on `gateways` or `gatewayclasses`. RBAC cannot narrow the `httproutes/status` patch to mimic's entries: the controller changes only `status.parents[]` entries of `controllerName: mimic.platform.io/mesh`, but a compromised controller could rewrite the status (never the `spec`) of any route. The mesh view a sidecar fetches holds the Services of its own namespace and the destinations its `MimicConfig` declares in a namespace that consents with a `ReferenceGrant`; a pod reads its own deployment's view only, and no Secret, label or annotation reaches a view. Whoever can `exec`/`get` these Secrets
+or the controller pods can obtain the TLS seed and the key of the mesh authority: restrict that access. Whoever can use `pods/portforward`
 in the release namespace can read every discovered report.
 
 ## Mesh
@@ -75,8 +76,7 @@ The [mesh](Mesh) is on by default (`mesh.enabled`); with `false` the controller 
 nothing and the rules below are not rendered.
 
 **What the controller reads:** the mesh rows of the [RBAC](#rbac) table above, cluster-wide and only with
-`mesh.enabled`. RBAC cannot limit a read to metadata: the grant covers whole Deployments, and the controller
-asks for their metadata only.
+`mesh.enabled`.
 
 Nothing watched is writable. The ClusterRole has **no Secret rule**: Secrets stay in the namespaced Role,
 limited by name to the two chart Secrets. The Gateway API CRD may be absent; the rule is then harmless,
@@ -86,6 +86,13 @@ Deployments: the controller asks the API server for their **metadata only**, but
 to metadata, so the grant covers whole Deployment objects in every namespace. The same cluster-wide read
 applies to Services, EndpointSlices and MimicConfigs. A compromised controller could therefore read
 every Deployment spec.
+
+Pods: the request and the grant are the same as for Deployments. Of each pod, the controller keeps in memory
+the namespace, the name, the UID, the creation time, the keys of mimic, the name of the ReplicaSet or the StatefulSet,
+and the hash of the pod template. It keeps no other label or annotation. This version uses the pods to prepare the
+[encryption between pods](Mesh#what-is-coming), and no view holds them yet. A sidecar gets a certificate of its own application only: the controller
+takes the pod from the checked token, and the application from this list of pods. The private key stays in the memory of the sidecar. A compromised controller could read every pod
+spec, with its literal `env` values. `mesh.enabled: false` removes the rule.
 
 **View isolation.** `GET /v1/workloads/<deployment>/mesh` serves a pod only the view of its own
 deployment. The pod's name comes from the `TokenReview` of its projected token (a token without a pod
@@ -138,6 +145,31 @@ byte; the delays held at once per caller pod are bounded by the Service's `maxRe
 connections. No metric label or access field of faults carries a path, a header or query value or a body byte. The
 decision (`mimic-core` `mesh::fault`) has no clock, no I/O and no random source of its own: the two draws are
 passed in. See [Mesh](Mesh#fault-injection).
+
+### The marks of the pods
+
+**The mesh does not encrypt the traffic between pods yet, and does not check who calls.** This version prepares it: the webhook
+writes the name of the application on each injected pod, in the annotation `mimic.platform.io/mesh-application`. The
+`ValidatingAdmissionPolicy` `<release>-mesh-marks` keeps this name correct. It exists with `mesh.enabled`, applies to each user (the
+warning below gives one exception), and refuses these requests:
+
+- a new pod with the annotation, but without the sidecar, or with another name than the one of the
+  [label or the owner](Configuration#labels-and-annotations-of-a-pod);
+- a change, an addition or a removal of this annotation on a pod that exists, also through its status or its binding;
+- the same for the label `mimic.platform.io/gateway`, which selects the pods of a [gateway](Gateway);
+- a change of the label `mimic.platform.io/application` on a pod with the annotation;
+- the label `mimic.platform.io/mesh-tls` on each new pod.
+
+> **Warning: a user of `mesh.trustedSchedulers` can choose the application of each pod that has no node yet.** The policy does not
+> check the bindings of these users, and the API server copies the annotations and the labels of a binding to the pod. The
+> list is empty by default. Write only the service account of a scheduler in it, and let no person and no app use this account.
+> The policy checks each other request of these users.
+
+The policy does not apply in `kube-system`, `kube-public`, `kube-node-lease` and the release namespace. It selects only the
+pods with one of these keys, and it never needs the controller. An administrator can remove it.
+
+A person who can create pods or change Deployments in a namespace can choose the name of an application of this namespace. A
+name that a person wrote before the policy existed stays until the pod is created again.
 
 ## Gateway
 
@@ -275,7 +307,7 @@ The gateway terminates TLS with `rustls` and `ring`:
 
 - TLS 1.2 and TLS 1.3 only;
 - AEAD cipher suites with ECDHE only (no CBC, no RSA key exchange);
-- ALPN `http/1.1` only;
+- ALPN `h2` and `http/1.1`;
 - no early data (0-RTT) and no client certificate;
 - bounded server session cache (no stateless ticket).
 
@@ -321,8 +353,8 @@ Limits:
 - Root on the VM owns the workload. Each local process can read the redacted data on loopback.
 - The node port of the VM listener (`NodePort`, and also `LoadBalancer`) relies on the NetworkPolicy. The network
   plugin must apply it.
-- When the sidecar does not run, a local user can bind its ports 15001 and 15006, and get the traffic of the app,
-  not redacted.
+- systemd holds the ports 15001 and 15006, so another local user cannot get the traffic of the app. But a local user
+  can take the admin port 15100 while the sidecar does not run. The sidecar then does not start.
 - A firewall rule of the VM for an inbound port of the app does not match the connection of the client after the
   capture starts
   ([Virtual machines](VM#5-install-on-the-vm)).

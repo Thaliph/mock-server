@@ -25,6 +25,7 @@ fn at(
         target,
         authority,
         fields,
+        ended: false,
     })
 }
 
@@ -44,6 +45,27 @@ fn name(n: &str) -> Host {
 
 const HOST: (&str, &[u8]) = ("host", b"a.example.com");
 const BAD: Result<Host, Reason> = Err(Reason::InvalidRequest);
+
+#[test]
+fn gw_136_a_length_without_a_body_gives_400_on_http2() {
+    let with = |version, ended, length: &'static [u8]| {
+        check(&EdgeRequest {
+            version,
+            method: "POST",
+            target: "/",
+            authority: None,
+            fields: &[HOST, ("Content-Length", length)],
+            ended,
+        })
+    };
+    for length in [&b"10"[..], b"0010"] {
+        assert_eq!(with(Version::Http2, true, length), BAD);
+        assert!(with(Version::Http2, false, length).is_ok());
+        assert!(with(Version::Http11, true, length).is_ok());
+    }
+    assert!(with(Version::Http2, true, b"0").is_ok());
+    assert!(with(Version::Http2, true, b"00").is_ok());
+}
 
 #[test]
 fn gw_47_smuggling_gives_400() {
@@ -523,9 +545,10 @@ proptest! {
             any::<String>(),
         ]),
         fields in prop::collection::vec(any_field(), 0..6),
+        ended in any::<bool>(),
     ) {
         let lines: Vec<(&str, &[u8])> = fields.iter().map(|(n, v)| (n.as_str(), v.as_slice())).collect();
-        let req = EdgeRequest { version, method, target: &target, authority: authority.as_deref(), fields: &lines };
+        let req = EdgeRequest { version, method, target: &target, authority: authority.as_deref(), fields: &lines, ended };
         let got = check(&req);
         let named = |n: &str| lines.iter().filter(|(name, _)| name.eq_ignore_ascii_case(n)).count();
         // Field names in another case give the same answer.

@@ -76,7 +76,8 @@ kubectl -n shop wait --for=condition=Programmed gateway/web --timeout=60s
 kubectl -n shop get gateway web
 ```
 
-The Gateway is `Programmed` when its Deployment has an available replica and its Service has an address. A gateway
+The Gateway is `Programmed` when its Deployment has an available replica and its Service has an address. After a
+change of its listeners, it is `Programmed` again when the rollout ends and no old pod is left. A gateway
 pod is ready only when it holds a view of its routes ([Readiness](#readiness-without-a-view)). A Gateway with no route
 has an empty view, so it is ready. Send a request from a pod in the cluster that has `curl`:
 
@@ -120,8 +121,80 @@ The route has no `namespace` in `parentRefs`, so it names the Gateway `web` of i
 seconds the request reaches a ready pod of `store`. The matches, weights, retries, timeouts, mirrors and header
 modifiers of a rule are those of the mesh ([Mesh](Mesh#routes)).
 
-The gateway sends the request to the pod addresses of the Service, not to its ClusterIP. It uses the protocol of the
-client: HTTP/1.1 or HTTP/2 with prior knowledge.
+The gateway sends the request to the pod addresses of the Service, not to its ClusterIP.
+
+### The protocol of the backend: `appProtocol`
+
+The gateway always sends cleartext to a backend. The first row that applies gives the protocol:
+
+| Backend and request | Protocol to the backend |
+|---|---|
+| The Service port has `appProtocol: kubernetes.io/h2c` | HTTP/2 with prior knowledge, for each client |
+| The client uses HTTP/1.1 | HTTP/1.1 |
+| The client uses HTTP/2 with prior knowledge on an `HTTP` listener | HTTP/2 with prior knowledge |
+| The client uses HTTP/2 on an `HTTPS` listener, for gRPC | HTTP/2 with prior knowledge |
+| The client uses HTTP/2 on an `HTTPS` listener, for another request | HTTP/1.1 |
+
+So a browser on HTTP/2 can use a backend that knows only HTTP/1.1. If your backend needs HTTP/2, set the field on its
+Service port:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata: {name: ledger, namespace: shop}
+spec:
+  selector: {app: ledger}
+  ports:
+    - name: grpc
+      port: 9090
+      appProtocol: kubernetes.io/h2c
+```
+
+Set it on each gRPC port. Without it, a gRPC request on HTTP/2 still reaches the backend on HTTP/2. But if the pod does
+not answer in HTTP/2, the client gets `502` `invalid-response`: the gateway does not try another pod and does not eject
+this one.
+
+The gateway ignores every other value of `appProtocol`. The sidecars ignore the field: they keep the protocol of the
+application.
+
+### Redirects
+
+A rule with the filter `RequestRedirect` answers the client with a redirect. No request goes to a backend. This route
+sends each request of the `http` listener to HTTPS:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: to-https, namespace: shop}
+spec:
+  parentRefs: [{name: web, sectionName: http}]
+  hostnames: [shop.example.com]
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect: {scheme: https, statusCode: 301}
+```
+
+| Field of `requestRedirect` | Values | Without the field |
+|---|---|---|
+| `scheme` | `http`, `https` | the scheme of the listener |
+| `hostname` | a DNS name, without a wildcard | the host of the request |
+| `port` | 1 to 65535 | the well-known port of `scheme`, else the port of the listener |
+| `statusCode` | 301, 302, 303, 307, 308 | 302 |
+| `path` | `ReplaceFullPath` or `ReplacePrefixMatch`: empty, or a path that starts with `/`. At most 1024 bytes of printable ASCII, without a space, `?`, `#` and `\` | the path of the request |
+
+- The query of the request stays in the `Location`.
+- The rule must have no `backendRefs`, no `RequestMirror` and no second redirect.
+- `ReplacePrefixMatch` needs exactly one match, of type `PathPrefix`.
+- A `ResponseHeaderModifier` applies to the answer, but it cannot change `Location`.
+- The controller refuses another value with `Accepted: False`, `UnsupportedValue`, and the path of the field.
+- The sidecars do not support this filter. A route with a Service parent and a redirect is not programmed for that parent.
+- `mimic_mesh_requests_total` counts the redirects with `backend="redirect"`. The gateway writes at most 10 access lines
+  for them each second.
+- A request whose `Location` would be longer than 16 KiB gets `414`.
+
+> **Port of the `Location`.** A Service or a load balancer can map port 443 to another listener port. With `scheme: https`
+> and no `port`, the `Location` has no port, so the client uses 443. Set `port` if the clients use another port.
 
 ### Which routes attach: `allowedRoutes`
 
@@ -435,7 +508,8 @@ The Gateway lists in `status.addresses`:
 - for `ClusterIP` and `NodePort`, the `clusterIPs` of the Service (type `IPAddress`);
 - for `LoadBalancer`, the ingress `ip`s (type `IPAddress`), then the ingress `hostname`s (type `Hostname`).
 
-The list holds at most 16 addresses. It is empty while the Gateway is not programmed.
+The list holds at most 16 addresses. It is empty while the Gateway is not programmed, but it stays during
+`rollout in progress`.
 
 ## Reading the status
 
@@ -480,6 +554,7 @@ object. mimic does not serve it, so it does not write to it.
 | The Deployment is missing, its `observedGeneration` is below its `generation`, or no replica is available | `False` | `Pending` | `<a> of <r> replicas available` |
 | The Deployment has a `ReplicaFailure` condition `True` | `False` | `NoResources` | `replica creation failed` |
 | No address: the Service is missing, has no `clusterIPs`, or a `LoadBalancer` has no ingress | `False` | `AddressNotAssigned` | `no address assigned` |
+| The listeners changed, and an old pod is still there | `False` | `Pending` | `rollout in progress` |
 | Else | `True` | `Programmed` | `<a> of <r> replicas available` |
 
 **Listeners.** Each entry of `status.listeners` has `name`, `supportedKinds`, `attachedRoutes` and four conditions:
@@ -568,7 +643,8 @@ spec:
   the first `HTTPS` listener on the port whose `hostname` matches the SNI, in specificity order.
   After the handshake, the gateway checks the request `Host` against the listeners. If `Host` picks
   a different listener than the SNI listener, the gateway answers `421` with
-  `x-mimic-error: misdirected`, `connection: close`, and an empty body.
+  `x-mimic-error: misdirected` and an empty body. On HTTP/1.1 the connection closes. On HTTP/2 it
+  stays open, and the client sends the request again on a new connection.
 - **Rotation and delay.** The gateway polls `<MIMIC_GATEWAY_CERT_DIR>/<secret>` every
   `MIMIC_GATEWAY_CERT_POLL` (default `10s`) and reloads changed files without a restart. The
   kubelet syncs a changed Secret after its sync period, often 1 to 2 minutes. Open connections keep
@@ -580,8 +656,9 @@ spec:
   `gateway certificate not loaded` (`secret`, `reason`) per streak (`missing`, `too_large`,
   `invalid`, `unsupported_key`, or `key_mismatch`) and reports the Secret state in
   `mimic_gateway_certificates{state}` (`loaded`, `stale`, `missing`, `invalid`).
-- **HTTP/1.1 only.** ALPN offers `http/1.1` only. A client that requires HTTP/2 over TLS (for
-  example gRPC) fails the handshake.
+- **HTTP/2 and HTTP/1.1.** ALPN offers `h2`, then `http/1.1`. Browsers and gRPC clients get HTTP/2.
+  A client without ALPN gets HTTP/1.1. See
+  [The protocol of the backend](#the-protocol-of-the-backend-appprotocol).
 
 ### Refused cases and accepted limits (#458)
 
@@ -606,7 +683,7 @@ spec:
 
 `mimic-sidecar` with `MIMIC_ROLE=gateway` installs nothing: no iptables rules, no trust, no state file. It records
 nothing and mocks nothing. It binds `0.0.0.0:<port>` and `[::]:<port>` for each port of `MIMIC_GATEWAY_PORTS`. It
-serves HTTP/1.1 and HTTP/2 with prior knowledge. If a bind fails, the process exits 1 with one ERROR
+serves HTTP/1.1 and HTTP/2 (with prior knowledge on an `HTTP` listener, with ALPN on an `HTTPS` listener). If a bind fails, the process exits 1 with one ERROR
 `gateway listener failed` that names the port.
 
 The listeners face clients that mimic does not trust, so they have bounds:
@@ -618,10 +695,10 @@ The listeners face clients that mimic does not trust, so they have bounds:
 | Time for a request head | `MIMIC_GATEWAY_HEADER_TIMEOUT` (default `10s`), from the accept and again after each answer, for HTTP/1 and HTTP/2. An HTTP/2 connection that sends no `HEADERS` is closed at this timeout. |
 | Size of a request head | 64 KiB, else `431` or the connection is closed |
 | Idle keep-alive connection | closed after `MIMIC_GATEWAY_IDLE_TIMEOUT` (default `60s`), once the connection has had its first answer |
-| HTTP/2 | 8 concurrent streams (one connection holds at most 8 routed requests, #765), a 64 KiB header list, connection and stream windows of 64 KiB, adaptive windows off, a 16 KiB send buffer, read backpressure while kernel writes stall, and the reset-flood limits of `hyper` |
+| HTTP/2 | 8 concurrent streams (one connection holds at most 8 routed requests, #765), a 64 KiB header list, connection and stream windows of 64 KiB, adaptive windows off, a 16 KiB send buffer, read backpressure while kernel writes stall, the reset-flood limits of `hyper`, and a budget of 100 requests that the client resets or breaks, or that an HTTP/1.1 backend answers before the end of the body, for each connection, plus 10 each second (over it, the connection closes with the INFO line `the client reset or did not end too many requests`) |
 
-The refusals of the gateway (`no-route`, `invalid-request` and `unsupported`) write at most 10 access lines per second
-for each reason, so a flood of bad requests writes one WARN `refusal log limit reached` with the count of the lines not
+The refusals of the gateway (`no-route`, `invalid-request`, `unsupported` and `misdirected`) and its redirects write at
+most 10 access lines per second for each reason (`redirect` for the redirects), so a flood of bad requests writes one WARN `refusal log limit reached` with the count of the lines not
 written ([Access logs](Access-logs#what-the-lines-do-not-tell)).
 
 The controller sets only `MIMIC_ROLE`, `MIMIC_GATEWAY_PORTS`, `MIMIC_LOG`, `MIMIC_MAX_CONNECTIONS`,

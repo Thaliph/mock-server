@@ -307,6 +307,11 @@ impl Exclusions {
         Ok(Self(out))
     }
 
+    /// The entries of `self`, then those of `other`.
+    pub fn and(&self, other: Self) -> Self {
+        Self(self.0.iter().cloned().chain(other.0).collect())
+    }
+
     /// With an SNI, host entries are compared with it; without, IP entries with the
     /// destination address.
     pub fn matches(&self, sni: Option<&str>, dst: IpAddr) -> bool {
@@ -350,7 +355,7 @@ fn parse_entry(entry: &str) -> Result<Exclude, String> {
 
 /// A DNS name: labels of 1 to 63 letters, digits, `-` or `_`, not starting or ending with
 /// `-`; at most 253 bytes; one trailing dot accepted. Returned normalised.
-fn valid_host(name: &str) -> Option<String> {
+pub(crate) fn valid_host(name: &str) -> Option<String> {
     let host = normalise_host(name);
     if host.is_empty() || host.len() > 253 {
         return None;

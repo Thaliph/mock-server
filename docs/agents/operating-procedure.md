@@ -78,7 +78,7 @@ rereading all project documentation.
 
 ## 6. Choose Between Sequential and Parallel Execution
 
-- **Parallel** (max 2 writers): Only when tasks edit strictly disjoint files on separate branches
+- **Parallel** (max 3 writers): Only when tasks edit strictly disjoint files on separate branches
   and separate worktrees, OR when pairing read-only agents (`repo-explorer`, `code-critic`,
   `reviewer`, `ci-triage`) with a single writer.
 - **Sequential**: Whenever tasks touch shared files (`docs/SPEC.md`, shared `mimic-core` modules),
@@ -112,7 +112,7 @@ Follow [`docs/agents/model-allocation.md`](model-allocation.md):
 ## 9. Isolate Concurrent Modifications
 
 - Use the `worktree-isolation` skill: one branch and one worktree per writer.
-- Never run `git checkout`/`git switch`/`git reset` inside `/home/master/mock-server` or another
+- Never run `git checkout`/`git switch`/`git reset` inside the root checkout or another
   agent's worktree.
 - Land (commit + push or merge) edits BEFORE removing a worktree or killing a `share`/`branch`
   sub-agent.

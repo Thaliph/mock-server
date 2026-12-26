@@ -112,7 +112,7 @@ struct Inner {
     /// Milliseconds a mocked connection may stay silent in the middle of a request.
     stall_ms: AtomicU64,
     /// `MIMIC_MOCK_PASSTHROUGH`.
-    passthrough: OnceLock<Exclusions>,
+    passthrough: OnceLock<Arc<Exclusions>>,
 }
 
 /// The mock of a sidecar: answers outbound requests from the snapshot while the mode is
@@ -162,11 +162,13 @@ impl Mock {
     /// The destinations handled as in discovery while in mock (`MIMIC_MOCK_PASSTHROUGH`);
     /// set once, at start.
     pub fn set_passthrough(&self, passthrough: Exclusions) {
-        let _ = self.0.passthrough.set(passthrough);
+        let _ = self.0.passthrough.set(Arc::new(passthrough));
     }
 
-    pub(crate) fn passthrough(&self) -> &Exclusions {
-        self.0.passthrough.get_or_init(Exclusions::default)
+    /// The list of the variable, or the one that the controller made longer (#887).
+    pub(crate) fn passthrough(&self) -> Arc<Exclusions> {
+        let pulled = self.0.snapshot.mode().lists().passthrough;
+        pulled.unwrap_or_else(|| self.0.passthrough.get_or_init(Arc::default).clone())
     }
 
     /// Exposes the `mimic_mock_*` metrics in `metrics`.
@@ -1144,15 +1146,19 @@ impl Conn {
             body: decoded.as_deref(),
         };
         let inner = &self.mock.0;
+        let without_a_set = |reason: Miss| Decision {
+            response: reason.response(),
+            label: "miss",
+            miss: Some(reason),
+            delay: 0,
+            offsets: Vec::new(),
+            mock_set: None,
+        };
+        if !inner.snapshot.mode().known() {
+            return without_a_set(Miss::ModeUnknown);
+        }
         let Some((index, mock_set)) = inner.snapshot.current() else {
-            return Decision {
-                response: Miss::Authority.response(),
-                label: "miss",
-                miss: Some(Miss::Authority),
-                delay: 0,
-                offsets: Vec::new(),
-                mock_set: None,
-            };
+            return without_a_set(Miss::Authority);
         };
         let policy = inner.snapshot.mode().matching();
         match index.lookup(&inner.redactor, &request, policy) {

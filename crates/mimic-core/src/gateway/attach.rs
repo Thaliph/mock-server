@@ -11,7 +11,9 @@ use crate::condition::{Condition, bounded};
 use crate::mesh::input::{
     GATEWAY_GROUP, ParentGateway, ParentListener, ParentRef, Route, RouteNamespaces, Snapshot,
 };
-use crate::mesh::route::{CONTROLLER_NAME as MESH_CONTROLLER, Compiled, ParentStatus, compile};
+use crate::mesh::route::{
+    CONTROLLER_NAME as MESH_CONTROLLER, Compiled, ParentStatus, compile_for_gateway,
+};
 
 /// A route attached to a listener.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +104,7 @@ pub fn attach(snapshot: &Snapshot) -> Attached {
         if named.is_empty() {
             continue;
         }
-        let c = compile(route, &snapshot.services, snapshot.grants.as_deref());
+        let c = compile_for_gateway(route, &snapshot.services, snapshot.grants.as_deref());
         // (Gateway key, listener name) -> effective hostnames, each listener once.
         let mut joins: BTreeMap<(String, &str), Vec<String>> = BTreeMap::new();
         let mut entries = vec![];
