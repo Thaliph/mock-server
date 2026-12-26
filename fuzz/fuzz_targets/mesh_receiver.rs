@@ -31,21 +31,35 @@ fuzz_target!(|data: &[u8]| {
     let capped = &payload[..payload.len().min(DETECT_LIMIT)];
 
     let mut acc = Vec::with_capacity(capped.len());
+    let mut decided = false;
     for chunk in capped.chunks(step) {
         acc.extend_from_slice(chunk);
         assert!(acc.len() <= DETECT_LIMIT);
         let d = receiver_decision(mode, port, plain_ports, &acc, elapsed, app_waiting, app_sent);
         if !matches!(d, ReceiverDecision::Wait | ReceiverDecision::HoldApp(_)) {
-            assert_eq!(
-                d,
-                receiver_decision(mode, port, plain_ports, &acc, elapsed, app_waiting, app_sent)
-            );
+            if d != ReceiverDecision::SendAppPlain {
+                assert_eq!(
+                    d,
+                    receiver_decision(
+                        mode,
+                        port,
+                        plain_ports,
+                        capped,
+                        elapsed,
+                        app_waiting,
+                        app_sent
+                    )
+                );
+            }
+            decided = true;
             break;
         }
     }
-    let final_chunked =
-        receiver_decision(mode, port, plain_ports, &acc, elapsed, app_waiting, app_sent);
-    let final_whole =
-        receiver_decision(mode, port, plain_ports, &acc, elapsed, app_waiting, app_sent);
-    assert_eq!(final_chunked, final_whole);
+    if !decided {
+        let final_chunked =
+            receiver_decision(mode, port, plain_ports, &acc, elapsed, app_waiting, app_sent);
+        let final_whole =
+            receiver_decision(mode, port, plain_ports, capped, elapsed, app_waiting, app_sent);
+        assert_eq!(final_chunked, final_whole);
+    }
 });
