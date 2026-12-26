@@ -458,8 +458,18 @@ fn ipv6_original_dst(
     local_scope: u32,
     peer_scope: u32,
 ) -> SocketAddr {
-    let _ = (raw_scope, local_scope, peer_scope);
-    SocketAddr::V6(SocketAddrV6::new(ip, port, flowinfo, 0))
+    let scope = if raw_scope != 0 {
+        raw_scope
+    } else if (ip.segments()[0] & 0xffc0) == 0xfe80 {
+        if local_scope != 0 {
+            local_scope
+        } else {
+            peer_scope
+        }
+    } else {
+        0
+    };
+    SocketAddr::V6(SocketAddrV6::new(ip, port, flowinfo, scope))
 }
 
 /// The destination read from netfilter's `SO_ORIGINAL_DST` / `IP6T_SO_ORIGINAL_DST`; fails when
