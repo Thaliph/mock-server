@@ -1472,6 +1472,8 @@ gw_refuse() {
 gw_refuse "needs mesh.enabled" gw_on --set mesh.enabled=false
 gw_refuse "needs image.digest" gw_on --set image.digest=""
 gw_refuse "gateway.namespaces" gw_on --set gateway.namespaces=null
+gw_refuse "excluded by the webhook" gw_on --set 'gateway.namespaces={kube-system}'
+gw_refuse "excluded by the webhook" gw_on --set 'gateway.namespaces={mimic-system}'
 gw_refuse "Gateway API CRDs" render --set gateway.enabled=true --set image.digest="$digest" --set 'gateway.namespaces={shop}' --api-versions gateway.networking.k8s.io/v1/GatewayClass
 gw_refuse "Gateway API CRDs" render --set gateway.enabled=true --set image.digest="$digest" --set 'gateway.namespaces={shop}' --api-versions gateway.networking.k8s.io/v1/Gateway
 gw_refuse "gateway.serviceType" gw_on --set gateway.serviceType=ExternalName
