@@ -1489,6 +1489,81 @@ fn mtl_02_the_controller_signs_for_a_pod_that_it_watches() {
     assert_eq!(gauge(admin, answers), Some(1));
 }
 
+/// The client of the sidecar against the route of the controller: the two sides of one contract.
+#[test]
+fn mtl_07_the_client_of_the_sidecar_gets_its_certificate_from_the_controller() {
+    use base64::Engine;
+    use mimic_core::mesh::tls::TlsMode;
+    use mimic_sidecar::discovery::Target;
+    use mimic_sidecar::mesh::MeshConfig;
+    use mimic_sidecar::mesh::certificate::{CertificateClient, CertificateState};
+    let valkey = FakeValkey::start("127.0.0.1:0".parse().unwrap());
+    let url = format!("redis://{}", valkey.addr);
+    let kube = FakeKube::start("mtl07");
+    let mut controller = Process::spawn(
+        BIN,
+        &env(&[("MIMIC_VALKEY_URL", &url), ("KUBECONFIG", &kube.kubeconfig)]),
+    );
+    let api = controller.addr_of("sidecar api listening");
+    let admin = controller.admin_addr();
+    wait_status(admin, "/readyz", 200, Duration::from_secs(15));
+    wait_gauge(admin, "mimic_mesh_ca_ready", 1, Duration::from_secs(10));
+
+    let ca = base64::engine::general_purpose::STANDARD
+        .decode(kube.secret()["ca.crt"].as_str().unwrap())
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let token_file = dir.path().join("token");
+    std::fs::write(&token_file, "not-valid").unwrap();
+    let config = MeshConfig {
+        enabled: true,
+        target: Some(Target {
+            url: format!("https://{api}"),
+            ca: String::from_utf8(ca).unwrap(),
+            // The certificate of the controller names its Service, not this address.
+            server_name: Some("mimic.mimic-system.svc".to_string()),
+            token_file: token_file.clone(),
+            workload: "pay".to_string(),
+        }),
+        ..MeshConfig::default()
+    };
+    let state = CertificateState::new(TlsMode::Permissive);
+    let client = CertificateClient::new(&config, state.clone())
+        .unwrap()
+        .unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.spawn(client.run(std::future::pending()));
+
+    // A refused token, then a pod that the controller does not know, then the pod: no restart.
+    let answers = |result| format!("mimic_mesh_certificates_total{{result=\"{result}\"}}");
+    let refused = |result| {
+        wait_until(|| gauge(admin, &answers(result)).unwrap() >= 1);
+        assert!(!state.ready() && state.current().is_none());
+    };
+    refused("unauthorized");
+    std::fs::write(&token_file, "pod-pay-cred\n").unwrap();
+    refused("unavailable");
+    drop(controller);
+    kube.add_the_pod();
+    let port = api.to_string();
+    let _controller = Process::spawn(
+        BIN,
+        &env(&[
+            ("MIMIC_VALKEY_URL", &url),
+            ("KUBECONFIG", &kube.kubeconfig),
+            ("MIMIC_SIDECAR_API_ADDR", &port),
+        ]),
+    );
+    // The next try comes at most 16 s after the last one.
+    wait_within(Duration::from_secs(40), || state.ready());
+    let held = state.current().unwrap();
+    let identity = held.identity().to_string();
+    assert_eq!(identity, "spiffe://cluster.local/ns/shop/app/pay");
+    let record = kube.stored(SEED_PATH).annotations;
+    let root = &record["mimic.platform.io/mesh-roots"].as_str().unwrap()[..16];
+    assert_eq!((held.root(), held.roots()), (root, &[root.to_string()][..]));
+}
+
 #[test]
 fn mtl_58_without_the_permission_on_pods_the_controller_injects_and_serves_the_views() {
     use base64::Engine;
@@ -2039,9 +2114,13 @@ fn ctl_13_the_read_api_refuses_a_non_loopback_peer_and_stops_on_sigterm() {
 }
 
 fn wait_until(condition: impl Fn() -> bool) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    wait_within(Duration::from_secs(10), condition);
+}
+
+fn wait_within(timeout: Duration, condition: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + timeout;
     while !condition() {
-        assert!(std::time::Instant::now() < deadline, "not restored in 10 s");
+        assert!(std::time::Instant::now() < deadline, "not in {timeout:?}");
         thread::sleep(Duration::from_millis(100));
     }
 }

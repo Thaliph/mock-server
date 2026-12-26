@@ -19,6 +19,7 @@ use mimic_sidecar::limits;
 use mimic_sidecar::listen_fds::{self, Passed};
 use mimic_sidecar::listener::{self, Direction, Shared, TunnelConfig, TunnelMetrics};
 use mimic_sidecar::load::{LoadConfig, Marker};
+use mimic_sidecar::mesh::certificate::{self, CertificateClient, CertificateState};
 use mimic_sidecar::mesh::{Follower, MeshConfig, MeshState};
 use mimic_sidecar::mock::Mock;
 use mimic_sidecar::mode::{ModeConfig, ModeState};
@@ -234,6 +235,17 @@ async fn run(
     } else {
         None
     };
+    let certificate = mesh.enabled.then(|| {
+        let state = CertificateState::new(mesh.tls);
+        state.register(&mut metrics);
+        state
+    });
+    let certificates = match &certificate {
+        Some(state) => {
+            CertificateClient::new(&mesh, state.clone()).map_err(std::io::Error::other)?
+        }
+        None => None,
+    };
     let follower = match &mesh_state {
         Some(state) => {
             Follower::new(mesh, state.clone(), mode.clone()).map_err(std::io::Error::other)?
@@ -342,6 +354,10 @@ async fn run(
         let stop = shutdown.clone();
         tokio::spawn(follower.run(async move { stop.wait().await }));
     }
+    if let Some(certificates) = certificates {
+        let stop = shutdown.clone();
+        tokio::spawn(certificates.run(async move { stop.wait().await }));
+    }
     if let Some(state) = mesh_state.clone() {
         let stop = shutdown.clone();
         tokio::spawn(state.run_age(async move { stop.wait().await }));
@@ -408,7 +424,8 @@ async fn run(
     let mut admin_router = admin::router(metrics, readiness)
         .merge(probes::router(Arc::new(probes)))
         .merge(discovery.router())
-        .merge(snapshot.router());
+        .merge(snapshot.router())
+        .merge(certificate::router(certificate));
     if let Some(load) = &load {
         admin_router = admin_router.merge(load.router());
     }

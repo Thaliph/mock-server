@@ -49,12 +49,18 @@ All notable changes to mimic are documented in this file. The format follows
     namespace. RBAC cannot limit this to the metadata, so a stolen token of the controller can read whole pods. With
     `mesh.enabled: false`, there is no rule and no request. If the rule is absent, the controller works as before, and
     writes a WARN `mesh watch error` each 10 s.
-- **Certificates of the mesh.** The fourth part of the encryption between pods. **The traffic between pods stays plain,** and
-  no sidecar asks for a certificate yet. The sidecar API has the new route `POST /v1/mesh/certificate`: a pod gets a certificate of
-  24 h for its own application, and no field of the request can change the name. New metric: `mimic_mesh_certificates_total`.
+- **Certificates of the mesh.** The fourth part of the encryption between pods. **The traffic between pods stays plain.**
+  The sidecar API has the new route `POST /v1/mesh/certificate`: a pod gets a certificate of 24 h for its own application, and no field of the request can change the name. New metric: `mimic_mesh_certificates_total`.
   The new chart value `mesh.tls.trustDomain` (`MIMIC_MESH_TRUST_DOMAIN`, default `cluster.local`) is the first part of each
   identity.
   - **Upgrade:** nothing to do. With `mesh.enabled: false`, the route answers `404`.
+- **Each new sidecar gets a certificate.** The fifth part of the encryption between pods. **The traffic between pods stays plain,**
+  and nothing uses the certificate yet. With the mesh on, a sidecar asks the controller for a certificate at start and after 7 to
+  8 hours. The private key stays in its memory. Without a certificate, the pod starts, becomes Ready and serves its traffic as
+  before. New metrics of the sidecar: `mimic_mesh_certificate_requests_total`, `mimic_mesh_certificate_expiry_timestamp_seconds` and
+  `mimic_mesh_trust_root`. New path on its admin port: `/readyz/mesh`, which no probe uses yet.
+  - **Upgrade:** a running pod changes only when you restart it. A sidecar that gets no certificate writes one WARN
+    `mesh certificate request failed`, and tries again after at most 60 s. The wiki page Troubleshooting gives the causes.
 
 ### Fixed
 

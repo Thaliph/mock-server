@@ -1,8 +1,32 @@
-//! The times of the mesh certificate of a process (spec §7.13 "Identity and certificates"), and the
-//! reasons of a mesh connection that failed. The clock and the random values are inputs.
+//! The mode of the mesh connections (spec §7.13 "Modes"), the times of the mesh certificate of a
+//! process ("Identity and certificates"), and the reasons of a mesh connection that failed. The clock and the random values are inputs.
 
 use std::fmt;
+use std::str::FromStr;
 use std::time::Duration;
+
+/// The mode of the mesh connections (spec §7.13 "Modes").
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TlsMode {
+    #[default]
+    Off,
+    Permissive,
+    Strict,
+}
+
+impl FromStr for TlsMode {
+    /// What is expected.
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<TlsMode, &'static str> {
+        match value {
+            "off" => Ok(TlsMode::Off),
+            "permissive" => Ok(TlsMode::Permissive),
+            "strict" => Ok(TlsMode::Strict),
+            _ => Err("expected off, permissive or strict"),
+        }
+    }
+}
 
 /// How long to wait after the receipt of a certificate before its renewal: from 7/24 to 8/24 of
 /// the time from `received` (since the Unix epoch) to `not_after` (Unix seconds), at `random`

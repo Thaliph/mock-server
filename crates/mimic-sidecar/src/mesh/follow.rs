@@ -68,7 +68,8 @@ impl PullFailure {
     }
 }
 
-enum Body {
+/// Why [`read_capped`] gives no body.
+pub(super) enum Body {
     TooLarge,
     Error(String),
 }
@@ -170,11 +171,7 @@ impl PullClient {
             200 => self.read(response, parse).await,
             304 => Fetch::NotModified,
             _ => {
-                let wait = response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(retry_after);
+                let wait = retry_after_of(&response);
                 Fetch::Failed(PullFailure::error(Some(status), None, wait))
             }
         }
@@ -338,8 +335,17 @@ fn gunzip(body: &[u8], cap: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// The `Retry-After` of `response`, if it is a number of seconds.
+pub(super) fn retry_after_of(response: &reqwest::Response) -> Option<Duration> {
+    let value = response.headers().get(reqwest::header::RETRY_AFTER)?;
+    retry_after(value.to_str().ok()?)
+}
+
 /// The body of `response`, read chunk by chunk and refused as soon as it goes over `cap`.
-async fn read_capped(mut response: reqwest::Response, cap: usize) -> Result<Vec<u8>, Body> {
+pub(super) async fn read_capped(
+    mut response: reqwest::Response,
+    cap: usize,
+) -> Result<Vec<u8>, Body> {
     if response
         .content_length()
         .is_some_and(|n| usize::try_from(n).map_or(true, |n| n > cap))
