@@ -2826,11 +2826,14 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
     status is 5xx) and `error_permille` (`errors * 1000 / exchanges`, rounded down). An edge from a
     node to itself is not drawn. Tunnelled connections carry no status and are not counted.
   - *Resolution of an authority* (port ignored, host lower-cased, one trailing dot dropped):
-    (1) an IP address equal to a `clusterIP` of a watched Service is that Service (an IPv6 one
-    with or without brackets); (2) `<svc>.<ns>.svc` followed by anything (`.cluster.local` or
-    another cluster domain) is the Service `<ns>/<svc>`, known or not; (3) `<svc>.<ns>` and a bare
-    `<svc>` (the caller's namespace) are that Service only when a watched Service or a deployment
-    with data has that namespace and name; (4) anything else, an unparsable name and any name
+    (1) an IP address equal to a `clusterIP` of a watched Service, or to an endpoint IP of a
+    watched `EndpointSlice` of that Service (a `clusterIP` wins if both hold the IP), is that
+    Service (an IPv6 one with or without brackets); (2) `<svc>.<ns>.svc` followed by anything
+    (`.cluster.local` or another cluster domain) is the Service `<ns>/<svc>`, known or not;
+    (3) `<svc>.<ns>` and a bare `<svc>` (the caller's namespace) are that Service only when a
+    watched Service or a deployment with data has that namespace and name; (4) otherwise, if the
+    outbound scope records `origin.dst` addresses that match an in-cluster Service by rule (1),
+    each matched Service receives an edge; (5) anything else, an unparsable name and any name
     whose labels are not DNS-1123 labels is external. A Service resolves to the deployment of the
     same namespace and name when it has data, else it is a Service node. The map does not match
     Service selectors to Deployments: the mesh view carries none (§7.9).

@@ -18,6 +18,9 @@ pub struct Call {
     pub exchanges: u64,
     /// The exchanges whose recorded status is 5xx.
     pub errors: u64,
+    /// Recorded `origin.dst` addresses of the outbound scope (used as fallback when `authority`
+    /// does not resolve to an in-cluster Service, e.g. reverse proxy preserving client `Host`).
+    pub dsts: Vec<String>,
 }
 
 /// A deployment with stored data and what it called.
