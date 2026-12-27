@@ -245,6 +245,33 @@ class VmArchives(unittest.TestCase):
         attached = [a for a in args if a.startswith(("dist/", "archives/"))]
         self.assertEqual(sorted(attached), sorted([f"dist/mimic-{VERSION}.tgz", *(f"archives/{n}" for n in names)]))
 
+    def test_rel_05_07_image_digests_use_build_job_outputs(self):
+        """Image digests flow through build job outputs rather than replaceable artifacts (#893)."""
+        workflow = ROOT / ".github" / "workflows" / "release.yml"
+        text = workflow.read_text(encoding="utf-8")
+        self.assertNotIn("digest-", text, "release.yml must not pass image digests through digest-* artifacts")
+        jobs = json.loads(
+            subprocess.run(["yq", "-o=json", ".jobs", str(workflow)], capture_output=True, text=True, check=True).stdout
+        )
+        expected_keys = ("app_amd64", "app_arm64", "init_amd64", "init_arm64")
+        for key in expected_keys:
+            self.assertEqual(jobs["build"]["outputs"][key], "${{ steps.digest.outputs.%s }}" % key)
+        self.assertIn("build", jobs["dry-run-summary"]["needs"])
+
+        e2e_step = next(s for s in jobs["e2e"]["steps"] if s.get("name") == "Pull the amd64 digests")
+        self.assertEqual(e2e_step["env"]["APP_AMD64"], "${{ needs.build.outputs.app_amd64 }}")
+        self.assertEqual(e2e_step["env"]["INIT_AMD64"], "${{ needs.build.outputs.init_amd64 }}")
+
+        dry_step = next(
+            s for s in jobs["dry-run-summary"]["steps"] if s.get("name") == "Release notes and indexes (dry run)"
+        )
+        for key in expected_keys:
+            self.assertEqual(dry_step["env"][key.upper()], "${{ needs.build.outputs.%s }}" % key)
+
+        index_step = next(s for s in jobs["publish"]["steps"] if s.get("id") == "index")
+        for key in expected_keys:
+            self.assertEqual(index_step["env"][key.upper()], "${{ needs.build.outputs.%s }}" % key)
+
 
 if __name__ == "__main__":
     unittest.main()
