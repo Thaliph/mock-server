@@ -271,6 +271,7 @@ async fn run(config: Config) -> std::io::Result<()> {
             hub: hub.clone(),
             authority: authority_slot.clone(),
             trust_domain,
+            controller_namespace: webhook.namespace.clone(),
             gateway_namespaces: gateway_namespaces.unwrap_or_default(),
             metrics,
         });

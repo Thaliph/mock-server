@@ -25,6 +25,7 @@ pub struct Certificates {
     pub hub: Arc<Hub>,
     pub authority: Arc<AuthoritySlot>,
     pub trust_domain: TrustDomain,
+    pub controller_namespace: String,
     /// `MIMIC_GATEWAY_NAMESPACES`.
     pub gateway_namespaces: BTreeSet<String>,
     pub metrics: CertificateMetrics,
@@ -92,7 +93,11 @@ impl Certificates {
     fn identity(&self, namespace: &str, pod: &Pod) -> Option<MeshIdentity> {
         let name = match &pod.application {
             Some(name) => Some(name.as_str()),
-            None if self.gateway_namespaces.contains(namespace) => pod.gateway_application(),
+            None if self.gateway_namespaces.contains(namespace)
+                && !mimic_core::inject::excluded(namespace, &self.controller_namespace) =>
+            {
+                pod.gateway_application()
+            }
             None => None,
         }?;
         Some(MeshIdentity {
