@@ -308,9 +308,11 @@ application: an HTTP call gets the status `599`, and the sidecar closes the othe
 of the variable `MIMIC_MOCK_PASSTHROUGH` stay real. `/readyz` answers `503`. To run without the controller, set
 `MIMIC_MODE` in `/etc/mimic/mimic.env` to the mode that you want until its first answer.
 
-**A restart of the sidecar.** With a saved root and a saved mode, the sidecar is ready before it gets its certificate from the
-controller and the lists of the `MimicWorkload`. This takes usually less than 1 s. Until then, it intercepts no TLS and
-records nothing: in `mock` it closes the TLS calls, and in `discovery` all calls stay live and are not recorded. The same occurs at each boot.
+**A restart of the sidecar.** With a saved root and a saved mode, the sidecar waits up to 1 s for its first certificate from the
+controller before it reports ready. If the controller does not answer in 1 s, the sidecar reports ready anyway and retries in the
+background; until the certificate arrives, it intercepts no TLS (in `mock` it closes the TLS calls, and in `discovery` they stay
+live). It also reports ready before it gets the lists of the `MimicWorkload` (usually less than 1 s), and records nothing until
+then. The same occurs at each boot.
 
 **If the sidecar does not run,** systemd holds its ports (`mimic-sidecar.socket`), and the connections of the
 application wait. The sidecar serves them after its start, for example after a restart or an upgrade. If the
