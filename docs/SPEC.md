@@ -10446,12 +10446,11 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
 - (#586) **A first start without the controller gives no TLS interception.** The sidecar and
   then the app must restart after the sidecar saved the root. Until then, outbound TLS is `live`
   in `none` and `discovery`, and closed in `mock` (§8).
-- (#860) **After a restart or a boot, the external sidecar intercepts no TLS for a short time.** With a
-  saved root, it is ready before it has its intermediate. This takes usually less than 1 s when the
-  controller answers. Until then, outbound TLS is `live` in `none` and `discovery`, and closed in
-  `mock` (§8).
-  (#887) It also records nothing until it has the workload lists (§7.11). If the
-  controller cannot be reached after the restart, this time ends when it answers.
+- (#860, #879) **After a restart or a boot, the external sidecar can start before it has its intermediate or workload lists.** With a
+  saved root, it waits up to 1 s for its first intermediate before readiness. If the controller does
+  not answer in 1 s, the sidecar still becomes ready, and outbound TLS is `live` in `none` and
+  `discovery`, and closed in `mock` (§8), until the controller answers.
+  (#887) It also records nothing until it has the workload lists (§7.11).
 - (#860) **The start limit of systemd can keep the app of a virtual machine stopped.** After more
   than 5 starts of `mimic-redirect.service` in 10 s, systemd refuses the next start. The app then
   stays stopped (fail-closed). The operator runs `systemctl reset-failed` on
