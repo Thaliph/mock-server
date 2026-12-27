@@ -607,7 +607,10 @@ fn mtl_10_answer_with_unknown_field_is_refused() {
     let mut process = sidecar(&api, dir.path(), &[]);
     let admin = process.admin_addr();
     let warned = process.wait_log(Duration::from_secs(10), |v| v["message"] == FAILED);
-    assert_eq!(warned["error"], "answer refused: not the JSON of a certificate");
+    assert_eq!(
+        warned["error"],
+        "answer refused: not the JSON of a certificate"
+    );
     assert!(requests(admin, "invalid").unwrap() >= 1.0);
     assert_eq!(requests(admin, "ok"), Some(0.0));
 }
@@ -638,5 +641,8 @@ fn mtl_07_oversized_token_file_is_refused() {
     let warned = process.wait_log(Duration::from_secs(10), |v| v["message"] == FAILED);
     assert_eq!(warned["error"], "token file: too large");
     assert!(requests(admin, "error").unwrap() >= 1.0);
-    assert!(api.requests().is_empty(), "oversized token must not be sent");
+    assert!(
+        api.requests().is_empty(),
+        "oversized token must not be sent"
+    );
 }
