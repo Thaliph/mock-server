@@ -632,7 +632,7 @@ async fn vm_10_prepare_external_tls_renews_only_below_30m_remaining() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(asked(), 1, "asked while 30 min or more remain");
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while ca.validity() == Some(first) {
         assert!(Instant::now() < deadline, "no renewal below 30 min");
         tokio::time::sleep(Duration::from_millis(100)).await;

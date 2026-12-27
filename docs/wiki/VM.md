@@ -238,8 +238,8 @@ The rules capture only the listed UIDs (outbound) and ports (inbound). Other tra
 does not change. These addresses stay direct, so mimic never records a metadata service at one of them:
 
 - the link-local ranges `169.254.0.0/16` and `fe80::/10`;
-- `100.100.100.200` (Alibaba Cloud), `fd00:ec2::254` (AWS), `fd20:ce::254` (Google Cloud) and
-  `fd00:c1::a9fe:a9fe` (Oracle Cloud).
+- `100.100.100.200` (Alibaba Cloud), `fd00:ec2::254` (AWS), `fd20:ce::254` (Google Cloud),
+  `fd00:c1::a9fe:a9fe` (Oracle Cloud), `fd00:42::42` (Scaleway) and `fd00:a9fe:a9fe::1` (Akamai/Linode).
 
 A metadata service at another address is captured.
 
