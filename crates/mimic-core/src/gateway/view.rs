@@ -14,9 +14,9 @@ use crate::mesh::input::{Snapshot, TargetKind};
 use crate::mesh::policy::{Winners, effective};
 use crate::mesh::route::RuleView;
 use crate::mesh::view::{
-    AppProtocol, FORMAT, Fit, Limits, Lookup, MAX_RULES, MAX_SKIPPED_NAMES, ServiceView,
-    check_rule, check_service, etag, generation_key, populate_mirror_labels, service_view, short,
-    valid_key,
+    AppProtocol, FORMAT, FORMAT_2, Fit, JoinContext, Limits, Lookup, MAX_RULES, MAX_SKIPPED_NAMES,
+    ServiceView, check_identities_pending, check_rule, check_service, etag_for, generation_key,
+    identities_pending_count, populate_mirror_labels, service_view, short, valid_key,
 };
 
 /// `tls` in a gateway view of format 2 (§7.13 "The view, format 2"): mode only.
@@ -139,8 +139,9 @@ pub fn build_format(
     snapshot: &Snapshot,
     attached: &Attached,
     gateway: &str,
-    _format: u32,
+    format: u32,
 ) -> Option<Built> {
+    let is_v2 = format == FORMAT_2;
     let gw = snapshot
         .gateways
         .iter()
@@ -244,14 +245,16 @@ pub fn build_format(
         gw.generation,
     );
     let mut view = GatewayView {
-        format: FORMAT,
+        format: if is_v2 { FORMAT_2 } else { FORMAT },
         gateway: gateway.to_string(),
         generations,
-        identities: None,
+        identities: is_v2.then(BTreeMap::new),
         listeners,
-        pending: None,
+        pending: is_v2.then(BTreeMap::new),
         services: BTreeMap::new(),
-        tls: None,
+        tls: is_v2.then(|| GatewayTlsView {
+            mode: snapshot.tls_mode.as_str().to_string(),
+        }),
     };
 
     // Q1: attached routes count in the 4 MiB view bound before Services, oldest first, then by key.
@@ -299,12 +302,14 @@ pub fn build_format(
     }
 
     let lookup = Lookup::new(snapshot);
+    let join_ctx = is_v2.then(|| JoinContext::new(snapshot, None, |ip| !is_special(ip)));
     let winners = Winners::new(&snapshot.configs);
     let mut fit = Fit {
         bytes,
         endpoints: 0,
         skipped: Vec::new(),
         truncated: 0,
+        identities_truncated: 0,
     };
     for key in wanted_services {
         let Some((ns, name)) = key.split_once('/') else {
@@ -313,9 +318,15 @@ pub fn build_format(
         let Some(service) = lookup.services.get(&(ns, name)).copied() else {
             continue;
         };
+        let join = join_ctx
+            .as_ref()
+            .map(|ctx| ctx.join_service(&lookup, service));
         let sv = (view.services.len() < limits.max_services).then(|| {
             let config = winners.get(TargetKind::Service, &service.namespace, &service.name);
             let mut sv = service_view(&lookup, service, effective(config));
+            if let Some(j) = &join {
+                sv.strict = j.strict;
+            }
             if let Some(c) = config {
                 sv.generations.insert(
                     format!("mimicconfig/{}/{}@{}", c.namespace, c.name, c.uid),
@@ -336,7 +347,12 @@ pub fn build_format(
             }
             sv
         });
-        fit.place(&mut view.services, &limits, key, sv);
+        if let (Some(ids), Some(pend), Some(join)) = (&mut view.identities, &mut view.pending, join)
+        {
+            fit.place_v2(&mut view.services, ids, pend, &limits, key, sv, join);
+        } else {
+            fit.place(&mut view.services, &limits, key, sv);
+        }
     }
 
     // Remove any route that names a Service left out by `Fit`.
@@ -361,11 +377,11 @@ pub fn build_format(
 
     let json = view.to_json();
     Some(Built {
-        etag: etag(&json),
+        etag: etag_for(view.format, &json),
         view,
         json,
         truncated: fit.truncated,
-        identities_truncated: 0,
+        identities_truncated: fit.identities_truncated,
         skipped: fit.skipped,
         skipped_routes: skipped_routes.into_iter().take(MAX_SKIPPED_NAMES).collect(),
     })
@@ -385,8 +401,29 @@ impl GatewayView {
         }
         let mut view: GatewayView =
             serde_json::from_str(text).map_err(|e| short(&e.to_string()))?;
-        if view.format != FORMAT {
+        if view.format != FORMAT && view.format != FORMAT_2 {
             return Err(format!("unsupported view format {}", view.format));
+        }
+        check_identities_pending(
+            view.format,
+            view.identities.as_ref(),
+            view.pending.as_ref(),
+            is_special,
+        )?;
+        if view.format == FORMAT {
+            if view.tls.is_some() {
+                return Err("tls in a view of format 1".into());
+            }
+            if view.services.values().any(|s| s.strict) {
+                return Err("strict in a view of format 1".into());
+            }
+        } else {
+            let Some(tls) = &view.tls else {
+                return Err("missing tls in a view of format 2".into());
+            };
+            if tls.mode.parse::<crate::mesh::tls::TlsMode>().is_err() {
+                return Err("unknown tls mode".into());
+            }
         }
         if !valid_key(&view.gateway) {
             return Err("gateway key is not <namespace>/<name>".into());
@@ -469,7 +506,8 @@ impl GatewayView {
             .services
             .values()
             .map(ServiceView::endpoint_count)
-            .sum();
+            .sum::<usize>()
+            + identities_pending_count(view.identities.as_ref(), view.pending.as_ref());
         if endpoints > limits.max_endpoints {
             return Err(format!("view over {} endpoints", limits.max_endpoints));
         }

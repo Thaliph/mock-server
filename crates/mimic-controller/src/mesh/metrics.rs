@@ -19,6 +19,7 @@ pub struct MeshMetrics {
     pub(crate) build_duration: Histogram,
     pub(crate) watches: Gauge,
     pub(crate) truncated: Counter,
+    pub(crate) identities_truncated: Counter,
     pub(crate) cache_bytes: Gauge,
     pub(crate) gateway_api_present: Gauge,
     pub(crate) routes: Family<Labels, Gauge>,
@@ -35,6 +36,7 @@ impl Default for MeshMetrics {
             ]),
             watches: Gauge::default(),
             truncated: Counter::default(),
+            identities_truncated: Counter::default(),
             cache_bytes: Gauge::default(),
             gateway_api_present: Gauge::default(),
             routes: Family::default(),
@@ -71,6 +73,11 @@ impl MeshMetrics {
             "mesh_view_truncated",
             "Services left out of built views because of a bound",
             metrics.truncated.clone(),
+        );
+        registry.register(
+            "mesh_view_identities_truncated",
+            "Marked pods left out of built format 2 views because of a bound",
+            metrics.identities_truncated.clone(),
         );
         registry.register_with_unit(
             "mesh_view_cache",

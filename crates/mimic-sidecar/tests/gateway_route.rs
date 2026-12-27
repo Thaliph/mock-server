@@ -506,6 +506,7 @@ async fn gw_54_weights_p2c_distribution_and_error_answers_no_endpoint_no_backend
                     }],
                 }],
             )]),
+            pending: None,
             services: BTreeMap::from([
                 (
                     "shop/a".into(),

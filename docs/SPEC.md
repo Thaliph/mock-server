@@ -6340,6 +6340,11 @@ are delivered:
   `permissive`), MTL-17, and the first-bytes target of MTL-21 (`mesh_receiver`). The 100 ms timing checks, the late
   ClientHello reset, and the handshake slot limits come with step 8. `strict` and `plainPorts` come with step 9. No pod
   carries the receiver mark yet, so callers still send plain traffic until step 10 and step 13.
+- Step 11: the pod join and view format 2 in the controller (`GET /v1/workloads/<deployment>/mesh` and
+  `GET /v1/gateways/<gateway>/view`). Both routes accept `format=1` and `format=2`, wait for the pod watch to complete,
+  and share the single pod watch with the certificate route. Format 1 bytes do not change. Format 2 adds `identities`,
+  `pending`, `tls`, `strict` on Services, and `mimic_mesh_view_identities_truncated_total`. The criteria are MTL-37,
+  MTL-38 and MTL-39.
 
 **Out of scope.** These subjects are not in this section:
 
@@ -6678,8 +6683,8 @@ one name in one namespace, `<namespace>/<application>`. A *marked pod* is a pod 
 - **The API server refuses the list of pods.** An example is a new controller with the ClusterRole of an older chart. The
   controller writes one WARN `mesh watch error`, and asks again after 10 s. The same applies to the lists of Services,
   EndpointSlices, Deployments and `MimicConfig`s. It also applies to the lists of the gateway Deployments and Services
-  (§7.10), with the WARN `gateway watch error`. `/readyz`, the webhook and the mocks do not wait for the pods. Until
-  step 11 of the design is delivered, the views do not wait for them. While the list is refused, the cache keeps its old
+  (§7.10), with the WARN `gateway watch error`. `/readyz`, the webhook and the mocks do not wait for the pods. From
+  step 11 of the design, the views wait for them. While the list is refused, the cache keeps its old
   content, and the `TokenReview` of a certificate request proves that the pod exists.
 - **Join.** An endpoint whose `targetRef` has the kind `Pod` and a UID gives one of these results:
 

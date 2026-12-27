@@ -250,7 +250,7 @@ async fn gw_49_method_not_allowed_returns_405_allow_get_and_bad_format_returns_4
     }
     for bad in [
         "/v1/gateways/web/view",
-        "/v1/gateways/web/view?format=2",
+        "/v1/gateways/web/view?format=3",
         "/v1/gateways/web/view?format=abc",
     ] {
         let r = send_req(&s.router, Method::GET, bad, None, &[]).await;
@@ -696,7 +696,8 @@ async fn mtl_39_gateway_both_formats_return_503_until_pods_synced() {
     s.hub.feed_grants(Event::InitDone);
     s.hub.feed_routes(Event::Init);
     s.hub.feed_routes(Event::InitDone);
-    s.hub.set_gateways(vec![parent_gw("shop", "web", true, None)]);
+    s.hub
+        .set_gateways(vec![parent_gw("shop", "web", true, None)]);
     s.hub.publish_now();
 
     let bearer = gw_bearer("shop", "web");
@@ -727,4 +728,3 @@ async fn mtl_39_gateway_both_formats_return_503_until_pods_synced() {
         assert_eq!(r.status, 200, "format={fmt}");
     }
 }
-

@@ -120,6 +120,8 @@ pub(crate) fn synced(hub: &Hub) {
     hub.feed_configs(Event::InitDone);
     hub.feed_deployments(Event::Init);
     hub.feed_deployments(Event::InitDone);
+    hub.feed_pods(Event::Init);
+    hub.feed_pods(Event::InitDone);
     hub.feed_grants(Event::Init);
     hub.feed_grants(Event::InitDone);
     hub.feed_routes(Event::Init);

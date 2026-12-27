@@ -194,7 +194,7 @@ async fn msh_19_refusals_have_the_status_of_the_other_routes() {
     for bad in [
         "/v1/workloads/Cart/mesh?format=1",
         "/v1/workloads/cart/mesh",
-        "/v1/workloads/cart/mesh?format=2",
+        "/v1/workloads/cart/mesh?format=3",
         "/v1/workloads/cart/mesh?format=abc",
     ] {
         assert_eq!(
@@ -1061,7 +1061,11 @@ async fn mtl_39_views_and_certificate_route_share_one_pod_watch() {
     put_slice(&s.hub, sl);
     s.hub.publish_now();
 
-    assert!(s.hub.pod("shop", "cart-7d9f8b6c4d-x2k9p", "u-shared").is_some());
+    assert!(
+        s.hub
+            .pod("shop", "cart-7d9f8b6c4d-x2k9p", "u-shared")
+            .is_some()
+    );
     let v2 = get_at(
         &s.router,
         "/v1/workloads/cart/mesh?format=2",
@@ -1075,4 +1079,3 @@ async fn mtl_39_views_and_certificate_route_share_one_pod_watch() {
         "cart"
     );
 }
-

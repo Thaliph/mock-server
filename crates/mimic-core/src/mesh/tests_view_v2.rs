@@ -180,7 +180,10 @@ fn mtl_37_two_pods_one_address_all_orders() {
         s.pods = vec![marked_pod("shop", "known", "u-k", 10, "cart")];
         let b = build_format(&s, "shop", "cart", Mode::None, &Limits::default(), FORMAT_2);
         assert!(b.view.identities.as_ref().unwrap().is_empty());
-        assert_eq!(b.view.pending.as_ref().unwrap()["shop"], vec![ip("10.244.1.10")]);
+        assert_eq!(
+            b.view.pending.as_ref().unwrap()["shop"],
+            vec![ip("10.244.1.10")]
+        );
         assert!(View::from_json(&b.json, &Limits::default()).is_ok());
     }
 
@@ -260,7 +263,10 @@ fn mtl_37_two_pods_one_address_all_orders() {
         ],
     )];
     let b = build_format(&s, "shop", "cart", Mode::None, &Limits::default(), FORMAT_2);
-    assert_eq!(b.view.pending.as_ref().unwrap()["shop"], vec![ip("10.244.1.13")]);
+    assert_eq!(
+        b.view.pending.as_ref().unwrap()["shop"],
+        vec![ip("10.244.1.13")]
+    );
 }
 
 #[test]
@@ -313,12 +319,24 @@ fn mtl_37_two_namespaces_own_namespace_wins_and_no_consent() {
         marked_pod("secret", "vault-1", "u-v1", 10, "vault"),
     ];
     s.grants = Some(vec![grant("pay", "shop")]);
-    s.configs = vec![dep_cfg("shop", "c", 1, "cart", &["pay/billing", "secret/vault"])];
+    s.configs = vec![dep_cfg(
+        "shop",
+        "c",
+        1,
+        "cart",
+        &["pay/billing", "secret/vault"],
+    )];
 
     let b = build_format(&s, "shop", "cart", Mode::None, &Limits::default(), FORMAT_2);
     let ids = b.view.identities.as_ref().expect("identities");
-    assert_eq!(ids["shop"], BTreeMap::from([(ip("10.244.1.1"), "cart".into())]));
-    assert_eq!(ids["pay"], BTreeMap::from([(ip("10.244.2.1"), "billing".into())]));
+    assert_eq!(
+        ids["shop"],
+        BTreeMap::from([(ip("10.244.1.1"), "cart".into())])
+    );
+    assert_eq!(
+        ids["pay"],
+        BTreeMap::from([(ip("10.244.2.1"), "billing".into())])
+    );
     assert!(!ids.contains_key("secret"));
     assert!(b.view.pending.as_ref().unwrap().is_empty());
     assert!(!b.json.contains("spoofed"));
@@ -356,7 +374,14 @@ fn mtl_38_strict_services_both_cases_and_lost_owner_ref() {
         marked_pod("shop", "marked-7d9f8b6c4d-x2k9p", "u-1", 10, "marked"),
         unmarked_pod("shop", "legacy-7d9f8b6c4d-x2k9p", "u-2", 10, None),
     ];
-    let b = build_format(&s, "shop", "marked", Mode::None, &Limits::default(), FORMAT_2);
+    let b = build_format(
+        &s,
+        "shop",
+        "marked",
+        Mode::None,
+        &Limits::default(),
+        FORMAT_2,
+    );
     assert!(b.view.services["shop/marked"].strict);
     assert!(!b.view.services["shop/unmarked"].strict);
     assert!(!b.json.contains("\"strict\":false"));
@@ -392,7 +417,14 @@ fn mtl_38_strict_services_both_cases_and_lost_owner_ref() {
         marked_pod("shop", "other-7d9f8b6c4d-x2k9p", "u-2", 10, "other"),
     ];
     s2.configs = vec![strict_cfg("shop", "cart-strict", "cart", vec![9090, 8081])];
-    let b2 = build_format(&s2, "shop", "cart", Mode::None, &Limits::default(), FORMAT_2);
+    let b2 = build_format(
+        &s2,
+        "shop",
+        "cart",
+        Mode::None,
+        &Limits::default(),
+        FORMAT_2,
+    );
     assert!(b2.view.services["shop/cart"].strict);
     assert!(!b2.view.services["shop/other"].strict);
     assert_eq!(
@@ -405,7 +437,14 @@ fn mtl_38_strict_services_both_cases_and_lost_owner_ref() {
 
     // Cluster Off overrides MimicConfig strict.
     s2.tls_mode = TlsMode::Off;
-    let b_off = build_format(&s2, "shop", "cart", Mode::None, &Limits::default(), FORMAT_2);
+    let b_off = build_format(
+        &s2,
+        "shop",
+        "cart",
+        Mode::None,
+        &Limits::default(),
+        FORMAT_2,
+    );
     assert!(!b_off.view.services["shop/cart"].strict);
     assert_eq!(
         b_off.view.tls,
@@ -433,7 +472,13 @@ fn mtl_38_mesh_false_keeps_identities_pending_tls_and_default_policy_services() 
             pod_ep("10.244.1.2", true, "cart-missing", "u-2"),
         ],
     )];
-    s.pods = vec![marked_pod("shop", "cart-7d9f8b6c4d-x2k9p", "u-1", 10, "cart")];
+    s.pods = vec![marked_pod(
+        "shop",
+        "cart-7d9f8b6c4d-x2k9p",
+        "u-1",
+        10,
+        "cart",
+    )];
     let mut c = strict_cfg("shop", "cart-cfg", "cart", vec![9090]);
     c.mesh_enabled = Some(false);
     let mut svc_cfg = cfg("shop", "svc-cfg", 20, &[(TargetKind::Service, "cart")]);
@@ -453,7 +498,10 @@ fn mtl_38_mesh_false_keeps_identities_pending_tls_and_default_policy_services() 
         v2.view.identities.as_ref().unwrap()["shop"],
         BTreeMap::from([(ip("10.244.1.1"), "cart".into())])
     );
-    assert_eq!(v2.view.pending.as_ref().unwrap()["shop"], vec![ip("10.244.1.2")]);
+    assert_eq!(
+        v2.view.pending.as_ref().unwrap()["shop"],
+        vec![ip("10.244.1.2")]
+    );
     assert_eq!(v2.view.services["shop/cart"].policy, effective(None));
     assert!(v2.view.services["shop/cart"].routes.is_empty());
     assert!(v2.view.services["shop/cart"].strict);
@@ -533,8 +581,22 @@ fn mtl_38_bounds_evicts_service_with_entries_counts_marked_pods_and_determinism(
         sl.endpoints.reverse();
     }
     s_rev.pods.reverse();
-    let b_rev = build_format(&s_rev, "shop", "a-svc", Mode::None, &Limits::default(), FORMAT_2);
-    let b_full = build_format(&s, "shop", "a-svc", Mode::None, &Limits::default(), FORMAT_2);
+    let b_rev = build_format(
+        &s_rev,
+        "shop",
+        "a-svc",
+        Mode::None,
+        &Limits::default(),
+        FORMAT_2,
+    );
+    let b_full = build_format(
+        &s,
+        "shop",
+        "a-svc",
+        Mode::None,
+        &Limits::default(),
+        FORMAT_2,
+    );
     assert_eq!(b_rev.json, b_full.json);
 }
 
@@ -554,7 +616,13 @@ fn mtl_38_from_json_format_2_refusals_and_gateway_view_format_2() {
             pod_ep("10.244.1.2", true, "cart-miss", "u-2"),
         ],
     )];
-    s.pods = vec![marked_pod("shop", "cart-7d9f8b6c4d-x2k9p", "u-1", 10, "cart")];
+    s.pods = vec![marked_pod(
+        "shop",
+        "cart-7d9f8b6c4d-x2k9p",
+        "u-1",
+        10,
+        "cart",
+    )];
     s.configs = vec![strict_cfg("shop", "cart-cfg", "cart", vec![9090])];
     let built = build_format(&s, "shop", "cart", Mode::None, &Limits::default(), FORMAT_2);
     let limits = Limits::default();
@@ -567,21 +635,96 @@ fn mtl_38_from_json_format_2_refusals_and_gateway_view_format_2() {
     };
 
     let bad_cases: Vec<(&str, String)> = vec![
-        ("top unknown field", mutate(|v| { v["extra"] = json!(1); })),
-        ("tls unknown field", mutate(|v| { v["tls"]["extra"] = json!(1); })),
-        ("invalid ip", mutate(|v| { v["identities"]["shop"]["not-an-ip"] = json!("cart"); })),
-        ("mimic_load app", mutate(|v| { v["identities"]["shop"]["10.244.1.1"] = json!("mimic_load"); })),
-        ("uppercase app", mutate(|v| { v["identities"]["shop"]["10.244.1.1"] = json!("Cart"); })),
-        ("empty app", mutate(|v| { v["identities"]["shop"]["10.244.1.1"] = json!(""); })),
-        ("overlap id and pending", mutate(|v| { v["pending"]["shop"] = json!(["10.244.1.1"]); })),
-        ("duplicate pending ip", mutate(|v| { v["pending"]["shop"] = json!(["10.244.1.2", "10.244.1.2"]); })),
-        ("unknown tls mode", mutate(|v| { v["tls"]["mode"] = json!("auto"); })),
-        ("port 0 in plainPorts", mutate(|v| { v["tls"]["plainPorts"] = json!([0]); })),
-        ("17 plainPorts", mutate(|v| { v["tls"]["plainPorts"] = json!((1..=17).collect::<Vec<u16>>()); })),
-        ("dup plainPorts", mutate(|v| { v["tls"]["plainPorts"] = json!([8080, 8080]); })),
-        ("missing identities", mutate(|v| { v.as_object_mut().unwrap().remove("identities"); })),
-        ("missing pending", mutate(|v| { v.as_object_mut().unwrap().remove("pending"); })),
-        ("missing tls", mutate(|v| { v.as_object_mut().unwrap().remove("tls"); })),
+        (
+            "top unknown field",
+            mutate(|v| {
+                v["extra"] = json!(1);
+            }),
+        ),
+        (
+            "tls unknown field",
+            mutate(|v| {
+                v["tls"]["extra"] = json!(1);
+            }),
+        ),
+        (
+            "invalid ip",
+            mutate(|v| {
+                v["identities"]["shop"]["not-an-ip"] = json!("cart");
+            }),
+        ),
+        (
+            "mimic_load app",
+            mutate(|v| {
+                v["identities"]["shop"]["10.244.1.1"] = json!("mimic_load");
+            }),
+        ),
+        (
+            "uppercase app",
+            mutate(|v| {
+                v["identities"]["shop"]["10.244.1.1"] = json!("Cart");
+            }),
+        ),
+        (
+            "empty app",
+            mutate(|v| {
+                v["identities"]["shop"]["10.244.1.1"] = json!("");
+            }),
+        ),
+        (
+            "overlap id and pending",
+            mutate(|v| {
+                v["pending"]["shop"] = json!(["10.244.1.1"]);
+            }),
+        ),
+        (
+            "duplicate pending ip",
+            mutate(|v| {
+                v["pending"]["shop"] = json!(["10.244.1.2", "10.244.1.2"]);
+            }),
+        ),
+        (
+            "unknown tls mode",
+            mutate(|v| {
+                v["tls"]["mode"] = json!("auto");
+            }),
+        ),
+        (
+            "port 0 in plainPorts",
+            mutate(|v| {
+                v["tls"]["plainPorts"] = json!([0]);
+            }),
+        ),
+        (
+            "17 plainPorts",
+            mutate(|v| {
+                v["tls"]["plainPorts"] = json!((1..=17).collect::<Vec<u16>>());
+            }),
+        ),
+        (
+            "dup plainPorts",
+            mutate(|v| {
+                v["tls"]["plainPorts"] = json!([8080, 8080]);
+            }),
+        ),
+        (
+            "missing identities",
+            mutate(|v| {
+                v.as_object_mut().unwrap().remove("identities");
+            }),
+        ),
+        (
+            "missing pending",
+            mutate(|v| {
+                v.as_object_mut().unwrap().remove("pending");
+            }),
+        ),
+        (
+            "missing tls",
+            mutate(|v| {
+                v.as_object_mut().unwrap().remove("tls");
+            }),
+        ),
     ];
     for (label, doc) in bad_cases {
         assert!(View::from_json(&doc, &limits).is_err(), "{label}: {doc}");
