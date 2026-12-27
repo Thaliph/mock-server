@@ -1830,8 +1830,8 @@ YAML
 
 sec_mesh_marks() {
 # --- Marks of the mesh (spec §7.13 "Marks", §12.55 MTL-36, MTL-59) -------------------------------------------------------
-# No encryption is delivered: the policy refuses the receiver mark on each pod. The functions of scripts/e2e/mesh_marks.sh send
-# server dry-runs; this section adds the operations of the scheduler, the kubelet and the controllers of Kubernetes.
+# The policy admits mimic.platform.io/mesh-tls: "1" only alongside a valid application mark and mimic-sidecar. The functions of
+# scripts/e2e/mesh_marks.sh send server dry-runs; this section adds the operations of the scheduler, the kubelet and the controllers of Kubernetes.
 log "mtl_36: the policy $RELEASE-mesh-marks keeps the application of each pod, and stops no usual operation on a pod"
 local mtl_36_start=$SECONDS p answer mark="$MTL_36_KEY/mesh-application"
 MTL_36_CLEANUP=1
@@ -1855,7 +1855,7 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: marked
-  labels: {$MTL_36_KEY/application: cart}
+  labels: {$MTL_36_KEY/application: cart, $MTL_36_KEY/mesh-tls: "1"}
   annotations: {$mark: cart}
 spec:
   terminationGracePeriodSeconds: 1
@@ -1953,8 +1953,8 @@ mtl_59_identities
 
 # The ReplicaSet controller releases a pod whose labels do not match, and the garbage collector removes the owner of an orphan.
 p=$(live_pods mtl-36-on app=cart)
-[[ $(mtl_36_of "$p") == '["cart",null,null,"cart-5d9c"]' ]] || fail "mtl_36: the pod of cart has other marks: $(mtl_36_of "$p")"
-mtl_36_orphan() { [[ $(mtl_36_of "$1") == '["cart",null,null,null]' ]]; }
+[[ $(mtl_36_of "$p") == '["cart",null,"1","cart-5d9c"]' ]] || fail "mtl_36: the pod of cart has other marks: $(mtl_36_of "$p")"
+mtl_36_orphan() { [[ $(mtl_36_of "$1") == '["cart",null,"1",null]' ]]; }
 mtl_36_call admitted "a change of a label that the ReplicaSet selects" -n mtl-36-on label pod "$p" app=released --overwrite
 wait_for 60 mtl_36_orphan "$p" || fail "mtl_36: the released pod keeps its owner or lost its mark: $(mtl_36_of "$p")"
 mtl_36_second() { [[ -n $(live_pods mtl-36-on app=cart) ]]; }

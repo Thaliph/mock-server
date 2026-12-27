@@ -6336,8 +6336,10 @@ are delivered:
   handshake, the `close_notify` reset rule, and the decrypted stream for `off` and `permissive` (with `mesh_tls` and `peer`
   on access lines, and `503` `connect-failed` inside the mesh connection). The criteria are MTL-15, MTL-16 (`off` and
   `permissive`), MTL-17, and the first-bytes target of MTL-21 (`mesh_receiver`). The 100 ms timing checks, the late
-  ClientHello reset, and the handshake slot limits come with step 8. `strict` and `plainPorts` come with step 9. No pod
-  carries the receiver mark yet, so callers still send plain traffic until step 10 and step 13.
+  ClientHello reset, and the handshake slot limits come with step 8. `strict` and `plainPorts` come with step 9.
+- Step 10: the receiver mark (`mimic.platform.io/mesh-tls: "1"`), `MIMIC_MESH_TLS`, the readiness probe `/readyz/mesh`,
+  `mimic.platform.io/plain-probes`, and the `mesh-marks` policy rule that admits `mesh-tls: "1"` with `mesh-application` and
+  `mimic-sidecar`. The criteria are MTL-35, MTL-36 (receiver), and INJ-03. Callers still send plain traffic until steps 11 to 13.
 
 **Out of scope.** These subjects are not in this section:
 

@@ -1410,7 +1410,7 @@ webhooks:
 # The marks of the mesh on the pods (spec §7.13 "Marks"): a mark must be the one that mimic writes, and it never
 # changes. The policy applies to each user, except the bindings of mesh.trustedSchedulers. The controller reads the identity of a pod from these marks.
 #
-# No encryption is delivered yet: no pod has the receiver mark mimic.platform.io/mesh-tls, and the policy refuses it.
+# mimic.platform.io/mesh-tls: "1" is admitted only on a pod with mimic-sidecar and a valid mimic.platform.io/mesh-application.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -1497,8 +1497,8 @@ spec:
         ? o.name == variables.claimed
         : o.kind == 'ReplicaSet' && size(variables.hashes) > 0 && variables.claimed + '-' + variables.hashes[0] == o.name)
   validations:
-    - expression: '!variables.isCreate || !variables.receiver.hasValue()'
-      message: "mesh marks: no pod can have the label mimic.platform.io/mesh-tls yet: this version of mimic does not encrypt (spec 7.13)"
+    - expression: "!variables.isCreate || !variables.receiver.hasValue() || (variables.mark.hasValue() && variables.receiver.value() == '1')"
+      message: "mesh marks: the label mimic.platform.io/mesh-tls must be \"1\" and requires the annotation mimic.platform.io/mesh-application"
     - expression: >-
         !variables.isCreate || !variables.mark.hasValue()
         || variables.pod.spec.?initContainers.orValue([]).exists(c, c.name == 'mimic-sidecar')
