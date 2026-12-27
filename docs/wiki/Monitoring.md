@@ -412,6 +412,37 @@ The `mimic-mock-load` dashboard has, in its *Load (sidecar)* row, the panel "Adm
 refusals there, next to "Load requests received by result" (`mimic_load_inbound_total`, where they are
 `refused_admission`). A pod without a contract shows no admission data.
 
+### Connect your own Prometheus and Grafana
+
+Use your own Prometheus and Grafana instead of the bundled stack for long retention or production use.
+
+**On Kubernetes** (for example, `kube-prometheus-stack` or your own Prometheus Operator and Grafana):
+
+```bash
+helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version 1.0.0-beta.1.rc.1 -n mimic-system \
+  --reset-then-reuse-values \
+  --set metrics.serviceMonitor.enabled=true \
+  --set metrics.podMonitor.enabled=true \
+  --set valkey.metrics.enabled=true \
+  --set monitoring.dashboards.enabled=true \
+  --set monitoring.dashboards.annotations.grafana_folder=Mimic
+```
+
+- Set your Grafana dashboard sidecar to watch ConfigMaps with the label `grafana_dashboard: "1"` in the
+  `mimic-system` namespace. You can also import the five JSON files from `deploy/helm/mimic/dashboards/`
+  directly in the Grafana UI.
+- Give your Prometheus RBAC permissions to `list` and `watch` `pods` in the namespaces that `PodMonitor`
+  selects (all namespaces by default; narrow it with `metrics.podMonitor.namespaceSelector`).
+- Allow your Prometheus namespace in any NetworkPolicy to reach TCP port `8081` on the controller, port
+  `9121` on the Valkey exporter, and port `15100` on injected pods and gateway pods.
+
+**Outside Kubernetes (standalone Grafana, Docker Compose, or VM):**
+
+- Import the five JSON files from `deploy/helm/mimic/dashboards/` in your Grafana instance and select your
+  Prometheus datasource.
+- Scrape `/metrics` on controller port `8081` and sidecar port `15100`. On a VM, `127.0.0.1:15100/metrics`
+  listens on loopback only, so scrape it with a local Prometheus or metrics agent on the VM.
+
 ## Network and an external datasource
 
 With `networkPolicy.enabled` (the default), Prometheus admits queries from the Grafana pods and the peers of
