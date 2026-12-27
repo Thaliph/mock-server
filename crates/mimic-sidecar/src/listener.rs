@@ -3,7 +3,7 @@
 
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -476,14 +476,46 @@ impl Shared {
     }
 }
 
+/// Builds the original IPv6 destination socket address, preserving the scope ID.
+fn ipv6_original_dst(
+    ip: Ipv6Addr,
+    port: u16,
+    flowinfo: u32,
+    raw_scope: u32,
+    local_scope: u32,
+    peer_scope: u32,
+) -> SocketAddr {
+    let scope = if raw_scope != 0 {
+        raw_scope
+    } else if (ip.segments()[0] & 0xffc0) == 0xfe80 {
+        if local_scope != 0 {
+            local_scope
+        } else {
+            peer_scope
+        }
+    } else {
+        0
+    };
+    SocketAddr::V6(SocketAddrV6::new(ip, port, flowinfo, scope))
+}
+
 /// The destination read from netfilter's `SO_ORIGINAL_DST` / `IP6T_SO_ORIGINAL_DST`; fails when
 /// the connection was not redirected.
 pub fn kernel_original_dst(stream: &TcpStream) -> io::Result<SocketAddr> {
-    if stream.local_addr()?.is_ipv6() {
+    let local = stream.local_addr()?;
+    if let SocketAddr::V6(local_v6) = local {
         let sa = getsockopt(stream, sockopt::Ip6tOriginalDst).map_err(io::Error::from)?;
-        Ok(SocketAddr::new(
-            IpAddr::V6(Ipv6Addr::from(sa.sin6_addr.s6_addr)),
+        let peer_scope = match stream.peer_addr().ok() {
+            Some(SocketAddr::V6(peer_v6)) => peer_v6.scope_id(),
+            _ => 0,
+        };
+        Ok(ipv6_original_dst(
+            Ipv6Addr::from(sa.sin6_addr.s6_addr),
             u16::from_be(sa.sin6_port),
+            sa.sin6_flowinfo,
+            sa.sin6_scope_id,
+            local_v6.scope_id(),
+            peer_scope,
         ))
     } else {
         let sa = getsockopt(stream, sockopt::OriginalDst).map_err(io::Error::from)?;
@@ -793,5 +825,45 @@ mod backlog_tests {
         for bad in [None, Some(""), Some("many"), Some("0"), Some("-1")] {
             assert_eq!(backlog_from(bad), 1024, "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod ipv6_scope_tests {
+    use std::net::{Ipv6Addr, SocketAddr};
+
+    use super::ipv6_original_dst;
+
+    #[test]
+    fn prx_ipv6_original_dst_preserves_scope_id() {
+        let ll = "fe80::1".parse::<Ipv6Addr>().unwrap();
+        let global = "2001:db8::1".parse::<Ipv6Addr>().unwrap();
+
+        // Explicit kernel scope wins over local and peer scopes.
+        let addr = ipv6_original_dst(ll, 8080, 7, 3, 2, 1);
+        let SocketAddr::V6(v6) = addr else {
+            panic!("expected IPv6 socket address");
+        };
+        assert_eq!(v6.scope_id(), 3, "raw scope ID preserved");
+        assert_eq!(v6.flowinfo(), 7, "flowinfo preserved");
+        assert_eq!(v6.port(), 8080, "port preserved");
+
+        // Link-local falls back to local_scope when raw_scope is 0.
+        let SocketAddr::V6(v6) = ipv6_original_dst(ll, 8080, 0, 0, 5, 2) else {
+            panic!("expected IPv6 socket address");
+        };
+        assert_eq!(v6.scope_id(), 5, "link-local falls back to local scope");
+
+        // Link-local falls back to peer_scope when raw_scope and local_scope are 0.
+        let SocketAddr::V6(v6) = ipv6_original_dst(ll, 8080, 0, 0, 0, 9) else {
+            panic!("expected IPv6 socket address");
+        };
+        assert_eq!(v6.scope_id(), 9, "link-local falls back to peer scope");
+
+        // Global IPv6 keeps scope_id == 0 when raw_scope is 0.
+        let SocketAddr::V6(v6) = ipv6_original_dst(global, 8080, 0, 0, 5, 9) else {
+            panic!("expected IPv6 socket address");
+        };
+        assert_eq!(v6.scope_id(), 0, "global IPv6 keeps zero scope");
     }
 }
