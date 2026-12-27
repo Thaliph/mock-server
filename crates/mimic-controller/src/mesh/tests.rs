@@ -52,6 +52,7 @@ pub(crate) fn slice(ns: &str, service: &str, name: &str, ips: &[&str]) -> Endpoi
                 serving: true,
                 terminating: false,
                 zone: None,
+                pod: None,
             })
             .collect(),
     }
@@ -78,6 +79,7 @@ pub(crate) fn config(ns: &str, name: &str, deployment: &str, dests: &[(&str, &st
                 .collect(),
         ),
         mesh_enabled: None,
+        mesh_tls: None,
         slow_start: None,
         retries: None,
         retry_budget: None,

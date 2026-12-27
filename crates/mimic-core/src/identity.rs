@@ -50,6 +50,24 @@ fn truncated(base: &str, deployment: &str) -> bool {
         .is_some_and(|hash| hash.len() <= HASH_MAX && in_alphabet(hash))
 }
 
+/// Whether `pod` is a name the StatefulSet `statefulset` can generate:
+/// `<statefulset>-<ordinal>`, where `<ordinal>` is `0` or 1 to 10 ASCII digits not starting with `0`.
+pub fn pod_of_statefulset(pod: &str, statefulset: &str) -> bool {
+    if statefulset.is_empty() || !pod.is_ascii() || !statefulset.is_ascii() {
+        return false;
+    }
+    let Some(ordinal) = pod
+        .strip_prefix(statefulset)
+        .and_then(|rest| rest.strip_prefix('-'))
+    else {
+        return false;
+    };
+    ordinal == "0"
+        || ((1..=10).contains(&ordinal.len())
+            && !ordinal.starts_with('0')
+            && ordinal.bytes().all(|b| b.is_ascii_digit()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,5 +114,21 @@ mod tests {
         assert!(!pod_of_deployment("pay-7d9f8b6c4d-x2k9P", "pay"));
         assert!(!pod_of_deployment("pay--x2k9p", "pay"));
         assert!(!pod_of_deployment("pay-7d9f8b6c4d5-x2k9p", "pay"));
+    }
+
+    #[test]
+    fn mtl_38_statefulset_pod_names() {
+        assert!(pod_of_statefulset("db-0", "db"));
+        assert!(pod_of_statefulset("db-1", "db"));
+        assert!(pod_of_statefulset("db-1234567890", "db"));
+        assert!(pod_of_statefulset("my-db-0", "my-db"));
+        assert!(!pod_of_statefulset("my-db-0", "my"));
+        assert!(!pod_of_statefulset("db-00", "db"));
+        assert!(!pod_of_statefulset("db-01", "db"));
+        assert!(!pod_of_statefulset("db-12345678901", "db"));
+        assert!(!pod_of_statefulset("db-", "db"));
+        assert!(!pod_of_statefulset("db-x", "db"));
+        assert!(!pod_of_statefulset("db-0", ""));
+        assert!(!pod_of_statefulset("db-0-1", "db"));
     }
 }

@@ -386,8 +386,11 @@ async fn gw_53_hostname_routing_h1_and_h2_preserves_host_and_hot_reloads_view() 
             format: FORMAT,
             gateway: "shop/web".into(),
             generations: BTreeMap::from([("gateway/shop/web@u1".into(), gen_n)]),
+            identities: None,
             listeners,
+            pending: None,
             services,
+            tls: None,
         }
         .to_json()
     };
@@ -475,6 +478,7 @@ async fn gw_54_weights_p2c_distribution_and_error_answers_no_endpoint_no_backend
             format: FORMAT,
             gateway: "shop/web".into(),
             generations: BTreeMap::from([("gateway/shop/web@u1".into(), 2)]),
+            identities: None,
             listeners: BTreeMap::from([(
                 p,
                 vec![ListenerView {
@@ -521,6 +525,7 @@ async fn gw_54_weights_p2c_distribution_and_error_answers_no_endpoint_no_backend
                     ),
                 ),
             ]),
+            tls: None,
         }
         .to_json()
     };
@@ -737,6 +742,7 @@ async fn gw_55_mesh_client_retries_clusterip_fallback_timeout_mirror_fault_break
             format: FORMAT,
             gateway: "shop/web".into(),
             generations: BTreeMap::from([("gateway/shop/web@u1".into(), gen_n)]),
+            identities: None,
             listeners: BTreeMap::from([(
                 p,
                 vec![ListenerView {
@@ -750,7 +756,9 @@ async fn gw_55_mesh_client_retries_clusterip_fallback_timeout_mirror_fault_break
                     }],
                 }],
             )]),
+            pending: None,
             services: services.clone(),
+            tls: None,
         }
         .to_json()
     };
@@ -877,6 +885,7 @@ async fn trc_04_trace_fields_cross_the_gateway_with_a_retry_a_header_change_and_
             format: FORMAT,
             gateway: "shop/web".into(),
             generations: BTreeMap::from([("gateway/shop/web@u1".into(), 1)]),
+            identities: None,
             listeners: BTreeMap::from([(
                 port,
                 vec![ListenerView {
@@ -890,6 +899,7 @@ async fn trc_04_trace_fields_cross_the_gateway_with_a_retry_a_header_change_and_
                     }],
                 }],
             )]),
+            pending: None,
             services: BTreeMap::from([
                 (
                     "shop/cart".into(),
@@ -900,6 +910,7 @@ async fn trc_04_trace_fields_cross_the_gateway_with_a_retry_a_header_change_and_
                     svc_with_port(80, vec![], vec![c], defaults()),
                 ),
             ]),
+            tls: None,
         }
         .to_json();
         let (api, _tx) = mesh_api_live((view, "\"v1\"".into()), Duration::from_secs(30)).await;

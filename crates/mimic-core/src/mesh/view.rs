@@ -17,8 +17,12 @@ use super::route::{
 };
 use crate::Mode;
 
-/// The view format this code writes and reads.
+/// The view format this code writes and reads by default.
 pub const FORMAT: u32 = 1;
+/// The view format with pod identities, pending addresses, TLS mode and strict Services (§7.13).
+pub const FORMAT_2: u32 = 2;
+/// Maximum number of `plainPorts` in `tls` (§7.13 "One workload").
+pub const MAX_PLAIN_PORTS: usize = 16;
 
 /// How many skipped Services `Built::skipped` names.
 pub const MAX_SKIPPED_NAMES: usize = 16;
@@ -76,6 +80,15 @@ pub struct EndpointView {
     pub zone: Option<String>,
 }
 
+/// `tls` in a mesh view of format 2 (§7.13 "The view, format 2").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct TlsView {
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plain_ports: Vec<u16>,
+}
+
 /// Field order is alphabetical: the JSON is canonical (sorted keys).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,6 +101,9 @@ pub struct ServiceView {
     /// Oldest route first; absent when none applies (spec §7.9 "Routes").
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<RouteView>,
+    /// `true` when the Service is strict (format 2 only); absent otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict: bool,
 }
 
 /// Field order is alphabetical: the JSON is canonical (sorted keys).
@@ -101,9 +117,18 @@ pub struct View {
     pub cluster: String,
     pub format: u32,
     pub generations: BTreeMap<String, i64>,
+    /// Format 2 only: namespace -> {ip -> application}.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identities: Option<BTreeMap<String, BTreeMap<IpAddr, String>>>,
     pub mesh: bool,
     pub mode: String,
+    /// Format 2 only: namespace -> sorted pending pod addresses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<BTreeMap<String, Vec<IpAddr>>>,
     pub services: BTreeMap<String, ServiceView>,
+    /// Format 2 only: effective mode and open plain ports of the caller's workload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<TlsView>,
 }
 
 impl View {
@@ -443,11 +468,16 @@ pub(crate) fn short(message: &str) -> String {
     message[..end].to_string()
 }
 
-/// The ETag of canonical bytes: `"1-<sha256 hex>"`.
-pub fn etag(json: &str) -> String {
+/// The ETag of canonical bytes: `"<format>-<sha256 hex>"`.
+pub fn etag_for(format: u32, json: &str) -> String {
     let digest = Sha256::digest(json.as_bytes());
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    format!("\"{FORMAT}-{hex}\"")
+    format!("\"{format}-{hex}\"")
+}
+
+/// The ETag of canonical bytes for format 1: `"1-<sha256 hex>"`.
+pub fn etag(json: &str) -> String {
+    etag_for(FORMAT, json)
 }
 
 /// The key of a Service in a view; the one place that could prefix a cluster (design §16).
@@ -463,6 +493,8 @@ pub struct Built {
     pub etag: String,
     /// Services left out because of a bound.
     pub truncated: usize,
+    /// Distinct marked pods left out because a Service did not fit the bounds (format 2).
+    pub identities_truncated: usize,
     /// Keys of the first Services left out (at most `MAX_SKIPPED_NAMES`), in order.
     pub skipped: Vec<String>,
     /// `<namespace>/<name>` of the first routes left out of a Service because they name a
@@ -565,6 +597,7 @@ pub(crate) fn service_view(lookup: &Lookup<'_>, service: &Service, policy: Polic
         policy,
         ports,
         routes: Vec::new(),
+        strict: false,
     }
 }
 
@@ -603,13 +636,25 @@ fn scoped_routes<'a, 'b>(
     pick(&service.namespace)
 }
 
-/// The view of deployment `deployment` of `namespace` (spec §7.9).
+/// The view of deployment `deployment` of `namespace` in format 1 (spec §7.9).
 pub fn build(
     snapshot: &Snapshot,
     namespace: &str,
     deployment: &str,
     mode: Mode,
     limits: &Limits,
+) -> Built {
+    build_format(snapshot, namespace, deployment, mode, limits, FORMAT)
+}
+
+/// The view of deployment `deployment` of `namespace` in `format` (`FORMAT` or `FORMAT_2`).
+pub fn build_format(
+    snapshot: &Snapshot,
+    namespace: &str,
+    deployment: &str,
+    mode: Mode,
+    limits: &Limits,
+    _format: u32,
 ) -> Built {
     let winners = Winners::new(&snapshot.configs);
     let own = winners.get(TargetKind::Deployment, namespace, deployment);
@@ -620,9 +665,12 @@ pub fn build(
         cluster: snapshot.cluster.clone(),
         format: FORMAT,
         generations: BTreeMap::new(),
+        identities: None,
         mesh,
         mode: mode.as_str().to_string(),
+        pending: None,
         services: BTreeMap::new(),
+        tls: None,
     };
     if let Some(c) = own {
         view.generations.insert(
@@ -638,6 +686,7 @@ pub fn build(
             view,
             json,
             truncated: 0,
+            identities_truncated: 0,
             skipped: Vec::new(),
             skipped_routes: Vec::new(),
         };
@@ -738,6 +787,7 @@ pub fn build(
         view,
         json,
         truncated: fit.truncated,
+        identities_truncated: 0,
         skipped: fit.skipped,
         skipped_routes: skipped_routes.into_iter().take(MAX_SKIPPED_NAMES).collect(),
     }

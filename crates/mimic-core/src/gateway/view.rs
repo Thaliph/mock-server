@@ -19,19 +19,35 @@ use crate::mesh::view::{
     valid_key,
 };
 
+/// `tls` in a gateway view of format 2 (§7.13 "The view, format 2"): mode only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayTlsView {
+    pub mode: String,
+}
+
 /// Field order is alphabetical in every struct below: the JSON is canonical (sorted keys).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayView {
-    /// `mesh::view::FORMAT`.
+    /// `mesh::view::FORMAT` or `FORMAT_2`.
     pub format: u32,
     /// `<namespace>/<name>`.
     pub gateway: String,
     pub generations: BTreeMap<String, i64>,
+    /// Format 2 only: namespace -> {ip -> application}.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identities: Option<BTreeMap<String, BTreeMap<IpAddr, String>>>,
     /// Per port, the listeners in specificity order.
     pub listeners: BTreeMap<u16, Vec<ListenerView>>,
+    /// Format 2 only: namespace -> sorted pending pod addresses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<BTreeMap<String, Vec<IpAddr>>>,
     /// Mesh Services; `routes` always empty.
     pub services: BTreeMap<String, ServiceView>,
+    /// Format 2 only: cluster mesh TLS mode (`mode` only, no `plainPorts`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<GatewayTlsView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +81,8 @@ pub struct Built {
     pub etag: String,
     /// Services left out because of a bound.
     pub truncated: usize,
+    /// Distinct marked pods left out because a Service did not fit the bounds (format 2).
+    pub identities_truncated: usize,
     /// Keys of the first Services left out (at most `MAX_SKIPPED_NAMES`), in order.
     pub skipped: Vec<String>,
     /// Keys of the first routes left out (at most `MAX_SKIPPED_NAMES`), sorted.
@@ -109,9 +127,20 @@ fn valid_listener_name(name: &str) -> bool {
     valid_dns_subdomain(name)
 }
 
-/// Builds the gateway view of `gateway` (`<namespace>/<name>`) using fixed `Limits::default()`.
-/// Returns `None` when `gateway` is absent from `snapshot` or not accepted.
+/// Builds the gateway view of `gateway` (`<namespace>/<name>`) in format 1 using fixed
+/// `Limits::default()`. Returns `None` when `gateway` is absent from `snapshot` or not accepted.
 pub fn build(snapshot: &Snapshot, attached: &Attached, gateway: &str) -> Option<Built> {
+    build_format(snapshot, attached, gateway, FORMAT)
+}
+
+/// Builds the gateway view of `gateway` (`<namespace>/<name>`) in `format` (`FORMAT` or
+/// `FORMAT_2`).
+pub fn build_format(
+    snapshot: &Snapshot,
+    attached: &Attached,
+    gateway: &str,
+    _format: u32,
+) -> Option<Built> {
     let gw = snapshot
         .gateways
         .iter()
@@ -218,8 +247,11 @@ pub fn build(snapshot: &Snapshot, attached: &Attached, gateway: &str) -> Option<
         format: FORMAT,
         gateway: gateway.to_string(),
         generations,
+        identities: None,
         listeners,
+        pending: None,
         services: BTreeMap::new(),
+        tls: None,
     };
 
     // Q1: attached routes count in the 4 MiB view bound before Services, oldest first, then by key.
@@ -333,6 +365,7 @@ pub fn build(snapshot: &Snapshot, attached: &Attached, gateway: &str) -> Option<
         view,
         json,
         truncated: fit.truncated,
+        identities_truncated: 0,
         skipped: fit.skipped,
         skipped_routes: skipped_routes.into_iter().take(MAX_SKIPPED_NAMES).collect(),
     })

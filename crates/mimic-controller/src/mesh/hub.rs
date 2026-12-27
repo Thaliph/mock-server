@@ -548,6 +548,8 @@ impl Hub {
                 routes: t.routes.items.values().cloned().collect(),
                 deployments: t.deployments.items.keys().cloned().collect(),
                 gateways: t.gateways.clone(),
+                pods: Vec::new(),
+                tls_mode: mimic_core::mesh::tls::TlsMode::Off,
             };
             (snapshot, t.synced(), t.gateways_synced, t.gateway_crd)
         };
