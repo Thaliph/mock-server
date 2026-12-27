@@ -589,3 +589,60 @@ fn mtl_52_no_output_of_the_sidecar_holds_the_token_the_key_or_a_certificate() {
         }
     }
 }
+
+#[test]
+fn mtl_10_answer_with_unknown_field_is_refused() {
+    let runtime = Runtime::new().unwrap();
+    let authority = Authority::new();
+    let api = runtime.block_on(certificate_api(move |_, spki| {
+        let cert = authority.sign(&leaf(HOUR), spki);
+        let body = serde_json::json!({
+            "certificate": cert,
+            "roots": authority.pem,
+            "extra": "unexpected",
+        });
+        Answer::Body(body.to_string())
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let mut process = sidecar(&api, dir.path(), &[]);
+    let admin = process.admin_addr();
+    let warned = process.wait_log(Duration::from_secs(10), |v| v["message"] == FAILED);
+    assert_eq!(
+        warned["error"],
+        "answer refused: not the JSON of a certificate"
+    );
+    assert!(requests(admin, "invalid").unwrap() >= 1.0);
+    assert_eq!(requests(admin, "ok"), Some(0.0));
+}
+
+#[test]
+fn mtl_07_oversized_token_file_is_refused() {
+    let runtime = Runtime::new().unwrap();
+    let api = runtime.block_on(certificate_api(|_, _| Answer::Status(503, None)));
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("token");
+    std::fs::write(&token, "a".repeat(64 * 1024 + 1)).unwrap();
+    let url = format!("https://{}", api.addr);
+    let mut process = Process::spawn(
+        BIN,
+        &[
+            ("MIMIC_ADMIN_ADDR", "127.0.0.1:0"),
+            ("MIMIC_INBOUND_ADDRS", "127.0.0.1:0"),
+            ("MIMIC_OUTBOUND_ADDRS", "127.0.0.1:0"),
+            ("MIMIC_CONTROLLER_URL", &url),
+            ("MIMIC_CONTROLLER_CA", &api.ca_pem),
+            ("MIMIC_TLS_TOKEN_FILE", token.to_str().unwrap()),
+            ("MIMIC_TRUST_DIR", dir.path().to_str().unwrap()),
+            ("MIMIC_WORKLOAD", "pay"),
+            ("MIMIC_MESH", "on"),
+        ],
+    );
+    let admin = process.admin_addr();
+    let warned = process.wait_log(Duration::from_secs(10), |v| v["message"] == FAILED);
+    assert_eq!(warned["error"], "token file: too large");
+    assert!(requests(admin, "error").unwrap() >= 1.0);
+    assert!(
+        api.requests().is_empty(),
+        "oversized token must not be sent"
+    );
+}

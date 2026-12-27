@@ -1,5 +1,5 @@
-# At most one controller pod down at a time: the webhook fails closed (spec §7.1), so a drain
-# must not take both replicas at once.
+# At most one controller pod down at a time: keep a replica serving the webhook and sidecar API
+# during a drain (spec §7.1, §11.2 F-12). With one replica, maxUnavailable: 1 still allows a drain.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

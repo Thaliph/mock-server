@@ -22,6 +22,9 @@ use crate::discovery::Target;
 
 /// Maximum time startup waits for the controller to supply the workload root certificate.
 pub const ROOT_WAIT: Duration = Duration::from_secs(10);
+/// Maximum time startup waits for the first intermediate when `state/root.pem` already exists.
+/// Keeps `/readyz` within the 2 s budget of VM-10 when the controller is unreachable.
+pub const SAVED_ROOT_INTERMEDIATE_WAIT: Duration = Duration::from_secs(1);
 /// Upper bound on `state/root.pem` size (matches controller response cap).
 const MAX_ROOT_BYTES: u64 = 64 * 1024;
 /// Request timeout during the bounded startup root fetch.
@@ -89,6 +92,10 @@ fn write_host_bundle(trust_dir: &Path, root_pem: Option<&str>) -> io::Result<()>
 
 /// Runs the external sidecar's startup root + trust bundle step before `/readyz` answers `200`.
 ///
+/// When `state/root.pem` exists, waits at most 1 s for the first intermediate certificate before
+/// readiness so the application's first TLS call after `READY=1` is intercepted. If the controller
+/// is unreachable or fails, proceeds as before so `/readyz` stays within 2 s (VM-10).
+///
 /// Returns `Some(CaState)` when a root certificate is available at startup (either loaded from
 /// `state/root.pem` or fetched within 10 s), and `None` otherwise (outbound TLS stays `no_ca`
 /// until restart while a background task waits to persist `state/root.pem`).
@@ -101,7 +108,8 @@ pub async fn prepare_external_tls(
     let saved = read_saved_root(&state_dir);
 
     let (root_pem, root_der, initial_current) = if let Some((pem, der)) = saved {
-        (Some(pem), Some(der), None)
+        let current = fetch_intermediate_within(target, &der, SAVED_ROOT_INTERMEDIATE_WAIT).await;
+        (Some(pem), Some(der), current)
     } else {
         match fetch_root_within(target, ROOT_WAIT).await {
             Some((pem, der, current)) => {
@@ -142,6 +150,27 @@ pub async fn prepare_external_tls(
     let client = CaClient::for_external(config, state.clone()).map_err(io::Error::other)?;
     tokio::spawn(client.run());
     Ok(Some(state))
+}
+
+async fn fetch_intermediate_within(
+    target: &Target,
+    root_der: &[u8],
+    budget: Duration,
+) -> Option<ca::Current> {
+    let http = api_client(&target.ca, target.server_name.as_deref(), budget).ok()?;
+    let result = tokio::time::timeout(
+        budget,
+        ca::fetch_intermediate(
+            &http,
+            &target.url,
+            &target.token_file,
+            &target.workload,
+            root_der,
+            unix_now(),
+        ),
+    )
+    .await;
+    result.ok()?.ok()
 }
 
 async fn fetch_root_within(

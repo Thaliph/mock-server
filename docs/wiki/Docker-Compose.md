@@ -409,8 +409,15 @@ entries of the variable and of the file add up. The same is true for `tls.exclud
 ## Logs, metrics and APIs for a program
 
 [Read the telemetry](Monitoring#read-the-telemetry) has the commands for the logs, the metrics, the health and the
-discovered APIs, also for Docker Compose. If the image of your service has no `curl`, this command reads the metrics of the
-sidecar of `front`, from a container in the same network:
+discovered APIs, also for Docker Compose. Open <http://localhost:8080/ui/map> to see the graph of calls between
+services. Access logs are on by default; confirm that traffic crosses the sidecar of `front` with:
+
+```bash
+docker compose logs -f --no-log-prefix front-mimic | jq -c 'select(.target == "access")'
+```
+
+If the image of your service has no `curl`, this command reads the metrics of the sidecar of `front`, from a
+container in the same network:
 
 ```bash
 docker run --rm --user 1000 --network "container:$(docker compose ps -q front-mimic-pod)" \
