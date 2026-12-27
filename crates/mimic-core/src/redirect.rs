@@ -68,12 +68,14 @@ fn nft_set<T: std::fmt::Display>(items: &BTreeSet<T>) -> String {
 const TABLE_START: &str = "table inet mimic\ndelete table inet mimic\ntable inet mimic {\n";
 
 /// Cloud metadata addresses outside the link-local ranges, as each provider documents them:
-/// Alibaba Cloud, AWS, Google Cloud, Oracle Cloud (spec §7.11, §7.12).
-const METADATA_ADDRS: [IpAddr; 4] = [
+/// Alibaba Cloud, AWS, Google Cloud, Oracle Cloud, Scaleway, Akamai/Linode (spec §7.11, §7.12).
+const METADATA_ADDRS: [IpAddr; 6] = [
     IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
     IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
     IpAddr::V6(Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254)),
     IpAddr::V6(Ipv6Addr::new(0xfd00, 0xc1, 0, 0, 0, 0, 0xa9fe, 0xa9fe)),
+    IpAddr::V6(Ipv6Addr::new(0xfd00, 0x42, 0, 0, 0, 0, 0, 0x42)),
+    IpAddr::V6(Ipv6Addr::new(0xfd00, 0xa9fe, 0xa9fe, 0, 0, 0, 0, 1)),
 ];
 
 /// The outbound rules that keep [`METADATA_ADDRS`] direct, one line each.
@@ -489,6 +491,8 @@ mod tests_host {
                 "ip6 daddr fd00:ec2::254 return",
                 "ip6 daddr fd20:ce::254 return",
                 "ip6 daddr fd00:c1::a9fe:a9fe return",
+                "ip6 daddr fd00:42::42 return",
+                "ip6 daddr fd00:a9fe:a9fe::1 return",
             ]
         );
     }
@@ -624,6 +628,8 @@ table inet mimic {
         ip6 daddr fd00:ec2::254 return
         ip6 daddr fd20:ce::254 return
         ip6 daddr fd00:c1::a9fe:a9fe return
+        ip6 daddr fd00:42::42 return
+        ip6 daddr fd00:a9fe:a9fe::1 return
         meta l4proto tcp redirect to :15001
     }
     chain filter {

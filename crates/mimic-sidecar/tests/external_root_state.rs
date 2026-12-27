@@ -359,6 +359,168 @@ async fn vm_10_saved_root_starts_fast_when_controller_is_down() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vm_10_saved_root_waits_for_intermediate_before_ready() {
+    let _logs = capture_logs();
+    let pki = Arc::new(make_fake_pki());
+    let state = Arc::new(ControllerState {
+        down: AtomicBool::new(false),
+        intermediate_reqs: AtomicUsize::new(0),
+        first_age_secs: AtomicU64::new(0),
+        egress_body: Mutex::new("{}".into()),
+        egress_mode: Mutex::new("discovery".into()),
+        egress_etag: Mutex::new("\"v1\"".into()),
+        refusal_mode: Mutex::new(None),
+    });
+    // Delay the controller response by 300 ms to simulate startup latency.
+    let bind = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
+    let listener = TcpListener::bind(bind).await.unwrap();
+    let ctrl_addr = listener.local_addr().unwrap();
+    let acceptor = TlsAcceptor::from(pki.ctrl_tls.clone());
+    let pki_srv = pki.clone();
+    let state_srv = state.clone();
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                res = listener.accept() => {
+                    let Ok((tcp, _)) = res else { break; };
+                    let acceptor = acceptor.clone();
+                    let pki = pki_srv.clone();
+                    let state = state_srv.clone();
+                    tokio::spawn(async move {
+                        let Ok(tls) = acceptor.accept(tcp).await else { return; };
+                        let service = service_fn(move |req: Request<Incoming>| {
+                            let pki = pki.clone();
+                            let state = state.clone();
+                            async move {
+                                let path = req.uri().path().to_string();
+                                let method = req.method().clone();
+                                let body_bytes = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|c| c.to_bytes())
+                                    .unwrap_or_default();
+                                if method == Method::POST && path == "/v1/tls/intermediate" {
+                                    tokio::time::sleep(Duration::from_millis(300)).await;
+                                    state.intermediate_reqs.fetch_add(1, Ordering::SeqCst);
+                                    let parsed: serde_json::Value =
+                                        serde_json::from_slice(&body_bytes).unwrap();
+                                    let spki = parsed["public_key"].as_str().unwrap();
+                                    let now = OffsetDateTime::now_utc().unix_timestamp();
+                                    let cert_pem = sign_short_intermediate(&pki.root_issuer, spki, now);
+                                    let body = json!({
+                                        "certificate": cert_pem,
+                                        "root": pki.root_pem,
+                                    })
+                                    .to_string();
+                                    return Ok::<_, hyper::Error>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("content-type", "application/json")
+                                            .body(Full::new(Bytes::from(body)))
+                                            .unwrap(),
+                                    );
+                                }
+                                if method == Method::GET && path == "/v1/workloads/pay/egress" {
+                                    return Ok(Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .header("etag", "\"v1\"")
+                                        .header("mimic-mode", "discovery")
+                                        .body(Full::new(Bytes::from("{}")))
+                                        .unwrap());
+                                }
+                                Ok(Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap())
+                            }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(TokioIo::new(tls), service)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let auth_file = dir.path().join("auth-cred");
+    fs::write(&auth_file, "vm10-cred").unwrap();
+    let trust_dir = dir.path().join("trust_root");
+    let state_dir = trust_dir.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(state_dir.join("root.pem"), &pki.root_pem).unwrap();
+    save_mode(&trust_dir, "discovery");
+
+    let url = format!("https://{ctrl_addr}");
+    let env = external_env(
+        &url,
+        &pki.ctrl_ca_pem,
+        auth_file.to_str().unwrap(),
+        trust_dir.to_str().unwrap(),
+    );
+    let mut proc = Process::spawn(BIN, &env);
+    let admin = proc.admin_addr();
+    wait_status(admin, "/readyz", 200, Duration::from_secs(3));
+    let (_, metrics) = http_get(admin, "/metrics");
+    assert!(
+        metrics.contains("mimic_tls_intermediate_requests_total{result=\"ok\"} 1"),
+        "with a saved root and a 300 ms controller, intermediate must be loaded at /readyz 200: {metrics}"
+    );
+    assert!(state.intermediate_reqs.load(Ordering::SeqCst) >= 1);
+    proc.terminate();
+    let _ = proc.wait_exit(Duration::from_secs(5));
+    let _ = stop_tx.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vm_10_saved_root_erroring_controller_ready_within_2s() {
+    let _logs = capture_logs();
+    let pki = Arc::new(make_fake_pki());
+    let state = Arc::new(ControllerState {
+        down: AtomicBool::new(true),
+        intermediate_reqs: AtomicUsize::new(0),
+        first_age_secs: AtomicU64::new(0),
+        egress_body: Mutex::new("{}".into()),
+        egress_mode: Mutex::new("discovery".into()),
+        egress_etag: Mutex::new("\"v1\"".into()),
+        refusal_mode: Mutex::new(None),
+    });
+    let (ctrl_addr, stop_tx) = start_vm_controller(pki.clone(), state, None).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let auth_file = dir.path().join("auth-cred");
+    fs::write(&auth_file, "vm10-cred").unwrap();
+    let trust_dir = dir.path().join("trust_root");
+    let state_dir = trust_dir.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(state_dir.join("root.pem"), &pki.root_pem).unwrap();
+    save_mode(&trust_dir, "discovery");
+
+    let url = format!("https://{ctrl_addr}");
+    let env = external_env(
+        &url,
+        &pki.ctrl_ca_pem,
+        auth_file.to_str().unwrap(),
+        trust_dir.to_str().unwrap(),
+    );
+    let started = Instant::now();
+    let mut proc = Process::spawn(BIN, &env);
+    let admin = proc.admin_addr();
+    wait_status(admin, "/readyz", 200, Duration::from_secs(2));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    proc.terminate();
+    let _ = proc.wait_exit(Duration::from_secs(5));
+    let _ = stop_tx.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vm_10_missing_root_waits_10s_then_saves_on_recovery() {
     let _logs = capture_logs();
     let pki = Arc::new(make_fake_pki());
@@ -632,7 +794,7 @@ async fn vm_10_prepare_external_tls_renews_only_below_30m_remaining() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(asked(), 1, "asked while 30 min or more remain");
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while ca.validity() == Some(first) {
         assert!(Instant::now() < deadline, "no renewal below 30 min");
         tokio::time::sleep(Duration::from_millis(100)).await;

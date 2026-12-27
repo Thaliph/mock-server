@@ -25,7 +25,7 @@ use prometheus_client::registry::Unit;
 use serde::Deserialize;
 use tokio::time::Instant;
 
-use super::follow::{Body, read_capped, retry_after_of};
+use super::follow::{Body, read_capped, read_token_capped, retry_after_of};
 use super::{MeshConfig, ResultLabel};
 use crate::tls::ca::api_client;
 
@@ -188,6 +188,7 @@ impl Failure {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Answer {
     certificate: String,
     roots: String,
@@ -261,9 +262,9 @@ impl CertificateClient {
         // A new key for each request. The key of a refused request is dropped here.
         let key = MeshKey::generate().map_err(Failure::error)?;
         // Read for every request: the kubelet rotates the token.
-        let token = tokio::fs::read_to_string(&self.token_file)
+        let token = read_token_capped(&self.token_file)
             .await
-            .map_err(|e| Failure::error(format!("token file: {}", e.kind())))?;
+            .map_err(Failure::error)?;
         let body = serde_json::json!({"public_key": STANDARD.encode(key.public_key())});
         let response = self
             .http

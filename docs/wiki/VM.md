@@ -238,8 +238,8 @@ The rules capture only the listed UIDs (outbound) and ports (inbound). Other tra
 does not change. These addresses stay direct, so mimic never records a metadata service at one of them:
 
 - the link-local ranges `169.254.0.0/16` and `fe80::/10`;
-- `100.100.100.200` (Alibaba Cloud), `fd00:ec2::254` (AWS), `fd20:ce::254` (Google Cloud) and
-  `fd00:c1::a9fe:a9fe` (Oracle Cloud).
+- `100.100.100.200` (Alibaba Cloud), `fd00:ec2::254` (AWS), `fd20:ce::254` (Google Cloud),
+  `fd00:c1::a9fe:a9fe` (Oracle Cloud), `fd00:42::42` (Scaleway) and `fd00:a9fe:a9fe::1` (Akamai/Linode).
 
 A metadata service at another address is captured.
 
@@ -263,8 +263,17 @@ kubectl -n shop get mimicworkload billing -o yaml
 - The condition `ModeApplied` is `False` with `NoInstancePulls` if no instance pulled the mode. It is `False` with
   `InstancesNotFollowing` if an instance pulled another mode.
 
-[Reading the API](Reading-the-API) shows how to read the recorded endpoints. To mock the calls, set
-`spec.mode: mock`, as [Mock mode](Mock-mode) shows.
+[Reading the API](Reading-the-API) shows how to read the recorded endpoints and open
+[the controller UI](Reading-the-API#the-ui) (`/ui/map` draws the calls between services). Access logs are
+on by default; confirm on the VM that traffic crosses the sidecar with:
+
+```bash
+journalctl -u mimic-sidecar -f -o cat | jq -c 'select(.target == "access")'
+curl -s http://127.0.0.1:15100/metrics | grep -E '^mimic_(mode|http_requests_total)'
+```
+
+See [Access logs](Access-logs) and [Read the telemetry](Monitoring#read-the-telemetry) for more filters.
+To mock the calls, set `spec.mode: mock`, as [Mock mode](Mock-mode) shows.
 
 ## Operate
 
@@ -308,9 +317,11 @@ application: an HTTP call gets the status `599`, and the sidecar closes the othe
 of the variable `MIMIC_MOCK_PASSTHROUGH` stay real. `/readyz` answers `503`. To run without the controller, set
 `MIMIC_MODE` in `/etc/mimic/mimic.env` to the mode that you want until its first answer.
 
-**A restart of the sidecar.** With a saved root and a saved mode, the sidecar is ready before it gets its certificate from the
-controller and the lists of the `MimicWorkload`. This takes usually less than 1 s. Until then, it intercepts no TLS and
-records nothing: in `mock` it closes the TLS calls, and in `discovery` all calls stay live and are not recorded. The same occurs at each boot.
+**A restart of the sidecar.** With a saved root and a saved mode, the sidecar waits up to 1 s for its first certificate from the
+controller before it reports ready. If the controller does not answer in 1 s, the sidecar reports ready anyway and retries in the
+background; until the certificate arrives, it intercepts no TLS (in `mock` it closes the TLS calls, and in `discovery` they stay
+live). It also reports ready before it gets the lists of the `MimicWorkload` (usually less than 1 s), and records nothing until
+then. The same occurs at each boot.
 
 **If the sidecar does not run,** systemd holds its ports (`mimic-sidecar.socket`), and the connections of the
 application wait. The sidecar serves them after its start, for example after a restart or an upgrade. If the

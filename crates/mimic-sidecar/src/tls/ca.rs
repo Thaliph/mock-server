@@ -520,6 +520,18 @@ impl CaClient {
     }
 }
 
+pub(crate) async fn fetch_intermediate(
+    http: &reqwest::Client,
+    controller_url: &str,
+    token_file: &std::path::Path,
+    deployment: &str,
+    root_der: &[u8],
+    now: u64,
+) -> Result<Current, Failure> {
+    let (key, answer) = request_intermediate(http, controller_url, token_file, deployment).await?;
+    accept(root_der, key, &answer.certificate, now)
+}
+
 pub(crate) async fn fetch_with_root(
     http: &reqwest::Client,
     controller_url: &str,

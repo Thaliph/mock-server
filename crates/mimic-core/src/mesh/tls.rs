@@ -81,6 +81,18 @@ pub fn receiver_decision(
     app_bytes_sent: bool,
 ) -> ReceiverDecision {
     let strict = mode == TlsMode::Strict && !plain_ports.contains(&port);
+    // Reject short non-TLS prefixes (e.g. a 2-byte server-first reply like `ok`) immediately
+    // instead of waiting for 5 bytes / the 30 s detection stall.
+    let not_tls_prefix = client_bytes.first().is_some_and(|&b| b != 0x16)
+        || client_bytes.get(1).is_some_and(|&b| b != 3)
+        || client_bytes.get(2).is_some_and(|&b| b > 4);
+    if not_tls_prefix {
+        return if strict {
+            ReceiverDecision::RefusePlain
+        } else {
+            ReceiverDecision::Plain
+        };
+    }
     match parse_client_hello(client_bytes) {
         Parsed::Hello(hello) if hello.alpn.iter().any(|p| p == MESH_ALPN) => {
             if app_bytes_sent {
@@ -144,11 +156,12 @@ pub fn retry_delay(base: Duration, factor: f64, retry_after: Option<Duration>) -
         .max(retry_after.unwrap_or_default())
 }
 
-/// The `reason` of a mesh connection that failed (spec §9 "Mesh identity and mTLS"). It holds the
-/// reasons of the check of a peer only: the later steps of §7.13 add the others.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The `reason` of a mesh connection that failed (spec §9 "Mesh identity and mTLS").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Reason {
-    /// The certificate of the peer expired, or is not valid yet.
+    /// This process holds no certificate.
+    NoCertificate,
+    /// The certificate of this process or of the peer expired, or is not valid yet.
     Expired,
     /// The peer gives no certificate, or its certificate fails a check that no other reason names.
     Untrusted,
@@ -156,18 +169,41 @@ pub enum Reason {
     InvalidIdentity,
     /// The application of the peer is not an expected application.
     IdentityMismatch,
+    /// The handshake deadline ended before the handshake completed.
+    Timeout,
+    /// Receiver only: the mesh ClientHello arrived after the bytes of the app left as plain.
+    Late,
+    /// Receiver only: the connection exceeded a limit of concurrent handshakes.
+    Limit,
     /// Each other failure of the handshake.
     Protocol,
 }
 
 impl Reason {
+    /// All failure reasons in metric label order.
+    pub const ALL: [Reason; 9] = [
+        Reason::NoCertificate,
+        Reason::Expired,
+        Reason::Untrusted,
+        Reason::InvalidIdentity,
+        Reason::IdentityMismatch,
+        Reason::Timeout,
+        Reason::Late,
+        Reason::Limit,
+        Reason::Protocol,
+    ];
+
     /// The value of the label `reason`.
     pub const fn label(self) -> &'static str {
         match self {
+            Reason::NoCertificate => "no_certificate",
             Reason::Expired => "expired",
             Reason::Untrusted => "untrusted",
             Reason::InvalidIdentity => "invalid_identity",
             Reason::IdentityMismatch => "identity_mismatch",
+            Reason::Timeout => "timeout",
+            Reason::Late => "late",
+            Reason::Limit => "limit",
             Reason::Protocol => "protocol",
         }
     }

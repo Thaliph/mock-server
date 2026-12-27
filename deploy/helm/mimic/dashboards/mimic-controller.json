@@ -311,7 +311,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Pod admissions by result (injected, skipped, error) and reason. The webhook fails closed: errors block pod creation.",
+      "description": "Pod admissions by result (injected, skipped, error) and reason. The mutating webhook fails open after 2 s (failurePolicy: Ignore), admitting pods without a sidecar.",
       "fieldConfig": {
         "defaults": {
           "custom": {

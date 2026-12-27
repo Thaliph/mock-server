@@ -119,6 +119,8 @@ ip daddr 100.100.100.200 return
 ip6 daddr fd00:ec2::254 return
 ip6 daddr fd20:ce::254 return
 ip6 daddr fd00:c1::a9fe:a9fe return
+ip6 daddr fd00:42::42 return
+ip6 daddr fd00:a9fe:a9fe::1 return
 meta l4proto tcp redirect to :15001
 }
 chain filter {

@@ -44,13 +44,20 @@ readable through a small API. [Concepts](Concepts) explains the parts.
   volatile fields, latency histograms, samples), with credentials redacted.
 - **Collection.** The controller merges the reports of all pods of a Deployment in Valkey and
   exposes them through a read API and the `MimicWorkload` status.
-- **UI.** An OpenAPI 3.1 document and a Swagger UI per deployment, on the read API listener.
+- **UI.** A read-only web UI on the read API listener with four tabs: **Map** (`/ui/map`, a graph of the calls between services), **Workloads**, **Endpoints**, and **Load tests**. It also serves an OpenAPI 3.1 document and an embedded Swagger UI for each deployment.
 - **Egress recording and aggregation.** Outbound calls are recorded per authority, merged by the
   controller, and served to every sidecar.
 - **Mock mode.** `spec.mode: mock` answers outbound calls from the recorded egress, and
   `discovery` switches back live.
+- **Mesh.** Per-request load balancing, retries, routes, circuit breakers, fault injection, and admission
+  control between the services of a cluster ([Mesh](Mesh)).
+- **Gateway.** An ingress gateway driven by the Kubernetes Gateway API ([Gateway](Gateway)).
 - **Load tests.** A `MimicLoadTest` replays the discovered endpoints against one deployment while it
   is in mock (off by default).
+- **Docker Compose.** Local discovery and mock on a Linux machine, with no Kubernetes cluster
+  ([Docker Compose](Docker-Compose)).
+- **Virtual machines.** A systemd sidecar on a Linux VM that sends reports to the controller in a
+  cluster ([Virtual machines](VM)).
 - **Monitoring.** Scrape objects, a Valkey exporter, an optional bundled Prometheus and Grafana, and
   five dashboards.
 

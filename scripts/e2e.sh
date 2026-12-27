@@ -738,8 +738,13 @@ def create():
             if response.status != 201:
                 kinds.append("error")
             else:
-                seen = "mimic.platform.io/skipped" in pod["metadata"].get("annotations", {})
-                kinds.append("seen" if seen else "missed")
+                skipped = pod["metadata"].get("annotations", {}).get("mimic.platform.io/skipped")
+                if skipped is None:
+                    kinds.append("missed")
+                elif skipped == "unavailable":
+                    kinds.append("unavailable")
+                else:
+                    kinds.append("seen")
         except (OSError, http.client.HTTPException, ValueError):
             kinds.append("error")
             conn.close()
@@ -752,7 +757,7 @@ while not stopping:
     time.sleep(0.2)
 for thread in threads:
     thread.join()
-print(kinds.count("seen"), kinds.count("missed"), kinds.count("error"))
+print(kinds.count("seen"), kinds.count("unavailable"), kinds.count("missed"), kinds.count("error"))
 PY
 ha_15_loop=$!
 PIDS+=("$ha_15_loop")
@@ -772,11 +777,13 @@ wait_controller_pods 2
 kill "$ha_15_loop"
 wait "$ha_15_loop" || fail "ha_15: the loop of pod creations failed"
 kill "$ha_15_proxy"
-read -r ha_15_seen ha_15_missed ha_15_errors <"$WORK/ha15.counts" || fail "ha_15: no counts from the loop"
-(( ha_15_missed == 0 && ha_15_seen >= 100 )) \
-  || fail "ha_15: of the pod creations during the restarts and the upgrade, $ha_15_missed had no webhook answer ($ha_15_seen had one, $ha_15_errors failed)"
+read -r ha_15_seen ha_15_unavailable ha_15_missed ha_15_errors <"$WORK/ha15.counts" || fail "ha_15: no counts from the loop"
+if (( ha_15_missed != 0 || ha_15_seen < 100 )); then
+  kubectl -n kube-system logs -l component=kube-apiserver --tail=500 2>/dev/null | grep 'failing open' || true
+  fail "ha_15: of the pod creations during the restarts and the upgrade, $ha_15_missed had no webhook answer ($ha_15_seen answered, $ha_15_unavailable skipped unavailable, $ha_15_errors failed)"
+fi
 kubectl delete namespace inj-11 --wait=false >/dev/null
-echo "ha_15: the webhook answered each of $ha_15_seen pod creations during two restarts and an upgrade ($ha_15_errors failed)"
+echo "ha_15: the webhook answered each of $ha_15_seen pod creations during two restarts and an upgrade ($ha_15_unavailable unavailable, $ha_15_errors failed)"
 for pod in $(kubectl -n "$NS" get pods -l app.kubernetes.io/name=mimic-controller -o name); do
   [[ $(serving_fp "$pod") == "$tls_fp" ]] || fail "inj_11: $pod serves another certificate after the upgrade"
 done
