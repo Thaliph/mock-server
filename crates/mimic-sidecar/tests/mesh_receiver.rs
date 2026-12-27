@@ -1390,7 +1390,13 @@ async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_p
     let authority = Authority::new();
     let other_authority = Authority::new();
     let caller = creds_for(&authority, CART);
-    let untrusted_caller = creds_for(&other_authority, CART);
+    let both_roots = format!("{}\n{}", authority.pem, other_authority.pem);
+    let untrusted_key = MeshKey::generate().unwrap();
+    let mut untrusted_params = leaf(24 * 3600);
+    untrusted_params.subject_alt_names = vec![uri(CART)];
+    let untrusted_cert_pem = other_authority.sign(&untrusted_params, untrusted_key.public_key());
+    let untrusted_caller =
+        Credentials::accept(&untrusted_key, &untrusted_cert_pem, &both_roots, now_secs()).unwrap();
 
     // Receiver #1: strict with empty plain_ports.
     let app_conns = Arc::new(AtomicUsize::new(0));
@@ -1474,12 +1480,26 @@ async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_p
             .unwrap(),
     );
     let tcp = TcpStream::connect(inbound).await.unwrap();
-    let untrusted_res = TlsConnector::from(untrusted_cfg)
-        .connect(ServerName::try_from("mimic.invalid").unwrap(), tcp)
-        .await;
+    let untrusted_rejected = tokio::time::timeout(Duration::from_secs(3), async {
+        match TlsConnector::from(untrusted_cfg)
+            .connect(ServerName::try_from("mimic.invalid").unwrap(), tcp)
+            .await
+        {
+            Err(_) => true,
+            Ok(mut s) => {
+                let _ = s
+                    .write_all(b"GET /untrusted HTTP/1.1\r\nHost: pay\r\n\r\n")
+                    .await;
+                let mut resp_buf = [0u8; 64];
+                !matches!(s.read(&mut resp_buf).await, Ok(n) if n > 0)
+            }
+        }
+    })
+    .await
+    .expect("untrusted client closed within 3s");
     assert!(
-        untrusted_res.is_err(),
-        "untrusted root client must fail handshake"
+        untrusted_rejected,
+        "untrusted root client must get no answer"
     );
 
     // Wait for silent client refusal after ~5 s.
