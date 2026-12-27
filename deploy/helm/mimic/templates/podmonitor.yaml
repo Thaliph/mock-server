@@ -1,4 +1,4 @@
-{{- if .Values.metrics.podMonitor.enabled }}
+{{- if include "mimic.podMonitorEnabled" . }}
 # Prometheus Operator PodMonitors (spec §10.7, MON-01, #378). Each scrapes the admin port by its name `mimic-admin`
 # (15100), which the injected sidecar and the load generator declare (MON-03). Pods are selected by a label:
 # the injection label `mimic.platform.io/deployment` (set on every injected pod, LDT-20) and the load test label
