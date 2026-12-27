@@ -307,6 +307,8 @@ pub struct TlsWiring {
     pub mock_passthrough: Vec<String>,
     /// The effective TCP policy of the deployment (spec §7, #608).
     pub mock_tcp: TcpPolicy,
+    /// The start value of `MIMIC_MESH_TLS` for injected pods (spec §7.13 "Modes", MTL-35).
+    pub mesh_tls: crate::mesh::tls::TlsMode,
 }
 
 /// Injection patch of `pod`, owned by `deployment`.
@@ -1129,6 +1131,7 @@ mod tests {
             latency_factor: "1".into(),
             mock_passthrough: Vec::new(),
             mock_tcp: TcpPolicy::Relay,
+            mesh_tls: crate::mesh::tls::TlsMode::Off,
         }
     }
 
@@ -2536,5 +2539,252 @@ mod tests {
             json!([ops[0]])
         );
         assert_eq!(uninjected_patch(&p, None, false), []);
+    }
+
+    // ---- receiver mark, MIMIC_MESH_TLS, readinessProbe, plain-probes (MTL-35, INJ-03) ----
+
+    #[test]
+    fn mtl_35_inj_03_mesh_on_adds_receiver_mark_env_and_readiness_probe() {
+        use crate::mesh::tls::TlsMode;
+
+        for mode in [TlsMode::Off, TlsMode::Permissive, TlsMode::Strict] {
+            let tls = TlsWiring {
+                mesh_tls: mode,
+                ..wiring()
+            };
+            let (_, doc) = applied(&pod(), &patch(&pod(), "shop-api", &mesh_cfg(), &tls).unwrap());
+            let sidecar = &doc["spec"]["initContainers"][1];
+            assert_eq!(sidecar["name"], SIDECAR_NAME, "sidecar init container name");
+            let env = sidecar["env"].as_array().unwrap();
+            assert!(
+                env.contains(&json!({"name": "MIMIC_MESH_TLS", "value": mode.as_str()})),
+                "MIMIC_MESH_TLS must equal {} when mesh is on",
+                mode.as_str()
+            );
+            assert_eq!(
+                sidecar["readinessProbe"],
+                json!({
+                    "httpGet": {"path": "/readyz/mesh", "port": ADMIN_PORT},
+                    "periodSeconds": 2,
+                }),
+                "sidecar readinessProbe for mode {}",
+                mode.as_str()
+            );
+            assert_eq!(
+                sidecar["startupProbe"],
+                json!({
+                    "httpGet": {"path": "/readyz", "port": ADMIN_PORT},
+                    "periodSeconds": 1,
+                    "failureThreshold": 60,
+                }),
+                "sidecar startupProbe must stay unchanged"
+            );
+            assert_eq!(
+                sidecar["livenessProbe"],
+                json!({
+                    "httpGet": {"path": "/healthz", "port": ADMIN_PORT},
+                    "periodSeconds": 10,
+                }),
+                "sidecar livenessProbe must stay unchanged"
+            );
+            assert_eq!(
+                doc["metadata"]["annotations"][APPLICATION_MARK], "shop-api",
+                "receiver mark requires application mark"
+            );
+            assert_eq!(
+                doc["metadata"]["labels"][RECEIVER_MARK], "1",
+                "mesh on must add receiver mark"
+            );
+            let patched: Pod = serde_json::from_value(doc).unwrap();
+            assert_eq!(
+                uninjected_patch(&patched, None, true),
+                vec![],
+                "second call on injected pod must return empty patch"
+            );
+        }
+
+        // Mesh off adds none of these.
+        let tls = TlsWiring {
+            mesh_tls: TlsMode::Strict,
+            ..wiring()
+        };
+        let (_, doc) = applied(&pod(), &patch(&pod(), "shop-api", &cfg(), &tls).unwrap());
+        let sidecar = &doc["spec"]["initContainers"][1];
+        assert!(
+            sidecar.get("readinessProbe").is_none(),
+            "mesh off must add no readinessProbe"
+        );
+        assert!(
+            !sidecar["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["name"] == "MIMIC_MESH_TLS"),
+            "mesh off must add no MIMIC_MESH_TLS"
+        );
+        assert!(
+            doc["metadata"]["annotations"]
+                .get(APPLICATION_MARK)
+                .is_none(),
+            "mesh off must add no application mark"
+        );
+        assert!(
+            doc["metadata"]["labels"].get(RECEIVER_MARK).is_none(),
+            "mesh off must add no receiver mark"
+        );
+    }
+
+    #[test]
+    fn mtl_35_plain_probes_lists_unresolved_tcp_probe_and_lifecycle_hooks() {
+        use k8s_openapi::api::core::v1::{
+            ExecAction, Lifecycle, LifecycleHandler, TCPSocketAction,
+        };
+
+        // Resolved probes and exec hooks -> annotation absent.
+        let mut clean = pod();
+        {
+            let c = &mut spec(&mut clean).containers[0];
+            c.ports = Some(vec![ContainerPort {
+                name: Some("http".into()),
+                container_port: 8080,
+                ..Default::default()
+            }]);
+            c.readiness_probe = Some(Probe {
+                tcp_socket: Some(TCPSocketAction {
+                    port: IntOrString::String("http".into()),
+                    host: None,
+                }),
+                ..Default::default()
+            });
+            c.lifecycle = Some(Lifecycle {
+                pre_stop: Some(LifecycleHandler {
+                    exec: Some(ExecAction {
+                        command: Some(vec!["true".into()]),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        let (_, doc) = applied(
+            &clean,
+            &patch(&clean, "shop-api", &mesh_cfg(), &wiring()).unwrap(),
+        );
+        assert!(
+            doc["metadata"]["annotations"]
+                .get(PLAIN_PROBES_ANNOTATION)
+                .is_none(),
+            "resolved tcpSocket probe and exec hook must not set plain-probes"
+        );
+
+        // Unresolved tcpSocket probe + httpGet postStart + tcpSocket preStop -> sorted list.
+        let mut p = pod();
+        {
+            let c = &mut spec(&mut p).containers[0];
+            c.readiness_probe = Some(Probe {
+                tcp_socket: Some(TCPSocketAction {
+                    port: IntOrString::String("missing".into()),
+                    host: None,
+                }),
+                ..Default::default()
+            });
+            c.lifecycle = Some(Lifecycle {
+                post_start: Some(LifecycleHandler {
+                    http_get: Some(HTTPGetAction {
+                        port: IntOrString::Int(8080),
+                        path: Some("/started".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                pre_stop: Some(LifecycleHandler {
+                    tcp_socket: Some(TCPSocketAction {
+                        port: IntOrString::Int(8080),
+                        host: None,
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        let (_, doc) = applied(&p, &patch(&p, "shop-api", &mesh_cfg(), &wiring()).unwrap());
+        assert_eq!(
+            doc["metadata"]["annotations"][PLAIN_PROBES_ANNOTATION],
+            "app/postStart,app/preStop,app/readiness",
+            "plain-probes must list unresolved tcpSocket probe and httpGet/tcpSocket hooks"
+        );
+
+        // Mesh off leaves plain-probes absent.
+        let (_, off) = applied(&p, &patch(&p, "shop-api", &cfg(), &wiring()).unwrap());
+        assert!(
+            off["metadata"]["annotations"]
+                .get(PLAIN_PROBES_ANNOTATION)
+                .is_none(),
+            "mesh off must not set plain-probes"
+        );
+    }
+
+    #[test]
+    fn mtl_35_no_marks_when_mesh_off_skipped_or_invalid_application() {
+        use crate::mesh::tls::TlsMode;
+
+        let tls = TlsWiring {
+            mesh_tls: TlsMode::Permissive,
+            ..wiring()
+        };
+
+        // Skipped pod: removes both marks.
+        let mut skipped = pod();
+        annotate(&mut skipped, APPLICATION_MARK, "shop-api");
+        label(&mut skipped, RECEIVER_MARK, "1");
+        let (_, doc) = applied(
+            &skipped,
+            &uninjected_patch(&skipped, Some(SkipReason::HostNetwork), true),
+        );
+        assert!(
+            doc["metadata"]["annotations"]
+                .get(APPLICATION_MARK)
+                .is_none(),
+            "skipped pod must keep no application mark"
+        );
+        assert!(
+            doc["metadata"]["labels"].get(RECEIVER_MARK).is_none(),
+            "skipped pod must keep no receiver mark"
+        );
+
+        // Invalid application name: sidecar is injected with env and probe, but no mark.
+        for bad in ["Pay", "mimic_load"] {
+            let mut p = pod();
+            label(&mut p, "mimic.platform.io/application", bad);
+            label(&mut p, RECEIVER_MARK, "1");
+            annotate(&mut p, APPLICATION_MARK, "shop-api");
+            let (_, doc) = applied(&p, &patch(&p, "shop-api", &mesh_cfg(), &tls).unwrap());
+            assert_eq!(
+                doc["metadata"]["annotations"][MESH_SKIPPED_ANNOTATION], INVALID_APPLICATION,
+                "invalid application {bad:?} must set mesh-skipped"
+            );
+            assert!(
+                doc["metadata"]["annotations"]
+                    .get(APPLICATION_MARK)
+                    .is_none(),
+                "invalid application {bad:?} must have no application mark"
+            );
+            assert!(
+                doc["metadata"]["labels"].get(RECEIVER_MARK).is_none(),
+                "invalid application {bad:?} must have no receiver mark"
+            );
+            let sidecar = &doc["spec"]["initContainers"][1];
+            assert!(
+                sidecar["env"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!({"name": "MIMIC_MESH_TLS", "value": "permissive"})),
+                "invalid application {bad:?} sidecar still gets MIMIC_MESH_TLS"
+            );
+            assert_eq!(
+                sidecar["readinessProbe"]["httpGet"]["path"], "/readyz/mesh",
+                "invalid application {bad:?} sidecar still gets /readyz/mesh probe"
+            );
+        }
     }
 }

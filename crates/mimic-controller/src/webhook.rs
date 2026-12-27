@@ -319,6 +319,7 @@ impl Admission {
             latency_factor: effective.factor_text(),
             mock_passthrough: effective.passthrough,
             mock_tcp: effective.tcp,
+            mesh_tls: mimic_core::mesh::tls::TlsMode::Off,
         })
     }
 

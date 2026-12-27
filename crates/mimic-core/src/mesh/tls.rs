@@ -24,6 +24,17 @@ pub enum TlsMode {
     Strict,
 }
 
+impl TlsMode {
+    /// Returns the mode name used in `MIMIC_MESH_TLS` and metrics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TlsMode::Off => "off",
+            TlsMode::Permissive => "permissive",
+            TlsMode::Strict => "strict",
+        }
+    }
+}
+
 impl FromStr for TlsMode {
     /// What is expected.
     type Err = &'static str;
