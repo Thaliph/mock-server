@@ -5752,9 +5752,10 @@ the VM. These rules are different from the rules of a pod (§4):
 - Inbound: TCP to a local address and to a port of `MIMIC_INBOUND_PORTS` goes to port 15006.
   The rules redirect no other inbound port. An empty list gives no inbound capture.
 - Outbound: TCP from a UID of `MIMIC_APP_UIDS` goes to port 15001. These destinations are
-  excluded: the loopback interface, `169.254.0.0/16`, `fe80::/10`, and four metadata addresses
+  excluded: the loopback interface, `169.254.0.0/16`, `fe80::/10`, and six metadata addresses
   outside these link-local ranges: `100.100.100.200` (Alibaba Cloud), `fd00:ec2::254` (AWS),
-  `fd20:ce::254` (Google Cloud) and `fd00:c1::a9fe:a9fe` (Oracle Cloud). These exclusions keep
+  `fd20:ce::254` (Google Cloud), `fd00:c1::a9fe:a9fe` (Oracle Cloud), `fd00:42::42` (Scaleway),
+  and `fd00:a9fe:a9fe::1` (Akamai/Linode). These exclusions keep
   the metadata service of the cloud live, and its credentials out of the recordings. The list is
   fixed: a metadata service at another address is captured.
 - The rules do not redirect the traffic of other UIDs. The UID `MIMIC_PROXY_UID` of the sidecar
@@ -6241,8 +6242,9 @@ rules of an intercepted service:
      The nft match is `ip daddr != 127.0.0.0/8 fib daddr type local` for IPv4, and
      `ip6 daddr != { ::1, fe80::/10 } fib daddr type local` for IPv6.
   3. These destinations are not redirected: the loopback interface, TCP port 53, `169.254.0.0/16`,
-     `fe80::/10`, and the four metadata addresses of §7.11 "Host redirection": `100.100.100.200`,
-     `fd00:ec2::254`, `fd20:ce::254` and `fd00:c1::a9fe:a9fe`. The port 53 exclusion keeps the TCP
+     `fe80::/10`, and the six metadata addresses of §7.11 "Host redirection": `100.100.100.200`,
+     `fd00:ec2::254`, `fd20:ce::254`, `fd00:c1::a9fe:a9fe`, `fd00:42::42` and
+     `fd00:a9fe:a9fe::1`. The port 53 exclusion keeps the TCP
      queries of the DNS of the runtime live. The metadata exclusions keep the credentials of a
      cloud machine out of the recordings.
   4. Each other TCP connection goes to port 15001.
