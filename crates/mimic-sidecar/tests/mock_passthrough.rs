@@ -513,6 +513,7 @@ fn longest(i: usize) -> String {
 #[tokio::test]
 async fn vm_21_a_passthrough_of_the_controller_applies_and_stops_without_a_restart() {
     let options = Options {
+        external: true,
         dest: OK,
         ..Options::default()
     };
@@ -545,6 +546,7 @@ async fn vm_21_a_passthrough_of_the_controller_applies_and_stops_without_a_resta
 #[tokio::test]
 async fn vm_21_the_variable_adds_up_and_a_bad_or_absent_header_keeps_the_list() {
     let options = Options {
+        external: true,
         dest: OK,
         passthrough: "variable.test",
         ..Options::default()
@@ -571,6 +573,7 @@ async fn vm_21_the_variable_adds_up_and_a_bad_or_absent_header_keeps_the_list() 
 #[tokio::test]
 async fn vm_21_a_tls_exclusion_of_the_controller_adds_to_the_variable() {
     let options = Options {
+        external: true,
         tls: Some(TlsSetup {
             exclude: "variable.test",
             ca: None,
@@ -608,6 +611,7 @@ async fn vm_21_a_tls_exclusion_of_the_controller_adds_to_the_variable() {
 async fn vm_21_the_recorder_redacts_with_the_names_of_the_controller() {
     let discovery = discovery();
     let options = Options {
+        external: true,
         dest: OK,
         mode: Some(mimic_core::Mode::Discovery),
         redact: Some("pin"),
@@ -618,6 +622,7 @@ async fn vm_21_the_recorder_redacts_with_the_names_of_the_controller() {
     discovery.follow(rig.mode.clone());
     let dir = tempfile::tempdir().unwrap();
     let api = pulling(&rig, &dir, "discovery").await;
+    api.answer_with(vec![(REDACT, String::new())]).await;
     let recorded = |text: &str| outbound_scopes(&discovery).to_string().contains(text);
     status(&rig, "users.test", "/before?badge=red").await;
     eventually("recorded as it is", || recorded("red")).await;
@@ -632,6 +637,7 @@ async fn vm_21_the_recorder_redacts_with_the_names_of_the_controller() {
 #[tokio::test]
 async fn vm_21_an_answer_that_is_not_200_or_304_gives_no_list() {
     let options = Options {
+        external: true,
         dest: OK,
         ..Options::default()
     };
@@ -690,6 +696,7 @@ async fn vm_21_an_external_sidecar_records_and_decrypts_nothing_before_its_lists
 #[tokio::test]
 async fn vm_21_three_lists_of_the_maximum_size_arrive_complete() {
     let options = Options {
+        external: true,
         dest: OK,
         ..Options::default()
     };
@@ -714,6 +721,75 @@ async fn vm_21_three_lists_of_the_maximum_size_arrive_complete() {
         .map(|l| l["entries"].as_u64().unwrap())
         .collect();
     assert_eq!(entries, [256, 256, 64]);
+}
+
+#[tokio::test]
+async fn vm_21_in_cluster_sidecar_ignores_workload_list_headers() {
+    let options = Options {
+        external: false,
+        dest: OK,
+        ..Options::default()
+    };
+    let rig = rig_with(users_set(5), 100, 1024, None, options).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = pulling(&rig, &dir, "mock").await;
+    api.answer_with(vec![
+        (PASSTHROUGH, "users.test".into()),
+        (EXCLUDE, "users.test".into()),
+        (REDACT, "badge".into()),
+    ])
+    .await;
+    assert_eq!(status(&rig, "users.test", "/none").await, "599");
+    assert_eq!(rig.accepted.load(Ordering::SeqCst), 0);
+    let lists = rig.mode.lists();
+    assert!(
+        lists.passthrough.is_none(),
+        "in-cluster passthrough ignored"
+    );
+    assert!(lists.exclusions.is_none(), "in-cluster exclusions ignored");
+    assert!(lists.redactor.is_none(), "in-cluster redactor ignored");
+    assert!(logged(&rig, "workload list changed").is_empty());
+}
+
+#[tokio::test]
+async fn vm_21_lists_apply_before_mode_in_same_answer() {
+    let options = Options {
+        external: true,
+        mode_unset: true,
+        dest: OK,
+        ..Options::default()
+    };
+    let rig = rig_with(users_set(5), 100, 1024, None, options).await;
+    assert_eq!(status(&rig, "users.test", "/none").await, "599");
+    assert_eq!(
+        rig.counter("mimic_mock_miss_total{reason=\"mode_unknown\"}"),
+        1
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let api = egress_api(vec![], ("mock", None)).await;
+    start_puller(
+        &api,
+        dir.path(),
+        rig.snapshot.clone(),
+        Duration::from_millis(20),
+    );
+    api.answer_with(vec![
+        (PASSTHROUGH, "users.test".into()),
+        (EXCLUDE, String::new()),
+        (REDACT, String::new()),
+    ])
+    .await;
+    assert_eq!(status(&rig, "users.test", "/none").await, "200");
+    assert_eq!(
+        rig.counter("mimic_mock_miss_total{reason=\"mode_unknown\"}"),
+        1,
+        "lists applied before mode flipped out of unknown"
+    );
+    assert_eq!(
+        rig.counter("mimic_mock_miss_total{reason=\"unmatched\"}"),
+        0,
+        "no request missed between mode change and passthrough list"
+    );
 }
 
 fn mode_unset(dest: Dest) -> Options {
