@@ -11,7 +11,7 @@ pub(crate) mod framing;
 mod gate;
 mod metrics;
 mod pool;
-pub(crate) mod receiver;
+pub mod receiver;
 pub mod replay;
 mod router;
 mod serve;
