@@ -143,10 +143,9 @@ impl PullClient {
         current_etag: Option<String>,
         parse: impl FnOnce(&str) -> Result<T, String> + Send + 'static,
     ) -> Fetch<T> {
-        let token = match tokio::fs::read_to_string(&self.token_file).await {
+        let token = match read_token_capped(&self.token_file).await {
             Ok(token) => token,
-            Err(e) => {
-                let error = format!("token file: {}", e.kind());
+            Err(error) => {
                 return Fetch::Failed(PullFailure::error(None, Some(error), None));
             }
         };
@@ -364,4 +363,26 @@ pub(super) async fn read_capped(
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+/// Upper bound on a projected service-account token file (kubelet tokens are a few KiB).
+const MAX_TOKEN_BYTES: usize = 64 * 1024;
+
+/// Reads a token file up to [`MAX_TOKEN_BYTES`], refusing oversized or non-UTF-8 files without
+/// reading unbounded bytes into memory.
+pub(super) async fn read_token_capped(path: &std::path::Path) -> Result<String, String> {
+    use tokio::io::AsyncReadExt;
+
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| format!("token file: {}", e.kind()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_TOKEN_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| format!("token file: {}", e.kind()))?;
+    if bytes.len() > MAX_TOKEN_BYTES {
+        return Err("token file: too large".to_string());
+    }
+    String::from_utf8(bytes).map_err(|_| "token file: not UTF-8".to_string())
 }
