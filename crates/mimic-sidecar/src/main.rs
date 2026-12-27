@@ -241,6 +241,11 @@ async fn run(
         state.register(&mut metrics);
         state
     });
+    let receiver = mesh.enabled.then(|| {
+        let state = mimic_sidecar::mesh::receiver::ReceiverState::new();
+        state.register(&mut metrics);
+        state
+    });
     let certificates = match &certificate {
         Some(state) => {
             CertificateClient::new(&mesh, state.clone()).map_err(std::io::Error::other)?
@@ -331,6 +336,9 @@ async fn run(
         shared = shared
             .with_mesh_certificate(cert.clone())
             .with_mesh_tls(mesh_tls);
+    }
+    if let Some(receiver) = &receiver {
+        shared = shared.with_mesh_receiver(receiver.clone());
     }
     let shared = Arc::new(shared);
     // The listeners stop accepting and the relays wind down on the signal.

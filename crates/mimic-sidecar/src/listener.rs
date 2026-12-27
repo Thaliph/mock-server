@@ -224,6 +224,7 @@ pub struct Shared {
     load: Option<crate::load::Marker>,
     mesh: Option<crate::mesh::MeshState>,
     mesh_certificate: Option<crate::mesh::certificate::CertificateState>,
+    mesh_receiver: crate::mesh::receiver::ReceiverState,
     mesh_tls: mimic_core::mesh::tls::TlsMode,
     original_dst: OriginalDst,
     stop: watch::Sender<bool>,
@@ -287,6 +288,7 @@ impl Shared {
             load: None,
             mesh: None,
             mesh_certificate: None,
+            mesh_receiver: crate::mesh::receiver::ReceiverState::new(),
             mesh_tls: mimic_core::mesh::tls::TlsMode::Off,
             original_dst,
             stop: watch::channel(false).0,
@@ -449,6 +451,16 @@ impl Shared {
 
     pub(crate) fn mesh_certificate(&self) -> Option<&crate::mesh::certificate::CertificateState> {
         self.mesh_certificate.as_ref()
+    }
+
+    /// Provides the mesh receiver state (metrics, slot limits, log throttling) (§7.13).
+    pub fn with_mesh_receiver(mut self, receiver: crate::mesh::receiver::ReceiverState) -> Shared {
+        self.mesh_receiver = receiver;
+        self
+    }
+
+    pub(crate) fn mesh_receiver(&self) -> &crate::mesh::receiver::ReceiverState {
+        &self.mesh_receiver
     }
 
     /// Sets the mesh TLS mode for inbound mTLS (§7.13 "Modes").
