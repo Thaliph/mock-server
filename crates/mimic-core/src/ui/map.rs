@@ -218,8 +218,8 @@ fn declared(
         && consents(snapshot.grants.as_deref(), caller.0, service.0, service.1)
 }
 
-/// `(exchanges, errors)` per authority.
-type Sums<'a> = BTreeMap<&'a str, (u64, u64)>;
+/// `(exchanges, errors, dsts)` per authority.
+type Sums<'a> = BTreeMap<&'a str, (u64, u64, BTreeSet<&'a str>)>;
 
 struct Weight {
     exchanges: u64,
@@ -268,9 +268,13 @@ pub fn build_with_unread(
                 .or_default();
             sum.0 = sum.0.saturating_add(call.exchanges);
             sum.1 = sum.1.saturating_add(call.errors);
+            for dst in &call.dsts {
+                sum.2.insert(truncate(dst, MAX_AUTHORITY));
+            }
         }
     }
-    let services: Vec<_> = mesh.map_or(&[][..], |m| &m.services[..]).iter().collect();
+    let mut services: Vec<_> = mesh.map_or(&[][..], |m| &m.services[..]).iter().collect();
+    services.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
     let mut ctx = Context {
         services: services
             .iter()
@@ -290,6 +294,20 @@ pub fn build_with_unread(
                 .or_insert((&s.namespace, &s.name));
         }
     }
+    let mut slices: Vec<_> = mesh.map_or(&[][..], |m| &m.slices[..]).iter().collect();
+    slices.sort_by(|a, b| {
+        (&a.namespace, &a.service, &a.name).cmp(&(&b.namespace, &b.service, &b.name))
+    });
+    for slice in &slices {
+        for ep in &slice.endpoints {
+            if let Ok(ip) = ep.ip.parse::<IpAddr>() {
+                // ClusterIPs were inserted first, so they always win over EndpointSlice pod IPs.
+                ctx.ips
+                    .entry(ip.to_string())
+                    .or_insert((&slice.namespace, &slice.service));
+            }
+        }
+    }
     let winners = mesh.map(|m| Winners::new(&m.configs));
     let checked = mesh.zip(winners.as_ref());
     let kept: BTreeSet<(&str, &str)> = called
@@ -302,23 +320,52 @@ pub fn build_with_unread(
         edges: 0,
     };
 
+    let service_target =
+        |sns: &str, name: &str, ns: &str, dep: &str, leaves: &mut BTreeMap<String, Node>| {
+            let id = if ctx.deployments.contains(&(sns, name)) {
+                format!("dep:{sns}/{name}")
+            } else {
+                let node = Node {
+                    id: format!("svc:{sns}/{name}"),
+                    kind: Kind::Service,
+                    label: format!("{sns}/{name}"),
+                    namespace: sns.to_string(),
+                    name: name.to_string(),
+                    layer: 0,
+                    x: 0,
+                    y: 0,
+                    href: None,
+                };
+                let id = node.id.clone();
+                leaves.entry(id.clone()).or_insert(node);
+                id
+            };
+            (id, declared(checked, (ns, dep), (sns, name)))
+        };
+
     // The edges between node ids, before the bounds.
     let mut edges: BTreeMap<(String, String), Weight> = BTreeMap::new();
     let mut leaves: BTreeMap<String, Node> = BTreeMap::new();
     for (&(ns, dep), calls) in &called {
         let from = format!("dep:{ns}/{dep}");
-        for (&authority, &(exchanges, errors)) in calls {
-            let (to, flagged) = match resolve(authority, ns, &ctx) {
+        for (&authority, (exchanges, errors, dsts)) in calls {
+            let targets: Vec<(String, bool)> = match resolve(authority, ns, &ctx) {
                 Target::Service(sns, name) => {
-                    let id = if ctx.deployments.contains(&(sns.as_str(), name.as_str())) {
-                        format!("dep:{sns}/{name}")
-                    } else {
+                    vec![service_target(&sns, &name, ns, dep, &mut leaves)]
+                }
+                Target::External => {
+                    let matched: BTreeSet<(&str, &str)> = dsts
+                        .iter()
+                        .filter_map(|dst| host_of(dst).parse::<IpAddr>().ok())
+                        .filter_map(|ip| ctx.ips.get(&ip.to_string()).copied())
+                        .collect();
+                    if matched.is_empty() {
                         let node = Node {
-                            id: format!("svc:{sns}/{name}"),
-                            kind: Kind::Service,
-                            label: format!("{sns}/{name}"),
-                            namespace: sns.clone(),
-                            name: name.clone(),
+                            id: format!("ext:{authority}"),
+                            kind: Kind::External,
+                            namespace: String::new(),
+                            name: authority.to_string(),
+                            label: authority.to_string(),
                             layer: 0,
                             x: 0,
                             y: 0,
@@ -326,37 +373,27 @@ pub fn build_with_unread(
                         };
                         let id = node.id.clone();
                         leaves.entry(id.clone()).or_insert(node);
-                        id
-                    };
-                    (id, declared(checked, (ns, dep), (&sns, &name)))
-                }
-                Target::External => {
-                    let node = Node {
-                        id: format!("ext:{authority}"),
-                        kind: Kind::External,
-                        namespace: String::new(),
-                        name: authority.to_string(),
-                        label: authority.to_string(),
-                        layer: 0,
-                        x: 0,
-                        y: 0,
-                        href: None,
-                    };
-                    let id = node.id.clone();
-                    leaves.entry(id.clone()).or_insert(node);
-                    (id, true)
+                        vec![(id, true)]
+                    } else {
+                        matched
+                            .into_iter()
+                            .map(|(sns, name)| service_target(sns, name, ns, dep, &mut leaves))
+                            .collect()
+                    }
                 }
             };
-            if to == from {
-                continue;
+            for (to, flagged) in targets {
+                if to == from {
+                    continue;
+                }
+                let weight = edges.entry((from.clone(), to)).or_insert(Weight {
+                    exchanges: 0,
+                    errors: 0,
+                    declared: flagged,
+                });
+                weight.exchanges = weight.exchanges.saturating_add(*exchanges);
+                weight.errors = weight.errors.saturating_add(*errors);
             }
-            let weight = edges.entry((from.clone(), to)).or_insert(Weight {
-                exchanges: 0,
-                errors: 0,
-                declared: flagged,
-            });
-            weight.exchanges = weight.exchanges.saturating_add(exchanges);
-            weight.errors = weight.errors.saturating_add(errors);
         }
     }
 

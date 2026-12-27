@@ -715,10 +715,7 @@ fn exp_18_endpoint_slice_pod_ip_resolves_to_service_and_deployment() {
         source(
             "default",
             "frontend-proxy",
-            vec![
-                call("10.244.1.15:8080", 7, 1),
-                call("10.244.1.20:80", 3, 0),
-            ],
+            vec![call("10.244.1.15:8080", 7, 1), call("10.244.1.20:80", 3, 0)],
         ),
         source("default", "frontend", vec![]),
     ];
