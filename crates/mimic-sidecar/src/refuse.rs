@@ -19,7 +19,6 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use mimic_core::mesh::reason::Reason;
 use mimic_core::proxy::{DETECT_LIMIT, Detection, Detector, head_ended};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
 use crate::load::Body;
@@ -116,7 +115,7 @@ pub(crate) async fn close_with(
 /// Answers `client` if it speaks cleartext HTTP/1 (once its head is whole) or `h2c`; anything
 /// else is closed without a byte, as before. `stall` bounds the wait for the caller's bytes.
 pub(crate) async fn answer(
-    mut client: TcpStream,
+    mut client: Stream,
     dst: SocketAddr,
     error: &str,
     mesh: &MeshState,
@@ -159,7 +158,7 @@ pub(crate) async fn answer(
         return;
     }
     let head = http1_head(Reason::ConnectFailed, dst, &origin, true);
-    if client.write_all(head.as_bytes()).await.is_err() {
+    if client.write_all(head.as_bytes()).await.is_err() || client.flush().await.is_err() {
         return;
     }
     drain(&mut client, abort).await;
@@ -168,7 +167,7 @@ pub(crate) async fn answer(
 /// Every stream gets the answer; `GOAWAY` follows the first one so that the caller does not keep
 /// a connection that answers `503` once the app is back.
 async fn serve_h2(
-    client: TcpStream,
+    client: Stream,
     buf: Vec<u8>,
     dst: SocketAddr,
     origin: &str,
@@ -184,7 +183,7 @@ async fn serve_h2(
             &origin,
         )))
     });
-    let stream = Stream::plain_with_prefix(client, buf);
+    let stream = client.with_prefix(buf);
     let served = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
         .timer(TokioTimer::new())
         .serve_connection(TokioIo::new(stream), service);

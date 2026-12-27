@@ -235,8 +235,9 @@ async fn run(
     } else {
         None
     };
+    let mesh_tls = mesh.tls;
     let certificate = mesh.enabled.then(|| {
-        let state = CertificateState::new(mesh.tls);
+        let state = CertificateState::new(mesh_tls);
         state.register(&mut metrics);
         state
     });
@@ -325,6 +326,11 @@ async fn run(
     }
     if let Some(state) = &mesh_state {
         shared = shared.with_mesh(state.clone());
+    }
+    if let Some(cert) = &certificate {
+        shared = shared
+            .with_mesh_certificate(cert.clone())
+            .with_mesh_tls(mesh_tls);
     }
     let shared = Arc::new(shared);
     // The listeners stop accepting and the relays wind down on the signal.

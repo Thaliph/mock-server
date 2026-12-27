@@ -1,7 +1,9 @@
 # Mesh security: workload identity and mTLS
 
-> Status: **design, 2026-12-24**. Steps 1 to 5 of §14 are built. The controller keeps the authority, the webhook
-> writes the application mark, and the controller gives a certificate to each marked pod that asks. No mimic process asks yet, and no traffic is encrypted. The observable contract is `docs/SPEC.md` §7.13, with the variables of §10.2
+> Status: **design, 2026-12-26**. Steps 1 to 7 of §14 are built. The controller keeps the authority, the webhook
+> writes the application mark, the controller gives a certificate to each marked pod that asks, each sidecar fetches its
+> certificate, and the receiver accepts mesh TLS 1.3 connections in `off` and `permissive` (with no receiver mark written
+> yet, so callers still send plain traffic). The observable contract is `docs/SPEC.md` §7.13, with the variables of §10.2
 > and §10.3, the items (§7.13) of §11.1, the rows F-16 to F-18 of §11.2, and the criteria §12.53 to §12.57 (`MTL-01` to `MTL-59`, `STS-01` to `STS-07`,
 > `ROL-01` to `ROL-04`).
 > The threats are T-27 to T-32 and D-24 to D-27 of `docs/security/THREAT_MODEL.md`. The spec is the source of truth. If
@@ -65,7 +67,7 @@ The maintainer approved the first five and the decision 14 on 2026-12-24. **To c
 | 18 | The record of the authority is an annotation on the Secret of the TLS seed | That Secret exists with each configuration, and the controller already writes it by name | A ConfigMap: one more object and one more RBAC rule |
 | 19 | The name comes from the label `mimic.platform.io/application`, else from the controlling owner. The webhook writes it on the pod, and a policy makes it immutable | The owner and the label are in the pod at the admission. The controller needs no new right | `app` and `app.kubernetes.io/name`: many charts use one value for many workloads. A check of the real ReplicaSet and Deployment (§6). A computation at each request: the owner can change later |
 | 20 | The load generators use the reserved application `mimic_load` | The `_` is valid in a SPIFFE ID, but not in a DNS-1123 name. No workload can have it by accident, and no list of forbidden names is necessary | The name of the Job: one identity for each run. `mimic-load`: a Deployment can have this name |
-| 21 | **To confirm.** The pods of a Rollout are selected as those of a Deployment (§15) | The maintainer names the two together, and every feature uses the name only | A new label, as for a StatefulSet |
+| 21 | **Confirmed (2026-12-26).** The pods of a Rollout are selected as those of a Deployment (§15) | The maintainer names the two together, and every feature uses the name only | A new label, as for a StatefulSet |
 
 Libraries: `rustls`, `ring` and `rcgen`, which the workspace already uses. No new external crate is necessary. `rustls-webpki`
 0.103.16, pinned in `Cargo.lock`, checks the chain and the validity. The rest is new code, on the two sides, for three reasons:
