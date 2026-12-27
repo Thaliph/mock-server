@@ -226,6 +226,7 @@ pub struct Shared {
     mesh_certificate: Option<crate::mesh::certificate::CertificateState>,
     mesh_receiver: crate::mesh::receiver::ReceiverState,
     mesh_tls: mimic_core::mesh::tls::TlsMode,
+    mesh_plain_ports: Vec<u16>,
     original_dst: OriginalDst,
     stop: watch::Sender<bool>,
     abort: watch::Sender<bool>,
@@ -290,6 +291,7 @@ impl Shared {
             mesh_certificate: None,
             mesh_receiver: crate::mesh::receiver::ReceiverState::new(),
             mesh_tls: mimic_core::mesh::tls::TlsMode::Off,
+            mesh_plain_ports: Vec::new(),
             original_dst,
             stop: watch::channel(false).0,
             abort: watch::channel(false).0,
@@ -471,6 +473,16 @@ impl Shared {
 
     pub(crate) fn mesh_tls(&self) -> mimic_core::mesh::tls::TlsMode {
         self.mesh_tls
+    }
+
+    /// Sets the pod ports that stay open to plain connections in `strict` mode (§7.13).
+    pub fn with_mesh_plain_ports(mut self, ports: Vec<u16>) -> Shared {
+        self.mesh_plain_ports = ports;
+        self
+    }
+
+    pub(crate) fn mesh_plain_ports(&self) -> &[u16] {
+        &self.mesh_plain_ports
     }
 
     /// Intercepts outbound TLS as `tls` says instead of passing it all through.
