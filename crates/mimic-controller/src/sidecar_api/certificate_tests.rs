@@ -54,8 +54,9 @@ fn authority(roots: &[&Pki], read: u64) -> Arc<Authority> {
     Arc::new(read.unwrap_or_else(|error| panic!("{error}")))
 }
 
-/// The gateways are in `shop` and `mimic-system`. The controller signs, and its list of pods is
-/// complete. `change` is what the test needs of another API.
+/// The gateways are in `shop`, `mimic-system` and `kube-system` (the last two are excluded by the
+/// webhook). The controller signs, and its list of pods is complete. `change` is what the test
+/// needs of another API.
 fn rig(change: impl FnOnce(&mut SidecarApi)) -> Rig {
     let (mut api, mut metrics, reviews) = api(Arc::default(), ReviewLimiter::default());
     let hub = Hub::new(MeshConfig::default(), MeshMetrics::default());
@@ -67,7 +68,10 @@ fn rig(change: impl FnOnce(&mut SidecarApi)) -> Rig {
         hub: hub.clone(),
         authority: slot.clone(),
         trust_domain: TrustDomain::new("mesh.example").unwrap(),
-        gateway_namespaces: ["shop", "mimic-system"].map(str::to_string).into(),
+        controller_namespace: "mimic-system".to_string(),
+        gateway_namespaces: ["shop", "mimic-system", "kube-system"]
+            .map(str::to_string)
+            .into(),
         metrics: CertificateMetrics::register(metrics.registry_mut()),
     });
     change(&mut api);
@@ -542,7 +546,11 @@ async fn mtl_57_a_gateway_pod_gets_the_name_of_its_deployment() {
         gateway("web", "web-mimic-7d9f", &|pod| pod.gateway = None)
     });
     // An invalid mark is no mark, and so is each mark in a namespace that the webhook excludes.
-    for (namespace, mark) in [("shop", "Not_A_Name"), ("mimic-system", "pay")] {
+    for (namespace, mark) in [
+        ("shop", "Not_A_Name"),
+        ("mimic-system", "pay"),
+        ("kube-system", "pay"),
+    ] {
         let marked = json!({"namespace": namespace, "name": "marked", "uid": "g",
             "labels": {"pod-template-hash": "7d9f", "mimic.platform.io/gateway": "web"},
             "annotations": {"mimic.platform.io/mesh-application": mark},
@@ -554,7 +562,6 @@ async fn mtl_57_a_gateway_pod_gets_the_name_of_its_deployment() {
     for (namespace, name, application) in [
         ("shop", "web", "web-mimic".to_string()),
         ("shop", "marked", "web-mimic".to_string()),
-        ("mimic-system", "marked", "web-mimic".to_string()),
         ("shop", "long", objects::name(&long)),
     ] {
         let want = format!("spiffe://mesh.example/ns/{namespace}/app/{application}");
@@ -563,6 +570,11 @@ async fn mtl_57_a_gateway_pod_gets_the_name_of_its_deployment() {
     for name in ["other", "api", "lost", "set", "hash", "plain"] {
         let token = token("shop", name, "g");
         assert_eq!(rig.refusal(&token).await, (403, None), "{name}");
+    }
+    // Excluded namespaces never get a gateway certificate even if listed in MIMIC_GATEWAY_NAMESPACES (#933).
+    for namespace in ["mimic-system", "kube-system"] {
+        let token = token(namespace, "marked", "g");
+        assert_eq!(rig.refusal(&token).await, (403, None), "{namespace}");
     }
     // `risk` is not in `MIMIC_GATEWAY_NAMESPACES`.
     let token = token("risk", "web", "g");

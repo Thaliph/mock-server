@@ -5,6 +5,16 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
+use crate::proxy::DETECT_LIMIT;
+use crate::proxy::tls::{Parsed, parse_client_hello};
+
+/// The ALPN protocol that identifies a mesh connection (spec §7.13 "The receiver").
+pub const MESH_ALPN: &str = "mimic-mesh/1";
+
+/// How long `permissive` holds server-first app bytes after the accept, waiting for the client's
+/// first bytes (spec §7.13 "The receiver").
+pub const PERMISSIVE_HOLD: Duration = Duration::from_millis(100);
+
 /// The mode of the mesh connections (spec §7.13 "Modes").
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TlsMode {
@@ -24,6 +34,82 @@ impl FromStr for TlsMode {
             "permissive" => Ok(TlsMode::Permissive),
             "strict" => Ok(TlsMode::Strict),
             _ => Err("expected off, permissive or strict"),
+        }
+    }
+}
+
+/// The decision of the receiver from the bytes read so far and the time since the accept (spec
+/// §7.13 "The receiver", MTL-15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiverDecision {
+    /// Keep reading client bytes (and wait for app bytes if connected).
+    Wait,
+    /// Hold server-first app bytes for this remaining duration while still reading client bytes.
+    HoldApp(Duration),
+    /// Flush waiting app bytes as plain and keep watching client bytes for a late mesh ClientHello.
+    SendAppPlain,
+    /// Definite mesh ClientHello before app bytes left: perform the TLS 1.3 mTLS handshake.
+    MeshTls,
+    /// Definite plain connection (non-mesh TLS, HTTP, other bytes, or incomplete prefix at limit).
+    Plain,
+    /// Strict mode on a port not in `plain_ports` saw plain traffic: reset without connecting.
+    RefusePlain,
+    /// Mesh ClientHello arrived after app bytes already left as plain: reset (`reason="late"`).
+    ResetLate,
+}
+
+/// Decides what the receiver does with an inbound connection (MTL-15, MTL-21).
+///
+/// Pure function: no I/O, no wall clock, bounded by [`DETECT_LIMIT`].
+pub fn receiver_decision(
+    mode: TlsMode,
+    port: u16,
+    plain_ports: &[u16],
+    client_bytes: &[u8],
+    elapsed: Duration,
+    app_bytes_waiting: bool,
+    app_bytes_sent: bool,
+) -> ReceiverDecision {
+    let strict = mode == TlsMode::Strict && !plain_ports.contains(&port);
+    match parse_client_hello(client_bytes) {
+        Parsed::Hello(hello) if hello.alpn.iter().any(|p| p == MESH_ALPN) => {
+            if app_bytes_sent {
+                ReceiverDecision::ResetLate
+            } else {
+                ReceiverDecision::MeshTls
+            }
+        }
+        Parsed::Hello(_) | Parsed::NotTls => {
+            if strict {
+                ReceiverDecision::RefusePlain
+            } else {
+                ReceiverDecision::Plain
+            }
+        }
+        Parsed::NeedMore if client_bytes.len() >= DETECT_LIMIT => {
+            if strict {
+                ReceiverDecision::RefusePlain
+            } else {
+                ReceiverDecision::Plain
+            }
+        }
+        Parsed::NeedMore => {
+            if strict {
+                ReceiverDecision::Wait
+            } else if mode == TlsMode::Off {
+                if app_bytes_waiting && !app_bytes_sent {
+                    ReceiverDecision::SendAppPlain
+                } else {
+                    ReceiverDecision::Wait
+                }
+            } else if app_bytes_waiting && !app_bytes_sent {
+                match PERMISSIVE_HOLD.checked_sub(elapsed) {
+                    Some(rem) if !rem.is_zero() => ReceiverDecision::HoldApp(rem),
+                    _ => ReceiverDecision::SendAppPlain,
+                }
+            } else {
+                ReceiverDecision::Wait
+            }
         }
     }
 }

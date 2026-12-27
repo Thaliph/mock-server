@@ -108,6 +108,11 @@ impl CertificateState {
         self.0.ready.load(Ordering::Acquire)
     }
 
+    #[doc(hidden)]
+    pub fn install_for_test(&self, credentials: Credentials) {
+        self.install(credentials);
+    }
+
     fn count(&self, result: &'static str) {
         self.0.requests.get_or_create(&ResultLabel { result }).inc();
     }

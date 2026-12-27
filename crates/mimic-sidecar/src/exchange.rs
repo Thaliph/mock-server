@@ -43,6 +43,10 @@ pub struct Ctx {
     pub dst: SocketAddr,
     /// The exchanges are decrypted by interception (spec §5).
     pub tls: bool,
+    /// The exchanges are decrypted by mesh mTLS (spec §7.13).
+    pub mesh_tls: bool,
+    /// Application identity of the mesh peer (`<namespace>/<application>`), when `mesh_tls`.
+    pub peer: Option<String>,
     /// The normalised SNI of the connection, when there is one.
     pub sni: Option<String>,
     pub proxy: ProxyMetrics,
@@ -770,6 +774,8 @@ impl Tracker {
             grpc_status: self.grpc_status,
             upgrade: false,
             tls: self.ctx.tls,
+            mesh_tls: self.ctx.mesh_tls,
+            peer: self.ctx.peer.clone(),
             sni: (self.ctx.direction == Direction::Gateway)
                 .then(|| self.ctx.sni.clone())
                 .flatten(),
@@ -922,6 +928,8 @@ pub(crate) fn rejected(ctx: &Ctx) {
         grpc_status: None,
         upgrade: false,
         tls: ctx.tls,
+        mesh_tls: ctx.mesh_tls,
+        peer: ctx.peer.clone(),
         sni: (ctx.direction == Direction::Gateway)
             .then(|| ctx.sni.clone())
             .flatten(),
@@ -987,6 +995,8 @@ pub(crate) fn refused_status(ctx: &Ctx, request: Option<&RequestHead>, status: u
         grpc_status: None,
         upgrade: false,
         tls: ctx.tls,
+        mesh_tls: ctx.mesh_tls,
+        peer: ctx.peer.clone(),
         sni: (ctx.direction == Direction::Gateway)
             .then(|| ctx.sni.clone())
             .flatten(),
@@ -1063,6 +1073,8 @@ pub(crate) fn admission_refused(
         grpc_status: None,
         upgrade: false,
         tls: ctx.tls,
+        mesh_tls: ctx.mesh_tls,
+        peer: ctx.peer.clone(),
         sni: (ctx.direction == Direction::Gateway)
             .then(|| ctx.sni.clone())
             .flatten(),
@@ -1427,6 +1439,8 @@ impl Http1Tracker {
             grpc_status: None,
             upgrade: open.tunnel,
             tls: self.ctx.tls,
+            mesh_tls: self.ctx.mesh_tls,
+            peer: self.ctx.peer.clone(),
             sni: None,
             outcome,
             duration: timed.then(|| open.started.elapsed()),

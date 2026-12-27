@@ -1493,7 +1493,7 @@ spec:
       expression: >-
         variables.label.hasValue()
         ? variables.label.value() == variables.claimed
-        : variables.owners.exists(o, o.kind == 'StatefulSet'
+        : size(variables.owners) == 1 && variables.owners.exists(o, o.kind == 'StatefulSet'
         ? o.name == variables.claimed
         : o.kind == 'ReplicaSet' && size(variables.hashes) > 0 && variables.claimed + '-' + variables.hashes[0] == o.name)
   validations:

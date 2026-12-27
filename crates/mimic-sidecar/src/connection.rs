@@ -29,7 +29,7 @@ use crate::refuse;
 use crate::tls::intercept::{AcceptError, ConnectError, Origin, Plan, is_tls_error};
 use crate::transport::Stream;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(300);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const KEEPALIVE_PROBES: u32 = 4;
@@ -99,6 +99,195 @@ pub(crate) async fn handle(
     let mut abort = pin!(shared.aborted());
     let mut client = client;
     let stall = shared.detect_stall();
+    // Inbound mesh recognition and mTLS handshake (spec §7.13 "The receiver", MTL steps 7-9).
+    if direction == Direction::Inbound
+        && let Some(cert_state) = shared.mesh_certificate()
+    {
+        match mesh::receiver::accept(
+            client,
+            dst,
+            shared.mesh_tls(),
+            cert_state,
+            started,
+            stall,
+            abort.as_mut(),
+        )
+        .await
+        {
+            mesh::receiver::Inbound::Mesh {
+                client,
+                peer,
+                upstream,
+                app_bytes,
+            } => {
+                handle_mesh_inbound(
+                    &shared, client, peer, upstream, app_bytes, dst, started, stall, abort,
+                )
+                .await;
+                return;
+            }
+            mesh::receiver::Inbound::PlainBanner {
+                client: plain_client,
+                upstream,
+                client_bytes,
+            } => {
+                shared.metrics().count(direction, Outcome::Ok);
+                for socket in [&plain_client, &upstream] {
+                    if let Err(e) = shared.prepare_socket(socket) {
+                        tracing::debug!(direction = direction.as_str(), %dst, error = %e, "cannot configure socket");
+                    }
+                }
+                let conn = Conn {
+                    shared: &shared,
+                    direction,
+                    dst,
+                    started,
+                    tls: false,
+                    mesh_tls: false,
+                    peer: None,
+                    sni: None,
+                    interception: None,
+                    mock: None,
+                    balanced: None,
+                    counted: false,
+                    traffic: "silent",
+                    relayed: None,
+                };
+                conn.serve(
+                    Served::Tunnel("tcp", client_bytes, Vec::new(), None),
+                    Stream::plain(plain_client),
+                    Stream::plain(upstream),
+                    abort,
+                )
+                .await;
+                return;
+            }
+            mesh::receiver::Inbound::Plain {
+                client: plain_client,
+                client_bytes,
+                upstream,
+                app_bytes,
+            } => {
+                client = plain_client;
+                let upstream = match upstream {
+                    Ok(upstream) => upstream,
+                    Err(e) => {
+                        shared.metrics().count(direction, Outcome::ConnectError);
+                        tracing::debug!(direction = direction.as_str(), %dst, error = %e, "connect failed");
+                        if let Some(mesh) = shared.mesh().filter(|mesh| mesh.strips()) {
+                            refuse::answer(
+                                Stream::plain_with_prefix(client, client_bytes),
+                                dst,
+                                &e,
+                                mesh,
+                                stall.saturating_sub(started.elapsed()),
+                                abort.as_mut(),
+                            )
+                            .await;
+                        }
+                        return;
+                    }
+                };
+                shared.metrics().count(direction, Outcome::Ok);
+                for socket in [&client, &upstream] {
+                    if let Err(e) = shared.prepare_socket(socket) {
+                        tracing::debug!(direction = direction.as_str(), %dst, error = %e, "cannot configure socket");
+                    }
+                }
+                let mut conn = Conn {
+                    shared: &shared,
+                    direction,
+                    dst,
+                    started,
+                    tls: false,
+                    mesh_tls: false,
+                    peer: None,
+                    sni: None,
+                    interception: None,
+                    mock: None,
+                    balanced: None,
+                    counted: false,
+                    traffic: "tcp",
+                    relayed: None,
+                };
+                let mut upstream = upstream;
+                let served = if !app_bytes.is_empty() && !could_be_h2_settings(&app_bytes) {
+                    conn.traffic = "silent";
+                    Served::Tunnel("tcp", client_bytes, app_bytes, None)
+                } else if !app_bytes.is_empty() {
+                    let mut cl_stream = Stream::plain_with_prefix(client, client_bytes);
+                    let found =
+                        decrypted_first_bytes(&mut cl_stream, None, true, stall, abort.as_mut())
+                            .await;
+                    let (served, up_stream) = match found {
+                        Decrypted::Found(Detection::Http1, buf) => (
+                            Served::Http1(buf),
+                            Stream::plain_with_prefix(upstream, app_bytes),
+                        ),
+                        Decrypted::Found(Detection::H2, buf) => (
+                            Served::H2(buf),
+                            Stream::plain_with_prefix(upstream, app_bytes),
+                        ),
+                        Decrypted::Found(Detection::Tls { sni }, buf) => {
+                            conn.sni = sni.map(|name| normalise_authority(&name, TLS_PORT));
+                            (
+                                Served::Tunnel("tls", buf, Vec::new(), None),
+                                Stream::plain_with_prefix(upstream, app_bytes),
+                            )
+                        }
+                        Decrypted::Closed(buf, Some(Early::Shutdown)) => (
+                            Served::Tunnel("tcp", buf, Vec::new(), Some(Early::Shutdown)),
+                            Stream::plain(upstream),
+                        ),
+                        Decrypted::Closed(buf, _) => (
+                            Served::Tunnel("tcp", buf, app_bytes, None),
+                            Stream::plain(upstream),
+                        ),
+                        other => (
+                            served_decrypted(other),
+                            Stream::plain_with_prefix(upstream, app_bytes),
+                        ),
+                    };
+                    conn.serve(served, cl_stream, up_stream, abort).await;
+                    return;
+                } else {
+                    let first = first_bytes(
+                        &mut client,
+                        &mut upstream,
+                        client_bytes,
+                        stall,
+                        abort.as_mut(),
+                    )
+                    .await;
+                    match first {
+                        First::Client(detection, buf) => match detection {
+                            Detection::Http1 => Served::Http1(buf),
+                            Detection::H2 => Served::H2(buf),
+                            Detection::Tls { sni } => {
+                                conn.sni = sni.map(|name| normalise_authority(&name, TLS_PORT));
+                                Served::Tunnel("tls", buf, Vec::new(), None)
+                            }
+                            _ => Served::Tunnel("tcp", buf, Vec::new(), None),
+                        },
+                        First::Opaque {
+                            to_upstream,
+                            to_client,
+                            early,
+                        } => Served::Tunnel("tcp", to_upstream, to_client, early),
+                    }
+                };
+                conn.serve(
+                    served,
+                    Stream::plain(client),
+                    Stream::plain(upstream),
+                    abort,
+                )
+                .await;
+                return;
+            }
+            mesh::receiver::Inbound::Closed => return,
+        }
+    }
     // In mock mode the sidecar connects only once it knows this is not a mocked connection
     // (spec §8): what it read meanwhile is replayed to the detection below.
     let mut read = Vec::new();
@@ -284,7 +473,15 @@ pub(crate) async fn handle(
             if direction == Direction::Inbound
                 && let Some(mesh) = shared.mesh().filter(|mesh| mesh.strips())
             {
-                refuse::answer(client, dst, &error, mesh, stall, abort.as_mut()).await;
+                refuse::answer(
+                    Stream::plain(client),
+                    dst,
+                    &error,
+                    mesh,
+                    stall,
+                    abort.as_mut(),
+                )
+                .await;
             }
             return;
         }
@@ -306,6 +503,8 @@ pub(crate) async fn handle(
         dst,
         started,
         tls: false,
+        mesh_tls: false,
+        peer: None,
         sni: None,
         interception: None,
         mock: None,
@@ -427,6 +626,8 @@ fn refuse_opaque(
         dst,
         started,
         tls: false,
+        mesh_tls: false,
+        peer: None,
         sni: None,
         interception: None,
         mock: None,
@@ -511,6 +712,8 @@ async fn serve_mesh(
         dst,
         started,
         tls: tls.is_some(),
+        mesh_tls: false,
+        peer: None,
         sni: tls.as_ref().and_then(|t| t.sni.clone()),
         interception: None,
         mock: None,
@@ -623,6 +826,8 @@ async fn serve_mesh_tls(
         dst,
         started: routed.started,
         tls: true,
+        mesh_tls: false,
+        peer: None,
         sni: sni.clone(),
         interception: None,
         mock: None,
@@ -846,6 +1051,8 @@ async fn serve_mock(
         dst,
         started,
         tls: false,
+        mesh_tls: false,
+        peer: None,
         sni: None,
         interception: None,
         mock: None,
@@ -1069,6 +1276,10 @@ struct Conn<'a> {
     started: Instant,
     /// The streams are the decrypted ones of an interception (spec §5).
     tls: bool,
+    /// The inbound stream is decrypted by mesh mTLS (spec §7.13).
+    mesh_tls: bool,
+    /// Application identity of the mesh peer (`<namespace>/<application>`), when `mesh_tls`.
+    peer: Option<String>,
     /// The normalised SNI of a TLS connection, when there is one.
     sni: Option<String>,
     /// Why an outbound TLS connection is not intercepted.
@@ -1110,6 +1321,8 @@ impl Conn<'_> {
             direction: self.direction,
             dst: self.dst,
             tls: self.tls,
+            mesh_tls: self.mesh_tls,
+            peer: self.peer.clone(),
             sni: self.sni.clone(),
             proxy: self.shared.proxy().clone(),
             aborted: self.shared.abort_flag(),
@@ -1278,6 +1491,8 @@ impl Conn<'_> {
             protocol,
             dst,
             sni: self.sni.clone(),
+            mesh_tls: self.mesh_tls,
+            peer: self.peer.clone(),
             interception: self.interception,
             outcome: tunnelled.outcome,
             duration: self.started.elapsed(),
@@ -1379,6 +1594,111 @@ fn served_decrypted(found: Decrypted) -> Served {
     }
 }
 
+/// Serves an authenticated inbound mesh TLS 1.3 connection (§7.13 "After the handshake", MTL-16).
+#[allow(clippy::too_many_arguments)]
+async fn handle_mesh_inbound(
+    shared: &Arc<Shared>,
+    client: Stream,
+    peer: String,
+    upstream: Result<TcpStream, String>,
+    app_bytes: Vec<u8>,
+    dst: SocketAddr,
+    started: Instant,
+    stall: Duration,
+    mut abort: Pin<&mut (impl Future<Output = ()> + Send)>,
+) {
+    let direction = Direction::Inbound;
+    let upstream = match upstream {
+        Ok(upstream) => upstream,
+        Err(error) => {
+            shared.metrics().count(direction, Outcome::ConnectError);
+            tracing::debug!(direction = direction.as_str(), %dst, %peer, %error, "mesh inbound connect failed");
+            if let Some(mesh) = shared.mesh().filter(|mesh| mesh.strips()) {
+                refuse::answer(client, dst, &error, mesh, stall, abort.as_mut()).await;
+            }
+            return;
+        }
+    };
+    shared.metrics().count(direction, Outcome::Ok);
+    if let Err(e) = shared.prepare_socket(client.socket().tcp()) {
+        tracing::debug!(direction = direction.as_str(), %dst, error = %e, "cannot configure mesh client socket");
+    }
+    if let Err(e) = shared.prepare_socket(&upstream) {
+        tracing::debug!(direction = direction.as_str(), %dst, error = %e, "cannot configure app socket");
+    }
+    let mut client = client;
+    let mut conn = Conn {
+        shared,
+        direction,
+        dst,
+        started,
+        tls: false,
+        mesh_tls: true,
+        peer: Some(peer),
+        sni: None,
+        interception: None,
+        mock: None,
+        balanced: None,
+        counted: false,
+        traffic: "tcp",
+        relayed: None,
+    };
+    if !app_bytes.is_empty() && !could_be_h2_settings(&app_bytes) {
+        conn.traffic = "silent";
+        conn.serve(
+            Served::Tunnel("tcp", Vec::new(), app_bytes, None),
+            client,
+            Stream::plain(upstream),
+            abort,
+        )
+        .await;
+        return;
+    }
+    let (served, upstream) = if app_bytes.is_empty() {
+        let mut upstream = Stream::plain(upstream);
+        let found = decrypted_first_bytes(
+            &mut client,
+            Some(&mut upstream),
+            false,
+            stall,
+            abort.as_mut(),
+        )
+        .await;
+        let served = match found {
+            Decrypted::Found(Detection::Tls { sni }, buf) => {
+                conn.sni = sni.map(|name| normalise_authority(&name, TLS_PORT));
+                Served::Tunnel("tls", buf, Vec::new(), None)
+            }
+            other => served_decrypted(other),
+        };
+        (served, upstream)
+    } else {
+        let found = decrypted_first_bytes(&mut client, None, true, stall, abort.as_mut()).await;
+        match found {
+            Decrypted::Found(Detection::Tls { sni }, buf) => {
+                conn.sni = sni.map(|name| normalise_authority(&name, TLS_PORT));
+                (
+                    Served::Tunnel("tls", buf, Vec::new(), None),
+                    Stream::plain_with_prefix(upstream, app_bytes),
+                )
+            }
+            Decrypted::Closed(buf, Some(Early::Shutdown)) => (
+                Served::Tunnel("tcp", buf, Vec::new(), Some(Early::Shutdown)),
+                Stream::plain(upstream),
+            ),
+            Decrypted::Closed(buf, _) => (
+                Served::Tunnel("tcp", buf, app_bytes, None),
+                Stream::plain(upstream),
+            ),
+            other => (
+                served_decrypted(other),
+                Stream::plain_with_prefix(upstream, app_bytes),
+            ),
+        }
+    };
+    conn.serve(served, client, upstream, abort).await;
+}
+
 /// An outbound TLS connection in mock mode (spec §5 "Mock mode"): the leaf for the SNI is
 /// issued without any handshake with the destination, and a decrypted HTTP stream is a mocked
 /// connection. Whatever the mock cannot answer is closed, with no byte to the destination.
@@ -1478,6 +1798,8 @@ impl Conn<'_> {
             protocol,
             dst: self.dst,
             sni: self.sni.clone(),
+            mesh_tls: self.mesh_tls,
+            peer: self.peer.clone(),
             interception: self.interception,
             outcome: access::Outcome::MockClosed,
             duration: self.started.elapsed(),
@@ -1568,7 +1890,7 @@ async fn read_watch(upstream: Option<&mut Stream>, into: &mut [u8]) -> io::Resul
 /// Whether `bytes`, the start of what a destination wrote first, can be the header of the
 /// initial SETTINGS frame of an HTTP/2 server: a length that is a multiple of 6 up to 16384,
 /// type 4, no flag, stream 0.
-fn could_be_h2_settings(bytes: &[u8]) -> bool {
+pub(crate) fn could_be_h2_settings(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return false;
     }

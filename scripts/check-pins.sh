@@ -50,6 +50,13 @@ if ! grep -qF "node_image: $kind_pin" .github/workflows/ci.yml; then
   echo "ci.yml does not use the kind node image of images/Dockerfile: $kind_pin" >&2
   exit 1
 fi
+ci_e2e_matrix=$(yq -o=json '.jobs.e2e.strategy.matrix' .github/workflows/ci.yml | jq -S .)
+release_e2e_matrix=$(yq -o=json '.jobs.e2e.strategy.matrix' .github/workflows/release.yml | jq -S .)
+if [ "$ci_e2e_matrix" != "$release_e2e_matrix" ]; then
+  echo "release.yml e2e matrix differs from ci.yml (REL-06):" >&2
+  diff -u <(printf '%s\n' "$ci_e2e_matrix") <(printf '%s\n' "$release_e2e_matrix") >&2 || true
+  exit 1
+fi
 
 # GRP-28: the Python packages of the e2e gRPC image are pinned by version and sha256 (pip --require-hashes).
 # TRC-06: the same for the OpenTelemetry image.

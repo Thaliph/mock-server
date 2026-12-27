@@ -9,6 +9,11 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **Receiver of the mesh (step 7).** The inbound side of the sidecar now recognises mesh TLS 1.3 connections with ALPN
+  `mimic-mesh/1`, checks the caller certificate and negotiated ALPN, logs `mesh_tls: true` and `peer` on access lines,
+  treats a missing `close_notify` as a reset, and serves `503` `connect-failed` inside the encrypted stream when the
+  app refuses the connection. **The traffic between pods stays plain:** no pod carries the receiver mark yet, and callers
+  do not open mesh connections yet.
 - **Gateway.** An `HTTPRoute` rule can have the filter `RequestRedirect`, for example to send HTTP to HTTPS. The gateway
   answers the client itself. The sidecars still refuse a route with this filter.
 - **Gateway (#816).** The `HTTPS` listeners serve HTTP/2, so browsers and gRPC clients can use them. A backend that knows
