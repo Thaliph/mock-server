@@ -897,8 +897,10 @@ Everything below except the capture tap, content decoding and the recorder threa
   raw bytes (no percent-decoding, case kept; an empty last segment, i.e. a trailing slash, is
   a segment). Per position, a segment is a **parameter** when its value is id-like: digits only;
   a UUID (8-4-4-4-12 hex, any case); a ULID (26 Crockford base32); hex of at least 8 characters
-  with a digit; an RFC 3339 date or date-time; at least 16 characters with a letter and a
-  digit; a value caught by a redaction detector (below); or anything containing `@`. Other
+  with a digit; an RFC 3339 date or date-time; at least 8 ASCII uppercase letters and digits with
+  a letter and a digit; at least 8 ASCII letters and digits with an uppercase letter, a lowercase
+  letter and at least two digits; at least 16 characters with a letter and a digit; a value caught
+  by a redaction detector (below); or anything containing `@`. Other
   segments are literals. Templates form a tree: below one node, at most
   `MIMIC_DISCOVERY_MAX_LITERALS` distinct literal children are kept; when one more appears the
   node becomes **absorbing**: its literals and its parameter child merge into one parameter, and
@@ -6337,9 +6339,14 @@ are delivered:
 - Step 7: the receiver recognition, the pure decision function, the TLS 1.3 mTLS handshake, the ALPN check after the
   handshake, the `close_notify` reset rule, and the decrypted stream for `off` and `permissive` (with `mesh_tls` and `peer`
   on access lines, and `503` `connect-failed` inside the mesh connection). The criteria are MTL-15, MTL-16 (`off` and
-  `permissive`), MTL-17, and the first-bytes target of MTL-21 (`mesh_receiver`). The 100 ms timing checks, the late
-  ClientHello reset, and the handshake slot limits come with step 8. `strict` and `plainPorts` come with step 9. No pod
-  carries the receiver mark yet, so callers still send plain traffic until step 10 and step 13.
+  `permissive`), MTL-17, and the first-bytes target of MTL-21 (`mesh_receiver`).
+- Step 8: the 100 ms hold in `permissive`, the reset for a late ClientHello, the handshake slot limits (256 in total and 16
+  for each source address), the `mimic_mesh_tls_*` metrics, and the rate-limited `WARN mesh handshake failed` line. The
+  criteria are MTL-18 and MTL-22 for `off` and `permissive`.
+- Step 9: the `strict` order (connect to the app only after the handshake and the identity check), `plainPorts`, the 5 s reset
+  for a silent connection or a ClientHello that is not whole, and the rate-limited `WARN mesh plain connection refused` line.
+  The criteria are MTL-16 (`strict`), MTL-19, and MTL-22 for `strict`. No pod carries the receiver mark yet, so callers still
+  send plain traffic until step 10 and step 13.
 - Step 11: the pod join and view format 2 in the controller (`GET /v1/workloads/<deployment>/mesh` and
   `GET /v1/gateways/<gateway>/view`). Both routes accept `format=1` and `format=2`, wait for the pod watch to complete,
   and share the single pod watch with the certificate route. Format 1 bytes do not change. Format 2 adds `identities`,
