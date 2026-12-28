@@ -2089,6 +2089,7 @@ impl Store {
     /// Notes that `pod` pulled the egress set and was answered `mode` (spec §7.3 `:pulls`), the
     /// checked `Mimic-Relayed` it sent (`:relayed`, removed when `None`, #608), and its normalised
     /// unquoted `ETag` (`:sets`, #610), in a task of its own: the answer never waits for Valkey.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_pull(
         self: &Arc<Self>,
         namespace: &str,
@@ -2097,6 +2098,7 @@ impl Store {
         mode: &'static str,
         relayed: Option<String>,
         etag: Option<String>,
+        pod_uid: Option<String>,
     ) {
         let Ok(k) = keys(namespace, deployment) else {
             return;
@@ -2109,12 +2111,20 @@ impl Store {
         let pod = pod.to_string();
         tokio::spawn(async move {
             store
-                .write_pull(&k, &pod, mode, relayed.as_deref(), etag.as_deref())
+                .write_pull(
+                    &k,
+                    &pod,
+                    mode,
+                    relayed.as_deref(),
+                    etag.as_deref(),
+                    pod_uid.as_deref(),
+                )
                 .await;
             drop(permit);
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn write_pull(
         &self,
         k: &Keys,
@@ -2122,6 +2132,7 @@ impl Store {
         mode: &str,
         relayed: Option<&str>,
         etag: Option<&str>,
+        pod_uid: Option<&str>,
     ) {
         #[cfg(test)]
         while self.stall_pulls.load(Ordering::SeqCst) {
@@ -2135,9 +2146,19 @@ impl Store {
             self.metrics.write("error");
             return;
         };
+        let pull_value = match pod_uid {
+            Some(uid)
+                if !uid.is_empty()
+                    && uid.len() <= mimic_core::mock::MAX_PULL_UID_BYTES
+                    && uid.bytes().all(|b| b.is_ascii_graphic()) =>
+            {
+                format!("{mode} {now} {uid}")
+            }
+            _ => format!("{mode} {now}"),
+        };
         let mut pipe = redis::pipe();
         for (key, value) in [
-            (&k.pulls, Some(format!("{mode} {now}"))),
+            (&k.pulls, Some(pull_value)),
             (&k.relayed, relayed.map(str::to_string)),
             (&k.sets, etag.map(str::to_string)),
         ] {

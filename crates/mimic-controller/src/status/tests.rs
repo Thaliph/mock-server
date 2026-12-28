@@ -221,6 +221,7 @@ fn setup(url: &str, workloads: &[(&str, &str, &str)]) -> Setup {
         unread: Default::default(),
         down: AtomicBool::new(false),
         mock_conflicts: Default::default(),
+        pods: None,
     };
     Setup {
         reconciler,
@@ -286,6 +287,7 @@ fn settled(cache: &WorkloadCache, ns: &str, name: &str) {
         vm: false,
         ready_replicas: 0,
         discovery_pods: 0,
+        coverage: None,
         generation: 0,
         cached: None,
         now_ms: 0,
@@ -1514,6 +1516,7 @@ fn mwc_04_the_status_apply_holds_the_counts_the_generation_and_the_condition() {
         vm: false,
         ready_replicas: 2,
         discovery_pods: 0,
+        coverage: None,
         generation: 4,
         cached: None,
         now_ms: 1_796_205_600_000,
@@ -2638,12 +2641,10 @@ async fn mwc_05_status_pass_writes_coverage_and_flags_fail_open_pod() {
         }
     }
 
-    let Some(url) = valkey_url() else {
-        return;
-    };
+    let url = valkey_url();
     let ns = unique("mwc05");
     let mut s = setup(&url, &[(&ns, "pay-w", "pay")]);
-    s.reconciler.cache.set_mode(&ns, "pay-w", Mode::Mock);
+    s.reconciler.cache.set_held(&ns, "pay-w", 1, None, None);
     s.reconciler.pods = Some(Arc::new(FakePods {
         synced: true,
         pods: vec![
@@ -2660,14 +2661,18 @@ async fn mwc_05_status_pass_writes_coverage_and_flags_fail_open_pod() {
         ],
     }));
     let now = now_ms();
-    let k_pay = keys(&ns, "pay").unwrap();
-    let mut conn = s.reconciler.store.connection().await.unwrap();
+    let k_pay = crate::store::keys(&ns, "pay").unwrap();
+    let mut conn = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
     let _: () = redis::cmd("HSET")
         .arg(&k_pay.pulls)
         .arg("pay-0")
-        .arg(format!("mock {now} uid-0"))
+        .arg(format!("none {now} uid-0"))
         .arg("pay-1")
-        .arg(format!("mock {now} uid-1-old"))
+        .arg(format!("none {now} uid-1-old"))
         .query_async(&mut conn)
         .await
         .unwrap();
@@ -2688,8 +2693,14 @@ async fn mwc_05_status_pass_writes_coverage_and_flags_fail_open_pod() {
     assert_eq!(pay_mode["coverage"]["expected"], 2, "expected should be 2");
     assert_eq!(pay_mode["coverage"]["injected"], 1, "injected should be 1");
     assert_eq!(pay_mode["coverage"]["active"], 1, "active should be 1");
-    assert_eq!(pay_mode["coverage"]["uninjected"], 1, "uninjected should be 1");
-    assert_eq!(pay_mode["coverage"]["otherMode"], 0, "otherMode should be 0");
+    assert_eq!(
+        pay_mode["coverage"]["uninjected"], 1,
+        "uninjected should be 1"
+    );
+    assert_eq!(
+        pay_mode["coverage"]["otherMode"], 0,
+        "otherMode should be 0"
+    );
     assert_eq!(pay_mode["coverage"]["stale"], 1, "stale should be 1");
 
     let pay_cond = s
@@ -2715,4 +2726,3 @@ async fn mwc_05_status_pass_writes_coverage_and_flags_fail_open_pod() {
         "without_sidecar gauge must reflect uninjected pod count"
     );
 }
-

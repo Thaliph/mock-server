@@ -74,6 +74,8 @@ fn mtl_58_the_cache_holds_only_the_fields_of_the_spec() {
         template_hash: Some("7d9f".into()),
         rollout_hash: Some("5c4b".into()),
         gateway: Some("web".into()),
+        injected: false,
+        deployment: Some("cart".into()),
     };
     assert_eq!(pod, want);
     assert!(!format!("{pod:?}").contains(CANARY));
@@ -90,6 +92,8 @@ fn mtl_58_the_cache_holds_only_the_fields_of_the_spec() {
         template_hash: None,
         rollout_hash: None,
         gateway: None,
+        injected: false,
+        deployment: None,
     };
     assert_eq!(bare, nothing);
     for absent in ["namespace", "name", "uid"] {
@@ -468,7 +472,10 @@ fn mwc_05_pod_cache_tracks_injected_and_deployment_for_expected_pods() {
     let mut injected_meta = metadata("cart-7d9f-a", "u-inj");
     injected_meta["annotations"]["mimic.platform.io/injected"] = json!("1.0.0");
     let injected_pod = converted(injected_meta);
-    assert!(injected_pod.injected, "non-empty injected annotation marks pod injected");
+    assert!(
+        injected_pod.injected,
+        "non-empty injected annotation marks pod injected"
+    );
     assert_eq!(
         injected_pod.deployment.as_deref(),
         Some("cart"),
@@ -478,7 +485,10 @@ fn mwc_05_pod_cache_tracks_injected_and_deployment_for_expected_pods() {
     let mut fail_open_meta = metadata("cart-7d9f-b", "u-open");
     fail_open_meta["annotations"]["mimic.platform.io/injected"] = json!("");
     let fail_open_pod = converted(fail_open_meta);
-    assert!(!fail_open_pod.injected, "empty injected annotation must count as uninjected");
+    assert!(
+        !fail_open_pod.injected,
+        "empty injected annotation must count as uninjected"
+    );
     assert_eq!(
         fail_open_pod.deployment.as_deref(),
         Some("cart"),
@@ -487,12 +497,18 @@ fn mwc_05_pod_cache_tracks_injected_and_deployment_for_expected_pods() {
 
     let bare_pod = converted(json!({"namespace": "shop", "name": "bare", "uid": "u-bare"}));
     assert!(!bare_pod.injected, "pod without annotation is not injected");
-    assert_eq!(bare_pod.deployment, None, "pod without ReplicaSet owner has no deployment");
+    assert_eq!(
+        bare_pod.deployment, None,
+        "pod without ReplicaSet owner has no deployment"
+    );
 
     let hub = hub(MeshConfig::default());
     let (unsynced, list) = hub.expected_pods("shop", "cart");
     assert!(!unsynced, "pod cache must report unsynced before InitDone");
-    assert!(list.is_empty(), "unsynced cache must return empty expected list");
+    assert!(
+        list.is_empty(),
+        "unsynced cache must return empty expected list"
+    );
 
     hub.feed_pods(Event::Init);
     hub.feed_pods(Event::InitApply(key("shop", "cart-7d9f-a"), injected_pod));
@@ -502,10 +518,19 @@ fn mwc_05_pod_cache_tracks_injected_and_deployment_for_expected_pods() {
 
     let (synced_ok, list) = hub.expected_pods("shop", "cart");
     assert!(synced_ok, "pod cache must report synced after InitDone");
-    assert_eq!(list.len(), 2, "only the two cart Deployment pods should be returned");
-    assert_eq!(list[0].name, "cart-7d9f-a", "expected pods should be ordered deterministically");
+    assert_eq!(
+        list.len(),
+        2,
+        "only the two cart Deployment pods should be returned"
+    );
+    assert_eq!(
+        list[0].name, "cart-7d9f-a",
+        "expected pods should be ordered deterministically"
+    );
     assert!(list[0].injected, "cart-7d9f-a should be marked injected");
-    assert_eq!(list[1].name, "cart-7d9f-b", "second pod should be cart-7d9f-b");
+    assert_eq!(
+        list[1].name, "cart-7d9f-b",
+        "second pod should be cart-7d9f-b"
+    );
     assert!(!list[1].injected, "cart-7d9f-b should be marked uninjected");
 }
-
