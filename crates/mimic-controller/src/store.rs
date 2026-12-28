@@ -171,7 +171,7 @@ for i = 1, #entries, 2 do
       local pod = string.sub(field, 1, slash - 1)
       local pull = redis.call('HGET', KEYS[2], pod) or redis.call('HGET', KEYS[2], 'vm:' .. pod)
       if pull then
-        local pull_ms = tonumber(string.match(pull, ' (%d+)$'))
+        local pull_ms = tonumber(string.match(pull, '^%S+ (%d+)$') or string.match(pull, '^%S+ (%d+) %S+$'))
         if pull_ms and pull_ms >= cutoff then
           alive = true
         end
