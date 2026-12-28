@@ -2087,7 +2087,7 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   | `mimic:v1:{<ns>/<dep>}:pods` | hash | field `<pod>` → ms of its last push (applied or not) | each field min(24 h, `MIMIC_STORE_TTL`) after its last write |
   | `mimic:v1:{<ns>/<dep>}:seq` | hash | field `<pod>/<session>` → last applied sequence | same as `:pods` fields |
   | `mimic:v1:{<ns>/<dep>}:sessions` | hash | field `<pod>/<session>` → ms of its last non-final push | removed on `final: true` or expiry sweep; field TTL cap min(24 h, `MIMIC_STORE_TTL`) |
-  | `mimic:v1:{<ns>/<dep>}:pulls` | hash | (F10) field `<pod>` → `<mode> <ms>`: the mode the last `200` or `304` egress answer to that pod carried and when (§7.7) | same as `:pods` fields; the key itself `MIMIC_STORE_TTL` after its last write |
+  | `mimic:v1:{<ns>/<dep>}:pulls` | hash | (F10) field `<pod>` → `<mode> <ms>` or `<mode> <ms> <uid>` (#966): the mode the last `200` or `304` egress answer to that pod carried, when (§7.7), and optionally the Kubernetes pod UID from the `TokenReview` | same as `:pods` fields; the key itself `MIMIC_STORE_TTL` after its last write |
   | `mimic:v1:{<ns>/<dep>}:relayed` | hash | (#608) field `<pod>` → the checked `Mimic-Relayed` value of the last egress pull of that pod (§7.7): at most 8 destinations `<ip>:<port>`, then `more` when the pod relayed more. The controller removes the field when a pull has no such header. It holds no byte of a stream | same as `:pulls` |
   | `mimic:v1:{<ns>/<dep>}:sets` | hash | (#610) field `<pod>` → the normalised unquoted `ETag` (`1..=128` ASCII bytes `[A-Za-z0-9._:-]`) of the last `200` or `304` egress answer of that pod in `discovery` or `mock` (§7.7); cleared when the pod pulls in `none`. It holds no traffic content | same as `:pulls` |
   | `mimic:v1:{<ns>/<dep>}:asset:<sha256>` | string | (#611) canonical format-2 `EgressSet` JSON (§7.7) whose SHA-256 is `<sha256>`, pinned by `POST /v1/workloads/<ns>/<dep>/assets` or, from #709, imported by `PUT /v1/workloads/<ns>/<dep>/assets/<sha256>` (§7.5) | `MIMIC_STORE_TTL` on pin, and again on each status pass while `spec.mock.asset` equals `<sha256>`; `MIMIC_STORE_TTL` after the last pass that saw it pinned (unpinned, or the `MimicWorkload` gone) |
@@ -2561,6 +2561,37 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
     F10 above. A controller before #606 with the new CRD does not change the condition. After a
     change of the spec, `observedGeneration` then stays lower than `metadata.generation`.
   - The load test gate (§7.8) does not read the condition.
+- **Per-pod UID injection coverage (#966).** When the pod cache is enabled (mesh mode), the pass
+  also compares `:pulls` against the non-terminated pods of the Deployment in the pod cache and
+  writes `status.mode.coverage` in the same apply:
+
+  ```yaml
+  status:
+    mode:
+      coverage:
+        state: partial   # full | partial | none | unknown
+        expected: 2      # non-terminated pods of the Deployment in the pod cache
+        injected: 1      # expected pods carrying mimic.platform.io/injected
+        active: 1        # injected expected pods with a matching fresh pull for the effective mode
+        uninjected: 1    # expected pods without mimic.platform.io/injected
+        otherMode: 0     # injected expected pods with a fresh pull for another mode
+        stale: 1         # in-window pod :pulls entries that do not match any expected pod
+  ```
+
+  - A `:pulls` value is `<mode> <ms>` or `<mode> <ms> <uid>`. When `<uid>` is present, it must be
+    non-empty ASCII without whitespace and at most 128 bytes; any other value is unreadable.
+  - A 3-token pull matches an expected pod only when both the pod name and UID match and the pod
+    has `mimic.platform.io/injected`. A legacy 2-token pull matches an expected pod only when the
+    pod name matches and the pod has `mimic.platform.io/injected`. Any other in-window non-VM
+    pull counts in `stale`.
+  - `state` is `unknown` while the pod cache has not completed its first full list. Otherwise:
+    `none` when `expected` is 0 or when `active` is 0; `full` when `active` equals `expected`,
+    `uninjected` is 0, and `otherMode` is 0; otherwise `partial`.
+  - When `coverage` is known and `expected` is greater than 0, `mode_applied` uses it after row 2:
+    `otherMode` greater than 0 gives `False` `PodsNotFollowing`; `uninjected` greater than 0 or
+    `active` less than `expected` gives `False` `PodsWithoutSidecar`. When the pod cache is not
+    enabled, `status.mode.coverage` is omitted. When `coverage` is known,
+    `mimic_status_pods_without_sidecar` uses `max(uninjected, readyReplicas - active - otherMode)`.
 
 ### 7.5 Read API and UI (F5, F6)
 
@@ -12312,6 +12343,7 @@ printer column.
 | MWC-02 | **U** (`mimic_core::mock::mode_applied`, time passed in). The output follows the table of §7.4 "Mode applied": <ul><li>`otherPods` 1, `pods` 2, `readyReplicas` 2 give `False` `PodsNotFollowing`. `otherPods` 1, `pods` 0, `status.discovery.pods` 1 also give `PodsNotFollowing`.</li><li>`pods` 0, `readyReplicas` 2, `status.discovery.pods` 1 give `False` `NoPulls`.</li><li>`pods` 1, `readyReplicas` 2 give `False` `PodsWithoutSidecar`. `pods` 0, `readyReplicas` 2, `status.discovery.pods` 0 also give `PodsWithoutSidecar`.</li><li>`pods` 2 and 3 with `readyReplicas` 2, and `pods` 0 with `readyReplicas` 0, give `True` `PodsFollowing`.</li><li>Each `message` is the text of its row.</li></ul> For each combination of the three modes and of the counts 0 to 3, exactly one row applies, and the mode does not change the row. `lastTransitionTime`: <ul><li>Without a condition in the cache, it is the time of the pass.</li><li>If the cached condition has the same `status` and another `reason`, it is the cached time.</li><li>If the cached condition has another `status`, it is the time of the pass.</li><li>The format is RFC 3339, UTC, in seconds.</li></ul> |
 | MWC-03 | **E** (kind, `scripts/e2e.sh` section `mwc_03`, its own namespace, cleaned by a trap). The namespace has the label `selected` and Pod Security `privileged`. A Deployment of 2 replicas of the shared app is Ready, without a `MimicWorkload`. Its pod template has a canary literal `env` value. The test creates a `MimicWorkload` with `spec.mode: mock` for it. <ul><li>Within `MIMIC_STATUS_INTERVAL` + 10 s, `ModeApplied` is `False` with reason `PodsWithoutSidecar`. `status.mode.readyReplicas` is 2 and `status.mode.pods` is 0.</li><li>`status.observedGeneration` equals `metadata.generation`. `kubectl get mimicworkload` prints `False` under `Applied`.</li></ul> Then the test does `kubectl rollout restart` and waits for the rollout. <ul><li>Within the pull interval of the e2e + `MIMIC_STATUS_INTERVAL` + 10 s, `ModeApplied` is `True` with reason `PodsFollowing`. `status.mode.pods` is 2. `lastTransitionTime` is later than before.</li><li>After that, the `resourceVersion` of the `MimicWorkload` does not change for 2 status intervals.</li></ul> Then the test sets `spec.mode: discovery`. Within `MIMIC_STATUS_INTERVAL` + 10 s, `status.observedGeneration` equals the new `metadata.generation`. RBAC: `kubectl auth can-i` as the controller service account is `yes` for `get deployments/status`. It is `no` for `list`, `watch`, `patch` and `update` on `deployments/status`. With `mesh.enabled=false`, the ClusterRole of `helm template` has no rule on `deployments` and one rule on `deployments/status` (`scripts/check-chart.sh`). The canary is in no controller log line and in no `MimicWorkload` status. |
 | MWC-04 | **I** (controller status pass, test Valkey, a fake status sink, a fake reader of `deployments/status`). One `MimicWorkload` names a deployment with 2 ready replicas and 2 pods that pull the effective mode. <ul><li>Pass 1 applies `observedGeneration`, `status.mode.readyReplicas` 2 and `ModeApplied` `True`. It writes one INFO `mode applied changed` with `namespace`, `workload`, `deployment`, `mode`, `status` and `reason`.</li><li>Passes 2 and 3, with the applied status in the cache, send no apply and write no line.</li><li>A new `metadata.generation` alone causes one apply. Only the two `observedGeneration` values change. `lastTransitionTime` does not change, and no `mode applied changed` line is written.</li><li>3 ready replicas cause one apply with `False` `PodsWithoutSidecar`, a new `lastTransitionTime` and one line.</li><li>A change from `PodsWithoutSidecar` to `NoPulls` causes one apply and one line, and keeps `lastTransitionTime`.</li><li>A `404` from the reader gives `readyReplicas` 0 and `True`.</li></ul> Read failures: <ul><li>A `403`, and a read that does not answer within 10 s (paused clock), cause no apply for that deployment. Over 3 passes, one WARN `deployment status not read` is written. The other deployment of the test still gets its apply.</li><li>After a successful read, the next failure writes the line again.</li><li>`mimic_status_deployment_reads_total` counts `ok`, `not_found` and `error`.</li></ul> Bounds: two `MimicWorkload`s of one deployment cause one read per pass. With 20 deployments, at most 8 reads are in flight. The `deployments/status` reader of the controller, against a fake API server, returns `readyReplicas` from a Deployment with a canary literal `env` value. The canary is in no log line and in no status. |
+| MWC-05 | **U, I** (`mimic_core::mock::evaluate_coverage`, `mimic_core::mock::mode_applied`, `mesh::tests_pods`, controller status pass, #966). Per-pod UID injection coverage compares `:pulls` (`<mode> <ms>` or `<mode> <ms> <uid>`) against non-terminated pods of the Deployment in the pod cache. <ul><li>A replaced pod with the same name and a new UID that lacks `mimic.platform.io/injected` is not credited by the old UID pull or by a legacy 2-token pull: `uninjected` is 1, `stale` is 1, `state` is `partial` (or `none` if `active` is 0), and `ModeApplied` is `False` `PodsWithoutSidecar`.</li><li>When one injected pod pulls another mode, `otherMode` is 1 and `ModeApplied` is `False` `PodsNotFollowing`.</li><li>While the pod cache is not synced, `state` is `unknown` and legacy `mode_applied` counts decide.</li><li>In the pod cache, `injected` is true only when `mimic.platform.io/injected` is present and non-empty, and `deployment` is derived from a controlling `ReplicaSet` owner and `pod-template-hash`.</li><li>In a status pass with 2 expected pods (1 injected, 1 fail-open) and 2 fresh pulls (1 stale UID), `status.mode.coverage` reports `state: "partial"`, `uninjected: 1`, `stale: 1`, `ModeApplied` is `False`, and `mimic_status_pods_without_sidecar` is 1.</li></ul> |
 
 ### 12.34 MTC — Opaque TCP in mock (#608)
 

@@ -441,3 +441,50 @@ async fn mtl_58_a_change_of_a_pod_builds_no_view() {
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(hub.published().epoch, epoch);
 }
+
+#[test]
+fn mwc_05_pod_cache_tracks_injected_and_deployment_for_expected_pods() {
+    let mut injected_meta = metadata("cart-7d9f-a", "u-inj");
+    injected_meta["annotations"]["mimic.platform.io/injected"] = json!("1.0.0");
+    let injected_pod = converted(injected_meta);
+    assert!(injected_pod.injected, "non-empty injected annotation marks pod injected");
+    assert_eq!(
+        injected_pod.deployment.as_deref(),
+        Some("cart"),
+        "deployment should be derived from ReplicaSet owner and pod-template-hash"
+    );
+
+    let mut fail_open_meta = metadata("cart-7d9f-b", "u-open");
+    fail_open_meta["annotations"]["mimic.platform.io/injected"] = json!("");
+    let fail_open_pod = converted(fail_open_meta);
+    assert!(!fail_open_pod.injected, "empty injected annotation must count as uninjected");
+    assert_eq!(
+        fail_open_pod.deployment.as_deref(),
+        Some("cart"),
+        "fail-open pod still belongs to Deployment cart"
+    );
+
+    let bare_pod = converted(json!({"namespace": "shop", "name": "bare", "uid": "u-bare"}));
+    assert!(!bare_pod.injected, "pod without annotation is not injected");
+    assert_eq!(bare_pod.deployment, None, "pod without ReplicaSet owner has no deployment");
+
+    let hub = hub(MeshConfig::default());
+    let (unsynced, list) = hub.expected_pods("shop", "cart");
+    assert!(!unsynced, "pod cache must report unsynced before InitDone");
+    assert!(list.is_empty(), "unsynced cache must return empty expected list");
+
+    hub.feed_pods(Event::Init);
+    hub.feed_pods(Event::InitApply(key("shop", "cart-7d9f-a"), injected_pod));
+    hub.feed_pods(Event::InitApply(key("shop", "cart-7d9f-b"), fail_open_pod));
+    hub.feed_pods(Event::InitApply(key("shop", "bare"), bare_pod));
+    hub.feed_pods(Event::InitDone);
+
+    let (synced_ok, list) = hub.expected_pods("shop", "cart");
+    assert!(synced_ok, "pod cache must report synced after InitDone");
+    assert_eq!(list.len(), 2, "only the two cart Deployment pods should be returned");
+    assert_eq!(list[0].name, "cart-7d9f-a", "expected pods should be ordered deterministically");
+    assert!(list[0].injected, "cart-7d9f-a should be marked injected");
+    assert_eq!(list[1].name, "cart-7d9f-b", "second pod should be cart-7d9f-b");
+    assert!(!list[1].injected, "cart-7d9f-b should be marked uninjected");
+}
+

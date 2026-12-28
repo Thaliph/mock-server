@@ -2616,3 +2616,103 @@ async fn vm_17_status_counts_vm_instances_separately_and_omits_fields_without_sp
     assert_eq!(pay_cond.status, mimic_core::mock::ConditionStatus::False);
     assert_eq!(pay_cond.reason, "InstancesNotFollowing");
 }
+
+#[tokio::test]
+async fn mwc_05_status_pass_writes_coverage_and_flags_fail_open_pod() {
+    struct FakePods {
+        synced: bool,
+        pods: Vec<mimic_core::mock::ExpectedPod>,
+    }
+
+    impl PodCoverageSource for FakePods {
+        fn expected_pods(
+            &self,
+            _namespace: &str,
+            deployment: &str,
+        ) -> (bool, Vec<mimic_core::mock::ExpectedPod>) {
+            if deployment == "pay" {
+                (self.synced, self.pods.clone())
+            } else {
+                (self.synced, Vec::new())
+            }
+        }
+    }
+
+    let Some(url) = valkey_url() else {
+        return;
+    };
+    let ns = unique("mwc05");
+    let mut s = setup(&url, &[(&ns, "pay-w", "pay")]);
+    s.reconciler.cache.set_mode(&ns, "pay-w", Mode::Mock);
+    s.reconciler.pods = Some(Arc::new(FakePods {
+        synced: true,
+        pods: vec![
+            mimic_core::mock::ExpectedPod {
+                name: "pay-0".into(),
+                uid: "uid-0".into(),
+                injected: true,
+            },
+            mimic_core::mock::ExpectedPod {
+                name: "pay-1".into(),
+                uid: "uid-1-new".into(),
+                injected: false,
+            },
+        ],
+    }));
+    let now = now_ms();
+    let k_pay = keys(&ns, "pay").unwrap();
+    let mut conn = s.reconciler.store.connection().await.unwrap();
+    let _: () = redis::cmd("HSET")
+        .arg(&k_pay.pulls)
+        .arg("pay-0")
+        .arg(format!("mock {now} uid-0"))
+        .arg("pay-1")
+        .arg(format!("mock {now} uid-1-old"))
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    s.reader.answer(&ns, "pay", Answer::Ready(2));
+    s.reconciler.tick(now).await;
+
+    let pay_mode = s
+        .sink
+        .modes()
+        .into_iter()
+        .find(|(_, w, _)| w == "pay-w")
+        .expect("pay-w status applied")
+        .2;
+    assert_eq!(
+        pay_mode["coverage"]["state"], "partial",
+        "coverage state should be partial when one pod is fail-open"
+    );
+    assert_eq!(pay_mode["coverage"]["expected"], 2, "expected should be 2");
+    assert_eq!(pay_mode["coverage"]["injected"], 1, "injected should be 1");
+    assert_eq!(pay_mode["coverage"]["active"], 1, "active should be 1");
+    assert_eq!(pay_mode["coverage"]["uninjected"], 1, "uninjected should be 1");
+    assert_eq!(pay_mode["coverage"]["otherMode"], 0, "otherMode should be 0");
+    assert_eq!(pay_mode["coverage"]["stale"], 1, "stale should be 1");
+
+    let pay_cond = s
+        .sink
+        .applied()
+        .into_iter()
+        .find(|(_, w, _)| w == "pay-w")
+        .expect("pay-w condition applied")
+        .2
+        .condition;
+    assert_eq!(
+        pay_cond.status,
+        mimic_core::mock::ConditionStatus::False,
+        "ModeApplied must be False when a pod is uninjected despite 2 fresh pulls"
+    );
+    assert_eq!(
+        pay_cond.reason, "PodsWithoutSidecar",
+        "ModeApplied reason must be PodsWithoutSidecar"
+    );
+    assert_eq!(
+        s.reconciler.metrics.without_sidecar.get(),
+        1,
+        "without_sidecar gauge must reflect uninjected pod count"
+    );
+}
+
