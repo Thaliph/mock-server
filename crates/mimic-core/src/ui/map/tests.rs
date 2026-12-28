@@ -23,6 +23,7 @@ pub(super) fn source(ns: &str, deployment: &str, calls: Vec<Call>) -> Source {
         namespace: ns.to_string(),
         deployment: deployment.to_string(),
         calls,
+        status: ReportStatus::Ok,
     }
 }
 
@@ -125,11 +126,15 @@ fn exp_18_the_authorities_of_one_service_sum_into_one_edge() {
     ];
     let mesh = snapshot(vec![service("shop", "users", "10.96.0.7")], vec![], None);
     let map = build(&sources, Some(&mesh), &Limits::default());
-    assert_eq!(ids(&map), ["dep:shop/front", "dep:shop/users"]);
+    assert_eq!(
+        ids(&map),
+        ["dep:shop/front", "dep:shop/users", "svc:shop/users"]
+    );
     assert_eq!(map.edges.len(), 1, "{:?}", map.edges);
-    let e = edge(&map, "dep:shop/front", "dep:shop/users").expect("the edge");
+    let e = edge(&map, "dep:shop/front", "svc:shop/users").expect("the edge");
     assert_eq!((e.exchanges, e.errors, e.error_permille), (20, 4, 200));
     assert!(e.declared);
+    assert_eq!(e.resolution, Resolution::Confirmed);
     assert_eq!(map.dropped, Dropped::default());
 }
 
@@ -155,7 +160,7 @@ fn exp_18_an_ipv6_cluster_ip_resolves_with_and_without_brackets() {
     ];
     let mesh = snapshot(vec![service("shop", "users", "fd00::7")], vec![], None);
     let map = build(&sources, Some(&mesh), &Limits::default());
-    let e = edge(&map, "dep:shop/front", "dep:shop/users").expect("the edge");
+    let e = edge(&map, "dep:shop/front", "svc:shop/users").expect("the edge");
     assert_eq!(e.exchanges, 10);
     // Without the Service an IP address is external.
     let map = build(&sources, None, &Limits::default());
@@ -247,11 +252,7 @@ fn exp_18_a_service_without_deployment_is_a_service_node() {
 
 #[test]
 fn exp_18_a_call_to_itself_draws_no_edge() {
-    let sources = [source(
-        "shop",
-        "front",
-        vec![call("front.shop.svc:80", 7, 0)],
-    )];
+    let sources = [source("shop", "front", vec![call("front:80", 7, 0)])];
     let map = build(&sources, None, &Limits::default());
     assert_eq!(ids(&map), ["dep:shop/front"]);
     assert!(map.edges.is_empty());
@@ -272,7 +273,12 @@ fn exp_18_duplicated_and_reordered_inputs_give_the_same_graph() {
     assert_eq!(one.to_svg(), two.to_svg());
     // The same deployment twice adds up.
     let twice = build(&[a.clone(), a, b], None, &Limits::default());
-    assert_eq!(twice.edges[0].exchanges, 4);
+    assert_eq!(
+        edge(&twice, "dep:shop/front", "svc:shop/u")
+            .unwrap()
+            .exchanges,
+        4
+    );
     assert!(!one.to_json().is_empty());
 }
 
@@ -328,11 +334,12 @@ fn exp_19_only_the_winning_config_of_the_caller_declares() {
     let older = config("shop", "a-older", 1, &[]);
     let newer = config("shop", "b-newer", 2, &[("risk", "scoring")]);
     let grants = Some(vec![grant("risk", "shop", None)]);
-    let mesh = snapshot(vec![], vec![older, newer], grants.clone());
+    let svcs = vec![service("risk", "scoring", "10.0.0.9")];
+    let mesh = snapshot(svcs.clone(), vec![older, newer], grants.clone());
     assert!(!declared(Some(mesh), "scoring.risk.svc:80"));
     let winner = config("shop", "a-older", 1, &[("risk", "scoring")]);
     let loser = config("shop", "b-newer", 2, &[]);
-    let mesh = snapshot(vec![], vec![loser, winner], grants);
+    let mesh = snapshot(svcs, vec![loser, winner], grants);
     assert!(declared(Some(mesh), "scoring.risk.svc:80"));
 }
 
@@ -520,11 +527,15 @@ fn exp_21_links_are_the_two_routes_with_encoded_parts() {
         assert!(
             *href == "/ui/workloads/shop/front"
                 || *href == "/ui/workloads/shop/users"
-                || *href == "/ui/endpoints?deployment=shop%2Ffront",
+                || *href
+                    == "/ui/endpoints?deployment=shop%2Ffront&amp;authority=users.shop.svc%3A80",
             "{href}"
         );
     }
-    assert_eq!(map.edges[0].href, "/ui/endpoints?deployment=shop%2Ffront");
+    assert_eq!(
+        map.edges[0].href,
+        "/ui/endpoints?deployment=shop%2Ffront&authority=users.shop.svc%3A80"
+    );
     let front = map.nodes.iter().find(|n| n.id == "dep:shop/front").unwrap();
     assert_eq!(front.href.as_deref(), Some("/ui/workloads/shop/front"));
 }
@@ -545,11 +556,7 @@ fn exp_22_deployments_are_capped_by_name_and_their_edges_dropped() {
             source(
                 "ns",
                 &format!("d{i:04}"),
-                vec![call(
-                    &format!("d{:04}.ns.svc:80", (i + 1) % 1100),
-                    1 + i as u64,
-                    0,
-                )],
+                vec![call(&format!("d{:04}:80", (i + 1) % 1100), 1 + i as u64, 0)],
             )
         })
         .collect();
@@ -603,7 +610,7 @@ fn exp_22_edges_are_capped_by_weight_then_ids() {
         .map(|i| {
             let calls = (0..60u64)
                 .filter(|j| *j != i)
-                .map(|j| call(&format!("d{j:02}.ns.svc:80"), 1 + i * 60 + j, 0))
+                .map(|j| call(&format!("d{j:02}:80"), 1 + i * 60 + j, 0))
                 .collect();
             source("ns", &format!("d{i:02}"), calls)
         })
@@ -660,7 +667,7 @@ fn exp_22_two_hundred_deployments_render_within_200_ms() {
 #[test]
 fn exp_22_unread_deployments_are_counted_in_dropped_and_svg_note() {
     let sources = [
-        source("ns", "a", vec![call("b.ns.svc:80", 10, 0)]),
+        source("ns", "a", vec![call("b:80", 10, 0)]),
         source("ns", "b", vec![]),
     ];
     let without = build(&sources, None, &Limits::default());
@@ -723,8 +730,8 @@ fn exp_18_endpoint_slice_pod_ip_resolves_to_service_and_deployment() {
     let edge = map
         .edges
         .iter()
-        .find(|e| e.from == "dep:default/frontend-proxy" && e.to == "dep:default/frontend")
-        .expect("pod IP must resolve to dep:default/frontend");
+        .find(|e| e.from == "dep:default/frontend-proxy" && e.to == "svc:default/frontend")
+        .expect("pod IP must resolve to svc:default/frontend");
     assert_eq!((edge.exchanges, edge.errors), (7, 1));
     assert!(
         map.edges
@@ -799,7 +806,7 @@ fn exp_18_proxy_forwarded_host_resolves_via_origin_dst() {
     let fe_edge = map
         .edges
         .iter()
-        .find(|e| e.from == "dep:default/frontend-proxy" && e.to == "dep:default/frontend")
+        .find(|e| e.from == "dep:default/frontend-proxy" && e.to == "svc:default/frontend")
         .expect("frontend-proxy -> frontend edge");
     assert_eq!((fe_edge.exchanges, fe_edge.errors), (17, 2));
     assert!(
@@ -962,11 +969,18 @@ fn exp_22_unreadable_and_empty_reports_are_surfaced() {
     let sources = [bad, empty];
     let map = build_with_diagnostics(&sources, None, &Limits::default(), 0, 1);
     assert_eq!(map.unreadable, 2);
-    let bad_node = map.nodes.iter().find(|n| n.id == "dep:shop/corrupt").unwrap();
+    let bad_node = map
+        .nodes
+        .iter()
+        .find(|n| n.id == "dep:shop/corrupt")
+        .unwrap();
     assert_eq!(bad_node.report_status, Some(ReportStatus::Unreadable));
     let empty_node = map.nodes.iter().find(|n| n.id == "dep:shop/quiet").unwrap();
     assert_eq!(empty_node.report_status, Some(ReportStatus::Empty));
     let svg = map.to_svg();
     well_formed(&svg).expect("well-formed");
-    assert!(svg.contains("unreadable"), "SVG must surface unreadable count");
+    assert!(
+        svg.contains("unreadable"),
+        "SVG must surface unreadable count"
+    );
 }

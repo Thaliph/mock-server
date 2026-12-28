@@ -114,9 +114,10 @@ async fn exp_23_the_map_route_answers_the_graph() {
     assert_eq!(answer.headers["content-type"], "application/json");
     assert_eq!(answer.headers["x-content-type-options"], "nosniff");
     let body = json_of(&answer);
-    let (front, users) = (format!("dep:{ns}/front"), format!("dep:{ns}/users"));
+    let (front, users) = (format!("dep:{ns}/front"), format!("svc:{ns}/users"));
     assert!(node(&body, &front).is_some(), "no node for front");
     assert!(node(&body, &users).is_some());
+    assert!(node(&body, &format!("dep:{ns}/users")).is_some());
     assert_eq!(
         node(&body, &front).unwrap()["href"],
         format!("/ui/workloads/{ns}/front")
@@ -132,9 +133,10 @@ async fn exp_23_the_map_route_answers_the_graph() {
     assert_eq!(edge["errors"], HEAVY);
     assert_eq!(edge["error_permille"], 250);
     assert_eq!(edge["declared"], true);
+    assert_eq!(edge["resolution"], "confirmed");
     assert_eq!(
         edge["href"],
-        format!("/ui/endpoints?deployment={ns}%2Ffront")
+        format!("/ui/endpoints?deployment={ns}%2Ffront&authority=users.{ns}.svc%3A8080")
     );
     assert!(body["dropped"].is_object() && body["width"].is_number());
 
@@ -457,6 +459,10 @@ async fn exp_23_map_route_passes_max_deployments_and_counts_unread_in_dropped_no
         body["dropped"],
         serde_json::json!({ "nodes": 2, "edges": 0 })
     );
+    assert_eq!(
+        body["truncated"], true,
+        "map marks truncation when deployments are dropped"
+    );
 
     let svg_resp = fetch(&app, "/v1/map?format=svg").await;
     assert_eq!(svg_resp.status, 200);
@@ -514,6 +520,24 @@ async fn exp_23_map_source_warns_once_on_non_unavailable_read_error() {
     assert!(node(&body, &format!("dep:{ns}/inbound")).is_some());
     assert!(node(&body, &format!("dep:{ns}/corrupt")).is_some());
     assert_eq!(body["edges"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        body["unreadable"], 1,
+        "unreadable count reflects corrupt report"
+    );
+    assert_eq!(
+        body["truncated"], false,
+        "untruncated map reports truncated=false"
+    );
+    assert_eq!(
+        node(&body, &format!("dep:{ns}/inbound")).unwrap()["report_status"],
+        "empty",
+        "inbound-only deployment reports empty status"
+    );
+    assert_eq!(
+        node(&body, &format!("dep:{ns}/corrupt")).unwrap()["report_status"],
+        "unreadable",
+        "corrupt deployment reports unreadable status"
+    );
 
     let mut metrics = Metrics::new("controller", "test");
     let down_ui = Ui {
@@ -569,23 +593,23 @@ async fn exp_23_map_source_warns_once_on_non_unavailable_read_error() {
 
 #[tokio::test]
 async fn exp_23_grpc_trailer_error_on_http_200_counts_as_map_error() {
-    use mimic_core::discovery::observed::Observation;
-    use mimic_core::discovery::redact::Redactor;
-    use mimic_core::discovery::report::{Exchange, Limits, Report, ScopeKey, Via};
     let store = store(&valkey_url());
     let ns = first("exp23grpc");
     let authority = format!("orders.{ns}.svc:50051");
-    let mut report = Report::new("p1");
-    let limits = Limits::default();
-    let redactor = Redactor::new();
+    let mut push = push_of("front-1", 1, &[("/a", 200)]);
+    let mut report = Report::from_json(&push.json).expect("reads");
     let trailers = [("grpc-status", "13")];
     report.record_at(
         ScopeKey::Authority(authority.clone()),
-        &Via::default(),
-        &limits,
-        &redactor,
+        &Via {
+            tls: false,
+            sni: None,
+            dst: None,
+        },
+        &LIMITS,
+        &Redactor::default(),
         &Exchange {
-            direction: mimic_core::Direction::Outbound,
+            direction: Direction::Outbound,
             port: 50051,
             method: "POST",
             path: "/orders.Service/Create",
@@ -600,13 +624,22 @@ async fn exp_23_grpc_trailer_error_on_http_200_counts_as_map_error() {
             },
         },
     );
-    let ep = report.endpoints().next().expect("grpc endpoint");
-    assert_eq!(ep.stats.grpc_statuses.get(&13).copied(), Some(1));
-    let keys = keys(&ns, "front").unwrap();
-    store
-        .merge_report(&keys, &report, &limits, 1_000)
-        .await
-        .unwrap();
+    let ep = report
+        .endpoints()
+        .into_iter()
+        .find(|e| e.direction == Direction::Outbound && e.grpc)
+        .expect("grpc endpoint");
+    assert_eq!(
+        ep.stats.grpc_statuses.get(&13).copied(),
+        Some(1),
+        "gRPC trailer status 13 must be recorded on the outbound endpoint stats"
+    );
+    let today = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() / DAY);
+    report.stamp(today);
+    push.json = report.to_json().expect("serialises");
+    store.push(&ns, "front", push).await.expect("push applied");
     let hub = hub_with(vec![mesh::svc(&ns, "orders", "10.96.0.9")], vec![]);
     let (app, _) = app_with(&store, Some(hub));
     let body = json_of(&fetch(&app, "/v1/map").await);
@@ -619,7 +652,13 @@ async fn exp_23_grpc_trailer_error_on_http_200_counts_as_map_error() {
                 && e["to"] == format!("svc:{ns}/orders").as_str()
         })
         .expect("grpc edge");
-    assert_eq!(edge["exchanges"], 1);
-    assert_eq!(edge["errors"], 1);
-    assert_eq!(edge["error_permille"], 1000);
+    assert_eq!(edge["exchanges"], 1, "gRPC edge must record 1 exchange");
+    assert_eq!(
+        edge["errors"], 1,
+        "gRPC trailer error on HTTP 200 must count as 1 map error"
+    );
+    assert_eq!(
+        edge["error_permille"], 1000,
+        "gRPC edge with 1 error of 1 exchange must have 1000 error_permille"
+    );
 }
