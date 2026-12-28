@@ -700,6 +700,7 @@ fn exp_18_endpoint_slice_pod_ip_resolves_to_service_and_deployment() {
             serving: true,
             terminating: false,
             zone: None,
+            pod: None,
         }],
     };
     let mut headless = service("default", "frontend", "");
@@ -765,6 +766,7 @@ fn exp_18_proxy_forwarded_host_resolves_via_origin_dst() {
                 serving: true,
                 terminating: false,
                 zone: None,
+                pod: None,
             }],
         }],
         ..Snapshot::default()
