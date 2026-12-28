@@ -247,6 +247,7 @@ fn fx_on(client: redis::Client, edit: impl FnOnce(&mut Config)) -> Fx {
         runs: Arc::new(RunIndex::default()),
         slices: Arc::new(SliceCache::default()),
         cluster: cluster.clone(),
+        mirrors: None,
         seed,
         cert,
         metrics: LoadMetrics::register(metrics.registry_mut()),
@@ -368,6 +369,9 @@ impl Fx {
                 secret_name: None,
                 max_refusal_percent: None,
                 max_error_percent: None,
+                isolation: mimic_core::load::isolation::IsolationSpec::default(),
+                isolation_mode_raw: None,
+                allowed_passthrough_raw: Vec::new(),
             },
             stop: false,
             status: Value::Null,
@@ -1674,7 +1678,7 @@ async fn ldt_22_strict_isolation_preflight_blocks_tcp_relay_unapproved_passthrou
     use mimic_core::load::isolation::{IsolationMode, IsolationSpec};
     use mimic_core::traffic::TcpPolicy;
 
-    let mut f = fx(valkey(None), |_| {}).await;
+    let mut f = fx(None, |_| {}).await;
     let mirrors = Arc::new(FakeMirrors::default());
     f.rec.mirrors = Some(mirrors.clone());
     let ns = unique("iso-ns");
@@ -1778,7 +1782,7 @@ async fn ldt_22_strict_isolation_aborts_running_test_on_egress_violation() {
     use mimic_core::load::isolation::{IsolationMode, IsolationSpec};
     use mimic_core::traffic::TcpPolicy;
 
-    let mut f = fx(valkey(None), |_| {}).await;
+    let mut f = fx(None, |_| {}).await;
     let mirrors = Arc::new(FakeMirrors::default());
     f.rec.mirrors = Some(mirrors.clone());
     let ns = unique("iso-run");

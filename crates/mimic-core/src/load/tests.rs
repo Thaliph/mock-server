@@ -1142,7 +1142,10 @@ mod follow_ups {
         };
         use crate::traffic::TcpPolicy;
 
-        let passthrough = vec!["OTEL.internal:4317".to_string(), "db.internal:5432".to_string()];
+        let passthrough = vec![
+            "OTEL.internal:4317".to_string(),
+            "db.internal:5432".to_string(),
+        ];
         let mirrors = vec!["demo/r->demo/canary".to_string()];
         let default_spec = IsolationSpec::default();
         assert_eq!(default_spec.mode, IsolationMode::Default);
@@ -1186,7 +1189,10 @@ mod follow_ups {
         );
         let msg = format_violations(&violations);
         assert!(
-            msg.contains("mock") && msg.contains("tcp") && msg.contains("passthrough") && msg.contains("mirror"),
+            msg.contains("mock")
+                && msg.contains("tcp")
+                && msg.contains("passthrough")
+                && msg.contains("mirror"),
             "formatted message must describe all violation classes: {msg}"
         );
 

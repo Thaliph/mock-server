@@ -369,6 +369,7 @@ async fn run(config: Config) -> std::io::Result<()> {
             runs,
             slices,
             cluster: Arc::new(loadtest::KubeCluster::new(kube_client.clone())),
+            mirrors: mesh.clone().map(|h| h as Arc<dyn loadtest::MirrorSource>),
             seed: seed.clone(),
             cert: cert.clone(),
             metrics: load_metrics,
