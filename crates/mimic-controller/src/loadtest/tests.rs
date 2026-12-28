@@ -366,6 +366,8 @@ impl Fx {
                 exclude: BTreeSet::new(),
                 credentials: vec![],
                 secret_name: None,
+                max_refusal_percent: None,
+                max_error_percent: None,
             },
             stop: false,
             status: Value::Null,

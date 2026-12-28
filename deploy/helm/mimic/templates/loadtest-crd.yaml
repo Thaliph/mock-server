@@ -98,6 +98,7 @@ spec:
                     && (has(self.rate) ? dyn(self.rate) : dyn(null)) == (has(oldSelf.rate) ? dyn(oldSelf.rate) : dyn(null))
                     && (has(self.endpoints) ? dyn(self.endpoints) : dyn(null)) == (has(oldSelf.endpoints) ? dyn(oldSelf.endpoints) : dyn(null))
                     && (has(self.credentials) ? dyn(self.credentials) : dyn(null)) == (has(oldSelf.credentials) ? dyn(oldSelf.credentials) : dyn(null))
+                    && (has(self.thresholds) ? dyn(self.thresholds) : dyn(null)) == (has(oldSelf.thresholds) ? dyn(oldSelf.thresholds) : dyn(null))
                     && (!oldSelf.stop || self.stop)
                   message: "spec is immutable except stop, which may only go from false to true"
               properties:
@@ -191,6 +192,22 @@ spec:
                             minLength: 1
                             maxLength: 253
                             pattern: '^[-._a-zA-Z0-9]+$'
+                thresholds:
+                  description: Optional failure thresholds evaluated when a run finishes Completed (spec §7.8, #970).
+                  type: object
+                  properties:
+                    maxRefusalPercent:
+                      description: Maximum allowed refusal share of sent requests (0 to 100, exact integer comparison).
+                      type: integer
+                      format: int64
+                      minimum: 0
+                      maximum: 100
+                    maxErrorPercent:
+                      description: Maximum allowed error share of sent requests (non-refused errors plus 5xx, 0 to 100).
+                      type: integer
+                      format: int64
+                      minimum: 0
+                      maximum: 100
                 stop:
                   description: Ends the run with reason Stopped; the results stay. May only go from false to true.
                   type: boolean

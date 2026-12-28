@@ -164,6 +164,7 @@ fn plan2() -> Plan {
 
 mod results_tests {
     use super::*;
+    use crate::load::summary::Thresholds;
 
     #[test]
     fn ldt_04_a_bucket_bound_is_at_most_4_4_percent_above_its_values() {
@@ -368,6 +369,12 @@ mod results_tests {
             "protocol",
             "refused",
             "unverified",
+            "offered",
+            "useful2xx",
+            "usefulRps",
+            "refusals",
+            "errorCount",
+            "timedResponses",
         ];
         for w in &seen {
             assert!(allowed.contains(&w.as_str()), "unexpected {w:?}");
@@ -636,6 +643,12 @@ mod results_tests {
                 p99: max,
                 max,
             },
+            offered: Some(max),
+            useful_2xx: Some(max),
+            useful_rps: Some(max),
+            refusals: Some(max),
+            error_count: Some(max),
+            timed_responses: Some(max),
         };
         let s = Summary {
             total: row.clone(),
@@ -666,21 +679,35 @@ mod results_tests {
         s.refusal(key(Reason::Overloaded));
         s.missed(5);
 
-        let sum = summary(
-            &plan2(),
-            &[PodResults {
-                endpoints: vec![s],
-            }],
-            2_000,
-        );
+        let sum = summary(&plan2(), &[PodResults { endpoints: vec![s] }], 2_000);
         let row = &sum.total;
         assert_eq!(row.requests, 9, "total sent requests must equal 9");
         assert_eq!(row.missed, 5, "missed sends must equal 5");
-        assert_eq!(row.offered, Some(14), "offered must equal requests + missed");
-        assert_eq!(row.useful_2xx, Some(2), "useful2xx must count 2xx responses only");
-        assert_eq!(row.useful_rps, Some(1), "usefulRps must be useful2xx * 1000 / elapsed_ms");
-        assert_eq!(row.refusals, Some(4), "refusals must sum mimicErrors and errors.refused");
-        assert_eq!(row.error_count, Some(2), "errorCount must sum non-refused errors and 5xx");
+        assert_eq!(
+            row.offered,
+            Some(14),
+            "offered must equal requests + missed"
+        );
+        assert_eq!(
+            row.useful_2xx,
+            Some(2),
+            "useful2xx must count 2xx responses only"
+        );
+        assert_eq!(
+            row.useful_rps,
+            Some(1),
+            "usefulRps must be useful2xx * 1000 / elapsed_ms"
+        );
+        assert_eq!(
+            row.refusals,
+            Some(4),
+            "refusals must sum mimicErrors and errors.refused"
+        );
+        assert_eq!(
+            row.error_count,
+            Some(2),
+            "errorCount must sum non-refused errors and 5xx"
+        );
         assert_eq!(
             row.timed_responses,
             Some(4),
@@ -692,7 +719,10 @@ mod results_tests {
         assert_eq!(json["usefulRps"], 1, "JSON must include usefulRps");
         assert_eq!(json["refusals"], 4, "JSON must include refusals");
         assert_eq!(json["errorCount"], 2, "JSON must include errorCount");
-        assert_eq!(json["timedResponses"], 4, "JSON must include timedResponses");
+        assert_eq!(
+            json["timedResponses"], 4,
+            "JSON must include timedResponses"
+        );
     }
 
     #[test]
@@ -705,7 +735,14 @@ mod results_tests {
         for _ in 0..8 {
             s80.refusal(key(Reason::Overloaded));
         }
-        let r80 = summary(&plan2(), &[PodResults { endpoints: vec![s80] }], 1_000).total;
+        let r80 = summary(
+            &plan2(),
+            &[PodResults {
+                endpoints: vec![s80],
+            }],
+            1_000,
+        )
+        .total;
         let t1 = Thresholds {
             max_refusal_percent: Some(1),
             max_error_percent: None,
@@ -729,8 +766,18 @@ mod results_tests {
             s1.response(200, 500);
         }
         s1.refusal(key(Reason::QueueTimeout));
-        let r1 = summary(&plan2(), &[PodResults { endpoints: vec![s1] }], 1_000).total;
-        assert!(t1.check(&r1).is_none(), "1/100 refusals must pass 1% threshold");
+        let r1 = summary(
+            &plan2(),
+            &[PodResults {
+                endpoints: vec![s1],
+            }],
+            1_000,
+        )
+        .total;
+        assert!(
+            t1.check(&r1).is_none(),
+            "1/100 refusals must pass 1% threshold"
+        );
         let t0 = Thresholds {
             max_refusal_percent: Some(0),
             max_error_percent: None,
@@ -740,7 +787,14 @@ mod results_tests {
             s_tiny.response(200, 500);
         }
         s_tiny.error(ErrorKind::Refused);
-        let r_tiny = summary(&plan2(), &[PodResults { endpoints: vec![s_tiny] }], 1_000).total;
+        let r_tiny = summary(
+            &plan2(),
+            &[PodResults {
+                endpoints: vec![s_tiny],
+            }],
+            1_000,
+        )
+        .total;
         assert!(
             t0.check(&r_tiny).is_some(),
             "1/1000 refusal must breach 0% threshold"
@@ -753,7 +807,14 @@ mod results_tests {
         }
         s_err.response(503, 500);
         s_err.error(ErrorKind::Timeout);
-        let r_err = summary(&plan2(), &[PodResults { endpoints: vec![s_err] }], 1_000).total;
+        let r_err = summary(
+            &plan2(),
+            &[PodResults {
+                endpoints: vec![s_err],
+            }],
+            1_000,
+        )
+        .total;
         let te = Thresholds {
             max_refusal_percent: None,
             max_error_percent: Some(1),
@@ -765,7 +826,14 @@ mod results_tests {
         );
 
         // Zero sent requests must not trigger a breach.
-        let empty = summary(&plan2(), &[PodResults { endpoints: vec![Stats::default()] }], 1_000).total;
+        let empty = summary(
+            &plan2(),
+            &[PodResults {
+                endpoints: vec![Stats::default()],
+            }],
+            1_000,
+        )
+        .total;
         assert!(
             t0.check(&empty).is_none(),
             "zero sent requests must never breach a threshold"
@@ -789,6 +857,8 @@ fn params() -> Params {
         duration_ms: 300_000,
         ramp_up_ms: 30_000,
         timeout_ms: 10_000,
+        max_refusal_percent: None,
+        max_error_percent: None,
     }
 }
 
@@ -908,6 +978,8 @@ mod validation_tests {
             duration_ms: 30 * 60_000,
             ramp_up_ms: 30 * 60_000,
             timeout_ms: 100,
+            max_refusal_percent: None,
+            max_error_percent: None,
         };
         assert_eq!(validate(&edge, &limits()), Ok(()));
         assert_eq!(

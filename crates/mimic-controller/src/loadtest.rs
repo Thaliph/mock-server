@@ -185,6 +185,8 @@ pub struct TestSpec {
     pub exclude: BTreeSet<String>,
     pub credentials: Vec<CredentialField>,
     pub secret_name: Option<String>,
+    pub max_refusal_percent: Option<u64>,
+    pub max_error_percent: Option<u64>,
 }
 
 /// A `MimicLoadTest` as the reconciler sees it.
@@ -227,7 +229,15 @@ struct RawSpec {
     timeout: Option<String>,
     endpoints: Option<RawEndpoints>,
     credentials: Option<RawCredentials>,
+    thresholds: Option<RawThresholds>,
     stop: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawThresholds {
+    max_refusal_percent: Option<u64>,
+    max_error_percent: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -256,6 +266,10 @@ pub fn parse(object: &Object) -> Option<Test> {
     let (secret_name, credentials) = match spec.credentials {
         Some(c) => (Some(c.secret_name), c.fields),
         None => (None, Vec::new()),
+    };
+    let (max_refusal_percent, max_error_percent) = match spec.thresholds {
+        Some(t) => (t.max_refusal_percent, t.max_error_percent),
+        None => (None, None),
     };
     Some(Test {
         namespace: object.metadata.namespace.clone()?,
@@ -288,6 +302,8 @@ pub fn parse(object: &Object) -> Option<Test> {
                 .collect(),
             credentials,
             secret_name,
+            max_refusal_percent,
+            max_error_percent,
         },
         stop: spec.stop.unwrap_or(false),
         status: object.data.get("status").cloned().unwrap_or(Value::Null),
