@@ -5,6 +5,12 @@ inbound endpoints that mimic discovered on one Deployment against that Deploymen
 write. It runs **only while the Deployment is in [mock mode](Mock-mode)**, so the load does not reach the
 real destinations the application calls.
 
+> **Warning**
+> `mimic-load` sends generated requests and mapped `credentials` over **cleartext HTTP/1.1** to target pod IPs.
+> In-flight requests during a mode exit, plus calls to real datastores, `spec.mock.passthrough` destinations,
+> and routed backends or mirrors, can reach real backends. Run load tests **only in isolated test environments**
+> with **disposable test credentials**. Do not use production secrets.
+
 ## Turn it on
 
 Off by default, because it adds Job and EndpointSlice RBAC, the `MimicLoadTest` CRD and two
@@ -111,6 +117,9 @@ A placeholder that is not a value cannot be replayed: a sample with one in a pat
 `no_sample`, `credentials`, `opaque_body`, `limit`, `plan_size`). HTTP/1.1 cleartext only; gRPC is skipped.
 
 ## Testing with credentials
+
+> **Note**
+> Mapped credential values travel in **cleartext HTTP/1.1**. Use disposable test values in isolated environments only.
 
 An authenticated endpoint rejects a request that carries a placeholder, unless you choose one of two ways.
 Without either, it answers `4xx`.
