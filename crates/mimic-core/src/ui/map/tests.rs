@@ -808,15 +808,27 @@ fn exp_18_proxy_forwarded_host_resolves_via_origin_dst() {
         .iter()
         .find(|e| e.from == "dep:default/frontend-proxy" && e.to == "svc:default/frontend")
         .expect("frontend-proxy -> frontend edge");
-    assert_eq!((fe_edge.exchanges, fe_edge.errors), (17, 2));
+    assert_eq!(
+        (fe_edge.exchanges, fe_edge.errors),
+        (12, 2),
+        "only the unambiguous localhost:8080 call resolves to frontend"
+    );
     assert!(
+        edge(&map, "dep:default/frontend-proxy", "svc:default/catalog").is_none(),
+        "ambiguous shared.local call must not fan out to catalog: {:?}",
         map.edges
-            .iter()
-            .any(|e| e.from == "dep:default/frontend-proxy"
-                && e.to == "svc:default/catalog"
-                && e.exchanges == 5),
-        "fan-out to catalog: {:?}",
-        map.edges
+    );
+    let amb = edge(&map, "dep:default/frontend-proxy", "ext:shared.local:8080")
+        .expect("ambiguous multi-destination call stays once under ext:shared.local:8080");
+    assert_eq!(
+        (amb.exchanges, amb.errors),
+        (5, 0),
+        "ambiguous call preserves its logical count once"
+    );
+    assert_eq!(
+        amb.resolution,
+        Resolution::Unknown,
+        "ambiguous multi-destination call must report Unknown resolution"
     );
     assert!(
         map.nodes.iter().any(|n| n.id == "ext:api.example.com:443"),
@@ -982,5 +994,157 @@ fn exp_22_unreadable_and_empty_reports_are_surfaced() {
     assert!(
         svg.contains("unreadable"),
         "SVG must surface unreadable count"
+    );
+}
+
+#[test]
+fn exp_21_one_host_two_original_destinations_preserve_logical_counts() {
+    let mesh = snapshot(
+        vec![
+            service("shop", "api", "10.96.0.7"),
+            service("shop", "cart", "10.96.0.8"),
+        ],
+        vec![],
+        None,
+    );
+    let src = source(
+        "shop",
+        "toto",
+        vec![Call {
+            authority: "localhost:8080".into(),
+            exchanges: 100,
+            errors: 7,
+            dsts: vec!["10.96.0.7:80".into(), "10.96.0.8:80".into()],
+        }],
+    );
+    let graph = build(&[src], Some(&mesh), &Limits::default());
+    assert_eq!(graph.dropped.edges, 0, "no edge should be dropped");
+    let actual = (
+        graph.edges.iter().map(|e| e.exchanges).sum::<u64>(),
+        graph.edges.iter().map(|e| e.errors).sum::<u64>(),
+    );
+    assert_eq!(
+        actual,
+        (100, 7),
+        "preserve logical totals once in an ambiguous bucket without per-destination evidence"
+    );
+    assert_eq!(graph.edges.len(), 1, "expected exactly one ambiguous edge");
+    let e = &graph.edges[0];
+    assert_eq!(
+        e.to, "ext:localhost:8080",
+        "ambiguous multi-service destination must stay under ext:<authority>"
+    );
+    assert_eq!(
+        e.resolution,
+        Resolution::Unknown,
+        "ambiguous multi-service edge must have Unknown resolution"
+    );
+    assert_eq!(
+        e.origin_dsts,
+        vec!["10.96.0.7:80", "10.96.0.8:80"],
+        "both origin_dsts must be preserved on the ambiguous edge"
+    );
+}
+
+#[test]
+fn exp_21_mixed_known_and_unknown_dsts_stay_ambiguous() {
+    let mesh = snapshot(vec![service("shop", "api", "10.96.0.7")], vec![], None);
+    let src = source(
+        "shop",
+        "toto",
+        vec![Call {
+            authority: "localhost:8080".into(),
+            exchanges: 100,
+            errors: 7,
+            dsts: vec!["10.96.0.7:80".into(), "203.0.113.5:8080".into()],
+        }],
+    );
+    let graph = build(&[src], Some(&mesh), &Limits::default());
+    assert_eq!(
+        graph.edges.len(),
+        1,
+        "mixed known and unknown dsts must emit exactly one edge"
+    );
+    let e = &graph.edges[0];
+    assert_eq!(
+        e.to, "ext:localhost:8080",
+        "mixed known and unknown dsts must remain under ext:<authority>"
+    );
+    assert_eq!(
+        (e.exchanges, e.errors),
+        (100, 7),
+        "mixed known and unknown dsts must preserve logical totals"
+    );
+    assert_eq!(
+        e.resolution,
+        Resolution::Unknown,
+        "mixed known and unknown dsts must have Unknown resolution"
+    );
+}
+
+#[test]
+fn exp_21_two_pod_ips_of_same_service_resolve_once() {
+    use crate::mesh::input::{Endpoint, EndpointSlice, SlicePort};
+    let mesh = Snapshot {
+        services: vec![service("shop", "api", "10.96.0.7")],
+        slices: vec![EndpointSlice {
+            namespace: "shop".into(),
+            name: "api-a".into(),
+            service: "api".into(),
+            uid: "u-api".into(),
+            generation: 1,
+            ports: vec![SlicePort {
+                name: None,
+                port: 8080,
+            }],
+            endpoints: vec![
+                Endpoint {
+                    ip: "10.244.1.10".into(),
+                    ready: true,
+                    serving: true,
+                    terminating: false,
+                    zone: None,
+                },
+                Endpoint {
+                    ip: "10.244.1.11".into(),
+                    ready: true,
+                    serving: true,
+                    terminating: false,
+                    zone: None,
+                },
+            ],
+        }],
+        ..Snapshot::default()
+    };
+    let src = source(
+        "shop",
+        "toto",
+        vec![Call {
+            authority: "localhost:8080".into(),
+            exchanges: 100,
+            errors: 7,
+            dsts: vec!["10.244.1.10:8080".into(), "10.244.1.11:8080".into()],
+        }],
+    );
+    let graph = build(&[src], Some(&mesh), &Limits::default());
+    assert_eq!(
+        graph.edges.len(),
+        1,
+        "two pod IPs of one Service must emit exactly one edge"
+    );
+    let e = &graph.edges[0];
+    assert_eq!(
+        e.to, "svc:shop/api",
+        "two pod IPs of one Service must resolve to svc:shop/api"
+    );
+    assert_eq!(
+        (e.exchanges, e.errors),
+        (100, 7),
+        "two pod IPs of one Service must preserve logical totals once"
+    );
+    assert_eq!(
+        e.resolution,
+        Resolution::Inferred,
+        "origin.dst fallback to one Service must remain Inferred"
     );
 }

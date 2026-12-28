@@ -448,27 +448,34 @@ pub fn build_with_diagnostics(
     for (&(ns, dep), calls) in &called {
         let from = format!("dep:{ns}/{dep}");
         for (&authority, (exchanges, errors, dsts)) in calls {
-            let targets: Vec<(String, bool, Resolution)> = match resolve(authority, ns, &ctx) {
+            let (to, flagged, resolution) = match resolve(authority, ns, &ctx) {
                 Target::Service(sns, name, resolution) => {
-                    vec![service_target(
-                        &sns,
-                        &name,
-                        ns,
-                        dep,
-                        resolution,
-                        &mut leaves,
-                    )]
+                    service_target(&sns, &name, ns, dep, resolution, &mut leaves)
                 }
                 Target::Deployment(dns, dname, resolution) => {
-                    vec![(format!("dep:{dns}/{dname}"), true, resolution)]
+                    (format!("dep:{dns}/{dname}"), true, resolution)
                 }
                 Target::External => {
-                    let matched: BTreeSet<(&str, &str)> = dsts
-                        .iter()
-                        .filter_map(|dst| host_of(dst).parse::<IpAddr>().ok())
-                        .filter_map(|ip| ctx.ips.get(&ip.to_string()).copied())
-                        .collect();
-                    if matched.is_empty() {
+                    let mut matched: BTreeSet<(&str, &str)> = BTreeSet::new();
+                    let mut unmatched = false;
+                    for dst in dsts {
+                        match host_of(dst)
+                            .parse::<IpAddr>()
+                            .ok()
+                            .and_then(|ip| ctx.ips.get(&ip.to_string()).copied())
+                        {
+                            Some(svc) => {
+                                matched.insert(svc);
+                            }
+                            None => {
+                                unmatched = true;
+                            }
+                        }
+                    }
+                    if matched.len() == 1 && !unmatched {
+                        let (sns, name) = matched.into_iter().next().expect("single service");
+                        service_target(sns, name, ns, dep, Resolution::Inferred, &mut leaves)
+                    } else {
                         let node = Node {
                             id: format!("ext:{authority}"),
                             kind: Kind::External,
@@ -483,43 +490,27 @@ pub fn build_with_diagnostics(
                         };
                         let id = node.id.clone();
                         leaves.entry(id.clone()).or_insert(node);
-                        vec![(id, true, Resolution::Unknown)]
-                    } else {
-                        matched
-                            .into_iter()
-                            .map(|(sns, name)| {
-                                service_target(
-                                    sns,
-                                    name,
-                                    ns,
-                                    dep,
-                                    Resolution::Inferred,
-                                    &mut leaves,
-                                )
-                            })
-                            .collect()
+                        (id, true, Resolution::Unknown)
                     }
                 }
             };
-            for (to, flagged, resolution) in targets {
-                if to == from {
-                    continue;
-                }
-                let weight = edges.entry((from.clone(), to)).or_insert(Weight {
-                    exchanges: 0,
-                    errors: 0,
-                    declared: flagged,
-                    resolution,
-                    authorities: BTreeSet::new(),
-                    origin_dsts: BTreeSet::new(),
-                });
-                weight.exchanges = weight.exchanges.saturating_add(*exchanges);
-                weight.errors = weight.errors.saturating_add(*errors);
-                weight.resolution = weight.resolution.min(resolution);
-                weight.authorities.insert(authority.to_string());
-                for dst in dsts {
-                    weight.origin_dsts.insert((*dst).to_string());
-                }
+            if to == from {
+                continue;
+            }
+            let weight = edges.entry((from.clone(), to)).or_insert(Weight {
+                exchanges: 0,
+                errors: 0,
+                declared: flagged,
+                resolution,
+                authorities: BTreeSet::new(),
+                origin_dsts: BTreeSet::new(),
+            });
+            weight.exchanges = weight.exchanges.saturating_add(*exchanges);
+            weight.errors = weight.errors.saturating_add(*errors);
+            weight.resolution = weight.resolution.min(resolution);
+            weight.authorities.insert(authority.to_string());
+            for dst in dsts {
+                weight.origin_dsts.insert((*dst).to_string());
             }
         }
     }
