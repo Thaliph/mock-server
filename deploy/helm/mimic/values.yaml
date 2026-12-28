@@ -243,14 +243,20 @@ metrics:
   serviceMonitor:
     enabled: auto
     interval: 30s
+    # Extra labels (for example release: kube-prometheus-stack) and annotations on the ServiceMonitor.
+    labels: {}
+    annotations: {}
   # Prometheus Operator PodMonitor (monitoring.coreos.com/v1).
   # auto (default): rendered when monitoring.coreos.com/v1/PodMonitor exists. true/false force it.
   # The bundled Prometheus does not read it.
   podMonitor:
     enabled: auto
     interval: 30s
+    # Extra labels (for example release: kube-prometheus-stack) and annotations on the PodMonitors.
+    labels: {}
+    annotations: {}
     # Namespaces the PodMonitors select pods in. any: true: a pod can be injected through a
-    # MimicWorkload alone.
+    # MimicWorkload alone. Set any: false when setting matchNames or matchLabels.
     namespaceSelector:
       any: true
 

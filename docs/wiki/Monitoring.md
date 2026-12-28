@@ -179,7 +179,7 @@ The Dynatrace Operator also changes your pods when they start. This is how the t
 | Value | Default | What it renders |
 |---|---|---|
 | `metrics.serviceMonitor.enabled` | `auto` | A ServiceMonitor `<release>-controller` for the controller's admin port (8081). `auto` renders it only when the `monitoring.coreos.com/v1/ServiceMonitor` CRD exists. |
-| `metrics.podMonitor.enabled` | `auto` | PodMonitors `<release>-sidecar` (the injected pods, port `mimic-admin` 15100) and `<release>-load` (the load generators). `auto` renders them only when the `monitoring.coreos.com/v1/PodMonitor` CRD exists. |
+| `metrics.podMonitor.enabled` | `auto` | PodMonitors `<release>-sidecar` (the injected pods, port `mimic-admin` 15100), `<release>-load` (the load generators), and `<release>-gateway` (the gateway pods). `auto` renders them only when the `monitoring.coreos.com/v1/PodMonitor` CRD exists. |
 | `valkey.metrics.enabled` | `false` | The Redis exporter next to Valkey (port 9121, a read-only ACL user). Enabling it restarts Valkey once. |
 
 `metrics.serviceMonitor.enabled` and `metrics.podMonitor.enabled` accept `auto`, `true`, or `false`. Any other value
@@ -188,8 +188,12 @@ fails the render.
 The PodMonitors select pods in **every namespace** by default (`metrics.podMonitor.namespaceSelector: {any: true}`),
 since a pod can be injected through a `MimicWorkload` alone. The Prometheus that reads them needs `list` and `watch`
 on `pods` in each namespace with injected pods (a ClusterRole, or a Role per namespace). Without that RBAC the
-namespace has no target and Prometheus logs forbidden errors. To narrow the scrape, set the selector with
-`matchNames` (or `matchLabels`) to the namespaces that run injected pods.
+namespace has no target and Prometheus logs forbidden errors. To narrow the scrape, set
+`metrics.podMonitor.namespaceSelector.any=false` together with `matchNames` or `matchLabels`: combining `any: true`
+with `matchNames` or `matchLabels` fails the render.
+
+If your Prometheus Operator filters monitors by labels (for example `release: kube-prometheus-stack`), set
+`metrics.serviceMonitor.labels` and `metrics.podMonitor.labels` (and optional `annotations`).
 
 ## The bundled Prometheus and Grafana
 
@@ -423,20 +427,35 @@ Use your own Prometheus and Grafana instead of the bundled stack for long retent
 ```bash
 helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version 1.0.0-beta.1.rc.1 -n mimic-system \
   --reset-then-reuse-values \
+  --set monitoring.prometheus.enabled=false \
+  --set monitoring.grafana.enabled=false \
   --set metrics.serviceMonitor.enabled=true \
+  --set metrics.serviceMonitor.labels.release=kube-prometheus-stack \
   --set metrics.podMonitor.enabled=true \
+  --set metrics.podMonitor.labels.release=kube-prometheus-stack \
+  --set 'networkPolicy.metricsNamespaceSelector.matchLabels.kubernetes\.io/metadata\.name=monitoring' \
   --set valkey.metrics.enabled=true \
   --set monitoring.dashboards.enabled=true \
   --set monitoring.dashboards.annotations.grafana_folder=Mimic
 ```
 
+- Set `metrics.serviceMonitor.labels` and `metrics.podMonitor.labels` to match your Prometheus Operator's
+  `serviceMonitorSelector` / `podMonitorSelector` (for example `release: kube-prometheus-stack`).
+- To keep bundled Grafana with an external Prometheus, set `monitoring.grafana.datasourceUrl` and
+  `monitoring.grafana.datasourceEgress`; disabling `monitoring.prometheus.enabled` without `datasourceUrl` fails
+  the render.
+- To restrict `PodMonitor` scraping to specific namespaces, set `metrics.podMonitor.namespaceSelector.any=false`
+  together with `matchNames` or `matchLabels`.
 - Set your Grafana dashboard sidecar to watch ConfigMaps with the label `grafana_dashboard: "1"` in the
-  `mimic-system` namespace. You can also import the five JSON files from `deploy/helm/mimic/dashboards/`
-  directly in the Grafana UI.
+  `mimic-system` namespace. You can also import the JSON files from `deploy/helm/mimic/dashboards/` directly in
+  the Grafana UI.
 - Give your Prometheus RBAC permissions to `list` and `watch` `pods` in the namespaces that `PodMonitor`
-  selects (all namespaces by default; narrow it with `metrics.podMonitor.namespaceSelector`).
-- Allow your Prometheus namespace in any NetworkPolicy to reach TCP port `8081` on the controller, port
-  `9121` on the Valkey exporter, and port `15100` on injected pods and gateway pods.
+  selects (all namespaces by default).
+- Set `networkPolicy.metricsNamespaceSelector` to match your Prometheus namespace so NetworkPolicies allow TCP
+  port `8081` on the controller, port `9121` on the Valkey exporter, and port `15100` on injected pods, load
+  generators, and gateway pods.
+- Verify discovery in Prometheus `/targets`: confirm `mimic-controller`, `mimic-sidecar`, `mimic-load`,
+  `mimic-gateway`, and `mimic-valkey` (when `valkey.metrics.enabled=true`) are `UP`.
 
 **Outside Kubernetes (standalone Grafana, Docker Compose, or VM):**
 

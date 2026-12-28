@@ -35,6 +35,14 @@ valkey.metrics.enabled.
       (dict "source" "__meta_kubernetes_pod_name" "target" "pod")
       (dict "source" "__meta_kubernetes_pod_label_mimic_platform_io_load_test" "target" "load_test")
       (dict "target" "job" "replacement" "mimic-load")))
+  (dict "name" (printf "%s-gateway" $rel) "job" "mimic-gateway"
+    "matchLabels" (dict) "exists" (list "mimic.platform.io/gateway") "port" "mimic-admin"
+    "interval" .Values.metrics.podMonitor.interval "namespaces" $podNamespaces
+    "relabel" (list
+      (dict "source" "__meta_kubernetes_namespace" "target" "namespace")
+      (dict "source" "__meta_kubernetes_pod_name" "target" "pod")
+      (dict "source" "__meta_kubernetes_pod_label_mimic_platform_io_gateway" "target" "gateway")
+      (dict "target" "job" "replacement" "mimic-gateway")))
 -}}
 {{- if .Values.valkey.metrics.enabled -}}
 {{- $targets = append $targets (dict "name" (printf "%s-valkey" $rel) "job" "mimic-valkey"
@@ -138,5 +146,15 @@ true
 
 {{- define "mimic.podMonitorEnabled" -}}
 {{- include "mimic.monitorEnabled" (dict "root" . "name" "metrics.podMonitor.enabled" "value" .Values.metrics.podMonitor.enabled "api" "monitoring.coreos.com/v1/PodMonitor") -}}
+{{- end -}}
+
+{{/*
+Reject contradictory metrics.podMonitor.namespaceSelector values combining any: true with matchNames or matchLabels (#978).
+*/}}
+{{- define "mimic.validatePodMonitorNamespaceSelector" -}}
+{{- $ns := .Values.metrics.podMonitor.namespaceSelector | default dict -}}
+{{- if and $ns.any (or $ns.matchNames $ns.matchLabels) -}}
+{{- fail "metrics.podMonitor.namespaceSelector cannot set any: true together with matchNames or matchLabels; set metrics.podMonitor.namespaceSelector.any=false when narrowing namespaces" -}}
+{{- end -}}
 {{- end -}}
 
