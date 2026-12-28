@@ -646,6 +646,8 @@ pub(crate) struct RouteExec<'a> {
     pub fallback_dst: SocketAddr,
     pub skip_faults_and_breaker: bool,
     pub stale_cluster_only: bool,
+    /// Why a fallback to the original destination is taken (`stale_view`, `mesh_off`, etc.).
+    pub fallback_reason: Option<&'static str>,
     pub allow_trusted_refusal: bool,
     pub strip_response_mimic: bool,
     pub filters: Option<&'a FiltersView>,
@@ -735,6 +737,9 @@ pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<Me
     let drawn = &exec.backend;
     let backend = &drawn.label;
     if framing::request(&mut exec.head, upstream_protocol, ended).is_none() {
+        if let Some(t) = exec.tracker.as_mut() {
+            t.decision("mesh_local", "sidecar_answer");
+        }
         return Ok(own_answer(
             router,
             exec.tracker,
@@ -798,6 +803,9 @@ pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<Me
             Plan::Original => None,
             Plan::AllEjected => {
                 drawn.opened(router, "all_ejected", 0);
+                if let Some(t) = exec.tracker.as_mut() {
+                    t.decision("mesh_local", "sidecar_answer");
+                }
                 return Ok(open_answer(
                     exec.env,
                     exec.tracker,
@@ -808,6 +816,9 @@ pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<Me
                 ));
             }
             Plan::Stop => {
+                if let Some(t) = exec.tracker.as_mut() {
+                    t.decision("mesh_local", "sidecar_answer");
+                }
                 return Ok(no_endpoint_answer(
                     exec.env,
                     exec.tracker,
@@ -829,6 +840,14 @@ pub(crate) async fn execute_route(mut exec: RouteExec<'_>) -> Result<Response<Me
         let upstream = pick.as_ref().map_or(dst, |p| p.endpoint().addr);
         if let Some(t) = exec.tracker.as_mut() {
             t.route(backend, upstream, tries);
+            if pick.is_some() {
+                t.decision("mesh_endpoint", "endpoint_selected");
+            } else {
+                t.decision(
+                    "mesh_fallback",
+                    exec.fallback_reason.unwrap_or("endpoints_unavailable"),
+                );
+            }
             t.tried();
         }
         let tried = try_once(
@@ -1336,6 +1355,7 @@ fn open_answer(
 ) -> Response<MeshBody> {
     if let Some(t) = tracker.as_mut() {
         t.backend(&backend.label);
+        t.decision("mesh_local", "sidecar_answer");
     }
     own_answer(
         env.router(),
@@ -1368,6 +1388,7 @@ fn aborted_answer(
         t.fault(fault::Kind::Abort {
             status: status.as_u16(),
         });
+        t.decision("mesh_local", "sidecar_answer");
     }
     own_answer(
         env.router(),
@@ -1392,12 +1413,15 @@ async fn delay_call(ms: u64, bounds: Bounds<'_>) -> Result<(), Kind> {
 
 fn no_endpoint_answer(
     env: &MeshEnv,
-    tracker: Option<Tracker>,
+    mut tracker: Option<Tracker>,
     service: &str,
     route: &str,
     backend: &str,
     began: Instant,
 ) -> Response<MeshBody> {
+    if let Some(t) = tracker.as_mut() {
+        t.decision("mesh_local", "sidecar_answer");
+    }
     own_answer(
         env.router(),
         tracker,
@@ -1730,7 +1754,10 @@ impl Serving {
         let began = Instant::now();
         if req.method() == Method::CONNECT || (http1 && req.headers().contains_key(header::UPGRADE))
         {
-            let (tracker, _) = Tracker::start(&self.ctx, label, self.tap.as_ref(), req);
+            let (mut tracker, _) = Tracker::start(&self.ctx, label, self.tap.as_ref(), req);
+            let (view_etag, view_age_ms) = self.mesh.view_snapshot();
+            tracker.view(view_etag, view_age_ms);
+            tracker.decision("mesh_local", "sidecar_answer");
             return Ok(own_answer(
                 self.mesh.router(),
                 Some(tracker),
@@ -1746,8 +1773,19 @@ impl Serving {
             strip_hop_by_hop(req.headers_mut(), true);
         }
         let (mut tracker, req) = Tracker::start(&self.ctx, label, self.tap.as_ref(), req);
+        let (view_etag, view_age_ms) = self.mesh.view_snapshot();
+        tracker.view(view_etag, view_age_ms);
         let (head, body) = req.into_parts();
-        let direct = self.mesh.stale() || self.mesh.off();
+        let stale = self.mesh.stale();
+        let off = self.mesh.off();
+        let direct = stale || off;
+        let fallback_reason = if off {
+            Some("mesh_off")
+        } else if stale {
+            Some("stale_view")
+        } else {
+            None
+        };
         let routed = if direct { None } else { self.backend.routed() };
         let fields = (!direct && (routed.is_some() || self.backend.retry.has_faults()))
             .then(|| field_list(&head));
@@ -1779,6 +1817,7 @@ impl Serving {
                         fallback_dst: self.ctx.dst,
                         skip_faults_and_breaker: false,
                         stale_cluster_only: false,
+                        fallback_reason: None,
                         allow_trusted_refusal: self.origin.is_none(),
                         strip_response_mimic: false,
                         filters: view.rules[rule].filters.as_ref(),
@@ -1801,6 +1840,7 @@ impl Serving {
                         route = &view.name;
                         tracker.matched(route, rule);
                     }
+                    tracker.decision("mesh_local", "sidecar_answer");
                     return Ok(own_answer(
                         self.mesh.router(),
                         Some(tracker),
@@ -1826,6 +1866,7 @@ impl Serving {
             fallback_dst: self.ctx.dst,
             skip_faults_and_breaker: direct,
             stale_cluster_only: direct,
+            fallback_reason,
             allow_trusted_refusal: self.origin.is_none(),
             strip_response_mimic: false,
             filters: None,

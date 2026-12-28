@@ -386,6 +386,7 @@ async fn route_inner(
             fallback_dst: dst,
             skip_faults_and_breaker: false,
             stale_cluster_only,
+            fallback_reason: None,
             allow_trusted_refusal: true,
             strip_response_mimic: true,
             filters: rule_view.filters.as_ref(),
