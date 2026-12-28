@@ -22,7 +22,8 @@ use bytes::Bytes;
 use common::capture_logs;
 use common::gateway_rig::{
     BIN, client_ports, closed, connect, free_port, local, non_special_local_ip, server_connections,
-    server_holds, server_is_stalled, server_queues_by_peer, server_socket_queues, server_stalled,
+    server_holds, server_is_stalled, server_queues_by_peer, server_socket_queues_for,
+    server_stalled,
 };
 use common::h2_frames::{self, DATA, END_HEADERS, END_STREAM, HEADERS};
 use http_body_util::{BodyExt, Full};
@@ -209,15 +210,20 @@ impl PumpState {
 
 /// Pumps `CAP` non-blocking sockets in rounds until every socket stalls (`WouldBlock` or
 /// `WriteGated`-paused) and both kernel queues (`tx_queue > 0 && rx_queue > 0`) are non-empty.
-fn open_stalled(port: u16, held: Held) -> Vec<TcpStream> {
-    let mut states: Vec<PumpState> = (0..CAP).map(|_| PumpState::new(port, held)).collect();
+/// Returns `(streams, peer_closed_count, elapsed)`.
+fn open_stalled(port: u16, held: Held) -> (Vec<TcpStream>, usize, Duration) {
+    let start = Instant::now();
+    let states: Vec<PumpState> = (0..CAP).map(|_| PumpState::new(port, held)).collect();
+    let peers: Vec<u16> = states.iter().map(|s| s.peer_port).collect();
+    let mut states = states;
+    let mut peer_closed = 0usize;
+    let mut last_check = Instant::now();
     // Each 404 runs PR 3's edge checks, Tracker, metrics and access line: CI stalls in ~20 s, a
     // 2-CPU machine needs ~50 s.
-    let deadline = Instant::now() + Duration::from_secs(90);
+    let deadline = start + Duration::from_secs(90);
     while Instant::now() < deadline {
         let queues = matches!(held, Held::H2Stalled).then(|| server_queues_by_peer(port));
         let mut wrote_any = false;
-        let mut peer_closed = false;
         let rounds = match held {
             Held::Pipelined => 4,
             Held::H2Stalled => 1,
@@ -235,7 +241,7 @@ fn open_stalled(port: u16, held: Held) -> Vec<TcpStream> {
                 state.refill(held);
                 match state.stream.write(&state.pending[state.pos..]) {
                     Ok(0) => {
-                        peer_closed = true;
+                        peer_closed += 1;
                         break;
                     }
                     Ok(n) => {
@@ -245,33 +251,38 @@ fn open_stalled(port: u16, held: Held) -> Vec<TcpStream> {
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_) => {
-                        peer_closed = true;
+                        peer_closed += 1;
                         break;
                     }
                 }
             }
-            if peer_closed {
-                break;
-            }
         }
-        if peer_closed {
-            return states.into_iter().map(|s| s.stream).collect();
+        if peer_closed > 0 {
+            return (
+                states.into_iter().map(|s| s.stream).collect(),
+                peer_closed,
+                start.elapsed(),
+            );
         }
         if matches!(held, Held::H2Stalled) && wrote_any {
             std::thread::sleep(Duration::from_millis(25));
         }
-        if !wrote_any {
-            // Give hyper a moment to answer the latest batch so server tx_queue fills too.
-            std::thread::sleep(Duration::from_millis(50));
-            // Each socket, not the sum: on 2 CPUs some pipelined sockets fill their queues seconds
-            // after the others.
-            if server_is_stalled(port, CAP) {
+        if !wrote_any || last_check.elapsed() >= Duration::from_millis(250) {
+            if !wrote_any {
+                // Give hyper a moment to answer the latest batch so server tx_queue fills too.
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            last_check = Instant::now();
+            if server_is_stalled(port, &peers) {
                 break;
             }
         }
     }
-    server_stalled(port, CAP, Duration::from_secs(10));
-    states.into_iter().map(|s| s.stream).collect()
+    (
+        states.into_iter().map(|s| s.stream).collect(),
+        peer_closed,
+        start.elapsed(),
+    )
 }
 
 /// `VmRSS` and `VmHWM` of `pid`, in bytes.
@@ -349,53 +360,159 @@ fn pod_gateway(port: u16) -> (Process, bool) {
     process
 }
 
-/// One run: the cap of connections held as `held`; returns the base RSS and the memory per held
-/// connection (cgroup `memory.current` when scoped, else RSS + kernel socket queues).
-fn run(held: Held) -> (u64, u64) {
+/// Total user + kernel CPU time of `pid` in milliseconds from `/proc/<pid>/stat`.
+fn cpu_time_ms(pid: u32) -> u64 {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return 0;
+    };
+    let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+        return 0;
+    };
+    let mut fields = after_comm.split_whitespace();
+    // After `)` the fields start at index 3 (`state`), so utime is 14 (skip 11) and stime is 15.
+    let utime: u64 = fields.nth(11).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let stime: u64 = fields.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    static CLK_TCK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let hz = *CLK_TCK.get_or_init(|| {
+        std::process::Command::new("getconf")
+            .arg("CLK_TCK")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(100)
+    });
+    utime.saturating_add(stime).saturating_mul(1000) / hz
+}
+
+/// Prints a structured repetition line and appends it to `$MIMIC_GW_BUDGET_LOG_DIR/<tag>-rep-<rep>.log`
+/// when set, preserving failure logs across reruns.
+fn record_rep_log(tag: &str, rep: usize, line: &str) {
+    println!("{line}");
+    if let Ok(dir) = std::env::var("MIMIC_GW_BUDGET_LOG_DIR")
+        && !dir.is_empty()
+    {
+        let path = std::path::Path::new(&dir).join(format!("{tag}-rep-{rep}.log"));
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+}
+
+fn budget_reps() -> usize {
+    std::env::var("MIMIC_GW_BUDGET_REPS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(1)
+}
+
+/// One run split into four explicit phases (`setup`, `cap`, `memory`, `close_deadline`).
+/// Returns `(base_rss, per_connection_bytes)`.
+fn run(held: Held, rep: usize) -> (u64, u64) {
+    let tag = format!("gw_19_{held:?}").to_lowercase();
     let port = free_port();
-    let (gateway, scoped) = pod_gateway(port);
+    let (mut gateway, scoped) = pod_gateway(port);
+    let admin = gateway.admin_addr();
     // The allocator and the runtime settle after the first `/readyz`.
     std::thread::sleep(Duration::from_millis(300));
     let (base, _) = rss(gateway.pid());
     let base_cg = scoped.then(|| cgroup_mem(gateway.pid()));
+    let cpu_before = cpu_time_ms(gateway.pid());
 
-    let open = match held {
+    // Phase 1: setup (confirm 512 active connections in kernel and /metrics, and stalls if stalled).
+    let (open, peer_closed, setup_elapsed) = match held {
         Held::Pipelined | Held::H2Stalled => open_stalled(port, held),
         Held::Head | Held::Preface | Held::Stream => {
+            let start = Instant::now();
             let bytes = held.fixed_bytes();
             let mut open: Vec<TcpStream> = Vec::with_capacity(CAP);
             for _ in 0..CAP {
                 let mut c = connect(port);
-                c.write_all(&bytes).expect("the bytes are sent");
+                c.write_all(&bytes).expect("phase=setup: bytes sent");
                 open.push(c);
             }
             server_holds(port, &client_ports(&open), Duration::from_secs(30));
-            open
+            (open, 0, start.elapsed())
         }
     };
+    let peers = client_ports(&open);
+    if matches!(held, Held::Pipelined | Held::H2Stalled)
+        && let Err(snap) = server_stalled(port, &peers, Duration::from_secs(10))
+    {
+        let (active, accepted, refused) = gateway_conn_metrics(admin);
+        let (now, peak) = rss(gateway.pid());
+        let cpu_ms = cpu_time_ms(gateway.pid()).saturating_sub(cpu_before);
+        let msg = format!(
+            "phase=setup FAILED {held:?} rep={rep}: elapsed={:.2}s peer_closed={peer_closed} \
+             snap={snap:?} active={active} accepted={accepted} refused={refused} \
+             rss_kib={} peak_kib={} cpu_ms={cpu_ms}",
+            setup_elapsed.as_secs_f64(),
+            now >> 10,
+            peak >> 10,
+        );
+        record_rep_log(&tag, rep, &msg);
+        panic!("{msg}");
+    }
     std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(
-        server_connections(port, &client_ports(&open)),
-        CAP,
-        "{held:?}: a connection closed (gateway OOM-killed?)"
-    );
-    let (now, peak) = rss(gateway.pid());
-    let now_cg = scoped.then(|| cgroup_mem(gateway.pid()));
-    let (sum_tx, sum_rx) = server_socket_queues(port);
+    let kernel_open = server_connections(port, &peers);
+    let (active, accepted, refused) = gateway_conn_metrics(admin);
+    if kernel_open != CAP || active != CAP as u64 || accepted != CAP as u64 || refused != 0 {
+        let msg = format!(
+            "phase=setup FAILED {held:?} rep={rep}: expected 512 active/accepted and 0 refused, \
+             got kernel={kernel_open} active={active} accepted={accepted} refused={refused} \
+             peer_closed={peer_closed}"
+        );
+        record_rep_log(&tag, rep, &msg);
+        panic!("{msg}");
+    }
 
+    // Phase 2: cap enforcement (513th connection closed at accept, refused counter increments).
     let mut over = connect(port);
     over.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     assert!(
         closed(&mut over),
-        "{held:?}: the connection over the cap is open"
+        "phase=cap {held:?} rep={rep}: 513th connection remained open"
     );
+    let cap_deadline = Instant::now() + Duration::from_secs(2);
+    let mut cap_metrics = gateway_conn_metrics(admin);
+    while Instant::now() < cap_deadline {
+        cap_metrics = gateway_conn_metrics(admin);
+        if cap_metrics.2 == 1 && cap_metrics.0 == CAP as u64 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if cap_metrics.0 != CAP as u64 || cap_metrics.2 != 1 {
+        let msg = format!(
+            "phase=cap FAILED {held:?} rep={rep}: expected active=512 refused=1, \
+             got active={} accepted={} refused={}",
+            cap_metrics.0, cap_metrics.1, cap_metrics.2
+        );
+        record_rep_log(&tag, rep, &msg);
+        panic!("{msg}");
+    }
+
+    // Phase 3: memory accounting + structured diagnostic log.
+    let (now, peak) = rss(gateway.pid());
+    let now_cg = scoped.then(|| cgroup_mem(gateway.pid()));
+    let (sum_tx, sum_rx) = server_socket_queues_for(port, &peers);
+    let cpu_ms = cpu_time_ms(gateway.pid()).saturating_sub(cpu_before);
 
     let (budget_peak, per) = if let (Some(base_cg), Some(now_cg)) = (base_cg, now_cg) {
         let per = now_cg.current.saturating_sub(base_cg.current) / CAP as u64;
-        println!(
-            "gw_19 budget {held:?} (scoped: true): base RSS {} KiB, RSS {} KiB, peak RSS {} KiB, \
-             cg base {} KiB, cg now {} KiB, cg peak {} KiB, cg sock {} KiB, cg anon {} KiB, \
-             queues tx={} KiB rx={} KiB, {} B/conn",
+        let line = format!(
+            "gw_19 budget {held:?} rep={rep} (scoped: true): setup={:.2}s base_rss={} KiB, \
+             rss={} KiB, peak_rss={} KiB, cg_base={} KiB, cg_now={} KiB, cg_peak={} KiB, \
+             cg_sock={} KiB, cg_anon={} KiB, queues_tx={} KiB, queues_rx={} KiB, \
+             per_conn={} B, cpu_ms={cpu_ms}, active={}, accepted={}, refused={}",
+            setup_elapsed.as_secs_f64(),
             base >> 10,
             now >> 10,
             peak >> 10,
@@ -406,11 +523,15 @@ fn run(held: Held) -> (u64, u64) {
             now_cg.anon >> 10,
             sum_tx >> 10,
             sum_rx >> 10,
-            per
+            per,
+            cap_metrics.0,
+            cap_metrics.1,
+            cap_metrics.2,
         );
+        record_rep_log(&tag, rep, &line);
         assert!(
             now_cg.current < LIMIT / 4 * 3 && now_cg.peak < LIMIT / 4 * 3,
-            "{held:?}: cgroup memory now={} KiB peak={} KiB over 75% of the limit",
+            "phase=memory {held:?} rep={rep}: cgroup memory now={} KiB peak={} KiB over 75% of limit",
             now_cg.current >> 10,
             now_cg.peak >> 10
         );
@@ -419,30 +540,59 @@ fn run(held: Held) -> (u64, u64) {
         let with_queues = now + sum_tx + sum_rx;
         let peak_with_queues = peak + sum_tx + sum_rx;
         let per = with_queues.saturating_sub(base) / CAP as u64;
-        println!(
-            "gw_19 budget {held:?} (scoped: false): base RSS {} KiB, RSS {} KiB, peak RSS {} KiB, \
-             queues tx={} KiB rx={} KiB, {} B/conn",
+        let line = format!(
+            "gw_19 budget {held:?} rep={rep} (scoped: false): setup={:.2}s base_rss={} KiB, \
+             rss={} KiB, peak_rss={} KiB, queues_tx={} KiB, queues_rx={} KiB, \
+             per_conn={} B, cpu_ms={cpu_ms}, active={}, accepted={}, refused={}",
+            setup_elapsed.as_secs_f64(),
             base >> 10,
             now >> 10,
             peak >> 10,
             sum_tx >> 10,
             sum_rx >> 10,
-            per
+            per,
+            cap_metrics.0,
+            cap_metrics.1,
+            cap_metrics.2,
         );
+        record_rep_log(&tag, rep, &line);
         (peak_with_queues, per)
     };
     assert!(
         budget_peak < LIMIT / 4 * 3,
-        "{held:?}: peak memory {} KiB over 75% of the limit",
+        "phase=memory {held:?} rep={rep}: peak memory {} KiB over 75% of limit",
         budget_peak >> 10
     );
+
+    // Phase 4: close deadline (all held connections drain to 0 within 5 s).
     drop(open);
+    let close_deadline = Instant::now() + Duration::from_secs(5);
+    let mut drained = false;
+    while Instant::now() < close_deadline {
+        let (a, _, _) = gateway_conn_metrics(admin);
+        if server_connections(port, &peers) == 0 && a == 0 {
+            drained = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if !drained {
+        let (a, acc, refu) = gateway_conn_metrics(admin);
+        let msg = format!(
+            "phase=close_deadline FAILED {held:?} rep={rep}: kernel={} active={a} \
+             accepted={acc} refused={refu}",
+            server_connections(port, &peers)
+        );
+        record_rep_log(&tag, rep, &msg);
+        panic!("{msg}");
+    }
     (base, per)
 }
 
 #[test]
 fn gw_19_the_cap_of_held_connections_fits_the_memory_budget() {
     let _logs = capture_logs();
+    let reps = budget_reps();
     for held in [
         Held::Head,
         Held::Preface,
@@ -450,12 +600,18 @@ fn gw_19_the_cap_of_held_connections_fits_the_memory_budget() {
         Held::Pipelined,
         Held::H2Stalled,
     ] {
-        let (base, per) = run(held);
-        assert!(base <= BASE, "{held:?}: base RSS {} KiB", base >> 10);
-        assert!(
-            per <= PER_CONNECTION,
-            "{held:?}: {per} B per held connection"
-        );
+        for rep in 1..=reps {
+            let (base, per) = run(held, rep);
+            assert!(
+                base <= BASE,
+                "phase=memory {held:?} rep={rep}: base RSS {} KiB",
+                base >> 10
+            );
+            assert!(
+                per <= PER_CONNECTION,
+                "phase=memory {held:?} rep={rep}: {per} B per held connection"
+            );
+        }
     }
 }
 
@@ -482,10 +638,18 @@ fn gateway_conn_metrics(admin: SocketAddr) -> (u64, u64, u64) {
         "direction=\"gateway\"",
     )
     .expect("phase=metrics: missing mimic_proxy_active_connections{direction=\"gateway\"}");
-    let accepted = scrape_metric(&body, "mimic_gateway_connections_total", "result=\"accepted\"")
-        .expect("phase=metrics: missing mimic_gateway_connections_total{result=\"accepted\"}");
-    let refused = scrape_metric(&body, "mimic_gateway_connections_total", "result=\"refused\"")
-        .expect("phase=metrics: missing mimic_gateway_connections_total{result=\"refused\"}");
+    let accepted = scrape_metric(
+        &body,
+        "mimic_gateway_connections_total",
+        "result=\"accepted\"",
+    )
+    .expect("phase=metrics: missing mimic_gateway_connections_total{result=\"accepted\"}");
+    let refused = scrape_metric(
+        &body,
+        "mimic_gateway_connections_total",
+        "result=\"refused\"",
+    )
+    .expect("phase=metrics: missing mimic_gateway_connections_total{result=\"refused\"}");
     (active, accepted, refused)
 }
 
@@ -523,7 +687,9 @@ fn gw_19_cap_enforcement_confirms_512_active_before_refusing_513th() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let (active, accepted, refused) = gateway_conn_metrics(admin);
-    panic!("phase=cap: expected active=512 accepted=512 refused=1, got active={active} accepted={accepted} refused={refused}");
+    panic!(
+        "phase=cap: expected active=512 accepted=512 refused=1, got active={active} accepted={accepted} refused={refused}"
+    );
 }
 
 #[test]
@@ -599,7 +765,14 @@ fn gw_59_routing_reserve_stays_within_256mi_cgroup() {
         eprintln!("gw_59 skipped: no non-special local IP on host");
         return;
     };
+    let reps = budget_reps();
+    for rep in 1..=reps {
+        run_gw59(host_ip, rep);
+    }
+}
 
+fn run_gw59(host_ip: std::net::IpAddr, rep: usize) {
+    let tag = "gw_59";
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -749,25 +922,59 @@ fn gw_59_routing_reserve_stays_within_256mi_cgroup() {
 
     let (base_rss, _) = rss(gateway.pid());
     let base_cg = scoped.then(|| cgroup_mem(gateway.pid()));
+    let cpu_before = cpu_time_ms(gateway.pid());
     assert!(
         base_rss <= BASE,
-        "gw_59 base RSS {} KiB > 48 MiB",
+        "phase=memory gw_59 rep={rep}: base RSS {} KiB > 48 MiB",
         base_rss >> 10
     );
 
-    // Open 512 H2 connections first to measure the connection share before routing streams.
+    // Phase 1: setup (open 512 H2 connections and confirm in kernel and /metrics).
     let mut conns: Vec<TcpStream> = Vec::with_capacity(CAP);
     for _ in 0..CAP {
         let mut c = connect(port);
         c.write_all(&h2_frames::client_start()).unwrap();
         conns.push(c);
     }
-    server_holds(port, &client_ports(&conns), Duration::from_secs(20));
+    let peers = client_ports(&conns);
+    server_holds(port, &peers, Duration::from_secs(20));
+    let (active, accepted, refused) = gateway_conn_metrics(admin);
+    if active != CAP as u64 || accepted != CAP as u64 || refused != 0 {
+        let msg = format!(
+            "phase=setup FAILED gw_59 rep={rep}: expected active=512 accepted=512 refused=0, \
+             got active={active} accepted={accepted} refused={refused}"
+        );
+        record_rep_log(tag, rep, &msg);
+        panic!("{msg}");
+    }
+
+    // Phase 2: cap enforcement (513th connection closed at accept, refused counter increments).
     let mut extra = connect(port);
+    extra
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
     assert!(
         closed(&mut extra),
-        "gw_59: 513th connection was not closed at accept"
+        "phase=cap gw_59 rep={rep}: 513th connection was not closed at accept"
     );
+    let cap_deadline = Instant::now() + Duration::from_secs(2);
+    let mut cap_metrics = gateway_conn_metrics(admin);
+    while Instant::now() < cap_deadline {
+        cap_metrics = gateway_conn_metrics(admin);
+        if cap_metrics.2 == 1 && cap_metrics.0 == CAP as u64 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if cap_metrics.0 != CAP as u64 || cap_metrics.2 != 1 {
+        let msg = format!(
+            "phase=cap FAILED gw_59 rep={rep}: expected active=512 refused=1, \
+             got active={} accepted={} refused={}",
+            cap_metrics.0, cap_metrics.1, cap_metrics.2
+        );
+        record_rep_log(tag, rep, &msg);
+        panic!("{msg}");
+    }
 
     std::thread::sleep(Duration::from_millis(200));
     let (conn_rss, _) = rss(gateway.pid());
@@ -819,23 +1026,27 @@ fn gw_59_routing_reserve_stays_within_256mi_cgroup() {
     assert_eq!(
         backend_seen.load(Ordering::SeqCst),
         CAP,
-        "gw_59 expected 512 in-flight routed requests at backend"
+        "phase=setup gw_59 rep={rep}: expected 512 in-flight routed requests at backend"
     );
     assert_eq!(
-        server_connections(port, &client_ports(&conns)),
+        server_connections(port, &peers),
         CAP,
-        "gw_59 connections dropped"
+        "phase=setup gw_59 rep={rep}: connections dropped"
     );
 
+    // Phase 3: memory accounting + structured diagnostic log.
     let (now_rss, peak_rss) = rss(gateway.pid());
     let now_cg = scoped.then(|| cgroup_mem(gateway.pid()));
+    let (sum_tx, sum_rx) = server_socket_queues_for(port, &peers);
+    let cpu_ms = cpu_time_ms(gateway.pid()).saturating_sub(cpu_before);
     if let (Some(base_c), Some(conn_c), Some(now_c)) = (base_cg, conn_cg, now_cg) {
         let routing_delta = now_c.current.saturating_sub(conn_c.current);
         let per_conn_total = now_c.current.saturating_sub(BASE) / CAP as u64;
-        println!(
-            "gw_59 budget (scoped: true): cg_base={} MiB, cg_conn={} MiB, cg_now={} MiB, \
+        let line = format!(
+            "gw_59 budget rep={rep} (scoped: true): cg_base={} MiB, cg_conn={} MiB, cg_now={} MiB, \
              cg_peak={} MiB, cg_anon={} MiB, rss={} MiB, peak_rss={} MiB, \
-             routing_delta={} KiB, per_conn_over_48m={} KiB, mirrors={}",
+             queues_tx={} KiB, queues_rx={} KiB, routing_delta={} KiB, per_conn_over_48m={} KiB, \
+             mirrors={}, cpu_ms={cpu_ms}, active={}, accepted={}, refused={}",
             base_c.current >> 20,
             conn_c.current >> 20,
             now_c.current >> 20,
@@ -843,46 +1054,88 @@ fn gw_59_routing_reserve_stays_within_256mi_cgroup() {
             now_c.anon >> 20,
             now_rss >> 20,
             peak_rss >> 20,
+            sum_tx >> 10,
+            sum_rx >> 10,
             routing_delta >> 10,
             per_conn_total >> 10,
             mirror_seen.load(Ordering::SeqCst),
+            cap_metrics.0,
+            cap_metrics.1,
+            cap_metrics.2,
         );
+        record_rep_log(tag, rep, &line);
         assert!(
             now_c.current < HARD_LIMIT && now_c.peak < HARD_LIMIT,
-            "gw_59 cgroup memory now={} MiB peak={} MiB >= 240 MiB",
+            "phase=memory gw_59 rep={rep}: cgroup memory now={} MiB peak={} MiB >= 240 MiB",
             now_c.current >> 20,
             now_c.peak >> 20
         );
         assert!(
             now_c.current < LIMIT / 4 * 3,
-            "gw_59 cgroup memory now={} MiB >= 192 MiB target",
+            "phase=memory gw_59 rep={rep}: cgroup memory now={} MiB >= 192 MiB target",
             now_c.current >> 20
         );
         assert!(
             per_conn_total <= PER_CONNECTION,
-            "gw_59 per-connection over 48 MiB base {} KiB > 384 KiB",
+            "phase=memory gw_59 rep={rep}: per-connection over 48 MiB base {} KiB > 384 KiB",
             per_conn_total >> 10
         );
     } else {
         let routing_delta = now_rss.saturating_sub(conn_rss);
         let per_conn_total = now_rss.saturating_sub(BASE) / CAP as u64;
-        println!(
-            "gw_59 budget (scoped: false): base_rss={} MiB, conn_rss={} MiB, now_rss={} MiB, \
-             peak_rss={} MiB, routing_delta={} KiB, per_conn_over_48m={} KiB, mirrors={}",
+        let line = format!(
+            "gw_59 budget rep={rep} (scoped: false): base_rss={} MiB, conn_rss={} MiB, now_rss={} MiB, \
+             peak_rss={} MiB, queues_tx={} KiB, queues_rx={} KiB, routing_delta={} KiB, \
+             per_conn_over_48m={} KiB, mirrors={}, cpu_ms={cpu_ms}, active={}, accepted={}, refused={}",
             base_rss >> 20,
             conn_rss >> 20,
             now_rss >> 20,
             peak_rss >> 20,
+            sum_tx >> 10,
+            sum_rx >> 10,
             routing_delta >> 10,
             per_conn_total >> 10,
             mirror_seen.load(Ordering::SeqCst),
+            cap_metrics.0,
+            cap_metrics.1,
+            cap_metrics.2,
         );
-        assert!(peak_rss < HARD_LIMIT);
-        assert!(per_conn_total <= PER_CONNECTION);
+        record_rep_log(tag, rep, &line);
+        assert!(
+            peak_rss < HARD_LIMIT,
+            "phase=memory gw_59 rep={rep}: peak_rss={} MiB >= 240 MiB",
+            peak_rss >> 20
+        );
+        assert!(
+            per_conn_total <= PER_CONNECTION,
+            "phase=memory gw_59 rep={rep}: per-connection over 48 MiB base {} KiB > 384 KiB",
+            per_conn_total >> 10
+        );
     }
 
+    // Phase 4: close deadline (all held connections drain to 0 within 5 s).
     release.notify_waiters();
     drop(conns);
+    let close_deadline = Instant::now() + Duration::from_secs(5);
+    let mut drained = false;
+    while Instant::now() < close_deadline {
+        let (a, _, _) = gateway_conn_metrics(admin);
+        if server_connections(port, &peers) == 0 && a == 0 {
+            drained = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if !drained {
+        let (a, acc, refu) = gateway_conn_metrics(admin);
+        let msg = format!(
+            "phase=close_deadline FAILED gw_59 rep={rep}: kernel={} active={a} \
+             accepted={acc} refused={refu}",
+            server_connections(port, &peers)
+        );
+        record_rep_log(tag, rep, &msg);
+        panic!("{msg}");
+    }
     drop(gateway);
     drop(rt);
 }
