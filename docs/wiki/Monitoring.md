@@ -189,8 +189,8 @@ The PodMonitors select pods in **every namespace** by default (`metrics.podMonit
 since a pod can be injected through a `MimicWorkload` alone. The Prometheus that reads them needs `list` and `watch`
 on `pods` in each namespace with injected pods (a ClusterRole, or a Role per namespace). Without that RBAC the
 namespace has no target and Prometheus logs forbidden errors. To narrow the scrape, set
-`metrics.podMonitor.namespaceSelector.any=false` together with `matchNames` or `matchLabels`: combining `any: true`
-with `matchNames` or `matchLabels` fails the render.
+`metrics.podMonitor.namespaceSelector.any=false` together with `matchNames`: combining `any: true`
+with `matchNames` fails the render, and `matchLabels` is not supported by Prometheus Operator `NamespaceSelector`.
 
 If your Prometheus Operator filters monitors by labels (for example `release: kube-prometheus-stack`), set
 `metrics.serviceMonitor.labels` and `metrics.podMonitor.labels` (and optional `annotations`).
@@ -445,7 +445,7 @@ helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version 1.0.0-beta.1.rc.
   `monitoring.grafana.datasourceEgress`; disabling `monitoring.prometheus.enabled` without `datasourceUrl` fails
   the render.
 - To restrict `PodMonitor` scraping to specific namespaces, set `metrics.podMonitor.namespaceSelector.any=false`
-  together with `matchNames` or `matchLabels`.
+  together with `matchNames` (`matchLabels` is not supported by Prometheus Operator `NamespaceSelector`).
 - Set your Grafana dashboard sidecar to watch ConfigMaps with the label `grafana_dashboard: "1"` in the
   `mimic-system` namespace. You can also import the JSON files from `deploy/helm/mimic/dashboards/` directly in
   the Grafana UI.

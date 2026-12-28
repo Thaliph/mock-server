@@ -153,8 +153,11 @@ Reject contradictory metrics.podMonitor.namespaceSelector values combining any: 
 */}}
 {{- define "mimic.validatePodMonitorNamespaceSelector" -}}
 {{- $ns := .Values.metrics.podMonitor.namespaceSelector | default dict -}}
-{{- if and $ns.any (or $ns.matchNames $ns.matchLabels) -}}
-{{- fail "metrics.podMonitor.namespaceSelector cannot set any: true together with matchNames or matchLabels; set metrics.podMonitor.namespaceSelector.any=false when narrowing namespaces" -}}
+{{- if $ns.matchLabels -}}
+{{- fail "metrics.podMonitor.namespaceSelector does not support matchLabels (Prometheus Operator NamespaceSelector supports only any and matchNames)" -}}
+{{- end -}}
+{{- if and $ns.any $ns.matchNames -}}
+{{- fail "metrics.podMonitor.namespaceSelector cannot set any: true together with matchNames; set metrics.podMonitor.namespaceSelector.any=false when narrowing namespaces" -}}
 {{- end -}}
 {{- end -}}
 

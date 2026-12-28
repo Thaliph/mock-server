@@ -429,12 +429,16 @@ mon_17 "$tmp/prom-novalkey.yaml" "mimic-controller mimic-sidecar mimic-load mimi
 render --set monitoring.prometheus.enabled=true > "$tmp/prom-only.yaml"
 mon_17 "$tmp/prom-only.yaml" "mimic-controller mimic-sidecar mimic-load mimic-gateway" no
 
-# #978: combining metrics.podMonitor.namespaceSelector.any=true with matchNames or matchLabels fails render.
+# #978: matchLabels is unsupported by PodMonitor NamespaceSelector; any: true + matchNames fails render.
 if render --set metrics.podMonitor.enabled=true --set 'metrics.podMonitor.namespaceSelector.matchNames[0]=demo' > /dev/null 2>&1; then
   fail "mon_01: namespaceSelector combining any: true and matchNames should fail"
 fi
 if render --set metrics.podMonitor.enabled=true --set 'metrics.podMonitor.namespaceSelector.matchLabels.env=dev' > /dev/null 2>&1; then
-  fail "mon_01: namespaceSelector combining any: true and matchLabels should fail"
+  fail "mon_01: namespaceSelector with matchLabels (any: true) should fail"
+fi
+if render --set metrics.podMonitor.enabled=true --set metrics.podMonitor.namespaceSelector.any=false \
+  --set 'metrics.podMonitor.namespaceSelector.matchLabels.env=dev' > /dev/null 2>&1; then
+  fail "mon_01: namespaceSelector with matchLabels (any: false) should fail"
 fi
 render --set metrics.podMonitor.enabled=true --set metrics.podMonitor.namespaceSelector.any=false \
   --set 'metrics.podMonitor.namespaceSelector.matchNames[0]=demo' > "$tmp/pm-narrow.yaml"
@@ -442,7 +446,7 @@ render --set metrics.podMonitor.enabled=true --set metrics.podMonitor.namespaceS
   || fail "mon_01: narrowed PodMonitor still sets any: true"
 [[ $(yq -r 'select(.kind == "PodMonitor" and .metadata.name == "mimic-sidecar") | .spec.namespaceSelector.matchNames[0]' "$tmp/pm-narrow.yaml") == "demo" ]] \
   || fail "mon_01: narrowed PodMonitor missing matchNames demo"
-echo "mon_01: contradictory podMonitor.namespaceSelector fails (#978)"
+echo "mon_01: invalid/contradictory podMonitor.namespaceSelector fails (#978)"
 
 # #980: custom labels and annotations propagate to ServiceMonitor and all PodMonitors.
 render --set metrics.serviceMonitor.enabled=true --set metrics.podMonitor.enabled=true --set valkey.metrics.enabled=true \
