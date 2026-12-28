@@ -393,7 +393,19 @@ async fn mtl_58_a_refused_watch_stops_no_view_and_starts_again_with_the_permissi
     cluster.lock().unwrap().refused = true;
     cluster.lock().unwrap().pods = vec![metadata("a", "a1")];
     let hub = hub(MeshConfig::default());
-    synced(&hub);
+    // Sync all watches except pods so the refused pod watch is the only missing list.
+    hub.feed_services(Event::Init);
+    hub.feed_services(Event::InitDone);
+    hub.feed_slices(Event::Init);
+    hub.feed_slices(Event::InitDone);
+    hub.feed_configs(Event::Init);
+    hub.feed_configs(Event::InitDone);
+    hub.feed_deployments(Event::Init);
+    hub.feed_deployments(Event::InitDone);
+    hub.feed_grants(Event::Init);
+    hub.feed_grants(Event::InitDone);
+    hub.feed_routes(Event::Init);
+    hub.feed_routes(Event::InitDone);
     put_service(&hub, svc("shop", "cart", "10.0.0.1"));
     tokio::spawn(reflectors::pods(
         client(&cluster),
@@ -403,11 +415,15 @@ async fn mtl_58_a_refused_watch_stops_no_view_and_starts_again_with_the_permissi
     tokio::time::sleep(Duration::from_secs(300)).await;
     hub.publish_now();
     let mode = || Mode::Mock;
-    let view = hub.answer("shop", "p", "cart", &mode, &[], &|| ()).await;
-    let Answer::View(entry) = view else {
-        panic!("the views must not wait for the pods");
-    };
-    assert!(entry.json.contains("10.0.0.1"), "{}", entry.json);
+    for fmt in [1, 2] {
+        let view = hub
+            .answer_format("shop", "p", "cart", fmt, &mode, &[], &|| ())
+            .await;
+        assert!(
+            matches!(view, Answer::NotReady),
+            "from step 11, format={fmt} must wait for pods"
+        );
+    }
     assert_eq!(gauge(&hub), None);
     // One request and one line each 10 s.
     let tries = cluster.lock().unwrap().seen.len();
@@ -422,10 +438,18 @@ async fn mtl_58_a_refused_watch_stops_no_view_and_starts_again_with_the_permissi
     tokio::time::sleep(Duration::from_secs(11)).await;
     assert!(hub.pod("shop", "a", "a1").is_some());
     assert_eq!(gauge(&hub), Some(1));
+    hub.publish_now();
+    let view = hub
+        .answer_format("shop", "p", "cart", 2, &mode, &[], &|| ())
+        .await;
+    let Answer::View(entry) = view else {
+        panic!("expected view after pod watch recovers");
+    };
+    assert!(entry.json.contains("10.0.0.1"), "{}", entry.json);
 }
 
 #[tokio::test(start_paused = true)]
-async fn mtl_58_a_change_of_a_pod_builds_no_view() {
+async fn mtl_58_a_change_of_a_pod_publishes_a_new_epoch() {
     let hub = hub(MeshConfig::default());
     synced(&hub);
     tokio::spawn(hub.clone().run());
@@ -434,12 +458,9 @@ async fn mtl_58_a_change_of_a_pod_builds_no_view() {
     tokio::time::sleep(Duration::from_secs(5)).await;
     let epoch = hub.published().epoch;
     assert!(epoch > 0 && hub.published().synced);
-    hub.feed_pods(Event::Init);
-    hub.feed_pods(Event::InitDone);
     hub.feed_pods(Event::Apply(key("shop", "a"), pod("a1")));
-    hub.feed_pods(Event::Delete(key("shop", "a")));
     tokio::time::sleep(Duration::from_secs(5)).await;
-    assert_eq!(hub.published().epoch, epoch);
+    assert!(hub.published().epoch > epoch);
 }
 
 #[test]

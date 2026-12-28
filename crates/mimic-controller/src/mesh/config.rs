@@ -15,6 +15,8 @@ pub const MIN_VIEW_INTERVAL: Duration = Duration::from_secs(1);
 pub struct MeshConfig {
     /// `MIMIC_MESH`: `off` serves no view and starts no watch.
     pub enabled: bool,
+    /// `MIMIC_MESH_TLS`: the cluster mesh TLS mode (§7.13).
+    pub tls_mode: mimic_core::mesh::tls::TlsMode,
     /// `MIMIC_MESH_TRUST_DOMAIN`: the trust domain of the identities (spec §7.13).
     pub trust_domain: TrustDomain,
     /// `MIMIC_CLUSTER_NAME`.
@@ -45,6 +47,7 @@ impl Default for MeshConfig {
     fn default() -> MeshConfig {
         MeshConfig {
             enabled: true,
+            tls_mode: mimic_core::mesh::tls::TlsMode::Off,
             trust_domain: TrustDomain::default(),
             cluster: "local".to_string(),
             watch_timeout: Duration::from_secs(30),
@@ -75,7 +78,7 @@ impl MeshConfig {
                 ));
             }
         };
-        tls_mode(env)?;
+        let tls_mode = tls_mode(env)?;
         let trust_domain = match env.optional("MIMIC_MESH_TRUST_DOMAIN") {
             None => defaults.trust_domain,
             Some(name) => TrustDomain::new(name).ok_or_else(|| {
@@ -106,6 +109,7 @@ impl MeshConfig {
         )?;
         Ok(MeshConfig {
             enabled,
+            tls_mode,
             trust_domain,
             cluster,
             watch_timeout: millis(
@@ -186,12 +190,11 @@ impl MeshConfig {
     }
 }
 
-/// Checks `MIMIC_MESH_TLS`. The one value of today changes nothing, so there is nothing to keep
-/// (spec §7.13 "Values that are not delivered").
-fn tls_mode(env: &Env) -> Result<(), ConfigError> {
+/// Checks `MIMIC_MESH_TLS` (spec §7.13 "Values that are not delivered").
+fn tls_mode(env: &Env) -> Result<mimic_core::mesh::tls::TlsMode, ConfigError> {
     let value = env.optional("MIMIC_MESH_TLS").unwrap_or("off");
     let reason = match value {
-        "off" => return Ok(()),
+        "off" => return Ok(mimic_core::mesh::tls::TlsMode::Off),
         "permissive" | "strict" => "not delivered yet, expected off",
         _ => "expected off",
     };

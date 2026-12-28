@@ -48,6 +48,7 @@ fn endpoint() -> impl Strategy<Value = Endpoint> {
             serving: ready || term,
             terminating: term,
             zone: zone.map(Into::into),
+            pod: None,
         })
 }
 
@@ -133,6 +134,7 @@ fn config() -> impl Strategy<Value = Config> {
                         .collect()
                 }),
                 mesh_enabled,
+                mesh_tls: None,
                 slow_start,
                 retries: None,
                 retry_budget: None,
@@ -337,6 +339,8 @@ fn snapshot_strategy() -> impl Strategy<Value = Snapshot> {
                         .map(|(n, d)| (n.into(), d.into()))
                         .collect(),
                     gateways: vec![],
+                    pods: vec![],
+                    tls_mode: Default::default(),
                 }
             },
         )
@@ -394,6 +398,8 @@ fn reordered(s: &Snapshot, seed: u64) -> Snapshot {
         }),
         deployments: shuffled(&s.deployments, seed ^ 13),
         gateways: shuffled(&s.gateways, seed ^ 15),
+        pods: shuffled(&s.pods, seed ^ 16),
+        tls_mode: s.tls_mode,
     }
 }
 
