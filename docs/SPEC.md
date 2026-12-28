@@ -3330,6 +3330,10 @@ no `MimicLoadTest` and creates no Job).
     thresholds:                # optional (#970): integer percents 0 to 100
       maxRefusalPercent: 1     # fail with ThresholdExceeded when refusals * 100 > requests * limit
       maxErrorPercent: 1       # fail with ThresholdExceeded when errorCount * 100 > requests * limit
+    isolation:                 # optional (#967): immutable isolated load profile
+      mode: strict             # default | strict (default: default)
+      allowedPassthrough: []   # at most 32 exact entries approved in strict mode
+      allowMirrors: false      # whether active mesh HTTPRoute mirrors are allowed in strict mode
     stop: false                # may only go from false to true
   ```
 
@@ -3344,6 +3348,15 @@ no `MimicLoadTest` and creates no Job).
      `Failed`/`Invalid` (message names the field); so is a `rate` lower than the number of
      generator pods `n` (below), since every pod must get a rate of at least 1 and the total
      rate stays exact. `MIMIC_LOAD_MAX_RUNS=0` → `Failed`/`Disabled`.
+     An unknown `spec.isolation.mode` or invalid `spec.isolation.allowedPassthrough`
+     entry (more than 32 entries, empty, or over 256 bytes) also fails `Invalid`.
+     When `spec.isolation.mode` is `strict` (#967), preflight checks before admission that
+     `spec.mock.tcp` is `refuse`, every `spec.mock.passthrough` entry appears in
+     `spec.isolation.allowedPassthrough`, and no active mesh `HTTPRoute` mirror exists in the
+     namespace (unless `spec.isolation.allowMirrors` is `true`). Any violation fails immediately
+     with `Failed`/`IsolationViolation` without creating a Job or NetworkPolicy. While `Running`,
+     the controller repeats the same check on each tick and aborts immediately with
+     `Aborted`/`IsolationViolation` (deleting the Job and NetworkPolicy) when a violation appears.
   2. *Gate* (`Pending`, re-evaluated at each `MimicWorkload`, `EndpointSlice` or `:pulls`
      change and every `MIMIC_STATUS_INTERVAL`): the deployment's effective mode (§7) is
      `mock`, it has at least one **target** (below), and every target pod has a `:pulls`
@@ -11222,6 +11235,7 @@ with no `mimic-load-run` header unchanged).
 | LDT-19 | **I** (controller). Read API (§7.5): `GET /v1/workloads/<ns>/<dep>/loadtests` lists the stored runs (uid, name, phase, reason, start, end, total) newest first; `…/loadtests/<uid>` answers the run with its stored summary (per-endpoint results); `404` for an unknown uid, `400` for a uid outside the UUID grammar; headers and loopback rules of §7.5. **E.** The deployment page shows a "Load tests" table filled from these routes (pinned headless Chromium, §12.7). |
 | LDT-20 | **U.** Load ticket and injection label (§7.8): a ticket signed with a deployment's root verifies with its root certificate's public key and yields the payload; one byte changed in the payload or signature, another deployment's root, an `exp` in the past or a ticket without the `v1.` prefix do not verify; the signed bytes start with `mimic-load-ticket\0`; the same inputs give a ticket that verifies (ECDSA signatures are randomised, the payload is canonical). The injection patch also adds the label `mimic.platform.io/deployment: <deployment>` (INJ-03 amended), creating `metadata.labels` when absent and replacing a value the pod set. |
 | LDT-21 | **U, I, E** (#970). Each `status.results` row reports `offered` (`requests + missed`), `useful2xx` (`statuses["2xx"]`), `usefulRps` (`useful2xx × 1000 / elapsed ms`, rounded), `refusals` (sum of `mimicErrors` and `errors.refused`), `errorCount` (sum of non-refused `errors` and `statuses["5xx"]`), and `timedResponses` (sum of `statuses`). F11 summaries without those fields still read and re-serialise byte-identically. Optional immutable `spec.thresholds.maxRefusalPercent` and `spec.thresholds.maxErrorPercent` (integers `0` to `100`, values above `100` fail `Invalid`) fail a completed run with `Failed`/`ThresholdExceeded` when `count × 100 > requests × limit` (exact integer arithmetic; 80 % refusals fails a 1 % limit, 1/100 passes 1 %, 1/1000 fails 0 %, 0 sent requests never breaches; absent thresholds preserve `Succeeded`/`Completed`). |
+| LDT-22 | **U, I** (#967). Optional immutable `spec.isolation` (`mode`: `default` \| `strict`, `allowedPassthrough`: at most 32 exact entries, `allowMirrors`: default `false`) guards isolated load runs. In `default` mode, existing behaviour does not change. In `strict` mode, preflight fails `Failed`/`IsolationViolation` with no Job or NetworkPolicy created when `spec.mock.tcp` is `relay`, any `spec.mock.passthrough` entry is not in `allowedPassthrough` (trimmed, case-insensitive), or any active mesh `HTTPRoute` mirror exists in the namespace while `allowMirrors` is `false`. An unknown `isolation.mode` or invalid `allowedPassthrough` list fails `Invalid`. While `Running`, the controller re-checks on each tick and aborts `Aborted`/`IsolationViolation` (deleting Job and NetworkPolicy) if an egress violation appears. A sidecar canary database (raw TCP) and canary mirror endpoint receive zero connections and zero requests during an isolated mock run, including across a mode switch from `mock` to `discovery`. |
 
 ### 12.13 Monitoring (#378 to #385)
 

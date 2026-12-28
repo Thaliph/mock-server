@@ -1648,3 +1648,184 @@ async fn ldt_09_unreadable_pods_results_log_once_per_outage() {
     );
     assert_eq!(f.phase(&test).0, "Running");
 }
+
+#[derive(Default)]
+struct FakeMirrors(Mutex<BTreeMap<String, Vec<String>>>);
+
+impl FakeMirrors {
+    fn set(&self, ns: &str, mirrors: Vec<String>) {
+        self.0.lock().unwrap().insert(ns.to_string(), mirrors);
+    }
+}
+
+impl MirrorSource for FakeMirrors {
+    fn active_mirrors(&self, namespace: &str) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .get(namespace)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+#[tokio::test]
+async fn ldt_22_strict_isolation_preflight_blocks_tcp_relay_unapproved_passthrough_and_mirrors() {
+    use mimic_core::load::isolation::{IsolationMode, IsolationSpec};
+    use mimic_core::traffic::TcpPolicy;
+
+    let mut f = fx(valkey(None), |_| {}).await;
+    let mirrors = Arc::new(FakeMirrors::default());
+    f.rec.mirrors = Some(mirrors.clone());
+    let ns = unique("iso-ns");
+    let dep = "api";
+    let t0 = now_ms();
+    f.deployment(&ns, dep, true).await;
+
+    let strict_test = |name: &str, allowed: &[&str]| {
+        let mut t = f.test(&ns, name, dep, t0);
+        t.spec.isolation = IsolationSpec {
+            mode: IsolationMode::Strict,
+            allowed_passthrough: allowed.iter().map(|s| (*s).to_string()).collect(),
+            allow_mirrors: false,
+        };
+        t.spec.isolation_mode_raw = Some("strict".to_string());
+        t.spec.allowed_passthrough_raw = allowed.iter().map(|s| (*s).to_string()).collect();
+        t
+    };
+
+    // 1. Default tcp: relay fails IsolationViolation with no Job created.
+    let wname = format!("{dep}-w");
+    let t1 = strict_test("iso-tcp", &[]);
+    f.rec.tests.apply(t1.clone());
+    f.pass(t0 + 500).await;
+    assert_eq!(
+        f.phase(&t1),
+        ("Failed".into(), "IsolationViolation".into()),
+        "strict preflight must reject tcp relay"
+    );
+    assert!(
+        f.cluster.objects.lock().unwrap().is_empty(),
+        "no Job or NetworkPolicy may be created on preflight failure"
+    );
+    f.rec.tests.remove(&ns, "iso-tcp");
+
+    // 2. tcp: refuse + unapproved passthrough fails IsolationViolation.
+    f.rec.workloads.set_mock(
+        &ns,
+        &wname,
+        MockSettings {
+            mock: true,
+            tcp: TcpPolicy::Refuse,
+            passthrough: vec!["db.internal:5432".to_string()],
+            ..MockSettings::default()
+        },
+    );
+    let t2 = strict_test("iso-pass", &["otel.internal:4317"]);
+    f.rec.tests.apply(t2.clone());
+    f.pass(t0 + 1000).await;
+    assert_eq!(
+        f.phase(&t2),
+        ("Failed".into(), "IsolationViolation".into()),
+        "strict preflight must reject unapproved passthrough"
+    );
+    assert!(
+        f.cluster.objects.lock().unwrap().is_empty(),
+        "no Job or NetworkPolicy may be created on passthrough violation"
+    );
+    f.rec.tests.remove(&ns, "iso-pass");
+
+    // 3. Approved passthrough + active mirror fails IsolationViolation.
+    f.rec.workloads.set_mock(
+        &ns,
+        &wname,
+        MockSettings {
+            mock: true,
+            tcp: TcpPolicy::Refuse,
+            passthrough: vec!["otel.internal:4317".to_string()],
+            ..MockSettings::default()
+        },
+    );
+    mirrors.set(&ns, vec![format!("{ns}/r->{ns}/canary")]);
+    let t3 = strict_test("iso-mir", &["otel.internal:4317"]);
+    f.rec.tests.apply(t3.clone());
+    f.pass(t0 + 1500).await;
+    assert_eq!(
+        f.phase(&t3),
+        ("Failed".into(), "IsolationViolation".into()),
+        "strict preflight must reject active mirrors when allowMirrors is false"
+    );
+    assert!(
+        f.cluster.objects.lock().unwrap().is_empty(),
+        "no Job or NetworkPolicy may be created on mirror violation"
+    );
+    f.rec.tests.remove(&ns, "iso-mir");
+
+    // 4. Clean strict profile (refuse tcp, approved passthrough, no mirrors) is admitted.
+    mirrors.set(&ns, vec![]);
+    let t4 = strict_test("iso-ok", &["otel.internal:4317"]);
+    f.rec.tests.apply(t4.clone());
+    f.pass(t0 + 2000).await;
+    assert_eq!(
+        f.phase(&t4).0,
+        "Running",
+        "clean strict isolation run must be admitted to Running"
+    );
+}
+
+#[tokio::test]
+async fn ldt_22_strict_isolation_aborts_running_test_on_egress_violation() {
+    use mimic_core::load::isolation::{IsolationMode, IsolationSpec};
+    use mimic_core::traffic::TcpPolicy;
+
+    let mut f = fx(valkey(None), |_| {}).await;
+    let mirrors = Arc::new(FakeMirrors::default());
+    f.rec.mirrors = Some(mirrors.clone());
+    let ns = unique("iso-run");
+    let dep = "api";
+    let wname = format!("{dep}-w");
+    let t0 = now_ms();
+    f.deployment(&ns, dep, true).await;
+    f.rec.workloads.set_mock(
+        &ns,
+        &wname,
+        MockSettings {
+            mock: true,
+            tcp: TcpPolicy::Refuse,
+            ..MockSettings::default()
+        },
+    );
+
+    let mut test = f.test(&ns, "iso-live", dep, t0);
+    test.spec.isolation = IsolationSpec {
+        mode: IsolationMode::Strict,
+        allowed_passthrough: BTreeSet::new(),
+        allow_mirrors: false,
+    };
+    test.spec.isolation_mode_raw = Some("strict".to_string());
+    f.rec.tests.apply(test.clone());
+    f.pass(t0 + 500).await;
+    assert_eq!(f.phase(&test).0, "Running");
+
+    // Mid-run mutation: tcp changes to relay -> Aborted/IsolationViolation, Job deleted.
+    f.rec.workloads.set_mock(
+        &ns,
+        &wname,
+        MockSettings {
+            mock: true,
+            tcp: TcpPolicy::Relay,
+            ..MockSettings::default()
+        },
+    );
+    f.pass(t0 + 1000).await;
+    assert_eq!(
+        f.phase(&test),
+        ("Aborted".into(), "IsolationViolation".into()),
+        "running strict isolation test must abort when tcp switches to relay"
+    );
+    let job = (ns.clone(), "Job", job_name(&test.uid));
+    assert!(
+        f.cluster.deleted.lock().unwrap().contains(&job),
+        "generator Job must be deleted on IsolationViolation abort"
+    );
+}
