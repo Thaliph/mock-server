@@ -4,7 +4,7 @@ Read this page after [`AGENTS.md`](../../AGENTS.md). It replaces the memory of t
 2026-10-31 to 2026-12-24. Correct it in the pull request that makes a line wrong. GitHub is the truth for the state of an
 issue or a pull request: check it before you act.
 
-## 1. Where we are (2026-12-24)
+## 1. Where we are (2026-12-28)
 
 mimic is feature complete for its first beta. It runs in three places:
 
@@ -14,9 +14,13 @@ mimic is feature complete for its first beta. It runs in three places:
 | A Linux virtual machine, with systemd | The sidecar. The controller stays in a cluster | [VM](../wiki/VM.md) |
 | Docker Compose on a laptop | Discovery and mock, with no cluster | [Docker Compose](../wiki/Docker-Compose.md) |
 
-**The release `v1.0.0-beta.1.rc.1`** is prepared: its commit is `1421edfd` (#903). The handover
-[`874-release-rc--2026-12-24.md`](handovers/874-release-rc--2026-12-24.md) gives the last steps. To know if it is out:
+**The release `v1.0.0-beta.1.rc.1`** is prepared (`1421edfd`, #903) and was tested in real use on OpenTelemetry Demo. The handover
+[`874-release-rc--2026-12-24.md`](handovers/874-release-rc--2026-12-24.md) tracks the release checklist; to check if it is out:
 `gh release view v1.0.0-beta.1.rc.1 --repo Thaliph/mock-server`.
+
+**Active session handover (2026-12-28):** see [`v1-target--2026-12-28.md`](handovers/v1-target--2026-12-28.md) for the exact state
+of `main` (`b191d4c`), the 6 open PRs in strict merge order (`#1012` → `#1013` → `#1014` / `#1015` / `#1016` / `#951`), and the next P0
+items (`#1003`, `#927` Steps 13–25).
 
 **The next version is `1.0.0-beta.1.rc.2` or `1.0.0-beta.2`, never `1.0.0-beta.1`:** in the SemVer order, `beta.1` comes
 before `beta.1.rc.1`.

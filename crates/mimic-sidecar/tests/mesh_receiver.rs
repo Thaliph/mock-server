@@ -1798,3 +1798,136 @@ async fn mtl_22_strict_half_client_hello_resets_within_6s_with_timeout() {
     s_shared.shutdown();
     p_shared.shutdown();
 }
+
+#[tokio::test]
+async fn mtl_42_receiver_mode_changes_from_view_with_120s_grace() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use mimic_core::mesh::view::View;
+    use mimic_sidecar::mesh::{MeshConfig, MeshState};
+
+    let authority = Authority::new();
+    let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr = app_listener.local_addr().unwrap();
+    let app_task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = app_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    let cfg = MeshConfig {
+        enabled: true,
+        tls: TlsMode::Strict,
+        ..MeshConfig::default()
+    };
+    let mesh = MeshState::new(&cfg);
+    let clock_secs = Arc::new(AtomicU64::new(0));
+    let clock_ref = clock_secs.clone();
+    mesh.with_tls_clock(Arc::new(move || {
+        Duration::from_secs(clock_ref.load(Ordering::Acquire))
+    }));
+
+    let view_with = |mode: &str, plain_ports: &[u16], etag: &str| {
+        let json = serde_json::json!({
+            "cluster": "local",
+            "format": 2,
+            "generations": {},
+            "identities": {},
+            "mesh": true,
+            "mode": "discovery",
+            "pending": {},
+            "services": {},
+            "tls": {"mode": mode, "plainPorts": plain_ports}
+        })
+        .to_string();
+        let v = View::from_json(&json, &cfg.limits).expect("valid v2 view");
+        mesh.hold(v, etag);
+    };
+
+    let mut metrics = mimic_runtime::metrics::Metrics::new("sidecar", "test");
+    let cert_state = CertificateState::new(TlsMode::Strict);
+    cert_state.install_for_test(creds_for(&authority, IDENTITY));
+    let receiver = mimic_sidecar::mesh::receiver::ReceiverState::new();
+    receiver.register(&mut metrics);
+    let shared = Arc::new(
+        Shared::new(
+            vec![],
+            TunnelMetrics::default(),
+            Arc::new(move |_| Ok(app_addr)),
+        )
+        .with_max_connections(128)
+        .with_mesh(mesh.clone())
+        .with_mesh_certificate(cert_state)
+        .with_mesh_receiver(receiver)
+        .with_mesh_tls(TlsMode::Strict),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let inbound = listener.local_addr().unwrap();
+    mimic_sidecar::listener::spawn_listener(listener, Direction::Inbound, shared.clone());
+
+    let plain_ok = || async {
+        let mut s = TcpStream::connect(inbound).await.unwrap();
+        s.write_all(b"GET /ping HTTP/1.1\r\nHost: pay\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        let res = s.read_to_end(&mut buf).await;
+        res.is_ok() && String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 200 OK")
+    };
+
+    // strict -> off: plain connection served at once.
+    view_with("off", &[], "\"2-off1\"");
+    assert!(
+        plain_ok().await,
+        "strict->off must serve plain connection immediately"
+    );
+
+    // off -> strict: plain served at t=0 and t=119s, refused at t=120s.
+    view_with("strict", &[], "\"2-strict1\"");
+    assert!(
+        plain_ok().await,
+        "off->strict must serve plain connection at t=0"
+    );
+    clock_secs.store(119, Ordering::Release);
+    assert!(
+        plain_ok().await,
+        "off->strict must still serve plain connection at t=119s"
+    );
+    clock_secs.store(120, Ordering::Release);
+    assert!(
+        !plain_ok().await,
+        "off->strict must refuse plain connection at t=120s"
+    );
+
+    // strict -> permissive: plain served at once.
+    view_with("permissive", &[], "\"2-perm1\"");
+    assert!(
+        plain_ok().await,
+        "strict->permissive must serve plain connection immediately"
+    );
+
+    // permissive -> strict: plain refused at once.
+    view_with("strict", &[], "\"2-strict2\"");
+    assert!(
+        !plain_ok().await,
+        "permissive->strict must refuse plain connection immediately"
+    );
+
+    // Opening app port in plainPorts allows plain connection even in strict.
+    view_with("strict", &[app_addr.port()], "\"2-strict-plain\"");
+    assert!(
+        plain_ok().await,
+        "strict view listing app port in plainPorts must serve plain connection"
+    );
+
+    app_task.abort();
+    shared.shutdown();
+}
