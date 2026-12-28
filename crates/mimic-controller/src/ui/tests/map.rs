@@ -566,3 +566,60 @@ async fn exp_23_map_source_warns_once_on_non_unavailable_read_error() {
         ]
     );
 }
+
+#[tokio::test]
+async fn exp_23_grpc_trailer_error_on_http_200_counts_as_map_error() {
+    use mimic_core::discovery::observed::Observation;
+    use mimic_core::discovery::redact::Redactor;
+    use mimic_core::discovery::report::{Exchange, Limits, Report, ScopeKey, Via};
+    let store = store(&valkey_url());
+    let ns = first("exp23grpc");
+    let authority = format!("orders.{ns}.svc:50051");
+    let mut report = Report::new("p1");
+    let limits = Limits::default();
+    let redactor = Redactor::new();
+    let trailers = [("grpc-status", "13")];
+    report.record_at(
+        ScopeKey::Authority(authority.clone()),
+        &Via::default(),
+        &limits,
+        &redactor,
+        &Exchange {
+            direction: mimic_core::Direction::Outbound,
+            port: 50051,
+            method: "POST",
+            path: "/orders.Service/Create",
+            status: 200,
+            head_ms: 5,
+            host: Some(&authority),
+            grpc: true,
+            grpc_schema: None,
+            observation: Observation {
+                resp_trailers: &trailers,
+                ..Observation::default()
+            },
+        },
+    );
+    let ep = report.endpoints().next().expect("grpc endpoint");
+    assert_eq!(ep.stats.grpc_statuses.get(&13).copied(), Some(1));
+    let keys = keys(&ns, "front").unwrap();
+    store
+        .merge_report(&keys, &report, &limits, 1_000)
+        .await
+        .unwrap();
+    let hub = hub_with(vec![mesh::svc(&ns, "orders", "10.96.0.9")], vec![]);
+    let (app, _) = app_with(&store, Some(hub));
+    let body = json_of(&fetch(&app, "/v1/map").await);
+    let edge = body["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| {
+            e["from"] == format!("dep:{ns}/front").as_str()
+                && e["to"] == format!("svc:{ns}/orders").as_str()
+        })
+        .expect("grpc edge");
+    assert_eq!(edge["exchanges"], 1);
+    assert_eq!(edge["errors"], 1);
+    assert_eq!(edge["error_permille"], 1000);
+}

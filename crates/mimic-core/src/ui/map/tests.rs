@@ -822,3 +822,151 @@ fn exp_18_proxy_forwarded_host_resolves_via_origin_dst() {
         map.nodes
     );
 }
+
+#[test]
+fn exp_18_homonymous_deployment_does_not_hijack_service_node() {
+    let mesh = snapshot(vec![service("demo", "api", "10.96.0.7")], vec![], None);
+    let before = [source(
+        "demo",
+        "toto",
+        vec![call("api:80", 4, 0), call("10.96.0.7:80", 6, 1)],
+    )];
+    let map_before = build(&before, Some(&mesh), &Limits::default());
+    let e_before =
+        edge(&map_before, "dep:demo/toto", "svc:demo/api").expect("svc:demo/api edge before");
+    assert_eq!((e_before.exchanges, e_before.errors), (10, 1));
+    assert_eq!(e_before.resolution, Resolution::Confirmed);
+
+    let after = [
+        source(
+            "demo",
+            "toto",
+            vec![call("api:80", 4, 0), call("10.96.0.7:80", 6, 1)],
+        ),
+        source("demo", "api", vec![]),
+    ];
+    let map_after = build(&after, Some(&mesh), &Limits::default());
+    let e_after = edge(&map_after, "dep:demo/toto", "svc:demo/api")
+        .expect("homonymous deployment must not hijack svc:demo/api edge");
+    assert_eq!((e_after.exchanges, e_after.errors), (10, 1));
+    assert_eq!(e_after.resolution, Resolution::Confirmed);
+    assert!(edge(&map_after, "dep:demo/toto", "dep:demo/api").is_none());
+}
+
+#[test]
+fn exp_18_nonexistent_svc_not_confirmed_and_proxy_host_distinct() {
+    use crate::mesh::input::{Endpoint, EndpointSlice, SlicePort};
+    let mesh = Snapshot {
+        services: vec![service("default", "frontend", "10.96.0.10")],
+        slices: vec![EndpointSlice {
+            namespace: "default".into(),
+            name: "frontend-a".into(),
+            service: "frontend".into(),
+            uid: "u-fe".into(),
+            generation: 1,
+            ports: vec![SlicePort {
+                name: None,
+                port: 8080,
+            }],
+            endpoints: vec![Endpoint {
+                ip: "10.244.1.15".into(),
+                ready: true,
+                serving: true,
+                terminating: false,
+                zone: None,
+            }],
+        }],
+        ..Snapshot::default()
+    };
+    let sources = [source(
+        "default",
+        "frontend-proxy",
+        vec![
+            call("unknown.demo.svc.invalid:80", 2, 0),
+            call("unknown.demo.svc:80", 3, 0),
+            Call {
+                authority: "localhost:8080".into(),
+                exchanges: 5,
+                errors: 0,
+                dsts: vec!["10.244.1.15:8080".into()],
+            },
+        ],
+    )];
+    let map_with_mesh = build(&sources, Some(&mesh), &Limits::default());
+    let invalid = edge(
+        &map_with_mesh,
+        "dep:default/frontend-proxy",
+        "ext:unknown.demo.svc.invalid:80",
+    )
+    .expect("invalid .svc.invalid suffix must remain external");
+    assert_eq!(invalid.resolution, Resolution::Unknown);
+    let missing = edge(
+        &map_with_mesh,
+        "dep:default/frontend-proxy",
+        "ext:unknown.demo.svc:80",
+    )
+    .expect("unwatched .svc with synced mesh must remain external");
+    assert_eq!(missing.resolution, Resolution::Unknown);
+    let proxied = edge(
+        &map_with_mesh,
+        "dep:default/frontend-proxy",
+        "svc:default/frontend",
+    )
+    .expect("proxy host must resolve via origin.dst");
+    assert_eq!(proxied.resolution, Resolution::Inferred);
+    assert_eq!(proxied.authorities, vec!["localhost:8080"]);
+    assert_eq!(proxied.origin_dsts, vec!["10.244.1.15:8080"]);
+
+    let map_no_mesh = build(&sources, None, &Limits::default());
+    let invalid_no_mesh = edge(
+        &map_no_mesh,
+        "dep:default/frontend-proxy",
+        "ext:unknown.demo.svc.invalid:80",
+    )
+    .expect("invalid .svc.invalid suffix stays external without mesh");
+    assert_eq!(invalid_no_mesh.resolution, Resolution::Unknown);
+    let inferred = edge(
+        &map_no_mesh,
+        "dep:default/frontend-proxy",
+        "svc:demo/unknown",
+    )
+    .expect("valid .svc without mesh is inferred");
+    assert_eq!(inferred.resolution, Resolution::Inferred);
+}
+
+#[test]
+fn exp_21_edge_links_include_destination_authority() {
+    let sources = [source(
+        "shop",
+        "front",
+        vec![
+            call("users.shop.svc:80", 4, 0),
+            call("api.example.com:443", 2, 0),
+        ],
+    )];
+    let map = build(&sources, None, &Limits::default());
+    let users = edge(&map, "dep:shop/front", "svc:shop/users").expect("users edge");
+    let ext = edge(&map, "dep:shop/front", "ext:api.example.com:443").expect("ext edge");
+    assert!(users.href.contains("deployment=shop%2Ffront"));
+    assert!(users.href.contains("&authority=users.shop.svc%3A80"));
+    assert!(ext.href.contains("&authority=api.example.com%3A443"));
+    assert_ne!(users.href, ext.href);
+}
+
+#[test]
+fn exp_22_unreadable_and_empty_reports_are_surfaced() {
+    let mut bad = source("shop", "corrupt", vec![]);
+    bad.status = ReportStatus::Unreadable;
+    let mut empty = source("shop", "quiet", vec![]);
+    empty.status = ReportStatus::Empty;
+    let sources = [bad, empty];
+    let map = build_with_diagnostics(&sources, None, &Limits::default(), 0, 1);
+    assert_eq!(map.unreadable, 2);
+    let bad_node = map.nodes.iter().find(|n| n.id == "dep:shop/corrupt").unwrap();
+    assert_eq!(bad_node.report_status, Some(ReportStatus::Unreadable));
+    let empty_node = map.nodes.iter().find(|n| n.id == "dep:shop/quiet").unwrap();
+    assert_eq!(empty_node.report_status, Some(ReportStatus::Empty));
+    let svg = map.to_svg();
+    well_formed(&svg).expect("well-formed");
+    assert!(svg.contains("unreadable"), "SVG must surface unreadable count");
+}
