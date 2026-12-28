@@ -23,6 +23,7 @@ pub(super) fn source(ns: &str, deployment: &str, calls: Vec<Call>) -> Source {
         namespace: ns.to_string(),
         deployment: deployment.to_string(),
         calls,
+        status: ReportStatus::Ok,
     }
 }
 
@@ -126,11 +127,15 @@ fn exp_18_the_authorities_of_one_service_sum_into_one_edge() {
     ];
     let mesh = snapshot(vec![service("shop", "users", "10.96.0.7")], vec![], None);
     let map = build(&sources, Some(&mesh), &Limits::default());
-    assert_eq!(ids(&map), ["dep:shop/front", "dep:shop/users"]);
+    assert_eq!(
+        ids(&map),
+        ["dep:shop/front", "dep:shop/users", "svc:shop/users"]
+    );
     assert_eq!(map.edges.len(), 1, "{:?}", map.edges);
-    let e = edge(&map, "dep:shop/front", "dep:shop/users").expect("the edge");
+    let e = edge(&map, "dep:shop/front", "svc:shop/users").expect("the edge");
     assert_eq!((e.exchanges, e.errors, e.error_permille), (20, 4, 200));
     assert!(e.declared);
+    assert_eq!(e.resolution, Resolution::Confirmed);
     assert_eq!(map.dropped, Dropped::default());
 }
 
@@ -156,7 +161,7 @@ fn exp_18_an_ipv6_cluster_ip_resolves_with_and_without_brackets() {
     ];
     let mesh = snapshot(vec![service("shop", "users", "fd00::7")], vec![], None);
     let map = build(&sources, Some(&mesh), &Limits::default());
-    let e = edge(&map, "dep:shop/front", "dep:shop/users").expect("the edge");
+    let e = edge(&map, "dep:shop/front", "svc:shop/users").expect("the edge");
     assert_eq!(e.exchanges, 10);
     // Without the Service an IP address is external.
     let map = build(&sources, None, &Limits::default());
@@ -248,11 +253,7 @@ fn exp_18_a_service_without_deployment_is_a_service_node() {
 
 #[test]
 fn exp_18_a_call_to_itself_draws_no_edge() {
-    let sources = [source(
-        "shop",
-        "front",
-        vec![call("front.shop.svc:80", 7, 0)],
-    )];
+    let sources = [source("shop", "front", vec![call("front:80", 7, 0)])];
     let map = build(&sources, None, &Limits::default());
     assert_eq!(ids(&map), ["dep:shop/front"]);
     assert!(map.edges.is_empty());
@@ -273,7 +274,12 @@ fn exp_18_duplicated_and_reordered_inputs_give_the_same_graph() {
     assert_eq!(one.to_svg(), two.to_svg());
     // The same deployment twice adds up.
     let twice = build(&[a.clone(), a, b], None, &Limits::default());
-    assert_eq!(twice.edges[0].exchanges, 4);
+    assert_eq!(
+        edge(&twice, "dep:shop/front", "svc:shop/u")
+            .unwrap()
+            .exchanges,
+        4
+    );
     assert!(!one.to_json().is_empty());
 }
 
@@ -329,11 +335,12 @@ fn exp_19_only_the_winning_config_of_the_caller_declares() {
     let older = config("shop", "a-older", 1, &[]);
     let newer = config("shop", "b-newer", 2, &[("risk", "scoring")]);
     let grants = Some(vec![grant("risk", "shop", None)]);
-    let mesh = snapshot(vec![], vec![older, newer], grants.clone());
+    let svcs = vec![service("risk", "scoring", "10.0.0.9")];
+    let mesh = snapshot(svcs.clone(), vec![older, newer], grants.clone());
     assert!(!declared(Some(mesh), "scoring.risk.svc:80"));
     let winner = config("shop", "a-older", 1, &[("risk", "scoring")]);
     let loser = config("shop", "b-newer", 2, &[]);
-    let mesh = snapshot(vec![], vec![loser, winner], grants);
+    let mesh = snapshot(svcs, vec![loser, winner], grants);
     assert!(declared(Some(mesh), "scoring.risk.svc:80"));
 }
 
@@ -521,11 +528,15 @@ fn exp_21_links_are_the_two_routes_with_encoded_parts() {
         assert!(
             *href == "/ui/workloads/shop/front"
                 || *href == "/ui/workloads/shop/users"
-                || *href == "/ui/endpoints?deployment=shop%2Ffront",
+                || *href
+                    == "/ui/endpoints?deployment=shop%2Ffront&amp;authority=users.shop.svc%3A80",
             "{href}"
         );
     }
-    assert_eq!(map.edges[0].href, "/ui/endpoints?deployment=shop%2Ffront");
+    assert_eq!(
+        map.edges[0].href,
+        "/ui/endpoints?deployment=shop%2Ffront&authority=users.shop.svc%3A80"
+    );
     let front = map.nodes.iter().find(|n| n.id == "dep:shop/front").unwrap();
     assert_eq!(front.href.as_deref(), Some("/ui/workloads/shop/front"));
 }
@@ -546,11 +557,7 @@ fn exp_22_deployments_are_capped_by_name_and_their_edges_dropped() {
             source(
                 "ns",
                 &format!("d{i:04}"),
-                vec![call(
-                    &format!("d{:04}.ns.svc:80", (i + 1) % 1100),
-                    1 + i as u64,
-                    0,
-                )],
+                vec![call(&format!("d{:04}:80", (i + 1) % 1100), 1 + i as u64, 0)],
             )
         })
         .collect();
@@ -604,7 +611,7 @@ fn exp_22_edges_are_capped_by_weight_then_ids() {
         .map(|i| {
             let calls = (0..60u64)
                 .filter(|j| *j != i)
-                .map(|j| call(&format!("d{j:02}.ns.svc:80"), 1 + i * 60 + j, 0))
+                .map(|j| call(&format!("d{j:02}:80"), 1 + i * 60 + j, 0))
                 .collect();
             source("ns", &format!("d{i:02}"), calls)
         })
@@ -661,7 +668,7 @@ fn exp_22_two_hundred_deployments_render_within_200_ms() {
 #[test]
 fn exp_22_unread_deployments_are_counted_in_dropped_and_svg_note() {
     let sources = [
-        source("ns", "a", vec![call("b.ns.svc:80", 10, 0)]),
+        source("ns", "a", vec![call("b:80", 10, 0)]),
         source("ns", "b", vec![]),
     ];
     let without = build(&sources, None, &Limits::default());
@@ -724,8 +731,8 @@ fn exp_18_endpoint_slice_pod_ip_resolves_to_service_and_deployment() {
     let edge = map
         .edges
         .iter()
-        .find(|e| e.from == "dep:default/frontend-proxy" && e.to == "dep:default/frontend")
-        .expect("pod IP must resolve to dep:default/frontend");
+        .find(|e| e.from == "dep:default/frontend-proxy" && e.to == "svc:default/frontend")
+        .expect("pod IP must resolve to svc:default/frontend");
     assert_eq!((edge.exchanges, edge.errors), (7, 1));
     assert!(
         map.edges
@@ -800,17 +807,29 @@ fn exp_18_proxy_forwarded_host_resolves_via_origin_dst() {
     let fe_edge = map
         .edges
         .iter()
-        .find(|e| e.from == "dep:default/frontend-proxy" && e.to == "dep:default/frontend")
+        .find(|e| e.from == "dep:default/frontend-proxy" && e.to == "svc:default/frontend")
         .expect("frontend-proxy -> frontend edge");
-    assert_eq!((fe_edge.exchanges, fe_edge.errors), (17, 2));
+    assert_eq!(
+        (fe_edge.exchanges, fe_edge.errors),
+        (12, 2),
+        "only the unambiguous localhost:8080 call resolves to frontend"
+    );
     assert!(
+        edge(&map, "dep:default/frontend-proxy", "svc:default/catalog").is_none(),
+        "ambiguous shared.local call must not fan out to catalog: {:?}",
         map.edges
-            .iter()
-            .any(|e| e.from == "dep:default/frontend-proxy"
-                && e.to == "svc:default/catalog"
-                && e.exchanges == 5),
-        "fan-out to catalog: {:?}",
-        map.edges
+    );
+    let amb = edge(&map, "dep:default/frontend-proxy", "ext:shared.local:8080")
+        .expect("ambiguous multi-destination call stays once under ext:shared.local:8080");
+    assert_eq!(
+        (amb.exchanges, amb.errors),
+        (5, 0),
+        "ambiguous call preserves its logical count once"
+    );
+    assert_eq!(
+        amb.resolution,
+        Resolution::Unknown,
+        "ambiguous multi-destination call must report Unknown resolution"
     );
     assert!(
         map.nodes.iter().any(|n| n.id == "ext:api.example.com:443"),
@@ -821,5 +840,312 @@ fn exp_18_proxy_forwarded_host_resolves_via_origin_dst() {
         !map.nodes.iter().any(|n| n.id == "ext:localhost:8080"),
         "resolved proxy host must not appear as external: {:?}",
         map.nodes
+    );
+}
+
+#[test]
+fn exp_18_homonymous_deployment_does_not_hijack_service_node() {
+    let mesh = snapshot(vec![service("demo", "api", "10.96.0.7")], vec![], None);
+    let before = [source(
+        "demo",
+        "toto",
+        vec![call("api:80", 4, 0), call("10.96.0.7:80", 6, 1)],
+    )];
+    let map_before = build(&before, Some(&mesh), &Limits::default());
+    let e_before =
+        edge(&map_before, "dep:demo/toto", "svc:demo/api").expect("svc:demo/api edge before");
+    assert_eq!((e_before.exchanges, e_before.errors), (10, 1));
+    assert_eq!(e_before.resolution, Resolution::Confirmed);
+
+    let after = [
+        source(
+            "demo",
+            "toto",
+            vec![call("api:80", 4, 0), call("10.96.0.7:80", 6, 1)],
+        ),
+        source("demo", "api", vec![]),
+    ];
+    let map_after = build(&after, Some(&mesh), &Limits::default());
+    let e_after = edge(&map_after, "dep:demo/toto", "svc:demo/api")
+        .expect("homonymous deployment must not hijack svc:demo/api edge");
+    assert_eq!((e_after.exchanges, e_after.errors), (10, 1));
+    assert_eq!(e_after.resolution, Resolution::Confirmed);
+    assert!(edge(&map_after, "dep:demo/toto", "dep:demo/api").is_none());
+}
+
+#[test]
+fn exp_18_nonexistent_svc_not_confirmed_and_proxy_host_distinct() {
+    use crate::mesh::input::{Endpoint, EndpointSlice, SlicePort};
+    let mesh = Snapshot {
+        services: vec![service("default", "frontend", "10.96.0.10")],
+        slices: vec![EndpointSlice {
+            namespace: "default".into(),
+            name: "frontend-a".into(),
+            service: "frontend".into(),
+            uid: "u-fe".into(),
+            generation: 1,
+            ports: vec![SlicePort {
+                name: None,
+                port: 8080,
+            }],
+            endpoints: vec![Endpoint {
+                ip: "10.244.1.15".into(),
+                ready: true,
+                serving: true,
+                terminating: false,
+                zone: None,
+            }],
+        }],
+        ..Snapshot::default()
+    };
+    let sources = [source(
+        "default",
+        "frontend-proxy",
+        vec![
+            call("unknown.demo.svc.invalid:80", 2, 0),
+            call("unknown.demo.svc:80", 3, 0),
+            Call {
+                authority: "localhost:8080".into(),
+                exchanges: 5,
+                errors: 0,
+                dsts: vec!["10.244.1.15:8080".into()],
+            },
+        ],
+    )];
+    let map_with_mesh = build(&sources, Some(&mesh), &Limits::default());
+    let invalid = edge(
+        &map_with_mesh,
+        "dep:default/frontend-proxy",
+        "ext:unknown.demo.svc.invalid:80",
+    )
+    .expect("invalid .svc.invalid suffix must remain external");
+    assert_eq!(invalid.resolution, Resolution::Unknown);
+    let missing = edge(
+        &map_with_mesh,
+        "dep:default/frontend-proxy",
+        "ext:unknown.demo.svc:80",
+    )
+    .expect("unwatched .svc with synced mesh must remain external");
+    assert_eq!(missing.resolution, Resolution::Unknown);
+    let proxied = edge(
+        &map_with_mesh,
+        "dep:default/frontend-proxy",
+        "svc:default/frontend",
+    )
+    .expect("proxy host must resolve via origin.dst");
+    assert_eq!(proxied.resolution, Resolution::Inferred);
+    assert_eq!(proxied.authorities, vec!["localhost:8080"]);
+    assert_eq!(proxied.origin_dsts, vec!["10.244.1.15:8080"]);
+
+    let map_no_mesh = build(&sources, None, &Limits::default());
+    let invalid_no_mesh = edge(
+        &map_no_mesh,
+        "dep:default/frontend-proxy",
+        "ext:unknown.demo.svc.invalid:80",
+    )
+    .expect("invalid .svc.invalid suffix stays external without mesh");
+    assert_eq!(invalid_no_mesh.resolution, Resolution::Unknown);
+    let inferred = edge(
+        &map_no_mesh,
+        "dep:default/frontend-proxy",
+        "svc:demo/unknown",
+    )
+    .expect("valid .svc without mesh is inferred");
+    assert_eq!(inferred.resolution, Resolution::Inferred);
+}
+
+#[test]
+fn exp_21_edge_links_include_destination_authority() {
+    let sources = [source(
+        "shop",
+        "front",
+        vec![
+            call("users.shop.svc:80", 4, 0),
+            call("api.example.com:443", 2, 0),
+        ],
+    )];
+    let map = build(&sources, None, &Limits::default());
+    let users = edge(&map, "dep:shop/front", "svc:shop/users").expect("users edge");
+    let ext = edge(&map, "dep:shop/front", "ext:api.example.com:443").expect("ext edge");
+    assert!(users.href.contains("deployment=shop%2Ffront"));
+    assert!(users.href.contains("&authority=users.shop.svc%3A80"));
+    assert!(ext.href.contains("&authority=api.example.com%3A443"));
+    assert_ne!(users.href, ext.href);
+}
+
+#[test]
+fn exp_22_unreadable_and_empty_reports_are_surfaced() {
+    let mut bad = source("shop", "corrupt", vec![]);
+    bad.status = ReportStatus::Unreadable;
+    let mut empty = source("shop", "quiet", vec![]);
+    empty.status = ReportStatus::Empty;
+    let sources = [bad, empty];
+    let map = build_with_diagnostics(&sources, None, &Limits::default(), 0, 1);
+    assert_eq!(map.unreadable, 2);
+    let bad_node = map
+        .nodes
+        .iter()
+        .find(|n| n.id == "dep:shop/corrupt")
+        .unwrap();
+    assert_eq!(bad_node.report_status, Some(ReportStatus::Unreadable));
+    let empty_node = map.nodes.iter().find(|n| n.id == "dep:shop/quiet").unwrap();
+    assert_eq!(empty_node.report_status, Some(ReportStatus::Empty));
+    let svg = map.to_svg();
+    well_formed(&svg).expect("well-formed");
+    assert!(
+        svg.contains("unreadable"),
+        "SVG must surface unreadable count"
+    );
+}
+
+#[test]
+fn exp_21_one_host_two_original_destinations_preserve_logical_counts() {
+    let mesh = snapshot(
+        vec![
+            service("shop", "api", "10.96.0.7"),
+            service("shop", "cart", "10.96.0.8"),
+        ],
+        vec![],
+        None,
+    );
+    let src = source(
+        "shop",
+        "toto",
+        vec![Call {
+            authority: "localhost:8080".into(),
+            exchanges: 100,
+            errors: 7,
+            dsts: vec!["10.96.0.7:80".into(), "10.96.0.8:80".into()],
+        }],
+    );
+    let graph = build(&[src], Some(&mesh), &Limits::default());
+    assert_eq!(graph.dropped.edges, 0, "no edge should be dropped");
+    let actual = (
+        graph.edges.iter().map(|e| e.exchanges).sum::<u64>(),
+        graph.edges.iter().map(|e| e.errors).sum::<u64>(),
+    );
+    assert_eq!(
+        actual,
+        (100, 7),
+        "preserve logical totals once in an ambiguous bucket without per-destination evidence"
+    );
+    assert_eq!(graph.edges.len(), 1, "expected exactly one ambiguous edge");
+    let e = &graph.edges[0];
+    assert_eq!(
+        e.to, "ext:localhost:8080",
+        "ambiguous multi-service destination must stay under ext:<authority>"
+    );
+    assert_eq!(
+        e.resolution,
+        Resolution::Unknown,
+        "ambiguous multi-service edge must have Unknown resolution"
+    );
+    assert_eq!(
+        e.origin_dsts,
+        vec!["10.96.0.7:80", "10.96.0.8:80"],
+        "both origin_dsts must be preserved on the ambiguous edge"
+    );
+}
+
+#[test]
+fn exp_21_mixed_known_and_unknown_dsts_stay_ambiguous() {
+    let mesh = snapshot(vec![service("shop", "api", "10.96.0.7")], vec![], None);
+    let src = source(
+        "shop",
+        "toto",
+        vec![Call {
+            authority: "localhost:8080".into(),
+            exchanges: 100,
+            errors: 7,
+            dsts: vec!["10.96.0.7:80".into(), "203.0.113.5:8080".into()],
+        }],
+    );
+    let graph = build(&[src], Some(&mesh), &Limits::default());
+    assert_eq!(
+        graph.edges.len(),
+        1,
+        "mixed known and unknown dsts must emit exactly one edge"
+    );
+    let e = &graph.edges[0];
+    assert_eq!(
+        e.to, "ext:localhost:8080",
+        "mixed known and unknown dsts must remain under ext:<authority>"
+    );
+    assert_eq!(
+        (e.exchanges, e.errors),
+        (100, 7),
+        "mixed known and unknown dsts must preserve logical totals"
+    );
+    assert_eq!(
+        e.resolution,
+        Resolution::Unknown,
+        "mixed known and unknown dsts must have Unknown resolution"
+    );
+}
+
+#[test]
+fn exp_21_two_pod_ips_of_same_service_resolve_once() {
+    use crate::mesh::input::{Endpoint, EndpointSlice, SlicePort};
+    let mesh = Snapshot {
+        services: vec![service("shop", "api", "10.96.0.7")],
+        slices: vec![EndpointSlice {
+            namespace: "shop".into(),
+            name: "api-a".into(),
+            service: "api".into(),
+            uid: "u-api".into(),
+            generation: 1,
+            ports: vec![SlicePort {
+                name: None,
+                port: 8080,
+            }],
+            endpoints: vec![
+                Endpoint {
+                    ip: "10.244.1.10".into(),
+                    ready: true,
+                    serving: true,
+                    terminating: false,
+                    zone: None,
+                },
+                Endpoint {
+                    ip: "10.244.1.11".into(),
+                    ready: true,
+                    serving: true,
+                    terminating: false,
+                    zone: None,
+                },
+            ],
+        }],
+        ..Snapshot::default()
+    };
+    let src = source(
+        "shop",
+        "toto",
+        vec![Call {
+            authority: "localhost:8080".into(),
+            exchanges: 100,
+            errors: 7,
+            dsts: vec!["10.244.1.10:8080".into(), "10.244.1.11:8080".into()],
+        }],
+    );
+    let graph = build(&[src], Some(&mesh), &Limits::default());
+    assert_eq!(
+        graph.edges.len(),
+        1,
+        "two pod IPs of one Service must emit exactly one edge"
+    );
+    let e = &graph.edges[0];
+    assert_eq!(
+        e.to, "svc:shop/api",
+        "two pod IPs of one Service must resolve to svc:shop/api"
+    );
+    assert_eq!(
+        (e.exchanges, e.errors),
+        (100, 7),
+        "two pod IPs of one Service must preserve logical totals once"
+    );
+    assert_eq!(
+        e.resolution,
+        Resolution::Inferred,
+        "origin.dst fallback to one Service must remain Inferred"
     );
 }

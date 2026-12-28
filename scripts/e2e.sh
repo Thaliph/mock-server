@@ -3572,13 +3572,13 @@ jq -e --arg a "$egr_authority" '([.rows[] | select(.[0] == "inbound")] | length 
 browse map /ui/map --wait 'external hosts'
 jq -e '([.links[] | select(.href == "/ui/workloads/egr-19/front" and .text == "egr-19/front")] | length) == 1
   and ([.links[] | select(.href == "/ui/workloads/disc-22/users" and .text == "disc-22/users")] | length) == 1
-  and ([.links[] | select(.href == "/ui/endpoints?deployment=egr-19%2Ffront" and (.text | test("^[0-9]+ calls")))] | length) >= 1' \
+  and ([.links[] | select((.href | startswith("/ui/endpoints?deployment=egr-19%2Ffront&authority=")) and (.text | test("^[0-9]+ calls")))] | length) >= 1' \
   "$WORK/browse-map.json" >/dev/null \
   || fail "exp_25: the Map tab does not draw the edge from egr-19/front to disc-22/users: $(jq -c '.links' "$WORK/browse-map.json")"
 curl -fs --max-time 10 localhost:18082/v1/map > "$WORK/map.json" || fail "exp_25: cannot read /v1/map"
-jq -e '[.edges[] | select(.from == "dep:egr-19/front" and .to == "dep:disc-22/users" and .exchanges > 0)] | length == 1' \
+jq -e '[.edges[] | select(.from == "dep:egr-19/front" and .to == "svc:disc-22/users" and .exchanges > 0)] | length == 1' \
   "$WORK/map.json" >/dev/null \
-  || fail "exp_25: /v1/map has no edge from egr-19/front to disc-22/users: $(jq -c '.edges' "$WORK/map.json")"
+  || fail "exp_25: /v1/map has no edge from egr-19/front to svc:disc-22/users: $(jq -c '.edges' "$WORK/map.json")"
 browse outbound "$egr_href" --wait '/users/{users_id}' --expand
 jq -e '(.methods | map(ascii_upcase) | unique) == ["GET", "PUT"]' "$WORK/browse-outbound.json" >/dev/null \
   || fail "shr_20: the outbound document page lists the operations $(jq -c .methods "$WORK/browse-outbound.json")"

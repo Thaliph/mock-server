@@ -3,7 +3,7 @@ name: ci
 # Dependent stages (spec FND-10):
 #   changes ──▶ classifies the change (scripts/ci_plan.py, tested first); a job below runs only when a gate
 #               of its categories is set. Every other event, an unknown path, a change under .github/ (except
-#               dependabot.yml and scorecard.yml) or to scripts/ci_plan.py, a push without a valid ancestor
+#               templates, dependabot.yml and scorecard.yml) or to scripts/ci_plan.py, a push without a valid ancestor
 #               commit, and an empty diff set every gate.
 #   lint ──▶ test                (in parallel:)
 #   lint ──▶ image ──▶ e2e        e2e waits for the image and the chart stage, not for the tests
@@ -77,6 +77,7 @@ jobs:
       gate_e2e: ${{ steps.plan.outputs.gate_e2e }}
       gate_e2e_load: ${{ steps.plan.outputs.gate_e2e_load }}
       gate_e2e_autoscaling: ${{ steps.plan.outputs.gate_e2e_autoscaling }}
+      gate_vm_archive: ${{ steps.plan.outputs.gate_vm_archive }}
       gate_vm_boot: ${{ steps.plan.outputs.gate_vm_boot }}
       gate_e2e_compose: ${{ steps.plan.outputs.gate_e2e_compose }}
       gate_fuzz_http1: ${{ steps.plan.outputs.gate_fuzz_http1 }}
@@ -104,11 +105,12 @@ jobs:
           elif [ "$EVENT" = push ] && [[ -n $BEFORE && ! $BEFORE =~ ^0+$ ]] \
             && git cat-file -e "$BEFORE^{commit}" 2>/dev/null \
             && git merge-base --is-ancestor "$BEFORE" HEAD 2>/dev/null; then
-            git diff -z --name-only --no-renames "$BEFORE" HEAD > "$changed"
+            BASE=$BEFORE
+            git diff -z --name-only --no-renames "$BASE" HEAD > "$changed"
           else
             : > "$changed" # empty list: forces full=true
           fi
-          python3 -I scripts/ci_plan.py --event "$EVENT" --changed "$changed" >> "$GITHUB_OUTPUT"
+          python3 -I scripts/ci_plan.py --event "$EVENT" --changed "$changed" --base "$BASE" >> "$GITHUB_OUTPUT"
 
   lint:
     needs: changes
@@ -517,7 +519,7 @@ jobs:
     # the static musl binaries and the units, checked by scripts/check-external-archive.sh. It is built
     # here and never signed: only the publish job of release.yml signs it.
     needs: [changes, lint]
-    if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_image == 'true' }}
+    if: ${{ !failure() && !cancelled() && needs.changes.outputs.gate_vm_archive == 'true' }}
     strategy:
       fail-fast: true
       matrix:
@@ -1000,6 +1002,7 @@ jobs:
       GATE_E2E_LOAD: ${{ needs.changes.outputs.gate_e2e_load }}
       GATE_E2E_COMPOSE: ${{ needs.changes.outputs.gate_e2e_compose }}
       GATE_E2E_AUTOSCALING: ${{ needs.changes.outputs.gate_e2e_autoscaling }}
+      GATE_VM_ARCHIVE: ${{ needs.changes.outputs.gate_vm_archive }}
       GATE_VM_BOOT: ${{ needs.changes.outputs.gate_vm_boot }}
       GATE_FUZZ_HTTP1: ${{ needs.changes.outputs.gate_fuzz_http1 }}
       GATE_FUZZ_DISCOVERY: ${{ needs.changes.outputs.gate_fuzz_discovery }}
@@ -1036,7 +1039,7 @@ jobs:
           check codeql-rust "$CODEQL_RUST" "$GATE_CODEQL_RUST"
           check codeql-actions "$CODEQL_ACTIONS" "$GATE_CODEQL_ACTIONS"
           check image "$IMAGE" "$GATE_IMAGE"
-          check vm-archive "$VM_ARCHIVE" "$GATE_IMAGE"
+          check vm-archive "$VM_ARCHIVE" "$GATE_VM_ARCHIVE"
           check vm-boot "$VM_BOOT" "$GATE_VM_BOOT"
           check e2e "$E2E" "$GATE_E2E"
           check e2e-load "$E2E_LOAD" "$GATE_E2E_LOAD"
@@ -1047,5 +1050,5 @@ jobs:
           check e2e-compose "$E2E_COMPOSE" "$GATE_E2E_COMPOSE"
           check fuzz "$FUZZ" "$GATE_FUZZ_HTTP1"
           check fuzz-discovery "$FUZZ_DISCOVERY" "$GATE_FUZZ_DISCOVERY"
-          echo "gates: lint=$GATE_LINT test=$GATE_TEST hooks=$GATE_HOOKS docs=$GATE_DOCS chart=$GATE_CHART security=$GATE_SECURITY cooldown=$GATE_COOLDOWN vendored-ui=$GATE_VENDORED_UI trivy-config=$GATE_TRIVY_CONFIG codeql-rust=$GATE_CODEQL_RUST codeql-actions=$GATE_CODEQL_ACTIONS image=$GATE_IMAGE e2e=$GATE_E2E e2e-load=$GATE_E2E_LOAD e2e-autoscaling=$GATE_E2E_AUTOSCALING e2e-compose=$GATE_E2E_COMPOSE vm-boot=$GATE_VM_BOOT fuzz=$GATE_FUZZ_HTTP1 fuzz-discovery=$GATE_FUZZ_DISCOVERY"
+          echo "gates: lint=$GATE_LINT test=$GATE_TEST hooks=$GATE_HOOKS docs=$GATE_DOCS chart=$GATE_CHART security=$GATE_SECURITY cooldown=$GATE_COOLDOWN vendored-ui=$GATE_VENDORED_UI trivy-config=$GATE_TRIVY_CONFIG codeql-rust=$GATE_CODEQL_RUST codeql-actions=$GATE_CODEQL_ACTIONS image=$GATE_IMAGE e2e=$GATE_E2E e2e-load=$GATE_E2E_LOAD e2e-autoscaling=$GATE_E2E_AUTOSCALING e2e-compose=$GATE_E2E_COMPOSE vm-archive=$GATE_VM_ARCHIVE vm-boot=$GATE_VM_BOOT fuzz=$GATE_FUZZ_HTTP1 fuzz-discovery=$GATE_FUZZ_DISCOVERY"
           exit "$fail"

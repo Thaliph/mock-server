@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "ci_plan.py"
@@ -41,6 +42,7 @@ GATES = [
     "gate_e2e",
     "gate_e2e_load",
     "gate_e2e_autoscaling",
+    "gate_vm_archive",
     "gate_vm_boot",
     "gate_e2e_compose",
     "gate_fuzz_http1",
@@ -195,6 +197,7 @@ class Fnd10Classification(unittest.TestCase):
                 "chart",
                 "trivy_config",
                 "image",
+                "vm_archive",
                 "e2e",
                 "e2e_load", "e2e_compose",
             )
@@ -218,6 +221,13 @@ class Fnd10Classification(unittest.TestCase):
         # The scan must see the known cases, or it is not looking at what it claims to check.
         for known in ("docs/SPEC.md", "deploy/helm/mimic/templates/crd.yaml"):
             self.assertIn(known, outside)
+        # Each new SPEC.md reader needs a review of spec_inputs before CI can skip Rust.
+        self.assertEqual(outside["docs/SPEC.md"], {
+            "crates/mimic-core/src/traffic/tests.rs",
+            "crates/mimic-core/src/mesh/tests_reason.rs",
+            "crates/mimic-controller/src/main.rs",
+            "crates/mimic-controller/src/webhook.rs",
+        })
         for rel, users in sorted(outside.items()):
             with self.subTest(target=rel):
                 self.assertTrue((ROOT / rel).is_file(), f"include target {rel} does not exist")
@@ -247,6 +257,7 @@ class Fnd10Classification(unittest.TestCase):
                 "chart",
                 "trivy_config",
                 "image",
+                "vm_archive",
                 "e2e",
                 "e2e_load", "e2e_compose",
             )
@@ -285,8 +296,7 @@ class Fnd10Classification(unittest.TestCase):
         # "docs-extra/x.md" is a Markdown file, hence docs.
         self.assertFalse(run(["docs-extra/x.md"])["full"])
 
-    def test_vm_15_archive_inputs_run_the_image_gate(self):
-        # The vm-archive job runs on the image gate: its scripts, the units and the Dockerfile.
+    def test_vm_15_archive_has_its_own_gate(self):
         for path in (
             "scripts/build-external-archive.sh",
             "scripts/check-external-archive.sh",
@@ -297,13 +307,22 @@ class Fnd10Classification(unittest.TestCase):
             with self.subTest(path=path):
                 r = run([path])
                 self.assertFalse(r["full"])
-                self.assertTrue(r["gate_image"])
+                self.assertTrue(r["gate_vm_archive"])
+        for path in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".dockerignore", "crates/mimic-sidecar/src/main.rs"):
+            self.assertTrue(run([path])["gate_vm_archive"], path)
+        for path in ("deploy/helm/mimic/values.yaml", "scripts/e2e.sh", ".trivyignore.yaml", "images/valkey/Dockerfile"):
+            self.assertFalse(run([path])["gate_vm_archive"], path)
+        text = CI_YML.read_text()
+        self.assertIn("needs.changes.outputs.gate_vm_archive == 'true'", job_block(text, "vm-archive"))
+        self.assertIn('check vm-archive "$VM_ARCHIVE" "$GATE_VM_ARCHIVE"', job_block(text, "ci-ok"))
 
     def test_vm_15_boot_inputs_run_the_boot_job_and_its_archive(self):
-        # #860: the harness and the guest scripts open only this gate, and the image gate of the archive that it needs.
-        for path in ("scripts/vm-run.sh", "scripts/e2e-vm-boot.sh", "scripts/vm/boot-guest.sh", "scripts/vm/Dockerfile"):
+        for path in (
+            "scripts/vm-run.sh", "scripts/e2e-vm-boot.sh", "scripts/vm/boot-guest.sh", "scripts/vm/Dockerfile",
+            "deploy/vm/mimic-redirect.service", "scripts/build-external-archive.sh",
+        ):
             with self.subTest(path=path):
-                self.assertTrue(on(run([path]), "image", "vm_boot"))
+                self.assertTrue(on(run([path]), "vm_archive", "vm_boot"))
         for path in (
             "deploy/vm/mimic-redirect.service",
             "docs/wiki/VM.md",
@@ -315,7 +334,7 @@ class Fnd10Classification(unittest.TestCase):
             with self.subTest(path=path):
                 r = run([path])
                 self.assertFalse(r["full"])
-                self.assertTrue(r["gate_vm_boot"] and r["gate_image"])
+                self.assertTrue(r["gate_vm_boot"] and r["gate_vm_archive"])
         for path in ("docs/wiki/Home.md", "deploy/helm/mimic/values.yaml", "crates/mimic-sidecar/src/lib.rs", "scripts/e2e-vm.sh"):
             with self.subTest(path=path):
                 self.assertFalse(run([path])["gate_vm_boot"])
@@ -492,6 +511,70 @@ class Fnd10Classification(unittest.TestCase):
         self.assertEqual({k for k in r if k.startswith("gate_")}, set(GATES))
 
 
+class DocInputs(unittest.TestCase):
+    def compare(self, path, edit, *other, event="pull_request"):
+        before = (ROOT / path).read_text()
+        after = edit(before)
+        self.assertNotEqual(before, after)
+        with patch.object(plan, "read_doc", side_effect=[before, after]):
+            return plan.classify(event, [path, *other], base="a" * 40)
+
+    def test_fnd_10_templates_are_docs_but_workflows_and_unknown_github_paths_run_everything(self):
+        for path in (".github/ISSUE_TEMPLATE/field-report.yml", ".github/pull_request_template.md"):
+            self.assertTrue(on(run([path]), "docs"), path)
+        for path in (".github/workflows/release.yml", ".github/CODEOWNERS", ".github/ISSUE_TEMPLATE-extra/x.yml"):
+            self.assertTrue(run([path])["full"], path)
+
+    def test_fnd_10_wiki_prose_and_unrelated_examples_skip_builds_on_pr_and_push(self):
+        for path in ("docs/wiki/Docker-Compose.md", "docs/wiki/VM.md"):
+            for event in ("pull_request", "push"):
+                r = self.compare(path, lambda s: "Log example\n```bash\necho logs\n```\n" + s, event=event)
+                self.assertTrue(on(r, "docs"), (path, event, r))
+
+    def test_fnd_10_block_selectors_match_the_shell_suites(self):
+        # The Compose wrappers out() and page() pass their first argument to wiki().
+        compose = (ROOT / "scripts/e2e-compose.sh").read_text()
+        calls = re.findall(r"""\b(?:wiki|out|page) (['"])(.*?)\1""", compose)
+        keys = {key for _, key in calls if key != "$1"}
+        active = "compose ps -q $1)"
+        keys.remove(active)
+        for service in re.findall(r" active (\w+) \|\|", compose):
+            keys.add(active.replace("$1", service))
+        self.assertEqual(keys, set(plan.COMPOSE_BLOCKS))
+        guest = (ROOT / "scripts/vm/boot-guest.sh").read_text()
+        calls = re.findall(r"""\bwiki (['"])(.*?)\1""", guest)
+        self.assertEqual({key for _, key in calls}, set(plan.VM_BLOCKS))
+
+    def test_dcp_19_compose_blocks_and_podman_setup_are_inputs(self):
+        for old in ("front/users/1", "compose ps -q api)", "export DOCKER_HOST=", "docker compose down -v"):
+            r = self.compare("docs/wiki/Docker-Compose.md", lambda s: s.replace(old, "changed"))
+            self.assertTrue(on(r, "docs", "chart", "image", "e2e_compose"), old)
+        # A new first match changes the block that awk runs, even if the old block stays.
+        r = self.compare("docs/wiki/Docker-Compose.md", lambda s: "```bash\necho front/users/1\n```\n" + s)
+        self.assertTrue(r["gate_e2e_compose"])
+
+    def test_vm_20_vm_commands_and_grep_inputs_need_the_archive_only(self):
+        for old in ("--no-create-home", "iifname", "systemctl reset-failed", "MIMIC_REDIRECT_ACTION=remove"):
+            r = self.compare("docs/wiki/VM.md", lambda s: s.replace(old, "changed"))
+            self.assertTrue(on(r, "docs", "vm_archive", "vm_boot"), old)
+
+    def test_fnd_10_spec_keeps_chart_checks_and_runs_rust_for_the_tables_it_reads(self):
+        r = self.compare("docs/SPEC.md", lambda s: s + "More text\n")
+        self.assertTrue(on(r, "docs", "chart"))
+        for old in ("| Row | Sidecar |", "tsm-table:end", "queue-timeout", "mimic_limit", "mimic_webhook_admissions_total"):
+            r = self.compare("docs/SPEC.md", lambda s: s.replace(old, "changed"))
+            self.assertTrue(r["gate_test"] and r["gate_lint"], old)
+
+    def test_fnd_10_doc_optimization_preserves_mixed_changes_and_fallbacks(self):
+        for path in ("docs/SPEC.md", "docs/wiki/VM.md", "docs/wiki/Docker-Compose.md"):
+            r = self.compare(path, lambda s: s + "More text\n", "crates/mimic-init/src/main.rs")
+            self.assertTrue(all(r["gate_" + k] for k in ("test", "image", "vm_archive", "vm_boot", "e2e", "e2e_compose")))
+        with patch.object(plan, "read_doc", return_value=None):
+            for path in ("docs/SPEC.md", "docs/wiki/VM.md", "docs/wiki/Docker-Compose.md"):
+                self.assertEqual(plan.classify("push", [path], base="a" * 40), run([path]))
+        self.assertTrue(plan.classify("schedule", ["docs/wiki/VM.md"])["full"])
+
+
 class Adm70Gate(unittest.TestCase):
     """ADM-70: the gate of the e2e-autoscaling job (#455)."""
 
@@ -608,6 +691,13 @@ def job_block(text, name):
 
 
 class Fnd10Workflow(unittest.TestCase):
+    def test_fnd_10_workflow_compares_docs_with_the_base_of_the_diff(self):
+        changes = job_block(CI_YML.read_text(), "changes")
+        self.assertIn('BASE=$BEFORE', changes)
+        self.assertIn('--changed "$changed" --base "$BASE"', changes)
+        for gate in GATES:
+            self.assertIn(f"{gate}: ${{{{ steps.plan.outputs.{gate} }}}}", changes)
+
     def test_fnd_10_workflow_reads_only_known_gates(self):
         # Every gate that ci.yml reads exists in the classifier, and every gate is read.
         text = CI_YML.read_text(encoding="utf-8")

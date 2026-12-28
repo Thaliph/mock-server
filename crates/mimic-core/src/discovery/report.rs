@@ -130,6 +130,9 @@ pub struct Stats {
     /// the controller (spec §7.3, stamping); a sidecar never serialises it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_seen: Option<u64>,
+    /// gRPC response status counts from trailers or headers (spec §6.4, #975).
+    #[serde(default, skip_serializing_if = "SortedMap::is_empty")]
+    pub grpc_statuses: SortedMap<u16, u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -335,6 +338,16 @@ impl Stats {
     fn of(exchange: &Exchange<'_>) -> Self {
         let mut s = Stats::default();
         *s.statuses.entry(exchange.status).or_default() += 1;
+        if let Some(code) = exchange
+            .observation
+            .resp_trailers
+            .iter()
+            .chain(exchange.observation.resp_headers.iter())
+            .find(|(k, _)| k.eq_ignore_ascii_case("grpc-status"))
+            .and_then(|(_, v)| v.trim().parse::<u16>().ok())
+        {
+            *s.grpc_statuses.entry(code).or_default() += 1;
+        }
         s.latency.observe(exchange.head_ms);
         // An authority has no userinfo (spec §4.1), but it is redacted like any other value.
         let host = exchange
@@ -373,6 +386,9 @@ impl Stats {
         if self.statuses.keys().any(|s| !(100..=599).contains(s)) {
             return Err(Violation::Status);
         }
+        if self.grpc_statuses.len() > 64 {
+            return Err(Violation::Status);
+        }
         self.latency.check()?;
         if self.hosts.len() > MAX_HOSTS {
             return Err(Violation::Hosts);
@@ -392,6 +408,10 @@ impl Stats {
     fn merge(&mut self, other: Stats) {
         for (status, n) in other.statuses {
             let mine = self.statuses.entry(status).or_default();
+            *mine = mine.saturating_add(n);
+        }
+        for (code, n) in other.grpc_statuses {
+            let mine = self.grpc_statuses.entry(code).or_default();
             *mine = mine.saturating_add(n);
         }
         self.latency.merge(&other.latency);
