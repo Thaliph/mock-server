@@ -897,8 +897,10 @@ Everything below except the capture tap, content decoding and the recorder threa
   raw bytes (no percent-decoding, case kept; an empty last segment, i.e. a trailing slash, is
   a segment). Per position, a segment is a **parameter** when its value is id-like: digits only;
   a UUID (8-4-4-4-12 hex, any case); a ULID (26 Crockford base32); hex of at least 8 characters
-  with a digit; an RFC 3339 date or date-time; at least 16 characters with a letter and a
-  digit; a value caught by a redaction detector (below); or anything containing `@`. Other
+  with a digit; an RFC 3339 date or date-time; at least 8 ASCII uppercase letters and digits with
+  a letter and a digit; at least 8 ASCII letters and digits with an uppercase letter, a lowercase
+  letter and at least two digits; at least 16 characters with a letter and a digit; a value caught
+  by a redaction detector (below); or anything containing `@`. Other
   segments are literals. Templates form a tree: below one node, at most
   `MIMIC_DISCOVERY_MAX_LITERALS` distinct literal children are kept; when one more appears the
   node becomes **absorbing**: its literals and its parameter child merge into one parameter, and

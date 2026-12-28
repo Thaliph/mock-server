@@ -24,9 +24,30 @@ pub fn is_param(segment: &str) -> bool {
         || is_ulid(b)
         || (b.len() >= 8 && has_digit && b.iter().all(u8::is_ascii_hexdigit))
         || is_rfc3339(b)
+        || is_upper_alnum_id(b)
+        || is_mixed_alnum_id(b)
         || (segment.chars().count() >= 16 && has_letter && has_digit)
         || segment_rule(segment).is_some()
         || b.contains(&b'@')
+}
+
+/// 8 or more ASCII uppercase letters and digits, with at least one letter and one digit.
+fn is_upper_alnum_id(b: &[u8]) -> bool {
+    b.len() >= 8
+        && b.iter()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        && b.iter().any(u8::is_ascii_uppercase)
+        && b.iter().any(u8::is_ascii_digit)
+}
+
+/// 8 or more ASCII letters and digits, with at least one uppercase letter, one lowercase letter,
+/// and two digits.
+fn is_mixed_alnum_id(b: &[u8]) -> bool {
+    b.len() >= 8
+        && b.iter().all(u8::is_ascii_alphanumeric)
+        && b.iter().any(u8::is_ascii_uppercase)
+        && b.iter().any(u8::is_ascii_lowercase)
+        && b.iter().filter(|c| c.is_ascii_digit()).count() >= 2
 }
 
 pub(super) fn is_uuid(b: &[u8]) -> bool {
