@@ -2,8 +2,8 @@
 
 Step 4 of [Get started](Home#get-started). A `MimicLoadTest` replays the
 inbound endpoints that mimic discovered on one Deployment against that Deployment's pods, with no scenario to
-write. It runs **only while the Deployment is in [mock mode](Mock-mode)**, so the load does not reach the
-real destinations the application calls.
+write. Mock mode is required. Allowed passthrough, real datastores, mirrors, and requests in flight can
+still reach a live dependency.
 
 > **Warning**
 > `mimic-load` sends generated requests and mapped `credentials` over **cleartext HTTP/1.1** to target pod IPs.

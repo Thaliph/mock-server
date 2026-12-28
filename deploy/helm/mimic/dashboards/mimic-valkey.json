@@ -41,7 +41,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "1 when Prometheus scrapes the Valkey exporter. No data means valkey.metrics.enabled is false or the exporter is not scraped.",
+      "description": "1 when every scraped Valkey exporter target is up; 0 flags any failing target. No data means valkey.metrics.enabled is false or the exporter is not scraped.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -108,13 +108,13 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "max(up{job=\"mimic-valkey\", namespace=\"$namespace\"})",
+          "expr": "min(up{job=\"mimic-valkey\", namespace=\"$namespace\"})",
           "legendFormat": "__auto",
           "range": true,
           "refId": "A"
         }
       ],
-      "title": "Exporter scrape up",
+      "title": "Exporter scrape up (min)",
       "type": "stat"
     },
     {
