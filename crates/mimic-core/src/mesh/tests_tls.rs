@@ -140,15 +140,20 @@ fn mtl_08_only_a_longer_retry_after_replaces_the_delay() {
 #[test]
 fn mtl_20_the_reasons_have_the_names_of_the_metric() {
     for (reason, name) in [
+        (Reason::NoCertificate, "no_certificate"),
         (Reason::Expired, "expired"),
         (Reason::Untrusted, "untrusted"),
         (Reason::InvalidIdentity, "invalid_identity"),
         (Reason::IdentityMismatch, "identity_mismatch"),
+        (Reason::Timeout, "timeout"),
+        (Reason::Late, "late"),
+        (Reason::Limit, "limit"),
         (Reason::Protocol, "protocol"),
     ] {
         assert_eq!(reason.label(), name);
         assert_eq!(reason.to_string(), name);
     }
+    assert_eq!(Reason::ALL.len(), 9);
 }
 
 #[test]
@@ -247,6 +252,14 @@ fn mtl_15_receiver_decision_table_all_modes() {
     assert_eq!(
         receiver_decision(TlsMode::Permissive, 8080, &[], &[], ms(99), true, false),
         ReceiverDecision::HoldApp(ms(1))
+    );
+    assert_eq!(
+        receiver_decision(TlsMode::Permissive, 8080, &[], b"ok", ms(100), false, true),
+        ReceiverDecision::Plain
+    );
+    assert_eq!(
+        receiver_decision(TlsMode::Strict, 8080, &[], b"ok", ms(0), false, false),
+        ReceiverDecision::RefusePlain
     );
     assert_eq!(
         receiver_decision(TlsMode::Permissive, 8080, &[], &[], ms(100), true, false),

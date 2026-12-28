@@ -461,3 +461,1340 @@ async fn mtl_17_plain_app_tls_and_server_first_pass_through_unchanged() {
     app.await.unwrap();
     shared.shutdown();
 }
+
+/// Builds a real TLS 1.3 ClientHello offering ALPN `mimic-mesh/1` so `rustls::ServerConnection`
+/// accepts it and holds the handshake slot waiting for Certificate/Finished (MTL-18, MTL-22).
+fn real_mesh_client_hello(caller: &Credentials, expected_id: &str) -> Vec<u8> {
+    let expected = BTreeSet::from([Identity::parse(expected_id).unwrap().application]);
+    let cfg = Arc::new(caller.caller(expected, clock()).unwrap());
+    let name = ServerName::try_from("mimic.invalid").unwrap();
+    let mut conn = rustls::ClientConnection::new(cfg, name).unwrap();
+    let mut hello = Vec::new();
+    conn.write_tls(&mut hello).unwrap();
+    hello
+}
+
+async fn connect_from_ip(local_ip: &str, remote: SocketAddr) -> TcpStream {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    let bind: SocketAddr = format!("{local_ip}:0").parse().unwrap();
+    socket.bind(bind).unwrap();
+    socket.connect(remote).await.unwrap()
+}
+
+fn counter_value(text: &str, prefix: &str) -> u64 {
+    text.lines()
+        .find_map(|line| {
+            line.strip_prefix(prefix)
+                .and_then(|rest| rest.strip_prefix(' '))
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+        .unwrap_or(0)
+}
+
+fn scrape(metrics: &mimic_runtime::metrics::Metrics) -> String {
+    metrics.encode()
+}
+
+fn is_reset_or_eof(res: &std::io::Result<usize>) -> bool {
+    match res {
+        Ok(0) => true,
+        Err(e) => matches!(
+            e.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof
+        ),
+        Ok(_) => false,
+    }
+}
+
+async fn spawn_receiver_with_metrics(
+    app_addr: SocketAddr,
+    mode: TlsMode,
+    server_creds: Credentials,
+) -> (SocketAddr, Arc<Shared>, mimic_runtime::metrics::Metrics) {
+    let mut metrics = mimic_runtime::metrics::Metrics::new("sidecar", "test");
+    let cert_state = CertificateState::new(mode);
+    cert_state.install_for_test(server_creds);
+    let receiver = mimic_sidecar::mesh::receiver::ReceiverState::new();
+    receiver.register(&mut metrics);
+    let shared = Arc::new(
+        Shared::new(
+            vec![],
+            TunnelMetrics::default(),
+            Arc::new(move |_| Ok(app_addr)),
+        )
+        .with_max_connections(2048)
+        .with_mesh_certificate(cert_state)
+        .with_mesh_receiver(receiver)
+        .with_mesh_tls(mode),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    mimic_sidecar::listener::spawn_listener(listener, Direction::Inbound, shared.clone());
+    (addr, shared, metrics)
+}
+
+#[tokio::test]
+async fn mtl_18_off_immediate_permissive_hold_and_late_client_hello() {
+    let authority = Authority::new();
+    let caller = creds_for(&authority, CART);
+    let hello = real_mesh_client_hello(&caller, IDENTITY);
+
+    // 1. In `off`, silent plain client gets server-first banner in < 250 ms.
+    let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr = app_listener.local_addr().unwrap();
+    let app = tokio::spawn(async move {
+        let (mut s, _) = app_listener.accept().await.unwrap();
+        s.write_all(b"220 ready\r\n").await.unwrap();
+        let mut buf = [0u8; 16];
+        let _ = s.read(&mut buf).await;
+    });
+    let (inbound, shared, metrics) =
+        spawn_receiver_with_metrics(app_addr, TlsMode::Off, creds_for(&authority, IDENTITY)).await;
+    let t0 = std::time::Instant::now();
+    let mut s = TcpStream::connect(inbound).await.unwrap();
+    let mut banner = [0u8; 11];
+    s.read_exact(&mut banner).await.unwrap();
+    let elapsed_off = t0.elapsed();
+    assert_eq!(&banner, b"220 ready\r\n");
+    assert!(
+        elapsed_off < Duration::from_millis(250),
+        "off banner took {elapsed_off:?}"
+    );
+    drop(s);
+    app.await.unwrap();
+    crate::common::until("off plain count recorded", || {
+        counter_value(
+            &scrape(&metrics),
+            "mimic_mesh_tls_connections_total{direction=\"inbound\",result=\"plain\"}",
+        ) == 1
+    })
+    .await;
+    shared.shutdown();
+
+    // 2. In `permissive`, silent plain client gets banner in [100 ms, 300 ms), and a client
+    //    that sends first gets its answer immediately (< 100 ms).
+    let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr = app_listener.local_addr().unwrap();
+    let app = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut s, _) = app_listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                s.write_all(b"220 ready\r\n").await.unwrap();
+                if let Ok(n) = s.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = s.write_all(b"OK\r\n").await;
+                }
+            });
+        }
+    });
+    let (inbound, shared, _) = spawn_receiver_with_metrics(
+        app_addr,
+        TlsMode::Permissive,
+        creds_for(&authority, IDENTITY),
+    )
+    .await;
+    let t0 = std::time::Instant::now();
+    let mut s = TcpStream::connect(inbound).await.unwrap();
+    let mut banner = [0u8; 11];
+    s.read_exact(&mut banner).await.unwrap();
+    let elapsed_perm = t0.elapsed();
+    assert_eq!(&banner, b"220 ready\r\n");
+    assert!(
+        elapsed_perm >= Duration::from_millis(95) && elapsed_perm < Duration::from_millis(300),
+        "permissive banner took {elapsed_perm:?}"
+    );
+    drop(s);
+
+    // Client-first plain HTTP request gets its answer without waiting for the 100 ms hold.
+    let app_http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_http_addr = app_http_listener.local_addr().unwrap();
+    let app_http = tokio::spawn(async move {
+        let (mut s, _) = app_http_listener.accept().await.unwrap();
+        let mut buf = [0u8; 256];
+        let _ = s.read(&mut buf).await.unwrap();
+        s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+    });
+    let (inbound_http, shared_http, _) = spawn_receiver_with_metrics(
+        app_http_addr,
+        TlsMode::Permissive,
+        creds_for(&authority, IDENTITY),
+    )
+    .await;
+    let t0 = std::time::Instant::now();
+    let mut s = TcpStream::connect(inbound_http).await.unwrap();
+    s.write_all(b"GET /fast HTTP/1.1\r\nHost: pay\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = Vec::new();
+    s.read_to_end(&mut resp).await.unwrap();
+    assert!(resp.starts_with(b"HTTP/1.1 200 OK"));
+    assert!(
+        t0.elapsed() < Duration::from_millis(100),
+        "client-first permissive took {:?}",
+        t0.elapsed()
+    );
+    app_http.await.unwrap();
+    shared_http.shutdown();
+    app.abort();
+    shared.shutdown();
+
+    // 3. Late ClientHello 300 ms after accept gets reset and counts failed/late in both modes;
+    //    no byte of the app is sent twice.
+    for mode in [TlsMode::Off, TlsMode::Permissive] {
+        let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app_addr = app_listener.local_addr().unwrap();
+        let app = tokio::spawn(async move {
+            let (mut s, _) = app_listener.accept().await.unwrap();
+            s.write_all(b"220 banner\r\n").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let _ = s.write_all(b"220 tail\r\n").await;
+            let mut buf = [0u8; 16];
+            let _ = s.read(&mut buf).await;
+        });
+        let (inbound, shared, metrics) =
+            spawn_receiver_with_metrics(app_addr, mode, creds_for(&authority, IDENTITY)).await;
+        let mut s = TcpStream::connect(inbound).await.unwrap();
+        let mut banner = [0u8; 12];
+        s.read_exact(&mut banner).await.unwrap();
+        assert_eq!(&banner, b"220 banner\r\n");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        s.write_all(&hello).await.unwrap();
+        let mut rest = Vec::new();
+        let read_res = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut rest))
+            .await
+            .expect("late ClientHello closed promptly");
+        assert!(
+            !rest.windows(12).any(|w| w == b"220 banner\r\n"),
+            "{mode:?}: banner sent twice"
+        );
+        assert!(
+            matches!(read_res, Ok(0)) || read_res.is_err(),
+            "{mode:?}: expected reset/close, got {read_res:?} with {rest:?}"
+        );
+        crate::common::until("late metric recorded", || {
+            let text = scrape(&metrics);
+            counter_value(
+                &text,
+                "mimic_mesh_tls_failures_total{direction=\"inbound\",reason=\"late\"}",
+            ) == 1
+        })
+        .await;
+        let text = scrape(&metrics);
+        assert_eq!(
+            counter_value(
+                &text,
+                "mimic_mesh_tls_connections_total{direction=\"inbound\",result=\"failed\"}"
+            ),
+            1,
+            "{mode:?}: failed connection count"
+        );
+        app.abort();
+        shared.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn mtl_18_permissive_delayed_mesh_peer_works() {
+    let authority = Authority::new();
+    let server = creds_for(&authority, IDENTITY);
+    let caller = creds_for(&authority, CART);
+
+    let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr = app_listener.local_addr().unwrap();
+    let app = tokio::spawn(async move {
+        let (mut s, _) = app_listener.accept().await.unwrap();
+        s.write_all(b"BANNER\r\n").await.unwrap();
+        let mut buf = [0u8; 4];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"PING");
+        s.write_all(b"PONG").await.unwrap();
+    });
+
+    let (inbound, shared, metrics) =
+        spawn_receiver_with_metrics(app_addr, TlsMode::Permissive, server).await;
+
+    // 300 ms one-way delay relay including TCP handshake: wait for the client's first flight
+    // (ClientHello), delay 300 ms, then connect to `inbound` and deliver it immediately so
+    // `accept()` and the ClientHello arrive together as on a real 300 ms link.
+    let delay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let delay_addr = delay_listener.local_addr().unwrap();
+    let relay = tokio::spawn(async move {
+        let (mut c, _) = delay_listener.accept().await.unwrap();
+        let mut first = [0u8; 4096];
+        let n = c.read(&mut first).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut s = TcpStream::connect(inbound).await.unwrap();
+        s.write_all(&first[..n]).await.unwrap();
+        let (mut cr, mut cw) = c.split();
+        let (mut sr, mut sw) = s.split();
+        let c2s = async {
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = cr.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                sw.write_all(&buf[..n]).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        let s2c = async {
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = sr.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                cw.write_all(&buf[..n]).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        let _ = tokio::join!(c2s, s2c);
+    });
+
+    let expected = BTreeSet::from([Identity::parse(IDENTITY).unwrap().application]);
+    let cfg = Arc::new(caller.caller(expected, clock()).unwrap());
+    let connector = TlsConnector::from(cfg);
+    let tcp = TcpStream::connect(delay_addr).await.unwrap();
+    let name = ServerName::try_from("mimic.invalid").unwrap();
+    let mut tls = tokio::time::timeout(Duration::from_secs(5), connector.connect(name, tcp))
+        .await
+        .expect("delayed mesh handshake finished within 5 s")
+        .unwrap();
+    let mut banner = [0u8; 8];
+    tls.read_exact(&mut banner).await.unwrap();
+    assert_eq!(&banner, b"BANNER\r\n");
+    tls.write_all(b"PING").await.unwrap();
+    let mut pong = [0u8; 4];
+    tls.read_exact(&mut pong).await.unwrap();
+    assert_eq!(&pong, b"PONG");
+    drop(tls);
+    app.await.unwrap();
+    relay.abort();
+    assert_eq!(
+        counter_value(
+            &scrape(&metrics),
+            "mimic_mesh_tls_connections_total{direction=\"inbound\",result=\"mtls\"}"
+        ),
+        1
+    );
+    shared.shutdown();
+}
+
+#[tokio::test]
+async fn mtl_22_handshake_slot_limits_and_timeout_and_early_close() {
+    let authority = Authority::new();
+    let server = creds_for(&authority, IDENTITY);
+    let caller = creds_for(&authority, CART);
+    let hello = real_mesh_client_hello(&caller, IDENTITY);
+
+    let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr = app_listener.local_addr().unwrap();
+    let app = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = app_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = s.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+
+    let (inbound, shared, metrics) =
+        spawn_receiver_with_metrics(app_addr, TlsMode::Permissive, server).await;
+
+    // Open 16 stalled whole-ClientHello connections from each of 17 loopback addresses (272 total).
+    // 256 hold slots; 16 get reset with reason="limit".
+    let mut held = Vec::with_capacity(272);
+    for ip_idx in 1..=17u8 {
+        let ip = format!("127.0.0.{ip_idx}");
+        for _ in 0..16 {
+            let mut s = connect_from_ip(&ip, inbound).await;
+            s.write_all(&hello).await.unwrap();
+            held.push(s);
+        }
+    }
+
+    // Wait briefly for all 272 handshakes to be registered/rejected.
+    crate::common::until("16 connections rejected with limit", || {
+        counter_value(
+            &scrape(&metrics),
+            "mimic_mesh_tls_failures_total{direction=\"inbound\",reason=\"limit\"}",
+        ) >= 16
+    })
+    .await;
+    assert_eq!(
+        counter_value(
+            &scrape(&metrics),
+            "mimic_mesh_tls_failures_total{direction=\"inbound\",reason=\"limit\"}",
+        ),
+        16
+    );
+
+    // While all 256 slots are full, a valid peer on a new address (127.0.0.18) gets reset.
+    let mut blocked = connect_from_ip("127.0.0.18", inbound).await;
+    blocked.write_all(&hello).await.unwrap();
+    let mut tmp = [0u8; 4096];
+    let res = tokio::time::timeout(Duration::from_secs(1), blocked.read(&mut tmp))
+        .await
+        .expect("overflow peer reset promptly");
+    assert!(
+        is_reset_or_eof(&res),
+        "expected reset while full, got {res:?}"
+    );
+    drop(blocked);
+
+    // Close one of the 256 held connections before 5 s ends; it must free a slot so a valid peer
+    // succeeds immediately.
+    drop(held.remove(0));
+    crate::common::until("early close frees slot as protocol failure", || {
+        let m = scrape(&metrics);
+        counter_value(
+            &m,
+            "mimic_mesh_tls_failures_total{direction=\"inbound\",reason=\"protocol\"}",
+        ) >= 1
+    })
+    .await;
+
+    let mut tls = connect_mesh(inbound, &caller, IDENTITY).await;
+    tls.write_all(b"GET /slot HTTP/1.1\r\nHost: pay\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = Vec::new();
+    tls.read_to_end(&mut resp).await.unwrap();
+    assert!(resp.starts_with(b"HTTP/1.1 200 OK"));
+    drop(tls);
+
+    // Wait for the remaining 255 held handshakes to time out within 6 s.
+    crate::common::until("255 handshakes timed out", || {
+        let m = scrape(&metrics);
+        counter_value(
+            &m,
+            "mimic_mesh_tls_failures_total{direction=\"inbound\",reason=\"timeout\"}",
+        ) == 255
+    })
+    .await;
+    drop(held);
+    app.abort();
+    shared.shutdown();
+}
+
+#[tokio::test]
+async fn mtl_22_half_client_hello_takes_no_slot_and_stays_open_past_6s() {
+    let authority = Authority::new();
+    let server = creds_for(&authority, IDENTITY);
+    let caller = creds_for(&authority, CART);
+    let full = real_mesh_client_hello(&caller, IDENTITY);
+    let half_hello = &full[..20];
+
+    let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr = app_listener.local_addr().unwrap();
+    let app = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = app_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = s.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+
+    let (inbound, shared, metrics) =
+        spawn_receiver_with_metrics(app_addr, TlsMode::Permissive, server).await;
+
+    // 300 half-ClientHello connections (> 256 slot cap) take no handshake slot.
+    let mut halves = Vec::with_capacity(300);
+    for i in 0..300usize {
+        let ip = format!("127.0.0.{}", (i % 10) + 1);
+        let mut s = connect_from_ip(&ip, inbound).await;
+        s.write_all(half_hello).await.unwrap();
+        halves.push(s);
+    }
+
+    // Valid peer is served in < 1 s while all 300 half-ClientHello connections are open.
+    let t0 = std::time::Instant::now();
+    let mut tls = connect_mesh(inbound, &caller, IDENTITY).await;
+    tls.write_all(b"GET /half HTTP/1.1\r\nHost: pay\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = Vec::new();
+    tls.read_to_end(&mut resp).await.unwrap();
+    assert!(resp.starts_with(b"HTTP/1.1 200 OK"));
+    assert!(t0.elapsed() < Duration::from_secs(1));
+    drop(tls);
+
+    // Wait 6.2 s: in `permissive`, half-ClientHello connections must remain open (no reset/timeout).
+    tokio::time::sleep(Duration::from_millis(6200)).await;
+    assert_eq!(
+        counter_value(
+            &scrape(&metrics),
+            "mimic_mesh_tls_failures_total{direction=\"inbound\",reason=\"timeout\"}"
+        ),
+        0
+    );
+    assert_eq!(
+        counter_value(
+            &scrape(&metrics),
+            "mimic_mesh_tls_failures_total{direction=\"inbound\",reason=\"limit\"}"
+        ),
+        0
+    );
+    drop(halves);
+    app.abort();
+    shared.shutdown();
+}
+
+#[tokio::test]
+async fn mtl_22_ten_ip_whole_hello_flood_serves_valid_peer_under_limit() {
+    let authority = Authority::new();
+    let server = creds_for(&authority, IDENTITY);
+    let caller = creds_for(&authority, CART);
+    let hello = real_mesh_client_hello(&caller, IDENTITY);
+
+    let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr = app_listener.local_addr().unwrap();
+    let app = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = app_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = s.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+
+    let (inbound, shared, metrics) =
+        spawn_receiver_with_metrics(app_addr, TlsMode::Permissive, server).await;
+
+    // 1000 whole-ClientHello connections from 10 source IPs (100 per IP).
+    // Only 16 per IP (160 total) hold slots; the other 840 are reset with reason="limit".
+    let mut held = Vec::with_capacity(160);
+    for ip_idx in 1..=10u8 {
+        let ip = format!("127.0.0.{ip_idx}");
+        for j in 0..100usize {
+            let mut s = connect_from_ip(&ip, inbound).await;
+            s.write_all(&hello).await.unwrap();
+            if j < 16 {
+                held.push(s);
+            } else {
+                drop(s);
+            }
+        }
+    }
+
+    crate::common::until("840 flood connections rejected with limit", || {
+        counter_value(
+            &scrape(&metrics),
+            "mimic_mesh_tls_failures_total{direction=\"inbound\",reason=\"limit\"}",
+        ) >= 840
+    })
+    .await;
+
+    // Valid peer from an 11th address is served in < 1 s during the flood.
+    let t0 = std::time::Instant::now();
+    let expected = BTreeSet::from([Identity::parse(IDENTITY).unwrap().application]);
+    let cfg = Arc::new(caller.caller(expected, clock()).unwrap());
+    let tcp = connect_from_ip("127.0.0.11", inbound).await;
+    let mut tls = TlsConnector::from(cfg)
+        .connect(ServerName::try_from("mimic.invalid").unwrap(), tcp)
+        .await
+        .unwrap();
+    tls.write_all(b"GET /flood HTTP/1.1\r\nHost: pay\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = Vec::new();
+    tls.read_to_end(&mut resp).await.unwrap();
+    assert!(resp.starts_with(b"HTTP/1.1 200 OK"));
+    assert!(t0.elapsed() < Duration::from_secs(1));
+    drop(tls);
+    drop(held);
+    app.abort();
+    shared.shutdown();
+}
+
+async fn spawn_receiver_with_plain_ports(
+    app_addr: SocketAddr,
+    mode: TlsMode,
+    plain_ports: Vec<u16>,
+    server_creds: Credentials,
+    tap: Option<Tap>,
+) -> (SocketAddr, Arc<Shared>, mimic_runtime::metrics::Metrics) {
+    let mut metrics = mimic_runtime::metrics::Metrics::new("sidecar", "test");
+    let cert_state = CertificateState::new(mode);
+    cert_state.install_for_test(server_creds);
+    let receiver = mimic_sidecar::mesh::receiver::ReceiverState::new();
+    receiver.register(&mut metrics);
+    let mut shared = Shared::new(
+        vec![],
+        TunnelMetrics::default(),
+        Arc::new(move |_| Ok(app_addr)),
+    )
+    .with_max_connections(2048)
+    .with_mesh_certificate(cert_state)
+    .with_mesh_receiver(receiver)
+    .with_mesh_tls(mode)
+    .with_mesh_plain_ports(plain_ports);
+    if let Some(tap) = tap {
+        shared = shared.with_discovery(tap);
+    }
+    let shared = Arc::new(shared);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    mimic_sidecar::listener::spawn_listener(listener, Direction::Inbound, shared.clone());
+    (addr, shared, metrics)
+}
+
+#[tokio::test]
+async fn mtl_16_strict_decrypted_protocols_and_connect_failed() {
+    let logs = capture_logs();
+    let authority = Authority::new();
+    let caller = creds_for(&authority, CART);
+    let discovery = Discovery::start(&DiscoveryConfig::default(), Some("pay".into())).unwrap();
+
+    // 1. HTTP/1 + discovery + access line in strict mode.
+    let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr = app_listener.local_addr().unwrap();
+    let app = tokio::spawn(async move {
+        let (mut s, _) = app_listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let n = s.read(&mut buf).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&buf[..n]).starts_with("GET /strict HTTP/1.1"),
+            "app sees strict HTTP/1 request"
+        );
+        s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+    });
+    let (inbound, shared, _) = spawn_receiver_with_plain_ports(
+        app_addr,
+        TlsMode::Strict,
+        vec![],
+        creds_for(&authority, IDENTITY),
+        Some(discovery.tap()),
+    )
+    .await;
+    let mut tls = connect_mesh(inbound, &caller, IDENTITY).await;
+    tls.write_all(b"GET /strict HTTP/1.1\r\nHost: pay\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = Vec::new();
+    tls.read_to_end(&mut resp).await.unwrap();
+    let text = String::from_utf8_lossy(&resp);
+    assert!(
+        text.starts_with("HTTP/1.1 200 OK") && text.ends_with("ok"),
+        "expected HTTP 200 ok in strict mode ({} bytes)",
+        text.len()
+    );
+    app.await.unwrap();
+    let line = logs
+        .access_exactly(1)
+        .await
+        .into_iter()
+        .find(|v| {
+            v["message"] == "http exchange" && v["direction"] == "inbound" && v["path"] == "/strict"
+        })
+        .expect("inbound strict mesh access line");
+    assert_eq!(
+        line["mesh_tls"],
+        serde_json::json!(true),
+        "strict mesh_tls field"
+    );
+    assert_eq!(
+        line["peer"],
+        serde_json::json!("shop/cart"),
+        "strict peer field"
+    );
+    crate::common::until("discovery records strict HTTP/1 exchange", || {
+        discovery.report().endpoints().iter().any(|ep| {
+            ep.direction == mimic_core::discovery::report::Direction::Inbound
+                && ep.template == "/strict"
+        })
+    })
+    .await;
+    shared.shutdown();
+
+    // 2. h2c / gRPC in strict mode must stay HTTP/2 even when server sends SETTINGS first.
+    let h2_discovery = Discovery::start(&DiscoveryConfig::default(), Some("pay".into())).unwrap();
+    let h2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h2_addr = h2_listener.local_addr().unwrap();
+    let h2_app = tokio::spawn(async move {
+        let (tcp, _) = h2_listener.accept().await.unwrap();
+        let svc = service_fn(|req: Request<hyper::body::Incoming>| async move {
+            let mut resp = Response::new(Full::new(Bytes::from_static(b"strict-grpc")));
+            resp.headers_mut().insert(
+                "content-type",
+                req.headers()
+                    .get("content-type")
+                    .cloned()
+                    .unwrap_or_else(|| "application/grpc".parse().unwrap()),
+            );
+            resp.headers_mut()
+                .insert("grpc-status", "0".parse().unwrap());
+            Ok::<_, Infallible>(resp)
+        });
+        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+            .serve_connection(TokioIo::new(tcp), svc)
+            .await;
+    });
+    let (h2_in, h2_shared, _) = spawn_receiver_with_plain_ports(
+        h2_addr,
+        TlsMode::Strict,
+        vec![],
+        creds_for(&authority, IDENTITY),
+        Some(h2_discovery.tap()),
+    )
+    .await;
+    let h2_tls = connect_mesh(h2_in, &caller, IDENTITY).await;
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(h2_tls))
+            .await
+            .unwrap();
+    let conn_task = tokio::spawn(conn);
+    let req = Request::builder()
+        .method("POST")
+        .uri("http://pay/pkg.Svc/Strict")
+        .header("content-type", "application/grpc")
+        .body(Full::new(Bytes::from_static(b"\x00\x00\x00\x00\x00")))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "strict h2c/gRPC status must be 200"
+    );
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        &body[..],
+        b"strict-grpc",
+        "strict h2c/gRPC body byte for byte"
+    );
+    drop(sender);
+    let _ = conn_task.await;
+    crate::common::until("discovery records strict h2c/gRPC exchange", || {
+        h2_discovery.report().endpoints().iter().any(|ep| {
+            ep.direction == mimic_core::discovery::report::Direction::Inbound
+                && ep.template == "/pkg.Svc/Strict"
+        })
+    })
+    .await;
+    h2_app.abort();
+    h2_shared.shutdown();
+
+    // 3. WebSocket Upgrade in strict mode.
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    let ws_app = tokio::spawn(async move {
+        let (mut s, _) = ws_listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = s.read(&mut buf).await.unwrap();
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n{}: websocket\r\n{}: Upgrade\r\n{}: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+            UPGRADE, CONNECTION, SEC_WEBSOCKET_ACCEPT
+        );
+        s.write_all(resp.as_bytes()).await.unwrap();
+        let mut msg = [0u8; 4];
+        s.read_exact(&mut msg).await.unwrap();
+        s.write_all(&msg).await.unwrap();
+    });
+    let (ws_in, ws_shared, _) = spawn_receiver_with_plain_ports(
+        ws_addr,
+        TlsMode::Strict,
+        vec![],
+        creds_for(&authority, IDENTITY),
+        None,
+    )
+    .await;
+    let mut ws_tls = connect_mesh(ws_in, &caller, IDENTITY).await;
+    ws_tls
+        .write_all(b"GET /ws HTTP/1.1\r\nHost: pay\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    let mut tmp = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        ws_tls.read_exact(&mut tmp).await.unwrap();
+        head.push(tmp[0]);
+    }
+    assert!(
+        head.starts_with(b"HTTP/1.1 101 Switching Protocols"),
+        "expected 101 upgrade in strict mode ({} bytes)",
+        head.len()
+    );
+    ws_tls.write_all(b"pong").await.unwrap();
+    let mut echoed = [0u8; 4];
+    ws_tls.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"pong", "strict websocket tunnel echo");
+    ws_app.await.unwrap();
+    ws_shared.shutdown();
+
+    // 4. App TLS inside mesh passes through byte for byte in strict mode.
+    let inner_hello: Vec<u8> = vec![
+        0x16, 0x03, 0x01, 0x00, 0x3b, 0x01, 0x00, 0x00, 0x37, 0x03, 0x03, 0x33, 0x33, 0x33, 0x33,
+        0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
+        0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x00, 0x00,
+        0x02, 0x13, 0x01, 0x01, 0x00, 0x00, 0x0c, 0x00, 0x10, 0x00, 0x08, 0x00, 0x06, 0x02, b'h',
+        b'2', 0x00, 0x00, 0x00,
+    ];
+    let expected_inner = inner_hello.clone();
+    let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_addr = tls_listener.local_addr().unwrap();
+    let tls_app = tokio::spawn(async move {
+        let (mut s, _) = tls_listener.accept().await.unwrap();
+        let mut buf = vec![0u8; expected_inner.len()];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(
+            buf, expected_inner,
+            "strict app sees inner TLS ClientHello byte for byte"
+        );
+        s.write_all(b"OK").await.unwrap();
+    });
+    let (tls_in, tls_shared, _) = spawn_receiver_with_plain_ports(
+        tls_addr,
+        TlsMode::Strict,
+        vec![],
+        creds_for(&authority, IDENTITY),
+        None,
+    )
+    .await;
+    let mut outer = connect_mesh(tls_in, &caller, IDENTITY).await;
+    outer.write_all(&inner_hello).await.unwrap();
+    let mut reply = [0u8; 2];
+    outer.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"OK", "strict inner TLS reply");
+    tls_app.await.unwrap();
+    tls_shared.shutdown();
+
+    // 5. Server-first protocol in strict mode.
+    let sf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sf_addr = sf_listener.local_addr().unwrap();
+    let sf_app = tokio::spawn(async move {
+        let (mut s, _) = sf_listener.accept().await.unwrap();
+        s.write_all(b"220 strict-banner\r\n").await.unwrap();
+        let mut buf = [0u8; 2];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ok", "strict server-first client bytes");
+        s.write_all(b"bye").await.unwrap();
+    });
+    let (sf_in, sf_shared, _) = spawn_receiver_with_plain_ports(
+        sf_addr,
+        TlsMode::Strict,
+        vec![],
+        creds_for(&authority, IDENTITY),
+        None,
+    )
+    .await;
+    let mut sf_tls = connect_mesh(sf_in, &caller, IDENTITY).await;
+    let mut banner = [0u8; 19];
+    sf_tls.read_exact(&mut banner).await.unwrap();
+    assert_eq!(
+        &banner, b"220 strict-banner\r\n",
+        "strict server-first banner"
+    );
+    sf_tls.write_all(b"ok").await.unwrap();
+    let mut bye = [0u8; 3];
+    sf_tls.read_exact(&mut bye).await.unwrap();
+    assert_eq!(&bye, b"bye", "strict server-first reply");
+    sf_app.await.unwrap();
+    sf_shared.shutdown();
+
+    // 6. Connect failure answers 503 connect-failed with three fields inside mesh TLS.
+    let dead = closed_port().await;
+    let cert_state = CertificateState::new(TlsMode::Strict);
+    cert_state.install_for_test(creds_for(&authority, IDENTITY));
+    let dir = tempfile::tempdir().unwrap();
+    let mesh = crate::common::admission::from_env(dir.path(), &[("MIMIC_MESH", "on")]);
+    let cf_shared = Arc::new(
+        Shared::new(
+            vec![],
+            TunnelMetrics::default(),
+            Arc::new(move |_| Ok(dead)),
+        )
+        .with_mesh(mesh)
+        .with_mesh_certificate(cert_state)
+        .with_mesh_tls(TlsMode::Strict),
+    );
+    let cf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cf_in = cf_listener.local_addr().unwrap();
+    mimic_sidecar::listener::spawn_listener(cf_listener, Direction::Inbound, cf_shared.clone());
+    let mut cf_tls = connect_mesh(cf_in, &caller, IDENTITY).await;
+    cf_tls
+        .write_all(b"GET /down HTTP/1.1\r\nHost: pay\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut cf_resp = Vec::new();
+    let _ = cf_tls.read_to_end(&mut cf_resp).await;
+    let cf_text = String::from_utf8_lossy(&cf_resp);
+    assert!(
+        cf_text.starts_with("HTTP/1.1 503 Service Unavailable"),
+        "expected HTTP 503 in strict mode ({} bytes)",
+        cf_text.len()
+    );
+    assert!(
+        cf_text.contains("x-mimic-error: connect-failed"),
+        "missing x-mimic-error header in strict 503"
+    );
+    assert!(
+        cf_text.contains("x-mimic-endpoint:"),
+        "missing x-mimic-endpoint header in strict 503"
+    );
+    assert!(
+        cf_text.contains("x-mimic-origin:"),
+        "missing x-mimic-origin header in strict 503"
+    );
+    cf_shared.shutdown();
+}
+
+#[tokio::test]
+async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_ports() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let authority = Authority::new();
+    let other_authority = Authority::new();
+    let caller = creds_for(&authority, CART);
+    let both_roots = format!("{}\n{}", authority.pem, other_authority.pem);
+    let untrusted_key = MeshKey::generate().unwrap();
+    let mut untrusted_params = leaf(24 * 3600);
+    untrusted_params.subject_alt_names = vec![uri(CART)];
+    let untrusted_cert_pem = other_authority.sign(&untrusted_params, untrusted_key.public_key());
+    let untrusted_caller =
+        Credentials::accept(&untrusted_key, &untrusted_cert_pem, &both_roots, now_secs()).unwrap();
+
+    // Receiver #1: strict with empty plain_ports.
+    let app_conns = Arc::new(AtomicUsize::new(0));
+    let app_conns_srv = app_conns.clone();
+    let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr = app_listener.local_addr().unwrap();
+    let app = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = app_listener.accept().await else {
+                break;
+            };
+            app_conns_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                if let Ok(n) = s.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+    let (inbound, shared, metrics) = spawn_receiver_with_plain_ports(
+        app_addr,
+        TlsMode::Strict,
+        vec![],
+        creds_for(&authority, IDENTITY),
+        None,
+    )
+    .await;
+
+    // Run silent client concurrently so total test time stays ~5-6 s.
+    let silent = tokio::spawn(async move {
+        let t0 = std::time::Instant::now();
+        let mut s = TcpStream::connect(inbound).await.unwrap();
+        let mut buf = [0u8; 16];
+        let res = tokio::time::timeout(Duration::from_secs(7), s.read(&mut buf))
+            .await
+            .expect("silent client closed within 7s");
+        (res, t0.elapsed())
+    });
+
+    // 1. Plain HTTP request refused, 0 app connections.
+    let mut plain = TcpStream::connect(inbound).await.unwrap();
+    plain
+        .write_all(b"GET / HTTP/1.1\r\nHost: pay\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = [0u8; 16];
+    let res = plain.read(&mut buf).await;
+    assert!(
+        is_reset_or_eof(&res),
+        "strict plain HTTP must get reset/EOF, got {res:?}"
+    );
+
+    // 2. App TLS (non-mesh ALPN) refused, 0 app connections.
+    let app_hello: Vec<u8> = vec![
+        0x16, 0x03, 0x01, 0x00, 0x3b, 0x01, 0x00, 0x00, 0x37, 0x03, 0x03, 0x44, 0x44, 0x44, 0x44,
+        0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44,
+        0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x00, 0x00,
+        0x02, 0x13, 0x01, 0x01, 0x00, 0x00, 0x0c, 0x00, 0x10, 0x00, 0x08, 0x00, 0x06, 0x02, b'h',
+        b'2', 0x00, 0x00, 0x00,
+    ];
+    let mut app_tls = TcpStream::connect(inbound).await.unwrap();
+    app_tls.write_all(&app_hello).await.unwrap();
+    let res = app_tls.read(&mut buf).await;
+    assert!(
+        is_reset_or_eof(&res),
+        "strict app TLS must get reset/EOF, got {res:?}"
+    );
+
+    // 3. Mesh client certificate from another root refused with reason="untrusted".
+    let untrusted_expected = BTreeSet::from([Identity::parse(IDENTITY).unwrap().application]);
+    let untrusted_cfg = Arc::new(
+        untrusted_caller
+            .caller(untrusted_expected, clock())
+            .unwrap(),
+    );
+    let tcp = TcpStream::connect(inbound).await.unwrap();
+    let untrusted_rejected = tokio::time::timeout(Duration::from_secs(3), async {
+        match TlsConnector::from(untrusted_cfg)
+            .connect(ServerName::try_from("mimic.invalid").unwrap(), tcp)
+            .await
+        {
+            Err(_) => true,
+            Ok(mut s) => {
+                let _ = s
+                    .write_all(b"GET /untrusted HTTP/1.1\r\nHost: pay\r\n\r\n")
+                    .await;
+                let mut resp_buf = [0u8; 64];
+                !matches!(s.read(&mut resp_buf).await, Ok(n) if n > 0)
+            }
+        }
+    })
+    .await
+    .expect("untrusted client closed within 3s");
+    assert!(
+        untrusted_rejected,
+        "untrusted root client must get no answer"
+    );
+
+    // Wait for silent client refusal after ~5 s.
+    let (silent_res, silent_elapsed) = silent.await.unwrap();
+    assert!(
+        is_reset_or_eof(&silent_res),
+        "strict silent client must get reset/EOF, got {silent_res:?}"
+    );
+    assert!(
+        silent_elapsed >= Duration::from_millis(4500)
+            && silent_elapsed <= Duration::from_millis(6500),
+        "strict silent client closed in {silent_elapsed:?}, expected 4.5s..=6.5s"
+    );
+
+    // Confirm 0 app connections and exact counters before sending the valid mesh call.
+    assert_eq!(
+        app_conns.load(Ordering::SeqCst),
+        0,
+        "app must see 0 connections on all four refusals"
+    );
+    crate::common::until("untrusted failure counter recorded", || {
+        counter_value(
+            &scrape(&metrics),
+            "mimic_mesh_tls_failures_total{direction=\"inbound\",reason=\"untrusted\"}",
+        ) >= 1
+    })
+    .await;
+    let scraped = scrape(&metrics);
+    assert_eq!(
+        counter_value(
+            &scraped,
+            "mimic_mesh_tls_connections_total{direction=\"inbound\",result=\"refused\"}"
+        ),
+        3,
+        "plain, app TLS, and silent must each count refused once"
+    );
+    assert_eq!(
+        counter_value(
+            &scraped,
+            "mimic_mesh_tls_connections_total{direction=\"inbound\",result=\"failed\"}"
+        ),
+        1,
+        "untrusted client cert must count failed once"
+    );
+    assert_eq!(
+        counter_value(
+            &scraped,
+            "mimic_mesh_tls_failures_total{direction=\"inbound\",reason=\"untrusted\"}"
+        ),
+        1,
+        "untrusted client cert must count reason=untrusted once"
+    );
+
+    // 4. Valid mesh peer succeeds and app counts exactly 1 connection.
+    let mut valid = connect_mesh(inbound, &caller, IDENTITY).await;
+    valid
+        .write_all(b"GET /ok HTTP/1.1\r\nHost: pay\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = Vec::new();
+    valid.read_to_end(&mut resp).await.unwrap();
+    assert!(
+        resp.starts_with(b"HTTP/1.1 200 OK") && resp.ends_with(b"ok"),
+        "valid mesh peer must receive 200 ok ({} bytes)",
+        resp.len()
+    );
+    assert_eq!(
+        app_conns.load(Ordering::SeqCst),
+        1,
+        "app must see exactly 1 connection from valid peer"
+    );
+    assert_eq!(
+        counter_value(
+            &scrape(&metrics),
+            "mimic_mesh_tls_connections_total{direction=\"inbound\",result=\"mtls\"}"
+        ),
+        1,
+        "valid mesh peer must count mtls once"
+    );
+    app.abort();
+    shared.shutdown();
+
+    // Receiver #2: strict with app port listed in plain_ports.
+    let plain_conns = Arc::new(AtomicUsize::new(0));
+    let plain_conns_srv = plain_conns.clone();
+    let p_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p_addr = p_listener.local_addr().unwrap();
+    let p_app = tokio::spawn(async move {
+        let (mut s, _) = p_listener.accept().await.unwrap();
+        plain_conns_srv.fetch_add(1, Ordering::SeqCst);
+        let mut req_buf = [0u8; 512];
+        let _ = s.read(&mut req_buf).await.unwrap();
+        s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+    });
+    let (p_in, p_shared, p_metrics) = spawn_receiver_with_plain_ports(
+        p_addr,
+        TlsMode::Strict,
+        vec![p_addr.port()],
+        creds_for(&authority, IDENTITY),
+        None,
+    )
+    .await;
+    let mut p_client = TcpStream::connect(p_in).await.unwrap();
+    p_client
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: pay\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut p_resp = Vec::new();
+    p_client.read_to_end(&mut p_resp).await.unwrap();
+    assert!(
+        p_resp.starts_with(b"HTTP/1.1 200 OK") && p_resp.ends_with(b"ok"),
+        "plainPorts must allow plain HTTP in strict mode ({} bytes)",
+        p_resp.len()
+    );
+    assert_eq!(
+        plain_conns.load(Ordering::SeqCst),
+        1,
+        "plainPorts app must count 1 connection"
+    );
+    let p_scraped = scrape(&p_metrics);
+    assert_eq!(
+        counter_value(
+            &p_scraped,
+            "mimic_mesh_tls_connections_total{direction=\"inbound\",result=\"plain\"}"
+        ),
+        1,
+        "plainPorts call must count plain once"
+    );
+    assert_eq!(
+        counter_value(
+            &p_scraped,
+            "mimic_mesh_tls_connections_total{direction=\"inbound\",result=\"refused\"}"
+        ),
+        0,
+        "plainPorts call must not count refused"
+    );
+    p_app.await.unwrap();
+    p_shared.shutdown();
+
+    // Receiver #3: server-first app on a port in plain_ports behaves as permissive.
+    let sf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sf_addr = sf_listener.local_addr().unwrap();
+    let sf_app = tokio::spawn(async move {
+        let (mut s, _) = sf_listener.accept().await.unwrap();
+        s.write_all(b"220 plain-port\r\n").await.unwrap();
+        let mut r = [0u8; 2];
+        let _ = s.read(&mut r).await;
+    });
+    let (sf_in, sf_shared, _) = spawn_receiver_with_plain_ports(
+        sf_addr,
+        TlsMode::Strict,
+        vec![sf_addr.port()],
+        creds_for(&authority, IDENTITY),
+        None,
+    )
+    .await;
+    let t0 = std::time::Instant::now();
+    let mut sf_client = TcpStream::connect(sf_in).await.unwrap();
+    let mut banner = [0u8; 16];
+    sf_client.read_exact(&mut banner).await.unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(
+        &banner, b"220 plain-port\r\n",
+        "plainPorts server-first banner"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(80),
+        "plainPorts server-first must hold like permissive (~100ms), got {elapsed:?}"
+    );
+    let _ = sf_client.write_all(b"ok").await;
+    sf_app.await.unwrap();
+    sf_shared.shutdown();
+}
+
+#[tokio::test]
+async fn mtl_22_strict_half_client_hello_resets_within_6s_with_timeout() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let authority = Authority::new();
+    let caller = creds_for(&authority, CART);
+    let hello = real_mesh_client_hello(&caller, IDENTITY);
+    let half = hello[..hello.len() / 2].to_vec();
+
+    let strict_conns = Arc::new(AtomicUsize::new(0));
+    let strict_conns_srv = strict_conns.clone();
+    let s_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s_addr = s_listener.local_addr().unwrap();
+    let s_app = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        loop {
+            let Ok((s, _)) = s_listener.accept().await else {
+                break;
+            };
+            strict_conns_srv.fetch_add(1, Ordering::SeqCst);
+            sockets.push(s);
+        }
+    });
+    let (s_in, s_shared, s_metrics) = spawn_receiver_with_plain_ports(
+        s_addr,
+        TlsMode::Strict,
+        vec![],
+        creds_for(&authority, IDENTITY),
+        None,
+    )
+    .await;
+
+    let p_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p_addr = p_listener.local_addr().unwrap();
+    let p_app = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        loop {
+            let Ok((s, _)) = p_listener.accept().await else {
+                break;
+            };
+            sockets.push(s);
+        }
+    });
+    let (p_in, p_shared, _) = spawn_receiver_with_plain_ports(
+        p_addr,
+        TlsMode::Strict,
+        vec![p_addr.port()],
+        creds_for(&authority, IDENTITY),
+        None,
+    )
+    .await;
+
+    let half_s = half.clone();
+    let strict_fut = async move {
+        let t0 = std::time::Instant::now();
+        let mut s = TcpStream::connect(s_in).await.unwrap();
+        s.write_all(&half_s).await.unwrap();
+        let mut buf = [0u8; 16];
+        let res = tokio::time::timeout(Duration::from_secs(7), s.read(&mut buf))
+            .await
+            .expect("strict half ClientHello must reset within 7s");
+        (res, t0.elapsed())
+    };
+    let plain_port_fut = async move {
+        let mut s = TcpStream::connect(p_in).await.unwrap();
+        s.write_all(&half).await.unwrap();
+        let mut buf = [0u8; 16];
+        let res = tokio::time::timeout(Duration::from_millis(5500), s.read(&mut buf)).await;
+        (res, s)
+    };
+
+    let ((strict_res, strict_elapsed), (plain_res, plain_sock)) =
+        tokio::join!(strict_fut, plain_port_fut);
+    assert!(
+        is_reset_or_eof(&strict_res),
+        "strict half ClientHello must get reset/EOF, got {strict_res:?}"
+    );
+    assert!(
+        strict_elapsed >= Duration::from_millis(4500)
+            && strict_elapsed <= Duration::from_millis(6000),
+        "strict half ClientHello reset in {strict_elapsed:?}, expected 4.5s..=6s"
+    );
+    assert_eq!(
+        strict_conns.load(Ordering::SeqCst),
+        0,
+        "strict app must see 0 connections for half ClientHello"
+    );
+    let scraped = scrape(&s_metrics);
+    assert_eq!(
+        counter_value(
+            &scraped,
+            "mimic_mesh_tls_failures_total{direction=\"inbound\",reason=\"timeout\"}"
+        ),
+        1,
+        "strict half ClientHello must count reason=timeout once"
+    );
+    assert_eq!(
+        counter_value(
+            &scraped,
+            "mimic_mesh_tls_connections_total{direction=\"inbound\",result=\"failed\"}"
+        ),
+        1,
+        "strict half ClientHello must count failed once"
+    );
+    assert_eq!(
+        counter_value(
+            &scraped,
+            "mimic_mesh_tls_connections_total{direction=\"inbound\",result=\"refused\"}"
+        ),
+        0,
+        "strict half ClientHello must not count refused"
+    );
+    assert!(
+        plain_res.is_err(),
+        "plainPorts half ClientHello must stay open past 5.5s (30s stall), got {plain_res:?}"
+    );
+    drop(plain_sock);
+    s_app.abort();
+    p_app.abort();
+    s_shared.shutdown();
+    p_shared.shutdown();
+}
