@@ -1600,4 +1600,15 @@ extra=$(comm -23 "$tmp/rbac-got.txt" "$tmp/rbac-want.txt"); missing=$(comm -13 "
 [[ -z $missing ]] || fail "cht_10: rule of scripts/rbac-allowlist.txt that no render has: $(tr '\n' ';' <<<"$missing") update scripts/rbac-allowlist.txt"
 echo "cht_10: the Role and ClusterRole rules are the rules of scripts/rbac-allowlist.txt"
 
+# LDT-21 (#970): MimicLoadTest spec.thresholds schema and immutability CEL rule.
+lt_spec=$(yq -o=json -I=0 'select(.kind == "CustomResourceDefinition" and .metadata.name == "mimicloadtests.mimic.platform.io") | .spec.versions[0].schema.openAPIV3Schema.properties.spec' "$tmp/load.yaml")
+[[ -n $lt_spec ]] || fail "ldt_21: MimicLoadTest CRD not rendered with loadTest.enabled=true"
+for f in maxRefusalPercent maxErrorPercent; do
+  [[ $(jq -c ".properties.thresholds.properties.$f | [.type, .minimum, .maximum]" <<<"$lt_spec") == '["integer",0,100]' ]] \
+    || fail "ldt_21: spec.thresholds.$f is not an integer of 0 to 100"
+done
+jq -e '."x-kubernetes-validations"[0].rule | contains("self.thresholds")' <<<"$lt_spec" >/dev/null \
+  || fail "ldt_21: spec.thresholds is missing from MimicLoadTest immutability CEL rule"
+echo "ldt_21: MimicLoadTest spec.thresholds schema and immutability rule match spec"
+
 echo "chart checks passed"

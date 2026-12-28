@@ -366,6 +366,8 @@ impl Fx {
                 exclude: BTreeSet::new(),
                 credentials: vec![],
                 secret_name: None,
+                max_refusal_percent: None,
+                max_error_percent: None,
             },
             stop: false,
             status: Value::Null,
@@ -898,6 +900,96 @@ async fn adm_60_posts_with_mimic_errors_merge_into_the_status_and_the_stored_sum
     let row =
         r#""errors":{},"mimicErrors":{"connect-failed":1,"overloaded":3,"queue-timeout":2},"rps""#;
     assert_eq!(stored.matches(row).count(), 2, "{stored}");
+}
+
+#[tokio::test]
+async fn ldt_21_finished_run_with_80_percent_refusals_fails_configured_1_percent_threshold() {
+    let make_stats = || {
+        let mut s = Stats::default();
+        for _ in 0..2 {
+            s.response(200, 1_500);
+        }
+        for _ in 0..8 {
+            s.refusal(MimicError::new(Reason::Overloaded).unwrap());
+        }
+        s.missed(3);
+        s
+    };
+
+    // With maxRefusalPercent=1, 80% refusals (8/10) must fail with ThresholdExceeded.
+    let f = fx(None, |c| c.status_interval = Duration::from_secs(1)).await;
+    let ns = running_fixture_ns();
+    f.deployment(&ns, "pay", true).await;
+    let t0 = now_ms();
+    let mut test = f.test(&ns, "t-fail", "pay", t0);
+    test.spec.max_refusal_percent = Some(1);
+    f.rec.tests.apply(test.clone());
+    f.pass(t0 + 1_000).await;
+    f.post_stats(&test, 0, true, Some("Completed"), make_stats())
+        .await;
+    f.pass(t0 + 11_000).await;
+    let status = f.status(&test);
+    assert_eq!(
+        (status["phase"].as_str(), status["reason"].as_str()),
+        (Some("Failed"), Some("ThresholdExceeded")),
+        "80% refusals with 1% threshold must fail with ThresholdExceeded: {status}"
+    );
+    assert_eq!(
+        status["results"]["total"]["offered"], 13,
+        "total offered must equal requests (10) + missed (3): {status}"
+    );
+    assert_eq!(
+        status["results"]["total"]["useful2xx"], 2,
+        "total useful2xx must equal 2: {status}"
+    );
+    assert_eq!(
+        status["results"]["total"]["refusals"], 8,
+        "total refusals must equal 8: {status}"
+    );
+    assert_eq!(
+        status["results"]["total"]["timedResponses"], 2,
+        "total timedResponses must equal 2: {status}"
+    );
+    assert!(
+        status["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("maxRefusalPercent"),
+        "failure message must name maxRefusalPercent: {status}"
+    );
+
+    // Without thresholds, the same traffic still finishes Succeeded/Completed.
+    let f2 = fx(None, |c| c.status_interval = Duration::from_secs(1)).await;
+    let ns2 = running_fixture_ns();
+    f2.deployment(&ns2, "pay", true).await;
+    let t1 = now_ms();
+    let test2 = f2.test(&ns2, "t-ok", "pay", t1);
+    f2.pass(t1 + 1_000).await;
+    f2.post_stats(&test2, 0, true, Some("Completed"), make_stats())
+        .await;
+    f2.pass(t1 + 11_000).await;
+    assert_eq!(
+        f2.phase(&test2),
+        ("Succeeded".into(), "Completed".into()),
+        "absent thresholds must preserve Succeeded/Completed"
+    );
+}
+
+#[tokio::test]
+async fn ldt_21_invalid_threshold_above_100_fails_invalid() {
+    let f = fx(None, |_| {}).await;
+    let ns = running_fixture_ns();
+    f.deployment(&ns, "pay", true).await;
+    let t0 = now_ms();
+    let mut test = f.test(&ns, "t-bad", "pay", t0);
+    test.spec.max_refusal_percent = Some(101);
+    f.rec.tests.apply(test.clone());
+    f.pass(t0 + 1_000).await;
+    assert_eq!(
+        f.phase(&test),
+        ("Failed".into(), "Invalid".into()),
+        "maxRefusalPercent above 100 must fail Invalid"
+    );
 }
 
 #[tokio::test]

@@ -14,6 +14,8 @@ pub struct Params {
     pub duration_ms: u64,
     pub ramp_up_ms: u64,
     pub timeout_ms: u64,
+    pub max_refusal_percent: Option<u64>,
+    pub max_error_percent: Option<u64>,
 }
 
 /// `MIMIC_LOAD_MAX_CONCURRENCY`, `MIMIC_LOAD_MAX_RATE`, `MIMIC_LOAD_MAX_DURATION`,
@@ -105,6 +107,18 @@ pub fn validate(params: &Params, limits: &Limits) -> Result<(), Invalid> {
                 show(MIN_TIMEOUT_MS),
                 show(MAX_TIMEOUT_MS)
             ),
+        );
+    }
+    if params.max_refusal_percent.is_some_and(|p| p > 100) {
+        return invalid(
+            "spec.thresholds.maxRefusalPercent",
+            "spec.thresholds.maxRefusalPercent must be 0 to 100".to_string(),
+        );
+    }
+    if params.max_error_percent.is_some_and(|p| p > 100) {
+        return invalid(
+            "spec.thresholds.maxErrorPercent",
+            "spec.thresholds.maxErrorPercent must be 0 to 100".to_string(),
         );
     }
     Ok(())

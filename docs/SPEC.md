@@ -3327,6 +3327,9 @@ no `MimicLoadTest` and creates no Job).
       secretName: payment-load # a Secret of this namespace, mounted read-only in the generator
       fields:                  # 1 to 32, distinct `field`s (both keys required when credentials is set)
         - {field: header/authorization, key: token}   # header/<lower-case name> | query/<key> | body<JSON pointer>
+    thresholds:                # optional (#970): integer percents 0 to 100
+      maxRefusalPercent: 1     # fail with ThresholdExceeded when refusals * 100 > requests * limit
+      maxErrorPercent: 1       # fail with ThresholdExceeded when errorCount * 100 > requests * limit
     stop: false                # may only go from false to true
   ```
 
@@ -3588,6 +3591,14 @@ no `MimicLoadTest` and creates no Job).
   `rps`, and not in `statuses` nor in `latencyMicros`: the statuses and the latency stay those
   of the app's answers, and `requests` is the sum of `statuses`, `errors` and `mimicErrors`.
   (From §7.14) `access-denied`, with the status 403, is the fourth key, after `queue-timeout`.
+  (From #970) Each row also carries `offered` (`requests + missed`), `useful2xx` (`statuses["2xx"]`),
+  `usefulRps` (`useful2xx × 1000 / elapsed ms`, rounded), `refusals` (sum of `mimicErrors` plus
+  `errors.refused`), `errorCount` (sum of `errors` other than `refused` plus `statuses["5xx"]`),
+  and `timedResponses` (sum of `statuses`, the exact count behind `latencyMicros`). These fields
+  are optional when reading stored F11 summaries so F11 documents keep their bytes unchanged.
+  When a run would end `Succeeded`/`Completed` and exceeds `spec.thresholds.maxRefusalPercent` or
+  `spec.thresholds.maxErrorPercent` (`count × 100 > requests × limit`, exact integer arithmetic),
+  it ends `Failed`/`ThresholdExceeded` with a message that names the field and counts only.
   They hold method,
   port, template and numbers only: no header, query, body, address or error text.
   Stored under `:load:<uid>` (§7.3); every `MIMIC_STATUS_INTERVAL` and at each phase change the
@@ -3603,8 +3614,8 @@ no `MimicLoadTest` and creates no Job).
     pods: 1                   # generator pods that posted
     skipped: {credentials: 1, grpc: 2}
     results:
-      total: {requests, missed, statuses, errors, mimicErrors, rps, latencyMicros}   # mimicErrors from #454, when not empty
-      endpoints: [{method, port, template, requests, missed, statuses, errors, mimicErrors, rps, latencyMicros}]  # plan order, ≤ MIMIC_LOAD_MAX_ENDPOINTS
+      total: {requests, missed, statuses, errors, mimicErrors, rps, latencyMicros, offered, useful2xx, usefulRps, refusals, errorCount, timedResponses}
+      endpoints: [{method, port, template, requests, missed, statuses, errors, mimicErrors, rps, latencyMicros, offered, useful2xx, usefulRps, refusals, errorCount, timedResponses}]  # plan order, ≤ MIMIC_LOAD_MAX_ENDPOINTS
   ```
 - **Consumers.** From the F11 UI step the read API lists a deployment's runs (§7.5:
   `GET /v1/workloads/<ns>/<dep>/loadtests` and `…/loadtests/<uid>`, the stored summaries) and the deployment page shows them. Scripted multi-step scenarios, gRPC and
@@ -11192,6 +11203,7 @@ with no `mimic-load-run` header unchanged).
 | LDT-18 | **C.** A fuzz target feeds reports accepted by `Report::from_json` and arbitrary specs to the plan and request builders: no panic, and every request satisfies the LDT-02 property. Same CI schedule as DSC-23. |
 | LDT-19 | **I** (controller). Read API (§7.5): `GET /v1/workloads/<ns>/<dep>/loadtests` lists the stored runs (uid, name, phase, reason, start, end, total) newest first; `…/loadtests/<uid>` answers the run with its stored summary (per-endpoint results); `404` for an unknown uid, `400` for a uid outside the UUID grammar; headers and loopback rules of §7.5. **E.** The deployment page shows a "Load tests" table filled from these routes (pinned headless Chromium, §12.7). |
 | LDT-20 | **U.** Load ticket and injection label (§7.8): a ticket signed with a deployment's root verifies with its root certificate's public key and yields the payload; one byte changed in the payload or signature, another deployment's root, an `exp` in the past or a ticket without the `v1.` prefix do not verify; the signed bytes start with `mimic-load-ticket\0`; the same inputs give a ticket that verifies (ECDSA signatures are randomised, the payload is canonical). The injection patch also adds the label `mimic.platform.io/deployment: <deployment>` (INJ-03 amended), creating `metadata.labels` when absent and replacing a value the pod set. |
+| LDT-21 | **U, I, E** (#970). Each `status.results` row reports `offered` (`requests + missed`), `useful2xx` (`statuses["2xx"]`), `usefulRps` (`useful2xx × 1000 / elapsed ms`, rounded), `refusals` (sum of `mimicErrors` and `errors.refused`), `errorCount` (sum of non-refused `errors` and `statuses["5xx"]`), and `timedResponses` (sum of `statuses`). F11 summaries without those fields still read and re-serialise byte-identically. Optional immutable `spec.thresholds.maxRefusalPercent` and `spec.thresholds.maxErrorPercent` (integers `0` to `100`, values above `100` fail `Invalid`) fail a completed run with `Failed`/`ThresholdExceeded` when `count × 100 > requests × limit` (exact integer arithmetic; 80 % refusals fails a 1 % limit, 1/100 passes 1 %, 1/1000 fails 0 %, 0 sent requests never breaches; absent thresholds preserve `Succeeded`/`Completed`). |
 
 ### 12.13 Monitoring (#378 to #385)
 
