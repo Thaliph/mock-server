@@ -788,13 +788,17 @@ fn two_v2(tls_mode: &str) -> String {
 #[tokio::test]
 async fn mtl_40_format2_negotiation_fallback_60s_probe_and_state_persistence() {
     let logs = capture_logs();
-    // 1. 400 to format=2 -> immediate fallback to format=1 in same pull, WARN once.
+    // 1. 400 to format=2 -> immediate fallback to format=1 in same pull, WARN #1 (streak 1).
     // 2. Held format=1 is cut at format2_retry (200 ms) to re-probe format=2.
-    // 3. Re-probe gets format=2 (strict), then 400->format=1 keeps v2 identities/pending/strict/mode.
+    // 3. Repeated 400 stays in streak 1 (no extra WARN); held immediate fallback also cuts at 200 ms.
+    // 4. Re-probe gets format=2 (strict), ending streak 1.
+    // 5. Next 400 starts streak 2 (WARN #2), then format=1 keeps v2 identities/pending/strict/mode.
     let rig = Rig::with(
         vec![
             Reply::Status(400),
             Reply::View(one(), "\"1-old\""),
+            Reply::Hold,
+            Reply::Status(400),
             Reply::Hold,
             Reply::View(two_v2("strict"), "\"2-v2\""),
             Reply::Status(400),
@@ -808,7 +812,7 @@ async fn mtl_40_format2_negotiation_fallback_60s_probe_and_state_persistence() {
     .await;
 
     wait("format-2 re-probe and subsequent format-1 merge", || {
-        rig.api.count() >= 6
+        rig.api.count() >= 8
     })
     .await;
     assert_eq!(
@@ -832,6 +836,11 @@ async fn mtl_40_format2_negotiation_fallback_60s_probe_and_state_persistence() {
         "held format=1 must abort at format2_retry to re-probe format=2"
     );
     assert_eq!(
+        rig.api.target(5),
+        "/v1/workloads/pay/mesh?format=2",
+        "held immediate format=1 fallback must abort at format2_retry to re-probe format=2"
+    );
+    assert_eq!(
         rig.pulls("error"),
         0,
         "format=2 400 fallback and re-probe timeout must not count as errors"
@@ -843,8 +852,8 @@ async fn mtl_40_format2_negotiation_fallback_60s_probe_and_state_persistence() {
         .filter(|l| l.contains("mesh view format 2 refused, using format 1"))
         .count();
     assert_eq!(
-        warns, 1,
-        "format=2 refusal warning must be logged once per streak"
+        warns, 2,
+        "format=2 refusal warning must be logged once per fallback streak (2 streaks across 3 refusals)"
     );
 
     // Wait for saved mesh.json to contain merged format-2 fields from the final format-1 view.
@@ -864,7 +873,10 @@ async fn mtl_40_format2_negotiation_fallback_60s_probe_and_state_persistence() {
 
     // Legacy format-1 state/mesh.json still restores cleanly.
     let dir = tempfile::tempdir().unwrap();
-    write_file(dir.path(), &format!(r#"{{"fetchedAt":1,"view":{}}}"#, one()));
+    write_file(
+        dir.path(),
+        &format!(r#"{{"fetchedAt":1,"view":{}}}"#, one()),
+    );
     let (_legacy, metrics) = restored(dir.path(), &[]).await;
     assert_eq!(
         value(&metrics, "mimic_mesh_view_services"),

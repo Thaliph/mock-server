@@ -1799,17 +1799,41 @@ async fn mtl_22_strict_half_client_hello_resets_within_6s_with_timeout() {
     p_shared.shutdown();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn mtl_42_receiver_mode_changes_from_view_with_120s_grace() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use mimic_core::mesh::view::View;
     use mimic_sidecar::mesh::{MeshConfig, MeshState};
 
     let authority = Authority::new();
-    let (app_addr, _conns) = spawn_echo_app().await;
-    let mut cfg = MeshConfig::default();
-    cfg.enabled = true;
-    cfg.tls = TlsMode::Strict;
+    let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr = app_listener.local_addr().unwrap();
+    let app_task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = app_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    let cfg = MeshConfig {
+        enabled: true,
+        tls: TlsMode::Strict,
+        ..MeshConfig::default()
+    };
     let mesh = MeshState::new(&cfg);
+    let clock_secs = Arc::new(AtomicU64::new(0));
+    let clock_ref = clock_secs.clone();
+    mesh.with_tls_clock(Arc::new(move || {
+        Duration::from_secs(clock_ref.load(Ordering::Acquire))
+    }));
 
     let view_with = |mode: &str, plain_ports: &[u16], etag: &str| {
         let json = serde_json::json!({
@@ -1872,12 +1896,12 @@ async fn mtl_42_receiver_mode_changes_from_view_with_120s_grace() {
         plain_ok().await,
         "off->strict must serve plain connection at t=0"
     );
-    tokio::time::advance(Duration::from_secs(119)).await;
+    clock_secs.store(119, Ordering::Release);
     assert!(
         plain_ok().await,
         "off->strict must still serve plain connection at t=119s"
     );
-    tokio::time::advance(Duration::from_secs(1)).await;
+    clock_secs.store(120, Ordering::Release);
     assert!(
         !plain_ok().await,
         "off->strict must refuse plain connection at t=120s"
@@ -1904,5 +1928,6 @@ async fn mtl_42_receiver_mode_changes_from_view_with_120s_grace() {
         "strict view listing app port in plainPorts must serve plain connection"
     );
 
+    app_task.abort();
     shared.shutdown();
 }

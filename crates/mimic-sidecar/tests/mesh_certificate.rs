@@ -472,14 +472,17 @@ fn mtl_11_with_the_mode_or_the_mesh_off_the_mesh_readiness_is_200_at_once() {
 async fn mtl_11_off_sidecar_receiving_permissive_view_stays_ready_without_certificate() {
     use mimic_core::mesh::tls::TlsMode;
     use mimic_core::mesh::view::View;
+    use mimic_sidecar::mesh::certificate::CertificateState;
     use mimic_sidecar::mesh::{MeshConfig, MeshState};
 
     let cert = CertificateState::new(TlsMode::Off);
     assert!(cert.ready(), "off sidecar starts ready without certificate");
 
-    let mut cfg = MeshConfig::default();
-    cfg.enabled = true;
-    cfg.tls = TlsMode::Off;
+    let cfg = MeshConfig {
+        enabled: true,
+        tls: TlsMode::Off,
+        ..MeshConfig::default()
+    };
     let state = MeshState::new(&cfg);
     let view_json = serde_json::json!({
         "cluster": "local",

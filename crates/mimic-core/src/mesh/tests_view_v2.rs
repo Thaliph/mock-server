@@ -851,7 +851,7 @@ fn mtl_40_merge_format1_onto_format2_preserves_identities_pending_strict_and_mod
     })
     .to_string();
     let v1 = View::from_json(&v1_json, &limits).expect("valid v1 view");
-    let merged = merge_format1_onto_format2(&v1, &v2);
+    let merged = crate::mesh::view::merge_format1_onto_format2(&v1, &v2);
     assert_eq!(merged.format, FORMAT_2, "merged view must stay format 2");
     assert_eq!(merged.tls, v2.tls, "merged view must keep format-2 tls");
     assert_eq!(
@@ -891,7 +891,7 @@ fn mtl_40_merge_format1_onto_format2_preserves_identities_pending_strict_and_mod
     })
     .to_string();
     let v1_off = View::from_json(&v1_off_json, &limits).expect("valid v1 mesh:false view");
-    let merged_off = merge_format1_onto_format2(&v1_off, &v2);
+    let merged_off = crate::mesh::view::merge_format1_onto_format2(&v1_off, &v2);
     assert_eq!(merged_off.format, FORMAT_2, "merged mesh:false stays v2");
     assert!(!merged_off.mesh, "mesh flag follows v1");
     assert_eq!(merged_off.tls, v2.tls, "tls preserved across mesh:false");

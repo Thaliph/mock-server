@@ -48,6 +48,90 @@ impl FromStr for TlsMode {
     }
 }
 
+/// Duration of the grace window for `off -> strict` (receiver) and `permissive/strict -> off`
+/// (caller) mode changes (spec §7.13 "Change of the mode", MTL-41).
+pub const MODE_TRANSITION_GRACE: Duration = Duration::from_secs(120);
+
+/// Pure tracker of the mesh TLS mode in force (spec §7.13 "Modes", "Change of the mode", MTL-41).
+///
+/// No I/O and no wall clock: callers pass monotonic elapsed durations `now`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModeTracker {
+    mode: TlsMode,
+    seen_view: bool,
+    receiver_grace: Option<(TlsMode, Duration)>,
+    caller_grace: Option<(TlsMode, Duration)>,
+}
+
+impl ModeTracker {
+    /// Before the first format-2 view from the controller, uses the strictest of `start` and
+    /// `saved` (or `start` when no readable file exists).
+    pub fn new(start: TlsMode, saved: Option<TlsMode>) -> Self {
+        let mode = saved.map_or(start, |s| start.max(s));
+        ModeTracker {
+            mode,
+            seen_view: false,
+            receiver_grace: None,
+            caller_grace: None,
+        }
+    }
+
+    /// The target mode in force (ignoring active transition grace windows).
+    pub fn current(&self) -> TlsMode {
+        self.mode
+    }
+
+    /// Applies the mode from an accepted format-2 view at monotonic time `now`.
+    ///
+    /// Re-applying the same mode preserves any active grace window. Changing to a different mode
+    /// cancels any prior grace window and applies the table of §7.13 "Change of the mode".
+    /// `immediate` bypasses the grace window (gateway first view).
+    pub fn apply_view(&mut self, view_mode: TlsMode, now: Duration, immediate: bool) {
+        let prev = self.mode;
+        self.mode = view_mode;
+        let first = !self.seen_view;
+        self.seen_view = true;
+        if first && immediate {
+            self.receiver_grace = None;
+            self.caller_grace = None;
+            return;
+        }
+        if view_mode == prev {
+            return;
+        }
+        let until = now.saturating_add(MODE_TRANSITION_GRACE);
+        self.receiver_grace = None;
+        self.caller_grace = None;
+        match (prev, view_mode) {
+            (TlsMode::Off, TlsMode::Strict) => {
+                // Receiver accepts plain connections for 120 s more; caller encrypts at once.
+                self.receiver_grace = Some((TlsMode::Permissive, until));
+            }
+            (TlsMode::Permissive | TlsMode::Strict, TlsMode::Off) => {
+                // Receiver accepts plain at once; caller keeps encrypting for 120 s more.
+                self.caller_grace = Some((prev, until));
+            }
+            _ => {}
+        }
+    }
+
+    /// Effective mode for inbound receiver decisions at monotonic time `now`.
+    pub fn receiver_mode(&self, now: Duration) -> TlsMode {
+        match self.receiver_grace {
+            Some((grace_mode, until)) if now < until => grace_mode,
+            _ => self.mode,
+        }
+    }
+
+    /// Effective mode for outbound caller decisions at monotonic time `now`.
+    pub fn caller_mode(&self, now: Duration) -> TlsMode {
+        match self.caller_grace {
+            Some((grace_mode, until)) if now < until => grace_mode,
+            _ => self.mode,
+        }
+    }
+}
+
 /// The decision of the receiver from the bytes read so far and the time since the accept (spec
 /// §7.13 "The receiver", MTL-15).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
