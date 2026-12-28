@@ -6369,6 +6369,12 @@ are delivered:
   and share the single pod watch with the certificate route. Format 1 bytes do not change. Format 2 adds `identities`,
   `pending`, `tls`, `strict` on Services, and `mimic_mesh_view_identities_truncated_total`. The criteria are MTL-37,
   MTL-38 and MTL-39.
+- Step 12: the sidecar reads view format 2 with negotiation and fallback to format 1 on `400` (re-probing format 2 at least
+  every 60 s and keeping format-2 identities, pending addresses, strict Services and mode across format-1 views and
+  `state/mesh.json`). A pure `ModeTracker` computes the mode in force from start, saved and view values with the 120 s
+  transition grace of "Change of the mode", and drives the inbound receiver's live mode and `plainPorts`. An `off` sidecar
+  without a certificate stays ready on `/readyz/mesh` after receiving a `permissive` view. The criteria are MTL-11 (view),
+  MTL-40, MTL-41, MTL-42 and MSH-33.
 
 **Out of scope.** These subjects are not in this section:
 
