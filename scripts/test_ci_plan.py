@@ -13,8 +13,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "ci_plan.py"
@@ -221,6 +221,13 @@ class Fnd10Classification(unittest.TestCase):
         # The scan must see the known cases, or it is not looking at what it claims to check.
         for known in ("docs/SPEC.md", "deploy/helm/mimic/templates/crd.yaml"):
             self.assertIn(known, outside)
+        # Each new SPEC.md reader needs a review of spec_inputs before CI can skip Rust.
+        self.assertEqual(outside["docs/SPEC.md"], {
+            "crates/mimic-core/src/traffic/tests.rs",
+            "crates/mimic-core/src/mesh/tests_reason.rs",
+            "crates/mimic-controller/src/main.rs",
+            "crates/mimic-controller/src/webhook.rs",
+        })
         for rel, users in sorted(outside.items()):
             with self.subTest(target=rel):
                 self.assertTrue((ROOT / rel).is_file(), f"include target {rel} does not exist")
@@ -504,7 +511,6 @@ class Fnd10Classification(unittest.TestCase):
         self.assertEqual({k for k in r if k.startswith("gate_")}, set(GATES))
 
 
-
 class DocInputs(unittest.TestCase):
     def compare(self, path, edit, *other, event="pull_request"):
         before = (ROOT / path).read_text()
@@ -524,6 +530,20 @@ class DocInputs(unittest.TestCase):
             for event in ("pull_request", "push"):
                 r = self.compare(path, lambda s: "Log example\n```bash\necho logs\n```\n" + s, event=event)
                 self.assertTrue(on(r, "docs"), (path, event, r))
+
+    def test_fnd_10_block_selectors_match_the_shell_suites(self):
+        # The Compose wrappers out() and page() pass their first argument to wiki().
+        compose = (ROOT / "scripts/e2e-compose.sh").read_text()
+        calls = re.findall(r"""\b(?:wiki|out|page) (['"])(.*?)\1""", compose)
+        keys = {key for _, key in calls if key != "$1"}
+        active = "compose ps -q $1)"
+        keys.remove(active)
+        for service in re.findall(r" active (\w+) \|\|", compose):
+            keys.add(active.replace("$1", service))
+        self.assertEqual(keys, set(plan.COMPOSE_BLOCKS))
+        guest = (ROOT / "scripts/vm/boot-guest.sh").read_text()
+        calls = re.findall(r"""\bwiki (['"])(.*?)\1""", guest)
+        self.assertEqual({key for _, key in calls}, set(plan.VM_BLOCKS))
 
     def test_dcp_19_compose_blocks_and_podman_setup_are_inputs(self):
         for old in ("front/users/1", "compose ps -q api)", "export DOCKER_HOST=", "docker compose down -v"):
@@ -545,7 +565,7 @@ class DocInputs(unittest.TestCase):
             r = self.compare("docs/SPEC.md", lambda s: s.replace(old, "changed"))
             self.assertTrue(r["gate_test"] and r["gate_lint"], old)
 
-    def test_fnd_10_doc_optimization_cannot_clear_other_paths_or_force_full_runs(self):
+    def test_fnd_10_doc_optimization_preserves_mixed_changes_and_fallbacks(self):
         for path in ("docs/SPEC.md", "docs/wiki/VM.md", "docs/wiki/Docker-Compose.md"):
             r = self.compare(path, lambda s: s + "More text\n", "crates/mimic-init/src/main.rs")
             self.assertTrue(all(r["gate_" + k] for k in ("test", "image", "vm_archive", "vm_boot", "e2e", "e2e_compose")))
@@ -671,6 +691,13 @@ def job_block(text, name):
 
 
 class Fnd10Workflow(unittest.TestCase):
+    def test_fnd_10_workflow_compares_docs_with_the_base_of_the_diff(self):
+        changes = job_block(CI_YML.read_text(), "changes")
+        self.assertIn('BASE=$BEFORE', changes)
+        self.assertIn('--changed "$changed" --base "$BASE"', changes)
+        for gate in GATES:
+            self.assertIn(f"{gate}: ${{{{ steps.plan.outputs.{gate} }}}}", changes)
+
     def test_fnd_10_workflow_reads_only_known_gates(self):
         # Every gate that ci.yml reads exists in the classifier, and every gate is read.
         text = CI_YML.read_text(encoding="utf-8")
