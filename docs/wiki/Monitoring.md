@@ -292,9 +292,11 @@ repeat, so a flapping pod shows as a slow rate). `rate(mimic_mesh_requests_total
 requests the breaker refused ([Troubleshooting](Troubleshooting#mesh)).
 
 Faults: `sum by (service, kind) (rate(mimic_mesh_faults_total[1m]))` is what the faults of [Mesh](Mesh#fault-injection)
-inject, per Service; divided by `sum by (service) (rate(mimic_mesh_requests_total[1m]))` it gives the share, close to
-the `percent` of the fault when it matches every request (each sidecar draws on its own). A series that rises outside
-a planned test is a `MimicConfig` with `faults` left behind. Injected aborts are also in
+inject, per Service. To compute the share per Service and fault kind (close to the `percent` of the fault when it
+matches every request; each sidecar draws on its own), match on `service` with `group_left` because the two vectors
+have different label sets:
+`sum by (service, kind) (rate(mimic_mesh_faults_total[1m])) / on(service) group_left sum by (service) (rate(mimic_mesh_requests_total[1m]))`.
+A series that rises outside a planned test is a `MimicConfig` with `faults` left behind. Injected aborts are also in
 `mimic_mesh_requests_total{reason="fault-injected"}`.
 
 A retry rate to watch: `rate(mimic_mesh_retries_total[5m])` by `reason`; `mimic_mesh_retries_skipped_total`

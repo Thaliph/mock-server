@@ -46,6 +46,7 @@ EXPECTED_VARIABLES = {
         ("deployment", Q_DEPLOYMENT),
         ("load_test", Q_LOAD_TEST),
     ],
+    "mimic-diagnostic": [("namespace", Q_NS_SIDECAR), ("deployment", Q_DEPLOYMENT)],
 }
 # uid -> {annotation name: expression} that section 9.1 fixes.
 PROCESS_STARTED = "count(time() - process_start_time_seconds{%s} < 60) > 0"
@@ -59,6 +60,7 @@ EXPECTED_ANNOTATIONS = {
     "mimic-sidecar": {"Process started": PROCESS_STARTED % "S"},
     "mimic-discovery": MODE_ANNOTATIONS,
     "mimic-mock-load": MODE_ANNOTATIONS,
+    "mimic-diagnostic": {"Process started": PROCESS_STARTED % "S"},
 }
 
 AGGREGATIONS = {
@@ -145,10 +147,14 @@ class Spec:
             cells = split_cells(line)
             if not cells or len(cells) not in (3, 4):
                 continue
-            m = re.fullmatch(r"`((?:mimic|process|redis)_[a-z0-9_]+)`", cells[0])
-            if m:
+            if re.fullmatch(
+                r"`(?:mimic|process|redis)_[a-z0-9_]+`(?:\s*,\s*`(?:mimic|process|redis)_[a-z0-9_]+`)*",
+                cells[0],
+            ):
                 kind = cells[1] if len(cells) == 3 else cells[2]
-                self._add(m.group(1), label_cell(cells[-1]), kind.startswith("histogram"))
+                labels = label_cell(cells[-1])
+                for name in re.findall(r"`((?:mimic|process|redis)_[a-z0-9_]+)`", cells[0]):
+                    self._add(name, labels, kind.startswith("histogram"))
 
     @staticmethod
     def _read_tables(section):
