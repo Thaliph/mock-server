@@ -1092,7 +1092,13 @@ async fn shp_02_sweep_is_atomic_across_two_replicas_and_respects_pulls_liveness(
     let k = keys(&ns, dep).expect("keys");
     let mut c = conn(None).await;
 
-    for pod in ["pod-stale", "pod-mock", "pod-old-pull", "pod-live"] {
+    for pod in [
+        "pod-stale",
+        "pod-mock",
+        "pod-mock-uid",
+        "pod-old-pull",
+        "pod-live",
+    ] {
         assert_eq!(
             r1.push(&ns, dep, push_with(pod, SESSION, 1, false)).await,
             Ok(Outcome::Applied)
@@ -1102,13 +1108,15 @@ async fn shp_02_sweep_is_atomic_across_two_replicas_and_respects_pulls_liveness(
     let now = now_ms();
     let stale_ts = now.saturating_sub(400_000).to_string();
     let recent_ts = now.saturating_sub(10_000).to_string();
-    for pod in ["pod-stale", "pod-mock", "pod-old-pull"] {
+    for pod in ["pod-stale", "pod-mock", "pod-mock-uid", "pod-old-pull"] {
         let field = format!("{pod}/{SESSION}");
         let _: () = cmd(&mut c, &["HSET", &k.sessions, &field, &stale_ts]).await;
     }
     let mock_pull = format!("mock {recent_ts}");
+    let mock_uid_pull = format!("mock {recent_ts} uid-pod-1");
     let old_pull = format!("discovery {stale_ts}");
     let _: () = cmd(&mut c, &["HSET", &k.pulls, "pod-mock", &mock_pull]).await;
+    let _: () = cmd(&mut c, &["HSET", &k.pulls, "pod-mock-uid", &mock_uid_pull]).await;
     let _: () = cmd(&mut c, &["HSET", &k.pulls, "pod-old-pull", &old_pull]).await;
 
     let (e1, e2) = tokio::join!(
@@ -1123,9 +1131,13 @@ async fn shp_02_sweep_is_atomic_across_two_replicas_and_respects_pulls_liveness(
 
     let mut left: Vec<String> = cmd(&mut c, &["HKEYS", &k.sessions]).await;
     left.sort();
-    let mut want = vec![format!("pod-live/{SESSION}"), format!("pod-mock/{SESSION}")];
+    let mut want = vec![
+        format!("pod-live/{SESSION}"),
+        format!("pod-mock/{SESSION}"),
+        format!("pod-mock-uid/{SESSION}"),
+    ];
     want.sort();
-    assert_eq!(left, want);
+    assert_eq!(left, want, "3-token :pulls entry must keep session alive");
 }
 
 mod digest;

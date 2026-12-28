@@ -1048,6 +1048,38 @@ mod gate_tests {
         let edge = format!("mock {}", NOW - WINDOW);
         let at_edge = pulls(&[("a-6d4c8f9b7-xxxxx", &fresh), ("a-6d4c8f9b7-zzzzz", &edge)]);
         assert_eq!(gate(Mode::Mock, &two(), &at_edge, NOW, WINDOW), Gate::Open);
+        // 3-token entry with valid pod UID opens the gate (#966).
+        let with_uid = format!("mock {} uid-pod-1", NOW - 1_000);
+        let uid_ok = pulls(&[
+            ("a-6d4c8f9b7-xxxxx", &with_uid),
+            ("a-6d4c8f9b7-zzzzz", &fresh),
+        ]);
+        assert_eq!(
+            gate(Mode::Mock, &two(), &uid_ok, NOW, WINDOW),
+            Gate::Open,
+            "3-token mock pull with valid pod UID must open the gate"
+        );
+        // Invalid UID (> 128 bytes or extra whitespace token) keeps the gate waiting.
+        let long_uid = format!("mock {} {}", NOW - 1_000, "x".repeat(129));
+        let bad_uid = pulls(&[
+            ("a-6d4c8f9b7-xxxxx", &long_uid),
+            ("a-6d4c8f9b7-zzzzz", &fresh),
+        ]);
+        assert_eq!(
+            gate(Mode::Mock, &two(), &bad_uid, NOW, WINDOW),
+            Gate::WaitingForMock,
+            "overlong pod UID in :pulls must be rejected"
+        );
+        let spaced_uid = format!("mock {} a b", NOW - 1_000);
+        let extra_tok = pulls(&[
+            ("a-6d4c8f9b7-xxxxx", &spaced_uid),
+            ("a-6d4c8f9b7-zzzzz", &fresh),
+        ]);
+        assert_eq!(
+            gate(Mode::Mock, &two(), &extra_tok, NOW, WINDOW),
+            Gate::WaitingForMock,
+            "extra whitespace token in :pulls must be rejected"
+        );
         // No field at all, and a field that does not parse.
         let missing = pulls(&[("a-6d4c8f9b7-xxxxx", &fresh)]);
         assert_eq!(
