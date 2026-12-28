@@ -13,7 +13,7 @@ hour, and remove a line when a script or a hook makes it impossible.
 
 ## Tests and CI
 
-- **CI takes about 35 minutes.** Run the same checks locally first: format, clippy, the tests of the crates that you touched, the
+- **Full CI takes about 35 minutes.** Run the same checks locally first: format, clippy, the tests of the crates that you touched, the
   fuzz target of a parser that you touched, and the scripts of the changed area.
 - **Most CI failures of our own came from tight time limits.** Run a new test with a time limit 20 times on 2 CPUs
   (`taskset -c 0,1`) before the push.

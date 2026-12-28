@@ -7508,13 +7508,30 @@ data:
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "description": "1 while the exporter reaches Valkey.",
+          "description": "1 when every scraped Valkey exporter target is up; 0 flags any failing target. No data means valkey.metrics.enabled is false or the exporter is not scraped.",
           "fieldConfig": {
             "defaults": {
               "color": {
                 "mode": "thresholds"
               },
-              "mappings": [],
+              "mappings": [
+                {
+                  "options": {
+                    "0": {
+                      "color": "red",
+                      "index": 0,
+                      "text": "Scrape failed"
+                    },
+                    "1": {
+                      "color": "green",
+                      "index": 1,
+                      "text": "Scraped"
+                    }
+                  },
+                  "type": "value"
+                }
+              ],
+              "noValue": "Exporter disabled or not scraped",
               "thresholds": {
                 "mode": "absolute",
                 "steps": [
@@ -7534,8 +7551,89 @@ data:
           },
           "gridPos": {
             "h": 4,
-            "w": 6,
+            "w": 4,
             "x": 0,
+            "y": 1
+          },
+          "id": 23,
+          "options": {
+            "colorMode": "background",
+            "graphMode": "none",
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "textMode": "auto"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "min(up{job=\"mimic-valkey\", namespace=\"$namespace\"})",
+              "legendFormat": "__auto",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Exporter scrape up (min)",
+          "type": "stat"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "1 while the exporter reaches Valkey.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "thresholds"
+              },
+              "mappings": [
+                {
+                  "options": {
+                    "0": {
+                      "color": "red",
+                      "index": 0,
+                      "text": "Valkey unreachable"
+                    },
+                    "1": {
+                      "color": "green",
+                      "index": 1,
+                      "text": "Valkey up"
+                    }
+                  },
+                  "type": "value"
+                }
+              ],
+              "noValue": "No exporter data (check Exporter scrape up)",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "red",
+                    "value": null
+                  },
+                  {
+                    "color": "green",
+                    "value": 1
+                  }
+                ]
+              },
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 4,
+            "w": 4,
+            "x": 4,
             "y": 1
           },
           "id": 2,
@@ -7594,8 +7692,8 @@ data:
           },
           "gridPos": {
             "h": 4,
-            "w": 6,
-            "x": 6,
+            "w": 4,
+            "x": 8,
             "y": 1
           },
           "id": 3,
@@ -7680,7 +7778,7 @@ data:
           },
           "gridPos": {
             "h": 4,
-            "w": 6,
+            "w": 8,
             "x": 12,
             "y": 1
           },
@@ -7761,8 +7859,8 @@ data:
           },
           "gridPos": {
             "h": 4,
-            "w": 6,
-            "x": 18,
+            "w": 4,
+            "x": 20,
             "y": 1
           },
           "id": 5,
@@ -8866,6 +8964,29 @@ data:
             target_label: load_test
           - target_label: job
             replacement: mimic-load
+      - job_name: mimic-gateway
+        metrics_path: /metrics
+        scrape_interval: 30s
+        kubernetes_sd_configs:
+          - role: pod
+            selectors:
+              - role: pod
+                label: "mimic.platform.io/gateway"
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_container_port_name]
+            action: keep
+            regex: "mimic-admin"
+          - source_labels: [__meta_kubernetes_pod_phase]
+            action: drop
+            regex: "Succeeded|Failed"
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_pod_label_mimic_platform_io_gateway]
+            target_label: gateway
+          - target_label: job
+            replacement: mimic-gateway
 ---
 # Source: mimic/templates/crd.yaml
 # MimicWorkload (spec §7, §7.1): spec.deployment, spec.mode, (F10) spec.mock (#607: spec.mock.match, #608: spec.mock.tcp), (F3) spec.tls.exclude and (F4) spec.discovery.redact, (F5) status.discovery, (#606) status.conditions.
@@ -10244,7 +10365,7 @@ spec:
         app.kubernetes.io/name: mimic-prometheus
       annotations:
         # Prometheus has no reload endpoint here (no --web.enable-lifecycle): a change of the scrape jobs rolls the pod.
-        checksum/config: b75e4b356e31204a99d891fbe0b7267b5373a602d84221819bdd49e805ec0b50
+        checksum/config: 773f3b45ab274c3906912802ed65e48f348d0ea913896f5bea1910cec5c1d581
     spec:
       serviceAccountName: mimic-prometheus
       automountServiceAccountToken: true

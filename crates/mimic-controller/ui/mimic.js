@@ -181,7 +181,7 @@
       show([
         el("h1", "Map"),
         el("p", "Deployments, Services and external hosts, with the calls the sidecars recorded " +
-          "between them: totals, and the share of 5xx answers. A dashed red arrow is a call to a " +
+          "between them: totals, and the share of 5xx and gRPC errors. A dashed red arrow is a call to a " +
           "Service of another namespace that is not declared."),
         holder
       ]);
@@ -389,7 +389,9 @@
   }
 
   function endpointsPage() {
-    var wanted = new URLSearchParams(window.location.search).get("deployment") || "";
+    var params = new URLSearchParams(window.location.search);
+    var wanted = params.get("deployment") || "";
+    var wantedAuthority = params.get("authority") || "";
     api("/v1/workloads").then(function (data) {
       var ids = ((data && data.workloads) || []).map(function (w) {
         return w.namespace + "/" + w.deployment;
@@ -402,6 +404,7 @@
       var method = el("select", null, { id: "filter-method" });
       var template = el("input", null, { id: "filter-template", type: "text" });
       var authority = el("input", null, { id: "filter-authority", type: "text" });
+      authority.value = wantedAuthority;
       var status = el("select", null, { id: "filter-status" });
       add(status, ["", "2xx", "3xx", "4xx", "5xx"].map(function (c) {
         return el("option", c === "" ? "Any status" : c, { value: c });
@@ -416,12 +419,20 @@
       }
 
       function render() {
+        var authTokens = authority.value.toLowerCase().split(",").map(function (part) {
+          return part.trim();
+        }).filter(function (part) {
+          return part !== "";
+        });
         var shown = rows.filter(function (e) {
+          var rowAuth = String(e.authority || "").toLowerCase();
+          var authOk = authTokens.length === 0 || authTokens.some(function (tok) {
+            return rowAuth.indexOf(tok) >= 0;
+          });
           return (method.value === "" || e.method === method.value) &&
             (template.value === "" ||
               String(e.template).toLowerCase().indexOf(template.value.toLowerCase()) >= 0) &&
-            (authority.value === "" ||
-              String(e.authority || "").toLowerCase().indexOf(authority.value.toLowerCase()) >= 0) &&
+            authOk &&
             (status.value === "" || statusClasses(e.statuses).indexOf(status.value) >= 0);
         });
         if (shown.length === 0) {

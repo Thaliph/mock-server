@@ -46,7 +46,7 @@ pub(super) fn place(map: &mut Map) {
     map.width = 2 * MARGIN + columns * NODE_W + (columns - 1) * (GAP_X);
     let lines = as_i64(tallest.max(1));
     map.height = 2 * MARGIN + lines * NODE_H + (lines - 1) * GAP_Y;
-    if map.dropped.nodes + map.dropped.edges > 0 {
+    if map.dropped.nodes + map.dropped.edges > 0 || map.unreadable > 0 {
         map.height += NOTE_H;
     }
 }
