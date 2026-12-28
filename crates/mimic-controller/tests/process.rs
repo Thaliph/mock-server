@@ -1614,8 +1614,16 @@ fn mtl_58_without_the_permission_on_pods_the_controller_injects_and_serves_the_v
             (path.to_string(), status, String::from_utf8(body).unwrap())
         };
         let view = "/v1/workloads/pay/mesh?format=1";
-        wait_until(|| answer(view).1 == 200);
-        answers.push([answer(view), answer("/v1/workloads/pay/egress")]);
+        let view2 = "/v1/workloads/pay/mesh?format=2";
+        if refused {
+            assert_eq!(answer(view).1, 503);
+            assert_eq!(answer(view2).1, 503);
+            answers.push(answer("/v1/workloads/pay/egress"));
+        } else {
+            wait_until(|| answer(view).1 == 200);
+            assert_eq!(answer(view2).1, 200);
+            answers.push(answer("/v1/workloads/pay/egress"));
+        }
         assert_eq!(http_get(admin, "/readyz").0, 200);
         assert!(kube.state.lock().unwrap().unknown.is_empty());
     }

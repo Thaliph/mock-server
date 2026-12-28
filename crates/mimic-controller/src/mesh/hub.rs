@@ -19,7 +19,9 @@ use mimic_core::mesh::input::{
 };
 use mimic_core::mesh::policy::Winners;
 use mimic_core::mesh::route::compile;
-use mimic_core::mesh::view::build;
+#[cfg(test)]
+use mimic_core::mesh::view::FORMAT;
+use mimic_core::mesh::view::build_format;
 use prometheus_client::metrics::gauge::Gauge;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
@@ -63,8 +65,7 @@ struct Tables {
     slices: Table<EndpointSlice>,
     configs: Table<Config>,
     deployments: Table<()>,
-    /// Not part of a view, so [`Tables::synced`] does not wait for it: without the permission on
-    /// pods, the views stay.
+    /// Part of view readiness from step 11 (`MTL-39`).
     pods: Table<Pod>,
     grants: Table<ReferenceGrant>,
     /// The `ReferenceGrant` CRD is not installed: nobody consents.
@@ -95,6 +96,7 @@ impl Tables {
             && self.slices.synced
             && self.configs.synced
             && self.deployments.synced
+            && self.pods.synced
             && (self.grants.synced || self.grants_absent)
             && (self.routes.synced || self.gateway_api == Some(false))
     }
@@ -165,11 +167,13 @@ enum CacheKey {
     Mesh {
         namespace: String,
         mode: Mode,
+        format: u32,
         own: Option<(String, i64)>,
     },
     Gateway {
         namespace: String,
         name: String,
+        format: u32,
     },
 }
 
@@ -368,11 +372,18 @@ impl Hub {
     feeder!(feed_configs, configs, Config);
     feeder!(feed_deployments, deployments, ());
 
-    /// No view reads a pod, so a change builds none.
+    /// Format 2 views read the pod cache, so a change marks the hub dirty (`MTL-39`).
     pub fn feed_pods(&self, event: Event<Pod>) {
-        let mut tables = lock(&self.tables);
-        if tables.pods.feed(event) {
-            self.count("pod", tables.pods.items.len());
+        let changed = {
+            let mut tables = lock(&self.tables);
+            let changed = tables.pods.feed(event);
+            if changed {
+                self.count("pod", tables.pods.items.len());
+            }
+            changed
+        };
+        if changed {
+            self.dirty();
         }
     }
 
@@ -548,6 +559,13 @@ impl Hub {
                 routes: t.routes.items.values().cloned().collect(),
                 deployments: t.deployments.items.keys().cloned().collect(),
                 gateways: t.gateways.clone(),
+                pods: t
+                    .pods
+                    .items
+                    .iter()
+                    .map(|((ns, name), pod)| pod.to_input(ns, name))
+                    .collect(),
+                tls_mode: self.config.tls_mode,
             };
             (snapshot, t.synced(), t.gateways_synced, t.gateway_crd)
         };
@@ -603,20 +621,33 @@ impl Hub {
         }
     }
 
+    #[cfg(test)]
     pub async fn gateway_view(
         &self,
         published: &Published,
         namespace: &str,
         name: &str,
     ) -> Option<Arc<Entry>> {
+        self.gateway_view_format(published, namespace, name, FORMAT)
+            .await
+    }
+
+    pub async fn gateway_view_format(
+        &self,
+        published: &Published,
+        namespace: &str,
+        name: &str,
+        format: u32,
+    ) -> Option<Arc<Entry>> {
         let key = CacheKey::Gateway {
             namespace: namespace.to_string(),
             name: name.to_string(),
+            format,
         };
         self.view_or_build(
             key,
             published.epoch,
-            || self.build_gateway_entry(published, namespace, name),
+            || self.build_gateway_entry(published, namespace, name, format),
             |entry| {
                 tracing::info!(
                     namespace,
@@ -629,6 +660,7 @@ impl Hub {
         .await
     }
 
+    #[cfg(test)]
     pub async fn answer_gateway(
         &self,
         namespace: &str,
@@ -637,9 +669,22 @@ impl Hub {
         held: &[&str],
         on_hold: &(dyn Fn() + Send + Sync),
     ) -> Answer {
+        self.answer_gateway_format(namespace, pod, gateway, FORMAT, held, on_hold)
+            .await
+    }
+
+    pub async fn answer_gateway_format(
+        &self,
+        namespace: &str,
+        pod: &str,
+        gateway: &str,
+        format: u32,
+        held: &[&str],
+        on_hold: &(dyn Fn() + Send + Sync),
+    ) -> Answer {
         self.answer_with(namespace, pod, held, on_hold, |published| async move {
             check_gateway(&published, namespace, gateway)?;
-            self.gateway_view(&published, namespace, gateway)
+            self.gateway_view_format(&published, namespace, gateway, format)
                 .await
                 .ok_or(Answer::NotFound)
         })
@@ -709,6 +754,7 @@ impl Hub {
         namespace: &str,
         deployment: &str,
         mode: Mode,
+        format: u32,
     ) -> Arc<Entry> {
         let own = published
             .own
@@ -717,12 +763,13 @@ impl Hub {
         let key = CacheKey::Mesh {
             namespace: namespace.to_string(),
             mode,
+            format,
             own,
         };
         self.view_or_build(
             key,
             published.epoch,
-            || Some(self.build_entry(published, namespace, deployment, mode)),
+            || Some(self.build_entry(published, namespace, deployment, mode, format)),
             |entry| {
                 tracing::info!(
                     namespace,
@@ -803,18 +850,21 @@ impl Hub {
         namespace: &str,
         deployment: &str,
         mode: Mode,
+        format: u32,
     ) -> Arc<Entry> {
         let started = Instant::now();
-        let built = build(
+        let built = build_format(
             &published.snapshot,
             namespace,
             deployment,
             mode,
             &self.config.limits,
+            format,
         );
         self.record_built(
             started,
             built.truncated as u64,
+            built.identities_truncated as u64,
             built.etag,
             built.json,
             || {
@@ -835,13 +885,20 @@ impl Hub {
         published: &Published,
         namespace: &str,
         name: &str,
+        format: u32,
     ) -> Option<Arc<Entry>> {
         let started = Instant::now();
         let gateway_id = format!("{namespace}/{name}");
-        let built = gateway_view::build(&published.snapshot, &published.attached, &gateway_id)?;
+        let built = gateway_view::build_format(
+            &published.snapshot,
+            &published.attached,
+            &gateway_id,
+            format,
+        )?;
         Some(self.record_built(
             started,
             built.truncated as u64,
+            built.identities_truncated as u64,
             built.etag,
             built.json,
             || {
@@ -861,6 +918,7 @@ impl Hub {
         &self,
         started: Instant,
         truncated: u64,
+        identities_truncated: u64,
         etag: String,
         json: String,
         warn_truncated: impl FnOnce(),
@@ -876,6 +934,11 @@ impl Hub {
         if truncated > 0 {
             self.metrics.truncated.inc_by(truncated);
             warn_truncated();
+        }
+        if identities_truncated > 0 {
+            self.metrics
+                .identities_truncated
+                .inc_by(identities_truncated);
         }
         Arc::new(Entry {
             etag,
@@ -999,6 +1062,7 @@ impl Hub {
     /// `MIMIC_MESH_WATCH_TIMEOUT`; `on_hold` is called once it is held. `mode` is read at every look, so a mode that changes wakes it.
     /// `pod` is the pod that asks (of `namespace`): it holds at most
     /// `MIMIC_SIDECAR_API_MAX_WATCHES_PER_POD` requests, and its namespace a share of the budget.
+    #[cfg(test)]
     pub async fn answer(
         &self,
         namespace: &str,
@@ -1008,11 +1072,28 @@ impl Hub {
         held: &[&str],
         on_hold: &(dyn Fn() + Send + Sync),
     ) -> Answer {
+        self.answer_format(namespace, pod, deployment, FORMAT, mode, held, on_hold)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn answer_format(
+        &self,
+        namespace: &str,
+        pod: &str,
+        deployment: &str,
+        format: u32,
+        mode: &(dyn Fn() -> Mode + Send + Sync),
+        held: &[&str],
+        on_hold: &(dyn Fn() + Send + Sync),
+    ) -> Answer {
         self.answer_with(namespace, pod, held, on_hold, |published| async move {
             if published.epoch == 0 || !published.synced {
                 return Err(Answer::NotReady);
             }
-            Ok(self.view(&published, namespace, deployment, mode()).await)
+            Ok(self
+                .view(&published, namespace, deployment, mode(), format)
+                .await)
         })
         .await
     }

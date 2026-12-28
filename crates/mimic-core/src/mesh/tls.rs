@@ -16,12 +16,22 @@ pub const MESH_ALPN: &str = "mimic-mesh/1";
 pub const PERMISSIVE_HOLD: Duration = Duration::from_millis(100);
 
 /// The mode of the mesh connections (spec §7.13 "Modes").
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TlsMode {
     #[default]
     Off,
     Permissive,
     Strict,
+}
+
+impl TlsMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TlsMode::Off => "off",
+            TlsMode::Permissive => "permissive",
+            TlsMode::Strict => "strict",
+        }
+    }
 }
 
 impl FromStr for TlsMode {

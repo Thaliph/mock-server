@@ -107,12 +107,24 @@ pub fn slice(object: &KubeSlice) -> Option<(Key, EndpointSlice)> {
                 flag(|c| c.serving, true),
                 flag(|c| c.terminating, false),
             );
+            let pod = e.target_ref.as_ref().and_then(|r| {
+                if r.kind.as_deref() != Some("Pod") {
+                    return None;
+                }
+                let name = r.name.as_deref().filter(|s| !s.is_empty())?;
+                let uid = r.uid.as_deref().filter(|s| !s.is_empty())?;
+                Some(mimic_core::mesh::input::EndpointPod {
+                    name: name.to_string(),
+                    uid: uid.to_string(),
+                })
+            });
             e.addresses.iter().map(move |ip| Endpoint {
                 ip: ip.clone(),
                 ready,
                 serving,
                 terminating,
                 zone: e.zone.clone().filter(|z| !z.is_empty()),
+                pod: pod.clone(),
             })
         })
         .collect();
@@ -215,6 +227,7 @@ pub fn config(object: &DynamicObject) -> Option<(Key, Config)> {
             .get("mesh")
             .and_then(|m| m.get("enabled"))
             .and_then(Value::as_bool),
+        mesh_tls: None,
         slow_start: spec
             .get("loadBalancer")
             .and_then(|l| l.get("slowStart"))

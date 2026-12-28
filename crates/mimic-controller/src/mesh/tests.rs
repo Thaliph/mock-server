@@ -52,6 +52,7 @@ pub(crate) fn slice(ns: &str, service: &str, name: &str, ips: &[&str]) -> Endpoi
                 serving: true,
                 terminating: false,
                 zone: None,
+                pod: None,
             })
             .collect(),
     }
@@ -78,6 +79,7 @@ pub(crate) fn config(ns: &str, name: &str, deployment: &str, dests: &[(&str, &st
                 .collect(),
         ),
         mesh_enabled: None,
+        mesh_tls: None,
         slow_start: None,
         retries: None,
         retry_budget: None,
@@ -118,6 +120,8 @@ pub(crate) fn synced(hub: &Hub) {
     hub.feed_configs(Event::InitDone);
     hub.feed_deployments(Event::Init);
     hub.feed_deployments(Event::InitDone);
+    hub.feed_pods(Event::Init);
+    hub.feed_pods(Event::InitDone);
     hub.feed_grants(Event::Init);
     hub.feed_grants(Event::InitDone);
     hub.feed_routes(Event::Init);
