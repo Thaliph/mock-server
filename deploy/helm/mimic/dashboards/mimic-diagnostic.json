@@ -198,7 +198,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Age of the mesh view held by each sidecar pod.",
+      "description": "Age of the mesh view held by each sidecar pod. 0 can mean either a fresh view or no view yet (check mimic_mesh_view_services > 0).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -310,7 +310,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Requests falling back to the original ClusterIP destination.",
+      "description": "HTTP requests and L4 connections falling back to the original ClusterIP destination.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -358,7 +358,7 @@
           "refId": "A"
         }
       ],
-      "title": "Fallbacks to original destination",
+      "title": "Fallback events per second (HTTP + L4)",
       "type": "timeseries"
     },
     {

@@ -9,3 +9,10 @@ misconfigurations:
     paths:
       - "chart.yaml"
     statement: "patch is limited to the controller's own MutatingWebhookConfiguration, by name (spec §11, INJ-20)"
+  # KSV-0109 (HIGH) false positive on ConfigMap `mimic-grafana`: grafana.ini holds
+  # `admin_password = $__file{/etc/grafana-admin/admin-password}`, a Grafana file-provider path
+  # referencing the mounted Secret, never a secret value (spec §10.7, MON-19).
+  - id: KSV-0109
+    paths:
+      - "chart.yaml"
+    statement: "mimic-grafana ConfigMap holds Grafana $__file{} path to the mounted Secret, not a secret (spec §10.7, MON-19)"

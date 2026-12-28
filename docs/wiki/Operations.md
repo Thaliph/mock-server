@@ -19,9 +19,9 @@ does not depend on the controller.
 
 ## Metrics
 
-OpenMetrics text on `/metrics` of each admin port. Enable the `ServiceMonitor` with
-`metrics.serviceMonitor.enabled=true` for the controller; sidecars expose `/metrics` on port 15100:
-enable their `PodMonitor` with `metrics.podMonitor.enabled=true` ([Monitoring](Monitoring)). Authority labels are capped per direction and metric
+OpenMetrics text on `/metrics` of each admin port. `metrics.serviceMonitor.enabled` and
+`metrics.podMonitor.enabled` default to `auto` (rendered when the Prometheus Operator CRDs exist); set them to
+`true` to require them ([Monitoring](Monitoring)). Authority labels are capped per direction and metric
 (`MIMIC_METRICS_MAX_AUTHORITIES`, overflow is `(other)`); no label carries a namespace, deployment or
 pod on the controller.
 

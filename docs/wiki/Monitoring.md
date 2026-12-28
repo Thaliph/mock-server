@@ -178,11 +178,12 @@ The Dynatrace Operator also changes your pods when they start. This is how the t
 
 | Value | Default | What it renders |
 |---|---|---|
-| `metrics.serviceMonitor.enabled` | `false` | A ServiceMonitor `<release>-controller` for the controller's admin port (8081). Needs the `monitoring.coreos.com` CRDs. |
-| `metrics.podMonitor.enabled` | `false` | PodMonitors `<release>-sidecar` (the injected pods, port `mimic-admin` 15100) and `<release>-load` (the load generators). |
+| `metrics.serviceMonitor.enabled` | `auto` | A ServiceMonitor `<release>-controller` for the controller's admin port (8081). `auto` renders it only when the `monitoring.coreos.com/v1/ServiceMonitor` CRD exists. |
+| `metrics.podMonitor.enabled` | `auto` | PodMonitors `<release>-sidecar` (the injected pods, port `mimic-admin` 15100) and `<release>-load` (the load generators). `auto` renders them only when the `monitoring.coreos.com/v1/PodMonitor` CRD exists. |
 | `valkey.metrics.enabled` | `false` | The Redis exporter next to Valkey (port 9121, a read-only ACL user). Enabling it restarts Valkey once. |
 
-All three are off by default, so the default render is unchanged.
+`metrics.serviceMonitor.enabled` and `metrics.podMonitor.enabled` accept `auto`, `true`, or `false`. Any other value
+fails the render.
 
 The PodMonitors select pods in **every namespace** by default (`metrics.podMonitor.namespaceSelector: {any: true}`),
 since a pod can be injected through a `MimicWorkload` alone. The Prometheus that reads them needs `list` and `watch`
@@ -192,16 +193,17 @@ namespace has no target and Prometheus logs forbidden errors. To narrow the scra
 
 ## The bundled Prometheus and Grafana
 
-For a demo or a dev cluster only. Both are off by default and rendered by the chart's own templates: there is no
-Helm dependency, and nothing is vendored into the chart.
+For demo and dev clusters, both are **on by default** and rendered by the chart's own templates: there is no
+Helm dependency, and nothing is vendored into the chart. To also scrape Valkey metrics:
 
 ```bash
 helm upgrade mimic oci://ghcr.io/thaliph/charts/mimic --version 1.0.0-beta.1.rc.1 -n mimic-system \
   --reset-then-reuse-values \
-  --set monitoring.prometheus.enabled=true \
-  --set monitoring.grafana.enabled=true \
   --set valkey.metrics.enabled=true
 ```
+
+To disable the bundled stack (for example when using `values-production.yaml` or your own Prometheus and Grafana),
+set `--set monitoring.prometheus.enabled=false --set monitoring.grafana.enabled=false`.
 
 - **Prometheus** (`<release>-prometheus`): one replica, 24 h of data in an emptyDir of 1 Gi, with no
   persistent volume. Its scrape jobs are the same targets as the ServiceMonitor and the PodMonitors: the
