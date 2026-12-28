@@ -112,3 +112,31 @@ scrape_configs:
       {{- end }}
       {{- end }}
 {{- end }}
+
+{{/*
+Whether a Prometheus Operator monitor is rendered (spec §10.7, #958):
+- "true": always render (GitOps / offline helm template).
+- "false": never render.
+- "auto": render when the CRD exists in .Capabilities.APIVersions.
+Any other value fails the render with a clear message.
+*/}}
+{{- define "mimic.monitorEnabled" -}}
+{{- $val := toString .value -}}
+{{- if eq $val "true" -}}
+true
+{{- else if eq $val "false" -}}
+{{- else if eq $val "auto" -}}
+{{- if .root.Capabilities.APIVersions.Has .api -}}true{{- end -}}
+{{- else -}}
+{{- fail (printf "%s must be true, false, or auto (got %q)" .name $val) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "mimic.serviceMonitorEnabled" -}}
+{{- include "mimic.monitorEnabled" (dict "root" . "name" "metrics.serviceMonitor.enabled" "value" .Values.metrics.serviceMonitor.enabled "api" "monitoring.coreos.com/v1/ServiceMonitor") -}}
+{{- end -}}
+
+{{- define "mimic.podMonitorEnabled" -}}
+{{- include "mimic.monitorEnabled" (dict "root" . "name" "metrics.podMonitor.enabled" "value" .Values.metrics.podMonitor.enabled "api" "monitoring.coreos.com/v1/PodMonitor") -}}
+{{- end -}}
+

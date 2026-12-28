@@ -136,8 +136,11 @@ Chart `deploy/helm/mimic` (released as `oci://ghcr.io/thaliph/charts/mimic`). De
 | `networkPolicy.webhookFrom` | `[]` | `from` peers for port 8443. Empty: any source (the API server's address depends on the cluster). |
 | `networkPolicy.metricsNamespaceSelector` | `{}` | Namespaces allowed to scrape port 8081, in addition to the release namespace. |
 | `networkPolicy.sidecarApiFrom` | `[]` | `from` peers for the sidecar API port. Empty: any source (injected pods can be anywhere). |
-| `metrics.serviceMonitor.enabled` | `false` | Prometheus Operator `ServiceMonitor` for the controller admin port. |
+| `metrics.serviceMonitor.enabled` | `auto` | Prometheus Operator `ServiceMonitor` for the controller admin port (`auto` renders when the CRD exists; `true`/`false` force it). |
 | `metrics.serviceMonitor.interval` | `30s` | |
+| `monitoring.prometheus.enabled` | `true` | Bundled Prometheus for demo and dev clusters (`values-production.yaml` sets `false`). |
+| `monitoring.grafana.enabled` | `true` | Bundled Grafana with five provisioned dashboards (`values-production.yaml` sets `false`). |
+| `monitoring.grafana.existingSecret` | `""` | Existing Secret holding `admin-password`. Empty: the chart creates `<release>-grafana-admin`. |
 | `monitoring.prometheus.queryFrom` | `[]` | NetworkPolicy `from` peers admitted to TCP 9090 of the bundled Prometheus besides the Grafana pods, rendered only with `networkPolicy.enabled`. Empty: no rule is added. For the KEDA operator: `{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: keda}}, podSelector: {matchLabels: {app: keda-operator}}}` ([Autoscaling](Monitoring#autoscaling-on-the-admission-contract)). Each peer reads every series. |
 
 The mesh values are the variables of the same name (an invalid one exits the controller with 2); see [Mesh](Mesh).

@@ -186,7 +186,7 @@ peer of networkPolicy.metricsNamespaceSelector (the release namespace when that 
 {{- define "mimic.loadMetricsFrom" -}}
 {{- if .Values.loadTest.metricsFrom -}}
 {{- toJson .Values.loadTest.metricsFrom -}}
-{{- else if or .Values.metrics.podMonitor.enabled .Values.monitoring.prometheus.enabled -}}
+{{- else if or (include "mimic.podMonitorEnabled" .) .Values.monitoring.prometheus.enabled -}}
 {{- $sel := .Values.networkPolicy.metricsNamespaceSelector | default (dict "matchLabels" (dict "kubernetes.io/metadata.name" .Release.Namespace)) -}}
 {{- toJson (list (dict "namespaceSelector" $sel)) -}}
 {{- else -}}

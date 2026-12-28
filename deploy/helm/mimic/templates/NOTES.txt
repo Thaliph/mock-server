@@ -5,11 +5,32 @@ Check the controller:
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ .Release.Name }}-controller 8081:8081
   curl -s localhost:8081/readyz
 
-Read the discovered APIs (OpenAPI and Swagger UI, loopback of the pod):
-  kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ .Release.Name }}-controller 8080:8080
-  open http://localhost:8080/ui/
+Read the discovered APIs and service map (loopback of the pod; local port 18080 avoids clashing with app port 8080):
+  kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ .Release.Name }}-controller 18080:8080
+  open http://localhost:18080/ui/
+  open http://localhost:18080/ui/map
+{{- if .Values.monitoring.grafana.enabled }}
 
+Grafana (bundled, dashboards provisioned):
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "mimic.grafanaAdminSecret" . }} -o jsonpath='{.data.admin-password}' | base64 -d; echo
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ .Release.Name }}-grafana 13000:3000
+  open http://localhost:13000/  # user: admin
+{{- end }}
+{{- if .Values.monitoring.prometheus.enabled }}
+
+Prometheus (bundled):
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ .Release.Name }}-prometheus 19090:9090
+  open http://localhost:19090/targets
+{{- end }}
+{{- if and (eq (toString .Values.metrics.serviceMonitor.enabled) "auto") (not (include "mimic.serviceMonitorEnabled" .)) }}
+
+ServiceMonitor was skipped because monitoring.coreos.com/v1/ServiceMonitor is not installed.
+{{- end }}
+{{- if and (eq (toString .Values.metrics.podMonitor.enabled) "auto") (not (include "mimic.podMonitorEnabled" .)) }}
+PodMonitor was skipped because monitoring.coreos.com/v1/PodMonitor is not installed.
+{{- end }}
 {{- if .Values.valkey.metrics.enabled }}
+
 Valkey metrics: the Redis exporter runs in the Valkey pod (port 9121, ACL user mimic-exporter).
 Enabling or changing it restarts Valkey once{{ if not .Values.valkey.persistence.enabled }}; with
 valkey.persistence.enabled=false the store is lost on that restart{{ end }}.
