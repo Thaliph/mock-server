@@ -78,27 +78,13 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Mode of the pods: discovery or mock. The two values differ while the pods converge.",
+      "description": "Pod count per effective mode (none, discovery, mock). Mixed states show multiple groups.",
       "fieldConfig": {
         "defaults": {
           "color": {
             "mode": "thresholds"
           },
-          "mappings": [
-            {
-              "options": {
-                "0": {
-                  "index": 0,
-                  "text": "discovery"
-                },
-                "1": {
-                  "index": 1,
-                  "text": "mock"
-                }
-              },
-              "type": "value"
-            }
-          ],
+          "mappings": [],
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -138,24 +124,13 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "min(mimic_mock_mode{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"})",
-          "legendFormat": "min",
+          "expr": "sum by (mode) (mimic_mode{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"})",
+          "legendFormat": "{{mode}}",
           "range": true,
           "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "editorMode": "code",
-          "expr": "max(mimic_mock_mode{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"})",
-          "legendFormat": "max",
-          "range": true,
-          "refId": "B"
         }
       ],
-      "title": "Mode (min, max over pods)",
+      "title": "Pods by effective mode",
       "type": "stat"
     },
     {
