@@ -31,6 +31,7 @@ name: ci
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches: [main]
   schedule:
@@ -97,6 +98,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
           BEFORE: ${{ github.event.before }}
+          RUN_E2E: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'run-e2e') }}
         run: |
           changed="$RUNNER_TEMP/changed.z"
           # --no-renames lists both sides of a rename; -z keeps every name intact.
@@ -110,7 +112,11 @@ jobs:
           else
             : > "$changed" # empty list: forces full=true
           fi
-          python3 -I scripts/ci_plan.py --event "$EVENT" --changed "$changed" --base "$BASE" >> "$GITHUB_OUTPUT"
+          extra=()
+          if [ "$RUN_E2E" = true ]; then
+            extra+=(--run-e2e)
+          fi
+          python3 -I scripts/ci_plan.py --event "$EVENT" --changed "$changed" --base "$BASE" "${extra[@]}" >> "$GITHUB_OUTPUT"
 
   lint:
     needs: changes
