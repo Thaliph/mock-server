@@ -896,6 +896,7 @@ fn exp_18_nonexistent_svc_not_confirmed_and_proxy_host_distinct() {
                 serving: true,
                 terminating: false,
                 zone: None,
+                pod: None,
             }],
         }],
         ..Snapshot::default()
@@ -1107,6 +1108,7 @@ fn exp_21_two_pod_ips_of_same_service_resolve_once() {
                     serving: true,
                     terminating: false,
                     zone: None,
+                    pod: None,
                 },
                 Endpoint {
                     ip: "10.244.1.11".into(),
@@ -1114,6 +1116,7 @@ fn exp_21_two_pod_ips_of_same_service_resolve_once() {
                     serving: true,
                     terminating: false,
                     zone: None,
+                    pod: None,
                 },
             ],
         }],
