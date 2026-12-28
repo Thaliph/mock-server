@@ -56,6 +56,13 @@ async fn msh_61_the_only_endpoint_refusing_falls_back_to_the_cluster_ip() {
         cluster.addr.to_string(),
         "the access line"
     );
+    assert_eq!(lines[0]["path_kind"], "mesh_fallback", "path_kind");
+    assert_eq!(
+        lines[0]["decision_reason"], "endpoints_unavailable",
+        "decision_reason"
+    );
+    assert_eq!(lines[0]["view_etag"], "1-a", "view_etag");
+    assert!(lines[0]["view_age_ms"].is_u64(), "view_age_ms");
 }
 
 #[tokio::test]
@@ -95,7 +102,7 @@ async fn msh_61_the_cluster_ip_refusing_too_gives_connect_failed() {
 
 #[tokio::test]
 async fn msh_61_a_stale_view_is_not_used_for_pod_addresses() {
-    let _logs = capture_logs();
+    let logs = capture_logs();
     let cluster = Pod::http1("cluster", 0).await;
     let pod = Pod::http1("pod", 0).await;
     let state = state_for(cluster.addr, &[pod.addr], |c| c.stale_after = STALE_AFTER);
@@ -121,5 +128,32 @@ async fn msh_61_a_stale_view_is_not_used_for_pod_addresses() {
     assert!(
         counter(&f.metrics.encode(), "mimic_mesh_fallbacks_total") >= 1.0,
         "fallbacks"
+    );
+    let lines = logs.access_exactly(3).await;
+    assert_eq!(lines[0]["path_kind"], "mesh_endpoint", "fresh pod pick");
+    assert_eq!(lines[0]["decision_reason"], "endpoint_selected", "fresh");
+    assert_eq!(lines[0]["view_etag"], "1-a", "fresh view_etag");
+    assert!(lines[0]["view_age_ms"].is_u64(), "fresh view_age_ms");
+
+    assert_eq!(lines[1]["path_kind"], "mesh_fallback", "open stale conn");
+    assert_eq!(lines[1]["decision_reason"], "stale_view", "open stale");
+    assert_eq!(lines[1]["view_etag"], "1-a", "open stale view_etag");
+    assert!(
+        lines[1]["view_age_ms"]
+            .as_u64()
+            .is_some_and(|ms| ms >= STALE_AFTER.as_millis() as u64),
+        "open stale view_age_ms: {}",
+        lines[1]["view_age_ms"]
+    );
+
+    assert_eq!(lines[2]["path_kind"], "relay", "new stale conn");
+    assert_eq!(lines[2]["decision_reason"], "stale_view", "new stale");
+    assert_eq!(lines[2]["view_etag"], "1-a", "new stale view_etag");
+    assert!(
+        lines[2]["view_age_ms"]
+            .as_u64()
+            .is_some_and(|ms| ms >= STALE_AFTER.as_millis() as u64),
+        "new stale view_age_ms: {}",
+        lines[2]["view_age_ms"]
     );
 }

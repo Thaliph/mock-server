@@ -62,13 +62,22 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
         })
 }
 
-/// `format=1`, nothing else.
-pub(super) fn format_ok(query: Option<&str>) -> bool {
-    query
-        .into_iter()
-        .flat_map(|q| q.split('&'))
-        .find_map(|pair| pair.strip_prefix("format="))
-        == Some("1")
+/// `format=1` or `format=2`, once, nothing else.
+pub(super) fn parse_format(query: Option<&str>) -> Option<u32> {
+    let mut found = None;
+    for pair in query.into_iter().flat_map(|q| q.split('&')) {
+        if let Some(val) = pair.strip_prefix("format=") {
+            if found.is_some() {
+                return None;
+            }
+            found = match val {
+                "1" => Some(mimic_core::mesh::view::FORMAT),
+                "2" => Some(mimic_core::mesh::view::FORMAT_2),
+                _ => return None,
+            };
+        }
+    }
+    found
 }
 
 fn with_etag(mut response: Response, etag: &str) -> Response {
@@ -119,9 +128,7 @@ impl SidecarApi {
         if !pod_of_deployment(pod, deployment) {
             return Err(FORBIDDEN);
         }
-        if !format_ok(query) {
-            return Err(invalid("format"));
-        }
+        let format = parse_format(query).ok_or_else(|| invalid("format"))?;
         let namespace = identity.namespace.as_str();
         // Every value of every header (RFC 9110 §13.1.2).
         let held: Vec<&str> = headers
@@ -137,7 +144,7 @@ impl SidecarApi {
             }
         };
         let answer = hub
-            .answer(namespace, pod, deployment, &mode, &held, &start)
+            .answer_format(namespace, pod, deployment, format, &mode, &held, &start)
             .await;
         answer_outcome(answer, headers, hub, caller)
     }

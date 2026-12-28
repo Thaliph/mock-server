@@ -194,7 +194,7 @@ async fn msh_19_refusals_have_the_status_of_the_other_routes() {
     for bad in [
         "/v1/workloads/Cart/mesh?format=1",
         "/v1/workloads/cart/mesh",
-        "/v1/workloads/cart/mesh?format=2",
+        "/v1/workloads/cart/mesh?format=3",
         "/v1/workloads/cart/mesh?format=abc",
     ] {
         assert_eq!(
@@ -926,4 +926,156 @@ async fn msh_20_mesh_view_logs_info_only_when_etag_changes() {
         .map(|v| v["etag"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(info_etags, vec![first.etag(), updated.etag()]);
+}
+
+#[tokio::test]
+async fn mtl_39_format_1_matches_golden_format_2_etag_and_format_3_400() {
+    let s = setup();
+    put_config(
+        &s.hub,
+        crate::mesh::tests::config("shop", "cart-cfg", "cart", &[]),
+    );
+    s.hub.feed_pods(Event::Init);
+    s.hub.feed_pods(Event::InitApply(
+        ("shop".into(), "cart-7d9f8b6c4d-x2k9p".into()),
+        crate::mesh::Pod::of(json!({
+            "namespace": "shop",
+            "name": "cart-7d9f8b6c4d-x2k9p",
+            "uid": "u-1",
+            "creationTimestamp": "2026-12-27T00:00:00Z",
+            "annotations": {"mimic.platform.io/mesh-application": "cart"},
+            "labels": {"mimic.platform.io/mesh-tls": "1"}
+        })),
+    ));
+    s.hub.feed_pods(Event::InitDone);
+    let mut sl = slice("shop", "cart", "cart-a", &["10.244.0.1"]);
+    sl.endpoints[0].pod = Some(mimic_core::mesh::input::EndpointPod {
+        name: "cart-7d9f8b6c4d-x2k9p".into(),
+        uid: "u-1".into(),
+    });
+    put_slice(&s.hub, sl);
+    s.hub.publish_now();
+
+    let v1 = get(&s, "cart", "shop", &[]).await;
+    assert_eq!(v1.status, 200);
+    assert!(v1.etag().starts_with("\"1-"), "{}", v1.etag());
+    assert_eq!(v1.text(), include_str!("fixtures/mesh_view_v1.json"));
+
+    let good = token("shop", "cart");
+    let v2 = get_at(
+        &s.router,
+        "/v1/workloads/cart/mesh?format=2",
+        Some(&good),
+        &[],
+    )
+    .await;
+    assert_eq!(v2.status, 200);
+    assert!(v2.etag().starts_with("\"2-"), "{}", v2.etag());
+    let parsed = view_of(&v2);
+    assert_eq!(parsed.format, 2);
+    assert_eq!(
+        parsed.identities.as_ref().unwrap()["shop"][&"10.244.0.1".parse().unwrap()],
+        "cart"
+    );
+    assert!(parsed.pending.as_ref().unwrap().is_empty());
+    assert_eq!(parsed.tls.as_ref().unwrap().mode, "off");
+
+    let v3 = get_at(
+        &s.router,
+        "/v1/workloads/cart/mesh?format=3",
+        Some(&good),
+        &[],
+    )
+    .await;
+    assert_eq!(v3.status, 400);
+}
+
+#[tokio::test]
+async fn mtl_39_both_formats_return_503_until_pods_synced() {
+    let s = build(Some(config(400, 100)), 10_000, false, false);
+    // Sync every watch EXCEPT pods.
+    s.hub.feed_services(Event::Init);
+    s.hub.feed_services(Event::InitDone);
+    s.hub.feed_slices(Event::Init);
+    s.hub.feed_slices(Event::InitDone);
+    s.hub.feed_configs(Event::Init);
+    s.hub.feed_configs(Event::InitDone);
+    s.hub.feed_deployments(Event::Init);
+    s.hub.feed_deployments(Event::InitDone);
+    s.hub.feed_grants(Event::Init);
+    s.hub.feed_grants(Event::InitDone);
+    s.hub.feed_routes(Event::Init);
+    s.hub.feed_routes(Event::InitDone);
+    s.hub.publish_now();
+
+    let good = token("shop", "cart");
+    for fmt in [1, 2] {
+        let r = get_at(
+            &s.router,
+            &format!("/v1/workloads/cart/mesh?format={fmt}"),
+            Some(&good),
+            &[],
+        )
+        .await;
+        assert_eq!(r.status, 503, "format={fmt}");
+        assert_eq!(r.headers["retry-after"], "1");
+    }
+
+    s.hub.feed_pods(Event::Init);
+    s.hub.feed_pods(Event::InitDone);
+    s.hub.publish_now();
+    for fmt in [1, 2] {
+        let r = get_at(
+            &s.router,
+            &format!("/v1/workloads/cart/mesh?format={fmt}"),
+            Some(&good),
+            &[],
+        )
+        .await;
+        assert_eq!(r.status, 200, "format={fmt}");
+    }
+}
+
+#[tokio::test]
+async fn mtl_39_views_and_certificate_route_share_one_pod_watch() {
+    let s = setup();
+    let pod = crate::mesh::Pod::of(json!({
+        "namespace": "shop",
+        "name": "cart-7d9f8b6c4d-x2k9p",
+        "uid": "u-shared",
+        "creationTimestamp": "2026-12-27T00:00:00Z",
+        "annotations": {"mimic.platform.io/mesh-application": "cart"},
+        "labels": {"mimic.platform.io/mesh-tls": "1"}
+    }));
+    s.hub.feed_pods(Event::Init);
+    s.hub.feed_pods(Event::InitApply(
+        ("shop".into(), "cart-7d9f8b6c4d-x2k9p".into()),
+        pod,
+    ));
+    s.hub.feed_pods(Event::InitDone);
+    let mut sl = slice("shop", "cart", "cart-a", &["10.244.0.1"]);
+    sl.endpoints[0].pod = Some(mimic_core::mesh::input::EndpointPod {
+        name: "cart-7d9f8b6c4d-x2k9p".into(),
+        uid: "u-shared".into(),
+    });
+    put_slice(&s.hub, sl);
+    s.hub.publish_now();
+
+    assert!(
+        s.hub
+            .pod("shop", "cart-7d9f8b6c4d-x2k9p", "u-shared")
+            .is_some()
+    );
+    let v2 = get_at(
+        &s.router,
+        "/v1/workloads/cart/mesh?format=2",
+        Some(&token("shop", "cart")),
+        &[],
+    )
+    .await;
+    assert_eq!(v2.status, 200);
+    assert_eq!(
+        view_of(&v2).identities.as_ref().unwrap()["shop"][&"10.244.0.1".parse().unwrap()],
+        "cart"
+    );
 }

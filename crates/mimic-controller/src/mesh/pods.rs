@@ -69,6 +69,31 @@ impl Pod {
             self.template_hash.as_deref()?,
         )
     }
+
+    /// Converts this cached pod into the pure input type of `mimic_core::mesh::input::Pod`.
+    pub(super) fn to_input(&self, namespace: &str, name: &str) -> mimic_core::mesh::input::Pod {
+        let owner = self
+            .owner
+            .as_ref()
+            .map(|o| mimic_core::mesh::input::PodOwner {
+                kind: match o.kind {
+                    OwnerKind::ReplicaSet => mimic_core::mesh::input::PodOwnerKind::ReplicaSet,
+                    OwnerKind::StatefulSet => mimic_core::mesh::input::PodOwnerKind::StatefulSet,
+                },
+                name: o.name.clone(),
+            });
+        mimic_core::mesh::input::Pod {
+            namespace: namespace.to_string(),
+            name: name.to_string(),
+            uid: self.uid.clone(),
+            created: self.created,
+            application: self.application.clone(),
+            receiver: self.receiver.as_deref() == Some("1"),
+            owner,
+            template_hash: self.template_hash.clone(),
+            rollout_hash: self.rollout_hash.clone(),
+        }
+    }
 }
 
 /// The controlling owner of a pod, of the group `apps`. No rule reads another owner.

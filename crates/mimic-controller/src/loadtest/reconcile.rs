@@ -265,6 +265,8 @@ impl Reconciler {
             duration_ms: test.spec.duration_ms,
             ramp_up_ms: test.spec.ramp_up_ms,
             timeout_ms: test.spec.timeout_ms,
+            max_refusal_percent: test.spec.max_refusal_percent,
+            max_error_percent: test.spec.max_error_percent,
         };
         if let Err(invalid) = validate(&params, &cfg.limits) {
             return self.fail(test, "Invalid", &invalid.message, now_ms).await;
@@ -857,6 +859,25 @@ impl Reconciler {
         let start = self.start_of(test, now_ms).await;
         let results: Vec<PodResults> = posts.values().map(|p| p.results.clone()).collect();
         let summary: Summary = summary(&plan, &results, now_ms.saturating_sub(start));
+        let thresholds = mimic_core::load::summary::Thresholds {
+            max_refusal_percent: test
+                .spec
+                .max_refusal_percent
+                .and_then(|v| u8::try_from(v).ok()),
+            max_error_percent: test
+                .spec
+                .max_error_percent
+                .and_then(|v| u8::try_from(v).ok()),
+        };
+        let (phase, reason, message) = if phase == "Succeeded"
+            && reason == "Completed"
+            && let Some(breach) = thresholds.check(&summary.total)
+        {
+            ("Failed", "ThresholdExceeded", breach.message())
+        } else {
+            (phase, reason, message.to_string())
+        };
+        let message = message.as_str();
         let text = summary_json(&summary);
         let ended = Ended {
             phase,

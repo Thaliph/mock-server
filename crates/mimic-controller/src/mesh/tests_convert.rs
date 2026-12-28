@@ -113,6 +113,36 @@ fn msh_27_a_slice_without_the_service_label_or_of_another_address_family_kind_is
     assert!(convert::slice(&fqdn).is_none());
 }
 
+#[test]
+fn mtl_37_slice_target_ref_pod_requires_kind_name_and_uid() {
+    let s: EndpointSlice = serde_json::from_value(json!({
+        "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+        "metadata": {"namespace": "shop", "name": "cart-pod", "generation": 1,
+                     "labels": {"kubernetes.io/service-name": "cart"}},
+        "addressType": "IPv4",
+        "ports": [{"name": "http", "port": 8080}],
+        "endpoints": [
+            {"addresses": ["10.244.0.1"], "targetRef": {"kind": "Pod", "name": "cart-1", "uid": "u-1"}},
+            {"addresses": ["10.244.0.2"], "targetRef": {"kind": "Pod", "name": "cart-2"}},
+            {"addresses": ["10.244.0.3"], "targetRef": {"kind": "Pod", "name": "", "uid": "u-3"}},
+            {"addresses": ["10.244.0.4"], "targetRef": {"kind": "Service", "name": "svc", "uid": "u-4"}},
+            {"addresses": ["10.244.0.5"]}
+        ]
+    }))
+    .unwrap();
+    let (_, converted) = convert::slice(&s).expect("slice");
+    assert_eq!(
+        converted.endpoints[0].pod,
+        Some(mimic_core::mesh::input::EndpointPod {
+            name: "cart-1".into(),
+            uid: "u-1".into(),
+        })
+    );
+    for idx in 1..5 {
+        assert_eq!(converted.endpoints[idx].pod, None, "endpoint {idx}");
+    }
+}
+
 fn dynamic(value: serde_json::Value) -> DynamicObject {
     serde_json::from_value(value).unwrap()
 }

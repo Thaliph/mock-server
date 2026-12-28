@@ -47,6 +47,15 @@ impl Outcome {
     }
 }
 
+/// Outbound routing decision logged on HTTP exchanges (spec §4.1, #969).
+#[derive(Debug, Clone, Default)]
+pub struct RouteDecision {
+    pub path_kind: Option<&'static str>,
+    pub decision_reason: Option<&'static str>,
+    pub view_etag: Option<Arc<str>>,
+    pub view_age_ms: Option<u64>,
+}
+
 /// One finished HTTP exchange.
 pub struct Exchange {
     pub direction: Direction,
@@ -102,6 +111,8 @@ pub struct Exchange {
     /// "Fault injection"): `abort` or `delay`, and the delay of a `delay`.
     pub fault: Option<&'static str>,
     pub fault_delay_ms: Option<u64>,
+    /// Outbound HTTP routing decision (spec §4.1, #969).
+    pub decision: Option<RouteDecision>,
 }
 
 /// One finished opaque or TLS connection.
@@ -184,6 +195,10 @@ pub fn exchange(e: &Exchange) {
         reason = e.reason.map(Reason::as_str),
         fault = e.fault,
         fault_delay_ms = e.fault_delay_ms,
+        path_kind = e.decision.as_ref().and_then(|d| d.path_kind),
+        decision_reason = e.decision.as_ref().and_then(|d| d.decision_reason),
+        view_etag = e.decision.as_ref().and_then(|d| d.view_etag.as_deref()),
+        view_age_ms = e.decision.as_ref().and_then(|d| d.view_age_ms),
         "http exchange"
     );
 }
