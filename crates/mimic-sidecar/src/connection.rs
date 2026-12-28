@@ -90,11 +90,42 @@ pub(crate) async fn handle(
     };
     // One table read and one lookup per outbound connection, nothing per exchange (spec §7.9).
     let mut route = None;
-    if direction == Direction::Outbound
-        && let Some(mesh) = shared.mesh()
-        && mesh.classify(dst) == Scope::InScope
-    {
-        route = mesh.route(dst).map(|backend| (mesh.clone(), backend));
+    let mut relay_decision = None;
+    if direction == Direction::Outbound {
+        relay_decision = match shared.mesh() {
+            None => Some(access::RouteDecision {
+                path_kind: Some("relay"),
+                decision_reason: Some("mesh_disabled"),
+                view_etag: None,
+                view_age_ms: None,
+            }),
+            Some(mesh) => {
+                let (view_etag, view_age_ms) = mesh.view_snapshot();
+                let reason = match mesh.classify(dst) {
+                    Scope::Off => Some("mesh_off"),
+                    Scope::Unscoped => Some(if mesh.loaded() { "unscoped" } else { "no_view" }),
+                    Scope::InScope => match mesh.route(dst) {
+                        Some(backend) => {
+                            route = Some((mesh.clone(), backend));
+                            None
+                        }
+                        None => Some(if mesh.is_opaque_port(dst.port()) {
+                            "opaque_port"
+                        } else if mesh.stale() {
+                            "stale_view"
+                        } else {
+                            "mesh_off"
+                        }),
+                    },
+                };
+                Some(access::RouteDecision {
+                    path_kind: Some("relay"),
+                    decision_reason: reason,
+                    view_etag,
+                    view_age_ms,
+                })
+            }
+        };
     }
     let mut abort = pin!(shared.aborted());
     let mut client = client;
@@ -154,6 +185,7 @@ pub(crate) async fn handle(
                     counted: false,
                     traffic: "silent",
                     relayed: None,
+                    decision: None,
                 };
                 conn.serve(
                     Served::Tunnel("tcp", client_bytes, Vec::new(), None),
@@ -211,6 +243,7 @@ pub(crate) async fn handle(
                     counted: false,
                     traffic: "tcp",
                     relayed: None,
+                    decision: None,
                 };
                 let mut upstream = upstream;
                 let served = if !app_bytes.is_empty() && !could_be_h2_settings(&app_bytes) {
@@ -362,6 +395,9 @@ pub(crate) async fn handle(
                                 read = buf;
                                 // Silent for the 1 s of §8: the byte relay (spec §7.9).
                                 route = None;
+                                if let Some(d) = relay_decision.as_mut() {
+                                    d.decision_reason = Some("passthrough_silent");
+                                }
                             }
                             MockFirst::Other(buf) => {
                                 refuse_opaque(&shared, mock, dst, started, "silent", buf.len());
@@ -411,7 +447,12 @@ pub(crate) async fn handle(
                 serve_mesh(&shared, routed, stream, h2, passthrough, abort.as_mut()).await;
                 return;
             }
-            MeshFirst::Relay(buf) => read = buf,
+            MeshFirst::Relay(buf) => {
+                if let Some(d) = relay_decision.as_mut() {
+                    d.decision_reason = Some("non_http");
+                }
+                read = buf;
+            }
             MeshFirst::Other(buf) => {
                 read = buf;
                 match tls_decision(&shared, &read, dst) {
@@ -514,6 +555,7 @@ pub(crate) async fn handle(
         counted: false,
         traffic: "tcp",
         relayed: None,
+        decision: relay_decision,
     };
     let mut upstream = upstream;
     let first = first_bytes(&mut client, &mut upstream, read, stall, abort.as_mut()).await;
@@ -637,6 +679,7 @@ fn refuse_opaque(
         counted: false,
         traffic: "tcp",
         relayed: None,
+        decision: None,
     };
     conn.mock_closed_as(mock, "tcp", bytes_in as u64, Some(traffic));
     mock.refused(dst, traffic);
@@ -723,6 +766,7 @@ async fn serve_mesh(
         counted: false,
         traffic: "tcp",
         relayed: None,
+        decision: None,
     };
     let origin = tls.map(|t| t.origin);
     shared.proxy().connection(
@@ -837,6 +881,7 @@ async fn serve_mesh_tls(
         counted: false,
         traffic: "tcp",
         relayed: None,
+        decision: None,
     };
     let accepted = tls
         .accept(client, hello, &plan, alpn.map(<[u8]>::to_vec))
@@ -1062,6 +1107,7 @@ async fn serve_mock(
         counted: false,
         traffic: "tcp",
         relayed: None,
+        decision: None,
     };
     match route {
         MockRoute::Http(h2, buf, first) => {
@@ -1299,6 +1345,8 @@ struct Conn<'a> {
     /// The mode period in which the tunnel was counted as a relayed connection (spec §8
     /// "Relayed connections").
     relayed: Option<u64>,
+    /// Outbound routing decision when relaying outside the mesh HTTP server (#969).
+    decision: Option<access::RouteDecision>,
 }
 
 impl Conn<'_> {
@@ -1329,6 +1377,7 @@ impl Conn<'_> {
             proxy: self.shared.proxy().clone(),
             aborted: self.shared.abort_flag(),
             refusals: self.shared.refusals().clone(),
+            decision: self.decision.clone(),
         }
     }
 
@@ -1644,6 +1693,7 @@ async fn handle_mesh_inbound(
         counted: false,
         traffic: "tcp",
         relayed: None,
+        decision: None,
     };
     if !app_bytes.is_empty() && !could_be_h2_settings(&app_bytes) {
         conn.traffic = "silent";

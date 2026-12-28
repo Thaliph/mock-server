@@ -465,6 +465,7 @@ struct KindLabel {
 struct Held {
     view: Arc<View>,
     etag: String,
+    unquoted_etag: Arc<str>,
 }
 
 struct Contact {
@@ -727,6 +728,29 @@ impl MeshState {
         lock(&self.0.held).as_ref().map(|h| h.etag.clone())
     }
 
+    /// The unquoted `ETag` and age in milliseconds of the view held, without holding both locks.
+    pub(crate) fn view_snapshot(&self) -> (Option<Arc<str>>, Option<u64>) {
+        let etag = lock(&self.0.held).as_ref().map(|h| h.unquoted_etag.clone());
+        let age_ms = lock(&self.0.contact)
+            .at
+            .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
+        (etag, age_ms)
+    }
+
+    /// Whether a mesh view has been loaded into the lookup table.
+    pub(crate) fn loaded(&self) -> bool {
+        self.0
+            .table
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .loaded
+    }
+
+    /// Whether `port` is listed in `MIMIC_MESH_OPAQUE_PORTS`.
+    pub(crate) fn is_opaque_port(&self, port: u16) -> bool {
+        self.0.opaque_ports.contains(&port)
+    }
+
     /// Holds `view` as pulled now, whatever it replaces.
     pub fn hold(&self, view: View, etag: &str) {
         self.install(Arc::new(view), etag, Instant::now(), "pull");
@@ -785,6 +809,7 @@ impl MeshState {
         let previous = lock(&self.0.held).replace(Held {
             view,
             etag: etag.to_string(),
+            unquoted_etag: Arc::from(etag.trim_matches('"')),
         });
         drop(previous);
         self.0.seen.store(true, Ordering::Release);
