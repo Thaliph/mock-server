@@ -80,3 +80,5 @@ mod tests_timeout;
 mod tests_tls;
 #[cfg(test)]
 mod tests_utilization;
+#[cfg(test)]
+mod tests_view_v2;

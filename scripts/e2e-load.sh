@@ -788,7 +788,9 @@ install() {
   helm upgrade --install "$RELEASE" deploy/helm/mimic -n "$NS" \
     --set image.repository="$repo" --set image.digest="$digest" --set image.pullPolicy=Never \
     --set inject.initImage.repository="$init_repo" --set inject.initImage.tag="$init_tag" \
-    --set loadTest.enabled=true "$@" --wait --timeout 4m
+    --set loadTest.enabled=true \
+    --set monitoring.prometheus.enabled=false --set monitoring.grafana.enabled=false \
+    "$@" --wait --timeout 4m
 }
 install || fail "ldt_06: helm install"
 kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m

@@ -1370,6 +1370,20 @@ impl Report {
             .collect()
     }
 
+    /// The recorded `origin.dst` addresses of outbound scope `authority`, sorted.
+    pub fn outbound_dsts(&self, authority: &str) -> Vec<&str> {
+        let Some(key) = ScopeKey::parse(authority) else {
+            return Vec::new();
+        };
+        self.scopes
+            .get(&Direction::Outbound)
+            .and_then(|scopes| scopes.get(&key))
+            .and_then(|scope| scope.origin.as_ref())
+            .map_or_else(Vec::new, |origin| {
+                origin.dst.iter().map(Name::as_str).collect()
+            })
+    }
+
     pub(super) fn outbound_keys(&self) -> Vec<ScopeKey> {
         self.scopes
             .get(&Direction::Outbound)

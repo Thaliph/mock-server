@@ -42,6 +42,14 @@ pub struct SlicePort {
     pub port: u16,
 }
 
+/// The pod named by an EndpointSlice endpoint's `targetRef` (`kind == "Pod"` with non-empty `name`
+/// and `uid`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointPod {
+    pub name: String,
+    pub uid: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
     pub ip: String,
@@ -50,6 +58,8 @@ pub struct Endpoint {
     pub serving: bool,
     pub terminating: bool,
     pub zone: Option<String>,
+    /// Present only when `targetRef.kind == "Pod"` and both `name` and `uid` are non-empty.
+    pub pod: Option<EndpointPod>,
 }
 
 /// An `EndpointSlice`, with the Service it belongs to (label `kubernetes.io/service-name`).
@@ -63,6 +73,46 @@ pub struct EndpointSlice {
     pub generation: i64,
     pub ports: Vec<SlicePort>,
     pub endpoints: Vec<Endpoint>,
+}
+
+/// The controlling owner kind of a cached pod (group `apps`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PodOwnerKind {
+    ReplicaSet,
+    StatefulSet,
+}
+
+/// The controlling owner of a cached pod (group `apps`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PodOwner {
+    pub kind: PodOwnerKind,
+    pub name: String,
+}
+
+/// A pod entry from the controller's metadata-only pod cache (spec §7.13 "Pod cache").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pod {
+    pub namespace: String,
+    pub name: String,
+    pub uid: String,
+    /// Creation time in Unix seconds.
+    pub created: i64,
+    /// Valid application mark (DNS-1123 subdomain), or `None` when absent/invalid/excluded.
+    pub application: Option<String>,
+    /// Whether the receiver mark equals `"1"` (and the namespace is not excluded).
+    pub receiver: bool,
+    pub owner: Option<PodOwner>,
+    /// Label `pod-template-hash`.
+    pub template_hash: Option<String>,
+    /// Label `rollouts-pod-template-hash`.
+    pub rollout_hash: Option<String>,
+}
+
+/// `spec.mesh.tls` on a `MimicConfig` (spec §7.13 "One workload").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshTlsSpec {
+    pub mode: Option<super::tls::TlsMode>,
+    pub plain_ports: Vec<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -98,6 +148,8 @@ pub struct Config {
     pub targets: Vec<Target>,
     pub destinations: Option<Vec<Destination>>,
     pub mesh_enabled: Option<bool>,
+    /// `spec.mesh.tls` (a Deployment or StatefulSet target only, §7.13 "One workload").
+    pub mesh_tls: Option<MeshTlsSpec>,
     /// `spec.loadBalancer.slowStart` in seconds (a present `loadBalancer` without it is `None`
     /// here: it sets nothing).
     pub slow_start: Option<u32>,
@@ -215,6 +267,10 @@ pub struct Snapshot {
     /// The Gateways of mimic classes in the namespaces of `MIMIC_GATEWAY_NAMESPACES` (#457):
     /// the parents a route can attach to (§7.10 "Route attachment").
     pub gateways: Vec<ParentGateway>,
+    /// The pods from the controller's metadata-only pod cache (§7.13 "Pod cache").
+    pub pods: Vec<Pod>,
+    /// The cluster mesh TLS mode (`MIMIC_MESH_TLS`, §7.13 "Modes").
+    pub tls_mode: super::tls::TlsMode,
 }
 
 /// `allowedRoutes.namespaces.from` of an accepted listener (#456 refuses `Selector`).

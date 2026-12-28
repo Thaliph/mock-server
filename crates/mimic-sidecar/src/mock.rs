@@ -41,6 +41,7 @@ use crate::discovery::CaptureBudget;
 use crate::discovery::decode::decode;
 use crate::egress::Snapshot;
 use crate::exchange::Ctx;
+use crate::listener::Direction;
 use crate::transport::Stream;
 
 type BoxError = Box<dyn Error + Send + Sync>;
@@ -610,6 +611,12 @@ impl Flight {
             reason: None,
             fault: None,
             fault_delay_ms: None,
+            decision: (ctx.direction == Direction::Outbound).then_some(access::RouteDecision {
+                path_kind: Some("mock"),
+                decision_reason: Some("mock_mode"),
+                view_etag: None,
+                view_age_ms: None,
+            }),
         });
         if let Some(clock) = &self.conn.clock {
             clock.owed.store(true, Ordering::Release);
@@ -663,6 +670,12 @@ impl Drop for Flight {
             reason: None,
             fault: None,
             fault_delay_ms: None,
+            decision: (ctx.direction == Direction::Outbound).then_some(access::RouteDecision {
+                path_kind: Some("mock"),
+                decision_reason: Some("mock_mode"),
+                view_etag: None,
+                view_age_ms: None,
+            }),
         });
         if let Some(clock) = &self.conn.clock {
             clock.release();
@@ -967,6 +980,12 @@ impl Mock {
             reason: None,
             fault: None,
             fault_delay_ms: None,
+            decision: (ctx.direction == Direction::Outbound).then_some(access::RouteDecision {
+                path_kind: Some("mock"),
+                decision_reason: Some("mock_mode"),
+                view_etag: None,
+                view_age_ms: None,
+            }),
         });
     }
 }
