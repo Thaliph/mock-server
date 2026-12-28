@@ -459,6 +459,102 @@ fn gw_19_the_cap_of_held_connections_fits_the_memory_budget() {
     }
 }
 
+fn scrape_metric(body: &str, name: &str, label_filter: &str) -> Option<u64> {
+    body.lines().find_map(|line| {
+        if !line.starts_with(name) {
+            return None;
+        }
+        let rest = &line[name.len()..];
+        if !rest.starts_with('{') || !rest.contains(label_filter) {
+            return None;
+        }
+        rest.rsplit(' ').next()?.trim().parse::<u64>().ok()
+    })
+}
+
+/// Reads `(active, accepted, refused)` from `/metrics` on the gateway admin port.
+fn gateway_conn_metrics(admin: SocketAddr) -> (u64, u64, u64) {
+    let (status, body) = mimic_runtime::testing::http_get(admin, "/metrics");
+    assert_eq!(status, 200, "phase=metrics: /metrics returned {status}");
+    let active = scrape_metric(
+        &body,
+        "mimic_proxy_active_connections",
+        "direction=\"gateway\"",
+    )
+    .expect("phase=metrics: missing mimic_proxy_active_connections{direction=\"gateway\"}");
+    let accepted = scrape_metric(&body, "mimic_gateway_connections_total", "result=\"accepted\"")
+        .expect("phase=metrics: missing mimic_gateway_connections_total{result=\"accepted\"}");
+    let refused = scrape_metric(&body, "mimic_gateway_connections_total", "result=\"refused\"")
+        .expect("phase=metrics: missing mimic_gateway_connections_total{result=\"refused\"}");
+    (active, accepted, refused)
+}
+
+#[test]
+fn gw_19_cap_enforcement_confirms_512_active_before_refusing_513th() {
+    let _logs = capture_logs();
+    let port = free_port();
+    let (mut gateway, _scoped) = pod_gateway(port);
+    let admin = gateway.admin_addr();
+    let open: Vec<TcpStream> = (0..CAP).map(|_| connect(port)).collect();
+    let peers = client_ports(&open);
+    server_holds(port, &peers, Duration::from_secs(20));
+
+    let (active, accepted, refused) = gateway_conn_metrics(admin);
+    assert_eq!(active, CAP as u64, "phase=setup: active gauge must be 512");
+    assert_eq!(
+        accepted, CAP as u64,
+        "phase=setup: accepted counter must be 512"
+    );
+    assert_eq!(refused, 0, "phase=setup: refused counter must be 0");
+
+    let mut over = connect(port);
+    over.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    assert!(
+        closed(&mut over),
+        "phase=cap: 513th connection must be closed at accept"
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let (active, _, refused) = gateway_conn_metrics(admin);
+        if refused == 1 && active == CAP as u64 {
+            drop(open);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (active, accepted, refused) = gateway_conn_metrics(admin);
+    panic!("phase=cap: expected active=512 accepted=512 refused=1, got active={active} accepted={accepted} refused={refused}");
+}
+
+#[test]
+fn gw_19_close_deadline_drains_held_connections_to_zero() {
+    let _logs = capture_logs();
+    let port = free_port();
+    let (mut gateway, _scoped) = pod_gateway(port);
+    let admin = gateway.admin_addr();
+    let open: Vec<TcpStream> = (0..CAP).map(|_| connect(port)).collect();
+    let peers = client_ports(&open);
+    server_holds(port, &peers, Duration::from_secs(20));
+
+    let (active, _, _) = gateway_conn_metrics(admin);
+    assert_eq!(active, CAP as u64, "phase=setup: active gauge must be 512");
+
+    drop(open);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let (active, _, _) = gateway_conn_metrics(admin);
+        if server_connections(port, &peers) == 0 && active == 0 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let (active, _, _) = gateway_conn_metrics(admin);
+    panic!(
+        "phase=close_deadline: connections did not drain within 5s: kernel={} active={active}",
+        server_connections(port, &peers)
+    );
+}
+
 /// Literal HPACK header block of ~14.5 KiB (`4 * 14.5 KiB = 58 KiB <= 64 KiB`, `< 16 KiB` HPACK list size).
 fn h2_head_15k(content_length: Option<&str>) -> Vec<u8> {
     let mut block = Vec::with_capacity(16 * 1024);
