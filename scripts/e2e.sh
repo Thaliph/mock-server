@@ -4833,13 +4833,15 @@ for sa in $RELEASE-prometheus $RELEASE-grafana; do
 done
 echo "mon_21: Prometheus targets up, Grafana healthy and provisioned, the dashboard listed, no password in a log"
 
-# Back to the defaults: the later sections see the chart without the bundled monitoring.
+# Disable bundled monitoring for the remaining sections.
 kubectl delete namespace $mon21_ns --wait=false >/dev/null
 kubectl -n "$NS" delete pod mon21-client mon21-prom --wait=false >/dev/null
 kubectl -n "$NS" delete configmap mon21-dashboard mon21-dashboard-off --ignore-not-found >/dev/null
-install || fail "mon_21: helm upgrade back to the defaults"
+install --set monitoring.prometheus.enabled=false --set monitoring.grafana.enabled=false \
+  || fail "mon_21: helm upgrade with monitoring disabled"
 kubectl -n "$NS" rollout status deploy/$RELEASE-controller --timeout=2m
-if kubectl -n "$NS" get deploy $RELEASE-grafana >/dev/null 2>&1; then fail "mon_21: Grafana is still rendered with the defaults"; fi
+if kubectl -n "$NS" get deploy $RELEASE-grafana >/dev/null 2>&1; then fail "mon_21: Grafana is still rendered with monitoring disabled"; fi
+if kubectl -n "$NS" get deploy $RELEASE-prometheus >/dev/null 2>&1; then fail "mon_21: Prometheus is still rendered with monitoring disabled"; fi
 
 # --- Mode none (M0, spec §3, §12.20 NON-08) -----------------------------------------------------------------------
 # users (2 pods) in non-08, injected by label with no MimicWorkload: mode none, proxied, nothing recorded. A

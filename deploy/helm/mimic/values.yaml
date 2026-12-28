@@ -239,20 +239,23 @@ vm:
 
 metrics:
   # Prometheus Operator ServiceMonitor for the controller.
+  # auto (default): rendered when monitoring.coreos.com/v1/ServiceMonitor exists. true/false force it.
   serviceMonitor:
-    enabled: false
+    enabled: auto
     interval: 30s
-  # Prometheus Operator PodMonitor (monitoring.coreos.com/v1, needs its CRDs at install). Off by
-  # default. The bundled Prometheus does not read it.
+  # Prometheus Operator PodMonitor (monitoring.coreos.com/v1).
+  # auto (default): rendered when monitoring.coreos.com/v1/PodMonitor exists. true/false force it.
+  # The bundled Prometheus does not read it.
   podMonitor:
-    enabled: false
+    enabled: auto
     interval: 30s
     # Namespaces the PodMonitors select pods in. any: true: a pod can be injected through a
     # MimicWorkload alone.
     namespaceSelector:
       any: true
 
-# The bundled Prometheus and Grafana (spec §10.7, #379): for a demo or a dev cluster only, off by default.
+# The bundled Prometheus and Grafana (spec §10.7, #379, #958): on by default for demo and dev clusters.
+# Production installs should use values-production.yaml (which disables both and enables the Operator monitors).
 monitoring:
   # The dashboards of spec section 9.1, one ConfigMap per file of dashboards/ (spec §10.7). Also rendered whenever
   # monitoring.grafana.enabled is true. Set enabled for a production Grafana whose dashboard sidecar reads the release
@@ -263,7 +266,7 @@ monitoring:
     # (for example grafana_folder: Mimic).
     annotations: {}
   prometheus:
-    enabled: false
+    enabled: true
     # Namespaces of the sidecar and load jobs, besides the release namespace. Empty: every namespace, through
     # a ClusterRole. A list: a Role in each of them and in the release namespace.
     namespaces: []
@@ -287,10 +290,13 @@ monitoring:
     resources:
       requests: {cpu: 100m, memory: 256Mi}
       limits: {memory: 512Mi}
-  # Grafana (spec §10.7, #379): the dashboards of the mimic dashboard ConfigMaps (#380 to #384) are read from the
-  # ConfigMaps labelled grafana_dashboard: "1" in the release namespace. Off by default.
+  # Grafana (spec §10.7, #379, #958): the dashboards of the mimic dashboard ConfigMaps (#380 to #384) are read from the
+  # ConfigMaps labelled grafana_dashboard: "1" in the release namespace. On by default.
   grafana:
-    enabled: false
+    enabled: true
+    # Existing Secret holding the admin password under key admin-password (GitOps / deterministic renders).
+    # Empty: the chart creates <release>-grafana-admin and keeps it across upgrades via lookup.
+    existingSecret: ""
     image:
       repository: docker.io/grafana/grafana
       tag: 13.3.2-distroless

@@ -14,6 +14,7 @@ pub(super) fn call(authority: &str, exchanges: u64, errors: u64) -> Call {
         authority: authority.to_string(),
         exchanges,
         errors,
+        dsts: Vec::new(),
     }
 }
 
@@ -676,5 +677,148 @@ fn exp_22_unread_deployments_are_counted_in_dropped_and_svg_note() {
     assert!(
         svg.contains("3 nodes and 0 edges left out"),
         "the SVG footer reports unread deployments"
+    );
+}
+
+#[test]
+fn exp_18_endpoint_slice_pod_ip_resolves_to_service_and_deployment() {
+    use crate::mesh::input::{Endpoint, EndpointSlice, SlicePort};
+    let slice = |ns: &str, name: &str, svc: &str, ip: &str| EndpointSlice {
+        namespace: ns.into(),
+        name: name.into(),
+        service: svc.into(),
+        uid: format!("u-{name}"),
+        generation: 1,
+        ports: vec![SlicePort {
+            name: None,
+            port: 8080,
+        }],
+        endpoints: vec![Endpoint {
+            ip: ip.into(),
+            ready: true,
+            serving: true,
+            terminating: false,
+            zone: None,
+        }],
+    };
+    let mut headless = service("default", "frontend", "");
+    headless.cluster_ips.clear();
+    let mesh = Snapshot {
+        services: vec![headless, service("default", "shared-cip", "10.244.1.20")],
+        slices: vec![
+            slice("default", "frontend-a", "frontend", "10.244.1.15"),
+            slice("default", "other-a", "other", "10.244.1.20"),
+        ],
+        ..Snapshot::default()
+    };
+    let sources = [
+        source(
+            "default",
+            "frontend-proxy",
+            vec![call("10.244.1.15:8080", 7, 1), call("10.244.1.20:80", 3, 0)],
+        ),
+        source("default", "frontend", vec![]),
+    ];
+    let map = build(&sources, Some(&mesh), &Limits::default());
+    let edge = map
+        .edges
+        .iter()
+        .find(|e| e.from == "dep:default/frontend-proxy" && e.to == "dep:default/frontend")
+        .expect("pod IP must resolve to dep:default/frontend");
+    assert_eq!((edge.exchanges, edge.errors), (7, 1));
+    assert!(
+        map.edges
+            .iter()
+            .any(|e| e.to == "svc:default/shared-cip" && e.exchanges == 3),
+        "clusterIP must win over EndpointSlice IP: {:?}",
+        map.edges
+    );
+    assert!(
+        !map.nodes.iter().any(|n| n.kind == Kind::External),
+        "no external IP node expected: {:?}",
+        map.nodes
+    );
+}
+
+#[test]
+fn exp_18_proxy_forwarded_host_resolves_via_origin_dst() {
+    use crate::mesh::input::{Endpoint, EndpointSlice, SlicePort};
+    let mesh = Snapshot {
+        services: vec![
+            service("default", "frontend", "10.96.0.10"),
+            service("default", "catalog", "10.96.0.20"),
+        ],
+        slices: vec![EndpointSlice {
+            namespace: "default".into(),
+            name: "frontend-a".into(),
+            service: "frontend".into(),
+            uid: "u-fe".into(),
+            generation: 1,
+            ports: vec![SlicePort {
+                name: None,
+                port: 8080,
+            }],
+            endpoints: vec![Endpoint {
+                ip: "10.244.1.15".into(),
+                ready: true,
+                serving: true,
+                terminating: false,
+                zone: None,
+            }],
+        }],
+        ..Snapshot::default()
+    };
+    let sources = [
+        source(
+            "default",
+            "frontend-proxy",
+            vec![
+                Call {
+                    authority: "localhost:8080".into(),
+                    exchanges: 12,
+                    errors: 2,
+                    dsts: vec!["10.244.1.15:8080".into()],
+                },
+                Call {
+                    authority: "shared.local:8080".into(),
+                    exchanges: 5,
+                    errors: 0,
+                    dsts: vec!["10.96.0.10:80".into(), "10.96.0.20:80".into()],
+                },
+                Call {
+                    authority: "api.example.com:443".into(),
+                    exchanges: 4,
+                    errors: 0,
+                    dsts: vec!["93.184.216.34:443".into()],
+                },
+            ],
+        ),
+        source("default", "frontend", vec![]),
+    ];
+    let map = build(&sources, Some(&mesh), &Limits::default());
+    let fe_edge = map
+        .edges
+        .iter()
+        .find(|e| e.from == "dep:default/frontend-proxy" && e.to == "dep:default/frontend")
+        .expect("frontend-proxy -> frontend edge");
+    assert_eq!((fe_edge.exchanges, fe_edge.errors), (17, 2));
+    assert!(
+        map.edges
+            .iter()
+            .any(|e| e.from == "dep:default/frontend-proxy"
+                && e.to == "svc:default/catalog"
+                && e.exchanges == 5),
+        "fan-out to catalog: {:?}",
+        map.edges
+    );
+    assert!(
+        map.nodes.iter().any(|n| n.id == "ext:api.example.com:443"),
+        "truly external destination stays external: {:?}",
+        map.nodes
+    );
+    assert!(
+        !map.nodes.iter().any(|n| n.id == "ext:localhost:8080"),
+        "resolved proxy host must not appear as external: {:?}",
+        map.nodes
     );
 }

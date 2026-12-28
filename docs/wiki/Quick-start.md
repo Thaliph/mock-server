@@ -1,11 +1,27 @@
 # Quick start
 
-Step 2 of [Get started](Home#get-started). You will inject two small Python services, one calling the other,
-send traffic, and read what mimic discovered about both. About 10 minutes.
+Step 2 of [Get started](Home#get-started). This single page goes from install to discovered APIs, service map,
+Grafana dashboards, and access logs. About 10 minutes.
 
-You need a cluster with mimic installed ([Install](Install); on a laptop, [Try it on kind](Install#try-it-on-kind)),
-`kubectl`, `curl` and `jq`. No clone of the repository is needed: the two demo services are three small files
+You need a Kubernetes cluster (on a laptop, [Try it on kind](Install#try-it-on-kind)), `kubectl`, `helm`,
+`curl` and `jq`. No clone of the repository is needed: the two demo services are three small files
 (`service.py`, `users.yaml`, `front.yaml`) that you download at the tag of the release you installed.
+
+## 0. Install mimic
+
+Pre-release OCI charts require `--version`. By default, mimic installs bundled Prometheus, Grafana, and
+five dashboards (about 160m CPU and 512Mi memory requested). `ServiceMonitor` and `PodMonitor` are set
+to `auto`: they are rendered only when the `monitoring.coreos.com/v1` CRDs exist in the cluster.
+
+```bash
+helm install mimic oci://ghcr.io/thaliph/charts/mimic --version 1.0.0-beta.1.rc.1 \
+  -n mimic-system --create-namespace
+kubectl -n mimic-system rollout status deploy/mimic-controller --timeout=5m
+```
+
+For a production cluster with its own monitoring stack, use `values-production.yaml` or add
+`--set monitoring.prometheus.enabled=false --set monitoring.grafana.enabled=false`. See [Install](Install)
+for details.
 
 ```
 client pod --> front (service A, 1 replica, injected)
@@ -95,8 +111,12 @@ EOF
 ```
 
 In an `enabled` namespace the `MimicWorkload` is not needed for injection; had you labelled the
-namespace `selected`, only Deployments named by a `MimicWorkload` would be injected, and the pods
-would need a restart (`kubectl -n demo rollout restart deploy/users deploy/front`).
+namespace `selected`, only Deployments named by a `MimicWorkload` would be injected, and existing pods
+must be restarted once so the webhook injects the sidecar:
+
+```bash
+kubectl -n demo rollout restart deploy/users deploy/front
+```
 
 ## 4. Send traffic
 
@@ -258,6 +278,31 @@ The port-forward is no longer needed; stop it (later pages start it again when t
 ```bash
 kill $PF; wait $PF 2>/dev/null
 ```
+
+## 8. Open the UI, service map, Grafana, and access logs
+
+Use non-conflicting local ports so the forwards never clash with an application on `8080`:
+
+```bash
+# Controller UI and service map (loopback of the pod)
+kubectl -n mimic-system port-forward deploy/mimic-controller 18080:8080 >/dev/null &
+open http://localhost:18080/ui/
+open http://localhost:18080/ui/map
+
+# Bundled Grafana (user: admin; five dashboards pre-provisioned)
+kubectl -n mimic-system get secret mimic-grafana-admin -o jsonpath='{.data.admin-password}' | base64 -d; echo
+kubectl -n mimic-system port-forward svc/mimic-grafana 13000:3000 >/dev/null &
+open http://localhost:13000/
+
+# Bundled Prometheus targets
+kubectl -n mimic-system port-forward svc/mimic-prometheus 19090:9090 >/dev/null &
+open http://localhost:19090/targets
+
+# Confirm traffic crosses the sidecar proxy via access logs
+kubectl -n demo logs deploy/front -c mimic-sidecar --tail=20
+```
+
+See [Access logs](Access-logs) for `jq` filters and [Monitoring](Monitoring) for the dashboard list and metric names.
 
 ## Next
 
