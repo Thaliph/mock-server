@@ -6859,16 +6859,16 @@ rty_22_bmesh=$(kubectl -n rty-22 get pods -l app=b-mesh -o jsonpath='{.items[0].
 rty_22_boff=$(kubectl -n rty-22 get pods -l app=b-off -o jsonpath='{.items[0].metadata.name}')
 rty_22_coff_addrs=$(kubectl -n rty-22 get pods -l app=c-off -o jsonpath='{range .items[*]}{.status.podIP}:8080 {end}')
 [[ $(wc -w <<<"$rty_22_coff_addrs") == 2 ]] || fail "rty_22: c-off does not have 2 pod IPs"
-# The sidecars of A and of b-mesh hold a view of the 6 endpoints of the namespace; the one of b-off holds a view with no
-# service (mesh false), after at least one pull.
+# The sidecars of A, b-mesh and b-off hold a view of the 6 endpoints of the namespace (under format 2, spec §7.13 /
+# MTL-38, a mesh: false view keeps services for mTLS while routing and header stripping are disabled), after at least one pull.
 rty_22_views() {
   [[ $(rty_metric rty-22 "$rty_22_a" mimic_mesh_view_endpoints) == 6 ]] || return 1
   [[ $(rty_metric rty-22 "$rty_22_bmesh" mimic_mesh_view_endpoints) == 6 ]] || return 1
-  [[ $(rty_metric rty-22 "$rty_22_boff" mimic_mesh_view_services) == 0 ]] || return 1
+  [[ $(rty_metric rty-22 "$rty_22_boff" mimic_mesh_view_endpoints) == 6 ]] || return 1
   (( $(rty_metric_sum rty-22 "$rty_22_boff" mimic_mesh_view_pulls_total 'result="ok"' | cut -d. -f1) >= 1 ))
 }
 for _ in $(seq 90); do rty_22_views && break; sleep 1; done
-rty_22_views || fail "rty_22: the sidecars do not hold the expected views (A and b-mesh 6 endpoints, b-off none)"
+rty_22_views || fail "rty_22: the sidecars do not hold the expected views (A, b-mesh and b-off 6 endpoints, b-off pulled once)"
 cat > "$WORK/rty22-client.py" <<'PY'
 import http.client
 import sys
