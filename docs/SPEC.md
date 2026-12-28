@@ -6339,9 +6339,14 @@ are delivered:
 - Step 7: the receiver recognition, the pure decision function, the TLS 1.3 mTLS handshake, the ALPN check after the
   handshake, the `close_notify` reset rule, and the decrypted stream for `off` and `permissive` (with `mesh_tls` and `peer`
   on access lines, and `503` `connect-failed` inside the mesh connection). The criteria are MTL-15, MTL-16 (`off` and
-  `permissive`), MTL-17, and the first-bytes target of MTL-21 (`mesh_receiver`). The 100 ms timing checks, the late
-  ClientHello reset, and the handshake slot limits come with step 8. `strict` and `plainPorts` come with step 9. No pod
-  carries the receiver mark yet, so callers still send plain traffic until step 10 and step 13.
+  `permissive`), MTL-17, and the first-bytes target of MTL-21 (`mesh_receiver`).
+- Step 8: the 100 ms hold in `permissive`, the reset for a late ClientHello, the handshake slot limits (256 in total and 16
+  for each source address), the `mimic_mesh_tls_*` metrics, and the rate-limited `WARN mesh handshake failed` line. The
+  criteria are MTL-18 and MTL-22 for `off` and `permissive`.
+- Step 9: the `strict` order (connect to the app only after the handshake and the identity check), `plainPorts`, the 5 s reset
+  for a silent connection or a ClientHello that is not whole, and the rate-limited `WARN mesh plain connection refused` line.
+  The criteria are MTL-16 (`strict`), MTL-19, and MTL-22 for `strict`. No pod carries the receiver mark yet, so callers still
+  send plain traffic until step 10 and step 13.
 
 **Out of scope.** These subjects are not in this section:
 
