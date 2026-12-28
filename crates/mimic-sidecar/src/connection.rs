@@ -107,6 +107,7 @@ pub(crate) async fn handle(
             client,
             dst,
             shared.mesh_tls(),
+            shared.mesh_plain_ports(),
             cert_state,
             shared.mesh_receiver(),
             started,
@@ -1656,23 +1657,40 @@ async fn handle_mesh_inbound(
         return;
     }
     let (served, upstream) = if app_bytes.is_empty() {
-        let mut upstream = Stream::plain(upstream);
-        let found = decrypted_first_bytes(
-            &mut client,
-            Some(&mut upstream),
-            false,
-            stall,
-            abort.as_mut(),
-        )
-        .await;
-        let served = match found {
+        let mut upstream = upstream;
+        let (found, app_bytes) =
+            mesh_first_bytes(&mut client, &mut upstream, stall, abort.as_mut()).await;
+        match found {
             Decrypted::Found(Detection::Tls { sni }, buf) => {
                 conn.sni = sni.map(|name| normalise_authority(&name, TLS_PORT));
-                Served::Tunnel("tls", buf, Vec::new(), None)
+                let up = if app_bytes.is_empty() {
+                    Stream::plain(upstream)
+                } else {
+                    Stream::plain_with_prefix(upstream, app_bytes)
+                };
+                (Served::Tunnel("tls", buf, Vec::new(), None), up)
             }
-            other => served_decrypted(other),
-        };
-        (served, upstream)
+            Decrypted::Closed(buf, Some(Early::Shutdown)) => (
+                Served::Tunnel("tcp", buf, Vec::new(), Some(Early::Shutdown)),
+                Stream::plain(upstream),
+            ),
+            Decrypted::Closed(buf, _) if !app_bytes.is_empty() => (
+                Served::Tunnel("tcp", buf, app_bytes, None),
+                Stream::plain(upstream),
+            ),
+            Decrypted::Upstream(ref cbuf, ref ubuf, _) if cbuf.is_empty() && !ubuf.is_empty() => {
+                conn.traffic = "silent";
+                (served_decrypted(found), Stream::plain(upstream))
+            }
+            other => {
+                let up = if app_bytes.is_empty() {
+                    Stream::plain(upstream)
+                } else {
+                    Stream::plain_with_prefix(upstream, app_bytes)
+                };
+                (served_decrypted(other), up)
+            }
+        }
     } else {
         let found = decrypted_first_bytes(&mut client, None, true, stall, abort.as_mut()).await;
         match found {
@@ -1698,6 +1716,87 @@ async fn handle_mesh_inbound(
         }
     };
     conn.serve(served, client, upstream, abort).await;
+}
+
+/// Reads the first bytes of a decrypted mesh inbound connection while watching `upstream` for a
+/// server-first banner. If `upstream` sends an HTTP/2 SETTINGS frame before the client speaks,
+/// holds those bytes in the returned `Vec<u8>` and keeps waiting for the client preface so the
+/// exchange stays HTTP/2 instead of falling back to an opaque tunnel.
+async fn mesh_first_bytes(
+    client: &mut Stream,
+    upstream: &mut TcpStream,
+    stall: Duration,
+    abort: impl Future<Output = ()>,
+) -> (Decrypted, Vec<u8>) {
+    let mut abort = pin!(abort);
+    let mut buf = Vec::new();
+    let mut app_bytes = Vec::new();
+    let mut detector = Detector::default();
+    loop {
+        let mut chunk = [0u8; READ_CHUNK];
+        let mut banner = [0u8; READ_CHUNK];
+        let want = READ_CHUNK.min(DETECT_LIMIT.saturating_sub(buf.len()).max(1));
+        let watch_up = app_bytes.is_empty();
+        // When `app_bytes` holds a buffered h2 SETTINGS frame, wait with `stall` like
+        // `silent_closes = true` so a silent client cannot stall forever.
+        let wait_stall = !buf.is_empty() || !app_bytes.is_empty();
+        tokio::select! {
+            biased;
+            () = &mut abort => return (Decrypted::Closed(buf, Some(Early::Shutdown)), app_bytes),
+            () = stalled(wait_stall, stall) => {
+                let timeout = io::Error::new(io::ErrorKind::TimedOut, "stalled on a protocol prefix");
+                return (
+                    Decrypted::Closed(buf, Some(Early::Failed(Side::Client, timeout))),
+                    app_bytes,
+                );
+            }
+            read = client.read(&mut chunk[..want]) => match read {
+                Ok(n) if n > 0 => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    match detector.detect(&buf) {
+                        Detection::NeedMore => {}
+                        found => return (Decrypted::Found(found, buf), app_bytes),
+                    }
+                }
+                Ok(_) => return (Decrypted::Closed(buf, None), app_bytes),
+                Err(e) => {
+                    return (
+                        Decrypted::Closed(buf, Some(Early::Failed(Side::Client, e))),
+                        app_bytes,
+                    );
+                }
+            },
+            read = async {
+                if watch_up {
+                    upstream.read(&mut banner).await
+                } else {
+                    std::future::pending().await
+                }
+            } => match read {
+                Ok(n) if n > 0 => {
+                    if could_be_h2_settings(&banner[..n]) {
+                        app_bytes.extend_from_slice(&banner[..n]);
+                    } else {
+                        return (
+                            Decrypted::Upstream(buf, banner[..n].to_vec(), None),
+                            app_bytes,
+                        );
+                    }
+                }
+                Ok(_) => return (Decrypted::Upstream(buf, Vec::new(), None), app_bytes),
+                Err(e) => {
+                    return (
+                        Decrypted::Upstream(
+                            buf,
+                            Vec::new(),
+                            Some(Early::Failed(Side::Upstream, e)),
+                        ),
+                        app_bytes,
+                    );
+                }
+            },
+        }
+    }
 }
 
 /// An outbound TLS connection in mock mode (spec §5 "Mock mode"): the leaf for the SNI is

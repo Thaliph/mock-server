@@ -846,6 +846,11 @@ fn calls_of(report: &Report) -> Vec<MapCall> {
             authority: authority.to_string(),
             exchanges,
             errors,
+            dsts: report
+                .outbound_dsts(authority)
+                .into_iter()
+                .map(String::from)
+                .collect(),
         })
         .collect()
 }

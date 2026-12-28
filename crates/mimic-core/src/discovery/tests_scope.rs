@@ -439,3 +439,37 @@ fn egr_03_one_version_rule_everywhere() {
     // Version 2 holds exactly when an authority scope does.
     assert!(Report::from_json(&v2_json()).is_ok());
 }
+
+#[test]
+fn exp_18_outbound_dsts_returns_sorted_destinations() {
+    let mut r = Report::new(Some("p".into()));
+    for d in ["10.244.1.20:8080", "10.244.1.10:8080"] {
+        r.record_at(
+            ScopeKey::Authority("localhost:8080".to_string()),
+            &Via {
+                tls: false,
+                sni: None,
+                dst: Some(dst(d)),
+            },
+            &limits(),
+            &Redactor::default(),
+            &Exchange {
+                direction: Direction::Outbound,
+                port: 0,
+                method: "GET",
+                path: "/",
+                status: 200,
+                head_ms: 1,
+                host: None,
+                grpc: false,
+                grpc_schema: None,
+                observation: Observation::default(),
+            },
+        );
+    }
+    assert_eq!(
+        r.outbound_dsts("localhost:8080"),
+        vec!["10.244.1.10:8080", "10.244.1.20:8080"]
+    );
+    assert!(r.outbound_dsts("missing:8080").is_empty());
+}

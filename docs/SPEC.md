@@ -897,8 +897,10 @@ Everything below except the capture tap, content decoding and the recorder threa
   raw bytes (no percent-decoding, case kept; an empty last segment, i.e. a trailing slash, is
   a segment). Per position, a segment is a **parameter** when its value is id-like: digits only;
   a UUID (8-4-4-4-12 hex, any case); a ULID (26 Crockford base32); hex of at least 8 characters
-  with a digit; an RFC 3339 date or date-time; at least 16 characters with a letter and a
-  digit; a value caught by a redaction detector (below); or anything containing `@`. Other
+  with a digit; an RFC 3339 date or date-time; at least 8 ASCII uppercase letters and digits with
+  a letter and a digit; at least 8 ASCII letters and digits with an uppercase letter, a lowercase
+  letter and at least two digits; at least 16 characters with a letter and a digit; a value caught
+  by a redaction detector (below); or anything containing `@`. Other
   segments are literals. Templates form a tree: below one node, at most
   `MIMIC_DISCOVERY_MAX_LITERALS` distinct literal children are kept; when one more appears the
   node becomes **absorbing**: its literals and its parameter child merge into one parameter, and
@@ -2826,11 +2828,14 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
     status is 5xx) and `error_permille` (`errors * 1000 / exchanges`, rounded down). An edge from a
     node to itself is not drawn. Tunnelled connections carry no status and are not counted.
   - *Resolution of an authority* (port ignored, host lower-cased, one trailing dot dropped):
-    (1) an IP address equal to a `clusterIP` of a watched Service is that Service (an IPv6 one
-    with or without brackets); (2) `<svc>.<ns>.svc` followed by anything (`.cluster.local` or
-    another cluster domain) is the Service `<ns>/<svc>`, known or not; (3) `<svc>.<ns>` and a bare
-    `<svc>` (the caller's namespace) are that Service only when a watched Service or a deployment
-    with data has that namespace and name; (4) anything else, an unparsable name and any name
+    (1) an IP address equal to a `clusterIP` of a watched Service, or to an endpoint IP of a
+    watched `EndpointSlice` of that Service (a `clusterIP` wins if both hold the IP), is that
+    Service (an IPv6 one with or without brackets); (2) `<svc>.<ns>.svc` followed by anything
+    (`.cluster.local` or another cluster domain) is the Service `<ns>/<svc>`, known or not;
+    (3) `<svc>.<ns>` and a bare `<svc>` (the caller's namespace) are that Service only when a
+    watched Service or a deployment with data has that namespace and name; (4) otherwise, if the
+    outbound scope records `origin.dst` addresses that match an in-cluster Service by rule (1),
+    each matched Service receives an edge; (5) anything else, an unparsable name and any name
     whose labels are not DNS-1123 labels is external. A Service resolves to the deployment of the
     same namespace and name when it has data, else it is a Service node. The map does not match
     Service selectors to Deployments: the mesh view carries none (§7.9).
@@ -6337,9 +6342,14 @@ are delivered:
 - Step 7: the receiver recognition, the pure decision function, the TLS 1.3 mTLS handshake, the ALPN check after the
   handshake, the `close_notify` reset rule, and the decrypted stream for `off` and `permissive` (with `mesh_tls` and `peer`
   on access lines, and `503` `connect-failed` inside the mesh connection). The criteria are MTL-15, MTL-16 (`off` and
-  `permissive`), MTL-17, and the first-bytes target of MTL-21 (`mesh_receiver`). The 100 ms timing checks, the late
-  ClientHello reset, and the handshake slot limits come with step 8. `strict` and `plainPorts` come with step 9. No pod
-  carries the receiver mark yet, so callers still send plain traffic until step 10 and step 13.
+  `permissive`), MTL-17, and the first-bytes target of MTL-21 (`mesh_receiver`).
+- Step 8: the 100 ms hold in `permissive`, the reset for a late ClientHello, the handshake slot limits (256 in total and 16
+  for each source address), the `mimic_mesh_tls_*` metrics, and the rate-limited `WARN mesh handshake failed` line. The
+  criteria are MTL-18 and MTL-22 for `off` and `permissive`.
+- Step 9: the `strict` order (connect to the app only after the handshake and the identity check), `plainPorts`, the 5 s reset
+  for a silent connection or a ClientHello that is not whole, and the rate-limited `WARN mesh plain connection refused` line.
+  The criteria are MTL-16 (`strict`), MTL-19, and MTL-22 for `strict`. No pod carries the receiver mark yet, so callers still
+  send plain traffic until step 10 and step 13.
 
 **Out of scope.** These subjects are not in this section:
 
