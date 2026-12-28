@@ -8489,6 +8489,7 @@ A panel may be added later only with a query that passes MON-22.
 
 | Row | Panel | Unit | Query |
 |---|---|---|---|
+| Store | Exporter scrape up (min) | short | `min(up{V})` (1 green when every target is up, 0 red on any failed scrape; no data means `valkey.metrics.enabled` is `false` or the exporter is not scraped) |
 | Store | Up | short | `max(redis_up{V})` |
 | Store | Uptime | s | `max(redis_uptime_in_seconds{V})` |
 | Store | Version, eviction policy | short | `max by (redis_version, maxmemory_policy) (redis_instance_info{V})` (table; a policy other than `noeviction` is red) |
