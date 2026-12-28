@@ -214,8 +214,29 @@ counts in `requests` and `rps`, not in `statuses` nor in the latency, which stay
 `requests` is the sum of `statuses`, `errors` and `mimicErrors`:
 
 ```bash
-kubectl -n demo get mimicloadtest front-1 -o json | jq '.status.results.total | {requests, statuses, mimicErrors}'
+kubectl -n demo get mimicloadtest front-1 -o json | jq '.status.results.total | {offered, requests, missed, useful2xx, usefulRps, refusals, errorCount, timedResponses, statuses, mimicErrors}'
 ```
+
+Each row also separates useful application traffic from refusals, errors, and missed sends:
+- `offered`: `requests + missed`.
+- `useful2xx`: count of `2xx` responses only.
+- `usefulRps`: `useful2xx * 1000 / elapsed_ms`, rounded.
+- `refusals`: sum of `mimicErrors` and `errors.refused`.
+- `errorCount`: sum of non-refused `errors` and `statuses["5xx"]`.
+- `timedResponses`: sum of `statuses`, the exact count behind `latencyMicros`.
+
+To fail a run automatically when refusals or errors exceed a share of sent requests, set the optional immutable
+`spec.thresholds` fields (integer percents `0` to `100`, exact integer comparison `count * 100 > requests * limit`):
+
+```yaml
+spec:
+  thresholds:
+    maxRefusalPercent: 1
+    maxErrorPercent: 1
+```
+
+A completed run that exceeds a configured threshold ends `Failed` with reason `ThresholdExceeded` and a message that
+names the field and counts only.
 
 On the generator's `/metrics`, `mimic_load_requests_total{result}` has the same three reasons as values of
 `result`, and a refusal is not observed in `mimic_load_request_duration_seconds`. No log line is written per
