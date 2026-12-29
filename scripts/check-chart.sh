@@ -1701,3 +1701,16 @@ crv_conditions() { # crv_conditions <crd>: the schema of status.conditions in th
 [[ $(crv_conditions mimicconfigs) == "$(crv_conditions mimicworkloads)" ]] \
   || fail "crv_03: status.conditions of MimicConfig and of MimicWorkload have different schemas"
 echo "crv_03: status.conditions of MimicConfig has the schema of MimicWorkload"
+
+# CRV-04 (#930): status.results of MimicLoadTest has a schema, whose leaves are those of the JSON of
+# mimic-core load::summary (results_keys.txt, compared with the JSON by the unit test crv_04).
+lt_results=$(yq -o=json -I=0 'select(.kind == "CustomResourceDefinition" and .metadata.name == "mimicloadtests.mimic.platform.io")
+  | .spec.versions[0].schema.openAPIV3Schema.properties.status.properties.results' "$tmp/load.yaml")
+[[ $lt_results != *x-kubernetes-preserve-unknown-fields* && $lt_results != *additionalProperties* ]] \
+  || fail "crv_04: status.results of MimicLoadTest keeps unknown fields"
+jq -r 'def leaves($path): if .type == "object" then (.properties | to_entries[] | .key as $key | .value | leaves("\($path).\($key)"))
+    elif .type == "array" then (.items | leaves("\($path)[]")) else "\($path) \(.type)" end;
+  leaves("results")' <<<"$lt_results" | LC_ALL=C sort > "$tmp/results-keys.txt"
+diff -u crates/mimic-core/src/load/results_keys.txt "$tmp/results-keys.txt" \
+  || fail "crv_04: load::summary and the MimicLoadTest CRD do not have the same fields of status.results"
+echo "crv_04: status.results of MimicLoadTest has the fields of load::summary, and no other"

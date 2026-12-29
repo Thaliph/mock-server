@@ -7649,8 +7649,8 @@ namespace thus also reaches the callers of the other namespaces. The release not
 This section is the contract of the version `v1` of the custom resources, and of the move from `v1alpha1`. The design, the
 review of each field and the test results are in `docs/design/stable-resources.md`. The criteria are §12.61 (`CRV`).
 
-**Status.** Specified on 2026-12-25. CRV-01 to CRV-03 are delivered: each CRD lists `v1`, which is not served yet, and the changes 1
-and 2 of "Changes before the freeze" are made. The text "from §7.16" in another section marks a rule that this
+**Status.** Specified on 2026-12-25. CRV-01 to CRV-04 are delivered: each CRD lists `v1`, which is not served yet, and the three
+"Changes before the freeze" are made. The text "from §7.16" in another section marks a rule that this
 section changes.
 
 **Terms.** A *resource* is one of the kinds `MimicWorkload`, `MimicConfig`, `MimicLoadTest`, and the resource of the access rules

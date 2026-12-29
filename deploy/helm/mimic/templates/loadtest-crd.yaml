@@ -1,3 +1,78 @@
+{{- /*
+The fields of one row of status.results: the total, or one endpoint (spec §7.8, Results). A new field of
+mimic-core load::summary must also be here and in crates/mimic-core/src/load/results_keys.txt (CRV-04).
+*/ -}}
+{{- define "mimic.loadTestRow" -}}
+requests:
+  description: Requests sent; the sum of statuses, errors and mimicErrors.
+  type: integer
+  format: int64
+missed:
+  description: Requests that were due while the concurrency was in use, so that they were not sent.
+  type: integer
+  format: int64
+offered:
+  description: requests plus missed.
+  type: integer
+  format: int64
+statuses:
+  description: Answers of the application, by class of status.
+  type: object
+  properties:
+    2xx: {type: integer, format: int64}
+    3xx: {type: integer, format: int64}
+    4xx: {type: integer, format: int64}
+    5xx: {type: integer, format: int64}
+errors:
+  description: Requests without a usable answer, by kind.
+  type: object
+  properties:
+    timeout: {type: integer, format: int64}
+    connect: {type: integer, format: int64}
+    reset: {type: integer, format: int64}
+    protocol: {type: integer, format: int64}
+    refused: {type: integer, format: int64}
+    unverified: {type: integer, format: int64}
+mimicErrors:
+  description: Refusals of the sidecar of the target, by reason; absent when there is none.
+  type: object
+  properties:
+    connect-failed: {type: integer, format: int64}
+    overloaded: {type: integer, format: int64}
+    queue-timeout: {type: integer, format: int64}
+rps:
+  description: Requests per second of the run.
+  type: integer
+  format: int64
+useful2xx:
+  description: Answers with a status 2xx.
+  type: integer
+  format: int64
+usefulRps:
+  description: Answers with a status 2xx per second of the run.
+  type: integer
+  format: int64
+refusals:
+  description: The sum of mimicErrors, plus errors.refused.
+  type: integer
+  format: int64
+errorCount:
+  description: The other errors, plus the answers with a status 5xx.
+  type: integer
+  format: int64
+timedResponses:
+  description: The number of answers that latencyMicros is made of.
+  type: integer
+  format: int64
+latencyMicros:
+  description: Time to the head of the answer, in microseconds.
+  type: object
+  properties:
+    p50: {type: integer, format: int64}
+    p90: {type: integer, format: int64}
+    p99: {type: integer, format: int64}
+    max: {type: integer, format: int64}
+{{- end }}
 {{- if .Values.loadTest.enabled }}
 # MimicLoadTest (spec §7.8, F11): one load test of a deployment in mock mode, in the deployment's
 # namespace. Its spec is immutable except `stop`, which may only go from false to true. The
@@ -85,7 +160,22 @@ spec:
                 results:
                   description: Per endpoint and in total (spec §7.8, Results).
                   type: object
-                  x-kubernetes-preserve-unknown-fields: true
+                  properties:
+                    total:
+                      type: object
+                      properties:
+                        {{- include "mimic.loadTestRow" $ | nindent 24 }}
+                    endpoints:
+                      description: One row for each endpoint, in the order of the plan.
+                      type: array
+                      maxItems: 256
+                      items:
+                        type: object
+                        properties:
+                          method: {type: string}
+                          port: {type: integer, format: int64}
+                          template: {type: string}
+                          {{- include "mimic.loadTestRow" $ | nindent 26 }}
             spec:
               type: object
               required: [deployment, duration]

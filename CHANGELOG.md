@@ -24,6 +24,8 @@ All notable changes to mimic are documented in this file. The format follows
 - **Conditions of `MimicConfig` (#930).** Each condition of the status now has `lastTransitionTime` and `message`, as a standard
   Kubernetes condition. During the update of the controller, an old pod can log `MimicConfig status not applied`. The new
   pod then writes the status. The settings of the mesh do not change.
+- **Results of `MimicLoadTest` (#930).** The CRD now describes each field of `status.results`, so `kubectl explain` shows them.
+  The values do not change.
 - **Receiver of the mesh (step 7).** The inbound side of the sidecar now recognises mesh TLS 1.3 connections with ALPN
   `mimic-mesh/1`, checks the caller certificate and negotiated ALPN, logs `mesh_tls: true` and `peer` on access lines,
   treats a missing `close_notify` as a reset, and serves `503` `connect-failed` inside the encrypted stream when the
