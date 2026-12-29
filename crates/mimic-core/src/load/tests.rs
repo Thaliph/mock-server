@@ -1234,7 +1234,10 @@ mod follow_ups {
         assert_eq!(planned.coverage.total_exchanges, 1000);
         assert_eq!(planned.coverage.covered_exchanges, 100);
         assert_eq!(planned.coverage.skipped_exchanges, 900);
-        assert_eq!(planned.coverage.skipped_by_reason.get("grpc").copied(), Some(900));
+        assert_eq!(
+            planned.coverage.skipped_by_reason.get("grpc").copied(),
+            Some(900)
+        );
         assert_eq!(planned.coverage.coverage_permille, 100);
         assert_eq!(planned.coverage.coverage_percent, 10.0);
     }
@@ -1261,14 +1264,19 @@ mod follow_ups {
         assert_eq!(planned.coverage.total_exchanges, 100);
         assert_eq!(planned.coverage.covered_exchanges, 80);
         assert_eq!(planned.coverage.skipped_exchanges, 20);
-        assert_eq!(planned.coverage.skipped_by_reason.get("limit").copied(), Some(20));
+        assert_eq!(
+            planned.coverage.skipped_by_reason.get("limit").copied(),
+            Some(20)
+        );
         assert_eq!(planned.coverage.coverage_permille, 800);
 
         // Shrink by plan_size drops the endpoint and credits skipped_by_reason["plan_size"].
         let mut big = Report::new(Some("p".into()));
         let big_body = json!({"payload": "x".repeat(400)});
         for _ in 0..50 {
-            Ex::new("POST", "/big", 200).json(&big_body).record(&mut big);
+            Ex::new("POST", "/big", 200)
+                .json(&big_body)
+                .record(&mut big);
         }
         let shrunk = build(&big, &spec(), 64);
         assert!(shrunk.plan.endpoints.is_empty());
