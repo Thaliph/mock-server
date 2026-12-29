@@ -414,6 +414,169 @@ userdel mimic
 In the cluster, delete the Secret of the instance. If you added firewall rules with `ct original` in step 5, write your
 old rules again.
 
+## Diagnostic checklist
+
+Run these checks on the VM as root when a workload has no data, fails calls, or skips TLS interception. Run them in
+order and stop at the first failure.
+
+### 1. Units, UID, and sockets
+
+```bash
+systemctl status --no-pager mimic-sidecar.socket mimic-redirect.service mimic-sidecar.service billing.service
+id mimic
+ss -ltnp '( sport = :15001 or sport = :15006 or sport = :15100 )'
+```
+
+Expected results:
+
+- `mimic-sidecar.socket` is `active (listening)` or `active (running)`.
+- `mimic-redirect.service` is `active (exited)`.
+- `mimic-sidecar.service` is `active (running)`.
+- The UID of `mimic` matches `MIMIC_PROXY_UID` in `/etc/mimic/mimic.env`. It is not in `MIMIC_APP_UIDS`.
+- `15001` and `15006` belong to systemd or `mimic-sidecar`. `15100` binds to `127.0.0.1` and belongs to `mimic-sidecar`.
+
+### 2. Redirect rules
+
+```bash
+nft list table inet mimic
+```
+
+Expected results:
+
+- The table `inet mimic` exists.
+- The outbound rules match each UID in `MIMIC_APP_UIDS` and redirect TCP to port `15001`.
+- The rules exclude the UID of `mimic` (`MIMIC_PROXY_UID`) and the metadata ranges listed in step 6.
+- The inbound rules match each port in `MIMIC_INBOUND_PORTS` and redirect TCP to port `15006`.
+- UDP to port `443` is refused for each UID in `MIMIC_APP_UIDS`.
+
+If the table is missing, run `systemctl restart mimic-redirect.service`. This also restarts the application.
+
+### 3. CA trust and TLS interception
+
+```bash
+ls -la /var/lib/mimic/state/root.pem /var/lib/mimic/trust/host/
+systemctl show billing.service -p Environment
+journalctl -u mimic-sidecar -n 200 --no-pager | grep -E 'root not available|root saved|tls ca mismatch|interception'
+```
+
+Expected results:
+
+- `/var/lib/mimic/state/root.pem` exists and is readable by the user `mimic`.
+- The drop-in variables of `billing.service` point the application to `/var/lib/mimic/trust/host/`.
+- The log has no `root not available`, `tls ca mismatch`, `interception: no_ca`, or `interception: client_rejected`.
+
+### 4. Controller link and credential
+
+```bash
+curl -sfS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:15100/readyz
+stat -c '%U %a %n' /etc/mimic/token
+journalctl -u mimic-sidecar -n 200 --no-pager | grep -E 'egress pull failed|report push failed|workload list'
+```
+
+Expected results:
+
+- `/readyz` returns `200`.
+- `/etc/mimic/token` has owner `mimic` and mode `0600`.
+- The log has no `status: 401`, `status: 403`, certificate error, or `workload list missing`.
+- In the cluster, `kubectl -n shop get mimicworkload billing` shows `APPLIED` as `True`, and `mimic_vm_api_requests_total`
+  increases on the controller.
+
+### 5. Canary traffic
+
+Send one known outbound request as the application UID, then check the access log and counters:
+
+```bash
+journalctl -u mimic-sidecar -n 50 --no-pager -o cat | jq -c 'select(.target == "access")'
+curl -s http://127.0.0.1:15100/metrics | grep -E '^mimic_(mode|http_requests_total)'
+```
+
+Expected results:
+
+- One JSON line with `"target":"access"` shows the canary path and status.
+- `mimic_mode` shows `1` for the expected mode (`discovery` or `mock`).
+- `mimic_http_requests_total` increases for the canary authority and status class.
+
+## Recovery runbooks
+
+Use these procedures to recover a VM after a reboot, a rotation, or a controller outage.
+
+### After a VM reboot
+
+At boot, systemd starts the units in this order:
+
+1. `mimic-sidecar.socket` opens ports `15001` and `15006`.
+2. `mimic-redirect.service` installs the `nft` table `inet mimic`.
+3. `mimic-sidecar.service` loads the saved root and mode from `/var/lib/mimic` and waits up to 1 s for a certificate.
+4. The application unit starts after the rules and the sidecar.
+
+If the controller does not answer in 1 s, the sidecar still reports ready with the saved mode. It retries in the
+background. Until the certificate arrives, it intercepts no TLS (live in `discovery`, closed in `mock`).
+
+> **Warning:** if `mimic-redirect.service` fails after a reboot, do not run the application without checking
+> `nft list table inet mimic`. Missing rules let the application send real calls in `mock`.
+
+To recover after a reboot:
+
+1. Run sections 1 through 4 of the [Diagnostic checklist](#diagnostic-checklist).
+2. If `mimic-redirect.service` shows `start request repeated too quickly`, run
+   `systemctl reset-failed mimic-redirect.service billing.service`.
+3. Run `systemctl restart mimic-redirect.service` to reinstall the rules and restart the application.
+4. If the sidecar log shows `root saved, restart to intercept`, restart `mimic-sidecar.service`, then restart
+   `billing.service`.
+5. Run section 5 of the [Diagnostic checklist](#diagnostic-checklist) to confirm traffic crosses the sidecar.
+
+### Credential and certificate rotation
+
+**Token rotation (no restart):**
+
+1. In the cluster, create a new bound token with step 3.
+2. On the VM, install it atomically with `install -o mimic -m 0600 /path/to/new-token /etc/mimic/token`.
+3. Delete the temporary copy of the token on the VM and on your workstation.
+4. Wait one push cycle and check `journalctl -u mimic-sidecar -n 50 --no-pager` for `status: 401` or `status: 403`.
+
+**Webhook CA rotation (controller listener certificate):**
+
+1. In the cluster, export the new `caBundle` to `controller-ca.pem` with step 4.
+2. On the VM, update `MIMIC_CONTROLLER_CA` in `/etc/mimic/mimic.env`.
+3. Run `systemctl restart mimic-sidecar.service`.
+4. Confirm `/readyz` returns `200` and no certificate error appears in `journalctl -u mimic-sidecar`.
+
+**TLS seed rotation (interception root CA):**
+
+> **Warning:** wait at least 2 minutes after a change of the TLS seed. Each controller replica reads the seed every
+> 60 seconds, so a VM can receive the old root before that time passes.
+
+1. Confirm the controller is reachable from the VM.
+2. Remove the old cached root with `rm /var/lib/mimic/state/root.pem`.
+3. Run `systemctl restart mimic-sidecar.service`.
+4. Run `systemctl restart billing.service` so the application loads the new trust bundle.
+5. Run sections 3 and 5 of the [Diagnostic checklist](#diagnostic-checklist). Confirm no `tls ca mismatch` or
+   `interception: client_rejected` appears.
+
+### Controller loss and recovery
+
+During a controller outage, the VM behaves as follows:
+
+- If the VM already synced a mode and root, the sidecar keeps its mode and mock data from `/var/lib/mimic`.
+- Leaf certificates expire after about 30 minutes of outage. After expiry, the sidecar intercepts no TLS: in
+  `discovery`, TLS calls pass through live; in `mock`, the sidecar closes them.
+- If the sidecar restarts during the outage, it intercepts no TLS and records nothing until the controller answers.
+- If the VM never synced with the controller, `/readyz` returns `503`. HTTP calls return `599` (`mode_unknown`), and
+  only destinations in `MIMIC_MOCK_PASSTHROUGH` stay real.
+
+To keep a workload running before the first controller sync, set `MIMIC_MODE` in `/etc/mimic/mimic.env` and restart
+`mimic-sidecar.service`. Remove `MIMIC_MODE` after the controller returns if you want cluster control only.
+
+After the controller recovers:
+
+1. Check connectivity from the VM and confirm `/readyz` returns `200`.
+2. Wait up to 60 seconds for the sidecar to receive a new certificate and the `MimicWorkload` lists.
+3. Check `journalctl -u mimic-sidecar -n 100 --no-pager` for `egress pull failed`, `report push failed`, or
+   `interception: no_ca`.
+4. In the cluster, run `kubectl -n shop get mimicworkload billing -o yaml` and confirm `ModeApplied` is `True` and
+   `status.mode.instances` counts this VM.
+5. Run section 5 of the [Diagnostic checklist](#diagnostic-checklist) to confirm recording and access logs work again.
+
 ## Troubleshooting
 
 Read the logs with `journalctl -u mimic-sidecar -u mimic-redirect`. The controller writes one line for each
