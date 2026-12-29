@@ -13,7 +13,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use certificate_api::{Answer, Authority, CertificateApi, at, certificate_api, leaf, unix_now};
+use certificate_api::{
+    Answer, Authority, CertificateApi, IDENTITY, at, certificate_api, leaf, unix_now,
+};
 use common::{Logs, capture_logs};
 use mimic_core::mesh::tls::TlsMode;
 use mimic_runtime::metrics::Metrics;
@@ -24,13 +26,14 @@ use rcgen::CertificateParams;
 use tokio::time::{Instant, sleep};
 
 const HOUR: u64 = 3600;
+const LOADED: &str = "mesh certificate loaded";
 const EXPIRED: &str = "mesh certificate expired";
 const FAILED: &str = "mesh certificate request failed";
 const JUMP: u64 = 48 * HOUR;
 
 /// A certificate of 24 h from a clock that is `ahead` seconds ahead.
 fn leaf_ahead(ahead: u64) -> CertificateParams {
-    let mut params = leaf(0);
+    let mut params = leaf(IDENTITY, 0);
     params.not_before = at(unix_now() + ahead - HOUR);
     params.not_after = at(unix_now() + ahead + 24 * HOUR);
     params
@@ -132,9 +135,27 @@ async fn mtl_09_a_clock_that_jumps_past_the_end_gives_one_line_and_a_renewal() {
 }
 
 #[tokio::test]
+async fn mtl_09_a_clock_that_goes_past_the_renewal_time_gives_one_renewal_and_no_error() {
+    let authority = Authority::new();
+    let rig = Rig::start(move |_, spki| authority.answer(&leaf(IDENTITY, 24 * HOUR), spki)).await;
+    rig.not_after().await;
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(rig.api.requests().len(), 1, "the renewal is hours away");
+    // 4 h before `notAfter`: later than each renewal time.
+    rig.offset.store(20 * HOUR as i64, Ordering::Relaxed);
+    rig.requests(2, Duration::from_secs(2)).await;
+    // The new certificate has its own renewal time: 1 h 10 min or more from now.
+    sleep(Duration::from_millis(1500)).await;
+    assert_eq!(rig.api.requests().len(), 2);
+    assert_eq!(rig.logs.messages(LOADED).await.len(), 2);
+    assert_eq!(rig.logs.messages(EXPIRED).await.len(), 0);
+    assert_eq!(rig.logs.messages(FAILED).await.len(), 0);
+}
+
+#[tokio::test]
 async fn mtl_09_a_clock_that_is_wrong_for_good_gives_no_request_storm() {
     let authority = Authority::new();
-    let rig = Rig::start(move |_, spki| authority.answer(&leaf(24 * HOUR), spki)).await;
+    let rig = Rig::start(move |_, spki| authority.answer(&leaf(IDENTITY, 24 * HOUR), spki)).await;
     let first = rig.not_after().await;
     rig.offset.store(48 * HOUR as i64, Ordering::Relaxed);
     rig.requests(2, Duration::from_secs(3)).await;
@@ -153,7 +174,7 @@ async fn mtl_09_a_clock_that_is_wrong_for_good_gives_no_request_storm() {
 #[tokio::test]
 async fn mtl_09_a_clock_that_goes_back_changes_nothing() {
     let authority = Authority::new();
-    let rig = Rig::start(move |_, spki| authority.answer(&leaf(24 * HOUR), spki)).await;
+    let rig = Rig::start(move |_, spki| authority.answer(&leaf(IDENTITY, 24 * HOUR), spki)).await;
     let first = rig.not_after().await;
     rig.offset.store(-48 * HOUR as i64, Ordering::Relaxed);
     sleep(Duration::from_millis(1500)).await;

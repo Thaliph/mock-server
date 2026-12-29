@@ -34,7 +34,7 @@ mod common;
 mod mesh_api;
 
 use crate::common::{capture_logs, closed_port};
-use certificate_api::{Authority, IDENTITY, leaf, uri};
+use certificate_api::{Authority, IDENTITY, leaf};
 
 const CART: &str = "spiffe://cluster.local/ns/shop/app/cart";
 
@@ -51,9 +51,7 @@ fn now_secs() -> u64 {
 
 fn creds_for(authority: &Authority, id: &str) -> Credentials {
     let key = MeshKey::generate().unwrap();
-    let mut params = leaf(24 * 3600);
-    params.subject_alt_names = vec![uri(id)];
-    let cert_pem = authority.sign(&params, key.public_key());
+    let cert_pem = authority.sign(&leaf(id, 24 * 3600), key.public_key());
     Credentials::accept(&key, &cert_pem, &authority.pem, now_secs()).unwrap()
 }
 
@@ -1392,9 +1390,8 @@ async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_p
     let caller = creds_for(&authority, CART);
     let both_roots = format!("{}\n{}", authority.pem, other_authority.pem);
     let untrusted_key = MeshKey::generate().unwrap();
-    let mut untrusted_params = leaf(24 * 3600);
-    untrusted_params.subject_alt_names = vec![uri(CART)];
-    let untrusted_cert_pem = other_authority.sign(&untrusted_params, untrusted_key.public_key());
+    let untrusted_cert_pem =
+        other_authority.sign(&leaf(CART, 24 * 3600), untrusted_key.public_key());
     let untrusted_caller =
         Credentials::accept(&untrusted_key, &untrusted_cert_pem, &both_roots, now_secs()).unwrap();
 

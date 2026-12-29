@@ -6,7 +6,7 @@ mod certificate_api;
 #[path = "common/mesh_api.rs"]
 mod mesh_api;
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{scope, sleep};
@@ -185,12 +185,12 @@ fn renewals(runtime: &Runtime, mode: &str) {
     let api = runtime.block_on(certificate_api(move |n, spki| {
         if n <= 2 {
             end.store(unix_now() + 24, Ordering::Relaxed);
-            return authority.answer(&leaf(24), spki);
+            return authority.answer(&leaf(IDENTITY, 24), spki);
         }
         if unix_now() <= end.load(Ordering::Relaxed) + 1 {
             return Answer::Status(503, None);
         }
-        authority.answer(&leaf(24 * HOUR), spki)
+        authority.answer(&leaf(IDENTITY, 24 * HOUR), spki)
     }));
     let dir = tempfile::tempdir().unwrap();
     let mut process = sidecar(&api, dir.path(), &[("MIMIC_MESH_TLS", mode)]);
@@ -259,7 +259,7 @@ type Bad = Box<dyn Fn(&Authority, &[u8]) -> Answer + Send + Sync>;
 
 fn bad_leaf(change: impl Fn(&mut CertificateParams) + Send + Sync + 'static) -> Bad {
     Box::new(move |authority, spki| {
-        let mut params = leaf(HOUR);
+        let mut params = leaf(IDENTITY, HOUR);
         change(&mut params);
         authority.answer(&params, spki)
     })
@@ -267,12 +267,17 @@ fn bad_leaf(change: impl Fn(&mut CertificateParams) + Send + Sync + 'static) -> 
 
 /// A valid leaf, with the PEM of the `roots` that this function makes from the authority.
 fn bad_roots(roots: impl Fn(&Authority) -> String + Send + Sync + 'static) -> Bad {
-    Box::new(move |authority, spki| answer(&authority.sign(&leaf(HOUR), spki), &roots(authority)))
+    Box::new(move |authority, spki| {
+        answer(
+            &authority.sign(&leaf(IDENTITY, HOUR), spki),
+            &roots(authority),
+        )
+    })
 }
 
 /// The answer of a root with one change, that signs a valid leaf.
 fn bad_root(change: impl Fn(&mut CertificateParams) + Send + Sync + 'static) -> Bad {
-    Box::new(move |_, spki| Authority::with(&change).answer(&leaf(HOUR), spki))
+    Box::new(move |_, spki| Authority::with(&change).answer(&leaf(IDENTITY, HOUR), spki))
 }
 
 #[test]
@@ -282,7 +287,7 @@ fn mtl_10_a_bad_answer_is_refused_and_the_certificate_stays() {
             "answer refused: the certificate is for another key",
             Box::new(|authority, _| {
                 let other = mimic_mesh_tls::MeshKey::generate().unwrap();
-                authority.answer(&leaf(HOUR), other.public_key())
+                authority.answer(&leaf(IDENTITY, HOUR), other.public_key())
             }),
         ),
         (
@@ -325,7 +330,7 @@ fn mtl_10_a_bad_answer_is_refused_and_the_certificate_stays() {
             "answer refused: over 65536 bytes",
             Box::new(|authority, spki| {
                 // A good answer but for its size.
-                let Answer::Body(good) = authority.answer(&leaf(HOUR), spki) else {
+                let Answer::Body(good) = authority.answer(&leaf(IDENTITY, HOUR), spki) else {
                     unreachable!()
                 };
                 Answer::Body(format!("{good}{}", " ".repeat(64 * 1024)))
@@ -344,7 +349,7 @@ fn mtl_10_a_bad_answer_is_refused_and_the_certificate_stays() {
                 let authority = Authority::new();
                 let root = authority.root.clone();
                 let api = runtime.block_on(certificate_api(move |n, spki| match n {
-                    0 => authority.answer(&leaf(SHORT), spki),
+                    0 => authority.answer(&leaf(IDENTITY, SHORT), spki),
                     _ => bad(&authority, spki),
                 }));
                 let dir = tempfile::tempdir().unwrap();
@@ -377,11 +382,11 @@ fn mtl_10_an_expired_root_beside_the_valid_one_is_not_held() {
     let api = runtime.block_on(certificate_api(move |n, spki| match n {
         // The old root alone, then the change of the authority, with an expired root.
         0 => answer(
-            &old.sign(&leaf(SHORT), spki),
+            &old.sign(&leaf(IDENTITY, SHORT), spki),
             &format!("{}{}", expired.pem, old.pem),
         ),
         _ => answer(
-            &new.sign(&leaf(HOUR), spki),
+            &new.sign(&leaf(IDENTITY, HOUR), spki),
             &format!("{}{}{}", old.pem, expired.pem, new.pem),
         ),
     }));
@@ -411,7 +416,7 @@ fn mtl_11_the_mesh_readiness_waits_for_the_first_certificate_only() {
             if n == 0 {
                 // Silent until the test opens the gate.
                 gate.lock().unwrap().recv().unwrap();
-                return authority.answer(&leaf(3), spki);
+                return authority.answer(&leaf(IDENTITY, 3), spki);
             }
             Answer::Status(503, Some(60))
         }));
@@ -580,17 +585,54 @@ fn mtl_09_a_controller_that_refuses_gets_few_requests() {
 }
 
 #[test]
+fn mtl_46_a_request_with_no_answer_has_one_of_three_causes() {
+    let runtime = Runtime::new().unwrap();
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+    let closed = format!("https://{}", closed.unwrap());
+    let (_, other_ca) = mesh_api::acceptor();
+    let cases = [
+        (
+            &[("MIMIC_CONTROLLER_CA", other_ca.as_str())][..],
+            "the certificate of the controller is not trusted",
+        ),
+        // The certificate of the fake controller names its address only.
+        (
+            &[("MIMIC_CONTROLLER_SERVER_NAME", "controller.example")],
+            "the certificate of the controller is not trusted",
+        ),
+        (
+            &[("MIMIC_CONTROLLER_URL", closed.as_str())],
+            "no connection to the controller",
+        ),
+        (&[], "no answer in 10 s"),
+    ];
+    scope(|s| {
+        for (extra, error) in cases {
+            let runtime = &runtime;
+            s.spawn(move || {
+                let api = runtime.block_on(certificate_api(|_, _| Answer::Hold));
+                let dir = tempfile::tempdir().unwrap();
+                let mut process = sidecar(&api, dir.path(), extra);
+                let warned = process.wait_log(Duration::from_secs(20), |v| v["message"] == FAILED);
+                assert_eq!(warned["error"], error);
+                assert_eq!(fields(&warned), ["error"]);
+            });
+        }
+    });
+}
+
+#[test]
 fn mtl_52_no_output_of_the_sidecar_holds_the_token_the_key_or_a_certificate() {
     let runtime = Runtime::new().unwrap();
     let authority = Authority::new();
     let api = runtime.block_on(certificate_api(move |n, spki| match n {
-        0 => authority.answer(&leaf(SHORT), spki),
+        0 => authority.answer(&leaf(IDENTITY, SHORT), spki),
         // An answer that is refused, then a good one.
         1 => answer(
-            &authority.sign(&leaf(HOUR), spki),
+            &authority.sign(&leaf(IDENTITY, HOUR), spki),
             &Authority::new().pem.repeat(5),
         ),
-        _ => authority.answer(&leaf(HOUR), spki),
+        _ => authority.answer(&leaf(IDENTITY, HOUR), spki),
     }));
     let dir = tempfile::tempdir().unwrap();
     let mut process = sidecar(&api, dir.path(), &[("MIMIC_LOG", "trace")]);
@@ -644,28 +686,23 @@ fn mtl_52_no_output_of_the_sidecar_holds_the_token_the_key_or_a_certificate() {
 }
 
 #[test]
-fn mtl_10_answer_with_unknown_field_is_refused() {
+fn mtl_10_an_answer_with_one_more_field_is_accepted() {
     let runtime = Runtime::new().unwrap();
     let authority = Authority::new();
     let api = runtime.block_on(certificate_api(move |_, spki| {
-        let cert = authority.sign(&leaf(HOUR), spki);
         let body = serde_json::json!({
-            "certificate": cert,
+            "certificate": authority.sign(&leaf(IDENTITY, HOUR), spki),
             "roots": authority.pem,
-            "extra": "unexpected",
+            "extra": "of a newer controller",
         });
         Answer::Body(body.to_string())
     }));
     let dir = tempfile::tempdir().unwrap();
     let mut process = sidecar(&api, dir.path(), &[]);
     let admin = process.admin_addr();
-    let warned = process.wait_log(Duration::from_secs(10), |v| v["message"] == FAILED);
-    assert_eq!(
-        warned["error"],
-        "answer refused: not the JSON of a certificate"
-    );
-    assert!(requests(admin, "invalid").unwrap() >= 1.0);
-    assert_eq!(requests(admin, "ok"), Some(0.0));
+    let loaded = process.wait_log(Duration::from_secs(10), |v| v["message"] == LOADED);
+    assert_eq!(loaded["identity"], IDENTITY);
+    assert_eq!(requests(admin, "invalid"), Some(0.0));
 }
 
 #[test]
