@@ -49,7 +49,7 @@ pod on the controller.
 | `mimic_mock_relayed_total` | counter | `port` (destination port of relayed opaque TCP in mock, up to 32 values then `other`) |
 | `mimic_discovery_exchanges_total` | counter | `direction`, `result` (`recorded`, `not_found`, `invalid`, `endpoint_limit`, `dropped`, `panic`) |
 | `mimic_discovery_bodies_total` | counter | `direction`, `part`, `result` (`parsed`, `empty`, `opaque`, `too_large`, `encoding`, `invalid`, `budget`) |
-| `mimic_discovery_samples_total` | counter | `direction`, `result` (`kept`, `budget`; `replaced`, `rejected` reserved) |
+| `mimic_discovery_samples_total` | counter | `direction`, `result` (`kept`, `budget`, `stripped`; `replaced`, `rejected` reserved) |
 | `mimic_discovery_redactions_total` | counter | `location` (`path`, `query`, `header`, `body`), `rule` |
 | `mimic_discovery_endpoints` | gauge | `direction` |
 | `mimic_discovery_sample_bytes` | gauge | none |
@@ -69,6 +69,7 @@ pod on the controller.
 | `mimic_store_sessions_total` | counter | `end` (`final`: sidecar closed its session with a `"final": true` push at `SIGTERM`; `expired`: session expired in `:sessions` without a final push after `MIMIC_STATUS_POD_WINDOW`) |
 | `mimic_store_refused_total` | counter | `kind` (`endpoint`, `sample`), `reason` (`endpoint_limit`, `budget`) |
 | `mimic_store_evicted_total` | counter | `kind` |
+| `mimic_store_samples_total` | counter | `direction` (`inbound`, `outbound`), `result` (`observed`, `retained`, `dropped_budget`, `dropped_endpoint_limit`, `dropped_authority_limit`, `evicted`) |
 | `mimic_store_expired_total` | counter | `kind` |
 | `mimic_status_updates_total` | counter | `result` (`ok`, `error`) |
 | `mimic_status_deployment_reads_total` | counter | `result` (`ok`, `not_found`, `error`) |

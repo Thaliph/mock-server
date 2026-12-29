@@ -518,7 +518,14 @@ fn dsc_25_bounded_merge_accounts_observed_retained_and_truncation_stages() {
     use super::scope::ScopeKey;
     use super::store::SampleResult;
 
-    fn outbound_sample(r: &mut Report, l: &Limits, authority: &str, path: &str, status: u16, q: &str) {
+    fn outbound_sample(
+        r: &mut Report,
+        l: &Limits,
+        authority: &str,
+        path: &str,
+        status: u16,
+        q: &str,
+    ) {
         let body = json!({"k": "v"}).to_string();
         let headers = [("content-type", "application/json")];
         r.record_at(
@@ -574,11 +581,15 @@ fn dsc_25_bounded_merge_accounts_observed_retained_and_truncation_stages() {
     let clean = merge_bounded(Report::new(None), push, &wide);
     check_invariant(&clean, Direction::Inbound);
     assert_eq!(
-        clean.samples.get(&(Direction::Inbound, SampleResult::Observed)),
+        clean
+            .samples
+            .get(&(Direction::Inbound, SampleResult::Observed)),
         Some(&2)
     );
     assert_eq!(
-        clean.samples.get(&(Direction::Inbound, SampleResult::Retained)),
+        clean
+            .samples
+            .get(&(Direction::Inbound, SampleResult::Retained)),
         Some(&2)
     );
 

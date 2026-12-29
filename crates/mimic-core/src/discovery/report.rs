@@ -3,6 +3,7 @@
 //! commutative and associative; recording an exchange merges a one-exchange report.
 
 use crate::compact::{Name, SortedMap, SortedSet};
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,14 @@ pub enum Direction {
 impl Direction {
     /// Both directions, in order.
     pub const ALL: [Direction; 2] = [Direction::Inbound, Direction::Outbound];
+
+    /// The `direction` label of discovery and store metrics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inbound => "inbound",
+            Self::Outbound => "outbound",
+        }
+    }
 }
 
 /// Longest path recorded, in bytes.
@@ -1352,8 +1361,24 @@ impl Report {
     /// Removes every sample, keeping counters, schemas and the shape (the `413` resend of
     /// spec §7.2).
     pub fn drop_samples(&mut self) {
-        self.for_each_stats_mut(|stats| stats.samples = Samples::default());
+        let _ = self.drop_samples_counted();
+    }
+
+    /// Removes every sample and returns how many were removed in each direction (spec §7.2, §9).
+    pub fn drop_samples_counted(&mut self) -> BTreeMap<Direction, u64> {
+        let mut removed = BTreeMap::new();
+        for direction in Direction::ALL {
+            let mut count = 0u64;
+            self.for_each_stats_of_mut(Some(direction), |stats| {
+                count = count.saturating_add(stats.samples.len() as u64);
+                stats.samples = Samples::default();
+            });
+            if count > 0 {
+                removed.insert(direction, count);
+            }
+        }
         self.sync_version();
+        removed
     }
 
     /// Sets `last_seen` to `day` on every endpoint and sample (spec §7.3, stamping).

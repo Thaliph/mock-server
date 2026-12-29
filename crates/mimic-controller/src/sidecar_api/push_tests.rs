@@ -1106,7 +1106,13 @@ async fn dsc_25_store_samples_metrics_track_retention_truncation_and_eviction() 
     sample_exchange(&mut probe, "/hot", 200, "q=1");
     let one_inbound = probe.sample_bytes();
     let mut probe_out = Report::new(Some(pod_of("pay")));
-    outbound_sample_exchange(&mut probe_out, "a.example.com:443", "a.example.com", "/old", "q=1");
+    outbound_sample_exchange(
+        &mut probe_out,
+        "a.example.com:443",
+        "a.example.com",
+        "/old",
+        "q=1",
+    );
     let one_outbound = probe_out.sample_bytes();
     assert!(one_inbound > 16 && one_outbound > 0);
 
@@ -1162,7 +1168,7 @@ async fn dsc_25_store_samples_metrics_track_retention_truncation_and_eviction() 
         for forbidden in ["namespace=", "deployment=", "pod="] {
             assert!(
                 !line.contains(forbidden),
-                "unexpected label {forbidden} in {line}"
+                "unexpected label {forbidden} in store samples metric"
             );
         }
     }
