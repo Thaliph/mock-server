@@ -5,6 +5,9 @@ rereading all project documentation.
 
 ---
 
+For new task readiness, tier labels, run reports and bounded execution, use the
+[canonical issue workflow](../../.agents/workflow.md). Existing verification and merge gates still apply.
+
 ## 1. Start a New Project Session
 
 1. Check workspace state and quota before launching work:

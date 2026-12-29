@@ -8,6 +8,9 @@ Read [`AGENTS.md`](AGENTS.md) first, from its section "Start Here" — it is the
 
 For Google Antigravity's reciprocal configuration (`.agents/` sub-agents, hooks, skills, Orchestrator, and Gemini model tiers), see [`GEMINI.md`](GEMINI.md).
 
+For issue readiness, bounded execution and run feedback, follow [`.agents/workflow.md`](.agents/workflow.md).
+Load only the relevant role skill from its index; these use the existing shared skills directory.
+
 ## Claude Code Configuration
 
 - **Sub-agents**: `.claude/agents/` (`architect`, `spec-writer`, `rust-dev`, `ops`, `code-critic`, `reviewer`, `ci-triage`, `security-auditor`, `repo-explorer`, `retrospective`, `agent-maintainer`).

@@ -8,6 +8,9 @@ description: >-
 
 # Post-Task Retrospective
 
+For periodic aggregation of structured run reports, use [agent-retrospective](../agent-retrospective/SKILL.md).
+It retains this skill's observation archive and adoption policy.
+
 ## Purpose
 
 Continuously improve the multi-provider agent team using verified execution evidence while

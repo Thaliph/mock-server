@@ -27,9 +27,10 @@ one-line fix asked by a review): a spawn costs more than the fix.
 
 ## 1. Issue
 
-If the feature has no issue yet: `gh issue create --title "F<n>: <name>" --label feature
---milestone v1 --body …` with the goal from §12, the user plan points, the criterion prefix
-(e.g. `INJ`) and the out-of-scope list. Create branch `f<n>/<slug>` from `main` and push it.
+Use the [Agent task form](../../../.github/ISSUE_TEMPLATE/agent-task.yml) and
+[issue workflow](../../../.agents/workflow.md). Refine one independently testable outcome through
+PO, architect, Doc and risk-triggered security decisions before marking it ready.
+Use `agent/<issue-number>-<short-slug>` for a new implementation branch; existing branches keep their names.
 
 ## 2. Design gate
 
