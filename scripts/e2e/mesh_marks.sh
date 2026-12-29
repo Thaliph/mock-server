@@ -8,7 +8,7 @@ MTL_36_ROWS=crates/mimic-core/tests/fixtures/mesh-application.json
 MTL_36_KEY=mimic.platform.io
 
 # mtl_36_pods: JSON lines {name, admit, application, pod}, one for each new pod to try. admit: what the policy answers.
-# application: the mark that the webhook must give (null: none).
+# application: the mark that the webhook must give (null: none). reads: after the webhook, the sidecar reads mesh connections.
 mtl_36_pods() {
   jq -c --arg key "$MTL_36_KEY" '
     def pod($name; $labels; $annotations; $owners; $sidecar):
@@ -18,21 +18,32 @@ mtl_36_pods() {
          + (if $annotations == {} then {} else {annotations: $annotations} end)
          + (if $owners == [] then {} else {ownerReferences: $owners} end)),
        spec: ({containers: [{name: "app", image: "app:1"}]}
-         + (if $sidecar then {initContainers: [{name: "mimic-sidecar", image: "app:1", restartPolicy: "Always"}]} else {} end))};
+         + (if $sidecar then {initContainers: [{name: "mimic-sidecar", image: "app:1", restartPolicy: "Always"}
+             + (if ($sidecar | type) == "array" then {env: $sidecar} else {} end)]} else {} end))};
+    # The variables of a sidecar that reads mesh connections. A sidecar with no list of variables is `true`.
+    def on: {name: "MIMIC_MESH", value: "on"};
+    def tls: {name: "MIMIC_MESH_TLS", value: "off"};
     ($key + "/mesh-application") as $mark | ($key + "/mesh-tls") as $receiver | ($key + "/gateway") as $gateway
     | (to_entries[] | .key as $i | .value as $row
        | def attempt($n; $admit; $annotations; $labels; $sidecar):
            {name: "r\($i)-\($n)", row: $row.name, admit: $admit, application: $row.application, invalid: ($row.invalid // false),
+            reads: ($sidecar == false or ($n | IN("receiver", "receiver-no-value", "bad-receiver", "only-receiver"))),
             pod: pod("r\($i)-\($n)"; $row.labels + $labels; $annotations; $row.ownerReferences; $sidecar)};
          attempt("none"; true; {}; {}; true),
          attempt("template"; true; {}; {}; false),
          ($row.application | values
           | attempt("own"; true; {($mark): .}; {}; true),
             attempt("no-sidecar"; false; {($mark): .}; {}; false),
-            attempt("receiver"; true; {($mark): .}; {($receiver): "1"}; true),
-            attempt("bad-receiver"; false; {($mark): .}; {($receiver): "2"}; true),
+            attempt("receiver"; true; {($mark): .}; {($receiver): "1"}; [on, tls]),
+            attempt("receiver-no-value"; true; {($mark): .}; {($receiver): "1"}; [{name: "MIMIC_MESH_TLS"}, on]),
+            attempt("receiver-no-env"; false; {($mark): .}; {($receiver): "1"}; true),
+            attempt("receiver-old"; false; {($mark): .}; {($receiver): "1"}; [on]),
+            attempt("receiver-no-switch"; false; {($mark): .}; {($receiver): "1"}; [tls]),
+            attempt("receiver-off"; false; {($mark): .}; {($receiver): "1"}; [on, tls, {name: "MIMIC_MESH", value: "off"}]),
+            attempt("receiver-bare-switch"; false; {($mark): .}; {($receiver): "1"}; [{name: "MIMIC_MESH"}, tls]),
+            attempt("bad-receiver"; false; {($mark): .}; {($receiver): "2"}; [on, tls]),
             attempt("receiver-no-sidecar"; false; {($mark): .}; {($receiver): "1"}; false)),
-         attempt("only-receiver"; false; {}; {($receiver): "1"}; true),
+         attempt("only-receiver"; false; {}; {($receiver): "1"}; [on, tls]),
          ($row.others | to_entries[] | .value as $other | attempt("other-\(.key)"; false; {($mark): $other}; {}; true)),
          attempt("empty"; false; {($mark): ""}; {}; true)),
       ({name: "new-bare", row: "a pod with no metadata", admit: true, application: null, pod: pod("new-bare"; {}; {}; []; false)}),
@@ -56,12 +67,15 @@ $(sort "$err" | uniq | grep -v "ValidatingAdmissionPolicy '$RELEASE-mesh-marks'"
   # Each refusal comes from the policy, not from another check.
   [[ $(grep -c "ValidatingAdmissionPolicy '$RELEASE-mesh-marks'" "$err") == "$(jq -c 'select(.admit | not)' <<<"$tries" | wc -l)" ]] \
     || fail "mtl_36: in $1 a pod was refused for another reason: $(grep -v "$RELEASE-mesh-marks" "$err" | head -3)"
+  # An expression that fails also refuses the pod, but its message does not say why.
+  ! grep -q 'resulted in error' "$err" || fail "mtl_36: in $1 an expression of the policy fails: $(grep -m1 'resulted in error' "$err")"
   rm -f "$err"
   echo "mtl_36: $1: $(wc -l <<<"$want") new pods admitted, $(jq -c 'select(.admit | not)' <<<"$tries" | wc -l) refused by the policy"
 }
 
 # mtl_36_webhook <namespace>: the same pods in a namespace `enabled` while the webhook answers. Each one is admitted. A pod with the
-# sidecar and a valid application has both marks, and a pod without them has none.
+# sidecar and a valid application has the application mark, also the receiver mark if this sidecar reads mesh connections, and a pod
+# without them has none.
 mtl_36_webhook() {
   local tries out bad
   tries=$(mtl_36_pods) || fail "mtl_36: cannot make the pods"
@@ -73,7 +87,7 @@ mtl_36_webhook() {
     | any($pod.spec.initContainers[]?; .name == "mimic-sidecar") as $sidecar
     | {name, row, sidecar: $sidecar, want: (if $sidecar then .application else null end),
        got: $annotations[$key + "/mesh-application"], receiver: $pod.metadata.labels[$key + "/mesh-tls"],
-       wantReceiver: (if $sidecar and .application != null then "1" else null end),
+       wantReceiver: (if $sidecar and .application != null and .reads then "1" else null end),
        # A pod with a sidecar and no mark tells why.
        reason: $annotations[$key + "/mesh-skipped"],
        wantReason: (if $try.invalid and $sidecar then "invalid-application" else null end)}
@@ -127,6 +141,16 @@ mtl_36_changes() {
     for how in "$plain" "$gateway"; do
       mtl_36_patch admitted "$how" "an addition of the application label" "{\"labels\":{\"$MTL_36_KEY/application\":\"cart\"}}"
     done
+  done
+  via=""
+  # The variables that the receiver mark stands for: the API server itself refuses each change of them on a pod that exists, and a debug
+  # container with the name of the sidecar.
+  for how in "|{\"spec\":{\"initContainers\":[{\"name\":\"mimic-sidecar\",\"env\":[{\"name\":\"MIMIC_MESH\",\"value\":\"off\"}]}]}}" \
+    "ephemeralcontainers|{\"spec\":{\"ephemeralContainers\":[{\"name\":\"mimic-sidecar\",\"image\":\"app:1\"}]}}"; do
+    via=${how%%|*}
+    if kubectl -n "$ns" patch pod "$marked" ${via:+--subresource="$via"} --dry-run=server --type=strategic -p "${how#*|}" >/dev/null 2>&1; then
+      fail "mtl_36: a change of the sidecar of $marked through pods${via:+/$via} was admitted"
+    fi
   done
   via=""
   # The garbage collector and the ReplicaSet controller change these. The identity does not follow.

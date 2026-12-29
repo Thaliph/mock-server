@@ -1860,7 +1860,7 @@ YAML
 
 sec_mesh_marks() {
 # --- Marks of the mesh (spec §7.13 "Marks", §12.55 MTL-36, MTL-59) -------------------------------------------------------
-# The policy admits mimic.platform.io/mesh-tls: "1" only alongside a valid application mark and mimic-sidecar. The functions of
+# The policy admits mimic.platform.io/mesh-tls: "1" only alongside a valid application mark and a mimic-sidecar that reads mesh connections. The functions of
 # scripts/e2e/mesh_marks.sh send server dry-runs; this section adds the operations of the scheduler, the kubelet and the controllers of Kubernetes.
 log "mtl_36: the policy $RELEASE-mesh-marks keeps the application of each pod, and stops no usual operation on a pod"
 local mtl_36_start=$SECONDS p answer mark="$MTL_36_KEY/mesh-application"
@@ -1889,7 +1889,8 @@ metadata:
   annotations: {$mark: cart}
 spec:
   terminationGracePeriodSeconds: 1
-  initContainers: [{name: mimic-sidecar, image: "$PY", command: [sleep, "3600"], restartPolicy: Always}]
+  initContainers: [{name: mimic-sidecar, image: "$PY", command: [sleep, "3600"], restartPolicy: Always,
+    env: [{name: MIMIC_MESH, value: "on"}, {name: MIMIC_MESH_TLS, value: "off"}]}]
   containers: [{name: app, image: "$PY", command: [sleep, "3600"], resources: {requests: {cpu: 1m}}}]
 ---
 apiVersion: v1
