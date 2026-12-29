@@ -246,7 +246,55 @@ pub fn detect_gitops_owner(
     labels: &BTreeMap<String, String>,
     annotations: &BTreeMap<String, String>,
 ) -> Option<GitOpsOwner> {
-    let _ = (labels, annotations);
+    if let Some(v) = annotations
+        .get("argocd.argoproj.io/tracking-id")
+        .or_else(|| labels.get("argocd.argoproj.io/instance"))
+        .or_else(|| annotations.get("argocd.argoproj.io/instance"))
+        .filter(|v| !v.trim().is_empty())
+    {
+        return Some(GitOpsOwner {
+            kind: "argocd".to_string(),
+            reference: v.trim().to_string(),
+        });
+    }
+    if let Some(v) = labels
+        .get("kustomize.toolkit.fluxcd.io/name")
+        .or_else(|| labels.get("helm.toolkit.fluxcd.io/name"))
+        .filter(|v| !v.trim().is_empty())
+    {
+        return Some(GitOpsOwner {
+            kind: "flux".to_string(),
+            reference: v.trim().to_string(),
+        });
+    }
+    if let Some(v) = annotations
+        .get("meta.helm.sh/release-name")
+        .filter(|v| !v.trim().is_empty())
+    {
+        return Some(GitOpsOwner {
+            kind: "helm".to_string(),
+            reference: v.trim().to_string(),
+        });
+    }
+    if labels
+        .get("app.kubernetes.io/managed-by")
+        .is_some_and(|v| v.eq_ignore_ascii_case("helm"))
+    {
+        return Some(GitOpsOwner {
+            kind: "helm".to_string(),
+            reference: "helm".to_string(),
+        });
+    }
+    if let Some(v) = labels
+        .get("mimic.platform.io/managed-by")
+        .or_else(|| annotations.get("mimic.platform.io/managed-by"))
+        .filter(|v| !v.trim().is_empty())
+    {
+        return Some(GitOpsOwner {
+            kind: "custom".to_string(),
+            reference: v.trim().to_string(),
+        });
+    }
     None
 }
 
@@ -314,16 +362,75 @@ pub enum MutationDecision {
 /// Evaluates a delegation request purely (no I/O, no wall clock).
 pub fn evaluate_delegation(
     principal: &Principal,
+    target_namespace: &str,
     request: &DelegationRequest,
     workload: Option<&WorkloadSnapshot>,
     now_ms: u64,
     max_duration_secs: u64,
 ) -> MutationDecision {
-    let _ = (principal, request, workload, now_ms, max_duration_secs);
-    MutationDecision::Denied {
-        status: 500,
-        outcome: "invalid",
+    if !principal.role.can_write() {
+        return MutationDecision::Denied {
+            status: 403,
+            outcome: "read_only_identity",
+        };
     }
+    if !principal.can_mutate(target_namespace) {
+        return MutationDecision::Denied {
+            status: 403,
+            outcome: "forbidden_namespace",
+        };
+    }
+    let Some(wl) = workload else {
+        return MutationDecision::Denied {
+            status: 404,
+            outcome: "not_found",
+        };
+    };
+    if !principal.can_mutate(&wl.namespace) {
+        return MutationDecision::Denied {
+            status: 403,
+            outcome: "forbidden_namespace",
+        };
+    }
+    let cap = max_duration_secs.clamp(1, MAX_ALLOWED_DURATION_SECS);
+    if request.duration_seconds == 0 || request.duration_seconds > cap {
+        return MutationDecision::Denied {
+            status: 400,
+            outcome: "invalid_duration",
+        };
+    }
+    if request.action == DelegationAction::ModeOverride
+        && !matches!(request.mode.as_deref(), Some("none" | "discovery" | "mock"))
+    {
+        return MutationDecision::Denied {
+            status: 400,
+            outcome: "invalid",
+        };
+    }
+    let computed_expiry = now_ms.saturating_add(request.duration_seconds.saturating_mul(1_000));
+    let expires_at_ms = match request.expires_at_ms {
+        Some(explicit) if explicit <= now_ms => {
+            return MutationDecision::Denied {
+                status: 410,
+                outcome: "delegation_expired",
+            };
+        }
+        Some(explicit) => explicit.min(computed_expiry),
+        None => computed_expiry,
+    };
+    if wl.generation != request.expected_generation {
+        return MutationDecision::Denied {
+            status: 409,
+            outcome: "stale_revision",
+        };
+    }
+    if let Some(owner) = detect_gitops_owner(&wl.labels, &wl.annotations) {
+        return MutationDecision::GitOpsManaged {
+            owner,
+            expires_at_ms,
+        };
+    }
+    MutationDecision::Proposed { expires_at_ms }
 }
 
 /// Redacted structured audit record emitted for denials and mutation attempts (spec §7.5, #1003).
@@ -339,7 +446,85 @@ pub struct AuditRecord {
     pub reason: String,
 }
 
+fn valid_change_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_CHANGE_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Validates a caller-supplied `change_id` or derives a deterministic safe ID.
+pub fn sanitize_change_id(
+    candidate: Option<&str>,
+    namespace: &str,
+    deployment: &str,
+    action: &str,
+    now_ms: u64,
+) -> String {
+    if let Some(id) = candidate.map(str::trim).filter(|id| valid_change_id(id)) {
+        return id.to_string();
+    }
+    let digest = sha256_bytes(&format!("{now_ms}:{namespace}:{deployment}:{action}"));
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..6] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    format!("chg-{hex}")
+}
+
+/// Redacts bearer tokens, sensitive `key=value` / `key:value` pairs, and control characters from an audit reason.
+pub fn redact_reason(raw: Option<&str>) -> String {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let redactor = Redactor::new(std::iter::empty::<&str>());
+    let mut out = Vec::new();
+    let mut redact_next = false;
+    for token in text.split_whitespace() {
+        let cleaned: String = token.chars().filter(|c| !c.is_control()).collect();
+        if cleaned.is_empty() {
+            continue;
+        }
+        if redact_next {
+            out.push("<redacted>".to_string());
+            redact_next = false;
+            continue;
+        }
+        if cleaned.eq_ignore_ascii_case("bearer") || cleaned.eq_ignore_ascii_case("basic") {
+            out.push(cleaned);
+            redact_next = true;
+            continue;
+        }
+        if let Some((k, v)) = cleaned.split_once('=').or_else(|| cleaned.split_once(':')) {
+            let sep = if cleaned.contains('=') { '=' } else { ':' };
+            let key_ok = redactor.name_matches(k) || redactor.header_name_matches(k);
+            if key_ok || redact::value_placeholder(v).is_some() {
+                out.push(format!("{k}{sep}<redacted>"));
+                continue;
+            }
+        }
+        if redact::value_placeholder(&cleaned).is_some() {
+            out.push("<redacted>".to_string());
+        } else {
+            out.push(cleaned);
+        }
+    }
+    let joined = out.join(" ");
+    if joined.len() <= MAX_REASON_LEN {
+        joined
+    } else {
+        let mut end = MAX_REASON_LEN;
+        while !joined.is_char_boundary(end) {
+            end -= 1;
+        }
+        joined[..end].to_string()
+    }
+}
+
 /// Builds a sanitized, redacted audit record with a deterministic fallback `change_id`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_audit_record(
     principal: Option<&Principal>,
     namespace: &str,
@@ -350,27 +535,19 @@ pub fn build_audit_record(
     reason: Option<&str>,
     now_ms: u64,
 ) -> AuditRecord {
-    let _ = (
-        principal,
-        namespace,
-        deployment,
-        action,
-        outcome,
-        change_id,
-        reason,
-        now_ms,
-        redact::value_placeholder,
-        Redactor::new(std::iter::empty::<&str>()),
-    );
+    let (subject, role) = match principal {
+        Some(p) => (p.subject.clone(), p.role.as_str().to_string()),
+        None => ("anonymous".to_string(), "anonymous".to_string()),
+    };
     AuditRecord {
-        change_id: String::new(),
-        subject: String::new(),
-        role: String::new(),
-        namespace: String::new(),
-        deployment: String::new(),
-        action: String::new(),
-        outcome: String::new(),
-        reason: String::new(),
+        change_id: sanitize_change_id(change_id, namespace, deployment, action, now_ms),
+        subject,
+        role,
+        namespace: namespace.to_string(),
+        deployment: deployment.to_string(),
+        action: action.to_string(),
+        outcome: outcome.to_string(),
+        reason: redact_reason(reason),
     }
 }
 
@@ -458,10 +635,10 @@ mod tests {
             r#"[{"subject":"","role":"read_only","token":"t","namespaces":["shop"]}]"#,
             r#"[{"subject":"a","role":"read_only","token":"t","namespaces":["*","shop"]}]"#,
         ];
-        for raw in cases {
+        for (i, raw) in cases.iter().enumerate() {
             assert!(
                 AuthzPolicy::from_json(raw).is_err(),
-                "expected invalid policy error for: {raw}"
+                "expected invalid policy error for case {i}"
             );
         }
     }
@@ -480,7 +657,10 @@ mod tests {
         assert_eq!(owner.kind, "argocd");
         annotations.clear();
 
-        labels.insert("kustomize.toolkit.fluxcd.io/name".to_string(), "apps".to_string());
+        labels.insert(
+            "kustomize.toolkit.fluxcd.io/name".to_string(),
+            "apps".to_string(),
+        );
         let owner = detect_gitops_owner(&labels, &annotations).expect("flux");
         assert_eq!(owner.kind, "flux");
         labels.clear();
@@ -490,12 +670,18 @@ mod tests {
         assert_eq!(owner.kind, "helm");
         annotations.clear();
 
-        labels.insert("app.kubernetes.io/managed-by".to_string(), "Helm".to_string());
+        labels.insert(
+            "app.kubernetes.io/managed-by".to_string(),
+            "Helm".to_string(),
+        );
         let owner = detect_gitops_owner(&labels, &annotations).expect("helm label");
         assert_eq!(owner.kind, "helm");
         labels.clear();
 
-        labels.insert("mimic.platform.io/managed-by".to_string(), "gitops-bot".to_string());
+        labels.insert(
+            "mimic.platform.io/managed-by".to_string(),
+            "gitops-bot".to_string(),
+        );
         let owner = detect_gitops_owner(&labels, &annotations).expect("custom managed-by");
         assert_eq!(owner.kind, "custom");
         assert_eq!(owner.reference, "gitops-bot");
@@ -515,7 +701,7 @@ mod tests {
         let now_ms = 1_000_000;
 
         assert_eq!(
-            evaluate_delegation(&ro, &base_req(), Some(&wl), now_ms, 3600),
+            evaluate_delegation(&ro, "shop", &base_req(), Some(&wl), now_ms, 3600),
             MutationDecision::Denied {
                 status: 403,
                 outcome: "read_only_identity",
@@ -525,7 +711,15 @@ mod tests {
         let mut other_ns = wl.clone();
         other_ns.namespace = "billing".to_string();
         assert_eq!(
-            evaluate_delegation(&op, &base_req(), Some(&other_ns), now_ms, 3600),
+            evaluate_delegation(&op, "billing", &base_req(), Some(&other_ns), now_ms, 3600),
+            MutationDecision::Denied {
+                status: 403,
+                outcome: "forbidden_namespace",
+            }
+        );
+        // Must deny forbidden namespace before revealing whether the workload exists.
+        assert_eq!(
+            evaluate_delegation(&op, "billing", &base_req(), None, now_ms, 3600),
             MutationDecision::Denied {
                 status: 403,
                 outcome: "forbidden_namespace",
@@ -535,7 +729,7 @@ mod tests {
         let mut bad_dur = base_req();
         bad_dur.duration_seconds = 3601;
         assert_eq!(
-            evaluate_delegation(&op, &bad_dur, Some(&wl), now_ms, 3600),
+            evaluate_delegation(&op, "shop", &bad_dur, Some(&wl), now_ms, 3600),
             MutationDecision::Denied {
                 status: 400,
                 outcome: "invalid_duration",
@@ -545,7 +739,7 @@ mod tests {
         let mut expired = base_req();
         expired.expires_at_ms = Some(now_ms - 1);
         assert_eq!(
-            evaluate_delegation(&op, &expired, Some(&wl), now_ms, 3600),
+            evaluate_delegation(&op, "shop", &expired, Some(&wl), now_ms, 3600),
             MutationDecision::Denied {
                 status: 410,
                 outcome: "delegation_expired",
@@ -555,7 +749,7 @@ mod tests {
         let mut stale = base_req();
         stale.expected_generation = 3;
         assert_eq!(
-            evaluate_delegation(&op, &stale, Some(&wl), now_ms, 3600),
+            evaluate_delegation(&op, "shop", &stale, Some(&wl), now_ms, 3600),
             MutationDecision::Denied {
                 status: 409,
                 outcome: "stale_revision",
@@ -563,7 +757,7 @@ mod tests {
         );
 
         assert_eq!(
-            evaluate_delegation(&op, &base_req(), None, now_ms, 3600),
+            evaluate_delegation(&op, "shop", &base_req(), None, now_ms, 3600),
             MutationDecision::Denied {
                 status: 404,
                 outcome: "not_found",
@@ -575,8 +769,11 @@ mod tests {
             "argocd.argoproj.io/instance".to_string(),
             "shop-prod".to_string(),
         );
-        match evaluate_delegation(&op, &base_req(), Some(&managed), now_ms, 3600) {
-            MutationDecision::GitOpsManaged { owner, expires_at_ms } => {
+        match evaluate_delegation(&op, "shop", &base_req(), Some(&managed), now_ms, 3600) {
+            MutationDecision::GitOpsManaged {
+                owner,
+                expires_at_ms,
+            } => {
                 assert_eq!(owner.kind, "argocd");
                 assert_eq!(expires_at_ms, now_ms + 300_000);
             }
@@ -584,7 +781,7 @@ mod tests {
         }
 
         assert_eq!(
-            evaluate_delegation(&op, &base_req(), Some(&wl), now_ms, 3600),
+            evaluate_delegation(&op, "shop", &base_req(), Some(&wl), now_ms, 3600),
             MutationDecision::Proposed {
                 expires_at_ms: now_ms + 300_000,
             }
