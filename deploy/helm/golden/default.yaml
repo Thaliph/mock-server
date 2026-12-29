@@ -10710,12 +10710,13 @@ spec:
                   type: object
                   properties:
                     slowStart:
-                      description: Slow start window of new endpoints, `<n>s`, 0s to 3600s; `0s` disables. Default 30s.
+                      description: Slow start window of new endpoints, a duration such as 90s or 1m30s, 0s to 1h; `0s` disables. Default 30s.
                       type: string
-                      pattern: '^[0-9]{1,4}s$'
+                      maxLength: 18
+                      pattern: '^([0-9]{1,5}(h|m|s)){1,3}$'
                   x-kubernetes-validations:
-                    - rule: "!has(self.slowStart) || int(self.slowStart.replace('s', '')) <= 3600"
-                      message: "loadBalancer.slowStart is at most 3600s"
+                    - rule: "!has(self.slowStart) || duration(self.slowStart) <= duration('1h')"
+                      message: "loadBalancer.slowStart is at most 1h"
                 retries:
                   description: >-
                     Retries after the first try, 0 to 10; `0` disables retries and the fallback to the ClusterIP.
@@ -10741,11 +10742,12 @@ spec:
                       minimum: 0
                       maximum: 1000
                     window:
-                      description: Length of the window, `<n>s`, 1s to 60s. Default 10s.
+                      description: Length of the window, a duration such as 30s or 1m, 1s to 60s. Default 10s.
                       type: string
-                      pattern: '^[0-9]{1,2}s$'
+                      maxLength: 18
+                      pattern: '^([0-9]{1,5}(h|m|s)){1,3}$'
                   x-kubernetes-validations:
-                    - rule: "!has(self.window) || (int(self.window.replace('s', '')) >= 1 && int(self.window.replace('s', '')) <= 60)"
+                    - rule: "!has(self.window) || (duration(self.window) >= duration('1s') && duration(self.window) <= duration('60s'))"
                       message: "retryBudget.window is 1s to 60s"
                 outlierDetection:
                   description: >-
@@ -10764,16 +10766,17 @@ spec:
                       minimum: 0
                       maximum: 100
                     baseEjectionTime:
-                      description: Time of the first ejection of an endpoint, `<n>s`, 1s to 300s; doubles for each next one. Default 30s.
+                      description: Time of the first ejection of an endpoint, a duration such as 90s or 1m30s, 1s to 300s; doubles for each next one. Default 30s.
                       type: string
-                      pattern: '^[0-9]{1,3}s$'
+                      maxLength: 18
+                      pattern: '^([0-9]{1,5}(h|m|s)){1,3}$'
                     maxEjectionPercent:
                       description: Share of the endpoints that may be ejected at once, rounded down, 0 to 100; `0` turns ejection off. Default 50.
                       type: integer
                       minimum: 0
                       maximum: 100
                   x-kubernetes-validations:
-                    - rule: "!has(self.baseEjectionTime) || (int(self.baseEjectionTime.replace('s', '')) >= 1 && int(self.baseEjectionTime.replace('s', '')) <= 300)"
+                    - rule: "!has(self.baseEjectionTime) || (duration(self.baseEjectionTime) >= duration('1s') && duration(self.baseEjectionTime) <= duration('300s'))"
                       message: "outlierDetection.baseEjectionTime is 1s to 300s"
                 circuitBreaker:
                   description: >-
@@ -11038,12 +11041,13 @@ spec:
                   type: object
                   properties:
                     slowStart:
-                      description: Slow start window of new endpoints, `<n>s`, 0s to 3600s; `0s` disables. Default 30s.
+                      description: Slow start window of new endpoints, a duration such as 90s or 1m30s, 0s to 1h; `0s` disables. Default 30s.
                       type: string
-                      pattern: '^[0-9]{1,4}s$'
+                      maxLength: 18
+                      pattern: '^([0-9]{1,5}(h|m|s)){1,3}$'
                   x-kubernetes-validations:
-                    - rule: "!has(self.slowStart) || int(self.slowStart.replace('s', '')) <= 3600"
-                      message: "loadBalancer.slowStart is at most 3600s"
+                    - rule: "!has(self.slowStart) || duration(self.slowStart) <= duration('1h')"
+                      message: "loadBalancer.slowStart is at most 1h"
                 retries:
                   description: >-
                     Retries after the first try, 0 to 10; `0` disables retries and the fallback to the ClusterIP.
@@ -11069,11 +11073,12 @@ spec:
                       minimum: 0
                       maximum: 1000
                     window:
-                      description: Length of the window, `<n>s`, 1s to 60s. Default 10s.
+                      description: Length of the window, a duration such as 30s or 1m, 1s to 60s. Default 10s.
                       type: string
-                      pattern: '^[0-9]{1,2}s$'
+                      maxLength: 18
+                      pattern: '^([0-9]{1,5}(h|m|s)){1,3}$'
                   x-kubernetes-validations:
-                    - rule: "!has(self.window) || (int(self.window.replace('s', '')) >= 1 && int(self.window.replace('s', '')) <= 60)"
+                    - rule: "!has(self.window) || (duration(self.window) >= duration('1s') && duration(self.window) <= duration('60s'))"
                       message: "retryBudget.window is 1s to 60s"
                 outlierDetection:
                   description: >-
@@ -11092,16 +11097,17 @@ spec:
                       minimum: 0
                       maximum: 100
                     baseEjectionTime:
-                      description: Time of the first ejection of an endpoint, `<n>s`, 1s to 300s; doubles for each next one. Default 30s.
+                      description: Time of the first ejection of an endpoint, a duration such as 90s or 1m30s, 1s to 300s; doubles for each next one. Default 30s.
                       type: string
-                      pattern: '^[0-9]{1,3}s$'
+                      maxLength: 18
+                      pattern: '^([0-9]{1,5}(h|m|s)){1,3}$'
                     maxEjectionPercent:
                       description: Share of the endpoints that may be ejected at once, rounded down, 0 to 100; `0` turns ejection off. Default 50.
                       type: integer
                       minimum: 0
                       maximum: 100
                   x-kubernetes-validations:
-                    - rule: "!has(self.baseEjectionTime) || (int(self.baseEjectionTime.replace('s', '')) >= 1 && int(self.baseEjectionTime.replace('s', '')) <= 300)"
+                    - rule: "!has(self.baseEjectionTime) || (duration(self.baseEjectionTime) >= duration('1s') && duration(self.baseEjectionTime) <= duration('300s'))"
                       message: "outlierDetection.baseEjectionTime is 1s to 300s"
                 circuitBreaker:
                   description: >-

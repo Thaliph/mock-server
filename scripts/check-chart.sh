@@ -1109,15 +1109,16 @@ mc=$(yq 'select(.kind == "CustomResourceDefinition" and .metadata.name == "mimic
   || fail "msh_15: the MimicConfig CRD is not kept on uninstall"
 [[ $(printf '%s\n' "$mc" | yq -o=json -I=0 '.spec.versions[0] | [.name, .served, .storage, .subresources]') == '["v1alpha1",true,true,{"status":{}}]' ]] \
   || fail "msh_15: the MimicConfig CRD is not v1alpha1 with a status subresource"
+mc_duration='^([0-9]{1,5}(h|m|s)){1,3}$' # the durations of CRV-02 (§7.16)
 mc_spec=$(printf '%s\n' "$mc" | yq '.spec.versions[0].schema.openAPIV3Schema.properties.spec')
 [[ $(printf '%s\n' "$mc_spec" | yq -o=json -I=0 '[.properties.targetRefs.minItems, .properties.targetRefs.maxItems, .properties.destinations.maxItems]') == '[1,16,256]' ]] \
   || fail "msh_15: targetRefs is not 1 to 16 or destinations is not at most 256"
 [[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.mesh.properties.enabled.default') == true ]] \
   || fail "msh_15: mesh.enabled does not default to true"
-[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.loadBalancer.properties.slowStart.type') == string ]] \
-  || fail "msh_15: no loadBalancer.slowStart"
-[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.loadBalancer["x-kubernetes-validations"][0].rule') == "!has(self.slowStart) || int(self.slowStart.replace('s', '')) <= 3600" ]] \
-  || fail "msh_15: loadBalancer.slowStart is not bounded to 3600s by CEL"
+[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.loadBalancer.properties.slowStart | .type + " " + .pattern') == "string $mc_duration" ]] \
+  || fail "msh_15: loadBalancer.slowStart is not a duration of one to three parts"
+[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.loadBalancer["x-kubernetes-validations"][0].rule') == "!has(self.slowStart) || duration(self.slowStart) <= duration('1h')" ]] \
+  || fail "msh_15: loadBalancer.slowStart is not bounded to 1h by CEL"
 cel=$(printf '%s\n' "$mc_spec" | yq -r '[.properties.targetRefs.items["x-kubernetes-validations"][].rule, .["x-kubernetes-validations"][].rule] | join("\n")')
 for rule in '!has(self.namespace)' "!has(self.destinations) || self.targetRefs.exists(t, t.kind == 'Deployment')" \
   "!has(self.mesh) || self.targetRefs.exists(t, t.kind == 'Deployment')" "!has(self.loadBalancer) || self.targetRefs.exists(t, t.kind == 'Service')"; do
@@ -1132,9 +1133,9 @@ echo "msh_15: the MimicConfig CRD is kept, has a status subresource, bounded fie
   || fail "rty_47: retryBudget.percent is not an integer of 0 to 100"
 [[ $(printf '%s\n' "$mc_spec" | yq -o=json -I=0 '.properties.retryBudget.properties.minPerSecond | [.type, .minimum, .maximum]') == '["integer",0,1000]' ]] \
   || fail "rty_47: retryBudget.minPerSecond is not an integer of 0 to 1000"
-[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.retryBudget.properties.window | .type + " " + .pattern') == 'string ^[0-9]{1,2}s$' ]] \
-  || fail "rty_47: retryBudget.window is not a <n>s string"
-[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.retryBudget["x-kubernetes-validations"][0].rule') == "!has(self.window) || (int(self.window.replace('s', '')) >= 1 && int(self.window.replace('s', '')) <= 60)" ]] \
+[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.retryBudget.properties.window | .type + " " + .pattern') == "string $mc_duration" ]] \
+  || fail "rty_47: retryBudget.window is not a duration of one to three parts"
+[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.retryBudget["x-kubernetes-validations"][0].rule') == "!has(self.window) || (duration(self.window) >= duration('1s') && duration(self.window) <= duration('60s'))" ]] \
   || fail "rty_47: retryBudget.window is not bounded to 1s to 60s by CEL"
 cel=$(printf '%s\n' "$mc_spec" | yq -r '[.["x-kubernetes-validations"][].rule] | join("\n")')
 for rule in "!has(self.retries) || self.targetRefs.exists(t, t.kind == 'Service')" \
@@ -1149,9 +1150,9 @@ for f in "consecutiveFailures 1 100" "consecutive5xx 0 100" "maxEjectionPercent 
   [[ $(printf '%s\n' "$mc_spec" | yq -o=json -I=0 ".properties.outlierDetection.properties.$name | [.type, .minimum, .maximum]") == "[\"integer\",$min,$max]" ]] \
     || fail "cbr_04: outlierDetection.$name is not an integer of $min to $max"
 done
-[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.outlierDetection.properties.baseEjectionTime | .type + " " + .pattern') == 'string ^[0-9]{1,3}s$' ]] \
-  || fail "cbr_04: outlierDetection.baseEjectionTime is not a <n>s string"
-[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.outlierDetection["x-kubernetes-validations"][0].rule') == "!has(self.baseEjectionTime) || (int(self.baseEjectionTime.replace('s', '')) >= 1 && int(self.baseEjectionTime.replace('s', '')) <= 300)" ]] \
+[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.outlierDetection.properties.baseEjectionTime | .type + " " + .pattern') == "string $mc_duration" ]] \
+  || fail "cbr_04: outlierDetection.baseEjectionTime is not a duration of one to three parts"
+[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.outlierDetection["x-kubernetes-validations"][0].rule') == "!has(self.baseEjectionTime) || (duration(self.baseEjectionTime) >= duration('1s') && duration(self.baseEjectionTime) <= duration('300s'))" ]] \
   || fail "cbr_04: outlierDetection.baseEjectionTime is not bounded to 1s to 300s by CEL"
 for name in maxRequests maxConnections; do
   [[ $(printf '%s\n' "$mc_spec" | yq -o=json -I=0 ".properties.circuitBreaker.properties.$name | [.type, .minimum, .maximum]") == '["integer",1,100000]' ]] \

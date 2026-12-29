@@ -144,9 +144,15 @@ pub(crate) fn text(value: &Value, field: &str) -> Option<String> {
     value.get(field)?.as_str().map(str::to_string)
 }
 
-/// `<n>s` as seconds; anything else is not set.
-fn seconds(value: &str) -> Option<u32> {
-    value.strip_suffix('s')?.parse().ok()
+/// A duration of a `MimicConfig` in seconds: one to three `<1 to 5 digits><h|m|s>` parts (spec
+/// §7.16). None for each other value.
+fn seconds(value: &Value) -> Option<u32> {
+    let text = value.as_str()?;
+    let parts = text.bytes().filter(u8::is_ascii_alphabetic).count();
+    if parts > 3 || text.contains("ms") {
+        return None;
+    }
+    u32::try_from(duration_ms(text)? / 1000).ok()
 }
 
 /// An integer field the object sets: a value that is not a `u32` (a string, a negative
@@ -228,27 +234,24 @@ pub fn config(object: &DynamicObject) -> Option<(Key, Config)> {
             .and_then(|m| m.get("enabled"))
             .and_then(Value::as_bool),
         mesh_tls: None,
+        // Not a duration: over the bound, so that `validate` refuses the object (CRV-02). 0 is
+        // valid here.
         slow_start: spec
             .get("loadBalancer")
             .and_then(|l| l.get("slowStart"))
-            .and_then(Value::as_str)
-            .and_then(seconds),
+            .map(|s| seconds(s).unwrap_or(u32::MAX)),
         retries: spec.get("retries").map(bounded),
         retry_budget: spec.get("retryBudget").map(|b| RetryBudgetSpec {
             percent: b.get("percent").map(bounded),
             min_per_second: b.get("minPerSecond").map(bounded),
-            // Not `<n>s`: 0, which `validate` refuses (RTY-46).
-            window_seconds: b
-                .get("window")
-                .map(|w| w.as_str().and_then(seconds).unwrap_or(0)),
+            // Not a duration: 0, which `validate` refuses (RTY-46).
+            window_seconds: b.get("window").map(|w| seconds(w).unwrap_or(0)),
         }),
         outlier_detection: spec.get("outlierDetection").map(|o| OutlierSpec {
             consecutive_failures: o.get("consecutiveFailures").map(bounded),
             consecutive_5xx: o.get("consecutive5xx").map(bounded),
-            // Not `<n>s`: 0, which `validate` refuses (CBR-03).
-            base_ejection_seconds: o
-                .get("baseEjectionTime")
-                .map(|t| t.as_str().and_then(seconds).unwrap_or(0)),
+            // Not a duration: 0, which `validate` refuses (CBR-03).
+            base_ejection_seconds: o.get("baseEjectionTime").map(|t| seconds(t).unwrap_or(0)),
             max_ejection_percent: o.get("maxEjectionPercent").map(bounded),
         }),
         circuit_breaker: spec.get("circuitBreaker").map(|b| BreakerSpec {
