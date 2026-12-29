@@ -12,7 +12,7 @@ use axum::extract::{ConnectInfo, MatchedPath, Path, RawQuery, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use futures::{StreamExt, TryStreamExt};
 use mimic_core::asset::{AssetFile, Source};
 use mimic_core::discovery::egress::{EgressSet, FORMAT};
@@ -21,6 +21,7 @@ use mimic_core::discovery::redact::Redactor;
 use mimic_core::discovery::report::{Direction, Report};
 use mimic_core::load::summary::Summary as LoadSummary;
 use mimic_core::mock::valid_asset_digest;
+use mimic_core::ui::authz::Principal;
 use mimic_core::ui::map::{Call as MapCall, Limits as MapLimits, Source as MapSource};
 use mimic_runtime::config::{ConfigError, Env};
 use prometheus_client::metrics::counter::Counter;
@@ -38,6 +39,7 @@ use crate::store::{Half, PinError, PinOutcome, ReadError, Store, Summary, keys, 
 
 pub(crate) mod asset_import;
 mod assets;
+pub(crate) mod mutations;
 pub(crate) mod yaml;
 
 /// `MIMIC_ENVIRONMENT` (spec §10.2): a DNS-1123 label, or absent. The error repeats no value.
@@ -110,6 +112,8 @@ pub struct UiMetrics {
     skipped: Family<Labels, Counter>,
     /// `mimic_asset_transfers_total{direction,result}` (spec §9, #709).
     transfers: Family<Labels, Counter>,
+    /// `mimic_ui_audit_events_total{role,outcome}` (spec §9, #1003).
+    audit: Family<Labels, Counter>,
 }
 
 impl Default for UiMetrics {
@@ -119,6 +123,7 @@ impl Default for UiMetrics {
             renders: Family::new_with_constructor(render_histogram),
             skipped: Family::default(),
             transfers: Family::default(),
+            audit: Family::default(),
         }
     }
 }
@@ -146,6 +151,11 @@ impl UiMetrics {
             "asset_transfers",
             "Answers of the export and import routes of mock asset files",
             metrics.transfers.clone(),
+        );
+        registry.register(
+            "ui_audit_events",
+            "Authorization denials and mutation API audit events",
+            metrics.audit.clone(),
         );
         metrics
     }
@@ -352,6 +362,11 @@ fn build_with_limits(
             ASSET_FILE,
             get(export_asset).put(asset_import::import_asset),
         )
+        .route(mutations::DELEGATION_ROUTE, post(mutations::delegate))
+        .layer(middleware::from_fn_with_state(
+            ui.clone(),
+            mutations::authz_gate,
+        ))
         .layer(middleware::from_fn(loopback_only))
         .layer(middleware::from_fn_with_state(ui.clone(), count))
         .layer(middleware::from_fn(security_headers))
@@ -438,6 +453,7 @@ async fn loopback_only(
             let allow = match route.as_deref() {
                 Some("/v1/workloads/{namespace}/{deployment}/assets") => "GET, HEAD, POST",
                 Some(ASSET_FILE) => "GET, HEAD, PUT",
+                Some(mutations::DELEGATION_ROUTE) => "POST",
                 _ => "GET, HEAD",
             };
             response
@@ -534,7 +550,10 @@ fn object(summary: &Summary) -> Map<String, Value> {
     map
 }
 
-async fn list(State(Ui { store, metrics, .. }): State<Ui>) -> Result<Json, ReadError> {
+async fn list(
+    State(Ui { store, metrics, .. }): State<Ui>,
+    principal: Option<axum::Extension<Principal>>,
+) -> Result<Json, ReadError> {
     let (summaries, skipped) = store.list().await?;
     metrics
         .skipped
@@ -542,6 +561,11 @@ async fn list(State(Ui { store, metrics, .. }): State<Ui>) -> Result<Json, ReadE
         .inc_by(skipped);
     let workloads: Vec<Value> = summaries
         .iter()
+        .filter(|summary| {
+            principal
+                .as_ref()
+                .is_none_or(|p| p.0.can_read(&summary.namespace))
+        })
         .map(|summary| Value::Object(object(summary)))
         .collect();
     Ok(Json(json!({ "workloads": workloads })))
@@ -549,10 +573,18 @@ async fn list(State(Ui { store, metrics, .. }): State<Ui>) -> Result<Json, ReadE
 
 /// Every deployment the watched mimic resources name, with its mode (spec §7.5): from the
 /// cache, never from Valkey.
-async fn overview(State(Ui { resources, .. }): State<Ui>) -> Json {
+async fn overview(
+    State(Ui { resources, .. }): State<Ui>,
+    principal: Option<axum::Extension<Principal>>,
+) -> Json {
     let workloads: Vec<Value> = resources
         .overview()
         .into_iter()
+        .filter(|o| {
+            principal
+                .as_ref()
+                .is_none_or(|p| p.0.can_read(&o.namespace))
+        })
         .map(|o| {
             let resources: Vec<Value> = o
                 .resources
@@ -968,6 +1000,7 @@ async fn map(
     State(ui): State<Ui>,
     matched: MatchedPath,
     RawQuery(query): RawQuery,
+    principal: Option<axum::Extension<Principal>>,
 ) -> Result<Response, ReadError> {
     let svg = match query.as_deref() {
         None => false,
@@ -975,7 +1008,11 @@ async fn map(
         Some(_) => return Err(ReadError::Name),
     };
     let started = Instant::now();
-    let (summaries, skipped) = ui.store.list().await?;
+    let (mut summaries, skipped) = ui.store.list().await?;
+    let principal = principal.map(|axum::Extension(p)| p);
+    if let Some(ref p) = principal {
+        summaries.retain(|s| p.can_read(&s.namespace));
+    }
     ui.metrics
         .skipped
         .get_or_create(&labels(&[("reason", "meta-unreadable")]))
@@ -998,13 +1035,40 @@ async fn map(
     let unreadable_meta = usize::try_from(skipped).unwrap_or(usize::MAX);
     let body = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let map = mimic_core::ui::map::build_with_diagnostics(
+        let mut map = mimic_core::ui::map::build_with_diagnostics(
             &sources,
             published.as_deref().map(|p| &p.snapshot),
             &limits,
             unread,
             unreadable_meta,
         );
+        if let Some(ref p) = principal {
+            let allowed_in_ns: BTreeSet<String> = map
+                .nodes
+                .iter()
+                .filter(|n| {
+                    n.kind != mimic_core::ui::map::Kind::External && p.can_read(&n.namespace)
+                })
+                .map(|n| n.id.clone())
+                .collect();
+            map.edges.retain(|e| {
+                allowed_in_ns.contains(&e.from)
+                    && (allowed_in_ns.contains(&e.to) || e.to.starts_with("ext:"))
+            });
+            let referenced_ext: BTreeSet<&str> = map
+                .edges
+                .iter()
+                .filter(|e| e.to.starts_with("ext:"))
+                .map(|e| e.to.as_str())
+                .collect();
+            map.nodes.retain(|n| {
+                if n.kind == mimic_core::ui::map::Kind::External {
+                    referenced_ext.contains(n.id.as_str())
+                } else {
+                    allowed_in_ns.contains(&n.id)
+                }
+            });
+        }
         if svg { map.to_svg() } else { map.to_json() }
     })
     .await

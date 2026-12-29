@@ -2759,6 +2759,48 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
     (`YYYY-MM-DDTHH:MM:SS.sssZ`, a longer fraction is cut). So the canonical `source` is at most
     467 bytes. `source` is a claim: the controller does not verify it (§11.1).
 
+  - *Per-namespace authorization and gated mutation API boundary* (#1003, `mimic-core` `ui::authz`).
+    The explorer API stays read-only with minimal RBAC. Any write capability stays behind a separate
+    versioned route with its own authorization, expiry, revision, GitOps, and audit checks.
+    - When `MIMIC_UI_AUTHZ_POLICY` is unset, the existing loopback explorer behavior does not change.
+    - When `MIMIC_UI_AUTHZ_POLICY` is set, it holds a JSON array of identities
+      `{"subject", "role", "token", "namespaces"}`. `role` is `read_only`, `grafana`, or `operator`.
+      `namespaces` is `["*"]` or a non-empty list of DNS-1123 labels. Empty tokens and duplicate
+      tokens exit `2` at start. The controller keeps only the SHA-256 digest of each token and
+      compares digests in constant time.
+    - With a policy set, each `/v1/*` request requires `Authorization: Bearer <token>`. A missing
+      or invalid token returns `401` `{"error": "unauthorized"}`.
+    - `read_only` and `grafana` identities can read (`GET`/`HEAD`) only their allowed namespaces.
+      A direct route for a forbidden namespace returns `403` `{"error": "forbidden_namespace"}`.
+      `GET /v1/workloads`, `GET /v1/resources`, and `GET /v1/map` filter their inputs and outputs
+      to the allowed namespaces only.
+    - `read_only` and `grafana` identities are refused on `POST /v1/workloads/<ns>/<dep>/assets`,
+      `PUT /v1/workloads/<ns>/<dep>/assets/<sha256>`, and any route under `/v1/mutations/v1/` with
+      `403` `{"error": "read_only_identity"}`, and each refusal writes a redacted audit event.
+    - `POST /v1/mutations/v1/workloads/<ns>/<dep>/delegations` is disabled by default
+      (`MIMIC_MUTATION_API=false`) and returns `403` `{"error": "mutation_disabled"}`. Enabling
+      `MIMIC_MUTATION_API=true` without `MIMIC_UI_AUTHZ_POLICY` exits `2` at start.
+    - When enabled, the delegation route checks CSRF (`Origin`, `Sec-Fetch-Site`,
+      `Content-Type: application/json`), caps the body at 8 KiB (`413`), authenticates an `operator`
+      identity authorized for `<ns>` (`401`/`403`), requires `duration_seconds` in
+      `1..=MIMIC_MUTATION_MAX_DURATION` (default `3600`, max `86400`; `400`
+      `{"error": "invalid_duration"}`), rejects an `expires_at` in the past (`410`
+      `{"error": "delegation_expired"}`), requires `expected_generation` equal to the cached
+      `MimicWorkload` generation (`409` `{"error": "stale_revision"}`), and checks GitOps ownership
+      labels and annotations (`argocd.argoproj.io/tracking-id`, `argocd.argoproj.io/instance`,
+      `kustomize.toolkit.fluxcd.io/name`, `helm.toolkit.fluxcd.io/name`,
+      `meta.helm.sh/release-name`, `app.kubernetes.io/managed-by: Helm`,
+      `mimic.platform.io/managed-by`).
+    - For a GitOps-managed workload, the route returns `409`
+      `{"error": "gitops_managed", "owner": "<owner>", "proposal": "<YAML>", "change_id": "<id>"}`.
+      For a non-GitOps workload, it returns `200`
+      `{"status": "proposed", "change_id": "<id>", "expires_at": "<RFC 3339>", "proposal": "<YAML>"}`.
+      The controller never writes `MimicWorkload` specs and gains no write RBAC on `mimicworkloads`.
+    - Every mutation attempt (proposed or rejected) and every denied write returns
+      `X-Mimic-Change-Id: <id>`, writes one structured audit log `"mutation api audit"` with
+      `change_id` and `reason` redacted through `mimic_core::discovery::redact::Redactor` (never a
+      bearer token or traffic secret), and increments `mimic_ui_audit_events_total{role,outcome}`.
+
   `404` for a deployment without data, `400` for a name that is not DNS-1123, `503` while
   Valkey is unavailable. A timestamp beyond year 9999 is shown as `9999-12-31T23:59:59.999Z`.
   `GET` routes read only and never delete: stored data leaves by expiry (§7.3).
@@ -8232,6 +8274,7 @@ random numbers it hands to the draw.
   | `mimic_status_deployment_reads_total` | counter (#606), reads of `deployments/status` by the status pass (§7.4 "Mode applied") | `result` (`ok`, `not_found`, `error`; `error` includes a read that stops after 10 s) |
 | `mimic_ui_requests_total` | counter (F6), answers of the UI listener (§7.5) | `route` (route pattern or `other`), `code` |
 | `mimic_ui_skipped_total` | counter, `/v1/workloads` entries left out of the list (§7.5) | `reason` (`meta-unreadable`: the `:meta` of the deployment does not parse; also logged) |
+| `mimic_ui_audit_events_total` | counter (#1003), authorization denials and mutation API audit events (§7.5) | `role` (`read_only`, `grafana`, `operator`, `anonymous`), `outcome` (`proposed`, `mutation_disabled`, `unauthorized`, `forbidden_namespace`, `read_only_identity`, `gitops_managed`, `stale_revision`, `delegation_expired`, `invalid_duration`, `not_found`, `invalid`, `csrf`, `media_type`, `too_large`) |
 | `mimic_ui_render_duration_seconds` | histogram (F6), parse and render of a stored report for `endpoints`, `openapi` and a document; buckets as `mimic_store_write_duration_seconds` | `route` |
 | `mimic_asset_transfers_total` | counter (#709), answers of the export (`GET` and `HEAD`) and import routes of §7.5, except the `400` for a bad name or digest. `result` is the WARN `reason` of §7.5, except `ok`, `exists`, `host`, `method` and `error` | `direction` (`export`, `import`), `result`: `ok`, `exists`, `host` (the `403` of the `Host` check: `export` for `GET` and `HEAD`, else `import`), `method` (`405`), `error` (the `500` of the import), and one value for each other refusal of §7.5 (`not_found`, `unreadable`, `redaction`, `csrf`, `media_type`, `import_disabled`, `not_synced`, `workload`, `too_large`, `busy`, `timeout`, `invalid`, `digest`, `limit`, `memory`, `unavailable`) |
 | `mimic_sidecar_api_egress_builds_total` | counter (F9, controller; the sidecar's pull metrics are `mimic_egress_*`), egress projections built (§7.7); `too_large` also counts a pull refused `507` before its build | `result` (`ok`, `too_large`, `unreadable`, `error`) |
@@ -13530,6 +13573,18 @@ and `baggage` as two field lines each. "Unchanged" means: for each name, the sam
 | TRC-06 | **E** (`scripts/e2e.sh`). Three applications with the OpenTelemetry SDK have a sidecar: `client` calls `shop` over HTTP, and `shop` calls `stock` over gRPC. Each application writes its spans to its log. <ul><li>In `discovery`, one trace has the 5 spans of a visit. Each span is the parent of the next one, and none has an error.</li><li>With `shop` in `mock`, also with no pod of `stock`, a trace ends in the gRPC client span of `shop`, with no error.</li><li>With `client` in `mock`, also with no pod of `shop`, a trace ends in the HTTP client span of `client`, with the status 200 and no error.</li></ul> |
 
 Not tested: Dynatrace OneAgent. It needs a tenant.
+
+### 12.63 UAZ — Explorer per-namespace authorization and mutation API boundary (#1003)
+
+The spec text is §7.5. Levels are as in §12.2.
+
+| ID | Criterion |
+|---|---|
+| UAZ-01 | **U** (`mimic-core` `ui::authz`). `AuthzPolicy::from_json` parses valid `read_only`, `grafana`, and `operator` identities with `["*"]` or DNS-1123 namespaces, stores SHA-256 token digests only (never plaintext in `Debug`), authenticates in constant time, and rejects empty tokens, duplicate tokens, unknown roles, invalid namespace names, and empty namespace lists. |
+| UAZ-02 | **U** (`mimic-core` `ui::authz`). `detect_gitops_owner` identifies Argo CD (`tracking-id`, `instance`), Flux (`kustomize.toolkit.fluxcd.io/name`, `helm.toolkit.fluxcd.io/name`), Helm (`meta.helm.sh/release-name`, `app.kubernetes.io/managed-by: Helm`), and `mimic.platform.io/managed-by`, and returns `None` when unmanaged. |
+| UAZ-03 | **U** (`mimic-core` `ui::authz`). `evaluate_delegation` refuses `read_only`/`grafana`, forbidden namespaces, out-of-range `duration_seconds`, expired `expires_at`, and stale `expected_generation`; returns a GitOps proposal decision for managed workloads and a proposed decision otherwise. `build_audit_record` preserves a safe `change_id` and redacts secrets in `reason` via `Redactor` without exposing tokens. |
+| UAZ-04 | **I** (controller UI router, Valkey, `ResourceCache`). With `MIMIC_UI_AUTHZ_POLICY` set, unauthenticated `/v1/*` requests return `401`. Restricted `read_only` and `grafana` identities get `403 forbidden_namespace` on direct cross-namespace routes, see only allowed namespaces on `/v1/workloads`, `/v1/resources`, and `/v1/map`, and get `403 read_only_identity` (audited) on `POST/PUT …/assets` and `/v1/mutations/v1/…`. Without `MIMIC_UI_AUTHZ_POLICY`, default loopback behavior is unchanged. |
+| UAZ-05 | **I** (controller UI router, `ResourceCache`) and **C** (`rbac.yaml`). The mutation route returns `403 mutation_disabled` when `MIMIC_MUTATION_API=false`, `409 gitops_managed` with a deterministic YAML `proposal` and `X-Mimic-Change-Id` for GitOps-managed workloads, `409 stale_revision` for mismatched `expected_generation`, `410 delegation_expired` for past `expires_at`, `400 invalid_duration` when out of bounds, and `200 proposed` for valid non-GitOps requests. Audit logs redact secrets in `reason` and preserve `change_id`. Controller `ClusterRole` retains no write verb on `mimicworkloads`. |
 
 ## 13. Test strategy
 
