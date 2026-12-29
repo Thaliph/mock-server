@@ -360,6 +360,9 @@ impl Fx {
             spec: TestSpec {
                 concurrency: 10,
                 rate: None,
+                model: mimic_core::load::schedule::LoadModel::Closed,
+                model_raw: None,
+                max_consecutive_refusals: None,
                 duration_ms: 60_000,
                 ramp_up_ms: 0,
                 timeout_ms: 10_000,
@@ -1843,4 +1846,91 @@ async fn ldt_22_strict_isolation_aborts_running_test_on_egress_violation() {
         f.cluster.deleted.lock().unwrap().contains(&job),
         "generator Job must be deleted on IsolationViolation abort"
     );
+}
+
+#[tokio::test]
+async fn ldt_24_controller_defaults_omitted_rate_to_capped_open_model_and_validates_closed() {
+    let f = fx(None, |_| {}).await;
+    let ns = unique("model");
+    let dep = "api";
+    let dep_closed = "api-closed";
+    let t0 = now_ms();
+    f.deployment(&ns, dep, true).await;
+    f.deployment(&ns, dep_closed, true).await;
+
+    // 1. Omitted model and rate -> defaults to open model with capped rate concurrency * 10.
+    let raw = serde_json::from_value(json!({
+        "apiVersion": "mimic.platform.io/v1alpha1",
+        "kind": "MimicLoadTest",
+        "metadata": {
+            "name": "open-default",
+            "namespace": ns,
+            "uid": "11111111-6a3f-4c58-9e11-2f7d3a8b4c60",
+            "creationTimestamp": "2026-12-29T10:00:00Z",
+        },
+        "spec": {
+            "deployment": dep,
+            "duration": "60s",
+            "concurrency": 12,
+        }
+    }))
+    .expect("valid object");
+    let parsed = super::parse(&raw).expect("parses");
+    assert_eq!(
+        parsed.spec.model,
+        mimic_core::load::schedule::LoadModel::Open
+    );
+    assert_eq!(parsed.spec.rate, None);
+    f.rec.tests.apply(parsed.clone());
+    f.pass(t0 + 500).await;
+    assert_eq!(f.phase(&parsed).0, "Running");
+    let info = f
+        .rec
+        .runs
+        .get(&ns, "open-default")
+        .expect("run registered in RunIndex");
+    assert_eq!(
+        info.rate,
+        Some(120),
+        "omitted model and rate must derive concurrency * 10"
+    );
+
+    // 2. Explicit closed model with maxConsecutiveRefusals keeps rate None and forwards cap.
+    let mut closed = f.test(&ns, "closed-ok", dep_closed, t0 + 100);
+    closed.spec.model = mimic_core::load::schedule::LoadModel::Closed;
+    closed.spec.model_raw = Some("closed".into());
+    closed.spec.rate = None;
+    closed.spec.max_consecutive_refusals = Some(4);
+    f.rec.tests.apply(closed.clone());
+    f.pass(t0 + 600).await;
+    let closed_info = f
+        .rec
+        .runs
+        .get(&ns, "closed-ok")
+        .expect("closed run registered");
+    assert_eq!(closed_info.rate, None);
+    assert_eq!(closed_info.max_consecutive_refusals, Some(4));
+
+    // 3. Closed model with explicit rate -> Failed/Invalid.
+    let mut bad_closed = f.test(&ns, "closed-rate", dep, t0 + 200);
+    bad_closed.spec.model = mimic_core::load::schedule::LoadModel::Closed;
+    bad_closed.spec.model_raw = Some("closed".into());
+    bad_closed.spec.rate = Some(10);
+    f.rec.tests.apply(bad_closed.clone());
+    f.pass(t0 + 700).await;
+    assert_eq!(f.phase(&bad_closed), ("Failed".into(), "Invalid".into()));
+
+    // 4. Unknown model -> Failed/Invalid.
+    let mut bad_model = f.test(&ns, "bad-model", dep, t0 + 300);
+    bad_model.spec.model_raw = Some("burst".into());
+    f.rec.tests.apply(bad_model.clone());
+    f.pass(t0 + 800).await;
+    assert_eq!(f.phase(&bad_model), ("Failed".into(), "Invalid".into()));
+
+    // 5. maxConsecutiveRefusals: 0 -> Failed/Invalid.
+    let mut zero_cap = f.test(&ns, "zero-cap", dep, t0 + 400);
+    zero_cap.spec.max_consecutive_refusals = Some(0);
+    f.rec.tests.apply(zero_cap.clone());
+    f.pass(t0 + 900).await;
+    assert_eq!(f.phase(&zero_cap), ("Failed".into(), "Invalid".into()));
 }

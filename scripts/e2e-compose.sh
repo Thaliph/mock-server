@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# The local mode with Docker Compose (#585, spec §12.52 DCP-13 to DCP-23): the example examples/docker-compose, and back
+# The local mode with Docker Compose (#585, spec §12.52 DCP-13 to DCP-26): the example examples/docker-compose, and back
 # as a second intercepted service. The commands of docs/wiki/Docker-Compose.md run first, as the page has them.
 # Usage: [IDLE=60] [E2E_RUNTIME=docker|podman] [SKIP_BUILD=0|1] [TAG=…] [IMAGE=…] [INIT_IMAGE=…] scripts/e2e-compose.sh
 # podman: rootless Podman 6 or later, with Docker Compose on an API socket that this script starts and stops.
-# The ports 8000, 8001 and 8080 of the loopback address must be free. The script deletes its project at exit. It uses no
+# The ports 3000, 8000, 8001 and 8080 of the loopback address must be free. The script deletes its project at exit. It uses no
 # privileged container, no namespace, device or system directory of the host. Exit 2 on a usage error.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -34,6 +34,7 @@ EX=$WORK/examples/docker-compose
 BASE=compose.yaml
 TWO=$BASE:compose.mimic.yaml
 THREE=$TWO:../../scripts/e2e/compose/back.yaml
+GRAFANA=http://localhost:3000
 
 log() { printf '\n==> %s\n' "$*"; }
 
@@ -50,10 +51,11 @@ c() { echo "$P-$1-1"; }
 cleanup() {
   trap '' INT TERM
   rt rm -f "$P-db-1" "$P-events-1" "$P-ws-1" >/dev/null 2>&1 || true
-  for files in compose.yaml:compose.mimic.yaml compose.yaml; do
+  for files in compose.yaml:compose.mimic.yaml:compose.mimic-monitoring.yaml compose.yaml:compose.mimic.yaml compose.yaml; do
     (cd "$WORK/scripts/e2e/compose/myapp" && COMPOSE_PROJECT_NAME=myapp COMPOSE_FILE=$files \
       docker compose down -v --remove-orphans -t 1) >/dev/null 2>&1 || true
   done
+  COMPOSE_FILE=$TWO:compose.mimic-monitoring.yaml dc down -v --remove-orphans -t 1 >/dev/null 2>&1 || true
   COMPOSE_FILE=$THREE dc down -v --remove-orphans -t 1 >/dev/null 2>&1 || true
   [[ $BUILT == 0 ]] || docker rmi "$IMAGE" "$INIT_IMAGE" >/dev/null 2>&1 || true
   [[ -z $SERVICE ]] || kill "$SERVICE" 2>/dev/null || true
@@ -186,6 +188,15 @@ end_sidecar() {
     python3 -c 'import os; os.kill(1, 15)' >/dev/null 2>&1 || true
 }
 
+# --- the monitoring (DCP-25, DCP-26) ---------------------------------------------------------------------------------
+# prom <PromQL>: the result of an instant query, through Grafana as a person with no account.
+prom() { curl -fsS -G "$GRAFANA/api/datasources/proxy/uid/mimic-prometheus/api/v1/query" --data-urlencode "query=$1" | jq -ce .data.result; }
+# scraped <deployment>: Prometheus reads the sidecar of the service and the controller, and nothing else.
+scraped() { prom up | jq -e --arg d "$1" 'length == 2 and all(.[]; .value[1] == "1") and any(.[]; .metric.deployment == $d and .metric.namespace == "local")' >/dev/null; }
+dashboards() { curl -fsS "$GRAFANA/api/search?type=dash-db" | jq -r '[.[].uid] | sort | join(" ")'; }
+all_dashboards() { [[ $(dashboards) == "mimic-compose mimic-controller mimic-discovery mimic-mock-load mimic-sidecar" ]]; }
+code() { curl -s -o /dev/null --max-time 10 -w '%{http_code}' "$@" || true; }
+
 # --- set-up ----------------------------------------------------------------------------------------------------------
 if [[ $R == podman ]]; then
   [[ $(podman info --format '{{.Host.Security.Rootless}}') == true ]] || { echo "FAIL rootless Podman is necessary" >&2; exit 1; }
@@ -205,10 +216,11 @@ if [[ ${SKIP_BUILD:-0} != 1 ]]; then
   rt build -q -t "$INIT_IMAGE" --target init .
   BUILT=1
 fi
-mkdir -p "$WORK/scripts/e2e" "$WORK/examples"
+mkdir -p "$WORK/scripts/e2e" "$WORK/examples" "$WORK/deploy/helm/mimic"
+cp -R deploy/helm/mimic/dashboards "$WORK/deploy/helm/mimic/"
 cp -R examples/docker-compose "$WORK/examples/"
 cp -R scripts/e2e/apps scripts/e2e/compose "$WORK/scripts/e2e/"
-chmod -R u=rwX,go=rX "$WORK/examples" "$WORK/scripts" # a strict umask hides the files from the containers
+chmod -R u=rwX,go=rX "$WORK/examples" "$WORK/scripts" "$WORK/deploy" # a strict umask hides the files from the containers
 
 # out <text>: the output of the block only.
 out() { wiki "$1" | sed '/^    \$ /d'; }
@@ -254,6 +266,77 @@ wiki 'docker compose down -v' >/dev/null 2>&1
 [[ -z $(rt volume ls -q | grep "^$P" || true)$(rt ps -aq --filter "name=^$P") ]] || fail "dcp_20: a volume or a container is left"
 cd "$OLDPWD"
 echo "ok dcp_20"
+
+log "dcp_25: the graphs, with the commands of the wiki page"
+cd "$EX"
+wiki 's/$/:compose.mimic-monitoring.yaml/' > "$WORK/up.log" 2>&1 || { cat "$WORK/up.log" >&2; fail "dcp_25: the project does not start with the monitoring"; }
+wait_for 60 all_dashboards || fail "dcp_25: the dashboards are: $(dashboards)"
+wait_for 60 scraped front || fail "dcp_25: the targets are: $(prom up)"
+# The page that a browser gets at the bare address: Grafana sends it to the UID of the home page, and the browser reads that dashboard.
+home=$(curl -fsS "$GRAFANA/api/dashboards/home" | jq -r '.redirectUri // "" | split("/")[2] // ""')
+[[ $(curl -fsS "$GRAFANA/apis/dashboard.grafana.app/v2/namespaces/default/dashboards/$home/dto" | jq -r .spec.title) == "Mimic / Docker Compose" ]] || fail "dcp_25: the home page of Grafana is: $home"
+some_calls() { bodies >/dev/null; curl -s -o /dev/null "$FRONT/front/users/none/none"; }
+# seen <PromQL>: the query has a result, while front gets calls.
+seen() { some_calls; prom "$1" | jq -e 'length > 0' >/dev/null; }
+wait_for 60 seen 'rate(mimic_http_requests_total{direction="outbound", authority="users:8080", status_class="2xx"}[20s]) > 0' || fail "dcp_25: no rate of the calls to users"
+sed -i 's/"mode": "discovery"/"mode": "mock"/' mimic/workloads.json
+wait_for 60 mocked || fail "dcp_25: the mode mock does not start" # before the unknown call, or the discovery records it
+# grafana <expr>: the result of a query of the home page, for all the services, over RANGE.
+grafana() {
+  local expr=${1//\$__rate_interval/20s}
+  expr=${expr//\$__range/${RANGE:-5m}}
+  prom "${expr//\$service/.*}"
+}
+# panel <title>: the result of the first query of a panel.
+panel() { grafana "$(jq -r --arg t "$1" 'first(.panels[] | select(.title == $t)).targets[0].expr' mimic-monitoring/mimic-compose.json)"; }
+# One call only: the sidecar creates a counter at its first count, so increase() alone never shows the first failure.
+[[ $(curl -s -o /dev/null -w '%{http_code}' "$FRONT/front/users/1/unknown") == 599 ]] || fail "dcp_25: the unknown call does not get 599"
+first_miss() {
+  panel "Not recorded" | jq -e '.[0].value[1] | tonumber >= 1' >/dev/null \
+    && panel "Failed calls" | jq -e '.[0].value[1] | tonumber > 0' >/dev/null \
+    && panel "Errors of each dependency" | jq -e 'any(.[]; .metric.authority == "users:8080" and .metric.status_class == "5xx" and (.value[1] | tonumber) >= 1)' >/dev/null \
+    && panel "Answers of the mock" | jq -e 'any(.[]; .metric.result == "miss" and (.value[1] | tonumber) >= 1)' >/dev/null
+}
+wait_for 15 first_miss || fail "dcp_25: the home page does not show the first call that is not in the recording"
+# A later call, when the counter is older than the range: the total still counts it, and only it.
+sleep 25
+[[ $(curl -s -o /dev/null -w '%{http_code}' "$FRONT/front/users/1/unknown") == 599 ]] || fail "dcp_25: the second unknown call does not get 599"
+next_miss() {
+  RANGE=20s panel "Not recorded" | jq -e '.[0].value[1] | tonumber | . >= 1 and . < 2' >/dev/null \
+    && RANGE=20s panel "Failed calls" | jq -e '.[0].value[1] | tonumber > 0' >/dev/null
+}
+wait_for 15 next_miss || fail "dcp_25: the home page does not show a later call that is not in the recording"
+out 'select(.mock == "miss")' | found 'GET users:8080/users/1/unknown' || fail "dcp_25: the command of the page does not list the unknown call"
+wait_for 60 seen 'rate(mimic_mock_requests_total{result="exact"}[20s]) > 0' || fail "dcp_25: no rate of the answers of the mock"
+# Each query of the home page has a result: the service had calls, errors, and calls that the mock does not know.
+jq -r '.panels[] | .title as $t | .targets[] | [$t, .expr] | @tsv' mimic-monitoring/mimic-compose.json > "$WORK/panels"
+[[ $(wc -l < "$WORK/panels") -ge 12 ]] || fail "dcp_25: the home page has $(wc -l < "$WORK/panels") queries"
+while IFS=$'\t' read -r title expr; do
+  grafana "$expr" | jq -e 'length > 0' >/dev/null || fail "dcp_25: the panel '$title' has no data: $expr"
+done < "$WORK/panels"
+sleep 11 # two pushes of the discovery, after more than one scrape
+endpoints | jq -e '(.endpoints | length) > 0 and all(.endpoints[]; .port != 15100 and .template != "/metrics")' >/dev/null || fail "dcp_25: the scrape is an API of front"
+if rt logs "$(c front-mimic)" 2>&1 | found '"path":"/metrics"'; then fail "dcp_25: the scrape is in the access log"; fi
+ports=$(docker compose ps --format json | jq -rs 'flatten | [.[].Publishers[]? | select(.PublishedPort > 0) | "\(.URL):\(.PublishedPort)"] | unique | join(" ")')
+[[ $ports == "127.0.0.1:3000 127.0.0.1:8000 127.0.0.1:8080" ]] || fail "dcp_25: the published ports are: $ports"
+[[ $(code -X POST -H 'Content-Type: application/json' -d '{"dashboard":{"title":"x"}}' "$GRAFANA/api/dashboards/db") == 40[13] ]] || fail "dcp_25: a person with no account writes a dashboard"
+[[ $(code -u admin:admin "$GRAFANA/api/admin/settings") == 40[13] ]] || fail "dcp_25: the account admin has a default password"
+[[ $(code -H 'Host: evil.example' "$GRAFANA/api/search") == 301 ]] || fail "dcp_25: Grafana answers to another host name"
+[[ $(probe front mimic-prometheus 9090) == open ]] || fail "dcp_25: the control: the namespace of front does not reach Prometheus"
+[[ $(probe front mimic-grafana 3000) != open ]] || fail "dcp_25: the namespace of front reaches Grafana"
+for s in mimic-prometheus mimic-grafana; do
+  rt inspect "$(c "$s")" | jq -e '.[0].HostConfig | .ReadonlyRootfs == true and (.Privileged | not) and ((.CapAdd // []) | length == 0)
+    and ((.CapDrop // []) | length > 0) and any(.SecurityOpt[]?; startswith("no-new-privileges"))' >/dev/null || fail "dcp_25: the container of $s is not confined"
+  [[ $(rt inspect -f '{{.Config.User}}' "$(c "$s")") != 0* ]] || fail "dcp_25: $s runs as root"
+done
+rt stop "$(c front-mimic)" >/dev/null
+down() { prom 'up{deployment="front"} == 0' | jq -e 'length == 1' >/dev/null; }
+wait_for 30 down || fail "dcp_25: a stopped sidecar is not DOWN"
+docker compose down -v >/dev/null 2>&1
+sed -i 's/"mode": "mock"/"mode": "discovery"/' mimic/workloads.json
+sed -i 's/:compose.mimic-monitoring.yaml//' .env
+cd "$OLDPWD"
+echo "ok dcp_25"
 
 log "dcp_13: the project without mimic"
 COMPOSE_FILE=$BASE dc up -d --wait >/dev/null 2>&1 || fail "dcp_13: the project does not start without mimic"
@@ -589,15 +672,19 @@ excluded_before=$(front_excluded)
 [[ $(tcp front tls cache) == ok ]] || fail "dcp_23: tls.exclude: TLS to cache failed"
 excluded_ok() { [[ $(front_excluded) -gt $excluded_before ]]; }
 wait_for 30 excluded_ok || fail "dcp_23: tls.exclude: cache was not counted as excluded"
-[[ $(get front "http://users:8080/users/1?badge=secret-value&note=visible-value") == 200 ]] || fail "dcp_23: discovery.redact: call failed"
 front_discovery() {
   rt exec "$(c front)" python3 -c '
 import urllib.request
 print(urllib.request.urlopen("http://127.0.0.1:15100/discovery", timeout=5).read().decode())'
 }
-redact_seen() { front_discovery | grep -qF "visible-value"; }
+# /discovery holds only what the sidecar has not sent yet (§6.1), so each try makes the call again.
+redact_seen() {
+  [[ $(get front "http://users:8080/users/1?badge=secret-value&note=visible-value") == 200 ]] || return 1
+  front_discovery > "$WORK/discovery"
+  grep -qF "visible-value" "$WORK/discovery"
+}
 wait_for 30 redact_seen || fail "dcp_23: discovery.redact: call was not recorded in /discovery"
-! front_discovery | grep -qF "secret-value" \
+! grep -qF "secret-value" "$WORK/discovery" \
   || fail "dcp_23: discovery.redact: redacted query value leaked into /discovery"
 set_front 'del(.tls) | del(.discovery)'
 echo "ok dcp_23: tls.exclude and discovery.redact"
@@ -646,6 +733,14 @@ api_listed() { curl -fsS "$UI/v1/workloads/local/api/endpoints" | jq -e 'any(.en
 wait_for 60 api_listed || fail "dcp_21: the API is not recorded"
 [[ $(rt run --rm --network "container:myapp-api-mimic-pod-1" --user 70 "$PG_IMAGE" psql -X -At -h db -U postgres -c 'select id from kept') == 7 ]] \
   || fail "dcp_21: no database behind the API"
+page 'dashboards" mimic-monitoring/'
+wait_for 60 scraped api || fail "dcp_26: the targets are: $(prom up)"
+wait_for 60 all_dashboards || fail "dcp_26: the dashboards are: $(dashboards)"
+page 'docker volume rm myapp_mimic-prometheus'
+wait_for 60 api || fail "dcp_26: the API does not answer without the monitoring"
+[[ ! -e mimic-monitoring && ! -e compose.mimic-monitoring.yaml && -z $(rt volume ls -q | grep '^myapp.*prometheus' || true)$(rt ps -aq --filter 'name=^myapp-mimic-(prometheus|grafana)') ]] \
+  || fail "dcp_26: a part of the monitoring is left"
+echo "ok dcp_26: the graphs of an existing project"
 # An item with a wrong name: the project is healthy, and only the check of the page shows that nothing is mocked.
 set_api() { sed -i -e "s/\"name\": \"[a-z]*\"/\"name\": \"$1\"/" -e "s/\"deployment\": \"[a-z]*\"/\"deployment\": \"$1\"/" -e 's/"mode": "[a-z]*"/"mode": "mock"/' mimic/workloads.json; }
 set_api wrong

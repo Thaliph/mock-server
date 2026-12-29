@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+COMPOSE_DASHBOARD = ROOT / "examples" / "docker-compose" / "mimic-monitoring" / "mimic-compose.json"
 MAX_BYTES = 150 * 1024
 DS = {"type": "prometheus", "uid": "${datasource}"}
 UNITS = {"s", "bytes", "Bps", "reqps", "ops", "percentunit", "short"}
@@ -543,6 +544,9 @@ def main(argv):
     dashboards = Path(argv[1]) if len(argv) > 1 else ROOT / "deploy" / "helm" / "mimic" / "dashboards"
     spec = Path(argv[2]) if len(argv) > 2 else ROOT / "docs" / "SPEC.md"
     errors = check(dashboards, spec)
+    if len(argv) < 2:  # DCP-25: the home page of Docker Compose has its own layout, but the same metrics.
+        doc = json.loads(COMPOSE_DASHBOARD.read_text()) | {"links": []}  # it links to the UI, on a fixed address
+        errors += [f"{COMPOSE_DASHBOARD.name}: {e}" for e in check_expressions(doc, flat_panels(doc), Spec(spec.read_text()))]
     for e in errors:
         print(f"FAIL {e}", file=sys.stderr)
     if errors:
