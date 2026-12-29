@@ -1033,6 +1033,141 @@ async fn ctl_12_one_line_per_push_and_the_expected_metrics() {
     }
 }
 
+#[tokio::test]
+async fn dsc_25_store_samples_metrics_track_retention_truncation_and_eviction() {
+    use mimic_core::discovery::report::Via;
+    use mimic_core::discovery::scope::ScopeKey;
+
+    fn sample_exchange(r: &mut Report, path: &str, status: u16, q: &str) {
+        let body = json!({"k": "v"}).to_string();
+        let headers = [("content-type", "application/json")];
+        r.record(
+            &LIMITS,
+            &Redactor::default(),
+            &Exchange {
+                direction: Direction::Inbound,
+                port: 80,
+                method: "GET",
+                path,
+                status,
+                head_ms: 1,
+                host: Some("svc"),
+                grpc: false,
+                grpc_schema: None,
+                observation: Observation {
+                    query: q,
+                    resp_headers: &headers,
+                    resp_body: Some(body.as_bytes()),
+                    resp_trailers: &[],
+                    resp_marks: &[],
+                    ..Observation::default()
+                },
+            },
+        );
+    }
+
+    fn outbound_sample_exchange(r: &mut Report, authority: &str, sni: &str, path: &str, q: &str) {
+        let body = json!({"k": "v"}).to_string();
+        let headers = [("content-type", "application/json")];
+        r.record_at(
+            ScopeKey::Authority(authority.into()),
+            &Via {
+                tls: true,
+                sni: Some(sni),
+                dst: None,
+            },
+            &LIMITS,
+            &Redactor::default(),
+            &Exchange {
+                direction: Direction::Outbound,
+                port: 443,
+                method: "GET",
+                path,
+                status: 200,
+                head_ms: 1,
+                host: None,
+                grpc: false,
+                grpc_schema: None,
+                observation: Observation {
+                    query: q,
+                    resp_headers: &headers,
+                    resp_body: Some(body.as_bytes()),
+                    resp_trailers: &[],
+                    resp_marks: &[],
+                    ..Observation::default()
+                },
+            },
+        );
+    }
+
+    // Measure the byte size of one /hot inbound and one outbound sample so the store budget
+    // holds one of each (with 16 bytes slack) and strictly less than two inbound + one outbound.
+    let mut probe = Report::new(Some(pod_of("pay")));
+    sample_exchange(&mut probe, "/hot", 200, "q=1");
+    let one_inbound = probe.sample_bytes();
+    let mut probe_out = Report::new(Some(pod_of("pay")));
+    outbound_sample_exchange(&mut probe_out, "a.example.com:443", "a.example.com", "/old", "q=1");
+    let one_outbound = probe_out.sample_bytes();
+    assert!(one_inbound > 16 && one_outbound > 0);
+
+    let s = setup(Options {
+        max_endpoints: 1,
+        max_authorities: 1,
+        sample_budget: one_inbound + one_outbound + 16,
+        ..Options::default()
+    });
+    // Push 1: 1 inbound sample on /a (retained), 1 outbound sample on a.example.com:443 (retained).
+    let mut p1 = Report::new(Some(pod_of("pay")));
+    sample_exchange(&mut p1, "/a", 200, "q=1");
+    outbound_sample_exchange(&mut p1, "a.example.com:443", "a.example.com", "/old", "q=1");
+    let a1 = push(&s, "pay", payload(SESSION, 1, &p1)).await;
+    assert_eq!(a1.status, 200, "{}", String::from_utf8_lossy(&a1.bytes));
+
+    // Push 2:
+    // - /hot gets 3 exchanges (3 samples), displacing stored /a (/a evicted). One fits in the
+    //   remaining budget and two hit dropped_budget.
+    // - /cold gets 1 exchange (1 sample), dropped by endpoint_limit.
+    // - b.example.com:443 gets 1 sample on /b (dropped by authority_limit since a.example.com:443 stays by tie).
+    let mut p2 = Report::new(Some(pod_of("pay")));
+    sample_exchange(&mut p2, "/hot", 200, "q=1");
+    sample_exchange(&mut p2, "/hot", 200, "q=2");
+    sample_exchange(&mut p2, "/hot", 200, "q=3");
+    sample_exchange(&mut p2, "/cold", 200, "q=1");
+    outbound_sample_exchange(&mut p2, "b.example.com:443", "b.example.com", "/b", "q=1");
+    let a2 = push(&s, "pay", payload(SESSION, 2, &p2)).await;
+    assert_eq!(a2.status, 200, "{}", String::from_utf8_lossy(&a2.bytes));
+
+    let metric = |direction: &str, result: &str| {
+        series(
+            &s.metrics,
+            &format!("mimic_store_samples_total{{direction=\"{direction}\",result=\"{result}\"}}"),
+        )
+        .unwrap_or(0.0)
+    };
+    assert_eq!(metric("inbound", "observed"), 5.0);
+    assert_eq!(metric("inbound", "retained"), 2.0);
+    assert_eq!(metric("inbound", "dropped_budget"), 2.0);
+    assert_eq!(metric("inbound", "dropped_endpoint_limit"), 1.0);
+    assert_eq!(metric("inbound", "evicted"), 1.0);
+
+    assert_eq!(metric("outbound", "observed"), 2.0);
+    assert_eq!(metric("outbound", "retained"), 1.0);
+    assert_eq!(metric("outbound", "dropped_authority_limit"), 1.0);
+
+    let exposition = s.metrics.encode();
+    for line in exposition
+        .lines()
+        .filter(|l| l.starts_with("mimic_store_samples_total{"))
+    {
+        for forbidden in ["namespace=", "deployment=", "pod="] {
+            assert!(
+                !line.contains(forbidden),
+                "unexpected label {forbidden} in {line}"
+            );
+        }
+    }
+}
+
 mod assets;
 
 #[tokio::test]

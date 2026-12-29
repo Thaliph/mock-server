@@ -511,3 +511,185 @@ fn ctl_02_forged_sample_bytes_do_not_overflow_the_sums() {
     let out = merge_bounded(Report::new(None), forged(&wide, u64::MAX), &tight);
     assert!(out.report.sample_bytes() <= tight.sample_budget);
 }
+
+#[test]
+fn dsc_25_bounded_merge_accounts_observed_retained_and_truncation_stages() {
+    use super::report::Via;
+    use super::scope::ScopeKey;
+    use super::store::SampleResult;
+
+    fn outbound_sample(r: &mut Report, l: &Limits, authority: &str, path: &str, status: u16, q: &str) {
+        let body = json!({"k": "v"}).to_string();
+        let headers = [("content-type", "application/json")];
+        r.record_at(
+            ScopeKey::Authority(authority.into()),
+            &Via {
+                tls: false,
+                sni: None,
+                dst: None,
+            },
+            l,
+            &Redactor::default(),
+            &Exchange {
+                direction: Direction::Outbound,
+                port: 80,
+                method: "GET",
+                path,
+                status,
+                head_ms: 1,
+                host: Some(authority),
+                grpc: false,
+                grpc_schema: None,
+                observation: Observation {
+                    query: q,
+                    resp_headers: &headers,
+                    resp_body: Some(body.as_bytes()),
+                    resp_trailers: &[],
+                    resp_marks: &[],
+                    ..Observation::default()
+                },
+            },
+        );
+    }
+
+    fn check_invariant(b: &Bounded, direction: Direction) {
+        let get = |r| b.samples.get(&(direction, r)).copied().unwrap_or(0);
+        let observed = get(SampleResult::Observed);
+        let retained = get(SampleResult::Retained);
+        let dropped_budget = get(SampleResult::DroppedBudget);
+        let dropped_ep = get(SampleResult::DroppedEndpointLimit);
+        let dropped_auth = get(SampleResult::DroppedAuthorityLimit);
+        assert_eq!(
+            observed,
+            retained + dropped_budget + dropped_ep + dropped_auth,
+            "direction={direction:?} samples={:?}",
+            b.samples
+        );
+    }
+
+    let wide = limits(32, 256, 16 << 20);
+
+    // 1. Clean merge: all new samples observed and retained.
+    let push = report(&wide, &[("/a", 200, "q=1", 1), ("/a", 200, "q=2", 1)]);
+    let clean = merge_bounded(Report::new(None), push, &wide);
+    check_invariant(&clean, Direction::Inbound);
+    assert_eq!(
+        clean.samples.get(&(Direction::Inbound, SampleResult::Observed)),
+        Some(&2)
+    );
+    assert_eq!(
+        clean.samples.get(&(Direction::Inbound, SampleResult::Retained)),
+        Some(&2)
+    );
+
+    // 2. Budget refusal and stored sample eviction.
+    let stored = report(&wide, &[("/a", 200, "q=1", 1), ("/a", 200, "q=2", 1)]);
+    let one_sample = stored.sample_bytes() / 2;
+    let budget_lim = limits(32, 256, one_sample * 2);
+    let mut push_budget = report(&wide, &[("/a", 200, "q=3", 1), ("/b", 500, "q=1", 1)]);
+    // Keep /b 500 rare sample so it displaces one stored /a 200 sample, while /a q=3 is refused.
+    let res_budget = merge_bounded(stored, push_budget.clone(), &budget_lim);
+    check_invariant(&res_budget, Direction::Inbound);
+    assert_eq!(
+        res_budget
+            .samples
+            .get(&(Direction::Inbound, SampleResult::Observed)),
+        Some(&2)
+    );
+    assert_eq!(
+        res_budget
+            .samples
+            .get(&(Direction::Inbound, SampleResult::Retained)),
+        Some(&1)
+    );
+    assert_eq!(
+        res_budget
+            .samples
+            .get(&(Direction::Inbound, SampleResult::DroppedBudget)),
+        Some(&1)
+    );
+    assert_eq!(
+        res_budget
+            .samples
+            .get(&(Direction::Inbound, SampleResult::Evicted)),
+        Some(&1)
+    );
+
+    // 3. Endpoint limit: drops new endpoint sample and evicts stored endpoint sample.
+    let stored_ep = report(&wide, &[("/old", 200, "q=1", 1)]);
+    let push_ep = report(&wide, &[("/hot", 200, "q=1", 5), ("/cold", 200, "q=1", 1)]);
+    let ep_lim = limits(32, 1, 16 << 20);
+    let res_ep = merge_bounded(stored_ep, push_ep, &ep_lim);
+    check_invariant(&res_ep, Direction::Inbound);
+    assert_eq!(
+        res_ep
+            .samples
+            .get(&(Direction::Inbound, SampleResult::Observed)),
+        Some(&2)
+    );
+    assert_eq!(
+        res_ep
+            .samples
+            .get(&(Direction::Inbound, SampleResult::Retained)),
+        Some(&1)
+    );
+    assert_eq!(
+        res_ep
+            .samples
+            .get(&(Direction::Inbound, SampleResult::DroppedEndpointLimit)),
+        Some(&1)
+    );
+    assert_eq!(
+        res_ep
+            .samples
+            .get(&(Direction::Inbound, SampleResult::Evicted)),
+        Some(&1)
+    );
+
+    // 4. Outbound authority limit: drops new authority sample and evicts stored authority sample.
+    let auth_lim = Limits {
+        max_literals: 32,
+        max_endpoints: 256,
+        max_authorities: 1,
+        sample_budget: 16 << 20,
+    };
+    let mut stored_auth = Report::new(None);
+    outbound_sample(&mut stored_auth, &wide, "a.example:80", "/old", 200, "q=1");
+    let mut push_auth = Report::new(None);
+    outbound_sample(&mut push_auth, &wide, "b.example:80", "/hot", 200, "q=1");
+    outbound_sample(&mut push_auth, &wide, "b.example:80", "/hot", 200, "q=2");
+    outbound_sample(&mut push_auth, &wide, "c.example:80", "/cold", 200, "q=1");
+    let res_auth = merge_bounded(stored_auth, push_auth, &auth_lim);
+    check_invariant(&res_auth, Direction::Outbound);
+    assert_eq!(
+        res_auth
+            .samples
+            .get(&(Direction::Outbound, SampleResult::Observed)),
+        Some(&3)
+    );
+    assert_eq!(
+        res_auth
+            .samples
+            .get(&(Direction::Outbound, SampleResult::Retained)),
+        Some(&2)
+    );
+    assert_eq!(
+        res_auth
+            .samples
+            .get(&(Direction::Outbound, SampleResult::DroppedAuthorityLimit)),
+        Some(&1)
+    );
+    assert_eq!(
+        res_auth
+            .samples
+            .get(&(Direction::Outbound, SampleResult::Evicted)),
+        Some(&1)
+    );
+
+    // 5. drop_samples_counted returns exact counts per direction and leaves no samples.
+    outbound_sample(&mut push_budget, &wide, "a.example:80", "/x", 200, "q=1");
+    let stripped = push_budget.drop_samples_counted();
+    assert_eq!(stripped.get(&Direction::Inbound), Some(&2));
+    assert_eq!(stripped.get(&Direction::Outbound), Some(&1));
+    assert_eq!(push_budget.sample_bytes(), 0);
+}
