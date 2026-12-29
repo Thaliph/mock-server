@@ -1,0 +1,262 @@
+//! MCK-25: opt-in allowlisted business header matching without secrets (#989).
+//! Canaries never appear in assertion messages.
+
+use std::net::SocketAddr;
+
+use crate::discovery::egress::EgressSet;
+use crate::discovery::observed::Observation;
+use crate::discovery::redact::Redactor;
+use crate::discovery::report::{Direction, Exchange, Limits, Report, Via};
+use crate::discovery::scope::ScopeKey;
+
+use super::{
+    Index, MatchPolicy, Miss, Request, Tier, format_match_headers_header,
+    parse_match_headers_header, sanitize_match_headers,
+};
+
+const AUTH: &str = "api.example.com:443";
+const PLAIN: Via<'static> = Via {
+    tls: true,
+    sni: Some("api.example.com"),
+    dst: None,
+};
+const CANARY_JWT: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJjYW5hcnkifQ.c2lnbmF0dXJl";
+const CANARY_TOKEN: &str = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+
+fn limits() -> Limits {
+    Limits {
+        max_literals: 8,
+        max_endpoints: 256,
+        max_authorities: 64,
+        sample_budget: 16 << 20,
+    }
+}
+
+fn record_with_redactor(
+    redactor: &Redactor,
+    entries: &[(&[(&str, &str)], u16, &str)],
+) -> EgressSet {
+    let mut report = Report::new(None);
+    for (req_headers, status, body) in entries {
+        report.record_at(
+            ScopeKey::Authority(AUTH.into()),
+            &PLAIN,
+            &limits(),
+            redactor,
+            &Exchange {
+                direction: Direction::Outbound,
+                port: 443,
+                method: "GET",
+                path: "/orders",
+                status: *status,
+                head_ms: 5,
+                host: None,
+                grpc: false,
+                grpc_schema: None,
+                observation: Observation {
+                    query: "",
+                    req_headers,
+                    req_body: None,
+                    resp_headers: &[("content-type", "application/json")],
+                    resp_body: Some(body.as_bytes()),
+                    resp_trailers: &[],
+                    resp_marks: &[],
+                },
+            },
+        );
+    }
+    EgressSet::project(&report)
+}
+
+fn make_request<'a>(headers: &'a [(&'a str, &'a str)]) -> Request<'a> {
+    Request {
+        method: "GET",
+        target: Some("api.example.com"),
+        tls: true,
+        sni: Some("api.example.com"),
+        dst: "127.0.0.1:443".parse::<SocketAddr>().unwrap(),
+        h2: false,
+        path: "/orders",
+        query: "",
+        headers,
+        body: None,
+    }
+}
+
+#[test]
+fn mck_25_allowlisted_business_headers_distinguish_samples_and_non_allowlisted_do_not() {
+    let allow = vec!["x-api-version".to_string(), "x-tenant".to_string()];
+    let redactor = Redactor::default()
+        .with_allowed_outbound_headers(allow.iter().map(String::as_str));
+    let set = record_with_redactor(
+        &redactor,
+        &[
+            (
+                &[
+                    ("x-tenant", "alpha"),
+                    ("x-api-version", "2026-01"),
+                    ("x-request-id", "req-1"),
+                ],
+                200,
+                r#"{"tenant":"alpha"}"#,
+            ),
+            (
+                &[
+                    ("x-tenant", "beta"),
+                    ("x-api-version", "2026-02"),
+                    ("x-request-id", "req-2"),
+                ],
+                201,
+                r#"{"tenant":"beta"}"#,
+            ),
+        ],
+    );
+    let index = Index::build(set);
+
+    let alpha = make_request(&[
+        ("X-Tenant", "alpha"),
+        ("x-api-version", "2026-01"),
+        ("x-request-id", "different-id"),
+    ]);
+    let hit_alpha = index
+        .lookup_with_headers(&redactor, &alpha, MatchPolicy::Strict, &allow)
+        .expect("alpha exact match");
+    assert_eq!(hit_alpha.tier, Tier::Exact);
+    assert_eq!(hit_alpha.answer.status(), 200);
+
+    let beta = make_request(&[
+        ("x-tenant", "beta"),
+        ("X-Api-Version", "2026-02"),
+        ("x-request-id", "another-id"),
+    ]);
+    let hit_beta = index
+        .lookup_with_headers(&redactor, &beta, MatchPolicy::Strict, &allow)
+        .expect("beta exact match");
+    assert_eq!(hit_beta.tier, Tier::Exact);
+    assert_eq!(hit_beta.answer.status(), 201);
+
+    let unknown = make_request(&[("x-tenant", "gamma"), ("x-api-version", "2026-01")]);
+    assert_eq!(
+        index
+            .lookup_with_headers(&redactor, &unknown, MatchPolicy::Strict, &allow)
+            .unwrap_err(),
+        Miss::NoMatch
+    );
+
+    let lenient = index
+        .lookup_with_headers(&redactor, &unknown, MatchPolicy::Lenient, &allow)
+        .expect("lenient match");
+    assert_eq!(lenient.tier, Tier::Endpoint);
+    assert_eq!(lenient.answer.status(), 200);
+
+    // Without allowlist configured, the first sample answers regardless of header values.
+    let without = index
+        .lookup_with_headers(&Redactor::default(), &unknown, MatchPolicy::Strict, &[])
+        .expect("empty allowlist ignores headers");
+    assert_eq!(without.tier, Tier::Exact);
+    assert_eq!(without.answer.status(), 200);
+}
+
+#[test]
+fn mck_25_secret_header_names_and_custom_redact_names_are_rejected_from_allowlist() {
+    let base = Redactor::new(["x-internal-corp"]);
+    let raw = [
+        "Authorization",
+        "Proxy-Authorization",
+        "Cookie",
+        "Set-Cookie",
+        "X-Api-Key",
+        "X-Auth-Token",
+        "X-Signature",
+        "X-Tenant-Key",
+        "X-Req-Sig",
+        "X-Internal-Corp",
+        "X-Tenant",
+        "x-tenant",
+        "bad header",
+        "X-Api-Version",
+    ];
+    let sanitized = sanitize_match_headers(raw, &base);
+    assert_eq!(sanitized, vec!["x-api-version", "x-tenant"]);
+
+    let outbound = base
+        .with_allowed_outbound_headers(raw)
+        .outbound_request();
+    assert_eq!(outbound.header("x-tenant", "acme"), "acme");
+    assert_eq!(outbound.header("x-internal-corp", "secret"), "mimic-secret");
+    assert_eq!(outbound.header("x-api-key", "secret"), "mimic-api-key");
+    assert_eq!(outbound.header("x-auth-token", "secret"), "mimic-token");
+    assert_eq!(outbound.header("x-signature", "secret"), "mimic-signature");
+    assert_eq!(outbound.header("x-tenant-key", "secret"), "mimic-secret");
+    assert_eq!(outbound.header("x-req-sig", "secret"), "mimic-secret");
+}
+
+#[test]
+fn mck_25_secret_value_inside_allowlisted_header_is_redacted_and_not_matched() {
+    let allow = vec!["x-tenant".to_string()];
+    let redactor = Redactor::default()
+        .with_allowed_outbound_headers(allow.iter().map(String::as_str));
+    let set = record_with_redactor(
+        &redactor,
+        &[(&[("x-tenant", CANARY_JWT)], 200, r#"{"ok":true}"#)],
+    );
+    let json = serde_json::to_string(&set).expect("serialize egress set");
+    assert!(
+        !json.contains(CANARY_JWT),
+        "JWT canary leaked into egress set"
+    );
+
+    let index = Index::build(set);
+    let req_with_token = make_request(&[("x-tenant", CANARY_TOKEN)]);
+    let hit = index
+        .lookup_with_headers(&redactor, &req_with_token, MatchPolicy::Strict, &allow)
+        .expect("redacted placeholder header is ignored on both sides");
+    assert_eq!(hit.tier, Tier::Exact);
+}
+
+#[test]
+fn mck_25_parse_match_headers_header_accepts_empty_and_valid_and_rejects_invalid() {
+    assert_eq!(parse_match_headers_header(&[""]), Some(Vec::new()));
+    assert_eq!(
+        parse_match_headers_header(&["x-tenant,x-api-version,x-tenant"]),
+        Some(vec!["x-api-version".to_string(), "x-tenant".to_string()])
+    );
+    assert_eq!(
+        format_match_headers_header(&["x-api-version".to_string(), "x-tenant".to_string()]),
+        "x-api-version,x-tenant"
+    );
+
+    // Invalid cases: multiple header lines, uppercase, spaces, empty element, bad chars, >16.
+    assert_eq!(parse_match_headers_header(&[]), None);
+    assert_eq!(parse_match_headers_header(&["x-a", "x-b"]), None);
+    assert_eq!(parse_match_headers_header(&["X-Tenant"]), None);
+    assert_eq!(parse_match_headers_header(&["x-tenant, x-ver"]), None);
+    assert_eq!(parse_match_headers_header(&["x-tenant,"]), None);
+    assert_eq!(parse_match_headers_header(&["x_tenant"]), None);
+    let too_long = "x".repeat(65);
+    assert_eq!(parse_match_headers_header(&[too_long.as_str()]), None);
+    let seventeen = (0..17)
+        .map(|i| format!("x-h-{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(parse_match_headers_header(&[seventeen.as_str()]), None);
+}
+
+#[test]
+fn mck_25_outbound_redactor_preserves_allowlisted_non_secret_headers_only() {
+    let base = Redactor::new(["x-secret-biz"]);
+    let with_allow = base
+        .with_allowed_outbound_headers(["x-tenant", "x-secret-biz", "x-api-key"])
+        .outbound_request();
+    assert!(!with_allow.header_name_matches("x-tenant"));
+    assert!(with_allow.header_name_matches("x-other-unlisted"));
+    assert!(with_allow.header_name_matches("x-secret-biz"));
+    assert!(with_allow.header_name_matches("x-api-key"));
+    assert_eq!(with_allow.header("x-tenant", "eu-west"), "eu-west");
+    assert_eq!(with_allow.header("x-other-unlisted", "val"), "mimic-secret");
+    assert_eq!(with_allow.header("x-tenant", CANARY_TOKEN), "mimic-token");
+    assert_eq!(
+        with_allow.header("x-tenant", "https://example.test/path?token=abc"),
+        "https://example.test/path?token=mimic-token"
+    );
+}

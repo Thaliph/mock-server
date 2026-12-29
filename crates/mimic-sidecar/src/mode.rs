@@ -817,3 +817,108 @@ fn write_state(path: &Path, mode: Mode, factor: u32, tcp: TcpPolicy) -> Result<(
     std::fs::write(&temporary, text).map_err(|e| error("write", e))?;
     std::fs::rename(&temporary, path).map_err(|e| error("rename", e))
 }
+
+#[cfg(test)]
+mod tests {
+    use reqwest::header::{HeaderMap, HeaderValue};
+
+    use super::*;
+
+    fn headers_with(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        map
+    }
+
+    #[tokio::test]
+    async fn mck_25_sidecar_mode_applies_match_headers_and_preserves_external_recording_gate() {
+        // In-cluster sidecar applies Mimic-Mock-Match-Headers even when mode/factor/tcp/match do not change.
+        let in_cluster = ModeState::new(&ModeConfig {
+            mode: Mode::Discovery,
+            redact_names: vec!["x-custom-secret".to_string()],
+            external: false,
+            ..ModeConfig::default()
+        });
+        let h1 = headers_with(&[
+            ("mimic-mode", "discovery"),
+            ("mimic-mock-match-headers", "x-api-version,x-tenant,x-custom-secret"),
+        ]);
+        in_cluster.observe(Announced::from_headers(&h1)).await;
+        assert_eq!(
+            in_cluster.match_headers(),
+            vec!["x-api-version", "x-tenant"]
+        );
+        let redactor = in_cluster
+            .lists()
+            .redactor
+            .expect("in-cluster redactor updated")
+            .outbound_request();
+        assert!(!redactor.header_name_matches("x-tenant"));
+        assert!(redactor.header_name_matches("x-custom-secret"));
+
+        // Invalid header keeps previous list; absent header keeps previous list; empty clears it.
+        let bad = headers_with(&[
+            ("mimic-mode", "discovery"),
+            ("mimic-mock-match-headers", "INVALID"),
+        ]);
+        in_cluster.observe(Announced::from_headers(&bad)).await;
+        assert_eq!(
+            in_cluster.match_headers(),
+            vec!["x-api-version", "x-tenant"]
+        );
+        let absent = headers_with(&[("mimic-mode", "discovery")]);
+        in_cluster.observe(Announced::from_headers(&absent)).await;
+        assert_eq!(
+            in_cluster.match_headers(),
+            vec!["x-api-version", "x-tenant"]
+        );
+        let empty = headers_with(&[
+            ("mimic-mode", "discovery"),
+            ("mimic-mock-match-headers", ""),
+        ]);
+        in_cluster.observe(Announced::from_headers(&empty)).await;
+        assert!(in_cluster.match_headers().is_empty());
+
+        // External sidecar keeps recording gated until Mimic-Discovery-Redact arrives.
+        let external = ModeState::new(&ModeConfig {
+            mode: Mode::Discovery,
+            external: true,
+            ..ModeConfig::default()
+        });
+        assert!(!external.recording().load(Ordering::Acquire));
+        let mh = headers_with(&[
+            ("mimic-mode", "discovery"),
+            ("mimic-mock-match-headers", "x-tenant,x-dyn-secret"),
+        ]);
+        external.observe(Announced::from_headers(&mh)).await;
+        assert!(
+            external.lists().redactor.is_none(),
+            "external redactor must remain None until Mimic-Discovery-Redact arrives"
+        );
+        assert!(
+            !external.recording().load(Ordering::Acquire),
+            "external recording gate must stay closed until redact list arrives"
+        );
+
+        let lists = headers_with(&[
+            ("mimic-mock-passthrough", ""),
+            ("mimic-tls-exclude", ""),
+            ("mimic-discovery-redact", "x-dyn-secret"),
+        ]);
+        external.observe_lists(&lists);
+        assert!(external.recording().load(Ordering::Acquire));
+        assert_eq!(external.match_headers(), vec!["x-tenant"]);
+        let ext_redactor = external
+            .lists()
+            .redactor
+            .expect("external redactor built")
+            .outbound_request();
+        assert!(!ext_redactor.header_name_matches("x-tenant"));
+        assert!(ext_redactor.header_name_matches("x-dyn-secret"));
+    }
+}

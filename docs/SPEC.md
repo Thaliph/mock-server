@@ -1209,7 +1209,10 @@ logic in `mimic-core` (`discovery` module).
     `accept-language`, `cache-control`, `content-encoding`, `content-language`, `content-type`,
     `expect`, `if-match`, `if-modified-since`, `if-none-match`, `if-range`,
     `if-unmodified-since`, `pragma`, `range`, `user-agent`, `grpc-accept-encoding`,
-    `grpc-encoding` and `grpc-timeout` (still through the value detectors); `authorization`,
+    `grpc-encoding` and `grpc-timeout` (still through the value detectors), plus any non-secret
+    header explicitly listed in `spec.mock.matchHeaders` (#989; secret names and
+    `spec.discovery.redact` names are always rejected, and values still pass through all value
+    detectors and URL redaction); `authorization`,
     `proxy-authorization` and `cookie` keep their §6 rules (scheme, cookie names); every other
     header value becomes `mimic-secret` (rule `outbound_header`, its field marked `redacted`),
     unless a §6 name rule types it (`X-Api-Key` gives `mimic-api-key`), so
@@ -3195,6 +3198,14 @@ held, measured and summarised, never used to answer a request.
     the sidecar holds the policy before a view (§7.9) switches it to mock. The policy is not
     part of the `ETag` nor of the cached projection. No other answer carries the header, except the
     refusals of #900 above.
+  - (#989) every `200`, `304` and authorized `500`, `503` or `507` refusal (#900) also carries
+    `Mimic-Mock-Match-Headers`: a comma-separated, lower-case, sorted, deduplicated list of the
+    allowlisted non-secret business header names for mock matching (at most 16 names, each 1–64
+    ASCII `[a-z0-9-]`), or an empty value when none are configured. When several `MimicWorkload`s
+    name one Deployment, the effective list is the union, sanitized against built-in secret rules
+    and the Deployment's `spec.discovery.redact`, and cut to 16 entries. The header is not part of
+    the `ETag` nor of the cached projection. Refusals `400`, `401`, `403`, `405` and `429` carry no
+    `Mimic-Mock-Match-Headers`.
   - (#887) every `200` and `304` of the VM listener (§7.11) and of the local listener (§7.12) also
     carries the *workload lists*. These are the three lists that the webhook gives to a pod in
     variables:
@@ -7988,7 +7999,11 @@ random numbers it hands to the draw.
 - **Request signature** (pure). Authority: the scope key of §6.1 (target authority, else SNI,
   else destination `ip:port`). Path: the concrete path redacted as samples are (§6 value
   detectors). Query pairs and body: redacted with the outbound request view (§6.1), as the
-  recorder would have redacted them. Header values are never compared.
+  recorder would have redacted them. By default, header values are never compared. When
+  `spec.mock.matchHeaders` (#989) lists non-secret business headers (delivered in
+  `Mimic-Mock-Match-Headers`, §7.7), only those headers are included after rejecting any built-in
+  secret name or `spec.discovery.redact` name and applying the outbound redactor (value detectors
+  and URL redaction).
 - **Endpoint lookup.** Among the endpoints of the request's authority (none: miss
   `authority`) with the request's method (exact, `HEAD` is not `GET`): a gRPC request
   (`content-type: application/grpc*` on HTTP/2) takes the `grpc` endpoint whose template equals
@@ -7997,7 +8012,9 @@ random numbers it hands to the draw.
   specific first (at the first position where two templates differ, a literal beats a
   parameter). None: miss `endpoint`.
 - **Fields** of a request or of a sample's request: `path/<n>` (the segment at each parameter
-  position of the template), `query/<key>` (its values in order), and the leaves of a parsed
+  position of the template), `query/<key>` (its values in order), `request.header/<lower-name>`
+  for each allowlisted header in `spec.mock.matchHeaders` (#989; values in order, omitted when
+  empty or redacted), and the leaves of a parsed
   body `request.body/<media><pointer>` (JSON pointer, form field `/<key>`). (From #463) for a
   gRPC call the body is its first request message, read and redacted as the recorder reads it
   (§6.4, no field names, no per-field rule): its leaves are named by the canonical JSON of §6.2,
@@ -11347,6 +11364,7 @@ Controller integration tests run against a real Valkey and the fake API server a
 | MCK-20 | **C.** A fuzz target feeds arbitrary request parts (method, authority, path, query, headers, body bytes) and egress sets accepted by `EgressSet::from_json` to the signature, lookup, tiers and answer: no panic, and every answer is a miss or satisfies the MCK-04 property. Same CI schedule as DSC-23. |
 | MCK-21 | **I** (controller, then sidecar; #900). Mode on a refusal (§7.7). <ul><li>Controller: with a `MimicWorkload` in `mock` (factor 0.5) and Valkey down, the pull answers `503` with `Mimic-Mode: mock`, `Mimic-Latency-Factor: 0.5`, `Mimic-Mock-Tcp`, `Mimic-Mock-Match` and `Retry-After: 1`, and with no `ETag`. A `507` and a `500` carry the mode headers too. When the mode changes from `discovery` to `mock` while Valkey holds the pull, the `503` carries `mock`. With a cache that is not synced, the `503` carries no mode header.</li><li>Sidecar: with no saved state and no `MIMIC_MODE`, and a controller that answers only `503` with `Mimic-Mode: mock`, the mode becomes `mock` and the state file holds it. The pull still counts as failed. A later `503` without the header, and a `403` with `Mimic-Mode: discovery`, keep `mock` and write no `mode unknown`. A `500` and a `507` with `Mimic-Mode: mock` also change the mode.</li></ul> |
 | MCK-22 | **U** (controller, the watch of the `MimicWorkload`s). The watch can list all the objects again, for example after a restart of the API server. While 200 new lists of the same objects replace the cache, a reader always gets the mode `mock`, the TCP policy `refuse` and the service account of the VM of a deployment. After a list without one of the objects, its deployment is in no `MimicWorkload`. |
+| MCK-25 | **U/I** (#989). Opt-in allowlisted business header matching without secrets (§6.1, §7.7, §8). <ul><li>**U (`mimic-core`)**: allowlisted non-secret headers (`x-tenant`, `x-api-version`) distinguish samples in `Index::lookup_with_headers` (`exact` vs `no_match` in `strict`, `endpoint`/`fallback` in `lenient`), non-allowlisted headers do not affect matching, secret header names (`authorization`, `cookie`, `x-api-key`, `x-auth-token`, `x-signature`, custom `spec.discovery.redact` name) are always rejected by `sanitize_match_headers` and `Redactor::with_allowed_outbound_headers`, secret values (JWT or token prefix) inside an allowlisted header are redacted by `value_hit` and dropped from comparison, and `parse_match_headers_header` accepts empty and valid sorted/lower-case lists while rejecting invalid or over-cap values.</li><li>**I (controller, Valkey)**: `Mimic-Mock-Match-Headers` is emitted on `200`, `304` and authorized `503` (absent on `400`, `401`, `403`, `405` and `429`), lower-cased, sorted and deduplicated across multiple `MimicWorkload`s, strips built-in and `spec.discovery.redact` secrets, clears via an empty header when removed, and push re-redaction preserves allowlisted non-secret outbound headers while still redacting secret headers and secret values.</li><li>**U (sidecar `mode.rs`)**: `Announced::from_headers` and `ModeState::observe` apply `Mimic-Mock-Match-Headers` on both in-cluster and external sidecars (including `304` pulls where mode, factor, TCP policy and match policy did not change), keep the previous list on absent or invalid headers, clear on an empty header, update `lists.redactor` for in-cluster sidecars, and keep external sidecar `gate_recording()` closed until `Mimic-Discovery-Redact` arrives.</li></ul> |
 
 ### 12.12 F11 — Load test of a mocked deployment
 
