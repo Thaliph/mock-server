@@ -502,7 +502,7 @@ ctr=$(yq '.spec.template.spec.containers[0]' <<<"$prom_dep")
 pod_sc=$(yq '.spec.template.spec.securityContext' <<<"$prom_dep")
 [[ $(yq -r '.spec.replicas' <<<"$prom_dep") == 1 ]] || fail "mon_16: the Deployment has not 1 replica"
 [[ $(yq -r '.spec.strategy.type' <<<"$prom_dep") == Recreate ]] || fail "mon_16: the strategy is not Recreate"
-[[ $(yq -r '.image' <<<"$ctr") == quay.io/prometheus/prometheus:v3.16.0@sha256:* ]] || fail "mon_16: the image is not the pinned Prometheus"
+[[ $(yq -r '.image' <<<"$ctr") == quay.io/prometheus/prometheus:v3.17.0@sha256:* ]] || fail "mon_16: the image is not the pinned Prometheus"
 [[ $(yq -r '.args | join(" ")' <<<"$ctr") == "--config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus --storage.tsdb.retention.time=24h --storage.tsdb.retention.size=800MB --web.listen-address=:9090 --log.format=json --query.timeout=15s --query.max-samples=5000000 --query.max-concurrency=4" ]] \
   || fail "mon_16: the Prometheus arguments are not those of §10.7: $(yq -r '.args | join(" ")' <<<"$ctr")"
 grep -qE 'enable-admin-api|enable-lifecycle|remote-write|otlp' <<<"$ctr" && fail "mon_16: an admin, lifecycle, remote-write or OTLP flag is set"
@@ -634,7 +634,7 @@ gdep=$(yq 'select(.kind == "Deployment" and .metadata.name == "mimic-grafana")' 
 [[ $(yq -r '.spec.template.spec.automountServiceAccountToken' <<<"$gdep") == false ]] || fail "mon_19: the token is automounted"
 gctr=$(yq '.spec.template.spec.containers[] | select(.name == "grafana")' <<<"$gdep")
 dctr=$(yq '.spec.template.spec.containers[] | select(.name == "dashboards")' <<<"$gdep")
-[[ $(yq -r '.image' <<<"$gctr") == docker.io/grafana/grafana:13.3.2-distroless@sha256:* ]] || fail "mon_19: the grafana image is not the pinned one"
+[[ $(yq -r '.image' <<<"$gctr") == docker.io/grafana/grafana:13.3.3-distroless@sha256:* ]] || fail "mon_19: the grafana image is not the pinned one"
 [[ $(yq -r '.image' <<<"$dctr") == quay.io/kiwigrid/k8s-sidecar:2.14.3@sha256:* ]] || fail "mon_19: the sidecar image is not the pinned one"
 tmpvol=$(yq -r '.volumeMounts[] | select(.mountPath == "/tmp") | .name' <<<"$gctr")
 [[ -n $tmpvol && $(yq -r ".spec.template.spec.volumes[] | select(.name == \"$tmpvol\") | .emptyDir.medium" <<<"$gdep") == Memory ]] \
@@ -1109,15 +1109,16 @@ mc=$(yq 'select(.kind == "CustomResourceDefinition" and .metadata.name == "mimic
   || fail "msh_15: the MimicConfig CRD is not kept on uninstall"
 [[ $(printf '%s\n' "$mc" | yq -o=json -I=0 '.spec.versions[0] | [.name, .served, .storage, .subresources]') == '["v1alpha1",true,true,{"status":{}}]' ]] \
   || fail "msh_15: the MimicConfig CRD is not v1alpha1 with a status subresource"
+mc_duration='^([0-9]{1,5}(h|m|s)){1,3}$' # the durations of CRV-02 (§7.16)
 mc_spec=$(printf '%s\n' "$mc" | yq '.spec.versions[0].schema.openAPIV3Schema.properties.spec')
 [[ $(printf '%s\n' "$mc_spec" | yq -o=json -I=0 '[.properties.targetRefs.minItems, .properties.targetRefs.maxItems, .properties.destinations.maxItems]') == '[1,16,256]' ]] \
   || fail "msh_15: targetRefs is not 1 to 16 or destinations is not at most 256"
 [[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.mesh.properties.enabled.default') == true ]] \
   || fail "msh_15: mesh.enabled does not default to true"
-[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.loadBalancer.properties.slowStart.type') == string ]] \
-  || fail "msh_15: no loadBalancer.slowStart"
-[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.loadBalancer["x-kubernetes-validations"][0].rule') == "!has(self.slowStart) || int(self.slowStart.replace('s', '')) <= 3600" ]] \
-  || fail "msh_15: loadBalancer.slowStart is not bounded to 3600s by CEL"
+[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.loadBalancer.properties.slowStart | .type + " " + .pattern') == "string $mc_duration" ]] \
+  || fail "msh_15: loadBalancer.slowStart is not a duration of one to three parts"
+[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.loadBalancer["x-kubernetes-validations"][0].rule') == "!has(self.slowStart) || duration(self.slowStart) <= duration('1h')" ]] \
+  || fail "msh_15: loadBalancer.slowStart is not bounded to 1h by CEL"
 cel=$(printf '%s\n' "$mc_spec" | yq -r '[.properties.targetRefs.items["x-kubernetes-validations"][].rule, .["x-kubernetes-validations"][].rule] | join("\n")')
 for rule in '!has(self.namespace)' "!has(self.destinations) || self.targetRefs.exists(t, t.kind == 'Deployment')" \
   "!has(self.mesh) || self.targetRefs.exists(t, t.kind == 'Deployment')" "!has(self.loadBalancer) || self.targetRefs.exists(t, t.kind == 'Service')"; do
@@ -1132,9 +1133,9 @@ echo "msh_15: the MimicConfig CRD is kept, has a status subresource, bounded fie
   || fail "rty_47: retryBudget.percent is not an integer of 0 to 100"
 [[ $(printf '%s\n' "$mc_spec" | yq -o=json -I=0 '.properties.retryBudget.properties.minPerSecond | [.type, .minimum, .maximum]') == '["integer",0,1000]' ]] \
   || fail "rty_47: retryBudget.minPerSecond is not an integer of 0 to 1000"
-[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.retryBudget.properties.window | .type + " " + .pattern') == 'string ^[0-9]{1,2}s$' ]] \
-  || fail "rty_47: retryBudget.window is not a <n>s string"
-[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.retryBudget["x-kubernetes-validations"][0].rule') == "!has(self.window) || (int(self.window.replace('s', '')) >= 1 && int(self.window.replace('s', '')) <= 60)" ]] \
+[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.retryBudget.properties.window | .type + " " + .pattern') == "string $mc_duration" ]] \
+  || fail "rty_47: retryBudget.window is not a duration of one to three parts"
+[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.retryBudget["x-kubernetes-validations"][0].rule') == "!has(self.window) || (duration(self.window) >= duration('1s') && duration(self.window) <= duration('60s'))" ]] \
   || fail "rty_47: retryBudget.window is not bounded to 1s to 60s by CEL"
 cel=$(printf '%s\n' "$mc_spec" | yq -r '[.["x-kubernetes-validations"][].rule] | join("\n")')
 for rule in "!has(self.retries) || self.targetRefs.exists(t, t.kind == 'Service')" \
@@ -1149,9 +1150,9 @@ for f in "consecutiveFailures 1 100" "consecutive5xx 0 100" "maxEjectionPercent 
   [[ $(printf '%s\n' "$mc_spec" | yq -o=json -I=0 ".properties.outlierDetection.properties.$name | [.type, .minimum, .maximum]") == "[\"integer\",$min,$max]" ]] \
     || fail "cbr_04: outlierDetection.$name is not an integer of $min to $max"
 done
-[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.outlierDetection.properties.baseEjectionTime | .type + " " + .pattern') == 'string ^[0-9]{1,3}s$' ]] \
-  || fail "cbr_04: outlierDetection.baseEjectionTime is not a <n>s string"
-[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.outlierDetection["x-kubernetes-validations"][0].rule') == "!has(self.baseEjectionTime) || (int(self.baseEjectionTime.replace('s', '')) >= 1 && int(self.baseEjectionTime.replace('s', '')) <= 300)" ]] \
+[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.outlierDetection.properties.baseEjectionTime | .type + " " + .pattern') == "string $mc_duration" ]] \
+  || fail "cbr_04: outlierDetection.baseEjectionTime is not a duration of one to three parts"
+[[ $(printf '%s\n' "$mc_spec" | yq -r '.properties.outlierDetection["x-kubernetes-validations"][0].rule') == "!has(self.baseEjectionTime) || (duration(self.baseEjectionTime) >= duration('1s') && duration(self.baseEjectionTime) <= duration('300s'))" ]] \
   || fail "cbr_04: outlierDetection.baseEjectionTime is not bounded to 1s to 300s by CEL"
 for name in maxRequests maxConnections; do
   [[ $(printf '%s\n' "$mc_spec" | yq -o=json -I=0 ".properties.circuitBreaker.properties.$name | [.type, .minimum, .maximum]") == '["integer",1,100000]' ]] \
@@ -1664,5 +1665,57 @@ done
 jq -e '."x-kubernetes-validations"[0].rule | contains("self.thresholds")' <<<"$lt_spec" >/dev/null \
   || fail "ldt_21: spec.thresholds is missing from MimicLoadTest immutability CEL rule"
 echo "ldt_21: MimicLoadTest spec.thresholds schema and immutability rule match spec"
+
+# CRV-01 (#930): each CRD of mimic lists v1alpha1 (served, stored) and v1 (listed only), with one schema.
+crv_01() { # crv_01 <rendered file>: prints one line for each CRD that breaks a rule, and the number of CRDs on the last line
+  yq -o=json -I=0 'select(.kind == "CustomResourceDefinition" and .spec.group == "mimic.platform.io")' "$1" | jq -rs '
+    (.[] | .metadata.name as $n | .spec
+      | (if [.versions[] | [.name, .served, .storage]] != [["v1alpha1", true, true], ["v1", false, false]]
+          then "\($n): the versions are not v1alpha1 (served, stored) and v1 (listed only)" else empty end),
+        (if ([.versions[] | del(.name, .served, .storage)] | unique | length) != 1
+          then "\($n): the schema, the subresources or the printer columns of the two versions are different" else empty end),
+        (if any(.versions[]; has("deprecated") or has("deprecationWarning")) then "\($n): a version is deprecated" else empty end),
+        (if (.conversion.strategy // "None") != "None" then "\($n): the conversion strategy is not None" else empty end)),
+    length'
+}
+crv_out=$(crv_01 "$tmp/load.yaml")
+[[ $crv_out == 3 ]] || fail "crv_01: the render with the load test does not have 3 good CRDs: $crv_out"
+# The check itself: one different description of one version of one CRD makes it fail.
+for crd in mimicworkloads mimicconfigs mimicloadtests; do
+  CRD="$crd.mimic.platform.io" yq '(select(.kind == "CustomResourceDefinition" and .metadata.name == strenv(CRD))
+    | .spec.versions[1].schema.openAPIV3Schema.properties.spec.description) = "other"' "$tmp/load.yaml" > "$tmp/crv-bad.yaml"
+  [[ $(crv_01 "$tmp/crv-bad.yaml") == "$crd.mimic.platform.io: the schema,"* ]] \
+    || fail "crv_01: the check accepts a different description in one version of $crd"
+done
+echo "crv_01: the 3 CRDs list v1alpha1 (served, stored) and v1 (listed only) with one schema"
+
+# CRV-03 (#930): the conditions of MimicConfig have the schema of the conditions of MimicWorkload, descriptions aside.
+crv_conditions() { # crv_conditions <crd>: the schema of status.conditions in the default render, without the descriptions
+  CRD="$1.mimic.platform.io" yq -o=json -I=0 'select(.kind == "CustomResourceDefinition" and .metadata.name == strenv(CRD))
+    | .spec.versions[0].schema.openAPIV3Schema.properties.status.properties.conditions' "$tmp/default.yaml" \
+    | jq -cS 'del(.. | .description?)'
+}
+[[ $(crv_conditions mimicworkloads) == '{"items":{'* ]] || fail "crv_03: the MimicWorkload CRD has no status.conditions"
+[[ $(crv_conditions mimicconfigs) == "$(crv_conditions mimicworkloads)" ]] \
+  || fail "crv_03: status.conditions of MimicConfig and of MimicWorkload have different schemas"
+echo "crv_03: status.conditions of MimicConfig has the schema of MimicWorkload"
+
+# CRV-04 (#930): status.results of MimicLoadTest has a schema, whose leaves are those of the JSON of
+# mimic-core load::summary (results_keys.txt, compared with the JSON by the unit test crv_04).
+lt_results=$(yq -o=json -I=0 'select(.kind == "CustomResourceDefinition" and .metadata.name == "mimicloadtests.mimic.platform.io")
+  | .spec.versions[0].schema.openAPIV3Schema.properties.status.properties.results' "$tmp/load.yaml")
+[[ $lt_results != *x-kubernetes-preserve-unknown-fields* && $lt_results != *additionalProperties* ]] \
+  || fail "crv_04: status.results of MimicLoadTest keeps unknown fields"
+jq -r 'def leaves($path): if .type == "object" then (.properties | to_entries[] | .key as $key | .value | leaves("\($path).\($key)"))
+    elif .type == "array" then (.items | leaves("\($path)[]")) else "\($path) \(.type)" end;
+  leaves("results")' <<<"$lt_results" | LC_ALL=C sort > "$tmp/results-keys.txt"
+diff -u crates/mimic-core/src/load/results_keys.txt "$tmp/results-keys.txt" \
+  || fail "crv_04: load::summary and the MimicLoadTest CRD do not have the same fields of status.results"
+echo "crv_04: status.results of MimicLoadTest has the fields of load::summary, and no other"
+
+# CRV-05 (#930): the script that compares the CRDs with the frozen schemas of v1. deploy/helm/golden/crd-v1/ comes with
+# the step Serve of §7.16; until then, only its unit tests run.
+python3 -I scripts/test_check_crd_compat.py >/dev/null 2>&1 || fail "crv_05: scripts/test_check_crd_compat.py"
+echo "crv_05: the unit tests of scripts/check-crd-compat.py pass"
 
 echo "chart checks passed"

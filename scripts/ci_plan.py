@@ -75,6 +75,8 @@ CHART_FILES = frozenset(
         "scripts/lib/render-checks.sh",
         "scripts/check-dashboards.py",
         "scripts/test_check_dashboards.py",
+        "scripts/check-crd-compat.py",
+        "scripts/test_check_crd_compat.py",
         "scripts/pin-chart.sh",
         "scripts/pinned-image.sh",
     }
@@ -114,6 +116,9 @@ DOCS_FILES = frozenset(
 
 SPEC_FILES = frozenset({"docs/SPEC.md"})
 TRIVY_FILES = frozenset({".trivyignore.yaml"})
+
+# The chart-images job (#1022): the pins of the images that the chart installs, and the exceptions of their scan.
+CHART_IMAGES_FILES = frozenset({"images/Dockerfile", "images/trivyignore.yaml", "deploy/helm/mimic/values.yaml"})
 
 VENDORED_UI_DIRS = ("crates/mimic-controller/ui",)
 VENDORED_UI_FILES = frozenset({"scripts/vendor-swagger-ui.py", "scripts/test_vendor_swagger_ui.py"})
@@ -356,6 +361,7 @@ def classify(event, paths, base=None, run_e2e=False):
     workflow_scan = any(p in WORKFLOW_SCAN_FILES for p in paths)
     result["gate_codeql_actions"] |= workflow_scan
     result["gate_security"] |= workflow_scan
+    result["gate_chart_images"] = full or any(p in CHART_IMAGES_FILES for p in paths)
     result["gate_vendored_ui"] = full or any(under(p, VENDORED_UI_DIRS, VENDORED_UI_FILES) for p in paths)
     result["gate_e2e_autoscaling"] = full or any(
         under(p, AUTOSCALING_DIRS, AUTOSCALING_FILES) and not p.startswith(COMPOSE_PREFIXES) for p in paths

@@ -196,9 +196,21 @@ pub(super) async fn pods(client: kube::Client, hub: Arc<Hub>, controller_namespa
 async fn configs(client: kube::Client, hub: Arc<Hub>) {
     let kind = GroupVersionKind::gvk("mimic.platform.io", "v1alpha1", "MimicConfig");
     let kind = ApiResource::from_gvk(&kind);
-    let feed = |e| hub.feed_configs(e);
+    let feed = |e: Event<_>| {
+        let (config, status) = e.split();
+        hub.feed_configs(config);
+        hub.feed_config_status(status);
+    };
     let config = Config::default();
-    keep(client, kind, config, convert::config, feed, mesh_error).await;
+    keep(
+        client,
+        kind,
+        config,
+        convert::config_and_status,
+        feed,
+        mesh_error,
+    )
+    .await;
 }
 
 /// `ReferenceGrant`s, when the Gateway API CRD exists: it may be installed after the controller

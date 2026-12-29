@@ -152,9 +152,9 @@ valkey:
     enabled: false
     image:
       repository: docker.io/oliver006/redis_exporter
-      tag: v1.99.0
+      tag: v1.100.0
       # Pinned in images/Dockerfile (stage redis-exporter); scripts/check-pins.sh keeps the two equal.
-      digest: sha256:2c0cdc2452096b5af460d870e72fa6ee2ebb971780f443a616885685d2c0ebad
+      digest: sha256:726d1dfe7f19aba7118541081a4991e367f6e6fda012756ab3cea3a3a9852ea9
     resources:
       requests: {cpu: 10m, memory: 16Mi}
       limits: {memory: 32Mi}
@@ -284,9 +284,9 @@ monitoring:
     queryFrom: []
     image:
       repository: quay.io/prometheus/prometheus
-      tag: v3.16.0
+      tag: v3.17.0
       # Pinned in images/Dockerfile (stage prometheus); scripts/check-pins.sh keeps the two equal.
-      digest: sha256:9332054523223e2ddc18d8101799d54a4a8d823b030c53216f063a6c117773cd
+      digest: sha256:6f3b8b7ead4fb2d146b89503b5d244ee51dfa58316badee0fabbbca78c141438
     # --storage.tsdb.retention.time, and --storage.tsdb.retention.size below the emptyDir limit, so that the kubelet
     # never evicts the pod for its data.
     retention: 24h
@@ -305,9 +305,9 @@ monitoring:
     existingSecret: ""
     image:
       repository: docker.io/grafana/grafana
-      tag: 13.3.2-distroless
+      tag: 13.3.3-distroless
       # Pinned in images/Dockerfile (stage grafana); scripts/check-pins.sh keeps the two equal.
-      digest: sha256:d9425e704fa9dff189966b827fbc9b63befc5b443999c7b82193f1b1a73c74f7
+      digest: sha256:e4466e781be0f09ba040cf51b5d0c40e7eda18ba3680f3f296e76ff3fd8ca41d
     # The dashboard sidecar: it writes the dashboard files and never calls Grafana (no credential).
     sidecarImage:
       repository: quay.io/kiwigrid/k8s-sidecar

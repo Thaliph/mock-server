@@ -19,9 +19,11 @@ spec:
     plural: mimicconfigs
     singular: mimicconfig
   versions:
-    - name: v1alpha1
-      served: true
-      storage: true
+    # One schema for the two versions; v1 is listed and not served yet (spec §7.16, step Prepare).
+    {{- range $version := list "v1alpha1" "v1" }}
+    - name: {{ $version }}
+      served: {{ eq $version "v1alpha1" }}
+      storage: {{ eq $version "v1alpha1" }}
       subresources:
         status: {}
       additionalPrinterColumns:
@@ -43,27 +45,40 @@ spec:
               type: object
               properties:
                 conditions:
+                  description: >-
+                    `Accepted` (reasons Accepted, Conflicted, TargetNotFound, Invalid) and `ResolvedRefs` (reasons
+                    ResolvedRefs, RefNotPermitted), spec §7. A list map by type, with the fields of a Kubernetes
+                    metav1.Condition.
                   type: array
                   maxItems: 8
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [type]
                   items:
                     type: object
-                    required: [type, status]
+                    required: [type, status, lastTransitionTime, reason, message]
                     properties:
                       type:
                         type: string
-                        enum: [Accepted, ResolvedRefs]
+                        maxLength: 316
+                        pattern: '^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$'
                       status:
                         type: string
                         enum: ["True", "False", Unknown]
-                      reason:
-                        description: "Accepted: Accepted, Conflicted, TargetNotFound, Invalid. ResolvedRefs: ResolvedRefs, RefNotPermitted."
+                      observedGeneration:
+                        type: integer
+                        format: int64
+                        minimum: 0
+                      lastTransitionTime:
                         type: string
-                        maxLength: 64
+                        format: date-time
+                      reason:
+                        type: string
+                        minLength: 1
+                        maxLength: 1024
+                        pattern: '^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$'
                       message:
                         type: string
-                        maxLength: 1024
-                      observedGeneration: {type: integer, format: int64}
-                      lastTransitionTime: {type: string, format: date-time}
+                        maxLength: 32768
             spec:
               type: object
               required: [targetRefs]
@@ -124,12 +139,13 @@ spec:
                   type: object
                   properties:
                     slowStart:
-                      description: Slow start window of new endpoints, `<n>s`, 0s to 3600s; `0s` disables. Default 30s.
+                      description: Slow start window of new endpoints, a duration such as 90s or 1m30s, 0s to 1h; `0s` disables. Default 30s.
                       type: string
-                      pattern: '^[0-9]{1,4}s$'
+                      maxLength: 18
+                      pattern: '^([0-9]{1,5}(h|m|s)){1,3}$'
                   x-kubernetes-validations:
-                    - rule: "!has(self.slowStart) || int(self.slowStart.replace('s', '')) <= 3600"
-                      message: "loadBalancer.slowStart is at most 3600s"
+                    - rule: "!has(self.slowStart) || duration(self.slowStart) <= duration('1h')"
+                      message: "loadBalancer.slowStart is at most 1h"
                 retries:
                   description: >-
                     Retries after the first try, 0 to 10; `0` disables retries and the fallback to the ClusterIP.
@@ -155,11 +171,12 @@ spec:
                       minimum: 0
                       maximum: 1000
                     window:
-                      description: Length of the window, `<n>s`, 1s to 60s. Default 10s.
+                      description: Length of the window, a duration such as 30s or 1m, 1s to 60s. Default 10s.
                       type: string
-                      pattern: '^[0-9]{1,2}s$'
+                      maxLength: 18
+                      pattern: '^([0-9]{1,5}(h|m|s)){1,3}$'
                   x-kubernetes-validations:
-                    - rule: "!has(self.window) || (int(self.window.replace('s', '')) >= 1 && int(self.window.replace('s', '')) <= 60)"
+                    - rule: "!has(self.window) || (duration(self.window) >= duration('1s') && duration(self.window) <= duration('60s'))"
                       message: "retryBudget.window is 1s to 60s"
                 outlierDetection:
                   description: >-
@@ -178,16 +195,17 @@ spec:
                       minimum: 0
                       maximum: 100
                     baseEjectionTime:
-                      description: Time of the first ejection of an endpoint, `<n>s`, 1s to 300s; doubles for each next one. Default 30s.
+                      description: Time of the first ejection of an endpoint, a duration such as 90s or 1m30s, 1s to 300s; doubles for each next one. Default 30s.
                       type: string
-                      pattern: '^[0-9]{1,3}s$'
+                      maxLength: 18
+                      pattern: '^([0-9]{1,5}(h|m|s)){1,3}$'
                     maxEjectionPercent:
                       description: Share of the endpoints that may be ejected at once, rounded down, 0 to 100; `0` turns ejection off. Default 50.
                       type: integer
                       minimum: 0
                       maximum: 100
                   x-kubernetes-validations:
-                    - rule: "!has(self.baseEjectionTime) || (int(self.baseEjectionTime.replace('s', '')) >= 1 && int(self.baseEjectionTime.replace('s', '')) <= 300)"
+                    - rule: "!has(self.baseEjectionTime) || (duration(self.baseEjectionTime) >= duration('1s') && duration(self.baseEjectionTime) <= duration('300s'))"
                       message: "outlierDetection.baseEjectionTime is 1s to 300s"
                 circuitBreaker:
                   description: >-
@@ -347,3 +365,4 @@ spec:
                   message: "faults fit a Service target only"
                 - rule: "!has(self.admission) || self.targetRefs.exists(t, t.kind == 'Deployment')"
                   message: "admission fits a Deployment target only"
+    {{- end }}

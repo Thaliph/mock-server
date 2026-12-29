@@ -908,7 +908,7 @@ impl MeshState {
         };
         self.router().apply(&view);
         let table = Arc::new(Table::build_routed(&view, self.router()));
-        let (services, endpoints) = (view.services.len(), view.endpoint_count());
+        let (services, endpoints) = (view.services.len(), view.service_endpoint_count());
         // Pulled or persisted alike; a view of `"mesh": false` has none (spec §4.1).
         let previous = self.0.admitter.set_contract(view.admission);
         if previous != view.admission {

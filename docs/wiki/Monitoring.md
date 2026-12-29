@@ -392,13 +392,17 @@ namespace on that port ([Gateway](Gateway#a-networkpolicy-for-the-gateway-pods))
 
 ## Dashboards
 
-Five dashboards ship with the chart in `deploy/helm/mimic/dashboards/`: `mimic-controller`, `mimic-sidecar`
-(traffic), `mimic-discovery`, `mimic-mock-load` (mock mode and load tests) and `mimic-valkey`. With
-`monitoring.grafana.enabled`, or `monitoring.dashboards.enabled` for your own Grafana, the chart renders one
+Six dashboards ship with the chart in `deploy/helm/mimic/dashboards/`: `mimic-controller`, `mimic-sidecar`
+(traffic), `mimic-discovery`, `mimic-mock-load` (mock mode and load tests), `mimic-valkey`, and `mimic-diagnostic`.
+With `monitoring.grafana.enabled`, or `monitoring.dashboards.enabled` for your own Grafana, the chart renders one
 ConfigMap per file, labelled `grafana_dashboard: "1"`; `monitoring.dashboards.annotations` is added to each
 (for example `grafana_folder: Mimic`). They are tagged `mimic` and read the metrics listed above.
 
-The `mimic-sidecar` dashboard (variables `namespace` and `deployment`) has two rows for the mesh:
+Every dashboard includes a multi-value `Cluster` variable (`cluster`, defaulting to `All` with `allValue: ".*"`)
+(#983). On a single-cluster Prometheus without a `cluster` label, `cluster=~".*"` matches every series with no
+relabeling. On a multi-cluster Prometheus, select one or more clusters so identically named workloads stay apart.
+
+The `mimic-sidecar` dashboard (variables `cluster`, `namespace` and `deployment`) has two rows for the mesh:
 
 | Row | Panel | Query |
 |---|---|---|
