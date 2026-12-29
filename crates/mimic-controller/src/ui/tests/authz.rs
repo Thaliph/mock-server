@@ -447,6 +447,93 @@ async fn uaz_05_mutation_api_enforces_gate_gitops_revision_expiry_audit_and_mini
 }
 
 #[tokio::test]
+async fn mck_23_otlp_preflight_endpoint_checks_authz_validation_and_strict_isolation() {
+    let store = store(&valkey_url());
+    let shop_dep = unique("otlp");
+    let resources = ResourceCache::new();
+    let mut wl = mk_workload("shop", &shop_dep, 1, false);
+    wl.spec = json!({
+        "deployment": shop_dep,
+        "mode": "mock",
+        "mock": {
+            "passthrough": ["10.96.0.42", "otel.obs.svc"]
+        }
+    });
+    resources.apply(wl);
+
+    let policy = Arc::new(AuthzPolicy::from_json(POLICY_JSON).expect("policy"));
+    let authz_cfg = Arc::new(AuthzConfig {
+        policy: Some(policy),
+        mutation_enabled: false,
+        max_duration_secs: 3600,
+    });
+    let app = crate::ui::router_with(store, UiMetrics::default(), resources)
+        .layer(axum::Extension(authz_cfg));
+
+    // Unauthorized namespace -> 403.
+    let (status, _, _) = call_app(
+        &app,
+        Method::GET,
+        &format!("/v1/workloads/billing/{shop_dep}/otlp-preflight?protocol=grpc&ip=10.96.0.42"),
+        Some("tok-ro-shop"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 403, "unauthorized namespace must be denied");
+
+    // Invalid protocol or ip -> 400.
+    let (status, _, _) = call_app(
+        &app,
+        Method::GET,
+        &format!("/v1/workloads/shop/{shop_dep}/otlp-preflight?protocol=ftp&ip=10.96.0.42"),
+        Some("tok-ro-shop"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 400, "invalid protocol must return 400");
+
+    let (status, _, _) = call_app(
+        &app,
+        Method::GET,
+        &format!("/v1/workloads/shop/{shop_dep}/otlp-preflight?protocol=grpc&ip=not-an-ip"),
+        Some("tok-ro-shop"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 400, "invalid ip must return 400");
+
+    // Cleartext gRPC matching ClusterIP -> 200 allowed.
+    let (status, _, body) = call_app(
+        &app,
+        Method::GET,
+        &format!("/v1/workloads/shop/{shop_dep}/otlp-preflight?protocol=grpc&ip=10.96.0.42"),
+        Some("tok-ro-shop"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let ok: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(ok["status"], "allowed");
+    assert_eq!(ok["matched_entry"], "10.96.0.42");
+
+    // Strict isolation missing allowedPassthrough entry -> 200 blocked_by_strict_isolation.
+    let (status, _, body) = call_app(
+        &app,
+        Method::GET,
+        &format!(
+            "/v1/workloads/shop/{shop_dep}/otlp-preflight?protocol=http&host=otel.obs.svc&strict=true"
+        ),
+        Some("tok-ro-shop"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let blocked: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(blocked["status"], "blocked_by_strict_isolation");
+    assert_eq!(blocked["required_entry"], "otel.obs.svc");
+}
+
+#[tokio::test]
 async fn gw_157_gateway_routes_endpoint_reports_distinct_reasons_authz_and_traffic() {
     use crate::mesh::{Event, Hub, MeshConfig, MeshMetrics};
     use mimic_core::mesh::input::{

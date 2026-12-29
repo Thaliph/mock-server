@@ -10,6 +10,7 @@ mod effective;
 mod index;
 mod latency;
 mod matching;
+pub mod otlp;
 mod relayed;
 mod signature;
 mod tcp;
@@ -20,6 +21,8 @@ mod tests;
 mod tests_applied;
 #[cfg(test)]
 mod tests_convergence;
+#[cfg(test)]
+mod tests_otlp;
 #[cfg(test)]
 mod tests_tcp;
 
