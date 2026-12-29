@@ -96,6 +96,9 @@ All notable changes to mimic are documented in this file. The format follows
   `mimic_mesh_trust_root`. New path on its admin port: `/readyz/mesh`, which no probe uses yet.
   - **Upgrade:** a running pod changes only when you restart it. A sidecar that gets no certificate writes one WARN
     `mesh certificate request failed`, and tries again after at most 60 s. The wiki page Troubleshooting gives the causes.
+- **Docker Compose (#1026).** The new optional file `compose.mimic-monitoring.yaml` adds Prometheus and Grafana to a
+  project, on `http://localhost:3000`. The home page shows all the intercepted services: their state and mode, the calls,
+  the errors and the response times of each dependency, and the calls that the mock does not know.
 
 ### Fixed
 
