@@ -212,6 +212,7 @@ fn msh_27_a_mimicconfig_that_sets_nothing_has_none_and_a_malformed_one_is_still_
     }));
     let (_, c) = convert::config(&odd).unwrap();
     assert!(c.targets.is_empty());
+    assert_eq!(c.slow_start, Some(u32::MAX));
 }
 
 #[test]
@@ -371,7 +372,6 @@ fn cbr_03_a_base_ejection_time_that_does_not_parse_makes_the_config_invalid_and_
     let target = json!([{"group": "", "kind": "Service", "name": "cart"}]);
     for time in [
         json!("30"),
-        json!("1m"),
         json!("-1s"),
         json!(30),
         json!("soon"),
@@ -390,6 +390,83 @@ fn cbr_03_a_base_ejection_time_that_does_not_parse_makes_the_config_invalid_and_
         json!({"targetRefs": target, "outlierDetection": {"consecutiveFailures": -1}}),
     );
     assert!(validate(&c).is_err());
+}
+
+/// The three durations of a config (CRV-02): `loadBalancer.slowStart`, `retryBudget.window` and
+/// `outlierDetection.baseEjectionTime`, each set to `value`.
+fn durations(value: &serde_json::Value) -> [(&'static str, mimic_core::mesh::input::Config); 3] {
+    let target = json!([{"group": "", "kind": "Service", "name": "cart"}]);
+    [
+        (
+            "slowStart",
+            json!({"targetRefs": target, "loadBalancer": {"slowStart": value}}),
+        ),
+        (
+            "window",
+            json!({"targetRefs": target, "retryBudget": {"window": value}}),
+        ),
+        (
+            "baseEjectionTime",
+            json!({"targetRefs": target, "outlierDetection": {"baseEjectionTime": value}}),
+        ),
+    ]
+    .map(|(field, spec)| (field, service_config(spec)))
+}
+
+#[test]
+fn crv_02_the_durations_accept_h_m_and_s() {
+    for (case, (text, want)) in [
+        ("30s", 30),
+        ("1m", 60),
+        ("1m30s", 90),
+        ("5m", 300),
+        ("1h", 3600),
+        ("1h1s", 3601),
+        ("0s", 0),
+        ("99999h99999h99999h", 1_079_989_200),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let [(_, slow), (_, budget), (_, outlier)] = durations(&json!(text));
+        assert_eq!(slow.slow_start, Some(want), "slowStart, case {case}");
+        assert_eq!(
+            budget.retry_budget.and_then(|b| b.window_seconds),
+            Some(want),
+            "window, case {case}"
+        );
+        assert_eq!(
+            outlier
+                .outlier_detection
+                .and_then(|o| o.base_ejection_seconds),
+            Some(want),
+            "baseEjectionTime, case {case}"
+        );
+    }
+}
+
+#[test]
+fn crv_02_a_duration_that_the_schema_refuses_makes_the_config_invalid() {
+    for value in [
+        json!("500ms"),
+        json!("1s500ms"),
+        json!("1.5s"),
+        json!("-1s"),
+        json!("+1s"),
+        json!("30"),
+        json!(""),
+        json!(" 30s"),
+        json!("1s1s1s1s"),
+        json!("000030s"),
+        json!("soon"),
+        json!(30),
+        json!(null),
+    ] {
+        for (field, config) in durations(&value) {
+            let err = validate(&config).expect_err("must not validate");
+            assert!(err.contains(field), "{field} {value}: {err}");
+        }
+    }
 }
 
 fn fault_config(faults: serde_json::Value) -> mimic_core::mesh::input::Config {

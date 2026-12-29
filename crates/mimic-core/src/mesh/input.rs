@@ -151,7 +151,7 @@ pub struct Config {
     /// `spec.mesh.tls` (a Deployment or StatefulSet target only, §7.13 "One workload").
     pub mesh_tls: Option<MeshTlsSpec>,
     /// `spec.loadBalancer.slowStart` in seconds (a present `loadBalancer` without it is `None`
-    /// here: it sets nothing).
+    /// here: it sets nothing). A value the adapter cannot read arrives as `u32::MAX`.
     pub slow_start: Option<u32>,
     /// `spec.retries` (a Service target only).
     pub retries: Option<u32>,

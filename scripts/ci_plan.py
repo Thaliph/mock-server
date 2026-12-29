@@ -74,6 +74,8 @@ CHART_FILES = frozenset(
         "scripts/lib/render-checks.sh",
         "scripts/check-dashboards.py",
         "scripts/test_check_dashboards.py",
+        "scripts/check-crd-compat.py",
+        "scripts/test_check_crd_compat.py",
         "scripts/pin-chart.sh",
         "scripts/pinned-image.sh",
     }
