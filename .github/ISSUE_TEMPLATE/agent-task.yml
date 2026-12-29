@@ -1,0 +1,91 @@
+name: Agent task
+description: IMP-016 pilot tasks only until adoption — one testable outcome
+title: "task: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Until IMP-016 is adopted, use this for enrolled pilot tasks or drafts proposed for enrollment.
+        A draft does not enroll a task or authorize implementation. For CLI/API creation,
+        use `.agents/templates/agent-task-body.md` and the same readiness checks. See the
+        [workflow](https://github.com/Thaliph/mock-server/blob/main/.agents/workflow.md).
+        This public issue must contain no secrets, raw traffic, internal addresses or personal data.
+        Draft answers are allowed at creation. Only the PO can mark the issue ready after checking the DoR.
+  - type: textarea
+    id: outcome
+    attributes:
+      label: User problem, outcome and exclusions
+      description: One testable deliverable. List what this issue does not do; link the parent and ordered sub-issues if split.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Setup, action, observable result; SPEC criterion IDs for behavioral work. Include boundary and failure cases.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: DoR — base, area, write allowlist and read references
+      description: Exact writable paths (including new files and tests), base SHA, target crate, read-only paths and symbols. Prefer 1–3 files; justify more.
+    validations:
+      required: true
+  - type: textarea
+    id: decisions
+    attributes:
+      label: Technical decisions and shared-library impact
+      description: Exact signatures/types, bounds, ordering, error behavior and helpers. State none/internal/public API; attach expand-and-contract steps for public APIs. Use justified N/A for docs-only work.
+    validations:
+      required: true
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: Dependencies, active conflicts and owner
+      description: Linked blockers/PRs, search date and ownership. If none found, give the search. Unknowns block ready.
+    validations:
+      required: true
+  - type: textarea
+    id: docs_security
+    attributes:
+      label: Documentation and security plan
+      description: Real SPEC anchor and criterion IDs, wiki/config pages, sequence diagram for changed flows across more than two components. Security triggers, negative tests and audit owner, or justified N/A.
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: DoD — exact validation and review plan
+      description: Targeted loop commands, prerequisites, expected tests/assertions and mutations; separate pre-push/integration/CI gates and owner. Include applicable hygiene/security checks. Never waive AGENTS.md gates.
+    validations:
+      required: true
+  - type: dropdown
+    id: tier
+    attributes:
+      label: Execution tier
+      options:
+        - "tier:frontier"
+        - "tier:mid-local"
+        - "tier:tiny-local"
+    validations:
+      required: true
+  - type: textarea
+    id: budget
+    attributes:
+      label: Executor and loop budget
+      description: Actual provider/model (or unassigned), routing reason, max cycles (default 4), escalation owner. Existing earlier stops still apply, including two failed Antigravity attempts.
+    validations:
+      required: true
+  - type: textarea
+    id: signoffs
+    attributes:
+      label: Upstream decisions — complete before ready
+      description: Record role, decision and evidence/comment for each item. Pending at creation is allowed. Checkboxes alone are not approval.
+      placeholder: |
+        - [ ] PO: problem, exclusions and acceptance criteria — owner/evidence
+        - [ ] Architect: scope, interfaces, helpers, conflicts and commands — owner/evidence
+        - [ ] Doc: SPEC/wiki/diagram plan, or N/A with reason — owner/evidence
+        - [ ] Security: trigger review and audit owner, or N/A with reason — owner/evidence
+    validations:
+      required: true
