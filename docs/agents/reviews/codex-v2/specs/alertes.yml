@@ -1,0 +1,64 @@
+# Proposition pour Prometheus. Adapter les jobs et le seuil mesh à la release.
+# Ces signaux ne constituent pas une attestation d'isolement.
+groups:
+- name: mimic-operabilite
+  interval: 30s
+  rules:
+  - alert: MimicScrapeFailed
+    expr: up{job=~"mimic-sidecar|mimic-controller|mimic-gateway|mimic-valkey"} == 0
+    for: 2m
+    labels: {severity: warning}
+    annotations:
+      summary: 'Cible Mimic découverte et inaccessible'
+      description: 'Vérifier réseau, port, authentification et état du pod {{ $labels.pod }}. Les cibles absentes nécessitent un inventaire séparé.'
+  - alert: MimicMeshViewStale
+    expr: mimic_mesh_view_age_seconds{job="mimic-sidecar"} >= 60
+    for: 1m
+    labels: {severity: warning}
+    annotations:
+      summary: 'Vue ancienne sur {{ $labels.pod }}'
+      description: 'Aligner le seuil sur MIMIC_MESH_STALE_AFTER. Comparer les pulls, les replis et la disponibilité du contrôleur.'
+  - alert: MimicLogsDropped
+    expr: increase(mimic_log_lines_dropped_total{job=~"mimic-sidecar|mimic-controller|mimic-gateway"}[5m]) > 0
+    labels: {severity: warning}
+    annotations:
+      summary: 'Des journaux ont été perdus'
+      description: 'Inspecter stdout et le collecteur. Dégrader le niveau de confiance des recherches.'
+  - alert: MimicViewTruncated
+    expr: increase(mimic_mesh_view_truncated_total{job="mimic-controller"}[5m]) > 0
+    labels: {severity: warning}
+    annotations:
+      summary: 'Au moins une vue du mesh a été tronquée'
+      description: 'Identifier les limites atteintes et les Services omis avant de conclure sur la couverture.'
+  - alert: MimicValkeyProbeFailed
+    expr: mimic_valkey_up{job="mimic-controller"} == 0
+    for: 2m
+    labels: {severity: warning}
+    annotations:
+      summary: 'Le contrôleur ne confirme plus le stockage'
+      description: 'Vérifier PING, rôle du primaire, disponibilité et durée des écritures.'
+  - alert: MimicDiscoveryOutboundLoss
+    expr: increase(mimic_discovery_outbound_dropped_total{job="mimic-sidecar"}[5m]) > 0
+    labels: {severity: warning}
+    annotations:
+      summary: 'Parties sortantes écartées durant la découverte'
+      description: 'Vérifier le dernier push et la taille du rapport avant de promouvoir les contrats.'
+  - alert: MimicLoadRefusals
+    expr: |
+      (
+        sum by (cluster, namespace, load_test, pod) (rate(mimic_load_requests_total{job="mimic-load",result=~"refused|connect-failed|overloaded|queue-timeout|access-denied"}[2m]))
+        /
+        sum by (cluster, namespace, load_test, pod) (rate(mimic_load_requests_total{job="mimic-load"}[2m]))
+      ) > 0.01
+      and sum by (cluster, namespace, load_test, pod) (increase(mimic_load_requests_total{job="mimic-load"}[2m])) >= 100
+    labels: {severity: warning}
+    annotations:
+      summary: 'Plus de 1 % de refus côté générateur sur au moins 100 résultats'
+      description: 'Seuil proposé. Utiliser le résumé final du tir pour les durées courtes et la décision CI.'
+  - alert: MimicValkeyEvictions
+    expr: increase(redis_evicted_keys_total{job="mimic-valkey"}[5m]) > 0
+    labels: {severity: warning}
+    annotations:
+      summary: 'Valkey a évincé des clés'
+      description: 'Vérifier maxmemory, politique d’éviction et disponibilité des objets attendus.'
+

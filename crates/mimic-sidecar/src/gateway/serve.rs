@@ -263,9 +263,11 @@ async fn accept_loop(gateway: Arc<Gateway>, listener: TcpListener, addr: SocketA
         match accepted {
             Ok((stream, _)) => {
                 let Ok(slot) = gateway.slots.clone().try_acquire_owned() else {
+                    gateway.state.connection("refused");
                     drop(stream);
                     continue;
                 };
+                gateway.state.connection("accepted");
                 let active = gateway.track(slot);
                 tokio::spawn(connection(gateway.clone(), stream, addr, active));
             }
