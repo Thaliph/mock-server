@@ -46,6 +46,12 @@ mimic's images are pinned by digest only when `image.digest` and `inject.initIma
 are set; the default is the chart appVersion tag, so set both to pin them. CI scans images and checks
 dependencies with `cargo deny`.
 
+Prometheus, Grafana, the dashboard sidecar and the Redis exporter are images of other projects. The chart pins them by digest.
+CI scans them each week, and when a pin changes. A serious CVE that has a fix stops CI, or it is in the list
+[`images/trivyignore.yaml`](https://github.com/Thaliph/mock-server/blob/main/images/trivyignore.yaml) with the reason and an end
+date. If you do not want these images, set `monitoring.prometheus.enabled=false` and `monitoring.grafana.enabled=false`. If you
+want Prometheus to read the pods of some namespaces only, set `monitoring.prometheus.namespaces`.
+
 ## RBAC
 
 Controller (ClusterRole / Role):

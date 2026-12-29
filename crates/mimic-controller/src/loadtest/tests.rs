@@ -763,6 +763,17 @@ async fn ldt_07_invalid_values_no_report_no_endpoints_and_disabled_fail_with_the
     assert_eq!(f.phase(&bare), ("Failed".into(), "NoReport".into()));
     assert_eq!(f.phase(&rpc), ("Failed".into(), "NoEndpoints".into()));
     assert_eq!(f.status(&rpc)["skipped"], json!({"grpc": 1}));
+    assert_eq!(
+        f.status(&rpc)["coverage"],
+        json!({
+            "totalExchanges": 1,
+            "coveredExchanges": 0,
+            "skippedExchanges": 1,
+            "coveragePermille": 0,
+            "coveragePercent": 0.0,
+            "skippedByReason": {"grpc": 1},
+        })
+    );
     assert!(f.cluster.jobs().is_empty());
 
     let off = fx(None, |c| c.max_runs = 0).await;

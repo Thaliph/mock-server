@@ -9,6 +9,16 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **Pre-run weighted traffic coverage for load tests (#990).** `plan::plan` and `MimicLoadTest.status.coverage` now
+  report `totalExchanges`, `coveredExchanges`, `skippedExchanges`, `coveragePermille`, `coveragePercent`, and
+  `skippedByReason` alongside `status.skipped` before the Job starts and preserve it on terminal status.
+- **Optional Grafana `cluster` filter variable (#983).** All six shipped dashboards now expose a multi-value
+  `Cluster` variable (`allValue: ".*"`) and scope selectors with `cluster=~"$cluster"`. Single-cluster Prometheus
+  instances without a `cluster` label continue to match all series, while multi-cluster instances keep identically
+  named workloads separate.
+- **VM diagnostic checklist and recovery runbooks (#994).** [Virtual machines](docs/wiki/VM.md) now includes a
+  five-step diagnostic checklist (units/UID/sockets, `nftables` redirect rules, CA trust, controller/credential checks,
+  and canary traffic) and recovery runbooks for VM reboots, token/CA/seed rotation, and controller loss.
 - **Receiver of the mesh (step 7).** The inbound side of the sidecar now recognises mesh TLS 1.3 connections with ALPN
   `mimic-mesh/1`, checks the caller certificate and negotiated ALPN, logs `mesh_tls: true` and `peer` on access lines,
   treats a missing `close_notify` as a reset, and serves `503` `connect-failed` inside the encrypted stream when the
@@ -108,6 +118,9 @@ All notable changes to mimic are documented in this file. The format follows
 - **Zeroized mesh key generation (#934).** `MeshKey::generate` now draws scalar bytes into `zeroize::Zeroizing` and
   encodes temporary PKCS#8 DER bytes with `p256::SecretKey` and `SecretDocument` (`ZeroizeOnDrop`) instead of leaving an
   unzeroized `ring::pkcs8::Document` buffer on the stack.
+- **Images of the monitoring (#1022).** Prometheus 3.17.0, Grafana 13.3.3 and Redis exporter 1.100.0. CI now scans the images of
+  other projects that the chart installs, each week and when a pin changes. `images/trivyignore.yaml` lists the CVEs that remain,
+  with a reason and an end date for each one.
 - **Valkey image (#808).** The chart and the Docker Compose example use a new build of the Valkey image, with the fixes of
   busybox (CVE-2026-38754 and CVE-2026-124747) for amd64 and arm64. The two exceptions of the image scan are removed.
 
