@@ -6506,7 +6506,7 @@ one name in one namespace, `<namespace>/<application>`. A *marked pod* is a pod 
   an answer `200` of more than 64 KiB, or that is not the JSON of "Route". The next try is that of "Failed request". The
   process ignores a field of the answer that it does not know, so that a newer controller can add one. The process does not
   examine the serial number, the Subject Key Identifier and the Authority Key Identifier. No decision uses them: the signature
-  tells which root signed the certificate. It accepts a shorter lifetime, and refuses one that is longer than 25 h. It
+  tells which root signed the certificate. The process accepts a shorter lifetime, and refuses one that is longer than 25 h. It
   takes its trust domain from this certificate: it has no variable for it, and the check of a peer compares with it.
 - **Roots of the answer.** `roots` must hold 1 to 4 certificates, and each one must have `CA:TRUE`. Otherwise the process
   refuses the answer. It skips a root that expired, because an old root can stay beside the new one after a change of the
