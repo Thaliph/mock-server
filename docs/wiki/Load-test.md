@@ -118,7 +118,10 @@ get fresh values that keep their shape. Values that were redacted are sent as th
 (`Authorization: Bearer mimic-token`), unless `credentials.fields` supplies the real value from your Secret,
 which the author of the object must be allowed to `get` (see [Testing with credentials](#testing-with-credentials)).
 A placeholder that is not a value cannot be replayed: a sample with one in a path segment, a header name, a query key, a form key or a JSON object key is unusable, and an endpoint with no usable sample is skipped as `credentials`. Skipped endpoints are counted by reason in `status.skipped` (`grpc`, `upgrade`, `excluded`,
-`no_sample`, `credentials`, `opaque_body`, `limit`, `plan_size`). HTTP/1.1 cleartext only; gRPC is skipped.
+`no_sample`, `credentials`, `opaque_body`, `limit`, `plan_size`). Before the run starts, `status.coverage` reports the
+weighted traffic share covered by the plan (`totalExchanges`, `coveredExchanges`, `skippedExchanges`,
+`coveragePermille`, `coveragePercent`, and `skippedByReason`), so one high-volume skipped route outweighs rare ones.
+HTTP/1.1 cleartext only; gRPC is skipped.
 
 ## Isolated runs
 

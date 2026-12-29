@@ -80,6 +80,18 @@ spec:
                   description: Endpoints left out of the plan, by reason.
                   type: object
                   additionalProperties: {type: integer, format: int64}
+                coverage:
+                  description: Weighted traffic coverage of the generated plan before the run (spec §7.8, #990).
+                  type: object
+                  properties:
+                    totalExchanges: {type: integer, format: int64}
+                    coveredExchanges: {type: integer, format: int64}
+                    skippedExchanges: {type: integer, format: int64}
+                    coveragePermille: {type: integer, format: int64}
+                    coveragePercent: {type: number}
+                    skippedByReason:
+                      type: object
+                      additionalProperties: {type: integer, format: int64}
                 results:
                   description: Per endpoint and in total (spec §7.8, Results).
                   type: object
