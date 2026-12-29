@@ -281,10 +281,10 @@ seen() { some_calls; prom "$1" | jq -e 'length > 0' >/dev/null; }
 wait_for 60 seen 'rate(mimic_http_requests_total{direction="outbound", authority="users:8080", status_class="2xx"}[20s]) > 0' || fail "dcp_25: no rate of the calls to users"
 sed -i 's/"mode": "discovery"/"mode": "mock"/' mimic/workloads.json
 wait_for 60 mocked || fail "dcp_25: the mode mock does not start" # before the unknown call, or the discovery records it
-# grafana <expr>: the result of a query of the home page, for all the services.
+# grafana <expr>: the result of a query of the home page, for all the services, over RANGE.
 grafana() {
   local expr=${1//\$__rate_interval/20s}
-  expr=${expr//\$__range/5m}
+  expr=${expr//\$__range/${RANGE:-5m}}
   prom "${expr//\$service/.*}"
 }
 # panel <title>: the result of the first query of a panel.
@@ -298,6 +298,11 @@ first_miss() {
     && panel "Answers of the mock" | jq -e 'any(.[]; .metric.result == "miss" and (.value[1] | tonumber) >= 1)' >/dev/null
 }
 wait_for 15 first_miss || fail "dcp_25: the home page does not show the first call that is not in the recording"
+# A later call, when the counter is older than the range: the total still counts it, and only it.
+sleep 25
+[[ $(curl -s -o /dev/null -w '%{http_code}' "$FRONT/front/users/1/unknown") == 599 ]] || fail "dcp_25: the second unknown call does not get 599"
+next_miss() { RANGE=20s panel "Not recorded" | jq -e '.[0].value[1] | tonumber | . >= 1 and . < 2' >/dev/null; }
+wait_for 15 next_miss || fail "dcp_25: the home page does not show a later call that is not in the recording"
 out 'select(.mock == "miss")' | found 'GET users:8080/users/1/unknown' || fail "dcp_25: the command of the page does not list the unknown call"
 wait_for 60 seen 'rate(mimic_mock_requests_total{result="exact"}[20s]) > 0' || fail "dcp_25: no rate of the answers of the mock"
 # Each query of the home page has a result: the service had calls, errors, and calls that the mock does not know.
