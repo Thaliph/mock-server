@@ -185,6 +185,7 @@ async fn mtl_16_mesh_http1_and_discovery_and_access_log_and_no_alpn_refused() {
 
 #[tokio::test]
 async fn mtl_16_mesh_h2c_and_grpc_work() {
+    let _logs = capture_logs();
     let authority = Authority::new();
     let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
@@ -243,6 +244,7 @@ async fn mtl_16_mesh_h2c_and_grpc_work() {
 
 #[tokio::test]
 async fn mtl_16_mesh_websocket_upgrade_works() {
+    let _logs = capture_logs();
     let authority = Authority::new();
     let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
@@ -288,6 +290,7 @@ async fn mtl_16_mesh_websocket_upgrade_works() {
 
 #[tokio::test]
 async fn mtl_16_mesh_connect_failed_answers_503_inside_tls() {
+    let _logs = capture_logs();
     let authority = Authority::new();
     let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
@@ -340,6 +343,7 @@ async fn mtl_16_mesh_connect_failed_answers_503_inside_tls() {
 
 #[tokio::test]
 async fn mtl_16_mesh_app_tls_inside_mesh_passes_through() {
+    let _logs = capture_logs();
     let authority = Authority::new();
     let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
@@ -374,6 +378,7 @@ async fn mtl_16_mesh_app_tls_inside_mesh_passes_through() {
 
 #[tokio::test]
 async fn mtl_16_mesh_server_first_works_in_permissive() {
+    let _logs = capture_logs();
     let authority = Authority::new();
     let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
@@ -404,6 +409,7 @@ async fn mtl_16_mesh_server_first_works_in_permissive() {
 
 #[tokio::test]
 async fn mtl_17_plain_app_tls_and_server_first_pass_through_unchanged() {
+    let _logs = capture_logs();
     for mode in [TlsMode::Off, TlsMode::Permissive] {
         let authority = Authority::new();
         let server = creds_for(&authority, IDENTITY);
@@ -537,6 +543,7 @@ async fn spawn_receiver_with_metrics(
 
 #[tokio::test]
 async fn mtl_18_off_immediate_permissive_hold_and_late_client_hello() {
+    let _logs = capture_logs();
     let authority = Authority::new();
     let caller = creds_for(&authority, CART);
     let hello = real_mesh_client_hello(&caller, IDENTITY);
@@ -701,6 +708,7 @@ async fn mtl_18_off_immediate_permissive_hold_and_late_client_hello() {
 
 #[tokio::test]
 async fn mtl_18_permissive_delayed_mesh_peer_works() {
+    let _logs = capture_logs();
     let authority = Authority::new();
     let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
@@ -791,6 +799,7 @@ async fn mtl_18_permissive_delayed_mesh_peer_works() {
 
 #[tokio::test]
 async fn mtl_22_handshake_slot_limits_and_timeout_and_early_close() {
+    let _logs = capture_logs();
     let authority = Authority::new();
     let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
@@ -899,6 +908,7 @@ async fn mtl_22_handshake_slot_limits_and_timeout_and_early_close() {
 
 #[tokio::test]
 async fn mtl_22_half_client_hello_takes_no_slot_and_stays_open_past_6s() {
+    let _logs = capture_logs();
     let authority = Authority::new();
     let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
@@ -974,6 +984,7 @@ async fn mtl_22_half_client_hello_takes_no_slot_and_stays_open_past_6s() {
 
 #[tokio::test]
 async fn mtl_22_ten_ip_whole_hello_flood_serves_valid_peer_under_limit() {
+    let _logs = capture_logs();
     let authority = Authority::new();
     let server = creds_for(&authority, IDENTITY);
     let caller = creds_for(&authority, CART);
@@ -1385,6 +1396,7 @@ async fn mtl_16_strict_decrypted_protocols_and_connect_failed() {
 
 #[tokio::test]
 async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_ports() {
+    let _logs = capture_logs();
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let authority = Authority::new();
@@ -1678,6 +1690,7 @@ async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_p
 
 #[tokio::test]
 async fn mtl_22_strict_half_client_hello_resets_within_6s_with_timeout() {
+    let _logs = capture_logs();
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let authority = Authority::new();
@@ -1801,6 +1814,7 @@ async fn mtl_22_strict_half_client_hello_resets_within_6s_with_timeout() {
 
 #[tokio::test]
 async fn mtl_42_receiver_mode_changes_from_view_with_120s_grace() {
+    let _logs = capture_logs();
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use mimic_core::mesh::view::View;
