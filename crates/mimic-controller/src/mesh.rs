@@ -30,6 +30,8 @@ pub(crate) mod tests_authority_form;
 #[cfg(test)]
 mod tests_config;
 #[cfg(test)]
+mod tests_config_status;
+#[cfg(test)]
 mod tests_convert;
 #[cfg(test)]
 mod tests_gateway;

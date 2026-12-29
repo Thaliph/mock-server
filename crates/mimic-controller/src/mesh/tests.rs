@@ -12,6 +12,7 @@ use mimic_core::mesh::input::{
 use mimic_core::mesh::view::{Limits, View};
 use tokio::time::Instant;
 
+use super::convert::ConfigObserved;
 use super::status::{self, ApplyFuture, StatusSink};
 use super::{Answer, Event, Hub, MeshConfig, MeshMetrics};
 
@@ -138,6 +139,16 @@ pub(crate) fn put_slice(hub: &Hub, s: EndpointSlice) {
 
 pub(crate) fn put_config(hub: &Hub, c: Config) {
     hub.feed_configs(Event::Apply(key(&c.namespace, &c.name), c));
+}
+
+/// The watch reads config `shop/c` of generation 1 at `version`, with `conditions` in its status.
+fn put_conditions(hub: &Hub, version: &str, conditions: &serde_json::Value) {
+    let observed = ConfigObserved {
+        generation: 1,
+        resource_version: version.into(),
+        conditions: conditions.as_array().cloned().unwrap_or_default(),
+    };
+    hub.feed_config_status(Event::Apply(key("shop", "c"), observed));
 }
 
 pub(crate) fn put_deployment(hub: &Hub, ns: &str, name: &str) {
@@ -293,6 +304,8 @@ async fn msh_22_while_changes_keep_arriving_the_waits_double_up_to_one_second() 
     assert!(before.elapsed() < Duration::from_millis(110));
 }
 
+const NOW: &str = "2026-12-29T10:00:00Z";
+
 #[derive(Default)]
 struct Recorder {
     applied: Mutex<Vec<(String, String, serde_json::Value)>>,
@@ -356,18 +369,20 @@ async fn msh_25_a_destination_gains_endpoints_with_a_grant_and_loses_them_withou
     ));
 
     let sink = Recorder::default();
-    let mut last = Default::default();
-    status::pass(&hub.published().snapshot, &mut last, &sink).await;
+    let mut sent = Default::default();
+    put_conditions(&hub, "1", &serde_json::Value::Null);
+    status::pass(&hub, &mut sent, &sink, NOW).await;
     let (ok, reason, message) = resolved(&status_of(&sink, "c"));
     assert_eq!((ok.as_str(), reason.as_str()), ("False", "RefNotPermitted"));
     assert!(message.contains("risk/scoring"), "{message}");
 
+    put_conditions(&hub, "2", &status_of(&sink, "c"));
     put_grant(&hub, "g", grant("risk", "shop"));
     hub.publish_now();
     assert!(has_endpoint(
         &body_of(&hub, "shop", "cart", Mode::None).await.1
     ));
-    status::pass(&hub.published().snapshot, &mut last, &sink).await;
+    status::pass(&hub, &mut sent, &sink, NOW).await;
     assert_eq!(resolved(&status_of(&sink, "c")).0, "True");
 
     hub.feed_grants(Event::Delete(key("risk", "g")));
@@ -396,19 +411,19 @@ async fn msh_25_statuses_are_applied_by_mimic_mesh_once_and_a_failed_apply_is_re
     synced(&hub);
     put_deployment(&hub, "shop", "cart");
     put_config(&hub, config("shop", "c", "cart", &[]));
+    put_conditions(&hub, "1", &serde_json::Value::Null);
     hub.publish_now();
-    let snapshot = hub.published().snapshot.clone();
     let sink = Recorder::default();
-    let mut last = Default::default();
+    let mut sent = Default::default();
     *sink.fail.lock().unwrap() = true;
     assert!(
-        !status::pass(&snapshot, &mut last, &sink).await,
+        status::pass(&hub, &mut sent, &sink, NOW).await.is_some(),
         "a failure is reported"
     );
     assert!(sink.applied.lock().unwrap().is_empty());
     *sink.fail.lock().unwrap() = false;
-    assert!(status::pass(&snapshot, &mut last, &sink).await);
-    assert!(status::pass(&snapshot, &mut last, &sink).await);
+    assert!(status::pass(&hub, &mut sent, &sink, NOW).await.is_none());
+    assert!(status::pass(&hub, &mut sent, &sink, NOW).await.is_none());
     let applied = sink.applied.lock().unwrap();
     assert_eq!(applied.len(), 1, "an unchanged status is not applied again");
     let (ns, name, body) = &applied[0];
