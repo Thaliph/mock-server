@@ -9,6 +9,11 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **Read-only Compose `nftables` and capability preflight check (#993).** Added
+  `MIMIC_REDIRECT_TARGET=netns MIMIC_REDIRECT_ACTION=check` in `mimic-init` (runs `nft -c -f -` with structured
+  `cause`, `hint`, `cap_net_admin`, and sanitized `error` diagnostics without changing rules), pure classifiers in
+  `mimic_core::redirect`, and `examples/docker-compose/preflight.sh` to validate Linux runtime, Compose v2,
+  `CAP_NET_ADMIN`, and kernel `nf_tables` support before starting Compose containers.
 - **Per-parent Gateway API `HTTPRoute` diagnostic view (#1004).** Added `mimic_core::gateway::diagnose::diagnose_routes`
   and read-only `GET /v1/gateway/routes` (`?namespace=<ns>`) to report `accepted`, `resolved_refs`, `programmed`,
   listener `allowedRoutes`/hostname checks, backend status (`RefNotPermitted`, `BackendNotFound`, `invalid_kind`), and

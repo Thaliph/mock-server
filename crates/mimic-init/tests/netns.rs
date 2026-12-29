@@ -226,7 +226,10 @@ fn dcp_27_check_runs_nft_in_check_mode_and_exits_0_without_holding() {
     let path = path_env(dir.path());
     let (status, stdout, stderr) = run(BIN, &[], &netns(&path, "check"));
     assert_eq!(status.code(), Some(0), "stdout={stdout} stderr={stderr}");
-    assert_eq!(fs::read_to_string(dir.path().join("nft.args")).unwrap(), "-c -f -\n");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("nft.args")).unwrap(),
+        "-c -f -\n"
+    );
     assert_eq!(
         fs::read_to_string(dir.path().join("nft.stdin")).unwrap(),
         netns_rules(&RedirectConfig {
@@ -281,7 +284,10 @@ fn dcp_27_check_reports_missing_kernel_support_and_permissions_clearly() {
         assert_eq!(entries[0]["level"], "ERROR", "{name}: {stdout}");
         assert_eq!(entries[0]["target"], "netns", "{name}: {stdout}");
         assert_eq!(entries[0]["check"], "preflight", "{name}: {stdout}");
-        assert_eq!(entries[0]["message"], "preflight failed", "{name}: {stdout}");
+        assert_eq!(
+            entries[0]["message"], "preflight failed",
+            "{name}: {stdout}"
+        );
         assert_eq!(entries[0]["cause"], expected_cause, "{name}: {stdout}");
         assert!(
             entries[0]["hint"].as_str().is_some_and(|h| !h.is_empty()),
@@ -391,7 +397,10 @@ exit 1
         "MIMIC_REDIRECT_TARGET=netns",
         "MIMIC_REDIRECT_ACTION=check",
     ] {
-        assert!(run_line.contains(required), "missing {required} in {run_line}");
+        assert!(
+            run_line.contains(required),
+            "missing {required} in {run_line}"
+        );
     }
     assert!(!run_line.contains("--privileged"));
     assert!(!run_line.contains("--network host"));

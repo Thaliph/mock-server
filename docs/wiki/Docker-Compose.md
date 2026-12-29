@@ -53,6 +53,20 @@ mimic adds these containers to the project. In this list, `front` is the service
 **Not supported:** Docker Desktop, macOS, Windows, rootful Podman, Podman before version 6 and `podman-compose` (the
 Python tool). mimic images for `arm64` exist, but no test of this page runs on `arm64`.
 
+### Preflight check
+
+Before you create the Compose containers, run the read-only preflight script from `examples/docker-compose`:
+
+```bash
+./preflight.sh
+```
+
+The script checks that the container runtime runs on Linux, that Docker Compose v2 is available, and runs one temporary
+read-only `mimic-init` container with `MIMIC_REDIRECT_TARGET=netns`, `MIMIC_REDIRECT_ACTION=check`,
+`--cap-drop ALL`, and `--cap-add NET_ADMIN`. It runs `nft -c -f -` and makes no change to host or container networking.
+If a prerequisite is missing (for example `missing_nftables_kernel_support` or `missing_net_admin`), the script exits
+`1` and prints the cause and a hint.
+
 ### Verify the images (optional)
 
 The images are signed. To verify them, install [cosign](https://docs.sigstore.dev/cosign/system_config/installation/).
