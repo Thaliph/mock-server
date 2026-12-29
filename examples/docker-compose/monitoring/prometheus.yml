@@ -1,0 +1,21 @@
+# The metrics that the Prometheus of compose.monitoring.yaml reads.
+# For each intercepted service, add "<service>-mimic-pod:15100" to the first list.
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: mimic-sidecar
+    static_configs:
+      - targets: ["front-mimic-pod:15100"]
+    relabel_configs:                     # front-mimic-pod:15100 gives deployment="front"
+      - source_labels: [__address__]
+        regex: (.+)-mimic-pod:15100
+        target_label: deployment
+      - source_labels: [__address__]
+        regex: (.+)-mimic-pod:15100
+        target_label: pod
+      - target_label: namespace
+        replacement: local
+  - job_name: mimic-controller
+    static_configs:
+      - targets: ["mimic-controller:8081"]
+        labels: {namespace: local, pod: mimic-controller}
