@@ -397,3 +397,33 @@ async fn mck_08_a_stalled_pulls_write_never_delays_the_answer_and_over_16_are_dr
     }
     panic!("the writes in flight never finished");
 }
+
+#[tokio::test]
+async fn mwc_05_pull_with_pod_uid_claim_writes_three_token_pulls_entry() {
+    let s = setup(Options::default());
+    push_report(&s, "pay", SESSION, 1, &outbound_report(&[AUTHORITY])).await;
+    workload(&s, &s.ns, "pay-workload", true, 100);
+    let tok = format!("ns|{}|{}|t|uid-test-1", s.ns, pod_of("pay"));
+    let answer = request(&s.router, Method::GET, Some(&tok), "pay", "?format=1", None).await;
+    assert_eq!(
+        answer.status, 200,
+        "pull with pod UID claim should succeed with 200"
+    );
+    let found = pulls_when(&s, "pay", |p| {
+        p.get(&pod_of("pay"))
+            .is_some_and(|v| v.ends_with(" uid-test-1"))
+    })
+    .await;
+    let parsed = mimic_core::mock::parse_pull(&found[&pod_of("pay")])
+        .expect("3-token :pulls value should parse cleanly");
+    assert_eq!(
+        parsed.0,
+        mimic_core::Mode::Mock,
+        "parsed mode should be mock"
+    );
+    assert_eq!(
+        parsed.2,
+        Some("uid-test-1"),
+        "parsed pod UID should match TokenReview claim"
+    );
+}

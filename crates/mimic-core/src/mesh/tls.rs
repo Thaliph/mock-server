@@ -49,6 +49,90 @@ impl FromStr for TlsMode {
     }
 }
 
+/// Duration of the grace window for `off -> strict` (receiver) and `permissive/strict -> off`
+/// (caller) mode changes (spec §7.13 "Change of the mode", MTL-41).
+pub const MODE_TRANSITION_GRACE: Duration = Duration::from_secs(120);
+
+/// Pure tracker of the mesh TLS mode in force (spec §7.13 "Modes", "Change of the mode", MTL-41).
+///
+/// No I/O and no wall clock: callers pass monotonic elapsed durations `now`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModeTracker {
+    mode: TlsMode,
+    seen_view: bool,
+    receiver_grace: Option<(TlsMode, Duration)>,
+    caller_grace: Option<(TlsMode, Duration)>,
+}
+
+impl ModeTracker {
+    /// Before the first format-2 view from the controller, uses the strictest of `start` and
+    /// `saved` (or `start` when no readable file exists).
+    pub fn new(start: TlsMode, saved: Option<TlsMode>) -> Self {
+        let mode = saved.map_or(start, |s| start.max(s));
+        ModeTracker {
+            mode,
+            seen_view: false,
+            receiver_grace: None,
+            caller_grace: None,
+        }
+    }
+
+    /// The target mode in force (ignoring active transition grace windows).
+    pub fn current(&self) -> TlsMode {
+        self.mode
+    }
+
+    /// Applies the mode from an accepted format-2 view at monotonic time `now`.
+    ///
+    /// Re-applying the same mode preserves any active grace window. Changing to a different mode
+    /// cancels any prior grace window and applies the table of §7.13 "Change of the mode".
+    /// `immediate` bypasses the grace window (gateway first view).
+    pub fn apply_view(&mut self, view_mode: TlsMode, now: Duration, immediate: bool) {
+        let prev = self.mode;
+        self.mode = view_mode;
+        let first = !self.seen_view;
+        self.seen_view = true;
+        if first && immediate {
+            self.receiver_grace = None;
+            self.caller_grace = None;
+            return;
+        }
+        if view_mode == prev {
+            return;
+        }
+        let until = now.saturating_add(MODE_TRANSITION_GRACE);
+        self.receiver_grace = None;
+        self.caller_grace = None;
+        match (prev, view_mode) {
+            (TlsMode::Off, TlsMode::Strict) => {
+                // Receiver accepts plain connections for 120 s more; caller encrypts at once.
+                self.receiver_grace = Some((TlsMode::Permissive, until));
+            }
+            (TlsMode::Permissive | TlsMode::Strict, TlsMode::Off) => {
+                // Receiver accepts plain at once; caller keeps encrypting for 120 s more.
+                self.caller_grace = Some((prev, until));
+            }
+            _ => {}
+        }
+    }
+
+    /// Effective mode for inbound receiver decisions at monotonic time `now`.
+    pub fn receiver_mode(&self, now: Duration) -> TlsMode {
+        match self.receiver_grace {
+            Some((grace_mode, until)) if now < until => grace_mode,
+            _ => self.mode,
+        }
+    }
+
+    /// Effective mode for outbound caller decisions at monotonic time `now`.
+    pub fn caller_mode(&self, now: Duration) -> TlsMode {
+        match self.caller_grace {
+            Some((grace_mode, until)) if now < until => grace_mode,
+            _ => self.mode,
+        }
+    }
+}
+
 /// The decision of the receiver from the bytes read so far and the time since the accept (spec
 /// §7.13 "The receiver", MTL-15).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,3 +301,142 @@ impl fmt::Display for Reason {
 }
 
 impl std::error::Error for Reason {}
+
+#[cfg(test)]
+mod tests_mode {
+    use super::*;
+
+    #[test]
+    fn mtl_41_mode_tracker_start_saved_and_transition_table() {
+        // Without a saved value, start wins; with a saved value, strictest wins until first view.
+        assert_eq!(
+            ModeTracker::new(TlsMode::Off, None).current(),
+            TlsMode::Off,
+            "start=off with no saved value must stay off"
+        );
+        assert_eq!(
+            ModeTracker::new(TlsMode::Off, Some(TlsMode::Strict)).current(),
+            TlsMode::Strict,
+            "strictest of start=off and saved=strict must be strict"
+        );
+        assert_eq!(
+            ModeTracker::new(TlsMode::Permissive, Some(TlsMode::Off)).current(),
+            TlsMode::Permissive,
+            "strictest of start=permissive and saved=off must be permissive"
+        );
+
+        let grace = MODE_TRANSITION_GRACE;
+        assert_eq!(
+            grace,
+            Duration::from_secs(120),
+            "mode transition grace must be 120 s"
+        );
+
+        // off -> permissive: immediate for receiver and caller.
+        let mut t = ModeTracker::new(TlsMode::Off, None);
+        t.apply_view(TlsMode::Permissive, Duration::from_secs(10), false);
+        assert_eq!(t.current(), TlsMode::Permissive, "view decides after apply");
+        assert_eq!(
+            (
+                t.receiver_mode(Duration::from_secs(10)),
+                t.caller_mode(Duration::from_secs(10))
+            ),
+            (TlsMode::Permissive, TlsMode::Permissive),
+            "off->permissive must apply immediately"
+        );
+
+        // off -> strict: caller encrypts at once; receiver accepts plain for 120 s then strict.
+        let mut t = ModeTracker::new(TlsMode::Off, None);
+        t.apply_view(TlsMode::Strict, Duration::from_secs(5), false);
+        assert_eq!(
+            t.caller_mode(Duration::from_secs(5)),
+            TlsMode::Strict,
+            "off->strict caller must encrypt immediately"
+        );
+        assert_eq!(
+            t.receiver_mode(Duration::from_secs(5)),
+            TlsMode::Permissive,
+            "off->strict receiver must accept plain at t=0"
+        );
+        assert_eq!(
+            t.receiver_mode(Duration::from_secs(124)),
+            TlsMode::Permissive,
+            "off->strict receiver must accept plain at t=119s"
+        );
+        // Re-applying the same mode must not cancel the active grace.
+        t.apply_view(TlsMode::Strict, Duration::from_secs(50), false);
+        assert_eq!(
+            t.receiver_mode(Duration::from_secs(124)),
+            TlsMode::Permissive,
+            "same mode must not shorten or restart off->strict grace"
+        );
+        assert_eq!(
+            t.receiver_mode(Duration::from_secs(125)),
+            TlsMode::Strict,
+            "off->strict receiver must switch to strict at t=120s"
+        );
+
+        // permissive -> strict: immediate for receiver and caller.
+        let mut t = ModeTracker::new(TlsMode::Permissive, None);
+        t.apply_view(TlsMode::Strict, Duration::from_secs(0), false);
+        assert_eq!(
+            (
+                t.receiver_mode(Duration::from_secs(0)),
+                t.caller_mode(Duration::from_secs(0))
+            ),
+            (TlsMode::Strict, TlsMode::Strict),
+            "permissive->strict must apply immediately"
+        );
+
+        // strict -> permissive: immediate.
+        t.apply_view(TlsMode::Permissive, Duration::from_secs(1), false);
+        assert_eq!(
+            (
+                t.receiver_mode(Duration::from_secs(1)),
+                t.caller_mode(Duration::from_secs(1))
+            ),
+            (TlsMode::Permissive, TlsMode::Permissive),
+            "strict->permissive must apply immediately"
+        );
+
+        // permissive -> off and strict -> off: receiver off at once; caller keeps encrypting 120 s.
+        for start in [TlsMode::Permissive, TlsMode::Strict] {
+            let mut t = ModeTracker::new(start, None);
+            t.apply_view(TlsMode::Off, Duration::from_secs(10), false);
+            assert_eq!(
+                t.receiver_mode(Duration::from_secs(10)),
+                TlsMode::Off,
+                "{start:?}->off receiver must accept plain immediately"
+            );
+            assert_eq!(
+                t.caller_mode(Duration::from_secs(129)),
+                start,
+                "{start:?}->off caller must keep encrypting at t=119s"
+            );
+            assert_eq!(
+                t.caller_mode(Duration::from_secs(130)),
+                TlsMode::Off,
+                "{start:?}->off caller must drop to off at t=120s"
+            );
+        }
+
+        // A second change cancels the prior 120 s grace.
+        let mut t = ModeTracker::new(TlsMode::Off, None);
+        t.apply_view(TlsMode::Strict, Duration::from_secs(0), false);
+        t.apply_view(TlsMode::Permissive, Duration::from_secs(30), false);
+        assert_eq!(
+            t.receiver_mode(Duration::from_secs(30)),
+            TlsMode::Permissive,
+            "second change must cancel prior grace"
+        );
+
+        // Gateway first view (immediate=true) applies with no grace.
+        let mut t = ModeTracker::new(TlsMode::Off, None);
+        t.apply_view(TlsMode::Strict, Duration::from_secs(0), true);
+        assert_eq!(
+            t.receiver_mode(Duration::from_secs(0)),
+            TlsMode::Strict,
+            "immediate=true must bypass 120 s grace"
+        );
+    }
+}

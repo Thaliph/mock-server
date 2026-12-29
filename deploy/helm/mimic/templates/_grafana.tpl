@@ -18,6 +18,9 @@
 {{- with .Values.monitoring.grafana.datasourceUrl -}}
 {{ . }}
 {{- else -}}
+{{- if not .Values.monitoring.prometheus.enabled -}}
+{{- fail "monitoring.grafana.enabled=true requires either monitoring.prometheus.enabled=true or a non-empty monitoring.grafana.datasourceUrl" -}}
+{{- end -}}
 http://{{ .Release.Name }}-prometheus:9090
 {{- end -}}
 {{- end -}}

@@ -2211,6 +2211,759 @@ data:
 apiVersion: v1
 kind: ConfigMap
 metadata:
+  name: mimic-dashboard-mimic-diagnostic
+  namespace: mimic-system
+  labels:
+    app.kubernetes.io/part-of: mimic
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/instance: mimic
+    app.kubernetes.io/version: "1.0.0-beta.1.rc.1"
+    helm.sh/chart: mimic-1.0.0-beta.1.rc.1
+    grafana_dashboard: "1"
+data:
+  mimic-diagnostic.json: |
+    {
+      "annotations": {
+        "list": [
+          {
+            "datasource": {
+              "type": "prometheus",
+              "uid": "${datasource}"
+            },
+            "enable": true,
+            "expr": "count(time() - process_start_time_seconds{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"} < 60) > 0",
+            "iconColor": "blue",
+            "name": "Process started",
+            "step": "60s",
+            "titleFormat": "Process started"
+          }
+        ]
+      },
+      "description": "Traffic diagnostic for one injected deployment: modes, target reachability, mesh view age, fallbacks, out-of-scope traffic, mock decisions, and discovery pushes.",
+      "editable": false,
+      "fiscalYearStartMonth": 0,
+      "graphTooltip": 1,
+      "id": null,
+      "links": [
+        {
+          "asDropdown": true,
+          "icon": "external link",
+          "includeVars": true,
+          "keepTime": true,
+          "tags": [
+            "mimic"
+          ],
+          "targetBlank": false,
+          "title": "Mimic",
+          "tooltip": "",
+          "type": "dashboards"
+        }
+      ],
+      "panels": [
+        {
+          "collapsed": false,
+          "gridPos": {
+            "h": 1,
+            "w": 24,
+            "x": 0,
+            "y": 0
+          },
+          "id": 1,
+          "panels": [],
+          "title": "Coverage",
+          "type": "row"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Pod count per active mode (none, discovery, mock).",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "thresholds"
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "blue",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 4,
+            "w": 12,
+            "x": 0,
+            "y": 1
+          },
+          "id": 2,
+          "options": {
+            "colorMode": "none",
+            "graphMode": "none",
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "textMode": "value_and_name"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (mode) (mimic_mode{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"} == 1)",
+              "legendFormat": "{{mode}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Pods by effective mode",
+          "type": "stat"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Scraped sidecar targets reporting up=1 versus total known targets.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "thresholds"
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "blue",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 4,
+            "w": 12,
+            "x": 12,
+            "y": 1
+          },
+          "id": 3,
+          "options": {
+            "colorMode": "none",
+            "graphMode": "none",
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "textMode": "value_and_name"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "sum(up{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"})",
+              "legendFormat": "reachable",
+              "range": true,
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "count(up{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"})",
+              "legendFormat": "known",
+              "range": true,
+              "refId": "B"
+            }
+          ],
+          "title": "Reachable and known targets",
+          "type": "stat"
+        },
+        {
+          "collapsed": false,
+          "gridPos": {
+            "h": 1,
+            "w": 24,
+            "x": 0,
+            "y": 5
+          },
+          "id": 4,
+          "panels": [],
+          "title": "Mesh",
+          "type": "row"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Age of the mesh view held by each sidecar pod. 0 can mean either a fresh view or no view yet (check mimic_mesh_view_services > 0).",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "lineWidth": 1
+              },
+              "mappings": [],
+              "unit": "s"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 6
+          },
+          "id": 5,
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "max by (pod) (mimic_mesh_view_age_seconds{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"})",
+              "legendFormat": "{{pod}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "View age per pod",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Mesh-routed HTTP requests by Service, backend, and reason.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "lineWidth": 1
+              },
+              "mappings": [],
+              "unit": "reqps"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 6
+          },
+          "id": 6,
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (service, backend, reason) (rate(mimic_mesh_requests_total{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__rate_interval]))",
+              "legendFormat": "{{service}} / {{backend}} / {{reason}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Mesh HTTP requests",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "HTTP requests and L4 connections falling back to the original ClusterIP destination.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "lineWidth": 1
+              },
+              "mappings": [],
+              "unit": "ops"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 14
+          },
+          "id": 7,
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (backend) (rate(mimic_mesh_fallbacks_total{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__rate_interval]))",
+              "legendFormat": "{{backend}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Fallback events per second (HTTP + L4)",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Connections outside the mesh view per pod.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "lineWidth": 1
+              },
+              "mappings": [],
+              "unit": "ops"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 14
+          },
+          "id": 8,
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (pod) (rate(mimic_mesh_unscoped_connections_total{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__rate_interval]))",
+              "legendFormat": "{{pod}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Out-of-scope connections",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Upstream connection attempts per backend and result.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "lineWidth": 1
+              },
+              "mappings": [],
+              "unit": "ops"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 24,
+            "x": 0,
+            "y": 22
+          },
+          "id": 9,
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (backend, result) (rate(mimic_mesh_attempts_total{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__rate_interval]))",
+              "legendFormat": "{{backend}} / {{result}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Attempts by backend and result",
+          "type": "timeseries"
+        },
+        {
+          "collapsed": false,
+          "gridPos": {
+            "h": 1,
+            "w": 24,
+            "x": 0,
+            "y": 30
+          },
+          "id": 10,
+          "panels": [],
+          "title": "Mock & discovery",
+          "type": "row"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Mocked outbound requests by match tier.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "lineWidth": 1
+              },
+              "mappings": [],
+              "unit": "reqps"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 0,
+            "y": 31
+          },
+          "id": 11,
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (result) (rate(mimic_mock_requests_total{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__rate_interval]))",
+              "legendFormat": "{{result}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Mock decisions",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Recorded and skipped exchanges by direction and result.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "lineWidth": 1
+              },
+              "mappings": [],
+              "unit": "ops"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 8,
+            "y": 31
+          },
+          "id": 12,
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (direction, result) (rate(mimic_discovery_exchanges_total{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__rate_interval]))",
+              "legendFormat": "{{direction}} / {{result}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Discovery exchanges",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "Discovery report push attempts by result.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "lineWidth": 1
+              },
+              "mappings": [],
+              "unit": "ops"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 16,
+            "y": 31
+          },
+          "id": 13,
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (result) (rate(mimic_discovery_pushes_total{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"}[$__rate_interval]))",
+              "legendFormat": "{{result}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Report pushes to controller",
+          "type": "timeseries"
+        }
+      ],
+      "refresh": "30s",
+      "schemaVersion": 39,
+      "tags": [
+        "mimic"
+      ],
+      "templating": {
+        "list": [
+          {
+            "hide": 0,
+            "includeAll": false,
+            "label": "Datasource",
+            "multi": false,
+            "name": "datasource",
+            "options": [],
+            "query": "prometheus",
+            "refresh": 1,
+            "regex": "",
+            "type": "datasource"
+          },
+          {
+            "current": {},
+            "datasource": {
+              "type": "prometheus",
+              "uid": "${datasource}"
+            },
+            "definition": "label_values(mimic_build_info{job=\"mimic-sidecar\"}, namespace)",
+            "hide": 0,
+            "includeAll": false,
+            "label": "Namespace",
+            "multi": false,
+            "name": "namespace",
+            "options": [],
+            "query": {
+              "qryType": 1,
+              "query": "label_values(mimic_build_info{job=\"mimic-sidecar\"}, namespace)",
+              "refId": "PrometheusVariableQueryEditor-VariableQuery"
+            },
+            "refresh": 2,
+            "regex": "",
+            "sort": 1,
+            "type": "query"
+          },
+          {
+            "current": {},
+            "datasource": {
+              "type": "prometheus",
+              "uid": "${datasource}"
+            },
+            "definition": "label_values(mimic_build_info{job=\"mimic-sidecar\", namespace=\"$namespace\"}, deployment)",
+            "hide": 0,
+            "includeAll": false,
+            "label": "Deployment",
+            "multi": false,
+            "name": "deployment",
+            "options": [],
+            "query": {
+              "qryType": 1,
+              "query": "label_values(mimic_build_info{job=\"mimic-sidecar\", namespace=\"$namespace\"}, deployment)",
+              "refId": "PrometheusVariableQueryEditor-VariableQuery"
+            },
+            "refresh": 2,
+            "regex": "",
+            "sort": 1,
+            "type": "query"
+          }
+        ]
+      },
+      "time": {
+        "from": "now-1h",
+        "to": "now"
+      },
+      "timepicker": {},
+      "timezone": "browser",
+      "title": "Mimic / Traffic diagnostic",
+      "uid": "mimic-diagnostic",
+      "version": 1,
+      "weekStart": ""
+    }
+---
+# Source: mimic/templates/dashboards.yaml
+# A Grafana dashboard of spec section 9.1, picked up by the dashboard sidecar through its label. The file is copied
+# unchanged: no templating inside the JSON, so ${datasource} and $__rate_interval reach Grafana as written.
+apiVersion: v1
+kind: ConfigMap
+metadata:
   name: mimic-dashboard-mimic-discovery
   namespace: mimic-system
   labels:
@@ -3763,27 +4516,13 @@ data:
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "description": "Mode of the pods: discovery or mock. The two values differ while the pods converge.",
+          "description": "Pod count per effective mode (none, discovery, mock). Mixed states show multiple groups.",
           "fieldConfig": {
             "defaults": {
               "color": {
                 "mode": "thresholds"
               },
-              "mappings": [
-                {
-                  "options": {
-                    "0": {
-                      "index": 0,
-                      "text": "discovery"
-                    },
-                    "1": {
-                      "index": 1,
-                      "text": "mock"
-                    }
-                  },
-                  "type": "value"
-                }
-              ],
+              "mappings": [],
               "thresholds": {
                 "mode": "absolute",
                 "steps": [
@@ -3823,24 +4562,13 @@ data:
                 "uid": "${datasource}"
               },
               "editorMode": "code",
-              "expr": "min(mimic_mock_mode{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"})",
-              "legendFormat": "min",
+              "expr": "sum by (mode) (mimic_mode{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"})",
+              "legendFormat": "{{mode}}",
               "range": true,
               "refId": "A"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${datasource}"
-              },
-              "editorMode": "code",
-              "expr": "max(mimic_mock_mode{job=\"mimic-sidecar\", namespace=\"$namespace\", deployment=\"$deployment\"})",
-              "legendFormat": "max",
-              "range": true,
-              "refId": "B"
             }
           ],
-          "title": "Mode (min, max over pods)",
+          "title": "Pods by effective mode",
           "type": "stat"
         },
         {
@@ -7508,13 +8236,30 @@ data:
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "description": "1 while the exporter reaches Valkey.",
+          "description": "1 when every scraped Valkey exporter target is up; 0 flags any failing target. No data means valkey.metrics.enabled is false or the exporter is not scraped.",
           "fieldConfig": {
             "defaults": {
               "color": {
                 "mode": "thresholds"
               },
-              "mappings": [],
+              "mappings": [
+                {
+                  "options": {
+                    "0": {
+                      "color": "red",
+                      "index": 0,
+                      "text": "Scrape failed"
+                    },
+                    "1": {
+                      "color": "green",
+                      "index": 1,
+                      "text": "Scraped"
+                    }
+                  },
+                  "type": "value"
+                }
+              ],
+              "noValue": "Exporter disabled or not scraped",
               "thresholds": {
                 "mode": "absolute",
                 "steps": [
@@ -7534,8 +8279,89 @@ data:
           },
           "gridPos": {
             "h": 4,
-            "w": 6,
+            "w": 4,
             "x": 0,
+            "y": 1
+          },
+          "id": 23,
+          "options": {
+            "colorMode": "background",
+            "graphMode": "none",
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "textMode": "auto"
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "min(up{job=\"mimic-valkey\", namespace=\"$namespace\"})",
+              "legendFormat": "__auto",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Exporter scrape up (min)",
+          "type": "stat"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "1 while the exporter reaches Valkey.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "thresholds"
+              },
+              "mappings": [
+                {
+                  "options": {
+                    "0": {
+                      "color": "red",
+                      "index": 0,
+                      "text": "Valkey unreachable"
+                    },
+                    "1": {
+                      "color": "green",
+                      "index": 1,
+                      "text": "Valkey up"
+                    }
+                  },
+                  "type": "value"
+                }
+              ],
+              "noValue": "No exporter data (check Exporter scrape up)",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "red",
+                    "value": null
+                  },
+                  {
+                    "color": "green",
+                    "value": 1
+                  }
+                ]
+              },
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 4,
+            "w": 4,
+            "x": 4,
             "y": 1
           },
           "id": 2,
@@ -7594,8 +8420,8 @@ data:
           },
           "gridPos": {
             "h": 4,
-            "w": 6,
-            "x": 6,
+            "w": 4,
+            "x": 8,
             "y": 1
           },
           "id": 3,
@@ -7680,7 +8506,7 @@ data:
           },
           "gridPos": {
             "h": 4,
-            "w": 6,
+            "w": 8,
             "x": 12,
             "y": 1
           },
@@ -7761,8 +8587,8 @@ data:
           },
           "gridPos": {
             "h": 4,
-            "w": 6,
-            "x": 18,
+            "w": 4,
+            "x": 20,
             "y": 1
           },
           "id": 5,
@@ -8866,6 +9692,29 @@ data:
             target_label: load_test
           - target_label: job
             replacement: mimic-load
+      - job_name: mimic-gateway
+        metrics_path: /metrics
+        scrape_interval: 30s
+        kubernetes_sd_configs:
+          - role: pod
+            selectors:
+              - role: pod
+                label: "mimic.platform.io/gateway"
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_container_port_name]
+            action: keep
+            regex: "mimic-admin"
+          - source_labels: [__meta_kubernetes_pod_phase]
+            action: drop
+            regex: "Succeeded|Failed"
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_pod_label_mimic_platform_io_gateway]
+            target_label: gateway
+          - target_label: job
+            replacement: mimic-gateway
 ---
 # Source: mimic/templates/crd.yaml
 # MimicWorkload (spec §7, §7.1): spec.deployment, spec.mode, (F10) spec.mock (#607: spec.mock.match, #608: spec.mock.tcp), (F3) spec.tls.exclude and (F4) spec.discovery.redact, (F5) status.discovery, (#606) status.conditions.
@@ -9021,6 +9870,44 @@ spec:
                       type: integer
                       format: int64
                       default: 0
+                    coverage:
+                      description: Per-pod UID injection and pull coverage from the pod cache (spec §7.4, #966). Absent when mesh mode is disabled.
+                      type: object
+                      properties:
+                        state:
+                          description: Coverage summary state.
+                          type: string
+                          enum: [full, partial, none, unknown]
+                        expected:
+                          description: Non-terminated pods of the Deployment in the pod cache.
+                          type: integer
+                          format: int64
+                          minimum: 0
+                        injected:
+                          description: Expected pods carrying mimic.platform.io/injected.
+                          type: integer
+                          format: int64
+                          minimum: 0
+                        active:
+                          description: Injected expected pods with a matching fresh pull for the effective mode.
+                          type: integer
+                          format: int64
+                          minimum: 0
+                        uninjected:
+                          description: Expected pods missing mimic.platform.io/injected.
+                          type: integer
+                          format: int64
+                          minimum: 0
+                        otherMode:
+                          description: Injected expected pods with a matching fresh pull for another mode.
+                          type: integer
+                          format: int64
+                          minimum: 0
+                        stale:
+                          description: In-window non-VM :pulls entries that do not match any expected pod.
+                          type: integer
+                          format: int64
+                          minimum: 0
                 mock:
                   description: Active pinned mock asset of the Deployment and whether its bytes are available in Valkey (spec §7.4). Absent when unpinned.
                   type: object
@@ -10244,7 +11131,7 @@ spec:
         app.kubernetes.io/name: mimic-prometheus
       annotations:
         # Prometheus has no reload endpoint here (no --web.enable-lifecycle): a change of the scrape jobs rolls the pod.
-        checksum/config: b75e4b356e31204a99d891fbe0b7267b5373a602d84221819bdd49e805ec0b50
+        checksum/config: 773f3b45ab274c3906912802ed65e48f348d0ea913896f5bea1910cec5c1d581
     spec:
       serviceAccountName: mimic-prometheus
       automountServiceAccountToken: true

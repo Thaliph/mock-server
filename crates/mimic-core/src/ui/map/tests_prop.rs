@@ -126,13 +126,9 @@ proptest! {
 #[test]
 fn exp_20_a_cycle_a_self_call_and_an_isolated_node_are_laid_out() {
     let sources = [
-        source(
-            "a",
-            "x",
-            vec![call("y.a.svc:80", 1, 0), call("x.a.svc:80", 1, 0)],
-        ),
-        source("a", "y", vec![call("z.a.svc:80", 1, 0)]),
-        source("a", "z", vec![call("x.a.svc:80", 1, 0)]),
+        source("a", "x", vec![call("y:80", 1, 0), call("x:80", 1, 0)]),
+        source("a", "y", vec![call("z:80", 1, 0)]),
+        source("a", "z", vec![call("x:80", 1, 0)]),
         source("a", "w", vec![]),
     ];
     let map = build(&sources, None, &Limits::default());

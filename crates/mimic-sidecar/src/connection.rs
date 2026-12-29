@@ -134,11 +134,12 @@ pub(crate) async fn handle(
     if direction == Direction::Inbound
         && let Some(cert_state) = shared.mesh_certificate()
     {
+        let plain_ports = shared.mesh_plain_ports();
         match mesh::receiver::accept(
             client,
             dst,
             shared.mesh_tls(),
-            shared.mesh_plain_ports(),
+            &plain_ports,
             cert_state,
             shared.mesh_receiver(),
             started,

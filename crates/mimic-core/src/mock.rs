@@ -4,6 +4,7 @@
 
 mod applied;
 mod convergence;
+mod coverage;
 mod effective;
 mod index;
 mod latency;
@@ -28,9 +29,10 @@ use crate::discovery::histogram::Histogram;
 
 pub use applied::{Applied, Condition, ConditionStatus, ModeAppliedInput, mode_applied};
 pub use convergence::{
-    Convergence, MAX_SETS, RelayedStatus, SetsStatus, VM_PULL_PREFIX, convergence, relayed_status,
-    sets_status,
+    Convergence, MAX_PULL_UID_BYTES, MAX_SETS, RelayedStatus, SetsStatus, VM_PULL_PREFIX,
+    convergence, parse_pull, relayed_status, sets_status,
 };
+pub use coverage::{Coverage, CoverageState, ExpectedPod, evaluate_coverage};
 pub use effective::{
     DEFAULT_FACTOR, Effective, MockSettings, effective, missing_asset_etag, valid_asset_digest,
 };

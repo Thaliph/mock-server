@@ -235,7 +235,9 @@ async fn run(
     } else {
         None
     };
-    let mesh_tls = mesh.tls;
+    let mesh_tls = mesh_state
+        .as_ref()
+        .map_or(mesh.tls, |state| state.current_tls_mode());
     let certificate = mesh.enabled.then(|| {
         let state = CertificateState::new(mesh_tls);
         state.register(&mut metrics);

@@ -602,6 +602,7 @@ const fn invalid(reason: &'static str) -> Refusal {
 struct Caller {
     namespace: String,
     pod: String,
+    pod_uid: Option<String>,
     deployment: String,
     gateway: Option<String>,
     /// The application in the certificate.
@@ -770,6 +771,7 @@ impl SidecarApi {
             .ok_or(FORBIDDEN)?;
         caller.namespace = namespace.to_string();
         caller.pod = review.pod.clone().unwrap_or_default();
+        caller.pod_uid = review.pod_uid.clone();
         Ok(Identity {
             namespace: namespace.to_string(),
             service_account: Some(service_account.to_string()),

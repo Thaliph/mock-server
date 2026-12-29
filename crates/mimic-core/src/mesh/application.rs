@@ -54,7 +54,7 @@ fn replica_set_without<'a>(pod: &'a Pod, hash_label: &str) -> Option<&'a str> {
 }
 
 /// `<name>`, if the ReplicaSet `owner` is `<name>-<hash>`.
-pub(crate) fn without_hash<'a>(owner: &'a str, hash: &str) -> Option<&'a str> {
+pub fn without_hash<'a>(owner: &'a str, hash: &str) -> Option<&'a str> {
     let name = owner.strip_suffix(hash)?.strip_suffix('-')?;
     (!hash.is_empty() && !name.is_empty()).then_some(name)
 }

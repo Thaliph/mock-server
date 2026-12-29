@@ -2,8 +2,14 @@
 
 Step 4 of [Get started](Home#get-started). A `MimicLoadTest` replays the
 inbound endpoints that mimic discovered on one Deployment against that Deployment's pods, with no scenario to
-write. It runs **only while the Deployment is in [mock mode](Mock-mode)**, so the load does not reach the
-real destinations the application calls.
+write. Mock mode is required. Allowed passthrough, real datastores, mirrors, and requests in flight can
+still reach a live dependency.
+
+> **Warning**
+> `mimic-load` sends generated requests and mapped `credentials` over **cleartext HTTP/1.1** to target pod IPs.
+> In-flight requests during a mode exit, plus calls to real datastores, `spec.mock.passthrough` destinations,
+> and routed backends or mirrors, can reach real backends. Run load tests **only in isolated test environments**
+> with **disposable test credentials**. Do not use production secrets.
 
 ## Turn it on
 
@@ -112,6 +118,9 @@ A placeholder that is not a value cannot be replayed: a sample with one in a pat
 
 ## Testing with credentials
 
+> **Note**
+> Mapped credential values travel in **cleartext HTTP/1.1**. Use disposable test values in isolated environments only.
+
 An authenticated endpoint rejects a request that carries a placeholder, unless you choose one of two ways.
 Without either, it answers `4xx`.
 
@@ -214,8 +223,29 @@ counts in `requests` and `rps`, not in `statuses` nor in the latency, which stay
 `requests` is the sum of `statuses`, `errors` and `mimicErrors`:
 
 ```bash
-kubectl -n demo get mimicloadtest front-1 -o json | jq '.status.results.total | {requests, statuses, mimicErrors}'
+kubectl -n demo get mimicloadtest front-1 -o json | jq '.status.results.total | {offered, requests, missed, useful2xx, usefulRps, refusals, errorCount, timedResponses, statuses, mimicErrors}'
 ```
+
+Each row also separates useful application traffic from refusals, errors, and missed sends:
+- `offered`: `requests + missed`.
+- `useful2xx`: count of `2xx` responses only.
+- `usefulRps`: `useful2xx * 1000 / elapsed_ms`, rounded.
+- `refusals`: sum of `mimicErrors` and `errors.refused`.
+- `errorCount`: sum of non-refused `errors` and `statuses["5xx"]`.
+- `timedResponses`: sum of `statuses`, the exact count behind `latencyMicros`.
+
+To fail a run automatically when refusals or errors exceed a share of sent requests, set the optional immutable
+`spec.thresholds` fields (integer percents `0` to `100`, exact integer comparison `count * 100 > requests * limit`):
+
+```yaml
+spec:
+  thresholds:
+    maxRefusalPercent: 1
+    maxErrorPercent: 1
+```
+
+A completed run that exceeds a configured threshold ends `Failed` with reason `ThresholdExceeded` and a message that
+names the field and counts only.
 
 On the generator's `/metrics`, `mimic_load_requests_total{result}` has the same three reasons as values of
 `result`, and a refusal is not observed in `mimic_load_request_duration_seconds`. No log line is written per

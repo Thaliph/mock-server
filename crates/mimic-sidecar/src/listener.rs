@@ -472,7 +472,9 @@ impl Shared {
     }
 
     pub(crate) fn mesh_tls(&self) -> mimic_core::mesh::tls::TlsMode {
-        self.mesh_tls
+        self.mesh
+            .as_ref()
+            .map_or(self.mesh_tls, |mesh| mesh.receiver_tls_mode())
     }
 
     /// Sets the pod ports that stay open to plain connections in `strict` mode (§7.13).
@@ -481,8 +483,10 @@ impl Shared {
         self
     }
 
-    pub(crate) fn mesh_plain_ports(&self) -> &[u16] {
-        &self.mesh_plain_ports
+    pub(crate) fn mesh_plain_ports(&self) -> Vec<u16> {
+        self.mesh
+            .as_ref()
+            .map_or_else(|| self.mesh_plain_ports.clone(), |mesh| mesh.plain_ports())
     }
 
     /// Intercepts outbound TLS as `tls` says instead of passing it all through.

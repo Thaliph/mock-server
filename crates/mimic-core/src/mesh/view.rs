@@ -1419,3 +1419,74 @@ impl Fit {
         }
     }
 }
+
+/// Merges a format-1 view onto the last accepted format-2 view (spec §7.13 "A view of format 1
+/// after a view of format 2", MTL-40).
+///
+/// Preserves `identities`, `pending`, `strict` Services, and `tls` from `prev_v2`. Unknown
+/// endpoint IPs in a `mesh: true` format-1 view are added to `pending` (sorted, deduplicated, never
+/// duplicating `identities`). On `mesh: false`, preserves `prev_v2` Services/ports/endpoints/strict
+/// with default policy and without routes or admission.
+pub fn merge_format1_onto_format2(v1: &View, prev_v2: &View) -> View {
+    let identities: BTreeMap<String, BTreeMap<IpAddr, String>> =
+        prev_v2.identities.clone().unwrap_or_default();
+    let mut pending_sets: BTreeMap<String, BTreeSet<IpAddr>> = prev_v2
+        .pending
+        .as_ref()
+        .map(|p| {
+            p.iter()
+                .map(|(ns, ips)| (ns.clone(), ips.iter().copied().collect()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (services, admission) = if v1.mesh {
+        let mut services = BTreeMap::new();
+        for (key, svc) in &v1.services {
+            let mut merged_svc = svc.clone();
+            merged_svc.strict = prev_v2.services.get(key).is_some_and(|s| s.strict);
+            if let Some((ns, _)) = key.split_once('/') {
+                let ns_ids = identities.get(ns);
+                for ep in merged_svc.endpoints.values().flatten() {
+                    let known = ns_ids.is_some_and(|m| m.contains_key(&ep.ip));
+                    if !known {
+                        pending_sets
+                            .entry(ns.to_string())
+                            .or_default()
+                            .insert(ep.ip);
+                    }
+                }
+            }
+            services.insert(key.clone(), merged_svc);
+        }
+        (services, v1.admission)
+    } else {
+        let mut services = BTreeMap::new();
+        for (key, svc) in &prev_v2.services {
+            let mut merged_svc = svc.clone();
+            merged_svc.policy = super::policy::defaults();
+            merged_svc.routes = Vec::new();
+            services.insert(key.clone(), merged_svc);
+        }
+        (services, None)
+    };
+
+    let pending: BTreeMap<String, Vec<IpAddr>> = pending_sets
+        .into_iter()
+        .filter(|(_, ips)| !ips.is_empty())
+        .map(|(ns, ips)| (ns, ips.into_iter().collect()))
+        .collect();
+
+    View {
+        admission,
+        cluster: v1.cluster.clone(),
+        format: FORMAT_2,
+        generations: v1.generations.clone(),
+        identities: Some(identities),
+        mesh: v1.mesh,
+        mode: v1.mode.clone(),
+        pending: Some(pending),
+        services,
+        tls: prev_v2.tls.clone(),
+    }
+}
