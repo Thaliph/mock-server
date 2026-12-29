@@ -443,7 +443,7 @@ async fn mtl_16_mesh_server_first_works_in_permissive() {
 }
 
 #[tokio::test]
-async fn mtl_17_plain_app_tls_and_server_first_pass_through_unchanged() {
+async fn mtl_17_a_server_first_app_answers_a_plain_client() {
     for mode in [TlsMode::Off, TlsMode::Permissive] {
         let authority = Authority::new();
         let server = creds_for(&authority, IDENTITY);
@@ -470,45 +470,59 @@ async fn mtl_17_plain_app_tls_and_server_first_pass_through_unchanged() {
         banner_app.await.unwrap();
         banner_shared.shutdown();
     }
+}
 
+#[tokio::test]
+async fn mtl_17_the_tls_of_the_app_reaches_it_unchanged() {
     let authority = Authority::new();
-    let server = creds_for(&authority, IDENTITY);
-    let app_hello: Vec<u8> = vec![
-        0x16, 0x03, 0x01, 0x00, 0x3b, 0x01, 0x00, 0x00, 0x37, 0x03, 0x03, 0x11, 0x11, 0x11, 0x11,
-        0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
-        0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x00, 0x00,
-        0x02, 0x13, 0x01, 0x01, 0x00, 0x00, 0x0c, 0x00, 0x10, 0x00, 0x08, 0x00, 0x06, 0x02, b'h',
-        b'2', 0x00, 0x00, 0x00,
-    ];
-    let expected = app_hello.clone();
-
-    let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let app_addr = app_listener.local_addr().unwrap();
-    let app = tokio::spawn(async move {
-        let (mut s, _) = app_listener.accept().await.unwrap();
-        let mut buf = vec![0u8; expected.len()];
-        s.read_exact(&mut buf).await.unwrap();
-        assert_eq!(buf, expected, "app sees original ClientHello byte for byte");
-        s.write_all(b"HI").await.unwrap();
-    });
-
-    let (inbound, shared) = spawn_receiver(app_addr, TlsMode::Permissive, server, None).await;
-    let mut s = TcpStream::connect(inbound).await.unwrap();
-    s.write_all(&app_hello).await.unwrap();
-    let mut reply = [0u8; 2];
-    s.read_exact(&mut reply).await.unwrap();
-    assert_eq!(&reply, b"HI", "app TLS reply");
-    app.await.unwrap();
-    shared.shutdown();
+    let caller = creds_for(&authority, CART);
+    let expected = BTreeSet::from([Identity::parse(IDENTITY).unwrap().application]);
+    for mode in [TlsMode::Off, TlsMode::Permissive] {
+        for alpn in [
+            &[&b"h2"[..]][..],
+            &[b"http/1.1"],
+            &[b"h2", b"http/1.1"],
+            &[],
+        ] {
+            let mut config = caller.caller(expected.clone(), clock()).unwrap();
+            config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+            let hello = client_hello(config);
+            let app = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let server = creds_for(&authority, IDENTITY);
+            let (inbound, shared) =
+                spawn_receiver(app.local_addr().unwrap(), mode, server, None).await;
+            let mut client = TcpStream::connect(inbound).await.unwrap();
+            let (mut app, _) = app.accept().await.unwrap();
+            // In two parts, as two segments of a network.
+            let (one, two) = hello.split_at(hello.len() / 2);
+            client.write_all(one).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            client.write_all(two).await.unwrap();
+            let mut got = vec![0u8; hello.len()];
+            tokio::time::timeout(Duration::from_secs(3), app.read_exact(&mut got))
+                .await
+                .unwrap_or_else(|_| panic!("{mode:?} {alpn:?}: no ClientHello"))
+                .unwrap();
+            assert!(got == hello, "{mode:?} {alpn:?}: the ClientHello changed");
+            app.write_all(b"HI").await.unwrap();
+            let mut reply = [0u8; 2];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"HI", "{mode:?} {alpn:?}");
+            shared.shutdown();
+        }
+    }
 }
 
 /// Builds a real TLS 1.3 ClientHello offering ALPN `mimic-mesh/1` so `rustls::ServerConnection`
 /// accepts it and holds the handshake slot waiting for Certificate/Finished (MTL-18, MTL-22).
 fn real_mesh_client_hello(caller: &Credentials, expected_id: &str) -> Vec<u8> {
     let expected = BTreeSet::from([Identity::parse(expected_id).unwrap().application]);
-    let cfg = Arc::new(caller.caller(expected, clock()).unwrap());
+    client_hello(caller.caller(expected, clock()).unwrap())
+}
+
+fn client_hello(config: rustls::ClientConfig) -> Vec<u8> {
     let name = ServerName::try_from("mimic.invalid").unwrap();
-    let mut conn = rustls::ClientConnection::new(cfg, name).unwrap();
+    let mut conn = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
     let mut hello = Vec::new();
     conn.write_tls(&mut hello).unwrap();
     hello
@@ -1427,6 +1441,7 @@ async fn mtl_16_strict_decrypted_protocols_and_connect_failed() {
 async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_ports() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    let logs = capture_logs();
     let authority = Authority::new();
     let other_authority = Authority::new();
     let caller = creds_for(&authority, CART);
@@ -1519,6 +1534,7 @@ async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_p
             .unwrap(),
     );
     let tcp = TcpStream::connect(inbound).await.unwrap();
+    let untrusted_addr = tcp.local_addr().unwrap().to_string();
     let untrusted_rejected = tokio::time::timeout(Duration::from_secs(3), async {
         match TlsConnector::from(untrusted_cfg)
             .connect(ServerName::try_from("mimic.invalid").unwrap(), tcp)
@@ -1591,6 +1607,10 @@ async fn mtl_19_strict_refuses_plain_app_tls_untrusted_silent_and_allows_plain_p
         1,
         "untrusted client cert must count reason=untrusted once"
     );
+    let failed = logs.messages("mesh handshake failed").await;
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["reason"], "untrusted");
+    assert_eq!(failed[0]["peer"], untrusted_addr, "the line names the peer");
 
     // 4. Valid mesh peer succeeds and app counts exactly 1 connection.
     let mut valid = connect_mesh(inbound, &caller, IDENTITY).await;
