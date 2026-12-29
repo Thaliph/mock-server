@@ -20,6 +20,8 @@ mod tests_applied;
 #[cfg(test)]
 mod tests_convergence;
 #[cfg(test)]
+mod tests_otlp;
+#[cfg(test)]
 mod tests_tcp;
 
 use std::net::SocketAddr;
