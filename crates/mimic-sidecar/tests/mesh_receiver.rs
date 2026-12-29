@@ -443,6 +443,34 @@ async fn mtl_16_mesh_server_first_works_in_permissive() {
 }
 
 #[tokio::test]
+async fn mtl_16_a_failed_handshake_is_a_reset_on_the_two_sides() {
+    let hello = real_mesh_client_hello(&creds_for(&Authority::new(), CART), IDENTITY);
+    for mode in [TlsMode::Off, TlsMode::Permissive] {
+        let app = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = app.local_addr().unwrap();
+        // No certificate yet: each handshake fails.
+        let f = crate::common::fixture_configured(
+            Direction::Inbound,
+            move |_| Some(dst),
+            move |shared| {
+                shared
+                    .with_mesh_certificate(CertificateState::new(mode))
+                    .with_mesh_tls(mode)
+            },
+        )
+        .await;
+        let mut client = TcpStream::connect(f.addr).await.unwrap();
+        let (mut app, _) = app.accept().await.unwrap();
+        client.write_all(&hello).await.unwrap();
+        for side in [&mut client, &mut app] {
+            let read = tokio::time::timeout(Duration::from_secs(3), side.read(&mut [0u8; 1])).await;
+            let kind = read.expect("an end in time").map_err(|e| e.kind());
+            assert_eq!(kind, Err(std::io::ErrorKind::ConnectionReset), "{mode:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn mtl_17_a_server_first_app_answers_a_plain_client() {
     for mode in [TlsMode::Off, TlsMode::Permissive] {
         let authority = Authority::new();

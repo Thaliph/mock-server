@@ -177,6 +177,21 @@ async fn mtl_17_a_reset_of_the_app_after_its_bytes_reaches_the_client_as_a_reset
 }
 
 #[tokio::test]
+async fn mtl_17_a_reset_of_the_app_after_its_settings_does_not_wait_for_the_client() {
+    for mode in MODES {
+        let logs = capture_logs();
+        let rig = rig(mode, LONG).await;
+        let (mut client, mut app) = rig.connect().await;
+        app.write_all(SETTINGS).await.unwrap();
+        sleep(Duration::from_millis(50)).await;
+        reset(app);
+        assert_eq!(end_of(&mut client).await, (vec![], RESET), "{mode:?}");
+        access_line(&logs, mode, "upstream_reset", (0, 0)).await;
+        rig.counted_plain(mode).await;
+    }
+}
+
+#[tokio::test]
 async fn mtl_17_a_reset_of_the_client_reaches_the_app_as_a_reset() {
     for mode in MODES {
         // A silent client, then one that got the banner, then one that sent a part of a ClientHello.
