@@ -119,17 +119,17 @@ fn gw_150_a_connection_does_not_keep_the_bytes_of_its_old_heads() {
 }
 
 #[test]
-fn gw_151_a_head_has_at_most_256_field_lines() {
+fn gw_151_a_head_has_at_most_128_field_lines() {
     let _logs = capture_logs();
     let port = free_port();
     let (_process, _) = gateway(&[port], POD);
     let mut client = start(port);
     client
-        .write_all(&request(1, &head_with_fields(256)))
+        .write_all(&request(1, &head_with_fields(128)))
         .unwrap();
     assert_eq!(answer(&mut client).payload[0], STATUS_404);
     client
-        .write_all(&request(3, &head_with_fields(257)))
+        .write_all(&request(3, &head_with_fields(129)))
         .unwrap();
     let refused = answer(&mut client);
     assert_eq!(refused.stream, 3);

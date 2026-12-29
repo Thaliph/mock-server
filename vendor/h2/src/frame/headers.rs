@@ -18,7 +18,7 @@ const MAX_HEADER_LIST_ABUSE_MULTIPLIER: usize = 4;
 
 /// mimic: the most field lines of one header block. The size limit counts 32 octets for each line,
 /// but a `HeaderMap` uses several times more, so short lines pass it with a much larger map.
-const MAX_HEADER_FIELDS: usize = 256;
+const MAX_HEADER_FIELDS: usize = 128;
 
 /// mimic: the most field lines and the largest size (as a header list) of the trailers of a request.
 const MAX_REQUEST_TRAILERS: usize = 8;

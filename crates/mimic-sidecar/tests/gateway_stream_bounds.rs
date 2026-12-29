@@ -1139,9 +1139,9 @@ async fn gw_152_the_heads_in_progress_of_one_connection_have_a_memory_limit() {
     let mut client = h2_client(rig.addr).await;
     let mut answers = Vec::new();
     for _ in 0..2 {
-        answers.push(open(&mut client, with_fields(256), true).await.0);
+        answers.push(open(&mut client, with_fields(128), true).await.0);
     }
-    assert!(reaches(&held, 2, TIMEOUT).await, "2 heads of 256 fields");
+    assert!(reaches(&held, 2, TIMEOUT).await, "2 heads of 128 fields");
     let (refused, _) = open(&mut client, with_fields(128), true).await;
     let refused = tokio::time::timeout(Duration::from_secs(2), refused)
         .await
@@ -1164,17 +1164,17 @@ async fn gw_152_the_heads_in_progress_of_one_connection_have_a_memory_limit() {
 
     // Another connection has its own share, and the share comes back with the answers.
     let mut other = h2_client(rig.addr).await;
-    answers.push(open(&mut other, with_fields(256), true).await.0);
+    answers.push(open(&mut other, with_fields(128), true).await.0);
     assert!(reaches(&held, 3, TIMEOUT).await, "another connection");
     release.add_permits(12);
     for answer in answers {
         let res = tokio::time::timeout(TIMEOUT, answer).await.expect("ends");
         assert_eq!(res.expect("an answer").status(), StatusCode::OK);
     }
-    // Eight heads of 96 short field lines fit together.
+    // Eight heads of 48 short field lines fit together.
     let mut answers = Vec::new();
     for _ in 0..8 {
-        answers.push(open(&mut client, with_fields(96), true).await.0);
+        answers.push(open(&mut client, with_fields(48), true).await.0);
     }
     for answer in answers {
         let res = tokio::time::timeout(TIMEOUT, answer).await.expect("ends");
@@ -1228,7 +1228,7 @@ async fn gw_155_response_trailers_over_the_limit_are_never_cut() {
     let pod_addr = trailers_backend().await;
     let rig = share_rig(pod_addr, Duration::from_secs(30), 64).await;
     let mut client = h2_client(rig.addr).await;
-    for (lines, fits) in [(256, true), (257, false)] {
+    for (lines, fits) in [(128, true), (129, false)] {
         let req = Request::get(format!("http://app.example/{lines}"))
             .body(())
             .unwrap();

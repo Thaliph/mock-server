@@ -9,12 +9,13 @@
 ## Review
 
 1. **Objective**: keep the memory of a gateway pod in its documented limit with large HTTP/2 heads.
-2. **Completed?**: `yes`. The worst case that we measured is 347 KiB for each connection. The budget is 384 KiB.
+2. **Completed?**: `yes`, after a last review. It found a case that the tests did not have: a head without its end.
 3. **Test strength**: each new test failed before its fix. A first version of GW-154 passed without the fix, so we wrote
    it again. The tests need a release build for the memory values.
 4. **Failures**:
    - `[architectural-problem]` The budget test used one shape of head only. Other shapes with the same size in bytes use
-     several times more memory. A budget test must include many small fields, repeated names and trailers.
+     several times more memory. A budget test must include many small fields, repeated names, trailers and a head
+     without its end, all at the same time.
    - `[tooling-issue]` The build directory filled the disk of the cloud session. Builds without debug information and
      without incremental compilation use much less space.
    - `[recurring-process-weakness]` The finished work waited four days for one decision, and `main` changed the same

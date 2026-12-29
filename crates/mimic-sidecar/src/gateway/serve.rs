@@ -53,8 +53,9 @@ const H2_HEADER_LIST: u32 = 64 * 1024;
 /// stream holds at most that much unread data (the memory budget, §7.10).
 const H2_WINDOW: u32 = 65_535;
 /// Most memory of the heads in progress on one HTTP/2 connection, as [`head_memory`] estimates it
-/// (`GW-152`). [`MAX_HEAD`] is not enough: short field lines use several times their bytes.
-const H2_HEADS_MEMORY: usize = 136 * 1024;
+/// (`GW-152`). [`MAX_HEAD`] is not enough: short field lines use several times their bytes. A head
+/// that `h2` still reads is not in it: it has no request yet, and the budget keeps room for one.
+const H2_HEADS_MEMORY: usize = 80 * 1024;
 const H2_SEND_BUF: usize = 16 * 1024;
 const H2_PENDING_ACCEPT_RESETS: usize = 20;
 const H2_LOCAL_ERROR_RESETS: usize = 1024;

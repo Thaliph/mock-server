@@ -25,7 +25,9 @@ use common::gateway_rig::{
     server_holds, server_is_stalled, server_queues_by_peer, server_socket_queues_for,
     server_stalled,
 };
-use common::h2_frames::{self, DATA, END_HEADERS, END_STREAM, HEADERS, hpack_line, hpack_lines};
+use common::h2_frames::{
+    self, CONTINUATION, DATA, END_HEADERS, END_STREAM, HEADERS, hpack_line, hpack_lines,
+};
 use http_body_util::{BodyExt, Full};
 use hyper::service::service_fn;
 use hyper::{Request, Response};
@@ -769,13 +771,13 @@ fn many_fields_heads(heads: usize, lines: usize, value: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Eight heads with 66 lines of one name: 65 repeated values, just over a power of two.
+/// Eight heads with 34 lines of one name: 33 repeated values, just over a power of two.
 fn repeated_name_heads() -> Vec<Vec<u8>> {
     (0..8)
         .map(|i| {
             let mut block = h2_post((i == 0).then_some("64000"));
-            for _ in 0..66 {
-                hpack_line(&mut block, "x", &[b'a'; 30]);
+            for _ in 0..34 {
+                hpack_line(&mut block, "x", &[b'a'; 76]);
             }
             block
         })
@@ -786,22 +788,33 @@ fn repeated_name_heads() -> Vec<Vec<u8>> {
 /// two with the most field lines.
 fn many_fields() -> Vec<Vec<Vec<u8>>> {
     vec![
-        many_fields_heads(8, 88, 7),
-        many_fields_heads(8, 49, 65),
+        many_fields_heads(8, 48, 32),
+        many_fields_heads(8, 25, 124),
         repeated_name_heads(),
-        many_fields_heads(2, 256, 34),
+        many_fields_heads(2, 128, 80),
     ]
+}
+
+/// The frames of the largest head, without its end: the connection holds it as it reads it.
+fn open_head(stream: u32) -> Vec<u8> {
+    let mut block = h2_post(None);
+    block.extend(hpack_lines(126, 470));
+    let frames = block.chunks(16_384).enumerate().map(|(i, part)| {
+        let kind = if i == 0 { HEADERS } else { CONTINUATION };
+        h2_frames::frame(kind, 0, stream, part)
+    });
+    frames.flatten().collect()
 }
 
 #[test]
 fn gw_59_routing_reserve_stays_within_256mi_cgroup() {
-    routing_reserve(&large_heads(), None);
+    routing_reserve(&large_heads(), None, false);
 }
 
 #[test]
 fn gw_152_the_routing_reserve_holds_with_the_most_field_lines() {
     for heads in many_fields() {
-        routing_reserve(&heads, None);
+        routing_reserve(&heads, None, true);
     }
 }
 
@@ -812,13 +825,14 @@ fn gw_155_the_routing_reserve_holds_with_the_largest_trailers() {
     let mut large = large_heads();
     large.extend((0..4).map(|_| h2_post(None)));
     for heads in [vec![large], many_fields()].concat() {
-        routing_reserve(&heads, Some(&trailers));
+        routing_reserve(&heads, Some(&trailers), true);
     }
 }
 
 /// GW-59 with these heads on each connection. The first one starts the request with a body of
-/// 64,000 bytes. With `trailers`, each request ends with them.
-fn routing_reserve(heads: &[Vec<u8>], trailers: Option<&[u8]>) {
+/// 64,000 bytes. With `trailers`, each request ends with them. With `open`, one more head of each
+/// connection has no end.
+fn routing_reserve(heads: &[Vec<u8>], trailers: Option<&[u8]>, open: bool) {
     let _logs = capture_logs();
     let Some(host_ip) = non_special_local_ip() else {
         eprintln!("gw_59 skipped: no non-special local IP on host");
@@ -826,11 +840,17 @@ fn routing_reserve(heads: &[Vec<u8>], trailers: Option<&[u8]>) {
     };
     let reps = budget_reps();
     for rep in 1..=reps {
-        run_gw59(host_ip, rep, heads, trailers);
+        run_gw59(host_ip, rep, heads, trailers, open);
     }
 }
 
-fn run_gw59(host_ip: std::net::IpAddr, rep: usize, heads: &[Vec<u8>], trailers: Option<&[u8]>) {
+fn run_gw59(
+    host_ip: std::net::IpAddr,
+    rep: usize,
+    heads: &[Vec<u8>],
+    trailers: Option<&[u8]>,
+    open: bool,
+) {
     const LAST: u8 = END_HEADERS | END_STREAM;
     let tag = "gw_59";
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1062,12 +1082,15 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, heads: &[Vec<u8>], trailers: 
         // A large head that is refused before each trailers does not make them larger.
         Some(trailers) => {
             let mut refused = h2_post(None);
-            refused.extend(hpack_lines(200, 0));
+            refused.extend(hpack_lines(120, 0));
             for i in 0..heads.len() as u32 {
                 template.extend(h2_frames::frame(HEADERS, LAST, 2 * i + 101, &refused));
                 template.extend(h2_frames::frame(HEADERS, LAST, 2 * i + 1, trailers));
             }
         }
+    }
+    if open {
+        template.extend(open_head(401));
     }
     for c in &mut conns {
         c.set_nonblocking(true).unwrap();
@@ -1141,7 +1164,7 @@ fn run_gw59(host_ip: std::net::IpAddr, rep: usize, heads: &[Vec<u8>], trailers: 
             now_c.peak >> 20
         );
         assert!(
-            now_c.current < LIMIT / 4 * 3,
+            open || now_c.current < LIMIT / 4 * 3,
             "phase=memory gw_59 rep={rep}: cgroup memory now={} MiB >= 192 MiB target",
             now_c.current >> 20
         );

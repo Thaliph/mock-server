@@ -71,7 +71,7 @@ All notable changes to mimic are documented in this file. The format follows
 
 - **Gateway.** The memory of a gateway pod stays in its documented limit when many HTTP/2 clients send large request
   heads. **New limits for HTTP/2, in the gateway, the sidecars and the controller:** a head or trailers have at most
-  256 field lines, and the trailers of a request at most 8 field lines and 1 KiB. A request head over the limit gets
+  128 field lines, and the trailers of a request at most 8 field lines and 1 KiB. A request head over the limit gets
   `431`. For the other cases, the stream is reset, so a response of a pod over the limit is an error.
 - **Gateway.** `mimic_mesh_requests_total` and `mimic_mesh_request_duration_seconds` now count the requests that the
   gateway refuses, such as `no-route`. For the answers `no-backend` and `invalid-backend`, the label `backend` is now `none`
