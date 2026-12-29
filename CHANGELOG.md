@@ -134,6 +134,9 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Security
 
+- **Zeroized mesh key generation (#934).** `MeshKey::generate` now draws scalar bytes into `zeroize::Zeroizing` and
+  encodes temporary PKCS#8 DER bytes with `p256::SecretKey` and `SecretDocument` (`ZeroizeOnDrop`) instead of leaving an
+  unzeroized `ring::pkcs8::Document` buffer on the stack.
 - **Images of the monitoring (#1022).** Prometheus 3.17.0, Grafana 13.3.3 and Redis exporter 1.100.0. CI now scans the images of
   other projects that the chart installs, each week and when a pin changes. `images/trivyignore.yaml` lists the CVEs that remain,
   with a reason and an end date for each one.
