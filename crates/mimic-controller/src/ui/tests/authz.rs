@@ -149,6 +149,9 @@ async fn uaz_04_policy_enforces_per_namespace_reads_filters_lists_and_denies_rea
         .await;
         assert_eq!(status, 403, "cross-ns read must be denied for {tok}");
         assert!(body.contains("forbidden_namespace"));
+        let missing = format!("/v1/workloads/billing/{bill_dep}/missing");
+        let (status, _, _) = call_app(&app, Method::GET, &missing, Some(tok), None).await;
+        assert_eq!(status, 403, "the missing calls must be denied for {tok}");
 
         // List / resources / map strictly filter out billing.
         let (status, _, body) = call_app(&app, Method::GET, "/v1/workloads", Some(tok), None).await;

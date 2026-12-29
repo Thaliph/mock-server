@@ -4,6 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 
 use super::Miss;
@@ -76,7 +77,7 @@ fn template(path: &str, grpc: bool) -> String {
     let segs: Vec<Seg> = split_path(path)
         .into_iter()
         .map(|s| {
-            let hidden = if grpc { private(s) } else { is_param(s) };
+            let hidden = private(s) || (!grpc && is_param(s));
             if hidden || s.chars().any(char::is_control) {
                 Seg::Param
             } else {
@@ -87,9 +88,19 @@ fn template(path: &str, grpc: bool) -> String {
     cut(render(&segs))
 }
 
-/// True for a segment that a value detector catches, or that can be an e-mail address.
+/// True for a segment that a value detector catches, or that can be an e-mail address, also in
+/// percent escapes.
 fn private(segment: &str) -> bool {
-    segment_rule(segment).is_some() || segment.contains('@')
+    segment_rule(segment).is_some() || percent_decode_str(segment).any(|b| b == b'@')
+}
+
+/// The method of an entry: a caller can put a long text or a secret there.
+fn method(received: &str) -> &str {
+    if received.len() > MAX_METHOD_BYTES || private(received) {
+        OTHER_METHOD
+    } else {
+        received
+    }
 }
 
 fn cut(template: String) -> String {
@@ -154,6 +165,7 @@ impl MissingCalls {
         for call in &mut list.calls {
             call.authority = scope::redact_authority(&call.authority);
             call.template = redact_template(&call.template);
+            call.method = method(&call.method).to_string();
             call.last_seen = call.last_seen.min(now);
         }
         Some(list)
@@ -243,15 +255,10 @@ impl MissingCall {
         if !recordable(reason) {
             return None;
         }
-        let method = if method.len() > MAX_METHOD_BYTES {
-            OTHER_METHOD
-        } else {
-            method
-        };
         Some(MissingCall((
             authority,
             template(path, grpc),
-            method.to_string(),
+            self::method(method).to_string(),
             reason.to_string(),
         )))
     }

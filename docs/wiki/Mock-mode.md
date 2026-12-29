@@ -184,7 +184,7 @@ record. It becomes empty when the pod goes into `mock` again.
 
 - A new call is in the list after 30 seconds at most (`MIMIC_DISCOVERY_PUSH_INTERVAL`).
 - The list has the 64 latest calls. `truncated` is `true` when there were more.
-- The list has no header, no query and no body. An identifier or a secret in the path is replaced by a name, for example
+- The list has no header, no query and no body. An identifier or a secret that mimic recognises in the path is replaced by a name, for example
   `{users_id}`.
 - The controller forgets the list of a pod 24 hours after its last change.
 - With Docker Compose, two containers of one service share one entry: the list is that of the container that wrote last.

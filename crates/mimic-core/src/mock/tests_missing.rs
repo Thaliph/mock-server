@@ -132,6 +132,34 @@ fn mis_02_the_name_of_a_grpc_method_stays() {
 }
 
 #[test]
+fn mis_02_an_escaped_address_and_a_secret_method_do_not_reach_the_list() {
+    const ESCAPED: &str = "/a/bob%40x.io";
+    let mut table = MissingTable::default();
+    record_as(&mut table, ESCAPED, false, 1);
+    record_as(&mut table, ESCAPED, true, 1);
+    assert_eq!(templates(&table), ["/a/{a_id}"]);
+
+    let key = format!("AKIA{}", "Q7".repeat(8));
+    let mut table = MissingTable::default();
+    let call = MissingCall::new(Miss::NoMatch, HOST.into(), &key, "/a", false);
+    table.record(call.expect("a reason of the list"), 1);
+    assert_eq!(table.snapshot().1.calls[0].method, "OTHER");
+
+    let mut sent = list(vec![call_of(&key, ESCAPED)]);
+    let read = MissingCalls::parse(&sent.to_json(), 9).expect("a valid list");
+    sent.calls[0].method = "OTHER".into();
+    sent.calls[0].template = "/a/{param2}".into();
+    assert_eq!(read, sent);
+}
+
+fn call_of(method: &str, template: &str) -> Missing {
+    Missing {
+        method: method.into(),
+        ..call(template, 1, 1)
+    }
+}
+
+#[test]
 fn mis_02_a_list_of_a_sidecar_passes_the_check_unchanged() {
     let mut table = MissingTable::default();
     for path in ["", "/", "*", "/v1/orders/42/items/", "/pkg.Svc/Call"] {

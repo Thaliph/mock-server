@@ -1910,8 +1910,8 @@ change. No `MIMIC_*` variable configures reflection: its bounds are constants.
   - Limits: 32 KiB for a body and 64 calls. In a call, `authority` is a scope key of an authority (§6.1), `count` is not 0,
     `method` has 1 to 32 visible ASCII characters, and `reason` is one of the five reasons of §8 "Missing calls". `template`
     starts with `/`, has 512 bytes at most, and has no `?`, no `#` and no control character.
-  - Before the write, the controller applies the value detectors of §6 to each authority and template again. A segment with
-    `@` also becomes a parameter. A long segment stays, because it can be the name of a gRPC service. The controller changes a
+  - Before the write, the controller applies the value detectors of §6 to each authority, template and method again. A segment
+    with `@` or `%40` also becomes a parameter, and a method that has a secret becomes `OTHER`. A long segment stays, because it can be the name of a gRPC service. The controller changes a
     `last_seen` that is after its own clock to the time of its clock.
   - Answers: `200` with `{}`; `400` for a missing `Content-Length` or a body that breaks a rule; `401` and `403` as above; `405`
     for another method; `413` for a `Content-Length` over 32 KiB, before the body is read; `429` over the rate; `507` when the
@@ -8138,8 +8138,8 @@ random numbers it hands to the draw.
     remove the reasons `overload` and `mode_unknown`, so the list does not have them.
   - The key of an entry is the scope key of the authority (§6.1), the template of the path (§6), the method and the reason. An entry has
     the number of calls and the time of the last call. The template has no query. Each segment that looks like an identifier
-    or a secret is a parameter. The path of a gRPC call stays as it is, as in a recording (§6): only a segment with a secret or
-    with `@` is a parameter. A template over 512 bytes is cut after a segment and ends with `/...`. A method over 32 bytes is `OTHER`.
+    or a secret is a parameter. The path of a gRPC call stays as it is, as in a recording (§6): only a segment with a secret,
+    with `@` or with `%40` is a parameter. A template over 512 bytes is cut after a segment and ends with `/...`. A method over 32 bytes or with a secret is `OTHER`.
   - The list has 64 entries at most. When it is full, the entry with the oldest last call leaves, and `truncated` becomes `true`.
   - The list becomes empty at each entry into `mock`. It stays when the mode leaves `mock`, because the user then records these calls.
     A request that the mock still holds at this moment adds its call to the list.
@@ -13709,7 +13709,7 @@ The spec text is §7.2, §7.3, §7.5 and §8 "Missing calls". Levels are as in �
 | ID | Criterion |
 |---|---|
 | MIS-01 | **U** (`mimic-core` `mock::missing`, time passed in). <ul><li>Two calls that differ only by an identifier in the path or by the query are one entry with `count` 2 and the later time.</li><li>In a full table, a new call replaces the entry with the oldest last call, and `truncated` is `true`.</li><li>The reasons `overload` and `mode_unknown` give no entry.</li><li>A new mode period empties the table. The same period does not.</li></ul> |
-| MIS-02 | **U** (`mimic-core` `mock::missing`). <ul><li>A secret in a segment of a path is not in the list. A long path is cut on a character boundary.</li><li>The path of a gRPC call stays as it is, in the sidecar and in the controller.</li><li>The controller accepts the JSON of each list of a sidecar and does not change it.</li><li>The controller applies the detectors to an authority and a template of a body. It changes a time in the future to its own time.</li><li>A body that breaks one rule of §7.2 is refused.</li><li>The JSON of a list with 64 long entries is 32 KiB at most and keeps the latest calls.</li></ul> |
+| MIS-02 | **U** (`mimic-core` `mock::missing`). <ul><li>A secret in a segment of a path is not in the list. A long path is cut on a character boundary.</li><li>The path of a gRPC call stays as it is, in the sidecar and in the controller.</li><li>A segment with `%40` is a parameter, and a method that is a secret is `OTHER`, in the sidecar and in the controller.</li><li>The controller accepts the JSON of each list of a sidecar and does not change it.</li><li>The controller applies the detectors to an authority and a template of a body. It changes a time in the future to its own time.</li><li>A body that breaks one rule of §7.2 is refused.</li><li>The JSON of a list with 64 long entries is 32 KiB at most and keeps the latest calls.</li></ul> |
 | MIS-03 | **U** (`mimic-core` `mock::missing`). The union of the lists of several pods has the sum of the counts, the latest time and the number of pods. The latest call is first, and the union has 64 entries at most. |
 | MIS-04 | **I** (sidecar in mock, fake sidecar API). <ul><li>A call with no recording gets `599`. Then the fake API gets one list with its authority, template, method and reason, and with no query.</li><li>No change of the list gives no other request.</li><li>The list stays after a switch to `discovery`. It is empty after the next switch to `mock`.</li><li>A request in flight at the switch to `discovery` adds its call and removes no other.</li><li>A host that is a secret only in upper case is not in the list. A call without a host in an intercepted TLS connection has the name of the SNI.</li></ul> |
 | MIS-05 | **I** (sidecar in mock, fake sidecar API). <ul><li>While the API answers `503`, the sidecar sends the list again after each interval and writes one WARN. Then the list arrives.</li><li>An API that answers `404` gets one request for each change, and the sidecar writes no WARN.</li><li>At the stop, a list with a call waits 2 s at most for an API that does not answer. An empty list sends nothing.</li><li>The process sends its list to the API.</li></ul> |
@@ -13717,6 +13717,7 @@ The spec text is §7.2, §7.3, §7.5 and §8 "Missing calls". Levels are as in �
 | MIS-07 | **I** (controller sidecar API, test Valkey). A new pod gets `507` when the hash has 64 pods. A pod that has a field can replace it. A new deployment gets `507` when `MIMIC_STORE_MAX_DEPLOYMENTS` deployments of its namespace have a list. A deployment with a list can replace it, and an empty or expired list leaves its place. When Valkey does not answer, the answer is `503`. |
 | MIS-08 | **I** (controller read API, test Valkey). `GET /v1/workloads/<ns>/<dep>/missing` gives the union of the pods of MIS-03 in the form of §7.5, and an empty list for a deployment without a list. A field that does not parse does not hide the others. A name that is not DNS-1123 gets `400`, and `POST` gets `405`. |
 | MIS-09 | **I** (`mimic.js` read as text, UI-09 rules) and **D** (a browser, before a change of the page). The page of a deployment reads the `missing` route. When the list has a call, the page shows the block "Calls without a recording" after the summary, with one row for each call and a text for each reason. When the list is empty, the page has no such block. A deployment without a recording shows "No data" and then the block. |
+| MIS-10 | **C.** The fuzz target `mock` (MCK-20) feeds arbitrary bytes to the check of a body, and an arbitrary call to the list of a sidecar. There is no panic. The controller accepts each list of a sidecar and does not change it. A list that the controller accepted passes the check again with no change, is 32 KiB at most, and has no secret in a path or a method. |
 
 ## 13. Test strategy
 
