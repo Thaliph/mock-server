@@ -1,22 +1,19 @@
+<!-- IMP-016's YAML/DoR rules apply only to enrolled pilot tasks until adoption.
+Non-pilot work keeps the existing procedure; mechanical short-path work needs no new issue or YAML.
+Use each fact once. Sections can link to the single report instead of repeating it. -->
+
 ## Outcome
 
-<!-- Link the issue/authorized request, criterion IDs and one delivered outcome. -->
+<!-- Link the issue/authorized request and describe the delivered result. -->
 
-## Contract and scope
+## Scope and evidence
 
-<!-- Base SHA, exact write allowlist or issue link; explain any approved amendment. -->
-
-## Verification
-
-<!-- Exact commands and pass/fail/not run/not applicable evidence. Distinguish targeted checks from delivery gates.
-For behavioral tests, record the red result and the mutation each test catches. -->
-
-## Documentation and security
-
-<!-- Changed SPEC/wiki sections; security triggers and audit evidence, or justified N/A. -->
+<!-- Standard pilot: link the contract and put verification, docs/security and policy fields in the report below.
+Non-pilot or short path: use the existing compact policy report here, including exact checks and actual outcomes. -->
 
 ## Run report and review
 
-<!-- Include agent_run_report YAML from .claude/skills/agent-execution-contract/SKILL.md.
-Keep the existing policy report fields. Identify pending critique, independent review and security audit.
+<!-- Standard pilot only: one agent_run_report YAML from .claude/skills/agent-execution-contract/SKILL.md.
+It already contains the policy report fields; no duplicate prose report.
+For every PR, identify pending critique, independent review and any required security audit.
 Never author an independent approval of your own implementation. -->

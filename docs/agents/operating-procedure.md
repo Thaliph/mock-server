@@ -5,8 +5,8 @@ rereading all project documentation.
 
 ---
 
-For new task readiness, tier labels, run reports and bounded execution, use the
-[canonical issue workflow](../../.agents/workflow.md). Existing verification and merge gates still apply.
+Only enrolled IMP-016 pilot tasks use the [proposed issue workflow](../../.agents/workflow.md#applicability-and-pilot-enrollment)
+until IMP-016 is `adopted`. All other tasks retain the procedure below. Verification and merge gates still apply.
 
 ## 1. Start a New Project Session
 

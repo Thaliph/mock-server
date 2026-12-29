@@ -5,10 +5,14 @@ description: Refine a mimic issue into one testable outcome and check its readin
 
 # Refine an issue
 
+Use this skill only for [enrolled IMP-016 pilot tasks](../../../.agents/workflow.md#applicability-and-pilot-enrollment)
+until IMP-016 is `adopted`. Other tasks keep the existing procedure.
+
 Use the [canonical workflow](../../../.agents/workflow.md). Inputs: the user need, current issue/comments,
 product scope and active ownership. Output: an execution contract in the issue and a justified tier.
 
-1. State the problem, outcome, exclusions and observable acceptance criteria.
+1. Check the [short path](../../../.agents/workflow.md#short-path-for-mechanical-changes). Otherwise create a refinement
+   draft with the problem, outcome, exclusions and known acceptance criteria; pending design fields are allowed here.
 2. Split independent outcomes or conflicting ownership into ordered tasks. Keep necessary tests/docs with their change.
 3. Apply the [architect checklist](../architect-spec-and-governance/SKILL.md); never invent technical decisions.
 4. Apply [Doc](../doc-sync/SKILL.md) for behavior, contracts, configuration and cross-component flows.

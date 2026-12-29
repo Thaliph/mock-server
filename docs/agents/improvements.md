@@ -212,7 +212,8 @@ Statuses:
 
 ### IMP-016 — Bounded issue contracts and shared run feedback (2026-12-29)
 
-- **Status**: `proposed` — Review required: maintainer; adoption follows review of this governance PR.
+- **Status**: `proposed` — Review required: maintainer. Merge permits the explicitly enrolled five-task pilot only;
+  wider adoption requires a later reviewed change setting this entry to `adopted`, with pilot evidence and commit SHA.
 - **Category**: `recurring-process-weakness` (structural gap, not a measured model failure).
 - **Evidence**: The repository has only a field-report issue form. Existing briefs name paths and checks,
   but no ready-task form captures interface decisions, sign-offs, conflicts and run budgets together.
@@ -223,7 +224,7 @@ Statuses:
 - **Preserved**: spec-first/TDD, workspace delivery checks, two-failure Antigravity escalation,
   six-way retrospective taxonomy, provider claims, security triggers and `ship.sh` merge authority.
 - **Verification**: parse YAML/frontmatter, validate new local links/anchors, inspect CI path selection,
-  run existing docs/hook checks. Pilot five unclaimed tasks after adoption; measure refinement time,
+  run existing docs/hook checks. Pilot five enrolled unclaimed tasks before wider adoption; measure refinement/reporting time,
   first-pass acceptance, escalation, review rework and CI time before changing thresholds.
 - **Revert condition**: additional refinement/review effort outweighs saved execution work, or contracts
   repeatedly become stale. Revert template/skill/entrypoint changes; keep the run evidence.

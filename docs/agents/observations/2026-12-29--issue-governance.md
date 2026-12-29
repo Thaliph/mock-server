@@ -44,3 +44,17 @@
 [IMP-016](../improvements.md#imp-016--bounded-issue-contracts-and-shared-run-feedback-2026-12-29)
 records the maintainer-requested proposal and revert condition. The platform observations alone do not authorize
 changes to guards, release checks or permissions. No workflow improvement is marked adopted by this observation.
+
+## Review correction — 2026-12-29
+
+Claude's review identified three reproducible process defects in `5986a27`: unconditional pilot entrypoints,
+readiness required before the design step, and duplicate reporting without a mechanical short path.
+Gemini approved that head but flagged reporting overhead. Its approval did not address those execution defects.
+The correction limits obligations to enrolled tasks, restores intake → design → ready, and gives each run one report.
+The CLI body mirrors the web form; environment-assigned branches remain valid. A small diff with behavior,
+configuration, dependency, security or governance impact is not eligible for the mechanical short path.
+
+This is review rework (`recurring-process-weakness` / `dor_gap`), not pilot success or an autonomy graduation.
+The new verification checks form/CLI parity, policy-field coverage, pilot notices, local links and agent parity.
+Both providers must review the corrected head under the maintainer's PR-specific merge decision. Earlier verdicts
+remain historical evidence; they do not approve the correction. No merge is performed by this task.

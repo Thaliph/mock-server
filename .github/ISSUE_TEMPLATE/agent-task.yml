@@ -1,11 +1,13 @@
 name: Agent task
-description: One testable outcome with a reviewable execution contract
+description: IMP-016 pilot tasks only until adoption — one testable outcome
 title: "task: "
 body:
   - type: markdown
     attributes:
       value: |
-        Use this for implementation or a bounded investigation. See the
+        Until IMP-016 is adopted, use this for enrolled pilot tasks or drafts proposed for enrollment.
+        A draft does not enroll a task or authorize implementation. For CLI/API creation,
+        use `.agents/templates/agent-task-body.md` and the same readiness checks. See the
         [workflow](https://github.com/Thaliph/mock-server/blob/main/.agents/workflow.md).
         This public issue must contain no secrets, raw traffic, internal addresses or personal data.
         Draft answers are allowed at creation. Only the PO can mark the issue ready after checking the DoR.

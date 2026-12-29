@@ -5,6 +5,9 @@ description: Identify and verify SPEC, wiki and agent documentation changes for 
 
 # Keep the contract and documentation together
 
+Use this skill only for [enrolled IMP-016 pilot tasks](../../../.agents/workflow.md#applicability-and-pilot-enrollment)
+until IMP-016 is `adopted`. Other tasks keep the existing procedure.
+
 Inputs: the outcome, affected interfaces and base SHA. Follow [the workflow](../../../.agents/workflow.md)
 and [writing rules](../../../docs/WRITING.md).
 

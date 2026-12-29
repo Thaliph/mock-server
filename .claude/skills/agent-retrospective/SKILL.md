@@ -5,11 +5,15 @@ description: Aggregate mimic run reports by model and task domain, then propose 
 
 # Improve the next run
 
+Use this skill only for [enrolled IMP-016 pilot tasks](../../../.agents/workflow.md#applicability-and-pilot-enrollment)
+until IMP-016 is `adopted`. Other tasks keep the existing procedure.
+
 The architect owns the periodic review. Use the existing [retrospective skill](../retrospective/SKILL.md)
 for per-task observations and [feedback policy](../../../docs/agents/feedback-loop.md) for adoption.
 Do not create a second observation archive or treat a report as permission to edit policy.
 
-1. At a weekly review or after 5–10 completed/escalated runs, collect PR reports and `needs:escalation` issue reports.
+1. During the pilot, collect the enrolled tasks only, including failures and compact short-path reports. Review after
+   five tasks; do not enroll more to reach a sample target. After adoption, use weekly or 5–10-run reviews.
 2. Deduplicate by issue, branch and head SHA. Count a failed attempt even if its later retry passed.
 3. Group by `(actual model or tier, task_domain, skill revision)`. Record sample size and missing reports.
 4. Keep the existing six-way root cause. Add one action bucket when useful:

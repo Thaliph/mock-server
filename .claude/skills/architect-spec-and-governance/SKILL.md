@@ -5,6 +5,9 @@ description: Turn an approved mimic need into a bounded execution contract and o
 
 # Define the execution contract
 
+Use this skill only for [enrolled IMP-016 pilot tasks](../../../.agents/workflow.md#applicability-and-pilot-enrollment)
+until IMP-016 is `adopted`. Other tasks keep the existing procedure.
+
 Read the [workflow](../../../.agents/workflow.md), the affected SPEC section and actual source at the base SHA.
 Use existing architect/spec-writer roles; this skill adds no runtime role or permission.
 

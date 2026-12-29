@@ -1,7 +1,8 @@
 # Skill supervision ledger
 
 Use [agent-retrospective](../.claude/skills/agent-retrospective/SKILL.md) to update this ledger in a reviewed PR.
-There are no measured clean runs yet. Every unlisted combination defaults to `supervised`.
+There are no measured clean runs yet. Until IMP-016 is `adopted`, this ledger applies only to enrolled pilot tasks.
+Within that scope, every unlisted combination defaults to `supervised`; it changes no non-pilot supervision rule.
 
 | Skill revision | Tier / domain | Risk | Mode | Consecutive clean runs | Threshold | Evidence | Review / reset |
 |---|---|---|---|---|---|---|---|

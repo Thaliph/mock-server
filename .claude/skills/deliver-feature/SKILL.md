@@ -27,17 +27,32 @@ one-line fix asked by a review): a spawn costs more than the fix.
 
 ## 1. Issue
 
-Use the [Agent task form](../../../.github/ISSUE_TEMPLATE/agent-task.yml) and
-[issue workflow](../../../.agents/workflow.md). Refine one independently testable outcome through
-PO, architect, Doc and risk-triggered security decisions before marking it ready.
-Use `agent/<issue-number>-<short-slug>` for a new implementation branch; existing branches keep their names.
+For a new pilot candidate, first open a refinement draft using the form/CLI body below, then obtain enrollment
+for its real issue URL. No pilot implementation can start before enrollment and step 2 readiness.
+For an existing issue, first check [IMP-016 enrollment](../../../.agents/workflow.md#applicability-and-pilot-enrollment).
+Until adoption, non-pilot work keeps the existing procedure: if the feature has no issue, create it with
+`gh issue create --title "F<n>: <name>" --label feature --milestone v1 --body-file <prepared-file>`.
+Include the goal from §12, user plan points, criterion prefix and exclusions. Create `f<n>/<slug>` from updated
+`main` in an isolated worktree and push the branch. Existing or environment-assigned branches retain their names.
+
+For an enrolled pilot feature, use the [form](../../../.github/ISSUE_TEMPLATE/agent-task.yml) or its
+[CLI body and instructions](../../../.agents/workflow.md#create-or-update-an-issue-from-the-cli).
+Create/update the issue in refinement with pending design fields; readiness is not required yet.
+Keep the `feature` label and `v1` milestone. Use `agent/<issue-number>-<short-slug>` when free to choose;
+retain existing/environment-assigned branch names. Create the isolated branch from updated `main` and push it
+before the architect's work in step 2. At this stage the branch is for design, not implementation.
+The [short path](../../../.agents/workflow.md#short-path-for-mechanical-changes) needs no new issue or YAML report.
 
 ## 2. Design gate
 
 Brief `architect`: issue, branch. When it returns, read its issue comment.
 - Product questions → ask the user, record answers on the issue, re-brief
   only if the answers change the criteria.
-- Otherwise check the criteria are testable and the steps are PR-sized, then go on.
+- Otherwise check the criteria are testable and the steps are PR-sized.
+- For a pilot task, this same design pass completes the execution contract with the Doc and risk-triggered security
+  decisions. The PO checks the DoR and marks `ready` only at the end of this step. Do not run a second design pass
+  just because the issue uses a new form. Pending decisions keep the task in refinement and block implementation.
+- For non-pilot work, continue under the existing design gate without the new form or report obligations.
 
 ## 3. Steps
 

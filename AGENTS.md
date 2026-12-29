@@ -121,7 +121,7 @@ Every agent, at every model tier, must follow these rules without exception:
 
 ## 6. Agent Workflow, Model Allocation, Handovers, and Feedback Loop
 
-- **Issue readiness and execution**: [`.agents/workflow.md`](.agents/workflow.md) defines PO → Architect → Doc/security handoffs, DoR/DoD, bounded execution, run reports and retrospective ownership for all providers, including Codex and local models. Targeted edit loops do not replace section 4 delivery gates.
+- **IMP-016 pilot only**: [`.agents/workflow.md`](.agents/workflow.md#applicability-and-pilot-enrollment) defines enrollment and the proposed DoR/DoD, handoffs and reporting. Until IMP-016 is `adopted`, only enrolled tasks use it; all other work keeps the existing procedure. Section 4 delivery gates remain unchanged.
 
 - **Sub-agent roles & model allocation**: [`docs/agents/model-allocation.md`](docs/agents/model-allocation.md) — every sub-agent has an explicit, cost-aware model tier; do not default routine work to frontier models.
 - **Multi-session & worktree isolation**: [`docs/agents/multi-session.md`](docs/agents/multi-session.md) — one writer per branch/worktree; never edit shared directories concurrently.

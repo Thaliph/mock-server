@@ -8,8 +8,8 @@ description: >-
 
 # Post-Task Retrospective
 
-For periodic aggregation of structured run reports, use [agent-retrospective](../agent-retrospective/SKILL.md).
-It retains this skill's observation archive and adoption policy.
+For enrolled IMP-016 pilot tasks only, use [agent-retrospective](../agent-retrospective/SKILL.md) for report aggregation.
+Until IMP-016 is `adopted`, other tasks retain this skill unchanged. The pilot uses this same observation archive and adoption policy.
 
 ## Purpose
 

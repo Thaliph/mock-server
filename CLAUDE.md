@@ -8,8 +8,8 @@ Read [`AGENTS.md`](AGENTS.md) first, from its section "Start Here" — it is the
 
 For Google Antigravity's reciprocal configuration (`.agents/` sub-agents, hooks, skills, Orchestrator, and Gemini model tiers), see [`GEMINI.md`](GEMINI.md).
 
-For issue readiness, bounded execution and run feedback, follow [`.agents/workflow.md`](.agents/workflow.md).
-Load only the relevant role skill from its index; these use the existing shared skills directory.
+Only tasks explicitly enrolled in the IMP-016 pilot use [`.agents/workflow.md`](.agents/workflow.md#applicability-and-pilot-enrollment)
+and its role skills until IMP-016 is `adopted`. Other tasks keep the existing procedure; loading this file does not enroll a task.
 
 ## Claude Code Configuration
 
