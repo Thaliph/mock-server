@@ -2,7 +2,9 @@
 
 use std::net::IpAddr;
 
-use super::otlp::{OtlpCheckInput, OtlpCheckStatus, OtlpProtocol, OtlpTarget, check_otlp_passthrough};
+use super::otlp::{
+    OtlpCheckInput, OtlpCheckStatus, OtlpProtocol, OtlpTarget, check_otlp_passthrough,
+};
 use crate::Mode;
 
 fn ip(s: &str) -> IpAddr {
@@ -135,12 +137,12 @@ fn mck_23_otlp_tls_matches_sni_host_not_ip_and_flags_invalid_passthrough_entries
             "otel.example.com:4317".to_string(),
         ]
     );
-    assert_eq!(
-        report.required_entry.as_deref(),
-        Some("otel.example.com")
-    );
+    assert_eq!(report.required_entry.as_deref(), Some("otel.example.com"));
     assert!(
-        report.hints.iter().any(|h| h.to_ascii_lowercase().contains("sni")),
+        report
+            .hints
+            .iter()
+            .any(|h| h.to_ascii_lowercase().contains("sni")),
         "expected SNI hint, got {:?}",
         report.hints
     );

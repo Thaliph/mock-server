@@ -9,6 +9,10 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **OTLP collector passthrough preflight check (#984).** Added `mimic_core::mock::otlp::check_otlp_passthrough` and
+  read-only `GET /v1/workloads/{namespace}/{deployment}/otlp-preflight` to verify `spec.mock.passthrough` (HTTP, HTTPS,
+  cleartext gRPC ClusterIP, gRPC+TLS SNI, malformed entries) and optional strict load isolation `allowedPassthrough`
+  before mock or load runs.
 - **Pre-run weighted traffic coverage for load tests (#990).** `plan::plan` and `MimicLoadTest.status.coverage` now
   report `totalExchanges`, `coveredExchanges`, `skippedExchanges`, `coveragePermille`, `coveragePercent`, and
   `skippedByReason` alongside `status.skipped` before the Job starts and preserve it on terminal status.

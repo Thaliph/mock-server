@@ -9,6 +9,7 @@ mod effective;
 mod index;
 mod latency;
 mod matching;
+pub mod otlp;
 mod relayed;
 mod signature;
 mod tcp;
