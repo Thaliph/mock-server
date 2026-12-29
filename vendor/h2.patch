@@ -1,8 +1,17 @@
 diff --git a/src/codec/framed_read.rs b/src/codec/framed_read.rs
-index 4d3fd93..a3603bb 100644
+index 4d3fd93..5d65afc 100644
 --- a/src/codec/framed_read.rs
 +++ b/src/codec/framed_read.rs
-@@ -21,7 +21,13 @@ use tokio_util::codec::{LengthDelimitedCodec, LengthDelimitedCodecError};
+@@ -8,7 +8,7 @@ use crate::hpack;
+ 
+ use futures_core::Stream;
+ 
+-use bytes::{Buf, BytesMut};
++use bytes::{Buf, Bytes, BytesMut};
+ 
+ use std::io;
+ 
+@@ -21,7 +21,17 @@ use tokio_util::codec::{LengthDelimitedCodec, LengthDelimitedCodecError};
  // 16 MB "sane default" taken from golang http2
  const DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE: usize = 16 << 20;
  
@@ -14,10 +23,14 @@ index 4d3fd93..a3603bb 100644
 +// mimic: the least limit for the bytes of a header block that are not decoded yet. They are of one
 +// string. Over this limit, the connection closes.
 +const MAX_REST: usize = 64 * 1024;
++
++// mimic: a DATA payload under this size is a copy. Else a small payload that nobody reads yet keeps
++// the read buffer (up to 32 KiB) in which it arrived, and flow control counts only the payload.
++const MAX_DATA_COPY: usize = 16 * 1024;
  
  #[derive(Debug)]
  pub struct FramedRead<T> {
-@@ -232,7 +238,8 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
+@@ -232,7 +242,8 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
                  // Defer returning the frame
                  decoder.partial = Some(Partial {
                      frame: Continuable::$frame(frame),
@@ -27,7 +40,21 @@ index 4d3fd93..a3603bb 100644
                      continuation_frames_count: 0,
                  });
  
-@@ -361,24 +368,14 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
+@@ -271,7 +282,12 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
+         }
+         Kind::Data => {
+             bytes.advance(frame::HEADER_LEN);
+-            let res = frame::Data::load(head, bytes.freeze());
++            let payload = if bytes.len() < MAX_DATA_COPY {
++                Bytes::copy_from_slice(&bytes)
++            } else {
++                bytes.freeze()
++            };
++            let res = frame::Data::load(head, payload);
+ 
+             // TODO: Should this always be connection level? Probably not...
+             res.map_err(|e| {
+@@ -361,24 +377,14 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
              if partial.buf.is_empty() {
                  partial.buf = bytes.split_off(frame::HEADER_LEN);
              } else {
@@ -60,7 +87,7 @@ index 4d3fd93..a3603bb 100644
                  }
                  partial.buf.extend_from_slice(&bytes[frame::HEADER_LEN..]);
              }
-@@ -411,6 +408,8 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
+@@ -411,6 +417,8 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
              if is_end_headers {
                  partial.frame.into()
              } else {
@@ -69,7 +96,7 @@ index 4d3fd93..a3603bb 100644
                  decoder.partial = Some(partial);
                  return Ok(None);
              }
-@@ -475,13 +474,6 @@ impl Continuable {
+@@ -475,13 +483,6 @@ impl Continuable {
          }
      }
  
@@ -84,7 +111,7 @@ index 4d3fd93..a3603bb 100644
          &mut self,
          src: &mut BytesMut,
 diff --git a/src/frame/headers.rs b/src/frame/headers.rs
-index c5d9eeb..73fbbcb 100644
+index c5d9eeb..cc7f44d 100644
 --- a/src/frame/headers.rs
 +++ b/src/frame/headers.rs
 @@ -16,6 +16,14 @@ type EncodeBuf<'a> = bytes::buf::Limit<&'a mut BytesMut>;
@@ -124,17 +151,18 @@ index c5d9eeb..73fbbcb 100644
                          if !self.is_over_size {
                              self.field_size += header_size;
                              if self.fields.try_append(name, value).is_err() {
-@@ -968,6 +984,15 @@ impl HeaderBlock {
+@@ -968,6 +984,16 @@ impl HeaderBlock {
              ControlFlow::Continue(())
          });
  
 +        // mimic: the bytes that are not decoded yet count too. A block over size is refused, so it
-+        // needs no fields.
++        // needs no fields and no pseudo-header fields.
 +        if headers_size + cursor.get_ref().len() >= max_header_list_size {
 +            self.is_over_size = true;
 +        }
 +        if self.is_over_size {
 +            self.fields = HeaderMap::new();
++            self.pseudo = Pseudo::default();
 +        }
 +
          match res {

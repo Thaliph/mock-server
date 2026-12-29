@@ -28,6 +28,8 @@
    - `[architectural-problem]` A new limit in `h2` closed the full connection. The gateway shares one connection to a pod
      between clients, so one large response ended the requests of others. For each new limit, test that a second request
      on the same connection gets its answer.
-5. **Reviews**: four reviews found gaps that the tests did not show: trailers, repeated names, the places that a header
-   map reserves, full kernel queues, and the shared connection. The last two built their own experiments. This was more
+   - `[architectural-problem]` We corrected a buffer that a small slice keeps in two places of `h2`, and did not look for
+     the same pattern in the others. `DATA` payloads had it too. After such a defect, read each place that makes a slice.
+5. **Reviews**: five reviews found gaps that the tests did not show: trailers, repeated names, the places that a header
+   map reserves, full kernel queues, the shared connection, and unread body frames. The last three built their own experiments. This was more
    useful than reading.

@@ -693,7 +693,7 @@ The listeners face clients that mimic does not trust, so they have bounds:
 | Connections over all listeners | `MIMIC_MAX_CONNECTIONS`, which the controller sets from `gateway.maxConnections` (default 512); the gateway closes the next ones at accept |
 | Socket buffers | `SO_RCVBUF` and `SO_SNDBUF` set to 16 KiB before `listen` (autotuning off; ~32 KiB each on Linux) |
 | Time for a request head | `MIMIC_GATEWAY_HEADER_TIMEOUT` (default `10s`), from the accept and again after each answer, for HTTP/1 and HTTP/2. An HTTP/2 connection that sends no `HEADERS` is closed at this timeout. |
-| Size of a request head | 64 KiB, or 48 KiB on HTTP/2, else `431` or the connection is closed. On HTTP/2 also 128 field lines, else `431` without the field `x-mimic-error` and without an access line. |
+| Size of a request head | 64 KiB, or 48 KiB on HTTP/2, else `431` or the connection is closed. On HTTP/2 also 128 field lines, else `431` without the field `x-mimic-error` and without an access line. A browser can send each cookie in its own field line, and each one counts. |
 | Heads in progress on one HTTP/2 connection | 64 KiB together, and 80 KiB of memory, else `431`. Eight requests with 40 field lines and 2 KiB each fit. |
 | Trailers of an HTTP/2 request | 8 field lines and 1 KiB, else the stream is reset with `PROTOCOL_ERROR` |
 | Idle keep-alive connection | closed after `MIMIC_GATEWAY_IDLE_TIMEOUT` (default `60s`), once the connection has had its first answer |

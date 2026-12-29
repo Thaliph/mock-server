@@ -985,12 +985,13 @@ impl HeaderBlock {
         });
 
         // mimic: the bytes that are not decoded yet count too. A block over size is refused, so it
-        // needs no fields.
+        // needs no fields and no pseudo-header fields.
         if headers_size + cursor.get_ref().len() >= max_header_list_size {
             self.is_over_size = true;
         }
         if self.is_over_size {
             self.fields = HeaderMap::new();
+            self.pseudo = Pseudo::default();
         }
 
         match res {

@@ -99,7 +99,7 @@ All notable changes to mimic are documented in this file. The format follows
 ### Fixed
 
 - **Gateway.** The memory of a gateway pod stays in its documented limit when many HTTP/2 clients send large request
-  heads. **New limits for HTTP/2, in the gateway, the sidecars and the controller:** a head or trailers have at most
+  heads or bodies that wait. **New limits for HTTP/2, in the gateway, the sidecars and the controller:** a head or trailers have at most
   128 field lines, and the trailers of a request at most 8 field lines and 1 KiB. A request head over the limit gets
   `431`. For the other cases, the stream is reset, so a response of a pod over the limit is an error. In the gateway, an
   HTTP/2 request head is at most 48 KiB (it was 64 KiB).

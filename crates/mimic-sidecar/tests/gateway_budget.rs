@@ -806,14 +806,64 @@ fn many_fields() -> Vec<Vec<Vec<u8>>> {
     ]
 }
 
-/// The heads without an end that cost the most, as (field lines, bytes of one more field): many
-/// decoded lines, lines and a long rest that is not decoded, and only a rest.
-const OPEN_HEADS: [(usize, usize); 3] = [(350, 0), (200, 17_000), (0, 64_500)];
+/// Seven heads with a long path, which the access line copies.
+fn long_path_heads() -> Vec<Vec<u8>> {
+    (0..7)
+        .map(|i| {
+            let mut block = Vec::new();
+            hpack_line(&mut block, ":method", b"POST");
+            hpack_line(&mut block, ":scheme", b"http");
+            hpack_line(&mut block, ":authority", b"app.example");
+            hpack_line(&mut block, ":path", format!("/{:a>8900}", "").as_bytes());
+            if i == 0 {
+                hpack_line(&mut block, "content-length", b"64000");
+            }
+            block.extend(hpack_lines(8, 0));
+            block
+        })
+        .collect()
+}
+
+/// A head without its end: bytes of its path, bytes of the value of each of its 126 field lines (0:
+/// no line), and bytes of one more field.
+#[derive(Clone, Copy)]
+struct OpenHead {
+    path: usize,
+    value: usize,
+    rest: usize,
+}
+
+/// Many decoded lines, lines and a long rest that is not decoded, only a rest, and a long path with
+/// a rest.
+const OPEN_HEADS: [OpenHead; 4] = [
+    OpenHead {
+        path: 1,
+        value: 350,
+        rest: 0,
+    },
+    OpenHead {
+        path: 1,
+        value: 200,
+        rest: 17_000,
+    },
+    OpenHead {
+        path: 1,
+        value: 0,
+        rest: 64_500,
+    },
+    OpenHead {
+        path: 33_000,
+        value: 0,
+        rest: 64_300,
+    },
+];
 
 /// The frames of a head without its end, then a frame without its last byte: the connection holds
 /// both as it reads them.
-fn open_head(stream: u32, (value, rest): (usize, usize)) -> Vec<u8> {
-    let mut block = h2_post(None);
+fn open_head(stream: u32, OpenHead { path, value, rest }: OpenHead) -> Vec<u8> {
+    let mut block = Vec::new();
+    hpack_line(&mut block, ":method", b"POST");
+    hpack_line(&mut block, ":path", &vec![b'/'; path]);
     if value > 0 {
         block.extend(hpack_lines(126, value));
     }
@@ -840,15 +890,39 @@ fn encrypt(tls: &mut ClientConnection, plain: &[u8]) -> Vec<u8> {
     out
 }
 
+/// What each connection of GW-59 sends. The first head starts a request with a body of 64,000 bytes.
+#[derive(Default)]
+struct Load<'a> {
+    heads: &'a [Vec<u8>],
+    /// Each request ends with them.
+    trailers: Option<&'a [u8]>,
+    /// One more head has no end.
+    open: Option<OpenHead>,
+    /// The listener is `HTTPS`.
+    tls: bool,
+    /// One request gets an answer of 1 MiB that the client does not read.
+    unread: bool,
+    /// In place of the body, one more request, which waits, gets this number of `DATA` frames of this
+    /// size, each before a large frame that is ignored.
+    small: Option<(usize, usize)>,
+}
+
 #[test]
 fn gw_59_routing_reserve_stays_within_the_cgroup() {
-    routing_reserve(&large_heads(), None, None, false);
+    routing_reserve(&Load {
+        heads: &large_heads(),
+        ..Load::default()
+    });
 }
 
 #[test]
 fn gw_152_the_routing_reserve_holds_with_the_most_field_lines() {
     for heads in many_fields() {
-        routing_reserve(&heads, None, Some(OPEN_HEADS[0]), false);
+        routing_reserve(&Load {
+            heads: &heads,
+            open: Some(OPEN_HEADS[0]),
+            ..Load::default()
+        });
     }
 }
 
@@ -859,34 +933,61 @@ fn gw_155_the_routing_reserve_holds_with_the_largest_trailers() {
     let mut large = large_heads();
     large.extend((0..4).map(|_| h2_post(None)));
     for heads in [vec![large], many_fields()].concat() {
-        routing_reserve(&heads, Some(&trailers), Some(OPEN_HEADS[0]), false);
+        routing_reserve(&Load {
+            heads: &heads,
+            trailers: Some(&trailers),
+            open: Some(OPEN_HEADS[0]),
+            ..Load::default()
+        });
     }
 }
 
 /// TLS adds its buffers: here also a record without its last byte.
 #[test]
 fn gw_152_the_routing_reserve_holds_over_tls() {
-    let heads = many_fields_heads(8, 48, 32);
     for open in OPEN_HEADS {
-        routing_reserve(&heads, Some(&hpack_lines(8, 90)), Some(open), true);
+        routing_reserve(&Load {
+            heads: &many_fields_heads(8, 48, 32),
+            trailers: Some(&hpack_lines(8, 90)),
+            open: Some(open),
+            tls: true,
+            ..Load::default()
+        });
     }
 }
 
 /// As the runs above over TLS, but one request of each connection has its answer, of 1 MiB, and the
 /// client does not read it. Here the queues to the client and to the pods are full, so nothing is
-/// added to the measured values.
+/// added to the measured values. Only over TLS: each request to a pod has its own HTTP/1 connection,
+/// so each answer waits.
 #[test]
 fn gw_152_unread_answers_stay_in_the_budget() {
-    let _logs = capture_logs();
-    let Some(host_ip) = non_special_local_ip() else {
-        eprintln!("gw_152 skipped: no non-special local IP on host");
-        return;
-    };
-    let heads = many_fields_heads(7, 48, 32);
-    let trailers = hpack_lines(8, 90);
-    // Only over TLS: each request to a pod has its own HTTP/1 connection, so each answer waits.
-    let open = Some(OPEN_HEADS[2]);
-    run_gw59(host_ip, 1, &heads, Some(&trailers), open, true, true);
+    for heads in [many_fields_heads(7, 48, 32), long_path_heads()] {
+        routing_reserve(&Load {
+            heads: &heads,
+            trailers: Some(&hpack_lines(8, 90)),
+            open: Some(OPEN_HEADS[3]),
+            tls: true,
+            unread: true,
+            ..Load::default()
+        });
+    }
+}
+
+/// A small `DATA` payload that waits does not keep the buffer in which it arrived. The largest of
+/// these is the largest that `h2` copies.
+#[test]
+fn gw_152_small_body_frames_stay_in_the_budget() {
+    for (count, size) in [(100, 1), (250, 256), (60, 1024), (3, 16_383)] {
+        routing_reserve(&Load {
+            heads: &many_fields_heads(7, 48, 32),
+            trailers: Some(&hpack_lines(8, 90)),
+            open: Some(OPEN_HEADS[2]),
+            tls: true,
+            small: Some((count, size)),
+            ..Load::default()
+        });
+    }
 }
 
 /// What GW-59 adds for the kernel queues is not less than what a client can fill.
@@ -927,15 +1028,44 @@ fn gw_152_full_socket_queues_stay_within_their_share() {
     }
 }
 
-/// GW-59 with these heads on each connection. The first one starts the request with a body of
-/// 64,000 bytes. With `trailers`, each request ends with them. With `open`, one more head of each
-/// connection has no end. With `tls`, the listener is `HTTPS`.
-fn routing_reserve(
-    heads: &[Vec<u8>],
-    trailers: Option<&[u8]>,
-    open: Option<(usize, usize)>,
-    tls: bool,
-) {
+/// Waits until the pods have `n` requests.
+fn in_flight(seen: &AtomicUsize, n: usize) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while seen.load(Ordering::SeqCst) < n {
+        assert!(
+            Instant::now() < deadline,
+            "phase=setup: {} of {n} requests in flight",
+            seen.load(Ordering::SeqCst)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Writes all of `bytes`, and reads what the gateway sends meanwhile.
+fn send(c: &mut TcpStream, bytes: &[u8]) {
+    c.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut sink = [0u8; 4096];
+    let mut off = 0;
+    while off < bytes.len() {
+        assert!(
+            Instant::now() < deadline,
+            "phase=setup: the gateway does not read"
+        );
+        let _ = io::Read::read(c, &mut sink);
+        match c.write(&bytes[off..]) {
+            Ok(n) => off += n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => panic!("phase=setup: write: {:?}", e.kind()),
+        }
+    }
+    let _ = io::Read::read(c, &mut sink);
+}
+
+/// GW-59 with this load on each connection.
+fn routing_reserve(load: &Load) {
     let _logs = capture_logs();
     let Some(host_ip) = non_special_local_ip() else {
         eprintln!("gw_59 skipped: no non-special local IP on host");
@@ -943,19 +1073,19 @@ fn routing_reserve(
     };
     let reps = budget_reps();
     for rep in 1..=reps {
-        run_gw59(host_ip, rep, heads, trailers, open, tls, false);
+        run_gw59(host_ip, rep, load);
     }
 }
 
-fn run_gw59(
-    host_ip: std::net::IpAddr,
-    rep: usize,
-    heads: &[Vec<u8>],
-    trailers: Option<&[u8]>,
-    open: Option<(usize, usize)>,
-    tls: bool,
-    unread: bool,
-) {
+fn run_gw59(host_ip: std::net::IpAddr, rep: usize, load: &Load) {
+    let &Load {
+        heads,
+        trailers,
+        open,
+        tls,
+        unread,
+        small,
+    } = load;
     const LAST: u8 = END_HEADERS | END_STREAM;
     let tag = "gw_59";
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1228,94 +1358,76 @@ fn run_gw59(
     let (conn_rss, _) = rss(gateway.pid());
     let conn_cg = scoped.then(|| cgroup_mem(gateway.pid()));
 
-    // The request that gets the unread answer is alone on its connection until a pod has it.
-    let first_id = if unread { 3 } else { 1 };
-    if unread {
-        let request = h2_frames::frame(HEADERS, LAST, 1, &h2_post(None));
-        for (i, c) in conns.iter_mut().enumerate() {
-            let bytes = match sessions.get_mut(i) {
-                Some(session) => encrypt(session, &request),
-                None => request.clone(),
-            };
-            c.write_all(&bytes).unwrap();
-        }
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while backend_seen.load(Ordering::SeqCst) < CAP && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-
     // The body is strictly within the 65,535-byte H2 initial stream/conn window (`H2_WINDOW`).
     let body = vec![b'b'; 16_000];
-    let mut template = Vec::with_capacity(256 * 1024);
-    for (i, head) in heads.iter().enumerate() {
-        let id = 2 * i as u32 + first_id;
-        let end = if trailers.is_none() && i > 0 {
-            LAST
-        } else {
+    let first_id = if unread { 3 } else { 1 };
+    let ids = (first_id..).step_by(2);
+    let mut bytes = Vec::with_capacity(256 * 1024);
+    for (id, head) in ids.clone().zip(heads) {
+        let with_body = id == first_id && small.is_none();
+        let last = if trailers.is_some() || with_body {
             END_HEADERS
+        } else {
+            LAST
         };
-        template.extend(h2_frames::frame(HEADERS, end, id, head));
-        if i == 0 {
+        bytes.extend(h2_frames::frame(HEADERS, last, id, head));
+        if with_body {
             for _ in 0..4 {
-                template.extend(h2_frames::frame(DATA, 0, id, &body));
+                bytes.extend(h2_frames::frame(DATA, 0, id, &body));
             }
         }
     }
     match trailers {
-        None => template.extend(h2_frames::frame(DATA, END_STREAM, 1, &[])),
+        None if small.is_none() => bytes.extend(h2_frames::frame(DATA, END_STREAM, first_id, &[])),
+        None => {}
         // A large head that is refused before each trailers does not make them larger.
         Some(trailers) => {
             let mut refused = h2_post(None);
             refused.extend(hpack_lines(120, 0));
-            for i in 0..heads.len() as u32 {
-                if !unread {
-                    template.extend(h2_frames::frame(HEADERS, LAST, 2 * i + 101, &refused));
+            for (id, _) in ids.zip(heads) {
+                if !unread && small.is_none() {
+                    bytes.extend(h2_frames::frame(HEADERS, LAST, id + 100, &refused));
                 }
-                template.extend(h2_frames::frame(HEADERS, LAST, 2 * i + first_id, trailers));
+                bytes.extend(h2_frames::frame(HEADERS, LAST, id, trailers));
             }
+        }
+    }
+    if let Some((count, size)) = small {
+        const UNKNOWN: u8 = 0x42;
+        bytes.extend(h2_frames::frame(HEADERS, END_HEADERS, 301, &h2_post(None)));
+        for _ in 0..count {
+            bytes.extend(h2_frames::frame(DATA, 0, 301, &vec![b'd'; size]));
+            bytes.extend(h2_frames::frame(UNKNOWN, 0, 0, &[0; 16_384]));
         }
     }
     if let Some(open) = open {
-        template.extend(open_head(401, open));
+        bytes.extend(open_head(401, open));
     }
-    let mut sessions = sessions.iter_mut();
-    for c in &mut conns {
-        let records = sessions.next().map(|session| {
-            let mut records = encrypt(session, &template);
-            records.extend(encrypt(session, &[0; 16_384]));
-            records.pop();
-            records
-        });
-        let template = records.as_ref().unwrap_or(&template);
-        c.set_nonblocking(true).unwrap();
-        let mut off = 0;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut sink = [0u8; 4096];
-        while off < template.len() && Instant::now() < deadline {
-            let _ = io::Read::read(c, &mut sink);
-            match c.write(&template[off..]) {
-                Ok(0) => break,
-                Ok(n) => off += n,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Err(_) => break,
+    if unread {
+        // The request that gets the answer is alone on its connection until a pod has it.
+        let request = h2_frames::frame(HEADERS, LAST, 1, &h2_post(None));
+        for (i, c) in conns.iter_mut().enumerate() {
+            match sessions.get_mut(i) {
+                Some(session) => send(c, &encrypt(session, &request)),
+                None => send(c, &request),
             }
         }
-        let _ = io::Read::read(c, &mut sink);
+        in_flight(&backend_seen, CAP);
     }
-
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while backend_seen.load(Ordering::SeqCst) < CAP && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
+    for (i, c) in conns.iter_mut().enumerate() {
+        match sessions.get_mut(i) {
+            Some(session) => {
+                let mut records = encrypt(session, &bytes);
+                records.extend(encrypt(session, &[0; 16_384]));
+                records.pop();
+                send(c, &records);
+            }
+            None => send(c, &bytes),
+        }
     }
+    // The request with the small frames has no end: it can hold a place, but no pod counts it.
+    in_flight(&backend_seen, if small.is_some() { 1 } else { CAP });
     std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(
-        backend_seen.load(Ordering::SeqCst),
-        CAP,
-        "phase=setup gw_59 rep={rep}: expected 512 in-flight routed requests at backend"
-    );
     assert_eq!(
         server_connections(port, &peers),
         CAP,

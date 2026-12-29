@@ -8,7 +8,7 @@ use crate::hpack;
 
 use futures_core::Stream;
 
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 
 use std::io;
 
@@ -28,6 +28,10 @@ const MAX_FIELDS_HINT: usize = 0;
 // mimic: the least limit for the bytes of a header block that are not decoded yet. They are of one
 // string. Over this limit, the connection closes.
 const MAX_REST: usize = 64 * 1024;
+
+// mimic: a DATA payload under this size is a copy. Else a small payload that nobody reads yet keeps
+// the read buffer (up to 32 KiB) in which it arrived, and flow control counts only the payload.
+const MAX_DATA_COPY: usize = 16 * 1024;
 
 #[derive(Debug)]
 pub struct FramedRead<T> {
@@ -278,7 +282,12 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
         }
         Kind::Data => {
             bytes.advance(frame::HEADER_LEN);
-            let res = frame::Data::load(head, bytes.freeze());
+            let payload = if bytes.len() < MAX_DATA_COPY {
+                Bytes::copy_from_slice(&bytes)
+            } else {
+                bytes.freeze()
+            };
+            let res = frame::Data::load(head, payload);
 
             // TODO: Should this always be connection level? Probably not...
             res.map_err(|e| {

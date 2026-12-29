@@ -371,7 +371,7 @@ install_mimic() {
   [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || die 1 "no digest of $IMAGE on the node (got '$digest')"
   docker exec "$NODE" ctr -n k8s.io images tag --force "$IMAGE" "${IMAGE%:*}@$digest" >/dev/null
   # One controller, as the other control planes. The gateway holds at most 512 connections by default, which less than 100
-  # users open. 2000 users open 12000, which need a limit of 5 GiB (docs/wiki/Gateway.md, "The memory rule").
+  # users open. 2000 users open 12000, which need a limit of 8 GiB (docs/wiki/Gateway.md, "The memory rule").
   cat >"$WORK/mimic.yaml" <<YAML
 image: {repository: ${IMAGE%:*}, digest: "$digest"}
 inject:
@@ -384,7 +384,7 @@ gateway:
   namespaces: [edge]
   serviceType: NodePort
   maxConnections: 13000
-  resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {memory: 5Gi}}
+  resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {memory: 8Gi}}
 YAML
   kubectl create namespace mimic-system >/dev/null
   chart mimic deploy/helm/mimic -n mimic-system -f "$WORK/mimic.yaml"
