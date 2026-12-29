@@ -787,6 +787,7 @@ fn two_v2(tls_mode: &str) -> String {
 
 #[tokio::test]
 async fn msh_33_the_endpoints_metric_leaves_out_the_identities_of_format_2() {
+    let _logs = capture_logs();
     let rig = Rig::start(
         vec![Reply::View(two_v2("permissive"), "\"2-v2\"")],
         Reply::Hold,
