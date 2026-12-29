@@ -999,8 +999,10 @@ impl Hub {
         let permit = self.builds.clone().acquire_owned().await;
         let (published, limits) = (published.clone(), self.config.limits.clone());
         let task = tokio::task::spawn_blocking(move || {
-            // Until the end of the build, also when the request that asked for it is gone.
+            // Until the end of the build, also when the request that asked for it is gone. What the
+            // build reads goes first.
             let _permit = permit;
+            let (published, limits) = (published, limits);
             let started = Instant::now();
             build(&published, &limits).map(|built| (built, started.elapsed()))
         });

@@ -1,6 +1,8 @@
 //! MSH-26: where a view is built, how many at the same time, and in which order they are cached.
 
 use std::pin::pin;
+use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use futures::poll;
@@ -44,13 +46,18 @@ fn large(hub: &Hub) {
 async fn msh_26_a_build_leaves_the_worker_to_the_other_requests() {
     let hub = hub(MeshConfig::default());
     large(&hub);
-    // The runtime of the test has one worker: a build on it would end in this first poll.
+    // The runtime of the test has one worker: during a build on it, no other task has a turn.
     let mut request = pin!(ask(&hub, "a"));
-    assert!(
-        poll!(request.as_mut()).is_pending(),
-        "the build holds the worker"
-    );
-    assert!(request.await.contains("10.1.15.249"));
+    let mut turns = 0;
+    let view = loop {
+        if let Poll::Ready(view) = poll!(request.as_mut()) {
+            break view;
+        }
+        turns += 1;
+        tokio::task::yield_now().await;
+    };
+    assert!(turns > 10, "the build held the worker: {turns} turns");
+    assert!(view.contains("10.1.15.249"));
     assert_eq!(builds(&hub), 1);
 }
 
@@ -83,21 +90,25 @@ async fn msh_26_a_request_that_ends_during_its_build_keeps_the_permit_until_the_
     let hub = hub(MeshConfig::default());
     large(&hub);
     let permits = hub.builds();
+    let published = hub.published();
+    let before = Arc::strong_count(&published);
     {
         let mut request = pin!(ask(&hub, "a"));
         assert!(poll!(request.as_mut()).is_pending());
     }
-    assert_eq!(
-        permits.available_permits(),
-        1,
-        "the thread still builds the view"
-    );
+    // Only the thread of the build still holds the publication.
+    assert_eq!(Arc::strong_count(&published), before + 1);
     let both = tokio::time::timeout(Duration::from_secs(30), permits.acquire_many(2));
-    drop(
-        both.await
-            .expect("the build gives its permit back")
-            .unwrap(),
+    let both = both
+        .await
+        .expect("the build gives its permit back")
+        .unwrap();
+    assert_eq!(
+        Arc::strong_count(&published),
+        before,
+        "the permit is back before the end of the build"
     );
+    drop(both);
     ask(&hub, "a").await;
 }
 
@@ -131,7 +142,7 @@ async fn msh_26_an_older_publication_never_replaces_a_newer_view() {
     assert_eq!(builds(&hub), 3);
     let late = hub.gateway_view(&old, "shop", "web").await.unwrap();
     assert!(
-        std::sync::Arc::ptr_eq(&late, &newer),
+        Arc::ptr_eq(&late, &newer),
         "a late request gets the newer view"
     );
     assert_eq!(builds(&hub), 3, "and builds none");
