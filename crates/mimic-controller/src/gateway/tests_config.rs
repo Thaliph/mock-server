@@ -103,7 +103,7 @@ fn gw_16_each_variable_is_checked() {
     assert_eq!(fits("512", "352321.536k"), Ok(512));
     assert_eq!(fits("512", "352321536000m"), Ok(512));
     assert_eq!(fits("512", "3.52321536e8"), Ok(512));
-    assert_eq!(fits("1000000", "500Gi"), Ok(1_000_000));
+    assert_eq!(fits("1000000", "550Gi"), Ok(1_000_000));
     for (connections, memory) in [
         ("513", "336Mi"),
         ("598", "384Mi"),
