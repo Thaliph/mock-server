@@ -9,6 +9,10 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **Optional Grafana `cluster` filter variable (#983).** All six shipped dashboards now expose a multi-value
+  `Cluster` variable (`allValue: ".*"`) and scope selectors with `cluster=~"$cluster"`. Single-cluster Prometheus
+  instances without a `cluster` label continue to match all series, while multi-cluster instances keep identically
+  named workloads separate.
 - **VM diagnostic checklist and recovery runbooks (#994).** [Virtual machines](docs/wiki/VM.md) now includes a
   five-step diagnostic checklist (units/UID/sockets, `nftables` redirect rules, CA trust, controller/credential checks,
   and canary traffic) and recovery runbooks for VM reboots, token/CA/seed rotation, and controller loss.
@@ -112,6 +116,9 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Security
 
+- **Images of the monitoring (#1022).** Prometheus 3.17.0, Grafana 13.3.3 and Redis exporter 1.100.0. CI now scans the images of
+  other projects that the chart installs, each week and when a pin changes. `images/trivyignore.yaml` lists the CVEs that remain,
+  with a reason and an end date for each one.
 - **Valkey image (#808).** The chart and the Docker Compose example use a new build of the Valkey image, with the fixes of
   busybox (CVE-2026-38754 and CVE-2026-124747) for amd64 and arm64. The two exceptions of the image scan are removed.
 

@@ -27,6 +27,7 @@ mimic shows the HTTP and gRPC APIs of a service and the external calls that it m
 | Rust code | The skill `rust-proxy-dev`, and the design in `docs/design/` |
 | Tests, CI, scripts | [`docs/agents/lessons.md`](docs/agents/lessons.md), the skill `kind-e2e` |
 | A problem that a user reports | [`docs/agents/feedback.md`](docs/agents/feedback.md) |
+| A CVE, or a security question | [`docs/security/SECURITY_STATUS.md`](docs/security/SECURITY_STATUS.md). Update its table when you fix or accept a CVE |
 | Documentation for users | [`docs/WRITING.md`](docs/WRITING.md), `docs/wiki/` |
 | A release | [`docs/agents/project-state.md`](docs/agents/project-state.md) §4 |
 | Give work to a sub-agent | [`docs/agents/sub-agent-brief.md`](docs/agents/sub-agent-brief.md) and `policy.md` |

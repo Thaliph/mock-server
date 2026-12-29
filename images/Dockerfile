@@ -3,18 +3,19 @@
 # file is never built. Each stage name is the key that scripts read:
 #   scripts/pinned-image.sh <stage>   prints the pinned reference (scripts/e2e.sh uses it)
 #   scripts/check-pins.sh             checks that values.yaml and ci.yml carry the same references
-# Changing a digest here is the only way to change these images.
+# Changing a digest here is the only way to change these images. The CI job `chart-images` scans the images that the chart
+# installs (redis-exporter, prometheus, grafana, k8s-sidecar), with the exceptions of images/trivyignore.yaml (#1022).
 
-# Valkey exporter (#378): the chart's valkey.metrics image (deploy/helm/mimic/values.yaml), v1.95.0 published 2026-10-21.
-FROM docker.io/oliver006/redis_exporter:v1.99.0@sha256:2c0cdc2452096b5af460d870e72fa6ee2ebb971780f443a616885685d2c0ebad AS redis-exporter
+# Valkey exporter (#378): the chart's valkey.metrics image (deploy/helm/mimic/values.yaml), v1.100.0 published 2026-12-13.
+FROM docker.io/oliver006/redis_exporter:v1.100.0@sha256:726d1dfe7f19aba7118541081a4991e367f6e6fda012756ab3cea3a3a9852ea9 AS redis-exporter
 
-# Bundled Prometheus (#379, spec §10.7): the chart's monitoring.prometheus.image, v3.15.1 published 2026-10-21
+# Bundled Prometheus (#379, spec §10.7): the chart's monitoring.prometheus.image, v3.17.0 published 2026-12-11
 # (GitHub release), outside the 14-day cooldown.
-FROM quay.io/prometheus/prometheus:v3.16.0@sha256:9332054523223e2ddc18d8101799d54a4a8d823b030c53216f063a6c117773cd AS prometheus
+FROM quay.io/prometheus/prometheus:v3.17.0@sha256:6f3b8b7ead4fb2d146b89503b5d244ee51dfa58316badee0fabbbca78c141438 AS prometheus
 
-# Bundled Grafana (#379, spec §10.7): the chart's monitoring.grafana.image, v13.3.2 published 2026-11-24 (GitHub
-# release), outside the 14-day cooldown.
-FROM docker.io/grafana/grafana:13.3.2-distroless@sha256:d9425e704fa9dff189966b827fbc9b63befc5b443999c7b82193f1b1a73c74f7 AS grafana
+# Bundled Grafana (#379, spec §10.7): the chart's monitoring.grafana.image, v13.3.3 built 2026-12-07 (image
+# config), outside the 14-day cooldown.
+FROM docker.io/grafana/grafana:13.3.3-distroless@sha256:e4466e781be0f09ba040cf51b5d0c40e7eda18ba3680f3f296e76ff3fd8ca41d AS grafana
 
 # Dashboard sidecar of the bundled Grafana (#379): the chart's monitoring.grafana.sidecarImage, 2.14.3 published
 # 2026-11-02 (GitHub release), outside the 14-day cooldown.
