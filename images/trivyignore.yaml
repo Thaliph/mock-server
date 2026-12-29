@@ -1,0 +1,132 @@
+# CVEs that the CI job `chart-images` accepts in the images of other projects that the chart installs (#1022): Prometheus,
+# Grafana, the dashboard sidecar and the Redis exporter. The exceptions for the images of mimic are in .trivyignore.yaml.
+# Each entry gives the package (`purls`), the reason, and the end date (`expired_at`), after which the scan fails again.
+#
+# "Only the monitoring" means: an attacker who opens port 9090 or 3000 of the monitoring can stop these pods, inside the memory
+# limits of the chart. No sidecar, controller, mock or recorded data depends on them. The NetworkPolicies of the chart limit
+# who opens these ports (spec §10.7).
+vulnerabilities:
+  # Prometheus v3.17.0 and Grafana 13.3.3: the Go standard library and golang.org/x/net.
+  - id: CVE-2026-97044
+    purls:
+      - pkg:golang/stdlib
+      - pkg:golang/golang.org/x/net
+    expired_at: 2027-01-31
+    statement: "A long hostname costs CPU when the program converts it. The hostnames come from the chart and from the API server, not from a client. Go 1.27.5 has the fix; no release of Prometheus or Grafana outside the cooldown uses it yet."
+  - id: CVE-2026-97048
+    purls:
+      - pkg:golang/stdlib
+    expired_at: 2027-01-31
+    statement: "A crafted Content-Type header costs memory. Only the monitoring can stop. Go 1.27.5 has the fix; no release of Prometheus or Grafana outside the cooldown uses it yet."
+  - id: CVE-2026-97049
+    purls:
+      - pkg:golang/stdlib
+    expired_at: 2027-01-31
+    statement: "A crafted multipart header costs memory. Only the monitoring can stop. Go 1.27.5 has the fix; no release of Prometheus or Grafana outside the cooldown uses it yet."
+  - id: CVE-2026-97050
+    purls:
+      - pkg:golang/stdlib
+    expired_at: 2027-01-31
+    statement: "A crafted JSON text costs CPU and memory. Only the monitoring can stop. Go 1.27.5 has the fix; no release of Prometheus or Grafana outside the cooldown uses it yet."
+  - id: CVE-2026-97053
+    purls:
+      - pkg:golang/stdlib
+    expired_at: 2027-01-31
+    statement: "It needs an https:// proxy for the outgoing requests. The chart sets none. Go 1.27.5 has the fix; no release of Prometheus or Grafana outside the cooldown uses it yet."
+  # Grafana 13.3.3.
+  - id: CVE-2026-137181
+    purls:
+      - pkg:golang/github.com/openfga/openfga
+    expired_at: 2027-01-31
+    statement: "A wrong answer of the OpenFGA authorization engine. The grafana.ini of the chart does not enable it, and Grafana has one admin user and no anonymous access. Fixed in Grafana 13.3.4."
+  - id: CVE-2026-21728
+    purls:
+      - pkg:golang/github.com/grafana/tempo
+    expired_at: 2027-01-31
+    statement: "A flaw of the Tempo server. Grafana has only the plugin that queries Tempo, and the chart disables it (disable_plugins)."
+  - id: CVE-2026-28377
+    purls:
+      - pkg:golang/github.com/grafana/tempo
+    expired_at: 2027-01-31
+    statement: "A flaw of the Tempo server. Grafana has only the plugin that queries Tempo, and the chart disables it (disable_plugins)."
+  # k8s-sidecar 2.14.3. Version 2.18.1 has none of these CVEs. It was built on 2026-12-23, so it is outside the 14-day cooldown
+  # from 2027-01-06: update the pin then, and delete this part. The container runs one Python program that reads the ConfigMaps
+  # of its namespace from the API server and writes files. The Service of Grafana gives no port of it, and it calls only the API server.
+  - id: CVE-2025-47273
+    purls:
+      - pkg:pypi/setuptools
+    expired_at: 2027-01-20
+    statement: "setuptools installs packages. The container installs none."
+  - id: CVE-2026-114613
+    purls:
+      - pkg:pypi/msgpack
+    expired_at: 2027-01-20
+    statement: "The program reads JSON from the API server, not MessagePack."
+  - id: GHSA-6v7p-g79w-8964
+    purls:
+      - pkg:pypi/msgpack
+    expired_at: 2027-01-20
+    statement: "The program reads JSON from the API server, not MessagePack."
+  - id: CVE-2026-97687
+    purls:
+      - pkg:pypi/urllib3
+    expired_at: 2027-01-20
+    statement: "It needs an HTTPS proxy. The chart sets none."
+  - id: CVE-2026-97689
+    purls:
+      - pkg:pypi/urllib3
+    expired_at: 2027-01-20
+    statement: "A hostile server can cost memory. The only server is the API server, which the cluster trusts."
+  - id: CVE-2026-107494
+    purls:
+      - pkg:apk/alpine/libcrypto3
+      - pkg:apk/alpine/libssl3
+    expired_at: 2027-01-20
+    statement: "A flaw of QUIC. The container does not use QUIC."
+  - id: CVE-2026-124709
+    purls:
+      - pkg:apk/alpine/libcrypto3
+      - pkg:apk/alpine/libssl3
+    expired_at: 2027-01-20
+    statement: "A flaw of a QUIC server. The container is not one."
+  - id: CVE-2026-119373
+    purls:
+      - pkg:apk/alpine/sqlite-libs
+    expired_at: 2027-01-20
+    statement: "The program opens no SQLite database."
+  - id: CVE-2026-119374
+    purls:
+      - pkg:apk/alpine/sqlite-libs
+    expired_at: 2027-01-20
+    statement: "The program opens no SQLite database."
+  - id: CVE-2026-119379
+    purls:
+      - pkg:apk/alpine/sqlite-libs
+    expired_at: 2027-01-20
+    statement: "The program opens no SQLite database."
+  - id: CVE-2026-119586
+    purls:
+      - pkg:apk/alpine/sqlite-libs
+    expired_at: 2027-01-20
+    statement: "The program opens no SQLite database."
+  - id: CVE-2026-124747
+    purls:
+      - pkg:apk/alpine/busybox
+      - pkg:apk/alpine/busybox-binsh
+      - pkg:apk/alpine/ssl_client
+    expired_at: 2027-01-20
+    statement: "A flaw of the FTP client of wget. The container does not run wget."
+  - id: CVE-2026-140044
+    purls:
+      - pkg:apk/alpine/busybox
+      - pkg:apk/alpine/busybox-binsh
+      - pkg:apk/alpine/ssl_client
+    expired_at: 2027-01-20
+    statement: "A flaw of a service that starts httpd. The container does not start it."
+  - id: CVE-2026-38754
+    purls:
+      - pkg:apk/alpine/busybox
+      - pkg:apk/alpine/busybox-binsh
+      - pkg:apk/alpine/ssl_client
+    expired_at: 2027-01-20
+    statement: "A flaw of the shell with a crafted script. The container runs no script of a user."

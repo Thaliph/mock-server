@@ -105,6 +105,9 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Security
 
+- **Images of the monitoring (#1022).** Prometheus 3.17.0, Grafana 13.3.3 and Redis exporter 1.100.0. CI now scans the images of
+  other projects that the chart installs, each week and when a pin changes. `images/trivyignore.yaml` lists the CVEs that remain,
+  with a reason and an end date for each one.
 - **Valkey image (#808).** The chart and the Docker Compose example use a new build of the Valkey image, with the fixes of
   busybox (CVE-2026-38754 and CVE-2026-124747) for amd64 and arm64. The two exceptions of the image scan are removed.
 
