@@ -2,7 +2,7 @@
 //! and its OpenAPI documents, on loopback peers only. Reads go through the `store` module.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,8 +20,10 @@ use mimic_core::discovery::openapi;
 use mimic_core::discovery::redact::Redactor;
 use mimic_core::discovery::report::Report;
 use mimic_core::gateway::diagnose::{TrafficSummary, diagnose_routes};
+use mimic_core::load::isolation::{MAX_ALLOWED_PASSTHROUGH, MAX_PASSTHROUGH_ENTRY_BYTES};
 use mimic_core::load::summary::Summary as LoadSummary;
-use mimic_core::mock::valid_asset_digest;
+use mimic_core::mock::otlp::{OtlpCheckInput, OtlpProtocol, OtlpTarget, check_otlp_passthrough};
+use mimic_core::mock::{MockSettings, effective, valid_asset_digest};
 use mimic_core::ui::authz::Principal;
 use mimic_core::ui::map::{Limits as MapLimits, Source as MapSource};
 use mimic_runtime::config::{ConfigError, Env};
@@ -363,6 +365,10 @@ fn build_with_limits(
         .route(
             ASSET_FILE,
             get(export_asset).put(asset_import::import_asset),
+        )
+        .route(
+            "/v1/workloads/{namespace}/{deployment}/otlp-preflight",
+            get(otlp_preflight),
         )
         .route(mutations::DELEGATION_ROUTE, post(mutations::delegate))
         .layer(middleware::from_fn_with_state(
@@ -1569,6 +1575,110 @@ async fn pin_asset(
         })),
     )
         .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct OtlpPreflightQuery {
+    protocol: Option<String>,
+    host: Option<String>,
+    ip: Option<String>,
+    strict: Option<bool>,
+    allowed: Option<String>,
+}
+
+fn bad_request(message: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
+}
+
+/// `GET /v1/workloads/{namespace}/{deployment}/otlp-preflight` (spec §12.11, `MCK-23`, #984).
+async fn otlp_preflight(
+    State(ui): State<Ui>,
+    Path((namespace, deployment)): Path<(String, String)>,
+    Query(query): Query<OtlpPreflightQuery>,
+) -> Response {
+    let Some(protocol) = query.protocol.as_deref().and_then(OtlpProtocol::parse) else {
+        return bad_request("protocol must be http, https, grpc, or grpc-tls");
+    };
+    let host = match query
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        Some(h)
+            if h.len() <= 253
+                && !h
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) =>
+        {
+            Some(h.to_string())
+        }
+        Some(_) => return bad_request("invalid host parameter"),
+        None => None,
+    };
+    let ip = match query.ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => match s.parse::<IpAddr>() {
+            Ok(addr) => Some(addr),
+            Err(_) => return bad_request("invalid ip parameter"),
+        },
+        None => None,
+    };
+    let strict_allowed: Option<Vec<String>> = if query.strict.unwrap_or(false) {
+        let mut parsed = Vec::new();
+        if let Some(raw) = query.allowed.as_deref() {
+            for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if parsed.len() >= MAX_ALLOWED_PASSTHROUGH
+                    || entry.len() > MAX_PASSTHROUGH_ENTRY_BYTES
+                {
+                    return bad_request("invalid allowed parameter");
+                }
+                parsed.push(entry.to_string());
+            }
+        }
+        Some(parsed)
+    } else {
+        None
+    };
+
+    let settings: Vec<MockSettings> = ui
+        .resources
+        .of(&namespace, &deployment)
+        .into_iter()
+        .filter(|r| r.kind == "MimicWorkload")
+        .map(|r| {
+            let mode = r.spec.get("mode").and_then(Value::as_str);
+            let passthrough = r
+                .spec
+                .get("mock")
+                .and_then(|m| m.get("passthrough"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            MockSettings {
+                mock: mode == Some("mock"),
+                discovery: mode == Some("discovery"),
+                passthrough,
+                ..MockSettings::default()
+            }
+        })
+        .collect();
+    let eff = effective(&settings);
+    let target = OtlpTarget { protocol, host, ip };
+    let report = check_otlp_passthrough(OtlpCheckInput {
+        mode: eff.mode(),
+        passthrough: &eff.passthrough,
+        target: &target,
+        strict_allowed_passthrough: strict_allowed.as_deref(),
+    });
+    match serde_json::to_value(report) {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 #[derive(serde::Deserialize)]

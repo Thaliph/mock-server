@@ -13,6 +13,10 @@ All notable changes to mimic are documented in this file. The format follows
   per direction in `mimic_discovery_samples_total{direction,result="stripped"}`, and the controller store now exposes
   `mimic_store_samples_total{direction,result}` (`observed`, `retained`, `dropped_budget`, `dropped_endpoint_limit`,
   `dropped_authority_limit`, `evicted`) backed by `Bounded.samples` in `mimic-core`.
+- **OTLP collector passthrough preflight check (#984).** Added `mimic_core::mock::otlp::check_otlp_passthrough` and
+  read-only `GET /v1/workloads/{namespace}/{deployment}/otlp-preflight` to verify `spec.mock.passthrough` (HTTP, HTTPS,
+  cleartext gRPC ClusterIP, gRPC+TLS SNI, malformed entries) and optional strict load isolation `allowedPassthrough`
+  before mock or load runs.
 - **Per-parent Gateway API `HTTPRoute` diagnostic view (#1004).** Added `mimic_core::gateway::diagnose::diagnose_routes`
   and read-only `GET /v1/gateway/routes` (`?namespace=<ns>`) to report `accepted`, `resolved_refs`, `programmed`,
   listener `allowedRoutes`/hostname checks, backend status (`RefNotPermitted`, `BackendNotFound`, `invalid_kind`), and
