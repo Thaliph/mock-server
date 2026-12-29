@@ -171,6 +171,14 @@ class CheckDashboards(unittest.TestCase):
         self.assert_fails("alert")
         self.assert_fails("furlongs")
 
+    def test_mon_22_cluster_all_value_required(self):
+        def change(doc):
+            cluster = next(v for v in doc["templating"]["list"] if v["name"] == "cluster")
+            cluster["allValue"] = ""
+
+        self.mutate(change)
+        self.assert_fails("allValue")
+
     def test_mon_22_conventions(self):
         def change(doc):
             doc["editable"] = True

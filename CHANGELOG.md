@@ -13,6 +13,10 @@ All notable changes to mimic are documented in this file. The format follows
   `?namespace=<ns>` (enforced against `MIMIC_UI_AUTHZ_POLICY` when enabled) and `?window=cumulative|5m|15m|1h|24h`,
   backed by bounded 1-minute outbound call buckets in Valkey (`:map_buckets`, 25 h field TTL), and return `window`,
   `data_source`, `namespace`, and `freshness` (`generated_at`, `latest_push_at`, `age_seconds`, `mesh_synced`).
+- **Optional Grafana `cluster` filter variable (#983).** All six shipped dashboards now expose a multi-value
+  `Cluster` variable (`allValue: ".*"`) and scope selectors with `cluster=~"$cluster"`. Single-cluster Prometheus
+  instances without a `cluster` label continue to match all series, while multi-cluster instances keep identically
+  named workloads separate.
 - **VM diagnostic checklist and recovery runbooks (#994).** [Virtual machines](docs/wiki/VM.md) now includes a
   five-step diagnostic checklist (units/UID/sockets, `nftables` redirect rules, CA trust, controller/credential checks,
   and canary traffic) and recovery runbooks for VM reboots, token/CA/seed rotation, and controller loss.

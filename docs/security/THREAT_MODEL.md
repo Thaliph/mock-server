@@ -4,6 +4,8 @@ This file gives the threats to mimic and every place where captured data can exi
 document of backlog §5.1 and §5.2 (`docs/engineering/backlog-2026-11-28.md`). The criteria are in
 `docs/SPEC.md` §12.32 (THM-01 to THM-03).
 
+[`SECURITY_STATUS.md`](SECURITY_STATUS.md) is the short reading: what is good, what is not, and the CVEs.
+
 This file adds no behaviour. `docs/SPEC.md` is the source of truth. If this file and the spec do not
 agree, the spec is correct and this file has a defect.
 
