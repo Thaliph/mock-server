@@ -3,6 +3,7 @@
 //! the sockets and the timers, and hands the draw its random numbers.
 
 mod applied;
+mod breakdown;
 mod convergence;
 mod coverage;
 mod effective;
@@ -42,6 +43,10 @@ pub use latency::{
     parse_factor_header, parse_mode_header, scale,
 };
 pub use matching::{MatchPolicy, parse_match_header};
+pub use breakdown::{
+    evaluate_match_breakdown, MatchBreakdownReport, MatchSharesPermille, MatchThresholds,
+    MatchTierCounts, MatchThresholdError, ThresholdViolation, MAX_PERMILLE,
+};
 pub use relayed::{Destination, MAX_RELAYED, MAX_RELAYED_BYTES, Relayed, relayed_header};
 pub use signature::{Signature, signature};
 pub use tcp::{Opaque, OpaqueAction, TcpPolicy, opaque, parse_tcp_header};
