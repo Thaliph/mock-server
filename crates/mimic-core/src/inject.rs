@@ -153,6 +153,22 @@ fn has_sidecar(pod: &Pod) -> bool {
     })
 }
 
+/// Whether the sidecar of `pod` reads mesh connections: the mesh is on, and this version or a newer
+/// one injected it, because an older one has no `MIMIC_MESH_TLS`. The variables of a pod never
+/// change after its creation. The policy `<release>-mesh-marks` has the same rule (spec §7.13
+/// "Marks").
+fn has_receiver(pod: &Pod) -> bool {
+    let inits = pod.spec.iter().flat_map(|s| &s.init_containers).flatten();
+    inits.filter(|c| c.name == SIDECAR_NAME).any(|c| {
+        let env = c.env.as_deref().unwrap_or_default();
+        // The kubelet uses the last of two values with one name: all of them must say `on`.
+        let mut switches = env.iter().filter(|e| e.name == "MIMIC_MESH").peekable();
+        switches.peek().is_some()
+            && switches.all(|e| e.value.as_deref() == Some("on"))
+            && env.iter().any(|e| e.name == "MIMIC_MESH_TLS")
+    })
+}
+
 /// Whether `name` is an injected trust-bundle init container (`mimic-trust-<n>`).
 fn is_trust_container(name: &str) -> bool {
     name.strip_prefix(TRUST_PREFIX)
@@ -476,7 +492,7 @@ pub fn patch(
     let mut annotations = vec![(INJECTED_ANNOTATION, Some(cfg.version.clone()))];
     let mut labels = vec![(DEPLOYMENT_LABEL, label)];
     if cfg.mesh {
-        let (mesh_anns, receiver_lbl) = mesh_marks(pod, true);
+        let (mesh_anns, receiver_lbl) = mesh_marks(pod, true, true);
         annotations.extend(mesh_anns);
         annotations.push((PLAIN_PROBES_ANNOTATION, plain_probes(pod)));
         labels.push(receiver_lbl);
@@ -528,7 +544,7 @@ pub fn uninjected_patch(pod: &Pod, skipped: Option<SkipReason>, mesh: bool) -> V
         annotations.push((SKIPPED_ANNOTATION, Some(reason.as_str().to_string())));
     }
     if mesh {
-        let (mesh_anns, receiver_lbl) = mesh_marks(pod, has_sidecar(pod));
+        let (mesh_anns, receiver_lbl) = mesh_marks(pod, has_sidecar(pod), has_receiver(pod));
         annotations.extend(mesh_anns);
         labels.push(receiver_lbl);
     }
@@ -546,15 +562,15 @@ pub fn has_mark(pod: &Pod) -> bool {
 /// A key of the metadata, and the value that it must have. `None`: the pod must not have the key.
 type Wanted = (&'static str, Option<String>);
 
-/// The application mark, `mesh-skipped`, and the receiver mark. They always agree: a pod without
-/// a sidecar or without a valid application name has neither mark.
-fn mesh_marks(pod: &Pod, sidecar: bool) -> ([Wanted; 2], Wanted) {
+/// The application mark, `mesh-skipped`, and the receiver mark. A pod without a sidecar or without
+/// a valid application name has neither mark, and a pod without a `receiver` has the first only.
+fn mesh_marks(pod: &Pod, sidecar: bool, receiver: bool) -> ([Wanted; 2], Wanted) {
     let (mark, skipped) = match application_of(pod) {
         _ if !sidecar => (None, None),
         Ok(name) => (name, None),
         Err(InvalidName) => (None, Some(INVALID_APPLICATION.to_string())),
     };
-    let receiver = mark.as_ref().map(|_| RECEIVER_MARK_VERSION.to_string());
+    let receiver = (receiver && mark.is_some()).then(|| RECEIVER_MARK_VERSION.to_string());
     (
         [(APPLICATION_MARK, mark), (MESH_SKIPPED_ANNOTATION, skipped)],
         (RECEIVER_MARK, receiver),
@@ -2398,7 +2414,8 @@ mod tests {
     #[test]
     fn mtl_56_the_mark_is_the_only_difference_that_the_mesh_makes_in_the_patch() {
         let ops = |cfg: &InjectConfig| patch(&pod(), "shop-api", cfg, &wiring()).unwrap();
-        let mut doc = applied(&pod(), &ops(&mesh_cfg())).1;
+        let on = mesh_cfg();
+        let mut doc = applied(&pod(), &ops(&on)).1;
         let annotations = doc["metadata"]["annotations"].as_object_mut().unwrap();
         assert_eq!(
             annotations.remove(APPLICATION_MARK),
@@ -2432,7 +2449,7 @@ mod tests {
         );
         assert_eq!(
             doc,
-            applied(&pod(), &ops(&cfg())).1,
+            applied(&pod(), &ops(&InjectConfig { mesh: false, ..on })).1,
             "mesh on makes no other change to the patch"
         );
     }

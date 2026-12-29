@@ -458,6 +458,7 @@ async fn run(config: Config) -> std::io::Result<()> {
         cert: cert.clone(),
         roots: webhook::RootCache::default(),
         metrics: admission_metrics,
+        mesh_tls: webhook.mesh_tls,
     });
     let reviewer = Arc::new(sidecar_api::KubeReviewer::new(kube_client));
     let budget = sidecar_api::BodyBudget::new(config.push.body_budget);

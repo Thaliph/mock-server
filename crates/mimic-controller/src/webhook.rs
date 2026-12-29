@@ -22,6 +22,7 @@ use mimic_core::inject::{
     Decision, InjectConfig, JsonPatchOp, NamespaceMode, SkipReason, TlsWiring, Untouched, decide,
     deployment_of, has_mark, patch, uninjected_patch,
 };
+use mimic_core::mesh::tls::TlsMode;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::histogram::Histogram;
@@ -127,6 +128,8 @@ pub struct Admission {
     pub cert: Arc<CertSlot>,
     pub roots: RootCache,
     pub metrics: AdmissionMetrics,
+    /// The mode of the cluster: the start value of `MIMIC_MESH_TLS` (spec §7.13 "Start").
+    pub mesh_tls: TlsMode,
 }
 
 impl AdmissionMetrics {
@@ -319,7 +322,7 @@ impl Admission {
             latency_factor: effective.factor_text(),
             mock_passthrough: effective.passthrough,
             mock_tcp: effective.tcp,
-            mesh_tls: mimic_core::mesh::tls::TlsMode::Off,
+            mesh_tls: self.mesh_tls,
         })
     }
 
@@ -507,6 +510,8 @@ pub(crate) mod tests {
             cert,
             roots: RootCache::default(),
             metrics: AdmissionMetrics::register(metrics.registry_mut()),
+            // Not the default: a value that the webhook does not pass on would not be seen.
+            mesh_tls: TlsMode::Permissive,
         });
         (admission, Arc::new(metrics), seed)
     }
@@ -1635,7 +1640,9 @@ pub(crate) mod tests {
     {
         // Two operations that each add the whole map would lose the reason.
         let mut object = pod();
-        object["spec"]["initContainers"] = json!([{"name": "mimic-sidecar"}]);
+        object["spec"]["initContainers"] = json!([{"name": "mimic-sidecar", "env": [
+            {"name": "MIMIC_MESH", "value": "on"}, {"name": "MIMIC_MESH_TLS", "value": "off"},
+        ]}]);
         let cache = WorkloadCache::new();
         let (ops, _) = marks_with(cache, "/inject/workload", &object, true, true).await;
         assert_eq!(
@@ -1732,8 +1739,8 @@ pub(crate) mod tests {
             sidecar["env"]
                 .as_array()
                 .unwrap()
-                .contains(&json!({"name": "MIMIC_MESH_TLS", "value": "off"})),
-            "sidecar gets MIMIC_MESH_TLS"
+                .contains(&json!({"name": "MIMIC_MESH_TLS", "value": "permissive"})),
+            "the start value is the mode of the controller"
         );
         assert_eq!(
             sidecar["readinessProbe"],
