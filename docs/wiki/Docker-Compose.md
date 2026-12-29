@@ -298,7 +298,7 @@ docker compose up -d --wait
 The UI shows the APIs and the totals. To see how the calls change with time, add Prometheus and Grafana. They need about
 300 MB of memory, and the download of their images is about 600 MB.
 
-> **Warning:** Grafana has no password. It is open on `localhost` only, and it cannot change anything. Each user of the
+> **Warning:** Grafana has no password. It is open on `localhost` only, and a reader cannot change the dashboards. Each user of the
 > machine can read it. It shows the names of the hosts that your services call, and counts. It shows no path and no body.
 
 **In the example,** add the third file to `.env`, then start the project again:
@@ -312,10 +312,10 @@ docker compose up -d --wait
 [Add mimic to your project](#add-mimic-to-your-project):
 
 ```bash
-cp -R "$MIMIC/examples/docker-compose/compose.monitoring.yaml" "$MIMIC/examples/docker-compose/monitoring" .
-cp -R "$MIMIC/deploy/helm/mimic/dashboards" monitoring/
-sed -i -e 's/front/api/g' -e 's#\.\./\.\./deploy/helm/mimic/dashboards#./monitoring/dashboards#' \
-  compose.monitoring.yaml monitoring/prometheus.yml
+cp -R "$MIMIC/examples/docker-compose/compose.monitoring.yaml" "$MIMIC/examples/docker-compose/mimic-monitoring" .
+cp -R "$MIMIC/deploy/helm/mimic/dashboards" mimic-monitoring/
+sed -i -e 's/front/api/g' -e 's#\.\./\.\./deploy/helm/mimic/dashboards#./mimic-monitoring/dashboards#' \
+  compose.monitoring.yaml mimic-monitoring/prometheus.yml
 sed -i '/^COMPOSE_FILE=/s/$/:compose.monitoring.yaml/' .env
 docker compose up -d --wait
 ```
@@ -331,7 +331,8 @@ Open <http://localhost:3000>. After some calls, the home page answers these ques
 | Does the recording have all the calls? | **Not recorded**: the calls that got `599` in `mock` |
 
 The menu **More detail** opens the other dashboards. The words *deployment* and *pod* there are the name of your service.
-Grafana shows counts, not single calls. To see the path of each call that the mock does not know:
+Grafana shows counts, not single calls. To see the path of each call that the mock does not know (replace `front` with the
+name of your service):
 
 ```bash
 docker compose logs --no-log-prefix front-mimic \
@@ -339,7 +340,7 @@ docker compose logs --no-log-prefix front-mimic \
 ```
 
 For a second service, add its network `<svc>-mimic` to `mimic-prometheus` in `compose.monitoring.yaml`, and
-`<svc>-mimic-pod:15100` to the first list of `monitoring/prometheus.yml`. Then do
+`<svc>-mimic-pod:15100` to the first list of `mimic-monitoring/prometheus.yml`. Then do
 `docker compose up -d --force-recreate mimic-prometheus`.
 
 If the port 3000 is not free, change it in `ports` and in `GF_SERVER_ROOT_URL`, for example to `127.0.0.1:13000:3000` and
@@ -355,7 +356,7 @@ If you copied `compose.mimic.yaml` before this file existed, add the line `MIMIC
 docker compose down
 sed -i 's/:compose.monitoring.yaml//' .env
 docker volume rm myapp_mimic-prometheus
-rm -r compose.monitoring.yaml monitoring
+rm -r compose.monitoring.yaml mimic-monitoring
 docker compose up -d --wait
 ```
 

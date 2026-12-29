@@ -6080,7 +6080,7 @@ services of the developer.
   - `mimic-ui`, not internal. Only `mimic-controller` joins it. It carries the published port of
     the UI.
   - For each intercepted service `<svc>`, the network `<svc>-mimic`, with `internal: true`. Only
-    the holder of `<svc>` and `mimic-controller` join it. An internal network has no gateway, so
+    the holder of `<svc>` and `mimic-controller` join it, and `mimic-prometheus` with the optional monitoring. An internal network has no gateway, so
     it never gives the default route of the holder.
 - For each intercepted service `<svc>`, the override file adds two services:
   1. `<svc>-mimic-pod`, the holder. It takes the `ports` and the networks of `<svc>`. On each of
@@ -6411,14 +6411,20 @@ override file. It adds Prometheus and Grafana to the project, and changes no oth
   and `pod` have the meaning of §10.7, so the dashboards of §9.1 work with no change.
 - `mimic-prometheus` joins `mimic-monitoring` and each network `<svc>-mimic`. It publishes no port. It has
   the query limits of §10.7, and no admin, lifecycle or write endpoint. It keeps 7 days and at most 800 MB
-  in the volume `mimic-prometheus`.
+  in the volume `mimic-prometheus`. The network `mimic-monitoring` is not internal, because it carries the
+  published port of Grafana. Thus `mimic-prometheus` is the one container with a network of each intercepted
+  service and a route to the internet. It forwards no packet between them.
 - `mimic-grafana` joins `mimic-monitoring` only. Its only published port is `127.0.0.1:3000`. A person with no
-  account has the role `Viewer`, and no account exists. For another `Host` than `localhost:3000`, Grafana
+  account has the role `Viewer`, and no account exists. For another host name than `localhost` in `Host`, Grafana
   sends a redirect to `http://localhost:3000/`. Thus a web site cannot read it through the browser of the
   developer.
 - The home page of Grafana is the dashboard `mimic-compose`, for all the intercepted services. It is a file
   of the example, not a dashboard of §9.1. Grafana also has the dashboards `mimic-sidecar`,
-  `mimic-discovery`, `mimic-mock-load` and `mimic-controller` of the chart.
+  `mimic-discovery`, `mimic-mock-load` and `mimic-controller` of the chart. The files of the monitoring are in
+  the directory `mimic-monitoring`, so that a copy does not change a file of the project.
+- **The home page shows the first failure.** The sidecar creates a counter at its first count, with the value
+  1, so `increase()` gives 0 for it. The panels of failures also count a series that did not exist at the
+  start of the range.
 - The two containers have a read-only root filesystem, no capability, `no-new-privileges` and a user that
   is not root.
 - **The port 15100 of a holder is not redirected.** The override file sets
@@ -13260,7 +13266,7 @@ recommended option, by the delegation of the maintainer. The maintainer can chan
 | DCP-22 | **E** (#896, first start in `mock`). The volumes are empty, the workloads file has `front` in `mock`, and Valkey answers only 20 s after its start. `docker compose up -d` exits 0. From its first call, `front` gets `599` with `x-mimic-miss`. `users` and `provider` get no request. (#900) Then the volumes are empty again, and no item of the workloads file has the name of `front`. `docker compose up -d --wait` fails, `front` does not run, and `users` and `provider` get no request. With the correct name, `docker compose down` and then `docker compose up -d --wait` start the project. |
 | DCP-23 | **I** (#887; the local listener with real Valkey). <ul><li>For an item without the three keys, a pull carries the three headers of §7.7, each with an empty value. After the item gets the keys, the next pull carries them.</li><li>A sidecar without the names pushes a report whose request header `x-badge` holds a value, and the item has `spec.discovery.redact: [X-Badge]`. The stored report holds the exchange and does not hold the value.</li></ul> **E** (after the part `refuse` of DCP-21, with no variable on the sidecar). The IP address of PostgreSQL and the host of the WebSocket are in `spec.mock.passthrough` of the workloads file. Within 30 s and with no restart, both work. Without the key, PostgreSQL does not answer again. |
 | DCP-24 | **I** (#891; the local listener with real Valkey). The workload of a request is valid, and no item of the workloads file has it as `spec.deployment`. <ul><li>The controller writes one WARN `sidecar workload is in no item of the workloads file` with `workload`, `items` (the first 10 `spec.deployment` of the file, in name order) and `total` (their number). The answer stays `403`.</li><li>A second request with the same name writes no WARN. After a request with this name is accepted, the next refusal writes one WARN again.</li><li>The controller holds at most 64 such names. A name over this limit writes no WARN.</li></ul> |
-| DCP-25 | **E** (#1026, monitoring). The suite adds `compose.monitoring.yaml` to the example with the command of the wiki page. <ul><li>In Prometheus, `up` is `1` for the sidecar of `front` and for the controller, and there is no other target. The series of the sidecar has `deployment="front"` and `namespace="local"`.</li><li>The home page of Grafana is `mimic-compose`. Grafana has this dashboard and the four dashboards of §7.12 "Monitoring", and no other.</li><li>After calls in `discovery`, and in `mock` a call that is not in the recording, each query of `mimic-compose` has a result.</li><li>The endpoints of `front` have no port `15100` and no template `/metrics`. The access log of the sidecar has no read of `/metrics`.</li><li>The published ports are `8000`, `8080` and `3000`, on `127.0.0.1`. `front` does not reach Grafana.</li><li>A person with no account cannot write a dashboard. `admin` with the password `admin` is refused. A request with `Host: evil.example` gets `301`.</li><li>The two containers have the limits of §7.12 "Monitoring".</li><li>After a stop of the sidecar, `up` of `front` is `0`.</li></ul> **C** (`scripts/check-pins.sh`). The two images are those of the chart. |
+| DCP-25 | **E** (#1026, monitoring). The suite adds `compose.monitoring.yaml` to the example with the command of the wiki page. <ul><li>In Prometheus, `up` is `1` for the sidecar of `front` and for the controller, and there is no other target. The series of the sidecar has `deployment="front"` and `namespace="local"`.</li><li>The home page of Grafana is the dashboard "Mimic / Docker Compose". Grafana has the dashboard `mimic-compose` and the four dashboards of §7.12 "Monitoring", and no other.</li><li>After one call in `mock` that is not in the recording, the panels "Not recorded", "Failed calls", "Errors of each dependency" and "Answers of the mock" show it. The command of the wiki page gives its path. After calls in the two modes, each query of `mimic-compose` has a result.</li><li>The endpoints of `front` have no port `15100` and no template `/metrics`. The access log of the sidecar has no read of `/metrics`.</li><li>The published ports are `8000`, `8080` and `3000`, on `127.0.0.1`. The namespace of `front` reaches Prometheus and does not reach Grafana.</li><li>A person with no account cannot write a dashboard. `admin` with the password `admin` is refused. A request with `Host: evil.example` gets `301`.</li><li>The two containers have the limits of §7.12 "Monitoring".</li><li>After a stop of the sidecar, `up` of `front` is `0`.</li></ul> **C** (`scripts/check-pins.sh`). The two images are those of the chart. **C** (`scripts/check-dashboards.py`). Each metric and label of `mimic-compose` is in §9. |
 | DCP-26 | **E** (#1026, monitoring of an existing project). In the project of DCP-21, the suite runs the commands of the wiki page that add the monitoring to the service `api`. Prometheus reads the sidecar of `api`, and Grafana has the five dashboards. After the commands that remove the monitoring, `api` answers. No container, volume or file of the monitoring is left. |
 
 ### 12.53 MTL — Mesh identity, certificates and authority

@@ -281,7 +281,7 @@
       "uid": "mimic-prometheus"
      },
      "editorMode": "code",
-     "expr": "(sum(increase(mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", status_class=~\"5xx|none\"}[$__range])) or vector(0)) / (sum(increase(mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\"}[$__range])) > 0)",
+     "expr": "(sum((mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", status_class=~\"5xx|none\"} unless mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", status_class=~\"5xx|none\"} offset $__range) or increase(mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", status_class=~\"5xx|none\"}[$__range])) or vector(0)) / (sum((mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\"} unless mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\"} offset $__range) or increase(mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\"}[$__range])) > 0)",
      "legendFormat": "",
      "refId": "A",
      "instant": true
@@ -346,7 +346,7 @@
       "uid": "mimic-prometheus"
      },
      "editorMode": "code",
-     "expr": "sum(increase(mimic_mock_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", result=\"miss\"}[$__range])) or vector(0)",
+     "expr": "sum((mimic_mock_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", result=\"miss\"} unless mimic_mock_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", result=\"miss\"} offset $__range) or increase(mimic_mock_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", result=\"miss\"}[$__range])) or vector(0)",
      "legendFormat": "",
      "refId": "A",
      "instant": true
@@ -672,7 +672,7 @@
    "id": 9,
    "type": "timeseries",
    "title": "Errors of each dependency",
-   "description": "The answers 4xx and 5xx, and the calls with no answer. An empty graph is good.",
+   "description": "The number of answers 4xx and 5xx, and of calls with no answer, in the last seconds before each point. An empty graph is good.",
    "datasource": {
     "type": "prometheus",
     "uid": "mimic-prometheus"
@@ -685,7 +685,7 @@
    },
    "fieldConfig": {
     "defaults": {
-     "unit": "reqps",
+     "unit": "short",
      "color": {
       "mode": "palette-classic"
      },
@@ -697,6 +697,7 @@
       "spanNulls": false
      },
      "min": 0,
+     "decimals": 0,
      "noValue": "no error"
     },
     "overrides": []
@@ -719,7 +720,7 @@
       "uid": "mimic-prometheus"
      },
      "editorMode": "code",
-     "expr": "sum by (authority, status_class) (rate(mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", direction=\"outbound\", status_class=~\"4xx|5xx|none\"}[$__rate_interval])) > 0",
+     "expr": "sum by (authority, status_class) ((mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", direction=\"outbound\", status_class=~\"4xx|5xx|none\"} unless mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", direction=\"outbound\", status_class=~\"4xx|5xx|none\"} offset $__rate_interval) or increase(mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", direction=\"outbound\", status_class=~\"4xx|5xx|none\"}[$__rate_interval])) > 0",
      "legendFormat": "{{authority}} {{status_class}}",
      "refId": "A",
      "range": true
@@ -730,7 +731,7 @@
    "id": 10,
    "type": "timeseries",
    "title": "Answers of the mock",
-   "description": "Only in mock. miss: the call is not in the recording. The other names say how close the recorded call is.",
+   "description": "Only in mock. The number of answers in the last seconds before each point. miss: the call is not in the recording. The other names say how close the recorded call is.",
    "datasource": {
     "type": "prometheus",
     "uid": "mimic-prometheus"
@@ -743,7 +744,7 @@
    },
    "fieldConfig": {
     "defaults": {
-     "unit": "reqps",
+     "unit": "short",
      "color": {
       "mode": "palette-classic"
      },
@@ -755,6 +756,7 @@
       "spanNulls": false
      },
      "min": 0,
+     "decimals": 0,
      "noValue": "no service is in mock"
     },
     "overrides": [
@@ -808,7 +810,7 @@
       "uid": "mimic-prometheus"
      },
      "editorMode": "code",
-     "expr": "sum by (result) (rate(mimic_mock_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\"}[$__rate_interval]))",
+     "expr": "sum by (result) ((mimic_mock_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\"} unless mimic_mock_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\"} offset $__rate_interval) or increase(mimic_mock_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\"}[$__rate_interval]))",
      "legendFormat": "{{result}}",
      "refId": "A",
      "range": true

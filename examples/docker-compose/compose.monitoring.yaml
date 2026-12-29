@@ -1,7 +1,7 @@
 # Graphs over time beside compose.mimic.yaml (optional): Prometheus and Grafana. It needs about 300 MB of memory.
 #   docker compose -f compose.yaml -f compose.mimic.yaml -f compose.monitoring.yaml up --wait
 # Grafana is then on http://localhost:3000. The page docs/wiki/Docker-Compose.md explains it.
-# For another intercepted service: add its network to mimic-prometheus, and its address to monitoring/prometheus.yml.
+# For another intercepted service: add its network to mimic-prometheus, and its address to mimic-monitoring/prometheus.yml.
 x-monitoring: &monitoring
   read_only: true
   security_opt: ["no-new-privileges:true"]
@@ -23,7 +23,7 @@ services:
       - --query.max-concurrency=4
     networks: [mimic-monitoring, front-mimic]        # one <service>-mimic for each intercepted service
     volumes:
-      - ./monitoring:/etc/prometheus:ro,z
+      - ./mimic-monitoring:/etc/prometheus:ro,z
       - mimic-prometheus:/prometheus
 
   mimic-grafana:
@@ -50,9 +50,9 @@ services:
       GF_PLUGINS_PREINSTALL_DISABLED: "true"
       GF_SECURITY_DISABLE_GRAVATAR: "true"
     volumes:
-      - ./monitoring/datasource.yaml:/etc/grafana/provisioning/datasources/mimic.yaml:ro,z
-      - ./monitoring/provider.yaml:/etc/grafana/provisioning/dashboards/mimic.yaml:ro,z
-      - ./monitoring/mimic-compose.json:/etc/mimic-dashboards/mimic-compose.json:ro,z
+      - ./mimic-monitoring/datasource.yaml:/etc/grafana/provisioning/datasources/mimic.yaml:ro,z
+      - ./mimic-monitoring/provider.yaml:/etc/grafana/provisioning/dashboards/mimic.yaml:ro,z
+      - ./mimic-monitoring/mimic-compose.json:/etc/mimic-dashboards/mimic-compose.json:ro,z
       # The dashboards of the chart. Those of Valkey and of the mesh have no data here.
       - ../../deploy/helm/mimic/dashboards/mimic-sidecar.json:/etc/mimic-dashboards/mimic-sidecar.json:ro,z
       - ../../deploy/helm/mimic/dashboards/mimic-discovery.json:/etc/mimic-dashboards/mimic-discovery.json:ro,z
