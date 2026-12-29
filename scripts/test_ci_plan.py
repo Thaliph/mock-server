@@ -626,7 +626,11 @@ class OptInE2E(unittest.TestCase):
         self.assertEqual(sorted(stages), sorted(pins[r] for r in used))
         self.assertIn("trivyignores: images/trivyignore.yaml", job)
         self.assertIn('exit-code: "1"', job)
-        self.assertIn('check chart-images "$CHART_IMAGES" "$GATE_CHART_IMAGES"', job_block(text, "ci-ok"))
+        self.assertRegex(job, r"(?m)^ +severity: HIGH,CRITICAL$")
+        self.assertRegex(job, r"(?m)^ +ignore-unfixed: true$")
+        ci_ok = job_block(text, "ci-ok")
+        self.assertIn('check chart-images "$CHART_IMAGES" "$GATE_CHART_IMAGES"', ci_ok)
+        self.assertRegex(ci_ok, r"needs:[^\]]*\bchart-images\b")
 
     def test_fnd_10_each_exception_of_the_chart_images_has_a_reason_and_an_end_date(self):
         text = (ROOT / "images/trivyignore.yaml").read_text(encoding="utf-8")

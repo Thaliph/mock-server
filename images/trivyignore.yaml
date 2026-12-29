@@ -12,7 +12,7 @@ vulnerabilities:
       - pkg:golang/stdlib
       - pkg:golang/golang.org/x/net
     expired_at: 2027-01-31
-    statement: "A long hostname costs CPU when the program converts it. The hostnames come from the chart and from the API server, not from a client. Go 1.27.5 has the fix; no release of Prometheus or Grafana outside the cooldown uses it yet."
+    statement: "A long hostname costs CPU when the program converts it. The hostnames come from the chart, from the API server and from a redirect of a scraped pod, not from a client. Go 1.27.5 has the fix; no release of Prometheus or Grafana outside the cooldown uses it yet."
   - id: CVE-2026-97048
     purls:
       - pkg:golang/stdlib
