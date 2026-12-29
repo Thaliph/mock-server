@@ -1,0 +1,25 @@
+﻿Vue V1;Carte;KPI;État du signal;Vues Grafana V2;Interprétation;Ticket lié
+1;1;UID équipés / UID attendus;À construire;01 07;Inventaire Kubernetes, exceptions et statut par pod. Une cible up ne prouve pas l’injection de tous.;966
+1;2;Trafic HTTP observé;Disponible;02;Sortant HTTP par seconde, sans attribution réseau implicite.;977
+1;3;Taux de 5xx;Disponible;02;5xx / réponses 2xx à 5xx. Afficher aussi none et gRPC.;975
+1;4;Sorties interdites du tir;À construire;05 06;Événements par tentative, autorisations, UID et témoin externe.;967 991
+2;1;Trafic sortant mesh;Disponible;01 02;Appels vus par la source. Isoler du total HTTP.;977
+2;2;P95 mesh;Partiel;02;Délai aux en-têtes. Durée complète et p95 par route non dérivables du seul histogramme.;977
+2;3;Part de replis HTTP;À construire;03;Séparer L4 et HTTP, puis compter les appels logiques par chemin.;969 977
+2;4;Âge de la vue;Partiel;01;Âge brut et derniers pulls. Ajouter un indicateur de vue reçue.;982
+3;1;Proxys en discovery;Disponible;01 04;Compter mimic_mode actif une fois par proxy collecté.;965
+3;2;Routes apprises et nouvelles;Partiel;04;Arbres en mémoire par pod. Dédupliquer les contrats et conserver deux instantanés horodatés.;986
+3;3;Stock d’échantillons;Partiel;04;Décisions et octets disponibles. Inventaire distinct après fusion à construire.;987
+3;4;Rapports perdus;Partiel;04;Les parties sortantes écartées ne représentent pas tous les rapports perdus.;987
+4;1;Part des réponses locales;Partiel;05;Le taux exact parmi les décisions est disponible. Dénominateur tous flux et rattachement au tir à ajouter.;988
+4;2;Refus stricts du mock;Partiel;05;Un miss ne démontre ni refus strict ni relais. Journaliser la décision finale.;988
+4;3;Sorties réelles;Partiel;05;Connexions relayées par port disponibles. Attribuer et contrôler les autres chemins séparément.;967
+4;4;Contrats utilisés;À construire;05;Rapporter les identités de versions utilisées au catalogue éligible. Hors labels Prometheus.;988
+5;1;Débit atteint;Partiel;06;Séparer résultats, succès attendus, refus et échéances manquées par palier.;970
+5;2;P95 du tir;Partiel;06;Refus exclus. Vérifier le nombre de durées et utiliser le résumé final.;970
+5;3;Part de 5xx générateur;Disponible;06;Pour la série continue, 5xx sur réponses HTTP. Le verdict doit lire les effectifs finaux.;970
+5;4;Verdict d’isolement;À construire;05 06;Échec prioritaire, preuve absente = indéterminé, bloquer la promotion.;967
+6;1;Cibles collectées;Disponible;01 08;up et count(up) pour les cibles découvertes. Croiser l’inventaire réel.;966
+6;2;P95 contrôleur;Disponible;07;Mesurer webhook et construction des vues séparément.;982
+6;3;Santé Valkey;Partiel;10;PING et exporter sont distincts. Ajouter l’état désiré et une preuve d’écriture.;995
+6;4;Logs perdus;Disponible;08;Lignes perdues par le processus. Vérifier le récepteur et la recherche séparément.;969
