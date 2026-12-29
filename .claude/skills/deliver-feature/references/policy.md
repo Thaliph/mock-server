@@ -75,6 +75,11 @@ Every final report gives:
 - `To improve confidence`: one specific change to docs, skills, scripts, hooks or tooling that
   would raise confidence on a similar task. `retrospective` and `agent-maintainer` read it.
 
+For enrolled IMP-016 pilot tasks, the [single run report](../../agent-execution-contract/SKILL.md#report-schema)
+maps these requirements into YAML. Do not repeat the same policy fields in prose.
+The [mechanical short path](../../../../.agents/workflow.md#short-path-for-mechanical-changes) uses one compact prose
+report with the same information. Until adoption, non-pilot reports keep the existing format.
+
 "All tests pass" is allowed only when the full command ran.
 
 ## Security review triggers

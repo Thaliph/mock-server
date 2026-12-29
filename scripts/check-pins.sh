@@ -129,3 +129,9 @@ if grep -vE '@sha256:[0-9a-f]{64}$|^\$\{MIMIC_(INIT_)?IMAGE:-' <<<"$example" >&2
   exit 1
 fi
 echo "dcp_19: the images of examples/docker-compose are pinned, and its Valkey image is the one of the chart"
+
+# DCP-25 (#1026): the optional monitoring of the example has the Prometheus and Grafana images of the chart.
+monitoring=$(sed -n 's/^ *image: //p' examples/docker-compose/compose.mimic-monitoring.yaml | sort)
+[[ $monitoring == "$(printf '%s\n' "$prometheus_pin" "$grafana_pin" | sort)" ]] \
+  || { echo "examples/docker-compose/compose.mimic-monitoring.yaml does not use the images $prometheus_pin and $grafana_pin" >&2; exit 1; }
+echo "dcp_25: the monitoring images of examples/docker-compose are those of the chart"

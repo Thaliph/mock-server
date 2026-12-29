@@ -1,0 +1,6 @@
+apiVersion: 1
+providers:
+  - name: mimic
+    type: file
+    allowUiUpdates: false
+    options: {path: /etc/mimic-dashboards}
