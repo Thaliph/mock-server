@@ -1714,3 +1714,8 @@ jq -r 'def leaves($path): if .type == "object" then (.properties | to_entries[] 
 diff -u crates/mimic-core/src/load/results_keys.txt "$tmp/results-keys.txt" \
   || fail "crv_04: load::summary and the MimicLoadTest CRD do not have the same fields of status.results"
 echo "crv_04: status.results of MimicLoadTest has the fields of load::summary, and no other"
+
+# CRV-05 (#930): the script that compares the CRDs with the frozen schemas of v1. deploy/helm/golden/crd-v1/ comes with
+# the step Serve of §7.16; until then, only its unit tests run.
+python3 -I scripts/test_check_crd_compat.py >/dev/null 2>&1 || fail "crv_05: scripts/test_check_crd_compat.py"
+echo "crv_05: the unit tests of scripts/check-crd-compat.py pass"
