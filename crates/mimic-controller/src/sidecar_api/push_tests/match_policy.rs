@@ -332,8 +332,14 @@ async fn mck_25_egress_carries_sanitized_match_headers_and_push_preserves_them()
     );
 
     // Clearing matchHeaders emits an empty header on 304.
-    apply_with_spec("pay-a", serde_json::json!({"deployment": "pay", "mode": "mock"}));
-    apply_with_spec("pay-b", serde_json::json!({"deployment": "pay", "mode": "mock"}));
+    apply_with_spec(
+        "pay-a",
+        serde_json::json!({"deployment": "pay", "mode": "mock"}),
+    );
+    apply_with_spec(
+        "pay-b",
+        serde_json::json!({"deployment": "pay", "mode": "mock"}),
+    );
     let cleared = pull(&s, "pay", Some(&etag)).await;
     assert_eq!(cleared.status, 304);
     assert_eq!(cleared.header("mimic-mock-match-headers"), Some(""));

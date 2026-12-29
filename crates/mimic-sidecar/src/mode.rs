@@ -14,7 +14,8 @@ use mimic_core::Mode;
 use mimic_core::discovery::redact::Redactor;
 use mimic_core::mock::{
     DEFAULT_FACTOR, MatchPolicy, TcpPolicy, factor_number, parse_factor, parse_factor_header,
-    parse_match_header, parse_mode_header, parse_tcp_header,
+    parse_match_header, parse_match_headers_header, parse_mode_header, parse_tcp_header,
+    sanitize_match_headers,
 };
 use mimic_core::proxy::tls::Exclusions;
 use mimic_runtime::config::{ConfigError, Env};
@@ -150,11 +151,13 @@ pub struct Announced {
     pub tcp: Option<Result<TcpPolicy, String>>,
     /// `Mimic-Mock-Match` (#607): `None` when absent, `Err` with the value (cut) when invalid.
     pub matching: Option<Result<MatchPolicy, String>>,
+    /// `Mimic-Mock-Match-Headers` (#989): `None` when absent, `Err` with the value (cut) when invalid.
+    pub match_headers: Option<Result<Vec<String>, String>>,
 }
 
 impl Announced {
-    /// Reads `Mimic-Mode`, `Mimic-Latency-Factor`, `Mimic-Mock-Tcp` and `Mimic-Mock-Match` of an
-    /// answer.
+    /// Reads `Mimic-Mode`, `Mimic-Latency-Factor`, `Mimic-Mock-Tcp`, `Mimic-Mock-Match` and
+    /// `Mimic-Mock-Match-Headers` of an answer.
     pub fn from_headers(headers: &reqwest::header::HeaderMap) -> Announced {
         let values = |name: &str| -> Vec<&str> {
             headers
@@ -167,6 +170,7 @@ impl Announced {
         let mode = parse_mode_header(&modes).ok_or_else(|| cut(&modes.join(",")));
         let tcp = values("mimic-mock-tcp");
         let matching = values("mimic-mock-match");
+        let match_headers = values("mimic-mock-match-headers");
         Announced {
             mode,
             factor: parse_factor_header(&values("mimic-latency-factor")),
@@ -174,6 +178,10 @@ impl Announced {
                 .then(|| parse_tcp_header(&tcp).ok_or_else(|| cut(&tcp.join(",")))),
             matching: (!matching.is_empty())
                 .then(|| parse_match_header(&matching).ok_or_else(|| cut(&matching.join(",")))),
+            match_headers: (!match_headers.is_empty()).then(|| {
+                parse_match_headers_header(&match_headers)
+                    .ok_or_else(|| cut(&match_headers.join(",")))
+            }),
         }
     }
 }
@@ -263,11 +271,48 @@ struct Current {
     tcp_unknown: bool,
     /// Answers with an invalid `Mimic-Mock-Match` are under way: their warning is written.
     match_unknown: bool,
+    /// Opt-in allowlisted business headers for mock matching (#989).
+    match_headers: Vec<String>,
+    /// Answers with an invalid `Mimic-Mock-Match-Headers` are under way: their warning is written.
+    match_headers_unknown: bool,
+    /// Redact names pulled via `Mimic-Discovery-Redact` on an external sidecar (#887, #989).
+    pulled_redact_names: Option<Vec<String>>,
     /// The last write of the state file failed: its warning is written.
     unsaved: bool,
     lists: Lists,
     /// By [`LIST_HEADERS`].
     held: [Held; 3],
+}
+
+fn base_redactor(config: &ModeConfig, pulled: Option<&[String]>) -> Redactor {
+    match pulled {
+        Some(names) => Redactor::new(config.redact_names.iter().chain(names).map(String::as_str)),
+        None => Redactor::new(config.redact_names.iter().map(String::as_str)),
+    }
+}
+
+/// Rebuilds `current.lists.redactor` and re-sanitizes `current.match_headers`.
+/// On an external sidecar, never sets `lists.redactor` before `pulled_redact_names` is known,
+/// preserving `gate_recording()` (spec §7.11, #887).
+fn rebuild_redactor(config: &ModeConfig, current: &mut Current) {
+    if config.external {
+        let Some(pulled) = current.pulled_redact_names.as_deref() else {
+            return;
+        };
+        let base = base_redactor(config, Some(pulled));
+        current.match_headers =
+            sanitize_match_headers(current.match_headers.iter().map(String::as_str), &base);
+        current.lists.redactor = Some(
+            base.with_allowed_outbound_headers(current.match_headers.iter().map(String::as_str)),
+        );
+    } else {
+        let base = base_redactor(config, None);
+        current.match_headers =
+            sanitize_match_headers(current.match_headers.iter().map(String::as_str), &base);
+        current.lists.redactor = Some(
+            base.with_allowed_outbound_headers(current.match_headers.iter().map(String::as_str)),
+        );
+    }
 }
 
 struct Inner {
@@ -326,6 +371,9 @@ impl ModeState {
                 unknown: false,
                 tcp_unknown: false,
                 match_unknown: false,
+                match_headers: Vec::new(),
+                match_headers_unknown: false,
+                pulled_redact_names: None,
                 unsaved: false,
                 lists: Lists::default(),
                 held: Default::default(),
@@ -554,6 +602,11 @@ impl ModeState {
         self.current().matching
     }
 
+    /// The allowlisted non-secret business headers held for mock matching (#989).
+    pub fn match_headers(&self) -> Vec<String> {
+        self.current().match_headers.clone()
+    }
+
     /// The workload lists held (spec §7.11, #887).
     pub fn lists(&self) -> Lists {
         self.current().lists.clone()
@@ -578,32 +631,30 @@ impl ModeState {
             // An invalid entry, so that a value that is not text is refused below.
             let value = value.to_str().unwrap_or("\u{fffd}");
             let mut current = self.current();
-            let Current { lists, held, .. } = &mut *current;
-            let held = &mut held[at];
-            if held.value.as_deref() == Some(value) {
-                held.invalid = false;
+            let entries = if current.held[at].value.as_deref() == Some(value) {
+                current.held[at].invalid = false;
                 continue;
-            }
-            let entries = if at == 2 {
+            } else if at == 2 {
                 redact_names(value).map(|names| {
-                    let all = config.redact_names.iter().chain(&names);
-                    lists.redactor = Some(Redactor::new(all.map(String::as_str)));
-                    names.len()
+                    let count = names.len();
+                    current.pulled_redact_names = Some(names);
+                    rebuild_redactor(config, &mut current);
+                    count
                 })
             } else {
                 Exclusions::parse(value).map(|list| {
                     let entries = list.len();
                     if at == 0 {
-                        lists.passthrough = Some(Arc::new(config.passthrough.and(list)));
+                        current.lists.passthrough = Some(Arc::new(config.passthrough.and(list)));
                     } else {
-                        lists.exclusions = Some(Arc::new(config.exclusions.and(list)));
+                        current.lists.exclusions = Some(Arc::new(config.exclusions.and(list)));
                     }
                     entries
                 })
             };
-            let first = !std::mem::replace(&mut held.invalid, entries.is_err());
+            let first = !std::mem::replace(&mut current.held[at].invalid, entries.is_err());
             if entries.is_ok() {
-                held.value = Some(value.to_string());
+                current.held[at].value = Some(value.to_string());
             }
             drop(current);
             match entries {
@@ -620,6 +671,36 @@ impl ModeState {
     /// The latency factor in hundredths.
     pub fn factor(&self) -> u32 {
         self.get().1
+    }
+
+    /// Applies `Mimic-Mock-Match-Headers` from an answer (#989). Absent or invalid values keep
+    /// the current list (one warning per streak); an empty value clears it.
+    fn observe_match_headers(&self, header: Option<Result<Vec<String>, String>>) {
+        let config = &self.0.config;
+        match header {
+            Some(Ok(raw)) => {
+                let mut current = self.current();
+                current.match_headers_unknown = false;
+                let base = base_redactor(config, current.pulled_redact_names.as_deref());
+                let sanitized = sanitize_match_headers(raw.iter().map(String::as_str), &base);
+                if sanitized != current.match_headers {
+                    current.match_headers = sanitized.clone();
+                    rebuild_redactor(config, &mut current);
+                    drop(current);
+                    tracing::info!(target: "mock", headers = ?sanitized, "mock match headers changed");
+                }
+            }
+            Some(Err(value)) => {
+                let mut current = self.current();
+                if !std::mem::replace(&mut current.match_headers_unknown, true) {
+                    drop(current);
+                    tracing::warn!(target: "mock", value, "mock match headers unknown");
+                }
+            }
+            None => {
+                self.current().match_headers_unknown = false;
+            }
+        }
     }
 
     /// Applies the mode of an answer. An answer without a valid `Mimic-Mode` keeps
@@ -639,6 +720,7 @@ impl ModeState {
                 return;
             }
         };
+        self.observe_match_headers(announced.match_headers);
         let (previous, previous_factor, previous_tcp, previous_matching) = {
             let mut current = self.current();
             current.unknown = false;
@@ -846,7 +928,10 @@ mod tests {
         });
         let h1 = headers_with(&[
             ("mimic-mode", "discovery"),
-            ("mimic-mock-match-headers", "x-api-version,x-tenant,x-custom-secret"),
+            (
+                "mimic-mock-match-headers",
+                "x-api-version,x-tenant,x-custom-secret",
+            ),
         ]);
         in_cluster.observe(Announced::from_headers(&h1)).await;
         assert_eq!(

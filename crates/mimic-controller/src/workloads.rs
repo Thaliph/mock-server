@@ -7,7 +7,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use kube::api::{ApiResource, DynamicObject, GroupVersionKind};
 use kube::runtime::watcher::{Config, Event};
-use mimic_core::discovery::redact::MAX_EXTRA_NAMES;
+use mimic_core::discovery::redact::{MAX_EXTRA_NAMES, Redactor};
 use mimic_core::mock;
 pub use mimic_core::mock::{Effective, MockSettings, TcpPolicy};
 use mimic_core::proxy::tls::MAX_EXCLUDES;
@@ -63,6 +63,8 @@ struct State {
     held: BTreeMap<(String, String), Held>,
     /// `(namespace, MimicWorkload name)` to its mock settings (absent: the defaults).
     mocks: BTreeMap<(String, String), MockSettings>,
+    /// `(namespace, MimicWorkload name)` to `spec.mock.matchHeaders` (#989).
+    match_headers: BTreeMap<(String, String), Vec<String>>,
     /// `(namespace, MimicWorkload name)` to `spec.vm.serviceAccountName` (#586).
     vm_sa: BTreeMap<(String, String), String>,
     synced: bool,
@@ -127,6 +129,7 @@ impl WorkloadCache {
         state.mock_statuses.remove(&key);
         state.held.remove(&key);
         state.mocks.remove(&key);
+        state.match_headers.remove(&key);
         state.vm_sa.remove(&key);
         drop(state);
         if existed {
@@ -158,6 +161,7 @@ impl WorkloadCache {
         state.mock_statuses.clear();
         state.held.clear();
         state.mocks.clear();
+        state.match_headers.clear();
         state.vm_sa.clear();
         state.synced = true;
         drop(state);
@@ -178,6 +182,26 @@ impl WorkloadCache {
             state.mocks.insert(key.clone(), mock);
         }
         let changed = before.as_ref() != state.mocks.get(&key);
+        drop(state);
+        if changed {
+            self.changed();
+        }
+    }
+
+    /// Records `spec.mock.matchHeaders` of a `MimicWorkload` (#989).
+    pub fn set_match_headers(&self, namespace: &str, name: &str, headers: Vec<String>) {
+        let mut state = self.write();
+        let key = (namespace.to_string(), name.to_string());
+        if !state.items.contains_key(&key) {
+            return;
+        }
+        let before = state.match_headers.get(&key).cloned();
+        if headers.is_empty() {
+            state.match_headers.remove(&key);
+        } else {
+            state.match_headers.insert(key.clone(), headers);
+        }
+        let changed = before.as_ref() != state.match_headers.get(&key);
         drop(state);
         if changed {
             self.changed();
@@ -391,6 +415,34 @@ impl WorkloadCache {
             union.truncate(MAX_EXTRA_NAMES);
         }
         union
+    }
+
+    /// `spec.mock.matchHeaders` of every `MimicWorkload` of `namespace` naming `deployment`:
+    /// lower-cased, validated, sanitized against built-in secret rules and `spec.discovery.redact`,
+    /// sorted, deduplicated and capped at [`mock::MAX_MATCH_HEADERS`] (#989).
+    pub fn match_headers(&self, namespace: &str, deployment: &str) -> Vec<String> {
+        let redact = self.redact(namespace, deployment);
+        let redactor = Redactor::new(redact.iter().map(String::as_str));
+        let state = self.read();
+        let raw: Vec<String> = state
+            .items
+            .iter()
+            .filter(|((ns, _), (d, _, _))| ns == namespace && d == deployment)
+            .filter_map(|(key, _)| state.match_headers.get(key))
+            .flatten()
+            .cloned()
+            .collect();
+        drop(state);
+        mock::sanitize_match_headers(raw.iter().map(String::as_str), &redactor)
+    }
+
+    /// The [`Redactor`] of `deployment` in `namespace`, combining `spec.discovery.redact` with
+    /// sanitized `spec.mock.matchHeaders` (#989).
+    pub fn redactor(&self, namespace: &str, deployment: &str) -> Redactor {
+        let redact = self.redact(namespace, deployment);
+        let match_headers = self.match_headers(namespace, deployment);
+        Redactor::new(redact.iter().map(String::as_str))
+            .with_allowed_outbound_headers(match_headers.iter().map(String::as_str))
     }
 
     /// The lists that only the webhook gives to a pod, for an external sidecar (spec §7.7, #887):
@@ -614,6 +666,20 @@ fn hundredths(factor: f64) -> Option<u32> {
     Some(whole.parse::<u32>().ok()? * 100 + digit(0) * 10 + digit(1) + rounded)
 }
 
+/// `spec.mock.matchHeaders` of a `MimicWorkload` (#989).
+pub fn match_headers_of(object: &DynamicObject) -> Vec<String> {
+    object
+        .data
+        .get("spec")
+        .and_then(|s| s.get("mock"))
+        .and_then(|m| m.get("matchHeaders"))
+        .and_then(|list| list.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.as_str().map(str::to_string))
+        .collect()
+}
+
 /// Puts one object in the cache, with the service account `vm` of its VM instances.
 pub fn apply(cache: &WorkloadCache, object: &DynamicObject, vm: Option<String>) {
     let Some((ns, name, deployment, exclude, redact)) = entry(object) else {
@@ -626,6 +692,7 @@ pub fn apply(cache: &WorkloadCache, object: &DynamicObject, vm: Option<String>) 
     let (generation, observed, conditions) = held_of(object);
     cache.set_held(&ns, &name, generation, observed, conditions);
     cache.set_mock(&ns, &name, mock_of(object));
+    cache.set_match_headers(&ns, &name, match_headers_of(object));
     cache.set_vm(&ns, &name, vm);
 }
 

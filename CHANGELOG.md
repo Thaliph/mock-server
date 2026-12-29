@@ -9,6 +9,10 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **Opt-in allowlisted business header matching in mock mode (#989).** `MimicWorkload` adds `spec.mock.matchHeaders`
+  (up to 16 non-secret ASCII header names, delivered in `Mimic-Mock-Match-Headers` without pod restart). Allowlisted
+  headers are kept in outbound request samples and compared as `request.header/<lower-name>` while built-in secret
+  names, `spec.discovery.redact` names, value detectors and URL redaction remain enforced.
 - **Per-parent Gateway API `HTTPRoute` diagnostic view (#1004).** Added `mimic_core::gateway::diagnose::diagnose_routes`
   and read-only `GET /v1/gateway/routes` (`?namespace=<ns>`) to report `accepted`, `resolved_refs`, `programmed`,
   listener `allowedRoutes`/hostname checks, backend status (`RefNotPermitted`, `BackendNotFound`, `invalid_kind`), and

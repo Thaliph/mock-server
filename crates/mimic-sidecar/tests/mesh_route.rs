@@ -609,6 +609,7 @@ async fn rte_52_in_mode_mock_the_mock_answers_and_no_route_is_matched() {
             factor: None,
             tcp: None,
             matching: None,
+            match_headers: None,
         })
         .await;
     let mut client = H1Client::connect(rig.addr).await;

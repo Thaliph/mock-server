@@ -32,10 +32,9 @@ fn limits() -> Limits {
     }
 }
 
-fn record_with_redactor(
-    redactor: &Redactor,
-    entries: &[(&[(&str, &str)], u16, &str)],
-) -> EgressSet {
+type SampleSpec<'a> = (&'a [(&'a str, &'a str)], u16, &'a str);
+
+fn record_with_redactor(redactor: &Redactor, entries: &[SampleSpec<'_>]) -> EgressSet {
     let mut report = Report::new(None);
     for (req_headers, status, body) in entries {
         report.record_at(
@@ -86,8 +85,8 @@ fn make_request<'a>(headers: &'a [(&'a str, &'a str)]) -> Request<'a> {
 #[test]
 fn mck_25_allowlisted_business_headers_distinguish_samples_and_non_allowlisted_do_not() {
     let allow = vec!["x-api-version".to_string(), "x-tenant".to_string()];
-    let redactor = Redactor::default()
-        .with_allowed_outbound_headers(allow.iter().map(String::as_str));
+    let redactor =
+        Redactor::default().with_allowed_outbound_headers(allow.iter().map(String::as_str));
     let set = record_with_redactor(
         &redactor,
         &[
@@ -179,14 +178,12 @@ fn mck_25_secret_header_names_and_custom_redact_names_are_rejected_from_allowlis
     let sanitized = sanitize_match_headers(raw, &base);
     assert_eq!(sanitized, vec!["x-api-version", "x-tenant"]);
 
-    let outbound = base
-        .with_allowed_outbound_headers(raw)
-        .outbound_request();
+    let outbound = base.with_allowed_outbound_headers(raw).outbound_request();
     assert_eq!(outbound.header("x-tenant", "acme"), "acme");
     assert_eq!(outbound.header("x-internal-corp", "secret"), "mimic-secret");
-    assert_eq!(outbound.header("x-api-key", "secret"), "mimic-api-key");
-    assert_eq!(outbound.header("x-auth-token", "secret"), "mimic-token");
-    assert_eq!(outbound.header("x-signature", "secret"), "mimic-signature");
+    assert_eq!(outbound.header("x-api-key", "secret"), "mimic-secret");
+    assert_eq!(outbound.header("x-auth-token", "secret"), "mimic-secret");
+    assert_eq!(outbound.header("x-signature", "secret"), "mimic-secret");
     assert_eq!(outbound.header("x-tenant-key", "secret"), "mimic-secret");
     assert_eq!(outbound.header("x-req-sig", "secret"), "mimic-secret");
 }
@@ -194,8 +191,8 @@ fn mck_25_secret_header_names_and_custom_redact_names_are_rejected_from_allowlis
 #[test]
 fn mck_25_secret_value_inside_allowlisted_header_is_redacted_and_not_matched() {
     let allow = vec!["x-tenant".to_string()];
-    let redactor = Redactor::default()
-        .with_allowed_outbound_headers(allow.iter().map(String::as_str));
+    let redactor =
+        Redactor::default().with_allowed_outbound_headers(allow.iter().map(String::as_str));
     let set = record_with_redactor(
         &redactor,
         &[(&[("x-tenant", CANARY_JWT)], 200, r#"{"ok":true}"#)],

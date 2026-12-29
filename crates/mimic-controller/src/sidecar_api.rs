@@ -966,13 +966,14 @@ impl SidecarApi {
         })?;
         let bytes = read_exact(body, length).await?;
 
-        let extra = self.workloads.redact(&identity.namespace, deployment);
+        let redactor = self.workloads.redactor(&identity.namespace, deployment);
         let max_push = self.max_push_endpoints;
         let max_authorities = self.store.limits().max_authorities;
-        let (seq, version, is_final, report) =
-            tokio::task::spawn_blocking(move || prepare(&bytes, max_push, max_authorities, &extra))
-                .await
-                .map_err(|error| stopped(caller, "push", &error))?;
+        let (seq, version, is_final, report) = tokio::task::spawn_blocking(move || {
+            prepare(&bytes, max_push, max_authorities, &redactor)
+        })
+        .await
+        .map_err(|error| stopped(caller, "push", &error))?;
         caller.version = version;
         if let Some(seq) = &seq {
             caller.session = Some(seq.session.clone());
@@ -1009,7 +1010,7 @@ fn prepare(
     bytes: &[u8],
     max_push_endpoints: usize,
     max_authorities: usize,
-    extra: &[String],
+    redactor: &Redactor,
 ) -> (Option<SeqId>, Option<u64>, bool, Result<String, Refusal>) {
     let Ok(request) = serde_json::from_slice::<PushRequest>(bytes) else {
         return (None, None, false, Err(invalid("malformed")));
@@ -1040,7 +1041,7 @@ fn prepare(
             }
         });
     let report = report.map(|mut report| {
-        report.re_redact(&Redactor::new(extra.iter().map(String::as_str)));
+        report.re_redact(redactor);
         let today = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() / 86_400);

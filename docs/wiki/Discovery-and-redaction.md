@@ -141,6 +141,10 @@ naming the deployment (`MIMIC_DISCOVERY_REDACT_NAMES`); it applies to pods creat
 added later applies to stored data from the next push. On a virtual machine or with Docker Compose, the
 sidecar follows the list [without a restart](VM#keys-that-add-to-a-variable).
 
+Non-secret business headers explicitly listed in `spec.mock.matchHeaders` are kept in outbound request samples
+for [mock matching](Mock-mode#match-headers). Built-in secret names and `spec.discovery.redact` names are always
+rejected, and all value detectors and URL redaction still apply.
+
 ### What is never stored
 
 - Opaque bodies (only media type and size).

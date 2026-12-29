@@ -1147,9 +1147,9 @@ impl Store {
         self.workloads.get().is_some_and(|w| w.is_synced())
     }
 
-    /// The `spec.discovery.redact` names of the deployment (§7), and a deterministic SHA-256
-    /// hex digest of them and of the built-in rules (the version of this build).
-    pub(crate) fn rules(&self, namespace: &str, deployment: &str) -> (String, Vec<String>) {
+    /// Returns the rule digest (incorporating `spec.mock.matchHeaders` when non-empty) and the
+    /// deployment's [`Redactor`] (#989).
+    pub(crate) fn redactor_rules(&self, namespace: &str, deployment: &str) -> (String, Redactor) {
         let mut names = self
             .workloads
             .get()
@@ -1157,6 +1157,11 @@ impl Store {
             .unwrap_or_default();
         names.sort();
         names.dedup();
+        let match_headers = self
+            .workloads
+            .get()
+            .map(|w| w.match_headers(namespace, deployment))
+            .unwrap_or_default();
         let mut input = Vec::new();
         let pkg = env!("CARGO_PKG_VERSION").as_bytes();
         input.extend_from_slice(&(pkg.len() as u64).to_le_bytes());
@@ -1166,7 +1171,17 @@ impl Store {
             input.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             input.extend_from_slice(bytes);
         }
-        (sha256_hex(&input), names)
+        if !match_headers.is_empty() {
+            input.extend_from_slice(b"matchHeaders");
+            for header in &match_headers {
+                let bytes = header.as_bytes();
+                input.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                input.extend_from_slice(bytes);
+            }
+        }
+        let redactor = Redactor::new(names.iter().map(String::as_str))
+            .with_allowed_outbound_headers(match_headers.iter().map(String::as_str));
+        (sha256_hex(&input), redactor)
     }
 
     /// Reads raw `:asset:<digest>` bytes from Valkey without hashing on the async executor (#611).
@@ -2621,10 +2636,10 @@ impl Store {
 
         // Once per rule digest stored in `:meta` (spec §7.3, MRT-05/MRT-06): if any replica wrote
         // with older or absent rules, re-redact in this write and store the updated digest.
-        let (rules_digest, names) = self.rules(namespace, deployment);
+        let (rules_digest, redactor) = self.redactor_rules(namespace, deployment);
         if stored_redaction_digest.as_deref() != Some(rules_digest.as_str()) {
             report = tokio::task::spawn_blocking(move || {
-                report.re_redact(&Redactor::new(names.iter().map(String::as_str)));
+                report.re_redact(&redactor);
                 report
             })
             .await

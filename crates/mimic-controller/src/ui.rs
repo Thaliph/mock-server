@@ -17,7 +17,6 @@ use futures::{StreamExt, TryStreamExt};
 use mimic_core::asset::{AssetFile, Source};
 use mimic_core::discovery::egress::{EgressSet, FORMAT};
 use mimic_core::discovery::openapi;
-use mimic_core::discovery::redact::Redactor;
 use mimic_core::discovery::report::Report;
 use mimic_core::gateway::diagnose::{TrafficSummary, diagnose_routes};
 use mimic_core::load::summary::Summary as LoadSummary;
@@ -1330,7 +1329,7 @@ async fn export(
         Ok(None) => return refused(StatusCode::NOT_FOUND, "not_found"),
         Err(e) => return read_failed(e),
     };
-    let redact_names = ui.store.rules(namespace, deployment).1;
+    let redactor = ui.store.redactor_rules(namespace, deployment).1;
     let hook = ui.hook.clone();
     let expected = digest.to_string();
     let source = Source {
@@ -1353,7 +1352,6 @@ async fn export(
         else {
             return Checked::Unreadable;
         };
-        let redactor = Redactor::new(redact_names.iter().map(String::as_str));
         match set.redaction_change(&redactor) {
             Some(change) => Checked::Changed(change.class()),
             None => Checked::Ready(AssetFile::to_json(&stored, &source), stored.len()),
@@ -1498,7 +1496,7 @@ async fn pin_asset(
         Ok(stored) => stored,
         Err(e) => return e.into_response(),
     };
-    let redact_names = ui.store.rules(&namespace, &deployment).1;
+    let redactor = ui.store.redactor_rules(&namespace, &deployment).1;
     let max_egress = ui.max_egress;
     let hook = ui.hook.clone();
     let built = tokio::task::spawn_blocking(move || {
@@ -1509,7 +1507,7 @@ async fn pin_asset(
         let Some(mut report) = stored.parse() else {
             return Err(Unpinnable::Unreadable);
         };
-        report.re_redact(&Redactor::new(redact_names.iter().map(String::as_str)));
+        report.re_redact(&redactor);
         let set = EgressSet::project_as(&report, FORMAT);
         if set.authorities.is_empty() {
             return Err(Unpinnable::Status(StatusCode::NOT_FOUND));
