@@ -50,6 +50,7 @@ struct Inner {
     errors_fam: Family<DirectionLabel, Counter>,
     active_gauge: Gauge,
     accept_errors: Counter,
+    connections: Family<ResultLabel, Counter>,
     tls_handshakes: Family<ResultLabel, Counter>,
     certs: CertStore,
     installed: RwLock<Option<Arc<Installed>>>,
@@ -87,6 +88,7 @@ impl GatewayState {
             errors_fam,
             active_gauge,
             accept_errors,
+            connections: Family::default(),
             tls_handshakes: Family::default(),
             certs: CertStore::new(config),
             installed: RwLock::new(None),
@@ -138,6 +140,14 @@ impl GatewayState {
             &[Direction::Gateway],
         );
         self.0.certs.register(metrics);
+        for result in ["accepted", "refused"] {
+            let _ = self.0.connections.get_or_create(&ResultLabel { result });
+        }
+        metrics.registry_mut().register(
+            "gateway_connections",
+            "TCP connections of gateway listeners, by result",
+            self.0.connections.clone(),
+        );
         for result in ["ok", "no_certificate", "failed"] {
             let _ = self.0.tls_handshakes.get_or_create(&ResultLabel { result });
         }
@@ -146,6 +156,13 @@ impl GatewayState {
             "TLS handshakes of gateway HTTPS listeners, by result",
             self.0.tls_handshakes.clone(),
         );
+    }
+
+    pub(crate) fn connection(&self, result: &'static str) {
+        self.0
+            .connections
+            .get_or_create(&ResultLabel { result })
+            .inc();
     }
 
     pub(crate) fn tls_handshake(&self, result: &'static str) {

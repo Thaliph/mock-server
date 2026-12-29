@@ -18,9 +18,9 @@ mimic is feature complete for its first beta. It runs in three places:
 [`874-release-rc--2026-12-24.md`](handovers/874-release-rc--2026-12-24.md) tracks the release checklist; to check if it is out:
 `gh release view v1.0.0-beta.1.rc.1 --repo Thaliph/mock-server`.
 
-**Active session handover (2026-12-28):** see [`v1-target--2026-12-28.md`](handovers/v1-target--2026-12-28.md) for the exact state
-of `main` (`b191d4c`), the 6 open PRs in strict merge order (`#1012` → `#1013` → `#1014` / `#1015` / `#1016` / `#951`), and the next P0
-items (`#1003`, `#927` Steps 13–25).
+**Active session handover (2026-12-29):** see [`v1-target--2026-12-28.md`](handovers/v1-target--2026-12-28.md) for the exact state
+of `main` (`69aeae5`, MTL Steps 1–12, `#1013`, and `#967` merged), live `agent:claude` / `agent:gemini` claims, and the shared
+Codex V2 review & UI prototype folder at [`docs/agents/reviews/codex-v2/README.md`](reviews/codex-v2/README.md).
 
 **The next version is `1.0.0-beta.1.rc.2` or `1.0.0-beta.2`, never `1.0.0-beta.1`:** in the SemVer order, `beta.1` comes
 before `beta.1.rc.1`.
