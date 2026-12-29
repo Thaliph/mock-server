@@ -38,7 +38,7 @@ pub(super) fn settings(namespaces: &[&str]) -> Settings {
         image: "ghcr.io/thaliph/mimic-sidecar@sha256:00".into(),
         log: "info".into(),
         resources: json!({"requests": {"cpu": "100m", "memory": "128Mi"},
-                          "limits": {"memory": "320Mi"}}),
+                          "limits": {"memory": "384Mi"}}),
         max_connections: 512,
         controller_url: "https://mimic-controller.mimic-system.svc:8444".into(),
     }

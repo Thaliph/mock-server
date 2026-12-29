@@ -1,8 +1,8 @@
 diff --git a/src/codec/framed_read.rs b/src/codec/framed_read.rs
-index 4d3fd93..fb92e4a 100644
+index 4d3fd93..a3603bb 100644
 --- a/src/codec/framed_read.rs
 +++ b/src/codec/framed_read.rs
-@@ -21,7 +21,9 @@ use tokio_util::codec::{LengthDelimitedCodec, LengthDelimitedCodecError};
+@@ -21,7 +21,13 @@ use tokio_util::codec::{LengthDelimitedCodec, LengthDelimitedCodecError};
  // 16 MB "sane default" taken from golang http2
  const DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE: usize = 16 << 20;
  
@@ -10,10 +10,14 @@ index 4d3fd93..fb92e4a 100644
 +// mimic: 0, so a header map has only the places that its own fields need. Upstream has 64: large
 +// blocks make the next small ones, such as trailers, reserve places that they do not use.
 +const MAX_FIELDS_HINT: usize = 0;
++
++// mimic: the least limit for the bytes of a header block that are not decoded yet. They are of one
++// string. Over this limit, the connection closes.
++const MAX_REST: usize = 64 * 1024;
  
  #[derive(Debug)]
  pub struct FramedRead<T> {
-@@ -232,7 +234,8 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
+@@ -232,7 +238,8 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
                  // Defer returning the frame
                  decoder.partial = Some(Partial {
                      frame: Continuable::$frame(frame),
@@ -23,7 +27,7 @@ index 4d3fd93..fb92e4a 100644
                      continuation_frames_count: 0,
                  });
  
-@@ -361,24 +364,13 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
+@@ -361,24 +368,14 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
              if partial.buf.is_empty() {
                  partial.buf = bytes.split_off(frame::HEADER_LEN);
              } else {
@@ -47,15 +51,16 @@ index 4d3fd93..fb92e4a 100644
 -                    }
 +                // The rest of the previous frame can be needed to decode this one.
 +                //
-+                // mimic: a string over many frames must not grow the rest over the size limit.
-+                // Upstream checks this only for a block that is already over the limit.
-+                if partial.buf.len() + bytes.len() > decoder.max_header_list_size {
++                // mimic: upstream has the list size as the limit here, for a block over size only. So
++                // a long string could use more memory in another block, and a second long string
++                // closed the connection of the other streams.
++                if partial.buf.len() + bytes.len() > decoder.max_header_list_size.max(MAX_REST) {
 +                    proto_err!(conn: "CONTINUATION frame header block size over ignorable limit");
 +                    return Err(Error::library_go_away(Reason::COMPRESSION_ERROR));
                  }
                  partial.buf.extend_from_slice(&bytes[frame::HEADER_LEN..]);
              }
-@@ -411,6 +403,8 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
+@@ -411,6 +408,8 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
              if is_end_headers {
                  partial.frame.into()
              } else {
@@ -64,7 +69,7 @@ index 4d3fd93..fb92e4a 100644
                  decoder.partial = Some(partial);
                  return Ok(None);
              }
-@@ -475,13 +469,6 @@ impl Continuable {
+@@ -475,13 +474,6 @@ impl Continuable {
          }
      }
  
@@ -79,7 +84,7 @@ index 4d3fd93..fb92e4a 100644
          &mut self,
          src: &mut BytesMut,
 diff --git a/src/frame/headers.rs b/src/frame/headers.rs
-index c5d9eeb..dc2eabb 100644
+index c5d9eeb..73fbbcb 100644
 --- a/src/frame/headers.rs
 +++ b/src/frame/headers.rs
 @@ -16,6 +16,14 @@ type EncodeBuf<'a> = bytes::buf::Limit<&'a mut BytesMut>;
@@ -119,6 +124,22 @@ index c5d9eeb..dc2eabb 100644
                          if !self.is_over_size {
                              self.field_size += header_size;
                              if self.fields.try_append(name, value).is_err() {
+@@ -968,6 +984,15 @@ impl HeaderBlock {
+             ControlFlow::Continue(())
+         });
+ 
++        // mimic: the bytes that are not decoded yet count too. A block over size is refused, so it
++        // needs no fields.
++        if headers_size + cursor.get_ref().len() >= max_header_list_size {
++            self.is_over_size = true;
++        }
++        if self.is_over_size {
++            self.fields = HeaderMap::new();
++        }
++
+         match res {
+             Ok(()) => {}
+             Err(e) => {
 diff --git a/src/hpack/header.rs b/src/hpack/header.rs
 index fa467ac..7aa54f5 100644
 --- a/src/hpack/header.rs

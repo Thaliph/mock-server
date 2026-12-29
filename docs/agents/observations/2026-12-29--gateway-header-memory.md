@@ -17,7 +17,7 @@
      several times more memory. A budget test must include many small fields, repeated names, trailers and a head
      without its end, all at the same time.
    - `[architectural-problem]` The budget test left out the kernel queues and TLS. Each was measured alone, with a small
-     shape. Together they were over the budget of 384 KiB, which is now 480 KiB. Add the parts that a test cannot fill at
+     shape. Together they were over the budget of 384 KiB, which is now 576 KiB. Add the parts that a test cannot fill at
      the same time to the measured value, and measure each shape over TLS too.
    - `[missed-opportunity]` A list of the live allocations by size showed 22 KiB of handshake state and a 32 KiB read
      buffer that each connection kept for nothing. Do this before a limit gets stricter.
@@ -25,5 +25,9 @@
      without incremental compilation use much less space.
    - `[recurring-process-weakness]` The finished work waited four days for one decision, and `main` changed the same
      tests. We merged `main` three times.
-5. **Reviews**: two reviews found gaps that the first tests did not show: trailers, repeated names, and the places that a
-   header map reserves. A stronger review was useful here.
+   - `[architectural-problem]` A new limit in `h2` closed the full connection. The gateway shares one connection to a pod
+     between clients, so one large response ended the requests of others. For each new limit, test that a second request
+     on the same connection gets its answer.
+5. **Reviews**: four reviews found gaps that the tests did not show: trailers, repeated names, the places that a header
+   map reserves, full kernel queues, and the shared connection. The last two built their own experiments. This was more
+   useful than reading.

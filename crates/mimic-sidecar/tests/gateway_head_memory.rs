@@ -16,7 +16,7 @@ use common::h2_frames::{
 };
 use common::{capture_logs, peak_rss, rss};
 
-/// The most that a connection of these tests uses, inside its budget of 480 KiB (spec §7.10).
+/// The most that a connection of these tests uses, inside its budget of 576 KiB (spec §7.10).
 const PER_CONNECTION: u64 = 384 << 10;
 const CONNECTIONS: usize = 32;
 /// `:status` of the static table (RFC 7541 appendix A): 404, and the name alone.
@@ -161,21 +161,51 @@ fn gw_151_many_short_field_lines_stay_in_the_budget() {
     assert!(per <= PER_CONNECTION, "{} KiB", per >> 10);
 }
 
-/// `h2` keeps the bytes of a field until it is complete, so their number has a limit too.
+/// The frames of a head with one field of `value` bytes, sent on `stream`.
+fn head_with_field(stream: u32, value: usize) -> Vec<Vec<u8>> {
+    let mut block = start_of_head("a");
+    hpack_line(&mut block, "x-big", &vec![b'a'; value]);
+    let last = block.chunks(16_384).count() - 1;
+    let frames = block.chunks(16_384).enumerate().map(|(i, part)| {
+        let end = if i == last { END_HEADERS } else { 0 };
+        match i {
+            0 => h2_frames::frame(HEADERS, END_STREAM | end, stream, part),
+            _ => h2_frames::frame(CONTINUATION, end, stream, part),
+        }
+    });
+    frames.collect()
+}
+
 #[test]
-fn gw_151_a_field_over_the_header_list_closes_the_connection() {
+fn gw_151_one_field_over_the_header_list_gets_431_and_the_connection_stays() {
     let _logs = capture_logs();
     let port = free_port();
     let (_process, _) = gateway(&[port], POD);
     let mut client = start(port);
-    let mut block = start_of_head("a");
-    hpack_line(&mut block, "x-big", &[b'a'; 90_000]);
-    for (i, part) in block.chunks(16_384).take(4).enumerate() {
-        let kind = if i == 0 { HEADERS } else { CONTINUATION };
-        client
-            .write_all(&h2_frames::frame(kind, 0, 1, part))
-            .unwrap();
-    }
+    client
+        .write_all(&head_with_field(1, 60_000).concat())
+        .unwrap();
+    assert_eq!(answer(&mut client).payload[1..5], STATUS_431);
+    client.write_all(&request(3, &head_with_fields(1))).unwrap();
+    let next = loop {
+        let frame = next_answer(&mut client).expect("an answer");
+        if frame.stream == 3 {
+            break frame;
+        }
+    };
+    assert_eq!(next.payload[0], STATUS_404);
+}
+
+/// `h2` keeps the bytes of a field until it is complete, so their number has a limit too.
+#[test]
+fn gw_151_a_field_without_end_over_64_kib_closes_the_connection() {
+    let _logs = capture_logs();
+    let port = free_port();
+    let (_process, _) = gateway(&[port], POD);
+    let mut client = start(port);
+    client
+        .write_all(&head_with_field(1, 100_000)[..5].concat())
+        .unwrap();
     loop {
         let frame = read_frame(&mut client).expect("a GOAWAY frame");
         if frame.kind == GOAWAY {

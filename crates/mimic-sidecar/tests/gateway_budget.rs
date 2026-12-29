@@ -22,12 +22,13 @@ use bytes::Bytes;
 use common::capture_logs;
 use common::gateway_certs::{bundle, client_config, write_kubelet_cert};
 use common::gateway_rig::{
-    BIN, client_ports, closed, connect, free_port, local, non_special_local_ip, server_connections,
-    server_holds, server_is_stalled, server_queues_by_peer, server_socket_queues_for,
-    server_stalled,
+    BIN, client_ports, client_socket_queues, closed, connect, free_port, local,
+    non_special_local_ip, server_connections, server_holds, server_is_stalled,
+    server_queues_by_peer, server_socket_queues_for, server_stalled,
 };
 use common::h2_frames::{
-    self, CONTINUATION, DATA, END_HEADERS, END_STREAM, HEADERS, PING, hpack_line, hpack_lines,
+    self, CONTINUATION, DATA, END_HEADERS, END_STREAM, HEADERS, PING, SETTINGS, WINDOW_UPDATE,
+    hpack_line, hpack_lines,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::service::service_fn;
@@ -50,13 +51,13 @@ use tokio::sync::Notify;
 /// `gateway.maxConnections`, the cap of the generated pod.
 const CAP: usize = 512;
 /// `limits.memory` of the default `gateway.resources`.
-const LIMIT: u64 = 320 << 20;
+const LIMIT: u64 = 384 << 20;
 /// What the shapes of GW-19 and GW-59 stay below.
 const TARGET: u64 = 192 << 20;
-/// Hard ceiling from GW-59 (512 * 480 KiB + 48 MiB).
-const HARD_LIMIT: u64 = 288 << 20;
+/// Hard ceiling from GW-59 (512 * 576 KiB + 48 MiB).
+const HARD_LIMIT: u64 = 336 << 20;
 /// The budget of §7.10: per held connection (process + kernel socket buffers), and base (#457).
-const PER_CONNECTION: u64 = 480 << 10;
+const PER_CONNECTION: u64 = 576 << 10;
 /// The most that the two kernel queues of one connection hold: about 40 KiB to send and 32 KiB
 /// received. GW-59 measures with empty queues, so it adds this (`GW-152`).
 const SOCKETS: u64 = 72 << 10;
@@ -805,11 +806,20 @@ fn many_fields() -> Vec<Vec<Vec<u8>>> {
     ]
 }
 
-/// The frames of the largest head, without its end, then a frame without its last byte: the
-/// connection holds both as it reads them.
-fn open_head(stream: u32) -> Vec<u8> {
+/// The heads without an end that cost the most, as (field lines, bytes of one more field): many
+/// decoded lines, lines and a long rest that is not decoded, and only a rest.
+const OPEN_HEADS: [(usize, usize); 3] = [(350, 0), (200, 17_000), (0, 64_500)];
+
+/// The frames of a head without its end, then a frame without its last byte: the connection holds
+/// both as it reads them.
+fn open_head(stream: u32, (value, rest): (usize, usize)) -> Vec<u8> {
     let mut block = h2_post(None);
-    block.extend(hpack_lines(126, 350));
+    if value > 0 {
+        block.extend(hpack_lines(126, value));
+    }
+    let mut field = Vec::new();
+    hpack_line(&mut field, "x-rest", &[b'a'; 90_000]);
+    block.extend(&field[..rest]);
     let frames = block.chunks(16_384).enumerate().map(|(i, part)| {
         let kind = if i == 0 { HEADERS } else { CONTINUATION };
         h2_frames::frame(kind, 0, stream, part)
@@ -831,14 +841,14 @@ fn encrypt(tls: &mut ClientConnection, plain: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn gw_59_routing_reserve_stays_within_256mi_cgroup() {
-    routing_reserve(&large_heads(), None, false, false);
+fn gw_59_routing_reserve_stays_within_the_cgroup() {
+    routing_reserve(&large_heads(), None, None, false);
 }
 
 #[test]
 fn gw_152_the_routing_reserve_holds_with_the_most_field_lines() {
     for heads in many_fields() {
-        routing_reserve(&heads, None, true, false);
+        routing_reserve(&heads, None, Some(OPEN_HEADS[0]), false);
     }
 }
 
@@ -849,7 +859,7 @@ fn gw_155_the_routing_reserve_holds_with_the_largest_trailers() {
     let mut large = large_heads();
     large.extend((0..4).map(|_| h2_post(None)));
     for heads in [vec![large], many_fields()].concat() {
-        routing_reserve(&heads, Some(&trailers), true, false);
+        routing_reserve(&heads, Some(&trailers), Some(OPEN_HEADS[0]), false);
     }
 }
 
@@ -857,7 +867,26 @@ fn gw_155_the_routing_reserve_holds_with_the_largest_trailers() {
 #[test]
 fn gw_152_the_routing_reserve_holds_over_tls() {
     let heads = many_fields_heads(8, 48, 32);
-    routing_reserve(&heads, Some(&hpack_lines(8, 90)), true, true);
+    for open in OPEN_HEADS {
+        routing_reserve(&heads, Some(&hpack_lines(8, 90)), Some(open), true);
+    }
+}
+
+/// As the runs above over TLS, but one request of each connection has its answer, of 1 MiB, and the
+/// client does not read it. Here the queues to the client and to the pods are full, so nothing is
+/// added to the measured values.
+#[test]
+fn gw_152_unread_answers_stay_in_the_budget() {
+    let _logs = capture_logs();
+    let Some(host_ip) = non_special_local_ip() else {
+        eprintln!("gw_152 skipped: no non-special local IP on host");
+        return;
+    };
+    let heads = many_fields_heads(7, 48, 32);
+    let trailers = hpack_lines(8, 90);
+    // Only over TLS: each request to a pod has its own HTTP/1 connection, so each answer waits.
+    let open = Some(OPEN_HEADS[2]);
+    run_gw59(host_ip, 1, &heads, Some(&trailers), open, true, true);
 }
 
 /// What GW-59 adds for the kernel queues is not less than what a client can fill.
@@ -901,7 +930,12 @@ fn gw_152_full_socket_queues_stay_within_their_share() {
 /// GW-59 with these heads on each connection. The first one starts the request with a body of
 /// 64,000 bytes. With `trailers`, each request ends with them. With `open`, one more head of each
 /// connection has no end. With `tls`, the listener is `HTTPS`.
-fn routing_reserve(heads: &[Vec<u8>], trailers: Option<&[u8]>, open: bool, tls: bool) {
+fn routing_reserve(
+    heads: &[Vec<u8>],
+    trailers: Option<&[u8]>,
+    open: Option<(usize, usize)>,
+    tls: bool,
+) {
     let _logs = capture_logs();
     let Some(host_ip) = non_special_local_ip() else {
         eprintln!("gw_59 skipped: no non-special local IP on host");
@@ -909,7 +943,7 @@ fn routing_reserve(heads: &[Vec<u8>], trailers: Option<&[u8]>, open: bool, tls: 
     };
     let reps = budget_reps();
     for rep in 1..=reps {
-        run_gw59(host_ip, rep, heads, trailers, open, tls);
+        run_gw59(host_ip, rep, heads, trailers, open, tls, false);
     }
 }
 
@@ -918,8 +952,9 @@ fn run_gw59(
     rep: usize,
     heads: &[Vec<u8>],
     trailers: Option<&[u8]>,
-    open: bool,
+    open: Option<(usize, usize)>,
     tls: bool,
+    unread: bool,
 ) {
     const LAST: u8 = END_HEADERS | END_STREAM;
     let tag = "gw_59";
@@ -932,23 +967,26 @@ fn run_gw59(
     let backend_seen = Arc::new(AtomicUsize::new(0));
     let mirror_seen = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(Notify::new());
+    let answer = Bytes::from(vec![b'z'; if unread { 1 << 20 } else { 0 }]);
 
     let port = free_port();
-    let (api_addr, api_ca, _api_tx) = rt.block_on(async {
-        let spawn_non_answering = |counter: Arc<AtomicUsize>, release: Arc<Notify>| async move {
+    let (api_addr, api_ca, _api_tx, pod_ports) = rt.block_on(async {
+        let spawn_non_answering = |counter: Arc<AtomicUsize>, release: Arc<Notify>, answer: Bytes| async move {
             let listener = TcpListener::bind(SocketAddr::new(host_ip, 0)).await.unwrap();
             let addr = listener.local_addr().unwrap();
             tokio::spawn(async move {
                 while let Ok((tcp, _)) = listener.accept().await {
                     let (counter, release) = (counter.clone(), release.clone());
+                    let answer = answer.clone();
                     tokio::spawn(async move {
                         let service = service_fn(move |req: Request<hyper::body::Incoming>| {
                             let (counter, release) = (counter.clone(), release.clone());
+                            let answer = answer.clone();
                             async move {
                                 let _ = req.into_body().collect().await;
                                 counter.fetch_add(1, Ordering::SeqCst);
                                 release.notified().await;
-                                Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::new())))
+                                Ok::<_, hyper::Error>(Response::new(Full::new(answer.clone())))
                             }
                         });
                         // The client of an `HTTPS` listener reaches the pods over HTTP/1.
@@ -970,8 +1008,8 @@ fn run_gw59(
             addr
         };
 
-        let app_addr = spawn_non_answering(backend_seen.clone(), release.clone()).await;
-        let mir_addr = spawn_non_answering(mirror_seen.clone(), release.clone()).await;
+        let app_addr = spawn_non_answering(backend_seen.clone(), release.clone(), answer.clone()).await;
+        let mir_addr = spawn_non_answering(mirror_seen.clone(), release.clone(), answer).await;
 
         let mut services: BTreeMap<String, ServiceView> = BTreeMap::new();
         let make_svc = |ep: SocketAddr| -> ServiceView {
@@ -1042,7 +1080,12 @@ fn run_gw59(
         )
         .unwrap();
         let (api, tx) = mesh_api_live((view.to_json(), "\"1-gw59\"".into()), Duration::from_secs(30)).await;
-        (api.addr, api.ca_pem, tx)
+        (
+            api.addr,
+            api.ca_pem,
+            tx,
+            [app_addr.port(), mir_addr.port()],
+        )
     });
 
     let dir = tempfile::tempdir().unwrap();
@@ -1110,8 +1153,24 @@ fn run_gw59(
     let mut conns: Vec<TcpStream> = Vec::with_capacity(CAP);
     let mut sessions: Vec<ClientConnection> = Vec::new();
     for _ in 0..CAP {
-        let mut c = connect(port);
+        let mut c = if unread {
+            connect_stalled(port)
+        } else {
+            connect(port)
+        };
+        c.set_nonblocking(false).unwrap();
         let mut start = h2_frames::client_start();
+        if unread {
+            // The windows of the client do not hold the answer back: only its socket does.
+            start = h2_frames::H2_PREFACE.to_vec();
+            start.extend(h2_frames::frame(
+                SETTINGS,
+                0,
+                0,
+                &[0, 4, 0, 0x7f, 0xff, 0xff],
+            ));
+            start.extend(h2_frames::frame(WINDOW_UPDATE, 0, 0, &[0x3f, 0xff, 0, 0]));
+        }
         if tls {
             let name = "app.example".try_into().unwrap();
             let mut session = ClientConnection::new(client_tls.clone(), name).unwrap();
@@ -1169,11 +1228,28 @@ fn run_gw59(
     let (conn_rss, _) = rss(gateway.pid());
     let conn_cg = scoped.then(|| cgroup_mem(gateway.pid()));
 
+    // The request that gets the unread answer is alone on its connection until a pod has it.
+    let first_id = if unread { 3 } else { 1 };
+    if unread {
+        let request = h2_frames::frame(HEADERS, LAST, 1, &h2_post(None));
+        for (i, c) in conns.iter_mut().enumerate() {
+            let bytes = match sessions.get_mut(i) {
+                Some(session) => encrypt(session, &request),
+                None => request.clone(),
+            };
+            c.write_all(&bytes).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while backend_seen.load(Ordering::SeqCst) < CAP && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     // The body is strictly within the 65,535-byte H2 initial stream/conn window (`H2_WINDOW`).
     let body = vec![b'b'; 16_000];
     let mut template = Vec::with_capacity(256 * 1024);
     for (i, head) in heads.iter().enumerate() {
-        let id = 2 * i as u32 + 1;
+        let id = 2 * i as u32 + first_id;
         let end = if trailers.is_none() && i > 0 {
             LAST
         } else {
@@ -1193,13 +1269,15 @@ fn run_gw59(
             let mut refused = h2_post(None);
             refused.extend(hpack_lines(120, 0));
             for i in 0..heads.len() as u32 {
-                template.extend(h2_frames::frame(HEADERS, LAST, 2 * i + 101, &refused));
-                template.extend(h2_frames::frame(HEADERS, LAST, 2 * i + 1, trailers));
+                if !unread {
+                    template.extend(h2_frames::frame(HEADERS, LAST, 2 * i + 101, &refused));
+                }
+                template.extend(h2_frames::frame(HEADERS, LAST, 2 * i + first_id, trailers));
             }
         }
     }
-    if open {
-        template.extend(open_head(401));
+    if let Some(open) = open {
+        template.extend(open_head(401, open));
     }
     let mut sessions = sessions.iter_mut();
     for c in &mut conns {
@@ -1244,8 +1322,33 @@ fn run_gw59(
         "phase=setup gw_59 rep={rep}: connections dropped"
     );
 
+    if unread {
+        release.notify_waiters();
+        std::thread::sleep(Duration::from_secs(2));
+        // The gateway does not read now, so any bytes fill its receive queue.
+        for _ in 0..20 {
+            for c in &mut conns {
+                while c.write(&[0; 700]).is_ok() {}
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let snap = server_stalled(port, &peers, Duration::from_secs(5));
+        assert!(snap.is_ok(), "phase=setup: queues not full: {snap:?}");
+    }
+
     // Phase 3: memory accounting + structured diagnostic log.
-    let unsent = SOCKETS + WRITE_BUFFER * if tls { 2 } else { 1 };
+    let unsent = match (unread, tls) {
+        // A cgroup counts the sockets itself.
+        (true, _) if scoped => 0,
+        (true, _) => {
+            let (tx, rx) = server_socket_queues_for(port, &peers);
+            let (pod_tx, pod_rx) = client_socket_queues(&pod_ports);
+            println!("gw_152 unread: queues to the pods tx={pod_tx} rx={pod_rx}");
+            (tx + rx + pod_tx + pod_rx) / CAP as u64
+        }
+        (false, false) => SOCKETS + WRITE_BUFFER,
+        (false, true) => SOCKETS + 2 * WRITE_BUFFER,
+    };
     let (now_rss, peak_rss) = rss(gateway.pid());
     let now_cg = scoped.then(|| cgroup_mem(gateway.pid()));
     let (sum_tx, sum_rx) = server_socket_queues_for(port, &peers);
@@ -1277,18 +1380,18 @@ fn run_gw59(
         record_rep_log(tag, rep, &line);
         assert!(
             now_c.current < HARD_LIMIT && now_c.peak < HARD_LIMIT,
-            "phase=memory gw_59 rep={rep}: cgroup memory now={} MiB peak={} MiB >= 288 MiB",
+            "phase=memory gw_59 rep={rep}: cgroup memory now={} MiB peak={} MiB >= 336 MiB",
             now_c.current >> 20,
             now_c.peak >> 20
         );
         assert!(
-            open || now_c.current < TARGET,
+            open.is_some() || now_c.current < TARGET,
             "phase=memory gw_59 rep={rep}: cgroup memory now={} MiB >= 192 MiB target",
             now_c.current >> 20
         );
         assert!(
             per_conn_total <= PER_CONNECTION,
-            "phase=memory gw_59 rep={rep}: per-connection over 48 MiB base {} KiB > 480 KiB",
+            "phase=memory gw_59 rep={rep}: per-connection over 48 MiB base {} KiB > 576 KiB",
             per_conn_total >> 10
         );
     } else {
@@ -1314,12 +1417,12 @@ fn run_gw59(
         record_rep_log(tag, rep, &line);
         assert!(
             peak_rss < HARD_LIMIT,
-            "phase=memory gw_59 rep={rep}: peak_rss={} MiB >= 288 MiB",
+            "phase=memory gw_59 rep={rep}: peak_rss={} MiB >= 336 MiB",
             peak_rss >> 20
         );
         assert!(
             per_conn_total <= PER_CONNECTION,
-            "phase=memory gw_59 rep={rep}: per-connection over 48 MiB base {} KiB > 480 KiB",
+            "phase=memory gw_59 rep={rep}: per-connection over 48 MiB base {} KiB > 576 KiB",
             per_conn_total >> 10
         );
     }

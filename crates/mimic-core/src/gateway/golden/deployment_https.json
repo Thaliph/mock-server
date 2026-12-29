@@ -119,7 +119,7 @@
             },
             "resources": {
               "limits": {
-                "memory": "320Mi"
+                "memory": "384Mi"
               },
               "requests": {
                 "cpu": "100m",

@@ -25,6 +25,10 @@ const DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE: usize = 16 << 20;
 // blocks make the next small ones, such as trailers, reserve places that they do not use.
 const MAX_FIELDS_HINT: usize = 0;
 
+// mimic: the least limit for the bytes of a header block that are not decoded yet. They are of one
+// string. Over this limit, the connection closes.
+const MAX_REST: usize = 64 * 1024;
+
 #[derive(Debug)]
 pub struct FramedRead<T> {
     inner: InnerFramedRead<T, LengthDelimitedCodec>,
@@ -366,9 +370,10 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
             } else {
                 // The rest of the previous frame can be needed to decode this one.
                 //
-                // mimic: a string over many frames must not grow the rest over the size limit.
-                // Upstream checks this only for a block that is already over the limit.
-                if partial.buf.len() + bytes.len() > decoder.max_header_list_size {
+                // mimic: upstream has the list size as the limit here, for a block over size only. So
+                // a long string could use more memory in another block, and a second long string
+                // closed the connection of the other streams.
+                if partial.buf.len() + bytes.len() > decoder.max_header_list_size.max(MAX_REST) {
                     proto_err!(conn: "CONTINUATION frame header block size over ignorable limit");
                     return Err(Error::library_go_away(Reason::COMPRESSION_ERROR));
                 }

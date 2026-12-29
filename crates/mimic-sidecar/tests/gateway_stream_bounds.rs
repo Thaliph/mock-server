@@ -1280,3 +1280,58 @@ async fn trailers_backend() -> SocketAddr {
     });
     addr
 }
+
+/// A head that is over the size limit fails alone: the other requests on the same connection, of
+/// the client and to the pod, get their answers.
+#[tokio::test]
+async fn gw_151_a_head_over_the_size_does_not_end_the_other_requests() {
+    let _logs = capture_logs();
+    let held = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let (held_in, release_in) = (held.clone(), release.clone());
+    let pod = backend(move |req| {
+        let (held, release) = (held_in.clone(), release_in.clone());
+        async move {
+            let mut res = Response::new(Full::new(Bytes::from_static(b"ok")));
+            if let Some(n) = req.uri().path().strip_prefix("/big/") {
+                let value = "a".repeat(n.parse().unwrap());
+                res.headers_mut().insert("x-big", value.try_into().unwrap());
+            } else {
+                held.fetch_add(1, Ordering::SeqCst);
+                release.acquire().await.unwrap().forget();
+            }
+            res
+        }
+    })
+    .await;
+    let rig = share_rig(pod, Duration::from_secs(30), 64).await;
+    let hold = || Request::get("http://app.example/hold").body(()).unwrap();
+
+    // Of a pod: both clients share the connection of the gateway to it.
+    for n in [20_000, 40_000] {
+        let mut other = h2_client(rig.addr).await;
+        let (waits, _) = open(&mut other, hold(), true).await;
+        assert!(reaches(&held, 1, TIMEOUT).await);
+        let mut client = h2_client(rig.addr).await;
+        let big = h2_get(&mut client, &format!("/big/{n}")).await;
+        assert_eq!(big, StatusCode::BAD_GATEWAY, "a response field of {n}");
+        release.add_permits(1);
+        let waited = waits.await.expect("the other answer").status();
+        assert_eq!(waited, StatusCode::OK, "beside a response field of {n}");
+        held.store(0, Ordering::SeqCst);
+    }
+
+    // Of a client: both requests are on its connection.
+    let mut client = h2_client(rig.addr).await;
+    let (waits, _) = open(&mut client, hold(), true).await;
+    assert!(reaches(&held, 1, TIMEOUT).await);
+    let mut big = hold();
+    let value = "a".repeat(60_000).try_into().unwrap();
+    big.headers_mut().insert("x-big", value);
+    let (refused, _) = open(&mut client, big, true).await;
+    let refused = refused.await.expect("431").status();
+    assert_eq!(refused, StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+    release.add_permits(1);
+    assert_eq!(waits.await.expect("an answer").status(), StatusCode::OK);
+    rig.shutdown().await;
+}
