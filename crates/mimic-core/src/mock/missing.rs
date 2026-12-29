@@ -66,8 +66,9 @@ fn recordable(reason: &str) -> bool {
     .any(|known| known.as_str() == reason)
 }
 
-/// The template of a raw path (§6): no query, each id-like or secret segment a parameter.
-fn template(path: &str) -> String {
+/// The template of a raw path (§6): no query, each id-like or secret segment a parameter. The path
+/// of a gRPC call is a name, so only its secrets go, as in a recording.
+fn template(path: &str, grpc: bool) -> String {
     let path = path.split(['?', '#']).next().unwrap_or_default();
     if path.is_empty() {
         return "/".to_string();
@@ -75,7 +76,8 @@ fn template(path: &str) -> String {
     let segs: Vec<Seg> = split_path(path)
         .into_iter()
         .map(|s| {
-            if is_param(s) || s.chars().any(char::is_control) {
+            let hidden = if grpc { private(s) } else { is_param(s) };
+            if hidden || s.chars().any(char::is_control) {
                 Seg::Param
             } else {
                 Seg::Literal(s.to_string())
@@ -83,6 +85,11 @@ fn template(path: &str) -> String {
         })
         .collect();
     cut(render(&segs))
+}
+
+/// True for a segment that a value detector catches, or that can be an e-mail address.
+fn private(segment: &str) -> bool {
+    segment_rule(segment).is_some() || segment.contains('@')
 }
 
 fn cut(template: String) -> String {
@@ -97,8 +104,8 @@ fn cut(template: String) -> String {
     format!("{}{CUT}", &template[..end])
 }
 
-/// A template of a body with the detectors applied again. The name of a parameter comes from the
-/// segment before it, so it is checked too.
+/// A template of a body with the value detectors applied again. The name of a parameter comes from
+/// the segment before it, so it is checked too. A long segment stays: it can be a gRPC service.
 fn redact_template(template: &str) -> String {
     let mut out = String::with_capacity(template.len());
     for (i, segment) in split_path(template).into_iter().enumerate() {
@@ -108,7 +115,7 @@ fn redact_template(template: &str) -> String {
             Some(name) if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
                 segment_rule(name).is_some()
             }
-            _ => is_param(segment),
+            _ => private(segment),
         };
         if secret {
             out.push_str(&format!("{{param{}}}", i + 1));
@@ -218,6 +225,38 @@ fn add(held: &mut Missing, call: &Missing) {
     held.last_seen = held.last_seen.max(call.last_seen);
 }
 
+/// A call as the table holds it, made before the table is locked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingCall(Key);
+
+impl MissingCall {
+    /// `authority` is a scope key of §6.1 and `path` the path of the request. `None` for a reason
+    /// that no recording removes.
+    pub fn new(
+        reason: Miss,
+        authority: String,
+        method: &str,
+        path: &str,
+        grpc: bool,
+    ) -> Option<MissingCall> {
+        let reason = reason.as_str();
+        if !recordable(reason) {
+            return None;
+        }
+        let method = if method.len() > MAX_METHOD_BYTES {
+            OTHER_METHOD
+        } else {
+            method
+        };
+        Some(MissingCall((
+            authority,
+            template(path, grpc),
+            method.to_string(),
+            reason.to_string(),
+        )))
+    }
+}
+
 /// The table of a sidecar. It starts again at each entry into `mock`.
 #[derive(Debug, Default)]
 pub struct MissingTable {
@@ -241,34 +280,9 @@ impl MissingTable {
         }
     }
 
-    /// One call of `period` with no recording; `authority` is a scope key of §6.1 and `path` the
-    /// path of the request. The call that is the oldest leaves a full table.
-    pub fn record(
-        &mut self,
-        period: u64,
-        reason: Miss,
-        authority: String,
-        method: &str,
-        path: &str,
-        now: u64,
-    ) {
-        let reason = reason.as_str();
-        if !recordable(reason) {
-            return;
-        }
-        self.enter(period);
+    /// One call with no recording. The call that is the oldest leaves a full table.
+    pub fn record(&mut self, MissingCall(key): MissingCall, now: u64) {
         self.revision += 1;
-        let method = if method.len() > MAX_METHOD_BYTES {
-            OTHER_METHOD
-        } else {
-            method
-        };
-        let key = (
-            authority,
-            template(path),
-            method.to_string(),
-            reason.to_string(),
-        );
         if let Some((count, last)) = self.calls.get_mut(&key) {
             *count = count.saturating_add(1);
             *last = now.max(*last);

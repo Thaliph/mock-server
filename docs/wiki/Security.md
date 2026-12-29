@@ -344,8 +344,8 @@ server, never an object body.
 With `vm.enabled` (off by default), a workload outside Kubernetes can use mimic ([Virtual machines](VM)).
 
 - **VM listener (8445):** HTTPS, **reachable from outside the cluster**, from `vm.sourceRanges` only. It serves
-  three routes: the intermediate certificate, the report push and the egress pull. It has its own connection cap,
-  rate limit and `TokenReview` limits.
+  four routes: the intermediate certificate, the report push, the list of missing calls and the egress pull. It has its
+  own connection cap, rate limit and `TokenReview` limits.
 - **VM credential:** a service account token of audience `mimic.platform.io` that is bound to one Secret. If you delete
   the Secret, the token is revoked. The `MimicWorkload` must name the service account in `spec.vm`.
 - **Short intermediates:** 1 hour. Thus a revoked credential keeps a CA for at most 1 hour.

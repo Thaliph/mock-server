@@ -1,7 +1,7 @@
 //! MIS-01 to MIS-03 (spec §12.64, #1027).
 
 use super::missing::{MAX_MISSING, MAX_MISSING_BYTES, MAX_TEMPLATE_BYTES, MissingTable, merge};
-use super::{Miss, Missing, MissingCalls};
+use super::{Miss, Missing, MissingCall, MissingCalls};
 
 const HOST: &str = "users.test:80";
 
@@ -24,7 +24,12 @@ fn list(calls: Vec<Missing>) -> MissingCalls {
 }
 
 fn record(table: &mut MissingTable, path: &str, now: u64) {
-    table.record(1, Miss::NoMatch, HOST.into(), "GET", path, now);
+    record_as(table, path, false, now);
+}
+
+fn record_as(table: &mut MissingTable, path: &str, grpc: bool, now: u64) {
+    let call = MissingCall::new(Miss::NoMatch, HOST.into(), "GET", path, grpc);
+    table.record(call.expect("a reason of the list"), now);
 }
 
 fn templates(table: &MissingTable) -> Vec<String> {
@@ -62,11 +67,10 @@ fn mis_01_a_full_table_drops_the_oldest_call() {
 
 #[test]
 fn mis_01_a_reason_that_no_recording_removes_is_not_kept() {
-    let mut table = MissingTable::default();
+    let kept_as = |reason| MissingCall::new(reason, HOST.into(), "GET", "/a", false);
     for reason in [Miss::Overload, Miss::ModeUnknown] {
-        table.record(1, reason, HOST.into(), "GET", "/a", 1);
+        assert_eq!(kept_as(reason), None);
     }
-    assert_eq!(table.snapshot(), (0, MissingCalls::default()));
     let kept = [
         Miss::Authority,
         Miss::Endpoint,
@@ -75,14 +79,14 @@ fn mis_01_a_reason_that_no_recording_removes_is_not_kept() {
         Miss::Upgrade,
     ];
     for reason in kept {
-        table.record(1, reason, HOST.into(), "GET", "/a", 1);
+        assert!(kept_as(reason).is_some());
     }
-    assert_eq!(table.snapshot().1.calls.len(), kept.len());
 }
 
 #[test]
 fn mis_01_a_new_entry_into_mock_empties_the_table() {
     let mut table = MissingTable::default();
+    table.enter(1);
     record(&mut table, "/a", 1);
     let (before, _) = table.snapshot();
     table.enter(1);
@@ -113,6 +117,21 @@ fn mis_02_a_secret_segment_and_a_long_path_do_not_reach_the_list() {
 }
 
 #[test]
+fn mis_02_the_name_of_a_grpc_method_stays() {
+    // The first segment has 16 characters or more and a digit: an identifier in another path.
+    const METHOD: &str = "/shop.orders.v1.OrderService/Get";
+    let mut table = MissingTable::default();
+    record_as(&mut table, METHOD, true, 1);
+    record_as(&mut table, "/pkg.Svc/someone@example.test", true, 1);
+    let held = templates(&table);
+    assert_eq!(held.len(), 2);
+    assert!(!held[0].contains("someone"));
+    assert_eq!(held[1], METHOD);
+    let (_, sent) = table.snapshot();
+    assert_eq!(MissingCalls::parse(&sent.to_json(), 9), Some(sent));
+}
+
+#[test]
 fn mis_02_a_list_of_a_sidecar_passes_the_check_unchanged() {
     let mut table = MissingTable::default();
     for path in ["", "/", "*", "/v1/orders/42/items/", "/pkg.Svc/Call"] {
@@ -134,8 +153,9 @@ fn mis_02_the_controller_applies_the_detectors_again() {
     sent.calls[2].authority = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl:80".into();
     // A host is in lower case, so this one is not a scope key.
     assert_eq!(MissingCalls::parse(&sent.to_json(), 9), None);
-    sent.calls[2].authority = HOST.into();
+    sent.calls[2].authority = "sk-live1234567890:80".into();
     let read = MissingCalls::parse(&sent.to_json(), 9).expect("a valid list");
+    assert_eq!(read.calls[0].authority, "<redacted>:80");
     let held: Vec<_> = read
         .calls
         .iter()

@@ -79,7 +79,8 @@ impl SidecarApi {
             .map_err(|e| match e {
                 StoreError::Name => invalid("name"),
                 StoreError::TooLarge => PUSH_LIMIT,
-                StoreError::Deployments | StoreError::Unavailable => {
+                StoreError::Deployments => DEPLOYMENT_LIMIT,
+                StoreError::Unavailable => {
                     caller.error = Some("store unavailable".to_string());
                     UNAVAILABLE
                 }

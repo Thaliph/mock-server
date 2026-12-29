@@ -11,7 +11,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,7 +25,9 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use mimic_core::Mode;
 use mimic_core::discovery::redact::{self, Redactor};
 use mimic_core::discovery::scope::authority_key;
-use mimic_core::mock::{self, Miss, MissingCalls, MissingTable, Random, SharedBody, TcpPolicy};
+use mimic_core::mock::{
+    self, Miss, MissingCall, MissingCalls, MissingTable, Random, SharedBody, TcpPolicy,
+};
 use mimic_core::proxy::authority::{normalise_authority, target_authority};
 use mimic_core::proxy::http1::CAPTURE_BODY_LIMIT;
 use mimic_core::proxy::tls::Exclusions;
@@ -281,30 +283,24 @@ impl Mock {
         Some(Pending(self.clone()))
     }
 
-    /// Notes a call for the list of the missing calls, with the scope key that a recording of it
-    /// would have.
-    fn missing(&self, reason: Miss, authority: String, method: &str, path: &str) {
-        let period = self.0.snapshot.mode().epoch();
-        self.0
-            .missing
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .record(period, reason, authority, method, path, unix_now());
-    }
-
-    /// The missing calls since the last entry into `mock`, and the revision of the list.
-    pub(crate) fn missing_calls(&self) -> (u64, MissingCalls) {
-        let mode = self.0.snapshot.mode();
+    /// The missing calls of the last period in `mock`. The list stays after the mode left `mock`,
+    /// because it says what to record; a request in flight at the switch still adds its call.
+    fn missing(&self) -> MutexGuard<'_, MissingTable> {
         let mut table = self
             .0
             .missing
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // The list stays after the mode left `mock`: it says what to record.
+        let mode = self.0.snapshot.mode();
         if mode.mode() == Mode::Mock {
             table.enter(mode.epoch());
         }
-        table.snapshot()
+        table
+    }
+
+    /// The missing calls, and the revision of the list.
+    pub(crate) fn missing_calls(&self) -> (u64, MissingCalls) {
+        self.missing().snapshot()
     }
 
     /// One miss: counted, and logged once per signature and mode period.
@@ -356,6 +352,10 @@ impl Mock {
         );
         log.seen.insert(signature);
     }
+}
+
+fn default_port(tls: bool) -> u16 {
+    if tls { HTTPS_PORT } else { HTTP_PORT }
 }
 
 fn unix_now() -> u64 {
@@ -572,17 +572,29 @@ impl Flight {
     /// Counts the miss, and logs it with the path as the access line writes it.
     fn miss(&self, reason: Miss) {
         let path = truncate_path(&redact::path(&self.path)).to_string();
-        let mock = &self.conn.mock;
-        mock.miss(reason, &self.authority, &self.method, &path);
+        self.conn
+            .mock
+            .miss(reason, &self.authority, &self.method, &path);
+    }
+
+    /// Notes the call for the list of the missing calls, with the scope key and the path that a
+    /// recording of it would have. `target` is the authority as received: the detectors need it.
+    fn missing(&self, reason: Miss, target: Option<&str>, headers: &HeaderMap) {
         let ctx = &self.conn.ctx;
-        let default_port = if ctx.tls { HTTPS_PORT } else { HTTP_PORT };
-        let key = authority_key(
-            Some(&self.authority),
-            default_port,
-            ctx.sni.as_deref(),
-            ctx.dst,
+        let content_types = headers
+            .get_all(header::CONTENT_TYPE)
+            .iter()
+            .filter_map(|value| value.to_str().ok());
+        let call = MissingCall::new(
+            reason,
+            authority_key(target, default_port(ctx.tls), ctx.sni.as_deref(), ctx.dst),
+            &self.method,
+            &self.path,
+            mock::is_grpc(self.conn.clock.is_none(), content_types),
         );
-        mock.missing(reason, key, &self.method, &self.path);
+        if let Some(call) = call {
+            self.conn.mock.missing().record(call, unix_now());
+        }
     }
 
     fn answer(
@@ -1082,10 +1094,9 @@ impl Conn {
                 .and_then(|h| h.to_str().ok()),
         );
         let ctx = &self.ctx;
-        let default_port = if ctx.tls { HTTPS_PORT } else { HTTP_PORT };
         let authority = target.map_or_else(
             || ctx.dst.to_string(),
-            |raw| normalise_authority(raw, default_port),
+            |raw| normalise_authority(raw, default_port(ctx.tls)),
         );
         let mut flight = Flight {
             conn: self.clone(),
@@ -1121,6 +1132,7 @@ impl Conn {
         };
         if let Some(reason) = refused {
             flight.miss(reason);
+            flight.missing(reason, target, &parts.headers);
             let response = reason.response();
             let out = http_response(&response, false);
             flight.answer(&response, "miss", Some(reason), 0);
@@ -1137,12 +1149,13 @@ impl Conn {
             mock_set,
         } = self.decide(&parts, target, matched.as_deref());
         flight.mock_set = mock_set;
+        if let Some(reason) = miss {
+            flight.miss(reason);
+            flight.missing(reason, target, &parts.headers);
+        }
         // From here the answer is all that is held: the body and the index are let go before
         // the wait (spec §8 "Bounds").
         drop((matched, reservation, parts));
-        if let Some(reason) = miss {
-            flight.miss(reason);
-        }
         if delay > 0 {
             let due = tokio::time::Instant::from_std(started) + Duration::from_millis(delay);
             let sleeping = Instant::now();

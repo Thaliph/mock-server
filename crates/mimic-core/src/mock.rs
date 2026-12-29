@@ -46,11 +46,11 @@ pub use latency::{
 };
 pub use matching::{MatchPolicy, parse_match_header};
 pub use missing::{
-    MAX_MISSING, MAX_MISSING_BYTES, Merged, Missing, MissingCalls, MissingTable,
+    MAX_MISSING, MAX_MISSING_BYTES, Merged, Missing, MissingCall, MissingCalls, MissingTable,
     merge as merge_missing,
 };
 pub use relayed::{Destination, MAX_RELAYED, MAX_RELAYED_BYTES, Relayed, relayed_header};
-pub use signature::{Signature, signature};
+pub use signature::{Signature, is_grpc, signature};
 pub use tcp::{Opaque, OpaqueAction, TcpPolicy, opaque, parse_tcp_header};
 
 /// A request as a mocked connection reads it. Bodies are already content-decoded and cut to

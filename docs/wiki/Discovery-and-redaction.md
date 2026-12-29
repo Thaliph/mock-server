@@ -69,6 +69,7 @@ always marked `redacted`.
 | Endpoints per direction in one push / in the store | 256 / 512 (`MIMIC_STORE_MAX_PUSH_ENDPOINTS`, `MIMIC_STORE_MAX_ENDPOINTS`) |
 | Sample bytes per deployment in the store | `MIMIC_STORE_SAMPLE_BUDGET` (4Mi) |
 | Deployments with data per namespace | `MIMIC_STORE_MAX_DEPLOYMENTS` (50) |
+| Deployments with missing calls per namespace | `MIMIC_STORE_MAX_DEPLOYMENTS` (50), 64 pods and 64 calls for each pod |
 
 Discovery is **best effort under load**: a full queue, capture budget, sample budget or the endpoint
 limit make counters and samples partial (counted in `mimic_discovery_*` metrics, see

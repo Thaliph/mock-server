@@ -209,12 +209,23 @@ return 1
 /// The most pods of a deployment whose missing calls are held (#1027).
 const MAX_MISSING_PODS: u64 = 64;
 
-/// Replaces the field of a pod in `:missing`, or removes it for an empty value. Returns 0, with no
-/// change, for a new pod when the hash holds `ARGV[3]` pods.
+/// Replaces the field of a pod in `:missing`, or removes it for an empty value. `KEYS[2]` is the
+/// index of the deployments of the namespace that have a list. Returns, with no change, 0 for a
+/// new pod when the hash holds `ARGV[3]` pods, and -1 for a new deployment when the index holds
+/// `ARGV[8]` deployments.
 const WRITE_MISSING: &str = r"
 if ARGV[2] == '' then
   redis.call('HDEL', KEYS[1], ARGV[1])
+  if redis.call('EXISTS', KEYS[1]) == 0 then
+    redis.call('ZREM', KEYS[2], ARGV[7])
+  end
   return 1
+end
+local now = tonumber(ARGV[6])
+redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', tostring(now - tonumber(ARGV[4])))
+if not redis.call('ZSCORE', KEYS[2], ARGV[7])
+  and redis.call('ZCARD', KEYS[2]) >= tonumber(ARGV[8]) then
+  return -1
 end
 if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0
   and redis.call('HLEN', KEYS[1]) >= tonumber(ARGV[3]) then
@@ -223,6 +234,8 @@ end
 redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
 redis.call('HPEXPIRE', KEYS[1], ARGV[4], 'FIELDS', 1, ARGV[1])
 redis.call('PEXPIRE', KEYS[1], ARGV[5])
+redis.call('ZADD', KEYS[2], now, ARGV[7])
+redis.call('PEXPIRE', KEYS[2], ARGV[4])
 return 1
 ";
 
@@ -357,6 +370,8 @@ pub struct Keys {
     /// Bounded 1-minute outbound call buckets for windowed map views (spec §7.5, #973).
     pub map_buckets: String,
     pub ns_index: String,
+    /// The deployments of the namespace that have a `missing` key (#1027).
+    pub missing_index: String,
     pub workloads: String,
     /// The deployment's name in `ns_index`.
     pub deployment: String,
@@ -399,6 +414,7 @@ pub fn keys(namespace: &str, deployment: &str) -> Result<Keys, NameError> {
         sessions: format!("{base}:sessions"),
         map_buckets: format!("{base}:map_buckets"),
         ns_index: format!("mimic:v1:ns:{namespace}"),
+        missing_index: format!("mimic:v1:ns:{namespace}:missing"),
         workloads: WORKLOADS_KEY.to_string(),
         deployment: deployment.to_string(),
         member: format!("{namespace}/{deployment}"),
@@ -1954,7 +1970,8 @@ impl Store {
     }
 
     /// Replaces the missing calls of `pod`; an empty list removes them. `TooLarge` when the
-    /// deployment already holds the lists of [`MAX_MISSING_PODS`] other pods.
+    /// deployment already holds the lists of [`MAX_MISSING_PODS`] other pods, `Deployments` when
+    /// the namespace already holds the lists of `MIMIC_STORE_MAX_DEPLOYMENTS` other deployments.
     pub async fn write_missing(
         &self,
         namespace: &str,
@@ -1973,16 +1990,21 @@ impl Store {
         let written = self
             .write_missing
             .key(&k.missing)
+            .key(&k.missing_index)
             .arg(pod)
             .arg(json)
             .arg(MAX_MISSING_PODS)
             .arg(ttl_ms.min(FIELD_TTL_MS))
             .arg(ttl_ms)
-            .invoke_async::<bool>(&mut conn)
+            .arg(now_ms())
+            .arg(&k.deployment)
+            .arg(self.config.max_deployments)
+            .invoke_async::<i64>(&mut conn)
             .await;
         match written {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(StoreError::TooLarge),
+            Ok(1) => Ok(()),
+            Ok(-1) => Err(StoreError::Deployments),
+            Ok(_) => Err(StoreError::TooLarge),
             Err(e) => Err(self.failed(e).await),
         }
     }
