@@ -222,7 +222,7 @@
    "id": 3,
    "type": "stat",
    "title": "Failed calls",
-   "description": "The share of the calls, in and out, with a status 5xx or with no answer, over the time range. In mock, a call that is not in the recording counts too: it gets 599.",
+   "description": "The share of the calls, in and out, with a status 5xx or with no answer, over the time range. In mock, a call that is not in the recording counts too: it gets 599. If Prometheus started after mimic, the earlier calls count too.",
    "datasource": {
     "type": "prometheus",
     "uid": "mimic-prometheus"

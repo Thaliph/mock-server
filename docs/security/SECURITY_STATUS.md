@@ -57,7 +57,7 @@ This part comes from the example `examples/docker-compose/`, the spec §7.12 and
   the requests that write.
 - No container of mimic mounts the Docker socket. Each one has a read-only file system.
 - mimic adds no route to the internet and no path between two services. Each service has its own internal network with the
-  controller.
+  controller, and with the optional Prometheus.
 - If the sidecar stops, the calls that mimic captures are refused. They do not become real calls. Two exceptions (§11.1):
   - TCP port 53, the link-local addresses and the metadata addresses are never captured, so these calls are always real;
   - after a restart by Docker or Podman, a call can be real during the first milliseconds.

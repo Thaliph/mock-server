@@ -301,7 +301,10 @@ wait_for 15 first_miss || fail "dcp_25: the home page does not show the first ca
 # A later call, when the counter is older than the range: the total still counts it, and only it.
 sleep 25
 [[ $(curl -s -o /dev/null -w '%{http_code}' "$FRONT/front/users/1/unknown") == 599 ]] || fail "dcp_25: the second unknown call does not get 599"
-next_miss() { RANGE=20s panel "Not recorded" | jq -e '.[0].value[1] | tonumber | . >= 1 and . < 2' >/dev/null; }
+next_miss() {
+  RANGE=20s panel "Not recorded" | jq -e '.[0].value[1] | tonumber | . >= 1 and . < 2' >/dev/null \
+    && RANGE=20s panel "Failed calls" | jq -e '.[0].value[1] | tonumber > 0' >/dev/null
+}
 wait_for 15 next_miss || fail "dcp_25: the home page does not show a later call that is not in the recording"
 out 'select(.mock == "miss")' | found 'GET users:8080/users/1/unknown' || fail "dcp_25: the command of the page does not list the unknown call"
 wait_for 60 seen 'rate(mimic_mock_requests_total{result="exact"}[20s]) > 0' || fail "dcp_25: no rate of the answers of the mock"
@@ -669,15 +672,19 @@ excluded_before=$(front_excluded)
 [[ $(tcp front tls cache) == ok ]] || fail "dcp_23: tls.exclude: TLS to cache failed"
 excluded_ok() { [[ $(front_excluded) -gt $excluded_before ]]; }
 wait_for 30 excluded_ok || fail "dcp_23: tls.exclude: cache was not counted as excluded"
-[[ $(get front "http://users:8080/users/1?badge=secret-value&note=visible-value") == 200 ]] || fail "dcp_23: discovery.redact: call failed"
 front_discovery() {
   rt exec "$(c front)" python3 -c '
 import urllib.request
 print(urllib.request.urlopen("http://127.0.0.1:15100/discovery", timeout=5).read().decode())'
 }
-redact_seen() { front_discovery | grep -qF "visible-value"; }
+# /discovery holds only what the sidecar has not sent yet (§6.1), so each try makes the call again.
+redact_seen() {
+  [[ $(get front "http://users:8080/users/1?badge=secret-value&note=visible-value") == 200 ]] || return 1
+  front_discovery > "$WORK/discovery"
+  grep -qF "visible-value" "$WORK/discovery"
+}
 wait_for 30 redact_seen || fail "dcp_23: discovery.redact: call was not recorded in /discovery"
-! front_discovery | grep -qF "secret-value" \
+! grep -qF "secret-value" "$WORK/discovery" \
   || fail "dcp_23: discovery.redact: redacted query value leaked into /discovery"
 set_front 'del(.tls) | del(.discovery)'
 echo "ok dcp_23: tls.exclude and discovery.redact"
