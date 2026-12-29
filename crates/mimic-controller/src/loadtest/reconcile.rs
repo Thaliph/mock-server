@@ -7,6 +7,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mimic_core::Mode;
 use mimic_core::load::gate::{self, Gate};
+use mimic_core::load::isolation::{
+    IsolationInput, IsolationMode, check_isolation, format_violations, validate_isolation,
+};
 use mimic_core::load::job::{JobInput, PolicyInput, job, job_name, network_policy};
 use mimic_core::load::plan::{self, Plan};
 use mimic_core::load::schedule::pods;
@@ -271,6 +274,12 @@ impl Reconciler {
         if let Err(invalid) = validate(&params, &cfg.limits) {
             return self.fail(test, "Invalid", &invalid.message, now_ms).await;
         }
+        if let Err((_field, message)) = validate_isolation(
+            test.spec.isolation_mode_raw.as_deref(),
+            &test.spec.allowed_passthrough_raw,
+        ) {
+            return self.fail(test, "Invalid", &message, now_ms).await;
+        }
         if test.stop {
             let message = "stopped before it started";
             return self
@@ -280,6 +289,35 @@ impl Reconciler {
         if rank >= cfg.max_pending {
             let message = "too many Pending runs in the namespace (MIMIC_LOAD_MAX_PENDING)";
             return self.fail(test, "TooManyPending", message, now_ms).await;
+        }
+        if test.spec.isolation.mode == IsolationMode::Strict {
+            let effective = self.workloads.effective(&test.namespace, &test.deployment);
+            let active_mirrors = self
+                .mirrors
+                .as_ref()
+                .map(|m| m.active_mirrors(&test.namespace))
+                .unwrap_or_default();
+            // Pass mock: true during preflight so non-mock deployments still wait in WaitingForMock
+            // unless an egress violation is already present.
+            let violations = check_isolation(
+                &test.spec.isolation,
+                &IsolationInput {
+                    mock: true,
+                    tcp: effective.tcp,
+                    passthrough: &effective.passthrough,
+                    active_mirrors: &active_mirrors,
+                },
+            );
+            if !violations.is_empty() {
+                return self
+                    .fail(
+                        test,
+                        "IsolationViolation",
+                        &format_violations(&violations),
+                        now_ms,
+                    )
+                    .await;
+            }
         }
         let (waiting, failed, message) = if !self.slices.is_synced() {
             (
@@ -639,11 +677,40 @@ impl Reconciler {
                 )
                 .await;
         }
-        if !self.workloads.effective(ns, dep).mock {
+        let effective = self.workloads.effective(ns, dep);
+        if !effective.mock {
             let message = "the deployment left mock mode";
             return self
                 .end(test, "Aborted", "ModeLeft", message, now_ms, true)
                 .await;
+        }
+        if test.spec.isolation.mode == IsolationMode::Strict {
+            let active_mirrors = self
+                .mirrors
+                .as_ref()
+                .map(|m| m.active_mirrors(ns))
+                .unwrap_or_default();
+            let violations = check_isolation(
+                &test.spec.isolation,
+                &IsolationInput {
+                    mock: effective.mock,
+                    tcp: effective.tcp,
+                    passthrough: &effective.passthrough,
+                    active_mirrors: &active_mirrors,
+                },
+            );
+            if !violations.is_empty() {
+                return self
+                    .end(
+                        test,
+                        "Aborted",
+                        "IsolationViolation",
+                        &format_violations(&violations),
+                        now_ms,
+                        true,
+                    )
+                    .await;
+            }
         }
         let Some(posts) = self.posts_of(test, now_ms).await else {
             return;

@@ -97,6 +97,10 @@ spec:
     secretName: front-load
     fields:
       - {field: header/authorization, key: token}
+  isolation:               # optional, immutable isolated load profile
+    mode: strict           # default | strict (default: default)
+    allowedPassthrough: [] # at most 32 exact entries approved in strict mode
+    allowMirrors: false    # allow active mesh HTTPRoute mirrors in strict mode
   stop: false              # set to true to stop the run
 ```
 
@@ -115,6 +119,21 @@ get fresh values that keep their shape. Values that were redacted are sent as th
 which the author of the object must be allowed to `get` (see [Testing with credentials](#testing-with-credentials)).
 A placeholder that is not a value cannot be replayed: a sample with one in a path segment, a header name, a query key, a form key or a JSON object key is unusable, and an endpoint with no usable sample is skipped as `credentials`. Skipped endpoints are counted by reason in `status.skipped` (`grpc`, `upgrade`, `excluded`,
 `no_sample`, `credentials`, `opaque_body`, `limit`, `plan_size`). HTTP/1.1 cleartext only; gRPC is skipped.
+
+## Isolated runs
+
+Set `spec.isolation.mode: strict` to stop a load test from reaching live dependencies. Before the
+controller creates a Job or NetworkPolicy, it checks that:
+
+- `spec.mock.tcp` is `refuse`.
+- Every `spec.mock.passthrough` entry is in `spec.isolation.allowedPassthrough` (at most 32 exact
+  entries, trimmed and case-insensitive).
+- No active mesh `HTTPRoute` mirror affects the namespace unless `spec.isolation.allowMirrors` is
+  `true`.
+
+Any violation fails the run with `Failed`/`IsolationViolation`. While the run is `Running`, the
+controller checks the same rules on each pass and aborts with `Aborted`/`IsolationViolation` if a
+violation appears.
 
 ## Testing with credentials
 

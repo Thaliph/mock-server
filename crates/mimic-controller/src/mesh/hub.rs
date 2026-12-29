@@ -469,6 +469,35 @@ impl Hub {
         }
     }
 
+    /// Active mesh `HTTPRoute` mirrors defined in `namespace` or targeting a parent Service in
+    /// `namespace`, sorted deterministically (`<route_ns>/<route_name>-><mirror_ns>/<mirror_name>`).
+    pub fn active_mirrors(&self, namespace: &str) -> Vec<String> {
+        let mut found = BTreeSet::new();
+        let tables = lock(&self.tables);
+        for route in tables.routes.items.values() {
+            let affects_ns = route.namespace == namespace
+                || route.parents.iter().any(|p| {
+                    p.kind == "Service"
+                        && p.namespace.as_deref().unwrap_or(&route.namespace) == namespace
+                });
+            if !affects_ns {
+                continue;
+            }
+            for rule in &route.rules {
+                for filter in &rule.filters {
+                    if let Some(mirror) = &filter.request_mirror {
+                        let mirror_ns = mirror.namespace.as_deref().unwrap_or(&route.namespace);
+                        found.insert(format!(
+                            "{}/{}->{mirror_ns}/{}",
+                            route.namespace, route.name, mirror.name
+                        ));
+                    }
+                }
+            }
+        }
+        found.into_iter().collect()
+    }
+
     /// What the cluster holds of a route's status (RTE-14), fed by the same watch as the route.
     pub fn feed_route_status(&self, event: Event<RouteObserved>) {
         if lock(&self.tables).route_status.feed(event) {
