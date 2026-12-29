@@ -335,6 +335,8 @@ pub struct Keys {
     /// Bounded 1-minute outbound call buckets for windowed map views (spec §7.5, #973).
     pub map_buckets: String,
     pub ns_index: String,
+    /// The deployments without a `MimicWorkload` whose pulls are noted (spec §7.7).
+    pub pulls_index: String,
     pub workloads: String,
     /// The deployment's name in `ns_index`.
     pub deployment: String,
@@ -376,6 +378,7 @@ pub fn keys(namespace: &str, deployment: &str) -> Result<Keys, NameError> {
         sessions: format!("{base}:sessions"),
         map_buckets: format!("{base}:map_buckets"),
         ns_index: format!("mimic:v1:ns:{namespace}"),
+        pulls_index: format!("mimic:v1:ns:{namespace}:pulls"),
         workloads: WORKLOADS_KEY.to_string(),
         deployment: deployment.to_string(),
         member: format!("{namespace}/{deployment}"),

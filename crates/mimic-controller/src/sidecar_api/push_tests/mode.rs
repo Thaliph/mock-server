@@ -427,3 +427,110 @@ async fn mwc_05_pull_with_pod_uid_claim_writes_three_token_pulls_entry() {
         "parsed pod UID should match TokenReview claim"
     );
 }
+
+/// Names that TLS-06 accepts for one pod, because its generated prefix is truncated.
+fn long_names(count: usize) -> (String, Vec<String>) {
+    let prefix = "a".repeat(58);
+    let names = (0..count).map(|i| format!("{prefix}-{i}")).collect();
+    (format!("{prefix}x2k9p"), names)
+}
+
+async fn pull_as(s: &Setup, namespace: &str, pod: &str, deployment: &str) {
+    let tok = format!("ns|{namespace}|{pod}|t");
+    let answer = request(
+        &s.router,
+        Method::GET,
+        Some(&tok),
+        deployment,
+        "?format=1",
+        None,
+    )
+    .await;
+    assert_eq!(answer.status, 200, "{}", answer.text());
+}
+
+/// Whether one of the three keys that a pull writes exists.
+async fn noted(namespace: &str, deployment: &str) -> bool {
+    let k = keys(namespace, deployment).unwrap();
+    let found: i64 = redis::cmd("EXISTS")
+        .arg(&[k.pulls, k.relayed, k.sets])
+        .query_async(&mut conn().await)
+        .await
+        .unwrap();
+    found > 0
+}
+
+async fn noted_soon(namespace: &str, deployment: &str) {
+    for _ in 0..200 {
+        if noted(namespace, deployment).await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the pull of {deployment} was never noted");
+}
+
+#[tokio::test]
+async fn mck_23_the_noted_pulls_of_a_namespace_are_limited() {
+    let s = setup(Options {
+        max_deployments: 2,
+        ..Options::default()
+    });
+    let (pod, names) = long_names(5);
+    for name in &names[..2] {
+        pull_as(&s, &s.ns, &pod, name).await;
+        noted_soon(&s.ns, name).await;
+    }
+    for (refused, name) in (1..).zip(&names[2..]) {
+        pull_as(&s, &s.ns, &pod, name).await;
+        wait_for(
+            &s,
+            &format!("mimic_store_writes_total{{result=\"refused\"}} {refused}"),
+        )
+        .await;
+        assert!(!noted(&s.ns, name).await, "{name} is over the limit");
+    }
+
+    // A name that has a place keeps it.
+    let key = keys(&s.ns, &names[0]).unwrap().pulls;
+    let _: () = redis::cmd("DEL")
+        .arg(&key)
+        .query_async(&mut conn().await)
+        .await
+        .unwrap();
+    pull_as(&s, &s.ns, &pod, &names[0]).await;
+    noted_soon(&s.ns, &names[0]).await;
+
+    // A `MimicWorkload` names `pay`: its pull is noted in a full namespace.
+    pull_as(&s, &s.ns, &pod_of("pay"), "pay").await;
+    noted_soon(&s.ns, "pay").await;
+    let mut index: Vec<String> = redis::cmd("ZRANGE")
+        .arg(keys(&s.ns, "pay").unwrap().pulls_index)
+        .arg(0)
+        .arg(-1)
+        .query_async(&mut conn().await)
+        .await
+        .unwrap();
+    index.sort();
+    assert_eq!(index, names[..2], "`pay` takes no place");
+
+    let other = unique("elsewhere");
+    pull_as(&s, &other, &pod, &names[2]).await;
+    noted_soon(&other, &names[2]).await;
+}
+
+#[tokio::test]
+async fn mck_23_an_old_pull_leaves_its_place() {
+    let s = setup(Options {
+        max_deployments: 1,
+        ttl: Duration::from_secs(1),
+        ..Options::default()
+    });
+    let (pod, names) = long_names(2);
+    pull_as(&s, &s.ns, &pod, &names[0]).await;
+    noted_soon(&s.ns, &names[0]).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    pull_as(&s, &s.ns, &pod, &names[1]).await;
+    noted_soon(&s.ns, &names[1]).await;
+    assert!(!noted(&s.ns, &names[0]).await);
+}
