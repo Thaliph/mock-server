@@ -151,7 +151,8 @@ impl Credentials {
 
 /// Checks the parts of the form of §7.13 "Leaf certificate" that the check of a peer does not
 /// examine. The key is examined with the key of the process. A shorter lifetime is accepted. The
-/// serial number is not examined: 16 random bytes have no form.
+/// serial number, the Subject Key Identifier and the Authority Key Identifier are not examined. No
+/// decision uses them: the signature tells which root signed the certificate.
 fn check_form(cert: &X509Certificate) -> Result<(Identity, Validity), &'static str> {
     if cert.signature_algorithm.algorithm != OID_SIG_ECDSA_WITH_SHA256 {
         return Err("the signature is not ECDSA with SHA-256");

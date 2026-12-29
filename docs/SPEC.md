@@ -6468,10 +6468,10 @@ one name in one namespace, `<namespace>/<application>`. A *marked pod* is a pod 
   |---|---|
   | `400` | A body or a key that is not valid, or an unknown field. |
   | `401` | A token that is missing, invalid, expired or for another audience. A load token is one of them. |
-  | `403` | A token without the bound-pod claims (name and UID). A pod of the cache with no valid application. An injected pod in a namespace that the webhook excludes (§7.1): no policy checks its marks. |
+  | `403` | A token without the bound-pod claims (name and UID). A pod of the cache with no valid application. An injected pod in a namespace that the webhook excludes (§7.1): no policy checks its marks. `Retry-After` is 300: a pod gets its mark only at its creation, so only a new pod changes this answer. The one exception is a change of the excluded namespaces. |
   | `404` | `MIMIC_MESH=off`. The controller then sends no `TokenReview`. |
   | `405`, `413`, `429` | As for the other routes of §7.2. |
-  | `503` | The authority is not ready, or the signing root expired since the last read of the Secret. In these two cases, `Retry-After` is 30. The `TokenReview` failed or has no budget. The pod is not in the pod cache, or the list of pods is not complete. In these cases, `Retry-After` is 1. |
+  | `503` | The authority is not ready, or the signing root expired since the last read of the Secret. The signature failed for another reason that is not the key. In these three cases, `Retry-After` is 30. The task that signs stopped. The `TokenReview` failed or has no budget. The pod is not in the pod cache, or the list of pods is not complete. In these cases, `Retry-After` is 1. |
 
   The VM listener (§7.11) and the local listener (§7.12) answer `404` to this route.
 - **Leaf certificate.** Each certificate has this form:
@@ -6479,8 +6479,8 @@ one name in one namespace, `<namespace>/<application>`. A *marked pod* is a pod 
   - an empty subject, and a critical SAN with exactly one entry, the URI of the identity;
   - the basic constraints with `CA:FALSE`, the key usage `digitalSignature`, and the extended key usages `serverAuth`
     and `clientAuth`. Each of these three extensions is present;
-  - a Subject Key Identifier, and an Authority Key Identifier equal to the Subject Key Identifier of the signing root (§5).
-    None of the two is critical. If the root has no Subject Key Identifier, the value is the first 20 bytes of the SHA-256 of
+  - a Subject Key Identifier, and an Authority Key Identifier equal to the Subject Key Identifier of the signing root of
+    the mesh authority. None of the two is critical. If the root has no Subject Key Identifier, the value is the first 20 bytes of the SHA-256 of
     the public key (`SubjectPublicKeyInfo`) of the root;
   - a random serial number of 16 bytes;
   - `notBefore` 1 h before the issuance, against clock skew, and `notAfter` 24 h after the issuance. If the signing root
@@ -6494,15 +6494,19 @@ one name in one namespace, `<namespace>/<application>`. A *marked pod* is a pod 
   it sends no request.
 - **Renewal.** The process renews at a random time between 7/24 and 8/24 of the time from the receipt to
   `notAfter`. This is 7 h to 8 h for a certificate of 24 h. Thus a sidecar that does not restart keeps a valid
-  certificate for at least 16 h without the controller. A change of the clock does not move this time. There is one
-  exception: if the clock goes past `notAfter` before the renewal, the process renews in at most 60 s.
+  certificate for at least 16 h without the controller. A clock that goes back does not move this time. If the clock goes
+  past this time, the process renews in at most 60 s.
 - **Failed request.** Each answer that is not `200`, and no complete answer in 10 s, is a failure. This is also true for the
   `404` of an older controller. The process tries again after 1, 2, 4 … 60 s. A random factor of 0.5 to 1 multiplies each
-  delay. A longer `Retry-After` replaces it, at most 300 s (§7.2). The process keeps the certificate that it holds.
+  delay. A longer `Retry-After` replaces it, at most 300 s (§7.2). Thus a pod with no application asks every 5 min. The
+  `404` has no `Retry-After`: it costs the controller no `TokenReview` and no log line, and it can end with an upgrade. The
+  process keeps the certificate that it holds.
 - **Check of the answer.** The certificate must be for the key of the process, chain to `roots`, be valid now, and have
   the form above. Otherwise the process refuses the answer, counts `invalid`, and keeps what it holds. It does the same with
   an answer `200` of more than 64 KiB, or that is not the JSON of "Route". The next try is that of "Failed request". The
-  process does not examine the serial number. It accepts a shorter lifetime, and refuses one that is longer than 25 h. It
+  process ignores a field of the answer that it does not know, so that a newer controller can add one. The process does not
+  examine the serial number, the Subject Key Identifier and the Authority Key Identifier. No decision uses them: the signature
+  tells which root signed the certificate. It accepts a shorter lifetime, and refuses one that is longer than 25 h. It
   takes its trust domain from this certificate: it has no variable for it, and the check of a peer compares with it.
 - **Roots of the answer.** `roots` must hold 1 to 4 certificates, and each one must have `CA:TRUE`. Otherwise the process
   refuses the answer. It skips a root that expired, because an old root can stay beside the new one after a change of the
@@ -8346,7 +8350,9 @@ random numbers it hands to the draw.
   - INFO `mesh certificate loaded` (`identity`, `not_after`, `root`), at each new certificate. `not_after` is in Unix seconds.
     `root` is the first 16 hex characters of the SHA-256 of the root that signed the certificate;
   - WARN `mesh certificate request failed` (`error`), once for each streak. A streak ends with a new certificate. `error` is
-    the status, the cause of the failure, or `answer refused: ` and one of a fixed list of texts. It holds no byte of the answer;
+    the status, the cause of a failure in the process (for example `token file: ` and its cause), `answer refused: ` and one
+    of a fixed list of texts, or one of these texts for a request without a complete answer: `the certificate of the
+    controller is not trusted`, `no answer in 10 s`, or `no connection to the controller`. It holds no byte of the answer;
   - ERROR `mesh certificate expired`, once for each certificate that reaches `notAfter`;
   - INFO `mesh tls mode changed` (`mode`, `previous`, `source`: `env`, `state` or `view`);
   - WARN `mesh view format 2 refused, using format 1`;
@@ -13216,8 +13222,8 @@ identity, from the name of its Deployment or Rollout or from a label, and mimic 
 | MTL-06 | **I** (same). A second authority never appears. <ul><li>The record holds a root, and the Secret is, in turn: absent, with no data, with a key of another certificate, with `ca.crt` outside `roots.pem`, with an expired signing root, and with an authority that the record does not know. Each case gives the `reason` of §7.13 "States" in at most 60 s, and also after a restart. The Secret is also absent once with no record. An expired root beside a valid signing root does not stop the signature.</li><li>In each case, the route answers `503` with `Retry-After: 30`, and `mimic_mesh_ca_ready` is 0. There is one ERROR line for each streak. `/readyz` stays `200`, and the webhook injects.</li><li>A read of the Secret or of the record gets `403`, `500` or a timeout, or the Secret of the seed is absent. A controller that signed continues to sign with the same root. A controller that starts gives `unread`.</li><li>The check panics while the controller signs: the state is `unread`, with one ERROR line. When the cause is gone, the controller signs with the same root.</li><li>The subject of `ca.crt` has an attribute type that the controller cannot write: the reason is `invalid`, with no panic.</li><li>The controller sends no write to the Secret. When the first Secret is back, the controller signs with the first root.</li><li>The private key is a canary: no log line and no metric holds it.</li><li>An answer `200` with the Secret of the authority, of the seed (§5) or of the webhook certificate (§7.1) does not parse: no log line holds a part of it. A request for one of these Secrets ends after at most 10 s.</li></ul> |
 | MTL-07 | **I** (sidecar binary, fake controller). The key stays in memory. <ul><li>The request holds only `public_key`, and two requests hold two different keys.</li><li>No file below `MIMIC_TRUST_DIR` holds the private key.</li><li>At start, the first request does not wait for a random delay. This is also true in `off`.</li></ul> |
 | MTL-08 | **U** (`mimic-core`, the random value and the times are inputs). The renewal time is between 7/24 and 8/24 of the time from the receipt to `notAfter`. The test uses lifetimes of 24 s and 24 h. The retry delays are those of §7.13 "Failed request". A clock that goes back gives no renewal storm: the next request comes after 1 s or more. |
-| MTL-09 | **I** (sidecar binary, fake controller with certificates of 24 s). The test runs in `off` and in `permissive`. <ul><li>The sidecar renews between 6.5 s and 8.5 s after each receipt. MTL-08 holds the exact limits. The times of a certificate have a resolution of 1 s, so its lifetime can be 23 s at the receipt.</li><li>With a controller that answers `503`, there is one WARN `mesh certificate request failed`, and `result="error"` increases. The old certificate stays in use until `notAfter`.</li><li>Then there is one ERROR `mesh certificate expired`. When the controller answers again, the sidecar holds a new certificate with no restart.</li><li>With a controller that answers `404`, `403`, `429` or `503`, the time between two requests follows §7.13 "Failed request", and `/readyz` answers `200`.</li><li>The clock goes 48 h ahead: there is one ERROR and one renewal. If the clock is then wrong for good, the answers are refused, and the delays of "Failed request" apply. The clock goes 48 h back: there is no request.</li></ul> |
-| MTL-10 | **I** (sidecar binary, fake controller). The sidecar refuses each of these answers, counts `invalid`, and keeps the certificate that it holds: a leaf for another key, a leaf that does not chain to `roots`, an expired leaf, a leaf with two URI entries, a leaf with `CA:TRUE`, a leaf with a lifetime over 25 h, no root, five roots, a root without `CA:TRUE`, only expired roots, a body over 64 KiB, and a body that is not the JSON of the route. It accepts an answer with an expired root beside the valid root of the leaf, and does not hold the expired root. |
+| MTL-09 | **I** (sidecar binary, fake controller with certificates of 24 s). The test runs in `off` and in `permissive`. <ul><li>The sidecar renews between 6.5 s and 8.5 s after each receipt. MTL-08 holds the exact limits. The times of a certificate have a resolution of 1 s, so its lifetime can be 23 s at the receipt.</li><li>With a controller that answers `503`, there is one WARN `mesh certificate request failed`, and `result="error"` increases. The old certificate stays in use until `notAfter`.</li><li>Then there is one ERROR `mesh certificate expired`. When the controller answers again, the sidecar holds a new certificate with no restart.</li><li>With a controller that answers `404`, `403`, `429` or `503`, the time between two requests follows §7.13 "Failed request", and `/readyz` answers `200`.</li><li>The clock goes 20 h ahead, thus past the renewal time and not past `notAfter`: there is one renewal and no ERROR. The clock goes 48 h ahead: there is one ERROR and one renewal. If the clock is then wrong for good, the answers are refused, and the delays of "Failed request" apply. The clock goes 48 h back: there is no request.</li></ul> |
+| MTL-10 | **I** (sidecar binary, fake controller). The sidecar refuses each of these answers, counts `invalid`, and keeps the certificate that it holds: a leaf for another key, a leaf that does not chain to `roots`, an expired leaf, a leaf with two URI entries, a leaf with `CA:TRUE`, a leaf with a lifetime over 25 h, no root, five roots, a root without `CA:TRUE`, only expired roots, a body over 64 KiB, and a body that is not the JSON of the route. It accepts an answer with an expired root beside the valid root of the leaf, and does not hold the expired root. It also accepts an answer with one more field. |
 | MTL-11 | **I** (sidecar binary, fake controller). With a silent controller and the mode `permissive`: <ul><li>`/readyz` answers `200` as before this feature, and `/readyz/mesh` answers `503`.</li><li>After the first certificate, `/readyz/mesh` answers `200`. It still answers `200` after this certificate expired.</li><li>With `MIMIC_MESH_TLS=off` or `MIMIC_MESH=off`, `/readyz/mesh` answers `200` at once.</li><li>A sidecar in `off` with no certificate gets a view with `permissive`. `/readyz/mesh` still answers `200`.</li><li>Another value of `MIMIC_MESH_TLS` exits 2.</li></ul> Step 6 delivers each item but the one with a view. That one comes with step 12. |
 | MTL-12 | **E** (kind, own namespace, `mesh.tls.mode: permissive`). The controller is scaled to 0. The test ends the sidecar container of a Ready pod, so that the kubelet restarts it. <ul><li>The app container does not restart for this cause, and the pod is not Ready.</li><li>The Service has no ready endpoint for this pod.</li><li>After the controller is back, the pod is Ready in at most 90 s.</li></ul> |
 | MTL-13 | **I** (controller, real Valkey). The token, the key of the authority and the key of the TLS seed are canaries. The test sends certificate requests that succeed and that fail. No line, metric, Valkey value or read API answer holds a canary or the body of a certificate. |
