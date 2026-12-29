@@ -28,8 +28,38 @@ pub struct Convergence {
 /// How far in the future a `:pulls` timestamp may be (clock skew between replicas).
 const SKEW_MS: u64 = 60_000;
 
-/// Counts the `:pulls` fields (pod to `<mode> <ms>`): a field at or after `now_ms - window_ms`
-/// and at most a minute ahead of `now_ms` counts for its mode; an older one is in neither count.
+/// Maximum byte length of the optional pod UID token in `:pulls` (spec §7.3, #966).
+pub const MAX_PULL_UID_BYTES: usize = 128;
+
+/// Parses a `:pulls` value of `<mode> <ms>` or `<mode> <ms> <uid>` (spec §7.3, #966).
+///
+/// When present, `<uid>` must be non-empty ASCII without whitespace and at most
+/// [`MAX_PULL_UID_BYTES`] bytes. Extra tokens or invalid UIDs return `None`.
+pub fn parse_pull(field: &str) -> Option<(Mode, u64, Option<&str>)> {
+    let mut parts = field.split(' ');
+    let mode_str = parts.next()?;
+    let at_str = parts.next()?;
+    let uid = match (parts.next(), parts.next()) {
+        (None, None) => None,
+        (Some(uid), None)
+            if !uid.is_empty()
+                && uid.len() <= MAX_PULL_UID_BYTES
+                && uid.bytes().all(|b| b.is_ascii_graphic()) =>
+        {
+            Some(uid)
+        }
+        _ => return None,
+    };
+    let mode = [Mode::None, Mode::Discovery, Mode::Mock]
+        .into_iter()
+        .find(|m| m.as_str() == mode_str)?;
+    let at = at_str.parse::<u64>().ok()?;
+    Some((mode, at, uid))
+}
+
+/// Counts the `:pulls` fields (pod to `<mode> <ms>` or `<mode> <ms> <uid>`): a field at or after
+/// `now_ms - window_ms` and at most a minute ahead of `now_ms` counts for its mode; an older one
+/// is in neither count.
 pub fn convergence(
     effective: Mode,
     pulls: &BTreeMap<String, String>,
@@ -59,21 +89,15 @@ enum Pulled {
     Other,
     /// Older than the window: in neither count.
     Old,
-    /// Not `<mode> <ms>`, or too far in the future.
+    /// Not `<mode> <ms>` (or `<mode> <ms> <uid>`), or too far in the future.
     Unreadable,
 }
 
 fn pulled(effective: Mode, field: &str, window_ms: u64, now_ms: u64) -> Pulled {
-    let read = field.split_once(' ').and_then(|(mode, at)| {
-        let mode = [Mode::None, Mode::Discovery, Mode::Mock]
-            .into_iter()
-            .find(|m| m.as_str() == mode)?;
-        Some((mode, at.parse::<u64>().ok()?))
-    });
-    match read {
-        Some((_, at)) if at > now_ms.saturating_add(SKEW_MS) => Pulled::Unreadable,
-        Some((_, at)) if now_ms.saturating_sub(at) > window_ms => Pulled::Old,
-        Some((mode, _)) if mode == effective => Pulled::Effective,
+    match parse_pull(field) {
+        Some((_, at, _)) if at > now_ms.saturating_add(SKEW_MS) => Pulled::Unreadable,
+        Some((_, at, _)) if now_ms.saturating_sub(at) > window_ms => Pulled::Old,
+        Some((mode, _, _)) if mode == effective => Pulled::Effective,
         Some(_) => Pulled::Other,
         None => Pulled::Unreadable,
     }

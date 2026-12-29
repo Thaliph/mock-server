@@ -143,6 +143,16 @@ impl PullClient {
         current_etag: Option<String>,
         parse: impl FnOnce(&str) -> Result<T, String> + Send + 'static,
     ) -> Fetch<T> {
+        self.fetch_at(&self.url, current_etag, parse).await
+    }
+
+    /// Same as [`PullClient::fetch`], targeting `url` explicitly (for format negotiation).
+    pub(crate) async fn fetch_at<T: Send + Sync + 'static>(
+        &self,
+        url: &str,
+        current_etag: Option<String>,
+        parse: impl FnOnce(&str) -> Result<T, String> + Send + 'static,
+    ) -> Fetch<T> {
         let token = match read_token_capped(&self.token_file).await {
             Ok(token) => token,
             Err(error) => {
@@ -151,7 +161,7 @@ impl PullClient {
         };
         let mut request = self
             .http
-            .get(&self.url)
+            .get(url)
             .bearer_auth(token.trim())
             .header(reqwest::header::ACCEPT_ENCODING, "gzip");
         if let Some(ref etag) = current_etag {
@@ -220,6 +230,11 @@ impl PullClient {
 /// Follows the view of one deployment.
 pub struct Follower {
     client: PullClient,
+    url_v2: String,
+    url_v1: String,
+    format_v1_since: Option<tokio::time::Instant>,
+    format_warned: bool,
+    format2_retry: Duration,
     state: MeshState,
     mode: ModeState,
 }
@@ -239,7 +254,11 @@ impl Follower {
             tracing::info!(target: "mesh", "mesh view pull disabled: no controller URL");
             return Ok(None);
         };
-        let url = format!(
+        let url_v2 = format!(
+            "{}/v1/workloads/{}/mesh?format=2",
+            target.url, target.workload
+        );
+        let url_v1 = format!(
             "{}/v1/workloads/{}/mesh?format=1",
             target.url, target.workload
         );
@@ -248,10 +267,15 @@ impl Follower {
                 &target.ca,
                 target.server_name.as_deref(),
                 target.token_file,
-                url,
+                url_v2.clone(),
                 config.timeout,
                 config.limits.max_view_bytes,
             )?,
+            url_v2,
+            url_v1,
+            format_v1_since: None,
+            format_warned: false,
+            format2_retry: config.format2_retry,
             state,
             mode,
         }))
@@ -273,21 +297,93 @@ impl Follower {
     async fn pull(&mut self) -> Duration {
         let limits = self.state.limits().clone();
         let current = self.state.etag();
-        match self
-            .client
-            .fetch(current.clone(), move |text| View::from_json(text, &limits))
+
+        // Decide whether to probe format=2 or stay on format=1 until format2_retry elapses.
+        let use_v1_remaining = self.format_v1_since.and_then(|since| {
+            let elapsed = since.elapsed();
+            (elapsed < self.format2_retry).then(|| self.format2_retry.saturating_sub(elapsed))
+        });
+        if self.format_v1_since.is_some() && use_v1_remaining.is_none() {
+            self.format_v1_since = None;
+        }
+
+        let (fetched, etag_sent) = if let Some(remaining) = use_v1_remaining {
+            let url = self.url_v1.clone();
+            let lim = limits.clone();
+            match tokio::time::timeout(
+                remaining,
+                self.client.fetch_at(&url, current.clone(), move |text| {
+                    View::from_json(text, &lim)
+                }),
+            )
             .await
-        {
+            {
+                Ok(res) => (res, current.clone()),
+                Err(_) => {
+                    // Time to re-probe format=2: end held format=1 request without counting error.
+                    self.format_v1_since = None;
+                    return Duration::ZERO;
+                }
+            }
+        } else {
+            let url_v2 = self.url_v2.clone();
+            let lim_v2 = limits.clone();
+            let res = self
+                .client
+                .fetch_at(&url_v2, current.clone(), move |text| {
+                    View::from_json(text, &lim_v2)
+                })
+                .await;
+            match res {
+                Fetch::Failed(PullFailure {
+                    status: Some(400), ..
+                }) => {
+                    self.format_v1_since = Some(tokio::time::Instant::now());
+                    if !std::mem::replace(&mut self.format_warned, true) {
+                        tracing::warn!(
+                            target: "mesh",
+                            "mesh view format 2 refused, using format 1"
+                        );
+                    }
+                    // Fall back to format=1 immediately in the same pull, without If-None-Match.
+                    let url_v1 = self.url_v1.clone();
+                    let lim_v1 = limits;
+                    match tokio::time::timeout(
+                        self.format2_retry,
+                        self.client
+                            .fetch_at(&url_v1, None, move |text| View::from_json(text, &lim_v1)),
+                    )
+                    .await
+                    {
+                        Ok(fallback) => (fallback, None),
+                        Err(_) => {
+                            // Time to re-probe format=2: end held fallback without counting error.
+                            self.format_v1_since = None;
+                            return Duration::ZERO;
+                        }
+                    }
+                }
+                other => {
+                    if matches!(other, Fetch::Decoded(_, _) | Fetch::NotModified) {
+                        self.format_v1_since = None;
+                        self.format_warned = false;
+                    }
+                    (other, current.clone())
+                }
+            }
+        };
+
+        match fetched {
             Fetch::Decoded(view, etag) => {
-                if current.as_deref() == Some(etag.as_str()) {
+                if etag_sent.as_deref() == Some(etag.as_str()) {
                     self.state.pull("not_modified");
                     self.state.touch();
                     self.client.succeeded()
-                } else if self.state.offer(view.clone(), &etag) {
+                } else if let Some(saved) = self.state.offer(view, &etag) {
                     self.state.pull("ok");
-                    self.state.save(&view).await;
+                    self.state.save(&saved).await;
                     // The mode is applied like a pulled one: saved, then switched (spec §8).
-                    if let Ok(mode_val) = view.mode.parse::<Mode>() {
+                    if let Ok(mode_val) = saved.mode.parse::<Mode>() {
                         let before = self.mode.mode();
                         self.mode
                             .observe(Announced {

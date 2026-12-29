@@ -50,9 +50,9 @@ GATES = [
 ]
 
 
-def run(paths, event="pull_request"):
+def run(paths, event="pull_request", run_e2e=True):
     """The gates and categories for a list of changed paths of an event."""
-    return plan.classify(event, paths)
+    return plan.classify(event, paths, run_e2e=run_e2e)
 
 
 def on(result, *names):
@@ -512,12 +512,12 @@ class Fnd10Classification(unittest.TestCase):
 
 
 class DocInputs(unittest.TestCase):
-    def compare(self, path, edit, *other, event="pull_request"):
+    def compare(self, path, edit, *other, event="pull_request", run_e2e=True):
         before = (ROOT / path).read_text()
         after = edit(before)
         self.assertNotEqual(before, after)
         with patch.object(plan, "read_doc", side_effect=[before, after]):
-            return plan.classify(event, [path, *other], base="a" * 40)
+            return plan.classify(event, [path, *other], base="a" * 40, run_e2e=run_e2e)
 
     def test_fnd_10_templates_are_docs_but_workflows_and_unknown_github_paths_run_everything(self):
         for path in (".github/ISSUE_TEMPLATE/field-report.yml", ".github/pull_request_template.md"):
@@ -571,8 +571,63 @@ class DocInputs(unittest.TestCase):
             self.assertTrue(all(r["gate_" + k] for k in ("test", "image", "vm_archive", "vm_boot", "e2e", "e2e_compose")))
         with patch.object(plan, "read_doc", return_value=None):
             for path in ("docs/SPEC.md", "docs/wiki/VM.md", "docs/wiki/Docker-Compose.md"):
-                self.assertEqual(plan.classify("push", [path], base="a" * 40), run([path]))
+                self.assertEqual(plan.classify("push", [path], base="a" * 40), run([path], run_e2e=False))
         self.assertTrue(plan.classify("schedule", ["docs/wiki/VM.md"])["full"])
+
+
+class OptInE2E(unittest.TestCase):
+    """Opt-in PR e2e policy: routine PRs skip cluster/VM/Compose e2e while keeping compile/test/security."""
+
+    def test_fnd_10_routine_rust_pr_skips_e2e_and_keeps_compile_test_security(self):
+        r = run(["crates/mimic-core/src/lib.rs"], run_e2e=False)
+        self.assertFalse(r["full"])
+        for kept in ("lint", "test", "codeql_rust", "security", "cooldown", "chart", "trivy_config"):
+            self.assertTrue(r[f"gate_{kept}"], f"expected gate_{kept} on routine Rust PR")
+        for skipped in ("image", "vm_archive", "vm_boot", "e2e", "e2e_load", "e2e_autoscaling", "e2e_compose"):
+            self.assertFalse(r[f"gate_{skipped}"], f"expected gate_{skipped} skipped without run-e2e")
+        # With run-e2e, image/vm_archive/e2e/e2e_load/e2e_compose turn back on.
+        r_e2e = run(["crates/mimic-core/src/lib.rs"], run_e2e=True)
+        for gate in ("image", "vm_archive", "e2e", "e2e_load", "e2e_compose"):
+            self.assertTrue(r_e2e[f"gate_{gate}"], f"expected gate_{gate} enabled with run-e2e")
+
+    def test_fnd_10_routine_helm_pr_skips_e2e_and_keeps_chart_trivy(self):
+        r = run(["deploy/helm/mimic/values.yaml"], run_e2e=False)
+        self.assertTrue(on(r, "docs", "chart", "trivy_config"))
+        r_e2e = run(["deploy/helm/mimic/values.yaml"], run_e2e=True)
+        for gate in ("image", "e2e", "e2e_load", "e2e_autoscaling"):
+            self.assertTrue(r_e2e[f"gate_{gate}"], f"expected gate_{gate} enabled with run-e2e")
+
+    def test_fnd_10_image_and_trivy_inputs_still_build_and_scan_without_run_e2e(self):
+        for path in ("Dockerfile", "images/valkey/Dockerfile", ".trivyignore.yaml"):
+            with self.subTest(path=path):
+                r = run([path], run_e2e=False)
+                self.assertTrue(r["gate_image"], f"{path} must still build and Trivy-scan")
+                self.assertFalse(r["gate_e2e"], f"{path} skips cluster e2e without run-e2e")
+                self.assertFalse(r["gate_e2e_compose"], f"{path} skips compose e2e without run-e2e")
+
+    def test_fnd_10_vm_archive_inputs_still_run_without_run_e2e(self):
+        for path in ("deploy/vm/mimic-sidecar.service", "scripts/build-external-archive.sh"):
+            with self.subTest(path=path):
+                r = run([path], run_e2e=False)
+                self.assertTrue(r["gate_vm_archive"], f"{path} must still run vm-archive")
+                self.assertFalse(r["gate_vm_boot"], f"{path} skips vm-boot without run-e2e")
+
+    def test_fnd_10_release_prep_push_and_scheduled_runs_enable_e2e(self):
+        rel = plan.classify("push", ["Cargo.toml", "CHANGELOG.md"], run_e2e=False)
+        for gate in ("image", "vm_archive", "e2e", "e2e_load", "e2e_compose"):
+            self.assertTrue(rel[f"gate_{gate}"], f"release-prep push must run gate_{gate}")
+        sched = plan.classify("schedule", ["crates/mimic-core/src/lib.rs"], run_e2e=False)
+        self.assertTrue(sched["full"] and sched["gate_e2e"])
+        manual = plan.classify("workflow_dispatch", ["crates/mimic-core/src/lib.rs"], run_e2e=False)
+        self.assertTrue(manual["full"] and manual["gate_e2e"])
+
+    def test_fnd_10_workflow_triggers_on_labeled_and_passes_run_e2e(self):
+        text = CI_YML.read_text()
+        self.assertIn("types: [opened, synchronize, reopened, labeled]", text)
+        changes = job_block(text, "changes")
+        self.assertIn("RUN_E2E:", changes)
+        self.assertIn("run-e2e", changes)
+        self.assertIn("--run-e2e", changes)
 
 
 class Adm70Gate(unittest.TestCase):

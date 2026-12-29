@@ -28,8 +28,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mimic_core::mesh::tls::TlsMode;
-use mimic_core::mesh::view::{Limits, View};
+use mimic_core::mesh::tls::{ModeTracker, TlsMode};
+use mimic_core::mesh::view::{FORMAT, FORMAT_2, Limits, View, merge_format1_onto_format2};
 use mimic_core::mesh::{mirror, tls};
 use mimic_runtime::config::{ConfigError, Env};
 use mimic_runtime::metrics::Metrics;
@@ -139,6 +139,10 @@ pub struct MeshConfig {
     /// `MeshConfig` in code fills it, and [`MeshConfig::from_env`] leaves it empty.
     #[doc(hidden)]
     pub redirect: BTreeMap<SocketAddr, SocketAddr>,
+    /// Interval between probes for view format 2 while falling back to format 1 (spec §7.13,
+    /// MTL-40); a field, not a variable: tests shorten it.
+    #[doc(hidden)]
+    pub format2_retry: Duration,
 }
 
 impl Default for MeshConfig {
@@ -166,6 +170,7 @@ impl Default for MeshConfig {
             mirror_timeout: Duration::from_millis(mirror::TIMEOUT_MS),
             seed: None,
             redirect: BTreeMap::new(),
+            format2_retry: Duration::from_secs(60),
         }
     }
 }
@@ -248,6 +253,7 @@ impl MeshConfig {
             )?,
             // Tests only, never from the environment (ADM-29).
             redirect: BTreeMap::new(),
+            format2_retry: Duration::from_secs(60),
             ..defaults
         })
     }
@@ -475,6 +481,40 @@ struct Contact {
     stale_warned: bool,
 }
 
+/// Live mesh TLS mode state backed by a monotonic clock for deterministic grace timing
+/// (spec §7.13, MTL-40, MTL-41, MTL-42).
+type TlsClock = Arc<dyn Fn() -> Duration + Send + Sync>;
+
+struct TlsState {
+    start_mode: TlsMode,
+    tracker: ModeTracker,
+    plain_ports: Vec<u16>,
+    last_v2: Option<Arc<View>>,
+    origin: Option<Instant>,
+    clock: Option<TlsClock>,
+}
+
+impl TlsState {
+    fn now(&mut self) -> Duration {
+        if let Some(clock) = &self.clock {
+            return clock();
+        }
+        let now = Instant::now();
+        let origin = *self.origin.get_or_insert(now);
+        now.saturating_duration_since(origin)
+    }
+
+    fn current_now(&self) -> Duration {
+        if let Some(clock) = &self.clock {
+            return clock();
+        }
+        match self.origin {
+            Some(origin) => Instant::now().saturating_duration_since(origin),
+            None => Duration::ZERO,
+        }
+    }
+}
+
 /// Shared mesh runtime environment (router, replay buffer, shutdown flag) used by both the
 /// sidecar mesh role and the gateway role.
 #[derive(Clone)]
@@ -531,6 +571,7 @@ struct Inner {
     table: RwLock<Arc<Table>>,
     held: Mutex<Option<Held>>,
     contact: Mutex<Contact>,
+    tls: Mutex<TlsState>,
     started: Instant,
     /// The sidecar pulls a view: readiness waits for it.
     follows: bool,
@@ -583,6 +624,14 @@ impl MeshState {
             contact: Mutex::new(Contact {
                 at: None,
                 stale_warned: false,
+            }),
+            tls: Mutex::new(TlsState {
+                start_mode: config.tls,
+                tracker: ModeTracker::new(config.tls, None),
+                plain_ports: Vec::new(),
+                last_v2: None,
+                origin: None,
+                clock: None,
             }),
             started: Instant::now(),
             follows: config.enabled && config.target.is_some(),
@@ -751,9 +800,37 @@ impl MeshState {
         self.0.opaque_ports.contains(&port)
     }
 
+    /// The target mesh TLS mode in force (spec §7.13, MTL-41).
+    pub fn current_tls_mode(&self) -> TlsMode {
+        lock(&self.0.tls).tracker.current()
+    }
+
+    /// The effective mesh TLS mode for inbound receiver decisions (spec §7.13, MTL-41, MTL-42).
+    pub fn receiver_tls_mode(&self) -> TlsMode {
+        let tls = lock(&self.0.tls);
+        tls.tracker.receiver_mode(tls.current_now())
+    }
+
+    /// The effective mesh TLS mode for outbound caller decisions (spec §7.13, MTL-41).
+    #[allow(dead_code)]
+    pub fn caller_tls_mode(&self) -> TlsMode {
+        let tls = lock(&self.0.tls);
+        tls.tracker.caller_mode(tls.current_now())
+    }
+
+    /// The pod ports open to plain connections in `strict` mode (spec §7.13, MTL-42).
+    pub fn plain_ports(&self) -> Vec<u16> {
+        lock(&self.0.tls).plain_ports.clone()
+    }
+
+    /// Replaces the monotonic clock used for TLS mode transition grace windows.
+    pub fn with_tls_clock(&self, clock: Arc<dyn Fn() -> Duration + Send + Sync>) {
+        lock(&self.0.tls).clock = Some(clock);
+    }
+
     /// Holds `view` as pulled now, whatever it replaces.
     pub fn hold(&self, view: View, etag: &str) {
-        self.install(Arc::new(view), etag, Instant::now(), "pull");
+        let _ = self.install(Arc::new(view), etag, Instant::now(), "pull");
     }
 
     /// Whether `view` has a lower generation than the view held for an object both know. The keys
@@ -772,15 +849,50 @@ impl MeshState {
     }
 
     /// Applies a pulled view unless it is older than the one held (design §4.3).
-    pub(crate) fn offer(&self, view: Arc<View>, etag: &str) -> bool {
+    /// Returns the effective view installed (which keeps format-2 fields when merging format 1).
+    pub(crate) fn offer(&self, view: Arc<View>, etag: &str) -> Option<Arc<View>> {
         if self.regresses(&view) {
-            return false;
+            return None;
         }
-        self.install(view, etag, Instant::now(), "pull");
-        true
+        Some(self.install(view, etag, Instant::now(), "pull"))
     }
 
-    fn install(&self, view: Arc<View>, etag: &str, contact: Instant, source: &'static str) {
+    fn install(
+        &self,
+        view: Arc<View>,
+        etag: &str,
+        contact: Instant,
+        source: &'static str,
+    ) -> Arc<View> {
+        let view = {
+            let mut tls = lock(&self.0.tls);
+            if view.format == FORMAT_2 {
+                let parsed_mode = view
+                    .tls
+                    .as_ref()
+                    .and_then(|t| t.mode.parse::<TlsMode>().ok());
+                let ports = view
+                    .tls
+                    .as_ref()
+                    .map(|t| t.plain_ports.clone())
+                    .unwrap_or_default();
+                tls.plain_ports = ports;
+                tls.last_v2 = Some(view.clone());
+                if source == "state" {
+                    tls.tracker = ModeTracker::new(tls.start_mode, parsed_mode);
+                } else if let Some(mode) = parsed_mode {
+                    let now = tls.now();
+                    tls.tracker.apply_view(mode, now, false);
+                }
+                view
+            } else if view.format == FORMAT
+                && let Some(prev_v2) = tls.last_v2.as_ref()
+            {
+                Arc::new(merge_format1_onto_format2(&view, prev_v2))
+            } else {
+                view
+            }
+        };
         self.router().apply(&view);
         let table = Arc::new(Table::build_routed(&view, self.router()));
         let (services, endpoints) = (view.services.len(), view.endpoint_count());
@@ -807,7 +919,7 @@ impl MeshState {
             .endpoints
             .set(i64::try_from(endpoints).unwrap_or(i64::MAX));
         let previous = lock(&self.0.held).replace(Held {
-            view,
+            view: view.clone(),
             etag: etag.to_string(),
             unquoted_etag: Arc::from(etag.trim_matches('"')),
         });
@@ -826,6 +938,7 @@ impl MeshState {
             source,
             "mesh view applied"
         );
+        view
     }
 
     /// A `304`, or the same view again: the view held is fresh.

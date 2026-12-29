@@ -6,9 +6,11 @@
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 use mimic_core::asset::subdomain;
 use mimic_core::gateway::GATEWAY_LABEL;
-use mimic_core::inject::{APPLICATION_MARK, PLAIN_PROBES_ANNOTATION, RECEIVER_MARK, excluded};
+use mimic_core::inject::{
+    APPLICATION_MARK, INJECTED_ANNOTATION, PLAIN_PROBES_ANNOTATION, RECEIVER_MARK, excluded,
+};
 use mimic_core::mesh::application::{
-    DEPLOYMENT_HASH_LABEL, ROLLOUT_HASH_LABEL, controller_of, gateway_application,
+    DEPLOYMENT_HASH_LABEL, ROLLOUT_HASH_LABEL, controller_of, gateway_application, without_hash,
 };
 
 use super::convert::{Key, key};
@@ -46,6 +48,10 @@ pub struct Pod {
     pub rollout_hash: Option<String>,
     /// The label `mimic.platform.io/gateway`.
     pub gateway: Option<String>,
+    /// Whether `mimic.platform.io/injected` is present and non-empty (#966).
+    pub injected: bool,
+    /// Deployment name derived from a controlling `ReplicaSet` owner and `pod-template-hash` (#966).
+    pub deployment: Option<String>,
 }
 
 impl Pod {
@@ -117,6 +123,15 @@ pub(super) fn convert(meta: &ObjectMeta, controller_namespace: &str) -> Option<(
     let checked = !excluded(&key.0, controller_namespace);
     let label = |name: &str| meta.labels.as_ref()?.get(name).cloned();
     let annotation = |name: &str| meta.annotations.as_ref()?.get(name);
+    let owner = controller_of(meta).and_then(owner);
+    let template_hash = label(DEPLOYMENT_HASH_LABEL);
+    let deployment = owner
+        .as_ref()
+        .filter(|o| o.kind == OwnerKind::ReplicaSet)
+        .zip(template_hash.as_deref())
+        .and_then(|(o, hash)| without_hash(&o.name, hash))
+        .filter(|name| subdomain(name))
+        .map(str::to_string);
     let pod = Pod {
         uid: meta.uid.clone().filter(|uid| !uid.is_empty())?,
         created: meta
@@ -129,10 +144,12 @@ pub(super) fn convert(meta: &ObjectMeta, controller_namespace: &str) -> Option<(
         receiver: label(RECEIVER_MARK).filter(|_| checked),
         plain_probes: annotation(PLAIN_PROBES_ANNOTATION)
             .map(|list| list[..list.floor_char_boundary(PLAIN_PROBES_MAX)].to_string()),
-        owner: controller_of(meta).and_then(owner),
-        template_hash: label(DEPLOYMENT_HASH_LABEL),
+        owner,
+        template_hash,
         rollout_hash: label(ROLLOUT_HASH_LABEL),
         gateway: label(GATEWAY_LABEL),
+        injected: annotation(INJECTED_ANNOTATION).is_some_and(|v| !v.is_empty()),
+        deployment,
     };
     Some((key, pod))
 }

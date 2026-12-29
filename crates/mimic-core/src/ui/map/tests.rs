@@ -707,6 +707,7 @@ fn exp_18_endpoint_slice_pod_ip_resolves_to_service_and_deployment() {
             serving: true,
             terminating: false,
             zone: None,
+            pod: None,
         }],
     };
     let mut headless = service("default", "frontend", "");
@@ -772,6 +773,7 @@ fn exp_18_proxy_forwarded_host_resolves_via_origin_dst() {
                 serving: true,
                 terminating: false,
                 zone: None,
+                pod: None,
             }],
         }],
         ..Snapshot::default()
@@ -894,6 +896,7 @@ fn exp_18_nonexistent_svc_not_confirmed_and_proxy_host_distinct() {
                 serving: true,
                 terminating: false,
                 zone: None,
+                pod: None,
             }],
         }],
         ..Snapshot::default()
@@ -1105,6 +1108,7 @@ fn exp_21_two_pod_ips_of_same_service_resolve_once() {
                     serving: true,
                     terminating: false,
                     zone: None,
+                    pod: None,
                 },
                 Endpoint {
                     ip: "10.244.1.11".into(),
@@ -1112,6 +1116,7 @@ fn exp_21_two_pod_ips_of_same_service_resolve_once() {
                     serving: true,
                     terminating: false,
                     zone: None,
+                    pod: None,
                 },
             ],
         }],
