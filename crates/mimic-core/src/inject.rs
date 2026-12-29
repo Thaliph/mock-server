@@ -2316,6 +2316,7 @@ mod tests {
     fn mesh_cfg() -> InjectConfig {
         InjectConfig {
             mesh: true,
+            mesh_env: vec![("MIMIC_MESH".into(), "on".into())],
             ..cfg()
         }
     }
@@ -2339,9 +2340,17 @@ mod tests {
         annotations.insert(key.into(), value.into());
     }
 
-    fn with_sidecar(mut p: Pod) -> Pod {
+    fn with_sidecar(p: Pod) -> Pod {
+        with_sidecar_env(
+            p,
+            json!([{"name": "MIMIC_MESH", "value": "on"}, {"name": "MIMIC_MESH_TLS", "value": "off"}]),
+        )
+    }
+
+    fn with_sidecar_env(mut p: Pod, env: Value) -> Pod {
         spec(&mut p).init_containers = Some(vec![Container {
             name: SIDECAR_NAME.into(),
+            env: serde_json::from_value(env).unwrap(),
             ..Default::default()
         }]);
         p
@@ -2787,6 +2796,52 @@ mod tests {
             doc["metadata"]["labels"].get(RECEIVER_MARK).is_none(),
             "mesh off must add no receiver mark"
         );
+    }
+
+    #[test]
+    fn mtl_35_inj_02_only_a_sidecar_that_reads_mesh_connections_gets_the_receiver_mark() {
+        let on = json!({"name": "MIMIC_MESH", "value": "on"});
+        let off = json!({"name": "MIMIC_MESH", "value": "off"});
+        let bare = json!({"name": "MIMIC_MESH"});
+        let from = json!({"name": "MIMIC_MESH", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}});
+        let tls = json!({"name": "MIMIC_MESH_TLS", "value": "off"});
+        for (case, env, receives) in [
+            ("this version", json!([on, tls]), true),
+            (
+                "a mode with no value",
+                json!([{"name": "MIMIC_MESH_TLS"}, on]),
+                true,
+            ),
+            ("an older sidecar", json!([on]), false),
+            ("no variable", json!([]), false),
+            ("no list", Value::Null, false),
+            ("the mesh off", json!([off, tls]), false),
+            ("no switch", json!([tls]), false),
+            ("a switch with no value", json!([bare, tls]), false),
+            ("a switch with a reference", json!([from, tls]), false),
+            ("the last switch is off", json!([on, tls, off]), false),
+        ] {
+            for before in [None, Some("1"), Some("2")] {
+                let mut p = with_sidecar_env(pod(), env.clone());
+                if let Some(value) = before {
+                    label(&mut p, RECEIVER_MARK, value);
+                }
+                for skipped in [None, Some(SkipReason::Unavailable)] {
+                    let (_, doc) = applied(&p, &uninjected_patch(&p, skipped, true));
+                    let got = doc["metadata"]["labels"].get(RECEIVER_MARK);
+                    let want = receives.then(|| json!("1"));
+                    assert_eq!(got, want.as_ref(), "{case}, before: {before:?}");
+                    // The certificate route needs this mark in each sidecar of the mesh.
+                    assert_eq!(doc["metadata"]["annotations"][APPLICATION_MARK], "shop-api");
+                }
+            }
+        }
+        // A container of the app with the two variables is not the sidecar.
+        let mut p = with_sidecar_env(pod(), Value::Null);
+        spec(&mut p).containers[0].env = serde_json::from_value(json!([on, tls])).unwrap();
+        label(&mut p, RECEIVER_MARK, "1");
+        let (_, doc) = applied(&p, &uninjected_patch(&p, None, true));
+        assert_eq!(doc["metadata"]["labels"].get(RECEIVER_MARK), None);
     }
 
     #[test]

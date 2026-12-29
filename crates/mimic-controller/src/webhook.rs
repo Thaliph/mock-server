@@ -499,7 +499,7 @@ pub(crate) mod tests {
                 sidecar_log: "info".into(),
                 controller_url: "https://mimic.mimic-system.svc:8444".into(),
                 load_enabled: false,
-                mesh_env: Vec::new(),
+                mesh_env: vec![("MIMIC_MESH".into(), if mesh { "on" } else { "off" }.into())],
                 mesh,
             },
             cache: Arc::new(cache),
@@ -1761,7 +1761,9 @@ pub(crate) mod tests {
         }
         // A copy that kept its sidecar gets both marks of its own application.
         let mut copy = with_marks(pod());
-        copy["spec"]["initContainers"] = json!([{"name": "mimic-sidecar"}]);
+        copy["spec"]["initContainers"] = json!([{"name": "mimic-sidecar", "env": [
+            {"name": "MIMIC_MESH", "value": "on"}, {"name": "MIMIC_MESH_TLS", "value": "off"},
+        ]}]);
         let (_, patched) = marks_of(path, &copy, true, true).await;
         assert_eq!(
             patched["metadata"]["annotations"][MARK], "shop",
@@ -1771,6 +1773,11 @@ pub(crate) mod tests {
             patched["metadata"]["labels"][RECEIVER], "1",
             "copy keeps receiver mark 1"
         );
+        // A copy with a sidecar that cannot read mesh connections has the application mark only.
+        copy["spec"]["initContainers"] = json!([{"name": "mimic-sidecar"}]);
+        let (_, patched) = marks_of(path, &copy, true, true).await;
+        assert_eq!(patched["metadata"]["annotations"][MARK], "shop");
+        assert_eq!(patched["metadata"]["labels"].get(RECEIVER), None);
         // Without a mark, the webhook does not write one: the pod is out of scope.
         let mut unmarked = pod();
         unmarked["spec"]["initContainers"] = json!([{"name": "mimic-sidecar"}]);
