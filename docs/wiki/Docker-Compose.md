@@ -16,7 +16,8 @@ You do not change your services or your compose file. You add a second compose f
 >   firewall rules exist only in the network namespace of the service that you select, and they go away with it.
 > - **One container for each selected service, the holder, has the capability `NET_ADMIN`,** to write these rules. It
 >   removes its capabilities after that. No container is `privileged`, and none gets the socket of Docker or Podman.
-> - **It opens one port:** `127.0.0.1:8080`, the UI, with no password. The ports of your
+> - **It opens one port:** `127.0.0.1:8080`, the UI, with no password. The optional graphs open `127.0.0.1:3000`, also
+>   with no password. The ports of your
 >   service stay as you write them: mimic does not limit or open them.
 > - **With Docker, each local user of the machine can read, change and delete the recordings,** at the address of the
 >   Valkey container, also without the right to run `docker`. Do not use this mode on a shared machine.
@@ -47,7 +48,7 @@ mimic adds these containers to the project. In this list, `front` is the service
 | Linux on `amd64` with Docker Engine, or with rootless Podman 6 or later | Docker Engine 29.10, Podman 6.2.1 |
 | Docker Compose 2.24.4 or later (also with Podman) | 5.8.1 |
 | `git`, `curl` and `jq` for the commands of this page | |
-| The port 8080 of `localhost` is free, and 8000 for the example | |
+| The port 8080 of `localhost` is free, 8000 for the example, and 3000 for the [graphs](#graphs-over-time-optional) | |
 
 **Not supported:** Docker Desktop, macOS, Windows, rootful Podman, Podman before version 6 and `podman-compose` (the
 Python tool). mimic images for `arm64` exist, but no test of this page runs on `arm64`.
@@ -199,7 +200,7 @@ container:<id>
 | `discovery` | The controller did not read your change: see [The workloads file](#the-workloads-file). |
 | The second line does not begin with `container:` | The service runs without mimic. Do step 3, then `docker compose up -d --wait`. |
 
-**6. To remove mimic,** stop the project, start it without the override file, and delete the volumes of mimic. The volumes
+**6. To remove mimic,** first [remove the graphs](#graphs-over-time-optional) if you added them. Then stop the project, start it without the override file, and delete the volumes of mimic. The volumes
 of your services stay. Here `myapp` is the name of the project: `docker compose ls` shows it.
 
 ```bash
@@ -289,6 +290,73 @@ curl -fsS http://localhost:8000/front/provider/rates/1
 sed -i 's/"mode": "mock"/"mode": "discovery"/' mimic/workloads.json
 docker compose down
 echo 'COMPOSE_FILE=compose.yaml:compose.mimic.yaml' > .env
+docker compose up -d --wait
+```
+
+## Graphs over time (optional)
+
+The UI shows the APIs and the totals. To see how the calls change with time, add Prometheus and Grafana. They need about
+300 MB of memory, and the download of their images is about 600 MB.
+
+> **Warning:** Grafana has no password. It is open on `localhost` only, and a reader cannot change the dashboards. Each user of the
+> machine can read it. It shows the names of the hosts that your services call, and counts. It shows no path and no body.
+
+**In the example,** add the third file to `.env`, then start the project again:
+
+```bash
+sed -i '/^COMPOSE_FILE=/s/$/:compose.mimic-monitoring.yaml/' .env
+docker compose up -d --wait
+```
+
+**In your project,** first copy the files. Replace `api` with the name of your service, as in
+[Add mimic to your project](#add-mimic-to-your-project):
+
+```bash
+cp -R "$MIMIC/examples/docker-compose/compose.mimic-monitoring.yaml" "$MIMIC/examples/docker-compose/mimic-monitoring" .
+cp -R "$MIMIC/deploy/helm/mimic/dashboards" mimic-monitoring/
+sed -i -e 's/front/api/g' -e 's#\.\./\.\./deploy/helm/mimic/dashboards#./mimic-monitoring/dashboards#' \
+  compose.mimic-monitoring.yaml mimic-monitoring/prometheus.yml
+sed -i '/^COMPOSE_FILE=/s/$/:compose.mimic-monitoring.yaml/' .env
+docker compose up -d --wait
+```
+
+Open <http://localhost:3000>. After some calls, the home page answers these questions, for all your services:
+
+| Question | Panel |
+|---|---|
+| Does mimic see my service? | **Proxy of each service**: `DOWN` means that its calls are refused |
+| Are the answers real or from the mock? | **Mode**. A purple line marks each change of the mode on the graphs |
+| Does something fail, and where? | **Failed calls**, then **Errors of each dependency** |
+| Which dependency is slow? | **Dependency response time** |
+| Does the recording have all the calls? | **Not recorded**: the calls that got `599` in `mock` |
+
+The menu **More detail** opens the other dashboards. The words *deployment* and *pod* there are the name of your service.
+Grafana shows counts, not single calls. To see the path of each call that the mock does not know (replace `front` with the
+name of your service):
+
+```bash
+docker compose logs --no-log-prefix front-mimic \
+  | jq -r 'select(.mock == "miss") | "\(.timestamp) \(.method) \(.authority)\(.path) \(.mock_miss)"'
+```
+
+For a second service, add its network `<svc>-mimic` to `mimic-prometheus` in `compose.mimic-monitoring.yaml`, and
+`<svc>-mimic-pod:15100` to the first list of `mimic-monitoring/prometheus.yml`. Then do
+`docker compose up -d --force-recreate mimic-prometheus`.
+
+If the port 3000 is not free, change it in `ports` and in `GF_SERVER_ROOT_URL`, for example to `127.0.0.1:13000:3000` and
+`http://localhost:13000/`. Prometheus keeps 7 days.
+
+If you copied `compose.mimic.yaml` before this file existed, add the line `MIMIC_EXCLUDE_INBOUND_PORTS: "15100"` below
+`MIMIC_REDIRECT_ACTION`. Without it, `GET /metrics` appears in the APIs of your service. Then do `docker compose down` and
+`docker compose up -d --wait`.
+
+**To remove the graphs** and keep mimic (here `myapp` is the name of the project):
+
+```bash
+docker compose down
+sed -i 's/:compose.mimic-monitoring.yaml//' .env
+docker volume rm myapp_mimic-prometheus
+rm -r compose.mimic-monitoring.yaml mimic-monitoring
 docker compose up -d --wait
 ```
 
@@ -408,6 +476,7 @@ entries of the variable and of the file add up. The same is true for `tls.exclud
 
 ## Logs, metrics and APIs for a program
 
+For graphs, see [Graphs over time](#graphs-over-time-optional).
 [Read the telemetry](Monitoring#read-the-telemetry) has the commands for the logs, the metrics, the health and the
 discovered APIs, also for Docker Compose. Open <http://localhost:8080/ui/map> to see the graph of calls between
 services. Access logs are on by default; confirm that traffic crosses the sidecar of `front` with:

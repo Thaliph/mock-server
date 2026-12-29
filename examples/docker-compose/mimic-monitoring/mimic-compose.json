@@ -1,0 +1,878 @@
+{
+ "id": null,
+ "uid": "mimic-compose",
+ "title": "Mimic / Docker Compose",
+ "tags": [
+  "mimic"
+ ],
+ "editable": false,
+ "schemaVersion": 41,
+ "graphTooltip": 1,
+ "refresh": "10s",
+ "time": {
+  "from": "now-15m",
+  "to": "now"
+ },
+ "links": [
+  {
+   "type": "link",
+   "title": "APIs and map (mimic UI)",
+   "url": "http://localhost:8080/ui/map",
+   "icon": "external link",
+   "targetBlank": true,
+   "tooltip": "The recorded APIs and the graph of the calls"
+  },
+  {
+   "type": "dashboards",
+   "title": "More detail",
+   "tags": [
+    "mimic"
+   ],
+   "asDropdown": true,
+   "keepTime": true,
+   "includeVars": false
+  }
+ ],
+ "templating": {
+  "list": [
+   {
+    "name": "service",
+    "label": "Service",
+    "type": "query",
+    "datasource": {
+     "type": "prometheus",
+     "uid": "mimic-prometheus"
+    },
+    "query": {
+     "query": "label_values(up{job=\"mimic-sidecar\"}, deployment)",
+     "refId": "service"
+    },
+    "definition": "label_values(up{job=\"mimic-sidecar\"}, deployment)",
+    "refresh": 2,
+    "sort": 1,
+    "multi": true,
+    "includeAll": true,
+    "allValue": ".*",
+    "current": {
+     "text": "All",
+     "value": "$__all"
+    }
+   }
+  ]
+ },
+ "annotations": {
+  "list": [
+   {
+    "name": "Mode switch",
+    "datasource": {
+     "type": "prometheus",
+     "uid": "mimic-prometheus"
+    },
+    "enable": true,
+    "iconColor": "purple",
+    "expr": "sum by (deployment, to) (increase(mimic_mock_mode_switches_total{job=\"mimic-sidecar\"}[1m])) > 0",
+    "step": "15s",
+    "titleFormat": "{{deployment}} is now in {{to}}"
+   }
+  ]
+ },
+ "panels": [
+  {
+   "id": 1,
+   "type": "stat",
+   "title": "Proxy of each service",
+   "description": "UP: mimic sees the traffic of the service. DOWN: the sidecar does not answer, so the calls of the service are refused.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "mimic-prometheus"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 0,
+    "w": 8,
+    "h": 4
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 1
+       }
+      ]
+     },
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "0": {
+         "text": "DOWN",
+         "color": "red",
+         "index": 0
+        },
+        "1": {
+         "text": "UP",
+         "color": "green",
+         "index": 1
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "textMode": "value_and_name",
+    "justifyMode": "center",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "mimic-prometheus"
+     },
+     "editorMode": "code",
+     "expr": "max by (deployment) (up{job=\"mimic-sidecar\", deployment=~\"$service\"})",
+     "legendFormat": "{{deployment}}",
+     "refId": "A",
+     "range": true
+    }
+   ]
+  },
+  {
+   "id": 2,
+   "type": "stat",
+   "title": "Mode",
+   "description": "discovery: mimic records the calls. mock: mimic answers the outbound calls from the recording. none: mimic does not record.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "mimic-prometheus"
+   },
+   "gridPos": {
+    "x": 8,
+    "y": 0,
+    "w": 6,
+    "h": 4
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "blue",
+        "value": null
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "textMode": "name",
+    "justifyMode": "center",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "mimic-prometheus"
+     },
+     "editorMode": "code",
+     "expr": "max by (deployment, mode) (mimic_mode{job=\"mimic-sidecar\", deployment=~\"$service\"} == 1)",
+     "legendFormat": "{{deployment}}: {{mode}}",
+     "refId": "A",
+     "instant": true
+    }
+   ]
+  },
+  {
+   "id": 3,
+   "type": "stat",
+   "title": "Failed calls",
+   "description": "The share of the calls, in and out, with a status 5xx or with no answer, over the time range. In mock, a call that is not in the recording counts too: it gets 599. If Prometheus started after mimic, the earlier calls count too.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "mimic-prometheus"
+   },
+   "gridPos": {
+    "x": 14,
+    "y": 0,
+    "w": 5,
+    "h": 4
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 0.01
+       },
+       {
+        "color": "red",
+        "value": 0.05
+       }
+      ]
+     },
+     "decimals": 1,
+     "noValue": "no call yet"
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "textMode": "value",
+    "justifyMode": "center",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "mimic-prometheus"
+     },
+     "editorMode": "code",
+     "expr": "(sum((increase(mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", status_class=~\"5xx|none\"}[$__range]) + (min_over_time(mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", status_class=~\"5xx|none\"}[$__range]) unless mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", status_class=~\"5xx|none\"} offset $__range)) or increase(mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", status_class=~\"5xx|none\"}[$__range]) or (mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", status_class=~\"5xx|none\"} unless mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", status_class=~\"5xx|none\"} offset $__range)) or vector(0)) / (sum((increase(mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\"}[$__range]) + (min_over_time(mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\"}[$__range]) unless mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\"} offset $__range)) or increase(mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\"}[$__range]) or (mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\"} unless mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\"} offset $__range)) > 0)",
+     "legendFormat": "",
+     "refId": "A",
+     "instant": true
+    }
+   ]
+  },
+  {
+   "id": 4,
+   "type": "stat",
+   "title": "Not recorded",
+   "description": "In mock: the calls that mimic could not answer, over the time range. The service got the status 599. If Prometheus started after mimic, the earlier calls count too. The access log of the sidecar has the path of each one.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "mimic-prometheus"
+   },
+   "gridPos": {
+    "x": 19,
+    "y": 0,
+    "w": 5,
+    "h": 4
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 0.5
+       }
+      ]
+     },
+     "decimals": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "colorMode": "background",
+    "graphMode": "none",
+    "textMode": "value",
+    "justifyMode": "center",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "mimic-prometheus"
+     },
+     "editorMode": "code",
+     "expr": "sum((increase(mimic_mock_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", result=\"miss\"}[$__range]) + (min_over_time(mimic_mock_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", result=\"miss\"}[$__range]) unless mimic_mock_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", result=\"miss\"} offset $__range)) or increase(mimic_mock_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", result=\"miss\"}[$__range]) or (mimic_mock_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", result=\"miss\"} unless mimic_mock_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", result=\"miss\"} offset $__range)) or vector(0)",
+     "legendFormat": "",
+     "refId": "A",
+     "instant": true
+    }
+   ]
+  },
+  {
+   "id": 5,
+   "type": "timeseries",
+   "title": "Calls to your services, by status",
+   "description": "The calls that the selected services receive. none: no answer.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "mimic-prometheus"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 4,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "reqps",
+     "color": {
+      "mode": "palette-classic"
+     },
+     "custom": {
+      "drawStyle": "line",
+      "fillOpacity": 10,
+      "lineWidth": 2,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "2xx"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "green"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "3xx"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "blue"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "4xx"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "orange"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "5xx"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "red"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "none"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "purple"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "mimic-prometheus"
+     },
+     "editorMode": "code",
+     "expr": "sum by (status_class) (rate(mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", direction=\"inbound\"}[$__rate_interval]))",
+     "legendFormat": "{{status_class}}",
+     "refId": "A",
+     "range": true
+    }
+   ]
+  },
+  {
+   "id": 6,
+   "type": "timeseries",
+   "title": "Response time of your services",
+   "description": "p50: half of the answers are faster. p99: 1 answer of 100 is slower.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "mimic-prometheus"
+   },
+   "gridPos": {
+    "x": 12,
+    "y": 4,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "color": {
+      "mode": "palette-classic"
+     },
+     "custom": {
+      "drawStyle": "line",
+      "fillOpacity": 10,
+      "lineWidth": 2,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "mimic-prometheus"
+     },
+     "editorMode": "code",
+     "expr": "histogram_quantile(0.5, sum by (le, deployment) (rate(mimic_http_request_duration_seconds_bucket{job=\"mimic-sidecar\", deployment=~\"$service\", direction=\"inbound\"}[$__rate_interval])))",
+     "legendFormat": "{{deployment}} p50",
+     "refId": "A",
+     "range": true
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "mimic-prometheus"
+     },
+     "editorMode": "code",
+     "expr": "histogram_quantile(0.99, sum by (le, deployment) (rate(mimic_http_request_duration_seconds_bucket{job=\"mimic-sidecar\", deployment=~\"$service\", direction=\"inbound\"}[$__rate_interval])))",
+     "legendFormat": "{{deployment}} p99",
+     "refId": "B",
+     "range": true
+    }
+   ]
+  },
+  {
+   "id": 7,
+   "type": "timeseries",
+   "title": "Calls to each dependency",
+   "description": "The HTTP and gRPC calls that the selected services make, by destination.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "mimic-prometheus"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 12,
+    "w": 8,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "reqps",
+     "color": {
+      "mode": "palette-classic"
+     },
+     "custom": {
+      "drawStyle": "line",
+      "fillOpacity": 10,
+      "lineWidth": 2,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "mimic-prometheus"
+     },
+     "editorMode": "code",
+     "expr": "sum by (deployment, authority) (rate(mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", direction=\"outbound\"}[$__rate_interval]))",
+     "legendFormat": "{{deployment}} to {{authority}}",
+     "refId": "A",
+     "range": true
+    }
+   ]
+  },
+  {
+   "id": 8,
+   "type": "timeseries",
+   "title": "Dependency response time (p99)",
+   "description": "1 answer of 100 is slower. In mock, this is the time of the mock.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "mimic-prometheus"
+   },
+   "gridPos": {
+    "x": 8,
+    "y": 12,
+    "w": 8,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "color": {
+      "mode": "palette-classic"
+     },
+     "custom": {
+      "drawStyle": "line",
+      "fillOpacity": 10,
+      "lineWidth": 2,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "mimic-prometheus"
+     },
+     "editorMode": "code",
+     "expr": "histogram_quantile(0.99, sum by (le, authority) (rate(mimic_http_request_duration_seconds_bucket{job=\"mimic-sidecar\", deployment=~\"$service\", direction=\"outbound\"}[$__rate_interval])))",
+     "legendFormat": "{{authority}}",
+     "refId": "A",
+     "range": true
+    }
+   ]
+  },
+  {
+   "id": 9,
+   "type": "timeseries",
+   "title": "Errors of each dependency",
+   "description": "The number of answers 4xx and 5xx, and of calls with no answer, in the last seconds before each point. An empty graph is good.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "mimic-prometheus"
+   },
+   "gridPos": {
+    "x": 16,
+    "y": 12,
+    "w": 8,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "color": {
+      "mode": "palette-classic"
+     },
+     "custom": {
+      "drawStyle": "line",
+      "fillOpacity": 10,
+      "lineWidth": 2,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0,
+     "decimals": 0,
+     "noValue": "no error"
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "mimic-prometheus"
+     },
+     "editorMode": "code",
+     "expr": "sum by (authority, status_class) ((mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", direction=\"outbound\", status_class=~\"4xx|5xx|none\"} unless mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", direction=\"outbound\", status_class=~\"4xx|5xx|none\"} offset $__rate_interval) and on (instance) (up{job=\"mimic-sidecar\", deployment=~\"$service\"} offset $__rate_interval == 1) or increase(mimic_http_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\", direction=\"outbound\", status_class=~\"4xx|5xx|none\"}[$__rate_interval])) > 0",
+     "legendFormat": "{{authority}} {{status_class}}",
+     "refId": "A",
+     "range": true
+    }
+   ]
+  },
+  {
+   "id": 10,
+   "type": "timeseries",
+   "title": "Answers of the mock",
+   "description": "Only in mock. The number of answers in the last seconds before each point. miss: the call is not in the recording. The other names say how close the recorded call is.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "mimic-prometheus"
+   },
+   "gridPos": {
+    "x": 0,
+    "y": 20,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "color": {
+      "mode": "palette-classic"
+     },
+     "custom": {
+      "drawStyle": "line",
+      "fillOpacity": 10,
+      "lineWidth": 2,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0,
+     "decimals": 0,
+     "noValue": "no service is in mock"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "miss"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "red"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "exact"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "green"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "mimic-prometheus"
+     },
+     "editorMode": "code",
+     "expr": "sum by (result) ((mimic_mock_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\"} unless mimic_mock_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\"} offset $__rate_interval) and on (instance) (up{job=\"mimic-sidecar\", deployment=~\"$service\"} offset $__rate_interval == 1) or increase(mimic_mock_requests_total{job=\"mimic-sidecar\", deployment=~\"$service\"}[$__rate_interval]))",
+     "legendFormat": "{{result}}",
+     "refId": "A",
+     "range": true
+    }
+   ]
+  },
+  {
+   "id": 11,
+   "type": "timeseries",
+   "title": "Time that mimic adds to a call (p99)",
+   "description": "The cost of the proxy, without the time of the service or of the dependency.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "mimic-prometheus"
+   },
+   "gridPos": {
+    "x": 12,
+    "y": 20,
+    "w": 12,
+    "h": 8
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "color": {
+      "mode": "palette-classic"
+     },
+     "custom": {
+      "drawStyle": "line",
+      "fillOpacity": 10,
+      "lineWidth": 2,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "min": 0
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "mimic-prometheus"
+     },
+     "editorMode": "code",
+     "expr": "histogram_quantile(0.99, sum by (le, direction) (rate(mimic_proxy_overhead_seconds_bucket{job=\"mimic-sidecar\", deployment=~\"$service\", direction=~\"inbound|outbound\"}[$__rate_interval])))",
+     "legendFormat": "{{direction}}",
+     "refId": "A",
+     "range": true
+    }
+   ]
+  }
+ ]
+}

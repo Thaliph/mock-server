@@ -1,0 +1,10 @@
+apiVersion: 1
+datasources:
+  - name: mimic-prometheus
+    uid: mimic-prometheus
+    type: prometheus
+    access: proxy
+    url: http://mimic-prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData: {timeInterval: 5s}         # the scrape_interval of prometheus.yml
