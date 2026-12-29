@@ -38,6 +38,7 @@ GATES = [
     "gate_docs",
     "gate_chart",
     "gate_trivy_config",
+    "gate_chart_images",
     "gate_image",
     "gate_e2e",
     "gate_e2e_load",
@@ -237,7 +238,7 @@ class Fnd10Classification(unittest.TestCase):
         # e2e deploys the chart with the images, so a chart change needs both.
         r = run(["deploy/helm/mimic/values.yaml"])
         self.assertFalse(r["full"])
-        self.assertTrue(on(r, "docs", "chart", "trivy_config", "image", "e2e", "e2e_load", "e2e_autoscaling"))
+        self.assertTrue(on(r, "docs", "chart", "trivy_config", "chart_images", "image", "e2e", "e2e_load", "e2e_autoscaling"))
         self.assertFalse(r["gate_lint"])
         self.assertFalse(r["gate_test"])
         self.assertFalse(r["gate_security"])
@@ -592,7 +593,7 @@ class OptInE2E(unittest.TestCase):
 
     def test_fnd_10_routine_helm_pr_skips_e2e_and_keeps_chart_trivy(self):
         r = run(["deploy/helm/mimic/values.yaml"], run_e2e=False)
-        self.assertTrue(on(r, "docs", "chart", "trivy_config"))
+        self.assertTrue(on(r, "docs", "chart", "trivy_config", "chart_images"))
         r_e2e = run(["deploy/helm/mimic/values.yaml"], run_e2e=True)
         for gate in ("image", "e2e", "e2e_load", "e2e_autoscaling"):
             self.assertTrue(r_e2e[f"gate_{gate}"], f"expected gate_{gate} enabled with run-e2e")
@@ -604,6 +605,42 @@ class OptInE2E(unittest.TestCase):
                 self.assertTrue(r["gate_image"], f"{path} must still build and Trivy-scan")
                 self.assertFalse(r["gate_e2e"], f"{path} skips cluster e2e without run-e2e")
                 self.assertFalse(r["gate_e2e_compose"], f"{path} skips compose e2e without run-e2e")
+
+    def test_fnd_10_the_images_of_the_chart_are_scanned_when_a_pin_or_an_exception_changes(self):
+        for path in ("images/Dockerfile", "images/trivyignore.yaml", "deploy/helm/mimic/values.yaml"):
+            with self.subTest(path=path):
+                self.assertTrue(run([path], run_e2e=False)["gate_chart_images"])
+        for path in ("images/valkey/Dockerfile", "Dockerfile", "deploy/helm/mimic/templates/grafana.yaml", ".trivyignore.yaml"):
+            with self.subTest(path=path):
+                self.assertFalse(run([path], run_e2e=False)["gate_chart_images"])
+        self.assertTrue(plan.classify("schedule", [])["gate_chart_images"])
+
+    def test_fnd_10_chart_images_scans_each_image_of_another_project_in_the_values(self):
+        text = CI_YML.read_text(encoding="utf-8")
+        job = job_block(text, "chart-images")
+        stages = re.search(r"stage: \[(.*)\]", job).group(1).split(", ")
+        # The images of values.yaml, without those that this project publishes (the job `image` scans these).
+        values = (ROOT / "deploy/helm/mimic/values.yaml").read_text(encoding="utf-8")
+        used = {r for r in re.findall(r"repository: (\S+)", values) if not r.startswith("ghcr.io/thaliph/")}
+        pins = dict(re.findall(r"^FROM (\S+?):\S+ AS (\S+)$", (ROOT / "images/Dockerfile").read_text(encoding="utf-8"), re.M))
+        self.assertEqual(sorted(stages), sorted(pins[r] for r in used))
+        self.assertIn("trivyignores: images/trivyignore.yaml", job)
+        self.assertIn('exit-code: "1"', job)
+        self.assertRegex(job, r"(?m)^ +severity: HIGH,CRITICAL$")
+        self.assertRegex(job, r"(?m)^ +ignore-unfixed: true$")
+        ci_ok = job_block(text, "ci-ok")
+        self.assertIn('check chart-images "$CHART_IMAGES" "$GATE_CHART_IMAGES"', ci_ok)
+        self.assertRegex(ci_ok, r"needs:[^\]]*\bchart-images\b")
+
+    def test_fnd_10_each_exception_of_the_chart_images_has_a_reason_and_an_end_date(self):
+        text = (ROOT / "images/trivyignore.yaml").read_text(encoding="utf-8")
+        entries = re.split(r"^  - id: ", text, flags=re.M)[1:]
+        self.assertTrue(entries)
+        for entry in entries:
+            with self.subTest(id=entry.split("\n")[0]):
+                self.assertRegex(entry, r"(?m)^    expired_at: \d{4}-\d{2}-\d{2}$")
+                self.assertRegex(entry, r"(?m)^    statement: \S")
+                self.assertRegex(entry, r"(?m)^    purls:$")
 
     def test_fnd_10_vm_archive_inputs_still_run_without_run_e2e(self):
         for path in ("deploy/vm/mimic-sidecar.service", "scripts/build-external-archive.sh"):

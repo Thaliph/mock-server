@@ -218,14 +218,19 @@ impl View {
         Ok(view)
     }
 
-    /// Endpoints over all Services and ports (plus format-2 `identities` and `pending` entries).
+    /// What the bound on the endpoints counts: the endpoints of the Services, and the entries of
+    /// `identities` and `pending` of format 2 (spec §7.13 "Bounds").
     pub fn endpoint_count(&self) -> usize {
-        let svc: usize = self
-            .services
+        self.service_endpoint_count()
+            + identities_pending_count(self.identities.as_ref(), self.pending.as_ref())
+    }
+
+    /// The endpoints over all Services and ports (`mimic_mesh_view_endpoints`).
+    pub fn service_endpoint_count(&self) -> usize {
+        self.services
             .values()
             .map(ServiceView::endpoint_count)
-            .sum();
-        svc + identities_pending_count(self.identities.as_ref(), self.pending.as_ref())
+            .sum()
     }
 }
 

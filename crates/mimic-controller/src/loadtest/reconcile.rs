@@ -410,10 +410,19 @@ impl Reconciler {
                         .into_iter()
                         .map(|(reason, count)| (reason.to_string(), count))
                         .collect();
+                    let coverage = json!({
+                        "totalExchanges": planned.coverage.total_exchanges,
+                        "coveredExchanges": planned.coverage.covered_exchanges,
+                        "skippedExchanges": planned.coverage.skipped_exchanges,
+                        "coveragePermille": planned.coverage.coverage_permille,
+                        "coveragePercent": planned.coverage.coverage_percent,
+                        "skippedByReason": planned.coverage.skipped_by_reason,
+                    });
                     Some(Built {
                         json,
                         ports,
                         skipped,
+                        coverage,
                     })
                 })
                 .await
@@ -443,6 +452,7 @@ impl Reconciler {
                 "no endpoint of the report can be loaded",
             );
             status["skipped"] = json!(skipped);
+            status["coverage"] = built.coverage.clone();
             status["endTime"] = json!(rfc3339(now_ms));
             self.set_status(test, status).await;
             self.count("Failed", "NoEndpoints");
@@ -508,7 +518,7 @@ impl Reconciler {
         let (reason, message) = match admitted {
             Ok(()) => {
                 return self
-                    .start(test, ports, targets, &skipped, &ca, now_ms)
+                    .start(test, ports, targets, &skipped, &built.coverage, &ca, now_ms)
                     .await;
             }
             Err(AdmitError::Unavailable) => {
@@ -536,12 +546,14 @@ impl Reconciler {
     }
 
     /// Creates the NetworkPolicy and the Job of an admitted run (both idempotent).
+    #[allow(clippy::too_many_arguments)]
     async fn start(
         &self,
         test: &Test,
         ports: &[u16],
         targets: usize,
         skipped: &BTreeMap<&str, u64>,
+        coverage: &Value,
         ca: &str,
         now_ms: u64,
     ) {
@@ -591,6 +603,7 @@ impl Reconciler {
                 status["targets"] = json!(targets);
                 status["pods"] = json!(0);
                 status["skipped"] = json!(skipped);
+                status["coverage"] = coverage.clone();
                 self.with_state(&test.uid, |s| s.start_ms = Some(now_ms));
                 self.set_status(test, status).await;
                 if new {
@@ -976,7 +989,7 @@ impl Reconciler {
         status["startTime"] = test.status.get("startTime").cloned().unwrap_or(Value::Null);
         status["endTime"] = json!(rfc3339(now_ms));
         status["pods"] = json!(posts.len());
-        for field in ["targets", "skipped"] {
+        for field in ["targets", "skipped", "coverage"] {
             if let Some(value) = test.status.get(field) {
                 status[field] = value.clone();
             }
@@ -1008,7 +1021,7 @@ impl Reconciler {
         let mut status = status_of(phase, reason, "");
         status["startTime"] = test.status.get("startTime").cloned().unwrap_or(Value::Null);
         status["endTime"] = json!(rfc3339(end_ms));
-        for field in ["targets", "skipped"] {
+        for field in ["targets", "skipped", "coverage"] {
             if let Some(value) = test.status.get(field) {
                 status[field] = value.clone();
             }

@@ -13,6 +13,9 @@ All notable changes to mimic are documented in this file. The format follows
   `?namespace=<ns>` (enforced against `MIMIC_UI_AUTHZ_POLICY` when enabled) and `?window=cumulative|5m|15m|1h|24h`,
   backed by bounded 1-minute outbound call buckets in Valkey (`:map_buckets`, 25 h field TTL), and return `window`,
   `data_source`, `namespace`, and `freshness` (`generated_at`, `latest_push_at`, `age_seconds`, `mesh_synced`).
+- **Pre-run weighted traffic coverage for load tests (#990).** `plan::plan` and `MimicLoadTest.status.coverage` now
+  report `totalExchanges`, `coveredExchanges`, `skippedExchanges`, `coveragePermille`, `coveragePercent`, and
+  `skippedByReason` alongside `status.skipped` before the Job starts and preserve it on terminal status.
 - **Optional Grafana `cluster` filter variable (#983).** All six shipped dashboards now expose a multi-value
   `Cluster` variable (`allValue: ".*"`) and scope selectors with `cluster=~"$cluster"`. Single-cluster Prometheus
   instances without a `cluster` label continue to match all series, while multi-cluster instances keep identically
@@ -116,6 +119,9 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Security
 
+- **Images of the monitoring (#1022).** Prometheus 3.17.0, Grafana 13.3.3 and Redis exporter 1.100.0. CI now scans the images of
+  other projects that the chart installs, each week and when a pin changes. `images/trivyignore.yaml` lists the CVEs that remain,
+  with a reason and an end date for each one.
 - **Valkey image (#808).** The chart and the Docker Compose example use a new build of the Valkey image, with the fixes of
   busybox (CVE-2026-38754 and CVE-2026-124747) for amd64 and arm64. The two exceptions of the image scan are removed.
 

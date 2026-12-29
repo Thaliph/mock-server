@@ -786,6 +786,22 @@ fn two_v2(tls_mode: &str) -> String {
 }
 
 #[tokio::test]
+async fn msh_33_the_endpoints_metric_leaves_out_the_identities_of_format_2() {
+    let _logs = capture_logs();
+    let rig = Rig::start(
+        vec![Reply::View(two_v2("permissive"), "\"2-v2\"")],
+        Reply::Hold,
+    )
+    .await;
+    wait("the view of format 2", || {
+        rig.metric("mimic_mesh_view_services") == Some(1.0)
+    })
+    .await;
+    // The view also has one identity and one pending address.
+    assert_eq!(rig.metric("mimic_mesh_view_endpoints"), Some(1.0));
+}
+
+#[tokio::test]
 async fn mtl_40_format2_negotiation_fallback_60s_probe_and_state_persistence() {
     let logs = capture_logs();
     // 1. 400 to format=2 -> immediate fallback to format=1 in same pull, WARN #1 (streak 1).
