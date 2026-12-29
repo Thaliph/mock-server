@@ -9,6 +9,10 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **Map namespace and time-window filtering with freshness indicators (#973).** `GET /v1/map` and `/ui/map` now accept
+  `?namespace=<ns>` (enforced against `MIMIC_UI_AUTHZ_POLICY` when enabled) and `?window=cumulative|5m|15m|1h|24h`,
+  backed by bounded 1-minute outbound call buckets in Valkey (`:map_buckets`, 25 h field TTL), and return `window`,
+  `data_source`, `namespace`, and `freshness` (`generated_at`, `latest_push_at`, `age_seconds`, `mesh_synced`).
 - **Pre-run weighted traffic coverage for load tests (#990).** `plan::plan` and `MimicLoadTest.status.coverage` now
   report `totalExchanges`, `coveredExchanges`, `skippedExchanges`, `coveragePermille`, `coveragePercent`, and
   `skippedByReason` alongside `status.skipped` before the Job starts and preserve it on terminal status.

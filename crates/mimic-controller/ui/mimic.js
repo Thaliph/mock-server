@@ -158,33 +158,143 @@
   }
 
   function mapPage() {
-    fetch("/v1/map?format=svg", { credentials: "omit", headers: { Accept: "image/svg+xml" } }).then(
-      function (response) {
-        if (!response.ok) {
-          throw new Error("HTTP " + response.status);
+    var params = new URLSearchParams(window.location.search);
+    var wantedNs = params.get("namespace") || "";
+    var allowedWindows = ["cumulative", "5m", "15m", "1h", "24h"];
+    var wantedWindow = allowedWindows.indexOf(params.get("window") || "") >= 0 ?
+      params.get("window") : "cumulative";
+
+    api("/v1/workloads").then(function (data) {
+      var nsSet = {};
+      ((data && data.workloads) || []).forEach(function (w) {
+        if (w.namespace) {
+          nsSet[w.namespace] = true;
         }
-        return response.text();
+      });
+      if (wantedNs !== "") {
+        nsSet[wantedNs] = true;
       }
-    ).then(function (text) {
-      var doc = new DOMParser().parseFromString(text, "image/svg+xml");
-      var root = doc.documentElement;
-      if (!root || root.localName !== "svg" ||
-          root.namespaceURI !== SVG_NAMESPACE || doc.getElementsByTagName("parsererror").length > 0) {
-        throw new Error("the map is not readable");
-      }
-      if (root.getElementsByTagName("rect").length === 0) {
-        show([el("h1", "Map"), el("p", "No calls recorded")]);
-        return;
-      }
+      var nsSelect = el("select", null, { id: "map-namespace" });
+      add(nsSelect, [el("option", "All namespaces", { value: "" })].concat(
+        Object.keys(nsSet).sort().map(function (ns) {
+          return el("option", ns, { value: ns });
+        })));
+      nsSelect.value = wantedNs;
+
+      var winSelect = el("select", null, { id: "map-window" });
+      add(winSelect, allowedWindows.map(function (w) {
+        return el("option", w === "cumulative" ? "Cumulative (all stored)" : "Last " + w,
+          { value: w });
+      }));
+      winSelect.value = wantedWindow;
+
+      var metaLine = el("p", null, { id: "map-freshness" });
       var holder = el("div", null, { class: "map" });
-      holder.appendChild(copySvg(root, root.namespaceURI));
+
+      function filterLabel(text, control) {
+        return add(el("label"), [document.createTextNode(text + " "), control]);
+      }
+
+      function clearNode(node) {
+        while (node.firstChild) {
+          node.removeChild(node.firstChild);
+        }
+      }
+
+      function mapQuery(extraFormat) {
+        var qs = [];
+        if (extraFormat) {
+          qs.push("format=svg");
+        }
+        if (nsSelect.value !== "") {
+          qs.push("namespace=" + enc(nsSelect.value));
+        }
+        if (winSelect.value !== "cumulative") {
+          qs.push("window=" + enc(winSelect.value));
+        }
+        return qs.length === 0 ? "" : "?" + qs.join("&");
+      }
+
+      function syncUrl() {
+        var qs = [];
+        if (nsSelect.value !== "") {
+          qs.push("namespace=" + enc(nsSelect.value));
+        }
+        if (winSelect.value !== "cumulative") {
+          qs.push("window=" + enc(winSelect.value));
+        }
+        var url = window.location.pathname + (qs.length === 0 ? "" : "?" + qs.join("&"));
+        window.history.replaceState(null, "", url);
+      }
+
+      function loadMap() {
+        var svgUrl = mapQuery(true) === "?format=svg" ? "/v1/map?format=svg" :
+          "/v1/map" + mapQuery(true);
+        var jsonUrl = "/v1/map" + mapQuery(false);
+        return Promise.all([
+          api(jsonUrl),
+          fetch(svgUrl, { credentials: "omit", headers: { Accept: "image/svg+xml" } }).then(
+            function (response) {
+              if (!response.ok) {
+                throw new Error("HTTP " + response.status);
+              }
+              return response.text();
+            }
+          )
+        ]).then(function (results) {
+          var meta = results[0] || {};
+          var fresh = meta.freshness || {};
+          var parts = [
+            "Window: " + (meta.window || winSelect.value),
+            "Source: " + (meta.data_source || "unknown")
+          ];
+          if (meta.namespace) {
+            parts.push("Namespace: " + meta.namespace);
+          }
+          if (fresh.latest_push_at) {
+            parts.push("Latest push: " + fresh.latest_push_at +
+              (fresh.age_seconds !== undefined && fresh.age_seconds !== null ?
+                " (" + fresh.age_seconds + "s ago)" : ""));
+          }
+          parts.push("Mesh synced: " + (fresh.mesh_synced ? "yes" : "no"));
+          metaLine.textContent = parts.join(" | ");
+
+          var doc = new DOMParser().parseFromString(results[1], "image/svg+xml");
+          var root = doc.documentElement;
+          if (!root || root.localName !== "svg" ||
+              root.namespaceURI !== SVG_NAMESPACE ||
+              doc.getElementsByTagName("parsererror").length > 0) {
+            throw new Error("the map is not readable");
+          }
+          clearNode(holder);
+          if (root.getElementsByTagName("rect").length === 0) {
+            holder.appendChild(el("p", "No calls recorded"));
+            return;
+          }
+          holder.appendChild(copySvg(root, root.namespaceURI));
+        });
+      }
+
+      [nsSelect, winSelect].forEach(function (control) {
+        control.addEventListener("change", function () {
+          syncUrl();
+          loadMap().catch(failed);
+        });
+      });
+
       show([
         el("h1", "Map"),
         el("p", "Deployments, Services and external hosts, with the calls the sidecars recorded " +
           "between them: totals, and the share of 5xx and gRPC errors. A dashed red arrow is a call to a " +
           "Service of another namespace that is not declared."),
+        add(el("p", null, { class: "filters" }), [
+          filterLabel("Namespace", nsSelect),
+          filterLabel("Window", winSelect)
+        ]),
+        metaLine,
         holder
       ]);
+      return loadMap();
     }).catch(failed);
   }
 

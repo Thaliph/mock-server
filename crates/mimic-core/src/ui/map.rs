@@ -127,6 +127,32 @@ pub struct Dropped {
     pub edges: usize,
 }
 
+/// Data source, scope, and freshness metadata for a rendered map (#973).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapMeta {
+    pub window: String,
+    pub data_source: String,
+    pub namespace: Option<String>,
+    pub generated_at: Option<String>,
+    pub latest_push_at: Option<String>,
+    pub age_seconds: Option<u64>,
+    pub mesh_synced: bool,
+}
+
+impl Default for MapMeta {
+    fn default() -> MapMeta {
+        MapMeta {
+            window: "cumulative".to_string(),
+            data_source: "valkey_reports".to_string(),
+            namespace: None,
+            generated_at: None,
+            latest_push_at: None,
+            age_seconds: None,
+            mesh_synced: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Map {
     pub nodes: Vec<Node>,
@@ -134,6 +160,7 @@ pub struct Map {
     pub dropped: Dropped,
     pub unreadable: usize,
     pub truncated: bool,
+    pub meta: MapMeta,
     pub width: i64,
     pub height: i64,
 }
@@ -613,6 +640,7 @@ pub fn build_with_diagnostics(
         dropped,
         unreadable,
         truncated,
+        meta: MapMeta::default(),
         width: 0,
         height: 0,
     };
@@ -621,6 +649,41 @@ pub fn build_with_diagnostics(
 }
 
 impl Map {
+    /// Retains only deployment and Service nodes in `namespace`, edges from `namespace` to
+    /// `namespace` or `ext:`, and external nodes referenced by those edges, then recomputes layout.
+    pub fn filter_namespace(&mut self, namespace: &str) {
+        let allowed_in_ns: BTreeSet<String> = self
+            .nodes
+            .iter()
+            .filter(|n| n.kind != Kind::External && n.namespace == namespace)
+            .map(|n| n.id.clone())
+            .collect();
+        self.edges.retain(|e| {
+            allowed_in_ns.contains(&e.from)
+                && (allowed_in_ns.contains(&e.to) || e.to.starts_with("ext:"))
+        });
+        let referenced_ext: BTreeSet<String> = self
+            .edges
+            .iter()
+            .filter(|e| e.to.starts_with("ext:"))
+            .map(|e| e.to.clone())
+            .collect();
+        self.nodes.retain(|n| {
+            if n.kind == Kind::External {
+                referenced_ext.contains(&n.id)
+            } else {
+                allowed_in_ns.contains(&n.id)
+            }
+        });
+        self.meta.namespace = Some(namespace.to_string());
+        self.relayout();
+    }
+
+    /// Recomputes node coordinates and SVG canvas dimensions after filtering.
+    pub fn relayout(&mut self) {
+        layout::place(self);
+    }
+
     /// The JSON answer of `GET /v1/map`: sorted keys, so the same map is the same bytes.
     pub fn to_json(&self) -> String {
         render::json(self)
