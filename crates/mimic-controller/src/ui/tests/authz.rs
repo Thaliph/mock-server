@@ -222,7 +222,10 @@ async fn exp_27_map_namespace_filter_denies_unauthorized_namespace() {
         None,
     )
     .await;
-    assert_eq!(status, 403, "unauthorized ?namespace= on /v1/map must return 403");
+    assert_eq!(
+        status, 403,
+        "unauthorized ?namespace= on /v1/map must return 403"
+    );
 }
 
 #[tokio::test]

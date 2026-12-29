@@ -1206,9 +1206,10 @@ fn exp_27_filter_namespace_keeps_matching_nodes_edges_and_recomputes_layout() {
         "only intra-namespace and external edges from shop must remain"
     );
     assert!(
-        map.nodes
-            .iter()
-            .all(|n| n.x >= 0 && n.y >= 0 && n.x + NODE_W <= map.width && n.y + NODE_H <= map.height),
+        map.nodes.iter().all(|n| n.x >= 0
+            && n.y >= 0
+            && n.x + NODE_W <= map.width
+            && n.y + NODE_H <= map.height),
         "all retained nodes must lie within recomputed SVG bounds"
     );
 }
