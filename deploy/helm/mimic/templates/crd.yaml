@@ -17,9 +17,11 @@ spec:
     plural: mimicworkloads
     singular: mimicworkload
   versions:
-    - name: v1alpha1
-      served: true
-      storage: true
+    # One schema for the two versions; v1 is listed and not served yet (spec §7.16, step Prepare).
+    {{- range $version := list "v1alpha1" "v1" }}
+    - name: {{ $version }}
+      served: {{ eq $version "v1alpha1" }}
+      storage: {{ eq $version "v1alpha1" }}
       # Written by the controller only, through the status subresource (spec §7.4).
       subresources:
         status: {}
@@ -339,3 +341,4 @@ spec:
                       minLength: 1
                       maxLength: 253
                       pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$'
+    {{- end }}

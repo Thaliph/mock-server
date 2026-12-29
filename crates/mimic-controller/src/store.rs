@@ -332,6 +332,8 @@ pub struct Keys {
     pub seq: String,
     /// Open discovery push sessions of this deployment (spec §7.3, #615).
     pub sessions: String,
+    /// Bounded 1-minute outbound call buckets for windowed map views (spec §7.5, #973).
+    pub map_buckets: String,
     pub ns_index: String,
     pub workloads: String,
     /// The deployment's name in `ns_index`.
@@ -372,11 +374,135 @@ pub fn keys(namespace: &str, deployment: &str) -> Result<Keys, NameError> {
         asset_sources: format!("{base}:asset-sources"),
         seq: format!("{base}:seq"),
         sessions: format!("{base}:sessions"),
+        map_buckets: format!("{base}:map_buckets"),
         ns_index: format!("mimic:v1:ns:{namespace}"),
         workloads: WORKLOADS_KEY.to_string(),
         deployment: deployment.to_string(),
         member: format!("{namespace}/{deployment}"),
     })
+}
+
+const MINUTE_MS: u64 = 60_000;
+const MAP_BUCKET_TTL_MS: u64 = 25 * 3600 * 1000;
+const MAX_MAP_BUCKET_AUTHORITIES: usize = 256;
+const MAX_MAP_BUCKET_BYTES: usize = 64 * 1024;
+const MAX_MAP_BUCKET_DSTS: usize = 16;
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct BucketEntry {
+    exchanges: u64,
+    errors: u64,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    dsts: BTreeSet<String>,
+}
+
+/// Extracts outbound call totals per authority from a report (shared by `:map_buckets` and `/v1/map`).
+pub(crate) fn map_calls_of(report: &Report) -> Vec<mimic_core::ui::map::Call> {
+    let mut sums: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    for endpoint in report.endpoints() {
+        let (Direction::Outbound, Some(authority)) = (endpoint.direction, endpoint.authority)
+        else {
+            continue;
+        };
+        let ep_exchanges = endpoint
+            .stats
+            .statuses
+            .values()
+            .fold(0u64, |acc, n| acc.saturating_add(*n));
+        let http_5xx = endpoint
+            .stats
+            .statuses
+            .iter()
+            .filter(|(status, _)| **status >= 500)
+            .fold(0u64, |acc, (_, n)| acc.saturating_add(*n));
+        let grpc_err = endpoint
+            .stats
+            .grpc_statuses
+            .iter()
+            .filter(|(code, _)| **code != 0)
+            .fold(0u64, |acc, (_, n)| acc.saturating_add(*n));
+        let sum = sums.entry(authority).or_default();
+        sum.0 = sum.0.saturating_add(ep_exchanges);
+        sum.1 = sum
+            .1
+            .saturating_add(http_5xx.saturating_add(grpc_err).min(ep_exchanges));
+    }
+    sums.into_iter()
+        .map(
+            |(authority, (exchanges, errors))| mimic_core::ui::map::Call {
+                authority: authority.to_string(),
+                exchanges,
+                errors,
+                dsts: report
+                    .outbound_dsts(authority)
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            },
+        )
+        .collect()
+}
+
+fn map_call_delta(
+    before: &[mimic_core::ui::map::Call],
+    after: &[mimic_core::ui::map::Call],
+) -> BTreeMap<String, BucketEntry> {
+    let prev: BTreeMap<&str, (u64, u64)> = before
+        .iter()
+        .map(|c| (c.authority.as_str(), (c.exchanges, c.errors)))
+        .collect();
+    let mut delta = BTreeMap::new();
+    for call in after {
+        let (b_ex, b_err) = prev.get(call.authority.as_str()).copied().unwrap_or((0, 0));
+        let d_ex = call.exchanges.saturating_sub(b_ex);
+        let d_err = call.errors.saturating_sub(b_err).min(d_ex);
+        if d_ex == 0 && d_err == 0 {
+            continue;
+        }
+        let dsts: BTreeSet<String> = call
+            .dsts
+            .iter()
+            .take(MAX_MAP_BUCKET_DSTS)
+            .cloned()
+            .collect();
+        delta.insert(
+            call.authority.clone(),
+            BucketEntry {
+                exchanges: d_ex,
+                errors: d_err,
+                dsts,
+            },
+        );
+    }
+    delta
+}
+
+fn merge_map_bucket(
+    existing: Option<&str>,
+    delta: &BTreeMap<String, BucketEntry>,
+) -> Option<String> {
+    let mut bucket: BTreeMap<String, BucketEntry> = existing
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    for (authority, add) in delta {
+        if !bucket.contains_key(authority) && bucket.len() >= MAX_MAP_BUCKET_AUTHORITIES {
+            continue;
+        }
+        let entry = bucket.entry(authority.clone()).or_default();
+        entry.exchanges = entry.exchanges.saturating_add(add.exchanges);
+        entry.errors = entry.errors.saturating_add(add.errors);
+        for dst in &add.dsts {
+            if entry.dsts.len() < MAX_MAP_BUCKET_DSTS {
+                entry.dsts.insert(dst.clone());
+            }
+        }
+    }
+    let mut encoded = serde_json::to_string(&bucket).ok()?;
+    while encoded.len() > MAX_MAP_BUCKET_BYTES && !bucket.is_empty() {
+        bucket.pop_last();
+        encoded = serde_json::to_string(&bucket).ok()?;
+    }
+    (!bucket.is_empty()).then_some(encoded)
 }
 
 /// A session and sequence that passed the format check.
@@ -757,6 +883,8 @@ struct Pending {
     reply: oneshot::Sender<Result<Outcome, StoreError>>,
     /// Released with the push, when its write ends or the push is dropped.
     _hold: Box<dyn Send>,
+    #[cfg(test)]
+    at_ms: Option<u64>,
 }
 
 enum Attempt {
@@ -1409,7 +1537,20 @@ impl Store {
         deployment: &str,
         push: Push,
     ) -> Result<Outcome, StoreError> {
-        self.push_holding(namespace, deployment, push, ()).await
+        self.push_inner(namespace, deployment, push, (), None).await
+    }
+
+    /// Test helper: as `push`, stamping the write and its `:map_buckets` entry at `at_ms`.
+    #[cfg(test)]
+    pub async fn push_at(
+        self: &Arc<Self>,
+        namespace: &str,
+        deployment: &str,
+        push: Push,
+        at_ms: u64,
+    ) -> Result<Outcome, StoreError> {
+        self.push_inner(namespace, deployment, push, (), Some(at_ms))
+            .await
     }
 
     /// As `push`, and `hold` lives until the write that applies the push ends, even if the
@@ -1422,31 +1563,39 @@ impl Store {
         push: Push,
         hold: impl Send + 'static,
     ) -> Result<Outcome, StoreError> {
+        self.push_inner(namespace, deployment, push, hold, None)
+            .await
+    }
+
+    async fn push_inner(
+        self: &Arc<Self>,
+        namespace: &str,
+        deployment: &str,
+        push: Push,
+        hold: impl Send + 'static,
+        #[cfg_attr(not(test), allow(unused_variables))] at_ms: Option<u64>,
+    ) -> Result<Outcome, StoreError> {
         let hold: Box<dyn Send> = Box::new(hold);
         let keys = keys(namespace, deployment).map_err(|_| StoreError::Name)?;
         check_name(&push.pod).map_err(|_| StoreError::Name)?;
         let (reply, answer) = oneshot::channel();
         let key = (namespace.to_string(), deployment.to_string());
+        let pending = Pending {
+            push,
+            reply,
+            _hold: hold,
+            #[cfg(test)]
+            at_ms,
+        };
         let start_writer = {
             let mut queues = lock(&self.queues);
             match queues.get_mut(&key) {
                 Some(queue) => {
-                    queue.push(Pending {
-                        push,
-                        reply,
-                        _hold: hold,
-                    });
+                    queue.push(pending);
                     false
                 }
                 None => {
-                    queues.insert(
-                        key.clone(),
-                        vec![Pending {
-                            push,
-                            reply,
-                            _hold: hold,
-                        }],
-                    );
+                    queues.insert(key.clone(), vec![pending]);
                     true
                 }
             }
@@ -2378,7 +2527,16 @@ impl Store {
         }
         let read_sequences = sequences.clone();
 
-        let (now, today) = (now_ms(), now_ms() / 1000 / DAY_SECS);
+        #[cfg(test)]
+        let now = batch
+            .iter()
+            .filter_map(|p| p.at_ms)
+            .max()
+            .unwrap_or_else(now_ms);
+        #[cfg(not(test))]
+        let now = now_ms();
+        let today = now / 1000 / DAY_SECS;
+        let before_calls = map_calls_of(&report);
         // Read once, before the merge (spec §7.3, "Retention in mock"): a deployment in mock
         // answers from its outbound part, which no exchange stamps, so only the inbound part
         // expires by age. Before the cache has synced the outbound part is kept too.
@@ -2420,6 +2578,11 @@ impl Store {
             };
             outcomes.push(outcome);
         }
+        let map_delta = if outcomes.contains(&Outcome::Applied) {
+            map_call_delta(&before_calls, &map_calls_of(&report))
+        } else {
+            BTreeMap::new()
+        };
 
         let pods: BTreeSet<&str> = batch.iter().map(|p| p.push.pod.as_str()).collect();
         let session_plan = session_actions(batch, &outcomes);
@@ -2634,6 +2797,20 @@ impl Store {
         };
         self.metrics.write("ok");
         self.metrics.report_bytes.observe(stored_bytes as f64);
+        if !map_delta.is_empty() {
+            let minute = now / MINUTE_MS;
+            if let Err(error) = self
+                .record_map_bucket(&mut conn, &keys.map_buckets, minute, &map_delta)
+                .await
+            {
+                tracing::warn!(
+                    %error,
+                    namespace,
+                    deployment,
+                    "map bucket update skipped"
+                );
+            }
+        }
         self.count_pushes(&outcomes);
         let closed_always = u64::try_from(session_plan.close_always.len()).unwrap_or(u64::MAX);
         self.metrics
@@ -2677,6 +2854,90 @@ impl Store {
                 .inc_by(*n);
         }
         Ok(Attempt::Done(outcomes))
+    }
+
+    async fn record_map_bucket(
+        &self,
+        conn: &mut MultiplexedConnection,
+        key: &str,
+        minute: u64,
+        delta: &BTreeMap<String, BucketEntry>,
+    ) -> Result<(), redis::RedisError> {
+        let field = minute.to_string();
+        let existing: Option<String> = redis::cmd("HGET")
+            .arg(key)
+            .arg(&field)
+            .query_async(conn)
+            .await?;
+        let Some(encoded) = merge_map_bucket(existing.as_deref(), delta) else {
+            return Ok(());
+        };
+        let mut pipe = redis::pipe();
+        pipe.cmd("HSET").arg(key).arg(&field).arg(encoded).ignore();
+        pipe.cmd("HPEXPIRE")
+            .arg(key)
+            .arg(MAP_BUCKET_TTL_MS)
+            .arg("FIELDS")
+            .arg(1)
+            .arg(&field)
+            .ignore();
+        pipe.query_async::<()>(conn).await
+    }
+
+    /// Sums bounded 1-minute outbound call buckets in `[since_ms, now_ms]` for the Map tab (#973).
+    pub async fn read_map_window(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        since_ms: u64,
+        now_ms: u64,
+    ) -> Result<Vec<mimic_core::ui::map::Call>, ReadError> {
+        let k = keys(namespace, deployment).map_err(|_| ReadError::Name)?;
+        let mut conn = self
+            .connection()
+            .await
+            .map_err(|_| ReadError::Unavailable)?;
+        let fields: BTreeMap<String, String> = match redis::cmd("HGETALL")
+            .arg(&k.map_buckets)
+            .query_async(&mut conn)
+            .await
+        {
+            Ok(fields) => fields,
+            Err(e) => return Err(self.read_failed(e).await),
+        };
+        let min_bucket = since_ms / MINUTE_MS;
+        let max_bucket = now_ms / MINUTE_MS;
+        let mut sums: BTreeMap<String, BucketEntry> = BTreeMap::new();
+        for (field, raw) in fields {
+            let Ok(minute) = field.parse::<u64>() else {
+                continue;
+            };
+            if minute < min_bucket || minute > max_bucket {
+                continue;
+            }
+            let Ok(bucket) = serde_json::from_str::<BTreeMap<String, BucketEntry>>(&raw) else {
+                continue;
+            };
+            for (authority, add) in bucket {
+                let entry = sums.entry(authority).or_default();
+                entry.exchanges = entry.exchanges.saturating_add(add.exchanges);
+                entry.errors = entry.errors.saturating_add(add.errors);
+                for dst in add.dsts {
+                    if entry.dsts.len() < MAX_MAP_BUCKET_DSTS {
+                        entry.dsts.insert(dst);
+                    }
+                }
+            }
+        }
+        Ok(sums
+            .into_iter()
+            .map(|(authority, entry)| mimic_core::ui::map::Call {
+                authority,
+                exchanges: entry.exchanges,
+                errors: entry.errors,
+                dsts: entry.dsts.into_iter().collect(),
+            })
+            .collect())
     }
 
     fn count_pushes(&self, outcomes: &[Outcome]) {

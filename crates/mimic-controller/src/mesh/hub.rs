@@ -26,7 +26,7 @@ use prometheus_client::metrics::gauge::Gauge;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use super::config::MeshConfig;
-use super::convert::{Key, RouteObserved};
+use super::convert::{ConfigObserved, Key, RouteObserved};
 use super::metrics::{MeshMetrics, label};
 use super::pods::Pod;
 use super::table::Table;
@@ -64,6 +64,8 @@ struct Tables {
     services: Table<Service>,
     slices: Table<EndpointSlice>,
     configs: Table<Config>,
+    /// What the cluster holds of the status of each config: not part of a view, as `route_status`.
+    config_status: Table<ConfigObserved>,
     deployments: Table<()>,
     /// Part of view readiness from step 11 (`MTL-39`).
     pods: Table<Pod>,
@@ -303,6 +305,8 @@ pub struct Hub {
     published: watch::Sender<Arc<Published>>,
     /// Counts the changes of the observed route statuses; the status writer waits on it.
     observed: watch::Sender<u64>,
+    /// The same for the configs.
+    observed_configs: watch::Sender<u64>,
     cache: Mutex<Cache>,
     /// One lock per view being built: the others of that key wait for it, the other keys do not.
     gates: Mutex<BTreeMap<CacheKey, Arc<tokio::sync::Mutex<()>>>>,
@@ -357,6 +361,7 @@ impl Hub {
             }))
             .0,
             observed: watch::channel(0).0,
+            observed_configs: watch::channel(0).0,
             cache: Mutex::default(),
             gates: Mutex::default(),
             watches,
@@ -496,6 +501,23 @@ impl Hub {
             }
         }
         found.into_iter().collect()
+    }
+
+    /// What the cluster holds of a config's status (CRV-03), fed by the same watch as the config.
+    pub fn feed_config_status(&self, event: Event<ConfigObserved>) {
+        if lock(&self.tables).config_status.feed(event) {
+            self.observed_configs.send_modify(|n| *n += 1);
+        }
+    }
+
+    /// What the cluster holds of the status of config `key`.
+    pub fn observed_config(&self, key: &Key) -> Option<ConfigObserved> {
+        lock(&self.tables).config_status.items.get(key).cloned()
+    }
+
+    /// Counts the changes of the observed config statuses; the status writer waits on it.
+    pub fn config_changes(&self) -> watch::Receiver<u64> {
+        self.observed_configs.subscribe()
     }
 
     /// What the cluster holds of a route's status (RTE-14), fed by the same watch as the route.

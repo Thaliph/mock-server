@@ -200,13 +200,16 @@ spec:
     concurrency: 64
     rps: 200
   loadBalancer:
-    slowStart: 30s           # Service target: <n>s, 0 to 3600 s, 0s disables
+    slowStart: 30s           # Service target: 0s to 1h, 0s disables
   outlierDetection:          # Service target: see [Outlier detection and circuit breaker](#outlier-detection-and-circuit-breaker)
     consecutiveFailures: 5
     baseEjectionTime: 30s
   circuitBreaker:
     maxRequests: 1024
 ```
+
+A duration (`slowStart`, `retryBudget.window`, `baseEjectionTime`) has one to three parts. A part has 1 to 5 digits and
+the unit `h`, `m` or `s`, for example `90s` or `1m30s`.
 
 Several configs for the same target: the oldest (`creationTimestamp`, then name) wins as a whole, the
 others get `Accepted: False`, reason `Conflicted`. Other `Accepted: False` reasons: `TargetNotFound`,
@@ -346,7 +349,7 @@ spec:
   outlierDetection:
     consecutiveFailures: 5   # 1 to 100; connect failures, resets and the like, in a row
     consecutive5xx: 0        # 0 to 100; 0 = off (the default)
-    baseEjectionTime: 30s    # 1s to 300s
+    baseEjectionTime: 30s    # 1s to 300s (5m)
     maxEjectionPercent: 50   # 0 to 100; 0 = never eject
   circuitBreaker:
     maxRequests: 1024        # 1 to 100000 requests in flight per caller pod
