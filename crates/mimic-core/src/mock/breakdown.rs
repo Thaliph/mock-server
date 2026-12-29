@@ -5,12 +5,20 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::Tier;
 
 /// Maximum valid permille value (`0..=1000`).
 pub const MAX_PERMILLE: u16 = 1_000;
+
+fn floor_permille(count: u128, denom: u128) -> u16 {
+    if denom == 0 {
+        return 0;
+    }
+    let raw = count.saturating_mul(u128::from(MAX_PERMILLE)) / denom;
+    u16::try_from(raw).unwrap_or(MAX_PERMILLE)
+}
 
 /// Raw counts for each mock match tier plus misses.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -23,32 +31,72 @@ pub struct MatchTierCounts {
 
 impl MatchTierCounts {
     /// Records one answered match tier using saturating arithmetic.
-    pub fn record_tier(&mut self, _tier: Tier) {}
+    pub fn record_tier(&mut self, tier: Tier) {
+        match tier {
+            Tier::Exact => self.exact = self.exact.saturating_add(1),
+            Tier::Endpoint => self.endpoint = self.endpoint.saturating_add(1),
+            Tier::Fallback => self.fallback = self.fallback.saturating_add(1),
+        }
+    }
 
     /// Records one miss (`599`) using saturating arithmetic.
-    pub fn record_miss(&mut self) {}
+    pub fn record_miss(&mut self) {
+        self.miss = self.miss.saturating_add(1);
+    }
 
     /// Merges `other` into `self` using saturating arithmetic.
-    pub fn merge(&mut self, _other: &MatchTierCounts) {}
+    pub fn merge(&mut self, other: &MatchTierCounts) {
+        self.exact = self.exact.saturating_add(other.exact);
+        self.endpoint = self.endpoint.saturating_add(other.endpoint);
+        self.fallback = self.fallback.saturating_add(other.fallback);
+        self.miss = self.miss.saturating_add(other.miss);
+    }
 
     /// Total exchanges across all four buckets (saturating).
     pub fn total(&self) -> u64 {
-        0
+        self.exact
+            .saturating_add(self.endpoint)
+            .saturating_add(self.fallback)
+            .saturating_add(self.miss)
     }
 
     /// Total approximate matches (`endpoint + fallback`, saturating).
     pub fn approximate(&self) -> u64 {
-        0
+        self.endpoint.saturating_add(self.fallback)
     }
 
     /// Integer floor permille shares (`0..=1000`) computed in `u128`.
+    ///
+    /// `approximate` uses the combined floor `((endpoint + fallback) * 1000) / total`,
+    /// avoiding double-floor rounding loss.
     pub fn shares_permille(&self) -> MatchSharesPermille {
-        MatchSharesPermille::default()
+        let denom = u128::from(self.exact)
+            + u128::from(self.endpoint)
+            + u128::from(self.fallback)
+            + u128::from(self.miss);
+        if denom == 0 {
+            return MatchSharesPermille::default();
+        }
+        MatchSharesPermille {
+            exact: floor_permille(u128::from(self.exact), denom),
+            endpoint: floor_permille(u128::from(self.endpoint), denom),
+            fallback: floor_permille(u128::from(self.fallback), denom),
+            miss: floor_permille(u128::from(self.miss), denom),
+            approximate: floor_permille(
+                u128::from(self.endpoint) + u128::from(self.fallback),
+                denom,
+            ),
+        }
     }
 
     /// Serialises this breakdown as deterministic JSON.
     pub fn to_json(&self) -> Value {
-        json!({})
+        json!({
+            "exact": self.exact,
+            "endpoint": self.endpoint,
+            "fallback": self.fallback,
+            "miss": self.miss,
+        })
     }
 }
 
@@ -65,7 +113,13 @@ pub struct MatchSharesPermille {
 impl MatchSharesPermille {
     /// Serialises these shares as deterministic JSON.
     pub fn to_json(&self) -> Value {
-        json!({})
+        json!({
+            "exact": self.exact,
+            "endpoint": self.endpoint,
+            "fallback": self.fallback,
+            "miss": self.miss,
+            "approximate": self.approximate,
+        })
     }
 }
 
@@ -78,8 +132,19 @@ pub struct MatchThresholds {
 }
 
 impl MatchThresholds {
-    /// Validates that every configured threshold is in `0..=1000`.
+    /// Validates that every configured threshold is in `0..=1000` in fixed field order.
     pub fn validate(&self) -> Result<(), MatchThresholdError> {
+        for (field, value) in [
+            ("max_approximate_permille", self.max_approximate_permille),
+            ("max_fallback_permille", self.max_fallback_permille),
+            ("max_miss_permille", self.max_miss_permille),
+        ] {
+            if let Some(value) = value
+                && value > MAX_PERMILLE
+            {
+                return Err(MatchThresholdError::OutOfRange { field, value });
+            }
+        }
         Ok(())
     }
 }
@@ -116,7 +181,12 @@ pub struct ThresholdViolation {
 impl ThresholdViolation {
     /// Serialises this violation as deterministic camelCase JSON.
     pub fn to_json(&self) -> Value {
-        json!({})
+        json!({
+            "endpoint": self.endpoint,
+            "metric": self.metric,
+            "observedPermille": self.observed_permille,
+            "limitPermille": self.limit_permille,
+        })
     }
 }
 
@@ -133,21 +203,86 @@ pub struct MatchBreakdownReport {
 impl MatchBreakdownReport {
     /// Serialises this report as deterministic camelCase JSON.
     pub fn to_json(&self) -> Value {
-        json!({})
+        let mut by_endpoint = Map::new();
+        for (key, counts) in &self.by_endpoint {
+            by_endpoint.insert(
+                key.clone(),
+                json!({
+                    "total": counts.total(),
+                    "counts": counts.to_json(),
+                    "sharesPermille": counts.shares_permille().to_json(),
+                }),
+            );
+        }
+        json!({
+            "total": self.counts.total(),
+            "counts": self.counts.to_json(),
+            "sharesPermille": self.shares_permille.to_json(),
+            "byEndpoint": Value::Object(by_endpoint),
+            "passed": self.passed,
+            "violations": self.violations.iter().map(ThresholdViolation::to_json).collect::<Vec<_>>(),
+        })
+    }
+}
+
+fn check_scope(
+    endpoint: Option<&str>,
+    counts: &MatchTierCounts,
+    thresholds: MatchThresholds,
+    violations: &mut Vec<ThresholdViolation>,
+) {
+    if counts.total() == 0 {
+        return;
+    }
+    let shares = counts.shares_permille();
+    for (metric, observed, limit) in [
+        (
+            "approximate",
+            shares.approximate,
+            thresholds.max_approximate_permille,
+        ),
+        (
+            "fallback",
+            shares.fallback,
+            thresholds.max_fallback_permille,
+        ),
+        ("miss", shares.miss, thresholds.max_miss_permille),
+    ] {
+        if let Some(limit_permille) = limit
+            && observed > limit_permille
+        {
+            violations.push(ThresholdViolation {
+                endpoint: endpoint.map(str::to_string),
+                metric,
+                observed_permille: observed,
+                limit_permille,
+            });
+        }
     }
 }
 
 /// Validates `thresholds`, aggregates `by_endpoint`, and checks limits in deterministic order.
 pub fn evaluate_match_breakdown(
     by_endpoint: BTreeMap<String, MatchTierCounts>,
-    _thresholds: MatchThresholds,
+    thresholds: MatchThresholds,
 ) -> Result<MatchBreakdownReport, MatchThresholdError> {
+    thresholds.validate()?;
+    let mut overall = MatchTierCounts::default();
+    for counts in by_endpoint.values() {
+        overall.merge(counts);
+    }
+    let mut violations = Vec::new();
+    check_scope(None, &overall, thresholds, &mut violations);
+    for (endpoint, counts) in &by_endpoint {
+        check_scope(Some(endpoint.as_str()), counts, thresholds, &mut violations);
+    }
+    let passed = violations.is_empty();
     Ok(MatchBreakdownReport {
-        counts: MatchTierCounts::default(),
-        shares_permille: MatchSharesPermille::default(),
+        counts: overall,
+        shares_permille: overall.shares_permille(),
         by_endpoint,
-        passed: false,
-        violations: Vec::new(),
+        passed,
+        violations,
     })
 }
 
