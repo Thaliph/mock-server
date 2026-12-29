@@ -206,6 +206,21 @@ redis.call('PEXPIRE', KEYS[6], ttl)
 return 1
 ";
 
+/// Gives the pulls of a deployment that no `MimicWorkload` names a place in its namespace (spec
+/// §7.7). `KEYS[1]` is the index, `ARGV[1]` the time, `ARGV[2]` the life of a place in ms, `ARGV[3]`
+/// the deployment and `ARGV[4]` the number of places. Returns 0, with no place, when all are taken.
+const ADMIT_PULL: &str = r"
+local now = tonumber(ARGV[1])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', tostring(now - tonumber(ARGV[2])))
+if not redis.call('ZSCORE', KEYS[1], ARGV[3])
+   and redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[4]) then
+  return 0
+end
+redis.call('ZADD', KEYS[1], now, ARGV[3])
+redis.call('PEXPIRE', KEYS[1], ARGV[2])
+return 1
+";
+
 /// Pins an immutable format-2 egress snapshot in Valkey under `:asset:<sha256>` and `:assets`
 /// with `MIMIC_STORE_TTL` (#611). `KEYS[3]` is `:asset-sources` and `ARGV[6]` the canonical
 /// `source` of an import, empty for a pin (#709). `KEYS[4..]` are the asset keys of the members
@@ -923,6 +938,7 @@ pub struct Store {
     sweep_sessions: redis::Script,
     /// The script of a pull in mock (spec §7.7).
     keep_mock: redis::Script,
+    admit_pull: redis::Script,
     writers: Semaphore,
     /// The cache of `MimicWorkload`s: the mode of a deployment decides what a write drops.
     workloads: OnceLock<Arc<WorkloadCache>>,
@@ -1107,6 +1123,7 @@ impl Store {
             script: redis::Script::new(WRITE),
             sweep_sessions: redis::Script::new(SWEEP_SESSIONS),
             keep_mock: redis::Script::new(KEEP_MOCK),
+            admit_pull: redis::Script::new(ADMIT_PULL),
             writers: Semaphore::new(MAX_WRITERS),
             workloads: OnceLock::new(),
             pull_writes: Arc::new(Semaphore::new(MAX_PULL_WRITES)),
@@ -2241,6 +2258,8 @@ impl Store {
     /// Notes that `pod` pulled the egress set and was answered `mode` (spec §7.3 `:pulls`), the
     /// checked `Mimic-Relayed` it sent (`:relayed`, removed when `None`, #608), and its normalised
     /// unquoted `ETag` (`:sets`, #610), in a task of its own: the answer never waits for Valkey.
+    /// Without a `MimicWorkload`, only `MIMIC_STORE_MAX_DEPLOYMENTS` deployments of a namespace are
+    /// noted.
     #[allow(clippy::too_many_arguments)]
     pub fn record_pull(
         self: &Arc<Self>,
@@ -2259,12 +2278,17 @@ impl Store {
             self.metrics.write("dropped");
             return;
         };
+        let limited = !self
+            .workloads
+            .get()
+            .is_some_and(|workloads| workloads.has(namespace, deployment));
         let store = self.clone();
         let pod = pod.to_string();
         tokio::spawn(async move {
             store
                 .write_pull(
                     &k,
+                    limited,
                     &pod,
                     mode,
                     relayed.as_deref(),
@@ -2280,6 +2304,7 @@ impl Store {
     async fn write_pull(
         &self,
         k: &Keys,
+        limited: bool,
         pod: &str,
         mode: &str,
         relayed: Option<&str>,
@@ -2298,6 +2323,30 @@ impl Store {
             self.metrics.write("error");
             return;
         };
+        let field_ttl_ms = ttl_ms.min(FIELD_TTL_MS);
+        if limited {
+            let admitted = self
+                .admit_pull
+                .key(&k.pulls_index)
+                .arg(now)
+                .arg(field_ttl_ms)
+                .arg(&k.deployment)
+                .arg(self.config.max_deployments)
+                .invoke_async::<i64>(&mut conn)
+                .await;
+            match admitted {
+                Ok(0) => {
+                    self.metrics.write("refused");
+                    return;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.failed(e).await;
+                    self.metrics.write("error");
+                    return;
+                }
+            }
+        }
         let pull_value = match pod_uid {
             Some(uid)
                 if !uid.is_empty()
@@ -2325,7 +2374,7 @@ impl Store {
                 .ignore()
                 .cmd("HPEXPIRE")
                 .arg(key)
-                .arg(ttl_ms.min(FIELD_TTL_MS))
+                .arg(field_ttl_ms)
                 .arg("FIELDS")
                 .arg(1)
                 .arg(pod)
