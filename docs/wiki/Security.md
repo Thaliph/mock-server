@@ -421,7 +421,11 @@ The main ones (full list: [the spec](https://github.com/Thaliph/mock-server/blob
   retry budget (#446) a reset that every tier propagates can cost 4 tries per tier. A response the sidecar
   cannot frame closes the inbound connection while the mesh is on. See [Mesh](Mesh#limits).
 - **Capture is not a security boundary**: an app container with `NET_ADMIN`, or whose image runs as
-  UID 1337 without declaring it, escapes the redirection.
+  UID 1337 without declaring it, escapes the redirection. An app that runs as root can take the UID 1337, because
+  container runtimes give root the capability `SETUID` by default. To prevent this, run the app as another user than root,
+  or remove `SETUID` and `SETGID` from it (`cap_drop` in Compose, `securityContext.capabilities.drop` in Kubernetes). An
+  image that starts as root and then changes its user needs these capabilities: use a user other than root for it.
+  To stop a hostile app, limit the network outside its container too: a `NetworkPolicy`, or an `internal` network in Compose.
 - **Mock.** Whoever may create or edit a `MimicWorkload` in a namespace decides the egress of every
   Deployment there. A mock replays samples with no state across calls. Roll back mimic only out of mock.
 - **Load tests.** Requests in flight at a switch out of mock can reach real destinations; the

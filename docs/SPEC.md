@@ -9435,6 +9435,8 @@ That file adds no requirement. Each of its rows refers to criteria of §12 and t
   not possible on a TLS stream.
 - Capture is an observability and test tool, not a security boundary: an app container with
   `NET_ADMIN`, or whose image runs as UID 1337 without declaring it in the pod spec, escapes it.
+  A process that runs as root with the capability `SETUID` can take the UID 1337, so it can escape too.
+  Container runtimes give `SETUID` to root by default. The same limit exists in the sidecars of other meshes.
 - `exec` probes are left as they are. A `tcpSocket` probe only checks that the sidecar can
   connect to the app, a `grpc` probe only supports the cleartext `grpc.health.v1` protocol.
 - Rewritten probes depend on the sidecar: while it restarts, the app's liveness probe can fail
