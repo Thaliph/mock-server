@@ -8,7 +8,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, MatchedPath, Path, RawQuery, Request, State};
+use axum::extract::{ConnectInfo, MatchedPath, Path, Query, RawQuery, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -19,6 +19,7 @@ use mimic_core::discovery::egress::{EgressSet, FORMAT};
 use mimic_core::discovery::openapi;
 use mimic_core::discovery::redact::Redactor;
 use mimic_core::discovery::report::Report;
+use mimic_core::gateway::diagnose::{TrafficSummary, diagnose_routes};
 use mimic_core::load::summary::Summary as LoadSummary;
 use mimic_core::mock::valid_asset_digest;
 use mimic_core::ui::authz::Principal;
@@ -328,6 +329,7 @@ fn build_with_limits(
         .route("/v1/resources", get(overview))
         .route("/v1/features", get(features))
         .route("/v1/map", get(map))
+        .route("/v1/gateway/routes", get(gateway_routes))
         .route(
             "/v1/workloads/{namespace}/{deployment}/resources",
             get(held_resources),
@@ -1564,6 +1566,101 @@ async fn pin_asset(
             "asset": digest,
             "bytes": len,
             "pinned_at": rfc3339(pinned_at_ms),
+        })),
+    )
+        .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct GatewayRoutesQuery {
+    namespace: Option<String>,
+}
+
+/// `GET /v1/gateway/routes` (spec §12.57, `GW-157`, #1004).
+async fn gateway_routes(
+    State(ui): State<Ui>,
+    principal: Option<axum::Extension<Principal>>,
+    Query(query): Query<GatewayRoutesQuery>,
+) -> Response {
+    let principal = principal.map(|axum::Extension(p)| p);
+    let namespace = match query
+        .namespace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(ns) if crate::mesh::cluster_name(ns) => Some(ns.to_string()),
+        Some(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid namespace parameter" })),
+            )
+                .into_response();
+        }
+        None => None,
+    };
+    if let (Some(p), Some(ns)) = (principal.as_ref(), namespace.as_deref())
+        && !p.can_read(ns)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "forbidden_namespace" })),
+        )
+            .into_response();
+    }
+    let Some(hub) = ui.mesh.as_ref() else {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "gateway_enabled": false,
+                "synced": false,
+                "traffic_available": false,
+                "gateway_routes": [],
+                "gamma_mesh_routes": [],
+            })),
+        )
+            .into_response();
+    };
+    let pub_snap = hub.published();
+    let mut traffic = BTreeMap::new();
+    let traffic_available = match ui.store.list().await {
+        Ok((summaries, _)) => {
+            for s in summaries {
+                if principal
+                    .as_ref()
+                    .is_some_and(|p| !p.can_read(&s.namespace))
+                {
+                    continue;
+                }
+                traffic.insert(
+                    format!("{}/{}", s.namespace, s.deployment),
+                    TrafficSummary {
+                        observed_requests: s.exchanges,
+                        observed_errors: 0,
+                    },
+                );
+            }
+            true
+        }
+        Err(_) => false,
+    };
+    let mut view = diagnose_routes(&pub_snap.snapshot, &traffic, namespace.as_deref());
+    if let Some(ref p) = principal
+        && namespace.is_none()
+    {
+        view.gateway_routes
+            .retain(|r| p.can_read(&r.route_namespace));
+        view.gamma_mesh_routes
+            .retain(|r| p.can_read(&r.route_namespace));
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "gateway_enabled": true,
+            "synced": pub_snap.synced && pub_snap.gateways_synced,
+            "traffic_available": traffic_available,
+            "gateway_routes": view.gateway_routes,
+            "gamma_mesh_routes": view.gamma_mesh_routes,
         })),
     )
         .into_response()
