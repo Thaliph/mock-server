@@ -6380,19 +6380,25 @@ rules of an intercepted service:
   loop protection of §4 does not close the connection. The sidecar then connects as
   `MIMIC_PROXY_UID`, so rule 1 applies. A call to port 15006 of the own address is closed, as in §4.
 - UDP to port 443 from each UID other than `MIMIC_PROXY_UID` is rejected, as in §4.
-- With the target `netns`, `MIMIC_REDIRECT_ACTION` is `install` or `hold`:
+- With the target `netns`, `MIMIC_REDIRECT_ACTION` is `install`, `hold` or `check` (#993):
   - `install` installs the rules and exits `0`.
   - `hold` installs the rules. Then it removes all capabilities from the effective, permitted
     and inheritable sets of each of its threads, and clears the ambient sets. It writes INFO
     `holding` after the drop, when it can receive `SIGTERM`. Then it waits for `SIGTERM`, and
     exits `0` after it, also as PID 1 of its container. If the drop fails, it writes one ERROR line and exits `1`.
+  - `check` runs `nft -c -f -` (read-only check mode) with the `netns` rule set without creating or modifying any table,
+    chain or rule. It never holds. It writes one INFO JSON line `preflight passed` (exits `0`) or one ERROR JSON line
+    `preflight failed` with `cause`, `hint`, `cap_net_admin` and sanitized `error` (exits `1`).
+    `examples/docker-compose/preflight.sh` checks the Linux container runtime and Docker Compose v2, then runs one
+    ephemeral read-only `mimic-init` container with `--cap-drop ALL --cap-add NET_ADMIN` before creating Compose
+    containers.
 - With `hold`, the bounding set keeps `NET_ADMIN`, because a change of it needs `CAP_SETPCAP`.
   The process has `no-new-privileges` and runs no program after the drop, so it cannot get the
   capability again. The health check is a new process of the runtime. It has the `NET_ADMIN` of
   the container, which `nft list` needs.
 - Each of these exits `2` before `mimic-init` runs `nft`: `MIMIC_PROXY_UID=0`, a set
   `MIMIC_APP_UIDS`, a set `MIMIC_INBOUND_PORTS`, and `MIMIC_REDIRECT_ACTION=remove`.
-  `MIMIC_REDIRECT_ACTION=hold` with another target also exits `2`.
+  `MIMIC_REDIRECT_ACTION=hold` or `check` with another target also exits `2`.
 - The rules end with the namespace of the holder. No action removes them.
 - Logs: INFO `redirection installed` with `target: netns` and `exclude_inbound_ports`. If `nft`
   is absent or fails, `mimic-init` writes one ERROR line and exits `1`. The field `error` holds
@@ -8952,7 +8958,7 @@ Set by the webhook; the defaults are the values it sets.
 | `MIMIC_PROXY_UID` | `1337` | UID whose traffic is not redirected. (#586) With the target `host` it is required, and `0` exits 2. (#585) With the target `netns`, `0` exits 2. |
 | `MIMIC_EXCLUDE_INBOUND_PORTS` | empty | Comma-separated ports (1–65535) never redirected inbound. Read with the targets `pod` and, from #585, `netns`. |
 | `MIMIC_REDIRECT_TARGET` | `pod` | (#586) `pod`: the rules of §4 in the network namespace of the pod. `host`: the `nft` rules of §7.11 on a virtual machine. (#585) `netns`: the `nft` rules of §7.12 in the network namespace of the holder of a compose service. Another value exits 2. |
-| `MIMIC_REDIRECT_ACTION` | `install` | (#586) `install` or `remove` (§7.11). `remove` needs the target `host`. (#585) `hold`: install the rules, drop the capabilities and wait for `SIGTERM` (§7.12); it needs the target `netns`. Another value exits 2. |
+| `MIMIC_REDIRECT_ACTION` | `install` | (#586) `install` or `remove` (§7.11). `remove` needs the target `host`. (#585) `hold`: install the rules, drop the capabilities and wait for `SIGTERM` (§7.12); it needs the target `netns`. (#993) `check`: run `nft -c -f -` without changing rules and report preflight diagnostics (§7.12); it needs the target `netns`. Another value exits 2. |
 | `MIMIC_APP_UIDS` | required with `host` | (#586) UIDs whose outbound TCP is redirected: 1 to 16 numbers, comma-separated, not `0` and not `MIMIC_PROXY_UID`. (#585) Set with the target `netns`, it exits 2. |
 | `MIMIC_INBOUND_PORTS` | empty | (#586) Target `host` only: ports redirected inbound, comma-separated, at most 256, not 15001, 15006 or 15100. Empty: no inbound capture. (#585) Set with the target `netns`, it exits 2. |
 
@@ -13302,6 +13308,7 @@ recommended option, by the delegation of the maintainer. The maintainer can chan
 | DCP-24 | **I** (#891; the local listener with real Valkey). The workload of a request is valid, and no item of the workloads file has it as `spec.deployment`. <ul><li>The controller writes one WARN `sidecar workload is in no item of the workloads file` with `workload`, `items` (the first 10 `spec.deployment` of the file, in name order) and `total` (their number). The answer stays `403`.</li><li>A second request with the same name writes no WARN. After a request with this name is accepted, the next refusal writes one WARN again.</li><li>The controller holds at most 64 such names. A name over this limit writes no WARN.</li></ul> |
 | DCP-25 | **E** (#1026, monitoring). The suite adds `compose.mimic-monitoring.yaml` to the example with the command of the wiki page. <ul><li>In Prometheus, `up` is `1` for the sidecar of `front` and for the controller, and there is no other target. The series of the sidecar has `deployment="front"` and `namespace="local"`.</li><li>The home page of Grafana is the dashboard "Mimic / Docker Compose". Grafana has the dashboard `mimic-compose` and the four dashboards of §7.12 "Monitoring", and no other.</li><li>After one call in `mock` that is not in the recording, the panels "Not recorded", "Failed calls", "Errors of each dependency" and "Answers of the mock" show it. When its counter is older than the range, "Not recorded" and "Failed calls" show a second call. The command of the wiki page gives its path. After calls in the two modes, each query of `mimic-compose` has a result.</li><li>The endpoints of `front` have no port `15100` and no template `/metrics`. The access log of the sidecar has no read of `/metrics`.</li><li>The published ports are `8000`, `8080` and `3000`, on `127.0.0.1`. The namespace of `front` reaches Prometheus and does not reach Grafana.</li><li>A person with no account cannot write a dashboard. `admin` with the password `admin` is refused. A request with `Host: evil.example` gets `301`.</li><li>The two containers have the limits of §7.12 "Monitoring".</li><li>After a stop of the sidecar, `up` of `front` is `0`.</li></ul> **C** (`scripts/check-pins.sh`). The two images are those of the chart. **C** (`scripts/check-dashboards.py`). Each metric and label of `mimic-compose` is in §9. |
 | DCP-26 | **E** (#1026, monitoring of an existing project). In the project of DCP-21, the suite runs the commands of the wiki page that add the monitoring to the service `api`. Prometheus reads the sidecar of `api`, and Grafana has the five dashboards. After the commands that remove the monitoring, `api` answers. No container, volume or file of the monitoring is left. |
+| DCP-27 | **U/I** (#993). <ul><li>Pure `mimic-core::redirect` helpers (`parse_cap_eff_net_admin`, `evaluate_netns_preflight`) classify missing `nft` binary, missing `CAP_NET_ADMIN` or `Operation not permitted`, missing kernel `nf_tables` support (`No such file or directory` or `Operation not supported`), generic `nft` check errors, and pass cases, escaping control characters and limiting detail to 200 characters.</li><li>`mimic-init` with `MIMIC_REDIRECT_TARGET=netns` and `MIMIC_REDIRECT_ACTION=check` pipes `netns_rules` to `nft -c -f -` (read-only), never holds, writes one INFO JSON line `preflight passed` (exit `0`) or one ERROR JSON line `preflight failed` with `cause`, `hint`, `cap_net_admin` and `error` (exit `1`), and rejects `check` on `pod` or `host` with exit `2` before running `nft`.</li><li>`examples/docker-compose/preflight.sh` verifies a Linux container runtime and Docker Compose v2, then runs an ephemeral `--rm --read-only --security-opt no-new-privileges:true --cap-drop ALL --cap-add NET_ADMIN` container with `MIMIC_REDIRECT_TARGET=netns` and `MIMIC_REDIRECT_ACTION=check`, without `--privileged`, host namespaces or creating Compose containers.</li></ul> |
 
 ### 12.53 MTL — Mesh identity, certificates and authority
 

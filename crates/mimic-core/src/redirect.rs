@@ -736,4 +736,79 @@ table inet mimic {
             prop_assert_eq!(exceptions, vec![want.clone(); if want.is_empty() { 0 } else { 3 }]);
         }
     }
+
+    #[test]
+    fn dcp_27_parse_cap_eff_net_admin_reads_bit_12() {
+        assert_eq!(
+            parse_cap_eff_net_admin("Name:\tmimic-init\nCapEff:\t0000000000001000\n"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_cap_eff_net_admin("CapEff:\t0000000000003000\n"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_cap_eff_net_admin("CapEff:\t0000000000000000\n"),
+            Some(false)
+        );
+        assert_eq!(
+            parse_cap_eff_net_admin("CapEff:\t0000000000002000\n"),
+            Some(false)
+        );
+        assert_eq!(parse_cap_eff_net_admin("Name:\tmimic-init\n"), None);
+        assert_eq!(parse_cap_eff_net_admin("CapEff:\tnot-hex\n"), None);
+    }
+
+    #[test]
+    fn dcp_27_evaluate_netns_preflight_classifies_causes_and_sanitizes_detail() {
+        let ok = evaluate_netns_preflight(Some(true), true, true, "");
+        assert!(ok.ok);
+        assert_eq!(ok.cause, None);
+        assert_eq!(ok.detail, None);
+
+        let missing_bin = evaluate_netns_preflight(Some(true), false, false, "not found");
+        assert!(!missing_bin.ok);
+        assert_eq!(missing_bin.cause, Some(PreflightCause::MissingNftBinary));
+
+        let no_perm = evaluate_netns_preflight(
+            Some(true),
+            true,
+            false,
+            "Error: Operation not permitted\nsecond line",
+        );
+        assert!(!no_perm.ok);
+        assert_eq!(no_perm.cause, Some(PreflightCause::MissingNetAdmin));
+
+        let perm_denied =
+            evaluate_netns_preflight(Some(true), true, false, "nft: Permission denied");
+        assert_eq!(perm_denied.cause, Some(PreflightCause::MissingNetAdmin));
+
+        let no_kernel = evaluate_netns_preflight(
+            Some(true),
+            true,
+            false,
+            "netlink: Error: No such file or directory",
+        );
+        assert_eq!(
+            no_kernel.cause,
+            Some(PreflightCause::MissingNftablesKernelSupport)
+        );
+
+        let not_supported =
+            evaluate_netns_preflight(Some(true), true, false, "Error: Operation not supported");
+        assert_eq!(
+            not_supported.cause,
+            Some(PreflightCause::MissingNftablesKernelSupport)
+        );
+
+        let missing_cap = evaluate_netns_preflight(Some(false), true, false, "generic failure");
+        assert_eq!(missing_cap.cause, Some(PreflightCause::MissingNetAdmin));
+
+        let long_ctrl = format!("\n\x1b{}\nignored", "a".repeat(260));
+        let other = evaluate_netns_preflight(Some(true), true, false, &long_ctrl);
+        assert_eq!(other.cause, Some(PreflightCause::NftCheckFailed));
+        let detail = other.detail.expect("detail");
+        assert!(detail.starts_with(r"\u{1b}"));
+        assert_eq!(detail.chars().count(), 200);
+    }
 }
