@@ -260,6 +260,11 @@ minutes later.
 | `mimic_mesh_mirrored_total` | counter, one per drawn mirror of a routed request ([Mesh](Mesh#mirroring)); the series appears at the first copy | `backend` (the mirror Service port, bounded by the view), `result` (`sent`: a response head came back, any status; `error`: none did, or the deadline passed; `skipped_body`: the body did not fit the replay buffer or did not end in time; `skipped_limit`: no free slot, 256 per mirror Service port and 1024 per sidecar) |
 | `mimic_mesh_ejections_total` | counter, one per ejection of a pod by the caller's sidecar ([Mesh](Mesh#outlier-detection)); the series appears at the first ejection | `backend`, `reason` (`consecutive_failures`, `consecutive_5xx`) |
 | `mimic_mesh_ejected_endpoints` | gauge, pods of the Service port ejected now, updated every second and at each ejection; 0 for every Service port of the view | `backend` |
+| `mimic_mesh_breaker_max_requests` | gauge, configured `circuitBreaker.maxRequests` for this caller pod and Service | `service` |
+| `mimic_mesh_breaker_active_slots` | gauge, circuit breaker slots currently held by this caller pod for the Service | `service` |
+| `mimic_mesh_breaker_streaming_slots` | gauge, active circuit breaker slots currently held past the response head while streaming an open response body | `service` |
+| `mimic_mesh_breaker_refusals_total` | counter, requests refused with `breaker-open` by this caller pod; the series appears at the first refusal | `backend`, `cause` (`max_requests`, `all_ejected`) |
+| `mimic_mesh_outlier_restorations_total` | counter, endpoints restored from outlier ejection by this caller pod; the series appears at the first restoration | `backend`, `cause` (`elapsed`, `max_percent`) |
 | `mimic_mesh_faults_total` | counter, one per fault injected by the caller's sidecar ([Mesh](Mesh#fault-injection)), a delay cut by a route timeout included; the series appears at the first injection | `service` (the Service whose policy injected it: the drawn backend's, bounded by the view; its series go 5 minutes after it left the view), `kind` (`abort`, `delay`) |
 | `mimic_mesh_stripped_headers_total` | counter, `x-mimic-*` fields removed from app responses by the inbound side | none |
 | `mimic_mesh_inbound_refusals_total` | counter, inbound connections answered `503` `connect-failed` because the app refused the connection (cleartext HTTP/1 and `h2c`) | none |
@@ -288,8 +293,12 @@ and `skipped_limit` rising are the bounds of [Mesh](Mesh#mirroring) at work, `er
 
 Outlier detection and the breaker: `mimic_mesh_ejected_endpoints` above 0 for a Service port is a pod the caller's
 sidecar avoids; `rate(mimic_mesh_ejections_total[10m])` by `reason` shows how often (an ejection time doubles on each
-repeat, so a flapping pod shows as a slow rate). `rate(mimic_mesh_requests_total{reason="breaker-open"}[5m])` is the
-requests the breaker refused ([Troubleshooting](Troubleshooting#mesh)).
+repeat, so a flapping pod shows as a slow rate), and `rate(mimic_mesh_outlier_restorations_total[10m])` by `cause`
+shows recoveries (`elapsed` or `max_percent`). To detect local caller saturation instead of an aggregate average,
+compare `mimic_mesh_breaker_active_slots / mimic_mesh_breaker_max_requests` per `pod` and `service`, inspect
+`mimic_mesh_breaker_streaming_slots` for long-lived responses holding slots past the response head, and check
+`rate(mimic_mesh_breaker_refusals_total[5m])` by `backend` and `cause` (`max_requests` or `all_ejected`,
+[Troubleshooting](Troubleshooting#mesh)).
 
 Faults: `sum by (service, kind) (rate(mimic_mesh_faults_total[1m]))` is what the faults of [Mesh](Mesh#fault-injection)
 inject, per Service. To compute the share per Service and fault kind (close to the `percent` of the fault when it

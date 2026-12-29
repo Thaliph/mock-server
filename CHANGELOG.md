@@ -9,6 +9,11 @@ All notable changes to mimic are documented in this file. The format follows
 
 ### Added
 
+- **Per-caller circuit breaker saturation and outlier recovery metrics (#1005).** Sidecars now expose
+  `mimic_mesh_breaker_max_requests{service}`, `mimic_mesh_breaker_active_slots{service}`,
+  `mimic_mesh_breaker_streaming_slots{service}`, `mimic_mesh_breaker_refusals_total{backend,cause}`, and
+  `mimic_mesh_outlier_restorations_total{backend,cause}` so local caller saturation, long-lived streaming slots,
+  `breaker-open` refusal causes, and outlier recoveries remain visible per caller pod with 5-minute view-leave eviction.
 - **Map namespace and time-window filtering with freshness indicators (#973).** `GET /v1/map` and `/ui/map` now accept
   `?namespace=<ns>` (enforced against `MIMIC_UI_AUTHZ_POLICY` when enabled) and `?window=cumulative|5m|15m|1h|24h`,
   backed by bounded 1-minute outbound call buckets in Valkey (`:map_buckets`, 25 h field TTL), and return `window`,

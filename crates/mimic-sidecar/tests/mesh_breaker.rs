@@ -1163,12 +1163,12 @@ async fn cbr_37_streaming_response_holds_streaming_slot_until_body_ends() {
             }
             pending.extend_from_slice(&buf[..n]);
             if pending.windows(4).any(|w| w == b"\r\n\r\n") {
-                let first = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n";
+                let first = b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n12345";
                 if stream.write_all(first).await.is_err() {
                     return;
                 }
                 release_srv.notified().await;
-                let _ = stream.write_all(b"0\r\n\r\n").await;
+                let _ = stream.write_all(b"67890").await;
                 return;
             }
         }
@@ -1214,9 +1214,9 @@ async fn cbr_37_streaming_response_holds_streaming_slot_until_body_ends() {
 async fn cbr_37_outlier_restoration_and_all_ejected_refusal_are_counted_and_evicted() {
     let _logs = capture_logs();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let reset_addr = listener.local_addr().unwrap();
-    let reset_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let hits_srv = reset_hits.clone();
+    let pod_addr = listener.local_addr().unwrap();
+    let pod_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_srv = pod_hits.clone();
     tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
@@ -1224,22 +1224,43 @@ async fn cbr_37_outlier_restoration_and_all_ejected_refusal_are_counted_and_evic
             };
             let hits = hits_srv.clone();
             tokio::spawn(async move {
-                let mut buf = [0u8; 512];
-                let _ = stream.read(&mut buf).await;
-                hits.fetch_add(1, Ordering::SeqCst);
-                drop(stream);
+                let mut buf = [0u8; 1024];
+                let mut pending = Vec::new();
+                loop {
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    pending.extend_from_slice(&buf[..n]);
+                    while let Some(p) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                        pending.drain(..p + 4);
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        if stream
+                            .write_all(
+                                b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n",
+                            )
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
             });
         }
     });
 
     let state = mesh_state(
-        &[cart(&[reset_addr]).breaker(4, 1024).outlier(1, 0, 2, 100)],
+        &[cart(&[pod_addr]).breaker(4, 1024).outlier(1, 2, 5, 100)],
         |_| {},
     );
     let f = fixture_mesh(dst(), &state, None).await;
     let mut client = H1Client::connect(f.addr).await;
     for _ in 0..2 {
-        let _ = client.get("/").await;
+        let (head, _) = client.get("/").await;
+        assert!(head.starts_with("HTTP/1.1 500"), "expected 500 from pod");
     }
     until("pod ejected", || {
         metric(
@@ -1250,7 +1271,7 @@ async fn cbr_37_outlier_restoration_and_all_ejected_refusal_are_counted_and_evic
     })
     .await;
 
-    let hits_before = reset_hits.load(Ordering::SeqCst);
+    let hits_before = pod_hits.load(Ordering::SeqCst);
     let attempts_before = metric(&f.metrics.encode(), "mimic_mesh_attempts_total{", &[]);
     let (head_open, body_open) = client.get("/").await;
     assert_open(&head_open, body_open.as_bytes());
@@ -1269,13 +1290,14 @@ async fn cbr_37_outlier_restoration_and_all_ejected_refusal_are_counted_and_evic
         "all_ejected refusal must not add an attempt"
     );
     assert_eq!(
-        reset_hits.load(Ordering::SeqCst),
+        pod_hits.load(Ordering::SeqCst),
         hits_before,
         "all_ejected refusal must not hit upstream"
     );
 
     // Wait for elapsed restoration sweep.
     tokio::time::sleep(Duration::from_millis(1200)).await;
+    state.tick();
     until("elapsed restoration counted", || {
         let s = f.metrics.encode();
         metric(
@@ -1293,7 +1315,8 @@ async fn cbr_37_outlier_restoration_and_all_ejected_refusal_are_counted_and_evic
 
     // Trigger ejection again and force max_percent restoration by setting maxEjectionPercent=0.
     for _ in 0..2 {
-        let _ = client.get("/").await;
+        let (head, _) = client.get("/").await;
+        assert!(head.starts_with("HTTP/1.1 500"), "expected 500 from pod");
     }
     until("pod ejected again", || {
         metric(
@@ -1304,7 +1327,7 @@ async fn cbr_37_outlier_restoration_and_all_ejected_refusal_are_counted_and_evic
     })
     .await;
     state.hold(
-        view_services(&[cart(&[reset_addr]).breaker(4, 1024).outlier(1, 0, 2, 0)]),
+        view_services(&[cart(&[pod_addr]).breaker(4, 1024).outlier(1, 2, 5, 0)]),
         "\"2-a\"",
     );
     let snap_restored = f.metrics.encode();
