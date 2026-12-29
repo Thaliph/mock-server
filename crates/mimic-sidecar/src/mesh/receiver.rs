@@ -23,7 +23,6 @@ use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use rustls::ServerConnection;
-use rustls::time_provider::DefaultTimeProvider;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -589,23 +588,22 @@ async fn handshake(
     started: Instant,
     abort: impl Future<Output = ()>,
 ) -> Option<(Stream, String)> {
-    let Some(creds) = cert_state.current() else {
+    let Some(held) = cert_state.held() else {
         receiver.count_failure("inbound", Reason::NoCertificate, "");
         opaque::abort(&client);
         return None;
     };
-    if creds.validity().not_after <= unix_now() {
+    if held.credentials.validity().not_after <= unix_now() {
         receiver.count_failure("inbound", Reason::Expired, "");
         opaque::abort(&client);
         return None;
     }
-    let clock = Arc::new(DefaultTimeProvider);
-    let Ok(config) = creds.receiver(clock) else {
+    let Some(config) = held.receiver else {
         receiver.count_failure("inbound", Reason::Protocol, "");
         opaque::abort(&client);
         return None;
     };
-    let Ok(mut conn) = ServerConnection::new(Arc::new(config)) else {
+    let Ok(mut conn) = ServerConnection::new(config) else {
         receiver.count_failure("inbound", Reason::Protocol, "");
         opaque::abort(&client);
         return None;

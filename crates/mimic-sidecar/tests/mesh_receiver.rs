@@ -182,6 +182,48 @@ async fn mtl_16_mesh_http1_and_discovery_and_access_log_and_no_alpn_refused() {
 }
 
 #[tokio::test]
+async fn mtl_16_each_connection_uses_the_one_configuration_of_the_last_certificate() {
+    let (old, new) = (Authority::new(), Authority::new());
+    let cert_state = CertificateState::new(TlsMode::Permissive);
+    cert_state.install_for_test(creds_for(&old, IDENTITY));
+    let app_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app_addr = app_listener.local_addr().unwrap();
+    let shared = Shared::new(
+        vec![],
+        TunnelMetrics::default(),
+        Arc::new(move |_| Ok(app_addr)),
+    )
+    .with_mesh_certificate(cert_state.clone())
+    .with_mesh_tls(TlsMode::Permissive);
+    let shared = Arc::new(shared);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    mimic_sidecar::listener::spawn_listener(listener, Direction::Inbound, shared.clone());
+
+    // Two handshakes that do not end: each one holds the configuration.
+    let config = cert_state.held().unwrap().receiver.unwrap();
+    let before = Arc::strong_count(&config);
+    let hello = real_mesh_client_hello(&creds_for(&old, CART), IDENTITY);
+    let mut open = Vec::new();
+    for _ in 0..2 {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(&hello).await.unwrap();
+        open.push(client);
+    }
+    crate::common::until("two handshakes with this configuration", || {
+        Arc::strong_count(&config) >= before + 2
+    })
+    .await;
+
+    // The next connection has the key and the roots of the new certificate.
+    cert_state.install_for_test(creds_for(&new, IDENTITY));
+    let next = cert_state.held().unwrap().receiver.unwrap();
+    assert!(!Arc::ptr_eq(&config, &next));
+    connect_mesh(addr, &creds_for(&new, CART), IDENTITY).await;
+    shared.shutdown();
+}
+
+#[tokio::test]
 async fn mtl_16_mesh_h2c_and_grpc_work() {
     let authority = Authority::new();
     let server = creds_for(&authority, IDENTITY);

@@ -23,6 +23,8 @@ use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Unit;
+use rustls::ServerConfig;
+use rustls::time_provider::DefaultTimeProvider;
 use tokio::time::Instant;
 
 use super::ResultLabel;
@@ -44,9 +46,18 @@ struct RootLabel {
     root: String,
 }
 
+/// What the sidecar has from one answer.
+#[derive(Clone)]
+pub struct Held {
+    pub credentials: Arc<Credentials>,
+    /// The configuration of the inbound mesh connections, built once for each certificate. `None` if
+    /// `rustls` refuses it.
+    pub receiver: Option<Arc<ServerConfig>>,
+}
+
 struct Inner {
     /// Swapped whole: a reader has the key, the certificate and the roots of one answer.
-    held: RwLock<Option<Arc<Credentials>>>,
+    held: RwLock<Option<Held>>,
     /// What `/readyz/mesh` answers. It never goes back to `false`.
     ready: AtomicBool,
     requests: Family<ResultLabel, Counter>,
@@ -96,6 +107,11 @@ impl CertificateState {
 
     /// The last certificate, which can be expired, with its key and its roots.
     pub fn current(&self) -> Option<Arc<Credentials>> {
+        self.held().map(|held| held.credentials)
+    }
+
+    /// The last certificate, as [`CertificateState::current`], with its configuration.
+    pub fn held(&self) -> Option<Held> {
         self.0
             .held
             .read()
@@ -119,18 +135,23 @@ impl CertificateState {
 
     fn install(&self, credentials: Credentials) {
         let new = Arc::new(credentials);
+        let receiver = new.receiver(Arc::new(DefaultTimeProvider)).ok();
+        let held = Held {
+            credentials: new.clone(),
+            receiver: receiver.map(Arc::new),
+        };
         let old = self
             .0
             .held
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .replace(new.clone());
+            .replace(held);
         self.0.ready.store(true, Ordering::Release);
         let label = |root: &String| RootLabel { root: root.clone() };
         for root in new.roots() {
             self.0.roots.get_or_create(&label(root)).set(1);
         }
-        for root in old.iter().flat_map(|old| old.roots()) {
+        for root in old.iter().flat_map(|old| old.credentials.roots()) {
             if !new.roots().contains(root) {
                 self.0.roots.remove(&label(root));
             }
