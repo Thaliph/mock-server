@@ -1,0 +1,29 @@
+# PR 1000 • profil de laboratoire, à adapter. Operator, CRD et Grafana existants.
+# Adapter les sélecteurs de labels, namespaces, nom de release et politiques réseau.
+monitoring:
+  prometheus:
+    enabled: false
+  grafana:
+    enabled: false
+  dashboards:
+    enabled: true
+metrics:
+  serviceMonitor:
+    enabled: true
+    labels:
+      release: kube-prometheus-stack
+  podMonitor:
+    enabled: true
+    labels:
+      release: kube-prometheus-stack
+    namespaceSelector:
+      any: false
+      matchNames: [shop, edge]
+networkPolicy:
+  metricsNamespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: monitoring
+valkey:
+  metrics:
+    enabled: true
+
