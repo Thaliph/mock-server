@@ -941,6 +941,9 @@ impl SidecarApi {
         } else {
             caller.pod.clone()
         };
+        let pod_uid = (!self.listener.is_external())
+            .then(|| caller.pod_uid.clone())
+            .flatten();
         self.store.record_pull(
             &caller.namespace,
             &caller.deployment,
@@ -948,6 +951,7 @@ impl SidecarApi {
             mode.mode().as_str(),
             self.relayed(caller, headers),
             sets_etag,
+            pod_uid,
         );
         mode
     }

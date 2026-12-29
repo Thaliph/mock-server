@@ -397,6 +397,33 @@ impl Hub {
         (pod.uid == uid).then(|| pod.clone())
     }
 
+    /// Non-terminated pods of `namespace`/`deployment` in the pod cache, ordered by name (#966).
+    /// Returns `(false, [])` until the pod cache has completed its first full list.
+    pub fn expected_pods(
+        &self,
+        namespace: &str,
+        deployment: &str,
+    ) -> (bool, Vec<mimic_core::mock::ExpectedPod>) {
+        let tables = lock(&self.tables);
+        if !tables.pods.synced {
+            return (false, Vec::new());
+        }
+        let pods = tables
+            .pods
+            .items
+            .iter()
+            .filter(|((ns, _), pod)| {
+                ns == namespace && pod.deployment.as_deref() == Some(deployment)
+            })
+            .map(|((_, name), pod)| mimic_core::mock::ExpectedPod {
+                name: name.clone(),
+                uid: pod.uid.clone(),
+                injected: pod.injected,
+            })
+            .collect();
+        (true, pods)
+    }
+
     /// `mimic_mesh_objects`.
     fn count(&self, kind: &str, n: usize) {
         self.metrics

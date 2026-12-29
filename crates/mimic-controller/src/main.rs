@@ -409,17 +409,18 @@ async fn run(config: Config) -> std::io::Result<()> {
             Arc::new(status::KubeReader::new(kube_client.clone())),
         ),
     };
-    tokio::spawn(
-        status::Reconciler::new(
-            store.clone(),
-            cache.clone(),
-            sink,
-            reader,
-            status_metrics,
-            config.push.pod_window,
-        )
-        .run(config.push.status_interval),
+    let mut reconciler = status::Reconciler::new(
+        store.clone(),
+        cache.clone(),
+        sink,
+        reader,
+        status_metrics,
+        config.push.pod_window,
     );
+    if let Some(hub) = mesh.clone() {
+        reconciler = reconciler.with_pods(hub);
+    }
+    tokio::spawn(reconciler.run(config.push.status_interval));
     valkey::spawn_health(config.valkey, valkey_metrics);
     let readiness = Readiness::new({
         let (cache, cert, seed) = (cache.clone(), cert.clone(), seed.clone());

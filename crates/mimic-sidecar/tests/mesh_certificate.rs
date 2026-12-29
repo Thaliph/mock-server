@@ -468,6 +468,59 @@ fn mtl_11_with_the_mode_or_the_mesh_off_the_mesh_readiness_is_200_at_once() {
     }
 }
 
+#[tokio::test]
+async fn mtl_11_off_sidecar_receiving_permissive_view_stays_ready_without_certificate() {
+    use mimic_core::mesh::tls::TlsMode;
+    use mimic_core::mesh::view::View;
+    use mimic_sidecar::mesh::certificate::CertificateState;
+    use mimic_sidecar::mesh::{MeshConfig, MeshState};
+
+    let cert = CertificateState::new(TlsMode::Off);
+    assert!(cert.ready(), "off sidecar starts ready without certificate");
+
+    let cfg = MeshConfig {
+        enabled: true,
+        tls: TlsMode::Off,
+        ..MeshConfig::default()
+    };
+    let state = MeshState::new(&cfg);
+    let view_json = serde_json::json!({
+        "cluster": "local",
+        "format": 2,
+        "generations": {},
+        "identities": {"shop": {"10.1.0.7": "cart"}},
+        "mesh": true,
+        "mode": "discovery",
+        "pending": {},
+        "services": {},
+        "tls": {"mode": "permissive"}
+    })
+    .to_string();
+    let view = View::from_json(&view_json, &cfg.limits).expect("valid v2 view");
+    state.hold(view, "\"2-perm\"");
+
+    assert_eq!(
+        state.current_tls_mode(),
+        TlsMode::Permissive,
+        "view mode must become permissive"
+    );
+    assert!(
+        cert.ready(),
+        "off sidecar without certificate must stay ready on /readyz/mesh after permissive view"
+    );
+    let app = mimic_sidecar::mesh::certificate::router(Some(cert));
+    let req = axum::http::Request::builder()
+        .uri("/readyz/mesh")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+    assert_eq!(
+        resp.status(),
+        axum::http::StatusCode::OK,
+        "/readyz/mesh must return 200"
+    );
+}
+
 #[test]
 fn mtl_11_an_unknown_mode_exits_2() {
     for value in ["on", "Off", "mutual"] {

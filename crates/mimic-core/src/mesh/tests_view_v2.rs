@@ -784,3 +784,131 @@ fn mtl_38_from_json_format_2_refusals_and_gateway_view_format_2() {
     gw_special["identities"]["shop"]["127.0.0.1"] = json!("cart");
     assert!(GatewayView::from_json(&gw_special.to_string()).is_err());
 }
+
+#[test]
+fn mtl_40_merge_format1_onto_format2_preserves_identities_pending_strict_and_mode() {
+    use std::net::IpAddr;
+    let limits = Limits::default();
+    let v2_json = json!({
+        "cluster": "local",
+        "format": 2,
+        "generations": {"mimicconfig/shop/cart@u1": 3},
+        "identities": {"shop": {"10.1.0.7": "cart"}},
+        "mesh": true,
+        "mode": "mock",
+        "pending": {"shop": ["10.1.0.8"]},
+        "services": {
+            "shop/cart": {
+                "endpoints": {"80": [
+                    {"ip": "10.1.0.7", "port": 8080, "ready": true},
+                    {"ip": "10.1.0.8", "port": 8080, "ready": true}
+                ]},
+                "generations": {"endpointslice/shop/cart-x@u1": 1},
+                "ips": ["10.96.0.10"],
+                "policy": {
+                    "circuitBreaker": {"maxConnections": 1024, "maxRequests": 1024},
+                    "faults": [],
+                    "loadBalancer": {"slowStartSeconds": 30},
+                    "outlierDetection": {"baseEjectionSeconds": 30, "consecutive5xx": 0, "consecutiveFailures": 5, "maxEjectionPercent": 50},
+                    "retries": 3,
+                    "retryBudget": {"minPerSecond": 10, "percent": 20, "windowSeconds": 10}
+                },
+                "ports": {"80": {"targetPort": 8080}},
+                "strict": true
+            }
+        },
+        "tls": {"mode": "strict", "plainPorts": [9090]}
+    })
+    .to_string();
+    let v2 = View::from_json(&v2_json, &limits).expect("valid v2 view");
+
+    // Format-1 mesh:true adds a new endpoint IP (10.1.0.9) while keeping known identity & strict.
+    let v1_json = json!({
+        "cluster": "local",
+        "format": 1,
+        "generations": {"mimicconfig/shop/cart@u1": 4},
+        "mesh": true,
+        "mode": "discovery",
+        "services": {
+            "shop/cart": {
+                "endpoints": {"80": [
+                    {"ip": "10.1.0.7", "port": 8080, "ready": true},
+                    {"ip": "10.1.0.9", "port": 8080, "ready": true}
+                ]},
+                "generations": {"endpointslice/shop/cart-x@u1": 2},
+                "ips": ["10.96.0.10"],
+                "policy": {
+                    "circuitBreaker": {"maxConnections": 1024, "maxRequests": 1024},
+                    "faults": [],
+                    "loadBalancer": {"slowStartSeconds": 30},
+                    "outlierDetection": {"baseEjectionSeconds": 30, "consecutive5xx": 0, "consecutiveFailures": 5, "maxEjectionPercent": 50},
+                    "retries": 1,
+                    "retryBudget": {"minPerSecond": 10, "percent": 20, "windowSeconds": 10}
+                },
+                "ports": {"80": {"targetPort": 8080}}
+            }
+        }
+    })
+    .to_string();
+    let v1 = View::from_json(&v1_json, &limits).expect("valid v1 view");
+    let merged = crate::mesh::view::merge_format1_onto_format2(&v1, &v2);
+    assert_eq!(merged.format, FORMAT_2, "merged view must stay format 2");
+    assert_eq!(merged.tls, v2.tls, "merged view must keep format-2 tls");
+    assert_eq!(
+        merged.identities, v2.identities,
+        "merged view must keep format-2 identities"
+    );
+    let shop_pending = &merged.pending.as_ref().expect("pending present")["shop"];
+    assert_eq!(
+        shop_pending,
+        &vec![
+            "10.1.0.8".parse::<IpAddr>().unwrap(),
+            "10.1.0.9".parse::<IpAddr>().unwrap()
+        ],
+        "unknown v1 endpoint IP must be added to pending without duplicating identities"
+    );
+    assert!(
+        merged.services["shop/cart"].strict,
+        "strict flag from v2 must be preserved on matching service"
+    );
+    assert_eq!(
+        merged.services["shop/cart"].policy.retries, 1,
+        "v1 policy updates must apply on mesh:true"
+    );
+    assert!(
+        View::from_json(&merged.to_json(), &limits).is_ok(),
+        "merged view must pass View::from_json validation"
+    );
+
+    // Format-1 mesh:false keeps v2 services/ports/endpoints/strict with default policy.
+    let v1_off_json = json!({
+        "cluster": "local",
+        "format": 1,
+        "generations": {},
+        "mesh": false,
+        "mode": "discovery",
+        "services": {}
+    })
+    .to_string();
+    let v1_off = View::from_json(&v1_off_json, &limits).expect("valid v1 mesh:false view");
+    let merged_off = crate::mesh::view::merge_format1_onto_format2(&v1_off, &v2);
+    assert_eq!(merged_off.format, FORMAT_2, "merged mesh:false stays v2");
+    assert!(!merged_off.mesh, "mesh flag follows v1");
+    assert_eq!(merged_off.tls, v2.tls, "tls preserved across mesh:false");
+    assert!(
+        merged_off.services["shop/cart"].strict,
+        "service and strict flag preserved across v1 mesh:false"
+    );
+    assert!(
+        merged_off.admission.is_none(),
+        "admission must be cleared on mesh:false"
+    );
+    assert!(
+        merged_off.services["shop/cart"].routes.is_empty(),
+        "routes must be cleared on mesh:false"
+    );
+    assert!(
+        View::from_json(&merged_off.to_json(), &limits).is_ok(),
+        "merged mesh:false view must pass View::from_json"
+    );
+}
