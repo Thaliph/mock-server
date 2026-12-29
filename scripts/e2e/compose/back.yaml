@@ -17,6 +17,7 @@ services:
     environment:
       MIMIC_REDIRECT_TARGET: netns
       MIMIC_REDIRECT_ACTION: hold
+      MIMIC_EXCLUDE_INBOUND_PORTS: "15100"
     healthcheck:
       test: [CMD, /usr/sbin/nft, list, table, inet, mimic]
       interval: 2s

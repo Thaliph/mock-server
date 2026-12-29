@@ -15,7 +15,7 @@ fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-tar -czf "$work/repo.tar.gz" examples/docker-compose scripts/e2e scripts/e2e-compose.sh docs/wiki/Docker-Compose.md
+tar -czf "$work/repo.tar.gz" examples/docker-compose deploy/helm/mimic/dashboards scripts/e2e scripts/e2e-compose.sh docs/wiki/Docker-Compose.md
 cp "$2" "$work/images.tar"
 VM_OS=fedora scripts/vm-run.sh --copy "$work/repo.tar.gz" --copy "$work/images.tar" \
   scripts/e2e/compose/guest.sh "$1" "$IMAGE" "$INIT_IMAGE"
