@@ -662,3 +662,155 @@ async fn exp_23_grpc_trailer_error_on_http_200_counts_as_map_error() {
         "gRPC edge with 1 error of 1 exchange must have 1000 error_permille"
     );
 }
+
+#[tokio::test]
+async fn exp_27_map_query_validation_rejects_bad_params() {
+    let (app, _) = app_with(&store("redis://127.0.0.1:1"), None);
+    for path in [
+        "/v1/map?window=10m",
+        "/v1/map?window=",
+        "/v1/map?namespace=INVALID",
+        "/v1/map?namespace=",
+        "/v1/map?namespace=a&namespace=b",
+        "/v1/map?window=5m&window=1h",
+        "/v1/map?format=svg&unknown=1",
+    ] {
+        assert_eq!(fetch(&app, path).await.status, 400, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn exp_27_map_namespace_filter_and_window_exclude_old_calls() {
+    let store = store(&valkey_url());
+    let ns_a = first("exp27a");
+    let ns_b = first("exp27b");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let twenty_min_ago = now_ms.saturating_sub(20 * 60 * 1000);
+    let one_min_ago = now_ms.saturating_sub(60 * 1000);
+
+    // Build 10 old outbound calls in ns_a (20m ago) and 2 recent calls (1m ago).
+    let make_push = |pod: &str, seq: u64, auth: &str, count: usize| {
+        let mut push = push_of(pod, seq, &[("/in", 200)]);
+        let mut report = Report::from_json(&push.json).expect("reads");
+        for _ in 0..count {
+            report.record_at(
+                ScopeKey::Authority(auth.to_string()),
+                &Via {
+                    tls: false,
+                    sni: None,
+                    dst: None,
+                },
+                &LIMITS,
+                &Redactor::default(),
+                &Exchange {
+                    direction: Direction::Outbound,
+                    port: 8080,
+                    method: "GET",
+                    path: "/items",
+                    status: 200,
+                    head_ms: 4,
+                    host: None,
+                    grpc: false,
+                    grpc_schema: None,
+                    observation: Observation::default(),
+                },
+            );
+        }
+        report.stamp(now_ms / 1000 / DAY);
+        push.json = report.to_json().expect("serialises");
+        push
+    };
+
+    let old_auth = format!("oldsvc.{ns_a}.svc:8080");
+    let new_auth = format!("newsvc.{ns_a}.svc:8080");
+    store
+        .push_at(
+            &ns_a,
+            "front",
+            make_push("front-1", 1, &old_auth, 10),
+            twenty_min_ago,
+        )
+        .await
+        .expect("old push applied");
+    store
+        .push_at(
+            &ns_a,
+            "front",
+            make_push("front-1", 2, &new_auth, 2),
+            one_min_ago,
+        )
+        .await
+        .expect("new push applied");
+    seed_calls(
+        &store,
+        &ns_b,
+        "other",
+        &[(&format!("ext-b.example.com:443"), 200, 5)],
+    )
+    .await;
+
+    let (app, _) = app_with(&store, None);
+
+    // Cumulative mode returns all 12 calls with valkey_reports data source.
+    let cum = json_of(&fetch(&app, &format!("/v1/map?namespace={ns_a}")).await);
+    assert_eq!(cum["window"], "cumulative");
+    assert_eq!(cum["data_source"], "valkey_reports");
+    assert_eq!(cum["namespace"], ns_a.as_str());
+    assert!(cum["freshness"]["generated_at"].is_string());
+    assert!(cum["freshness"]["latest_push_at"].is_string());
+    assert!(cum["freshness"]["age_seconds"].is_number());
+    assert_eq!(cum["freshness"]["mesh_synced"], false);
+    assert!(
+        cum["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|n| n["id"] != format!("dep:{ns_b}/other").as_str()),
+        "namespace filter must exclude deployments from other namespaces"
+    );
+    assert!(
+        cum["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["to"] == format!("svc:{ns_a}/oldsvc").as_str() && e["exchanges"] == 10),
+        "cumulative view must include the 10 old calls"
+    );
+
+    // 5m window excludes the 10 old calls (20m ago) and keeps only the 2 recent calls.
+    let win5 = json_of(&fetch(&app, &format!("/v1/map?namespace={ns_a}&window=5m")).await);
+    assert_eq!(win5["window"], "5m");
+    assert_eq!(win5["data_source"], "valkey_windowed_buckets");
+    assert_eq!(win5["namespace"], ns_a.as_str());
+    assert!(
+        win5["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["to"] != format!("svc:{ns_a}/oldsvc").as_str()),
+        "5m window must exclude calls recorded 20 minutes ago"
+    );
+    assert!(
+        win5["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["to"] == format!("svc:{ns_a}/newsvc").as_str() && e["exchanges"] == 2),
+        "5m window must include the 2 recent calls"
+    );
+
+    // 1h window includes both old and recent calls.
+    let win1h = json_of(&fetch(&app, &format!("/v1/map?namespace={ns_a}&window=1h")).await);
+    assert_eq!(win1h["window"], "1h");
+    assert_eq!(win1h["data_source"], "valkey_windowed_buckets");
+    assert!(
+        win1h["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["to"] == format!("svc:{ns_a}/oldsvc").as_str() && e["exchanges"] == 10),
+        "1h window must include the 10 calls from 20 minutes ago"
+    );
+}

@@ -1154,3 +1154,86 @@ fn exp_21_two_pod_ips_of_same_service_resolve_once() {
         "origin.dst fallback to one Service must remain Inferred"
     );
 }
+
+#[test]
+fn exp_27_filter_namespace_keeps_matching_nodes_edges_and_recomputes_layout() {
+    let sources = [
+        source(
+            "shop",
+            "front",
+            vec![
+                call("cart.shop.svc:8080", 5, 0),
+                call("billing.payments.svc:8080", 3, 0),
+                call("ext.example.com:443", 2, 0),
+            ],
+        ),
+        source(
+            "payments",
+            "billing",
+            vec![call("other.example.com:443", 4, 0)],
+        ),
+    ];
+    let mut map = build(&sources, None, &Limits::default());
+    map.filter_namespace("shop");
+    let node_ids: BTreeSet<&str> = map.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert!(
+        node_ids.contains("dep:shop/front"),
+        "caller in selected namespace must stay"
+    );
+    assert!(
+        node_ids.contains("svc:shop/cart"),
+        "same-namespace service must stay"
+    );
+    assert!(
+        node_ids.contains("ext:ext.example.com:443"),
+        "external target called from selected namespace must stay"
+    );
+    assert!(
+        !node_ids.contains("dep:payments/billing"),
+        "deployment in other namespace must be removed"
+    );
+    assert!(
+        !node_ids.contains("svc:payments/billing"),
+        "service in other namespace must be removed"
+    );
+    assert!(
+        !node_ids.contains("ext:other.example.com:443"),
+        "external target called only from other namespace must be removed"
+    );
+    assert_eq!(
+        map.edges.len(),
+        2,
+        "only intra-namespace and external edges from shop must remain"
+    );
+    assert!(
+        map.nodes
+            .iter()
+            .all(|n| n.x >= 0 && n.y >= 0 && n.x + NODE_W <= map.width && n.y + NODE_H <= map.height),
+        "all retained nodes must lie within recomputed SVG bounds"
+    );
+}
+
+#[test]
+fn exp_27_json_includes_window_data_source_namespace_and_freshness() {
+    let mut map = build(&[], None, &Limits::default());
+    map.meta = MapMeta {
+        window: "5m".to_string(),
+        data_source: "valkey_windowed_buckets".to_string(),
+        namespace: Some("shop".to_string()),
+        generated_at: Some("2026-12-29T10:00:00Z".to_string()),
+        latest_push_at: Some("2026-12-29T09:59:30Z".to_string()),
+        age_seconds: Some(30),
+        mesh_synced: true,
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&map.to_json()).expect("valid JSON");
+    assert_eq!(parsed["window"], "5m");
+    assert_eq!(parsed["data_source"], "valkey_windowed_buckets");
+    assert_eq!(parsed["namespace"], "shop");
+    assert_eq!(parsed["freshness"]["generated_at"], "2026-12-29T10:00:00Z");
+    assert_eq!(
+        parsed["freshness"]["latest_push_at"],
+        "2026-12-29T09:59:30Z"
+    );
+    assert_eq!(parsed["freshness"]["age_seconds"], 30);
+    assert_eq!(parsed["freshness"]["mesh_synced"], true);
+}

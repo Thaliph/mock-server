@@ -204,6 +204,28 @@ async fn uaz_04_policy_enforces_per_namespace_reads_filters_lists_and_denies_rea
 }
 
 #[tokio::test]
+async fn exp_27_map_namespace_filter_denies_unauthorized_namespace() {
+    let store = store(&valkey_url());
+    let policy = Arc::new(AuthzPolicy::from_json(POLICY_JSON).expect("policy"));
+    let authz_cfg = Arc::new(AuthzConfig {
+        policy: Some(policy),
+        mutation_enabled: false,
+        max_duration_secs: 3600,
+    });
+    let app = crate::ui::router_with(store, UiMetrics::default(), ResourceCache::new())
+        .layer(axum::Extension(authz_cfg));
+    let (status, _, _) = call_app(
+        &app,
+        Method::GET,
+        "/v1/map?namespace=billing",
+        Some("tok-ro-shop"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 403, "unauthorized ?namespace= on /v1/map must return 403");
+}
+
+#[tokio::test]
 async fn uaz_05_mutation_api_enforces_gate_gitops_revision_expiry_audit_and_minimal_rbac() {
     // Config guardrails: fail-closed when MIMIC_MUTATION_API=true without policy, and bounds checks.
     let env_of = |k: &str, v: &str| Env::from_pairs([(k.to_string(), v.to_string())]);
