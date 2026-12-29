@@ -1080,4 +1080,67 @@ mod tests {
         rx.recv_timeout(Duration::from_millis(500))
             .expect("steady-state track_with and request must take read lock only");
     }
+
+    #[test]
+    fn cbr_37_breaker_and_restoration_metrics_are_bounded_and_evicted_after_leaving_view() {
+        let metrics = MeshMetrics::new(10);
+        let (max_g, active_g, streaming_g) = metrics.breaker_service_seen("shop/cart", 20);
+        active_g.inc();
+        active_g.inc();
+        streaming_g.inc();
+        max_g.set(20);
+        metrics.backend_seen("shop/cart", "shop/cart:80");
+        metrics.breaker_refusal("shop/cart:80", "max_requests");
+        metrics.breaker_refusal("shop/cart:80", "all_ejected");
+        metrics.restoration("shop/cart:80", "elapsed");
+        metrics.restoration("shop/cart:80", "max_percent");
+
+        let rendered = text(&metrics);
+        assert!(rendered.contains("mimic_mesh_breaker_max_requests{service=\"shop/cart\"} 20"));
+        assert!(rendered.contains("mimic_mesh_breaker_active_slots{service=\"shop/cart\"} 2"));
+        assert!(rendered.contains("mimic_mesh_breaker_streaming_slots{service=\"shop/cart\"} 1"));
+        assert!(rendered.contains(
+            "mimic_mesh_breaker_refusals_total{backend=\"shop/cart:80\",cause=\"max_requests\"} 1"
+        ));
+        assert!(rendered.contains(
+            "mimic_mesh_breaker_refusals_total{backend=\"shop/cart:80\",cause=\"all_ejected\"} 1"
+        ));
+        assert!(rendered.contains(
+            "mimic_mesh_outlier_restorations_total{backend=\"shop/cart:80\",cause=\"elapsed\"} 1"
+        ));
+        assert!(rendered.contains(
+            "mimic_mesh_outlier_restorations_total{backend=\"shop/cart:80\",cause=\"max_percent\"} 1"
+        ));
+
+        let now = Instant::now();
+        metrics.services_in_view(&BTreeSet::new(), now);
+        metrics.backend_left("shop/cart:80", now);
+        metrics.evict(now + EVICT_AFTER - Duration::from_secs(1));
+        assert!(
+            text(&metrics).contains("mimic_mesh_breaker_max_requests{service=\"shop/cart\"}"),
+            "series must remain before eviction window"
+        );
+        metrics.evict(now + EVICT_AFTER + Duration::from_secs(1));
+        let after = text(&metrics);
+        assert!(
+            !after.contains("mimic_mesh_breaker_max_requests{service=\"shop/cart\"}"),
+            "breaker max_requests series must be evicted"
+        );
+        assert!(
+            !after.contains("mimic_mesh_breaker_active_slots{service=\"shop/cart\"}"),
+            "breaker active_slots series must be evicted"
+        );
+        assert!(
+            !after.contains("mimic_mesh_breaker_streaming_slots{service=\"shop/cart\"}"),
+            "breaker streaming_slots series must be evicted"
+        );
+        assert!(
+            !after.contains("mimic_mesh_breaker_refusals_total{backend=\"shop/cart:80\""),
+            "breaker refusals series must be evicted"
+        );
+        assert!(
+            !after.contains("mimic_mesh_outlier_restorations_total{backend=\"shop/cart:80\""),
+            "outlier restorations series must be evicted"
+        );
+    }
 }

@@ -991,3 +991,339 @@ async fn cbr_18_breaker_open_answers_count_on_no_pod() {
     assert!(!f.metrics.encode().contains("mimic_mesh_ejections_total{"));
     assert!(logs.messages("endpoint ejected").await.is_empty());
 }
+
+#[tokio::test]
+async fn cbr_37_three_callers_surface_local_breaker_saturation_without_retry_or_upstream() {
+    let _logs = capture_logs();
+    let pod = Pod::http1("slow", 1200).await;
+    let state_a = mesh_state(&[cart(&[pod.addr]).breaker(20, 1024)], |_| {});
+    let state_b = mesh_state(&[cart(&[pod.addr]).breaker(20, 1024)], |_| {});
+    let state_c = mesh_state(&[cart(&[pod.addr]).breaker(20, 1024)], |_| {});
+    let a = fixture_mesh(dst(), &state_a, None).await;
+    let b = fixture_mesh(dst(), &state_b, None).await;
+    let c = fixture_mesh(dst(), &state_c, None).await;
+
+    let mut held = Vec::new();
+    for _ in 0..20 {
+        held.push(spawn_get(a.addr, "/"));
+    }
+    for _ in 0..7 {
+        held.push(spawn_get(b.addr, "/"));
+    }
+    for _ in 0..9 {
+        held.push(spawn_get(c.addr, "/"));
+    }
+    until("all 36 requests in flight at the pod", || {
+        pod.counts.in_flight.load(Ordering::SeqCst) == 36
+    })
+    .await;
+
+    let snap_a = a.metrics.encode();
+    let snap_b = b.metrics.encode();
+    let snap_c = c.metrics.encode();
+    assert_eq!(
+        metric(
+            &snap_a,
+            "mimic_mesh_breaker_max_requests{",
+            &["service=\"shop/cart\""]
+        ),
+        20.0
+    );
+    assert_eq!(
+        metric(
+            &snap_a,
+            "mimic_mesh_breaker_active_slots{",
+            &["service=\"shop/cart\""]
+        ),
+        20.0
+    );
+    assert_eq!(
+        metric(
+            &snap_b,
+            "mimic_mesh_breaker_max_requests{",
+            &["service=\"shop/cart\""]
+        ),
+        20.0
+    );
+    assert_eq!(
+        metric(
+            &snap_b,
+            "mimic_mesh_breaker_active_slots{",
+            &["service=\"shop/cart\""]
+        ),
+        7.0
+    );
+    assert_eq!(
+        metric(
+            &snap_c,
+            "mimic_mesh_breaker_max_requests{",
+            &["service=\"shop/cart\""]
+        ),
+        20.0
+    );
+    assert_eq!(
+        metric(
+            &snap_c,
+            "mimic_mesh_breaker_active_slots{",
+            &["service=\"shop/cart\""]
+        ),
+        9.0
+    );
+
+    let attempts_before = metric(&snap_a, "mimic_mesh_attempts_total{", &[]);
+    let retries_before = metric(&snap_a, "mimic_mesh_retries_total{", &[]);
+    let reqs_before = pod.counts.requests();
+
+    let (head_refused, body_refused, _) = spawn_get(a.addr, "/").await.unwrap();
+    assert_open(&head_refused, &body_refused);
+
+    let snap_a_after = a.metrics.encode();
+    assert_eq!(
+        metric(
+            &snap_a_after,
+            "mimic_mesh_breaker_refusals_total{",
+            &["backend=\"shop/cart:80\"", "cause=\"max_requests\""]
+        ),
+        1.0
+    );
+    assert_eq!(
+        metric(
+            &b.metrics.encode(),
+            "mimic_mesh_breaker_refusals_total{",
+            &["backend=\"shop/cart:80\""]
+        ),
+        0.0
+    );
+    assert_eq!(
+        metric(
+            &c.metrics.encode(),
+            "mimic_mesh_breaker_refusals_total{",
+            &["backend=\"shop/cart:80\""]
+        ),
+        0.0
+    );
+    assert_eq!(
+        metric(&snap_a_after, "mimic_mesh_attempts_total{", &[]),
+        attempts_before,
+        "breaker refusal must not add an attempt"
+    );
+    assert_eq!(
+        metric(&snap_a_after, "mimic_mesh_retries_total{", &[]),
+        retries_before,
+        "breaker refusal must not add a retry"
+    );
+    assert_eq!(
+        pod.counts.requests(),
+        reqs_before,
+        "breaker refusal must not hit upstream"
+    );
+
+    for job in held {
+        assert_eq!(code(job).await, 200);
+    }
+    until("all caller slots return to zero", || {
+        metric(
+            &a.metrics.encode(),
+            "mimic_mesh_breaker_active_slots{",
+            &["service=\"shop/cart\""],
+        ) == 0.0
+            && metric(
+                &b.metrics.encode(),
+                "mimic_mesh_breaker_active_slots{",
+                &["service=\"shop/cart\""],
+            ) == 0.0
+            && metric(
+                &c.metrics.encode(),
+                "mimic_mesh_breaker_active_slots{",
+                &["service=\"shop/cart\""],
+            ) == 0.0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cbr_37_streaming_response_holds_streaming_slot_until_body_ends() {
+    let _logs = capture_logs();
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release_srv = release.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pod = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buf = [0u8; 1024];
+        let mut pending = Vec::new();
+        loop {
+            let Ok(n) = stream.read(&mut buf).await else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            pending.extend_from_slice(&buf[..n]);
+            if pending.windows(4).any(|w| w == b"\r\n\r\n") {
+                let first = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n";
+                if stream.write_all(first).await.is_err() {
+                    return;
+                }
+                release_srv.notified().await;
+                let _ = stream.write_all(b"0\r\n\r\n").await;
+                return;
+            }
+        }
+    });
+
+    let state = mesh_state(&[cart(&[pod]).breaker(2, 1024)], |_| {});
+    let f = fixture_mesh(dst(), &state, None).await;
+    let long = spawn_get(f.addr, "/");
+    until("streaming slot held past response head", || {
+        let snap = f.metrics.encode();
+        metric(
+            &snap,
+            "mimic_mesh_breaker_active_slots{",
+            &["service=\"shop/cart\""],
+        ) == 1.0
+            && metric(
+                &snap,
+                "mimic_mesh_breaker_streaming_slots{",
+                &["service=\"shop/cart\""],
+            ) == 1.0
+    })
+    .await;
+
+    release.notify_one();
+    assert_eq!(code(long).await, 200);
+    until("active and streaming slots released", || {
+        let snap = f.metrics.encode();
+        metric(
+            &snap,
+            "mimic_mesh_breaker_active_slots{",
+            &["service=\"shop/cart\""],
+        ) == 0.0
+            && metric(
+                &snap,
+                "mimic_mesh_breaker_streaming_slots{",
+                &["service=\"shop/cart\""],
+            ) == 0.0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cbr_37_outlier_restoration_and_all_ejected_refusal_are_counted_and_evicted() {
+    let _logs = capture_logs();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reset_addr = listener.local_addr().unwrap();
+    let reset_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_srv = reset_hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let hits = hits_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                hits.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            });
+        }
+    });
+
+    let state = mesh_state(
+        &[cart(&[reset_addr]).breaker(4, 1024).outlier(1, 0, 2, 100)],
+        |_| {},
+    );
+    let f = fixture_mesh(dst(), &state, None).await;
+    let mut client = H1Client::connect(f.addr).await;
+    for _ in 0..2 {
+        let _ = client.get("/").await;
+    }
+    until("pod ejected", || {
+        metric(
+            &f.metrics.encode(),
+            "mimic_mesh_ejected_endpoints{",
+            &["backend=\"shop/cart:80\""],
+        ) == 1.0
+    })
+    .await;
+
+    let hits_before = reset_hits.load(Ordering::SeqCst);
+    let attempts_before = metric(&f.metrics.encode(), "mimic_mesh_attempts_total{", &[]);
+    let (head_open, body_open) = client.get("/").await;
+    assert_open(&head_open, body_open.as_bytes());
+    let snap = f.metrics.encode();
+    assert_eq!(
+        metric(
+            &snap,
+            "mimic_mesh_breaker_refusals_total{",
+            &["backend=\"shop/cart:80\"", "cause=\"all_ejected\""]
+        ),
+        1.0
+    );
+    assert_eq!(
+        metric(&snap, "mimic_mesh_attempts_total{", &[]),
+        attempts_before,
+        "all_ejected refusal must not add an attempt"
+    );
+    assert_eq!(
+        reset_hits.load(Ordering::SeqCst),
+        hits_before,
+        "all_ejected refusal must not hit upstream"
+    );
+
+    // Wait for elapsed restoration sweep.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    until("elapsed restoration counted", || {
+        let s = f.metrics.encode();
+        metric(
+            &s,
+            "mimic_mesh_ejected_endpoints{",
+            &["backend=\"shop/cart:80\""],
+        ) == 0.0
+            && metric(
+                &s,
+                "mimic_mesh_outlier_restorations_total{",
+                &["backend=\"shop/cart:80\"", "cause=\"elapsed\""],
+            ) == 1.0
+    })
+    .await;
+
+    // Trigger ejection again and force max_percent restoration by setting maxEjectionPercent=0.
+    for _ in 0..2 {
+        let _ = client.get("/").await;
+    }
+    until("pod ejected again", || {
+        metric(
+            &f.metrics.encode(),
+            "mimic_mesh_ejected_endpoints{",
+            &["backend=\"shop/cart:80\""],
+        ) == 1.0
+    })
+    .await;
+    state.hold(
+        view_services(&[cart(&[reset_addr]).breaker(4, 1024).outlier(1, 0, 2, 0)]),
+        "\"2-a\"",
+    );
+    let snap_restored = f.metrics.encode();
+    assert_eq!(
+        metric(
+            &snap_restored,
+            "mimic_mesh_outlier_restorations_total{",
+            &["backend=\"shop/cart:80\"", "cause=\"max_percent\""]
+        ),
+        1.0
+    );
+
+    // Remove the service from the view and verify all 5 series are evicted after 5 minutes.
+    state.hold(view_services(&[]), "\"3-a\"");
+    state.evict(Instant::now() + Duration::from_secs(5 * 60 + 1));
+    let evicted = f.metrics.encode();
+    assert!(!evicted.contains("mimic_mesh_breaker_max_requests{service=\"shop/cart\"}"));
+    assert!(!evicted.contains("mimic_mesh_breaker_active_slots{service=\"shop/cart\"}"));
+    assert!(!evicted.contains("mimic_mesh_breaker_streaming_slots{service=\"shop/cart\"}"));
+    assert!(!evicted.contains("mimic_mesh_breaker_refusals_total{backend=\"shop/cart:80\""));
+    assert!(!evicted.contains("mimic_mesh_outlier_restorations_total{backend=\"shop/cart:80\""));
+}
