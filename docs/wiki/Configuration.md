@@ -78,7 +78,7 @@ mimic writes these labels and annotations. Do not write them yourself:
 | `mimic.platform.io/mesh-skipped` | annotation | Why an injected pod has no application (with `mesh.enabled`). |
 | `mimic.platform.io/deployment` | label | The Deployment of the pod. |
 | `mimic.platform.io/gateway` | label | The Gateway of a [gateway](Gateway) pod. |
-| `mimic.platform.io/mesh-tls` | label | Reserved for a later version. No pod can have it today. |
+| `mimic.platform.io/mesh-tls` | label | The sidecar of the pod can read encrypted connections (with `mesh.enabled`). |
 
 With `mesh.enabled`, the admission policy `<release>-mesh-marks` refuses a wrong value or a change of some of these keys: see
 [Security](Security#the-marks-of-the-pods).

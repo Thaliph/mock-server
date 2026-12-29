@@ -63,7 +63,7 @@ All notable changes to mimic are documented in this file. The format follows
   value does not stop the injection or the mocks: the pod gets the annotation `mimic.platform.io/mesh-skipped`.
   - **Upgrade:** a new `ValidatingAdmissionPolicy`, `<release>-mesh-marks`, applies to each user. It refuses a false name on a new
     pod, and a change of the name or of the label `mimic.platform.io/gateway` on a pod that exists. It refuses the label
-    `mimic.platform.io/mesh-tls`, which a later version uses. It does not apply in the release namespace and in the `kube-*`
+    `mimic.platform.io/mesh-tls` on a pod whose sidecar cannot read encrypted connections. It does not apply in the release namespace and in the `kube-*`
     namespaces that mimic excludes. With `mesh.enabled: false`, there is no policy and no annotation.
   - **Upgrade, with another scheduler than the one of Kubernetes:** some schedulers, for example Volcano, copy the annotations of a
     pod to its binding. The policy refuses this binding, and the new injected pods stay `Pending`. Add the user of the
@@ -101,6 +101,12 @@ All notable changes to mimic are documented in this file. The format follows
   - a client of a stopped application is closed at once when the mesh does not answer for it.
 - **Readiness of the mesh.** `/readyz/mesh` answers `200` when a view of the controller says that the mode is `off`. Before, a
   sidecar that started in another mode waited for a certificate.
+- **Views of the mesh.** The build of large views no longer holds up the other requests of the controller.
+- **Views of the mesh with an older controller.** When a sidecar goes back to views of format 1, it keeps what it knows of each
+  pod, and its saved view stays readable at the next start. A view that does not fit gives one WARN `mesh view truncated`.
+- **Marks of the pods.** A pod gets the label `mimic.platform.io/mesh-tls` only if its sidecar can read encrypted connections. The
+  policy `<release>-mesh-marks` has the same rule. **Upgrade:** nothing to do.
+- **Mode of the mesh.** A new sidecar starts with the mode of the controller. Today this is always `off`.
 - **Log of the mesh.** The line `mesh handshake failed` has the address of the peer.
 - **Gateway.** `mimic_mesh_requests_total` and `mimic_mesh_request_duration_seconds` now count the requests that the
   gateway refuses, such as `no-route`. For the answers `no-backend` and `invalid-backend`, the label `backend` is now `none`

@@ -903,6 +903,12 @@ async fn mtl_40_format2_negotiation_fallback_60s_probe_and_state_persistence() {
     );
 }
 
+#[test]
+fn mtl_40_format_2_is_asked_again_after_60_s_by_default() {
+    let config = MeshConfig::from_env(&Env::from_pairs([]), std::path::Path::new("/x")).unwrap();
+    assert_eq!(config.format2_retry, Duration::from_secs(60));
+}
+
 /// The state file after `v1` follows the view of format 2 that [`two_v2`] gives in `strict`, and
 /// the mode that a sidecar with the same bounds restores from it.
 async fn saved_after(
@@ -960,6 +966,8 @@ async fn mtl_40_a_grown_view_of_format_1_does_not_lose_the_saved_mode() {
         1,
         "{saved}"
     );
+    let last: Value = serde_json::from_str(&two_v2("strict")).unwrap();
+    assert_eq!(saved["view"]["identities"], last["identities"]);
     assert_eq!(
         saved["view"]["generations"], v1["generations"],
         "the file holds the merged view"

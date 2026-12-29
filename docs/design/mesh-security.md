@@ -183,7 +183,8 @@ needs the second one, and it must never be false. Thus the design separates them
 1. The step 3 writes the application mark. Its policy refuses each `mesh-tls` label, so no pod has it.
 2. The steps 7 to 9 deliver the receiver.
 3. The step 10 writes the `mesh-tls` label in the same patch that adds this sidecar, and the policy then permits it. The two images
-   have one version, because the chart gives the image of the sidecar to the controller.
+   have one version, because the chart gives the image of the sidecar to the controller. A new pod can already hold an older sidecar,
+   for example from a backup. It has no variable `MIMIC_MESH_TLS`, and gets no `mesh-tls` label.
 
 A pod of the steps 3 to 9 has an application and no `mesh-tls` label. The join reads it as unmarked, and it gets plain traffic. It
 gets no label later, because the policy refuses an addition on a running pod. The application is an annotation because a label value

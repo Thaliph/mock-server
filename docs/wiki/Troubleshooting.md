@@ -25,7 +25,7 @@ change. Write a DNS-1123 name, for example `cart`, or remove the label. Then res
 | The message names | What to do |
 |---|---|
 | `only mimic writes the annotation mimic.platform.io/mesh-application`, or `must be the application of the pod` | Remove the annotation from the manifest or the pod template. A copy of a running pod often has it. If you use `kubectl debug --copy-to`, see below. |
-| `no pod can have the label mimic.platform.io/mesh-tls yet` | Remove the label from the manifest or the pod template. |
+| `the label mimic.platform.io/mesh-tls must be`, or `the label mimic.platform.io/mesh-tls requires` | Remove the label from the manifest or the pod template. If the manifest is a copy of a running pod with an older sidecar, create the pod again from its Deployment. |
 | `of a pod cannot change`, or `of a pod with a mark cannot change` | Change the pod template, and restart the workload. Do not change the running pod. |
 | `a binding cannot hold a mark` | Your scheduler copies the annotations of the pod to its binding, and the pod stays `Pending`. Volcano does this. Add the user of the scheduler to [`mesh.trustedSchedulers`](Configuration#helm-values). |
 
